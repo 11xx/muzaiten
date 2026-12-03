@@ -8,6 +8,8 @@
 
 class ServiceRoutingTable;
 
+namespace muzaiten::domain { class CoreStore; }
+
 namespace muzaiten::runtime {
 
 struct OccurrenceSource {
@@ -70,7 +72,8 @@ SourceAvailability populateServiceAvailability(
     const std::shared_ptr<const domain::SourceIndex> &index,
     const SourceWindow &window,
     const ServiceRoutingTable &routing,
-    SourceAvailability base = {});
+    SourceAvailability base = {},
+    const domain::CoreStore *core = nullptr);
 
 SourceDecisions decideSources(const std::shared_ptr<const domain::SourceIndex> &index, const SourceWindow &window,
     const SourceAvailability &availability, const SourcePreferences &preferences);

@@ -39,6 +39,7 @@ struct ExtensionStoredConnection {
     QByteArray fingerprint;
     ExtensionConnectionStatus status;
     bool removed = false;
+    QByteArray accountHash;
 };
 struct ExtensionConnectionOperation {
     enum class Kind { Load, Open, Remove, Work, ConsumeWake, MigrateFingerprint };

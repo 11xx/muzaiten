@@ -325,12 +325,13 @@ public:
         if (!query.isNull(5)) row.status.work.pending = query.value(5).toInt();
         if (!query.isNull(6)) row.status.work.unknown = query.value(6).toInt();
         row.status.work.nextWakeMs = query.value(7).toLongLong();
+        row.accountHash = query.value(8).toByteArray();
         return row;
     }
     bool loadConnections(const QString &extension, QVector<ExtensionStoredConnection> &result)
     {
         QSqlQuery query(db);
-        const QString columns = QStringLiteral("SELECT extension_id,fingerprint,id,generation,retired,pending,unknown,wake_ms FROM connections");
+        const QString columns = QStringLiteral("SELECT extension_id,fingerprint,id,generation,retired,pending,unknown,wake_ms,account_hash FROM connections");
         if (extension.isEmpty()) query.prepare(columns);
         else {
             query.prepare(columns + QStringLiteral(" WHERE extension_id=?"));

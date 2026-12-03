@@ -7382,7 +7382,29 @@ muzaiten::runtime::SourceAvailability AppCore::serviceAvailability(const muzaite
     Q_ASSERT(thread() == QThread::currentThread());
     const auto index = m_catalogueOwner ? m_catalogueOwner->sourceIndex() : nullptr;
     const auto routing = serviceRouting();
-    return muzaiten::runtime::populateServiceAvailability(index, window, *routing, std::move(base));
+    std::optional<muzaiten::domain::CoreStore> openedCore;
+    if (index && m_selectedHistory) {
+        bool needsOwnerLookup = false;
+        for (const auto &slot : window) {
+            if (!slot) continue;
+            const auto group = index->find(slot->recording);
+            if (!group) continue;
+            for (const auto &source : group->sources) {
+                const auto *address = std::get_if<muzaiten::domain::ListingSourceAddress>(&source.address);
+                if (address && address->accountScoped && !base.listings.contains(source.accepted.id)) {
+                    needsOwnerLookup = true;
+                    break;
+                }
+            }
+            if (needsOwnerLookup) break;
+        }
+        if (needsOwnerLookup) {
+            if (auto opened = muzaiten::domain::CoreStore::open(m_selectedHistory->corePath()))
+                openedCore.emplace(std::move(*opened));
+        }
+    }
+    return muzaiten::runtime::populateServiceAvailability(
+        index, window, *routing, std::move(base), openedCore ? &*openedCore : nullptr);
 }
 
 muzaiten::runtime::SourceDecisions AppCore::playbackSources(const muzaiten::runtime::SourceWindow &window,

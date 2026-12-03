@@ -1,5 +1,6 @@
 #include "runtime/PlaybackSources.h"
 
+#include "domain/CoreStore.h"
 #include "extensions/ServiceRouting.h"
 
 #include <algorithm>
@@ -127,7 +128,8 @@ SourceAvailability populateServiceAvailability(
     const std::shared_ptr<const domain::SourceIndex> &index,
     const SourceWindow &window,
     const ServiceRoutingTable &routing,
-    SourceAvailability base)
+    SourceAvailability base,
+    const domain::CoreStore *core)
 {
     if (!index) return base;
     for (const auto &slot : window) {
@@ -155,8 +157,17 @@ SourceAvailability populateServiceAvailability(
                 if (!route.connection.empty())
                     entry.bound.emplace(route.connection, route);
             } else {
+                if (!core) continue;
+                const auto owner = core->listingObservationOwner(source.accepted.id);
+                if (!owner) continue;
+                QString ownerExt;
+                QString ownerAccount;
+                if (*owner) {
+                    ownerExt = QString::fromStdString((*owner)->extension);
+                    ownerAccount = QString::fromStdString((*owner)->account);
+                }
                 const QString instance = address->instance ? QString::fromStdString(*address->instance) : QString{};
-                const auto routed = routing.routeAccountListing(service, key, {}, {}, instance);
+                const auto routed = routing.routeAccountListing(service, key, ownerExt, ownerAccount, instance);
                 if (routed.status != ServiceRouteResult::Status::Routed || routed.connectionId.isEmpty()) continue;
                 ListingRoute route;
                 route.connection = routed.connectionId.toStdString();

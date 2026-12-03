@@ -22,6 +22,8 @@ struct ExtensionRouteEntry {
     QStringList services;
     QVector<ExtensionServiceItem> serviceItems;
     QString activeConnectionId;
+    QString activeAccountId;
+    QStringList activeAccountConnectionIds;
 
     bool isEligibleForPlayback() const { return valid && enabled && grantedMediaResolve; }
     bool isDisabledPlaybackProvider() const { return valid && declaresMediaResolve && !isEligibleForPlayback(); }

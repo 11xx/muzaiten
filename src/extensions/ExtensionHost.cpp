@@ -513,15 +513,34 @@ public:
             row.usesConnections = row.enabled && status.granted.contains(QStringLiteral("connections"));
             row.services = status.services;
             row.serviceItems = status.serviceItems;
+            const ExtensionStoredConnection *activeConn = nullptr;
             if (!entry.removing) {
                 if (entry.binding && !entry.binding->id.isEmpty()) {
                     row.activeConnectionId = entry.binding->id;
+                    for (const auto &conn : entry.connections) {
+                        if (conn.status.ref.id == entry.binding->id) {
+                            activeConn = &conn;
+                            break;
+                        }
+                    }
                 } else if (!entry.reopenRejected) {
                     if (const auto *conn = currentConnection(entry);
                         conn && conn->fingerprint == entry.manifest.fingerprint && !conn->status.ref.id.isEmpty()) {
                         row.activeConnectionId = conn->status.ref.id;
+                        activeConn = conn;
                     }
                 }
+            }
+            if (activeConn && !activeConn->accountHash.isEmpty()) {
+                row.activeAccountId = QString::fromLatin1(activeConn->accountHash.toHex());
+                QStringList accountConnIds;
+                for (const auto &conn : entry.connections) {
+                    if (!conn.status.ref.id.isEmpty() && conn.accountHash == activeConn->accountHash)
+                        accountConnIds.append(conn.status.ref.id);
+                }
+                std::ranges::sort(accountConnIds);
+                accountConnIds.erase(std::ranges::unique(accountConnIds).begin(), accountConnIds.end());
+                row.activeAccountConnectionIds = std::move(accountConnIds);
             }
             for (const QString &svc : row.services) allServices.insert(svc);
             rows.append(std::move(row));

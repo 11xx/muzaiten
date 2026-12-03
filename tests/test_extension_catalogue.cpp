@@ -4631,6 +4631,26 @@ for raw in sys.stdin:
             if (!instance.empty()) md::setMember(body, "instance", md::stringValue(instance));
             return domain::CatalogueItem{md::RecordKind::Listing, md::encodeRecord(body)};
         };
+        std::string origin;
+        {
+            const auto openedCore = domain::CoreStore::open(*corePath);
+            QVERIFY(openedCore.has_value());
+            const auto inst = openedCore->installation();
+            QVERIFY(inst.has_value());
+            origin = inst->writerOrigin;
+        }
+        const auto makeListingOf = [&](const std::string &lstId, const std::string &recId, std::string_view state) {
+            md::Value body{md::Value::Map{}};
+            md::setMember(body, "id", md::stringValue(md::TypeId::mint("link").format()));
+            md::setMember(body, "origin", md::stringValue(origin));
+            md::setMember(body, "from", md::stringValue(lstId));
+            md::setMember(body, "relation", md::stringValue("listing-of"));
+            md::setMember(body, "to", md::stringValue(recId));
+            md::setMember(body, "state", md::stringValue(state));
+            md::setMember(body, "at", md::Value{std::uint64_t{1000}});
+            md::setMember(body, "supersedes", md::Value{md::Value::Array{}});
+            return domain::CatalogueItem{md::RecordKind::Link, md::encodeRecord(body)};
+        };
         const auto makeOccurrence = [](std::string_view title, const std::string &recId,
             const std::string &boundListing) {
             md::Value display{md::Value::Map{}};
@@ -4659,6 +4679,7 @@ for raw in sys.stdin:
                 makeRec(recA, "Account A Private Track"),
                 makeListing(lstA, "youtube-music", "acct-a-secret-key", "account",
                     (extId + u"/"_s + connA + u"/recording/recording"_s).toStdString()),
+                makeListingOf(lstA, recA, "accepted"),
                 makeRec(recMissingOwner, "Missing Owner Account Track"),
                 makeListing(lstMissingOwner, extId.toStdString(), "missing-owner-key", "account"),
                 makeRec(recLegacy, "Legacy Profile Sentinel Track"),
@@ -4677,27 +4698,29 @@ for raw in sys.stdin:
 
         // Record durable ops_observation_identity ownership rows for lstA (matching connA) and
         // lstMismatch (connA in observation owner vs other-conn in instance) to exercise CoreStore::listingObservationOwner.
-        {
+        const auto insertObservationOwner = [&](const std::string &lstId, const QString &ownerConn, const char *keyStr) {
+            bool flushed = false;
+            owner.flush(nullptr, [&](bool) { flushed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return flushed; }, 5000));
             sqlite3 *rawDb = nullptr;
             QCOMPARE(sqlite3_open_v2(corePath->filePath().toUtf8().constData(), &rawDb, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
             const auto closeRaw = qScopeGuard([&] { sqlite3_close(rawDb); });
-            auto insertObs = [&](const std::string &lstId, const char *keyStr) {
-                sqlite3_stmt *stmt = nullptr;
-                QCOMPARE(sqlite3_prepare_v2(rawDb,
-                    "INSERT INTO ops_observation_identity(extension,account,service,item,opaque_key,subject_kind,record_kind,public_id) "
-                    "VALUES(?1,?2,'youtube-music','recording',?3,0,'listing',?4)", -1, &stmt, nullptr), SQLITE_OK);
-                const auto extUtf8 = extId.toUtf8();
-                const auto connUtf8 = connA.toUtf8();
-                QCOMPARE(sqlite3_bind_text(stmt, 1, extUtf8.constData(), extUtf8.size(), SQLITE_TRANSIENT), SQLITE_OK);
-                QCOMPARE(sqlite3_bind_text(stmt, 2, connUtf8.constData(), connUtf8.size(), SQLITE_TRANSIENT), SQLITE_OK);
-                QCOMPARE(sqlite3_bind_text(stmt, 3, keyStr, -1, SQLITE_TRANSIENT), SQLITE_OK);
-                QCOMPARE(sqlite3_bind_text(stmt, 4, lstId.c_str(), static_cast<int>(lstId.size()), SQLITE_TRANSIENT), SQLITE_OK);
-                QCOMPARE(sqlite3_step(stmt), SQLITE_DONE);
-                sqlite3_finalize(stmt);
-            };
-            insertObs(lstA, "acct-a-secret-key");
-            insertObs(lstMismatch, "mismatch-key");
-        }
+            QCOMPARE(sqlite3_busy_timeout(rawDb, 5000), SQLITE_OK);
+            sqlite3_stmt *stmt = nullptr;
+            QCOMPARE(sqlite3_prepare_v2(rawDb,
+                "INSERT INTO ops_observation_identity(extension,account,service,item,opaque_key,subject_kind,record_kind,public_id) "
+                "VALUES(?1,?2,'youtube-music','recording',?3,0,'listing',?4)", -1, &stmt, nullptr), SQLITE_OK);
+            const auto extUtf8 = extId.toUtf8();
+            const auto connUtf8 = ownerConn.toUtf8();
+            QCOMPARE(sqlite3_bind_text(stmt, 1, extUtf8.constData(), extUtf8.size(), SQLITE_TRANSIENT), SQLITE_OK);
+            QCOMPARE(sqlite3_bind_text(stmt, 2, connUtf8.constData(), connUtf8.size(), SQLITE_TRANSIENT), SQLITE_OK);
+            QCOMPARE(sqlite3_bind_text(stmt, 3, keyStr, -1, SQLITE_TRANSIENT), SQLITE_OK);
+            QCOMPARE(sqlite3_bind_text(stmt, 4, lstId.c_str(), static_cast<int>(lstId.size()), SQLITE_TRANSIENT), SQLITE_OK);
+            QCOMPARE(sqlite3_step(stmt), SQLITE_DONE);
+            sqlite3_finalize(stmt);
+        };
+        insertObservationOwner(lstA, connA, "acct-a-secret-key");
+        insertObservationOwner(lstMismatch, connA, "mismatch-key");
 
         std::string playlistId;
         {
@@ -4764,6 +4787,8 @@ for raw in sys.stdin:
 
         // Phase 1: Account A signed in -> A's listing carries connA pin and resolves normally on connA.
         const auto routingA = host.serviceRouting();
+        const QString accountIdA = routingA->extension(extId)->activeAccountId;
+        QVERIFY(!accountIdA.isEmpty());
         const auto snapA = readSnap(routingA);
         QVERIFY(snapA.has_value());
         const auto itemsA = snapA->items.value(snapA->playlists.first().id);
@@ -4801,11 +4826,57 @@ for raw in sys.stdin:
             QVERIFY2(resolved->ok() && resolved->value.has_value(),
                 qPrintable(resolved->error.code + u": "_s + resolved->error.message));
             QCOMPARE(resolved->value->connectionId, connA);
+            QCOMPARE(resolved->value->connectionGeneration, qint64(1));
             const auto log = readResolveLog();
             QCOMPARE(log.size(), 1);
             QCOMPARE(log[0].value(u"connection"_s).toString(), connA);
+            QCOMPARE(log[0].value(u"generation"_s).toInteger(), qint64(1));
             QCOMPARE(log[0].value(u"item"_s).toString(), u"acct-a-secret-key"_s);
             QCOMPARE(log[0].value(u"listing"_s).toString(), QString::fromStdString(lstA));
+        }
+
+        // Phase 1b: Reconnect Account A (same account -> same connA, generation advances to 2) ->
+        // the original stored row still resolves through A's reopened connection.
+        {
+            std::optional<Async::Result<ActionResult>> reconnected;
+            host.invokeAction(extId, u"switch"_s, {{u"account"_s, u"acct-A"_s}},
+                [&](auto r) { reconnected = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return reconnected.has_value(); }, 5000));
+            QVERIFY2(reconnected->ok() || reconnected->error.code == u"stale_connection"_s,
+                qPrintable(reconnected->error.code + u": "_s + reconnected->error.message));
+            QVERIFY(QTest::qWaitFor([&] {
+                for (const auto &st : host.extensions()) {
+                    if (st.id != extId) continue;
+                    for (const auto &c : st.connections) {
+                        if (c.connected && !c.retired && c.ref.id == connA && c.ref.generation == 2)
+                            return true;
+                    }
+                }
+                return false;
+            }, 5000));
+            const auto snapReopen = readSnap(host.serviceRouting());
+            QVERIFY(snapReopen.has_value());
+            const auto itemsReopen = snapReopen->items.value(snapReopen->playlists.first().id);
+            QCOMPARE(itemsReopen[0].status, PlaylistItemStatus::Matched);
+            QCOMPARE(itemsReopen[0].trackPath, (MediaRef{extId, u"acct-a-secret-key"_s}.toUri()));
+            const Track trackReopen = snapReopen->tracks.value(itemsReopen[0].occurrenceId);
+            QCOMPARE(trackReopen.extensionConnectionId, connA);
+            QCOMPARE(trackReopen.extensionListingId, QString::fromStdString(lstA));
+
+            std::optional<Async::Result<PlayableSource>> resolved;
+            host.resolver().resolve(trackReopen, ResolvePurpose::Play, QualityPolicy{},
+                [&](auto r) { resolved = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return resolved.has_value(); }, 5000));
+            QVERIFY2(resolved->ok() && resolved->value.has_value(),
+                qPrintable(resolved->error.code + u": "_s + resolved->error.message));
+            QCOMPARE(resolved->value->connectionId, connA);
+            QCOMPARE(resolved->value->connectionGeneration, qint64(2));
+            const auto log = readResolveLog();
+            QCOMPARE(log.size(), 2);
+            QCOMPARE(log[1].value(u"connection"_s).toString(), connA);
+            QCOMPARE(log[1].value(u"generation"_s).toInteger(), qint64(2));
+            QCOMPARE(log[1].value(u"item"_s).toString(), u"acct-a-secret-key"_s);
+            QCOMPARE(log[1].value(u"listing"_s).toString(), QString::fromStdString(lstA));
         }
 
         // Phase 2: Switch to Account B -> A's listing reports AccountNotSignedIn and nothing reaches B.
@@ -4827,6 +4898,7 @@ for raw in sys.stdin:
         }, 5000));
         QVERIFY(routingSpy.count() >= 1);
         QCOMPARE(host.serviceRouting()->extension(extId)->activeConnectionId, connB);
+        QVERIFY(host.serviceRouting()->extension(extId)->activeAccountId != accountIdA);
 
         const auto snapB = readSnap(host.serviceRouting());
         QVERIFY(snapB.has_value());
@@ -4839,6 +4911,49 @@ for raw in sys.stdin:
         QCOMPARE(itemsB[0].routeIssue.connectionId, connA);
         QVERIFY(!itemsB[0].routeIssue.message.isEmpty());
         QVERIFY(!snapB->tracks.contains(itemsB[0].occurrenceId));
+
+        // PlaybackSources alternative ownership witness:
+        // Admit an accepted private listing-of source whose listing instance names active B (connB)
+        // while its persisted ops_observation_identity owner is A (connA). Under B, neither the
+        // mismatched alternative nor A's own private alternative (recA -> lstA) is eligible.
+        const std::string recAltMismatch = md::TypeId::mint("recording").format();
+        const std::string lstAltMismatch = md::TypeId::mint("listing").format();
+        {
+            domain::AdmitCatalogue batch;
+            batch.carrier = md::Carrier::Mhm;
+            batch.records = {
+                makeRec(recAltMismatch, "Mismatched Alternative Track"),
+                makeListing(lstAltMismatch, "youtube-music", "alt-mismatch-key", "account",
+                    (extId + u"/"_s + connB + u"/recording/recording"_s).toStdString()),
+                makeListingOf(lstAltMismatch, recAltMismatch, "accepted"),
+            };
+            std::optional<domain::CoreResult<domain::CoreCommandOutcome>> committed;
+            QVERIFY(owner.submit(nullptr, domain::CoreCommand{"s1-seed-alt-mismatch", std::move(batch), {}},
+                [&](auto res) { committed = std::move(res); }).has_value());
+            QVERIFY(QTest::qWaitFor([&] { return committed.has_value(); }, 5000));
+            QVERIFY2(committed->has_value(), committed->has_value() ? "" : committed->error().detail.c_str());
+            insertObservationOwner(lstAltMismatch, connA, "alt-mismatch-key");
+        }
+        {
+            namespace rt = muzaiten::runtime;
+            const auto openedCore = domain::CoreStore::open(*corePath);
+            QVERIFY(openedCore.has_value());
+            const rt::SourceWindow mismatchWin{rt::SourceOccurrence{"alt-mismatch", recAltMismatch, {}, {}}, {}, {}};
+            const auto availMismatch = rt::populateServiceAvailability(
+                owner.sourceIndex(), mismatchWin, *host.serviceRouting(), {}, &*openedCore);
+            QVERIFY(!availMismatch.listings.contains(lstAltMismatch));
+            const auto decMismatch = rt::decideSources(owner.sourceIndex(), mismatchWin, availMismatch, {});
+            QVERIFY(decMismatch[0].has_value());
+            QCOMPARE(decMismatch[0]->reason, rt::SourceReason::Unavailable);
+
+            const rt::SourceWindow recAWin{rt::SourceOccurrence{"alt-a-under-b", recA, {}, {}}, {}, {}};
+            const auto availAUnderB = rt::populateServiceAvailability(
+                owner.sourceIndex(), recAWin, *host.serviceRouting(), {}, &*openedCore);
+            QVERIFY(!availAUnderB.listings.contains(lstA));
+            const auto decAUnderB = rt::decideSources(owner.sourceIndex(), recAWin, availAUnderB, {});
+            QVERIFY(decAUnderB[0].has_value());
+            QCOMPARE(decAUnderB[0]->reason, rt::SourceReason::Unavailable);
+        }
 
         // Attempting to resolve the stale trackA (captured while A was signed in) fails closed with
         // stale_connection and dispatches ZERO media.resolve requests carrying A's key or listing ID to B.
@@ -4867,7 +4982,7 @@ for raw in sys.stdin:
 
         {
             const auto log = readResolveLog();
-            QCOMPARE(log.size(), 2);
+            QCOMPARE(log.size(), 3);
             for (const auto &entry : log) {
                 if (entry.value(u"connection"_s).toString() == connB) {
                     QVERIFY(entry.value(u"item"_s).toString() != u"acct-a-secret-key"_s);
@@ -4876,27 +4991,9 @@ for raw in sys.stdin:
             }
         }
 
-        // Phase 3: Switching routing back to connA restores Matched projection with connA pin;
-        // signed-out legacy sentinel reports AccountNotSignedIn; switching live helper back to acct-A
-        // mints a fresh connection connA2 (protocol retires connA on account switch) whose own listing resolves.
-        {
-            const auto snapBack = readSnap(routingA);
-            QVERIFY(snapBack.has_value());
-            const auto itemsBack = snapBack->items.value(snapBack->playlists.first().id);
-            QCOMPARE(itemsBack[0].status, PlaylistItemStatus::Matched);
-            QCOMPARE(itemsBack[0].trackPath, (MediaRef{extId, u"acct-a-secret-key"_s}.toUri()));
-            QCOMPARE(itemsBack[0].routeIssue.kind, ListingRouteFailure::Kind::None);
-            QCOMPARE(snapBack->tracks.value(itemsBack[0].occurrenceId).extensionConnectionId, connA);
-        }
-        {
-            ExtensionRouteEntry signedOutEntry = *routingA->extension(extId);
-            signedOutEntry.activeConnectionId.clear();
-            const auto signedOutTable = ServiceRoutingTable::build({signedOutEntry});
-            const auto legacySignedOut = signedOutTable->routeAccountListing(
-                extId, u"legacy-sentinel-key"_s, extId, u"media"_s, extId + u"/media/recording/recording"_s);
-            QCOMPARE(legacySignedOut.status, ServiceRouteResult::Status::AccountNotSignedIn);
-            QVERIFY(legacySignedOut.uri.isEmpty());
-        }
+        // Phase 3: Switch live helper back from B -> A (minting a fresh connection ID connA2 for the
+        // same stable account A). Re-reading the ORIGINAL stored row lstA through a fresh LibraryReader
+        // snapshot using live host.serviceRouting() must match and play pinned to connA2.
         {
             std::optional<Async::Result<ActionResult>> switchedBack;
             host.invokeAction(extId, u"switch"_s, {{u"account"_s, u"acct-A"_s}},
@@ -4904,27 +5001,103 @@ for raw in sys.stdin:
             QVERIFY(QTest::qWaitFor([&] { return switchedBack.has_value(); }, 5000));
             QVERIFY2(switchedBack->ok() || switchedBack->error.code == u"stale_connection"_s,
                 qPrintable(switchedBack->error.code + u": "_s + switchedBack->error.message));
-            QString connA2;
-            QVERIFY(QTest::qWaitFor([&] {
-                connA2 = host.activeConnectionId(extId);
-                return !connA2.isEmpty() && connA2 != connB;
-            }, 5000));
-            Track trackA2;
-            trackA2.path = MediaRef{extId, u"acct-a-rebound"_s}.toUri();
-            trackA2.extensionConnectionId = connA2;
+        }
+        QString connA2;
+        QVERIFY(QTest::qWaitFor([&] {
+            connA2 = host.activeConnectionId(extId);
+            return !connA2.isEmpty() && connA2 != connB && connA2 != connA;
+        }, 5000));
+        QCOMPARE(host.serviceRouting()->extension(extId)->activeConnectionId, connA2);
+        QCOMPARE(host.serviceRouting()->extension(extId)->activeAccountId, accountIdA);
+
+        {
+            const auto snapBack = readSnap(host.serviceRouting());
+            QVERIFY(snapBack.has_value());
+            const auto itemsBack = snapBack->items.value(snapBack->playlists.first().id);
+            QCOMPARE(itemsBack.size(), 4);
+            QCOMPARE(itemsBack[0].status, PlaylistItemStatus::Matched);
+            QCOMPARE(itemsBack[0].trackPath, (MediaRef{extId, u"acct-a-secret-key"_s}.toUri()));
+            QCOMPARE(itemsBack[0].routeIssue.kind, ListingRouteFailure::Kind::None);
+            QVERIFY(snapBack->tracks.contains(itemsBack[0].occurrenceId));
+            const Track trackAReturned = snapBack->tracks.value(itemsBack[0].occurrenceId);
+            QCOMPARE(trackAReturned.extensionListingId, QString::fromStdString(lstA));
+            QCOMPARE(trackAReturned.extensionConnectionId, connA2);
+
             std::optional<Async::Result<PlayableSource>> okA2;
-            host.resolver().resolve(trackA2, ResolvePurpose::Play, QualityPolicy{},
+            host.resolver().resolve(trackAReturned, ResolvePurpose::Play, QualityPolicy{},
                 [&](auto r) { okA2 = std::move(r); });
             QVERIFY(QTest::qWaitFor([&] { return okA2.has_value(); }, 5000));
             QVERIFY2(okA2->ok() && okA2->value.has_value(),
                 qPrintable(okA2->error.code + u": "_s + okA2->error.message));
             QCOMPARE(okA2->value->connectionId, connA2);
+
+            const auto log = readResolveLog();
+            QCOMPARE(log.size(), 4);
+            QCOMPARE(log[3].value(u"connection"_s).toString(), connA2);
+            QCOMPARE(log[3].value(u"item"_s).toString(), u"acct-a-secret-key"_s);
+            QCOMPARE(log[3].value(u"listing"_s).toString(), QString::fromStdString(lstA));
+
+            // Request-time stale connection rejection still blocks the earlier Phase 1 Track (connA).
+            std::optional<Async::Result<PlayableSource>> staleBlocked;
+            host.resolver().resolve(trackA, ResolvePurpose::Play, QualityPolicy{},
+                [&](auto r) { staleBlocked = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return staleBlocked.has_value(); }, 5000));
+            QVERIFY(!staleBlocked->ok());
+            QCOMPARE(staleBlocked->error.code, u"stale_connection"_s);
+            QCOMPARE(readResolveLog().size(), 4);
+        }
+
+        // PlaybackSources under returned Account A (connA2): A's own private alternative (lstA)
+        // resolves pinned to connA2, the mismatched alternative stays Unavailable, and omitting
+        // CoreStore fails closed for account-scoped alternatives.
+        {
+            namespace rt = muzaiten::runtime;
+            const auto openedCore = domain::CoreStore::open(*corePath);
+            QVERIFY(openedCore.has_value());
+
+            const rt::SourceWindow recAWin{rt::SourceOccurrence{"alt-a-returned", recA, {}, {}}, {}, {}};
+            const auto availA = rt::populateServiceAvailability(
+                owner.sourceIndex(), recAWin, *host.serviceRouting(), {}, &*openedCore);
+            const auto decA = rt::decideSources(owner.sourceIndex(), recAWin, availA, {});
+            QVERIFY(decA[0].has_value());
+            QCOMPARE(decA[0]->reason, rt::SourceReason::ServiceAlternative);
+            QVERIFY(decA[0]->actual != nullptr);
+            QCOMPARE(decA[0]->actual->accepted.id, lstA);
+            QCOMPARE(decA[0]->connection, std::optional<std::string>(connA2.toStdString()));
+            QCOMPARE(decA[0]->extensionId, std::optional<std::string>(extId.toStdString()));
+
+            const auto availNoCore = rt::populateServiceAvailability(
+                owner.sourceIndex(), recAWin, *host.serviceRouting());
+            QVERIFY(!availNoCore.listings.contains(lstA));
+
+            const rt::SourceWindow mismatchWin{rt::SourceOccurrence{"alt-mismatch-under-a", recAltMismatch, {}, {}}, {}, {}};
+            const auto availMismatch = rt::populateServiceAvailability(
+                owner.sourceIndex(), mismatchWin, *host.serviceRouting(), {}, &*openedCore);
+            QVERIFY(!availMismatch.listings.contains(lstAltMismatch));
+            const auto decMismatch = rt::decideSources(owner.sourceIndex(), mismatchWin, availMismatch, {});
+            QVERIFY(decMismatch[0].has_value());
+            QCOMPARE(decMismatch[0]->reason, rt::SourceReason::Unavailable);
+        }
+
+        // Signed-out legacy sentinel reports AccountNotSignedIn.
+        {
+            ExtensionRouteEntry signedOutEntry = *host.serviceRouting()->extension(extId);
+            signedOutEntry.activeConnectionId.clear();
+            signedOutEntry.activeAccountId.clear();
+            signedOutEntry.activeAccountConnectionIds.clear();
+            const auto signedOutTable = ServiceRoutingTable::build({signedOutEntry});
+            const auto legacySignedOut = signedOutTable->routeAccountListing(
+                extId, u"legacy-sentinel-key"_s, extId, u"media"_s, extId + u"/media/recording/recording"_s);
+            QCOMPARE(legacySignedOut.status, ServiceRouteResult::Status::AccountNotSignedIn);
+            QVERIFY(legacySignedOut.uri.isEmpty());
         }
     }
 
     // ExtensionCatalogueView preserves the manifest-declared service across both cold
     // first-page arrival (pending detail open) and warm resume (remembered detail) even
     // when the browse page returns items under the primary service (youtube-music vs youtube/channel).
+    // Drives four live detail replies through RuntimeFixture and an offline helper process
+    // using signal-driven waits (no fixed sleeps; runtime and helper startup bound total cost).
     void catalogueDetailPreservesDeclaredServiceAcrossPageAndResume()
     {
         namespace domain = muzaiten::domain;
@@ -5046,37 +5219,45 @@ for raw in sys.stdin:
             else qputenv("MUZAITEN_STATE_ROOT", oldRoot.toUtf8());
         });
 
-        const auto generation = domain::GenerationId::mint();
-        const auto historyPath = domain::HistoryPath::checked(AppPaths::resolveProfile(), generation);
-        QVERIFY(historyPath.has_value());
-        {
-            std::optional<domain::CoreResult<void>> ready;
-            domain::DomainCoordinator seed(*historyPath, domain::DomainOpen::InitializePair,
-                [&](auto result) { ready = std::move(result); });
-            QTRY_VERIFY(ready && *ready);
-            bool closed = false;
-            seed.close([&] { closed = true; });
-            QTRY_VERIFY(closed);
-        }
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000), qPrintable(runtime.startupError()));
+        auto *extHost = runtime.core().extensionHost();
+        QVERIFY(extHost != nullptr);
 
-        NavigationFixture desktop([] { return new RuntimeTest::InertPlayback; });
-        QVERIFY2(desktop.start({}, 10000, &generation), qPrintable(desktop.startupError()));
-        AppCore &core = desktop.core();
-        QTRY_VERIFY(core.extensionHost()->handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool());
-        QVERIFY(core.extensionHost()->setEnabled(extId, true));
-        QVERIFY(core.extensionHost()->handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
-        QTRY_VERIFY([&] {
-            for (const auto &st : core.extensionHost()->extensions()) {
+        auto waitSignal = [](auto *sender, auto signal, auto &&pred, int timeoutMs = 5000) -> bool {
+            if (pred()) return true;
+            QEventLoop loop;
+            QTimer timer;
+            timer.setSingleShot(true);
+            QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+            const auto conn = QObject::connect(sender, signal, &loop, [&] {
+                if (pred()) loop.quit();
+            });
+            timer.start(timeoutMs);
+            loop.exec();
+            QObject::disconnect(conn);
+            return pred();
+        };
+
+        auto isCatalogueReady = [&] {
+            for (const auto &st : extHost->extensions()) {
                 if (st.id != extId) continue;
                 return std::ranges::any_of(st.readiness, [](const auto &r) {
                     return r.capability == u"catalogue"_s && r.state == ExtensionReadiness::State::Ready;
                 });
             }
             return false;
-        }());
+        };
+
+        QVERIFY(waitSignal(extHost, &ExtensionHost::extensionsChanged, [&] {
+            return extHost->handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+        }));
+        QVERIFY(extHost->setEnabled(extId, true));
+        QVERIFY(extHost->handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QVERIFY(waitSignal(extHost, &ExtensionHost::extensionsChanged, isCatalogueReady));
 
         ExtensionStatus extStatus;
-        for (const auto &st : core.extensionHost()->extensions()) {
+        for (const auto &st : extHost->extensions()) {
             if (st.id == extId) { extStatus = st; break; }
         }
         QCOMPARE(extStatus.id, extId);
@@ -5093,21 +5274,31 @@ for raw in sys.stdin:
             return rows;
         };
 
-        ExtensionCatalogueView view(desktop.client(), nullptr);
-        view.setExtensions(core.extensionHost()->extensions());
+        ExtensionCatalogueView view(&runtime.client(), nullptr);
+        view.setExtensions(extHost->extensions());
+
+        int detailUpdates = 0;
+        int failedUpdates = 0;
+        QObject tracker;
+        QObject::connect(&runtime.client(), &CoreClient::catalogueUpdated, &tracker,
+            [&](const ExtensionCatalogue::Update &u) {
+                if (!u.reply.ok()) {
+                    ++failedUpdates;
+                } else if (u.reply.value && std::holds_alternative<ExtensionCatalogue::Item>(u.reply.value->content)) {
+                    ++detailUpdates;
+                }
+            });
 
         // Step 1: Cold openItemDetail enqueues pending detail, receives first page with youtube-music items,
         // and must still send catalogue.detail with youtube/channel.
         view.openItemDetail(extStatus, SubjectKind::Artist, u"UCuAXFkgsw1L7xaCfnd5JJOw"_s, u"Channel Artist"_s);
-        QTRY_COMPARE(readDetailLog().size(), 1);
-        QTRY_VERIFY([&] {
-            for (auto *lbl : view.findChildren<QLabel *>()) {
-                if (lbl->text() == u"Channel Artist"_s) return true;
-            }
-            return false;
-        }());
+        QVERIFY(waitSignal(&runtime.client(), &CoreClient::catalogueUpdated, [&] { return detailUpdates >= 1; }));
+        QVERIFY(std::ranges::any_of(view.findChildren<QLabel *>(), [](QLabel *lbl) {
+            return lbl->text() == u"Channel Artist"_s;
+        }));
         {
             const auto log = readDetailLog();
+            QCOMPARE(log.size(), 1);
             QCOMPARE(log[0].value(u"service"_s).toString(), u"youtube"_s);
             QCOMPARE(log[0].value(u"item"_s).toString(), u"channel"_s);
             QCOMPARE(log[0].value(u"key"_s).toString(), u"UCuAXFkgsw1L7xaCfnd5JJOw"_s);
@@ -5118,48 +5309,76 @@ for raw in sys.stdin:
         // cold resume must preserve youtube/channel.
         view.suspend();
         {
-            QSignalSpy updateSpy(desktop.client(), &CoreClient::catalogueUpdated);
+            const int failuresBefore = failedUpdates;
             std::optional<Async::Result<ActionResult>> dipped;
-            core.extensionHost()->invokeAction(extId, u"set-readiness"_s, {{u"text"_s, u"unavailable"_s}},
-                [&](auto r) { dipped = std::move(r); });
-            QTRY_VERIFY(dipped.has_value() && dipped->ok());
-            QTRY_VERIFY(updateSpy.count() >= 1);
+            QEventLoop dipLoop;
+            QTimer dipTimer;
+            dipTimer.setSingleShot(true);
+            QObject::connect(&dipTimer, &QTimer::timeout, &dipLoop, &QEventLoop::quit);
+            const auto dipReady = [&] { return failedUpdates > failuresBefore && dipped.has_value() && dipped->ok(); };
+            const auto dipConn = QObject::connect(&runtime.client(), &CoreClient::catalogueUpdated, &dipLoop, [&] {
+                if (dipReady()) dipLoop.quit();
+            });
+            extHost->invokeAction(extId, u"set-readiness"_s, {{u"text"_s, u"unavailable"_s}},
+                [&](auto r) {
+                    dipped = std::move(r);
+                    if (dipReady()) dipLoop.quit();
+                });
+            if (!dipReady()) {
+                dipTimer.start(5000);
+                dipLoop.exec();
+            }
+            QObject::disconnect(dipConn);
+            QVERIFY(dipReady());
 
             std::optional<Async::Result<ActionResult>> restored;
-            core.extensionHost()->invokeAction(extId, u"set-readiness"_s, {{u"text"_s, u"ready"_s}},
-                [&](auto r) { restored = std::move(r); });
-            QTRY_VERIFY(restored.has_value() && restored->ok());
-            QTRY_VERIFY([&] {
-                for (const auto &st : core.extensionHost()->extensions()) {
-                    if (st.id != extId) continue;
-                    return std::ranges::any_of(st.readiness, [](const auto &r) {
-                        return r.capability == u"catalogue"_s && r.state == ExtensionReadiness::State::Ready;
-                    });
-                }
-                return false;
-            }());
+            QEventLoop restoreLoop;
+            QTimer restoreTimer;
+            restoreTimer.setSingleShot(true);
+            QObject::connect(&restoreTimer, &QTimer::timeout, &restoreLoop, &QEventLoop::quit);
+            const auto restoreReady = [&] { return isCatalogueReady() && restored.has_value() && restored->ok(); };
+            const auto restoreConn = QObject::connect(extHost, &ExtensionHost::extensionsChanged, &restoreLoop, [&] {
+                if (restoreReady()) restoreLoop.quit();
+            });
+            extHost->invokeAction(extId, u"set-readiness"_s, {{u"text"_s, u"ready"_s}},
+                [&](auto r) {
+                    restored = std::move(r);
+                    if (restoreReady()) restoreLoop.quit();
+                });
+            if (!restoreReady()) {
+                restoreTimer.start(5000);
+                restoreLoop.exec();
+            }
+            QObject::disconnect(restoreConn);
+            QVERIFY(restoreReady());
         }
         view.resumeOrOpen(extStatus, extStatus.destinations.first());
-        QTRY_COMPARE(readDetailLog().size(), 2);
+        QVERIFY(waitSignal(&runtime.client(), &CoreClient::catalogueUpdated, [&] { return detailUpdates >= 2; }));
 
         // Step 3: Warm cached-tab resume (m_ready && !m_route.isNull() with cached youtube-music browse items
         // inside resumeOrOpen) -> must also preserve youtube/channel.
-        ExtensionCatalogueView warmView(desktop.client(), nullptr);
+        ExtensionCatalogueView warmView(&runtime.client(), nullptr);
         ExtensionStatus staleStatus = extStatus;
         staleStatus.state = ExtensionStatus::State::Disabled;
         warmView.setExtensions({staleStatus});
+        int warmDetailUpdates = 0;
+        QObject warmTracker;
+        QObject::connect(&runtime.client(), &CoreClient::catalogueUpdated, &warmTracker,
+            [&](const ExtensionCatalogue::Update &u) {
+                if (u.reply.ok() && u.reply.value
+                    && std::holds_alternative<ExtensionCatalogue::Item>(u.reply.value->content)) {
+                    ++warmDetailUpdates;
+                }
+            });
         warmView.openItemDetail(staleStatus, SubjectKind::Artist, u"UCuAXFkgsw1L7xaCfnd5JJOw"_s, u"Channel Artist"_s);
-        QTRY_COMPARE(readDetailLog().size(), 3);
-        QTRY_VERIFY([&] {
-            for (auto *lbl : warmView.findChildren<QLabel *>()) {
-                if (lbl->text() == u"Channel Artist"_s) return true;
-            }
-            return false;
-        }());
+        QVERIFY(waitSignal(&runtime.client(), &CoreClient::catalogueUpdated, [&] { return warmDetailUpdates >= 1; }));
+        QVERIFY(std::ranges::any_of(warmView.findChildren<QLabel *>(), [](QLabel *lbl) {
+            return lbl->text() == u"Channel Artist"_s;
+        }));
         warmView.suspend();
         warmView.setExtensions({staleStatus});
         warmView.resumeOrOpen(staleStatus, staleStatus.destinations.first());
-        QTRY_COMPARE(readDetailLog().size(), 4);
+        QVERIFY(waitSignal(&runtime.client(), &CoreClient::catalogueUpdated, [&] { return warmDetailUpdates >= 2; }));
 
         {
             const auto log = readDetailLog();

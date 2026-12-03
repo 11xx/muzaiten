@@ -226,11 +226,19 @@ ServiceRouteResult ServiceRoutingTable::routeAccountListing(
         return routeToSpecificExtension(ext.id, service, key, {});
     }
 
-    if (!ext.usesConnections || ext.activeConnectionId.isEmpty() || ext.activeConnectionId != resolvedAccount) {
+    if (!ext.usesConnections || ext.activeConnectionId.isEmpty()) {
         return {ServiceRouteResult::Status::AccountNotSignedIn, ext.id, resolvedAccount, service, {}, {ext.id},
                 QStringLiteral("Sign in to the owning account in %1 to play this item.").arg(displayName)};
     }
-    return routeToSpecificExtension(ext.id, service, key, resolvedAccount);
+    const bool accountMatches = (!ext.activeAccountId.isEmpty()
+            && (resolvedAccount == ext.activeAccountId
+                || ext.activeAccountConnectionIds.contains(resolvedAccount)))
+        || (ext.activeAccountId.isEmpty() && ext.activeConnectionId == resolvedAccount);
+    if (!accountMatches) {
+        return {ServiceRouteResult::Status::AccountNotSignedIn, ext.id, resolvedAccount, service, {}, {ext.id},
+                QStringLiteral("Sign in to the owning account in %1 to play this item.").arg(displayName)};
+    }
+    return routeToSpecificExtension(ext.id, service, key, ext.activeConnectionId);
 }
 
 std::optional<ExtensionRouteEntry> ServiceRoutingTable::extension(const QString &extensionId) const
