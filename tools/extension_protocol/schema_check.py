@@ -347,6 +347,19 @@ def validate_registry(data: Any) -> dict[str, Any]:
                  "MISSING_HOST_BEHAVIOR", f"error {code!r} missing host_behavior")
         _require("detail_schema" in entry and (entry["detail_schema"] is None or isinstance(entry["detail_schema"], dict)),
                  "INVALID_DETAIL_SCHEMA", f"error {code!r} has invalid detail_schema")
+        if code in ("credential_expired", "credential_invalid"):
+            dschema = entry["detail_schema"]
+            _require(isinstance(dschema, dict), "INVALID_DETAIL_SCHEMA", f"error {code!r} must declare detail_schema")
+            _require(not dschema.get("optional_on_secrets_get"), "INVALID_DETAIL_SCHEMA",
+                     f"error {code!r} must always require credential and revision detail")
+            dfields = dschema.get("fields", {})
+            for req_field in ("credential", "revision"):
+                fspec = dfields.get(req_field)
+                _require(
+                    isinstance(fspec, dict) and fspec.get("type") == "string" and fspec.get("required") is True,
+                    "INVALID_DETAIL_SCHEMA",
+                    f"error {code!r} must require string detail field {req_field!r}",
+                )
         group_members_from_errors[group].append(code)
 
     error_groups = data["error_groups"]
@@ -542,6 +555,18 @@ def validate_registry(data: Any) -> dict[str, Any]:
         else:
             _require(name == f["wire_type"] and f["wire_name"] == "", "INVALID_FRAME_NAME",
                      f"frame {name!r} must match wire_type with empty wire_name")
+        if name == "notify:status":
+            pschema = f.get("payload_schema")
+            _require(isinstance(pschema, dict), "INVALID_FRAME_SCHEMA", "notify:status requires payload_schema")
+            opt_fields = pschema.get("optional_fields", [])
+            _require("credential" not in opt_fields, "INVALID_FRAME_SCHEMA",
+                     "notify:status must not mark credential as optional for needs-credential")
+            req_by_state = pschema.get("required_fields_for_state", {})
+            _require(
+                isinstance(req_by_state, dict) and "credential" in req_by_state.get("needs-credential", []),
+                "INVALID_FRAME_SCHEMA",
+                "notify:status must require credential for needs-credential state",
+            )
 
     for cname, cap in caps_by_name.items():
         _require(cap["notifications"] == sorted(expected_notifies[cname]),

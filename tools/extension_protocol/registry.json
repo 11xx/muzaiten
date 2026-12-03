@@ -426,8 +426,7 @@
             "required": true,
             "type": "string"
           }
-        },
-        "optional_on_secrets_get": true
+        }
       },
       "group": "service",
       "host_behavior": "Invalidate only the named credential revision and prompt refresh or re-entry; also returned by secrets.get when expires_at_ms blocks release."
@@ -852,9 +851,13 @@
           "unavailable"
         ],
         "optional_fields": [
-          "credential",
           "reason"
         ],
+        "required_fields_for_state": {
+          "needs-credential": [
+            "credential"
+          ]
+        },
         "root_states": [
           "needs-attention",
           "ready",

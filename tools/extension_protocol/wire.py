@@ -65,6 +65,9 @@ class PendingCall:
     is_bulk: bool
     credential_id: str | None = None
     credential_scope: str | None = None
+    credential_provision: str | None = None
+    credential_max_bytes: int | None = None
+    credential_undeclared: bool = False
     canceled: bool = False
     params: dict[str, Any] = field(default_factory=dict)
 
@@ -715,6 +718,9 @@ class WireSession:
         scope = _extract_scope(params)
         cred_id: str | None = None
         cred_scope: str | None = None
+        cred_provision: str | None = None
+        cred_max_bytes: int | None = None
+        cred_undeclared = False
 
         # Strict unknown-param enforcement where unknown_param_policy == "reject" (secrets.*)
         if method["unknown_param_policy"] == "reject":
@@ -724,7 +730,7 @@ class WireSession:
             extra_keys = set(params.keys()) - allowed_keys
             if extra_keys:
                 raise WireViolation("WIRE_UNKNOWN_PARAM_REJECTED",
-                                    f"unexpected parameter(s) on {method_name}: {sorted(extra_keys)}",
+                                    f"unexpected parameter(s) on {method_name}",
                                     method=method_name)
             cid = params.get("credential")
             if isinstance(cid, str):
@@ -732,10 +738,14 @@ class WireSession:
                 decl = self.credentials_by_id.get(cid)
                 if decl is not None:
                     cred_scope = decl["scope"]
-                    if cred_scope in ("application", "service") and scope is not None and method_name == "secrets.get":
+                    cred_provision = decl["provision"]
+                    cred_max_bytes = decl["max_bytes"]
+                    if cred_scope in ("application", "service") and scope is not None:
                         raise WireViolation("WIRE_UNKNOWN_PARAM_REJECTED",
-                                            f"non-account credential {cid!r} must not pass connection/generation",
+                                            "non-account credential must not pass connection/generation",
                                             method=method_name)
+                elif self.manifest is not None:
+                    cred_undeclared = True
 
         if method_name == "library.command" and "args" in params:
             max_args_depth = method["limits"].get("max_args_depth", 8)
@@ -748,9 +758,9 @@ class WireSession:
                                     f"cursor exceeds {self.transport['cursor_max_bytes']} UTF-8 bytes",
                                     method=method_name)
 
-        scoped = scope is not None or method["scope_policy"] in ("required", "account_only")
+        scoped = scope is not None or method["scope_policy"] in ("required", "account_only") or cred_scope == "account"
         if method["scope_policy"] == "required" and scope is None:
-            raise WireViolation("WIRE_BAD_SCOPE_ECHO", f"method {method_name!r} requires connection and generation",
+            raise WireViolation("WIRE_BAD_SCOPE_ECHO", f"method {method_name} requires connection and generation",
                                 method=method_name)
 
         state.last_id = wire_id
@@ -763,6 +773,9 @@ class WireSession:
             is_bulk=(method["reply_line_limit"] == "bulk"),
             credential_id=cred_id,
             credential_scope=cred_scope,
+            credential_provision=cred_provision,
+            credential_max_bytes=cred_max_bytes,
+            credential_undeclared=cred_undeclared,
             params=params,
         )
 
@@ -832,19 +845,66 @@ class WireSession:
             if self.active_scope is not None and self.active_scope != reply_scope:
                 self.retired_scopes.add(self.active_scope)
             self.active_scope = reply_scope
-        elif call.method == "secrets.get":
-            if call.credential_scope in ("application", "service"):
-                if reply_scope is not None:
-                    raise WireViolation("WIRE_BAD_SCOPE_ECHO",
-                                        "application/service secrets.get reply must omit connection/generation",
-                                        method=call.method)
-            elif call.scope is not None:
-                if reply_scope != call.scope:
-                    raise WireViolation("WIRE_BAD_SCOPE_ECHO", "account secrets.get reply must echo exact scope",
-                                        method=call.method)
-            if not isinstance(result.get("value"), str) or not isinstance(result.get("revision"), str) or not result["revision"]:
-                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "secrets.get reply requires value and non-empty revision",
+        elif call.method in ("secrets.get", "secrets.put", "secrets.delete"):
+            if not call.credential_id or call.credential_undeclared:
+                raise WireViolation("WIRE_INVALID_CREDENTIAL_CONTRACT",
+                                    f"{call.method} success requires a declared credential",
                                     method=call.method)
+            ceiling = method["limits"].get("max_value_bytes", self.registry["manifest"]["credentials"]["max_bytes_ceiling"])
+            max_val_bytes = min(call.credential_max_bytes, ceiling) if call.credential_max_bytes is not None else ceiling
+            if call.method == "secrets.get":
+                if call.credential_scope in ("application", "service"):
+                    if call.scope is not None or reply_scope is not None:
+                        raise WireViolation("WIRE_BAD_SCOPE_ECHO",
+                                            "application/service secrets.get must omit connection/generation",
+                                            method=call.method)
+                elif call.credential_scope == "account":
+                    if call.scope is None or reply_scope != call.scope:
+                        raise WireViolation("WIRE_BAD_SCOPE_ECHO",
+                                            "account secrets.get requires and must echo exact scope",
+                                            method=call.method)
+                elif call.scope is not None:
+                    if reply_scope != call.scope:
+                        raise WireViolation("WIRE_BAD_SCOPE_ECHO",
+                                            "secrets.get reply must echo exact scope",
+                                            method=call.method)
+                elif reply_scope is not None:
+                    raise WireViolation("WIRE_BAD_SCOPE_ECHO",
+                                        "unscoped secrets.get reply must omit connection/generation",
+                                        method=call.method)
+                val = result.get("value")
+                rev = result.get("revision")
+                if not isinstance(val, str) or not (1 <= len(val.encode("utf-8")) <= max_val_bytes):
+                    raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE",
+                                        "secrets.get reply value must satisfy declared byte bounds",
+                                        method=call.method)
+                if not isinstance(rev, str) or not rev:
+                    raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE",
+                                        "secrets.get reply requires non-empty revision",
+                                        method=call.method)
+            else:
+                if call.credential_scope is not None and (
+                    call.credential_scope != "account" or call.credential_provision != "flow"
+                ):
+                    raise WireViolation("WIRE_CREDENTIAL_WRITE_FORBIDDEN",
+                                        f"{call.method} is permitted only for account flow credentials",
+                                        method=call.method)
+                if call.scope is None or reply_scope != call.scope:
+                    raise WireViolation("WIRE_BAD_SCOPE_ECHO",
+                                        f"{call.method} requires and must echo exact account scope",
+                                        method=call.method)
+                if call.method == "secrets.put":
+                    req_val = call.params.get("value")
+                    min_val_bytes = method["limits"].get("min_value_bytes", 1)
+                    if not isinstance(req_val, str) or not (min_val_bytes <= len(req_val.encode("utf-8")) <= max_val_bytes):
+                        raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE",
+                                            "secrets.put value must satisfy declared byte bounds",
+                                            method=call.method)
+                    rev = result.get("revision")
+                    if not isinstance(rev, str) or not rev:
+                        raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE",
+                                            "secrets.put reply requires non-empty revision",
+                                            method=call.method)
         elif call.scope is not None:
             if reply_scope != call.scope:
                 raise WireViolation("WIRE_BAD_SCOPE_ECHO",
@@ -1049,19 +1109,20 @@ class WireSession:
                                     f"rate_limited.retry_after_ms={val!r} outside {fspec['min']}..{fspec['max']}",
                                     method=method_name)
         if code in ("credential_invalid", "credential_expired"):
-            # On secrets.get, credential_expired may carry {credential, revision} (optional if missing revision)
-            require_detail = not (code == "credential_expired" and method_name == "secrets.get")
-            has_cred = "credential" in error
-            has_rev = "revision" in error
-            if require_detail or has_cred or has_rev:
-                if not isinstance(error.get("credential"), str) or not error["credential"]:
-                    raise WireViolation("WIRE_INVALID_ERROR_DETAIL",
-                                        f"{code} requires non-empty string 'credential'",
-                                        method=method_name)
-                if not isinstance(error.get("revision"), str) or not error["revision"]:
-                    raise WireViolation("WIRE_INVALID_ERROR_DETAIL",
-                                        f"{code} requires non-empty string 'revision'",
-                                        method=method_name)
+            cred = error.get("credential")
+            rev = error.get("revision")
+            if not isinstance(cred, str) or not cred:
+                raise WireViolation("WIRE_INVALID_ERROR_DETAIL",
+                                    f"{code} requires non-empty string credential",
+                                    method=method_name)
+            if self.manifest is not None and cred not in self.credentials_by_id:
+                raise WireViolation("WIRE_INVALID_ERROR_DETAIL",
+                                    f"{code} names undeclared credential",
+                                    method=method_name)
+            if not isinstance(rev, str) or not rev:
+                raise WireViolation("WIRE_INVALID_ERROR_DETAIL",
+                                    f"{code} requires non-empty string revision",
+                                    method=method_name)
 
     def _handle_notify(self, direction: str, msg: dict[str, Any]) -> None:
         name = msg.get("name")
@@ -1089,9 +1150,12 @@ class WireSession:
                     raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", f"status capability {cap!r} is not granted")
                 if state not in schema["capability_states"]:
                     raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", f"invalid capability status state {state!r}")
-                if state == "needs-credential" and "credential" in data:
-                    if not isinstance(data["credential"], str) or not data["credential"]:
+                if state == "needs-credential":
+                    cid = data.get("credential")
+                    if not isinstance(cid, str) or not cid:
                         raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "needs-credential requires non-empty credential id")
+                    if self.manifest is not None and cid not in self.credentials_by_id:
+                        raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "needs-credential names undeclared credential id")
             else:
                 if state not in schema["root_states"]:
                     raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", f"invalid root status state {state!r}")
@@ -1106,6 +1170,8 @@ class WireSession:
                     raise WireViolation("WIRE_BAD_NOTIFY_SHAPE",
                                         f"credential.changed change={change!r} requires non-empty revision")
             decl = self.credentials_by_id.get(cid)
+            if self.manifest is not None and decl is None:
+                raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "credential.changed names undeclared credential id")
             if decl is not None:
                 if decl["scope"] == "account" and scope is None:
                     raise WireViolation("WIRE_BAD_SCOPE_ECHO",

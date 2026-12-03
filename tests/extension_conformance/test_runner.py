@@ -152,6 +152,144 @@ class RunnerSelfTests(unittest.TestCase):
                 if failed[0].detail:
                     self.assertNotIn(sentinel_val, failed[0].detail)
 
+    def _ready_session(
+        self,
+        *grants: str,
+        manifest: dict | None = None,
+    ) -> wire.WireSession:
+        m = self.scenario["manifest"] if manifest is None else manifest
+        g = list(grants)
+        sess = wire.WireSession(self.registry, manifest=m, granted=g)
+        hello = sess.build_host_hello(granted=g)
+        sess.feed_frame("host_to_extension", hello)
+        sess.feed_frame(
+            "extension_to_host",
+            {
+                "v": 2,
+                "type": "hello",
+                "protocol_version": 2,
+                "extension": {"id": m["id"], "version": m["version"]},
+                "capabilities": g,
+                "methods": hello["methods"],
+            },
+        )
+        return sess
+
+    def test_fix_credential_contract(self) -> None:
+        # Registry pins mandatory credential name on needs-credential and mandatory detail on credential_expired.
+        status_frame = next(f for f in self.registry["frames"] if f["name"] == "notify:status")
+        self.assertNotIn("credential", status_frame["payload_schema"].get("optional_fields", []))
+        self.assertIn("credential", status_frame["payload_schema"]["required_fields_for_state"]["needs-credential"])
+        expired_err = next(e for e in self.registry["errors"] if e["code"] == "credential_expired")
+        self.assertFalse(expired_err["detail_schema"].get("optional_on_secrets_get"))
+
+        manifest = copy.deepcopy(self.scenario["manifest"])
+        manifest["credentials"].append({
+            "access": "disclose",
+            "id": "acct-user-secret",
+            "kind": "password",
+            "label": "Account user password",
+            "max_bytes": 64,
+            "provision": "user",
+            "purpose": "User-entered account secret",
+            "required_for": [],
+            "scope": "account",
+            "service": "example-music",
+        })
+        manifest["credentials"].append({
+            "access": "disclose",
+            "id": "svc-active-key",
+            "kind": "api-key",
+            "label": "Active service key",
+            "max_bytes": 32,
+            "provision": "user",
+            "purpose": "Pre-connection service credential",
+            "required_for": [],
+            "scope": "service",
+            "service": "example-meta",
+        })
+        scope = {"connection": "conn-0001", "generation": 1}
+
+        # Pre-connection reads succeed for both application and service credentials before connections.open.
+        w_pre = self._ready_session("connections", "catalogue", "secrets", manifest=manifest)
+        w_pre.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 1, "method": "secrets.get", "deadline_ms": 4000, "params": {"credential": "app-api-key"}})
+        w_pre.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": {"value": "ok-app", "revision": "r1"}})
+        w_pre.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 2, "method": "secrets.get", "deadline_ms": 4000, "params": {"credential": "svc-active-key"}})
+        w_pre.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 2, "result": {"value": "ok-svc", "revision": "r2"}})
+
+        def assert_rejected(action, expected_code: str | None = None) -> None:
+            with self.assertRaises(wire.WireViolation) as ctx:
+                action()
+            if expected_code is not None:
+                self.assertEqual(ctx.exception.code, expected_code)
+
+        # Unnamed and undeclared needs-credential status notifications fail.
+        w = self._ready_session("connections", "catalogue", "secrets", manifest=manifest)
+        assert_rejected(
+            lambda: w.feed_frame("extension_to_host", {"v": 2, "type": "notify", "name": "status", "data": {**scope, "capability": "catalogue", "state": "needs-credential"}}),
+            "WIRE_BAD_NOTIFY_SHAPE",
+        )
+        assert_rejected(
+            lambda: w.feed_frame("extension_to_host", {"v": 2, "type": "notify", "name": "status", "data": {**scope, "capability": "catalogue", "state": "needs-credential", "credential": "undeclared-id"}}),
+            "WIRE_BAD_NOTIFY_SHAPE",
+        )
+        assert_rejected(
+            lambda: w.feed_frame("host_to_extension", {"v": 2, "type": "notify", "name": "credential.changed", "data": {"credential": "undeclared-id", "change": "revoked"}}),
+            "WIRE_BAD_NOTIFY_SHAPE",
+        )
+
+        # Unscoped account secrets.get success fails.
+        w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 1, "method": "secrets.get", "deadline_ms": 4000, "params": {"credential": "session-token"}})
+        assert_rejected(
+            lambda: w.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": {"value": "synthetic", "revision": "r1"}}),
+            "WIRE_BAD_SCOPE_ECHO",
+        )
+
+        # Undeclared credential success and oversized/empty values fail.
+        w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 2, "method": "secrets.get", "deadline_ms": 4000, "params": {"credential": "no-such-cred"}})
+        assert_rejected(
+            lambda: w.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 2, "result": {"value": "x", "revision": "r1"}}),
+            "WIRE_INVALID_CREDENTIAL_CONTRACT",
+        )
+        w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 3, "method": "secrets.get", "deadline_ms": 4000, "params": {"credential": "svc-active-key"}})
+        assert_rejected(
+            lambda: w.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 3, "result": {"value": "x" * 33, "revision": "r1"}}),
+            "WIRE_BAD_PAYLOAD_SHAPE",
+        )
+
+        # credential_expired on secrets.get must carry both credential and revision.
+        w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 4, "method": "secrets.get", "deadline_ms": 4000, "params": {"credential": "expired-token"}})
+        assert_rejected(
+            lambda: w.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 4, "error": {"code": "credential_expired"}}),
+            "WIRE_INVALID_ERROR_DETAIL",
+        )
+
+        # Helper writes (put and delete) to application, service, or user-provisioned account credentials cannot succeed.
+        next_id = 5
+        for method_name in ("secrets.put", "secrets.delete"):
+            for cid, extra in (
+                ("app-api-key", {}),
+                ("svc-active-key", {}),
+                ("acct-user-secret", scope),
+            ):
+                params = {"credential": cid, **extra}
+                if method_name == "secrets.put":
+                    params["value"] = "fake"
+                w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": next_id, "method": method_name, "deadline_ms": 4000, "params": params})
+                reply_res = {"revision": "r2", **extra} if method_name == "secrets.put" else {**extra}
+                assert_rejected(
+                    lambda rid=next_id, res=reply_res: w.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": rid, "result": res}),
+                    "WIRE_CREDENTIAL_WRITE_FORBIDDEN",
+                )
+                next_id += 1
+
+        # Empty or oversized value on account+flow secrets.put cannot succeed.
+        w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": next_id, "method": "secrets.put", "deadline_ms": 4000, "params": {**scope, "credential": "session-token", "value": ""}})
+        assert_rejected(
+            lambda rid=next_id: w.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": rid, "result": {**scope, "revision": "r3"}}),
+            "WIRE_BAD_PAYLOAD_SHAPE",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
