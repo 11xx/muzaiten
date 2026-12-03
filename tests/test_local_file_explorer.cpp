@@ -3669,20 +3669,30 @@ void LocalFileExplorerTest::coreQueueParity()
     const auto stores = StoreGeneration::select();
     const auto generation = domain::GenerationId::mint();
     QVERIFY(initializePair(stores.profile(), generation));
-    const auto track = [&](const QString &file) {
-        Track row;
-        row.path = media.filePath(file);
-        row.title = file;
-        return row;
-    };
-    const auto chorus = track(u"chorus.wav"_s);
-    const auto copy = track(u"chorus-copy.wav"_s);
-    const auto interlude = track(u"interlude.wav"_s);
-    for (const auto &row : {chorus, copy, interlude}) QVERIFY(taggedAudio(row.path, nullptr));
+    const QString chorusPath = media.filePath(u"chorus.wav"_s);
+    const QString copyPath = media.filePath(u"chorus-copy.wav"_s);
+    const QString interludePath = media.filePath(u"interlude.wav"_s);
+    for (const auto &file : {chorusPath, copyPath, interludePath}) QVERIFY(taggedAudio(file, nullptr));
     const auto factory = [] { return new RuntimeTest::InertPlayback; };
     {
         NavigationFixture desktop(factory, RuntimeHost::Mode::Threaded);
         QVERIFY(desktop.start({}, 10000, &generation));
+        AppCore::LocalFileAdmissionResult admitted;
+        bool admittedDone = false;
+        desktop.client()->admitLocalFiles(desktop.client(), {chorusPath, copyPath, interludePath},
+            [&](AppCore::LocalFileAdmissionResult result) {
+                admitted = std::move(result);
+                admittedDone = true;
+            });
+        QTRY_VERIFY(admittedDone);
+        QVERIFY2(admitted.error.isEmpty(), qPrintable(admitted.error));
+        QCOMPARE(admitted.items.size(), 3);
+        for (const auto &item : admitted.items) {
+            QVERIFY2(item.track.has_value(), qPrintable(item.error));
+        }
+        const Track chorus = *admitted.items.at(0).track;
+        const Track copy = *admitted.items.at(1).track;
+        const Track interlude = *admitted.items.at(2).track;
         desktop.client()->post([=](AppCore &core) {
             core.player()->resetQueue({chorus, interlude, chorus, copy}, 2, 4);
             core.queueSession()->saveCurrentQueueAs(u"Fixture saved queue"_s);
