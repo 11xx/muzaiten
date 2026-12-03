@@ -575,6 +575,38 @@ class RunnerSelfTests(unittest.TestCase):
         finally:
             host.cleanup()
 
+    def test_fix_wrong_switch(self) -> None:
+        # Live connections phase rejects a helper opening the wrong account / switch_id.
+        eng = runner.ConformanceRunner(
+            registry=self.registry,
+            manifest=self.scenario["manifest"],
+            argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", "wrong-switch"],
+            scenario=self.scenario,
+            net_sandbox="none",
+        )
+        report = eng.run(mode="full", phase_filter="connections")
+        self.assertFalse(report.passed)
+
+        # Wire-level correlation rejects wrong account or wrong switch_id on replacement open and switch receipt.
+        scope1 = {"connection": "conn-0001", "generation": 1}
+        scope2 = {"connection": "conn-0002", "generation": 1}
+        w = self._ready_session("connections", "accounts")
+        w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 1, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-a"}})
+        w.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": scope1})
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "accounts.switch", "deadline_ms": 15000, "params": {**scope1, "account_id": "acct-b", "switch_id": "sw-expected"}})
+        w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 2, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "wrong-account", "switch_id": "sw-expected"}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 2, "result": scope2})
+        self.assertEqual(ctx.exception.code, "WIRE_SWITCH_CORRELATION")
+
+        # Correlated open succeeds, then mismatched account_id in switch receipt is rejected.
+        w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 3, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-b", "switch_id": "sw-expected"}})
+        w.feed_frame("host_to_extension", {"v": 2, "type": "notify", "name": "connection.retired", "data": scope1})
+        w.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 3, "result": scope2})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 1, "result": {**scope1, "account_id": "wrong-account", "switch_id": "sw-expected"}})
+        self.assertEqual(ctx.exception.code, "WIRE_SWITCH_CORRELATION")
+
 
 if __name__ == "__main__":
     unittest.main()

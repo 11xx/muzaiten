@@ -268,13 +268,30 @@ class ConformanceRunner:
                 self._assert(
                     sw_reply["result"].get("connection") == first_scope[0]
                     and sw_reply["result"].get("generation") == first_scope[1]
+                    and sw_reply["result"].get("account_id") == target["id"]
                     and sw_reply["result"].get("switch_id") == switch_id,
                     "CASE_SWITCH_CORRELATION",
-                    "accounts.switch receipt must echo original scope and switch_id",
+                    "accounts.switch receipt must echo original scope, account_id, and switch_id",
+                    method="accounts.switch",
+                )
+                corr = host.correlated_switch(switch_id)
+                self._assert(
+                    corr is not None and corr[0] == target["id"] and corr[1][0] != first_scope[0],
+                    "CASE_SWITCH_CORRELATION",
+                    "replacement connections.open did not correlate switch_id and selected account",
                     method="accounts.switch",
                 )
                 second_scope = host.wait_connection(expected_conn_not=first_scope[0])
-                self._assert(second_scope[0] != first_scope[0], "CASE_SWITCH_NEW_CONN", "switch must establish new connection")
+                self._assert(
+                    second_scope[0] != first_scope[0]
+                    and corr is not None
+                    and second_scope == corr[1]
+                    and host.connection_account(second_scope) == target["id"]
+                    and host.active_account == target["id"],
+                    "CASE_SWITCH_NEW_CONN",
+                    "switch must establish new connection bound to selected account",
+                    method="accounts.switch",
+                )
 
                 # Real scoped call on new account + stale check on old account
                 if "catalogue" in self.declared_caps:

@@ -674,7 +674,10 @@ class FakeHelper:
             return
         orig_scope = req_scope or self.scope
         assert orig_scope is not None
-        open_rep = self._call_reverse("connections.open", {"account": target, "name": found["label"], "switch_id": switch_id})
+        if self.fault == "wrong-switch":
+            open_rep = self._call_reverse("connections.open", {"account": "wrong-account", "name": found["label"], "switch_id": "wrong-switch"})
+        else:
+            open_rep = self._call_reverse("connections.open", {"account": target, "name": found["label"], "switch_id": switch_id})
         if "result" not in open_rep:
             self._reply_err(req_id, "connection_busy")
             return

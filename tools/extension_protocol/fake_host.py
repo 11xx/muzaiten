@@ -255,7 +255,10 @@ class FakeHost:
         self._account_to_conn: dict[str, tuple[str, int]] = {}
         self._conn_to_account: dict[str, str] = {}
         self.active_connection: tuple[str, int] | None = None
+        self.active_account: str | None = None
         self.pending_switch_id: str | None = None
+        self._pending_switch: tuple[int, str, str, tuple[str, int] | None] | None = None
+        self._correlated_switches: dict[str, tuple[str, tuple[str, int]]] = {}
         self.connections_open_gate: threading.Event | None = None
         self.connections_open_inflight = threading.Event()
         self.connections_open_done = threading.Event()
@@ -389,8 +392,9 @@ class FakeHost:
 
     def _send_frame(self, msg: dict[str, Any]) -> None:
         with self._write_lock:
+            if self._proc is None or self._proc.stdin is None or self._proc.stdin.closed:
+                raise BrokenPipeError("helper stdin is closed")
             self.session.feed_frame("host_to_extension", msg)
-            assert self._proc is not None and self._proc.stdin is not None
             raw = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
             self._proc.stdin.write(raw)
             self._proc.stdin.flush()
@@ -436,6 +440,9 @@ class FakeHost:
                     now_mono = time.monotonic()
                     with self._cond:
                         rid = msg["id"]
+                        if self._pending_switch is not None and self._pending_switch[0] == rid:
+                            self._pending_switch = None
+                            self.pending_switch_id = None
                         req_dl = self._pending_deadlines.pop(rid, None)
                         can_dl = self._cancel_deadlines.pop(rid, None)
                         if can_dl is not None and now_mono > can_dl:
@@ -504,9 +511,10 @@ class FakeHost:
             if post_reply_scope is not None:
                 with self._cond:
                     self.active_connection = post_reply_scope
+                    self.active_account = self._conn_to_account.get(post_reply_scope[0])
                     self.connections_open_done.set()
                     self._cond.notify_all()
-        except (BrokenPipeError, OSError, WireViolation) as exc:
+        except (BrokenPipeError, OSError, ValueError, WireViolation) as exc:
             if isinstance(exc, WireViolation):
                 with self._cond:
                     self.violations.append(exc)
@@ -515,9 +523,21 @@ class FakeHost:
     def _serve_connections_open(self, params: dict[str, Any], *, deadline: float | None = None) -> tuple[dict[str, Any], tuple[str, int] | None]:
         account = params.get("account")
         name = params.get("name", "")
+        switch_id = params.get("switch_id")
         if not isinstance(account, str) or not account or len(account.encode("utf-8")) > 512:
             return {"error": {"code": "invalid_connection"}}, None
         if not isinstance(name, str) or len(name) > 80:
+            return {"error": {"code": "invalid_connection"}}, None
+        if switch_id is not None and (not isinstance(switch_id, str) or not switch_id or len(switch_id.encode("utf-8")) > 128):
+            return {"error": {"code": "invalid_connection"}}, None
+
+        with self._cond:
+            psw = self._pending_switch
+        if psw is not None:
+            _, exp_sw_id, exp_account, _ = psw
+            if switch_id != exp_sw_id or account != exp_account:
+                return {"error": {"code": "invalid_connection"}}, None
+        elif switch_id is not None:
             return {"error": {"code": "invalid_connection"}}, None
 
         # Optional deterministic pause while connections.open is in flight
@@ -542,6 +562,8 @@ class FakeHost:
                 old_scope = self.active_connection
             self._account_to_conn[account] = new_scope
             self._conn_to_account[cid] = account
+            if switch_id is not None:
+                self._correlated_switches[switch_id] = (account, new_scope)
 
         if old_scope is not None:
             self._send_frame({
@@ -814,6 +836,12 @@ class FakeHost:
             self._next_req_id += 1
             wire_id = self._next_req_id
             self._pending_deadlines[wire_id] = time.monotonic() + (ms / 1000.0)
+            if method == "accounts.switch":
+                sw_id = params.get("switch_id")
+                acct_id = params.get("account_id")
+                if isinstance(sw_id, str) and isinstance(acct_id, str):
+                    self.pending_switch_id = sw_id
+                    self._pending_switch = (wire_id, sw_id, acct_id, self.active_connection)
         self._send_frame({
             "v": self.registry["transport"]["protocol_version"],
             "type": "request",
@@ -852,6 +880,9 @@ class FakeHost:
 
     def send_cancel(self, wire_id: int) -> None:
         with self._cond:
+            if self._pending_switch is not None and self._pending_switch[0] == wire_id:
+                self._pending_switch = None
+                self.pending_switch_id = None
             self._cancel_deadlines[wire_id] = time.monotonic() + (
                 self.registry["transport"]["cancel_reply_deadline_ms"] / 1000.0
             )
@@ -860,6 +891,14 @@ class FakeHost:
             "type": "cancel",
             "id": wire_id,
         })
+
+    def connection_account(self, scope: tuple[str, int] | None) -> str | None:
+        with self._cond:
+            return self._conn_to_account.get(scope[0]) if scope is not None else None
+
+    def correlated_switch(self, switch_id: str) -> tuple[str, tuple[str, int]] | None:
+        with self._cond:
+            return self._correlated_switches.get(switch_id)
 
     def send_credential_changed(
         self,
@@ -1021,12 +1060,13 @@ class FakeHost:
                 self._stdout_thread.join(timeout=1.0)
             if self._stderr_thread is not None and self._stderr_thread.is_alive():
                 self._stderr_thread.join(timeout=1.0)
-            for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
-                if stream is not None and not stream.closed:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
+            with self._write_lock:
+                for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+                    if stream is not None and not stream.closed:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
         for lb in self._loopbacks.values():
             lb.close()
         self._loopbacks.clear()
