@@ -1259,14 +1259,23 @@ class FakeHost:
                     return item
             return None
 
+    def _default_auth_continuation_timeout_s(self) -> float:
+        methods = self.session.methods_by_name
+        answer_ms = int(methods["auth.answer"]["deadline_ms"])
+        ticket_row = methods["auth.interaction"]
+        ticket_ms = int(ticket_row["deadline_ms"])
+        max_flow_ms = int(ticket_row["limits"]["max_flow_ms"])
+        return min(answer_ms, ticket_ms, max_flow_ms) / 1000.0
+
     def wait_next_auth_interaction(
         self,
         seen_tickets: set[str],
         *,
         flow: str,
-        timeout_s: float = 0.5,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        deadline = time.monotonic() + timeout_s
+        effective_timeout_s = self._default_auth_continuation_timeout_s() if timeout_s is None else timeout_s
+        deadline = time.monotonic() + effective_timeout_s
         with self._cond:
             while not self.violations:
                 for item in self.auth_interactions:

@@ -45,42 +45,50 @@ class RunnerSelfTests(unittest.TestCase):
 
         auth_scenario = copy.deepcopy(cls.scenario)
         auth_scenario["auth"]["continue_timeout_ms"] = 80
+        auth_default_scenario = copy.deepcopy(cls.scenario)
+        auth_default_scenario["auth"].pop("continue_timeout_ms", None)
         auth_manifest = copy.deepcopy(auth_scenario["manifest"])
         auth_manifest["capabilities"] = ["auth.interaction", "connections"]
         auth_manifest["optional_capabilities"] = []
         for drop_key in ("actions", "credentials", "destinations", "feedback", "limits"):
             auth_manifest.pop(drop_key, None)
 
-        specs: list[tuple[str, str | None, str, dict, dict, bool]] = [
-            ("wrong-error-code", "wrong-error-code", "smoke", cls.scenario["manifest"], cls.scenario, False),
-            ("oversized-line", "oversized-line", "smoke", cls.scenario["manifest"], cls.scenario, False),
-            ("id-backwards", "id-backwards", "smoke", cls.scenario["manifest"], cls.scenario, False),
-            ("retired-v1-error", "retired-v1-error", "catalogue", cls.scenario["manifest"], cls.scenario, False),
-            ("bad-scope-echo", "bad-scope-echo", "smoke", cls.scenario["manifest"], cls.scenario, False),
-            ("extra-secret-param", "extra-secret-param", "smoke", cls.scenario["manifest"], cls.scenario, False),
-            ("v1-hello", "v1-hello", "smoke", cls.scenario["manifest"], cls.scenario, False),
-            ("leak-log", "leak-log", "smoke", cls.scenario["manifest"], cls.scenario, False),
-            ("leak-stderr", "leak-stderr", "smoke", cls.scenario["manifest"], cls.scenario, False),
-            ("oversized-page", "oversized-page", "smoke", cls.scenario["manifest"], cls.scenario, False),
-            ("wrong-switch", "wrong-switch", "connections", cls.scenario["manifest"], cls.scenario, False),
-            ("leak-stderr-split", "leak-stderr-split", "smoke", cls.scenario["manifest"], cls.scenario, False),
-            ("leak-stderr-post-cap", "leak-stderr-post-cap", "smoke", cls.scenario["manifest"], cls.scenario, False),
-            ("leak-invalid-v", "leak-invalid-v", "smoke", cls.scenario["manifest"], cls.scenario, False),
-            ("eof-crash", "eof-crash", "smoke", cls.scenario["manifest"], cls.scenario, False),
-            ("reverse-noop", "reverse-noop", "auth_secrets_library", cls.scenario["manifest"], cls.scenario, False),
-            ("omit-locator-noop", "omit-locator-noop", "auth_secrets_library", omit_manifest, cls.scenario, False),
-            ("auth-continue-noop", "auth-continue-noop", "auth_secrets_library", auth_manifest, auth_scenario, False),
-            ("auth-continue-no-loopback", "auth-continue-no-loopback", "auth_secrets_library", auth_manifest, auth_scenario, False),
-            ("auth-missing-loopback-handle", None, "auth_secrets_library", auth_manifest, auth_scenario, True),
+        short_auth_reg = copy.deepcopy(cls.registry)
+        for m in short_auth_reg["methods"]:
+            if m["name"] == "auth.answer":
+                m["deadline_ms"] = 120
+
+        specs: list[tuple[str, str | None, str, dict, dict, bool, dict | None]] = [
+            ("wrong-error-code", "wrong-error-code", "smoke", cls.scenario["manifest"], cls.scenario, False, None),
+            ("oversized-line", "oversized-line", "smoke", cls.scenario["manifest"], cls.scenario, False, None),
+            ("id-backwards", "id-backwards", "smoke", cls.scenario["manifest"], cls.scenario, False, None),
+            ("retired-v1-error", "retired-v1-error", "catalogue", cls.scenario["manifest"], cls.scenario, False, None),
+            ("bad-scope-echo", "bad-scope-echo", "smoke", cls.scenario["manifest"], cls.scenario, False, None),
+            ("extra-secret-param", "extra-secret-param", "smoke", cls.scenario["manifest"], cls.scenario, False, None),
+            ("v1-hello", "v1-hello", "smoke", cls.scenario["manifest"], cls.scenario, False, None),
+            ("leak-log", "leak-log", "smoke", cls.scenario["manifest"], cls.scenario, False, None),
+            ("leak-stderr", "leak-stderr", "smoke", cls.scenario["manifest"], cls.scenario, False, None),
+            ("oversized-page", "oversized-page", "smoke", cls.scenario["manifest"], cls.scenario, False, None),
+            ("wrong-switch", "wrong-switch", "connections", cls.scenario["manifest"], cls.scenario, False, None),
+            ("leak-stderr-split", "leak-stderr-split", "smoke", cls.scenario["manifest"], cls.scenario, False, None),
+            ("leak-stderr-post-cap", "leak-stderr-post-cap", "smoke", cls.scenario["manifest"], cls.scenario, False, None),
+            ("leak-invalid-v", "leak-invalid-v", "smoke", cls.scenario["manifest"], cls.scenario, False, None),
+            ("eof-crash", "eof-crash", "smoke", cls.scenario["manifest"], cls.scenario, False, None),
+            ("reverse-noop", "reverse-noop", "auth_secrets_library", cls.scenario["manifest"], cls.scenario, False, None),
+            ("omit-locator-noop", "omit-locator-noop", "auth_secrets_library", omit_manifest, cls.scenario, False, None),
+            ("auth-continue-noop", "auth-continue-noop", "auth_secrets_library", auth_manifest, auth_scenario, False, None),
+            ("auth-continue-noop-registry-default", "auth-continue-noop", "auth_secrets_library", auth_manifest, auth_default_scenario, False, short_auth_reg),
+            ("auth-continue-no-loopback", "auth-continue-no-loopback", "auth_secrets_library", auth_manifest, auth_scenario, False, None),
+            ("auth-missing-loopback-handle", None, "auth_secrets_library", auth_manifest, auth_scenario, True, None),
         ]
 
-        def run_spec(spec: tuple[str, str | None, str, dict, dict, bool]) -> tuple[str, runner.RunReport]:
-            key, fault, phase, manifest, scenario, drop_lb = spec
+        def run_spec(spec: tuple[str, str | None, str, dict, dict, bool, dict | None]) -> tuple[str, runner.RunReport]:
+            key, fault, phase, manifest, scenario, drop_lb, custom_reg = spec
             argv = [sys.executable, "-IB", str(FAKE_HELPER_PATH)]
             if fault is not None:
                 argv.extend(["--fault", fault])
             eng = runner.ConformanceRunner(
-                registry=cls.registry,
+                registry=cls.registry if custom_reg is None else custom_reg,
                 manifest=manifest,
                 argv=argv,
                 scenario=scenario,
@@ -1295,6 +1303,74 @@ class RunnerSelfTests(unittest.TestCase):
                         shost.cleanup()
         finally:
             fake_host.time.monotonic = real_monotonic  # type: ignore[assignment]
+
+    def test_fix_auth_delay(self) -> None:
+        # Default continuation bound is derived from the registry's auth deadlines (8 s within 300 s flow), not hardcoded 500 ms.
+        eng = runner.ConformanceRunner(
+            registry=self.registry,
+            manifest=self.scenario["manifest"],
+            argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH)],
+            scenario=self.scenario,
+            net_sandbox="none",
+        )
+        self.assertEqual(eng._auth_continuation_bounds({}), (8.0, 300.0, 16))
+        self.assertEqual(eng._auth_continuation_bounds({"continue_timeout_ms": None}), (8.0, 300.0, 16))
+        self.assertEqual(eng._auth_continuation_bounds({"continue_timeout_ms": 2000}), (2.0, 300.0, 16))
+        self.assertEqual(eng._auth_continuation_bounds({"continue_timeout_ms": 500000}), (300.0, 300.0, 16))
+
+        # With no scenario override and a cloned registry declaring 120 ms auth deadline, a non-continuing helper fails within that bound.
+        rep_reg_default = self.fault_reports["auth-continue-noop-registry-default"]
+        self.assertFalse(rep_reg_default.passed)
+        self.assertEqual(rep_reg_default.cases[0].diagnostic_code, "CASE_AUTH_CONTINUATION_MISSING")
+        self.assertLess(rep_reg_default.cases[0].duration_ms, 500.0)
+
+        # FakeHost.wait_next_auth_interaction defaults to the registry bound: tolerates >750 ms delay and fails past 8 s.
+        host = fake_host.FakeHost(
+            self.registry,
+            self.scenario["manifest"],
+            [],
+            granted=["connections", "auth.interaction"],
+            scenario=self.scenario,
+        )
+        try:
+            self.assertEqual(host._default_auth_continuation_timeout_s(), 8.0)
+            clock = [100.0]
+            real_monotonic = fake_host.time.monotonic
+            fake_host.time.monotonic = lambda: clock[0]  # type: ignore[assignment]
+            try:
+                orig_wait = host._cond.wait
+                step = [0]
+
+                def advance_then_deliver(timeout=None):
+                    step[0] += 1
+                    if step[0] == 1:
+                        # Advance 750 ms past continue=true; must not expire under the 8 s registry default.
+                        clock[0] += 0.75
+                        host.auth_interactions.append(
+                            {"flow": "fl-1", "kind": "loopback-wait", "params": {}, "reply": {"ticket": "tkt-2"}}
+                        )
+                    return True
+
+                host._cond.wait = advance_then_deliver  # type: ignore[method-assign]
+                try:
+                    item = host.wait_next_auth_interaction({"tkt-1"}, flow="fl-1")
+                    self.assertEqual(item["reply"]["ticket"], "tkt-2")
+
+                    # Without another ticket, advancing past the declared 8 s bound raises CASE_AUTH_CONTINUATION_MISSING.
+                    def advance_past_bound(timeout=None):
+                        clock[0] += 8.5
+                        return False
+
+                    host._cond.wait = advance_past_bound  # type: ignore[method-assign]
+                    with self.assertRaises(wire.WireViolation) as ctx:
+                        host.wait_next_auth_interaction({"tkt-1", "tkt-2"}, flow="fl-1")
+                    self.assertEqual(ctx.exception.code, "CASE_AUTH_CONTINUATION_MISSING")
+                finally:
+                    host._cond.wait = orig_wait  # type: ignore[method-assign]
+            finally:
+                fake_host.time.monotonic = real_monotonic  # type: ignore[assignment]
+        finally:
+            host.cleanup()
 
 
 if __name__ == "__main__":

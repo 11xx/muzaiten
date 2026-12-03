@@ -180,6 +180,30 @@ class ConformanceRunner:
         if not cond:
             raise WireViolation(code, message, method=method)
 
+    def _auth_continuation_bounds(self, auth_cfg: dict[str, Any]) -> tuple[float, float, int]:
+        methods_by_name = {m["name"]: m for m in self.registry["methods"]}
+        auth_answer = methods_by_name["auth.answer"]
+        auth_begin = methods_by_name["auth.begin"]
+        auth_interaction = methods_by_name["auth.interaction"]
+        max_flow_ms = min(
+            int(auth_begin["limits"]["max_flow_ms"]),
+            int(auth_interaction["limits"]["max_flow_ms"]),
+        )
+        default_cont_ms = min(
+            int(auth_answer["deadline_ms"]),
+            int(auth_interaction["deadline_ms"]),
+            max_flow_ms,
+        )
+        raw_cont_ms = auth_cfg.get("continue_timeout_ms")
+        if raw_cont_ms is None:
+            raw_cont_ms = default_cont_ms
+        cont_timeout_s = max(0.05, min(float(raw_cont_ms) / 1000.0, float(max_flow_ms) / 1000.0))
+        max_tickets = min(
+            int(auth_begin["limits"]["max_tickets"]),
+            int(auth_interaction["limits"]["max_tickets"]),
+        )
+        return cont_timeout_s, float(max_flow_ms) / 1000.0, max_tickets
+
     # --- Individual test cases ---
 
     def _case_smoke_basic(self) -> None:
@@ -630,13 +654,10 @@ class ConformanceRunner:
             # Auth interaction flow (ticket chain including text-input and loopback-wait callback)
             if "auth.interaction" in self.declared_caps:
                 auth_cfg = self.scenario.get("auth", {})
-                raw_cont_ms = auth_cfg.get("continue_timeout_ms", 500)
-                cont_timeout_s = max(0.05, min(float(raw_cont_ms) / 1000.0, 8.0))
-                max_tickets = int(
-                    next(m for m in self.registry["methods"] if m["name"] == "auth.begin")["limits"]["max_tickets"]
-                )
+                cont_timeout_s, max_flow_s, max_tickets = self._auth_continuation_bounds(auth_cfg)
                 flow_id = "flow-conformance-1"
                 host.active_flow = flow_id
+                flow_deadline = time.monotonic() + max_flow_s
                 begin_id = host.send_request("auth.begin", self._scope_params(host, {"flow": flow_id}))
                 begin_rep = host.wait_reply(begin_id)
                 self._assert("result" in begin_rep and begin_rep["result"].get("ticket"),
@@ -731,7 +752,8 @@ class ConformanceRunner:
                         "continuing auth.answer exceeded max_tickets",
                         method="auth.answer",
                     )
-                    current_meta = host.wait_next_auth_interaction(seen_tickets, flow=flow_id, timeout_s=cont_timeout_s)
+                    step_timeout_s = min(cont_timeout_s, max(0.0, flow_deadline - time.monotonic()))
+                    current_meta = host.wait_next_auth_interaction(seen_tickets, flow=flow_id, timeout_s=step_timeout_s)
 
                 expected_forms = set(auth_cfg.get("forms", []))
                 missing_forms = expected_forms - observed_forms
