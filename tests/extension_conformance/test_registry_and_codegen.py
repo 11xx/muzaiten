@@ -284,6 +284,53 @@ class RegistryAndCodegenTests(unittest.TestCase):
             "INVALID_PAGING",
         )
 
+        # Deleting any required method limit or paging key must fail schema validation rather than crashing at runtime.
+        edited = copy.deepcopy(reg)
+        for method in edited["methods"]:
+            mname = method["name"]
+            for lkey in list(method["limits"].keys()):
+                saved = method["limits"].pop(lkey)
+                try:
+                    with self.assertRaises(schema_check.RegistryValidationError, msg=f"deleting {mname}.limits.{lkey} must fail") as ctx:
+                        schema_check.validate_registry(edited)
+                    self.assertEqual(ctx.exception.code, "MISSING_REQUIRED_LIMIT")
+                finally:
+                    method["limits"][lkey] = saved
+            for pkey in list(method["paging"].keys()):
+                saved = method["paging"].pop(pkey)
+                try:
+                    with self.assertRaises(schema_check.RegistryValidationError, msg=f"deleting {mname}.paging.{pkey} must fail") as ctx:
+                        schema_check.validate_registry(edited)
+                    self.assertEqual(ctx.exception.code, "INVALID_PAGING")
+                finally:
+                    method["paging"][pkey] = saved
+
+        # Sibling required manifest, frame, and error schema fields indexed at runtime must also fail validation if deleted.
+        for deletor, expected_code in (
+            (lambda d: d["manifest"].pop("id_pattern"), "INVALID_MANIFEST"),
+            (lambda d: d["manifest"].pop("service_token_pattern"), "INVALID_MANIFEST"),
+            (lambda d: d["manifest"].pop("item_token_pattern"), "INVALID_MANIFEST"),
+            (lambda d: d["manifest"]["credentials"].pop("kinds"), "INVALID_CREDENTIALS_SCHEMA"),
+            (lambda d: d["manifest"]["credentials"].pop("provisions"), "INVALID_CREDENTIALS_SCHEMA"),
+            (lambda d: d["manifest"]["credentials"].pop("required_fields"), "INVALID_CREDENTIALS_SCHEMA"),
+            (lambda d: d["manifest"]["credentials"].pop("unmaskable_kinds"), "INVALID_CREDENTIALS_SCHEMA"),
+            (lambda d: d["manifest"]["application_config"].pop("key_pattern"), "INVALID_APP_CONFIG_SCHEMA"),
+            (lambda d: d["manifest"]["destinations"].pop("roles"), "INVALID_MANIFEST"),
+            (lambda d: d["manifest"]["destinations"].pop("pagination_modes"), "INVALID_MANIFEST"),
+            (lambda d: d["manifest"]["actions"].pop("placements"), "INVALID_MANIFEST"),
+            (lambda d: d["manifest"]["actions"].pop("inputs"), "INVALID_MANIFEST"),
+            (lambda d: d["manifest"]["actions"].pop("roles"), "INVALID_MANIFEST"),
+            (lambda d: d["manifest"]["actions"].pop("catalogue_outcomes"), "INVALID_MANIFEST"),
+            (lambda d: d["manifest"]["item_url"].pop("schemes"), "INVALID_MANIFEST"),
+            (lambda d: next(f for f in d["frames"] if f["name"] == "notify:status")["payload_schema"].pop("root_states"), "INVALID_FRAME_SCHEMA"),
+            (lambda d: next(f for f in d["frames"] if f["name"] == "notify:status")["payload_schema"].pop("capability_states"), "INVALID_FRAME_SCHEMA"),
+            (lambda d: next(f for f in d["frames"] if f["name"] == "notify:credential.changed")["payload_schema"].pop("changes"), "INVALID_FRAME_SCHEMA"),
+            (lambda d: next(f for f in d["frames"] if f["name"] == "notify:credential.changed")["payload_schema"].pop("revision_on_changes"), "INVALID_FRAME_SCHEMA"),
+            (lambda d: next(e for e in d["errors"] if e["code"] == "rate_limited")["detail_schema"]["fields"]["retry_after_ms"].pop("min"), "INVALID_DETAIL_SCHEMA"),
+            (lambda d: next(e for e in d["errors"] if e["code"] == "rate_limited")["detail_schema"]["fields"]["retry_after_ms"].pop("max"), "INVALID_DETAIL_SCHEMA"),
+        ):
+            assert_bad(deletor, expected_code)
+
         # Pin contractual Appendix A.1 method contracts and bounds separately from schema structure.
         methods = {m["name"]: m for m in reg["methods"]}
         expected_rows: dict[str, tuple[str, str, int, str, str, str, dict[str, int]]] = {

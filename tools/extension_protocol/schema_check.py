@@ -155,6 +155,67 @@ LIMIT_KEY_REF_KEYS = {
     "declared_max_refs_bytes_key",
     "declared_max_refs_key",
 }
+REQUIRED_METHOD_LIMIT_KEYS: dict[str, set[str]] = {
+    "accounts.list": {"max_account_id_bytes", "max_accounts", "max_display_chars"},
+    "accounts.switch": {"max_account_id_bytes", "max_switch_id_bytes"},
+    "actions.invoke": {"cursor_max_bytes", "max_input_bytes", "max_item_id_bytes", "max_items", "max_message_bytes"},
+    "auth.answer": {"max_callback_code_bytes", "max_input_bytes", "min_input_bytes"},
+    "auth.begin": {"max_flow_ms", "max_tickets"},
+    "auth.interaction": {
+        "allowed_kinds",
+        "masked_input_credentials",
+        "max_choice_id_bytes",
+        "max_choice_label_bytes",
+        "max_choices",
+        "max_device_code_bytes",
+        "max_flow_ms",
+        "max_loopback_path_bytes",
+        "max_prompt_ms",
+        "max_purpose_bytes",
+        "max_tickets",
+        "max_url_bytes",
+        "text_input_fields",
+    },
+    "catalogue.detail": {"cursor_max_bytes", "declared_limit_key", "default_items", "max_items", "max_total_count"},
+    "catalogue.hydrate": {"declared_max_refs_bytes_key", "declared_max_refs_key", "max_refs", "max_refs_bytes_ceiling"},
+    "catalogue.page": {"cursor_max_bytes", "declared_limit_key", "max_destination_bytes", "max_items", "max_total_count"},
+    "catalogue.search": {"cursor_max_bytes", "declared_limit_key", "max_items", "max_query_bytes", "max_total_count"},
+    "connections.open": {"max_account_bytes", "max_name_chars"},
+    "lease.check": {"max_lease_token_bytes"},
+    "lease.release": {"max_lease_token_bytes"},
+    "library.command": {"allowed_commands", "max_args_depth", "max_enqueue_entries"},
+    "library.read": {
+        "allowed_queries",
+        "core_read_deadline_ms",
+        "cursor_max_bytes",
+        "default_rows",
+        "max_expanded_rows",
+        "max_page_bytes",
+        "max_row_bytes",
+        "max_rows",
+    },
+    "media.resolve": {
+        "max_item_url_bytes",
+        "max_report_context_bytes",
+        "max_source_attribution_chars",
+        "max_url_bytes",
+        "min_expiry_margin_ms",
+    },
+    "playlists.apply_diff": {"allowed_ops"},
+    "playlists.list": {"cursor_max_bytes", "max_summaries"},
+    "playlists.read": {"cursor_max_bytes", "max_occurrences"},
+    "radio.next": {"cursor_max_bytes", "max_chips", "max_tracks"},
+    "radio.start": {"allowed_seed_kinds", "cursor_max_bytes", "max_chips", "max_tracks"},
+    "radio.tune": {"cursor_max_bytes", "max_chips", "max_tracks"},
+    "resource.consumed": set(),
+    "resource.fetch": {"allowed_mimes", "max_dimension_px", "max_encoded_bytes", "max_path_bytes", "max_path_components"},
+    "secrets.delete": set(),
+    "secrets.get": {"max_value_bytes"},
+    "secrets.put": {"max_value_bytes", "min_value_bytes"},
+    "track.feedback": {"allowed_values"},
+}
+CURSOR_PAGING_MODES = {"cursor", "optional_child_cursor", "snapshot_cursor", "session_cursor"}
+CURSOR_PAGING_REQUIRED_KEYS = {"bound_to", "cursor_field", "cursor_max_bytes", "mode", "next_field"}
 
 TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 IGNORED_BUNDLE_NAMES = {"__pycache__", ".DS_Store", "BUNDLE.sha256"}
@@ -204,12 +265,26 @@ def _check_string_list(value: Any, code: str, label: str, *, sorted_unique: bool
     return value
 
 
+def _check_regex_pattern(value: Any, code: str, label: str) -> str:
+    _require(isinstance(value, str) and bool(value), code, f"{label} must be a non-empty regex string")
+    try:
+        re.compile(value)
+    except re.error as exc:
+        raise RegistryValidationError(code, f"{label} is not a valid regex: {exc}") from exc
+    return value
+
+
 def _validate_method_paging(name: str, paging: Any, transport: dict[str, Any]) -> None:
     _require(isinstance(paging, dict), "INVALID_PAGING", f"method {name!r} paging must be an object")
     extra = set(paging.keys()) - VALID_PAGING_KEYS
     _require(not extra, "INVALID_PAGING", f"method {name!r} paging has unknown keys: {sorted(extra)}")
     mode = paging.get("mode")
     _require(isinstance(mode, str) and mode in VALID_PAGING_MODES, "INVALID_PAGING", f"method {name!r} invalid paging.mode")
+    if mode in CURSOR_PAGING_MODES:
+        missing = CURSOR_PAGING_REQUIRED_KEYS - set(paging.keys())
+        _require(not missing, "INVALID_PAGING", f"method {name!r} paging missing required key(s): {sorted(missing)}")
+    elif mode == "ticket_chain":
+        _require("continue_field" in paging, "INVALID_PAGING", f"method {name!r} paging missing continue_field")
     for str_key in ("bound_to", "continue_field", "cursor_field", "next_field"):
         if str_key in paging:
             val = paging[str_key]
@@ -226,6 +301,20 @@ def _validate_method_paging(name: str, paging: Any, transport: dict[str, Any]) -
 def _validate_method_limits(name: str, method: dict[str, Any], transport: dict[str, Any]) -> None:
     limits = method.get("limits")
     _require(isinstance(limits, dict), "INVALID_LIMITS", f"method {name!r} limits must be an object")
+    required_keys = REQUIRED_METHOD_LIMIT_KEYS.get(name)
+    if required_keys is not None:
+        missing = required_keys - set(limits.keys())
+        _require(
+            not missing,
+            "MISSING_REQUIRED_LIMIT",
+            f"methods[{name}].limits missing required key(s): {sorted(missing)}",
+        )
+        unexpected = set(limits.keys()) - required_keys
+        _require(
+            not unexpected,
+            "INVALID_LIMITS",
+            f"methods[{name}].limits has unexpected key(s): {sorted(unexpected)}",
+        )
     for k, v in limits.items():
         _require(isinstance(k, str) and bool(k), "INVALID_LIMITS", f"method {name!r} limits keys must be non-empty strings")
         if k in LIMIT_LIST_KEYS:
@@ -347,6 +436,19 @@ def validate_registry(data: Any) -> dict[str, Any]:
                  "MISSING_HOST_BEHAVIOR", f"error {code!r} missing host_behavior")
         _require("detail_schema" in entry and (entry["detail_schema"] is None or isinstance(entry["detail_schema"], dict)),
                  "INVALID_DETAIL_SCHEMA", f"error {code!r} has invalid detail_schema")
+        if code == "rate_limited":
+            dschema = entry["detail_schema"]
+            _require(isinstance(dschema, dict), "INVALID_DETAIL_SCHEMA", "rate_limited must declare detail_schema")
+            rf = dschema.get("fields", {}).get("retry_after_ms")
+            _require(
+                isinstance(rf, dict)
+                and rf.get("type") == "integer"
+                and _is_int(rf.get("min"))
+                and _is_int(rf.get("max"))
+                and 0 <= rf["min"] <= rf["max"],
+                "INVALID_DETAIL_SCHEMA",
+                "rate_limited detail_schema.fields.retry_after_ms requires integer min/max bounds",
+            )
         if code in ("credential_expired", "credential_invalid"):
             dschema = entry["detail_schema"]
             _require(isinstance(dschema, dict), "INVALID_DETAIL_SCHEMA", f"error {code!r} must declare detail_schema")
@@ -558,6 +660,10 @@ def validate_registry(data: Any) -> dict[str, Any]:
         if name == "notify:status":
             pschema = f.get("payload_schema")
             _require(isinstance(pschema, dict), "INVALID_FRAME_SCHEMA", "notify:status requires payload_schema")
+            root_states = _check_string_list(pschema.get("root_states"), "INVALID_FRAME_SCHEMA", "notify:status.root_states")
+            cap_states = _check_string_list(pschema.get("capability_states"), "INVALID_FRAME_SCHEMA", "notify:status.capability_states")
+            _require(len(root_states) > 0 and len(cap_states) > 0, "INVALID_FRAME_SCHEMA",
+                     "notify:status requires non-empty root_states and capability_states")
             opt_fields = pschema.get("optional_fields", [])
             _require("credential" not in opt_fields, "INVALID_FRAME_SCHEMA",
                      "notify:status must not mark credential as optional for needs-credential")
@@ -567,6 +673,18 @@ def validate_registry(data: Any) -> dict[str, Any]:
                 "INVALID_FRAME_SCHEMA",
                 "notify:status must require credential for needs-credential state",
             )
+        elif name == "notify:credential.changed":
+            pschema = f.get("payload_schema")
+            _require(isinstance(pschema, dict), "INVALID_FRAME_SCHEMA", "notify:credential.changed requires payload_schema")
+            changes = _check_string_list(pschema.get("changes"), "INVALID_FRAME_SCHEMA", "notify:credential.changed.changes")
+            rev_on = _check_string_list(
+                pschema.get("revision_on_changes"),
+                "INVALID_FRAME_SCHEMA",
+                "notify:credential.changed.revision_on_changes",
+            )
+            _require(len(changes) > 0 and len(rev_on) > 0 and set(rev_on).issubset(changes),
+                     "INVALID_FRAME_SCHEMA",
+                     "notify:credential.changed requires non-empty changes and revision_on_changes subset")
 
     for cname, cap in caps_by_name.items():
         _require(cap["notifications"] == sorted(expected_notifies[cname]),
@@ -597,10 +715,17 @@ def validate_registry(data: Any) -> dict[str, Any]:
              "INVALID_CREDENTIALS_SCHEMA", "credential label/purpose caps must be 80/256")
     _require(creds.get("max_bytes_ceiling") == 16384 and creds.get("forbid_url_in_text") is True,
              "INVALID_CREDENTIALS_SCHEMA", "credential max_bytes ceiling must be 16384 with URL rejection")
+    for ckey in ("kinds", "provisions", "required_fields", "unmaskable_kinds"):
+        clist = _check_string_list(creds.get(ckey), "INVALID_CREDENTIALS_SCHEMA", f"manifest.credentials.{ckey}")
+        _require(len(clist) > 0, "INVALID_CREDENTIALS_SCHEMA", f"manifest.credentials.{ckey} must be non-empty")
 
     app_cfg = manifest.get("application_config")
     _require(isinstance(app_cfg, dict) and app_cfg.get("max_entries") == 16 and app_cfg.get("max_value_bytes") == 256,
              "INVALID_APP_CONFIG_SCHEMA", "application_config bounds must be <=16 entries and <=256 B values")
+    _check_regex_pattern(app_cfg.get("key_pattern"), "INVALID_APP_CONFIG_SCHEMA", "manifest.application_config.key_pattern")
+
+    for pkey in ("id_pattern", "service_token_pattern", "item_token_pattern"):
+        _check_regex_pattern(manifest.get(pkey), "INVALID_MANIFEST", f"manifest.{pkey}")
 
     for mkey in (
         "max_arg_chars",
@@ -687,6 +812,13 @@ def validate_registry(data: Any) -> dict[str, Any]:
         item_url = manifest.get("item_url")
         _require(isinstance(item_url, dict) and _is_int(item_url.get("max_bytes")) and item_url["max_bytes"] > 0,
                  "INVALID_MANIFEST", "manifest.item_url.max_bytes must be positive int")
+        schemes = _check_string_list(item_url.get("schemes"), "INVALID_MANIFEST", "manifest.item_url.schemes")
+        _require(len(schemes) > 0, "INVALID_MANIFEST", "manifest.item_url.schemes must be non-empty")
+        _require(
+            isinstance(item_url.get("forbid_controls"), bool) and isinstance(item_url.get("forbid_userinfo"), bool),
+            "INVALID_MANIFEST",
+            "manifest.item_url forbid_controls and forbid_userinfo must be booleans",
+        )
         _require(
             item_url["max_bytes"] == methods_by_name["media.resolve"]["limits"].get("max_item_url_bytes"),
             "LIMIT_CEILING_MISMATCH",
@@ -696,8 +828,10 @@ def validate_registry(data: Any) -> dict[str, Any]:
         fb = manifest.get("feedback")
         _require(isinstance(fb, dict) and _is_int(fb.get("min_values")) and fb["min_values"] >= 1,
                  "INVALID_MANIFEST", "manifest.feedback.min_values must be positive int")
+        fb_vals = _check_string_list(fb.get("allowed_values"), "INVALID_MANIFEST", "manifest.feedback.allowed_values")
+        _require(len(fb_vals) > 0, "INVALID_MANIFEST", "manifest.feedback.allowed_values must be non-empty")
         _require(
-            fb.get("allowed_values") == methods_by_name["track.feedback"]["limits"].get("allowed_values"),
+            fb_vals == methods_by_name["track.feedback"]["limits"].get("allowed_values"),
             "LIMIT_CEILING_MISMATCH",
             "manifest.feedback.allowed_values != methods[track.feedback].limits.allowed_values",
         )
@@ -710,6 +844,9 @@ def validate_registry(data: Any) -> dict[str, Any]:
         "INVALID_MANIFEST",
         "manifest.destinations bounds invalid",
     )
+    for dkey in ("roles", "pagination_modes"):
+        dlist = _check_string_list(dests.get(dkey), "INVALID_MANIFEST", f"manifest.destinations.{dkey}")
+        _require(len(dlist) > 0, "INVALID_MANIFEST", f"manifest.destinations.{dkey} must be non-empty")
     acts = manifest.get("actions")
     _require(
         isinstance(acts, dict)
@@ -717,6 +854,9 @@ def validate_registry(data: Any) -> dict[str, Any]:
         "INVALID_MANIFEST",
         "manifest.actions bounds invalid",
     )
+    for akey in ("placements", "inputs", "roles", "catalogue_outcomes"):
+        alist = _check_string_list(acts.get(akey), "INVALID_MANIFEST", f"manifest.actions.{akey}")
+        _require(len(alist) > 0, "INVALID_MANIFEST", f"manifest.actions.{akey} must be non-empty")
 
     features = data["features"]
     _require(isinstance(features, dict) and "presentation" in features,
