@@ -97,7 +97,7 @@ def build_filtered_env(scratch_root: Path, base_env: dict[str, str] | None = Non
 
     env: dict[str, str] = {}
     for k, v in src.items():
-        if k in INHERITED_ENV_EXACT or k.startswith("LC_"):
+        if k in INHERITED_ENV_EXACT or k.startswith("LC_") or k.startswith("XDG_"):
             env[k] = v
     env["HOME"] = str(dirs["home"])
     env["XDG_CONFIG_HOME"] = str(dirs["xdg_config"])

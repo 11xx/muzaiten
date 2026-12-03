@@ -758,6 +758,44 @@ class RunnerSelfTests(unittest.TestCase):
             host._proc = None
             host.cleanup()
 
+    def test_fix_environment(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="muzaiten-s2-env-parity-") as tmp:
+            env, paths = fake_host.build_filtered_env(
+                Path(tmp),
+                base_env={
+                    "HOME": "/forbidden-home",
+                    "PATH": "/usr/bin",
+                    "LANG": "C.UTF-8",
+                    "LC_ALL": "C.UTF-8",
+                    "DISPLAY": ":99",
+                    "WAYLAND_DISPLAY": "wayland-9",
+                    "XDG_CURRENT_DESKTOP": "synthetic-desktop",
+                    "XDG_SESSION_TYPE": "wayland",
+                    "XDG_CONFIG_DIRS": "/synthetic/config",
+                    "XDG_CONFIG_HOME": "/forbidden-config",
+                    "XDG_DATA_HOME": "/forbidden-data",
+                    "XDG_STATE_HOME": "/forbidden-state",
+                    "XDG_CACHE_HOME": "/forbidden-cache",
+                    "XDG_RUNTIME_DIR": "/forbidden-runtime",
+                    "FAKE_TOKEN": "synthetic",
+                    "MUZAITEN_STATE_ROOT": "/forbidden-state-root",
+                },
+            )
+            self.assertEqual(env.get("XDG_CURRENT_DESKTOP"), "synthetic-desktop")
+            self.assertEqual(env.get("XDG_SESSION_TYPE"), "wayland")
+            self.assertEqual(env.get("XDG_CONFIG_DIRS"), "/synthetic/config")
+            self.assertEqual(env.get("LC_ALL"), "C.UTF-8")
+            self.assertEqual(env.get("DISPLAY"), ":99")
+            self.assertEqual(env.get("WAYLAND_DISPLAY"), "wayland-9")
+            self.assertEqual(env["HOME"], str(paths["home"]))
+            self.assertEqual(env["XDG_CONFIG_HOME"], str(paths["xdg_config"]))
+            self.assertEqual(env["XDG_DATA_HOME"], str(paths["xdg_data"]))
+            self.assertEqual(env["XDG_STATE_HOME"], str(paths["xdg_state"]))
+            self.assertEqual(env["XDG_CACHE_HOME"], str(paths["xdg_cache"]))
+            self.assertEqual(env["XDG_RUNTIME_DIR"], str(paths["xdg_runtime"]))
+            self.assertNotIn("FAKE_TOKEN", env)
+            self.assertNotIn("MUZAITEN_STATE_ROOT", env)
+
 
 if __name__ == "__main__":
     unittest.main()
