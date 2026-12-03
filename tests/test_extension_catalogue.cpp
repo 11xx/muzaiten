@@ -299,6 +299,11 @@ struct RouteReplies {
         const auto &item = row ? page().items.at(*row) : std::get<Item>(reply->value->content);
         return {route, serial, reply->request, row, {item.source.ref, item.kind}};
     }
+    ObservationSelection selectDetailChild(qsizetype row) const
+    {
+        const auto &item = reply->value->detailItems.at(row);
+        return {route, serial, reply->request, row, {item.source.ref, item.kind}};
+    }
 
     QObject receiver;
     QUuid route = QUuid::createUuid();
@@ -638,6 +643,164 @@ void writeObservationDocuments(const std::vector<domain::CatalogueItem> &batch, 
     const auto shared = output.filePath(u"observation-sharing.mzt"_s).toStdString();
     md::projectSharingDocument(source, shared, {true, true, true});
     md::dumpDocumentTwin(shared, output.filePath(u"observation-sharing.jsonl"_s).toStdString(), std::cerr);
+}
+
+QString querySqlStr(const QString &dbPath, const QString &sql)
+{
+    sqlite3 *db = nullptr;
+    if (sqlite3_open_v2(QFile::encodeName(dbPath).constData(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK)
+        return {};
+    const auto closeDb = qScopeGuard([&] { sqlite3_close(db); });
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql.toUtf8().constData(), -1, &stmt, nullptr) != SQLITE_OK) return {};
+    const auto fin = qScopeGuard([&] { sqlite3_finalize(stmt); });
+    if (sqlite3_step(stmt) != SQLITE_ROW) return {};
+    const auto *txt = sqlite3_column_text(stmt, 0);
+    return txt ? QString::fromUtf8(reinterpret_cast<const char *>(txt)) : QString{};
+}
+
+bool exportCoreRecordsAndVerifyMdcheck(const QString &coreDbPath, const QString &outMlbPath, QString *errorOut)
+{
+    using enum md::RecordKind;
+    sqlite3 *db = nullptr;
+    if (sqlite3_open_v2(QFile::encodeName(coreDbPath).constData(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+        if (errorOut) *errorOut = u"Failed to open Core SQLite for MLB export"_s;
+        return false;
+    }
+    const auto closeDb = qScopeGuard([&] { sqlite3_close(db); });
+
+    const md::TransformOptions options;
+    md::TransformContext context(options);
+    md::TransformRecords records(&context.memory);
+    std::set<std::string> listeners;
+    std::string originId;
+    for (const auto kind : {Artist, Work, ReleaseGroup, Release, Recording, Listing, Connection, File,
+            Artwork, Collection, Member, History, Listen, Evidence, Link, Annotation, Ext}) {
+        const auto name = md::recordName(kind);
+        sqlite3_stmt *stmt = nullptr;
+        const char *sql = "SELECT r.body FROM identity i JOIN record r USING(rid) WHERE r.kind=?1 ORDER BY i.public_id";
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+            if (errorOut) *errorOut = u"Failed to prepare Core record export query"_s;
+            return false;
+        }
+        const auto fin = qScopeGuard([&] { sqlite3_finalize(stmt); });
+        sqlite3_bind_text(stmt, 1, name.data(), static_cast<int>(name.size()), SQLITE_STATIC);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const auto *blob = static_cast<const std::uint8_t *>(sqlite3_column_blob(stmt, 0));
+            const int blobSize = sqlite3_column_bytes(stmt, 0);
+            if (!blob || blobSize <= 0) continue;
+            auto body = md::decodeRecord(std::span<const std::uint8_t>(blob, static_cast<size_t>(blobSize)));
+            if (kind == Annotation) {
+                if (const auto l = md::textMember(body, "listener"); !l.empty())
+                    listeners.emplace(l);
+            }
+            if (originId.empty()) {
+                if (const auto o = md::textMember(body, "origin"); !o.empty())
+                    originId = std::string(o);
+            }
+            records.emplace_back(kind, md::encodeNamed(kind, body), &context.memory);
+        }
+    }
+    if (records.empty()) {
+        if (errorOut) *errorOut = u"Core store exported zero records"_s;
+        return false;
+    }
+    try {
+        auto header = md::object();
+        md::setMember(header, "format", md::stringValue("mlb"));
+        md::setMember(header, "version", md::Value{std::uint64_t{1}});
+        md::setMember(header, "draft", md::Value{std::uint64_t{4}});
+        md::setMember(header, "profile", md::stringValue("private"));
+        md::setMember(header, "generation", md::stringValue(md::TypeId::mint("generation").format()));
+        if (!originId.empty()) md::setMember(header, "origin", md::stringValue(originId));
+        auto inv = md::object();
+        md::Value::Array listenerArr;
+        for (const auto &l : listeners) listenerArr.push_back(md::stringValue(l));
+        md::setMember(inv, "listeners", md::Value{std::move(listenerArr)});
+        md::setMember(inv, "histories", md::Value{md::Value::Array{}});
+        md::setMember(inv, "playlists", md::Value{md::Value::Array{}});
+        md::setMember(inv, "collections", md::Value{md::Value::Array{}});
+        md::setMember(header, "inventory", std::move(inv));
+        auto cov = md::object();
+        md::setMember(cov, "current_state", md::stringValue("complete"));
+        md::setMember(cov, "causal_history", md::stringValue("complete"));
+        md::setMember(header, "coverage", std::move(cov));
+        md::writeCheckedDocument(md::Carrier::Mlb, header, records, outMlbPath.toStdString(), context, true);
+    } catch (const std::exception &ex) {
+        if (errorOut) *errorOut = QString::fromUtf8(ex.what());
+        return false;
+    }
+
+    const QString mdcheckBin = qEnvironmentVariable("MUZAITEN_MDCHECK").trimmed();
+    const bool requireMdcheck = qEnvironmentVariableIntValue("MUZAITEN_REQUIRE_MDCHECK") != 0;
+    if (mdcheckBin.isEmpty()) {
+        if (requireMdcheck) {
+            if (errorOut) *errorOut = u"MUZAITEN_REQUIRE_MDCHECK=1 but MUZAITEN_MDCHECK is not set"_s;
+            return false;
+        }
+        return true;
+    }
+    if (!QFileInfo::exists(mdcheckBin)) {
+        if (errorOut) *errorOut = u"MUZAITEN_MDCHECK binary does not exist: "_s + mdcheckBin;
+        return false;
+    }
+    const auto runTool = [&](const QStringList &args, QByteArray &out, QByteArray &err) {
+        QProcess proc;
+        proc.start(mdcheckBin, args);
+        if (!proc.waitForFinished(15000)) return false;
+        out = proc.readAllStandardOutput();
+        err = proc.readAllStandardError();
+        return proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
+    };
+    QByteArray checkOut, checkErr;
+    if (!runTool({u"check"_s, outMlbPath}, checkOut, checkErr)) {
+        if (errorOut) *errorOut = u"mdcheck check failed: "_s + QString::fromUtf8(checkOut + checkErr);
+        return false;
+    }
+    QByteArray lintOut, lintErr;
+    if (!runTool({u"lint"_s, outMlbPath}, lintOut, lintErr)) {
+        if (errorOut) *errorOut = u"mdcheck lint failed: "_s + QString::fromUtf8(lintOut + lintErr);
+        return false;
+    }
+    QJsonParseError jerr{};
+    const auto lintDoc = QJsonDocument::fromJson(lintOut, &jerr);
+    if (jerr.error != QJsonParseError::NoError || !lintDoc.isArray() || !lintDoc.array().isEmpty()) {
+        if (errorOut) *errorOut = u"mdcheck lint reported advisories: "_s + QString::fromUtf8(lintOut);
+        return false;
+    }
+    return true;
+}
+
+AdmissionResult admitCatalogueSync(CoreClient &client, const ObservationSelection &sel, QUuid act = QUuid::createUuid())
+{
+    std::optional<AdmissionResult> out;
+    QEventLoop loop;
+    QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+    client.admitCatalogue(client, {sel, act}, [&](AdmissionResult r) {
+        out = std::move(r);
+        loop.quit();
+    });
+    loop.exec();
+    if (!out) return std::unexpected(domain::CoreError{domain::CoreErrorCode::Cancelled, "admitCatalogue timed out"});
+    return std::move(*out);
+}
+
+bool initializeIsolatedGeneration(const domain::GenerationId &gen, std::optional<domain::CorePath> &corePathOut,
+                                  std::optional<domain::HistoryPath> &historyPathOut)
+{
+    const auto stores = StoreGeneration::select();
+    const auto cp = domain::CorePath::checked(stores.profile(), gen);
+    const auto hp = domain::HistoryPath::checked(stores.profile(), gen);
+    if (!cp || !hp) return false;
+    corePathOut = *cp;
+    historyPathOut = *hp;
+    std::optional<domain::CoreResult<void>> ready;
+    domain::DomainCoordinator seed(*historyPathOut, domain::DomainOpen::InitializePair,
+        [&](auto r) { ready = std::move(r); });
+    if (!QTest::qWaitFor([&] { return ready.has_value(); }) || !*ready) return false;
+    bool closed = false;
+    seed.close([&] { closed = true; });
+    return QTest::qWaitFor([&] { return closed; });
 }
 }
 
@@ -14245,6 +14408,1541 @@ for raw in sys.stdin:
             const auto *dur = md::get<std::uint64_t>(md::member(*disp, "duration_ms"));
             QCOMPARE(dur ? *dur : 0, std::uint64_t{222000});
         }
+    }
+
+    void ytmApprovedWireSeparatesDeliveryAndSubject()
+    {
+        // 1. Wire decode validation: listing placement, item compatibility, playability states,
+        //    scope inheritance, listing.identifiers sorting, optional credit.artist, and disc_number bounds.
+        {
+            const Browse browseQuery{u"home"_s, {}};
+            const auto decodeOne = [&](QJsonObject item) {
+                return Wire::decode(QJsonObject{{u"items"_s, QJsonArray{std::move(item)}}, {u"next"_s, QJsonValue::Null}}, browseQuery);
+            };
+            const auto baseTrack = [&]() {
+                return QJsonObject{
+                    {u"ref"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}, {u"key"_s, u"dQw4w9WgXcQ"_s}}},
+                    {u"subject_kind"_s, u"recording"_s},
+                    {u"scope"_s, u"public"_s},
+                    {u"listing"_s, QJsonObject{
+                        {u"service"_s, u"youtube-music"_s}, {u"item"_s, u"video"_s}, {u"key"_s, u"dQw4w9WgXcQ"_s},
+                        {u"form"_s, u"audio-track"_s},
+                        {u"identifiers"_s, QJsonArray{u"youtube/video:dQw4w9WgXcQ"_s}},
+                    }},
+                    {u"fields"_s, QJsonObject{{u"title"_s, u"Never Gonna Give You Up"_s}}},
+                };
+            };
+
+            // Omitted listing.scope inherits item scope; omitted playable -> Unknown (still deliverable).
+            {
+                const auto dec = decodeOne(baseTrack());
+                QVERIFY(dec.has_value());
+                const auto &it = std::get<Page>(dec->content).items.first();
+                QVERIFY(it.listing.has_value());
+                QCOMPARE(it.listing->source.reportedScope, ReportedScope::Public);
+                QCOMPARE(it.playability(), Playability::Unknown);
+                QVERIFY(it.isDeliverable());
+            }
+            // Explicit playable: null -> Unknown (deliverable); playable: false -> Unplayable (not deliverable).
+            {
+                auto tNull = baseTrack();
+                auto l = tNull.value(u"listing"_s).toObject();
+                l.insert(u"playable"_s, QJsonValue::Null);
+                tNull.insert(u"listing"_s, l);
+                const auto dec = decodeOne(tNull);
+                QVERIFY(dec.has_value());
+                const auto &it = std::get<Page>(dec->content).items.first();
+                QCOMPARE(it.playability(), Playability::Unknown);
+                QVERIFY(it.isDeliverable());
+            }
+            {
+                auto tFalse = baseTrack();
+                auto l = tFalse.value(u"listing"_s).toObject();
+                l.insert(u"playable"_s, false);
+                tFalse.insert(u"listing"_s, l);
+                const auto dec = decodeOne(tFalse);
+                QVERIFY(dec.has_value());
+                const auto &it = std::get<Page>(dec->content).items.first();
+                QCOMPARE(it.playability(), Playability::Unplayable);
+                QVERIFY(!it.isDeliverable());
+            }
+            // Invalid listing.playable type rejected.
+            {
+                auto bad = baseTrack();
+                auto l = bad.value(u"listing"_s).toObject();
+                l.insert(u"playable"_s, u"true"_s);
+                bad.insert(u"listing"_s, l);
+                QVERIFY(!decodeOne(bad).has_value());
+            }
+            // Listing on non-track subject (release, artist, playlist) rejected.
+            for (const auto &[kindStr, itemTok] : std::array<std::pair<QString, QString>, 3>{
+                     {{u"release"_s, u"album"_s}, {u"artist"_s, u"channel"_s}, {u"playlist"_s, u"playlist"_s}}}) {
+                QJsonObject bad{
+                    {u"ref"_s, QJsonObject{{u"service"_s, u"youtube-music"_s}, {u"item"_s, itemTok}, {u"key"_s, u"k1"_s}}},
+                    {u"subject_kind"_s, kindStr},
+                    {u"listing"_s, QJsonObject{{u"service"_s, u"youtube-music"_s}, {u"item"_s, u"video"_s}, {u"key"_s, u"k1"_s}}},
+                    {u"fields"_s, QJsonObject{}},
+                };
+                QVERIFY(!decodeOne(bad).has_value());
+            }
+            // Standard non-track listing.item (album, artist, release-group) rejected.
+            for (const QString &badItem : {u"album"_s, u"artist"_s, u"release-group"_s, u"playlist"_s}) {
+                auto bad = baseTrack();
+                auto l = bad.value(u"listing"_s).toObject();
+                l.insert(u"item"_s, badItem);
+                bad.insert(u"listing"_s, l);
+                QVERIFY(!decodeOne(bad).has_value());
+            }
+            // Unsorted listing.identifiers rejected.
+            {
+                auto bad = baseTrack();
+                auto l = bad.value(u"listing"_s).toObject();
+                l.insert(u"identifiers"_s, QJsonArray{u"youtube/video:zzzzzzzzzzz"_s, u"youtube/video:aaaaaaaaaaa"_s});
+                bad.insert(u"listing"_s, l);
+                QVERIFY(!decodeOne(bad).has_value());
+            }
+            // disc_number bounds: 1 and 999 accepted; 0, -1, 1000, 1.5, "1" rejected.
+            for (const int okDisc : {1, 999}) {
+                auto t = baseTrack();
+                t.insert(u"disc_number"_s, okDisc);
+                const auto dec = decodeOne(t);
+                QVERIFY(dec.has_value());
+                QCOMPARE(std::get<Page>(dec->content).items.first().discNumber, std::optional<int>(okDisc));
+            }
+            for (const QJsonValue &badDisc : {QJsonValue(0), QJsonValue(-1), QJsonValue(1000), QJsonValue(1.5), QJsonValue(u"1"_s)}) {
+                auto t = baseTrack();
+                t.insert(u"disc_number"_s, badDisc);
+                QVERIFY(!decodeOne(t).has_value());
+            }
+            // Optional credit.artist accepted; empty credit.name rejected.
+            {
+                auto t = baseTrack();
+                auto f = t.value(u"fields"_s).toObject();
+                f.insert(u"credits"_s, QJsonArray{QJsonObject{{u"name"_s, u"Session Vocalist"_s}}});
+                t.insert(u"fields"_s, f);
+                const auto dec = decodeOne(t);
+                QVERIFY(dec.has_value());
+                const auto &cr = std::get<QVector<Credit>>(std::get<Page>(dec->content).items.first().fields.credits);
+                QCOMPARE(cr.size(), 1);
+                QVERIFY(!cr.first().artist.has_value());
+                QCOMPARE(cr.first().name, u"Session Vocalist"_s);
+
+                f.insert(u"credits"_s, QJsonArray{QJsonObject{{u"name"_s, u""_s}}});
+                t.insert(u"fields"_s, f);
+                QVERIFY(!decodeOne(t).has_value());
+            }
+        }
+
+        // 2. Real ExtensionHost + Core admission + replay of non-listing receipt + degraded error pass-through + mdcheck.
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(extDir));
+        const QString extId = u"example.ytm.wire"_s;
+        const QString helperPath = stateRoot.filePath(u"ytm_wire_helper.py"_s);
+        const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, sys
+
+binding = {}
+def emit(obj):
+    obj["v"] = 1
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": "example.ytm.wire", "version": "1.0"},
+              "capabilities": msg["granted"]})
+        emit({"type": "request", "id": 1, "method": "connections.open",
+              "params": {"account": "acct-ytm", "name": "YTM"}, "deadline_ms": 4000})
+    elif t == "reply" and msg.get("id") == 1:
+        binding = msg.get("result", {})
+        for cap in ("catalogue", "media.resolve"):
+            emit({"type": "notify", "name": "status",
+                  "data": {**binding, "capability": cap, "state": "ready"}})
+    elif t == "request":
+        rid = msg["id"]
+        m = msg.get("method", "")
+        p = msg.get("params") or {}
+        if m == "catalogue.page":
+            dest = p.get("destination", "")
+            if dest == "degraded-dest":
+                emit({"type": "reply", "id": rid, "error": {**binding, "code": "degraded"}})
+                continue
+            items = [
+                # 0: ATV public song, omitted playable, linked + unlinked + account-linked credits, like_status.
+                {
+                    "ref": {"service": "youtube", "item": "video", "key": "dQw4w9WgXcQ"},
+                    "subject_kind": "recording", "scope": "public",
+                    "supplier": "Sony Music Entertainment",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "dQw4w9WgXcQ",
+                                "scope": "public", "form": "audio-track",
+                                "identifiers": ["youtube/video:dQw4w9WgXcQ"]},
+                    "fields": {
+                        "title": "Never Gonna Give You Up", "duration_ms": 213000, "released": "1987",
+                        "credits": [
+                            {"artist": {"service": "youtube", "item": "channel", "key": "UCuAXFkgsw1L7xaCfnd5JJOw"},
+                             "name": "Rick Astley", "join": " feat. "},
+                            {"name": "Session Vocalist", "join": " & "},
+                            {"artist": {"service": "youtube", "item": "channel", "key": "opaque-acct-artist", "scope": "account"},
+                             "name": "Opaque Guest"},
+                        ],
+                        "identifiers": ["isrc:GBARL9300135"],
+                    },
+                    "release": {"title": "Whenever You Need Somebody",
+                                "ref": {"service": "youtube-music", "item": "album", "key": "MPREb_abc12345678"}},
+                    "track_number": 1, "like_status": "like",
+                },
+                # 1: Greyed-out track (explicit playable: false).
+                {
+                    "ref": {"service": "youtube", "item": "video", "key": "GreyVid0001"},
+                    "subject_kind": "recording", "scope": "public",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "GreyVid0001",
+                                "scope": "public", "playable": False,
+                                "identifiers": ["youtube/video:GreyVid0001"]},
+                    "fields": {"title": "Greyed Track"},
+                },
+                # 2: Public MPREb_ album (no listing).
+                {
+                    "ref": {"service": "youtube-music", "item": "album", "key": "MPREb_abc12345678"},
+                    "subject_kind": "release", "scope": "public",
+                    "fields": {
+                        "title": "Whenever You Need Somebody", "released": "1987",
+                        "credits": [{"artist": {"service": "youtube", "item": "channel", "key": "UCuAXFkgsw1L7xaCfnd5JJOw"},
+                                     "name": "Rick Astley"}],
+                        "identifiers": ["youtube-music/album:MPREb_abc12345678"],
+                    },
+                },
+                # 3: Public UC artist (no listing).
+                {
+                    "ref": {"service": "youtube", "item": "channel", "key": "UCuAXFkgsw1L7xaCfnd5JJOw"},
+                    "subject_kind": "artist", "scope": "public",
+                    "fields": {"name": "Rick Astley", "identifiers": ["youtube/channel:UCuAXFkgsw1L7xaCfnd5JJOw"]},
+                },
+                # 4: Public subject with private delivery path (listing.scope: account).
+                {
+                    "ref": {"service": "youtube", "item": "video", "key": "PrivDeliv01"},
+                    "subject_kind": "recording", "scope": "public",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "PrivDeliv01", "scope": "account"},
+                    "fields": {"title": "Private Delivery Public Song"},
+                },
+                # 5: Song with omitted title/name (empty fields) and unknown form.
+                {
+                    "ref": {"service": "youtube", "item": "video", "key": "NoTitle0001"},
+                    "subject_kind": "recording", "scope": "public",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "NoTitle0001",
+                                "scope": "public", "identifiers": ["youtube/video:NoTitle0001"]},
+                    "fields": {},
+                },
+                # 6: Account-scoped opaque album ref (no listing).
+                {
+                    "ref": {"service": "youtube-music", "item": "album", "key": "FEmusic_library_privately_owned_release_1"},
+                    "subject_kind": "release", "scope": "account",
+                    "fields": {"title": "Uploaded Album"},
+                },
+            ]
+            pres = {"pm_version": 1, "components": [
+                {"type": "list", "rows": [0, 1, 2, 3, 4, 5, 6]},
+                {"type": "action", "action": "play-now", "label": "Play ATV", "subject": {"row": 0}},
+                {"type": "action", "action": "play-now", "label": "Play Grey", "subject": {"row": 1}},
+            ]}
+            emit({"type": "reply", "id": rid, "result": {**binding, "items": items, "next": None, "presentation": pres}})
+        elif m == "catalogue.detail":
+            ref = p.get("ref") or {}
+            key = ref.get("key", "")
+            if key.startswith("batch:"):
+                wrapper = {
+                    "ref": ref, "subject_kind": "recording", "scope": "account",
+                    "listing": {"service": "youtube-music", "item": "video", "key": key, "scope": "account"},
+                    "fields": {},
+                }
+                children = [
+                    {
+                        "ref": {"service": "youtube", "item": "video", "key": "BatchPub001"},
+                        "subject_kind": "recording", "scope": "public",
+                        "listing": {"service": "youtube-music", "item": "video", "key": "BatchPub001",
+                                    "scope": "public", "form": "official-video",
+                                    "identifiers": ["youtube/video:BatchPub001"]},
+                        "fields": {"title": "Batch Public Child"},
+                    },
+                    {
+                        "ref": {"service": "youtube", "item": "video", "key": "short10chr"},
+                        "subject_kind": "recording", "scope": "account",
+                        "listing": {"service": "youtube-music", "item": "video", "key": "short10chr", "scope": "account"},
+                        "fields": {"title": "Batch Account Child"},
+                    },
+                ]
+                emit({"type": "reply", "id": rid, "result": {**binding, "item": wrapper, "items": children, "next": None}})
+            else:
+                # Noncanonical detail echo downgraded to account with stripped identifiers.
+                emit({"type": "reply", "id": rid, "result": {**binding, "item": {
+                    "ref": ref, "subject_kind": "recording", "scope": "account",
+                    "listing": {"service": "youtube-music", "item": "video", "key": key, "scope": "account"},
+                    "fields": {"title": "Downgraded Echo"},
+                }, "items": [], "next": None}})
+        else:
+            emit({"type": "reply", "id": rid, "error": {**binding, "code": "unknown_method"}})
+)PY";
+        {
+            QFile f(helperPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write(script), script.size());
+            QVERIFY(f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, u"YTM Wire"_s}, {u"version"_s, u"1.0"_s},
+                {u"executable"_s, helperPath}, {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s, u"media.resolve"_s}},
+                {u"optional_capabilities"_s, QJsonArray{capability}},
+                {u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"recording"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}, {u"playable"_s, true}}},
+                    {u"release"_s, QJsonObject{{u"service"_s, u"youtube-music"_s}, {u"item"_s, u"album"_s}}},
+                    {u"artist"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"channel"_s}}},
+                }},
+                {u"destinations"_s, QJsonArray{
+                    QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}},
+                    QJsonObject{{u"id"_s, u"degraded-dest"_s}, {u"label"_s, u"Degraded"_s}},
+                }},
+            };
+            QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+        }
+
+        domain::GenerationId gen = domain::GenerationId::mint();
+        std::optional<domain::CorePath> corePath;
+        std::optional<domain::HistoryPath> historyPath;
+        QVERIFY(initializeIsolatedGeneration(gen, corePath, historyPath));
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+        auto &host = *runtime.core().extensionHost();
+        auto &client = runtime.client();
+        QVERIFY(QTest::qWaitFor([&] { return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool(); }));
+        QVERIFY2(host.setEnabled(extId, true, false, {capability}), qPrintable(host.lastError()));
+        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] {
+            for (const auto &st : host.extensions()) {
+                if (st.id != extId) continue;
+                return std::ranges::any_of(st.readiness, [](const auto &r) {
+                    return r.capability == capability && r.state == ExtensionReadiness::State::Ready;
+                });
+            }
+            return false;
+        }));
+
+        // ExtensionProcess passes "degraded" through on catalogue methods.
+        {
+            RouteReplies deg(host);
+            host.openCatalogueRoute(deg.route, deg.next(), extId, u"degraded-dest"_s);
+            QVERIFY(QTest::qWaitFor([&] { return deg.reply.has_value(); }));
+            QVERIFY(!deg.reply->ok());
+            QCOMPARE(deg.reply->error.code, u"degraded"_s);
+        }
+
+        RouteReplies route(host);
+        host.openCatalogueRoute(route.route, route.next(), extId, u"home"_s);
+        QVERIFY(route.ready());
+        const auto &pageItems = route.page().items;
+        QCOMPARE(pageItems.size(), 7);
+        const auto session = route.reply->value->session;
+
+        // Omitted playable (row 0) is deliverable & accepted by checkedCatalogueAction; playable:false (row 1) is refused.
+        QVERIFY(host.checkedCatalogueAction({route.route, route.serial, false, session, 1, pageItems[0].source.ref, 0}).has_value());
+        QVERIFY(!host.checkedCatalogueAction({route.route, route.serial, false, session, 2, pageItems[1].source.ref, 0}).has_value());
+
+        // Shared Track projection uses delivering listing key & excludes account-only facts on public tracks.
+        const auto routing = host.serviceRouting();
+        const auto projAtv = projectTrackFromItem(extId, session.connection.id, routing.get(), pageItems[0], true);
+        QVERIFY(projAtv.has_value());
+        QCOMPARE(projAtv->path, (MediaRef{extId, u"dQw4w9WgXcQ"_s}.toUri()));
+        QVERIFY(projAtv->extensionListing.has_value() && !projAtv->extensionListing->accountScoped);
+        QCOMPARE(projAtv->extensionListing->service, u"youtube-music"_s);
+        QCOMPARE(projAtv->extensionListing->key, u"dQw4w9WgXcQ"_s);
+        QVERIFY(projAtv->extensionConnectionId.isEmpty());
+        QCOMPARE(projAtv->isrc, u"GBARL9300135"_s);
+        QCOMPARE(projAtv->extensionArtistKey, u"UCuAXFkgsw1L7xaCfnd5JJOw"_s);
+        QVERIFY(!projectTrackFromItem(extId, session.connection.id, routing.get(), pageItems[1], true).has_value());
+
+        // Public subject with private delivery path stays account-pinned in Track projection.
+        const auto projPrivDeliv = projectTrackFromItem(extId, session.connection.id, routing.get(), pageItems[4], true);
+        QVERIFY(projPrivDeliv.has_value());
+        QVERIFY(!projPrivDeliv->extensionListing.has_value());
+        QCOMPARE(projPrivDeliv->extensionConnectionId, session.connection.id);
+
+        // Admit ATV song (row 0), greyed song (row 1), album (row 2), artist (row 3), private-delivery song (row 4),
+        // titleless song (row 5), opaque account album (row 6).
+        const auto admAtv = admitCatalogueSync(client, route.select(0));
+        QVERIFY2(admAtv && admAtv->observation, admAtv ? "" : admAtv.error().detail.c_str());
+        QVERIFY(!admAtv->observation->listing.empty());
+        QCOMPARE(admAtv->observation->artists.size(), 3U); // 1 public linked + 2 local credit slots (unlinked + account-linked)
+
+        const auto admGrey = admitCatalogueSync(client, route.select(1));
+        QVERIFY(admGrey && admGrey->observation);
+
+        const QUuid albumAct = QUuid::createUuid();
+        const auto admAlbum = admitCatalogueSync(client, route.select(2), albumAct);
+        QVERIFY(admAlbum && admAlbum->observation);
+        QVERIFY(admAlbum->observation->listing.empty()); // No synthetic listing on Release!
+        // Replay of non-listing receipt succeeds identically.
+        const auto admAlbumReplay = admitCatalogueSync(client, route.select(2), albumAct);
+        QVERIFY(admAlbumReplay && admAlbumReplay->replayed && admAlbumReplay->observation == admAlbum->observation);
+        QVERIFY(admAlbumReplay->observation->listing.empty());
+
+        const auto admArtist = admitCatalogueSync(client, route.select(3));
+        QVERIFY(admArtist && admArtist->observation && admArtist->observation->listing.empty());
+
+        const auto admPrivDeliv = admitCatalogueSync(client, route.select(4));
+        QVERIFY(admPrivDeliv && admPrivDeliv->observation && !admPrivDeliv->observation->listing.empty());
+
+        const auto admNoTitle = admitCatalogueSync(client, route.select(5));
+        QVERIFY(admNoTitle && admNoTitle->observation);
+
+        const auto admAcctAlbum = admitCatalogueSync(client, route.select(6));
+        QVERIFY(admAcctAlbum && admAcctAlbum->observation && admAcctAlbum->observation->listing.empty());
+
+        // Batch wrapper detail: wrapper refused as BrowseOnly; children admit with intact public vs account fence.
+        host.queryCatalogueRoute(route.route, route.next(), Detail{{u"youtube"_s, u"video"_s, u"batch:BatchPub001"_s}, SubjectKind::Recording});
+        QVERIFY(route.ready());
+        const auto wrapPrep = host.prepareCatalogueObservation(route.select({}));
+        QVERIFY(!wrapPrep && wrapPrep.error().code == ObservationError::BrowseOnly);
+        QCOMPARE(route.reply->value->detailItems.size(), 2);
+        const auto admBatchPub = admitCatalogueSync(client, route.selectDetailChild(0));
+        QVERIFY(admBatchPub && admBatchPub->observation);
+        const auto admBatchAcct = admitCatalogueSync(client, route.selectDetailChild(1));
+        QVERIFY(admBatchAcct && admBatchAcct->observation);
+
+        // Noncanonical detail echo stays account-scoped.
+        host.queryCatalogueRoute(route.route, route.next(), Detail{{u"youtube"_s, u"video"_s, u"noncanon-key"_s}, SubjectKind::Recording});
+        QVERIFY(route.ready());
+        const auto admEcho = admitCatalogueSync(client, route.select({}));
+        QVERIFY(admEcho && admEcho->observation);
+
+        // Verify Core contents directly.
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            // ATV song: public catalogue-metadata/1 with attribution.ref, no like_status, no opaque account artist key,
+            // accepted listing-of, candidate identified-by on listing + recording + linked artist.
+            const auto atvEv = core->evidenceFor(admAtv->observation->subject, "catalogue-metadata/1", 5);
+            QVERIFY(atvEv && atvEv->size() == 1);
+            const auto atvBody = md::decodeRecord(atvEv->front().body);
+            const auto atvTwin = md::dumpTwinRecord(atvEv->front().body);
+            QVERIFY(!atvTwin.contains("opaque-acct-artist") && !atvTwin.contains("like_status"));
+            QCOMPARE(md::textMember(*md::member(atvBody, "attribution"), "ref"), admAtv->observation->listing);
+            const auto loHead = core->linkHeads({admAtv->observation->listing, "listing-of", domain::EntityTarget{admAtv->observation->subject}});
+            QVERIFY(loHead && loHead->state == domain::LinkState::Accepted);
+            const auto lstIdHead = core->linkHeads({admAtv->observation->listing, "identified-by", domain::LiteralTarget{"youtube/video:dQw4w9WgXcQ"}});
+            QVERIFY(lstIdHead && lstIdHead->state == domain::LinkState::Candidate);
+            const auto isrcHead = core->linkHeads({admAtv->observation->subject, "identified-by", domain::LiteralTarget{"isrc:GBARL9300135"}});
+            QVERIFY(isrcHead && isrcHead->state == domain::LinkState::Candidate);
+            const auto artIdHead = core->linkHeads({admArtist->observation->subject, "identified-by", domain::LiteralTarget{"youtube/channel:UCuAXFkgsw1L7xaCfnd5JJOw"}});
+            QVERIFY(artIdHead && artIdHead->state == domain::LinkState::Candidate);
+            // Public album: catalogue-metadata/1 has NO attribution.ref and has candidate identified-by.
+            const auto albEv = core->evidenceFor(admAlbum->observation->subject, "catalogue-metadata/1", 5);
+            QVERIFY(albEv && albEv->size() == 1);
+            const auto albBody = md::decodeRecord(albEv->front().body);
+            QVERIFY(!md::member(*md::member(albBody, "attribution"), "ref"));
+            const auto albIdHead = core->linkHeads({admAlbum->observation->subject, "identified-by", domain::LiteralTarget{"youtube-music/album:MPREb_abc12345678"}});
+            QVERIFY(albIdHead && albIdHead->state == domain::LinkState::Candidate);
+            // Public subject with private delivery path: catalogue-metadata/1 omits attribution.ref; listing is scope=account.
+            const auto pdEv = core->evidenceFor(admPrivDeliv->observation->subject, "catalogue-metadata/1", 5);
+            QVERIFY(pdEv && pdEv->size() == 1);
+            const auto pdBody = md::decodeRecord(pdEv->front().body);
+            QVERIFY(!md::member(*md::member(pdBody, "attribution"), "ref"));
+            const auto pdLst = core->find(admPrivDeliv->observation->listing);
+            QVERIFY(pdLst && *pdLst);
+            QCOMPARE(md::textMember(md::decodeRecord((*pdLst)->body), "scope"), "account");
+            // Batch wrapper never landed in ops_observation_identity; account child stayed scope=1, public child scope=0.
+            QCOMPARE(querySqlStr(corePath->filePath(), u"SELECT count(*) FROM ops_observation_identity WHERE opaque_key LIKE 'batch:%'"_s), u"0"_s);
+            QCOMPARE(querySqlStr(corePath->filePath(), u"SELECT count(*) FROM ops_observation_identity WHERE scope=0 AND opaque_key='BatchPub001'"_s), u"2"_s);
+            QCOMPARE(querySqlStr(corePath->filePath(), u"SELECT count(*) FROM ops_observation_identity WHERE scope=0 AND opaque_key='short10chr'"_s), u"0"_s);
+            QCOMPARE(querySqlStr(corePath->filePath(), u"SELECT count(*) FROM ops_observation_identity WHERE scope=0 AND opaque_key='noncanon-key'"_s), u"0"_s);
+        }
+
+        QVERIFY(runtime.shutdown());
+        QString mdErr;
+        QVERIFY2(exportCoreRecordsAndVerifyMdcheck(corePath->filePath(), stateRoot.filePath(u"ytm-wire.mlb"_s), &mdErr),
+                 qPrintable(mdErr));
+    }
+
+    // Boots an isolated RuntimeFixture, Qobuz-shaped helper, Core admission, Rate/Prefer action, and optional mdcheck lint (~1-2s).
+    void qobuzStandaloneTrackAdmitsAndLints()
+    {
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(extDir));
+        const QString extId = u"example.qobuz.wire"_s;
+        const QString helperPath = stateRoot.filePath(u"qobuz_wire_helper.py"_s);
+        const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, sys
+
+binding = {}
+def emit(obj):
+    obj["v"] = 1
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": "example.qobuz.wire", "version": "1.0"},
+              "capabilities": msg["granted"]})
+        emit({"type": "request", "id": 1, "method": "connections.open",
+              "params": {"account": "acct-qobuz", "name": "Qobuz"}, "deadline_ms": 4000})
+    elif t == "reply" and msg.get("id") == 1:
+        binding = msg.get("result", {})
+        for cap in ("catalogue", "media.resolve"):
+            emit({"type": "notify", "name": "status",
+                  "data": {**binding, "capability": cap, "state": "ready"}})
+    elif t == "request":
+        rid = msg["id"]
+        if msg.get("method") == "catalogue.page":
+            item = {
+                "ref": {"service": "qobuz", "item": "track", "key": "123456789"},
+                "subject_kind": "track",
+                "scope": "public",
+                "supplier": "Sony Music",
+                "listing": {
+                    "service": "qobuz", "item": "track", "key": "123456789",
+                    "scope": "public", "playable": True, "form": "audio-track",
+                    "quality": [
+                        {"codec": "flac", "bit_depth": 24, "sample_rate_hz": 192000, "channels": 2},
+                        {"codec": "mp3", "sample_rate_hz": 44100, "channels": 2, "bitrate_kbps": 320},
+                    ],
+                },
+                "fields": {
+                    "title": "Never Gonna Give You Up",
+                    "version": "2022 Remaster",
+                    "duration_ms": 213500,
+                    "released": "2022-05-20",
+                    "original_released": "1987-11-16",
+                    "medium_format": "Digital Media",
+                    "labels": ["BMG Rights Management"],
+                    "explicit": False,
+                    "copyright": "(P) 2022 BMG",
+                    "credits": [{"artist": {"service": "qobuz", "item": "artist", "key": "654321"}, "name": "Rick Astley"}],
+                    "contributors": [{"name": "Mike Stock", "roles": [{"role": "composer", "text": "Composer"},
+                                                                      {"role": "producer", "text": "Producer"}]}],
+                    "identifiers": ["isrc:GBARL9300135", "qobuz/track:123456789"],
+                },
+                "release": {
+                    "title": "Whenever You Need Somebody (Deluxe)",
+                    "ref": {"service": "qobuz", "item": "album", "key": "0825646910328"},
+                },
+                "disc_number": 2,
+                "track_number": 1,
+            }
+            pres = {"pm_version": 1, "components": [
+                {"type": "list", "rows": [0]},
+                {"type": "action", "action": "rate", "label": "Rate 80", "value": 80, "subject": {"row": 0}},
+                {"type": "action", "action": "prefer", "label": "Like", "value": "like", "subject": {"row": 0}},
+            ]}
+            emit({"type": "reply", "id": rid, "result": {**binding, "items": [item], "next": None, "presentation": pres}})
+        else:
+            emit({"type": "reply", "id": rid, "error": {**binding, "code": "unknown_method"}})
+)PY";
+        {
+            QFile f(helperPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write(script), script.size());
+            QVERIFY(f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, u"Qobuz Wire"_s}, {u"version"_s, u"1.0"_s},
+                {u"executable"_s, helperPath}, {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s, u"media.resolve"_s}},
+                {u"optional_capabilities"_s, QJsonArray{capability}},
+                {u"services"_s, QJsonArray{u"qobuz"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"track"_s, QJsonObject{{u"service"_s, u"qobuz"_s}, {u"item"_s, u"track"_s}, {u"playable"_s, true}}},
+                    {u"release"_s, QJsonObject{{u"service"_s, u"qobuz"_s}, {u"item"_s, u"album"_s}}},
+                    {u"artist"_s, QJsonObject{{u"service"_s, u"qobuz"_s}, {u"item"_s, u"artist"_s}}},
+                }},
+                {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+            };
+            QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+        }
+
+        domain::GenerationId gen = domain::GenerationId::mint();
+        std::optional<domain::CorePath> corePath;
+        std::optional<domain::HistoryPath> historyPath;
+        QVERIFY(initializeIsolatedGeneration(gen, corePath, historyPath));
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+        auto &app = runtime.core();
+        auto &host = *app.extensionHost();
+        auto &client = runtime.client();
+        QVERIFY(QTest::qWaitFor([&] { return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool(); }));
+        QVERIFY2(host.setEnabled(extId, true, false, {capability}), qPrintable(host.lastError()));
+        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] {
+            for (const auto &st : host.extensions()) {
+                if (st.id != extId) continue;
+                return std::ranges::any_of(st.readiness, [](const auto &r) {
+                    return r.capability == capability && r.state == ExtensionReadiness::State::Ready;
+                });
+            }
+            return false;
+        }));
+
+        RouteReplies route(host);
+        host.openCatalogueRoute(route.route, route.next(), extId, u"home"_s);
+        QVERIFY(route.ready());
+        const auto &item = route.page().items.first();
+        QCOMPARE(item.kind, SubjectKind::Track);
+        QCOMPARE(item.discNumber, std::optional<int>(2));
+        QCOMPARE(item.trackNumber, std::optional<int>(1));
+
+        // Shared Track projection carries discNumber, ISRC, and directly registered public listing.
+        const auto projected = projectTrackFromItem(extId, route.reply->value->session.connection.id,
+                                                    host.serviceRouting().get(), item, true);
+        QVERIFY(projected.has_value());
+        QCOMPARE(projected->discNumber, 2);
+        QCOMPARE(projected->trackNumber, 1);
+        QCOMPARE(projected->isrc, u"GBARL9300135"_s);
+        QVERIFY(projected->extensionListing.has_value() && !projected->extensionListing->accountScoped);
+        QCOMPARE(projected->extensionListing->service, u"qobuz"_s);
+        QCOMPARE(projected->extensionListing->key, u"123456789"_s);
+        QCOMPARE(projected->extensionArtistKey, u"654321"_s);
+        QCOMPARE(projected->extensionAlbumKey, u"0825646910328"_s);
+
+        // PlayerCore::mergeExtensionTrackMetadata merges discNumber onto queued Track.
+        Track queued;
+        queued.path = projected->path;
+        queued.extensionListing = projected->extensionListing;
+        app.player()->resetQueue({queued});
+        QVERIFY(app.player()->mergeExtensionTrackMetadata({*projected}));
+        QCOMPARE(app.player()->queue().first().discNumber, 2);
+
+        // Standalone Track admits as Recording + Listing (Q6).
+        const auto admitted = admitCatalogueSync(client, route.select(0));
+        QVERIFY2(admitted && admitted->observation, admitted ? "" : admitted.error().detail.c_str());
+        const auto &obs = *admitted->observation;
+        QVERIFY(QString::fromStdString(obs.subject).startsWith(u"recording_"_s));
+        QVERIFY(QString::fromStdString(obs.listing).startsWith(u"listing_"_s));
+        QCOMPARE(obs.artists.size(), 1U);
+
+        // Rate and Prefer catalogue actions work on SubjectKind::Track.
+        {
+            std::optional<QJsonObject> rateReply;
+            app.submitCatalogueAction({route.route, route.serial, false, route.reply->value->session,
+                                       1, item.source.ref, app.player()->queueRevision()}, {},
+                                      [&](QJsonObject r) { rateReply = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return rateReply.has_value(); }));
+            QVERIFY2(!rateReply->contains(u"error"_s), qPrintable(QJsonDocument(*rateReply).toJson(QJsonDocument::Compact)));
+        }
+
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto evs = core->evidenceFor(obs.subject, "catalogue-metadata/1", 5);
+            QVERIFY(evs && evs->size() == 1);
+            const auto evBody = md::decodeRecord(evs->front().body);
+            const auto *val = md::member(evBody, "value");
+            const auto *fields = md::member(*val, "fields");
+            QVERIFY(val && fields);
+            // Track-only medium_format stripped; stated qobuz/track retained in fields.identifiers.
+            QVERIFY(!md::member(*fields, "medium_format"));
+            const auto *ids = md::get<md::Value::Array>(md::member(*fields, "identifiers"));
+            QVERIFY(ids && ids->size() == 2);
+            QCOMPARE(md::text(&ids->at(0)), "isrc:GBARL9300135");
+            QCOMPARE(md::text(&ids->at(1)), "qobuz/track:123456789");
+            QCOMPARE(md::textMember(*val, "supplier"), "Sony Music");
+            QCOMPARE(md::textMember(*md::member(evBody, "attribution"), "key"), "qobuz/track:123456789");
+            QCOMPARE(md::textMember(*md::member(evBody, "attribution"), "ref"), obs.listing);
+
+            const auto loHead = core->linkHeads({obs.listing, "listing-of", domain::EntityTarget{obs.subject}});
+            QVERIFY(loHead && loHead->state == domain::LinkState::Accepted);
+            // Kind-compatible candidate identified-by links only: isrc on recording, qobuz/artist on artist,
+            // NO qobuz/track on recording, NO identified-by on listing.
+            const auto isrcHead = core->linkHeads({obs.subject, "identified-by", domain::LiteralTarget{"isrc:GBARL9300135"}});
+            QVERIFY(isrcHead && isrcHead->state == domain::LinkState::Candidate);
+            const auto trackIdHead = core->linkHeads({obs.subject, "identified-by", domain::LiteralTarget{"qobuz/track:123456789"}});
+            QVERIFY(!trackIdHead || trackIdHead->heads.ids.empty());
+            const auto artIdHead = core->linkHeads({obs.artists.front(), "identified-by", domain::LiteralTarget{"qobuz/artist:654321"}});
+            QVERIFY(artIdHead && artIdHead->state == domain::LinkState::Candidate);
+            QCOMPARE(querySqlStr(corePath->filePath(), QStringLiteral(
+                "SELECT count(*) FROM link_key lk JOIN identity i ON i.rid=lk.from_rid "
+                "WHERE lk.relation='identified-by' AND i.public_id='%1'")
+                .arg(QString::fromStdString(obs.listing))), u"0"_s);
+        }
+
+        QVERIFY(runtime.shutdown());
+        QString mdErr;
+        QVERIFY2(exportCoreRecordsAndVerifyMdcheck(corePath->filePath(), stateRoot.filePath(u"qobuz-track.mlb"_s), &mdErr),
+                 qPrintable(mdErr));
+    }
+
+    // Boots an isolated RuntimeFixture, offline helper, Core admission, and ExtensionCatalogueView menu check (~1-2s).
+    void nameOnlyCreditsAreStablePerSlot()
+    {
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(extDir));
+        const QString extId = u"example.credits.slots"_s;
+        const QString helperPath = stateRoot.filePath(u"credits_slots_helper.py"_s);
+        const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, sys
+
+binding = {}
+def emit(obj):
+    obj["v"] = 1
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+def make_ytm_song(vid, title, credits, contributors=None):
+    fields = {"title": title, "credits": credits}
+    if contributors is not None:
+        fields["contributors"] = contributors
+    return {
+        "ref": {"service": "youtube", "item": "video", "key": vid},
+        "subject_kind": "recording", "scope": "public",
+        "listing": {"service": "youtube-music", "item": "video", "key": vid,
+                    "scope": "public", "form": "audio-track",
+                    "identifiers": [f"youtube/video:{vid}"]},
+        "fields": fields,
+    }
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": "example.credits.slots", "version": "1.0"},
+              "capabilities": msg["granted"]})
+        emit({"type": "request", "id": 1, "method": "connections.open",
+              "params": {"account": "acct-slots", "name": "Slots"}, "deadline_ms": 4000})
+    elif t == "reply" and msg.get("id") == 1:
+        binding = msg.get("result", {})
+        emit({"type": "notify", "name": "status",
+              "data": {**binding, "capability": "catalogue", "state": "ready"}})
+    elif t == "request" and msg.get("method") == "catalogue.page":
+        items = [
+            make_ytm_song("NorthVid001", "North Track A", [{"name": "North"}],
+                          [{"name": "Unlinked Producer", "roles": [{"role": "producer"}]}]),
+            make_ytm_song("NorthVid002", "North Track B", [{"name": "North"}]),
+            make_ytm_song("DupNorth001", "Duplicate Slot", [{"name": "North", "join": " & "}, {"name": "North"}]),
+            make_ytm_song("CjkTrack001", "CJK A", [{"name": "宇多田ヒカル", "join": " × "}, {"name": "米津玄師"}]),
+            make_ytm_song("CjkTrack002", "CJK B", [{"name": "宇多田ヒカル"}]),
+            make_ytm_song("NavCheck001", "Nav Gating", [
+                {"name": "Public Artist", "artist": {"service": "youtube", "item": "channel", "key": "UCuAXFkgsw1L7xaCfnd5JJOw", "scope": "public"}, "join": ", "},
+                {"name": "Account Artist", "artist": {"service": "youtube", "item": "channel", "key": "acct-opaque-chan", "scope": "account"}, "join": ", "},
+                {"name": "Name Only Artist"},
+            ]),
+        ]
+        emit({"type": "reply", "id": msg["id"], "result": {**binding, "items": items, "next": None}})
+    elif t == "request" and msg.get("method") == "catalogue.detail":
+        ref = (msg.get("params") or {}).get("ref") or {}
+        emit({"type": "reply", "id": msg["id"], "result": {**binding, "item": {
+            "ref": ref, "subject_kind": "artist", "scope": "account", "fields": {"name": "Detail Artist"}}}})
+    elif t == "request":
+        emit({"type": "reply", "id": msg["id"], "error": {**binding, "code": "unknown_method"}})
+)PY";
+        {
+            QFile f(helperPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write(script), script.size());
+            QVERIFY(f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, u"Credit Slots"_s}, {u"version"_s, u"1.0"_s},
+                {u"executable"_s, helperPath}, {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s}},
+                {u"optional_capabilities"_s, QJsonArray{capability}},
+                {u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"recording"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}, {u"playable"_s, true}}},
+                    {u"artist"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"channel"_s}}},
+                }},
+                {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+            };
+            QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+        }
+
+        domain::GenerationId gen = domain::GenerationId::mint();
+        std::optional<domain::CorePath> corePath;
+        std::optional<domain::HistoryPath> historyPath;
+        QVERIFY(initializeIsolatedGeneration(gen, corePath, historyPath));
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+        auto &host = *runtime.core().extensionHost();
+        auto &client = runtime.client();
+        QVERIFY(QTest::qWaitFor([&] { return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool(); }));
+        QVERIFY2(host.setEnabled(extId, true, false, {capability}), qPrintable(host.lastError()));
+        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] {
+            for (const auto &st : host.extensions()) {
+                if (st.id != extId) continue;
+                return std::ranges::any_of(st.readiness, [](const auto &r) {
+                    return r.capability == capability && r.state == ExtensionReadiness::State::Ready;
+                });
+            }
+            return false;
+        }));
+
+        RouteReplies route(host);
+        host.openCatalogueRoute(route.route, route.next(), extId, u"home"_s);
+        QVERIFY(route.ready());
+        const auto &items = route.page().items;
+        QCOMPARE(items.size(), 6);
+
+        // Two "North" tracks get distinct local artist holdings; repeat observation reuses exact ID.
+        const auto northA = admitCatalogueSync(client, route.select(0));
+        const auto northB = admitCatalogueSync(client, route.select(1));
+        const auto northARepeat = admitCatalogueSync(client, route.select(0));
+        QVERIFY(northA && northA->observation && northB && northB->observation && northARepeat && northARepeat->observation);
+        QCOMPARE(northA->observation->artists.size(), 1U);
+        QCOMPARE(northB->observation->artists.size(), 1U);
+        QVERIFY(northA->observation->artists[0] != northB->observation->artists[0]);
+        QCOMPARE(northARepeat->observation->artists[0], northA->observation->artists[0]);
+
+        // Duplicate "North" slots on one track get distinct local artists, stable on repeat.
+        const auto dup1 = admitCatalogueSync(client, route.select(2));
+        const auto dup2 = admitCatalogueSync(client, route.select(2));
+        QVERIFY(dup1 && dup1->observation && dup2 && dup2->observation);
+        QCOMPARE(dup1->observation->artists.size(), 2U);
+        QVERIFY(dup1->observation->artists[0] != dup1->observation->artists[1]);
+        QCOMPARE(dup2->observation->artists, dup1->observation->artists);
+
+        // CJK credit slots are distinct across tracks and slots, and stable on repeat.
+        const auto cjk1 = admitCatalogueSync(client, route.select(3));
+        const auto cjk2 = admitCatalogueSync(client, route.select(4));
+        const auto cjk1Repeat = admitCatalogueSync(client, route.select(3));
+        QVERIFY(cjk1 && cjk1->observation && cjk2 && cjk2->observation && cjk1Repeat && cjk1Repeat->observation);
+        QCOMPARE(cjk1->observation->artists.size(), 2U);
+        QCOMPARE(cjk2->observation->artists.size(), 1U);
+        QVERIFY(cjk1->observation->artists[0] != cjk1->observation->artists[1]);
+        QVERIFY(cjk1->observation->artists[0] != cjk2->observation->artists[0]);
+        QCOMPARE(cjk1Repeat->observation->artists, cjk1->observation->artists);
+
+        // Verify local artist holdings carry exact name, zero identified-by, and name-only contributor has no artist key.
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto artA = core->find(northA->observation->artists[0]);
+            QVERIFY(artA && *artA);
+            QCOMPARE(md::textMember(md::decodeRecord((*artA)->body), "name"), "North");
+            const auto artCjk = core->find(cjk1->observation->artists[0]);
+            QVERIFY(artCjk && *artCjk);
+            QCOMPARE(QString::fromUtf8(md::textMember(md::decodeRecord((*artCjk)->body), "name")), u"宇多田ヒカル"_s);
+            QCOMPARE(querySqlStr(corePath->filePath(), QStringLiteral(
+                "SELECT count(*) FROM link_key lk JOIN identity i ON i.rid=lk.from_rid "
+                "WHERE lk.relation='identified-by' AND i.public_id='%1'")
+                .arg(QString::fromStdString(northA->observation->artists[0]))), u"0"_s);
+            const auto evA = core->evidenceFor(northA->observation->subject, "catalogue-metadata/1", 5);
+            QVERIFY(evA && !evA->empty());
+            const auto evBody = md::decodeRecord(evA->front().body);
+            const auto *contribs = md::member(*md::member(*md::member(evBody, "value"), "fields"), "contributors");
+            QVERIFY(contribs);
+            const auto &firstContrib = md::items(contribs).front();
+            QCOMPARE(md::textMember(firstContrib, "name"), "Unlinked Producer");
+            QVERIFY(!md::member(firstContrib, "artist"));
+        }
+
+        // UI "Go to artist" menu gating on credit.artist and scope.
+        {
+            ExtensionCatalogueView view(&client, nullptr);
+            view.m_extension = extId;
+            view.m_session = route.reply->value->session;
+            view.m_ready = true;
+            view.m_route = route.route;
+
+            // Name-only credit item -> NO "Go to artist" menu item.
+            QMenu nameOnlyMenu;
+            view.appendGoToNavigationActions(&nameOnlyMenu, items[0], false);
+            QVERIFY(nameOnlyMenu.actions().isEmpty());
+
+            // Item with 1 public + 1 account-scoped + 1 name-only credit -> submenu with only the 2 linked artists;
+            // public navigates unpinned, account-scoped navigates pinned under m_session.connection.id.
+            QMenu mixedMenu;
+            view.appendGoToNavigationActions(&mixedMenu, items[5], false);
+            QAction *goToArtist = nullptr;
+            for (QAction *a : mixedMenu.actions()) {
+                if (a->text() == u"Go to artist"_s) goToArtist = a;
+            }
+            QVERIFY(goToArtist && goToArtist->menu());
+            const auto subActions = goToArtist->menu()->actions();
+            QCOMPARE(subActions.size(), 2);
+            QCOMPARE(subActions[0]->text(), u"Public Artist"_s);
+            QCOMPARE(subActions[1]->text(), u"Account Artist"_s);
+
+            subActions[0]->trigger();
+            QCOMPARE(view.m_detailAccountPin, QString());
+            subActions[1]->trigger();
+            QCOMPARE(view.m_detailAccountPin, route.reply->value->session.connection.id);
+
+            // Without an active connection pin on a connection-using extension, account-scoped artist is omitted.
+            view.m_session.connection = {};
+            QMenu noConnMenu;
+            view.appendGoToNavigationActions(&noConnMenu, items[5], false);
+            QAction *singlePub = nullptr;
+            for (QAction *a : noConnMenu.actions()) {
+                if (a->text() == u"Go to artist"_s) singlePub = a;
+            }
+            QVERIFY(singlePub && !singlePub->menu()); // Only the 1 public artist remains.
+        }
+        QVERIFY(runtime.shutdown());
+    }
+
+    // Boots an isolated RuntimeFixture, YTM + Qobuz helpers, and exercises both admission orders + Ruling 5 controls (~1-2s).
+    void catalogueAndProvedPlaybackShareIdentityBothOrders()
+    {
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(extDir));
+        const QString wavPath = stateRoot.filePath(u"silence.wav"_s);
+        {
+            QFile wav(wavPath);
+            QVERIFY(wav.open(QIODevice::WriteOnly));
+            wav.write("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00", 44);
+        }
+        const QString ytmId = u"example.conv.ytm"_s;
+        const QString qobuzId = u"example.conv.qobuz"_s;
+        const QString helperPath = stateRoot.filePath(u"conv_helper.py"_s);
+        const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
+import json, pathlib, sys
+
+mode = sys.argv[1]
+ext_id = sys.argv[2]
+wav_uri = pathlib.Path(%1).as_uri()
+binding = {}
+
+def emit(obj):
+    obj["v"] = 1
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": ext_id, "version": "1.0"},
+              "capabilities": msg["granted"]})
+        emit({"type": "request", "id": 1, "method": "connections.open",
+              "params": {"account": f"acct-{mode}", "name": mode}, "deadline_ms": 4000})
+    elif t == "reply" and msg.get("id") == 1:
+        binding = msg.get("result", {})
+        for cap in ("catalogue", "media.resolve"):
+            emit({"type": "notify", "name": "status",
+                  "data": {**binding, "capability": cap, "state": "ready"}})
+    elif t == "request":
+        rid = msg["id"]
+        m = msg.get("method", "")
+        p = msg.get("params") or {}
+        if m == "catalogue.page":
+            if mode == "ytm":
+                items = [
+                    {
+                        "ref": {"service": "youtube", "item": "video", "key": "ConvYtmOrd1"},
+                        "subject_kind": "recording", "scope": "public",
+                        "listing": {"service": "youtube-music", "item": "video", "key": "ConvYtmOrd1",
+                                    "scope": "public", "form": "audio-track",
+                                    "identifiers": ["youtube/video:ConvYtmOrd1"]},
+                        "fields": {"title": "YTM Order A", "identifiers": ["isrc:GBARL9300135"]},
+                    },
+                    {
+                        "ref": {"service": "youtube", "item": "video", "key": "ConvYtmOrd2"},
+                        "subject_kind": "recording", "scope": "public",
+                        "listing": {"service": "youtube-music", "item": "video", "key": "ConvYtmOrd2",
+                                    "scope": "public", "form": "audio-track",
+                                    "identifiers": ["youtube/video:ConvYtmOrd2"]},
+                        "fields": {"title": "YTM Order B", "identifiers": ["isrc:USRC17607839"]},
+                    },
+                    # Unproved YTM listing (missing Q1 listing.identifiers) must not grant public listing proof.
+                    {
+                        "ref": {"service": "youtube", "item": "video", "key": "NoProofVid1"},
+                        "subject_kind": "recording", "scope": "public",
+                        "listing": {"service": "youtube-music", "item": "video", "key": "NoProofVid1",
+                                    "scope": "public", "form": "audio-track"},
+                        "fields": {"title": "Missing Q1 Listing Identifier"},
+                    },
+                ]
+            else:
+                items = [
+                    {
+                        "ref": {"service": "qobuz", "item": "track", "key": "7770001"},
+                        "subject_kind": "track", "scope": "public",
+                        "listing": {"service": "qobuz", "item": "track", "key": "7770001",
+                                    "scope": "public", "playable": True, "form": "audio-track"},
+                        "fields": {"title": "Qobuz Order A", "identifiers": ["isrc:GBARL9300135", "qobuz/track:7770001"]},
+                    },
+                    {
+                        "ref": {"service": "qobuz", "item": "track", "key": "7770002"},
+                        "subject_kind": "track", "scope": "public",
+                        "listing": {"service": "qobuz", "item": "track", "key": "7770002",
+                                    "scope": "public", "playable": True, "form": "audio-track"},
+                        "fields": {"title": "Qobuz Order B", "identifiers": ["isrc:USRC17607839", "qobuz/track:7770002"]},
+                    },
+                ]
+            emit({"type": "reply", "id": rid, "result": {**binding, "items": items, "next": None}})
+        elif m == "media.resolve":
+            key = p.get("item", "")
+            emit({"type": "reply", "id": rid, "result": {
+                **binding,
+                "handle": {"url": wav_uri, "expires_at_ms": 4102444800000,
+                           "report_context": {"public": True, "video_id": key}},
+                "metadata": {"title": f"Resolved {key}", "artist": "Session Artist",
+                             "duration_ms": 180000, "isrc": "GBARL9300135"},
+            }})
+        else:
+            emit({"type": "reply", "id": rid, "error": {**binding, "code": "unknown_method"}})
+)PY").arg(QString::fromUtf8(QJsonDocument(QJsonArray{wavPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1)).toUtf8();
+        {
+            QFile f(helperPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write(script), script.size());
+            QVERIFY(f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        const auto writeManifest = [&](const QString &extId, const QString &mode, const QJsonArray &services,
+                                       const QJsonObject &serviceItems) {
+            const QJsonObject m{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, extId}, {u"version"_s, u"1.0"_s},
+                {u"executable"_s, helperPath}, {u"args"_s, QJsonArray{mode, extId}},
+                {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s, u"media.resolve"_s}},
+                {u"optional_capabilities"_s, QJsonArray{capability}},
+                {u"services"_s, services}, {u"service_items"_s, serviceItems},
+                {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+            };
+            QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(m).toJson(QJsonDocument::Compact));
+        };
+        writeManifest(ytmId, u"ytm"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s}, QJsonObject{
+            {u"recording"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}, {u"playable"_s, true}}},
+            {u"artist"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"channel"_s}}},
+        });
+        writeManifest(qobuzId, u"qobuz"_s, QJsonArray{u"qobuz"_s}, QJsonObject{
+            {u"track"_s, QJsonObject{{u"service"_s, u"qobuz"_s}, {u"item"_s, u"track"_s}, {u"playable"_s, true}}},
+        });
+
+        domain::GenerationId gen = domain::GenerationId::mint();
+        std::optional<domain::CorePath> corePath;
+        std::optional<domain::HistoryPath> historyPath;
+        QVERIFY(initializeIsolatedGeneration(gen, corePath, historyPath));
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+        auto &app = runtime.core();
+        auto &host = *app.extensionHost();
+        auto &client = runtime.client();
+        QVERIFY(QTest::qWaitFor([&] { return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool(); }));
+        for (const QString &extId : {ytmId, qobuzId}) {
+            QVERIFY2(host.setEnabled(extId, true, false, {capability}), qPrintable(host.lastError()));
+            QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+            QVERIFY(QTest::qWaitFor([&] {
+                for (const auto &st : host.extensions()) {
+                    if (st.id != extId) continue;
+                    return std::ranges::any_of(st.readiness, [](const auto &r) {
+                        return r.capability == capability && r.state == ExtensionReadiness::State::Ready;
+                    });
+                }
+                return false;
+            }));
+        }
+
+        const auto admitTrackSync = [&](const Track &t) -> std::optional<std::pair<std::string, std::string>> {
+            std::optional<AppCore::LocalFileAdmissionResult> res;
+            app.admitExtensionTracks(&app, {t}, [&](AppCore::LocalFileAdmissionResult r) { res = std::move(r); });
+            if (!QTest::qWaitFor([&] { return res.has_value(); }) || res->items.size() != 1
+                || !res->items.first().track || !res->items.first().track->localCatalogue) {
+                return std::nullopt;
+            }
+            const auto &tr = *res->items.first().track;
+            return std::pair{tr.localCatalogue->recording.toStdString(), tr.extensionListingId.toStdString()};
+        };
+
+        // --- YTM both orders ---
+        RouteReplies ytmRoute(host);
+        host.openCatalogueRoute(ytmRoute.route, ytmRoute.next(), ytmId, u"home"_s);
+        QVERIFY(ytmRoute.ready());
+        const auto ytmSession = ytmRoute.reply->value->session;
+        const auto routing = host.serviceRouting();
+
+        // Order A: YTM Catalogue first -> Playback second.
+        const auto catYtmA = admitCatalogueSync(client, ytmRoute.select(0));
+        QVERIFY(catYtmA && catYtmA->observation);
+        const auto trYtmA = projectTrackFromItem(ytmId, ytmSession.connection.id, routing.get(), ytmRoute.page().items[0], true);
+        QVERIFY(trYtmA.has_value());
+        const auto playYtmA = admitTrackSync(*trYtmA);
+        QVERIFY(playYtmA.has_value());
+        QCOMPARE(playYtmA->first, catYtmA->observation->subject);
+        QCOMPARE(playYtmA->second, catYtmA->observation->listing);
+
+        // Order B: YTM Playback first (with checked catalogue provenance cached, no prior catalogue admission) -> Catalogue second.
+        const auto trYtmB = projectTrackFromItem(ytmId, ytmSession.connection.id, routing.get(), ytmRoute.page().items[1], true);
+        QVERIFY(trYtmB.has_value());
+        const auto playYtmB = admitTrackSync(*trYtmB);
+        QVERIFY(playYtmB.has_value());
+        const auto catYtmB = admitCatalogueSync(client, ytmRoute.select(1));
+        QVERIFY(catYtmB && catYtmB->observation);
+        QCOMPARE(catYtmB->observation->subject, playYtmB->first);
+        QCOMPARE(catYtmB->observation->listing, playYtmB->second);
+
+        // Unproved YTM listing (missing Q1 listing.identifiers): Track projection stays account-pinned,
+        // and playback observation never promotes the listing to public.
+        const auto trNoProof = projectTrackFromItem(ytmId, ytmSession.connection.id, routing.get(), ytmRoute.page().items[2], true);
+        QVERIFY(trNoProof.has_value());
+        QVERIFY(!trNoProof->extensionListing.has_value());
+        QCOMPARE(trNoProof->extensionConnectionId, ytmSession.connection.id);
+        const auto prepNoProof = host.prepareExtensionTrackObservation(*trNoProof);
+        QVERIFY(prepNoProof.has_value());
+        QCOMPARE(prepNoProof->selection()->effectiveScope(), ObservationScope::Account);
+
+        // --- Qobuz both orders (directly registered tuple, Ruling 5) ---
+        // Order B first (BEFORE any Qobuz catalogue browse!): Playback with explicit qobuz/track tuple -> Catalogue second.
+        Track qPlayFirst;
+        qPlayFirst.path = MediaRef{qobuzId, u"7770002"_s}.toUri();
+        qPlayFirst.title = u"Qobuz Order B"_s;
+        qPlayFirst.isrc = u"USRC17607839"_s;
+        qPlayFirst.extensionListing = TrackListingIdentity{
+            .service = u"qobuz"_s, .key = u"7770002"_s,
+            .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
+        };
+        const auto playQobuzB = admitTrackSync(qPlayFirst);
+        QVERIFY(playQobuzB.has_value());
+
+        RouteReplies qobuzRoute(host);
+        host.openCatalogueRoute(qobuzRoute.route, qobuzRoute.next(), qobuzId, u"home"_s);
+        QVERIFY(qobuzRoute.ready());
+        const auto qobuzSession = qobuzRoute.reply->value->session;
+
+        const auto catQobuzB = admitCatalogueSync(client, qobuzRoute.select(1));
+        QVERIFY(catQobuzB && catQobuzB->observation);
+        QCOMPARE(catQobuzB->observation->subject, playQobuzB->first);
+        QCOMPARE(catQobuzB->observation->listing, playQobuzB->second);
+
+        // Order A: Qobuz Catalogue first -> Playback second.
+        const auto catQobuzA = admitCatalogueSync(client, qobuzRoute.select(0));
+        QVERIFY(catQobuzA && catQobuzA->observation);
+        const auto trQobuzA = projectTrackFromItem(qobuzId, qobuzSession.connection.id, routing.get(), qobuzRoute.page().items[0], true);
+        QVERIFY(trQobuzA.has_value());
+        const auto playQobuzA = admitTrackSync(*trQobuzA);
+        QVERIFY(playQobuzA.has_value());
+        QCOMPARE(playQobuzA->first, catQobuzA->observation->subject);
+        QCOMPARE(playQobuzA->second, catQobuzA->observation->listing);
+
+        // --- Ruling 5 Negative Controls ---
+        // 1. ISRC alone on unbrowsed YTM track never proves public scope.
+        Track isrcOnly;
+        isrcOnly.path = MediaRef{ytmId, u"IsrcNeg0001"_s}.toUri();
+        isrcOnly.isrc = u"GBARL9300135"_s;
+        const auto prepIsrcOnly = host.prepareExtensionTrackObservation(isrcOnly);
+        QVERIFY(prepIsrcOnly.has_value());
+        QCOMPARE(prepIsrcOnly->selection()->effectiveScope(), ObservationScope::Account);
+
+        // 2. Bare media ref on Qobuz (even with ISRC) never proves public scope.
+        Track bareQobuz;
+        bareQobuz.path = MediaRef{qobuzId, u"7770003"_s}.toUri();
+        bareQobuz.isrc = u"GBARL9300135"_s;
+        const auto prepBareQobuz = host.prepareExtensionTrackObservation(bareQobuz);
+        QVERIFY(prepBareQobuz.has_value());
+        QCOMPARE(prepBareQobuz->selection()->effectiveScope(), ObservationScope::Account);
+
+        // 3. Provider report_context carrying {"public": true, "video_id": ...} during playback never proves public scope.
+        Track reportCtxTrack;
+        reportCtxTrack.path = MediaRef{ytmId, u"NegCtrl0001"_s}.toUri();
+        app.player()->resetQueue({reportCtxTrack});
+        app.player()->playAt(0);
+        QVERIFY(QTest::qWaitFor([&] {
+            return querySqlStr(corePath->filePath(), u"SELECT count(*) FROM ops_observation_identity "
+                               "WHERE scope=1 AND opaque_key='NegCtrl0001' AND record_kind='recording'"_s) == u"1"_s;
+        }));
+        QCOMPARE(querySqlStr(corePath->filePath(), u"SELECT count(*) FROM ops_observation_identity "
+                             "WHERE scope=0 AND opaque_key='NegCtrl0001'"_s), u"0"_s);
+
+        QVERIFY(runtime.shutdown());
+    }
+
+    // Packet Probe #1: feeds recorded S1-4 catalogue JSON through real ExtensionHost materialization and mdcheck (~1-2s).
+    void s14RecordedCataloguePassesHostMaterializationAndMdcheck()
+    {
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(extDir));
+        const QString extId = u"org.muzaiten.ytm.recorded"_s;
+        const QString helperPath = stateRoot.filePath(u"s14_recorded_helper.py"_s);
+        const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, sys
+
+binding = {}
+def emit(obj):
+    obj["v"] = 1
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+HOME_ITEMS = [
+    # ATV song (omitted playable, form audio-track, linked channel, MPREb_ release, listing.identifiers)
+    {
+        "ref": {"service": "youtube", "item": "video", "key": "dQw4w9WgXcQ"},
+        "subject_kind": "recording", "scope": "public",
+        "listing": {"service": "youtube-music", "item": "video", "key": "dQw4w9WgXcQ",
+                    "scope": "public", "form": "audio-track",
+                    "identifiers": ["youtube/video:dQw4w9WgXcQ"]},
+        "fields": {
+            "title": "Never Gonna Give You Up", "duration_ms": 213000, "released": "1987",
+            "credits": [{"artist": {"service": "youtube", "item": "channel", "key": "UCuAXFkgsw1L7xaCfnd5JJOw"},
+                         "name": "Rick Astley"}],
+        },
+        "release": {"title": "Whenever You Need Somebody",
+                    "ref": {"service": "youtube-music", "item": "album", "key": "MPREb_abc12345678"}},
+    },
+    # OMV song with unlinked artist and omitted release
+    {
+        "ref": {"service": "youtube", "item": "video", "key": "OmvVideo001"},
+        "subject_kind": "recording", "scope": "public",
+        "listing": {"service": "youtube-music", "item": "video", "key": "OmvVideo001",
+                    "scope": "public", "form": "official-video",
+                    "identifiers": ["youtube/video:OmvVideo001"]},
+        "fields": {"title": "Official Video Song", "credits": [{"name": "Unlinked Vocalist"}]},
+    },
+    # UGC song
+    {
+        "ref": {"service": "youtube", "item": "video", "key": "UgcVideo001"},
+        "subject_kind": "recording", "scope": "public",
+        "listing": {"service": "youtube-music", "item": "video", "key": "UgcVideo001",
+                    "scope": "public", "form": "user-upload",
+                    "identifiers": ["youtube/video:UgcVideo001"]},
+        "fields": {"title": "Fan Cover Upload"},
+    },
+    # Unknown musicVideoType -> omitted form
+    {
+        "ref": {"service": "youtube", "item": "video", "key": "UnkForm0001"},
+        "subject_kind": "recording", "scope": "public",
+        "listing": {"service": "youtube-music", "item": "video", "key": "UnkForm0001",
+                    "scope": "public", "identifiers": ["youtube/video:UnkForm0001"]},
+        "fields": {"title": "Unknown Form Song"},
+    },
+    # Greyed-out track -> playable: false
+    {
+        "ref": {"service": "youtube", "item": "video", "key": "GreyOut0001"},
+        "subject_kind": "recording", "scope": "public",
+        "listing": {"service": "youtube-music", "item": "video", "key": "GreyOut0001",
+                    "scope": "public", "playable": False,
+                    "identifiers": ["youtube/video:GreyOut0001"]},
+        "fields": {"title": "Unavailable Song"},
+    },
+    # Public MPREb_ album (no listing, no supplier)
+    {
+        "ref": {"service": "youtube-music", "item": "album", "key": "MPREb_abc12345678"},
+        "subject_kind": "release", "scope": "public",
+        "fields": {
+            "title": "Whenever You Need Somebody", "released": "1987",
+            "credits": [{"artist": {"service": "youtube", "item": "channel", "key": "UCuAXFkgsw1L7xaCfnd5JJOw"},
+                         "name": "Rick Astley"}],
+            "identifiers": ["youtube-music/album:MPREb_abc12345678"],
+        },
+    },
+    # OLAK5uy_ album-playlist -> playlist, browse-only
+    {
+        "ref": {"service": "youtube-music", "item": "playlist", "key": "OLAK5uy_k1234567890abcdef"},
+        "subject_kind": "playlist", "scope": "account",
+        "fields": {"title": "Compilation Playlist"},
+    },
+    # Public UC artist
+    {
+        "ref": {"service": "youtube", "item": "channel", "key": "UCuAXFkgsw1L7xaCfnd5JJOw"},
+        "subject_kind": "artist", "scope": "public",
+        "fields": {"name": "Rick Astley", "identifiers": ["youtube/channel:UCuAXFkgsw1L7xaCfnd5JJOw"]},
+    },
+    # Genre -> browse-only
+    {
+        "ref": {"service": "youtube-music", "item": "genre", "key": "mood:31:FEmusic_moods_and_genres_categoryggMPOg1u"},
+        "subject_kind": "genre", "scope": "account",
+        "fields": {"title": "Pop"},
+    },
+]
+
+SONG_DETAIL_ITEM = {
+    "ref": {"service": "youtube", "item": "video", "key": "dQw4w9WgXcQ"},
+    "subject_kind": "recording", "scope": "public",
+    "supplier": "Sony Music Entertainment",
+    "listing": {"service": "youtube-music", "item": "video", "key": "dQw4w9WgXcQ",
+                "scope": "public", "form": "audio-track",
+                "identifiers": ["youtube/video:dQw4w9WgXcQ"]},
+    "fields": {
+        "title": "Never Gonna Give You Up", "duration_ms": 213000, "released": "1987",
+        "credits": [
+            {"artist": {"service": "youtube", "item": "channel", "key": "UCuAXFkgsw1L7xaCfnd5JJOw"},
+             "name": "Rick Astley", "join": " feat. "},
+            {"name": "Session Vocalist"},
+        ],
+        "contributors": [
+            {"name": "Stock Aitken Waterman", "roles": [{"role": "producer", "text": "Producer"}, {"role": "writer", "text": "Writer"}]},
+            {"artist": {"service": "youtube", "item": "channel", "key": "UCuAXFkgsw1L7xaCfnd5JJOw"},
+             "name": "Rick Astley", "roles": [{"role": "performer", "text": "Performer"}]},
+            {"name": "Session Vocalist", "roles": [{"role": "performer", "text": "Performer"}]},
+        ],
+        "identifiers": ["isrc:GBARL9300135"],
+    },
+}
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": "org.muzaiten.ytm.recorded", "version": "1.0"},
+              "capabilities": msg["granted"]})
+        emit({"type": "request", "id": 1, "method": "connections.open",
+              "params": {"account": "acct-s14", "name": "S1-4"}, "deadline_ms": 4000})
+    elif t == "reply" and msg.get("id") == 1:
+        binding = msg.get("result", {})
+        emit({"type": "notify", "name": "status",
+              "data": {**binding, "capability": "catalogue", "state": "ready"}})
+    elif t == "request":
+        rid = msg["id"]
+        m = msg.get("method", "")
+        if m == "catalogue.page":
+            emit({"type": "reply", "id": rid, "result": {**binding, "items": HOME_ITEMS, "next": None}})
+        elif m == "catalogue.detail":
+            emit({"type": "reply", "id": rid, "result": {**binding, "item": SONG_DETAIL_ITEM, "items": [], "next": None}})
+        else:
+            emit({"type": "reply", "id": rid, "error": {**binding, "code": "unknown_method"}})
+)PY";
+        {
+            QFile f(helperPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write(script), script.size());
+            QVERIFY(f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, u"S1-4 Recorded"_s}, {u"version"_s, u"1.0"_s},
+                {u"executable"_s, helperPath}, {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s}},
+                {u"optional_capabilities"_s, QJsonArray{capability}},
+                {u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"recording"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}, {u"playable"_s, true}}},
+                    {u"release"_s, QJsonObject{{u"service"_s, u"youtube-music"_s}, {u"item"_s, u"album"_s}}},
+                    {u"artist"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"channel"_s}}},
+                    {u"playlist"_s, QJsonObject{{u"service"_s, u"youtube-music"_s}, {u"item"_s, u"playlist"_s}}},
+                    {u"genre"_s, QJsonObject{{u"service"_s, u"youtube-music"_s}, {u"item"_s, u"genre"_s}}},
+                }},
+                {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+            };
+            QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+        }
+
+        domain::GenerationId gen = domain::GenerationId::mint();
+        std::optional<domain::CorePath> corePath;
+        std::optional<domain::HistoryPath> historyPath;
+        QVERIFY(initializeIsolatedGeneration(gen, corePath, historyPath));
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+        auto &host = *runtime.core().extensionHost();
+        auto &client = runtime.client();
+        QVERIFY(QTest::qWaitFor([&] { return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool(); }));
+        QVERIFY2(host.setEnabled(extId, true, false, {capability}), qPrintable(host.lastError()));
+        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] {
+            for (const auto &st : host.extensions()) {
+                if (st.id != extId) continue;
+                return std::ranges::any_of(st.readiness, [](const auto &r) {
+                    return r.capability == capability && r.state == ExtensionReadiness::State::Ready;
+                });
+            }
+            return false;
+        }));
+
+        RouteReplies route(host);
+        host.openCatalogueRoute(route.route, route.next(), extId, u"home"_s);
+        QVERIFY(route.ready());
+        QCOMPARE(route.page().items.size(), 9);
+
+        // Admit every portable item from Home; verify OLAK5uy_ playlist (row 6) and genre (row 8) refuse as BrowseOnly.
+        for (int row : {0, 1, 2, 3, 4, 5, 7}) {
+            const auto res = admitCatalogueSync(client, route.select(row));
+            QVERIFY2(res && res->observation, res ? "" : res.error().detail.c_str());
+        }
+        for (int browseRow : {6, 8}) {
+            const auto prep = host.prepareCatalogueObservation(route.select(browseRow));
+            QVERIFY(!prep && prep.error().code == ObservationError::BrowseOnly);
+        }
+
+        // Open and admit the MPTC song detail (reusing the ATV recording/listing coordinates!).
+        host.queryCatalogueRoute(route.route, route.next(), Detail{{u"youtube"_s, u"video"_s, u"dQw4w9WgXcQ"_s}, SubjectKind::Recording});
+        QVERIFY(route.ready());
+        const auto detailAdm = admitCatalogueSync(client, route.select({}));
+        QVERIFY2(detailAdm && detailAdm->observation, detailAdm ? "" : detailAdm.error().detail.c_str());
+
+        QVERIFY(runtime.shutdown());
+        QString mdErr;
+        QVERIFY2(exportCoreRecordsAndVerifyMdcheck(corePath->filePath(), stateRoot.filePath(u"s14-recorded.mlb"_s), &mdErr),
+                 qPrintable(mdErr));
+    }
+
+    // Packet Probe #5: OLAK5uy_ is classified as browse-only playlist and refused public album promotion if mislabelled (~1-2s).
+    void olak5uyClassifiedAsPlaylistAndRefusedAsPublicAlbum()
+    {
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(extDir));
+        const QString extId = u"example.olak.probe"_s;
+        const QString helperPath = stateRoot.filePath(u"olak_helper.py"_s);
+        const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, sys
+
+binding = {}
+def emit(obj):
+    obj["v"] = 1
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": "example.olak.probe", "version": "1.0"},
+              "capabilities": msg["granted"]})
+        emit({"type": "request", "id": 1, "method": "connections.open",
+              "params": {"account": "acct-olak", "name": "OLAK"}, "deadline_ms": 4000})
+    elif t == "reply" and msg.get("id") == 1:
+        binding = msg.get("result", {})
+        emit({"type": "notify", "name": "status",
+              "data": {**binding, "capability": "catalogue", "state": "ready"}})
+    elif t == "request" and msg.get("method") == "catalogue.page":
+        items = [
+            {
+                "ref": {"service": "youtube-music", "item": "playlist", "key": "OLAK5uy_k1234567890abcdef"},
+                "subject_kind": "playlist", "scope": "account",
+                "fields": {"title": "Album Playlist"},
+            },
+            # Adversarial mislabelling: OLAK5uy_ sent as public youtube-music/album release.
+            {
+                "ref": {"service": "youtube-music", "item": "album", "key": "OLAK5uy_not_an_album_id"},
+                "subject_kind": "release", "scope": "public",
+                "fields": {"title": "Mislabelled OLAK Album",
+                           "identifiers": ["youtube-music/album:OLAK5uy_not_an_album_id"]},
+            },
+        ]
+        emit({"type": "reply", "id": msg["id"], "result": {**binding, "items": items, "next": None}})
+    elif t == "request":
+        emit({"type": "reply", "id": msg["id"], "error": {**binding, "code": "unknown_method"}})
+)PY";
+        {
+            QFile f(helperPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write(script), script.size());
+            QVERIFY(f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, u"OLAK Probe"_s}, {u"version"_s, u"1.0"_s},
+                {u"executable"_s, helperPath}, {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s}},
+                {u"optional_capabilities"_s, QJsonArray{capability}},
+                {u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"release"_s, QJsonObject{{u"service"_s, u"youtube-music"_s}, {u"item"_s, u"album"_s}}},
+                    {u"playlist"_s, QJsonObject{{u"service"_s, u"youtube-music"_s}, {u"item"_s, u"playlist"_s}}},
+                }},
+                {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+            };
+            QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+        }
+
+        domain::GenerationId gen = domain::GenerationId::mint();
+        std::optional<domain::CorePath> corePath;
+        std::optional<domain::HistoryPath> historyPath;
+        QVERIFY(initializeIsolatedGeneration(gen, corePath, historyPath));
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+        auto &host = *runtime.core().extensionHost();
+        auto &client = runtime.client();
+        QVERIFY(QTest::qWaitFor([&] { return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool(); }));
+        QVERIFY2(host.setEnabled(extId, true, false, {capability}), qPrintable(host.lastError()));
+        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] {
+            for (const auto &st : host.extensions()) {
+                if (st.id != extId) continue;
+                return std::ranges::any_of(st.readiness, [](const auto &r) {
+                    return r.capability == capability && r.state == ExtensionReadiness::State::Ready;
+                });
+            }
+            return false;
+        }));
+
+        RouteReplies route(host);
+        host.openCatalogueRoute(route.route, route.next(), extId, u"home"_s);
+        QVERIFY(route.ready());
+        QCOMPARE(route.page().items.size(), 2);
+
+        // Row 0: OLAK5uy_ classified as playlist -> BrowseOnly.
+        QCOMPARE(route.page().items[0].kind, SubjectKind::Playlist);
+        const auto plPrep = host.prepareCatalogueObservation(route.select(0));
+        QVERIFY(!plPrep && plPrep.error().code == ObservationError::BrowseOnly);
+
+        // Row 1: Mislabelled OLAK5uy_ public album -> refused public promotion, stays account-scoped without synthetic listing.
+        QVERIFY(!isPublicCatalogueSubject(host.serviceRouting()->declaredServices(extId), route.page().items[1]));
+        const auto albPrep = host.prepareCatalogueObservation(route.select(1));
+        QVERIFY(albPrep.has_value());
+        QCOMPARE(albPrep->effectiveScope(), ObservationScope::Account);
+        QVERIFY(!albPrep->hasListing());
+        QVERIFY(albPrep->desiredIdentifiedBy().empty());
+
+        const auto albAdm = admitCatalogueSync(client, route.select(1));
+        QVERIFY2(albAdm && albAdm->observation, albAdm ? "" : albAdm.error().detail.c_str());
+        QVERIFY(albAdm->observation->listing.empty());
+
+        const auto core = domain::CoreStore::open(*corePath);
+        QVERIFY(core);
+        const auto pubEv = core->evidenceFor(albAdm->observation->subject, "catalogue-metadata/1", 5);
+        QVERIFY(!pubEv || pubEv->empty());
+        const auto privEv = core->evidenceFor(albAdm->observation->subject, "private-metadata/1", 5);
+        QVERIFY(privEv && privEv->size() == 1);
+        QCOMPARE(querySqlStr(corePath->filePath(), u"SELECT count(*) FROM ops_observation_identity WHERE scope=0"_s), u"0"_s);
+        QCOMPARE(querySqlStr(corePath->filePath(), u"SELECT count(*) FROM link_key WHERE relation='identified-by'"_s), u"0"_s);
+
+        QVERIFY(runtime.shutdown());
     }
 };
 

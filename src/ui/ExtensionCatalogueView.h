@@ -35,6 +35,7 @@ class SmoothScrollDriver;
 class ExtensionCatalogueView final : public QWidget {
     Q_OBJECT
     friend class ExtensionDestinationTest;
+    friend class ExtensionCatalogueTest;
 public:
     explicit ExtensionCatalogueView(CoreClient *client, ArtworkCache *cache, QWidget *parent = nullptr);
     ~ExtensionCatalogueView() override;
