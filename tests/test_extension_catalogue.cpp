@@ -16973,6 +16973,370 @@ for raw in sys.stdin:
 
         QVERIFY(runtime.shutdown());
     }
+
+    // Boots an isolated RuntimeFixture to verify held delivery conflicts preserve proved public metadata without adding a second listing-of edge (~1-2s).
+    void heldDeliveryConflictPreservesPublicMetadataAndSingleListingEdge()
+    {
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(extDir));
+        const QString extId = u"example.held.conflict"_s;
+        const QString helperPath = stateRoot.filePath(u"held_conflict_helper.py"_s);
+        const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, sys
+
+binding = {}
+def emit(obj):
+    obj["v"] = 1
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": "example.held.conflict", "version": "1.0"},
+              "capabilities": msg["granted"]})
+        emit({"type": "request", "id": 1, "method": "connections.open",
+              "params": {"account": "acct-conflict", "name": "Conflict"}, "deadline_ms": 4000})
+    elif t == "reply" and msg.get("id") == 1:
+        binding = msg.get("result", {})
+        for cap in ("catalogue", "media.resolve"):
+            emit({"type": "notify", "name": "status",
+                  "data": {**binding, "capability": cap, "state": "ready"}})
+    elif t == "request":
+        rid = msg["id"]
+        m = msg.get("method")
+        if m == "catalogue.page":
+            items = [
+                # 0: Establishes public subject PrivDeliv01 with its initial account delivery.
+                {
+                    "ref": {"service": "youtube", "item": "video", "key": "PrivDeliv01"},
+                    "subject_kind": "recording", "scope": "public",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "PrivDeliv01", "scope": "account"},
+                    "fields": {"title": "Initial Public Song"},
+                },
+                # 1: Played first as a private delivery PlayFirst01 -> its own recording & listing-of.
+                {
+                    "ref": {"service": "youtube", "item": "video", "key": "PlayFirst01"},
+                    "subject_kind": "recording", "scope": "public",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "PlayFirst01", "scope": "account"},
+                    "fields": {"title": "Played First Private Delivery"},
+                },
+                # 2: Conflicting checked row linking established public subject PrivDeliv01 to held delivery PlayFirst01.
+                {
+                    "ref": {"service": "youtube", "item": "video", "key": "PrivDeliv01"},
+                    "subject_kind": "recording", "scope": "public",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "PlayFirst01", "scope": "account"},
+                    "fields": {
+                        "title": "Established public subject, another delivery",
+                        "identifiers": ["isrc:USRC17607839"],
+                    },
+                },
+                # 3: Used to test canonical same-as target grouping on a held listing.
+                {
+                    "ref": {"service": "youtube", "item": "video", "key": "SameAsSubj1"},
+                    "subject_kind": "recording", "scope": "public",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "SameAsDelv1", "scope": "account"},
+                    "fields": {"title": "Same-As Canonical Subject"},
+                },
+                # 4: Second distinct recording to link via same-as or non-equivalent conflict.
+                {
+                    "ref": {"service": "youtube", "item": "video", "key": "MultiSubj01"},
+                    "subject_kind": "recording", "scope": "public",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "MultiDelv01", "scope": "account"},
+                    "fields": {"title": "Multi Target Public Subject"},
+                },
+            ]
+            pres = {"pm_version": 1, "components": [{"type": "list", "rows": [0, 1, 2, 3, 4]}]}
+            emit({"type": "reply", "id": rid, "result": {**binding, "items": items, "next": None, "presentation": pres}})
+        else:
+            emit({"type": "reply", "id": rid, "error": {**binding, "code": "unknown_method"}})
+)PY";
+        {
+            QFile f(helperPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write(script), script.size());
+            QVERIFY(f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, u"Held Conflict"_s}, {u"version"_s, u"1.0"_s},
+                {u"executable"_s, helperPath}, {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s, u"media.resolve"_s}},
+                {u"optional_capabilities"_s, QJsonArray{capability}},
+                {u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"recording"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}, {u"playable"_s, true}}},
+                }},
+                {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+            };
+            QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+        }
+
+        domain::GenerationId gen = domain::GenerationId::mint();
+        std::optional<domain::CorePath> corePath;
+        std::optional<domain::HistoryPath> historyPath;
+        QVERIFY(initializeIsolatedGeneration(gen, corePath, historyPath));
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+        auto &app = runtime.core();
+        auto &host = *app.extensionHost();
+        auto &client = runtime.client();
+        QVERIFY(QTest::qWaitFor([&] { return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool(); }));
+        QVERIFY2(host.setEnabled(extId, true, false, {capability}), qPrintable(host.lastError()));
+        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] {
+            for (const auto &st : host.extensions()) {
+                if (st.id != extId) continue;
+                return std::ranges::any_of(st.readiness, [](const auto &r) {
+                    return r.capability == capability && r.state == ExtensionReadiness::State::Ready;
+                });
+            }
+            return false;
+        }));
+
+        RouteReplies route(host);
+        host.openCatalogueRoute(route.route, route.next(), extId, u"home"_s);
+        QVERIFY(route.ready());
+        const auto &pageItems = route.page().items;
+        QCOMPARE(pageItems.size(), 5);
+        const auto session = route.reply->value->session;
+        const auto routing = host.serviceRouting();
+
+        const auto acceptedListingOfCount = [&](const std::string &listingId) {
+            return querySqlStr(corePath->filePath(), QStringLiteral(
+                "SELECT count(*) FROM link_key lk JOIN identity i ON i.rid=lk.from_rid "
+                "WHERE i.public_id='%1' AND lk.relation='listing-of' AND lk.state=3")
+                .arg(QString::fromStdString(listingId)));
+        };
+
+        // 1. Admit checked public subject PrivDeliv01 -> recPub, lst0.
+        const auto cat0 = admitCatalogueSync(client, route.select(0));
+        QVERIFY2(cat0 && cat0->observation, cat0 ? "" : cat0.error().detail.c_str());
+        const std::string recPub = cat0->observation->subject;
+
+        // 2. Admit private delivery PlayFirst01 via playback -> recPriv, lstPriv (recPriv != recPub).
+        const auto proj1 = projectTrackFromItem(extId, session.connection.id, routing.get(), pageItems[1], true);
+        QVERIFY(proj1.has_value());
+        std::optional<AppCore::LocalFileAdmissionResult> played1;
+        app.admitExtensionTracks(&app, {*proj1}, [&](auto result) { played1 = std::move(result); });
+        QVERIFY(QTest::qWaitFor([&] { return played1.has_value(); }));
+        QCOMPARE(played1->items.size(), 1);
+        QVERIFY(played1->items.first().track && played1->items.first().track->localCatalogue);
+        const std::string recPriv = played1->items.first().track->localCatalogue->recording.toStdString();
+        const std::string lstPriv = played1->items.first().track->extensionListingId.toStdString();
+        QVERIFY(!recPriv.empty() && !lstPriv.empty());
+        QVERIFY(recPub != recPriv);
+        QCOMPARE(acceptedListingOfCount(lstPriv), u"1"_s);
+
+        // 3. Checked row linking established public subject PrivDeliv01 to held delivery PlayFirst01:
+        //    (a) admits proved public catalogue metadata onto recPub,
+        //    (b) keeps lstPriv on recPriv,
+        //    (c) adds no second accepted listing-of edge and rewrites no held ID.
+        const auto conflict = admitCatalogueSync(client, route.select(2));
+        QVERIFY2(conflict && conflict->observation, conflict ? "" : conflict.error().detail.c_str());
+        QCOMPARE(conflict->observation->subject, recPub);
+        QVERIFY(conflict->observation->listing.empty());
+        QCOMPARE(acceptedListingOfCount(lstPriv), u"1"_s);
+
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto heldTarget = core->recordingForHeldListing(lstPriv);
+            QVERIFY(heldTarget && *heldTarget);
+            QCOMPARE(**heldTarget, recPriv);
+
+            const auto evs = core->evidenceFor(recPub, "catalogue-metadata/1", 10);
+            QVERIFY(evs && evs->size() >= 2);
+            bool foundUpdatedTitle = false;
+            for (const auto &ev : *evs) {
+                const auto body = md::decodeRecord(ev.body);
+                const auto *val = md::member(body, "value");
+                const auto *fields = val ? md::member(*val, "fields") : nullptr;
+                if (fields && md::textMember(*fields, "title") == "Established public subject, another delivery") {
+                    foundUpdatedTitle = true;
+                }
+            }
+            QVERIFY(foundUpdatedTitle);
+
+            // Stated public subject identifier was also admitted onto recPub.
+            const auto isrcHeads = core->linkHeads({recPub, "identified-by", domain::LiteralTarget{"isrc:USRC17607839"}});
+            QVERIFY(isrcHeads && isrcHeads->state == domain::LinkState::Candidate);
+
+            // Playback lookup for PlayFirst01 still resolves to lstPriv -> recPriv.
+            const auto lookup = resolveExtensionObservation(*core, *routing, *proj1);
+            QVERIFY(lookup.found());
+            QCOMPARE(lookup.listingId, lstPriv);
+            QCOMPARE(lookup.recordingId, recPriv);
+        }
+
+        // Admit initial subjects/listings for SameAsSubj1 and MultiSubj01 before direct Core setup.
+        const auto cat3 = admitCatalogueSync(client, route.select(3));
+        QVERIFY2(cat3 && cat3->observation, cat3 ? "" : cat3.error().detail.c_str());
+        const std::string sameAsRec1 = cat3->observation->subject;
+        const std::string sameAsLst = cat3->observation->listing;
+
+        const auto cat4 = admitCatalogueSync(client, route.select(4));
+        QVERIFY2(cat4 && cat4->observation, cat4 ? "" : cat4.error().detail.c_str());
+        const std::string multiRec1 = cat4->observation->subject;
+        const std::string multiLst = cat4->observation->listing;
+
+        QVERIFY(runtime.shutdown());
+
+        // 4. Direct Core checks: chromaprint pair-bound rejection, same-as canonical grouping, and >1 conflicting targets.
+        {
+            std::optional<domain::CoreResult<void>> opened;
+            domain::DomainCoordinator owner(*historyPath, domain::DomainOpen::ExistingPair,
+                [&](auto r) { opened = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return opened.has_value(); }));
+            QVERIFY2(*opened, opened->error().detail.c_str());
+
+            const auto submitSync = [&](domain::CoreCommand cmd) -> domain::CoreResult<domain::CoreCommandOutcome> {
+                std::optional<domain::CoreResult<domain::CoreCommandOutcome>> out;
+                const auto ok = owner.submit(this, std::move(cmd), [&](auto r) { out = std::move(r); });
+                if (!ok) return std::unexpected(ok.error());
+                if (!QTest::qWaitFor([&] { return out.has_value(); }))
+                    return std::unexpected(domain::CoreError{domain::CoreErrorCode::Rejected, "Timed out waiting for CoreCommand"});
+                return std::move(*out);
+            };
+
+            const auto coreRead = domain::CoreStore::open(*corePath);
+            QVERIFY(coreRead);
+            const auto install = coreRead->installation();
+            QVERIFY(install);
+            const std::string origin = install->writerOrigin;
+
+            const auto makeLink = [&](std::string_view from, std::string_view rel, std::string_view to) {
+                auto body = md::object();
+                md::setMember(body, "id", md::stringValue(md::TypeId::mint("link").format()));
+                md::setMember(body, "from", md::stringValue(from));
+                md::setMember(body, "to", md::stringValue(to));
+                md::setMember(body, "relation", md::stringValue(rel));
+                md::setMember(body, "state", md::stringValue("accepted"));
+                md::setMember(body, "supersedes", md::Value{md::Value::Array{}});
+                md::setMember(body, "at", md::Value{std::uint64_t{1000}});
+                md::setMember(body, "origin", md::stringValue(origin));
+                return body;
+            };
+            const auto makeAnchor = [](std::string_view id) {
+                auto body = md::object();
+                md::setMember(body, "id", md::stringValue(id));
+                return body;
+            };
+
+            // 4a. Chromaprint writer keeps its pair-bound rejection for (lstPriv, recPub), while accepting (lstPriv, recPriv).
+            domain::AdmitListingChromaprint badFp;
+            badFp.listing = lstPriv;
+            badFp.recording = recPub;
+            badFp.algorithm = 2;
+            badFp.durationMs = 180000;
+            badFp.fingerprint = {0x01, 0x02, 0x03, 0x04};
+            badFp.at = 1700000001000LL;
+            const auto badFpRes = submitSync({md::TypeId::mint("cmd").format(), badFp, {}});
+            QVERIFY(!badFpRes.has_value());
+            QCOMPARE(QString::fromStdString(badFpRes.error().detail),
+                     u"Held listing already belongs to a different recording"_s);
+
+            domain::AdmitListingChromaprint okFp = badFp;
+            okFp.recording = recPriv;
+            const auto okFpRes = submitSync({md::TypeId::mint("cmd").format(), okFp, {}});
+            QVERIFY2(okFpRes.has_value(), okFpRes ? "" : okFpRes.error().detail.c_str());
+
+            // 4b. Two accepted listing-of edges whose targets are linked by same-as count as ONE canonical target.
+            const std::string sameAsRec2 = md::TypeId::mint("recording").format();
+            const auto &saFrom = sameAsRec1 < sameAsRec2 ? sameAsRec1 : sameAsRec2;
+            const auto &saTo = sameAsRec1 < sameAsRec2 ? sameAsRec2 : sameAsRec1;
+            domain::AdmitCatalogue sameAsBatch;
+            sameAsBatch.origin = origin;
+            sameAsBatch.records.push_back({md::RecordKind::Recording, md::encodeRecord(makeAnchor(sameAsRec2))});
+            sameAsBatch.records.push_back({md::RecordKind::Link, md::encodeRecord(makeLink(saFrom, "same-as", saTo))});
+            sameAsBatch.records.push_back({md::RecordKind::Link, md::encodeRecord(makeLink(sameAsLst, "listing-of", sameAsRec2))});
+            const auto batchRes1 = submitSync({md::TypeId::mint("cmd").format(), std::move(sameAsBatch), {}});
+            QVERIFY2(batchRes1.has_value(), batchRes1 ? "" : batchRes1.error().detail.c_str());
+
+            domain::AdmitListingChromaprint sameAsFp = okFp;
+            sameAsFp.listing = sameAsLst;
+            sameAsFp.recording = sameAsRec2;
+            const auto sameAsFpRes = submitSync({md::TypeId::mint("cmd").format(), sameAsFp, {}});
+            QVERIFY2(sameAsFpRes.has_value(), sameAsFpRes ? "" : sameAsFpRes.error().detail.c_str());
+
+            // 4c. Pre-existing non-equivalent multi-target listing (>1 canonical targets):
+            //     admitListingChromaprint keeps rejecting the ambiguous pair.
+            const std::string multiRec2 = md::TypeId::mint("recording").format();
+            domain::AdmitCatalogue multiBatch;
+            multiBatch.origin = origin;
+            multiBatch.records.push_back({md::RecordKind::Recording, md::encodeRecord(makeAnchor(multiRec2))});
+            multiBatch.records.push_back({md::RecordKind::Link, md::encodeRecord(makeLink(multiLst, "listing-of", multiRec2))});
+            const auto batchRes2 = submitSync({md::TypeId::mint("cmd").format(), std::move(multiBatch), {}});
+            QVERIFY2(batchRes2.has_value(), batchRes2 ? "" : batchRes2.error().detail.c_str());
+
+            domain::AdmitListingChromaprint multiFp = okFp;
+            multiFp.listing = multiLst;
+            multiFp.recording = multiRec1;
+            const auto multiFpRes = submitSync({md::TypeId::mint("cmd").format(), multiFp, {}});
+            QVERIFY(!multiFpRes.has_value());
+            QCOMPARE(QString::fromStdString(multiFpRes.error().detail),
+                     u"Held listing has conflicting recording targets"_s);
+
+            bool flushed = false;
+            owner.flush(this, [&](bool) { flushed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return flushed; }));
+            bool closed = false;
+            owner.close([&] { closed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return closed; }));
+        }
+
+        // 5. Re-admit SameAsSubj1 and MultiSubj01 through catalogue admission:
+        //    same-as targets stay one canonical recording; non-equivalent >1 targets omit only the listing pair.
+        {
+            RuntimeFixture runtime2;
+            QVERIFY2(runtime2.start({}, 10000, &gen), qPrintable(runtime2.startupError()));
+            auto &host2 = *runtime2.core().extensionHost();
+            auto &client2 = runtime2.client();
+            QVERIFY(QTest::qWaitFor([&] { return host2.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool(); }));
+            QVERIFY(host2.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+            QVERIFY(QTest::qWaitFor([&] {
+                for (const auto &st : host2.extensions()) {
+                    if (st.id != extId) continue;
+                    return std::ranges::any_of(st.readiness, [](const auto &r) {
+                        return r.capability == capability && r.state == ExtensionReadiness::State::Ready;
+                    });
+                }
+                return false;
+            }));
+
+            RouteReplies route2(host2);
+            host2.openCatalogueRoute(route2.route, route2.next(), extId, u"home"_s);
+            QVERIFY(route2.ready());
+
+            const auto sameAsObs = admitCatalogueSync(client2, route2.select(3));
+            QVERIFY2(sameAsObs && sameAsObs->observation, sameAsObs ? "" : sameAsObs.error().detail.c_str());
+            QCOMPARE(sameAsObs->observation->subject, sameAsRec1);
+            QCOMPARE(sameAsObs->observation->listing, sameAsLst);
+            QCOMPARE(acceptedListingOfCount(sameAsLst), u"2"_s);
+
+            const auto multiObs = admitCatalogueSync(client2, route2.select(4));
+            QVERIFY2(multiObs && multiObs->observation, multiObs ? "" : multiObs.error().detail.c_str());
+            QCOMPARE(multiObs->observation->subject, multiRec1);
+            QVERIFY(multiObs->observation->listing.empty());
+            QCOMPARE(acceptedListingOfCount(multiLst), u"2"_s);
+
+            QVERIFY(runtime2.shutdown());
+        }
+
+        QString mdErr;
+        QVERIFY2(exportCoreRecordsAndVerifyMdcheck(corePath->filePath(), stateRoot.filePath(u"held-conflict.mlb"_s), &mdErr),
+                 qPrintable(mdErr));
+    }
 };
 
 int main(int argc, char **argv)

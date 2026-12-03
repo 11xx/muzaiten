@@ -480,7 +480,9 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
     if (!validId(fact.origin, "origin") || !validId(fact.evidence, "evidence"))
         return std::unexpected(ObservationError{ObservationError::InvalidFact});
     std::set<std::string_view> used;
-    for (const auto &identity : required) {
+    for (qsizetype i = 0; i < required.size(); ++i) {
+        if (fact.omitListing && listingIdentityIndex && i == *listingIdentityIndex) continue;
+        const auto &identity = required[i];
         const auto id = assignments.constFind(identity);
         if (id == assignments.cend())
             return std::unexpected(ObservationError{ObservationError::MissingAssignment, identity});
@@ -499,7 +501,7 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
             return std::unexpected(ObservationError{ObservationError::ConflictingAssignment});
     }
     if (fact.listingOfLink) {
-        if (!emitsListingOf() || !validId(fact.listingOfLink->id, "link") || !used.insert(fact.listingOfLink->id).second)
+        if (fact.omitListing || !emitsListingOf() || !validId(fact.listingOfLink->id, "link") || !used.insert(fact.listingOfLink->id).second)
             return std::unexpected(ObservationError{ObservationError::InvalidFact});
         for (const auto &parent : fact.listingOfLink->supersedes) {
             if (!validId(parent, "link"))
@@ -535,8 +537,10 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
         const auto &subject = subjectIdentity();
         const auto &subjectId = resolved(subject);
         std::optional<std::string_view> listingIdOpt;
-        if (const auto listingKey = listingIdentity())
-            listingIdOpt = resolved(*listingKey);
+        if (!fact.omitListing) {
+            if (const auto listingKey = listingIdentity())
+                listingIdOpt = resolved(*listingKey);
+        }
 
         for (const auto &identity : required)
             if (identity.recordKind != RecordKind::Listing)

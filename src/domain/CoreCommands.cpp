@@ -491,6 +491,7 @@ std::set<std::string> acceptedListingOfRecordings(const Database &db, std::strin
     std::set<std::string> targets;
     const auto listingRid = identityRow(db, listingId);
     if (!listingRid) return targets;
+    const GraphTrust trust{};
     Query rows(db, R"(SELECT i.public_id, k.to_rid FROM link_key k JOIN identity i ON i.rid=k.to_rid
         WHERE k.from_rid=?1 AND k.relation='listing-of' AND k.state=3 AND k.to_rid IS NOT NULL
         ORDER BY i.public_id)", *listingRid);
@@ -499,14 +500,16 @@ std::set<std::string> acceptedListingOfRecordings(const Database &db, std::strin
         const std::string target(rows.text(0));
         const auto kind = prefix(target);
         if (kind == "recording") {
-            targets.insert(target);
+            const auto group = readCanonical(db, AliasRelation::SameAs, target, trust, budget);
+            targets.insert(group.canonical);
         } else if (kind == "track") {
             Query plays(db, R"(SELECT r.public_id FROM link_key k JOIN identity r ON r.rid=k.to_rid
                 WHERE k.from_rid=?1 AND k.relation='plays-recording' AND k.state=3 AND k.to_rid IS NOT NULL)",
                 rows.integer(1));
             while (plays.next()) {
                 budget.step();
-                targets.emplace(plays.text(0));
+                const auto group = readCanonical(db, AliasRelation::SameAs, plays.text(0), trust, budget);
+                targets.insert(group.canonical);
             }
         }
     }
@@ -535,6 +538,8 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     std::optional<std::string> legacySubjectId;
     std::optional<std::string> legacyListingId;
     bool reuseExistingListing = false;
+    bool omitListing = false;
+    bool skipListingOf = false;
     if (observation.emitsListingOf() && listingKey && subjectKey.recordKind == RecordKind::Recording) {
         checkCancelled(cancelled);
         if (!listingKey->valid() || !subjectKey.valid())
@@ -542,23 +547,34 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
         ObservationCoordinate listingCoordinate(*listingKey);
         if (auto existingListing = listingCoordinate.find(db)) {
             const auto heldTargets = acceptedListingOfRecordings(db, *existingListing, budget);
-            if (heldTargets.size() > 1)
-                fail(CoreErrorCode::Rejected, "Held listing has conflicting recording targets");
-            if (heldTargets.size() == 1) {
-                const std::string &heldTarget = *heldTargets.begin();
+            if (heldTargets.size() > 1) {
+                // Held listing already maps to distinct non-equivalent recordings;
+                // refuse only the conflicting listing pair and still admit subject metadata.
+                omitListing = true;
+                skipListingOf = true;
+            } else if (heldTargets.size() == 1) {
+                const std::string &heldCanon = *heldTargets.begin();
                 ObservationCoordinate subjectCoordinate(subjectKey);
                 if (const auto existingSubject = subjectCoordinate.find(db)) {
-                    if (*existingSubject != heldTarget) {
-                        const auto subjCanon = readCanonical(db, AliasRelation::SameAs, *existingSubject, GraphTrust{}, budget);
-                        const auto heldCanon = readCanonical(db, AliasRelation::SameAs, heldTarget, GraphTrust{}, budget);
-                        if (subjCanon.canonical != heldCanon.canonical)
-                            fail(CoreErrorCode::Rejected, "Held listing already belongs to a different recording");
+                    const auto subjCanon = readCanonical(db, AliasRelation::SameAs, *existingSubject, GraphTrust{}, budget);
+                    if (subjCanon.canonical != heldCanon) {
+                        // Established subject and held listing belong to distinct recordings;
+                        // refuse only the conflicting listing pair without rewriting held IDs
+                        // or adding a second accepted listing-of edge.
+                        omitListing = true;
+                        skipListingOf = true;
+                    } else {
+                        assignments.insert(*listingKey, std::move(*existingListing));
+                        assignments.insert(subjectKey, *existingSubject);
+                        skipListingOf = true;
                     }
-                } else if (subjectKey.scope == ExtensionCatalogue::ObservationScope::Public) {
-                    fresh.emplace_back(std::move(subjectCoordinate), heldTarget);
+                } else {
+                    if (subjectKey.scope == ExtensionCatalogue::ObservationScope::Public)
+                        fresh.emplace_back(std::move(subjectCoordinate), heldCanon);
+                    assignments.insert(*listingKey, std::move(*existingListing));
+                    assignments.insert(subjectKey, heldCanon);
+                    skipListingOf = true;
                 }
-                assignments.insert(*listingKey, std::move(*existingListing));
-                assignments.insert(subjectKey, heldTarget);
             }
         }
     }
@@ -577,7 +593,7 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
                 subjectKey.extension, QStringLiteral("media"), legacyRef, RecordKind::Recording);
             if (auto foundRec = ObservationCoordinate(legacySubCoord).find(db)) {
                 legacySubjectId = std::move(*foundRec);
-                if (listingKey && listingKey->valid()) {
+                if (!omitListing && listingKey && listingKey->valid()) {
                     const auto existingListing = ObservationCoordinate(*listingKey).find(db);
                     if (!existingListing) {
                         const auto legacyLstCoord = ExtensionCatalogue::ObservationIdentity::accountCoordinate(
@@ -594,6 +610,7 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
 
     for (const auto &key : keys) {
         checkCancelled(cancelled);
+        if (omitListing && listingKey && key == *listingKey) continue;
         if (assignments.contains(key)) continue;
         if (!key.valid()) fail(CoreErrorCode::Rejected, "Invalid observation coordinate");
         if (legacySubjectId && key == subjectKey) {
@@ -614,7 +631,7 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     }
 
     const std::string &subjectId = assignments.value(subjectKey);
-    const std::string listingId = listingKey ? assignments.value(*listingKey) : std::string{};
+    const std::string listingId = (!omitListing && listingKey) ? assignments.value(*listingKey) : std::string{};
 
     QHash<qsizetype, std::string> localCreditArtists;
     std::vector<std::tuple<std::string, RowId, std::string, std::string>> freshLocalCredits;
@@ -635,26 +652,26 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     }
 
     std::optional<ExtensionCatalogue::ObservationLinkAssignment> listingOfLink;
-    if (observation.emitsListingOf() && !listingId.empty()) {
+    if (!skipListingOf && observation.emitsListingOf() && !listingId.empty()) {
         const LinkKey listKey{listingId, "listing-of", EntityTarget{subjectId}};
-        bool skipListingOf = false;
+        bool linkPresent = false;
         std::vector<std::string> parents;
         if (const auto keyRow = exactLinkKey(db, listKey)) {
             const auto heads = storedHeads(db, {Link, *keyRow}, budget);
             if (heads.size() > 1) {
-                skipListingOf = true;
+                linkPresent = true;
             } else {
                 for (const auto &head : heads) {
                     if (head.state == "accepted" || head.state == "rejected"
                         || head.state == "retracted" || head.state == "disputed") {
-                        skipListingOf = true;
+                        linkPresent = true;
                         break;
                     }
                     parents.push_back(head.id);
                 }
             }
         }
-        if (!skipListingOf) {
+        if (!linkPresent) {
             std::ranges::sort(parents);
             listingOfLink = ExtensionCatalogue::ObservationLinkAssignment{
                 mintDistinct("link"), std::move(parents)};
@@ -665,6 +682,7 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     if (observation.effectiveScope() == ExtensionCatalogue::ObservationScope::Public) {
         for (const auto &desired : observation.desiredIdentifiedBy()) {
             checkCancelled(cancelled);
+            if (omitListing && listingKey && desired.from == *listingKey) continue;
             const auto fromIt = assignments.constFind(desired.from);
             if (fromIt == assignments.cend()) continue;
             const LinkKey key{*fromIt, "identified-by", LiteralTarget{desired.key}};
@@ -681,7 +699,7 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     const auto installation = readInstallation(db);
     ExtensionCatalogue::ObservationFact fact{
         evidence, installation.writerOrigin, at,
-        localCreditArtists, std::move(listingOfLink), std::move(identifiedByLinks), reuseExistingListing};
+        localCreditArtists, std::move(listingOfLink), std::move(identifiedByLinks), reuseExistingListing, omitListing};
     const auto batch = observation.materialize(assignments, fact);
     if (!batch) fail(CoreErrorCode::Rejected, "Invalid prepared catalogue observation");
     commit = acceptBatch(db, *batch, cancelled);
@@ -3187,13 +3205,10 @@ CoreCommandOutcome admitListingChromaprint(const Database &db, const AdmitListin
         fail(CoreErrorCode::Rejected, "Held listing has conflicting recording targets");
     bool hasListingOf = false;
     if (heldTargets.size() == 1) {
-        const std::string &heldTarget = *heldTargets.begin();
-        if (heldTarget != command.recording) {
-            const auto cmdCanon = readCanonical(db, AliasRelation::SameAs, command.recording, GraphTrust{}, budget);
-            const auto heldCanon = readCanonical(db, AliasRelation::SameAs, heldTarget, GraphTrust{}, budget);
-            if (cmdCanon.canonical != heldCanon.canonical)
-                fail(CoreErrorCode::Rejected, "Held listing already belongs to a different recording");
-        }
+        const std::string &heldCanon = *heldTargets.begin();
+        const auto cmdCanon = readCanonical(db, AliasRelation::SameAs, command.recording, GraphTrust{}, budget);
+        if (cmdCanon.canonical != heldCanon)
+            fail(CoreErrorCode::Rejected, "Held listing already belongs to a different recording");
         hasListingOf = true;
     }
     const LinkKey listKey{command.listing, "listing-of", EntityTarget{command.recording}};

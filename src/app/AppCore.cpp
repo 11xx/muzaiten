@@ -6247,35 +6247,46 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
     if (!heldRecordingId.empty()) {
         // Reuse an authorized held pair (legacy row or held listing) without minting a fresh coordinate.
         // Only submit when the prepared coordinate already points at that exact held pair (either directly
-        // or through the held listing's accepted listing-of recording).
+        // or through the held listing's accepted listing-of recording), or when an independently proved
+        // public observation targets an established public subject.
         if (!sel) return;
-        bool matchesHeldListing = false;
-        if (const auto listId = sel->listingIdentity()) {
+        const auto canonHeld = core->canonical(AliasRelation::SameAs, heldRecordingId);
+        const std::string heldCanon = (canonHeld && !canonHeld->canonical.empty())
+            ? canonHeld->canonical : heldRecordingId;
+        const auto subObs = core->observationIdentity(sel->subjectIdentity());
+        std::string subCanon;
+        if (subObs && *subObs && !(*subObs)->empty()) {
+            const auto canonSub = core->canonical(AliasRelation::SameAs, **subObs);
+            subCanon = (canonSub && !canonSub->canonical.empty()) ? canonSub->canonical : **subObs;
+        }
+        const bool subjectConflictsWithHeld = !subCanon.empty() && subCanon != heldCanon;
+        bool allowed = false;
+        if (const auto listId = sel->listingIdentity(); listId && !subjectConflictsWithHeld) {
             const auto listObs = core->observationIdentity(*listId);
             if (listObs && *listObs && !(*listObs)->empty()
                 && (heldListingId.empty() || **listObs == heldListingId)) {
                 const auto listRec = core->recordingForHeldListing(**listObs);
-                if (listRec && *listRec && !(*listRec)->empty()) {
-                    const auto canonHeld = core->canonical(AliasRelation::SameAs, heldRecordingId);
-                    const std::string heldCanon = (canonHeld && !canonHeld->canonical.empty())
-                        ? canonHeld->canonical : heldRecordingId;
-                    if (**listRec == heldRecordingId || **listRec == heldCanon) {
-                        matchesHeldListing = true;
-                    }
+                if (listRec && *listRec && !(*listRec)->empty()
+                    && (*listRec == heldRecordingId || *listRec == heldCanon)) {
+                    allowed = true;
                 }
             }
         }
-        if (!matchesHeldListing) {
-            const auto subObs = core->observationIdentity(sel->subjectIdentity());
-            if (!subObs || !*subObs || **subObs != heldRecordingId) return;
+        if (!allowed && !subCanon.empty() && subCanon == heldCanon) {
             if (const auto listId = sel->listingIdentity()) {
                 const auto listObs = core->observationIdentity(*listId);
-                if (!listObs || !*listObs || (*listObs)->empty()
-                    || (!heldListingId.empty() && **listObs != heldListingId)) {
-                    return;
+                if (listObs && *listObs && !(*listObs)->empty()
+                    && (heldListingId.empty() || **listObs == heldListingId)) {
+                    allowed = true;
                 }
+            } else {
+                allowed = true;
             }
         }
+        if (!allowed && sel->effectiveScope() == ExtensionCatalogue::ObservationScope::Public && !subCanon.empty()) {
+            allowed = true;
+        }
+        if (!allowed) return;
     }
 
     std::optional<ExtensionTrackOwnerKey> enrichOwner = heldOwnerKey;

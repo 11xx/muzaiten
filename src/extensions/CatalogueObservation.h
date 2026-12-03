@@ -93,6 +93,7 @@ struct ObservationFact {
     std::optional<ObservationLinkAssignment> listingOfLink = {};
     std::vector<ObservationIdentifiedByAssignment> identifiedByLinks = {};
     bool reuseExistingListing = false;
+    bool omitListing = false;
 };
 
 struct ObservationError {
