@@ -472,6 +472,7 @@ class WireSession:
         self.connection_accounts: dict[str, str] = {}
         self.connection_generations: dict[str, int] = {}
         self.pending_switches: dict[str, PendingSwitch] = {}
+        self.observed_credential_revisions: dict[tuple[str, str | None], set[str]] = {}
 
     def build_host_hello(
         self,
@@ -551,6 +552,20 @@ class WireSession:
         if scoped:
             allowed.update(c for g in m["scoped_error_groups"] for c in self.error_groups[g])
         return allowed
+
+    def _record_credential_revision(
+        self,
+        cred_id: str,
+        scope: tuple[str, int] | None,
+        revision: str,
+        *,
+        cred_scope: str | None = None,
+    ) -> None:
+        if cred_scope is None:
+            decl = self.credentials_by_id.get(cred_id)
+            cred_scope = decl["scope"] if decl is not None else None
+        owner_key = scope[0] if (cred_scope == "account" and scope is not None) else None
+        self.observed_credential_revisions.setdefault((cred_id, owner_key), set()).add(revision)
 
     def _remember_tombstone(self, state: DirectionState, wire_id: int, reason: str) -> None:
         max_entries = self.transport["tombstone_max_entries"]
@@ -1119,6 +1134,7 @@ class WireSession:
                     raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE",
                                         "secrets.get reply requires non-empty revision",
                                         method=call.method)
+                self._record_credential_revision(call.credential_id, call.scope, rev, cred_scope=call.credential_scope)
             else:
                 if call.credential_scope is not None and (
                     call.credential_scope != "account" or call.credential_provision != "flow"
@@ -1142,6 +1158,7 @@ class WireSession:
                         raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE",
                                             "secrets.put reply requires non-empty revision",
                                             method=call.method)
+                    self._record_credential_revision(call.credential_id, call.scope, rev, cred_scope=call.credential_scope)
         elif call.scope is not None:
             if call.scope in self.retired_scopes:
                 raise WireViolation("WIRE_RETIRED_SCOPE_REPLY",
@@ -1437,7 +1454,7 @@ class WireSession:
                     raise WireViolation("WIRE_INVALID_PER_REF_ERROR",
                                         "disallowed per-ref error code",
                                         method=call.method)
-                self._validate_error_detail(code, err, call.method)
+                self._validate_error_detail(code, err, call)
 
     def _validate_error_reply(self, call: PendingCall, error: dict[str, Any]) -> None:
         self.scan_sentinels(f"{call.method}.error", error)
@@ -1463,13 +1480,14 @@ class WireSession:
             raise WireViolation("WIRE_DISALLOWED_METHOD_ERROR",
                                 f"error code is not allowed for {call.method}",
                                 method=call.method)
-        self._validate_error_detail(code, error, call.method)
+        self._validate_error_detail(code, error, call)
         if call.method == "accounts.switch" and call.switch_id:
             psw = self.pending_switches.get(call.switch_id)
             if psw is not None and psw.wire_id == call.wire_id:
                 self.pending_switches.pop(call.switch_id, None)
 
-    def _validate_error_detail(self, code: str, error: dict[str, Any], method_name: str) -> None:
+    def _validate_error_detail(self, code: str, error: dict[str, Any], call: PendingCall) -> None:
+        method_name = call.method
         err_spec = self.errors_by_code[code]
         schema = err_spec["detail_schema"]
         if schema is None:
@@ -1497,6 +1515,33 @@ class WireSession:
                 raise WireViolation("WIRE_INVALID_ERROR_DETAIL",
                                     f"{code} requires non-empty string revision",
                                     method=method_name)
+            if method_name == "secrets.get":
+                if not call.credential_id or call.credential_undeclared or cred != call.credential_id:
+                    raise WireViolation("WIRE_INVALID_ERROR_DETAIL",
+                                        f"{code} must name the requested credential",
+                                        method=method_name)
+                if call.credential_scope == "account" and call.scope is None:
+                    raise WireViolation("WIRE_BAD_SCOPE_ECHO",
+                                        "account secrets.get requires connection and generation",
+                                        method=method_name)
+                self._record_credential_revision(cred, call.scope, rev, cred_scope=call.credential_scope)
+            else:
+                if "secrets" not in self.granted:
+                    raise WireViolation("WIRE_INVALID_ERROR_DETAIL",
+                                        f"{code} requires secrets grant",
+                                        method=method_name)
+                decl = self.credentials_by_id.get(cred)
+                cred_scope = decl["scope"] if decl is not None else None
+                if cred_scope == "account" and call.scope is None:
+                    raise WireViolation("WIRE_INVALID_ERROR_DETAIL",
+                                        f"{code} cannot name an account credential on an unscoped call",
+                                        method=method_name)
+                owner_key = call.scope[0] if (cred_scope == "account" and call.scope is not None) else None
+                observed = self.observed_credential_revisions.get((cred, owner_key))
+                if observed is not None and rev not in observed:
+                    raise WireViolation("WIRE_INVALID_ERROR_DETAIL",
+                                        f"{code} revision does not match a disclosed credential revision",
+                                        method=method_name)
 
     def _handle_notify(self, direction: str, msg: dict[str, Any]) -> None:
         name = msg.get("name")
@@ -1562,6 +1607,8 @@ class WireSession:
                 if decl["scope"] != "account" and scope is not None:
                     raise WireViolation("WIRE_BAD_SCOPE_ECHO",
                                         "non-account credential.changed must omit connection and generation")
+            if isinstance(data.get("revision"), str) and data["revision"]:
+                self._record_credential_revision(cid, scope, data["revision"], cred_scope=decl["scope"] if decl is not None else None)
         elif name == "work.status":
             if scope is None:
                 raise WireViolation("WIRE_BAD_SCOPE_ECHO", "work.status requires connection and generation")

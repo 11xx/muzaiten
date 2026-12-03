@@ -259,15 +259,86 @@ class RunnerSelfTests(unittest.TestCase):
             "WIRE_BAD_PAYLOAD_SHAPE",
         )
 
-        # credential_expired on secrets.get must carry both credential and revision.
+        # credential_expired on secrets.get must carry both credential and revision and name the requested credential.
         w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 4, "method": "secrets.get", "deadline_ms": 4000, "params": {"credential": "expired-token"}})
         assert_rejected(
             lambda: w.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 4, "error": {"code": "credential_expired"}}),
             "WIRE_INVALID_ERROR_DETAIL",
         )
+        w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 5, "method": "secrets.get", "deadline_ms": 4000, "params": {"credential": "expired-token"}})
+        assert_rejected(
+            lambda: w.feed_frame(
+                "host_to_extension",
+                {"v": 2, "type": "reply", "id": 5, "error": {"code": "credential_expired", "credential": "app-api-key", "revision": "rev-1"}},
+            ),
+            "WIRE_INVALID_ERROR_DETAIL",
+        )
+        w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 6, "method": "secrets.get", "deadline_ms": 4000, "params": {"credential": "expired-token"}})
+        w.feed_frame(
+            "host_to_extension",
+            {"v": 2, "type": "reply", "id": 6, "error": {"code": "credential_expired", "credential": "expired-token", "revision": "rev-exp-1"}},
+        )
+        # Unscoped secrets.get for an account credential cannot fail with credential_expired.
+        w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 7, "method": "secrets.get", "deadline_ms": 4000, "params": {"credential": "session-token"}})
+        assert_rejected(
+            lambda: w.feed_frame(
+                "host_to_extension",
+                {"v": 2, "type": "reply", "id": 7, "error": {"code": "credential_expired", "credential": "session-token", "revision": "rev-1"}},
+            ),
+            "WIRE_BAD_SCOPE_ECHO",
+        )
+
+        # Sibling: service RPC and catalogue.hydrate per-ref credential errors bind to disclosed revisions and scope/grant.
+        w_svc = self._ready_session("connections", "catalogue", "catalogue.hydrate", "actions", "secrets", manifest=manifest)
+        w_svc.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 1, "method": "secrets.get", "deadline_ms": 4000, "params": {"credential": "app-api-key"}})
+        w_svc.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": {"value": "ok-app", "revision": "rev-1"}})
+        w_svc.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "catalogue.page", "deadline_ms": 8000, "params": {**scope, "destination": "discover"}})
+        assert_rejected(
+            lambda: w_svc.feed_frame(
+                "extension_to_host",
+                {"v": 2, "type": "reply", "id": 1, "error": {"code": "credential_invalid", "credential": "app-api-key", "revision": "rev-unknown"}},
+            ),
+            "WIRE_INVALID_ERROR_DETAIL",
+        )
+        w_svc.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 2, "method": "catalogue.page", "deadline_ms": 8000, "params": {**scope, "destination": "discover"}})
+        w_svc.feed_frame(
+            "extension_to_host",
+            {"v": 2, "type": "reply", "id": 2, "error": {"code": "credential_invalid", "credential": "app-api-key", "revision": "rev-1"}},
+        )
+        ref1 = {"service": "example", "item": "recording", "key": "trk-1"}
+        w_svc.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 3, "method": "catalogue.hydrate", "deadline_ms": 8000, "params": {**scope, "refs": [ref1]}})
+        assert_rejected(
+            lambda: w_svc.feed_frame(
+                "extension_to_host",
+                {"v": 2, "type": "reply", "id": 3, "result": {**scope, "entries": [{"ref": ref1, "error": {"code": "credential_expired", "credential": "app-api-key", "revision": "rev-unknown"}}]}},
+            ),
+            "WIRE_INVALID_ERROR_DETAIL",
+        )
+        w_svc.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 4, "method": "catalogue.hydrate", "deadline_ms": 8000, "params": {**scope, "refs": [ref1]}})
+        w_svc.feed_frame(
+            "extension_to_host",
+            {"v": 2, "type": "reply", "id": 4, "result": {**scope, "entries": [{"ref": ref1, "error": {"code": "credential_expired", "credential": "app-api-key", "revision": "rev-1"}}]}},
+        )
+        w_svc.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 5, "method": "actions.invoke", "deadline_ms": 30000, "params": {"action": "menu-ping", "input": {}}})
+        assert_rejected(
+            lambda: w_svc.feed_frame(
+                "extension_to_host",
+                {"v": 2, "type": "reply", "id": 5, "error": {"code": "credential_invalid", "credential": "session-token", "revision": "rev-1"}},
+            ),
+            "WIRE_INVALID_ERROR_DETAIL",
+        )
+        w_nosec = self._ready_session("connections", "catalogue", manifest=manifest)
+        w_nosec.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "catalogue.page", "deadline_ms": 8000, "params": {**scope, "destination": "discover"}})
+        assert_rejected(
+            lambda: w_nosec.feed_frame(
+                "extension_to_host",
+                {"v": 2, "type": "reply", "id": 1, "error": {"code": "credential_invalid", "credential": "app-api-key", "revision": "rev-1"}},
+            ),
+            "WIRE_INVALID_ERROR_DETAIL",
+        )
 
         # Helper writes (put and delete) to application, service, or user-provisioned account credentials cannot succeed.
-        next_id = 5
+        next_id = 8
         for method_name in ("secrets.put", "secrets.delete"):
             for cid, extra in (
                 ("app-api-key", {}),
