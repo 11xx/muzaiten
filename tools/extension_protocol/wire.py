@@ -1,0 +1,1187 @@
+"""Registry-driven UTF-8 JSONL framing, negotiation, error, scope, and leak validator."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import re
+import sys
+from typing import Any
+from urllib.parse import urlsplit
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from extension_protocol.schema_check import load_registry
+else:
+    from .schema_check import load_registry
+
+SECRET_KEY_NAMES = {
+    "access_token",
+    "authorization",
+    "credential",
+    "credentials",
+    "lease",
+    "lease_id",
+    "password",
+    "refresh_token",
+    "secret",
+    "token",
+    "uri",
+    "url",
+}
+
+CATALOGUE_SUBJECT_KINDS = {
+    "artist",
+    "genre",
+    "link",
+    "playlist",
+    "recording",
+    "release",
+    "release_group",
+    "track",
+    "work",
+}
+
+
+class WireViolation(ValueError):
+    """Protocol-2 framing, negotiation, error, scope, payload, or leak violation."""
+
+    def __init__(self, code: str, message: str, *, method: str | None = None) -> None:
+        super().__init__(f"[{code}] {message}")
+        self.code = code
+        self.message = message
+        self.method = method
+
+
+@dataclass
+class PendingCall:
+    wire_id: int
+    method: str
+    direction: str
+    scoped: bool
+    scope: tuple[str, int] | None
+    is_bulk: bool
+    credential_id: str | None = None
+    credential_scope: str | None = None
+    canceled: bool = False
+    params: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class DirectionState:
+    last_id: int = 0
+    pending: dict[int, PendingCall] = field(default_factory=dict)
+    cancel_pending: dict[int, PendingCall] = field(default_factory=dict)
+    tombstones: OrderedDict[int, str] = field(default_factory=OrderedDict)
+
+    def active_slots(self) -> int:
+        return len(self.pending) + len(self.cancel_pending)
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in ("\u2028", "\u2029") for ch in text)
+
+
+def _check_json_depth(value: Any, max_depth: int, current: int = 0) -> None:
+    if isinstance(value, (dict, list)):
+        if current >= max_depth:
+            raise WireViolation("WIRE_DEPTH_EXCEEDED", f"JSON nesting exceeds depth limit {max_depth}")
+        children = value.values() if isinstance(value, dict) else value
+        for child in children:
+            _check_json_depth(child, max_depth, current + 1)
+
+
+def _valid_https_url(url: Any, max_bytes: int) -> bool:
+    if not isinstance(url, str) or not url or len(url.encode("utf-8")) > max_bytes or _has_control_chars(url):
+        return False
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    if "@" in parsed.netloc:
+        return False
+    return True
+
+
+def _extract_scope(obj: dict[str, Any]) -> tuple[str, int] | None:
+    has_conn = "connection" in obj
+    has_gen = "generation" in obj
+    if not has_conn and not has_gen:
+        return None
+    if has_conn != has_gen:
+        raise WireViolation("WIRE_BAD_SCOPE_ECHO", "partial connection/generation scope is forbidden")
+    conn = obj["connection"]
+    gen = obj["generation"]
+    if not isinstance(conn, str) or not conn or not _is_int(gen) or gen < 1:
+        raise WireViolation("WIRE_BAD_SCOPE_ECHO", "connection must be non-empty string and generation >= 1")
+    return (conn, gen)
+
+
+def validate_manifest(manifest: Any, registry: dict[str, Any]) -> dict[str, Any]:
+    """Validate a protocol-2 extension manifest against registry.json bounds."""
+    if not isinstance(manifest, dict):
+        raise WireViolation("MANIFEST_INVALID", "manifest must be a JSON object")
+
+    t = registry["transport"]
+    m_spec = registry["manifest"]
+    caps_by_name = {c["name"]: c for c in registry["capabilities"]}
+
+    if manifest.get("manifest_version") != m_spec["manifest_version"]:
+        raise WireViolation("MANIFEST_BAD_VERSION", "unsupported manifest_version")
+    proto_versions = manifest.get("protocol_versions")
+    if not isinstance(proto_versions, list) or t["protocol_version"] not in proto_versions:
+        raise WireViolation("MANIFEST_BAD_PROTOCOL_VERSION", "manifest must advertise protocol_version 2")
+
+    id_re = re.compile(m_spec["id_pattern"])
+    service_re = re.compile(m_spec["service_token_pattern"])
+    item_re = re.compile(m_spec["item_token_pattern"])
+
+    ext_id = manifest.get("id")
+    if not isinstance(ext_id, str) or not id_re.fullmatch(ext_id):
+        raise WireViolation("MANIFEST_INVALID_ID", "invalid extension id")
+    name = manifest.get("name")
+    version = manifest.get("version")
+    publisher = manifest.get("publisher", "")
+    if (
+        not isinstance(name, str)
+        or not name
+        or len(name) > m_spec["max_name_chars"]
+        or not isinstance(version, str)
+        or not version
+        or len(version) > m_spec["max_version_chars"]
+        or not isinstance(publisher, str)
+        or len(publisher) > m_spec["max_publisher_chars"]
+    ):
+        raise WireViolation("MANIFEST_INVALID_METADATA", "invalid extension name, version, or publisher")
+
+    if "secret_slots" in manifest:
+        raise WireViolation("MANIFEST_RETIRED_SECRET_SLOTS", "protocol 2 replaces secret_slots with credentials")
+
+    req_caps = manifest.get("capabilities", [])
+    opt_caps = manifest.get("optional_capabilities", [])
+    if not isinstance(req_caps, list) or not isinstance(opt_caps, list):
+        raise WireViolation("MANIFEST_INVALID_CAPABILITIES", "capabilities lists must be arrays")
+    if len(req_caps) > m_spec["max_capabilities"] or len(opt_caps) > m_spec["max_capabilities"]:
+        raise WireViolation("MANIFEST_INVALID_CAPABILITIES", "too many declared capabilities")
+
+    declared: set[str] = set()
+    for cap in req_caps:
+        if not isinstance(cap, str) or cap in declared:
+            raise WireViolation("MANIFEST_INVALID_CAPABILITIES", f"invalid or duplicate capability {cap!r}")
+        entry = caps_by_name.get(cap)
+        if entry is None or entry["status"] != "active" or entry["optional_only"]:
+            raise WireViolation("MANIFEST_UNSUPPORTED_REQUIRED_CAPABILITY",
+                                f"capability {cap!r} cannot be required")
+        declared.add(cap)
+    for cap in opt_caps:
+        if not isinstance(cap, str) or cap in declared or not id_re.fullmatch(cap):
+            raise WireViolation("MANIFEST_INVALID_CAPABILITIES", f"invalid or duplicate optional capability {cap!r}")
+        entry = caps_by_name.get(cap)
+        if entry is not None and entry["status"] == "reserved":
+            raise WireViolation("MANIFEST_RESERVED_CAPABILITY", f"reserved capability {cap!r} cannot be declared")
+        declared.add(cap)
+
+    for cap in declared:
+        entry = caps_by_name.get(cap)
+        if entry is None:
+            continue
+        for prereq in entry["requires_capabilities"]:
+            if prereq not in declared:
+                raise WireViolation("MANIFEST_MISSING_PREREQUISITE",
+                                    f"capability {cap!r} requires {prereq!r}")
+
+    # Credentials declaration (protocol 2)
+    cred_spec = m_spec["credentials"]
+    has_secrets = "secrets" in declared
+    creds = manifest.get("credentials")
+    if has_secrets:
+        if not isinstance(creds, list) or not (cred_spec["min_entries"] <= len(creds) <= cred_spec["max_entries"]):
+            raise WireViolation("MANIFEST_INVALID_CREDENTIALS", "secrets requires 1..16 credentials entries")
+        seen_creds: set[str] = set()
+        needs_connections = False
+        for entry in creds:
+            if not isinstance(entry, dict):
+                raise WireViolation("MANIFEST_INVALID_CREDENTIALS", "credential entry must be an object")
+            missing = set(cred_spec["required_fields"]) - set(entry.keys())
+            if missing:
+                raise WireViolation("MANIFEST_INVALID_CREDENTIALS", f"credential missing fields: {sorted(missing)}")
+            cid = entry["id"]
+            if not isinstance(cid, str) or not id_re.fullmatch(cid) or cid in seen_creds:
+                raise WireViolation("MANIFEST_INVALID_CREDENTIALS", f"invalid or duplicate credential id {cid!r}")
+            seen_creds.add(cid)
+            scope = entry["scope"]
+            if scope not in cred_spec["scopes"]:
+                raise WireViolation("MANIFEST_INVALID_CREDENTIALS", f"invalid credential scope {scope!r}")
+            svc = entry["service"]
+            if not isinstance(svc, str) or len(svc.encode("utf-8")) > m_spec["max_service_token_bytes"] or not service_re.fullmatch(svc):
+                raise WireViolation("MANIFEST_INVALID_CREDENTIALS", f"invalid credential service {svc!r}")
+            kind = entry["kind"]
+            if kind not in cred_spec["kinds"]:
+                raise WireViolation("MANIFEST_INVALID_CREDENTIALS", f"invalid credential kind {kind!r}")
+            provision = entry["provision"]
+            if provision not in cred_spec["provisions"]:
+                raise WireViolation("MANIFEST_INVALID_CREDENTIALS", f"invalid credential provision {provision!r}")
+            if provision == "flow" and scope not in cred_spec["flow_allowed_scopes"]:
+                raise WireViolation("MANIFEST_INVALID_CREDENTIALS",
+                                    f"provision='flow' is forbidden for scope={scope!r}")
+            if scope == "service" and provision not in cred_spec["service_allowed_provisions"]:
+                raise WireViolation("MANIFEST_INVALID_CREDENTIALS", "service credentials must use provision='user'")
+            if entry["access"] not in cred_spec["access_modes"]:
+                raise WireViolation("MANIFEST_INVALID_CREDENTIALS", f"unsupported credential access {entry['access']!r}")
+            label = entry["label"]
+            purpose = entry["purpose"]
+            if (
+                not isinstance(label, str)
+                or not label.strip()
+                or len(label) > cred_spec["max_label_chars"]
+                or _has_control_chars(label)
+                or "://" in label
+            ):
+                raise WireViolation("MANIFEST_INVALID_CREDENTIALS", f"invalid credential label on {cid!r}")
+            if (
+                not isinstance(purpose, str)
+                or not purpose.strip()
+                or len(purpose) > cred_spec["max_purpose_chars"]
+                or _has_control_chars(purpose)
+                or "://" in purpose
+            ):
+                raise WireViolation("MANIFEST_INVALID_CREDENTIALS", f"invalid credential purpose on {cid!r}")
+            max_bytes = entry["max_bytes"]
+            if not _is_int(max_bytes) or not (cred_spec["min_max_bytes"] <= max_bytes <= cred_spec["max_bytes_ceiling"]):
+                raise WireViolation("MANIFEST_INVALID_CREDENTIALS", f"invalid max_bytes on {cid!r}")
+            req_for = entry["required_for"]
+            if not isinstance(req_for, list) or any(not isinstance(c, str) or c not in declared for c in req_for):
+                raise WireViolation("MANIFEST_INVALID_CREDENTIALS", f"invalid required_for on {cid!r}")
+            if scope == "account":
+                needs_connections = True
+        if needs_connections and "connections" not in declared:
+            raise WireViolation("MANIFEST_MISSING_PREREQUISITE",
+                                "account-scoped credential requires 'connections' capability")
+    elif creds is not None:
+        raise WireViolation("MANIFEST_INVALID_CREDENTIALS", "credentials requires optional 'secrets' capability")
+
+    # application_config
+    if "application_config" in manifest:
+        cfg = manifest["application_config"]
+        cfg_spec = m_spec["application_config"]
+        cfg_key_re = re.compile(cfg_spec["key_pattern"])
+        if not isinstance(cfg, dict) or len(cfg) > cfg_spec["max_entries"]:
+            raise WireViolation("MANIFEST_INVALID_APP_CONFIG", "application_config must be an object with <= 16 keys")
+        for k, v in cfg.items():
+            if not isinstance(k, str) or not cfg_key_re.fullmatch(k):
+                raise WireViolation("MANIFEST_INVALID_APP_CONFIG", f"invalid application_config key {k!r}")
+            if not isinstance(v, str) or len(v.encode("utf-8")) > cfg_spec["max_value_bytes"] or _has_control_chars(v):
+                raise WireViolation("MANIFEST_INVALID_APP_CONFIG", f"invalid application_config value for {k!r}")
+
+    # feedback.values
+    if "feedback" in declared:
+        fb = manifest.get("feedback")
+        fb_spec = m_spec["feedback"]
+        if not isinstance(fb, dict):
+            raise WireViolation("MANIFEST_INVALID_FEEDBACK", "feedback capability requires manifest feedback.values")
+        vals = fb.get("values")
+        if (
+            not isinstance(vals, list)
+            or len(vals) < fb_spec["min_values"]
+            or len(set(vals)) != len(vals)
+            or any(v not in fb_spec["allowed_values"] for v in vals)
+        ):
+            raise WireViolation("MANIFEST_INVALID_FEEDBACK", "feedback.values must be a non-empty subset of like|dislike|clear")
+
+    # destinations
+    if "destinations" in manifest:
+        if "catalogue" not in declared:
+            raise WireViolation("MANIFEST_INVALID_DESTINATIONS", "destinations requires catalogue capability")
+        dest_spec = m_spec["destinations"]
+        dests = manifest["destinations"]
+        if not isinstance(dests, list) or not (dest_spec["min_entries"] <= len(dests) <= dest_spec["max_entries"]):
+            raise WireViolation("MANIFEST_INVALID_DESTINATIONS", "destinations must have 1..16 entries")
+        seen_dests: set[str] = set()
+        seen_roles: set[str] = set()
+        for d in dests:
+            if not isinstance(d, dict):
+                raise WireViolation("MANIFEST_INVALID_DESTINATIONS", "destination entry must be object")
+            did = d.get("id")
+            label = d.get("label")
+            if not isinstance(did, str) or not id_re.fullmatch(did) or did in seen_dests:
+                raise WireViolation("MANIFEST_INVALID_DESTINATIONS", f"invalid or duplicate destination id {did!r}")
+            if not isinstance(label, str) or not label.strip() or len(label) > dest_spec["max_label_chars"] or _has_control_chars(label):
+                raise WireViolation("MANIFEST_INVALID_DESTINATIONS", f"invalid destination label on {did!r}")
+            if "roles" in d:
+                roles = d["roles"]
+                if not isinstance(roles, list) or any(not isinstance(r, str) for r in roles):
+                    raise WireViolation("MANIFEST_INVALID_DESTINATIONS", f"invalid destination roles on {did!r}")
+                for r in roles:
+                    if r in dest_spec["roles"]:
+                        if r in seen_roles:
+                            raise WireViolation("MANIFEST_DUPLICATE_ROLE", f"duplicate destination role {r!r}")
+                        seen_roles.add(r)
+            if "pagination" in d and d["pagination"] not in dest_spec["pagination_modes"]:
+                raise WireViolation("MANIFEST_INVALID_DESTINATIONS", f"invalid destination pagination on {did!r}")
+            seen_dests.add(did)
+
+    # actions
+    if "actions" in manifest:
+        act_spec = m_spec["actions"]
+        acts = manifest["actions"]
+        if not isinstance(acts, list) or len(acts) > act_spec["max_entries"]:
+            raise WireViolation("MANIFEST_INVALID_ACTIONS", "invalid actions list")
+        seen_acts: set[str] = set()
+        seen_act_roles: set[str] = set()
+        for a in acts:
+            if not isinstance(a, dict) or "actions" not in declared:
+                raise WireViolation("MANIFEST_INVALID_ACTIONS", "action requires actions capability")
+            aid = a.get("id")
+            if not isinstance(aid, str) or not id_re.fullmatch(aid) or aid in seen_acts:
+                raise WireViolation("MANIFEST_INVALID_ACTIONS", f"invalid or duplicate action id {aid!r}")
+            seen_acts.add(aid)
+            if a.get("placement") not in act_spec["placements"] or a.get("input") not in act_spec["inputs"]:
+                raise WireViolation("MANIFEST_INVALID_ACTIONS", f"invalid placement/input on action {aid!r}")
+            cat = a.get("catalogue")
+            if cat is not None:
+                if not isinstance(cat, dict) or cat.get("outcome") not in act_spec["catalogue_outcomes"]:
+                    raise WireViolation("MANIFEST_INVALID_ACTIONS", f"invalid catalogue action config on {aid!r}")
+                role = cat.get("role")
+                if role is not None and role in act_spec["roles"]:
+                    if role in seen_act_roles:
+                        raise WireViolation("MANIFEST_DUPLICATE_ROLE", f"duplicate action role {role!r}")
+                    seen_act_roles.add(role)
+
+    # limits
+    if "limits" in manifest:
+        lims = manifest["limits"]
+        lim_spec = m_spec["limits"]
+        if not isinstance(lims, dict):
+            raise WireViolation("MANIFEST_INVALID_LIMITS", "limits must be an object")
+        for key in ("catalogue.page", "catalogue.search", "catalogue.detail"):
+            if key in lims:
+                entry = lims[key]
+                if not isinstance(entry, dict) or not _is_int(entry.get("max_items")):
+                    raise WireViolation("MANIFEST_INVALID_LIMITS", f"invalid limits[{key}]")
+                if not (1 <= entry["max_items"] <= lim_spec[key]["max_items_ceiling"]):
+                    raise WireViolation("MANIFEST_INVALID_LIMITS", f"limits[{key}].max_items out of bounds")
+        if "catalogue.hydrate" in lims:
+            entry = lims["catalogue.hydrate"]
+            hspec = lim_spec["catalogue.hydrate"]
+            if not isinstance(entry, dict):
+                raise WireViolation("MANIFEST_INVALID_LIMITS", "invalid limits[catalogue.hydrate]")
+            if "max_refs" in entry and (not _is_int(entry["max_refs"]) or not (1 <= entry["max_refs"] <= hspec["max_refs_ceiling"])):
+                raise WireViolation("MANIFEST_INVALID_LIMITS", "limits[catalogue.hydrate].max_refs out of bounds")
+            if "max_refs_bytes" in entry and (
+                not _is_int(entry["max_refs_bytes"]) or not (1 <= entry["max_refs_bytes"] <= hspec["max_refs_bytes_ceiling"])
+            ):
+                raise WireViolation("MANIFEST_INVALID_LIMITS", "limits[catalogue.hydrate].max_refs_bytes out of bounds")
+
+    # services & service_items
+    if "services" in manifest:
+        svcs = manifest["services"]
+        if not isinstance(svcs, list) or not (1 <= len(svcs) <= m_spec["max_services"]):
+            raise WireViolation("MANIFEST_INVALID_SERVICES", "services must contain 1..16 tokens")
+        if len(set(svcs)) != len(svcs) or any(
+            not isinstance(s, str) or len(s.encode("utf-8")) > m_spec["max_service_token_bytes"] or not service_re.fullmatch(s)
+            for s in svcs
+        ):
+            raise WireViolation("MANIFEST_INVALID_SERVICES", "invalid or duplicate service token")
+    if "service_items" in manifest:
+        if not manifest.get("services"):
+            raise WireViolation("MANIFEST_INVALID_SERVICES", "service_items requires services")
+        sitems = manifest["service_items"]
+        if not isinstance(sitems, dict):
+            raise WireViolation("MANIFEST_INVALID_SERVICES", "service_items must be an object")
+        for skind, entry in sitems.items():
+            if skind not in CATALOGUE_SUBJECT_KINDS or not isinstance(entry, dict):
+                raise WireViolation("MANIFEST_INVALID_SERVICES", f"invalid service_items[{skind!r}]")
+            itok = entry.get("item")
+            if not isinstance(itok, str) or len(itok.encode("utf-8")) > m_spec["max_item_token_bytes"] or not item_re.fullmatch(itok):
+                raise WireViolation("MANIFEST_INVALID_SERVICES", f"invalid item token in service_items[{skind!r}]")
+            svc = entry.get("service", manifest["services"][0])
+            if svc not in manifest["services"]:
+                raise WireViolation("MANIFEST_INVALID_SERVICES", f"undeclared service {svc!r} in service_items[{skind!r}]")
+
+    return manifest
+
+
+class WireSession:
+    """Stateful protocol-2 validator for raw byte streams and live/offline transcripts."""
+
+    def __init__(
+        self,
+        registry: dict[str, Any] | None = None,
+        *,
+        manifest: dict[str, Any] | None = None,
+        granted: list[str] | None = None,
+        leak_sentinels: dict[str, str] | None = None,
+    ) -> None:
+        self.registry = registry if registry is not None else load_registry()
+        self.transport = self.registry["transport"]
+        self.caps_by_name = {c["name"]: c for c in self.registry["capabilities"]}
+        self.methods_by_name = {m["name"]: m for m in self.registry["methods"]}
+        self.frames_by_name = {f["name"]: f for f in self.registry["frames"]}
+        self.errors_by_code = {e["code"]: e for e in self.registry["errors"]}
+        self.retired_v1_codes = {e["code"] for e in self.registry["retired_v1_errors"]}
+        self.error_groups = self.registry["error_groups"]
+
+        self.manifest = validate_manifest(manifest, self.registry) if manifest is not None else None
+        self.credentials_by_id: dict[str, dict[str, Any]] = {}
+        if self.manifest and "credentials" in self.manifest:
+            for cred in self.manifest["credentials"]:
+                self.credentials_by_id[cred["id"]] = cred
+
+        self.leak_sentinels: dict[str, str] = dict(leak_sentinels or {})
+        self.host_hello: dict[str, Any] | None = None
+        self.extension_hello: dict[str, Any] | None = None
+        self.granted: set[str] = set(granted or [])
+        self.offered_methods: dict[str, set[str]] = {"host_to_extension": set(), "extension_to_host": set()}
+        self.negotiated_methods: dict[str, set[str]] = {"host_to_extension": set(), "extension_to_host": set()}
+        self.offered_features: dict[str, int] = {}
+        self.negotiated_features: dict[str, int] = {}
+
+        self.directions: dict[str, DirectionState] = {
+            "host_to_extension": DirectionState(),
+            "extension_to_host": DirectionState(),
+        }
+        self.delivered_event_seqs: list[int] = []
+        self.acked_event_seq: int = 0
+        self.active_scope: tuple[str, int] | None = None
+        self.retired_scopes: set[tuple[str, int]] = set()
+
+    def build_host_hello(
+        self,
+        *,
+        granted: list[str],
+        host_version: str = "0.0.0-conformance",
+        features: dict[str, int] | None = None,
+        application_config: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Construct a canonical protocol-2 host hello envelope derived from registry.json."""
+        granted_set = set(granted)
+        h2e: list[str] = []
+        e2h: list[str] = []
+        for method in self.registry["methods"]:
+            if method["capability"] in granted_set:
+                if method["direction"] == "host_to_extension":
+                    h2e.append(method["name"])
+                else:
+                    e2h.append(method["name"])
+        feat_map = (
+            dict(features)
+            if features is not None
+            else {"presentation": self.registry["features"]["presentation"]["current_version"]}
+        )
+        msg: dict[str, Any] = {
+            "v": self.transport["protocol_version"],
+            "type": "hello",
+            "protocol_versions": [self.transport["protocol_version"]],
+            "host": {"name": "muzaiten", "version": host_version},
+            "granted": list(granted),
+            "features": feat_map,
+            "methods": {
+                "host_to_extension": sorted(h2e),
+                "extension_to_host": sorted(e2h),
+            },
+        }
+        if application_config:
+            msg["application_config"] = dict(application_config)
+        elif self.manifest and self.manifest.get("application_config"):
+            msg["application_config"] = dict(self.manifest["application_config"])
+        return msg
+
+    def scan_sentinels(self, surface: str, value: Any) -> None:
+        """Scan untrusted surfaces for synthetic leak sentinels; report only tag names."""
+        if not self.leak_sentinels:
+            return
+        if isinstance(value, bytes):
+            for tag, secret in self.leak_sentinels.items():
+                if secret and secret.encode("utf-8") in value:
+                    raise WireViolation("WIRE_SECRET_LEAK", f"sentinel {tag!r} leaked via {surface}")
+            return
+        if isinstance(value, str):
+            for tag, secret in self.leak_sentinels.items():
+                if secret and secret in value:
+                    raise WireViolation("WIRE_SECRET_LEAK", f"sentinel {tag!r} leaked via {surface}")
+            return
+        if isinstance(value, dict):
+            for k, v in value.items():
+                self.scan_sentinels(surface, k)
+                self.scan_sentinels(surface, v)
+        elif isinstance(value, list):
+            for item in value:
+                self.scan_sentinels(surface, item)
+
+    def _allowed_errors_for(self, method_name: str, scoped: bool) -> set[str]:
+        m = self.methods_by_name[method_name]
+        allowed = {c for g in m["error_groups"] for c in self.error_groups[g]}
+        allowed.update(m["extra_errors"])
+        if scoped:
+            allowed.update(c for g in m["scoped_error_groups"] for c in self.error_groups[g])
+        return allowed
+
+    def _remember_tombstone(self, state: DirectionState, wire_id: int, reason: str) -> None:
+        max_entries = self.transport["tombstone_max_entries"]
+        while len(state.tombstones) >= max_entries:
+            state.tombstones.popitem(last=False)
+        state.tombstones[wire_id] = reason
+
+    def feed_raw_line(self, direction: str, raw: bytes) -> dict[str, Any]:
+        """Validate strict UTF-8, LF framing, byte limits, and protocol semantics on one raw JSONL frame."""
+        raw_len = len(raw)
+        if raw_len > self.transport["bulk_line_bytes"]:
+            raise WireViolation("WIRE_OVERSIZED_BULK_LINE", f"line length {raw_len} exceeds bulk limit")
+        if not raw.endswith(b"\n") or b"\n" in raw[:-1]:
+            raise WireViolation("WIRE_MISSING_LF", "frame must be terminated by exactly one trailing LF")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise WireViolation("WIRE_INVALID_UTF8", f"frame is not valid UTF-8: {exc}") from exc
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise WireViolation("WIRE_INVALID_JSON", f"frame is not valid JSON: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise WireViolation("WIRE_INVALID_JSON", "frame must be a JSON object")
+        return self.feed_frame(direction, obj, raw_len=raw_len)
+
+    def feed_frame(self, direction: str, msg: dict[str, Any], *, raw_len: int | None = None) -> dict[str, Any]:
+        """Validate a parsed protocol-2 JSON frame in the given direction."""
+        if direction not in ("host_to_extension", "extension_to_host"):
+            raise WireViolation("WIRE_WRONG_DIRECTION", f"invalid direction {direction!r}")
+        if not isinstance(msg, dict):
+            raise WireViolation("WIRE_INVALID_JSON", "frame must be a JSON object")
+
+        if raw_len is None:
+            raw_len = len(json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
+
+        _check_json_depth(msg, self.transport["max_json_depth"])
+
+        if msg.get("v") != self.transport["protocol_version"]:
+            raise WireViolation("WIRE_BAD_PROTOCOL_VERSION", f"expected v={self.transport['protocol_version']}, got {msg.get('v')!r}")
+
+        ftype = msg.get("type")
+        if ftype not in ("hello", "request", "reply", "cancel", "notify", "event", "ack", "log"):
+            raise WireViolation("WIRE_UNKNOWN_FRAME_TYPE", f"unknown frame type {ftype!r}")
+
+        if ftype != "reply" and raw_len > self.transport["default_line_bytes"]:
+            raise WireViolation("WIRE_OVERSIZED_DEFAULT_LINE",
+                                f"non-reply frame size {raw_len} exceeds default limit")
+
+        if ftype == "hello":
+            self._handle_hello(direction, msg)
+            return msg
+
+        if self.host_hello is None or self.extension_hello is None:
+            raise WireViolation("WIRE_HELLO_REQUIRED", f"frame {ftype!r} received before hello completed")
+
+        if ftype == "request":
+            self._handle_request(direction, msg)
+        elif ftype == "reply":
+            self._handle_reply(direction, msg, raw_len=raw_len)
+        elif ftype == "cancel":
+            self._handle_cancel(direction, msg)
+        elif ftype == "notify":
+            self._handle_notify(direction, msg)
+        elif ftype == "event":
+            self._handle_event(direction, msg)
+        elif ftype == "ack":
+            self._handle_ack(direction, msg)
+        elif ftype == "log":
+            self._handle_log(direction, msg)
+        return msg
+
+    def _handle_hello(self, direction: str, msg: dict[str, Any]) -> None:
+        pv = self.transport["protocol_version"]
+        if direction == "host_to_extension":
+            if self.host_hello is not None:
+                raise WireViolation("WIRE_HELLO_DUPLICATE", "duplicate host hello")
+            pvs = msg.get("protocol_versions")
+            if not isinstance(pvs, list) or pv not in pvs:
+                raise WireViolation("WIRE_BAD_PROTOCOL_VERSION", "host hello must offer protocol version 2")
+            granted = msg.get("granted")
+            if not isinstance(granted, list) or any(not isinstance(c, str) for c in granted):
+                raise WireViolation("WIRE_HELLO_MISMATCH", "host hello granted must be a string list")
+            self.granted = set(granted)
+            methods_obj = msg.get("methods")
+            if not isinstance(methods_obj, dict):
+                raise WireViolation("WIRE_HELLO_MISMATCH", "host hello must include methods offer")
+            for dkey in ("host_to_extension", "extension_to_host"):
+                mlist = methods_obj.get(dkey, [])
+                if not isinstance(mlist, list) or any(not isinstance(m, str) for m in mlist):
+                    raise WireViolation("WIRE_HELLO_MISMATCH", f"host hello methods.{dkey} must be string list")
+                self.offered_methods[dkey] = set(mlist)
+            feats = msg.get("features", {})
+            if not isinstance(feats, dict) or any(not isinstance(k, str) or not _is_int(v) for k, v in feats.items()):
+                raise WireViolation("WIRE_HELLO_MISMATCH", "host hello features must map strings to integers")
+            self.offered_features = dict(feats)
+            self.host_hello = msg
+            return
+
+        # extension_to_host hello
+        if self.host_hello is None:
+            raise WireViolation("WIRE_HELLO_REQUIRED", "extension hello sent before host hello")
+        if self.extension_hello is not None:
+            raise WireViolation("WIRE_HELLO_DUPLICATE", "duplicate extension hello")
+        if msg.get("protocol_version") != pv:
+            raise WireViolation("WIRE_BAD_PROTOCOL_VERSION",
+                                f"extension selected incompatible protocol_version {msg.get('protocol_version')!r}")
+        ext = msg.get("extension")
+        if not isinstance(ext, dict) or not isinstance(ext.get("id"), str) or not isinstance(ext.get("version"), str):
+            raise WireViolation("WIRE_HELLO_MISMATCH", "extension hello must carry extension.{id,version}")
+        if self.manifest is not None:
+            if ext["id"] != self.manifest["id"] or ext["version"] != self.manifest["version"]:
+                raise WireViolation("WIRE_HELLO_MISMATCH", "extension hello identity does not match manifest")
+        caps = msg.get("capabilities")
+        if not isinstance(caps, list) or len(set(caps)) != len(caps) or set(caps) != self.granted:
+            raise WireViolation("WIRE_HELLO_MISMATCH", "extension hello capabilities must equal host granted set")
+
+        # Features subset check
+        feats = msg.get("features", {})
+        if not isinstance(feats, dict):
+            raise WireViolation("WIRE_HELLO_MISMATCH", "extension hello features must be an object")
+        for fk, fv in feats.items():
+            if fk not in self.offered_features or not _is_int(fv) or fv != self.offered_features[fk]:
+                raise WireViolation("WIRE_HELLO_MISMATCH", f"extension selected unoffered feature {fk!r}={fv!r}")
+        self.negotiated_features = dict(feats)
+
+        # Methods subset + mandatory check
+        methods_obj = msg.get("methods")
+        if not isinstance(methods_obj, dict):
+            raise WireViolation("WIRE_HELLO_MISMATCH", "extension hello must negotiate methods")
+        for dkey in ("host_to_extension", "extension_to_host"):
+            selected = methods_obj.get(dkey)
+            if not isinstance(selected, list) or len(set(selected)) != len(selected):
+                raise WireViolation("WIRE_HELLO_MISMATCH", f"invalid methods.{dkey} selection")
+            sel_set = set(selected)
+            unoffered = sel_set - self.offered_methods[dkey]
+            if unoffered:
+                raise WireViolation("WIRE_HELLO_MISMATCH", f"extension selected unoffered methods: {sorted(unoffered)}")
+            self.negotiated_methods[dkey] = sel_set
+
+        for cname in sorted(self.granted):
+            cap = self.caps_by_name.get(cname)
+            if cap is None:
+                continue
+            for mname in cap["mandatory_methods"]:
+                mdir = self.methods_by_name[mname]["direction"]
+                if mname not in self.negotiated_methods[mdir]:
+                    raise WireViolation("WIRE_HELLO_MISMATCH",
+                                        f"granted capability {cname!r} missing mandatory method {mname!r}")
+
+        self.extension_hello = msg
+
+    def _validate_wire_id(self, value: Any) -> int:
+        if not _is_int(value) or not (1 <= value <= self.transport["max_safe_id"]):
+            raise WireViolation("WIRE_INVALID_ID", f"id {value!r} outside 1..{self.transport['max_safe_id']}")
+        return value
+
+    def _handle_request(self, direction: str, msg: dict[str, Any]) -> None:
+        wire_id = self._validate_wire_id(msg.get("id"))
+        state = self.directions[direction]
+        if wire_id <= state.last_id:
+            raise WireViolation("WIRE_ID_NOT_INCREASING",
+                                f"request id {wire_id} is not strictly greater than {state.last_id}")
+        if state.active_slots() >= self.transport["max_inflight_per_direction"]:
+            raise WireViolation("WIRE_INFLIGHT_LIMIT",
+                                f"in-flight limit {self.transport['max_inflight_per_direction']} exceeded")
+
+        method_name = msg.get("method")
+        if not isinstance(method_name, str) or method_name not in self.methods_by_name:
+            raise WireViolation("WIRE_UNKNOWN_METHOD", f"unknown RPC method {method_name!r}")
+        method = self.methods_by_name[method_name]
+        if method["direction"] != direction:
+            raise WireViolation("WIRE_WRONG_DIRECTION",
+                                f"method {method_name!r} requires direction {method['direction']!r}",
+                                method=method_name)
+        if method["capability"] not in self.granted or method_name not in self.negotiated_methods[direction]:
+            raise WireViolation("WIRE_METHOD_NOT_NEGOTIATED",
+                                f"method {method_name!r} is not negotiated in hello",
+                                method=method_name)
+
+        deadline_ms = msg.get("deadline_ms")
+        if not _is_int(deadline_ms) or deadline_ms <= 0:
+            raise WireViolation("WIRE_INVALID_DEADLINE", f"invalid deadline_ms {deadline_ms!r}", method=method_name)
+        if direction == "extension_to_host" and deadline_ms > self.transport["reverse_rpc_max_deadline_ms"]:
+            raise WireViolation("WIRE_INVALID_DEADLINE",
+                                f"reverse RPC deadline_ms {deadline_ms} exceeds {self.transport['reverse_rpc_max_deadline_ms']}",
+                                method=method_name)
+
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "request params must be an object", method=method_name)
+
+        scope = _extract_scope(params)
+        cred_id: str | None = None
+        cred_scope: str | None = None
+
+        # Strict unknown-param enforcement where unknown_param_policy == "reject" (secrets.*)
+        if method["unknown_param_policy"] == "reject":
+            allowed_keys = {"credential", "connection", "generation"}
+            if method_name == "secrets.put":
+                allowed_keys.add("value")
+            extra_keys = set(params.keys()) - allowed_keys
+            if extra_keys:
+                raise WireViolation("WIRE_UNKNOWN_PARAM_REJECTED",
+                                    f"unexpected parameter(s) on {method_name}: {sorted(extra_keys)}",
+                                    method=method_name)
+            cid = params.get("credential")
+            if isinstance(cid, str):
+                cred_id = cid
+                decl = self.credentials_by_id.get(cid)
+                if decl is not None:
+                    cred_scope = decl["scope"]
+                    if cred_scope in ("application", "service") and scope is not None and method_name == "secrets.get":
+                        raise WireViolation("WIRE_UNKNOWN_PARAM_REJECTED",
+                                            f"non-account credential {cid!r} must not pass connection/generation",
+                                            method=method_name)
+
+        if method_name == "library.command" and "args" in params:
+            max_args_depth = method["limits"].get("max_args_depth", 8)
+            _check_json_depth(params["args"], max_args_depth)
+
+        cursor = params.get("cursor")
+        if cursor is not None:
+            if not isinstance(cursor, str) or len(cursor.encode("utf-8")) > self.transport["cursor_max_bytes"]:
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE",
+                                    f"cursor exceeds {self.transport['cursor_max_bytes']} UTF-8 bytes",
+                                    method=method_name)
+
+        scoped = scope is not None or method["scope_policy"] in ("required", "account_only")
+        if method["scope_policy"] == "required" and scope is None:
+            raise WireViolation("WIRE_BAD_SCOPE_ECHO", f"method {method_name!r} requires connection and generation",
+                                method=method_name)
+
+        state.last_id = wire_id
+        state.pending[wire_id] = PendingCall(
+            wire_id=wire_id,
+            method=method_name,
+            direction=direction,
+            scoped=scoped,
+            scope=scope,
+            is_bulk=(method["reply_line_limit"] == "bulk"),
+            credential_id=cred_id,
+            credential_scope=cred_scope,
+            params=params,
+        )
+
+    def _handle_cancel(self, direction: str, msg: dict[str, Any]) -> None:
+        wire_id = self._validate_wire_id(msg.get("id"))
+        state = self.directions[direction]
+        call = state.pending.pop(wire_id, None)
+        if call is None:
+            if wire_id in state.cancel_pending or wire_id in state.tombstones:
+                return
+            raise WireViolation("WIRE_BAD_CANCEL", f"cancel for unknown request id {wire_id}")
+        call.canceled = True
+        state.cancel_pending[wire_id] = call
+
+    def _handle_reply(self, direction: str, msg: dict[str, Any], *, raw_len: int) -> None:
+        wire_id = self._validate_wire_id(msg.get("id"))
+        req_dir = "extension_to_host" if direction == "host_to_extension" else "host_to_extension"
+        state = self.directions[req_dir]
+
+        call = state.pending.pop(wire_id, None)
+        from_cancel = False
+        if call is None:
+            call = state.cancel_pending.pop(wire_id, None)
+            from_cancel = call is not None
+        if call is None:
+            if wire_id in state.tombstones:
+                raise WireViolation("WIRE_DUPLICATE_REPLY", f"duplicate reply for retired id {wire_id}")
+            raise WireViolation("WIRE_UNSOLICITED_REPLY", f"unsolicited reply for unknown id {wire_id}")
+
+        has_result = "result" in msg
+        has_error = "error" in msg
+        if has_result == has_error:
+            raise WireViolation("WIRE_REPLY_RESULT_ERROR_XOR",
+                                "reply must contain strictly one of 'result' or 'error'",
+                                method=call.method)
+
+        if has_result:
+            result = msg["result"]
+            if not isinstance(result, dict):
+                raise WireViolation("WIRE_REPLY_RESULT_ERROR_XOR", "reply result must be an object", method=call.method)
+            max_line = self.transport["bulk_line_bytes"] if call.is_bulk else self.transport["default_line_bytes"]
+            if raw_len > max_line:
+                code = "WIRE_OVERSIZED_BULK_LINE" if call.is_bulk else "WIRE_OVERSIZED_DEFAULT_LINE"
+                raise WireViolation(code, f"reply length {raw_len} exceeds limit {max_line}", method=call.method)
+            self._validate_success_reply(call, result)
+        else:
+            if raw_len > self.transport["default_line_bytes"]:
+                raise WireViolation("WIRE_OVERSIZED_DEFAULT_LINE",
+                                    f"error reply length {raw_len} exceeds default limit",
+                                    method=call.method)
+            error = msg["error"]
+            if not isinstance(error, dict):
+                raise WireViolation("WIRE_REPLY_RESULT_ERROR_XOR", "reply error must be an object", method=call.method)
+            self._validate_error_reply(call, error)
+
+        self._remember_tombstone(state, wire_id, "canceled" if from_cancel else "replied")
+
+    def _validate_success_reply(self, call: PendingCall, result: dict[str, Any]) -> None:
+        method = self.methods_by_name[call.method]
+        reply_scope = _extract_scope(result)
+
+        # Scope echo rules on successful replies
+        if call.method == "connections.open":
+            if reply_scope is None:
+                raise WireViolation("WIRE_BAD_SCOPE_ECHO", "connections.open result must carry connection and generation",
+                                    method=call.method)
+            if self.active_scope is not None and self.active_scope != reply_scope:
+                self.retired_scopes.add(self.active_scope)
+            self.active_scope = reply_scope
+        elif call.method == "secrets.get":
+            if call.credential_scope in ("application", "service"):
+                if reply_scope is not None:
+                    raise WireViolation("WIRE_BAD_SCOPE_ECHO",
+                                        "application/service secrets.get reply must omit connection/generation",
+                                        method=call.method)
+            elif call.scope is not None:
+                if reply_scope != call.scope:
+                    raise WireViolation("WIRE_BAD_SCOPE_ECHO", "account secrets.get reply must echo exact scope",
+                                        method=call.method)
+            if not isinstance(result.get("value"), str) or not isinstance(result.get("revision"), str) or not result["revision"]:
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "secrets.get reply requires value and non-empty revision",
+                                    method=call.method)
+        elif call.scope is not None:
+            if reply_scope != call.scope:
+                raise WireViolation("WIRE_BAD_SCOPE_ECHO",
+                                    f"{call.method} reply scope {reply_scope!r} != request scope {call.scope!r}",
+                                    method=call.method)
+        elif reply_scope is not None:
+            raise WireViolation("WIRE_BAD_SCOPE_ECHO",
+                                f"unscoped {call.method} reply must not echo connection/generation",
+                                method=call.method)
+
+        # Cursor length check
+        next_field = method["paging"].get("next_field")
+        if next_field and result.get(next_field) is not None:
+            nxt = result[next_field]
+            if not isinstance(nxt, str) or len(nxt.encode("utf-8")) > self.transport["cursor_max_bytes"]:
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE",
+                                    f"{call.method} {next_field!r} exceeds cursor_max_bytes",
+                                    method=call.method)
+
+        # Domain-specific v2 canonical shape checks
+        if call.method == "media.resolve":
+            self._validate_media_resolve_result(result)
+        elif call.method == "catalogue.hydrate":
+            self._validate_catalogue_hydrate_result(call, result)
+        elif call.method in ("catalogue.page", "catalogue.search", "catalogue.detail"):
+            self._validate_catalogue_result(call.method, result)
+
+    def _validate_media_resolve_result(self, result: dict[str, Any]) -> None:
+        if "delivery" in result:
+            raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE",
+                                "protocol 2 uses canonical 'handle', not v1 alias 'delivery'",
+                                method="media.resolve")
+        handle = result.get("handle")
+        if not isinstance(handle, dict):
+            raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "media.resolve requires handle object", method="media.resolve")
+        if "lease" in result and not isinstance(result["lease"], str):
+            raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "protocol 2 requires string lease token", method="media.resolve")
+        lease_tok = result.get("lease")
+        report_ctx = handle.get("report_context")
+        if report_ctx is not None:
+            if not isinstance(report_ctx, dict):
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "handle.report_context must be an object",
+                                    method="media.resolve")
+            if len(json.dumps(report_ctx, separators=(",", ":")).encode("utf-8")) > 4096:
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "handle.report_context exceeds 4096 bytes",
+                                    method="media.resolve")
+            self._check_report_context(report_ctx, lease_tok)
+            self.scan_sentinels("media.resolve.report_context", report_ctx)
+
+        artwork = result.get("artwork")
+        if artwork is not None:
+            if not isinstance(artwork, dict) or "width" in artwork or "height" in artwork:
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE",
+                                    "protocol 2 top-level artwork uses canonical w/h, not width/height",
+                                    method="media.resolve")
+        meta = result.get("metadata")
+        if isinstance(meta, dict):
+            if "released" in meta:
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE",
+                                    "protocol 2 media.resolve metadata uses canonical 'date', not 'released'",
+                                    method="media.resolve")
+            if "url" in meta and not _valid_https_url(meta["url"], self.registry["manifest"]["item_url"]["max_bytes"]):
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "invalid item url in media.resolve metadata",
+                                    method="media.resolve")
+
+    def _check_report_context(self, obj: Any, lease_tok: str | None) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if not isinstance(k, str) or k.lower() in SECRET_KEY_NAMES:
+                    raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE",
+                                        f"disallowed secret key {k!r} in report_context",
+                                        method="media.resolve")
+                if lease_tok and lease_tok in k:
+                    raise WireViolation("WIRE_SECRET_LEAK", "lease token leaked in report_context key",
+                                        method="media.resolve")
+                self._check_report_context(v, lease_tok)
+        elif isinstance(obj, list):
+            for item in obj:
+                self._check_report_context(item, lease_tok)
+        elif isinstance(obj, str):
+            if "://" in obj:
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "URL forbidden in report_context", method="media.resolve")
+            if lease_tok and lease_tok in obj:
+                raise WireViolation("WIRE_SECRET_LEAK", "lease token leaked in report_context value",
+                                    method="media.resolve")
+
+    def _validate_catalogue_item(self, item: Any, method_name: str) -> None:
+        if not isinstance(item, dict):
+            raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "catalogue item must be an object", method=method_name)
+        ref = item.get("ref")
+        if not isinstance(ref, dict) or not all(isinstance(ref.get(k), str) and ref[k] for k in ("service", "item", "key")):
+            raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "catalogue item requires ref.{service,item,key}",
+                                method=method_name)
+        if item.get("subject_kind") not in CATALOGUE_SUBJECT_KINDS:
+            raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", f"invalid subject_kind {item.get('subject_kind')!r}",
+                                method=method_name)
+        if not isinstance(item.get("fields"), dict):
+            raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "catalogue item requires fields object", method=method_name)
+        if "url" in item and item["url"] is not None:
+            if not _valid_https_url(item["url"], self.registry["manifest"]["item_url"]["max_bytes"]):
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "invalid item url", method=method_name)
+        if "artwork" in item and item["artwork"] is not None:
+            art = item["artwork"]
+            if not isinstance(art, dict) or "width" in art or "height" in art:
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "catalogue artwork uses w/h", method=method_name)
+        if "work" in item and item["work"] is not None:
+            w = item["work"]
+            if not isinstance(w, dict) or not all(isinstance(w.get(k), str) and w[k] for k in ("service", "item", "key")):
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "item.work must be {service,item,key}", method=method_name)
+        if "listing" in item and item["listing"] is not None:
+            lst = item["listing"]
+            if not isinstance(lst, dict) or not all(isinstance(lst.get(k), str) and lst[k] for k in ("service", "item", "key")):
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "item.listing must carry {service,item,key}",
+                                    method=method_name)
+
+    def _validate_catalogue_result(self, method_name: str, result: dict[str, Any]) -> None:
+        if method_name == "catalogue.detail":
+            self._validate_catalogue_item(result.get("item"), method_name)
+            for child in result.get("items", []):
+                self._validate_catalogue_item(child, method_name)
+        else:
+            items = result.get("items")
+            if not isinstance(items, list):
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", f"{method_name} requires items list", method=method_name)
+            for item in items:
+                self._validate_catalogue_item(item, method_name)
+
+    def _validate_catalogue_hydrate_result(self, call: PendingCall, result: dict[str, Any]) -> None:
+        entries = result.get("entries")
+        req_refs = call.params.get("refs")
+        if not isinstance(entries, list):
+            raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "catalogue.hydrate requires entries list", method=call.method)
+        if isinstance(req_refs, list) and len(entries) != len(req_refs):
+            raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE",
+                                f"catalogue.hydrate returned {len(entries)} entries for {len(req_refs)} refs",
+                                method=call.method)
+        allowed_per_ref = set(self.methods_by_name["catalogue.hydrate"]["per_ref_errors"])
+        for idx, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "hydrate entry must be object", method=call.method)
+            if isinstance(req_refs, list) and entry.get("ref") != req_refs[idx]:
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "hydrate entry ref/order mismatch", method=call.method)
+            has_item = "item" in entry
+            has_err = "error" in entry
+            if has_item == has_err:
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "hydrate entry must have item xor error",
+                                    method=call.method)
+            if has_item:
+                self._validate_catalogue_item(entry["item"], call.method)
+            else:
+                err = entry["error"]
+                if not isinstance(err, dict):
+                    raise WireViolation("WIRE_INVALID_PER_REF_ERROR", "per-ref error must be object",
+                                        method=call.method)
+                code = err.get("code")
+                if code in self.retired_v1_codes:
+                    raise WireViolation("WIRE_RETIRED_V1_ERROR", f"retired v1 error {code!r} in per-ref error",
+                                        method=call.method)
+                if code not in allowed_per_ref:
+                    raise WireViolation("WIRE_INVALID_PER_REF_ERROR",
+                                        f"disallowed per-ref error code {code!r}",
+                                        method=call.method)
+                self._validate_error_detail(code, err, call.method)
+
+    def _validate_error_reply(self, call: PendingCall, error: dict[str, Any]) -> None:
+        self.scan_sentinels(f"{call.method}.error", error)
+        reply_scope = _extract_scope(error)
+        if reply_scope is not None:
+            if call.scope is None or reply_scope != call.scope:
+                raise WireViolation("WIRE_BAD_SCOPE_ECHO",
+                                    f"error reply echoed foreign scope {reply_scope!r}",
+                                    method=call.method)
+
+        code = error.get("code")
+        if not isinstance(code, str) or not code:
+            raise WireViolation("WIRE_UNKNOWN_ERROR_CODE", "error reply missing string code", method=call.method)
+        if code in self.retired_v1_codes:
+            raise WireViolation("WIRE_RETIRED_V1_ERROR",
+                                f"retired v1 error code {code!r} is forbidden on protocol 2",
+                                method=call.method)
+        if code not in self.errors_by_code:
+            raise WireViolation("WIRE_UNKNOWN_ERROR_CODE", f"unknown error code {code!r}", method=call.method)
+
+        allowed = self._allowed_errors_for(call.method, call.scoped)
+        if code not in allowed:
+            raise WireViolation("WIRE_DISALLOWED_METHOD_ERROR",
+                                f"error code {code!r} is not allowed for {call.method} (scoped={call.scoped})",
+                                method=call.method)
+        self._validate_error_detail(code, error, call.method)
+
+    def _validate_error_detail(self, code: str, error: dict[str, Any], method_name: str) -> None:
+        err_spec = self.errors_by_code[code]
+        schema = err_spec["detail_schema"]
+        if schema is None:
+            return
+        fields = schema.get("fields", {})
+        if code == "rate_limited" and "retry_after_ms" in error:
+            val = error["retry_after_ms"]
+            fspec = fields["retry_after_ms"]
+            if not _is_int(val) or not (fspec["min"] <= val <= fspec["max"]):
+                raise WireViolation("WIRE_INVALID_ERROR_DETAIL",
+                                    f"rate_limited.retry_after_ms={val!r} outside {fspec['min']}..{fspec['max']}",
+                                    method=method_name)
+        if code in ("credential_invalid", "credential_expired"):
+            # On secrets.get, credential_expired may carry {credential, revision} (optional if missing revision)
+            require_detail = not (code == "credential_expired" and method_name == "secrets.get")
+            has_cred = "credential" in error
+            has_rev = "revision" in error
+            if require_detail or has_cred or has_rev:
+                if not isinstance(error.get("credential"), str) or not error["credential"]:
+                    raise WireViolation("WIRE_INVALID_ERROR_DETAIL",
+                                        f"{code} requires non-empty string 'credential'",
+                                        method=method_name)
+                if not isinstance(error.get("revision"), str) or not error["revision"]:
+                    raise WireViolation("WIRE_INVALID_ERROR_DETAIL",
+                                        f"{code} requires non-empty string 'revision'",
+                                        method=method_name)
+
+    def _handle_notify(self, direction: str, msg: dict[str, Any]) -> None:
+        name = msg.get("name")
+        data = msg.get("data")
+        if not isinstance(name, str) or not isinstance(data, dict):
+            raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "notify requires string name and object data")
+        frame_key = f"notify:{name}"
+        frame = self.frames_by_name.get(frame_key)
+        if frame is None:
+            raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", f"unknown notification {name!r}")
+        if frame["direction"] != direction:
+            raise WireViolation("WIRE_WRONG_DIRECTION", f"notify {name!r} sent in wrong direction")
+        if frame["capability"] != "core" and frame["capability"] not in self.granted:
+            raise WireViolation("WIRE_METHOD_NOT_NEGOTIATED", f"notify {name!r} requires grant {frame['capability']!r}")
+
+        scope = _extract_scope(data)
+        self.scan_sentinels(f"notify:{name}", data)
+
+        if name == "status":
+            schema = frame["payload_schema"]
+            state = data.get("state")
+            if "capability" in data:
+                cap = data["capability"]
+                if not isinstance(cap, str) or cap not in self.granted:
+                    raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", f"status capability {cap!r} is not granted")
+                if state not in schema["capability_states"]:
+                    raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", f"invalid capability status state {state!r}")
+                if state == "needs-credential" and "credential" in data:
+                    if not isinstance(data["credential"], str) or not data["credential"]:
+                        raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "needs-credential requires non-empty credential id")
+            else:
+                if state not in schema["root_states"]:
+                    raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", f"invalid root status state {state!r}")
+        elif name == "credential.changed":
+            schema = frame["payload_schema"]
+            cid = data.get("credential")
+            change = data.get("change")
+            if not isinstance(cid, str) or not cid or change not in schema["changes"]:
+                raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "credential.changed requires credential and valid change")
+            if change in schema["revision_on_changes"]:
+                if not isinstance(data.get("revision"), str) or not data["revision"]:
+                    raise WireViolation("WIRE_BAD_NOTIFY_SHAPE",
+                                        f"credential.changed change={change!r} requires non-empty revision")
+            decl = self.credentials_by_id.get(cid)
+            if decl is not None:
+                if decl["scope"] == "account" and scope is None:
+                    raise WireViolation("WIRE_BAD_SCOPE_ECHO",
+                                        "account credential.changed requires connection and generation")
+                if decl["scope"] != "account" and scope is not None:
+                    raise WireViolation("WIRE_BAD_SCOPE_ECHO",
+                                        "non-account credential.changed must omit connection and generation")
+        elif name == "work.status":
+            if scope is None:
+                raise WireViolation("WIRE_BAD_SCOPE_ECHO", "work.status requires connection and generation")
+            active = data.get("active")
+            pending = data.get("pending")
+            unknown = data.get("unknown")
+            if not _is_int(active) or active < 0 or not _is_int(pending) or pending < 0:
+                raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "work.status active/pending must be non-negative ints")
+            if unknown is not None:
+                if not _is_int(unknown) or unknown < 0 or unknown > pending:
+                    raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "work.status unknown must satisfy 0 <= unknown <= pending")
+        elif name == "connection.retired":
+            if scope is None:
+                raise WireViolation("WIRE_BAD_SCOPE_ECHO", "connection.retired requires connection and generation")
+            self.retired_scopes.add(scope)
+
+    def _handle_event(self, direction: str, msg: dict[str, Any]) -> None:
+        if direction != "host_to_extension":
+            raise WireViolation("WIRE_WRONG_DIRECTION", "event frames are host_to_extension only")
+        name = msg.get("name")
+        frame = self.frames_by_name.get(f"event:{name}")
+        if frame is None:
+            raise WireViolation("WIRE_BAD_EVENT_OR_ACK", f"unknown event {name!r}")
+        if frame["capability"] not in self.granted:
+            raise WireViolation("WIRE_METHOD_NOT_NEGOTIATED", f"event {name!r} requires {frame['capability']!r}")
+        seq = self._validate_wire_id(msg.get("seq"))
+        if not isinstance(msg.get("data"), dict):
+            raise WireViolation("WIRE_BAD_EVENT_OR_ACK", "event data must be an object")
+        self.delivered_event_seqs.append(seq)
+
+    def _handle_ack(self, direction: str, msg: dict[str, Any]) -> None:
+        if direction != "extension_to_host":
+            raise WireViolation("WIRE_WRONG_DIRECTION", "ack frames are extension_to_host only")
+        if "playback.report" not in self.granted:
+            raise WireViolation("WIRE_METHOD_NOT_NEGOTIATED", "ack requires playback.report grant")
+        seq = self._validate_wire_id(msg.get("seq"))
+        if seq not in self.delivered_event_seqs:
+            raise WireViolation("WIRE_BAD_EVENT_OR_ACK", f"unsolicited ack seq {seq}")
+        if seq < self.acked_event_seq:
+            raise WireViolation("WIRE_BAD_EVENT_OR_ACK", f"ack seq {seq} regressed below {self.acked_event_seq}")
+        self.acked_event_seq = seq
+
+    def _handle_log(self, direction: str, msg: dict[str, Any]) -> None:
+        if direction != "extension_to_host":
+            raise WireViolation("WIRE_WRONG_DIRECTION", "log frames are extension_to_host only")
+        self.scan_sentinels("log", msg)
+
+
+def replay_transcript(registry: dict[str, Any], case: dict[str, Any]) -> None:
+    """Replay a declarative JSONL case (exemplar or negative) through WireSession."""
+    session = WireSession(
+        registry,
+        manifest=case.get("manifest"),
+        granted=case.get("granted"),
+        leak_sentinels=case.get("leak_sentinels"),
+    )
+    for step in case["steps"]:
+        direction = step["dir"]
+        if "raw_utf8_hex" in step:
+            session.feed_raw_line(direction, bytes.fromhex(step["raw_utf8_hex"]))
+        elif "raw_text" in step:
+            session.feed_raw_line(direction, step["raw_text"].encode("utf-8"))
+        elif "raw_oversize_bytes" in step:
+            base = dict(step["frame"])
+            pad_len = int(step["raw_oversize_bytes"])
+            base["pad"] = "x" * pad_len
+            raw = (json.dumps(base, separators=(",", ":")) + "\n").encode("utf-8")
+            session.feed_raw_line(direction, raw)
+        elif "stderr_text" in step:
+            session.scan_sentinels("stderr", step["stderr_text"])
+        else:
+            session.feed_frame(direction, step["frame"])
