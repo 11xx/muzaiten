@@ -15388,6 +15388,23 @@ for raw in sys.stdin:
                                     "scope": "public", "form": "audio-track"},
                         "fields": {"title": "Missing Q1 Listing Identifier"},
                     },
+                    # Owning-service spelling convergence items (youtube/video subject alongside youtube-music listing).
+                    {
+                        "ref": {"service": "youtube", "item": "video", "key": "ConvYtmOwn1"},
+                        "subject_kind": "recording", "scope": "public",
+                        "listing": {"service": "youtube-music", "item": "video", "key": "ConvYtmOwn1",
+                                    "scope": "public", "form": "audio-track",
+                                    "identifiers": ["youtube/video:ConvYtmOwn1"]},
+                        "fields": {"title": "YTM Owning Service Order A", "identifiers": ["isrc:GBARL9300135"]},
+                    },
+                    {
+                        "ref": {"service": "youtube", "item": "video", "key": "ConvYtmOwn2"},
+                        "subject_kind": "recording", "scope": "public",
+                        "listing": {"service": "youtube-music", "item": "video", "key": "ConvYtmOwn2",
+                                    "scope": "public", "form": "audio-track",
+                                    "identifiers": ["youtube/video:ConvYtmOwn2"]},
+                        "fields": {"title": "YTM Owning Service Order B", "identifiers": ["isrc:USRC17607839"]},
+                    },
                 ]
             else:
                 items = [
@@ -15520,6 +15537,64 @@ for raw in sys.stdin:
         const auto prepNoProof = host.prepareExtensionTrackObservation(*trNoProof);
         QVERIFY(prepNoProof.has_value());
         QCOMPARE(prepNoProof->selection()->effectiveScope(), ObservationScope::Account);
+
+        // Owning-service spelling (youtube/video) alongside youtube-music delivering listing converges in both orders.
+        // Order A: Catalogue first -> Playback carrying owning-service listing spelling ("youtube") second.
+        const auto catOwnA = admitCatalogueSync(client, ytmRoute.select(3));
+        QVERIFY(catOwnA && catOwnA->observation);
+        Track trOwnA;
+        trOwnA.path = MediaRef{ytmId, u"ConvYtmOwn1"_s}.toUri();
+        trOwnA.extensionListing = TrackListingIdentity{
+            .service = u"youtube"_s, .key = u"ConvYtmOwn1"_s,
+            .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
+        };
+        const auto prepOwnA = host.prepareExtensionTrackObservation(trOwnA);
+        QVERIFY(prepOwnA.has_value());
+        QCOMPARE(prepOwnA->selection()->effectiveScope(), ObservationScope::Public);
+        QCOMPARE(prepOwnA->selection()->subjectIdentity().ref, (Reference{u"youtube"_s, u"video"_s, u"ConvYtmOwn1"_s}));
+        QVERIFY(prepOwnA->selection()->listingIdentity().has_value());
+        QCOMPARE(prepOwnA->selection()->listingIdentity()->ref, (Reference{u"youtube-music"_s, u"video"_s, u"ConvYtmOwn1"_s}));
+        const auto playOwnA = admitTrackSync(trOwnA);
+        QVERIFY(playOwnA.has_value());
+        QCOMPARE(playOwnA->first, catOwnA->observation->subject);
+        QCOMPARE(playOwnA->second, catOwnA->observation->listing);
+
+        // Order B: Playback first carrying owning-service spelling ("youtube") with checked provenance -> Catalogue second.
+        Track trOwnB;
+        trOwnB.path = MediaRef{ytmId, u"ConvYtmOwn2"_s}.toUri();
+        trOwnB.extensionListing = TrackListingIdentity{
+            .service = u"youtube"_s, .key = u"ConvYtmOwn2"_s,
+            .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
+        };
+        const auto playOwnB = admitTrackSync(trOwnB);
+        QVERIFY(playOwnB.has_value());
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto lst = core->find(playOwnB->second);
+            QVERIFY(lst && *lst);
+            const auto lstBody = md::decodeRecord((*lst)->body);
+            QCOMPARE(md::textMember(lstBody, "service"), "youtube-music");
+            QCOMPARE(md::textMember(lstBody, "key"), "ConvYtmOwn2");
+            QCOMPARE(md::textMember(lstBody, "scope"), "public");
+            const auto idHead = core->linkHeads({playOwnB->second, "identified-by", domain::LiteralTarget{"youtube/video:ConvYtmOwn2"}});
+            QVERIFY(idHead && idHead->state == domain::LinkState::Candidate);
+        }
+        const auto catOwnB = admitCatalogueSync(client, ytmRoute.select(4));
+        QVERIFY(catOwnB && catOwnB->observation);
+        QCOMPARE(catOwnB->observation->subject, playOwnB->first);
+        QCOMPARE(catOwnB->observation->listing, playOwnB->second);
+
+        // Owning-service spelling without Q1 listing identifier proof must still stay account-scoped.
+        Track trOwnNoProof;
+        trOwnNoProof.path = MediaRef{ytmId, u"NoProofVid1"_s}.toUri();
+        trOwnNoProof.extensionListing = TrackListingIdentity{
+            .service = u"youtube"_s, .key = u"NoProofVid1"_s,
+            .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
+        };
+        const auto prepOwnNoProof = host.prepareExtensionTrackObservation(trOwnNoProof);
+        QVERIFY(prepOwnNoProof.has_value());
+        QCOMPARE(prepOwnNoProof->selection()->effectiveScope(), ObservationScope::Account);
 
         // --- Qobuz both orders (directly registered tuple, Ruling 5) ---
         // Order B first (BEFORE any Qobuz catalogue browse!): Playback with explicit qobuz/track tuple -> Catalogue second.
