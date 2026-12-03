@@ -1043,12 +1043,12 @@ int readBindingMigration(char **argv)
     return 0;
 }
 
-QString media(const QDir &dir, const QString &name)
+QString media(const QDir &dir, const QString &name, int frequency = 440)
 {
     const auto path = dir.filePath(name);
     QProcess ffmpeg;
     ffmpeg.start(u"ffmpeg"_s, {u"-v"_s, u"error"_s, u"-f"_s, u"lavfi"_s,
-        u"-i"_s, u"sine=frequency=440:sample_rate=48000"_s,
+        u"-i"_s, u"sine=frequency=%1:sample_rate=48000"_s.arg(frequency),
         u"-t"_s, u"0.15"_s, u"-threads"_s, u"1"_s, u"-c:a"_s, u"flac"_s, path});
     require(ffmpeg.waitForFinished(10000) && ffmpeg.exitCode() == 0, "Could not create private audio");
     return path;
@@ -2577,10 +2577,10 @@ int qualifyRatingIntents()
     const QDir root(scratch.filePath(u"media"_s));
     const auto stageRoot = scratch.filePath(u"stages"_s);
     require(chmod(QFile::encodeName(stageRoot).constData(), 0700) == 0, "Missing private rating stage root");
-    const auto first = media(root, u"first.flac"_s);
-    const auto second = media(root, u"second.flac"_s);
-    const auto third = media(root, u"edition.flac"_s);
-    const auto fourth = media(root, u"split-alias.flac"_s);
+    const auto first = media(root, u"first.flac"_s, 440);
+    const auto second = media(root, u"second.flac"_s, 480);
+    const auto third = media(root, u"edition.flac"_s, 520);
+    const auto fourth = media(root, u"split-alias.flac"_s, 560);
     retag(first, "Same Title", "1", {});
     retag(second, "Same Title", "2", {});
     retag(third, "Same Title", "1", afterCode);
