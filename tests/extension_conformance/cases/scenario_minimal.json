@@ -1,0 +1,351 @@
+{
+  "accounts": [
+    {
+      "active": true,
+      "handle": "@primary",
+      "id": "acct-a",
+      "label": "Primary Synthetic"
+    },
+    {
+      "active": false,
+      "handle": "@secondary",
+      "id": "acct-b",
+      "label": "Secondary Synthetic"
+    }
+  ],
+  "actions": {
+    "catalogue_action": "queue-collection",
+    "catalogue_input": {},
+    "menu_action": "menu-ping",
+    "menu_input": {}
+  },
+  "argv": [
+    "$PYTHON",
+    "-IB",
+    "../fake_helper.py"
+  ],
+  "artwork": {
+    "ref": "cover-1"
+  },
+  "auth": {
+    "forms": [
+      "text-input",
+      "loopback-wait"
+    ]
+  },
+  "cancel_barrier": {
+    "destination": "hold-for-cancel",
+    "signal_notify": "status",
+    "signal_reason": "barrier_ready"
+  },
+  "catalogue": {
+    "detail_ref": {
+      "item": "recording",
+      "key": "trk-1",
+      "service": "example"
+    },
+    "hydrate_refs": [
+      {
+        "item": "recording",
+        "key": "trk-1",
+        "service": "example"
+      },
+      {
+        "item": "recording",
+        "key": "missing-key",
+        "service": "example"
+      },
+      {
+        "item": "recording",
+        "key": "unsupported-key",
+        "service": "example"
+      }
+    ],
+    "missing_ref": {
+      "item": "recording",
+      "key": "absent-key",
+      "service": "example"
+    },
+    "search_query": "Café Synth"
+  },
+  "credentials": {
+    "app-api-key": {
+      "revision": "rev-1",
+      "value": "synthetic-app-key-value"
+    },
+    "expired-token": {
+      "expires_at_ms": 1000,
+      "revision": "rev-exp-1",
+      "value": "expired-synthetic-value"
+    },
+    "session-token": {
+      "account": "default",
+      "revision": "rev-1",
+      "value": "synthetic-session-value"
+    }
+  },
+  "feedback": {
+    "item": "trk-1"
+  },
+  "leak_sentinels": {
+    "synthetic_secret": "SYNTHETIC_SECRET_SENTINEL_9941"
+  },
+  "library": {
+    "personal": [
+      {
+        "preference": "like",
+        "rating": 90,
+        "subject": "recording_01example"
+      }
+    ],
+    "queue_occurrences": [
+      {
+        "item": "trk-1",
+        "occurrence": "occ-1"
+      }
+    ],
+    "revision": "lib-rev-1",
+    "sources": [
+      {
+        "listing": "listing_01a",
+        "locator": "/synthetic/path/a.flac",
+        "service": "example-music"
+      },
+      {
+        "listing": "listing_01b",
+        "locator": "/synthetic/path/b.flac",
+        "service": "example-music"
+      }
+    ]
+  },
+  "manifest": {
+    "actions": [
+      {
+        "id": "menu-ping",
+        "input": "none",
+        "label": "Menu ping",
+        "placement": "extensions-menu"
+      },
+      {
+        "catalogue": {
+          "outcome": "enqueue",
+          "role": "collection.enqueue"
+        },
+        "id": "queue-collection",
+        "input": "none",
+        "label": "Queue collection",
+        "placement": "catalogue"
+      },
+      {
+        "id": "run-reverse-suite",
+        "input": "none",
+        "label": "Exercise reverse RPCs",
+        "placement": "extensions-menu"
+      },
+      {
+        "id": "check-omit-library-files",
+        "input": "none",
+        "label": "Verify locator gating",
+        "placement": "extensions-menu"
+      }
+    ],
+    "application_config": {
+      "client_id": "synthetic-public-client-id"
+    },
+    "capabilities": [
+      "accounts",
+      "actions",
+      "auth.interaction",
+      "catalogue",
+      "catalogue.hydrate",
+      "connections",
+      "feedback",
+      "lease",
+      "library.command",
+      "library.read",
+      "media.resolve",
+      "playback.report",
+      "playlists.write",
+      "radio",
+      "resource.fetch",
+      "work.status"
+    ],
+    "credentials": [
+      {
+        "access": "disclose",
+        "id": "app-api-key",
+        "kind": "api-key",
+        "label": "Example API key",
+        "max_bytes": 256,
+        "provision": "user",
+        "purpose": "Authenticate synthetic catalogue requests",
+        "required_for": [
+          "catalogue"
+        ],
+        "scope": "application",
+        "service": "example-music"
+      },
+      {
+        "access": "disclose",
+        "id": "expired-token",
+        "kind": "token",
+        "label": "Expired synthetic token",
+        "max_bytes": 256,
+        "provision": "user",
+        "purpose": "Exercise expiry enforcement",
+        "required_for": [],
+        "scope": "service",
+        "service": "example-meta"
+      },
+      {
+        "access": "disclose",
+        "id": "session-token",
+        "kind": "token",
+        "label": "Account session token",
+        "max_bytes": 4096,
+        "provision": "flow",
+        "purpose": "Store account session token from sign-in flow",
+        "required_for": [
+          "accounts"
+        ],
+        "scope": "account",
+        "service": "example-music"
+      }
+    ],
+    "destinations": [
+      {
+        "id": "discover",
+        "label": "Discover",
+        "pagination": "page",
+        "roles": [
+          "initial"
+        ]
+      },
+      {
+        "id": "favorites",
+        "label": "Favorites",
+        "pagination": "append",
+        "roles": [
+          "liked-items"
+        ]
+      }
+    ],
+    "executable": "../fake_helper.py",
+    "feedback": {
+      "values": [
+        "clear",
+        "like"
+      ]
+    },
+    "id": "example.conformance.stub",
+    "limits": {
+      "catalogue.detail": {
+        "max_items": 50
+      },
+      "catalogue.hydrate": {
+        "max_refs": 40,
+        "max_refs_bytes": 16384
+      },
+      "catalogue.page": {
+        "max_items": 100
+      },
+      "catalogue.search": {
+        "max_items": 80
+      }
+    },
+    "manifest_version": 1,
+    "name": "Example Conformance Stub",
+    "optional_capabilities": [
+      "library.files",
+      "secrets"
+    ],
+    "protocol_versions": [
+      2
+    ],
+    "publisher": "Synthetic Test Publisher",
+    "service_items": {
+      "artist": {
+        "item": "artist",
+        "service": "example"
+      },
+      "recording": {
+        "item": "recording",
+        "playable": true,
+        "service": "example"
+      },
+      "work": {
+        "item": "work",
+        "service": "example"
+      }
+    },
+    "services": [
+      "example-music",
+      "example"
+    ],
+    "version": "2.0.0"
+  },
+  "media": {
+    "item": "trk-1",
+    "occurrence": "occ-1",
+    "unsupported_rendition": {
+      "bit_depth": 32
+    }
+  },
+  "omit_library_files_trigger": {
+    "action": "check-omit-library-files",
+    "input": {}
+  },
+  "playback": {
+    "event": {
+      "accounting_method": "estimated-rendered-progress",
+      "at_ms": 2000000000000,
+      "audible_ms": 0,
+      "event_seq": 1,
+      "item": "trk-1",
+      "kind": "started",
+      "occurrence": "occ-1",
+      "position_ms": 0,
+      "recovered": false,
+      "rendition": {
+        "actual": {
+          "bit_depth": 16,
+          "channels": 2,
+          "codec": "flac",
+          "sample_rate_hz": 48000
+        }
+      },
+      "report_context": {
+        "stream_id": "opaque-1"
+      },
+      "session": "sess-1"
+    }
+  },
+  "playlists": {
+    "playlist_id": "pl-1",
+    "valid_ops": [
+      {
+        "op": "rename",
+        "title": "Renamed Synthetic Mix"
+      },
+      {
+        "item": "trk-2",
+        "op": "add"
+      }
+    ]
+  },
+  "pre_connection_secrets_probe": true,
+  "radio": {
+    "chip": "upbeat",
+    "seed": {
+      "id": "trk-1",
+      "kind": "item"
+    }
+  },
+  "reverse_rpc_trigger": {
+    "action": "run-reverse-suite",
+    "input": {}
+  },
+  "work_status": {
+    "expected": true
+  }
+}
