@@ -242,6 +242,8 @@ class FakeHost:
         self._next_req_id = 0
         self._next_event_seq = 0
         self._replies: dict[int, dict[str, Any]] = {}
+        self._pending_deadlines: dict[int, float] = {}
+        self._cancel_deadlines: dict[int, float] = {}
         self._notifications: list[dict[str, Any]] = []
         self._acks: list[int] = []
         self._incoming_requests: list[dict[str, Any]] = []
@@ -360,7 +362,7 @@ class FakeHost:
         with self._write_lock:
             self.session.feed_frame("host_to_extension", msg)
             assert self._proc is not None and self._proc.stdin is not None
-            raw = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+            raw = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
             self._proc.stdin.write(raw)
             self._proc.stdin.flush()
 
@@ -402,8 +404,16 @@ class FakeHost:
                     with self._cond:
                         self._cond.notify_all()
                 elif ftype == "reply":
+                    now_mono = time.monotonic()
                     with self._cond:
-                        self._replies[msg["id"]] = msg
+                        rid = msg["id"]
+                        req_dl = self._pending_deadlines.pop(rid, None)
+                        can_dl = self._cancel_deadlines.pop(rid, None)
+                        if can_dl is not None and now_mono > can_dl:
+                            self.violations.append(WireViolation("HOST_CANCEL_TIMEOUT", "helper replied past cancel deadline"))
+                        elif req_dl is not None and now_mono > req_dl:
+                            self.violations.append(WireViolation("HOST_DEADLINE_EXCEEDED", "helper replied past request deadline"))
+                        self._replies[rid] = msg
                         self._cond.notify_all()
                 elif ftype == "notify":
                     with self._cond:
@@ -430,10 +440,14 @@ class FakeHost:
         wire_id = req["id"]
         method = req["method"]
         params = req["params"]
+        method_row = self.session.methods_by_name.get(method)
+        max_ms = method_row["deadline_ms"] if method_row is not None else self.registry["transport"]["reverse_rpc_max_deadline_ms"]
+        capped_ms = min(int(req["deadline_ms"]), int(max_ms))
+        rev_deadline = time.monotonic() + (capped_ms / 1000.0)
         post_reply_scope: tuple[str, int] | None = None
         try:
             if method == "connections.open":
-                reply_body, post_reply_scope = self._serve_connections_open(params)
+                reply_body, post_reply_scope = self._serve_connections_open(params, deadline=rev_deadline)
             elif method == "secrets.get":
                 reply_body = self._serve_secrets_get(params)
             elif method == "secrets.put":
@@ -453,6 +467,9 @@ class FakeHost:
                 self.violations.append(exc)
                 self._cond.notify_all()
             return
+        if time.monotonic() > rev_deadline:
+            reply_body = {"error": {"code": "timeout"}}
+            post_reply_scope = None
         try:
             self._send_frame({"v": self.registry["transport"]["protocol_version"], "type": "reply", "id": wire_id, **reply_body})
             if post_reply_scope is not None:
@@ -466,7 +483,7 @@ class FakeHost:
                     self.violations.append(exc)
                     self._cond.notify_all()
 
-    def _serve_connections_open(self, params: dict[str, Any]) -> tuple[dict[str, Any], tuple[str, int] | None]:
+    def _serve_connections_open(self, params: dict[str, Any], *, deadline: float | None = None) -> tuple[dict[str, Any], tuple[str, int] | None]:
         account = params.get("account")
         name = params.get("name", "")
         if not isinstance(account, str) or not account or len(account.encode("utf-8")) > 512:
@@ -478,7 +495,9 @@ class FakeHost:
         self.connections_open_inflight.set()
         gate = self.connections_open_gate
         if gate is not None:
-            gate.wait(timeout=4.0)
+            wait_budget = 4.0 if deadline is None else max(0.0, deadline - time.monotonic())
+            if not gate.wait(timeout=wait_budget):
+                return {"error": {"code": "timeout"}}, None
 
         old_scope: tuple[str, int] | None = None
         with self._cond:
@@ -642,6 +661,8 @@ class FakeHost:
 
     def _serve_library_read(self, params: dict[str, Any]) -> dict[str, Any]:
         req_scope = (params["connection"], params["generation"]) if "connection" in params else None
+        if "connections" in self.granted and req_scope is None:
+            return {"error": {"code": "invalid_library_request"}}
         if req_scope is not None and req_scope != self.active_connection:
             return {"error": {"code": "stale_connection"}}
         query = params.get("query")
@@ -688,6 +709,8 @@ class FakeHost:
 
     def _serve_library_command(self, params: dict[str, Any]) -> dict[str, Any]:
         req_scope = (params["connection"], params["generation"]) if "connection" in params else None
+        if "connections" in self.granted and req_scope is None:
+            return {"error": {"code": "invalid_library_request"}}
         if req_scope is not None and req_scope != self.active_connection:
             return {"error": {"code": "stale_connection"}}
         op_id = params.get("operation_id")
@@ -728,14 +751,17 @@ class FakeHost:
     # --- Host -> Extension control methods ---
 
     def send_request(self, method: str, params: dict[str, Any], *, deadline_ms: int | None = None) -> int:
-        ms = deadline_ms if deadline_ms is not None else self.registry["methods"][0]["deadline_ms"]
-        for m in self.registry["methods"]:
-            if m["name"] == method:
-                ms = deadline_ms if deadline_ms is not None else m["deadline_ms"]
-                break
+        row = self.session.methods_by_name.get(method)
+        if row is None:
+            raise WireViolation("WIRE_UNKNOWN_METHOD", "unknown RPC method")
+        row_ms = int(row["deadline_ms"])
+        ms = row_ms if deadline_ms is None else int(deadline_ms)
+        if ms <= 0 or ms > row_ms:
+            raise WireViolation("WIRE_INVALID_DEADLINE", "request deadline_ms exceeds method registry deadline", method=method)
         with self._cond:
             self._next_req_id += 1
             wire_id = self._next_req_id
+            self._pending_deadlines[wire_id] = time.monotonic() + (ms / 1000.0)
         self._send_frame({
             "v": self.registry["transport"]["protocol_version"],
             "type": "request",
@@ -746,8 +772,17 @@ class FakeHost:
         })
         return wire_id
 
-    def wait_reply(self, wire_id: int, *, timeout_s: float = 5.0) -> dict[str, Any]:
-        deadline = time.monotonic() + timeout_s
+    def wait_reply(self, wire_id: int, *, timeout_s: float | None = None) -> dict[str, Any]:
+        with self._cond:
+            tracked_dl = self._pending_deadlines.get(wire_id)
+        if timeout_s is not None:
+            deadline = time.monotonic() + timeout_s
+            if tracked_dl is not None:
+                deadline = min(deadline, tracked_dl)
+        elif tracked_dl is not None:
+            deadline = tracked_dl
+        else:
+            deadline = time.monotonic() + 5.0
         with self._cond:
             while wire_id not in self._replies and not self.violations and not self._eof:
                 remaining = deadline - time.monotonic()
@@ -761,10 +796,13 @@ class FakeHost:
 
     def call(self, method: str, params: dict[str, Any], *, deadline_ms: int | None = None, timeout_s: float | None = None) -> dict[str, Any]:
         wire_id = self.send_request(method, params, deadline_ms=deadline_ms)
-        wait_s = timeout_s if timeout_s is not None else ((deadline_ms or 5000) / 1000.0 + 1.0)
-        return self.wait_reply(wire_id, timeout_s=wait_s)
+        return self.wait_reply(wire_id, timeout_s=timeout_s)
 
     def send_cancel(self, wire_id: int) -> None:
+        with self._cond:
+            self._cancel_deadlines[wire_id] = time.monotonic() + (
+                self.registry["transport"]["cancel_reply_deadline_ms"] / 1000.0
+            )
         self._send_frame({
             "v": self.registry["transport"]["protocol_version"],
             "type": "cancel",

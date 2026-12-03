@@ -430,13 +430,21 @@ class ConformanceRunner:
 
                 if "resource.fetch" in self.declared_caps:
                     ticket = "art-tkt-1"
+                    art_budget_ms = next(m["deadline_ms"] for m in self.registry["methods"] if m["name"] == "resource.fetch")
+                    art_deadline = time.monotonic() + (art_budget_ms / 1000.0)
                     fetched = host.call(
                         "resource.fetch",
                         self._scope_params(host, {"ref": art_cfg["ref"], "ticket": ticket}),
+                        deadline_ms=max(1, min(art_budget_ms, int((art_deadline - time.monotonic()) * 1000))),
                     )
                     self._assert("result" in fetched, "CASE_ARTWORK_FETCH", "resource.fetch failed", method="resource.fetch")
                     staged_path = host.verify_staged_artwork(fetched["result"])
-                    consumed = host.call("resource.consumed", self._scope_params(host, {"ticket": ticket}))
+                    rem_ms = max(1, min(art_budget_ms, int((art_deadline - time.monotonic()) * 1000)))
+                    consumed = host.call(
+                        "resource.consumed",
+                        self._scope_params(host, {"ticket": ticket}),
+                        deadline_ms=rem_ms,
+                    )
                     self._assert(
                         "result" in consumed and consumed["result"].get("released") is True,
                         "CASE_ARTWORK_CONSUMED",

@@ -444,6 +444,85 @@ class RunnerSelfTests(unittest.TestCase):
             w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 14, "result": {**scope, "session_id": "s1", "tracks": [], "chips": [{"id": "c"}] * 33}})
         self.assertEqual(ctx.exception.code, "WIRE_LIMIT_EXCEEDED")
 
+    def test_fix_envelope_deadline_json(self) -> None:
+        scope = {"connection": "conn-0001", "generation": 1}
+
+        # 1. Non-standard JSON constants (NaN, Infinity, -Infinity) fail on raw lines and in-memory frames.
+        w = self._ready_session("connections", "catalogue")
+        for raw_bad in (
+            b'{"v":2,"type":"log","extra":NaN}\n',
+            b'{"v":2,"type":"log","extra":Infinity}\n',
+            b'{"v":2,"type":"log","extra":-Infinity}\n',
+        ):
+            with self.assertRaises(wire.WireViolation) as ctx:
+                w.feed_raw_line("extension_to_host", raw_bad)
+            self.assertEqual(ctx.exception.code, "WIRE_INVALID_JSON")
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "log", "extra": float("nan")})
+        self.assertEqual(ctx.exception.code, "WIRE_INVALID_JSON")
+
+        # Strict integer check rejects float 2.0 or bool in v / protocol_version.
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2.0, "type": "log"})
+        self.assertEqual(ctx.exception.code, "WIRE_BAD_PROTOCOL_VERSION")
+
+        # 2. Exact row deadlines enforced across H->E and E->H methods (8001 > 8000, 4001 > 4000, 2001 > 2000).
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "catalogue.page", "deadline_ms": 8001, "params": {**scope, "destination": "discover"}})
+        self.assertEqual(ctx.exception.code, "WIRE_INVALID_DEADLINE")
+
+        w_lease = self._ready_session("connections", "media.resolve", "lease")
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w_lease.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "lease.check", "deadline_ms": 4001, "params": {**scope, "lease": "l1", "occurrence": "o1"}})
+        self.assertEqual(ctx.exception.code, "WIRE_INVALID_DEADLINE")
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w_lease.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "lease.release", "deadline_ms": 2001, "params": {**scope, "lease": "l1", "occurrence": "o1"}})
+        self.assertEqual(ctx.exception.code, "WIRE_INVALID_DEADLINE")
+
+        # FakeHost.send_request also enforces row deadlines.
+        fh = fake_host.FakeHost(self.registry, self.scenario["manifest"], [], granted=["connections", "catalogue"], scenario=self.scenario)
+        try:
+            with self.assertRaises(wire.WireViolation) as ctx:
+                fh.send_request("catalogue.page", {**scope, "destination": "discover"}, deadline_ms=8001)
+            self.assertEqual(ctx.exception.code, "WIRE_INVALID_DEADLINE")
+        finally:
+            fh.cleanup()
+
+        # 3. Conditional scopes: when_connections_granted requires scope iff connections is granted.
+        w_radio = self._ready_session("connections", "radio")
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w_radio.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "radio.start", "deadline_ms": 8000, "params": {}})
+        self.assertEqual(ctx.exception.code, "WIRE_BAD_SCOPE_ECHO")
+
+        w_radio_noconn = self._ready_session("radio")
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w_radio_noconn.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "radio.start", "deadline_ms": 8000, "params": dict(scope)})
+        self.assertEqual(ctx.exception.code, "WIRE_BAD_SCOPE_ECHO")
+
+        # Conditional actions.invoke: catalogue-placed action requires scope and catalogue+connections grants.
+        w_act = self._ready_session("connections", "catalogue", "actions")
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w_act.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "actions.invoke", "deadline_ms": 30000, "params": {"action": "queue-collection", "input": {}}})
+        self.assertEqual(ctx.exception.code, "WIRE_BAD_SCOPE_ECHO")
+
+        # 4. Live capability prerequisite checks on hello (e.g., catalogue without connections, lease without media.resolve).
+        for bad_grants in (["catalogue"], ["lease"], ["catalogue.hydrate", "connections"], ["library.files"]):
+            ws_bad = wire.WireSession(self.registry, manifest=self.scenario["manifest"], granted=bad_grants)
+            with self.assertRaises(wire.WireViolation) as ctx:
+                ws_bad.feed_frame("host_to_extension", ws_bad.build_host_hello(granted=bad_grants))
+            self.assertEqual(ctx.exception.code, "WIRE_HELLO_MISMATCH")
+
+        # Root status forbids scope; library.read without library.files rejects locator disclosure.
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "notify", "name": "status", "data": {**scope, "state": "ready"}})
+        self.assertEqual(ctx.exception.code, "WIRE_BAD_SCOPE_ECHO")
+
+        w_lib = self._ready_session("connections", "library.read")
+        w_lib.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 1, "method": "library.read", "deadline_ms": 4000, "params": {**scope, "query": "sources", "include_file_locators": True}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w_lib.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": {**scope, "revision": "r1", "items": [{"locator": "/a"}], "next": None}})
+        self.assertEqual(ctx.exception.code, "WIRE_METHOD_NOT_NEGOTIATED")
+
 
 if __name__ == "__main__":
     unittest.main()

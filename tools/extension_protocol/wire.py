@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -101,7 +102,13 @@ def _has_control_chars(text: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in ("\u2028", "\u2029") for ch in text)
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise WireViolation("WIRE_INVALID_JSON", "non-standard JSON constant is forbidden")
+
+
 def _check_json_depth(value: Any, max_depth: int, current: int = 0) -> None:
+    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+        raise WireViolation("WIRE_INVALID_JSON", "non-finite JSON number is forbidden")
     if isinstance(value, (dict, list)):
         if current >= max_depth:
             raise WireViolation("WIRE_DEPTH_EXCEEDED", f"JSON nesting exceeds depth limit {max_depth}")
@@ -561,9 +568,9 @@ class WireSession:
         except UnicodeDecodeError as exc:
             raise WireViolation("WIRE_INVALID_UTF8", f"frame is not valid UTF-8: {exc}") from exc
         try:
-            obj = json.loads(text)
+            obj = json.loads(text, parse_constant=_reject_json_constant)
         except json.JSONDecodeError as exc:
-            raise WireViolation("WIRE_INVALID_JSON", f"frame is not valid JSON: {exc}") from exc
+            raise WireViolation("WIRE_INVALID_JSON", "frame is not valid JSON") from exc
         if not isinstance(obj, dict):
             raise WireViolation("WIRE_INVALID_JSON", "frame must be a JSON object")
         return self.feed_frame(direction, obj, raw_len=raw_len)
@@ -571,17 +578,18 @@ class WireSession:
     def feed_frame(self, direction: str, msg: dict[str, Any], *, raw_len: int | None = None) -> dict[str, Any]:
         """Validate a parsed protocol-2 JSON frame in the given direction."""
         if direction not in ("host_to_extension", "extension_to_host"):
-            raise WireViolation("WIRE_WRONG_DIRECTION", f"invalid direction {direction!r}")
+            raise WireViolation("WIRE_WRONG_DIRECTION", "invalid frame direction")
         if not isinstance(msg, dict):
             raise WireViolation("WIRE_INVALID_JSON", "frame must be a JSON object")
 
-        if raw_len is None:
-            raw_len = len(json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
-
         _check_json_depth(msg, self.transport["max_json_depth"])
 
-        if msg.get("v") != self.transport["protocol_version"]:
-            raise WireViolation("WIRE_BAD_PROTOCOL_VERSION", f"expected v={self.transport['protocol_version']}, got {msg.get('v')!r}")
+        if raw_len is None:
+            raw_len = len(json.dumps(msg, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")) + 1
+
+        v_val = msg.get("v")
+        if not _is_int(v_val) or v_val != self.transport["protocol_version"]:
+            raise WireViolation("WIRE_BAD_PROTOCOL_VERSION", "unsupported protocol version")
 
         ftype = msg.get("type")
         if ftype not in ("hello", "request", "reply", "cancel", "notify", "event", "ack", "log"):
@@ -620,12 +628,39 @@ class WireSession:
             if self.host_hello is not None:
                 raise WireViolation("WIRE_HELLO_DUPLICATE", "duplicate host hello")
             pvs = msg.get("protocol_versions")
-            if not isinstance(pvs, list) or pv not in pvs:
+            if not isinstance(pvs, list) or not all(_is_int(x) for x in pvs) or pv not in pvs:
                 raise WireViolation("WIRE_BAD_PROTOCOL_VERSION", "host hello must offer protocol version 2")
+            host_info = msg.get("host")
+            if (
+                not isinstance(host_info, dict)
+                or not isinstance(host_info.get("name"), str)
+                or not host_info["name"]
+                or not isinstance(host_info.get("version"), str)
+                or not host_info["version"]
+            ):
+                raise WireViolation("WIRE_HELLO_MISMATCH", "host hello must carry host.{name,version}")
             granted = msg.get("granted")
-            if not isinstance(granted, list) or any(not isinstance(c, str) for c in granted):
-                raise WireViolation("WIRE_HELLO_MISMATCH", "host hello granted must be a string list")
-            self.granted = set(granted)
+            if not isinstance(granted, list) or len(set(granted)) != len(granted) or any(not isinstance(c, str) for c in granted):
+                raise WireViolation("WIRE_HELLO_MISMATCH", "host hello granted must be a unique string list")
+            granted_set = set(granted)
+            declared_caps = (
+                set(self.manifest.get("capabilities", [])) | set(self.manifest.get("optional_capabilities", []))
+                if self.manifest is not None
+                else None
+            )
+            for cname in sorted(granted_set):
+                cap = self.caps_by_name.get(cname)
+                if cap is None or cap["status"] != "active":
+                    raise WireViolation("WIRE_HELLO_MISMATCH", "host hello granted unknown or reserved capability")
+                if declared_caps is not None and cname not in declared_caps:
+                    raise WireViolation("WIRE_HELLO_MISMATCH", "host hello granted undeclared capability")
+                for prereq in cap["requires_capabilities"]:
+                    if prereq not in granted_set:
+                        raise WireViolation("WIRE_HELLO_MISMATCH", "host hello missing capability prerequisite")
+                if cap["requires_connections_when"] == "account_credential_declared" and self.manifest is not None:
+                    if any(c["scope"] == "account" for c in self.credentials_by_id.values()) and "connections" not in granted_set:
+                        raise WireViolation("WIRE_HELLO_MISMATCH", "secrets with account credential requires connections grant")
+            self.granted = granted_set
             methods_obj = msg.get("methods")
             if not isinstance(methods_obj, dict):
                 raise WireViolation("WIRE_HELLO_MISMATCH", "host hello must include methods offer")
@@ -646,9 +681,9 @@ class WireSession:
             raise WireViolation("WIRE_HELLO_REQUIRED", "extension hello sent before host hello")
         if self.extension_hello is not None:
             raise WireViolation("WIRE_HELLO_DUPLICATE", "duplicate extension hello")
-        if msg.get("protocol_version") != pv:
-            raise WireViolation("WIRE_BAD_PROTOCOL_VERSION",
-                                f"extension selected incompatible protocol_version {msg.get('protocol_version')!r}")
+        ext_pv = msg.get("protocol_version")
+        if not _is_int(ext_pv) or ext_pv != pv:
+            raise WireViolation("WIRE_BAD_PROTOCOL_VERSION", "extension selected incompatible protocol_version")
         ext = msg.get("extension")
         if not isinstance(ext, dict) or not isinstance(ext.get("id"), str) or not isinstance(ext.get("version"), str):
             raise WireViolation("WIRE_HELLO_MISMATCH", "extension hello must carry extension.{id,version}")
@@ -719,15 +754,25 @@ class WireSession:
                                 method=method_name)
         if method["capability"] not in self.granted or method_name not in self.negotiated_methods[direction]:
             raise WireViolation("WIRE_METHOD_NOT_NEGOTIATED",
-                                f"method {method_name!r} is not negotiated in hello",
+                                f"method {method_name} is not negotiated in hello",
                                 method=method_name)
+        cap_entry = self.caps_by_name[method["capability"]]
+        for prereq in cap_entry["requires_capabilities"]:
+            if prereq not in self.granted:
+                raise WireViolation("WIRE_METHOD_NOT_NEGOTIATED",
+                                    f"method {method_name} prerequisite capability is not granted",
+                                    method=method_name)
 
         deadline_ms = msg.get("deadline_ms")
         if not _is_int(deadline_ms) or deadline_ms <= 0:
-            raise WireViolation("WIRE_INVALID_DEADLINE", f"invalid deadline_ms {deadline_ms!r}", method=method_name)
+            raise WireViolation("WIRE_INVALID_DEADLINE", "invalid deadline_ms", method=method_name)
+        if deadline_ms > method["deadline_ms"]:
+            raise WireViolation("WIRE_INVALID_DEADLINE",
+                                f"request deadline_ms exceeds {method_name} registry deadline",
+                                method=method_name)
         if direction == "extension_to_host" and deadline_ms > self.transport["reverse_rpc_max_deadline_ms"]:
             raise WireViolation("WIRE_INVALID_DEADLINE",
-                                f"reverse RPC deadline_ms {deadline_ms} exceeds {self.transport['reverse_rpc_max_deadline_ms']}",
+                                "reverse RPC deadline_ms exceeds reverse_rpc_max_deadline_ms",
                                 method=method_name)
 
         params = msg.get("params")
@@ -823,10 +868,47 @@ class WireSession:
                                     f"cursor exceeds {self.transport['cursor_max_bytes']} UTF-8 bytes",
                                     method=method_name)
 
-        scoped = scope is not None or method["scope_policy"] in ("required", "account_only") or cred_scope == "account"
-        if method["scope_policy"] == "required" and scope is None:
+        scope_policy = method["scope_policy"]
+        if scope_policy == "none" and scope is not None:
+            raise WireViolation("WIRE_BAD_SCOPE_ECHO", f"method {method_name} forbids connection and generation",
+                                method=method_name)
+        elif scope_policy == "required" and scope is None:
             raise WireViolation("WIRE_BAD_SCOPE_ECHO", f"method {method_name} requires connection and generation",
                                 method=method_name)
+        elif scope_policy == "when_connections_granted":
+            if "connections" in self.granted and scope is None:
+                raise WireViolation("WIRE_BAD_SCOPE_ECHO",
+                                    f"method {method_name} requires connection and generation when connections is granted",
+                                    method=method_name)
+            if "connections" not in self.granted and scope is not None:
+                raise WireViolation("WIRE_BAD_SCOPE_ECHO",
+                                    f"method {method_name} forbids connection and generation without connections grant",
+                                    method=method_name)
+        elif scope_policy == "conditional_menu_or_catalogue":
+            action_id = params.get("action")
+            action_decl = None
+            if self.manifest is not None and isinstance(action_id, str):
+                action_decl = next((a for a in self.manifest.get("actions", []) if a.get("id") == action_id), None)
+            if action_decl is not None and action_decl.get("placement") == "catalogue":
+                if "catalogue" not in self.granted or "connections" not in self.granted:
+                    raise WireViolation("WIRE_METHOD_NOT_NEGOTIATED",
+                                        "catalogue action requires catalogue and connections grants",
+                                        method=method_name)
+                if scope is None:
+                    raise WireViolation("WIRE_BAD_SCOPE_ECHO",
+                                        "catalogue action requires connection and generation",
+                                        method=method_name)
+            elif "connections" not in self.granted and scope is not None:
+                raise WireViolation("WIRE_BAD_SCOPE_ECHO",
+                                    "actions.invoke forbids connection and generation without connections grant",
+                                    method=method_name)
+
+        scoped = (
+            scope is not None
+            or scope_policy in ("required", "account_only")
+            or (scope_policy == "when_connections_granted" and "connections" in self.granted)
+            or cred_scope == "account"
+        )
 
         switch_id: str | None = None
         target_account_id: str | None = None
@@ -1122,6 +1204,10 @@ class WireSession:
                 if len(result["chips"]) > method["limits"]["max_chips"]:
                     raise WireViolation("WIRE_LIMIT_EXCEEDED", f"{call.method} exceeds max_chips", method=call.method)
         elif call.method == "library.read":
+            if call.params.get("include_file_locators") and "library.files" not in self.granted:
+                raise WireViolation("WIRE_METHOD_NOT_NEGOTIATED",
+                                    "library.read locators require library.files grant",
+                                    method=call.method)
             items = result.get("items")
             if not isinstance(items, list):
                 raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "library.read requires items list", method=call.method)
@@ -1129,6 +1215,10 @@ class WireSession:
                 raise WireViolation("WIRE_LIMIT_EXCEEDED", "library.read exceeds max_rows", method=call.method)
             max_row = method["limits"]["max_row_bytes"]
             for row in items:
+                if "library.files" not in self.granted and isinstance(row, dict) and "locator" in row:
+                    raise WireViolation("WIRE_METHOD_NOT_NEGOTIATED",
+                                        "library.read returned file locator without library.files grant",
+                                        method=call.method)
                 if len(json.dumps(row, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) > max_row:
                     raise WireViolation("WIRE_LIMIT_EXCEEDED", "library.read row exceeds max_row_bytes", method=call.method)
             if len(json.dumps(items, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) > method["limits"]["max_page_bytes"]:
@@ -1405,18 +1495,28 @@ class WireSession:
             if "capability" in data:
                 cap = data["capability"]
                 if not isinstance(cap, str) or cap not in self.granted:
-                    raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", f"status capability {cap!r} is not granted")
+                    raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "status capability is not granted")
                 if state not in schema["capability_states"]:
-                    raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", f"invalid capability status state {state!r}")
+                    raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "invalid capability status state")
+                non_account_cred = False
                 if state == "needs-credential":
                     cid = data.get("credential")
                     if not isinstance(cid, str) or not cid:
                         raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "needs-credential requires non-empty credential id")
                     if self.manifest is not None and cid not in self.credentials_by_id:
                         raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "needs-credential names undeclared credential id")
+                    decl = self.credentials_by_id.get(cid)
+                    if decl is not None and decl["scope"] != "account":
+                        non_account_cred = True
+                if "connections" not in self.granted and scope is not None:
+                    raise WireViolation("WIRE_BAD_SCOPE_ECHO", "status forbids scope without connections grant")
+                if "connections" in self.granted and scope is None and not non_account_cred:
+                    raise WireViolation("WIRE_BAD_SCOPE_ECHO", "capability status requires scope when connections is granted")
             else:
+                if scope is not None:
+                    raise WireViolation("WIRE_BAD_SCOPE_ECHO", "root status must omit connection and generation")
                 if state not in schema["root_states"]:
-                    raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", f"invalid root status state {state!r}")
+                    raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "invalid root status state")
         elif name == "credential.changed":
             schema = frame["payload_schema"]
             cid = data.get("credential")
@@ -1425,8 +1525,7 @@ class WireSession:
                 raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "credential.changed requires credential and valid change")
             if change in schema["revision_on_changes"]:
                 if not isinstance(data.get("revision"), str) or not data["revision"]:
-                    raise WireViolation("WIRE_BAD_NOTIFY_SHAPE",
-                                        f"credential.changed change={change!r} requires non-empty revision")
+                    raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "credential.changed requires non-empty revision")
             decl = self.credentials_by_id.get(cid)
             if self.manifest is not None and decl is None:
                 raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "credential.changed names undeclared credential id")
@@ -1448,6 +1547,22 @@ class WireSession:
             if unknown is not None:
                 if not _is_int(unknown) or unknown < 0 or unknown > pending:
                     raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "work.status unknown must satisfy 0 <= unknown <= pending")
+            if "next_wake_ms" in data and data["next_wake_ms"] is not None:
+                if not _is_int(data["next_wake_ms"]) or data["next_wake_ms"] < 0:
+                    raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "work.status next_wake_ms must be a non-negative int")
+        elif name == "lease.invalidated":
+            if "connections" in self.granted and scope is None:
+                raise WireViolation("WIRE_BAD_SCOPE_ECHO", "lease.invalidated requires scope when connections is granted")
+            if "connections" not in self.granted and scope is not None:
+                raise WireViolation("WIRE_BAD_SCOPE_ECHO", "lease.invalidated forbids scope without connections grant")
+            lease_tok = data.get("lease")
+            all_flag = data.get("all")
+            if lease_tok is not None and (not isinstance(lease_tok, str) or not lease_tok or len(lease_tok.encode("utf-8")) > 512):
+                raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "lease.invalidated lease token is invalid")
+            if all_flag is not None and not isinstance(all_flag, bool):
+                raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "lease.invalidated all flag must be a bool")
+            if lease_tok is None and all_flag is not True:
+                raise WireViolation("WIRE_BAD_NOTIFY_SHAPE", "lease.invalidated requires lease or all=true")
         elif name == "connection.retired":
             if scope is None:
                 raise WireViolation("WIRE_BAD_SCOPE_ECHO", "connection.retired requires connection and generation")
@@ -1461,12 +1576,19 @@ class WireSession:
         name = msg.get("name")
         frame = self.frames_by_name.get(f"event:{name}")
         if frame is None:
-            raise WireViolation("WIRE_BAD_EVENT_OR_ACK", f"unknown event {name!r}")
+            raise WireViolation("WIRE_BAD_EVENT_OR_ACK", "unknown event")
         if frame["capability"] not in self.granted:
-            raise WireViolation("WIRE_METHOD_NOT_NEGOTIATED", f"event {name!r} requires {frame['capability']!r}")
+            raise WireViolation("WIRE_METHOD_NOT_NEGOTIATED", "event capability is not granted")
         seq = self._validate_wire_id(msg.get("seq"))
-        if not isinstance(msg.get("data"), dict):
+        data = msg.get("data")
+        if not isinstance(data, dict):
             raise WireViolation("WIRE_BAD_EVENT_OR_ACK", "event data must be an object")
+        scope = _extract_scope(data)
+        if frame["scope_policy"] == "when_connections_granted":
+            if "connections" in self.granted and scope is None:
+                raise WireViolation("WIRE_BAD_SCOPE_ECHO", "event requires scope when connections is granted")
+            if "connections" not in self.granted and scope is not None:
+                raise WireViolation("WIRE_BAD_SCOPE_ECHO", "event forbids scope without connections grant")
         self.delivered_event_seqs.append(seq)
 
     def _handle_ack(self, direction: str, msg: dict[str, Any]) -> None:
@@ -1485,6 +1607,10 @@ class WireSession:
         if direction != "extension_to_host":
             raise WireViolation("WIRE_WRONG_DIRECTION", "log frames are extension_to_host only")
         self.scan_sentinels("log", msg)
+        if "level" in msg and not isinstance(msg["level"], str):
+            raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "log level must be a string")
+        if "message" in msg and not isinstance(msg["message"], str):
+            raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "log message must be a string")
 
 
 def replay_transcript(registry: dict[str, Any], case: dict[str, Any]) -> None:
