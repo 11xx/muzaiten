@@ -1796,15 +1796,24 @@ void LibraryReader::trackFlags(QObject *context, Async::Revision revision, QVect
             QSet<QString> resolved;
             for (const auto &track : tracks) {
                 if (cancelled()) return;
-                if (track.path.isEmpty() || resolved.contains(track.path)) continue;
+                if (track.path.isEmpty()) continue;
+                const QString key = trackFlagCacheKey(track, serviceRouting.get());
+                if (key.isEmpty() || resolved.contains(key)) continue;
                 checkFlagBudget(value->size() + 1);
                 auto subject = requireRead(SelectedRadioLibrary::observedRecording(core, track, roots),
                     QStringLiteral("track_flags"));
                 if (subject.empty() && track.hasServiceSource()) {
-                    const auto match = resolveExtensionObservation(core, *serviceRouting, track);
-                    if (match.found()) subject = match.recordingId;
+                    if (track.localCatalogue && !track.localCatalogue->recording.isEmpty()) {
+                        const std::string held = track.localCatalogue->recording.toStdString();
+                        if (const auto found = core.find(held); found && *found)
+                            subject = held;
+                    }
+                    if (subject.empty()) {
+                        const auto match = resolveExtensionObservation(core, *serviceRouting, track);
+                        if (match.found()) subject = match.recordingId;
+                    }
                 }
-                auto &flags = (*value)[track.path];
+                auto &flags = (*value)[key];
                 if (subject.empty()) continue;
                 flags.neverRadio = requireRead(
                     SelectedRadioLibrary::readFlag(core, installation, subject, RadioAnnotation::NeverRadio),
@@ -1812,7 +1821,7 @@ void LibraryReader::trackFlags(QObject *context, Async::Revision revision, QVect
                 flags.noLearn = requireRead(
                     SelectedRadioLibrary::readFlag(core, installation, subject, RadioAnnotation::NoLearn),
                     QStringLiteral("track_flags"));
-                resolved.insert(track.path);
+                resolved.insert(key);
             }
         }, [value, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
             done(localResult(id, completedRevision, status, std::move(error), std::move(*value)));

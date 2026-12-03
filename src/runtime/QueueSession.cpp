@@ -982,13 +982,23 @@ std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &
         }
         setMember(body, "recording", recording.empty() ? Value{} : stringValue(recording));
         setMember(body, "status", stringValue(!recording.empty() ? "resolved" : track.missing ? "missing" : "unresolved"));
+        bool storedPublicListing = false;
         if (track.localFile) {
             const auto id = track.localFile->id.toStdString();
             if (isHeld(id, "file")) setMember(body, "bound_to", stringValue(id));
         } else if (!extensionListing.empty()) {
-            if (isHeld(extensionListing, "listing")) setMember(body, "bound_to", stringValue(extensionListing));
+            if (auto *core = ensureReader()) {
+                if (const auto rec = core->find(extensionListing); rec && *rec && (*rec)->kind == "listing") {
+                    setMember(body, "bound_to", stringValue(extensionListing));
+                    try {
+                        const auto listingBody = decodeRecord((*rec)->body);
+                        storedPublicListing = textMember(listingBody, "scope") == "public";
+                    } catch (const CodecError &) {
+                    }
+                }
+            }
         }
-        const bool publicListing = track.extensionListing && !track.extensionListing->accountScoped;
+        const bool publicListing = storedPublicListing || (track.extensionListing && !track.extensionListing->accountScoped);
         if (!publicListing && validConnectionTypeId(track.extensionConnectionId)) {
             const auto id = track.extensionConnectionId.toStdString();
             if (isHeld(id, "connection")) setMember(body, "connection", stringValue(id));

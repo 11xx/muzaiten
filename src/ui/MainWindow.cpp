@@ -597,7 +597,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         if (track.localFile || track.localCatalogue) {
             return std::nullopt;
         }
-        return cachedTrackFlag(track.path, flag);
+        return cachedTrackFlag(track, flag);
     });
     m_centerSplitter->setStretchFactor(0, 55);
     m_centerSplitter->setStretchFactor(1, 45);
@@ -612,7 +612,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         return m_pickReasons.value(path);
     });
     m_rightSidebar->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return cachedTrackFlag(track.path, flag);
+        return cachedTrackFlag(track, flag);
     });
 
     m_rootSplitter->addWidget(m_artistSidebar);
@@ -1761,7 +1761,14 @@ void MainWindow::persistViewState()
     QHash<QString, QVector<QPair<quint64, AppCore::TrackFlagEdit>>> pendingFlagsByKind;
     for (auto it = m_pendingFlagEdits.cbegin(); it != m_pendingFlagEdits.cend(); ++it) {
         if (!it->inFlight || it->desired != it->inFlightValue) {
-            pendingFlagsByKind[it.key().second].push_back({it->editEpoch, {it.key().first, it->desired}});
+            pendingFlagsByKind[it.key().second].push_back({it->editEpoch, {
+                it->path.isEmpty() ? it.key().first : it->path,
+                it->desired,
+                it->ownerKey,
+                it->recordingId,
+                it->extensionListingId,
+                it->queueOccurrenceId,
+            }});
         }
     }
     m_pendingFlagEdits.clear();
@@ -2551,7 +2558,7 @@ QueueScreen *MainWindow::ensureQueueScreen()
         return m_pickReasons.value(path);
     });
     m_queueScreen->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return cachedTrackFlag(track.path, flag);
+        return cachedTrackFlag(track, flag);
     });
     m_queueScreen->applyViewSettingsJson(m_state->setting(QStringLiteral("queueScreen.view")));
     m_queueScreen->setKeyBindingProfileName(m_state->setting(QStringLiteral("queueScreen.keyBindingProfile"),
@@ -2656,7 +2663,7 @@ SearchView *MainWindow::ensureSearchView()
     m_searchView->setRankConfig(Search::RankConfig::fromJsonString(m_librarySettings->setting(QStringLiteral("search.ranking"))));
     m_searchView->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
     m_searchView->setTrackFlagResolver([this](const Track &track, const QString &flag) {
-        return cachedTrackFlag(track.path, flag);
+        return cachedTrackFlag(track, flag);
     });
     connect(m_searchView, &SearchView::resultPathsLoaded, this, [this](const QStringList &paths) {
         loadTrackAnnotationsForPaths(paths, m_searchView);
@@ -2922,7 +2929,7 @@ MusicExplorerView *MainWindow::ensureMusicExplorerView()
         if (track.localCatalogue) {
             return std::nullopt;
         }
-        return cachedTrackFlag(track.path, flag);
+        return cachedTrackFlag(track, flag);
     });
     m_musicExplorerView->applyAlbumGridViewSettingsJson(m_albumGrid->viewSettingsJson());
     m_musicExplorerView->applyTrackTableViewSettingsJson(m_state->setting(QStringLiteral("trackTable.view")));
@@ -3462,8 +3469,8 @@ ExtensionCatalogueView *MainWindow::ensureCatalogueView()
             [state = m_state](const QString &key) { return state->setting(key); },
             [state = m_state](const QString &key, const QString &val) { state->setSetting(key, val); });
     }
-    m_catalogueView->setRatingLookup([this](const QStringList &mediaPaths) {
-        return lookupExtensionTrackRatings(mediaPaths);
+    m_catalogueView->setRatingLookup([this](const QVector<Track> &tracks) {
+        return lookupExtensionTrackRatings(tracks);
     });
     connect(m_catalogueView, &ExtensionCatalogueView::trackRatingChanged, this,
         [this](const Track &track, int rating) {
@@ -4302,9 +4309,13 @@ void MainWindow::openQueuePlaylistDiffDialog()
             QVector<Track> target = applySelectedDiffHunks(
                 ctx.baseTracks, ctx.liveTracks, dialog.currentDiff(), dialog.selectedHunkIds());
             QVector<Track> extToAdmit;
-            for (const Track &t : target) {
-                if (t.hasServiceSource() && (!t.localCatalogue || t.extensionListingId.isEmpty()))
+            QVector<qsizetype> extIndices;
+            for (qsizetype i = 0; i < target.size(); ++i) {
+                const Track &t = target.at(i);
+                if (t.hasServiceSource() && (!t.localCatalogue || t.extensionListingId.isEmpty())) {
                     extToAdmit.push_back(t);
+                    extIndices.push_back(i);
+                }
             }
             auto applyNow = [this](QVector<Track> readyTracks) {
                 m_core->post([readyTracks = std::move(readyTracks)](AppCore &core) {
@@ -4317,17 +4328,21 @@ void MainWindow::openQueuePlaylistDiffDialog()
                 applyNow(target);
             } else {
                 m_core->admitExtensionTracks(this, extToAdmit,
-                    [receiver = QPointer(this), target, applyNow = std::move(applyNow)](AppCore::LocalFileAdmissionResult admitted) mutable {
+                    [receiver = QPointer(this), target, extIndices = std::move(extIndices),
+                     applyNow = std::move(applyNow)](AppCore::LocalFileAdmissionResult admitted) mutable {
                         if (!receiver) return;
-                        QHash<QString, Track> byPath;
-                        for (const auto &it : admitted.items) {
-                            if (it.track) byPath.insert(it.path, *it.track);
-                        }
-                        for (Track &t : target) {
-                            if (const auto found = byPath.constFind(t.path); found != byPath.cend()) {
-                                t.localCatalogue = found->localCatalogue;
-                                t.extensionListingId = found->extensionListingId;
+                        const qsizetype count = std::min(extIndices.size(), admitted.items.size());
+                        for (qsizetype k = 0; k < count; ++k) {
+                            const auto &it = admitted.items.at(k);
+                            if (!it.track) continue;
+                            Track &dst = target[extIndices.at(k)];
+                            if (!it.track->queueOccurrenceId.isEmpty()
+                                && !dst.queueOccurrenceId.isEmpty()
+                                && it.track->queueOccurrenceId != dst.queueOccurrenceId) {
+                                continue;
                             }
+                            dst.localCatalogue = it.track->localCatalogue;
+                            dst.extensionListingId = it.track->extensionListingId;
                         }
                         applyNow(std::move(target));
                     });
@@ -4369,9 +4384,13 @@ void MainWindow::openQueuePlaylistDiffDialog()
             if (name.isEmpty()) return;
             QVector<Track> tracks = ctx.liveTracks;
             QVector<Track> extToAdmit;
-            for (const Track &t : tracks) {
-                if (t.hasServiceSource() && (!t.localCatalogue || t.extensionListingId.isEmpty()))
+            QVector<qsizetype> extIndices;
+            for (qsizetype i = 0; i < tracks.size(); ++i) {
+                const Track &t = tracks.at(i);
+                if (t.hasServiceSource() && (!t.localCatalogue || t.extensionListingId.isEmpty())) {
                     extToAdmit.push_back(t);
+                    extIndices.push_back(i);
+                }
             }
             auto forkNow = [this, name](QVector<Track> readyTracks) {
                 m_core->post([name, readyTracks = std::move(readyTracks)](AppCore &core) {
@@ -4384,17 +4403,21 @@ void MainWindow::openQueuePlaylistDiffDialog()
                 forkNow(std::move(tracks));
             } else {
                 m_core->admitExtensionTracks(this, extToAdmit,
-                    [receiver = QPointer(this), tracks = std::move(tracks), forkNow = std::move(forkNow)](AppCore::LocalFileAdmissionResult admitted) mutable {
+                    [receiver = QPointer(this), tracks = std::move(tracks), extIndices = std::move(extIndices),
+                     forkNow = std::move(forkNow)](AppCore::LocalFileAdmissionResult admitted) mutable {
                         if (!receiver) return;
-                        QHash<QString, Track> byPath;
-                        for (const auto &it : admitted.items) {
-                            if (it.track) byPath.insert(it.path, *it.track);
-                        }
-                        for (Track &t : tracks) {
-                            if (const auto found = byPath.constFind(t.path); found != byPath.cend()) {
-                                t.localCatalogue = found->localCatalogue;
-                                t.extensionListingId = found->extensionListingId;
+                        const qsizetype count = std::min(extIndices.size(), admitted.items.size());
+                        for (qsizetype k = 0; k < count; ++k) {
+                            const auto &it = admitted.items.at(k);
+                            if (!it.track) continue;
+                            Track &dst = tracks[extIndices.at(k)];
+                            if (!it.track->queueOccurrenceId.isEmpty()
+                                && !dst.queueOccurrenceId.isEmpty()
+                                && it.track->queueOccurrenceId != dst.queueOccurrenceId) {
+                                continue;
                             }
+                            dst.localCatalogue = it.track->localCatalogue;
+                            dst.extensionListingId = it.track->extensionListingId;
                         }
                         forkNow(std::move(tracks));
                     });
@@ -4903,10 +4926,10 @@ void MainWindow::requestExtensionTrackThumbnailFromHost(const QString &extId, co
     });
 }
 
-QHash<QString, std::pair<int, QString>> MainWindow::lookupExtensionTrackRatings(const QStringList &mediaPaths) const
+QHash<QString, std::pair<int, QString>> MainWindow::lookupExtensionTrackRatings(const QVector<Track> &tracks) const
 {
     QHash<QString, std::pair<int, QString>> result;
-    if (mediaPaths.isEmpty() || !m_core) return result;
+    if (tracks.isEmpty() || !m_core) return result;
     const auto &selectedHistory = m_core->environment().selectedHistory;
     if (!selectedHistory) return result;
     const auto core = muzaiten::domain::CoreStore::open(selectedHistory->corePath());
@@ -4914,21 +4937,22 @@ QHash<QString, std::pair<int, QString>> MainWindow::lookupExtensionTrackRatings(
     const auto install = core->installation();
     if (!install || install->listener.empty()) return result;
 
-    QHash<QString, std::string> pathToRec;
+    QHash<QString, std::string> keyToRec;
     std::vector<std::string> subjects;
-    subjects.reserve(static_cast<std::size_t>(mediaPaths.size()));
+    subjects.reserve(static_cast<std::size_t>(tracks.size()));
     const auto routing = m_core->serviceRouting();
-    for (const QString &path : mediaPaths) {
-        const auto ref = MediaRef::fromUri(path);
-        if (!ref) continue;
-        const auto match = resolveExtensionObservation(*core, *routing, *ref);
+    for (const Track &track : tracks) {
+        if (!track.hasServiceSource()) continue;
+        const QString key = trackFlagCacheKey(track, routing.get());
+        if (key.isEmpty() || keyToRec.contains(key)) continue;
+        const auto match = resolveExtensionObservation(*core, *routing, track);
         if (!match.found()) continue;
         std::string canonical = match.recordingId;
         if (const auto canon = core->canonical(muzaiten::domain::AliasRelation::SameAs, canonical);
             canon && !canon->canonical.empty()) {
             canonical = canon->canonical;
         }
-        pathToRec.insert(path, canonical);
+        keyToRec.insert(key, canonical);
         subjects.push_back(canonical);
     }
     if (subjects.empty()) return result;
@@ -4943,7 +4967,7 @@ QHash<QString, std::pair<int, QString>> MainWindow::lookupExtensionTrackRatings(
             : Rating::unset;
         recToRating.emplace(subjects[i], val);
     }
-    for (auto it = pathToRec.cbegin(); it != pathToRec.cend(); ++it) {
+    for (auto it = keyToRec.cbegin(); it != keyToRec.cend(); ++it) {
         const auto rIt = recToRating.find(it.value());
         const int val = rIt != recToRating.end() ? rIt->second : Rating::unset;
         result.insert(it.key(), {val, QString::fromStdString(it.value())});
@@ -7313,8 +7337,9 @@ void MainWindow::startArtistRadio(const QString &artist)
 void MainWindow::applyTrackFlag(const Track &track, const QString &flag, bool on)
 {
     if (track.path.isEmpty()) return;
-    if (track.hasServiceSource() && m_core->environment().selectedHistory
-        && (!track.localCatalogue || track.localCatalogue->observedRecording.isEmpty())) {
+    const bool hasHeldRecording = track.localCatalogue
+        && (!track.localCatalogue->recording.isEmpty() || !track.localCatalogue->observedRecording.isEmpty());
+    if (track.hasServiceSource() && m_core->environment().selectedHistory && !hasHeldRecording) {
         m_core->admitExtensionTracks(this, {track},
             [this, receiver = QPointer(this), flag, on](AppCore::LocalFileAdmissionResult admitted) {
                 if (!receiver || admitted.items.isEmpty() || !admitted.items.front().track) {
@@ -7325,21 +7350,41 @@ void MainWindow::applyTrackFlag(const Track &track, const QString &flag, bool on
             });
         return;
     }
-    const auto key = qMakePair(track.path, flag);
+    const auto routing = m_core ? m_core->serviceRouting() : nullptr;
+    const QString flagKey = trackFlagCacheKey(track, routing.get());
+    const auto ownerKey = track.hasServiceSource() ? extensionTrackOwnerKey(track, routing.get()) : std::nullopt;
+    const QString recordingId = track.localCatalogue
+        ? (!track.localCatalogue->recording.isEmpty()
+               ? track.localCatalogue->recording
+               : track.localCatalogue->observedRecording)
+        : QString{};
+    const auto key = qMakePair(flagKey, flag);
     const auto edit = ++m_flagWriteEpoch;
     auto it = m_pendingFlagEdits.find(key);
     if (it == m_pendingFlagEdits.end()) {
         PendingFlagEdit entry;
-        entry.confirmed = cachedTrackFlag(track.path, flag);
+        entry.path = track.path;
+        entry.ownerKey = ownerKey;
+        entry.recordingId = recordingId;
+        entry.extensionListingId = track.extensionListingId;
+        entry.queueOccurrenceId = track.queueOccurrenceId;
+        entry.serviceTrack = track.hasServiceSource();
+        entry.confirmed = cachedTrackFlag(flagKey, flag);
         entry.desired = on;
         entry.editEpoch = edit;
         it = m_pendingFlagEdits.insert(key, entry);
     } else {
+        it->path = track.path;
+        if (ownerKey) it->ownerKey = ownerKey;
+        if (!recordingId.isEmpty()) it->recordingId = recordingId;
+        if (!track.extensionListingId.isEmpty()) it->extensionListingId = track.extensionListingId;
+        if (!track.queueOccurrenceId.isEmpty()) it->queueOccurrenceId = track.queueOccurrenceId;
+        it->serviceTrack = track.hasServiceSource();
         it->desired = on;
         it->editEpoch = edit;
     }
-    m_trackFlags[track.path][flag] = on;
-    m_trackFlagWrites[track.path][flag] = {edit, edit};
+    m_trackFlags[flagKey][flag] = on;
+    m_trackFlagWrites[flagKey][flag] = {edit, edit};
     if (!m_inFlightFlagKinds.contains(flag)) dispatchTrackFlagBatch(flag);
 }
 
@@ -7347,29 +7392,37 @@ void MainWindow::dispatchTrackFlagBatch(const QString &flag)
 {
     if (m_inFlightFlagKinds.contains(flag)) return;
     struct DispatchedEdit {
-        QString path;
+        QString flagKey;
+        bool serviceTrack = false;
         bool value = false;
         quint64 editEpoch = 0;
     };
     QVector<DispatchedEdit> dispatched;
     for (auto it = m_pendingFlagEdits.begin(); it != m_pendingFlagEdits.end(); ++it) {
         if (it.key().second != flag || it->inFlight) continue;
-        dispatched.push_back({it.key().first, it->desired, it->editEpoch});
+        dispatched.push_back({it.key().first, it->serviceTrack, it->desired, it->editEpoch});
     }
     if (dispatched.isEmpty()) return;
     std::sort(dispatched.begin(), dispatched.end(), [](const DispatchedEdit &a, const DispatchedEdit &b) {
-        return a.editEpoch != b.editEpoch ? a.editEpoch < b.editEpoch : a.path < b.path;
+        return a.editEpoch != b.editEpoch ? a.editEpoch < b.editEpoch : a.flagKey < b.flagKey;
     });
 
     QVector<AppCore::TrackFlagEdit> edits;
     edits.reserve(dispatched.size());
     for (const auto &entry : dispatched) {
-        auto it = m_pendingFlagEdits.find(qMakePair(entry.path, flag));
+        auto it = m_pendingFlagEdits.find(qMakePair(entry.flagKey, flag));
         if (it == m_pendingFlagEdits.end()) continue;
         it->inFlight = true;
         it->inFlightValue = entry.value;
         it->inFlightEpoch = entry.editEpoch;
-        edits.push_back({entry.path, entry.value});
+        edits.push_back({
+            it->path.isEmpty() ? entry.flagKey : it->path,
+            entry.value,
+            it->ownerKey,
+            it->recordingId,
+            it->extensionListingId,
+            it->queueOccurrenceId,
+        });
     }
     if (edits.isEmpty()) return;
 
@@ -7385,7 +7438,7 @@ void MainWindow::dispatchTrackFlagBatch(const QString &flag)
                         bool anyFailed = false;
                         for (qsizetype i = 0; i < dispatched.size(); ++i) {
                             const auto &entry = dispatched.at(i);
-                            const auto key = qMakePair(entry.path, flag);
+                            const auto key = qMakePair(entry.flagKey, flag);
                             auto active = receiver->m_pendingFlagEdits.find(key);
                             if (active == receiver->m_pendingFlagEdits.end()) continue;
                             active->inFlight = false;
@@ -7395,13 +7448,13 @@ void MainWindow::dispatchTrackFlagBatch(const QString &flag)
                                     const std::optional<bool> rollback = active->confirmed;
                                     receiver->m_pendingFlagEdits.erase(active);
                                     if (rollback.has_value()) {
-                                        receiver->m_trackFlags[entry.path][flag] = *rollback;
+                                        receiver->m_trackFlags[entry.flagKey][flag] = *rollback;
                                     } else {
-                                        auto byPath = receiver->m_trackFlags.find(entry.path);
-                                        if (byPath != receiver->m_trackFlags.end()) {
-                                            byPath->remove(flag);
-                                            if (byPath->isEmpty()) {
-                                                receiver->m_trackFlags.erase(byPath);
+                                        auto byKey = receiver->m_trackFlags.find(entry.flagKey);
+                                        if (byKey != receiver->m_trackFlags.end()) {
+                                            byKey->remove(flag);
+                                            if (byKey->isEmpty()) {
+                                                receiver->m_trackFlags.erase(byKey);
                                             }
                                         }
                                     }
@@ -7412,12 +7465,20 @@ void MainWindow::dispatchTrackFlagBatch(const QString &flag)
                             active->confirmed = entry.value;
                             const auto committed = ++receiver->m_flagWriteEpoch;
                             const bool hasFollowUp = active->desired != active->confirmed;
-                            for (const auto &changed : results.at(i).changedPaths) {
-                                auto &write = receiver->m_trackFlagWrites[changed][flag];
-                                if (entry.editEpoch < write.edit) continue;
-                                write = {entry.editEpoch, committed};
-                                if (changed == entry.path && hasFollowUp) continue;
-                                receiver->m_trackFlags[changed][flag] = entry.value;
+                            if (entry.serviceTrack) {
+                                auto &write = receiver->m_trackFlagWrites[entry.flagKey][flag];
+                                if (entry.editEpoch >= write.edit) {
+                                    write = {entry.editEpoch, committed};
+                                    if (!hasFollowUp) receiver->m_trackFlags[entry.flagKey][flag] = entry.value;
+                                }
+                            } else {
+                                for (const auto &changed : results.at(i).changedPaths) {
+                                    auto &write = receiver->m_trackFlagWrites[changed][flag];
+                                    if (entry.editEpoch < write.edit) continue;
+                                    write = {entry.editEpoch, committed};
+                                    if (changed == entry.flagKey && hasFollowUp) continue;
+                                    receiver->m_trackFlags[changed][flag] = entry.value;
+                                }
                             }
                             if (!hasFollowUp) {
                                 receiver->m_pendingFlagEdits.erase(active);
@@ -8435,6 +8496,16 @@ void MainWindow::showStorageError(const QString &message)
     showStorageError(classified);
 }
 
+QString MainWindow::trackFlagKey(const Track &track) const
+{
+    return trackFlagCacheKey(track, m_core ? m_core->serviceRouting().get() : nullptr);
+}
+
+std::optional<bool> MainWindow::cachedTrackFlag(const Track &track, const QString &flag) const
+{
+    return cachedTrackFlag(trackFlagKey(track), flag);
+}
+
 std::optional<bool> MainWindow::cachedTrackFlag(const QString &path, const QString &flag) const
 {
     const auto byPath = m_trackFlags.constFind(path);
@@ -8479,13 +8550,13 @@ void MainWindow::loadTrackAnnotations(const QVector<Track> &tracks, QObject *con
         return;
     }
     const auto writeEpoch = m_flagWriteEpoch;
-    QStringList requestedPaths;
-    requestedPaths.reserve(tracks.size());
+    QStringList requestedKeys;
+    requestedKeys.reserve(tracks.size());
     for (const auto &track : tracks) {
-        if (!track.path.isEmpty()) requestedPaths.push_back(track.path);
+        if (!track.path.isEmpty()) requestedKeys.push_back(trackFlagKey(track));
     }
     m_libraryReader->trackFlags(receiver, revision, tracks,
-        [this, context, revision, writeEpoch, requestedPaths = std::move(requestedPaths)](auto result) {
+        [this, context, revision, writeEpoch, requestedKeys = std::move(requestedKeys)](auto result) {
             const auto current = m_annotationLoads.constFind(context);
             if (current == m_annotationLoads.cend() || current->revision != revision) {
                 return;
@@ -8497,8 +8568,8 @@ void MainWindow::loadTrackAnnotations(const QVector<Track> &tracks, QObject *con
                 Async::Error err = result.error;
                 if (err.operation.isEmpty()) err.operation = QStringLiteral("track_flags");
                 Async::recordDiagnostic(QStringLiteral("track_flags"), err);
-                const bool hadConfirmed = std::ranges::any_of(requestedPaths, [this](const QString &path) {
-                    return m_trackFlags.contains(path);
+                const bool hadConfirmed = std::ranges::any_of(requestedKeys, [this](const QString &key) {
+                    return m_trackFlags.contains(key);
                 });
                 if (context == m_queueAnnotationRequests) {
                     m_queueAnnotationError = err;

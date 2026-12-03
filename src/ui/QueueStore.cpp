@@ -32,11 +32,12 @@ void QueueStore::updateTrackRating(const QString &path, int rating0To100, bool h
     // (which drops scroll position and selection in the queue views).
     for (int row = 0; row < m_tracks.size(); ++row) {
         Track &track = m_tracks[row];
-        const bool pathMatch = !path.isEmpty() && track.path == path;
         const bool subjectMatch = !recordingSubject.isEmpty() && track.localCatalogue
             && (track.localCatalogue->recording == recordingSubject
                 || track.localCatalogue->canonicalRecording == recordingSubject
                 || track.localCatalogue->observedRecording == recordingSubject);
+        const bool pathMatch = !path.isEmpty() && track.path == path
+            && (!track.hasServiceSource() || recordingSubject.isEmpty());
         if (!pathMatch && !subjectMatch) {
             continue;
         }

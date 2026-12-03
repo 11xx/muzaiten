@@ -844,8 +844,14 @@ void RatingSyncController::applyPresentedControls()
     if (track.hasServiceSource() && !ratingConflict && activeScore && m_window.m_player) {
         const Track live = m_window.m_player->currentTrack();
         const int confirmed = static_cast<int>(*activeScore);
-        if (live.path == track.path && live.effectiveRating0To100 != confirmed) {
-            m_window.m_player->updateTrackRating(track.path, confirmed, true);
+        const QString recSubject = QString::fromStdString(view.subject);
+        const bool sameOccurrence = (!track.queueOccurrenceId.isEmpty() && live.queueOccurrenceId == track.queueOccurrenceId)
+            || (!recSubject.isEmpty() && live.localCatalogue
+                && (live.localCatalogue->recording == recSubject
+                    || live.localCatalogue->canonicalRecording == recSubject
+                    || live.localCatalogue->observedRecording == recSubject));
+        if (sameOccurrence && live.path == track.path && live.effectiveRating0To100 != confirmed) {
+            m_window.m_player->updateTrackRating(track.path, confirmed, true, recSubject);
         }
     }
 }

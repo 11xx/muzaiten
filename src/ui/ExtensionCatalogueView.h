@@ -41,7 +41,7 @@ public:
 
     void setSettingsAccessors(std::function<QString(const QString &)> getter,
                               std::function<void(const QString &, const QString &)> setter);
-    void setRatingLookup(std::function<QHash<QString, std::pair<int, QString>>(const QStringList &mediaPaths)> lookup);
+    void setRatingLookup(std::function<QHash<QString, std::pair<int, QString>>(const QVector<Track> &tracks)> lookup);
     void updateTrackRating(const QString &mediaPath, const QString &recordingSubject,
                            int rating0To100, bool hasUserRating);
     void setPlayingTrackPath(const QString &mediaPath);
@@ -230,7 +230,7 @@ private:
     QPointer<ArtworkCache> m_cache;
     std::function<QString(const QString &)> m_getSetting;
     std::function<void(const QString &, const QString &)> m_setSetting;
-    std::function<QHash<QString, std::pair<int, QString>>(const QStringList &)> m_ratingLookup;
+    std::function<QHash<QString, std::pair<int, QString>>(const QVector<Track> &)> m_ratingLookup;
     bool m_prefsLoaded = false;
 
     QUuid m_route;

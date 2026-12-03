@@ -8,6 +8,7 @@
 
 #include "core/MediaRef.h"
 #include "core/TrackDisplay.h"
+#include "extensions/ServiceRouting.h"
 #include "runtime/CoreClient.h"
 #include "scanner/ArtworkCache.h"
 
@@ -1111,7 +1112,7 @@ void ExtensionCatalogueView::setSettingsAccessors(std::function<QString(const QS
     loadPreferences();
 }
 
-void ExtensionCatalogueView::setRatingLookup(std::function<QHash<QString, std::pair<int, QString>>(const QStringList &mediaPaths)> lookup)
+void ExtensionCatalogueView::setRatingLookup(std::function<QHash<QString, std::pair<int, QString>>(const QVector<Track> &tracks)> lookup)
 {
     m_ratingLookup = std::move(lookup);
 }
@@ -1134,24 +1135,24 @@ QHash<QString, std::pair<int, QString>> ExtensionCatalogueView::lookupRatingsFor
     const QVector<Item> &items, const QVector<int> &rows) const
 {
     if (!m_ratingLookup || items.isEmpty()) return {};
-    QStringList paths;
+    QVector<Track> tracks;
     if (rows.isEmpty()) {
-        paths.reserve(items.size());
+        tracks.reserve(items.size());
         for (const auto &it : items) {
-            const QString uri = MediaRef{m_extension, it.source.ref.key}.toUri();
-            if (!uri.isEmpty()) paths.append(uri);
+            Track t = trackFromCatalogueItem(it);
+            if (!t.path.isEmpty()) tracks.append(std::move(t));
         }
     } else {
-        paths.reserve(rows.size());
+        tracks.reserve(rows.size());
         for (const int r : rows) {
             if (r >= 0 && r < items.size()) {
-                const QString uri = MediaRef{m_extension, items.at(r).source.ref.key}.toUri();
-                if (!uri.isEmpty()) paths.append(uri);
+                Track t = trackFromCatalogueItem(items.at(r));
+                if (!t.path.isEmpty()) tracks.append(std::move(t));
             }
         }
     }
-    if (paths.isEmpty()) return {};
-    return m_ratingLookup(paths);
+    if (tracks.isEmpty()) return {};
+    return m_ratingLookup(tracks);
 }
 
 CatalogueTrackRow ExtensionCatalogueView::buildTrackRow(
@@ -1173,7 +1174,9 @@ CatalogueTrackRow ExtensionCatalogueView::buildTrackRow(
     }
     row.mediaKey = MediaRef{m_extension, item.source.ref.key}.toUri();
     row.playable = isPlayableTrack(item);
-    if (const auto it = ratings.constFind(row.mediaKey); it != ratings.cend()) {
+    const auto routing = m_client ? m_client->serviceRouting() : nullptr;
+    const QString ratingKey = trackFlagCacheKey(trackFromCatalogueItem(item), routing.get());
+    if (const auto it = ratings.constFind(ratingKey); it != ratings.cend()) {
         row.rating0To100 = it.value().first;
         row.hasUserRating = row.rating0To100 >= 0;
         row.recordingSubject = it.value().second;

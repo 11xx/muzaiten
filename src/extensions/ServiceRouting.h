@@ -74,6 +74,39 @@ struct ExtensionObservationMatch {
     bool found() const { return !recordingId.empty(); }
 };
 
+// Canonical owner coordinate for extension-backed tracks, caches, patches, and edits.
+// Public coordinates carry an empty account and never match account-scoped coordinates.
+struct ExtensionTrackOwnerKey {
+    QString uri;
+    ExtensionCatalogue::ObservationScope scope = ExtensionCatalogue::ObservationScope::Account;
+    QString extension;
+    QString account;
+
+    bool valid() const
+    {
+        if (uri.isEmpty() || extension.isEmpty()) return false;
+        if (scope == ExtensionCatalogue::ObservationScope::Public)
+            return account.isEmpty();
+        return !account.isEmpty();
+    }
+    bool isPublic() const { return scope == ExtensionCatalogue::ObservationScope::Public; }
+    bool operator==(const ExtensionTrackOwnerKey &) const = default;
+    QString cacheKey() const
+    {
+        const QString scopeTag = scope == ExtensionCatalogue::ObservationScope::Public
+            ? QStringLiteral("0")
+            : QStringLiteral("1");
+        return QStringLiteral("ext-owner|") + scopeTag + QLatin1Char('|') + extension
+            + QLatin1Char('|') + (scope == ExtensionCatalogue::ObservationScope::Public ? QString{} : account)
+            + QLatin1Char('|') + uri;
+    }
+};
+
+inline size_t qHash(const ExtensionTrackOwnerKey &key, size_t seed = 0) noexcept
+{
+    return qHashMulti(seed, key.uri, static_cast<int>(key.scope), key.extension, key.account);
+}
+
 // Immutable snapshot of manifest-declared service routing built by ExtensionHost.
 class ServiceRoutingTable final {
 public:
@@ -134,6 +167,14 @@ private:
     QHash<QString, QVector<qsizetype>> m_actionDisabledByService;
     QHash<QString, QString> m_preferredRoutes;
 };
+
+std::optional<ExtensionTrackOwnerKey> extensionTrackOwnerKey(
+    const Track &track,
+    const ServiceRoutingTable *routing = nullptr,
+    const ServiceRouteResult *resolvedRoute = nullptr);
+
+QString trackFlagCacheKey(const Track &track, const ServiceRoutingTable *routing = nullptr);
+QString extensionAlbumCacheKey(const ExtensionTrackOwnerKey &owner, const QString &albumKey);
 
 ExtensionObservationMatch resolveExtensionObservation(
     const muzaiten::domain::CoreStore &core,

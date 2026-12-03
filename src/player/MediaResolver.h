@@ -155,6 +155,7 @@ struct PlayableSource {
     QString listingId;
     QString connectionId;
     qint64 connectionGeneration = 0;
+    bool publicScope = false;
     // Live identity of the resolved queue source, including unleased media.
     QString mediaPath, queueOccurrenceId;
 };

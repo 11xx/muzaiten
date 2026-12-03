@@ -164,7 +164,10 @@ SourceAvailability populateServiceAvailability(
                 const QString ownerAccount = owner ? QString::fromStdString(owner->account) : QString{};
                 const QString instance = address->instance ? QString::fromStdString(*address->instance) : QString{};
                 const auto routed = routing.routeAccountListing(service, key, ownerExt, ownerAccount, instance);
-                const bool extensionOwned = ownerAccount == ExtensionCatalogue::extensionOwnerAccountToken
+                const bool isLegacyMedia = (ownerAccount == QLatin1String("media")
+                    || (ownerExt.isEmpty() && ownerAccount.isEmpty()))
+                    && (instance.isEmpty() || instance == service + QLatin1String("/media/recording/recording"));
+                const bool extensionOwned = (ownerAccount == ExtensionCatalogue::extensionOwnerAccountToken || isLegacyMedia)
                     && routed.connectionId.isEmpty();
                 if (routed.status != ServiceRouteResult::Status::Routed
                     || (routed.connectionId.isEmpty() && !extensionOwned)) continue;

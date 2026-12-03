@@ -15,6 +15,7 @@
 #include "core/Playlist.h"
 #include "core/Track.h"
 #include "core/ScanRoot.h"
+#include "extensions/ServiceRouting.h"
 #include "playback/PlaybackTypes.h"
 #include "scanner/ArtworkCache.h"
 #include "ui/AudioAnalysisData.h"
@@ -139,6 +140,8 @@ private:
     void showStorageError(const QString &message);
     void loadTrackAnnotations(const QVector<Track> &tracks, QObject *context);
     void loadTrackAnnotationsForPaths(const QStringList &paths, QObject *context);
+    QString trackFlagKey(const Track &track) const;
+    std::optional<bool> cachedTrackFlag(const Track &track, const QString &flag) const;
     std::optional<bool> cachedTrackFlag(const QString &path, const QString &flag) const;
     void readArtistTracks(const QString &artist, const QStringList &albums,
                           std::function<void(QVector<Track>)> done);
@@ -339,7 +342,7 @@ private:
     void requestExtensionTrackThumbnailFromHost(const QString &extId, const QString &connId,
                                                 const QString &artRef, const QString &sha256,
                                                 std::function<void(QImage)> done);
-    QHash<QString, std::pair<int, QString>> lookupExtensionTrackRatings(const QStringList &mediaPaths) const;
+    QHash<QString, std::pair<int, QString>> lookupExtensionTrackRatings(const QVector<Track> &tracks) const;
     void sendExtensionTrackFeedback(const QString &extensionId, const QString &itemKey, const QString &feedback);
     void refreshExtensionQueueCapabilities();
     PlaylistMirrorChoice promptPlaylistMirror(int trackCount);
@@ -532,6 +535,12 @@ private:
         quint64 committed = 0;
     };
     struct PendingFlagEdit {
+        QString path;
+        std::optional<ExtensionTrackOwnerKey> ownerKey;
+        QString recordingId;
+        QString extensionListingId;
+        QString queueOccurrenceId;
+        bool serviceTrack = false;
         std::optional<bool> confirmed;
         bool desired = false;
         bool inFlight = false;

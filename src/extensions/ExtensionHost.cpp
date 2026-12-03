@@ -271,12 +271,15 @@ public:
         struct CheckedPublicProvenance {
             ExtensionCatalogue::Reference subjectRef;
             ExtensionCatalogue::Reference listingRef;
+            QString title;
+            std::optional<quint64> durationMs;
+            QString released;
+            QVector<ExtensionCatalogue::Credit> credits;
             QVector<QString> subjectIdentifiers;
             QVector<QString> listingIdentifiers;
-            std::optional<ExtensionCatalogue::Reference> artistRef;
         };
-        QHash<QString, CheckedPublicProvenance> publicProvenance;
-        QVector<QString> publicProvenanceOrder;
+        QHash<ExtensionTrackOwnerKey, CheckedPublicProvenance> publicProvenance;
+        QVector<ExtensionTrackOwnerKey> publicProvenanceOrder;
         QTimer *disableStopTimer = nullptr;
     };
     struct CataloguePending {
@@ -2019,6 +2022,16 @@ public:
                 Entry::CheckedPublicProvenance prov;
                 prov.subjectRef = item.source.ref;
                 prov.listingRef = {listingService, item.source.ref.item, item.source.ref.key};
+                if (const auto *t = std::get_if<QString>(&item.fields.title))
+                    prov.title = plainText(*t);
+                if (prov.title.isEmpty()) {
+                    if (const auto *n = std::get_if<QString>(&item.fields.name))
+                        prov.title = plainText(*n);
+                }
+                if (const auto *dur = std::get_if<quint64>(&item.fields.durationMs); dur && *dur > 0)
+                    prov.durationMs = *dur;
+                if (const auto *rel = std::get_if<QString>(&item.fields.released))
+                    prov.released = rel->trimmed();
                 if (const auto *ids = std::get_if<QVector<QString>>(&item.fields.identifiers)) {
                     for (const QString &raw : *ids) {
                         if (const auto norm = muzaiten::musicdata::normalizeIdentifier(raw.toStdString(), false))
@@ -2027,22 +2040,30 @@ public:
                 }
                 if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
                     for (const auto &credit : *credits) {
+                        const QString name = plainText(credit.name);
+                        if (name.isEmpty()) continue;
+                        Credit cleaned;
+                        cleaned.name = name;
+                        cleaned.join = credit.join;
                         if (credit.artist && credit.artist->reportedScope == ReportedScope::Public
                             && services.contains(credit.artist->ref.service)
                             && muzaiten::musicdata::matchesRegisteredServiceKey(
                                 credit.artist->ref.service.toStdString(),
                                 credit.artist->ref.item.toStdString(),
                                 credit.artist->ref.key.toStdString())) {
-                            prov.artistRef = credit.artist->ref;
-                            break;
+                            cleaned.artist = Source{credit.artist->ref, ReportedScope::Public};
                         }
+                        prov.credits.append(std::move(cleaned));
                     }
                 }
-                const QString key = item.source.ref.key;
+                const QString uri = MediaRef{entry->manifest.status.id, item.source.ref.key}.toUri();
+                if (uri.isEmpty()) return;
+                const ExtensionTrackOwnerKey key{
+                    uri, ObservationScope::Public, entry->manifest.status.id, {}};
                 if (!entry->publicProvenance.contains(key)) {
                     constexpr qsizetype maxProvenanceEntries = 4096;
                     while (entry->publicProvenanceOrder.size() >= maxProvenanceEntries) {
-                        const QString evicted = entry->publicProvenanceOrder.takeFirst();
+                        const ExtensionTrackOwnerKey evicted = entry->publicProvenanceOrder.takeFirst();
                         entry->publicProvenance.remove(evicted);
                     }
                     entry->publicProvenanceOrder.append(key);
@@ -4169,7 +4190,9 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
     const Impl::Entry *hostEntry = d->find(ref->extensionId);
     const Impl::Entry::CheckedPublicProvenance *checkedProv = nullptr;
     if (hostEntry) {
-        if (const auto provIt = hostEntry->publicProvenance.constFind(ref->item);
+        const ExtensionTrackOwnerKey pubKey{
+            ref->toUri(), ObservationScope::Public, ref->extensionId, {}};
+        if (const auto provIt = hostEntry->publicProvenance.constFind(pubKey);
             provIt != hostEntry->publicProvenance.cend()) {
             checkedProv = &provIt.value();
         }
@@ -4199,13 +4222,14 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
         validatedAccount = *active;
     }
 
-    const bool explicitAccountListing = track.extensionListing && track.extensionListing->accountScoped;
-    const bool provedByCatalogue = registeredCoords && !explicitAccountListing && checkedProv
+    const bool explicitPublicListing = track.extensionListing && !track.extensionListing->accountScoped;
+    const bool provedByCatalogue = registeredCoords && explicitPublicListing
+        && track.extensionConnectionId.isEmpty()
+        && checkedProv
         && checkedProv->subjectRef == refs.subjectRef
         && checkedProv->listingRef == refs.listingRef;
-    const bool provedByDirectRegisteredTuple = registeredCoords && !explicitAccountListing
+    const bool provedByDirectRegisteredTuple = registeredCoords && explicitPublicListing
         && track.extensionConnectionId.isEmpty()
-        && track.extensionListing && !track.extensionListing->accountScoped
         && track.extensionListing->service == refs.subjectRef.service
         && track.extensionListing->service == refs.listingRef.service
         && track.extensionListing->key == ref->item;
@@ -4235,68 +4259,83 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
     item.source.ref = refs.subjectRef;
     item.source.reportedScope = scope == ObservationScope::Public ? ReportedScope::Public : ReportedScope::Account;
 
-    const QString title = plainText(track.title);
-    item.fields.title = title.isEmpty() ? ref->item : title;
-    if (track.durationMs > 0) item.fields.durationMs = static_cast<quint64>(track.durationMs);
+    if (provedByCatalogue) {
+        // Public catalogue evidence takes every field exclusively from the checked public
+        // catalogue source so unproved or account-scoped playback fields never leak publicly.
+        item.fields.title = checkedProv->title.isEmpty() ? ref->item : checkedProv->title;
+        if (checkedProv->durationMs && *checkedProv->durationMs > 0)
+            item.fields.durationMs = *checkedProv->durationMs;
+        if (!checkedProv->credits.isEmpty())
+            item.fields.credits = checkedProv->credits;
+        if (!checkedProv->released.isEmpty())
+            item.fields.released = checkedProv->released;
+        if (!checkedProv->subjectIdentifiers.isEmpty()) {
+            std::set<std::string> sortedIds;
+            for (const QString &id : checkedProv->subjectIdentifiers)
+                sortedIds.insert(id.toStdString());
+            QVector<QString> ids;
+            ids.reserve(static_cast<qsizetype>(sortedIds.size()));
+            for (const std::string &id : sortedIds) ids.append(QString::fromStdString(id));
+            item.fields.identifiers = std::move(ids);
+        }
+    } else {
+        const QString title = plainText(track.title);
+        item.fields.title = title.isEmpty() ? ref->item : title;
+        if (track.durationMs > 0) item.fields.durationMs = static_cast<quint64>(track.durationMs);
 
-    const QString artist = plainText(track.artistName);
-    if (!artist.isEmpty()) {
-        Credit credit;
-        credit.name = artist;
-        const QString artistKey = track.extensionArtistKey.trimmed();
-        if (!artistKey.isEmpty() && !artistKey.startsWith(QLatin1String("name-"))) {
-            const auto artistServiceItem = ext ? ext->serviceItemFor(u"artist") : std::nullopt;
-            if (scope == ObservationScope::Public) {
-                if (provedByCatalogue && checkedProv->artistRef && checkedProv->artistRef->key == artistKey) {
-                    credit.artist = Source{*checkedProv->artistRef, ReportedScope::Public};
-                } else if (artistServiceItem && ext && ext->services.contains(artistServiceItem->service)
-                           && muzaiten::musicdata::matchesRegisteredServiceKey(
-                               artistServiceItem->service.toStdString(),
-                               artistServiceItem->item.toStdString(),
-                               artistKey.toStdString())) {
+        const QString artist = plainText(track.artistName);
+        if (!artist.isEmpty()) {
+            Credit credit;
+            credit.name = artist;
+            const QString artistKey = track.extensionArtistKey.trimmed();
+            if (!artistKey.isEmpty() && !artistKey.startsWith(QLatin1String("name-"))) {
+                const auto artistServiceItem = ext ? ext->serviceItemFor(u"artist") : std::nullopt;
+                if (scope == ObservationScope::Public) {
+                    if (artistServiceItem && ext && ext->services.contains(artistServiceItem->service)
+                        && muzaiten::musicdata::matchesRegisteredServiceKey(
+                            artistServiceItem->service.toStdString(),
+                            artistServiceItem->item.toStdString(),
+                            artistKey.toStdString())) {
+                        credit.artist = Source{{artistServiceItem->service, artistServiceItem->item, artistKey},
+                                               ReportedScope::Public};
+                    }
+                } else if (artistServiceItem && !artistServiceItem->service.isEmpty() && !artistServiceItem->item.isEmpty()) {
                     credit.artist = Source{{artistServiceItem->service, artistServiceItem->item, artistKey},
-                                           ReportedScope::Public};
+                                           ReportedScope::Account};
                 }
-            } else if (artistServiceItem && !artistServiceItem->service.isEmpty() && !artistServiceItem->item.isEmpty()) {
-                credit.artist = Source{{artistServiceItem->service, artistServiceItem->item, artistKey},
-                                       ReportedScope::Account};
+            }
+            item.fields.credits = QVector<Credit>{std::move(credit)};
+        }
+
+        const QString date = track.date.trimmed();
+        if (!date.isEmpty()) {
+            static const QRegularExpression isoDateRe(QStringLiteral(R"(^\d{4}(?:-\d{2}(?:-\d{2})?)?$)"));
+            if (isoDateRe.match(date).hasMatch()) {
+                const int year = date.first(4).toInt();
+                const int month = date.size() >= 7 ? date.sliced(5, 2).toInt() : 1;
+                const int day = date.size() == 10 ? date.last(2).toInt() : 1;
+                if (QDate::isValid(year, month, day))
+                    item.fields.released = date;
             }
         }
-        item.fields.credits = QVector<Credit>{std::move(credit)};
-    }
 
-    const QString date = track.date.trimmed();
-    if (!date.isEmpty()) {
-        static const QRegularExpression isoDateRe(QStringLiteral(R"(^\d{4}(?:-\d{2}(?:-\d{2})?)?$)"));
-        if (isoDateRe.match(date).hasMatch()) {
-            const int year = date.first(4).toInt();
-            const int month = date.size() >= 7 ? date.sliced(5, 2).toInt() : 1;
-            const int day = date.size() == 10 ? date.last(2).toInt() : 1;
-            if (QDate::isValid(year, month, day))
-                item.fields.released = date;
+        std::set<std::string> sortedIds;
+        const QString rawIsrc = track.isrc.trimmed();
+        if (!rawIsrc.isEmpty() && rawIsrc.size() <= 32 && !rawIsrc.contains(QLatin1String("://"))) {
+            const std::string candidate = rawIsrc.startsWith(QLatin1String("isrc:"), Qt::CaseInsensitive)
+                ? rawIsrc.toStdString()
+                : ("isrc:" + rawIsrc.toStdString());
+            if (const auto normalized = muzaiten::musicdata::normalizeIdentifier(candidate, false);
+                normalized && normalized->starts_with("isrc:")) {
+                sortedIds.insert(*normalized);
+            }
         }
-    }
-
-    std::set<std::string> sortedIds;
-    const QString rawIsrc = track.isrc.trimmed();
-    if (!rawIsrc.isEmpty() && rawIsrc.size() <= 32 && !rawIsrc.contains(QLatin1String("://"))) {
-        const std::string candidate = rawIsrc.startsWith(QLatin1String("isrc:"), Qt::CaseInsensitive)
-            ? rawIsrc.toStdString()
-            : ("isrc:" + rawIsrc.toStdString());
-        if (const auto normalized = muzaiten::musicdata::normalizeIdentifier(candidate, false);
-            normalized && normalized->starts_with("isrc:")) {
-            sortedIds.insert(*normalized);
+        if (!sortedIds.empty()) {
+            QVector<QString> ids;
+            ids.reserve(static_cast<qsizetype>(sortedIds.size()));
+            for (const std::string &id : sortedIds) ids.append(QString::fromStdString(id));
+            item.fields.identifiers = std::move(ids);
         }
-    }
-    if (provedByCatalogue) {
-        for (const QString &id : checkedProv->subjectIdentifiers)
-            sortedIds.insert(id.toStdString());
-    }
-    if (!sortedIds.empty()) {
-        QVector<QString> ids;
-        ids.reserve(static_cast<qsizetype>(sortedIds.size()));
-        for (const std::string &id : sortedIds) ids.append(QString::fromStdString(id));
-        item.fields.identifiers = std::move(ids);
     }
 
     PreparedObservation::PlaybackSpec spec;

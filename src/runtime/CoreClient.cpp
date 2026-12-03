@@ -118,8 +118,8 @@ void PlayerClient::clearAll() { m_client.post(CoreCommand{.kind = CoreCommand::K
 void PlayerClient::collapsePlayNext() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::CollapsePlayNext}); }
 void PlayerClient::patchTracksFromMetadata(const QVector<Track> &tracks) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::PatchTracks, .tracks = tracks}); }
 void PlayerClient::markTracksMissing(const QStringList &paths) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::MarkMissing, .paths = paths}); }
-void PlayerClient::updateTrackRating(const QString &path, int rating, bool user)
-{ m_client.post(CoreCommand{.kind = CoreCommand::Kind::UpdateRating, .text = path, .number = rating, .flag = user}); }
+void PlayerClient::updateTrackRating(const QString &path, int rating, bool user, const QString &recordingSubject)
+{ m_client.post(CoreCommand{.kind = CoreCommand::Kind::UpdateRating, .text = path, .subject = recordingSubject, .number = rating, .flag = user}); }
 void PlayerClient::applyRatingSync(const QString &path, int rating)
 { m_client.post(CoreCommand{.kind = CoreCommand::Kind::ApplyRatingSync, .text = path, .number = rating}); }
 void PlayerClient::resetQueue(const QVector<Track> &tracks, int index, int boundary)

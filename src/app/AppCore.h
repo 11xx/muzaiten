@@ -8,6 +8,7 @@
 #include "domain/DomainCoordinator.h"
 #include "domain/PortableCommands.h"
 #include "extensions/ExtensionCatalogue.h"
+#include "extensions/ServiceRouting.h"
 #include "playback/PlaybackTypes.h"
 #include "reco/RadioProfile.h"
 #include "reco/TrackScorer.h"
@@ -278,12 +279,17 @@ public:
     struct TrackFlagEdit {
         QString path;
         bool on = false;
+        std::optional<ExtensionTrackOwnerKey> ownerKey = std::nullopt;
+        QString recordingId = {};
+        QString extensionListingId = {};
+        QString queueOccurrenceId = {};
     };
     struct TrackFlagEditResult {
         QString path;
         bool ok = false;
         QStringList changedPaths;
     };
+    bool setTrackFlagForSong(const Track &track, const QString &flag, bool on, QStringList *changedPaths = nullptr);
     bool setTrackFlagForSong(const QString &trackPath, const QString &flag, bool on, QStringList *changedPaths = nullptr);
     void setTrackFlagForSongAsync(const QString &trackPath, const QString &flag, bool on,
                                   std::function<void(bool, QStringList)> reply);
@@ -628,6 +634,9 @@ private:
         std::function<void()> accepted);
     void historyFailed(const QString &error);
     bool recordSelectedHistoryEvent(std::string kind, const QJsonObject &body);
+    std::string resolveExtensionFlagRecording(const muzaiten::domain::CoreStore &core,
+                                            const ServiceRoutingTable &routing,
+                                            const TrackFlagEdit &edit) const;
     void armPlaybackFingerprintIfNeeded(const Track &track);
     void observePlaybackArtworkEvidence(const ExtensionArtwork::PlaybackImage &cover);
     void admitPlaybackFingerprintEvidence(const QString &mediaUri, quint32 algorithm,
@@ -671,6 +680,7 @@ private:
         QString albumKey;
         QString itemKey;
         QString trackPath;
+        QString attemptKey;
     };
 
     struct DynamicQueueContinuation {
@@ -687,6 +697,8 @@ private:
     };
     QObject m_dynamicQueueOwner;
     QObject m_extensionBackfillOwner;
+    QString m_armedFingerprintUri;
+    std::optional<Track> m_armedFingerprintTrack;
     std::optional<DynamicQueueContinuation> m_dynamicQueueContinuation;
     bool m_settingDynamicQueue = false;
     bool m_queueAutoplay = false;

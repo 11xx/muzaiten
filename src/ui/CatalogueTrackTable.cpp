@@ -380,6 +380,10 @@ public:
     {
         for (int row = 0; row < m_rows.size(); ++row) {
             CatalogueTrackRow &item = m_rows[row];
+            if (!recordingSubject.isEmpty() && !item.recordingSubject.isEmpty()
+                && item.recordingSubject != recordingSubject) {
+                continue;
+            }
             const bool keyMatch = !mediaKey.isEmpty() && item.mediaKey == mediaKey;
             const bool subjectMatch = !recordingSubject.isEmpty() && item.recordingSubject == recordingSubject;
             if (!keyMatch && !subjectMatch) continue;

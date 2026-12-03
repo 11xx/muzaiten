@@ -25,6 +25,7 @@ struct CoreCommand {
     QVector<Track> tracks{};
     QStringList paths{};
     QString text{};
+    QString subject{};
     qint64 number = 0;
     int destination = -1;
     int index = -1;

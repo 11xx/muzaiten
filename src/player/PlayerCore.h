@@ -182,6 +182,8 @@ public:
         bool publicScope = false;
         QString connectionId; // Empty for public scope or connectionless @extension.
     };
+    void patchExtensionIdentity(const ExtensionTrackOwnerKey &ownerKey, const LocalCatalogueIdentity &catalogue,
+                                const QString &listingId);
     void patchExtensionIdentity(const QString &path, const LocalCatalogueIdentity &catalogue, const QString &listingId,
                                 const ExtensionIdentityScope &scope);
     void backfillCurrentTrackDuration(qint64 durationMs);
@@ -216,7 +218,8 @@ public:
     bool mergeExtensionTrackMetadata(const QVector<Track> &updates);
     void markTracksMissing(const QStringList &paths);
     void markTracksPresent(const QStringList &paths);
-    void updateTrackRating(const QString &path, int rating0To100, bool hasUserRating, bool useFileFallback = true);
+    void updateTrackRating(const QString &path, int rating0To100, bool hasUserRating,
+                           bool useFileFallback = true, const QString &recordingSubject = {});
     // After a tag write the file rating equals the user rating; patch all three
     // rating fields. Returns true when the current track was affected.
     bool applyRatingSync(const QString &path, int effectiveRating0To100);
