@@ -3,6 +3,7 @@
 #include "ui/PlaylistView.h"
 #include "ui/ReadFailureBanner.h"
 
+#include "core/MediaRef.h"
 #include "db/PlaylistDatabase.h"
 #include "db/Database.h"
 #include "domain/DomainCommands.h"
@@ -386,6 +387,8 @@ bool playlistItemMatchesRating(const PlaylistItem &item, const QString &path, co
                 || item.localCatalogue->canonicalRecording == recordingSubject
                 || item.localCatalogue->observedRecording == recordingSubject))
             return true;
+        if (!item.recordingId.isEmpty() || item.localCatalogue || isExtensionMedia(item.trackPath))
+            return false;
     }
     return !path.isEmpty() && item.trackPath == path;
 }

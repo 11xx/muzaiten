@@ -629,6 +629,20 @@ QString extensionAlbumCacheKey(const ExtensionTrackOwnerKey &owner, const QStrin
         + QLatin1Char('|') + albumKey;
 }
 
+bool isEffectivePublicCatalogueSource(
+    const ServiceRoutingTable &routing,
+    const QString &extensionId,
+    const ExtensionCatalogue::Source &source)
+{
+    if (source.reportedScope != ExtensionCatalogue::ReportedScope::Public) return false;
+    const auto ext = routing.extension(extensionId);
+    if (!ext || !ext->services.contains(source.ref.service)) return false;
+    return muzaiten::musicdata::matchesRegisteredServiceKey(
+        source.ref.service.toStdString(),
+        source.ref.item.toStdString(),
+        source.ref.key.toStdString());
+}
+
 namespace {
 bool recordingHasPersonalAnnotations(const muzaiten::domain::CoreStore &core,
                                      const std::string &listener,
@@ -938,12 +952,7 @@ std::optional<std::string> resolveCatalogueItemObservation(
     };
 
     const auto ext = routing.extension(session.extension);
-    const bool effectivePublic = item.source.reportedScope == ReportedScope::Public
-        && ext && ext->services.contains(item.source.ref.service)
-        && muzaiten::musicdata::matchesRegisteredServiceKey(
-            item.source.ref.service.toStdString(),
-            item.source.ref.item.toStdString(),
-            item.source.ref.key.toStdString());
+    const bool effectivePublic = isEffectivePublicCatalogueSource(routing, session.extension, item.source);
     if (effectivePublic) {
         if (auto found = lookup(ObservationIdentity::publicCoordinate(item.source.ref, recordKind)))
             return found;

@@ -27,6 +27,7 @@ struct CatalogueTrackRow {
     QString duration;
     qint64 durationMs = 0;
     QString mediaKey;
+    QString ownerKey;
     QString recordingSubject;
     int rating0To100 = StarRating::unset;
     bool hasUserRating = false;
@@ -57,7 +58,7 @@ public:
     void setRowCoverBySourceIndex(int sourceIndex, const QPixmap &pixmap);
     void setRowSubRows(int row, const QVector<TrackSubRow> &subRows);
     void updateTrackRating(const QString &mediaKey, const QString &recordingSubject,
-                           int rating0To100, bool hasUserRating);
+                           int rating0To100, bool hasUserRating, const QString &ownerKey = {});
     void setPlayingMediaKey(const QString &mediaKey);
     void setShowPositionColumn(bool show);
     void setShowAlbumColumn(bool show);

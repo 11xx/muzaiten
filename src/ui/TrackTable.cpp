@@ -326,7 +326,8 @@ public:
     {
         for (int row = 0; row < m_tracks.size(); ++row) {
             const Track &track = m_tracks[row];
-            const bool pathMatch = !path.isEmpty() && track.path == path;
+            const bool pathMatch = !path.isEmpty() && track.path == path
+                && (!track.hasServiceSource() || recordingSubject.isEmpty());
             const bool subjectMatch = !recordingSubject.isEmpty() && track.localCatalogue
                 && (track.localCatalogue->recording == recordingSubject
                     || track.localCatalogue->canonicalRecording == recordingSubject

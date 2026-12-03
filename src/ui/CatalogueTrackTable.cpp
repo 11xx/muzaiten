@@ -376,16 +376,19 @@ public:
     }
 
     void updateRating(const QString &mediaKey, const QString &recordingSubject,
-                      int rating0To100, bool hasUserRating)
+                      int rating0To100, bool hasUserRating, const QString &ownerKey = {})
     {
         for (int row = 0; row < m_rows.size(); ++row) {
             CatalogueTrackRow &item = m_rows[row];
-            if (!recordingSubject.isEmpty() && !item.recordingSubject.isEmpty()
-                && item.recordingSubject != recordingSubject) {
+            const bool subjectMatch = !recordingSubject.isEmpty() && !item.recordingSubject.isEmpty()
+                && item.recordingSubject == recordingSubject;
+            if (!recordingSubject.isEmpty() && !item.recordingSubject.isEmpty() && !subjectMatch) {
                 continue;
             }
-            const bool keyMatch = !mediaKey.isEmpty() && item.mediaKey == mediaKey;
-            const bool subjectMatch = !recordingSubject.isEmpty() && item.recordingSubject == recordingSubject;
+            const bool ownerMismatch = !ownerKey.isEmpty() && !item.ownerKey.isEmpty()
+                && item.ownerKey != ownerKey;
+            const bool keyMatch = !mediaKey.isEmpty() && item.mediaKey == mediaKey && !ownerMismatch
+                && (recordingSubject.isEmpty() || !ownerKey.isEmpty());
             if (!keyMatch && !subjectMatch) continue;
             item.rating0To100 = rating0To100;
             item.hasUserRating = hasUserRating;
@@ -663,10 +666,10 @@ void CatalogueTrackTable::setRowSubRows(int row, const QVector<TrackSubRow> &sub
 }
 
 void CatalogueTrackTable::updateTrackRating(const QString &mediaKey, const QString &recordingSubject,
-                                            int rating0To100, bool hasUserRating)
+                                            int rating0To100, bool hasUserRating, const QString &ownerKey)
 {
     static_cast<CatalogueTrackModel *>(model())->updateRating(mediaKey, recordingSubject,
-                                                              rating0To100, hasUserRating);
+                                                              rating0To100, hasUserRating, ownerKey);
 }
 
 void CatalogueTrackTable::setPlayingMediaKey(const QString &mediaKey)

@@ -8677,7 +8677,9 @@ for raw in sys.stdin:
             QVERIFY(!privIsrcLinks || (privIsrcLinks->matches.empty() && privIsrcLinks->candidates.empty()));
         }
 
-        // 3. Hydrating a fresh public track must not read account-primed cache entries.
+        // 3. Hydrating a fresh public track must not read account-primed cache entries, and playing a public
+        //    track through an authenticated media.resolve must not prime the public metadata cache with
+        //    account-only playback fields.
         Track freshPub;
         freshPub.path = sharedUri;
         freshPub.extensionListing = TrackListingIdentity{
@@ -8688,6 +8690,17 @@ for raw in sys.stdin:
         app.hydrateExtensionTracks(toHydrate);
         QVERIFY2(toHydrate.first().title.isEmpty(), qPrintable(toHydrate.first().title));
         QVERIFY2(toHydrate.first().artistName.isEmpty(), qPrintable(toHydrate.first().artistName));
+
+        QSignalSpy pubBackfilled(&player, &PlayerCore::extensionTrackMetadataBackfilled);
+        player.resetQueue({freshPub});
+        player.playAt(0);
+        QVERIFY(QTest::qWaitFor([&] {
+            return pubBackfilled.size() >= 1 && player.currentTrack().title == u"Account Only Title"_s;
+        }));
+        QVector<Track> rehydratePub{freshPub};
+        app.hydrateExtensionTracks(rehydratePub);
+        QVERIFY2(rehydratePub.first().title.isEmpty(), qPrintable(rehydratePub.first().title));
+        QVERIFY2(rehydratePub.first().artistName.isEmpty(), qPrintable(rehydratePub.first().artistName));
 
         // 4. Even if a public Track carries account-only playback fields, public admission takes fields
         //    strictly from the checked public catalogue source and never emits account-only ISRC/title/credits.
@@ -9410,6 +9423,23 @@ for raw in sys.stdin:
         QVERIFY(!batchRes->value->value(keyA).noLearn);
         QVERIFY(batchRes->value->value(keyB).neverRadio);
         QVERIFY(batchRes->value->value(keyB).noLearn);
+
+        // CatalogueTrackTable rating updates isolate unrated same-URI rows by ownerKey.
+        CatalogueTrackTable catTable;
+        CatalogueTrackRow catRowA;
+        catRowA.sourceIndex = 0;
+        catRowA.mediaKey = sharedUri;
+        catRowA.ownerKey = keyA;
+        CatalogueTrackRow catRowB;
+        catRowB.sourceIndex = 1;
+        catRowB.mediaKey = sharedUri;
+        catRowB.ownerKey = keyB;
+        catTable.setRows({catRowA, catRowB});
+        catTable.updateTrackRating(sharedUri, QString::fromStdString(recA), 80, true, keyA);
+        QCOMPARE(catTable.rowAt(0)->rating0To100, 80);
+        QCOMPARE(catTable.rowAt(0)->recordingSubject, QString::fromStdString(recA));
+        QCOMPARE(catTable.rowAt(1)->rating0To100, StarRating::unset);
+        QVERIFY(catTable.rowAt(1)->recordingSubject.isEmpty());
     }
 
     // Exercises the live MainWindow + QueuePlaylistDiffDialog apply and fork flows across an account switch

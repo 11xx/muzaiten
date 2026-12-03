@@ -104,8 +104,10 @@ std::optional<ExtensionTrackOwnerKey> sourceOwnerKeyForPlayer(const PlayableSour
 {
     using ExtensionCatalogue::ObservationScope;
     using ExtensionCatalogue::extensionOwnerAccountToken;
-    const bool isPublic = source.publicScope
-        || (originTrack.extensionListing && !originTrack.extensionListing->accountScoped);
+    const bool originPublic = originTrack.extensionListing && !originTrack.extensionListing->accountScoped;
+    const bool mismatchedAccountListing = !source.publicScope && !source.listingId.isEmpty()
+        && source.listingId != originTrack.extensionListingId;
+    const bool isPublic = source.publicScope || (originPublic && !mismatchedAccountListing);
     const QString uri = !source.mediaPath.isEmpty() ? source.mediaPath : originTrack.path;
     const auto ref = MediaRef::fromUri(uri);
     const QString extId = !source.extensionId.isEmpty()
@@ -2153,7 +2155,7 @@ void PlayerCore::patchTracksFromMetadata(const QVector<Track> &tracks)
     QHash<QString, Track> byPath;
     byPath.reserve(tracks.size());
     for (const Track &track : tracks) {
-        if (!track.path.isEmpty()) {
+        if (!track.path.isEmpty() && !track.hasServiceSource()) {
             byPath.insert(track.path, track);
         }
     }
@@ -2165,6 +2167,9 @@ void PlayerCore::patchTracksFromMetadata(const QVector<Track> &tracks)
     bool currentTrackChangedAny = false;
     for (int row = 0; row < m_queue.size(); ++row) {
         Track &queuedTrack = m_queue[row];
+        if (queuedTrack.hasServiceSource()) {
+            continue;
+        }
         const auto it = byPath.constFind(queuedTrack.path);
         if (it == byPath.cend() || queuedTrack.localCatalogue) {
             continue;

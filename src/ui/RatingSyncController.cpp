@@ -575,10 +575,23 @@ QString preferenceDescription(const PreferenceView &view)
     return preferenceDescriptionText(view.state, view.value, view.group.conflict());
 }
 
+bool sameListingIdentity(const std::optional<TrackListingIdentity> &a,
+                         const std::optional<TrackListingIdentity> &b)
+{
+    if (a.has_value() != b.has_value()) return false;
+    if (!a) return true;
+    return a->service == b->service && a->key == b->key
+        && a->ownerExtension == b->ownerExtension && a->ownerAccount == b->ownerAccount
+        && a->instance == b->instance && a->accountScoped == b->accountScoped;
+}
+
 bool sameSelection(const Track &a, const Track &b)
 {
     return a.queueOccurrenceId == b.queueOccurrenceId && a.path == b.path
-        && a.localCatalogue == b.localCatalogue && a.localFile == b.localFile;
+        && a.localCatalogue == b.localCatalogue && a.localFile == b.localFile
+        && a.extensionConnectionId == b.extensionConnectionId
+        && sameListingIdentity(a.extensionListing, b.extensionListing)
+        && a.extensionListingId == b.extensionListingId;
 }
 
 QString headValue(const AnnotationHead &head)
@@ -673,10 +686,21 @@ bool RatingSyncController::hasPendingEdits() const
 void RatingSyncController::applyOptimisticRating(Track &track) const
 {
     if (m_pending->edits.empty()) return;
+    const auto routing = m_window.m_core ? m_window.m_core->serviceRouting() : nullptr;
     for (const auto &[key, entry] : m_pending->edits) {
         if (key.kind != EditKind::Rating || entry.isRelease) continue;
-        const bool match = trackMatchesSubject(track, key.subject, m_pending->fileSubjects)
-            || (!track.path.isEmpty() && track.path == entry.track.path);
+        bool match = trackMatchesSubject(track, key.subject, m_pending->fileSubjects);
+        if (!match && !track.path.isEmpty() && track.path == entry.track.path) {
+            if (track.hasServiceSource() || entry.track.hasServiceSource()) {
+                if (!track.localCatalogue) {
+                    const auto trackOwner = extensionTrackOwnerKey(track, routing.get());
+                    const auto entryOwner = extensionTrackOwnerKey(entry.track, routing.get());
+                    match = trackOwner && entryOwner && *trackOwner == *entryOwner;
+                }
+            } else {
+                match = true;
+            }
+        }
         if (!match) continue;
         const auto [displayed, hasUser] = PendingState::displayRatingFor(entry.desired, track.rating0To100);
         track.effectiveRating0To100 = displayed;
@@ -1117,8 +1141,13 @@ void RatingSyncController::applyViews(const Track &target, const EditKey &key, c
                 m_window.m_freeRoamFileExplorer->updateTrackRating(path, displayed, hasUser, /*useFileFallback=*/!coreMode);
             if (m_window.m_searchView)
                 m_window.m_searchView->updateTrackRating(path, displayed, recSubject, persistSearchCache);
-            if (m_window.m_catalogueView)
-                m_window.m_catalogueView->updateTrackRating(path, recSubject, displayed, hasUser);
+            if (m_window.m_catalogueView) {
+                const auto routing = m_window.m_core ? m_window.m_core->serviceRouting() : nullptr;
+                const QString ownerKey = target.hasServiceSource()
+                    ? trackFlagCacheKey(target, routing.get())
+                    : QString{};
+                m_window.m_catalogueView->updateTrackRating(path, recSubject, displayed, hasUser, ownerKey);
+            }
         }
     }
     if (m_presentedSnapshot && m_presentedSnapshot->view

@@ -1118,16 +1118,16 @@ void ExtensionCatalogueView::setRatingLookup(std::function<QHash<QString, std::p
 }
 
 void ExtensionCatalogueView::updateTrackRating(const QString &mediaPath, const QString &recordingSubject,
-                                               int rating0To100, bool hasUserRating)
+                                               int rating0To100, bool hasUserRating, const QString &ownerKey)
 {
     for (const auto &tbl : m_pageTrackTables) {
-        if (tbl) tbl->updateTrackRating(mediaPath, recordingSubject, rating0To100, hasUserRating);
+        if (tbl) tbl->updateTrackRating(mediaPath, recordingSubject, rating0To100, hasUserRating, ownerKey);
     }
     if (m_detailTable) {
-        m_detailTable->updateTrackRating(mediaPath, recordingSubject, rating0To100, hasUserRating);
+        m_detailTable->updateTrackRating(mediaPath, recordingSubject, rating0To100, hasUserRating, ownerKey);
     }
     for (const auto &tbl : m_detailTrackTables) {
-        if (tbl) tbl->updateTrackRating(mediaPath, recordingSubject, rating0To100, hasUserRating);
+        if (tbl) tbl->updateTrackRating(mediaPath, recordingSubject, rating0To100, hasUserRating, ownerKey);
     }
 }
 
@@ -1176,6 +1176,7 @@ CatalogueTrackRow ExtensionCatalogueView::buildTrackRow(
     row.playable = isPlayableTrack(item);
     const auto routing = m_client ? m_client->serviceRouting() : nullptr;
     const QString ratingKey = trackFlagCacheKey(trackFromCatalogueItem(item), routing.get());
+    row.ownerKey = ratingKey;
     if (const auto it = ratings.constFind(ratingKey); it != ratings.cend()) {
         row.rating0To100 = it.value().first;
         row.hasUserRating = row.rating0To100 >= 0;
@@ -1188,7 +1189,11 @@ Track ExtensionCatalogueView::trackFromCatalogueItem(const Item &item) const
 {
     Track track;
     track.path = MediaRef{m_extension, item.source.ref.key}.toUri();
-    if (item.source.reportedScope == ReportedScope::Public) {
+    const auto routing = m_client ? m_client->serviceRouting() : nullptr;
+    const auto ext = routing ? routing->extension(m_extension) : std::nullopt;
+    const bool declaredPublic = item.source.reportedScope == ReportedScope::Public
+        && (!ext || ext->services.isEmpty() || ext->services.contains(item.source.ref.service));
+    if (declaredPublic) {
         if (!item.source.ref.service.isEmpty() && !item.source.ref.key.isEmpty()) {
             track.extensionListing = TrackListingIdentity{
                 .service = item.source.ref.service,

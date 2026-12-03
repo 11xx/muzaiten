@@ -175,6 +175,10 @@ std::optional<ExtensionTrackOwnerKey> extensionTrackOwnerKey(
 
 QString trackFlagCacheKey(const Track &track, const ServiceRoutingTable *routing = nullptr);
 QString extensionAlbumCacheKey(const ExtensionTrackOwnerKey &owner, const QString &albumKey);
+bool isEffectivePublicCatalogueSource(
+    const ServiceRoutingTable &routing,
+    const QString &extensionId,
+    const ExtensionCatalogue::Source &source);
 
 ExtensionObservationMatch resolveExtensionObservation(
     const muzaiten::domain::CoreStore &core,

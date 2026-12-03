@@ -1,5 +1,6 @@
 #include "ui/SearchResultsModel.h"
 
+#include "core/MediaRef.h"
 #include "search/SearchIndex.h"
 #include "search/SearchRecord.h"
 
@@ -28,7 +29,8 @@ bool SearchResultsModel::updateTrackRating(const QString &path, int rating0To100
     bool changed = false;
     for (int row = 0; row < m_results.size(); ++row) {
         Search::SearchRecord &rec = m_results[row].rec;
-        const bool pathMatch = !path.isEmpty() && rec.path == path;
+        const bool pathMatch = !path.isEmpty() && rec.path == path
+            && (!isExtensionMedia(rec.path) || recordingSubject.isEmpty());
         const bool subjectMatch = !recordingSubject.isEmpty() && rec.localCatalogue
             && (rec.localCatalogue->recording == recordingSubject
                 || rec.localCatalogue->canonicalRecording == recordingSubject

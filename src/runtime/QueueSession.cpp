@@ -983,22 +983,30 @@ std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &
         setMember(body, "recording", recording.empty() ? Value{} : stringValue(recording));
         setMember(body, "status", stringValue(!recording.empty() ? "resolved" : track.missing ? "missing" : "unresolved"));
         bool storedPublicListing = false;
+        const bool trackExplicitPublic = track.extensionListing && !track.extensionListing->accountScoped;
+        const bool trackExplicitAccount = (track.extensionListing && track.extensionListing->accountScoped)
+            || !track.extensionConnectionId.isEmpty();
         if (track.localFile) {
             const auto id = track.localFile->id.toStdString();
             if (isHeld(id, "file")) setMember(body, "bound_to", stringValue(id));
         } else if (!extensionListing.empty()) {
             if (auto *core = ensureReader()) {
                 if (const auto rec = core->find(extensionListing); rec && *rec && (*rec)->kind == "listing") {
-                    setMember(body, "bound_to", stringValue(extensionListing));
                     try {
                         const auto listingBody = decodeRecord((*rec)->body);
-                        storedPublicListing = textMember(listingBody, "scope") == "public";
+                        const auto storedScope = textMember(listingBody, "scope");
+                        const bool scopeCompatible = (storedScope == "public" && !trackExplicitAccount)
+                            || (storedScope == "account" && !trackExplicitPublic);
+                        if (scopeCompatible) {
+                            setMember(body, "bound_to", stringValue(extensionListing));
+                            storedPublicListing = storedScope == "public";
+                        }
                     } catch (const CodecError &) {
                     }
                 }
             }
         }
-        const bool publicListing = storedPublicListing || (track.extensionListing && !track.extensionListing->accountScoped);
+        const bool publicListing = storedPublicListing || trackExplicitPublic;
         if (!publicListing && validConnectionTypeId(track.extensionConnectionId)) {
             const auto id = track.extensionConnectionId.toStdString();
             if (isHeld(id, "connection")) setMember(body, "connection", stringValue(id));

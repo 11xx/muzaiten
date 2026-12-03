@@ -43,7 +43,7 @@ public:
                               std::function<void(const QString &, const QString &)> setter);
     void setRatingLookup(std::function<QHash<QString, std::pair<int, QString>>(const QVector<Track> &tracks)> lookup);
     void updateTrackRating(const QString &mediaPath, const QString &recordingSubject,
-                           int rating0To100, bool hasUserRating);
+                           int rating0To100, bool hasUserRating, const QString &ownerKey = {});
     void setPlayingTrackPath(const QString &mediaPath);
     void open(const ExtensionStatus &extension, const ExtensionDestination &destination);
     void resumeOrOpen(const ExtensionStatus &extension, const ExtensionDestination &fallbackDestination);
