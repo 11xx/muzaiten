@@ -18,6 +18,7 @@ opening = 0
 held = {}
 held_art = {}
 staged = {}
+learned_digests = {}
 grants = []
 cache = Path(os.environ["MUZAITEN_EXTENSION_CACHE_DIR"])
 red, blue, green = (221, 37, 62), (31, 86, 211), (18, 154, 91)
@@ -116,8 +117,11 @@ def fetch(request, params):
     else:
         staged[ticket] = (path, ref)
         record(f"staged-count:{len(staged)}")
+    digest = sha256(raw).hexdigest()
+    if ref == "warm-digest":
+        learned_digests[ref] = digest
     send(result(request, ticket=ticket, path=path.name, mime="image/gif" if ref == "unsupported" else "image/png",
-                size=8 * 1024 * 1024 + 1 if ref == "oversize" else len(raw), sha256=sha256(raw).hexdigest()))
+                size=8 * 1024 * 1024 + 1 if ref == "oversize" else len(raw), sha256=digest))
 
 
 def consumed(request, params):
@@ -280,7 +284,10 @@ for line in sys.stdin:
         resolved = {"handle": {"url": audio.as_uri(), "ttl_ms": 600000, "report_context": {}}}
         if ref != "no-art":
             resolved["artwork"] = {"ref": ref}
-            if ref != "digestless":
+            if ref == "warm-digest":
+                if ref in learned_digests:
+                    resolved["artwork"]["sha256"] = learned_digests[ref]
+            elif ref != "digestless":
                 resolved["artwork"]["sha256"] = sha256(picture(ref)).hexdigest()
         send(result(request, **resolved))
     elif msg["type"] == "request" and msg["method"] == "resource.fetch":

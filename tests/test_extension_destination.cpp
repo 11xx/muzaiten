@@ -799,7 +799,9 @@ private slots:
         QVERIFY(!window->findChild<ExtensionCatalogueView *>());
         QVERIFY(!fixture.traffic(amber).contains(u"unexpected-request"_s));
         const auto persistedAccount = replacement->ref;
-        QTRY_COMPARE(cachedCovers(dbPath), 4);
+        // Account 1 caches shared, digestless (admitted under its verified digest), and green;
+        // the rotated account caches its own shared and green renditions after refetching.
+        QTRY_COMPARE(cachedCovers(dbPath), 5);
         QTRY_VERIFY(plays());
         player->stop();
         QVERIFY(showsPixels(barFallback, sidebarFallback));
@@ -837,6 +839,86 @@ private slots:
         qInfo("Current pixels survived an authorized reopen and were revoked on readiness loss, skip and account replacement");
         captureTraffic(fixture, u"i75-head"_s);
         window.reset();
+    }
+
+    // Starts the threaded runtime, helper process, and MainWindow so the full
+    // playback artwork admission and SQLite ArtworkCache reuse path runs end to end.
+    void playbackArtworkWarmupReused()
+    {
+        Fixture fixture;
+        QVERIFY(fixture.install(false, true));
+        const auto dbPath = StoreGeneration::select().artwork();
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; }, threaded);
+        QVERIFY(runtime.start());
+        QVERIFY(fixture.storageReady(runtime));
+        QVERIFY(fixture.connectHelper(runtime, amber, true));
+        const auto account = fixture.status(runtime, amber).connections.first().ref;
+        auto window = runtime.makeWindow();
+        window->resize(1200, 780);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window.get()));
+        QVERIFY(waitForArtworkBudget(runtime));
+
+        auto *bar = window->findChild<PlayerBar *>()->findChild<AlbumArtView *>();
+        auto *sidebar = window->findChild<RightSidebar *>()->findChild<AlbumArtView *>();
+        QVERIFY(bar && sidebar);
+        const auto barFallback = center(bar->pixmap().toImage());
+        const auto sidebarFallback = center(sidebar->pixmap().toImage());
+        for (auto *action : window->findChildren<QAction *>()) {
+            if (action->text() == u"Show queue"_s) { action->trigger(); break; }
+        }
+        auto *screen = window->findChild<QueueScreen *>();
+        QVERIFY(screen && screen->isVisible() && bar->isVisible());
+        auto *table = screen->findChild<QueueTable *>();
+        QVERIFY(table);
+
+        Track warm;
+        warm.path = MediaRef{amber, u"warm-digest"_s}.toUri();
+        warm.title = u"Paper Satellites"_s;
+        warm.artistName = u"Mara Wren"_s;
+        warm.albumTitle = u"Orchard Sessions"_s;
+        warm.extensionConnectionId = account.id;
+        warm.extensionListingId = u"fixture-warm-digest"_s;
+
+        auto *client = runtime.client();
+        auto *player = client->player();
+        const auto activate = [&](int row) {
+            table->setCurrentRow(row);
+            press(table->navigationWidget(), Qt::Key_Return);
+        };
+        const auto showsPixels = [&](const QColor &barColor, const QColor &sidebarColor) {
+            return QTest::qWaitFor([&] {
+                return center(bar->pixmap().toImage()) == barColor && center(sidebar->pixmap().toImage()) == sidebarColor;
+            });
+        };
+        const auto plays = [&] {
+            return client->backend()->state() == PlaybackBackend::State::Playing;
+        };
+
+        player->resetQueue({warm});
+        QTRY_COMPARE(table->rowCount(), 1);
+
+        // First play resolves without a digest, fetches once, verifies the digest, and warms the cache.
+        activate(0);
+        QTRY_VERIFY(plays());
+        QVERIFY(showsPixels(green, green));
+        QVERIFY(!client->snapshot().playbackArtwork.key);
+        QCOMPARE(fixture.traffic(amber).count(u"fetch:warm-digest"_s), 1);
+        QTRY_COMPARE(player->queue().at(0).extensionArtworkSha256.size(), 64);
+
+        // Second play resolves with the learned digest and reuses the warmed Detail rendition without refetching.
+        player->stop();
+        QVERIFY(showsPixels(barFallback, sidebarFallback));
+        activate(0);
+        QTRY_VERIFY(plays());
+        QVERIFY(showsPixels(green, green));
+        QVERIFY(client->snapshot().playbackArtwork.key.has_value());
+        QCOMPARE(fixture.traffic(amber).count(u"fetch:warm-digest"_s), 1);
+        QTRY_COMPARE(cachedCovers(dbPath), 1);
+
+        player->stop();
+        window.reset();
+        QVERIFY(runtime.shutdown());
     }
 
     void artworkCache_data()

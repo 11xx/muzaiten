@@ -2393,6 +2393,9 @@ public:
                 if (!verified.sha256 && reply.value->image.sha256.size() == 32) {
                     verified.sha256 = reply.value->image.sha256;
                 }
+                if (!admission && verified.sha256) {
+                    admission = ExtensionArtwork::cacheKey(cover.session, verified, playbackSize);
+                }
                 if (verified.sha256 && verified.sha256->size() == 32) {
                     emit q->trackThumbnailVerified(cover.session.extension, cover.descriptor.ref,
                                                    QString::fromLatin1(verified.sha256->toHex()));

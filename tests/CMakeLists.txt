@@ -101,7 +101,7 @@ add_test(NAME test_extension_destination COMMAND test_extension_destination jour
     tabSwitchPreservesActiveExtensionPage)
 set_tests_properties(test_extension_destination PROPERTIES
     TIMEOUT 50 ENVIRONMENT "MUZAITEN_DESTINATION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_destination_fixture.py")
-add_test(NAME test_now_playing_artwork COMMAND test_extension_destination nowPlayingArtwork shutdownRetiresPlaybackArtwork)
+add_test(NAME test_now_playing_artwork COMMAND test_extension_destination nowPlayingArtwork playbackArtworkWarmupReused shutdownRetiresPlaybackArtwork)
 set_tests_properties(test_now_playing_artwork PROPERTIES TIMEOUT 50 ENVIRONMENT
     "MUZAITEN_DESTINATION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_destination_fixture.py;MUZAITEN_DEMO_SILENT_AUDIO=1")
 
