@@ -108,12 +108,17 @@ public:
         if (stopped && stopped()) fail(CoreErrorCode::Cancelled, "Local binding read cancelled");
     }
 
+    void require(std::uint64_t bytes) const
+    {
+        checkpoint();
+        if (bytes > maxBytes - count)
+            fail(CoreErrorCode::ResourceRefused, "Local binding byte budget exceeded");
+    }
+
     bool read(int fd, std::uint64_t offset, std::span<char> bytes)
     {
         while (!bytes.empty()) {
-            checkpoint();
-            if (bytes.size() > maxBytes - count)
-                fail(CoreErrorCode::ResourceRefused, "Local binding byte budget exceeded");
+            require(bytes.size());
             const auto size = pread(fd, bytes.data(), bytes.size(), static_cast<off_t>(offset));
             if (size < 0 && errno == EINTR) continue;
             if (size <= 0) return false;
@@ -187,6 +192,7 @@ private:
 std::optional<std::string> sha256(int fd, std::uint64_t offset, std::uint64_t size, ReadBudget &budget,
     FlacHeaderCapture *flacCapture = nullptr)
 {
+    budget.require(size);
     QCryptographicHash hash(QCryptographicHash::Sha256);
     std::array<char, 64 * 1024> buffer;
     while (size > 0) {

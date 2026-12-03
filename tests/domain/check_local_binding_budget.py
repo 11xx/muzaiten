@@ -1,9 +1,11 @@
 """Verify LocalBindingReader::move byte-budget invariants across FLAC, WAV, and ID3 paths.
 
-Takes ~2 s because it drives 10 full DomainCoordinator + ScanPipeline + LocalBindingReader::move
+Takes ~2 s because it drives 11 full DomainCoordinator + ScanPipeline + LocalBindingReader::move
 scenarios against sparse 32 MiB+ fixtures in a single coordinator process to verify:
 - Two-candidate shared move budget witness (cap - 112 ID3 FLAC + cap + 4096 ID3 FLAC)
   qualifies without hitting ReadLimit.
+- Two-candidate shared move refusal witness (65,510-byte ID3 FLAC + cap + 4096 non-FLAC)
+  refuses with ReadLimit before streaming the oversized body.
 - Per-path byte accounting for plain FLAC, WAV (rename and retag), ID3-prefixed FLAC
   under 64 KiB, ID3-prefixed FLAC straddling/over 64 KiB, and over-limit files (plain
   FLAC, ID3-prefixed FLAC, and non-FLAC).
@@ -200,11 +202,22 @@ def main():
         write_id3_flac(staged / "a-first.flac", flac_decoy, total_size=CAP - 112)
         write_id3_flac(staged / "b-second.flac", flac_main, total_size=CAP + 4096)
 
+        # 11. Two-candidate shared move refusal witness:
+        #     65,510-byte ID3-prefixed FLAC + cap + 4096 non-FLAC share one 32 MiB budget.
+        root, staged = setup("shared-id3-non-flac-read-limit")
+        write_bytes(root / "old.flac", flac_main)
+        shared_first_size = 64 * 1024 - 26
+        write_id3_flac(staged / "a-first.flac", flac_decoy, total_size=shared_first_size)
+        shared_non_flac = staged / "b-second.wav"
+        with shared_non_flac.open("wb") as handle:
+            handle.truncate(CAP + 4096)
+        os.utime(shared_non_flac, ns=(WHEN, WHEN))
+
         cases = [
             "wav", "wav-retag", "plain-flac",
             "id3-under-64k", "id3-straddle-64k", "id3-over-64k",
             "over-limit-plain-flac", "over-limit-id3-flac", "over-limit-non-flac",
-            "shared-id3-budget",
+            "shared-id3-budget", "shared-id3-non-flac-read-limit",
         ]
         generation = run(caller, "mint").decode().strip()
         results = json.loads(run(caller, scratch / "profile", generation, "binding-budget", area, *cases))
@@ -224,6 +237,12 @@ def main():
         assert shared["basis"] == "flac-streaminfo-md5/1", shared
         assert shared["bytes"] <= CAP - 8, shared
 
+        # Shared budget refusal: reads the 65,510-byte ID3 FLAC and the 10-byte non-FLAC probe,
+        # then refuses with ReadLimit before streaming the oversized body.
+        shared_limit = results["shared-id3-non-flac-read-limit"]
+        assert shared_limit["status"] == "read-limit", shared_limit
+        assert shared_limit["bytes"] == shared_first_size + 10, shared_limit
+
         # Over-limit ID3-prefixed FLAC reads the 10-byte ID3 prefix plus 42-byte FLAC header (52 bytes).
         assert results["over-limit-id3-flac"]["status"] == "qualified", results["over-limit-id3-flac"]
         assert results["over-limit-id3-flac"]["basis"] == "flac-streaminfo-md5/1", results["over-limit-id3-flac"]
@@ -234,10 +253,9 @@ def main():
         assert results["over-limit-plain-flac"]["basis"] == "flac-streaminfo-md5/1", results["over-limit-plain-flac"]
         assert results["over-limit-plain-flac"]["bytes"] == 42 <= 52, results["over-limit-plain-flac"]
 
-        # Over-limit non-FLAC probes 10 bytes, then hits ReadLimit during the 64 KiB sha256 loop.
-        non_flac_upper = 52 + 511 * 65536
+        # Over-limit non-FLAC probes 10 bytes, then refuses with ReadLimit before streaming the body.
         assert results["over-limit-non-flac"]["status"] == "read-limit", results["over-limit-non-flac"]
-        assert results["over-limit-non-flac"]["bytes"] <= non_flac_upper, results["over-limit-non-flac"]
+        assert results["over-limit-non-flac"]["bytes"] == 10, results["over-limit-non-flac"]
 
         # Files within the binding limit capture FLAC STREAMINFO during the whole-file sha256 pass.
         assert results["wav"]["status"] == "qualified", results["wav"]
