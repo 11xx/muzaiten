@@ -238,7 +238,12 @@ private slots:
                                                 {QStringLiteral("item"), QStringLiteral("recording")},
                                                 {QStringLiteral("key"), QStringLiteral("vid-1")}}},
             {QStringLiteral("subject_kind"), QStringLiteral("recording")},
-            {QStringLiteral("playable"), true},
+            {QStringLiteral("listing"), QJsonObject{
+                {QStringLiteral("service"), QStringLiteral("ytm")},
+                {QStringLiteral("item"), QStringLiteral("recording")},
+                {QStringLiteral("key"), QStringLiteral("vid-1")},
+                {QStringLiteral("playable"), true},
+            }},
             {QStringLiteral("fields"), QJsonObject{
                 {QStringLiteral("title"), QStringLiteral("Sebep")},
                 {QStringLiteral("released"), QStringLiteral("2024")},
@@ -251,6 +256,7 @@ private slots:
                                                     {QStringLiteral("key"), QStringLiteral("MPREb_1")}}},
             }},
             {QStringLiteral("track_number"), 4},
+            {QStringLiteral("disc_number"), 2},
             {QStringLiteral("like_status"), QStringLiteral("like")},
         };
         const QJsonObject reply{
@@ -278,6 +284,8 @@ private slots:
         QVERIFY(item.release.has_value());
         QCOMPARE(item.release->title, QStringLiteral("Single Album"));
         QCOMPARE(item.trackNumber.value_or(0), 4);
+        QCOMPARE(item.discNumber.value_or(0), 2);
+        QCOMPARE(item.playability(), ExtensionCatalogue::Playability::Playable);
         QCOMPARE(item.likeStatus, QStringLiteral("like"));
         const auto *released = std::get_if<QString>(&item.fields.released);
         QVERIFY(released != nullptr);

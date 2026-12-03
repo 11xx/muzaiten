@@ -234,7 +234,8 @@ generation together. A wrong echo is stale. Only defined error codes can reach
 the native caller. The host supplies its own diagnostic wording.
 
 An item has a `ref` of exactly `{service,item,key}`, a `subject_kind` and
-a `fields` object. The service and item use the draft-4 catalogue token
+a `fields` object. `ref` names the described subject and is echoed verbatim
+for `catalogue.detail`. The service and item use the draft-4 catalogue token
 grammars. A helper can use service-specific item tokens. Standard item names
 must match their subject, and `album` maps to `release`. Portable subjects
 are `track`, `recording`, `release`, `release_group`, `artist` and `work`.
@@ -249,31 +250,51 @@ sorted by UTF-8 bytes. Well-formed standard codes use canonical spelling,
 and malformed stated values retain their spelling. Codes describe the
 source observation.
 
-Credits carry `{artist,name,join?}`, with an exact service artist reference
-in `artist`. A service can use its own artist item token, such as `performer`.
-The host preserves that token across pages, credits and contributors. A
-standard non-artist type such as `album` is invalid in an artist credit.
-The reference can add `scope`; omission inherits the item's
-reported scope. A contributor may carry the same kind of reference. An
-artist reference stays unresolved at this boundary. The typed result
-retains the approved helper and live account context. The helper's
-`scope` claim of `public` or `account` is descriptive. Promotion to public
-scope requires documented stable-key evidence. All sources in this host
-interface use account-local scope.
+Credits carry `{name,artist?,join?}` with a non-empty `name` and an optional
+service artist reference in `artist`. A service can use its own artist item
+token, such as `performer`. The host preserves that token across pages,
+credits and contributors. A standard non-artist type such as `album` is
+invalid in an artist credit. An artist reference can add `scope`; omission
+inherits the item's reported scope. A contributor may carry the same kind of
+optional artist reference. When `artist` is omitted, or when an account-scoped
+artist appears inside public evidence, admission keeps the stated credit name
+and assigns a stable local artist holding per subject, slot and exact name.
+The helper's `scope` claim of `public` or `account` is descriptive: promotion
+to public scope requires a service declared in the manifest and a
+`(service,item,key)` matching the pinned service registry for a compatible
+subject kind. Otherwise the observation stays account-scoped.
 
-Items may include `supplier`, listing `form`, `quality` as an array of
-draft-4 rendition objects and `playable` as a boolean or null. Omission or
-null for `playable` gives unknown playability. Renditions describe the
-individual item. An optional `artwork` object carries `ref`, optional
-lowercase 64-digit `sha256`, and optional positive `w` and `h`.
-Only the defined metadata and source fields enter the typed result.
-The helper must keep credentials, stream URLs and account-only personal
-details out of those fields. The host omits raw provider evidence,
-extension payloads and unknown optional members.
+Deliverable `track` and `recording` items carry an optional `listing` object
+of `{service,item,key,scope?,playable?,form?,quality?,identifiers?}`;
+non-deliverable subjects (`release`, `release_group`, `artist`, `work`,
+`playlist`, `genre`, `link`) omit `listing`. `listing.service`, `listing.item`
+and `listing.key` name the delivering listing using the same token grammars,
+rejecting standard non-track item names. `listing.scope` inherits the item's
+reported scope when omitted. `listing.playable` is a boolean or null: omission
+or null gives unknown playability (usable for playback actions), while `false`
+marks an unplayable row. `listing.form` carries a draft-4 listing form fact,
+`listing.quality` carries a draft-4 rendition array fact, and
+`listing.identifiers` carries sorted unique listing-compatible identifiers
+(such as an owning-service shared-key-space identifier). Promotion of a
+listing to public scope requires a public subject, `listing.scope` of
+`public`, a declared registered delivering service, and either a directly
+registered tuple matching the subject or an explicitly stated shared-key-space
+listing identifier matching the subject.
+
+Items may also include `supplier`, `release` (`{title,ref?}`), `track_number`
+(`1..9999`), `disc_number` (`1..999`), `like_status` (`like`, `dislike`,
+`indifferent`), and `artwork` (`ref`, optional lowercase 64-digit `sha256`,
+and optional positive `w` and `h`). Only the defined metadata and source
+fields enter the typed result. The helper must keep credentials, stream URLs
+and account-only personal details out of those fields. The host omits raw
+provider evidence, extension payloads and unknown optional members.
 Invalid required structure, unsupported subject kinds and malformed known
 fields fail the whole result. Text containing a URL delimiter is rejected.
 Native catalogue results stay on the typed application interface. Consumers
-display supplied names, titles and join strings as plain text.
+display supplied names, titles and join strings as plain text, use delivering
+listing keys for playable rows, and use subject refs for navigation, actions
+and detail echoes. "Go to artist" navigation is gated on `credit.artist` and
+its scope.
 
 The host issues its own opaque, single-use continuation for each live
 native navigation. It remembers the helper cursor against the process, grant,
@@ -312,29 +333,34 @@ capability readiness and navigation. Browsing, including helper restart,
 leaves Core untouched.
 
 A prepared observation owns the checked item and exposes its required
-identity lookups. Each lookup uses the approved extension ID, durable local
-account ID, exact service, item token and opaque key, plus subject and record
-kind. Keys stay stable across display-name changes, reconnections and
-process restarts under the same account. A caller supplies the TypeID assignments, evidence ID,
-writer origin and observation time. Missing, invalid or conflicting
-assignments refuse the whole batch.
+identity lookups and local credit slots. Public coordinates use
+`(public, service, item, key, record_kind)`; account coordinates use
+`(account, extension, owner_account, service, item, key, record_kind)`.
+Keys stay stable across display-name changes, reconnections and process
+restarts under the same owner. A caller supplies the TypeID assignments,
+local credit artist assignments, evidence ID, writer origin and observation
+time. Missing, invalid or conflicting assignments refuse the whole batch.
 
-Materialization produces bare subject and artist records, an account-scoped
-listing, and `private-metadata/1` evidence sourced to that listing. The
-listing keeps the exact service and key. Its private instance carries the
-extension, local account, item token and subject kind. An observed supplier
-is carried as the private attribution label. Form and rendition states
-remain on the listing. The observation's fields preserve the stated credit
-sequence, names, join text, identifiers and value states. An omitted
-advisory leaves the value unknown. Sharing excludes the listing and the
-private evidence. The batch contains no accepted catalogue relationships.
+Materialization produces bare subject and linked artist records, local
+artist holdings for unlinked credit slots, an optional listing record when
+the item carries a `listing`, and metadata evidence on the subject. Public
+subjects emit `catalogue-metadata/1` (attaching `attribution.ref` only when
+the listing is also public) and candidate `identified-by` links only for
+identifiers compatible with each entity's kind (plus public linked artists).
+Account-scoped subjects emit `private-metadata/1` sourced to the listing when
+present or to a scoped source key when no listing exists. Form and rendition
+states remain on the listing; non-deliverable items create no synthetic
+listing. Deliverable `recording` and standalone `track` observations share
+`Recording` kind (stripping track-only `medium_format` while keeping stated
+identifiers in metadata) and emit an accepted `listing-of` link from the
+listing to the recording. Sharing excludes account listings and private
+evidence.
 
-Release tracks require ownership, medium and position evidence. The helper
-result lacks those facts, so preparation returns `MissingTrackOwnership`.
-Playlists, genres and links return `BrowseOnly`. Artwork descriptors remain
-with the live checked item. Their temporary handles and claimed digests do
-not establish the durable source and byte evidence required for a portable
-artwork observation. Playability also remains with the checked item.
+Playlists, genres, links and `batch:` detail wrappers return `BrowseOnly`.
+Artwork descriptors remain with the live checked item. Their temporary
+handles and claimed digests do not establish the durable source and byte
+evidence required for a portable artwork observation. Playability also
+remains with the checked item.
 
 An explicit native act calls `CoreClient::admitCatalogue` with the current
 selection and a caller-generated UUID. `ExtensionHost` checks the live route

@@ -193,11 +193,12 @@ def track(key):
                               contributors=[{"name": "North", "artist": item["fields"]["credits"][1]["artist"],
                                              "roles": [{"role": "producer", "text": "Producer"}, {"text": "Programming"}]}])
         item["fields"]["credits"][1]["artist"]["scope"] = "account"
-        item.update(playable=True, artwork={"ref": "cover", "sha256": "ab" * 32, "w": 320, "h": 200})
+        item["listing"]["playable"] = True
+        item["artwork"] = {"ref": "cover", "sha256": "ab" * 32, "w": 320, "h": 200}
     if key == "2":
         item["scope"] = "unknown"
-        item["quality"] = [{"codec": "pcm", "sample_rate_hz": 96000, "channels": 2, "bit_depth": 24}]
-        item["playable"] = False
+        item["listing"]["quality"] = [{"codec": "pcm", "sample_rate_hz": 96000, "channels": 2, "bit_depth": 24}]
+        item["listing"]["playable"] = False
     return item
 
 
@@ -229,10 +230,14 @@ def observation_item(edition):
         "ref": {"service": "example", "item": "recording", "key": "private-" + edition},
         "subject_kind": "recording", "scope": "public" if first else "account",
         "fields": fields, "supplier": "Independent supplier" if first else None,
-        "form": "audio-track" if first else {"$withheld": "private"},
-        "quality": [{"codec": "flac", "sample_rate_hz": 96000, "bit_depth": 24,
-                     "channels": 2, "bitrate_kbps": 3500}] if first else None,
-        "playable": True, "artwork": {"ref": "cover", "sha256": "ab" * 32, "w": 320, "h": 200},
+        "listing": {
+            "service": "example", "item": "recording", "key": "private-" + edition,
+            "playable": True,
+            "form": "audio-track" if first else {"$withheld": "private"},
+            "quality": [{"codec": "flac", "sample_rate_hz": 96000, "bit_depth": 24,
+                         "channels": 2, "bitrate_kbps": 3500}] if first else None,
+        },
+        "artwork": {"ref": "cover", "sha256": "ab" * 32, "w": 320, "h": 200},
         "portable_id": "recording_00000000000000000000000099",
         "provider_row": {"secret": "raw-payload-sentinel"},
     }
@@ -294,7 +299,6 @@ def catalogue(request, method, params):
                 "fields": {"title": "Track 2 (Deluxe)", "version": "Deluxe",
                            "labels": [], "released": "2019", "original_released": None,
                            "identifiers": {"$withheld": "private"}, "country": "ZZ"},
-                "form": None, "playable": None, "quality": [{"codec": "pcm", "bit_depth": 32}],
             }))
         else:
             send(response(request, item=track("2")))
@@ -359,7 +363,8 @@ def catalogue(request, method, params):
             studio = observation_item("studio")
             items = [studio]
             # Same opaque key under a different service and two item namespaces.
-            items.append({**studio, "ref": {**studio["ref"], "service": "example.other"}})
+            items.append({**studio, "ref": {**studio["ref"], "service": "example.other"},
+                          "listing": {**studio["listing"], "service": "example.other"}})
             for token in ("album", "release"):
                 items.append({"ref": {**studio["ref"], "item": token}, "subject_kind": "release",
                               "fields": {"title": "Same title", "version": token}})
@@ -381,11 +386,14 @@ def catalogue(request, method, params):
             studio["fields"]["credits"][0]["name"] = "Updated credit"
         items = [studio]
         if route == "observation-admission":
-            items += [{**studio, "ref": {**studio["ref"], "service": "example.other"}}, observation_item("deluxe")]
+            items += [{**studio, "ref": {**studio["ref"], "service": "example.other"},
+                       "listing": {**studio["listing"], "service": "example.other"}},
+                      observation_item("deluxe")]
             items[2]["fields"]["credits"] = studio["fields"]["credits"]
             items[2]["fields"]["contributors"] = studio["fields"]["contributors"]
         elif route == "observation-growth":
-            items = [{**studio, "ref": {**studio["ref"], "key": f"growth-{i}"}} for i in range(128)]
+            items = [{**studio, "ref": {**studio["ref"], "key": f"growth-{i}"},
+                      "listing": {**studio["listing"], "key": f"growth-{i}"}} for i in range(128)]
     elif route == "observation-representative":
         items = [observation_item("studio")]
     elif route == "observation-maximum":
@@ -421,7 +429,7 @@ def catalogue(request, method, params):
     elif route == "bad-text-size":
         items[0]["fields"]["title"] = "界" * 1366
     elif route == "bad-rendition":
-        items[0]["quality"][0]["sample_rate_hz"] = -1
+        items[0]["listing"]["quality"][0]["sample_rate_hz"] = -1
     elif route == "bad-cursor":
         cursor = "界" * 171
     elif route in ("item-limit", "measure"):
@@ -452,7 +460,7 @@ def catalogue(request, method, params):
         items[0]["stream_url"] = "https://example.invalid/private-stream-sentinel"
         items[0]["fields"]["account_data"] = "private-personal-sentinel"
         items[0]["artwork"]["headers"] = {"Authorization": "private-header-sentinel"}
-        items[0]["quality"][0]["extensions"] = {"private": "private-rendition-sentinel"}
+        items[0]["listing"]["quality"][0]["extensions"] = {"private": "private-rendition-sentinel"}
         items[0]["portable_id"] = "track_00000000000000000000000001"
         # Explicit unsupported scope cannot smuggle arbitrary objects.
     if route == "native-actions":

@@ -92,8 +92,8 @@ class ServiceExchange(unittest.TestCase):
         self.assertEqual(item, detail["result"]["item"])
         self.assertEqual(item["subject_kind"], "track")
         self.assertEqual(item["fields"]["identifiers"], ["example/track:2"])
-        self.assertEqual(item["quality"], [{"codec": "pcm", "bit_depth": 16,
-                                          "sample_rate_hz": 48000, "channels": 2}])
+        self.assertEqual(item["listing"]["quality"], [{"codec": "pcm", "bit_depth": 16,
+                                                      "sample_rate_hz": 48000, "channels": 2}])
         self.assertEqual(missing["error"]["code"], "unknown_item")
 
     def test_cancel_while_host_allocates_a_ticket_drops_the_late_answer(self):

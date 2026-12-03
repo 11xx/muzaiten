@@ -19,8 +19,9 @@ def pcm_rendition():
 def page_item(key):
     credits = [{**artist("a"), "join": " & "}, artist("b")] if key == "1" else [artist("b")]
     return {"ref": {"service": "example", "item": "track", "key": key},
-            "subject_kind": "track", "scope": "public", "form": "audio-track",
-            "quality": [pcm_rendition()],
+            "subject_kind": "track", "scope": "public",
+            "listing": {"service": "example", "item": "track", "key": key,
+                        "form": "audio-track", "quality": [pcm_rendition()]},
             "fields": {"title": f"Track {key}", "credits": credits,
                        "identifiers": [f"example/track:{key}"]}}
 

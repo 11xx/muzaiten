@@ -675,8 +675,10 @@ private slots:
         forged.expected.kind = SubjectKind::Release;
         refused = host.prepareCatalogueObservation(forged);
         QVERIFY(!refused && refused.error().code == ObservationError::SubjectMismatch);
-        refused = host.prepareCatalogueObservation(page.select(4));
-        QVERIFY(!refused && refused.error().code == ObservationError::MissingTrackOwnership);
+        auto standaloneTrack = host.prepareCatalogueObservation(page.select(4));
+        QVERIFY(standaloneTrack);
+        QCOMPARE(standaloneTrack->subjectIdentity().recordKind, md::RecordKind::Recording);
+        QVERIFY(standaloneTrack->hasListing() && standaloneTrack->emitsListingOf());
         refused = host.prepareCatalogueObservation(page.select(5));
         QVERIFY(!refused && refused.error().code == ObservationError::BrowseOnly);
         auto secondService = host.prepareCatalogueObservation(page.select(1));
@@ -687,7 +689,9 @@ private slots:
         QVERIFY(prepared->requiredIdentities()[0] != secondService->requiredIdentities()[0]);
         QCOMPARE(album->requiredIdentities()[0].ref.key, release->requiredIdentities()[0].ref.key);
         QVERIFY(album->requiredIdentities()[0] != release->requiredIdentities()[0]);
-        QVERIFY(album->requiredIdentities()[1] != release->requiredIdentities()[1]);
+        QCOMPARE(album->requiredIdentities().size(), 1);
+        QCOMPARE(release->requiredIdentities().size(), 1);
+        QVERIFY(!album->hasListing() && !release->hasListing());
 
         // Reuse the frontend serial to show that the actual reply is also fenced.
         const auto cursor = page.page().next;
@@ -1163,7 +1167,8 @@ private slots:
         QVERIFY(QTest::qWaitFor([&] { return decisions.has_value(); }));
         QVERIFY(decisions->ok());
         const auto &selection = decisions->value->front();
-        QVERIFY(selection && selection->reason == runtime::SourceReason::Unavailable && !selection->actual);
+        QVERIFY(selection && selection->reason == runtime::SourceReason::Original
+            && selection->actual && selection->actual->accepted.id == initial.listing);
         const auto initialCounts = observationCounts(database);
         QVERIFY(initialCounts);
         QCOMPARE((*initialCounts)[1], 7);
@@ -1339,7 +1344,7 @@ private slots:
         QCOMPARE(*correctedDuration, (1ULL << 53) - 1);
         QCOMPARE(md::textMember(md::items(md::member(*afterFields, "credits")).front(), "name"), "Updated credit");
         const auto sources = snapshot->recordingSources(initial.subject);
-        QVERIFY(sources && sources->empty());
+        QVERIFY(sources && sources->size() == 1 && sources->front().id == initial.listing);
         const auto identifiers = snapshot->subjectIdentifiers(initial.subject);
         QVERIFY(identifiers && identifiers->accepted.empty() && identifiers->candidates.empty());
         const auto witnessRoot = qEnvironmentVariable("MUZAITEN_ADMISSION_WITNESSES", f.root.path());
@@ -2658,7 +2663,7 @@ private slots:
         const QJsonObject trackRow{
             {u"ref"_s, QJsonObject{{u"service"_s, u"ytm"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"vid1"_s}}},
             {u"subject_kind"_s, u"recording"_s},
-            {u"playable"_s, true},
+            {u"listing"_s, QJsonObject{{u"service"_s, u"ytm"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"vid1"_s}, {u"playable"_s, true}}},
             {u"fields"_s, QJsonObject{{u"title"_s, u"Track One"_s}, {u"duration_ms"_s, 185000}}}
         };
         const QJsonObject plItem{
@@ -2697,7 +2702,7 @@ private slots:
         const QJsonObject songRow{
             {u"ref"_s, QJsonObject{{u"service"_s, u"ytm"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"vid_s1"_s}}},
             {u"subject_kind"_s, u"recording"_s},
-            {u"playable"_s, true},
+            {u"listing"_s, QJsonObject{{u"service"_s, u"ytm"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"vid_s1"_s}, {u"playable"_s, true}}},
             {u"fields"_s, QJsonObject{{u"title"_s, u"Hit Song"_s}, {u"duration_ms"_s, 210000}}}
         };
         const QJsonObject albumRow{
@@ -2745,7 +2750,7 @@ private slots:
         const QJsonArray items{QJsonObject{
             {u"ref"_s, QJsonObject{{u"service"_s, u"example"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"rec-1"_s}}},
             {u"subject_kind"_s, u"recording"_s},
-            {u"playable"_s, true},
+            {u"listing"_s, QJsonObject{{u"service"_s, u"example"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"rec-1"_s}, {u"playable"_s, true}}},
             {u"fields"_s, QJsonObject{{u"title"_s, u"Track 1"_s}, {u"duration_ms"_s, 180000}}},
         }};
         const std::array<Query, 2> queries{Browse{u"liked"_s, {}}, ExtensionCatalogue::Search{u"synth"_s, {}}};
@@ -2808,7 +2813,7 @@ private slots:
             page1JsonItems.append(QJsonObject{
                 {u"ref"_s, QJsonObject{{u"service"_s, u"example"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"lik-%1"_s.arg(i)}}},
                 {u"subject_kind"_s, u"recording"_s},
-                {u"playable"_s, true},
+                {u"listing"_s, QJsonObject{{u"service"_s, u"example"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"lik-%1"_s.arg(i)}, {u"playable"_s, true}}},
                 {u"fields"_s, QJsonObject{{u"title"_s, u"Liked %1"_s.arg(i)}, {u"duration_ms"_s, 180000}}},
             });
         }
@@ -2856,7 +2861,7 @@ def make_track(key, title, playable=True):
     return {
         "ref": {"service": "example", "item": "recording", "key": key},
         "subject_kind": "recording",
-        "playable": playable,
+        "listing": {"service": "example", "item": "recording", "key": key, "playable": playable},
         "fields": {"title": title, "duration_ms": 180000},
     }
 
@@ -2864,7 +2869,6 @@ def make_non_track(key, title):
     return {
         "ref": {"service": "example", "item": "playlist", "key": key},
         "subject_kind": "playlist",
-        "playable": False,
         "fields": {"title": title},
     }
 
@@ -2921,7 +2925,6 @@ for raw in sys.stdin:
                 root = {
                     "ref": {"service": "example", "item": "playlist", "key": "PL_EMPTY_CAP"},
                     "subject_kind": "playlist",
-                    "playable": False,
                     "fields": {"title": "Mostly Unavailable"},
                 }
                 if not cursor:
@@ -2942,7 +2945,6 @@ for raw in sys.stdin:
                 root = {
                     "ref": {"service": "example", "item": "playlist", "key": "RD_MIX_1"},
                     "subject_kind": "playlist",
-                    "playable": False,
                     "fields": {"title": "Endless Mix"},
                 }
                 if not cursor:
@@ -3163,7 +3165,7 @@ for raw in sys.stdin:
             item = {
                 "ref": {"service": "example", "item": "recording", "key": "trk-1"},
                 "subject_kind": "recording",
-                "playable": True,
+                "listing": {"service": "example", "item": "recording", "key": "trk-1", "playable": True},
                 "fields": {"title": "Track One", "duration_ms": 180000},
             }
             pres = {"pm_version": 1, "components": [
@@ -3607,7 +3609,8 @@ for raw in sys.stdin:
         item = {
             "ref": ref,
             "subject_kind": "recording",
-            "playable": True,
+            "listing": {"service": ref.get("service", "example"), "item": ref.get("item", "recording"),
+                        "key": ref.get("key", ""), "playable": True},
             "like_status": "indifferent",
             "fields": {"title": "Shared Song", "released": "2025", "duration_ms": 180000},
             "artwork": {"ref": "cover-shared"},
@@ -5530,9 +5533,13 @@ for raw in sys.stdin:
                   "params": {**binding, "query": "queue-occurrences", "limit": 50}, "deadline_ms": 4000})
         elif m == "catalogue.detail":
             ref = p.get("ref") or {}
+            key = ref.get("key", "")
             emit({"type": "reply", "id": msg["id"],
                   "result": {**binding, "item": {
-                      "ref": ref, "subject_kind": "recording", "scope": "public", "playable": True,
+                      "ref": ref, "subject_kind": "recording", "scope": "public",
+                      "listing": {"service": "youtube-music", "item": "video", "key": key,
+                                  "scope": "public", "playable": True,
+                                  "identifiers": [f"youtube/video:{key}"]},
                       "fields": {"title": "Public Song", "released": "2024", "duration_ms": 180000},
                       "artwork": {"ref": "pub-cover"},
                   }}})
@@ -7151,9 +7158,10 @@ for raw in sys.stdin:
         params = msg.get("params") or {}
         if method == "catalogue.page":
             items = [{
-                "ref": {"service": "youtube-music", "item": "video", "key": "dQw4w9WgXcQ"},
+                "ref": {"service": "youtube", "item": "video", "key": "dQw4w9WgXcQ"},
                 "subject_kind": "recording",
-                "playable": True,
+                "listing": {"service": "youtube-music", "item": "video", "key": "dQw4w9WgXcQ",
+                            "playable": True, "identifiers": ["youtube/video:dQw4w9WgXcQ"]},
                 "fields": {"title": "Home Song", "duration_ms": 213000},
             }]
             pres = {"pm_version": 1, "components": [
@@ -7174,7 +7182,6 @@ for raw in sys.stdin:
                 root = {
                     "ref": ref,
                     "subject_kind": "artist",
-                    "playable": False,
                     "fields": {"name": "Channel Artist"},
                 }
                 emit({"type": "reply", "id": req_id,
@@ -7763,6 +7770,9 @@ for raw in sys.stdin:
                     "ref": {"service": "youtube", "item": "video", "key": "PubVid12345"},
                     "subject_kind": "recording",
                     "scope": "public",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "PubVid12345",
+                                "scope": "public", "playable": True,
+                                "identifiers": ["youtube/video:PubVid12345"]},
                     "fields": {"title": "Public Proved Song", "identifiers": ["isrc:GBARL9300135"]}
                 }]
             }})
@@ -8555,6 +8565,9 @@ for raw in sys.stdin:
                     "ref": {"service": "youtube", "item": "video", "key": "PubAcctVid1"},
                     "subject_kind": "recording",
                     "scope": "public",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "PubAcctVid1",
+                                "scope": "public", "playable": True,
+                                "identifiers": ["youtube/video:PubAcctVid1"]},
                     "fields": {
                         "title": "Public Checked Title",
                         "released": "2021",
@@ -9840,6 +9853,9 @@ for raw in sys.stdin:
                     "ref": {"service": "youtube", "item": "video", "key": "PubR3Vid001"},
                     "subject_kind": "recording",
                     "scope": "public",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "PubR3Vid001",
+                                "scope": "public", "playable": True,
+                                "identifiers": ["youtube/video:PubR3Vid001"]},
                     "fields": {
                         "title": "Public Checked Title",
                         "released": "2021",
@@ -10136,12 +10152,17 @@ for raw in sys.stdin:
                 "items": [
                     {
                         "ref": {"service": "youtube", "item": "video", "key": "bad-public-key-too-long"},
-                        "subject_kind": "recording", "scope": "public", "playable": True,
+                        "subject_kind": "recording", "scope": "public",
+                        "listing": {"service": "youtube-music", "item": "video", "key": "bad-public-key-too-long",
+                                    "scope": "public", "playable": True},
                         "fields": {"title": "Invalid Public Key Song"},
                     },
                     {
                         "ref": {"service": "youtube", "item": "video", "key": "ValidPub001"},
-                        "subject_kind": "recording", "scope": "public", "playable": True,
+                        "subject_kind": "recording", "scope": "public",
+                        "listing": {"service": "youtube-music", "item": "video", "key": "ValidPub001",
+                                    "scope": "public", "playable": True,
+                                    "identifiers": ["youtube/video:ValidPub001"]},
                         "fields": {"title": "Valid Public Key Song"},
                     },
                 ],
@@ -10655,12 +10676,16 @@ for raw in sys.stdin:
                 "items": [
                     {
                         "ref": {"service": "youtube", "item": "video", "key": "DualV29Vid1"},
-                        "subject_kind": "recording", "scope": "account", "playable": True,
+                        "subject_kind": "recording", "scope": "account",
+                        "listing": {"service": "youtube-music", "item": "video", "key": "DualV29Vid1",
+                                    "scope": "account", "playable": True},
                         "fields": {"title": "Dual Rated Song"},
                     },
                     {
                         "ref": {"service": "youtube", "item": "video", "key": "SoloV29Vid3"},
-                        "subject_kind": "recording", "scope": "account", "playable": True,
+                        "subject_kind": "recording", "scope": "account",
+                        "listing": {"service": "youtube-music", "item": "video", "key": "SoloV29Vid3",
+                                    "scope": "account", "playable": True},
                         "fields": {"title": "Solo V29 Song"},
                     },
                 ],
@@ -11026,6 +11051,9 @@ for raw in sys.stdin:
                     "ref": {"service": "youtube", "item": "video", "key": "PubLeakVid1"},
                     "subject_kind": "recording",
                     "scope": "public",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "PubLeakVid1",
+                                "scope": "public", "playable": True,
+                                "identifiers": ["youtube/video:PubLeakVid1"]},
                     "fields": {
                         "title": "Public Checked Title",
                         "released": "2021",
