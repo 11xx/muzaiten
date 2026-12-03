@@ -609,6 +609,50 @@ class RunnerSelfTests(unittest.TestCase):
             w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 1, "result": {**scope1, "account_id": "wrong-account", "switch_id": "sw-expected"}})
         self.assertEqual(ctx.exception.code, "WIRE_SWITCH_CORRELATION")
 
+        # Switch replacement cannot reuse account A's live scope or connection id, and valid switch retires old pin.
+        w_reuse = self._ready_session("connections", "accounts")
+        w_reuse.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 1, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-a"}})
+        w_reuse.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": scope1})
+        w_reuse.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "accounts.switch", "deadline_ms": 15000, "params": {**scope1, "account_id": "acct-b", "switch_id": "sw-reuse"}})
+        w_reuse.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 2, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-b", "switch_id": "sw-reuse"}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w_reuse.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 2, "result": scope1})
+        self.assertIn(ctx.exception.code, ("WIRE_RETIRED_SCOPE_REPLY", "WIRE_SWITCH_CORRELATION"))
+
+        # Reusing account A's connection id with a higher generation for account B during a switch is also rejected.
+        w_reuse.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 3, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-b", "switch_id": "sw-reuse"}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w_reuse.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 3, "result": {"connection": "conn-0001", "generation": 2}})
+        self.assertEqual(ctx.exception.code, "WIRE_SWITCH_CORRELATION")
+
+        # Valid replacement retires A's old pin even without an intervening connection.retired frame.
+        w_retire = self._ready_session("connections", "accounts", "catalogue")
+        w_retire.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 1, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-a"}})
+        w_retire.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": scope1})
+        w_retire.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "catalogue.page", "deadline_ms": 8000, "params": {**scope1, "destination": "discover"}})
+        w_retire.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 2, "method": "accounts.switch", "deadline_ms": 15000, "params": {**scope1, "account_id": "acct-b", "switch_id": "sw-retire"}})
+        w_retire.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 2, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-b", "switch_id": "sw-retire"}})
+        w_retire.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 2, "result": scope2})
+        w_retire.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 2, "result": {**scope1, "account_id": "acct-b", "switch_id": "sw-retire"}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w_retire.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 1, "result": {**scope1, "items": [], "next": None}})
+        self.assertEqual(ctx.exception.code, "WIRE_RETIRED_SCOPE_REPLY")
+
+        # Sibling ordinary reopen path: reusing active scope or binding another account to an existing connection fails.
+        w_reopen = self._ready_session("connections")
+        w_reopen.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 1, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-a"}})
+        w_reopen.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": scope1})
+        w_reopen.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 2, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-a"}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w_reopen.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 2, "result": scope1})
+        self.assertEqual(ctx.exception.code, "WIRE_RETIRED_SCOPE_REPLY")
+        w_reopen.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 3, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-a"}})
+        w_reopen.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 3, "result": {"connection": "conn-0001", "generation": 2}})
+        w_reopen.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 4, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-b"}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w_reopen.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 4, "result": {"connection": "conn-0001", "generation": 3}})
+        self.assertEqual(ctx.exception.code, "WIRE_BAD_SCOPE_ECHO")
+
     def test_fix_stderr_split(self) -> None:
         # Sentinel spanning the 4096-byte read boundary AND after the 64 KiB diagnostic buffer fills.
         def run_fault(fault_name: str) -> runner.RunReport:

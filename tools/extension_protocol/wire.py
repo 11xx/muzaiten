@@ -469,6 +469,8 @@ class WireSession:
         self.acked_event_seq: int = 0
         self.active_scope: tuple[str, int] | None = None
         self.retired_scopes: set[tuple[str, int]] = set()
+        self.connection_accounts: dict[str, str] = {}
+        self.connection_generations: dict[str, int] = {}
         self.pending_switches: dict[str, PendingSwitch] = {}
 
     def build_host_hello(
@@ -1023,26 +1025,52 @@ class WireSession:
             if reply_scope is None:
                 raise WireViolation("WIRE_BAD_SCOPE_ECHO", "connections.open result must carry connection and generation",
                                     method=call.method)
-            if reply_scope in self.retired_scopes:
+            conn_id, gen = reply_scope
+            if (
+                reply_scope == self.active_scope
+                or reply_scope in self.retired_scopes
+                or gen <= self.connection_generations.get(conn_id, 0)
+            ):
                 raise WireViolation("WIRE_RETIRED_SCOPE_REPLY",
-                                    "connections.open cannot reuse a retired connection scope",
+                                    "connections.open must allocate or advance connection scope",
+                                    method=call.method)
+            acct = call.target_account_id
+            if not acct:
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE",
+                                    "connections.open success requires non-empty account",
+                                    method=call.method)
+            bound_acct = self.connection_accounts.get(conn_id)
+            if bound_acct is not None and bound_acct != acct:
+                err_code = "WIRE_SWITCH_CORRELATION" if call.switch_id is not None else "WIRE_BAD_SCOPE_ECHO"
+                raise WireViolation(err_code,
+                                    "connections.open cannot bind a different account to an existing connection",
                                     method=call.method)
             if call.switch_id is not None:
                 psw = self.pending_switches.get(call.switch_id)
-                if psw is None or psw.account_id != call.target_account_id:
+                if (
+                    psw is None
+                    or psw.account_id != acct
+                    or psw.replacement_scope is not None
+                    or reply_scope == psw.old_scope
+                ):
                     raise WireViolation("WIRE_SWITCH_CORRELATION",
-                                        "connections.open switch_id or account does not match pending accounts.switch",
+                                        "connections.open switch_id, account, or replacement scope does not match pending accounts.switch",
                                         method=call.method)
                 psw.replacement_scope = reply_scope
-            if self.active_scope is not None and self.active_scope != reply_scope:
+                self.retired_scopes.add(psw.old_scope)
+            if self.active_scope is not None:
                 self.retired_scopes.add(self.active_scope)
             self.active_scope = reply_scope
+            self.connection_generations[conn_id] = gen
+            self.connection_accounts[conn_id] = acct
         elif call.method == "accounts.switch":
             psw = self.pending_switches.pop(call.switch_id, None) if call.switch_id else None
             if (
                 psw is None
                 or psw.wire_id != call.wire_id
                 or psw.replacement_scope is None
+                or psw.replacement_scope == psw.old_scope
+                or psw.old_scope not in self.retired_scopes
                 or reply_scope != call.scope
                 or result.get("switch_id") != call.switch_id
                 or result.get("account_id") != call.target_account_id
