@@ -6246,15 +6246,34 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
     const auto *sel = prepared->selection();
     if (!heldRecordingId.empty()) {
         // Reuse an authorized held pair (legacy row or held listing) without minting a fresh coordinate.
-        // Only submit when the prepared coordinate already points at that exact held pair.
+        // Only submit when the prepared coordinate already points at that exact held pair (either directly
+        // or through the held listing's accepted listing-of recording).
         if (!sel) return;
-        const auto subObs = core->observationIdentity(sel->subjectIdentity());
-        if (!subObs || !*subObs || **subObs != heldRecordingId) return;
+        bool matchesHeldListing = false;
         if (const auto listId = sel->listingIdentity()) {
             const auto listObs = core->observationIdentity(*listId);
-            if (!listObs || !*listObs || (*listObs)->empty()
-                || (!heldListingId.empty() && **listObs != heldListingId)) {
-                return;
+            if (listObs && *listObs && !(*listObs)->empty()
+                && (heldListingId.empty() || **listObs == heldListingId)) {
+                const auto listRec = core->recordingForHeldListing(**listObs);
+                if (listRec && *listRec && !(*listRec)->empty()) {
+                    const auto canonHeld = core->canonical(AliasRelation::SameAs, heldRecordingId);
+                    const std::string heldCanon = (canonHeld && !canonHeld->canonical.empty())
+                        ? canonHeld->canonical : heldRecordingId;
+                    if (**listRec == heldRecordingId || **listRec == heldCanon) {
+                        matchesHeldListing = true;
+                    }
+                }
+            }
+        }
+        if (!matchesHeldListing) {
+            const auto subObs = core->observationIdentity(sel->subjectIdentity());
+            if (!subObs || !*subObs || **subObs != heldRecordingId) return;
+            if (const auto listId = sel->listingIdentity()) {
+                const auto listObs = core->observationIdentity(*listId);
+                if (!listObs || !*listObs || (*listObs)->empty()
+                    || (!heldListingId.empty() && **listObs != heldListingId)) {
+                    return;
+                }
             }
         }
     }

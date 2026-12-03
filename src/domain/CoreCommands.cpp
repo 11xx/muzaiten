@@ -486,6 +486,33 @@ struct ObservationCoordinate {
     std::string_view recordKind;
 };
 
+std::set<std::string> acceptedListingOfRecordings(const Database &db, std::string_view listingId, GraphBudget &budget)
+{
+    std::set<std::string> targets;
+    const auto listingRid = identityRow(db, listingId);
+    if (!listingRid) return targets;
+    Query rows(db, R"(SELECT i.public_id, k.to_rid FROM link_key k JOIN identity i ON i.rid=k.to_rid
+        WHERE k.from_rid=?1 AND k.relation='listing-of' AND k.state=3 AND k.to_rid IS NOT NULL
+        ORDER BY i.public_id)", *listingRid);
+    while (rows.next()) {
+        budget.step();
+        const std::string target(rows.text(0));
+        const auto kind = prefix(target);
+        if (kind == "recording") {
+            targets.insert(target);
+        } else if (kind == "track") {
+            Query plays(db, R"(SELECT r.public_id FROM link_key k JOIN identity r ON r.rid=k.to_rid
+                WHERE k.from_rid=?1 AND k.relation='plays-recording' AND k.state=3 AND k.to_rid IS NOT NULL)",
+                rows.integer(1));
+            while (plays.next()) {
+                budget.step();
+                targets.emplace(plays.text(0));
+            }
+        }
+    }
+    return targets;
+}
+
 CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue::PreparedObservation &observation,
     const std::function<bool()> &cancelled, CatalogueCommit &commit)
 {
@@ -499,6 +526,7 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
         }
     };
 
+    GraphBudget budget(cancelled);
     const auto &keys = observation.requiredIdentities();
     if (keys.isEmpty()) fail(CoreErrorCode::Rejected, "Invalid prepared catalogue observation");
     const auto &subjectKey = observation.subjectIdentity();
@@ -507,7 +535,36 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     std::optional<std::string> legacySubjectId;
     std::optional<std::string> legacyListingId;
     bool reuseExistingListing = false;
-    if (observation.allowsLegacyMediaReuse()
+    if (observation.emitsListingOf() && listingKey && subjectKey.recordKind == RecordKind::Recording) {
+        checkCancelled(cancelled);
+        if (!listingKey->valid() || !subjectKey.valid())
+            fail(CoreErrorCode::Rejected, "Invalid observation coordinate");
+        ObservationCoordinate listingCoordinate(*listingKey);
+        if (auto existingListing = listingCoordinate.find(db)) {
+            const auto heldTargets = acceptedListingOfRecordings(db, *existingListing, budget);
+            if (heldTargets.size() > 1)
+                fail(CoreErrorCode::Rejected, "Held listing has conflicting recording targets");
+            if (heldTargets.size() == 1) {
+                const std::string &heldTarget = *heldTargets.begin();
+                ObservationCoordinate subjectCoordinate(subjectKey);
+                if (const auto existingSubject = subjectCoordinate.find(db)) {
+                    if (*existingSubject != heldTarget) {
+                        const auto subjCanon = readCanonical(db, AliasRelation::SameAs, *existingSubject, GraphTrust{}, budget);
+                        const auto heldCanon = readCanonical(db, AliasRelation::SameAs, heldTarget, GraphTrust{}, budget);
+                        if (subjCanon.canonical != heldCanon.canonical)
+                            fail(CoreErrorCode::Rejected, "Held listing already belongs to a different recording");
+                    }
+                } else if (subjectKey.scope == ExtensionCatalogue::ObservationScope::Public) {
+                    fresh.emplace_back(std::move(subjectCoordinate), heldTarget);
+                }
+                assignments.insert(*listingKey, std::move(*existingListing));
+                assignments.insert(subjectKey, heldTarget);
+            }
+        }
+    }
+
+    if (!assignments.contains(subjectKey)
+        && observation.allowsLegacyMediaReuse()
         && observation.effectiveScope() == ExtensionCatalogue::ObservationScope::Account
         && subjectKey.recordKind == RecordKind::Recording
         && subjectKey.valid()) {
@@ -521,11 +578,14 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
             if (auto foundRec = ObservationCoordinate(legacySubCoord).find(db)) {
                 legacySubjectId = std::move(*foundRec);
                 if (listingKey && listingKey->valid()) {
-                    const auto legacyLstCoord = ExtensionCatalogue::ObservationIdentity::accountCoordinate(
-                        subjectKey.extension, QStringLiteral("media"), legacyRef, RecordKind::Listing);
-                    if (auto foundLst = ObservationCoordinate(legacyLstCoord).find(db)) {
-                        legacyListingId = std::move(*foundLst);
-                        reuseExistingListing = true;
+                    const auto existingListing = ObservationCoordinate(*listingKey).find(db);
+                    if (!existingListing) {
+                        const auto legacyLstCoord = ExtensionCatalogue::ObservationIdentity::accountCoordinate(
+                            subjectKey.extension, QStringLiteral("media"), legacyRef, RecordKind::Listing);
+                        if (auto foundLst = ObservationCoordinate(legacyLstCoord).find(db)) {
+                            legacyListingId = std::move(*foundLst);
+                            reuseExistingListing = true;
+                        }
                     }
                 }
             }
@@ -534,6 +594,7 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
 
     for (const auto &key : keys) {
         checkCancelled(cancelled);
+        if (assignments.contains(key)) continue;
         if (!key.valid()) fail(CoreErrorCode::Rejected, "Invalid observation coordinate");
         if (legacySubjectId && key == subjectKey) {
             assignments.insert(key, *legacySubjectId);
@@ -573,7 +634,6 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
         localCreditArtists.insert(slot.slotIndex, std::move(artistId));
     }
 
-    GraphBudget budget(cancelled);
     std::optional<ExtensionCatalogue::ObservationLinkAssignment> listingOfLink;
     if (observation.emitsListingOf() && !listingId.empty()) {
         const LinkKey listKey{listingId, "listing-of", EntityTarget{subjectId}};
@@ -3122,16 +3182,31 @@ CoreCommandOutcome admitListingChromaprint(const Database &db, const AdmitListin
     pending.emplace_back(Evidence, encodeRecord(body));
 
     GraphBudget budget(cancelled);
-    const LinkKey listKey{command.listing, "listing-of", EntityTarget{command.recording}};
+    const auto heldTargets = acceptedListingOfRecordings(db, command.listing, budget);
+    if (heldTargets.size() > 1)
+        fail(CoreErrorCode::Rejected, "Held listing has conflicting recording targets");
     bool hasListingOf = false;
+    if (heldTargets.size() == 1) {
+        const std::string &heldTarget = *heldTargets.begin();
+        if (heldTarget != command.recording) {
+            const auto cmdCanon = readCanonical(db, AliasRelation::SameAs, command.recording, GraphTrust{}, budget);
+            const auto heldCanon = readCanonical(db, AliasRelation::SameAs, heldTarget, GraphTrust{}, budget);
+            if (cmdCanon.canonical != heldCanon.canonical)
+                fail(CoreErrorCode::Rejected, "Held listing already belongs to a different recording");
+        }
+        hasListingOf = true;
+    }
+    const LinkKey listKey{command.listing, "listing-of", EntityTarget{command.recording}};
     std::vector<std::string> parents;
-    if (const auto keyRow = exactLinkKey(db, listKey)) {
-        for (const auto &head : storedHeads(db, {Link, *keyRow}, budget)) {
-            if (head.state == "accepted" || head.state == "rejected" || head.state == "retracted" || head.state == "disputed") {
-                hasListingOf = true;
-                break;
+    if (!hasListingOf) {
+        if (const auto keyRow = exactLinkKey(db, listKey)) {
+            for (const auto &head : storedHeads(db, {Link, *keyRow}, budget)) {
+                if (head.state == "accepted" || head.state == "rejected" || head.state == "retracted" || head.state == "disputed") {
+                    hasListingOf = true;
+                    break;
+                }
+                parents.push_back(head.id);
             }
-            parents.push_back(head.id);
         }
     }
     if (!hasListingOf) {

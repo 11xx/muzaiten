@@ -15944,6 +15944,307 @@ for raw in sys.stdin:
 
         QVERIFY(runtime.shutdown());
     }
+
+    // Boots an isolated RuntimeFixture, offline helper, Core admission, playback/enrichment/lookup paths, and mdcheck (~1-2s).
+    void mixedScopeHeldListingReusesRecordingAcrossAdmissionPaths()
+    {
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(extDir));
+        const QString wavPath = stateRoot.filePath(u"silence.wav"_s);
+        {
+            QFile wav(wavPath);
+            QVERIFY(wav.open(QIODevice::WriteOnly));
+            wav.write("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00", 44);
+        }
+        const QString extId = u"example.mixed.scope"_s;
+        const QString helperPath = stateRoot.filePath(u"mixed_scope_helper.py"_s);
+        const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
+import json, pathlib, sys
+
+wav_uri = pathlib.Path(%1).as_uri()
+binding = {}
+def emit(obj):
+    obj["v"] = 1
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": "example.mixed.scope", "version": "1.0"},
+              "capabilities": msg["granted"]})
+        emit({"type": "request", "id": 1, "method": "connections.open",
+              "params": {"account": "acct-mixed", "name": "Mixed"}, "deadline_ms": 4000})
+    elif t == "reply" and msg.get("id") == 1:
+        binding = msg.get("result", {})
+        for cap in ("catalogue", "media.resolve"):
+            emit({"type": "notify", "name": "status",
+                  "data": {**binding, "capability": cap, "state": "ready"}})
+    elif t == "request":
+        rid = msg["id"]
+        m = msg.get("method")
+        p = msg.get("params") or {}
+        if m == "catalogue.page":
+            items = [
+                # 0: Public subject with account-scoped delivery (catalogue first -> playback second).
+                {
+                    "ref": {"service": "youtube", "item": "video", "key": "PrivDeliv01"},
+                    "subject_kind": "recording", "scope": "public",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "PrivDeliv01", "scope": "account"},
+                    "fields": {"title": "Private Delivery Public Song"},
+                },
+                # 1: Public subject with account-scoped delivery (catalogue first -> playback enrichment & direct AdmitObservation).
+                {
+                    "ref": {"service": "youtube", "item": "video", "key": "EnrichDelv1"},
+                    "subject_kind": "recording", "scope": "public",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "EnrichDelv1", "scope": "account"},
+                    "fields": {"title": "Enriched Mixed Scope Song"},
+                },
+                # 2: Mismatched subject key vs delivery key (noncanonical echo / alternate delivery).
+                {
+                    "ref": {"service": "youtube", "item": "video", "key": "EchoSubj001"},
+                    "subject_kind": "recording", "scope": "account",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "EchoDeliv01", "scope": "account"},
+                    "fields": {"title": "Echo Delivery Mismatch"},
+                },
+                # 3: Public subject with account-scoped delivery (playback first -> catalogue second).
+                {
+                    "ref": {"service": "youtube", "item": "video", "key": "PlayFirst01"},
+                    "subject_kind": "recording", "scope": "public",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "PlayFirst01", "scope": "account"},
+                    "fields": {"title": "Played First Mixed Scope"},
+                },
+            ]
+            pres = {"pm_version": 1, "components": [
+                {"type": "list", "rows": [0, 1, 2, 3]},
+                {"type": "action", "action": "rate", "label": "Rate Echo", "value": 85, "subject": {"row": 2}},
+            ]}
+            emit({"type": "reply", "id": rid, "result": {**binding, "items": items, "next": None, "presentation": pres}})
+        elif m == "media.resolve":
+            key = p.get("item", "")
+            emit({"type": "reply", "id": rid, "result": {
+                **binding,
+                "handle": {"url": wav_uri, "expires_at_ms": 4102444800000, "report_context": {}},
+                "metadata": {"title": f"Enriched {key}", "artist": "Session Artist",
+                             "duration_ms": 180000, "isrc": "GBARL9300135"},
+            }})
+        else:
+            emit({"type": "reply", "id": rid, "error": {**binding, "code": "unknown_method"}})
+)PY").arg(QString::fromUtf8(QJsonDocument(QJsonArray{wavPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1)).toUtf8();
+        {
+            QFile f(helperPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write(script), script.size());
+            QVERIFY(f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, u"Mixed Scope"_s}, {u"version"_s, u"1.0"_s},
+                {u"executable"_s, helperPath}, {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s, u"media.resolve"_s}},
+                {u"optional_capabilities"_s, QJsonArray{capability}},
+                {u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"recording"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}, {u"playable"_s, true}}},
+                }},
+                {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+            };
+            QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+        }
+
+        domain::GenerationId gen = domain::GenerationId::mint();
+        std::optional<domain::CorePath> corePath;
+        std::optional<domain::HistoryPath> historyPath;
+        QVERIFY(initializeIsolatedGeneration(gen, corePath, historyPath));
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+        auto &app = runtime.core();
+        auto &host = *app.extensionHost();
+        auto &client = runtime.client();
+        QVERIFY(QTest::qWaitFor([&] { return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool(); }));
+        QVERIFY2(host.setEnabled(extId, true, false, {capability}), qPrintable(host.lastError()));
+        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] {
+            for (const auto &st : host.extensions()) {
+                if (st.id != extId) continue;
+                return std::ranges::any_of(st.readiness, [](const auto &r) {
+                    return r.capability == capability && r.state == ExtensionReadiness::State::Ready;
+                });
+            }
+            return false;
+        }));
+
+        RouteReplies route(host);
+        host.openCatalogueRoute(route.route, route.next(), extId, u"home"_s);
+        QVERIFY(route.ready());
+        const auto &pageItems = route.page().items;
+        QCOMPARE(pageItems.size(), 4);
+        const auto session = route.reply->value->session;
+        const auto routing = host.serviceRouting();
+
+        const auto acceptedListingOfCount = [&](const std::string &listingId) {
+            return querySqlStr(corePath->filePath(), QStringLiteral(
+                "SELECT count(*) FROM link_key lk JOIN identity i ON i.rid=lk.from_rid "
+                "WHERE i.public_id='%1' AND lk.relation='listing-of' AND lk.state=3")
+                .arg(QString::fromStdString(listingId)));
+        };
+
+        // Case A: public subject + account delivery catalogued first, then played via admitExtensionTracks.
+        const auto cat0 = admitCatalogueSync(client, route.select(0));
+        QVERIFY2(cat0 && cat0->observation, cat0 ? "" : cat0.error().detail.c_str());
+        const auto proj0 = projectTrackFromItem(extId, session.connection.id, routing.get(), pageItems[0], true);
+        QVERIFY(proj0.has_value());
+        std::optional<AppCore::LocalFileAdmissionResult> played0;
+        app.admitExtensionTracks(&app, {*proj0}, [&](auto result) { played0 = std::move(result); });
+        QVERIFY(QTest::qWaitFor([&] { return played0.has_value(); }));
+        QCOMPARE(played0->items.size(), 1);
+        const auto &tr0 = played0->items.first().track;
+        QVERIFY(tr0 && tr0->localCatalogue);
+        QCOMPARE(tr0->extensionListingId, QString::fromStdString(cat0->observation->listing));
+        QCOMPARE(tr0->localCatalogue->recording, QString::fromStdString(cat0->observation->subject));
+        QCOMPARE(acceptedListingOfCount(cat0->observation->listing), u"1"_s);
+        QCOMPARE(querySqlStr(corePath->filePath(), u"SELECT count(*) FROM ops_observation_identity "
+                             "WHERE opaque_key='PrivDeliv01' AND record_kind='recording'"_s), u"1"_s);
+
+        // Track and MediaRef lookup overloads both resolve the held mixed-scope listing via listing-of.
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto byTrack = resolveExtensionObservation(*core, *routing, *proj0);
+            QVERIFY(byTrack.found());
+            QCOMPARE(byTrack.listingId, cat0->observation->listing);
+            QCOMPARE(byTrack.recordingId, cat0->observation->subject);
+            const auto byRef = resolveExtensionObservation(*core, *routing, MediaRef{extId, u"PrivDeliv01"_s}, session.connection.id);
+            QVERIFY(byRef.found());
+            QCOMPARE(byRef.listingId, cat0->observation->listing);
+            QCOMPARE(byRef.recordingId, cat0->observation->subject);
+        }
+
+        // Case B: playback enrichment on a held mixed-scope listing reuses its recording and writes no second listing-of.
+        const auto cat1 = admitCatalogueSync(client, route.select(1));
+        QVERIFY2(cat1 && cat1->observation, cat1 ? "" : cat1.error().detail.c_str());
+        const auto proj1 = projectTrackFromItem(extId, session.connection.id, routing.get(), pageItems[1], true);
+        QVERIFY(proj1.has_value());
+        auto directPrep1 = host.prepareExtensionTrackObservation(*proj1);
+        QVERIFY2(directPrep1.has_value(), qPrintable(directPrep1 ? QString() : directPrep1.error()));
+
+        auto &player = *app.player();
+        QSignalSpy backfilled(&player, &PlayerCore::extensionTrackMetadataBackfilled);
+        player.resetQueue({*proj1});
+        player.playAt(0);
+        QVERIFY(QTest::qWaitFor([&] {
+            return backfilled.size() >= 1
+                && player.currentTrack().artistName == u"Session Artist"_s
+                && player.currentTrack().isrc == u"GBARL9300135"_s
+                && player.currentTrack().localCatalogue.has_value();
+        }));
+        QCOMPARE(player.currentTrack().extensionListingId, QString::fromStdString(cat1->observation->listing));
+        QCOMPARE(player.currentTrack().localCatalogue->recording, QString::fromStdString(cat1->observation->subject));
+        QVERIFY(QTest::qWaitFor([&] {
+            const auto core = domain::CoreStore::open(*corePath);
+            if (!core) return false;
+            const auto evs = core->evidenceFor(cat1->observation->subject, "private-metadata/1", 10);
+            return evs && !evs->empty();
+        }));
+        QCOMPARE(acceptedListingOfCount(cat1->observation->listing), u"1"_s);
+        QCOMPARE(querySqlStr(corePath->filePath(), u"SELECT count(*) FROM ops_observation_identity "
+                             "WHERE opaque_key='EnrichDelv1' AND record_kind='recording'"_s), u"1"_s);
+
+        // Case C: differing subject key vs delivery key resolves via listing -> recording across playback, MediaRef, and catalogue Rate.
+        const auto cat2 = admitCatalogueSync(client, route.select(2));
+        QVERIFY2(cat2 && cat2->observation, cat2 ? "" : cat2.error().detail.c_str());
+        const auto proj2 = projectTrackFromItem(extId, session.connection.id, routing.get(), pageItems[2], true);
+        QVERIFY(proj2.has_value());
+        QCOMPARE(proj2->path, (MediaRef{extId, u"EchoDeliv01"_s}.toUri()));
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto byTrack = resolveExtensionObservation(*core, *routing, *proj2);
+            QVERIFY(byTrack.found());
+            QCOMPARE(byTrack.listingId, cat2->observation->listing);
+            QCOMPARE(byTrack.recordingId, cat2->observation->subject);
+            const auto byRef = resolveExtensionObservation(*core, *routing, MediaRef{extId, u"EchoDeliv01"_s}, session.connection.id);
+            QVERIFY(byRef.found());
+            QCOMPARE(byRef.listingId, cat2->observation->listing);
+            QCOMPARE(byRef.recordingId, cat2->observation->subject);
+            const auto byCat = resolveCatalogueItemObservation(*core, *routing, session, pageItems[2], md::RecordKind::Recording);
+            QVERIFY(byCat.has_value());
+            QCOMPARE(*byCat, cat2->observation->subject);
+        }
+        {
+            std::optional<QJsonObject> rateReply;
+            app.submitCatalogueAction({route.route, route.serial, false, session, 1, pageItems[2].source.ref,
+                                       player.queueRevision()}, {},
+                                      [&](QJsonObject r) { rateReply = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return rateReply.has_value(); }));
+            QVERIFY2(!rateReply->contains(u"error"_s), qPrintable(QJsonDocument(*rateReply).toJson(QJsonDocument::Compact)));
+            QCOMPARE(rateReply->value(u"ratingEdit"_s).toObject().value(u"value"_s).toInt(), 85);
+        }
+        std::optional<AppCore::LocalFileAdmissionResult> played2;
+        app.admitExtensionTracks(&app, {*proj2}, [&](auto result) { played2 = std::move(result); });
+        QVERIFY(QTest::qWaitFor([&] { return played2.has_value(); }));
+        QCOMPARE(played2->items.size(), 1);
+        QVERIFY(played2->items.first().track && played2->items.first().track->localCatalogue);
+        QCOMPARE(played2->items.first().track->extensionListingId, QString::fromStdString(cat2->observation->listing));
+        QCOMPARE(played2->items.first().track->localCatalogue->recording, QString::fromStdString(cat2->observation->subject));
+        QCOMPARE(acceptedListingOfCount(cat2->observation->listing), u"1"_s);
+
+        // Case D: playback first on mixed-scope row, then catalogue admission second reuses the held listing's recording.
+        const auto proj3 = projectTrackFromItem(extId, session.connection.id, routing.get(), pageItems[3], true);
+        QVERIFY(proj3.has_value());
+        std::optional<AppCore::LocalFileAdmissionResult> played3;
+        app.admitExtensionTracks(&app, {*proj3}, [&](auto result) { played3 = std::move(result); });
+        QVERIFY(QTest::qWaitFor([&] { return played3.has_value(); }));
+        QCOMPARE(played3->items.size(), 1);
+        QVERIFY(played3->items.first().track && played3->items.first().track->localCatalogue);
+        const std::string play3Rec = played3->items.first().track->localCatalogue->recording.toStdString();
+        const std::string play3Lst = played3->items.first().track->extensionListingId.toStdString();
+        QVERIFY(!play3Rec.empty() && !play3Lst.empty());
+        const auto cat3 = admitCatalogueSync(client, route.select(3));
+        QVERIFY2(cat3 && cat3->observation, cat3 ? "" : cat3.error().detail.c_str());
+        QCOMPARE(cat3->observation->listing, play3Lst);
+        QCOMPARE(cat3->observation->subject, play3Rec);
+        QCOMPARE(acceptedListingOfCount(play3Lst), u"1"_s);
+
+        QVERIFY(runtime.shutdown());
+
+        // Case E: direct Core AdmitObservation on a held mixed-scope listing reuses its listing-of recording at the write boundary.
+        {
+            std::optional<domain::CoreResult<void>> opened;
+            domain::DomainCoordinator owner(*historyPath, domain::DomainOpen::ExistingPair,
+                [&](auto r) { opened = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return opened.has_value(); }));
+            QVERIFY2(*opened, opened->error().detail.c_str());
+            std::optional<domain::CoreResult<domain::CoreCommandOutcome>> directRes1;
+            const auto submitted1 = owner.submit(this, domain::CoreCommand{
+                QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+                std::move(*directPrep1), {}},
+                [&](auto out) { directRes1 = std::move(out); });
+            QVERIFY(submitted1);
+            QVERIFY(QTest::qWaitFor([&] { return directRes1.has_value(); }));
+            QVERIFY2(*directRes1 && (*directRes1)->observation, *directRes1 ? "" : directRes1->error().detail.c_str());
+            QCOMPARE((*directRes1)->observation->listing, cat1->observation->listing);
+            QCOMPARE((*directRes1)->observation->subject, cat1->observation->subject);
+            QCOMPARE(acceptedListingOfCount(cat1->observation->listing), u"1"_s);
+            bool flushed = false;
+            owner.flush(this, [&](bool) { flushed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return flushed; }));
+        }
+
+        QString mdErr;
+        QVERIFY2(exportCoreRecordsAndVerifyMdcheck(corePath->filePath(), stateRoot.filePath(u"mixed-scope.mlb"_s), &mdErr),
+                 qPrintable(mdErr));
+    }
 };
 
 int main(int argc, char **argv)
