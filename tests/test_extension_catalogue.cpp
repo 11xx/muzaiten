@@ -3546,7 +3546,7 @@ for raw in sys.stdin:
         directSel.serial = 1;
         directSel.detail = false;
         directSel.action = u"cat-expired"_s;
-        directSel.subjects = {ref};
+        directSel.items = {{ref, 0}};
         host->invokeDirectCatalogueAction(directSel, [&](QJsonObject r) { directExpiredRes = std::move(r); });
 
         QTRY_VERIFY(catExpiredRes && catSignInRes && directExpiredRes);
@@ -3616,7 +3616,7 @@ for raw in sys.stdin:
         directStatusImm.serial = 1;
         directStatusImm.detail = false;
         directStatusImm.action = u"cat-status-expired"_s;
-        directStatusImm.subjects = {ref};
+        directStatusImm.items = {{ref, 0}};
         host->invokeDirectCatalogueAction(directStatusImm, [&](QJsonObject r) { directStatusImmediateRes = std::move(r); });
         QTRY_VERIFY(directStatusImmediateRes.has_value());
         QCOMPARE(catalogueReadinessState(), std::optional{ExtensionReadiness::State::NeedsSignIn});
@@ -3645,7 +3645,7 @@ for raw in sys.stdin:
         directGated.serial = 1;
         directGated.detail = false;
         directGated.action = u"cat-status-gated-signin"_s;
-        directGated.subjects = {ref};
+        directGated.items = {{ref, 0}};
         host->invokeDirectCatalogueAction(directGated, [&](QJsonObject r) { gatedDirectRes = std::move(r); });
 
         // Wait until advanceCatalogueRoute has already failed the route AND both actions are held.
@@ -3668,7 +3668,7 @@ for raw in sys.stdin:
             sel.serial = 1;
             sel.detail = false;
             sel.action = act;
-            sel.subjects = {ref};
+            sel.items = {{ref, 0}};
             return sel;
         };
 
@@ -10448,7 +10448,7 @@ for raw in sys.stdin:
             direct.serial = route.serial;
             direct.detail = false;
             direct.session = session;
-            direct.subjects = {badRef};
+            direct.items = {DirectActionItem{badRef, 0}};
             direct.action = u"enqueue"_s;
             direct.revision = player.queueRevision();
             std::optional<QJsonObject> reply;
@@ -16244,6 +16244,263 @@ for raw in sys.stdin:
         QString mdErr;
         QVERIFY2(exportCoreRecordsAndVerifyMdcheck(corePath->filePath(), stateRoot.filePath(u"mixed-scope.mlb"_s), &mdErr),
                  qPrintable(mdErr));
+    }
+
+    // Boots an isolated RuntimeFixture + ExtensionCatalogueView to verify row-keyed delivery selection (~1-2s).
+    void duplicateSubjectRowsKeepDistinctDeliveriesAndScopes()
+    {
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(extDir));
+        const QString extId = u"example.dup.delivery"_s;
+        const QString helperPath = stateRoot.filePath(u"dup_delivery_helper.py"_s);
+        const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, sys
+
+binding = {}
+def emit(obj):
+    obj["v"] = 1
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+DUP_ITEMS = [
+    # Row 0: public delivery for dQw4w9WgXcQ.
+    {
+        "ref": {"service": "youtube", "item": "video", "key": "dQw4w9WgXcQ"},
+        "subject_kind": "recording", "scope": "public",
+        "listing": {"service": "youtube-music", "item": "video", "key": "dQw4w9WgXcQ",
+                    "scope": "public", "form": "audio-track",
+                    "identifiers": ["youtube/video:dQw4w9WgXcQ"]},
+        "fields": {"title": "Public Delivery Row"},
+    },
+    # Row 1: same subject ref, distinct account-scoped delivery key.
+    {
+        "ref": {"service": "youtube", "item": "video", "key": "dQw4w9WgXcQ"},
+        "subject_kind": "recording", "scope": "public",
+        "listing": {"service": "youtube-music", "item": "video", "key": "alternate-delivery",
+                    "scope": "account"},
+        "fields": {"title": "Account Alternate Delivery Row"},
+    },
+]
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": "example.dup.delivery", "version": "1.0"},
+              "capabilities": msg["granted"]})
+        emit({"type": "request", "id": 1, "method": "connections.open",
+              "params": {"account": "acct-dup", "name": "Dup"}, "deadline_ms": 4000})
+    elif t == "reply" and msg.get("id") == 1:
+        binding = msg.get("result", {})
+        for cap in ("catalogue", "media.resolve"):
+            emit({"type": "notify", "name": "status",
+                  "data": {**binding, "capability": cap, "state": "ready"}})
+    elif t == "request":
+        rid = msg["id"]
+        m = msg.get("method")
+        p = msg.get("params") or {}
+        if m == "catalogue.page":
+            pres = {"pm_version": 1, "components": [
+                {"type": "list", "rows": [0, 1]},
+            ]}
+            emit({"type": "reply", "id": rid, "result": {**binding, "items": DUP_ITEMS, "next": None, "presentation": pres}})
+        elif m == "catalogue.detail":
+            ref = p.get("ref") or {}
+            root = {
+                "ref": {"service": "youtube", "item": "video", "key": "dQw4w9WgXcQ"},
+                "subject_kind": "recording", "scope": "public",
+                "listing": {"service": "youtube-music", "item": "video", "key": "root-delivery",
+                            "scope": "account"},
+                "fields": {"title": "Detail Root Delivery"},
+            }
+            children = [
+                DUP_ITEMS[0],
+                {
+                    "ref": {"service": "youtube", "item": "video", "key": "dQw4w9WgXcQ"},
+                    "subject_kind": "recording", "scope": "public",
+                    "listing": {"service": "youtube-music", "item": "video", "key": "detail-alt-delivery",
+                                "scope": "account"},
+                    "fields": {"title": "Detail Alternate Child"},
+                },
+            ]
+            emit({"type": "reply", "id": rid, "result": {**binding, "item": root, "items": children, "next": None}})
+        else:
+            emit({"type": "reply", "id": rid, "error": {**binding, "code": "unknown_method"}})
+)PY";
+        {
+            QFile f(helperPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write(script), script.size());
+            QVERIFY(f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, u"Dup Delivery"_s}, {u"version"_s, u"1.0"_s},
+                {u"executable"_s, helperPath}, {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s, u"media.resolve"_s}},
+                {u"optional_capabilities"_s, QJsonArray{capability}},
+                {u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"recording"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}, {u"playable"_s, true}}},
+                }},
+                {u"destinations"_s, QJsonArray{
+                    QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}},
+                    QJsonObject{{u"id"_s, u"liked"_s}, {u"label"_s, u"Liked"_s}},
+                }},
+            };
+            QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+        }
+
+        domain::GenerationId gen = domain::GenerationId::mint();
+        std::optional<domain::CorePath> corePath;
+        std::optional<domain::HistoryPath> historyPath;
+        QVERIFY(initializeIsolatedGeneration(gen, corePath, historyPath));
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+        auto &app = runtime.core();
+        auto &host = *app.extensionHost();
+        auto &client = runtime.client();
+        QVERIFY(QTest::qWaitFor([&] { return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool(); }));
+        QVERIFY2(host.setEnabled(extId, true, false, {capability}), qPrintable(host.lastError()));
+        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] {
+            for (const auto &st : host.extensions()) {
+                if (st.id != extId) continue;
+                return std::ranges::any_of(st.readiness, [](const auto &r) {
+                    return r.capability == capability && r.state == ExtensionReadiness::State::Ready;
+                });
+            }
+            return false;
+        }));
+
+        ExtensionStatus extStatus;
+        for (const auto &st : host.extensions()) {
+            if (st.id == extId) { extStatus = st; break; }
+        }
+        QCOMPARE(extStatus.id, extId);
+
+        ExtensionCatalogueView view(&client, nullptr);
+        QVector<DirectActionSelection> captured;
+        QObject::connect(&view, &ExtensionCatalogueView::directActionRequested, &view,
+            [&](const DirectActionSelection &sel, const QString &) {
+                captured.append(sel);
+            });
+
+        // 1. Page track table: activating row 1 must resolve to row 1's account delivery key, not row 0's public key.
+        view.open(extStatus, extStatus.destinations.at(0));
+        QVERIFY(QTest::qWaitFor([&] { return view.m_ready && view.m_items.size() == 2; }));
+        auto *pageTable = view.findChild<CatalogueTrackTable *>();
+        QVERIFY(pageTable != nullptr);
+        emit pageTable->rowActivated(1);
+        QCOMPARE(captured.size(), 1);
+        const auto resolvedRow1 = host.resolveDirectCatalogueItems(captured.last());
+        QVERIFY(resolvedRow1 && resolvedRow1->size() == 1);
+        QCOMPARE(resolvedRow1->first().deliveringKey(), u"alternate-delivery"_s);
+        std::optional<QJsonObject> playRow1Receipt;
+        app.submitDirectCatalogueAction(captured.last(), [&](QJsonObject r) { playRow1Receipt = std::move(r); });
+        QVERIFY(QTest::qWaitFor([&] { return playRow1Receipt.has_value(); }));
+        QVERIFY2(!playRow1Receipt->contains(u"error"_s), qPrintable(QJsonDocument(*playRow1Receipt).toJson(QJsonDocument::Compact)));
+        QCOMPARE(app.player()->queue().size(), 1);
+        QCOMPARE(app.player()->queue().first().path, (MediaRef{extId, u"alternate-delivery"_s}.toUri()));
+        QVERIFY(!app.player()->queue().first().extensionListing.has_value());
+        QCOMPARE(app.player()->queue().first().extensionConnectionId, view.m_session.connection.id);
+
+        // 2. Liked track play across duplicate-subject rows must preserve both rows' distinct deliveries & scopes.
+        captured.clear();
+        view.open(extStatus, extStatus.destinations.at(1));
+        QVERIFY(QTest::qWaitFor([&] { return view.m_ready && view.m_destination == u"liked"_s && view.m_items.size() == 2; }));
+        view.triggerLikedTrackPlay(1);
+        QCOMPARE(captured.size(), 1);
+        const auto resolvedLiked = host.resolveDirectCatalogueItems(captured.last());
+        QVERIFY(resolvedLiked && resolvedLiked->size() == 2);
+        QCOMPARE(resolvedLiked->at(0).deliveringKey(), u"dQw4w9WgXcQ"_s);
+        QCOMPARE(resolvedLiked->at(1).deliveringKey(), u"alternate-delivery"_s);
+        QCOMPARE(captured.last().startIndex, 1);
+
+        // 3. Detail view: root and both children share subject ref dQw4w9WgXcQ with 3 different deliveries.
+        captured.clear();
+        view.openItemDetail(extStatus, SubjectKind::Recording, u"dQw4w9WgXcQ"_s, u"Detail Root"_s);
+        QVERIFY(QTest::qWaitFor([&] { return view.m_detailRoot.has_value() && view.m_detailItems.size() == 2; }));
+
+        // 3a. Playing detail child row 1 queues [dQw4w9WgXcQ (public), detail-alt-delivery (account)] with startIndex=1.
+        view.triggerDetailTrackPlay(1);
+        QCOMPARE(captured.size(), 1);
+        const auto resolvedDetailChildren = host.resolveDirectCatalogueItems(captured.last());
+        QVERIFY(resolvedDetailChildren && resolvedDetailChildren->size() == 2);
+        QCOMPARE(resolvedDetailChildren->at(0).deliveringKey(), u"dQw4w9WgXcQ"_s);
+        QCOMPARE(resolvedDetailChildren->at(1).deliveringKey(), u"detail-alt-delivery"_s);
+        std::optional<QJsonObject> playDetailReceipt;
+        app.submitDirectCatalogueAction(captured.last(), [&](QJsonObject r) { playDetailReceipt = std::move(r); });
+        QVERIFY(QTest::qWaitFor([&] { return playDetailReceipt.has_value(); }));
+        QCOMPARE(app.player()->queue().size(), 2);
+        QCOMPARE(app.player()->queue().at(0).path, (MediaRef{extId, u"dQw4w9WgXcQ"_s}.toUri()));
+        QVERIFY(app.player()->queue().at(0).extensionListing && !app.player()->queue().at(0).extensionListing->accountScoped);
+        QCOMPARE(app.player()->queue().at(1).path, (MediaRef{extId, u"detail-alt-delivery"_s}.toUri()));
+        QVERIFY(!app.player()->queue().at(1).extensionListing.has_value());
+        QCOMPARE(app.player()->queue().at(1).extensionConnectionId, view.m_session.connection.id);
+
+        // 3b. Detail hero primary Play button queues the detail root ("root-delivery"), not a child.
+        captured.clear();
+        QPushButton *heroPlay = nullptr;
+        for (auto *btn : view.m_detail->findChildren<QPushButton *>()) {
+            if (btn->property("cataloguePrimaryButton").toBool()) {
+                heroPlay = btn;
+                break;
+            }
+        }
+        QVERIFY(heroPlay != nullptr);
+        heroPlay->click();
+        QCOMPARE(captured.size(), 1);
+        const auto resolvedRoot = host.resolveDirectCatalogueItems(captured.last());
+        QVERIFY(resolvedRoot && resolvedRoot->size() == 1);
+        QCOMPARE(resolvedRoot->first().deliveringKey(), u"root-delivery"_s);
+
+        // 4. Direct resolver strictness: row-keyed multi-selection preserves order; missing/invalid row or mismatched subject fails.
+        {
+            RouteReplies directRoute(host);
+            host.openCatalogueRoute(directRoute.route, directRoute.next(), extId, u"home"_s);
+            QVERIFY(directRoute.ready());
+            const auto &items = directRoute.page().items;
+            QCOMPARE(items.size(), 2);
+            const auto sess = directRoute.reply->value->session;
+
+            DirectActionSelection reversed;
+            reversed.route = directRoute.route;
+            reversed.serial = directRoute.serial;
+            reversed.detail = false;
+            reversed.session = sess;
+            reversed.action = u"enqueue"_s;
+            reversed.items = {{items[1].source.ref, 1}, {items[0].source.ref, 0}};
+            const auto resRev = host.resolveDirectCatalogueItems(reversed);
+            QVERIFY(resRev && resRev->size() == 2);
+            QCOMPARE(resRev->at(0).deliveringKey(), u"alternate-delivery"_s);
+            QCOMPARE(resRev->at(1).deliveringKey(), u"dQw4w9WgXcQ"_s);
+
+            // Missing row on a page must never fall back to a subject-ref scan.
+            DirectActionSelection missingRow = reversed;
+            missingRow.items = {{items[1].source.ref, std::nullopt}};
+            QVERIFY(!host.resolveDirectCatalogueItems(missingRow).has_value());
+
+            // Out-of-bounds row or mismatched subject ref must be refused.
+            DirectActionSelection oobRow = reversed;
+            oobRow.items = {{items[1].source.ref, 99}};
+            QVERIFY(!host.resolveDirectCatalogueItems(oobRow).has_value());
+
+            DirectActionSelection wrongSubj = reversed;
+            wrongSubj.items = {{Reference{u"youtube"_s, u"video"_s, u"OtherVideo1"_s}, 1}};
+            QVERIFY(!host.resolveDirectCatalogueItems(wrongSubj).has_value());
+        }
+
+        QVERIFY(runtime.shutdown());
     }
 };
 

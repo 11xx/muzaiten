@@ -214,10 +214,15 @@ private:
                                   const ExtensionCatalogue::Item *detail);
     void appendGoToNavigationActions(QMenu *menu, const ExtensionCatalogue::Item &item,
                                      bool excludeCurrentDetail);
-    void triggerQuickPlay(const ExtensionCatalogue::Item &item, bool detail, const QString &actionOverride = {});
+    struct IndexedItem {
+        std::optional<qsizetype> row;
+        ExtensionCatalogue::Item item;
+    };
+    void triggerQuickPlay(const ExtensionCatalogue::Item &item, bool detail,
+                          std::optional<qsizetype> row, const QString &actionOverride = {});
     void triggerDetailTrackPlay(int row);
     void triggerLikedTrackPlay(int sourceIndex);
-    void showItemContextMenu(const QPoint &globalPos, const QVector<ExtensionCatalogue::Item> &items,
+    void showItemContextMenu(const QPoint &globalPos, const QVector<IndexedItem> &items,
                              bool detail, int singleSourceIndex = -1);
     void buildDetailTrackSection(const QVector<ExtensionCatalogue::Item> &initialItems);
     void appendDetailTrackRows(const QVector<ExtensionCatalogue::Item> &chunk);

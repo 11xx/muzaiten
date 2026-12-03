@@ -2899,7 +2899,7 @@ QWidget *ExtensionCatalogueView::buildTrackTableSection(const QVector<int> &rows
         if (isLiked) {
             triggerLikedTrackPlay(r->sourceIndex);
         } else {
-            triggerQuickPlay(m_items.at(r->sourceIndex), false, u"play_now"_s);
+            triggerQuickPlay(m_items.at(r->sourceIndex), false, r->sourceIndex, u"play_now"_s);
         }
     });
     connect(table, &CatalogueTrackTable::trackRatingChanged, this, [this](int sourceIndex, int rating) {
@@ -2910,11 +2910,11 @@ QWidget *ExtensionCatalogueView::buildTrackTableSection(const QVector<int> &rows
     connect(table, &CatalogueTrackTable::rowsContextMenuRequested, this,
             [this, table, isLiked](const QVector<int> &tableRowsSel, const QPoint &globalPos) {
         touchInteraction();
-        QVector<Item> chosen;
+        QVector<IndexedItem> chosen;
         int singleSrc = -1;
         for (const int tr : tableRowsSel) {
             if (const auto *r = table->rowAt(tr); r && r->sourceIndex >= 0 && r->sourceIndex < m_items.size()) {
-                chosen.append(m_items.at(r->sourceIndex));
+                chosen.append({r->sourceIndex, m_items.at(r->sourceIndex)});
                 if (tableRowsSel.size() == 1) singleSrc = r->sourceIndex;
             }
         }
@@ -3057,11 +3057,11 @@ QWidget *ExtensionCatalogueView::buildListSection(const QVector<int> &rows, bool
     list->onInteraction = [this] { touchInteraction(); };
     list->onQuickPlay = [this](int row) {
         touchInteraction();
-        if (row >= 0 && row < m_items.size()) triggerQuickPlay(m_items.at(row), false);
+        if (row >= 0 && row < m_items.size()) triggerQuickPlay(m_items.at(row), false, row);
     };
     list->onContextMenu = [this](int row, const QPoint &globalPos) {
         touchInteraction();
-        if (row >= 0 && row < m_items.size()) showItemContextMenu(globalPos, {m_items.at(row)}, false);
+        if (row >= 0 && row < m_items.size()) showItemContextMenu(globalPos, {{row, m_items.at(row)}}, false);
     };
     list->onZoomDelta = [this, grid](int stepDir) {
         touchInteraction();
@@ -3309,7 +3309,7 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
                         return;
                     }
                 }
-                triggerQuickPlay(item, true, u"play-collection"_s);
+                triggerQuickPlay(item, true, std::nullopt, u"play-collection"_s);
             });
             actionRow->addWidget(playBtn);
         } else {
@@ -3327,11 +3327,11 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
             "QPushButton { background: %1; color: %2; border: none; border-radius: 5px; padding: 6px 18px; font-weight: 600; }")
             .arg(pal.color(QPalette::Highlight).name(QColor::HexRgb),
                  pal.color(QPalette::HighlightedText).name(QColor::HexRgb)));
-        connect(playBtn, &QPushButton::clicked, this, [this, item] { triggerQuickPlay(item, true, u"play_now"_s); });
+        connect(playBtn, &QPushButton::clicked, this, [this, item] { triggerQuickPlay(item, true, std::nullopt, u"play_now"_s); });
         actionRow->addWidget(playBtn);
 
-        overflowMenu->addAction(u"Play next"_s, this, [this, item] { triggerQuickPlay(item, true, u"play_next"_s); });
-        overflowMenu->addAction(u"Add to queue"_s, this, [this, item] { triggerQuickPlay(item, true, u"enqueue"_s); });
+        overflowMenu->addAction(u"Play next"_s, this, [this, item] { triggerQuickPlay(item, true, std::nullopt, u"play_next"_s); });
+        overflowMenu->addAction(u"Add to queue"_s, this, [this, item] { triggerQuickPlay(item, true, std::nullopt, u"enqueue"_s); });
         if (hasCatalogueAction(u"start-radio"_s)) {
             overflowMenu->addSeparator();
             overflowMenu->addAction(u"Start song radio"_s, this, [this, item] {
@@ -3354,19 +3354,19 @@ void ExtensionCatalogueView::displayDetail(quint64 serial, const Item &item, con
                     return;
                 }
             }
-            triggerQuickPlay(item, true, u"play-collection"_s);
+            triggerQuickPlay(item, true, std::nullopt, u"play-collection"_s);
         });
         actionRow->addWidget(playBtn);
 
         if (hasCatalogueAction(u"play-collection-next"_s)) {
-            overflowMenu->addAction(u"Play next"_s, this, [this, item] { triggerQuickPlay(item, true, u"play-collection-next"_s); });
+            overflowMenu->addAction(u"Play next"_s, this, [this, item] { triggerQuickPlay(item, true, std::nullopt, u"play-collection-next"_s); });
         }
         if (hasCatalogueAction(u"enqueue-collection"_s)) {
-            overflowMenu->addAction(u"Add to queue"_s, this, [this, item] { triggerQuickPlay(item, true, u"enqueue-collection"_s); });
+            overflowMenu->addAction(u"Add to queue"_s, this, [this, item] { triggerQuickPlay(item, true, std::nullopt, u"enqueue-collection"_s); });
         }
         if (hasCatalogueAction(u"start-radio"_s)) {
             if (!overflowMenu->isEmpty()) overflowMenu->addSeparator();
-            overflowMenu->addAction(u"Start radio"_s, this, [this, item] { triggerQuickPlay(item, true, u"start-radio"_s); });
+            overflowMenu->addAction(u"Start radio"_s, this, [this, item] { triggerQuickPlay(item, true, std::nullopt, u"start-radio"_s); });
         }
     }
 
@@ -3516,11 +3516,11 @@ QWidget *ExtensionCatalogueView::buildDetailShelfTrackTable(const QVector<int> &
     connect(table, &CatalogueTrackTable::rowsContextMenuRequested, this,
             [this, table](const QVector<int> &visRows, const QPoint &globalPos) {
         touchInteraction();
-        QVector<Item> chosen;
+        QVector<IndexedItem> chosen;
         int singleRow = -1;
         for (const int vr : visRows) {
             if (const auto *r = table->rowAt(vr); r && r->sourceIndex >= 0 && r->sourceIndex < m_detailItems.size()) {
-                chosen.append(m_detailItems.at(r->sourceIndex));
+                chosen.append({r->sourceIndex, m_detailItems.at(r->sourceIndex)});
                 if (visRows.size() == 1) singleRow = r->sourceIndex;
             }
         }
@@ -3601,11 +3601,11 @@ QWidget *ExtensionCatalogueView::buildDetailShelfCarousel(const QVector<int> &ro
     list->onInteraction = [this] { touchInteraction(); };
     list->onQuickPlay = [this](int row) {
         touchInteraction();
-        if (row >= 0 && row < m_detailItems.size()) triggerQuickPlay(m_detailItems.at(row), true);
+        if (row >= 0 && row < m_detailItems.size()) triggerQuickPlay(m_detailItems.at(row), true, row);
     };
     list->onContextMenu = [this](int row, const QPoint &globalPos) {
         touchInteraction();
-        if (row >= 0 && row < m_detailItems.size()) showItemContextMenu(globalPos, {m_detailItems.at(row)}, true);
+        if (row >= 0 && row < m_detailItems.size()) showItemContextMenu(globalPos, {{row, m_detailItems.at(row)}}, true);
     };
     list->onZoomDelta = [this](int stepDir) {
         touchInteraction();
@@ -3665,11 +3665,11 @@ void ExtensionCatalogueView::buildDetailTrackSection(const QVector<Item> &initia
     connect(table, &CatalogueTrackTable::rowsContextMenuRequested, this,
             [this, table](const QVector<int> &rows, const QPoint &globalPos) {
         touchInteraction();
-        QVector<Item> chosen;
+        QVector<IndexedItem> chosen;
         int singleRow = -1;
         for (const int visibleRow : rows) {
             if (const auto *r = table->rowAt(visibleRow); r && r->sourceIndex >= 0 && r->sourceIndex < m_detailItems.size()) {
-                chosen.append(m_detailItems.at(r->sourceIndex));
+                chosen.append({r->sourceIndex, m_detailItems.at(r->sourceIndex)});
                 if (rows.size() == 1) singleRow = r->sourceIndex;
             }
         }
@@ -3889,22 +3889,22 @@ void ExtensionCatalogueView::triggerDetailTrackPlay(int row)
     if (!m_client || !m_ready || row < 0 || row >= m_detailItems.size()) return;
     if (!isPlayableTrack(m_detailItems.at(row))) return;
 
-    QVector<Reference> refs;
-    refs.reserve(m_detailItems.size());
+    QVector<DirectActionItem> selected;
+    selected.reserve(m_detailItems.size());
     int mappedStart = 0;
     for (int i = 0; i < m_detailItems.size(); ++i) {
         if (!isPlayableTrack(m_detailItems.at(i))) continue;
-        if (i == row) mappedStart = static_cast<int>(refs.size());
-        refs.append(m_detailItems.at(i).source.ref);
+        if (i == row) mappedStart = static_cast<int>(selected.size());
+        selected.append(DirectActionItem{m_detailItems.at(i).source.ref, i});
     }
-    if (refs.isEmpty()) return;
+    if (selected.isEmpty()) return;
 
     DirectActionSelection sel;
     sel.route = m_route;
     sel.serial = m_detailCovers.serial;
     sel.detail = true;
     sel.session = m_session;
-    sel.subjects = std::move(refs);
+    sel.items = std::move(selected);
     sel.startIndex = mappedStart;
     sel.action = u"play_now"_s;
     sel.revision = m_client->snapshot().queue.revision;
@@ -3923,22 +3923,22 @@ void ExtensionCatalogueView::triggerLikedTrackPlay(int sourceIndex)
     if (!m_client || !m_ready || sourceIndex < 0 || sourceIndex >= m_items.size()) return;
     if (!isPlayableTrack(m_items.at(sourceIndex))) return;
 
-    QVector<Reference> refs;
-    refs.reserve(m_items.size());
+    QVector<DirectActionItem> selected;
+    selected.reserve(m_items.size());
     int mappedStart = 0;
     for (int i = 0; i < m_items.size(); ++i) {
         if (!isPlayableTrack(m_items.at(i))) continue;
-        if (i == sourceIndex) mappedStart = static_cast<int>(refs.size());
-        refs.append(m_items.at(i).source.ref);
+        if (i == sourceIndex) mappedStart = static_cast<int>(selected.size());
+        selected.append(DirectActionItem{m_items.at(i).source.ref, i});
     }
-    if (refs.isEmpty()) return;
+    if (selected.isEmpty()) return;
 
     DirectActionSelection sel;
     sel.route = m_route;
     sel.serial = m_pageCovers.serial;
     sel.detail = false;
     sel.session = m_session;
-    sel.subjects = std::move(refs);
+    sel.items = std::move(selected);
     sel.startIndex = mappedStart;
     sel.action = u"play_now"_s;
     sel.revision = m_client->snapshot().queue.revision;
@@ -3951,7 +3951,8 @@ void ExtensionCatalogueView::triggerLikedTrackPlay(int sourceIndex)
     emit directActionRequested(std::move(sel), itemTitle(m_items.at(sourceIndex)));
 }
 
-void ExtensionCatalogueView::triggerQuickPlay(const Item &item, bool detail, const QString &actionOverride)
+void ExtensionCatalogueView::triggerQuickPlay(const Item &item, bool detail,
+                                              std::optional<qsizetype> row, const QString &actionOverride)
 {
     if (!m_client || !m_ready) return;
     QString act = actionOverride;
@@ -3965,7 +3966,7 @@ void ExtensionCatalogueView::triggerQuickPlay(const Item &item, bool detail, con
     sel.serial = detail ? m_detailCovers.serial : m_pageCovers.serial;
     sel.detail = detail;
     sel.session = m_session;
-    sel.subjects = {item.source.ref};
+    sel.items = {DirectActionItem{item.source.ref, row}};
     sel.action = act;
     sel.revision = m_client->snapshot().queue.revision;
     emit directActionRequested(std::move(sel), itemTitle(item));
@@ -4054,17 +4055,20 @@ void ExtensionCatalogueView::appendGoToNavigationActions(QMenu *menu, const Item
     }
 }
 
-void ExtensionCatalogueView::showItemContextMenu(const QPoint &globalPos, const QVector<Item> &items,
+void ExtensionCatalogueView::showItemContextMenu(const QPoint &globalPos, const QVector<IndexedItem> &items,
                                                  bool detail, int singleSourceIndex)
 {
     if (items.isEmpty() || !m_client || !m_ready) return;
     QMenu menu(this);
     const bool single = items.size() == 1;
-    const Item &first = items.first();
+    const IndexedItem &firstEntry = items.first();
+    const Item &first = firstEntry.item;
     const bool isDifferentFromCurrentDetail = !detail || !m_detailRoot
         || m_detailRoot->source.ref.key != first.source.ref.key;
 
-    bool allPlayableTracks = std::ranges::all_of(items, isPlayableTrack);
+    bool allPlayableTracks = std::ranges::all_of(items, [](const IndexedItem &entry) {
+        return isPlayableTrack(entry.item);
+    });
     if (allPlayableTracks) {
         const auto submitMulti = [this, items, detail](const QString &act) {
             DirectActionSelection sel;
@@ -4072,10 +4076,13 @@ void ExtensionCatalogueView::showItemContextMenu(const QPoint &globalPos, const 
             sel.serial = detail ? m_detailCovers.serial : m_pageCovers.serial;
             sel.detail = detail;
             sel.session = m_session;
-            for (const auto &it : items) sel.subjects.append(it.source.ref);
+            sel.items.reserve(items.size());
+            for (const auto &entry : items)
+                sel.items.append(DirectActionItem{entry.item.source.ref, entry.row});
             sel.action = act;
             sel.revision = m_client->snapshot().queue.revision;
-            emit directActionRequested(std::move(sel), items.size() == 1 ? itemTitle(items.first()) : u"%1 tracks"_s.arg(items.size()));
+            emit directActionRequested(std::move(sel),
+                items.size() == 1 ? itemTitle(items.first().item) : u"%1 tracks"_s.arg(items.size()));
         };
         if (single && singleSourceIndex >= 0 && detail) {
             menu.addAction(u"Play now"_s, this, [this, singleSourceIndex] { triggerDetailTrackPlay(singleSourceIndex); });
@@ -4106,14 +4113,14 @@ void ExtensionCatalogueView::showItemContextMenu(const QPoint &globalPos, const 
         }
     } else if (single && isPlayableCollection(first)) {
         if (hasCatalogueAction(u"play-collection"_s))
-            menu.addAction(u"Play now"_s, this, [this, first, detail] { triggerQuickPlay(first, detail, u"play-collection"_s); });
+            menu.addAction(u"Play now"_s, this, [this, firstEntry, detail] { triggerQuickPlay(firstEntry.item, detail, firstEntry.row, u"play-collection"_s); });
         if (hasCatalogueAction(u"play-collection-next"_s))
-            menu.addAction(u"Play next"_s, this, [this, first, detail] { triggerQuickPlay(first, detail, u"play-collection-next"_s); });
+            menu.addAction(u"Play next"_s, this, [this, firstEntry, detail] { triggerQuickPlay(firstEntry.item, detail, firstEntry.row, u"play-collection-next"_s); });
         if (hasCatalogueAction(u"enqueue-collection"_s))
-            menu.addAction(u"Add to queue"_s, this, [this, first, detail] { triggerQuickPlay(first, detail, u"enqueue-collection"_s); });
+            menu.addAction(u"Add to queue"_s, this, [this, firstEntry, detail] { triggerQuickPlay(firstEntry.item, detail, firstEntry.row, u"enqueue-collection"_s); });
         if (hasCatalogueAction(u"start-radio"_s)) {
             menu.addSeparator();
-            menu.addAction(u"Start radio"_s, this, [this, first, detail] { triggerQuickPlay(first, detail, u"start-radio"_s); });
+            menu.addAction(u"Start radio"_s, this, [this, firstEntry, detail] { triggerQuickPlay(firstEntry.item, detail, firstEntry.row, u"start-radio"_s); });
         }
         appendGoToNavigationActions(&menu, first, detail);
         if (isDifferentFromCurrentDetail) {
@@ -4122,7 +4129,7 @@ void ExtensionCatalogueView::showItemContextMenu(const QPoint &globalPos, const 
         }
     } else if (single) {
         if (hasCatalogueAction(u"start-radio"_s) && first.kind == SubjectKind::Artist) {
-            menu.addAction(u"Start artist radio"_s, this, [this, first, detail] { triggerQuickPlay(first, detail, u"start-radio"_s); });
+            menu.addAction(u"Start artist radio"_s, this, [this, firstEntry, detail] { triggerQuickPlay(firstEntry.item, detail, firstEntry.row, u"start-radio"_s); });
         }
         if (isDifferentFromCurrentDetail) {
             if (!menu.isEmpty()) menu.addSeparator();

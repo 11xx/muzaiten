@@ -4750,7 +4750,7 @@ ExtensionHost::resolveDirectCatalogueItems(const ExtensionCatalogue::DirectActio
     if (!route || !route->session || *route->session != selection.session || !selection.serial
         || selection.detail != (route->detailSerial != 0)
         || (selection.detail ? route->detailSerial : route->pageSerial) != selection.serial
-        || selection.subjects.isEmpty()) return {};
+        || selection.items.isEmpty()) return {};
     const auto &checked = selection.detail ? route->detail : route->page;
     auto *entry = d->find(selection.session.extension);
     if (!checked || !d->serviceAdmission(entry, selection.session.connection, capability).isEmpty()
@@ -4762,25 +4762,28 @@ ExtensionHost::resolveDirectCatalogueItems(const ExtensionCatalogue::DirectActio
     if (!entry->manifest.status.granted.contains(u"media.resolve"_s) || !liveGrants.contains(u"media.resolve"_s))
         return {};
 
-    const auto findItem = [&](const Reference &ref) -> const Item * {
-        if (const auto *page = std::get_if<Page>(&checked->content)) {
-            for (const auto &it : page->items) {
-                if (it.source.ref == ref) return &it;
-            }
+    const auto resolveEntry = [&](const DirectActionItem &selectedItem) -> const Item * {
+        if (!selection.detail) {
+            const auto *page = std::get_if<Page>(&checked->content);
+            if (!page || !selectedItem.row || *selectedItem.row < 0 || *selectedItem.row >= page->items.size())
+                return nullptr;
+            const auto &it = page->items.at(*selectedItem.row);
+            return it.source.ref == selectedItem.subject ? &it : nullptr;
+        }
+        if (!selectedItem.row) {
+            const auto *rootItem = std::get_if<Item>(&checked->content);
+            return (rootItem && rootItem->source.ref == selectedItem.subject) ? rootItem : nullptr;
+        }
+        if (*selectedItem.row < 0 || *selectedItem.row >= checked->detailItems.size())
             return nullptr;
-        }
-        const auto &rootItem = std::get<Item>(checked->content);
-        if (rootItem.source.ref == ref) return &rootItem;
-        for (const auto &child : checked->detailItems) {
-            if (child.source.ref == ref) return &child;
-        }
-        return nullptr;
+        const auto &child = checked->detailItems.at(*selectedItem.row);
+        return child.source.ref == selectedItem.subject ? &child : nullptr;
     };
 
     QVector<Item> items;
-    items.reserve(selection.subjects.size());
-    for (const auto &ref : selection.subjects) {
-        const auto *found = findItem(ref);
+    items.reserve(selection.items.size());
+    for (const auto &selected : selection.items) {
+        const auto *found = resolveEntry(selected);
         if (!found) return {};
         items.append(*found);
     }
@@ -4791,7 +4794,7 @@ void ExtensionHost::invokeDirectCatalogueAction(ExtensionCatalogue::DirectAction
                                                 ExtensionCatalogue::ActionReply reply)
 {
     using namespace ExtensionCatalogue;
-    if (selection.subjects.size() != 1)
+    if (selection.items.size() != 1)
         return reply({{u"error"_s, u"Select one item for this catalogue action."_s}});
     const auto items = resolveDirectCatalogueItems(selection);
     auto *entry = d->find(selection.session.extension);
@@ -4806,7 +4809,7 @@ void ExtensionHost::invokeDirectCatalogueAction(ExtensionCatalogue::DirectAction
     if (declared == actions.end() || !declared->catalogue)
         return reply({{u"error"_s, u"Catalogue action is unavailable."_s}});
 
-    const auto &ref = selection.subjects.first();
+    const auto &ref = selection.items.first().subject;
     const auto &subjectItem = items->first();
     QJsonObject binding{{u"action"_s, declared->id},
                         {u"route_serial"_s, static_cast<qint64>(selection.serial)},

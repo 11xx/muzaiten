@@ -5421,7 +5421,7 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
 
     const auto session = selection.session;
     const bool isStartRadio = selection.action == QLatin1String("start-radio");
-    const Reference subjectRef = selection.subjects.isEmpty() ? Reference{} : selection.subjects.first();
+    const Reference subjectRef = selection.items.isEmpty() ? Reference{} : selection.items.first().subject;
     const SubjectKind subjectKind = (subjectRef.item == QLatin1String("release") || subjectRef.item == QLatin1String("album"))
         ? SubjectKind::Release
         : (subjectRef.item == QLatin1String("artist") ? SubjectKind::Artist : SubjectKind::Playlist);

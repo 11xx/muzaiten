@@ -183,12 +183,18 @@ struct Result {
 };
 using Reply = std::function<void(Async::Result<Result>)>;
 
+struct DirectActionItem {
+    Reference subject;
+    std::optional<qsizetype> row; // Page item index when !detail; detailItems index when detail (absent for detail root).
+    bool operator==(const DirectActionItem &) const = default;
+};
+
 struct DirectActionSelection {
     QUuid route;
     quint64 serial = 0;
     bool detail = false;
     Session session;
-    QVector<Reference> subjects;
+    QVector<DirectActionItem> items;
     QString action; // "play_now", "play_next", "enqueue", or manifest catalogue action id
     quint64 revision = 0;
     int startIndex = 0;
