@@ -218,10 +218,24 @@ private:
         std::optional<qsizetype> row;
         ExtensionCatalogue::Item item;
     };
+    struct SelectionSource {
+        QUuid route;
+        quint64 serial = 0;
+        quint64 generation = 0;
+        bool detail = false;
+        ExtensionCatalogue::Session session;
+    };
+    SelectionSource currentSelectionSource(bool detail) const;
+    bool isCurrentSelectionSource(const SelectionSource &source, bool allowAppendSerial = false) const;
+    void emitStaleDirectAction(const SelectionSource &source, const QVector<IndexedItem> &items,
+                               const QString &action, const QString &description);
     void triggerQuickPlay(const ExtensionCatalogue::Item &item, bool detail,
-                          std::optional<qsizetype> row, const QString &actionOverride = {});
-    void triggerDetailTrackPlay(int row);
-    void triggerLikedTrackPlay(int sourceIndex);
+                          std::optional<qsizetype> row, const QString &actionOverride = {},
+                          std::optional<SelectionSource> expectedSource = {}, bool allowAppendSerial = false);
+    void triggerDetailTrackPlay(int row, std::optional<SelectionSource> expectedSource = {},
+                                std::optional<IndexedItem> expectedEntry = {}, bool allowAppendSerial = false);
+    void triggerLikedTrackPlay(int sourceIndex, std::optional<SelectionSource> expectedSource = {},
+                               std::optional<IndexedItem> expectedEntry = {});
     void showItemContextMenu(const QPoint &globalPos, const QVector<IndexedItem> &items,
                              bool detail, int singleSourceIndex = -1);
     void buildDetailTrackSection(const QVector<ExtensionCatalogue::Item> &initialItems);
@@ -241,6 +255,8 @@ private:
 
     QUuid m_route;
     quint64 m_serial = 0;
+    quint64 m_pageGeneration = 0;
+    quint64 m_detailRootGeneration = 0;
     ExtensionCatalogue::Session m_session;
     CoverSurface m_pageCovers, m_detailCovers;
     QHash<QPair<QUuid, int>, QPixmap> m_pageResolvedCovers;

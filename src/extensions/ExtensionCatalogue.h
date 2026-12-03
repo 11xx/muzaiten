@@ -183,10 +183,30 @@ struct Result {
 };
 using Reply = std::function<void(Async::Result<Result>)>;
 
+struct DirectActionListing {
+    Source source;
+    QVector<QString> identifiers;
+    bool operator==(const DirectActionListing &) const = default;
+};
+
 struct DirectActionItem {
     Reference subject;
     std::optional<qsizetype> row; // Page item index when !detail; detailItems index when detail (absent for detail root).
+    std::optional<DirectActionListing> listing = {}; // Expected delivering listing identity when verifyListing is set.
+    bool verifyListing = false;
     bool operator==(const DirectActionItem &) const = default;
+
+    [[nodiscard]] static DirectActionItem fromItem(const Item &item, std::optional<qsizetype> row)
+    {
+        DirectActionItem entry;
+        entry.subject = item.source.ref;
+        entry.row = row;
+        entry.verifyListing = true;
+        if (item.listing) {
+            entry.listing = DirectActionListing{item.listing->source, item.listing->identifiers};
+        }
+        return entry;
+    }
 };
 
 struct DirectActionSelection {

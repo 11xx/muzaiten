@@ -4762,22 +4762,31 @@ ExtensionHost::resolveDirectCatalogueItems(const ExtensionCatalogue::DirectActio
     if (!entry->manifest.status.granted.contains(u"media.resolve"_s) || !liveGrants.contains(u"media.resolve"_s))
         return {};
 
+    const auto matchesSelected = [](const Item &it, const DirectActionItem &selectedItem) {
+        if (it.source.ref != selectedItem.subject) return false;
+        if (!selectedItem.verifyListing) return true;
+        if (!selectedItem.listing) return !it.listing.has_value();
+        return it.listing.has_value()
+            && it.listing->source == selectedItem.listing->source
+            && it.listing->identifiers == selectedItem.listing->identifiers;
+    };
+
     const auto resolveEntry = [&](const DirectActionItem &selectedItem) -> const Item * {
         if (!selection.detail) {
             const auto *page = std::get_if<Page>(&checked->content);
             if (!page || !selectedItem.row || *selectedItem.row < 0 || *selectedItem.row >= page->items.size())
                 return nullptr;
             const auto &it = page->items.at(*selectedItem.row);
-            return it.source.ref == selectedItem.subject ? &it : nullptr;
+            return matchesSelected(it, selectedItem) ? &it : nullptr;
         }
         if (!selectedItem.row) {
             const auto *rootItem = std::get_if<Item>(&checked->content);
-            return (rootItem && rootItem->source.ref == selectedItem.subject) ? rootItem : nullptr;
+            return (rootItem && matchesSelected(*rootItem, selectedItem)) ? rootItem : nullptr;
         }
         if (*selectedItem.row < 0 || *selectedItem.row >= checked->detailItems.size())
             return nullptr;
         const auto &child = checked->detailItems.at(*selectedItem.row);
-        return child.source.ref == selectedItem.subject ? &child : nullptr;
+        return matchesSelected(child, selectedItem) ? &child : nullptr;
     };
 
     QVector<Item> items;
