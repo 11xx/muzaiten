@@ -73,6 +73,88 @@ VALID_LINE_LIMITS = {"default", "bulk"}
 VALID_UNKNOWN_PARAM_POLICIES = {"ignore", "reject"}
 VALID_ERROR_GROUPS = {"common", "scoped", "service", "store", "domain"}
 VALID_WIRE_TYPES = {"hello", "cancel", "notify", "event", "ack", "log"}
+VALID_PAGING_MODES = {
+    "none",
+    "cursor",
+    "optional_child_cursor",
+    "caller_chunked",
+    "snapshot",
+    "snapshot_cursor",
+    "session_cursor",
+    "ticket_chain",
+}
+VALID_PAGING_KEYS = {"bound_to", "continue_field", "cursor_field", "cursor_max_bytes", "mode", "next_field"}
+
+LIMIT_UPPER_BOUNDS: dict[str, int] = {
+    "core_read_deadline_ms": 8000,
+    "cursor_max_bytes": 512,
+    "default_items": 200,
+    "default_rows": 64,
+    "max_account_bytes": 512,
+    "max_account_id_bytes": 512,
+    "max_accounts": 500,
+    "max_args_depth": 16,
+    "max_callback_code_bytes": 2048,
+    "max_chips": 32,
+    "max_choice_id_bytes": 64,
+    "max_choice_label_bytes": 160,
+    "max_choices": 8,
+    "max_destination_bytes": 512,
+    "max_device_code_bytes": 64,
+    "max_dimension_px": 32768,
+    "max_display_chars": 120,
+    "max_encoded_bytes": 8 * 1024 * 1024,
+    "max_enqueue_entries": 200,
+    "max_expanded_rows": 256,
+    "max_flow_ms": 300000,
+    "max_input_bytes": 16384,
+    "max_item_id_bytes": 512,
+    "max_item_url_bytes": 4096,
+    "max_items": 5000,
+    "max_lease_token_bytes": 512,
+    "max_loopback_path_bytes": 128,
+    "max_message_bytes": 1024,
+    "max_name_chars": 80,
+    "max_occurrences": 5000,
+    "max_page_bytes": 524288,
+    "max_path_bytes": 512,
+    "max_path_components": 16,
+    "max_prompt_ms": 120000,
+    "max_purpose_bytes": 512,
+    "max_query_bytes": 4096,
+    "max_refs": 200,
+    "max_refs_bytes_ceiling": 65536,
+    "max_report_context_bytes": 4096,
+    "max_row_bytes": 65536,
+    "max_rows": 64,
+    "max_source_attribution_chars": 256,
+    "max_summaries": 500,
+    "max_switch_id_bytes": 128,
+    "max_tickets": 16,
+    "max_total_count": 1000000,
+    "max_tracks": 500,
+    "max_url_bytes": 16384,
+    "max_value_bytes": 16384,
+    "min_expiry_margin_ms": 300000,
+    "min_input_bytes": 1024,
+    "min_value_bytes": 16384,
+}
+LIMIT_LIST_KEYS = {
+    "allowed_commands",
+    "allowed_kinds",
+    "allowed_mimes",
+    "allowed_ops",
+    "allowed_queries",
+    "allowed_seed_kinds",
+    "allowed_values",
+    "masked_input_credentials",
+    "text_input_fields",
+}
+LIMIT_KEY_REF_KEYS = {
+    "declared_limit_key",
+    "declared_max_refs_bytes_key",
+    "declared_max_refs_key",
+}
 
 TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 IGNORED_BUNDLE_NAMES = {"__pycache__", ".DS_Store", "BUNDLE.sha256"}
@@ -120,6 +202,94 @@ def _check_string_list(value: Any, code: str, label: str, *, sorted_unique: bool
         _require(len(set(value)) == len(value), "DUPLICATE_ENTRY", f"{label} contains duplicates")
         _require(value == sorted(value), "UNSORTED_LIST", f"{label} must be sorted")
     return value
+
+
+def _validate_method_paging(name: str, paging: Any, transport: dict[str, Any]) -> None:
+    _require(isinstance(paging, dict), "INVALID_PAGING", f"method {name!r} paging must be an object")
+    extra = set(paging.keys()) - VALID_PAGING_KEYS
+    _require(not extra, "INVALID_PAGING", f"method {name!r} paging has unknown keys: {sorted(extra)}")
+    mode = paging.get("mode")
+    _require(isinstance(mode, str) and mode in VALID_PAGING_MODES, "INVALID_PAGING", f"method {name!r} invalid paging.mode")
+    for str_key in ("bound_to", "continue_field", "cursor_field", "next_field"):
+        if str_key in paging:
+            val = paging[str_key]
+            _require(isinstance(val, str) and bool(val), "INVALID_PAGING", f"method {name!r} paging.{str_key} must be non-empty string")
+    if "cursor_max_bytes" in paging:
+        cmax = paging["cursor_max_bytes"]
+        _require(
+            _is_int(cmax) and cmax == transport["cursor_max_bytes"],
+            "INVALID_PAGING",
+            f"method {name!r} paging.cursor_max_bytes must equal transport.cursor_max_bytes",
+        )
+
+
+def _validate_method_limits(name: str, method: dict[str, Any], transport: dict[str, Any]) -> None:
+    limits = method.get("limits")
+    _require(isinstance(limits, dict), "INVALID_LIMITS", f"method {name!r} limits must be an object")
+    for k, v in limits.items():
+        _require(isinstance(k, str) and bool(k), "INVALID_LIMITS", f"method {name!r} limits keys must be non-empty strings")
+        if k in LIMIT_LIST_KEYS:
+            checked = _check_string_list(v, "INVALID_LIMITS", f"methods[{name}].limits.{k}")
+            _require(len(checked) > 0, "INVALID_LIMITS", f"methods[{name}].limits.{k} must be non-empty")
+        elif k in LIMIT_KEY_REF_KEYS:
+            _require(
+                isinstance(v, str) and v.startswith(f"{name}.") and len(v) > len(name) + 1,
+                "INVALID_LIMITS",
+                f"methods[{name}].limits.{k} must reference a manifest limit key for {name!r}",
+            )
+        elif k in LIMIT_UPPER_BOUNDS:
+            _require(_is_int(v) and v > 0, "INVALID_LIMITS", f"methods[{name}].limits.{k} must be a positive integer")
+            upper = LIMIT_UPPER_BOUNDS[k]
+            if k == "max_items" and method["reply_line_limit"] != "bulk":
+                upper = min(upper, 200)
+            _require(
+                v <= upper,
+                "INVALID_LIMITS",
+                f"methods[{name}].limits.{k}={v} exceeds documented upper bound {upper}",
+            )
+        else:
+            raise RegistryValidationError("INVALID_LIMITS", f"methods[{name}].limits has unknown key {k!r}")
+
+    if "cursor_max_bytes" in limits:
+        _require(
+            limits["cursor_max_bytes"] == transport["cursor_max_bytes"],
+            "LIMIT_CEILING_MISMATCH",
+            f"methods[{name}].limits.cursor_max_bytes must equal transport.cursor_max_bytes",
+        )
+    if "max_args_depth" in limits:
+        _require(
+            limits["max_args_depth"] <= transport["max_json_depth"],
+            "INVALID_LIMITS",
+            f"methods[{name}].limits.max_args_depth exceeds transport.max_json_depth",
+        )
+    if "core_read_deadline_ms" in limits:
+        _require(
+            limits["core_read_deadline_ms"] <= method["deadline_ms"],
+            "INVALID_LIMITS",
+            f"methods[{name}].limits.core_read_deadline_ms exceeds method deadline_ms",
+        )
+    if "default_items" in limits and "max_items" in limits:
+        _require(limits["default_items"] <= limits["max_items"], "INVALID_LIMITS", f"{name} default_items > max_items")
+    if "default_rows" in limits and "max_rows" in limits:
+        _require(limits["default_rows"] <= limits["max_rows"], "INVALID_LIMITS", f"{name} default_rows > max_rows")
+    if "max_rows" in limits and "max_expanded_rows" in limits:
+        _require(limits["max_rows"] <= limits["max_expanded_rows"], "INVALID_LIMITS", f"{name} max_rows > max_expanded_rows")
+    if "max_row_bytes" in limits and "max_page_bytes" in limits:
+        _require(
+            limits["max_row_bytes"] <= limits["max_page_bytes"] <= transport["default_line_bytes"],
+            "INVALID_LIMITS",
+            f"{name} row/page byte limits out of order or exceed default_line_bytes",
+        )
+    if "min_input_bytes" in limits and "max_input_bytes" in limits:
+        _require(limits["min_input_bytes"] <= limits["max_input_bytes"], "INVALID_LIMITS", f"{name} min_input_bytes > max_input_bytes")
+    if "min_value_bytes" in limits and "max_value_bytes" in limits:
+        _require(limits["min_value_bytes"] <= limits["max_value_bytes"], "INVALID_LIMITS", f"{name} min_value_bytes > max_value_bytes")
+    if "max_prompt_ms" in limits and "max_flow_ms" in limits:
+        _require(limits["max_prompt_ms"] <= limits["max_flow_ms"], "INVALID_LIMITS", f"{name} max_prompt_ms > max_flow_ms")
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise RegistryValidationError("INVALID_JSON", f"non-standard JSON constant {token!r} is forbidden")
 
 
 def _check_acyclic(graph: dict[str, list[str]]) -> None:
@@ -321,9 +491,8 @@ def validate_registry(data: Any) -> dict[str, Any]:
             _require(code in errors_by_code, "BROKEN_ERROR_REF",
                      f"method {name!r} per_ref_errors references unknown error {code!r}")
 
-        _require(isinstance(m.get("paging"), dict) and isinstance(m["paging"].get("mode"), str),
-                 "INVALID_PAGING", f"method {name!r} paging must be an object with 'mode'")
-        _require(isinstance(m.get("limits"), dict), "INVALID_LIMITS", f"method {name!r} limits must be an object")
+        _validate_method_paging(name, m.get("paging"), transport)
+        _validate_method_limits(name, m, transport)
         _require(isinstance(m.get("summary"), str) and bool(m["summary"]),
                  "MISSING_SUMMARY", f"method {name!r} missing summary")
 
@@ -408,6 +577,122 @@ def validate_registry(data: Any) -> dict[str, Any]:
     _require(isinstance(app_cfg, dict) and app_cfg.get("max_entries") == 16 and app_cfg.get("max_value_bytes") == 256,
              "INVALID_APP_CONFIG_SCHEMA", "application_config bounds must be <=16 entries and <=256 B values")
 
+    for mkey in (
+        "max_arg_chars",
+        "max_args",
+        "max_capabilities",
+        "max_file_bytes",
+        "max_item_token_bytes",
+        "max_name_chars",
+        "max_publisher_chars",
+        "max_service_token_bytes",
+        "max_services",
+        "max_version_chars",
+    ):
+        _require(_is_int(manifest.get(mkey)) and manifest[mkey] > 0, "INVALID_MANIFEST", f"manifest.{mkey} must be positive int")
+    _require(_is_int(creds.get("min_max_bytes")) and 1 <= creds["min_max_bytes"] <= creds["max_bytes_ceiling"],
+             "INVALID_CREDENTIALS_SCHEMA", "credentials min_max_bytes out of bounds")
+
+    mlimits = manifest.get("limits")
+    _require(isinstance(mlimits, dict), "INVALID_MANIFEST", "manifest.limits must be an object")
+    for cat_method in ("catalogue.page", "catalogue.search", "catalogue.detail"):
+        entry = mlimits.get(cat_method)
+        _require(isinstance(entry, dict), "INVALID_MANIFEST", f"manifest.limits[{cat_method}] must be an object")
+        ceil_val = entry.get("max_items_ceiling")
+        _require(_is_int(ceil_val) and 1 <= ceil_val <= 200, "INVALID_MANIFEST", f"manifest.limits[{cat_method}].max_items_ceiling invalid")
+        if cat_method in methods_by_name:
+            _require(
+                ceil_val == methods_by_name[cat_method]["limits"].get("max_items"),
+                "LIMIT_CEILING_MISMATCH",
+                f"manifest.limits[{cat_method}].max_items_ceiling != methods[{cat_method}].limits.max_items",
+            )
+    det_default = mlimits["catalogue.detail"].get("default_items")
+    _require(
+        _is_int(det_default) and 1 <= det_default <= mlimits["catalogue.detail"]["max_items_ceiling"],
+        "INVALID_MANIFEST",
+        "manifest.limits[catalogue.detail].default_items out of bounds",
+    )
+    if "catalogue.detail" in methods_by_name:
+        _require(
+            det_default == methods_by_name["catalogue.detail"]["limits"].get("default_items"),
+            "LIMIT_CEILING_MISMATCH",
+            "manifest.limits[catalogue.detail].default_items != methods[catalogue.detail].limits.default_items",
+        )
+    hyd_lim = mlimits.get("catalogue.hydrate")
+    _require(isinstance(hyd_lim, dict), "INVALID_MANIFEST", "manifest.limits[catalogue.hydrate] must be an object")
+    _require(
+        _is_int(hyd_lim.get("max_refs_ceiling")) and 1 <= hyd_lim["max_refs_ceiling"] <= 200,
+        "INVALID_MANIFEST",
+        "manifest.limits[catalogue.hydrate].max_refs_ceiling out of bounds",
+    )
+    _require(
+        _is_int(hyd_lim.get("max_refs_bytes_ceiling")) and 1 <= hyd_lim["max_refs_bytes_ceiling"] <= transport["default_line_bytes"],
+        "INVALID_MANIFEST",
+        "manifest.limits[catalogue.hydrate].max_refs_bytes_ceiling out of bounds",
+    )
+    if "catalogue.hydrate" in methods_by_name:
+        _require(
+            hyd_lim["max_refs_ceiling"] == methods_by_name["catalogue.hydrate"]["limits"].get("max_refs"),
+            "LIMIT_CEILING_MISMATCH",
+            "manifest.limits[catalogue.hydrate].max_refs_ceiling != methods[catalogue.hydrate].limits.max_refs",
+        )
+        _require(
+            hyd_lim["max_refs_bytes_ceiling"] == methods_by_name["catalogue.hydrate"]["limits"].get("max_refs_bytes_ceiling"),
+            "LIMIT_CEILING_MISMATCH",
+            "manifest.limits[catalogue.hydrate].max_refs_bytes_ceiling != methods[catalogue.hydrate].limits.max_refs_bytes_ceiling",
+        )
+    if "secrets.get" in methods_by_name:
+        _require(
+            creds["max_bytes_ceiling"] == methods_by_name["secrets.get"]["limits"].get("max_value_bytes"),
+            "LIMIT_CEILING_MISMATCH",
+            "manifest.credentials.max_bytes_ceiling != methods[secrets.get].limits.max_value_bytes",
+        )
+    if "secrets.put" in methods_by_name:
+        _require(
+            creds["max_bytes_ceiling"] == methods_by_name["secrets.put"]["limits"].get("max_value_bytes"),
+            "LIMIT_CEILING_MISMATCH",
+            "manifest.credentials.max_bytes_ceiling != methods[secrets.put].limits.max_value_bytes",
+        )
+        _require(
+            creds["min_max_bytes"] == methods_by_name["secrets.put"]["limits"].get("min_value_bytes"),
+            "LIMIT_CEILING_MISMATCH",
+            "manifest.credentials.min_max_bytes != methods[secrets.put].limits.min_value_bytes",
+        )
+    if "media.resolve" in methods_by_name:
+        item_url = manifest.get("item_url")
+        _require(isinstance(item_url, dict) and _is_int(item_url.get("max_bytes")) and item_url["max_bytes"] > 0,
+                 "INVALID_MANIFEST", "manifest.item_url.max_bytes must be positive int")
+        _require(
+            item_url["max_bytes"] == methods_by_name["media.resolve"]["limits"].get("max_item_url_bytes"),
+            "LIMIT_CEILING_MISMATCH",
+            "manifest.item_url.max_bytes != methods[media.resolve].limits.max_item_url_bytes",
+        )
+    if "track.feedback" in methods_by_name:
+        fb = manifest.get("feedback")
+        _require(isinstance(fb, dict) and _is_int(fb.get("min_values")) and fb["min_values"] >= 1,
+                 "INVALID_MANIFEST", "manifest.feedback.min_values must be positive int")
+        _require(
+            fb.get("allowed_values") == methods_by_name["track.feedback"]["limits"].get("allowed_values"),
+            "LIMIT_CEILING_MISMATCH",
+            "manifest.feedback.allowed_values != methods[track.feedback].limits.allowed_values",
+        )
+    dests = manifest.get("destinations")
+    _require(
+        isinstance(dests, dict)
+        and _is_int(dests.get("min_entries")) and _is_int(dests.get("max_entries"))
+        and 1 <= dests["min_entries"] <= dests["max_entries"]
+        and _is_int(dests.get("max_label_chars")) and dests["max_label_chars"] > 0,
+        "INVALID_MANIFEST",
+        "manifest.destinations bounds invalid",
+    )
+    acts = manifest.get("actions")
+    _require(
+        isinstance(acts, dict)
+        and all(_is_int(acts.get(k)) and acts[k] > 0 for k in ("max_entries", "max_label_chars", "max_form_fields", "max_form_label_bytes", "max_form_value_bytes")),
+        "INVALID_MANIFEST",
+        "manifest.actions bounds invalid",
+    )
+
     features = data["features"]
     _require(isinstance(features, dict) and "presentation" in features,
              "INVALID_FEATURES", "features must define presentation")
@@ -429,7 +714,7 @@ def validate_registry_file(path: Path = REGISTRY_PATH) -> dict[str, Any]:
     except UnicodeDecodeError as exc:
         raise RegistryValidationError("INVALID_UTF8", f"registry is not valid UTF-8: {exc}") from exc
     try:
-        data = json.loads(text)
+        data = json.loads(text, parse_constant=_reject_json_constant)
     except json.JSONDecodeError as exc:
         raise RegistryValidationError("INVALID_JSON", f"registry is not valid JSON: {exc}") from exc
     validate_registry(data)

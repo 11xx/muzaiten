@@ -244,6 +244,90 @@ class RegistryAndCodegenTests(unittest.TestCase):
         assert_bad_manifest(lambda m: m["capabilities"].append("operations"), "MANIFEST_UNSUPPORTED_REQUIRED_CAPABILITY")
         assert_bad_manifest(lambda m: m["capabilities"].append("secrets"), "MANIFEST_UNSUPPORTED_REQUIRED_CAPABILITY")
 
+    def test_fix_schema_witness(self) -> None:
+        reg = schema_check.load_registry()
+
+        # Negative, zero, boolean, and over-ceiling method limits must fail validation.
+        def assert_bad(mutator, expected_code: str) -> None:
+            edited = copy.deepcopy(reg)
+            mutator(edited)
+            with self.assertRaises(schema_check.RegistryValidationError) as ctx:
+                schema_check.validate_registry(edited)
+            self.assertEqual(ctx.exception.code, expected_code)
+
+        assert_bad(
+            lambda d: next(m for m in d["methods"] if m["name"] == "radio.next")["limits"].__setitem__("max_tracks", -1),
+            "INVALID_LIMITS",
+        )
+        assert_bad(
+            lambda d: next(m for m in d["methods"] if m["name"] == "radio.next")["limits"].__setitem__("max_tracks", 0),
+            "INVALID_LIMITS",
+        )
+        assert_bad(
+            lambda d: next(m for m in d["methods"] if m["name"] == "radio.next")["limits"].__setitem__("max_tracks", True),
+            "INVALID_LIMITS",
+        )
+        assert_bad(
+            lambda d: next(m for m in d["methods"] if m["name"] == "catalogue.page")["limits"].__setitem__("max_items", 201),
+            "INVALID_LIMITS",
+        )
+        assert_bad(
+            lambda d: d["manifest"]["limits"]["catalogue.page"].__setitem__("max_items_ceiling", 199),
+            "LIMIT_CEILING_MISMATCH",
+        )
+        assert_bad(
+            lambda d: next(m for m in d["methods"] if m["name"] == "secrets.get")["limits"].__setitem__("max_value_bytes", 1024),
+            "LIMIT_CEILING_MISMATCH",
+        )
+        assert_bad(
+            lambda d: next(m for m in d["methods"] if m["name"] == "catalogue.page")["paging"].__setitem__("cursor_max_bytes", 256),
+            "INVALID_PAGING",
+        )
+
+        # Pin contractual Appendix A.1 method contracts and bounds separately from schema structure.
+        methods = {m["name"]: m for m in reg["methods"]}
+        expected_rows: dict[str, tuple[str, str, int, str, str, str, dict[str, int]]] = {
+            "accounts.list": ("host_to_extension", "accounts", 15000, "default", "required", "ignore", {"max_accounts": 500, "max_account_id_bytes": 512, "max_display_chars": 120}),
+            "accounts.switch": ("host_to_extension", "accounts", 15000, "default", "required", "ignore", {"max_account_id_bytes": 512, "max_switch_id_bytes": 128}),
+            "actions.invoke": ("host_to_extension", "actions", 30000, "bulk", "conditional_menu_or_catalogue", "ignore", {"max_items": 5000, "max_message_bytes": 1024, "max_input_bytes": 16384}),
+            "auth.answer": ("host_to_extension", "auth.interaction", 8000, "default", "required", "ignore", {"min_input_bytes": 1, "max_input_bytes": 1024, "max_callback_code_bytes": 2048}),
+            "auth.begin": ("host_to_extension", "auth.interaction", 8000, "default", "required", "ignore", {"max_flow_ms": 300000, "max_tickets": 16}),
+            "auth.interaction": ("extension_to_host", "auth.interaction", 8000, "default", "required", "ignore", {"max_tickets": 16, "max_purpose_bytes": 512, "max_prompt_ms": 120000, "max_flow_ms": 300000}),
+            "catalogue.detail": ("host_to_extension", "catalogue", 8000, "default", "required", "ignore", {"max_items": 200, "default_items": 50}),
+            "catalogue.hydrate": ("host_to_extension", "catalogue.hydrate", 8000, "default", "required", "ignore", {"max_refs": 200, "max_refs_bytes_ceiling": 65536}),
+            "catalogue.page": ("host_to_extension", "catalogue", 8000, "default", "required", "ignore", {"max_items": 200}),
+            "catalogue.search": ("host_to_extension", "catalogue", 8000, "default", "required", "ignore", {"max_items": 200}),
+            "connections.open": ("extension_to_host", "connections", 8000, "default", "none", "ignore", {"max_account_bytes": 512, "max_name_chars": 80}),
+            "lease.check": ("host_to_extension", "lease", 4000, "default", "when_connections_granted", "ignore", {"max_lease_token_bytes": 512}),
+            "lease.release": ("host_to_extension", "lease", 2000, "default", "when_connections_granted", "ignore", {"max_lease_token_bytes": 512}),
+            "library.command": ("extension_to_host", "library.command", 8000, "default", "when_connections_granted", "ignore", {"max_enqueue_entries": 200, "max_args_depth": 8}),
+            "library.read": ("extension_to_host", "library.read", 8000, "default", "when_connections_granted", "ignore", {"core_read_deadline_ms": 750, "max_rows": 64, "max_row_bytes": 65536, "max_page_bytes": 524288, "max_expanded_rows": 256}),
+            "media.resolve": ("host_to_extension", "media.resolve", 8000, "default", "when_connections_granted", "ignore", {"max_item_url_bytes": 4096, "max_report_context_bytes": 4096}),
+            "playlists.apply_diff": ("host_to_extension", "playlists.write", 30000, "default", "when_connections_granted", "ignore", {}),
+            "playlists.list": ("host_to_extension", "playlists.write", 8000, "default", "when_connections_granted", "ignore", {"max_summaries": 500}),
+            "playlists.read": ("host_to_extension", "playlists.write", 30000, "bulk", "when_connections_granted", "ignore", {"max_occurrences": 5000}),
+            "radio.next": ("host_to_extension", "radio", 8000, "default", "when_connections_granted", "ignore", {"max_tracks": 500, "max_chips": 32}),
+            "radio.start": ("host_to_extension", "radio", 8000, "default", "when_connections_granted", "ignore", {"max_tracks": 500, "max_chips": 32}),
+            "radio.tune": ("host_to_extension", "radio", 8000, "default", "when_connections_granted", "ignore", {"max_tracks": 500, "max_chips": 32}),
+            "resource.consumed": ("host_to_extension", "resource.fetch", 8000, "default", "required", "ignore", {}),
+            "resource.fetch": ("host_to_extension", "resource.fetch", 8000, "default", "required", "ignore", {"max_encoded_bytes": 8388608}),
+            "secrets.delete": ("extension_to_host", "secrets", 8000, "default", "account_only", "reject", {}),
+            "secrets.get": ("extension_to_host", "secrets", 8000, "default", "per_credential_declaration", "reject", {"max_value_bytes": 16384}),
+            "secrets.put": ("extension_to_host", "secrets", 8000, "default", "account_only", "reject", {"min_value_bytes": 1, "max_value_bytes": 16384}),
+            "track.feedback": ("host_to_extension", "feedback", 8000, "default", "when_connections_granted", "ignore", {}),
+        }
+        self.assertEqual(set(methods.keys()), set(expected_rows.keys()))
+        for mname, (direction, cap, deadline, line_lim, scope_pol, unk_pol, req_limits) in expected_rows.items():
+            row = methods[mname]
+            self.assertEqual(row["direction"], direction, mname)
+            self.assertEqual(row["capability"], cap, mname)
+            self.assertEqual(row["deadline_ms"], deadline, mname)
+            self.assertEqual(row["reply_line_limit"], line_lim, mname)
+            self.assertEqual(row["scope_policy"], scope_pol, mname)
+            self.assertEqual(row["unknown_param_policy"], unk_pol, mname)
+            for lkey, lval in req_limits.items():
+                self.assertEqual(row["limits"].get(lkey), lval, f"{mname}.limits.{lkey}")
+
 
 if __name__ == "__main__":
     unittest.main()
