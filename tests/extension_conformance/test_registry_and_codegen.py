@@ -328,6 +328,45 @@ class RegistryAndCodegenTests(unittest.TestCase):
             for lkey, lval in req_limits.items():
                 self.assertEqual(row["limits"].get(lkey), lval, f"{mname}.limits.{lkey}")
 
+    def test_fix_drift_limits(self) -> None:
+        reg = schema_check.load_registry()
+        baseline_doc = codegen.render_doc(reg)
+
+        # Direct reproducer: mutating radio.next.limits.max_tracks must change generated Markdown.
+        edited = copy.deepcopy(reg)
+        next(m for m in edited["methods"] if m["name"] == "radio.next")["limits"]["max_tracks"] = 499
+        self.assertNotEqual(baseline_doc, codegen.render_doc(edited))
+
+        # Every numeric limit across every method, paging field, and manifest limit must affect Markdown output.
+        for idx, method in enumerate(reg["methods"]):
+            for lkey, lval in method["limits"].items():
+                if isinstance(lval, int) and not isinstance(lval, bool):
+                    mut = copy.deepcopy(reg)
+                    mut["methods"][idx]["limits"][lkey] = lval - 1 if lval > 1 else lval + 1
+                    self.assertNotEqual(
+                        baseline_doc,
+                        codegen.render_doc(mut),
+                        f"render_doc ignored drift in methods[{method['name']}].limits.{lkey}",
+                    )
+            for pkey, pval in method["paging"].items():
+                mut = copy.deepcopy(reg)
+                mut["methods"][idx]["paging"][pkey] = (pval - 1 if isinstance(pval, int) else f"{pval}_mut")
+                self.assertNotEqual(
+                    baseline_doc,
+                    codegen.render_doc(mut),
+                    f"render_doc ignored drift in methods[{method['name']}].paging.{pkey}",
+                )
+
+        for cat_key, lims in reg["manifest"]["limits"].items():
+            for lkey, lval in lims.items():
+                mut = copy.deepcopy(reg)
+                mut["manifest"]["limits"][cat_key][lkey] = lval - 1
+                self.assertNotEqual(
+                    baseline_doc,
+                    codegen.render_doc(mut),
+                    f"render_doc ignored drift in manifest.limits[{cat_key}].{lkey}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

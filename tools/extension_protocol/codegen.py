@@ -260,6 +260,33 @@ def _md_escape(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ")
 
 
+def _format_kv_map(mapping: dict[str, Any]) -> str:
+    if not mapping:
+        return "-"
+    parts: list[str] = []
+    for key in sorted(mapping.keys()):
+        val = mapping[key]
+        if isinstance(val, list):
+            formatted = "[" + ", ".join(str(x) for x in val) + "]"
+        elif isinstance(val, dict):
+            inner = ", ".join(f"{ik}={_format_kv_value(iv)}" for ik, iv in sorted(val.items()))
+            formatted = "{" + inner + "}"
+        elif isinstance(val, bool):
+            formatted = str(val).lower()
+        else:
+            formatted = str(val)
+        parts.append(f"`{key}={_md_escape(formatted)}`")
+    return ", ".join(parts)
+
+
+def _format_kv_value(val: Any) -> str:
+    if isinstance(val, list):
+        return "[" + ",".join(str(x) for x in val) + "]"
+    if isinstance(val, bool):
+        return str(val).lower()
+    return str(val)
+
+
 def render_doc(registry: dict[str, Any]) -> str:
     """Render deterministic Markdown reference wrapped in generated-section markers."""
     t = registry["transport"]
@@ -299,8 +326,8 @@ def render_doc(registry: dict[str, Any]) -> str:
         "",
         "### RPC Methods",
         "",
-        "| Method | Direction | Capability | Scope | Deadline (ms) | Line limit | Unknown params | Error groups and extras | Paging |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Method | Direction | Capability | Scope & readiness | Deadline (ms) | Line limit | Unknown params | Limits | Error groups and extras | Paging |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ])
     for method in registry["methods"]:
         groups = [f"`{g}`" for g in method["error_groups"]]
@@ -313,26 +340,31 @@ def render_doc(registry: dict[str, Any]) -> str:
         cap_text = f"`{method['capability']}`"
         if method["optional_in_capability"]:
             cap_text += " (optional)"
+        if method["extra_capabilities"]:
+            cap_text += " (+" + ", ".join(f"`{c}`" for c in method["extra_capabilities"]) + ")"
+        limits_text = _format_kv_map(method["limits"])
+        paging_text = _format_kv_map(method["paging"])
         out.append(
             f"| `{method['name']}` | {DIRECTION_DOC[method['direction']]} | {cap_text} "
-            f"| `{method['scope_policy']}` | `{method['deadline_ms']}` (`{method['deadline_model']}`) "
+            f"| `{method['scope_policy']}` / `{method['readiness_policy']}` | `{method['deadline_ms']}` (`{method['deadline_model']}`) "
             f"| `{method['reply_line_limit']}` | `{method['unknown_param_policy']}` "
-            f"| {err_text} | `{method['paging']['mode']}` |"
+            f"| {limits_text} | {err_text} | {paging_text} |"
         )
 
     out.extend([
         "",
         "### Non-RPC Frames",
         "",
-        "| Frame | Direction | Capability | Scope | Deadline (ms) | Line limit | Summary |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| Frame | Direction | Capability | Scope | Deadline (ms) | Line limit | Payload schema | Summary |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ])
     for frame in registry["frames"]:
         deadline = str(frame["deadline_ms"]) if frame["deadline_ms"] > 0 else "-"
+        payload_text = _format_kv_map(frame.get("payload_schema", {}))
         out.append(
             f"| `{frame['name']}` | {DIRECTION_DOC[frame['direction']]} | `{frame['capability']}` "
             f"| `{frame['scope_policy']}` | `{deadline}` | `{frame['reply_line_limit']}` "
-            f"| {_md_escape(frame['summary'])} |"
+            f"| {payload_text} | {_md_escape(frame['summary'])} |"
         )
 
     out.extend([
@@ -355,8 +387,13 @@ def render_doc(registry: dict[str, Any]) -> str:
                 part = f"`{fname}` ({fspec['type']}"
                 if "min" in fspec and "max" in fspec:
                     part += f" {fspec['min']}..{fspec['max']}"
+                if "required" in fspec:
+                    part += ", required" if fspec["required"] else ", optional"
                 part += ")"
                 field_parts.append(part)
+            extra_flags = {k: v for k, v in detail.items() if k != "fields"}
+            if extra_flags:
+                field_parts.append(_format_kv_map(extra_flags))
             detail_str = ", ".join(field_parts)
         out.append(
             f"| `{err['code']}` | `{err['group']}` | {detail_str} | {_md_escape(err['host_behavior'])} |"
@@ -375,27 +412,40 @@ def render_doc(registry: dict[str, Any]) -> str:
 
     creds = m["credentials"]
     app_cfg = m["application_config"]
+    mlims = m["limits"]
     out.extend([
         "",
         "### Manifest, Credential, and Feature Bounds",
         "",
         f"- `manifest_version`: `{m['manifest_version']}`; `protocol_versions`: `[{t['protocol_version']}]`; "
-        f"max file size `{m['max_file_bytes']}` B.",
+        f"max file size `{m['max_file_bytes']}` B; name `<= {m['max_name_chars']}` chars; "
+        f"version `<= {m['max_version_chars']}` chars; publisher `<= {m['max_publisher_chars']}` chars; "
+        f"args `<= {m['max_args']}` (each `<= {m['max_arg_chars']}` chars); capabilities `<= {m['max_capabilities']}`; "
+        f"services `<= {m['max_services']}` (service token `<= {m['max_service_token_bytes']}` B, item token `<= {m['max_item_token_bytes']}` B).",
         f"- `credentials`: `{creds['min_entries']}`..`{creds['max_entries']}` entries; "
-        f"scopes `{', '.join(creds['scopes'])}`; kinds `{', '.join(creds['kinds'])}`; "
+        f"scopes `{', '.join(creds['scopes'])}`; kinds `{', '.join(creds['kinds'])}` "
+        f"(unmaskable: `{', '.join(creds['unmaskable_kinds'])}`); "
         f"provision `{', '.join(creds['provisions'])}` (`flow` restricted to `{', '.join(creds['flow_allowed_scopes'])}`; "
         f"`service` restricted to `{', '.join(creds['service_allowed_provisions'])}`); "
         f"access `{', '.join(creds['access_modes'])}`; "
         f"plain-text non-URL `label <= {creds['max_label_chars']}` chars, `purpose <= {creds['max_purpose_chars']}` chars, "
-        f"`max_bytes <= {creds['max_bytes_ceiling']}`.",
+        f"`max_bytes` `{creds['min_max_bytes']}`..`{creds['max_bytes_ceiling']}`.",
         f"- `application_config`: up to `{app_cfg['max_entries']}` token keys, values up to `{app_cfg['max_value_bytes']}` UTF-8 B.",
-        f"- `feedback.values`: non-empty subset of `{', '.join(m['feedback']['allowed_values'])}`.",
+        f"- `feedback.values`: `{m['feedback']['min_values']}`+ subset of `{', '.join(m['feedback']['allowed_values'])}`.",
         f"- `destinations`: `{m['destinations']['min_entries']}`..`{m['destinations']['max_entries']}` entries, "
+        f"label `<= {m['destinations']['max_label_chars']}` chars, "
         f"roles `{', '.join(m['destinations']['roles'])}`, pagination `{', '.join(m['destinations']['pagination_modes'])}`.",
-        f"- `actions`: up to `{m['actions']['max_entries']}` entries, "
-        f"roles `{', '.join(m['actions']['roles'])}`, outcomes `{', '.join(m['actions']['catalogue_outcomes'])}`.",
+        f"- `actions`: up to `{m['actions']['max_entries']}` entries, label `<= {m['actions']['max_label_chars']}` chars, "
+        f"form fields `<= {m['actions']['max_form_fields']}` (label `<= {m['actions']['max_form_label_bytes']}` B, "
+        f"value `<= {m['actions']['max_form_value_bytes']}` B), placements `{', '.join(m['actions']['placements'])}`, "
+        f"inputs `{', '.join(m['actions']['inputs'])}`, roles `{', '.join(m['actions']['roles'])}`, "
+        f"outcomes `{', '.join(m['actions']['catalogue_outcomes'])}`.",
+        f"- `limits`: "
+        + "; ".join(f"`{k}`: {_format_kv_map(v)}" for k, v in sorted(mlims.items()))
+        + ".",
         f"- `item_url`: `{', '.join(m['item_url']['schemes'])}` only, up to `{m['item_url']['max_bytes']}` B, no userinfo or controls.",
-        f"- `hello.features`: `presentation: {feats['presentation']['current_version']}`.",
+        f"- `hello.features`: `presentation: {feats['presentation']['current_version']}` "
+        f"(supported: `{', '.join(str(v) for v in feats['presentation']['supported_versions'])}`).",
         DOC_END_MARKER,
         "",
     ])
