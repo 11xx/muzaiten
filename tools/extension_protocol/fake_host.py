@@ -401,15 +401,23 @@ class FakeHost:
 
     def _read_stderr_loop(self) -> None:
         assert self._proc is not None and self._proc.stderr is not None
+        max_sentinel = max(
+            (len(v.encode("utf-8")) for v in self.session.leak_sentinels.values() if v),
+            default=0,
+        )
+        carry = b""
         while True:
             chunk = self._proc.stderr.read(4096)
             if not chunk:
                 break
+            window = carry + chunk
+            if max_sentinel > 0:
+                carry = window[-max_sentinel:]
             with self._cond:
                 if len(self.stderr_bytes) < 65536:
                     self.stderr_bytes.extend(chunk[: 65536 - len(self.stderr_bytes)])
                 try:
-                    self.session.scan_sentinels("stderr", chunk)
+                    self.session.scan_sentinels("stderr", window)
                 except WireViolation as exc:
                     self.violations.append(exc)
                     self._cond.notify_all()

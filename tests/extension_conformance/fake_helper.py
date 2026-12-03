@@ -199,6 +199,12 @@ class FakeHelper:
         if self.fault == "leak-stderr":
             sys.stderr.write(f"stderr debug {SENTINEL_VALUE}\n")
             sys.stderr.flush()
+        if self.fault == "leak-stderr-split":
+            sys.stderr.buffer.write(b"x" * 4095 + SENTINEL_VALUE.encode("utf-8"))
+            sys.stderr.buffer.flush()
+        if self.fault == "leak-stderr-post-cap":
+            sys.stderr.buffer.write(b"x" * (65536 + 4095) + SENTINEL_VALUE.encode("utf-8"))
+            sys.stderr.buffer.flush()
         if self.fault == "unsolicited-id":
             self._reply_ok(999, {"unexpected": True})
 

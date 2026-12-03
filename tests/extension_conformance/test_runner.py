@@ -607,6 +607,26 @@ class RunnerSelfTests(unittest.TestCase):
             w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 1, "result": {**scope1, "account_id": "wrong-account", "switch_id": "sw-expected"}})
         self.assertEqual(ctx.exception.code, "WIRE_SWITCH_CORRELATION")
 
+    def test_fix_stderr_split(self) -> None:
+        # Sentinel spanning the 4096-byte read boundary AND after the 64 KiB diagnostic buffer fills.
+        def run_fault(fault_name: str) -> runner.RunReport:
+            eng = runner.ConformanceRunner(
+                registry=self.registry,
+                manifest=self.scenario["manifest"],
+                argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", fault_name],
+                scenario=self.scenario,
+                net_sandbox="none",
+            )
+            return eng.run(mode="smoke")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            rep_split, rep_post_cap = list(pool.map(run_fault, ("leak-stderr-split", "leak-stderr-post-cap")))
+
+        for label, rep in (("split", rep_split), ("post_cap", rep_post_cap)):
+            with self.subTest(case=label):
+                self.assertFalse(rep.passed)
+                self.assertEqual(rep.cases[0].diagnostic_code, "WIRE_SECRET_LEAK")
+
 
 if __name__ == "__main__":
     unittest.main()
