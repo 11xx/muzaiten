@@ -274,12 +274,13 @@ void ExtensionOutboxTest::failedAckDoesNotClaimDurabilityOrClearBacklog()
     Connection blocker;
     blocker.db.setDatabaseName(path);
     QVERIFY(blocker.db.open());
-    QSqlQuery lock(blocker.db);
-    QVERIFY(lock.exec(QStringLiteral("BEGIN IMMEDIATE")));
+    QSqlQuery fault(blocker.db);
+    QVERIFY(fault.exec(QStringLiteral(
+        "CREATE TRIGGER fail_ack BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'ack write failed'); END")));
     const auto failed = box.acknowledge(QStringLiteral("example.a"), {before->events.first().sequence});
     QVERIFY(failed->done && !failed->ok);
     QVERIFY(!failed->error.isEmpty());
-    QVERIFY(lock.exec(QStringLiteral("ROLLBACK")));
+    QVERIFY(fault.exec(QStringLiteral("DROP TRIGGER fail_ack")));
     const auto after = box.pending(QStringLiteral("example.a"));
     QVERIFY(after->done && after->error.isEmpty());
     QCOMPARE(after->events.size(), 1);
