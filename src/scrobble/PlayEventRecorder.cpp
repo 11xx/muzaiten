@@ -148,7 +148,7 @@ void PlayEventRecorder::finalizeOpenEvent(const QString &outcome)
     const qint64 now = m_msecsNow();
     const qint64 played = playedMs(now);
 
-    const auto display = m_track.persistedDisplayFields();
+    const auto display = m_track.persistedDisplayFields(Track::Destination::Private);
     ListenHistoryStore::PlayEvent event;
     event.startedAtSecs = m_startedAtMs / 1000;
     event.endedAtSecs = now / 1000;

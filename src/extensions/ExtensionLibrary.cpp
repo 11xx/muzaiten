@@ -240,15 +240,31 @@ CoreResult<QJsonObject> occurrenceJsonFromCore(const CorePlaylistOccurrence &row
     }
 
     const Value *display = member(body, "display");
+    const auto *durationPtr = get<std::uint64_t>(member(display, "duration_ms"));
+    Track displayTrack;
+    displayTrack.title = coreText(display, "title");
+    displayTrack.artistName = coreText(display, "artist");
+    displayTrack.albumTitle = coreText(display, "album");
+    if (durationPtr) displayTrack.durationMs = static_cast<qint64>(*durationPtr);
+    if (const auto *maskPtr = hintUint("account_display_mask"); maskPtr && *maskPtr != 0) {
+        displayTrack.extensionListing.emplace();
+        displayTrack.extensionListing->accountScoped = false;
+        displayTrack.extensionAccountDisplayMask = static_cast<quint32>(*maskPtr);
+        displayTrack.extensionAccountDisplayExtension = hintText("account_display_extension");
+        displayTrack.extensionAccountDisplayAccount = hintText("account_display_account");
+    }
+    const bool sameSupplier = displayTrack.accountDisplaySuppliedBy(extensionId, connectionId, allowedConnections);
+    const auto safeDisplay = displayTrack.persistedDisplayFields(
+        sameSupplier ? Track::Destination::Private : Track::Destination::Shared);
     QJsonObject entry{
         {u"occurrence"_s, id},
         {u"position"_s, static_cast<qint64>(row.place)},
-        {u"title"_s, coreText(display, "title")},
-        {u"artist"_s, coreText(display, "artist")},
-        {u"album"_s, coreText(display, "album")},
+        {u"title"_s, safeDisplay.title},
+        {u"artist"_s, safeDisplay.artistName},
+        {u"album"_s, safeDisplay.albumTitle},
     };
-    if (const auto *duration = get<std::uint64_t>(member(display, "duration_ms")))
-        entry.insert(u"duration_ms"_s, static_cast<qint64>(*duration));
+    if (durationPtr)
+        entry.insert(u"duration_ms"_s, safeDisplay.durationMs);
     if (!recording.isEmpty()) entry.insert(u"recording"_s, recording);
     if (!effectiveListing.isEmpty()) entry.insert(u"listing"_s, effectiveListing);
     if (!itemId.isEmpty()) entry.insert(u"item"_s, itemId);
@@ -281,7 +297,9 @@ CoreResult<QJsonObject> occurrenceJsonFromTrack(const Track &track, qsizetype po
         if (route.status != ServiceRouteResult::Status::Routed) return {};
         ref = MediaRef::fromUri(route.uri);
         rowExtension = route.extensionId;
-        rowConnection = route.connectionId;
+        rowConnection = (track.isPublicExtensionListing() && !track.extensionListingId.isEmpty())
+            ? QString{}
+            : route.connectionId;
     } else {
         ref = MediaRef::fromUri(track.path);
         rowExtension = ref ? ref->extensionId : QString{};
@@ -292,7 +310,9 @@ CoreResult<QJsonObject> occurrenceJsonFromTrack(const Track &track, qsizetype po
         rowExtension, rowConnection, track.extensionListingId, core);
     if (!owned) return std::unexpected(owned.error());
     if (!*owned) return {};
-    const auto display = track.persistedDisplayFields();
+    const bool sameSupplier = track.accountDisplaySuppliedBy(extensionId, connectionId, allowedConnections);
+    const auto display = track.persistedDisplayFields(
+        sameSupplier ? Track::Destination::Private : Track::Destination::Shared);
     QJsonObject entry{
         {u"occurrence"_s, track.queueOccurrenceId},
         {u"position"_s, static_cast<qint64>(position)},

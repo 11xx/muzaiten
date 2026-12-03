@@ -28,13 +28,13 @@ constexpr qint64 kTrackStartPlayingNowMinSecs = 10;
 
 QString trackTitle(const Track &track)
 {
-    const QString title = track.persistedDisplayFields().title.trimmed();
+    const QString title = track.persistedDisplayFields(Track::Destination::Private).title.trimmed();
     return title.isEmpty() ? track.filename : title;
 }
 
 QString artistName(const Track &track)
 {
-    const auto display = track.persistedDisplayFields();
+    const auto display = track.persistedDisplayFields(Track::Destination::Private);
     return display.artistName.trimmed().isEmpty() ? display.albumArtistName.trimmed() : display.artistName.trimmed();
 }
 
@@ -738,7 +738,7 @@ QJsonObject ListenBrainzScrobbler::listenObject(const Track &track, qint64 liste
 
 QJsonObject ListenBrainzScrobbler::metadataObject(const Track &track) const
 {
-    const auto display = track.persistedDisplayFields();
+    const auto display = track.persistedDisplayFields(Track::Destination::Private);
     QJsonObject metadata;
     metadata.insert(QStringLiteral("artist_name"), artistName(track));
     metadata.insert(QStringLiteral("track_name"), trackTitle(track));
@@ -749,7 +749,7 @@ QJsonObject ListenBrainzScrobbler::metadataObject(const Track &track) const
 
 QJsonObject ListenBrainzScrobbler::additionalInfoObject(const Track &track) const
 {
-    const auto display = track.persistedDisplayFields();
+    const auto display = track.persistedDisplayFields(Track::Destination::Private);
     QJsonObject additionalInfo;
     if (!display.artistName.trimmed().isEmpty()) {
         additionalInfo.insert(QStringLiteral("artist_names"), QJsonArray{display.artistName.trimmed()});

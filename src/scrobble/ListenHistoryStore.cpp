@@ -172,7 +172,7 @@ void insertIfPositive(QJsonObject &object, const QString &key, qint64 value)
 // leaves the library (the row columns only carry the scrobble-relevant core).
 QJsonObject trackToJson(const Track &track)
 {
-    const auto display = track.persistedDisplayFields();
+    const auto display = track.persistedDisplayFields(Track::Destination::Private);
     QJsonObject json;
     insertIfPresent(json, QStringLiteral("path"), track.path);
     insertIfPresent(json, QStringLiteral("filename"), track.filename);
@@ -896,7 +896,7 @@ qint64 ListenHistoryStore::recordListen(const Track &track, qint64 listenedAtSec
                                         const QStringList &destinationIds)
 {
     MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::recordListen");
-    const auto display = track.persistedDisplayFields();
+    const auto display = track.persistedDisplayFields(Track::Destination::Private);
     const QString title = display.title.trimmed().isEmpty() ? track.filename : display.title.trimmed();
     const QString artist = display.artistName.trimmed().isEmpty() ? display.albumArtistName.trimmed() : display.artistName.trimmed();
     if (!m_db.isOpen() || listenedAtSecs <= 0 || title.isEmpty()) {
@@ -3669,7 +3669,7 @@ qint64 ListenHistoryStore::recordPlayEvent(const PlayEvent &event)
     // ended_at is nullable; a non-positive value means the event was never
     // finalized against the clock, so leave it NULL rather than storing 0.
     query.addBindValue(event.endedAtSecs > 0 ? QVariant(event.endedAtSecs) : QVariant(QMetaType(QMetaType::LongLong)));
-    const auto display = event.track.persistedDisplayFields();
+    const auto display = event.track.persistedDisplayFields(Track::Destination::Private);
     const bool droppedDuration = event.track.durationMs > 0 && display.durationMs <= 0;
     const qint64 persistedDurationMs = droppedDuration ? 0 : event.durationMs;
     const double persistedCompletion = droppedDuration ? -1.0 : event.completion;

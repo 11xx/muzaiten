@@ -7,6 +7,7 @@
 #include "core/Rating.h"
 
 #include <QByteArray>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QtTypes>
@@ -116,14 +117,23 @@ struct Track {
     // Stated recording ISRC carried from extension metadata/catalogue (never minted by host).
     QString isrc;
     // Bitmask of display-only fields populated on a public row from an account-authenticated
-    // playback reply. Persistence, caches, delivery, and exports read display fields through
-    // persistedDisplayFields(), which drops masked fields when the row is public.
+    // playback reply. Sinks read display fields through persistedDisplayFields(Destination),
+    // keeping masked fields for Private user sinks and dropping them for Shared boundaries.
     enum AccountDisplayField : quint32 {
         AccountDisplayNone = 0,
         AccountDisplayTitle = 1u << 0,
         AccountDisplayDuration = 1u << 1,
     };
     quint32 extensionAccountDisplayMask = AccountDisplayNone;
+    // Extension and account (connection ID) that supplied masked display fields on a public row.
+    // Empty when no masked fields exist or when multiple suppliers contributed.
+    QString extensionAccountDisplayExtension;
+    QString extensionAccountDisplayAccount;
+
+    enum class Destination {
+        Private,
+        Shared,
+    };
 
     struct PersistedDisplayFields {
         QString title;
@@ -143,12 +153,54 @@ struct Track {
         return extensionAccountDisplayMask != AccountDisplayNone;
     }
 
-    // Single accessor for display fields leaving the live playing-row display (history,
-    // scrobble/report payloads, queue snapshots, playlist mirrors, caches, evidence, exports).
-    PersistedDisplayFields persistedDisplayFields() const
+    void markAccountDisplayField(AccountDisplayField field, const QString &supplierExtension,
+                                 const QString &supplierAccount)
+    {
+        if (field == AccountDisplayNone) return;
+        const bool hadMask = extensionAccountDisplayMask != AccountDisplayNone;
+        extensionAccountDisplayMask |= field;
+        if (supplierExtension.isEmpty()) {
+            extensionAccountDisplayExtension.clear();
+            extensionAccountDisplayAccount.clear();
+        } else if (!hadMask) {
+            extensionAccountDisplayExtension = supplierExtension;
+            extensionAccountDisplayAccount = supplierAccount;
+        } else if (extensionAccountDisplayExtension != supplierExtension
+                   || extensionAccountDisplayAccount != supplierAccount) {
+            extensionAccountDisplayExtension.clear();
+            extensionAccountDisplayAccount.clear();
+        }
+    }
+
+    void clearAccountDisplayField(AccountDisplayField field)
+    {
+        extensionAccountDisplayMask &= ~static_cast<quint32>(field);
+        if (extensionAccountDisplayMask == AccountDisplayNone) {
+            extensionAccountDisplayExtension.clear();
+            extensionAccountDisplayAccount.clear();
+        }
+    }
+
+    bool accountDisplaySuppliedBy(const QString &extensionId, const QString &connectionId,
+                                  const QSet<QString> &allowedConnections = {}) const
+    {
+        if (extensionAccountDisplayExtension.isEmpty() || extensionAccountDisplayExtension != extensionId)
+            return false;
+        if (extensionAccountDisplayAccount.isEmpty())
+            return connectionId.isEmpty();
+        return extensionAccountDisplayAccount == connectionId
+            || allowedConnections.contains(extensionAccountDisplayAccount);
+    }
+
+    // Single accessor for display fields leaving the live playing-row display.
+    // Private destinations (user history, scrobbles, queue snapshots, playlists, clipboard,
+    // local radio) keep masked account-provenance display fields; Shared destinations
+    // (public catalogue evidence, admission, enrichment, public caches, public sibling merges,
+    // and cross-extension or cross-account payloads) drop them on public extension listings.
+    PersistedDisplayFields persistedDisplayFields(Destination destination) const
     {
         PersistedDisplayFields out{title, artistName, albumArtistName, albumTitle, durationMs};
-        if (isPublicExtensionListing()) {
+        if (destination == Destination::Shared && isPublicExtensionListing()) {
             if (extensionAccountDisplayMask & AccountDisplayTitle) out.title.clear();
             if (extensionAccountDisplayMask & AccountDisplayDuration) out.durationMs = 0;
         }

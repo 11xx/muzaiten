@@ -210,7 +210,7 @@ QVector<QJsonObject> automaticQueueSnapshotsFromRoot(const QJsonObject &root)
 
 QJsonObject trackToJson(const Track &track)
 {
-    const auto display = track.persistedDisplayFields();
+    const auto display = track.persistedDisplayFields(Track::Destination::Private);
     QJsonObject root;
     root.insert(QStringLiteral("path"), track.path);
     root.insert(QStringLiteral("parentDir"), track.parentDir);
@@ -248,6 +248,13 @@ QJsonObject trackToJson(const Track &track)
     if (!track.extensionAlbumKey.isEmpty()) root.insert(QStringLiteral("extensionAlbumKey"), track.extensionAlbumKey);
     if (!track.extensionArtistKey.isEmpty()) root.insert(QStringLiteral("extensionArtistKey"), track.extensionArtistKey);
     if (!track.sourceAttribution.isEmpty()) root.insert(QStringLiteral("sourceAttribution"), track.sourceAttribution);
+    if (track.isPublicExtensionListing() && track.hasAccountDisplayMetadata()) {
+        root.insert(QStringLiteral("accountDisplayMask"), static_cast<qint64>(track.extensionAccountDisplayMask));
+        if (!track.extensionAccountDisplayExtension.isEmpty())
+            root.insert(QStringLiteral("accountDisplayExtension"), track.extensionAccountDisplayExtension);
+        if (!track.extensionAccountDisplayAccount.isEmpty())
+            root.insert(QStringLiteral("accountDisplayAccount"), track.extensionAccountDisplayAccount);
+    }
     return root;
 }
 
@@ -285,6 +292,12 @@ Track trackFromJson(const QJsonObject &root)
     track.extensionAlbumKey = root.value(QStringLiteral("extensionAlbumKey")).toString();
     track.extensionArtistKey = root.value(QStringLiteral("extensionArtistKey")).toString();
     track.sourceAttribution = root.value(QStringLiteral("sourceAttribution")).toString();
+    const quint32 accountMask = static_cast<quint32>(root.value(QStringLiteral("accountDisplayMask")).toInteger(0));
+    if (accountMask != Track::AccountDisplayNone) {
+        track.extensionAccountDisplayMask = accountMask;
+        track.extensionAccountDisplayExtension = root.value(QStringLiteral("accountDisplayExtension")).toString();
+        track.extensionAccountDisplayAccount = root.value(QStringLiteral("accountDisplayAccount")).toString();
+    }
     // Snapshots without persisted codec fall back to the lower-cased file extension
     // for local paths so DSD detection recovers immediately.
     if (track.codec.isEmpty() && !track.hasServiceSource()) {
@@ -338,7 +351,7 @@ void scrubPrivateQueueFields(Value &body, Value *extractedHints = nullptr)
 std::pair<Value, Value> queueOccurrenceParts(const Track &track)
 {
     const bool publicListing = track.isPublicExtensionListing();
-    const auto displayFields = track.persistedDisplayFields();
+    const auto displayFields = track.persistedDisplayFields(Track::Destination::Private);
     auto body = track.queueOccurrenceBody.isEmpty() ? object() : decodeRecord(ByteView{
         reinterpret_cast<const std::uint8_t *>(track.queueOccurrenceBody.constData()),
         static_cast<std::size_t>(track.queueOccurrenceBody.size())});
@@ -411,6 +424,16 @@ std::pair<Value, Value> queueOccurrenceParts(const Track &track)
             setMember(privateHints, "artist_key", stringValue(track.extensionArtistKey.toStdString()));
         if (!track.sourceAttribution.isEmpty())
             setMember(privateHints, "source_attribution", stringValue(track.sourceAttribution.toStdString()));
+        if (publicListing && track.hasAccountDisplayMetadata()) {
+            setMember(privateHints, "account_display_mask",
+                      Value{static_cast<std::uint64_t>(track.extensionAccountDisplayMask)});
+            if (!track.extensionAccountDisplayExtension.isEmpty())
+                setMember(privateHints, "account_display_extension",
+                          stringValue(track.extensionAccountDisplayExtension.toStdString()));
+            if (!track.extensionAccountDisplayAccount.isEmpty())
+                setMember(privateHints, "account_display_account",
+                          stringValue(track.extensionAccountDisplayAccount.toStdString()));
+        }
     } else if (QFileInfo(track.path).isAbsolute() || track.path.startsWith(QStringLiteral("http"), Qt::CaseInsensitive)) {
         // Absolute paths are display hints. Source selection uses Core bindings.
         setMember(privateHints, "local_hint", stringValue(track.path.toStdString()));
@@ -536,6 +559,12 @@ Track queueOccurrenceTrack(const Value &body, const Value &privateHints = {})
         track.extensionArtistKey = hintText("artist_key");
     if (track.sourceAttribution.isEmpty())
         track.sourceAttribution = hintText("source_attribution");
+    if (const auto accountMask = static_cast<quint32>(hintUint("account_display_mask"));
+        accountMask != Track::AccountDisplayNone) {
+        track.extensionAccountDisplayMask = accountMask;
+        track.extensionAccountDisplayExtension = hintText("account_display_extension");
+        track.extensionAccountDisplayAccount = hintText("account_display_account");
+    }
     return track;
 }
 
@@ -955,7 +984,7 @@ std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &
     for (const auto &track : tracks) {
         if (track.path.isEmpty()) continue;
         const bool trackExplicitPublic = track.isPublicExtensionListing();
-        const auto displayFields = track.persistedDisplayFields();
+        const auto displayFields = track.persistedDisplayFields(Track::Destination::Private);
         auto body = object();
         auto display = object();
         setMember(display, "title", stringValue(displayFields.title.toStdString()));
@@ -2118,7 +2147,7 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
                 && !usedIds.contains(track.queueOccurrenceId)) {
                 matched = existingByOccId.value(track.queueOccurrenceId);
             } else {
-                const auto display = track.persistedDisplayFields();
+                const auto display = track.persistedDisplayFields(Track::Destination::Private);
                 const QString key = track.localCatalogue && !track.localCatalogue->recording.isEmpty()
                     ? QStringLiteral("rec:") + track.localCatalogue->recording
                     : QStringLiteral("meta:") + display.title + QLatin1Char('|') + display.artistName;
@@ -2229,7 +2258,7 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
             }
         }
         if (itemId <= 0) {
-            const auto display = track.persistedDisplayFields();
+            const auto display = track.persistedDisplayFields(Track::Destination::Private);
             PlaylistItem item;
             item.trackPath = track.path;
             item.titleSnapshot = display.title.isEmpty() ? track.filename : display.title;
@@ -2281,7 +2310,7 @@ bool QueueSession::forkQueueAsNewPlaylist(const QString &name, const QVector<Tra
     }
     for (const Track &track : tracks) {
         if (track.path.isEmpty()) continue;
-        const auto display = track.persistedDisplayFields();
+        const auto display = track.persistedDisplayFields(Track::Destination::Private);
         PlaylistItem item;
         item.trackPath = track.path;
         item.titleSnapshot = display.title.isEmpty() ? track.filename : display.title;
@@ -2360,7 +2389,7 @@ void QueueSession::prepareQueueForTrackAddition(const QVector<Track> &tracks)
         bool changed = false;
         for (const Track &track : tracks) {
             if (track.path.isEmpty() || existingPaths.contains(track.path)) continue;
-            const auto display = track.persistedDisplayFields();
+            const auto display = track.persistedDisplayFields(Track::Destination::Private);
             PlaylistItem item;
             item.trackPath = track.path;
             item.titleSnapshot = display.title.isEmpty() ? track.filename : display.title;

@@ -109,7 +109,7 @@ std::expected<ScrobblePendingAck, QString> parsePendingAckImpl(const QString &ra
 
 QByteArray submissionSnapshot(const Track &track)
 {
-    const auto display = track.persistedDisplayFields();
+    const auto display = track.persistedDisplayFields(Track::Destination::Private);
     Track clean;
     clean.title = display.title;
     clean.artistName = display.artistName;

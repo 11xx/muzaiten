@@ -307,7 +307,7 @@ int trackYear(const Track &track)
 
 TrackScorer::Candidate candidateFromTrack(const Track &track)
 {
-    const auto display = track.persistedDisplayFields();
+    const auto display = track.persistedDisplayFields(Track::Destination::Private);
     TrackScorer::Candidate candidate;
     candidate.path = track.path;
     candidate.songKey = FoldKey::songKey(track.musicBrainz.recordingId,
@@ -1333,7 +1333,7 @@ void RadioSession::notePlayed(const Track &track)
     if (m_contextMode == ContextMode::MovingContext) {
         m_pendingPaths.removeAll(track.path);
     }
-    const auto display = track.persistedDisplayFields();
+    const auto display = track.persistedDisplayFields(Track::Destination::Private);
     pushRecentArtist(m_recentArtists, FoldKey::fold(display.artistName), kThrottleArtists);
 
     QStringList genres;

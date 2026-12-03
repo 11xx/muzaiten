@@ -3006,7 +3006,7 @@ void PlaylistView::pasteItems()
             if (!track.localCatalogue || track.localCatalogue->recording.isEmpty()) {
                 continue;
             }
-            const auto display = track.persistedDisplayFields();
+            const auto display = track.persistedDisplayFields(Track::Destination::Private);
             PlaylistItem item;
             item.trackPath = track.path;
             item.titleSnapshot = display.title.isEmpty() ? track.filename : display.title;
@@ -3089,7 +3089,7 @@ void PlaylistView::pasteItems()
         QVector<qint64> newIds;
         newIds.reserve(clipboardTracks.size());
         for (const Track &track : clipboardTracks) {
-            const auto display = track.persistedDisplayFields();
+            const auto display = track.persistedDisplayFields(Track::Destination::Private);
             PlaylistItem item;
             item.playlistId = playlistId;
             item.trackPath = track.path;

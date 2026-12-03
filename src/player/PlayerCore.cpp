@@ -982,14 +982,17 @@ PlayerCore::ResolvedMetadataUpdate PlayerCore::applySourceMetadata(Track &track,
             result.rowChanged = true;
             result.metadataBackfilled = true;
         };
+        const QString supplierExt = !source.extensionId.isEmpty()
+            ? source.extensionId
+            : (owner ? owner->extension : QString{});
         if (track.title.isEmpty() && !meta.title.isEmpty()) {
             track.title = meta.title;
-            track.extensionAccountDisplayMask |= Track::AccountDisplayTitle;
+            track.markAccountDisplayField(Track::AccountDisplayTitle, supplierExt, source.connectionId);
             markDisplayFill();
         }
         if (track.durationMs <= 0 && meta.durationMs > 0) {
             track.durationMs = meta.durationMs;
-            track.extensionAccountDisplayMask |= Track::AccountDisplayDuration;
+            track.markAccountDisplayField(Track::AccountDisplayDuration, supplierExt, source.connectionId);
             markDisplayFill();
         }
         return result;
@@ -2227,13 +2230,14 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
         const auto srcOwner = playerTrackOwnerKey(rawSrc, m_mediaResolver);
         if (!dstOwner || !srcOwner || *dstOwner != *srcOwner) return false;
         if (!dstOwner->isPublic() && hasExplicitAccountPin(dst) != hasExplicitAccountPin(rawSrc)) return false;
-        const auto srcDisplay = rawSrc.persistedDisplayFields();
+        const auto srcDisplay = rawSrc.persistedDisplayFields(
+            dstOwner->isPublic() ? Track::Destination::Shared : Track::Destination::Private);
         const Track &src = rawSrc;
         bool changed = false;
         if ((dst.title.isEmpty() || (dst.extensionAccountDisplayMask & Track::AccountDisplayTitle))
             && !srcDisplay.title.isEmpty()) {
             dst.title = srcDisplay.title;
-            dst.extensionAccountDisplayMask &= ~Track::AccountDisplayTitle;
+            dst.clearAccountDisplayField(Track::AccountDisplayTitle);
             changed = true;
         }
         if (dst.artistName.isEmpty() && !srcDisplay.artistName.isEmpty()) {
@@ -2253,7 +2257,7 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
         if ((dst.durationMs <= 0 || (dst.extensionAccountDisplayMask & Track::AccountDisplayDuration))
             && srcDisplay.durationMs > 0) {
             dst.durationMs = srcDisplay.durationMs;
-            dst.extensionAccountDisplayMask &= ~Track::AccountDisplayDuration;
+            dst.clearAccountDisplayField(Track::AccountDisplayDuration);
             changed = true;
         }
         if (dst.trackNumber <= 0 && src.trackNumber > 0) {
@@ -2646,6 +2650,9 @@ void PlayerCore::backfillCurrentTrackDuration(qint64 durationMs)
     const auto currentOwner = playerTrackOwnerKey(m_currentTrack, m_mediaResolver);
     const bool currentIsPublic = currentOwner && currentOwner->isPublic();
     const bool markAccountDuration = currentIsPublic && !m_activeSource.connectionId.isEmpty();
+    const QString supplierExt = !m_activeSource.extensionId.isEmpty()
+        ? m_activeSource.extensionId
+        : (currentOwner ? currentOwner->extension : QString{});
     QVector<int> updatedRows;
     for (int i = 0; i < m_queue.size(); ++i) {
         if (m_queue[i].durationMs > 0) continue;
@@ -2658,14 +2665,20 @@ void PlayerCore::backfillCurrentTrackDuration(qint64 durationMs)
         }
         if (matches) {
             m_queue[i].durationMs = durationMs;
-            if (markAccountDuration) m_queue[i].extensionAccountDisplayMask |= Track::AccountDisplayDuration;
+            if (markAccountDuration) {
+                m_queue[i].markAccountDisplayField(Track::AccountDisplayDuration, supplierExt,
+                                                   m_activeSource.connectionId);
+            }
             updatedRows.append(i);
         }
     }
     bool currentUpdated = false;
     if (m_currentTrack.durationMs <= 0) {
         m_currentTrack.durationMs = durationMs;
-        if (markAccountDuration) m_currentTrack.extensionAccountDisplayMask |= Track::AccountDisplayDuration;
+        if (markAccountDuration) {
+            m_currentTrack.markAccountDisplayField(Track::AccountDisplayDuration, supplierExt,
+                                                   m_activeSource.connectionId);
+        }
         currentUpdated = true;
     }
     if (!updatedRows.isEmpty()) {

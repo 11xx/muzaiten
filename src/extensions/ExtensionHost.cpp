@@ -3941,6 +3941,32 @@ QString ExtensionHost::activeConnectionId(const QString &extensionId) const
     return entry->binding->id;
 }
 
+ExtensionRadioSeed ExtensionHost::radioSeedFromTrack(const QString &extensionId, const Track &seedTrack,
+                                                     const QString &accountPin) const
+{
+    const auto routing = serviceRouting();
+    const auto extEntry = routing ? routing->extension(extensionId) : std::nullopt;
+    const QString targetConn = accountPin.isEmpty() && extEntry ? extEntry->activeConnectionId : accountPin;
+    QSet<QString> allowedConnections;
+    if (!targetConn.isEmpty()) allowedConnections.insert(targetConn);
+    if (extEntry && extEntry->activeConnectionId == targetConn) {
+        if (!extEntry->activeAccountId.isEmpty()) allowedConnections.insert(extEntry->activeAccountId);
+        for (const QString &cid : extEntry->activeAccountConnectionIds) {
+            if (!cid.isEmpty()) allowedConnections.insert(cid);
+        }
+    }
+    const bool sameSupplier = seedTrack.accountDisplaySuppliedBy(extensionId, targetConn, allowedConnections);
+    const auto display = seedTrack.persistedDisplayFields(
+        sameSupplier ? Track::Destination::Private : Track::Destination::Shared);
+    ExtensionRadioSeed seed;
+    seed.kind = QStringLiteral("track");
+    seed.title = display.title.isEmpty() ? seedTrack.filename : display.title;
+    seed.artist = display.artistName.isEmpty() ? display.albumArtistName : display.artistName;
+    seed.album = display.albumTitle;
+    seed.durationMs = display.durationMs;
+    return seed;
+}
+
 Async::RequestId ExtensionHost::startExtensionRadio(const QString &id, const ExtensionRadioSeed &seed, const QString &chip,
                                                     std::function<void(Async::Result<ExtensionRadioPage>)> done,
                                                       const QString &accountPin)
@@ -4276,7 +4302,7 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
             item.fields.identifiers = std::move(ids);
         }
     } else {
-        const auto display = track.persistedDisplayFields();
+        const auto display = track.persistedDisplayFields(Track::Destination::Shared);
         const QString title = plainText(display.title);
         item.fields.title = title.isEmpty() ? ref->item : title;
         if (display.durationMs > 0) item.fields.durationMs = static_cast<quint64>(display.durationMs);

@@ -93,7 +93,7 @@ Async::RequestId HistoryWriter::write(std::function<qint64(ListenHistoryStore &)
 Async::RequestId HistoryWriter::recordListen(Track track, qint64 at, QStringList destinations, Completion done)
 {
     return write([track = std::move(track), at, destinations = std::move(destinations)](ListenHistoryStore &store) {
-        const auto display = track.persistedDisplayFields();
+        const auto display = track.persistedDisplayFields(Track::Destination::Private);
         const QString title = display.title.trimmed().isEmpty() ? track.filename : display.title.trimmed();
         if (at <= 0 || title.isEmpty()) return qint64(-1);
         const qint64 id = store.recordListen(track, at, destinations);

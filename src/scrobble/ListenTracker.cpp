@@ -68,14 +68,15 @@ void ListenTracker::playbackStateChanged(bool playing)
     }
 }
 
-void ListenTracker::updateDuration(qint64 durationMs, bool accountProvenance)
+void ListenTracker::updateDuration(qint64 durationMs, bool accountProvenance,
+                                   const QString &supplierExtension, const QString &supplierAccount)
 {
     if (!m_hasCurrentTrack || durationMs <= 0) {
         return;
     }
     if (m_currentTrack.durationMs > 0 && std::abs(m_currentTrack.durationMs - durationMs) < 1000) {
         if (accountProvenance && m_currentTrack.isPublicExtensionListing()) {
-            m_currentTrack.extensionAccountDisplayMask |= Track::AccountDisplayDuration;
+            m_currentTrack.markAccountDisplayField(Track::AccountDisplayDuration, supplierExtension, supplierAccount);
         }
         return;
     }
@@ -83,7 +84,7 @@ void ListenTracker::updateDuration(qint64 durationMs, bool accountProvenance)
         || (m_currentTrack.extensionAccountDisplayMask & Track::AccountDisplayDuration);
     m_currentTrack.durationMs = durationMs;
     if (accountProvenance && hadNoPublicDuration && m_currentTrack.isPublicExtensionListing()) {
-        m_currentTrack.extensionAccountDisplayMask |= Track::AccountDisplayDuration;
+        m_currentTrack.markAccountDisplayField(Track::AccountDisplayDuration, supplierExtension, supplierAccount);
     }
     m_requiredMs = requiredListenMs(m_currentTrack);
     checkListenProgress();
@@ -104,10 +105,11 @@ void ListenTracker::checkListenProgress()
 
 qint64 ListenTracker::requiredListenMs(const Track &track) const
 {
-    if (track.durationMs <= 0) {
+    const qint64 durationMs = track.persistedDisplayFields(Track::Destination::Private).durationMs;
+    if (durationMs <= 0) {
         return maxRequiredListenMs;
     }
-    return std::min(track.durationMs / 2, maxRequiredListenMs);
+    return std::min(durationMs / 2, maxRequiredListenMs);
 }
 
 qint64 ListenTracker::playedMs() const

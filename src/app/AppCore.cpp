@@ -2332,7 +2332,9 @@ void AppCore::setupMprisWiring()
             if (m_listenTracker) {
                 const bool accountDuration = m_player
                     && (m_player->currentTrack().extensionAccountDisplayMask & Track::AccountDisplayDuration) != 0;
-                m_listenTracker->updateDuration(dur, accountDuration);
+                const QString supplierExt = m_player ? m_player->currentTrack().extensionAccountDisplayExtension : QString{};
+                const QString supplierAcct = m_player ? m_player->currentTrack().extensionAccountDisplayAccount : QString{};
+                m_listenTracker->updateDuration(dur, accountDuration, supplierExt, supplierAcct);
             }
         }
     });
@@ -2468,7 +2470,12 @@ void AppCore::admitPlaybackFingerprintEvidence(const QString &mediaUri, quint32 
     if (track.durationMs <= 0) {
         track.durationMs = static_cast<qint64>(durationMs);
         if (track.isPublicExtensionListing() && !m_player->activeSource().connectionId.isEmpty()) {
-            track.extensionAccountDisplayMask |= Track::AccountDisplayDuration;
+            const auto &active = m_player->activeSource();
+            const auto ref = MediaRef::fromUri(track.path);
+            const QString supplierExt = !active.extensionId.isEmpty()
+                ? active.extensionId
+                : (ref ? ref->extensionId : QString{});
+            track.markAccountDisplayField(Track::AccountDisplayDuration, supplierExt, active.connectionId);
         }
     }
 
@@ -6246,11 +6253,12 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
     }
     if (!isExtensionMedia(routed.path)) return;
     // Playback metadata backfill can originate from an account-authenticated stream resolution;
-    // never prime a public cache key from it, and read display fields through persistedDisplayFields().
+    // never prime a public cache key from it, and drop account-masked display fields for Shared
+    // catalogue enrichment.
     if (!explicitPublicListing) {
         rememberExtensionTrackMetadata(routed);
     }
-    const auto display = routed.persistedDisplayFields();
+    const auto display = routed.persistedDisplayFields(Track::Destination::Shared);
     if (!m_selectedHistory || !m_catalogueOwner || !m_extensions) return;
 
     const auto ref = MediaRef::fromUri(routed.path);
@@ -6470,7 +6478,8 @@ void AppCore::rememberExtensionTrackMetadata(const Track &rawTrack)
     const auto ownerKey = extensionTrackOwnerKey(rawTrack, routing.get());
     if (!ownerKey || !ownerKey->valid()) return;
     // Never seed a public metadata cache entry from display fields carrying account provenance.
-    const auto display = rawTrack.persistedDisplayFields();
+    const auto display = rawTrack.persistedDisplayFields(
+        ownerKey->isPublic() ? Track::Destination::Shared : Track::Destination::Private);
     const Track &track = rawTrack;
     const QString cacheKey = ownerKey->cacheKey();
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
@@ -6663,7 +6672,7 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks)
             if ((track.title.isEmpty() || (track.extensionAccountDisplayMask & Track::AccountDisplayTitle))
                 && !m.title.isEmpty()) {
                 track.title = m.title;
-                track.extensionAccountDisplayMask &= ~Track::AccountDisplayTitle;
+                track.clearAccountDisplayField(Track::AccountDisplayTitle);
             }
             if (track.artistName.isEmpty() && !m.artist.isEmpty()) track.artistName = m.artist;
             if (track.albumTitle.isEmpty() && !m.album.isEmpty()) track.albumTitle = m.album;
@@ -6671,7 +6680,7 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks)
             if ((track.durationMs <= 0 || (track.extensionAccountDisplayMask & Track::AccountDisplayDuration))
                 && m.durationMs > 0) {
                 track.durationMs = m.durationMs;
-                track.extensionAccountDisplayMask &= ~Track::AccountDisplayDuration;
+                track.clearAccountDisplayField(Track::AccountDisplayDuration);
             }
             if (track.trackNumber <= 0 && m.trackNumber > 0) track.trackNumber = m.trackNumber;
             if (track.extensionAlbumKey.isEmpty() && !m.albumKey.isEmpty()) track.extensionAlbumKey = m.albumKey;

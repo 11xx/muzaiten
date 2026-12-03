@@ -4494,20 +4494,14 @@ void MainWindow::startExtensionRadioFromTrack(const QString &extensionId, const 
 
 void MainWindow::startExtensionRadioFromTrackImpl(const QString &extensionId, const Track &seedTrack, bool appendOnly)
 {
-    const auto display = seedTrack.persistedDisplayFields();
-    ExtensionRadioSeed seed;
-    seed.kind = QStringLiteral("track");
-    seed.title = display.title.isEmpty() ? seedTrack.filename : display.title;
-    seed.artist = display.artistName.isEmpty() ? display.albumArtistName : display.artistName;
-    seed.album = display.albumTitle;
-    seed.durationMs = display.durationMs;
     if (!appendOnly) {
         statusBar()->showMessage(QStringLiteral("Starting extension radio..."), 3000);
     }
     const QString seedPath = seedTrack.path;
     QPointer<MainWindow> guard(this);
-    m_core->post([guard, extensionId, seedTrack, seed, seedPath, appendOnly](AppCore &core) mutable {
+    m_core->post([guard, extensionId, seedTrack, seedPath, appendOnly](AppCore &core) mutable {
         QString accountPin;
+        QString itemId;
         if (seedTrack.hasServiceSource()) {
             const auto route = core.serviceRouting()->routeTrack(seedTrack, ServiceRoutingTable::TrackUse::ExtensionAction);
             if (route.status != ServiceRouteResult::Status::Routed) {
@@ -4520,9 +4514,13 @@ void MainWindow::startExtensionRadioFromTrackImpl(const QString &extensionId, co
             }
             if (const auto ref = MediaRef::fromUri(route.uri); ref && ref->extensionId == extensionId) {
                 accountPin = route.connectionId;
-                seed.kind = QStringLiteral("item");
-                seed.id = ref->item;
+                itemId = ref->item;
             }
+        }
+        ExtensionRadioSeed seed = core.extensionHost()->radioSeedFromTrack(extensionId, seedTrack, accountPin);
+        if (!itemId.isEmpty()) {
+            seed.kind = QStringLiteral("item");
+            seed.id = itemId;
         }
         core.extensionHost()->startExtensionRadio(extensionId, seed, {},
             [guard, extensionId, seedPath, appendOnly](Async::Result<ExtensionRadioPage> result) {
@@ -7795,7 +7793,7 @@ StoreFile MainWindow::databasePath() const
 
 static PlaylistItem playlistItemFromTrack(const Track &track, const QString &query)
 {
-    const auto display = track.persistedDisplayFields();
+    const auto display = track.persistedDisplayFields(Track::Destination::Private);
     PlaylistItem item;
     item.trackPath = track.path;
     item.titleSnapshot = display.title.isEmpty() ? track.filename : display.title;

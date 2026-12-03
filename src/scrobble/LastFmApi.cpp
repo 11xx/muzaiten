@@ -172,12 +172,12 @@ FailureAction scrobbleFailureAction(const Response &response, bool networkError)
 
 QString trackTitle(const Track &track)
 {
-    return track.persistedDisplayFields().title.trimmed();
+    return track.persistedDisplayFields(Track::Destination::Private).title.trimmed();
 }
 
 QString artistName(const Track &track)
 {
-    const auto display = track.persistedDisplayFields();
+    const auto display = track.persistedDisplayFields(Track::Destination::Private);
     const QString artist = display.artistName.trimmed();
     return artist.isEmpty() ? display.albumArtistName.trimmed() : artist;
 }
@@ -189,13 +189,13 @@ bool hasMinimumMetadata(const Track &track)
 
 bool isKnownTooShortToScrobble(const Track &track)
 {
-    const qint64 durationMs = track.persistedDisplayFields().durationMs;
+    const qint64 durationMs = track.persistedDisplayFields(Track::Destination::Private).durationMs;
     return durationMs > 0 && durationMs <= minimumDurationMs;
 }
 
 Scrobble scrobbleFromTrack(const Track &track, qint64 timestamp)
 {
-    const auto display = track.persistedDisplayFields();
+    const auto display = track.persistedDisplayFields(Track::Destination::Private);
     Scrobble scrobble;
     scrobble.artist = display.artistName.trimmed().isEmpty()
         ? display.albumArtistName.trimmed()

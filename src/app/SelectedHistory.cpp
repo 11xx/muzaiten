@@ -136,7 +136,7 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
     setMember(at, "precision", stringValue("second"));
     setMember(at, "anchor", stringValue("start"));
     command.at = encodeRecord(at);
-    const auto displayFields = track.persistedDisplayFields();
+    const auto displayFields = track.persistedDisplayFields(Track::Destination::Private);
     auto display = object();
     setMember(display, "title", stringValue(displayFields.title.toStdString()));
     setMember(display, "artist", stringValue(displayFields.artistName.toStdString()));

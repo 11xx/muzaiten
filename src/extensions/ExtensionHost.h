@@ -92,6 +92,8 @@ public:
     bool canSendTrackFeedback(const QString &extensionId) const;
     bool extensionUsesConnections(const QString &extensionId) const;
     QString activeConnectionId(const QString &extensionId) const;
+    ExtensionRadioSeed radioSeedFromTrack(const QString &extensionId, const Track &seedTrack,
+                                          const QString &accountPin = {}) const;
     Async::RequestId startExtensionRadio(const QString &id, const ExtensionRadioSeed &seed, const QString &chip,
                                          std::function<void(Async::Result<ExtensionRadioPage>)> done,
                                          const QString &accountPin = {});
