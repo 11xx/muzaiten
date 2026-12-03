@@ -89,6 +89,9 @@ struct Track {
     // and lease secrets are never stored on Track.
     QString extensionListingId;
     QString extensionConnectionId;
+    // Transient refusal from restoring an account listing.
+    QString extensionRouteError;
+    bool extensionRouteNeedsSignIn = false;
     QString extensionArtworkRef;
     QString extensionArtworkSha256;
     int extensionArtworkWidth = 0;

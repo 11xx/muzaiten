@@ -196,8 +196,8 @@ private:
     void switchMainView(MainView view);
     ExtensionCatalogueView *ensureCatalogueView();
     void openCatalogue(const QString &extensionId, const QString &destinationId);
-    void openExtensionItemDetail(const QString &extensionId, ExtensionCatalogue::SubjectKind kind,
-                                 const QString &itemKey, const QString &displayTitle = {});
+    void openExtensionTrackDetail(const Track &track, ExtensionCatalogue::SubjectKind kind,
+                                  const QString &displayTitle = {});
     void toggleFileExplorerView();
     void jumpToPlayingSong();
     void revealTrackInLibrary(const Track &track);

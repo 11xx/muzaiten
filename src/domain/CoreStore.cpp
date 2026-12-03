@@ -5592,6 +5592,15 @@ CoreResult<bool> CoreStore::ownsListing(std::string_view extension, std::string_
     });
 }
 
+std::optional<ListingObservationOwner> detail::readListingObservationOwner(
+    const Database &db, std::string_view listing)
+{
+    Query obs(db, R"(SELECT extension,account FROM ops_observation_identity
+        WHERE public_id=?1 AND record_kind='listing')", listing);
+    if (!obs.next()) return std::nullopt;
+    return ListingObservationOwner{std::string(obs.text(0)), std::string(obs.text(1))};
+}
+
 CoreResult<std::optional<CoreStore::ListingObservationOwner>> CoreStore::listingObservationOwner(
     std::string_view listing) const
 {
@@ -5601,14 +5610,8 @@ CoreResult<std::optional<CoreStore::ListingObservationOwner>> CoreStore::listing
             return std::nullopt;
         std::optional<Transaction> snapshot;
         if (db->writable) snapshot.emplace(db->sql, false);
-        if (db->version >= observationSchemaVersion) {
-            Query obs(db->sql, R"(SELECT extension,account FROM ops_observation_identity
-                WHERE public_id=?1 AND record_kind='listing' LIMIT 1)", listing);
-            if (obs.next()) {
-                return ListingObservationOwner{std::string(obs.text(0)), std::string(obs.text(1))};
-            }
-        }
-        return std::nullopt;
+        return db->version >= observationSchemaVersion
+            ? readListingObservationOwner(db->sql, listing) : std::nullopt;
     });
 }
 

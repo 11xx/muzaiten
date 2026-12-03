@@ -205,7 +205,8 @@ public:
     void updateLibraryRoots(LibraryWriter &writer, QVector<ScanRoot> existing, QVector<ScanRoot> updated,
         bool fenceCore, QObject *uiContext, std::function<void(Async::Result<bool>)> uiDone = {});
     void openCatalogue(QUuid route, quint64 serial, QString extension, QString destination);
-    void queryCatalogue(QUuid route, quint64 serial, ExtensionCatalogue::Query query);
+    void queryCatalogue(QUuid route, quint64 serial, ExtensionCatalogue::Query query,
+                        const QString &accountPin = {});
     void admitCatalogue(QObject &requester, ExtensionCatalogue::AdmissionRequest request,
                         ExtensionCatalogue::AdmissionReply reply);
     void requestCatalogueArtwork(ExtensionArtwork::RouteRequest request);

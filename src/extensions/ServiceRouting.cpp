@@ -183,14 +183,9 @@ ServiceRouteResult ServiceRoutingTable::routeAccountListing(
         }
         resolvedExt = owningExtensionId;
         resolvedAccount = owningAccountId;
-    } else if (!instance.isEmpty()) {
-        const auto parsed = parseAccountInstance(instance);
-        if (!parsed) {
-            return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
-                    QStringLiteral("Account listing has an invalid ownership instance.")};
-        }
-        resolvedExt = parsed->first;
-        resolvedAccount = parsed->second;
+    } else if (!service.isEmpty() && instance == service + QLatin1String("/media/recording/recording")) {
+        resolvedExt = service;
+        resolvedAccount = QStringLiteral("media");
     } else {
         return {ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
                 QStringLiteral("Account listing is missing an owning extension or account.")};
@@ -239,6 +234,17 @@ ServiceRouteResult ServiceRoutingTable::routeAccountListing(
                 QStringLiteral("Sign in to the owning account in %1 to play this item.").arg(displayName)};
     }
     return routeToSpecificExtension(ext.id, service, key, ext.activeConnectionId);
+}
+
+std::optional<QString> ServiceRoutingTable::connectionForAccountPin(const QString &extensionId, const QString &pin) const
+{
+    if (pin.isEmpty()) return QString{};
+    const auto it = m_extensionIndex.constFind(extensionId);
+    if (it == m_extensionIndex.cend()) return std::nullopt;
+    const auto &ext = m_extensions.at(it.value());
+    if (ext.activeConnectionId.isEmpty()
+        || (ext.activeConnectionId != pin && !ext.activeAccountConnectionIds.contains(pin))) return std::nullopt;
+    return ext.activeConnectionId;
 }
 
 std::optional<ExtensionRouteEntry> ServiceRoutingTable::extension(const QString &extensionId) const

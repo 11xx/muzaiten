@@ -1657,6 +1657,22 @@ public:
         emit q->extensionsChanged();
         return process->start();
     }
+    Async::RequestId requestTrackAction(const QString &id, const QString &method, QJsonObject params,
+                                        const QString &accountPin, std::function<void(Async::Result<QJsonObject>)> done)
+    {
+        const auto connection = q->serviceRouting()->connectionForAccountPin(id, accountPin);
+        if (!connection) {
+            const auto requestId = ++nextRequest;
+            QTimer::singleShot(0, q, [requestId, done = std::move(done)]() mutable {
+                done({requestId, 0, Async::Status::Failed, {},
+                      {u"needs_sign_in"_s, u"Sign in to the owning account to use this item."_s}});
+            });
+            return requestId;
+        }
+        if (!connection->isEmpty()) params.insert(u"connection"_s, *connection);
+        return request(id, method, params, std::move(done));
+    }
+
     Async::RequestId request(const QString &id, const QString &method, const QJsonObject &params,
                              std::function<void(Async::Result<QJsonObject>)> done)
     {
@@ -2123,9 +2139,17 @@ public:
         catalogueRoutes.insert(key, std::move(route));
         advanceCatalogueRoute(key);
     }
-    void queryCatalogueRoute(const QUuid &key, quint64 serial, ExtensionCatalogue::Query query)
+    void queryCatalogueRoute(const QUuid &key, quint64 serial, ExtensionCatalogue::Query query,
+                             const QString &accountPin)
     {
         const auto route = catalogueRoutes.value(key);
+        if (route && !accountPin.isEmpty()) {
+            const auto connection = q->serviceRouting()->connectionForAccountPin(route->extension, accountPin);
+            if (!connection || !route->session || route->session->connection.id != *connection) {
+                emit q->catalogueUpdated({key, serial, catalogueFailure(0, u"needs_sign_in"_s)});
+                return;
+            }
+        }
         if (!route || !route->session) {
             emit q->catalogueUpdated({key, serial, catalogueFailure(0, u"extension_unavailable"_s)});
             return;
@@ -3568,11 +3592,12 @@ bool parseRadioPageObject(const QString &extensionId, const QJsonObject &reply, 
 } // namespace
 
 Async::RequestId ExtensionHost::listExtensionPlaylists(const QString &id, const QString &cursor,
-                                                       std::function<void(Async::Result<ExtensionPlaylistList>)> done)
+                                                       std::function<void(Async::Result<ExtensionPlaylistList>)> done,
+                                                      const QString &accountPin)
 {
     QJsonObject params;
     if (!cursor.isEmpty()) params.insert(QStringLiteral("cursor"), cursor);
-    return d->request(id, QStringLiteral("playlists.list"), params,
+    return d->requestTrackAction(id, QStringLiteral("playlists.list"), std::move(params), accountPin,
         [done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
             Async::Result<ExtensionPlaylistList> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
@@ -3607,11 +3632,12 @@ Async::RequestId ExtensionHost::listExtensionPlaylists(const QString &id, const 
 }
 
 Async::RequestId ExtensionHost::readExtensionPlaylist(const QString &id, const QString &playlistId, const QString &cursor,
-                                                      std::function<void(Async::Result<ExtensionPlaylistDetail>)> done)
+                                                      std::function<void(Async::Result<ExtensionPlaylistDetail>)> done,
+                                                      const QString &accountPin)
 {
     QJsonObject params{{QStringLiteral("playlist_id"), playlistId}};
     if (!cursor.isEmpty()) params.insert(QStringLiteral("cursor"), cursor);
-    return d->request(id, QStringLiteral("playlists.read"), params,
+    return d->requestTrackAction(id, QStringLiteral("playlists.read"), std::move(params), accountPin,
         [id, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
             Async::Result<ExtensionPlaylistDetail> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
@@ -3656,7 +3682,8 @@ Async::RequestId ExtensionHost::readExtensionPlaylist(const QString &id, const Q
 Async::RequestId ExtensionHost::applyExtensionPlaylistDiff(const QString &id, const QString &playlistId,
                                                            const QString &expectedRevision,
                                                            const QVector<ExtensionPlaylistDiffOp> &ops,
-                                                           std::function<void(Async::Result<ExtensionPlaylistApplyResult>)> done)
+                                                           std::function<void(Async::Result<ExtensionPlaylistApplyResult>)> done,
+                                                      const QString &accountPin)
 {
     QJsonObject params;
     if (!playlistId.isEmpty()) params.insert(QStringLiteral("playlist_id"), playlistId);
@@ -3664,7 +3691,7 @@ Async::RequestId ExtensionHost::applyExtensionPlaylistDiff(const QString &id, co
     QJsonArray opsArr;
     for (const auto &op : ops) opsArr.append(op.toJson());
     params.insert(QStringLiteral("ops"), opsArr);
-    return d->request(id, QStringLiteral("playlists.apply_diff"), params,
+    return d->requestTrackAction(id, QStringLiteral("playlists.apply_diff"), std::move(params), accountPin,
         [done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
             Async::Result<ExtensionPlaylistApplyResult> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
@@ -3749,11 +3776,12 @@ QString ExtensionHost::activeConnectionId(const QString &extensionId) const
 }
 
 Async::RequestId ExtensionHost::startExtensionRadio(const QString &id, const ExtensionRadioSeed &seed, const QString &chip,
-                                                    std::function<void(Async::Result<ExtensionRadioPage>)> done)
+                                                    std::function<void(Async::Result<ExtensionRadioPage>)> done,
+                                                      const QString &accountPin)
 {
     QJsonObject params{{QStringLiteral("seed"), seed.toJson()}};
     if (!chip.isEmpty()) params.insert(QStringLiteral("chip"), chip);
-    return d->request(id, QStringLiteral("radio.start"), params,
+    return d->requestTrackAction(id, QStringLiteral("radio.start"), std::move(params), accountPin,
         [id, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
             Async::Result<ExtensionRadioPage> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
@@ -3932,9 +3960,10 @@ void ExtensionHost::openCatalogueRoute(QUuid route, quint64 serial, QString exte
 {
     d->openCatalogueRoute(route, serial, std::move(extension), std::move(destination));
 }
-void ExtensionHost::queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query)
+void ExtensionHost::queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query,
+                                        const QString &accountPin)
 {
-    d->queryCatalogueRoute(route, serial, std::move(query));
+    d->queryCatalogueRoute(route, serial, std::move(query), accountPin);
 }
 ExtensionCatalogue::PrepareObservation
 ExtensionHost::prepareCatalogueObservation(const ExtensionCatalogue::ObservationSelection &selection)

@@ -102,6 +102,12 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
 Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurpose purpose,
                                                  const QualityPolicy &policy, Done done)
 {
+    if (!track.extensionRouteError.isEmpty()) {
+        const QString code = track.extensionRouteNeedsSignIn
+            ? QStringLiteral("needs_sign_in") : QStringLiteral("invalid_extension_media");
+        done({0, 0, Async::Status::Failed, {}, {code, track.extensionRouteError}});
+        return 0;
+    }
     const auto ref = MediaRef::fromUri(track.path);
     if (!ref) {
         done({0, 0, Async::Status::Failed, {}, {QStringLiteral("invalid_extension_media"), QStringLiteral("Invalid extension media identity")}});

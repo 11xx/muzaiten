@@ -605,6 +605,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     m_queueAutoplay = m_state != nullptr
         && m_state->setting(QStringLiteral("queue.autoplay"), QStringLiteral("0")) == QStringLiteral("1");
     loadExtensionMetadataCache();
+    m_queueSession->setServiceRoutingProvider([this] { return serviceRouting(); });
     m_queueSession->setExtensionTrackHydrator(
         [this](QVector<Track> &tracks) { hydrateExtensionTracks(tracks); },
         [this]() { scheduleExtensionQueueBackfill(); });
@@ -7382,35 +7383,16 @@ muzaiten::runtime::SourceAvailability AppCore::serviceAvailability(const muzaite
     Q_ASSERT(thread() == QThread::currentThread());
     const auto index = m_catalogueOwner ? m_catalogueOwner->sourceIndex() : nullptr;
     const auto routing = serviceRouting();
-    std::optional<muzaiten::domain::CoreStore> openedCore;
-    if (index && m_selectedHistory) {
-        bool needsOwnerLookup = false;
-        for (const auto &slot : window) {
-            if (!slot) continue;
-            const auto group = index->find(slot->recording);
-            if (!group) continue;
-            for (const auto &source : group->sources) {
-                const auto *address = std::get_if<muzaiten::domain::ListingSourceAddress>(&source.address);
-                if (address && address->accountScoped && !base.listings.contains(source.accepted.id)) {
-                    needsOwnerLookup = true;
-                    break;
-                }
-            }
-            if (needsOwnerLookup) break;
-        }
-        if (needsOwnerLookup) {
-            if (auto opened = muzaiten::domain::CoreStore::open(m_selectedHistory->corePath()))
-                openedCore.emplace(std::move(*opened));
-        }
-    }
-    return muzaiten::runtime::populateServiceAvailability(
-        index, window, *routing, std::move(base), openedCore ? &*openedCore : nullptr);
+    return muzaiten::runtime::populateServiceAvailability(index, window, *routing, std::move(base));
 }
 
 muzaiten::runtime::SourceDecisions AppCore::playbackSources(const muzaiten::runtime::SourceWindow &window,
     const muzaiten::runtime::SourcePreferences &preferences) const
 {
-    return playbackSources(window, serviceAvailability(window), preferences);
+    Q_ASSERT(thread() == QThread::currentThread());
+    const auto index = m_catalogueOwner ? m_catalogueOwner->sourceIndex() : nullptr;
+    const auto availability = muzaiten::runtime::populateServiceAvailability(index, window, *serviceRouting());
+    return muzaiten::runtime::decideSources(index, window, availability, preferences);
 }
 
 std::shared_ptr<const ServiceRoutingTable> AppCore::serviceRouting() const

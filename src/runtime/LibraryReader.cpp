@@ -1549,8 +1549,12 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                             if (!allowAccount) return std::nullopt;
                             QString ownerExt;
                             QString ownerAccount;
-                            if (const auto owner = core.listingObservationOwner(listingId.toStdString());
-                                owner && *owner) {
+                            const auto owner = core.listingObservationOwner(listingId.toStdString());
+                            if (!owner) {
+                                return ServiceRouteResult{ServiceRouteResult::Status::NoProvider, {}, {}, service, {}, {},
+                                    QStringLiteral("Could not verify account listing ownership.")};
+                            }
+                            if (*owner) {
                                 ownerExt = QString::fromStdString((*owner)->extension);
                                 ownerAccount = QString::fromStdString((*owner)->account);
                             }

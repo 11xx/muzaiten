@@ -200,6 +200,11 @@ struct MetadataView {
     std::vector<MetadataObservation> observations;
 };
 
+struct ListingObservationOwner {
+    std::string extension, account;
+    bool operator==(const ListingObservationOwner &) const = default;
+};
+
 enum class RecordingSourceKind { File, Listing };
 
 struct SourceBinding {

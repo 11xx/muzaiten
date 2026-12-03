@@ -18,6 +18,8 @@ class SettingsStore;
 class QTimer;
 struct Track;
 struct ScanRoot;
+class ServiceRoutingTable;
+
 class QueueSession final : public QObject {
     Q_OBJECT
 public:
@@ -73,6 +75,8 @@ public:
     void pushCurrentQueueToBacklog(const QString &, const QString & = {});
     void snapshotCurrentQueueAsPrevious(const QString & = {});
     void markQueueAsSpontaneous(const QString & = {});
+    void setServiceRoutingProvider(std::function<std::shared_ptr<const ServiceRoutingTable>()> routing)
+    { m_serviceRouting = std::move(routing); }
     void restoreSnapshot(const QJsonObject &snapshot, const QString &snapshotKey, int playIndex);
     int removeSnapshots(const QStringList &keys);
     void applySavedQueueLimits(bool regularUnlimited, bool radioUnlimited);
@@ -130,6 +134,7 @@ private:
     QVector<PlaylistRevision> m_playlistRevisions;
     // Empty until the first successful load or admitted structural save.
     QByteArray m_savedStructureFingerprint;
+    std::function<std::shared_ptr<const ServiceRoutingTable>()> m_serviceRouting;
     std::function<void(QVector<Track> &)> m_extensionTrackHydrator;
     std::function<void()> m_extensionQueueRestored;
 };

@@ -76,13 +76,16 @@ public:
     Async::RequestId invokeAction(const QString &id, const QString &action, const QJsonObject &input,
                                   std::function<void(Async::Result<ActionResult>)> done);
     Async::RequestId listExtensionPlaylists(const QString &id, const QString &cursor,
-                                            std::function<void(Async::Result<ExtensionPlaylistList>)> done);
+                                            std::function<void(Async::Result<ExtensionPlaylistList>)> done,
+                                            const QString &accountPin = {});
     Async::RequestId readExtensionPlaylist(const QString &id, const QString &playlistId, const QString &cursor,
-                                           std::function<void(Async::Result<ExtensionPlaylistDetail>)> done);
+                                           std::function<void(Async::Result<ExtensionPlaylistDetail>)> done,
+                                           const QString &accountPin = {});
     Async::RequestId applyExtensionPlaylistDiff(const QString &id, const QString &playlistId,
                                                 const QString &expectedRevision,
                                                 const QVector<ExtensionPlaylistDiffOp> &ops,
-                                                std::function<void(Async::Result<ExtensionPlaylistApplyResult>)> done);
+                                                std::function<void(Async::Result<ExtensionPlaylistApplyResult>)> done,
+                                                const QString &accountPin = {});
     Async::RequestId sendTrackFeedback(const QString &id, const QString &item, const QString &feedback,
                                        std::function<void(Async::Result<ExtensionTrackFeedbackResult>)> done,
                                        const QString &connectionId = {});
@@ -90,7 +93,8 @@ public:
     bool extensionUsesConnections(const QString &extensionId) const;
     QString activeConnectionId(const QString &extensionId) const;
     Async::RequestId startExtensionRadio(const QString &id, const ExtensionRadioSeed &seed, const QString &chip,
-                                         std::function<void(Async::Result<ExtensionRadioPage>)> done);
+                                         std::function<void(Async::Result<ExtensionRadioPage>)> done,
+                                         const QString &accountPin = {});
     Async::RequestId nextExtensionRadio(const QString &id, const QString &sessionId, const QString &cursor,
                                         std::function<void(Async::Result<ExtensionRadioPage>)> done);
     Async::RequestId tuneExtensionRadio(const QString &id, const QString &sessionId, const QString &chip,
@@ -113,7 +117,8 @@ public:
                                            const QString &sha256Hex = {});
     void closeCatalogue(QObject &owner);
     void openCatalogueRoute(QUuid route, quint64 serial, QString extension, QString destination);
-    void queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query);
+    void queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query,
+                             const QString &accountPin = {});
     [[nodiscard]] ExtensionCatalogue::PrepareObservation
     prepareCatalogueObservation(const ExtensionCatalogue::ObservationSelection &selection);
     [[nodiscard]] static std::expected<muzaiten::domain::AdmitObservation, QString>

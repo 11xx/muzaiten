@@ -1752,7 +1752,7 @@ void ExtensionCatalogueView::resumeOrOpen(const ExtensionStatus &extension, cons
                 if (!target.preserveService && !m_items.isEmpty() && !m_items.first().source.ref.service.isEmpty()) {
                     target.ref.service = m_items.first().source.ref.service;
                 }
-                requestDetailRef(target.ref, target.kind, target.title, false);
+                requestDetailRef(target.ref, target.kind, target.title, false, target.accountPin);
             } else {
                 m_pendingDetailOpen = savedDetail;
             }
@@ -1810,7 +1810,7 @@ ExtensionCatalogue::Reference ExtensionCatalogueView::detailReferenceForItem(
 }
 
 void ExtensionCatalogueView::openItemDetail(const ExtensionStatus &extension, ExtensionCatalogue::SubjectKind kind,
-                                            const QString &itemKey, const QString &displayTitle)
+                                            const QString &itemKey, const QString &displayTitle, const QString &accountPin)
 {
     if (extension.id.isEmpty() || itemKey.isEmpty()) return;
     const auto routing = m_client ? m_client->serviceRouting() : ServiceRoutingTable::empty();
@@ -1826,7 +1826,7 @@ void ExtensionCatalogueView::openItemDetail(const ExtensionStatus &extension, Ex
                 ref.service = m_detailRoot->source.ref.service;
             }
         }
-        requestDetailRef(ref, kind, displayTitle, true);
+        requestDetailRef(ref, kind, displayTitle, true, accountPin);
         return;
     }
     const ExtensionDestination dest = !extension.destinations.isEmpty()
@@ -1837,9 +1837,9 @@ void ExtensionCatalogueView::openItemDetail(const ExtensionStatus &extension, Ex
         if (!hasDeclaredService && !m_items.isEmpty() && !m_items.first().source.ref.service.isEmpty()) {
             ref.service = m_items.first().source.ref.service;
         }
-        requestDetailRef(ref, kind, displayTitle, false);
+        requestDetailRef(ref, kind, displayTitle, false, accountPin);
     } else {
-        m_pendingDetailOpen = DetailHistoryEntry{ref, kind, displayTitle, hasDeclaredService};
+        m_pendingDetailOpen = DetailHistoryEntry{ref, kind, displayTitle, hasDeclaredService, accountPin};
     }
 }
 
@@ -2233,7 +2233,7 @@ void ExtensionCatalogueView::suspend()
             && !m_requestedDetailTitle.isEmpty()) {
             title = m_requestedDetailTitle;
         }
-        m_rememberedDetail = DetailHistoryEntry{m_detailRoot->source.ref, m_detailRoot->kind, title};
+        m_rememberedDetail = DetailHistoryEntry{m_detailRoot->source.ref, m_detailRoot->kind, title, true, m_detailAccountPin};
     } else {
         m_rememberedDetail.reset();
     }
@@ -2353,7 +2353,7 @@ void ExtensionCatalogueView::requestDetail(const Item &item)
 }
 
 void ExtensionCatalogueView::requestDetailRef(const Reference &ref, SubjectKind kind,
-                                              const QString &title, bool pushHistory)
+                                              const QString &title, bool pushHistory, const QString &accountPin)
 {
     if (!m_ready || !m_client || ref.key.isEmpty()) return;
     touchInteraction();
@@ -2361,24 +2361,25 @@ void ExtensionCatalogueView::requestDetailRef(const Reference &ref, SubjectKind 
         m_listFocus = focusWidget();
         m_detailHistory.clear();
     } else if (pushHistory && m_detailRoot) {
-        if (m_detailRoot->source.ref == ref && m_detailRoot->kind == kind) return;
+        if (m_detailRoot->source.ref == ref && m_detailRoot->kind == kind && m_detailAccountPin == accountPin) return;
         QString prevTitle = itemTitle(*m_detailRoot);
         if ((prevTitle == u"Playlist"_s || prevTitle == u"Album"_s || prevTitle == u"Title unavailable"_s)
             && !m_requestedDetailTitle.isEmpty()) {
             prevTitle = m_requestedDetailTitle;
         }
-        m_detailHistory.append({m_detailRoot->source.ref, m_detailRoot->kind, prevTitle});
+        m_detailHistory.append({m_detailRoot->source.ref, m_detailRoot->kind, prevTitle, true, m_detailAccountPin});
         if (m_detailHistory.size() > 16) m_detailHistory.removeFirst();
     }
     m_requestedDetailTitle = title;
     clearDetail();
+    m_detailAccountPin = accountPin;
     m_detailLoading = true;
     m_stack->setCurrentWidget(m_detail);
     setStatus(m_detailStatus, u"Loading…"_s);
     controls();
     m_back->setFocus(Qt::OtherFocusReason);
     const int initialLimit = (kind == SubjectKind::Release || kind == SubjectKind::ReleaseGroup) ? 200 : 50;
-    m_client->queryCatalogue(m_route, ++m_serial, Detail{ref, kind, {}, initialLimit});
+    m_client->queryCatalogue(m_route, ++m_serial, Detail{ref, kind, {}, initialLimit}, accountPin);
 }
 
 void ExtensionCatalogueView::loadMoreDetailTracks()
@@ -2390,7 +2391,7 @@ void ExtensionCatalogueView::loadMoreDetailTracks()
     updateDetailFooter();
     const int chunkLimit = (m_detailRoot->kind == SubjectKind::Release || m_detailRoot->kind == SubjectKind::ReleaseGroup)
         ? 200 : 50;
-    m_client->queryCatalogue(m_route, ++m_serial, Detail{m_detailRoot->source.ref, m_detailRoot->kind, m_detailNext, chunkLimit});
+    m_client->queryCatalogue(m_route, ++m_serial, Detail{m_detailRoot->source.ref, m_detailRoot->kind, m_detailNext, chunkLimit}, m_detailAccountPin);
 }
 
 void ExtensionCatalogueView::back()
@@ -2399,7 +2400,7 @@ void ExtensionCatalogueView::back()
     if (m_stack->currentWidget() == m_page) { emit backRequested(); return; }
     if (!m_detailHistory.isEmpty() && m_ready && m_client) {
         const DetailHistoryEntry prev = m_detailHistory.takeLast();
-        requestDetailRef(prev.ref, prev.kind, prev.title, false);
+        requestDetailRef(prev.ref, prev.kind, prev.title, false, prev.accountPin);
         return;
     }
     ++m_serial;
@@ -2470,7 +2471,7 @@ void ExtensionCatalogueView::accept(Update update)
             if (!target.preserveService && !m_items.isEmpty() && !m_items.first().source.ref.service.isEmpty()) {
                 target.ref.service = m_items.first().source.ref.service;
             }
-            requestDetailRef(target.ref, target.kind, target.title, false);
+            requestDetailRef(target.ref, target.kind, target.title, false, target.accountPin);
             return;
         }
         if (!m_pendingSearchQuery.isEmpty()) {

@@ -2,6 +2,7 @@
 #include "app/LegacyConversion.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/CatalogueObservation.h"
+#include "extensions/ServiceRouting.h"
 #include "musicdata/CodecError.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/ReaderRules.h"
@@ -638,11 +639,60 @@ QString selectCoreFile(CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
     return {};
 }
 
+void routeRestoredAccountListing(CoreStore &core, const Value &body, const ServiceRoutingTable &routing, Track &track)
+{
+    if (track.localFile || !track.extensionConnectionId.isEmpty()) return;
+    const QString bound = coreText(&body, "bound_to");
+    const QString listing = bound.startsWith(QLatin1String("listing_")) ? bound : track.extensionListingId;
+    if (listing.isEmpty()) return;
+    const auto reject = [&](const QString &message, bool needsSignIn = false) {
+        track.extensionRouteError = message;
+        track.extensionRouteNeedsSignIn = needsSignIn;
+        track.missing = true;
+    };
+    const auto held = core.find(listing.toStdString());
+    if (!held) return reject(QStringLiteral("Could not read the saved listing."));
+    if (!*held) return;
+    try {
+        const auto stored = decodeRecord((*held)->body);
+        if (textMember(stored, "scope") != "account") return;
+        const auto owner = core.listingObservationOwner(listing.toStdString());
+        if (!owner) return reject(QStringLiteral("Could not verify account listing ownership."));
+        const QString extension = *owner ? QString::fromStdString((*owner)->extension) : QString{};
+        const QString account = *owner ? QString::fromStdString((*owner)->account) : QString{};
+        const QString service = coreText(&stored, "service");
+        const QString instance = coreText(&stored, "instance");
+        const bool legacyInstance = instance == service + QLatin1String("/media/recording/recording");
+        if ((!*owner && legacyInstance)
+            || (extension == service && account == QLatin1String("media") && (instance.isEmpty() || legacyInstance))) {
+            return;
+        }
+        const auto route = routing.routeAccountListing(service, coreText(&stored, "key"), extension, account, instance);
+        if (route.status != ServiceRouteResult::Status::Routed)
+            return reject(route.message, route.status == ServiceRouteResult::Status::AccountNotSignedIn);
+        if (route.connectionId.isEmpty()) return reject(QStringLiteral("Could not verify account listing ownership."));
+        const bool addressChanged = track.path != route.uri;
+        track.path = route.uri;
+        if (addressChanged) {
+            track.extensionAlbumKey.clear();
+            track.extensionArtistKey.clear();
+            track.extensionArtworkRef.clear();
+            track.extensionArtworkSha256.clear();
+        }
+        track.extensionListingId = listing;
+        track.extensionConnectionId = route.connectionId;
+        track.missing = false;
+    } catch (const CodecError &) {
+        reject(QStringLiteral("Could not read the saved listing."));
+    }
+}
+
 QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
     const std::shared_ptr<const SourceIndex> &index,
     const std::optional<std::vector<std::string>> &roots,
     const std::vector<CorePlaylistOccurrence> &occurrences,
-    const SourcePreferences &preferences, bool clearOccurrenceId = false)
+    const SourcePreferences &preferences, bool clearOccurrenceId = false,
+    const ServiceRoutingTable *routing = nullptr)
 {
     struct PendingLocalResolve {
         qsizetype trackIndex = 0;
@@ -795,6 +845,10 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
                 }
             }
         }
+    }
+    if (routing) {
+        for (qsizetype i = 0; i < tracks.size(); ++i)
+            routeRestoredAccountListing(core, occurrences[static_cast<std::size_t>(i)].body, *routing, tracks[i]);
     }
     return tracks;
 }
@@ -1415,8 +1469,9 @@ void QueueSession::loadQueueState()
             const auto index = m_core->sourceIndex();
             const auto preferences = sourcePreferences(m_state);
             LegacySource::PlaybackWitnesses bridge(m_core->ratingCorePath());
+            const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
             QVector<Track> tracks = hydrateQueueTracks(*core, bridge, index, m_coreSourceRoots,
-                (*current)->occurrences, preferences);
+                (*current)->occurrences, preferences, false, routing.get());
             if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
             m_player.resetQueue(tracks, static_cast<int>(meta.currentIndex), static_cast<int>(meta.playNextIndex));
             if (m_extensionQueueRestored) m_extensionQueueRestored();
@@ -1701,8 +1756,9 @@ void QueueSession::restoreSnapshot(const QJsonObject &snapshot, const QString &s
         const auto sources = m_core->sourceIndex();
         const auto preferences = sourcePreferences(m_state);
         LegacySource::PlaybackWitnesses bridge(m_core->ratingCorePath());
+        const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
         QVector<Track> restored = hydrateQueueTracks(*core, bridge, sources, m_coreSourceRoots,
-            (*document)->occurrences, preferences, /*clearOccurrenceId=*/true);
+            (*document)->occurrences, preferences, /*clearOccurrenceId=*/true, routing.get());
         if (restored.isEmpty()) return;
         if (m_extensionTrackHydrator) m_extensionTrackHydrator(restored);
         pushCurrentQueueToBacklog({});

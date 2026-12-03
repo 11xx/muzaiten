@@ -1,6 +1,5 @@
 #include "runtime/PlaybackSources.h"
 
-#include "domain/CoreStore.h"
 #include "extensions/ServiceRouting.h"
 
 #include <algorithm>
@@ -128,9 +127,11 @@ SourceAvailability populateServiceAvailability(
     const std::shared_ptr<const domain::SourceIndex> &index,
     const SourceWindow &window,
     const ServiceRoutingTable &routing,
-    SourceAvailability base,
-    const domain::CoreStore *core)
+    SourceAvailability base)
 {
+    // Listing grants belong to the current routing and ownership snapshots.
+    // A caller can reuse local file evidence across those snapshots.
+    base.listings.clear();
     if (!index) return base;
     for (const auto &slot : window) {
         if (!slot) continue;
@@ -157,15 +158,10 @@ SourceAvailability populateServiceAvailability(
                 if (!route.connection.empty())
                     entry.bound.emplace(route.connection, route);
             } else {
-                if (!core) continue;
-                const auto owner = core->listingObservationOwner(source.accepted.id);
-                if (!owner) continue;
-                QString ownerExt;
-                QString ownerAccount;
-                if (*owner) {
-                    ownerExt = QString::fromStdString((*owner)->extension);
-                    ownerAccount = QString::fromStdString((*owner)->account);
-                }
+                if (!address->ownerRead) continue;
+                const auto &owner = address->owner;
+                const QString ownerExt = owner ? QString::fromStdString(owner->extension) : QString{};
+                const QString ownerAccount = owner ? QString::fromStdString(owner->account) : QString{};
                 const QString instance = address->instance ? QString::fromStdString(*address->instance) : QString{};
                 const auto routed = routing.routeAccountListing(service, key, ownerExt, ownerAccount, instance);
                 if (routed.status != ServiceRouteResult::Status::Routed || routed.connectionId.isEmpty()) continue;

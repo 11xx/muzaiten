@@ -105,8 +105,13 @@ Manifests that omit them remain valid.
 
 The host publishes an immutable service routing table built from valid, enabled
 extensions granted `media.resolve`. Extensions without `media.resolve` never
-claim playback routes. Account-scoped listings route only to their owning
-extension. Public listings route by `listing.service` through the sole eligible
+claim playback routes. Account-scoped listings route through their owning
+extension and account. A missing or unreadable owner, or a conflict with
+the listing's instance, makes the listing unavailable. When restoring an occurrence with a
+known owner and no connection pin, the host uses the owner's current
+connection. A different account receives none of the listing's item keys.
+Legacy profile-wide media rows retain their unpinned behavior. Public
+listings route by `listing.service` through the sole eligible
 extension, an operator preference (`extensions.serviceRoute.<service>`), or a
 unique primary declarer (`services[0] == listing.service`). When multiple
 eligible providers compete without disambiguation, or when a matching provider
@@ -748,7 +753,9 @@ queue snapshots, or the outbox. Active leases prevent idle helper stop.
 
 An occurrence's recorded account must match the active or retained account
 before resolution. An account reopen can update the generation for that same
-account. After a canceled media request, the helper releases any allocated
+account. Radio seeds, album and artist navigation, and remote playlist writes
+using keys from a pinned track require that track's owning account. After a
+canceled media request, the helper releases any allocated
 lease, or the host sends `lease.release` if it receives a matching success
 within the cancellation window. A matching success first read after its deadline
 also releases the lease. That release takes the retired request's slot before

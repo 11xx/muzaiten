@@ -635,7 +635,7 @@ struct Timings {
 };
 
 Timings lookup(CoreClient &client, const rt::SourceWindow &window, const rt::SourceAvailability &availability,
-    const rt::SourcePreferences &preferences, unsigned repeats = 1)
+    const rt::SourcePreferences &preferences, unsigned repeats = 1, bool manifestRoutes = false)
 {
     const auto result = await<Async::Result<Timings>>([&](auto reply) {
         client.queryValue(&client, [=, caller = QThread::currentThread()](AppCore &core) {
@@ -646,7 +646,8 @@ Timings lookup(CoreClient &client, const rt::SourceWindow &window, const rt::Sou
             measuringRuntime = true;
             for (unsigned i = 0; i < repeats; ++i) {
                 const auto before = Clock::now();
-                sample.decisions = core.playbackSources(window, availability, preferences);
+                sample.decisions = manifestRoutes ? core.playbackSources(window, preferences)
+                    : core.playbackSources(window, availability, preferences);
                 elapsed.push_back(ms(Clock::now() - before));
             }
             measuringRuntime = false;
@@ -659,7 +660,9 @@ Timings lookup(CoreClient &client, const rt::SourceWindow &window, const rt::Sou
         }, std::move(reply));
     });
     require(result.ok() && result.value->offFrontend, "Run the typed source decision on the runtime thread");
-    require(runtimeSql == 0, "Source decisions issued SQLite statements on the runtime thread");
+    if (const auto events = runtimeSql.load(); events != 0)
+        throw std::runtime_error("Source decisions issued SQLite statements on the runtime thread ("
+            + std::to_string(events) + " trace events)");
     return *result.value;
 }
 
@@ -690,6 +693,11 @@ void runtimeChoices(const StoreGeneration &profile, const d::GenerationId &gener
     allow(available, e.unproved, route("conn-private", "alpha", "account-one"));
     available.localFiles.insert(e.local);
     const rt::SourcePreferences normal{false, {{"beta", 0}, {"alpha", 1}}};
+
+    // The window includes an accepted account listing so the manifest-backed
+    // entry point must use the published owner snapshot on the runtime thread.
+    const auto manifest = lookup(caller, window, {}, normal, 1, /*manifestRoutes=*/true);
+    expect(manifest.decisions, 1, Unavailable, "");
 
     const auto first = lookup(caller, window, available, normal, 3000);
     const auto &boundResult = expect(first.decisions, 0, Original, e.original, "conn-original");

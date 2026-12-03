@@ -154,7 +154,9 @@ commits after their readers release them.
 `AppCore::playbackSources` resolves a current occurrence and up to two
 upcoming occurrences against one snapshot. The host supplies the
 available files, active listing routes, explicit account grants and service
-ranking from memory. A listing with a stored connection requires that exact
+ranking from memory. The source snapshot carries the owners read by the
+coordinator. Listing availability is evaluated against the current routing
+table each time the host prepares a decision. A listing with a stored connection requires that exact
 route. When an occurrence names its original listing without a connection,
 the host's eligible route for that listing can play it as the original.
 An eligible original wins by default. With prefer-local, an eligible file

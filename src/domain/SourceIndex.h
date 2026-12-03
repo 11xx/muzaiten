@@ -20,6 +20,9 @@ struct ListingSourceAddress {
     std::string service, key;
     bool accountScoped;
     std::optional<std::string> instance;
+    // An empty owner is meaningful only after a successful lookup.
+    std::optional<ListingObservationOwner> owner = {};
+    bool ownerRead = false;
     bool operator==(const ListingSourceAddress &) const = default;
 };
 

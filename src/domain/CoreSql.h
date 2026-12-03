@@ -97,6 +97,8 @@ bool isSchemaVerifiedCached(const VerifiedSchemaKey &key);
 void markSchemaVerified(VerifiedSchemaKey key);
 
 RowId pragma(const Database &db, const char *sql);
+std::optional<ListingObservationOwner> readListingObservationOwner(const Database &db, std::string_view listing);
+
 void verifyCoreSchemaObjects(const Database &db, RowId version);
 
 class Query {

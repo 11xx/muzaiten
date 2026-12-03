@@ -61,6 +61,8 @@ public:
                                            const QString &owningAccountId = {},
                                            const QString &instance = {}) const;
 
+    // An empty pin permits the ordinary route. A nonempty pin must belong to the active account.
+    std::optional<QString> connectionForAccountPin(const QString &extensionId, const QString &pin) const;
     std::optional<ExtensionRouteEntry> extension(const QString &extensionId) const;
     QString primaryService(const QString &extensionId) const;
     QStringList declaredServices(const QString &extensionId) const;

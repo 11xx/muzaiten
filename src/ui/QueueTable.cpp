@@ -1796,15 +1796,15 @@ void QueueTable::showQueueMenu(const QPoint &pos)
                     if (hasAlbum) {
                         QAction *goAlbum = menu.addAction(QStringLiteral("Go to album"));
                         connect(goAlbum, &QAction::triggered, this,
-                                [this, extId = ref->extensionId, key = track.extensionAlbumKey, title = track.albumTitle]() {
-                            emit openExtensionAlbumRequested(extId, key, title);
+                                [this, track] {
+                            emit openExtensionAlbumRequested(track);
                         });
                     }
                     if (hasArtist) {
                         QAction *goArtist = menu.addAction(QStringLiteral("Go to artist"));
                         connect(goArtist, &QAction::triggered, this,
-                                [this, extId = ref->extensionId, key = track.extensionArtistKey, name = track.artistName]() {
-                            emit openExtensionArtistRequested(extId, key, name);
+                                [this, track] {
+                            emit openExtensionArtistRequested(track);
                         });
                     }
                 }

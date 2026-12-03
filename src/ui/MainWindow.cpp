@@ -31,6 +31,7 @@
 #include "ui/ExtensionCatalogueView.h"
 #include "ui/NavigationBar.h"
 #include "extensions/ExtensionHost.h"
+#include "extensions/ServiceRouting.h"
 #include "fs/LinkRoot.h"
 #include "player/PlayerCore.h"
 #include "playback/PlaybackBackend.h"
@@ -695,12 +696,12 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         setQueueAutoplay(enabled, /*fromUi=*/true);
     });
     connect(m_rightSidebar, &RightSidebar::openExtensionAlbumRequested, this,
-            [this](const QString &extensionId, const QString &albumKey, const QString &albumTitle) {
-        openExtensionItemDetail(extensionId, ExtensionCatalogue::SubjectKind::Release, albumKey, albumTitle);
+            [this](const Track &track) {
+        openExtensionTrackDetail(track, ExtensionCatalogue::SubjectKind::Release);
     });
     connect(m_rightSidebar, &RightSidebar::openExtensionArtistRequested, this,
-            [this](const QString &extensionId, const QString &artistKey, const QString &artistName) {
-        openExtensionItemDetail(extensionId, ExtensionCatalogue::SubjectKind::Artist, artistKey, artistName);
+            [this](const Track &track) {
+        openExtensionTrackDetail(track, ExtensionCatalogue::SubjectKind::Artist);
     });
     connect(m_core, &CoreClient::dynamicQueueStateChanged, this, [this](bool, bool) {
         updateQueueLoadMoreState();
@@ -1270,14 +1271,14 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
             if (const auto ref = MediaRef::fromUri(current.path); ref && !ref->extensionId.isEmpty()) {
                 if (!current.extensionAlbumKey.isEmpty()) {
                     menu.addAction(QStringLiteral("Go to album"), this,
-                                   [this, extId = ref->extensionId, key = current.extensionAlbumKey, title = current.albumTitle]() {
-                        openExtensionItemDetail(extId, ExtensionCatalogue::SubjectKind::Release, key, title);
+                                   [this, current] {
+                        openExtensionTrackDetail(current, ExtensionCatalogue::SubjectKind::Release);
                     });
                 }
                 if (!current.extensionArtistKey.isEmpty()) {
                     menu.addAction(QStringLiteral("Go to artist"), this,
-                                   [this, extId = ref->extensionId, key = current.extensionArtistKey, name = current.artistName]() {
-                        openExtensionItemDetail(extId, ExtensionCatalogue::SubjectKind::Artist, key, name);
+                                   [this, current] {
+                        openExtensionTrackDetail(current, ExtensionCatalogue::SubjectKind::Artist);
                     });
                 }
             }
@@ -2606,12 +2607,12 @@ QueueScreen *MainWindow::ensureQueueScreen()
     connect(m_queueScreen, &QueueScreen::startExtensionRadioRequested, this, &MainWindow::startExtensionRadioFromTrack);
     connect(m_queueScreen, &QueueScreen::extensionTrackFeedbackRequested, this, &MainWindow::sendExtensionTrackFeedback);
     connect(m_queueScreen, &QueueScreen::openExtensionAlbumRequested, this,
-            [this](const QString &extensionId, const QString &albumKey, const QString &albumTitle) {
-        openExtensionItemDetail(extensionId, ExtensionCatalogue::SubjectKind::Release, albumKey, albumTitle);
+            [this](const Track &track) {
+        openExtensionTrackDetail(track, ExtensionCatalogue::SubjectKind::Release);
     });
     connect(m_queueScreen, &QueueScreen::openExtensionArtistRequested, this,
-            [this](const QString &extensionId, const QString &artistKey, const QString &artistName) {
-        openExtensionItemDetail(extensionId, ExtensionCatalogue::SubjectKind::Artist, artistKey, artistName);
+            [this](const Track &track) {
+        openExtensionTrackDetail(track, ExtensionCatalogue::SubjectKind::Artist);
     });
     connect(m_queueScreen, &QueueScreen::extensionRadioChipSelected, this, &MainWindow::tuneActiveExtensionRadio);
     connect(m_queueScreen, &QueueScreen::extensionRadioNextRequested, this, &MainWindow::loadMoreExtensionRadio);
@@ -3578,10 +3579,22 @@ void MainWindow::openCatalogue(const QString &extensionId, const QString &destin
     }
 }
 
-void MainWindow::openExtensionItemDetail(const QString &extensionId, ExtensionCatalogue::SubjectKind kind,
-                                         const QString &itemKey, const QString &displayTitle)
+void MainWindow::openExtensionTrackDetail(const Track &track, ExtensionCatalogue::SubjectKind kind,
+                                          const QString &displayTitle)
 {
-    if (extensionId.isEmpty() || itemKey.isEmpty()) return;
+    const auto ref = MediaRef::fromUri(track.path);
+    const bool album = kind == ExtensionCatalogue::SubjectKind::Release;
+    const auto &itemKey = album ? track.extensionAlbumKey : track.extensionArtistKey;
+    if (!ref || itemKey.isEmpty()) return;
+    if (!track.extensionRouteError.isEmpty()) {
+        statusBar()->showMessage(track.extensionRouteError, 5000);
+        return;
+    }
+    const auto &extensionId = ref->extensionId;
+    if (!m_core->serviceRouting()->connectionForAccountPin(extensionId, track.extensionConnectionId)) {
+        statusBar()->showMessage(QStringLiteral("Sign in to the owning account to use this item."), 5000);
+        return;
+    }
     const auto extension = std::ranges::find(m_extensions, extensionId, &ExtensionStatus::id);
     if (extension == m_extensions.end() || !extensionCanInvokeActions(extension->state)
         || !extension->granted.contains(ExtensionCatalogue::capability)
@@ -3600,7 +3613,8 @@ void MainWindow::openExtensionItemDetail(const QString &extensionId, ExtensionCa
     }
     if (m_navBar) m_navBar->setExtensions(m_extensions, extCopy.id);
     m_catalogueView->setExtensions(m_extensions);
-    m_catalogueView->openItemDetail(extCopy, kind, itemKey, displayTitle);
+    const auto &title = displayTitle.isEmpty() ? (album ? track.albumTitle : track.artistName) : displayTitle;
+    m_catalogueView->openItemDetail(extCopy, kind, itemKey, title, track.extensionConnectionId);
 }
 
 bool MainWindow::showDemoArtist(const QString &artistName)
@@ -4414,7 +4428,14 @@ void MainWindow::startExtensionRadioFromTrack(const QString &extensionId, const 
 void MainWindow::startExtensionRadioFromTrackImpl(const QString &extensionId, const Track &seedTrack, bool appendOnly)
 {
     ExtensionRadioSeed seed;
+    QString accountPin;
     if (const auto ref = MediaRef::fromUri(seedTrack.path); ref && ref->extensionId == extensionId) {
+        if (!seedTrack.extensionRouteError.isEmpty()) {
+            if (appendOnly) m_autoplayTopUpInFlight = false;
+            else statusBar()->showMessage(seedTrack.extensionRouteError, 5000);
+            return;
+        }
+        accountPin = seedTrack.extensionConnectionId;
         seed.kind = QStringLiteral("item");
         seed.id = ref->item;
     } else {
@@ -4429,7 +4450,7 @@ void MainWindow::startExtensionRadioFromTrackImpl(const QString &extensionId, co
     }
     const QString seedPath = seedTrack.path;
     QPointer<MainWindow> guard(this);
-    m_core->post([guard, extensionId, seed, seedPath, appendOnly](AppCore &core) {
+    m_core->post([guard, extensionId, seed, seedPath, appendOnly, accountPin](AppCore &core) {
         core.extensionHost()->startExtensionRadio(extensionId, seed, {},
             [guard, extensionId, seedPath, appendOnly](Async::Result<ExtensionRadioPage> result) {
                 QMetaObject::invokeMethod(guard, [guard, extensionId, seedPath, appendOnly, result = std::move(result)]() mutable {
@@ -4519,7 +4540,7 @@ void MainWindow::startExtensionRadioFromTrackImpl(const QString &extensionId, co
                         ? QStringLiteral("Started extension radio (%1 tracks)").arg(page.tracks.size())
                         : QStringLiteral("%1 (%2 tracks)").arg(page.title).arg(page.tracks.size()), 4000);
                 }, Qt::QueuedConnection);
-            });
+            }, accountPin);
     });
 }
 
@@ -4916,8 +4937,14 @@ void MainWindow::pushTracksToRemotePlaylist(const QString &suggestedTitle, const
         extId = providers.at(idx).first;
     }
     QStringList itemKeys;
+    QSet<QString> accountPins;
     for (const Track &t : tracks) {
         if (const auto ref = MediaRef::fromUri(t.path); ref && ref->extensionId == extId) {
+            if (!t.extensionRouteError.isEmpty()) {
+                statusBar()->showMessage(t.extensionRouteError, 5000);
+                return;
+            }
+            if (!t.extensionConnectionId.isEmpty()) accountPins.insert(t.extensionConnectionId);
             itemKeys.push_back(ref->item);
         }
     }
@@ -4926,10 +4953,23 @@ void MainWindow::pushTracksToRemotePlaylist(const QString &suggestedTitle, const
         return;
     }
     QPointer<MainWindow> guard(this);
-    m_core->post([guard, extId, suggestedTitle, itemKeys](AppCore &core) {
+    m_core->post([guard, extId, suggestedTitle, itemKeys, accountPins](AppCore &core) {
+        QString accountPin;
+        const auto routing = core.serviceRouting();
+        for (const auto &pin : accountPins) {
+            const auto connection = routing->connectionForAccountPin(extId, pin);
+            if (!connection) {
+                QMetaObject::invokeMethod(guard, [guard] {
+                    if (guard) guard->statusBar()->showMessage(
+                        QStringLiteral("Sign in to the owning account to use these items."), 5000);
+                }, Qt::QueuedConnection);
+                return;
+            }
+            accountPin = *connection;
+        }
         core.extensionHost()->listExtensionPlaylists(extId, {},
-            [guard, extId, suggestedTitle, itemKeys](Async::Result<ExtensionPlaylistList> result) {
-                QMetaObject::invokeMethod(guard, [guard, extId, suggestedTitle, itemKeys, result = std::move(result)]() {
+            [guard, extId, suggestedTitle, itemKeys, accountPin](Async::Result<ExtensionPlaylistList> result) {
+                QMetaObject::invokeMethod(guard, [guard, extId, suggestedTitle, itemKeys, accountPin, result = std::move(result)]() {
                     if (!guard) return;
                     if (!result.ok()) {
                         guard->statusBar()->showMessage(result.error.message, 5000);
@@ -4958,7 +4998,7 @@ void MainWindow::pushTracksToRemotePlaylist(const QString &suggestedTitle, const
                         createOp.op = QStringLiteral("create");
                         createOp.title = title;
                         createOp.items = itemKeys;
-                        guard->m_core->post([guard, extId, createOp](AppCore &c) {
+                        guard->m_core->post([guard, extId, createOp, accountPin](AppCore &c) {
                             c.extensionHost()->applyExtensionPlaylistDiff(extId, {}, {}, {createOp},
                                 [guard, title = createOp.title](Async::Result<ExtensionPlaylistApplyResult> applyRes) {
                                     QMetaObject::invokeMethod(guard, [guard, title, applyRes = std::move(applyRes)]() {
@@ -4967,14 +5007,14 @@ void MainWindow::pushTracksToRemotePlaylist(const QString &suggestedTitle, const
                                             ? QStringLiteral("Created remote playlist “%1”").arg(title)
                                             : applyRes.error.message, 5000);
                                     }, Qt::QueuedConnection);
-                                });
+                                }, accountPin);
                         });
                         return;
                     }
                     const auto &target = editable.at(idx - 1);
-                    guard->m_core->post([guard, extId, targetId = target.id, targetTitle = target.title, itemKeys](AppCore &c) {
+                    guard->m_core->post([guard, extId, targetId = target.id, targetTitle = target.title, itemKeys, accountPin](AppCore &c) {
                         c.extensionHost()->readExtensionPlaylist(extId, targetId, {},
-                            [guard, extId, targetId, targetTitle, itemKeys, host = c.extensionHost()]
+                            [guard, extId, targetId, targetTitle, itemKeys, accountPin, host = c.extensionHost()]
                             (Async::Result<ExtensionPlaylistDetail> readRes) {
                                 if (!readRes.ok()) {
                                     QMetaObject::invokeMethod(guard, [guard, msg = readRes.error.message]() {
@@ -5008,11 +5048,11 @@ void MainWindow::pushTracksToRemotePlaylist(const QString &suggestedTitle, const
                                                 ? QStringLiteral("Pushed changes to remote playlist “%1”").arg(targetTitle)
                                                 : applyRes.error.message, 5000);
                                         }, Qt::QueuedConnection);
-                                    });
-                            });
+                                    }, accountPin);
+                            }, accountPin);
                     });
                 }, Qt::QueuedConnection);
-            });
+            }, accountPin);
     });
 }
 
@@ -5787,8 +5827,7 @@ void MainWindow::jumpToTrackInfoArtist(const QString &artistName)
         const Track current = m_player->currentTrack();
         if (isExtensionMedia(current.path) && !current.extensionArtistKey.isEmpty()) {
             if (const auto ref = MediaRef::fromUri(current.path); ref && !ref->extensionId.isEmpty()) {
-                openExtensionItemDetail(ref->extensionId, ExtensionCatalogue::SubjectKind::Artist,
-                                        current.extensionArtistKey, artistName.isEmpty() ? current.artistName : artistName);
+                openExtensionTrackDetail(current, ExtensionCatalogue::SubjectKind::Artist, artistName);
                 return;
             }
         }
@@ -5819,8 +5858,7 @@ void MainWindow::jumpToTrackInfoAlbum(const QString &artistName, const QString &
         const Track current = m_player->currentTrack();
         if (isExtensionMedia(current.path) && !current.extensionAlbumKey.isEmpty()) {
             if (const auto ref = MediaRef::fromUri(current.path); ref && !ref->extensionId.isEmpty()) {
-                openExtensionItemDetail(ref->extensionId, ExtensionCatalogue::SubjectKind::Release,
-                                        current.extensionAlbumKey, albumTitle.isEmpty() ? current.albumTitle : albumTitle);
+                openExtensionTrackDetail(current, ExtensionCatalogue::SubjectKind::Release, albumTitle);
                 return;
             }
         }

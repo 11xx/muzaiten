@@ -109,8 +109,8 @@ signals:
     void startRadioRequested(const QVector<Track> &tracks);
     void startExtensionRadioRequested(const QString &extensionId, const Track &seedTrack);
     void extensionTrackFeedbackRequested(const QString &extensionId, const QString &itemKey, const QString &feedback);
-    void openExtensionAlbumRequested(const QString &extensionId, const QString &albumKey, const QString &albumTitle);
-    void openExtensionArtistRequested(const QString &extensionId, const QString &artistKey, const QString &artistName);
+    void openExtensionAlbumRequested(const Track &track);
+    void openExtensionArtistRequested(const Track &track);
     void trackFlagChanged(const Track &track, const QString &flag, bool on);
     void trackRatingChanged(const Track &track, int rating0To100);
     void rowsMoveRequested(const QVector<int> &rows, int destinationRow);

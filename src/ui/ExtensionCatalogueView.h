@@ -48,7 +48,7 @@ public:
     void open(const ExtensionStatus &extension, const ExtensionDestination &destination);
     void resumeOrOpen(const ExtensionStatus &extension, const ExtensionDestination &fallbackDestination);
     void openItemDetail(const ExtensionStatus &extension, ExtensionCatalogue::SubjectKind kind,
-                        const QString &itemKey, const QString &displayTitle = {});
+                        const QString &itemKey, const QString &displayTitle = {}, const QString &accountPin = {});
     static ExtensionCatalogue::Reference detailReferenceForItem(
         const ExtensionStatus &extension, const ServiceRoutingTable *routing,
         ExtensionCatalogue::SubjectKind kind, const QString &itemKey,
@@ -134,6 +134,7 @@ private:
         ExtensionCatalogue::SubjectKind kind = ExtensionCatalogue::SubjectKind::Playlist;
         QString title;
         bool preserveService = true;
+        QString accountPin = {};
     };
 
     bool eventFilter(QObject *object, QEvent *event) override;
@@ -175,7 +176,7 @@ private:
     void loadMoreLikedTracks();
     void requestDetail(const ExtensionCatalogue::Item &item);
     void requestDetailRef(const ExtensionCatalogue::Reference &ref, ExtensionCatalogue::SubjectKind kind,
-                          const QString &title, bool pushHistory = true);
+                          const QString &title, bool pushHistory = true, const QString &accountPin = {});
     void loadMoreDetailTracks();
     void accept(ExtensionCatalogue::Update update);
     void back();
@@ -286,6 +287,7 @@ private:
 
     // Detail state for chunked pagination, multi-shelf artist pages, scrollable hero, and Back history
     QString m_requestedDetailTitle;
+    QString m_detailAccountPin;
     std::optional<ExtensionCatalogue::Item> m_detailRoot;
     QVector<ExtensionCatalogue::Item> m_detailItems;
     ExtensionCatalogue::Cursor m_detailNext;

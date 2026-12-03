@@ -604,10 +604,11 @@ void CoreClient::openCatalogue(QUuid route, quint64 serial, QString extension, Q
         host.openCatalogueRoute(route, serial, extension, destination);
     });
 }
-void CoreClient::queryCatalogue(QUuid route, quint64 serial, ExtensionCatalogue::Query request)
+void CoreClient::queryCatalogue(QUuid route, quint64 serial, ExtensionCatalogue::Query request,
+                                const QString &accountPin)
 {
-    sendCatalogue(route, serial, [route, serial, request = std::move(request)](ExtensionHost &host) mutable {
-        host.queryCatalogueRoute(route, serial, std::move(request));
+    sendCatalogue(route, serial, [route, serial, request = std::move(request), accountPin](ExtensionHost &host) mutable {
+        host.queryCatalogueRoute(route, serial, std::move(request), accountPin);
     });
 }
 void CoreClient::admitCatalogue(QObject &requester, ExtensionCatalogue::AdmissionRequest request,

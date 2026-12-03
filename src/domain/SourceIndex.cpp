@@ -297,6 +297,10 @@ struct SourceIndex::Data {
         std::vector<std::uint8_t> blobs;
         std::vector<GroupSlot> groups;
         std::vector<MemberEntry> members;
+        // Ownership is read in the same snapshot as the source groups, including
+        // when the groups themselves come from the mapped cache.
+        std::map<std::string, ListingObservationOwner, std::less<>> listingOwners;
+        bool listingOwnersRead = false;
 
         std::span<const char> stringsView;
         std::span<const std::uint8_t> blobsView;
@@ -380,9 +384,18 @@ struct SourceIndex::Data {
                 }
             }
             const auto &slot = groupsView[groupIndex];
-            auto fresh = std::make_shared<const IndexedRecordingSources>(
-                decodeSourceGroupDirect(stringAt(slot.canonicalOffset, slot.canonicalSize),
-                    blobAt(slot.bodyOffset, slot.bodySize)));
+            auto group = decodeSourceGroupDirect(stringAt(slot.canonicalOffset, slot.canonicalSize),
+                blobAt(slot.bodyOffset, slot.bodySize));
+            if (listingOwnersRead) {
+                for (auto &source : group.sources) {
+                    auto *listing = std::get_if<ListingSourceAddress>(&source.address);
+                    if (!listing || !listing->accountScoped) continue;
+                    listing->ownerRead = true;
+                    if (const auto it = listingOwners.find(source.accepted.id); it != listingOwners.end())
+                        listing->owner = it->second;
+                }
+            }
+            auto fresh = std::make_shared<const IndexedRecordingSources>(std::move(group));
             std::scoped_lock lock(stripe.mutex);
             if (const auto it = stripe.weak.find(groupIndex); it != stripe.weak.end()) {
                 if (auto live = it->second.lock()) return live;
@@ -878,6 +891,15 @@ void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, con
             base->bindHeap();
         }
     }
+    base->listingOwnersRead = storeResult([&] {
+        Query rows(db, R"(SELECT public_id,extension,account FROM ops_observation_identity
+            WHERE public_id>='listing_' AND public_id<'listing`' AND record_kind='listing')");
+        while (rows.next()) {
+            checkCancelled(cancelled);
+            base->listingOwners.emplace(std::string(rows.text(0)),
+                ListingObservationOwner{std::string(rows.text(1)), std::string(rows.text(2))});
+        }
+    }).has_value();
     contents->base = std::move(base);
 
     auto unavailable = std::make_shared<std::set<std::int64_t>>();
@@ -921,6 +943,15 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change,
     if (!affected.ids.empty()) {
         project(db, affected, cancelled, [&](const AliasGroup &group, std::vector<IndexedSource> sources) {
             IndexedRecordingSources fresh{group.canonical, std::move(sources), group.members};
+            if (old) {
+                for (auto &source : fresh.sources) {
+                    auto *listing = std::get_if<ListingSourceAddress>(&source.address);
+                    if (!listing || !listing->accountScoped) continue;
+                    auto owner = storeResult([&] { return readListingObservationOwner(db, source.accepted.id); });
+                    listing->ownerRead = owner.has_value();
+                    if (owner) listing->owner = std::move(*owner);
+                }
+            }
             const auto previous = old ? old->find(group.canonical) : nullptr;
             if (previous && *previous == fresh) return;
 
