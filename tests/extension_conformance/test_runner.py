@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1058,6 +1061,130 @@ class RunnerSelfTests(unittest.TestCase):
         self.assertEqual(rep_no_lb.cases[0].diagnostic_code, "CASE_AUTH_FORMS_COVERAGE")
         self.assertFalse(rep_missing_handle.passed, "loopback-wait without loopback handle must fail")
         self.assertEqual(rep_missing_handle.cases[0].diagnostic_code, "CASE_LOOPBACK_MISSING")
+
+    def test_fix_high_fd(self) -> None:
+        def run_case(mode: str) -> None:
+            host: fake_host.FakeHost | None = None
+            held: list[int] = []
+            with open(os.devnull, "rb") as source:
+                try:
+                    if mode == "stdin_high":
+                        host = fake_host.FakeHost(
+                            self.registry,
+                            self.scenario["manifest"],
+                            [sys.executable, "-IB", str(FAKE_HELPER_PATH)],
+                            granted=[],
+                            scenario=self.scenario,
+                        )
+                    while not held or held[-1] < 1050:
+                        held.append(os.dup(source.fileno()))
+                    if host is None:
+                        host = fake_host.FakeHost(
+                            self.registry,
+                            self.scenario["manifest"],
+                            [sys.executable, "-IB", str(FAKE_HELPER_PATH)],
+                            granted=[],
+                            scenario=self.scenario,
+                        )
+                    if mode == "wake_high":
+                        for fd in held:
+                            os.close(fd)
+                        held.clear()
+                    hello = host.start()
+                    self.assertEqual(hello["protocol_version"], 2)
+                    assert host._proc is not None and host._proc.stdin is not None
+                    stdin_fd = host._proc.stdin.fileno()
+                    wake_fd = host._wake_r
+                    assert wake_fd is not None
+                    if mode == "high_fd":
+                        self.assertGreater(stdin_fd, 1024)
+                        self.assertGreater(wake_fd, 1024)
+                    elif mode == "stdin_high":
+                        self.assertGreater(stdin_fd, 1024)
+                    elif mode == "wake_high":
+                        self.assertGreater(wake_fd, 1024)
+                    host.shutdown()
+                finally:
+                    if host is not None:
+                        host.cleanup()
+                    for fd in held:
+                        os.close(fd)
+
+        for mode in ("high_fd", "stdin_high", "wake_high"):
+            with self.subTest(mode=mode):
+                run_case(mode)
+
+        # Buffered flush path also works when both wakeup pipe and write pipe exceed FD_SETSIZE.
+        held: list[int] = []
+        host = None
+        r_fd = w_fd = -1
+        with open(os.devnull, "rb") as source:
+            try:
+                while not held or held[-1] < 1050:
+                    held.append(os.dup(source.fileno()))
+                host = fake_host.FakeHost(
+                    self.registry,
+                    self.scenario["manifest"],
+                    [],
+                    granted=[],
+                    scenario=self.scenario,
+                )
+                r_fd, w_fd = os.pipe()
+                self.assertGreater(w_fd, 1024)
+                assert host._wake_r is not None and host._wake_r > 1024
+                os.set_blocking(w_fd, False)
+                flush_blocked = threading.Event()
+                drained = bytearray()
+
+                class _FillingBufferedWriter(io.BufferedWriter):
+                    def write(self, b):  # type: ignore[override]
+                        written = super().write(b)
+                        # Fill the OS pipe before flush() so flush() deterministically hits BlockingIOError.
+                        while True:
+                            try:
+                                os.write(w_fd, b"x" * 65536)
+                            except BlockingIOError:
+                                break
+                        return written
+
+                    def flush(self) -> None:
+                        try:
+                            super().flush()
+                        except BlockingIOError:
+                            flush_blocked.set()
+                            raise
+
+                def reader_fn() -> None:
+                    if flush_blocked.wait(timeout=2.0):
+                        while True:
+                            chunk = os.read(r_fd, 65536)
+                            if not chunk:
+                                break
+                            drained.extend(chunk)
+
+                reader = threading.Thread(target=reader_fn, daemon=True)
+                reader.start()
+                raw_writer = io.FileIO(w_fd, mode="wb", closefd=False)
+                buf_writer = _FillingBufferedWriter(raw_writer, buffer_size=8192)
+                payload = b"buffered-high-fd\n"
+                try:
+                    host._write_all_bounded(buf_writer, payload, time.monotonic() + 2.0)
+                finally:
+                    buf_writer.close()
+                    os.close(w_fd)
+                    w_fd = -1
+                reader.join(timeout=2.0)
+                self.assertTrue(flush_blocked.is_set(), "buffered flush path did not exercise BlockingIOError wait")
+                self.assertTrue(drained.endswith(payload))
+            finally:
+                if w_fd >= 0:
+                    os.close(w_fd)
+                if r_fd >= 0:
+                    os.close(r_fd)
+                if host is not None:
+                    host.cleanup()
+                for fd in held:
+                    os.close(fd)
 
 
 if __name__ == "__main__":

@@ -8,9 +8,11 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import math
 import os
 from pathlib import Path
 import select
+import selectors
 import shutil
 import socket
 import subprocess
@@ -439,6 +441,65 @@ class FakeHost:
                 except OSError:
                     pass
 
+    def _wait_writable(self, fd: int, deadline: float) -> bool:
+        """Wait until fd is writable, shutdown is signaled, or deadline expires."""
+        if self._shutting_down:
+            raise BrokenPipeError("helper shutdown in progress")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise WireViolation("HOST_WRITE_TIMEOUT", "helper stopped reading stdin before write deadline")
+        wake_r = self._wake_r
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            try:
+                poller.register(fd, select.POLLOUT)
+                if wake_r is not None:
+                    poller.register(wake_r, select.POLLIN)
+            except (OSError, ValueError) as exc:
+                raise BrokenPipeError("helper stdin is closed") from exc
+            timeout_ms = max(1, int(math.ceil(remaining * 1000.0)))
+            try:
+                events = poller.poll(timeout_ms)
+            except InterruptedError:
+                return False
+            except (OSError, ValueError) as exc:
+                raise BrokenPipeError("helper stdin is closed") from exc
+            if self._shutting_down:
+                raise BrokenPipeError("helper shutdown in progress")
+            w_ready = False
+            for ev_fd, mask in events:
+                if wake_r is not None and ev_fd == wake_r:
+                    raise BrokenPipeError("helper shutdown in progress")
+                if ev_fd == fd:
+                    if mask & (select.POLLNVAL | select.POLLERR | select.POLLHUP):
+                        raise BrokenPipeError("helper stdin is closed")
+                    if mask & select.POLLOUT:
+                        w_ready = True
+            return w_ready
+
+        with selectors.DefaultSelector() as sel:
+            try:
+                sel.register(fd, selectors.EVENT_WRITE, data="stdin")
+                if wake_r is not None:
+                    sel.register(wake_r, selectors.EVENT_READ, data="wake")
+            except (OSError, ValueError) as exc:
+                raise BrokenPipeError("helper stdin is closed") from exc
+            try:
+                ready = sel.select(timeout=remaining)
+            except InterruptedError:
+                return False
+            except (OSError, ValueError) as exc:
+                raise BrokenPipeError("helper stdin is closed") from exc
+            if self._shutting_down:
+                raise BrokenPipeError("helper shutdown in progress")
+            w_ready = False
+            for key, _ in ready:
+                if key.data == "wake":
+                    raise BrokenPipeError("helper shutdown in progress")
+                if key.data == "stdin":
+                    w_ready = True
+            return w_ready
+
     def _write_all_bounded(self, stdin: Any, raw: bytes, deadline: float) -> None:
         """Write raw bytes without blocking past deadline or shutdown."""
         try:
@@ -457,20 +518,7 @@ class FakeHost:
         total = len(raw)
         offset = 0
         while offset < total:
-            if self._shutting_down:
-                raise BrokenPipeError("helper shutdown in progress")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise WireViolation("HOST_WRITE_TIMEOUT", "helper stopped reading stdin before write deadline")
-            wake_r = self._wake_r
-            r_fds = [wake_r] if wake_r is not None else []
-            try:
-                r_ready, w_ready, _ = select.select(r_fds, [fd], [], remaining)
-            except (OSError, ValueError) as exc:
-                raise BrokenPipeError("helper stdin is closed") from exc
-            if r_ready or self._shutting_down:
-                raise BrokenPipeError("helper shutdown in progress")
-            if not w_ready:
+            if not self._wait_writable(fd, deadline):
                 continue
             try:
                 written = stdin.write(raw[offset:])
@@ -488,17 +536,7 @@ class FakeHost:
                     stdin.flush()
                     break
                 except BlockingIOError:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise WireViolation("HOST_WRITE_TIMEOUT", "helper stopped reading stdin before write deadline")
-                    wake_r = self._wake_r
-                    r_fds = [wake_r] if wake_r is not None else []
-                    try:
-                        r_ready, _, _ = select.select(r_fds, [fd], [], remaining)
-                    except (OSError, ValueError) as exc:
-                        raise BrokenPipeError("helper stdin is closed") from exc
-                    if r_ready or self._shutting_down:
-                        raise BrokenPipeError("helper shutdown in progress")
+                    self._wait_writable(fd, deadline)
         else:
             try:
                 stdin.flush()
