@@ -34,9 +34,10 @@ std::shared_ptr<const ServiceRoutingTable> ServiceRoutingTable::empty()
 
 std::shared_ptr<const ServiceRoutingTable> ServiceRoutingTable::build(
     QVector<ExtensionRouteEntry> extensions,
-    QHash<QString, QString> preferredRoutes)
+    QHash<QString, QString> preferredRoutes, ConnectionStorage storage)
 {
     auto table = std::make_shared<ServiceRoutingTable>();
+    table->m_connectionStorage = storage;
     std::ranges::sort(extensions, {}, &ExtensionRouteEntry::id);
     table->m_extensions = std::move(extensions);
     table->m_extensionIndex.reserve(table->m_extensions.size());
@@ -221,14 +222,20 @@ ServiceRouteResult ServiceRoutingTable::routeAccountListing(
         return routeToSpecificExtension(ext.id, service, key, {});
     }
 
+    if (m_connectionStorage == ConnectionStorage::Loading) {
+        return {ServiceRouteResult::Status::ConnectionsLoading, ext.id, resolvedAccount, service, {}, {ext.id},
+                QStringLiteral("Loading extension accounts.")};
+    }
+    if (m_connectionStorage == ConnectionStorage::Unavailable) {
+        return {ServiceRouteResult::Status::NoProvider, ext.id, resolvedAccount, service, {}, {ext.id},
+                QStringLiteral("Extension account storage is unavailable.")};
+    }
     if (!ext.usesConnections || ext.activeConnectionId.isEmpty()) {
         return {ServiceRouteResult::Status::AccountNotSignedIn, ext.id, resolvedAccount, service, {}, {ext.id},
                 QStringLiteral("Sign in to the owning account in %1 to play this item.").arg(displayName)};
     }
-    const bool accountMatches = (!ext.activeAccountId.isEmpty()
-            && (resolvedAccount == ext.activeAccountId
-                || ext.activeAccountConnectionIds.contains(resolvedAccount)))
-        || (ext.activeAccountId.isEmpty() && ext.activeConnectionId == resolvedAccount);
+    const bool accountMatches = !ext.activeAccountId.isEmpty()
+        && (resolvedAccount == ext.activeAccountId || ext.activeAccountConnectionIds.contains(resolvedAccount));
     if (!accountMatches) {
         return {ServiceRouteResult::Status::AccountNotSignedIn, ext.id, resolvedAccount, service, {}, {ext.id},
                 QStringLiteral("Sign in to the owning account in %1 to play this item.").arg(displayName)};
@@ -296,5 +303,6 @@ QString ServiceRoutingTable::preferredExtension(const QString &service) const
 
 bool ServiceRoutingTable::operator==(const ServiceRoutingTable &other) const
 {
-    return m_extensions == other.m_extensions && m_preferredRoutes == other.m_preferredRoutes;
+    return m_connectionStorage == other.m_connectionStorage
+        && m_extensions == other.m_extensions && m_preferredRoutes == other.m_preferredRoutes;
 }

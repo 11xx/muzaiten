@@ -30,6 +30,7 @@
 #include <QUuid>
 #include <algorithm>
 #include <array>
+#include <tuple>
 #include <utility>
 
 namespace {
@@ -236,7 +237,8 @@ QJsonObject trackToJson(const Track &track)
     root.insert(QStringLiteral("channels"), track.channels);
     root.insert(QStringLiteral("bitDepth"), track.bitDepth);
     if (!track.extensionListingId.isEmpty()) root.insert(QStringLiteral("extensionListingId"), track.extensionListingId);
-    if (!track.extensionConnectionId.isEmpty()) root.insert(QStringLiteral("extensionConnectionId"), track.extensionConnectionId);
+    const auto savedPin = track.savedExtensionConnectionId.value_or(track.extensionConnectionId);
+    if (!savedPin.isEmpty()) root.insert(QStringLiteral("extensionConnectionId"), savedPin);
     if (!track.extensionArtworkRef.isEmpty()) root.insert(QStringLiteral("extensionArtworkRef"), track.extensionArtworkRef);
     if (!track.extensionArtworkSha256.isEmpty()) root.insert(QStringLiteral("extensionArtworkSha256"), track.extensionArtworkSha256);
     if (track.extensionArtworkWidth > 0) root.insert(QStringLiteral("extensionArtworkWidth"), track.extensionArtworkWidth);
@@ -353,8 +355,9 @@ std::pair<Value, Value> queueOccurrenceParts(const Track &track)
         if (track.localFile) setMember(body, "bound_to", stringValue(track.localFile->id.toStdString()));
         else if (!track.extensionListingId.isEmpty()) setMember(body, "bound_to", stringValue(track.extensionListingId.toStdString()));
     }
-    if (!member(body, "connection") && validConnectionTypeId(track.extensionConnectionId))
-        setMember(body, "connection", stringValue(track.extensionConnectionId.toStdString()));
+    const auto savedPin = track.savedExtensionConnectionId.value_or(track.extensionConnectionId);
+    if (!member(body, "connection") && validConnectionTypeId(savedPin))
+        setMember(body, "connection", stringValue(savedPin.toStdString()));
 
     const auto json = trackToJson(track);
     if (!queueFields(body)) {
@@ -383,8 +386,8 @@ std::pair<Value, Value> queueOccurrenceParts(const Track &track)
     if (const auto ref = MediaRef::fromUri(track.path)) {
         setMember(privateHints, "extension", stringValue(ref->extensionId.toStdString()));
         setMember(privateHints, "media_uri", stringValue(track.path.toStdString()));
-        if (!track.extensionConnectionId.isEmpty())
-            setMember(privateHints, "extension_connection", stringValue(track.extensionConnectionId.toStdString()));
+        if (!savedPin.isEmpty())
+            setMember(privateHints, "extension_connection", stringValue(savedPin.toStdString()));
         if (!track.extensionListingId.isEmpty())
             setMember(privateHints, "extension_listing", stringValue(track.extensionListingId.toStdString()));
         if (!track.extensionArtworkRef.isEmpty())
@@ -505,11 +508,9 @@ Track queueOccurrenceTrack(const Value &body, const Value &privateHints = {})
     track.queueOccurrenceId = id;
     track.queueOccurrenceBody = occurrenceBytes(body);
     track.missing = textMember(body, "status") == "missing";
-    if (track.extensionListingId.isEmpty()) {
-        const auto bound = coreText(&body, "bound_to");
-        if (bound.startsWith(QStringLiteral("listing_"))) track.extensionListingId = bound;
-        else track.extensionListingId = hintText("extension_listing");
-    }
+    const auto bound = coreText(&body, "bound_to");
+    if (bound.startsWith(QStringLiteral("listing_"))) track.extensionListingId = bound;
+    else if (track.extensionListingId.isEmpty()) track.extensionListingId = hintText("extension_listing");
     if (track.extensionConnectionId.isEmpty()) {
         const auto conn = coreText(&body, "connection");
         track.extensionConnectionId = !conn.isEmpty() ? conn : hintText("extension_connection");
@@ -639,49 +640,81 @@ QString selectCoreFile(CoreStore &core, LegacySource::PlaybackWitnesses &bridge,
     return {};
 }
 
-void routeRestoredAccountListing(CoreStore &core, const Value &body, const ServiceRoutingTable &routing, Track &track)
+void routeStoredExtensionTrack(CoreStore *core, const ServiceRoutingTable &routing, Track &track,
+                               bool checkListings)
 {
-    if (track.localFile || !track.extensionConnectionId.isEmpty()) return;
-    const QString bound = coreText(&body, "bound_to");
-    const QString listing = bound.startsWith(QLatin1String("listing_")) ? bound : track.extensionListingId;
-    if (listing.isEmpty()) return;
-    const auto reject = [&](const QString &message, bool needsSignIn = false) {
+    const bool extensionMedia = isExtensionMedia(track.path);
+    const bool boundListing = track.path.startsWith(QLatin1String("queue-occurrence:"))
+        && !track.extensionListingId.isEmpty();
+    if (track.localFile || (!extensionMedia && !boundListing)) return;
+
+    if (!track.savedExtensionConnectionId)
+        track.savedExtensionConnectionId = track.extensionConnectionId;
+    const auto &pin = *track.savedExtensionConnectionId;
+    const auto reject = [&](const QString &message, bool needsSignIn = false, bool loading = false) {
+        track.extensionConnectionId.clear();
         track.extensionRouteError = message;
         track.extensionRouteNeedsSignIn = needsSignIn;
-        track.missing = true;
+        track.missing = !needsSignIn && !loading;
     };
-    const auto held = core.find(listing.toStdString());
+    const auto accept = [&](const QString &connection) {
+        track.extensionConnectionId = connection;
+        track.extensionRouteError.clear();
+        track.extensionRouteNeedsSignIn = false;
+        track.missing = false;
+    };
+    const auto routePin = [&] {
+        if (pin.isEmpty()) {
+            if (extensionMedia && !track.extensionRouteError.isEmpty()) accept({});
+            return;
+        }
+        if (routing.connectionStorage() == ServiceRoutingTable::ConnectionStorage::Loading)
+            return reject(QStringLiteral("Loading extension accounts."), false, true);
+        if (routing.connectionStorage() == ServiceRoutingTable::ConnectionStorage::Unavailable)
+            return reject(QStringLiteral("Extension account storage is unavailable."));
+        const auto ref = MediaRef::fromUri(track.path);
+        const auto connection = ref ? routing.connectionForAccountPin(ref->extensionId, pin) : std::nullopt;
+        if (connection && !connection->isEmpty()) return accept(*connection);
+        reject(QStringLiteral("Sign in to the owning account to play this item."), true);
+    };
+    const auto &listing = track.extensionListingId;
+    if (!checkListings || listing.isEmpty()) return routePin();
+    if (!core) return reject(QStringLiteral("Could not read the saved listing."));
+    const auto held = core->find(listing.toStdString());
     if (!held) return reject(QStringLiteral("Could not read the saved listing."));
-    if (!*held) return;
+    if (!*held) return reject(QStringLiteral("The saved listing is unavailable."));
     try {
         const auto stored = decodeRecord((*held)->body);
-        if (textMember(stored, "scope") != "account") return;
-        const auto owner = core.listingObservationOwner(listing.toStdString());
+        const auto scope = textMember(stored, "scope");
+        if (scope == "public") return routePin();
+        if (scope != "account") return reject(QStringLiteral("Could not read the saved listing."));
+        const auto owner = core->listingObservationOwner(listing.toStdString());
         if (!owner) return reject(QStringLiteral("Could not verify account listing ownership."));
         const QString extension = *owner ? QString::fromStdString((*owner)->extension) : QString{};
         const QString account = *owner ? QString::fromStdString((*owner)->account) : QString{};
         const QString service = coreText(&stored, "service");
         const QString instance = coreText(&stored, "instance");
-        const bool legacyInstance = instance == service + QLatin1String("/media/recording/recording");
+        const bool legacyInstance = !service.isEmpty() && instance == service + QLatin1String("/media/recording/recording");
         if ((!*owner && legacyInstance)
-            || (extension == service && account == QLatin1String("media") && (instance.isEmpty() || legacyInstance))) {
-            return;
+            || (!service.isEmpty() && extension == service && account == QLatin1String("media")
+                && (instance.isEmpty() || legacyInstance))) {
+            return routePin();
         }
         const auto route = routing.routeAccountListing(service, coreText(&stored, "key"), extension, account, instance);
-        if (route.status != ServiceRouteResult::Status::Routed)
-            return reject(route.message, route.status == ServiceRouteResult::Status::AccountNotSignedIn);
+        using Status = ServiceRouteResult::Status;
+        if (route.status != Status::Routed)
+            return reject(route.message, route.status == Status::AccountNotSignedIn, route.status == Status::ConnectionsLoading);
         if (route.connectionId.isEmpty()) return reject(QStringLiteral("Could not verify account listing ownership."));
-        const bool addressChanged = track.path != route.uri;
-        track.path = route.uri;
-        if (addressChanged) {
+        if (track.path != route.uri) {
+            track.path = route.uri;
             track.extensionAlbumKey.clear();
             track.extensionArtistKey.clear();
             track.extensionArtworkRef.clear();
             track.extensionArtworkSha256.clear();
+            track.extensionArtworkWidth = 0;
+            track.extensionArtworkHeight = 0;
         }
-        track.extensionListingId = listing;
-        track.extensionConnectionId = route.connectionId;
-        track.missing = false;
+        accept(route.connectionId);
     } catch (const CodecError &) {
         reject(QStringLiteral("Could not read the saved listing."));
     }
@@ -691,8 +724,7 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
     const std::shared_ptr<const SourceIndex> &index,
     const std::optional<std::vector<std::string>> &roots,
     const std::vector<CorePlaylistOccurrence> &occurrences,
-    const SourcePreferences &preferences, bool clearOccurrenceId = false,
-    const ServiceRoutingTable *routing = nullptr)
+    const SourcePreferences &preferences, bool clearOccurrenceId, const ServiceRoutingTable &routing)
 {
     struct PendingLocalResolve {
         qsizetype trackIndex = 0;
@@ -846,10 +878,7 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
             }
         }
     }
-    if (routing) {
-        for (qsizetype i = 0; i < tracks.size(); ++i)
-            routeRestoredAccountListing(core, occurrences[static_cast<std::size_t>(i)].body, *routing, tracks[i]);
-    }
+    for (auto &track : tracks) routeStoredExtensionTrack(&core, routing, track, true);
     return tracks;
 }
 
@@ -1056,6 +1085,15 @@ QJsonObject QueueSession::snapshotTrackToJson(const Track &track, bool core)
 {
     auto json = trackToJson(track);
     if (core) {
+        if (track.savedExtensionConnectionId) {
+            json.insert(QStringLiteral("savedExtensionConnectionId"), *track.savedExtensionConnectionId);
+            if (track.extensionConnectionId.isEmpty()) json.remove(QStringLiteral("extensionConnectionId"));
+            else json.insert(QStringLiteral("extensionConnectionId"), track.extensionConnectionId);
+        }
+        if (!track.extensionRouteError.isEmpty()) {
+            json.insert(QStringLiteral("extensionRouteError"), track.extensionRouteError);
+            json.insert(QStringLiteral("extensionRouteNeedsSignIn"), track.extensionRouteNeedsSignIn);
+        }
         json.insert(QStringLiteral("occurrenceId"), track.queueOccurrenceId);
         json.insert(QStringLiteral("coreOccurrence"), QString::fromLatin1(occurrenceBytes(queueOccurrenceBody(track)).toBase64()));
         if (track.localCatalogue) {
@@ -1094,6 +1132,10 @@ QJsonObject QueueSession::snapshotTrackToJson(const Track &track, bool core)
 Track QueueSession::snapshotTrackFromJson(const QJsonObject &object)
 {
     auto track = trackFromJson(object);
+    if (const auto pin = object.value(QStringLiteral("savedExtensionConnectionId")); pin.isString())
+        track.savedExtensionConnectionId = pin.toString();
+    track.extensionRouteError = object.value(QStringLiteral("extensionRouteError")).toString();
+    track.extensionRouteNeedsSignIn = object.value(QStringLiteral("extensionRouteNeedsSignIn")).toBool();
     track.queueOccurrenceId = object.value(QStringLiteral("occurrenceId")).toString();
     track.queueOccurrenceBody = QByteArray::fromBase64(object.value(QStringLiteral("coreOccurrence")).toString().toLatin1());
     if (const auto catalogueVal = object.value(QStringLiteral("localCatalogue")); catalogueVal.isObject()) {
@@ -1142,6 +1184,35 @@ void QueueSession::bindCore(DomainCoordinator &owner)
     });
 }
 
+void QueueSession::routeSavedTracks(QVector<Track> &tracks, bool restoredOnly)
+{
+    const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
+    std::optional<CoreResult<CoreStore>> core;
+    for (auto &track : tracks) {
+        if (restoredOnly && !track.savedExtensionConnectionId) continue;
+        if (m_core && !core && !track.localFile && !track.extensionListingId.isEmpty())
+            core.emplace(CoreStore::open(m_core->ratingCorePath()));
+        routeStoredExtensionTrack(core && *core ? &**core : nullptr, *routing, track, m_core);
+    }
+}
+
+void QueueSession::refreshServiceRoutes(const ServiceRoutingTable &routing)
+{
+    std::optional<CoreResult<CoreStore>> core;
+    m_player.refreshQueueExtensionRoutes([&](Track &track) {
+        if (!track.savedExtensionConnectionId || track.localFile) return false;
+        if (m_core && !core && !track.extensionListingId.isEmpty())
+            core.emplace(CoreStore::open(m_core->ratingCorePath()));
+        const auto before = std::make_tuple(track.path, track.extensionConnectionId, track.extensionRouteError,
+                                            track.extensionRouteNeedsSignIn, track.missing);
+        routeStoredExtensionTrack(core && *core ? &**core : nullptr, routing, track, m_core);
+        return before != std::tie(track.path, track.extensionConnectionId, track.extensionRouteError,
+                                  track.extensionRouteNeedsSignIn, track.missing);
+    });
+    m_hydratedSnapshots.clear();
+    scheduleCoreSnapshotRefresh();
+}
+
 void QueueSession::scheduleCoreSnapshotRefresh()
 {
     if (!m_core || !m_restored || m_coreSnapshotRefreshPending) return;
@@ -1168,6 +1239,7 @@ void QueueSession::refreshCoreSnapshots()
     }
     const auto index = m_core->sourceIndex();
     const auto preferences = sourcePreferences(m_state);
+    const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
     const auto revision = core->localCatalogueRevision();
     const std::optional<std::int64_t> currentRevision = revision ? std::optional(revision->revision) : std::nullopt;
     if (!currentRevision || m_hydratedSnapshotRevision != currentRevision
@@ -1191,7 +1263,7 @@ void QueueSession::refreshCoreSnapshots()
         } else {
             if (!bridge) bridge.emplace(m_core->ratingCorePath());
             for (const auto &track : hydrateQueueTracks(*core, *bridge, index, m_coreSourceRoots,
-                    doc.occurrences, preferences, /*clearOccurrenceId=*/false))
+                    doc.occurrences, preferences, /*clearOccurrenceId=*/false, *routing))
                 tracks.append(snapshotTrackToJson(track, true));
         }
         nextCache.insert(docId, {fingerprint, tracks});
@@ -1471,7 +1543,7 @@ void QueueSession::loadQueueState()
             LegacySource::PlaybackWitnesses bridge(m_core->ratingCorePath());
             const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
             QVector<Track> tracks = hydrateQueueTracks(*core, bridge, index, m_coreSourceRoots,
-                (*current)->occurrences, preferences, false, routing.get());
+                (*current)->occurrences, preferences, false, *routing);
             if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
             m_player.resetQueue(tracks, static_cast<int>(meta.currentIndex), static_cast<int>(meta.playNextIndex));
             if (m_extensionQueueRestored) m_extensionQueueRestored();
@@ -1498,6 +1570,7 @@ void QueueSession::loadQueueState()
             tracks.push_back(track);
         }
     }
+    routeSavedTracks(tracks);
     if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
 
     // The cursor comes from `queue.cursor` when it belongs to this queue, else
@@ -1758,7 +1831,7 @@ void QueueSession::restoreSnapshot(const QJsonObject &snapshot, const QString &s
         LegacySource::PlaybackWitnesses bridge(m_core->ratingCorePath());
         const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
         QVector<Track> restored = hydrateQueueTracks(*core, bridge, sources, m_coreSourceRoots,
-            (*document)->occurrences, preferences, /*clearOccurrenceId=*/true, routing.get());
+            (*document)->occurrences, preferences, /*clearOccurrenceId=*/true, *routing);
         if (restored.isEmpty()) return;
         if (m_extensionTrackHydrator) m_extensionTrackHydrator(restored);
         pushCurrentQueueToBacklog({});
@@ -1788,6 +1861,7 @@ void QueueSession::restoreSnapshot(const QJsonObject &snapshot, const QString &s
     if (tracks.isEmpty()) {
         return;
     }
+    routeSavedTracks(tracks);
     if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
     pushCurrentQueueToBacklog(QString());
     QJsonObject root = loadQueueSnapshotsRoot();

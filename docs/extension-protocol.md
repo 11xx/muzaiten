@@ -933,6 +933,8 @@ and send like/dislike feedback to service-backed playlists over the pipe. When
 With the optional `radio` grant, the host can seed service-backed radio queues
 from service items, playlists, artists, mixes, or local track metadata, paginate
 continuations, and live-retune upcoming tracks through provider-supplied tuner chips.
+For a connected extension, a radio session belongs to the account that started
+it. The host closes the session in the queue interface when the active account changes.
 
 - **`radio.start` (host -> helper):** takes
   `{connection?, generation?, seed: {kind, id?, track?}, chip?}` where `kind` is

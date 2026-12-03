@@ -89,7 +89,8 @@ struct Track {
     // and lease secrets are never stored on Track.
     QString extensionListingId;
     QString extensionConnectionId;
-    // Transient refusal from restoring an account listing.
+    // The saved pin survives route changes, including a wait for the owning account.
+    std::optional<QString> savedExtensionConnectionId;
     QString extensionRouteError;
     bool extensionRouteNeedsSignIn = false;
     QString extensionArtworkRef;

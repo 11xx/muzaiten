@@ -217,6 +217,7 @@ private:
     QJsonObject queueSnapshotByKey(const QString &keyOrId) const;
     void refreshSavedQueuePlaylistEntries();
     void playQueueSnapshotById(const QString &id, int startIndex);
+    void enqueueSavedQueueTracks(const QVector<Track> &tracks, bool playNext);
     void addQueueSnapshotByIdToQueue(const QString &id);
     void playNextQueueSnapshotById(const QString &id);
     void deleteQueueSnapshotById(const QString &id);
@@ -451,6 +452,7 @@ private:
         QVector<ExtensionRadioChip> chips;
         QString nextCursor;
         bool loadingMore = false;
+        QString accountPin;
     };
     std::optional<ActiveExtensionRadio> m_activeExtensionRadio;
     bool m_settingExtensionRadioQueue = false;

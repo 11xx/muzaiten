@@ -30,7 +30,8 @@ Track queueOccurrence(Track track, const QVector<Track> &queue)
 
 bool sourceMatchesOccurrence(const PlayableSource &source, const Track &track)
 {
-    return (track.extensionConnectionId.isEmpty() || track.extensionConnectionId == source.connectionId)
+    return track.extensionRouteError.isEmpty()
+        && (track.extensionConnectionId.isEmpty() || track.extensionConnectionId == source.connectionId)
         && (!source.lease.valid() || source.lease.occurrenceId == track.queueOccurrenceId);
 }
 
@@ -1825,7 +1826,7 @@ void PlayerCore::pushQueueUndoSnapshot()
     emit queueUndoStateChanged();
 }
 
-void PlayerCore::restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot)
+void PlayerCore::restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot, const QueueTrackRouter &route)
 {
     m_backend->stabilizeGaplessHandoff();
     const bool suppressPrev = m_suppressQueueUndo;
@@ -1837,6 +1838,7 @@ void PlayerCore::restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot)
     const int prevIndex = m_queueIndex;
 
     m_queue = snapshot.queue;
+    if (route) route(m_queue);
     m_queueIndex = std::clamp(snapshot.queueIndex, -1, static_cast<int>(m_queue.size()) - 1);
     m_playNextInsertIndex = m_queue.isEmpty() || m_queueIndex < 0
         ? -1
@@ -1870,7 +1872,7 @@ void PlayerCore::restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot)
     emit queueUndoStateChanged();
 }
 
-bool PlayerCore::undoQueueEdit()
+bool PlayerCore::undoQueueEdit(const QueueTrackRouter &route)
 {
     if (m_queueUndoStack.isEmpty()) {
         return false;
@@ -1881,11 +1883,11 @@ bool PlayerCore::undoQueueEdit()
         m_queueRedoStack.removeFirst();
     }
     const QueueEditSnapshot snapshot = m_queueUndoStack.takeLast();
-    restoreQueueEditSnapshot(snapshot);
+    restoreQueueEditSnapshot(snapshot, route);
     return true;
 }
 
-bool PlayerCore::redoQueueEdit()
+bool PlayerCore::redoQueueEdit(const QueueTrackRouter &route)
 {
     if (m_queueRedoStack.isEmpty()) {
         return false;
@@ -1896,7 +1898,7 @@ bool PlayerCore::redoQueueEdit()
         m_queueUndoStack.removeFirst();
     }
     const QueueEditSnapshot snapshot = m_queueRedoStack.takeLast();
-    restoreQueueEditSnapshot(snapshot);
+    restoreQueueEditSnapshot(snapshot, route);
     return true;
 }
 
@@ -2069,6 +2071,20 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
         emit currentTrackUpdated(m_currentTrack);
     }
     return true;
+}
+
+void PlayerCore::refreshQueueExtensionRoutes(const std::function<bool(Track &)> &refresh)
+{
+    QVector<int> changedRows;
+    for (int row = 0; row < m_queue.size(); ++row)
+        if (refresh(m_queue[row])) changedRows.append(row);
+    if (changedRows.isEmpty()) return;
+
+    if (changedRows.contains(m_preparedNext.index)) {
+        releasePreparedLease();
+        prepareNext();
+    }
+    emit queueTracksChanged(changedRows);
 }
 
 void PlayerCore::markTracksMissing(const QStringList &paths)

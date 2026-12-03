@@ -164,5 +164,9 @@ break the link; saved queues are managed from the same view as playlists.
 Saved queues sit at the bottom of the playlist list in three foldable
 groups — **Saved queues** (your explicit saves), **Auto-saved** (automatic
 backlog snapshots), and **Radio sessions** — each folded by default; click
-a group header or press `z` on a row to fold/unfold, and the unfolded
+a group header or press `z` on a row to fold or unfold it. The unfolded
 state persists.
+
+Restoring, adding, or merging a saved queue keeps its private service tracks.
+Those tracks wait in place for their owning account. Signing in restores
+playback access at each track's existing queue position.

@@ -353,6 +353,7 @@ public:
     ExtensionMediaResolver mediaResolver;
     std::map<QString, Entry> entries;
     std::shared_ptr<const ServiceRoutingTable> routingTable = ServiceRoutingTable::empty();
+    ServiceRoutingTable::ConnectionStorage connectionStorage = ServiceRoutingTable::ConnectionStorage::Loading;
     QHash<Async::RequestId, QString> requests;
     QHash<QObject *, CatalogueNavigation> catalogue;
     struct ReadinessInvalidatedRoute {
@@ -475,11 +476,13 @@ public:
             initialized = ok;
             if (!ok) {
                 storageHealthy = false;
+                connectionStorage = ServiceRoutingTable::ConnectionStorage::Unavailable;
                 storageFailure(problem);
             } else outbox.connections({}, [this](QVector<ExtensionStoredConnection> rows, QString code) {
                 if (!code.isEmpty()) {
                     initialized = false;
                     storageHealthy = false;
+                    connectionStorage = ServiceRoutingTable::ConnectionStorage::Unavailable;
                     storageFailure(QStringLiteral("Extension connection storage could not be opened"));
                     return;
                 }
@@ -514,7 +517,7 @@ public:
             row.services = status.services;
             row.serviceItems = status.serviceItems;
             const ExtensionStoredConnection *activeConn = nullptr;
-            if (!entry.removing) {
+            if (connectionStorage == ServiceRoutingTable::ConnectionStorage::Loaded && !entry.removing) {
                 if (entry.binding && !entry.binding->id.isEmpty()) {
                     row.activeConnectionId = entry.binding->id;
                     for (const auto &conn : entry.connections) {
@@ -558,7 +561,7 @@ public:
                 if (!val.isEmpty()) preferred.insert(svc, val);
             }
         }
-        return ServiceRoutingTable::build(std::move(rows), std::move(preferred));
+        return ServiceRoutingTable::build(std::move(rows), std::move(preferred), connectionStorage);
     }
     void refreshServiceRouting(bool notify)
     {
@@ -1537,7 +1540,12 @@ public:
         refreshPending = true;
         outbox.backlogs([this](QVector<ExtensionBacklog> values, QString problem) {
             refreshPending = false;
-            if (!problem.isEmpty()) { storageFailure(problem); return; }
+            if (!problem.isEmpty()) {
+                if (connectionStorage == ServiceRoutingTable::ConnectionStorage::Loading)
+                    connectionStorage = ServiceRoutingTable::ConnectionStorage::Unavailable;
+                storageFailure(problem);
+                return;
+            }
             for (auto &[id, entry] : entries) {
                 entry.manifest.status.outboxBacklog = 0;
                 entry.manifest.status.oldestUnackedMs = 0;
@@ -1549,6 +1557,7 @@ public:
                 entry.manifest.status.oldestUnackedMs = value.oldestMs;
             }
             backlogsLoaded = true;
+            connectionStorage = ServiceRoutingTable::ConnectionStorage::Loaded;
             emit q->extensionsChanged();
             if (!shuttingDown) { tick(); scheduleWakes(); }
         });
@@ -1658,10 +1667,11 @@ public:
         return process->start();
     }
     Async::RequestId requestTrackAction(const QString &id, const QString &method, QJsonObject params,
-                                        const QString &accountPin, std::function<void(Async::Result<QJsonObject>)> done)
+                                        const QString &accountPin, std::function<void(Async::Result<QJsonObject>)> done,
+                                        bool requireAccountPin = false)
     {
         const auto connection = q->serviceRouting()->connectionForAccountPin(id, accountPin);
-        if (!connection) {
+        if (!connection || (requireAccountPin && connection->isEmpty())) {
             const auto requestId = ++nextRequest;
             QTimer::singleShot(0, q, [requestId, done = std::move(done)]() mutable {
                 done({requestId, 0, Async::Status::Failed, {},
@@ -3556,16 +3566,15 @@ bool parseRadioPageObject(const QString &extensionId, const QJsonObject &reply, 
     if (tracksArr.size() > 500) {
         return false;
     }
-    const QString connId = reply.value(QStringLiteral("connection")).toString();
+    const auto binding = ExtensionConnectionRef::read(reply);
+    out.accountPin = binding ? binding->id : QString{};
     out.tracks.reserve(tracksArr.size());
     for (const auto &value : tracksArr) {
         Track track;
         if (!parseExtensionTrackObject(extensionId, value.toObject(), track)) {
             return false;
         }
-        if (track.extensionConnectionId.isEmpty() && !connId.isEmpty()) {
-            track.extensionConnectionId = connId;
-        }
+        track.extensionConnectionId = out.accountPin;
         out.tracks.append(std::move(track));
     }
     if (reply.contains(QStringLiteral("chips"))) {
@@ -3781,7 +3790,9 @@ Async::RequestId ExtensionHost::startExtensionRadio(const QString &id, const Ext
 {
     QJsonObject params{{QStringLiteral("seed"), seed.toJson()}};
     if (!chip.isEmpty()) params.insert(QStringLiteral("chip"), chip);
-    return d->requestTrackAction(id, QStringLiteral("radio.start"), std::move(params), accountPin,
+    const auto route = serviceRouting()->extension(id);
+    const auto pin = accountPin.isEmpty() && route ? route->activeConnectionId : accountPin;
+    return d->requestTrackAction(id, QStringLiteral("radio.start"), std::move(params), pin,
         [id, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
             Async::Result<ExtensionRadioPage> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
@@ -3794,14 +3805,15 @@ Async::RequestId ExtensionHost::startExtensionRadio(const QString &id, const Ext
                 }
             }
             done(std::move(result));
-        });
+        }, extensionUsesConnections(id));
 }
 
 Async::RequestId ExtensionHost::nextExtensionRadio(const QString &id, const QString &sessionId, const QString &cursor,
-                                                   std::function<void(Async::Result<ExtensionRadioPage>)> done)
+                                                   std::function<void(Async::Result<ExtensionRadioPage>)> done,
+                                                   const QString &accountPin)
 {
-    const QJsonObject params{{QStringLiteral("session_id"), sessionId}, {QStringLiteral("cursor"), cursor}};
-    return d->request(id, QStringLiteral("radio.next"), params,
+    QJsonObject params{{QStringLiteral("session_id"), sessionId}, {QStringLiteral("cursor"), cursor}};
+    return d->requestTrackAction(id, QStringLiteral("radio.next"), std::move(params), accountPin,
         [id, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
             Async::Result<ExtensionRadioPage> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
@@ -3814,14 +3826,15 @@ Async::RequestId ExtensionHost::nextExtensionRadio(const QString &id, const QStr
                 }
             }
             done(std::move(result));
-        });
+        }, extensionUsesConnections(id));
 }
 
 Async::RequestId ExtensionHost::tuneExtensionRadio(const QString &id, const QString &sessionId, const QString &chip,
-                                                   std::function<void(Async::Result<ExtensionRadioPage>)> done)
+                                                   std::function<void(Async::Result<ExtensionRadioPage>)> done,
+                                                   const QString &accountPin)
 {
-    const QJsonObject params{{QStringLiteral("session_id"), sessionId}, {QStringLiteral("chip"), chip}};
-    return d->request(id, QStringLiteral("radio.tune"), params,
+    QJsonObject params{{QStringLiteral("session_id"), sessionId}, {QStringLiteral("chip"), chip}};
+    return d->requestTrackAction(id, QStringLiteral("radio.tune"), std::move(params), accountPin,
         [id, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
             Async::Result<ExtensionRadioPage> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
@@ -3834,7 +3847,7 @@ Async::RequestId ExtensionHost::tuneExtensionRadio(const QString &id, const QStr
                 }
             }
             done(std::move(result));
-        });
+        }, extensionUsesConnections(id));
 }
 Async::RequestId ExtensionHost::requestCatalogue(QObject &owner, const QString &id, const ExtensionConnectionRef &connection,
                                                  ExtensionCatalogue::Query query, ExtensionCatalogue::Reply done)

@@ -96,9 +96,11 @@ public:
                                          std::function<void(Async::Result<ExtensionRadioPage>)> done,
                                          const QString &accountPin = {});
     Async::RequestId nextExtensionRadio(const QString &id, const QString &sessionId, const QString &cursor,
-                                        std::function<void(Async::Result<ExtensionRadioPage>)> done);
+                                        std::function<void(Async::Result<ExtensionRadioPage>)> done,
+                                        const QString &accountPin = {});
     Async::RequestId tuneExtensionRadio(const QString &id, const QString &sessionId, const QString &chip,
-                                        std::function<void(Async::Result<ExtensionRadioPage>)> done);
+                                        std::function<void(Async::Result<ExtensionRadioPage>)> done,
+                                        const QString &accountPin = {});
     // Each runtime-thread owner has one navigation. A fresh query replaces it.
     Async::RequestId requestCatalogue(QObject &owner, const QString &id, const ExtensionConnectionRef &connection,
                                       ExtensionCatalogue::Query query, ExtensionCatalogue::Reply done);

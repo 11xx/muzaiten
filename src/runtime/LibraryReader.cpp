@@ -1512,6 +1512,7 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     case ServiceRouteResult::Status::ExtensionDisabled:
                         failure.kind = ListingRouteFailure::Kind::ExtensionDisabled;
                         break;
+                    case ServiceRouteResult::Status::ConnectionsLoading:
                     case ServiceRouteResult::Status::NoProvider:
                         failure.kind = ListingRouteFailure::Kind::NoProvider;
                         break;
@@ -1531,6 +1532,7 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     case ServiceRouteResult::Status::Ambiguous: return 4;
                     case ServiceRouteResult::Status::AccountNotSignedIn: return 3;
                     case ServiceRouteResult::Status::ExtensionDisabled: return 2;
+                    case ServiceRouteResult::Status::ConnectionsLoading:
                     case ServiceRouteResult::Status::NoProvider: return 1;
                     case ServiceRouteResult::Status::Routed: return 0;
                     }

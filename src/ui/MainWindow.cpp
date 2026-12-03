@@ -1181,6 +1181,11 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_playerBar, &PlayerBar::extensionsMenuAboutToShow, this, refreshExtensions);
     connect(m_core, &CoreClient::extensionsChanged, this, refreshExtensions);
     connect(m_core, &CoreClient::serviceRoutingChanged, this, [this](std::shared_ptr<const ServiceRoutingTable> routing) {
+        if (m_activeExtensionRadio && !m_activeExtensionRadio->accountPin.isEmpty()) {
+            const auto extension = routing->extension(m_activeExtensionRadio->extensionId);
+            if (!extension || extension->activeConnectionId != m_activeExtensionRadio->accountPin)
+                dismissActiveExtensionRadio();
+        }
         if (m_libraryReader) m_libraryReader->setServiceRouting(std::move(routing));
         if (m_playlistView) m_playlistView->reloadPlaylists();
     });
@@ -4070,6 +4075,15 @@ void MainWindow::playQueueSnapshotById(const QString &id, int startIndex)
                                           std::clamp(startIndex, 0, static_cast<int>(tracks.size()) - 1));
 }
 
+void MainWindow::enqueueSavedQueueTracks(const QVector<Track> &tracks, bool playNext)
+{
+    m_core->post(CoreCommand{
+        .kind = playNext ? CoreCommand::Kind::PlayTracksNext : CoreCommand::Kind::AppendTracks,
+        .tracks = tracks,
+        .savedQueueTracks = true,
+    });
+}
+
 void MainWindow::addQueueSnapshotByIdToQueue(const QString &id)
 {
     const QVector<Track> tracks = tracksFromSnapshotObject(queueSnapshotByKey(id));
@@ -4077,7 +4091,7 @@ void MainWindow::addQueueSnapshotByIdToQueue(const QString &id)
         statusBar()->showMessage(QStringLiteral("Saved queue is empty"), 3000);
         return;
     }
-    enqueueTracksFromUi(tracks, QueueAddMode::Append);
+    enqueueSavedQueueTracks(tracks, m_player->radioActive());
 }
 
 void MainWindow::playNextQueueSnapshotById(const QString &id)
@@ -4087,7 +4101,7 @@ void MainWindow::playNextQueueSnapshotById(const QString &id)
         statusBar()->showMessage(QStringLiteral("Saved queue is empty"), 3000);
         return;
     }
-    playNextTracks(tracks);
+    enqueueSavedQueueTracks(tracks, true);
 }
 
 void MainWindow::deleteQueueSnapshotById(const QString &id)
@@ -4427,14 +4441,14 @@ void MainWindow::startExtensionRadioFromTrack(const QString &extensionId, const 
 
 void MainWindow::startExtensionRadioFromTrackImpl(const QString &extensionId, const Track &seedTrack, bool appendOnly)
 {
+    if (!seedTrack.extensionRouteError.isEmpty()) {
+        if (appendOnly) m_autoplayTopUpInFlight = false;
+        else statusBar()->showMessage(seedTrack.extensionRouteError, 5000);
+        return;
+    }
     ExtensionRadioSeed seed;
     QString accountPin;
     if (const auto ref = MediaRef::fromUri(seedTrack.path); ref && ref->extensionId == extensionId) {
-        if (!seedTrack.extensionRouteError.isEmpty()) {
-            if (appendOnly) m_autoplayTopUpInFlight = false;
-            else statusBar()->showMessage(seedTrack.extensionRouteError, 5000);
-            return;
-        }
         accountPin = seedTrack.extensionConnectionId;
         seed.kind = QStringLiteral("item");
         seed.id = ref->item;
@@ -4467,8 +4481,12 @@ void MainWindow::startExtensionRadioFromTrackImpl(const QString &extensionId, co
                         return;
                     }
                     const auto &page = *result.value;
+                    if (!page.accountPin.isEmpty()) {
+                        const auto extension = guard->m_core->serviceRouting()->extension(extensionId);
+                        if (!extension || extension->activeConnectionId != page.accountPin) return;
+                    }
                     guard->m_activeExtensionRadio = ActiveExtensionRadio{
-                        extensionId, page.sessionId, page.title, page.chips, page.nextCursor, false
+                        extensionId, page.sessionId, page.title, page.chips, page.nextCursor, false, page.accountPin
                     };
                     if (guard->m_queueScreen != nullptr) {
                         guard->m_queueScreen->setExtensionRadioState(
@@ -4549,14 +4567,16 @@ void MainWindow::tuneActiveExtensionRadio(const QString &chipId)
     if (!m_activeExtensionRadio) return;
     const QString extId = m_activeExtensionRadio->extensionId;
     const QString sessionId = m_activeExtensionRadio->sessionId;
+    const QString accountPin = m_activeExtensionRadio->accountPin;
     QPointer<MainWindow> guard(this);
-    m_core->post([guard, extId, sessionId, chipId](AppCore &core) {
+    m_core->post([guard, extId, sessionId, chipId, accountPin](AppCore &core) {
         core.extensionHost()->tuneExtensionRadio(extId, sessionId, chipId,
-            [guard, extId, sessionId](Async::Result<ExtensionRadioPage> result) {
-                QMetaObject::invokeMethod(guard, [guard, extId, sessionId, result = std::move(result)]() mutable {
+            [guard, extId, sessionId, accountPin](Async::Result<ExtensionRadioPage> result) {
+                QMetaObject::invokeMethod(guard, [guard, extId, sessionId, accountPin, result = std::move(result)]() mutable {
                     if (!guard || !guard->m_activeExtensionRadio
                         || guard->m_activeExtensionRadio->extensionId != extId
-                        || guard->m_activeExtensionRadio->sessionId != sessionId) return;
+                        || guard->m_activeExtensionRadio->sessionId != sessionId
+                        || guard->m_activeExtensionRadio->accountPin != accountPin) return;
                     if (!result.ok()) {
                         guard->statusBar()->showMessage(result.error.message.isEmpty()
                             ? QStringLiteral("Failed to retune extension radio")
@@ -4588,7 +4608,7 @@ void MainWindow::tuneActiveExtensionRadio(const QString &chipId)
                     }
                     guard->statusBar()->showMessage(QStringLiteral("Updated upcoming radio picks"), 3000);
                 }, Qt::QueuedConnection);
-            });
+            }, accountPin);
     });
 }
 
@@ -4601,14 +4621,16 @@ void MainWindow::loadMoreExtensionRadio()
     const QString extId = m_activeExtensionRadio->extensionId;
     const QString sessionId = m_activeExtensionRadio->sessionId;
     const QString cursor = m_activeExtensionRadio->nextCursor;
+    const QString accountPin = m_activeExtensionRadio->accountPin;
     QPointer<MainWindow> guard(this);
-    m_core->post([guard, extId, sessionId, cursor](AppCore &core) {
+    m_core->post([guard, extId, sessionId, cursor, accountPin](AppCore &core) {
         core.extensionHost()->nextExtensionRadio(extId, sessionId, cursor,
-            [guard, extId, sessionId](Async::Result<ExtensionRadioPage> result) {
-                QMetaObject::invokeMethod(guard, [guard, extId, sessionId, result = std::move(result)]() mutable {
+            [guard, extId, sessionId, accountPin](Async::Result<ExtensionRadioPage> result) {
+                QMetaObject::invokeMethod(guard, [guard, extId, sessionId, accountPin, result = std::move(result)]() mutable {
                     if (!guard || !guard->m_activeExtensionRadio
                         || guard->m_activeExtensionRadio->extensionId != extId
-                        || guard->m_activeExtensionRadio->sessionId != sessionId) return;
+                        || guard->m_activeExtensionRadio->sessionId != sessionId
+                        || guard->m_activeExtensionRadio->accountPin != accountPin) return;
                     guard->m_activeExtensionRadio->loadingMore = false;
                     if (!result.ok()) {
                         guard->updateQueueLoadMoreState();
@@ -4627,7 +4649,7 @@ void MainWindow::loadMoreExtensionRadio()
                         guard->m_player->injectTracks(page.tracks);
                     }
                 }, Qt::QueuedConnection);
-            });
+            }, accountPin);
     });
 }
 
@@ -4735,7 +4757,7 @@ void MainWindow::maybeAutoplayQueueTopUp()
 
 void MainWindow::fetchExtensionTrackThumbnail(const Track &track, std::function<void(QImage)> done)
 {
-    if (!done || !m_core || track.extensionArtworkRef.isEmpty()) {
+    if (!done || !m_core || track.extensionArtworkRef.isEmpty() || !track.extensionRouteError.isEmpty()) {
         if (done) done({});
         return;
     }
@@ -5231,7 +5253,7 @@ void MainWindow::mergeSavedQueueViaPlayNext()
         statusBar()->showMessage(QStringLiteral("Saved queue is empty"), 3000);
         return;
     }
-    playNextTracks(tracks);
+    enqueueSavedQueueTracks(tracks, true);
     statusBar()->showMessage(QStringLiteral("Merged \"%1\" (%2 tracks)").arg(choice.name).arg(tracks.size()), 4000);
 }
 

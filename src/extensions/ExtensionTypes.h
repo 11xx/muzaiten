@@ -215,6 +215,7 @@ struct ExtensionRadioPage {
     QVector<Track> tracks;
     QVector<ExtensionRadioChip> chips;
     QString nextCursor;
+    QString accountPin;
 };
 QString extensionStateName(ExtensionStatus::State state);
 // An enabled extension keeps its actions available while its helper is idle;

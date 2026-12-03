@@ -3203,8 +3203,9 @@ for raw in sys.stdin:
         seed.kind = u"item"_s;
         seed.id = u"t1"_s;
         fx.host->startExtensionRadio(id, seed, {}, [&](auto r) { finish(r.ok()); });
-        fx.host->nextExtensionRadio(id, u"s1"_s, u"c1"_s, [&](auto r) { finish(r.ok()); });
-        fx.host->tuneExtensionRadio(id, u"s1"_s, u"chill"_s, [&](auto r) { finish(r.ok()); });
+        const auto pin = fx.host->serviceRouting()->extension(id)->activeConnectionId;
+        fx.host->nextExtensionRadio(id, u"s1"_s, u"c1"_s, [&](auto r) { finish(r.ok()); }, pin);
+        fx.host->tuneExtensionRadio(id, u"s1"_s, u"chill"_s, [&](auto r) { finish(r.ok()); }, pin);
         fx.host->listAccounts(id, [&](auto r) { finish(r.ok()); });
         fx.host->switchAccount(id, u"a1"_s, u"Primary"_s, {}, [&](auto r) { finish(r.ok()); });
 

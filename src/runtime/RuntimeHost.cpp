@@ -105,17 +105,13 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
             core.scheduleExtensionQueueBackfill();
         }
         break;
-    case Kind::PlayTracksNext: {
-        auto tracks = command.tracks;
-        core.hydrateExtensionTracks(tracks);
-        player->playTracksNext(tracks);
-        core.scheduleExtensionQueueBackfill();
-        break;
-    }
+    case Kind::PlayTracksNext:
     case Kind::AppendTracks: {
         auto tracks = command.tracks;
+        if (command.savedQueueTracks) core.queueSession()->routeSavedTracks(tracks);
         core.hydrateExtensionTracks(tracks);
-        player->appendTracks(tracks);
+        if (command.kind == Kind::PlayTracksNext) player->playTracksNext(tracks);
+        else player->appendTracks(tracks);
         core.scheduleExtensionQueueBackfill();
         break;
     }
@@ -144,11 +140,17 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
         break;
     }
     case Kind::UndoQueueEdit:
-        if (player->undoQueueEdit()) emit core.notice(QStringLiteral("Undid queue edit"), 2500);
+    case Kind::RedoQueueEdit: {
+        const auto route = [&core](QVector<Track> &tracks) {
+            core.queueSession()->routeSavedTracks(tracks, /*restoredOnly=*/true);
+        };
+        if (command.kind == Kind::UndoQueueEdit) {
+            if (player->undoQueueEdit(route)) emit core.notice(QStringLiteral("Undid queue edit"), 2500);
+        } else if (player->redoQueueEdit(route)) {
+            emit core.notice(QStringLiteral("Redid queue edit"), 2500);
+        }
         break;
-    case Kind::RedoQueueEdit:
-        if (player->redoQueueEdit()) emit core.notice(QStringLiteral("Redid queue edit"), 2500);
-        break;
+    }
     case Kind::ClearKeepingCurrent: player->clearKeepingCurrent(); break;
     case Kind::ClearAll: player->clearAll(); break;
     case Kind::CollapsePlayNext: player->collapsePlayNext(); break;

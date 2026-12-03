@@ -553,6 +553,7 @@ public:
             return QVariant::fromValue(Qt::Alignment(Qt::AlignCenter));
         }
         if (role == Qt::ToolTipRole) {
+            if (!track.extensionRouteError.isEmpty()) return track.extensionRouteError;
             if ((index.column() == 2 || index.column() == 3) && (track.localCatalogue || track.localFile)
                 && track.effectiveRating0To100 >= 0)
                 return StarRating::exactText(track.effectiveRating0To100);

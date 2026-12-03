@@ -34,7 +34,7 @@ struct ExtensionRouteEntry {
 };
 
 struct ServiceRouteResult {
-    enum class Status { Routed, Ambiguous, ExtensionDisabled, AccountNotSignedIn, NoProvider };
+    enum class Status { Routed, Ambiguous, ExtensionDisabled, ConnectionsLoading, AccountNotSignedIn, NoProvider };
     Status status = Status::NoProvider;
     QString extensionId;
     QString connectionId;
@@ -50,10 +50,14 @@ class ServiceRoutingTable final {
 public:
     static inline const QString settingPrefix = QStringLiteral("extensions.serviceRoute.");
 
+    enum class ConnectionStorage { Loading, Loaded, Unavailable };
+
     static std::shared_ptr<const ServiceRoutingTable> empty();
     static std::shared_ptr<const ServiceRoutingTable> build(
         QVector<ExtensionRouteEntry> extensions,
-        QHash<QString, QString> preferredRoutes = {});
+        QHash<QString, QString> preferredRoutes = {}, ConnectionStorage storage = ConnectionStorage::Loaded);
+
+    ConnectionStorage connectionStorage() const { return m_connectionStorage; }
 
     ServiceRouteResult routePublicListing(const QString &service, const QString &key) const;
     ServiceRouteResult routeAccountListing(const QString &service, const QString &key,
@@ -77,6 +81,7 @@ private:
     ServiceRouteResult routeToSpecificExtension(const QString &extensionId, const QString &service,
                                                 const QString &key, const QString &connectionId = {}) const;
 
+    ConnectionStorage m_connectionStorage = ConnectionStorage::Loaded;
     QVector<ExtensionRouteEntry> m_extensions;
     QHash<QString, qsizetype> m_extensionIndex;
     QHash<QString, QVector<qsizetype>> m_eligibleByService;

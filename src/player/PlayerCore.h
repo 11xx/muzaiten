@@ -197,8 +197,9 @@ public:
     void moveRows(const QVector<int> &rows, int destinationRow);
     void removeRows(const QVector<int> &rows);
     int deduplicateQueue();
-    bool undoQueueEdit();
-    bool redoQueueEdit();
+    using QueueTrackRouter = std::function<void(QVector<Track> &)>;
+    bool undoQueueEdit(const QueueTrackRouter &route = {});
+    bool redoQueueEdit(const QueueTrackRouter &route = {});
     bool canUndoQueueEdit() const { return !m_queueUndoStack.isEmpty(); }
     bool canRedoQueueEdit() const { return !m_queueRedoStack.isEmpty(); }
     // Queue clearing; user confirmation and snapshot/backlog policy stay with
@@ -210,6 +211,7 @@ public:
     bool mergeExtensionTrackMetadata(const QVector<Track> &updates);
     void markTracksMissing(const QStringList &paths);
     void markTracksPresent(const QStringList &paths);
+    void refreshQueueExtensionRoutes(const std::function<bool(Track &)> &refresh);
     void updateTrackRating(const QString &path, int rating0To100, bool hasUserRating, bool useFileFallback = true);
     // After a tag write the file rating equals the user rating; patch all three
     // rating fields. Returns true when the current track was affected.
@@ -417,7 +419,7 @@ private:
         int playNextInsertIndex = -1;
     };
     void pushQueueUndoSnapshot();
-    void restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot);
+    void restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot, const QueueTrackRouter &route);
 
     PlaybackBackend *m_backend = nullptr;
     MediaResolver *m_mediaResolver = nullptr;

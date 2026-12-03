@@ -662,6 +662,10 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         m_analysisRunning = status.running;
     });
     m_extensions = new ExtensionHost(ExtensionHost::defaultPaths(m_stores.profile().root.isEmpty() ? m_stores.profile() : m_stores.runtimeProfile()), *m_state, this);
+    connect(m_extensions, &ExtensionHost::serviceRoutingChanged, m_queueSession,
+            [this](const std::shared_ptr<const ServiceRoutingTable> &routing) {
+        if (!m_shutdownStarted) m_queueSession->refreshServiceRoutes(*routing);
+    });
     connect(m_extensions, &ExtensionHost::extensionsChanged, this, [this]() {
         if (!m_shutdownStarted) scheduleExtensionQueueBackfill();
     });
