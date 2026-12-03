@@ -923,9 +923,20 @@ class FakeHost:
         return elapsed
 
     def cleanup(self) -> None:
-        if self._proc is not None and self._proc.poll() is None:
-            self._proc.kill()
-            self._proc.wait(timeout=2.0)
+        if self._proc is not None:
+            if self._proc.poll() is None:
+                self._proc.kill()
+                self._proc.wait(timeout=2.0)
+            if self._stdout_thread is not None and self._stdout_thread.is_alive():
+                self._stdout_thread.join(timeout=1.0)
+            if self._stderr_thread is not None and self._stderr_thread.is_alive():
+                self._stderr_thread.join(timeout=1.0)
+            for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
         for lb in self._loopbacks.values():
             lb.close()
         self._loopbacks.clear()

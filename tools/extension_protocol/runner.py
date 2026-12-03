@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 import importlib
 import importlib.util
@@ -663,6 +664,7 @@ class ConformanceRunner:
         mode: str = "full",
         phase_filter: str | None = None,
         case_filter: str | None = None,
+        workers: int = 1,
     ) -> RunReport:
         t0 = time.monotonic()
         coverage_errors = self.check_full_coverage() if mode == "full" else []
@@ -681,24 +683,26 @@ class ConformanceRunner:
             if self.declared_caps & {"auth.interaction", "secrets", "library.read", "library.command"}:
                 plan.append(("auth_secrets_library", "auth_secrets_library", self._case_auth_secrets_library))
 
-        verdicts: list[CaseVerdict] = []
-        for phase, case_name, fn in plan:
-            if phase_filter and phase != phase_filter:
-                continue
-            if case_filter and case_name != case_filter:
-                continue
+        selected = [
+            item
+            for item in plan
+            if (not phase_filter or item[0] == phase_filter) and (not case_filter or item[1] == case_filter)
+        ]
+
+        def execute_one(item: tuple[str, str, Any]) -> CaseVerdict:
+            phase, case_name, fn = item
             c0 = time.monotonic()
             try:
                 self.adapter.prepare_case(case_name, Path(tempfile.gettempdir()))
                 fn()
-                verdicts.append(CaseVerdict(
+                return CaseVerdict(
                     phase=phase,
                     case=case_name,
                     passed=True,
                     duration_ms=round((time.monotonic() - c0) * 1000.0, 2),
-                ))
+                )
             except WireViolation as exc:
-                verdicts.append(CaseVerdict(
+                return CaseVerdict(
                     phase=phase,
                     case=case_name,
                     passed=False,
@@ -706,18 +710,24 @@ class ConformanceRunner:
                     diagnostic_code=exc.code,
                     method=exc.method,
                     detail=exc.message,
-                ))
+                )
             except Exception as exc:  # noqa: BLE001
-                verdicts.append(CaseVerdict(
+                return CaseVerdict(
                     phase=phase,
                     case=case_name,
                     passed=False,
                     duration_ms=round((time.monotonic() - c0) * 1000.0, 2),
                     diagnostic_code="RUNNER_EXCEPTION",
                     detail=type(exc).__name__,
-                ))
+                )
             finally:
                 self.adapter.teardown_case(case_name)
+
+        if workers > 1 and len(selected) > 1:
+            with ThreadPoolExecutor(max_workers=min(workers, len(selected))) as pool:
+                verdicts = list(pool.map(execute_one, selected))
+        else:
+            verdicts = [execute_one(item) for item in selected]
 
         total_ms = round((time.monotonic() - t0) * 1000.0, 2)
         all_passed = not coverage_errors and all(v.passed for v in verdicts)
