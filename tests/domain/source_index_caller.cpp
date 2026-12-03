@@ -10932,6 +10932,13 @@ int qualifyScan()
 
     legacyScanWrites = 0;
     ScanRuntime run(profile, generation);
+    require(QTest::qWaitFor([&] {
+        const auto reader = d::CoreStore::open(corePath);
+        if (!reader) return false;
+        const auto current = reader->currentFileCapture(exactFile);
+        return current && *current && (*current)->track.has_value();
+    }, 5000), "Startup deferred metadata fill did not capture seeded pending placement");
+    run.waitIdle();
     const auto mapped = capture(corePath, exactDir.path(), "exact.flac");
     require(mapped.edition == existingEdition && mapped.capture.recording == existingRecording
         && mapped.capture.track == existingTrack, "Exact pre-established edition slot was not reused");
