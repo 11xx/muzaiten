@@ -334,6 +334,116 @@ class RunnerSelfTests(unittest.TestCase):
             w3.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 1, "result": {**scope1, "account_id": "acct-b", "switch_id": "sw-uncorr"}})
         self.assertEqual(ctx.exception.code, "WIRE_SWITCH_CORRELATION")
 
+    def test_fix_oversized_page(self) -> None:
+        # Live smoke run rejects a page exceeding the declared manifest limit (100 < ceiling 200).
+        eng = runner.ConformanceRunner(
+            registry=self.registry,
+            manifest=self.scenario["manifest"],
+            argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", "oversized-page"],
+            scenario=self.scenario,
+            net_sandbox="none",
+        )
+        report = eng.run(mode="smoke")
+        self.assertFalse(report.passed)
+        self.assertEqual(report.cases[0].diagnostic_code, "WIRE_LIMIT_EXCEEDED")
+
+        scope = {"connection": "conn-0001", "generation": 1}
+        sample_item = {
+            "ref": {"service": "example", "item": "recording", "key": "trk-1"},
+            "subject_kind": "recording",
+            "fields": {"title": "Song"},
+        }
+
+        # Sibling sweep: catalogue.{page,search,detail,hydrate}, playlists.{list,read}, actions, accounts, radio, library.
+        w = self._ready_session(
+            "connections", "catalogue", "catalogue.hydrate", "playlists.write",
+            "actions", "accounts", "radio", "library.read",
+        )
+        # 1. catalogue.page > declared 100 fails; without manifest limit, > ceiling 200 fails.
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "catalogue.page", "deadline_ms": 8000, "params": {**scope, "destination": "discover"}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 1, "result": {**scope, "items": [sample_item] * 101, "next": None}})
+        self.assertEqual(ctx.exception.code, "WIRE_LIMIT_EXCEEDED")
+
+        no_lim_manifest = copy.deepcopy(self.scenario["manifest"])
+        no_lim_manifest.pop("limits", None)
+        w_ceil = self._ready_session("connections", "catalogue", manifest=no_lim_manifest)
+        w_ceil.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "catalogue.page", "deadline_ms": 8000, "params": {**scope, "destination": "discover"}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w_ceil.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 1, "result": {**scope, "items": [sample_item] * 201, "next": None}})
+        self.assertEqual(ctx.exception.code, "WIRE_LIMIT_EXCEEDED")
+
+        # 2. catalogue.search > declared 80 fails.
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 2, "method": "catalogue.search", "deadline_ms": 8000, "params": {**scope, "query": "a"}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 2, "result": {**scope, "items": [sample_item] * 81, "next": None}})
+        self.assertEqual(ctx.exception.code, "WIRE_LIMIT_EXCEEDED")
+
+        # 3. catalogue.detail > declared 50 children and mismatched item ref fail.
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 3, "method": "catalogue.detail", "deadline_ms": 8000, "params": {**scope, "ref": sample_item["ref"]}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 3, "result": {**scope, "item": sample_item, "items": [sample_item] * 51, "next": None}})
+        self.assertEqual(ctx.exception.code, "WIRE_LIMIT_EXCEEDED")
+
+        wrong_ref_item = copy.deepcopy(sample_item)
+        wrong_ref_item["ref"]["key"] = "other-key"
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 4, "method": "catalogue.detail", "deadline_ms": 8000, "params": {**scope, "ref": sample_item["ref"]}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 4, "result": {**scope, "item": wrong_ref_item, "items": [], "next": None}})
+        self.assertEqual(ctx.exception.code, "WIRE_BAD_PAYLOAD_SHAPE")
+
+        # 4. catalogue.hydrate count > declared 40, encoded refs bytes > declared 16384, and mismatched item.ref fail.
+        too_many_refs = [{"service": "example", "item": "recording", "key": f"k-{i}"} for i in range(41)]
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 5, "method": "catalogue.hydrate", "deadline_ms": 8000, "params": {**scope, "refs": too_many_refs}})
+        self.assertEqual(ctx.exception.code, "WIRE_LIMIT_EXCEEDED")
+
+        oversized_refs = [{"service": "example", "item": "recording", "key": f"{i}-" + ("a" * 500)} for i in range(35)]
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 6, "method": "catalogue.hydrate", "deadline_ms": 8000, "params": {**scope, "refs": oversized_refs}})
+        self.assertEqual(ctx.exception.code, "WIRE_LIMIT_EXCEEDED")
+
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 7, "method": "catalogue.hydrate", "deadline_ms": 8000, "params": {**scope, "refs": [sample_item["ref"]]}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 7, "result": {**scope, "entries": [{"ref": sample_item["ref"], "item": wrong_ref_item}]}})
+        self.assertEqual(ctx.exception.code, "WIRE_BAD_PAYLOAD_SHAPE")
+
+        # 5. playlists.list (>500), playlists.read (>5000), actions.invoke (>5000 items or >1 KiB message), accounts.list (>500), radio.start (>500 tracks / >32 chips).
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 8, "method": "playlists.list", "deadline_ms": 8000, "params": dict(scope)})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 8, "result": {**scope, "playlists": [{"id": "p"}] * 501, "next": None}})
+        self.assertEqual(ctx.exception.code, "WIRE_LIMIT_EXCEEDED")
+
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 9, "method": "playlists.read", "deadline_ms": 30000, "params": {**scope, "playlist_id": "pl-1"}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 9, "result": {**scope, "items": [{"item": "t", "occurrence_key": "k"}] * 5001, "next": None}})
+        self.assertEqual(ctx.exception.code, "WIRE_LIMIT_EXCEEDED")
+
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 10, "method": "actions.invoke", "deadline_ms": 30000, "params": {**scope, "action": "queue-collection", "input": {}}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 10, "result": {**scope, "kind": "enqueue", "items": [{"item": "t"}] * 5001, "next": None}})
+        self.assertEqual(ctx.exception.code, "WIRE_LIMIT_EXCEEDED")
+
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 11, "method": "actions.invoke", "deadline_ms": 30000, "params": {"action": "menu-ping", "input": {}}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 11, "result": {"kind": "message", "text": "m" * 1025}})
+        self.assertEqual(ctx.exception.code, "WIRE_LIMIT_EXCEEDED")
+
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 12, "method": "accounts.list", "deadline_ms": 15000, "params": dict(scope)})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 12, "result": {**scope, "accounts": [{"id": "a", "label": "A"}] * 501}})
+        self.assertEqual(ctx.exception.code, "WIRE_LIMIT_EXCEEDED")
+
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 13, "method": "radio.start", "deadline_ms": 8000, "params": {**scope, "seed": {"kind": "item", "id": "trk-1"}}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 13, "result": {**scope, "session_id": "s1", "tracks": [{"item": "t"}] * 501, "chips": []}})
+        self.assertEqual(ctx.exception.code, "WIRE_LIMIT_EXCEEDED")
+
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 14, "method": "radio.next", "deadline_ms": 8000, "params": {**scope, "session_id": "s1", "cursor": "c1"}})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 14, "result": {**scope, "session_id": "s1", "tracks": [], "chips": [{"id": "c"}] * 33}})
+        self.assertEqual(ctx.exception.code, "WIRE_LIMIT_EXCEEDED")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -324,6 +324,9 @@ class FakeHelper:
         if self.fault == "oversized-line":
             self._reply_ok(req_id, {**self._scope_obj(), "items": [_sample_item("trk-1", "x" * 1100000)], "next": None})
             return
+        if self.fault == "oversized-page":
+            self._reply_ok(req_id, {**self._scope_obj(), "items": [_sample_item("trk-1", "First Song")] * 101, "next": None, "total_count": 101})
+            return
         if self.fault == "result-and-error":
             self._emit({"v": 2, "type": "reply", "id": req_id, "result": {**self._scope_obj(), "items": [], "next": None}, "error": {"code": "busy"}})
             return

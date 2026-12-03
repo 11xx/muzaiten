@@ -527,6 +527,14 @@ class WireSession:
             for item in value:
                 self.scan_sentinels(surface, item)
 
+    def _effective_limit(self, method_name: str, ceiling_key: str, manifest_key: str) -> int:
+        ceiling = int(self.methods_by_name[method_name]["limits"][ceiling_key])
+        if self.manifest is not None:
+            declared = self.manifest.get("limits", {}).get(method_name, {}).get(manifest_key)
+            if _is_int(declared) and declared > 0:
+                return min(ceiling, declared)
+        return ceiling
+
     def _allowed_errors_for(self, method_name: str, scoped: bool) -> set[str]:
         m = self.methods_by_name[method_name]
         allowed = {c for g in m["error_groups"] for c in self.error_groups[g]}
@@ -761,6 +769,52 @@ class WireSession:
         if method_name == "library.command" and "args" in params:
             max_args_depth = method["limits"].get("max_args_depth", 8)
             _check_json_depth(params["args"], max_args_depth)
+        elif method_name == "catalogue.hydrate":
+            refs = params.get("refs")
+            if not isinstance(refs, list):
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "catalogue.hydrate requires refs list", method=method_name)
+            eff_max_refs = self._effective_limit("catalogue.hydrate", "max_refs", "max_refs")
+            eff_max_refs_bytes = self._effective_limit("catalogue.hydrate", "max_refs_bytes_ceiling", "max_refs_bytes")
+            if len(refs) > eff_max_refs:
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", "catalogue.hydrate refs count exceeds effective limit", method=method_name)
+            seen_refs: set[tuple[str, str, str]] = set()
+            for r in refs:
+                if not isinstance(r, dict) or not all(isinstance(r.get(k), str) and r[k] for k in ("service", "item", "key")):
+                    raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "catalogue.hydrate ref must carry service, item, key", method=method_name)
+                key_t = (r["service"], r["item"], r["key"])
+                if key_t in seen_refs:
+                    raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "catalogue.hydrate refs must be distinct", method=method_name)
+                seen_refs.add(key_t)
+            refs_bytes = len(json.dumps(refs, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+            if refs_bytes > eff_max_refs_bytes:
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", "catalogue.hydrate encoded refs exceed effective byte limit", method=method_name)
+        elif method_name == "catalogue.page":
+            dest = params.get("destination")
+            if isinstance(dest, str) and len(dest.encode("utf-8")) > method["limits"]["max_destination_bytes"]:
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", "catalogue.page destination exceeds max_destination_bytes", method=method_name)
+        elif method_name == "catalogue.search":
+            q = params.get("query")
+            if isinstance(q, str) and len(q.encode("utf-8")) > method["limits"]["max_query_bytes"]:
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", "catalogue.search query exceeds max_query_bytes", method=method_name)
+        elif method_name == "actions.invoke" and "input" in params:
+            inp_bytes = len(json.dumps(params["input"], separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+            if inp_bytes > method["limits"]["max_input_bytes"]:
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", "actions.invoke input exceeds max_input_bytes", method=method_name)
+        elif method_name in ("lease.check", "lease.release"):
+            ltok = params.get("lease")
+            if isinstance(ltok, str) and len(ltok.encode("utf-8")) > method["limits"]["max_lease_token_bytes"]:
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", f"{method_name} lease token exceeds max_lease_token_bytes", method=method_name)
+        elif method_name == "auth.answer":
+            ans = params.get("answer")
+            if isinstance(ans, dict):
+                if "value" in ans and isinstance(ans["value"], str):
+                    vbytes = len(ans["value"].encode("utf-8"))
+                    if not (method["limits"]["min_input_bytes"] <= vbytes <= method["limits"]["max_input_bytes"]) or _has_control_chars(ans["value"]):
+                        raise WireViolation("WIRE_LIMIT_EXCEEDED", "auth.answer value out of bounds", method=method_name)
+                if "code" in ans and isinstance(ans["code"], str):
+                    cbytes = len(ans["code"].encode("utf-8"))
+                    if not (1 <= cbytes <= method["limits"]["max_callback_code_bytes"]):
+                        raise WireViolation("WIRE_LIMIT_EXCEEDED", "auth.answer code out of bounds", method=method_name)
 
         cursor = params.get("cursor")
         if cursor is not None:
@@ -1003,13 +1057,104 @@ class WireSession:
                                     f"{call.method} {next_field!r} exceeds cursor_max_bytes",
                                     method=call.method)
 
-        # Domain-specific v2 canonical shape checks
+        # Domain-specific v2 canonical shape and payload-limit checks
         if call.method == "media.resolve":
             self._validate_media_resolve_result(result)
         elif call.method == "catalogue.hydrate":
             self._validate_catalogue_hydrate_result(call, result)
         elif call.method in ("catalogue.page", "catalogue.search", "catalogue.detail"):
-            self._validate_catalogue_result(call.method, result)
+            self._validate_catalogue_result(call, result)
+        elif call.method == "playlists.list":
+            playlists = result.get("playlists")
+            if not isinstance(playlists, list):
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "playlists.list requires playlists list", method=call.method)
+            if len(playlists) > method["limits"]["max_summaries"]:
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", "playlists.list exceeds max_summaries", method=call.method)
+        elif call.method == "playlists.read":
+            items = result.get("items")
+            if not isinstance(items, list):
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "playlists.read requires items list", method=call.method)
+            if len(items) > method["limits"]["max_occurrences"]:
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", "playlists.read exceeds max_occurrences", method=call.method)
+        elif call.method == "actions.invoke":
+            if "items" in result and result["items"] is not None:
+                if not isinstance(result["items"], list):
+                    raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "actions.invoke items must be a list", method=call.method)
+                if len(result["items"]) > method["limits"]["max_items"]:
+                    raise WireViolation("WIRE_LIMIT_EXCEEDED", "actions.invoke exceeds max_items", method=call.method)
+            for msg_key in ("text", "message"):
+                if msg_key in result and result[msg_key] is not None:
+                    if not isinstance(result[msg_key], str):
+                        raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "actions.invoke message must be a string", method=call.method)
+                    if len(result[msg_key].encode("utf-8")) > method["limits"]["max_message_bytes"]:
+                        raise WireViolation("WIRE_LIMIT_EXCEEDED", "actions.invoke message exceeds max_message_bytes", method=call.method)
+        elif call.method == "accounts.list":
+            accounts = result.get("accounts")
+            if not isinstance(accounts, list):
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "accounts.list requires accounts list", method=call.method)
+            if len(accounts) > method["limits"]["max_accounts"]:
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", "accounts.list exceeds max_accounts", method=call.method)
+            max_id_bytes = method["limits"]["max_account_id_bytes"]
+            max_disp = method["limits"]["max_display_chars"]
+            for acct in accounts:
+                if not isinstance(acct, dict):
+                    raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "accounts.list entry must be an object", method=call.method)
+                aid = acct.get("id")
+                label = acct.get("label")
+                if not isinstance(aid, str) or not aid:
+                    raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "accounts.list entry requires non-empty id", method=call.method)
+                if len(aid.encode("utf-8")) > max_id_bytes:
+                    raise WireViolation("WIRE_LIMIT_EXCEEDED", "accounts.list account id exceeds max_account_id_bytes", method=call.method)
+                if not isinstance(label, str) or len(label) > max_disp:
+                    raise WireViolation("WIRE_LIMIT_EXCEEDED", "accounts.list label exceeds max_display_chars", method=call.method)
+                if "handle" in acct and acct["handle"] is not None:
+                    if not isinstance(acct["handle"], str) or len(acct["handle"]) > max_disp:
+                        raise WireViolation("WIRE_LIMIT_EXCEEDED", "accounts.list handle exceeds max_display_chars", method=call.method)
+        elif call.method in ("radio.start", "radio.next", "radio.tune"):
+            tracks = result.get("tracks")
+            if not isinstance(tracks, list):
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", f"{call.method} requires tracks list", method=call.method)
+            if len(tracks) > method["limits"]["max_tracks"]:
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", f"{call.method} exceeds max_tracks", method=call.method)
+            if "chips" in result and result["chips"] is not None:
+                if not isinstance(result["chips"], list):
+                    raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", f"{call.method} chips must be a list", method=call.method)
+                if len(result["chips"]) > method["limits"]["max_chips"]:
+                    raise WireViolation("WIRE_LIMIT_EXCEEDED", f"{call.method} exceeds max_chips", method=call.method)
+        elif call.method == "library.read":
+            items = result.get("items")
+            if not isinstance(items, list):
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "library.read requires items list", method=call.method)
+            if len(items) > method["limits"]["max_rows"]:
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", "library.read exceeds max_rows", method=call.method)
+            max_row = method["limits"]["max_row_bytes"]
+            for row in items:
+                if len(json.dumps(row, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) > max_row:
+                    raise WireViolation("WIRE_LIMIT_EXCEEDED", "library.read row exceeds max_row_bytes", method=call.method)
+            if len(json.dumps(items, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) > method["limits"]["max_page_bytes"]:
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", "library.read page exceeds max_page_bytes", method=call.method)
+        elif call.method == "library.command":
+            if call.params.get("command") == "enqueue":
+                req_items = call.params.get("args", {}).get("items", [])
+                max_enq = method["limits"]["max_enqueue_entries"]
+                if isinstance(req_items, list) and len(req_items) > max_enq:
+                    raise WireViolation("WIRE_LIMIT_EXCEEDED", "library.command enqueue exceeds max_enqueue_entries", method=call.method)
+                occ = result.get("occurrences")
+                if isinstance(occ, list) and len(occ) > max_enq:
+                    raise WireViolation("WIRE_LIMIT_EXCEEDED", "library.command occurrences exceed max_enqueue_entries", method=call.method)
+        elif call.method == "resource.fetch":
+            lims = method["limits"]
+            mime = result.get("mime")
+            if mime not in lims["allowed_mimes"]:
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "resource.fetch disallowed mime", method=call.method)
+            size = result.get("size")
+            if not _is_int(size) or not (1 <= size <= lims["max_encoded_bytes"]):
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", "resource.fetch size out of bounds", method=call.method)
+            path_val = result.get("path")
+            if not isinstance(path_val, str) or not path_val or len(path_val.encode("utf-8")) > lims["max_path_bytes"]:
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", "resource.fetch path out of bounds", method=call.method)
+            if len([p for p in path_val.split("/") if p]) > lims["max_path_components"]:
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", "resource.fetch path exceeds max_path_components", method=call.method)
 
     def _validate_media_resolve_result(self, result: dict[str, Any]) -> None:
         if "delivery" in result:
@@ -1019,6 +1164,9 @@ class WireSession:
         handle = result.get("handle")
         if not isinstance(handle, dict):
             raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "media.resolve requires handle object", method="media.resolve")
+        media_lims = self.methods_by_name["media.resolve"]["limits"]
+        if "url" in handle and isinstance(handle["url"], str) and len(handle["url"].encode("utf-8")) > media_lims["max_url_bytes"]:
+            raise WireViolation("WIRE_LIMIT_EXCEEDED", "media.resolve handle.url exceeds max_url_bytes", method="media.resolve")
         if "lease" in result and not isinstance(result["lease"], str):
             raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "protocol 2 requires string lease token", method="media.resolve")
         lease_tok = result.get("lease")
@@ -1027,8 +1175,8 @@ class WireSession:
             if not isinstance(report_ctx, dict):
                 raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "handle.report_context must be an object",
                                     method="media.resolve")
-            if len(json.dumps(report_ctx, separators=(",", ":")).encode("utf-8")) > 4096:
-                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "handle.report_context exceeds 4096 bytes",
+            if len(json.dumps(report_ctx, separators=(",", ":")).encode("utf-8")) > media_lims["max_report_context_bytes"]:
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "handle.report_context exceeds max_report_context_bytes",
                                     method="media.resolve")
             self._check_report_context(report_ctx, lease_tok)
             self.scan_sentinels("media.resolve.report_context", report_ctx)
@@ -1099,15 +1247,36 @@ class WireSession:
                 raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "item.listing must carry {service,item,key}",
                                     method=method_name)
 
-    def _validate_catalogue_result(self, method_name: str, result: dict[str, Any]) -> None:
+    def _validate_catalogue_result(self, call: PendingCall, result: dict[str, Any]) -> None:
+        method_name = call.method
+        method = self.methods_by_name[method_name]
+        eff_max_items = self._effective_limit(method_name, "max_items", "max_items")
+        if "total_count" in result and result["total_count"] is not None:
+            tc = result["total_count"]
+            if not _is_int(tc) or not (0 <= tc <= method["limits"]["max_total_count"]):
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", f"{method_name} total_count out of bounds", method=method_name)
         if method_name == "catalogue.detail":
-            self._validate_catalogue_item(result.get("item"), method_name)
-            for child in result.get("items", []):
+            item = result.get("item")
+            self._validate_catalogue_item(item, method_name)
+            req_ref = call.params.get("ref")
+            if isinstance(req_ref, dict) and item.get("ref") != req_ref:
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "catalogue.detail item ref mismatch", method=method_name)
+            children = result.get("items", [])
+            if not isinstance(children, list):
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "catalogue.detail items must be a list", method=method_name)
+            req_limit = call.params.get("limit")
+            if _is_int(req_limit) and req_limit > 0:
+                eff_max_items = min(eff_max_items, req_limit)
+            if len(children) > eff_max_items:
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", "catalogue.detail items exceed effective limit", method=method_name)
+            for child in children:
                 self._validate_catalogue_item(child, method_name)
         else:
             items = result.get("items")
             if not isinstance(items, list):
                 raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", f"{method_name} requires items list", method=method_name)
+            if len(items) > eff_max_items:
+                raise WireViolation("WIRE_LIMIT_EXCEEDED", f"{method_name} items exceed effective limit", method=method_name)
             for item in items:
                 self._validate_catalogue_item(item, method_name)
 
@@ -1116,9 +1285,12 @@ class WireSession:
         req_refs = call.params.get("refs")
         if not isinstance(entries, list):
             raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "catalogue.hydrate requires entries list", method=call.method)
+        eff_max_refs = self._effective_limit("catalogue.hydrate", "max_refs", "max_refs")
+        if len(entries) > eff_max_refs:
+            raise WireViolation("WIRE_LIMIT_EXCEEDED", "catalogue.hydrate entries exceed effective limit", method=call.method)
         if isinstance(req_refs, list) and len(entries) != len(req_refs):
             raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE",
-                                f"catalogue.hydrate returned {len(entries)} entries for {len(req_refs)} refs",
+                                "catalogue.hydrate entry count mismatch",
                                 method=call.method)
         allowed_per_ref = set(self.methods_by_name["catalogue.hydrate"]["per_ref_errors"])
         for idx, entry in enumerate(entries):
@@ -1133,6 +1305,9 @@ class WireSession:
                                     method=call.method)
             if has_item:
                 self._validate_catalogue_item(entry["item"], call.method)
+                if entry["item"].get("ref") != entry.get("ref"):
+                    raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "hydrate item ref does not match entry ref",
+                                        method=call.method)
             else:
                 err = entry["error"]
                 if not isinstance(err, dict):
