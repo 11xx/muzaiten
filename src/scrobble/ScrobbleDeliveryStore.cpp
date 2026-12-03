@@ -109,12 +109,13 @@ std::expected<ScrobblePendingAck, QString> parsePendingAckImpl(const QString &ra
 
 QByteArray submissionSnapshot(const Track &track)
 {
+    const auto display = track.persistedDisplayFields();
     Track clean;
-    clean.title = track.title;
-    clean.artistName = track.artistName;
-    clean.albumTitle = track.albumTitle;
-    clean.albumArtistName = track.albumArtistName;
-    clean.durationMs = track.durationMs;
+    clean.title = display.title;
+    clean.artistName = display.artistName;
+    clean.albumTitle = display.albumTitle;
+    clean.albumArtistName = display.albumArtistName;
+    clean.durationMs = display.durationMs;
     clean.trackNumber = track.trackNumber;
     clean.musicBrainz = track.musicBrainz;
     return QJsonDocument(ListenHistoryStore::trackSnapshot(clean)).toJson(QJsonDocument::Compact);

@@ -4276,18 +4276,16 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
             item.fields.identifiers = std::move(ids);
         }
     } else {
-        const Track cleanTrack = (scope == ObservationScope::Public && track.hasAccountDisplayMetadata())
-            ? track.withoutAccountDisplayMetadata()
-            : track;
-        const QString title = plainText(cleanTrack.title);
+        const auto display = track.persistedDisplayFields();
+        const QString title = plainText(display.title);
         item.fields.title = title.isEmpty() ? ref->item : title;
-        if (cleanTrack.durationMs > 0) item.fields.durationMs = static_cast<quint64>(cleanTrack.durationMs);
+        if (display.durationMs > 0) item.fields.durationMs = static_cast<quint64>(display.durationMs);
 
-        const QString artist = plainText(cleanTrack.artistName);
+        const QString artist = plainText(display.artistName);
         if (!artist.isEmpty()) {
             Credit credit;
             credit.name = artist;
-            const QString artistKey = cleanTrack.extensionArtistKey.trimmed();
+            const QString artistKey = track.extensionArtistKey.trimmed();
             if (!artistKey.isEmpty() && !artistKey.startsWith(QLatin1String("name-"))) {
                 const auto artistServiceItem = ext ? ext->serviceItemFor(u"artist") : std::nullopt;
                 if (scope == ObservationScope::Public) {
@@ -4306,7 +4304,7 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
             item.fields.credits = QVector<Credit>{std::move(credit)};
         }
 
-        const QString date = cleanTrack.date.trimmed();
+        const QString date = track.date.trimmed();
         if (!date.isEmpty()) {
             static const QRegularExpression isoDateRe(QStringLiteral(R"(^\d{4}(?:-\d{2}(?:-\d{2})?)?$)"));
             if (isoDateRe.match(date).hasMatch()) {
@@ -4319,7 +4317,7 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
         }
 
         std::set<std::string> sortedIds;
-        const QString rawIsrc = cleanTrack.isrc.trimmed();
+        const QString rawIsrc = track.isrc.trimmed();
         if (!rawIsrc.isEmpty() && rawIsrc.size() <= 32 && !rawIsrc.contains(QLatin1String("://"))) {
             const std::string candidate = rawIsrc.startsWith(QLatin1String("isrc:"), Qt::CaseInsensitive)
                 ? rawIsrc.toStdString()

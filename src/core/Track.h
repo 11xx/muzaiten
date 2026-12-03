@@ -116,7 +116,8 @@ struct Track {
     // Stated recording ISRC carried from extension metadata/catalogue (never minted by host).
     QString isrc;
     // Bitmask of display-only fields populated on a public row from an account-authenticated
-    // playback reply. Public admission, enrichment, caches, and persistence ignore these fields.
+    // playback reply. Persistence, caches, delivery, and exports read display fields through
+    // persistedDisplayFields(), which drops masked fields when the row is public.
     enum AccountDisplayField : quint32 {
         AccountDisplayNone = 0,
         AccountDisplayTitle = 1u << 0,
@@ -124,18 +125,34 @@ struct Track {
     };
     quint32 extensionAccountDisplayMask = AccountDisplayNone;
 
+    struct PersistedDisplayFields {
+        QString title;
+        QString artistName;
+        QString albumArtistName;
+        QString albumTitle;
+        qint64 durationMs = 0;
+    };
+
+    bool isPublicExtensionListing() const
+    {
+        return extensionListing.has_value() && !extensionListing->accountScoped;
+    }
+
     bool hasAccountDisplayMetadata() const
     {
         return extensionAccountDisplayMask != AccountDisplayNone;
     }
 
-    Track withoutAccountDisplayMetadata() const
+    // Single accessor for display fields leaving the live playing-row display (history,
+    // scrobble/report payloads, queue snapshots, playlist mirrors, caches, evidence, exports).
+    PersistedDisplayFields persistedDisplayFields() const
     {
-        Track clean = *this;
-        if (clean.extensionAccountDisplayMask & AccountDisplayTitle) clean.title.clear();
-        if (clean.extensionAccountDisplayMask & AccountDisplayDuration) clean.durationMs = 0;
-        clean.extensionAccountDisplayMask = AccountDisplayNone;
-        return clean;
+        PersistedDisplayFields out{title, artistName, albumArtistName, albumTitle, durationMs};
+        if (isPublicExtensionListing()) {
+            if (extensionAccountDisplayMask & AccountDisplayTitle) out.title.clear();
+            if (extensionAccountDisplayMask & AccountDisplayDuration) out.durationMs = 0;
+        }
+        return out;
     }
 
     bool hasServiceSource() const

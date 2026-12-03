@@ -292,14 +292,15 @@ CoreResult<QJsonObject> occurrenceJsonFromTrack(const Track &track, qsizetype po
         rowExtension, rowConnection, track.extensionListingId, core);
     if (!owned) return std::unexpected(owned.error());
     if (!*owned) return {};
+    const auto display = track.persistedDisplayFields();
     QJsonObject entry{
         {u"occurrence"_s, track.queueOccurrenceId},
         {u"position"_s, static_cast<qint64>(position)},
         {u"item"_s, ref->item},
-        {u"title"_s, track.title},
-        {u"artist"_s, track.artistName},
-        {u"album"_s, track.albumTitle},
-        {u"duration_ms"_s, track.durationMs},
+        {u"title"_s, display.title},
+        {u"artist"_s, display.artistName},
+        {u"album"_s, display.albumTitle},
+        {u"duration_ms"_s, display.durationMs},
     };
     if (track.localCatalogue && !track.localCatalogue->recording.isEmpty())
         entry.insert(u"recording"_s, track.localCatalogue->recording);

@@ -3006,12 +3006,13 @@ void PlaylistView::pasteItems()
             if (!track.localCatalogue || track.localCatalogue->recording.isEmpty()) {
                 continue;
             }
+            const auto display = track.persistedDisplayFields();
             PlaylistItem item;
             item.trackPath = track.path;
-            item.titleSnapshot = track.title.isEmpty() ? track.filename : track.title;
-            item.artistSnapshot = track.artistName.isEmpty() ? track.albumArtistName : track.artistName;
-            item.albumSnapshot = track.albumTitle;
-            item.durationMs = track.durationMs;
+            item.titleSnapshot = display.title.isEmpty() ? track.filename : display.title;
+            item.artistSnapshot = display.artistName.isEmpty() ? display.albumArtistName : display.artistName;
+            item.albumSnapshot = display.albumTitle;
+            item.durationMs = display.durationMs;
             item.recordingId = track.localCatalogue->recording;
             item.localCatalogue = track.localCatalogue;
             if (track.localFile) {
@@ -3088,13 +3089,14 @@ void PlaylistView::pasteItems()
         QVector<qint64> newIds;
         newIds.reserve(clipboardTracks.size());
         for (const Track &track : clipboardTracks) {
+            const auto display = track.persistedDisplayFields();
             PlaylistItem item;
             item.playlistId = playlistId;
             item.trackPath = track.path;
-            item.titleSnapshot = track.title.isEmpty() ? track.filename : track.title;
-            item.artistSnapshot = track.artistName.isEmpty() ? track.albumArtistName : track.artistName;
-            item.albumSnapshot = track.albumTitle;
-            item.durationMs = track.durationMs;
+            item.titleSnapshot = display.title.isEmpty() ? track.filename : display.title;
+            item.artistSnapshot = display.artistName.isEmpty() ? display.albumArtistName : display.artistName;
+            item.albumSnapshot = display.albumTitle;
+            item.durationMs = display.durationMs;
             item.status = track.missing ? PlaylistItemStatus::Missing : PlaylistItemStatus::Matched;
             item.fileRating0To100 = track.rating0To100;
             item.effectiveRating0To100 = track.effectiveRating0To100;

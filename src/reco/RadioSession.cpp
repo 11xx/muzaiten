@@ -307,13 +307,14 @@ int trackYear(const Track &track)
 
 TrackScorer::Candidate candidateFromTrack(const Track &track)
 {
+    const auto display = track.persistedDisplayFields();
     TrackScorer::Candidate candidate;
     candidate.path = track.path;
     candidate.songKey = FoldKey::songKey(track.musicBrainz.recordingId,
-                                         track.artistName, track.title);
-    candidate.artistFolded = FoldKey::fold(track.artistName);
+                                         display.artistName, display.title);
+    candidate.artistFolded = FoldKey::fold(display.artistName);
     candidate.albumKey = FoldKey::albumGroupKey(track.musicBrainz.releaseGroupId,
-                                                track.albumArtistName, track.albumTitle);
+                                                display.albumArtistName, display.albumTitle);
     candidate.year = trackYear(track);
     candidate.effectiveRating0To100 = track.effectiveRating0To100;
     candidate.hasUserRating = track.hasUserRating;
@@ -1332,14 +1333,15 @@ void RadioSession::notePlayed(const Track &track)
     if (m_contextMode == ContextMode::MovingContext) {
         m_pendingPaths.removeAll(track.path);
     }
-    pushRecentArtist(m_recentArtists, FoldKey::fold(track.artistName), kThrottleArtists);
+    const auto display = track.persistedDisplayFields();
+    pushRecentArtist(m_recentArtists, FoldKey::fold(display.artistName), kThrottleArtists);
 
     QStringList genres;
     PlayedScalars scalars;
     qint64 contentGroupId = -1;
     QString albumKey = FoldKey::albumGroupKey(track.musicBrainz.releaseGroupId,
-                                              track.albumArtistName, track.albumTitle);
-    QString songKey = FoldKey::songKey(track.musicBrainz.recordingId, track.artistName, track.title);
+                                              display.albumArtistName, display.albumTitle);
+    QString songKey = FoldKey::songKey(track.musicBrainz.recordingId, display.artistName, display.title);
     auto it = m_byPath.constFind(track.path);
     if (m_contextMode == ContextMode::MovingContext && it == m_byPath.constEnd()) {
         const TrackScorer::Candidate candidate = candidateFromTrack(track);

@@ -19,19 +19,32 @@
 #include "db/PlaylistDatabase.h"
 #include "player/PlayerCore.h"
 #include "runtime/QueueSession.h"
+#include "reco/RadioSession.h"
+#include "scrobble/LastFmApi.h"
+#include "scrobble/ListenBrainzScrobbler.h"
+#include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ListenTracker.h"
+#include "scrobble/PlayEventRecorder.h"
+#include "scrobble/ScrobbleDeliveryStore.h"
+#include "scrobble/ScrobbleDestination.h"
 #include "domain/CoreSchema.h"
 #include "domain/DomainCoordinator.h"
+#include "domain/HistoryStore.h"
 #include "extensions/ExtensionArtworkWorker.h"
 #include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ExtensionHost.h"
+#include "extensions/ExtensionLibrary.h"
 #include "ipc/IpcServer.h"
+#include "musicdata/Framing.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/Twin.h"
 #include "musicdata/TypeId.h"
 
 #include <QComboBox>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <fstream>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
@@ -10922,6 +10935,621 @@ for raw in sys.stdin:
             const auto newerLst = core->observationIdentity(ObservationIdentity::accountCoordinate(
                 extId, curConn, {u"youtube"_s, u"video"_s, u"SoloV29Vid3"_s}, md::RecordKind::Listing));
             QVERIFY(newerLst && !newerLst->has_value());
+        }
+    }
+
+    // Playing a public listing through an authenticated account may show account-only display
+    // fields on screen, while every persistence, reporting, scrobble, queue-snapshot,
+    // playlist-mirror, clipboard, and export sink drops account-provenance display fields via
+    // Track::persistedDisplayFields(). Account-pinned rows retain those fields across all sinks.
+    void publicPlaybackAccountDisplayNeverLeaksToPersistenceOrExport()
+    {
+        namespace md = muzaiten::musicdata;
+        namespace domain = muzaiten::domain;
+
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        const QString binDir = stateRoot.filePath(u"bin"_s);
+        QVERIFY(QDir().mkpath(extDir) && QDir().mkpath(binDir));
+        const QString wavPath = stateRoot.filePath(u"publeak.wav"_s);
+        {
+            QFile wav(wavPath);
+            QVERIFY(wav.open(QIODevice::WriteOnly));
+            wav.write("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00", 44);
+        }
+        const QString reportLogPath = stateRoot.filePath(u"playback-reports.jsonl"_s);
+
+        const QString extId = u"org.muzaiten.publeak.ytm"_s;
+        const QString helperPath = QDir(binDir).filePath(u"publeak_helper.py"_s);
+        const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
+import json, pathlib, sys
+wav_uri = pathlib.Path(%1).as_uri()
+report_log = pathlib.Path(%2)
+ext_id = sys.argv[1]
+next_req = 1
+binding = {}
+def emit(obj):
+    obj["v"] = 1
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": ext_id, "version": "1.0"}, "capabilities": msg["granted"]})
+        rid = next_req; next_req += 1
+        emit({"type": "request", "id": rid, "method": "connections.open",
+              "params": {"account": "acct-A", "name": "Account A"}, "deadline_ms": 4000})
+    elif t == "event":
+        with report_log.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(msg, separators=(",", ":")) + "\n")
+        emit({"type": "ack", "seq": msg["seq"]})
+    elif t == "reply":
+        if "result" in msg and "connection" in msg["result"]:
+            binding = msg["result"]
+            for cap in ("media.resolve", "catalogue"):
+                emit({"type": "notify", "name": "status",
+                      "data": {**binding, "capability": cap, "state": "ready"}})
+    elif t == "request":
+        rid = msg["id"]
+        m = msg.get("method", "")
+        if m == "catalogue.page":
+            emit({"type": "reply", "id": rid, "result": {
+                **binding, "next": None,
+                "items": [{
+                    "ref": {"service": "youtube", "item": "video", "key": "PubLeakVid1"},
+                    "subject_kind": "recording",
+                    "scope": "public",
+                    "fields": {
+                        "title": "Public Checked Title",
+                        "released": "2021",
+                        "duration_ms": 180000,
+                        "identifiers": ["isrc:GBARL9300135"],
+                    }
+                }]
+            }})
+        elif m == "media.resolve":
+            item_key = msg.get("params", {}).get("item", "")
+            if item_key == "AcctPinVid1":
+                meta = {
+                    "title": "Account Pin Allowed Title",
+                    "artist": "Account Pin Allowed Artist",
+                    "album": "Account Pin Allowed Album",
+                    "duration_ms": 234000,
+                    "like_status": "like",
+                    "isrc": "USRC17607839",
+                }
+            else:
+                meta = {
+                    "title": "Account Leak Secret Title",
+                    "artist": "Account Leak Secret Artist",
+                    "album": "Account Leak Secret Album",
+                    "duration_ms": 222000,
+                    "like_status": "like",
+                    "isrc": "USRC17607839",
+                }
+            emit({"type": "reply", "id": rid, "result": {
+                **binding,
+                "handle": {"url": wav_uri, "expires_at_ms": 4102444800000, "report_context": {"opaque": item_key}},
+                "metadata": meta,
+            }})
+        else:
+            emit({"type": "reply", "id": rid, "error": {**binding, "code": "unknown_method"}})
+)PY")
+            .arg(QString::fromUtf8(QJsonDocument(QJsonArray{wavPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1),
+                 QString::fromUtf8(QJsonDocument(QJsonArray{reportLogPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1))
+            .toUtf8();
+        {
+            QFile sf(helperPath);
+            QVERIFY(sf.open(QIODevice::WriteOnly));
+            QCOMPARE(sf.write(script), script.size());
+            QVERIFY(sf.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, extId}, {u"version"_s, u"1.0"_s},
+                {u"executable"_s, helperPath}, {u"args"_s, QJsonArray{extId}},
+                {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s, u"media.resolve"_s, u"playback.report"_s}},
+                {u"optional_capabilities"_s, QJsonArray{capability}},
+                {u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"recording"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}, {u"playable"_s, true}}},
+                    {u"artist"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"channel"_s}}},
+                }},
+            };
+            QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+        }
+
+        const auto stores = StoreGeneration::select();
+        const auto gen = domain::GenerationId::mint();
+        const auto corePath = domain::CorePath::checked(stores.profile(), gen);
+        const auto historyPath = domain::HistoryPath::checked(stores.profile(), gen);
+        QVERIFY(corePath && historyPath);
+        {
+            std::optional<domain::CoreResult<void>> ready;
+            domain::DomainCoordinator seed(*historyPath, domain::DomainOpen::InitializePair,
+                [&](auto r) { ready = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return ready.has_value(); }) && *ready);
+            bool closed = false;
+            seed.close([&] { closed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return closed; }));
+        }
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+        auto &app = runtime.core();
+        auto &host = *app.extensionHost();
+        auto &player = *app.player();
+        auto *tracker = app.findChild<ListenTracker *>();
+        auto *playEvents = app.findChild<PlayEventRecorder *>();
+        QVERIFY(tracker && playEvents);
+
+        // Keep scrobble uploads strictly offline while staging owed listen reports in ScrobbleDeliveryStore.
+        app.setScrobbleOffline(true);
+        ScrobbleDestinationSet scrobbleDests = ScrobbleDestinationConfig::defaults();
+        QVERIFY(scrobbleDests.setEnabled(ScrobbleDestinationConfig::lastFmId(), true));
+        QVERIFY(scrobbleDests.setEnabled(ScrobbleDestinationConfig::listenBrainzId(), true));
+        app.setScrobbleDestinations(scrobbleDests);
+
+        QVERIFY(QTest::qWaitFor([&] {
+            return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+        }));
+        QVERIFY2(host.setEnabled(extId, true, false, {capability}), qPrintable(host.lastError()));
+        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        ExtensionConnectionRef conn;
+        QVERIFY(QTest::qWaitFor([&] {
+            for (const auto &st : host.extensions()) {
+                if (st.id != extId) continue;
+                const bool catReady = std::ranges::any_of(st.readiness, [](const auto &r) {
+                    return r.capability == capability && r.state == ExtensionReadiness::State::Ready;
+                });
+                if (!catReady) return false;
+                for (const auto &c : st.connections) {
+                    if (c.connected && !c.retired) { conn = c.ref; return true; }
+                }
+            }
+            return false;
+        }));
+        QVERIFY(!conn.id.isEmpty());
+
+        // Populate checked public provenance for PubLeakVid1 so public admission/observation is valid.
+        {
+            QObject owner;
+            Replies browse;
+            host.requestCatalogue(owner, extId, conn, Browse{u"library"_s, {}}, browse.receive());
+            QVERIFY2(browse.ready() && browse.page(), qPrintable(browse.error()));
+        }
+
+        const auto flushQueue = [&]() {
+            bool done = false;
+            bool ok = false;
+            app.queueSession()->flushCoreQueue([&](bool saved) { ok = saved; done = true; });
+            QVERIFY(QTest::qWaitFor([&] { return done; }));
+            QVERIFY(ok);
+        };
+        const auto dumpPortableFile = [](const QString &filePath) -> QString {
+            std::ifstream in(QFile::encodeName(filePath).constData(), std::ios::binary);
+            if (!in) return {};
+            md::FrameReader reader(in);
+            QString out;
+            while (auto frame = reader.nextFrame()) {
+                md::ByteView remaining(*frame);
+                while (!remaining.empty()) {
+                    const std::size_t len = md::recordSize(remaining);
+                    out += QString::fromStdString(md::dumpTwinRecord(remaining.subspan(0, len)));
+                    remaining = remaining.subspan(len);
+                }
+            }
+            return out;
+        };
+        const auto exportPortableToText = [&](md::Carrier carrier, const QString &selection, bool sharing,
+                                              const QString &fileName) -> QString {
+            const QString outFile = stateRoot.filePath(fileName);
+            std::optional<QJsonObject> reply;
+            app.exportPortable(&app, domain::ExportPortable{
+                carrier, QFile::encodeName(outFile).constData(), selection.toStdString(), {}, sharing},
+                [&](QJsonObject r) { reply = std::move(r); });
+            if (!QTest::qWaitFor([&] { return reply.has_value(); })) return {};
+            if (!reply->value(u"error"_s).toString().isEmpty()) return {};
+            return dumpPortableFile(outFile);
+        };
+
+        const QString pubSecretTitle = u"Account Leak Secret Title"_s;
+        const QString pubSecretDuration = u"222000"_s;
+        const qint64 startedAt = 1765000000;
+
+        // 1. Public row played through authenticated account.
+        Track pubRow;
+        pubRow.path = MediaRef{extId, u"PubLeakVid1"_s}.toUri();
+        pubRow.extensionListing = TrackListingIdentity{
+            .service = u"youtube"_s, .key = u"PubLeakVid1"_s,
+            .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
+        };
+        player.resetQueue({pubRow});
+        player.playAt(0);
+        QVERIFY(QTest::qWaitFor([&] {
+            return player.currentTrack().queueOccurrenceId == player.queue().at(0).queueOccurrenceId
+                && player.currentTrack().title == pubSecretTitle;
+        }));
+
+        // On-screen playing row MAY show the account-only display fields, tagged with account provenance.
+        const Track playingPub = player.currentTrack();
+        QCOMPARE(playingPub.title, pubSecretTitle);
+        QCOMPARE(playingPub.durationMs, qint64{222000});
+        QCOMPARE(playingPub.extensionAccountDisplayMask,
+                 quint32{Track::AccountDisplayTitle | Track::AccountDisplayDuration});
+
+        // Trigger a real native listen + play event on the playing public row.
+        emit tracker->listenReached(playingPub, startedAt);
+        QVERIFY(QTest::qWaitFor([&] {
+            const auto history = domain::HistoryStore::open(*historyPath);
+            if (!history) return false;
+            const auto count = history->nativeListenCount();
+            return count && *count >= 1;
+        }));
+        playEvents->flushSessionEnd();
+        QVERIFY(QTest::qWaitFor([&] {
+            const auto history = domain::HistoryStore::open(*historyPath);
+            if (!history) return false;
+            const auto rows = history->recentRuntimeRecords("play-event/1", 10);
+            return rows && !rows->empty();
+        }));
+
+        // History record (Core Listen display + native snapshot + play-event/1) must contain none of the account-only fields.
+        QString listenerId;
+        {
+            const auto history = domain::HistoryStore::open(*historyPath);
+            QVERIFY(history);
+            const auto inst = history->installation();
+            QVERIFY(inst);
+            listenerId = QString::fromStdString(inst->listener);
+            const auto listens = history->recentNativeListens(10);
+            QVERIFY(listens && listens->size() == 1);
+            const auto &row = listens->front();
+            const auto body = md::decodeRecord(row.listen.body);
+            const auto *display = md::member(body, "display");
+            QVERIFY(display);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*display, "title"))), QString{});
+            const auto *dur = md::get<std::uint64_t>(md::member(*display, "duration_ms"));
+            QVERIFY(!dur || *dur == 0);
+            const QString snapText = QString::fromUtf8(row.snapshot);
+            QVERIFY2(!snapText.contains(pubSecretTitle), qPrintable(snapText));
+            QVERIFY2(!snapText.contains(pubSecretDuration), qPrintable(snapText));
+
+            const auto playEvs = history->recentRuntimeRecords("play-event/1", 10);
+            QVERIFY(playEvs && !playEvs->empty());
+            const QString peText = QString::fromUtf8(playEvs->front().body);
+            QVERIFY2(!peText.contains(pubSecretTitle), qPrintable(peText));
+            QVERIFY2(!peText.contains(pubSecretDuration), qPrintable(peText));
+            const QJsonObject peObj = QJsonDocument::fromJson(playEvs->front().body).object();
+            QCOMPARE(peObj.value(u"duration_ms"_s).toInteger(-1), qint64{0});
+            QVERIFY(peObj.value(u"completion"_s).isNull());
+        }
+
+        // Legacy ListenHistoryStore sinks must also drop account-only display fields on the public row.
+        {
+            const QString legacySnap = QString::fromUtf8(
+                QJsonDocument(ListenHistoryStore::trackSnapshot(playingPub)).toJson(QJsonDocument::Compact));
+            QVERIFY2(!legacySnap.contains(pubSecretTitle), qPrintable(legacySnap));
+            QVERIFY2(!legacySnap.contains(pubSecretDuration), qPrintable(legacySnap));
+        }
+
+        // Listen reports: ScrobbleDeliveryStore staging, LastFmApi, ListenBrainzScrobbler (loopback), and playback.report outbox.
+        {
+            const ScrobbleDeliveryStore delivery({stores.scrobbleDelivery(), QString::fromStdString(gen.text())});
+            QVERIFY(delivery.isOpen());
+            for (const QString &destId : {ScrobbleDestinationConfig::lastFmId(), ScrobbleDestinationConfig::listenBrainzId()}) {
+                QList<ScrobbleDeliveryStore::Listen> staged;
+                QVERIFY(QTest::qWaitFor([&] {
+                    staged = delivery.unsent(destId, 10);
+                    return staged.size() == 1;
+                }));
+                QVERIFY2(staged.front().track.title.isEmpty(), qPrintable(staged.front().track.title));
+                QCOMPARE(staged.front().track.durationMs, qint64{0});
+            }
+            // Direct SQLite check on scrobble_delivery.track blob confirms raw JSON has no secret title/duration.
+            sqlite3 *sdb = nullptr;
+            QCOMPARE(sqlite3_open_v2(QFile::encodeName(stores.scrobbleDelivery().path()).constData(), &sdb, SQLITE_OPEN_READONLY, nullptr), SQLITE_OK);
+            auto closeSdb = qScopeGuard([&] { if (sdb) sqlite3_close(sdb); });
+            sqlite3_stmt *stmt = nullptr;
+            QCOMPARE(sqlite3_prepare_v2(sdb, "SELECT CAST(track AS TEXT) FROM scrobble_delivery", -1, &stmt, nullptr), SQLITE_OK);
+            auto finStmt = qScopeGuard([&] { if (stmt) sqlite3_finalize(stmt); });
+            int rowCount = 0;
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                ++rowCount;
+                const QString blob = QString::fromUtf8(reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0)));
+                QVERIFY2(!blob.contains(pubSecretTitle), qPrintable(blob));
+                QVERIFY2(!blob.contains(pubSecretDuration), qPrintable(blob));
+            }
+            QCOMPARE(rowCount, 2);
+
+            // LastFmApi payload builder drops account-only fields on public row.
+            QVERIFY(!LastFmApi::hasMinimumMetadata(playingPub));
+            const auto lfm = LastFmApi::scrobbleFromTrack(playingPub, startedAt);
+            QVERIFY(lfm.track.isEmpty());
+            QCOMPARE(lfm.durationSecs, 0);
+
+            // ListenBrainzScrobbler playing_now over local loopback refuses account-only title, and with a
+            // public artist+title drops an account-only duration_ms.
+            QTcpServer lbServer;
+            QVERIFY(lbServer.listen(QHostAddress::LocalHost, 0));
+            QVector<QByteArray> lbBodies;
+            QObject::connect(&lbServer, &QTcpServer::newConnection, &lbServer, [&] {
+                while (QTcpSocket *sock = lbServer.nextPendingConnection()) {
+                    QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, &lbBodies] {
+                        const QByteArray raw = sock->readAll();
+                        const int sep = raw.indexOf("\r\n\r\n");
+                        if (sep >= 0) lbBodies.append(raw.mid(sep + 4));
+                        sock->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}");
+                        sock->disconnectFromHost();
+                    });
+                }
+            });
+            ListenBrainzScrobbler lb;
+            lb.configure(u"lb-test"_s, u"LB"_s,
+                         QStringLiteral("http://127.0.0.1:%1").arg(lbServer.serverPort()),
+                         true, true, u"tok"_s, StoreFile{}, {});
+            // Public row with account-only title + public artist must not submit playing_now at all.
+            Track pubForLb = playingPub;
+            pubForLb.artistName = u"Public Artist"_s;
+            lb.trackStarted(pubForLb);
+            // Public row with public title + artist + account-only duration must submit without duration_ms.
+            Track pubTitledDurOnly = pubForLb;
+            pubTitledDurOnly.title = u"Public Safe Title"_s;
+            pubTitledDurOnly.extensionAccountDisplayMask = Track::AccountDisplayDuration;
+            lb.trackStarted(pubTitledDurOnly);
+            QVERIFY(QTest::qWaitFor([&] { return lbBodies.size() == 1; }));
+            const QString lbPayload = QString::fromUtf8(lbBodies.front());
+            QVERIFY(lbPayload.contains(u"Public Safe Title"_s));
+            QVERIFY2(!lbPayload.contains(pubSecretTitle), qPrintable(lbPayload));
+            QVERIFY2(!lbPayload.contains(pubSecretDuration), qPrintable(lbPayload));
+
+            // Extension outbox (`playback.report`) payloads must exist and contain none of the account-only fields.
+            QVERIFY(QTest::qWaitFor([&] { return !readFile(reportLogPath).isEmpty(); }));
+            const QString reportsText = QString::fromUtf8(readFile(reportLogPath));
+            QVERIFY2(!reportsText.contains(pubSecretTitle), qPrintable(reportsText));
+            QVERIFY2(!reportsText.contains(pubSecretDuration), qPrintable(reportsText));
+
+            const QString outboxPath = stateRoot.filePath(u"state/extensions.sqlite"_s);
+            sqlite3 *odb = nullptr;
+            QCOMPARE(sqlite3_open_v2(QFile::encodeName(outboxPath).constData(), &odb, SQLITE_OPEN_READONLY, nullptr), SQLITE_OK);
+            auto closeOdb = qScopeGuard([&] { if (odb) sqlite3_close(odb); });
+            sqlite3_stmt *ostmt = nullptr;
+            QCOMPARE(sqlite3_prepare_v2(odb, "SELECT CAST(payload AS TEXT) FROM events", -1, &ostmt, nullptr), SQLITE_OK);
+            auto finOstmt = qScopeGuard([&] { if (ostmt) sqlite3_finalize(ostmt); });
+            int outboxEvents = 0;
+            while (sqlite3_step(ostmt) == SQLITE_ROW) {
+                ++outboxEvents;
+                const QString evPayload = QString::fromUtf8(reinterpret_cast<const char *>(sqlite3_column_text(ostmt, 0)));
+                QVERIFY2(!evPayload.contains(pubSecretTitle), qPrintable(evPayload));
+                QVERIFY2(!evPayload.contains(pubSecretDuration), qPrintable(evPayload));
+            }
+            QVERIFY(outboxEvents >= 1);
+        }
+
+        // Queue snapshot persistence (Core currentQueue + savedQueues + JSON snapshot serialization).
+        app.queueSession()->saveQueueState();
+        app.queueSession()->saveCurrentQueueAs(u"Pub Queue Snapshot"_s);
+        flushQueue();
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto curQ = core->currentQueue();
+            QVERIFY(curQ && *curQ && (*curQ)->occurrences.size() == 1);
+            const auto *curDisp = md::member((*curQ)->occurrences.front().body, "display");
+            QVERIFY(curDisp);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*curDisp, "title"))), QString{});
+            const auto *curDur = md::get<std::uint64_t>(md::member(*curDisp, "duration_ms"));
+            QVERIFY(!curDur || *curDur == 0);
+
+            const auto savedQs = core->savedQueues();
+            QVERIFY(savedQs && !savedQs->empty());
+            bool foundPubSnap = false;
+            for (const auto &doc : *savedQs) {
+                if (doc.metadata.name == "Pub Queue Snapshot") {
+                    foundPubSnap = true;
+                    QCOMPARE(doc.occurrences.size(), std::size_t{1});
+                    const auto *disp = md::member(doc.occurrences.front().body, "display");
+                    QVERIFY(disp);
+                    QCOMPARE(QString::fromStdString(std::string(md::textMember(*disp, "title"))), QString{});
+                    const auto *dur = md::get<std::uint64_t>(md::member(*disp, "duration_ms"));
+                    QVERIFY(!dur || *dur == 0);
+                }
+            }
+            QVERIFY(foundPubSnap);
+
+            for (const bool coreMode : {true, false}) {
+                const QString snapJson = QString::fromUtf8(
+                    QJsonDocument(QueueSession::snapshotTrackToJson(playingPub, coreMode)).toJson(QJsonDocument::Compact));
+                QVERIFY2(!snapJson.contains(pubSecretTitle), qPrintable(snapJson));
+                QVERIFY2(!snapJson.contains(pubSecretDuration), qPrintable(snapJson));
+            }
+        }
+
+        // Playlist mirror / fork, TrackClipboard, ExtensionLibrary queue-occurrences, and RadioSession state.
+        QVERIFY(app.queueSession()->forkQueueAsNewPlaylist(u"Pub Forked Playlist"_s, player.queue()));
+        flushQueue();
+        QString pubPlaylistId;
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto pls = core->playlists();
+            QVERIFY(pls);
+            for (const auto &pl : *pls) {
+                if (md::textMember(pl.header, "name") == "Pub Forked Playlist")
+                    pubPlaylistId = QString::fromStdString(std::string(md::textMember(pl.header, "playlist")));
+            }
+            QVERIFY(!pubPlaylistId.isEmpty());
+            const auto occs = core->playlistOccurrences(pubPlaylistId.toStdString());
+            QVERIFY(occs && occs->size() == 1);
+            const auto *disp = md::member(occs->front().body, "display");
+            QVERIFY(disp);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*disp, "title"))), QString{});
+            const auto *dur = md::get<std::uint64_t>(md::member(*disp, "duration_ms"));
+            QVERIFY(!dur || *dur == 0);
+
+            // TrackClipboard drops account-only display fields when copying a public playing row.
+            TrackClipboard::instance().setTracks({playingPub}, false);
+            QCOMPARE(TrackClipboard::instance().tracks().size(), 1);
+            QVERIFY(TrackClipboard::instance().tracks().first().title.isEmpty());
+            QCOMPARE(TrackClipboard::instance().tracks().first().durationMs, qint64{0});
+            TrackClipboard::instance().clear();
+
+            // ExtensionLibrary queue-occurrences drops account-only display fields on public rows.
+            ExtensionLibrary::ReadRequest libReq;
+            libReq.query = ExtensionLibrary::ReadRequest::Query::QueueOccurrences;
+            const auto libRes = ExtensionLibrary::executeRead(
+                *corePath, extId, conn.id, libReq, ExtensionLibrary::ReadPosition{}, false,
+                player.queue(), [] { return false; }, host.serviceRouting());
+            QVERIFY(libRes.has_value());
+            const QString libText = QString::fromUtf8(QJsonDocument(libRes->items).toJson(QJsonDocument::Compact));
+            QVERIFY2(!libText.contains(pubSecretTitle), qPrintable(libText));
+            QVERIFY2(!libText.contains(pubSecretDuration), qPrintable(libText));
+
+            // RadioSession constraintState (persisted as radio.sessionState) drops account-only title from songKey.
+            RadioSession radio({}, {}, {}, 50, startedAt);
+            Track pubForRadio = playingPub;
+            pubForRadio.artistName = u"Public Artist"_s;
+            radio.notePlayed(pubForRadio);
+            const QString radioState = QString::fromUtf8(
+                QJsonDocument(radio.constraintState()).toJson(QJsonDocument::Compact));
+            QVERIFY2(!radioState.contains(u"account leak secret"_s, Qt::CaseInsensitive), qPrintable(radioState));
+        }
+
+        // Exports (MHM history, MZT playlist, MLB bundle) must contain none of the account-only fields.
+        {
+            const QString mhmPrivate = exportPortableToText(md::Carrier::Mhm, listenerId, false, u"pub-history-private.mhm"_s);
+            const QString mhmSharing = exportPortableToText(md::Carrier::Mhm, listenerId, true, u"pub-history-sharing.mhm"_s);
+            const QString mztPrivate = exportPortableToText(md::Carrier::Mzt, pubPlaylistId, false, u"pub-playlist-private.mzt"_s);
+            const QString mlbPrivate = exportPortableToText(md::Carrier::Mlb, {}, false, u"pub-bundle-private.mlb"_s);
+            QVERIFY(!mhmPrivate.isEmpty() && !mhmSharing.isEmpty() && !mztPrivate.isEmpty() && !mlbPrivate.isEmpty());
+            for (const QString &exported : {mhmPrivate, mhmSharing, mztPrivate, mlbPrivate}) {
+                QVERIFY2(!exported.contains(pubSecretTitle), qPrintable(exported));
+                QVERIFY2(!exported.contains(pubSecretDuration), qPrintable(exported));
+            }
+        }
+
+        // 2. Sibling case: the exact same play with an account-pinned row allows account display fields
+        //    in history, listen/scrobble reports, queue snapshots, playlist forks, and private exports.
+        const QString acctAllowedTitle = u"Account Pin Allowed Title"_s;
+        const QString acctAllowedDuration = u"234000"_s;
+
+        Track acctRow;
+        acctRow.path = MediaRef{extId, u"AcctPinVid1"_s}.toUri();
+        acctRow.extensionConnectionId = conn.id;
+        player.resetQueue({acctRow});
+        player.playAt(0);
+        QVERIFY(QTest::qWaitFor([&] {
+            return player.currentTrack().queueOccurrenceId == player.queue().at(0).queueOccurrenceId
+                && player.currentTrack().title == acctAllowedTitle;
+        }));
+
+        const Track playingAcct = player.currentTrack();
+        QCOMPARE(playingAcct.title, acctAllowedTitle);
+        QCOMPARE(playingAcct.durationMs, qint64{234000});
+        QVERIFY(!playingAcct.hasAccountDisplayMetadata());
+
+        emit tracker->listenReached(playingAcct, startedAt + 10);
+        QVERIFY(QTest::qWaitFor([&] {
+            const auto history = domain::HistoryStore::open(*historyPath);
+            if (!history) return false;
+            const auto count = history->nativeListenCount();
+            return count && *count >= 2;
+        }));
+        {
+            const auto history = domain::HistoryStore::open(*historyPath);
+            QVERIFY(history);
+            const auto listens = history->recentNativeListens(10);
+            QVERIFY(listens && listens->size() == 2);
+            bool foundAcctListen = false;
+            for (const auto &row : *listens) {
+                const auto body = md::decodeRecord(row.listen.body);
+                const auto *display = md::member(body, "display");
+                QVERIFY(display);
+                const QString title = QString::fromStdString(std::string(md::textMember(*display, "title")));
+                if (title == acctAllowedTitle) {
+                    foundAcctListen = true;
+                    const auto *dur = md::get<std::uint64_t>(md::member(*display, "duration_ms"));
+                    QVERIFY(dur && *dur == 234000);
+                    const QString snapText = QString::fromUtf8(row.snapshot);
+                    QVERIFY(snapText.contains(acctAllowedTitle));
+                    QVERIFY(snapText.contains(acctAllowedDuration));
+                } else {
+                    QCOMPARE(title, QString{});
+                }
+            }
+            QVERIFY(foundAcctListen);
+
+            const ScrobbleDeliveryStore delivery({stores.scrobbleDelivery(), QString::fromStdString(gen.text())});
+            QVERIFY(delivery.isOpen());
+            QList<ScrobbleDeliveryStore::Listen> staged;
+            QVERIFY(QTest::qWaitFor([&] {
+                staged = delivery.unsent(ScrobbleDestinationConfig::lastFmId(), 10);
+                return staged.size() == 2;
+            }));
+            QCOMPARE(staged.at(1).track.title, acctAllowedTitle);
+            QCOMPARE(staged.at(1).track.durationMs, qint64{234000});
+
+            QVERIFY(LastFmApi::hasMinimumMetadata(playingAcct));
+            const auto lfm = LastFmApi::scrobbleFromTrack(playingAcct, startedAt + 10);
+            QCOMPARE(lfm.track, acctAllowedTitle);
+            QCOMPARE(lfm.durationSecs, 234);
+        }
+
+        app.queueSession()->saveCurrentQueueAs(u"Acct Queue Snapshot"_s);
+        QVERIFY(app.queueSession()->forkQueueAsNewPlaylist(u"Acct Forked Playlist"_s, player.queue()));
+        flushQueue();
+        QString acctPlaylistId;
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto savedQs = core->savedQueues();
+            QVERIFY(savedQs);
+            bool foundAcctSnap = false;
+            for (const auto &doc : *savedQs) {
+                if (doc.metadata.name == "Acct Queue Snapshot") {
+                    foundAcctSnap = true;
+                    const auto *disp = md::member(doc.occurrences.front().body, "display");
+                    QVERIFY(disp);
+                    QCOMPARE(QString::fromStdString(std::string(md::textMember(*disp, "title"))), acctAllowedTitle);
+                    const auto *dur = md::get<std::uint64_t>(md::member(*disp, "duration_ms"));
+                    QVERIFY(dur && *dur == 234000);
+                }
+            }
+            QVERIFY(foundAcctSnap);
+
+            const auto pls = core->playlists();
+            QVERIFY(pls);
+            for (const auto &pl : *pls) {
+                if (md::textMember(pl.header, "name") == "Acct Forked Playlist")
+                    acctPlaylistId = QString::fromStdString(std::string(md::textMember(pl.header, "playlist")));
+            }
+            QVERIFY(!acctPlaylistId.isEmpty());
+            const auto occs = core->playlistOccurrences(acctPlaylistId.toStdString());
+            QVERIFY(occs && occs->size() == 1);
+            const auto *disp = md::member(occs->front().body, "display");
+            QVERIFY(disp);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*disp, "title"))), acctAllowedTitle);
+            const auto *dur = md::get<std::uint64_t>(md::member(*disp, "duration_ms"));
+            QVERIFY(dur && *dur == 234000);
+        }
+
+        {
+            const QString mhmAcct = exportPortableToText(md::Carrier::Mhm, listenerId, false, u"acct-history-private.mhm"_s);
+            const QString mztAcct = exportPortableToText(md::Carrier::Mzt, acctPlaylistId, false, u"acct-playlist-private.mzt"_s);
+            QVERIFY(mhmAcct.contains(acctAllowedTitle) && mhmAcct.contains(acctAllowedDuration));
+            QVERIFY(mztAcct.contains(acctAllowedTitle) && mztAcct.contains(acctAllowedDuration));
+            QVERIFY(!mhmAcct.contains(pubSecretTitle) && !mhmAcct.contains(pubSecretDuration));
+            QVERIFY(!mztAcct.contains(pubSecretTitle) && !mztAcct.contains(pubSecretDuration));
         }
     }
 };

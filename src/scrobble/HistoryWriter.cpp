@@ -93,7 +93,8 @@ Async::RequestId HistoryWriter::write(std::function<qint64(ListenHistoryStore &)
 Async::RequestId HistoryWriter::recordListen(Track track, qint64 at, QStringList destinations, Completion done)
 {
     return write([track = std::move(track), at, destinations = std::move(destinations)](ListenHistoryStore &store) {
-        const QString title = track.title.trimmed().isEmpty() ? track.filename : track.title.trimmed();
+        const auto display = track.persistedDisplayFields();
+        const QString title = display.title.trimmed().isEmpty() ? track.filename : display.title.trimmed();
         if (at <= 0 || title.isEmpty()) return qint64(-1);
         const qint64 id = store.recordListen(track, at, destinations);
         // A valid duplicate is an accepted no-op; scoped query failures still

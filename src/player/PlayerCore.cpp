@@ -2227,23 +2227,21 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
         const auto srcOwner = playerTrackOwnerKey(rawSrc, m_mediaResolver);
         if (!dstOwner || !srcOwner || *dstOwner != *srcOwner) return false;
         if (!dstOwner->isPublic() && hasExplicitAccountPin(dst) != hasExplicitAccountPin(rawSrc)) return false;
-        const Track cleanSrc = (dstOwner->isPublic() && rawSrc.hasAccountDisplayMetadata())
-            ? rawSrc.withoutAccountDisplayMetadata()
-            : rawSrc;
-        const Track &src = cleanSrc;
+        const auto srcDisplay = rawSrc.persistedDisplayFields();
+        const Track &src = rawSrc;
         bool changed = false;
         if ((dst.title.isEmpty() || (dst.extensionAccountDisplayMask & Track::AccountDisplayTitle))
-            && !src.title.isEmpty()) {
-            dst.title = src.title;
+            && !srcDisplay.title.isEmpty()) {
+            dst.title = srcDisplay.title;
             dst.extensionAccountDisplayMask &= ~Track::AccountDisplayTitle;
             changed = true;
         }
-        if (dst.artistName.isEmpty() && !src.artistName.isEmpty()) {
-            dst.artistName = src.artistName;
+        if (dst.artistName.isEmpty() && !srcDisplay.artistName.isEmpty()) {
+            dst.artistName = srcDisplay.artistName;
             changed = true;
         }
-        if (dst.albumTitle.isEmpty() && !src.albumTitle.isEmpty()) {
-            dst.albumTitle = src.albumTitle;
+        if (dst.albumTitle.isEmpty() && !srcDisplay.albumTitle.isEmpty()) {
+            dst.albumTitle = srcDisplay.albumTitle;
             changed = true;
         }
         if (!src.date.isEmpty()
@@ -2253,8 +2251,8 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
             changed = true;
         }
         if ((dst.durationMs <= 0 || (dst.extensionAccountDisplayMask & Track::AccountDisplayDuration))
-            && src.durationMs > 0) {
-            dst.durationMs = src.durationMs;
+            && srcDisplay.durationMs > 0) {
+            dst.durationMs = srcDisplay.durationMs;
             dst.extensionAccountDisplayMask &= ~Track::AccountDisplayDuration;
             changed = true;
         }

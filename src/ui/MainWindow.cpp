@@ -4494,12 +4494,13 @@ void MainWindow::startExtensionRadioFromTrack(const QString &extensionId, const 
 
 void MainWindow::startExtensionRadioFromTrackImpl(const QString &extensionId, const Track &seedTrack, bool appendOnly)
 {
+    const auto display = seedTrack.persistedDisplayFields();
     ExtensionRadioSeed seed;
     seed.kind = QStringLiteral("track");
-    seed.title = seedTrack.title.isEmpty() ? seedTrack.filename : seedTrack.title;
-    seed.artist = seedTrack.artistName.isEmpty() ? seedTrack.albumArtistName : seedTrack.artistName;
-    seed.album = seedTrack.albumTitle;
-    seed.durationMs = seedTrack.durationMs;
+    seed.title = display.title.isEmpty() ? seedTrack.filename : display.title;
+    seed.artist = display.artistName.isEmpty() ? display.albumArtistName : display.artistName;
+    seed.album = display.albumTitle;
+    seed.durationMs = display.durationMs;
     if (!appendOnly) {
         statusBar()->showMessage(QStringLiteral("Starting extension radio..."), 3000);
     }
@@ -7794,12 +7795,13 @@ StoreFile MainWindow::databasePath() const
 
 static PlaylistItem playlistItemFromTrack(const Track &track, const QString &query)
 {
+    const auto display = track.persistedDisplayFields();
     PlaylistItem item;
     item.trackPath = track.path;
-    item.titleSnapshot = track.title.isEmpty() ? track.filename : track.title;
-    item.artistSnapshot = track.artistName.isEmpty() ? track.albumArtistName : track.artistName;
-    item.albumSnapshot = track.albumTitle;
-    item.durationMs = track.durationMs;
+    item.titleSnapshot = display.title.isEmpty() ? track.filename : display.title;
+    item.artistSnapshot = display.artistName.isEmpty() ? display.albumArtistName : display.artistName;
+    item.albumSnapshot = display.albumTitle;
+    item.durationMs = display.durationMs;
     item.query = query;
     item.status = track.missing ? PlaylistItemStatus::Missing : PlaylistItemStatus::Matched;
     item.fileRating0To100 = track.rating0To100;

@@ -19,16 +19,28 @@ public:
 
     void setTracks(QVector<Track> tracks, bool cut = false)
     {
+        for (Track &track : tracks) {
+            const auto display = track.persistedDisplayFields();
+            track.title = display.title;
+            track.artistName = display.artistName;
+            track.albumArtistName = display.albumArtistName;
+            track.albumTitle = display.albumTitle;
+            track.durationMs = display.durationMs;
+            if (track.isPublicExtensionListing()) {
+                track.extensionAccountDisplayMask = Track::AccountDisplayNone;
+            }
+        }
         m_tracks = std::move(tracks);
         m_cut = cut;
         if (QClipboard *systemClipboard = QGuiApplication::clipboard()) {
             QStringList lines;
             lines.reserve(m_tracks.size());
             for (const Track &track : m_tracks) {
+                const auto display = track.persistedDisplayFields();
                 if (!track.path.isEmpty()) {
                     lines << track.path;
-                } else if (!track.title.isEmpty()) {
-                    lines << track.title;
+                } else if (!display.title.isEmpty()) {
+                    lines << display.title;
                 }
             }
             if (!lines.isEmpty()) {

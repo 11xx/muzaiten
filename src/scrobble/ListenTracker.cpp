@@ -68,15 +68,23 @@ void ListenTracker::playbackStateChanged(bool playing)
     }
 }
 
-void ListenTracker::updateDuration(qint64 durationMs)
+void ListenTracker::updateDuration(qint64 durationMs, bool accountProvenance)
 {
     if (!m_hasCurrentTrack || durationMs <= 0) {
         return;
     }
     if (m_currentTrack.durationMs > 0 && std::abs(m_currentTrack.durationMs - durationMs) < 1000) {
+        if (accountProvenance && m_currentTrack.isPublicExtensionListing()) {
+            m_currentTrack.extensionAccountDisplayMask |= Track::AccountDisplayDuration;
+        }
         return;
     }
+    const bool hadNoPublicDuration = m_currentTrack.durationMs <= 0
+        || (m_currentTrack.extensionAccountDisplayMask & Track::AccountDisplayDuration);
     m_currentTrack.durationMs = durationMs;
+    if (accountProvenance && hadNoPublicDuration && m_currentTrack.isPublicExtensionListing()) {
+        m_currentTrack.extensionAccountDisplayMask |= Track::AccountDisplayDuration;
+    }
     m_requiredMs = requiredListenMs(m_currentTrack);
     checkListenProgress();
 }

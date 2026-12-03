@@ -172,20 +172,21 @@ void insertIfPositive(QJsonObject &object, const QString &key, qint64 value)
 // leaves the library (the row columns only carry the scrobble-relevant core).
 QJsonObject trackToJson(const Track &track)
 {
+    const auto display = track.persistedDisplayFields();
     QJsonObject json;
     insertIfPresent(json, QStringLiteral("path"), track.path);
     insertIfPresent(json, QStringLiteral("filename"), track.filename);
-    insertIfPresent(json, QStringLiteral("title"), track.title);
-    insertIfPresent(json, QStringLiteral("artist"), track.artistName);
-    insertIfPresent(json, QStringLiteral("albumArtist"), track.albumArtistName);
-    insertIfPresent(json, QStringLiteral("album"), track.albumTitle);
+    insertIfPresent(json, QStringLiteral("title"), display.title);
+    insertIfPresent(json, QStringLiteral("artist"), display.artistName);
+    insertIfPresent(json, QStringLiteral("albumArtist"), display.albumArtistName);
+    insertIfPresent(json, QStringLiteral("album"), display.albumTitle);
     insertIfPresent(json, QStringLiteral("date"), track.date);
     insertIfPresent(json, QStringLiteral("originalDate"), track.originalDate);
     insertIfPositive(json, QStringLiteral("trackNumber"), track.trackNumber);
     insertIfPositive(json, QStringLiteral("trackTotal"), track.trackTotal);
     insertIfPositive(json, QStringLiteral("discNumber"), track.discNumber);
     insertIfPositive(json, QStringLiteral("discTotal"), track.discTotal);
-    insertIfPositive(json, QStringLiteral("durationMs"), track.durationMs);
+    insertIfPositive(json, QStringLiteral("durationMs"), display.durationMs);
     insertIfPresent(json, QStringLiteral("mbArtistId"), track.musicBrainz.artistId);
     insertIfPresent(json, QStringLiteral("mbAlbumArtistId"), track.musicBrainz.albumArtistId);
     insertIfPresent(json, QStringLiteral("mbReleaseId"), track.musicBrainz.releaseId);
@@ -895,8 +896,9 @@ qint64 ListenHistoryStore::recordListen(const Track &track, qint64 listenedAtSec
                                         const QStringList &destinationIds)
 {
     MUZAITEN_ASSERT_NOT_GUI("ListenHistoryStore::recordListen");
-    const QString title = track.title.trimmed().isEmpty() ? track.filename : track.title.trimmed();
-    const QString artist = track.artistName.trimmed().isEmpty() ? track.albumArtistName.trimmed() : track.artistName.trimmed();
+    const auto display = track.persistedDisplayFields();
+    const QString title = display.title.trimmed().isEmpty() ? track.filename : display.title.trimmed();
+    const QString artist = display.artistName.trimmed().isEmpty() ? display.albumArtistName.trimmed() : display.artistName.trimmed();
     if (!m_db.isOpen() || listenedAtSecs <= 0 || title.isEmpty()) {
         return -1;
     }
@@ -916,9 +918,9 @@ qint64 ListenHistoryStore::recordListen(const Track &track, qint64 listenedAtSec
     // A null QString binds as SQL NULL, which the NOT NULL constraint rejects
     // (and INSERT OR IGNORE then swallows); force a real empty string.
     query.addBindValue(artist.isNull() ? QStringLiteral("") : artist);
-    query.addBindValue(track.albumTitle.trimmed());
+    query.addBindValue(display.albumTitle.trimmed());
     query.addBindValue(track.path);
-    query.addBindValue(track.durationMs);
+    query.addBindValue(display.durationMs);
     query.addBindValue(QString::fromUtf8(QJsonDocument(trackToJson(track)).toJson(QJsonDocument::Compact)));
     if (!query.exec() || query.numRowsAffected() <= 0) {
         return -1;
@@ -3667,10 +3669,14 @@ qint64 ListenHistoryStore::recordPlayEvent(const PlayEvent &event)
     // ended_at is nullable; a non-positive value means the event was never
     // finalized against the clock, so leave it NULL rather than storing 0.
     query.addBindValue(event.endedAtSecs > 0 ? QVariant(event.endedAtSecs) : QVariant(QMetaType(QMetaType::LongLong)));
+    const auto display = event.track.persistedDisplayFields();
+    const bool droppedDuration = event.track.durationMs > 0 && display.durationMs <= 0;
+    const qint64 persistedDurationMs = droppedDuration ? 0 : event.durationMs;
+    const double persistedCompletion = droppedDuration ? -1.0 : event.completion;
     query.addBindValue(event.playedMs);
-    query.addBindValue(event.durationMs > 0 ? QVariant(event.durationMs) : QVariant(QMetaType(QMetaType::LongLong)));
+    query.addBindValue(persistedDurationMs > 0 ? QVariant(persistedDurationMs) : QVariant(QMetaType(QMetaType::LongLong)));
     // completion < 0 encodes "duration unknown" and is stored as SQL NULL.
-    query.addBindValue(event.completion >= 0.0 ? QVariant(event.completion) : QVariant(QMetaType(QMetaType::Double)));
+    query.addBindValue(persistedCompletion >= 0.0 ? QVariant(persistedCompletion) : QVariant(QMetaType(QMetaType::Double)));
     query.addBindValue(event.outcome);
     query.addBindValue(event.userInitiated ? 1 : 0);
     query.addBindValue(event.source);

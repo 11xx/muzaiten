@@ -136,11 +136,12 @@ void AppCore::recordSelectedListen(const Track &track, qint64 startedAt, const Q
     setMember(at, "precision", stringValue("second"));
     setMember(at, "anchor", stringValue("start"));
     command.at = encodeRecord(at);
+    const auto displayFields = track.persistedDisplayFields();
     auto display = object();
-    setMember(display, "title", stringValue(track.title.toStdString()));
-    setMember(display, "artist", stringValue(track.artistName.toStdString()));
-    setMember(display, "album", stringValue(track.albumTitle.toStdString()));
-    setMember(display, "duration_ms", Value{static_cast<std::uint64_t>(std::max<qint64>(0, track.durationMs))});
+    setMember(display, "title", stringValue(displayFields.title.toStdString()));
+    setMember(display, "artist", stringValue(displayFields.artistName.toStdString()));
+    setMember(display, "album", stringValue(displayFields.albumTitle.toStdString()));
+    setMember(display, "duration_ms", Value{static_cast<std::uint64_t>(std::max<qint64>(0, displayFields.durationMs))});
     command.display = encodeRecord(display);
     const auto core = CoreStore::open(m_selectedHistory->corePath());
     if (core) {

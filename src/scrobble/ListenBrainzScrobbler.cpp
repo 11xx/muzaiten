@@ -28,12 +28,14 @@ constexpr qint64 kTrackStartPlayingNowMinSecs = 10;
 
 QString trackTitle(const Track &track)
 {
-    return track.title.trimmed().isEmpty() ? track.filename : track.title.trimmed();
+    const QString title = track.persistedDisplayFields().title.trimmed();
+    return title.isEmpty() ? track.filename : title;
 }
 
 QString artistName(const Track &track)
 {
-    return track.artistName.trimmed().isEmpty() ? track.albumArtistName.trimmed() : track.artistName.trimmed();
+    const auto display = track.persistedDisplayFields();
+    return display.artistName.trimmed().isEmpty() ? display.albumArtistName.trimmed() : display.artistName.trimmed();
 }
 
 void addStringIfPresent(QJsonObject &object, const QString &key, const QString &value)
@@ -736,19 +738,21 @@ QJsonObject ListenBrainzScrobbler::listenObject(const Track &track, qint64 liste
 
 QJsonObject ListenBrainzScrobbler::metadataObject(const Track &track) const
 {
+    const auto display = track.persistedDisplayFields();
     QJsonObject metadata;
     metadata.insert(QStringLiteral("artist_name"), artistName(track));
     metadata.insert(QStringLiteral("track_name"), trackTitle(track));
-    addStringIfPresent(metadata, QStringLiteral("release_name"), track.albumTitle);
+    addStringIfPresent(metadata, QStringLiteral("release_name"), display.albumTitle);
     metadata.insert(QStringLiteral("additional_info"), additionalInfoObject(track));
     return metadata;
 }
 
 QJsonObject ListenBrainzScrobbler::additionalInfoObject(const Track &track) const
 {
+    const auto display = track.persistedDisplayFields();
     QJsonObject additionalInfo;
-    if (!track.artistName.trimmed().isEmpty()) {
-        additionalInfo.insert(QStringLiteral("artist_names"), QJsonArray{track.artistName.trimmed()});
+    if (!display.artistName.trimmed().isEmpty()) {
+        additionalInfo.insert(QStringLiteral("artist_names"), QJsonArray{display.artistName.trimmed()});
     }
     addArrayIfPresent(additionalInfo, QStringLiteral("artist_mbids"), track.musicBrainz.artistId);
     addStringIfPresent(additionalInfo, QStringLiteral("release_mbid"), track.musicBrainz.releaseId);
@@ -758,8 +762,8 @@ QJsonObject ListenBrainzScrobbler::additionalInfoObject(const Track &track) cons
     if (track.trackNumber > 0) {
         additionalInfo.insert(QStringLiteral("tracknumber"), QString::number(track.trackNumber));
     }
-    if (track.durationMs > 0) {
-        additionalInfo.insert(QStringLiteral("duration_ms"), track.durationMs);
+    if (display.durationMs > 0) {
+        additionalInfo.insert(QStringLiteral("duration_ms"), display.durationMs);
     }
     additionalInfo.insert(QStringLiteral("media_player"), QStringLiteral("muzaiten"));
     additionalInfo.insert(QStringLiteral("submission_client"), QStringLiteral("muzaiten"));

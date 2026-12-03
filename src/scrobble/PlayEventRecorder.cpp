@@ -148,13 +148,14 @@ void PlayEventRecorder::finalizeOpenEvent(const QString &outcome)
     const qint64 now = m_msecsNow();
     const qint64 played = playedMs(now);
 
+    const auto display = m_track.persistedDisplayFields();
     ListenHistoryStore::PlayEvent event;
     event.startedAtSecs = m_startedAtMs / 1000;
     event.endedAtSecs = now / 1000;
     event.playedMs = played;
-    event.durationMs = m_track.durationMs;
-    event.completion = m_track.durationMs > 0
-        ? std::min(1.0, static_cast<double>(played) / static_cast<double>(m_track.durationMs))
+    event.durationMs = display.durationMs;
+    event.completion = display.durationMs > 0
+        ? std::min(1.0, static_cast<double>(played) / static_cast<double>(display.durationMs))
         : -1.0;
     event.outcome = outcome;
     event.userInitiated = m_userInitiated;

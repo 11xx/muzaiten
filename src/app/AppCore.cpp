@@ -2328,8 +2328,12 @@ void AppCore::setupMprisWiring()
         const qint64 dur = m_playback->duration();
         m_mpris->setDurationMs(dur);
         if (dur > 0) {
-            if (m_listenTracker) m_listenTracker->updateDuration(dur);
             if (m_player) m_player->backfillCurrentTrackDuration(dur);
+            if (m_listenTracker) {
+                const bool accountDuration = m_player
+                    && (m_player->currentTrack().extensionAccountDisplayMask & Track::AccountDisplayDuration) != 0;
+                m_listenTracker->updateDuration(dur, accountDuration);
+            }
         }
     });
 }
@@ -2461,7 +2465,12 @@ void AppCore::admitPlaybackFingerprintEvidence(const QString &mediaUri, quint32 
     } else {
         return;
     }
-    if (track.durationMs <= 0) track.durationMs = static_cast<qint64>(durationMs);
+    if (track.durationMs <= 0) {
+        track.durationMs = static_cast<qint64>(durationMs);
+        if (track.isPublicExtensionListing() && !m_player->activeSource().connectionId.isEmpty()) {
+            track.extensionAccountDisplayMask |= Track::AccountDisplayDuration;
+        }
+    }
 
     const QPointer<AppCore> guard(this);
     admitExtensionTracks(this, {track},
@@ -6237,13 +6246,11 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
     }
     if (!isExtensionMedia(routed.path)) return;
     // Playback metadata backfill can originate from an account-authenticated stream resolution;
-    // never prime a public cache key from it, and strip account-provenance display fields before
-    // public observation/enrichment.
-    if (explicitPublicListing) {
-        routed = routed.withoutAccountDisplayMetadata();
-    } else {
+    // never prime a public cache key from it, and read display fields through persistedDisplayFields().
+    if (!explicitPublicListing) {
         rememberExtensionTrackMetadata(routed);
     }
+    const auto display = routed.persistedDisplayFields();
     if (!m_selectedHistory || !m_catalogueOwner || !m_extensions) return;
 
     const auto ref = MediaRef::fromUri(routed.path);
@@ -6300,8 +6307,8 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
     }
 
     if (explicitPublicListing && track.hasAccountDisplayMetadata()
-        && routed.title.isEmpty() && routed.artistName.isEmpty() && routed.date.isEmpty()
-        && routed.isrc.isEmpty() && routed.durationMs <= 0) {
+        && display.title.isEmpty() && display.artistName.isEmpty() && routed.date.isEmpty()
+        && routed.isrc.isEmpty() && display.durationMs <= 0) {
         return;
     }
 
@@ -6335,9 +6342,9 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
         };
     }
     const QString ownerKeyStr = (enrichOwner && enrichOwner->valid()) ? enrichOwner->cacheKey() : routed.path;
-    const QString key = ownerKeyStr + QLatin1Char('|') + routed.title
-        + QLatin1Char('|') + routed.artistName + QLatin1Char('|') + routed.date + QLatin1Char('|')
-        + QString::number(routed.durationMs) + QLatin1Char('|') + routed.isrc;
+    const QString key = ownerKeyStr + QLatin1Char('|') + display.title
+        + QLatin1Char('|') + display.artistName + QLatin1Char('|') + routed.date + QLatin1Char('|')
+        + QString::number(display.durationMs) + QLatin1Char('|') + routed.isrc;
     if (m_enrichedExtensionObservationKeys.contains(key)) return;
     if (m_enrichedExtensionObservationKeys.size() >= 2000) {
         m_enrichedExtensionObservationKeys.clear();
@@ -6463,10 +6470,8 @@ void AppCore::rememberExtensionTrackMetadata(const Track &rawTrack)
     const auto ownerKey = extensionTrackOwnerKey(rawTrack, routing.get());
     if (!ownerKey || !ownerKey->valid()) return;
     // Never seed a public metadata cache entry from display fields carrying account provenance.
-    const Track cleanTrack = (ownerKey->isPublic() && rawTrack.hasAccountDisplayMetadata())
-        ? rawTrack.withoutAccountDisplayMetadata()
-        : rawTrack;
-    const Track &track = cleanTrack;
+    const auto display = rawTrack.persistedDisplayFields();
+    const Track &track = rawTrack;
     const QString cacheKey = ownerKey->cacheKey();
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     auto &entry = m_extensionTrackMetaCache[cacheKey];
@@ -6477,11 +6482,11 @@ void AppCore::rememberExtensionTrackMetadata(const Track &rawTrack)
             changed = true;
         }
     };
-    if (entry.title.isEmpty() && !track.title.isEmpty()) { entry.title = track.title; changed = true; }
-    if (entry.artist.isEmpty() && !track.artistName.isEmpty()) { entry.artist = track.artistName; changed = true; }
-    if (entry.album.isEmpty() && !track.albumTitle.isEmpty()) { entry.album = track.albumTitle; changed = true; }
+    if (entry.title.isEmpty() && !display.title.isEmpty()) { entry.title = display.title; changed = true; }
+    if (entry.artist.isEmpty() && !display.artistName.isEmpty()) { entry.artist = display.artistName; changed = true; }
+    if (entry.album.isEmpty() && !display.albumTitle.isEmpty()) { entry.album = display.albumTitle; changed = true; }
     takeStr(entry.date, track.date.trimmed());
-    if (entry.durationMs <= 0 && track.durationMs > 0) { entry.durationMs = track.durationMs; changed = true; }
+    if (entry.durationMs <= 0 && display.durationMs > 0) { entry.durationMs = display.durationMs; changed = true; }
     if (entry.trackNumber <= 0 && track.trackNumber > 0) { entry.trackNumber = track.trackNumber; changed = true; }
     if (entry.albumKey.isEmpty() && !track.extensionAlbumKey.isEmpty()) { entry.albumKey = track.extensionAlbumKey; changed = true; }
     if (entry.artistKey.isEmpty() && !track.extensionArtistKey.isEmpty()) { entry.artistKey = track.extensionArtistKey; changed = true; }
@@ -6514,7 +6519,7 @@ void AppCore::rememberExtensionTrackMetadata(const Track &rawTrack)
         const QString albCacheKey = extensionAlbumCacheKey(*ownerKey, track.extensionAlbumKey);
         auto &alb = m_extensionAlbumMetaCache[albCacheKey];
         bool albChanged = false;
-        if (alb.title.isEmpty() && !track.albumTitle.isEmpty()) { alb.title = track.albumTitle; albChanged = true; }
+        if (alb.title.isEmpty() && !display.albumTitle.isEmpty()) { alb.title = display.albumTitle; albChanged = true; }
         if (!track.date.trimmed().isEmpty()
             && (alb.date.isEmpty() || track.date.trimmed().size() > alb.date.size())) {
             alb.date = track.date.trimmed();

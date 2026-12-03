@@ -172,13 +172,14 @@ FailureAction scrobbleFailureAction(const Response &response, bool networkError)
 
 QString trackTitle(const Track &track)
 {
-    return track.title.trimmed();
+    return track.persistedDisplayFields().title.trimmed();
 }
 
 QString artistName(const Track &track)
 {
-    const QString artist = track.artistName.trimmed();
-    return artist.isEmpty() ? track.albumArtistName.trimmed() : artist;
+    const auto display = track.persistedDisplayFields();
+    const QString artist = display.artistName.trimmed();
+    return artist.isEmpty() ? display.albumArtistName.trimmed() : artist;
 }
 
 bool hasMinimumMetadata(const Track &track)
@@ -188,21 +189,25 @@ bool hasMinimumMetadata(const Track &track)
 
 bool isKnownTooShortToScrobble(const Track &track)
 {
-    return track.durationMs > 0 && track.durationMs <= minimumDurationMs;
+    const qint64 durationMs = track.persistedDisplayFields().durationMs;
+    return durationMs > 0 && durationMs <= minimumDurationMs;
 }
 
 Scrobble scrobbleFromTrack(const Track &track, qint64 timestamp)
 {
+    const auto display = track.persistedDisplayFields();
     Scrobble scrobble;
-    scrobble.artist = artistName(track);
-    scrobble.track = trackTitle(track);
+    scrobble.artist = display.artistName.trimmed().isEmpty()
+        ? display.albumArtistName.trimmed()
+        : display.artistName.trimmed();
+    scrobble.track = display.title.trimmed();
     scrobble.timestamp = timestamp;
-    scrobble.album = track.albumTitle.trimmed();
-    scrobble.albumArtist = track.albumArtistName.trimmed();
+    scrobble.album = display.albumTitle.trimmed();
+    scrobble.albumArtist = display.albumArtistName.trimmed();
     scrobble.trackNumber = track.trackNumber;
     scrobble.mbid = track.musicBrainz.recordingId.trimmed().isEmpty() ? track.musicBrainz.trackId.trimmed() : track.musicBrainz.recordingId.trimmed();
-    if (track.durationMs > 0) {
-        scrobble.durationSecs = static_cast<int>(track.durationMs / 1000);
+    if (display.durationMs > 0) {
+        scrobble.durationSecs = static_cast<int>(display.durationMs / 1000);
     }
     return scrobble;
 }
