@@ -2692,7 +2692,7 @@ void LocalFileExplorerTest::selectedSearch()
         QTRY_COMPARE(rescanned.size(), 1);
         const auto staleTrack = rescanned.takeFirst().at(0).value<Track>();
         desktop.window()->setFocus();
-        QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
+        QVERIFY(triggerShortcut(desktop.window(), u"3"_s));
         QVERIFY(QFile::rename(file, file + u".held"_s));
         QVERIFY(taggedAudio(file, nullptr, "Replacement", "1/1", "1/1"));
         QVERIFY(choosePlaylist([&] { search->addToPlaylistRequested({staleTrack}); }, u"Core renamed"_s));
@@ -3167,7 +3167,7 @@ void LocalFileExplorerTest::corePlaylistLazyLoading()
 
     desktop.showWindow();
     desktop.window()->resize(960, 480);
-    QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
+    QVERIFY(triggerShortcut(desktop.window(), u"3"_s));
     auto *playlistView = desktop.window()->findChild<PlaylistView *>();
     QVERIFY(playlistView);
     auto *playlistList = playlistView->findChild<QListWidget *>(u"PlaylistList"_s);
@@ -3602,7 +3602,7 @@ void LocalFileExplorerTest::playlistOriginalCandidates()
     QVERIFY2(error.isEmpty(), qPrintable(error));
     QVERIFY(!playlistId.isEmpty() && !occurrenceId.isEmpty());
     desktop.showWindow();
-    QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
+    QVERIFY(triggerShortcut(desktop.window(), u"3"_s));
     auto *playlist = desktop.window()->findChild<PlaylistView *>();
     QVERIFY(playlist);
     auto *table = playlist->findChild<QTableView *>(u"PlaylistItemTable"_s);
@@ -5475,7 +5475,7 @@ void LocalFileExplorerTest::portableImportDesktop()
         QTRY_COMPARE(desktop.client()->player()->queue().size(), 1);
         const auto queued = desktop.client()->player()->queue().front();
         desktop.showWindow();
-        QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
+        QVERIFY(triggerShortcut(desktop.window(), u"3"_s));
         auto *view = desktop.window()->findChild<PlaylistView *>();
         QVERIFY(view);
         auto *list = view->findChild<QListWidget *>(u"PlaylistList"_s);
@@ -5655,7 +5655,7 @@ void LocalFileExplorerTest::legacyPlaylistIngress()
     NavigationFixture desktop({}, RuntimeHost::Mode::Threaded);
     QVERIFY2(desktop.start(), qPrintable(desktop.startupError()));
     desktop.showWindow();
-    QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
+    QVERIFY(triggerShortcut(desktop.window(), u"3"_s));
     auto *view = desktop.window()->findChild<PlaylistView *>();
     QVERIFY(view);
     auto *list = view->findChild<QListWidget *>(u"PlaylistList"_s);
@@ -7768,7 +7768,7 @@ void LocalFileExplorerTest::coreQueueDesktop()
         QVERIFY2(error.isEmpty(), qPrintable(error));
 
         desktop.showWindow();
-        QVERIFY(triggerShortcut(desktop.window(), u"5"_s));
+        QVERIFY(triggerShortcut(desktop.window(), u"3"_s));
         auto *view = desktop.window()->findChild<PlaylistView *>();
         QVERIFY(view);
         view->selectCoreOccurrence(playlist, {});
@@ -7838,7 +7838,7 @@ void LocalFileExplorerTest::coreQueueDesktop()
     const auto named = reopened.client()->queueSnapshots().value(u"saved"_s).toArray().at(0).toObject();
     const auto savedId = named.value(u"id"_s).toString();
     reopened.showWindow();
-    QVERIFY(triggerShortcut(reopened.window(), u"5"_s));
+    QVERIFY(triggerShortcut(reopened.window(), u"3"_s));
     auto *view = reopened.window()->findChild<PlaylistView *>();
     QVERIFY(view);
     const auto *list = view->findChild<QListWidget *>(u"PlaylistList"_s);
@@ -8194,7 +8194,7 @@ void LocalFileExplorerTest::coreQueueRatingsAndLegacyPaths()
     }
 
     reopened.showWindow();
-    QVERIFY(triggerShortcut(reopened.window(), u"5"_s));
+    QVERIFY(triggerShortcut(reopened.window(), u"3"_s));
     auto *view = reopened.window()->findChild<PlaylistView *>();
     QVERIFY(view);
     view->applyViewSettingsJson(QStringLiteral(R"({"unfoldedQueueGroups":["manual"]})"));
