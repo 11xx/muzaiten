@@ -6300,6 +6300,7 @@ void AppCore::pumpExtensionQueueBackfill()
     }
     if (readyConnections.isEmpty()) return;
 
+    const auto routing = m_extensions->serviceRouting();
     const auto &queue = m_player->queue();
     QStringList ytmBatchIds;
     QStringList ytmBatchAttemptKeys;
@@ -6331,7 +6332,8 @@ void AppCore::pumpExtensionQueueBackfill()
             continue;
         }
 
-        const QString service = ref->extensionId;
+        const QString primary = routing ? routing->primaryService(ref->extensionId) : QString{};
+        const QString service = primary.isEmpty() ? ref->extensionId : primary;
         if (!t.extensionAlbumKey.isEmpty()) {
             const QString attemptKey = QStringLiteral("alb|") + ref->extensionId + QLatin1Char('|')
                 + activeConnId + QLatin1Char('|') + t.extensionAlbumKey;
@@ -6352,10 +6354,12 @@ void AppCore::pumpExtensionQueueBackfill()
         for (const QString &key : ytmBatchAttemptKeys) {
             m_extensionBackfillAttempted.insert(key);
         }
+        const QString ytmId = QStringLiteral("org.muzaiten.ytm");
+        const QString ytmPrimary = routing ? routing->primaryService(ytmId) : QString{};
         chosen = PendingBackfillJob{
-            QStringLiteral("org.muzaiten.ytm"),
-            readyConnections.value(QStringLiteral("org.muzaiten.ytm")).id,
-            QStringLiteral("ytm"),
+            ytmId,
+            readyConnections.value(ytmId).id,
+            ytmPrimary.isEmpty() ? QStringLiteral("ytm") : ytmPrimary,
             {},
             QStringLiteral("batch:") + ytmBatchIds.join(QLatin1Char(',')),
             {}
@@ -6377,10 +6381,23 @@ void AppCore::pumpExtensionQueueBackfill()
 
     const bool isRelease = !chosen->albumKey.isEmpty();
     const bool isBatch = !isRelease && chosen->itemKey.startsWith(QLatin1String("batch:"));
-    const Reference queryRef = isRelease
-        ? Reference{chosen->service, QStringLiteral("release"), chosen->albumKey}
-        : Reference{chosen->service, QStringLiteral("recording"), chosen->itemKey};
-    const SubjectKind queryKind = isRelease ? SubjectKind::Release : SubjectKind::Recording;
+    Reference queryRef;
+    SubjectKind queryKind = SubjectKind::Recording;
+    if (isRelease) {
+        const auto relDecl = routing ? routing->serviceItem(chosen->extensionId, QStringLiteral("release")) : std::nullopt;
+        queryRef = relDecl
+            ? Reference{relDecl->service, relDecl->item, chosen->albumKey}
+            : Reference{chosen->service, QStringLiteral("release"), chosen->albumKey};
+        queryKind = SubjectKind::Release;
+    } else {
+        const auto playDecl = routing ? routing->playableServiceItem(chosen->extensionId) : std::nullopt;
+        queryRef = playDecl
+            ? Reference{playDecl->service, playDecl->item, chosen->itemKey}
+            : Reference{chosen->service, QStringLiteral("recording"), chosen->itemKey};
+        queryKind = (playDecl && playDecl->subjectKind == QLatin1String("track"))
+            ? SubjectKind::Track
+            : SubjectKind::Recording;
+    }
     const QString extId = chosen->extensionId;
     const QString connId = connIt.value().id;
     const QPointer<AppCore> guard(this);
@@ -7357,4 +7374,24 @@ muzaiten::runtime::SourceDecisions AppCore::playbackSources(const muzaiten::runt
     Q_ASSERT(thread() == QThread::currentThread());
     const auto index = m_catalogueOwner ? m_catalogueOwner->sourceIndex() : nullptr;
     return muzaiten::runtime::decideSources(index, window, availability, preferences);
+}
+
+muzaiten::runtime::SourceAvailability AppCore::serviceAvailability(const muzaiten::runtime::SourceWindow &window,
+    muzaiten::runtime::SourceAvailability base) const
+{
+    Q_ASSERT(thread() == QThread::currentThread());
+    const auto index = m_catalogueOwner ? m_catalogueOwner->sourceIndex() : nullptr;
+    const auto routing = serviceRouting();
+    return muzaiten::runtime::populateServiceAvailability(index, window, *routing, std::move(base));
+}
+
+muzaiten::runtime::SourceDecisions AppCore::playbackSources(const muzaiten::runtime::SourceWindow &window,
+    const muzaiten::runtime::SourcePreferences &preferences) const
+{
+    return playbackSources(window, serviceAvailability(window), preferences);
+}
+
+std::shared_ptr<const ServiceRoutingTable> AppCore::serviceRouting() const
+{
+    return m_extensions ? m_extensions->serviceRouting() : ServiceRoutingTable::empty();
 }

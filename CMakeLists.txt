@@ -910,6 +910,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/extensions/ExtensionOutbox.cpp
     src/extensions/ExtensionProcess.cpp
     src/extensions/ExtensionTypes.cpp
+    src/extensions/ServiceRouting.cpp
 )
 
 set(MUZAITEN_ARTWORK_SOURCES src/scanner/ArtworkCache.cpp)

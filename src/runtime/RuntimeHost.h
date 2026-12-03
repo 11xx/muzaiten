@@ -9,6 +9,7 @@
 #include "runtime/RatingSyncService.h"
 #include "runtime/AnalysisService.h"
 #include "extensions/ExtensionArtwork.h"
+#include "extensions/ServiceRouting.h"
 
 
 #include <QPointer>
@@ -41,6 +42,7 @@ struct RuntimeEnvironment {
     std::shared_ptr<const muzaiten::domain::CorePath> localCatalogue = {};
     std::shared_ptr<const muzaiten::domain::HistoryPath> selectedHistory = {};
     ScrobbleDeliveryPath scrobbleDelivery = {};
+    std::shared_ptr<const ServiceRoutingTable> serviceRouting = ServiceRoutingTable::empty();
 };
 Q_DECLARE_METATYPE(RuntimeEnvironment)
 
@@ -104,6 +106,7 @@ signals:
     void environmentReady(RuntimeEnvironment environment);
     void playerEvent(QString event, Track track, QString detail);
     void extensionsChanged();
+    void serviceRoutingChanged(std::shared_ptr<const ServiceRoutingTable> routing);
     void catalogueUpdated(ExtensionCatalogue::Update update);
     void catalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
     void playbackArtworkReady(ExtensionArtwork::PlaybackImage image);

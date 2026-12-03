@@ -1179,6 +1179,10 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     };
     connect(m_playerBar, &PlayerBar::extensionsMenuAboutToShow, this, refreshExtensions);
     connect(m_core, &CoreClient::extensionsChanged, this, refreshExtensions);
+    connect(m_core, &CoreClient::serviceRoutingChanged, this, [this](std::shared_ptr<const ServiceRoutingTable> routing) {
+        if (m_libraryReader) m_libraryReader->setServiceRouting(std::move(routing));
+        if (m_playlistView) m_playlistView->reloadPlaylists();
+    });
     connect(m_playerBar, &PlayerBar::extensionDestinationRequested, this, &MainWindow::openCatalogue);
     connect(m_playerBar, &PlayerBar::manageExtensionsRequested, this, [this] {
         auto *dialog = new ExtensionsDialog(m_core, this);

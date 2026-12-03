@@ -128,6 +128,10 @@ public:
     const QJsonObject &queueSnapshots() const { return m_queueSnapshots; }
     const PlayerSnapshot &snapshot() const { return m_snapshot; }
     const RuntimeEnvironment &environment() const { return m_environment; }
+    std::shared_ptr<const ServiceRoutingTable> serviceRouting() const
+    {
+        return m_serviceRouting ? m_serviceRouting : ServiceRoutingTable::empty();
+    }
     bool isReady() const { return m_ready; }
     bool radioLoading() const { return m_snapshot.radioLoading; }
     bool dynamicQueueHasMore() const { return m_snapshot.dynamicQueueHasMore; }
@@ -258,6 +262,7 @@ signals:
     void featureIndexMaintenanceFinished();
     void ready(); void environmentReady(RuntimeEnvironment environment);
     void extensionsChanged(); void servicesChanged();
+    void serviceRoutingChanged(std::shared_ptr<const ServiceRoutingTable> routing);
     void catalogueUpdated(ExtensionCatalogue::Update update);
     void catalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
     void playbackArtworkReady(ExtensionArtwork::PlaybackImage image);
@@ -281,6 +286,7 @@ private:
     QJsonObject m_queueSnapshots;
     QHash<QString, ScrobbleRemovalStatus> m_scrobbleRemovals;
     RuntimeEnvironment m_environment;
+    std::shared_ptr<const ServiceRoutingTable> m_serviceRouting = ServiceRoutingTable::empty();
     Async::RequestId m_nextRequest = 0;
     bool m_ready = false;
 };

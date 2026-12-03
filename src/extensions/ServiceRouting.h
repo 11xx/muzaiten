@@ -1,0 +1,80 @@
+#pragma once
+
+#include "core/MediaRef.h"
+#include "extensions/ExtensionTypes.h"
+
+#include <QHash>
+#include <QMetaType>
+#include <QString>
+#include <QStringList>
+#include <QVector>
+#include <memory>
+#include <optional>
+
+struct ExtensionRouteEntry {
+    QString id;
+    QString name;
+    bool valid = false;
+    bool enabled = false;
+    bool declaresMediaResolve = false;
+    bool grantedMediaResolve = false;
+    QStringList services;
+    QVector<ExtensionServiceItem> serviceItems;
+    QString activeConnectionId;
+
+    bool isEligibleForPlayback() const { return valid && enabled && grantedMediaResolve; }
+    bool isDisabledPlaybackProvider() const { return valid && declaresMediaResolve && !isEligibleForPlayback(); }
+    QString primaryService() const { return services.isEmpty() ? QString{} : services.first(); }
+    std::optional<ExtensionServiceItem> serviceItemFor(QStringView subjectKind) const;
+    std::optional<ExtensionServiceItem> playableServiceItem() const;
+    bool operator==(const ExtensionRouteEntry &) const = default;
+};
+
+struct ServiceRouteResult {
+    enum class Status { Routed, Ambiguous, ExtensionDisabled, NoProvider };
+    Status status = Status::NoProvider;
+    QString extensionId;
+    QString service;
+    QString uri;
+    QStringList candidates;
+    QString message;
+    bool operator==(const ServiceRouteResult &) const = default;
+};
+
+// Immutable snapshot of manifest-declared service routing built by ExtensionHost.
+class ServiceRoutingTable final {
+public:
+    static inline const QString settingPrefix = QStringLiteral("extensions.serviceRoute.");
+
+    static std::shared_ptr<const ServiceRoutingTable> empty();
+    static std::shared_ptr<const ServiceRoutingTable> build(
+        QVector<ExtensionRouteEntry> extensions,
+        QHash<QString, QString> preferredRoutes = {});
+
+    ServiceRouteResult routePublicListing(const QString &service, const QString &key) const;
+    ServiceRouteResult routeAccountListing(const QString &service, const QString &key,
+                                           const QString &owningExtensionId = {},
+                                           const QString &instance = {}) const;
+
+    std::optional<ExtensionRouteEntry> extension(const QString &extensionId) const;
+    QString primaryService(const QString &extensionId) const;
+    QStringList declaredServices(const QString &extensionId) const;
+    std::optional<ExtensionServiceItem> serviceItem(const QString &extensionId, QStringView subjectKind) const;
+    std::optional<ExtensionServiceItem> playableServiceItem(const QString &extensionId) const;
+    QVector<ExtensionRouteEntry> eligibleProviders(const QString &service) const;
+    QString preferredExtension(const QString &service) const;
+
+    bool operator==(const ServiceRoutingTable &other) const;
+
+private:
+    ServiceRouteResult routeToSpecificExtension(const QString &extensionId, const QString &service,
+                                                const QString &key) const;
+
+    QVector<ExtensionRouteEntry> m_extensions;
+    QHash<QString, qsizetype> m_extensionIndex;
+    QHash<QString, QVector<qsizetype>> m_eligibleByService;
+    QHash<QString, QVector<qsizetype>> m_disabledByService;
+    QHash<QString, QString> m_preferredRoutes;
+};
+
+Q_DECLARE_METATYPE(std::shared_ptr<const ServiceRoutingTable>)

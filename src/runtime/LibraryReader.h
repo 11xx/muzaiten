@@ -25,6 +25,7 @@ class Database;
 class PlaylistDatabase;
 class ListenHistoryStore;
 class FeatureStore;
+class ServiceRoutingTable;
 namespace muzaiten::domain { class CorePath; class HistoryPath; struct PersonalView; }
 
 // Frontend dispatcher. Store references exist only inside a worker callback;
@@ -75,6 +76,8 @@ public:
     };
     void setReadBudgets(ReadBudgets budgets);
     ReadBudgets readBudgets() const;
+    void setServiceRouting(std::shared_ptr<const ServiceRoutingTable> routing);
+    std::shared_ptr<const ServiceRoutingTable> serviceRouting() const;
 
     struct DirectoryRows {
         QStringList directories;

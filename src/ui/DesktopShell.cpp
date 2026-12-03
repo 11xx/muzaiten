@@ -111,6 +111,8 @@ void DesktopShell::initializeFrontend()
                                       environment.historyPath, environment.featuresPath,
                                       environment.selectedHistory, environment.scrobbleDelivery};
     m_reader = new LibraryReader(paths, environment.localCatalogue, this);
+    m_reader->setServiceRouting(m_client->serviceRouting());
+    connect(m_client, &CoreClient::serviceRoutingChanged, m_reader, &LibraryReader::setServiceRouting);
     m_writer = new LibraryWriter(paths, this);
     m_artwork = new ArtworkCache(environment.artworkPath);
     m_storageWarnings = environment.storageWarnings;

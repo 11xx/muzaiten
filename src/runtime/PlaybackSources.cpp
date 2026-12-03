@@ -1,5 +1,7 @@
 #include "runtime/PlaybackSources.h"
 
+#include "extensions/ServiceRouting.h"
+
 #include <algorithm>
 #include <limits>
 
@@ -30,9 +32,14 @@ const ListingRoute *eligibleRoute(const IndexedSource &source, const ListingSour
         const auto bound = routes.bound.find(*connection);
         route = bound != routes.bound.end() && bound->second.connection == *connection ? &bound->second : nullptr;
     }
-    if (!route || route->connection.empty() || route->service != address.service) return nullptr;
-    if (address.accountScoped && (!route->accountMatched
-        || (address.instance && route->listingInstance != address.instance))) return nullptr;
+    if (!route || route->service != address.service) return nullptr;
+    if (address.accountScoped) {
+        if (route->connection.empty() || !route->accountMatched
+            || (address.instance && route->listingInstance != address.instance))
+            return nullptr;
+    } else if (route->connection.empty() && route->extensionId.empty()) {
+        return nullptr;
+    }
     return route;
 }
 
@@ -73,7 +80,10 @@ SourceDecision decide(const std::shared_ptr<const SourceIndex> &index, const Sou
         result.reason = reason;
         result.actual = std::shared_ptr<const IndexedSource>(index, choice.source);
         result.binding = choice.binding;
-        if (choice.route) result.connection = choice.route->connection;
+        if (choice.route) {
+            if (!choice.route->connection.empty()) result.connection = choice.route->connection;
+            if (!choice.route->extensionId.empty()) result.extensionId = choice.route->extensionId;
+        }
     };
 
     Choice original;
@@ -111,6 +121,64 @@ SourceDecision decide(const std::shared_ptr<const SourceIndex> &index, const Sou
     return result;
 }
 
+}
+
+SourceAvailability populateServiceAvailability(
+    const std::shared_ptr<const domain::SourceIndex> &index,
+    const SourceWindow &window,
+    const ServiceRoutingTable &routing,
+    SourceAvailability base)
+{
+    if (!index) return base;
+    for (const auto &slot : window) {
+        if (!slot) continue;
+        const auto group = index->find(slot->recording);
+        if (!group) continue;
+        for (const auto &source : group->sources) {
+            const auto *address = std::get_if<domain::ListingSourceAddress>(&source.address);
+            if (!address) continue;
+            if (base.listings.contains(source.accepted.id)) continue;
+
+            const QString service = QString::fromStdString(address->service);
+            const QString key = QString::fromStdString(address->key);
+            if (!address->accountScoped) {
+                const auto routed = routing.routePublicListing(service, key);
+                if (routed.status != ServiceRouteResult::Status::Routed) continue;
+                const auto ext = routing.extension(routed.extensionId);
+                ListingRoute route;
+                route.service = address->service;
+                route.extensionId = routed.extensionId.toStdString();
+                if (ext && !ext->activeConnectionId.isEmpty())
+                    route.connection = ext->activeConnectionId.toStdString();
+                auto &entry = base.listings[source.accepted.id];
+                entry.preferred = route;
+                if (!route.connection.empty())
+                    entry.bound.emplace(route.connection, route);
+            } else {
+                const QString instance = address->instance ? QString::fromStdString(*address->instance) : QString{};
+                const auto routed = routing.routeAccountListing(service, key, {}, instance);
+                if (routed.status != ServiceRouteResult::Status::Routed) continue;
+                const auto ext = routing.extension(routed.extensionId);
+                if (!ext) continue;
+                // Extract connection segment from "<ext>/<conn>/..." when present.
+                QString instanceConn;
+                const QStringList parts = instance.split(QLatin1Char('/'));
+                if (parts.size() >= 2 && parts.at(0) == ext->id)
+                    instanceConn = parts.at(1);
+                if (instanceConn.isEmpty() || ext->activeConnectionId != instanceConn) continue;
+                ListingRoute route;
+                route.connection = instanceConn.toStdString();
+                route.service = address->service;
+                route.accountMatched = true;
+                route.listingInstance = address->instance;
+                route.extensionId = ext->id.toStdString();
+                auto &entry = base.listings[source.accepted.id];
+                entry.preferred = route;
+                entry.bound.emplace(route.connection, route);
+            }
+        }
+    }
+    return base;
 }
 
 SourceDecisions decideSources(const std::shared_ptr<const domain::SourceIndex> &index, const SourceWindow &window,

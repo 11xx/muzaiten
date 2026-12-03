@@ -64,6 +64,7 @@ class RatingSyncService;
 class AnalysisService;
 class ExtensionHost;
 class HistoryWriter;
+class ServiceRoutingTable;
 class QRandomGenerator;
 class QThread;
 class SettingsStore;
@@ -81,6 +82,11 @@ public:
     muzaiten::runtime::SourceDecisions playbackSources(const muzaiten::runtime::SourceWindow &window,
         const muzaiten::runtime::SourceAvailability &availability,
         const muzaiten::runtime::SourcePreferences &preferences) const;
+    muzaiten::runtime::SourceAvailability serviceAvailability(const muzaiten::runtime::SourceWindow &window,
+        muzaiten::runtime::SourceAvailability base = {}) const;
+    muzaiten::runtime::SourceDecisions playbackSources(const muzaiten::runtime::SourceWindow &window,
+        const muzaiten::runtime::SourcePreferences &preferences) const;
+    std::shared_ptr<const ServiceRoutingTable> serviceRouting() const;
 
     // Runtime-thread mirror of the backfill worker's state, refreshed from its
     // progress/finished/failed signals and published to frontends and IPC.

@@ -8,6 +8,7 @@
 #include <atomic>
 
 #include "extensions/ExtensionTypes.h"
+#include "extensions/ServiceRouting.h"
 #include <QObject>
 #include <chrono>
 #include <functional>
@@ -45,6 +46,8 @@ public:
     ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, QObject *parent = nullptr);
     ~ExtensionHost() override;
     QVector<ExtensionStatus> extensions() const;
+    std::shared_ptr<const ServiceRoutingTable> serviceRouting() const;
+    bool setServiceRoute(const QString &service, const QString &extensionId);
     bool setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog = false,
                     const QStringList &optionalGrants = {});
     void approveUpdate(const QString &id, const QStringList &optionalGrants, bool migrateSession,
@@ -152,6 +155,7 @@ public:
     QJsonObject handleIpc(const QString &command, const QJsonObject &args);
 signals:
     void extensionsChanged();
+    void serviceRoutingChanged(std::shared_ptr<const ServiceRoutingTable> routing);
     void catalogueUpdated(ExtensionCatalogue::Update update);
     void catalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
     void playbackArtworkChanged();

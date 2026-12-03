@@ -14,6 +14,7 @@
 
 class CoreClient;
 class ArtworkCache;
+class ServiceRoutingTable;
 class CatalogueTrackTable;
 struct CatalogueTrackRow;
 class QFrame;
@@ -48,6 +49,10 @@ public:
     void resumeOrOpen(const ExtensionStatus &extension, const ExtensionDestination &fallbackDestination);
     void openItemDetail(const ExtensionStatus &extension, ExtensionCatalogue::SubjectKind kind,
                         const QString &itemKey, const QString &displayTitle = {});
+    static ExtensionCatalogue::Reference detailReferenceForItem(
+        const ExtensionStatus &extension, const ServiceRoutingTable *routing,
+        ExtensionCatalogue::SubjectKind kind, const QString &itemKey,
+        bool *hasDeclaredServiceOut = nullptr);
     const QString &activeExtensionId() const { return m_extension; }
     void refreshTheme();
     void setExtensions(const QVector<ExtensionStatus> &extensions);

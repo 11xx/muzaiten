@@ -243,6 +243,7 @@ RuntimeHost::RuntimeHost(QObject *parent) : RuntimeHost(Mode::Threaded, {}, pare
 RuntimeHost::RuntimeHost(Mode mode, BackendFactory factory, QObject *parent)
     : QObject(parent), m_state(std::make_shared<State>()), m_mode(mode), m_backendFactory(std::move(factory))
 {
+    qRegisterMetaType<std::shared_ptr<const ServiceRoutingTable>>("std::shared_ptr<const ServiceRoutingTable>");
 }
 
 RuntimeHost::~RuntimeHost()
@@ -341,6 +342,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     if (receiver) emit receiver->scrobbleSubmissionFailed(ScrobbleDestinationConfig::lastFmId(), message);
                 }, Qt::QueuedConnection);
             QObject::connect(core.extensionHost(), &ExtensionHost::extensionsChanged, host, &RuntimeHost::extensionsChanged, Qt::QueuedConnection);
+            QObject::connect(core.extensionHost(), &ExtensionHost::serviceRoutingChanged, host, &RuntimeHost::serviceRoutingChanged, Qt::QueuedConnection);
             QObject::connect(core.extensionHost(), &ExtensionHost::catalogueUpdated, host, &RuntimeHost::catalogueUpdated, Qt::QueuedConnection);
             QObject::connect(core.extensionHost(), &ExtensionHost::catalogueArtworkUpdated, host,
                              &RuntimeHost::catalogueArtworkUpdated, Qt::QueuedConnection);
@@ -393,7 +395,8 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 generation.library(false), pair ? StoreFile{} : generation.playlists(false), core.legacyHistoryFile(), generation.settings(false),
                 generation.features(false), generation.artwork(false), core.storageWarnings(),
                 core.ratingSyncService()->isolated(),
-                pair ? std::make_shared<const CorePath>(pair->corePath()) : nullptr, core.m_selectedHistory, core.m_deliveryPath};
+                pair ? std::make_shared<const CorePath>(pair->corePath()) : nullptr, core.m_selectedHistory, core.m_deliveryPath,
+                core.extensionHost()->serviceRouting()};
             QMetaObject::invokeMethod(host, [receiver, environment = std::move(environment)] {
                 if (receiver) emit receiver->environmentReady(environment);
             }, Qt::QueuedConnection);

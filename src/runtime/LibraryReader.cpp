@@ -14,6 +14,7 @@
 #include "domain/FilePlacementsSql.h"
 #include "domain/HistoryStore.h"
 #include "extensions/CatalogueObservation.h"
+#include "extensions/ServiceRouting.h"
 #include "features/FeatureStore.h"
 #include "musicdata/ReaderRules.h"
 #include "projections/CatalogueCompiler.h"
@@ -214,6 +215,23 @@ struct BudgetState {
         return reindexPending.exchange(false);
     }
 };
+
+struct RoutingState {
+    mutable QMutex mutex;
+    std::shared_ptr<const ServiceRoutingTable> value = ServiceRoutingTable::empty();
+
+    std::shared_ptr<const ServiceRoutingTable> snapshot() const
+    {
+        QMutexLocker lock(&mutex);
+        return value ? value : ServiceRoutingTable::empty();
+    }
+
+    void set(std::shared_ptr<const ServiceRoutingTable> next)
+    {
+        QMutexLocker lock(&mutex);
+        value = next ? std::move(next) : ServiceRoutingTable::empty();
+    }
+};
 }
 
 class LibraryReader::Impl final {
@@ -221,6 +239,7 @@ public:
     Impl(LibraryReader *owner, Paths paths, bool selected)
         : workers(owner, 2, [paths] { return std::make_unique<ReadStores>(paths); })
         , budgets(std::make_shared<BudgetState>())
+        , routing(std::make_shared<RoutingState>())
     {
         if (selected) catalogue = std::make_unique<AsyncStoreWorker<ReadStores>>(owner, 1,
             [paths = std::move(paths)] { return std::make_unique<ReadStores>(paths); });
@@ -228,6 +247,7 @@ public:
     AsyncStoreWorker<ReadStores> workers;
     std::unique_ptr<AsyncStoreWorker<ReadStores>> catalogue;
     std::shared_ptr<BudgetState> budgets;
+    std::shared_ptr<RoutingState> routing;
 };
 
 LibraryReader::LibraryReader(Paths paths, QObject *parent)
@@ -248,6 +268,16 @@ void LibraryReader::setReadBudgets(ReadBudgets budgets)
 LibraryReader::ReadBudgets LibraryReader::readBudgets() const
 {
     return m_impl->budgets->snapshot();
+}
+
+void LibraryReader::setServiceRouting(std::shared_ptr<const ServiceRoutingTable> routing)
+{
+    m_impl->routing->set(std::move(routing));
+}
+
+std::shared_ptr<const ServiceRoutingTable> LibraryReader::serviceRouting() const
+{
+    return m_impl->routing->snapshot();
 }
 
 QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int limit) const
@@ -1252,9 +1282,10 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
     Q_ASSERT(m_catalogue);
     auto snapshot = std::make_shared<PlaylistSnapshot>();
     m_impl->workers.submitCancellable(context, revision,
-        [path = m_catalogue, budgets = m_impl->budgets, snapshot, playlist = std::move(playlist), includeItems](ReadStores &owned, const auto &cancelled) {
+        [path = m_catalogue, budgets = m_impl->budgets, routing = m_impl->routing, snapshot, playlist = std::move(playlist), includeItems](ReadStores &owned, const auto &cancelled) {
             using namespace muzaiten::musicdata;
             const auto limits = budgets->snapshot();
+            const auto serviceRouting = routing->snapshot();
             const auto text = [](const Value &body, std::string_view key) {
                 const auto value = textMember(body, key);
                 return QString::fromUtf8(value.data(), value.size());
@@ -1469,6 +1500,82 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                         QStringLiteral("core_playlists"));
                 if (cancelled()) return;
 
+                const auto failureFromRoute = [](const ServiceRouteResult &route) {
+                    ListingRouteFailure failure;
+                    switch (route.status) {
+                    case ServiceRouteResult::Status::Ambiguous:
+                        failure.kind = ListingRouteFailure::Kind::Ambiguous;
+                        break;
+                    case ServiceRouteResult::Status::ExtensionDisabled:
+                        failure.kind = ListingRouteFailure::Kind::ExtensionDisabled;
+                        break;
+                    case ServiceRouteResult::Status::NoProvider:
+                        failure.kind = ListingRouteFailure::Kind::NoProvider;
+                        break;
+                    case ServiceRouteResult::Status::Routed:
+                        failure.kind = ListingRouteFailure::Kind::None;
+                        break;
+                    }
+                    failure.service = route.service;
+                    failure.extensionId = route.extensionId;
+                    failure.candidates = route.candidates;
+                    failure.message = route.message;
+                    return failure;
+                };
+                const auto failurePriority = [](ServiceRouteResult::Status status) {
+                    switch (status) {
+                    case ServiceRouteResult::Status::Ambiguous: return 3;
+                    case ServiceRouteResult::Status::ExtensionDisabled: return 2;
+                    case ServiceRouteResult::Status::NoProvider: return 1;
+                    case ServiceRouteResult::Status::Routed: return 0;
+                    }
+                    return 0;
+                };
+                const auto routeHeldListing = [&](const QString &listingId) -> std::optional<ServiceRouteResult> {
+                    const auto held = core.find(listingId.toStdString());
+                    if (!held || !*held || (*held)->body.empty()) return std::nullopt;
+                    try {
+                        const auto listingBody = decodeRecord((*held)->body);
+                        const QString service = text(listingBody, "service");
+                        const QString key = text(listingBody, "key");
+                        const QString scope = text(listingBody, "scope");
+                        const QString instance = text(listingBody, "instance");
+                        if (scope == QLatin1String("account")) {
+                            QString ownerExt;
+                            if (const auto owner = core.listingObservationOwner(listingId.toStdString());
+                                owner && *owner && !(*owner)->extension.empty()) {
+                                ownerExt = QString::fromStdString((*owner)->extension);
+                            }
+                            return serviceRouting->routeAccountListing(service, key, ownerExt, instance);
+                        }
+                        if (scope == QLatin1String("public"))
+                            return serviceRouting->routePublicListing(service, key);
+                        return ServiceRouteResult{ServiceRouteResult::Status::NoProvider, {}, service, {}, {},
+                            QStringLiteral("Listing has an unsupported scope.")};
+                    } catch (const CodecError &) {
+                        return std::nullopt;
+                    }
+                };
+                const auto applyRoutedListing = [&](ResolvedSlot &slot, PlaylistItem &item,
+                    const QString &canonicalId, const QString &listingId, const ServiceRouteResult &route) {
+                    slot.track.path = route.uri;
+                    slot.track.title = item.titleSnapshot;
+                    slot.track.artistName = item.artistSnapshot;
+                    slot.track.albumTitle = item.albumSnapshot;
+                    slot.track.durationMs = item.durationMs;
+                    slot.track.extensionListingId = listingId;
+                    LocalCatalogueIdentity identity;
+                    identity.recording = item.recordingId;
+                    identity.observedRecording = item.recordingId;
+                    identity.canonicalRecording = canonicalId.isEmpty() ? item.recordingId : canonicalId;
+                    slot.track.localCatalogue = identity;
+                    item.status = PlaylistItemStatus::Matched;
+                    item.localCatalogue = std::move(identity);
+                    item.trackPath = route.uri;
+                    item.routeIssue = {};
+                    snapshot->tracks.insert(item.occurrenceId, std::move(slot.track));
+                };
+
                 for (auto &slot : resolvedSlots) {
                     auto &item = items[slot.itemIndex];
                     const QString canonicalId = QString::fromStdString(slot.canonical);
@@ -1487,35 +1594,65 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                         item.localFile = slot.track.localFile;
                         item.localCatalogue = slot.track.localCatalogue;
                         item.trackPath = slot.track.path;
+                        item.routeIssue = {};
                         snapshot->tracks.insert(item.occurrenceId, std::move(slot.track));
                     } else if (item.boundSourceId.startsWith(QLatin1String("listing_"))) {
-                        if (const auto held = core.find(item.boundSourceId.toStdString());
-                            held && *held && !(*held)->body.empty()) {
-                            try {
-                                const auto listingBody = decodeRecord((*held)->body);
-                                const QString service = text(listingBody, "service");
-                                const QString key = text(listingBody, "key");
-                                const QString uri = MediaRef{service, key}.toUri();
-                                if (!uri.isEmpty()) {
-                                    slot.track.path = uri;
-                                    slot.track.title = item.titleSnapshot;
-                                    slot.track.artistName = item.artistSnapshot;
-                                    slot.track.albumTitle = item.albumSnapshot;
-                                    slot.track.durationMs = item.durationMs;
-                                    slot.track.extensionListingId = item.boundSourceId;
-                                    LocalCatalogueIdentity identity;
-                                    identity.recording = item.recordingId;
-                                    identity.observedRecording = item.recordingId;
-                                    identity.canonicalRecording = canonicalId.isEmpty() ? item.recordingId : canonicalId;
-                                    slot.track.localCatalogue = identity;
-                                    item.status = PlaylistItemStatus::Matched;
-                                    item.localCatalogue = std::move(identity);
-                                    item.trackPath = uri;
-                                    snapshot->tracks.insert(item.occurrenceId, std::move(slot.track));
-                                }
-                            } catch (const CodecError &) {}
+                        if (const auto routed = routeHeldListing(item.boundSourceId)) {
+                            if (routed->status == ServiceRouteResult::Status::Routed && !routed->uri.isEmpty()) {
+                                applyRoutedListing(slot, item, canonicalId, item.boundSourceId, *routed);
+                            } else {
+                                item.routeIssue = failureFromRoute(*routed);
+                            }
                         }
                         if (item.status != PlaylistItemStatus::Matched) {
+                            item.trackPath.clear();
+                            LocalCatalogueIdentity identity;
+                            identity.recording = item.recordingId;
+                            identity.canonicalRecording = canonicalId;
+                            item.localCatalogue = std::move(identity);
+                        }
+                    } else if (item.boundSourceId.isEmpty()) {
+                        const std::string targetRec = !slot.canonical.empty()
+                            ? slot.canonical
+                            : item.recordingId.toStdString();
+                        if (!targetRec.empty()) {
+                            if (const auto sources = core.recordingSources(targetRec, {{}, cancelled})) {
+                                struct ListingCandidate {
+                                    QString listingId;
+                                    ServiceRouteResult route;
+                                    bool isPrimary = false;
+                                };
+                                std::vector<ListingCandidate> routedCandidates;
+                                std::optional<ServiceRouteResult> bestFailure;
+                                for (const auto &source : *sources) {
+                                    if (cancelled()) return;
+                                    if (source.kind != RecordingSourceKind::Listing) continue;
+                                    const QString listingId = QString::fromStdString(source.id);
+                                    const auto routed = routeHeldListing(listingId);
+                                    if (!routed) continue;
+                                    if (routed->status == ServiceRouteResult::Status::Routed && !routed->uri.isEmpty()) {
+                                        const bool isPrimary = serviceRouting->primaryService(routed->extensionId) == routed->service;
+                                        routedCandidates.push_back({listingId, *routed, isPrimary});
+                                    } else if (!bestFailure
+                                               || failurePriority(routed->status) > failurePriority(bestFailure->status)) {
+                                        bestFailure = *routed;
+                                    }
+                                }
+                                if (!routedCandidates.empty()) {
+                                    std::ranges::sort(routedCandidates, [](const auto &a, const auto &b) {
+                                        if (a.isPrimary != b.isPrimary) return a.isPrimary > b.isPrimary;
+                                        if (a.route.service != b.route.service) return a.route.service < b.route.service;
+                                        return a.listingId < b.listingId;
+                                    });
+                                    const auto &chosen = routedCandidates.front();
+                                    applyRoutedListing(slot, item, canonicalId, chosen.listingId, chosen.route);
+                                } else if (bestFailure) {
+                                    item.routeIssue = failureFromRoute(*bestFailure);
+                                }
+                            }
+                        }
+                        if (item.status != PlaylistItemStatus::Matched) {
+                            item.trackPath.clear();
                             LocalCatalogueIdentity identity;
                             identity.recording = item.recordingId;
                             identity.canonicalRecording = canonicalId;

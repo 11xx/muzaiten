@@ -1,4 +1,5 @@
 #include "NavigationFixture.h"
+#include "StoreFixtureFile.h"
 #include "core/MediaRef.h"
 #include "domain/PortableMatch.h"
 #include "ui/CatalogueTrackTable.h"
@@ -3718,8 +3719,8 @@ for raw in sys.stdin:
         QCOMPARE(finalLog.at(1).value(u"feedback"_s).toString(), u"like"_s);
     }
 
-    // E1-F9: CoreView::exactCatalogueMetadata (via CoreStore::localEdition) must read
-    // valid draft-4 catalogue-metadata/1 observations whose optional `item` is omitted.
+    // CoreView::exactCatalogueMetadata (via CoreStore::localEdition) reads valid
+    // draft-4 catalogue-metadata/1 observations whose optional `item` is omitted.
     void coreCatalogueViewsReadsItemlessCatalogueMetadata()
     {
         namespace domain = muzaiten::domain;
@@ -3811,6 +3812,589 @@ for raw in sys.stdin:
         QVERIFY(titleIt != edition->metadata.fields.end());
         QCOMPARE(titleIt->basis, domain::MetadataBasis::Observation);
         QCOMPARE(md::asText(titleIt->value), std::string_view("Observed Itemless Title"));
+    }
+
+    // Stored playlists with public listings (including unbound occurrences reached via
+    // accepted listing-of and bound public listings) route through manifest-declared
+    // services via ExtensionHost -> ServiceRoutingTable -> LibraryReader / PlaybackSources /
+    // ExtensionCatalogueView; account listings stay bound to their owning extension, and
+    // legacy account listings whose service equals an installed extension ID keep routing.
+    void mahafPlaylistRoutingThroughManifestServices()
+    {
+        namespace domain = muzaiten::domain;
+        namespace md = muzaiten::musicdata;
+        namespace rt = muzaiten::runtime;
+
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const AppPaths::Profile profile{root.path(), root.filePath(u"data"_s), root.filePath(u"state"_s),
+            root.filePath(u"cache"_s), root.filePath(u"config"_s)};
+        const auto generation = domain::GenerationId::mint();
+        const auto corePath = domain::CorePath::checked(profile, generation);
+        const auto historyPath = domain::HistoryPath::checked(profile, generation);
+        QVERIFY(corePath && historyPath);
+
+        std::optional<domain::CoreResult<void>> opened;
+        domain::DomainCoordinator owner(*historyPath, domain::DomainOpen::InitializePair,
+            [&](domain::CoreResult<void> result) { opened = std::move(result); });
+        QVERIFY(QTest::qWaitFor([&] { return opened.has_value(); }, 5000));
+        QVERIFY(*opened);
+        const auto closeOwner = qScopeGuard([&] {
+            bool closed = false;
+            owner.close([&] { closed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return closed; }, 5000));
+        });
+
+        const auto storeInit = domain::CoreStore::open(*corePath);
+        QVERIFY(storeInit.has_value());
+        const auto install = storeInit->installation();
+        QVERIFY(install.has_value());
+        const std::string origin = install->writerOrigin;
+
+        const auto makeRec = [](const std::string &recId, std::string_view title) {
+            md::Value body{md::Value::Map{}};
+            md::setMember(body, "id", md::stringValue(recId));
+            md::setMember(body, "title", md::stringValue(title));
+            return domain::CatalogueItem{md::RecordKind::Recording, md::encodeRecord(body)};
+        };
+        const auto makeListing = [](const std::string &lstId, std::string_view svc, std::string_view key,
+            std::string_view scope, std::string_view instance = {}) {
+            md::Value body{md::Value::Map{}};
+            md::setMember(body, "id", md::stringValue(lstId));
+            md::setMember(body, "service", md::stringValue(svc));
+            md::setMember(body, "key", md::stringValue(key));
+            md::setMember(body, "scope", md::stringValue(scope));
+            if (!instance.empty()) md::setMember(body, "instance", md::stringValue(instance));
+            return domain::CatalogueItem{md::RecordKind::Listing, md::encodeRecord(body)};
+        };
+        const auto makeListingOf = [&](const std::string &lstId, const std::string &recId, std::string_view state) {
+            md::Value body{md::Value::Map{}};
+            md::setMember(body, "id", md::stringValue(md::TypeId::mint("link").format()));
+            md::setMember(body, "origin", md::stringValue(origin));
+            md::setMember(body, "from", md::stringValue(lstId));
+            md::setMember(body, "relation", md::stringValue("listing-of"));
+            md::setMember(body, "to", md::stringValue(recId));
+            md::setMember(body, "state", md::stringValue(state));
+            md::setMember(body, "at", md::Value{std::uint64_t{1000}});
+            md::setMember(body, "supersedes", md::Value{md::Value::Array{}});
+            return domain::CatalogueItem{md::RecordKind::Link, md::encodeRecord(body)};
+        };
+        const auto makeOccurrence = [](std::string_view title, const std::string &recId,
+            const std::string &boundListing = {}) {
+            md::Value display{md::Value::Map{}};
+            md::setMember(display, "title", md::stringValue(title));
+            md::setMember(display, "artist", md::stringValue("Test Artist"));
+            md::setMember(display, "duration_ms", md::Value{std::uint64_t{213000}});
+            md::Value body{md::Value::Map{}};
+            md::setMember(body, "status", md::stringValue("resolved"));
+            md::setMember(body, "recording", md::stringValue(recId));
+            if (!boundListing.empty()) md::setMember(body, "bound_to", md::stringValue(boundListing));
+            md::setMember(body, "display", std::move(display));
+            return domain::PlaylistOccurrenceInput{md::encodeRecord(body)};
+        };
+
+        const std::string recMahaf = md::TypeId::mint("recording").format();
+        const std::string lstMahaf = md::TypeId::mint("listing").format();
+        const std::string recSecondary = md::TypeId::mint("recording").format();
+        const std::string lstSecondary = md::TypeId::mint("listing").format();
+        const std::string recAccount = md::TypeId::mint("recording").format();
+        const std::string lstAccount = md::TypeId::mint("listing").format();
+        const std::string recLegacy = md::TypeId::mint("recording").format();
+        const std::string lstLegacy = md::TypeId::mint("listing").format();
+        const std::string recCandidate = md::TypeId::mint("recording").format();
+        const std::string lstCandidate = md::TypeId::mint("listing").format();
+
+        domain::AdmitCatalogue batch;
+        batch.carrier = md::Carrier::Mhm;
+        batch.records = {
+            makeRec(recMahaf, "Mahaf YTM Unbound"),
+            makeListing(lstMahaf, "youtube-music", "dQw4w9WgXcQ", "public"),
+            makeListingOf(lstMahaf, recMahaf, "accepted"),
+            makeRec(recSecondary, "YouTube Secondary"),
+            makeListing(lstSecondary, "youtube", "abcdefghijk", "public"),
+            makeListingOf(lstSecondary, recSecondary, "accepted"),
+            makeRec(recAccount, "Account Owned"),
+            makeListing(lstAccount, "youtube-music", "acct-only-1", "account",
+                "example.legacy/conn-1/recording/recording"),
+            makeRec(recLegacy, "Legacy Pre-S1-3c"),
+            makeListing(lstLegacy, "example.legacy", "legacy-vid", "account",
+                "example.legacy/media/recording/recording"),
+            makeRec(recCandidate, "Candidate Only"),
+            makeListing(lstCandidate, "youtube-music", "cand1234567", "public"),
+            makeListingOf(lstCandidate, recCandidate, "candidate"),
+        };
+        {
+            std::optional<domain::CoreResult<domain::CoreCommandOutcome>> committed;
+            QVERIFY(owner.submit(nullptr, domain::CoreCommand{"s1-seed-mahaf", std::move(batch), {}},
+                [&](auto res) { committed = std::move(res); }).has_value());
+            QVERIFY(QTest::qWaitFor([&] { return committed.has_value(); }, 5000));
+            QVERIFY2(committed->has_value(), committed->has_value() ? "" : committed->error().detail.c_str());
+        }
+
+        std::string playlistId;
+        {
+            domain::CreatePlaylist create;
+            create.name = "Mahaf MZT Mix";
+            create.occurrences = {
+                makeOccurrence("Mahaf YTM Unbound", recMahaf),
+                makeOccurrence("YouTube Secondary", recSecondary, lstSecondary),
+                makeOccurrence("Account Owned", recAccount, lstAccount),
+                makeOccurrence("Legacy Pre-S1-3c", recLegacy, lstLegacy),
+                makeOccurrence("Candidate Only", recCandidate),
+            };
+            std::optional<domain::CoreResult<domain::CoreCommandOutcome>> created;
+            QVERIFY(owner.submit(nullptr, domain::CoreCommand{"s1-create-mahaf-pl", domain::PlaylistCommand{std::move(create)}, {}},
+                [&](auto res) { created = std::move(res); }).has_value());
+            QVERIFY(QTest::qWaitFor([&] { return created.has_value(); }, 5000));
+            QVERIFY2(created->has_value() && (*created)->playlistId.has_value(),
+                created->has_value() ? "" : created->error().detail.c_str());
+            playlistId = *(*created)->playlistId;
+        }
+
+        // Write two manifests: one declaring services + service_items, one omitting them (legacy).
+        const QString manifestDir = root.filePath(u"manifests"_s);
+        const QString binDir = root.filePath(u"bin"_s);
+        QVERIFY(QDir().mkpath(manifestDir));
+        QVERIFY(QDir().mkpath(binDir));
+        const QString dummyExe = binDir + u"/dummy_ext.sh"_s;
+        {
+            QFile exe(dummyExe);
+            QVERIFY(exe.open(QIODevice::WriteOnly));
+            exe.write("#!/bin/sh\nexit 0\n");
+            exe.close();
+            QVERIFY(QFile::setPermissions(dummyExe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        auto writeManifest = [&](const QString &extId, QJsonObject extra) {
+            QJsonObject obj{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, extId},
+                {u"version"_s, u"1.0"_s}, {u"executable"_s, dummyExe}, {u"args"_s, QJsonArray{}},
+                {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"media.resolve"_s}},
+            };
+            for (auto it = extra.constBegin(); it != extra.constEnd(); ++it) obj.insert(it.key(), it.value());
+            QFile f(manifestDir + u"/"_s + extId + u".extension.json"_s);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QByteArray bytes = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+            QCOMPARE(f.write(bytes), bytes.size());
+        };
+        writeManifest(u"example.ytm"_s, {
+            {u"capabilities"_s, QJsonArray{u"media.resolve"_s, u"catalogue"_s}},
+            {u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s}},
+            {u"service_items"_s, QJsonObject{
+                {u"recording"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}}},
+                {u"release"_s, QJsonObject{{u"item"_s, u"album"_s}}},
+                {u"artist"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"channel"_s}}},
+            }},
+        });
+        writeManifest(u"example.legacy"_s, {});
+
+        SettingsStore settings(root.filePath(u"settings.sqlite"_s));
+        QVERIFY(settings.isOpen());
+        const auto closeSettings = qScopeGuard([&] {
+            if (auto mirror = settings.mirror()) {
+                bool stopped = false;
+                QObject ctx;
+                QObject::connect(mirror.get(), &SettingsMirror::stopped, &ctx, [&] { stopped = true; });
+                mirror->stop();
+                (void)QTest::qWaitFor([&] { return stopped; }, 5000);
+            }
+        });
+
+        ExtensionHost::Paths hostPaths;
+        hostPaths.manifestDirs = {manifestDir};
+        hostPaths.dataRoot = root.filePath(u"ext-data"_s);
+        hostPaths.stateRoot = root.filePath(u"ext-state"_s);
+        hostPaths.cacheRoot = root.filePath(u"ext-cache"_s);
+        hostPaths.outboxPath = root.filePath(u"extensions.sqlite"_s);
+        ExtensionHost host(hostPaths, settings);
+        const auto closeHost = qScopeGuard([&] {
+            bool closed = false;
+            host.shutdown(std::chrono::milliseconds(2000), [&](bool) { closed = true; });
+            (void)QTest::qWaitFor([&] { return closed; }, 5000);
+        });
+        QVERIFY(QTest::qWaitFor([&] {
+            return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+        }, 5000));
+
+        QSignalSpy routingSpy(&host, &ExtensionHost::serviceRoutingChanged);
+        QVERIFY(host.setEnabled(u"example.ytm"_s, true));
+        QVERIFY(host.setEnabled(u"example.legacy"_s, true));
+        QVERIFY(routingSpy.count() >= 2);
+        const auto routing = host.serviceRouting();
+        QVERIFY(routing != nullptr);
+
+        // Publish ServiceRoutingTable to LibraryReader and load the Core playlist.
+        const StoreFile libFile = StoreFixtureFile::at(root.filePath(u"library.sqlite"_s));
+        {
+            Database initDb(u"s1-mahaf-lib-init"_s);
+            QVERIFY(initDb.open(libFile.path()));
+        }
+        LibraryReader::Paths readerPaths{libFile, {}, {}, {}};
+        LibraryReader reader(readerPaths, std::make_shared<const domain::CorePath>(*corePath), nullptr);
+        const auto closeReader = qScopeGuard([&] {
+            bool stopped = false;
+            QObject ctx;
+            QObject::connect(&reader, &LibraryReader::stopped, &ctx, [&] { stopped = true; });
+            reader.stop();
+            (void)QTest::qWaitFor([&] { return stopped; }, 5000);
+        });
+        reader.setServiceRouting(routing);
+
+        QObject reqCtx;
+        std::optional<Async::Result<LibraryReader::PlaylistSnapshot>> snapRes;
+        reader.corePlaylists(&reqCtx, 1, QString::fromStdString(playlistId), true,
+            [&](Async::Result<LibraryReader::PlaylistSnapshot> res) { snapRes = std::move(res); });
+        QVERIFY(QTest::qWaitFor([&] { return snapRes.has_value(); }, 5000));
+        QVERIFY2(snapRes->ok() && snapRes->value.has_value(),
+            qPrintable(snapRes->error.code + u": "_s + snapRes->error.message));
+        const auto &snap = *snapRes->value;
+        QCOMPARE(snap.playlists.size(), 1);
+        const auto &items = snap.items.value(snap.playlists.first().id);
+        QCOMPARE(items.size(), 5);
+
+        // 1. Unbound Mahaf youtube-music listing via accepted listing-of -> example.ytm
+        QCOMPARE(items[0].status, PlaylistItemStatus::Matched);
+        QCOMPARE(items[0].trackPath, (MediaRef{u"example.ytm"_s, u"dQw4w9WgXcQ"_s}.toUri()));
+        QCOMPARE(items[0].routeIssue.kind, ListingRouteFailure::Kind::None);
+        QVERIFY(snap.tracks.contains(items[0].occurrenceId));
+        QCOMPARE(snap.tracks.value(items[0].occurrenceId).extensionListingId, QString::fromStdString(lstMahaf));
+
+        // 2. Bound public youtube (secondary declared service) -> example.ytm
+        QCOMPARE(items[1].status, PlaylistItemStatus::Matched);
+        QCOMPARE(items[1].trackPath, (MediaRef{u"example.ytm"_s, u"abcdefghijk"_s}.toUri()));
+        QCOMPARE(items[1].routeIssue.kind, ListingRouteFailure::Kind::None);
+
+        // 3. Account-scoped listing owned by example.legacy -> routes ONLY to example.legacy (not example.ytm)
+        QCOMPARE(items[2].status, PlaylistItemStatus::Matched);
+        QCOMPARE(items[2].trackPath, (MediaRef{u"example.legacy"_s, u"acct-only-1"_s}.toUri()));
+        QCOMPARE(items[2].routeIssue.kind, ListingRouteFailure::Kind::None);
+
+        // 4. Legacy account listing with service == enabled extensionId -> example.legacy
+        QCOMPARE(items[3].status, PlaylistItemStatus::Matched);
+        QCOMPARE(items[3].trackPath, (MediaRef{u"example.legacy"_s, u"legacy-vid"_s}.toUri()));
+        QCOMPARE(items[3].routeIssue.kind, ListingRouteFailure::Kind::None);
+
+        // 5. Unbound occurrence with only candidate (not accepted) listing-of -> Missing
+        QCOMPARE(items[4].status, PlaylistItemStatus::Missing);
+        QVERIFY(items[4].trackPath.isEmpty());
+        QCOMPARE(items[4].routeIssue.kind, ListingRouteFailure::Kind::None);
+
+        // PlaybackSources: populateServiceAvailability + decideSources routes public Mahaf listing with extensionId.
+        const rt::SourceWindow window{rt::SourceOccurrence{"mahaf-occ", recMahaf, {}, {}}, {}, {}};
+        const auto availability = rt::populateServiceAvailability(owner.sourceIndex(), window, *routing);
+        const auto decisions = rt::decideSources(owner.sourceIndex(), window, availability, {});
+        QVERIFY(decisions[0].has_value());
+        QCOMPARE(decisions[0]->reason, rt::SourceReason::ServiceAlternative);
+        QVERIFY(decisions[0]->actual != nullptr);
+        QCOMPARE(decisions[0]->actual->accepted.id, lstMahaf);
+        QCOMPARE(decisions[0]->extensionId, std::optional<std::string>("example.ytm"));
+
+        // ExtensionCatalogueView: detailReferenceForItem resolves manifest service_items declarations.
+        ExtensionStatus ytmStatus;
+        for (const auto &s : host.extensions()) if (s.id == u"example.ytm"_s) ytmStatus = s;
+        bool declaredRel = false;
+        const auto albumRef = ExtensionCatalogueView::detailReferenceForItem(
+            ytmStatus, routing.get(), SubjectKind::Release, u"MPREb_abc12345678"_s, &declaredRel);
+        QVERIFY(declaredRel);
+        QCOMPARE(albumRef, (Reference{u"youtube-music"_s, u"album"_s, u"MPREb_abc12345678"_s}));
+        bool declaredArt = false;
+        const auto artistRef = ExtensionCatalogueView::detailReferenceForItem(
+            ytmStatus, routing.get(), SubjectKind::Artist, u"UCuAXFkgsw1L7xaCfnd5JJOw"_s, &declaredArt);
+        QVERIFY(declaredArt);
+        QCOMPARE(artistRef, (Reference{u"youtube"_s, u"channel"_s, u"UCuAXFkgsw1L7xaCfnd5JJOw"_s}));
+    }
+
+    // Ambiguous, disabled-provider, and no-provider states never construct
+    // broken muzaiten-ext:<service>/<key> URIs; catalogue-only extensions never claim playback;
+    // unique primary declarer and operator setting extensions.serviceRoute.<service> disambiguate.
+    void serviceRoutingAmbiguousDisabledAndNoProvider()
+    {
+        namespace domain = muzaiten::domain;
+        namespace md = muzaiten::musicdata;
+
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        const AppPaths::Profile profile{root.path(), root.filePath(u"data"_s), root.filePath(u"state"_s),
+            root.filePath(u"cache"_s), root.filePath(u"config"_s)};
+        const auto generation = domain::GenerationId::mint();
+        const auto corePath = domain::CorePath::checked(profile, generation);
+        const auto historyPath = domain::HistoryPath::checked(profile, generation);
+        QVERIFY(corePath && historyPath);
+
+        std::optional<domain::CoreResult<void>> opened;
+        domain::DomainCoordinator owner(*historyPath, domain::DomainOpen::InitializePair,
+            [&](domain::CoreResult<void> result) { opened = std::move(result); });
+        QVERIFY(QTest::qWaitFor([&] { return opened.has_value(); }, 5000));
+        QVERIFY(*opened);
+        const auto closeOwner = qScopeGuard([&] {
+            bool closed = false;
+            owner.close([&] { closed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return closed; }, 5000));
+        });
+
+        const auto storeInit = domain::CoreStore::open(*corePath);
+        QVERIFY(storeInit.has_value());
+        const auto install = storeInit->installation();
+        QVERIFY(install.has_value());
+        const std::string origin = install->writerOrigin;
+
+        const auto makeRec = [](const std::string &recId, std::string_view title) {
+            md::Value body{md::Value::Map{}};
+            md::setMember(body, "id", md::stringValue(recId));
+            md::setMember(body, "title", md::stringValue(title));
+            return domain::CatalogueItem{md::RecordKind::Recording, md::encodeRecord(body)};
+        };
+        const auto makeListing = [](const std::string &lstId, std::string_view svc, std::string_view key,
+            std::string_view scope, std::string_view instance = {}) {
+            md::Value body{md::Value::Map{}};
+            md::setMember(body, "id", md::stringValue(lstId));
+            md::setMember(body, "service", md::stringValue(svc));
+            md::setMember(body, "key", md::stringValue(key));
+            md::setMember(body, "scope", md::stringValue(scope));
+            if (!instance.empty()) md::setMember(body, "instance", md::stringValue(instance));
+            return domain::CatalogueItem{md::RecordKind::Listing, md::encodeRecord(body)};
+        };
+        const auto makeListingOf = [&](const std::string &lstId, const std::string &recId) {
+            md::Value body{md::Value::Map{}};
+            md::setMember(body, "id", md::stringValue(md::TypeId::mint("link").format()));
+            md::setMember(body, "origin", md::stringValue(origin));
+            md::setMember(body, "from", md::stringValue(lstId));
+            md::setMember(body, "relation", md::stringValue("listing-of"));
+            md::setMember(body, "to", md::stringValue(recId));
+            md::setMember(body, "state", md::stringValue("accepted"));
+            md::setMember(body, "at", md::Value{std::uint64_t{1000}});
+            md::setMember(body, "supersedes", md::Value{md::Value::Array{}});
+            return domain::CatalogueItem{md::RecordKind::Link, md::encodeRecord(body)};
+        };
+        const auto makeOccurrence = [](std::string_view title, const std::string &recId,
+            const std::string &boundListing = {}) {
+            md::Value display{md::Value::Map{}};
+            md::setMember(display, "title", md::stringValue(title));
+            md::Value body{md::Value::Map{}};
+            md::setMember(body, "status", md::stringValue("resolved"));
+            md::setMember(body, "recording", md::stringValue(recId));
+            if (!boundListing.empty()) md::setMember(body, "bound_to", md::stringValue(boundListing));
+            md::setMember(body, "display", std::move(display));
+            return domain::PlaylistOccurrenceInput{md::encodeRecord(body)};
+        };
+
+        const std::string recYtm = md::TypeId::mint("recording").format();
+        const std::string lstYtm = md::TypeId::mint("listing").format();
+        const std::string recYt = md::TypeId::mint("recording").format();
+        const std::string lstYt = md::TypeId::mint("listing").format();
+        const std::string recQobuz = md::TypeId::mint("recording").format();
+        const std::string lstQobuz = md::TypeId::mint("listing").format();
+        const std::string recAcct = md::TypeId::mint("recording").format();
+        const std::string lstAcct = md::TypeId::mint("listing").format();
+
+        domain::AdmitCatalogue batch;
+        batch.carrier = md::Carrier::Mhm;
+        batch.records = {
+            makeRec(recYtm, "Competing YTM"),
+            makeListing(lstYtm, "youtube-music", "dQw4w9WgXcQ", "public"),
+            makeListingOf(lstYtm, recYtm),
+            makeRec(recYt, "Primary Disambiguated YT"),
+            makeListing(lstYt, "youtube", "abcdefghijk", "public"),
+            makeListingOf(lstYt, recYt),
+            makeRec(recQobuz, "Catalogue Only Qobuz"),
+            makeListing(lstQobuz, "qobuz", "123456789", "public"),
+            makeRec(recAcct, "Account Bound A"),
+            makeListing(lstAcct, "youtube-music", "acct-item", "account",
+                "example.provider-a/conn-a/video/recording"),
+        };
+        {
+            std::optional<domain::CoreResult<domain::CoreCommandOutcome>> committed;
+            QVERIFY(owner.submit(nullptr, domain::CoreCommand{"s1-seed-failures", std::move(batch), {}},
+                [&](auto res) { committed = std::move(res); }).has_value());
+            QVERIFY(QTest::qWaitFor([&] { return committed.has_value(); }, 5000));
+            QVERIFY(committed->has_value());
+        }
+
+        std::string playlistId;
+        {
+            domain::CreatePlaylist create;
+            create.name = "Routing Failure Matrix";
+            create.occurrences = {
+                makeOccurrence("Competing YTM", recYtm),
+                makeOccurrence("Primary Disambiguated YT", recYt, lstYt),
+                makeOccurrence("Catalogue Only Qobuz", recQobuz, lstQobuz),
+                makeOccurrence("Account Bound A", recAcct, lstAcct),
+            };
+            std::optional<domain::CoreResult<domain::CoreCommandOutcome>> created;
+            QVERIFY(owner.submit(nullptr, domain::CoreCommand{"s1-create-failure-pl", domain::PlaylistCommand{std::move(create)}, {}},
+                [&](auto res) { created = std::move(res); }).has_value());
+            QVERIFY(QTest::qWaitFor([&] { return created.has_value(); }, 5000));
+            QVERIFY(created->has_value() && (*created)->playlistId.has_value());
+            playlistId = *(*created)->playlistId;
+        }
+
+        const QString manifestDir = root.filePath(u"manifests"_s);
+        const QString binDir = root.filePath(u"bin"_s);
+        QVERIFY(QDir().mkpath(manifestDir));
+        QVERIFY(QDir().mkpath(binDir));
+        const QString dummyExe = binDir + u"/dummy_ext.sh"_s;
+        {
+            QFile exe(dummyExe);
+            QVERIFY(exe.open(QIODevice::WriteOnly));
+            exe.write("#!/bin/sh\nexit 0\n");
+            exe.close();
+            QVERIFY(QFile::setPermissions(dummyExe, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        auto writeManifest = [&](const QString &extId, QJsonArray caps, QJsonArray services) {
+            QJsonObject obj{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, extId},
+                {u"version"_s, u"1.0"_s}, {u"executable"_s, dummyExe}, {u"args"_s, QJsonArray{}},
+                {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, std::move(caps)},
+                {u"services"_s, std::move(services)},
+            };
+            QFile f(manifestDir + u"/"_s + extId + u".extension.json"_s);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QByteArray bytes = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+            QCOMPARE(f.write(bytes), bytes.size());
+        };
+        writeManifest(u"example.provider-a"_s, {u"media.resolve"_s}, {u"youtube-music"_s, u"youtube"_s});
+        writeManifest(u"example.provider-b"_s, {u"media.resolve"_s}, {u"youtube-music"_s});
+        writeManifest(u"example.provider-yt"_s, {u"media.resolve"_s}, {u"youtube"_s});
+        writeManifest(u"example.catalogue-only"_s, {u"catalogue"_s}, {u"qobuz"_s});
+
+        SettingsStore settings(root.filePath(u"settings.sqlite"_s));
+        QVERIFY(settings.isOpen());
+        const auto closeSettings = qScopeGuard([&] {
+            if (auto mirror = settings.mirror()) {
+                bool stopped = false;
+                QObject ctx;
+                QObject::connect(mirror.get(), &SettingsMirror::stopped, &ctx, [&] { stopped = true; });
+                mirror->stop();
+                (void)QTest::qWaitFor([&] { return stopped; }, 5000);
+            }
+        });
+
+        ExtensionHost::Paths hostPaths;
+        hostPaths.manifestDirs = {manifestDir};
+        hostPaths.dataRoot = root.filePath(u"ext-data"_s);
+        hostPaths.stateRoot = root.filePath(u"ext-state"_s);
+        hostPaths.cacheRoot = root.filePath(u"ext-cache"_s);
+        hostPaths.outboxPath = root.filePath(u"extensions.sqlite"_s);
+        ExtensionHost host(hostPaths, settings);
+        const auto closeHost = qScopeGuard([&] {
+            bool closed = false;
+            host.shutdown(std::chrono::milliseconds(2000), [&](bool) { closed = true; });
+            (void)QTest::qWaitFor([&] { return closed; }, 5000);
+        });
+        QVERIFY(QTest::qWaitFor([&] {
+            return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+        }, 5000));
+
+        const StoreFile libFile = StoreFixtureFile::at(root.filePath(u"library.sqlite"_s));
+        {
+            Database initDb(u"s1-failure-lib-init"_s);
+            QVERIFY(initDb.open(libFile.path()));
+        }
+        LibraryReader::Paths readerPaths{libFile, {}, {}, {}};
+        LibraryReader reader(readerPaths, std::make_shared<const domain::CorePath>(*corePath), nullptr);
+        const auto closeReader = qScopeGuard([&] {
+            bool stopped = false;
+            QObject ctx;
+            QObject::connect(&reader, &LibraryReader::stopped, &ctx, [&] { stopped = true; });
+            reader.stop();
+            (void)QTest::qWaitFor([&] { return stopped; }, 5000);
+        });
+
+        int readRev = 0;
+        auto readPlaylist = [&]() -> QVector<PlaylistItem> {
+            reader.setServiceRouting(host.serviceRouting());
+            QObject ctx;
+            std::optional<Async::Result<LibraryReader::PlaylistSnapshot>> res;
+            reader.corePlaylists(&ctx, ++readRev, QString::fromStdString(playlistId), true,
+                [&](auto r) { res = std::move(r); });
+            if (!QTest::qWaitFor([&] { return res.has_value(); }, 5000) || !res->ok() || !res->value) return {};
+            const auto &snap = *res->value;
+            return snap.playlists.isEmpty() ? QVector<PlaylistItem>{} : snap.items.value(snap.playlists.first().id);
+        };
+
+        // Enable catalogue-only extension for qobuz; leave playback providers disabled.
+        QVERIFY(host.setEnabled(u"example.catalogue-only"_s, true));
+        {
+            const auto items = readPlaylist();
+            QCOMPARE(items.size(), 4);
+            // Disabled provider for youtube-music (no broken URI).
+            QCOMPARE(items[0].status, PlaylistItemStatus::Missing);
+            QVERIFY(items[0].trackPath.isEmpty());
+            QCOMPARE(items[0].routeIssue.kind, ListingRouteFailure::Kind::ExtensionDisabled);
+            QCOMPARE(items[0].routeIssue.service, u"youtube-music"_s);
+            // Disabled provider for youtube.
+            QCOMPARE(items[1].status, PlaylistItemStatus::Missing);
+            QVERIFY(items[1].trackPath.isEmpty());
+            QCOMPARE(items[1].routeIssue.kind, ListingRouteFailure::Kind::ExtensionDisabled);
+            // Catalogue-only qobuz extension never claims playback -> NoProvider.
+            QCOMPARE(items[2].status, PlaylistItemStatus::Missing);
+            QVERIFY(items[2].trackPath.isEmpty());
+            QCOMPARE(items[2].routeIssue.kind, ListingRouteFailure::Kind::NoProvider);
+            QCOMPARE(items[2].routeIssue.service, u"qobuz"_s);
+            // Account-bound listing owned by disabled example.provider-a -> ExtensionDisabled.
+            QCOMPARE(items[3].status, PlaylistItemStatus::Missing);
+            QVERIFY(items[3].trackPath.isEmpty());
+            QCOMPARE(items[3].routeIssue.kind, ListingRouteFailure::Kind::ExtensionDisabled);
+            QCOMPARE(items[3].routeIssue.extensionId, u"example.provider-a"_s);
+        }
+
+        // Enable competing providers: provider-a & provider-b both primary for youtube-music -> Ambiguous;
+        // provider-yt is unique primary for youtube -> Routed cleanly to provider-yt!
+        QVERIFY(host.setEnabled(u"example.provider-a"_s, true));
+        QVERIFY(host.setEnabled(u"example.provider-b"_s, true));
+        QVERIFY(host.setEnabled(u"example.provider-yt"_s, true));
+        {
+            const auto items = readPlaylist();
+            QCOMPARE(items.size(), 4);
+            QCOMPARE(items[0].status, PlaylistItemStatus::Missing);
+            QVERIFY(items[0].trackPath.isEmpty());
+            QCOMPARE(items[0].routeIssue.kind, ListingRouteFailure::Kind::Ambiguous);
+            QCOMPARE(items[0].routeIssue.candidates, (QStringList{u"example.provider-a"_s, u"example.provider-b"_s}));
+            QCOMPARE(items[1].status, PlaylistItemStatus::Matched);
+            QCOMPARE(items[1].trackPath, (MediaRef{u"example.provider-yt"_s, u"abcdefghijk"_s}.toUri()));
+            QCOMPARE(items[2].status, PlaylistItemStatus::Missing);
+            QCOMPARE(items[2].routeIssue.kind, ListingRouteFailure::Kind::NoProvider);
+            QCOMPARE(items[3].status, PlaylistItemStatus::Matched);
+            QCOMPARE(items[3].trackPath, (MediaRef{u"example.provider-a"_s, u"acct-item"_s}.toUri()));
+        }
+
+        // Operator preference extensions.serviceRoute.<service> disambiguates youtube-music and overrides youtube.
+        QSignalSpy routingSpy(&host, &ExtensionHost::serviceRoutingChanged);
+        QVERIFY(host.setServiceRoute(u"youtube-music"_s, u"example.provider-b"_s));
+        QVERIFY(host.setServiceRoute(u"youtube"_s, u"example.provider-a"_s));
+        QCOMPARE(routingSpy.count(), 2);
+        {
+            const auto items = readPlaylist();
+            QCOMPARE(items.size(), 4);
+            QCOMPARE(items[0].status, PlaylistItemStatus::Matched);
+            QCOMPARE(items[0].trackPath, (MediaRef{u"example.provider-b"_s, u"dQw4w9WgXcQ"_s}.toUri()));
+            QCOMPARE(items[1].status, PlaylistItemStatus::Matched);
+            QCOMPARE(items[1].trackPath, (MediaRef{u"example.provider-a"_s, u"abcdefghijk"_s}.toUri()));
+        }
+
+        // Disabling provider-b leaves provider-a as the sole eligible provider for youtube-music.
+        QVERIFY(host.setEnabled(u"example.provider-b"_s, false));
+        {
+            const auto items = readPlaylist();
+            QCOMPARE(items.size(), 4);
+            QCOMPARE(items[0].status, PlaylistItemStatus::Matched);
+            QCOMPARE(items[0].trackPath, (MediaRef{u"example.provider-a"_s, u"dQw4w9WgXcQ"_s}.toUri()));
+        }
+
+        // Disabling provider-a too leaves youtube-music disabled and keeps account listing isolated from provider-yt.
+        QVERIFY(host.setEnabled(u"example.provider-a"_s, false));
+        {
+            const auto items = readPlaylist();
+            QCOMPARE(items.size(), 4);
+            QCOMPARE(items[0].status, PlaylistItemStatus::Missing);
+            QVERIFY(items[0].trackPath.isEmpty());
+            QCOMPARE(items[0].routeIssue.kind, ListingRouteFailure::Kind::ExtensionDisabled);
+            QCOMPARE(items[3].status, PlaylistItemStatus::Missing);
+            QVERIFY(items[3].trackPath.isEmpty());
+            QCOMPARE(items[3].routeIssue.kind, ListingRouteFailure::Kind::ExtensionDisabled);
+            QCOMPARE(items[3].routeIssue.extensionId, u"example.provider-a"_s);
+        }
     }
 };
 

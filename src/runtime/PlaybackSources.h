@@ -6,6 +6,8 @@
 #include <map>
 #include <set>
 
+class ServiceRoutingTable;
+
 namespace muzaiten::runtime {
 
 struct OccurrenceSource {
@@ -26,6 +28,7 @@ struct ListingRoute {
     // exact listing and connection. The host supplies the observed instance.
     bool accountMatched = false;
     std::optional<std::string> listingInstance;
+    std::string extensionId = {};
 };
 
 struct ListingAvailability {
@@ -56,11 +59,18 @@ struct SourceDecision {
     std::shared_ptr<const domain::IndexedSource> actual;
     std::optional<std::string> connection;
     std::size_t binding = 0;
+    std::optional<std::string> extensionId = {};
 };
 
 // A window contains the current occurrence and up to two upcoming ones.
 using SourceWindow = std::array<std::optional<SourceOccurrence>, 3>;
 using SourceDecisions = std::array<std::optional<SourceDecision>, 3>;
+
+SourceAvailability populateServiceAvailability(
+    const std::shared_ptr<const domain::SourceIndex> &index,
+    const SourceWindow &window,
+    const ServiceRoutingTable &routing,
+    SourceAvailability base = {});
 
 SourceDecisions decideSources(const std::shared_ptr<const domain::SourceIndex> &index, const SourceWindow &window,
     const SourceAvailability &availability, const SourcePreferences &preferences);

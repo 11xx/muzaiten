@@ -12,6 +12,7 @@
 #include "extensions/ExtensionSecrets.h"
 #include "app/AppPaths.h"
 #include "core/MediaRef.h"
+#include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
 #include "player/PlaybackSessionEvent.h"
 #include "player/PlayerCore.h"
@@ -351,6 +352,7 @@ public:
     ExtensionSecrets secrets;
     ExtensionMediaResolver mediaResolver;
     std::map<QString, Entry> entries;
+    std::shared_ptr<const ServiceRoutingTable> routingTable = ServiceRoutingTable::empty();
     QHash<Async::RequestId, QString> requests;
     QHash<QObject *, CatalogueNavigation> catalogue;
     struct ReadinessInvalidatedRoute {
@@ -435,6 +437,7 @@ public:
               },
           })
     {
+        qRegisterMetaType<std::shared_ptr<const ServiceRoutingTable>>("std::shared_ptr<const ServiceRoutingTable>");
         artworkWorker.setMaxThreadCount(1);
         for (auto manifest : ExtensionManifestReader::discover(paths.manifestDirs)) {
             Entry entry;
@@ -447,6 +450,7 @@ public:
                 ? ExtensionStatus::State::Stopped : ExtensionStatus::State::NeedsApproval;
             entries.emplace(status.id, std::move(entry));
         }
+        refreshServiceRouting(false);
         secrets.changed = [this] { emit q->extensionsChanged(); };
         secrets.vaultChanged = [this] { emit q->secretVaultChanged(); };
         wakeTimer.setSingleShot(true);
@@ -455,6 +459,15 @@ public:
         maintenance.setInterval(timing.maintenanceMs);
         QObject::connect(&maintenance, &QTimer::timeout, q, [this] { tick(); });
         QObject::connect(&shutdownTimer, &QTimer::timeout, q, [this] { checkShutdown(); });
+        QObject::connect(q, &ExtensionHost::extensionsChanged, q, [this] {
+            refreshServiceRouting(true);
+        }, Qt::DirectConnection);
+        if (const auto mirror = settings.mirror()) {
+            QObject::connect(mirror.get(), &SettingsMirror::changed, q, [this](const QString &key) {
+                if (key.startsWith(ServiceRoutingTable::settingPrefix))
+                    refreshServiceRouting(true);
+            });
+        }
         QObject::connect(q, &ExtensionHost::extensionsChanged, q, [this] {
             for (const auto &route : catalogueRoutes.keys()) advanceCatalogueRoute(route);
         }, Qt::QueuedConnection);
@@ -480,6 +493,55 @@ public:
     {
         const auto it = entries.find(id);
         return it == entries.end() ? nullptr : &it->second;
+    }
+    std::shared_ptr<const ServiceRoutingTable> buildRoutingTable() const
+    {
+        QVector<ExtensionRouteEntry> rows;
+        rows.reserve(static_cast<qsizetype>(entries.size()));
+        QSet<QString> allServices;
+        for (const auto &[id, entry] : entries) {
+            const auto &status = entry.manifest.status;
+            ExtensionRouteEntry row;
+            row.id = status.id;
+            row.name = status.name;
+            row.valid = entry.manifest.valid;
+            row.enabled = entry.enabled && entry.manifest.valid
+                && entry.approval.fingerprint == entry.manifest.fingerprint;
+            row.declaresMediaResolve = status.capabilities.contains(QStringLiteral("media.resolve"))
+                || status.availableOptional.contains(QStringLiteral("media.resolve"));
+            row.grantedMediaResolve = row.enabled && status.granted.contains(QStringLiteral("media.resolve"));
+            row.services = status.services;
+            row.serviceItems = status.serviceItems;
+            if (entry.binding && !entry.binding->id.isEmpty()) {
+                row.activeConnectionId = entry.binding->id;
+            } else if (const auto *conn = currentConnection(entry); conn && !conn->status.ref.id.isEmpty()) {
+                row.activeConnectionId = conn->status.ref.id;
+            }
+            for (const QString &svc : row.services) allServices.insert(svc);
+            rows.append(std::move(row));
+        }
+        QHash<QString, QString> preferred;
+        if (const auto mirror = settings.mirror()) {
+            for (const QString &key : mirror->settingKeys(ServiceRoutingTable::settingPrefix)) {
+                const QString svc = key.mid(ServiceRoutingTable::settingPrefix.size());
+                const QString val = settings.setting(key).trimmed();
+                if (!svc.isEmpty() && !val.isEmpty()) preferred.insert(svc, val);
+            }
+        } else {
+            for (const QString &svc : allServices) {
+                const QString val = settings.setting(ServiceRoutingTable::settingPrefix + svc).trimmed();
+                if (!val.isEmpty()) preferred.insert(svc, val);
+            }
+        }
+        return ServiceRoutingTable::build(std::move(rows), std::move(preferred));
+    }
+    void refreshServiceRouting(bool notify)
+    {
+        auto next = buildRoutingTable();
+        if (!routingTable || *next != *routingTable) {
+            routingTable = std::move(next);
+            if (notify) emit q->serviceRoutingChanged(routingTable);
+        }
     }
     Entry &getOrRecordMissing(const QString &id)
     {
@@ -2863,6 +2925,44 @@ QVector<ExtensionStatus> ExtensionHost::extensions() const
         statuses.append(std::move(status));
     }
     return statuses;
+}
+std::shared_ptr<const ServiceRoutingTable> ExtensionHost::serviceRouting() const
+{
+    return d && d->routingTable ? d->routingTable : ServiceRoutingTable::empty();
+}
+bool ExtensionHost::setServiceRoute(const QString &service, const QString &extensionId)
+{
+    d->error.clear();
+    if (d->shuttingDown) {
+        d->error = QStringLiteral("Extension host is shutting down");
+        return false;
+    }
+    static const QRegularExpression servicePattern(QStringLiteral("\\A[a-z0-9]+(?:[.-][a-z0-9]+)*\\z"));
+    static const QRegularExpression idPattern(QStringLiteral("\\A[a-z0-9][a-z0-9.-]{0,63}\\z"));
+    const QString trimmedService = service.trimmed();
+    const QString trimmedExt = extensionId.trimmed();
+    if (!servicePattern.match(trimmedService).hasMatch()) {
+        d->error = QStringLiteral("Invalid service token");
+        return false;
+    }
+    const QString key = ServiceRoutingTable::settingPrefix + trimmedService;
+    if (trimmedExt.isEmpty()) {
+        if (!d->settings.removeSetting(key)) {
+            d->error = QStringLiteral("Cannot clear service route setting");
+            return false;
+        }
+    } else {
+        if (!idPattern.match(trimmedExt).hasMatch()) {
+            d->error = QStringLiteral("Invalid extension identifier");
+            return false;
+        }
+        if (!d->settings.setSetting(key, trimmedExt)) {
+            d->error = QStringLiteral("Cannot save service route setting");
+            return false;
+        }
+    }
+    d->refreshServiceRouting(true);
+    return true;
 }
 QString ExtensionHost::lastError() const { return d->error; }
 ExtensionSecrets &ExtensionHost::nativeSecrets() { return d->secrets; }

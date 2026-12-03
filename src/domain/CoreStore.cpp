@@ -5592,6 +5592,26 @@ CoreResult<bool> CoreStore::ownsListing(std::string_view extension, std::string_
     });
 }
 
+CoreResult<std::optional<CoreStore::ListingObservationOwner>> CoreStore::listingObservationOwner(
+    std::string_view listing) const
+{
+    return storeResult([&]() -> std::optional<ListingObservationOwner> {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (listing.empty() || musicdata::prefix(listing) != "listing")
+            return std::nullopt;
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+        if (db->version >= observationSchemaVersion) {
+            Query obs(db->sql, R"(SELECT extension,account FROM ops_observation_identity
+                WHERE public_id=?1 AND record_kind='listing' LIMIT 1)", listing);
+            if (obs.next()) {
+                return ListingObservationOwner{std::string(obs.text(0)), std::string(obs.text(1))};
+            }
+        }
+        return std::nullopt;
+    });
+}
+
 CoreResult<std::vector<std::string>> CoreStore::listingCandidates(std::string_view after, unsigned limit) const
 {
     return storeResult([&] {

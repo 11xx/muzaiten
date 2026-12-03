@@ -145,7 +145,10 @@ CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
     : QObject(parent), m_host(&host), m_player(new PlayerClient(*this)), m_backend(new BackendClient(*this))
 {
     connect(&host, &RuntimeHost::environmentReady, this, [this](RuntimeEnvironment environment) {
-        m_environment = std::move(environment); emit environmentReady(m_environment);
+        m_environment = std::move(environment);
+        m_serviceRouting = m_environment.serviceRouting ? m_environment.serviceRouting : ServiceRoutingTable::empty();
+        emit environmentReady(m_environment);
+        emit serviceRoutingChanged(m_serviceRouting);
     });
     connect(&host, &RuntimeHost::ready, this, [this] { m_ready = true; emit ready(); });
     connect(&host, &RuntimeHost::stopped, this, [this] { m_ready = false; });
@@ -171,6 +174,10 @@ CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
     connect(&host, &RuntimeHost::scrobbleSubmissionFailed, this, &CoreClient::scrobbleSubmissionFailed);
     connect(&host, &RuntimeHost::scrobbleDestinationDisabled, this, &CoreClient::scrobbleDestinationDisabled);
     connect(&host, &RuntimeHost::extensionsChanged, this, &CoreClient::extensionsChanged);
+    connect(&host, &RuntimeHost::serviceRoutingChanged, this, [this](std::shared_ptr<const ServiceRoutingTable> routing) {
+        m_serviceRouting = routing ? std::move(routing) : ServiceRoutingTable::empty();
+        emit serviceRoutingChanged(m_serviceRouting);
+    });
     connect(&host, &RuntimeHost::catalogueUpdated, this, &CoreClient::catalogueUpdated);
     connect(&host, &RuntimeHost::catalogueArtworkUpdated, this, &CoreClient::catalogueArtworkUpdated);
     connect(&host, &RuntimeHost::playbackArtworkReady, this, &CoreClient::playbackArtworkReady);

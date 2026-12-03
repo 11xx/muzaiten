@@ -880,8 +880,31 @@ private:
     int m_offset = 0;
 };
 
-QString serviceNameForItem(const Item &item, const QString &fallbackExt)
+QString subjectKindName(SubjectKind kind)
 {
+    switch (kind) {
+    case SubjectKind::Track: return u"track"_s;
+    case SubjectKind::Recording: return u"recording"_s;
+    case SubjectKind::Release: return u"release"_s;
+    case SubjectKind::ReleaseGroup: return u"release_group"_s;
+    case SubjectKind::Artist: return u"artist"_s;
+    case SubjectKind::Work: return u"work"_s;
+    case SubjectKind::Playlist: return u"playlist"_s;
+    case SubjectKind::Genre: return u"genre"_s;
+    case SubjectKind::Link: return u"link"_s;
+    }
+    return u"playlist"_s;
+}
+
+QString serviceNameForItem(const Item &item, const QString &fallbackExt,
+                           const ServiceRoutingTable *routing, SubjectKind targetKind)
+{
+    if (routing) {
+        if (const auto declared = routing->serviceItem(fallbackExt, subjectKindName(targetKind)))
+            return declared->service;
+        if (const QString primary = routing->primaryService(fallbackExt); !primary.isEmpty())
+            return primary;
+    }
     if (!item.source.ref.service.isEmpty()) return item.source.ref.service;
     if (fallbackExt == u"org.muzaiten.ytm"_s) return u"ytm"_s;
     return fallbackExt;
@@ -1747,29 +1770,61 @@ void ExtensionCatalogueView::resumeOrOpen(const ExtensionStatus &extension, cons
     open(extension, fallbackDestination);
 }
 
+ExtensionCatalogue::Reference ExtensionCatalogueView::detailReferenceForItem(
+    const ExtensionStatus &extension, const ServiceRoutingTable *routing,
+    ExtensionCatalogue::SubjectKind kind, const QString &itemKey,
+    bool *hasDeclaredServiceOut)
+{
+    const QString kindName = subjectKindName(kind);
+    auto declared = extension.serviceItemFor(kindName);
+    if (!declared && routing) declared = routing->serviceItem(extension.id, kindName);
+
+    QString service;
+    QString itemType;
+    bool hasDeclaredService = false;
+    if (declared) {
+        service = declared->service;
+        itemType = declared->item;
+        hasDeclaredService = true;
+    } else {
+        service = extension.primaryService();
+        if (service.isEmpty() && routing) service = routing->primaryService(extension.id);
+        hasDeclaredService = !service.isEmpty();
+        if (service.isEmpty())
+            service = extension.id == u"org.muzaiten.ytm"_s ? u"ytm"_s : extension.id;
+        itemType = u"playlist"_s;
+        switch (kind) {
+        case SubjectKind::Release: itemType = u"release"_s; break;
+        case SubjectKind::ReleaseGroup: itemType = u"release-group"_s; break;
+        case SubjectKind::Artist: itemType = u"artist"_s; break;
+        case SubjectKind::Recording: itemType = u"recording"_s; break;
+        case SubjectKind::Track: itemType = u"track"_s; break;
+        case SubjectKind::Work: itemType = u"work"_s; break;
+        case SubjectKind::Playlist: itemType = u"playlist"_s; break;
+        case SubjectKind::Genre: itemType = u"genre"_s; break;
+        case SubjectKind::Link: itemType = u"link"_s; break;
+        }
+    }
+    if (hasDeclaredServiceOut) *hasDeclaredServiceOut = hasDeclaredService;
+    return Reference{service, itemType, itemKey};
+}
+
 void ExtensionCatalogueView::openItemDetail(const ExtensionStatus &extension, ExtensionCatalogue::SubjectKind kind,
                                             const QString &itemKey, const QString &displayTitle)
 {
     if (extension.id.isEmpty() || itemKey.isEmpty()) return;
-    const QString service = extension.id == u"org.muzaiten.ytm"_s ? u"ytm"_s : extension.id;
-    QString itemType = u"playlist"_s;
-    switch (kind) {
-    case SubjectKind::Release: itemType = u"release"_s; break;
-    case SubjectKind::ReleaseGroup: itemType = u"release-group"_s; break;
-    case SubjectKind::Artist: itemType = u"artist"_s; break;
-    case SubjectKind::Recording: itemType = u"recording"_s; break;
-    case SubjectKind::Track: itemType = u"track"_s; break;
-    case SubjectKind::Playlist: itemType = u"playlist"_s; break;
-    default: break;
-    }
-    Reference ref{service, itemType, itemKey};
+    const auto routing = m_client ? m_client->serviceRouting() : ServiceRoutingTable::empty();
+    bool hasDeclaredService = false;
+    Reference ref = detailReferenceForItem(extension, routing.get(), kind, itemKey, &hasDeclaredService);
     if (m_extension == extension.id && m_ready && !m_route.isNull() && !m_routeStaleOnResume) {
         m_suspended = false;
         m_rememberedDetail.reset();
-        if (!m_items.isEmpty() && !m_items.first().source.ref.service.isEmpty()) {
-            ref.service = m_items.first().source.ref.service;
-        } else if (m_detailRoot && !m_detailRoot->source.ref.service.isEmpty()) {
-            ref.service = m_detailRoot->source.ref.service;
+        if (!hasDeclaredService) {
+            if (!m_items.isEmpty() && !m_items.first().source.ref.service.isEmpty()) {
+                ref.service = m_items.first().source.ref.service;
+            } else if (m_detailRoot && !m_detailRoot->source.ref.service.isEmpty()) {
+                ref.service = m_detailRoot->source.ref.service;
+            }
         }
         requestDetailRef(ref, kind, displayTitle, true);
         return;
@@ -1779,7 +1834,7 @@ void ExtensionCatalogueView::openItemDetail(const ExtensionStatus &extension, Ex
         : ExtensionDestination{u"home"_s, u"Home"_s};
     open(extension, dest);
     if (m_ready && !m_route.isNull()) {
-        if (!m_items.isEmpty() && !m_items.first().source.ref.service.isEmpty()) {
+        if (!hasDeclaredService && !m_items.isEmpty() && !m_items.first().source.ref.service.isEmpty()) {
             ref.service = m_items.first().source.ref.service;
         }
         requestDetailRef(ref, kind, displayTitle, false);
@@ -3935,10 +3990,12 @@ void ExtensionCatalogueView::appendGoToNavigationActions(QMenu *menu, const Item
 {
     if (!menu) return;
 
+    const auto routing = m_client ? m_client->serviceRouting() : nullptr;
     std::optional<std::pair<Reference, QString>> albumNav;
     if (item.release && item.release->ref && !item.release->ref->key.isEmpty()) {
         Reference ref = *item.release->ref;
-        if (ref.service.isEmpty()) ref.service = serviceNameForItem(item, m_extension);
+        if (ref.service.isEmpty())
+            ref.service = serviceNameForItem(item, m_extension, routing.get(), SubjectKind::Release);
         const bool sameAsCurrent = excludeCurrentDetail && m_detailRoot
             && (m_detailRoot->kind == SubjectKind::Release || m_detailRoot->kind == SubjectKind::ReleaseGroup)
             && m_detailRoot->source.ref.key == ref.key;
@@ -3959,7 +4016,8 @@ void ExtensionCatalogueView::appendGoToNavigationActions(QMenu *menu, const Item
                 && m_detailRoot->source.ref.key == credit.artist.ref.key;
             if (sameAsCurrent) continue;
             Reference ref = credit.artist.ref;
-            if (ref.service.isEmpty()) ref.service = serviceNameForItem(item, m_extension);
+            if (ref.service.isEmpty())
+                ref.service = serviceNameForItem(item, m_extension, routing.get(), SubjectKind::Artist);
             artistNavs.append({ref, credit.name});
         }
     }

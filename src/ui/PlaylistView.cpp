@@ -598,6 +598,9 @@ public:
             QStringList parts;
             if (index.column() == RatingColumn && !item.occurrenceId.isEmpty() && item.effectiveRating0To100 >= 0)
                 parts << StarRating::exactText(item.effectiveRating0To100);
+            if (item.routeIssue.kind != ListingRouteFailure::Kind::None && !item.routeIssue.message.isEmpty()) {
+                parts << item.routeIssue.message;
+            }
             if (!item.sourceText.isEmpty()) {
                 parts << QStringLiteral("Imported as: %1").arg(item.sourceText);
             }

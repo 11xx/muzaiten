@@ -18,6 +18,16 @@ enum class PlaylistItemStatus {
     Approximate, // auto-picked a best guess below the confidence bar; awaiting a glance
 };
 
+struct ListingRouteFailure {
+    enum class Kind { None, Ambiguous, ExtensionDisabled, NoProvider };
+    Kind kind = Kind::None;
+    QString service;
+    QString extensionId;
+    QStringList candidates;
+    QString message;
+    bool operator==(const ListingRouteFailure &) const = default;
+};
+
 struct PlaylistItem {
     qint64 id = 0;
     qint64 playlistId = 0;
@@ -41,6 +51,7 @@ struct PlaylistItem {
     QString occurrenceId, recordingId, boundSourceId;
     std::optional<LocalFileIdentity> localFile;
     std::optional<LocalCatalogueIdentity> localCatalogue;
+    ListingRouteFailure routeIssue;
     QByteArray coreBody;
 };
 
