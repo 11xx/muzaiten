@@ -246,90 +246,72 @@ class RegistryAndCodegenTests(unittest.TestCase):
 
     def test_fix_schema_witness(self) -> None:
         reg = schema_check.load_registry()
+        edited = copy.deepcopy(reg)
 
         # Negative, zero, boolean, and over-ceiling method limits must fail validation.
-        def assert_bad(mutator, expected_code: str) -> None:
-            edited = copy.deepcopy(reg)
-            mutator(edited)
-            with self.assertRaises(schema_check.RegistryValidationError) as ctx:
-                schema_check.validate_registry(edited)
-            self.assertEqual(ctx.exception.code, expected_code)
+        def assert_mutated_invalid(container: dict, key: str, bad_value, expected_code: str) -> None:
+            saved = container[key]
+            container[key] = bad_value
+            try:
+                with self.assertRaises(schema_check.RegistryValidationError) as ctx:
+                    schema_check.validate_registry(edited)
+                self.assertEqual(ctx.exception.code, expected_code)
+            finally:
+                container[key] = saved
 
-        assert_bad(
-            lambda d: next(m for m in d["methods"] if m["name"] == "radio.next")["limits"].__setitem__("max_tracks", -1),
-            "INVALID_LIMITS",
-        )
-        assert_bad(
-            lambda d: next(m for m in d["methods"] if m["name"] == "radio.next")["limits"].__setitem__("max_tracks", 0),
-            "INVALID_LIMITS",
-        )
-        assert_bad(
-            lambda d: next(m for m in d["methods"] if m["name"] == "radio.next")["limits"].__setitem__("max_tracks", True),
-            "INVALID_LIMITS",
-        )
-        assert_bad(
-            lambda d: next(m for m in d["methods"] if m["name"] == "catalogue.page")["limits"].__setitem__("max_items", 201),
-            "INVALID_LIMITS",
-        )
-        assert_bad(
-            lambda d: d["manifest"]["limits"]["catalogue.page"].__setitem__("max_items_ceiling", 199),
-            "LIMIT_CEILING_MISMATCH",
-        )
-        assert_bad(
-            lambda d: next(m for m in d["methods"] if m["name"] == "secrets.get")["limits"].__setitem__("max_value_bytes", 1024),
-            "LIMIT_CEILING_MISMATCH",
-        )
-        assert_bad(
-            lambda d: next(m for m in d["methods"] if m["name"] == "catalogue.page")["paging"].__setitem__("cursor_max_bytes", 256),
-            "INVALID_PAGING",
-        )
+        def assert_deleted_invalid(container: dict, key: str, expected_code: str) -> None:
+            saved = container.pop(key)
+            try:
+                with self.assertRaises(schema_check.RegistryValidationError, msg=f"deleting {key} must fail") as ctx:
+                    schema_check.validate_registry(edited)
+                self.assertEqual(ctx.exception.code, expected_code)
+            finally:
+                container[key] = saved
+
+        methods_by_name = {m["name"]: m for m in edited["methods"]}
+        frames_by_name = {f["name"]: f for f in edited["frames"]}
+        errors_by_code = {e["code"]: e for e in edited["errors"]}
+
+        assert_mutated_invalid(methods_by_name["radio.next"]["limits"], "max_tracks", -1, "INVALID_LIMITS")
+        assert_mutated_invalid(methods_by_name["radio.next"]["limits"], "max_tracks", 0, "INVALID_LIMITS")
+        assert_mutated_invalid(methods_by_name["radio.next"]["limits"], "max_tracks", True, "INVALID_LIMITS")
+        assert_mutated_invalid(methods_by_name["catalogue.page"]["limits"], "max_items", 201, "INVALID_LIMITS")
+        assert_mutated_invalid(edited["manifest"]["limits"]["catalogue.page"], "max_items_ceiling", 199, "LIMIT_CEILING_MISMATCH")
+        assert_mutated_invalid(methods_by_name["secrets.get"]["limits"], "max_value_bytes", 1024, "LIMIT_CEILING_MISMATCH")
+        assert_mutated_invalid(methods_by_name["catalogue.page"]["paging"], "cursor_max_bytes", 256, "INVALID_PAGING")
 
         # Deleting any required method limit or paging key must fail schema validation rather than crashing at runtime.
-        edited = copy.deepcopy(reg)
         for method in edited["methods"]:
-            mname = method["name"]
             for lkey in list(method["limits"].keys()):
-                saved = method["limits"].pop(lkey)
-                try:
-                    with self.assertRaises(schema_check.RegistryValidationError, msg=f"deleting {mname}.limits.{lkey} must fail") as ctx:
-                        schema_check.validate_registry(edited)
-                    self.assertEqual(ctx.exception.code, "MISSING_REQUIRED_LIMIT")
-                finally:
-                    method["limits"][lkey] = saved
+                assert_deleted_invalid(method["limits"], lkey, "MISSING_REQUIRED_LIMIT")
             for pkey in list(method["paging"].keys()):
-                saved = method["paging"].pop(pkey)
-                try:
-                    with self.assertRaises(schema_check.RegistryValidationError, msg=f"deleting {mname}.paging.{pkey} must fail") as ctx:
-                        schema_check.validate_registry(edited)
-                    self.assertEqual(ctx.exception.code, "INVALID_PAGING")
-                finally:
-                    method["paging"][pkey] = saved
+                assert_deleted_invalid(method["paging"], pkey, "INVALID_PAGING")
 
         # Sibling required manifest, frame, and error schema fields indexed at runtime must also fail validation if deleted.
-        for deletor, expected_code in (
-            (lambda d: d["manifest"].pop("id_pattern"), "INVALID_MANIFEST"),
-            (lambda d: d["manifest"].pop("service_token_pattern"), "INVALID_MANIFEST"),
-            (lambda d: d["manifest"].pop("item_token_pattern"), "INVALID_MANIFEST"),
-            (lambda d: d["manifest"]["credentials"].pop("kinds"), "INVALID_CREDENTIALS_SCHEMA"),
-            (lambda d: d["manifest"]["credentials"].pop("provisions"), "INVALID_CREDENTIALS_SCHEMA"),
-            (lambda d: d["manifest"]["credentials"].pop("required_fields"), "INVALID_CREDENTIALS_SCHEMA"),
-            (lambda d: d["manifest"]["credentials"].pop("unmaskable_kinds"), "INVALID_CREDENTIALS_SCHEMA"),
-            (lambda d: d["manifest"]["application_config"].pop("key_pattern"), "INVALID_APP_CONFIG_SCHEMA"),
-            (lambda d: d["manifest"]["destinations"].pop("roles"), "INVALID_MANIFEST"),
-            (lambda d: d["manifest"]["destinations"].pop("pagination_modes"), "INVALID_MANIFEST"),
-            (lambda d: d["manifest"]["actions"].pop("placements"), "INVALID_MANIFEST"),
-            (lambda d: d["manifest"]["actions"].pop("inputs"), "INVALID_MANIFEST"),
-            (lambda d: d["manifest"]["actions"].pop("roles"), "INVALID_MANIFEST"),
-            (lambda d: d["manifest"]["actions"].pop("catalogue_outcomes"), "INVALID_MANIFEST"),
-            (lambda d: d["manifest"]["item_url"].pop("schemes"), "INVALID_MANIFEST"),
-            (lambda d: next(f for f in d["frames"] if f["name"] == "notify:status")["payload_schema"].pop("root_states"), "INVALID_FRAME_SCHEMA"),
-            (lambda d: next(f for f in d["frames"] if f["name"] == "notify:status")["payload_schema"].pop("capability_states"), "INVALID_FRAME_SCHEMA"),
-            (lambda d: next(f for f in d["frames"] if f["name"] == "notify:credential.changed")["payload_schema"].pop("changes"), "INVALID_FRAME_SCHEMA"),
-            (lambda d: next(f for f in d["frames"] if f["name"] == "notify:credential.changed")["payload_schema"].pop("revision_on_changes"), "INVALID_FRAME_SCHEMA"),
-            (lambda d: next(e for e in d["errors"] if e["code"] == "rate_limited")["detail_schema"]["fields"]["retry_after_ms"].pop("min"), "INVALID_DETAIL_SCHEMA"),
-            (lambda d: next(e for e in d["errors"] if e["code"] == "rate_limited")["detail_schema"]["fields"]["retry_after_ms"].pop("max"), "INVALID_DETAIL_SCHEMA"),
+        for container, key, expected_code in (
+            (edited["manifest"], "id_pattern", "INVALID_MANIFEST"),
+            (edited["manifest"], "service_token_pattern", "INVALID_MANIFEST"),
+            (edited["manifest"], "item_token_pattern", "INVALID_MANIFEST"),
+            (edited["manifest"]["credentials"], "kinds", "INVALID_CREDENTIALS_SCHEMA"),
+            (edited["manifest"]["credentials"], "provisions", "INVALID_CREDENTIALS_SCHEMA"),
+            (edited["manifest"]["credentials"], "required_fields", "INVALID_CREDENTIALS_SCHEMA"),
+            (edited["manifest"]["credentials"], "unmaskable_kinds", "INVALID_CREDENTIALS_SCHEMA"),
+            (edited["manifest"]["application_config"], "key_pattern", "INVALID_APP_CONFIG_SCHEMA"),
+            (edited["manifest"]["destinations"], "roles", "INVALID_MANIFEST"),
+            (edited["manifest"]["destinations"], "pagination_modes", "INVALID_MANIFEST"),
+            (edited["manifest"]["actions"], "placements", "INVALID_MANIFEST"),
+            (edited["manifest"]["actions"], "inputs", "INVALID_MANIFEST"),
+            (edited["manifest"]["actions"], "roles", "INVALID_MANIFEST"),
+            (edited["manifest"]["actions"], "catalogue_outcomes", "INVALID_MANIFEST"),
+            (edited["manifest"]["item_url"], "schemes", "INVALID_MANIFEST"),
+            (frames_by_name["notify:status"]["payload_schema"], "root_states", "INVALID_FRAME_SCHEMA"),
+            (frames_by_name["notify:status"]["payload_schema"], "capability_states", "INVALID_FRAME_SCHEMA"),
+            (frames_by_name["notify:credential.changed"]["payload_schema"], "changes", "INVALID_FRAME_SCHEMA"),
+            (frames_by_name["notify:credential.changed"]["payload_schema"], "revision_on_changes", "INVALID_FRAME_SCHEMA"),
+            (errors_by_code["rate_limited"]["detail_schema"]["fields"]["retry_after_ms"], "min", "INVALID_DETAIL_SCHEMA"),
+            (errors_by_code["rate_limited"]["detail_schema"]["fields"]["retry_after_ms"], "max", "INVALID_DETAIL_SCHEMA"),
         ):
-            assert_bad(deletor, expected_code)
+            assert_deleted_invalid(container, key, expected_code)
 
         # Pin contractual Appendix A.1 method contracts and bounds separately from schema structure.
         methods = {m["name"]: m for m in reg["methods"]}

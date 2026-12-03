@@ -32,6 +32,71 @@ class RunnerSelfTests(unittest.TestCase):
         cls.registry = schema_check.load_registry()
         cls.scenario = json.loads(SCENARIO_PATH.read_text(encoding="utf-8"))
 
+        omit_manifest = copy.deepcopy(cls.scenario["manifest"])
+        omit_manifest["capabilities"] = ["actions", "connections", "library.read"]
+        omit_manifest["optional_capabilities"] = ["library.files"]
+        for drop_key in ("credentials", "destinations", "feedback", "limits"):
+            omit_manifest.pop(drop_key, None)
+        omit_manifest["actions"] = [a for a in omit_manifest["actions"] if a["placement"] == "extensions-menu"]
+
+        auth_scenario = copy.deepcopy(cls.scenario)
+        auth_scenario["auth"]["continue_timeout_ms"] = 80
+        auth_manifest = copy.deepcopy(auth_scenario["manifest"])
+        auth_manifest["capabilities"] = ["auth.interaction", "connections"]
+        auth_manifest["optional_capabilities"] = []
+        for drop_key in ("actions", "credentials", "destinations", "feedback", "limits"):
+            auth_manifest.pop(drop_key, None)
+
+        specs: list[tuple[str, str | None, str, dict, dict, bool]] = [
+            ("wrong-error-code", "wrong-error-code", "smoke", cls.scenario["manifest"], cls.scenario, False),
+            ("oversized-line", "oversized-line", "smoke", cls.scenario["manifest"], cls.scenario, False),
+            ("id-backwards", "id-backwards", "smoke", cls.scenario["manifest"], cls.scenario, False),
+            ("retired-v1-error", "retired-v1-error", "catalogue", cls.scenario["manifest"], cls.scenario, False),
+            ("bad-scope-echo", "bad-scope-echo", "smoke", cls.scenario["manifest"], cls.scenario, False),
+            ("extra-secret-param", "extra-secret-param", "smoke", cls.scenario["manifest"], cls.scenario, False),
+            ("v1-hello", "v1-hello", "smoke", cls.scenario["manifest"], cls.scenario, False),
+            ("leak-log", "leak-log", "smoke", cls.scenario["manifest"], cls.scenario, False),
+            ("leak-stderr", "leak-stderr", "smoke", cls.scenario["manifest"], cls.scenario, False),
+            ("oversized-page", "oversized-page", "smoke", cls.scenario["manifest"], cls.scenario, False),
+            ("wrong-switch", "wrong-switch", "connections", cls.scenario["manifest"], cls.scenario, False),
+            ("leak-stderr-split", "leak-stderr-split", "smoke", cls.scenario["manifest"], cls.scenario, False),
+            ("leak-stderr-post-cap", "leak-stderr-post-cap", "smoke", cls.scenario["manifest"], cls.scenario, False),
+            ("leak-invalid-v", "leak-invalid-v", "smoke", cls.scenario["manifest"], cls.scenario, False),
+            ("eof-crash", "eof-crash", "smoke", cls.scenario["manifest"], cls.scenario, False),
+            ("reverse-noop", "reverse-noop", "auth_secrets_library", cls.scenario["manifest"], cls.scenario, False),
+            ("omit-locator-noop", "omit-locator-noop", "auth_secrets_library", omit_manifest, cls.scenario, False),
+            ("auth-continue-noop", "auth-continue-noop", "auth_secrets_library", auth_manifest, auth_scenario, False),
+            ("auth-continue-no-loopback", "auth-continue-no-loopback", "auth_secrets_library", auth_manifest, auth_scenario, False),
+            ("auth-missing-loopback-handle", None, "auth_secrets_library", auth_manifest, auth_scenario, True),
+        ]
+
+        def run_spec(spec: tuple[str, str | None, str, dict, dict, bool]) -> tuple[str, runner.RunReport]:
+            key, fault, phase, manifest, scenario, drop_lb = spec
+            argv = [sys.executable, "-IB", str(FAKE_HELPER_PATH)]
+            if fault is not None:
+                argv.extend(["--fault", fault])
+            eng = runner.ConformanceRunner(
+                registry=cls.registry,
+                manifest=manifest,
+                argv=argv,
+                scenario=scenario,
+                net_sandbox="none",
+            )
+            if drop_lb:
+                orig_spawn = eng._spawn
+
+                def spawn_without_loopback(*args, **kwargs):
+                    host = orig_spawn(*args, **kwargs)
+                    host.get_loopback = lambda _ticket: None  # type: ignore[method-assign]
+                    return host
+
+                eng._spawn = spawn_without_loopback  # type: ignore[method-assign]
+            mode = "smoke" if phase == "smoke" else "full"
+            return key, eng.run(mode=mode, phase_filter=phase)
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            cls.fault_reports: dict[str, runner.RunReport] = dict(pool.map(run_spec, specs))
+
     def test_exemplars_replay_cleanly_and_cover_registry(self) -> None:
         lines = [line for line in EXEMPLARS_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertGreaterEqual(len(lines), 1)
@@ -112,36 +177,22 @@ class RunnerSelfTests(unittest.TestCase):
 
     def test_mutated_fake_helper_fails(self) -> None:
         # Exercise at least the three required mutations (wrong error code, oversized line,
-        # backwards ID) plus key protocol-2 failure modes concurrently for fast wall time.
-        mutations: list[tuple[str, str, str]] = [
-            ("wrong-error-code", "smoke", "WIRE_DISALLOWED_METHOD_ERROR"),
-            ("oversized-line", "smoke", "WIRE_OVERSIZED_DEFAULT_LINE"),
-            ("id-backwards", "smoke", "WIRE_ID_NOT_INCREASING"),
-            ("retired-v1-error", "catalogue", "WIRE_RETIRED_V1_ERROR"),
-            ("bad-scope-echo", "smoke", "WIRE_BAD_SCOPE_ECHO"),
-            ("extra-secret-param", "smoke", "WIRE_UNKNOWN_PARAM_REJECTED"),
-            ("v1-hello", "smoke", "WIRE_BAD_PROTOCOL_VERSION"),
-            ("leak-log", "smoke", "WIRE_SECRET_LEAK"),
-            ("leak-stderr", "smoke", "WIRE_SECRET_LEAK"),
+        # backwards ID) plus key protocol-2 failure modes.
+        mutations: list[tuple[str, str]] = [
+            ("wrong-error-code", "WIRE_DISALLOWED_METHOD_ERROR"),
+            ("oversized-line", "WIRE_OVERSIZED_DEFAULT_LINE"),
+            ("id-backwards", "WIRE_ID_NOT_INCREASING"),
+            ("retired-v1-error", "WIRE_RETIRED_V1_ERROR"),
+            ("bad-scope-echo", "WIRE_BAD_SCOPE_ECHO"),
+            ("extra-secret-param", "WIRE_UNKNOWN_PARAM_REJECTED"),
+            ("v1-hello", "WIRE_BAD_PROTOCOL_VERSION"),
+            ("leak-log", "WIRE_SECRET_LEAK"),
+            ("leak-stderr", "WIRE_SECRET_LEAK"),
         ]
         sentinel_val = self.scenario["leak_sentinels"]["synthetic_secret"]
 
-        def run_one(spec: tuple[str, str, str]) -> tuple[str, str, runner.RunReport]:
-            fault, phase, expected = spec
-            eng = runner.ConformanceRunner(
-                registry=self.registry,
-                manifest=self.scenario["manifest"],
-                argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", fault],
-                scenario=self.scenario,
-                net_sandbox="none",
-            )
-            mode = "smoke" if phase == "smoke" else "full"
-            return fault, expected, eng.run(mode=mode, phase_filter=phase)
-
-        with ThreadPoolExecutor(max_workers=len(mutations)) as pool:
-            results = list(pool.map(run_one, mutations))
-
-        for fault, expected, report in results:
+        for fault, expected in mutations:
+            report = self.fault_reports[fault]
             with self.subTest(fault=fault):
                 self.assertFalse(report.passed, f"mutated helper --fault {fault} unexpectedly passed")
                 failed = [c for c in report.cases if not c.passed]
@@ -409,14 +460,7 @@ class RunnerSelfTests(unittest.TestCase):
 
     def test_fix_oversized_page(self) -> None:
         # Live smoke run rejects a page exceeding the declared manifest limit (100 < ceiling 200).
-        eng = runner.ConformanceRunner(
-            registry=self.registry,
-            manifest=self.scenario["manifest"],
-            argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", "oversized-page"],
-            scenario=self.scenario,
-            net_sandbox="none",
-        )
-        report = eng.run(mode="smoke")
+        report = self.fault_reports["oversized-page"]
         self.assertFalse(report.passed)
         self.assertEqual(report.cases[0].diagnostic_code, "WIRE_LIMIT_EXCEEDED")
 
@@ -650,14 +694,7 @@ class RunnerSelfTests(unittest.TestCase):
 
     def test_fix_wrong_switch(self) -> None:
         # Live connections phase rejects a helper opening the wrong account / switch_id.
-        eng = runner.ConformanceRunner(
-            registry=self.registry,
-            manifest=self.scenario["manifest"],
-            argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", "wrong-switch"],
-            scenario=self.scenario,
-            net_sandbox="none",
-        )
-        report = eng.run(mode="full", phase_filter="connections")
+        report = self.fault_reports["wrong-switch"]
         self.assertFalse(report.passed)
 
         # Wire-level correlation rejects wrong account or wrong switch_id on replacement open and switch receipt.
@@ -726,18 +763,8 @@ class RunnerSelfTests(unittest.TestCase):
 
     def test_fix_stderr_split(self) -> None:
         # Sentinel spanning the 4096-byte read boundary AND after the 64 KiB diagnostic buffer fills.
-        def run_fault(fault_name: str) -> runner.RunReport:
-            eng = runner.ConformanceRunner(
-                registry=self.registry,
-                manifest=self.scenario["manifest"],
-                argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", fault_name],
-                scenario=self.scenario,
-                net_sandbox="none",
-            )
-            return eng.run(mode="smoke")
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            rep_split, rep_post_cap = list(pool.map(run_fault, ("leak-stderr-split", "leak-stderr-post-cap")))
+        rep_split = self.fault_reports["leak-stderr-split"]
+        rep_post_cap = self.fault_reports["leak-stderr-post-cap"]
 
         for label, rep in (("split", rep_split), ("post_cap", rep_post_cap)):
             with self.subTest(case=label):
@@ -746,14 +773,7 @@ class RunnerSelfTests(unittest.TestCase):
 
     def test_fix_report_leak(self) -> None:
         sentinel = self.scenario["leak_sentinels"]["synthetic_secret"]
-        eng = runner.ConformanceRunner(
-            registry=self.registry,
-            manifest=self.scenario["manifest"],
-            argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", "leak-invalid-v"],
-            scenario=self.scenario,
-            net_sandbox="none",
-        )
-        report = eng.run(mode="smoke")
+        report = self.fault_reports["leak-invalid-v"]
         self.assertFalse(report.passed)
         serialized = json.dumps([
             {"code": v.diagnostic_code, "method": v.method, "detail": v.detail}
@@ -796,31 +816,8 @@ class RunnerSelfTests(unittest.TestCase):
 
     def test_fix_reverse_noop(self) -> None:
         # Both a no-op reverse suite and a no-op library.files omission trigger must fail auth_secrets_library.
-        omit_manifest = copy.deepcopy(self.scenario["manifest"])
-        omit_manifest["capabilities"] = ["actions", "connections", "library.read"]
-        omit_manifest["optional_capabilities"] = ["library.files"]
-        omit_manifest.pop("credentials", None)
-        omit_manifest.pop("destinations", None)
-        omit_manifest.pop("feedback", None)
-        omit_manifest.pop("limits", None)
-        omit_manifest["actions"] = [a for a in omit_manifest["actions"] if a["placement"] == "extensions-menu"]
-
-        def run_case(spec: tuple[str, dict]) -> runner.RunReport:
-            fault_name, manifest = spec
-            eng = runner.ConformanceRunner(
-                registry=self.registry,
-                manifest=manifest,
-                argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", fault_name],
-                scenario=self.scenario,
-                net_sandbox="none",
-            )
-            return eng.run(mode="full", phase_filter="auth_secrets_library")
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            rep_suite, rep_omit = list(pool.map(run_case, [
-                ("reverse-noop", self.scenario["manifest"]),
-                ("omit-locator-noop", omit_manifest),
-            ]))
+        rep_suite = self.fault_reports["reverse-noop"]
+        rep_omit = self.fault_reports["omit-locator-noop"]
 
         self.assertFalse(rep_suite.passed)
         self.assertEqual(rep_suite.cases[0].diagnostic_code, "CASE_REVERSE_COVERAGE")
@@ -853,14 +850,7 @@ class RunnerSelfTests(unittest.TestCase):
 
     def test_fix_eof_crash(self) -> None:
         # Live smoke run must fail when helper exits nonzero on stdin EOF.
-        eng = runner.ConformanceRunner(
-            registry=self.registry,
-            manifest=self.scenario["manifest"],
-            argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", "eof-crash"],
-            scenario=self.scenario,
-            net_sandbox="none",
-        )
-        report = eng.run(mode="smoke")
+        report = self.fault_reports["eof-crash"]
         self.assertFalse(report.passed)
         self.assertEqual(report.cases[0].diagnostic_code, "HOST_NONZERO_EXIT")
 
@@ -1058,49 +1048,9 @@ class RunnerSelfTests(unittest.TestCase):
             f2.result()
 
     def test_fix_auth_continuation(self) -> None:
-        auth_scenario = copy.deepcopy(self.scenario)
-        auth_scenario["auth"]["continue_timeout_ms"] = 80
-        auth_manifest = copy.deepcopy(auth_scenario["manifest"])
-        auth_manifest["capabilities"] = ["auth.interaction", "connections"]
-        auth_manifest["optional_capabilities"] = []
-        for drop_key in ("actions", "credentials", "destinations", "feedback", "limits"):
-            auth_manifest.pop(drop_key, None)
-
-        def run_fault(fault_name: str) -> runner.RunReport:
-            eng = runner.ConformanceRunner(
-                registry=self.registry,
-                manifest=auth_manifest,
-                argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", fault_name],
-                scenario=auth_scenario,
-                net_sandbox="none",
-            )
-            return eng.run(mode="full", phase_filter="auth_secrets_library")
-
-        def run_missing_loopback_handle() -> runner.RunReport:
-            eng = runner.ConformanceRunner(
-                registry=self.registry,
-                manifest=auth_manifest,
-                argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH)],
-                scenario=auth_scenario,
-                net_sandbox="none",
-            )
-            orig_spawn = eng._spawn
-
-            def spawn_without_loopback(*args, **kwargs):
-                host = orig_spawn(*args, **kwargs)
-                host.get_loopback = lambda _ticket: None  # type: ignore[method-assign]
-                return host
-
-            eng._spawn = spawn_without_loopback  # type: ignore[method-assign]
-            return eng.run(mode="full", phase_filter="auth_secrets_library")
-
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            f_noop = pool.submit(run_fault, "auth-continue-noop")
-            f_no_lb = pool.submit(run_fault, "auth-continue-no-loopback")
-            f_missing_handle = pool.submit(run_missing_loopback_handle)
-            rep_noop = f_noop.result()
-            rep_no_lb = f_no_lb.result()
-            rep_missing_handle = f_missing_handle.result()
+        rep_noop = self.fault_reports["auth-continue-noop"]
+        rep_no_lb = self.fault_reports["auth-continue-no-loopback"]
+        rep_missing_handle = self.fault_reports["auth-missing-loopback-handle"]
 
         self.assertFalse(rep_noop.passed, "continuing auth.answer without a next interaction must fail")
         self.assertEqual(rep_noop.cases[0].diagnostic_code, "CASE_AUTH_CONTINUATION_MISSING")
