@@ -106,8 +106,20 @@ class RunnerSelfTests(unittest.TestCase):
             mode = "smoke" if phase == "smoke" else "full"
             return key, eng.run(mode=mode, phase_filter=phase)
 
-        with ThreadPoolExecutor(max_workers=12) as pool:
+        def run_minimal_full() -> runner.RunReport:
+            eng = runner.ConformanceRunner(
+                registry=cls.registry,
+                manifest=cls.scenario["manifest"],
+                argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH)],
+                scenario=cls.scenario,
+                net_sandbox="none",
+            )
+            return eng.run(mode="full", workers=7)
+
+        with ThreadPoolExecutor(max_workers=14) as pool:
+            full_future = pool.submit(run_minimal_full)
             cls.fault_reports: dict[str, runner.RunReport] = dict(pool.map(run_spec, specs))
+            cls.minimal_full_report: runner.RunReport = full_future.result()
 
     def test_exemplars_replay_cleanly_and_cover_registry(self) -> None:
         lines = [line for line in EXEMPLARS_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -162,15 +174,8 @@ class RunnerSelfTests(unittest.TestCase):
             self.assertTrue(env["HOME"].startswith(tmp))
             self.assertTrue(env["MUZAITEN_EXTENSION_CACHE_DIR"].startswith(tmp))
 
-        # Full conformance run against clean fake_helper.py.
-        eng = runner.ConformanceRunner(
-            registry=self.registry,
-            manifest=self.scenario["manifest"],
-            argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH)],
-            scenario=self.scenario,
-            net_sandbox="none",
-        )
-        report = eng.run(mode="full", workers=7)
+        # Full conformance run against clean fake_helper.py (executed concurrently in setUpClass).
+        report = self.minimal_full_report
         self.assertEqual(report.coverage_errors, [])
         failed = [c for c in report.cases if not c.passed]
         self.assertTrue(report.passed, f"unexpected runner failures: {failed}")
@@ -1072,56 +1077,86 @@ class RunnerSelfTests(unittest.TestCase):
         self.assertEqual(rep_missing_handle.cases[0].diagnostic_code, "CASE_LOOPBACK_MISSING")
 
     def test_fix_high_fd(self) -> None:
-        def run_case(mode: str) -> None:
-            host: fake_host.FakeHost | None = None
-            held: list[int] = []
-            with open(os.devnull, "rb") as source:
-                try:
-                    if mode == "stdin_high":
-                        host = fake_host.FakeHost(
-                            self.registry,
-                            self.scenario["manifest"],
-                            [sys.executable, "-IB", str(FAKE_HELPER_PATH)],
-                            granted=[],
-                            scenario=self.scenario,
-                        )
-                    while not held or held[-1] < 1050:
-                        held.append(os.dup(source.fileno()))
-                    if host is None:
-                        host = fake_host.FakeHost(
-                            self.registry,
-                            self.scenario["manifest"],
-                            [sys.executable, "-IB", str(FAKE_HELPER_PATH)],
-                            granted=[],
-                            scenario=self.scenario,
-                        )
-                    if mode == "wake_high":
-                        for fd in held:
-                            os.close(fd)
-                        held.clear()
-                    hello = host.start()
-                    self.assertEqual(hello["protocol_version"], 2)
-                    assert host._proc is not None and host._proc.stdin is not None
-                    stdin_fd = host._proc.stdin.fileno()
-                    wake_fd = host._wake_r
-                    assert wake_fd is not None
-                    if mode == "high_fd":
-                        self.assertGreater(stdin_fd, 1024)
-                        self.assertGreater(wake_fd, 1024)
-                    elif mode == "stdin_high":
-                        self.assertGreater(stdin_fd, 1024)
-                    elif mode == "wake_high":
-                        self.assertGreater(wake_fd, 1024)
-                    host.shutdown()
-                finally:
-                    if host is not None:
-                        host.cleanup()
-                    for fd in held:
-                        os.close(fd)
+        # Launch the real helper while the parent holds descriptors above 1024 (both wakeup pipe and stdin > 1024).
+        host: fake_host.FakeHost | None = None
+        held: list[int] = []
+        with open(os.devnull, "rb") as source:
+            try:
+                while not held or held[-1] < 1050:
+                    held.append(os.dup(source.fileno()))
+                host = fake_host.FakeHost(
+                    self.registry,
+                    self.scenario["manifest"],
+                    [sys.executable, "-IB", str(FAKE_HELPER_PATH)],
+                    granted=[],
+                    scenario=self.scenario,
+                )
+                hello = host.start()
+                self.assertEqual(hello["protocol_version"], 2)
+                assert host._proc is not None and host._proc.stdin is not None
+                self.assertGreater(host._proc.stdin.fileno(), 1024)
+                assert host._wake_r is not None and host._wake_r > 1024
+                host.shutdown()
+            finally:
+                if host is not None:
+                    host.cleanup()
+                for fd in held:
+                    os.close(fd)
 
-        for mode in ("high_fd", "stdin_high", "wake_high"):
+        # Isolate stdin_high (low wake_r, high stdin) and wake_high (high wake_r, low stdin) on real pipes.
+        for mode in ("stdin_high", "wake_high"):
             with self.subTest(mode=mode):
-                run_case(mode)
+                ihost: fake_host.FakeHost | None = None
+                iheld: list[int] = []
+                r_fd = w_fd = -1
+                with open(os.devnull, "rb") as source:
+                    try:
+                        if mode == "stdin_high":
+                            ihost = fake_host.FakeHost(
+                                self.registry,
+                                self.scenario["manifest"],
+                                [],
+                                granted=[],
+                                scenario=self.scenario,
+                            )
+                        while not iheld or iheld[-1] < 1050:
+                            iheld.append(os.dup(source.fileno()))
+                        if ihost is None:
+                            ihost = fake_host.FakeHost(
+                                self.registry,
+                                self.scenario["manifest"],
+                                [],
+                                granted=[],
+                                scenario=self.scenario,
+                            )
+                        if mode == "wake_high":
+                            for fd in iheld:
+                                os.close(fd)
+                            iheld.clear()
+                        r_fd, w_fd = os.pipe()
+                        assert ihost._wake_r is not None
+                        if mode == "stdin_high":
+                            self.assertGreater(w_fd, 1024)
+                            self.assertLess(ihost._wake_r, 1024)
+                        else:
+                            self.assertGreater(ihost._wake_r, 1024)
+                            self.assertLess(w_fd, 1024)
+                        writer = os.fdopen(w_fd, "wb", buffering=0)
+                        w_fd = -1
+                        try:
+                            ihost._write_all_bounded(writer, b"isolated-high-fd\n", time.monotonic() + 2.0)
+                        finally:
+                            writer.close()
+                        self.assertEqual(os.read(r_fd, 64), b"isolated-high-fd\n")
+                    finally:
+                        if w_fd >= 0:
+                            os.close(w_fd)
+                        if r_fd >= 0:
+                            os.close(r_fd)
+                        if ihost is not None:
+                            ihost.cleanup()
+                        for fd in iheld:
+                            os.close(fd)
 
         # Buffered flush path also works when both wakeup pipe and write pipe exceed FD_SETSIZE.
         held: list[int] = []
