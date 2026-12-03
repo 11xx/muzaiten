@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1185,6 +1186,115 @@ class RunnerSelfTests(unittest.TestCase):
                     host.cleanup()
                 for fd in held:
                     os.close(fd)
+
+    def test_fix_timeout_reply(self) -> None:
+        # Direct reproducer: connections.open held past its reverse deadline must deliver typed timeout on a writable pipe.
+        host = fake_host.FakeHost(
+            self.registry,
+            self.scenario["manifest"],
+            [],
+            granted=["connections"],
+            scenario=self.scenario,
+        )
+        r_fd, w_fd = os.pipe()
+        reader = os.fdopen(r_fd, "rb")
+        host._proc = SimpleNamespace(stdin=os.fdopen(w_fd, "wb", buffering=0))  # type: ignore[assignment]
+        try:
+            host.session = self._ready_session("connections")
+            req = {
+                "v": 2,
+                "type": "request",
+                "id": 1,
+                "deadline_ms": 10,
+                "method": "connections.open",
+                "params": {"account": "acct-a", "name": "A"},
+            }
+            host.session.feed_frame("extension_to_host", req)
+            host.connections_open_gate = threading.Event()
+            host._handle_reverse_rpc(req)
+            host._proc.stdin.close()
+            data = reader.read()
+            self.assertTrue(data, "expected timeout reply frame on writable pipe")
+            self.assertEqual(json.loads(data)["error"]["code"], "timeout")
+            self.assertEqual(host.violations, [])
+        finally:
+            reader.close()
+            host._proc = None
+            host.cleanup()
+
+        # Sibling sweep: every reverse method sharing _handle_reverse_rpc delivers typed timeout after rev_deadline expires.
+        scope = {"connection": "conn-0001", "generation": 1}
+        reverse_cases: list[tuple[str, str, dict]] = [
+            ("secrets.get", "_serve_secrets_get", {"credential": "app-api-key"}),
+            ("secrets.put", "_serve_secrets_put", {**scope, "credential": "session-token", "value": "tok"}),
+            ("secrets.delete", "_serve_secrets_delete", {**scope, "credential": "session-token"}),
+            ("auth.interaction", "_serve_auth_interaction", {**scope, "flow": "fl-1", "kind": "confirm", "purpose": "Confirm"}),
+            ("library.read", "_serve_library_read", {**scope, "query": "sources"}),
+            ("library.command", "_serve_library_command", {**scope, "operation_id": "op-1", "command": "enqueue", "expected_revision": "lib-rev-1", "args": {"items": ["trk-1"]}}),
+        ]
+        grants = ["connections", "secrets", "auth.interaction", "library.read", "library.command"]
+        real_monotonic = fake_host.time.monotonic
+        offset = 0.0
+
+        def fake_monotonic() -> float:
+            return real_monotonic() + offset
+
+        fake_host.time.monotonic = fake_monotonic  # type: ignore[assignment]
+        try:
+            for method, handler_attr, params in reverse_cases:
+                with self.subTest(method=method):
+                    shost = fake_host.FakeHost(
+                        self.registry,
+                        self.scenario["manifest"],
+                        [],
+                        granted=grants,
+                        scenario=self.scenario,
+                    )
+                    sr_fd, sw_fd = os.pipe()
+                    sreader = os.fdopen(sr_fd, "rb")
+                    shost._proc = SimpleNamespace(stdin=os.fdopen(sw_fd, "wb", buffering=0))  # type: ignore[assignment]
+                    try:
+                        shost.session = self._ready_session(*grants)
+                        shost.session.feed_frame(
+                            "extension_to_host",
+                            {"v": 2, "type": "request", "id": 1, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-a"}},
+                        )
+                        shost.session.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": scope})
+                        shost.active_connection = (scope["connection"], scope["generation"])
+                        shost._conn_to_account[scope["connection"]] = "acct-a"
+                        shost.active_flow = "fl-1"
+
+                        orig_handler = getattr(shost, handler_attr)
+
+                        def slow_handler(p, _orig=orig_handler):
+                            nonlocal offset
+                            offset += 0.05
+                            return _orig(p)
+
+                        setattr(shost, handler_attr, slow_handler)
+                        req = {
+                            "v": 2,
+                            "type": "request",
+                            "id": 2,
+                            "deadline_ms": 10,
+                            "method": method,
+                            "params": params,
+                        }
+                        shost.session.feed_frame("extension_to_host", req)
+                        shost._handle_reverse_rpc(req)
+                        shost._proc.stdin.close()
+                        raw = sreader.read()
+                        self.assertTrue(raw, f"{method} dropped timeout reply on writable pipe")
+                        parsed = json.loads(raw)
+                        self.assertEqual(parsed["id"], 2)
+                        self.assertEqual(parsed["error"]["code"], "timeout")
+                        self.assertEqual(shost.violations, [])
+                    finally:
+                        sreader.close()
+                        shost._proc = None
+                        shost.cleanup()
+        finally:
+            fake_host.time.monotonic = real_monotonic  # type: ignore[assignment]
 
 
 if __name__ == "__main__":

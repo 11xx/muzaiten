@@ -546,18 +546,21 @@ class FakeHost:
     def _send_frame(self, msg: dict[str, Any]) -> None:
         deadline = getattr(self._write_ctx, "deadline", None)
         on_before_write = getattr(self._write_ctx, "on_before_write", None)
-        if deadline is None:
-            deadline = time.monotonic() + (self.registry["transport"]["cancel_reply_deadline_ms"] / 1000.0)
         with self._write_lock:
             if self._shutting_down:
                 raise BrokenPipeError("helper shutdown in progress")
             if self._proc is None or self._proc.stdin is None or self._proc.stdin.closed:
                 raise BrokenPipeError("helper stdin is closed")
+            write_deadline = (
+                time.monotonic() + (self.registry["transport"]["cancel_reply_deadline_ms"] / 1000.0)
+                if deadline is None
+                else deadline
+            )
             self.session.feed_frame("host_to_extension", msg)
             raw = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
             if on_before_write is not None:
                 on_before_write()
-            self._write_all_bounded(self._proc.stdin, raw, deadline)
+            self._write_all_bounded(self._proc.stdin, raw, write_deadline)
 
     def _read_stderr_loop(self) -> None:
         assert self._proc is not None and self._proc.stderr is not None
@@ -666,23 +669,22 @@ class FakeHost:
         rev_deadline = time.monotonic() + (capped_ms / 1000.0)
         post_reply_scope: tuple[str, int] | None = None
         try:
-            with self._write_deadline(rev_deadline):
-                if method == "connections.open":
-                    reply_body, post_reply_scope = self._serve_connections_open(params, deadline=rev_deadline)
-                elif method == "secrets.get":
-                    reply_body = self._serve_secrets_get(params)
-                elif method == "secrets.put":
-                    reply_body = self._serve_secrets_put(params)
-                elif method == "secrets.delete":
-                    reply_body = self._serve_secrets_delete(params)
-                elif method == "auth.interaction":
-                    reply_body = self._serve_auth_interaction(params)
-                elif method == "library.read":
-                    reply_body = self._serve_library_read(params)
-                elif method == "library.command":
-                    reply_body = self._serve_library_command(params)
-                else:
-                    reply_body = {"error": {"code": "unsupported"}}
+            if method == "connections.open":
+                reply_body, post_reply_scope = self._serve_connections_open(params, deadline=rev_deadline)
+            elif method == "secrets.get":
+                reply_body = self._serve_secrets_get(params)
+            elif method == "secrets.put":
+                reply_body = self._serve_secrets_put(params)
+            elif method == "secrets.delete":
+                reply_body = self._serve_secrets_delete(params)
+            elif method == "auth.interaction":
+                reply_body = self._serve_auth_interaction(params)
+            elif method == "library.read":
+                reply_body = self._serve_library_read(params)
+            elif method == "library.command":
+                reply_body = self._serve_library_command(params)
+            else:
+                reply_body = {"error": {"code": "unsupported"}}
         except (BrokenPipeError, OSError):
             return
         except WireViolation as exc:
@@ -724,7 +726,7 @@ class FakeHost:
                 committed = True
 
         try:
-            with self._write_deadline(rev_deadline, on_before_write=commit_before_write):
+            with self._write_deadline(None, on_before_write=commit_before_write):
                 self._send_frame({"v": self.registry["transport"]["protocol_version"], "type": "reply", "id": wire_id, **reply_body})
             if not committed:
                 commit_before_write()
@@ -773,6 +775,8 @@ class FakeHost:
             wait_budget = 4.0 if deadline is None else max(0.0, deadline - time.monotonic())
             if not gate.wait(timeout=wait_budget):
                 return {"error": {"code": "timeout"}}, None
+        if deadline is not None and time.monotonic() > deadline:
+            return {"error": {"code": "timeout"}}, None
 
         old_scope: tuple[str, int] | None = None
         with self._cond:
