@@ -9,7 +9,16 @@ add_test(NAME test_musicdata_codec COMMAND test_musicdata_codec)
 add_test(NAME test_musicdata_contract_pin
     COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/check_contract.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/contract.tar.gz" "${PROJECT_SOURCE_DIR}/cmake/music-data.pin"
-            "${PROJECT_SOURCE_DIR}/cmake/music-data-profile.json")
+            "${PROJECT_SOURCE_DIR}/cmake/music-data-profile.json"
+            "${PROJECT_SOURCE_DIR}/tools/musicdata_schema.py"
+            "${MUZAITEN_MUSICDATA_SCHEMA}" "${MUZAITEN_MUSICDATA_SEMANTICS}")
+add_test(NAME test_musicdata_contract_pin_drift
+    COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/check_contract_drift.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/check_contract.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/contract.tar.gz" "${PROJECT_SOURCE_DIR}/cmake/music-data.pin"
+            "${PROJECT_SOURCE_DIR}/cmake/music-data-profile.json"
+            "${PROJECT_SOURCE_DIR}/tools/musicdata_schema.py"
+            "${MUZAITEN_MUSICDATA_SCHEMA}" "${MUZAITEN_MUSICDATA_SEMANTICS}")
 add_test(NAME test_musicdata_vectors
     COMMAND "${Python3_EXECUTABLE}" -E "${CMAKE_CURRENT_SOURCE_DIR}/check_vectors.py"
             "$<TARGET_FILE:test_musicdata_codec>" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
