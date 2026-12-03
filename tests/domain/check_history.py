@@ -17,7 +17,7 @@ sys.path[:0] = [str(tests), str(tests.parent / "musicdata")]
 
 from check_adapter import put_document
 from check_adapter_library_views import evidence
-from check_core import Caller, lines, ready
+from check_core import Caller, current_core_schema_version, lines, ready
 from check_reader import Native, archive_header, annotation, link, row
 from check_structure import Fixture, identity
 from compare_core import execute
@@ -88,7 +88,7 @@ def opening(caller, root):
     assert int.from_bytes(first.db.read_bytes()[68:72], "big") == 0x4D5A4849
     assert int.from_bytes(first.db.read_bytes()[60:64], "big") == 9
     assert int.from_bytes(first.file.read_bytes()[68:72], "big") == 0x4D5A434F
-    assert int.from_bytes(first.file.read_bytes()[60:64], "big") == 24
+    assert int.from_bytes(first.file.read_bytes()[60:64], "big") == current_core_schema_version()
     with closing(sqlite3.connect(f"{first.db.as_uri()}?mode=ro", uri=True)) as db:
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='history_count_subject'").fetchone()
         assert db.execute("SELECT 1 FROM sqlite_master WHERE name='ops_history_binding_target'").fetchone()

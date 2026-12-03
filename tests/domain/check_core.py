@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import re
 import select
 import sqlite3
 import subprocess
@@ -11,6 +12,21 @@ import sys
 from tempfile import TemporaryDirectory
 
 APP_ID = 0x4D5A434F
+
+
+def current_core_schema_version():
+    header = Path(__file__).resolve().parents[2] / "src/domain/CoreSchema.h"
+    constants = {}
+    for line in header.read_text().splitlines():
+        match = re.match(r"\s*inline\s+constexpr\s+int\s+(\w+)\s*=\s*(\w+)\s*;", line)
+        if not match:
+            continue
+        name, value = match.groups()
+        try:
+            constants[name] = int(value, 0)
+        except ValueError:
+            constants[name] = constants[value]
+    return constants["schemaVersion"]
 
 
 def ident(kind, value=1):

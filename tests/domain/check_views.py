@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 tests = Path(__file__).resolve().parent
 sys.path[:0] = [str(tests), str(tests.parent / "musicdata")]
 
-from check_core import Caller, lines, ready
+from check_core import Caller, current_core_schema_version, lines, ready
 from check_reader import annotation, archive_header, link, row
 from check_structure import Fixture, identity
 from check_adapter import put_document
@@ -470,7 +470,7 @@ def migration(caller, old, root):
         assert upgraded.run("writer") == meta
         output, errors = pinned.communicate(b"\n", timeout=10)
         assert pinned.returncode == 0 and not errors and output.decode().splitlines() == [f"canonical {A}", f"member {A}"]
-    assert snapshot(24) == prior
+    assert snapshot(current_core_schema_version()) == prior
     result = ask(upgraded, request)
     assert result["state"] == "unique" and result["stated"] == [EVIDENCE(1)] and result["matches"][0]["links"] == [LINK(1)]
     print("Migrated signed-base schema 2; all pre-existing table rows preserved", flush=True)
