@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import socket
 import subprocess
@@ -239,6 +242,13 @@ class FakeHost:
         self._reverse_threads: list[threading.Thread] = []
         self._eof = False
         self._write_lock = threading.Lock()
+        self._shutting_down = False
+        self._wake_r: int | None
+        self._wake_w: int | None
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
+        self._write_ctx = threading.local()
 
         self._next_req_id = 0
         self._next_event_seq = 0
@@ -364,19 +374,22 @@ class FakeHost:
             env=self.env,
             shell=False,
         )
+        if isinstance(self._proc.stdin, io.BufferedWriter):
+            self._proc.stdin = self._proc.stdin.detach()
         self._stdout_thread = threading.Thread(target=self._read_stdout_loop, daemon=True)
         self._stderr_thread = threading.Thread(target=self._read_stderr_loop, daemon=True)
         self._stdout_thread.start()
         self._stderr_thread.start()
 
+        deadline = time.monotonic() + (self.registry["transport"]["hello_deadline_ms"] / 1000.0)
         hello = self.session.build_host_hello(
             granted=self.granted,
             features=hello_features,
             application_config=application_config,
         )
-        self._send_frame(hello)
+        with self._write_deadline(deadline):
+            self._send_frame(hello)
 
-        deadline = time.monotonic() + (self.registry["transport"]["hello_deadline_ms"] / 1000.0)
         with self._cond:
             while self.session.extension_hello is None and not self.violations and not self._eof:
                 remaining = deadline - time.monotonic()
@@ -392,14 +405,115 @@ class FakeHost:
         if self.violations:
             raise self.violations[0]
 
+    @contextlib.contextmanager
+    def _write_deadline(self, deadline: float | None):
+        prev = getattr(self._write_ctx, "deadline", None)
+        self._write_ctx.deadline = deadline
+        try:
+            yield
+        finally:
+            self._write_ctx.deadline = prev
+
+    def _signal_shutdown(self) -> None:
+        self._shutting_down = True
+        wake_w = self._wake_w
+        if wake_w is not None:
+            try:
+                os.write(wake_w, b"\x01")
+            except (BlockingIOError, OSError):
+                pass
+
+    def _close_stdin_stream(self, stdin: Any) -> None:
+        if stdin is None or stdin.closed:
+            return
+        try:
+            stdin.close()
+        except OSError:
+            raw_stream = getattr(stdin, "raw", None)
+            if raw_stream is not None and not raw_stream.closed:
+                try:
+                    raw_stream.close()
+                except OSError:
+                    pass
+
+    def _write_all_bounded(self, stdin: Any, raw: bytes, deadline: float) -> None:
+        """Write raw bytes without blocking past deadline or shutdown."""
+        try:
+            fd = stdin.fileno()
+        except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+            stdin.write(raw)
+            stdin.flush()
+            return
+        try:
+            os.set_blocking(fd, False)
+        except OSError:
+            stdin.write(raw)
+            stdin.flush()
+            return
+
+        total = len(raw)
+        offset = 0
+        while offset < total:
+            if self._shutting_down:
+                raise BrokenPipeError("helper shutdown in progress")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise WireViolation("HOST_WRITE_TIMEOUT", "helper stopped reading stdin before write deadline")
+            wake_r = self._wake_r
+            r_fds = [wake_r] if wake_r is not None else []
+            try:
+                r_ready, w_ready, _ = select.select(r_fds, [fd], [], remaining)
+            except (OSError, ValueError) as exc:
+                raise BrokenPipeError("helper stdin is closed") from exc
+            if r_ready or self._shutting_down:
+                raise BrokenPipeError("helper shutdown in progress")
+            if not w_ready:
+                continue
+            try:
+                written = stdin.write(raw[offset:])
+            except BlockingIOError as exc:
+                written = exc.characters_written or 0
+            if written is None or written == 0:
+                continue
+            offset += written
+
+        if isinstance(stdin, io.BufferedIOBase):
+            while True:
+                if self._shutting_down:
+                    raise BrokenPipeError("helper shutdown in progress")
+                try:
+                    stdin.flush()
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise WireViolation("HOST_WRITE_TIMEOUT", "helper stopped reading stdin before write deadline")
+                    wake_r = self._wake_r
+                    r_fds = [wake_r] if wake_r is not None else []
+                    try:
+                        r_ready, _, _ = select.select(r_fds, [fd], [], remaining)
+                    except (OSError, ValueError) as exc:
+                        raise BrokenPipeError("helper stdin is closed") from exc
+                    if r_ready or self._shutting_down:
+                        raise BrokenPipeError("helper shutdown in progress")
+        else:
+            try:
+                stdin.flush()
+            except BlockingIOError:
+                pass
+
     def _send_frame(self, msg: dict[str, Any]) -> None:
+        deadline = getattr(self._write_ctx, "deadline", None)
+        if deadline is None:
+            deadline = time.monotonic() + (self.registry["transport"]["cancel_reply_deadline_ms"] / 1000.0)
         with self._write_lock:
+            if self._shutting_down:
+                raise BrokenPipeError("helper shutdown in progress")
             if self._proc is None or self._proc.stdin is None or self._proc.stdin.closed:
                 raise BrokenPipeError("helper stdin is closed")
             self.session.feed_frame("host_to_extension", msg)
             raw = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
-            self._proc.stdin.write(raw)
-            self._proc.stdin.flush()
+            self._write_all_bounded(self._proc.stdin, raw, deadline)
 
     def _read_stderr_loop(self) -> None:
         assert self._proc is not None and self._proc.stderr is not None
@@ -508,22 +622,25 @@ class FakeHost:
         rev_deadline = time.monotonic() + (capped_ms / 1000.0)
         post_reply_scope: tuple[str, int] | None = None
         try:
-            if method == "connections.open":
-                reply_body, post_reply_scope = self._serve_connections_open(params, deadline=rev_deadline)
-            elif method == "secrets.get":
-                reply_body = self._serve_secrets_get(params)
-            elif method == "secrets.put":
-                reply_body = self._serve_secrets_put(params)
-            elif method == "secrets.delete":
-                reply_body = self._serve_secrets_delete(params)
-            elif method == "auth.interaction":
-                reply_body = self._serve_auth_interaction(params)
-            elif method == "library.read":
-                reply_body = self._serve_library_read(params)
-            elif method == "library.command":
-                reply_body = self._serve_library_command(params)
-            else:
-                reply_body = {"error": {"code": "unsupported"}}
+            with self._write_deadline(rev_deadline):
+                if method == "connections.open":
+                    reply_body, post_reply_scope = self._serve_connections_open(params, deadline=rev_deadline)
+                elif method == "secrets.get":
+                    reply_body = self._serve_secrets_get(params)
+                elif method == "secrets.put":
+                    reply_body = self._serve_secrets_put(params)
+                elif method == "secrets.delete":
+                    reply_body = self._serve_secrets_delete(params)
+                elif method == "auth.interaction":
+                    reply_body = self._serve_auth_interaction(params)
+                elif method == "library.read":
+                    reply_body = self._serve_library_read(params)
+                elif method == "library.command":
+                    reply_body = self._serve_library_command(params)
+                else:
+                    reply_body = {"error": {"code": "unsupported"}}
+        except (BrokenPipeError, OSError):
+            return
         except WireViolation as exc:
             with self._cond:
                 self.violations.append(exc)
@@ -540,7 +657,8 @@ class FakeHost:
             reply_body = {"error": {"code": "timeout"}}
             post_reply_scope = None
         try:
-            self._send_frame({"v": self.registry["transport"]["protocol_version"], "type": "reply", "id": wire_id, **reply_body})
+            with self._write_deadline(rev_deadline):
+                self._send_frame({"v": self.registry["transport"]["protocol_version"], "type": "reply", "id": wire_id, **reply_body})
             with self._cond:
                 self._reverse_outcomes.append({
                     "id": wire_id,
@@ -872,24 +990,26 @@ class FakeHost:
         ms = row_ms if deadline_ms is None else int(deadline_ms)
         if ms <= 0 or ms > row_ms:
             raise WireViolation("WIRE_INVALID_DEADLINE", "request deadline_ms exceeds method registry deadline", method=method)
+        req_deadline = time.monotonic() + (ms / 1000.0)
         with self._cond:
             self._next_req_id += 1
             wire_id = self._next_req_id
-            self._pending_deadlines[wire_id] = time.monotonic() + (ms / 1000.0)
+            self._pending_deadlines[wire_id] = req_deadline
             if method == "accounts.switch":
                 sw_id = params.get("switch_id")
                 acct_id = params.get("account_id")
                 if isinstance(sw_id, str) and isinstance(acct_id, str):
                     self.pending_switch_id = sw_id
                     self._pending_switch = (wire_id, sw_id, acct_id, self.active_connection)
-        self._send_frame({
-            "v": self.registry["transport"]["protocol_version"],
-            "type": "request",
-            "id": wire_id,
-            "method": method,
-            "params": params,
-            "deadline_ms": ms,
-        })
+        with self._write_deadline(req_deadline):
+            self._send_frame({
+                "v": self.registry["transport"]["protocol_version"],
+                "type": "request",
+                "id": wire_id,
+                "method": method,
+                "params": params,
+                "deadline_ms": ms,
+            })
         return wire_id
 
     def wait_reply(self, wire_id: int, *, timeout_s: float | None = None) -> dict[str, Any]:
@@ -919,18 +1039,20 @@ class FakeHost:
         return self.wait_reply(wire_id, timeout_s=timeout_s)
 
     def send_cancel(self, wire_id: int) -> None:
+        cancel_deadline = time.monotonic() + (
+            self.registry["transport"]["cancel_reply_deadline_ms"] / 1000.0
+        )
         with self._cond:
             if self._pending_switch is not None and self._pending_switch[0] == wire_id:
                 self._pending_switch = None
                 self.pending_switch_id = None
-            self._cancel_deadlines[wire_id] = time.monotonic() + (
-                self.registry["transport"]["cancel_reply_deadline_ms"] / 1000.0
-            )
-        self._send_frame({
-            "v": self.registry["transport"]["protocol_version"],
-            "type": "cancel",
-            "id": wire_id,
-        })
+            self._cancel_deadlines[wire_id] = cancel_deadline
+        with self._write_deadline(cancel_deadline):
+            self._send_frame({
+                "v": self.registry["transport"]["protocol_version"],
+                "type": "cancel",
+                "id": wire_id,
+            })
 
     def connection_account(self, scope: tuple[str, int] | None) -> str | None:
         with self._cond:
@@ -1090,16 +1212,20 @@ class FakeHost:
 
         if self._proc is None:
             return 0.0
-        start = time.monotonic()
-        with self._write_lock:
-            if self._proc.stdin is not None and not self._proc.stdin.closed:
-                try:
-                    self._proc.stdin.close()
-                except OSError:
-                    pass
         grace_s = self.registry["transport"]["eof_shutdown_grace_ms"] / 1000.0
+        start = time.monotonic()
+        eof_deadline = start + grace_s
+        self._signal_shutdown()
+
+        acquired = self._write_lock.acquire(timeout=max(0.0, eof_deadline - time.monotonic()))
+        if acquired:
+            try:
+                self._close_stdin_stream(self._proc.stdin)
+            finally:
+                self._write_lock.release()
+        remaining = max(0.0, eof_deadline - time.monotonic())
         try:
-            returncode = self._proc.wait(timeout=grace_s)
+            returncode = self._proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
             self._proc.kill()
             self._proc.wait(timeout=2.0)
@@ -1121,6 +1247,7 @@ class FakeHost:
         return elapsed
 
     def cleanup(self) -> None:
+        self._signal_shutdown()
         if self._proc is not None:
             if self._proc.poll() is None:
                 self._proc.kill()
@@ -1134,16 +1261,29 @@ class FakeHost:
             for worker in rev_threads:
                 if worker.is_alive():
                     worker.join(timeout=1.0)
-            with self._write_lock:
-                for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
-                    if stream is not None and not stream.closed:
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
+            acquired = self._write_lock.acquire(timeout=1.0)
+            if acquired:
+                try:
+                    self._close_stdin_stream(self._proc.stdin)
+                    for stream in (self._proc.stdout, self._proc.stderr):
+                        if stream is not None and not stream.closed:
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
+                finally:
+                    self._write_lock.release()
         for lb in self._loopbacks.values():
             lb.close()
         self._loopbacks.clear()
+        for attr in ("_wake_r", "_wake_w"):
+            fd = getattr(self, attr)
+            if fd is not None:
+                setattr(self, attr, None)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         if self._owned_tmpdir is not None:
             self._owned_tmpdir.cleanup()
             self._owned_tmpdir = None

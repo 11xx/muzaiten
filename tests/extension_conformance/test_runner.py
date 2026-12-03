@@ -6,8 +6,10 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -808,6 +810,137 @@ class RunnerSelfTests(unittest.TestCase):
             self.assertEqual(env["XDG_RUNTIME_DIR"], str(paths["xdg_runtime"]))
             self.assertNotIn("FAKE_TOKEN", env)
             self.assertNotIn("MUZAITEN_STATE_ROOT", env)
+
+    def test_fix_shutdown_write(self) -> None:
+        scope = {"connection": "conn-0001", "generation": 1}
+        fast_reg = copy.deepcopy(self.registry)
+        fast_reg["transport"]["eof_shutdown_grace_ms"] = 120
+
+        def run_shutdown_during_blocked_reverse_reply() -> None:
+            host = fake_host.FakeHost(
+                fast_reg,
+                self.scenario["manifest"],
+                [],
+                granted=["connections", "library.read"],
+                scenario=self.scenario,
+            )
+            host.session = self._ready_session("connections", "library.read")
+            host.session.feed_frame(
+                "extension_to_host",
+                {"v": 2, "type": "request", "id": 1, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-a"}},
+            )
+            host.session.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": scope})
+            host.active_connection = (scope["connection"], scope["generation"])
+            host.library_sources = [{"additive": "x" * 50000} for _ in range(4)]
+            req = host.session.feed_frame(
+                "extension_to_host",
+                {"v": 2, "type": "request", "id": 2, "method": "library.read", "deadline_ms": 4000, "params": {**scope, "query": "sources"}},
+            )
+            host._proc = subprocess.Popen(
+                [sys.executable, "-IB", "-c", "import threading; threading.Event().wait()"],
+                stdin=subprocess.PIPE,
+                bufsize=0,
+            )
+            entered = threading.Event()
+            actual = host._proc.stdin
+            assert actual is not None
+
+            class _SlowReaderPipe:
+                def __getattr__(self, key: str):
+                    return getattr(actual, key)
+
+                def write(self, raw: bytes):
+                    entered.set()
+                    return actual.write(raw)
+
+            host._proc.stdin = _SlowReaderPipe()  # type: ignore[assignment]
+            finished = threading.Event()
+            shutdown_error: list[Exception] = []
+
+            def writer_fn() -> None:
+                try:
+                    host._handle_reverse_rpc(req)
+                except OSError:
+                    pass
+
+            def shutdown_fn() -> None:
+                try:
+                    host.shutdown()
+                except Exception as exc:  # noqa: BLE001
+                    shutdown_error.append(exc)
+                finally:
+                    finished.set()
+
+            writer = threading.Thread(target=writer_fn, daemon=True)
+            stop = threading.Thread(target=shutdown_fn, daemon=True)
+            try:
+                writer.start()
+                self.assertTrue(entered.wait(1.0), "reverse reply writer did not enter stdin.write")
+                stop.start()
+                self.assertTrue(
+                    finished.wait(0.45),
+                    "shutdown did not arm the EOF timer while a pipe write was blocked",
+                )
+                self.assertEqual(len(shutdown_error), 1)
+                self.assertIsInstance(shutdown_error[0], wire.WireViolation)
+                assert isinstance(shutdown_error[0], wire.WireViolation)
+                self.assertEqual(shutdown_error[0].code, "HOST_EOF_SHUTDOWN_TIMEOUT")
+            finally:
+                if host._proc.poll() is None:
+                    host._proc.kill()
+                host._proc.wait(timeout=2.0)
+                writer.join(timeout=1.0)
+                if stop.ident is not None:
+                    stop.join(timeout=1.0)
+                host.cleanup()
+
+        def run_bounded_request_write_timeout() -> None:
+            host = fake_host.FakeHost(
+                fast_reg,
+                self.scenario["manifest"],
+                [],
+                granted=["connections", "actions"],
+                scenario=self.scenario,
+            )
+            host.session = self._ready_session("connections", "actions")
+            host._proc = subprocess.Popen(
+                [sys.executable, "-IB", "-c", "import threading; threading.Event().wait()"],
+                stdin=subprocess.PIPE,
+                bufsize=0,
+            )
+            done = threading.Event()
+            req_error: list[Exception] = []
+
+            def send_fn() -> None:
+                try:
+                    # Oversized benign additive field fills pipe buffer (>64 KiB) while staying under 1 MiB default line limit.
+                    big_params = {"action": "menu-ping", "input": {}, "x_pad": "x" * 200000}
+                    host.send_request("actions.invoke", big_params, deadline_ms=100)
+                except Exception as exc:  # noqa: BLE001
+                    req_error.append(exc)
+                finally:
+                    done.set()
+
+            sender = threading.Thread(target=send_fn, daemon=True)
+            try:
+                sender.start()
+                self.assertTrue(done.wait(0.45), "send_request hung on a non-reading helper pipe")
+                self.assertEqual(len(req_error), 1)
+                self.assertIsInstance(req_error[0], wire.WireViolation)
+                assert isinstance(req_error[0], wire.WireViolation)
+                self.assertEqual(req_error[0].code, "HOST_WRITE_TIMEOUT")
+            finally:
+                if host._proc.poll() is None:
+                    host._proc.kill()
+                host._proc.wait(timeout=2.0)
+                sender.join(timeout=1.0)
+                host.cleanup()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(run_shutdown_during_blocked_reverse_reply)
+            f2 = pool.submit(run_bounded_request_write_timeout)
+            f1.result()
+            f2.result()
 
 
 if __name__ == "__main__":
