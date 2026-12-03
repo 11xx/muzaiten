@@ -290,6 +290,50 @@ class RunnerSelfTests(unittest.TestCase):
             "WIRE_BAD_PAYLOAD_SHAPE",
         )
 
+    def test_fix_late_scope(self) -> None:
+        scope1 = {"connection": "conn-0001", "generation": 1}
+        scope2 = {"connection": "conn-0002", "generation": 1}
+
+        # Direct reproducer: ordinary catalogue.page reply cannot succeed after connection.retired.
+        w = self._ready_session("connections", "catalogue", "secrets", "accounts")
+        w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 1, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-a"}})
+        w.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": scope1})
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "catalogue.page", "deadline_ms": 8000, "params": {**scope1, "destination": "discover"}})
+        w.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 2, "method": "catalogue.page", "deadline_ms": 8000, "params": {**scope1, "destination": "discover"}})
+        w.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 2, "method": "secrets.get", "deadline_ms": 4000, "params": {**scope1, "credential": "session-token"}})
+        w.feed_frame("host_to_extension", {"v": 2, "type": "notify", "name": "connection.retired", "data": scope1})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 1, "result": {**scope1, "items": [], "next": None}})
+        self.assertEqual(ctx.exception.code, "WIRE_RETIRED_SCOPE_REPLY")
+
+        # Sibling: in-flight account secrets.get cannot succeed after retirement either.
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 2, "result": {**scope1, "value": "late", "revision": "r1"}})
+        self.assertEqual(ctx.exception.code, "WIRE_RETIRED_SCOPE_REPLY")
+
+        # Stale error reply on the retired scope remains valid.
+        w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 2, "error": {"code": "stale_connection"}})
+
+        # Correlated accounts.switch receipt on retired scope is preserved once replacement connections.open succeeds.
+        w2 = self._ready_session("connections", "catalogue", "accounts")
+        w2.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 1, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-a"}})
+        w2.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": scope1})
+        w2.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "accounts.switch", "deadline_ms": 15000, "params": {**scope1, "account_id": "acct-b", "switch_id": "sw-1"}})
+        w2.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 2, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-b", "switch_id": "sw-1"}})
+        w2.feed_frame("host_to_extension", {"v": 2, "type": "notify", "name": "connection.retired", "data": scope1})
+        w2.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 2, "result": scope2})
+        w2.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 1, "result": {**scope1, "account_id": "acct-b", "switch_id": "sw-1"}})
+
+        # Uncorrelated accounts.switch receipt (no replacement open) on retired scope is rejected.
+        w3 = self._ready_session("connections", "accounts")
+        w3.feed_frame("extension_to_host", {"v": 2, "type": "request", "id": 1, "method": "connections.open", "deadline_ms": 4000, "params": {"account": "acct-a"}})
+        w3.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": scope1})
+        w3.feed_frame("host_to_extension", {"v": 2, "type": "request", "id": 1, "method": "accounts.switch", "deadline_ms": 15000, "params": {**scope1, "account_id": "acct-b", "switch_id": "sw-uncorr"}})
+        w3.feed_frame("host_to_extension", {"v": 2, "type": "notify", "name": "connection.retired", "data": scope1})
+        with self.assertRaises(wire.WireViolation) as ctx:
+            w3.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 1, "result": {**scope1, "account_id": "acct-b", "switch_id": "sw-uncorr"}})
+        self.assertEqual(ctx.exception.code, "WIRE_SWITCH_CORRELATION")
+
 
 if __name__ == "__main__":
     unittest.main()

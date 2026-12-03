@@ -68,8 +68,18 @@ class PendingCall:
     credential_provision: str | None = None
     credential_max_bytes: int | None = None
     credential_undeclared: bool = False
+    switch_id: str | None = None
+    target_account_id: str | None = None
     canceled: bool = False
     params: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class PendingSwitch:
+    wire_id: int
+    account_id: str
+    old_scope: tuple[str, int]
+    replacement_scope: tuple[str, int] | None = None
 
 
 @dataclass
@@ -452,6 +462,7 @@ class WireSession:
         self.acked_event_seq: int = 0
         self.active_scope: tuple[str, int] | None = None
         self.retired_scopes: set[tuple[str, int]] = set()
+        self.pending_switches: dict[str, PendingSwitch] = {}
 
     def build_host_hello(
         self,
@@ -763,6 +774,36 @@ class WireSession:
             raise WireViolation("WIRE_BAD_SCOPE_ECHO", f"method {method_name} requires connection and generation",
                                 method=method_name)
 
+        switch_id: str | None = None
+        target_account_id: str | None = None
+        if method_name == "accounts.switch":
+            sw_id = params.get("switch_id")
+            acct_id = params.get("account_id")
+            max_sw = method["limits"].get("max_switch_id_bytes", 128)
+            max_acct = method["limits"].get("max_account_id_bytes", 512)
+            if not isinstance(sw_id, str) or not sw_id or len(sw_id.encode("utf-8")) > max_sw:
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "accounts.switch requires bounded non-empty switch_id",
+                                    method=method_name)
+            if not isinstance(acct_id, str) or not acct_id or len(acct_id.encode("utf-8")) > max_acct:
+                raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "accounts.switch requires bounded non-empty account_id",
+                                    method=method_name)
+            if sw_id in self.pending_switches:
+                raise WireViolation("WIRE_SWITCH_CORRELATION", "duplicate in-flight switch_id", method=method_name)
+            assert scope is not None
+            switch_id = sw_id
+            target_account_id = acct_id
+            self.pending_switches[sw_id] = PendingSwitch(wire_id=wire_id, account_id=acct_id, old_scope=scope)
+        elif method_name == "connections.open":
+            acct = params.get("account")
+            if isinstance(acct, str):
+                target_account_id = acct
+            if "switch_id" in params and params["switch_id"] is not None:
+                sw_id = params["switch_id"]
+                if not isinstance(sw_id, str) or not sw_id or len(sw_id.encode("utf-8")) > 128:
+                    raise WireViolation("WIRE_BAD_PAYLOAD_SHAPE", "connections.open switch_id must be a bounded string",
+                                        method=method_name)
+                switch_id = sw_id
+
         state.last_id = wire_id
         state.pending[wire_id] = PendingCall(
             wire_id=wire_id,
@@ -776,6 +817,8 @@ class WireSession:
             credential_provision=cred_provision,
             credential_max_bytes=cred_max_bytes,
             credential_undeclared=cred_undeclared,
+            switch_id=switch_id,
+            target_account_id=target_account_id,
             params=params,
         )
 
@@ -788,6 +831,10 @@ class WireSession:
                 return
             raise WireViolation("WIRE_BAD_CANCEL", f"cancel for unknown request id {wire_id}")
         call.canceled = True
+        if call.method == "accounts.switch" and call.switch_id:
+            psw = self.pending_switches.get(call.switch_id)
+            if psw is not None and psw.wire_id == call.wire_id:
+                self.pending_switches.pop(call.switch_id, None)
         state.cancel_pending[wire_id] = call
 
     def _handle_reply(self, direction: str, msg: dict[str, Any], *, raw_len: int) -> None:
@@ -837,15 +884,43 @@ class WireSession:
         method = self.methods_by_name[call.method]
         reply_scope = _extract_scope(result)
 
-        # Scope echo rules on successful replies
+        # Scope echo rules and retirement fencing on successful replies
         if call.method == "connections.open":
             if reply_scope is None:
                 raise WireViolation("WIRE_BAD_SCOPE_ECHO", "connections.open result must carry connection and generation",
                                     method=call.method)
+            if reply_scope in self.retired_scopes:
+                raise WireViolation("WIRE_RETIRED_SCOPE_REPLY",
+                                    "connections.open cannot reuse a retired connection scope",
+                                    method=call.method)
+            if call.switch_id is not None:
+                psw = self.pending_switches.get(call.switch_id)
+                if psw is None or psw.account_id != call.target_account_id:
+                    raise WireViolation("WIRE_SWITCH_CORRELATION",
+                                        "connections.open switch_id or account does not match pending accounts.switch",
+                                        method=call.method)
+                psw.replacement_scope = reply_scope
             if self.active_scope is not None and self.active_scope != reply_scope:
                 self.retired_scopes.add(self.active_scope)
             self.active_scope = reply_scope
+        elif call.method == "accounts.switch":
+            psw = self.pending_switches.pop(call.switch_id, None) if call.switch_id else None
+            if (
+                psw is None
+                or psw.wire_id != call.wire_id
+                or psw.replacement_scope is None
+                or reply_scope != call.scope
+                or result.get("switch_id") != call.switch_id
+                or result.get("account_id") != call.target_account_id
+            ):
+                raise WireViolation("WIRE_SWITCH_CORRELATION",
+                                    "accounts.switch receipt failed switch correlation",
+                                    method=call.method)
         elif call.method in ("secrets.get", "secrets.put", "secrets.delete"):
+            if call.scope is not None and call.scope in self.retired_scopes:
+                raise WireViolation("WIRE_RETIRED_SCOPE_REPLY",
+                                    f"{call.method} cannot succeed after its connection scope was retired",
+                                    method=call.method)
             if not call.credential_id or call.credential_undeclared:
                 raise WireViolation("WIRE_INVALID_CREDENTIAL_CONTRACT",
                                     f"{call.method} success requires a declared credential",
@@ -906,9 +981,13 @@ class WireSession:
                                             "secrets.put reply requires non-empty revision",
                                             method=call.method)
         elif call.scope is not None:
+            if call.scope in self.retired_scopes:
+                raise WireViolation("WIRE_RETIRED_SCOPE_REPLY",
+                                    f"{call.method} cannot succeed after its connection scope was retired",
+                                    method=call.method)
             if reply_scope != call.scope:
                 raise WireViolation("WIRE_BAD_SCOPE_ECHO",
-                                    f"{call.method} reply scope {reply_scope!r} != request scope {call.scope!r}",
+                                    f"{call.method} reply scope mismatch",
                                     method=call.method)
         elif reply_scope is not None:
             raise WireViolation("WIRE_BAD_SCOPE_ECHO",
@@ -1094,6 +1173,10 @@ class WireSession:
                                 f"error code {code!r} is not allowed for {call.method} (scoped={call.scoped})",
                                 method=call.method)
         self._validate_error_detail(code, error, call.method)
+        if call.method == "accounts.switch" and call.switch_id:
+            psw = self.pending_switches.get(call.switch_id)
+            if psw is not None and psw.wire_id == call.wire_id:
+                self.pending_switches.pop(call.switch_id, None)
 
     def _validate_error_detail(self, code: str, error: dict[str, Any], method_name: str) -> None:
         err_spec = self.errors_by_code[code]
@@ -1194,6 +1277,8 @@ class WireSession:
             if scope is None:
                 raise WireViolation("WIRE_BAD_SCOPE_ECHO", "connection.retired requires connection and generation")
             self.retired_scopes.add(scope)
+            if self.active_scope == scope:
+                self.active_scope = None
 
     def _handle_event(self, direction: str, msg: dict[str, Any]) -> None:
         if direction != "host_to_extension":
