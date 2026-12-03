@@ -787,7 +787,7 @@ class FakeHelper:
                 self._handle_playback_event(msg)
             elif ftype == "notify":
                 pass
-        return 0
+        return 23 if self.fault == "eof-crash" else 0
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -236,6 +236,7 @@ class FakeHost:
         self._proc: subprocess.Popen[bytes] | None = None
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
+        self._reverse_threads: list[threading.Thread] = []
         self._eof = False
         self._write_lock = threading.Lock()
 
@@ -407,21 +408,28 @@ class FakeHost:
             default=0,
         )
         carry = b""
-        while True:
-            chunk = self._proc.stderr.read(4096)
-            if not chunk:
-                break
-            window = carry + chunk
-            if max_sentinel > 0:
-                carry = window[-max_sentinel:]
+        try:
+            while True:
+                chunk = self._proc.stderr.read(4096)
+                if not chunk:
+                    break
+                window = carry + chunk
+                if max_sentinel > 0:
+                    carry = window[-max_sentinel:]
+                with self._cond:
+                    if len(self.stderr_bytes) < 65536:
+                        self.stderr_bytes.extend(chunk[: 65536 - len(self.stderr_bytes)])
+                    try:
+                        self.session.scan_sentinels("stderr", window)
+                    except WireViolation as exc:
+                        self.violations.append(exc)
+                        self._cond.notify_all()
+        except Exception as exc:  # noqa: BLE001
             with self._cond:
-                if len(self.stderr_bytes) < 65536:
-                    self.stderr_bytes.extend(chunk[: 65536 - len(self.stderr_bytes)])
-                try:
-                    self.session.scan_sentinels("stderr", window)
-                except WireViolation as exc:
-                    self.violations.append(exc)
-                    self._cond.notify_all()
+                self.violations.append(
+                    WireViolation("HOST_READER_FAILURE", f"stderr reader failed: {type(exc).__name__}")
+                )
+                self._cond.notify_all()
 
     def _read_stdout_loop(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
@@ -472,10 +480,19 @@ class FakeHost:
                     with self._cond:
                         self._incoming_requests.append(msg)
                         self._cond.notify_all()
-                    threading.Thread(target=self._handle_reverse_rpc, args=(msg,), daemon=True).start()
+                    worker = threading.Thread(target=self._handle_reverse_rpc, args=(msg,), daemon=True)
+                    with self._cond:
+                        self._reverse_threads.append(worker)
+                    worker.start()
                 elif ftype == "cancel":
                     with self._cond:
                         self._cond.notify_all()
+        except Exception as exc:  # noqa: BLE001
+            with self._cond:
+                self.violations.append(
+                    WireViolation("HOST_READER_FAILURE", f"stdout reader failed: {type(exc).__name__}")
+                )
+                self._cond.notify_all()
         finally:
             with self._cond:
                 self._eof = True
@@ -510,6 +527,13 @@ class FakeHost:
         except WireViolation as exc:
             with self._cond:
                 self.violations.append(exc)
+                self._cond.notify_all()
+            return
+        except Exception as exc:  # noqa: BLE001
+            with self._cond:
+                self.violations.append(
+                    WireViolation("HOST_REVERSE_RPC_ERROR", f"reverse RPC handler failed: {type(exc).__name__}")
+                )
                 self._cond.notify_all()
             return
         if time.monotonic() > rev_deadline:
@@ -1074,7 +1098,7 @@ class FakeHost:
                 pass
         grace_s = self.registry["transport"]["eof_shutdown_grace_ms"] / 1000.0
         try:
-            self._proc.wait(timeout=grace_s)
+            returncode = self._proc.wait(timeout=grace_s)
         except subprocess.TimeoutExpired:
             self._proc.kill()
             self._proc.wait(timeout=2.0)
@@ -1086,7 +1110,13 @@ class FakeHost:
         if self._stderr_thread is not None:
             self._stderr_thread.join(timeout=1.0)
         with self._cond:
+            rev_threads = list(self._reverse_threads)
+        for worker in rev_threads:
+            worker.join(timeout=1.0)
+        with self._cond:
             self._raise_if_violated()
+        if returncode != 0:
+            raise WireViolation("HOST_NONZERO_EXIT", f"helper exited with status {returncode}")
         return elapsed
 
     def cleanup(self) -> None:
@@ -1098,6 +1128,11 @@ class FakeHost:
                 self._stdout_thread.join(timeout=1.0)
             if self._stderr_thread is not None and self._stderr_thread.is_alive():
                 self._stderr_thread.join(timeout=1.0)
+            with self._cond:
+                rev_threads = list(self._reverse_threads)
+            for worker in rev_threads:
+                if worker.is_alive():
+                    worker.join(timeout=1.0)
             with self._write_lock:
                 for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
                     if stream is not None and not stream.closed:

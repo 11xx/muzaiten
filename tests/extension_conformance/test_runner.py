@@ -721,6 +721,43 @@ class RunnerSelfTests(unittest.TestCase):
         self.assertFalse(rep_smoke_mismatch.passed)
         self.assertIn("RUNNER_UNKNOWN_PHASE", rep_smoke_mismatch.coverage_errors)
 
+    def test_fix_eof_crash(self) -> None:
+        # Live smoke run must fail when helper exits nonzero on stdin EOF.
+        eng = runner.ConformanceRunner(
+            registry=self.registry,
+            manifest=self.scenario["manifest"],
+            argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", "eof-crash"],
+            scenario=self.scenario,
+            net_sandbox="none",
+        )
+        report = eng.run(mode="smoke")
+        self.assertFalse(report.passed)
+        self.assertEqual(report.cases[0].diagnostic_code, "HOST_NONZERO_EXIT")
+
+        # Unexpected exception in async stderr reader propagates to violations.
+        host = fake_host.FakeHost(
+            self.registry,
+            self.scenario["manifest"],
+            [],
+            granted=["connections"],
+            scenario=self.scenario,
+        )
+        try:
+            class _BrokenPipe:
+                def read(self, _n: int) -> bytes:
+                    raise RuntimeError("synthetic reader failure")
+
+            class _FakeProc:
+                stderr = _BrokenPipe()
+
+            host._proc = _FakeProc()  # type: ignore[assignment]
+            host._read_stderr_loop()
+            self.assertEqual(len(host.violations), 1)
+            self.assertEqual(host.violations[0].code, "HOST_READER_FAILURE")
+        finally:
+            host._proc = None
+            host.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()
