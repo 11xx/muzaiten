@@ -523,6 +523,58 @@ class RunnerSelfTests(unittest.TestCase):
             w_lib.feed_frame("host_to_extension", {"v": 2, "type": "reply", "id": 1, "result": {**scope, "revision": "r1", "items": [{"locator": "/a"}], "next": None}})
         self.assertEqual(ctx.exception.code, "WIRE_METHOD_NOT_NEGOTIATED")
 
+    def test_fix_account_credentials(self) -> None:
+        host = fake_host.FakeHost(
+            self.registry,
+            self.scenario["manifest"],
+            [],
+            granted=["connections", "secrets"],
+            scenario=self.scenario,
+        )
+        try:
+            host._send_frame = lambda msg: None  # type: ignore[method-assign]
+            _, a = host._serve_connections_open({"account": "acct-a"})
+            assert a is not None
+            host.active_connection = a
+            a_params = {"credential": "session-token", "connection": a[0], "generation": a[1]}
+            put_a = host._serve_secrets_put({**a_params, "value": "only-account-a"})
+            self.assertIn("result", put_a)
+
+            _, b = host._serve_connections_open({"account": "acct-b"})
+            assert b is not None
+            host.active_connection = b
+            b_params = {"credential": "session-token", "connection": b[0], "generation": b[1]}
+            # Account B must not inherit A's value or any shared default fallback.
+            get_b_initial = host._serve_secrets_get(b_params)
+            self.assertEqual(get_b_initial.get("error", {}).get("code"), "secret_missing")
+            # Deleting on B when B has no record fails with secret_missing and leaves A untouched.
+            del_b_empty = host._serve_secrets_delete(b_params)
+            self.assertEqual(del_b_empty.get("error", {}).get("code"), "secret_missing")
+
+            # Account B stores its own isolated value.
+            put_b = host._serve_secrets_put({**b_params, "value": "only-account-b"})
+            self.assertIn("result", put_b)
+            self.assertEqual(host._serve_secrets_get(b_params)["result"]["value"], "only-account-b")
+
+            # Reopening account A yields gen 2, retains A's own value, and deletes only A's record.
+            _, a2 = host._serve_connections_open({"account": "acct-a"})
+            assert a2 is not None
+            host.active_connection = a2
+            a2_params = {"credential": "session-token", "connection": a2[0], "generation": a2[1]}
+            self.assertEqual(host._serve_secrets_get(a_params).get("error", {}).get("code"), "stale_connection")
+            self.assertEqual(host._serve_secrets_get(a2_params)["result"]["value"], "only-account-a")
+            self.assertIn("result", host._serve_secrets_delete(a2_params))
+            self.assertEqual(host._serve_secrets_get(a2_params).get("error", {}).get("code"), "secret_missing")
+
+            # Account B still holds its own value after A deleted its record.
+            _, b2 = host._serve_connections_open({"account": "acct-b"})
+            assert b2 is not None
+            host.active_connection = b2
+            b2_params = {"credential": "session-token", "connection": b2[0], "generation": b2[1]}
+            self.assertEqual(host._serve_secrets_get(b2_params)["result"]["value"], "only-account-b")
+        finally:
+            host.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

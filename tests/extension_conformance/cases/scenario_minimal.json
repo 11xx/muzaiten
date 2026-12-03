@@ -79,7 +79,7 @@
       "value": "expired-synthetic-value"
     },
     "session-token": {
-      "account": "default",
+      "account": "acct-a",
       "revision": "rev-1",
       "value": "synthetic-session-value"
     }

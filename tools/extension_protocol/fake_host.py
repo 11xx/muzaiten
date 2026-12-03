@@ -253,14 +253,15 @@ class FakeHost:
         # Connection state
         self._conn_counter = 0
         self._account_to_conn: dict[str, tuple[str, int]] = {}
+        self._conn_to_account: dict[str, str] = {}
         self.active_connection: tuple[str, int] | None = None
         self.pending_switch_id: str | None = None
         self.connections_open_gate: threading.Event | None = None
         self.connections_open_inflight = threading.Event()
         self.connections_open_done = threading.Event()
 
-        # Credential store seeded from manifest + scenario
-        self._creds: dict[tuple[str, str], CredentialRecord] = {}
+        # Credential store seeded from manifest + scenario, keyed by (cid, scope, owner_id)
+        self._creds: dict[tuple[str, str, str], CredentialRecord] = {}
         self._seed_credentials()
 
         # Auth flow state
@@ -285,17 +286,45 @@ class FakeHost:
         for cid, decl in decls.items():
             info = seeded.get(cid, {})
             scope = decl["scope"]
-            owner_key = "__app__" if scope != "account" else str(info.get("account", "default"))
-            self._creds[(cid, owner_key)] = CredentialRecord(
-                credential_id=cid,
-                scope=scope,
-                service=decl["service"],
-                provision=decl["provision"],
-                value=info.get("value"),
-                revision=str(info.get("revision", "rev-1")),
-                expires_at_ms=info.get("expires_at_ms"),
-                fault=info.get("fault"),
-            )
+            if scope != "account":
+                owner = "__installation__" if scope == "application" else "__service_grant__"
+                self._creds[(cid, scope, owner)] = CredentialRecord(
+                    credential_id=cid,
+                    scope=scope,
+                    service=decl["service"],
+                    provision=decl["provision"],
+                    value=info.get("value"),
+                    revision=str(info.get("revision", "rev-1")),
+                    expires_at_ms=info.get("expires_at_ms"),
+                    fault=info.get("fault"),
+                )
+            else:
+                per_account = info.get("accounts")
+                if isinstance(per_account, dict):
+                    for acct_id, acct_info in per_account.items():
+                        if isinstance(acct_id, str) and acct_id and isinstance(acct_info, dict):
+                            self._creds[(cid, "account", acct_id)] = CredentialRecord(
+                                credential_id=cid,
+                                scope="account",
+                                service=decl["service"],
+                                provision=decl["provision"],
+                                value=acct_info.get("value"),
+                                revision=str(acct_info.get("revision", "rev-1")),
+                                expires_at_ms=acct_info.get("expires_at_ms"),
+                                fault=acct_info.get("fault"),
+                            )
+                elif isinstance(info.get("account"), str) and info["account"]:
+                    acct_id = info["account"]
+                    self._creds[(cid, "account", acct_id)] = CredentialRecord(
+                        credential_id=cid,
+                        scope="account",
+                        service=decl["service"],
+                        provision=decl["provision"],
+                        value=info.get("value"),
+                        revision=str(info.get("revision", "rev-1")),
+                        expires_at_ms=info.get("expires_at_ms"),
+                        fault=info.get("fault"),
+                    )
 
     def _spawn_command(self) -> list[str]:
         if self.net_sandbox == "none":
@@ -512,6 +541,7 @@ class FakeHost:
             if self.active_connection is not None and self.active_connection != new_scope:
                 old_scope = self.active_connection
             self._account_to_conn[account] = new_scope
+            self._conn_to_account[cid] = account
 
         if old_scope is not None:
             self._send_frame({
@@ -522,20 +552,36 @@ class FakeHost:
             })
         return {"result": {"connection": new_scope[0], "generation": new_scope[1]}}, new_scope
 
-    def _find_cred(self, cid: str, scope_obj: tuple[str, int] | None) -> tuple[dict[str, Any] | None, CredentialRecord | None]:
+    def _find_cred(
+        self,
+        cid: str,
+        scope_obj: tuple[str, int] | None,
+        *,
+        create: bool = False,
+    ) -> tuple[dict[str, Any] | None, CredentialRecord | None]:
         decl = next((c for c in self.manifest.get("credentials", []) if c["id"] == cid), None)
         if decl is None:
             return None, None
-        owner_key = "__app__" if decl["scope"] != "account" else (scope_obj[0] if scope_obj else "default")
-        rec = self._creds.get((cid, owner_key)) or self._creds.get((cid, "default"))
-        if rec is None:
+        scope = decl["scope"]
+        if scope == "account":
+            if scope_obj is None:
+                return decl, None
+            account = self._conn_to_account.get(scope_obj[0])
+            if not account:
+                return decl, None
+            key = (cid, "account", account)
+        else:
+            owner = "__installation__" if scope == "application" else "__service_grant__"
+            key = (cid, scope, owner)
+        rec = self._creds.get(key)
+        if rec is None and create:
             rec = CredentialRecord(
                 credential_id=cid,
-                scope=decl["scope"],
+                scope=scope,
                 service=decl["service"],
                 provision=decl["provision"],
             )
-            self._creds[(cid, owner_key)] = rec
+            self._creds[key] = rec
         return decl, rec
 
     def _serve_secrets_get(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -547,18 +593,19 @@ class FakeHost:
             return {"error": {"code": "invalid_secret_request"}}
         has_scope = "connection" in params or "generation" in params
         if decl["scope"] == "account":
-            if not has_scope:
+            if "connection" not in params or "generation" not in params:
                 return {"error": {"code": "invalid_secret_request"}}
             req_scope = (params["connection"], params["generation"])
-            if self.active_connection != req_scope:
+            if self.active_connection != req_scope or req_scope[0] not in self._conn_to_account:
                 return {"error": {"code": "stale_connection"}}
         else:
             if has_scope:
                 return {"error": {"code": "invalid_secret_request"}}
             req_scope = None
 
-        _, rec = self._find_cred(cid, req_scope)
-        assert rec is not None
+        _, rec = self._find_cred(cid, req_scope, create=False)
+        if rec is None:
+            return {"error": {"code": "secret_missing"}}
         if rec.fault:
             return {"error": {"code": rec.fault}}
         if rec.value is None:
@@ -587,13 +634,15 @@ class FakeHost:
         if "connection" not in params or "generation" not in params:
             return {"error": {"code": "invalid_secret_request"}}
         req_scope = (params["connection"], params["generation"])
-        if self.active_connection != req_scope:
+        if self.active_connection != req_scope or req_scope[0] not in self._conn_to_account:
             return {"error": {"code": "stale_connection"}}
-        _, rec = self._find_cred(cid, req_scope)
-        assert rec is not None
+        _, rec = self._find_cred(cid, req_scope, create=True)
+        if rec is None:
+            return {"error": {"code": "stale_connection"}}
         if rec.fault:
             return {"error": {"code": rec.fault}}
         rec.value = val
+        rec.expires_at_ms = None
         rev_num = int(rec.revision.split("-")[-1]) + 1 if "-" in rec.revision and rec.revision.split("-")[-1].isdigit() else 2
         rec.revision = f"rev-{rev_num}"
         return {"result": {"connection": req_scope[0], "generation": req_scope[1], "revision": rec.revision}}
@@ -610,10 +659,13 @@ class FakeHost:
         if "connection" not in params or "generation" not in params:
             return {"error": {"code": "invalid_secret_request"}}
         req_scope = (params["connection"], params["generation"])
-        if self.active_connection != req_scope:
+        if self.active_connection != req_scope or req_scope[0] not in self._conn_to_account:
             return {"error": {"code": "stale_connection"}}
-        _, rec = self._find_cred(cid, req_scope)
-        assert rec is not None
+        _, rec = self._find_cred(cid, req_scope, create=False)
+        if rec is None:
+            return {"error": {"code": "secret_missing"}}
+        if rec.fault:
+            return {"error": {"code": rec.fault}}
         if rec.value is None:
             return {"error": {"code": "secret_missing"}}
         rec.value = None
