@@ -677,6 +677,26 @@ class RunnerSelfTests(unittest.TestCase):
             w.feed_frame("extension_to_host", {"v": 2, "type": "reply", "id": 3, "error": {"code": "busy", "connection": sentinel, "generation": 1}})
         self.assertNotIn(sentinel, ctx.exception.message)
 
+    def test_fix_reverse_noop(self) -> None:
+        # Both a no-op reverse suite and a no-op library.files omission trigger must fail auth_secrets_library.
+        def run_fault(fault_name: str) -> runner.RunReport:
+            eng = runner.ConformanceRunner(
+                registry=self.registry,
+                manifest=self.scenario["manifest"],
+                argv=[sys.executable, "-IB", str(FAKE_HELPER_PATH), "--fault", fault_name],
+                scenario=self.scenario,
+                net_sandbox="none",
+            )
+            return eng.run(mode="full", phase_filter="auth_secrets_library")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            rep_suite, rep_omit = list(pool.map(run_fault, ("reverse-noop", "omit-locator-noop")))
+
+        self.assertFalse(rep_suite.passed)
+        self.assertEqual(rep_suite.cases[0].diagnostic_code, "CASE_REVERSE_COVERAGE")
+        self.assertFalse(rep_omit.passed)
+        self.assertEqual(rep_omit.cases[0].diagnostic_code, "CASE_OMIT_LIB_FILES_UNOBSERVED")
+
 
 if __name__ == "__main__":
     unittest.main()

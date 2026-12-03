@@ -599,10 +599,18 @@ class ConformanceRunner:
             host.start()
 
             if has_pre_conn_cred and "connections" in self.declared_caps:
-                # Wait until helper starts connections.open, confirm pre-connection secrets.get completes WHILE in flight
+                # Wait until helper starts connections.open, confirm pre-connection secrets.get COMPLETES with result WHILE in flight
                 self._assert(host.connections_open_inflight.wait(timeout=3.0),
                              "CASE_CONN_INFLIGHT", "helper did not initiate connections.open")
-                host.wait_incoming_request("secrets.get")
+                non_acct_ids = {c["id"] for c in decls if c["scope"] in ("application", "service")}
+                host.wait_reverse_outcome(
+                    "secrets.get",
+                    predicate=lambda o: (
+                        o["pre_connection"]
+                        and "result" in o["reply"]
+                        and o["params"].get("credential") in non_acct_ids
+                    ),
+                )
                 host.connections_open_gate.set()
 
             if "connections" in self.declared_caps:
@@ -664,11 +672,107 @@ class ConformanceRunner:
                 trig_rep = host.call("actions.invoke", self._scope_params(host, {"action": trigger["action"], "input": trigger.get("input", {})}))
                 self._assert("result" in trig_rep, "CASE_REVERSE_TRIGGER", "reverse RPC trigger action failed")
 
+            # Derive reverse-RPC coverage strictly from observed calls and outcomes on FakeHost.
+            if "auth.interaction" in self.declared_caps:
+                auth_obs = [o for o in host.reverse_outcomes("auth.interaction") if "result" in o["reply"]]
+                self._assert(len(auth_obs) >= 1, "CASE_REVERSE_COVERAGE", "no completed auth.interaction observed", method="auth.interaction")
+
+            if "secrets" in self.declared_caps:
+                s_get = host.reverse_outcomes("secrets.get")
+                s_put = host.reverse_outcomes("secrets.put")
+                s_del = host.reverse_outcomes("secrets.delete")
+                now_ms = int(time.time() * 1000)
+                seeded_creds = self.scenario.get("credentials", {})
+                has_non_writable = any(c["scope"] != "account" or c["provision"] != "flow" for c in decls)
+                has_acct_flow = any(c["scope"] == "account" and c["provision"] == "flow" for c in decls)
+                acct_flow_ids = {c["id"] for c in decls if c["scope"] == "account" and c["provision"] == "flow"}
+                has_expired = any(
+                    isinstance(seeded_creds.get(c["id"], {}).get("expires_at_ms"), int)
+                    and seeded_creds[c["id"]]["expires_at_ms"] <= now_ms
+                    for c in decls
+                )
+                self._assert(
+                    any("result" in o["reply"] for o in s_get),
+                    "CASE_REVERSE_COVERAGE",
+                    "no successful secrets.get observed",
+                    method="secrets.get",
+                )
+                if has_non_writable:
+                    self._assert(
+                        any(o["reply"].get("error", {}).get("code") == "secret_denied" for o in (s_put + s_del)),
+                        "CASE_REVERSE_COVERAGE",
+                        "no refused write on non-writable credential observed",
+                        method="secrets.put",
+                    )
+                if has_expired:
+                    self._assert(
+                        any(o["reply"].get("error", {}).get("code") == "credential_expired" for o in s_get),
+                        "CASE_REVERSE_COVERAGE",
+                        "no credential_expired secrets.get outcome observed",
+                        method="secrets.get",
+                    )
+                if has_acct_flow and "connections" in self.declared_caps:
+                    self._assert(
+                        any("result" in o["reply"] and o["params"].get("credential") in acct_flow_ids for o in s_put),
+                        "CASE_REVERSE_COVERAGE",
+                        "no successful account flow secrets.put observed",
+                        method="secrets.put",
+                    )
+                    self._assert(
+                        any("result" in o["reply"] and o["params"].get("credential") in acct_flow_ids for o in s_get),
+                        "CASE_REVERSE_COVERAGE",
+                        "no successful account flow secrets.get observed",
+                        method="secrets.get",
+                    )
+                    self._assert(
+                        any("result" in o["reply"] and o["params"].get("credential") in acct_flow_ids for o in s_del),
+                        "CASE_REVERSE_COVERAGE",
+                        "no successful account flow secrets.delete observed",
+                        method="secrets.delete",
+                    )
+
+            if "library.read" in self.declared_caps:
+                lib_reads = host.reverse_outcomes("library.read")
+                for query_kind in ("sources", "personal", "queue-occurrences"):
+                    self._assert(
+                        any("result" in o["reply"] and o["params"].get("query") == query_kind for o in lib_reads),
+                        "CASE_REVERSE_COVERAGE",
+                        f"no successful library.read observed for {query_kind}",
+                        method="library.read",
+                    )
+
+            if "library.command" in self.declared_caps:
+                lib_cmds = host.reverse_outcomes("library.command")
+                self._assert(
+                    any("result" in o["reply"] and o["reply"]["result"].get("replayed") is False for o in lib_cmds),
+                    "CASE_REVERSE_COVERAGE",
+                    "no initial library.command execution observed",
+                    method="library.command",
+                )
+                self._assert(
+                    any("result" in o["reply"] and o["reply"]["result"].get("replayed") is True for o in lib_cmds),
+                    "CASE_REVERSE_COVERAGE",
+                    "no idempotent library.command replay observed",
+                    method="library.command",
+                )
+                self._assert(
+                    any(o["reply"].get("error", {}).get("code") == "command_conflict" for o in lib_cmds),
+                    "CASE_REVERSE_COVERAGE",
+                    "no library.command conflict outcome observed",
+                    method="library.command",
+                )
+                self._assert(
+                    any(o["reply"].get("error", {}).get("code") == "stale_revision" for o in lib_cmds),
+                    "CASE_REVERSE_COVERAGE",
+                    "no library.command stale_revision outcome observed",
+                    method="library.command",
+                )
+
             host.shutdown()
         finally:
             host.cleanup()
 
-        # Optional-grant omission slice: omit library.files (and secrets if optional)
+        # Optional-grant omission slice: omit library.files (and verify locator read is actually attempted and denied)
         if "library.files" in self.declared_caps and "library.read" in self.declared_caps:
             reduced = [g for g in self.all_grants if g != "library.files"]
             host_no_files = self._spawn(grants=reduced)
@@ -680,6 +784,17 @@ class ConformanceRunner:
                 if omit_trigger and "actions" in reduced:
                     rep = host_no_files.call("actions.invoke", self._scope_params(host_no_files, {"action": omit_trigger["action"], "input": omit_trigger.get("input", {})}))
                     self._assert("result" in rep, "CASE_OMIT_LIB_FILES", "library.files omission slice failed")
+                omitted_reads = host_no_files.reverse_outcomes("library.read")
+                self._assert(
+                    any(
+                        o["params"].get("include_file_locators") is True
+                        and o["reply"].get("error", {}).get("code") == "capability_denied"
+                        for o in omitted_reads
+                    ),
+                    "CASE_OMIT_LIB_FILES_UNOBSERVED",
+                    "library.files omission slice did not observe denied locator read",
+                    method="library.read",
+                )
                 host_no_files.shutdown()
             finally:
                 host_no_files.cleanup()

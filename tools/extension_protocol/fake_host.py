@@ -247,6 +247,7 @@ class FakeHost:
         self._notifications: list[dict[str, Any]] = []
         self._acks: list[int] = []
         self._incoming_requests: list[dict[str, Any]] = []
+        self._reverse_outcomes: list[dict[str, Any]] = []
         self.violations: list[WireViolation] = []
         self.stderr_bytes: bytearray = bytearray()
 
@@ -516,12 +517,19 @@ class FakeHost:
             post_reply_scope = None
         try:
             self._send_frame({"v": self.registry["transport"]["protocol_version"], "type": "reply", "id": wire_id, **reply_body})
-            if post_reply_scope is not None:
-                with self._cond:
+            with self._cond:
+                self._reverse_outcomes.append({
+                    "id": wire_id,
+                    "method": method,
+                    "params": dict(params),
+                    "reply": dict(reply_body),
+                    "pre_connection": self.active_connection is None,
+                })
+                if post_reply_scope is not None:
                     self.active_connection = post_reply_scope
                     self.active_account = self._conn_to_account.get(post_reply_scope[0])
                     self.connections_open_done.set()
-                    self._cond.notify_all()
+                self._cond.notify_all()
         except (BrokenPipeError, OSError, ValueError, WireViolation) as exc:
             if isinstance(exc, WireViolation):
                 with self._cond:
@@ -984,6 +992,28 @@ class FakeHost:
                 self._cond.wait(timeout=remaining)
             self._raise_if_violated()
             raise WireViolation("HOST_EOF_BEFORE_NOTIFY", f"helper exited before notify:{name}")
+
+    def reverse_outcomes(self, method: str | None = None) -> list[dict[str, Any]]:
+        with self._cond:
+            if method is None:
+                return list(self._reverse_outcomes)
+            return [o for o in self._reverse_outcomes if o["method"] == method]
+
+    def wait_reverse_outcome(self, method: str, *, predicate: Any = None, timeout_s: float = 3.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout_s
+        with self._cond:
+            while not self.violations:
+                for outcome in self._reverse_outcomes:
+                    if outcome["method"] == method and (predicate is None or predicate(outcome)):
+                        return outcome
+                if self._eof:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise WireViolation("HOST_REVERSE_RPC_TIMEOUT", f"timed out waiting for reverse RPC outcome {method}")
+                self._cond.wait(timeout=remaining)
+            self._raise_if_violated()
+            raise WireViolation("HOST_EOF_BEFORE_REVERSE_RPC", f"helper exited before reverse RPC outcome {method}")
 
     def wait_incoming_request(self, method: str, *, timeout_s: float = 3.0) -> dict[str, Any]:
         deadline = time.monotonic() + timeout_s

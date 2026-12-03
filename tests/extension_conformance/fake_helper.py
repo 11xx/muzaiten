@@ -411,6 +411,9 @@ class FakeHelper:
             self._reply_ok(req_id, {**echo, "kind": "enqueue", "items": [{"item": "trk-1", "title": "First Song", "artist": "Linked Artist", "duration_ms": 185000}], "next": None})
             return
         if action == "run-reverse-suite":
+            if self.fault == "reverse-noop":
+                self._reply_ok(req_id, {**echo, "kind": "message", "text": "Reverse suite ok"})
+                return
             ok, err_detail = self._run_reverse_suite(req_scope)
             if ok:
                 self._reply_ok(req_id, {**echo, "kind": "message", "text": "Reverse suite ok"})
@@ -418,6 +421,9 @@ class FakeHelper:
                 self._reply_err(req_id, "invalid_request", message=err_detail)
             return
         if action == "check-omit-library-files":
+            if self.fault == "omit-locator-noop":
+                self._reply_ok(req_id, {**echo, "kind": "message", "text": "Locator denied as expected"})
+                return
             lib_params = {"query": "sources", "include_file_locators": True, **echo}
             rep = self._call_reverse("library.read", lib_params)
             if rep.get("error", {}).get("code") == "capability_denied":
