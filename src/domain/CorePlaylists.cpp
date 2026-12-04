@@ -334,6 +334,15 @@ Bytes playlistFingerprint(const PlaylistCommand &command, std::optional<std::uin
             if (input.privateMetadata->service) setMember(meta, "service", stringValue(*input.privateMetadata->service));
             if (input.privateMetadata->serviceKey) setMember(meta, "service_key", stringValue(*input.privateMetadata->serviceKey));
             if (input.privateMetadata->mediaUri) setMember(meta, "media_uri", stringValue(*input.privateMetadata->mediaUri));
+            if (input.privateMetadata->suppliedTitle)
+                setMember(meta, "supplied_title", stringValue(*input.privateMetadata->suppliedTitle));
+            if (input.privateMetadata->suppliedArtist)
+                setMember(meta, "supplied_artist", stringValue(*input.privateMetadata->suppliedArtist));
+            if (input.privateMetadata->suppliedAlbum)
+                setMember(meta, "supplied_album", stringValue(*input.privateMetadata->suppliedAlbum));
+            if (input.privateMetadata->suppliedDurationMs)
+                setMember(meta, "supplied_duration_ms",
+                          number(static_cast<std::size_t>(std::max<std::int64_t>(0, *input.privateMetadata->suppliedDurationMs))));
             setMember(entry, "private_metadata", std::move(meta));
         }
         return entry;
@@ -3964,7 +3973,9 @@ void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurre
         const bool hasPatch = meta.query.has_value() || meta.externalId.has_value()
             || meta.addedAt.has_value() || meta.modifiedAt.has_value() || meta.clearCandidates
             || meta.clearExtensionOrigin || meta.extensionId.has_value()
-            || meta.service.has_value() || meta.serviceKey.has_value() || meta.mediaUri.has_value();
+            || meta.service.has_value() || meta.serviceKey.has_value() || meta.mediaUri.has_value()
+            || meta.suppliedTitle.has_value() || meta.suppliedArtist.has_value()
+            || meta.suppliedAlbum.has_value() || meta.suppliedDurationMs.has_value();
         if (hasPatch) {
             auto payload = object();
             // Editor metadata projection reads only the newest private sidecar row,
@@ -3992,6 +4003,10 @@ void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurre
                 eraseMember(payload, "service");
                 eraseMember(payload, "service_key");
                 eraseMember(payload, "media_uri");
+                eraseMember(payload, "supplied_title");
+                eraseMember(payload, "supplied_artist");
+                eraseMember(payload, "supplied_album");
+                eraseMember(payload, "supplied_duration_ms");
             }
             if (meta.extensionId && !meta.extensionId->empty())
                 setMember(payload, "extension", stringValue(*meta.extensionId));
@@ -4001,6 +4016,14 @@ void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurre
                 setMember(payload, "service_key", stringValue(*meta.serviceKey));
             if (meta.mediaUri && !meta.mediaUri->empty())
                 setMember(payload, "media_uri", stringValue(*meta.mediaUri));
+            if (meta.suppliedTitle && !meta.suppliedTitle->empty())
+                setMember(payload, "supplied_title", stringValue(*meta.suppliedTitle));
+            if (meta.suppliedArtist && !meta.suppliedArtist->empty())
+                setMember(payload, "supplied_artist", stringValue(*meta.suppliedArtist));
+            if (meta.suppliedAlbum && !meta.suppliedAlbum->empty())
+                setMember(payload, "supplied_album", stringValue(*meta.suppliedAlbum));
+            if (meta.suppliedDurationMs && *meta.suppliedDurationMs > 0)
+                setMember(payload, "supplied_duration_ms", Value{static_cast<std::uint64_t>(*meta.suppliedDurationMs)});
             if (!get<Value::Map>(&payload)->empty()) {
                 auto ev = object();
                 setMember(ev, "id", stringValue(TypeId::mint("evidence").format()));

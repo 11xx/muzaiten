@@ -1378,6 +1378,14 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                             if (member(*value, "modified_at")) item.modifiedAt = number(*value, "modified_at");
                             if (const auto *cleared = get<bool>(member(*value, "candidates_cleared")); cleared && *cleared)
                                 item.candidatePaths.clear();
+                            if (const auto t = text(*value, "supplied_title"); !t.isEmpty())
+                                item.extensionSuppliedDisplay.title = t;
+                            if (const auto a = text(*value, "supplied_artist"); !a.isEmpty())
+                                item.extensionSuppliedDisplay.artist = a;
+                            if (const auto al = text(*value, "supplied_album"); !al.isEmpty())
+                                item.extensionSuppliedDisplay.album = al;
+                            if (const auto dur = number(*value, "supplied_duration_ms"); dur > 0)
+                                item.extensionSuppliedDisplay.durationMs = dur;
                         }
                     }
                     if (editorRow.comment) {
@@ -1614,6 +1622,7 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     auto &item = items[slot.itemIndex];
                     const QString canonicalId = QString::fromStdString(slot.canonical);
                     slot.track.queueOccurrenceBody = item.coreBody;
+                    slot.track.extensionSuppliedDisplay = item.extensionSuppliedDisplay;
                     if (!slot.canonical.empty()) {
                         const auto ratingIt = ratingSubjectIndex.find(slot.canonical);
                         if (ratingIt != ratingSubjectIndex.end()) {

@@ -49,6 +49,10 @@ PlaylistOccurrenceInput playlistInput(const PlaylistItem &item, bool replaceMatc
     const auto setText = [](Value &body, std::string_view name, const QString &text) {
         setMember(body, name, stringValue(text.toStdString()));
     };
+    bool filledTitle = false;
+    bool filledArtist = false;
+    bool filledAlbum = false;
+    bool filledDuration = false;
     if (isNew || replaceMatch) {
         auto display = object();
         setText(display, "title", item.titleSnapshot);
@@ -75,15 +79,44 @@ PlaylistOccurrenceInput playlistInput(const PlaylistItem &item, bool replaceMatc
             setText(display, "album", item.albumSnapshot);
             setMember(display, "duration_ms", Value{static_cast<std::uint64_t>(std::max<qint64>(0, item.durationMs))});
             setMember(value, "display", std::move(display));
+            filledTitle = !item.titleSnapshot.isEmpty();
+            filledArtist = !item.artistSnapshot.isEmpty();
+            filledAlbum = !item.albumSnapshot.isEmpty();
+            filledDuration = item.durationMs > 0;
         } else {
             if (!member(*existingDisplay, "title")) setText(*existingDisplay, "title", QString{});
             if (!member(*existingDisplay, "artist")) setText(*existingDisplay, "artist", QString{});
             if (!member(*existingDisplay, "album")) setText(*existingDisplay, "album", QString{});
             if (!member(*existingDisplay, "duration_ms")) setMember(*existingDisplay, "duration_ms", Value{std::uint64_t{0}});
-            if (!item.titleSnapshot.isEmpty()) setText(*existingDisplay, "title", item.titleSnapshot);
-            if (!item.artistSnapshot.isEmpty()) setText(*existingDisplay, "artist", item.artistSnapshot);
-            if (!item.albumSnapshot.isEmpty()) setText(*existingDisplay, "album", item.albumSnapshot);
-            if (item.durationMs > 0)
+            const auto canFillText = [](std::string_view stored, const QString &incoming,
+                                        const std::optional<QString> &prevSupplied) {
+                if (incoming.isEmpty()) return false;
+                const std::string want = incoming.toStdString();
+                if (stored == want) return false;
+                return stored.empty() || (prevSupplied && stored == prevSupplied->toStdString());
+            };
+            const auto canFillDuration = [](std::uint64_t stored, qint64 incoming,
+                                            const std::optional<qint64> &prevSupplied) {
+                if (incoming <= 0) return false;
+                const auto want = static_cast<std::uint64_t>(incoming);
+                if (stored == want) return false;
+                return stored == 0
+                    || (prevSupplied && *prevSupplied > 0
+                        && stored == static_cast<std::uint64_t>(*prevSupplied));
+            };
+            const auto existingTitle = textMember(*existingDisplay, "title");
+            const auto existingArtist = textMember(*existingDisplay, "artist");
+            const auto existingAlbum = textMember(*existingDisplay, "album");
+            const auto *existingDurPtr = get<std::uint64_t>(member(*existingDisplay, "duration_ms"));
+            const std::uint64_t existingDur = existingDurPtr ? *existingDurPtr : 0;
+            filledTitle = canFillText(existingTitle, item.titleSnapshot, item.extensionSuppliedDisplay.title);
+            filledArtist = canFillText(existingArtist, item.artistSnapshot, item.extensionSuppliedDisplay.artist);
+            filledAlbum = canFillText(existingAlbum, item.albumSnapshot, item.extensionSuppliedDisplay.album);
+            filledDuration = canFillDuration(existingDur, item.durationMs, item.extensionSuppliedDisplay.durationMs);
+            if (filledTitle) setText(*existingDisplay, "title", item.titleSnapshot);
+            if (filledArtist) setText(*existingDisplay, "artist", item.artistSnapshot);
+            if (filledAlbum) setText(*existingDisplay, "album", item.albumSnapshot);
+            if (filledDuration)
                 setMember(*existingDisplay, "duration_ms", Value{static_cast<std::uint64_t>(item.durationMs)});
         }
     }
@@ -135,6 +168,15 @@ PlaylistOccurrenceInput playlistInput(const PlaylistItem &item, bool replaceMatc
                 meta.serviceKey = item.extensionListing->key.toStdString();
             if ((!meta.extensionId || meta.extensionId->empty()) && !item.extensionListing->ownerExtension.isEmpty())
                 meta.extensionId = item.extensionListing->ownerExtension.toStdString();
+        }
+        const bool isExtItem = meta.extensionId.has_value() || meta.service.has_value()
+            || meta.serviceKey.has_value() || meta.mediaUri.has_value()
+            || item.boundSourceId.startsWith(QLatin1String("listing_"));
+        if (isExtItem) {
+            if (filledTitle) meta.suppliedTitle = item.titleSnapshot.toStdString();
+            if (filledArtist) meta.suppliedArtist = item.artistSnapshot.toStdString();
+            if (filledAlbum) meta.suppliedAlbum = item.albumSnapshot.toStdString();
+            if (filledDuration) meta.suppliedDurationMs = item.durationMs;
         }
     }
 

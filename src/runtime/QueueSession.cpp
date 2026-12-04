@@ -365,6 +365,9 @@ std::pair<Value, Value> queueOccurrenceParts(const Track &track)
     eraseMember(body, "id");
     auto privateHints = object();
     scrubPrivateQueueFields(body, &privateHints);
+    const auto mediaRef = MediaRef::fromUri(track.path);
+    const bool isExtTrack = mediaRef || track.hasServiceSource() || !track.extensionListingId.isEmpty();
+    ExtensionSuppliedDisplay nextSupplied = track.extensionSuppliedDisplay;
     if (auto *existingDisplay = editMember(body, "display");
         !existingDisplay || !get<Value::Map>(existingDisplay)) {
         auto display = object();
@@ -373,6 +376,12 @@ std::pair<Value, Value> queueOccurrenceParts(const Track &track)
         setMember(display, "album", stringValue(displayFields.albumTitle.toStdString()));
         setMember(display, "duration_ms", Value{static_cast<std::uint64_t>(std::max<qint64>(0, displayFields.durationMs))});
         setMember(body, "display", std::move(display));
+        if (isExtTrack) {
+            if ((track.extensionAccountDisplayMask & Track::AccountDisplayTitle) != 0 && !displayFields.title.isEmpty())
+                nextSupplied.title = displayFields.title;
+            if ((track.extensionAccountDisplayMask & Track::AccountDisplayDuration) != 0 && displayFields.durationMs > 0)
+                nextSupplied.durationMs = displayFields.durationMs;
+        }
         const auto recording = track.localCatalogue ? track.localCatalogue->recording : QString{};
         setMember(body, "recording", recording.isEmpty() ? Value{} : stringValue(recording.toStdString()));
         setMember(body, "status", stringValue(!recording.isEmpty() ? "resolved" : track.missing ? "missing" : "unresolved"));
@@ -383,14 +392,43 @@ std::pair<Value, Value> queueOccurrenceParts(const Track &track)
         if (!member(*existingDisplay, "artist")) setMember(*existingDisplay, "artist", stringValue({}));
         if (!member(*existingDisplay, "album")) setMember(*existingDisplay, "album", stringValue({}));
         if (!member(*existingDisplay, "duration_ms")) setMember(*existingDisplay, "duration_ms", Value{std::uint64_t{0}});
-        if (!displayFields.title.isEmpty())
+        const auto canFillText = [](std::string_view stored, const QString &incoming,
+                                    const std::optional<QString> &prevSupplied) {
+            if (incoming.isEmpty()) return false;
+            const std::string want = incoming.toStdString();
+            if (stored == want) return false;
+            return stored.empty() || (prevSupplied && stored == prevSupplied->toStdString());
+        };
+        const auto canFillDuration = [](std::uint64_t stored, qint64 incoming,
+                                        const std::optional<qint64> &prevSupplied) {
+            if (incoming <= 0) return false;
+            const auto want = static_cast<std::uint64_t>(incoming);
+            if (stored == want) return false;
+            return stored == 0
+                || (prevSupplied && *prevSupplied > 0
+                    && stored == static_cast<std::uint64_t>(*prevSupplied));
+        };
+        const auto existingTitle = textMember(*existingDisplay, "title");
+        const auto existingArtist = textMember(*existingDisplay, "artist");
+        const auto existingAlbum = textMember(*existingDisplay, "album");
+        const auto *existingDurPtr = get<std::uint64_t>(member(*existingDisplay, "duration_ms"));
+        const std::uint64_t existingDur = existingDurPtr ? *existingDurPtr : 0;
+        if (canFillText(existingTitle, displayFields.title, track.extensionSuppliedDisplay.title)) {
             setMember(*existingDisplay, "title", stringValue(displayFields.title.toStdString()));
-        if (!displayFields.artistName.isEmpty())
+            if (isExtTrack) nextSupplied.title = displayFields.title;
+        }
+        if (canFillText(existingArtist, displayFields.artistName, track.extensionSuppliedDisplay.artist)) {
             setMember(*existingDisplay, "artist", stringValue(displayFields.artistName.toStdString()));
-        if (!displayFields.albumTitle.isEmpty())
+            if (isExtTrack) nextSupplied.artist = displayFields.artistName;
+        }
+        if (canFillText(existingAlbum, displayFields.albumTitle, track.extensionSuppliedDisplay.album)) {
             setMember(*existingDisplay, "album", stringValue(displayFields.albumTitle.toStdString()));
-        if (displayFields.durationMs > 0)
+            if (isExtTrack) nextSupplied.album = displayFields.albumTitle;
+        }
+        if (canFillDuration(existingDur, displayFields.durationMs, track.extensionSuppliedDisplay.durationMs)) {
             setMember(*existingDisplay, "duration_ms", Value{static_cast<std::uint64_t>(displayFields.durationMs)});
+            if (isExtTrack) nextSupplied.durationMs = displayFields.durationMs;
+        }
         if (textMember(body, "recording").empty() && track.localCatalogue && !track.localCatalogue->recording.isEmpty()) {
             setMember(body, "recording", stringValue(track.localCatalogue->recording.toStdString()));
             setMember(body, "status", stringValue("resolved"));
@@ -432,8 +470,7 @@ std::pair<Value, Value> queueOccurrenceParts(const Track &track)
         if (!val.isEmpty() && !(std::string_view(key) == "fileSize" && val == QLatin1String("0")))
             setMember(privateHints, key, stringValue(val.toStdString()));
     }
-    const auto mediaRef = MediaRef::fromUri(track.path);
-    if (mediaRef || track.hasServiceSource() || !track.extensionListingId.isEmpty()) {
+    if (isExtTrack) {
         if (mediaRef) {
             setMember(privateHints, "extension", stringValue(mediaRef->extensionId.toStdString()));
             setMember(privateHints, "media_uri", stringValue(track.path.toStdString()));
@@ -467,6 +504,14 @@ std::pair<Value, Value> queueOccurrenceParts(const Track &track)
             setMember(privateHints, "artist_key", stringValue(track.extensionArtistKey.toStdString()));
         if (!track.sourceAttribution.isEmpty())
             setMember(privateHints, "source_attribution", stringValue(track.sourceAttribution.toStdString()));
+        if (nextSupplied.title && !nextSupplied.title->isEmpty())
+            setMember(privateHints, "supplied_title", stringValue(nextSupplied.title->toStdString()));
+        if (nextSupplied.artist && !nextSupplied.artist->isEmpty())
+            setMember(privateHints, "supplied_artist", stringValue(nextSupplied.artist->toStdString()));
+        if (nextSupplied.album && !nextSupplied.album->isEmpty())
+            setMember(privateHints, "supplied_album", stringValue(nextSupplied.album->toStdString()));
+        if (nextSupplied.durationMs && *nextSupplied.durationMs > 0)
+            setMember(privateHints, "supplied_duration_ms", Value{static_cast<std::uint64_t>(*nextSupplied.durationMs)});
         if (publicListing && track.hasAccountDisplayMetadata()) {
             setMember(privateHints, "account_display_mask",
                       Value{static_cast<std::uint64_t>(track.extensionAccountDisplayMask)});
@@ -607,6 +652,16 @@ Track queueOccurrenceTrack(const Value &body, const Value &privateHints = {})
         track.extensionAccountDisplayMask = accountMask;
         track.extensionAccountDisplayExtension = hintText("account_display_extension");
         track.extensionAccountDisplayAccount = hintText("account_display_account");
+    }
+    if (const auto sTitle = hintText("supplied_title"); !sTitle.isEmpty())
+        track.extensionSuppliedDisplay.title = sTitle;
+    if (const auto sArtist = hintText("supplied_artist"); !sArtist.isEmpty())
+        track.extensionSuppliedDisplay.artist = sArtist;
+    if (const auto sAlbum = hintText("supplied_album"); !sAlbum.isEmpty())
+        track.extensionSuppliedDisplay.album = sAlbum;
+    if (const auto *sDur = get<std::uint64_t>(member(hints, "supplied_duration_ms"));
+        sDur && *sDur > 0 && std::in_range<qint64>(*sDur)) {
+        track.extensionSuppliedDisplay.durationMs = static_cast<qint64>(*sDur);
     }
     return track;
 }
@@ -1004,7 +1059,8 @@ std::vector<QueueOccurrenceInput> queueInputs(const QVector<Track> &tracks, cons
     return inputs;
 }
 
-std::optional<PlaylistOccurrencePrivateMetadata> extensionOriginMetadata(const Track &track)
+std::optional<PlaylistOccurrencePrivateMetadata> extensionOriginMetadata(const Track &track,
+                                                                         bool includeMaskedSupplied = false)
 {
     if (track.localFile || (!track.hasServiceSource() && track.extensionListingId.isEmpty()))
         return std::nullopt;
@@ -1023,7 +1079,15 @@ std::optional<PlaylistOccurrencePrivateMetadata> extensionOriginMetadata(const T
         if ((!meta.extensionId || meta.extensionId->empty()) && !track.extensionListing->ownerExtension.isEmpty())
             meta.extensionId = track.extensionListing->ownerExtension.toStdString();
     }
-    if (!meta.extensionId && !meta.service && !meta.serviceKey && !meta.mediaUri)
+    if (includeMaskedSupplied) {
+        const auto displayFields = track.persistedDisplayFields(Track::Destination::Private);
+        if ((track.extensionAccountDisplayMask & Track::AccountDisplayTitle) != 0 && !displayFields.title.isEmpty())
+            meta.suppliedTitle = displayFields.title.toStdString();
+        if ((track.extensionAccountDisplayMask & Track::AccountDisplayDuration) != 0 && displayFields.durationMs > 0)
+            meta.suppliedDurationMs = displayFields.durationMs;
+    }
+    if (!meta.extensionId && !meta.service && !meta.serviceKey && !meta.mediaUri
+        && !meta.suppliedTitle && !meta.suppliedDurationMs)
         return std::nullopt;
     return meta;
 }
@@ -1110,7 +1174,7 @@ std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &
             const auto id = track.extensionConnectionId.toStdString();
             if (isHeld(id, "connection")) setMember(body, "connection", stringValue(id));
         }
-        inputs.push_back({encodeRecord(body), std::nullopt, extensionOriginMetadata(track)});
+        inputs.push_back({encodeRecord(body), std::nullopt, extensionOriginMetadata(track, /*includeMaskedSupplied=*/true)});
     }
     return inputs;
 }
@@ -2318,11 +2382,33 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
                     const std::string wantArtist = displayFields.artistName.toStdString();
                     const std::string wantAlbum = displayFields.albumTitle.toStdString();
                     const std::uint64_t wantDur = static_cast<std::uint64_t>(std::max<qint64>(0, displayFields.durationMs));
+                    const auto metaIt = existingEditorMetaByOccId.find(matched);
+                    const Value *existingMeta = metaIt != existingEditorMetaByOccId.end() ? &metaIt->second : nullptr;
+                    const auto prevSuppliedText = [&](std::string_view key) -> std::optional<std::string_view> {
+                        if (!existingMeta) return std::nullopt;
+                        const auto val = textMember(*existingMeta, key);
+                        return val.empty() ? std::nullopt : std::optional<std::string_view>(val);
+                    };
+                    const auto prevSuppliedDur = [&]() -> std::optional<std::uint64_t> {
+                        if (!existingMeta) return std::nullopt;
+                        const auto *n = get<std::uint64_t>(member(*existingMeta, "supplied_duration_ms"));
+                        return (n && *n > 0) ? std::optional<std::uint64_t>(*n) : std::nullopt;
+                    }();
+                    const auto canFillText = [](std::string_view stored, std::string_view incoming,
+                                                std::optional<std::string_view> prevSupplied) {
+                        if (incoming.empty() || stored == incoming) return false;
+                        return stored.empty() || (prevSupplied && stored == *prevSupplied);
+                    };
+                    const auto canFillDuration = [](std::uint64_t stored, std::uint64_t incoming,
+                                                    std::optional<std::uint64_t> prevSupplied) {
+                        if (incoming == 0 || stored == incoming) return false;
+                        return stored == 0 || (prevSupplied && stored == *prevSupplied);
+                    };
                     const bool missingDisplay = !existingDisplay || !get<Value::Map>(existingDisplay);
-                    const bool titleChanged = !wantTitle.empty() && existingTitle != wantTitle;
-                    const bool artistChanged = !wantArtist.empty() && existingArtist != wantArtist;
-                    const bool albumChanged = !wantAlbum.empty() && existingAlbum != wantAlbum;
-                    const bool durChanged = wantDur > 0 && existingDur != wantDur;
+                    const bool titleChanged = !missingDisplay && canFillText(existingTitle, wantTitle, prevSuppliedText("supplied_title"));
+                    const bool artistChanged = !missingDisplay && canFillText(existingArtist, wantArtist, prevSuppliedText("supplied_artist"));
+                    const bool albumChanged = !missingDisplay && canFillText(existingAlbum, wantAlbum, prevSuppliedText("supplied_album"));
+                    const bool durChanged = !missingDisplay && canFillDuration(existingDur, wantDur, prevSuppliedDur);
                     const std::string wantRec = track.localCatalogue ? track.localCatalogue->recording.toStdString() : std::string{};
                     const bool recChanged = textMember(existingBody, "recording").empty()
                         && !wantRec.empty() && isHeld(wantRec, "recording");
@@ -2331,11 +2417,9 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
                         : track.extensionListingId.toStdString();
                     const bool boundChanged = textMember(existingBody, "bound_to").empty()
                         && !wantBound.empty() && isHeld(wantBound, prefix(wantBound));
-                    auto extMeta = extensionOriginMetadata(track);
+                    auto extMeta = extensionOriginMetadata(track, /*includeMaskedSupplied=*/false);
                     bool extOriginMissing = false;
                     if (extMeta && textMember(existingBody, "bound_to").empty()) {
-                        const auto metaIt = existingEditorMetaByOccId.find(matched);
-                        const Value *existingMeta = metaIt != existingEditorMetaByOccId.end() ? &metaIt->second : nullptr;
                         const bool alreadyMarked = existingMeta
                             && (!textMember(*existingMeta, "extension").empty()
                                 || !textMember(*existingMeta, "service").empty()
@@ -2371,6 +2455,21 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
                         }
                         if (boundChanged) {
                             setMember(updated, "bound_to", stringValue(wantBound));
+                        }
+                        const bool isExtTrack = !track.localFile
+                            && (track.hasServiceSource() || !track.extensionListingId.isEmpty());
+                        if (isExtTrack) {
+                            const bool recordTitle = (titleChanged || (missingDisplay && !wantTitle.empty()));
+                            const bool recordArtist = (artistChanged || (missingDisplay && !wantArtist.empty()));
+                            const bool recordAlbum = (albumChanged || (missingDisplay && !wantAlbum.empty()));
+                            const bool recordDur = (durChanged || (missingDisplay && wantDur > 0));
+                            if (recordTitle || recordArtist || recordAlbum || recordDur) {
+                                if (!extMeta) extMeta.emplace();
+                                if (recordTitle) extMeta->suppliedTitle = wantTitle;
+                                if (recordArtist) extMeta->suppliedArtist = wantArtist;
+                                if (recordAlbum) extMeta->suppliedAlbum = wantAlbum;
+                                if (recordDur) extMeta->suppliedDurationMs = static_cast<std::int64_t>(wantDur);
+                            }
                         }
                         toUpdate.push_back({matched, PlaylistOccurrenceInput{encodeRecord(updated), std::nullopt, std::move(extMeta)}});
                     }
@@ -2477,6 +2576,7 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
             }
         }
         const auto display = track.persistedDisplayFields(Track::Destination::Private);
+        const bool isExtTrack = !track.localFile && (track.hasServiceSource() || !track.extensionListingId.isEmpty());
         if (itemId <= 0) {
             PlaylistItem item;
             item.trackPath = track.path;
@@ -2488,28 +2588,59 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
             item.effectiveRating0To100 = track.effectiveRating0To100;
             itemId = m_playlists.addItem(m_queueSourcePlaylistId, item);
             if (itemId <= 0) return false;
+            if (isExtTrack) {
+                ExtensionSuppliedDisplay supplied;
+                if ((track.extensionAccountDisplayMask & Track::AccountDisplayTitle) != 0 && !display.title.isEmpty())
+                    supplied.title = display.title;
+                if ((track.extensionAccountDisplayMask & Track::AccountDisplayDuration) != 0 && display.durationMs > 0)
+                    supplied.durationMs = display.durationMs;
+                if (supplied.title || supplied.durationMs)
+                    m_legacyExtensionSuppliedDisplay.insert(itemId, supplied);
+            }
         } else if (const auto existingIt = itemById.constFind(itemId); existingIt != itemById.cend()) {
+            const auto prevIt = m_legacyExtensionSuppliedDisplay.constFind(itemId);
+            const ExtensionSuppliedDisplay *prev = prevIt != m_legacyExtensionSuppliedDisplay.cend() ? &prevIt.value() : nullptr;
+            const auto canFillText = [](const QString &stored, const QString &incoming,
+                                        const std::optional<QString> &prevSupplied) {
+                if (incoming.isEmpty() || stored == incoming) return false;
+                return stored.isEmpty() || (prevSupplied && stored == *prevSupplied);
+            };
+            const auto canFillDuration = [](qint64 stored, qint64 incoming,
+                                            const std::optional<qint64> &prevSupplied) {
+                if (incoming <= 0 || stored == incoming) return false;
+                return stored <= 0 || (prevSupplied && *prevSupplied > 0 && stored == *prevSupplied);
+            };
             PlaylistItem updated = existingIt.value();
             const QString desiredArtist = display.artistName.isEmpty() ? display.albumArtistName : display.artistName;
+            ExtensionSuppliedDisplay filled = prev ? *prev : ExtensionSuppliedDisplay{};
             bool changed = false;
-            if (!display.title.isEmpty() && updated.titleSnapshot != display.title) {
+            if (canFillText(updated.titleSnapshot, display.title, prev ? prev->title : std::nullopt)) {
                 updated.titleSnapshot = display.title;
+                if (isExtTrack) filled.title = display.title;
                 changed = true;
             }
-            if (!desiredArtist.isEmpty() && updated.artistSnapshot != desiredArtist) {
+            if (canFillText(updated.artistSnapshot, desiredArtist, prev ? prev->artist : std::nullopt)) {
                 updated.artistSnapshot = desiredArtist;
+                if (isExtTrack) filled.artist = desiredArtist;
                 changed = true;
             }
-            if (!display.albumTitle.isEmpty() && updated.albumSnapshot != display.albumTitle) {
+            if (canFillText(updated.albumSnapshot, display.albumTitle, prev ? prev->album : std::nullopt)) {
                 updated.albumSnapshot = display.albumTitle;
+                if (isExtTrack) filled.album = display.albumTitle;
                 changed = true;
             }
-            if (display.durationMs > 0 && updated.durationMs != display.durationMs) {
+            if (canFillDuration(updated.durationMs, display.durationMs, prev ? prev->durationMs : std::nullopt)) {
                 updated.durationMs = display.durationMs;
+                if (isExtTrack) filled.durationMs = display.durationMs;
                 changed = true;
             }
-            if (changed && !m_playlists.updateItem(updated)) {
-                return false;
+            if (changed) {
+                if (!m_playlists.updateItem(updated)) {
+                    return false;
+                }
+                if (isExtTrack) {
+                    m_legacyExtensionSuppliedDisplay.insert(itemId, filled);
+                }
             }
         }
         keptIds.insert(itemId);
@@ -2518,6 +2649,7 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
     for (qint64 id : allCurrentIds) {
         if (!keptIds.contains(id)) {
             if (!m_playlists.removeItem(id)) return false;
+            m_legacyExtensionSuppliedDisplay.remove(id);
         }
     }
     if (!desiredIds.isEmpty() && !m_playlists.reorderItems(m_queueSourcePlaylistId, desiredIds)) {

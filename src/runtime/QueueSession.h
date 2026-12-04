@@ -136,6 +136,7 @@ private:
     QSet<QString> m_ephemeralOccurrenceIds;
     QStringList m_pendingEphemeralPaths;
     QVector<PlaylistRevision> m_playlistRevisions;
+    QHash<qint64, ExtensionSuppliedDisplay> m_legacyExtensionSuppliedDisplay;
     // Empty until the first successful load or admitted structural save.
     QByteArray m_savedStructureFingerprint;
     std::function<std::shared_ptr<const ServiceRoutingTable>()> m_serviceRouting;

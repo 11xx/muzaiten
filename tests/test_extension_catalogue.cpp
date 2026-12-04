@@ -13799,6 +13799,423 @@ for raw in sys.stdin:
         QVERIFY(forkPrivMzt.contains(filledTitle));
         QVERIFY(forkPrivMzt.contains(u"222000"_s));
     }
+
+    // Private saves (Core mirror, legacy mirror, LocalCatalogue::playlistInput, and queue
+    // occurrence updates) fill display fields only when stored is empty or matches the value
+    // previously supplied by an extension fill; user-edited non-empty values are preserved.
+    void privateSavePreservesUserEditedDisplayAcrossCoreLegacyAndPlaylistInput()
+    {
+        using namespace Qt::Literals::StringLiterals;
+        using namespace muzaiten;
+        using namespace ExtensionCatalogue;
+        namespace md = muzaiten::musicdata;
+
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+        const auto restoreEnv = qScopeGuard([] { qunsetenv("MUZAITEN_STATE_ROOT"); });
+
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        const QString binDir = stateRoot.filePath(u"bin"_s);
+        QVERIFY(QDir().mkpath(extDir) && QDir().mkpath(binDir));
+
+        const QString wavPath = stateRoot.filePath(u"edited-keep.wav"_s);
+        {
+            QFile wav(wavPath);
+            QVERIFY(wav.open(QIODevice::WriteOnly));
+            wav.write("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00", 44);
+        }
+
+        const QString extId = u"org.muzaiten.edited.keep"_s;
+        const QString filledTitle = u"Account Filled Title"_s;
+        const QString filledArtist = u"Account Filled Artist"_s;
+        const QString filledAlbum = u"Account Filled Album"_s;
+        const QString helperPath = QDir(binDir).filePath(u"edited_keep_helper.py"_s);
+        const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
+import json, pathlib, sys
+wav_uri = pathlib.Path(%1).as_uri()
+ext_id = %2
+next_req = 1
+binding = {}
+def emit(obj):
+    obj["v"] = 1
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": ext_id, "version": "1.0"}, "capabilities": msg["granted"]})
+        rid = next_req; next_req += 1
+        emit({"type": "request", "id": rid, "method": "connections.open",
+              "params": {"account": "acct-edited", "name": "Edited Account"}, "deadline_ms": 4000})
+    elif t == "event":
+        emit({"type": "ack", "seq": msg["seq"]})
+    elif t == "reply":
+        if "result" in msg and "connection" in msg["result"]:
+            binding = msg["result"]
+            emit({"type": "notify", "name": "status",
+                  "data": {**binding, "capability": "media.resolve", "state": "ready"}})
+    elif t == "request":
+        rid = msg["id"]
+        if msg.get("method") == "media.resolve":
+            emit({"type": "reply", "id": rid, "result": {
+                **binding,
+                "handle": {"url": wav_uri, "expires_at_ms": 4102444800000, "report_context": {}},
+                "metadata": {
+                    "title": "Account Filled Title",
+                    "artist": "Account Filled Artist",
+                    "album": "Account Filled Album",
+                    "duration_ms": 222000,
+                },
+            }})
+        else:
+            emit({"type": "reply", "id": rid, "error": {**binding, "code": "unknown_method"}})
+)PY").arg(QString::fromUtf8(QJsonDocument(QJsonArray{wavPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1),
+          QString::fromUtf8(QJsonDocument(QJsonArray{extId}).toJson(QJsonDocument::Compact)).mid(1).chopped(1)).toUtf8();
+        {
+            QFile sf(helperPath);
+            QVERIFY(sf.open(QIODevice::WriteOnly));
+            QCOMPARE(sf.write(script), script.size());
+            QVERIFY(sf.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, extId}, {u"version"_s, u"1.0"_s},
+                {u"executable"_s, helperPath}, {u"args"_s, QJsonArray{}},
+                {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s, u"media.resolve"_s}},
+                {u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"recording"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}, {u"playable"_s, true}}},
+                }},
+            };
+            QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+        }
+
+        const auto stores = StoreGeneration::select();
+        const auto gen = domain::GenerationId::mint();
+        const auto corePath = domain::CorePath::checked(stores.profile(), gen);
+        const auto historyPath = domain::HistoryPath::checked(stores.profile(), gen);
+        QVERIFY(corePath && historyPath);
+        {
+            std::optional<domain::CoreResult<void>> ready;
+            domain::DomainCoordinator seed(*historyPath, domain::DomainOpen::InitializePair,
+                [&](auto r) { ready = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return ready.has_value(); }) && *ready);
+            bool closed = false;
+            seed.close([&] { closed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return closed; }));
+        }
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+        auto &app = runtime.core();
+        auto &host = *app.extensionHost();
+        auto &player = *app.player();
+        auto *qs = app.queueSession();
+        QVERIFY(QTest::qWaitFor([&] {
+            return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+        }));
+        QVERIFY2(host.setEnabled(extId, true, false, {}), qPrintable(host.lastError()));
+        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] {
+            for (const auto &st : host.extensions()) {
+                if (st.id != extId) continue;
+                const bool mediaReady = std::ranges::any_of(st.readiness, [](const auto &r) {
+                    return r.capability == u"media.resolve"_s && r.state == ExtensionReadiness::State::Ready;
+                });
+                const bool connReady = std::ranges::any_of(st.connections, [](const auto &c) {
+                    return c.connected && !c.retired;
+                });
+                if (mediaReady && connReady) return true;
+            }
+            return false;
+        }));
+
+        auto flushQueue = [&] {
+            bool done = false;
+            bool ok = false;
+            qs->flushCoreQueue([&](bool saved) { ok = saved; done = true; });
+            QVERIFY(QTest::qWaitFor([&] { return done; }));
+            QVERIFY(ok);
+        };
+
+        Track pubRow;
+        pubRow.path = MediaRef{extId, u"EditedKeep1"_s}.toUri();
+        pubRow.extensionListing = TrackListingIdentity{
+            .service = u"youtube"_s, .key = u"EditedKeep1"_s,
+            .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
+        };
+        player.resetQueue({pubRow});
+        player.playAt(0);
+        QVERIFY(QTest::qWaitFor([&] {
+            return !player.queue().isEmpty() && player.queue().first().title == filledTitle
+                && player.queue().first().durationMs == 222000;
+        }));
+        Track playingPub = player.queue().first();
+        playingPub.artistName = filledArtist;
+        playingPub.albumTitle = filledAlbum;
+
+        // 1. Core playlist mirror: preserves user-edited title/artist/album/duration,
+        //    fills empty duration, and refreshes a previously extension-filled duration.
+        {
+            Track editedPartial = pubRow;
+            editedPartial.title = u"My edited title"_s;
+            editedPartial.artistName = u"My edited artist"_s;
+            editedPartial.albumTitle = u"My edited album"_s;
+            editedPartial.durationMs = 0;
+
+            Track editedFull = pubRow;
+            editedFull.path = MediaRef{extId, u"EditedKeep2"_s}.toUri();
+            editedFull.title = u"My second edited title"_s;
+            editedFull.artistName = u"My second edited artist"_s;
+            editedFull.albumTitle = u"My second edited album"_s;
+            editedFull.durationMs = 111000;
+
+            QVERIFY(qs->forkQueueAsNewPlaylist(u"Edited Core Mirror"_s, {editedPartial, editedFull}));
+            flushQueue();
+
+            QString plCoreId;
+            QString occId1;
+            QString occId2;
+            {
+                const auto core = domain::CoreStore::open(*corePath);
+                QVERIFY(core);
+                const auto lists = core->playlists();
+                QVERIFY(lists);
+                for (const auto &p : *lists) {
+                    if (md::textMember(p.header, "name") == "Edited Core Mirror")
+                        plCoreId = QString::fromStdString(std::string(md::textMember(p.header, "playlist")));
+                }
+                QVERIFY(!plCoreId.isEmpty());
+                const auto occs = core->playlistOccurrences(plCoreId.toStdString());
+                QVERIFY(occs && occs->size() == 2);
+                occId1 = QString::fromStdString(std::string(md::textMember(occs->at(0).body, "id")));
+                occId2 = QString::fromStdString(std::string(md::textMember(occs->at(1).body, "id")));
+            }
+
+            qs->setQueueIdentity(qs->queueId(), u"playlist"_s, 0, u"Edited Core Mirror"_s, plCoreId);
+            Track mirrored1 = playingPub;
+            mirrored1.queueOccurrenceId = occId1;
+            Track mirrored2 = playingPub;
+            mirrored2.path = editedFull.path;
+            mirrored2.queueOccurrenceId = occId2;
+            QVERIFY(qs->applyTracksToBackingPlaylist({mirrored1, mirrored2}));
+            flushQueue();
+            {
+                const auto core = domain::CoreStore::open(*corePath);
+                QVERIFY(core);
+                const auto occs = core->playlistOccurrences(plCoreId.toStdString());
+                QVERIFY(occs && occs->size() == 2);
+                const auto *d1 = md::member(occs->at(0).body, "display");
+                const auto *d2 = md::member(occs->at(1).body, "display");
+                QVERIFY(d1 && d2);
+                QCOMPARE(QString::fromStdString(std::string(md::textMember(*d1, "title"))), u"My edited title"_s);
+                QCOMPARE(QString::fromStdString(std::string(md::textMember(*d1, "artist"))), u"My edited artist"_s);
+                QCOMPARE(QString::fromStdString(std::string(md::textMember(*d1, "album"))), u"My edited album"_s);
+                const auto *dur1 = md::get<std::uint64_t>(md::member(*d1, "duration_ms"));
+                QCOMPARE(dur1 ? *dur1 : 0, std::uint64_t{222000});
+
+                QCOMPARE(QString::fromStdString(std::string(md::textMember(*d2, "title"))), u"My second edited title"_s);
+                QCOMPARE(QString::fromStdString(std::string(md::textMember(*d2, "artist"))), u"My second edited artist"_s);
+                QCOMPARE(QString::fromStdString(std::string(md::textMember(*d2, "album"))), u"My second edited album"_s);
+                const auto *dur2 = md::get<std::uint64_t>(md::member(*d2, "duration_ms"));
+                QCOMPARE(dur2 ? *dur2 : 0, std::uint64_t{111000});
+            }
+
+            // Subsequent extension update refreshes the extension-filled duration (222000 -> 233000)
+            // while still preserving every user-edited field.
+            mirrored1.title = u"Account Updated Title"_s;
+            mirrored1.durationMs = 233000;
+            mirrored2.durationMs = 233000;
+            QVERIFY(qs->applyTracksToBackingPlaylist({mirrored1, mirrored2}));
+            flushQueue();
+            {
+                const auto core = domain::CoreStore::open(*corePath);
+                QVERIFY(core);
+                const auto occs = core->playlistOccurrences(plCoreId.toStdString());
+                QVERIFY(occs && occs->size() == 2);
+                const auto *d1 = md::member(occs->at(0).body, "display");
+                const auto *d2 = md::member(occs->at(1).body, "display");
+                QVERIFY(d1 && d2);
+                QCOMPARE(QString::fromStdString(std::string(md::textMember(*d1, "title"))), u"My edited title"_s);
+                const auto *dur1 = md::get<std::uint64_t>(md::member(*d1, "duration_ms"));
+                QCOMPARE(dur1 ? *dur1 : 0, std::uint64_t{233000});
+                const auto *dur2 = md::get<std::uint64_t>(md::member(*d2, "duration_ms"));
+                QCOMPARE(dur2 ? *dur2 : 0, std::uint64_t{111000});
+            }
+        }
+
+        // 2. Legacy playlist mirror: preserves user-edited snapshots and non-zero duration,
+        //    fills empty duration, and refreshes a previously extension-filled duration.
+        {
+            Database legacyDb(u"edited-legacy-lib"_s);
+            QVERIFY(legacyDb.open(stateRoot.filePath(u"edited-legacy-lib.sqlite"_s)));
+            PlaylistDatabase legacyPlaylists(u"edited-legacy-pl"_s);
+            QVERIFY(legacyPlaylists.open(stateRoot.filePath(u"edited-legacy-pl.sqlite"_s)));
+            SettingsStore legacyState(stateRoot.filePath(u"edited-legacy-state.sqlite"_s));
+            QVERIFY(legacyState.isOpen());
+            QueueSession legacySession(player, legacyDb, legacyPlaylists, legacyState, nullptr, true);
+
+            const qint64 legacyPlId = legacyPlaylists.createPlaylist(u"Edited Legacy"_s);
+            QVERIFY(legacyPlId > 0);
+            PlaylistItem seed1;
+            seed1.trackPath = pubRow.path;
+            seed1.titleSnapshot = u"My edited title"_s;
+            seed1.artistSnapshot = u"My edited artist"_s;
+            seed1.albumSnapshot = u"My edited album"_s;
+            seed1.durationMs = 0;
+            seed1.status = PlaylistItemStatus::Matched;
+            const qint64 id1 = legacyPlaylists.addItem(legacyPlId, seed1);
+            QVERIFY(id1 > 0);
+
+            const QString path2 = MediaRef{extId, u"EditedKeepLegacy2"_s}.toUri();
+            PlaylistItem seed2;
+            seed2.trackPath = path2;
+            seed2.titleSnapshot = u"My second edited title"_s;
+            seed2.artistSnapshot = u"My second edited artist"_s;
+            seed2.albumSnapshot = u"My second edited album"_s;
+            seed2.durationMs = 111000;
+            seed2.status = PlaylistItemStatus::Matched;
+            const qint64 id2 = legacyPlaylists.addItem(legacyPlId, seed2);
+            QVERIFY(id2 > 0);
+
+            Track playing2 = playingPub;
+            playing2.path = path2;
+            legacySession.setQueueIdentity(u"legacy-edited-q"_s, u"playlist"_s, legacyPlId, u"Edited Legacy"_s);
+            QVERIFY(legacySession.applyTracksToBackingPlaylist({playingPub, playing2}));
+            auto afterItems = legacyPlaylists.items(legacyPlId);
+            QCOMPARE(afterItems.size(), 2);
+            QCOMPARE(afterItems.at(0).id, id1);
+            QCOMPARE(afterItems.at(0).titleSnapshot, u"My edited title"_s);
+            QCOMPARE(afterItems.at(0).artistSnapshot, u"My edited artist"_s);
+            QCOMPARE(afterItems.at(0).albumSnapshot, u"My edited album"_s);
+            QCOMPARE(afterItems.at(0).durationMs, qint64{222000});
+            QCOMPARE(afterItems.at(1).id, id2);
+            QCOMPARE(afterItems.at(1).titleSnapshot, u"My second edited title"_s);
+            QCOMPARE(afterItems.at(1).artistSnapshot, u"My second edited artist"_s);
+            QCOMPARE(afterItems.at(1).albumSnapshot, u"My second edited album"_s);
+            QCOMPARE(afterItems.at(1).durationMs, qint64{111000});
+
+            Track refreshed1 = playingPub;
+            refreshed1.title = u"Account Updated Title"_s;
+            refreshed1.durationMs = 233000;
+            Track refreshed2 = playing2;
+            refreshed2.durationMs = 233000;
+            QVERIFY(legacySession.applyTracksToBackingPlaylist({refreshed1, refreshed2}));
+            afterItems = legacyPlaylists.items(legacyPlId);
+            QCOMPARE(afterItems.at(0).titleSnapshot, u"My edited title"_s);
+            QCOMPARE(afterItems.at(0).durationMs, qint64{233000});
+            QCOMPARE(afterItems.at(1).durationMs, qint64{111000});
+        }
+
+        // 3. LocalCatalogue::playlistInput (!isNew && !replaceMatch): never overwrites non-empty
+        //    user-edited display fields, fills empty fields, and refreshes fields matching the
+        //    previously extension-supplied display.
+        {
+            auto makeBody = [](const std::string &title, const std::string &artist,
+                               const std::string &album, std::uint64_t dur) {
+                auto body = md::object();
+                auto disp = md::object();
+                md::setMember(disp, "title", md::stringValue(title));
+                md::setMember(disp, "artist", md::stringValue(artist));
+                md::setMember(disp, "album", md::stringValue(album));
+                md::setMember(disp, "duration_ms", md::Value{dur});
+                md::setMember(body, "display", std::move(disp));
+                md::setMember(body, "recording", md::stringValue("recording_01H00000000000000000000001"));
+                md::setMember(body, "status", md::stringValue("resolved"));
+                const auto bytes = md::encodeRecord(body);
+                return QByteArray(reinterpret_cast<const char *>(bytes.data()),
+                                  static_cast<qsizetype>(bytes.size()));
+            };
+
+            // (a) All four user-edited -> all four preserved.
+            PlaylistItem allEdited;
+            allEdited.trackPath = pubRow.path;
+            allEdited.coreBody = makeBody("My edited title", "My edited artist", "My edited album", 111000);
+            allEdited.titleSnapshot = filledTitle;
+            allEdited.artistSnapshot = filledArtist;
+            allEdited.albumSnapshot = filledAlbum;
+            allEdited.durationMs = 222000;
+            const auto outAll = LocalCatalogue::playlistInput(allEdited, false, false);
+            const auto outAllBody = md::decodeRecord(outAll.body);
+            const auto *dAll = md::member(outAllBody, "display");
+            QVERIFY(dAll);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*dAll, "title"))), u"My edited title"_s);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*dAll, "artist"))), u"My edited artist"_s);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*dAll, "album"))), u"My edited album"_s);
+            const auto *durAll = md::get<std::uint64_t>(md::member(*dAll, "duration_ms"));
+            QCOMPARE(durAll ? *durAll : 0, std::uint64_t{111000});
+
+            // (b) Partial user edit: title/album preserved, empty artist/duration filled.
+            PlaylistItem partialEdited = allEdited;
+            partialEdited.coreBody = makeBody("My edited title", "", "My edited album", 0);
+            const auto outPartial = LocalCatalogue::playlistInput(partialEdited, false, false);
+            const auto outPartialBody = md::decodeRecord(outPartial.body);
+            const auto *dPartial = md::member(outPartialBody, "display");
+            QVERIFY(dPartial);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*dPartial, "title"))), u"My edited title"_s);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*dPartial, "artist"))), filledArtist);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*dPartial, "album"))), u"My edited album"_s);
+            const auto *durPartial = md::get<std::uint64_t>(md::member(*dPartial, "duration_ms"));
+            QCOMPARE(durPartial ? *durPartial : 0, std::uint64_t{222000});
+
+            // (c) Stored equals previously extension-supplied display -> refreshed cleanly.
+            PlaylistItem extSupplied;
+            extSupplied.trackPath = pubRow.path;
+            extSupplied.coreBody = makeBody("Old Ext Title", "Old Ext Artist", "Old Ext Album", 180000);
+            extSupplied.extensionSuppliedDisplay = {
+                u"Old Ext Title"_s, u"Old Ext Artist"_s, u"Old Ext Album"_s, qint64{180000}
+            };
+            extSupplied.titleSnapshot = u"New Ext Title"_s;
+            extSupplied.artistSnapshot = u"New Ext Artist"_s;
+            extSupplied.albumSnapshot = u"New Ext Album"_s;
+            extSupplied.durationMs = 195000;
+            const auto outSupplied = LocalCatalogue::playlistInput(extSupplied, false, false);
+            const auto outSuppliedBody = md::decodeRecord(outSupplied.body);
+            const auto *dSupplied = md::member(outSuppliedBody, "display");
+            QVERIFY(dSupplied);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*dSupplied, "title"))), u"New Ext Title"_s);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*dSupplied, "artist"))), u"New Ext Artist"_s);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*dSupplied, "album"))), u"New Ext Album"_s);
+            const auto *durSupplied = md::get<std::uint64_t>(md::member(*dSupplied, "duration_ms"));
+            QCOMPARE(durSupplied ? *durSupplied : 0, std::uint64_t{195000});
+        }
+
+        // 4. Queue occurrence save: restored queueOccurrenceBody with user-edited display
+        //    preserves edited title/artist/album while filling empty duration.
+        {
+            Track editedSeed = pubRow;
+            editedSeed.title = u"My edited title"_s;
+            editedSeed.artistName = u"My edited artist"_s;
+            editedSeed.albumTitle = u"My edited album"_s;
+            editedSeed.durationMs = 0;
+            const auto editedSnap = QueueSession::snapshotTrackToJson(editedSeed, true, true);
+            Track queued = playingPub;
+            queued.queueOccurrenceBody = QueueSession::snapshotTrackFromJson(editedSnap).queueOccurrenceBody;
+            QVERIFY(!queued.queueOccurrenceBody.isEmpty());
+            player.resetQueue({queued});
+            qs->saveQueueState();
+            flushQueue();
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto cur = core->currentQueue();
+            QVERIFY(cur && *cur && (*cur)->occurrences.size() == 1);
+            const auto *disp = md::member((*cur)->occurrences.front().body, "display");
+            QVERIFY(disp);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*disp, "title"))), u"My edited title"_s);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*disp, "artist"))), u"My edited artist"_s);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*disp, "album"))), u"My edited album"_s);
+            const auto *dur = md::get<std::uint64_t>(md::member(*disp, "duration_ms"));
+            QCOMPARE(dur ? *dur : 0, std::uint64_t{222000});
+        }
+    }
 };
 
 int main(int argc, char **argv)

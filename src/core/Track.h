@@ -48,6 +48,15 @@ struct TrackListingIdentity {
     bool accountScoped = false;
 };
 
+struct ExtensionSuppliedDisplay {
+    std::optional<QString> title;
+    std::optional<QString> artist;
+    std::optional<QString> album;
+    std::optional<qint64> durationMs;
+
+    bool operator==(const ExtensionSuppliedDisplay &) const = default;
+};
+
 struct Track {
     QString path;
     QString parentDir;
@@ -129,6 +138,7 @@ struct Track {
     // Empty when no masked fields exist or when multiple suppliers contributed.
     QString extensionAccountDisplayExtension;
     QString extensionAccountDisplayAccount;
+    ExtensionSuppliedDisplay extensionSuppliedDisplay;
 
     enum class Destination {
         Private,

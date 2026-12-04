@@ -53,6 +53,7 @@ struct PlaylistItem {
     std::optional<LocalFileIdentity> localFile;
     std::optional<LocalCatalogueIdentity> localCatalogue;
     std::optional<TrackListingIdentity> extensionListing;
+    ExtensionSuppliedDisplay extensionSuppliedDisplay;
     ListingRouteFailure routeIssue;
     QByteArray coreBody;
 };

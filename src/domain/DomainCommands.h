@@ -182,6 +182,10 @@ struct PlaylistOccurrencePrivateMetadata {
     std::optional<std::string> service = {};
     std::optional<std::string> serviceKey = {};
     std::optional<std::string> mediaUri = {};
+    std::optional<std::string> suppliedTitle = {};
+    std::optional<std::string> suppliedArtist = {};
+    std::optional<std::string> suppliedAlbum = {};
+    std::optional<std::int64_t> suppliedDurationMs = {};
 };
 
 // Draft-4 occurrence members. Core supplies and owns the id.
