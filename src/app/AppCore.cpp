@@ -677,12 +677,13 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         if (it.key().startsWith(QStringLiteral("ext-owner|0|")))
             m_extensions->notePublicTrackMetadata(it.key(), it.value().title, it.value().durationMs);
     }
-    connect(m_extensions, &ExtensionHost::serviceRoutingChanged, m_player, [this] {
-        if (!m_shutdownStarted) {
+    connect(m_extensions, &ExtensionHost::serviceRoutingChanged, m_player,
+        [this, checking = m_extensions->serviceRouting()->checkingFingerprints()](const auto &routing) mutable {
+            if (m_shutdownStarted) return;
             if (m_queueSession) m_queueSession->serviceRoutingChanged();
-            m_player->serviceRoutingChanged();
-        }
-    });
+            const bool wasChecking = std::exchange(checking, routing->checkingFingerprints());
+            m_player->serviceRoutingChanged(wasChecking && !checking);
+        });
     connect(m_player, &PlayerCore::trackStartBlocked, this, [this](const QString &message) {
         emit notice(message, 8000);
     });

@@ -92,7 +92,7 @@ public:
     ~PlayerCore() override;
     void setMediaResolver(MediaResolver *resolver);
     MediaResolver *mediaResolver() const { return m_mediaResolver; }
-    void serviceRoutingChanged();
+    void serviceRoutingChanged(bool approvalsSettled = false);
     void setQualityPolicy(QualityPolicy policy);
     const QualityPolicy &qualityPolicy() const { return m_qualityPolicy; }
     void setLongPauseThresholdMs(qint64 thresholdMs) { m_longPauseThresholdMs = std::max<qint64>(0, thresholdMs); }

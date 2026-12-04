@@ -1,4 +1,5 @@
 #include "player/PlayerCore.h"
+#include "extensions/PublicListingRoute.h"
 
 #include "playback/PlaybackBackend.h"
 #include "core/MediaRef.h"
@@ -2407,8 +2408,25 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
     return true;
 }
 
-void PlayerCore::serviceRoutingChanged()
+void PlayerCore::serviceRoutingChanged(bool approvalsSettled)
 {
+    const auto routing = approvalsSettled && m_mediaResolver ? m_mediaResolver->serviceRouting() : nullptr;
+    if (routing) {
+        QVector<int> changed;
+        for (int i = 0; i < m_queue.size(); ++i) {
+            const auto &row = m_queue.at(i);
+            if (row.localFile || !row.extensionListing || row.extensionListing->accountScoped
+                || !row.extensionListingError.isEmpty()) continue;
+            const auto &listing = *row.extensionListing;
+            const auto route = routing->routePublicListing(listing.service, listing.key);
+            if (route.uri.isEmpty() || route.uri == row.path) continue;
+            if (row.queueOccurrenceId == m_currentTrack.queueOccurrenceId)
+                applyPublicListingRoute(m_currentTrack, route);
+            applyPublicListingRoute(m_queue[i], route);
+            changed.append(i);
+        }
+        if (!changed.isEmpty()) emit queueTracksChanged(changed);
+    }
     if (m_currentTrack.hasServiceSource()) emit currentTrackUpdated(m_currentTrack);
     if (m_routeWait) {
         const auto pending = *m_routeWait;

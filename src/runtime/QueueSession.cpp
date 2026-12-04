@@ -1,4 +1,5 @@
 #include "runtime/QueueSession.h"
+#include "extensions/PublicListingRoute.h"
 #include "app/LegacyConversion.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/CatalogueObservation.h"
@@ -833,20 +834,7 @@ void readQueueListingIdentity(const CoreStore &core, const ServiceRoutingTable &
             }
         } else if (scope == "public") {
             track.extensionConnectionId.clear();
-            const auto prevRef = MediaRef::fromUri(track.path);
-            const auto route = routing.routePublicListing(identity.service, identity.key);
-            if (!route.uri.isEmpty() && route.uri != track.path) {
-                const bool extensionChanged = prevRef && prevRef->extensionId != route.extensionId;
-                track.path = route.uri;
-                if (extensionChanged) {
-                    track.extensionAlbumKey.clear();
-                    track.extensionArtistKey.clear();
-                    track.extensionArtworkRef.clear();
-                    track.extensionArtworkSha256.clear();
-                    track.extensionArtworkWidth = 0;
-                    track.extensionArtworkHeight = 0;
-                }
-            }
+            applyPublicListingRoute(track, routing.routePublicListing(identity.service, identity.key));
         } else {
             track.extensionListingError = QStringLiteral("Could not read the saved listing.");
             return;

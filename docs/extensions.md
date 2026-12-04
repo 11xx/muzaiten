@@ -14,7 +14,8 @@ disabled. Enabling one approves the current manifest and executable
 fingerprints. A changed manifest or executable needs approval again. An enabled
 helper starts on demand when one of its actions is invoked, so its actions
 remain listed while it is stopped or starting. Startup reads manifest
-descriptors and checks existing approvals in the background. Each launch
+descriptors and checks existing approvals in the background. An early catalogue request waits for its stored approval
+to verify. Each launch
 rechecks the executable and manifest against the approved fingerprint.
 
 An enabled helper runs as the current user without a sandbox. Capability

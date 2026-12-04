@@ -377,6 +377,8 @@ ServiceRouteResult ServiceRoutingTable::routeTrack(const Track &track, TrackUse 
         return {Status::AccountNotSignedIn, {}, {}, {}, {}, {},
                 QStringLiteral("Invalid extension account pin.")};
     }
+    if (m_checkingFingerprints && track.hasServiceSource())
+        return {Status::ConnectionsLoading, {}, {}, {}, {}, {}, QStringLiteral("Checking extension approvals")};
     auto ref = MediaRef::fromUri(track.path);
     ServiceRouteResult route;
     bool handledListing = false;
@@ -435,7 +437,7 @@ ServiceRouteResult ServiceRoutingTable::routeTrack(const Track &track, TrackUse 
 
 QString ServiceRoutingTable::playbackWaitReason(const Track &track, const ServiceRouteResult &route) const
 {
-    if (m_checkingFingerprints && track.hasServiceSource()) return QStringLiteral("Checking extension approvals");
+    Q_UNUSED(track);
     if (route.status == ServiceRouteResult::Status::ConnectionsLoading) return route.message;
     if (route.status != ServiceRouteResult::Status::Routed) return {};
     const auto it = m_extensionIndex.constFind(route.extensionId);

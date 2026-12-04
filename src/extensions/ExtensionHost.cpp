@@ -400,6 +400,7 @@ public:
     bool shutdownStarting = false, shutdownDraining = false, refreshPending = false, outboxClosed = false, outboxClosing = false;
     bool correlationsDrained = true, shutdownStorageClean = true;
     QMap<QString, QString> approvedPaths;
+    QString startupStorageError;
     bool checkingFingerprints = false;
     QTimer maintenance, shutdownTimer, wakeTimer;
     std::vector<std::function<void(bool)>> shutdownDone;
@@ -516,22 +517,32 @@ public:
         outbox.initialize([this](bool ok, QString problem) {
             initialized = ok;
             if (!ok) {
-                storageHealthy = false;
-                connectionStorage = ServiceRoutingTable::ConnectionStorage::Unavailable;
-                storageFailure(problem);
-            } else outbox.connections({}, [this](QVector<ExtensionStoredConnection> rows, QString code) {
-                if (!code.isEmpty()) {
-                    initialized = false;
-                    storageHealthy = false;
-                    connectionStorage = ServiceRoutingTable::ConnectionStorage::Unavailable;
-                    storageFailure(QStringLiteral("Extension connection storage could not be opened"));
-                    return;
-                }
-                storageHealthy = true;
-                for (auto &row : rows) getOrRecordMissing(row.extension).connections.append(std::move(row));
-                refresh();
-            });
+                failStartupStorage(problem);
+            } else loadConnections();
         });
+    }
+    void loadConnections()
+    {
+        if (!initialized || checkingFingerprints || shuttingDown) return;
+        outbox.connections({}, [this](QVector<ExtensionStoredConnection> rows, QString code) {
+            if (!code.isEmpty()) {
+                initialized = false;
+                failStartupStorage(QStringLiteral("Extension connection storage could not be opened"));
+                return;
+            }
+            storageHealthy = true;
+            for (auto &row : rows) getOrRecordMissing(row.extension).connections.append(std::move(row));
+            refresh();
+        });
+    }
+    void failStartupStorage(const QString &problem)
+    {
+        if (checkingFingerprints) {
+            startupStorageError = problem;
+            return;
+        }
+        connectionStorage = ServiceRoutingTable::ConnectionStorage::Unavailable;
+        storageFailure(problem);
     }
     void verifyApprovals()
     {
@@ -560,8 +571,10 @@ public:
                     ? ExtensionStatus::State::Stopped : ExtensionStatus::State::NeedsApproval;
             }
             checkingFingerprints = false;
+            if (!startupStorageError.isEmpty())
+                return failStartupStorage(std::exchange(startupStorageError, {}));
             emit q->extensionsChanged();
-            if (storageHealthy) refresh();
+            loadConnections();
         });
         watch->setFuture(QtConcurrent::run([pathsById = std::exchange(approvedPaths, {})] {
             Results results;
@@ -2306,8 +2319,12 @@ public:
         if (!route) return;
         const auto fail = [&](const QString &code) { failCatalogueRoute(key, route->openingSerial, code); };
         auto *entry = find(route->extension);
+        if (checkingFingerprints && entry && entry->approval.enabled) return;
         if (!entry || !entry->enabled || entry->approval.fingerprint != route->fingerprint
             || !entry->manifest.status.granted.contains(capability)
+            || std::ranges::none_of(entry->manifest.status.destinations, [&](const auto &candidate) {
+                return candidate.id == route->destination;
+            })
             || !grantFor(entry->manifest, readApproval(settings.setting(approvalKey(route->extension)))).contains(capability))
             return fail(u"capability_denied"_s);
         if (route->session && (!live(*entry, route->session->processGeneration)
@@ -2363,14 +2380,13 @@ public:
         using namespace ExtensionCatalogue;
         closeCatalogueRoute(key);
         const auto *entry = find(extension);
-        if (!entry || catalogueRoutes.size() >= Wire::maxNavigations
-            || !std::ranges::any_of(entry->manifest.status.destinations, [&](const auto &candidate) {
-                return candidate.id == destination;
-            })) return failCatalogueRoute(key, serial, u"capability_denied"_s);
+        if (!entry || catalogueRoutes.size() >= Wire::maxNavigations)
+            return failCatalogueRoute(key, serial, u"capability_denied"_s);
         auto route = std::make_shared<CatalogueRoute>();
         route->extension = std::move(extension);
         route->destination = std::move(destination);
-        route->fingerprint = entry->manifest.fingerprint;
+        // A route opened during verification stays bound to the stored approval.
+        route->fingerprint = entry->approval.fingerprint;
         route->openingSerial = serial;
         route->deadline.setSingleShot(true);
         QObject::connect(&route->deadline, &QTimer::timeout, q, [this, key, serial] {

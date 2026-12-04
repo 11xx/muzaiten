@@ -126,6 +126,7 @@ public:
         QHash<QString, QString> preferredRoutes = {}, ConnectionStorage storage = ConnectionStorage::Loaded,
         bool checkingFingerprints = false);
 
+    bool checkingFingerprints() const { return m_checkingFingerprints; }
     ConnectionStorage connectionStorage() const { return m_connectionStorage; }
 
     ServiceRouteResult routePublicListing(const QString &service, const QString &key) const;
