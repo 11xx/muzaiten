@@ -1,6 +1,7 @@
 """Launch the desktop on a selected synthetic profile inside tools/test-session."""
 from contextlib import closing
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import re
 import sqlite3
 import statistics
+import struct
 import subprocess
 import sys
 
@@ -100,20 +102,17 @@ def timing_stamps(lines):
     return stamps
 
 
-def launch(env, state, trace=None):
+def launch(env, state, *, count_comparisons=False):
     with closing(sqlite3.connect(state)) as db, db:
         db.execute("""UPDATE settings SET value=json_set(value,'$.mainView','libraryPanels')
                       WHERE key='mainWindow.view' AND json_valid(value)""")
-    # The interpreter and tracer start outside the measured exec-to-input interval.
+    # The interpreter starts outside the measured exec-to-input interval.
     wrapper = ("import os,sys,time; "
                "os.environ.update({'LD_PRELOAD':sys.argv[1]} if sys.argv[1] else {}); "
                "origin=time.monotonic_ns(); os.environ['MUZAITEN_START_NS']=str(origin); "
                "print('boot-origin', origin, os.getpid(), flush=True); os.execv(sys.argv[2],sys.argv[2:])")
-    counter = str(args.counter.resolve(strict=True)) if trace and args.scenario == "queue" else ""
+    counter = str(args.counter.resolve(strict=True)) if count_comparisons else ""
     command = [sys.executable, "-Ic", wrapper, counter, str(build / "muzaiten"), "-testability"]
-    if trace:
-        command = ["strace", "-f", "-qq", "--seccomp-bpf", "-e", "trace=open,openat,openat2", "-P", str(trace),
-                   "-P", str(trace.with_name("boot.extension.json")), "-o", str(trace.with_suffix(".trace")), *command]
     p = subprocess.run(command, env=env, capture_output=True, text=True, timeout=25)
     if p.returncode or not re.search(r"^boot-witness restored \d+ 1$", p.stdout, re.M):
         raise RuntimeError(f"launch or visible queue failed ({p.returncode})\n{p.stdout[-500:]}\n{p.stderr[-4000:]}")
@@ -124,6 +123,32 @@ def launch(env, state, trace=None):
         assert not any(line.startswith("startup ") for line in p.stderr.splitlines())
     count = int(re.search(rf"^boot-comparisons {pid} (\d+)$", p.stdout, re.M)[1]) if counter else None
     return result, p.stderr.splitlines(), count
+
+
+def observe_discovery(env, state, executable, manifest):
+    # Inotify coalesces repeated events. One manifest open proves discovery ran.
+    # An empty executable event stream proves that no process opened the helper.
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), "inotify_init1")
+    opened = {manifest: 0, executable: 0}
+    in_open = 0x20
+    event = struct.Struct("=iIII")
+    with os.fdopen(fd, "rb", buffering=0) as events:
+        watches = {}
+        for path in opened:
+            watch = libc.inotify_add_watch(fd, os.fsencode(path), in_open)
+            if watch < 0:
+                raise OSError(ctypes.get_errno(), "inotify_add_watch", path)
+            watches[watch] = path
+        sample, timing, comparisons = launch(env, state, count_comparisons=args.scenario == "queue")
+        while data := events.read(65536):
+            for watch, mask, _, name_size in event.iter_unpack(data):
+                if watch not in watches or mask != in_open or name_size:
+                    raise RuntimeError("incomplete file-open observation")
+                opened[watches[watch]] += 1
+    return sample, timing, comparisons, opened
 
 
 def validate_timing(sample, lines):
@@ -143,11 +168,8 @@ def main():
         env["MUZAITEN_EXTENSIONS_PATH"] = str(executable.parent)
         timed_env = dict(env, MUZAITEN_STARTUP_TIMING="1")
         # Warm the private registry, fonts and stores outside the measured samples.
-        warmup, timing, comparisons = launch(timed_env, state, executable)
-        opened = [line for line in executable.with_suffix(".trace").read_text().splitlines()
-                  if re.search(r"\b(?:open|openat|openat2)\(", line)]
-        manifest_opens = sum(f'"{manifest_path}"' in line for line in opened)
-        helper_opens = sum(f'"{executable}"' in line for line in opened)
+        warmup, timing, comparisons, opens = observe_discovery(timed_env, state, executable, manifest_path)
+        manifest_opens, helper_opens = opens[manifest_path], opens[executable]
         samples = [launch(env, state)[0] for _ in range(args.samples)]
         medians = {key: statistics.median(s[key] for s in samples) for key in ("frame", "navigation")}
         errors = []

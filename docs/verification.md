@@ -47,8 +47,8 @@ Qt test driver observes the main window paint, clicks the visible Queue button,
 and checks the active page and exact restored row count. The landing witness
 restores 12,000 queued rows. A diagnostic launch counts comparisons between
 occurrence IDs throughout the desktop process and allows up to ten per restored
-row. A file-open trace requires discovery to read the manifest and leave the
-disabled 256 MiB executable unopened.
+row. Linux file-open watches require discovery to read the manifest and leave
+the disabled 256 MiB executable unopened.
 
 Three fresh processes measure startup after the private registry and stores
 are warm. The landing ceiling is 1,500 ms for median navigation. Each sample
