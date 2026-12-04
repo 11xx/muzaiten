@@ -35,6 +35,11 @@ using namespace detail;
 using namespace musicdata;
 namespace fs = std::filesystem;
 
+bool sameChangeTime(const struct stat &before, const struct stat &after)
+{
+    return before.st_ctim.tv_sec == after.st_ctim.tv_sec && before.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
+}
+
 struct HistoryFiles {
     std::optional<struct stat> main, journal, wal, shm, accepted;
 
@@ -45,14 +50,18 @@ struct HistoryFiles {
             StorePaths::privateFile(file.native() + ".accepted")};
     }
 
-    void recheck(const fs::path &file) const
+    void recheck(const fs::path &file, bool inspectedLiveWal = false) const
     {
         const auto now = inspect(file);
-        const auto same = [](const auto &a, const auto &b) {
-            return a.has_value() == b.has_value() && (!a || StorePaths::statUnchanged(*a, *b));
+        const auto same = [](const auto &a, const auto &b, bool allowChown = false) {
+            if (!a || !b) return a.has_value() == b.has_value();
+            return StorePaths::statUnchanged(*a, *b) && (allowChown || sameChangeTime(*a, *b));
         };
-        if (!same(main, now.main) || !same(journal, now.journal) || !same(wal, now.wal)
-            || !same(shm, now.shm) || !same(accepted, now.accepted))
+        // SQLite's Unix VFS calls fchown on mapped sidecars as root. Reapplying
+        // the same UID and GID advances ctime without changing their contents.
+        const bool allowChown = inspectedLiveWal && ::geteuid() == 0;
+        if (!same(main, now.main) || !same(journal, now.journal) || !same(wal, now.wal, allowChown)
+            || !same(shm, now.shm, allowChown) || !same(accepted, now.accepted))
             fail(CoreErrorCode::Busy, "History files changed during startup inspection");
     }
 };
@@ -63,7 +72,7 @@ unsigned inspectWalHeader(const fs::path &file, const struct stat &expected)
     if (fd < 0) fail(CoreErrorCode::Storage, "Cannot open History WAL header");
     const auto close = qScopeGuard([&] { ::close(fd); });
     struct stat opened{};
-    if (::fstat(fd, &opened) != 0 || !StorePaths::statUnchanged(expected, opened))
+    if (::fstat(fd, &opened) != 0 || !StorePaths::statUnchanged(expected, opened) || !sameChangeTime(expected, opened))
         fail(CoreErrorCode::Busy, "History WAL changed during startup inspection");
 
     std::array<char, SqliteWalHeader::size> header;
@@ -457,7 +466,7 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                 }
                 // The read connection closes before the writer establishes its WAL mapping.
                 checkedResult(path.recheck());
-                files->recheck(path.file);
+                files->recheck(path.file, !pageSize && files->shm.has_value());
             });
             if (!inspected) {
                 inspected.error().operation = StoreOperation::InspectHistory;
