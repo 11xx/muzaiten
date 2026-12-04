@@ -10,6 +10,8 @@ namespace IpcSocket {
 // different state root (dev-state, agent-state, ...) gets a different socket,
 // so a ctl invocation only ever talks to the instance sharing its environment.
 QString serverPath(const QString &stateDir);
+QString controlPath(const QString &stateDir);
+QString profileId(const QString &stateDir);
 QString lockPath(const QString &stateDir);
 
 } // namespace IpcSocket

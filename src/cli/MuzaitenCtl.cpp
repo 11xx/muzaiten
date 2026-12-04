@@ -29,6 +29,7 @@
 #include "features/QueryVectorCache.h"
 #include "features/QualityRank.h"
 #include "ipc/IpcSocket.h"
+#include "cli/DesktopControlCli.h"
 #include "reco/GenreCuration.h"
 #include "reco/RadioProfile.h"
 #include "reco/RadioProfileExchange.h"
@@ -172,6 +173,13 @@ void printUsage()
         "  genre-alias set <alias> <canonical> | remove <alias> | list\n"
         "                          curate folded genre aliases (works offline)\n"
         "  play-file <path>        append a file to the queue and play it\n"
+        "  instance [--wait]        identify the profile owner and its readiness\n"
+        "  startup [--wait PHASE]   show the startup timeline\n"
+        "  quit [--wait]            request clean shutdown and optionally await exit\n"
+        "  playback-timing [--wait STAGE] [--correlation ID|--last]\n"
+        "                          show recorded playback stages\n"
+        "  --timeout MS            deadline for desktop control commands (default 5000)\n"
+        "  play-extension ID ITEM  append and play an extension item\n"
         "  enqueue [--play|--next] <path...>  add files to the queue\n"
         "  raise                   show and focus the running instance's window\n"
         "  scrobble-backfill <listenbrainz|lastfm>  import listening history / sync play counts\n"
@@ -2997,6 +3005,9 @@ int main(int argc, char **argv) try
     }
 
     QString command = arguments.takeFirst();
+    if (command == QLatin1String("instance") || command == QLatin1String("startup")
+        || command == QLatin1String("quit") || command == QLatin1String("playback-timing"))
+        return runDesktopControlCli(command, arguments, json);
     if (command == QLatin1String("import")) return runPortableImport(arguments, json);
     if (command == QLatin1String("export")) return runPortableExport(arguments, json);
     if (command == QLatin1String("matches")) return runPortableMatches(arguments, json, false);
@@ -3115,6 +3126,11 @@ int main(int argc, char **argv) try
         command = QStringLiteral("extensions-") + verb;
     }
 
+    if (command == QLatin1String("play-extension")) {
+        if (arguments.size() != 2) return fail(QStringLiteral("play-extension needs an extension ID and item ID"));
+        args.insert(QStringLiteral("extension"), arguments[0]);
+        args.insert(QStringLiteral("item"), arguments[1]);
+    }
     if (command == QLatin1String("jump")
         || (command == QLatin1String("queue") && !arguments.isEmpty())) {
         if (!takeRevision(arguments, args) || arguments.size() != 1)

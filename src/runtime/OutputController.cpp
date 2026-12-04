@@ -1,4 +1,5 @@
 #include "runtime/OutputController.h"
+#include "playback/SilentOutput.h"
 
 #include "core/ThreadGuard.h"
 #include "playback/DirectDeviceResolver.h"
@@ -182,6 +183,10 @@ PlayerCore::PlaybackStartPlan OutputController::playbackStartPlan(const Track &t
         return skip(QStringLiteral("Native DSD playback requires local media"));
     if (!support.nativePassthrough)
         return skip(QStringLiteral("Native DSD playback needs gst-plugins-bad and gst-libav"));
+    if (measurementNullOutput()) {
+        plan.action = PlayerCore::PlaybackStartPlan::Action::NativeDsd;
+        return plan;
+    }
     QString device = m_profile.device;
     if (m_profile.mode != QStringLiteral("bit-perfect")) {
         if (m_profile.deviceId.isEmpty())

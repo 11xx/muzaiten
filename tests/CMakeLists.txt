@@ -96,6 +96,9 @@ target_include_directories(test_extension_leases_reporting PRIVATE ../src)
 target_link_libraries(test_extension_leases_reporting PRIVATE muzaiten_app muzaiten_domain muzaiten_runtime Qt6::Core Qt6::Sql Qt6::Network Qt6::Test ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_extension_leases_reporting PRIVATE cxx_std_26)
 add_test(NAME test_extension_leases_reporting COMMAND test_extension_leases_reporting)
+add_test(NAME test_desktop_control COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_desktop_control.py" "${CMAKE_BINARY_DIR}")
+set_tests_properties(test_desktop_control PROPERTIES TIMEOUT 75)
 add_test(NAME test_playback_timing COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_playback_timing.py" $<TARGET_FILE:test_extension_leases_reporting> $<TARGET_FILE:test_gstreamer_playback>)
 set_tests_properties(test_extension_leases_reporting PROPERTIES

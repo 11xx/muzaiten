@@ -37,7 +37,7 @@
 #include "projections/HistoryAffinityProjection.h"
 #include "fs/LinkRoot.h"
 #include "ipc/IpcServer.h"
-#include "ipc/IpcSocket.h"
+#include "core/PlaybackTiming.h"
 #include "mpris/MprisService.h"
 #include "core/TrackJson.h"
 #include "search/SearchIndex.h"
@@ -2634,7 +2634,7 @@ void AppCore::setupIpcHandler()
         return handleIpcCommand(command, args);
     });
     const QString stateDir = AppPaths::stateDir(m_stores.profile(), true);
-    if (!m_ipc->listen(IpcSocket::serverPath(stateDir), IpcSocket::lockPath(stateDir))) {
+    if (!m_ipc->listenForRuntime(stateDir)) {
         qWarning("muzaiten: IPC socket unavailable: %s", qPrintable(m_ipc->lastError()));
     }
 }
@@ -6137,11 +6137,16 @@ QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacem
     } else {
         m_player->appendTracks(hydrated);
     }
-    if (start && !(placement == QueuePlacement::Play && hydrated.size() == 1))
-        m_player->playAt(startIndex, true, false, /*explicitJump=*/true);
+    quint64 attempt = 0;
+    if (start && !(placement == QueuePlacement::Play && hydrated.size() == 1)) {
+        attempt = PlaybackTiming::request(startIndex >= 0 && startIndex < m_player->queue().size());
+        m_player->playAt(startIndex, true, false, /*explicitJump=*/true, true, ResolvePurpose::Play, attempt);
+    }
     scheduleExtensionQueueBackfill();
-    return {{QStringLiteral("status"), ipcStatus()},
-            {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())}};
+    QJsonObject receipt{{QStringLiteral("status"), ipcStatus()},
+        {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())}};
+    if (attempt) receipt.insert(QStringLiteral("correlation"), QString::fromLatin1(PlaybackTiming::attemptToken(attempt)));
+    return receipt;
 }
 
 bool AppCore::dynamicQueueHasMore() const
@@ -7545,6 +7550,16 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         }
         return result;
     };
+    if (command == QLatin1String("play-extension")) {
+        const MediaRef ref{args.value(QStringLiteral("extension")).toString(), args.value(QStringLiteral("item")).toString()};
+        Track track;
+        track.path = ref.toUri();
+        if (track.path.isEmpty()) return error(QStringLiteral("Invalid extension or item ID"));
+        const auto route = serviceRouting()->routeTrack(track);
+        if (route.status != ServiceRouteResult::Status::Routed && route.status != ServiceRouteResult::Status::ConnectionsLoading)
+            return error(route.message.isEmpty() ? QStringLiteral("Extension playback is unavailable") : route.message);
+        return submitQueueTracks({track}, QueuePlacement::Append, true);
+    }
     if (command == QLatin1String("play-file") || command == QLatin1String("enqueue")) {
         if (const auto stale = queuePrecondition(args); !stale.isEmpty()) return error(stale);
         const bool enqueue = command == QLatin1String("enqueue");

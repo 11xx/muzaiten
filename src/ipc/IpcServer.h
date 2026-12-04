@@ -49,6 +49,8 @@ public:
     // atomic per-state lock before removing any stale socket file. False +
     // lastError() on failure; never fatal to the app.
     bool listen(QString path, QString lockPath = {});
+    bool listenForDesktop(const QString &stateDir);
+    bool listenForRuntime(const QString &stateDir);
     QString serverPath() const;
     QString lastError() const;
 
@@ -79,6 +81,7 @@ private:
     QHash<QLocalSocket *, ReplyOrder> m_replyOrder;
     HandlerCall *m_handlerCall = nullptr;
     std::unique_ptr<QLockFile> m_lock;
+    QString m_desktopState;
     QString m_path;
     QString m_lastError;
 };

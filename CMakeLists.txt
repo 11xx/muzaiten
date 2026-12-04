@@ -573,6 +573,7 @@ set(MUZAITEN_HEADERS
 )
 
 set(MUZAITEN_CORE_SOURCES
+    src/core/TimingHistory.cpp
     src/app/ShutdownSignalGuard.cpp
     src/app/StoreGeneration.cpp
     src/core/AsyncResult.h
@@ -918,6 +919,7 @@ set(MUZAITEN_RUNTIME_SOURCES
 
 set(MUZAITEN_ARTWORK_SOURCES src/scanner/ArtworkCache.cpp)
 set(MUZAITEN_APPLICATION_SOURCES
+    src/app/DesktopControl.cpp
     src/app/DemoScreens.cpp
     src/app/MuzaitenApplication.cpp
 )
@@ -1380,6 +1382,7 @@ muzaiten_configure_library(muzaiten_cli)
 target_link_libraries(muzaiten_cli PUBLIC muzaiten_catalogue_search Qt6::Core)
 
 add_executable(muzaitenctl
+    src/cli/DesktopControlCli.cpp
     src/cli/MuzaitenCtl.cpp
     src/cli/PortableCli.cpp
     src/cli/CheckpointSurvivorCli.cpp

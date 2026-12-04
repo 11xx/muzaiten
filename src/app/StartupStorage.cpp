@@ -226,7 +226,7 @@ Report inspect(const StoreGeneration &generation, bool legacyStores,
         if (!legacyStores && (store.owner == Store::Playlists || store.owner == Store::History)) continue;
         const QString error = inspectStore(store, generation.profile().cache, legacyStores,
             store.name == QStringLiteral("features") ? openedFeatures : nullptr);
-        if (StartupTiming::enabled) StartupTiming::mark(
+        if (StartupTiming::recording() || StartupTiming::enabled) StartupTiming::mark(
             (QByteArrayLiteral("preflight_") + store.name.toLatin1()).constData(), error.isEmpty());
         if (!error.isEmpty()) report.issues.append({store.name, store.path, error, store.owner.has_value()});
     }

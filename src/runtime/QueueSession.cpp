@@ -1752,7 +1752,7 @@ bool QueueSession::loadQueueState()
             LegacySource::PlaybackWitnesses bridge(m_core->ratingCorePath());
             const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
             QVector<Track> tracks = hydrateQueueTracks(*core, bridge, index, m_coreSourceRoots,
-                (*current)->occurrences, preferences, false, *routing, StartupTiming::enabled);
+                (*current)->occurrences, preferences, false, *routing, StartupTiming::recording() || StartupTiming::enabled);
             if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
             StartupTiming::mark("queue_extension_metadata_read");
             m_player.resetQueue(tracks, static_cast<int>(meta.currentIndex), static_cast<int>(meta.playNextIndex));

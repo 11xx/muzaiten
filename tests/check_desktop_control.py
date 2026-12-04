@@ -1,0 +1,164 @@
+"""Drive a selected, synthetic desktop and its approved helper over the public CLI."""
+from contextlib import closing, contextmanager
+from pathlib import Path
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+
+if (os.getenv("HOME"), os.getenv("MUZAITEN_STATE_ROOT"), os.getenv("QT_QPA_PLATFORM")) != (
+        "/tmp/home", "/tmp/profile", "offscreen"):
+    sys.exit("Run inside tools/test-session.")
+build = Path(sys.argv.pop(1)).resolve()
+tests = Path(__file__).resolve().parent
+sys.path.insert(0, str(tests / "bridge"))
+sys.argv[1:] = [str(build / "muzaitenctl"), str(build / "muzaiten"), str(tests / "musicdata/contract.tar.gz")]
+from check_cutover import LegacyCutover
+
+EXT = "example.measure"
+
+
+def ctl(env, *args, success=True):
+    proc = subprocess.run([build / "muzaitenctl", "--json", *args], env=env, text=True,
+                          capture_output=True, timeout=22)
+    assert (proc.returncode == 0) == success, (args, proc.returncode, proc.stdout, proc.stderr)
+    return json.loads(proc.stdout)
+
+
+@contextmanager
+def desktop(env, trace):
+    with trace.open("w") as stream, subprocess.Popen([build / "muzaiten"], env=env, stderr=stream) as host:
+        try:
+            yield host
+        finally:
+            if host.poll() is None:
+                host.terminate()
+                try:
+                    host.wait(5)
+                except subprocess.TimeoutExpired:
+                    host.kill()
+
+
+def quit_and_verify(env, host):
+    reply = ctl(env, "quit", "--wait", "--timeout", "15000")
+    assert reply["pid"] == host.pid and reply["exited"] and reply["exit_code"] == 0, reply
+    assert host.poll() == 0
+    assert not ctl(env, "instance", success=False)["ok"]
+
+
+def main(case):
+    case.setUp()
+    with closing(sqlite3.connect(case.library)) as db, db:
+        db.execute("DELETE FROM app_settings WHERE key='lastfm.sessionKey'")
+        db.execute("INSERT OR REPLACE INTO app_settings VALUES('scrobble.offline','true',1)")
+    with closing(sqlite3.connect(case.state / "state.sqlite")) as db, db:
+        db.execute("INSERT OR REPLACE INTO settings VALUES('extensions/secret-backend','session-memory',1)")
+    with closing(sqlite3.connect(case.history)) as db, db:
+        db.execute("DELETE FROM listen_deliveries")
+        db.execute("UPDATE listens SET owed_lastfm=0,owed_listenbrainz=0")
+    case.prepare("measure")
+    generation = case.cutover("confirm")["selected"]
+    (case.state / f"recovery-{generation}.json").write_text('{"decision":"declined"}')
+    directory = case.root.parent / "helper"
+    directory.mkdir()
+    shutil.copy2(tests / "fixtures/extension_e1b_fixture.py", directory / "helper.py")
+    (directory / "helper.py").chmod(0o700)
+    manifest = dict(manifest_version=1, id=EXT, name="Measurement fixture", version="1.0",
+                    executable="helper.py", args=["--id", EXT, "--fault", "timing"], protocol_versions=[1],
+                    capabilities=["media.resolve", "playback.report", "connections", "lease"])
+    (directory / "fixture.extension.json").write_text(json.dumps(manifest))
+    env = dict(case.selected(), MUZAITEN_AUDIO_SINK="fakesink", MUZAITEN_EXTENSIONS_PATH=str(directory),
+               MUZAITEN_REFUSE_SECOND_INSTANCE="1")
+    env.pop("MUZAITEN_DEMO_SILENT_AUDIO", None)
+    trace = directory / "desktop.log"
+    with desktop(env, trace) as host:
+        identity = ctl(env, "instance", "--wait", "--timeout", "15000")
+        assert identity["pid"] == host.pid and identity["null_sink"] and identity["version"], identity
+        assert re.fullmatch(r"[a-f0-9]{64}", identity["profile"]), identity
+        timeline = ctl(env, "startup", "--wait", "runtime_ready", "--timeout", "15000")
+        assert {"runtime_ready", "storage_ready", "queue_restored", "main"} <= {
+            row["phase"] for row in timeline["phases"] if row["ok"]}, timeline
+        elapsed = [row["ms"] for row in timeline["phases"]]
+        assert elapsed == sorted(elapsed) and elapsed[0] >= 0
+        assert ctl(env, "instance")["startup_complete"]
+        refused = subprocess.run([build / "muzaiten"], env=env, capture_output=True, timeout=5)
+        assert refused.returncode and b"own" in refused.stderr.lower(), refused
+        activate = subprocess.run([build / "muzaiten"], env=dict(env, MUZAITEN_REFUSE_SECOND_INSTANCE="0"),
+                                  capture_output=True, timeout=5)
+        assert activate.returncode == 0 and ctl(env, "instance")["pid"] == host.pid, activate
+        assert not ctl(env, "startup", "--wait", "absent", "--timeout", "60", success=False)["ok"]
+        assert not ctl(env, "playback-timing", "--last", "--wait", "absent", "--timeout", "60", success=False)["ok"]
+
+        ctl(env, "extensions", "enable", EXT)
+        ctl(env, "extensions", "connect", EXT)
+        until = time.monotonic() + 6
+        while not any(conn["connected"] for entry in ctl(env, "extensions", "status", EXT)["extensions"]
+                      for conn in entry["connections"]):
+            assert time.monotonic() < until, "helper did not connect"
+            time.sleep(.03)
+        attempts = []
+        for item in ("native-first", "native-second"):
+            attempt = ctl(env, "play-extension", EXT, item)["correlation"]
+            response = ctl(env, "playback-timing", "--correlation", attempt, "--wait", "first-audio-rendered",
+                           "--timeout", "10000")
+            play, = response["plays"]
+            assert play["correlation"] == attempt and attempt not in attempts
+            attempts.append(attempt)
+            rows = play["rows"]
+            stages = {row["stage"]: row for row in rows}
+            assert all(stages[key]["ok"] for key in (
+                "play-request", "resolve-link", "resolve-dispatch", "resolve.received", "resolve-reply",
+                "handle-accepted", "durable-start-committed", "backend-open", "preroll", "first-audio-rendered")), rows
+            assert stages["resolve.received"]["process"] == "ext:" + EXT
+            assert stages["resolve.received"]["correlation"] == stages["resolve-reply"]["correlation"]
+            assert stages["first-audio-rendered"]["ms"] > stages["play-request"]["ms"]
+            assert item not in json.dumps(rows) and "private-stderr-canary" not in json.dumps(rows)
+            assert ctl(env, "playback-timing", "--last")["plays"][0]["correlation"] == attempt
+        ctl(env, "pause")
+        assert len(ctl(env, "playback-timing")["plays"]) >= 2
+        quit_and_verify(env, host)
+    assert not any(line.startswith("playback ") for line in trace.read_text().splitlines())
+
+    folder = case.data / "generations" / generation
+    state = folder / "bridge-runtime/state/state.sqlite"
+    outbox = state.with_name("extensions.sqlite")
+    with closing(sqlite3.connect(state)) as db:
+        saved, = db.execute("SELECT value FROM settings WHERE key='playback.state'").fetchone()
+        assert json.loads(saved)["state"] == "paused", saved
+        assert all("fakesink" not in str(v) for v, in db.execute("SELECT value FROM settings"))
+    with closing(sqlite3.connect(outbox)) as db, db:
+        report = b'{"session":"measurement-pending","event_seq":1,"kind":"started"}'
+        db.execute("INSERT INTO sessions(extension_id,session,event_seq,payload,ended) VALUES(?,?,1,?,0)",
+                   ("offline.fixture", "measurement-pending", report))
+    # Hold the writer during the next launch. The GUI endpoint must accept quit before recovery.
+    with closing(sqlite3.connect(folder / "core.sqlite")) as writer:
+        queue = writer.execute("SELECT * FROM occurrence ORDER BY occurrence_rid").fetchall()
+        assert queue
+        writer.execute("PRAGMA locking_mode=EXCLUSIVE")
+        writer.execute("BEGIN EXCLUSIVE")
+        with desktop(dict(env, MUZAITEN_STARTUP_TIMING="1"), trace) as host:
+            assert not ctl(env, "instance", "--wait")["startup_complete"]
+            assert ctl(env, "quit")["requested"]
+            writer.rollback()
+            writer.close()
+            assert host.wait(10) == 0, trace.read_text()
+            assert "startup queue_restored " not in trace.read_text(), trace.read_text()
+    with closing(sqlite3.connect(folder / "core.sqlite")) as reader:
+        assert reader.execute("SELECT * FROM occurrence ORDER BY occurrence_rid").fetchall() == queue
+    with closing(sqlite3.connect(state)) as db:
+        assert db.execute("SELECT value FROM settings WHERE key='playback.state'").fetchone() == (saved,)
+    with closing(sqlite3.connect(outbox)) as db:
+        assert db.execute("SELECT payload,ended FROM sessions WHERE session='measurement-pending'").fetchone() == (report, 0)
+    print("Two correlated renders, isolated ownership, timeout, process exit and interrupted-start state verified.")
+
+
+if __name__ == "__main__":
+    case = LegacyCutover()
+    try:
+        main(case)
+    finally:
+        case.doCleanups()

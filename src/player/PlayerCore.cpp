@@ -45,7 +45,7 @@ void recordAcceptedHandle(const PlayableSource &source)
     if (!source.timingAttempt) return;
     if (source.lease.valid() && source.deliveryKind == QStringLiteral("loopback-gateway")) {
         const auto digest = QCryptographicHash::hash(source.lease.leaseId.toUtf8(), QCryptographicHash::Sha256);
-        PlaybackTiming::record(PlaybackTiming::attemptToken(source.timingAttempt) + "/lease-" + digest.toHex().left(16),
+        PlaybackTiming::record(source.timingAttempt, PlaybackTiming::attemptToken(source.timingAttempt) + "/lease-" + digest.toHex().left(16),
                                "lease-link", true);
     }
     PlaybackTiming::mark(source.timingAttempt, "handle-accepted");

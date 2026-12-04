@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### CLI
+
+- Agents can identify the profile owner, wait for startup, play an extension item
+  by ID, read its timing through first rendered audio and wait for clean shutdown.
+  The desktop can run offscreen with a clocked null output. [Desktop control](docs/cli.md#drive-a-desktop-instance).
+
 ### Performance
 
 - An opt-in playback trace times a track from its play request through

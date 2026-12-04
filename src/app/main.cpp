@@ -36,7 +36,7 @@ StartupTiming::Clock::time_point processStart(StartupTiming::Clock::time_point m
     return std::min(main, now - age);
 }
 
-bool startTiming(StartupTiming::Clock::time_point main)
+bool enableTrace()
 {
     // Library, helper and storage diagnostics can include private profile data.
     // The trace descriptor is private to this process and closes on exec.
@@ -51,6 +51,16 @@ bool startTiming(StartupTiming::Clock::time_point main)
     close(sink);
     StartupTiming::descriptor = output;
     PlaybackTiming::descriptor = output;
+    StartupTiming::enabled = true;
+    return true;
+}
+
+void startTiming(StartupTiming::Clock::time_point main)
+{
+    StartupTiming::observe = [](const char *phase, qint64 us, bool ok) {
+        TimingHistory::instance().startup(phase, us, ok);
+    };
+    PlaybackTiming::collecting = true;
     bool valid = false;
     const auto ns = qgetenv("MUZAITEN_START_NS").toLongLong(&valid);
     qunsetenv("MUZAITEN_START_NS");
@@ -58,10 +68,8 @@ bool startTiming(StartupTiming::Clock::time_point main)
     auto origin = valid && ns > 0 && supplied <= main ? supplied : processStart(main);
     const bool known = origin != StartupTiming::Clock::time_point{};
     StartupTiming::origin = known ? origin : main;
-    StartupTiming::enabled = true;
     StartupTiming::print("exec_origin", StartupTiming::Clock::duration::zero(), known);
     StartupTiming::print("main", main - StartupTiming::origin, true);
-    return true;
 }
 
 class TimedApplication final : public MuzaitenApplication {
@@ -107,7 +115,8 @@ private:
 int main(int argc, char *argv[])
 {
     const auto mainEntry = StartupTiming::Clock::now();
-    if (qgetenv("MUZAITEN_STARTUP_TIMING") == "1" && !startTiming(mainEntry)) return 1;
+    if (qgetenv("MUZAITEN_STARTUP_TIMING") == "1" && !enableTrace()) return 1;
+    startTiming(mainEntry);
     muzaiten::AllocatorTuning::configureProcess();
     for (int i = 1; i < argc; ++i) {
         if (QByteArray(argv[i]) == "--check-storage") qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -116,12 +125,8 @@ int main(int argc, char *argv[])
         ThreadGuard::markGuiThread();
         return app.run();
     };
-    if (StartupTiming::enabled) {
-        TimedApplication app(argc, argv);
-        const int result = run(app);
-        StartupTiming::mark("desktop_exit", result == 0);
-        return result;
-    }
-    MuzaitenApplication app(argc, argv);
-    return run(app);
+    TimedApplication app(argc, argv);
+    const int result = run(app);
+    StartupTiming::mark("desktop_exit", result == 0);
+    return result;
 }

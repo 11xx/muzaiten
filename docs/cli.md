@@ -22,6 +22,64 @@ For extension playback, `status` shows **Quality unverified** when the helper
 marks the rendition unverified. In that case `status --json` includes
 `audio.verified: false` and omits audio properties the helper did not report.
 
+## Drive a desktop instance
+
+Use the same profile environment for the desktop and every command. The desktop
+owns the profile lock throughout startup, playback and shutdown. This example
+measures a track from an enabled extension with any required account connected.
+Set `extension` to its manifest ID and `item` to its catalogue item ID.
+
+```sh
+export MUZAITEN_STATE_ROOT=/path/to/profile
+QT_QPA_PLATFORM=offscreen MUZAITEN_AUDIO_SINK=fakesink \
+  MUZAITEN_REFUSE_SECOND_INSTANCE=1 muzaiten &
+app=$!
+owner=$(muzaitenctl instance --wait --timeout 15000 --json) || exit 1
+[ "$(printf '%s' "$owner" | jq -r .pid)" = "$app" ] || exit 1
+muzaitenctl startup --wait runtime_ready --timeout 15000 --json || exit 1
+receipt=$(muzaitenctl play-extension "$extension" "$item" --json) || exit 1
+attempt=$(printf '%s' "$receipt" | jq -er .correlation) || exit 1
+muzaitenctl playback-timing --correlation "$attempt" --wait first-audio-rendered \
+  --timeout 30000 --json | jq -e '
+    select(.ok) | .plays[0].rows |
+    (map(select(.stage == "first-audio-rendered" and .ok))[0].ms -
+     map(select(.stage == "play-request"))[0].ms)'
+muzaitenctl quit --wait --timeout 15000 --json
+wait "$app"
+```
+
+- `instance [--wait]` returns the owning PID, a profile hash, the running
+  version, `startup_complete` (successful `runtime_ready`) and `null_sink`.
+  Without a running desktop it exits nonzero. `--wait` allows time for a
+  starting process to acquire ownership. Check the returned PID before
+  driving a process launched in the background.
+- `startup [--wait PHASE]` returns `phases` with each name, monotonic
+  milliseconds since exec and success flag. A wait can start before the
+  socket exists. Useful phases include `first_frame`, `storage_ready`,
+  `queue_restored` and `runtime_ready`.
+- `play-extension EXTENSION ITEM` appends the extension's item and requests
+  playback through its normal resolver. The receipt's `correlation` identifies
+  that attempt even if another playback command follows.
+- `playback-timing [--correlation ID | --last] [--wait STAGE]` returns
+  `plays`, each with its attempt ID and stage rows. With no selector it returns
+  the last 16 attempts. A wait defaults to the most recent play and pins its
+  selection. The rows use the shared monotonic clock and include helper stages
+  matched to the same process run and request or lease. The bounds per play
+  are 256 rows with space reserved for host stages. IPC captures timings on
+  every desktop launch. `MUZAITEN_PLAYBACK_TIMING=1` also writes the trace to
+  the desktop's stderr.
+- `quit [--wait]` requests the same shutdown as SIGTERM. With `--wait`, it
+  waits for the connected process to exit and returns its PID, `exited` and
+  `exit_code`. Timeouts and unsuccessful shutdowns exit nonzero.
+- The four observation and lifecycle commands take `--json` and
+  `--timeout MS` (default 5000, maximum 3600000). A failed stage also produces
+  a nonzero exit. Timing output contains phase names, times, opaque correlations
+  and success flags.
+- `MUZAITEN_AUDIO_SINK=fakesink` selects a clock-synchronized null output for
+  this launch. The saved output configuration applies to subsequent launches.
+  `MUZAITEN_REFUSE_SECOND_INSTANCE=1` makes a second launch fail when the
+  profile is owned. By default it raises the running window.
+
 ## Time a desktop launch
 
 Quit the running player, launch the timing-enabled desktop, then click a

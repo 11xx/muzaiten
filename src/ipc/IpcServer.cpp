@@ -1,4 +1,6 @@
 #include "ipc/IpcServer.h"
+#include "ipc/IpcSocket.h"
+#include <mutex>
 
 
 #include <QJsonDocument>
@@ -7,6 +9,7 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QPointer>
+#include <QSet>
 
 #include <utility>
 
@@ -16,8 +19,11 @@
 
 namespace {
 
-// A line is one request; cap the buffer so a misbehaving client cannot grow
-// memory without ever sending a newline.
+// The desktop holds the profile lock across runtime startup, retries and teardown.
+std::mutex ownerMutex;
+QSet<QString> desktopOwners;
+
+// Each newline-delimited request has a bounded buffer.
 constexpr qsizetype maxRequestBytes = 64 * 1024;
 
 QByteArray encodeReply(QJsonObject payload)
@@ -45,7 +51,28 @@ IpcServer::IpcServer(QObject *parent)
     connect(m_server, &QLocalServer::newConnection, this, &IpcServer::onNewConnection);
 }
 
-IpcServer::~IpcServer() = default;
+IpcServer::~IpcServer()
+{
+    const std::lock_guard lock(ownerMutex);
+    m_server->close();
+    if (!m_desktopState.isEmpty()) desktopOwners.remove(m_desktopState);
+}
+
+bool IpcServer::listenForDesktop(const QString &stateDir)
+{
+    const std::lock_guard lock(ownerMutex);
+    if (!listen(IpcSocket::controlPath(stateDir), IpcSocket::lockPath(stateDir))) return false;
+    m_desktopState = stateDir;
+    desktopOwners.insert(stateDir);
+    return true;
+}
+
+bool IpcServer::listenForRuntime(const QString &stateDir)
+{
+    const std::lock_guard lock(ownerMutex);
+    return listen(IpcSocket::serverPath(stateDir),
+        desktopOwners.contains(stateDir) ? QString{} : IpcSocket::lockPath(stateDir));
+}
 
 void IpcServer::setHandler(Handler handler)
 {

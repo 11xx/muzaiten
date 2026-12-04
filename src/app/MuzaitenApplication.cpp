@@ -2,6 +2,7 @@
 #include "core/StartupTiming.h"
 
 #include "app/ShutdownSignalGuard.h"
+#include "app/DesktopControl.h"
 #include "core/Version.h"
 #include "ui/DesktopShell.h"
 #include "runtime/CoreClient.h"
@@ -130,9 +131,11 @@ MuzaitenApplication::MuzaitenApplication(int &argc, char **argv)
 bool MuzaitenApplication::raiseRunningInstance(const QString &stateDir, const QString &generationId)
 {
     QLocalSocket socket;
-    socket.connectToServer(IpcSocket::serverPath(stateDir));
+    socket.connectToServer(IpcSocket::controlPath(stateDir));
     if (!socket.waitForConnected(500)) {
-        return false;  // no live instance (stale sockets refuse the connect)
+        socket.abort();
+        socket.connectToServer(IpcSocket::serverPath(stateDir));
+        if (!socket.waitForConnected(500)) return false;
     }
     QJsonObject request{{QStringLiteral("command"), QStringLiteral("raise")}};
     if (!generationId.isEmpty())
@@ -183,18 +186,26 @@ int MuzaitenApplication::run() try
             return 2;
         }
         qputenv("MUZAITEN_DEMO_SILENT_AUDIO", "1");
-    } else if (raiseRunningInstance(AppPaths::stateDir(generation.profile(), true),
-                       core ? QString::fromStdString(core->generationId().text()) : QString())) {
-        StartupTiming::mark("existing_instance_raised");
-        qInfo("muzaiten is already running against this state root; raised its window instead.");
-        return 0;
+    }
+    const auto stateDir = AppPaths::stateDir(generation.profile(), true);
+    const auto generationId = core ? QString::fromStdString(core->generationId().text()) : QString();
+    DesktopControl control(stateDir, generationId);
+    if (!control.listen()) {
+        if (qgetenv("MUZAITEN_REFUSE_SECOND_INSTANCE") != "1" && demoScreensDir.isEmpty()
+            && raiseRunningInstance(stateDir, generationId)) {
+            StartupTiming::mark("existing_instance_raised");
+            qInfo("muzaiten is already running against this state root; raised its window instead.");
+            return 0;
+        }
+        QTextStream(stderr) << "Cannot own this profile. Another instance or maintenance operation may own it.\n";
+        return 1;
     }
     int result = 0;
     bool restarting = false;
     bool adopting = false;
     bool shutdownRequested = false;
     QPointer<DesktopShell> activeShell;
-    ShutdownSignalGuard shutdownSignals(this, [this, &activeShell, &restarting, &adopting, &shutdownRequested] {
+    const auto shutdown = [this, &activeShell, &restarting, &adopting, &shutdownRequested] {
         shutdownRequested = true;
         restarting = false;
         adopting = false;
@@ -203,6 +214,11 @@ int MuzaitenApplication::run() try
         } else {
             quit();
         }
+    };
+    ShutdownSignalGuard shutdownSignals(this, shutdown);
+    connect(&control, &DesktopControl::shutdownRequested, this, shutdown);
+    connect(&control, &DesktopControl::raiseRequested, this, [&activeShell] {
+        if (activeShell) activeShell->showWindow();
     });
     std::function<void()> start;
     start = [this, &start, &result, &restarting, &generation, &adopting, &shutdownRequested, &activeShell, demoScreensDir] {
@@ -290,7 +306,9 @@ int MuzaitenApplication::run() try
     };
     start();
     StartupTiming::mark("event_loop_start");
-    return exec();
+    const int exitCode = exec();
+    emit control.finished(exitCode);
+    return exitCode;
 } catch (const StoreGeneration::Refusal &failure) {
     StartupTiming::mark("generation_selected", false);
     const StartupStorage::Report report{{{QStringLiteral("generation"), failure.path,

@@ -2,6 +2,7 @@
 #include "core/StartupTiming.h"
 #include "core/PlaybackTiming.h"
 #include "playback/GstPlaybackTiming.h"
+#include "playback/SilentOutput.h"
 
 #include "playback/AudioDeviceControl.h"
 #include "playback/PlaybackRedaction.h"
@@ -148,10 +149,7 @@ GstElement *makeSink(const PlaybackProfile &profile, QString *factory)
         return sink;
     };
 
-    // Demo-screen capture only emulates playback; never open a real device (it
-    // would surface as a phantom stream in the user's mixer). A clock-synced
-    // fakesink swallows the audio while keeping pipeline timing intact.
-    if (qEnvironmentVariableIsSet("MUZAITEN_DEMO_SILENT_AUDIO")) {
+    if (clockedNullOutput()) {
         GstElement *sink = make("fakesink");
         if (sink != nullptr) {
             g_object_set(G_OBJECT(sink), "sync", TRUE, nullptr);
@@ -510,7 +508,8 @@ bool GStreamerPlaybackBackend::buildDsdPipeline(const QString &filePath, QString
     GstElement *src = gst_element_factory_make("filesrc", nullptr);
     GstElement *demux = gst_element_factory_make("avdemux_dsf", nullptr);
     GstElement *convert = gst_element_factory_make("dsdconvert", nullptr);
-    GstElement *sink = gst_element_factory_make("alsasink", nullptr);
+    const bool silent = clockedNullOutput();
+    GstElement *sink = gst_element_factory_make(silent ? "fakesink" : "alsasink", nullptr);
     if (src == nullptr || demux == nullptr || convert == nullptr || sink == nullptr) {
         for (GstElement *e : {src, demux, convert, sink}) {
             if (e != nullptr) {
@@ -527,7 +526,8 @@ bool GStreamerPlaybackBackend::buildDsdPipeline(const QString &filePath, QString
     // Native DSD must reach the DAC's raw hw device; the shared PipeWire/Pulse
     // path cannot carry audio/x-dsd. The orchestration supplies the device.
     const QString device = !m_dsdDevice.isEmpty() ? m_dsdDevice : m_profile.device;
-    if (!device.isEmpty()) {
+    if (silent) g_object_set(sink, "sync", TRUE, nullptr);
+    else if (!device.isEmpty()) {
         g_object_set(G_OBJECT(sink), "device", device.toUtf8().constData(), nullptr);
     }
 
@@ -570,7 +570,7 @@ void GStreamerPlaybackBackend::playDsd(const QUrl &url, State targetState)
         emit errorOccurred(QStringLiteral("Native DSD playback requires a local file"));
         return;
     }
-    if (m_directCheck) {
+    if (m_directCheck && !measurementNullOutput()) {
         const DirectDevice device = checkDirectDevice(!m_dsdDevice.isEmpty() ? m_dsdDevice : m_profile.device);
         if (!device.available) {
             deferDsdStart(url, targetState, device.label);
@@ -880,7 +880,7 @@ void GStreamerPlaybackBackend::resume()
     if (m_softPaused) {
         const bool direct = m_profile.mode == QStringLiteral("bit-perfect") || m_dsdActive;
         bool present = true;
-        if (m_dsdActive && m_directCheck) {
+        if (m_dsdActive && m_directCheck && !measurementNullOutput()) {
             const DirectDevice device = checkDirectDevice(m_dsdDevice);
             present = device.available;
             m_directLabel = device.label;
@@ -1842,7 +1842,7 @@ QString GStreamerPlaybackBackend::sharedSinkFactory(const QString &sinkChoice)
 
 bool GStreamerPlaybackBackend::prepareDirectOpen()
 {
-    if (!m_directCheck) {
+    if (!m_directCheck || measurementNullOutput()) {
         return true;
     }
     const DirectDevice device = checkDirectDevice(m_profile.device);

@@ -2,6 +2,7 @@
 #include "core/PlaybackTiming.h"
 #include "core/Version.h"
 
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -134,7 +135,9 @@ bool ExtensionProcess::start()
     environment.insert(QStringLiteral("MUZAITEN_EXTENSION_DATA_DIR"), m_data);
     environment.insert(QStringLiteral("MUZAITEN_EXTENSION_STATE_DIR"), m_state);
     environment.insert(QStringLiteral("MUZAITEN_EXTENSION_CACHE_DIR"), m_cache);
-    if (PlaybackTiming::enabled()) environment.insert(QStringLiteral("MUZAITEN_PLAYBACK_TIMING"), QStringLiteral("1"));
+    static std::atomic<quint64> nextRun{0};
+    m_timingRun = ++nextRun;
+    if (PlaybackTiming::collecting || PlaybackTiming::enabled()) environment.insert(QStringLiteral("MUZAITEN_PLAYBACK_TIMING"), QStringLiteral("1"));
     m_process->setProcessEnvironment(environment);
     m_process->setWorkingDirectory(m_data);
     m_process->setProgram(m_manifest.status.executable);
@@ -147,7 +150,7 @@ bool ExtensionProcess::start()
               {QStringLiteral("granted"), QJsonArray::fromStringList(m_manifest.status.granted)}});
     });
     connect(m_process, &QProcess::readyReadStandardOutput, this, &ExtensionProcess::readOutput);
-    if (PlaybackTiming::enabled())
+    if (PlaybackTiming::collecting || PlaybackTiming::enabled())
         connect(m_process, &QProcess::readyReadStandardError, this, &ExtensionProcess::readTimingOutput);
     else
         connect(m_process, &QProcess::readyReadStandardError, this, [this] { m_process->readAllStandardError(); });
@@ -182,7 +185,16 @@ void ExtensionProcess::readTimingOutput()
             if (!m_dropStderrLine && m_stderrLine.startsWith("playback ")) {
                 const auto match = record.match(QString::fromLatin1(m_stderrLine));
                 if (match.hasMatch() && match.captured(1) == m_manifest.status.id) {
-                    ::dprintf(PlaybackTiming::descriptor, "%s\n", m_stderrLine.constData());
+                    if (PlaybackTiming::collecting) {
+                        const auto fields = m_stderrLine.split(' ');
+                        TimingHistory::instance().helper(m_timingRun, {
+                            {QStringLiteral("ms"), fields[1].toDouble()},
+                            {QStringLiteral("process"), QString::fromLatin1(fields[2])},
+                            {QStringLiteral("correlation"), QString::fromLatin1(fields[3])},
+                            {QStringLiteral("stage"), QString::fromLatin1(fields[4])},
+                            {QStringLiteral("ok"), fields[5] == "1"}});
+                    }
+                    if (PlaybackTiming::enabled()) ::dprintf(PlaybackTiming::descriptor, "%s\n", m_stderrLine.constData());
                 }
             }
             m_stderrLine.clear();
@@ -195,10 +207,11 @@ void ExtensionProcess::readTimingOutput()
     }
 }
 
-bool ExtensionProcess::send(const QJsonObject &message, qint64 resolveWireId)
+bool ExtensionProcess::send(const QJsonObject &message, quint64 timingAttempt)
 {
-    const auto dispatched = [resolveWireId](bool ok) {
-        if (resolveWireId) PlaybackTiming::record(QByteArray::number(resolveWireId), "resolve-dispatch", ok);
+    const auto dispatched = [timingAttempt, &message](bool ok) {
+        if (timingAttempt) PlaybackTiming::record(timingAttempt, QByteArray::number(message.value(QStringLiteral("id")).toInteger()),
+                                                 "resolve-dispatch", ok);
         return ok;
     };
     if (!running()) return dispatched(false);
@@ -226,7 +239,9 @@ void ExtensionProcess::request(Async::RequestId id, QString method, QJsonObject 
     }
     const qint64 wireId = ++m_nextId;
     if (timingAttempt) {
-        PlaybackTiming::record(PlaybackTiming::attemptToken(timingAttempt) + "/ext:" + m_manifest.status.id.toUtf8()
+        if (PlaybackTiming::collecting)
+            TimingHistory::instance().bind(timingAttempt, m_timingRun, QByteArray::number(wireId));
+        PlaybackTiming::record(timingAttempt, PlaybackTiming::attemptToken(timingAttempt) + "/ext:" + m_manifest.status.id.toUtf8()
                                + "/" + QByteArray::number(wireId), "resolve-link", true);
     }
     m_pending.insert(wireId, Pending{id, std::move(method), std::move(params), now() + timeoutMs, false, std::move(done), timingAttempt});
@@ -250,7 +265,7 @@ void ExtensionProcess::dispatch()
                                   {QStringLiteral("deadline_ms"), std::max<qint64>(1, it->deadline - now())}};
         it->sent = true;
         if (it->method == QStringLiteral("auth.answer")) it->params.remove(QStringLiteral("answer"));
-        if (!send(message, it->timingAttempt ? id : 0)) return;
+        if (!send(message, it->timingAttempt)) return;
     }
 }
 void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value, QString code)
@@ -260,8 +275,15 @@ void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value
     auto pending = std::move(it.value());
     m_pending.erase(it);
     if (pending.sent) remember(m_tombstones, id);
+    if (pending.timingAttempt && PlaybackTiming::collecting && status == Async::Status::Ok) {
+        const auto lease = extensionLeaseToken(value);
+        if (!lease.isEmpty()) {
+            const auto hash = QCryptographicHash::hash(lease.toUtf8(), QCryptographicHash::Sha256);
+            TimingHistory::instance().bind(pending.timingAttempt, m_timingRun, "lease-" + hash.toHex().left(16));
+        }
+    }
     if (pending.timingAttempt)
-        PlaybackTiming::record(QByteArray::number(id), pending.sent ? "resolve-reply" : "resolve-dispatch",
+        PlaybackTiming::record(pending.timingAttempt, QByteArray::number(id), pending.sent ? "resolve-reply" : "resolve-dispatch",
                                status == Async::Status::Ok);
     Async::Result<QJsonObject> result;
     result.request = pending.caller;

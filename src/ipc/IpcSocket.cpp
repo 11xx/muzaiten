@@ -18,6 +18,18 @@ QString serverPath(const QString &stateDir)
     return QDir(base).filePath(QStringLiteral("muzaiten-%1.sock").arg(hash));
 }
 
+QString controlPath(const QString &stateDir)
+{
+    const auto runtime = qEnvironmentVariable("XDG_RUNTIME_DIR").trimmed();
+    return QDir(runtime.isEmpty() ? QDir::tempPath() : runtime).filePath(
+        QStringLiteral("mzt-ctl-") + profileId(stateDir).left(24));
+}
+
+QString profileId(const QString &stateDir)
+{
+    return QString::fromLatin1(QCryptographicHash::hash(stateDir.toUtf8(), QCryptographicHash::Sha256).toHex());
+}
+
 QString lockPath(const QString &stateDir)
 {
     return QDir(stateDir).filePath(QStringLiteral("muzaiten.lock"));
