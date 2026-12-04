@@ -3204,13 +3204,14 @@ ExtensionHost::ExtensionHost(Paths paths, SettingsStore &settings, Timing timing
 ExtensionHost::ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, QObject *parent, ApprovalStart start)
     : QObject(parent), d(std::make_unique<Impl>(this, std::move(paths), settings, std::move(timing)))
 {
-    if (start == ApprovalStart::Immediate) {
-        startReportStorage();
-        beginApprovalChecks();
-    }
+    if (start == ApprovalStart::Immediate) beginApprovalChecks();
 }
 void ExtensionHost::startReportStorage() { d->startReportStorage(); }
-void ExtensionHost::beginApprovalChecks() { d->verifyApprovals(); }
+void ExtensionHost::beginApprovalChecks()
+{
+    d->startReportStorage();
+    d->verifyApprovals();
+}
 ExtensionHost::~ExtensionHost()
 {
     for (const auto &navigation : std::as_const(d->catalogue)) QObject::disconnect(navigation.destroyed);
@@ -5034,7 +5035,10 @@ void ExtensionHost::requestPlaybackArtwork(QUuid handle, std::optional<Extension
 }
 
 MediaResolver &ExtensionHost::resolver() { return d->mediaResolver; }
-bool ExtensionHost::isStorageHealthy() const { return d->storageHealthy && d->initialized && !d->outboxClosed; }
+bool ExtensionHost::isStorageHealthy() const
+{
+    return d->initialized && d->backlogsLoaded && d->storageHealthy && !d->outboxClosed;
+}
 bool ExtensionHost::canAdmitReportablePlayback(const QString &extensionId, QString *errorOut) const
 {
     return d->canAdmitReportablePlayback(extensionId, errorOut);
