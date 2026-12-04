@@ -537,7 +537,8 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         && !m_features->missingIndexes().isEmpty()) {
         QTimer::singleShot(kFeatureIndexMaintenanceDelayMs, this, &AppCore::maintainFeatureIndexes);
     }
-    StartupTiming::mark("storage_ready");
+    StartupTiming::mark("operational_stores_open");
+    if (!selected) StartupTiming::mark("storage_ready");
     m_player = new PlayerCore(backend != nullptr ? backend : new GStreamerPlaybackBackend(), this);
     m_playback = m_player->backend();
     // Every direct open asks which card the profile's identity names now. The

@@ -90,7 +90,8 @@ def timing_stamps(lines):
                 "history_writer_open", "window_constructed", "show_done", "first_frame", "first_input_handled"}
     assert required <= stamps.keys(), required - stamps.keys()
     assert stamps["exec_origin"] == 0 < stamps["main"]
-    assert stamps["queue_restored"] < stamps["first_frame"] <= stamps["first_input_handled"]
+    assert stamps["history_writer_open"] <= stamps["storage_ready"] <= stamps["recovery_ready"]
+    assert stamps["recovery_ready"] <= stamps["queue_restored"] < stamps["first_frame"] <= stamps["first_input_handled"]
     return stamps
 
 
@@ -104,7 +105,7 @@ def launch(env, state, trace=None):
                str(build / "muzaiten"), "-testability"]
     if trace:
         command = ["strace", "-f", "-qq", "-e", "trace=open,openat,openat2", "-P", str(trace),
-                   "-o", str(trace.with_suffix(".trace")), *command]
+                   "-P", str(trace.with_name("boot.extension.json")), "-o", str(trace.with_suffix(".trace")), *command]
     p = subprocess.run(command, env=env, capture_output=True, text=True, timeout=25)
     if p.returncode or not re.search(r"^boot-witness restored \d+ 1$", p.stdout, re.M):
         raise RuntimeError(f"launch or visible queue failed ({p.returncode})\n{p.stdout[-500:]}\n{p.stderr[-4000:]}")
@@ -131,16 +132,22 @@ def main():
             env["MUZAITEN_EXTENSIONS_PATH"] = str(executable.parent)
         launch(dict(env, MUZAITEN_STARTUP_TIMING="1"), state)  # Warm the private registry, font cache and generated stores.
         samples = [launch(env, state) for _ in range(args.samples)]
-        opens = None
+        opens = manifest_opens = None
         if executable:
             launch(env, state, executable)
-            opens = len(re.findall(r"\b(?:open|openat|openat2)\(", executable.with_suffix(".trace").read_text()))
-        passed = not opens and all(s["navigation"] <= BUDGET_MS for s in samples)
+            opened = [line for line in executable.with_suffix(".trace").read_text().splitlines()
+                      if re.search(r"\b(?:open|openat|openat2)\(", line)]
+            manifest_opens = sum(f'"{executable.with_name("boot.extension.json")}"' in line for line in opened)
+            opens = sum(f'"{executable}"' in line for line in opened)
+        discovery_ok = executable is None or (manifest_opens > 0 and opens == 0)
+        passed = discovery_ok and all(s["navigation"] <= BUDGET_MS for s in samples)
         result = dict(passed=passed, scenario=args.scenario, rows=QUEUE_ROWS, recordings=1500, budget_ms=BUDGET_MS,
                       samples=samples, median_ms={key: statistics.median(s[key] for s in samples) for key in samples[0]},
-                      helper_opens=opens)
+                      helper_opens=opens, manifest_opens=manifest_opens)
         args.result.write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result), flush=True)
+        if executable and not manifest_opens:
+            sys.exit("extension manifest was never read during discovery")
         if opens:
             sys.exit("disabled helper executable opened during discovery")
         if any(s["navigation"] > BUDGET_MS for s in samples):

@@ -421,6 +421,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             publisher->publish();
             const auto ready = [receiver, state, pair](CoreResult<void> opened) {
                 if (opened) {
+                    if (pair) StartupTiming::mark("storage_ready");
                     state->waitingForCatalogue = false;
                     if (!state->stopping && state->core && state->core->m_coreScanStore) {
                         auto &runtime = *state->core;
