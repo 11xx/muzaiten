@@ -4077,8 +4077,11 @@ bool ExtensionHost::canSendTrackFeedback(const QString &extensionId) const
 
 bool ExtensionHost::extensionUsesConnections(const QString &extensionId) const
 {
-    const auto entry = serviceRouting()->extension(extensionId);
-    return entry && entry->hasAccountConnections();
+    const auto routing = serviceRouting();
+    const auto entry = routing->extension(extensionId);
+    if (!entry) return false;
+    // Verified grants determine whether a transport request needs an account binding.
+    return routing->observationOwnersReady() ? entry->usesConnections : entry->hasAccountConnections();
 }
 
 QString ExtensionHost::activeConnectionId(const QString &extensionId) const
