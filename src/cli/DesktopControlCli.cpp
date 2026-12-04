@@ -54,18 +54,19 @@ int printResult(const QJsonObject &result, bool json)
     return ok ? 0 : 1;
 }
 
-int peerProcess(int socket)
+int peerProcess(int socket, pid_t &pid)
 {
+    ucred peer{};
+    socklen_t length = sizeof(peer);
+    if (::getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &peer, &length) != 0) return -1;
+    pid = peer.pid;
     int fd = -1;
 #ifdef SO_PEERPIDFD
     socklen_t size = sizeof(fd);
     if (::getsockopt(socket, SOL_SOCKET, SO_PEERPIDFD, &fd, &size) == 0) return fd;
 #endif
 #ifdef SYS_pidfd_open
-    ucred peer{};
-    socklen_t length = sizeof(peer);
-    if (::getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &peer, &length) == 0)
-        fd = static_cast<int>(::syscall(SYS_pidfd_open, peer.pid, 0));
+    fd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
 #endif
     return fd;
 }
@@ -133,10 +134,11 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
         socket.abort();
         changes.exec();
     }
+    pid_t pid = 0;
     int process = -1;
     const auto closeProcess = qScopeGuard([&] { if (process >= 0) ::close(process); });
     if (command == u"quit" && wait) {
-        process = peerProcess(static_cast<int>(socket.socketDescriptor()));
+        process = peerProcess(static_cast<int>(socket.socketDescriptor()), pid);
         if (process < 0) return fail(u"Could not identify the desktop process"_s);
     }
     args.insert(u"timeout_ms"_s, deadline.remainingTime());
@@ -144,12 +146,19 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
     socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
     socket.flush();
     while (!socket.canReadLine()) {
-        if (!socket.waitForReadyRead(static_cast<int>(deadline.remainingTime())))
-            return fail(deadline.hasExpired() ? u"Timed out waiting for the desktop"_s : u"Desktop disconnected before replying"_s);
+        if (socket.waitForReadyRead(static_cast<int>(deadline.remainingTime()))) continue;
+        if (deadline.hasExpired()) return fail(u"Timed out waiting for the desktop"_s);
+        break;
     }
-    auto result = QJsonDocument::fromJson(socket.readLine()).object();
-    if (!result.contains(u"ok"_s)) return fail(u"Invalid desktop reply"_s);
-    if (process >= 0 && result.value(u"ok"_s).toBool()) {
+    QJsonObject result;
+    if (socket.canReadLine()) {
+        result = QJsonDocument::fromJson(socket.readLine()).object();
+        if (!result.contains(u"ok"_s)) return fail(u"Invalid desktop reply"_s);
+        if (!result.value(u"ok"_s).toBool()) return printResult(result, json);
+    } else if (process < 0) {
+        return fail(u"Desktop disconnected before replying"_s);
+    }
+    if (process >= 0) {
         pollfd event{process, POLLIN, 0};
         int ready;
         do {
@@ -164,9 +173,10 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
             code = WIFEXITED(info.exit_code) ? WEXITSTATUS(info.exit_code) : 128 + WTERMSIG(info.exit_code);
         }
 #endif
-        result.insert(u"exit_code"_s, code);
+        result.insert(u"pid"_s, pid);
+        result.insert(u"exit_code"_s, code >= 0 ? QJsonValue(code) : QJsonValue(QJsonValue::Null));
         result.insert(u"exited"_s, true);
-        if (code != 0) {
+        if (code != 0 || !result.value(u"ok"_s).toBool()) {
             result.insert(u"ok"_s, false);
             result.insert(u"error"_s, u"Desktop shutdown failed"_s);
         }

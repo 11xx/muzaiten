@@ -75,7 +75,11 @@ trap - EXIT
   the desktop's stderr.
 - `quit [--wait]` requests the same shutdown as SIGTERM. With `--wait`, it
   waits for the connected process to exit and returns its PID, `exited` and
-  `exit_code`. Timeouts and unsuccessful shutdowns exit nonzero.
+  `exit_code`. A disconnect before the shutdown receipt reports failure even
+  if the process subsequently exits. Linux kernels supporting pidfd exit
+  information also report its status in that case (128 plus the signal for a
+  signal death). Otherwise the unavailable exit code is null. Timeouts and
+  unsuccessful shutdowns exit nonzero.
 - The four observation and lifecycle commands take `--json` and
   `--timeout MS` (default 5000, maximum 3600000). A failed stage also produces
   a nonzero exit. Timing output contains phase names, times, opaque correlations

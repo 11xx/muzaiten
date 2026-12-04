@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -155,7 +156,35 @@ def main(case):
         assert db.execute("SELECT value FROM settings WHERE key='playback.state'").fetchone() == (saved,)
     with closing(sqlite3.connect(outbox)) as db:
         assert db.execute("SELECT payload,ended FROM sessions WHERE session='measurement-pending'").fetchone() == (report, 0)
-    print("Two correlated renders, isolated ownership, timeout, process exit and interrupted-start state verified.")
+    # Freeze the GUI after it owns the socket. A connected quit client must observe a process
+    # death even when the desktop cannot send its final shutdown receipt.
+    with desktop(env, trace) as host:
+        assert ctl(env, "instance", "--wait")["pid"] == host.pid
+        host.send_signal(signal.SIGSTOP)
+        _, status = os.waitpid(host.pid, os.WUNTRACED)
+        assert os.WIFSTOPPED(status)
+        with subprocess.Popen([build / "muzaitenctl", "quit", "--wait", "--json"], env=env,
+                              text=True, stdout=subprocess.PIPE) as waiter:
+            until = time.monotonic() + 4
+            while time.monotonic() < until:
+                try:
+                    if any(f"Pid:\t{host.pid}\n" in fd.read_text()
+                           for fd in Path(f"/proc/{waiter.pid}/fdinfo").iterdir()):
+                        break
+                except FileNotFoundError:
+                    pass
+                time.sleep(.01)
+            else:
+                host.kill()
+                raise AssertionError("quit did not bind to the stopped desktop")
+            host.kill()
+            output, _ = waiter.communicate(timeout=6)
+            reply = json.loads(output)
+            assert waiter.returncode != 0 and not reply["ok"] and reply["exited"] and reply["pid"] == host.pid, reply
+            assert reply["exit_code"] in (128 + signal.SIGKILL, None), reply
+            assert host.wait() == -signal.SIGKILL
+    print(f"Two correlated renders, ownership, timeout, clean exit, interrupted-start state "
+          f"and unacknowledged process death (exit code {reply['exit_code']}) verified.")
 
 
 if __name__ == "__main__":
