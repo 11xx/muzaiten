@@ -175,7 +175,7 @@ void ExtensionProcess::readTimingOutput()
 {
     // Keep partial lines bounded and preserve record boundaries across pipe reads.
     static const QRegularExpression record(QStringLiteral(
-        R"(^playback [0-9]{1,16}\.[0-9]{3} ext:([a-zA-Z0-9._-]+) (?:[0-9]{1,16}|lease-[a-f0-9]{16}) [a-z][a-z0-9_-]{0,63} [01]$)"));
+        R"(^playback [0-9]{1,16}\.[0-9]{3} ext:([a-zA-Z0-9._-]+) (?:[0-9]{1,16}|lease-[a-f0-9]{16}) [A-Za-z][A-Za-z0-9_.:+-]* [01]$)"));
     const auto bytes = m_process->readAllStandardError();
     for (char c : bytes) {
         if (c == '\n') {

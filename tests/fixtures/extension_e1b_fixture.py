@@ -106,7 +106,7 @@ class E1bFixture:
         if self.fault == "timing":
             if os.environ.get("MUZAITEN_PLAYBACK_TIMING") == "1":
                 stamp = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000
-                line = f"playback {stamp // 1000}.{stamp % 1000:03d} ext:{self.args.id} {req_id} received 1"
+                line = f"playback {stamp // 1000}.{stamp % 1000:03d} ext:{self.args.id} {req_id} resolve.received 1"
                 sys.stderr.write("private-stderr-canary\nplayback https://private-stderr-canary\n")
                 sys.stderr.write("x" * 8192 + line + "\n" + line[:12])
                 sys.stderr.flush()

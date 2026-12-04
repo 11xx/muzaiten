@@ -23,7 +23,7 @@ def check(binary):
     assert capture(binary, False) == []
     rows = []
     for line in capture(binary, True):
-        match = re.fullmatch(r"playback (\d+\.\d{3}) (host|ext:example\.loopback) (\S+) ([a-z-]+) ([01])", line)
+        match = re.fullmatch(r"playback (\d+\.\d{3}) (host|ext:example\.loopback) (\S+) ([a-z.-]+) ([01])", line)
         assert match, line
         stamp, process, token, stage, ok = match.groups()
         rows.append((Decimal(stamp), process, token, stage, ok))
@@ -40,14 +40,14 @@ def check(binary):
         digest = hashlib.sha256(f"lease-{i + 1}".encode()).hexdigest()[:16]
         correlations = {
             "resolve-link": link[2], "resolve-dispatch": wire, "resolve-reply": wire,
-            "received": wire, "lease-link": f"{attempt}/lease-{digest}",
+            "resolve.received": wire, "lease-link": f"{attempt}/lease-{digest}",
         }
         for _, process, token, stage, ok in records:
             assert token == correlations.get(stage, attempt), (stage, token)
-            assert process == ("ext:example.loopback" if stage == "received" else "host")
+            assert process == ("ext:example.loopback" if stage == "resolve.received" else "host")
             assert ok == "1" or i > 0, (stage, ok)
         stages = [r[3] for r in sorted(records, key=lambda row: row[0])]
-        prefix = ["play-request", "resolve-link", "resolve-dispatch", "received", "resolve-reply",
+        prefix = ["play-request", "resolve-link", "resolve-dispatch", "resolve.received", "resolve-reply",
                   "lease-link", "handle-accepted", "durable-start-submitted", "durable-start-committed",
                   "backend-open"]
         if i > 1:
