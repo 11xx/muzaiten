@@ -127,7 +127,7 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
 }
 
 Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurpose purpose,
-                                                 const QualityPolicy &policy, Done done)
+                                                 const QualityPolicy &policy, Done done, quint64 timingAttempt)
 {
     const auto route = trackRoute(track);
     if (route && route->status != ServiceRouteResult::Status::Routed) {
@@ -412,7 +412,7 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
             }
         }
         done(std::move(result));
-    });
+    }, timingAttempt);
 }
 
 bool ExtensionMediaResolver::requiresPlaybackAdmission(const Track &track) const

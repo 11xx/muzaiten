@@ -864,7 +864,7 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
             {
                 return resolve(track, purpose, QualityPolicy{}, std::move(done));
             }
-            Async::RequestId resolve(const Track &track, ResolvePurpose purpose, const QualityPolicy &, Done done) override
+            Async::RequestId resolve(const Track &track, ResolvePurpose purpose, const QualityPolicy &, Done done, quint64 = 0) override
             {
                 const Async::RequestId id = ++nextId;
                 if (purpose == ResolvePurpose::Play && track.path.endsWith(u"/slow-a"_s)) {
@@ -1321,7 +1321,7 @@ void ExtensionLeasesReportingTest::nativeLoopbackDeliveryRefusesRedirects()
 {
     const auto id = u"example.loopback"_s;
     HostFixture fx;
-    QVERIFY(fx.addE1b(id));
+    QVERIFY(fx.addE1b(id, u"timing"_s));
     QVERIFY(fx.start());
     QVERIFY(fx.enableAndConnect(id, {u"connections"_s, u"lease"_s}));
     const auto wav = readRawFile(QDir(fx.paths.dataRoot).filePath(id + u"/fixture.wav"_s));

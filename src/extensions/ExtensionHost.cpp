@@ -268,6 +268,7 @@ public:
             QJsonObject params;
             std::function<void(Async::Result<QJsonObject>)> done;
             qint64 deadlineMs = 0;
+            quint64 timingAttempt = 0;
         };
         QHash<QString, MediaLease> leases;
         QVector<PendingScopedRequest> pendingScoped;
@@ -414,8 +415,8 @@ public:
           secrets({paths.profileRoot, paths.configRoot, QFileInfo(paths.outboxPath).absolutePath(),
                    paths.dataRoot}, QFileInfo(paths.outboxPath).absolutePath(), readSecretBackend(settings)),
           mediaResolver(ExtensionMediaHooks{
-              .request = [this](QString id, QString method, QJsonObject params, auto done) {
-                  return request(id, method, params, std::move(done));
+              .request = [this](QString id, QString method, QJsonObject params, auto done, quint64 attempt) {
+                  return request(id, method, params, std::move(done), attempt);
               },
               .serviceRouting = [this]() {
                   return q->serviceRouting();
@@ -800,7 +801,7 @@ public:
                 [this, reqId, done = std::move(req.done)](auto result) mutable {
                     requests.remove(reqId);
                     if (done) done(std::move(result));
-                });
+                }, req.timingAttempt);
         }
         syncMaintenanceTimer();
     }
@@ -1853,7 +1854,7 @@ public:
     }
 
     Async::RequestId request(const QString &id, const QString &method, const QJsonObject &params,
-                             std::function<void(Async::Result<QJsonObject>)> done)
+                             std::function<void(Async::Result<QJsonObject>)> done, quint64 timingAttempt = 0)
     {
         const auto requestId = ++nextRequest;
         auto *entry = find(id);
@@ -1916,7 +1917,7 @@ public:
                     ? 15000 : 8000;
         if (deferForConnection) {
             entry->pendingScoped.append({requestId, entry->generation, method, *expectedBinding, params,
-                                         std::move(done), monotonicNow() + requestDeadlineMs});
+                                         std::move(done), monotonicNow() + requestDeadlineMs, timingAttempt});
             syncMaintenanceTimer();
             return requestId;
         }
@@ -1928,7 +1929,7 @@ public:
         entry->process->request(requestId, method, scoped, requestDeadlineMs, [this, requestId, done = std::move(done)](auto result) mutable {
             requests.remove(requestId);
             done(std::move(result));
-        });
+        }, timingAttempt);
         return requestId;
     }
     void cancel(Async::RequestId requestId)

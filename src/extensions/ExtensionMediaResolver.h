@@ -9,7 +9,7 @@
 
 struct ExtensionMediaHooks {
     using Request = std::function<Async::RequestId(QString, QString, QJsonObject,
-                                                   std::function<void(Async::Result<QJsonObject>)>)>;
+                                                   std::function<void(Async::Result<QJsonObject>)>, quint64)>;
     Request request;
     std::function<std::shared_ptr<const ServiceRoutingTable>()> serviceRouting;
     std::function<ServiceRouteResult(const Track &, ServiceRoutingTable::TrackUse)> routeTrack;
@@ -36,7 +36,7 @@ public:
     explicit ExtensionMediaResolver(ExtensionMediaHooks hooks);
     Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override;
     Async::RequestId resolve(const Track &track, ResolvePurpose purpose,
-                             const QualityPolicy &policy, Done done) override;
+                             const QualityPolicy &policy, Done done, quint64 timingAttempt = 0) override;
     void cancel(Async::RequestId request) override;
     std::shared_ptr<const ServiceRoutingTable> serviceRouting() const override;
     std::optional<ServiceRouteResult> trackRoute(const Track &track,

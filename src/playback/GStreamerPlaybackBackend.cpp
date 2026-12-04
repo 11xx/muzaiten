@@ -1,5 +1,7 @@
 #include "playback/GStreamerPlaybackBackend.h"
 #include "core/StartupTiming.h"
+#include "core/PlaybackTiming.h"
+#include "playback/GstPlaybackTiming.h"
 
 #include "playback/AudioDeviceControl.h"
 #include "playback/PlaybackRedaction.h"
@@ -276,6 +278,7 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(QObject *parent)
 GStreamerPlaybackBackend::~GStreamerPlaybackBackend()
 {
     assertRuntimeEntry();
+    m_timing.reset();
     removeAudioSinkProbe();
     if (m_playbin != nullptr) {
         gst_element_set_state(m_playbin, GST_STATE_NULL);
@@ -370,10 +373,13 @@ bool GStreamerPlaybackBackend::outputConfigDiffers(const PlaybackProfile &a,
 void GStreamerPlaybackBackend::play(const QUrl &url)
 {
     assertRuntimeEntry();
+    m_timing.reset();
     if (url.isEmpty()) {
+        failPendingTimingOpen();
         return;
     }
     if (!acceptsSource(url)) {
+        failPendingTimingOpen();
         updateState(State::Error);
         emit errorOccurred(QStringLiteral("Unsupported media address"));
         return;
@@ -396,6 +402,7 @@ void GStreamerPlaybackBackend::play(const QUrl &url)
         rebuildPipeline();
     }
     if (m_playbin == nullptr) {
+        failPendingTimingOpen();
         return;
     }
 
@@ -419,10 +426,13 @@ void GStreamerPlaybackBackend::play(const QUrl &url)
 void GStreamerPlaybackBackend::loadPaused(const QUrl &url)
 {
     assertRuntimeEntry();
+    m_timing.reset();
     if (url.isEmpty()) {
+        failPendingTimingOpen();
         return;
     }
     if (!acceptsSource(url)) {
+        failPendingTimingOpen();
         updateState(State::Error);
         emit errorOccurred(QStringLiteral("Unsupported media address"));
         return;
@@ -442,6 +452,7 @@ void GStreamerPlaybackBackend::loadPaused(const QUrl &url)
         rebuildPipeline();
     }
     if (m_playbin == nullptr) {
+        failPendingTimingOpen();
         return;
     }
 
@@ -545,14 +556,17 @@ bool GStreamerPlaybackBackend::buildDsdPipeline(const QString &filePath, QString
     g_signal_connect(demux, "pad-added", G_CALLBACK(dsdPadAddedCallback), convert);
 
     m_playbin = pipeline;
+    if (m_nextTimingAttempt) observeOpen(sink, false);
     m_dsdActive = true;
     return true;
 }
 
 void GStreamerPlaybackBackend::playDsd(const QUrl &url, State targetState)
 {
+    m_timing.reset();
     const QString filePath = url.toLocalFile();
     if (filePath.isEmpty()) {
+        failPendingTimingOpen();
         emit errorOccurred(QStringLiteral("Native DSD playback requires a local file"));
         return;
     }
@@ -596,6 +610,7 @@ void GStreamerPlaybackBackend::playDsd(const QUrl &url, State targetState)
 
     QString error;
     if (!buildDsdPipeline(filePath, &error)) {
+        failPendingTimingOpen();
         m_targetState = State::Error;
         finishTargetTransition();
         updateState(State::Error);
@@ -641,7 +656,13 @@ bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
     clearSeekInFlight();
     const bool direct = m_profile.mode == QStringLiteral("bit-perfect");
     const bool waiting = direct ? !prepareDirectOpen() : mustWaitForOutput();
-    if (!authorizeSourceOpen(uri, targetState, positionMs)) return false;
+    if (!authorizeSourceOpen(uri, targetState, positionMs)) {
+        failPendingTimingOpen();
+        return false;
+    }
+    if (m_nextTimingAttempt)
+        observeOpen(m_audioSink, uri.startsWith(QStringLiteral("http:"), Qt::CaseInsensitive)
+                                  || uri.startsWith(QStringLiteral("https:"), Qt::CaseInsensitive));
     {
         QMutexLocker locker(&m_mutex);
         m_currentUri = uri;
@@ -685,6 +706,18 @@ bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
     }
     m_pollTimer.start();
     return true;
+}
+
+void GStreamerPlaybackBackend::failPendingTimingOpen()
+{
+    PlaybackTiming::mark(std::exchange(m_nextTimingAttempt, 0), "backend-open", false);
+}
+
+void GStreamerPlaybackBackend::observeOpen(GstElement *sink, bool network)
+{
+    const auto attempt = std::exchange(m_nextTimingAttempt, 0);
+    PlaybackTiming::mark(attempt, "backend-open");
+    m_timing = std::make_unique<GstPlaybackTiming>(attempt, m_playbin, sink, network);
 }
 
 void GStreamerPlaybackBackend::setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl)
@@ -1083,6 +1116,8 @@ void GStreamerPlaybackBackend::stop()
 
 void GStreamerPlaybackBackend::clearSource(State finalState)
 {
+    failPendingTimingOpen();
+    m_timing.reset();
     m_serviceProgress.invalidate();
     disarmFingerprintCapture();
     noteTransportRequest();
@@ -1472,6 +1507,7 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
 
 void GStreamerPlaybackBackend::rebuildPipeline()
 {
+    m_timing.reset();
     m_serviceProgress.invalidate();
     clearSeekInFlight();
     stopReadAhead();
@@ -1840,6 +1876,7 @@ PlaybackBackend::DirectDevice GStreamerPlaybackBackend::checkDirectDevice(const 
 
 void GStreamerPlaybackBackend::deferDsdStart(const QUrl &url, State targetState, const QString &label)
 {
+    m_timing.reset();
     // Leave nothing open on the old number, as playDsd() would.
     finishTargetTransition();
     clearSeekInFlight();

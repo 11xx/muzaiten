@@ -1,0 +1,77 @@
+"""Check one playable lease and one refused redirect on the native player."""
+import hashlib
+import os
+import re
+import subprocess
+import sys
+from decimal import Decimal
+
+
+def capture(binary, enabled, case="nativeLoopbackDeliveryRefusesRedirects"):
+    env = os.environ.copy()
+    env.pop("MUZAITEN_PLAYBACK_TIMING", None)
+    if enabled:
+        env["MUZAITEN_PLAYBACK_TIMING"] = "1"
+    result = subprocess.run([binary, case],
+                            env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert "private-stderr-canary" not in result.stderr
+    return [line for line in result.stderr.splitlines() if line.startswith("playback ")]
+
+
+def check(binary):
+    assert capture(binary, False) == []
+    rows = []
+    for line in capture(binary, True):
+        match = re.fullmatch(r"playback (\d+\.\d{3}) (host|ext:example\.loopback) (\S+) ([a-z-]+) ([01])", line)
+        assert match, line
+        stamp, process, token, stage, ok = match.groups()
+        rows.append((Decimal(stamp), process, token, stage, ok))
+    starts = [r for r in rows if r[3] == "play-request"]
+    assert len(starts) >= 2, rows
+    assert len({r[2] for r in starts}) == len(starts)
+    for i, (_, _, attempt, _, _) in enumerate(starts):
+        assert re.fullmatch(r"attempt-\d+", attempt)
+        end = starts[i + 1][0] if i + 1 < len(starts) else Decimal("Infinity")
+        records = [r for r in rows if starts[i][0] <= r[0] < end]
+        link, = [r for r in records if r[3] == "resolve-link"]
+        wire = link[2].removeprefix(f"{attempt}/ext:example.loopback/")
+        assert wire.isdecimal(), link
+        digest = hashlib.sha256(f"lease-{i + 1}".encode()).hexdigest()[:16]
+        correlations = {
+            "resolve-link": link[2], "resolve-dispatch": wire, "resolve-reply": wire,
+            "received": wire, "lease-link": f"{attempt}/lease-{digest}",
+        }
+        for _, process, token, stage, ok in records:
+            assert token == correlations.get(stage, attempt), (stage, token)
+            assert process == ("ext:example.loopback" if stage == "received" else "host")
+            assert ok == "1" or i > 0, (stage, ok)
+        stages = [r[3] for r in sorted(records, key=lambda row: row[0])]
+        prefix = ["play-request", "resolve-link", "resolve-dispatch", "received", "resolve-reply",
+                  "lease-link", "handle-accepted", "durable-start-submitted", "durable-start-committed",
+                  "backend-open"]
+        if i > 1:
+            # A redirect can schedule a retry before fixture shutdown.
+            assert not any(r[3:] == ("first-audio-rendered", "1") for r in records), records
+            continue
+        assert stages[:len(prefix)] == prefix, records
+        if i == 0:
+            assert stages[len(prefix):] == ["source-headers", "source-first-buffer", "preroll", "first-audio-rendered"], records
+        else:
+            assert any(r[4] == "0" for r in records), records
+            assert all(r[3] != "first-audio-rendered" or r[4] == "0" for r in records), records
+
+
+def check_held_body(binary):
+    lines = capture(binary, True, "stalledHttpOpenPausesUntilExplicitPlay")
+    rows = [line.split() for line in lines]
+    first, retry = (row[3] for row in rows if row[4] == "play-request")
+    assert first != retry
+    held = [(row[4], row[5]) for row in rows if row[3] == first]
+    assert held[-3:] == [("backend-open", "1"), ("source-headers", "1"), ("source-first-buffer", "0")], held
+    assert any(row[3:] == [retry, "first-audio-rendered", "1"] for row in rows), rows
+
+
+if __name__ == "__main__":
+    check(sys.argv[1])
+    check_held_body(sys.argv[2])

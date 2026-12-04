@@ -76,6 +76,7 @@ public:
     ~PlaybackBackend() override = default;
 
     virtual void setProfile(const PlaybackProfile &profile) = 0;
+    virtual void setTimingAttempt(quint64) {}
     virtual void play(const QUrl &url) = 0;
     // Load the source into a prerolled-but-paused state without ever producing
     // audio output. Default falls back to play()+pause() for backends that

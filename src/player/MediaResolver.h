@@ -157,6 +157,7 @@ struct PlayableSource {
     qint64 connectionGeneration = 0;
     // Live identity of the resolved queue source, including unleased media.
     QString mediaPath, queueOccurrenceId;
+    quint64 timingAttempt = 0;
 };
 
 struct PlaybackSessionEvent;
@@ -171,9 +172,10 @@ public:
     virtual ~MediaResolver() = default;
     virtual Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) = 0;
     virtual Async::RequestId resolve(const Track &track, ResolvePurpose purpose,
-                                     const QualityPolicy &policy, Done done)
+                                     const QualityPolicy &policy, Done done, quint64 timingAttempt = 0)
     {
         Q_UNUSED(policy);
+        Q_UNUSED(timingAttempt);
         return resolve(track, purpose, std::move(done));
     }
     virtual std::shared_ptr<const ServiceRoutingTable> serviceRouting() const { return nullptr; }

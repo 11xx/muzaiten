@@ -4,6 +4,10 @@
 
 ### Performance
 
+- An opt-in playback trace times a track from its play request through
+  resolution, durable admission, HTTP delivery, preroll and the first buffer
+  rendered by the audio sink. [Capture a cold and repeat play](docs/cli.md#time-playback-from-request-to-first-sound).
+
 - The desktop opens navigation and menus before storage recovery and queue
   restoration. The source index can reopen its validated on-disk projection,
   and extension queue rows reuse prepared identity lookups.

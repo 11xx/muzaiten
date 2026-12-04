@@ -103,6 +103,18 @@ class E1bFixture:
         emit({"type": "reply", "id": req_id, "error": err})
 
     def handle_resolve(self, req_id: int, params: dict) -> None:
+        if self.fault == "timing":
+            if os.environ.get("MUZAITEN_PLAYBACK_TIMING") == "1":
+                stamp = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000
+                line = f"playback {stamp // 1000}.{stamp % 1000:03d} ext:{self.args.id} {req_id} received 1"
+                sys.stderr.write("private-stderr-canary\nplayback https://private-stderr-canary\n")
+                sys.stderr.write("x" * 8192 + line + "\n" + line[:12])
+                sys.stderr.flush()
+                time.sleep(0.015)
+                sys.stderr.write(line[12:] + "\n")
+            else:
+                sys.stderr.write(f"playback 0.000 ext:{self.args.id} {req_id} disabled 1\n")
+            sys.stderr.flush()
         append_jsonl(self.state_dir / "resolves.jsonl", params)
         item = params.get("item", "")
         occurrence = params.get("occurrence", "")

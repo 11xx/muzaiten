@@ -33,7 +33,7 @@ public:
     bool stopping() const { return m_stopping; }
     bool running() const;
     bool idle() const;
-    void request(Async::RequestId id, QString method, QJsonObject params, int timeoutMs, Reply done);
+    void request(Async::RequestId id, QString method, QJsonObject params, int timeoutMs, Reply done, quint64 timingAttempt = 0);
     void cancel(Async::RequestId id);
     void retireConnection(const ExtensionConnectionRef &connection);
     bool sendEvent(qint64 sequence, const QJsonObject &data);
@@ -53,12 +53,16 @@ private:
         qint64 deadline = 0;
         bool sent = false;
         Reply done;
+        quint64 timingAttempt = 0;
     };
     ExtensionManifest m_manifest;
     QString m_data, m_state, m_cache;
     QProcess *m_process = nullptr;
     QTimer m_timer;
     QByteArray m_input;
+    QByteArray m_stderrLine;
+    bool m_dropStderrLine = false;
+    void readTimingOutput();
     QHash<qint64, Pending> m_pending;
     QHash<qint64, std::shared_ptr<Incoming>> m_incoming;
     QHash<qint64, qint64> m_incomingRetired;
@@ -69,7 +73,7 @@ private:
     qint64 m_nextId = 0, m_helloDeadline = 0;
     bool m_ready = false, m_stopping = false, m_failureReported = false;
     bool m_readScheduled = false;
-    bool send(const QJsonObject &message);
+    bool send(const QJsonObject &message, qint64 resolveWireId = 0);
     void readOutput();
     void receive(const QJsonObject &message, qsizetype lineBytes);
     void tick();

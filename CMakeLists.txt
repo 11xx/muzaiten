@@ -268,6 +268,7 @@ set(MUZAITEN_SOURCES
     src/playback/AudioDeviceControl.cpp
     src/playback/DirectDeviceResolver.cpp
     src/playback/GStreamerPlaybackBackend.cpp
+    src/playback/GstPlaybackTiming.cpp
     src/playback/OutputEndpointMonitor.cpp
     src/playback/PipeWireStreamWatch.cpp
     src/playback/PlaybackProfileJson.cpp
@@ -700,6 +701,7 @@ set(MUZAITEN_PLAYBACK_SOURCES
     src/playback/DirectDeviceResolver.cpp
     src/playback/DirectDeviceResolver.h
     src/playback/GStreamerPlaybackBackend.cpp
+    src/playback/GstPlaybackTiming.cpp
     src/playback/OutputEndpointMonitor.cpp
     src/playback/OutputEndpointMonitor.h
     src/playback/PipeWireStreamWatch.cpp

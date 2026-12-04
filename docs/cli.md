@@ -50,6 +50,57 @@ is unavailable, `exec_origin` carries a zero success flag and subsequent
 times start at entry to `main`. An existing instance produces
 `existing_instance_raised` and handles the window in its own process.
 
+## Time playback from request to first sound
+
+Quit Muzaiten so the next process owns playback. Start a capture in Bash,
+activate a service track that has not played in this session, and wait until
+it plays. Activate the **same queue row** again to capture a repeat with
+the helper still running. Quit to finish the capture.
+
+```bash
+MUZAITEN_PLAYBACK_TIMING=1 muzaiten 2> >(grep '^playback ' > playback.log)
+```
+
+Each line contains `playback`, milliseconds on Linux's shared
+`CLOCK_MONOTONIC` clock, the process (`host` or `ext:<extension id>`), a
+correlation token, a stage name, and a success flag (`1` or `0`).
+The host passes the switch to each helper and forwards complete timing
+records from its stderr.
+Sort by timestamp when reading across processes, since a pipe can delay
+delivery. This command also prints the gap in milliseconds from the
+preceding record. Restrict the comparison to the tokens for one attempt
+when several requests overlap.
+
+```sh
+LC_ALL=C sort -s -k2,2n playback.log |
+  LC_ALL=C awk '{printf "%9.3f ms  %s\n", NR == 1 ? 0 : $2 - last, $0; last = $2}'
+```
+
+| Host stage | What the timestamp measures |
+| --- | --- |
+| `play-request` | The player receives a track start or a Next or Previous command. Queue activation, MPRIS and IPC reach the same player. Each attempt has its own `attempt-N`. |
+| `resolve-link` | `attempt-N/ext:<extension id>/<wire id>` associates the attempt with a specific helper and its decimal `media.resolve` request ID. IDs are local to the helper process. |
+| `resolve-dispatch`, `resolve-reply` | The host queues the request on the protocol pipe, then processes its reply or terminal failure. Both stages carry the wire ID. |
+| `lease-link`, `handle-accepted` | An accepted gateway lease links `attempt-N/lease-<digest>` to the helper's gateway stages. The digest is the first 16 lowercase hex digits of SHA-256 over the UTF-8 protocol lease ID. The player accepts the resolved source for this occurrence. |
+| `durable-start-submitted`, `durable-start-committed` | The player submits the playback start for durable reporting and receives the storage result. These stages apply when the extension requires admission. |
+| `backend-open` | GStreamer begins opening the selected source. |
+| `source-headers`, `source-first-buffer` | The HTTP source reports its response headers and pushes its first encoded buffer. A successful HTTP status is 2xx. |
+| `preroll` | The pipeline reaches PAUSED from READY with the first decoded data prepared. |
+| `first-audio-rendered` | The first buffer push returns from the audio sink with an increased render count. This measures software rendering. The sound server and hardware can add latency before the listener hears the sample. |
+
+Subtract `resolve-dispatch` from `resolve-reply` for resolution time.
+Subtract `handle-accepted` from `backend-open` for host admission and
+opening work. Compare the helper's upstream first byte with
+`source-first-buffer` to see gateway delivery time. From there to
+`first-audio-rendered` includes demux, decoding, preroll and sink
+synchronization. For cold versus repeat, compare `play-request` to
+`first-audio-rendered` for each attempt and then compare individual gaps.
+
+Local files skip HTTP and extension stages. Paused starts can reach
+`preroll` and wait there until resumed. An open that ends before rendering
+records its first outstanding stage with a zero. A capture ending while a
+request is still open ends at the last observed stage.
+
 ## Inspect a legacy library
 
 The desktop offers **Settings → Legacy library adoption…** for ordinary and

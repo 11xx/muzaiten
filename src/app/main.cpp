@@ -2,6 +2,7 @@
 #include "core/AllocatorTuning.h"
 #include "core/ThreadGuard.h"
 #include "core/StartupTiming.h"
+#include "core/PlaybackTiming.h"
 
 #include <QFile>
 #include <QEvent>
@@ -49,6 +50,7 @@ bool startTiming(StartupTiming::Clock::time_point main)
     }
     close(sink);
     StartupTiming::descriptor = output;
+    PlaybackTiming::descriptor = output;
     bool valid = false;
     const auto ns = qgetenv("MUZAITEN_START_NS").toLongLong(&valid);
     qunsetenv("MUZAITEN_START_NS");

@@ -158,7 +158,7 @@ public:
     // -- transport ---------------------------------------------------------
     void playAt(int index, bool notifyScrobbler = true, bool startPaused = false,
                 bool explicitJump = false, bool userInitiated = true,
-                ResolvePurpose purpose = ResolvePurpose::Play);
+                ResolvePurpose purpose = ResolvePurpose::Play, quint64 timingAttempt = 0);
     void next();
     void previous();
     void togglePlayPause();
@@ -332,6 +332,7 @@ private:
     int pickShuffleIndex();
     enum class InjectedAdmission { Started, Deferred, Skipped, Declined };
     struct PendingInjectedServiceStart {
+        quint64 timingAttempt = 0;
         Track occurrence;
         bool radioPick = false;
         bool userInitiated = false;
@@ -344,12 +345,12 @@ private:
         QString routedConnectionId;
     };
     InjectedAdmission applyInjectedAutoNext(AutoNext next, bool userInitiated, bool recordHistory,
-                                            bool endSessionAsSkipped, bool enterSkipCascade);
+                                            bool endSessionAsSkipped, bool enterSkipCascade, quint64 timingAttempt = 0);
     bool isPendingInjectedServiceCurrent(quint64 generation, const QString &occurrenceId) const;
     void clearMatchingPendingInjectedServiceStart(quint64 generation, const QString &occurrenceId);
     void cancelPendingInjectedServiceStart();
     InjectedAdmission startInjectedExtensionTrack(const Track &track, bool radioPick, bool userInitiated,
-                                                  bool recordHistory, bool endSessionAsSkipped);
+                                                  bool recordHistory, bool endSessionAsSkipped, quint64 timingAttempt);
     void resolvePendingInjectedServiceStart(PendingInjectedServiceStart pending,
                                             const std::shared_ptr<InjectedAdmission> &syncOutcome = {});
     void admitPendingInjectedServiceStart(PendingInjectedServiceStart pending, PlayableSource source,
@@ -359,10 +360,10 @@ private:
                                                  const PlaybackSessionEvent *durableStart);
     void commitInjectedLocalTrack(const Track &track, const QString &playbackPath,
                                   bool notifyScrobbler, bool startPaused, bool userInitiated,
-                                  bool recordHistory, const PlaybackStartPlan &plan);
+                                  bool recordHistory, const PlaybackStartPlan &plan, quint64 timingAttempt = 0);
     bool applyAutoNext(const AutoNext &next, bool userInitiated,
                        ResolvePurpose purpose = ResolvePurpose::Play,
-                       bool endSessionAsSkipped = false);
+                       bool endSessionAsSkipped = false, quint64 timingAttempt = 0);
     void markVisited(int index);
     void pushHistory(int index);
     // Records a forward auto-advance from `fromIndex` to `toIndex`: pushes the
@@ -372,7 +373,7 @@ private:
     // Navigates to `index` as an internal shuffle jump (Previous retrace / Next
     // replay): always collapses the play-next region so the rows skipped over
     // aren't badged, but keeps the shuffle forward trail intact.
-    void playShuffleJump(int index);
+    void playShuffleJump(int index, quint64 timingAttempt);
     // A user-selected track starts a fresh no-repeat shuffle bucket from that
     // row, but keeps back navigation meaningful by preserving history and
     // adding the row we left as the immediate Previous target.
@@ -381,9 +382,9 @@ private:
 
     void consumePendingStagedStart();
     void playCurrent(bool notifyScrobbler, bool startPaused, bool stagedStart = false,
-                     ResolvePurpose purpose = ResolvePurpose::Play);
+                     ResolvePurpose purpose = ResolvePurpose::Play, quint64 timingAttempt = 0);
     void startTrack(Track track, const QString &playbackPath, bool notifyScrobbler,
-                    bool startPaused, const PlaybackStartPlan &plan);
+                    bool startPaused, const PlaybackStartPlan &plan, quint64 timingAttempt = 0);
     void startResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
                             bool startPaused, const PlaybackStartPlan &plan, bool stagedStart = false,
                             const PlaybackSessionEvent *durableStart = nullptr);
@@ -471,6 +472,7 @@ private:
         bool notifyScrobbler;
         bool startPaused;
         bool stagedStart;
+        quint64 timingAttempt = 0;
     };
     struct RouteWait {
         enum class Kind { PlayAt, PlayCurrent, AutoNext, StagedAutoNext, PreviousLinear, PreviousShuffle, NextLinear };
@@ -565,6 +567,7 @@ private:
         bool userInitiated = false;
         bool recordHistory = true;
         quint64 providerRevision = 0;
+        quint64 timingAttempt = 0;
     };
     PendingDsdTakeover m_pendingDsdTakeover;
     std::optional<PendingInjectedServiceStart> m_pendingInjectedServiceStart;

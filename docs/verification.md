@@ -40,6 +40,24 @@ the same reader. It reports cold artist latency and peak process RSS. Its
 SQLite trace checks zero hydrated media rows for summaries and exactly two
 for the warm release read.
 
+### Streaming playback timing
+
+The `test_playback_timing` CTest captures a mock extension through the
+production protocol transport and GStreamer. It checks disabled output,
+private stderr filtering, request and lease joins, sink render, a refused
+redirect, and headers followed by a held response body.
+
+For a cross-project check, supply an explicitly built YTM helper and its
+matching manifest. The caller serves generated Opus audio and synthetic
+InnerTube responses on private loopback. It approves the helper in the test
+profile, queues the synthetic row, starts it through IPC, and replays it
+through MPRIS. Both attempts must reach the sink in stage order.
+
+```sh
+tools/test-session build python3 -IB tests/check_ytm_playback_timing.py \
+  build /path/to/built/muzaiten-ytm /path/to/org.muzaiten.ytm.extension.json
+```
+
 ### Desktop startup
 
 Both startup checks launch the desktop against 1,500 synthetic recordings. A

@@ -12,6 +12,7 @@
 #include <atomic>
 #include <vector>
 
+class GstPlaybackTiming;
 class OutputEndpointMonitor;
 class PipeWireStreamWatch;
 
@@ -29,6 +30,7 @@ public:
     ~GStreamerPlaybackBackend() override;
 
     void setProfile(const PlaybackProfile &profile) override;
+    void setTimingAttempt(quint64 attempt) override { m_nextTimingAttempt = attempt; }
     void play(const QUrl &url) override;
     void loadPaused(const QUrl &url) override;
     void prepareNext(const QUrl &url) override;
@@ -79,6 +81,10 @@ private:
     // live, builds the DSD passthrough graph for |url|, and drives it to target.
     void playDsd(const QUrl &url, State targetState);
 
+    quint64 m_nextTimingAttempt = 0;
+    std::unique_ptr<GstPlaybackTiming> m_timing;
+    void observeOpen(GstElement *sink, bool network);
+    void failPendingTimingOpen();
     void rebuildPipeline();
     bool configureSink();
     void releaseAudioSink();
