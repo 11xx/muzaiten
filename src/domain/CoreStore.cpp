@@ -6014,7 +6014,7 @@ bool accountOwnsSubject(const Database &db, std::string_view extension, std::str
 
         if (version >= assertionSchemaVersion) {
             Query idLinks(db, R"(SELECT 1 FROM link_key
-                WHERE from_rid=?1 AND relation='identified-by' AND state IN (2, 3) LIMIT 1)", *memberRid);
+                WHERE from_rid=?1 AND relation='identified-by' AND state IN (1, 3, 4) LIMIT 1)", *memberRid);
             if (idLinks.next()) return false;
 
             std::set<RowId> targets;

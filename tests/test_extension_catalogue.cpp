@@ -16451,6 +16451,33 @@ for raw in sys.stdin:
                 QVERIFY(evs);
                 acct2PrivBefore = evs->size();
             }
+            {
+            auto rejectedIdLink = md::object();
+            md::setMember(rejectedIdLink, "id", md::stringValue(md::TypeId::mint("link").format()));
+            md::setMember(rejectedIdLink, "from", md::stringValue(cat2->observation->subject));
+            md::setMember(rejectedIdLink, "to", md::stringValue("isrc:GBARL9300135"));
+            md::setMember(rejectedIdLink, "relation", md::stringValue("identified-by"));
+            md::setMember(rejectedIdLink, "state", md::stringValue("rejected"));
+            md::setMember(rejectedIdLink, "supersedes", md::Value{md::Value::Array{}});
+            md::setMember(rejectedIdLink, "at", md::Value{std::uint64_t{1000}});
+            md::setMember(rejectedIdLink, "origin", md::stringValue(writerOrigin));
+            domain::AdmitCatalogue rejectedIdBatch;
+            rejectedIdBatch.origin = writerOrigin;
+            rejectedIdBatch.records.push_back({md::RecordKind::Link, md::encodeRecord(rejectedIdLink)});
+            const auto rejectedIdRes = submitSync({QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+                                               std::move(rejectedIdBatch), {}});
+            QVERIFY2(rejectedIdRes.has_value(), rejectedIdRes ? "" : rejectedIdRes.error().detail.c_str());
+            // A rejected identifier is not public evidence: the account still owns the subject.
+            const auto afterReject = submitSync({"after-reject", *directPrep2, {}});
+            QVERIFY2(afterReject && afterReject->observation, afterReject ? "" : afterReject.error().detail.c_str());
+            QVERIFY2(!afterReject->observation->evidence.empty(), "Rejected identifier suppressed account-only metadata");
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto evs = core->evidenceFor(cat2->observation->subject, "private-metadata/1", 10);
+            QVERIFY(evs);
+            QVERIFY(evs->size() > acct2PrivBefore);
+            acct2PrivBefore = evs->size();
+            }
             const auto &saFrom = cat0->observation->subject < cat2->observation->subject
                 ? cat0->observation->subject : cat2->observation->subject;
             const auto &saTo = cat0->observation->subject < cat2->observation->subject
