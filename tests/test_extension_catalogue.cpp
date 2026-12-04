@@ -18,6 +18,7 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "player/PlayerCore.h"
+#include "runtime/LocalCatalogue.h"
 #include "runtime/QueueSession.h"
 #include "reco/RadioSession.h"
 #include "scrobble/LastFmApi.h"
@@ -12663,6 +12664,363 @@ for raw in sys.stdin:
             QVERIFY(fields);
             QCOMPARE(QString::fromStdString(std::string(md::textMember(*fields, "title"))), u"99887766"_s);
             QVERIFY(md::member(*fields, "duration_ms") == nullptr);
+        }
+    }
+
+    void privateSaveRefreshesDisplayAcrossQueueMirrorAndPlaylistInput()
+    {
+        using namespace Qt::Literals::StringLiterals;
+        using namespace muzaiten;
+        using namespace ExtensionCatalogue;
+        namespace md = muzaiten::musicdata;
+
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+        const auto restoreEnv = qScopeGuard([] {
+            qunsetenv("MUZAITEN_STATE_ROOT");
+        });
+
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        const QString binDir = stateRoot.filePath(u"bin"_s);
+        QVERIFY(QDir().mkpath(extDir) && QDir().mkpath(binDir));
+
+        const QString wavPath = stateRoot.filePath(u"silence.wav"_s);
+        {
+            QFile wav(wavPath);
+            QVERIFY(wav.open(QIODevice::WriteOnly));
+            constexpr quint32 sampleRate = 8000;
+            constexpr quint32 dataSize = sampleRate * 2 * 1;
+            QByteArray header;
+            QDataStream ds(&header, QIODevice::WriteOnly);
+            ds.setByteOrder(QDataStream::LittleEndian);
+            header.append("RIFF");
+            ds << quint32(36 + dataSize);
+            header.append("WAVEfmt ");
+            ds << quint32(16) << quint16(1) << quint16(1) << sampleRate << quint32(sampleRate * 2)
+               << quint16(2) << quint16(16);
+            header.append("data");
+            ds << dataSize;
+            wav.write(header);
+            wav.write(QByteArray(dataSize, '\0'));
+        }
+
+        const QString extId = u"example.save.refresh"_s;
+        const QString filledTitle = u"Account Filled Title"_s;
+        const QString helperPath = QDir(binDir).filePath(u"save-refresh-helper.py"_s);
+        const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
+import json, pathlib, sys
+wav_uri = pathlib.Path(%1).as_uri()
+ext_id = %2
+def emit(msg):
+    msg["v"] = 1
+    sys.stdout.write(json.dumps(msg, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+binding = {}
+next_req = 1
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": ext_id, "version": "1.0"}, "capabilities": msg["granted"]})
+        rid = next_req; next_req += 1
+        emit({"type": "request", "id": rid, "method": "connections.open",
+              "params": {"account": "acct-save", "name": "Account Save"}, "deadline_ms": 4000})
+    elif t == "event":
+        emit({"type": "ack", "seq": msg["seq"]})
+    elif t == "reply":
+        if "result" in msg and "connection" in msg["result"]:
+            binding = msg["result"]
+            for cap in ("media.resolve", "catalogue"):
+                emit({"type": "notify", "name": "status",
+                      "data": {**binding, "capability": cap, "state": "ready"}})
+    elif t == "request":
+        rid = msg["id"]
+        m = msg.get("method", "")
+        if m == "media.resolve":
+            emit({"type": "reply", "id": rid, "result": {
+                **binding,
+                "handle": {"url": wav_uri, "expires_at_ms": 4102444800000, "report_context": {}},
+                "metadata": {
+                    "title": "Account Filled Title",
+                    "artist": "Account Filled Artist",
+                    "duration_ms": 222000,
+                },
+            }})
+        else:
+            emit({"type": "reply", "id": rid, "error": {**binding, "code": "unknown_method"}})
+)PY").arg(QString::fromUtf8(QJsonDocument(QJsonArray{wavPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1),
+          QString::fromUtf8(QJsonDocument(QJsonArray{extId}).toJson(QJsonDocument::Compact)).mid(1).chopped(1)).toUtf8();
+        {
+            QFile sf(helperPath);
+            QVERIFY(sf.open(QIODevice::WriteOnly));
+            QCOMPARE(sf.write(script), script.size());
+            QVERIFY(sf.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, extId}, {u"version"_s, u"1.0"_s},
+                {u"executable"_s, helperPath}, {u"args"_s, QJsonArray{}},
+                {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s, u"media.resolve"_s}},
+                {u"optional_capabilities"_s, QJsonArray{capability}},
+                {u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"recording"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}, {u"playable"_s, true}}},
+                }},
+            };
+            QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+        }
+
+        const auto stores = StoreGeneration::select();
+        const auto gen = domain::GenerationId::mint();
+        const auto corePath = domain::CorePath::checked(stores.profile(), gen);
+        const auto historyPath = domain::HistoryPath::checked(stores.profile(), gen);
+        QVERIFY(corePath && historyPath);
+        {
+            std::optional<domain::CoreResult<void>> ready;
+            domain::DomainCoordinator seed(*historyPath, domain::DomainOpen::InitializePair,
+                [&](auto r) { ready = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return ready.has_value(); }) && *ready);
+            bool closed = false;
+            seed.close([&] { closed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return closed; }));
+        }
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+        auto &app = runtime.core();
+        auto &host = *app.extensionHost();
+        auto &player = *app.player();
+        auto *qs = app.queueSession();
+        QVERIFY(QTest::qWaitFor([&] {
+            return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+        }));
+        QVERIFY2(host.setEnabled(extId, true, false, {capability}), qPrintable(host.lastError()));
+        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] {
+            for (const auto &st : host.extensions()) {
+                if (st.id != extId) continue;
+                const bool catReady = std::ranges::any_of(st.readiness, [](const auto &r) {
+                    return r.capability == capability && r.state == ExtensionReadiness::State::Ready;
+                });
+                const bool connReady = std::ranges::any_of(st.connections, [](const auto &c) {
+                    return c.connected && !c.retired;
+                });
+                if (catReady && connReady) return true;
+            }
+            return false;
+        }));
+
+        auto flushQueue = [&] {
+            bool done = false;
+            bool ok = false;
+            qs->flushCoreQueue([&](bool saved) { ok = saved; done = true; });
+            QVERIFY(QTest::qWaitFor([&] { return done; }));
+            QVERIFY(ok);
+        };
+
+        Track pubRow;
+        pubRow.path = MediaRef{extId, u"SaveRefresh1"_s}.toUri();
+        pubRow.extensionListing = TrackListingIdentity{
+            .service = u"youtube"_s, .key = u"SaveRefresh1"_s,
+            .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
+        };
+
+        // 1. Live in-place save: save empty occurrence to Core, play to fill display in place on
+        //    the same queueOccurrenceId, then save again; fingerprint must trigger ReplaceCurrentQueue
+        //    and refresh display in Core.
+        player.resetQueue({pubRow});
+        qs->saveQueueState();
+        flushQueue();
+        QString firstOccId;
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto cur = core->currentQueue();
+            QVERIFY(cur && *cur && (*cur)->occurrences.size() == 1);
+            const auto &body = (*cur)->occurrences.front().body;
+            firstOccId = QString::fromStdString(std::string(md::textMember(body, "id")));
+            const auto *disp = md::member(body, "display");
+            QVERIFY(disp);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*disp, "title"))), QString{});
+            const auto *dur = md::get<std::uint64_t>(md::member(*disp, "duration_ms"));
+            QCOMPARE(dur ? *dur : 1, std::uint64_t{0});
+        }
+
+        player.playAt(0);
+        QVERIFY(QTest::qWaitFor([&] {
+            return !player.queue().isEmpty() && player.queue().first().title == filledTitle
+                && player.queue().first().durationMs == 222000;
+        }));
+        const Track playingPub = player.queue().first();
+        QCOMPARE(playingPub.queueOccurrenceId, firstOccId);
+
+        qs->saveQueueState();
+        flushQueue();
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto cur = core->currentQueue();
+            QVERIFY(cur && *cur && (*cur)->occurrences.size() == 1);
+            const auto &body = (*cur)->occurrences.front().body;
+            const auto *disp = md::member(body, "display");
+            QVERIFY(disp);
+            const auto *dur = md::get<std::uint64_t>(md::member(*disp, "duration_ms"));
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*disp, "title"))), filledTitle);
+            QCOMPARE(dur ? *dur : 0, std::uint64_t{222000});
+        }
+
+        // 2. Restored existing queueOccurrenceBody with empty display: saving after playback fills
+        //    display must overwrite the old empty display in Core.
+        {
+            const auto oldSnap = QueueSession::snapshotTrackToJson(pubRow, true, true);
+            Track nowPlayed = playingPub;
+            nowPlayed.queueOccurrenceBody = QueueSession::snapshotTrackFromJson(oldSnap).queueOccurrenceBody;
+            QVERIFY(!nowPlayed.queueOccurrenceBody.isEmpty());
+            player.resetQueue({nowPlayed});
+            qs->saveQueueState();
+            flushQueue();
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto cur = core->currentQueue();
+            QVERIFY(cur && *cur && (*cur)->occurrences.size() == 1);
+            const auto &body = (*cur)->occurrences.front().body;
+            const auto *disp = md::member(body, "display");
+            QVERIFY(disp);
+            const auto *dur = md::get<std::uint64_t>(md::member(*disp, "duration_ms"));
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*disp, "title"))), filledTitle);
+            QCOMPARE(dur ? *dur : 0, std::uint64_t{222000});
+        }
+
+        // 3. Core playlist mirror: applying a played track onto a backing playlist whose existing
+        //    occurrence had empty display updates that occurrence in place.
+        {
+            QVERIFY(qs->forkQueueAsNewPlaylist(u"Empty Mirror"_s, {pubRow}));
+            flushQueue();
+            QString plCoreId;
+            QString plOccId;
+            {
+                const auto core = domain::CoreStore::open(*corePath);
+                QVERIFY(core);
+                const auto lists = core->playlists();
+                QVERIFY(lists);
+                for (const auto &p : *lists) {
+                    if (md::textMember(p.header, "name") == "Empty Mirror")
+                        plCoreId = QString::fromStdString(std::string(md::textMember(p.header, "playlist")));
+                }
+                QVERIFY(!plCoreId.isEmpty());
+                const auto occs = core->playlistOccurrences(plCoreId.toStdString());
+                QVERIFY(occs && occs->size() == 1);
+                plOccId = QString::fromStdString(std::string(md::textMember(occs->front().body, "id")));
+                const auto *disp = md::member(occs->front().body, "display");
+                QVERIFY(disp);
+                QCOMPARE(QString::fromStdString(std::string(md::textMember(*disp, "title"))), QString{});
+                const auto *dur = md::get<std::uint64_t>(md::member(*disp, "duration_ms"));
+                QCOMPARE(dur ? *dur : 1, std::uint64_t{0});
+            }
+            qs->setQueueIdentity(qs->queueId(), u"playlist"_s, 0, u"Empty Mirror"_s, plCoreId);
+            Track mirrored = playingPub;
+            mirrored.queueOccurrenceId = plOccId;
+            QVERIFY(qs->applyTracksToBackingPlaylist({mirrored}));
+            flushQueue();
+            {
+                const auto core = domain::CoreStore::open(*corePath);
+                QVERIFY(core);
+                const auto occs = core->playlistOccurrences(plCoreId.toStdString());
+                QVERIFY(occs && occs->size() == 1);
+                QCOMPARE(QString::fromStdString(std::string(md::textMember(occs->front().body, "id"))), plOccId);
+                const auto *disp = md::member(occs->front().body, "display");
+                QVERIFY(disp);
+                const auto *dur = md::get<std::uint64_t>(md::member(*disp, "duration_ms"));
+                QCOMPARE(QString::fromStdString(std::string(md::textMember(*disp, "title"))), filledTitle);
+                QCOMPARE(dur ? *dur : 0, std::uint64_t{222000});
+            }
+        }
+
+        // 4. Legacy playlist mirror: applying a played track onto a legacy PlaylistDatabase row
+        //    with empty snapshots refreshes the existing item in place.
+        {
+            Database legacyDb(u"legacy-mirror-lib"_s);
+            QVERIFY(legacyDb.open(stateRoot.filePath(u"legacy-lib.sqlite"_s)));
+            PlaylistDatabase legacyPlaylists(u"legacy-mirror-pl"_s);
+            QVERIFY(legacyPlaylists.open(stateRoot.filePath(u"legacy-pl.sqlite"_s)));
+            SettingsStore legacyState(stateRoot.filePath(u"legacy-state.sqlite"_s));
+            QVERIFY(legacyState.isOpen());
+            QueueSession legacySession(player, legacyDb, legacyPlaylists, legacyState, nullptr, true);
+
+            const qint64 legacyPlId = legacyPlaylists.createPlaylist(u"Legacy Empty"_s);
+            QVERIFY(legacyPlId > 0);
+            PlaylistItem seed;
+            seed.trackPath = pubRow.path;
+            seed.titleSnapshot = {};
+            seed.artistSnapshot = {};
+            seed.albumSnapshot = {};
+            seed.durationMs = 0;
+            seed.status = PlaylistItemStatus::Matched;
+            const qint64 existingId = legacyPlaylists.addItem(legacyPlId, seed);
+            QVERIFY(existingId > 0);
+
+            legacySession.setQueueIdentity(u"legacy-q"_s, u"playlist"_s, legacyPlId, u"Legacy Empty"_s);
+            QVERIFY(legacySession.applyTracksToBackingPlaylist({playingPub}));
+            const auto afterItems = legacyPlaylists.items(legacyPlId);
+            QCOMPARE(afterItems.size(), 1);
+            QCOMPARE(afterItems.first().id, existingId);
+            QCOMPARE(afterItems.first().titleSnapshot, filledTitle);
+            QCOMPARE(afterItems.first().durationMs, qint64{222000});
+        }
+
+        // 5. LocalCatalogue::playlistInput (!isNew && !replaceMatch): refreshes empty display in
+        //    coreBody while preserving existing non-display fields, and keeps non-empty display
+        //    when given empty snapshots.
+        {
+            auto origBody = md::object();
+            auto origDisp = md::object();
+            md::setMember(origDisp, "title", md::stringValue(""));
+            md::setMember(origDisp, "artist", md::stringValue(""));
+            md::setMember(origDisp, "album", md::stringValue(""));
+            md::setMember(origDisp, "duration_ms", md::Value{std::uint64_t{0}});
+            md::setMember(origBody, "display", std::move(origDisp));
+            md::setMember(origBody, "recording", md::stringValue("recording_01H00000000000000000000001"));
+            md::setMember(origBody, "status", md::stringValue("resolved"));
+            const auto origBytes = md::encodeRecord(origBody);
+
+            PlaylistItem filledItem;
+            filledItem.coreBody = QByteArray(reinterpret_cast<const char *>(origBytes.data()),
+                                             static_cast<qsizetype>(origBytes.size()));
+            filledItem.titleSnapshot = filledTitle;
+            filledItem.artistSnapshot = u"Filled Artist"_s;
+            filledItem.albumSnapshot = u"Filled Album"_s;
+            filledItem.durationMs = 222000;
+            const auto refreshed = LocalCatalogue::playlistInput(filledItem, false, false);
+            const auto refreshedBody = md::decodeRecord(refreshed.body);
+            const auto *refDisp = md::member(refreshedBody, "display");
+            QVERIFY(refDisp);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*refDisp, "title"))), filledTitle);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*refDisp, "artist"))), u"Filled Artist"_s);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*refDisp, "album"))), u"Filled Album"_s);
+            const auto *refDur = md::get<std::uint64_t>(md::member(*refDisp, "duration_ms"));
+            QCOMPARE(refDur ? *refDur : 0, std::uint64_t{222000});
+            QCOMPARE(md::textMember(refreshedBody, "recording"), std::string_view("recording_01H00000000000000000000001"));
+            QCOMPARE(md::textMember(refreshedBody, "status"), std::string_view("resolved"));
+
+            // Empty snapshot fields must not erase an already populated display.
+            PlaylistItem emptyEdit;
+            emptyEdit.coreBody = QByteArray(reinterpret_cast<const char *>(refreshed.body.data()),
+                                            static_cast<qsizetype>(refreshed.body.size()));
+            const auto preserved = LocalCatalogue::playlistInput(emptyEdit, false, false);
+            const auto preservedBody = md::decodeRecord(preserved.body);
+            const auto *presDisp = md::member(preservedBody, "display");
+            QVERIFY(presDisp);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*presDisp, "title"))), filledTitle);
+            const auto *presDur = md::get<std::uint64_t>(md::member(*presDisp, "duration_ms"));
+            QCOMPARE(presDur ? *presDur : 0, std::uint64_t{222000});
         }
     }
 };

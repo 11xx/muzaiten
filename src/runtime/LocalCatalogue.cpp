@@ -66,6 +66,26 @@ PlaylistOccurrenceInput playlistInput(const PlaylistItem &item, bool replaceMatc
             eraseMember(value, "connection");
             eraseMember(value, "source");
         }
+    } else {
+        auto *existingDisplay = editMember(value, "display");
+        if (!existingDisplay || !get<Value::Map>(existingDisplay)) {
+            auto display = object();
+            setText(display, "title", item.titleSnapshot);
+            setText(display, "artist", item.artistSnapshot);
+            setText(display, "album", item.albumSnapshot);
+            setMember(display, "duration_ms", Value{static_cast<std::uint64_t>(std::max<qint64>(0, item.durationMs))});
+            setMember(value, "display", std::move(display));
+        } else {
+            if (!member(*existingDisplay, "title")) setText(*existingDisplay, "title", QString{});
+            if (!member(*existingDisplay, "artist")) setText(*existingDisplay, "artist", QString{});
+            if (!member(*existingDisplay, "album")) setText(*existingDisplay, "album", QString{});
+            if (!member(*existingDisplay, "duration_ms")) setMember(*existingDisplay, "duration_ms", Value{std::uint64_t{0}});
+            if (!item.titleSnapshot.isEmpty()) setText(*existingDisplay, "title", item.titleSnapshot);
+            if (!item.artistSnapshot.isEmpty()) setText(*existingDisplay, "artist", item.artistSnapshot);
+            if (!item.albumSnapshot.isEmpty()) setText(*existingDisplay, "album", item.albumSnapshot);
+            if (item.durationMs > 0)
+                setMember(*existingDisplay, "duration_ms", Value{static_cast<std::uint64_t>(item.durationMs)});
+        }
     }
     if (isNew && !item.sourceText.isEmpty()) setText(value, "text", item.sourceText);
 
