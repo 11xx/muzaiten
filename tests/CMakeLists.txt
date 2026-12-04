@@ -3,6 +3,19 @@
 # same in every checkout, and the compiler cache shares it.
 set(QT_SKIP_DEFAULT_TESTCASE_DIRS TRUE)
 
+# Qt's -testability hook drives the normal desktop without linking a test driver into it.
+add_library(startup_navigation MODULE startup/BootNavigation.cpp)
+set_target_properties(startup_navigation PROPERTIES OUTPUT_NAME qttestability
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/startup")
+target_link_libraries(startup_navigation PRIVATE Qt6::Widgets Qt6::Test)
+set(boot_check "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/startup/check.py"
+    "${PROJECT_BINARY_DIR}" "$<TARGET_FILE:startup_navigation>")
+add_test(NAME test_startup_long_queue COMMAND ${boot_check} queue
+    --result "${PROJECT_BINARY_DIR}/startup-long-queue.json")
+add_test(NAME test_startup_idle_helper COMMAND ${boot_check} helper
+    --result "${PROJECT_BINARY_DIR}/startup-idle-helper.json")
+set_tests_properties(test_startup_long_queue test_startup_idle_helper PROPERTIES TIMEOUT 60)
+
 add_library(muzaiten_playback_qt STATIC
     ../src/playback/QtPlaybackBackend.cpp
     ../src/playback/QtPlaybackBackend.h

@@ -38,5 +38,8 @@ landing_witness(private-sharing "${Python3_EXECUTABLE}" -BE "${s}/musicdata/chec
 landing_witness(rating-publication ${py} "${s}/scanner/check_rating_publication.py" test_domain_source_index --landing)
 landing_witness(export-collision test_file_publish refusesDestinationAppearingBeforePublication fallbackFailureKeepsForeignReplacement)
 
+landing_witness(startup-navigation ${py} "${s}/startup/check.py" "${CMAKE_BINARY_DIR}"
+    startup_navigation queue --samples 1 --result "${CMAKE_BINARY_DIR}/landing-startup.json")
+
 get_property(rows GLOBAL PROPERTY MUZAITEN_WITNESSES)
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/landing-witnesses.tsv" CONTENT "${rows}")

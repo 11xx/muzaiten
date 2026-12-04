@@ -48,6 +48,22 @@ class StartupStorageTest(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), b"invalid SQLite database")
                 self.assertEqual({p.relative_to(root).as_posix() for p in root.rglob("*.sqlite")}, {relative})
 
+    def test_timing_records_hide_refused_profile_paths(self):
+        with tempfile.TemporaryDirectory(prefix="private-startup-fixture-") as tmp:
+            library = Path(tmp) / STORES["library"]
+            library.parent.mkdir()
+            library.write_bytes(b"invalid SQLite database")
+            env = dict(os.environ, MUZAITEN_STATE_ROOT=tmp, MUZAITEN_STARTUP_TIMING="1")
+            env.pop("MUZAITEN_START_NS", None)
+            result = subprocess.run([APP], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn(tmp, result.stderr)
+            records = result.stderr.splitlines()
+            self.assertEqual(records[0], "startup exec_origin 0.000 1")
+            self.assertTrue(any(row.startswith("startup preflight_library ") and row.endswith(" 0") for row in records))
+            for row in records:
+                self.assertRegex(row, r"^startup [a-z_]+ [0-9]+\.[0-9]{3} [01]$")
+
     def test_newer_formats_are_rejected_and_not_rewritten(self):
         for name, relative in STORES.items():
             with self.subTest(store=name), tempfile.TemporaryDirectory() as tmp:

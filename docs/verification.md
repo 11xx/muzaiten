@@ -18,6 +18,7 @@ times are recorded in the build directory in `landing-timings.tsv`.
 | --- | --- |
 | Profile selection and compatibility | The app or a CLI opens an escaped store before refusing it, or startup overwrites a future schema. |
 | Scan and library | A returning file restores a manually missing occurrence, a queue loses a repeated entry, or history collapses two plays. |
+| Desktop startup | A 12,000-row queue misses the first-frame or navigation deadline, or opens with missing rows. |
 | Playback | GStreamer presents, finishes or orders three tracks differently from the queue, or publishes the outgoing position for the successor. |
 | Extension account | Sign-in accepts a callback for the wrong interaction, or an unsuccessful acknowledgement clears retained reports. |
 | Core and History | A crash between commits leaves a partial operation or a retry duplicates it. |
@@ -38,6 +39,25 @@ count across the album summaries, and hydrates a two-track release through
 the same reader. It reports cold artist latency and peak process RSS. Its
 SQLite trace checks zero hydrated media rows for summaries and exactly two
 for the warm release read.
+
+### Desktop startup
+
+The `test_startup_long_queue` and `test_startup_idle_helper` checks start
+fresh desktop processes against 1,500 synthetic recordings. A Qt test driver
+observes the main window paint, presses and releases the visible Queue
+button, then verifies the active page and restored row count. Each timed
+launch has a 600 ms deadline for both frame and navigation, allowing for
+host load above the 400 ms interactive target.
+
+The first launch warms the private GStreamer registry and checks the
+operator timing trace. Three more launches measure ordinary startup. The
+helper check also uses a separate `strace` run to require zero executable
+opens for an unapproved 256 MiB helper. The JSON files in the build directory
+contain each sample and both medians. Run the checks with
+
+```sh
+tools/test-session build ctest --test-dir build -R '^test_startup_(long_queue|idle_helper)$' --output-on-failure
+```
 
 ### Optional Mahaf exchange
 
