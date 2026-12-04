@@ -2,6 +2,8 @@
 #include "core/StartupTiming.h"
 
 #include "app/ShutdownSignalGuard.h"
+
+#include <cstdlib>
 #include "app/DesktopControl.h"
 #include "core/Version.h"
 #include "ui/DesktopShell.h"
@@ -221,7 +223,7 @@ int MuzaitenApplication::run() try
         if (activeShell) activeShell->showWindow();
     });
     std::function<void()> start;
-    start = [this, &start, &result, &restarting, &generation, &adopting, &shutdownRequested, &activeShell, demoScreensDir] {
+    start = [this, &control, &start, &result, &restarting, &generation, &adopting, &shutdownRequested, &activeShell, demoScreensDir] {
         auto *shell = new DesktopShell(this);
         activeShell = shell;
         if (demoScreensDir.isEmpty()) {
@@ -233,7 +235,15 @@ int MuzaitenApplication::run() try
             }
         }
         connect(shell, &DesktopShell::legacyAdoptionRequested, this, [&adopting] { adopting = true; });
-        connect(shell, &DesktopShell::stopped, this, [this, shell, &start, &result, &restarting, &adopting, &shutdownRequested, &activeShell, &generation](bool clean) {
+        connect(shell, &DesktopShell::stopped, this, [this, shell, &control, &start, &result, &restarting, &adopting, &shutdownRequested, &activeShell, &generation](bool clean) {
+            if (!shell->isDrained()) {
+                const int failure = result == 0 ? 1 : result;
+                // The deadline expired with a live worker. Keep the profile
+                // lock and Qt globals alive until the kernel exits the process.
+                emit control.finished(failure);
+                StartupTiming::mark("desktop_exit", false);
+                std::_Exit(failure);
+            }
             if (activeShell == shell) {
                 activeShell.clear();
             }

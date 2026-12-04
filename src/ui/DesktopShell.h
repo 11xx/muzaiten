@@ -23,6 +23,7 @@ public:
     ~DesktopShell() override;
     CoreClient *client() const { return m_client; }
     MainWindow *window() const;
+    bool isDrained() const { return m_poolStopped; }
     void enableLegacyAdoption() { m_legacyAdoptionEnabled = true; }
     void start(const StoreGeneration &generation);
     void start(const StoreGeneration &generation, const muzaiten::domain::GenerationId &catalogue);
@@ -57,6 +58,7 @@ private:
     QTimer *m_shutdownTimer;
     QTimer *m_memoryTrimTimer;
     quint64 m_showGeneration = 0;
+    bool m_started = false;
     bool m_showWhenReady = true;
     bool m_creatingWindow = false;
     bool m_windowAttached = false;
@@ -70,6 +72,8 @@ private:
     bool m_writerStopped = false;
     bool m_artworkStopped = false;
     bool m_importDialogsStopped = false;
+    bool m_poolStopping = false;
+    bool m_poolStopped = false;
     bool m_clean = true;
     bool m_finished = false;
 };

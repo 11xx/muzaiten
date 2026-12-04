@@ -83,7 +83,10 @@ public:
             lane->target = new QObject;
             lane->target->moveToThread(lane->thread);
             QObject::connect(lane->thread, &QThread::finished, lane->target, &QObject::deleteLater);
-            QObject::connect(lane->thread, &QThread::finished, lane->thread, &QObject::deleteLater);
+            QObject::connect(lane->thread, &QThread::finished, lane->thread, [thread = lane->thread] {
+                thread->wait();
+                thread->deleteLater();
+            });
             lane->thread->start();
             m_lanes.push_back(std::move(lane));
         }

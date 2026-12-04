@@ -11,10 +11,11 @@
 #include "app/LegacyConversion.h"
 #include "app/LegacySource.h"
 #include <QCryptographicHash>
+#include <QFile>
 #include <QPointer>
 #include <QScopedValueRollback>
 #include <QTextStream>
-#include <QThreadPool>
+#include <QFutureWatcher>
 #include <cstring>
 
 #include "app/AppPaths.h"
@@ -452,8 +453,8 @@ QJsonArray reasonComponentsJson(const QList<TrackScorer::Component> &components)
 } // namespace
 
 AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *parent,
-    const muzaiten::domain::HistoryPath *selected)
-    : QObject(parent), m_stores(std::move(generation))
+    const muzaiten::domain::HistoryPath *selected, bool demo)
+    : QObject(parent), m_stores(std::move(generation)), m_demo(demo)
 {
     const auto *scanner = selected ? &selected->corePath() : nullptr;
     try {
@@ -882,12 +883,6 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     connect(m_player, &PlayerCore::playbackCleared, this, [this]() {
         m_currentPlayingSource.clear();
     });
-    connect(qApp, &QCoreApplication::aboutToQuit, m_playEventRecorder,
-            &PlayEventRecorder::flushSessionEnd);
-    connect(qApp, &QCoreApplication::aboutToQuit, this, [this]() {
-        saveRadioSessionState();
-    });
-
     m_listenBrainzHub = new ListenBrainzHub(this);
 
     m_lastFmThread = new QThread(this);
@@ -1061,7 +1056,7 @@ void AppCore::restoreQueueSession()
     restorePlaybackModes();
     if (m_player->queueIndex() >= 0)
         m_player->presentTrack(m_player->queue().at(m_player->queueIndex()));
-    if (qApp->property("muzaiten.demoScreensDir").toString().isEmpty()) {
+    if (!m_demo) {
         restoreSavedPlayback();
         maybeRestoreRadioSession();
     }
@@ -1092,6 +1087,12 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
 {
     if (m_shutdownStarted) return;
     m_shutdownStarted = true;
+    if (const QByteArray markerPath = qgetenv("MUZAITEN_TEST_QUEUE_REFRESH_MARKER"); !markerPath.isEmpty()) {
+        m_queueSession->scheduleCoreSnapshotRefresh();
+        QFile marker(QString::fromLocal8Bit(markerPath));
+        if (marker.open(QIODevice::WriteOnly)) marker.write("posted\n");
+    }
+    m_queueSession->stopRefreshing();
     m_backfillResumePending = false;
     if (m_recoveryFolder) m_recoveryFolder->stop();
     invalidateAllScrobbleUploadPermits();
@@ -1229,7 +1230,10 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     for (QThread *thread : {m_lastFmThread, m_scrobbleBackfillThread}) {
         if (thread == nullptr || !thread->isRunning()) continue;
         ++drain->pending;
-        connect(thread, &QThread::finished, this, arrived, Qt::SingleShotConnection);
+        connect(thread, &QThread::finished, this, [thread, arrived] {
+            thread->wait();
+            arrived();
+        }, Qt::SingleShotConnection);
         thread->quit();
     }
     if (m_featureIndexProcess != nullptr) {
@@ -2084,7 +2088,7 @@ QString AppCore::listenHistoryPath() const
 bool AppCore::scrobbleOffline() const
 {
     if (m_stores.legacyBridge() && !m_deliveryPath.legacyBridge) return true;
-    if (!qApp->property("muzaiten.demoScreensDir").toString().isEmpty()) return true;
+    if (m_demo) return true;
     return scrobbleSettings().setting(QStringLiteral("scrobble.offline"), QStringLiteral("false")) == QStringLiteral("true");
 }
 
@@ -2430,41 +2434,48 @@ void AppCore::observePlaybackArtworkEvidence(const ExtensionArtwork::PlaybackIma
     const QString service = (track.extensionListing && !track.extensionListing->service.isEmpty())
         ? track.extensionListing->service
         : (!primarySvc.isEmpty() ? primarySvc : ref->extensionId);
+    struct ArtworkDigest {
+        std::array<std::uint8_t, 32> sha;
+        std::array<std::uint8_t, 33> pdq;
+    };
+    auto *watch = new QFutureWatcher<ArtworkDigest>(this);
     const QPointer<AppCore> guard(this);
-    QThreadPool::globalInstance()->start([guard, track, rgba, service, artworkKey]() {
+    connect(watch, &QFutureWatcher<ArtworkDigest>::finished, this, [guard, watch, track, service, artworkKey] {
+        watch->deleteLater();
+        if (!guard || guard->m_shutdownStarted || !guard->m_catalogueOwner) return;
+        const auto [sha, pdq] = watch->result();
+        guard->admitExtensionTracks(guard, {track},
+            [guard, service, artworkKey, sha, pdq](LocalFileAdmissionResult admitted) {
+                if (!guard || guard->m_shutdownStarted || !guard->m_catalogueOwner) return;
+                if (!admitted.error.isEmpty() || admitted.items.isEmpty()) return;
+                const auto &item = admitted.items.first();
+                if (!item.track || !item.track->localCatalogue) return;
+                muzaiten::domain::AdmitArtworkObservation cmd;
+                cmd.recording = item.track->localCatalogue->recording.toStdString();
+                cmd.service = service.toStdString();
+                cmd.artworkKey = artworkKey.toStdString();
+                cmd.sha256 = sha;
+                cmd.width = static_cast<std::uint32_t>(ExtensionArtwork::playbackSize);
+                cmd.height = static_cast<std::uint32_t>(ExtensionArtwork::playbackSize);
+                cmd.format = "rgba";
+                cmd.pdq = pdq;
+                cmd.at = QDateTime::currentMSecsSinceEpoch();
+                (void)guard->m_catalogueOwner->submit(guard, muzaiten::domain::CoreCommand{
+                    QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+                    std::move(cmd), {}}, {});
+            });
+    });
+    watch->setFuture(QtConcurrent::run([rgba] {
         const auto pdq = muzaiten::features::computeArtworkPdq2Rgba8888(
             side, side,
             std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(rgba.constData()),
                                           static_cast<std::size_t>(rgba.size())));
         const QByteArray digest = QCryptographicHash::hash(rgba, QCryptographicHash::Sha256);
-        if (digest.size() != 32) return;
-        std::array<std::uint8_t, 32> sha{};
-        std::memcpy(sha.data(), digest.constData(), 32);
-
-        QMetaObject::invokeMethod(guard, [guard, track, service, artworkKey, sha, pdq = pdq.encoded]() {
-            if (!guard || guard->m_shutdownStarted || !guard->m_catalogueOwner) return;
-            guard->admitExtensionTracks(guard, {track},
-                [guard, service, artworkKey, sha, pdq](LocalFileAdmissionResult admitted) {
-                    if (!guard || guard->m_shutdownStarted || !guard->m_catalogueOwner) return;
-                    if (!admitted.error.isEmpty() || admitted.items.isEmpty()) return;
-                    const auto &item = admitted.items.first();
-                    if (!item.track || !item.track->localCatalogue) return;
-                    muzaiten::domain::AdmitArtworkObservation cmd;
-                    cmd.recording = item.track->localCatalogue->recording.toStdString();
-                    cmd.service = service.toStdString();
-                    cmd.artworkKey = artworkKey.toStdString();
-                    cmd.sha256 = sha;
-                    cmd.width = static_cast<std::uint32_t>(ExtensionArtwork::playbackSize);
-                    cmd.height = static_cast<std::uint32_t>(ExtensionArtwork::playbackSize);
-                    cmd.format = "rgba";
-                    cmd.pdq = pdq;
-                    cmd.at = QDateTime::currentMSecsSinceEpoch();
-                    (void)guard->m_catalogueOwner->submit(guard, muzaiten::domain::CoreCommand{
-                        QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
-                        std::move(cmd), {}}, {});
-                });
-        }, Qt::QueuedConnection);
-    });
+        ArtworkDigest result{};
+        std::memcpy(result.sha.data(), digest.constData(), result.sha.size());
+        result.pdq = pdq.encoded;
+        return result;
+    }));
 }
 
 void AppCore::admitPlaybackFingerprintEvidence(const QString &mediaUri, quint32 algorithm,
@@ -3710,6 +3721,7 @@ void AppCore::startRadioWork(std::function<void()> work, std::function<void()> f
     worker->setObjectName(QStringLiteral("muzaiten-radio"));
     m_radioWorkers.insert(worker);
     connect(worker, &QThread::finished, this, [this, worker, finished = std::move(finished)] {
+        worker->wait();
         m_radioWorkers.remove(worker);
         if (!m_shutdownStarted && finished) finished();
         if (m_radioWorkers.isEmpty()) emit radioWorkersIdle();
@@ -5175,7 +5187,7 @@ QString AppCore::resetBackfill(const QString &service)
 void AppCore::maybeAutoResumeListenBrainzBackfill()
 {
     if (m_shutdownStarted) return;
-    if (!qApp->property("muzaiten.demoScreensDir").toString().isEmpty()) return;
+    if (m_demo) return;
     if (m_backfillRunning || m_backfillCredentialPending || !canResumeListenBrainzBackfill()) return;
     qInfo("scrobble-backfill: resuming interrupted ListenBrainz import");
     startListenBrainzBackfill(false);
@@ -5933,6 +5945,7 @@ void AppCore::admitLocalFiles(QObject *requester, QStringList paths, LocalFileAd
             item.readTrack = std::move(readTrack);
         }
 
+        core.reset();
         if (!life) return;
         QMetaObject::invokeMethod(life.data(), [this, life, corePath, prepared, isCancelled,
                                               applyPersonalRating,

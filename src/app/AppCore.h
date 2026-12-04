@@ -104,7 +104,7 @@ public:
 
     // An injected backend is owned by the player and supplies its device policy.
     AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *parent,
-        const muzaiten::domain::HistoryPath *selected = nullptr);
+        const muzaiten::domain::HistoryPath *selected = nullptr, bool demo = false);
     ~AppCore() override;
 
     PlayerCore          *player() const;
@@ -566,6 +566,7 @@ private:
     // ahead of the current index so the recommendation stream stays padded.
     void maybeTopUpRadioQueue();
     const StoreGeneration m_stores;
+    const bool m_demo;
     std::unique_ptr<LegacySource::ProfileLease> m_profileLease;
     std::unique_ptr<Database>          m_database;
     std::unique_ptr<Database> m_operationalScrobbles;

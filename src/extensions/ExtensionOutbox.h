@@ -83,4 +83,6 @@ private:
     Worker *m_worker;
     QThread *m_thread;
     bool m_closed = false;
+    bool m_stopped = false;
+    QVector<std::function<void()>> m_stopCallbacks;
 };

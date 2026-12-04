@@ -60,6 +60,8 @@ public:
     void setPlaylistMirrorSuppressed(bool suppressed) { m_suppressPlaylistMirror = suppressed; }
     bool loadQueueState();
     void saveQueueState();
+    void stopRefreshing();
+    void scheduleCoreSnapshotRefresh();
     void flushCoreQueue(std::function<void(bool)> done);
     std::function<void(const muzaiten::domain::CoreCommandOutcome *)> beginExtensionEnqueue(bool playNext);
     void scheduleQueueStateSave(bool immediate = false);
@@ -94,7 +96,6 @@ private:
     void finishExtensionEnqueue(const muzaiten::domain::CoreCommandOutcome *outcome,
                                bool playNext, const QString &admittedKey, quint64 admittedRevision);
     void syncQueueIdentity();
-    void scheduleCoreSnapshotRefresh();
     void refreshCoreSnapshots();
     bool submitCore(muzaiten::domain::CoreCommand command, bool current = false);
     void saveCoreQueueState();
@@ -129,6 +130,7 @@ private:
     int m_pendingExtensionEnqueues = 0;
     bool m_deferredQueueSave = false;
     bool m_coreSnapshotRefreshPending = false;
+    bool m_refreshStopped = false;
     bool m_restored = false;
     bool m_suppressPlaylistMirror = false;
     PlaylistSyncMode m_playlistSyncMode = PlaylistSyncMode::Staged;

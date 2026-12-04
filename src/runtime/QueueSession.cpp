@@ -1221,8 +1221,6 @@ QueueSession::QueueSession(PlayerCore &player, Database &database, PlaylistDatab
     m_saveTimer->setSingleShot(true);
     m_saveTimer->setInterval(500);
     connect(m_saveTimer, &QTimer::timeout, this, &QueueSession::saveQueueState);
-    if (m_legacyPlaylists)
-        connect(qApp, &QCoreApplication::aboutToQuit, this, &QueueSession::saveQueueState);
     connect(&m_player, &PlayerCore::queueChanged, this, &QueueSession::syncQueueIdentity);
     connect(&m_player, &PlayerCore::queueReset, this, &QueueSession::syncQueueIdentity);
     m_playlistSyncMode = m_state.setting(QStringLiteral("queue.playlistSyncMode")).trimmed() == QStringLiteral("live-mirror")
@@ -1385,9 +1383,16 @@ void QueueSession::serviceRoutingChanged()
     scheduleCoreSnapshotRefresh();
 }
 
+void QueueSession::stopRefreshing()
+{
+    m_refreshStopped = true;
+    m_coreSnapshotRefreshPending = false;
+    m_saveTimer->stop();
+}
+
 void QueueSession::scheduleCoreSnapshotRefresh()
 {
-    if (!m_core || !m_restored || m_coreSnapshotRefreshPending) return;
+    if (m_refreshStopped || !m_core || !m_restored || m_coreSnapshotRefreshPending) return;
     m_coreSnapshotRefreshPending = true;
     QMetaObject::invokeMethod(this, [this] {
         if (!m_coreSnapshotRefreshPending) return;
@@ -1398,7 +1403,7 @@ void QueueSession::scheduleCoreSnapshotRefresh()
 void QueueSession::refreshCoreSnapshots()
 {
     m_coreSnapshotRefreshPending = false;
-    if (!m_core) return;
+    if (m_refreshStopped || !m_core) return;
     auto core = CoreStore::open(m_core->ratingCorePath());
     if (!core) {
         emit failed(QString::fromStdString(core.error().detail));
@@ -1864,6 +1869,7 @@ void QueueSession::saveQueueState()
 
 void QueueSession::scheduleQueueStateSave(bool immediate)
 {
+    if (m_refreshStopped) return;
     if (immediate) {
         saveQueueState();
         return;

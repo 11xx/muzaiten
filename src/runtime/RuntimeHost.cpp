@@ -16,6 +16,7 @@
 #include "runtime/SnapshotPublisher.h"
 #include "scanner/CoreScanStore.h"
 
+#include <QCoreApplication>
 #include <QMetaObject>
 #include <QThread>
 #include <QTimer>
@@ -316,19 +317,23 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
         m_thread->setObjectName(QStringLiteral("muzaiten-runtime"));
         m_dispatcher->moveToThread(m_thread);
         connect(m_thread, &QThread::finished, m_dispatcher, &QObject::deleteLater);
-        connect(m_thread, &QThread::finished, m_thread, &QObject::deleteLater);
+        connect(m_thread, &QThread::finished, m_thread, [thread = m_thread.data()] {
+            thread->wait();
+            thread->deleteLater();
+        });
     }
     const QPointer<RuntimeHost> receiver(this);
     const auto state = m_state;
     const QPointer<QObject> dispatcher = m_dispatcher;
     const auto factory = m_backendFactory;
-    QMetaObject::invokeMethod(dispatcher, [receiver, state, dispatcher, factory, generation, pair = std::move(pair)] {
+    const bool demo = qApp && !qApp->property("muzaiten.demoScreensDir").toString().isEmpty();
+    QMetaObject::invokeMethod(dispatcher, [receiver, state, dispatcher, factory, generation, demo, pair = std::move(pair)] {
         StartupTiming::mark("runtime_start");
         if (state->stopping || !dispatcher) return;
         try {
             state->waitingForCatalogue = bool(pair);
             state->core = new AppCore(generation, factory ? factory() : nullptr, dispatcher,
-                pair ? &*pair : nullptr);
+                pair ? &*pair : nullptr, demo);
             auto &core = *state->core;
             StartupTiming::mark("runtime_services_constructed");
             state->publisher = new SnapshotPublisher(core, dispatcher);
@@ -492,7 +497,8 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 });
                 core.m_catalogueOwner = owner;
                 core.queueSession()->bindCore(*owner);
-                QObject::connect(core.queueSession(), &QueueSession::snapshotsChanged, host, [receiver, session = core.queueSession()] {
+                QObject::connect(core.queueSession(), &QueueSession::snapshotsChanged, host, [receiver, state, session = core.queueSession()] {
+                    if (state->stopping) return;
                     const auto snapshots = session->loadQueueSnapshotsRoot();
                     QMetaObject::invokeMethod(receiver, [receiver, snapshots] {
                         if (receiver) emit receiver->queueSnapshotsChanged(snapshots);
@@ -643,6 +649,7 @@ void RuntimeHost::shutdown(std::chrono::milliseconds budget)
     const QPointer<QObject> dispatcher = m_dispatcher;
     const QPointer<QThread> thread(m_thread);
     if (!dispatcher) {
+        m_drained = true;
         if (!state->reported.exchange(true)) QMetaObject::invokeMethod(this, [receiver] {
             if (receiver) emit receiver->stopped(true);
         }, Qt::QueuedConnection);
@@ -650,24 +657,30 @@ void RuntimeHost::shutdown(std::chrono::milliseconds budget)
     }
     if (thread) {
         connect(thread, &QThread::finished, this, [receiver, state] {
-            if (receiver && !state->reported.exchange(true)) emit receiver->stopped(state->clean);
+            if (!receiver) return;
+            receiver->m_drained = true;
+            if (!state->reported.exchange(true))
+                emit receiver->stopped(state->clean && !receiver->m_shutdownDeadlineExceeded);
         });
     }
     QMetaObject::invokeMethod(dispatcher, [receiver, state, dispatcher, thread, budget] {
         // Items already in the dispatcher queue run before this one and must
         // not be mistaken for commands arriving after the shutdown request.
         state->stopping = true;
+        delete state->publisher.data();
         if (state->waitingForCatalogue && state->core && state->core->m_catalogueOwner)
             state->core->m_catalogueOwner->close({});
         const auto finish = [receiver, state, dispatcher, thread](bool clean) {
             if (state->core) { delete state->core.data(); state->core = nullptr; }
-            if (state->publisher) { delete state->publisher.data(); state->publisher = nullptr; }
             state->clean = clean;
             if (thread) thread->quit();
             else {
                 if (dispatcher) dispatcher->deleteLater();
                 if (receiver) QMetaObject::invokeMethod(receiver, [receiver, state] {
-                    if (receiver && !state->reported.exchange(true)) emit receiver->stopped(state->clean);
+                    if (!receiver) return;
+                    receiver->m_drained = true;
+                    if (!state->reported.exchange(true))
+                        emit receiver->stopped(state->clean && !receiver->m_shutdownDeadlineExceeded);
                 }, Qt::QueuedConnection);
             }
         };
@@ -680,7 +693,7 @@ void RuntimeHost::shutdown(std::chrono::milliseconds budget)
         else stopOwner(true);
     }, Qt::QueuedConnection);
     const qint64 timeout = std::max<qint64>(0, budget.count());
-    QTimer::singleShot(std::chrono::milliseconds(timeout), this, [receiver, state] {
-        if (receiver && !state->reported.exchange(true)) emit receiver->stopped(false);
+    QTimer::singleShot(std::chrono::milliseconds(timeout), this, [receiver] {
+        if (receiver && !receiver->m_drained) receiver->m_shutdownDeadlineExceeded = true;
     });
 }

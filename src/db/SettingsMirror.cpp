@@ -213,7 +213,8 @@ public:
         thread->setObjectName(QStringLiteral("muzaiten-settings-writer"));
         worker = new SettingsWorker(state);
         worker->moveToThread(thread);
-        QObject::connect(thread, &QThread::finished, owner, [state = state, owner] {
+        QObject::connect(thread, &QThread::finished, owner, [state = state, owner, writer = thread.data()] {
+            writer->wait();
             {
                 QWriteLocker guard(&state->lock);
                 state->stopped = true;

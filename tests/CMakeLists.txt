@@ -10,6 +10,14 @@ set_target_properties(startup_navigation PROPERTIES OUTPUT_NAME qttestability
 target_link_libraries(startup_navigation PRIVATE Qt6::Widgets Qt6::Test)
 add_library(startup_comparisons MODULE startup/OccurrenceComparisons.cpp)
 target_link_libraries(startup_comparisons PRIVATE Qt6::Core ${CMAKE_DL_LIBS} ${MUZAITEN_SQLITE_TARGET})
+add_library(shutdown_actions MODULE startup/ShutdownActions.cpp)
+set_target_properties(shutdown_actions PROPERTIES OUTPUT_NAME qttestability
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/shutdown")
+target_link_libraries(shutdown_actions PRIVATE Qt6::Widgets)
+add_test(NAME test_shutdown_races COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_shutdown_races.py" "${PROJECT_BINARY_DIR}"
+    "$<TARGET_FILE:shutdown_actions>" --result "${PROJECT_BINARY_DIR}/shutdown-races.json")
+set_tests_properties(test_shutdown_races PROPERTIES TIMEOUT 180)
 set(boot_check "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/startup/check.py"
     "${PROJECT_BINARY_DIR}" "$<TARGET_FILE:startup_navigation>" "$<TARGET_FILE:startup_comparisons>")
 add_test(NAME test_startup_long_queue COMMAND ${boot_check} queue

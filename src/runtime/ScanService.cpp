@@ -171,7 +171,10 @@ void ScanService::scanDirectory(const QString &root, int rootId)
         });
     });
     connect(thread, &QThread::finished, pipeline, &QObject::deleteLater);
-    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    connect(thread, &QThread::finished, thread, [thread] {
+        thread->wait();
+        thread->deleteLater();
+    });
     connect(thread, &QThread::finished, this, [this] {
         m_scanThread = nullptr; m_scan = nullptr;
         emit busyChanged(false);
@@ -329,7 +332,10 @@ void ScanService::startFill(const QStringList &paths, const QString &priorityDir
         });
     });
     connect(thread, &QThread::finished, pipeline, &QObject::deleteLater);
-    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    connect(thread, &QThread::finished, thread, [thread] {
+        thread->wait();
+        thread->deleteLater();
+    });
     connect(thread, &QThread::finished, this, [this] {
         m_fillThread = nullptr; m_fill = nullptr;
         if (m_stopping || (!m_continueFill && m_priorityRequest.isNull())) endSessionIfIdle(); else pumpMetadataFill();

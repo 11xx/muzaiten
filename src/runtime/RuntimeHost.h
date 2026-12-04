@@ -62,6 +62,7 @@ public:
     AppCore *inlineRuntime() const;
     bool isReady() const { return m_ready; }
     bool isStopping() const { return m_stopping; }
+    bool isDrained() const { return m_drained; }
 
 signals:
     void scrobbleCredentialsChanged(QString id);
@@ -138,5 +139,7 @@ private:
     bool m_started = false;
     bool m_ready = false;
     bool m_stopping = false;
+    bool m_drained = false;
+    bool m_shutdownDeadlineExceeded = false;
     quint64 m_shutdownGeneration = 0;
 };

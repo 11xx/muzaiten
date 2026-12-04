@@ -20,6 +20,7 @@
 #include <QStatusBar>
 #include <QSystemTrayIcon>
 #include <QTextStream>
+#include <QThreadPool>
 #include <QTimer>
 #include <utility>
 #if defined(__GLIBC__)
@@ -96,7 +97,7 @@ DesktopShell::DesktopShell(RuntimeHost::Mode mode, RuntimeHost::BackendFactory f
     connect(m_client, &CoreClient::releaseWindowRequested, this, &DesktopShell::releaseWindowFromRuntime);
     connect(m_client, &CoreClient::quitRequested, this, &DesktopShell::quit);
     connect(m_runtime, &RuntimeHost::stopped, this, [this](bool clean) {
-        m_runtimeStopped = true;
+        m_runtimeStopped = m_runtime->isDrained();
         m_clean = m_clean && clean;
         maybeStopped();
     });
@@ -110,11 +111,13 @@ DesktopShell::~DesktopShell()
 MainWindow *DesktopShell::window() const { return m_window; }
 void DesktopShell::start(const StoreGeneration &generation)
 {
+    m_started = true;
     if (m_showWhenReady) showWindow();
     m_runtime->start(generation);
 }
 void DesktopShell::start(const StoreGeneration &generation, const muzaiten::domain::GenerationId &catalogue)
 {
+    m_started = true;
     if (m_showWhenReady) showWindow();
     m_runtime->start(generation, catalogue);
 }
@@ -208,7 +211,10 @@ void DesktopShell::showWindow()
             QScopedValueRollback<bool> creating(m_creatingWindow, true);
             m_window = new MainWindow(m_client);
             StartupTiming::mark("window_constructed");
-            m_window->setCloseHandler([this] { releaseWindow(); });
+            m_window->setCloseHandler([this] {
+                if (!m_started || QSystemTrayIcon::isSystemTrayAvailable()) releaseWindow();
+                else quit();
+            });
             if (!m_startupFailure.isEmpty()) m_window->showStartupFailure(m_startupFailure);
         }
         if (!finishWindowChange()) return;
@@ -305,6 +311,7 @@ void DesktopShell::quit()
     if (m_quitting) return;
     m_quitting = true;
     m_memoryTrimTimer->stop();
+    m_releaseTimer->stop();
     releaseWindow();
     m_tray->hide();
     m_shutdownTimer->start();
@@ -327,7 +334,18 @@ void DesktopShell::maybeStopped()
 {
     if (!m_quitting || m_finished || !m_runtimeStopped || !m_readerStopped || !m_writerStopped || !m_artworkStopped
         || !m_importDialogsStopped) return;
-    m_finished = true;
-    m_shutdownTimer->stop();
-    emit stopped(m_clean);
+    if (m_poolStopping) return;
+    m_poolStopping = true;
+    // All global-pool work must finish before process-wide state is released.
+    auto *join = QThread::create([] { QThreadPool::globalInstance()->waitForDone(); });
+    connect(join, &QThread::finished, this, [this, join] {
+        join->wait();
+        join->deleteLater();
+        m_poolStopped = true;
+        if (m_finished) return;
+        m_finished = true;
+        m_shutdownTimer->stop();
+        emit stopped(m_clean);
+    });
+    join->start();
 }

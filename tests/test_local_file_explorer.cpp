@@ -7777,6 +7777,10 @@ void LocalFileExplorerTest::coreQueueDesktop()
         QTRY_VERIFY(!playlist.isEmpty() || !error.isEmpty());
         QVERIFY2(error.isEmpty(), qPrintable(error));
 
+        desktop.client()->post([](AppCore &runtime) {
+            runtime.queueSession()->setPlaylistSyncMode(PlaylistSyncMode::LiveMirror);
+        });
+        QVERIFY(desktop.drain());
         desktop.showWindow();
         QVERIFY(triggerShortcut(desktop.window(), u"3"_s));
         auto *view = desktop.window()->findChild<PlaylistView *>();

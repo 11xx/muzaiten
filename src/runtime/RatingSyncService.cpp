@@ -893,7 +893,10 @@ void RatingSyncService::start(QVector<Track> tracks, RatingTagSyncRequest::Scope
         thread->quit();
     });
     connect(thread,&QThread::finished,worker,&QObject::deleteLater);
-    connect(thread,&QThread::finished,thread,&QObject::deleteLater);
+    connect(thread, &QThread::finished, thread, [thread] {
+        thread->wait();
+        thread->deleteLater();
+    });
     connect(thread,&QThread::finished,this,[this] {
         m_thread = nullptr; m_worker = nullptr;
         if (m_stopping) { maybeEmitStopped(); return; }

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Reliability
+
+- Quitting during startup, a scan, or extension playback waits for runtime and
+  storage work to finish before releasing the desktop. Saved playback, queue
+  entries, and pending extension reports remain recoverable.
+
 ### CLI
 
 - Agents can identify the profile owner, wait for startup, play an extension item

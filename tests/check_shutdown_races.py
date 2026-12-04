@@ -1,0 +1,198 @@
+"""Exercise desktop quit paths against one disposable selected installation."""
+
+from contextlib import closing
+from pathlib import Path
+import argparse
+import json
+import os
+import queue
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument("build", type=Path)
+parser.add_argument("driver", type=Path)
+parser.add_argument("--iterations", type=int, default=4)
+parser.add_argument("--result", type=Path)
+args = parser.parse_args()
+if (os.getenv("HOME"), os.getenv("MUZAITEN_STATE_ROOT"), os.getenv("QT_QPA_PLATFORM")) != (
+        "/tmp/home", "/tmp/profile", "offscreen"):
+    sys.exit("Run inside tools/test-session.")
+build = args.build.resolve(strict=True)
+tests = Path(__file__).resolve().parent
+sys.path.insert(0, str(tests / "bridge"))
+sys.argv[1:] = [str(build / "muzaitenctl"), str(build / "muzaiten"), str(tests / "musicdata/contract.tar.gz")]
+from check_cutover import LegacyCutover
+
+
+def ctl(env, *words):
+    result = subprocess.run([build / "muzaitenctl", "--json", *words], env=env,
+                            text=True, capture_output=True, timeout=20)
+    assert result.returncode == 0, (words, result.returncode, result.stdout, result.stderr)
+    return json.loads(result.stdout)
+
+
+def stream_lines(stream, lines):
+    for line in stream:
+        lines.put(line.rstrip("\n"))
+
+
+def wait_phase(proc, lines, phase):
+    end = time.monotonic() + 20
+    seen = []
+    while time.monotonic() < end:
+        try:
+            line = lines.get(timeout=.1)
+        except queue.Empty:
+            assert proc.poll() is None, (phase, proc.returncode, seen)
+            continue
+        seen.append(line)
+        if line.startswith(f"startup {phase} "):
+            assert line.endswith(" 1"), (phase, line, seen)
+            return seen
+    raise AssertionError(("startup phase timed out", phase, seen))
+
+
+def run_one(env, action, scenario, action_file, state, core, scan_root):
+    phase = {"startup": "show_done", "ready": "runtime_ready", "scan": "metadata_pump_posted",
+             "extension": "runtime_ready"}[scenario]
+    if scenario == "scan":
+        with closing(sqlite3.connect(state.parents[1] / "data/library.sqlite")) as db, db:
+            db.execute("""INSERT INTO scan_roots(path,scan_enabled,library_enabled,created_at)
+                VALUES(?,1,1,datetime('now')) ON CONFLICT(path) DO UPDATE SET scan_enabled=1,library_enabled=1""",
+                       (str(scan_root),))
+            assert db.execute("SELECT scan_enabled FROM scan_roots WHERE path=?", (str(scan_root),)).fetchone() == (1,)
+    with closing(sqlite3.connect(core)) as db:
+        before_queue, = db.execute("SELECT count(*) FROM occurrence").fetchone()
+        track, = db.execute("""SELECT public_id FROM identity JOIN occurrence ON rid=occurrence_rid
+            JOIN ops_queue_doc USING(playlist_rid) WHERE role='current' AND current=1 AND place=1""").fetchone()
+    with closing(sqlite3.connect(state)) as db, db:
+        saved = json.dumps(dict(queueIndex=1, trackPath=f"queue-occurrence:{track}",
+                                positionMs="98765", state="paused"), separators=(",", ":"))
+        db.execute("INSERT OR REPLACE INTO settings VALUES('playback.state',?,1)", (saved,))
+    action_file.unlink(missing_ok=True)
+    scan_marker = action_file.with_name("scan-worker-held")
+    scan_marker.unlink(missing_ok=True)
+    queue_marker = action_file.with_name("queue-refresh-posted")
+    queue_marker.unlink(missing_ok=True)
+    scan_receipt = Path(str(action_file) + ".triggered")
+    scan_receipt.unlink(missing_ok=True)
+    mode = "-testability" if action in ("tray", "window") or scenario == "scan" else ""
+    command = [build / "muzaiten", *([mode] if mode else [])]
+    run_env = dict(env)
+    if scenario == "scan":
+        run_env.update(MUZAITEN_TEST_SCAN_HOLD_MS="500", MUZAITEN_TEST_SCAN_MARKER=str(scan_marker))
+    if scenario == "ready":
+        run_env["MUZAITEN_TEST_QUEUE_REFRESH_MARKER"] = str(queue_marker)
+    lines = queue.Queue()
+    with subprocess.Popen(command, env=run_env, text=True, stderr=subprocess.PIPE,
+                          stdout=subprocess.DEVNULL, bufsize=1) as proc:
+        reader = threading.Thread(target=stream_lines, args=(proc.stderr, lines), daemon=True)
+        reader.start()
+        try:
+            seen = wait_phase(proc, lines, phase)
+            if scenario == "scan":
+                action_file.write_text("scan")
+                end = time.monotonic() + 5
+                while not scan_marker.exists():
+                    assert proc.poll() is None and time.monotonic() < end, (
+                        "scan worker did not start", action_file.exists(),
+                        scan_receipt.read_text() if scan_receipt.exists() else None,
+                        tuple(lines.queue), seen)
+                    time.sleep(.002)
+                assert scan_receipt.read_text() == "enabled\n"
+            if scenario == "extension":
+                ctl(env, "extensions", "enable", "example.measure")
+                ctl(env, "extensions", "connect", "example.measure")
+                end = time.monotonic() + 6
+                while not any(conn["connected"] for entry in
+                              ctl(env, "extensions", "status", "example.measure")["extensions"]
+                              for conn in entry["connections"]):
+                    assert time.monotonic() < end, "helper did not connect"
+                    time.sleep(.02)
+                ctl(env, "play-extension", "example.measure", "shutdown")
+            if action == "sigterm":
+                proc.send_signal(signal.SIGTERM)
+            elif action == "ipc":
+                reply = ctl(env, "quit", "--wait", "--timeout", "15000")
+                assert reply["pid"] == proc.pid and reply["exited"] and reply["exit_code"] == 0, reply
+            else:
+                action_file.write_text(action)
+            code = proc.wait(timeout=18)
+            assert code == 0, (action, phase, code, seen)
+            if scenario == "ready":
+                assert queue_marker.read_text() == "posted\n"
+            reader.join(timeout=1)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    with closing(sqlite3.connect(state)) as db:
+        row = db.execute("SELECT value FROM settings WHERE key='playback.state'").fetchone()
+        assert row and json.loads(row[0])["state"] in ("paused", "playing", "stopped"), row
+        if scenario == "startup":
+            assert json.loads(row[0]) == json.loads(saved), (action, phase, row)
+    with closing(sqlite3.connect(core)) as db:
+        after_queue, = db.execute("SELECT count(*) FROM occurrence").fetchone()
+        assert after_queue >= before_queue, (action, phase, before_queue, after_queue)
+    return dict(path=action, scenario=scenario, phase=phase, exit=code, queue_before=before_queue,
+                queue_after=after_queue)
+
+
+def main():
+    case = LegacyCutover()
+    case.setUp()
+    try:
+        with closing(sqlite3.connect(case.library)) as db, db:
+            db.execute("DELETE FROM app_settings WHERE key='lastfm.sessionKey'")
+            db.execute("INSERT OR REPLACE INTO app_settings VALUES('scrobble.offline','true',1)")
+            media = case.data / "media"
+            media.mkdir(exist_ok=True)
+            db.execute("INSERT OR IGNORE INTO scan_roots(path,created_at) VALUES(?,datetime('now'))", (str(media),))
+        with closing(sqlite3.connect(case.state / "state.sqlite")) as db, db:
+            db.execute("INSERT OR REPLACE INTO settings VALUES('extensions/secret-backend','session-memory',1)")
+        with closing(sqlite3.connect(case.history)) as db, db:
+            db.execute("DELETE FROM listen_deliveries")
+            db.execute("UPDATE listens SET owed_lastfm=0,owed_listenbrainz=0")
+        case.prepare("shutdown")
+        generation = case.cutover("confirm")["selected"]
+        (case.state / f"recovery-{generation}.json").write_text('{"decision":"declined"}')
+        directory = case.root.parent / "helper"
+        directory.mkdir()
+        shutil.copy2(tests / "fixtures/extension_e1b_fixture.py", directory / "helper.py")
+        (directory / "helper.py").chmod(0o700)
+        (directory / "fixture.extension.json").write_text(json.dumps(dict(
+            manifest_version=1, id="example.measure", name="Shutdown fixture", version="1.0",
+            executable="helper.py", args=["--id", "example.measure", "--fault", "timing-ipc"],
+            protocol_versions=[1], capabilities=["media.resolve", "playback.report", "connections", "lease"])))
+        action_file = case.root / "shutdown-action"
+        env = dict(case.selected(), MUZAITEN_AUDIO_SINK="fakesink",
+                   MUZAITEN_EXTENSIONS_PATH=str(directory), MUZAITEN_STARTUP_TIMING="1",
+                   MUZAITEN_REFUSE_SECOND_INSTANCE="1", MUZAITEN_TEST_ACTION_FILE=str(action_file),
+                   LD_LIBRARY_PATH=str(args.driver.resolve(strict=True).parent))
+        env.pop("MUZAITEN_DEMO_SILENT_AUDIO", None)
+        state = case.data / "generations" / generation / "bridge-runtime/state/state.sqlite"
+        core = case.data / "generations" / generation / "core.sqlite"
+        results = []
+        scenarios = ("startup", "ready", "scan", "extension")
+        for iteration in range(args.iterations):
+            for action in ("tray", "window", "sigterm", "ipc"):
+                scenario = scenarios[iteration % len(scenarios)]
+                result = run_one(env, action, scenario, action_file, state, core, media)
+                result["iteration"] = iteration
+                results.append(result)
+                print(json.dumps(result), flush=True)
+        if args.result:
+            args.result.write_text(json.dumps(results, indent=2) + "\n")
+    finally:
+        case.doCleanups()
+
+
+if __name__ == "__main__":
+    main()

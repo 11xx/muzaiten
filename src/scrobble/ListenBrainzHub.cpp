@@ -30,7 +30,10 @@ void ListenBrainzHub::shutdown(std::function<void()> done)
         if (done) QMetaObject::invokeMethod(this, std::move(done), Qt::QueuedConnection);
         return;
     }
-    if (done) connect(m_thread, &QThread::finished, this, std::move(done), Qt::SingleShotConnection);
+    if (done) connect(m_thread, &QThread::finished, this, [thread = m_thread, done = std::move(done)] {
+        thread->wait();
+        done();
+    }, Qt::SingleShotConnection);
     m_thread->quit();
 }
 

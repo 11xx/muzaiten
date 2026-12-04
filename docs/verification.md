@@ -40,6 +40,12 @@ the same reader. It reports cold artist latency and peak process RSS. Its
 SQLite trace checks zero hydrated media rows for summaries and exactly two
 for the warm release read.
 
+The `test_shutdown_races` specialist check launches a selected synthetic
+desktop and quits through the tray action, window close, SIGTERM, and IPC at
+startup, runtime readiness, scan, and extension playback points. Each process
+must exit successfully with saved playback and queue state intact. Run the
+standalone driver with `--iterations 50` for 50 exits per quit path.
+
 ### Streaming playback timing
 
 The `test_playback_timing` CTest captures a mock extension through the

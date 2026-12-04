@@ -394,6 +394,8 @@ public:
     };
     std::shared_ptr<PublicCacheState> publicCache = std::make_shared<PublicCacheState>();
     QThreadPool artworkWorker;
+    int approvalRunning = 0;
+    bool shutdownExpired = false;
     std::shared_ptr<LibraryReadJob> libraryRead;
     quint64 nextNavigation = 0;
     Async::RequestId nextRequest = 0;
@@ -554,11 +556,16 @@ public:
     {
         if (approvedPaths.isEmpty()) return;
         StartupTiming::mark("approval_checks_scheduled");
+        ++approvalRunning;
         using Results = QMap<QString, ExtensionManifest>;
         auto *watch = new QFutureWatcher<Results>(q);
         QObject::connect(watch, &QFutureWatcher<Results>::finished, q, [this, watch] {
             watch->deleteLater();
-            if (shuttingDown) return;
+            --approvalRunning;
+            if (shuttingDown) {
+                checkShutdown();
+                return;
+            }
             auto results = watch->result();
             for (auto [id, manifest] : results.asKeyValueRange()) {
                 auto &entry = entries.at(id);
@@ -3167,13 +3174,13 @@ public:
         for (auto &[id, entry] : entries) {
             if (entry.process && entry.process->running()) running = true;
         }
-        if (outboxClosed && !running && secrets.idle() && artwork.isEmpty()) {
-            finishShutdown(correlationsDrained && shutdownStorageClean);
-            return;
-        }
-        if (now() >= shutdownDeadline) {
+        if (!shutdownExpired && now() >= shutdownDeadline) {
+            shutdownExpired = true;
             emit q->notice(QStringLiteral("Extension shutdown exceeded its budget; retained reports will recover on restart"), 12000);
-            finishShutdown(false);
+        }
+        if (outboxClosed && !running && secrets.idle() && artwork.isEmpty()
+            && !libraryRead && approvalRunning == 0) {
+            finishShutdown(!shutdownExpired && correlationsDrained && shutdownStorageClean);
         }
     }
 };

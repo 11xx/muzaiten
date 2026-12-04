@@ -74,7 +74,10 @@ void ImportService::importMpd(MpdImportRequest request)
         thread->quit();
     });
     connect(thread, &QThread::finished, worker, &QObject::deleteLater);
-    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    connect(thread, &QThread::finished, thread, [thread] {
+        thread->wait();
+        thread->deleteLater();
+    });
     thread->start();
 }
 void ImportService::startDropWorker()
@@ -97,7 +100,10 @@ void ImportService::startDropWorker()
     });
     connect(worker,&PlaylistDropImportWorker::finished,this,&ImportService::finishDrops);
     connect(thread,&QThread::finished,worker,&QObject::deleteLater);
-    connect(thread,&QThread::finished,thread,&QObject::deleteLater);
+    connect(thread, &QThread::finished, thread, [thread] {
+        thread->wait();
+        thread->deleteLater();
+    });
     connect(thread,&QThread::finished,this,[this] {
         m_dropThread = nullptr; m_dropWorker = nullptr; m_dropBusy = false; m_dropRetiring = false;
         if (!m_stopping && !m_pendingFiles.isEmpty()) importDroppedFiles(std::exchange(m_pendingFiles,{}));

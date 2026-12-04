@@ -443,6 +443,12 @@ ExtensionOutbox::ExtensionOutbox(QString path, QObject *parent) : QObject(parent
     m_thread->setObjectName(QStringLiteral("extension-outbox"));
     m_worker->moveToThread(m_thread);
     connect(m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
+    connect(m_thread, &QThread::finished, this, [this] {
+        m_thread->wait();
+        m_stopped = true;
+        auto callbacks = std::exchange(m_stopCallbacks, {});
+        for (auto &callback : callbacks) callback();
+    });
     connect(m_thread, &QThread::finished, m_thread, &QObject::deleteLater);
     m_thread->start();
 }
@@ -623,13 +629,12 @@ void ExtensionOutbox::connections(ExtensionConnectionOperation operation,
 }
 void ExtensionOutbox::shutdown(std::function<void()> done)
 {
-    if (m_closed) { if (done) done(); return; }
-    m_closed = true;
-    QPointer<ExtensionOutbox> self(this);
+    if (m_stopped) { if (done) done(); return; }
+    if (done) m_stopCallbacks.push_back(std::move(done));
+    if (std::exchange(m_closed, true)) return;
     auto *worker = m_worker;
-    QMetaObject::invokeMethod(worker, [worker, self, done = std::move(done)]() mutable {
+    QMetaObject::invokeMethod(worker, [worker] {
         worker->close();
-        if (self) complete(self, std::move(done));
         QThread::currentThread()->quit();
     }, Qt::QueuedConnection);
 }

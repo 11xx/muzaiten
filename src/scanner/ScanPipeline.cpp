@@ -90,6 +90,16 @@ ScanPipeline::ScanPipeline(QString rootHint, QStringList fillPaths,
 
 void ScanPipeline::run()
 {
+    const int testHoldMs = qEnvironmentVariableIntValue("MUZAITEN_TEST_SCAN_HOLD_MS");
+    if (testHoldMs > 0 && m_mode == Mode::Scan) {
+        const QByteArray markerPath = qgetenv("MUZAITEN_TEST_SCAN_MARKER");
+        if (!markerPath.isEmpty()) {
+            QFile marker(QString::fromLocal8Bit(markerPath));
+            if (marker.open(QIODevice::WriteOnly)) marker.write("held\n");
+        }
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(testHoldMs);
+        while (!m_cancel && std::chrono::steady_clock::now() < until) QThread::msleep(1);
+    }
     if (m_mode == Mode::Fill) {
         runFill();
     } else {
