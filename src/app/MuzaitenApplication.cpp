@@ -99,6 +99,7 @@ QStringList parseDemoThemes(const QStringList &values)
 MuzaitenApplication::MuzaitenApplication(int &argc, char **argv)
     : QApplication(argc, argv)
 {
+    StartupTiming::mark("qt_platform_ready");
     MenuHighlightStyle::installAsApplicationStyle(MenuHighlightStyle::Emphasis::Soft);
     QCoreApplication::setApplicationName(QStringLiteral(MUZAITEN_APP_NAME));
     QCoreApplication::setApplicationVersion(QString::fromLatin1(muzaiten::buildVersion));
@@ -109,9 +110,12 @@ MuzaitenApplication::MuzaitenApplication(int &argc, char **argv)
         setDesktopFileName(QStringLiteral(MUZAITEN_APP_ID));
     }
 
-    setWindowIcon(QIcon::fromTheme(QStringLiteral(MUZAITEN_APP_ID),
-                                   QIcon(QStringLiteral(":/icons/muzaiten.svg"))));
+    StartupTiming::mark("qt_style_ready");
+    auto icon = QIcon::fromTheme(QStringLiteral(MUZAITEN_APP_ID));
+    if (icon.isNull()) icon = QIcon(QStringLiteral(":/icons/muzaiten.svg"));
+    setWindowIcon(icon);
 
+    StartupTiming::mark("qt_icon_theme_ready");
     qRegisterMetaType<Track>("Track");
     qRegisterMetaType<QVector<Track>>("QVector<Track>");
     configureCommandLine();

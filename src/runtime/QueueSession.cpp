@@ -12,6 +12,7 @@
 #include "runtime/PlaybackSources.h"
 
 #include "core/Rating.h"
+#include "core/StartupTiming.h"
 #include "core/MediaRef.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
@@ -850,7 +851,7 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
     const std::shared_ptr<const SourceIndex> &index,
     const std::optional<std::vector<std::string>> &roots,
     const std::vector<CorePlaylistOccurrence> &occurrences,
-    const SourcePreferences &preferences, bool clearOccurrenceId, const ServiceRoutingTable &routing)
+    const SourcePreferences &preferences, bool clearOccurrenceId, const ServiceRoutingTable &routing, bool timing = false)
 {
     struct PendingLocalResolve {
         qsizetype trackIndex = 0;
@@ -867,8 +868,13 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
     QHash<QString, QVector<qsizetype>> subjectTracks;
     const bool hasBridgeWitnesses = bridge.hasWitnesses();
 
-    for (const auto &row : occurrences) {
-        auto track = queueOccurrenceTrack(row.body, row.privateHints);
+    for (const auto &row : occurrences)
+        tracks.append(queueOccurrenceTrack(row.body, row.privateHints));
+    if (timing) StartupTiming::mark("queue_rows_decoded");
+
+    for (qsizetype i = 0; i < tracks.size(); ++i) {
+        const auto &row = occurrences[static_cast<std::size_t>(i)];
+        auto &track = tracks[i];
         const bool extensionMedia = track.hasServiceSource();
         if (!extensionMedia) track.missing = true;
         if (const auto occurrence = sourceOccurrenceFromBody(row.body, track.queueOccurrenceId, track.extensionConnectionId)) {
@@ -892,7 +898,7 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
                 if (const auto decision = decideSources(index, window, {}, preferences).front();
                     decision && decision->actual) {
                     if (const auto *local = std::get_if<LocalSourceAddress>(&decision->actual->address)) {
-                        pending.push_back({tracks.size(), *occurrence, decision->actual->accepted.id, local->locator});
+                        pending.push_back({i, *occurrence, decision->actual->accepted.id, local->locator});
                     }
                 }
             }
@@ -910,7 +916,7 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
             const auto subjectKey = QString::fromStdString(subject);
             auto &indices = subjectTracks[subjectKey];
             if (indices.isEmpty()) subjects.push_back(subject);
-            indices.push_back(tracks.size());
+            indices.push_back(i);
         } else if (extensionMedia) {
             const auto match = resolveExtensionObservation(core, routing, track);
             if (match.found()) {
@@ -928,11 +934,10 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
                 const std::string subject = identity.canonicalRecording.toStdString();
                 auto &indices = subjectTracks[identity.canonicalRecording];
                 if (indices.isEmpty()) subjects.push_back(subject);
-                indices.push_back(tracks.size());
+                indices.push_back(i);
             }
         }
         if (clearOccurrenceId) track.queueOccurrenceId.clear();
-        tracks.append(std::move(track));
     }
 
     if (!pending.empty()) {
@@ -973,6 +978,7 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
         }
     }
 
+    if (timing) StartupTiming::mark("queue_identities_resolved");
     if (!subjects.empty()) {
         if (const auto installation = core.installation()) {
             const auto applyRating = [&](const std::string &subject, const ActiveRating &rating) {
@@ -999,7 +1005,9 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
             }
         }
     }
+    if (timing) StartupTiming::mark("queue_ratings_read");
     for (auto &track : tracks) readQueueListingIdentity(core, routing, track);
+    if (timing) StartupTiming::mark("queue_listings_resolved");
     return tracks;
 }
 
@@ -1724,6 +1732,7 @@ void QueueSession::loadQueueState()
             return;
         }
         const auto current = core->currentQueue();
+        StartupTiming::mark("queue_snapshot_read", bool(current));
         if (!current) {
             emit failed(QString::fromStdString(current.error().detail));
             return;
@@ -1743,9 +1752,11 @@ void QueueSession::loadQueueState()
             LegacySource::PlaybackWitnesses bridge(m_core->ratingCorePath());
             const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
             QVector<Track> tracks = hydrateQueueTracks(*core, bridge, index, m_coreSourceRoots,
-                (*current)->occurrences, preferences, false, *routing);
+                (*current)->occurrences, preferences, false, *routing, StartupTiming::enabled);
             if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
+            StartupTiming::mark("queue_extension_metadata_read");
             m_player.resetQueue(tracks, static_cast<int>(meta.currentIndex), static_cast<int>(meta.playNextIndex));
+            StartupTiming::mark("queue_model_inserted");
             if (m_extensionQueueRestored) m_extensionQueueRestored();
             for (const auto &track : m_player.queue()) m_knownCoreOccurrences.insert(track.queueOccurrenceId);
             m_saveTimer->stop();
@@ -1753,24 +1764,35 @@ void QueueSession::loadQueueState()
             m_coreCursor = std::pair{m_player.queueIndex(), m_player.playNextInsertIndex()};
         }
         refreshCoreSnapshots();
+        StartupTiming::mark("queue_saved_snapshots_ready");
         return;
     }
     m_savedStructureFingerprint.clear();
     const QJsonObject root = QJsonDocument::fromJson(m_state.setting(QStringLiteral("queue.state")).toUtf8()).object();
     const QJsonArray trackValues = root.value(QStringLiteral("tracks")).toArray();
+    StartupTiming::mark("queue_snapshot_read");
     QVector<Track> tracks;
     tracks.reserve(trackValues.size());
+    QStringList localPaths;
+    QVector<qsizetype> localRows;
     for (const QJsonValue &value : trackValues) {
         Track track = trackFromJson(value.toObject());
-        if (!track.path.isEmpty()) {
-            const Track refreshed = track.hasServiceSource() ? Track{} : m_database.trackForPath(track.path);
-            if (!refreshed.path.isEmpty()) {
-                track = refreshed;
-            }
-            tracks.push_back(track);
+        if (track.path.isEmpty()) continue;
+        if (!track.hasServiceSource()) {
+            localRows.append(tracks.size());
+            localPaths.append(track.path);
         }
+        tracks.append(std::move(track));
     }
+    StartupTiming::mark("queue_rows_decoded");
+    const auto refreshed = m_database.tracksForPaths(localPaths);
+    for (qsizetype i = 0; i < refreshed.size(); ++i) {
+        if (!refreshed[i].path.isEmpty()) tracks[localRows[i]] = refreshed[i];
+    }
+    StartupTiming::mark("queue_local_metadata_read");
     if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
+
+    StartupTiming::mark("queue_extension_metadata_read");
 
     // The cursor comes from `queue.cursor` when it belongs to this queue, else
     // from the cursor fields a structure document may carry. resetQueue() clamps
@@ -1789,6 +1811,7 @@ void QueueSession::loadQueueState()
     m_queueSourceName = root.value(QStringLiteral("queueSourceName")).toString();
     m_player.resetQueue(tracks, savedIndex,
                          cursorSource.value(QStringLiteral("playNextInsertIndex")).toInt(savedIndex + 1));
+    StartupTiming::mark("queue_model_inserted");
     if (m_extensionQueueRestored) m_extensionQueueRestored();
 }
 

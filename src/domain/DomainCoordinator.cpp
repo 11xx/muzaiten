@@ -664,6 +664,7 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
             lane.store.emplace(detail::checkedResult(std::move(opened)));
             const bool needsBackfill = !fresh
                 && detail::checkedResult(lane.store->hasUnbackfilledFileSummaries());
+            StartupTiming::mark("core_summary_probe_done");
             return Startup{lease, detail::checkedResult(lane.store->installation()), needsBackfill};
         });
     }, [this, life, core, path = std::move(path), fresh, cancel](auto, auto, Async::Status status, Async::Error error) {
@@ -675,6 +676,7 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
         auto owner = core->value().lease.lock();
         lanes->history.submit(this, {}, [history, path, fresh, core, owner = std::move(owner)](HistoryLane &lane) {
             const auto historyMode = fresh ? HistoryOpen::InitializePair : HistoryOpen::WriteExisting;
+            StartupTiming::mark("history_writer_start");
             auto result = HistoryStore::open(path, historyMode, owner, &core->value().installation);
             StartupTiming::mark("history_writer_open", bool(result));
             if (result) {

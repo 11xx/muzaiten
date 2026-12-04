@@ -19,6 +19,7 @@ parser.add_argument("driver", type=Path)
 parser.add_argument("counter", type=Path)
 parser.add_argument("scenario", choices=["queue", "helper"])
 parser.add_argument("--benchmark", action="store_true", help="report medians against the interactive target")
+parser.add_argument("--probe", choices=["window", "input", "source", "queue"])
 parser.add_argument("--samples", type=int, default=3)
 parser.add_argument("--result", type=Path, required=True)
 args = parser.parse_args()
@@ -51,7 +52,8 @@ def prepare(case):
                          legacy_fixture.UPDATED) for i in range(12, 1501)))
     with closing(sqlite3.connect(case.state / "state.sqlite")) as db, db:
         queue = json.loads(db.execute("SELECT value FROM settings WHERE key='queue.state'").fetchone()[0])
-        queue["tracks"] = [{"path": legacy_fixture.track(2) if i % 1500 < 12 else f"/synthetic-media/{i % 1500}.flac"}
+        queue["tracks"] = [{"path": f"muzaiten-ext:offline/track-{i % 50}" if i % 20 == 10 else
+                            legacy_fixture.track(2) if i % 1500 < 12 else f"/synthetic-media/{i % 1500}.flac"}
                            for i in range(QUEUE_ROWS)]
         db.execute("UPDATE settings SET value=? WHERE key='queue.state'", (json.dumps(queue),))
         db.execute("INSERT OR REPLACE INTO settings VALUES('extensions/secret-backend','session-memory',?)",
@@ -65,6 +67,24 @@ def prepare(case):
     assert receipt["generation"] == generation
     (case.state / f"recovery-{generation}.json").write_text('{"decision":"declined"}')
     state = case.data / "generations" / generation / "bridge-runtime/state/state.sqlite"
+    if args.scenario == "queue":
+        # A private queue hint carries the media URI and account pin beside the portable occurrence.
+        def cbor_text(value):
+            data = value.encode()
+            assert len(data) < 256
+            return (bytes([0x60 + len(data)]) if len(data) < 24 else bytes([0x78, len(data)])) + data
+
+        with closing(sqlite3.connect(state.parents[2] / "core.sqlite")) as db, db:
+            rows = db.execute("""SELECT occurrence_rid,place FROM occurrence JOIN ops_queue_doc USING(playlist_rid)
+                                 WHERE role='current' AND current=1 AND place%20=10""").fetchall()
+            for rid, place in rows:
+                uri = f"muzaiten-ext:offline/track-{place % 50}"
+                fields = [(cbor_text("media_uri"), cbor_text(uri))]
+                if place % 40 == 10:
+                    fields.append((cbor_text("extension_connection"),
+                                   cbor_text("connection_01jkcm27p4e2as0b8h6qr5w1ya")))
+                hint = bytes([0xa0 + len(fields)]) + b"".join(k + v for k, v in fields)
+                db.execute("INSERT OR REPLACE INTO ops_queue_occurrence_hint VALUES(?,?)", (rid, hint))
     return case.selected(), state
 
 
@@ -98,7 +118,8 @@ def timing_stamps(lines):
     assert required <= stamps.keys(), required - stamps.keys()
     assert stamps["exec_origin"] == 0 < stamps["main"]
     assert stamps["history_writer_open"] <= stamps["storage_ready"] <= stamps["recovery_ready"]
-    assert stamps["recovery_ready"] <= stamps["queue_restored"] < stamps["first_frame"] <= stamps["first_input_handled"]
+    assert stamps["show_done"] < stamps["runtime_start"] and stamps["first_frame"] < stamps["storage_ready"]
+    assert stamps["recovery_ready"] <= stamps["queue_restored"] <= stamps["runtime_ready"]
     return stamps
 
 
@@ -122,6 +143,11 @@ def launch(env, state, *, count_comparisons=False):
     if env.get("MUZAITEN_STARTUP_TIMING") != "1":
         assert not any(line.startswith("startup ") for line in p.stderr.splitlines())
     count = int(re.search(rf"^boot-comparisons {pid} (\d+)$", p.stdout, re.M)[1]) if counter else None
+    result["storage_guard"] = bool(re.search(r"^boot-witness storage_guard [0-9]+ 1$", p.stdout, re.M))
+    if counter:
+        sql = re.search(rf"^boot-sql {pid} (\d+) (\d+) (\d+)$", p.stdout, re.M)
+        assert sql and int(sql[1]) > 0, "SQLite preparation was not observed"
+        result.update(source_scans=int(sql[2]), observation_prepares=int(sql[3]))
     return result, p.stderr.splitlines(), count
 
 
@@ -170,6 +196,38 @@ def main():
         # Warm the private registry, fonts and stores outside the measured samples.
         warmup, timing, comparisons, opens = observe_discovery(timed_env, state, executable, manifest_path)
         manifest_opens, helper_opens = opens[manifest_path], opens[executable]
+        if args.probe:
+            evidence = dict(warmup)
+            if args.probe == "window":
+                phases = {line.split()[1]: float(line.split()[2]) for line in timing if line.startswith("startup ")}
+                evidence.update(first_frame=phases["first_frame"], storage_ready=phases["storage_ready"])
+                assert phases["first_frame"] < phases["storage_ready"], phases
+            elif args.probe == "input":
+                assert warmup["storage_guard"], "Queue was not navigable with Clear queue disabled during startup"
+            elif args.probe == "queue":
+                assert 0 < warmup["observation_prepares"] < 100, warmup
+            elif args.probe == "source":
+                # A clean second process must reuse the index. Changing the main file stamp
+                # must force a validated rebuild from the authoritative groups.
+                sample, _, _ = launch(env, state, count_comparisons=True)
+                assert sample["source_scans"] == 0, sample
+                index, = case.root.glob("cache/projections/source-index-*.idx")
+                with index.open("r+b") as file:
+                    file.seek(-1, os.SEEK_END)
+                    last = file.read(1)[0]
+                    file.seek(-1, os.SEEK_END)
+                    file.write(bytes([last ^ 1]))
+                corrupt, _, _ = launch(env, state, count_comparisons=True)
+                assert corrupt["source_scans"] > 0, corrupt
+                core = state.parents[2] / "core.sqlite"
+                os.utime(core)
+                stale, _, _ = launch(env, state, count_comparisons=True)
+                assert stale["source_scans"] > 0, stale
+                evidence.update(reopen_scans=sample["source_scans"], corrupt_scans=corrupt["source_scans"],
+                                stale_scans=stale["source_scans"])
+            args.result.write_text(json.dumps(evidence, indent=2) + "\n")
+            print(args.probe, evidence, flush=True)
+            return
         samples = [launch(env, state)[0] for _ in range(args.samples)]
         medians = {key: statistics.median(s[key] for s in samples) for key in ("frame", "navigation")}
         errors = []
@@ -185,6 +243,7 @@ def main():
                       occurrence_comparisons=comparisons, comparison_limit=COMPARISON_LIMIT if comparisons is not None else None,
                       helper_opens=helper_opens, manifest_opens=manifest_opens)
         if not errors:
+            assert warmup["storage_guard"], warmup
             validate_timing(warmup, timing)
             if args.scenario == "helper":
                 with executable.open("rb") as stream:

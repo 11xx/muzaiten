@@ -77,11 +77,15 @@ class MainWindow final : public QMainWindow {
     Q_OBJECT
 
 public:
+    explicit MainWindow(CoreClient *core, QWidget *parent = nullptr);
+    void attachRuntime(LibraryReader *reader, LibraryWriter *writer, SettingsMirror *state,
+                       SettingsMirror *librarySettings, ArtworkCache *artwork);
     MainWindow(CoreClient *core, LibraryReader *reader, LibraryWriter *writer,
                SettingsMirror *state, SettingsMirror *librarySettings, ArtworkCache *artwork,
                QWidget *parent = nullptr);
     ~MainWindow() override;
 
+    void showStartupFailure(const QString &summary);
     void persistViewState();
     void setCloseHandler(std::function<void()> handler);
     void setLegacyAdoptionHandler(std::function<void()> handler);
@@ -444,6 +448,10 @@ private:
     void rememberCurrentSourceSelection();
     void restoreCurrentSourceSelection();
 
+    QLabel *m_loadingPage = nullptr;
+    std::optional<MainView> m_requestedView;
+    std::optional<bool> m_requestedCompactMenu;
+    std::function<void()> m_afterLoading;
     ArtistSidebar *m_artistSidebar = nullptr;
     QStackedWidget *m_mainStack = nullptr;
     ExtensionCatalogueView *m_catalogueView = nullptr;

@@ -26,6 +26,7 @@ public:
 
     explicit NavigationBar(QWidget *parent = nullptr);
 
+    void openDefaultExtension();
     void setActiveSection(Section section);
     void setExtensions(const QVector<ExtensionStatus> &extensions, const QString &activeExtensionId = {});
     void scheduleThemeRefresh();

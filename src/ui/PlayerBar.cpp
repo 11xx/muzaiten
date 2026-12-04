@@ -1202,6 +1202,25 @@ PlayerBar::PlayerBar(QWidget *parent)
 
     setCompactMenu(false);
     setPlaylistViewActionsActive(false);
+    const QSet<QAction *> available{showQueue, showPlaylists, searchRanking, keybindings, m_compactMenu, aboutApp};
+    for (auto *menu : findChildren<QMenu *>()) {
+        for (auto *action : menu->actions()) {
+            if (action->isEnabled() && !action->menu() && !action->isSeparator() && !available.contains(action))
+                m_runtimeActions.append(action);
+        }
+    }
+    m_runtimeControls = {m_previous, m_playPause, m_next, m_volumeButton, m_repeat, m_shuffle, m_radio, m_rating};
+
+}
+
+void PlayerBar::setStartupPending(bool pending)
+{
+    for (auto *action : std::as_const(m_runtimeActions)) action->setEnabled(!pending);
+    for (auto *control : std::as_const(m_runtimeControls)) control->setEnabled(!pending);
+    if (!pending) {
+        m_runtimeActions.clear();
+        m_runtimeControls.clear();
+    }
 }
 
 void PlayerBar::setRecoveryFolderAvailable(bool available)

@@ -1,6 +1,7 @@
 #include "domain/SourceIndexWriter.h"
 
 #include "core/AllocatorTuning.h"
+#include "core/StartupTiming.h"
 #include "domain/CoreSchema.h"
 #include "domain/CoreViewsInternal.h"
 #include "musicdata/ReaderRules.h"
@@ -813,14 +814,17 @@ void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, con
     }
 
     bool loadedFromMap = false;
+    bool mappingEnabled = true;
     if (!stamp.empty()) {
         auto opened = projections::openMappedProjection(cachePath, Base::kMagic, Base::kFormatVersion,
-            {.expectedStamp = stamp});
+            {.expectedStamp = stamp, .verifyPayloadChecksum = true});
+        mappingEnabled = opened.failure != projections::OpenFailure::DisabledByEnv;
         if (opened && base->bindMapped(std::move(opened.snapshot))) {
             loadedFromMap = true;
         }
     }
 
+    StartupTiming::mark(loadedFromMap ? "source_index_cache_hit" : "source_index_cache_miss");
     if (!loadedFromMap) {
         {
             Query rows(db, "SELECT canonical,body FROM ops_source_group");
@@ -864,7 +868,7 @@ void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, con
         }
 
         bool publishedMap = false;
-        if (!stamp.empty() && projections::isPathMmapSafe(cachePath)) {
+        if (mappingEnabled && !stamp.empty() && projections::isPathMmapSafe(cachePath)) {
             const auto asBytes = [](const auto &vec) -> std::span<const std::byte> {
                 if (vec.empty()) return {};
                 return std::as_bytes(std::span(vec));
@@ -892,6 +896,7 @@ void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, con
             base->bindHeap();
         }
     }
+    StartupTiming::mark("source_groups_ready");
     base->listingOwnersRead = storeResult([&] {
         const auto version = pragma(db, "PRAGMA user_version");
         std::set<std::string> ambiguous;

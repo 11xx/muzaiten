@@ -36,6 +36,7 @@ signals:
     void stopped(bool clean);
 private:
     void initializeFrontend();
+    void attachWindow();
     void releaseWindow(bool saveRuntimeState);
     void releaseWindowFromRuntime(quint64 showGeneration);
     void updateTray();

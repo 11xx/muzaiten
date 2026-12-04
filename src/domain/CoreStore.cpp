@@ -826,7 +826,7 @@ struct CoreStore::Connection {
               write ? CacheProfile::WritableOwner
                     : (reusableMode ? CacheProfile::ReusableReader : CacheProfile::TransientReader)),
           sources(sql), writable(write),
-          profile(path.profilePaths()),
+          profile(path.profilePaths()), file(path.file),
           dataRoot(StorePaths::absolute(path.profilePaths().data)),
           generation(path.generationId().text()),
           readOnlyWal(roWal) {}
@@ -839,6 +839,7 @@ struct CoreStore::Connection {
     std::unique_ptr<LocalSnapshot> snapshot;
     detail::Database sql;
     SourceIndexWriter sources;
+    std::unique_ptr<Query> observationLookup, legacyObservationLookup;
     bool writable;
     bool witnessAdvanced = false;
     int version = schemaVersion;
@@ -1032,7 +1033,6 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
         }
         if (reusable) {
             if (!statInfo) fail(CoreErrorCode::Unopened, "Core has not been initialized");
-            connection->file = path.file;
             connection->generation = path.generation.text();
             connection->device = statInfo->st_dev;
             connection->inode = statInfo->st_ino;
@@ -4649,25 +4649,35 @@ CoreResult<std::optional<std::string>> CoreStore::observationIdentity(const Exte
         const std::string opaque = key.ref.key.toStdString();
         const auto kind = musicdata::recordName(key.recordKind);
         if (db->version >= observationCoordinateSchemaVersion) {
-            Query row(db->sql, R"(SELECT public_id FROM ops_observation_identity
-                WHERE scope=?1 AND extension=?2 AND account=?3 AND service=?4 AND item=?5 AND opaque_key=?6
-                    AND record_kind=?7)",
-                static_cast<RowId>(key.scope), ext, acct, svc, item, opaque, kind);
-            if (row.next()) return std::string(row.text(0));
-            if (key.scope == ExtensionCatalogue::ObservationScope::Account) {
-                Query legacy(db->sql, R"(SELECT public_id FROM ops_observation_identity_v29
-                    WHERE extension=?1 AND account=?2 AND service=?3 AND item=?4 AND opaque_key=?5
-                        AND record_kind=?6)",
-                    ext, acct, svc, item, opaque, kind);
+            // Only the prepared statement belongs to the connection. Each lookup binds
+            // the entire coordinate and reads the caller's current transaction.
+            const auto lookup = [&](std::unique_ptr<Query> &cached, const char *sql, bool scoped) {
+                auto row = std::move(cached);
+                if (!row) row = std::make_unique<Query>(db->sql, sql);
+                int i = 0;
+                if (scoped) row->bindInteger(++i, static_cast<RowId>(key.scope));
+                for (const auto field : {std::string_view(ext), std::string_view(acct), std::string_view(svc),
+                                         std::string_view(item), std::string_view(opaque), kind})
+                    row->bindText(++i, field);
                 std::optional<std::string> found;
-                while (legacy.next()) {
-                    if (found) {
+                if (row->next()) {
+                    found = std::string(row->text(0));
+                    if (!scoped && row->next()) {
                         detail::recordObservationCollisionRefusal("lookup", key);
                         fail(CoreErrorCode::Rejected, "observation_identity_collision");
                     }
-                    found = std::string(legacy.text(0));
                 }
-                if (found) return found;
+                row->reset();
+                cached = std::move(row);
+                return found;
+            };
+            if (auto found = lookup(db->observationLookup, R"(SELECT public_id FROM ops_observation_identity
+                WHERE scope=?1 AND extension=?2 AND account=?3 AND service=?4 AND item=?5 AND opaque_key=?6
+                    AND record_kind=?7)", true)) return found;
+            if (key.scope == ExtensionCatalogue::ObservationScope::Account) {
+                return lookup(db->legacyObservationLookup, R"(SELECT public_id FROM ops_observation_identity_v29
+                    WHERE extension=?1 AND account=?2 AND service=?3 AND item=?4 AND opaque_key=?5
+                        AND record_kind=?6)", false);
             }
             return std::nullopt;
         }

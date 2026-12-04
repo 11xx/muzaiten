@@ -1,5 +1,7 @@
 // Qt loads this test driver only for a desktop launch with -testability.
 #include <QAbstractButton>
+#include <QAction>
+#include <QLabel>
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QEvent>
@@ -39,16 +41,28 @@ public:
                 QTest::mouseRelease(button, Qt::LeftButton);
                 ok = ok && button->isChecked() && !QApplication::activeModalWidget();
             }
-            QWidget *page = nullptr;
-            for (auto *widget : window->findChildren<QWidget *>())
-                if (widget->inherits("QueueScreen") && widget->isVisible()) page = widget;
-            mark("navigation", ok && page);
+            const auto queueVisible = [window]() -> QWidget * {
+                for (auto *widget : window->findChildren<QWidget *>())
+                    if (widget->inherits("QueueScreen") && widget->isVisible()) return widget;
+                return nullptr;
+            };
+            auto *loading = window->findChild<QLabel *>("StartupLoadingPage");
+            const bool loadingQueue = loading && loading->isVisible() && loading->text() == "Loading queue…";
+            mark("navigation", ok && (loadingQueue || queueVisible()));
+            QAction *clear = nullptr;
+            for (auto *action : window->findChildren<QAction *>())
+                if (action->text() == "Clear queue") clear = action;
+            const bool guarded = loadingQueue && clear && !clear->isEnabled();
+            if (guarded) clear->trigger();
+            mark("storage_guard", guarded);
             const int rows = qEnvironmentVariableIntValue("MUZAITEN_WITNESS_ROWS");
-            const bool populated = page && QTest::qWaitFor([page, rows] {
+            const bool populated = QTest::qWaitFor([queueVisible, rows, clear] {
+                auto *page = queueVisible();
+                if (!page || !clear || !clear->isEnabled()) return false;
                 for (auto *view : page->findChildren<QAbstractItemView *>())
                     if (view->isVisible() && view->model() && view->model()->rowCount() == rows) return true;
                 return false;
-            }, 3000);
+            }, 20000);
             mark("restored", populated);
             std::raise(SIGTERM);
         });

@@ -78,7 +78,7 @@ SourceDecision decide(const std::shared_ptr<const SourceIndex> &index, const Sou
     if (!group) return result;
     const auto select = [&](const Choice &choice, SourceReason reason) {
         result.reason = reason;
-        result.actual = std::shared_ptr<const IndexedSource>(index, choice.source);
+        result.actual = std::shared_ptr<const IndexedSource>(group, choice.source);
         result.binding = choice.binding;
         if (choice.route) {
             if (!choice.route->connection.empty()) result.connection = choice.route->connection;

@@ -1,5 +1,10 @@
 # Controls and keybindings
 
+The player bar, menus and navigation appear while the library opens. Choose a
+tab to see its loading state. The selected view fills in when the runtime is
+ready. Playback and storage changes become available after recovery and queue
+restoration. A storage error identifies the affected store and offers a retry.
+
 ## Global
 
 - `1` — queue view (press again to reveal the currently playing row)

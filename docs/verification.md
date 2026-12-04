@@ -44,7 +44,9 @@ for the warm release read.
 
 Both startup checks launch the desktop against 1,500 synthetic recordings. A
 Qt test driver observes the main window paint, clicks the visible Queue button,
-and checks the active page and exact restored row count. The landing witness
+checks the loading page and disabled Clear queue action, then verifies the
+selected page contains the exact restored row count. The timed frame must
+precede storage readiness. The landing witness
 restores 12,000 queued rows. A diagnostic launch counts comparisons between
 occurrence IDs throughout the desktop process and allows up to ten per restored
 row. Linux file-open watches require discovery to read the manifest and leave

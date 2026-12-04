@@ -88,7 +88,7 @@ void ViewStatePersistence::loadViewSettings()
                             mainWindow.value(QStringLiteral("centerSplitter")).toArray(),
                             {kPanelMinimumHeight, kPanelMinimumHeight},
                             kCenterSplitterMinimumTotal);
-    m_window.m_mainView = mainViewFromName(mainWindow.value(QStringLiteral("mainView")).toString());
+    m_window.m_mainView = m_window.m_requestedView.value_or(mainViewFromName(mainWindow.value(QStringLiteral("mainView")).toString()));
     m_window.m_libraryExplorerDirectory = mainWindow.value(QStringLiteral("libraryExplorerDirectory")).toString();
     const QString storedFreeRoamDirectory = mainWindow.value(QStringLiteral("freeRoamDirectory")).toString();
     m_window.m_freeRoamDirectory = MainWindow::restoredFreeRoamDirectory(storedFreeRoamDirectory);

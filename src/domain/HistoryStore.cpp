@@ -1,4 +1,5 @@
 #include "domain/HistoryStore.h"
+#include "core/StartupTiming.h"
 
 #include "domain/CoreGraph.h"
 #include "domain/GenerationLease.h"
@@ -439,18 +440,22 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                 fail(CoreErrorCode::Busy, "History requires journal recovery by its owner");
         }
 
-        const auto statInfo = fresh ? std::nullopt : StorePaths::privateFile(path.file);
+        const auto statInfo = files ? files->main : fresh ? std::nullopt : StorePaths::privateFile(path.file);
         const auto pair = partner ? *partner : checkedResult(
             checkedResult(CoreStore::open(path.core)).installation());
-        const auto verify = [&](const Database &sql, bool allowSchemaCache, bool inspectWitness = false) {
+        if (owner) StartupTiming::mark("history_header_checked");
+        const auto verify = [&](const Database &sql, bool preflight, bool inspectWitness = false) {
             sql.exec("BEGIN");
-            const auto version = verifySchema(sql, statInfo, path.core.generationId().text(), allowSchemaCache);
+            const auto version = verifySchema(sql, statInfo, path.core.generationId().text(), !owner);
+            if (owner) StartupTiming::mark(preflight ? "history_preflight_schema_checked" : "history_writer_schema_checked");
             if (version < headerVersion)
                 fail(CoreErrorCode::UnknownSchema, "History WAL predates its checkpointed schema");
             const auto installation = readHistoryInstallation(sql);
             if (owner && (version < historySchemaVersion || inspectWitness)) {
-                if (version >= pairedHistorySchemaVersion) checkWitness(sql, installation.writerOrigin);
-                else if (privateFileExists(path.file.native() + ".accepted"))
+                if (version >= pairedHistorySchemaVersion) {
+                    checkWitness(sql, installation.writerOrigin);
+                    StartupTiming::mark("history_witness_checked");
+                } else if (privateFileExists(path.file.native() + ".accepted"))
                     fail(CoreErrorCode::RecoveryRequired, "History schema predates its acknowledged write witness");
             }
             verifyPair(installation, pair);
@@ -478,13 +483,14 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                     if (!scratch.isValid()) fail(CoreErrorCode::Storage, "Cannot create private History inspection directory");
                     const auto snapshot = StorePaths::absolute(scratch.filePath(QStringLiteral("history.sqlite")));
                     files->copyWalSnapshot(path.file, snapshot);
+                    StartupTiming::mark("history_wal_snapshot_copied");
                     const Database inspection(snapshot, DatabaseAccess::ReadOnly);
-                    verify(inspection, false, true);
+                    verify(inspection, true, true);
                 } else if (pageSize || files->shm) {
                     const Database inspection(path.file, pageSize ? DatabaseAccess::Immutable : DatabaseAccess::ReadOnlyWal);
                     if (pageSize && pragma(inspection, "PRAGMA page_size") != pageSize)
                         fail(CoreErrorCode::RecoveryRequired, "History WAL page size differs from the database");
-                    verify(inspection, false, pageSize != 0);
+                    verify(inspection, true, pageSize != 0);
                 }
                 // The read connection closes before the writer establishes its WAL mapping.
                 checkedResult(path.recheck());
@@ -495,9 +501,11 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                 throw Failure{std::move(inspected.error())};
             }
         }
+        if (owner) StartupTiming::mark("history_preflight_done");
         if (fresh) seedDatabase(path.file, true);
         auto opened = std::make_unique<Connection>(path, std::move(lease));
         const auto &sql = opened->sql;
+        if (owner) StartupTiming::mark("history_connection_open");
         if (fresh) {
             initialize(sql, pair);
             if (const auto freshStat = StorePaths::privateFile(path.file)) {
@@ -506,11 +514,11 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                     path.core.generationId().text()});
             }
         } else {
-            const auto version = verify(sql, !owner);
+            const auto version = verify(sql, false);
             if (owner) {
                 sql.exec("COMMIT");
-                sql.exec("PRAGMA synchronous=FULL");
                 if (version < historySchemaVersion) {
+                    sql.exec("PRAGMA synchronous=FULL");
                     Transaction migration(sql);
                     if (version < pairedHistorySchemaVersion) installPairSchema(sql);
                     if (version < componentHistorySchemaVersion) installCountSchema(sql);
@@ -531,7 +539,7 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
         }
         if (owner) {
             sql.configureWal(true);
-            historyFrontier(sql);
+            StartupTiming::mark("history_wal_configured");
         }
         return HistoryStore(std::move(opened));
     });

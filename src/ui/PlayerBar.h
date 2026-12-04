@@ -23,6 +23,7 @@ class PlayerBar final : public QWidget {
 public:
     explicit PlayerBar(QWidget *parent = nullptr);
 
+    void setStartupPending(bool pending);
     void setExtensions(const QVector<ExtensionStatus> &extensions);
     void setTrackText(const QString &text);
     void setTrackInfo(const QString &title, const QString &subtitle, int rating0To100);
@@ -210,6 +211,8 @@ signals:
     void aboutRequested();
 
 private:
+    QList<QAction *> m_runtimeActions;
+    QList<QWidget *> m_runtimeControls;
     void refreshTheme();
     void restyleFrame(bool force = false);
     void restyleMenuBar(bool force = false);

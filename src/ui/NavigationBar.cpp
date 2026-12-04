@@ -202,30 +202,7 @@ NavigationBar::NavigationBar(QWidget *parent)
     connect(m_searchBtn, &QToolButton::clicked, this, [this] { emit sectionRequested(Section::Search); });
     connect(m_historyBtn, &QToolButton::clicked, this, &NavigationBar::historyRequested);
 
-    connect(m_extensionBtn, &QToolButton::clicked, this, [this] {
-        const auto isCatalogueReady = [](const ExtensionStatus &ext) {
-            return extensionCanInvokeActions(ext.state)
-                && ext.granted.contains(QStringLiteral("catalogue"))
-                && !ext.destinations.isEmpty();
-        };
-        const ExtensionStatus *chosen = nullptr;
-        for (const auto &ext : m_extensions) {
-            if (isCatalogueReady(ext)) {
-                if (!m_activeExtensionId.isEmpty() && ext.id == m_activeExtensionId) {
-                    chosen = &ext;
-                    break;
-                }
-                if (!chosen) chosen = &ext;
-            }
-        }
-        if (chosen) {
-            emit extensionCatalogueRequested(chosen->id, QString());
-        } else {
-            QString targetId;
-            if (!m_extensions.isEmpty()) targetId = m_extensions.first().id;
-            emit manageExtensionsRequested(targetId);
-        }
-    });
+    connect(m_extensionBtn, &QToolButton::clicked, this, [this] { emit sectionRequested(Section::Extensions); });
 
     connect(m_attentionBtn, &QPushButton::clicked, this, [this] {
         const QString extId = m_attentionBtn->property("extensionId").toString();
@@ -236,6 +213,32 @@ NavigationBar::NavigationBar(QWidget *parent)
     setActiveSection(Section::Library);
     rebuildExtensionControls();
     applyTheme();
+}
+
+void NavigationBar::openDefaultExtension()
+{
+    const auto isCatalogueReady = [](const ExtensionStatus &ext) {
+        return extensionCanInvokeActions(ext.state)
+            && ext.granted.contains(QStringLiteral("catalogue"))
+            && !ext.destinations.isEmpty();
+    };
+    const ExtensionStatus *chosen = nullptr;
+    for (const auto &ext : m_extensions) {
+        if (isCatalogueReady(ext)) {
+            if (!m_activeExtensionId.isEmpty() && ext.id == m_activeExtensionId) {
+                chosen = &ext;
+                break;
+            }
+            if (!chosen) chosen = &ext;
+        }
+    }
+    if (chosen) {
+        emit extensionCatalogueRequested(chosen->id, QString());
+    } else {
+        QString targetId;
+        if (!m_extensions.isEmpty()) targetId = m_extensions.first().id;
+        emit manageExtensionsRequested(targetId);
+    }
 }
 
 QToolButton *NavigationBar::buttonForTabId(const QString &tabId) const

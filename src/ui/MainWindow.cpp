@@ -476,25 +476,14 @@ static PlaylistItem playlistItemFromTrack(const Track &track, const QString &que
 MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter *writer,
                        SettingsMirror *stateSettings, SettingsMirror *librarySettings, ArtworkCache *artwork,
                        QWidget *parent)
-    : QMainWindow(parent)
-    , m_core(client)
+    : MainWindow(client, parent)
 {
-    m_player    = m_core->player();
-    m_playback  = m_core->backend();
-    m_libraryReader = reader;
-    m_libraryWriter = writer;
-    m_state = stateSettings;
-    m_librarySettings = librarySettings;
-    m_artworkCache = artwork;
-    m_artistRequests = new QObject(this);
-    m_albumRequests = new QObject(this);
-    m_trackRequests = new QObject(this);
-    m_directoryRequests = new QObject(this);
-    m_libraryFilePlayRequests = new QObject(this);
-    m_queueAnnotationRequests = new QObject(this);
-    m_bulkAnnotationRequests = new QObject(this);
-    m_viewStatePersistence = new ViewStatePersistence(*this);
-    m_queueSnapshotStore = new QueueSnapshotStore(*m_core, *m_state, this);
+    attachRuntime(reader, writer, stateSettings, librarySettings, artwork);
+}
+
+MainWindow::MainWindow(CoreClient *client, QWidget *parent)
+    : QMainWindow(parent), m_core(client), m_player(client->player()), m_playback(client->backend())
+{
     setWindowTitle(QStringLiteral("muzaiten"));
     qRegisterMetaType<RatingTagSyncSummary>("RatingTagSyncSummary");
     resize(1440, 900);
@@ -530,9 +519,75 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
             switchMainView(MainView::Search);
             break;
         case NavigationBar::Section::Extensions:
+            if (m_loadingPage) switchMainView(MainView::ExtensionCatalogue);
+            else m_navBar->openDefaultExtension();
             break;
         }
     });
+    connect(m_playerBar, &PlayerBar::compactMenuChanged, this, &MainWindow::applyCompactMenu);
+    connect(m_playerBar, &PlayerBar::aboutRequested, this, [this]() {
+        QMessageBox::about(
+            this, QStringLiteral("About muzaiten"),
+            QStringLiteral("<b>muzaiten</b> %1<br/>"
+                           "A local-first music player with an offline recommendation engine.<br/>"
+                           "Released into the public domain under the Unlicense.")
+                .arg(QCoreApplication::applicationVersion().toHtmlEscaped()));
+    });
+    m_mainStack = new QStackedWidget(central);
+    centralLayout->addWidget(m_mainStack, 1);
+    setCentralWidget(central);
+    m_loadingPage = new QLabel(tr("Loading library…"), m_mainStack);
+    m_loadingPage->setObjectName(QStringLiteral("StartupLoadingPage"));
+    m_loadingPage->setAlignment(Qt::AlignCenter);
+    m_mainStack->addWidget(m_loadingPage);
+    m_playerBar->setStartupPending(true);
+
+    // Connections owned by the loading page expire when the verified frontend attaches.
+    const auto afterLoading = [this](QString label, std::function<void()> open) {
+        m_loadingPage->setText(label);
+        m_afterLoading = std::move(open);
+    };
+    connect(m_navBar, &NavigationBar::historyRequested, m_loadingPage, [this, afterLoading] {
+        afterLoading(tr("Loading listening history…"), [this] { showListeningHistory(); });
+    });
+    connect(m_navBar, &NavigationBar::manageExtensionsRequested, m_loadingPage, [this, afterLoading](const QString &id) {
+        m_navBar->setActiveSection(NavigationBar::Section::Extensions);
+        afterLoading(tr("Loading extension catalogues…"), [this, id] { emit m_navBar->manageExtensionsRequested(id); });
+    });
+    m_navBar->setContextMenuPolicy(Qt::PreventContextMenu);
+    connect(m_playerBar, &PlayerBar::keybindingsRequested, m_loadingPage, [this, afterLoading] {
+        afterLoading(tr("Loading keybinds…"), [this] { configureKeybindings(); });
+    });
+    connect(m_playerBar, &PlayerBar::searchRankingRequested, m_loadingPage, [this, afterLoading] {
+        afterLoading(tr("Loading search settings…"), [this] { configureSearchRanking(); });
+    });
+    connect(m_playerBar, &PlayerBar::queueViewRequested, this, [this] { switchMainView(MainView::Queue); });
+    connect(m_playerBar, &PlayerBar::playlistViewRequested, this, [this] { switchMainView(MainView::Playlist); });
+}
+
+void MainWindow::attachRuntime(LibraryReader *reader, LibraryWriter *writer,
+                               SettingsMirror *stateSettings, SettingsMirror *librarySettings, ArtworkCache *artwork)
+{
+    Q_ASSERT(m_loadingPage && reader && writer && stateSettings && librarySettings);
+    delete std::exchange(m_loadingPage, nullptr);
+    m_playerBar->setStartupPending(false);
+    m_navBar->setContextMenuPolicy(Qt::CustomContextMenu);
+    auto *central = centralWidget();
+    auto *centralLayout = qobject_cast<QVBoxLayout *>(central->layout());
+    m_libraryReader = reader;
+    m_libraryWriter = writer;
+    m_state = stateSettings;
+    m_librarySettings = librarySettings;
+    m_artworkCache = artwork;
+    m_artistRequests = new QObject(this);
+    m_albumRequests = new QObject(this);
+    m_trackRequests = new QObject(this);
+    m_directoryRequests = new QObject(this);
+    m_libraryFilePlayRequests = new QObject(this);
+    m_queueAnnotationRequests = new QObject(this);
+    m_bulkAnnotationRequests = new QObject(this);
+    m_viewStatePersistence = new ViewStatePersistence(*this);
+    m_queueSnapshotStore = new QueueSnapshotStore(*m_core, *m_state, this);
     connect(m_navBar, &NavigationBar::historyRequested, this, &MainWindow::showListeningHistory);
     connect(m_navBar, &NavigationBar::extensionCatalogueRequested, this, &MainWindow::openCatalogue);
     connect(m_navBar, &NavigationBar::manageExtensionsRequested, this, [this](const QString &extId) {
@@ -551,7 +606,6 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         m_playerBar->setTabBarVisible(showTabBar);
     }
 
-    m_mainStack = new QStackedWidget(central);
     m_queueStore = new QueueStore(this);
 
     m_rootSplitter = new QSplitter(Qt::Horizontal, m_mainStack);
@@ -630,9 +684,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
 
     m_mainStack->addWidget(m_rootSplitter);
 
-    centralLayout->addWidget(m_mainStack, 1);
     centralLayout->addWidget(m_panelSearch, 0);
-    setCentralWidget(central);
 
     m_scanProgress = new QProgressBar(this);
     m_scanProgress->setRange(0, 0);
@@ -1192,6 +1244,10 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
                     if (m_navBar) m_navBar->setExtensions(m_extensions);
                     if (m_catalogueView) m_catalogueView->setExtensions(m_extensions);
                     refreshExtensionQueueCapabilities();
+                    if (m_requestedView == MainView::ExtensionCatalogue) {
+                        m_requestedView.reset();
+                        m_navBar->openDefaultExtension();
+                    }
                 }
             });
     };
@@ -1408,7 +1464,6 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         m_core->post([](AppCore &core) { core.cancelBackfill(); });
         statusBar()->showMessage(QStringLiteral("Cancelling scrobble backfill..."), 4000);
     });
-    connect(m_playerBar, &PlayerBar::compactMenuChanged, this, &MainWindow::applyCompactMenu);
     connect(m_playerBar, &PlayerBar::alwaysShowTrayChanged, this, [this](bool enabled) {
         m_state->setSetting(QStringLiteral("tray.alwaysVisible"), enabled ? QStringLiteral("true") : QStringLiteral("false"));
     });
@@ -1428,7 +1483,6 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     connect(m_playerBar, &PlayerBar::resetPanelOrderRequested, this, &MainWindow::resetPanelOrder);
     connect(m_playerBar, &PlayerBar::resetViewPreferencesRequested, this, &MainWindow::resetViewPreferences);
     connect(m_playerBar, &PlayerBar::panelOrderRequested, this, &MainWindow::openPanelOrderDialog);
-    connect(m_playerBar, &PlayerBar::queueViewRequested, this, [this]() { switchMainView(MainView::Queue); });
     connect(m_playerBar, &PlayerBar::queueClearRequested, this, &MainWindow::clearQueue);
     connect(m_playerBar, &PlayerBar::queueClearPlayNextPriorityRequested, this, &MainWindow::clearPlayNextPriority);
     connect(m_playerBar, &PlayerBar::queueSaveAsRequested, this, &MainWindow::saveCurrentQueueAs);
@@ -1495,21 +1549,12 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         }
         startArtistRadio(current.artistName);
     });
-    connect(m_playerBar, &PlayerBar::aboutRequested, this, [this]() {
-        QMessageBox::about(
-            this, QStringLiteral("About muzaiten"),
-            QStringLiteral("<b>muzaiten</b> %1<br/>"
-                           "A local-first music player with an offline recommendation engine.<br/>"
-                           "Released into the public domain under the Unlicense.")
-                .arg(QCoreApplication::applicationVersion().toHtmlEscaped()));
-    });
     connect(m_playerBar, &PlayerBar::rediscoveryMixRequested, this, [this]() {
         startMix(QStringLiteral("rediscovery"));
     });
     connect(m_playerBar, &PlayerBar::deepCutsMixRequested, this, [this]() {
         startMix(QStringLiteral("deepcuts"));
     });
-    connect(m_playerBar, &PlayerBar::playlistViewRequested, this, [this]() { switchMainView(MainView::Playlist); });
     connect(m_playerBar, &PlayerBar::playlistNewRequested, this, [this]() {
         switchMainView(MainView::Playlist);
         ensurePlaylistView()->createPlaylist();
@@ -1638,6 +1683,8 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     loadPlaybackProfile();
     loadPlaybackResumeSettings();
     loadViewSettings();
+    if (m_requestedView != MainView::ExtensionCatalogue) m_requestedView.reset();
+    if (m_requestedCompactMenu) applyCompactMenu(*std::exchange(m_requestedCompactMenu, {}));
     loadSearchRankingConfig();
     adoptQueueSession();
     syncRadioUiState();
@@ -1650,6 +1697,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     configureLastFm();
     loadExistingLibrary();
     StartupTiming::mark("initial_library_requested");
+    if (m_afterLoading) QTimer::singleShot(0, this, std::exchange(m_afterLoading, {}));
     // AppCore restores playback once per process.
     // Resume the lazy fill if a previous run left placeholder rows (e.g. closed
     // mid-fill or after a canceled scan). Deferred so the window shows first.
@@ -1657,6 +1705,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         StartupTiming::mark("metadata_pump_start");
         pumpMetadataFill();
         StartupTiming::mark("metadata_pump_posted");
+        StartupTiming::finish(StartupTiming::Frontend);
     });
 }
 
@@ -1760,7 +1809,7 @@ void MainWindow::changeEvent(QEvent *event)
             if (m_libraryWriter != nullptr) {
                 m_libraryWriter->releaseIdleMemory();
             }
-            if (m_core != nullptr) {
+            if (m_core->isReady()) {
                 m_core->post([](AppCore &core) { core.trimMemoryCaches(); });
             }
             muzaiten::AllocatorTuning::reclaimUnusedMemory();
@@ -1775,8 +1824,19 @@ void MainWindow::changeEvent(QEvent *event)
     }
 }
 
+void MainWindow::showStartupFailure(const QString &summary)
+{
+    if (!m_loadingPage) return;
+    m_loadingPage->setTextFormat(Qt::PlainText);
+    m_loadingPage->setText(summary);
+    m_afterLoading = {};
+    m_navBar->setEnabled(false);
+    m_playerBar->setEnabled(false);
+}
+
 void MainWindow::persistViewState()
 {
+    if (!m_state) return;
     if (m_ratingSyncController) m_ratingSyncController->flushPendingEdits(true);
     QHash<QString, QVector<QPair<quint64, AppCore::TrackFlagEdit>>> pendingFlagsByKind;
     for (auto it = m_pendingFlagEdits.cbegin(); it != m_pendingFlagEdits.cend(); ++it) {
@@ -1813,7 +1873,7 @@ void MainWindow::persistViewState()
 
 void MainWindow::restylePanelBorders(bool force)
 {
-    if (m_restylingPanelBorders) return;
+    if (m_restylingPanelBorders || !m_artistSidebar || !m_centerSplitter) return;
     QScopedValueRollback restyleGuard(m_restylingPanelBorders, true);
     setStyleSheetIfChanged(m_artistSidebar, mainArtistSidebarStyleSheet(m_artistSidebar), force);
     setStyleSheetIfChanged(m_centerSplitter, mainCenterFrameStyleSheet(m_centerSplitter), force);
@@ -3373,25 +3433,6 @@ bool showsSidebarAlbumArt(MainView view)
 
 void MainWindow::switchMainView(MainView view)
 {
-    if (m_mainView == MainView::LibraryFileExplorer && view != m_mainView && m_libraryFilePlay)
-        cancelLibraryFilePlayback();
-    if (m_mainView == MainView::ExtensionCatalogue && view != m_mainView && m_catalogueView) m_catalogueView->suspend();
-    const bool wasBrowsing = showsSidebarAlbumArt(m_mainView);
-    m_mainView = view;
-    if (browsingLocalCatalogue() && wasBrowsing != showsSidebarAlbumArt(view)) {
-        if (wasBrowsing) {
-            ++m_catalogueEpoch;
-            for (auto *context : {m_artistRequests, m_albumRequests, m_trackRequests})
-                m_libraryReader->supersede(context, ++m_readRevisions[context]);
-            if (m_musicExplorerView)
-                m_libraryReader->supersede(m_musicExplorerView, ++m_readRevisions[m_musicExplorerView]);
-        } else {
-            refreshArtists();
-        }
-    }
-    m_playerBar->setExplorerOptionsVisible(view == MainView::LibraryFileExplorer || view == MainView::FreeRoamFileExplorer);
-    m_playerBar->setAlbumArtVisible(!showsSidebarAlbumArt(view));
-    m_playerBar->setPlaylistViewActionsActive(view == MainView::Playlist);
     if (m_navBar) {
         switch (view) {
         case MainView::LibraryPanels:
@@ -3416,6 +3457,41 @@ void MainWindow::switchMainView(MainView view)
             break;
         }
     }
+    if (m_loadingPage) {
+        m_requestedView = view;
+        m_afterLoading = {};
+        switch (view) {
+        case MainView::Queue: m_loadingPage->setText(tr("Loading queue…")); break;
+        case MainView::Playlist: m_loadingPage->setText(tr("Loading playlists…")); break;
+        case MainView::Search: m_loadingPage->setText(tr("Loading search…")); break;
+        case MainView::LibraryFileExplorer:
+        case MainView::FreeRoamFileExplorer: m_loadingPage->setText(tr("Loading files…")); break;
+        case MainView::ExtensionCatalogue: m_loadingPage->setText(tr("Loading catalogue…")); break;
+        default: m_loadingPage->setText(tr("Loading library…")); break;
+        }
+        return;
+    }
+    if (m_requestedView == MainView::ExtensionCatalogue && view != MainView::ExtensionCatalogue)
+        m_requestedView.reset();
+    if (m_mainView == MainView::LibraryFileExplorer && view != m_mainView && m_libraryFilePlay)
+        cancelLibraryFilePlayback();
+    if (m_mainView == MainView::ExtensionCatalogue && view != m_mainView && m_catalogueView) m_catalogueView->suspend();
+    const bool wasBrowsing = showsSidebarAlbumArt(m_mainView);
+    m_mainView = view;
+    if (browsingLocalCatalogue() && wasBrowsing != showsSidebarAlbumArt(view)) {
+        if (wasBrowsing) {
+            ++m_catalogueEpoch;
+            for (auto *context : {m_artistRequests, m_albumRequests, m_trackRequests})
+                m_libraryReader->supersede(context, ++m_readRevisions[context]);
+            if (m_musicExplorerView)
+                m_libraryReader->supersede(m_musicExplorerView, ++m_readRevisions[m_musicExplorerView]);
+        } else {
+            refreshArtists();
+        }
+    }
+    m_playerBar->setExplorerOptionsVisible(view == MainView::LibraryFileExplorer || view == MainView::FreeRoamFileExplorer);
+    m_playerBar->setAlbumArtVisible(!showsSidebarAlbumArt(view));
+    m_playerBar->setPlaylistViewActionsActive(view == MainView::Playlist);
     if (view == MainView::LibraryPanels) {
         m_libraryCenterStack->setCurrentWidget(m_centerSplitter);
         m_mainStack->setCurrentWidget(m_rootSplitter);
@@ -3468,7 +3544,7 @@ void MainWindow::switchMainView(MainView view)
         playlistView->focusPlaylistList();
     } else if (view == MainView::ExtensionCatalogue) {
         if (m_panelSearch) m_panelSearch->deactivateForNonMainView();
-        m_mainStack->setCurrentWidget(m_catalogueView);
+        m_mainStack->setCurrentWidget(ensureCatalogueView());
     } else {
         if (m_panelSearch != nullptr) {
             m_panelSearch->deactivateForNonMainView();
@@ -5393,6 +5469,10 @@ void MainWindow::applyTrackInfoPaneVisible(bool visible)
 void MainWindow::applyCompactMenu(bool compact)
 {
     m_playerBar->setCompactMenu(compact);
+    if (!m_state) {
+        m_requestedCompactMenu = compact;
+        return;
+    }
     QJsonObject root;
     root.insert(QStringLiteral("compactMenu"), compact);
     m_state->setSetting(QStringLiteral("playerBar.view"), QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)));

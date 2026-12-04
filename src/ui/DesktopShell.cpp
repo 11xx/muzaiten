@@ -41,16 +41,21 @@ DesktopShell::DesktopShell(RuntimeHost::Mode mode, RuntimeHost::BackendFactory f
     m_tray->setIcon(qApp->windowIcon());
     m_tray->setToolTip(QStringLiteral("muzaiten"));
     m_trayMenu->addAction(QStringLiteral("Show muzaiten"), this, &DesktopShell::showWindow);
-    m_trayMenu->addAction(QStringLiteral("Play / pause"), m_client->player(), &PlayerClient::togglePlayPause);
-    m_trayMenu->addAction(QStringLiteral("Next"), m_client->player(), &PlayerClient::next);
-    m_trayMenu->addAction(QStringLiteral("Previous"), m_client->player(), &PlayerClient::previous);
-    m_trayMenu->addAction(QStringLiteral("Stop"), m_client->player(), &PlayerClient::stop);
+    for (auto *action : {
+            m_trayMenu->addAction(QStringLiteral("Play / pause"), m_client->player(), &PlayerClient::togglePlayPause),
+            m_trayMenu->addAction(QStringLiteral("Next"), m_client->player(), &PlayerClient::next),
+            m_trayMenu->addAction(QStringLiteral("Previous"), m_client->player(), &PlayerClient::previous),
+            m_trayMenu->addAction(QStringLiteral("Stop"), m_client->player(), &PlayerClient::stop),
+        }) {
+        action->setEnabled(false);
+        connect(m_client, &CoreClient::ready, action, [action] { action->setEnabled(true); });
+    }
     m_trayMenu->addSeparator();
     m_trayMenu->addAction(QStringLiteral("Quit"), this, &DesktopShell::quit);
     m_tray->setContextMenu(m_trayMenu);
     connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
         if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) showWindow();
-        else if (reason == QSystemTrayIcon::MiddleClick) m_client->player()->togglePlayPause();
+        else if (m_client->isReady() && reason == QSystemTrayIcon::MiddleClick) m_client->player()->togglePlayPause();
     });
     connect(m_client->player(), &PlayerClient::currentTrackChanged, this, [this](const Track &track, bool) {
         const QString title = track.title.isEmpty() ? track.filename : track.title;
@@ -81,7 +86,10 @@ DesktopShell::DesktopShell(RuntimeHost::Mode mode, RuntimeHost::BackendFactory f
         emit stopped(false);
     });
     connect(m_client, &CoreClient::ready, this, &DesktopShell::initializeFrontend);
-    connect(m_runtime, &RuntimeHost::startupFailed, this, &DesktopShell::startupFailed);
+    connect(m_runtime, &RuntimeHost::startupFailed, this, [this](const StartupStorage::Report &report) {
+        if (m_window) m_window->showStartupFailure(report.summary());
+        emit startupFailed(report);
+    });
     connect(m_client, &CoreClient::showWindowRequested, this, &DesktopShell::showWindow);
     connect(m_client, &CoreClient::releaseWindowRequested, this, &DesktopShell::releaseWindowFromRuntime);
     connect(m_client, &CoreClient::quitRequested, this, &DesktopShell::quit);
@@ -98,9 +106,14 @@ DesktopShell::~DesktopShell()
     delete m_trayMenu;
 }
 MainWindow *DesktopShell::window() const { return m_window; }
-void DesktopShell::start(const StoreGeneration &generation) { m_runtime->start(generation); }
+void DesktopShell::start(const StoreGeneration &generation)
+{
+    if (m_showWhenReady) showWindow();
+    m_runtime->start(generation);
+}
 void DesktopShell::start(const StoreGeneration &generation, const muzaiten::domain::GenerationId &catalogue)
 {
+    if (m_showWhenReady) showWindow();
     m_runtime->start(generation, catalogue);
 }
 
@@ -132,44 +145,67 @@ void DesktopShell::initializeFrontend()
         if (key == QStringLiteral("tray.alwaysVisible")) updateTray();
     });
     StartupTiming::mark("frontend_services_ready");
-    if (m_showWhenReady) showWindow();
+    if (m_window) {
+        attachWindow();
+        if (m_quitAfterCreate) {
+            m_quitAfterCreate = false;
+            quit();
+        }
+    } else if (m_showWhenReady) {
+        showWindow();
+    }
     if (m_quitting) return;
     m_memoryTrimTimer->start();
     emit ready();
 }
+void DesktopShell::attachWindow()
+{
+    QScopedValueRollback<bool> creating(m_creatingWindow, true);
+    const auto &environment = m_client->environment();
+    m_window->attachRuntime(m_reader, m_writer, environment.stateSettings.get(),
+                            environment.librarySettings.get(), m_artwork);
+    if (m_legacyAdoptionEnabled) {
+        m_window->setLegacyAdoptionHandler([this] {
+            emit legacyAdoptionRequested();
+            quit();
+        });
+    }
+    if (!m_storageWarnings.isEmpty() && !m_client->snapshot().pendingDsdTakeover)
+        m_window->statusBar()->showMessage(m_storageWarnings.join(QStringLiteral("; ")), 15000);
+    ++m_showGeneration;
+    m_client->post([](AppCore &core) {
+        core.setFrontendAvailable(true);
+        core.restoreInteractiveMemory();
+    });
+    if (!m_recoveryOffered && m_client->environment().localCatalogue && qApp->property("muzaiten.demoScreensDir").toString().isEmpty()) {
+        m_recoveryOffered = true;
+        RecoveryFolderDialog::offer(*m_client, m_window);
+    }
+    updateTray();
+}
+
 void DesktopShell::showWindow()
 {
     m_showWhenReady = true;
-    if (m_quitting || m_creatingWindow || !m_client->isReady() || !m_reader) return;
+    if (m_quitting || m_creatingWindow) return;
     m_releaseTimer->stop();
-    ++m_showGeneration;
     if (!m_window) {
-        {
-            QScopedValueRollback<bool> creating(m_creatingWindow, true);
-            const auto &environment = m_client->environment();
-            m_window = new MainWindow(m_client, m_reader, m_writer, environment.stateSettings.get(),
-                                      environment.librarySettings.get(), m_artwork);
-            StartupTiming::mark("window_constructed");
-            m_window->setCloseHandler([this] { releaseWindow(); });
-            if (m_legacyAdoptionEnabled) {
-                m_window->setLegacyAdoptionHandler([this] {
-                    emit legacyAdoptionRequested();
-                    quit();
-                });
-            }
-            if (!m_storageWarnings.isEmpty() && !m_client->snapshot().pendingDsdTakeover)
-                m_window->statusBar()->showMessage(m_storageWarnings.join(QStringLiteral("; ")), 15000);
-        }
+        m_window = new MainWindow(m_client);
+        StartupTiming::mark("window_constructed");
+        m_window->setCloseHandler([this] { releaseWindow(); });
+        if (m_reader) attachWindow();
         if (m_quitAfterCreate) {
             m_quitAfterCreate = false;
             quit();
             return;
         }
+    } else if (m_reader) {
+        ++m_showGeneration;
+        m_client->post([](AppCore &core) {
+            core.setFrontendAvailable(true);
+            core.restoreInteractiveMemory();
+        });
     }
-    m_client->post([](AppCore &core) {
-        core.setFrontendAvailable(true);
-        core.restoreInteractiveMemory();
-    });
     if (m_window->isMinimized()) m_window->setWindowState(m_window->windowState() & ~Qt::WindowMinimized);
     StartupTiming::mark("show_start");
     m_window->show();
@@ -178,10 +214,6 @@ void DesktopShell::showWindow()
     m_window->raise();
     m_window->activateWindow();
     if (m_quitting || !m_window) return;
-    if (!m_recoveryOffered && m_client->environment().localCatalogue && qApp->property("muzaiten.demoScreensDir").toString().isEmpty()) {
-        m_recoveryOffered = true;
-        RecoveryFolderDialog::offer(*m_client, m_window);
-    }
     updateTray();
 }
 void DesktopShell::releaseWindow()
@@ -198,13 +230,13 @@ void DesktopShell::releaseWindowFromRuntime(quint64 showGeneration)
 void DesktopShell::releaseWindow(bool saveRuntimeState)
 {
     m_showWhenReady = false;
-    const bool hadWindow = bool(m_window);
+    const bool attached = m_reader && m_window;
     if (m_window) {
         MainWindow *released = m_window;
         const quint64 releaseGeneration = m_showGeneration;
         released->persistViewState();
         released->hide();
-        connect(released, &QObject::destroyed, this, [this, releaseGeneration] {
+        if (attached) connect(released, &QObject::destroyed, this, [this, releaseGeneration] {
             // The window's widget heap is freed before the runtime trims it.
             if (m_showGeneration != releaseGeneration) return;
             m_client->post([](AppCore &core) { core.releaseIdleMemory(); });
@@ -213,11 +245,15 @@ void DesktopShell::releaseWindow(bool saveRuntimeState)
         m_window = nullptr;
     }
     const auto &environment = m_client->environment();
+    if (!m_reader) {
+        updateTray();
+        return;
+    }
     if (environment.stateSettings) environment.stateSettings->flush(this);
     if (environment.librarySettings) environment.librarySettings->flush(this);
     if (environment.scrobbleSettings && environment.scrobbleSettings != environment.librarySettings)
         environment.scrobbleSettings->flush(this);
-    if (hadWindow) {
+    if (attached) {
         m_client->post([saveRuntimeState](AppCore &core) {
             core.setFrontendAvailable(false);
             if (saveRuntimeState) core.saveWindowState();

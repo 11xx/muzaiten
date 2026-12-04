@@ -85,21 +85,19 @@ public:
             StartupTiming::mark("first_frame");
             QMetaObject::invokeMethod(this, [this] {
                 StartupTiming::mark("frame_event_loop_ready");
-                loopReady = true;
-                if (inputHandled) StartupTiming::enabled = false;
+                StartupTiming::finish(StartupTiming::FrameLoop);
             }, Qt::QueuedConnection);
         }
         if (input && handled && event->isAccepted() && !inputHandled) {
             inputHandled = true;
             StartupTiming::mark("first_input_handled");
-            if (loopReady) StartupTiming::enabled = false;
+            StartupTiming::finish(StartupTiming::Input);
         }
         return handled;
     }
 private:
     QPointer<QWidget> window;
     bool frame = false;
-    bool loopReady = false;
     bool inputHandled = false;
 };
 }

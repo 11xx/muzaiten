@@ -4,6 +4,10 @@
 
 ### Performance
 
+- The desktop opens navigation and menus before storage recovery and queue
+  restoration. The source index can reopen its validated on-disk projection,
+  and extension queue rows reuse prepared identity lookups.
+
 - Extension discovery defers executable hashing. Stored approvals verify in
   the background, and every helper launch checks the approved fingerprint.
   Track ownership waits for approval verification and saved accounts to load.

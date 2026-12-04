@@ -13,6 +13,12 @@ using Clock = std::chrono::steady_clock;
 inline Clock::time_point origin;
 inline std::atomic<bool> enabled{false};
 inline std::mutex output;
+inline std::atomic<unsigned> completed{0};
+enum Milestone : unsigned { FrameLoop = 1, Input = 2, Frontend = 4 };
+inline void finish(Milestone part)
+{
+    if (enabled && (completed.fetch_or(part) | part) == (FrameLoop | Input | Frontend)) enabled = false;
+}
 inline int descriptor = STDERR_FILENO;
 
 inline void print(const char *phase, Clock::duration elapsed, bool ok)
