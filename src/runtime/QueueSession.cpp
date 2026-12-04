@@ -324,10 +324,14 @@ bool validConnectionTypeId(const QString &value)
 
 void scrubPrivateQueueFields(Value &body, Value *extractedHints = nullptr)
 {
-    constexpr std::array<std::string_view, 13> privateKeys{
+    constexpr std::array<std::string_view, 14> privateKeys{
         "parentDir", "filename", "fileSize", "local_hint", "media_uri", "extension",
         "extension_connection", "extension_listing", "source_attribution",
-        "artwork_ref", "artwork_sha256", "artwork_width", "artwork_height"
+        "artwork_ref", "artwork_sha256", "artwork_width", "artwork_height",
+        "account_display_mask"
+    };
+    constexpr std::array<std::string_view, 2> localOnlySupplierKeys{
+        "account_display_extension", "account_display_account"
     };
     auto *extensions = editMember(body, "extensions");
     auto *muzaitenExt = extensions ? editMember(*extensions, "org.muzaiten") : nullptr;
@@ -338,6 +342,9 @@ void scrubPrivateQueueFields(Value &body, Value *extractedHints = nullptr)
                 if (const auto *existing = member(*fields, key); existing && !member(*extractedHints, key))
                     setMember(*extractedHints, key, decodeRecord(encodeRecord(*existing)));
             }
+            eraseMember(*fields, key);
+        }
+        for (const auto key : localOnlySupplierKeys) {
             eraseMember(*fields, key);
         }
         if (get<Value::Map>(fields)->empty()) eraseMember(*muzaitenExt, "queue");

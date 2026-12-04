@@ -160,9 +160,13 @@ void restoreQueueHints(const Database &db, const Value &ext)
         if (!occId || !rawHints)
             fail(CoreErrorCode::Rejected, "Invalid recovery queue hint entry");
         checkIdentity(*occId, "occurrence");
-        const auto decoded = decodeRecord(*rawHints);
+        auto decoded = decodeRecord(*rawHints);
         if (!get<Value::Map>(&decoded))
             fail(CoreErrorCode::Rejected, "Invalid recovery queue hint payload");
+        // Restored rows carry no supplier identity so shared boundaries fail closed.
+        eraseMember(decoded, "account_display_extension");
+        eraseMember(decoded, "account_display_account");
+        if (get<Value::Map>(&decoded)->empty()) continue;
         Query occ(db, R"(SELECT o.occurrence_rid FROM occurrence o JOIN identity i ON i.rid=o.occurrence_rid
             WHERE o.playlist_rid=?1 AND i.public_id=?2)", playlistRow, *occId);
         if (!occ.next()) continue;

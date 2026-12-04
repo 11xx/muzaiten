@@ -317,11 +317,16 @@ def map_state(builder, state, playlists):
         for snapshot in values:
             sources.append((category, snapshot, snapshot, "id", "sourcePlaylistId"))
 
+    local_supplier_keys = {
+        "accountDisplayExtension", "accountDisplayAccount",
+        "account_display_extension", "account_display_account",
+    }
     for category, queue, cursor, identity, source in sources:
         key = [category, queue[identity], queue.get("savedAt"), queue.get("name")]
         items = [builder.occurrence(["queue", key, i, local_path(track["path"])], track["path"],
                                     {"title": track["title"]} if "title" in track else {},
-                                    legacy_table="state.queue", legacy_row=track)
+                                    legacy_table="state.queue",
+                                    legacy_row={k: v for k, v in track.items() if k not in local_supplier_keys})
                  for i, track in enumerate(queue["tracks"])]
         index, next_index = cursor.get("index", -1), cursor.get("playNextInsertIndex", cursor.get("index", -1) + 1)
         require(-1 <= index < len(items) and 0 <= next_index <= len(items), "queue cursor outside carried order")

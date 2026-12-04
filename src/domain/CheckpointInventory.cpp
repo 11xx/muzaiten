@@ -1447,7 +1447,22 @@ void CheckpointInventory::collectSections(const Database &core, const Check &che
             while (hintRows.next()) {
                 check();
                 const auto raw = hintRows.bytes(1);
-                setMember(hints, hintRows.text(0), Value{Bytes(raw.begin(), raw.end())});
+                Value decoded;
+                try {
+                    decoded = decodeRecord(raw);
+                } catch (const CodecError &error) {
+                    fail(CoreErrorCode::RecoveryRequired,
+                        std::string("Invalid queue occurrence hint: ") + error.what());
+                }
+                if (!get<Value::Map>(&decoded))
+                    fail(CoreErrorCode::RecoveryRequired, "Queue occurrence hint must be a map");
+                // Supplier identity is local state and never leaves the machine in recovery exports.
+                // Keep account_display_mask so restored rows read fail-closed as Shared.
+                eraseMember(decoded, "account_display_extension");
+                eraseMember(decoded, "account_display_account");
+                if (get<Value::Map>(&decoded)->empty()) continue;
+                const auto encoded = encodeRecord(decoded);
+                setMember(hints, hintRows.text(0), Value{Bytes(encoded.begin(), encoded.end())});
             }
             if (!get<Value::Map>(&hints)->empty())
                 archivePortable("org.muzaiten.recovery-queue-hints/1", id, std::move(hints));

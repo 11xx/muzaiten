@@ -1,5 +1,6 @@
 #include "NavigationFixture.h"
 #include "StoreFixtureFile.h"
+#include "app/RecoveryFolder.h"
 #include "core/MediaRef.h"
 #include "ui/QueueStore.h"
 #include "ui/QueueTable.h"
@@ -30,6 +31,7 @@
 #include "scrobble/PlayEventRecorder.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"
+#include "domain/CheckpointRestore.h"
 #include "domain/CoreSchema.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
@@ -11771,6 +11773,7 @@ for raw in sys.stdin:
 
             // Every export that carries catalogue-metadata/1 evidence must contain the public checked
             // title and never the masked fields; sharing exports that omit evidence still carry none.
+            // Supplier identity keys never appear in any portable export.
             for (const auto &[label, exp, expectEvidence] : {
                      std::tuple{u"mhmPrivate"_s, &mhmPrivate, true},
                      std::tuple{u"mhmSharing"_s, &mhmSharing, false},
@@ -11781,6 +11784,11 @@ for raw in sys.stdin:
                      std::tuple{u"mlbSharing"_s, &mlbSharing, false},
                  }) {
                 QVERIFY2(!exp->fullText.isEmpty(), qPrintable(label));
+                for (const auto &forbidden : {u"account_display_extension"_s, u"account_display_account"_s,
+                                              u"accountDisplayExtension"_s, u"accountDisplayAccount"_s}) {
+                    QVERIFY2(!exp->fullText.contains(forbidden),
+                             qPrintable(label + u" leaked "_s + forbidden));
+                }
                 if (expectEvidence) {
                     QVERIFY2(exp->catalogueMetadataCount >= 1, qPrintable(label + u": "_s + exp->fullText));
                     QVERIFY2(exp->catalogueMetadataText.contains(u"Public Checked Title"_s),
@@ -13021,6 +13029,437 @@ for line in sys.stdin:
             QCOMPARE(QString::fromStdString(std::string(md::textMember(*presDisp, "title"))), filledTitle);
             const auto *presDur = md::get<std::uint64_t>(md::member(*presDisp, "duration_ms"));
             QCOMPARE(presDur ? *presDur : 0, std::uint64_t{222000});
+        }
+    }
+
+    // Supplier identity (account_display_extension / account_display_account) is local state:
+    // it stays out of standalone recovery MLB exports, recovery folder checkpoints, and all
+    // seven portable exports, while account_display_mask stays in recovery hints so restored
+    // rows read fail-closed as Shared even for the original supplier.
+    void supplierIdentityStrippedFromEveryExportAndRestoredReadFailsClosed()
+    {
+        using namespace Qt::Literals::StringLiterals;
+        using namespace muzaiten;
+        using namespace ExtensionCatalogue;
+        namespace md = muzaiten::musicdata;
+
+        QTemporaryDir stateRoot;
+        QTemporaryDir exportRoot;
+        QVERIFY(stateRoot.isValid() && exportRoot.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+        const auto restoreEnv = qScopeGuard([] { qunsetenv("MUZAITEN_STATE_ROOT"); });
+
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        const QString binDir = stateRoot.filePath(u"bin"_s);
+        const QString recoveryParent = exportRoot.filePath(u"recovery-parent"_s);
+        QVERIFY(QDir().mkpath(extDir) && QDir().mkpath(binDir) && QDir().mkpath(recoveryParent));
+
+        const QString wavPath = stateRoot.filePath(u"export-strip.wav"_s);
+        {
+            QFile wav(wavPath);
+            QVERIFY(wav.open(QIODevice::WriteOnly));
+            wav.write("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00", 44);
+        }
+
+        const QString extId = u"org.muzaiten.export.strip"_s;
+        const QString secretTitle = u"Account Secret Export Title"_s;
+        const QString secretDuration = u"222000"_s;
+        const QString helperPath = QDir(binDir).filePath(u"export_strip_helper.py"_s);
+        const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
+import json, pathlib, sys
+wav_uri = pathlib.Path(%1).as_uri()
+ext_id = %2
+next_req = 1
+binding = {}
+def emit(obj):
+    obj["v"] = 1
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": ext_id, "version": "1.0"}, "capabilities": msg["granted"]})
+        rid = next_req; next_req += 1
+        emit({"type": "request", "id": rid, "method": "connections.open",
+              "params": {"account": "acct-export", "name": "Account Export"}, "deadline_ms": 4000})
+    elif t == "event":
+        emit({"type": "ack", "seq": msg["seq"]})
+    elif t == "reply":
+        if "result" in msg and "connection" in msg["result"]:
+            binding = msg["result"]
+            emit({"type": "notify", "name": "status",
+                  "data": {**binding, "capability": "media.resolve", "state": "ready"}})
+    elif t == "request":
+        rid = msg["id"]
+        if msg.get("method") == "media.resolve":
+            emit({"type": "reply", "id": rid, "result": {
+                **binding,
+                "handle": {"url": wav_uri, "expires_at_ms": 4102444800000, "report_context": {}},
+                "metadata": {
+                    "title": "Account Secret Export Title",
+                    "artist": "Account Secret Export Artist",
+                    "duration_ms": 222000,
+                }
+            }})
+        else:
+            emit({"type": "reply", "id": rid, "error": {**binding, "code": "unknown_method"}})
+)PY")
+            .arg(QString::fromUtf8(QJsonDocument(QJsonArray{wavPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1),
+                 QString::fromUtf8(QJsonDocument(QJsonArray{extId}).toJson(QJsonDocument::Compact)).mid(1).chopped(1))
+            .toUtf8();
+        {
+            QFile sf(helperPath);
+            QVERIFY(sf.open(QIODevice::WriteOnly));
+            QCOMPARE(sf.write(script), script.size());
+            QVERIFY(sf.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, extId}, {u"version"_s, u"1.0"_s},
+                {u"executable"_s, helperPath}, {u"args"_s, QJsonArray{}},
+                {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s, u"media.resolve"_s}},
+                {u"services"_s, QJsonArray{u"qobuz"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"track"_s, QJsonObject{{u"service"_s, u"qobuz"_s}, {u"item"_s, u"track"_s}, {u"playable"_s, true}}},
+                }},
+            };
+            QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+        }
+
+        const auto stores = StoreGeneration::select();
+        const auto gen = domain::GenerationId::mint();
+        const auto corePath = domain::CorePath::checked(stores.profile(), gen);
+        const auto historyPath = domain::HistoryPath::checked(stores.profile(), gen);
+        QVERIFY(corePath && historyPath);
+        const std::string pubRecId = md::TypeId::mint("recording").format();
+        const std::string pubLstId = md::TypeId::mint("listing").format();
+        const std::string linkId = md::TypeId::mint("link").format();
+        QString listenerId;
+        {
+            std::optional<domain::CoreResult<void>> ready;
+            domain::DomainCoordinator seed(*historyPath, domain::DomainOpen::InitializePair,
+                [&](auto r) { ready = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return ready.has_value(); }) && *ready);
+            const auto inst = seed.identity();
+            QVERIFY(inst);
+            listenerId = QString::fromStdString(inst->localListener);
+
+            // Seed a held public listing + recording + accepted listing-of with NO catalogue-metadata/1.
+            md::Value rec = md::object();
+            md::setMember(rec, "id", md::stringValue(pubRecId));
+            md::Value lst = md::object();
+            md::setMember(lst, "id", md::stringValue(pubLstId));
+            md::setMember(lst, "service", md::stringValue("qobuz"));
+            md::setMember(lst, "key", md::stringValue("55443322"));
+            md::setMember(lst, "scope", md::stringValue("public"));
+            md::Value lnk = md::object();
+            md::setMember(lnk, "id", md::stringValue(linkId));
+            md::setMember(lnk, "origin", md::stringValue(inst->coreOrigin));
+            md::setMember(lnk, "from", md::stringValue(pubLstId));
+            md::setMember(lnk, "relation", md::stringValue("listing-of"));
+            md::setMember(lnk, "to", md::stringValue(pubRecId));
+            md::setMember(lnk, "state", md::stringValue("accepted"));
+            md::setMember(lnk, "rule", md::stringValue("org.muzaiten.extension-observation/1"));
+            md::setMember(lnk, "at", md::Value{std::uint64_t{1765000000000ULL}});
+            md::setMember(lnk, "supersedes", md::Value{md::Value::Array{}});
+
+            domain::AdmitCatalogue batch;
+            batch.carrier = md::Carrier::Mhm;
+            batch.origin = inst->coreOrigin;
+            batch.records = {
+                {md::RecordKind::Recording, md::encodeRecord(rec)},
+                {md::RecordKind::Listing, md::encodeRecord(lst)},
+                {md::RecordKind::Link, md::encodeRecord(lnk)},
+            };
+            std::optional<domain::CoreResult<domain::CoreCommandOutcome>> admitted;
+            QVERIFY(seed.submit(nullptr, domain::CoreCommand{"seed-export-strip-pub", std::move(batch), {}},
+                [&](auto r) { admitted = std::move(r); }));
+            QVERIFY(QTest::qWaitFor([&] { return admitted.has_value(); }) && *admitted);
+
+            bool closed = false;
+            seed.close([&] { closed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return closed; }));
+        }
+
+        QString connId;
+        QString recoveryDir;
+        std::shared_ptr<const ServiceRoutingTable> savedRouting;
+
+        {
+            RuntimeFixture runtime;
+            QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+            auto &app = runtime.core();
+            auto &host = *app.extensionHost();
+            auto &player = *app.player();
+            auto *qs = app.queueSession();
+            QVERIFY(QTest::qWaitFor([&] {
+                return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+            }));
+            QVERIFY2(host.setEnabled(extId, true, false, {}), qPrintable(host.lastError()));
+            QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+            QVERIFY(QTest::qWaitFor([&] {
+                for (const auto &st : host.extensions()) {
+                    if (st.id != extId) continue;
+                    const bool mediaReady = std::ranges::any_of(st.readiness, [](const auto &r) {
+                        return r.capability == u"media.resolve"_s && r.state == ExtensionReadiness::State::Ready;
+                    });
+                    if (!mediaReady) return false;
+                    for (const auto &c : st.connections) {
+                        if (c.connected && !c.retired) { connId = c.ref.id; return true; }
+                    }
+                }
+                return false;
+            }));
+            QVERIFY(!connId.isEmpty());
+            savedRouting = host.serviceRouting();
+
+            auto flushQueue = [&] {
+                bool done = false;
+                bool ok = false;
+                qs->flushCoreQueue([&](bool saved) { ok = saved; done = true; });
+                QVERIFY(QTest::qWaitFor([&] { return done; }));
+                QVERIFY(ok);
+            };
+
+            Track pubRow;
+            pubRow.path = MediaRef{extId, u"55443322"_s}.toUri();
+            pubRow.extensionListingId = QString::fromStdString(pubLstId);
+            pubRow.extensionListing = TrackListingIdentity{
+                .service = u"qobuz"_s, .key = u"55443322"_s,
+                .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
+            };
+            LocalCatalogueIdentity catId;
+            catId.recording = QString::fromStdString(pubRecId);
+            catId.observedRecording = catId.recording;
+            catId.canonicalRecording = catId.recording;
+            pubRow.localCatalogue = catId;
+
+            player.resetQueue({pubRow});
+            player.playAt(0);
+            QVERIFY(QTest::qWaitFor([&] {
+                return !player.queue().isEmpty() && player.queue().first().title == secretTitle
+                    && player.queue().first().durationMs == 222000;
+            }));
+            const Track playingPub = player.queue().first();
+            QCOMPARE(playingPub.extensionAccountDisplayMask,
+                     quint32{Track::AccountDisplayTitle | Track::AccountDisplayDuration});
+            QCOMPARE(playingPub.extensionAccountDisplayExtension, extId);
+            QCOMPARE(playingPub.extensionAccountDisplayAccount, connId);
+
+            // Also trigger a native listen so MHM exports contain personal records.
+            auto *tracker = app.findChild<ListenTracker *>();
+            QVERIFY(tracker);
+            emit tracker->listenReached(playingPub, 1765000000);
+            QVERIFY(QTest::qWaitFor([&] {
+                const auto history = domain::HistoryStore::open(*historyPath);
+                if (!history) return false;
+                const auto count = history->nativeListenCount();
+                return count && *count >= 1;
+            }));
+
+            qs->saveQueueState();
+            flushQueue();
+            QVERIFY(qs->forkQueueAsNewPlaylist(u"Export Strip Fork"_s, {playingPub}));
+            flushQueue();
+
+            QString playlistId;
+            {
+                const auto core = domain::CoreStore::open(*corePath);
+                QVERIFY(core);
+                const auto cur = core->currentQueue();
+                QVERIFY(cur && *cur && (*cur)->occurrences.size() == 1);
+                const auto &hints = (*cur)->occurrences.front().privateHints;
+                QCOMPARE(md::textMember(hints, "account_display_extension"), extId.toStdString());
+                QCOMPARE(md::textMember(hints, "account_display_account"), connId.toStdString());
+                const auto *maskPtr = md::get<std::uint64_t>(md::member(hints, "account_display_mask"));
+                QVERIFY(maskPtr && *maskPtr == (Track::AccountDisplayTitle | Track::AccountDisplayDuration));
+                const auto pls = core->playlists();
+                QVERIFY(pls);
+                for (const auto &pl : *pls) {
+                    if (md::textMember(pl.header, "name") == "Export Strip Fork")
+                        playlistId = QString::fromStdString(std::string(md::textMember(pl.header, "playlist")));
+                }
+                QVERIFY(!playlistId.isEmpty());
+            }
+
+            // 1. Standalone one-file recovery MLB export (RecoveryFolder::exportFile):
+            //    org.muzaiten.recovery-queue-hints/1 must preserve account_display_mask while
+            //    stripping account_display_extension, account_display_account, and supplier connId.
+            auto *recovery = app.recoveryFolder();
+            QVERIFY(recovery);
+            const QString oneFile = exportRoot.filePath(u"standalone-recovery.mlb"_s);
+            const QString expErr = recovery->exportFile(oneFile);
+            QVERIFY2(expErr.isEmpty(), qPrintable(expErr));
+            QVERIFY(QTest::qWaitFor([&] {
+                return QFile::exists(oneFile) && !recovery->status().value(u"exporting"_s).toBool();
+            }, 10000));
+            {
+                std::ifstream file(QFile::encodeName(oneFile).constData(), std::ios::binary);
+                md::FrameReader reader(file);
+                bool sawHints = false;
+                while (auto frame = reader.nextFrame()) {
+                    const QByteArray raw(reinterpret_cast<const char *>(frame->data()),
+                                         static_cast<qsizetype>(frame->size()));
+                    for (const char *key : {"account_display_extension", "account_display_account",
+                                            "accountDisplayExtension", "accountDisplayAccount"}) {
+                        QVERIFY2(!raw.contains(key), key);
+                    }
+                    if (!raw.contains("org.muzaiten.recovery-queue-hints/1")) continue;
+                    sawHints = true;
+                    QVERIFY2(!raw.contains(connId.toUtf8()), "Recovery hints frame contains supplier connection ID");
+                    md::ByteView rem(*frame);
+                    bool verifiedInnerMask = false;
+                    while (!rem.empty()) {
+                        const std::size_t len = md::recordSize(rem);
+                        const auto decoded = md::decodeRecord(rem.subspan(0, len));
+                        if (const auto *outer = md::get<md::Value::Map>(&decoded); outer && outer->size() == 1) {
+                            const auto &body = outer->front().second;
+                            if (md::textMember(body, "kind") == "org.muzaiten.recovery-queue-hints/1") {
+                                const auto *valMap = md::get<md::Value::Map>(md::member(body, "value"));
+                                QVERIFY(valMap && !valMap->empty());
+                                for (const auto &[k, v] : *valMap) {
+                                    Q_UNUSED(k);
+                                    const auto *hintBytes = md::get<md::Bytes>(&v);
+                                    QVERIFY(hintBytes);
+                                    const auto inner = md::decodeRecord(*hintBytes);
+                                    const auto *maskPtr = md::get<std::uint64_t>(md::member(inner, "account_display_mask"));
+                                    QVERIFY(maskPtr && *maskPtr == (Track::AccountDisplayTitle | Track::AccountDisplayDuration));
+                                    QCOMPARE(md::member(inner, "account_display_extension"), nullptr);
+                                    QCOMPARE(md::member(inner, "account_display_account"), nullptr);
+                                    verifiedInnerMask = true;
+                                }
+                            }
+                        }
+                        rem = rem.subspan(len);
+                    }
+                    QVERIFY(verifiedInnerMask);
+                }
+                QVERIFY(sawHints);
+            }
+
+            // 2. All seven portable exports carry zero supplier keys; sharing exports without
+            //    personal records omit account-supplied title/duration.
+            const auto checkPortable = [&](md::Carrier carrier, const QString &selection, bool sharing,
+                                           bool includePersonal, const QString &fileName, bool expectSecret) {
+                const QString outFile = stateRoot.filePath(fileName);
+                std::optional<QJsonObject> reply;
+                app.exportPortable(&app, domain::ExportPortable{
+                    carrier, QFile::encodeName(outFile).constData(), selection.toStdString(), {},
+                    sharing, {}, includePersonal},
+                    [&](QJsonObject r) { reply = std::move(r); });
+                QVERIFY(QTest::qWaitFor([&] { return reply.has_value(); }));
+                QVERIFY2(reply->value(u"error"_s).toString().isEmpty(),
+                         qPrintable(reply->value(u"error"_s).toString()));
+                std::ifstream in(QFile::encodeName(outFile).constData(), std::ios::binary);
+                md::FrameReader reader(in);
+                QString dumped;
+                while (auto frame = reader.nextFrame()) {
+                    const QByteArray raw(reinterpret_cast<const char *>(frame->data()),
+                                         static_cast<qsizetype>(frame->size()));
+                    for (const char *key : {"account_display_extension", "account_display_account",
+                                            "accountDisplayExtension", "accountDisplayAccount"}) {
+                        QVERIFY2(!raw.contains(key), qPrintable(fileName + u": "_s + QString::fromLatin1(key)));
+                    }
+                    QVERIFY2(!raw.contains(connId.toUtf8()), qPrintable(fileName + u" leaked connId"_s));
+                    md::ByteView rem(*frame);
+                    while (!rem.empty()) {
+                        const std::size_t len = md::recordSize(rem);
+                        dumped += QString::fromStdString(md::dumpTwinRecord(rem.subspan(0, len)));
+                        rem = rem.subspan(len);
+                    }
+                }
+                QVERIFY2(!dumped.isEmpty(), qPrintable(fileName));
+                if (expectSecret) {
+                    QVERIFY2(dumped.contains(secretTitle) && dumped.contains(secretDuration), qPrintable(fileName));
+                } else {
+                    QVERIFY2(!dumped.contains(secretTitle) && !dumped.contains(secretDuration),
+                             qPrintable(fileName + u": "_s + dumped));
+                }
+            };
+            checkPortable(md::Carrier::Mhm, listenerId, false, true, u"strip-priv.mhm"_s, true);
+            checkPortable(md::Carrier::Mhm, listenerId, true, false, u"strip-share.mhm"_s, false);
+            checkPortable(md::Carrier::Mhm, listenerId, true, true, u"strip-share-personal.mhm"_s, true);
+            checkPortable(md::Carrier::Mzt, playlistId, false, false, u"strip-priv.mzt"_s, true);
+            checkPortable(md::Carrier::Mzt, playlistId, true, false, u"strip-share.mzt"_s, false);
+            checkPortable(md::Carrier::Mlb, {}, false, true, u"strip-priv.mlb"_s, true);
+            checkPortable(md::Carrier::Mlb, {}, true, false, u"strip-share.mlb"_s, false);
+
+            // 3. Recovery folder checkpoint: no segment or file under the recovery folder carries
+            //    supplier identity keys or supplier connection ID.
+            const QString chooseErr = recovery->choose(recoveryParent);
+            QVERIFY2(chooseErr.isEmpty(), qPrintable(chooseErr));
+            QVERIFY(QTest::qWaitFor([&] {
+                return recovery->status().value(u"current"_s).toBool();
+            }, 20000));
+            recoveryDir = recovery->status().value(u"folder"_s).toString();
+            QVERIFY(!recoveryDir.isEmpty());
+            QDirIterator it(recoveryDir, QDir::Files, QDirIterator::Subdirectories);
+            int fileCount = 0;
+            while (it.hasNext()) {
+                const QString path = it.next();
+                ++fileCount;
+                QFile f(path);
+                QVERIFY(f.open(QIODevice::ReadOnly));
+                const QByteArray bytes = f.readAll();
+                for (const char *key : {"account_display_extension", "account_display_account",
+                                        "accountDisplayExtension", "accountDisplayAccount"}) {
+                    QVERIFY2(!bytes.contains(key), qPrintable(path + u": "_s + QString::fromLatin1(key)));
+                }
+                QVERIFY2(!bytes.contains(connId.toUtf8()), qPrintable(path + u" leaked connId"_s));
+            }
+            QVERIFY(fileCount > 0);
+        }
+
+        // 4. Restore the recovery checkpoint into a successor generation: restored hints keep
+        //    account_display_mask without supplier identity, so even the original supplier
+        //    reads the restored public row fail-closed as Shared (empty title / 0 duration).
+        const std::filesystem::path recoveryFsPath(QFile::encodeName(recoveryDir).constData());
+        const auto scan = domain::discoverCheckpoints(recoveryFsPath);
+        QVERIFY2(scan.has_value(), scan ? "" : scan.error().detail.c_str());
+        QCOMPARE(scan->lineages.size(), std::size_t(1));
+        QVERIFY(!scan->lineages.front().points.empty());
+        const auto &pt = scan->lineages.front().points.front();
+        const domain::ActivateCheckpointRestore activate{
+            recoveryFsPath, {}, pt.manifest.lineage, pt.manifest.segments.back(),
+            gen.text(), "item3-strip-restore", {}, domain::ListenerReconciliation::None, false, {},
+            stores.profile()
+        };
+        const auto activated = domain::activateCheckpointRestore(activate);
+        QVERIFY2(activated.has_value(), activated ? "" : activated.error().detail.c_str());
+        const auto restoredGen = domain::GenerationId::parse(activated->installed.installation);
+        QVERIFY(restoredGen.has_value());
+        const auto restoredCorePath = domain::CorePath::checked(stores.profile(), *restoredGen);
+        QVERIFY(restoredCorePath.has_value());
+
+        {
+            const auto restoredCore = domain::CoreStore::open(*restoredCorePath);
+            QVERIFY(restoredCore);
+            const auto cur = restoredCore->currentQueue();
+            QVERIFY(cur && *cur && (*cur)->occurrences.size() == 1);
+            const auto &hints = (*cur)->occurrences.front().privateHints;
+            const auto *maskPtr = md::get<std::uint64_t>(md::member(hints, "account_display_mask"));
+            QVERIFY(maskPtr && *maskPtr == (Track::AccountDisplayTitle | Track::AccountDisplayDuration));
+            QCOMPARE(md::member(hints, "account_display_extension"), nullptr);
+            QCOMPARE(md::member(hints, "account_display_account"), nullptr);
+        }
+        {
+            ExtensionLibrary::ReadRequest req;
+            req.query = ExtensionLibrary::ReadRequest::Query::QueueOccurrences;
+            const auto reply = ExtensionLibrary::executeRead(
+                *restoredCorePath, extId, connId, req, ExtensionLibrary::ReadPosition{}, false,
+                {}, [] { return false; }, savedRouting);
+            QVERIFY2(reply.has_value(), reply ? "" : qPrintable(reply.error()));
+            QCOMPARE(reply->items.size(), 1);
+            const auto item = reply->items.at(0).toObject();
+            QCOMPARE(item.value(u"title"_s).toString(), QString{});
+            QCOMPARE(item.value(u"duration_ms"_s).toInteger(-1), qint64{0});
         }
     }
 };

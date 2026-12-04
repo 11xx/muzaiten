@@ -540,6 +540,8 @@ void projectSharedExtensionDisplay(const Database &core, TransformRecords &recor
     CoreViewOptions viewOptions;
     viewOptions.cancelled = context.options.cancelled;
     CoreView view(core, viewOptions);
+    const bool hasQueueHints = Query(core,
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_queue_occurrence_hint'").next();
     const auto isExtensionOnlyRecording = [&](std::string_view recordingId) {
         if (recordingId.empty() || prefix(recordingId) != "recording" || !identityRow(core, recordingId))
             return false;
@@ -550,6 +552,26 @@ void projectSharedExtensionDisplay(const Database &core, TransformRecords &recor
             if (src.kind == RecordingSourceKind::Listing) hasListing = true;
         }
         return hasListing;
+    };
+    const auto extensionQueueHintDisplay = [&](std::string_view occId) -> std::optional<PublicCatalogueDisplay> {
+        if (!hasQueueHints || occId.empty()) return std::nullopt;
+        Query row(core, R"(SELECT h.body FROM ops_queue_occurrence_hint h
+            JOIN identity i ON i.rid=h.occurrence_rid WHERE i.public_id=?1)", occId);
+        if (!row.next()) return std::nullopt;
+        try {
+            const auto decoded = decodeRecord(row.bytes(0));
+            if (!get<Value::Map>(&decoded)) return std::nullopt;
+            const auto hintListing = textMember(decoded, "extension_listing");
+            if (prefix(hintListing) == "listing")
+                return view.publicListingCatalogueDisplay(hintListing);
+            const bool hasExtHint = !textMember(decoded, "extension").empty()
+                || !textMember(decoded, "media_uri").empty()
+                || member(decoded, "account_display_mask") != nullptr;
+            if (hasExtHint) return PublicCatalogueDisplay{};
+        } catch (const CodecError &) {
+            return std::nullopt;
+        }
+        return std::nullopt;
     };
     const auto rewriteDisplay = [](Value &body, const PublicCatalogueDisplay &pub) {
         auto *display = editMember(body, "display");
@@ -572,6 +594,10 @@ void projectSharedExtensionDisplay(const Database &core, TransformRecords &recor
                 pub = view.publicListingCatalogueDisplay(boundTo, recording);
             } else if (boundTo.empty() && isExtensionOnlyRecording(recording)) {
                 pub = view.publicListingCatalogueDisplay({}, recording);
+            } else if (boundTo.empty()) {
+                pub = extensionQueueHintDisplay(textMember(body, "id"));
+                if (!pub && !textMember(body, "connection").empty())
+                    pub = PublicCatalogueDisplay{};
             }
             if (!pub) continue;
             rewriteDisplay(body, *pub);
