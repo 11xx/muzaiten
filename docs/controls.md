@@ -80,6 +80,11 @@ helpers, inspect their state, errors, and reporting backlog, and run their
 actions. An enabled helper starts on demand; its extension-provided actions
 appear as `Extension: Action` entries in the same menu.
 
+With the GStreamer backend, an extension stream has eight seconds to preroll.
+If it opens and then delivers no more audio for ten seconds, playback also
+pauses. The queue row and status bar show which timeout occurred. Press Play
+to retry the selected row, or activate another row to play it.
+
 ## Stop after
 
 Choose `Playback > Stop after`, or right-click anywhere on the player timeline.

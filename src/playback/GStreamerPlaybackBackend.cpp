@@ -29,6 +29,10 @@
 
 namespace {
 
+constexpr int kServiceOpenTimeoutMs = 8000;
+constexpr int kServiceProgressTimeoutMs = 10000;
+constexpr int kTransitionTimeoutMs = 15000;
+
 void initializeGStreamer()
 {
     static std::once_flag once;
@@ -233,7 +237,7 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(QObject *parent)
     m_pollTimer.setInterval(100);
     connect(&m_pollTimer, &QTimer::timeout, this, &GStreamerPlaybackBackend::poll);
     m_transitionTimer.setSingleShot(true);
-    m_transitionTimer.setInterval(15000);
+    m_transitionTimer.setTimerType(Qt::PreciseTimer);
     connect(&m_transitionTimer,
             &QTimer::timeout,
             this,
@@ -1068,6 +1072,12 @@ void GStreamerPlaybackBackend::handleSinkEosForFingerprint()
 void GStreamerPlaybackBackend::stop()
 {
     assertRuntimeEntry();
+    clearSource(State::Stopped);
+}
+
+void GStreamerPlaybackBackend::clearSource(State finalState)
+{
+    m_serviceProgress.invalidate();
     disarmFingerprintCapture();
     noteTransportRequest();
     ++m_sourceRevision;
@@ -1099,17 +1109,9 @@ void GStreamerPlaybackBackend::stop()
         m_preparedUri.clear();
         invalidateGaplessAdvanceLocked();
     }
-    const qint64 prevPos = m_positionMs;
-    const qint64 prevDur = m_durationMs;
-    m_positionMs = 0;
-    m_durationMs = 0;
-    if (prevPos != 0) {
-        emit positionChanged(0);
-    }
-    if (prevDur != 0) {
-        emit durationChanged(0);
-    }
-    updateState(State::Stopped);
+    if (finalState == State::Stopped) resetTimeline();
+    m_pollTimer.stop();
+    updateState(finalState);
     publishOutputStatus();
 }
 
@@ -1462,6 +1464,7 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
 
 void GStreamerPlaybackBackend::rebuildPipeline()
 {
+    m_serviceProgress.invalidate();
     clearSeekInFlight();
     stopReadAhead();
     {
@@ -1597,6 +1600,7 @@ bool GStreamerPlaybackBackend::configureSink()
         const auto probe = +[](GstPad *pad, GstPadProbeInfo *info, gpointer userData) -> GstPadProbeReturn {
             auto *self = static_cast<GStreamerPlaybackBackend *>(userData);
             if ((GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER) != 0) {
+                self->m_sinkBuffers.fetch_add(1, std::memory_order_relaxed);
                 if (self->m_fpArmed.load(std::memory_order_acquire)) {
                     if (GstBuffer *buffer = gst_pad_probe_info_get_buffer(info)) {
                         self->handleSinkBufferForFingerprint(buffer);
@@ -2249,6 +2253,7 @@ void GStreamerPlaybackBackend::commitGaplessAdvance(quint64 generation)
         m_playingUri = m_currentUri;
     }
     m_serviceSource = false;
+    m_serviceProgress.invalidate();
     ++m_sourceRevision;
 
     // Publish a clean per-track timeline before PlayerCore presents the new row.
@@ -2294,7 +2299,14 @@ void GStreamerPlaybackBackend::invalidateGaplessAdvanceLocked()
 void GStreamerPlaybackBackend::poll()
 {
     pollBus();
+    // During a network open, preroll owns the stream. Timeline queries may
+    // travel upstream and wait for the same bytes the deadline is watching.
+    if (m_serviceSource && m_waitingForTargetState) return;
+    const qint64 previousPosition = m_positionMs;
     pollPosition();
+    if (m_audioSinkProbeId == 0 && m_positionMs > previousPosition && m_serviceProgress.isValid())
+        m_serviceProgress.start();
+    checkServiceProgress();
 }
 
 void GStreamerPlaybackBackend::pollBus()
@@ -2369,13 +2381,36 @@ void GStreamerPlaybackBackend::pollPosition()
     pumpReadAhead(m_positionMs);
 }
 
+void GStreamerPlaybackBackend::checkServiceProgress()
+{
+    if (!m_serviceSource || !m_serviceProgress.isValid()
+        || m_targetState != State::Playing || m_softPaused || m_waitingForOutput) return;
+
+    const auto buffers = m_sinkBuffers.load(std::memory_order_relaxed);
+    if (buffers != m_observedSinkBuffers) {
+        m_observedSinkBuffers = buffers;
+        m_serviceProgress.start();
+    } else if (m_serviceProgress.elapsed() >= kServiceProgressTimeoutMs) {
+        failServiceDelivery(true);
+    }
+}
+
+void GStreamerPlaybackBackend::failServiceDelivery(bool started)
+{
+    const auto revision = m_sourceRevision;
+    // End the session at its last rendered position before clearing the timeline.
+    emit serviceDeliveryStalled(started);
+    if (revision == m_sourceRevision) clearSource(State::Paused);
+}
+
 void GStreamerPlaybackBackend::beginTargetTransition(State targetState)
 {
+    m_serviceProgress.invalidate();
     m_zeroPrerollAbandoned = false;
     m_targetState = targetState;
     m_waitingForTargetState = targetState == State::Playing || targetState == State::Paused;
     if (m_waitingForTargetState) {
-        m_transitionTimer.start();
+        m_transitionTimer.start(m_serviceSource ? kServiceOpenTimeoutMs : kTransitionTimeoutMs);
         m_pollTimer.start();
     } else {
         m_transitionTimer.stop();
@@ -2391,6 +2426,13 @@ void GStreamerPlaybackBackend::finishTargetTransition()
 void GStreamerPlaybackBackend::handleTargetTransitionTimeout()
 {
     if (!m_waitingForTargetState || m_playbin == nullptr) {
+        return;
+    }
+    if (m_serviceSource) {
+        const auto revision = m_sourceRevision;
+        pollBus();
+        if (revision == m_sourceRevision && m_waitingForTargetState && !m_transitionTimer.isActive())
+            failServiceDelivery(false);
         return;
     }
     // A restore still owed its seek cannot be dropped here: its preroll may
@@ -2422,6 +2464,10 @@ void GStreamerPlaybackBackend::publishObservedState(State observedState)
             return;
         }
         finishTargetTransition();
+    }
+    if (m_serviceSource && observedState == State::Playing && !m_serviceProgress.isValid()) {
+        m_observedSinkBuffers = m_sinkBuffers.load(std::memory_order_relaxed);
+        m_serviceProgress.start();
     }
     updateState(observedState);
 }
@@ -2601,7 +2647,9 @@ void GStreamerPlaybackBackend::updateState(State state)
         return;
     }
     m_state = state;
-    if (m_state == State::Stopped || m_state == State::Error) {
+    const bool watchingDelivery = m_serviceSource && m_serviceProgress.isValid() && m_targetState == State::Playing;
+    if (m_state == State::Error || (m_state == State::Paused && !hasSource())
+        || (m_state == State::Stopped && !watchingDelivery)) {
         m_pollTimer.stop();
     } else {
         m_pollTimer.start();

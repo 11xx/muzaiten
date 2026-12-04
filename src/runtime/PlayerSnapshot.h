@@ -78,6 +78,7 @@ struct PlayerSnapshot {
     bool hasSource = false;
     qint64 positionMs = 0;
     qint64 durationMs = 0;
+    QString playbackStallReason;
     QString technicalInfo;
     OutputStatus output;
     PlaybackProfile playbackProfile;

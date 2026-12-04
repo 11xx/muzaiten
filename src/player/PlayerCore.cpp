@@ -136,6 +136,20 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
         clearServiceArtworkSource();
         m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error, error);
     });
+    connect(m_backend, &PlaybackBackend::serviceDeliveryStalled, this, [this](bool started) {
+        cancelMediaResolution();
+        m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error,
+            started ? QStringLiteral("stream_stalled") : QStringLiteral("stream_start_timeout"));
+        releaseActiveLease();
+        releasePreparedLease();
+        m_activeSource = {};
+        m_pendingStagedStartPath.clear();
+        disarmStopAfter(/*restoreGaplessPreparation=*/false);
+        m_stalledOccurrence = m_currentTrack.queueOccurrenceId;
+        m_stallReason = started ? QStringLiteral("Playback timed out after audio stopped")
+                                : QStringLiteral("Playback timed out waiting for audio");
+        emit playbackStallChanged();
+    });
     connect(m_backend, &PlaybackBackend::aboutToNeedNext, this, &PlayerCore::revalidatePreparedLease);
     connect(m_backend, &PlaybackBackend::preparedTrackStarted, this, &PlayerCore::onPreparedTrackStarted);
     connect(m_backend, &PlaybackBackend::finished, this, &PlayerCore::onFinished);
@@ -342,7 +356,8 @@ bool PlayerCore::canOpenServiceSource(const QUrl &url) const
 
 void PlayerCore::recoverServiceSource(qint64 positionMs, bool playing)
 {
-    if (!m_currentTrack.hasServiceSource() || currentOccurrenceId() != m_currentTrack.queueOccurrenceId) return;
+    if (!m_currentTrack.hasServiceSource() || currentOccurrenceId() != m_currentTrack.queueOccurrenceId
+        || !playbackStallReason().isEmpty()) return;
     positionMs = m_withdrawnServicePosition.value_or(positionMs);
     m_withdrawnServicePosition = positionMs;
     if (m_pendingServiceResume) {
@@ -686,6 +701,7 @@ void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
         return;
     }
     ++m_playbackCommandGeneration;
+    clearPlaybackStall();
     cancelMediaResolution();
     m_startUserInitiated = userInitiated;
     if (userInitiated) m_resolutionFailures = 0;
@@ -718,6 +734,21 @@ void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
     emit currentIndexChanged(m_queueIndex, userInitiated);
     emit playNextRangeChanged();
     playCurrent(notifyScrobbler, startPaused, false, purpose);
+}
+
+QString PlayerCore::playbackStallReason() const
+{
+    if (m_stallReason.isEmpty() || m_stalledOccurrence != m_currentTrack.queueOccurrenceId
+        || m_stalledOccurrence != currentOccurrenceId()) return {};
+    return m_stallReason;
+}
+
+void PlayerCore::clearPlaybackStall()
+{
+    if (m_stallReason.isEmpty()) return;
+    m_stallReason.clear();
+    m_stalledOccurrence.clear();
+    emit playbackStallChanged();
 }
 
 QString PlayerCore::currentOccurrenceId() const
@@ -791,11 +822,15 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
             return;
         }
         m_sessionTracker->end(PlaybackSessionEvent::EndReason::Replaced);
-        m_backend->prepareNext({});
-        m_backend->stop();
+        const auto stopPrevious = [this] {
+            m_backend->prepareNext({});
+            m_backend->stop();
+        };
         m_pendingServiceStart = ServiceStart{notifyScrobbler, startPaused, stagedStart};
         const quint64 generation = m_startGeneration;
         if (!checked.url.isEmpty()) {
+            stopPrevious();
+            if (generation != m_startGeneration) return;
             admitResolvedTrack(track, std::move(checked), notifyScrobbler, startPaused, stagedStart, generation);
             return;
         }
@@ -813,17 +848,26 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
         m_activeResolveConnectionId = routedConnectionId;
         QPointer<PlayerCore> guard(this);
         MediaResolver *resolver = m_mediaResolver;
-        const auto completed = std::make_shared<bool>(false);
+        // Dispatch the new resolve before entering synchronous GStreamer teardown.
+        // A resolver may reply inline, in which case it owns that teardown.
+        const auto dispatching = std::make_shared<bool>(true);
         const auto request = m_mediaResolver->resolve(track, purpose, m_qualityPolicy,
-            [guard, resolver, completed, generation, occurrenceId = track.queueOccurrenceId, track,
+            [guard, resolver, dispatching, stopPrevious, generation, occurrenceId = track.queueOccurrenceId, track,
              routedConnectionId, routedMediaPath, notifyScrobbler, startPaused, stagedStart, purpose]
             (Async::Result<PlayableSource> result) {
-                *completed = true;
+                const bool inlineReply = std::exchange(*dispatching, false);
                 if (!guard || generation != guard->m_startGeneration
                     || guard->currentOccurrenceId() != occurrenceId) {
                     if (result.ok() && result.value->lease.valid() && resolver)
                         resolver->releaseLease(result.value->lease);
                     return;
+                }
+                if (inlineReply) {
+                    stopPrevious();
+                    if (generation != guard->m_startGeneration) {
+                        if (result.ok() && result.value->lease.valid()) resolver->releaseLease(result.value->lease);
+                        return;
+                    }
                 }
                 guard->m_resolveRequest = 0;
                 guard->m_activeResolveExtensionId.clear();
@@ -873,7 +917,10 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
                 guard->admitResolvedTrack(guard->m_queue.at(guard->m_queueIndex), std::move(*result.value),
                                           notifyScrobbler, startPaused, stagedStart, generation);
             });
-        if (!*completed) m_resolveRequest = request;
+        if (std::exchange(*dispatching, false) && generation == m_startGeneration) {
+            m_resolveRequest = request;
+            stopPrevious();
+        }
         return;
     }
     const QString playbackPath = resolvePath(track);
@@ -1129,6 +1176,7 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
                                    bool startPaused, const PlaybackStartPlan &plan, bool stagedStart,
                                    const PlaybackSessionEvent *durableStart)
 {
+    clearPlaybackStall();
     m_backend->setOutputMode(plan.action == PlaybackStartPlan::Action::NativeDsd
                                  ? PlaybackBackend::OutputMode::NativeDsd
                                  : PlaybackBackend::OutputMode::Normal,
@@ -1487,6 +1535,7 @@ void PlayerCore::play()
 
 void PlayerCore::stop()
 {
+    clearPlaybackStall();
     ++m_playbackCommandGeneration;
     m_pendingDsdTakeover.active = false;
     cancelMediaResolution();

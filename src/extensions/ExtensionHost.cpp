@@ -159,6 +159,7 @@ QString sanitizeReportErrorCode(const QString &raw)
 {
     static const QSet<QString> allowed{
         QStringLiteral("playback_failed"), QStringLiteral("resolve_failed"),
+        QStringLiteral("stream_stalled"), QStringLiteral("stream_start_timeout"),
         QStringLiteral("rendition_unavailable"), QStringLiteral("lease_unavailable"),
         QStringLiteral("source_unavailable"), QStringLiteral("storage_unavailable"),
         QStringLiteral("extension_disabled"), QStringLiteral("extension_unavailable"),

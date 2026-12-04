@@ -183,6 +183,7 @@ signals:
     void preparedTrackStarted();
     void finished();
     void errorOccurred(QString message);
+    void serviceDeliveryStalled(bool started);
     void serviceSourceOpenBlocked(qint64 positionMs, bool playing);
     void technicalInfoChanged(QString text);
     void outputStatusChanged();

@@ -16,6 +16,7 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
     auto *backend = core.backend();
     const auto structureChanged = [this] { ++m_contentRevision; publish(); };
     connect(player, &PlayerCore::queueChanged, this, structureChanged);
+    connect(player, &PlayerCore::playbackStallChanged, this, &SnapshotPublisher::publish);
     connect(player, &PlayerCore::queueUndoStateChanged, this, &SnapshotPublisher::publish);
     connect(player, &PlayerCore::queueReset, this, [this, structureChanged] { ++m_queueResetSerial; structureChanged(); });
     connect(player, &PlayerCore::queueTracksChanged, this, [this] { ++m_contentRevision; publish(); });
@@ -135,6 +136,7 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.scrobbleOffline = m_core.scrobbleOffline();
     result.stopAfter = player->stopAfterStatus();
     result.pendingDsdTakeover = player->pendingDsdTakeoverRequest();
+    result.playbackStallReason = player->playbackStallReason();
     result.state = backend->state();
     result.hasSource = backend->hasSource();
     result.positionMs = backend->position();

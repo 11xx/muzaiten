@@ -509,6 +509,8 @@
 
 ### Fixed
 
+- When an extension stream times out before or during playback, the queue pauses on the affected row and shows the reason. Another row can be played immediately.
+
 - A selected catalogue starts with a header-only History WAL and a stale
   shared-memory index, or with a committed History WAL whose index is
   missing after a restore. Startup reports identify the database and

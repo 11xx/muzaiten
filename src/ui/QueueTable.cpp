@@ -575,6 +575,8 @@ public:
         if (role == Qt::ForegroundRole && routeBlocked)
             return QApplication::palette().color(QPalette::Disabled, QPalette::Text);
         if (role == Qt::ToolTipRole) {
+            const auto stall = m_store->playbackStallReason(track);
+            if (!stall.isEmpty()) return stall;
             if (routeBlocked) return wait.isEmpty() ? route.message : wait;
             if ((index.column() == 2 || index.column() == 3) && (track.localCatalogue || track.localFile)
                 && track.effectiveRating0To100 >= 0)
@@ -623,6 +625,8 @@ public:
             return QString::number(index.row() + 1);
         }
         case 1:
+            if (const auto stall = m_store->playbackStallReason(track); !stall.isEmpty())
+                return QStringLiteral("%1 (%2)").arg(trackdisplay::title(track), stall);
             if (routeBlocked) return QStringLiteral("⊘ %1").arg(trackdisplay::title(track));
             return track.missing ? QStringLiteral("× %1").arg(trackdisplay::title(track)) : trackdisplay::title(track);
         case 2:

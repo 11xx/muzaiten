@@ -3,6 +3,7 @@
 #include "core/TrackDisplay.h"
 
 #include <algorithm>
+#include <utility>
 
 QueueStore::QueueStore(QObject *parent)
     : QObject(parent)
@@ -58,6 +59,17 @@ void QueueStore::setTracks(const QVector<Track> &tracks)
     }
     emit tracksReset();
     emit currentIndexChanged(m_currentIndex);
+}
+
+void QueueStore::setPlaybackStall(const QString &occurrence, const QString &reason)
+{
+    if (m_stalledOccurrence == occurrence && m_stallReason == reason) return;
+    const QString previous = std::exchange(m_stalledOccurrence, occurrence);
+    m_stallReason = reason;
+    for (int i = 0; i < m_tracks.size(); ++i) {
+        const auto &id = m_tracks.at(i).queueOccurrenceId;
+        if (!id.isEmpty() && (id == previous || id == occurrence)) emit trackChanged(i);
+    }
 }
 
 void QueueStore::setCurrentIndex(int index)

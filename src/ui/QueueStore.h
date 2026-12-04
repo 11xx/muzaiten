@@ -22,6 +22,11 @@ public:
                            bool useFileFallback = true, const QString &recordingSubject = {});
     void setTracks(const QVector<Track> &tracks);
     void setCurrentIndex(int index);
+    void setPlaybackStall(const QString &occurrence, const QString &reason);
+    QString playbackStallReason(const Track &track) const
+    {
+        return track.queueOccurrenceId == m_stalledOccurrence ? m_stallReason : QString{};
+    }
     void setPlayNextRange(int begin, int end);
 
     const QVector<Track> &tracks() const { return m_tracks; }
@@ -40,6 +45,8 @@ signals:
     void playNextRangeChanged(int begin, int end);
 
 private:
+    QString m_stalledOccurrence;
+    QString m_stallReason;
     Async::Revision m_revision = 0;
     QVector<Track> m_tracks;
     int m_currentIndex = -1;

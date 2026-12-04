@@ -659,6 +659,16 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     m_takeOverDeviceButton->setToolTip(
         QStringLiteral("Free the audio device from PipeWire and retry bit-perfect playback"));
     statusBar()->addPermanentWidget(m_takeOverDeviceButton);
+    auto *stallStatus = new QLabel(this);
+    statusBar()->addPermanentWidget(stallStatus);
+    const auto showPlaybackStall = [this, stallStatus](const PlayerSnapshot &snapshot) {
+        const auto &reason = snapshot.playbackStallReason;
+        if (stallStatus->text() != reason) stallStatus->setText(reason);
+        stallStatus->setVisible(!reason.isEmpty());
+        m_queueStore->setPlaybackStall(reason.isEmpty() ? QString{} : snapshot.currentTrack.queueOccurrenceId, reason);
+    };
+    connect(m_core, &CoreClient::snapshotChanged, this, showPlaybackStall);
+    showPlaybackStall(m_core->snapshot());
     m_outputIndicator = new QLabel(this);
     m_outputIndicator->setVisible(false);
     statusBar()->addPermanentWidget(m_outputIndicator);
@@ -1570,6 +1580,9 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
         m_playerBar->setPlaying(state == PlaybackBackend::State::Playing
                                 || state == PlaybackBackend::State::Buffering);
         if (state == PlaybackBackend::State::Playing) {
+            const auto &track = m_core->snapshot().currentTrack;
+            if (track.hasServiceSource() && m_core->snapshot().notifyScrobbler)
+                statusBar()->showMessage(QStringLiteral("Playing %1").arg(trackdisplay::title(track)), 3000);
             maybeAutoplayQueueTopUp();
         }
     });
@@ -7032,7 +7045,8 @@ void MainWindow::presentTrack(const Track &track, bool notifyScrobbler)
     if (m_catalogueView) m_catalogueView->setPlayingTrackPath(track.path);
     if (notifyScrobbler) {
         const QString title = track.title.isEmpty() ? track.filename : track.title;
-        statusBar()->showMessage(QStringLiteral("Playing %1").arg(title), 3000);
+        const auto message = track.hasServiceSource() ? QStringLiteral("Opening %1") : QStringLiteral("Playing %1");
+        statusBar()->showMessage(message.arg(title), 3000);
     }
 }
 

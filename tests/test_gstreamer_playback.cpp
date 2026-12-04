@@ -14,6 +14,8 @@
 #include <QFile>
 #include <QScopeGuard>
 #include <QSignalSpy>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QUrl>
 #include <QtTest/QtTest>
@@ -107,6 +109,52 @@ private slots:
     void cleanupTestCase()
     {
         qunsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
+    }
+
+    void stalledHttpOpenPausesUntilExplicitPlay()
+    {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        DelayedServiceResolver resolver;
+        resolver.grantLease = true;
+        resolver.original = QUrl(QStringLiteral("http://127.0.0.1:%1/audio").arg(server.serverPort()));
+        auto *backend = new GStreamerPlaybackBackend;
+        PlayerCore player(backend);
+        player.setClock([&] { return resolver.now; });
+        player.setMediaResolver(&resolver);
+        QSignalSpy reports(&player, &PlayerCore::playbackSessionEvent);
+        QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
+        Track track;
+        track.path = MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri();
+        player.resetQueue({track});
+        player.playAt(0);
+        QTRY_VERIFY(server.hasPendingConnections());
+        auto *socket = server.nextPendingConnection();
+        QTRY_VERIFY(socket->canReadLine());
+        socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: 64000\r\n\r\n");
+        socket->flush();
+        QVERIFY(backend->m_transitionTimer.isActive());
+        backend->m_transitionTimer.start(30);
+        QTRY_COMPARE(backend->state(), PlaybackBackend::State::Paused);
+        QVERIFY(!backend->hasSource());
+        QVERIFY(!backend->m_pollTimer.isActive());
+        QVERIFY(!player.playbackStallReason().isEmpty());
+        QCOMPARE(player.queueIndex(), 0);
+        QCOMPARE(skipped.size(), 0);
+        const auto terminal = qvariant_cast<PlaybackSessionEvent>(reports.last().at(0));
+        QCOMPARE(terminal.endReason, PlaybackSessionEvent::EndReason::Error);
+        QCOMPARE(terminal.error, QStringLiteral("stream_start_timeout"));
+        player.resumeCurrentAfterOutputSwitch(0, 0, true);
+        QCOMPARE(resolver.resolutions, 1);
+
+        QTemporaryDir dir;
+        resolver.original = QUrl::fromLocalFile(dir.filePath(QStringLiteral("retry.wav")));
+        QVERIFY(writeToneWav(resolver.original.toLocalFile(), 440.0, 2000));
+        player.play();
+        QTRY_VERIFY(backend->position() > 0);
+        QCOMPARE(player.queueIndex(), 0);
+        QCOMPARE(resolver.resolutions, 2);
+        QVERIFY(player.playbackStallReason().isEmpty());
     }
 
     void streamErrorWhileReplacementIsPending_data()

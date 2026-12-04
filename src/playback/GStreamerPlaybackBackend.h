@@ -4,6 +4,7 @@
 #include "core/ThreadGuard.h"
 #include "features/AudioFingerprint.h"
 
+#include <QElapsedTimer>
 #include <QMutex>
 #include <QTimer>
 #include <QStringList>
@@ -95,6 +96,9 @@ private:
     void poll();
     void pollBus();
     void pollPosition();
+    void checkServiceProgress();
+    void failServiceDelivery(bool started);
+    void clearSource(State finalState);
     void handleMessage(GstMessage *message);
     // Queue/commit the prepared-track transition when the serialized
     // STREAM_START event reaches the actual audio sink. Unlike playbin's
@@ -287,6 +291,9 @@ private:
     OutputStatus m_publishedStatus;
     double m_volume = 1.0;
     QTimer m_transitionTimer;
+    QElapsedTimer m_serviceProgress;
+    std::atomic<quint64> m_sinkBuffers{0};
+    quint64 m_observedSinkBuffers = 0;
 
     // Soft-pause: the pipeline is driven to READY (releasing the audio device)
     // while we remember the position for a seamless seek on resume.

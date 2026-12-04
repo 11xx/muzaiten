@@ -99,6 +99,7 @@ public:
     void setClock(std::function<qint64()> clock) { m_clock = std::move(clock); }
     quint64 playbackSessionGeneration() const { return m_playbackSessionGeneration; }
     QString currentOccurrenceId() const;
+    QString playbackStallReason() const;
     quint64 queueRevision() const { return m_queueRevision; }
     QString currentPlaybackSessionId() const;
     std::optional<PlaybackReportScope> admittedReportScope(const Track &track) const;
@@ -280,6 +281,7 @@ signals:
     void trackUnresolvable(const Track &track);
     void dsdTakeoverRequested(const Track &track, const QString &device);
     void trackStartSkipped(const Track &track, const QString &reason);
+    void playbackStallChanged();
     void trackStartBlocked(const QString &reason);
     void repeatModeChanged(RepeatMode mode);
     void shuffleModeChanged(ShuffleMode mode);
@@ -394,6 +396,7 @@ private:
     ResolvedMetadataUpdate applyResolvedSourceMetadata(const PlayableSource &source);
     void admitResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
                             bool startPaused, bool stagedStart, quint64 generation);
+    void clearPlaybackStall();
     void cancelMediaResolution();
     void releaseActiveLease();
     void clearServiceArtworkSource();
@@ -436,6 +439,8 @@ private:
     void restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot);
     bool sourceMatchesOccurrence(const PlayableSource &source, const Track &track) const;
 
+    QString m_stalledOccurrence;
+    QString m_stallReason;
     PlaybackBackend *m_backend = nullptr;
     MediaResolver *m_mediaResolver = nullptr;
     PlaybackSessionTracker *m_sessionTracker = nullptr;
