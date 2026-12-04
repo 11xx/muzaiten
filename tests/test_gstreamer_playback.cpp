@@ -157,6 +157,34 @@ private slots:
         QVERIFY(player.playbackStallReason().isEmpty());
     }
 
+    void terminalStallObserverCanPlayAnotherOccurrence()
+    {
+        QTemporaryDir dir;
+        DelayedServiceResolver resolver;
+        resolver.grantLease = true;
+        resolver.original = QUrl::fromLocalFile(dir.filePath(QStringLiteral("audio.wav")));
+        QVERIFY(writeToneWav(resolver.original.toLocalFile(), 440.0, 4000));
+        auto *backend = new GStreamerPlaybackBackend;
+        PlayerCore player(backend);
+        player.setClock([&] { return resolver.now; });
+        player.setMediaResolver(&resolver);
+        Track track;
+        track.path = MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri();
+        player.resetQueue({track, track});
+        player.playAt(0);
+        QTRY_VERIFY(backend->position() > 0);
+        const auto second = player.queue().at(1).queueOccurrenceId;
+        connect(&player, &PlayerCore::playbackSessionEvent, &player, [&](const PlaybackSessionEvent &event) {
+            if (event.kind == PlaybackSessionEvent::Kind::Ended && event.error == QStringLiteral("stream_stalled"))
+                player.playAt(1);
+        });
+        backend->failServiceDelivery(true);
+        QCOMPARE(player.queueIndex(), 1);
+        QCOMPARE(player.activeSource().lease.occurrenceId, second);
+        QVERIFY(player.playbackStallReason().isEmpty());
+        QTRY_VERIFY(backend->position() > 0);
+    }
+
     void streamErrorWhileReplacementIsPending_data()
     {
         QTest::addColumn<bool>("grantLease");
