@@ -354,6 +354,7 @@ ServiceRouteResult ServiceRoutingTable::routeAccountListingImpl(
 
 std::optional<QString> ServiceRoutingTable::connectionForAccountPin(const QString &extensionId, const QString &pin) const
 {
+    if (!observationOwnersReady()) return std::nullopt;
     if (pin.isEmpty()) return QString{};
     if (pin == ExtensionCatalogue::extensionOwnerAccountToken) return std::nullopt;
     const auto it = m_extensionIndex.constFind(extensionId);
@@ -652,7 +653,7 @@ std::optional<ExtensionTrackOwnerKey> extensionTrackOwnerKey(
 {
     using ExtensionCatalogue::ObservationScope;
     using ExtensionCatalogue::extensionOwnerAccountToken;
-    if (!track.hasServiceSource()) return std::nullopt;
+    if (!track.hasServiceSource() || (routing && !routing->observationOwnersReady())) return std::nullopt;
     if (track.extensionConnectionId == extensionOwnerAccountToken) return std::nullopt;
 
     std::optional<ServiceRouteResult> computedRoute;
@@ -704,6 +705,7 @@ std::optional<ExtensionTrackOwnerKey> extensionTrackOwnerKey(
             if (!ext || !ext->hasAccountConnections()) {
                 account = QString(extensionOwnerAccountToken);
             } else {
+                if (ownerAcct == extensionOwnerAccountToken) return std::nullopt;
                 account = ownerAcct.isEmpty() ? QStringLiteral("media") : ownerAcct;
             }
         } else if (fallbackActiveConnection && !fallbackActiveConnection->isEmpty()) {
@@ -736,6 +738,7 @@ std::optional<ExtensionTrackOwnerKey> extensionTrackOwnerKey(
 QString trackFlagCacheKey(const Track &track, const ServiceRoutingTable *routing)
 {
     if (!track.hasServiceSource()) return track.path;
+    if (routing && !routing->observationOwnersReady()) return {};
     if (const auto owner = extensionTrackOwnerKey(track, routing); owner && owner->valid())
         return owner->cacheKey();
     if (track.localCatalogue && !track.localCatalogue->recording.isEmpty()) {

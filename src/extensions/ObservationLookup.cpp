@@ -65,6 +65,7 @@ ExtensionObservationMatch resolveExtensionObservation(
     using muzaiten::musicdata::RecordKind;
 
     ExtensionObservationMatch match;
+    if (!routing.observationOwnersReady()) return match;
     if (!track.extensionListingId.isEmpty()) {
         const std::string listingId = track.extensionListingId.toStdString();
         const auto held = core.find(listingId);
@@ -359,6 +360,7 @@ std::optional<std::string> resolveCatalogueItemObservation(
 {
     using namespace ExtensionCatalogue;
     if (collisionRefused) *collisionRefused = false;
+    if (!routing.observationOwnersReady()) return std::nullopt;
     const auto lookup = [&](const ObservationIdentity &coord) -> std::optional<std::string> {
         if (!coord.valid()) return std::nullopt;
         const auto res = core.observationIdentity(coord);
@@ -535,6 +537,7 @@ Track::PersistedDisplayFields sharedExtensionDisplayFields(
     // Shared boundaries never read title or duration from the row's own display fields.
     out.title.clear();
     out.durationMs = 0;
+    if (routing && !routing->observationOwnersReady()) return out;
 
     if (track.extensionListing && track.extensionListing->accountScoped)
         return out;
@@ -627,6 +630,9 @@ Track::PersistedDisplayFields extensionFacingDisplayFields(
 
     if (!track.hasServiceSource() && track.extensionListingId.isEmpty())
         return track.persistedDisplayFields(Track::Destination::Private);
+
+    if (routing && !routing->observationOwnersReady())
+        return sharedExtensionDisplayFields(track, core, routing, publicCacheLookup, viewOptions);
 
     const auto connMatches = [&](const QString &candidate) {
         if (candidate.isEmpty()) return connectionId.isEmpty();

@@ -210,6 +210,8 @@ private slots:
     void disabledIntrospectionDoesNotStartCode();
     void changedExecutableRequiresApprovalBeforeAction();
     void restartVerifiesBeforePublishingGrants();
+    void restartWaitsForAccountIdentity_data();
+    void restartWaitsForAccountIdentity();
     void disableRequiresAcknowledgementAndRestartRetainsReports();
     void foreignAckBelowCommittedOwnSequenceIsRejected();
     void shutdownBudgetReportsUnclean();
@@ -305,6 +307,53 @@ void ExtensionHostTest::restartVerifiesBeforePublishingGrants()
     QTRY_COMPARE(refused->values.size(), 1);
     QVERIFY(!refused->values.first().ok());
     QCOMPARE(fixture.launches(id), 0);
+}
+
+void ExtensionHostTest::restartWaitsForAccountIdentity_data()
+{
+    QTest::addColumn<bool>("checkAdmission");
+    QTest::addColumn<bool>("pinned");
+    QTest::newRow("bare-owner") << false << false;
+    QTest::newRow("bare-admission") << true << false;
+    QTest::newRow("pinned-owner") << false << true;
+    QTest::newRow("pinned-admission") << true << true;
+}
+
+void ExtensionHostTest::restartWaitsForAccountIdentity()
+{
+    QFETCH(bool, checkAdmission);
+    QFETCH(bool, pinned);
+    Fixture fixture;
+    const QString id = QStringLiteral("example.connected");
+    QVERIFY(fixture.add(id, {}, {}, true, {QStringLiteral("connections")}));
+    QVERIFY(fixture.start());
+    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.accepted(QStringLiteral("connect"), id));
+    QTRY_VERIFY(!fixture.host->activeConnectionId(id).isEmpty());
+    const QString account = fixture.host->activeConnectionId(id);
+    QVERIFY(fixture.close());
+    fixture.host = std::make_unique<ExtensionHost>(fixture.paths, *fixture.settings, fixture.timing);
+    Track track;
+    track.path = MediaRef{id, QStringLiteral("item-1")}.toUri();
+    track.title = QStringLiteral("Account Track");
+    if (pinned) track.extensionConnectionId = account;
+    const auto routing = fixture.host->serviceRouting();
+    QVERIFY(routing->checkingFingerprints());
+    if (checkAdmission) {
+        const auto observation = fixture.host->prepareExtensionTrackObservation(track);
+        QVERIFY(!observation);
+        QCOMPARE(observation.error(), QStringLiteral("Extension account storage is not ready"));
+    } else {
+        QVERIFY(!extensionTrackOwnerKey(track, routing.get()));
+    }
+    QVERIFY(routing->extension(id)->hasAccountConnections());
+    QTRY_COMPARE(fixture.host->serviceRouting()->connectionStorage(), ServiceRoutingTable::ConnectionStorage::Loaded);
+    const auto owner = extensionTrackOwnerKey(track, fixture.host->serviceRouting().get());
+    QVERIFY(owner);
+    QCOMPARE(owner->account, account);
+    const auto observation = fixture.host->prepareExtensionTrackObservation(track);
+    QVERIFY(observation);
+    QCOMPARE(observation->selection()->subjectIdentity().account, account);
 }
 
 // Claim: a no-ack helper retains reports, disable demands explicit backlog

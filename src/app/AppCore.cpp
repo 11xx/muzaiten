@@ -4301,6 +4301,7 @@ std::string AppCore::resolveExtensionFlagRecording(const muzaiten::domain::CoreS
                                                    const ServiceRoutingTable &routing,
                                                    const TrackFlagEdit &edit) const
 {
+    if (!routing.observationOwnersReady()) return {};
     const auto heldInCore = [&](const QString &raw) -> std::string {
         if (raw.isEmpty()) return {};
         const std::string id = raw.toStdString();

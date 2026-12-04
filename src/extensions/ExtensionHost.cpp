@@ -111,7 +111,8 @@ bool saveApproval(SettingsStore &settings, const QString &id, const Approval &ap
 }
 QStringList grantFor(const ExtensionManifest &manifest, const Approval &approval)
 {
-    if (!manifest.valid || !approval.enabled || manifest.fingerprint != approval.fingerprint) return {};
+    if (!manifest.valid || !approval.enabled || manifest.fingerprint.isEmpty()
+        || manifest.fingerprint != approval.fingerprint) return {};
     QStringList grant = manifest.status.capabilities;
     for (const auto &capability : manifest.status.availableOptional)
         if (!approval.legacy && approval.capabilities.contains(capability)) grant.append(capability);
@@ -436,8 +437,7 @@ public:
                   return entry && entry->enabled && entry->manifest.status.granted.contains(QStringLiteral("lease"));
               },
               .requiresConnection = [this](const QString &id) {
-                  const auto *entry = find(id);
-                  return entry && entry->manifest.status.granted.contains(QStringLiteral("connections"));
+                  return q->extensionUsesConnections(id);
               },
               .hasConnection = [this](const QString &id) {
                   const auto *entry = find(id);
@@ -599,11 +599,14 @@ public:
             row.id = status.id;
             row.name = status.name;
             row.valid = entry.manifest.valid;
-            row.enabled = entry.enabled && entry.manifest.valid
+            row.enabled = entry.enabled && entry.manifest.valid && !entry.manifest.fingerprint.isEmpty()
                 && entry.approval.fingerprint == entry.manifest.fingerprint;
             row.declaresMediaResolve = status.capabilities.contains(QStringLiteral("media.resolve"))
                 || status.availableOptional.contains(QStringLiteral("media.resolve"));
             row.grantedMediaResolve = row.enabled && status.granted.contains(QStringLiteral("media.resolve"));
+            row.declaresConnections = status.capabilities.contains(u"connections"_s)
+                || status.optionalCapabilities.contains(u"connections"_s)
+                || entry.approval.capabilities.contains(u"connections"_s);
             row.usesConnections = row.enabled && status.granted.contains(QStringLiteral("connections"));
             row.reportsPlayback = row.enabled && reportable(&entry);
             row.services = status.services;
@@ -799,7 +802,7 @@ public:
     static bool reportable(const Entry *entry)
     {
         return entry && (entry->manifest.status.capabilities.contains(u"playback.report"_s)
-            || (entry->approval.fingerprint == entry->manifest.fingerprint
+            || (!entry->manifest.fingerprint.isEmpty() && entry->approval.fingerprint == entry->manifest.fingerprint
                 && entry->approval.capabilities.contains(u"playback.report"_s)));
     }
     bool canAdmitReportablePlayback(const QString &extensionId, QString *errorOut = nullptr) const
@@ -4074,9 +4077,8 @@ bool ExtensionHost::canSendTrackFeedback(const QString &extensionId) const
 
 bool ExtensionHost::extensionUsesConnections(const QString &extensionId) const
 {
-    const auto *entry = d->find(extensionId);
-    return entry && entry->enabled
-        && entry->manifest.status.granted.contains(QStringLiteral("connections"));
+    const auto entry = serviceRouting()->extension(extensionId);
+    return entry && entry->hasAccountConnections();
 }
 
 QString ExtensionHost::activeConnectionId(const QString &extensionId) const
@@ -4355,7 +4357,9 @@ ExtensionHost::prepareCatalogueObservation(const ExtensionCatalogue::Observation
     if (!entry) return std::unexpected(ObservationError{ObservationError::StaleSelection});
 
     const auto routing = serviceRouting();
-    const auto ext = routing ? routing->extension(route->session->extension) : std::nullopt;
+    if (!routing->observationOwnersReady())
+        return std::unexpected(ObservationError{ObservationError::MissingTrackOwnership});
+    const auto ext = routing->extension(route->session->extension);
     const bool allowLegacyMediaReuse = !ext || !ext->hasAccountConnections() || ext->eligibleAccounts().size() <= 1;
 
     RecordKind recordKind = RecordKind::Recording;
@@ -4394,7 +4398,7 @@ ExtensionHost::prepareCatalogueObservation(const ExtensionCatalogue::Observation
     }
 
     QString ownerAccount = route->session->connection.id;
-    if (ownerAccount.isEmpty() && !entry->manifest.status.capabilities.contains(u"connections"_s))
+    if (ownerAccount.isEmpty() && ext && !ext->hasAccountConnections())
         ownerAccount = QString(extensionOwnerAccountToken);
     const bool needsAccountOwner = subjectScope == ObservationScope::Account
         || (listingScope && *listingScope == ObservationScope::Account);
@@ -4432,6 +4436,8 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
         return std::unexpected(QStringLiteral("Invalid extension account pin"));
 
     const auto routing = serviceRouting();
+    if (!routing->observationOwnersReady())
+        return std::unexpected(QStringLiteral("Extension account storage is not ready"));
     const auto ext = routing->extension(ref->extensionId);
     const auto refs = routing->derivePlaybackRefs(ref->extensionId, ref->item);
     const Impl::Entry *hostEntry = d->find(ref->extensionId);
@@ -4454,8 +4460,6 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
     if (!track.extensionConnectionId.isEmpty()) {
         if (!ext || !ext->hasAccountConnections())
             return std::unexpected(QStringLiteral("Unexpected account pin on connectionless extension"));
-        if (routing->connectionStorage() != ServiceRoutingTable::ConnectionStorage::Loaded)
-            return std::unexpected(QStringLiteral("Extension account storage is not ready"));
         const auto active = routing->connectionForAccountPin(ref->extensionId, track.extensionConnectionId);
         if (!active || active->isEmpty())
             return std::unexpected(QStringLiteral("Track account pin does not match the active account"));
@@ -4505,8 +4509,6 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
     if (publicProved) {
         scope = ObservationScope::Public;
     } else if (ext && ext->hasAccountConnections()) {
-        if (routing->connectionStorage() != ServiceRoutingTable::ConnectionStorage::Loaded)
-            return std::unexpected(QStringLiteral("Extension account storage is not ready"));
         std::optional<ExtensionTrackOwnerKey> acctOwner = owner;
         if (!acctOwner || acctOwner->isPublic()) {
             Track unproved = track;

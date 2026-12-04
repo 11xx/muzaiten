@@ -16292,6 +16292,19 @@ for raw in sys.stdin:
             const auto byCat = resolveCatalogueItemObservation(*core, *routing, session, pageItems[2], md::RecordKind::Recording);
             QVERIFY(byCat.has_value());
             QCOMPARE(*byCat, cat2->observation->subject);
+
+            Track heldTrack = *proj2;
+            heldTrack.extensionListingId = QString::fromStdString(cat2->observation->listing);
+            const auto entry = routing->extension(extId);
+            QVERIFY(entry);
+            for (const bool checking : {true, false}) {
+                const auto storage = checking ? ServiceRoutingTable::ConnectionStorage::Loaded
+                                              : ServiceRoutingTable::ConnectionStorage::Loading;
+                const auto pending = ServiceRoutingTable::build({*entry}, {}, storage, checking);
+                QVERIFY(!resolveExtensionObservation(*core, *pending, heldTrack).found());
+                QVERIFY(!resolveExtensionObservation(*core, *pending, MediaRef{extId, u"EchoDeliv01"_s}, session.connection.id).found());
+                QVERIFY(!resolveCatalogueItemObservation(*core, *pending, session, pageItems[2], md::RecordKind::Recording));
+            }
         }
         {
             std::optional<QJsonObject> rateReply;

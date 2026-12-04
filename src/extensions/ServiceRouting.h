@@ -30,6 +30,7 @@ struct ExtensionRouteEntry {
     bool grantedMediaResolve = false;
     bool usesConnections = false;
     bool reportsPlayback = false;
+    bool declaresConnections = false;
     QStringList services;
     QVector<ExtensionServiceItem> serviceItems;
     QString activeConnectionId;
@@ -44,7 +45,7 @@ struct ExtensionRouteEntry {
     QStringList eligibleAccounts() const;
     bool hasAccountConnections() const
     {
-        return usesConnections || !activeConnectionId.isEmpty() || !eligibleAccounts().isEmpty();
+        return declaresConnections || usesConnections || !activeConnectionId.isEmpty() || !eligibleAccounts().isEmpty();
     }
     std::optional<ExtensionServiceItem> serviceItemFor(QStringView subjectKind) const;
     std::optional<ExtensionServiceItem> playableServiceItem() const;
@@ -127,6 +128,7 @@ public:
         bool checkingFingerprints = false);
 
     bool checkingFingerprints() const { return m_checkingFingerprints; }
+    bool observationOwnersReady() const { return !m_checkingFingerprints && m_connectionStorage == ConnectionStorage::Loaded; }
     ConnectionStorage connectionStorage() const { return m_connectionStorage; }
 
     ServiceRouteResult routePublicListing(const QString &service, const QString &key) const;
