@@ -60,9 +60,10 @@
 namespace muzaiten::domain {
 namespace detail {
 
-Database::Database(const std::filesystem::path &file, bool writable, bool readOnlyWal,
+Database::Database(const std::filesystem::path &file, DatabaseAccess access,
     std::optional<CacheProfile> profile)
 {
+    const bool writable = access == DatabaseAccess::Write;
     sqlite3 *connection = nullptr;
     int flags = writable ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
     if (file.empty() && writable) flags |= SQLITE_OPEN_CREATE;
@@ -70,10 +71,11 @@ Database::Database(const std::filesystem::path &file, bool writable, bool readOn
     flags |= SQLITE_OPEN_NOFOLLOW;
 #endif
     std::string name = file.native();
-    if (readOnlyWal) {
+    if (access == DatabaseAccess::ReadOnlyWal || access == DatabaseAccess::Immutable) {
         // URI paths need escaping independently of the host path encoding.
         const auto encoded = QUrl::toPercentEncoding(QFile::decodeName(file.c_str()), "/");
-        name = "file:" + encoded.toStdString() + "?readonly_shm=1";
+        name = "file:" + encoded.toStdString()
+            + (access == DatabaseAccess::Immutable ? "?immutable=1" : "?readonly_shm=1");
         flags |= SQLITE_OPEN_URI;
     }
     const int status = sqlite3_open_v2(name.c_str(), &connection, flags, nullptr);
@@ -139,12 +141,14 @@ void markSchemaVerified(VerifiedSchemaKey key)
 void Database::check(int status) const
 {
     if (status == SQLITE_OK) return;
-    if ((status & 0xff) == SQLITE_FULL) fail(CoreErrorCode::ResourceRefused, "Domain store disk limit exceeded");
-    if (status == SQLITE_INTERRUPT) fail(CoreErrorCode::Cancelled, "Core read was cancelled");
+    const int extended = get() ? sqlite3_extended_errcode(get()) : status;
+    const int result = (extended & 0xff) == status ? extended : status;
+    if ((status & 0xff) == SQLITE_FULL) fail(CoreErrorCode::ResourceRefused, "Domain store disk limit exceeded", result);
+    if (status == SQLITE_INTERRUPT) fail(CoreErrorCode::Cancelled, "Core read was cancelled", result);
     if ((status & 0xff) == SQLITE_BUSY || (status & 0xff) == SQLITE_LOCKED)
-        fail(CoreErrorCode::Busy, "Domain store is busy");
-    if (status == SQLITE_NOTADB) fail(CoreErrorCode::WrongApplication, "File is not a domain database");
-    fail(CoreErrorCode::Storage, get() ? sqlite3_errmsg(get()) : sqlite3_errstr(status));
+        fail(CoreErrorCode::Busy, "Domain store is busy", result);
+    if (status == SQLITE_NOTADB) fail(CoreErrorCode::WrongApplication, "File is not a domain database", result);
+    fail(CoreErrorCode::Storage, get() ? sqlite3_errmsg(get()) : sqlite3_errstr(status), result);
 }
 
 void upsertChromaprintIndex(const Database &db, RowId fileRid, RowId evidenceRid,
@@ -383,12 +387,12 @@ std::optional<DiskHeader> readDiskHeader(const fs::path &file)
 #ifdef SQLITE_OPEN_NOFOLLOW
     flags |= SQLITE_OPEN_NOFOLLOW;
 #endif
-    if (vfs->xOpen(vfs, name.c_str(), raw.get(), flags, nullptr) != SQLITE_OK)
-        fail(CoreErrorCode::Storage, "Cannot open the domain store file header");
+    const int opened = vfs->xOpen(vfs, name.c_str(), raw.get(), flags, nullptr);
+    if (opened != SQLITE_OK) fail(CoreErrorCode::Storage, "Cannot open the domain store file header", opened);
     std::array<unsigned char, 100> header{};
     const auto read = raw->pMethods->xRead(raw.get(), header.data(), static_cast<int>(header.size()), 0);
     if (read != SQLITE_OK && read != SQLITE_IOERR_SHORT_READ)
-        fail(CoreErrorCode::Storage, "Cannot read the domain store file header");
+        fail(CoreErrorCode::Storage, "Cannot read the domain store file header", read);
     // Reject a foreign file before SQLite can recover its journal or open WAL sidecars.
     constexpr std::string_view magic("SQLite format 3\0", 16);
     if (read != SQLITE_OK || !std::ranges::equal(magic, std::span(header).first(16)))

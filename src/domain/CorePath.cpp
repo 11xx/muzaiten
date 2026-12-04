@@ -217,14 +217,6 @@ struct SqliteStatement {
     SqliteStatement() = default;
 };
 
-bool statUnchanged(const struct stat &before, const struct stat &after)
-{
-    return before.st_dev == after.st_dev && before.st_ino == after.st_ino
-        && before.st_size == after.st_size && before.st_mode == after.st_mode
-        && before.st_mtim.tv_sec == after.st_mtim.tv_sec
-        && before.st_mtim.tv_nsec == after.st_mtim.tv_nsec;
-}
-
 bool copyStoreFileToScratch(const fs::path &source, const struct stat &expectedStat, const fs::path &destination)
 {
     const int src = ::open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
@@ -235,7 +227,7 @@ bool copyStoreFileToScratch(const fs::path &source, const struct stat &expectedS
     } srcGuard{src};
 
     struct stat openedStat{};
-    if (::fstat(src, &openedStat) != 0 || !statUnchanged(expectedStat, openedStat))
+    if (::fstat(src, &openedStat) != 0 || !StorePaths::statUnchanged(expectedStat, openedStat))
         return false;
 
     const int dst = ::open(destination.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -247,7 +239,7 @@ bool copyStoreFileToScratch(const fs::path &source, const struct stat &expectedS
     if (expectedBytes > 0 && ::ioctl(dst, FICLONE, src) == 0) {
         struct stat afterSrc{};
         struct stat afterDst{};
-        if (::fstat(src, &afterSrc) == 0 && statUnchanged(expectedStat, afterSrc)
+        if (::fstat(src, &afterSrc) == 0 && StorePaths::statUnchanged(expectedStat, afterSrc)
             && ::fstat(dst, &afterDst) == 0 && static_cast<std::uint64_t>(afterDst.st_size) == expectedBytes)
             return true;
         if (::ftruncate(dst, 0) != 0) return false;
@@ -363,7 +355,7 @@ bool hasSqliteMagicHeader(const fs::path &file, const struct stat &expectedStat)
         ~FdGuard() { if (fd >= 0) ::close(fd); }
     } guard{fd};
     struct stat openedStat{};
-    if (::fstat(fd, &openedStat) != 0 || !statUnchanged(expectedStat, openedStat))
+    if (::fstat(fd, &openedStat) != 0 || !StorePaths::statUnchanged(expectedStat, openedStat))
         return false;
     std::array<char, 16> magic{};
     std::size_t offset = 0;
@@ -419,11 +411,11 @@ bool openRecoveredScratchSqlite(const fs::path &file, const struct stat &mainInf
         const auto afterMain = StorePaths::privateFile(file);
         const auto afterJournal = StorePaths::privateFile(journalFile);
         const auto afterWal = StorePaths::privateFile(walFile);
-        if (!afterMain || !statUnchanged(mainInfo, *afterMain)
+        if (!afterMain || !StorePaths::statUnchanged(mainInfo, *afterMain)
             || journalInfo.has_value() != afterJournal.has_value()
-            || (journalInfo && !statUnchanged(*journalInfo, *afterJournal))
+            || (journalInfo && !StorePaths::statUnchanged(*journalInfo, *afterJournal))
             || walInfo.has_value() != afterWal.has_value()
-            || (walInfo && !statUnchanged(*walInfo, *afterWal))) {
+            || (walInfo && !StorePaths::statUnchanged(*walInfo, *afterWal))) {
             out.reset();
             return false;
         }

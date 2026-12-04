@@ -2,6 +2,7 @@
 
 #include "app/StoreGeneration.h"
 #include "domain/LegacyPreparation.h"
+#include "domain/SqliteWalHeader.h"
 #include "ipc/IpcSocket.h"
 
 #include <QCryptographicHash>
@@ -246,40 +247,14 @@ private:
     struct stat m_original{};
 };
 
-struct WalChecksum {
-    bool bigEndian;
-    quint32 first = 0;
-    quint32 second = 0;
-
-    void add(QByteArrayView bytes)
-    {
-        const auto word = [&](qsizetype offset) {
-            return bigEndian ? qFromBigEndian<quint32>(bytes.data() + offset)
-                             : qFromLittleEndian<quint32>(bytes.data() + offset);
-        };
-        for (qsizetype offset = 0; offset < bytes.size(); offset += 8) {
-            first += word(offset) + second;
-            second += word(offset + 4) + first;
-        }
-    }
-
-    bool matches(const char *bytes) const
-    {
-        return first == qFromBigEndian<quint32>(bytes) && second == qFromBigEndian<quint32>(bytes + 4);
-    }
-};
-
 void validateWal(const SourceFile &wal, const SourceFile &source, int pageSize, const CaptureOptions &options)
 {
-    const QByteArray header = wal.header(32);
-    const auto magic = qFromBigEndian<quint32>(header.constData());
-    WalChecksum checksum{bool(magic & 1)};
-    checksum.add(QByteArrayView(header).first(24));
-    if ((magic != 0x377f0682 && magic != 0x377f0683) ||
-        qFromBigEndian<quint32>(header.constData() + 4) != 3007000 ||
-        qFromBigEndian<quint32>(header.constData() + 8) != static_cast<quint32>(pageSize) ||
-        !checksum.matches(header.constData() + 24))
+    using muzaiten::domain::detail::SqliteWalHeader;
+    const QByteArray header = wal.header(SqliteWalHeader::size);
+    const auto parsed = SqliteWalHeader::parse(header);
+    if (!parsed || parsed->pageSize != static_cast<quint32>(pageSize))
         source.fail(QStringLiteral("Invalid SQLite WAL header"));
+    auto checksum = parsed->checksum;
 
     // A reused WAL may retain frames from a previous salt. Within the
     // current salt, a complete frame with a bad checksum is ambiguous.

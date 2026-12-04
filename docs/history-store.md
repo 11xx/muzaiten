@@ -27,8 +27,11 @@ or one remaining store requires an explicit disposition. The
 [domain coordinator](domain-coordinator.md) primes both owners.
 `HistoryStore::open` checks the pair and pins a read-only snapshot.
 Writers manage WAL recovery, retain the sidecars and clear checkpointed
-frames on clean close. Snapshots can inspect the WAL using existing
-sidecars. A missing or unusable journal can require an owner reopen.
+frames on clean close. When the WAL holds only a valid header, the owner
+verifies the main database and its accepted write witness before SQLite
+rebuilds the index. A WAL with frames needs a readable index for startup
+inspection. Snapshots can inspect the WAL using existing sidecars. A
+missing or unusable journal can require an owner reopen.
 
 Open and use each handle on its owning thread. A read snapshot pins the
 committed History frontier. A writer can commit while a pinned reader

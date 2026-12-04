@@ -17,9 +17,9 @@ struct Failure {
     CoreError error;
 };
 
-[[noreturn]] inline void fail(CoreErrorCode code, std::string message)
+[[noreturn]] inline void fail(CoreErrorCode code, std::string message, int sqliteResult = 0)
 {
-    throw Failure{{code, std::move(message)}};
+    throw Failure{{code, std::move(message), sqliteResult}};
 }
 
 using RowId = sqlite3_int64;
@@ -65,11 +65,17 @@ void seedDatabase(const std::filesystem::path &file, bool exclusive = false);
 
 enum class CacheProfile { WritableOwner, WritableNoMmap, ReusableReader, TransientReader };
 
+enum class DatabaseAccess { ReadOnly, ReadOnlyWal, Immutable, Write };
+
 class Database {
 public:
     // SQLite owns the local, delete-on-close backing file of a temporary database.
     Database() : Database({}, true) {}
     explicit Database(const std::filesystem::path &file, bool writable, bool readOnlyWal = false,
+        std::optional<CacheProfile> profile = std::nullopt)
+        : Database(file, writable ? DatabaseAccess::Write
+            : readOnlyWal ? DatabaseAccess::ReadOnlyWal : DatabaseAccess::ReadOnly, profile) {}
+    Database(const std::filesystem::path &file, DatabaseAccess access,
         std::optional<CacheProfile> profile = std::nullopt);
     void check(int status) const;
     void exec(const char *sql) const { check(sqlite3_exec(handle.get(), sql, nullptr, nullptr, nullptr)); }

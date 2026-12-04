@@ -45,6 +45,7 @@ std::filesystem::path ordinaryDataRoot(const AppPaths::Profile &profile);
 std::filesystem::path isolatedRoot(const AppPaths::Profile &profile);
 std::filesystem::path contained(const QString &path, const std::filesystem::path &root);
 std::optional<struct stat> privateFile(const std::filesystem::path &path);
+bool statUnchanged(const struct stat &before, const struct stat &after);
 void checkDatabase(const QString &path, const std::filesystem::path &root, bool noAliases = false);
 LibraryRootsLock lockLibraryRoots(const std::filesystem::path &libraryDatabasePath);
 

@@ -46,9 +46,13 @@ enum class CoreErrorCode {
     MigrationRequired, StaleRevision, WrongOwner, Unheld, ResourceRefused, Unrouted, RecoveryRequired, InvalidAncestry
 };
 
+enum class StoreOperation { None, OpenCore, OpenHistory, InspectHistory };
+
 struct CoreError {
     CoreErrorCode code;
     std::string detail;
+    int sqliteResult = 0;
+    StoreOperation operation = StoreOperation::None;
 };
 
 template<class T>

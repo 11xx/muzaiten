@@ -656,8 +656,10 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
             auto lease = GenerationLease::acquire(pathForCore, fresh);
             if (!fresh && !detail::privateFileExists(historyFile))
                 detail::fail(CoreErrorCode::Unopened, "History is incomplete");
-            lane.store.emplace(detail::checkedResult(CoreStore::open(pathForCore,
-                fresh ? CoreOpen::Initialize : CoreOpen::WriteExisting, lease, true, cancel)));
+            auto opened = CoreStore::open(pathForCore,
+                fresh ? CoreOpen::Initialize : CoreOpen::WriteExisting, lease, true, cancel);
+            if (!opened) opened.error().operation = StoreOperation::OpenCore;
+            lane.store.emplace(detail::checkedResult(std::move(opened)));
             const bool needsBackfill = !fresh
                 && detail::checkedResult(lane.store->hasUnbackfilledFileSummaries());
             return Startup{lease, detail::checkedResult(lane.store->installation()), needsBackfill};
@@ -681,6 +683,8 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
                     return HistoryStore::open(path, HistoryOpen::WriteExisting, std::move(locked), &partner);
                 };
             } else {
+                if (result.error().operation == StoreOperation::None)
+                    result.error().operation = StoreOperation::OpenHistory;
                 *history = std::unexpected(std::move(result.error()));
             }
         }, [this, life, history, core, generation = path.core.generation, cancel]

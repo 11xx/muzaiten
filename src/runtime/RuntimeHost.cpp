@@ -32,6 +32,23 @@ struct RuntimeHost::State {
 };
 
 namespace {
+StartupStorage::Issue catalogueIssue(const muzaiten::domain::CoreError &error,
+    const muzaiten::domain::HistoryPath *pair)
+{
+    using muzaiten::domain::StoreOperation;
+    StartupStorage::Issue issue{QStringLiteral("catalogue"), {}, QString::fromStdString(error.detail)};
+    if (pair && error.operation != StoreOperation::None) {
+        const bool core = error.operation == StoreOperation::OpenCore;
+        issue.store = core ? QStringLiteral("Core") : QStringLiteral("History");
+        issue.path = core ? pair->corePath().filePath() : pair->filePath();
+        issue.error.prepend(error.operation == StoreOperation::InspectHistory
+            ? QStringLiteral("Inspect existing database: ") : QStringLiteral("Open database: "));
+    }
+    if (error.sqliteResult)
+        issue.error += QStringLiteral(" (SQLite result %1)").arg(error.sqliteResult);
+    return issue;
+}
+
 void deliverCommand(const QPointer<RuntimeHost> &receiver, CommandReply reply)
 {
     if (!receiver) return;
@@ -399,7 +416,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 if (receiver) emit receiver->environmentReady(environment);
             }, Qt::QueuedConnection);
             publisher->publish();
-            const auto ready = [receiver, state](CoreResult<void> opened) {
+            const auto ready = [receiver, state, pair](CoreResult<void> opened) {
                 if (opened) {
                     state->waitingForCatalogue = false;
                     if (!state->stopping && state->core && state->core->m_coreScanStore) {
@@ -434,11 +451,11 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     }
                 }
                 if (!receiver) return;
-                QMetaObject::invokeMethod(receiver, [receiver, opened = std::move(opened)] {
+                QMetaObject::invokeMethod(receiver, [receiver, pair, opened = std::move(opened)] {
                     if (!receiver || receiver->m_stopping) return;
                     if (!opened) {
-                        const StartupStorage::Report report{{{QStringLiteral("catalogue"), {},
-                            QString::fromStdString(opened.error().detail), true}}, QStringLiteral("initialize")};
+                        const StartupStorage::Report report{{catalogueIssue(opened.error(), pair.get())},
+                            QStringLiteral("initialize")};
                         emit receiver->startupFailed(report);
                         return;
                     }

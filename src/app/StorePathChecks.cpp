@@ -150,6 +150,16 @@ std::optional<struct stat> privateFile(const fs::path &path)
     return info;
 }
 
+bool statUnchanged(const struct stat &before, const struct stat &after)
+{
+    return before.st_dev == after.st_dev && before.st_ino == after.st_ino
+        && before.st_size == after.st_size && before.st_mode == after.st_mode
+        && before.st_mtim.tv_sec == after.st_mtim.tv_sec
+        && before.st_mtim.tv_nsec == after.st_mtim.tv_nsec
+        && before.st_ctim.tv_sec == after.st_ctim.tv_sec
+        && before.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
+}
+
 void checkDatabase(const QString &db, const fs::path &root, bool noAliases)
 {
     const auto target = checkDatabaseFile(db, root, noAliases);

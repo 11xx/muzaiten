@@ -8,19 +8,25 @@
 #include "domain/HistorySchema.h"
 #include "domain/PairProtocol.h"
 #include "domain/PairSchema.h"
+#include "domain/SqliteWalHeader.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 
 #include <QFile>
+#include <QScopeGuard>
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
+#include <fcntl.h>
 #include <map>
 #include <mutex>
 #include <set>
 #include <thread>
 #include <vector>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace muzaiten::domain {
 namespace {
@@ -28,6 +34,49 @@ namespace {
 using namespace detail;
 using namespace musicdata;
 namespace fs = std::filesystem;
+
+struct HistoryFiles {
+    std::optional<struct stat> main, journal, wal, shm, accepted;
+
+    static HistoryFiles inspect(const fs::path &file)
+    {
+        return {StorePaths::privateFile(file), StorePaths::privateFile(file.native() + "-journal"),
+            StorePaths::privateFile(file.native() + "-wal"), StorePaths::privateFile(file.native() + "-shm"),
+            StorePaths::privateFile(file.native() + ".accepted")};
+    }
+
+    void recheck(const fs::path &file) const
+    {
+        const auto now = inspect(file);
+        const auto same = [](const auto &a, const auto &b) {
+            return a.has_value() == b.has_value() && (!a || StorePaths::statUnchanged(*a, *b));
+        };
+        if (!same(main, now.main) || !same(journal, now.journal) || !same(wal, now.wal)
+            || !same(shm, now.shm) || !same(accepted, now.accepted))
+            fail(CoreErrorCode::Busy, "History files changed during startup inspection");
+    }
+};
+
+unsigned inspectWalHeader(const fs::path &file, const struct stat &expected)
+{
+    const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) fail(CoreErrorCode::Storage, "Cannot open History WAL header");
+    const auto close = qScopeGuard([&] { ::close(fd); });
+    struct stat opened{};
+    if (::fstat(fd, &opened) != 0 || !StorePaths::statUnchanged(expected, opened))
+        fail(CoreErrorCode::Busy, "History WAL changed during startup inspection");
+
+    std::array<char, SqliteWalHeader::size> header;
+    ssize_t count;
+    do {
+        count = ::pread(fd, header.data(), header.size(), 0);
+    } while (count < 0 && errno == EINTR);
+    if (count != SqliteWalHeader::size) fail(CoreErrorCode::Storage, "Cannot read complete History WAL header");
+
+    const auto parsed = SqliteWalHeader::parse(QByteArrayView(header.data(), header.size()));
+    if (!parsed) fail(CoreErrorCode::RecoveryRequired, "Invalid History WAL header");
+    return parsed->pageSize;
+}
 
 HistoryInstallation readHistoryInstallation(const Database &sql)
 {
@@ -352,6 +401,7 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
         checkedResult(path.recheck());
         if (owner && !path.core.isStaging())
             checkedResult(HistoryPath::checkNotUnpublishedRestoreStage(path.core.profile, path.core.generation));
+        const auto files = owner && !fresh ? std::optional(HistoryFiles::inspect(path.file)) : std::nullopt;
         unsigned headerVersion = 0;
         if (!fresh) {
             const auto header = readDiskHeader(path.file);
@@ -365,23 +415,16 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                 fail(CoreErrorCode::Busy, "History requires journal recovery by its owner");
         }
 
-        const auto statInfo = [&]() -> std::optional<struct stat> {
-            if (fresh) return std::nullopt;
-            try {
-                return StorePaths::privateFile(path.file);
-            } catch (const StorePaths::Refusal &error) {
-                fail(CoreErrorCode::UnsafePath, error.what());
-            }
-        }();
+        const auto statInfo = fresh ? std::nullopt : StorePaths::privateFile(path.file);
         const auto pair = partner ? *partner : checkedResult(
             checkedResult(CoreStore::open(path.core)).installation());
-        const auto verify = [&](const Database &sql, bool allowSchemaCache) {
+        const auto verify = [&](const Database &sql, bool allowSchemaCache, bool inspectWitness = false) {
             sql.exec("BEGIN");
             const auto version = verifySchema(sql, statInfo, path.core.generationId().text(), allowSchemaCache);
             if (version < headerVersion)
                 fail(CoreErrorCode::UnknownSchema, "History WAL predates its checkpointed schema");
             const auto installation = readHistoryInstallation(sql);
-            if (owner && version < historySchemaVersion) {
+            if (owner && (version < historySchemaVersion || inspectWitness)) {
                 if (version >= pairedHistorySchemaVersion) checkWitness(sql, installation.writerOrigin);
                 else if (privateFileExists(path.file.native() + ".accepted"))
                     fail(CoreErrorCode::RecoveryRequired, "History schema predates its acknowledged write witness");
@@ -389,12 +432,37 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
             verifyPair(installation, pair);
             return version;
         };
-        if (owner && !fresh && !privateFileExists(path.file.native() + "-journal")
-            && privateFileExists(path.file.native() + "-shm")) {
-            // Check the effective schema before a writable open can checkpoint
-            // it. This private mapping closes before the owner maps the WAL.
-            const Database inspection(path.file, false, true, CacheProfile::TransientReader);
-            verify(inspection, false);
+        if (files) {
+            auto inspected = storeResult([&] {
+                const auto bytes = files->wal ? files->wal->st_size : 0;
+                if (files->journal) {
+                    if (bytes > 0)
+                        fail(CoreErrorCode::RecoveryRequired, "History has both a rollback journal and a nonempty WAL");
+                    files->recheck(path.file);
+                    return;
+                }
+                if (bytes > 0 && bytes < SqliteWalHeader::size)
+                    fail(CoreErrorCode::RecoveryRequired, "Incomplete History WAL header");
+                if (bytes > SqliteWalHeader::size && !files->shm)
+                    fail(CoreErrorCode::RecoveryRequired, "History WAL with frames requires a readable WAL index");
+                const auto pageSize = bytes == SqliteWalHeader::size
+                    ? inspectWalHeader(path.file.native() + "-wal", *files->wal) : 0;
+                checkedResult(path.recheck());
+                files->recheck(path.file);
+                if (pageSize || files->shm) {
+                    const Database inspection(path.file, pageSize ? DatabaseAccess::Immutable : DatabaseAccess::ReadOnlyWal);
+                    if (pageSize && pragma(inspection, "PRAGMA page_size") != pageSize)
+                        fail(CoreErrorCode::RecoveryRequired, "History WAL page size differs from the database");
+                    verify(inspection, false, pageSize != 0);
+                }
+                // The read connection closes before the writer establishes its WAL mapping.
+                checkedResult(path.recheck());
+                files->recheck(path.file);
+            });
+            if (!inspected) {
+                inspected.error().operation = StoreOperation::InspectHistory;
+                throw Failure{std::move(inspected.error())};
+            }
         }
         if (fresh) seedDatabase(path.file, true);
         auto opened = std::make_unique<Connection>(path, std::move(lease));

@@ -44,3 +44,8 @@ add_test(NAME test_migrated_playback
         "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:muzaiten>" "${MUZAITEN_MUSICDATA_CONTRACT}"
         "$<TARGET_FILE:test_migrated_playback_caller>")
 set_tests_properties(test_migrated_playback PROPERTIES TIMEOUT 90 LABELS publication)
+
+add_test(NAME test_history_wal_startup
+    COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_history_startup.py"
+        "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:muzaiten>" "${MUZAITEN_MUSICDATA_CONTRACT}")
+set_tests_properties(test_history_wal_startup PROPERTIES TIMEOUT 120)
