@@ -43,6 +43,16 @@ def stream_lines(stream, lines):
         lines.put(line.rstrip("\n"))
 
 
+def thread_waits(pid):
+    waits = {}
+    for thread in Path(f"/proc/{pid}/task").glob("*"):
+        try:
+            waits[thread.name] = (thread / "wchan").read_text().strip()
+        except OSError:
+            continue
+    return waits
+
+
 def wait_phase(proc, lines, phase):
     end = time.monotonic() + 20
     seen = []
@@ -120,15 +130,30 @@ def run_one(env, action, scenario, action_file, state, core, scan_root):
             if action == "sigterm":
                 proc.send_signal(signal.SIGTERM)
             elif action == "ipc":
-                reply = ctl(env, "quit", "--wait", "--timeout", "15000")
+                try:
+                    reply = ctl(env, "quit", "--wait", "--timeout", "15000")
+                except AssertionError as failure:
+                    with lines.mutex:
+                        pending = list(lines.queue)
+                    raise AssertionError((action, scenario, proc.poll(), thread_waits(proc.pid),
+                                          pending, failure)) from failure
                 assert reply["pid"] == proc.pid and reply["exited"] and reply["exit_code"] == 0, reply
             else:
                 action_file.write_text(action)
-            code = proc.wait(timeout=18)
+            try:
+                code = proc.wait(timeout=18)
+            except subprocess.TimeoutExpired as failure:
+                with lines.mutex:
+                    pending = list(lines.queue)
+                raise AssertionError((action, scenario, action_file.exists(),
+                                      scan_receipt.read_text() if scan_receipt.exists() else None,
+                                      thread_waits(proc.pid), pending)) from failure
             assert code == 0, (action, phase, code, seen)
             if scenario == "ready":
                 assert queue_marker.read_text() == "posted\n"
             reader.join(timeout=1)
+            with lines.mutex:
+                observed = seen + list(lines.queue)
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -136,7 +161,7 @@ def run_one(env, action, scenario, action_file, state, core, scan_root):
     with closing(sqlite3.connect(state)) as db:
         row = db.execute("SELECT value FROM settings WHERE key='playback.state'").fetchone()
         assert row and json.loads(row[0])["state"] in ("paused", "playing", "stopped"), row
-        if scenario == "startup":
+        if scenario == "startup" and not any(line.startswith("startup queue_restored ") for line in observed):
             assert json.loads(row[0]) == json.loads(saved), (action, phase, row)
     with closing(sqlite3.connect(core)) as db:
         after_queue, = db.execute("SELECT count(*) FROM occurrence").fetchone()

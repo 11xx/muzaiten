@@ -31,6 +31,8 @@ void dispatch(QTimer *timer, const QString &path)
                 if (item->text() != QStringLiteral("Quit")) continue;
                 timer->stop();
                 file.remove();
+                QFile receipt(path + QStringLiteral(".triggered"));
+                if (receipt.open(QIODevice::WriteOnly)) receipt.write("tray\n");
                 item->trigger();
                 return;
             }
@@ -40,6 +42,8 @@ void dispatch(QTimer *timer, const QString &path)
             if (!widget->inherits("MainWindow")) continue;
             timer->stop();
             file.remove();
+            QFile receipt(path + QStringLiteral(".triggered"));
+            if (receipt.open(QIODevice::WriteOnly)) receipt.write("window\n");
             widget->close();
             return;
         }
