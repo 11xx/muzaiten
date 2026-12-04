@@ -18,7 +18,7 @@ times are recorded in the build directory in `landing-timings.tsv`.
 | --- | --- |
 | Profile selection and compatibility | The app or a CLI opens an escaped store before refusing it, or startup overwrites a future schema. |
 | Scan and library | A returning file restores a manually missing occurrence, a queue loses a repeated entry, or history collapses two plays. |
-| Desktop startup | A 12,000-row queue misses the first-frame or navigation deadline, or opens with missing rows. |
+| Desktop startup | A 12,000-row queue loses rows, fails to paint or navigate, rescans earlier occurrence IDs, or opens a disabled helper. |
 | Playback | GStreamer presents, finishes or orders three tracks differently from the queue, or publishes the outgoing position for the successor. |
 | Extension account | Sign-in accepts a callback for the wrong interaction, or an unsuccessful acknowledgement clears retained reports. |
 | Core and History | A crash between commits leaves a partial operation or a retry duplicates it. |
@@ -42,21 +42,30 @@ for the warm release read.
 
 ### Desktop startup
 
-The `test_startup_long_queue` and `test_startup_idle_helper` checks start
-fresh desktop processes against 1,500 synthetic recordings. A Qt test driver
-observes the main window paint, presses and releases the visible Queue
-button, then verifies the active page and restored row count. Each timed
-launch has a 600 ms deadline for both frame and navigation, allowing for
-host load above the 400 ms interactive target.
+Both startup checks launch the desktop against 1,500 synthetic recordings. A
+Qt test driver observes the main window paint, clicks the visible Queue button,
+and checks the active page and exact restored row count. The landing witness
+restores 12,000 queued rows. A diagnostic launch counts comparisons between
+occurrence IDs throughout the desktop process and allows up to ten per restored
+row. A file-open trace requires discovery to read the manifest and leave the
+disabled 256 MiB executable unopened.
 
-The first launch warms the private GStreamer registry and checks the
-operator timing trace. Three more launches measure ordinary startup. The
-helper check also uses a separate `strace` run to require zero executable
-opens for an unapproved 256 MiB helper. The JSON files in the build directory
-contain each sample and both medians. Run the checks with
+Three fresh processes measure startup after the private registry and stores
+are warm. The landing ceiling is 1,500 ms for median navigation. Each sample
+also records the preceding frame. The helper check verifies approval hashing
+starts after queue restoration. The JSON results include every sample, both
+medians, and whether they met the 400 ms interactive target.
 
 ```sh
 tools/test-session build ctest --test-dir build -R '^test_startup_(long_queue|idle_helper)$' --output-on-failure
+```
+
+The standalone benchmark reports the 400 ms target with five samples.
+
+```sh
+tools/test-session build python3 -IB tests/startup/check.py build \
+  build/tests/startup/libqttestability.so build/tests/libstartup_comparisons.so \
+  queue --benchmark --samples 5 --result build/startup-benchmark.json
 ```
 
 ### Optional Mahaf exchange

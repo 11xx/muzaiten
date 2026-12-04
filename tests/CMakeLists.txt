@@ -8,8 +8,10 @@ add_library(startup_navigation MODULE startup/BootNavigation.cpp)
 set_target_properties(startup_navigation PROPERTIES OUTPUT_NAME qttestability
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/startup")
 target_link_libraries(startup_navigation PRIVATE Qt6::Widgets Qt6::Test)
+add_library(startup_comparisons MODULE startup/OccurrenceComparisons.cpp)
+target_link_libraries(startup_comparisons PRIVATE Qt6::Core ${CMAKE_DL_LIBS})
 set(boot_check "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/startup/check.py"
-    "${PROJECT_BINARY_DIR}" "$<TARGET_FILE:startup_navigation>")
+    "${PROJECT_BINARY_DIR}" "$<TARGET_FILE:startup_navigation>" "$<TARGET_FILE:startup_comparisons>")
 add_test(NAME test_startup_long_queue COMMAND ${boot_check} queue
     --result "${PROJECT_BINARY_DIR}/startup-long-queue.json")
 add_test(NAME test_startup_idle_helper COMMAND ${boot_check} helper
