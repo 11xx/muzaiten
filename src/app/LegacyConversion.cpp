@@ -128,8 +128,11 @@ Value playlistMatch(std::string_view occurrence, std::string_view origin, const 
     for (const auto &[offset, name] : {std::pair{4, "added_at"}, {5, "modified_at"}})
         if (!row.null(first + offset)) setMember(value, name, number(row.integer(first + offset)));
     if (!row.null(first + 6)) {
-        const auto normalized = localPath(row.text(first + 6));
+        const auto rawPath = row.text(first + 6);
+        const auto normalized = localPath(rawPath);
         if (!normalized.empty()) setMember(value, "path", text(normalized));
+        else if (rawPath.starts_with("muzaiten-ext:") || rawPath.starts_with("ext:"))
+            setMember(value, "media_uri", text(rawPath));
     }
 
     Value::Array candidates;
@@ -997,9 +1000,14 @@ void Converter::queue(const QJsonObject &body, const QJsonObject &cursor, std::s
             if (track[captured].isString()) setMember(display, field, text(track[captured].toString().toStdString()));
         const auto duration = track["durationMs"].toVariant().toLongLong();
         if (duration > 0) setMember(display, "duration_ms", number(duration));
-        emitRecord(Occurrence, occurrence(key + ':' + std::to_string(i) + ':' + localPath(path), path,
+        const auto occ = occurrence(key + ':' + std::to_string(i) + ':' + localPath(path), path,
             std::move(display), track["missing"].toBool() ? "missing" : "resolved",
-            fields({{"ordinal", number(i)}})));
+            fields({{"ordinal", number(i)}}));
+        emitRecord(Occurrence, occ);
+        if (path.starts_with("muzaiten-ext:") || path.starts_with("ext:")) {
+            evidence(textMember(occ, "id"), playlistItemMetadataKind,
+                fields({{"media_uri", text(path)}}));
+        }
     }
 }
 

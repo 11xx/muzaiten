@@ -177,6 +177,11 @@ struct PlaylistOccurrencePrivateMetadata {
     std::optional<std::int64_t> addedAt = {};
     std::optional<std::int64_t> modifiedAt = {};
     bool clearCandidates = false;
+    bool clearExtensionOrigin = false;
+    std::optional<std::string> extensionId = {};
+    std::optional<std::string> service = {};
+    std::optional<std::string> serviceKey = {};
+    std::optional<std::string> mediaUri = {};
 };
 
 // Draft-4 occurrence members. Core supplies and owns the id.

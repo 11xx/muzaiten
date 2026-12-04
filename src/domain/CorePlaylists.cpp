@@ -329,6 +329,11 @@ Bytes playlistFingerprint(const PlaylistCommand &command, std::optional<std::uin
             if (input.privateMetadata->modifiedAt)
                 setMember(meta, "modified_at", number(static_cast<std::size_t>(std::max<std::int64_t>(0, *input.privateMetadata->modifiedAt))));
             if (input.privateMetadata->clearCandidates) setMember(meta, "clear_candidates", Value{true});
+            if (input.privateMetadata->clearExtensionOrigin) setMember(meta, "clear_extension_origin", Value{true});
+            if (input.privateMetadata->extensionId) setMember(meta, "extension", stringValue(*input.privateMetadata->extensionId));
+            if (input.privateMetadata->service) setMember(meta, "service", stringValue(*input.privateMetadata->service));
+            if (input.privateMetadata->serviceKey) setMember(meta, "service_key", stringValue(*input.privateMetadata->serviceKey));
+            if (input.privateMetadata->mediaUri) setMember(meta, "media_uri", stringValue(*input.privateMetadata->mediaUri));
             setMember(entry, "private_metadata", std::move(meta));
         }
         return entry;
@@ -3957,7 +3962,9 @@ void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurre
     if (input.privateMetadata) {
         const auto &meta = *input.privateMetadata;
         const bool hasPatch = meta.query.has_value() || meta.externalId.has_value()
-            || meta.addedAt.has_value() || meta.modifiedAt.has_value() || meta.clearCandidates;
+            || meta.addedAt.has_value() || meta.modifiedAt.has_value() || meta.clearCandidates
+            || meta.clearExtensionOrigin || meta.extensionId.has_value()
+            || meta.service.has_value() || meta.serviceKey.has_value() || meta.mediaUri.has_value();
         if (hasPatch) {
             auto payload = object();
             // Editor metadata projection reads only the newest private sidecar row,
@@ -3980,6 +3987,20 @@ void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurre
                 setMember(payload, "modified_at", Value{static_cast<std::uint64_t>(std::max<std::int64_t>(0, *meta.modifiedAt))});
             if (meta.clearCandidates)
                 setMember(payload, "candidates_cleared", Value{true});
+            if (meta.clearExtensionOrigin) {
+                eraseMember(payload, "extension");
+                eraseMember(payload, "service");
+                eraseMember(payload, "service_key");
+                eraseMember(payload, "media_uri");
+            }
+            if (meta.extensionId && !meta.extensionId->empty())
+                setMember(payload, "extension", stringValue(*meta.extensionId));
+            if (meta.service && !meta.service->empty())
+                setMember(payload, "service", stringValue(*meta.service));
+            if (meta.serviceKey && !meta.serviceKey->empty())
+                setMember(payload, "service_key", stringValue(*meta.serviceKey));
+            if (meta.mediaUri && !meta.mediaUri->empty())
+                setMember(payload, "media_uri", stringValue(*meta.mediaUri));
             if (!get<Value::Map>(&payload)->empty()) {
                 auto ev = object();
                 setMember(ev, "id", stringValue(TypeId::mint("evidence").format()));

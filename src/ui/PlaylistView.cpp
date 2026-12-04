@@ -3018,6 +3018,10 @@ void PlaylistView::pasteItems()
             if (track.localFile) {
                 item.boundSourceId = track.localFile->id;
                 item.localFile = track.localFile;
+            } else {
+                if (!track.extensionListingId.isEmpty())
+                    item.boundSourceId = track.extensionListingId;
+                item.extensionListing = track.extensionListing;
             }
             item.addedAt = QDateTime::currentSecsSinceEpoch();
             inputs.push_back(LocalCatalogue::playlistInput(item));

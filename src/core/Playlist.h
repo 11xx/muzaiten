@@ -52,6 +52,7 @@ struct PlaylistItem {
     QString occurrenceId, recordingId, boundSourceId;
     std::optional<LocalFileIdentity> localFile;
     std::optional<LocalCatalogueIdentity> localCatalogue;
+    std::optional<TrackListingIdentity> extensionListing;
     ListingRouteFailure routeIssue;
     QByteArray coreBody;
 };

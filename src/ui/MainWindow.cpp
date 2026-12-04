@@ -7811,6 +7811,8 @@ static PlaylistItem playlistItemFromTrack(const Track &track, const QString &que
     if (track.localFile) {
         item.boundSourceId = track.localFile->id;
         item.localFile = track.localFile;
+    } else {
+        item.extensionListing = track.extensionListing;
     }
     return item;
 }

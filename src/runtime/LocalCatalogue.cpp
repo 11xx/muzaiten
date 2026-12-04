@@ -120,6 +120,23 @@ PlaylistOccurrenceInput playlistInput(const PlaylistItem &item, bool replaceMatc
     }
     meta.modifiedAt = QDateTime::currentSecsSinceEpoch();
     meta.clearCandidates = replaceMatch;
+    if (replaceMatch) meta.clearExtensionOrigin = true;
+    if (!item.localFile && !item.boundSourceId.startsWith(QLatin1String("file_"))) {
+        if (const auto ref = MediaRef::fromUri(item.trackPath)) {
+            meta.extensionId = ref->extensionId.toStdString();
+            meta.mediaUri = item.trackPath.toStdString();
+        } else if (isExtensionMedia(item.trackPath) || item.trackPath.startsWith(QLatin1String("ext:"))) {
+            meta.mediaUri = item.trackPath.toStdString();
+        }
+        if (item.extensionListing) {
+            if (!item.extensionListing->service.isEmpty())
+                meta.service = item.extensionListing->service.toStdString();
+            if (!item.extensionListing->key.isEmpty())
+                meta.serviceKey = item.extensionListing->key.toStdString();
+            if ((!meta.extensionId || meta.extensionId->empty()) && !item.extensionListing->ownerExtension.isEmpty())
+                meta.extensionId = item.extensionListing->ownerExtension.toStdString();
+        }
+    }
 
     return {
         encodeRecord(value),

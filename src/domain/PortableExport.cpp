@@ -4,7 +4,9 @@
 
 #include "domain/DomainCoordinator.h"
 #include "domain/CoreGraph.h"
+#include "domain/CoreStore.h"
 #include "domain/CoreViewsInternal.h"
+#include "domain/LegacyPreparation.h"
 #include "domain/PairProtocol.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/RecordReferences.h"
@@ -535,13 +537,83 @@ void pruneUnemittedSectionAssertions(TransformRecords &records, TransformContext
     });
 }
 
-void projectSharedExtensionDisplay(const Database &core, TransformRecords &records, TransformContext &context)
+void projectSharedExtensionDisplay(const Database &core, const Value &header,
+    TransformRecords &records, TransformContext &context)
 {
     CoreViewOptions viewOptions;
     viewOptions.cancelled = context.options.cancelled;
     CoreView view(core, viewOptions);
     const bool hasQueueHints = Query(core,
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ops_queue_occurrence_hint'").next();
+    const auto isExtensionUri = [](std::string_view value) -> bool {
+        if (value.starts_with("muzaiten-ext:") && value.size() > std::string_view("muzaiten-ext:").size())
+            return true;
+        if (value.starts_with("ext:")) {
+            const auto rest = value.substr(4);
+            const auto slash = rest.find('/');
+            return slash != std::string_view::npos && slash > 0 && slash + 1 < rest.size();
+        }
+        return false;
+    };
+    const auto valueIndicatesExtensionRef = [&](const auto &self, const Value &value, int depth) -> bool {
+        if (depth > 4) return false;
+        if (const auto *s = get<std::string>(&value))
+            return isExtensionUri(*s);
+        if (const auto *arr = get<Value::Array>(&value)) {
+            for (const auto &el : *arr)
+                if (self(self, el, depth + 1)) return true;
+            return false;
+        }
+        if (const auto *map = get<Value::Map>(&value)) {
+            for (const auto &[k, v] : *map) {
+                const auto key = asText(k);
+                if (key == "account_display_mask") return true;
+                if (oneOf(key, "extension|extension_id|extension_listing|extension_connection"
+                               "|service|service_id|service_key|provider|listing|media_uri")) {
+                    if (const auto *s = get<std::string>(&v); s && !s->empty()) return true;
+                    if (marked(&v)) return true;
+                }
+                if (self(self, v, depth + 1)) return true;
+            }
+        }
+        return false;
+    };
+    const auto occurrenceBodyIndicatesExtension = [&](const Value &body, const Value *sources) -> bool {
+        if (!textMember(body, "connection").empty() || marked(member(body, "connection")))
+            return true;
+        if (isExtensionUri(textMember(body, "text")))
+            return true;
+        if (const auto *src = member(body, "source"); src && get<Value::Map>(src)) {
+            if (valueIndicatesExtensionRef(valueIndicatesExtensionRef, *src, 0))
+                return true;
+            if (const auto *idx = get<std::uint64_t>(member(*src, "source"))) {
+                if (const auto *arr = get<Value::Array>(sources); arr && *idx < arr->size()) {
+                    if (valueIndicatesExtensionRef(valueIndicatesExtensionRef, (*arr)[*idx], 0))
+                        return true;
+                }
+            }
+        }
+        if (const auto *flds = get<Value::Array>(member(body, "fields"))) {
+            for (const auto &entry : *flds) {
+                const auto *tuple = get<Value::Array>(&entry);
+                if (!tuple || tuple->size() != 2) continue;
+                const auto key = asText((*tuple)[0]);
+                const auto &val = (*tuple)[1];
+                if (key == "account_display_mask") return true;
+                if (oneOf(key, "extension|extension_id|extension_listing|extension_connection"
+                               "|service|service_id|service_key|provider|listing|media_uri")) {
+                    if (const auto *s = get<std::string>(&val); s && !s->empty()) return true;
+                }
+                if (valueIndicatesExtensionRef(valueIndicatesExtensionRef, val, 0))
+                    return true;
+            }
+        }
+        if (const auto *exts = member(body, "extensions"); exts && get<Value::Map>(exts)) {
+            if (valueIndicatesExtensionRef(valueIndicatesExtensionRef, *exts, 0))
+                return true;
+        }
+        return false;
+    };
     const auto isExtensionOnlyRecording = [&](std::string_view recordingId) {
         if (recordingId.empty() || prefix(recordingId) != "recording" || !identityRow(core, recordingId))
             return false;
@@ -553,25 +625,105 @@ void projectSharedExtensionDisplay(const Database &core, TransformRecords &recor
         }
         return hasListing;
     };
-    const auto extensionQueueHintDisplay = [&](std::string_view occId) -> std::optional<PublicCatalogueDisplay> {
-        if (!hasQueueHints || occId.empty()) return std::nullopt;
+    struct ExtensionOrigin {
+        bool matched = false;
+        std::string listingId;
+    };
+    const auto occurrenceQueueHintOrigin = [&](std::string_view occId) -> ExtensionOrigin {
+        ExtensionOrigin origin;
+        if (!hasQueueHints || occId.empty()) return origin;
         Query row(core, R"(SELECT h.body FROM ops_queue_occurrence_hint h
             JOIN identity i ON i.rid=h.occurrence_rid WHERE i.public_id=?1)", occId);
-        if (!row.next()) return std::nullopt;
+        if (!row.next()) return origin;
         try {
             const auto decoded = decodeRecord(row.bytes(0));
-            if (!get<Value::Map>(&decoded)) return std::nullopt;
+            if (!get<Value::Map>(&decoded)) return origin;
             const auto hintListing = textMember(decoded, "extension_listing");
-            if (prefix(hintListing) == "listing")
-                return view.publicListingCatalogueDisplay(hintListing);
-            const bool hasExtHint = !textMember(decoded, "extension").empty()
+            if (prefix(hintListing) == "listing") {
+                origin.matched = true;
+                origin.listingId = std::string(hintListing);
+                return origin;
+            }
+            if (!textMember(decoded, "extension").empty()
+                || !textMember(decoded, "service").empty()
+                || !textMember(decoded, "service_key").empty()
+                || !textMember(decoded, "extension_connection").empty()
                 || !textMember(decoded, "media_uri").empty()
-                || member(decoded, "account_display_mask") != nullptr;
-            if (hasExtHint) return PublicCatalogueDisplay{};
+                || member(decoded, "account_display_mask") != nullptr) {
+                origin.matched = true;
+            }
         } catch (const CodecError &) {
-            return std::nullopt;
         }
-        return std::nullopt;
+        return origin;
+    };
+    const auto occurrenceEvidenceExtensionOrigin = [&](std::string_view occId) -> ExtensionOrigin {
+        ExtensionOrigin origin;
+        if (occId.empty()) return origin;
+        Query rows(core, R"(SELECT e.kind, r.body FROM identity i
+            JOIN evidence e ON e.subject_rid=i.rid
+            JOIN record r ON r.rid=e.rid
+            WHERE i.public_id=?1
+              AND e.kind IN (?2, ?3, 'org.muzaiten.library-row/1', 'provider-row/1')
+            ORDER BY e.rid DESC)",
+            occId, playlistItemMetadataKind, legacyPlaylistMatchKind);
+        bool checkedPlaylistItem = false;
+        while (rows.next()) {
+            const auto kind = rows.text(0);
+            if (kind == "provider-row/1") {
+                origin.matched = true;
+                continue;
+            }
+            if (kind == playlistItemMetadataKind) {
+                if (checkedPlaylistItem) continue;
+                checkedPlaylistItem = true;
+            }
+            try {
+                const auto ev = decodeRecord(rows.bytes(1));
+                const auto *val = member(ev, "value");
+                if (!val || !get<Value::Map>(val)) continue;
+                if (kind == playlistItemMetadataKind) {
+                    const auto extListing = textMember(*val, "extension_listing");
+                    if (prefix(extListing) == "listing") {
+                        origin.matched = true;
+                        if (origin.listingId.empty()) origin.listingId = std::string(extListing);
+                    }
+                    if (!textMember(*val, "extension").empty()
+                        || !textMember(*val, "service").empty()
+                        || !textMember(*val, "service_key").empty()
+                        || !textMember(*val, "media_uri").empty()
+                        || isExtensionUri(textMember(*val, "external_id"))
+                        || isExtensionUri(textMember(*val, "path"))) {
+                        origin.matched = true;
+                    }
+                } else if (kind == legacyPlaylistMatchKind) {
+                    if (!textMember(*val, "extension").empty()
+                        || !textMember(*val, "service").empty()
+                        || isExtensionUri(textMember(*val, "media_uri"))
+                        || isExtensionUri(textMember(*val, "path"))) {
+                        origin.matched = true;
+                    }
+                } else if (kind == "org.muzaiten.library-row/1") {
+                    const auto *cols = member(*val, "columns");
+                    if (!cols || !get<Value::Map>(cols)) continue;
+                    for (const auto key : {"extension_listing", "extensionListingId"}) {
+                        const auto l = textMember(*cols, key);
+                        if (prefix(l) == "listing") {
+                            origin.matched = true;
+                            if (origin.listingId.empty()) origin.listingId = std::string(l);
+                        }
+                    }
+                    if (!textMember(*cols, "extension").empty()
+                        || !textMember(*cols, "service").empty()
+                        || !textMember(*cols, "media_uri").empty()
+                        || isExtensionUri(textMember(*cols, "path"))
+                        || isExtensionUri(textMember(*cols, "track_path"))) {
+                        origin.matched = true;
+                    }
+                }
+            } catch (const CodecError &) {
+            }
+        }
+        return origin;
     };
     const auto rewriteDisplay = [](Value &body, const PublicCatalogueDisplay &pub) {
         auto *display = editMember(body, "display");
@@ -581,8 +733,18 @@ void projectSharedExtensionDisplay(const Database &core, TransformRecords &recor
         if (pub.durationMs > 0) setMember(*display, "duration_ms", Value{pub.durationMs});
         else eraseMember(*display, "duration_ms");
     };
+    std::optional<Value> sectionSources;
+    const Value *headerSources = member(header, "sources");
     for (auto &record : records) {
         context.checkpoint();
+        if (record.kind == Section) {
+            const auto [kind, body] = decodeNamed(record.bytes, context);
+            if (const auto *srcs = member(body, "sources"); srcs && get<Value::Array>(srcs))
+                sectionSources = decodeRecord(encodeRecord(*srcs));
+            else
+                sectionSources.reset();
+            continue;
+        }
         if (record.kind != Occurrence && record.kind != Member) continue;
         auto [kind, body] = decodeNamed(record.bytes, context);
         if (kind == Occurrence) {
@@ -592,12 +754,23 @@ void projectSharedExtensionDisplay(const Database &core, TransformRecords &recor
             std::optional<PublicCatalogueDisplay> pub;
             if (prefix(boundTo) == "listing") {
                 pub = view.publicListingCatalogueDisplay(boundTo, recording);
-            } else if (boundTo.empty() && isExtensionOnlyRecording(recording)) {
-                pub = view.publicListingCatalogueDisplay({}, recording);
-            } else if (boundTo.empty()) {
-                pub = extensionQueueHintDisplay(textMember(body, "id"));
-                if (!pub && !textMember(body, "connection").empty())
-                    pub = PublicCatalogueDisplay{};
+            } else {
+                const auto occId = textMember(body, "id");
+                const auto hintOrigin = occurrenceQueueHintOrigin(occId);
+                const auto evOrigin = occurrenceEvidenceExtensionOrigin(occId);
+                const Value *activeSources = sectionSources ? &*sectionSources : headerSources;
+                const bool bodyExt = occurrenceBodyIndicatesExtension(body, activeSources);
+                const std::string_view listingId = !hintOrigin.listingId.empty()
+                    ? std::string_view(hintOrigin.listingId)
+                    : std::string_view(evOrigin.listingId);
+                if (!listingId.empty()) {
+                    pub = view.publicListingCatalogueDisplay(listingId, recording);
+                } else if (hintOrigin.matched || evOrigin.matched || bodyExt
+                           || isExtensionOnlyRecording(recording)) {
+                    pub = !recording.empty()
+                        ? view.publicListingCatalogueDisplay({}, recording)
+                        : PublicCatalogueDisplay{};
+                }
             }
             if (!pub) continue;
             rewriteDisplay(body, *pub);
@@ -608,6 +781,12 @@ void projectSharedExtensionDisplay(const Database &core, TransformRecords &recor
                 pub = view.publicListingCatalogueDisplay(subject);
             } else if (isExtensionOnlyRecording(subject)) {
                 pub = view.publicListingCatalogueDisplay({}, subject);
+            } else if (const auto *exts = member(body, "extensions");
+                       exts && get<Value::Map>(exts)
+                       && valueIndicatesExtensionRef(valueIndicatesExtensionRef, *exts, 0)) {
+                pub = !subject.empty() && prefix(subject) == "recording"
+                    ? view.publicListingCatalogueDisplay({}, subject)
+                    : PublicCatalogueDisplay{};
             }
             if (!pub) continue;
             rewriteDisplay(body, *pub);
@@ -680,7 +859,7 @@ try {
 
     if (command.sharing) {
         if (!command.includePersonal)
-            projectSharedExtensionDisplay(core, records, context);
+            projectSharedExtensionDisplay(core, header, records, context);
         if (command.carrier == Carrier::Mhm) {
             for (const auto &record : records) {
                 context.checkpoint();

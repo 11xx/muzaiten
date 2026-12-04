@@ -13462,6 +13462,343 @@ for raw in sys.stdin:
             QCOMPARE(item.value(u"duration_ms"_s).toInteger(-1), qint64{0});
         }
     }
+
+    // Any extension-originated occurrence without a listing binding or queue hint
+    // (fork, mirror, LocalCatalogue::playlistInput, or imported ref/URI) fails closed
+    // in sharing MZT and MLB exports without personal records, while ordinary
+    // non-extension rows keep their display and private exports stay intact.
+    void unboundExtensionOccurrencesFailClosedInSharingExports()
+    {
+        using namespace Qt::Literals::StringLiterals;
+        using namespace muzaiten;
+        using namespace ExtensionCatalogue;
+        namespace md = muzaiten::musicdata;
+
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+        const auto restoreEnv = qScopeGuard([] { qunsetenv("MUZAITEN_STATE_ROOT"); });
+
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        const QString binDir = stateRoot.filePath(u"bin"_s);
+        QVERIFY(QDir().mkpath(extDir) && QDir().mkpath(binDir));
+
+        const QString wavPath = stateRoot.filePath(u"unbound-share.wav"_s);
+        {
+            QFile wav(wavPath);
+            QVERIFY(wav.open(QIODevice::WriteOnly));
+            wav.write("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00", 44);
+        }
+
+        const QString extId = u"org.muzaiten.unbound.share"_s;
+        const QString filledTitle = u"Account Unbound Secret Title"_s;
+        const QString helperPath = QDir(binDir).filePath(u"unbound_share_helper.py"_s);
+        const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
+import json, pathlib, sys
+wav_uri = pathlib.Path(%1).as_uri()
+ext_id = %2
+next_req = 1
+binding = {}
+def emit(obj):
+    obj["v"] = 1
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": ext_id, "version": "1.0"}, "capabilities": msg["granted"]})
+        rid = next_req; next_req += 1
+        emit({"type": "request", "id": rid, "method": "connections.open",
+              "params": {"account": "acct-unbound", "name": "Unbound Account"}, "deadline_ms": 4000})
+    elif t == "event":
+        emit({"type": "ack", "seq": msg["seq"]})
+    elif t == "reply":
+        if "result" in msg and "connection" in msg["result"]:
+            binding = msg["result"]
+            emit({"type": "notify", "name": "status",
+                  "data": {**binding, "capability": "media.resolve", "state": "ready"}})
+    elif t == "request":
+        rid = msg["id"]
+        if msg.get("method") == "media.resolve":
+            emit({"type": "reply", "id": rid, "result": {
+                **binding,
+                "handle": {"url": wav_uri, "expires_at_ms": 4102444800000, "report_context": {}},
+                "metadata": {
+                    "title": "Account Unbound Secret Title",
+                    "artist": "Account Unbound Artist",
+                    "duration_ms": 222000,
+                },
+            }})
+        else:
+            emit({"type": "reply", "id": rid, "error": {**binding, "code": "unknown_method"}})
+)PY").arg(QString::fromUtf8(QJsonDocument(QJsonArray{wavPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1),
+          QString::fromUtf8(QJsonDocument(QJsonArray{extId}).toJson(QJsonDocument::Compact)).mid(1).chopped(1)).toUtf8();
+        {
+            QFile sf(helperPath);
+            QVERIFY(sf.open(QIODevice::WriteOnly));
+            QCOMPARE(sf.write(script), script.size());
+            QVERIFY(sf.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1}, {u"id"_s, extId}, {u"name"_s, extId}, {u"version"_s, u"1.0"_s},
+                {u"executable"_s, helperPath}, {u"args"_s, QJsonArray{}},
+                {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s, u"media.resolve"_s}},
+                {u"services"_s, QJsonArray{u"youtube-music"_s, u"youtube"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"recording"_s, QJsonObject{{u"service"_s, u"youtube"_s}, {u"item"_s, u"video"_s}, {u"playable"_s, true}}},
+                }},
+            };
+            QFile mf(QDir(extDir).filePath(extId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+        }
+
+        const auto stores = StoreGeneration::select();
+        const auto gen = domain::GenerationId::mint();
+        const auto corePath = domain::CorePath::checked(stores.profile(), gen);
+        const auto historyPath = domain::HistoryPath::checked(stores.profile(), gen);
+        QVERIFY(corePath && historyPath);
+        {
+            std::optional<domain::CoreResult<void>> ready;
+            domain::DomainCoordinator seed(*historyPath, domain::DomainOpen::InitializePair,
+                [&](auto r) { ready = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return ready.has_value(); }) && *ready);
+            bool closed = false;
+            seed.close([&] { closed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return closed; }));
+        }
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+        auto &app = runtime.core();
+        auto &host = *app.extensionHost();
+        auto &player = *app.player();
+        auto *qs = app.queueSession();
+        QVERIFY(QTest::qWaitFor([&] {
+            return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+        }));
+        QVERIFY2(host.setEnabled(extId, true, false, {}), qPrintable(host.lastError()));
+        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] {
+            for (const auto &st : host.extensions()) {
+                if (st.id != extId) continue;
+                const bool mediaReady = std::ranges::any_of(st.readiness, [](const auto &r) {
+                    return r.capability == u"media.resolve"_s && r.state == ExtensionReadiness::State::Ready;
+                });
+                const bool connReady = std::ranges::any_of(st.connections, [](const auto &c) {
+                    return c.connected && !c.retired;
+                });
+                if (mediaReady && connReady) return true;
+            }
+            return false;
+        }));
+
+        auto flushQueue = [&] {
+            bool done = false;
+            bool ok = false;
+            qs->flushCoreQueue([&](bool saved) { ok = saved; done = true; });
+            QVERIFY(QTest::qWaitFor([&] { return done; }));
+            QVERIFY(ok);
+        };
+
+        Track pubRow;
+        pubRow.path = MediaRef{extId, u"UnboundVid1"_s}.toUri();
+        pubRow.extensionListing = TrackListingIdentity{
+            .service = u"youtube"_s, .key = u"UnboundVid1"_s,
+            .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
+        };
+        player.resetQueue({pubRow});
+        player.playAt(0);
+        QVERIFY(QTest::qWaitFor([&] {
+            return !player.queue().isEmpty() && player.queue().first().title == filledTitle
+                && player.queue().first().durationMs == 222000;
+        }));
+        const Track playingPub = player.queue().first();
+
+        // 1. Forked unbound extension occurrence.
+        QVERIFY(qs->forkQueueAsNewPlaylist(u"Unbound Fork"_s, {playingPub}));
+        flushQueue();
+        std::string forkId;
+        {
+            const auto db = domain::CoreStore::open(*corePath);
+            QVERIFY(db);
+            const auto playlists = db->playlists();
+            QVERIFY(playlists);
+            for (const auto &p : *playlists) {
+                if (md::textMember(p.header, "name") == "Unbound Fork")
+                    forkId = std::string(md::textMember(p.header, "playlist"));
+            }
+            QVERIFY(!forkId.empty());
+            const auto occs = db->playlistOccurrences(forkId);
+            QVERIFY(occs && occs->size() == 1);
+            QVERIFY(md::textMember(occs->front().body, "bound_to").empty());
+        }
+
+        // 2. Mirror append of playingPub onto a Core playlist (no listing binding).
+        std::string mirrorId;
+        {
+            std::optional<QString> err;
+            runtime.client().submitPlaylist(&app,
+                domain::PlaylistCommand{domain::CreatePlaylist{
+                    "Unbound Mirror", {}, "manual", "private", false, false, {}}},
+                [&](QString id, QStringList, QString failure) {
+                    if (failure.isEmpty()) mirrorId = id.toStdString();
+                    else err = std::move(failure);
+                });
+            QVERIFY(QTest::qWaitFor([&] { return !mirrorId.empty() || err.has_value(); }));
+            QVERIFY2(!err.has_value(), qPrintable(*err));
+            qs->setQueueIdentity(qs->queueId(), u"playlist"_s, 0, u"Unbound Mirror"_s, QString::fromStdString(mirrorId));
+            Track mirrored = playingPub;
+            mirrored.queueOccurrenceId.clear();
+            QVERIFY(qs->applyTracksToBackingPlaylist({mirrored}));
+            flushQueue();
+        }
+
+        // 3. Playlist with unbound LocalCatalogue::playlistInput items (URI-only and
+        //    service-ref-only), raw imported ref/URI occurrences without privateMetadata,
+        //    and an ordinary non-extension control occurrence.
+        std::string allPathsId;
+        {
+            std::vector<domain::PlaylistOccurrenceInput> inputs;
+            PlaylistItem uriItem;
+            uriItem.trackPath = MediaRef{extId, u"InputUri1"_s}.toUri();
+            uriItem.titleSnapshot = u"Input Uri Secret Title"_s;
+            uriItem.durationMs = 231000;
+            uriItem.status = PlaylistItemStatus::Pending;
+            inputs.push_back(LocalCatalogue::playlistInput(uriItem));
+
+            PlaylistItem svcItem;
+            svcItem.extensionListing = TrackListingIdentity{
+                .service = u"youtube-music"_s, .key = u"InputSvc1"_s,
+                .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
+            };
+            svcItem.titleSnapshot = u"Input Service Secret Title"_s;
+            svcItem.durationMs = 232000;
+            svcItem.status = PlaylistItemStatus::Pending;
+            inputs.push_back(LocalCatalogue::playlistInput(svcItem));
+
+            PlaylistItem localCtrl;
+            localCtrl.titleSnapshot = u"Ordinary Local Title"_s;
+            localCtrl.artistSnapshot = u"Ordinary Artist"_s;
+            localCtrl.durationMs = 123000;
+            localCtrl.status = PlaylistItemStatus::Pending;
+            inputs.push_back(LocalCatalogue::playlistInput(localCtrl));
+
+            auto makeRaw = [](const std::string &title, std::uint64_t dur) {
+                auto body = md::object();
+                auto disp = md::object();
+                md::setMember(disp, "title", md::stringValue(title));
+                md::setMember(disp, "duration_ms", md::Value{dur});
+                md::setMember(body, "display", std::move(disp));
+                md::setMember(body, "recording", md::Value{});
+                md::setMember(body, "status", md::stringValue("unresolved"));
+                return body;
+            };
+            {
+                auto srcBody = makeRaw("Imported Service Ref Secret", 234000);
+                auto src = md::object();
+                md::setMember(src, "service", md::stringValue("youtube-music"));
+                md::setMember(src, "key", md::stringValue("RawSrc1"));
+                md::setMember(srcBody, "source", std::move(src));
+                inputs.push_back({md::encodeRecord(srcBody)});
+            }
+            {
+                auto textBody = makeRaw("Imported Ext Uri Secret", 245000);
+                md::setMember(textBody, "text", md::stringValue("ext:org.muzaiten.imported/RawText1"));
+                inputs.push_back({md::encodeRecord(textBody)});
+            }
+            {
+                auto extBody = makeRaw("Imported Legacy Ext Secret", 256000);
+                auto leg = md::object();
+                md::setMember(leg, "path", md::stringValue("muzaiten-ext:org.muzaiten.legacy/RawExt1"));
+                auto exts = md::object();
+                md::setMember(exts, "org.muzaiten.legacy-source.v1", std::move(leg));
+                md::setMember(extBody, "extensions", std::move(exts));
+                inputs.push_back({md::encodeRecord(extBody)});
+            }
+            std::optional<QString> err;
+            runtime.client().submitPlaylist(&app,
+                domain::PlaylistCommand{domain::CreatePlaylist{
+                    "Unbound All Paths", {}, "manual", "private", false, false, std::move(inputs)}},
+                [&](QString id, QStringList, QString failure) {
+                    if (failure.isEmpty()) allPathsId = id.toStdString();
+                    else err = std::move(failure);
+                });
+            QVERIFY(QTest::qWaitFor([&] { return !allPathsId.empty() || err.has_value(); }));
+            QVERIFY2(!err.has_value(), qPrintable(*err));
+        }
+
+        auto dumpExport = [&](md::Carrier carrier, const std::string &selection, bool sharing,
+                              bool includeUnclassified, const QString &fileName) -> QString {
+            const QString outPath = stateRoot.filePath(fileName);
+            std::optional<QJsonObject> reply;
+            app.exportPortable(&app,
+                domain::ExportPortable{carrier, QFile::encodeName(outPath).constData(),
+                    selection, {}, sharing, {}, false, includeUnclassified},
+                [&](QJsonObject r) { reply = std::move(r); });
+            if (!QTest::qWaitFor([&] { return reply.has_value(); })) return {};
+            if (!reply->value(u"error"_s).toString().isEmpty()) {
+                qWarning() << fileName << reply->value(u"error"_s).toString();
+                return {};
+            }
+            std::ifstream in(QFile::encodeName(outPath).constData(), std::ios::binary);
+            md::FrameReader reader(in);
+            QString dumped;
+            while (auto frame = reader.nextFrame()) {
+                md::ByteView rem(*frame);
+                while (!rem.empty()) {
+                    const std::size_t len = md::recordSize(rem);
+                    dumped += QString::fromStdString(md::dumpTwinRecord(rem.subspan(0, len)));
+                    rem = rem.subspan(len);
+                }
+            }
+            return dumped;
+        };
+
+        const QStringList forbidden{
+            filledTitle, u"222000"_s,
+            u"Input Uri Secret Title"_s, u"231000"_s,
+            u"Input Service Secret Title"_s, u"232000"_s,
+            u"Imported Service Ref Secret"_s, u"234000"_s,
+            u"Imported Ext Uri Secret"_s, u"245000"_s,
+            u"Imported Legacy Ext Secret"_s, u"256000"_s,
+        };
+
+        const QString forkShareMzt = dumpExport(md::Carrier::Mzt, forkId, true, false, u"fork-share.mzt"_s);
+        const QString mirrorShareMzt = dumpExport(md::Carrier::Mzt, mirrorId, true, false, u"mirror-share.mzt"_s);
+        const QString allShareMzt = dumpExport(md::Carrier::Mzt, allPathsId, true, false, u"all-share.mzt"_s);
+        const QString allShareUnclassMzt = dumpExport(md::Carrier::Mzt, allPathsId, true, true, u"all-share-unclass.mzt"_s);
+        const QString shareMlb = dumpExport(md::Carrier::Mlb, {}, true, false, u"unbound-share.mlb"_s);
+        const QString forkPrivMzt = dumpExport(md::Carrier::Mzt, forkId, false, false, u"fork-priv.mzt"_s);
+
+        QVERIFY(!forkShareMzt.isEmpty() && !mirrorShareMzt.isEmpty() && !allShareMzt.isEmpty()
+                && !allShareUnclassMzt.isEmpty() && !shareMlb.isEmpty() && !forkPrivMzt.isEmpty());
+
+        for (const auto &[label, dump] : std::vector<std::pair<QString, QString>>{
+                 {u"fork-share.mzt"_s, forkShareMzt},
+                 {u"mirror-share.mzt"_s, mirrorShareMzt},
+                 {u"all-share.mzt"_s, allShareMzt},
+                 {u"all-share-unclass.mzt"_s, allShareUnclassMzt},
+                 {u"unbound-share.mlb"_s, shareMlb}}) {
+            for (const QString &secret : forbidden) {
+                QVERIFY2(!dump.contains(secret), qPrintable(label + u" leaked "_s + secret));
+            }
+        }
+        QVERIFY(!forkShareMzt.contains(u"muzaiten-ext:"_s));
+        QVERIFY(!mirrorShareMzt.contains(u"muzaiten-ext:"_s));
+        QVERIFY(allShareMzt.contains(u"Ordinary Local Title"_s));
+        QVERIFY(allShareMzt.contains(u"123000"_s));
+        QVERIFY(shareMlb.contains(u"Ordinary Local Title"_s));
+        QVERIFY(shareMlb.contains(u"123000"_s));
+        QVERIFY(forkPrivMzt.contains(filledTitle));
+        QVERIFY(forkPrivMzt.contains(u"222000"_s));
+    }
 };
 
 int main(int argc, char **argv)

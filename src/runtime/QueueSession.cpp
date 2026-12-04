@@ -432,9 +432,23 @@ std::pair<Value, Value> queueOccurrenceParts(const Track &track)
         if (!val.isEmpty() && !(std::string_view(key) == "fileSize" && val == QLatin1String("0")))
             setMember(privateHints, key, stringValue(val.toStdString()));
     }
-    if (const auto ref = MediaRef::fromUri(track.path)) {
-        setMember(privateHints, "extension", stringValue(ref->extensionId.toStdString()));
-        setMember(privateHints, "media_uri", stringValue(track.path.toStdString()));
+    const auto mediaRef = MediaRef::fromUri(track.path);
+    if (mediaRef || track.hasServiceSource() || !track.extensionListingId.isEmpty()) {
+        if (mediaRef) {
+            setMember(privateHints, "extension", stringValue(mediaRef->extensionId.toStdString()));
+            setMember(privateHints, "media_uri", stringValue(track.path.toStdString()));
+        } else {
+            if (isExtensionMedia(track.path) || track.path.startsWith(QLatin1String("ext:")))
+                setMember(privateHints, "media_uri", stringValue(track.path.toStdString()));
+            if (track.extensionListing && !track.extensionListing->ownerExtension.isEmpty())
+                setMember(privateHints, "extension", stringValue(track.extensionListing->ownerExtension.toStdString()));
+        }
+        if (track.extensionListing) {
+            if (!track.extensionListing->service.isEmpty())
+                setMember(privateHints, "service", stringValue(track.extensionListing->service.toStdString()));
+            if (!track.extensionListing->key.isEmpty())
+                setMember(privateHints, "service_key", stringValue(track.extensionListing->key.toStdString()));
+        }
         if (!savedPin.isEmpty())
             setMember(privateHints, "extension_connection", stringValue(savedPin.toStdString()));
         if (!track.extensionListingId.isEmpty())
@@ -990,6 +1004,30 @@ std::vector<QueueOccurrenceInput> queueInputs(const QVector<Track> &tracks, cons
     return inputs;
 }
 
+std::optional<PlaylistOccurrencePrivateMetadata> extensionOriginMetadata(const Track &track)
+{
+    if (track.localFile || (!track.hasServiceSource() && track.extensionListingId.isEmpty()))
+        return std::nullopt;
+    PlaylistOccurrencePrivateMetadata meta;
+    if (const auto ref = MediaRef::fromUri(track.path)) {
+        meta.extensionId = ref->extensionId.toStdString();
+        meta.mediaUri = track.path.toStdString();
+    } else if (isExtensionMedia(track.path) || track.path.startsWith(QLatin1String("ext:"))) {
+        meta.mediaUri = track.path.toStdString();
+    }
+    if (track.extensionListing) {
+        if (!track.extensionListing->service.isEmpty())
+            meta.service = track.extensionListing->service.toStdString();
+        if (!track.extensionListing->key.isEmpty())
+            meta.serviceKey = track.extensionListing->key.toStdString();
+        if ((!meta.extensionId || meta.extensionId->empty()) && !track.extensionListing->ownerExtension.isEmpty())
+            meta.extensionId = track.extensionListing->ownerExtension.toStdString();
+    }
+    if (!meta.extensionId && !meta.service && !meta.serviceKey && !meta.mediaUri)
+        return std::nullopt;
+    return meta;
+}
+
 std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &tracks, const CorePath &path,
                                                           const ServiceRoutingTable *routing = nullptr)
 {
@@ -1072,7 +1110,7 @@ std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &
             const auto id = track.extensionConnectionId.toStdString();
             if (isHeld(id, "connection")) setMember(body, "connection", stringValue(id));
         }
-        inputs.push_back({encodeRecord(body)});
+        inputs.push_back({encodeRecord(body), std::nullopt, extensionOriginMetadata(track)});
     }
     return inputs;
 }
@@ -2158,6 +2196,21 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
             return false;
         }
 
+        std::unordered_map<std::string, Value> existingEditorMetaByOccId;
+        (void)store->visitPlaylistEditorRows(playlistCore, [&](const PlaylistEditorRow &editorRow) {
+            if (editorRow.editorMetadata.empty()) return;
+            try {
+                const auto body = decodeRecord(editorRow.body);
+                const auto occId = textMember(body, "id");
+                if (occId.empty()) return;
+                const auto ev = decodeRecord(editorRow.editorMetadata);
+                const auto *val = member(ev, "value");
+                if (textMember(ev, "class") == "private" && val && get<Value::Map>(val))
+                    existingEditorMetaByOccId.insert_or_assign(std::string(occId), decodeRecord(encodeRecord(*val)));
+            } catch (const CodecError &) {
+            }
+        }, {});
+
         // Map existing occurrences by occurrenceId, canonical key, and bound source for matching.
         QHash<QString, std::string> existingByOccId;
         QHash<QString, std::size_t> existingIndexByOccId;
@@ -2278,8 +2331,20 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
                         : track.extensionListingId.toStdString();
                     const bool boundChanged = textMember(existingBody, "bound_to").empty()
                         && !wantBound.empty() && isHeld(wantBound, prefix(wantBound));
+                    auto extMeta = extensionOriginMetadata(track);
+                    bool extOriginMissing = false;
+                    if (extMeta && textMember(existingBody, "bound_to").empty()) {
+                        const auto metaIt = existingEditorMetaByOccId.find(matched);
+                        const Value *existingMeta = metaIt != existingEditorMetaByOccId.end() ? &metaIt->second : nullptr;
+                        const bool alreadyMarked = existingMeta
+                            && (!textMember(*existingMeta, "extension").empty()
+                                || !textMember(*existingMeta, "service").empty()
+                                || !textMember(*existingMeta, "service_key").empty()
+                                || !textMember(*existingMeta, "media_uri").empty());
+                        extOriginMissing = !alreadyMarked;
+                    }
                     if (missingDisplay || titleChanged || artistChanged || albumChanged || durChanged
-                        || recChanged || boundChanged) {
+                        || recChanged || boundChanged || extOriginMissing) {
                         auto updated = decodeRecord(encodeRecord(existingBody));
                         eraseMember(updated, "id");
                         auto *display = editMember(updated, "display");
@@ -2307,7 +2372,7 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
                         if (boundChanged) {
                             setMember(updated, "bound_to", stringValue(wantBound));
                         }
-                        toUpdate.push_back({matched, PlaylistOccurrenceInput{encodeRecord(updated)}});
+                        toUpdate.push_back({matched, PlaylistOccurrenceInput{encodeRecord(updated), std::nullopt, std::move(extMeta)}});
                     }
                 }
                 resolvedOrder.push_back(std::move(matched));
