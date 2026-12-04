@@ -74,6 +74,7 @@ public:
             window = qobject_cast<QWidget *>(receiver);
         const bool input = frame && window && (type == QEvent::MouseButtonPress
             || type == QEvent::MouseButtonRelease || type == QEvent::KeyPress || type == QEvent::TouchBegin)
+            && window->isVisible() && !activeModalWidget()
             && ((receiver->isWidgetType() && static_cast<QWidget *>(receiver)->window() == window)
                 || receiver == window->windowHandle());
         const bool handled = QApplication::notify(receiver, event);
@@ -88,7 +89,7 @@ public:
                 if (inputHandled) StartupTiming::enabled = false;
             }, Qt::QueuedConnection);
         }
-        if (input && handled && !inputHandled) {
+        if (input && handled && event->isAccepted() && !inputHandled) {
             inputHandled = true;
             StartupTiming::mark("first_input_handled");
             if (loopReady) StartupTiming::enabled = false;
