@@ -1,4 +1,5 @@
 #include "extensions/ExtensionHost.h"
+#include "core/StartupTiming.h"
 
 #include "domain/CoreStore.h"
 #include "domain/DomainCoordinator.h"
@@ -398,6 +399,7 @@ public:
     bool initialized = false, storageHealthy = false, backlogsLoaded = false, shuttingDown = false;
     bool shutdownStarting = false, shutdownDraining = false, refreshPending = false, outboxClosed = false, outboxClosing = false;
     bool correlationsDrained = true, shutdownStorageClean = true;
+    QMap<QString, QString> approvedPaths;
     bool checkingFingerprints = false;
     QTimer maintenance, shutdownTimer, wakeTimer;
     std::vector<std::function<void(bool)>> shutdownDone;
@@ -480,7 +482,6 @@ public:
     {
         qRegisterMetaType<std::shared_ptr<const ServiceRoutingTable>>("std::shared_ptr<const ServiceRoutingTable>");
         artworkWorker.setMaxThreadCount(1);
-        QMap<QString, QString> approvedPaths;
         for (auto manifest : ExtensionManifestReader::discover(paths.manifestDirs)) {
             Entry entry;
             entry.manifest = std::move(manifest);
@@ -490,7 +491,7 @@ public:
                 approvedPaths.insert(status.id, entry.manifest.path);
             entries.emplace(status.id, std::move(entry));
         }
-        if (!approvedPaths.isEmpty()) verifyApprovals(std::move(approvedPaths));
+        checkingFingerprints = !approvedPaths.isEmpty();
         refreshServiceRouting(false);
         secrets.changed = [this] { emit q->extensionsChanged(); };
         secrets.vaultChanged = [this] { emit q->secretVaultChanged(); };
@@ -532,9 +533,10 @@ public:
             });
         });
     }
-    void verifyApprovals(QMap<QString, QString> pathsById)
+    void verifyApprovals()
     {
-        checkingFingerprints = true;
+        if (approvedPaths.isEmpty()) return;
+        StartupTiming::mark("approval_checks_scheduled");
         using Results = QMap<QString, ExtensionManifest>;
         auto *watch = new QFutureWatcher<Results>(q);
         QObject::connect(watch, &QFutureWatcher<Results>::finished, q, [this, watch] {
@@ -561,7 +563,7 @@ public:
             emit q->extensionsChanged();
             if (storageHealthy) refresh();
         });
-        watch->setFuture(QtConcurrent::run([pathsById = std::move(pathsById)] {
+        watch->setFuture(QtConcurrent::run([pathsById = std::exchange(approvedPaths, {})] {
             Results results;
             for (const auto &[id, path] : pathsById.asKeyValueRange())
                 results.insert(id, ExtensionManifestReader::read(path));
@@ -3174,7 +3176,13 @@ ExtensionHost::Paths ExtensionHost::defaultPaths(const AppPaths::Profile &profil
 ExtensionHost::ExtensionHost(Paths paths, SettingsStore &settings, QObject *parent)
     : ExtensionHost(std::move(paths), settings, Timing{}, parent) {}
 ExtensionHost::ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, QObject *parent)
-    : QObject(parent), d(std::make_unique<Impl>(this, std::move(paths), settings, timing)) {}
+    : ExtensionHost(std::move(paths), settings, std::move(timing), parent, ApprovalStart::Immediate) {}
+ExtensionHost::ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, QObject *parent, ApprovalStart start)
+    : QObject(parent), d(std::make_unique<Impl>(this, std::move(paths), settings, std::move(timing)))
+{
+    if (start == ApprovalStart::Immediate) beginApprovalChecks();
+}
+void ExtensionHost::beginApprovalChecks() { d->verifyApprovals(); }
 ExtensionHost::~ExtensionHost()
 {
     for (const auto &navigation : std::as_const(d->catalogue)) QObject::disconnect(navigation.destroyed);

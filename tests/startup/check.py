@@ -1,6 +1,7 @@
 """Launch the desktop on a selected synthetic profile inside tools/test-session."""
 from contextlib import closing
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -95,7 +96,7 @@ def timing_stamps(lines):
     return stamps
 
 
-def launch(env, state, trace=None):
+def launch(env, state, trace=None, approved=False):
     with closing(sqlite3.connect(state)) as db, db:
         db.execute("""UPDATE settings SET value=json_set(value,'$.mainView','libraryPanels')
                       WHERE key='mainWindow.view' AND json_valid(value)""")
@@ -114,6 +115,8 @@ def launch(env, state, trace=None):
     assert 0 < result["frame"] <= result["navigation"]
     if env.get("MUZAITEN_STARTUP_TIMING") == "1":
         stamps = timing_stamps(p.stderr.splitlines())
+        if approved:
+            assert stamps["queue_restored"] <= stamps["approval_checks_scheduled"]
         assert stamps["first_frame"] <= result["frame"]
         assert result["frame"] <= stamps["first_input_handled"] <= result["navigation"]
     else:
@@ -139,6 +142,15 @@ def main():
                       if re.search(r"\b(?:open|openat|openat2)\(", line)]
             manifest_opens = sum(f'"{executable.with_name("boot.extension.json")}"' in line for line in opened)
             opens = sum(f'"{executable}"' in line for line in opened)
+            with executable.open("rb") as stream:
+                binary_hash = hashlib.file_digest(stream, "sha256").digest()
+            manifest = executable.with_name("boot.extension.json").read_bytes()
+            fingerprint = hashlib.sha256(b"\0".join((manifest, os.fsencode(executable), binary_hash))).hexdigest()
+            approval = json.dumps({"enabled": True, "version": "1", "fingerprint": fingerprint, "approved": []})
+            with closing(sqlite3.connect(state)) as db, db:
+                db.execute("INSERT OR REPLACE INTO settings VALUES('extensions/approval/boot.idle',?,?)",
+                           (approval, legacy_fixture.UPDATED))
+            launch(dict(env, MUZAITEN_STARTUP_TIMING="1"), state, approved=True)
         discovery_ok = executable is None or (manifest_opens > 0 and opens == 0)
         passed = discovery_ok and all(s["navigation"] <= BUDGET_MS for s in samples)
         result = dict(passed=passed, scenario=args.scenario, rows=QUEUE_ROWS, recordings=1500, budget_ms=BUDGET_MS,

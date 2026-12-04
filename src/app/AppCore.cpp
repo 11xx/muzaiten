@@ -669,7 +669,9 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     connect(m_analysisService, &AnalysisService::statusChanged, this, [this](const AnalysisStatus &status) {
         m_analysisRunning = status.running;
     });
-    m_extensions = new ExtensionHost(ExtensionHost::defaultPaths(m_stores.profile().root.isEmpty() ? m_stores.profile() : m_stores.runtimeProfile()), *m_state, this);
+    auto extensionPaths = ExtensionHost::defaultPaths(m_stores.profile().root.isEmpty() ? m_stores.profile() : m_stores.runtimeProfile());
+    m_extensions = new ExtensionHost(std::move(extensionPaths), *m_state, ExtensionHost::Timing{},
+                                     this, ExtensionHost::ApprovalStart::AfterRecovery);
     StartupTiming::mark("extension_host_constructed");
     for (auto it = m_extensionTrackMetaCache.cbegin(); it != m_extensionTrackMetaCache.cend(); ++it) {
         if (it.key().startsWith(QStringLiteral("ext-owner|0|")))
@@ -2617,6 +2619,8 @@ void AppCore::publishExternalControls()
 {
     m_mpris->registerService();
     setupIpcHandler();
+    // Restored playback and due outbox work may launch helpers as soon as grants appear.
+    m_extensions->beginApprovalChecks();
 }
 
 void AppCore::setupIpcHandler()

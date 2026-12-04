@@ -180,6 +180,9 @@ signals:
 private:
     friend class AppCore;
     friend class RuntimeHost;
+    enum class ApprovalStart { Immediate, AfterRecovery };
+    ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, QObject *parent, ApprovalStart start);
+    void beginApprovalChecks();
     ExtensionSecrets &nativeSecrets();
     void bindPlaybackArtwork(PlayerCore &player);
     class Impl;
