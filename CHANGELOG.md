@@ -510,8 +510,9 @@
 ### Fixed
 
 - A selected catalogue starts with a header-only History WAL and a stale
-  shared-memory index. Startup reports identify the database and SQLite
-  result when a database inspection fails.
+  shared-memory index, or with a committed History WAL whose index is
+  missing after a restore. Startup reports identify the database and
+  SQLite result when a database inspection fails.
 
 - Playlist match editing confirms the highlighted result with Enter and displays original candidates in their saved order. Private playlist exports retain legacy match evidence. Adopted libraries can recover it from their reviewed migration source.
 

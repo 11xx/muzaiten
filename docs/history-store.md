@@ -29,9 +29,11 @@ or one remaining store requires an explicit disposition. The
 Writers manage WAL recovery, retain the sidecars and clear checkpointed
 frames on clean close. When the WAL holds only a valid header, the owner
 verifies the main database and its accepted write witness before SQLite
-rebuilds the index. A WAL with frames needs a readable index for startup
-inspection. Snapshots can inspect the WAL using existing sidecars. A
-missing or unusable journal can require an owner reopen.
+rebuilds the index. If the WAL contains frames and the index is missing,
+the owner verifies the effective schema, pair identity and accepted write
+witness on a private copy in the profile cache. The live writer opens
+after verification. Snapshots can inspect the WAL using existing sidecars.
+A missing or unusable journal can require an owner reopen.
 
 Open and use each handle on its owning thread. A read snapshot pins the
 committed History frontier. A writer can commit while a pinned reader

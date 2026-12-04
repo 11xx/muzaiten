@@ -25,10 +25,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
-#ifdef __linux__
-#include <linux/fs.h>
-#include <sys/ioctl.h>
-#endif
 
 namespace muzaiten::domain {
 namespace {
@@ -217,54 +213,6 @@ struct SqliteStatement {
     SqliteStatement() = default;
 };
 
-bool copyStoreFileToScratch(const fs::path &source, const struct stat &expectedStat, const fs::path &destination)
-{
-    const int src = ::open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (src < 0) return false;
-    struct FdGuard {
-        int fd;
-        ~FdGuard() { if (fd >= 0) ::close(fd); }
-    } srcGuard{src};
-
-    struct stat openedStat{};
-    if (::fstat(src, &openedStat) != 0 || !StorePaths::statUnchanged(expectedStat, openedStat))
-        return false;
-
-    const int dst = ::open(destination.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (dst < 0) return false;
-    FdGuard dstGuard{dst};
-
-    const auto expectedBytes = static_cast<std::uint64_t>(expectedStat.st_size);
-#ifdef FICLONE
-    if (expectedBytes > 0 && ::ioctl(dst, FICLONE, src) == 0) {
-        struct stat afterSrc{};
-        struct stat afterDst{};
-        if (::fstat(src, &afterSrc) == 0 && StorePaths::statUnchanged(expectedStat, afterSrc)
-            && ::fstat(dst, &afterDst) == 0 && static_cast<std::uint64_t>(afterDst.st_size) == expectedBytes)
-            return true;
-        if (::ftruncate(dst, 0) != 0) return false;
-    }
-#endif
-
-    std::array<char, 65536> buffer{};
-    std::uint64_t copied = 0;
-    while (copied < expectedBytes) {
-        const auto chunk = static_cast<std::size_t>(std::min<std::uint64_t>(buffer.size(), expectedBytes - copied));
-        const auto count = ::pread(src, buffer.data(), chunk, static_cast<off_t>(copied));
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return false;
-        for (ssize_t written = 0; written < count;) {
-            const auto out = ::write(dst, buffer.data() + written, static_cast<std::size_t>(count - written));
-            if (out < 0 && errno == EINTR) continue;
-            if (out <= 0) return false;
-            written += out;
-        }
-        copied += static_cast<std::uint64_t>(count);
-    }
-    char extra = 0;
-    return ::pread(src, &extra, 1, static_cast<off_t>(copied)) == 0;
-}
-
 bool isolateScratchRollbackMasterJournal(const fs::path &scratchJournal)
 {
     const int fd = ::open(scratchJournal.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
@@ -393,16 +341,16 @@ bool openRecoveredScratchSqlite(const fs::path &file, const struct stat &mainInf
     const auto scratchDb = out.scratchDir / "store.sqlite";
     const auto journalFile = fs::path(file.native() + "-journal");
     const auto walFile = fs::path(file.native() + "-wal");
-    if (!copyStoreFileToScratch(file, mainInfo, scratchDb)) {
+    if (!StorePaths::copyStoreFileToScratch(file, mainInfo, scratchDb)) {
         out.reset();
         return false;
     }
     const auto scratchJournal = fs::path(scratchDb.native() + "-journal");
-    if (journalInfo && !copyStoreFileToScratch(journalFile, *journalInfo, scratchJournal)) {
+    if (journalInfo && !StorePaths::copyStoreFileToScratch(journalFile, *journalInfo, scratchJournal)) {
         out.reset();
         return false;
     }
-    if (walInfo && !copyStoreFileToScratch(walFile, *walInfo, fs::path(scratchDb.native() + "-wal"))) {
+    if (walInfo && !StorePaths::copyStoreFileToScratch(walFile, *walInfo, fs::path(scratchDb.native() + "-wal"))) {
         out.reset();
         return false;
     }

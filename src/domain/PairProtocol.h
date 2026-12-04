@@ -8,6 +8,7 @@ namespace muzaiten::domain::detail {
 
 void recordStamp(const Database &db);
 bool recordInvalidation(const Database &db, const CatalogueCommit &commit);
+inline constexpr int maxWitnessBytes = 512;
 void checkWitness(const Database &db, std::string_view origin);
 
 struct WriteWitness {

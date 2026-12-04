@@ -114,19 +114,31 @@ class HistoryStartup(unittest.TestCase):
         self.shm.unlink()
         self.launch()
 
-    def test_committed_wal_repairs_pair(self):
+    def leave_pair_repair_in_wal(self):
         with closing(sqlite3.connect(self.db)) as db, db:
             listener, = db.execute("SELECT listener_id FROM history_meta").fetchone()
             db.execute("UPDATE history_meta SET listener_id='other-listener'")
         self.leave_frames("UPDATE history_meta SET listener_id=?", (listener,))
         with closing(sqlite3.connect(self.db.as_uri() + "?immutable=1", uri=True)) as main:
             self.assertEqual(main.execute("SELECT listener_id FROM history_meta").fetchone(), ("other-listener",))
+
+    def test_committed_wal_repairs_pair(self):
+        self.leave_pair_repair_in_wal()
+        self.launch()
+
+    def test_valid_frames_without_index(self):
+        self.leave_pair_repair_in_wal()
+        self.shm.unlink()
         self.launch()
 
     def test_wal_only_future_version(self):
         self.leave_frames("PRAGMA user_version=1000")
+        self.assert_future_version_refused()
+
+    def assert_future_version_refused(self):
         self.assertLess(int.from_bytes(self.db.read_bytes()[60:64], "big"), 1000)
         issue = self.refuse("Unsupported History schema")
+        self.assertIn("Inspect existing database", issue["error"])
         self.assertEqual((issue["store"], issue["path"]), ("History", str(self.db)))
 
     def test_mismatched_pair(self):
@@ -163,10 +175,24 @@ class HistoryStartup(unittest.TestCase):
         self.wal.write_bytes(header)
         self.refuse("Invalid History WAL header")
 
-    def test_missing_index_with_frames(self):
+    def test_wal_only_future_version_without_index(self):
         self.leave_frames("PRAGMA user_version=1000")
         self.shm.unlink()
-        self.refuse("WAL with frames requires a readable WAL index")
+        self.assert_future_version_refused()
+
+    def test_wal_only_pair_mismatch_without_index(self):
+        self.leave_frames("UPDATE history_meta SET listener_id='other-listener'")
+        self.shm.unlink()
+        issue = self.refuse("installation identities differ")
+        self.assertIn("Inspect existing database", issue["error"])
+
+    def test_wal_only_witness_mismatch_without_index(self):
+        serial = int((self.folder / "history.sqlite.accepted").read_bytes().splitlines()[1])
+        self.assertGreater(serial, 0)
+        self.leave_frames("UPDATE ops_stamp SET token=token || '-other' WHERE serial=?", (serial,))
+        self.shm.unlink()
+        issue = self.refuse("acknowledged write witness")
+        self.assertIn("Inspect existing database", issue["error"])
 
     def test_header_with_rollback_journal(self):
         self.leave_header()

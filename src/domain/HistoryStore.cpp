@@ -13,8 +13,10 @@
 #include "musicdata/TransformRecords.h"
 #include "musicdata/TypeId.h"
 
+#include <QDir>
 #include <QFile>
 #include <QScopeGuard>
+#include <QTemporaryDir>
 
 #include <algorithm>
 #include <array>
@@ -48,6 +50,19 @@ struct HistoryFiles {
         return {StorePaths::privateFile(file), StorePaths::privateFile(file.native() + "-journal"),
             StorePaths::privateFile(file.native() + "-wal"), StorePaths::privateFile(file.native() + "-shm"),
             StorePaths::privateFile(file.native() + ".accepted")};
+    }
+
+    void copyWalSnapshot(const fs::path &file, const fs::path &snapshot) const
+    {
+        if (accepted && accepted->st_size > maxWitnessBytes)
+            fail(CoreErrorCode::RecoveryRequired, "Oversized acknowledged write witness");
+        const auto copy = [&](const char *suffix, const struct stat &expected) {
+            return StorePaths::copyStoreFileToScratch(file.native() + suffix, expected, snapshot.native() + suffix);
+        };
+        const bool copied = main && wal && copy("", *main) && copy("-wal", *wal)
+            && (!accepted || copy(".accepted", *accepted));
+        recheck(file);
+        if (!copied) fail(CoreErrorCode::Storage, "Cannot copy History files for WAL inspection");
     }
 
     void recheck(const fs::path &file, bool inspectedLiveWal = false) const
@@ -452,13 +467,20 @@ CoreResult<HistoryStore> HistoryStore::open(const HistoryPath &path, HistoryOpen
                 }
                 if (bytes > 0 && bytes < SqliteWalHeader::size)
                     fail(CoreErrorCode::RecoveryRequired, "Incomplete History WAL header");
-                if (bytes > SqliteWalHeader::size && !files->shm)
-                    fail(CoreErrorCode::RecoveryRequired, "History WAL with frames requires a readable WAL index");
                 const auto pageSize = bytes == SqliteWalHeader::size
                     ? inspectWalHeader(path.file.native() + "-wal", *files->wal) : 0;
                 checkedResult(path.recheck());
                 files->recheck(path.file);
-                if (pageSize || files->shm) {
+                if (bytes > SqliteWalHeader::size && !files->shm) {
+                    // SQLite builds the missing index beside the private copy during its first read.
+                    const auto cache = AppPaths::cacheDir(path.core.profile, true);
+                    QTemporaryDir scratch(QDir(cache).filePath(QStringLiteral("history-inspection-XXXXXX")));
+                    if (!scratch.isValid()) fail(CoreErrorCode::Storage, "Cannot create private History inspection directory");
+                    const auto snapshot = StorePaths::absolute(scratch.filePath(QStringLiteral("history.sqlite")));
+                    files->copyWalSnapshot(path.file, snapshot);
+                    const Database inspection(snapshot, DatabaseAccess::ReadOnly);
+                    verify(inspection, false, true);
+                } else if (pageSize || files->shm) {
                     const Database inspection(path.file, pageSize ? DatabaseAccess::Immutable : DatabaseAccess::ReadOnlyWal);
                     if (pageSize && pragma(inspection, "PRAGMA page_size") != pageSize)
                         fail(CoreErrorCode::RecoveryRequired, "History WAL page size differs from the database");

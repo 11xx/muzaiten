@@ -512,7 +512,7 @@ WitnessState readWitness(const Database &db, std::string_view origin, bool allow
 
     QFile file(QFile::decodeName(path.c_str()));
     if (!file.open(QIODevice::ReadOnly)) recovery("Cannot read acknowledged write witness");
-    const auto raw = file.read(512);
+    const auto raw = file.read(maxWitnessBytes);
     if (!file.atEnd()) recovery("Oversized acknowledged write witness");
     const auto fields = raw.split('\n');
     if ((fields.size() != 4 && fields.size() != 5) || fields.front().toStdString() != origin
