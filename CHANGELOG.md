@@ -4,6 +4,10 @@
 
 ### Performance
 
+- Added opt-in desktop startup timings from process start through the first
+  painted frame and handled input. Set `MUZAITEN_STARTUP_TIMING=1` to see
+  elapsed milliseconds for storage, recovery, queue, audio and window setup.
+
 - Coalesced Core catalogue, playlist, and search refresh notifications in
   `MainWindow` during active scans without superseding in-flight interactive
   browse reads, and deferred automatic `RecoveryFolder` checkpoints while

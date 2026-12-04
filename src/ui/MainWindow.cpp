@@ -1,4 +1,5 @@
 #include "ui/MainWindow.h"
+#include "core/StartupTiming.h"
 #include "ui/RecoveryFolderDialog.h"
 
 #include "domain/CoreStore.h"
@@ -505,6 +506,7 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     centralLayout->setSpacing(0);
 
     m_playerBar = new PlayerBar(central);
+    StartupTiming::mark("player_bar_constructed");
     centralLayout->addWidget(m_playerBar, 0);
 
     m_navBar = new NavigationBar(central);
@@ -1647,10 +1649,15 @@ MainWindow::MainWindow(CoreClient *client, LibraryReader *reader, LibraryWriter 
     configureListenBrainz();
     configureLastFm();
     loadExistingLibrary();
+    StartupTiming::mark("initial_library_requested");
     // AppCore restores playback once per process.
     // Resume the lazy fill if a previous run left placeholder rows (e.g. closed
     // mid-fill or after a canceled scan). Deferred so the window shows first.
-    QTimer::singleShot(0, this, [this]() { pumpMetadataFill(); });
+    QTimer::singleShot(0, this, [this] {
+        StartupTiming::mark("metadata_pump_start");
+        pumpMetadataFill();
+        StartupTiming::mark("metadata_pump_posted");
+    });
 }
 
 MainWindow::~MainWindow()

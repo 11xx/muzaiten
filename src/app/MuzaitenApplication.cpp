@@ -1,4 +1,5 @@
 #include "app/MuzaitenApplication.h"
+#include "core/StartupTiming.h"
 
 #include "app/ShutdownSignalGuard.h"
 #include "core/Version.h"
@@ -114,6 +115,7 @@ MuzaitenApplication::MuzaitenApplication(int &argc, char **argv)
     qRegisterMetaType<Track>("Track");
     qRegisterMetaType<QVector<Track>>("QVector<Track>");
     configureCommandLine();
+    StartupTiming::mark("application_constructed");
 }
 
 // Single-instance check, scoped to the resolved state dir: instances with
@@ -160,6 +162,7 @@ int MuzaitenApplication::run() try
         return CheckpointRestoreDialog::run(profile, property("muzaiten.recoveryFolder").toString());
     }
     const auto generation = StoreGeneration::process();
+    StartupTiming::mark("generation_selected");
     const auto core = generation.selectedCore();
     if (property("muzaiten.checkStorage").toBool()) {
         const auto health = StartupStorage::inspect(generation, !generation.selectedHistory());
@@ -178,6 +181,7 @@ int MuzaitenApplication::run() try
         qputenv("MUZAITEN_DEMO_SILENT_AUDIO", "1");
     } else if (raiseRunningInstance(AppPaths::stateDir(generation.profile(), true),
                        core ? QString::fromStdString(core->generationId().text()) : QString())) {
+        StartupTiming::mark("existing_instance_raised");
         qInfo("muzaiten is already running against this state root; raised its window instead.");
         return 0;
     }
@@ -229,6 +233,7 @@ int MuzaitenApplication::run() try
         });
         connect(shell, &DesktopShell::startupFailed, this, [this, shell, &result, &restarting, demoScreensDir](const StartupStorage::Report &report) {
             QTextStream(stderr) << QJsonDocument(report.json()).toJson(QJsonDocument::Compact) << '\n';
+            StartupTiming::mark("runtime_ready", false);
             result = 2;
             if (platformName() == QStringLiteral("offscreen") || platformName() == QStringLiteral("minimal") || !demoScreensDir.isEmpty()) {
                 shell->quit();
@@ -280,8 +285,10 @@ int MuzaitenApplication::run() try
         shell->start(generation);
     };
     start();
+    StartupTiming::mark("event_loop_start");
     return exec();
 } catch (const StoreGeneration::Refusal &failure) {
+    StartupTiming::mark("generation_selected", false);
     const StartupStorage::Report report{{{QStringLiteral("generation"), failure.path,
         QString::fromUtf8(failure.what()), true}}, QStringLiteral("selection")};
     QTextStream(property("muzaiten.checkStorage").toBool() ? stdout : stderr)

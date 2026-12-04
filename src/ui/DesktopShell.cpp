@@ -1,4 +1,5 @@
 #include "ui/DesktopShell.h"
+#include "core/StartupTiming.h"
 #include "core/AllocatorTuning.h"
 
 #include "app/AppCore.h"
@@ -107,6 +108,7 @@ void DesktopShell::initializeFrontend()
 {
     if (m_quitting) return;
     const auto &environment = m_client->environment();
+    StartupTiming::mark("frontend_start");
     const LibraryReader::Paths paths{environment.libraryPath, environment.playlistPath,
                                       environment.historyPath, environment.featuresPath,
                                       environment.selectedHistory, environment.scrobbleDelivery};
@@ -129,6 +131,7 @@ void DesktopShell::initializeFrontend()
     connect(environment.stateSettings.get(), &SettingsMirror::changed, this, [this](const QString &key) {
         if (key == QStringLiteral("tray.alwaysVisible")) updateTray();
     });
+    StartupTiming::mark("frontend_services_ready");
     if (m_showWhenReady) showWindow();
     if (m_quitting) return;
     m_memoryTrimTimer->start();
@@ -146,6 +149,7 @@ void DesktopShell::showWindow()
             const auto &environment = m_client->environment();
             m_window = new MainWindow(m_client, m_reader, m_writer, environment.stateSettings.get(),
                                       environment.librarySettings.get(), m_artwork);
+            StartupTiming::mark("window_constructed");
             m_window->setCloseHandler([this] { releaseWindow(); });
             if (m_legacyAdoptionEnabled) {
                 m_window->setLegacyAdoptionHandler([this] {
@@ -167,7 +171,9 @@ void DesktopShell::showWindow()
         core.restoreInteractiveMemory();
     });
     if (m_window->isMinimized()) m_window->setWindowState(m_window->windowState() & ~Qt::WindowMinimized);
+    StartupTiming::mark("show_start");
     m_window->show();
+    StartupTiming::mark("show_done");
     if (m_quitting || !m_window) return;
     m_window->raise();
     m_window->activateWindow();

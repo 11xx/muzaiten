@@ -18,6 +18,38 @@ an optional `transport_note`, the `preferred` output's stable name, label and
 availability when one is chosen, and `current`, where the stream is linked,
 when the transport reports it.
 
+## Time a desktop launch
+
+Quit the running player, launch the timing-enabled desktop, then click a
+navigation button as soon as the window appears. This command captures the
+monotonic clock immediately before exec and prints only timing records.
+
+```sh
+MUZAITEN_STARTUP_TIMING=1 python3 -c '
+import os, time
+os.environ["MUZAITEN_START_NS"] = str(time.monotonic_ns())
+os.execlp("muzaiten", "muzaiten")
+'
+```
+
+Timing mode reserves standard error for the trace. Each record gives a phase, elapsed milliseconds, and a success flag (1 for
+success, 0 for failure). Times share one clock across the GUI, storage and
+runtime threads. Look for gaps around storage preflight and writer opening,
+recovery, queue restore, GStreamer initialization, window construction and
+the first event-loop jobs. Worker stages can overlap.
+
+`first_frame` follows the visible main window's first paint and enclosing Qt
+update or expose dispatch. Physical presentation also depends on the
+compositor. `frame_event_loop_ready` observes a queued GUI callback after
+that frame. `first_input_handled` follows dispatch of the first mouse button,
+key press or touch on the window and includes the time taken to interact.
+
+A direct `MUZAITEN_STARTUP_TIMING=1 muzaiten` launch estimates the origin
+from Linux process birth at kernel clock-tick resolution. If that estimate
+is unavailable, `exec_origin` carries a zero success flag and subsequent
+times start at entry to `main`. An existing instance produces
+`existing_instance_raised` and handles the window in its own process.
+
 ## Inspect a legacy library
 
 The desktop offers **Settings → Legacy library adoption…** for ordinary and

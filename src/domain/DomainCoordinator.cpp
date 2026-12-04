@@ -1,4 +1,5 @@
 #include "domain/DomainCoordinator.h"
+#include "core/StartupTiming.h"
 #include "domain/CheckpointGenreSettings.h"
 #include "domain/CorePlaylists.h"
 #include "domain/binding/FileContentProof.h"
@@ -658,6 +659,7 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
                 detail::fail(CoreErrorCode::Unopened, "History is incomplete");
             auto opened = CoreStore::open(pathForCore,
                 fresh ? CoreOpen::Initialize : CoreOpen::WriteExisting, lease, true, cancel);
+            StartupTiming::mark("core_writer_open", bool(opened));
             if (!opened) opened.error().operation = StoreOperation::OpenCore;
             lane.store.emplace(detail::checkedResult(std::move(opened)));
             const bool needsBackfill = !fresh
@@ -674,6 +676,7 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
         lanes->history.submit(this, {}, [history, path, fresh, core, owner = std::move(owner)](HistoryLane &lane) {
             const auto historyMode = fresh ? HistoryOpen::InitializePair : HistoryOpen::WriteExisting;
             auto result = HistoryStore::open(path, historyMode, owner, &core->value().installation);
+            StartupTiming::mark("history_writer_open", bool(result));
             if (result) {
                 lane.store.emplace(std::move(*result));
                 lane.reopen = [path, weakOwner = std::weak_ptr<GenerationLease>(owner),
@@ -702,7 +705,9 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
                 *recovered = detail::storeResult([&] {
                     if (!store) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
                     PairProtocol::start(*store, peer);
+                    StartupTiming::mark("pair_recovered");
                     store->startSourceIndex(sources, generation, cancel);
+                    StartupTiming::mark("source_index_ready");
                     const auto coreMeta = detail::checkedResult(store->installation());
                     std::string historyOrigin;
                     PairedCut initialCut{};

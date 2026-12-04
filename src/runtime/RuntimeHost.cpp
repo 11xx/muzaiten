@@ -1,4 +1,5 @@
 #include "runtime/RuntimeHost.h"
+#include "core/StartupTiming.h"
 
 #include "app/AppCore.h"
 #include "app/RecoveryFolder.h"
@@ -322,12 +323,14 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
     const QPointer<QObject> dispatcher = m_dispatcher;
     const auto factory = m_backendFactory;
     QMetaObject::invokeMethod(dispatcher, [receiver, state, dispatcher, factory, generation, pair = std::move(pair)] {
+        StartupTiming::mark("runtime_start");
         if (state->stopping || !dispatcher) return;
         try {
             state->waitingForCatalogue = bool(pair);
             state->core = new AppCore(generation, factory ? factory() : nullptr, dispatcher,
                 pair ? &*pair : nullptr);
             auto &core = *state->core;
+            StartupTiming::mark("runtime_services_constructed");
             state->publisher = new SnapshotPublisher(core, dispatcher);
             auto *publisher = state->publisher.data();
             auto *host = receiver.data();
@@ -430,6 +433,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         state->core->recoverSelectedSessionListens();
                         state->core->reconfigureScrobblers();
                         QTimer::singleShot(20000, state->core.data(), &AppCore::maybeAutoResumeListenBrainzBackfill);
+                        StartupTiming::mark("recovery_ready");
                         state->core->restoreQueueSession();
                         state->core->publishExternalControls();
                         const QPointer<AppCore> coreGuard(state->core.data());
@@ -460,6 +464,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         return;
                     }
                     receiver->m_ready = true;
+                    StartupTiming::mark("runtime_ready");
                     emit receiver->ready();
                 }, Qt::QueuedConnection);
             };

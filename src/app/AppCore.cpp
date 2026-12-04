@@ -1,4 +1,5 @@
 #include "app/AppCore.h"
+#include "core/StartupTiming.h"
 #include "core/AllocatorTuning.h"
 
 #include "domain/DomainCoordinator.h"
@@ -460,12 +461,14 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     } catch (const StoreGeneration::Refusal &failure) {
         StartupStorage::fail(QStringLiteral("profile"), failure.path, QString::fromUtf8(failure.what()));
     }
+    StartupTiming::mark("profile_lease_ready");
     std::unique_ptr<FeatureStore> inspectedFeatures;
     const auto health = StartupStorage::inspect(m_stores, !scanner, &inspectedFeatures);
     if (!health.ok()) throw StartupStorage::Failure(health);
     if (selected)
         m_selectedHistory = std::make_shared<muzaiten::domain::HistoryPath>(*selected);
     initializeScrobbleDelivery();
+    StartupTiming::mark("delivery_store_open");
     for (const auto &issue : health.issues) {
         m_storageWarnings.append(QStringLiteral("%1: %2 (%3)").arg(issue.store, issue.error, issue.path));
     }
@@ -473,6 +476,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     if (!m_database->open(databasePath())) {
         StartupStorage::fail(QStringLiteral("library"), databasePath(), m_database->lastError());
     }
+    StartupTiming::mark("library_open");
     if (m_selectedHistory) {
         m_database->setRejectContentGroupPinWrites(true);
     }
@@ -497,6 +501,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     const QString statePath = m_stores.settings(false).path();
     m_state = std::make_unique<SettingsStore>(statePath);
     if (!m_state->isOpen()) StartupStorage::fail(QStringLiteral("state"), statePath, m_state->lastError());
+    StartupTiming::mark("settings_open");
     connect(m_state->mirror().get(), &SettingsMirror::writeFailed, this,
             [this](quint64, const QString &error) { emit notice(QStringLiteral("Settings write failed: %1").arg(error), 15000); });
     connect(m_database->settingsMirror().get(), &SettingsMirror::writeFailed, this,
@@ -532,6 +537,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         && !m_features->missingIndexes().isEmpty()) {
         QTimer::singleShot(kFeatureIndexMaintenanceDelayMs, this, &AppCore::maintainFeatureIndexes);
     }
+    StartupTiming::mark("storage_ready");
     m_player = new PlayerCore(backend != nullptr ? backend : new GStreamerPlaybackBackend(), this);
     m_playback = m_player->backend();
     // Every direct open asks which card the profile's identity names now. The
@@ -663,6 +669,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         m_analysisRunning = status.running;
     });
     m_extensions = new ExtensionHost(ExtensionHost::defaultPaths(m_stores.profile().root.isEmpty() ? m_stores.profile() : m_stores.runtimeProfile()), *m_state, this);
+    StartupTiming::mark("extension_host_constructed");
     for (auto it = m_extensionTrackMetaCache.cbegin(); it != m_extensionTrackMetaCache.cend(); ++it) {
         if (it.key().startsWith(QStringLiteral("ext-owner|0|")))
             m_extensions->notePublicTrackMetadata(it.key(), it.value().title, it.value().durationMs);
@@ -1027,6 +1034,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         emit scrobbleDestinationDisabled(destination, message);
     });
     if (!selected) {
+        StartupTiming::mark("recovery_ready");
         reconfigureScrobblers();
         restoreQueueSession();
     }
@@ -1043,6 +1051,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
 void AppCore::restoreQueueSession()
 {
     if (m_catalogueOwner) m_queueSession->setCoreSourceDirectories(m_database->scanRoots());
+    StartupTiming::mark("queue_restore_start");
     m_queueSession->loadQueueState();
     restorePlaybackModes();
     if (m_player->queueIndex() >= 0)
@@ -1051,6 +1060,7 @@ void AppCore::restoreQueueSession()
         restoreSavedPlayback();
         maybeRestoreRadioSession();
     }
+    StartupTiming::mark("queue_restored");
 }
 
 AppCore::~AppCore()

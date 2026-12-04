@@ -1,4 +1,5 @@
 #include "playback/GStreamerPlaybackBackend.h"
+#include "core/StartupTiming.h"
 
 #include "playback/AudioDeviceControl.h"
 #include "playback/PlaybackRedaction.h"
@@ -37,7 +38,9 @@ void initializeGStreamer()
 {
     static std::once_flag once;
     std::call_once(once, []() {
+        StartupTiming::mark("gst_init_start");
         gst_init(nullptr, nullptr);
+        StartupTiming::mark("gst_init_done");
     });
 }
 
@@ -232,6 +235,7 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(QObject *parent)
     : PlaybackBackend(parent)
 {
     assertRuntimeEntry();
+    StartupTiming::mark("audio_backend_start");
     initializeGStreamer();
     m_profile.backend = QStringLiteral("gstreamer");
     m_profile.sink = QStringLiteral("auto");
@@ -266,6 +270,7 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(QObject *parent)
     m_externalMoveTimer.setSingleShot(true);
     m_externalMoveTimer.setInterval(1000);
     connect(&m_externalMoveTimer, &QTimer::timeout, this, &GStreamerPlaybackBackend::confirmExternalMove);
+    StartupTiming::mark("audio_backend_constructed", m_playbin != nullptr);
 }
 
 GStreamerPlaybackBackend::~GStreamerPlaybackBackend()

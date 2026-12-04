@@ -1,14 +1,126 @@
 #include "app/MuzaitenApplication.h"
 #include "core/AllocatorTuning.h"
 #include "core/ThreadGuard.h"
+#include "core/StartupTiming.h"
+
+#include <QFile>
+#include <QEvent>
+#include <QPointer>
+#include <QThread>
+#include <QWidget>
+#include <QWindow>
+#include <algorithm>
+#include <ctime>
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace {
+using namespace std::chrono;
+
+// Linux reports process birth in ticks since boot, including time spent suspended.
+StartupTiming::Clock::time_point processStart(StartupTiming::Clock::time_point main)
+{
+    QFile stat(QStringLiteral("/proc/self/stat"));
+    if (!stat.open(QIODevice::ReadOnly)) return {};
+    const auto record = stat.readAll();
+    const auto fields = record.mid(record.lastIndexOf(')') + 2).split(' ');
+    bool ok = false;
+    const auto ticks = fields.value(19).toLongLong(&ok); // field 22, following pid and comm
+    const auto hz = sysconf(_SC_CLK_TCK);
+    timespec boot{};
+    if (!ok || hz <= 0 || clock_gettime(CLOCK_BOOTTIME, &boot) != 0) return {};
+    const auto now = StartupTiming::Clock::now();
+    const auto age = seconds(boot.tv_sec) + nanoseconds(boot.tv_nsec)
+        - seconds(ticks / hz) - nanoseconds((ticks % hz) * 1'000'000'000 / hz);
+    return std::min(main, now - age);
+}
+
+bool startTiming(StartupTiming::Clock::time_point main)
+{
+    // Library, helper and storage diagnostics can include private profile data.
+    // The trace descriptor is private to this process and closes on exec.
+    const int output = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
+    const int sink = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (output < 0 || sink < 0 || dup2(sink, STDERR_FILENO) < 0) {
+        if (output >= 0) close(output);
+        if (sink >= 0) close(sink);
+        std::fputs("startup timing_output 0.000 0\n", stderr);
+        return false;
+    }
+    close(sink);
+    StartupTiming::descriptor = output;
+    bool valid = false;
+    const auto ns = qgetenv("MUZAITEN_START_NS").toLongLong(&valid);
+    qunsetenv("MUZAITEN_START_NS");
+    const StartupTiming::Clock::time_point supplied{nanoseconds(ns)};
+    auto origin = valid && ns > 0 && supplied <= main ? supplied : processStart(main);
+    const bool known = origin != StartupTiming::Clock::time_point{};
+    StartupTiming::origin = known ? origin : main;
+    StartupTiming::enabled = true;
+    StartupTiming::print("exec_origin", StartupTiming::Clock::duration::zero(), known);
+    StartupTiming::print("main", main - StartupTiming::origin, true);
+    return true;
+}
+
+class TimedApplication final : public MuzaitenApplication {
+public:
+    using MuzaitenApplication::MuzaitenApplication;
+    bool notify(QObject *receiver, QEvent *event) override
+    {
+        if (QThread::currentThread() != thread() || inputHandled)
+            return QApplication::notify(receiver, event);
+        const auto type = event->type();
+        if (!frame && type == QEvent::Paint && receiver->inherits("MainWindow"))
+            window = qobject_cast<QWidget *>(receiver);
+        const bool input = frame && window && (type == QEvent::MouseButtonPress
+            || type == QEvent::MouseButtonRelease || type == QEvent::KeyPress || type == QEvent::TouchBegin)
+            && ((receiver->isWidgetType() && static_cast<QWidget *>(receiver)->window() == window)
+                || receiver == window->windowHandle());
+        const bool handled = QApplication::notify(receiver, event);
+        if (!frame && window && window->isVisible()
+            && ((type == QEvent::Expose && receiver == window->windowHandle())
+                || (type == QEvent::UpdateRequest && receiver == window))) {
+            frame = true;
+            StartupTiming::mark("first_frame");
+            QMetaObject::invokeMethod(this, [this] {
+                StartupTiming::mark("frame_event_loop_ready");
+                loopReady = true;
+                if (inputHandled) StartupTiming::enabled = false;
+            }, Qt::QueuedConnection);
+        }
+        if (input && handled && !inputHandled) {
+            inputHandled = true;
+            StartupTiming::mark("first_input_handled");
+            if (loopReady) StartupTiming::enabled = false;
+        }
+        return handled;
+    }
+private:
+    QPointer<QWidget> window;
+    bool frame = false;
+    bool loopReady = false;
+    bool inputHandled = false;
+};
+}
 
 int main(int argc, char *argv[])
 {
+    const auto mainEntry = StartupTiming::Clock::now();
+    if (qgetenv("MUZAITEN_STARTUP_TIMING") == "1" && !startTiming(mainEntry)) return 1;
     muzaiten::AllocatorTuning::configureProcess();
     for (int i = 1; i < argc; ++i) {
         if (QByteArray(argv[i]) == "--check-storage") qputenv("QT_QPA_PLATFORM", "offscreen");
     }
+    const auto run = [](MuzaitenApplication &app) {
+        ThreadGuard::markGuiThread();
+        return app.run();
+    };
+    if (StartupTiming::enabled) {
+        TimedApplication app(argc, argv);
+        const int result = run(app);
+        StartupTiming::mark("desktop_exit", result == 0);
+        return result;
+    }
     MuzaitenApplication app(argc, argv);
-    ThreadGuard::markGuiThread();
-    return app.run();
+    return run(app);
 }

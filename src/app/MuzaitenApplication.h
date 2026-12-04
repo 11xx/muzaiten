@@ -2,7 +2,7 @@
 
 #include <QApplication>
 
-class MuzaitenApplication final : public QApplication {
+class MuzaitenApplication : public QApplication {
     Q_OBJECT
 
 public:
