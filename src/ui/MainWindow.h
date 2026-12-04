@@ -526,6 +526,7 @@ private:
     QObject *m_bulkAnnotationRequests = nullptr;
     QHash<QObject *, Async::Revision> m_readRevisions;
     quint64 m_extensionsGeneration = 0;
+    bool m_extensionApprovalsSettled = false;
     QString m_lastExtensionArtTriggerSig;
     quint64 m_catalogueEpoch = 0;
     QTimer *m_catalogueRefresh = nullptr;

@@ -532,6 +532,49 @@ private slots:
         QCOMPARE(fixture.traffic(amber).count(u"page:orchard"_s), 0);
     }
 
+    void catalogueSelectionDuringStartup()
+    {
+        Fixture fixture;
+        QVERIFY(fixture.install(false));
+        {
+            NavigationFixture setup({}, threaded);
+            QVERIFY(setup.start());
+            QVERIFY(fixture.storageReady(setup));
+            QVERIFY(fixture.connectHelper(setup, amber));
+            QVERIFY(setup.shutdown());
+        }
+
+        DesktopShell shell(threaded, [] { return new RuntimeTest::InertPlayback; });
+        QSignalSpy ready(&shell, &DesktopShell::ready);
+        QSignalSpy stopped(&shell, &DesktopShell::stopped);
+        shell.showWindow();
+        QPointer<MainWindow> window = shell.window();
+        auto *tab = window->findChild<QToolButton *>(u"navExtensions"_s);
+        QVERIFY(tab && !tab->menu());
+        QTest::mouseClick(tab, Qt::LeftButton);
+        auto *loading = window->findChild<QLabel *>(u"StartupLoadingPage"_s);
+        QVERIFY(loading && loading->text() == u"Loading catalogue…"_s);
+        int timeLabels = 0;
+        for (auto *label : window->findChild<PlayerBar *>()->findChildren<QLabel *>()) {
+            if (label->text() == u"0:00" && label->contextMenuPolicy() == Qt::CustomContextMenu) {
+                ++timeLabels;
+                QVERIFY(!label->isEnabled());
+            }
+        }
+        QCOMPARE(timeLabels, 2);
+        window->close();
+        QVERIFY(!window->isVisible());
+        shell.start(StoreGeneration::select());
+        QTRY_COMPARE(ready.size(), 1);
+        shell.showWindow();
+        QCOMPARE(shell.window(), window.data());
+        QTRY_VERIFY(fixture.traffic(amber).contains(u"page:orchard"_s));
+        QVERIFY(!window->findChild<ExtensionsDialog *>());
+        shell.quit();
+        QTRY_COMPARE(stopped.size(), 1);
+        QVERIFY(stopped.first().first().toBool());
+    }
+
     void startupStatus_data()
     {
         QTest::addColumn<QString>("helperStatus");

@@ -116,7 +116,7 @@ set_tests_properties(test_extension_playlists_radio PROPERTIES
 add_executable(test_extension_destination test_extension_destination.cpp ../resources/resources.qrc)
 target_link_libraries(test_extension_destination PRIVATE muzaiten_app muzaiten_ui_app Qt6::Test)
 target_compile_features(test_extension_destination PRIVATE cxx_std_26)
-add_test(NAME test_extension_destination COMMAND test_extension_destination journey guardedReopen startupStatus
+add_test(NAME test_extension_destination COMMAND test_extension_destination journey guardedReopen catalogueSelectionDuringStartup startupStatus
     artworkCache artworkJourney artworkOwnership artworkVisibleWindow catalogueTabViewportHeights
     tabSwitchPreservesActiveExtensionPage)
 set_tests_properties(test_extension_destination PROPERTIES

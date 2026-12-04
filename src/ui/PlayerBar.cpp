@@ -1209,7 +1209,8 @@ PlayerBar::PlayerBar(QWidget *parent)
                 m_runtimeActions.append(action);
         }
     }
-    m_runtimeControls = {m_previous, m_playPause, m_next, m_volumeButton, m_repeat, m_shuffle, m_radio, m_rating};
+    m_runtimeControls = {m_previous, m_playPause, m_next, m_volumeButton, m_repeat, m_shuffle, m_radio, m_rating,
+                         m_elapsed, m_duration};
 
 }
 

@@ -21,6 +21,7 @@
 #include <QSystemTrayIcon>
 #include <QTextStream>
 #include <QTimer>
+#include <utility>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -87,7 +88,8 @@ DesktopShell::DesktopShell(RuntimeHost::Mode mode, RuntimeHost::BackendFactory f
     });
     connect(m_client, &CoreClient::ready, this, &DesktopShell::initializeFrontend);
     connect(m_runtime, &RuntimeHost::startupFailed, this, [this](const StartupStorage::Report &report) {
-        if (m_window) m_window->showStartupFailure(report.summary());
+        m_startupFailure = report.summary();
+        if (m_window) m_window->showStartupFailure(m_startupFailure);
         emit startupFailed(report);
     });
     connect(m_client, &CoreClient::showWindowRequested, this, &DesktopShell::showWindow);
@@ -145,12 +147,9 @@ void DesktopShell::initializeFrontend()
         if (key == QStringLiteral("tray.alwaysVisible")) updateTray();
     });
     StartupTiming::mark("frontend_services_ready");
-    if (m_window) {
+    if (m_window && m_showWhenReady) {
         attachWindow();
-        if (m_quitAfterCreate) {
-            m_quitAfterCreate = false;
-            quit();
-        }
+        finishWindowChange();
     } else if (m_showWhenReady) {
         showWindow();
     }
@@ -164,6 +163,7 @@ void DesktopShell::attachWindow()
     const auto &environment = m_client->environment();
     m_window->attachRuntime(m_reader, m_writer, environment.stateSettings.get(),
                             environment.librarySettings.get(), m_artwork);
+    m_windowAttached = true;
     if (m_legacyAdoptionEnabled) {
         m_window->setLegacyAdoptionHandler([this] {
             emit legacyAdoptionRequested();
@@ -184,9 +184,23 @@ void DesktopShell::attachWindow()
     updateTray();
 }
 
+bool DesktopShell::finishWindowChange()
+{
+    if (std::exchange(m_quitAfterCreate, false)) {
+        quit();
+        return false;
+    }
+    if (const auto release = std::exchange(m_releaseAfterCreate, {})) {
+        releaseWindow(*release);
+        return false;
+    }
+    return true;
+}
+
 void DesktopShell::showWindow()
 {
     m_showWhenReady = true;
+    m_releaseAfterCreate.reset();
     if (m_quitting || m_creatingWindow) return;
     m_releaseTimer->stop();
     if (!m_window) {
@@ -195,14 +209,14 @@ void DesktopShell::showWindow()
             m_window = new MainWindow(m_client);
             StartupTiming::mark("window_constructed");
             m_window->setCloseHandler([this] { releaseWindow(); });
+            if (!m_startupFailure.isEmpty()) m_window->showStartupFailure(m_startupFailure);
         }
-        if (m_reader && !m_quitAfterCreate) attachWindow();
-        if (m_quitAfterCreate) {
-            m_quitAfterCreate = false;
-            quit();
-            return;
-        }
-    } else if (m_reader) {
+        if (!finishWindowChange()) return;
+    }
+    if (m_reader && !m_windowAttached) {
+        attachWindow();
+        if (!finishWindowChange()) return;
+    } else if (m_windowAttached) {
         ++m_showGeneration;
         m_client->post([](AppCore &core) {
             core.setFrontendAvailable(true);
@@ -233,7 +247,16 @@ void DesktopShell::releaseWindowFromRuntime(quint64 showGeneration)
 void DesktopShell::releaseWindow(bool saveRuntimeState)
 {
     m_showWhenReady = false;
-    const bool attached = m_reader && m_window;
+    if (m_creatingWindow) {
+        m_releaseAfterCreate = saveRuntimeState;
+        return;
+    }
+    if (!m_windowAttached && m_window && !m_quitting) {
+        m_window->hide();
+        updateTray();
+        return;
+    }
+    const bool attached = std::exchange(m_windowAttached, false);
     if (m_window) {
         MainWindow *released = m_window;
         const quint64 releaseGeneration = m_showGeneration;

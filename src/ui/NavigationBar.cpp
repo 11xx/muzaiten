@@ -211,7 +211,6 @@ NavigationBar::NavigationBar(QWidget *parent)
 
     rebuildTabLayout();
     setActiveSection(Section::Library);
-    rebuildExtensionControls();
     applyTheme();
 }
 

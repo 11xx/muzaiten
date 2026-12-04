@@ -519,8 +519,12 @@ MainWindow::MainWindow(CoreClient *client, QWidget *parent)
             switchMainView(MainView::Search);
             break;
         case NavigationBar::Section::Extensions:
-            if (m_loadingPage) switchMainView(MainView::ExtensionCatalogue);
-            else m_navBar->openDefaultExtension();
+            if (!m_extensionApprovalsSettled) {
+                m_requestedView = MainView::ExtensionCatalogue;
+                switchMainView(MainView::ExtensionCatalogue);
+            } else {
+                m_navBar->openDefaultExtension();
+            }
             break;
         }
     });
@@ -1236,15 +1240,19 @@ void MainWindow::attachRuntime(LibraryReader *reader, LibraryWriter *writer,
     // MPRIS transport, IPC, and tray are handled by AppCore.
     const auto refreshExtensions = [this] {
         const auto generation = ++m_extensionsGeneration;
-        m_core->queryValue(this, [](AppCore &core) { return core.extensionHost()->extensions(); },
-            [this, generation](Async::Result<QVector<ExtensionStatus>> result) {
+        m_core->queryValue(this, [](AppCore &core) {
+            auto *host = core.extensionHost();
+            return std::pair{host->extensions(), host->serviceRouting()->checkingFingerprints()};
+        }, [this, generation](Async::Result<std::pair<QVector<ExtensionStatus>, bool>> result) {
                 if (result.ok() && generation == m_extensionsGeneration) {
-                    m_extensions = std::move(*result.value);
+                    auto &[extensions, checkingApprovals] = *result.value;
+                    m_extensions = std::move(extensions);
                     m_playerBar->setExtensions(m_extensions);
-                    if (m_navBar) m_navBar->setExtensions(m_extensions);
+                    m_extensionApprovalsSettled = !checkingApprovals;
+                    if (m_extensionApprovalsSettled) m_navBar->setExtensions(m_extensions);
                     if (m_catalogueView) m_catalogueView->setExtensions(m_extensions);
                     refreshExtensionQueueCapabilities();
-                    if (m_requestedView == MainView::ExtensionCatalogue) {
+                    if (!checkingApprovals && m_requestedView == MainView::ExtensionCatalogue) {
                         m_requestedView.reset();
                         m_navBar->openDefaultExtension();
                     }
@@ -1755,10 +1763,12 @@ void MainWindow::setLegacyAdoptionHandler(std::function<void()> handler)
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
-    persistViewState();
     event->ignore();
     if (m_closeHandler) m_closeHandler();
-    else m_core->releaseWindow();
+    else {
+        persistViewState();
+        m_core->releaseWindow();
+    }
 }
 
 

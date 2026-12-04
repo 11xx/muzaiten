@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QStringList>
+#include <optional>
 
 class ArtworkCache;
 class CoreClient;
@@ -37,6 +38,7 @@ signals:
 private:
     void initializeFrontend();
     void attachWindow();
+    bool finishWindowChange();
     void releaseWindow(bool saveRuntimeState);
     void releaseWindowFromRuntime(quint64 showGeneration);
     void updateTray();
@@ -47,6 +49,7 @@ private:
     LibraryWriter *m_writer = nullptr;
     ArtworkCache *m_artwork = nullptr;
     QStringList m_storageWarnings;
+    QString m_startupFailure;
     QPointer<MainWindow> m_window;
     QSystemTrayIcon *m_tray;
     QMenu *m_trayMenu;
@@ -56,6 +59,8 @@ private:
     quint64 m_showGeneration = 0;
     bool m_showWhenReady = true;
     bool m_creatingWindow = false;
+    bool m_windowAttached = false;
+    std::optional<bool> m_releaseAfterCreate;
     bool m_quitAfterCreate = false;
     bool m_recoveryOffered = false;
     bool m_legacyAdoptionEnabled = false;
