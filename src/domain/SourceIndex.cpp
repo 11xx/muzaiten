@@ -881,7 +881,7 @@ void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, con
             }};
             if (projections::writeMappedProjection(cachePath, Base::kMagic, Base::kFormatVersion, stamp, sections)) {
                 auto reopened = projections::openMappedProjection(cachePath, Base::kMagic, Base::kFormatVersion,
-                    {.expectedStamp = stamp});
+                    {.expectedStamp = stamp, .verifyPayloadChecksum = true});
                 if (reopened && base->bindMapped(std::move(reopened.snapshot))) {
                     publishedMap = true;
                     AllocatorTuning::reclaimUnusedMemory();

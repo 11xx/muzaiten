@@ -190,10 +190,13 @@ void DesktopShell::showWindow()
     if (m_quitting || m_creatingWindow) return;
     m_releaseTimer->stop();
     if (!m_window) {
-        m_window = new MainWindow(m_client);
-        StartupTiming::mark("window_constructed");
-        m_window->setCloseHandler([this] { releaseWindow(); });
-        if (m_reader) attachWindow();
+        {
+            QScopedValueRollback<bool> creating(m_creatingWindow, true);
+            m_window = new MainWindow(m_client);
+            StartupTiming::mark("window_constructed");
+            m_window->setCloseHandler([this] { releaseWindow(); });
+        }
+        if (m_reader && !m_quitAfterCreate) attachWindow();
         if (m_quitAfterCreate) {
             m_quitAfterCreate = false;
             quit();
