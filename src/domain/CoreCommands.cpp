@@ -593,8 +593,14 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
         checkCancelled(cancelled);
         const auto existingSubject = ObservationCoordinate(subjectKey).find(db);
         if (!existingSubject) {
+            // A v29 playback pair is keyed by what played: the delivering listing's key
+            // when the observation names one, otherwise the subject's own key. Lookup
+            // resolves migrated pairs by the same key.
+            const QString legacyKey = (listingKey && listingKey->valid() && !listingKey->ref.key.isEmpty())
+                ? listingKey->ref.key
+                : subjectKey.ref.key;
             const ExtensionCatalogue::Reference legacyRef{
-                subjectKey.extension, QStringLiteral("recording"), subjectKey.ref.key};
+                subjectKey.extension, QStringLiteral("recording"), legacyKey};
             const auto legacySubCoord = ExtensionCatalogue::ObservationIdentity::accountCoordinate(
                 subjectKey.extension, QStringLiteral("media"), legacyRef, RecordKind::Recording);
             if (auto foundRec = ObservationCoordinate(legacySubCoord).find(db)) {
