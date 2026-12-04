@@ -11,6 +11,8 @@
 #include <QLocalSocket>
 #include <QEventLoop>
 #include <QFileInfo>
+#include <QFile>
+#include <optional>
 #include <QFileSystemWatcher>
 #include <QTimer>
 #include <cerrno>
@@ -69,6 +71,31 @@ int peerProcess(int socket, pid_t &pid)
     fd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
 #endif
     return fd;
+}
+
+std::optional<int> exitStatus(int process, QFile &stat)
+{
+    const auto decode = [](int status) {
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    };
+    // Procfs retains field 52 (the wait status) while the exited process is a zombie.
+    // A masked field reads as zero, so only a nonzero value overrides the desktop receipt.
+    if (stat.isOpen()) {
+        const auto record = stat.readAll();
+        const auto fields = record.mid(record.lastIndexOf(')') + 2).simplified().split(' ');
+        bool valid = false;
+        const int status = fields.value(49).toInt(&valid);
+        if (valid && fields.value(0) == "Z" && status != 0) return decode(status);
+    }
+#ifdef PIDFD_GET_INFO
+    // After reaping, pidfs can retain the wait status independently of procfs.
+    struct pidfd_info info{};
+    info.mask = PIDFD_INFO_EXIT;
+    if (::ioctl(process, PIDFD_GET_INFO, &info) == 0 && (info.mask & PIDFD_INFO_EXIT)) return decode(info.exit_code);
+#else
+    Q_UNUSED(process);
+#endif
+    return {};
 }
 }
 
@@ -134,12 +161,18 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
         socket.abort();
         changes.exec();
     }
+    QFile stat;
     pid_t pid = 0;
     int process = -1;
     const auto closeProcess = qScopeGuard([&] { if (process >= 0) ::close(process); });
     if (command == u"quit" && wait) {
         process = peerProcess(static_cast<int>(socket.socketDescriptor()), pid);
         if (process < 0) return fail(u"Could not identify the desktop process"_s);
+        stat.setFileName(u"/proc/%1/stat"_s.arg(pid));
+        if (stat.open(QIODevice::ReadOnly)) {
+            pollfd alive{process, POLLIN, 0};
+            if (::poll(&alive, 1, 0) != 0) stat.close();
+        }
     }
     args.insert(u"timeout_ms"_s, deadline.remainingTime());
     const QJsonObject request{{u"command"_s, command}, {u"args"_s, args}};
@@ -165,14 +198,7 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
             ready = ::poll(&event, 1, static_cast<int>(deadline.remainingTime()));
         } while (ready < 0 && errno == EINTR);
         if (ready <= 0 || !(event.revents & POLLIN)) return fail(u"Timed out waiting for process exit"_s);
-        int code = result.value(u"exit_code"_s).toInt(-1);
-#ifdef PIDFD_GET_INFO
-        struct pidfd_info info{};
-        info.mask = PIDFD_INFO_EXIT;
-        if (::ioctl(process, PIDFD_GET_INFO, &info) == 0 && (info.mask & PIDFD_INFO_EXIT)) {
-            code = WIFEXITED(info.exit_code) ? WEXITSTATUS(info.exit_code) : 128 + WTERMSIG(info.exit_code);
-        }
-#endif
+        const auto code = exitStatus(process, stat).value_or(result.value(u"exit_code"_s).toInt(-1));
         result.insert(u"pid"_s, pid);
         result.insert(u"exit_code"_s, code >= 0 ? QJsonValue(code) : QJsonValue(QJsonValue::Null));
         result.insert(u"exited"_s, true);

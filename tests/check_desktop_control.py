@@ -181,7 +181,7 @@ def main(case):
             output, _ = waiter.communicate(timeout=6)
             reply = json.loads(output)
             assert waiter.returncode != 0 and not reply["ok"] and reply["exited"] and reply["pid"] == host.pid, reply
-            assert reply["exit_code"] in (128 + signal.SIGKILL, None), reply
+            assert reply["exit_code"] == 128 + signal.SIGKILL, reply
             assert host.wait() == -signal.SIGKILL
     print(f"Two correlated renders, ownership, timeout, clean exit, interrupted-start state "
           f"and unacknowledged process death (exit code {reply['exit_code']}) verified.")
