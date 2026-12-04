@@ -576,12 +576,14 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
 {
     Transaction tx(db);
     const auto version = verifyInstallation(db, generation);
+    bool sourceInputsMigrated = false;
     if (version == catalogueSchemaVersion) installAssertions(db);
     if (version < viewSchemaVersion) installViewIndexes(db);
     if (version < commandSchemaVersion)
         for (const auto *definition : commandSchema) db.exec(definition);
     if (version < pairSchemaVersion)
         for (const auto *definition : corePairSchema) db.exec(definition);
+    if (version < catalogueRevisionSchemaVersion) installCatalogueRevision(db);
     if (version < observationSchemaVersion)
         for (const auto *definition : observationCoordinateSchema) db.exec(definition);
     if (version < sourceSchemaVersion) {
@@ -598,6 +600,7 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
         // scans. Require a complete scan before offering an uncertain root.
         if (version == captureSchemaVersion) {
             db.exec("INSERT INTO ops_file_root_unavailable SELECT root FROM ops_file_scan_result WHERE succeeded=0");
+            sourceInputsMigrated |= sqlite3_changes(db.get()) != 0;
             SourceIndexWriter::backfill(db, cancelled, true);
         }
     }
@@ -611,7 +614,6 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
     }
     if (version < ratingIntentSchemaVersion)
         for (const auto *definition : ratingIntentSchema) db.exec(definition);
-    if (version < catalogueRevisionSchemaVersion) installCatalogueRevision(db);
     if (version < playlistSchemaVersion)
         for (const auto *definition : playlistSchema) db.exec(definition);
     if (version < queueSchemaVersion)
@@ -702,6 +704,7 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
                     extension,account,service,item,opaque_key,subject_kind,record_kind,public_id)
                 SELECT extension,account,service,item,opaque_key,subject_kind,record_kind,public_id
                 FROM ops_observation_identity)");
+            sourceInputsMigrated |= sqlite3_changes(db.get()) != 0;
             db.exec("DROP TABLE ops_observation_identity");
             db.exec(observationCoordinateSchema[0]); // v30 ops_observation_identity
             db.exec(observationCoordinateSchema[1]); // ops_observation_by_id
@@ -731,6 +734,7 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
             }
         }
     }
+    if (sourceInputsMigrated) db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
 }
@@ -4499,11 +4503,9 @@ CoreResult<RatingPublicationSettlement> CoreStore::settleRatingPublication(std::
             if (capture) verifyFileRead(db->sql, *capture, true);
         };
         if (capture || reconciled) {
-            if (structureChanged)
-                db->sql.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
             queueBindingChanges(db->sql, captureChange.invalidation);
             const bool obligation = recordInvalidation(db->sql, captureChange);
-            db->sources.commit(tx, captureChange, {}, beforeCommit);
+            db->sources.commit(tx, captureChange, structureChanged, {}, beforeCommit);
             invalidated = obligation;
             captured = !captureChange.changedLocalFiles.empty();
         } else {
@@ -4872,14 +4874,12 @@ void CoreStore::startSourceIndex(std::shared_ptr<PublishedSources> output, const
 void CoreStore::commitSources(Transaction &tx, const CatalogueCommit &change,
     const std::function<bool()> &cancelled)
 {
-    if (change.changed)
-        db->sql.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
-    db->sources.commit(tx, change, cancelled);
+    db->sources.commit(tx, change, change.changed, cancelled);
 }
 
 namespace detail {
 CoreCommandOutcome executeCoreCommand(const Database &, const CoreCommand &, const std::function<bool()> &,
-    bool &, const std::function<void(Transaction &, const CatalogueCommit &)> &,
+    bool &, const std::function<void(Transaction &, const CatalogueCommit &, bool)> &,
     const LegacyReconciliationContext * = nullptr);
 }
 
@@ -4918,12 +4918,12 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
             };
         }
         auto outcome = detail::executeCoreCommand(db->sql, command, cancelled, invalidated,
-            [&](Transaction &tx, const CatalogueCommit &commit) {
+            [&](Transaction &tx, const CatalogueCommit &commit, bool catalogueChanged) {
                 struct ReleaseRootsLock {
                     StorePaths::LibraryRootsLock &lock;
                     ~ReleaseRootsLock() { lock.unlock(); }
                 } release{rootsLock};
-                db->sources.commit(tx, commit, cancelled, beforeCommit);
+                db->sources.commit(tx, commit, catalogueChanged, cancelled, beforeCommit);
             },
             reconcileContext ? &*reconcileContext : nullptr);
         auto published = storeResult([&] { PairProtocol::publish(*this); });

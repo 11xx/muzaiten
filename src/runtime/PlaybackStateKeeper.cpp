@@ -94,7 +94,7 @@ void PlaybackStateKeeper::setResumeSettings(bool savePosition, bool restoreState
 
 void PlaybackStateKeeper::schedule(bool immediate, int delayMs)
 {
-    if (m_stopping || (!m_savePosition && !m_restoreState)) return;
+    if (!m_restored || m_stopping || (!m_savePosition && !m_restoreState)) return;
     if (immediate) {
         m_saveTimer.stop();
         save();
@@ -108,7 +108,7 @@ void PlaybackStateKeeper::schedule(bool immediate, int delayMs)
 
 void PlaybackStateKeeper::save(bool force)
 {
-    if (m_stopping || (!m_savePosition && !m_restoreState)) return;
+    if (!m_restored || m_stopping || (!m_savePosition && !m_restoreState)) return;
     const qint64 sourcePosition = m_resume ? m_resume->positionMs : m_backend.position();
     const qint64 position = m_savePosition ? std::max<qint64>(0, sourcePosition) : 0;
     const QString name = m_resume ? (m_resume->playing ? QStringLiteral("playing") : QStringLiteral("paused"))
@@ -131,7 +131,9 @@ void PlaybackStateKeeper::save(bool force)
 
 void PlaybackStateKeeper::restore()
 {
-    if (m_stopping || !m_restoreState) return;
+    if (m_stopping) return;
+    m_restored = true;
+    if (!m_restoreState) return;
     const auto root = QJsonDocument::fromJson(m_state.setting(QStringLiteral("playback.state")).toUtf8()).object();
     const int index = root.value(QStringLiteral("queueIndex")).toInt(-1);
     const QString path = root.value(QStringLiteral("trackPath")).toString();

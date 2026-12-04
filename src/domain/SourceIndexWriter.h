@@ -32,7 +32,7 @@ public:
     static void backfill(const Database &db, const std::function<bool()> &cancelled, bool placementsOnly = false);
     void publish(std::shared_ptr<PublishedSources> published, const std::function<bool()> &cancelled,
         const QString &cachePath = {}, const QString &dbPath = {});
-    void commit(Transaction &tx, const CatalogueCommit &change, const std::function<bool()> &cancelled,
+    void commit(Transaction &tx, const CatalogueCommit &change, bool catalogueChanged, const std::function<bool()> &cancelled,
         const std::function<void()> &beforeCommit = {});
 
 private:

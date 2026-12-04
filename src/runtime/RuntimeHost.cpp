@@ -430,6 +430,9 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         if (receiver)
                             QObject::connect(runtime.m_recoveryFolder, &RecoveryFolder::changed, receiver,
                                 &RuntimeHost::recoveryFolderChanged, Qt::QueuedConnection);
+                        runtime.m_selectedSessionStarted = true;
+                        runtime.m_extensions->startReportStorage();
+                        runtime.sweepOrphanScrobbleTokens();
                         runtime.recoverScrobbleDelivery();
                         state->core->recoverSelectedSessionListens();
                         state->core->reconfigureScrobblers();
@@ -654,6 +657,8 @@ void RuntimeHost::shutdown(std::chrono::milliseconds budget)
         // Items already in the dispatcher queue run before this one and must
         // not be mistaken for commands arriving after the shutdown request.
         state->stopping = true;
+        if (state->waitingForCatalogue && state->core && state->core->m_catalogueOwner)
+            state->core->m_catalogueOwner->close({});
         const auto finish = [receiver, state, dispatcher, thread](bool clean) {
             if (state->core) { delete state->core.data(); state->core = nullptr; }
             if (state->publisher) { delete state->publisher.data(); state->publisher = nullptr; }

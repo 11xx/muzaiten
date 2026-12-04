@@ -647,16 +647,18 @@ IndexedRecordingSources decodeGroup(std::string_view canonical, ByteView bytes)
     return decodeSourceGroupDirect(canonical, bytes);
 }
 
-void persistGroup(const Database &db, const IndexedRecordingSources &entry)
+bool persistGroup(const Database &db, const IndexedRecordingSources &entry)
 {
     write(db, R"(INSERT INTO ops_source_group VALUES(?1,?2)
         ON CONFLICT(canonical) DO UPDATE SET body=excluded.body WHERE body!=excluded.body)",
         entry.canonical, ByteView(encodeGroup(entry)));
+    return sqlite3_changes(db.get()) != 0;
 }
 
-void eraseGroup(const Database &db, std::string_view canonical)
+bool eraseGroup(const Database &db, std::string_view canonical)
 {
     write(db, "DELETE FROM ops_source_group WHERE canonical=?1", canonical);
+    return sqlite3_changes(db.get()) != 0;
 }
 
 }
@@ -669,9 +671,11 @@ void SourceIndexWriter::backfill(const Database &db, const std::function<bool()>
         : R"(SELECT DISTINCT to_term FROM link_key WHERE relation IN ('file-of','listing-of') AND state=?1)";
     Query rows(db, sql, static_cast<RowId>(LinkState::Accepted));
     while (rows.next()) affected.target(rows.text(0));
+    bool changed = false;
     project(db, affected, cancelled, [&](const AliasGroup &group, std::vector<IndexedSource> sources) {
-        if (!sources.empty()) persistGroup(db, {group.canonical, std::move(sources), group.members});
+        if (!sources.empty()) changed |= persistGroup(db, {group.canonical, std::move(sources), group.members});
     });
+    if (changed) db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     checkCancelled(cancelled);
 }
 
@@ -797,18 +801,19 @@ void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, con
     Transaction read(db, false);
     std::string stamp;
     if (!cachePath.isEmpty() && !dbPath.isEmpty()) {
-        const std::string fileStamp = projections::sqliteFileStamp(dbPath);
-        if (!fileStamp.empty()) {
-            Query meta(db, "SELECT local_generation, writer_origin, frontier FROM core_meta WHERE singleton=1");
-            if (meta.next()) {
-                stamp.reserve(fileStamp.size() + 128);
-                stamp.append(fileStamp);
+        Query meta(db, R"(SELECT printf('%s|%s|%lld|%lld|%d|%d|%d|%s',
+            local_generation,writer_origin,frontier,revision,application_id,user_version,schema_version,
+            (SELECT token FROM ops_stamp ORDER BY serial DESC LIMIT 1))
+            FROM core_meta JOIN ops_catalogue_revision USING(singleton)
+            CROSS JOIN pragma_application_id CROSS JOIN pragma_user_version CROSS JOIN pragma_schema_version
+            WHERE singleton=1 AND typeof(revision)='integer' AND revision>=0)");
+        if (meta.next()) {
+            // The SQLite snapshot supplies freshness. The file stamp also rejects
+            // replacement files and invalidates mappings after external maintenance.
+            stamp = projections::sqliteFileStamp(dbPath);
+            if (!stamp.empty()) {
                 stamp.push_back('|');
                 stamp.append(meta.text(0));
-                stamp.push_back('|');
-                stamp.append(meta.text(1));
-                stamp.push_back('|');
-                stamp.append(std::to_string(meta.integer(2)));
             }
         }
     }
@@ -879,6 +884,7 @@ void SourceIndexWriter::publish(std::shared_ptr<PublishedSources> published, con
                 {Base::SecGroups, 8, asBytes(base->groups)},
                 {Base::SecMembers, 8, asBytes(base->members)},
             }};
+            checkCancelled(cancelled);
             if (projections::writeMappedProjection(cachePath, Base::kMagic, Base::kFormatVersion, stamp, sections)) {
                 auto reopened = projections::openMappedProjection(cachePath, Base::kMagic, Base::kFormatVersion,
                     {.expectedStamp = stamp, .verifyPayloadChecksum = true});
@@ -957,7 +963,7 @@ SourceIndexWriter::~SourceIndexWriter()
     if (output) output->store({});
 }
 
-void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change,
+void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change, bool catalogueChanged,
     const std::function<bool()> &cancelled, const std::function<void()> &beforeCommit)
 {
     using Data = SourceIndex::Data;
@@ -993,7 +999,7 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change,
             if (previous && *previous == fresh) return;
 
             const bool hasSources = !fresh.sources.empty();
-            if (hasSources) persistGroup(db, fresh);
+            if (hasSources) catalogueChanged |= persistGroup(db, fresh);
             const Data::Entry entry = old && hasSources
                 ? std::make_shared<const IndexedRecordingSources>(std::move(fresh)) : nullptr;
             for (const auto &member : group.members) {
@@ -1001,7 +1007,7 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change,
                 const auto prior = old ? old->find(member) : nullptr;
                 if ((member != group.canonical || !hasSources)
                     && (!old || (prior && prior->canonical == member)))
-                    eraseGroup(db, member);
+                    catalogueChanged |= eraseGroup(db, member);
                 if (!old || (!prior && !entry)) continue;
                 changed = true;
                 const auto slot = Data::shardFor(member);
@@ -1042,6 +1048,7 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change,
     // the published index and its reclamation list intact.
     std::list<std::shared_ptr<const SourceIndex>> replacement;
     if (candidate) replacement.emplace_back();
+    if (catalogueChanged) db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     if (beforeCommit) beforeCommit();
     checkCancelled(cancelled);
     tx.commit();

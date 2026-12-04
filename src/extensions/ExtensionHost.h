@@ -182,6 +182,7 @@ private:
     friend class RuntimeHost;
     enum class ApprovalStart { Immediate, AfterRecovery };
     ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, QObject *parent, ApprovalStart start);
+    void startReportStorage();
     void beginApprovalChecks();
     ExtensionSecrets &nativeSecrets();
     void bindPlaybackArtwork(PlayerCore &player);

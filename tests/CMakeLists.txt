@@ -16,7 +16,12 @@ add_test(NAME test_startup_long_queue COMMAND ${boot_check} queue
     --result "${PROJECT_BINARY_DIR}/startup-long-queue.json")
 add_test(NAME test_startup_idle_helper COMMAND ${boot_check} helper
     --result "${PROJECT_BINARY_DIR}/startup-idle-helper.json")
-set_tests_properties(test_startup_long_queue test_startup_idle_helper PROPERTIES TIMEOUT 60)
+add_test(NAME test_startup_interrupted COMMAND ${boot_check} helper --probe shutdown
+    --result "${PROJECT_BINARY_DIR}/startup-interrupted.json")
+add_test(NAME test_startup_middle_wal COMMAND ${boot_check} helper --probe middle-wal
+    --result "${PROJECT_BINARY_DIR}/startup-middle-wal.json")
+set_tests_properties(test_startup_long_queue test_startup_idle_helper
+    test_startup_interrupted test_startup_middle_wal PROPERTIES TIMEOUT 60)
 
 add_library(muzaiten_playback_qt STATIC
     ../src/playback/QtPlaybackBackend.cpp

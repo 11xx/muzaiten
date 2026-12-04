@@ -484,7 +484,6 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     // last connection closes: without a frame here, the session's first rating
     // would pay the fresh WAL's syncs. Failing it only leaves them to that write.
     m_database->writeWalFrame();
-    sweepOrphanScrobbleTokens();
     m_radioBatchSize = std::clamp(
         m_database->setting(QStringLiteral("radio.batchSize"), QString::number(kDefaultRadioBatchSize)).toInt(),
         1, 100);
@@ -1038,6 +1037,8 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         emit scrobbleDestinationDisabled(destination, message);
     });
     if (!selected) {
+        m_extensions->startReportStorage();
+        sweepOrphanScrobbleTokens();
         StartupTiming::mark("recovery_ready");
         reconfigureScrobblers();
         restoreQueueSession();
@@ -1056,7 +1057,7 @@ void AppCore::restoreQueueSession()
 {
     if (m_catalogueOwner) m_queueSession->setCoreSourceDirectories(m_database->scanRoots());
     StartupTiming::mark("queue_restore_start");
-    m_queueSession->loadQueueState();
+    if (!m_queueSession->loadQueueState()) return;
     restorePlaybackModes();
     if (m_player->queueIndex() >= 0)
         m_player->presentTrack(m_player->queue().at(m_player->queueIndex()));
@@ -1208,7 +1209,10 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
         drain->clean = drain->clean && clean;
         arrived();
     }, [this](std::function<void(bool)> stored) {
-        if (m_catalogueOwner) {
+        if (m_catalogueOwner && !m_selectedSessionStarted) {
+            // Correlations are admitted only after the selected stores open.
+            stored(true);
+        } else if (m_catalogueOwner) {
             m_catalogueOwner->flush(this, [this, stored = std::move(stored)](bool ok) {
                 // A native listen acknowledgement can enqueue a paired retry.
                 if (m_pendingSelectedListens) m_selectedListensDrained = [stored, ok] { stored(ok); };

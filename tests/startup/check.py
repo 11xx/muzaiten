@@ -19,7 +19,7 @@ parser.add_argument("driver", type=Path)
 parser.add_argument("counter", type=Path)
 parser.add_argument("scenario", choices=["queue", "helper"])
 parser.add_argument("--benchmark", action="store_true", help="report medians against the interactive target")
-parser.add_argument("--probe", choices=["window", "input", "source", "queue"])
+parser.add_argument("--probe", choices=["window", "input", "source", "queue", "shutdown", "middle-wal"])
 parser.add_argument("--samples", type=int, default=3)
 parser.add_argument("--result", type=Path, required=True)
 args = parser.parse_args()
@@ -189,6 +189,15 @@ def main():
     try:
         env, state = prepare(case)
         env.update(LD_LIBRARY_PATH=str(args.driver.resolve(strict=True).parent), MUZAITEN_WITNESS_ROWS=str(QUEUE_ROWS))
+        if args.probe in ("shutdown", "middle-wal"):
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import interruption
+            if args.probe == "shutdown":
+                evidence = interruption.shutdown(build / "muzaiten", env, state)
+            else:
+                evidence = interruption.middle_wal(build / "muzaiten", env, state, case.root)
+            args.result.write_text(json.dumps(evidence, indent=2) + "\n")
+            return
         executable = helper(case.root)
         manifest_path = executable.with_name("boot.extension.json")
         env["MUZAITEN_EXTENSIONS_PATH"] = str(executable.parent)

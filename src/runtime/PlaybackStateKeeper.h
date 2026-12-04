@@ -53,6 +53,7 @@ private:
     std::optional<ResumeIntent> m_resume;
     bool m_issuingResume = false;
     bool m_stopping = false;
+    bool m_restored = false;
     bool m_savePosition = true;
     bool m_restoreState = true;
     quint64 m_resumeGeneration = 0;

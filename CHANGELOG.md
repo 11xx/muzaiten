@@ -522,6 +522,10 @@
 
 ### Fixed
 
+- Quitting during startup preserves saved playback, queue and pending
+  extension reports. Source index reuse checks the committed catalogue
+  revision, including changes to local file availability.
+
 - When an extension stream times out before or during playback, the queue pauses on the affected row and shows the reason. Seeking gives the stream a fresh delivery deadline. Repeated Play or Pause commands preserve the current stream. Another row can be played immediately.
 
 - A selected catalogue starts with a header-only History WAL and a stale

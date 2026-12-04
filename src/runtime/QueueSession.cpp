@@ -1721,21 +1721,21 @@ void QueueSession::setExtensionTrackHydrator(std::function<void(QVector<Track> &
     m_extensionQueueRestored = std::move(onRestored);
 }
 
-void QueueSession::loadQueueState()
+bool QueueSession::loadQueueState()
 {
-    if (m_restored || (!m_legacyPlaylists && !m_core)) return;
-    m_restored = true;
+    if (m_restored) return true;
+    if (!m_legacyPlaylists && !m_core) return false;
     if (m_core) {
         auto core = CoreStore::open(m_core->ratingCorePath());
         if (!core) {
             emit failed(QString::fromStdString(core.error().detail));
-            return;
+            return false;
         }
         const auto current = core->currentQueue();
         StartupTiming::mark("queue_snapshot_read", bool(current));
         if (!current) {
             emit failed(QString::fromStdString(current.error().detail));
-            return;
+            return false;
         }
         if (*current) {
             const auto &meta = (*current)->metadata;
@@ -1763,9 +1763,10 @@ void QueueSession::loadQueueState()
             m_savedStructureFingerprint = currentQueueStructureFingerprint();
             m_coreCursor = std::pair{m_player.queueIndex(), m_player.playNextInsertIndex()};
         }
+        m_restored = true;
         refreshCoreSnapshots();
         StartupTiming::mark("queue_saved_snapshots_ready");
-        return;
+        return true;
     }
     m_savedStructureFingerprint.clear();
     const QJsonObject root = QJsonDocument::fromJson(m_state.setting(QStringLiteral("queue.state")).toUtf8()).object();
@@ -1813,12 +1814,14 @@ void QueueSession::loadQueueState()
                          cursorSource.value(QStringLiteral("playNextInsertIndex")).toInt(savedIndex + 1));
     StartupTiming::mark("queue_model_inserted");
     if (m_extensionQueueRestored) m_extensionQueueRestored();
+    m_restored = true;
+    return true;
 }
 
 void QueueSession::saveQueueState()
 {
     m_saveTimer->stop();
-    if (!m_legacyPlaylists && !m_core) return;
+    if (!m_restored) return;
     if (m_core) {
         if (m_pendingExtensionEnqueues) {
             m_deferredQueueSave = true;

@@ -777,6 +777,7 @@ private:
     bool              m_featureIndexMaintenanceTried = false;
     QueueSession *m_queueSession = nullptr;
     bool              m_quitting = false;
+    bool              m_selectedSessionStarted = false;
     bool              m_resumeDone = false;
     // Track-start attribution for play events. currentIndexChanged(index,
     // userInitiated) always precedes the matching currentTrackChanged, and

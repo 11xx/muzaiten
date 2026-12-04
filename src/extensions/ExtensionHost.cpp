@@ -402,6 +402,7 @@ public:
     bool correlationsDrained = true, shutdownStorageClean = true;
     QMap<QString, QString> approvedPaths;
     QString startupStorageError;
+    bool reportStorageStarted = false;
     bool checkingFingerprints = false;
     QTimer maintenance, shutdownTimer, wakeTimer;
     std::vector<std::function<void(bool)>> shutdownDone;
@@ -514,6 +515,10 @@ public:
         QObject::connect(q, &ExtensionHost::extensionsChanged, q, [this] {
             for (const auto &route : catalogueRoutes.keys()) advanceCatalogueRoute(route);
         }, Qt::QueuedConnection);
+    }
+    void startReportStorage()
+    {
+        if (std::exchange(reportStorageStarted, true)) return;
         outbox.initialize([this](bool ok, QString problem) {
             initialized = ok;
             if (!ok) {
@@ -3199,8 +3204,12 @@ ExtensionHost::ExtensionHost(Paths paths, SettingsStore &settings, Timing timing
 ExtensionHost::ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, QObject *parent, ApprovalStart start)
     : QObject(parent), d(std::make_unique<Impl>(this, std::move(paths), settings, std::move(timing)))
 {
-    if (start == ApprovalStart::Immediate) beginApprovalChecks();
+    if (start == ApprovalStart::Immediate) {
+        startReportStorage();
+        beginApprovalChecks();
+    }
 }
+void ExtensionHost::startReportStorage() { d->startReportStorage(); }
 void ExtensionHost::beginApprovalChecks() { d->verifyApprovals(); }
 ExtensionHost::~ExtensionHost()
 {

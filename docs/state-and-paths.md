@@ -274,7 +274,9 @@ Retry against the selected profile and Close before playback, scanning or
 delivery starts. Offscreen, minimal and demo runs print the structured failure
 on stderr and exit 2. The
 report's `phase` distinguishes preflight from initialization failure.
-A store-generation refusal uses the `selection` phase.
+A store-generation refusal uses the `selection` phase. Quitting while the
+selected stores are opening preserves the saved queue, playback position and
+pending extension reports for the next launch.
 
 Migrations commit atomically per store; a failed migration rolls back its logical
 changes. No store is reset, replaced or redirected automatically. Newer required

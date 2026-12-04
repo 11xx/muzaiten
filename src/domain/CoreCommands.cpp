@@ -745,6 +745,7 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     if (!batch) fail(CoreErrorCode::Rejected, "Invalid prepared catalogue observation");
     commit = acceptBatch(db, *batch, cancelled);
     for (const auto &[key, id] : fresh) key.insert(db, id);
+    commit.changed |= !fresh.empty();
     for (const auto &[subj, slotIdx, name, artistId] : freshLocalCredits) {
         write(db, R"(INSERT INTO ops_local_credit_artist(subject_id,slot_index,credit_name,artist_id)
             VALUES(?1,?2,?3,?4))", subj, slotIdx, name, artistId);
@@ -3486,7 +3487,7 @@ StorePaths::LibraryRootsLock verifyLegacyIdentityProofs(const Database &db,
 
 CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &command,
     const std::function<bool()> &cancelled, bool &invalidated,
-    const std::function<void(Transaction &, const CatalogueCommit &)> &commitSources,
+    const std::function<void(Transaction &, const CatalogueCommit &, bool)> &commitSources,
     const LegacyReconciliationContext *reconcileContext)
 {
     if (command.id.empty() || command.id.size() > 128)
@@ -3902,15 +3903,13 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         || ((placements || bindings) && outcome.changed)
         || ((radio || split || (batch && !ratingContextOnly) || trust || observation || proposeLink || reconcile
             || audioMatch || resolveMatch || authorityRes || acoustIdCand || artworkObs || listingFp) && commit.changed);
-    if (outcome.catalogueChanged)
-        db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     const auto result = encodeOutcome(outcome);
     write(db, "INSERT INTO ops_command VALUES(?1,?2,?3,?4,?5)", command.id, kind, ByteView(body),
         ByteView(result), static_cast<RowId>(*outcome.acceptedFrontier));
     const bool obligation = recordInvalidation(db, commit);
     recordStamp(db);
     checkCancelled(cancelled);
-    commitSources(tx, commit);
+    commitSources(tx, commit, outcome.catalogueChanged);
     invalidated = obligation;
     return outcome;
 }

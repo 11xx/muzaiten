@@ -58,7 +58,7 @@ public:
     bool forkQueueAsNewPlaylist(const QString &name, const QVector<Track> &tracks);
     void resetQueueToBasePlaylist();
     void setPlaylistMirrorSuppressed(bool suppressed) { m_suppressPlaylistMirror = suppressed; }
-    void loadQueueState();
+    bool loadQueueState();
     void saveQueueState();
     void flushCoreQueue(std::function<void(bool)> done);
     std::function<void(const muzaiten::domain::CoreCommandOutcome *)> beginExtensionEnqueue(bool playNext);
