@@ -3,6 +3,7 @@
 #include "ipc/IpcSocket.h"
 #include "playback/SilentOutput.h"
 #include <QCoreApplication>
+#include <QSet>
 #include <QTimer>
 #include <optional>
 
@@ -11,10 +12,19 @@ using namespace Qt::StringLiterals;
 namespace {
 QJsonObject error(const QString &message) { return {{u"error"_s, message}}; }
 
-std::optional<bool> reached(const QJsonArray &rows, const QString &field, const QString &name)
+bool hostStage(const QString &name)
+{
+    static const QSet<QString> names{u"play-request"_s, u"resolve-link"_s, u"resolve-dispatch"_s, u"resolve-reply"_s,
+        u"lease-link"_s, u"handle-accepted"_s, u"durable-start-submitted"_s, u"durable-start-committed"_s,
+        u"backend-open"_s, u"source-headers"_s, u"source-first-buffer"_s, u"preroll"_s, u"first-audio-rendered"_s};
+    return names.contains(name);
+}
+
+std::optional<bool> reached(const QJsonArray &rows, const QString &field, const QString &name, bool hostOnly = false)
 {
     for (auto it = rows.end(); it != rows.begin();) {
         const auto row = (*--it).toObject();
+        if (hostOnly && row.value(u"process"_s) != u"host"_s) continue;
         if (row.value(field).toString() == name) return row.value(u"ok"_s).toBool();
     }
     return {};
@@ -83,7 +93,7 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
             }
         }
         if (!stage.isEmpty()) {
-            const auto ok = reached(rows, startup ? u"phase"_s : u"stage"_s, stage);
+            const auto ok = reached(rows, startup ? u"phase"_s : u"stage"_s, stage, !startup && hostStage(stage));
             if (!ok) return {};
             if (!*ok) result.insert(u"error"_s, u"Timing stage failed"_s);
         }

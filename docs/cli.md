@@ -30,22 +30,26 @@ measures a track from an enabled extension with any required account connected.
 Set `extension` to its manifest ID and `item` to its catalogue item ID.
 
 ```sh
+set -eu
 export MUZAITEN_STATE_ROOT=/path/to/profile
 QT_QPA_PLATFORM=offscreen MUZAITEN_AUDIO_SINK=fakesink \
   MUZAITEN_REFUSE_SECOND_INSTANCE=1 muzaiten &
 app=$!
 owner=$(muzaitenctl instance --wait --timeout 15000 --json) || exit 1
 [ "$(printf '%s' "$owner" | jq -r .pid)" = "$app" ] || exit 1
-muzaitenctl startup --wait runtime_ready --timeout 15000 --json || exit 1
+trap 'kill -TERM "$app" 2>/dev/null || true; wait "$app" || true' EXIT
+muzaitenctl startup --wait runtime_ready --timeout 15000 --json
 receipt=$(muzaitenctl play-extension "$extension" "$item" --json) || exit 1
 attempt=$(printf '%s' "$receipt" | jq -er .correlation) || exit 1
 muzaitenctl playback-timing --correlation "$attempt" --wait first-audio-rendered \
   --timeout 30000 --json | jq -e '
     select(.ok) | .plays[0].rows |
+    map(select(.process == "host")) |
     (map(select(.stage == "first-audio-rendered" and .ok))[0].ms -
      map(select(.stage == "play-request"))[0].ms)'
 muzaitenctl quit --wait --timeout 15000 --json
 wait "$app"
+trap - EXIT
 ```
 
 - `instance [--wait]` returns the owning PID, a profile hash, the running
@@ -63,7 +67,8 @@ wait "$app"
 - `playback-timing [--correlation ID | --last] [--wait STAGE]` returns
   `plays`, each with its attempt ID and stage rows. With no selector it returns
   the last 16 attempts. A wait defaults to the most recent play and pins its
-  selection. The rows use the shared monotonic clock and include helper stages
+  selection. Host milestones such as `first-audio-rendered` require a host row.
+  The rows use the shared monotonic clock and include helper stages
   matched to the same process run and request or lease. The bounds per play
   are 256 rows with space reserved for host stages. IPC captures timings on
   every desktop launch. `MUZAITEN_PLAYBACK_TIMING=1` also writes the trace to

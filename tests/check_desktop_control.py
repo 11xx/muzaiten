@@ -68,7 +68,7 @@ def main(case):
     shutil.copy2(tests / "fixtures/extension_e1b_fixture.py", directory / "helper.py")
     (directory / "helper.py").chmod(0o700)
     manifest = dict(manifest_version=1, id=EXT, name="Measurement fixture", version="1.0",
-                    executable="helper.py", args=["--id", EXT, "--fault", "timing"], protocol_versions=[1],
+                    executable="helper.py", args=["--id", EXT, "--fault", "timing-ipc"], protocol_versions=[1],
                     capabilities=["media.resolve", "playback.report", "connections", "lease"])
     (directory / "fixture.extension.json").write_text(json.dumps(manifest))
     env = dict(case.selected(), MUZAITEN_AUDIO_SINK="fakesink", MUZAITEN_EXTENSIONS_PATH=str(directory),
@@ -109,7 +109,9 @@ def main(case):
             assert play["correlation"] == attempt and attempt not in attempts
             attempts.append(attempt)
             rows = play["rows"]
-            stages = {row["stage"]: row for row in rows}
+            assert any(row["stage"] == "first-audio-rendered" and row["process"] == "ext:" + EXT
+                       and not row["ok"] for row in rows)
+            stages = {row["stage"]: row for row in rows if row["process"] == "host" or row["stage"] == "resolve.received"}
             assert all(stages[key]["ok"] for key in (
                 "play-request", "resolve-link", "resolve-dispatch", "resolve.received", "resolve-reply",
                 "handle-accepted", "durable-start-committed", "backend-open", "preroll", "first-audio-rendered")), rows

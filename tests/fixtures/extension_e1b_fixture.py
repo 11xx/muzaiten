@@ -103,7 +103,7 @@ class E1bFixture:
         emit({"type": "reply", "id": req_id, "error": err})
 
     def handle_resolve(self, req_id: int, params: dict) -> None:
-        if self.fault == "timing":
+        if self.fault in ("timing", "timing-ipc"):
             if os.environ.get("MUZAITEN_PLAYBACK_TIMING") == "1":
                 stamp = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000
                 line = f"playback {stamp // 1000}.{stamp % 1000:03d} ext:{self.args.id} {req_id} resolve.received 1"
@@ -112,6 +112,8 @@ class E1bFixture:
                 sys.stderr.flush()
                 time.sleep(0.015)
                 sys.stderr.write(line[12:] + "\n")
+                if self.fault == "timing-ipc":
+                    sys.stderr.write(line.replace("resolve.received 1", "first-audio-rendered 0") + "\n")
             else:
                 sys.stderr.write(f"playback 0.000 ext:{self.args.id} {req_id} disabled 1\n")
             sys.stderr.flush()
