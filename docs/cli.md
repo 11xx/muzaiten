@@ -18,6 +18,10 @@ an optional `transport_note`, the `preferred` output's stable name, label and
 availability when one is chosen, and `current`, where the stream is linked,
 when the transport reports it.
 
+For extension playback, `status` shows **Quality unverified** when the helper
+marks the rendition unverified. In that case `status --json` includes
+`audio.verified: false` and omits audio properties the helper did not report.
+
 ## Time a desktop launch
 
 Quit the running player, launch the timing-enabled desktop, then click a

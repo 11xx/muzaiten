@@ -282,6 +282,12 @@ for line in sys.stdin:
                 wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
                 wav.writeframes(bytes(8000 * 2 * 60))
         resolved = {"handle": {"url": audio.as_uri(), "ttl_ms": 600000, "report_context": {}}}
+        if ref == "unverified.flac":
+            resolved["rendition"] = {"requested": {"codec": "opus", "bitrate_kbps": 256},
+                                     "actual": {}, "verified": False}
+            resolved["handle"]["format"] = {}
+        elif ref == "verified.flac":
+            resolved["rendition"] = {"actual": {"codec": "flac"}, "verified": True}
         if ref != "no-art":
             resolved["artwork"] = {"ref": ref}
             if ref == "warm-digest":

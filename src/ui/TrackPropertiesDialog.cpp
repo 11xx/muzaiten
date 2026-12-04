@@ -98,10 +98,11 @@ QString section(const QString &title, const QVector<QPair<QString, QString>> &ro
 
 TrackPropertiesDialog::TrackPropertiesDialog(const Track &track,
                                              const MetadataBlob::FullMetadata &metadata,
-                                             QWidget *parent)
+                                             QWidget *parent, bool qualityUnverified)
     : QDialog(parent)
     , m_track(track)
     , m_metadata(metadata)
+    , m_qualityUnverified(qualityUnverified)
 {
     setWindowTitle(QStringLiteral("Properties"));
     setModal(false);
@@ -161,6 +162,7 @@ void TrackPropertiesDialog::rebuild()
     const int bitDepth = m_metadata.bitDepth > 0 ? m_metadata.bitDepth : t.bitDepth;
 
     html += section(QStringLiteral("Audio"), {
+        {QStringLiteral("Quality"), m_qualityUnverified ? QStringLiteral("Quality unverified") : QString()},
         {QStringLiteral("Duration"), humanDuration(t.durationMs)},
         {QStringLiteral("Codec"), audioCodec.toUpper()},
         {QStringLiteral("Sample rate"), sampleRate > 0

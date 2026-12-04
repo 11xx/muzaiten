@@ -323,8 +323,8 @@ private:
 
 } // namespace
 
-MprisService::MprisService(QObject *parent, bool registerImmediately)
-    : QObject(parent)
+MprisService::MprisService(QObject *parent, bool registerImmediately, PlayerCore *player)
+    : QObject(parent), m_player(player)
 {
     new MprisRootAdaptor(this);
     new MprisPlayerAdaptor(this);
@@ -736,11 +736,16 @@ QString MprisService::buildCurrentTrackJson(const Track &track) const
     }
 
     QJsonObject audio;
-    insertString(audio, QStringLiteral("codec"), track.codec);
-    insertPositive(audio, QStringLiteral("sample_rate_hz"), track.sampleRateHz);
-    insertPositive(audio, QStringLiteral("bitrate_kbps"), track.bitrateKbps);
-    insertPositive(audio, QStringLiteral("channels"), track.channels);
-    insertPositive(audio, QStringLiteral("bit_depth"), track.bitDepth);
+    if (const auto rendition = m_player ? m_player->activeSource().unverifiedRenditionFor(track) : std::nullopt) {
+        audio = rendition->toJson();
+        audio.insert(QStringLiteral("verified"), false);
+    } else {
+        insertString(audio, QStringLiteral("codec"), track.codec);
+        insertPositive(audio, QStringLiteral("sample_rate_hz"), track.sampleRateHz);
+        insertPositive(audio, QStringLiteral("bitrate_kbps"), track.bitrateKbps);
+        insertPositive(audio, QStringLiteral("channels"), track.channels);
+        insertPositive(audio, QStringLiteral("bit_depth"), track.bitDepth);
+    }
     QJsonObject replaygain;
     insertString(replaygain, QStringLiteral("track_gain"), metaFirst(m_currentMeta, QStringLiteral("REPLAYGAIN_TRACK_GAIN")));
     insertString(replaygain, QStringLiteral("track_peak"), metaFirst(m_currentMeta, QStringLiteral("REPLAYGAIN_TRACK_PEAK")));

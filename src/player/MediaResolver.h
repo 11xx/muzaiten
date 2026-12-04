@@ -19,6 +19,15 @@ struct MediaRendition {
     int channels = 0;
     int bitrateKbps = 0;
 
+    void setDisplayProperties(Track &track) const
+    {
+        track.codec = codec;
+        track.bitDepth = bitDepth;
+        track.sampleRateHz = sampleRateHz;
+        track.channels = channels;
+        track.bitrateKbps = bitrateKbps;
+    }
+
     bool isEmpty() const
     {
         return codec.isEmpty() && bitDepth == 0 && sampleRateHz == 0 && channels == 0 && bitrateKbps == 0;
@@ -148,6 +157,7 @@ struct PlayableSource {
     quint64 processGeneration = 0;
     MediaRendition requestedRendition;
     MediaRendition actualRendition;
+    std::optional<bool> renditionVerified;
     QString deliveryKind;
     MediaArtworkRef artwork;
     QString sourceAttribution;
@@ -158,6 +168,14 @@ struct PlayableSource {
     // Live identity of the resolved queue source, including unleased media.
     QString mediaPath, queueOccurrenceId;
     quint64 timingAttempt = 0;
+
+    std::optional<MediaRendition> unverifiedRenditionFor(const Track &track) const
+    {
+        if (renditionVerified == false && !queueOccurrenceId.isEmpty()
+            && queueOccurrenceId == track.queueOccurrenceId && track.hasServiceSource())
+            return actualRendition;
+        return std::nullopt;
+    }
 };
 
 struct PlaybackSessionEvent;

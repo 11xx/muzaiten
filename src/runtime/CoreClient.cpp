@@ -786,7 +786,8 @@ void CoreClient::acceptSnapshot(PlayerSnapshot snapshot)
     if (old.currentTrackSerial != current.currentTrackSerial) {
         if (current.currentTrack.path.isEmpty()) emit m_player->playbackCleared();
         else emit m_player->currentTrackChanged(current.currentTrack, current.notifyScrobbler);
-    } else if (old.currentTrackUpdateSerial != current.currentTrackUpdateSerial) {
+    } else if (old.currentTrackUpdateSerial != current.currentTrackUpdateSerial
+               || old.unverifiedRendition != current.unverifiedRendition) {
         emit m_player->currentTrackUpdated(current.currentTrack);
     }
     if (old.queue.playNextInsertIndex != current.queue.playNextInsertIndex) emit m_player->playNextRangeChanged();

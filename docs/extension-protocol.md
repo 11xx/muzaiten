@@ -745,10 +745,22 @@ identity, rather than a stream URL, is persisted in tracks and queue snapshots.
 `occurrence` (portable queue occurrence ID), `connection`/`generation` when
 scoped, and `policy` (`{"mode":"best"}` or `{"mode":"strict","rendition":{...}}`).
 Under `best`, the helper returns the highest actually available rendition for
-that specific track. Album-advertised quality never substitutes for a track's
-own entitlement. Under `strict`, if the track cannot deliver the requested
-rendition, the helper returns `rendition_unavailable`, and the host also refuses
-any returned rendition that fails the strict requirement.
+that specific track when it can bind the delivery source to a rendition.
+Album-advertised quality never substitutes for a track's own entitlement.
+A helper may grant a playable source with `rendition.verified: false`.
+Under `strict`, the helper returns `rendition_unavailable` if it cannot
+establish the requested rendition. The host also refuses an explicitly
+unverified grant or one whose actual properties fail the strict requirement.
+It releases any allocated lease it can bind to the request.
+
+`rendition.verified` is an optional boolean. A true value asserts that the
+reported actual rendition is bound to the delivery source. A false value
+marks the rendition as unverified. Absence makes no verification assertion.
+Helpers omit unknown properties from `rendition.actual` and `handle.format`,
+including codec and bitrate. Either object may be empty. A present
+`bitrate_kbps` must be a positive integer. The helper may echo the requested
+rendition in `rendition.requested`. Only the actual rendition and format
+describe the delivered audio.
 
 ```json
 {"connection":"00112233445566778899aabbccddeeff","generation":1,"occurrence":"occurrence_...","lease":"lease-1","handle":{"url":"https://example.invalid/ephemeral-stream","expires_at_ms":2000000000000,"delivery_kind":"direct","report_context":{"stream_id":"opaque-correlation"},"format":{"codec":"flac","sample_rate_hz":44100,"bit_depth":16,"channels":2}},"rendition":{"requested":{},"actual":{"codec":"flac","sample_rate_hz":44100,"bit_depth":16,"channels":2}},"artwork":{"ref":"cover-1","sha256":"...","width":600,"height":600},"source_attribution":"Example Label"}

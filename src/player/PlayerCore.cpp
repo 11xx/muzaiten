@@ -448,7 +448,9 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
                 guard->m_withdrawnServicePosition.reset();
                 guard->m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error, code);
                 guard->m_backend->stop();
-                emit guard->trackStartSkipped(track, QStringLiteral("Extension stream lease could not be revalidated"));
+                const bool qualityRefused = code == QStringLiteral("rendition_unavailable");
+                emit guard->trackStartSkipped(track, qualityRefused && !result.error.message.isEmpty()
+                    ? result.error.message : QStringLiteral("Extension stream lease could not be revalidated"));
                 return;
             }
             if (!guard->m_sessionTracker->hasSession()) {
@@ -459,11 +461,14 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
             guard->m_withdrawnServicePosition.reset();
             result.value->timingAttempt = attempt;
             recordAcceptedHandle(*result.value);
+            const auto previousQuality = guard->m_activeSource.unverifiedRenditionFor(guard->m_currentTrack);
             guard->m_activeSource = *result.value;
             guard->m_activeLeaseInvalidated = false;
             const auto updated = guard->applyResolvedSourceMetadata(guard->m_activeSource);
             if (guard->m_currentTrack.hasServiceSource()) {
-                if (updated.rowChanged) emit guard->currentTrackUpdated(guard->m_currentTrack);
+                if (updated.rowChanged
+                    || previousQuality != guard->m_activeSource.unverifiedRenditionFor(guard->m_currentTrack))
+                    emit guard->currentTrackUpdated(guard->m_currentTrack);
                 if (updated.metadataBackfilled) emit guard->extensionTrackMetadataBackfilled(guard->m_currentTrack);
             }
             guard->m_sessionTracker->beginOutputSwitch(position);

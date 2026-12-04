@@ -41,6 +41,7 @@ struct PlayerSnapshot {
     Async::Revision revision = 0;
     QueueSnapshot queue;
     Track currentTrack;
+    std::optional<MediaRendition> unverifiedRendition;
     ExtensionArtwork::PlaybackOffer playbackArtwork;
     quint64 currentTrackSerial = 0;
     quint64 currentTrackUpdateSerial = 0;

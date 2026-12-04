@@ -748,7 +748,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         }
         if (!result.message.isEmpty()) emit notice(result.message, 7000);
     });
-    m_mpris = new MprisService(this, false);
+    m_mpris = new MprisService(this, false, m_player);
     if (!scanner) m_mpris->setDatabase(m_database.get());
 
     m_listenTracker = new ListenTracker(this);

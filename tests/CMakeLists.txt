@@ -116,11 +116,12 @@ set_tests_properties(test_extension_playlists_radio PROPERTIES
     TIMEOUT 60 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_PLAYLISTS_RADIO_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_playlists_radio_fixture.py")
 
 add_executable(test_extension_destination test_extension_destination.cpp ../resources/resources.qrc)
+add_dependencies(test_extension_destination muzaitenctl)
 target_link_libraries(test_extension_destination PRIVATE muzaiten_app muzaiten_ui_app Qt6::Test)
 target_compile_features(test_extension_destination PRIVATE cxx_std_26)
 add_test(NAME test_extension_destination COMMAND test_extension_destination journey guardedReopen catalogueSelectionDuringStartup startupStatus
     artworkCache artworkJourney artworkOwnership artworkVisibleWindow catalogueTabViewportHeights
-    tabSwitchPreservesActiveExtensionPage)
+    tabSwitchPreservesActiveExtensionPage nowPlayingQuality)
 set_tests_properties(test_extension_destination PROPERTIES
     TIMEOUT 50 ENVIRONMENT "MUZAITEN_DESTINATION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_destination_fixture.py")
 add_test(NAME test_now_playing_artwork COMMAND test_extension_destination nowPlayingArtwork playbackArtworkWarmupReused shutdownRetiresPlaybackArtwork)

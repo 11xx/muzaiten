@@ -164,6 +164,12 @@ without a lease grant. If the handle has expired, Muzaiten resolves it again
 and resumes from the latest position you chose. You can seek while paused or
 while Muzaiten waits for the replacement stream.
 
+Under Best, a helper can grant a playable stream whose quality it cannot
+verify. The track information panel, the playing queue entry's Properties
+and `muzaitenctl status` show **Quality unverified**. Under Strict, Muzaiten
+refuses that stream and releases its lease, even if the helper reports
+properties matching the request.
+
 Muzaiten commits a start to `state/extensions.sqlite` (schema 3) before opening
 reportable playback. Reports remain eligible for redelivery until the helper
 acknowledges receipt in the active account binding. Local outbox storage

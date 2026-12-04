@@ -261,6 +261,8 @@ void printStatus(const QJsonObject &status)
     const int bitDepth = audio.value(QStringLiteral("bit_depth")).toInt();
     const int bitrate = audio.value(QStringLiteral("bitrate_kbps")).toInt();
     QStringList quality;
+    if (!audio.value(QStringLiteral("verified")).toBool(true))
+        quality << QStringLiteral("Quality unverified");
     if (!codec.isEmpty()) {
         quality << codec;
     }

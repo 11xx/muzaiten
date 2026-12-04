@@ -16,7 +16,7 @@ class TrackPropertiesDialog final : public QDialog {
 public:
     explicit TrackPropertiesDialog(const Track &track,
                                    const MetadataBlob::FullMetadata &metadata,
-                                   QWidget *parent = nullptr);
+                                   QWidget *parent = nullptr, bool qualityUnverified = false);
 
     // Optional extra section appended after the tag list — used by the playlist
     // view to show playlist-specific data (added/modified timestamps, comment,
@@ -31,6 +31,7 @@ private:
 
     Track m_track;
     MetadataBlob::FullMetadata m_metadata;
+    bool m_qualityUnverified;
     QString m_extraTitle;
     QVector<QPair<QString, QString>> m_extraRows;
     QTextBrowser *m_view = nullptr;

@@ -77,7 +77,8 @@ QJsonArray normalizedMetadataItems(const QJsonArray &source);
 
 QString metadataValueText(const Track &track, const QString &key);
 bool metadataItemPassesMode(const Track &track, const QString &key, const QString &mode, int condValue);
-QString metadataText(const Track &track, const QJsonArray &items, const QString &separator, int spacing);
+QString metadataText(const Track &track, const QJsonArray &items, const QString &separator, int spacing,
+                     bool qualityUnverified = false);
 
 QString displayDate(const Track &track);
 Qt::Alignment trackInfoAlignment(const QString &alignment);

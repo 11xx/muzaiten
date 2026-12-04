@@ -10,6 +10,7 @@
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionManifest.h"
+#include "extensions/ExtensionMediaResolver.h"
 #include "extensions/ExtensionOutbox.h"
 #include "extensions/ExtensionProcess.h"
 #include "mpris/MprisService.h"
@@ -484,6 +485,8 @@ class ExtensionLeasesReportingTest final : public QObject {
 private slots:
     void initTestCase();
     void mediaResolveQualityPolicyAndPerTrackEntitlement();
+    void renditionVerification_data();
+    void renditionVerification();
     void rejectedTimelyMediaResponseReleasesAllocatedLease();
     void leaseLifecycleReleaseInvalidateRevalidateAndLiveness();
     void acknowledgementsAndPlaybackFollowTheRecordedAccount();
@@ -634,6 +637,89 @@ void ExtensionLeasesReportingTest::mediaResolveQualityPolicyAndPerTrackEntitleme
     QVERIFY(shortTtlRes.has_value() && !shortTtlRes->ok());
     const auto badCtxRes = resolveDirect(badCtxId, u"any"_s);
     QVERIFY(badCtxRes.has_value() && !badCtxRes->ok());
+}
+
+void ExtensionLeasesReportingTest::renditionVerification_data()
+{
+    QTest::addColumn<QJsonValue>("verified");
+    QTest::addColumn<QJsonObject>("actual");
+    QTest::addColumn<QJsonObject>("format");
+    QTest::addColumn<bool>("strict");
+    QTest::addColumn<QString>("errorCode");
+    const QJsonObject empty;
+    const QJsonObject opus{{u"codec"_s, u"opus"_s}, {u"bitrate_kbps"_s, 256}};
+    const QJsonValue absent(QJsonValue::Undefined);
+    const QString invalid = u"invalid_media_handle"_s;
+    const QString unavailable = u"rendition_unavailable"_s;
+    QTest::newRow("best-unverified") << QJsonValue(false) << empty << empty << false << QString{};
+    QTest::newRow("best-unverified-partial") << QJsonValue(false) << empty << QJsonObject{{u"codec"_s, u"opus"_s}}
+                                            << false << QString{};
+    QTest::newRow("best-verified") << QJsonValue(true) << opus << opus << false << QString{};
+    QTest::newRow("best-absent") << absent << opus << opus << false << QString{};
+    QTest::newRow("strict-empty") << QJsonValue(false) << empty << empty << true << unavailable;
+    QTest::newRow("strict-matching") << QJsonValue(false) << opus << opus << true << unavailable;
+    QTest::newRow("strict-verified") << QJsonValue(true) << opus << opus << true << QString{};
+    QTest::newRow("strict-absent") << absent << empty << opus << true << QString{};
+    for (const auto &[name, value] : {std::pair{"null", QJsonValue(QJsonValue::Null)},
+                                      std::pair{"number", QJsonValue(1)},
+                                      std::pair{"string", QJsonValue(u"false"_s)}}) {
+        QTest::newRow(name) << value << empty << empty << false << invalid;
+    }
+    for (const auto &[name, value] : {std::pair{"zero", QJsonValue(0)},
+                                      std::pair{"null", QJsonValue(QJsonValue::Null)}}) {
+        const QJsonObject bad{{u"bitrate_kbps"_s, value}};
+        QTest::addRow("actual-bitrate-%s", name) << QJsonValue(false) << bad << empty << false << invalid;
+        QTest::addRow("format-bitrate-%s", name) << QJsonValue(false) << opus << bad << false << invalid;
+    }
+}
+
+void ExtensionLeasesReportingTest::renditionVerification()
+{
+    QFETCH(QJsonValue, verified);
+    QFETCH(QJsonObject, actual);
+    QFETCH(QJsonObject, format);
+    QFETCH(bool, strict);
+    QFETCH(QString, errorCode);
+    Track track = makeExtTrack(u"example.quality"_s, u"fixture-song"_s);
+    track.queueOccurrenceId = u"fixture-occurrence"_s;
+    const QualityPolicy policy{strict ? QualityPolicy::Mode::Strict : QualityPolicy::Mode::BestAvailable,
+                               {.codec = u"opus"_s, .bitrateKbps = 256}};
+    QJsonObject rendition{{u"requested"_s, policy.requested.toJson()}, {u"actual"_s, actual}};
+    rendition.insert(u"verified"_s, verified);
+    const QJsonObject handle{{u"url"_s, u"http://127.0.0.1/stream"_s}, {u"ttl_ms"_s, 600000},
+                             {u"report_context"_s, QJsonObject{}}, {u"format"_s, format}};
+    const QJsonObject reply{{u"rendition"_s, rendition}, {u"handle"_s, handle},
+                            {u"occurrence"_s, track.queueOccurrenceId}, {u"lease"_s, u"fixture-lease"_s}};
+    QList<MediaLease> registered, released;
+    ExtensionMediaHooks hooks;
+    hooks.hasLeaseGrant = [](const QString &) { return true; };
+    hooks.request = [&](QString, QString, QJsonObject, auto done, quint64) {
+        done({1, 0, Async::Status::Ok, reply, {}});
+        return 1;
+    };
+    hooks.registerLease = [&](const MediaLease &lease) { registered.append(lease); return true; };
+    hooks.releaseLease = [&](const MediaLease &lease) { released.append(lease); };
+    ExtensionMediaResolver resolver(std::move(hooks));
+    Async::Result<PlayableSource> result;
+    resolver.resolve(track, ResolvePurpose::Play, policy, [&](auto r) { result = std::move(r); });
+    QCOMPARE(result.error.code, errorCode);
+    if (!errorCode.isEmpty()) {
+        QVERIFY(!result.ok());
+        QVERIFY(registered.isEmpty());
+        QCOMPARE(released.size(), 1);
+        QCOMPARE(released.first().leaseId, u"fixture-lease"_s);
+        QCOMPARE(released.first().occurrenceId, track.queueOccurrenceId);
+        if (errorCode == u"rendition_unavailable"_s)
+            QVERIFY2(result.error.message.contains(u"unverified"_s, Qt::CaseInsensitive),
+                     qPrintable(result.error.message));
+        return;
+    }
+    QVERIFY(result.ok());
+    QCOMPARE(registered.size(), 1);
+    QCOMPARE(registered.first(), result.value->lease);
+    QCOMPARE(result.value->actualRendition.toJson(), actual.isEmpty() ? format : actual);
+    QCOMPARE(result.value->renditionVerified, verified.isBool() ? std::optional{verified.toBool()} : std::nullopt);
+    QVERIFY(released.isEmpty());
 }
 
 void ExtensionLeasesReportingTest::rejectedTimelyMediaResponseReleasesAllocatedLease()

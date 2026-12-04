@@ -5822,6 +5822,15 @@ void MainWindow::withCurrentLocalFile(const Track &track, std::function<void(Tra
 void MainWindow::showTrackProperties(const Track &track)
 {
     if (track.path.isEmpty()) return;
+    const auto &snapshot = m_core->snapshot();
+    if (snapshot.unverifiedRendition && track.queueOccurrenceId == snapshot.currentTrack.queueOccurrenceId) {
+        Track displayed = snapshot.currentTrack;
+        snapshot.unverifiedRendition->setDisplayProperties(displayed);
+        auto *dialog = new TrackPropertiesDialog(displayed, {}, this, /*qualityUnverified=*/true);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->show();
+        return;
+    }
     if (track.localFile) {
         withCurrentLocalFile(track, [this](Track file, MetadataBlob::FullMetadata tags) {
             auto *dialog = new TrackPropertiesDialog(file, tags, this);
@@ -7127,7 +7136,11 @@ void MainWindow::presentNowPlaying(const Track &track)
     }
     m_playerBar->setTrackInfo(title, subtitle, displayed.effectiveRating0To100);
     m_ratingSyncController->presentTrack(track);
-    m_rightSidebar->setTrackInfo(displayed);
+    const auto &snapshot = m_core->snapshot();
+    const bool unverified = snapshot.unverifiedRendition
+        && displayed.queueOccurrenceId == snapshot.currentTrack.queueOccurrenceId;
+    if (unverified) snapshot.unverifiedRendition->setDisplayProperties(displayed);
+    m_rightSidebar->setTrackInfo(displayed, unverified);
     // MPRIS is NOT mirrored here: AppCore's currentTrackChanged wiring owns
     // that (MprisService::setTrack re-queries the DB per call). Rating updates
     // outside a track change must push it explicitly at the call site.

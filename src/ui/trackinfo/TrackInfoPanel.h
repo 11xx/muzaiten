@@ -20,7 +20,7 @@ class TrackInfoPanel final : public QFrame {
 public:
     explicit TrackInfoPanel(QWidget *parent = nullptr);
 
-    void setTrack(const Track &track);
+    void setTrack(const Track &track, bool qualityUnverified = false);
 
     // The serialized panel settings (trackInfo* keys + saved dialog UI state),
     // merged by the host into its combined view-settings blob.
@@ -61,6 +61,7 @@ private:
     QWidget *m_trackInfoBottomSpacer = nullptr;
     QLabel *m_noTrackLabel = nullptr;
     Track m_currentTrack;
+    bool m_qualityUnverified = false;
     QJsonArray m_trackInfoMetadataItems;
     QJsonObject m_trackInfoDialogState;
     QString m_trackInfoMetadataSeparator = QString::fromUtf8("\xc2\xb7");

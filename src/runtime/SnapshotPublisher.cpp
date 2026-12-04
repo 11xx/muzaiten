@@ -103,6 +103,7 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
         result.queue.playlistDiffEphemeral = diff.ephemeralCount;
     }
     result.currentTrack = player->currentTrack();
+    result.unverifiedRendition = player->activeSource().unverifiedRenditionFor(result.currentTrack);
     result.playbackArtwork = m_core.extensionHost()->playbackArtwork();
     result.currentTrackSerial = m_currentTrackSerial;
     result.currentTrackUpdateSerial = m_currentTrackUpdateSerial;

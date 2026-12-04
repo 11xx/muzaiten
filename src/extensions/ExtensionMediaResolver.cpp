@@ -256,11 +256,15 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
             // fields. Album-level advertised quality never supplies a track entitlement.
             bool renditionValid = true;
             MediaRendition actualRendition;
+            std::optional<bool> renditionVerified;
             if (body.contains(QStringLiteral("rendition"))) {
                 if (!body.value(QStringLiteral("rendition")).isObject()) {
                     renditionValid = false;
                 } else {
                     const auto rObj = body.value(QStringLiteral("rendition")).toObject();
+                    const auto verified = rObj.value(QStringLiteral("verified"));
+                    if (verified.isBool()) renditionVerified = verified.toBool();
+                    else if (!verified.isUndefined()) renditionValid = false;
                     if (rObj.contains(QStringLiteral("actual"))) {
                         if (!rObj.value(QStringLiteral("actual")).isObject()) renditionValid = false;
                         else if (const auto parsed = MediaRendition::fromJson(rObj.value(QStringLiteral("actual")).toObject()))
@@ -269,11 +273,11 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                     }
                 }
             }
-            if (renditionValid && actualRendition.isEmpty() && handle.contains(QStringLiteral("format"))) {
+            if (renditionValid && handle.contains(QStringLiteral("format"))) {
                 if (!handle.value(QStringLiteral("format")).isObject()) renditionValid = false;
-                else if (const auto parsed = MediaRendition::fromJson(handle.value(QStringLiteral("format")).toObject()))
-                    actualRendition = *parsed;
-                else renditionValid = false;
+                else if (const auto parsed = MediaRendition::fromJson(handle.value(QStringLiteral("format")).toObject())) {
+                    if (actualRendition.isEmpty()) actualRendition = *parsed;
+                } else renditionValid = false;
             }
 
             // Optional artwork ref and plain-text source attribution (non-secret, no URLs).
@@ -374,13 +378,15 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                 result.error = {scopeValid ? QStringLiteral("invalid_media_handle") : QStringLiteral("stale_connection"),
                                 QStringLiteral("Extension returned an invalid or expired media handle")};
             } else if (policy.mode == QualityPolicy::Mode::Strict
-                       && (actualRendition.isEmpty() || !actualRendition.satisfiesStrict(policy.requested))) {
+                       && (renditionVerified == false || actualRendition.isEmpty()
+                           || !actualRendition.satisfiesStrict(policy.requested))) {
                 // Host-side strict policy enforcement: never accept a lower or mismatched
                 // per-track rendition even if the helper ignored the policy.
                 if (allocatedLease.valid() && m_hooks.releaseLease) m_hooks.releaseLease(allocatedLease);
                 result.status = Async::Status::Failed;
                 result.error = {QStringLiteral("rendition_unavailable"),
-                                QStringLiteral("Requested track rendition is unavailable")};
+                                renditionVerified == false ? QStringLiteral("Track rendition is unverified")
+                                                           : QStringLiteral("Requested track rendition is unavailable")};
             } else if (allocatedLease.valid() && m_hooks.registerLease && !m_hooks.registerLease(allocatedLease)) {
                 if (m_hooks.releaseLease) m_hooks.releaseLease(allocatedLease);
                 result.status = Async::Status::Failed;
@@ -397,6 +403,7 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                 source.processGeneration = currentGen;
                 source.requestedRendition = policy.requested;
                 source.actualRendition = actualRendition;
+                source.renditionVerified = renditionVerified;
                 source.deliveryKind = deliveryKind;
                 source.artwork = std::move(artworkRef);
                 source.sourceAttribution = std::move(sourceAttribution);

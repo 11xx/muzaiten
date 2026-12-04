@@ -281,15 +281,18 @@ bool metadataItemPassesMode(const Track &track, const QString &key, const QStrin
 QString metadataText(const Track &track,
                      const QJsonArray &items,
                      const QString &separator,
-                     int spacing)
+                     int spacing,
+                     bool qualityUnverified)
 {
     QStringList parts;
+    if (qualityUnverified) parts << QStringLiteral("Quality unverified");
     for (const QJsonValue &value : items) {
         const QJsonObject item = value.toObject();
         if (!item.value(QStringLiteral("visible")).toBool(true)) {
             continue;
         }
         const QString key = item.value(QStringLiteral("key")).toString();
+        if (qualityUnverified && key == QStringLiteral("format")) continue;
         const QString mode = item.value(QStringLiteral("mode")).toString(metadataDefaultMode(key));
         const int legacy = item.value(QStringLiteral("notableMin")).toInt(metadataDefaultCondValue(key));
         const int condValue = item.value(QStringLiteral("condValue")).toInt(legacy);

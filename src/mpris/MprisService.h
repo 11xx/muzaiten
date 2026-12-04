@@ -6,6 +6,7 @@
 #include "player/PlayerCore.h"
 
 #include <QObject>
+#include <QPointer>
 #include <QVariantMap>
 
 class Database;
@@ -14,7 +15,7 @@ class MprisService final : public QObject {
     Q_OBJECT
 
 public:
-    explicit MprisService(QObject *parent = nullptr, bool registerImmediately = true);
+    explicit MprisService(QObject *parent = nullptr, bool registerImmediately = true, PlayerCore *player = nullptr);
     ~MprisService() override;
     void registerService();
     void unregisterService();
@@ -73,6 +74,7 @@ private:
     QString trackObjectPath(const Track &track) const;
 
     const Database *m_database = nullptr;
+    QPointer<PlayerCore> m_player;
     QString m_serviceName;
     bool m_registered = false;
     bool m_serviceRegistered = false;

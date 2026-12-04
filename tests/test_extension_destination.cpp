@@ -14,6 +14,8 @@
 #include "ui/QueueScreen.h"
 #include "ui/QueueTable.h"
 #include "ui/RightSidebar.h"
+#include "ui/TrackPropertiesDialog.h"
+#include "ui/trackinfo/TrackInfoPanel.h"
 #include "ui/ExtensionsDialog.h"
 
 #include <QAction>
@@ -30,6 +32,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QProcess>
 #include <QPushButton>
 #include <QScopeGuard>
 #include <QScrollArea>
@@ -40,6 +43,7 @@
 #include <QToolButton>
 #include <QTableWidget>
 #include <QTemporaryDir>
+#include <QTextBrowser>
 #include <QTimer>
 #include <QWheelEvent>
 #include <algorithm>
@@ -609,6 +613,73 @@ private slots:
         QTRY_VERIFY(containsText(window->findChild<ExtensionCatalogueView *>(), message));
         QCOMPARE(fixture.traffic(amber).count(u"page:orchard"_s), 0);
         QVERIFY(!fixture.traffic(amber).contains(u"unexpected-request"_s));
+    }
+
+    void nowPlayingQuality()
+    {
+        Fixture fixture;
+        QVERIFY(fixture.install(false, true));
+        NavigationFixture runtime([] { return new RuntimeTest::InertPlayback; }, threaded);
+        QVERIFY(runtime.start());
+        QVERIFY(fixture.storageReady(runtime));
+        QVERIFY(fixture.connectHelper(runtime, amber));
+        const auto account = fixture.status(runtime, amber).connections.first().ref;
+        auto window = runtime.makeWindow();
+        window->show();
+        auto *sidebar = window->findChild<RightSidebar *>();
+        QVERIFY(sidebar);
+        auto *panel = sidebar->findChild<TrackInfoPanel *>();
+        QVERIFY(panel);
+        const auto panelShows = [&](const QString &text) {
+            return std::ranges::any_of(panel->findChildren<QLabel *>(), [&](const auto *label) {
+                return label->isVisibleTo(panel) && label->toolTip().contains(text);
+            });
+        };
+
+        auto *player = runtime.client()->player();
+        QVector<Track> tracks;
+        for (const auto &ref : {u"unverified.flac"_s, u"verified.flac"_s, u"legacy.flac"_s}) {
+            Track track;
+            track.path = MediaRef{amber, ref}.toUri();
+            track.title = u"Test song"_s;
+            track.extensionConnectionId = account.id;
+            track.extensionListingId = u"fixture-"_s + ref;
+            track.codec = u"flac"_s;
+            track.bitrateKbps = 999;
+            tracks.append(track);
+        }
+        player->resetQueue(tracks);
+        QTRY_COMPARE(player->queue().size(), tracks.size());
+        const auto marker = u"Quality unverified"_s;
+        for (int index = 0; index < tracks.size(); ++index) {
+            player->playAt(index);
+            QTRY_COMPARE(player->currentTrack().path, tracks.at(index).path);
+            QTRY_COMPARE(runtime.client()->backend()->state(), PlaybackBackend::State::Playing);
+            const bool unverified = index == 0;
+            QTRY_COMPARE(panelShows(marker), unverified);
+            QCOMPARE(panelShows(u"FLAC"_s), !unverified);
+            QCOMPARE(panelShows(u"999 kbps"_s), !unverified);
+
+            QProcess status;
+            status.start(QCoreApplication::applicationDirPath() + u"/../muzaitenctl"_s, {u"status"_s});
+            QVERIFY(status.waitForFinished(5000));
+            QCOMPARE(status.exitCode(), 0);
+            const auto output = QString::fromUtf8(status.readAllStandardOutput());
+            QCOMPARE(output.contains(marker), unverified);
+            QCOMPARE(output.contains(u"999kbps"_s), !unverified);
+            QCOMPARE(output.contains(u"flac"_s, Qt::CaseInsensitive), !unverified);
+            QVERIFY(!output.contains(u"256kbps"_s));
+            if (unverified) {
+                emit sidebar->propertiesRequested(player->queue().at(index));
+                auto *properties = window->findChild<TrackPropertiesDialog *>();
+                QVERIFY(properties);
+                const auto details = properties->findChild<QTextBrowser *>()->toPlainText();
+                QVERIFY(details.contains(marker));
+                QVERIFY(!details.contains(u"999 kbps"_s));
+                QVERIFY(!details.contains(u"Codec"_s));
+                properties->close();
+            }
+        }
     }
 
     void nowPlayingArtwork_data()

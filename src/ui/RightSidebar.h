@@ -47,7 +47,7 @@ public:
     void moveQueueItems(int delta);
     void setAlbumArt(const QString &imagePath);
     void setAlbumArt(const QImage &image);
-    void setTrackInfo(const Track &track);
+    void setTrackInfo(const Track &track, bool qualityUnverified = false);
     void setTrackInfoVisible(bool visible);
     void configureTrackInfoPanel(QWidget *parent);
     QString viewSettingsJson() const;

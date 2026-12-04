@@ -407,9 +407,10 @@ TrackInfoPanel::TrackInfoPanel(QWidget *parent)
     setTrack({});
 }
 
-void TrackInfoPanel::setTrack(const Track &track)
+void TrackInfoPanel::setTrack(const Track &track, bool qualityUnverified)
 {
     m_currentTrack = track;
+    m_qualityUnverified = qualityUnverified;
     updateTrackInfoLabels();
 }
 
@@ -428,7 +429,7 @@ void TrackInfoPanel::updateTrackInfoLabels()
     const QString metadata = metadataText(m_currentTrack,
                                           m_trackInfoMetadataItems,
                                           m_trackInfoMetadataSeparator,
-                                          m_trackInfoMetadataSpacing);
+                                          m_trackInfoMetadataSpacing, m_qualityUnverified);
     const QString sourceLine = m_currentTrack.hasServiceSource()
         ? (!m_currentTrack.sourceAttribution.trimmed().isEmpty()
                ? m_currentTrack.sourceAttribution.trimmed()

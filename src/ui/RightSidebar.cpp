@@ -313,11 +313,11 @@ void RightSidebar::setAlbumArt(const QImage &image)
     static_cast<AlbumArtView *>(m_albumArt)->setSourceImage(image);
 }
 
-void RightSidebar::setTrackInfo(const Track &track)
+void RightSidebar::setTrackInfo(const Track &track, bool qualityUnverified)
 {
     const quint64 revision = ++m_trackInfoRevision;
-    m_trackInfoPanel->setTrack(track);
-    if (m_reader == nullptr || track.path.isEmpty()) return;
+    m_trackInfoPanel->setTrack(track, qualityUnverified);
+    if (qualityUnverified || m_reader == nullptr || track.path.isEmpty()) return;
     if (m_reader->readsLocalCatalogue()) {
         if (track.localFile) {
             m_reader->localFileDetails(this, track, [this, revision](auto result) {

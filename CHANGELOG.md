@@ -76,6 +76,10 @@
 
 ### Added
 
+- The track information panel, playing track's Properties and `muzaitenctl status`
+  show **Quality unverified** when an extension cannot verify its stream.
+  Strict playback refuses the grant and explains why.
+
 - A confirmed migration selects the existing installation’s Core and History for
   ordinary desktop and CLI launches. Rollback returns both to legacy storage.
 
