@@ -32,6 +32,8 @@ public:
     MetadataView metadataView(std::string_view subject);
     MetadataView exactCatalogueMetadata(std::string_view subject,
         const musicdata::Value *preloadedEntity = nullptr);
+    PublicCatalogueDisplay publicListingCatalogueDisplay(std::string_view listingId,
+        std::string_view fallbackRecordingId = {});
     std::vector<RecordingSource> recordingSources(std::string_view recording);
     std::vector<RecordingSource> ratingFiles(std::string_view recording);
     PreferredIdentifier preferred(std::string_view subject, std::span<const std::string> namespaces,

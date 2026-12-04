@@ -5775,6 +5775,14 @@ CoreResult<MetadataView> CoreStore::metadataView(std::string_view subject, std::
     });
 }
 
+CoreResult<PublicCatalogueDisplay> CoreStore::publicListingCatalogueDisplay(std::string_view listingId,
+    std::string_view fallbackRecordingId, const CoreViewOptions &options) const
+{
+    return queryView(options, [&](CoreView &view) {
+        return view.publicListingCatalogueDisplay(listingId, fallbackRecordingId);
+    });
+}
+
 CoreResult<std::vector<RecordingSource>> CoreStore::recordingSources(std::string_view recording,
     const CoreViewOptions &options) const
 {

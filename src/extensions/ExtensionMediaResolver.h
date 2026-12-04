@@ -15,6 +15,7 @@ struct ExtensionMediaHooks {
     std::function<ServiceRouteResult(const Track &, ServiceRoutingTable::TrackUse)> routeTrack;
     std::function<QString(const Track &, const ServiceRouteResult &)> playbackWaitReason;
     std::function<QString(const ServiceRouteResult &)> routedConnection;
+    std::function<Track::PersistedDisplayFields(const Track &)> sharedExtensionDisplay;
     std::function<void(Async::RequestId)> cancel;
     std::function<bool(const QString &extensionId)> hasLeaseGrant;
     std::function<bool(const QString &extensionId)> requiresConnection;
@@ -42,6 +43,7 @@ public:
         ServiceRoutingTable::TrackUse use = ServiceRoutingTable::TrackUse::Playback) const override;
     QString playbackWaitReason(const Track &track, const ServiceRouteResult &route) const override;
     QString routedConnection(const ServiceRouteResult &route) const override;
+    std::optional<Track::PersistedDisplayFields> sharedExtensionDisplay(const Track &track) const override;
     bool requiresPlaybackAdmission(const Track &track) const override;
     void admitPlayback(const PlaybackSessionEvent &event, AdmissionDone done) override;
     bool sourceIsCurrent(const PlayableSource &source) const override;

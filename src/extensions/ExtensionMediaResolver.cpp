@@ -115,6 +115,12 @@ QString ExtensionMediaResolver::routedConnection(const ServiceRouteResult &route
     return m_hooks.routedConnection ? m_hooks.routedConnection(route) : route.connectionId;
 }
 
+std::optional<Track::PersistedDisplayFields> ExtensionMediaResolver::sharedExtensionDisplay(const Track &track) const
+{
+    if (!m_hooks.sharedExtensionDisplay) return std::nullopt;
+    return m_hooks.sharedExtensionDisplay(track);
+}
+
 Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurpose purpose, Done done)
 {
     return resolve(track, purpose, QualityPolicy{}, std::move(done));

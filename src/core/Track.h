@@ -192,17 +192,17 @@ struct Track {
             || allowedConnections.contains(extensionAccountDisplayAccount);
     }
 
-    // Single accessor for display fields leaving the live playing-row display.
-    // Private destinations (user history, scrobbles, queue snapshots, playlists, clipboard,
-    // local radio) keep masked account-provenance display fields; Shared destinations
-    // (public catalogue evidence, admission, enrichment, public caches, public sibling merges,
-    // and cross-extension or cross-account payloads) drop them on public extension listings.
+    // Display fields leaving the live playing-row display. Private destinations (user history,
+    // scrobbles, queue snapshots, playlists, clipboard, local radio) keep the row's display
+    // fields. Shared boundaries resolve extension listing rows through sharedExtensionDisplayFields
+    // using held public catalogue metadata; calling Destination::Shared directly fails closed by
+    // omitting title and duration on extension rows.
     PersistedDisplayFields persistedDisplayFields(Destination destination) const
     {
         PersistedDisplayFields out{title, artistName, albumArtistName, albumTitle, durationMs};
-        if (destination == Destination::Shared && isPublicExtensionListing()) {
-            if (extensionAccountDisplayMask & AccountDisplayTitle) out.title.clear();
-            if (extensionAccountDisplayMask & AccountDisplayDuration) out.durationMs = 0;
+        if (destination == Destination::Shared && (hasServiceSource() || !extensionListingId.isEmpty())) {
+            out.title.clear();
+            out.durationMs = 0;
         }
         return out;
     }

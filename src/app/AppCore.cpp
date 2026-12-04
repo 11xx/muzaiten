@@ -662,6 +662,10 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         m_analysisRunning = status.running;
     });
     m_extensions = new ExtensionHost(ExtensionHost::defaultPaths(m_stores.profile().root.isEmpty() ? m_stores.profile() : m_stores.runtimeProfile()), *m_state, this);
+    for (auto it = m_extensionTrackMetaCache.cbegin(); it != m_extensionTrackMetaCache.cend(); ++it) {
+        if (it.key().startsWith(QStringLiteral("ext-owner|0|")))
+            m_extensions->notePublicTrackMetadata(it.key(), it.value().title, it.value().durationMs);
+    }
     connect(m_extensions, &ExtensionHost::serviceRoutingChanged, m_player, [this] {
         if (!m_shutdownStarted) {
             if (m_queueSession) m_queueSession->serviceRoutingChanged();
@@ -6253,17 +6257,21 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
     }
     if (!isExtensionMedia(routed.path)) return;
     // Playback metadata backfill can originate from an account-authenticated stream resolution;
-    // never prime a public cache key from it, and drop account-masked display fields for Shared
-    // catalogue enrichment.
+    // never prime a public cache key from it, and resolve public catalogue enrichment display
+    // through the fail-closed Shared helper.
     if (!explicitPublicListing) {
         rememberExtensionTrackMetadata(routed);
     }
-    const auto display = routed.persistedDisplayFields(Track::Destination::Shared);
     if (!m_selectedHistory || !m_catalogueOwner || !m_extensions) return;
 
     const auto ref = MediaRef::fromUri(routed.path);
     const auto core = CoreStore::open(m_selectedHistory->corePath());
     if (!core) return;
+
+    const auto ownerForDisplay = extensionTrackOwnerKey(routed, routing.get(), &route);
+    const auto display = (explicitPublicListing || (ownerForDisplay && ownerForDisplay->isPublic()))
+        ? sharedExtensionDisplayFields(routed, &*core, routing.get(), m_extensions->publicMetadataCacheLookup())
+        : routed.persistedDisplayFields(Track::Destination::Private);
 
     const auto patchHeldIdentity = [&](const std::string &recordingId, const std::string &listingId,
                                        const std::optional<ExtensionTrackOwnerKey> &patchOwnerKey) {
@@ -6477,9 +6485,20 @@ void AppCore::rememberExtensionTrackMetadata(const Track &rawTrack)
     const auto routing = serviceRouting();
     const auto ownerKey = extensionTrackOwnerKey(rawTrack, routing.get());
     if (!ownerKey || !ownerKey->valid()) return;
-    // Never seed a public metadata cache entry from display fields carrying account provenance.
-    const auto display = rawTrack.persistedDisplayFields(
-        ownerKey->isPublic() ? Track::Destination::Shared : Track::Destination::Private);
+    // The public metadata cache is a Shared destination: title and duration come only
+    // from held public catalogue metadata via the Shared helper, never from row fields.
+    Track::PersistedDisplayFields display;
+    if (ownerKey->isPublic()) {
+        std::optional<muzaiten::domain::CoreStore> core;
+        if (m_selectedHistory) {
+            if (auto opened = muzaiten::domain::CoreStore::open(m_selectedHistory->corePath()))
+                core.emplace(std::move(*opened));
+        }
+        const auto publicLookup = m_extensions ? m_extensions->publicMetadataCacheLookup() : PublicMetadataCacheLookup{};
+        display = sharedExtensionDisplayFields(rawTrack, core ? &*core : nullptr, routing.get(), publicLookup);
+    } else {
+        display = rawTrack.persistedDisplayFields(Track::Destination::Private);
+    }
     const Track &track = rawTrack;
     const QString cacheKey = ownerKey->cacheKey();
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
@@ -6507,6 +6526,9 @@ void AppCore::rememberExtensionTrackMetadata(const Track &rawTrack)
         if (track.extensionArtworkWidth > 0) entry.artworkWidth = track.extensionArtworkWidth;
         if (track.extensionArtworkHeight > 0) entry.artworkHeight = track.extensionArtworkHeight;
         changed = true;
+    }
+    if (ownerKey->isPublic() && m_extensions && (!entry.title.isEmpty() || entry.durationMs > 0)) {
+        m_extensions->notePublicTrackMetadata(cacheKey, entry.title, entry.durationMs);
     }
     if (changed) {
         entry.updatedMs = now;

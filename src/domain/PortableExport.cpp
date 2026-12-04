@@ -4,6 +4,7 @@
 
 #include "domain/DomainCoordinator.h"
 #include "domain/CoreGraph.h"
+#include "domain/CoreViewsInternal.h"
 #include "domain/PairProtocol.h"
 #include "musicdata/ReaderRules.h"
 #include "musicdata/RecordReferences.h"
@@ -534,6 +535,63 @@ void pruneUnemittedSectionAssertions(TransformRecords &records, TransformContext
     });
 }
 
+void projectSharedExtensionDisplay(const Database &core, TransformRecords &records, TransformContext &context)
+{
+    CoreViewOptions viewOptions;
+    viewOptions.cancelled = context.options.cancelled;
+    CoreView view(core, viewOptions);
+    const auto isExtensionOnlyRecording = [&](std::string_view recordingId) {
+        if (recordingId.empty() || prefix(recordingId) != "recording" || !identityRow(core, recordingId))
+            return false;
+        const auto srcs = view.recordingSources(recordingId);
+        bool hasListing = false;
+        for (const auto &src : srcs) {
+            if (src.kind == RecordingSourceKind::File) return false;
+            if (src.kind == RecordingSourceKind::Listing) hasListing = true;
+        }
+        return hasListing;
+    };
+    const auto rewriteDisplay = [](Value &body, const PublicCatalogueDisplay &pub) {
+        auto *display = editMember(body, "display");
+        if (!display || !get<Value::Map>(display)) return;
+        if (!pub.title.empty()) setMember(*display, "title", stringValue(pub.title));
+        else eraseMember(*display, "title");
+        if (pub.durationMs > 0) setMember(*display, "duration_ms", Value{pub.durationMs});
+        else eraseMember(*display, "duration_ms");
+    };
+    for (auto &record : records) {
+        context.checkpoint();
+        if (record.kind != Occurrence && record.kind != Member) continue;
+        auto [kind, body] = decodeNamed(record.bytes, context);
+        if (kind == Occurrence) {
+            const auto boundTo = textMember(body, "bound_to");
+            const auto recording = textMember(body, "recording");
+            if (prefix(boundTo) == "file") continue;
+            std::optional<PublicCatalogueDisplay> pub;
+            if (prefix(boundTo) == "listing") {
+                pub = view.publicListingCatalogueDisplay(boundTo, recording);
+            } else if (boundTo.empty() && isExtensionOnlyRecording(recording)) {
+                pub = view.publicListingCatalogueDisplay({}, recording);
+            }
+            if (!pub) continue;
+            rewriteDisplay(body, *pub);
+        } else {
+            const auto subject = textMember(body, "subject");
+            std::optional<PublicCatalogueDisplay> pub;
+            if (prefix(subject) == "listing") {
+                pub = view.publicListingCatalogueDisplay(subject);
+            } else if (isExtensionOnlyRecording(subject)) {
+                pub = view.publicListingCatalogueDisplay({}, subject);
+            }
+            if (!pub) continue;
+            rewriteDisplay(body, *pub);
+        }
+        auto encoded = encodeNamed(kind, body);
+        if (!std::ranges::equal(encoded, record.bytes))
+            record.replace(std::move(encoded));
+    }
+}
+
 }
 
 void exportPortable(const PairedRead &read, const ExportPortable &command, const std::function<bool()> &stop)
@@ -595,6 +653,8 @@ try {
     }
 
     if (command.sharing) {
+        if (!command.includePersonal)
+            projectSharedExtensionDisplay(core, records, context);
         if (command.carrier == Carrier::Mhm) {
             for (const auto &record : records) {
                 context.checkpoint();

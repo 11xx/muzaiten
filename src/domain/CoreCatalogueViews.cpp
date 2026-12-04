@@ -509,6 +509,79 @@ MetadataView CoreView::exactCatalogueMetadata(std::string_view subject,
     return metadata({std::string(subject), {std::string(subject)}, {}}, true, preloadedEntity);
 }
 
+PublicCatalogueDisplay CoreView::publicListingCatalogueDisplay(std::string_view listingId,
+    std::string_view fallbackRecordingId)
+{
+    PublicCatalogueDisplay result;
+    std::set<std::string> recordings;
+    std::set<std::string> tracks;
+
+    const auto collectFromListing = [&](RowId listingRid) {
+        for (const auto &key : links(listingRid, "listing-of", LinkDirection::From)) {
+            if (key.state != LinkState::Accepted || !key.to) continue;
+            const auto target = publicId(db, *key.to);
+            const auto kind = prefix(target);
+            if (kind == "recording") {
+                recordings.insert(aliases(AliasRelation::SameAs, target).canonical);
+            } else if (kind == "track") {
+                tracks.insert(aliases(AliasRelation::SameAs, target).canonical);
+                for (const auto &play : links(*key.to, "plays-recording", LinkDirection::From)) {
+                    if (play.state != LinkState::Accepted || !play.to) continue;
+                    const auto rec = publicId(db, *play.to);
+                    if (prefix(rec) == "recording")
+                        recordings.insert(aliases(AliasRelation::SameAs, rec).canonical);
+                }
+            }
+        }
+    };
+
+    if (!listingId.empty()) {
+        if (prefix(listingId) != "listing") return result;
+        const auto listingBody = entity(listingId);
+        if (!listingBody || textMember(*listingBody, "scope") != "public") return result;
+        const auto listingRid = identityRow(db, listingId);
+        if (!listingRid) return result;
+        collectFromListing(*listingRid);
+        if (recordings.size() > 1) return result;
+        if (recordings.empty() && !fallbackRecordingId.empty() && prefix(fallbackRecordingId) == "recording"
+            && identityRow(db, fallbackRecordingId)) {
+            recordings.insert(aliases(AliasRelation::SameAs, fallbackRecordingId).canonical);
+        }
+    } else if (!fallbackRecordingId.empty() && prefix(fallbackRecordingId) == "recording"
+               && identityRow(db, fallbackRecordingId)) {
+        const auto &group = aliases(AliasRelation::SameAs, fallbackRecordingId);
+        const auto srcs = sources(group, playTracks(group));
+        const bool hasPublicListing = std::ranges::any_of(srcs, [](const RecordingSource &src) {
+            return src.kind == RecordingSourceKind::Listing && !src.privateSource;
+        });
+        if (!hasPublicListing) return result;
+        recordings.insert(group.canonical);
+    } else {
+        return result;
+    }
+
+    const auto extractFrom = [&](std::string_view subject) {
+        const auto meta = metadata(aliases(AliasRelation::SameAs, subject), /*catalogueOnly=*/true);
+        if (!meta.observations.empty()) result.hasCatalogueMetadata = true;
+        for (const auto &field : meta.fields) {
+            if (field.basis != MetadataBasis::Observation) continue;
+            if (field.name == "title" && result.title.empty()) {
+                if (const auto *val = get<std::string>(&field.value); val && !val->empty())
+                    result.title = *val;
+            } else if (field.name == "duration_ms" && result.durationMs == 0) {
+                if (const auto *val = get<std::uint64_t>(&field.value); val && *val > 0)
+                    result.durationMs = *val;
+            }
+        }
+    };
+
+    if (recordings.size() == 1)
+        extractFrom(*recordings.begin());
+    if ((result.title.empty() || result.durationMs == 0) && tracks.size() == 1)
+        extractFrom(*tracks.begin());
+    return result;
+}
+
 const AliasGroup &CoreView::sourceGroup(std::string_view recording)
 {
     checkIdentity(recording, "recording");

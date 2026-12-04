@@ -1,20 +1,25 @@
 #pragma once
 
 #include "core/MediaRef.h"
+#include "core/Track.h"
 #include "extensions/CatalogueObservation.h"
 #include "extensions/ExtensionTypes.h"
 
 #include <QHash>
 #include <QMetaType>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 
-struct Track;
-namespace muzaiten::domain { class CoreStore; }
+namespace muzaiten::domain {
+class CoreStore;
+struct CoreViewOptions;
+}
 
 struct ExtensionRouteEntry {
     QString id;
@@ -240,5 +245,38 @@ std::optional<std::string> resolveCatalogueItemObservation(
     const ExtensionCatalogue::Item &item,
     muzaiten::musicdata::RecordKind recordKind,
     bool *collisionRefused = nullptr);
+
+struct PublicExtensionMetadata {
+    QString title;
+    qint64 durationMs = 0;
+    bool found = false;
+};
+
+using PublicMetadataCacheLookup = std::function<std::optional<PublicExtensionMetadata>(const Track &)>;
+
+// Fail-closed Shared display helper for extension listing rows.
+// Title and duration come only from held public catalogue metadata (Core public
+// catalogue-metadata/1, checked public catalogue provenance, or the public metadata cache),
+// never from the row's own display fields. When none is held, title is empty and durationMs is 0.
+Track::PersistedDisplayFields sharedExtensionDisplayFields(
+    const Track &track,
+    const muzaiten::domain::CoreStore *core,
+    const ServiceRoutingTable *routing,
+    const PublicMetadataCacheLookup &publicCacheLookup = {},
+    const muzaiten::domain::CoreViewOptions *viewOptions = nullptr);
+
+// Extension-facing display policy for reads targeted at (extensionId, connectionId).
+// Non-extension rows and account-scoped rows owned by the caller keep their private display.
+// Public extension listings keep private display only when the mask is intact and the caller
+// is the exact supplier; all other reads take sharedExtensionDisplayFields.
+Track::PersistedDisplayFields extensionFacingDisplayFields(
+    const Track &track,
+    const QString &extensionId,
+    const QString &connectionId,
+    const QSet<QString> &allowedConnections,
+    const muzaiten::domain::CoreStore *core,
+    const ServiceRoutingTable *routing,
+    const PublicMetadataCacheLookup &publicCacheLookup = {},
+    const muzaiten::domain::CoreViewOptions *viewOptions = nullptr);
 
 Q_DECLARE_METATYPE(std::shared_ptr<const ServiceRoutingTable>)

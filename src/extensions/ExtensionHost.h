@@ -94,6 +94,9 @@ public:
     QString activeConnectionId(const QString &extensionId) const;
     ExtensionRadioSeed radioSeedFromTrack(const QString &extensionId, const Track &seedTrack,
                                           const QString &accountPin = {}) const;
+    Track::PersistedDisplayFields sharedExtensionDisplay(const Track &track) const;
+    PublicMetadataCacheLookup publicMetadataCacheLookup() const;
+    void notePublicTrackMetadata(const QString &ownerCacheKey, const QString &title, qint64 durationMs);
     Async::RequestId startExtensionRadio(const QString &id, const ExtensionRadioSeed &seed, const QString &chip,
                                          std::function<void(Async::Result<ExtensionRadioPage>)> done,
                                          const QString &accountPin = {});

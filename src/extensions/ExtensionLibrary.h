@@ -82,7 +82,8 @@ std::expected<ReadResponse, QString> executeRead(const muzaiten::domain::CorePat
                                                  bool allowFileLocators,
                                                  const QVector<Track> &liveQueueFallback,
                                                  const std::function<bool()> &cancelled,
-                                                 std::shared_ptr<const ServiceRoutingTable> routing = {});
+                                                 std::shared_ptr<const ServiceRoutingTable> routing = {},
+                                                 PublicMetadataCacheLookup publicCacheLookup = {});
 
 std::expected<ParsedCommand, QString> parseCommandRequest(const QString &extensionId,
                                                           const QString &connectionId,

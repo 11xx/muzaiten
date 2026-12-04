@@ -2230,8 +2230,10 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
         const auto srcOwner = playerTrackOwnerKey(rawSrc, m_mediaResolver);
         if (!dstOwner || !srcOwner || *dstOwner != *srcOwner) return false;
         if (!dstOwner->isPublic() && hasExplicitAccountPin(dst) != hasExplicitAccountPin(rawSrc)) return false;
-        const auto srcDisplay = rawSrc.persistedDisplayFields(
-            dstOwner->isPublic() ? Track::Destination::Shared : Track::Destination::Private);
+        const auto srcDisplay = dstOwner->isPublic()
+            ? (m_mediaResolver ? m_mediaResolver->sharedExtensionDisplay(rawSrc) : std::nullopt)
+                .value_or(rawSrc.persistedDisplayFields(Track::Destination::Shared))
+            : rawSrc.persistedDisplayFields(Track::Destination::Private);
         const Track &src = rawSrc;
         bool changed = false;
         if ((dst.title.isEmpty() || (dst.extensionAccountDisplayMask & Track::AccountDisplayTitle))

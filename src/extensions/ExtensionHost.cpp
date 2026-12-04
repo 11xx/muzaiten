@@ -30,6 +30,8 @@
 #include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QPointer>
 #include <QPromise>
 #include <QRegularExpression>
@@ -382,6 +384,12 @@ public:
     QHash<Async::RequestId, ArtworkPending> artwork;
     QPointer<muzaiten::domain::DomainCoordinator> catalogueOwner;
     ExtensionQueueBridge queueBridge;
+    struct PublicCacheState {
+        mutable QMutex mutex;
+        QHash<QString, PublicExtensionMetadata> checkedByOwnerKey;
+        QHash<QString, PublicExtensionMetadata> cachedByOwnerKey;
+    };
+    std::shared_ptr<PublicCacheState> publicCache = std::make_shared<PublicCacheState>();
     QThreadPool artworkWorker;
     std::shared_ptr<LibraryReadJob> libraryRead;
     quint64 nextNavigation = 0;
@@ -414,6 +422,9 @@ public:
               },
               .routedConnection = [this](const ServiceRouteResult &route) {
                   return q->serviceRouting()->artworkConnection(route);
+              },
+              .sharedExtensionDisplay = [this](const Track &track) {
+                  return q->sharedExtensionDisplay(track);
               },
               .cancel = [this](auto id) { cancel(id); },
               .hasLeaseGrant = [this](const QString &id) {
@@ -1110,6 +1121,56 @@ public:
         }
         return true;
     }
+    void clearCheckedProvenance(Entry &entry)
+    {
+        if (entry.publicProvenance.isEmpty()) return;
+        {
+            QMutexLocker lock(&publicCache->mutex);
+            for (auto it = entry.publicProvenance.cbegin(); it != entry.publicProvenance.cend(); ++it)
+                publicCache->checkedByOwnerKey.remove(it.key().cacheKey());
+        }
+        entry.publicProvenance.clear();
+        entry.publicProvenanceOrder.clear();
+    }
+    PublicMetadataCacheLookup makePublicCacheLookup(std::shared_ptr<const ServiceRoutingTable> routing) const
+    {
+        return [state = publicCache, routing = std::move(routing)](const Track &track) -> std::optional<PublicExtensionMetadata> {
+            if (track.extensionListing && track.extensionListing->accountScoped) return std::nullopt;
+            QStringList ownerKeys;
+            if (const auto ref = MediaRef::fromUri(track.path); ref && !ref->extensionId.isEmpty() && !ref->item.isEmpty()) {
+                ownerKeys.append(ExtensionTrackOwnerKey{
+                    ref->toUri(), ExtensionCatalogue::ObservationScope::Public, ref->extensionId, {}}.cacheKey());
+            }
+            if (routing && track.extensionListing && !track.extensionListing->accountScoped
+                && !track.extensionListing->service.isEmpty() && !track.extensionListing->key.isEmpty()) {
+                for (const auto &prov : routing->eligibleProviders(track.extensionListing->service)) {
+                    const QString uri = MediaRef{prov.id, track.extensionListing->key}.toUri();
+                    const QString key = ExtensionTrackOwnerKey{
+                        uri, ExtensionCatalogue::ObservationScope::Public, prov.id, {}}.cacheKey();
+                    if (!ownerKeys.contains(key)) ownerKeys.append(key);
+                }
+            }
+            if (ownerKeys.isEmpty()) return std::nullopt;
+            PublicExtensionMetadata out;
+            QMutexLocker lock(&state->mutex);
+            const auto merge = [&](const QHash<QString, PublicExtensionMetadata> &map) {
+                for (const QString &key : ownerKeys) {
+                    if (const auto it = map.constFind(key); it != map.cend()) {
+                        if (out.title.isEmpty() && !it->title.isEmpty()) out.title = it->title;
+                        if (out.durationMs <= 0 && it->durationMs > 0) out.durationMs = it->durationMs;
+                        out.found |= it->found;
+                    }
+                }
+            };
+            merge(state->checkedByOwnerKey);
+            if (out.title.isEmpty() || out.durationMs <= 0)
+                merge(state->cachedByOwnerKey);
+            if (!out.found && out.title.isEmpty() && out.durationMs <= 0)
+                return std::nullopt;
+            out.found = true;
+            return out;
+        };
+    }
     void requestLibraryRead(Entry &entry, quint64 generation, const QJsonObject &params,
                             const std::shared_ptr<ExtensionProcess::Incoming> &incoming,
                             ExtensionProcess::IncomingReply reply)
@@ -1155,14 +1216,16 @@ public:
 
         const auto corePath = catalogueOwner->ratingCorePath();
         const auto routing = q->serviceRouting();
+        const auto publicLookup = makePublicCacheLookup(routing);
         const QString id = entry.manifest.status.id;
         entry.idleSince = now();
         const QDeadlineTimer deadline(750, Qt::PreciseTimer);
         const auto job = libraryRead = entry.libraryRead = std::make_shared<LibraryReadJob>(
             [corePath, id, connId, request = *parsed, position, allowFileLocators,
-             liveQueue = std::move(liveQueue), routing, incoming, deadline](const std::atomic_bool &permit) {
+             liveQueue = std::move(liveQueue), routing, publicLookup, incoming, deadline](const std::atomic_bool &permit) {
                 return ExtensionLibrary::executeRead(corePath, id, connId, request, position, allowFileLocators,
-                    liveQueue, [&] { return !permit || !incoming->active() || deadline.hasExpired(); }, routing);
+                    liveQueue, [&] { return !permit || !incoming->active() || deadline.hasExpired(); },
+                    routing, publicLookup);
             });
         incoming->onRetired = [weak = std::weak_ptr(job)] {
             if (const auto active = weak.lock()) active->cancel();
@@ -2060,8 +2123,18 @@ public:
                     while (entry->publicProvenanceOrder.size() >= maxProvenanceEntries) {
                         const ExtensionTrackOwnerKey evicted = entry->publicProvenanceOrder.takeFirst();
                         entry->publicProvenance.remove(evicted);
+                        QMutexLocker lock(&publicCache->mutex);
+                        publicCache->checkedByOwnerKey.remove(evicted.cacheKey());
                     }
                     entry->publicProvenanceOrder.append(key);
+                }
+                {
+                    QMutexLocker lock(&publicCache->mutex);
+                    publicCache->checkedByOwnerKey.insert(key.cacheKey(), PublicExtensionMetadata{
+                        prov.title,
+                        prov.durationMs ? static_cast<qint64>(*prov.durationMs) : 0,
+                        true,
+                    });
                 }
                 entry->publicProvenance.insert(key, std::move(prov));
             };
@@ -3212,8 +3285,7 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
             d->error = QStringLiteral("Cannot save extension approval"); return false;
         }
         d->invalidateCatalogue(*entry, u"capability_denied"_s);
-        entry->publicProvenance.clear();
-        entry->publicProvenanceOrder.clear();
+        d->clearCheckedProvenance(*entry);
         entry->approval = std::move(approval);
         const auto backlog = entry->manifest.status.outboxBacklog;
         const auto oldest = entry->manifest.status.oldestUnackedMs;
@@ -3254,8 +3326,7 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
             if (d->requests.value(reqId) == id) d->cancel(reqId);
         }
         d->invalidateCatalogue(*entry, u"capability_denied"_s);
-        entry->publicProvenance.clear();
-        entry->publicProvenanceOrder.clear();
+        d->clearCheckedProvenance(*entry);
         entry->approval = std::move(approval);
         entry->enabled = false;
         entry->manifest.status.granted.clear();
@@ -3388,8 +3459,7 @@ void ExtensionHost::approveUpdate(const QString &id, const QStringList &optional
                 }
                 e->connections = std::move(rows);
                 d->invalidateCatalogue(*e, u"capability_denied"_s);
-                e->publicProvenance.clear();
-                e->publicProvenanceOrder.clear();
+                d->clearCheckedProvenance(*e);
                 e->approval = std::move(approval);
                 const auto backlog = e->manifest.status.outboxBacklog;
                 const auto oldest = e->manifest.status.oldestUnackedMs;
@@ -3941,6 +4011,34 @@ QString ExtensionHost::activeConnectionId(const QString &extensionId) const
     return entry->binding->id;
 }
 
+Track::PersistedDisplayFields ExtensionHost::sharedExtensionDisplay(const Track &track) const
+{
+    const auto routing = serviceRouting();
+    std::optional<muzaiten::domain::CoreStore> core;
+    if (d->catalogueOwner) {
+        if (auto opened = muzaiten::domain::CoreStore::open(d->catalogueOwner->ratingCorePath()))
+            core.emplace(std::move(*opened));
+    }
+    return sharedExtensionDisplayFields(track, core ? &*core : nullptr, routing.get(),
+                                        d->makePublicCacheLookup(routing));
+}
+
+PublicMetadataCacheLookup ExtensionHost::publicMetadataCacheLookup() const
+{
+    return d->makePublicCacheLookup(serviceRouting());
+}
+
+void ExtensionHost::notePublicTrackMetadata(const QString &ownerCacheKey, const QString &title, qint64 durationMs)
+{
+    if (!ownerCacheKey.startsWith(QStringLiteral("ext-owner|0|"))) return;
+    if (title.isEmpty() && durationMs <= 0) return;
+    QMutexLocker lock(&d->publicCache->mutex);
+    auto &entry = d->publicCache->cachedByOwnerKey[ownerCacheKey];
+    if (entry.title.isEmpty() && !title.isEmpty()) entry.title = title;
+    if (entry.durationMs <= 0 && durationMs > 0) entry.durationMs = durationMs;
+    entry.found = true;
+}
+
 ExtensionRadioSeed ExtensionHost::radioSeedFromTrack(const QString &extensionId, const Track &seedTrack,
                                                      const QString &accountPin) const
 {
@@ -3955,12 +4053,18 @@ ExtensionRadioSeed ExtensionHost::radioSeedFromTrack(const QString &extensionId,
             if (!cid.isEmpty()) allowedConnections.insert(cid);
         }
     }
-    const bool sameSupplier = seedTrack.accountDisplaySuppliedBy(extensionId, targetConn, allowedConnections);
-    const auto display = seedTrack.persistedDisplayFields(
-        sameSupplier ? Track::Destination::Private : Track::Destination::Shared);
+    std::optional<muzaiten::domain::CoreStore> core;
+    if (d->catalogueOwner) {
+        if (auto opened = muzaiten::domain::CoreStore::open(d->catalogueOwner->ratingCorePath()))
+            core.emplace(std::move(*opened));
+    }
+    const auto display = extensionFacingDisplayFields(
+        seedTrack, extensionId, targetConn, allowedConnections,
+        core ? &*core : nullptr, routing.get(), d->makePublicCacheLookup(routing));
+    const bool isExtensionRow = seedTrack.hasServiceSource() || !seedTrack.extensionListingId.isEmpty();
     ExtensionRadioSeed seed;
     seed.kind = QStringLiteral("track");
-    seed.title = display.title.isEmpty() ? seedTrack.filename : display.title;
+    seed.title = (!isExtensionRow && display.title.isEmpty()) ? seedTrack.filename : display.title;
     seed.artist = display.artistName.isEmpty() ? display.albumArtistName : display.artistName;
     seed.album = display.albumTitle;
     seed.durationMs = display.durationMs;
@@ -4302,7 +4406,32 @@ ExtensionHost::prepareExtensionTrackObservation(const Track &track) const
             item.fields.identifiers = std::move(ids);
         }
     } else {
-        const auto display = track.persistedDisplayFields(Track::Destination::Shared);
+        Track::PersistedDisplayFields display;
+        if (scope == ObservationScope::Public) {
+            // Public evidence (including direct-registered-tuple admission) takes title and
+            // duration strictly from held public metadata via the Shared helper.
+            display = sharedExtensionDisplay(track);
+        } else if (track.isPublicExtensionListing()) {
+            QSet<QString> allowedConnections;
+            if (!account.isEmpty() && account != extensionOwnerAccountToken)
+                allowedConnections.insert(account);
+            if (ext && ext->activeConnectionId == account) {
+                if (!ext->activeAccountId.isEmpty()) allowedConnections.insert(ext->activeAccountId);
+                for (const QString &cid : ext->activeAccountConnectionIds) {
+                    if (!cid.isEmpty()) allowedConnections.insert(cid);
+                }
+            }
+            std::optional<muzaiten::domain::CoreStore> core;
+            if (d->catalogueOwner) {
+                if (auto opened = muzaiten::domain::CoreStore::open(d->catalogueOwner->ratingCorePath()))
+                    core.emplace(std::move(*opened));
+            }
+            display = extensionFacingDisplayFields(
+                track, ref->extensionId, account, allowedConnections,
+                core ? &*core : nullptr, routing.get(), d->makePublicCacheLookup(routing));
+        } else {
+            display = track.persistedDisplayFields(Track::Destination::Private);
+        }
         const QString title = plainText(display.title);
         item.fields.title = title.isEmpty() ? ref->item : title;
         if (display.durationMs > 0) item.fields.durationMs = static_cast<quint64>(display.durationMs);

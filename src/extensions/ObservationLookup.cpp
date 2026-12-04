@@ -433,3 +433,212 @@ std::optional<std::string> resolveCatalogueItemObservation(
     }
     return directAccount;
 }
+
+Track::PersistedDisplayFields sharedExtensionDisplayFields(
+    const Track &track,
+    const muzaiten::domain::CoreStore *core,
+    const ServiceRoutingTable *routing,
+    const PublicMetadataCacheLookup &publicCacheLookup,
+    const muzaiten::domain::CoreViewOptions *viewOptions)
+{
+    using namespace ExtensionCatalogue;
+    using namespace muzaiten::domain;
+    using muzaiten::musicdata::RecordKind;
+
+    Track::PersistedDisplayFields out = track.persistedDisplayFields(Track::Destination::Private);
+    if (!track.hasServiceSource() && track.extensionListingId.isEmpty())
+        return out;
+
+    // Shared boundaries never read title or duration from the row's own display fields.
+    out.title.clear();
+    out.durationMs = 0;
+
+    if (track.extensionListing && track.extensionListing->accountScoped)
+        return out;
+
+    const CoreViewOptions effectiveOptions = viewOptions ? *viewOptions : CoreViewOptions{};
+    const std::string fallbackRec = (track.localCatalogue && !track.localCatalogue->recording.isEmpty())
+        ? track.localCatalogue->recording.toStdString()
+        : std::string{};
+
+    std::string publicListingId;
+    bool resolvedAccountScoped = false;
+    if (core) {
+        if (!track.extensionListingId.isEmpty()) {
+            const std::string candidate = track.extensionListingId.toStdString();
+            if (const auto held = core->find(candidate); held && *held && (*held)->kind == "listing") {
+                try {
+                    const auto body = muzaiten::musicdata::decodeRecord((*held)->body);
+                    if (muzaiten::musicdata::textMember(body, "scope") == "public")
+                        publicListingId = candidate;
+                    else
+                        resolvedAccountScoped = true;
+                } catch (const muzaiten::musicdata::CodecError &) {
+                }
+            }
+        }
+        if (resolvedAccountScoped) return out;
+
+        std::string resolvedRecId = fallbackRec;
+        if (publicListingId.empty() && routing
+            && (track.isPublicExtensionListing() || track.extensionConnectionId.isEmpty())) {
+            auto ref = MediaRef::fromUri(track.path);
+            if (!ref) {
+                const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
+                if (route.status == ServiceRouteResult::Status::Routed)
+                    ref = MediaRef::fromUri(route.uri);
+            }
+            if (ref && !ref->extensionId.isEmpty() && !ref->item.isEmpty()) {
+                const auto refs = routing->derivePlaybackRefs(ref->extensionId, ref->item);
+                if (effectiveExtensionScope(*routing, ref->extensionId, ReportedScope::Public,
+                                            refs.subjectRef, refs.listingRef.service)
+                    == ObservationScope::Public) {
+                    const auto lstObs = core->observationIdentity(
+                        ObservationIdentity::publicCoordinate(refs.listingRef, RecordKind::Listing));
+                    if (lstObs && *lstObs && !(*lstObs)->empty())
+                        publicListingId = **lstObs;
+                    if (resolvedRecId.empty()) {
+                        const auto recObs = core->observationIdentity(
+                            ObservationIdentity::publicCoordinate(refs.subjectRef, RecordKind::Recording));
+                        if (recObs && *recObs && !(*recObs)->empty())
+                            resolvedRecId = **recObs;
+                    }
+                }
+            }
+        }
+        if (!publicListingId.empty()) {
+            if (const auto pub = core->publicListingCatalogueDisplay(publicListingId, resolvedRecId, effectiveOptions);
+                pub && (pub->hasCatalogueMetadata || !pub->title.empty() || pub->durationMs > 0)) {
+                out.title = QString::fromStdString(pub->title);
+                out.durationMs = static_cast<qint64>(pub->durationMs);
+                if (!out.title.isEmpty() && out.durationMs > 0)
+                    return out;
+            }
+        }
+    }
+
+    const bool knownPublic = track.isPublicExtensionListing() || !publicListingId.empty();
+    if (publicCacheLookup && (knownPublic || track.extensionConnectionId.isEmpty())) {
+        if (const auto cached = publicCacheLookup(track); cached && cached->found) {
+            if (out.title.isEmpty() && !cached->title.isEmpty())
+                out.title = cached->title;
+            if (out.durationMs <= 0 && cached->durationMs > 0)
+                out.durationMs = cached->durationMs;
+        }
+    }
+    return out;
+}
+
+Track::PersistedDisplayFields extensionFacingDisplayFields(
+    const Track &track,
+    const QString &extensionId,
+    const QString &connectionId,
+    const QSet<QString> &allowedConnections,
+    const muzaiten::domain::CoreStore *core,
+    const ServiceRoutingTable *routing,
+    const PublicMetadataCacheLookup &publicCacheLookup,
+    const muzaiten::domain::CoreViewOptions *viewOptions)
+{
+    using namespace ExtensionCatalogue;
+    using namespace muzaiten::domain;
+
+    if (!track.hasServiceSource() && track.extensionListingId.isEmpty())
+        return track.persistedDisplayFields(Track::Destination::Private);
+
+    const auto connMatches = [&](const QString &candidate) {
+        if (candidate.isEmpty()) return connectionId.isEmpty();
+        return candidate == connectionId || allowedConnections.contains(candidate);
+    };
+
+    const auto extEntry = routing ? routing->extension(extensionId) : std::nullopt;
+    const bool connectionlessCaller = extEntry ? !extEntry->hasAccountConnections() : connectionId.isEmpty();
+
+    bool isPublicListing = false;
+    bool isOwnedAccountRow = false;
+    if (core && !track.extensionListingId.isEmpty()) {
+        const std::string listingId = track.extensionListingId.toStdString();
+        if (const auto held = core->find(listingId); held && *held && (*held)->kind == "listing") {
+            try {
+                const auto body = muzaiten::musicdata::decodeRecord((*held)->body);
+                const auto scope = muzaiten::musicdata::textMember(body, "scope");
+                if (scope == "public") {
+                    isPublicListing = true;
+                } else if (scope == "account") {
+                    std::vector<std::string> allowedServices;
+                    if (routing) {
+                        for (const QString &svc : routing->declaredServices(extensionId))
+                            allowedServices.push_back(svc.toStdString());
+                    }
+                    const std::string ext = extensionId.toStdString();
+                    const auto checkOwner = [&](const QString &conn) {
+                        const auto owned = core->ownsListing(ext, conn.toStdString(), listingId, allowedServices);
+                        return owned && *owned;
+                    };
+                    if (!connectionId.isEmpty() && checkOwner(connectionId)) {
+                        isOwnedAccountRow = true;
+                    } else if (connectionId.isEmpty() && connectionlessCaller && checkOwner({})) {
+                        isOwnedAccountRow = true;
+                    } else {
+                        for (const QString &cid : allowedConnections) {
+                            if (cid != connectionId && checkOwner(cid)) {
+                                isOwnedAccountRow = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } catch (const muzaiten::musicdata::CodecError &) {
+            }
+        }
+    }
+
+    if (!isPublicListing && !isOwnedAccountRow) {
+        if (track.extensionListing) {
+            if (!track.extensionListing->accountScoped) {
+                isPublicListing = true;
+            } else {
+                const QString &ownerExt = track.extensionListing->ownerExtension;
+                const QString &ownerAcct = track.extensionListing->ownerAccount;
+                const auto ref = MediaRef::fromUri(track.path);
+                const bool extMatches = ownerExt.isEmpty()
+                    ? (ref && ref->extensionId == extensionId)
+                    : (ownerExt == extensionId);
+                if (extMatches) {
+                    if (ownerAcct == extensionOwnerAccountToken) {
+                        isOwnedAccountRow = connectionlessCaller;
+                    } else if (!ownerAcct.isEmpty() && ownerAcct != QLatin1String("media")) {
+                        isOwnedAccountRow = connMatches(ownerAcct);
+                    } else if (!track.extensionConnectionId.isEmpty()) {
+                        isOwnedAccountRow = connMatches(track.extensionConnectionId);
+                    } else {
+                        isOwnedAccountRow = connectionlessCaller;
+                    }
+                }
+            }
+        } else {
+            const auto ref = MediaRef::fromUri(track.path);
+            if (ref && ref->extensionId == extensionId) {
+                if (!track.extensionConnectionId.isEmpty()
+                    && track.extensionConnectionId != extensionOwnerAccountToken) {
+                    isOwnedAccountRow = connMatches(track.extensionConnectionId);
+                } else if (track.extensionConnectionId.isEmpty() && connectionlessCaller) {
+                    isOwnedAccountRow = true;
+                } else if (track.extensionConnectionId.isEmpty()) {
+                    isPublicListing = true;
+                }
+            } else {
+                isPublicListing = true;
+            }
+        }
+    }
+
+    if (isOwnedAccountRow)
+        return track.persistedDisplayFields(Track::Destination::Private);
+
+    if (isPublicListing && track.hasAccountDisplayMetadata()
+        && track.accountDisplaySuppliedBy(extensionId, connectionId, allowedConnections)) {
+        return track.persistedDisplayFields(Track::Destination::Private);
+    }
+
+    return sharedExtensionDisplayFields(track, core, routing, publicCacheLookup, viewOptions);
+}

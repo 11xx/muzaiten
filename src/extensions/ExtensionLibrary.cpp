@@ -197,7 +197,10 @@ CoreResult<bool> ownsOccurrence(const QString &extensionId, const QString &conne
 CoreResult<QJsonObject> occurrenceJsonFromCore(const CorePlaylistOccurrence &row, const QString &extensionId,
                                    const QString &connectionId, const QSet<QString> &allowedConnections,
                                    std::span<const std::string> allowedServices,
-                                   const CoreStore &core)
+                                   const ServiceRoutingTable *routing,
+                                   const CoreStore &core,
+                                   const CoreViewOptions &viewOptions,
+                                   const PublicMetadataCacheLookup &publicCacheLookup)
 {
     const Value &body = row.body;
     const Value *qFields = member(member(member(body, "extensions"), "org.muzaiten"), "queue");
@@ -242,20 +245,27 @@ CoreResult<QJsonObject> occurrenceJsonFromCore(const CorePlaylistOccurrence &row
     const Value *display = member(body, "display");
     const auto *durationPtr = get<std::uint64_t>(member(display, "duration_ms"));
     Track displayTrack;
+    displayTrack.path = !mediaUri.isEmpty()
+        ? mediaUri
+        : (!itemId.isEmpty() ? MediaRef{extField.isEmpty() ? extensionId : extField, itemId}.toUri() : QString{});
     displayTrack.title = coreText(display, "title");
     displayTrack.artistName = coreText(display, "artist");
     displayTrack.albumTitle = coreText(display, "album");
     if (durationPtr) displayTrack.durationMs = static_cast<qint64>(*durationPtr);
+    displayTrack.extensionListingId = effectiveListing;
+    displayTrack.extensionConnectionId = connField;
+    if (!recording.isEmpty()) {
+        displayTrack.localCatalogue.emplace();
+        displayTrack.localCatalogue->recording = recording;
+    }
     if (const auto *maskPtr = hintUint("account_display_mask"); maskPtr && *maskPtr != 0) {
-        displayTrack.extensionListing.emplace();
-        displayTrack.extensionListing->accountScoped = false;
         displayTrack.extensionAccountDisplayMask = static_cast<quint32>(*maskPtr);
         displayTrack.extensionAccountDisplayExtension = hintText("account_display_extension");
         displayTrack.extensionAccountDisplayAccount = hintText("account_display_account");
     }
-    const bool sameSupplier = displayTrack.accountDisplaySuppliedBy(extensionId, connectionId, allowedConnections);
-    const auto safeDisplay = displayTrack.persistedDisplayFields(
-        sameSupplier ? Track::Destination::Private : Track::Destination::Shared);
+    const auto safeDisplay = extensionFacingDisplayFields(
+        displayTrack, extensionId, connectionId, allowedConnections,
+        &core, routing, publicCacheLookup, &viewOptions);
     QJsonObject entry{
         {u"occurrence"_s, id},
         {u"position"_s, static_cast<qint64>(row.place)},
@@ -263,7 +273,7 @@ CoreResult<QJsonObject> occurrenceJsonFromCore(const CorePlaylistOccurrence &row
         {u"artist"_s, safeDisplay.artistName},
         {u"album"_s, safeDisplay.albumTitle},
     };
-    if (durationPtr)
+    if (durationPtr || safeDisplay.durationMs > 0)
         entry.insert(u"duration_ms"_s, safeDisplay.durationMs);
     if (!recording.isEmpty()) entry.insert(u"recording"_s, recording);
     if (!effectiveListing.isEmpty()) entry.insert(u"listing"_s, effectiveListing);
@@ -287,7 +297,9 @@ CoreResult<QJsonObject> occurrenceJsonFromCore(const CorePlaylistOccurrence &row
 CoreResult<QJsonObject> occurrenceJsonFromTrack(const Track &track, qsizetype position, const QString &extensionId,
                                     const QString &connectionId, const QSet<QString> &allowedConnections,
                                     std::span<const std::string> allowedServices,
-                                    const ServiceRoutingTable *routing, const CoreStore &core)
+                                    const ServiceRoutingTable *routing, const CoreStore &core,
+                                    const CoreViewOptions &viewOptions,
+                                    const PublicMetadataCacheLookup &publicCacheLookup)
 {
     std::optional<MediaRef> ref;
     QString rowExtension;
@@ -310,9 +322,9 @@ CoreResult<QJsonObject> occurrenceJsonFromTrack(const Track &track, qsizetype po
         rowExtension, rowConnection, track.extensionListingId, core);
     if (!owned) return std::unexpected(owned.error());
     if (!*owned) return {};
-    const bool sameSupplier = track.accountDisplaySuppliedBy(extensionId, connectionId, allowedConnections);
-    const auto display = track.persistedDisplayFields(
-        sameSupplier ? Track::Destination::Private : Track::Destination::Shared);
+    const auto display = extensionFacingDisplayFields(
+        track, extensionId, connectionId, allowedConnections,
+        &core, routing, publicCacheLookup, &viewOptions);
     QJsonObject entry{
         {u"occurrence"_s, track.queueOccurrenceId},
         {u"position"_s, static_cast<qint64>(position)},
@@ -439,7 +451,8 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
                                                  ReadPosition position, bool allowFileLocators,
                                                  const QVector<Track> &liveQueueFallback,
                                                  const std::function<bool()> &cancelled,
-                                                 std::shared_ptr<const ServiceRoutingTable> routing)
+                                                 std::shared_ptr<const ServiceRoutingTable> routing,
+                                                 PublicMetadataCacheLookup publicCacheLookup)
 {
     constexpr int listingWindow = 32;
     constexpr int queueWindow = 128;
@@ -503,7 +516,8 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
             for (const auto &row : **page) {
                 if (cancelled()) return std::unexpected(u"canceled"_s);
                 if (++visited > queueWindow) return continuation();
-                auto item = occurrenceJsonFromCore(row, extensionId, connectionId, allowedConnections, allowedServices, *core);
+                auto item = occurrenceJsonFromCore(row, extensionId, connectionId, allowedConnections, allowedServices,
+                                                   routing.get(), *core, options, publicCacheLookup);
                 if (!item) return std::unexpected(readError(item.error()));
                 if (!item->isEmpty() && !append(std::move(*item))) return continuation();
                 response.next.queuePlace = row.place + 1;
@@ -513,7 +527,8 @@ std::expected<ReadResponse, QString> executeRead(const CorePath &corePath, const
             for (auto i = position.queuePlace; i < end; ++i) {
                 if (cancelled()) return std::unexpected(u"canceled"_s);
                 auto item = occurrenceJsonFromTrack(liveQueueFallback.at(i), i, extensionId, connectionId,
-                                                    allowedConnections, allowedServices, routing.get(), *core);
+                                                    allowedConnections, allowedServices, routing.get(), *core,
+                                                    options, publicCacheLookup);
                 if (!item) return std::unexpected(readError(item.error()));
                 if (!item->isEmpty() && !append(std::move(*item))) return continuation();
                 response.next.queuePlace = i + 1;

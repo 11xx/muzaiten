@@ -8699,9 +8699,9 @@ for raw in sys.stdin:
             QVERIFY(!privIsrcLinks || (privIsrcLinks->matches.empty() && privIsrcLinks->candidates.empty()));
         }
 
-        // 3. Hydrating a fresh public track must not read account-primed cache entries, and playing a public
-        //    track through an authenticated media.resolve must not prime the public metadata cache with
-        //    account-only playback fields.
+        // 3. Hydrating a fresh public track takes only held public catalogue metadata (never
+        //    account-primed cache entries), and playing a public track through an authenticated
+        //    media.resolve must not prime the public metadata cache with account-only playback fields.
         Track freshPub;
         freshPub.path = sharedUri;
         freshPub.extensionListing = TrackListingIdentity{
@@ -8710,7 +8710,10 @@ for raw in sys.stdin:
         };
         QVector<Track> toHydrate{freshPub};
         app.hydrateExtensionTracks(toHydrate);
-        QVERIFY2(toHydrate.first().title.isEmpty(), qPrintable(toHydrate.first().title));
+        QVERIFY(toHydrate.first().title != u"Account Only Title"_s);
+        QCOMPARE(toHydrate.first().title, u"Public Checked Title"_s);
+        QVERIFY(toHydrate.first().durationMs != qint64{222000});
+        QCOMPARE(toHydrate.first().durationMs, qint64{180000});
         QVERIFY2(toHydrate.first().artistName.isEmpty(), qPrintable(toHydrate.first().artistName));
 
         QSignalSpy pubBackfilled(&player, &PlayerCore::extensionTrackMetadataBackfilled);
@@ -8745,14 +8748,17 @@ for raw in sys.stdin:
         QVERIFY(player.queue().at(1).extensionAlbumKey.isEmpty());
 
         // Requeue the backfilled playing public row and hydrate/observe it: account-provenance display
-        // fields must neither seed the public metadata cache nor reach public evidence.
+        // fields must neither seed the public metadata cache nor reach public evidence; only held
+        // public catalogue metadata may appear in the public cache.
         const Track backfilledPub = player.queue().at(0);
         QVector<Track> requeued{backfilledPub};
         app.hydrateExtensionTracks(requeued);
         QVector<Track> rehydratePub{freshPub};
         app.hydrateExtensionTracks(rehydratePub);
-        QVERIFY2(rehydratePub.first().title.isEmpty(), qPrintable(rehydratePub.first().title));
-        QCOMPARE(rehydratePub.first().durationMs, qint64{0});
+        QVERIFY(rehydratePub.first().title != u"Account Only Title"_s);
+        QCOMPARE(rehydratePub.first().title, u"Public Checked Title"_s);
+        QVERIFY(rehydratePub.first().durationMs != qint64{222000});
+        QCOMPARE(rehydratePub.first().durationMs, qint64{180000});
         QVERIFY2(rehydratePub.first().artistName.isEmpty(), qPrintable(rehydratePub.first().artistName));
 
         // 4. Observing the requeued backfilled row (and a public Track carrying account-only fields)
@@ -9969,16 +9975,19 @@ for raw in sys.stdin:
         QVERIFY(player.queue().at(1).extensionArtistKey.isEmpty());
         QVERIFY(player.queue().at(1).extensionAlbumKey.isEmpty());
 
-        // Requeue the backfilled playing row, hydrate, and observe: public cache stays empty and
-        // public evidence uses checked public facts exclusively.
+        // Requeue the backfilled playing row, hydrate, and observe: the public cache takes only
+        // held public metadata (never account-supplied title/duration), and public evidence uses
+        // checked public facts exclusively.
         const Track requeuedYtm = player.queue().at(0);
         {
             QVector<Track> hydrateRequeued{requeuedYtm};
             app.hydrateExtensionTracks(hydrateRequeued);
             QVector<Track> hydrateFresh{pubYtm};
             app.hydrateExtensionTracks(hydrateFresh);
-            QVERIFY(hydrateFresh.first().title.isEmpty());
-            QCOMPARE(hydrateFresh.first().durationMs, qint64{0});
+            QVERIFY(hydrateFresh.first().title != u"Account Resolved Title"_s);
+            QCOMPARE(hydrateFresh.first().title, u"Public Checked Title"_s);
+            QVERIFY(hydrateFresh.first().durationMs != qint64{222000});
+            QCOMPARE(hydrateFresh.first().durationMs, qint64{180000});
             QVERIFY(hydrateFresh.first().artistName.isEmpty());
         }
         {
@@ -11191,6 +11200,8 @@ for raw in sys.stdin:
 
         const QString pubSecretTitle = u"Account Leak Secret Title"_s;
         const QString pubSecretDuration = u"222000"_s;
+        const QString pubCheckedTitle = u"Public Checked Title"_s;
+        const QString pubCheckedDuration = u"180000"_s;
         const QString otherConnId = u"connection_other_account"_s;
         const QString otherExtConnId = u"connection_other_ext"_s;
         const qint64 startedAt = 1765000000;
@@ -11253,7 +11264,8 @@ for raw in sys.stdin:
         QCOMPARE(playingPub.extensionAccountDisplayAccount, conn.id);
 
         // Live-queue fallback path of ExtensionLibrary::executeRead (before saveQueueState writes Core currentQueue):
-        // same extension + same account keeps masked fields; different account or different extension drops them.
+        // same extension + same account with intact mask keeps private display; another account receives
+        // only Core's held public catalogue-metadata/1 values, never the account-supplied display.
         {
             ExtensionLibrary::ReadRequest libReq;
             libReq.query = ExtensionLibrary::ReadRequest::Query::QueueOccurrences;
@@ -11271,8 +11283,10 @@ for raw in sys.stdin:
                 player.queue(), [] { return false; }, host.serviceRouting());
             QVERIFY(otherAcctRes.has_value());
             QCOMPARE(otherAcctRes->items.size(), 1);
-            QVERIFY(otherAcctRes->items.at(0).toObject().value(u"title"_s).toString().isEmpty());
-            QCOMPARE(otherAcctRes->items.at(0).toObject().value(u"duration_ms"_s).toInteger(-1), qint64{0});
+            QVERIFY(otherAcctRes->items.at(0).toObject().value(u"title"_s).toString() != pubSecretTitle);
+            QVERIFY(otherAcctRes->items.at(0).toObject().value(u"duration_ms"_s).toInteger(-1) != qint64{222000});
+            QCOMPARE(otherAcctRes->items.at(0).toObject().value(u"title"_s).toString(), pubCheckedTitle);
+            QCOMPARE(otherAcctRes->items.at(0).toObject().value(u"duration_ms"_s).toInteger(-1), qint64{180000});
         }
 
         // Trigger a real native listen + play event on the playing public row.
@@ -11465,7 +11479,8 @@ for raw in sys.stdin:
         }
 
         // Core-backed path of ExtensionLibrary::executeRead (after saveQueueState):
-        // same extension + same account keeps masked fields; different account drops them.
+        // same extension + same account with intact mask keeps private display; another account receives
+        // only Core's held public catalogue-metadata/1 values, never the account-supplied display.
         {
             ExtensionLibrary::ReadRequest libReq;
             libReq.query = ExtensionLibrary::ReadRequest::Query::QueueOccurrences;
@@ -11483,24 +11498,84 @@ for raw in sys.stdin:
                 player.queue(), [] { return false; }, host.serviceRouting());
             QVERIFY(otherAcctRes.has_value());
             QCOMPARE(otherAcctRes->items.size(), 1);
-            QVERIFY(otherAcctRes->items.at(0).toObject().value(u"title"_s).toString().isEmpty());
-            QCOMPARE(otherAcctRes->items.at(0).toObject().value(u"duration_ms"_s).toInteger(-1), qint64{0});
+            QVERIFY(otherAcctRes->items.at(0).toObject().value(u"title"_s).toString() != pubSecretTitle);
+            QVERIFY(otherAcctRes->items.at(0).toObject().value(u"duration_ms"_s).toInteger(-1) != qint64{222000});
+            QCOMPARE(otherAcctRes->items.at(0).toObject().value(u"title"_s).toString(), pubCheckedTitle);
+            QCOMPARE(otherAcctRes->items.at(0).toObject().value(u"duration_ms"_s).toInteger(-1), qint64{180000});
         }
 
-        // Extension radio seed payloads (`radio.start`): same supplier keeps masked fields,
-        // different account or different extension drops them.
+        // Extension radio seed payloads (`radio.start`): same supplier with intact mask keeps private
+        // display; different account, different extension, or stripped/missing supplier takes the
+        // Shared helper and returns only held public metadata.
         {
             const ExtensionRadioSeed sameSeed = host.radioSeedFromTrack(extId, playingPub, conn.id);
             QCOMPARE(sameSeed.title, pubSecretTitle);
             QCOMPARE(sameSeed.durationMs, qint64{222000});
 
             const ExtensionRadioSeed otherAcctSeed = host.radioSeedFromTrack(extId, playingPub, otherConnId);
-            QVERIFY(otherAcctSeed.title.isEmpty());
-            QCOMPARE(otherAcctSeed.durationMs, qint64{0});
+            QVERIFY(otherAcctSeed.title != pubSecretTitle && otherAcctSeed.durationMs != qint64{222000});
+            QCOMPARE(otherAcctSeed.title, pubCheckedTitle);
+            QCOMPARE(otherAcctSeed.durationMs, qint64{180000});
 
             const ExtensionRadioSeed otherExtSeed = host.radioSeedFromTrack(otherExtId, playingPub, otherExtConnId);
-            QVERIFY(otherExtSeed.title.isEmpty());
-            QCOMPARE(otherExtSeed.durationMs, qint64{0});
+            QVERIFY(otherExtSeed.title != pubSecretTitle && otherExtSeed.durationMs != qint64{222000});
+            QCOMPARE(otherExtSeed.title, pubCheckedTitle);
+            QCOMPARE(otherExtSeed.durationMs, qint64{180000});
+
+            Track strippedPub = playingPub;
+            strippedPub.extensionAccountDisplayMask = Track::AccountDisplayNone;
+            strippedPub.extensionAccountDisplayExtension.clear();
+            strippedPub.extensionAccountDisplayAccount.clear();
+            const ExtensionRadioSeed strippedOtherSeed = host.radioSeedFromTrack(otherExtId, strippedPub, otherExtConnId);
+            QVERIFY(strippedOtherSeed.title != pubSecretTitle && strippedOtherSeed.durationMs != qint64{222000});
+            QCOMPARE(strippedOtherSeed.title, pubCheckedTitle);
+            QCOMPARE(strippedOtherSeed.durationMs, qint64{180000});
+            const ExtensionRadioSeed strippedSameSeed = host.radioSeedFromTrack(extId, strippedPub, conn.id);
+            QVERIFY(strippedSameSeed.title != pubSecretTitle && strippedSameSeed.durationMs != qint64{222000});
+            QCOMPARE(strippedSameSeed.title, pubCheckedTitle);
+            QCOMPARE(strippedSameSeed.durationMs, qint64{180000});
+        }
+
+        // Backlog capture + restore with held public metadata: private backlog keeps the user's
+        // display, while radio seeds after restore take the fail-closed Shared path and return
+        // only held public metadata.
+        {
+            player.resetQueue({playingPub, pubRow});
+            auto *qs = app.queueSession();
+            const auto capture = qs->captureCurrentQueueSnapshot(u"radio"_s);
+            QCOMPARE(capture.value(u"tracks"_s).toArray().size(), 2);
+            qs->pushQueueSnapshotToBacklog(capture);
+            flushQueue();
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto docs = core->savedQueues();
+            QVERIFY(docs);
+            bool checkedBacklog = false;
+            for (const auto &doc : *docs) {
+                if (doc.occurrences.size() != 2) continue;
+                const auto *disp = md::member(doc.occurrences.front().body, "display");
+                QVERIFY(disp);
+                QCOMPARE(QString::fromStdString(std::string(md::textMember(*disp, "title"))), pubSecretTitle);
+                const QString docId = QString::fromStdString(doc.id);
+                qs->restoreSnapshot(QJsonObject{{u"id"_s, docId}}, docId, 1);
+                QCOMPARE(player.queue().size(), 2);
+                const Track restored = player.queue().first();
+                QCOMPARE(restored.title, pubSecretTitle);
+                const auto seedOther = host.radioSeedFromTrack(otherExtId, restored, otherExtConnId);
+                QVERIFY(seedOther.title != pubSecretTitle && seedOther.durationMs != qint64{222000});
+                QCOMPARE(seedOther.title, pubCheckedTitle);
+                QCOMPARE(seedOther.durationMs, qint64{180000});
+                const auto seedSame = host.radioSeedFromTrack(extId, restored, conn.id);
+                QVERIFY(seedSame.title != pubSecretTitle && seedSame.durationMs != qint64{222000});
+                QCOMPARE(seedSame.title, pubCheckedTitle);
+                QCOMPARE(seedSame.durationMs, qint64{180000});
+                checkedBacklog = true;
+                break;
+            }
+            QVERIFY(checkedBacklog);
+            player.resetQueue({playingPub});
+            app.queueSession()->saveQueueState();
+            flushQueue();
         }
 
         // Playlist mirror / fork (Private), TrackClipboard (Private), and local RadioSession state (Private)
@@ -11537,6 +11612,56 @@ for raw in sys.stdin:
             QCOMPARE(TrackClipboard::instance().tracks().first().extensionAccountDisplayAccount, conn.id);
             TrackClipboard::instance().clear();
 
+            // Reload forked playlist via LibraryReader with held public metadata: private reload
+            // keeps account display, while Shared boundaries return only held public metadata even
+            // though supplier provenance was lost.
+            {
+                const StoreFile libFile = StoreFixtureFile::at(stateRoot.filePath(u"reload-library.sqlite"_s));
+                Database db(u"reload-library"_s);
+                QVERIFY(db.open(libFile.path()));
+                LibraryReader reader({libFile, {}, {}, {}},
+                    std::make_shared<const domain::CorePath>(*corePath), nullptr);
+                const auto closeReader = qScopeGuard([&] {
+                    bool stopped = false;
+                    QObject ctx;
+                    QObject::connect(&reader, &LibraryReader::stopped, &ctx, [&] { stopped = true; });
+                    reader.stop();
+                    (void)QTest::qWaitFor([&] { return stopped; }, 5000);
+                });
+                reader.setServiceRouting(host.serviceRouting());
+                QObject reqCtx;
+                std::optional<Async::Result<LibraryReader::PlaylistSnapshot>> snapRes;
+                reader.corePlaylists(&reqCtx, 1, pubPlaylistId, true,
+                    [&](auto res) { snapRes = std::move(res); });
+                QVERIFY(QTest::qWaitFor([&] { return snapRes.has_value(); }));
+                QVERIFY(snapRes->ok() && snapRes->value);
+                QCOMPARE(snapRes->value->tracks.size(), 1);
+                const Track reloaded = *snapRes->value->tracks.cbegin();
+                QCOMPARE(reloaded.title, pubSecretTitle);
+                QCOMPARE(reloaded.durationMs, qint64{222000});
+
+                ExtensionLibrary::ReadRequest req;
+                req.query = ExtensionLibrary::ReadRequest::Query::QueueOccurrences;
+                const auto reply = ExtensionLibrary::executeRead(
+                    *corePath, extId, otherConnId, req, ExtensionLibrary::ReadPosition{}, false,
+                    {reloaded}, [] { return false; }, host.serviceRouting());
+                QVERIFY(reply && reply->items.size() == 1);
+                const auto visible = reply->items.at(0).toObject();
+                QVERIFY(visible.value(u"title"_s).toString() != pubSecretTitle);
+                QVERIFY(visible.value(u"duration_ms"_s).toInteger(-1) != qint64{222000});
+                QCOMPARE(visible.value(u"title"_s).toString(), pubCheckedTitle);
+                QCOMPARE(visible.value(u"duration_ms"_s).toInteger(-1), qint64{180000});
+
+                const auto seedOther = host.radioSeedFromTrack(otherExtId, reloaded, otherExtConnId);
+                QVERIFY(seedOther.title != pubSecretTitle && seedOther.durationMs != qint64{222000});
+                QCOMPARE(seedOther.title, pubCheckedTitle);
+                QCOMPARE(seedOther.durationMs, qint64{180000});
+                const auto seedSame = host.radioSeedFromTrack(extId, reloaded, conn.id);
+                QVERIFY(seedSame.title != pubSecretTitle && seedSame.durationMs != qint64{222000});
+                QCOMPARE(seedSame.title, pubCheckedTitle);
+                QCOMPARE(seedSame.durationMs, qint64{180000});
+            }
+
             // Local RadioSession constraint state (Private) keeps masked title in songKey.
             RadioSession radio({}, {}, {}, 50, startedAt);
             radio.notePlayed(playingPub);
@@ -11544,12 +11669,21 @@ for raw in sys.stdin:
                 QJsonDocument(radio.constraintState()).toJson(QJsonDocument::Compact));
             QVERIFY2(radioState.contains(u"account leak secret"_s, Qt::CaseInsensitive), qPrintable(radioState));
 
-            // Shared public cache must never record masked fields from a public playing row.
+            // Shared public cache takes values only through the Shared helper: never records
+            // account-supplied fields (even when mask+supplier are stripped), and records held
+            // public catalogue metadata instead.
+            Track strippedForCache = playingPub;
+            strippedForCache.extensionAccountDisplayMask = Track::AccountDisplayNone;
+            strippedForCache.extensionAccountDisplayExtension.clear();
+            strippedForCache.extensionAccountDisplayAccount.clear();
             app.rememberExtensionTrackMetadata(playingPub);
+            app.rememberExtensionTrackMetadata(strippedForCache);
             const QString cacheFile = QDir(stores.profile().cache).filePath(u"extension-metadata-v1.json"_s);
             const QString cacheText = QString::fromUtf8(readFile(cacheFile));
             QVERIFY2(!cacheText.contains(pubSecretTitle), qPrintable(cacheText));
             QVERIFY2(!cacheText.contains(pubSecretDuration), qPrintable(cacheText));
+            QVERIFY2(cacheText.contains(pubCheckedTitle), qPrintable(cacheText));
+            QVERIFY2(cacheText.contains(pubCheckedDuration), qPrintable(cacheText));
 
             Track pubSibling;
             pubSibling.path = playingPub.path;
@@ -11557,15 +11691,20 @@ for raw in sys.stdin:
             pubSibling.extensionListing = playingPub.extensionListing;
             QVector<Track> siblings{pubSibling};
             app.hydrateExtensionTracks(siblings);
-            QVERIFY2(siblings.first().title.isEmpty(), qPrintable(siblings.first().title));
-            QCOMPARE(siblings.first().durationMs, qint64{0});
+            QVERIFY2(siblings.first().title != pubSecretTitle, qPrintable(siblings.first().title));
+            QVERIFY(siblings.first().durationMs != qint64{222000});
+            QCOMPARE(siblings.first().title, pubCheckedTitle);
+            QCOMPARE(siblings.first().durationMs, qint64{180000});
 
-            // Shared public sibling merge in PlayerCore must never copy masked fields to another public row.
+            // Shared public sibling merge in PlayerCore resolves through the Shared helper:
+            // never copies account-supplied fields, and supplies held public metadata instead.
             player.appendTracks({pubSibling});
             QCOMPARE(player.queue().size(), 2);
-            player.mergeExtensionTrackMetadata({playingPub});
-            QVERIFY2(player.queue().at(1).title.isEmpty(), qPrintable(player.queue().at(1).title));
-            QCOMPARE(player.queue().at(1).durationMs, qint64{0});
+            player.mergeExtensionTrackMetadata({strippedForCache});
+            QVERIFY2(player.queue().at(1).title != pubSecretTitle, qPrintable(player.queue().at(1).title));
+            QVERIFY(player.queue().at(1).durationMs != qint64{222000});
+            QCOMPARE(player.queue().at(1).title, pubCheckedTitle);
+            QCOMPARE(player.queue().at(1).durationMs, qint64{180000});
 
             // Public catalogue-metadata/1 evidence stored in Core never carries masked fields.
             sqlite3 *cdb = nullptr;
@@ -11612,10 +11751,22 @@ for raw in sys.stdin:
                 QVERIFY2(priv->fullText.contains(pubSecretTitle), qPrintable(label + u": "_s + priv->fullText));
                 QVERIFY2(priv->fullText.contains(pubSecretDuration), qPrintable(label + u": "_s + priv->fullText));
             }
-            // Sharing MHM without personal records omits listens altogether, so no masked fields appear.
+            // Sharing exports without personal records (mhmSharing, mztSharing, mlbSharing)
+            // never contain account-supplied display values; Occurrence.display in mztSharing
+            // and mlbSharing carries only Core's held public catalogue metadata.
             QVERIFY(!mhmSharing.fullText.isEmpty());
             QVERIFY2(!mhmSharing.fullText.contains(pubSecretTitle), qPrintable(mhmSharing.fullText));
             QVERIFY2(!mhmSharing.fullText.contains(pubSecretDuration), qPrintable(mhmSharing.fullText));
+            for (const auto &[label, sharedExp] : {
+                     std::pair{u"mztSharing"_s, &mztSharing},
+                     std::pair{u"mlbSharing"_s, &mlbSharing},
+                 }) {
+                QVERIFY2(!sharedExp->fullText.isEmpty(), qPrintable(label));
+                QVERIFY2(!sharedExp->fullText.contains(pubSecretTitle), qPrintable(label + u": "_s + sharedExp->fullText));
+                QVERIFY2(!sharedExp->fullText.contains(pubSecretDuration), qPrintable(label + u": "_s + sharedExp->fullText));
+                QVERIFY2(sharedExp->fullText.contains(pubCheckedTitle), qPrintable(label + u": "_s + sharedExp->fullText));
+                QVERIFY2(sharedExp->fullText.contains(pubCheckedDuration), qPrintable(label + u": "_s + sharedExp->fullText));
+            }
 
             // Every export that carries catalogue-metadata/1 evidence must contain the public checked
             // title and never the masked fields; sharing exports that omit evidence still carry none.
@@ -11660,6 +11811,20 @@ for raw in sys.stdin:
         QCOMPARE(playingAcct.title, acctAllowedTitle);
         QCOMPARE(playingAcct.durationMs, qint64{234000});
         QVERIFY(!playingAcct.hasAccountDisplayMetadata());
+
+        // Same-owner account row is a Private read for its owning extension+account, and
+        // fails closed (empty/0) for any other extension or account.
+        {
+            const ExtensionRadioSeed acctSameSeed = host.radioSeedFromTrack(extId, playingAcct, conn.id);
+            QCOMPARE(acctSameSeed.title, acctAllowedTitle);
+            QCOMPARE(acctSameSeed.durationMs, qint64{234000});
+            const ExtensionRadioSeed acctOtherAcctSeed = host.radioSeedFromTrack(extId, playingAcct, otherConnId);
+            QVERIFY(acctOtherAcctSeed.title.isEmpty());
+            QCOMPARE(acctOtherAcctSeed.durationMs, qint64{0});
+            const ExtensionRadioSeed acctOtherExtSeed = host.radioSeedFromTrack(otherExtId, playingAcct, otherExtConnId);
+            QVERIFY(acctOtherExtSeed.title.isEmpty());
+            QCOMPARE(acctOtherExtSeed.durationMs, qint64{0});
+        }
 
         emit tracker->listenReached(playingAcct, startedAt + 10);
         QVERIFY(QTest::qWaitFor([&] {
@@ -11759,8 +11924,8 @@ for raw in sys.stdin:
         }
 
         // 3. Cross-extension handoff: when a different extension declaring the same service reads
-        //    the saved public queue occurrence (or starts extension radio from it), masked fields
-        //    supplied by extId/acct-A are dropped.
+        //    the saved public queue occurrence (or starts extension radio from it), account-supplied
+        //    fields from extId/acct-A never appear; only Core's held public metadata is returned.
         {
             QVERIFY2(host.setEnabled(extId, false), qPrintable(host.lastError()));
             QVERIFY2(host.setEnabled(otherExtId, true, false, {}), qPrintable(host.lastError()));
@@ -11790,12 +11955,15 @@ for raw in sys.stdin:
                 player.queue(), [] { return false; }, host.serviceRouting());
             QVERIFY(otherExtRes.has_value());
             QCOMPARE(otherExtRes->items.size(), 1);
-            QVERIFY(otherExtRes->items.at(0).toObject().value(u"title"_s).toString().isEmpty());
-            QCOMPARE(otherExtRes->items.at(0).toObject().value(u"duration_ms"_s).toInteger(-1), qint64{0});
+            QVERIFY(otherExtRes->items.at(0).toObject().value(u"title"_s).toString() != pubSecretTitle);
+            QVERIFY(otherExtRes->items.at(0).toObject().value(u"duration_ms"_s).toInteger(-1) != qint64{222000});
+            QCOMPARE(otherExtRes->items.at(0).toObject().value(u"title"_s).toString(), pubCheckedTitle);
+            QCOMPARE(otherExtRes->items.at(0).toObject().value(u"duration_ms"_s).toInteger(-1), qint64{180000});
 
             const ExtensionRadioSeed otherSeed = host.radioSeedFromTrack(otherExtId, pubForOther, otherConn.id);
-            QVERIFY(otherSeed.title.isEmpty());
-            QCOMPARE(otherSeed.durationMs, qint64{0});
+            QVERIFY(otherSeed.title != pubSecretTitle && otherSeed.durationMs != qint64{222000});
+            QCOMPARE(otherSeed.title, pubCheckedTitle);
+            QCOMPARE(otherSeed.durationMs, qint64{180000});
         }
     }
 
@@ -12058,6 +12226,444 @@ for raw in sys.stdin:
         QCOMPARE(lbMeta.value(u"artist_name"_s).toString(), u"Public Video Artist"_s);
         QCOMPARE(lbMeta.value(u"track_name"_s).toString(), resolvedTitle);
         QCOMPARE(lbMeta.value(u"additional_info"_s).toObject().value(u"duration_ms"_s).toInteger(), resolvedDurationMs);
+    }
+
+    // Fail-closed Shared boundaries when no public catalogue-metadata/1 or public cache entry is held:
+    // stripped/missing/mixed supplier, forked-playlist reload, radio backlog restore, public metadata
+    // cache, sibling merges, sharing exports (MZT/MLB), and direct-registered-tuple admission all
+    // omit account-supplied title and duration (returning empty title and 0 duration).
+    void sharedBoundariesFailClosedWithoutPublicMetadata()
+    {
+        namespace md = muzaiten::musicdata;
+        namespace domain = muzaiten::domain;
+
+        QTemporaryDir stateRoot;
+        QVERIFY(stateRoot.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(stateRoot.path()));
+
+        const QString extDir = stateRoot.filePath(u"data/extensions"_s);
+        const QString binDir = stateRoot.filePath(u"bin"_s);
+        QVERIFY(QDir().mkpath(extDir) && QDir().mkpath(binDir));
+        const QString wavPath = stateRoot.filePath(u"nometa.wav"_s);
+        {
+            QFile wav(wavPath);
+            QVERIFY(wav.open(QIODevice::WriteOnly));
+            wav.write("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00", 44);
+        }
+
+        const QString extId = u"org.muzaiten.nometa.qobuz"_s;
+        const QString otherExtId = u"org.muzaiten.nometa.other"_s;
+        const QString helperPath = QDir(binDir).filePath(u"nometa_helper.py"_s);
+        const QByteArray script = QStringLiteral(R"PY(#!/usr/bin/env python3
+import json, pathlib, sys
+wav_uri = pathlib.Path(%1).as_uri()
+ext_id = sys.argv[1]
+next_req = 1
+binding = {}
+def emit(obj):
+    obj["v"] = 1
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    if t == "hello":
+        emit({"type": "hello", "protocol_version": 1,
+              "extension": {"id": ext_id, "version": "1.0"}, "capabilities": msg["granted"]})
+        rid = next_req; next_req += 1
+        emit({"type": "request", "id": rid, "method": "connections.open",
+              "params": {"account": "acct-A", "name": "Account A"}, "deadline_ms": 4000})
+    elif t == "reply":
+        if "result" in msg and "connection" in msg["result"]:
+            binding = msg["result"]
+            emit({"type": "notify", "name": "status",
+                  "data": {**binding, "capability": "media.resolve", "state": "ready"}})
+    elif t == "request":
+        rid = msg["id"]
+        if msg.get("method") == "media.resolve":
+            item_key = msg.get("params", {}).get("item", "")
+            emit({"type": "reply", "id": rid, "result": {
+                **binding,
+                "handle": {"url": wav_uri, "expires_at_ms": 4102444800000, "report_context": {"opaque": item_key}},
+                "metadata": {
+                    "title": "Account Leak Secret Title",
+                    "artist": "Account Leak Secret Artist",
+                    "album": "Account Leak Secret Album",
+                    "duration_ms": 222000,
+                }
+            }})
+        else:
+            emit({"type": "reply", "id": rid, "error": {**binding, "code": "unknown_method"}})
+)PY")
+            .arg(QString::fromUtf8(QJsonDocument(QJsonArray{wavPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1))
+            .toUtf8();
+        {
+            QFile sf(helperPath);
+            QVERIFY(sf.open(QIODevice::WriteOnly));
+            QCOMPARE(sf.write(script), script.size());
+            QVERIFY(sf.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        }
+        for (const QString &manifestId : {extId, otherExtId}) {
+            const QJsonObject manifest{
+                {u"manifest_version"_s, 1}, {u"id"_s, manifestId}, {u"name"_s, manifestId}, {u"version"_s, u"1.0"_s},
+                {u"executable"_s, helperPath}, {u"args"_s, QJsonArray{manifestId}},
+                {u"protocol_versions"_s, QJsonArray{1}},
+                {u"capabilities"_s, QJsonArray{u"connections"_s, u"media.resolve"_s}},
+                {u"services"_s, QJsonArray{u"qobuz"_s}},
+                {u"service_items"_s, QJsonObject{
+                    {u"track"_s, QJsonObject{{u"service"_s, u"qobuz"_s}, {u"item"_s, u"track"_s}, {u"playable"_s, true}}},
+                }},
+            };
+            QFile mf(QDir(extDir).filePath(manifestId + u".extension.json"_s));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Compact));
+        }
+
+        const auto stores = StoreGeneration::select();
+        const auto gen = domain::GenerationId::mint();
+        const auto corePath = domain::CorePath::checked(stores.profile(), gen);
+        const auto historyPath = domain::HistoryPath::checked(stores.profile(), gen);
+        QVERIFY(corePath && historyPath);
+
+        // Seed a held public listing + recording + accepted listing-of with NO catalogue-metadata/1.
+        const std::string pubRecId = md::TypeId::mint("recording").format();
+        const std::string pubLstId = md::TypeId::mint("listing").format();
+        const std::string linkId = md::TypeId::mint("link").format();
+        {
+            std::optional<domain::CoreResult<void>> ready;
+            domain::DomainCoordinator seed(*historyPath, domain::DomainOpen::InitializePair,
+                [&](auto r) { ready = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return ready.has_value(); }) && *ready);
+            const auto inst = seed.identity();
+            QVERIFY(inst);
+
+            md::Value rec = md::object();
+            md::setMember(rec, "id", md::stringValue(pubRecId));
+            md::Value lst = md::object();
+            md::setMember(lst, "id", md::stringValue(pubLstId));
+            md::setMember(lst, "service", md::stringValue("qobuz"));
+            md::setMember(lst, "key", md::stringValue("11223344"));
+            md::setMember(lst, "scope", md::stringValue("public"));
+            md::Value lnk = md::object();
+            md::setMember(lnk, "id", md::stringValue(linkId));
+            md::setMember(lnk, "origin", md::stringValue(inst->coreOrigin));
+            md::setMember(lnk, "from", md::stringValue(pubLstId));
+            md::setMember(lnk, "relation", md::stringValue("listing-of"));
+            md::setMember(lnk, "to", md::stringValue(pubRecId));
+            md::setMember(lnk, "state", md::stringValue("accepted"));
+            md::setMember(lnk, "rule", md::stringValue("org.muzaiten.extension-observation/1"));
+            md::setMember(lnk, "at", md::Value{std::uint64_t{1765000000000ULL}});
+            md::setMember(lnk, "supersedes", md::Value{md::Value::Array{}});
+
+            domain::AdmitCatalogue batch;
+            batch.carrier = md::Carrier::Mhm;
+            batch.origin = inst->coreOrigin;
+            batch.records = {
+                {md::RecordKind::Recording, md::encodeRecord(rec)},
+                {md::RecordKind::Listing, md::encodeRecord(lst)},
+                {md::RecordKind::Link, md::encodeRecord(lnk)},
+            };
+            std::optional<domain::CoreResult<domain::CoreCommandOutcome>> admitted;
+            QVERIFY(seed.submit(nullptr, domain::CoreCommand{"seed-nometa-pub", std::move(batch), {}},
+                [&](auto r) { admitted = std::move(r); }));
+            QVERIFY(QTest::qWaitFor([&] { return admitted.has_value(); }) && *admitted);
+            bool closed = false;
+            seed.close([&] { closed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return closed; }));
+        }
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &gen), qPrintable(runtime.startupError()));
+        auto &app = runtime.core();
+        auto &host = *app.extensionHost();
+        auto &player = *app.player();
+
+        QVERIFY(QTest::qWaitFor([&] {
+            return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+        }));
+        QVERIFY2(host.setEnabled(extId, true, false, {}), qPrintable(host.lastError()));
+        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extId}}).value(u"ok"_s).toBool());
+        ExtensionConnectionRef conn;
+        QVERIFY(QTest::qWaitFor([&] {
+            for (const auto &st : host.extensions()) {
+                if (st.id != extId) continue;
+                for (const auto &c : st.connections) {
+                    if (c.connected && !c.retired) { conn = c.ref; return true; }
+                }
+            }
+            return false;
+        }));
+        QVERIFY(!conn.id.isEmpty());
+
+        const auto flushQueue = [&]() {
+            bool done = false, ok = false;
+            app.queueSession()->flushCoreQueue([&](bool saved) { ok = saved; done = true; });
+            QVERIFY(QTest::qWaitFor([&] { return done; }));
+            QVERIFY(ok);
+        };
+
+        const QString secretTitle = u"Account Leak Secret Title"_s;
+        const QString secretDuration = u"222000"_s;
+        const QString otherConnId = u"connection_other_account"_s;
+        const QString otherExtConnId = u"connection_other_ext"_s;
+
+        Track pubRow;
+        pubRow.path = MediaRef{extId, u"11223344"_s}.toUri();
+        pubRow.artistName = u"Public Artist"_s;
+        pubRow.extensionListingId = QString::fromStdString(pubLstId);
+        pubRow.extensionListing = TrackListingIdentity{
+            .service = u"qobuz"_s, .key = u"11223344"_s,
+            .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
+        };
+        LocalCatalogueIdentity catId;
+        catId.recording = QString::fromStdString(pubRecId);
+        catId.observedRecording = catId.recording;
+        catId.canonicalRecording = catId.recording;
+        pubRow.localCatalogue = catId;
+
+        player.resetQueue({pubRow});
+        player.playAt(0);
+        QVERIFY(QTest::qWaitFor([&] {
+            return player.currentTrack().queueOccurrenceId == player.queue().at(0).queueOccurrenceId
+                && player.currentTrack().title == secretTitle;
+        }));
+        const Track playing = player.currentTrack();
+        QCOMPARE(playing.extensionAccountDisplayMask,
+                 quint32{Track::AccountDisplayTitle | Track::AccountDisplayDuration});
+        QCOMPARE(playing.extensionAccountDisplayExtension, extId);
+        QCOMPARE(playing.extensionAccountDisplayAccount, conn.id);
+
+        // 1. Same-supplier read with intact mask keeps private display; other account, other
+        //    extension, stripped mask+supplier, and mixed supplier all return empty title and 0.
+        {
+            const auto sameSeed = host.radioSeedFromTrack(extId, playing, conn.id);
+            QCOMPARE(sameSeed.title, secretTitle);
+            QCOMPARE(sameSeed.durationMs, qint64{222000});
+
+            const auto otherAcctSeed = host.radioSeedFromTrack(extId, playing, otherConnId);
+            QCOMPARE(otherAcctSeed.title, QString{});
+            QCOMPARE(otherAcctSeed.durationMs, qint64{0});
+
+            const auto otherExtSeed = host.radioSeedFromTrack(otherExtId, playing, otherExtConnId);
+            QCOMPARE(otherExtSeed.title, QString{});
+            QCOMPARE(otherExtSeed.durationMs, qint64{0});
+
+            Track stripped = playing;
+            stripped.extensionAccountDisplayMask = Track::AccountDisplayNone;
+            stripped.extensionAccountDisplayExtension.clear();
+            stripped.extensionAccountDisplayAccount.clear();
+            const auto strippedOtherSeed = host.radioSeedFromTrack(otherExtId, stripped, otherExtConnId);
+            QCOMPARE(strippedOtherSeed.title, QString{});
+            QCOMPARE(strippedOtherSeed.durationMs, qint64{0});
+            const auto strippedSameSeed = host.radioSeedFromTrack(extId, stripped, conn.id);
+            QCOMPARE(strippedSameSeed.title, QString{});
+            QCOMPARE(strippedSameSeed.durationMs, qint64{0});
+
+            Track mixed = playing;
+            mixed.extensionAccountDisplayMask = Track::AccountDisplayNone;
+            mixed.extensionAccountDisplayExtension.clear();
+            mixed.extensionAccountDisplayAccount.clear();
+            mixed.markAccountDisplayField(Track::AccountDisplayTitle, extId, conn.id);
+            mixed.markAccountDisplayField(Track::AccountDisplayDuration, extId, otherConnId);
+            QVERIFY(mixed.extensionAccountDisplayExtension.isEmpty());
+            const auto mixedSeed = host.radioSeedFromTrack(extId, mixed, conn.id);
+            QCOMPARE(mixedSeed.title, QString{});
+            QCOMPARE(mixedSeed.durationMs, qint64{0});
+        }
+
+        // 2. Live-fallback and Core-backed ExtensionLibrary::executeRead fail closed to empty/0.
+        {
+            ExtensionLibrary::ReadRequest req;
+            req.query = ExtensionLibrary::ReadRequest::Query::QueueOccurrences;
+            const auto liveSame = ExtensionLibrary::executeRead(
+                *corePath, extId, conn.id, req, ExtensionLibrary::ReadPosition{}, false,
+                player.queue(), [] { return false; }, host.serviceRouting());
+            QVERIFY(liveSame && liveSame->items.size() == 1);
+            QCOMPARE(liveSame->items.at(0).toObject().value(u"title"_s).toString(), secretTitle);
+            QCOMPARE(liveSame->items.at(0).toObject().value(u"duration_ms"_s).toInteger(), qint64{222000});
+
+            const auto liveOther = ExtensionLibrary::executeRead(
+                *corePath, extId, otherConnId, req, ExtensionLibrary::ReadPosition{}, false,
+                player.queue(), [] { return false; }, host.serviceRouting());
+            QVERIFY(liveOther && liveOther->items.size() == 1);
+            QCOMPARE(liveOther->items.at(0).toObject().value(u"title"_s).toString(), QString{});
+            QCOMPARE(liveOther->items.at(0).toObject().value(u"duration_ms"_s).toInteger(-1), qint64{0});
+
+            app.queueSession()->saveQueueState();
+            flushQueue();
+            const auto coreOther = ExtensionLibrary::executeRead(
+                *corePath, extId, otherConnId, req, ExtensionLibrary::ReadPosition{}, false,
+                player.queue(), [] { return false; }, host.serviceRouting());
+            QVERIFY(coreOther && coreOther->items.size() == 1);
+            QCOMPARE(coreOther->items.at(0).toObject().value(u"title"_s).toString(), QString{});
+            QCOMPARE(coreOther->items.at(0).toObject().value(u"duration_ms"_s).toInteger(-1), qint64{0});
+        }
+
+        // 3. Backlog capture + restore without held public metadata: shared seed stays empty/0.
+        {
+            player.resetQueue({playing, pubRow});
+            auto *qs = app.queueSession();
+            const auto capture = qs->captureCurrentQueueSnapshot(u"radio"_s);
+            QCOMPARE(capture.value(u"tracks"_s).toArray().size(), 2);
+            qs->pushQueueSnapshotToBacklog(capture);
+            flushQueue();
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto docs = core->savedQueues();
+            QVERIFY(docs);
+            bool checkedBacklog = false;
+            for (const auto &doc : *docs) {
+                if (doc.occurrences.size() != 2) continue;
+                const QString docId = QString::fromStdString(doc.id);
+                qs->restoreSnapshot(QJsonObject{{u"id"_s, docId}}, docId, 1);
+                QCOMPARE(player.queue().size(), 2);
+                const Track restored = player.queue().first();
+                QCOMPARE(restored.title, secretTitle);
+                const auto seed = host.radioSeedFromTrack(otherExtId, restored, otherExtConnId);
+                QCOMPARE(seed.title + u"/"_s + QString::number(seed.durationMs), u"/0"_s);
+                checkedBacklog = true;
+                break;
+            }
+            QVERIFY(checkedBacklog);
+            player.resetQueue({playing});
+            flushQueue();
+        }
+
+        // 4. Forked-playlist reload and sharing exports (mztSharing, mlbSharing) without held public metadata.
+        QVERIFY(app.queueSession()->forkQueueAsNewPlaylist(u"NoMeta Forked"_s, player.queue()));
+        flushQueue();
+        QString playlistId;
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto pls = core->playlists();
+            QVERIFY(pls);
+            for (const auto &pl : *pls) {
+                if (md::textMember(pl.header, "name") == "NoMeta Forked")
+                    playlistId = QString::fromStdString(std::string(md::textMember(pl.header, "playlist")));
+            }
+            QVERIFY(!playlistId.isEmpty());
+        }
+        {
+            const StoreFile libFile = StoreFixtureFile::at(stateRoot.filePath(u"nometa-library.sqlite"_s));
+            Database db(u"nometa-library"_s);
+            QVERIFY(db.open(libFile.path()));
+            LibraryReader reader({libFile, {}, {}, {}},
+                std::make_shared<const domain::CorePath>(*corePath), nullptr);
+            const auto closeReader = qScopeGuard([&] {
+                bool stopped = false;
+                QObject ctx;
+                QObject::connect(&reader, &LibraryReader::stopped, &ctx, [&] { stopped = true; });
+                reader.stop();
+                (void)QTest::qWaitFor([&] { return stopped; }, 5000);
+            });
+            reader.setServiceRouting(host.serviceRouting());
+            QObject reqCtx;
+            std::optional<Async::Result<LibraryReader::PlaylistSnapshot>> snapRes;
+            reader.corePlaylists(&reqCtx, 1, playlistId, true,
+                [&](auto res) { snapRes = std::move(res); });
+            QVERIFY(QTest::qWaitFor([&] { return snapRes.has_value(); }));
+            QVERIFY(snapRes->ok() && snapRes->value && snapRes->value->tracks.size() == 1);
+            const Track reloaded = *snapRes->value->tracks.cbegin();
+            QCOMPARE(reloaded.title, secretTitle);
+            QCOMPARE(reloaded.durationMs, qint64{222000});
+
+            ExtensionLibrary::ReadRequest req;
+            req.query = ExtensionLibrary::ReadRequest::Query::QueueOccurrences;
+            const auto reply = ExtensionLibrary::executeRead(
+                *corePath, extId, otherConnId, req, ExtensionLibrary::ReadPosition{}, false,
+                {reloaded}, [] { return false; }, host.serviceRouting());
+            QVERIFY(reply && reply->items.size() == 1);
+            const auto visible = reply->items.at(0).toObject();
+            const auto seed = host.radioSeedFromTrack(otherExtId, reloaded, otherExtConnId);
+            const auto fields = visible.value(u"title"_s).toString() + u"/"_s
+                + QString::number(visible.value(u"duration_ms"_s).toInteger()) + u"/"_s
+                + seed.title + u"/"_s + QString::number(seed.durationMs);
+            QCOMPARE(fields, u"/0//0"_s);
+
+            // Hydrated/stripped row must never poison the public metadata cache or sibling merges.
+            app.rememberExtensionTrackMetadata(reloaded);
+            const QString cacheFile = QDir(stores.profile().cache).filePath(u"extension-metadata-v1.json"_s);
+            const QString cacheText = QString::fromUtf8(readFile(cacheFile));
+            QVERIFY2(!cacheText.contains(secretTitle), qPrintable(cacheText));
+            QVERIFY2(!cacheText.contains(secretDuration), qPrintable(cacheText));
+
+            Track sibling = pubRow;
+            QVector<Track> hydrated{sibling};
+            app.hydrateExtensionTracks(hydrated);
+            QCOMPARE(hydrated.first().title, QString{});
+            QCOMPARE(hydrated.first().durationMs, qint64{0});
+
+            player.appendTracks({sibling});
+            player.mergeExtensionTrackMetadata({reloaded});
+            QCOMPARE(player.queue().last().title, QString{});
+            QCOMPARE(player.queue().last().durationMs, qint64{0});
+        }
+
+        // Sharing exports without personal records omit title and duration_ms on no-public-metadata rows,
+        // while private exports retain them.
+        {
+            const auto dumpExport = [&](md::Carrier carrier, const QString &sel, bool sharing, const QString &name) -> QString {
+                const QString outFile = stateRoot.filePath(name);
+                std::optional<QJsonObject> reply;
+                app.exportPortable(&app, domain::ExportPortable{
+                    carrier, QFile::encodeName(outFile).constData(), sel.toStdString(), {}, sharing, {}, false},
+                    [&](QJsonObject r) { reply = std::move(r); });
+                if (!QTest::qWaitFor([&] { return reply.has_value(); })
+                    || !reply->value(u"error"_s).toString().isEmpty()) return {};
+                QString out;
+                std::ifstream in(QFile::encodeName(outFile).constData(), std::ios::binary);
+                md::FrameReader reader(in);
+                while (auto frame = reader.nextFrame()) {
+                    md::ByteView rem(*frame);
+                    while (!rem.empty()) {
+                        const std::size_t len = md::recordSize(rem);
+                        out += QString::fromStdString(md::dumpTwinRecord(rem.subspan(0, len)));
+                        rem = rem.subspan(len);
+                    }
+                }
+                return out;
+            };
+            const QString mztPriv = dumpExport(md::Carrier::Mzt, playlistId, false, u"nometa-priv.mzt"_s);
+            const QString mztShare = dumpExport(md::Carrier::Mzt, playlistId, true, u"nometa-share.mzt"_s);
+            const QString mlbPriv = dumpExport(md::Carrier::Mlb, {}, false, u"nometa-priv.mlb"_s);
+            const QString mlbShare = dumpExport(md::Carrier::Mlb, {}, true, u"nometa-share.mlb"_s);
+            QVERIFY(mztPriv.contains(secretTitle) && mztPriv.contains(secretDuration));
+            QVERIFY(mlbPriv.contains(secretTitle) && mlbPriv.contains(secretDuration));
+            QVERIFY(!mztShare.isEmpty() && !mztShare.contains(secretTitle) && !mztShare.contains(secretDuration));
+            QVERIFY(!mlbShare.isEmpty() && !mlbShare.contains(secretTitle) && !mlbShare.contains(secretDuration));
+        }
+
+        // 5. Direct-registered-tuple admission (prepareExtensionTrackObservation) on a stripped row
+        //    must write fallback key and omit duration_ms in catalogue-metadata/1, never account values.
+        {
+            Track strippedDirect;
+            strippedDirect.path = MediaRef{extId, u"99887766"_s}.toUri();
+            strippedDirect.title = secretTitle;
+            strippedDirect.durationMs = 222000;
+            strippedDirect.extensionListing = TrackListingIdentity{
+                .service = u"qobuz"_s, .key = u"99887766"_s,
+                .ownerExtension = {}, .ownerAccount = {}, .instance = {}, .accountScoped = false,
+            };
+            // Mask and supplier are intentionally empty (stripped).
+            QCOMPARE(strippedDirect.extensionAccountDisplayMask, quint32{Track::AccountDisplayNone});
+            std::optional<AppCore::LocalFileAdmissionResult> res;
+            app.admitExtensionTracks(&app, {strippedDirect}, [&](auto r) { res = std::move(r); });
+            QVERIFY(QTest::qWaitFor([&] { return res.has_value(); }));
+            QVERIFY(res->items.size() == 1 && res->items.first().track.has_value());
+            const std::string recId = res->items.first().track->localCatalogue->recording.toStdString();
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto ev = core->evidenceFor(recId, "catalogue-metadata/1", 10);
+            QVERIFY(ev && !ev->empty());
+            const auto body = md::decodeRecord(ev->front().body);
+            const auto *fields = md::member(*md::member(body, "value"), "fields");
+            QVERIFY(fields);
+            QCOMPARE(QString::fromStdString(std::string(md::textMember(*fields, "title"))), u"99887766"_s);
+            QVERIFY(md::member(*fields, "duration_ms") == nullptr);
+        }
     }
 };
 

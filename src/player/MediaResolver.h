@@ -181,6 +181,7 @@ public:
         const Track &, ServiceRoutingTable::TrackUse = ServiceRoutingTable::TrackUse::Playback) const { return std::nullopt; }
     virtual QString playbackWaitReason(const Track &, const ServiceRouteResult &) const { return {}; }
     virtual QString routedConnection(const ServiceRouteResult &route) const { return route.connectionId; }
+    virtual std::optional<Track::PersistedDisplayFields> sharedExtensionDisplay(const Track &) const { return std::nullopt; }
     using AdmissionDone = std::function<void(bool, QString)>;
     virtual void cancel(Async::RequestId request) = 0;
     virtual bool requiresPlaybackAdmission(const Track &) const { return false; }

@@ -254,6 +254,12 @@ struct CorePlaylist {
     std::int64_t itemCount;
 };
 
+struct PublicCatalogueDisplay {
+    std::string title;
+    std::uint64_t durationMs = 0;
+    bool hasCatalogueMetadata = false;
+};
+
 inline constexpr std::string_view playlistItemMetadataKind = "org.muzaiten.playlist-item/1";
 
 struct CorePlaylistOccurrence {
@@ -592,6 +598,8 @@ public:
         const CoreViewOptions &options = {}) const;
     CoreResult<MetadataView> metadataView(std::string_view subject, std::span<const MetadataSource> priorities = {},
         const CoreViewOptions &options = {}) const;
+    CoreResult<PublicCatalogueDisplay> publicListingCatalogueDisplay(std::string_view listingId,
+        std::string_view fallbackRecordingId = {}, const CoreViewOptions &options = {}) const;
     CoreResult<std::vector<RecordingSource>> recordingSources(std::string_view recording,
         const CoreViewOptions &options = {}) const;
     CoreResult<bool> ownsListing(std::string_view extension, std::string_view connection,
