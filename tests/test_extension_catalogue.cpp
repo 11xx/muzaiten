@@ -16205,13 +16205,13 @@ for raw in sys.stdin:
             QCOMPARE(byRef.recordingId, cat0->observation->subject);
         }
 
-        // Case B: playback enrichment on a held mixed-scope listing reuses its recording and writes no second listing-of.
+        // Case B: playback and queue backfill on an account delivery of a checked public subject
+        // reuse the held listing and recording without writing private-metadata/1, local credits,
+        // or account-stated candidate identified-by links onto the public subject.
         const auto cat1 = admitCatalogueSync(client, route.select(1));
         QVERIFY2(cat1 && cat1->observation, cat1 ? "" : cat1.error().detail.c_str());
         const auto proj1 = projectTrackFromItem(extId, session.connection.id, routing.get(), pageItems[1], true);
         QVERIFY(proj1.has_value());
-        auto directPrep1 = host.prepareExtensionTrackObservation(*proj1);
-        QVERIFY2(directPrep1.has_value(), qPrintable(directPrep1 ? QString() : directPrep1.error()));
 
         auto &player = *app.player();
         QSignalSpy backfilled(&player, &PlayerCore::extensionTrackMetadataBackfilled);
@@ -16225,17 +16225,51 @@ for raw in sys.stdin:
         }));
         QCOMPARE(player.currentTrack().extensionListingId, QString::fromStdString(cat1->observation->listing));
         QCOMPARE(player.currentTrack().localCatalogue->recording, QString::fromStdString(cat1->observation->subject));
+        // Exercise the shared AppCore enrichment slot a second time with distinct resolved fields
+        // (bypassing the in-memory enrichment dedup key) and prepare a direct account observation
+        // carrying the resolved account fields for the Case E write-boundary check below.
+        const Track backfilledTrack1 = player.currentTrack();
+        Track extraBackfill1 = backfilledTrack1;
+        extraBackfill1.title = u"Queue Backfill Title"_s;
+        extraBackfill1.artistName = u"Queue Backfill Artist"_s;
+        emit player.extensionTrackMetadataBackfilled(extraBackfill1);
+        auto directPrep1 = host.prepareExtensionTrackObservation(backfilledTrack1);
+        QVERIFY2(directPrep1.has_value(), qPrintable(directPrep1 ? QString() : directPrep1.error()));
+
+        // Reuse for flags still targets the held public recording.
+        QStringList flagged1;
+        QVERIFY(app.setTrackFlagForSong(backfilledTrack1.path, u"never_radio"_s, true, &flagged1));
+        QCOMPARE(flagged1, QStringList{backfilledTrack1.path});
         QVERIFY(QTest::qWaitFor([&] {
             const auto core = domain::CoreStore::open(*corePath);
             if (!core) return false;
-            const auto evs = core->evidenceFor(cat1->observation->subject, "private-metadata/1", 10);
-            return evs && !evs->empty();
+            const auto install = core->installation();
+            if (!install) return false;
+            const auto flags = core->allActiveRadioFlags(install->listener);
+            return flags && flags->neverRadio.contains(cat1->observation->subject);
         }));
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto ownsPub = core->accountOwnsSubject(
+                extId.toStdString(), session.connection.id.toStdString(), cat1->observation->subject);
+            QVERIFY(ownsPub && !*ownsPub);
+            const auto evs = core->evidenceFor(cat1->observation->subject, "private-metadata/1", 10);
+            QVERIFY2(evs && evs->empty(), "Account playback attached private evidence to the checked public subject");
+            const auto isrcHeads = core->linkHeads({cat1->observation->subject, "identified-by",
+                                                    domain::LiteralTarget{"isrc:GBARL9300135"}});
+            QVERIFY(!isrcHeads || isrcHeads->heads.ids.empty());
+        }
+        QCOMPARE(querySqlStr(corePath->filePath(), QStringLiteral(
+            "SELECT count(*) FROM ops_local_credit_artist WHERE subject_id='%1'")
+            .arg(QString::fromStdString(cat1->observation->subject))), u"0"_s);
         QCOMPARE(acceptedListingOfCount(cat1->observation->listing), u"1"_s);
         QCOMPARE(querySqlStr(corePath->filePath(), u"SELECT count(*) FROM ops_observation_identity "
                              "WHERE opaque_key='EnrichDelv1' AND record_kind='recording'"_s), u"1"_s);
 
-        // Case C: differing subject key vs delivery key resolves via listing -> recording across playback, MediaRef, and catalogue Rate.
+        // Case C: differing subject key vs delivery key on an account-owned recording resolves via
+        // listing -> recording across playback, MediaRef, and catalogue Rate, and still authorizes
+        // account playback enrichment onto that account-owned subject without emitting identified-by.
         const auto cat2 = admitCatalogueSync(client, route.select(2));
         QVERIFY2(cat2 && cat2->observation, cat2 ? "" : cat2.error().detail.c_str());
         const auto proj2 = projectTrackFromItem(extId, session.connection.id, routing.get(), pageItems[2], true);
@@ -16244,6 +16278,9 @@ for raw in sys.stdin:
         {
             const auto core = domain::CoreStore::open(*corePath);
             QVERIFY(core);
+            const auto ownsAcct = core->accountOwnsSubject(
+                extId.toStdString(), session.connection.id.toStdString(), cat2->observation->subject);
+            QVERIFY(ownsAcct && *ownsAcct);
             const auto byTrack = resolveExtensionObservation(*core, *routing, *proj2);
             QVERIFY(byTrack.found());
             QCOMPARE(byTrack.listingId, cat2->observation->listing);
@@ -16273,6 +16310,40 @@ for raw in sys.stdin:
         QCOMPARE(played2->items.first().track->extensionListingId, QString::fromStdString(cat2->observation->listing));
         QCOMPARE(played2->items.first().track->localCatalogue->recording, QString::fromStdString(cat2->observation->subject));
         QCOMPARE(acceptedListingOfCount(cat2->observation->listing), u"1"_s);
+        // Positive control: account playback enrichment is permitted on the account-owned recording.
+        backfilled.clear();
+        player.resetQueue({*proj2});
+        player.playAt(0);
+        QVERIFY(QTest::qWaitFor([&] {
+            return backfilled.size() >= 1
+                && player.currentTrack().artistName == u"Session Artist"_s
+                && player.currentTrack().isrc == u"GBARL9300135"_s
+                && player.currentTrack().localCatalogue.has_value();
+        }));
+        QCOMPARE(player.currentTrack().extensionListingId, QString::fromStdString(cat2->observation->listing));
+        QCOMPARE(player.currentTrack().localCatalogue->recording, QString::fromStdString(cat2->observation->subject));
+        QVERIFY(QTest::qWaitFor([&] {
+            const auto core = domain::CoreStore::open(*corePath);
+            if (!core) return false;
+            const auto evs = core->evidenceFor(cat2->observation->subject, "private-metadata/1", 10);
+            return evs && evs->size() >= 2;
+        }));
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto isrcHeads = core->linkHeads({cat2->observation->subject, "identified-by",
+                                                    domain::LiteralTarget{"isrc:GBARL9300135"}});
+            QVERIFY(!isrcHeads || isrcHeads->heads.ids.empty());
+        }
+        QCOMPARE(acceptedListingOfCount(cat2->observation->listing), u"1"_s);
+        QCOMPARE(querySqlStr(corePath->filePath(), u"SELECT count(*) FROM ops_observation_identity "
+                             "WHERE opaque_key='EchoDeliv01' AND record_kind='recording'"_s), u"0"_s);
+        Track aliasTrack2 = player.currentTrack();
+        aliasTrack2.title = u"Post Alias Title"_s;
+        aliasTrack2.artistName = u"Post Alias Artist"_s;
+        aliasTrack2.isrc = u"USRC17607839"_s;
+        auto directPrep2 = host.prepareExtensionTrackObservation(aliasTrack2);
+        QVERIFY2(directPrep2.has_value(), qPrintable(directPrep2 ? QString() : directPrep2.error()));
 
         // Case D: playback first on mixed-scope row, then catalogue admission second reuses the held listing's recording.
         const auto proj3 = projectTrackFromItem(extId, session.connection.id, routing.get(), pageItems[3], true);
@@ -16290,30 +16361,150 @@ for raw in sys.stdin:
         QCOMPARE(cat3->observation->listing, play3Lst);
         QCOMPARE(cat3->observation->subject, play3Rec);
         QCOMPARE(acceptedListingOfCount(play3Lst), u"1"_s);
+        Track postPromote3 = *proj3;
+        postPromote3.title = u"Post Promote Title"_s;
+        postPromote3.artistName = u"Post Promote Artist"_s;
+        postPromote3.isrc = u"USRC17607839"_s;
+        auto directPrep3 = host.prepareExtensionTrackObservation(postPromote3);
+        QVERIFY2(directPrep3.has_value(), qPrintable(directPrep3 ? QString() : directPrep3.error()));
 
         QVERIFY(runtime.shutdown());
 
-        // Case E: direct Core AdmitObservation on a held mixed-scope listing reuses its listing-of recording at the write boundary.
+        // After draining all runtime Core commands, EnrichDelv1 must still have zero private metadata,
+        // zero account-stated identified-by links, and zero local credit artists.
+        {
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto evs = core->evidenceFor(cat1->observation->subject, "private-metadata/1", 10);
+            QVERIFY2(evs && evs->empty(), "Account playback attached private evidence to the checked public subject");
+            const auto isrcHeads = core->linkHeads({cat1->observation->subject, "identified-by",
+                                                    domain::LiteralTarget{"isrc:GBARL9300135"}});
+            QVERIFY(!isrcHeads || isrcHeads->heads.ids.empty());
+        }
+        QCOMPARE(querySqlStr(corePath->filePath(), QStringLiteral(
+            "SELECT count(*) FROM ops_local_credit_artist WHERE subject_id='%1'")
+            .arg(QString::fromStdString(cat1->observation->subject))), u"0"_s);
+
+        // Case E: direct Core AdmitObservation at the write boundary reuses the held pair without
+        // writing private-metadata/1, local credits, or identified-by links onto a public subject
+        // (direct public subject, post-promotion public subject, or same-as-public alias).
         {
             std::optional<domain::CoreResult<void>> opened;
             domain::DomainCoordinator owner(*historyPath, domain::DomainOpen::ExistingPair,
                 [&](auto r) { opened = std::move(r); });
             QVERIFY(QTest::qWaitFor([&] { return opened.has_value(); }));
             QVERIFY2(*opened, opened->error().detail.c_str());
-            std::optional<domain::CoreResult<domain::CoreCommandOutcome>> directRes1;
-            const auto submitted1 = owner.submit(this, domain::CoreCommand{
-                QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
-                std::move(*directPrep1), {}},
-                [&](auto out) { directRes1 = std::move(out); });
-            QVERIFY(submitted1);
-            QVERIFY(QTest::qWaitFor([&] { return directRes1.has_value(); }));
-            QVERIFY2(*directRes1 && (*directRes1)->observation, *directRes1 ? "" : directRes1->error().detail.c_str());
-            QCOMPARE((*directRes1)->observation->listing, cat1->observation->listing);
-            QCOMPARE((*directRes1)->observation->subject, cat1->observation->subject);
+
+            const auto submitSync = [&](domain::CoreCommand cmd) -> domain::CoreResult<domain::CoreCommandOutcome> {
+                std::optional<domain::CoreResult<domain::CoreCommandOutcome>> out;
+                const auto ok = owner.submit(this, std::move(cmd), [&](auto r) { out = std::move(r); });
+                if (!ok) return std::unexpected(ok.error());
+                if (!QTest::qWaitFor([&] { return out.has_value(); }))
+                    return std::unexpected(domain::CoreError{domain::CoreErrorCode::Rejected, "Timed out waiting for CoreCommand"});
+                return std::move(*out);
+            };
+
+            // E1: Direct account observation on EnrichDelv1 reuses held pair with no write; replay succeeds.
+            const std::string cmdId1 = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+            const auto directRes1 = submitSync({cmdId1, *directPrep1, {}});
+            QVERIFY2(directRes1 && directRes1->observation, directRes1 ? "" : directRes1.error().detail.c_str());
+            QCOMPARE(directRes1->observation->listing, cat1->observation->listing);
+            QCOMPARE(directRes1->observation->subject, cat1->observation->subject);
+            QVERIFY(directRes1->observation->evidence.empty());
+            QVERIFY(!directRes1->changed);
             QCOMPARE(acceptedListingOfCount(cat1->observation->listing), u"1"_s);
+
+            const auto replayRes1 = submitSync({cmdId1, *directPrep1, {}});
+            QVERIFY2(replayRes1 && replayRes1->observation, replayRes1 ? "" : replayRes1.error().detail.c_str());
+            QVERIFY(replayRes1->replayed);
+            QCOMPARE(*replayRes1->observation, *directRes1->observation);
+
+            // E2: Direct account observation on PlayFirst01 after public catalogue promotion reuses held pair
+            // and writes no additional private-metadata/1 onto the now-public recording.
+            std::size_t play3PrivBefore = 0;
+            {
+                const auto core = domain::CoreStore::open(*corePath);
+                QVERIFY(core);
+                const auto evs = core->evidenceFor(play3Rec, "private-metadata/1", 10);
+                QVERIFY(evs);
+                play3PrivBefore = evs->size();
+            }
+            const auto directRes3 = submitSync({QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+                                                std::move(*directPrep3), {}});
+            QVERIFY2(directRes3 && directRes3->observation, directRes3 ? "" : directRes3.error().detail.c_str());
+            QCOMPARE(directRes3->observation->listing, play3Lst);
+            QCOMPARE(directRes3->observation->subject, play3Rec);
+            QVERIFY(directRes3->observation->evidence.empty());
+            QVERIFY(!directRes3->changed);
+
+            // E3: Linking an account-owned recording via accepted same-as to a public recording blocks
+            // subsequent account metadata writes onto that alias group.
+            std::size_t acct2PrivBefore = 0;
+            std::string writerOrigin;
+            {
+                const auto core = domain::CoreStore::open(*corePath);
+                QVERIFY(core);
+                const auto install = core->installation();
+                QVERIFY(install);
+                writerOrigin = install->writerOrigin;
+                const auto evs = core->evidenceFor(cat2->observation->subject, "private-metadata/1", 10);
+                QVERIFY(evs);
+                acct2PrivBefore = evs->size();
+            }
+            const auto &saFrom = cat0->observation->subject < cat2->observation->subject
+                ? cat0->observation->subject : cat2->observation->subject;
+            const auto &saTo = cat0->observation->subject < cat2->observation->subject
+                ? cat2->observation->subject : cat0->observation->subject;
+            auto sameAsLink = md::object();
+            md::setMember(sameAsLink, "id", md::stringValue(md::TypeId::mint("link").format()));
+            md::setMember(sameAsLink, "from", md::stringValue(saFrom));
+            md::setMember(sameAsLink, "to", md::stringValue(saTo));
+            md::setMember(sameAsLink, "relation", md::stringValue("same-as"));
+            md::setMember(sameAsLink, "state", md::stringValue("accepted"));
+            md::setMember(sameAsLink, "supersedes", md::Value{md::Value::Array{}});
+            md::setMember(sameAsLink, "at", md::Value{std::uint64_t{1000}});
+            md::setMember(sameAsLink, "origin", md::stringValue(writerOrigin));
+            domain::AdmitCatalogue sameAsBatch;
+            sameAsBatch.origin = writerOrigin;
+            sameAsBatch.records.push_back({md::RecordKind::Link, md::encodeRecord(sameAsLink)});
+            const auto sameAsRes = submitSync({QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+                                               std::move(sameAsBatch), {}});
+            QVERIFY2(sameAsRes.has_value(), sameAsRes ? "" : sameAsRes.error().detail.c_str());
+
+            const auto directRes2 = submitSync({QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+                                                std::move(*directPrep2), {}});
+            QVERIFY2(directRes2 && directRes2->observation, directRes2 ? "" : directRes2.error().detail.c_str());
+            QCOMPARE(directRes2->observation->listing, cat2->observation->listing);
+            QVERIFY(directRes2->observation->evidence.empty());
+            QVERIFY(!directRes2->changed);
+
             bool flushed = false;
             owner.flush(this, [&](bool) { flushed = true; });
             QVERIFY(QTest::qWaitFor([&] { return flushed; }));
+
+            const auto core = domain::CoreStore::open(*corePath);
+            QVERIFY(core);
+            const auto evs1 = core->evidenceFor(cat1->observation->subject, "private-metadata/1", 10);
+            QVERIFY2(evs1 && evs1->empty(), "Direct account admission attached private evidence to the public subject");
+            const auto isrc1 = core->linkHeads({cat1->observation->subject, "identified-by",
+                                                domain::LiteralTarget{"isrc:GBARL9300135"}});
+            QVERIFY(!isrc1 || isrc1->heads.ids.empty());
+            QCOMPARE(querySqlStr(corePath->filePath(), QStringLiteral(
+                "SELECT count(*) FROM ops_local_credit_artist WHERE subject_id='%1'")
+                .arg(QString::fromStdString(cat1->observation->subject))), u"0"_s);
+
+            const auto evs3 = core->evidenceFor(play3Rec, "private-metadata/1", 10);
+            QVERIFY(evs3 && evs3->size() == play3PrivBefore);
+            const auto isrc3 = core->linkHeads({play3Rec, "identified-by", domain::LiteralTarget{"isrc:USRC17607839"}});
+            QVERIFY(!isrc3 || isrc3->heads.ids.empty());
+
+            const auto ownsAliased = core->accountOwnsSubject(
+                extId.toStdString(), session.connection.id.toStdString(), cat2->observation->subject);
+            QVERIFY(ownsAliased && !*ownsAliased);
+            const auto evs2 = core->evidenceFor(cat2->observation->subject, "private-metadata/1", 10);
+            QVERIFY(evs2 && evs2->size() == acct2PrivBefore);
+            const auto evs0 = core->evidenceFor(cat0->observation->subject, "private-metadata/1", 10);
+            QVERIFY(evs0 && evs0->empty());
         }
 
         QString mdErr;

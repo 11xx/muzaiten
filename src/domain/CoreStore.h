@@ -604,6 +604,8 @@ public:
         const CoreViewOptions &options = {}) const;
     CoreResult<bool> ownsListing(std::string_view extension, std::string_view connection,
         std::string_view listing, std::span<const std::string> allowedServices = {}) const;
+    CoreResult<bool> accountOwnsSubject(std::string_view extension, std::string_view account,
+        std::string_view subject, const CoreViewOptions &options = {}) const;
     using ListingObservationOwner = domain::ListingObservationOwner;
     CoreResult<std::optional<ListingObservationOwner>> listingObservationOwner(std::string_view listing) const;
     CoreResult<std::vector<std::string>> listingCandidates(std::string_view after, unsigned limit) const;

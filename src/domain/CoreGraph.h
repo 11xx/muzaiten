@@ -83,6 +83,8 @@ LinkHeads readLinkHeads(const Database &db, const LinkKey &key, AssertionTrust t
 AssertionHeads readAnnotationHeads(const Database &db, const AnnotationKey &key, AssertionTrust trust);
 AliasGroup readCanonical(const Database &db, AliasRelation relation, std::string_view member,
     const GraphTrust &trust, GraphBudget &budget);
+bool accountOwnsSubject(const Database &db, std::string_view extension, std::string_view account,
+    std::string_view subject, GraphBudget &budget);
 CatalogueCommit changeUserTrust(const Database &db, std::string_view origin, UserTrust decision,
     const std::function<bool()> &cancelled);
 

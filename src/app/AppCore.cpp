@@ -6244,12 +6244,22 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
     if (!prepared) return;
 
     const auto *sel = prepared->selection();
+    if (!sel) return;
+    const bool accountObservation = sel->effectiveScope() == ExtensionCatalogue::ObservationScope::Account;
+    const auto accountAuthorizedFor = [&](const std::string &recordingId) -> bool {
+        if (!accountObservation) return true;
+        if (recordingId.empty()) return false;
+        const auto owned = core->accountOwnsSubject(
+            sel->subjectIdentity().extension.toStdString(),
+            sel->subjectIdentity().account.toStdString(),
+            recordingId);
+        return owned && *owned;
+    };
     if (!heldRecordingId.empty()) {
         // Reuse an authorized held pair (legacy row or held listing) without minting a fresh coordinate.
-        // Only submit when the prepared coordinate already points at that exact held pair (either directly
-        // or through the held listing's accepted listing-of recording), or when an independently proved
-        // public observation targets an established public subject.
-        if (!sel) return;
+        // Account observations write metadata only onto subjects owned by that account; reusing a held
+        // recording does not authorize attaching account metadata onto a public subject.
+        if (accountObservation && !accountAuthorizedFor(heldRecordingId)) return;
         const auto canonHeld = core->canonical(AliasRelation::SameAs, heldRecordingId);
         const std::string heldCanon = (canonHeld && !canonHeld->canonical.empty())
             ? canonHeld->canonical : heldRecordingId;
@@ -6287,6 +6297,20 @@ void AppCore::enrichExtensionTrackObservation(const Track &track)
             allowed = true;
         }
         if (!allowed) return;
+    } else if (accountObservation) {
+        if (const auto listId = sel->listingIdentity()) {
+            if (const auto listObs = core->observationIdentity(*listId);
+                listObs && *listObs && !(*listObs)->empty()) {
+                if (const auto listRec = core->recordingForHeldListing(**listObs);
+                    listRec && *listRec && !(*listRec)->empty() && !accountAuthorizedFor(**listRec)) {
+                    return;
+                }
+            }
+        }
+        if (const auto subObs = core->observationIdentity(sel->subjectIdentity());
+            subObs && *subObs && !(*subObs)->empty() && !accountAuthorizedFor(**subObs)) {
+            return;
+        }
     }
 
     std::optional<ExtensionTrackOwnerKey> enrichOwner = heldOwnerKey;

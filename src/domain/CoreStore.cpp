@@ -5898,6 +5898,162 @@ std::optional<ListingObservationOwner> readListingObservationOwner(
     }
     return found;
 }
+
+bool accountOwnsSubject(const Database &db, std::string_view extension, std::string_view account,
+    std::string_view subject, GraphBudget &budget)
+{
+    if (extension.empty() || account.empty() || subject.empty()) return false;
+    const auto version = pragma(db, "PRAGMA user_version");
+    const GraphTrust trust{};
+    std::vector<std::string> members;
+    if (version >= assertionSchemaVersion) {
+        members = readCanonical(db, AliasRelation::SameAs, subject, trust, budget).members;
+    } else {
+        members.emplace_back(subject);
+    }
+
+    const auto checkListingOwned = [&](std::string_view listingId, musicdata::ByteView bodyBytes) -> bool {
+        const auto body = musicdata::decodeRecord(bodyBytes, CatalogueBatch::maxBytes);
+        if (musicdata::textMember(body, "scope") != "account") return false;
+        const auto parsed = parseAccountInstanceOwner(musicdata::textMember(body, "instance"));
+        if (!parsed || parsed->first != extension || parsed->second != account) return false;
+        if (version >= observationCoordinateSchemaVersion) {
+            Query obs(db, R"(SELECT scope,extension,account FROM ops_observation_identity
+                WHERE public_id=?1 AND record_kind='listing')", listingId);
+            while (obs.next()) {
+                budget.step();
+                if (obs.integer(0) == 0 || obs.text(1) != extension || obs.text(2) != account)
+                    return false;
+            }
+            Query legacy(db, R"(SELECT extension,account FROM ops_observation_identity_v29
+                WHERE public_id=?1 AND record_kind='listing')", listingId);
+            while (legacy.next()) {
+                budget.step();
+                if (legacy.text(0) != extension || legacy.text(1) != account)
+                    return false;
+            }
+        } else if (version >= observationSchemaVersion) {
+            Query obs(db, R"(SELECT extension,account FROM ops_observation_identity
+                WHERE public_id=?1 AND record_kind='listing')", listingId);
+            while (obs.next()) {
+                budget.step();
+                if (obs.text(0) != extension || obs.text(1) != account)
+                    return false;
+            }
+        }
+        return true;
+    };
+
+    const auto checkListingIdOwned = [&](std::string_view listingId) -> bool {
+        if (listingId.empty() || musicdata::prefix(listingId) != "listing") return false;
+        Query rec(db, R"(SELECT r.body FROM identity i JOIN entity e USING(rid) JOIN record r USING(rid)
+            WHERE i.public_id=?1 AND e.kind='listing')", listingId);
+        if (!rec.next()) return false;
+        return checkListingOwned(listingId, rec.bytes(0));
+    };
+
+    const auto checkSubjectEvidence = [&](RowId targetRid) -> bool {
+        Query pubEv(db, R"(SELECT 1 FROM evidence
+            WHERE subject_rid=?1 AND kind IN ('catalogue-metadata/1','claim/1','authority-resolution/1')
+            LIMIT 1)", targetRid);
+        if (pubEv.next()) return false;
+
+        Query privEv(db, R"(SELECT r.body FROM evidence e JOIN record r USING(rid)
+            WHERE e.subject_rid=?1 AND e.kind='private-metadata/1')", targetRid);
+        while (privEv.next()) {
+            budget.step();
+            const auto body = musicdata::decodeRecord(privEv.bytes(0), CatalogueBatch::maxBytes);
+            const auto *val = musicdata::member(body, "value");
+            const auto *src = val ? musicdata::member(*val, "source") : nullptr;
+            if (!src) return false;
+            if (musicdata::member(*src, "file")) return false;
+            if (const auto srcListing = musicdata::textMember(*src, "listing"); !srcListing.empty()) {
+                if (!checkListingIdOwned(srcListing)) return false;
+            } else if (const auto srcKey = musicdata::textMember(*src, "key"); !srcKey.empty()) {
+                const auto parsed = parseAccountInstanceOwner(srcKey);
+                if (!parsed || parsed->first != extension || parsed->second != account) return false;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    bool hasOwnedClaim = false;
+    for (const auto &memberId : members) {
+        budget.step();
+        if (version >= observationCoordinateSchemaVersion) {
+            Query obs(db, R"(SELECT scope,extension,account FROM ops_observation_identity
+                WHERE public_id=?1)", memberId);
+            while (obs.next()) {
+                budget.step();
+                if (obs.integer(0) == 0) return false;
+                if (obs.text(1) != extension || obs.text(2) != account) return false;
+                hasOwnedClaim = true;
+            }
+            Query legacy(db, R"(SELECT extension,account FROM ops_observation_identity_v29
+                WHERE public_id=?1)", memberId);
+            while (legacy.next()) {
+                budget.step();
+                if (legacy.text(0) != extension || legacy.text(1) != account) return false;
+                hasOwnedClaim = true;
+            }
+        } else if (version >= observationSchemaVersion) {
+            Query obs(db, R"(SELECT extension,account FROM ops_observation_identity
+                WHERE public_id=?1)", memberId);
+            while (obs.next()) {
+                budget.step();
+                if (obs.text(0) != extension || obs.text(1) != account) return false;
+                hasOwnedClaim = true;
+            }
+        }
+
+        const auto memberRid = identityRow(db, memberId);
+        if (!memberRid) continue;
+        if (!checkSubjectEvidence(*memberRid)) return false;
+
+        if (version >= assertionSchemaVersion) {
+            Query idLinks(db, R"(SELECT 1 FROM link_key
+                WHERE from_rid=?1 AND relation='identified-by' AND state IN (2, 3) LIMIT 1)", *memberRid);
+            if (idLinks.next()) return false;
+
+            std::set<RowId> targets;
+            targets.insert(*memberRid);
+            Query plays(db, R"(SELECT i.public_id FROM link_key k JOIN identity i ON i.rid=k.from_rid
+                WHERE k.to_rid=?1 AND k.relation='plays-recording' AND k.state=3)", *memberRid);
+            while (plays.next()) {
+                budget.step();
+                const auto trackGroup = readCanonical(db, AliasRelation::SameAs, plays.text(0), trust, budget);
+                for (const auto &trackMember : trackGroup.members) {
+                    budget.step();
+                    const auto trackRid = identityRow(db, trackMember);
+                    if (!trackRid) continue;
+                    if (!checkSubjectEvidence(*trackRid)) return false;
+                    targets.insert(*trackRid);
+                }
+            }
+            for (const RowId targetRid : targets) {
+                Query fileLinks(db, R"(SELECT 1 FROM link_key
+                    WHERE to_rid=?1 AND relation='file-of' AND state=3 LIMIT 1)", targetRid);
+                if (fileLinks.next()) return false;
+
+                Query listings(db, R"(SELECT i.public_id, r.body
+                    FROM link_key k
+                    JOIN identity i ON i.rid=k.from_rid
+                    JOIN entity e ON e.rid=k.from_rid
+                    JOIN record r ON r.rid=k.from_rid
+                    WHERE k.to_rid=?1 AND k.relation='listing-of' AND k.state=3 AND e.kind='listing')", targetRid);
+                while (listings.next()) {
+                    budget.step();
+                    if (!checkListingOwned(listings.text(0), listings.bytes(1)))
+                        return false;
+                    hasOwnedClaim = true;
+                }
+            }
+        }
+    }
+    return hasOwnedClaim;
+}
 } // namespace detail
 
 CoreResult<bool> CoreStore::ownsListing(std::string_view extension, std::string_view connection,
@@ -5908,6 +6064,18 @@ CoreResult<bool> CoreStore::ownsListing(std::string_view extension, std::string_
         std::optional<Transaction> snapshot;
         if (db->writable) snapshot.emplace(db->sql, false);
         return detail::listingOwnedBy(db->sql, extension, connection, listing, allowedServices, bool(db->readCancelled));
+    });
+}
+
+CoreResult<bool> CoreStore::accountOwnsSubject(std::string_view extension, std::string_view account,
+    std::string_view subject, const CoreViewOptions &options) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+        GraphBudget budget(options.cancelled, options.maxRows, options.maxBytes);
+        return detail::accountOwnsSubject(db->sql, extension, account, subject, budget);
     });
 }
 

@@ -540,6 +540,8 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
     bool reuseExistingListing = false;
     bool omitListing = false;
     bool skipListingOf = false;
+    std::optional<std::string> reusedListingId;
+    std::optional<std::string> existingSubjectId;
     if (observation.emitsListingOf() && listingKey && subjectKey.recordKind == RecordKind::Recording) {
         checkCancelled(cancelled);
         if (!listingKey->valid() || !subjectKey.valid())
@@ -564,11 +566,15 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
                         omitListing = true;
                         skipListingOf = true;
                     } else {
+                        reusedListingId = *existingListing;
+                        existingSubjectId = *existingSubject;
                         assignments.insert(*listingKey, std::move(*existingListing));
                         assignments.insert(subjectKey, *existingSubject);
                         skipListingOf = true;
                     }
                 } else {
+                    reusedListingId = *existingListing;
+                    existingSubjectId = heldCanon;
                     if (subjectKey.scope == ExtensionCatalogue::ObservationScope::Public)
                         fresh.emplace_back(std::move(subjectCoordinate), heldCanon);
                     assignments.insert(*listingKey, std::move(*existingListing));
@@ -605,6 +611,35 @@ CoreCommandOutcome admitObservation(const Database &db, const ExtensionCatalogue
                     }
                 }
             }
+        }
+    }
+
+    // Account observations write metadata only onto subjects owned by that account.
+    // When the reachable subject is public or owned elsewhere, reuse the held IDs
+    // without storing private-metadata/1, local credits, or candidate identifiers.
+    if (observation.effectiveScope() == ExtensionCatalogue::ObservationScope::Account) {
+        if (!existingSubjectId) {
+            if (!subjectKey.valid()) fail(CoreErrorCode::Rejected, "Invalid observation coordinate");
+            ObservationCoordinate subjectCoordinate(subjectKey);
+            if (auto found = subjectCoordinate.find(db))
+                existingSubjectId = std::move(*found);
+        }
+        const std::optional<std::string> &targetSubjectId = existingSubjectId ? existingSubjectId : legacySubjectId;
+        const std::string checkAccount = existingSubjectId
+            ? subjectKey.account.toStdString()
+            : std::string("media");
+        if (targetSubjectId
+            && !accountOwnsSubject(db, subjectKey.extension.toStdString(),
+                                   checkAccount, *targetSubjectId, budget)) {
+            std::string listingId = reusedListingId.value_or(legacyListingId.value_or(std::string{}));
+            if (listingId.empty() && !omitListing && listingKey && listingKey->valid()) {
+                if (auto foundListing = ObservationCoordinate(*listingKey).find(db))
+                    listingId = std::move(*foundListing);
+            }
+            commit.frontier = readInstallation(db).frontier;
+            commit.changed = false;
+            return {commit.frontier, false, false, {},
+                ObservationAdmission{*targetSubjectId, std::move(listingId), {}, {}}};
         }
     }
 
@@ -972,7 +1007,7 @@ Bytes encodeOutcome(const CoreCommandOutcome &outcome)
         auto value = object();
         setMember(value, "subject", stringValue(observation->subject));
         if (!observation->listing.empty()) setMember(value, "listing", stringValue(observation->listing));
-        setMember(value, "evidence", stringValue(observation->evidence));
+        if (!observation->evidence.empty()) setMember(value, "evidence", stringValue(observation->evidence));
         setMember(value, "artists", idArray(observation->artists));
         setMember(body, "observation", std::move(value));
     }
@@ -1091,9 +1126,11 @@ CoreCommandOutcome previousOutcome(const Query &row)
         const auto subject = textMember(*value, "subject");
         const auto *listingValue = member(*value, "listing");
         const auto listing = listingValue ? asText(*listingValue) : std::string_view{};
-        const auto evidence = textMember(*value, "evidence");
+        const auto *evidenceValue = member(*value, "evidence");
+        const auto evidence = evidenceValue ? asText(*evidenceValue) : std::string_view{};
         const auto *artists = get<Value::Array>(member(*value, "artists"));
-        if (subject.empty() || (listingValue && listing.empty()) || evidence.empty() || !artists)
+        if (subject.empty() || (listingValue && listing.empty())
+            || (evidenceValue && evidence.empty()) || !artists)
             fail(CoreErrorCode::Storage, "Invalid Core observation receipt");
         auto &observation = outcome.observation.emplace(std::string(subject), std::string(listing), std::string(evidence));
         for (const auto &artist : *artists) observation.artists.emplace_back(asText(artist));

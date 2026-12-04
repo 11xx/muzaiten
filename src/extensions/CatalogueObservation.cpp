@@ -479,6 +479,8 @@ PreparedObservation::materialize(const ObservationAssignments &assignments, cons
 {
     if (!validId(fact.origin, "origin") || !validId(fact.evidence, "evidence"))
         return std::unexpected(ObservationError{ObservationError::InvalidFact});
+    if (scope != ObservationScope::Public && listingEffectiveScope == ObservationScope::Public)
+        return std::unexpected(ObservationError{ObservationError::InvalidFact});
     std::set<std::string_view> used;
     for (qsizetype i = 0; i < required.size(); ++i) {
         if (fact.omitListing && listingIdentityIndex && i == *listingIdentityIndex) continue;
