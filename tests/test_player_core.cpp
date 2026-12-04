@@ -274,6 +274,7 @@ private slots:
     void stopAfterFinalRepeatOneStagesCurrentRow();
     void stopAfterFinalCompletionStagesExistingRow();
     void stopAfterFinalCompletionStagesExtensionRow();
+    void resetQueuePreservesDistinctOccurrences();
     void pendingPlayFollowsOccurrence();
     void supersededPlayRejectsLateResolve();
     void expiredPreparedLeaseResolvesAgain();
@@ -1638,6 +1639,29 @@ void PlayerCoreTest::stopAfterFinalCompletionStagesExistingRow()
     QVERIFY(currentChanged.last().at(1).toBool());
     QCOMPARE(m_backend->state(), PlaybackBackend::State::Playing);
     QVERIFY(m_core->radioActive());
+}
+
+void PlayerCoreTest::resetQueuePreservesDistinctOccurrences()
+{
+    auto rows = makeTracks({"/repeated", "/repeated", "/repeated", "/last"});
+    rows[0].queueOccurrenceId = rows[1].queueOccurrenceId = QStringLiteral("first");
+    rows[1].queueOccurrenceBody = "duplicate";
+    rows[3].queueOccurrenceId = QStringLiteral("last");
+    m_core->resetQueue(rows, 1, 3);
+    const auto &restored = m_core->queue();
+    QCOMPARE(restored.size(), rows.size());
+    QCOMPARE(restored[0].queueOccurrenceId, rows[0].queueOccurrenceId);
+    QCOMPARE(restored[3].queueOccurrenceId, rows[3].queueOccurrenceId);
+    QCOMPARE(restored[1].queueOccurrenceBody, rows[1].queueOccurrenceBody);
+    QSet<QString> ids;
+    for (qsizetype i = 0; i < restored.size(); ++i) {
+        QCOMPARE(restored[i].path, rows[i].path);
+        QVERIFY(!restored[i].queueOccurrenceId.isEmpty());
+        ids.insert(restored[i].queueOccurrenceId);
+    }
+    QCOMPARE(ids.size(), rows.size());
+    QCOMPARE(m_core->queueIndex(), 1);
+    QCOMPARE(m_core->playNextInsertIndex(), 3);
 }
 
 void PlayerCoreTest::pendingPlayFollowsOccurrence()

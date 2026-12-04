@@ -4,6 +4,8 @@
 
 ### Performance
 
+- Restoring a long queue tracks occurrence IDs in a set, preserving the order
+  and identity of repeated tracks as the queue grows.
 - Added opt-in desktop startup timings from process start through the first
   painted frame and handled input. Set `MUZAITEN_STARTUP_TIMING=1` to see
   elapsed milliseconds for storage, recovery, queue, audio and window setup.

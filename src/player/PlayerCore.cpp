@@ -10,6 +10,7 @@
 #include <QPointer>
 #include <QRandomGenerator>
 #include <QScopeGuard>
+#include <QSet>
 #include <QUrl>
 
 #include <algorithm>
@@ -2629,10 +2630,14 @@ void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNex
     m_backend->prepareNext({});
     QVector<Track> replacement;
     replacement.reserve(tracks.size());
+    QSet<QString> usedIds;
+    usedIds.reserve(tracks.size());
     for (const Track &track : tracks) {
-        if (acceptTrack(track)) {
-            replacement.push_back(queueOccurrence(track, replacement));
-        }
+        if (!acceptTrack(track)) continue;
+        Track &row = replacement.emplaceBack(track);
+        while (row.queueOccurrenceId.isEmpty() || usedIds.contains(row.queueOccurrenceId))
+            row.queueOccurrenceId = QString::fromStdString(muzaiten::musicdata::TypeId::mint("occurrence").format());
+        usedIds.insert(row.queueOccurrenceId);
     }
     m_queue = std::move(replacement);
     m_preparedNext = {};
