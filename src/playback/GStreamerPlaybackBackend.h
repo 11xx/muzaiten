@@ -96,6 +96,7 @@ private:
     void poll();
     void pollBus();
     void pollPosition();
+    void resetServiceProgress();
     void checkServiceProgress();
     void failServiceDelivery(bool started);
     void clearSource(State finalState);
@@ -113,7 +114,7 @@ private:
     bool authorizeSourceOpen(const QString &uri, State targetState, qint64 positionMs);
     // Issue a flushing seek and arm the in-flight bookkeeping (watchdog +
     // coalescing). Callers must have ruled out the soft-pause/handoff cases.
-    void issueSeek(qint64 positionMs);
+    bool issueSeek(qint64 positionMs);
     void queuePositionRestore(qint64 positionMs);
     void clearNativePositionRestore();
     // Terminal failure of a held-position restore (the transition deadline
@@ -184,7 +185,9 @@ private:
     void deferDsdStart(const QUrl &url, State targetState, const QString &label);
     void publishOutputStatus();
     void pauseInternal(bool release);
-    void beginTargetTransition(State targetState);
+    void requestTransportState(State targetState);
+    bool pipelineSettledAt(State targetState) const;
+    void beginTargetTransition(State targetState, bool settled = false);
     void finishTargetTransition();
     void handleTargetTransitionTimeout();
     void publishObservedState(State observedState);
@@ -314,7 +317,7 @@ private:
     // issued into a pipeline that hasn't finished the previous flush can wedge
     // playbin around a source switch. Only one seek is in flight at a time; the
     // latest requested target waits in m_queuedSeekMs until ASYNC_DONE, and the
-    // watchdog reloads the source if ASYNC_DONE never arrives.
+    // local seek watchdog can reload the source if ASYNC_DONE never arrives.
     bool m_seekInFlight = false;
     qint64 m_queuedSeekMs = -1;
     qint64 m_lastSeekMs = -1;

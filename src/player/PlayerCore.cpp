@@ -143,15 +143,22 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
             started ? QStringLiteral("stream_stalled") : QStringLiteral("stream_start_timeout"));
         // Terminal observers can synchronously start another occurrence.
         if (generation != m_startGeneration) return;
+        const auto &lease = m_activeSource.lease;
+        const PlaybackStall stall{
+            m_currentTrack.queueOccurrenceId,
+            started ? QStringLiteral("Playback timed out after audio stopped")
+                    : QStringLiteral("Playback timed out waiting for audio"),
+            m_activeSource.extensionId.isEmpty() ? lease.extensionId : m_activeSource.extensionId,
+            m_activeSource.connectionId.isEmpty() ? lease.connectionId : m_activeSource.connectionId,
+            lease.leaseId,
+        };
         releaseActiveLease();
         if (generation != m_startGeneration) return;
         releasePreparedLease();
         if (generation != m_startGeneration) return;
         m_activeSource = {};
         m_pendingStagedStartPath.clear();
-        m_stalledOccurrence = m_currentTrack.queueOccurrenceId;
-        m_stallReason = started ? QStringLiteral("Playback timed out after audio stopped")
-                                : QStringLiteral("Playback timed out waiting for audio");
+        m_playbackStall = stall;
         disarmStopAfter(/*restoreGaplessPreparation=*/false);
         if (generation == m_startGeneration) emit playbackStallChanged();
     });
@@ -471,6 +478,16 @@ void PlayerCore::onLeaseInvalidated(const QString &extensionId, const QString &c
         return !src.connectionId.isEmpty() ? src.connectionId : src.lease.connectionId;
     };
 
+    const bool routeInvalidated = reason == QStringLiteral("extension_disabled")
+        || reason == QStringLiteral("signed_out")
+        || reason == QStringLiteral("connection_removed")
+        || reason == QStringLiteral("connection_replaced");
+    if ((routeInvalidated || !leaseId.isEmpty())
+        && matchesTarget(m_playbackStall.extensionId, m_playbackStall.connectionId)
+        && (leaseId.isEmpty() || leaseId == m_playbackStall.leaseId)) {
+        clearPlaybackStall();
+    }
+
     // Check prepared next source first.
     const QString prepExt = sourceExt(m_preparedSource);
     const bool preparedMatchesExt = !prepExt.isEmpty()
@@ -496,11 +513,7 @@ void PlayerCore::onLeaseInvalidated(const QString &extensionId, const QString &c
 
     // Cancel a pending unqueued injected extension start if its extension or
     // connection was disabled or disconnected before admission completed.
-    if (m_pendingInjectedServiceStart
-        && (reason == QStringLiteral("extension_disabled")
-            || reason == QStringLiteral("signed_out")
-            || reason == QStringLiteral("connection_removed")
-            || reason == QStringLiteral("connection_replaced"))) {
+    if (m_pendingInjectedServiceStart && routeInvalidated) {
         if (matchesTarget(m_pendingInjectedServiceStart->routedExtensionId,
                           m_pendingInjectedServiceStart->routedConnectionId)) {
             cancelPendingInjectedServiceStart();
@@ -529,10 +542,7 @@ void PlayerCore::onLeaseInvalidated(const QString &extensionId, const QString &c
         return;
     }
 
-    if (reason == QStringLiteral("extension_disabled")
-        || reason == QStringLiteral("signed_out")
-        || reason == QStringLiteral("connection_removed")
-        || reason == QStringLiteral("connection_replaced")) {
+    if (routeInvalidated) {
         cancelMediaResolution();
         m_activeSource = {};
         m_activeLeaseInvalidated = true;
@@ -743,16 +753,15 @@ void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
 
 QString PlayerCore::playbackStallReason() const
 {
-    if (m_stallReason.isEmpty() || m_stalledOccurrence != m_currentTrack.queueOccurrenceId
-        || m_stalledOccurrence != currentOccurrenceId()) return {};
-    return m_stallReason;
+    if (m_playbackStall.reason.isEmpty() || m_playbackStall.occurrenceId != m_currentTrack.queueOccurrenceId
+        || m_playbackStall.occurrenceId != currentOccurrenceId()) return {};
+    return m_playbackStall.reason;
 }
 
 void PlayerCore::clearPlaybackStall()
 {
-    if (m_stallReason.isEmpty()) return;
-    m_stallReason.clear();
-    m_stalledOccurrence.clear();
+    if (m_playbackStall.reason.isEmpty()) return;
+    m_playbackStall = {};
     emit playbackStallChanged();
 }
 

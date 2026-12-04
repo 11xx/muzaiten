@@ -221,6 +221,11 @@ qint64 clockTimeToMs(gint64 value)
 constexpr GstSeekFlags kSeekFlags
     = static_cast<GstSeekFlags>(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE);
 
+bool seekPipeline(GstElement *pipeline, qint64 positionMs)
+{
+    return gst_element_seek_simple(pipeline, GST_FORMAT_TIME, kSeekFlags, positionMs * GST_MSECOND);
+}
+
 } // namespace
 
 GStreamerPlaybackBackend::GStreamerPlaybackBackend(QObject *parent)
@@ -626,6 +631,7 @@ bool GStreamerPlaybackBackend::authorizeSourceOpen(const QString &uri, State tar
 
 bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qint64 positionMs)
 {
+    m_serviceProgress.invalidate();
     clearNativePositionRestore();
     clearSeekInFlight();
     const bool direct = m_profile.mode == QStringLiteral("bit-perfect");
@@ -664,15 +670,12 @@ bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
     applyStreamTarget();
     beginTargetTransition(targetState);
     if (positionMs > 0
-        && (targetState == State::Playing || m_sinkFactory == QStringLiteral("pipewiresink"))) {
+        && (m_serviceSource || targetState == State::Playing || m_sinkFactory == QStringLiteral("pipewiresink"))) {
         queuePositionRestore(positionMs);
     } else {
         gst_element_set_state(m_playbin, targetState == State::Playing ? GST_STATE_PLAYING : GST_STATE_PAUSED);
         if (targetState == State::Paused && positionMs > 0) {
-            gst_element_seek_simple(m_playbin,
-                                    GST_FORMAT_TIME,
-                                    kSeekFlags,
-                                    static_cast<gint64>(positionMs) * GST_MSECOND);
+            seekPipeline(m_playbin, positionMs);
         }
     }
     m_pollTimer.start();
@@ -739,7 +742,7 @@ void GStreamerPlaybackBackend::pause()
         || m_profile.releaseSinkOnPause || m_dsdActive;
     if (m_nativePositionRestore) {
         m_nativeRestoreRelease = release;
-        beginTargetTransition(State::Paused);
+        if (!m_serviceSource || m_targetState != State::Paused) beginTargetTransition(State::Paused);
         return;
     }
     pauseInternal(release);
@@ -796,6 +799,7 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
         }
         observeRouteBeforeClose();
         m_softPaused = true;
+        m_serviceProgress.invalidate();
         // READY releases the audio device but keeps the element graph intact
         // so re-preroll on resume is fast.  State messages from the
         // PLAYING→PAUSED→READY transitions are suppressed in handleMessage
@@ -807,8 +811,7 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
         finishTargetTransition();
         updateState(m_waitingForOutput && m_resumeOnOutput ? State::Buffering : State::Paused);
     } else if (handoffPositionMs < 0) {
-        beginTargetTransition(State::Paused);
-        gst_element_set_state(m_playbin, GST_STATE_PAUSED);
+        requestTransportState(State::Paused);
     }
 }
 
@@ -832,7 +835,7 @@ void GStreamerPlaybackBackend::resume()
             publishOutputStatus();
         } else {
             m_nativeRestoreRelease = false;
-            beginTargetTransition(State::Playing);
+            if (!m_serviceSource || m_targetState != State::Playing) beginTargetTransition(State::Playing);
         }
         return;
     }
@@ -881,9 +884,7 @@ void GStreamerPlaybackBackend::resume()
         queuePositionRestore(m_resumePositionMs);
         return;
     }
-    beginTargetTransition(State::Playing);
-    gst_element_set_state(m_playbin, GST_STATE_PLAYING);
-    m_pollTimer.start();
+    requestTransportState(State::Playing);
 }
 
 void GStreamerPlaybackBackend::setPlaybackFingerprintTarget(const QString &stableMediaUri)
@@ -1174,7 +1175,7 @@ void GStreamerPlaybackBackend::seek(qint64 positionMs)
     }
 
     // A newly authorized service source must preroll before it can seek.
-    if (m_serviceSource && m_waitingForTargetState && positionMs > 0) {
+    if (m_serviceSource && m_waitingForTargetState && !m_serviceProgress.isValid() && positionMs > 0) {
         queuePositionRestore(positionMs);
         return;
     }
@@ -1183,6 +1184,7 @@ void GStreamerPlaybackBackend::seek(qint64 positionMs)
     // coalesce onto the in-flight one; ASYNC_DONE issues the latest target.
     if (m_seekInFlight) {
         m_queuedSeekMs = positionMs;
+        if (m_serviceSource) resetServiceProgress();
         return;
     }
     issueSeek(positionMs);
@@ -1242,17 +1244,18 @@ void GStreamerPlaybackBackend::failPositionRestore(const QString &message)
     emit errorOccurred(PlaybackRedaction::text(message));
 }
 
-void GStreamerPlaybackBackend::issueSeek(qint64 positionMs)
+bool GStreamerPlaybackBackend::issueSeek(qint64 positionMs)
 {
     m_lastSeekMs = positionMs;
-    const gboolean ok = gst_element_seek_simple(
-        m_playbin,
-        GST_FORMAT_TIME,
-        kSeekFlags,
-        static_cast<gint64>(positionMs) * GST_MSECOND);
+    const bool ok = seekPipeline(m_playbin, positionMs);
     if (ok) {
         m_seekInFlight = true;
-        m_seekWatchdog.start();
+        if (m_serviceSource) {
+            m_transitionTimer.stop();
+            resetServiceProgress();
+        } else {
+            m_seekWatchdog.start();
+        }
         m_pollTimer.start();
         // Rebase the published position to the target now: the UI tracks the
         // seek instantly instead of snapping back until the flush completes,
@@ -1265,6 +1268,7 @@ void GStreamerPlaybackBackend::issueSeek(qint64 positionMs)
     } else {
         clearSeekInFlight();
     }
+    return ok;
 }
 
 void GStreamerPlaybackBackend::clearSeekInFlight()
@@ -1276,9 +1280,8 @@ void GStreamerPlaybackBackend::clearSeekInFlight()
 
 bool GStreamerPlaybackBackend::tryRecoverFromStreamError()
 {
-    // The in-place reload path drives a playbin; the hand-built DSD graph and
-    // a missing pipeline publish the error as before.
-    if (m_playbin == nullptr || m_dsdActive) {
+    // A failing service seek must report its delivery error without reopening the lease.
+    if (m_playbin == nullptr || m_dsdActive || (m_serviceSource && m_seekInFlight)) {
         return false;
     }
     QString uri;
@@ -2301,7 +2304,10 @@ void GStreamerPlaybackBackend::poll()
     pollBus();
     // During a network open, preroll owns the stream. Timeline queries may
     // travel upstream and wait for the same bytes the deadline is watching.
-    if (m_serviceSource && m_waitingForTargetState) return;
+    if (m_serviceSource && (m_waitingForTargetState || m_seekInFlight)) {
+        checkServiceProgress();
+        return;
+    }
     const qint64 previousPosition = m_positionMs;
     pollPosition();
     if (m_audioSinkProbeId == 0 && m_positionMs > previousPosition && m_serviceProgress.isValid())
@@ -2381,6 +2387,12 @@ void GStreamerPlaybackBackend::pollPosition()
     pumpReadAhead(m_positionMs);
 }
 
+void GStreamerPlaybackBackend::resetServiceProgress()
+{
+    m_observedSinkBuffers = m_sinkBuffers.load(std::memory_order_relaxed);
+    m_serviceProgress.start();
+}
+
 void GStreamerPlaybackBackend::checkServiceProgress()
 {
     if (!m_serviceSource || !m_serviceProgress.isValid()
@@ -2403,18 +2415,44 @@ void GStreamerPlaybackBackend::failServiceDelivery(bool started)
     if (revision == m_sourceRevision) clearSource(State::Paused);
 }
 
-void GStreamerPlaybackBackend::beginTargetTransition(State targetState)
+bool GStreamerPlaybackBackend::pipelineSettledAt(State targetState) const
 {
-    m_serviceProgress.invalidate();
+    GstState current = GST_STATE_NULL;
+    GstState pending = GST_STATE_VOID_PENDING;
+    const auto result = gst_element_get_state(m_playbin, &current, &pending, 0);
+    return result != GST_STATE_CHANGE_FAILURE && pending == GST_STATE_VOID_PENDING
+        && stateFromGst(current) == targetState;
+}
+
+void GStreamerPlaybackBackend::requestTransportState(State targetState)
+{
+    // A repeated command owns neither a fresh preroll nor a fresh seek.
+    if (m_serviceSource && targetState == m_targetState
+        && (m_waitingForTargetState || m_seekInFlight)) return;
+
+    const bool settled = m_serviceSource && pipelineSettledAt(targetState);
+    beginTargetTransition(targetState, settled);
+    if (!settled)
+        gst_element_set_state(m_playbin, targetState == State::Playing ? GST_STATE_PLAYING : GST_STATE_PAUSED);
+}
+
+void GStreamerPlaybackBackend::beginTargetTransition(State targetState, bool settled)
+{
+    if (m_serviceSource && m_serviceProgress.isValid() && m_targetState != targetState)
+        resetServiceProgress();
     m_zeroPrerollAbandoned = false;
     m_targetState = targetState;
     m_waitingForTargetState = targetState == State::Playing || targetState == State::Paused;
-    if (m_waitingForTargetState) {
-        m_transitionTimer.start(m_serviceSource ? kServiceOpenTimeoutMs : kTransitionTimeoutMs);
-        m_pollTimer.start();
-    } else {
-        m_transitionTimer.stop();
+    if (settled) {
+        publishObservedState(targetState);
+        return;
     }
+    if (m_waitingForTargetState) m_pollTimer.start();
+    const bool needsPreroll = targetState == State::Playing && !m_serviceProgress.isValid();
+    if (m_waitingForTargetState && (!m_serviceSource || needsPreroll))
+        m_transitionTimer.start(m_serviceSource ? kServiceOpenTimeoutMs : kTransitionTimeoutMs);
+    else
+        m_transitionTimer.stop();
 }
 
 void GStreamerPlaybackBackend::finishTargetTransition()
@@ -2431,8 +2469,11 @@ void GStreamerPlaybackBackend::handleTargetTransitionTimeout()
     if (m_serviceSource) {
         const auto revision = m_sourceRevision;
         pollBus();
-        if (revision == m_sourceRevision && m_waitingForTargetState && !m_transitionTimer.isActive())
-            failServiceDelivery(false);
+        if (revision != m_sourceRevision || !m_waitingForTargetState || m_transitionTimer.isActive()
+            || m_targetState != State::Playing || m_serviceProgress.isValid()) return;
+        if (pipelineSettledAt(m_targetState) && m_pendingSeekMs < 0 && !m_nativePositionRestore)
+            publishObservedState(m_targetState);
+        else failServiceDelivery(false);
         return;
     }
     // A restore still owed its seek cannot be dropped here: its preroll may
@@ -2465,10 +2506,10 @@ void GStreamerPlaybackBackend::publishObservedState(State observedState)
         }
         finishTargetTransition();
     }
-    if (m_serviceSource && observedState == State::Playing && !m_serviceProgress.isValid()) {
-        m_observedSinkBuffers = m_sinkBuffers.load(std::memory_order_relaxed);
-        m_serviceProgress.start();
-    }
+    // A flushing seek re-prerolls in PAUSED even when playback is requested.
+    if (m_serviceSource && m_serviceProgress.isValid() && observedState != m_targetState) return;
+    if (m_serviceSource && observedState == State::Playing && !m_serviceProgress.isValid())
+        resetServiceProgress();
     updateState(observedState);
 }
 
@@ -2561,10 +2602,7 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
             }
             const qint64 seekTo = m_pendingSeekMs;
             if (seekTo > 0) {
-                const gboolean sought = gst_element_seek_simple(m_playbin,
-                                                                GST_FORMAT_TIME,
-                                                                kSeekFlags,
-                                                                static_cast<gint64>(seekTo) * GST_MSECOND);
+                const bool sought = m_serviceSource ? issueSeek(seekTo) : seekPipeline(m_playbin, seekTo);
                 if (!sought) {
                     // The position is still pending, so the failure keeps it as the owed resume point.
                     failPositionRestore(QStringLiteral("Could not restore playback position"));

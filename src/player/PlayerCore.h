@@ -439,8 +439,13 @@ private:
     void restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot);
     bool sourceMatchesOccurrence(const PlayableSource &source, const Track &track) const;
 
-    QString m_stalledOccurrence;
-    QString m_stallReason;
+    struct PlaybackStall {
+        QString occurrenceId;
+        QString reason;
+        QString extensionId;
+        QString connectionId;
+        QString leaseId;
+    } m_playbackStall;
     PlaybackBackend *m_backend = nullptr;
     MediaResolver *m_mediaResolver = nullptr;
     PlaybackSessionTracker *m_sessionTracker = nullptr;

@@ -509,7 +509,7 @@
 
 ### Fixed
 
-- When an extension stream times out before or during playback, the queue pauses on the affected row and shows the reason. Another row can be played immediately.
+- When an extension stream times out before or during playback, the queue pauses on the affected row and shows the reason. Seeking gives the stream a fresh delivery deadline. Repeated Play or Pause commands preserve the current stream. Another row can be played immediately.
 
 - A selected catalogue starts with a header-only History WAL and a stale
   shared-memory index, or with a committed History WAL whose index is

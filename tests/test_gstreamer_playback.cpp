@@ -12,6 +12,7 @@
 #include <QDataStream>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTcpServer>
@@ -59,14 +60,64 @@ bool writeToneWav(const QString &path, double frequencyHz, int durationMs)
     return out.status() == QDataStream::Ok;
 }
 
+// The initial response delivers 1.5 seconds of PCM. A flushing seek must
+// request a new byte range before it can preroll at the requested position.
+class RangeAudioServer final : public QTcpServer {
+public:
+    RangeAudioServer(QByteArray wav, int seekDelayMs)
+        : m_wav(std::move(wav)), m_seekDelayMs(seekDelayMs)
+    {
+        connect(this, &QTcpServer::newConnection, this, [this] {
+            auto *socket = nextPendingConnection();
+            connect(socket, &QTcpSocket::readyRead, socket, [this, socket] {
+                if (!socket->peek(socket->bytesAvailable()).contains("\r\n\r\n")) return;
+                const auto request = QString::fromLatin1(socket->readAll());
+                static const QRegularExpression range(QStringLiteral("^Range: bytes=(\\d+)-(\\d*)"),
+                    QRegularExpression::CaseInsensitiveOption | QRegularExpression::MultilineOption);
+                const auto match = range.match(request);
+                const auto first = match.captured(1).toLongLong();
+                const auto last = match.capturedLength(2) > 0
+                    ? match.captured(2).toLongLong() : m_wav.size() - 1;
+                offsets.append(first);
+                QByteArray headers = "HTTP/1.1 ";
+                if (match.hasMatch()) {
+                    headers += "206 Partial Content\r\nContent-Range: bytes " + QByteArray::number(first)
+                        + "-" + QByteArray::number(last) + "/" + QByteArray::number(m_wav.size());
+                } else {
+                    headers += "200 OK";
+                }
+                socket->write(headers + "\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Length: "
+                              + QByteArray::number(last - first + 1) + "\r\nConnection: close\r\n\r\n");
+                if (offsets.size() == 1) {
+                    socket->write(m_wav.first(24044));
+                } else if (m_seekDelayMs >= 0) {
+                    QTimer::singleShot(m_seekDelayMs, Qt::PreciseTimer, socket, [this, socket, first, last] {
+                        socket->write(m_wav.mid(first, last - first + 1));
+                        socket->disconnectFromHost();
+                    });
+                }
+            });
+        });
+    }
+
+    QList<qint64> offsets;
+
+private:
+    const QByteArray m_wav;
+    const int m_seekDelayMs;
+};
+
 class DelayedServiceResolver final : public MediaResolver {
 public:
     QUrl original, replacement;
     bool grantLease = false;
+    QString connectionId;
     qint64 now = 1000;
     int resolutions = 0;
     QList<PlaybackSessionEvent> admissions;
     std::function<void()> replace;
+    LeaseInvalidated invalidate;
+    void setLeaseInvalidatedCallback(LeaseInvalidated callback) override { invalidate = std::move(callback); }
 
     Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override
     {
@@ -74,10 +125,11 @@ public:
         PlayableSource source;
         source.url = purpose == ResolvePurpose::Revalidate ? replacement : original;
         source.extensionId = QStringLiteral("example.native");
+        source.connectionId = connectionId;
         source.expiresAtMs = now + 60000;
         if (grantLease) {
             source.lease = {source.extensionId, QString::number(id), track.queueOccurrenceId,
-                {}, 0, 1, source.expiresAtMs};
+                connectionId, 0, 1, source.expiresAtMs};
         }
         auto resolved = [id, source, done = std::move(done)] {
             done({id, 0, Async::Status::Ok, source, {}});
@@ -117,6 +169,7 @@ private slots:
         QVERIFY(server.listen(QHostAddress::LocalHost));
         DelayedServiceResolver resolver;
         resolver.grantLease = true;
+        resolver.connectionId = QStringLiteral("fixture-account");
         resolver.original = QUrl(QStringLiteral("http://127.0.0.1:%1/audio").arg(server.serverPort()));
         auto *backend = new GStreamerPlaybackBackend;
         PlayerCore player(backend);
@@ -135,15 +188,25 @@ private slots:
         socket->flush();
         QVERIFY(backend->m_transitionTimer.isActive());
         backend->m_transitionTimer.start(30);
+        player.play();
+        QVERIFY(backend->m_transitionTimer.remainingTime() <= 30);
         QTRY_COMPARE(backend->state(), PlaybackBackend::State::Paused);
         QVERIFY(!backend->hasSource());
         QVERIFY(!backend->m_pollTimer.isActive());
-        QVERIFY(!player.playbackStallReason().isEmpty());
+        QCOMPARE(player.playbackStallReason(), QStringLiteral("Playback timed out waiting for audio"));
         QCOMPARE(player.queueIndex(), 0);
         QCOMPARE(skipped.size(), 0);
+        QCOMPARE(std::ranges::count_if(reports, [](const auto &args) {
+            return qvariant_cast<PlaybackSessionEvent>(args.front()).kind == PlaybackSessionEvent::Kind::Ended;
+        }), 1);
         const auto terminal = qvariant_cast<PlaybackSessionEvent>(reports.last().at(0));
         QCOMPARE(terminal.endReason, PlaybackSessionEvent::EndReason::Error);
         QCOMPARE(terminal.error, QStringLiteral("stream_start_timeout"));
+        const auto reason = player.playbackStallReason();
+        resolver.invalidate(QStringLiteral("other.extension"), {}, {}, QStringLiteral("extension_disabled"));
+        resolver.invalidate(QStringLiteral("example.native"), QStringLiteral("other-account"), {},
+                            QStringLiteral("signed_out"));
+        QCOMPARE(player.playbackStallReason(), reason);
         player.resumeCurrentAfterOutputSwitch(0, 0, true);
         QCOMPARE(resolver.resolutions, 1);
 
@@ -155,6 +218,158 @@ private slots:
         QCOMPARE(player.queueIndex(), 0);
         QCOMPARE(resolver.resolutions, 2);
         QVERIFY(player.playbackStallReason().isEmpty());
+    }
+
+    void openDeadlineChecksPipelineWhenBusNotificationsAreMissing()
+    {
+        QTemporaryDir dir;
+        const auto url = QUrl::fromLocalFile(dir.filePath(QStringLiteral("audio.wav")));
+        QVERIFY(writeToneWav(url.toLocalFile(), 440.0, 4000));
+        GStreamerPlaybackBackend backend;
+        backend.setServiceSourceCheck([](const QUrl &) { return true; });
+        backend.setSourceIdentity(MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri(), url);
+        backend.play(url);
+        backend.m_pollTimer.stop();
+        GstState current = GST_STATE_NULL;
+        gst_element_get_state(backend.m_playbin, &current, nullptr, 2 * GST_SECOND);
+        QCOMPARE(current, GST_STATE_PLAYING);
+        auto *bus = gst_element_get_bus(backend.m_playbin);
+        gst_bus_set_flushing(bus, TRUE);
+        gst_bus_set_flushing(bus, FALSE);
+        gst_object_unref(bus);
+        QVERIFY(backend.m_waitingForTargetState);
+        backend.m_transitionTimer.start(30);
+        QTRY_COMPARE(backend.state(), PlaybackBackend::State::Playing);
+        QVERIFY(backend.hasSource());
+        QTRY_VERIFY(backend.position() >= 200);
+    }
+
+    void repeatedServiceTransportRequest_data()
+    {
+        QTest::addColumn<bool>("paused");
+        QTest::newRow("play-while-playing") << false;
+        QTest::newRow("pause-while-paused") << true;
+    }
+
+    void repeatedServiceTransportRequest()
+    {
+        QFETCH(bool, paused);
+        QTemporaryDir dir;
+        DelayedServiceResolver resolver;
+        resolver.grantLease = true;
+        resolver.original = QUrl::fromLocalFile(dir.filePath(QStringLiteral("audio.wav")));
+        QVERIFY(writeToneWav(resolver.original.toLocalFile(), 440.0, 30000));
+        auto *backend = new GStreamerPlaybackBackend;
+        PlaybackProfile profile;
+        profile.releaseSinkOnPause = false;
+        backend->setProfile(profile);
+        PlayerCore player(backend);
+        player.setClock([&] { return resolver.now; });
+        player.setMediaResolver(&resolver);
+        Track track;
+        track.path = MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri();
+        player.resetQueue({track});
+        player.playAt(0);
+        QTRY_VERIFY(backend->position() >= 300);
+        const auto session = player.currentPlaybackSessionId();
+        const auto lease = player.activeSource().lease;
+        if (paused) {
+            backend->pause();
+            QTRY_COMPARE(backend->state(), PlaybackBackend::State::Paused);
+            backend->pause();
+        } else {
+            player.play();
+        }
+        const qint64 held = backend->position();
+        QVERIFY(!backend->m_transitionTimer.isActive());
+        if (!paused) QTRY_VERIFY_WITH_TIMEOUT(backend->position() > held + 150, 1000);
+        QTest::qWait(8250);
+        QCOMPARE(player.currentPlaybackSessionId(), session);
+        QCOMPARE(player.activeSource().lease, lease);
+        QCOMPARE(resolver.resolutions, 1);
+        QVERIFY(backend->hasSource());
+        QVERIFY(player.playbackStallReason().isEmpty());
+        QCOMPARE(backend->state(), paused ? PlaybackBackend::State::Paused : PlaybackBackend::State::Playing);
+        if (paused) QVERIFY(std::abs(backend->position() - held) < 250);
+        else QVERIFY(backend->position() >= held + 7500);
+    }
+
+    void bufferingAfterServiceSeek_data()
+    {
+        QTest::addColumn<int>("waitBeforeSeekMs");
+        QTest::addColumn<int>("seekDelayMs");
+        QTest::newRow("slow-healthy") << 0 << 4500;
+        QTest::newRow("stalled") << 0 << -1;
+        QTest::newRow("healthy-after-gap") << 8500 << 3500;
+    }
+
+    void bufferingAfterServiceSeek()
+    {
+        QFETCH(int, waitBeforeSeekMs);
+        QFETCH(int, seekDelayMs);
+        QTemporaryDir dir;
+        QFile wav(dir.filePath(QStringLiteral("audio.wav")));
+        QVERIFY(writeToneWav(wav.fileName(), 440.0, 30000));
+        QVERIFY(wav.open(QIODevice::ReadOnly));
+        RangeAudioServer server(wav.readAll(), seekDelayMs);
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        DelayedServiceResolver resolver;
+        resolver.grantLease = true;
+        resolver.connectionId = QStringLiteral("fixture-account");
+        resolver.original = QUrl(QStringLiteral("http://127.0.0.1:%1/audio").arg(server.serverPort()));
+        auto *backend = new GStreamerPlaybackBackend;
+        PlayerCore player(backend);
+        player.setClock([&] { return resolver.now; });
+        player.setMediaResolver(&resolver);
+        QSignalSpy reports(&player, &PlayerCore::playbackSessionEvent);
+        QSignalSpy skipped(&player, &PlayerCore::trackStartSkipped);
+        Track track;
+        track.path = MediaRef{QStringLiteral("example.native"), QStringLiteral("item")}.toUri();
+        player.resetQueue({track});
+        player.playAt(0);
+        QTRY_VERIFY(backend->position() >= 300);
+        const auto session = player.currentPlaybackSessionId();
+        QTest::qWait(waitBeforeSeekMs);
+        QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+        QElapsedTimer elapsed;
+        elapsed.start();
+        QSignalSpy states(backend, &PlaybackBackend::stateChanged);
+        QSignalSpy positions(backend, &PlaybackBackend::positionChanged);
+        player.seekTo(15000);
+        QTRY_VERIFY(server.offsets.size() >= 2);
+        if (seekDelayMs < 0) {
+            QVERIFY(QTest::qWaitFor([&] { return !backend->hasSource(); }, 13500));
+            QVERIFY(elapsed.elapsed() >= 10000);
+            QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
+            QCOMPARE(backend->position(), 15000);
+            QCOMPARE(player.playbackStallReason(), QStringLiteral("Playback timed out after audio stopped"));
+            QSignalSpy changed(&player, &PlayerCore::playbackStallChanged);
+            resolver.invalidate(QStringLiteral("example.native"), QStringLiteral("fixture-account"), {},
+                                QStringLiteral("signed_out"));
+            QVERIFY(player.playbackStallReason().isEmpty());
+            QCOMPARE(changed.count(), 1);
+        } else {
+            QVERIFY(QTest::qWaitFor([&] { return backend->position() > 15200; }, seekDelayMs + 2500));
+            QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+            QCOMPARE(player.currentPlaybackSessionId(), session);
+            QVERIFY(player.playbackStallReason().isEmpty());
+        }
+        QCOMPARE(std::ranges::count_if(states, [](const auto &args) {
+            return qvariant_cast<PlaybackBackend::State>(args.front()) == PlaybackBackend::State::Paused;
+        }), seekDelayMs < 0 ? 1 : 0);
+        for (const auto &args : positions) QVERIFY(args.front().toLongLong() >= 15000);
+        QCOMPARE(server.offsets, (QList<qint64>{0, 240044}));
+        QCOMPARE(skipped.size(), 0);
+        int ended = 0;
+        for (const auto &report : reports) {
+            const auto event = report.front().value<PlaybackSessionEvent>();
+            if (event.kind != PlaybackSessionEvent::Kind::Ended) continue;
+            ++ended;
+            QCOMPARE(event.sessionId, session);
+            QCOMPARE(event.error, QStringLiteral("stream_stalled"));
+            QCOMPARE(event.endReason, PlaybackSessionEvent::EndReason::Error);
+        }
+        QCOMPARE(ended, seekDelayMs < 0 ? 1 : 0);
     }
 
     void terminalStallObserverCanPlayAnotherOccurrence()
