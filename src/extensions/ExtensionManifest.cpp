@@ -16,7 +16,7 @@
 #include <algorithm>
 
 namespace ExtensionManifestReader {
-ExtensionManifest read(const QString &path)
+static ExtensionManifest read(const QString &path, bool verifyExecutable)
 {
     ExtensionManifest result;
     result.path = QFileInfo(path).absoluteFilePath();
@@ -260,21 +260,28 @@ ExtensionManifest read(const QString &path)
         if (hasRecording && hasTrack && explicitPlayableCount != 1)
             return fail(QStringLiteral("Extension service_items declaring both recording and track must mark exactly one as playable"));
     }
-    QFile binary(result.status.executable);
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    if (!binary.open(QIODevice::ReadOnly) || !hash.addData(&binary))
-        return fail(QStringLiteral("Cannot fingerprint extension executable"));
-    const QByteArray binaryHash = hash.result();
-    hash.reset();
-    hash.addData(bytes);
-    hash.addData(QByteArray(1, '\0'));
-    hash.addData(result.status.executable.toUtf8());
-    hash.addData(QByteArray(1, '\0'));
-    hash.addData(binaryHash);
-    result.fingerprint = hash.result().toHex();
+    if (verifyExecutable) {
+        QFile binary(result.status.executable);
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        if (!binary.open(QIODevice::ReadOnly) || !hash.addData(&binary))
+            return fail(QStringLiteral("Cannot fingerprint extension executable"));
+        const QByteArray binaryHash = hash.result();
+        hash.reset();
+        hash.addData(bytes);
+        hash.addData(QByteArray(1, '\0'));
+        hash.addData(result.status.executable.toUtf8());
+        hash.addData(QByteArray(1, '\0'));
+        hash.addData(binaryHash);
+        result.fingerprint = hash.result().toHex();
+    }
     result.valid = true;
     result.status.state = ExtensionStatus::State::Disabled;
     return result;
+}
+
+ExtensionManifest read(const QString &path)
+{
+    return read(path, true);
 }
 
 QVector<ExtensionManifest> discover(const QStringList &directories)
@@ -288,7 +295,7 @@ QVector<ExtensionManifest> discover(const QStringList &directories)
             const QString canonical = entry.canonicalFilePath();
             if (seenPaths.contains(canonical)) continue;
             seenPaths.insert(canonical);
-            auto manifest = read(entry.absoluteFilePath());
+            auto manifest = read(entry.absoluteFilePath(), false);
             const auto previous = ids.constFind(manifest.status.id);
             if (previous != ids.cend()) {
                 auto &other = result[*previous];

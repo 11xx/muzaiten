@@ -58,10 +58,11 @@ std::shared_ptr<const ServiceRoutingTable> ServiceRoutingTable::empty()
 
 std::shared_ptr<const ServiceRoutingTable> ServiceRoutingTable::build(
     QVector<ExtensionRouteEntry> extensions,
-    QHash<QString, QString> preferredRoutes, ConnectionStorage storage)
+    QHash<QString, QString> preferredRoutes, ConnectionStorage storage, bool checkingFingerprints)
 {
     auto table = std::make_shared<ServiceRoutingTable>();
     table->m_connectionStorage = storage;
+    table->m_checkingFingerprints = checkingFingerprints;
     std::ranges::sort(extensions, {}, &ExtensionRouteEntry::id);
     table->m_extensions = std::move(extensions);
     table->m_extensionIndex.reserve(table->m_extensions.size());
@@ -434,7 +435,7 @@ ServiceRouteResult ServiceRoutingTable::routeTrack(const Track &track, TrackUse 
 
 QString ServiceRoutingTable::playbackWaitReason(const Track &track, const ServiceRouteResult &route) const
 {
-    Q_UNUSED(track);
+    if (m_checkingFingerprints && track.hasServiceSource()) return QStringLiteral("Checking extension approvals");
     if (route.status == ServiceRouteResult::Status::ConnectionsLoading) return route.message;
     if (route.status != ServiceRouteResult::Status::Routed) return {};
     const auto it = m_extensionIndex.constFind(route.extensionId);
@@ -520,7 +521,8 @@ DerivedPlaybackRefs ServiceRoutingTable::derivePlaybackRefs(const QString &exten
 
 bool ServiceRoutingTable::operator==(const ServiceRoutingTable &other) const
 {
-    return m_connectionStorage == other.m_connectionStorage
+    return m_checkingFingerprints == other.m_checkingFingerprints
+        && m_connectionStorage == other.m_connectionStorage
         && m_extensions == other.m_extensions && m_preferredRoutes == other.m_preferredRoutes;
 }
 

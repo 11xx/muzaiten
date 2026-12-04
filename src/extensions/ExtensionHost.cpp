@@ -398,6 +398,7 @@ public:
     bool initialized = false, storageHealthy = false, backlogsLoaded = false, shuttingDown = false;
     bool shutdownStarting = false, shutdownDraining = false, refreshPending = false, outboxClosed = false, outboxClosing = false;
     bool correlationsDrained = true, shutdownStorageClean = true;
+    bool checkingFingerprints = false;
     QTimer maintenance, shutdownTimer, wakeTimer;
     std::vector<std::function<void(bool)>> shutdownDone;
     qint64 shutdownDeadline = 0;
@@ -479,17 +480,17 @@ public:
     {
         qRegisterMetaType<std::shared_ptr<const ServiceRoutingTable>>("std::shared_ptr<const ServiceRoutingTable>");
         artworkWorker.setMaxThreadCount(1);
+        QMap<QString, QString> approvedPaths;
         for (auto manifest : ExtensionManifestReader::discover(paths.manifestDirs)) {
             Entry entry;
             entry.manifest = std::move(manifest);
             auto &status = entry.manifest.status;
             entry.approval = readApproval(settings.setting(approvalKey(status.id)));
-            entry.enabled = entry.approval.enabled && entry.manifest.valid;
-            status.granted = grantFor(entry.manifest, entry.approval);
-            if (entry.enabled) status.state = entry.approval.fingerprint == entry.manifest.fingerprint
-                ? ExtensionStatus::State::Stopped : ExtensionStatus::State::NeedsApproval;
+            if (entry.manifest.valid && !entry.approval.fingerprint.isEmpty())
+                approvedPaths.insert(status.id, entry.manifest.path);
             entries.emplace(status.id, std::move(entry));
         }
+        if (!approvedPaths.isEmpty()) verifyApprovals(std::move(approvedPaths));
         refreshServiceRouting(false);
         secrets.changed = [this] { emit q->extensionsChanged(); };
         secrets.vaultChanged = [this] { emit q->secretVaultChanged(); };
@@ -530,6 +531,42 @@ public:
                 refresh();
             });
         });
+    }
+    void verifyApprovals(QMap<QString, QString> pathsById)
+    {
+        checkingFingerprints = true;
+        using Results = QMap<QString, ExtensionManifest>;
+        auto *watch = new QFutureWatcher<Results>(q);
+        QObject::connect(watch, &QFutureWatcher<Results>::finished, q, [this, watch] {
+            watch->deleteLater();
+            if (shuttingDown) return;
+            auto results = watch->result();
+            for (auto [id, manifest] : results.asKeyValueRange()) {
+                auto &entry = entries.at(id);
+                if (manifest.status.id != id) {
+                    entry.manifest.valid = false;
+                    entry.manifest.status.state = ExtensionStatus::State::Refused;
+                    entry.manifest.status.lastError = entry.manifest.status.message =
+                        QStringLiteral("Extension identifier changed during discovery");
+                    continue;
+                }
+                entry.manifest = std::move(manifest);
+                entry.enabled = entry.approval.enabled && entry.manifest.valid;
+                auto &status = entry.manifest.status;
+                status.granted = grantFor(entry.manifest, entry.approval);
+                if (entry.enabled) status.state = entry.approval.fingerprint == entry.manifest.fingerprint
+                    ? ExtensionStatus::State::Stopped : ExtensionStatus::State::NeedsApproval;
+            }
+            checkingFingerprints = false;
+            emit q->extensionsChanged();
+            if (storageHealthy) refresh();
+        });
+        watch->setFuture(QtConcurrent::run([pathsById = std::move(pathsById)] {
+            Results results;
+            for (const auto &[id, path] : pathsById.asKeyValueRange())
+                results.insert(id, ExtensionManifestReader::read(path));
+            return results;
+        }));
     }
     Entry *find(const QString &id)
     {
@@ -611,7 +648,7 @@ public:
                 if (!val.isEmpty()) preferred.insert(svc, val);
             }
         }
-        return ServiceRoutingTable::build(std::move(rows), std::move(preferred), connectionStorage);
+        return ServiceRoutingTable::build(std::move(rows), std::move(preferred), connectionStorage, checkingFingerprints);
     }
     void refreshServiceRouting(bool notify)
     {
@@ -1645,7 +1682,7 @@ public:
     }
     void refresh()
     {
-        if (!initialized || refreshPending || shuttingDown) return;
+        if (!initialized || checkingFingerprints || refreshPending || shuttingDown) return;
         refreshPending = true;
         outbox.backlogs([this](QVector<ExtensionBacklog> values, QString problem) {
             refreshPending = false;
@@ -3162,7 +3199,8 @@ QVector<ExtensionStatus> ExtensionHost::extensions() const
         status.approvedVersion = entry.approval.version;
         status.accountLabel = entry.accountLabel;
         status.accountHandle = entry.accountHandle;
-        status.updateAvailable = entry.manifest.valid && !entry.approval.fingerprint.isEmpty()
+        status.updateAvailable = entry.manifest.valid && !entry.manifest.fingerprint.isEmpty()
+            && !entry.approval.fingerprint.isEmpty()
             && entry.approval.fingerprint != entry.manifest.fingerprint;
         if (status.updateAvailable) {
             for (const auto &cap : status.availableOptional) {

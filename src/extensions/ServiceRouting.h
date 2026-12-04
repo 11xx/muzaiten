@@ -123,7 +123,8 @@ public:
     static std::shared_ptr<const ServiceRoutingTable> empty();
     static std::shared_ptr<const ServiceRoutingTable> build(
         QVector<ExtensionRouteEntry> extensions,
-        QHash<QString, QString> preferredRoutes = {}, ConnectionStorage storage = ConnectionStorage::Loaded);
+        QHash<QString, QString> preferredRoutes = {}, ConnectionStorage storage = ConnectionStorage::Loaded,
+        bool checkingFingerprints = false);
 
     ConnectionStorage connectionStorage() const { return m_connectionStorage; }
 
@@ -164,6 +165,7 @@ private:
                                                bool requirePlayback,
                                                const QString &savedAccountPin = {}) const;
 
+    bool m_checkingFingerprints = false;
     ConnectionStorage m_connectionStorage = ConnectionStorage::Loaded;
     QVector<ExtensionRouteEntry> m_extensions;
     QHash<QString, qsizetype> m_extensionIndex;

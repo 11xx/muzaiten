@@ -209,6 +209,7 @@ private slots:
     void initTestCase();
     void disabledIntrospectionDoesNotStartCode();
     void changedExecutableRequiresApprovalBeforeAction();
+    void restartVerifiesBeforePublishingGrants();
     void disableRequiresAcknowledgementAndRestartRetainsReports();
     void foreignAckBelowCommittedOwnSequenceIsRejected();
     void shutdownBudgetReportsUnclean();
@@ -277,6 +278,33 @@ void ExtensionHostTest::changedExecutableRequiresApprovalBeforeAction()
     QCOMPARE(accepted->values.first().value->tracks.size(), 1);
     const QString identity = MediaRef{id, QStringLiteral("fixture")}.toUri();
     QCOMPARE(accepted->values.first().value->tracks.first().path, identity);
+}
+
+void ExtensionHostTest::restartVerifiesBeforePublishingGrants()
+{
+    Fixture fixture;
+    const QString id = QStringLiteral("example.fixture");
+    QVERIFY(fixture.add(id));
+    QVERIFY(fixture.start());
+    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.close());
+    fixture.host = std::make_unique<ExtensionHost>(fixture.paths, *fixture.settings, fixture.timing);
+    QVERIFY(fixture.status(id)->granted.isEmpty());
+    QTRY_COMPARE(fixture.status(id)->state, ExtensionStatus::State::Stopped);
+    QVERIFY(fixture.status(id)->granted.contains(QStringLiteral("actions")));
+    QVERIFY(fixture.close());
+    QFile executable(fixture.executable(id));
+    QVERIFY(executable.open(QIODevice::Append));
+    QVERIFY(executable.write("\n# changed\n") > 0);
+    executable.close();
+    QVERIFY(fixture.start());
+    const auto status = fixture.status(id);
+    QVERIFY(status && status->state == ExtensionStatus::State::NeedsApproval);
+    QVERIFY(status->updateAvailable && status->granted.isEmpty());
+    const auto refused = fixture.invoke(id);
+    QTRY_COMPARE(refused->values.size(), 1);
+    QVERIFY(!refused->values.first().ok());
+    QCOMPARE(fixture.launches(id), 0);
 }
 
 // Claim: a no-ack helper retains reports, disable demands explicit backlog

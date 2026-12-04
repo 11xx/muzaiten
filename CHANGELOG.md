@@ -4,6 +4,8 @@
 
 ### Performance
 
+- Extension discovery defers executable hashing. Stored approvals verify in
+  the background, and every helper launch checks the approved fingerprint.
 - Restoring a long queue tracks occurrence IDs in a set, preserving the order
   and identity of repeated tracks as the queue grows.
 - Added opt-in desktop startup timings from process start through the first

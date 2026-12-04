@@ -12,5 +12,6 @@ struct ExtensionManifest {
 };
 namespace ExtensionManifestReader {
 ExtensionManifest read(const QString &path);
+// Discovery returns descriptors. Approval and launch use a fully fingerprinted read.
 QVector<ExtensionManifest> discover(const QStringList &directories);
 }
