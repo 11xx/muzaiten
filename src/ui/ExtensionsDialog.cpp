@@ -211,6 +211,7 @@ struct StorageView {
     QVector<ExtensionStatus> extensions;
     ExtensionSecretStatus storage;
     ExtensionSecrets::VaultState vault;
+    bool onlineChecks;
 };
 } // namespace
 
@@ -404,6 +405,18 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent, QString 
     storageOuter->setContentsMargins(0, 10, 0, 0);
     storageOuter->setSpacing(6);
 
+    m_onlineChecks = new QCheckBox(QStringLiteral("Check GitHub Releases for extension updates"), m_storageFooter);
+    storageOuter->addWidget(m_onlineChecks);
+    connect(m_onlineChecks, &QCheckBox::clicked, this, [this](bool enabled) {
+        m_onlineChecks->setEnabled(false);
+        m_client->queryValue(this, [enabled](AppCore &core) {
+            return core.extensionHost() && core.extensionHost()->setOnlineReleaseChecks(enabled);
+        }, [this](Async::Result<bool> result) {
+            if (!result.ok() || !*result.value) m_message->setText(QStringLiteral("Could not save online update checks"));
+            refresh();
+        });
+    });
+    m_onlineChecks->setEnabled(false);
     auto *storageRow = new QHBoxLayout;
     storageRow->setSpacing(8);
     storageRow->addWidget(new QLabel(QStringLiteral("Credential storage"), m_storageFooter));
@@ -604,7 +617,11 @@ void ExtensionsDialog::updateInspector()
     }
 
     m_detailName->setText(ext->name);
-    m_detailVersion->setText(ext->version.isEmpty() ? QString() : QStringLiteral("v%1").arg(ext->version));
+    QString releaseLabel = QStringLiteral("v%1 · %2 · %3").arg(ext->version, ext->releaseTrust,
+        ext->releaseSource == QStringLiteral("local") ? QStringLiteral("Locally managed") : QStringLiteral("Managed"));
+    if (!ext->remoteVersion.isEmpty()) releaseLabel += QStringLiteral(" · Update available: %1").arg(ext->remoteVersion);
+    if (!ext->releaseHold.isEmpty()) releaseLabel += QStringLiteral(" · ") + ext->releaseHold;
+    m_detailVersion->setText(releaseLabel);
     m_detailStatusPill->setText(friendlyStatusLabel(*ext));
     m_detailStatusPill->show();
 
@@ -779,7 +796,7 @@ void ExtensionsDialog::refresh()
     const quint64 revision = ++m_revision;
     m_client->queryValue(this, [](AppCore &core) {
         const auto *host = core.extensionHost();
-        return host ? std::optional(StorageView{host->extensions(), host->secretStatus(), host->secretVaultState()})
+        return host ? std::optional(StorageView{host->extensions(), host->secretStatus(), host->secretVaultState(), host->onlineReleaseChecks()})
                     : std::nullopt;
     }, [this, revision](Async::Result<std::optional<StorageView>> result) {
         m_refreshPending = false;
@@ -788,7 +805,9 @@ void ExtensionsDialog::refresh()
         if (!*result.value) return;
         QString keep = std::exchange(m_requestedExtension, {});
         if (keep.isEmpty() && selected()) keep = selected()->id;
-        auto &[extensions, storage, vault] = **result.value;
+        auto &[extensions, storage, vault, onlineChecks] = **result.value;
+        m_onlineChecks->setChecked(onlineChecks);
+        m_onlineChecks->setEnabled(true);
         m_extensions = std::move(extensions);
         m_storageLoaded = true;
         m_vaultUnlocked = vault.unlocked;

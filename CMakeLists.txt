@@ -928,6 +928,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/extensions/ExtensionAuth.cpp
     src/extensions/ExtensionArtworkWorker.cpp
     src/extensions/ExtensionHost.cpp
+    src/extensions/ExtensionReleaseStore.cpp
     src/extensions/ExtensionCatalogueWire.cpp
     src/extensions/ExtensionLibrary.cpp
     src/extensions/ExtensionSecrets.cpp
@@ -1201,6 +1202,8 @@ target_link_libraries(muzaiten_catalogue_search
 
 add_library(muzaiten_runtime STATIC ${MUZAITEN_RUNTIME_SOURCES})
 muzaiten_configure_library(muzaiten_runtime)
+qt_add_resources(muzaiten_runtime extension_release_worker PREFIX "/release"
+    BASE src/extensions FILES src/extensions/release_worker.py)
 target_link_libraries(muzaiten_runtime PUBLIC
     muzaiten_core muzaiten_audio_fingerprint muzaiten_catalogue_search muzaiten_db muzaiten_features muzaiten_ipc muzaiten_mpd
     muzaiten_mpris muzaiten_player muzaiten_playback muzaiten_playlist
@@ -1499,6 +1502,14 @@ if(NOT TARGET uninstall)
 endif()
 
 include(CTest)
+option(MUZAITEN_RELEASE_FIXTURES "Use isolated test release keys and loopback transport" OFF)
+if(MUZAITEN_RELEASE_FIXTURES)
+    if(NOT BUILD_TESTING)
+        message(FATAL_ERROR "Release fixtures require a test build")
+    endif()
+    set_property(SOURCE src/extensions/ExtensionReleaseStore.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS MUZAITEN_RELEASE_FIXTURES)
+endif()
 if(BUILD_TESTING)
     set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
     include(cmake/TestLibraries.cmake)

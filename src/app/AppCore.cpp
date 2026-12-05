@@ -670,6 +670,8 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         m_analysisRunning = status.running;
     });
     auto extensionPaths = ExtensionHost::defaultPaths(m_stores.profile().root.isEmpty() ? m_stores.profile() : m_stores.runtimeProfile());
+    const auto releaseData = AppPaths::dataDir(m_stores.profile(), false);
+    if (!releaseData.isEmpty()) extensionPaths.managedRoot = QDir(releaseData).filePath(QStringLiteral("managed-extensions"));
     m_extensions = new ExtensionHost(std::move(extensionPaths), *m_state, ExtensionHost::Timing{},
                                      this, ExtensionHost::ApprovalStart::AfterRecovery);
     StartupTiming::mark("extension_host_constructed");
@@ -7433,6 +7435,21 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
                          : error(QString::fromStdString(result.error().detail)));
         });
         return {};
+    }
+    if (command == QStringLiteral("extensions-install") || command == QStringLiteral("extensions-check-updates")
+        || command == QStringLiteral("extensions-install-update")) {
+        const auto reply = m_ipc->deferReply();
+        if (!reply) return error(QStringLiteral("Extension releases require a running instance"));
+        const auto operation = command.endsWith(QLatin1String("check-updates")) ? QStringLiteral("check")
+            : command.endsWith(QLatin1String("install-update")) ? QStringLiteral("download") : QStringLiteral("install");
+        m_extensions->releaseCommand(operation, args, reply);
+        return {};
+    }
+    if (command == QStringLiteral("extensions-online-checks")) {
+        if (!args.value("enabled").isBool()) return error(QStringLiteral("Choose on or off"));
+        if (!m_extensions->setOnlineReleaseChecks(args.value("enabled").toBool()))
+            return error(QStringLiteral("Could not save online check setting"));
+        return {{"ok", true}, {"online_checks", m_extensions->onlineReleaseChecks()}};
     }
     if (command == QStringLiteral("extensions-update")) {
         const auto reply = m_ipc->deferReply();

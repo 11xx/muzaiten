@@ -209,6 +209,9 @@ void printUsage()
         "  extensions list | status [id]  inspect Extensions without starting them\n"
         "  extensions-log ID       read bounded, redacted helper diagnostics\n"
         "  extensions enable <id> [--grant <capability>]  approve unsandboxed user code\n"
+        "  extensions install <archive> [--signature <file>] [--confirm-key <fingerprint>] [--confirm-unsigned]\n"
+        "  extensions check-updates [id] | install-update <id> [--confirm-key <fingerprint>]\n"
+        "  extensions online-checks on|off  choose whether to check GitHub Releases\n"
         "  extensions update <id> [--grant <capability>]  update and keep the account\n"
         "  extensions disable <id> [--acknowledge-backlog]  retain pending reports\n"
         "  extensions connect <id>  start the approved helper to open a connection\n"
@@ -3292,6 +3295,27 @@ int main(int argc, char **argv) try
             if (arguments.size() > (verb == QLatin1String("status") ? 1 : 0))
                 return fail(QStringLiteral("extensions list takes no arguments; status accepts an optional id"));
             if (!arguments.isEmpty()) args.insert(QStringLiteral("id"), arguments.takeFirst());
+        } else if (verb == QLatin1String("check-updates")) {
+            if (arguments.size() > 1) return fail(QStringLiteral("check-updates accepts an optional extension ID"));
+            if (!arguments.isEmpty()) args.insert("id", arguments.takeFirst());
+        } else if (verb == QLatin1String("online-checks")) {
+            if (arguments != QStringList{"on"} && arguments != QStringList{"off"})
+                return fail(QStringLiteral("Choose online-checks on or off"));
+            args.insert("enabled", arguments.first() == QLatin1String("on"));
+        } else if (verb == QLatin1String("install") || verb == QLatin1String("install-update")) {
+            const bool local = verb == QLatin1String("install");
+            if (arguments.isEmpty()) return fail(QStringLiteral("Supply the release archive or extension ID"));
+            if (local) args.insert("archive", QFileInfo(arguments.takeFirst()).absoluteFilePath());
+            else args.insert("id", arguments.takeFirst());
+            while (!arguments.isEmpty()) {
+                const auto option = arguments.takeFirst();
+                if (local && option == QLatin1String("--confirm-unsigned")) args.insert("confirm_unsigned", true);
+                else if (local && option == QLatin1String("--signature") && !arguments.isEmpty())
+                    args.insert("signature", QFileInfo(arguments.takeFirst()).absoluteFilePath());
+                else if (option == QLatin1String("--confirm-key") && !arguments.isEmpty())
+                    args.insert("confirm_key", arguments.takeFirst().toUpper());
+                else return fail(QStringLiteral("Invalid extension install option"));
+            }
         } else if (verb == QLatin1String("enable") || verb == QLatin1String("update") || verb == QLatin1String("disable")) {
             const bool enable = verb != QLatin1String("disable");
             const bool acknowledge = !enable && arguments.removeAll(QStringLiteral("--acknowledge-backlog")) > 0;
@@ -3534,7 +3558,9 @@ int main(int argc, char **argv) try
     socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
     socket.flush();
 
-    const int waitTimeoutMs = deferredRadioStart ? radioStartClientTimeoutMs : replyTimeoutMs;
+    const bool releaseRequest = command == QLatin1String("extensions-install") || command == QLatin1String("extensions-install-update")
+        || command == QLatin1String("extensions-check-updates");
+    const int waitTimeoutMs = releaseRequest ? 120000 : deferredRadioStart ? radioStartClientTimeoutMs : replyTimeoutMs;
     QDeadlineTimer deadline(waitTimeoutMs);
     QByteArray reply;
     while (!reply.contains('\n')) {
@@ -3581,6 +3607,11 @@ int main(int argc, char **argv) try
                 const auto compatibility = extension.value(QStringLiteral("compatibility")).toObject();
                 const auto missing = compatibility.value(QStringLiteral("missing")).toVariant().toStringList();
                 if (!missing.isEmpty()) std::printf("  missing: %s\n", qPrintable(missing.join(QStringLiteral(", "))));
+                std::printf("  %s, %s\n", extension.value("source").toString() == QLatin1String("managed") ? "Managed" : "Locally managed",
+                            qPrintable(extension.value("trust").toString()));
+                if (!extension.value("remote_version").toString().isEmpty())
+                    std::printf("  Update available: %s %s\n", qPrintable(extension.value("remote_version").toString()),
+                                qPrintable(extension.value("release_hold").toString()));
                 if (command != QLatin1String("extensions-status")) continue;
                 const auto pending = extension.value(QStringLiteral("credential_cleanup_pending")).toInteger();
                 const auto unindexed = extension.value(QStringLiteral("credential_cleanup_unindexed")).toInteger();
@@ -3628,6 +3659,9 @@ int main(int argc, char **argv) try
             if (values.isEmpty()) std::printf("No extensions found\n");
             if (!response.value(QStringLiteral("storage_ready")).toBool())
                 std::printf("Report storage is not ready: %s\n", qPrintable(response.value(QStringLiteral("storage_error")).toString()));
+        } else if (response.contains("trust")) {
+            std::printf("Installed %s %s (%s)\n", qPrintable(response.value("id").toString()),
+                        qPrintable(response.value("version").toString()), qPrintable(response.value("trust").toString()));
         } else if (command == QLatin1String("extensions-invoke")) {
             std::printf("Action accepted: request %lld\n", static_cast<long long>(response.value(QStringLiteral("request")).toInteger()));
         } else std::printf("Extension change accepted\n");

@@ -33,6 +33,7 @@ public:
         QStringList manifestDirs;
         QString dataRoot, stateRoot, cacheRoot, outboxPath;
         QString profileRoot, configRoot;
+        QString managedRoot = {};
     };
     struct Timing {
         int maintenanceMs = 1000;
@@ -59,6 +60,9 @@ public:
     Async::RequestId switchAccount(const QString &id, const QString &accountId,
                                    const QString &label, const QString &handle,
                                    std::function<void(Async::Result<QJsonObject>)> done);
+    bool onlineReleaseChecks() const;
+    bool setOnlineReleaseChecks(bool enabled);
+    void releaseCommand(const QString &operation, QJsonObject args, std::function<void(QJsonObject)> done);
     QString lastError() const;
     ExtensionSecretStatus secretStatus() const;
     bool selectSecretBackend(ExtensionSecretBackend backend);

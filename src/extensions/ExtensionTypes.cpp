@@ -151,7 +151,10 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
             {QStringLiteral("next_wake_ms"), value.work.nextWakeMs ? QJsonValue(value.work.nextWakeMs) : QJsonValue()}});
         connections.append(row);
     }
-    return {{QStringLiteral("id"), status.id}, {QStringLiteral("name"), status.name},
+    return {{"source", status.releaseSource}, {"trust", status.releaseTrust},
+            {"publisher_fingerprint", status.publisherFingerprint}, {"remote_version", status.remoteVersion},
+            {"release_hold", status.releaseHold},
+            {QStringLiteral("id"), status.id}, {QStringLiteral("name"), status.name},
             {QStringLiteral("version"), status.version}, {QStringLiteral("publisher"), status.publisher},
             {QStringLiteral("executable"), status.executable},
             {QStringLiteral("capabilities"), QJsonArray::fromStringList(status.capabilities)},

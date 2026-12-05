@@ -9,7 +9,14 @@ provider-facing reporting. The host implements no provider client.
 
 ## Discovery and approval
 
-The host discovers manifests at startup in the application's data directory
+A managed extension may declare `"release_repository": "owner/repository"`
+in its manifest. The host obtains per-architecture assets from that GitHub
+repository's latest release when online checks are enabled. A package's
+executable and manifest must both be inside its verified archive. Its
+minimum host version is a field of signed release metadata. The transport,
+trust levels and file limits are described in [Extensions](extensions.md).
+
+The host discovers the active version of each managed release and looks for local manifests in the application's data directory
 under `extensions/`, then `$XDG_DATA_DIRS/muzaiten/extensions`, then directories
 listed in `MUZAITEN_EXTENSIONS_PATH` (colon-separated on Unix). Duplicate
 identifiers are refused. An isolated `MUZAITEN_STATE_ROOT` or `--state-root`
@@ -1098,7 +1105,11 @@ The runtime handles these commands, with arguments in an `args` object:
 | Command | Arguments | Result |
 | --- | --- | --- |
 | `extensions-list` | none | `extensions`, `storage_ready`, `storage_error`, `secret_storage` |
-| `extensions-status` | optional `id` | same, filtered by id |
+| `extensions-status` | optional `id` | same, filtered by id, with release trust, source, available version and hold |
+| `extensions-online-checks` | boolean `enabled` | saves the online-check preference |
+| `extensions-check-updates` | optional `id` | checks eligible managed releases and returns status |
+| `extensions-install` | absolute `archive`, optional `signature`, `confirm_key`, `confirm_unsigned` | verifies and installs a local archive |
+| `extensions-install-update` | `id`, optional `confirm_key` | explicitly downloads and installs a managed release |
 | `extensions-enable` | `id`, optional `grants` array | `accepted: true` after approval is accepted |
 | `extensions-update` | `id`, optional `grants` array | `accepted: true` after the update preserves the account |
 | `extensions-disable` | `id`, optional `acknowledge_backlog: true` | retains the backlog |

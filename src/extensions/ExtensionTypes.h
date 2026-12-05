@@ -93,6 +93,8 @@ struct ExtensionSecretStatus {
     QJsonObject toJson() const;
 };
 struct ExtensionStatus {
+    QString releaseSource = QStringLiteral("local"), releaseTrust = QStringLiteral("Unverified");
+    QString publisherFingerprint, remoteVersion, releaseHold;
     QString id, name, version, publisher, executable;
     QStringList capabilities, optionalCapabilities, availableOptional, granted;
     QVector<ExtensionReadiness> readiness;

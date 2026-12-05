@@ -529,6 +529,11 @@ revision against those original IDs.
 ```sh
 muzaiten extensions list
 muzaiten extensions status [id]
+muzaiten extensions install <archive> --signature <file> [--confirm-key <fingerprint>]
+muzaiten extensions install <archive> --confirm-unsigned
+muzaiten extensions online-checks on|off
+muzaiten extensions check-updates [id] [--json]
+muzaiten extensions install-update <id> [--confirm-key <fingerprint>]
 muzaiten extensions enable <id> [--grant <capability> ...]
 muzaiten extensions update <id> [--grant <capability> ...] [--json]
 muzaiten extensions connect <id>
@@ -536,6 +541,12 @@ muzaiten extensions remove-connection <id> <connection> <generation>
 muzaiten extensions disable <id> [--acknowledge-backlog]
 muzaiten extensions invoke <id> <action> [json-object]
 ```
+
+Online release checks default to off. `check-updates` reports newer signed
+releases and any minimum-version hold. `install-update` downloads and approves
+an update. `install` reads metadata from `<archive>.json`. Status shows the
+installed source and signing trust. See [managed releases](extensions.md#managed-releases)
+for packaging, fingerprint confirmation and key rotation.
 
 These commands target the running instance. `list` and `status` inspect helpers
 without starting them. `enable` approves the current manifest and executable;

@@ -19,6 +19,10 @@
 - Foreground extension playback retains capacity during speculative cancellation
   and keeps ownership of prepared leases when advancing.
 
+- Extensions can be installed as managed, versioned releases. Status shows
+  their signing trust and optional GitHub update checks. Signed updates keep
+  the account, and releases requiring a newer Muzaiten show the required version.
+
 - Approving an extension update in the desktop or with `muzaiten extensions
   update` keeps its account and saved sign-in. Status shows pending updates,
   helper sign-in errors and outstanding credential cleanup. Retiring a

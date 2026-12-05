@@ -4276,11 +4276,22 @@ for raw in sys.stdin:
             QCOMPARE(dialog.m_table->item(0, 0), item0);
             QCOMPARE(dialog.m_table->item(0, 1), item1);
             QCOMPARE(dialog.m_table->item(0, 2), item2);
+            QVERIFY(dialog.m_detailVersion->text().contains(QStringLiteral("Unverified")));
+            QVERIFY(dialog.m_detailVersion->text().contains(QStringLiteral("Locally managed")));
+            QVERIFY(!dialog.m_onlineChecks->isChecked());
+            dialog.m_onlineChecks->click();
+            QTRY_VERIFY(dialog.m_onlineChecks->isEnabled() && core.extensionHost()->onlineReleaseChecks());
+            dialog.m_onlineChecks->click();
+            QTRY_VERIFY(dialog.m_onlineChecks->isEnabled() && !core.extensionHost()->onlineReleaseChecks());
 
+            dialog.m_extensions[0].remoteVersion = QStringLiteral("3");
+            dialog.m_extensions[0].releaseHold = QStringLiteral("Update Muzaiten to ≥ 9999 first");
             dialog.m_extensions[0].hasMigratableSession = false;
             dialog.updateInspector();
             QVERIFY(!dialog.m_updateBanner->isHidden());
             QCOMPARE(dialog.m_updateBtn->text(), QStringLiteral("&Approve update"));
+            QVERIFY(dialog.m_detailVersion->text().contains(QStringLiteral("Update available: 3")));
+            QVERIFY(dialog.m_detailVersion->text().contains(QStringLiteral("Update Muzaiten to ≥ 9999 first")));
 
             dialog.m_extensions[0].hasMigratableSession = true;
             dialog.updateInspector();

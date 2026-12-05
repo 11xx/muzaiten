@@ -70,6 +70,91 @@ connections using available manifest slot names. A historical slot whose name
 and manifest are unavailable remains unidentified. Unlocking the vault retries
 pending cleanup.
 
+## Managed releases
+
+Install a release from its archive and detached signature. The matching metadata
+must be beside the archive as `<archive>.json`. The first third-party install
+asks for the publisher's full fingerprint. Compare it with the one supplied
+by the publisher and repeat the command with `--confirm-key FINGERPRINT`.
+A newly installed extension starts disabled. Review its capabilities in the
+manager before enabling it.
+
+```sh
+muzaiten extensions install example.provider-x86_64.tar --signature example.provider-x86_64.tar.json.sig
+muzaiten extensions check-updates example.provider --json
+muzaiten extensions install-update example.provider
+```
+
+**First-party** releases authenticate with the operator's compiled Ed25519 key.
+**Third-party** releases pin the approved publisher's key. **Unverified**
+releases require a local archive and `--confirm-unsigned` for every install.
+Only signed, managed extensions with a release repository can be checked or
+updated remotely. A descriptor found in a local or system discovery directory
+is shown as locally managed.
+
+**Check GitHub Releases for extension updates** in the manager enables a check
+at launch and then every 23 to 25 hours. It is off by default. Checking reports
+the available version. A release requiring a newer host shows **Update Muzaiten
+to ≥ X first**. Installing a signed update uses the account-preserving approval
+operation. Extension updates affect the helper only.
+
+The profile data directory contains `managed-extensions/<id>/`. An immutable
+directory named for the version and a unique suffix contains each staged
+release. An atomic replacement of `active.json` selects the verified files,
+records the previous directory and receipt digest, the trust level and publisher fingerprint,
+and retains the highest authenticated version and metadata digest. An
+interrupted stage leaves the selected version in place. Each version keeps its
+metadata and, for signed releases, its signature and certificate in `.release/`. Downgrades and
+different metadata for an already observed version are refused.
+
+### Publishing
+
+Package one manifest named `<id>.extension.json` and the regular files it
+uses in a source directory. Its executable must name a file within that
+directory. Build one uncompressed POSIX USTAR archive per architecture. Use
+the machine name reported by `uname -m`. Build a signed publisher release with the packaging tool.
+
+```sh
+tools/extension-release package/ dist/ --minimum-muzaiten 2026.12.1 \
+    --trust third-party --fingerprint FINGERPRINT --public-key publisher.gpg
+```
+
+The tool writes the archive and metadata, then prints the detached signing
+command. Publish the archive, metadata and signature together as GitHub Release
+assets named `<id>-<architecture>.tar`, `.tar.json` and `.tar.json.sig`.
+Use `--trust unsigned` for a local unverified package. Version fields contain
+one to four dot-separated nonnegative integers. Each component has at most
+nine digits and only zero itself has a leading zero.
+
+The metadata is a UTF-8 JSON object. Sign its exact bytes. It declares
+`format: "muzaiten-release/1"`, `id`, `version`, `architecture`,
+`minimum_muzaiten`, `published` (ISO 8601 with a timezone), `sha256` (the
+archive digest), `files` (relative path to lowercase SHA-256), and `trust`
+(`first-party`, `third-party` or `unsigned`). Signed releases include the
+full uppercase primary `fingerprint`. Third-party releases carry `public_key`,
+a base64-encoded binary OpenPGP certificate. The verifier invokes `gpgv`
+in a private temporary home with only the selected certificate.
+
+The archive limit is 64 MiB, each file is at most 32 MiB, and up to 256
+regular files are accepted. Metadata is limited to 256 KiB and a detached
+signature or binary certificate to 32 KiB. Paths are relative ASCII names
+up to 220 characters long. Components start with an alphanumeric character
+or underscore and contain only letters, digits, underscore, period, plus,
+or hyphen. Directories are implicit. Link, device, compressed and extended
+header entries are refused. Every file digest is checked before extraction.
+Installed files are private to the profile owner. The declared helper receives
+execute permission.
+
+The first-party public key slot is `FIRST_PARTY_KEY` (base64 binary
+certificate) and `FIRST_PARTY_FINGERPRINT` in
+`src/extensions/release_worker.py`, embedded in the desktop build. Both must
+be set for first-party installs. To rotate a publisher key, the current key
+signs the exact binary export of its successor. Pass that detached signature
+to the packager with `--rotation-signature FILE` along with the new certificate
+and fingerprint. The new key signs the metadata. A manual install requires
+explicit confirmation of the successor fingerprint. A new compiled first-party
+key can also ship with a Muzaiten release.
+
 ## Connections and work
 
 **Connect** starts an approved helper so it can open a private account

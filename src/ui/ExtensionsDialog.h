@@ -66,6 +66,7 @@ private:
     QLabel *m_detailName = nullptr;
     QLabel *m_detailVersion = nullptr;
     QLabel *m_detailStatusPill = nullptr;
+    QCheckBox *m_onlineChecks = nullptr;
     QFrame *m_updateBanner = nullptr;
     QLabel *m_updateSummary = nullptr;
     QLabel *m_updateCaps = nullptr;
