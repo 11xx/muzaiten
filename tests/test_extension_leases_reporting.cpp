@@ -2460,7 +2460,13 @@ void ExtensionLeasesReportingTest::listingOwnershipEnforcesPublicManifestAndAcco
         QVERIFY(insertObs(u"@extension"_s, u"ext-own-1"_s, lstExtOwned));
     }
 
+    // An accepted enqueue changes the live queue, and the queue session saves
+    // it to Core after a debounce, advancing the frontier. Saving it first
+    // keeps that write from landing between this read and the command.
     auto currentFrontier = [&]() -> qint64 {
+        std::optional<bool> saved;
+        session.flushCoreQueue([&](bool ok) { saved = ok; });
+        if (!QTest::qWaitFor([&] { return saved.has_value(); }, 5000) || !*saved) return -1;
         const auto snap = CoreStore::open(*corePath);
         if (!snap) return -1;
         const auto inst = snap->installation();
