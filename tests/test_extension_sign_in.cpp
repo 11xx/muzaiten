@@ -362,7 +362,12 @@ private slots:
             if (mode == u"disable"_s) QVERIFY(fixture.host()->setEnabled(id, false));
             if (mode == u"reapproval"_s) {
                 QVERIFY(fixture.add(id, u"choose"_s));
-                QVERIFY(fixture.host()->setEnabled(id, true));
+                QVERIFY(!fixture.host()->setEnabled(id, true));
+                QVERIFY(sheet(manager));
+                std::optional<bool> approved;
+                fixture.host()->approveUpdate(id, {}, [&](bool ok, QString) { approved = ok; });
+                QTRY_VERIFY(approved.has_value());
+                QVERIFY(*approved);
             }
             if (mode == u"shutdown"_s) QVERIFY(fixture.runtime.shutdown());
             QTRY_VERIFY(!sheet(manager));

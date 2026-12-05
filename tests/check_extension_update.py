@@ -72,6 +72,9 @@ def check(case):
                                  env=env, capture_output=True, text=True, timeout=10)
         assert refused.returncode and "extensions update" in refused.stderr, (
             "enable must refuse a pending update and keep the account", refused)
+        assert not ctl(env, "extensions", "status", ext)["storage_error"]
+        rejected = ctl(env, "extensions", "update", ext, "--grant", "unavailable", success=False)
+        assert "capability" in rejected["error"] and current()["connection"] == first["connection"]
         pending = status()
         assert pending["update_available"] and pending["approved_version"] == "1" and pending["version"] == "2", pending
         assert pending["capabilities_changed"] is False, pending

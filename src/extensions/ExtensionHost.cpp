@@ -425,7 +425,7 @@ public:
     bool shutdownStarting = false, shutdownDraining = false, refreshPending = false, outboxClosed = false, outboxClosing = false;
     bool correlationsDrained = true, shutdownStorageClean = true;
     QMap<QString, QString> approvedPaths;
-    QString startupStorageError;
+    QString startupStorageError, storageError;
     bool reportStorageStarted = false;
     bool checkingFingerprints = false;
     QTimer maintenance, shutdownTimer, wakeTimer;
@@ -1920,7 +1920,7 @@ public:
     void storageFailure(const QString &problem)
     {
         storageHealthy = false;
-        error = problem;
+        storageError = error = problem;
         for (auto &[id, entry] : entries) entry.manifest.status.lastError = problem;
         emit q->notice(problem, 12000);
         emit q->extensionsChanged();
@@ -5478,7 +5478,7 @@ QJsonObject ExtensionHost::handleIpc(const QString &command, const QJsonObject &
         for (const auto &status : extensionStatuses(id, command == u"extensions-status"_s)) values.append(extensionStatusJson(status));
         return {{QStringLiteral("ok"), true}, {QStringLiteral("extensions"), values},
                 {QStringLiteral("secret_storage"), secretStatus().toJson()},
-                {QStringLiteral("storage_ready"), d->initialized && d->backlogsLoaded}, {QStringLiteral("storage_error"), d->error}};
+                {QStringLiteral("storage_ready"), d->initialized && d->backlogsLoaded}, {QStringLiteral("storage_error"), d->storageError}};
     }
     const QString id = args.value(QStringLiteral("id")).toString();
     if (command == QStringLiteral("extensions-enable") || command == QStringLiteral("extensions-disable")) {
