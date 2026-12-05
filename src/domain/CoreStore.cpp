@@ -6410,35 +6410,86 @@ CoreResult<std::vector<CoreStore::IndexedChromaprint>> CoreStore::indexedChromap
         std::optional<Transaction> snapshot;
         if (db->writable) snapshot.emplace(db->sql, false);
 
-        Query rows(db->sql, R"(SELECT fi.public_id, ei.public_id, ci.algorithm, ci.duration_ms, ci.fingerprint,
-                COALESCE(
-                    (SELECT c.recording FROM ops_file_placement p
-                        JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=p.version
-                        WHERE p.file_rid=ci.file_rid AND p.present=1
-                          AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root)),
-                    (SELECT a.recording FROM ops_adhoc_file a WHERE a.file_rid=ci.file_rid),
-                    (SELECT ri.public_id FROM link_key lk
-                        JOIN identity ri ON ri.rid=lk.to_rid
-                        WHERE lk.from_rid=ci.file_rid AND lk.relation='listing-of' AND lk.state=3
-                        LIMIT 1),
-                    '')
-            FROM ops_chromaprint_index ci
-            JOIN identity fi ON fi.rid=ci.file_rid
-            JOIN identity ei ON ei.rid=ci.evidence_rid
-            ORDER BY fi.public_id)");
-        while (rows.next()) {
-            const std::string fileId(rows.text(0));
-            const std::string recordingId(rows.text(5));
-            if (recordingId.empty()) continue;
-            if (fileFilter && fileId != *fileFilter) continue;
-            const auto fpView = rows.bytes(4);
-            result.push_back(IndexedChromaprint{
-                fileId, std::string(rows.text(1)), recordingId,
-                static_cast<std::uint32_t>(rows.integer(2)),
-                static_cast<std::uint64_t>(rows.integer(3)),
-                musicdata::Bytes(fpView.begin(), fpView.end())});
+        auto collect = [&](Query &rows) {
+            while (rows.next()) {
+                const std::string fileId(rows.text(0));
+                const std::string recordingId(rows.text(5));
+                if (recordingId.empty()) continue;
+                const auto fpView = rows.bytes(4);
+                result.push_back(IndexedChromaprint{
+                    fileId, std::string(rows.text(1)), recordingId,
+                    static_cast<std::uint32_t>(rows.integer(2)),
+                    static_cast<std::uint64_t>(rows.integer(3)),
+                    musicdata::Bytes(fpView.begin(), fpView.end())});
+            }
+        };
+        if (fileFilter) {
+            const auto filterRid = identityRow(db->sql, *fileFilter);
+            if (!filterRid) return result;
+            Query rows(db->sql, R"(SELECT fi.public_id, ei.public_id, ci.algorithm, ci.duration_ms, ci.fingerprint,
+                    COALESCE(
+                        (SELECT c.recording FROM ops_file_placement p
+                            JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=p.version
+                            WHERE p.file_rid=ci.file_rid AND p.present=1
+                              AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root)),
+                        (SELECT a.recording FROM ops_adhoc_file a WHERE a.file_rid=ci.file_rid),
+                        (SELECT ri.public_id FROM link_key lk
+                            JOIN identity ri ON ri.rid=lk.to_rid
+                            WHERE lk.from_rid=ci.file_rid AND lk.relation='listing-of' AND lk.state=3
+                            LIMIT 1),
+                        '')
+                FROM ops_chromaprint_index ci
+                JOIN identity fi ON fi.rid=ci.file_rid
+                JOIN identity ei ON ei.rid=ci.evidence_rid
+                WHERE ci.file_rid=?1)", *filterRid);
+            collect(rows);
+        } else {
+            Query rows(db->sql, R"(SELECT fi.public_id, ei.public_id, ci.algorithm, ci.duration_ms, ci.fingerprint,
+                    COALESCE(
+                        (SELECT c.recording FROM ops_file_placement p
+                            JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=p.version
+                            WHERE p.file_rid=ci.file_rid AND p.present=1
+                              AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root)),
+                        (SELECT a.recording FROM ops_adhoc_file a WHERE a.file_rid=ci.file_rid),
+                        (SELECT ri.public_id FROM link_key lk
+                            JOIN identity ri ON ri.rid=lk.to_rid
+                            WHERE lk.from_rid=ci.file_rid AND lk.relation='listing-of' AND lk.state=3
+                            LIMIT 1),
+                        '')
+                FROM ops_chromaprint_index ci
+                JOIN identity fi ON fi.rid=ci.file_rid
+                JOIN identity ei ON ei.rid=ci.evidence_rid
+                ORDER BY fi.public_id)");
+            collect(rows);
         }
         return result;
+    });
+}
+
+CoreResult<bool> CoreStore::hasIndexedChromaprint(std::string_view fileOrListingId) const
+{
+    return storeResult([&] {
+        if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->version < chromaprintMatchSchemaVersion) return false;
+        const auto parsed = musicdata::TypeId::parse(fileOrListingId);
+        if (parsed.prefix != "file" && parsed.prefix != "listing")
+            fail(CoreErrorCode::Rejected, "Expected file or listing identity");
+        std::optional<Transaction> snapshot;
+        if (db->writable) snapshot.emplace(db->sql, false);
+
+        const auto filterRid = identityRow(db->sql, fileOrListingId);
+        if (!filterRid) return false;
+
+        Query row(db->sql, R"(SELECT 1 FROM ops_chromaprint_index ci
+            WHERE ci.file_rid=?1 AND (
+                EXISTS (SELECT 1 FROM ops_file_placement p
+                    JOIN ops_file_capture c ON c.file_rid=p.file_rid AND c.version=p.version
+                    WHERE p.file_rid=ci.file_rid AND p.present=1 AND c.recording<>''
+                      AND NOT EXISTS (SELECT 1 FROM ops_file_root_unavailable u WHERE u.root=p.root))
+                OR EXISTS (SELECT 1 FROM ops_adhoc_file a WHERE a.file_rid=ci.file_rid AND a.recording<>'')
+                OR EXISTS (SELECT 1 FROM link_key lk WHERE lk.from_rid=ci.file_rid AND lk.relation='listing-of' AND lk.state=3)
+            ) LIMIT 1)", *filterRid);
+        return row.next();
     });
 }
 

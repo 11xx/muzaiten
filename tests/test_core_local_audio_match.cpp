@@ -206,6 +206,7 @@ class CoreLocalAudioMatchTest final : public QObject {
 private slots:
     void crossCodecFlacMp3OpusAutoUnifiesAndPropagatesRatings();
     void conflictingMbidAndTrimmedAreCandidateOnlyAndRetractStaysSplit();
+    void indexedChromaprintFilterUsesPrimaryKeyLookup();
 };
 
 void CoreLocalAudioMatchTest::crossCodecFlacMp3OpusAutoUnifiesAndPropagatesRatings()
@@ -473,6 +474,132 @@ void CoreLocalAudioMatchTest::conflictingMbidAndTrimmedAreCandidateOnlyAndRetrac
         QVERIFY(store);
         QCOMPARE(store->canonical(domain::AliasRelation::SameAs, recA.toStdString())->members.size(), std::size_t(1));
     }
+}
+
+void CoreLocalAudioMatchTest::indexedChromaprintFilterUsesPrimaryKeyLookup()
+{
+    const auto prevRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto prevGen = qgetenv("MUZAITEN_STORE_GENERATION");
+    const QScopeGuard restore([prevRoot, prevGen] {
+        qputenv("MUZAITEN_STATE_ROOT", prevRoot);
+        if (prevGen.isEmpty()) qunsetenv("MUZAITEN_STORE_GENERATION");
+        else qputenv("MUZAITEN_STORE_GENERATION", prevGen);
+    });
+
+    QTemporaryDir state;
+    QVERIFY(state.isValid());
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(state.path()));
+    qunsetenv("MUZAITEN_STORE_GENERATION");
+
+    const auto generation = domain::GenerationId::mint();
+    const auto stores = StoreGeneration::select();
+    QVERIFY(initializePair(stores.profile(), generation));
+    qputenv("MUZAITEN_STORE_GENERATION", QByteArray::fromStdString(generation.text()));
+    const auto pair = domain::HistoryPath::checked(stores.profile(), generation);
+    QVERIFY(pair);
+    const QString coreDb = coreDbFile(stores.profile(), generation);
+
+    const std::string targetListing = md::TypeId::mint("listing").format();
+    const std::string missingListing = md::TypeId::mint("listing").format();
+    const std::string targetRecording = md::TypeId::mint("rec").format();
+    const std::string targetEvidence = md::TypeId::mint("evid").format();
+
+    {
+        sqlite3 *db = nullptr;
+        QCOMPARE(sqlite3_open_v2(QFile::encodeName(coreDb).constData(), &db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+        int persistWal = 1;
+        sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persistWal);
+        const QScopeGuard closeDb([&] { sqlite3_close(db); });
+        QCOMPARE(sqlite3_exec(db, "PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;", nullptr, nullptr, nullptr), SQLITE_OK);
+
+        sqlite3_stmt *insId = nullptr;
+        sqlite3_stmt *insFp = nullptr;
+        QCOMPARE(sqlite3_prepare_v2(db, "INSERT INTO identity(rid, public_id, required_kind) VALUES (?1, ?2, ?3)",
+                                    -1, &insId, nullptr), SQLITE_OK);
+        QCOMPARE(sqlite3_prepare_v2(db, "INSERT INTO ops_chromaprint_index(file_rid, evidence_rid, algorithm, duration_ms, frames, fingerprint) "
+                                        "VALUES (?1, ?2, 2, 180000, 1400, ?3)", -1, &insFp, nullptr), SQLITE_OK);
+        const QScopeGuard finStmts([&] { sqlite3_finalize(insId); sqlite3_finalize(insFp); });
+
+        const QByteArray fillerBlob(4096, '\x5A');
+        for (int i = 0; i < 1500; ++i) {
+            const sqlite3_int64 fileRid = 10000 + i * 2;
+            const sqlite3_int64 evRid = fileRid + 1;
+            const std::string fid = md::TypeId::mint("file").format();
+            const std::string eid = md::TypeId::mint("evid").format();
+            sqlite3_reset(insId);
+            sqlite3_bind_int64(insId, 1, fileRid);
+            sqlite3_bind_text(insId, 2, fid.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(insId, 3, "file", -1, SQLITE_STATIC);
+            QCOMPARE(sqlite3_step(insId), SQLITE_DONE);
+
+            sqlite3_reset(insId);
+            sqlite3_bind_int64(insId, 1, evRid);
+            sqlite3_bind_text(insId, 2, eid.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(insId, 3, "evidence", -1, SQLITE_STATIC);
+            QCOMPARE(sqlite3_step(insId), SQLITE_DONE);
+
+            sqlite3_reset(insFp);
+            sqlite3_bind_int64(insFp, 1, fileRid);
+            sqlite3_bind_int64(insFp, 2, evRid);
+            sqlite3_bind_blob(insFp, 3, fillerBlob.constData(), fillerBlob.size(), SQLITE_STATIC);
+            QCOMPARE(sqlite3_step(insFp), SQLITE_DONE);
+        }
+
+        // Insert one listing linked to a recording with an indexed chromaprint, and one unindexed listing.
+        const sqlite3_int64 listRid = 50000;
+        const sqlite3_int64 recRid = 50001;
+        const sqlite3_int64 evRid = 50002;
+        const sqlite3_int64 missRid = 50003;
+        auto addId = [&](sqlite3_int64 rid, const std::string &pub, const char *kind) {
+            sqlite3_reset(insId);
+            sqlite3_bind_int64(insId, 1, rid);
+            sqlite3_bind_text(insId, 2, pub.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(insId, 3, kind, -1, SQLITE_STATIC);
+            QCOMPARE(sqlite3_step(insId), SQLITE_DONE);
+        };
+        addId(listRid, targetListing, "listing");
+        addId(recRid, targetRecording, "recording");
+        addId(evRid, targetEvidence, "evidence");
+        addId(missRid, missingListing, "listing");
+
+        const QByteArray targetBlob("target-fp-payload");
+        sqlite3_reset(insFp);
+        sqlite3_bind_int64(insFp, 1, listRid);
+        sqlite3_bind_int64(insFp, 2, evRid);
+        sqlite3_bind_blob(insFp, 3, targetBlob.constData(), targetBlob.size(), SQLITE_STATIC);
+        QCOMPARE(sqlite3_step(insFp), SQLITE_DONE);
+
+        QCOMPARE(sqlite3_exec(db, "INSERT INTO link_key(k, from_rid, relation, to_term, to_rid, state) VALUES (50004, 50000, 'listing-of', 'rec', 50001, 3);",
+                              nullptr, nullptr, nullptr), SQLITE_OK);
+        QCOMPARE(sqlite3_exec(db, "COMMIT; PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr), SQLITE_OK);
+    }
+    ::chmod(QFile::encodeName(coreDb).constData(), 0600);
+    ::chmod(QFile::encodeName(coreDb + u"-wal"_s).constData(), 0600);
+    ::chmod(QFile::encodeName(coreDb + u"-shm"_s).constData(), 0600);
+
+    const auto store = domain::CoreStore::open(pair->corePath());
+    QVERIFY2(store.has_value(), store ? "" : store.error().detail.c_str());
+
+    const auto filtered = store->indexedChromaprints(targetListing);
+    QVERIFY(filtered.has_value());
+    QCOMPARE(filtered->size(), std::size_t(1));
+    QCOMPARE(filtered->front().fileId, targetListing);
+    QCOMPARE(filtered->front().recordingId, targetRecording);
+    QCOMPARE(filtered->front().evidenceId, targetEvidence);
+
+    const auto missingFiltered = store->indexedChromaprints(missingListing);
+    QVERIFY(missingFiltered.has_value());
+    QVERIFY(missingFiltered->empty());
+
+    QElapsedTimer timer;
+    timer.start();
+    for (int i = 0; i < 20; ++i) {
+        const auto present = store->hasIndexedChromaprint(targetListing);
+        QVERIFY(present.has_value() && *present);
+        const auto absent = store->hasIndexedChromaprint(missingListing);
+        QVERIFY(absent.has_value() && !*absent);
+    }
+    QVERIFY2(timer.elapsed() < 200, qPrintable(QStringLiteral("PK chromaprint probes took %1 ms").arg(timer.elapsed())));
 }
 
 QTEST_MAIN(CoreLocalAudioMatchTest)

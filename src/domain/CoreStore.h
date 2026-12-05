@@ -642,6 +642,7 @@ public:
     };
     CoreResult<std::vector<IndexedChromaprint>> indexedChromaprints(
         std::optional<std::string_view> fileFilter = std::nullopt) const;
+    CoreResult<bool> hasIndexedChromaprint(std::string_view fileOrListingId) const;
     CoreResult<std::vector<IndexedChromaprint>> chromaprintLshCandidates(
         std::string_view fileId, unsigned limit = 64) const;
 
