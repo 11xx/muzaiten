@@ -1,4 +1,11 @@
-"""Run with tools/test-session BUILD python3 -IB SCRIPT BUILD HELPER MANIFEST."""
+"""Run with tools/test-session BUILD python3 -IB SCRIPT BUILD HELPER MANIFEST.
+
+A built YouTube Music helper plays a synthetic row through the desktop, cold
+and then repeated, and every host stage must succeed in order. The helper runs
+signed in with a synthetic account against a loopback upstream, so the check
+needs no real account or network. A helper that refuses playback ends the
+check with its state and error.
+"""
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -18,13 +25,16 @@ class Upstream(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        if self.path.startswith("/youtubei/v1/player"):
+        if self.path.startswith("/get_pot"):
+            body = {"poToken": "fixture-po-token"}
+        elif self.path.startswith("/youtubei/v1/player"):
             rendition = {
                 "itag": 251, "url": f"http://127.0.0.1:{self.server.server_port}/audio?expire=2100000000",
                 "mimeType": 'audio/webm; codecs="opus"', "bitrate": 128000, "audioSampleRate": "48000",
                 "audioChannels": 1, "contentLength": str(len(self.server.media)), "approxDurationMs": "2000",
             }
-            body = {"playabilityStatus": {"status": "OK"}, "streamingData": {"adaptiveFormats": [rendition]}}
+            body = {"responseContext": {"mainAppWebResponseContext": {"loggedOut": False}},
+                    "playabilityStatus": {"status": "OK"}, "streamingData": {"adaptiveFormats": [rendition]}}
         elif self.path.startswith("/youtubei/v1/next"):
             track = {"videoId": "timingvid01", "title": {"runs": [{"text": "Fixture song"}]},
                      "shortBylineText": {"runs": [{"text": "Fixture artist"}]}}
@@ -68,13 +78,20 @@ class Upstream(BaseHTTPRequestHandler):
             self.wfile.write(media[lo:hi+1])
 
 
-def wait_for(check, name):
+REFUSED = {"needs-sign-in", "needs-attention", "needs-update", "needs-approval", "refused", "crashed", "disabled"}
+NEEDED = ("actions", "media.resolve")
+
+
+def wait_for(check, name, refusal=lambda final=False: None):
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
         if check():
             return
+        if reason := refusal():
+            raise RuntimeError(f"Gave up waiting for {name}: {reason}")
         time.sleep(0.05)
-    raise RuntimeError(f"Timed out waiting for {name}")
+    detail = refusal(final=True)
+    raise RuntimeError(f"Timed out waiting for {name}" + (f": {detail}" if detail else ""))
 
 
 def exercise(build, manifest, directory):
@@ -90,27 +107,53 @@ def exercise(build, manifest, directory):
         result.check_returncode()
         return json.loads(result.stdout)
 
+    def extension():
+        status = next(iter(ctl("extensions", "status", ext_id).get("extensions", [])), {})
+        readiness = {row.get("capability"): row for row in status.get("readiness", [])}
+        return status, {capability: readiness.get(capability, {}) for capability in NEEDED}
+
+    def describe(status, readiness):
+        blocked = [f"{capability} {row.get('state', 'unreported')}" + (f" ({row['reason']})" if row.get("reason") else "")
+                   for capability, row in readiness.items() if row.get("state") != "ready"]
+        return (f"extension state {status.get('state')}, last error {status.get('last_error') or 'none'}"
+                + "".join(f", {item}" for item in blocked))
+
+    def connection_refused(final=False):
+        status, readiness = extension()
+        settled = status.get("state") in REFUSED or any(
+            row.get("state") in ("needs-sign-in", "unavailable") for row in readiness.values())
+        return describe(status, readiness) if final or settled else None
+
+    def playback_refused(final=False):
+        failed = [row[4] for row in (line.split() for line in trace.read_text().splitlines()
+                                     if line.startswith("playback ")) if row[2] == "host" and row[5] != "1"]
+        if final or failed:
+            return f"failed host stages {failed or 'none'}; {describe(*extension())}"
+        return None
+
     trace = directory / "capture"
     with trace.open("w") as stderr, subprocess.Popen([build / "muzaiten", "gui"], env=env,
             stderr=stderr, stdout=subprocess.DEVNULL) as host:
         try:
             wait_for(lambda: ctl("status", optional=True), "IPC")
-            ctl("extensions", "enable", ext_id)
+            ctl("extensions", "enable", ext_id, "--grant", "secrets")
             ctl("extensions", "connect", ext_id)
-            def connected():
-                status = ctl("extensions", "status", ext_id)
-                return any(conn.get("connected") for ext in status.get("extensions", [])
-                           for conn in ext.get("connections", []))
-            wait_for(connected, "the mock connection")
+            def signed_in():
+                status, readiness = extension()
+                return status.get("state") == "ready" and all(
+                    row.get("state") == "ready" for row in readiness.values()) and any(
+                    conn.get("connected") for conn in status.get("connections", []))
+            wait_for(signed_in, "the signed-in connection", connection_refused)
             ctl("extensions", "invoke", ext_id, "supermix")
-            wait_for(lambda: ctl("queue").get("tracks"), "the mock queue row")
+            wait_for(lambda: ctl("queue").get("tracks"), "the mock queue row", connection_refused)
             ctl("jump", "0")
-            wait_for(lambda: " first-audio-rendered 1" in trace.read_text(), "the cold render")
+            wait_for(lambda: " first-audio-rendered 1" in trace.read_text(), "the cold render", playback_refused)
             subprocess.run(["gdbus", "call", "--session", "--dest", "org.mpris.MediaPlayer2.muzaiten",
                             "--object-path", "/org/mpris/MediaPlayer2",
                             "--method", "org.mpris.MediaPlayer2.Player.Previous"],
                            check=True, capture_output=True, timeout=6)
-            wait_for(lambda: trace.read_text().count(" first-audio-rendered 1") == 2, "the repeat render")
+            wait_for(lambda: trace.read_text().count(" first-audio-rendered 1") == 2, "the repeat render",
+                     playback_refused)
         finally:
             host.terminate()
             try:
@@ -119,16 +162,22 @@ def exercise(build, manifest, directory):
                 host.kill()
 
     records = [line for line in trace.read_text().splitlines() if line.startswith("playback ")]
-    host_rows = [line.split() for line in records if line.split()[2] == "host"]
+    # A slow retirement of the previous pipeline and continuation progress are reported between start stages.
+    host_rows = [row for row in (line.split() for line in records)
+                 if row[2] == "host" and row[4] not in ("previous-source-retired", "network-continuation-progress")]
     starts = [i for i, row in enumerate(host_rows) if row[4] == "play-request"]
     assert len(starts) == 2, records
     stages = ["play-request", "resolve-link", "resolve-dispatch", "resolve-reply", "lease-link",
               "handle-accepted", "durable-start-submitted", "durable-start-committed", "backend-open",
               "source-headers", "source-first-buffer", "preroll", "first-audio-rendered"]
+    fetcher = ("fetcher-open", "fetcher-first-byte", "fetcher-low-watermark")
     for start, end in zip(starts, [starts[1], len(host_rows)]):
-        rows = host_rows[start:end]
-        assert [row[4] for row in rows] == stages and all(row[5] == "1" for row in rows), rows
-        assert all(Decimal(a[1]) <= Decimal(b[1]) for a, b in zip(rows, rows[1:])), rows
+        rows = sorted(host_rows[start:end], key=lambda row: Decimal(row[1]))
+        order = [row[4] for row in rows]
+        assert all(row[5] == "1" for row in rows), rows
+        assert [stage for stage in order if stage not in fetcher] == stages, rows
+        assert set(fetcher) <= set(order), rows
+        assert order.index("fetcher-open") < order.index("source-headers") < order.index("fetcher-first-byte"), rows
     print("\n".join(records))
 
 
@@ -145,7 +194,9 @@ def main():
             assert 1 in manifest["protocol_versions"]
             assert {"stream-transport", "services"} <= set(manifest["requires_features"])
             assert {"streaming-capacity", "prefetch"} <= set(manifest["optional_features"])
-            manifest.update(executable=str(helper), args=["--base-url", f"http://127.0.0.1:{upstream.server_port}", "--no-pace"])
+            assert "secrets" in manifest["optional_capabilities"] and "session" in manifest["secret_slots"]
+            launcher = Path(__file__).resolve().parent / "fixtures/ytm_session_launcher.py"
+            manifest.update(executable=str(launcher), args=[f"http://127.0.0.1:{upstream.server_port}", str(helper)])
             exercise(build, manifest, Path(directory))
         finally:
             upstream.shutdown()

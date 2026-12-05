@@ -85,10 +85,18 @@ private stderr filtering, request and lease joins, sink render, a refused
 redirect, and headers followed by a held response body.
 
 For a cross-project check, supply an explicitly built YTM helper and its
-matching manifest. The caller serves generated Opus audio and synthetic
-InnerTube responses on private loopback. It approves the helper in the test
-profile, queues the synthetic row, starts it through IPC, and replays it
-through MPRIS. Both attempts must reach the sink in stage order.
+matching manifest. The caller serves generated Opus audio, synthetic
+InnerTube responses and a PO token on private loopback. It approves the
+helper in the test profile with the optional `secrets` grant. A launcher
+fixture answers the helper's read of its `session` slot with a synthetic
+cookie and relays every other message unchanged, so the helper plays signed
+in without a real account or network access. The extension secrets checks
+cover the host's credential storage. The caller queues the synthetic row,
+starts it through IPC, and replays it through MPRIS. Both attempts must reach
+the sink in stage order, with the host stream fetcher's stages around the
+source stages. A helper that needs sign-in, lacks credential storage or
+refuses the play stops the check at once with its state, error and capability
+readiness.
 
 ```sh
 tools/test-session build python3 -IB tests/check_ytm_playback_timing.py \
