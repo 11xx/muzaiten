@@ -280,6 +280,7 @@ set(MUZAITEN_SOURCES
     src/reco/WeightLearnerData.cpp
     src/playback/AudioDeviceControl.cpp
     src/playback/DirectDeviceResolver.cpp
+    src/playback/GStreamerInit.cpp
     src/playback/GStreamerPlaybackBackend.cpp
     src/playback/GstPlaybackTiming.cpp
     src/playback/HostStreamFetcher.cpp
@@ -467,6 +468,7 @@ set(MUZAITEN_HEADERS
     src/playback/PlaybackBackend.h
     src/playback/PlaybackProfileJson.h
     src/playback/PlaybackTypes.h
+    src/playback/GStreamerInit.h
     src/playback/GStreamerPlaybackBackend.h
     src/playback/HostStreamFetcher.h
     src/playback/QtPlaybackBackend.h
@@ -721,6 +723,7 @@ set(MUZAITEN_PLAYBACK_SOURCES
     src/playback/AudioDeviceControl.cpp
     src/playback/DirectDeviceResolver.cpp
     src/playback/DirectDeviceResolver.h
+    src/playback/GStreamerInit.cpp
     src/playback/GStreamerPlaybackBackend.cpp
     src/playback/GstPlaybackTiming.cpp
     src/playback/HostStreamFetcher.cpp

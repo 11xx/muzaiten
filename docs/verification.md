@@ -42,7 +42,9 @@ for the warm release read.
 
 The `test_shutdown_races` specialist check launches a selected synthetic
 desktop and quits through the tray action, window close, SIGTERM, and IPC at
-startup, runtime readiness, scan, and extension playback points. Each process
+startup, runtime readiness, scan, and extension playback points, and while
+GStreamer is still building an empty plugin registry. That last case replaces
+the plugin scanner with one that cannot finish before the quit. Each process
 must exit successfully with saved playback and queue state intact. Run the
 standalone driver with `--iterations 50` for 50 exits per quit path.
 

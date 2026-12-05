@@ -18,7 +18,7 @@ import time
 parser = argparse.ArgumentParser()
 parser.add_argument("build", type=Path)
 parser.add_argument("driver", type=Path)
-parser.add_argument("--iterations", type=int, default=4)
+parser.add_argument("--iterations", type=int, default=5)
 parser.add_argument("--result", type=Path)
 args = parser.parse_args()
 if (os.getenv("HOME"), os.getenv("MUZAITEN_STATE_ROOT"), os.getenv("QT_QPA_PLATFORM")) != (
@@ -80,6 +80,36 @@ def hold_startup(core, enabled):
         yield writer.close
 
 
+@contextmanager
+def cold_registry(directory, enabled):
+    """Start GStreamer on an empty registry whose plugin scan cannot finish.
+
+    The scanner announces itself and blocks until the quit has been observed,
+    so the desktop quits while its first initialization is still running.
+    """
+    if not enabled:
+        yield {}, None
+        return
+    shutil.rmtree(directory, ignore_errors=True)
+    directory.mkdir(mode=0o700)
+    gate, started = directory / "scanner-gate", directory / "scanner-started"
+    os.mkfifo(gate, 0o600)
+    scanner = directory / "gst-plugin-scanner"
+    scanner.write_text(f'#!/bin/sh\nexec 2>/dev/null\n: > "{started}"\nread -r _ < "{gate}"\nexit 1\n')
+    scanner.chmod(0o700)
+    try:
+        yield dict(GST_REGISTRY=str(directory / "registry.bin"), GST_PLUGIN_SCANNER=str(scanner),
+                   GST_PLUGIN_SCANNER_1_0=str(scanner)), started
+    finally:
+        try:
+            release = os.open(gate, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError:
+            pass
+        else:
+            os.write(release, b"\n")
+            os.close(release)
+
+
 def selected_queue(core):
     with closing(sqlite3.connect(core)) as db:
         queue_id, cursor = db.execute("""SELECT playlist_rid,current_index FROM ops_queue_doc
@@ -98,7 +128,7 @@ def pending_events(outbox):
 
 def run_one(env, action, scenario, action_file, state, core, scan_root):
     phase = {"startup": "show_done", "ready": "runtime_ready", "scan": "metadata_pump_posted",
-             "extension": "runtime_ready"}[scenario]
+             "extension": "runtime_ready", "registry": "show_done"}[scenario]
     if scenario == "scan":
         with closing(sqlite3.connect(state.parents[1] / "data/library.sqlite")) as db, db:
             db.execute("""INSERT INTO scan_roots(path,scan_enabled,library_enabled,created_at)
@@ -130,13 +160,20 @@ def run_one(env, action, scenario, action_file, state, core, scan_root):
     if scenario == "ready":
         run_env["MUZAITEN_TEST_QUEUE_REFRESH_MARKER"] = str(queue_marker)
     lines = queue.Queue()
-    with hold_startup(core, scenario == "startup") as release, subprocess.Popen(
-            command, env=run_env, text=True, stderr=subprocess.PIPE,
-                          stdout=subprocess.DEVNULL, bufsize=1) as proc:
+    registry = cold_registry(action_file.with_name("cold-registry"), scenario == "registry")
+    with registry as (registry_env, scanning), hold_startup(core, scenario == "startup") as release, \
+            subprocess.Popen(command, env=dict(run_env, **registry_env), text=True, stderr=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, bufsize=1) as proc:
         reader = threading.Thread(target=stream_lines, args=(proc.stderr, lines), daemon=True)
         reader.start()
         try:
             seen = wait_phase(proc, lines, phase)
+            if scanning:
+                end = time.monotonic() + 10
+                while not scanning.exists():
+                    assert proc.poll() is None and time.monotonic() < end, (
+                        "registry scan did not start", proc.poll(), seen)
+                    time.sleep(.002)
             if scenario in ("ready", "scan"):
                 live = ctl(env, "queue")
                 assert [item["portable"]["occurrence_id"] for item in live["tracks"]] == expected_order
@@ -203,6 +240,8 @@ def run_one(env, action, scenario, action_file, state, core, scan_root):
                                       scan_receipt.read_text() if scan_receipt.exists() else None,
                                       thread_waits(proc.pid), pending)) from failure
             assert code == 0, (action, phase, code, seen, list(lines.queue))
+            if scanning:
+                assert not Path(registry_env["GST_REGISTRY"]).exists(), "the registry scan finished before quit"
             if scenario == "ready":
                 assert queue_marker.read_text() == "posted\n"
             reader.join(timeout=1)
@@ -216,7 +255,7 @@ def run_one(env, action, scenario, action_file, state, core, scan_root):
         row = db.execute("SELECT value FROM settings WHERE key='playback.state'").fetchone()
         assert row
         restored = json.loads(row[0])
-        if scenario == "startup":
+        if scenario in ("startup", "registry"):
             assert not any(line.startswith("startup queue_restored ") for line in observed), observed
             assert restored == json.loads(saved), (action, phase, row)
         if scenario == "extension":
@@ -265,7 +304,7 @@ def main():
         state = case.data / "generations" / generation / "bridge-runtime/state/state.sqlite"
         core = case.data / "generations" / generation / "core.sqlite"
         results = []
-        scenarios = ("startup", "ready", "scan", "extension")
+        scenarios = ("startup", "ready", "scan", "extension", "registry")
         for iteration in range(args.iterations):
             for action in ("tray", "window", "sigterm", "ipc"):
                 scenario = scenarios[iteration % len(scenarios)]

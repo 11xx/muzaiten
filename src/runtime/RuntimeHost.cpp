@@ -8,6 +8,7 @@
 #include "db/SettingsStore.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionHost.h"
+#include "playback/GStreamerInit.h"
 #include "scrobble/LastFmScrobbler.h"
 #include "scrobble/ListenBrainzHub.h"
 #include "runtime/CoreClient.h"
@@ -261,6 +262,9 @@ RuntimeHost::RuntimeHost(Mode mode, BackendFactory factory, QObject *parent)
     : QObject(parent), m_state(std::make_shared<State>()), m_mode(mode), m_backendFactory(std::move(factory))
 {
     qRegisterMetaType<std::shared_ptr<const ServiceRoutingTable>>("std::shared_ptr<const ServiceRoutingTable>");
+    // The production runtime plays through GStreamer. Its initialization
+    // overlaps the window's construction and never blocks the runtime thread.
+    if (m_mode == Mode::Threaded && !m_backendFactory) GStreamerInit::begin();
 }
 
 RuntimeHost::~RuntimeHost()
@@ -326,8 +330,8 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
     const QPointer<QObject> dispatcher = m_dispatcher;
     const auto factory = m_backendFactory;
     const bool demo = qApp && !qApp->property("muzaiten.demoScreensDir").toString().isEmpty();
-    QMetaObject::invokeMethod(dispatcher, [receiver, state, dispatcher, factory, generation, demo, pair = std::move(pair)] {
-        StartupTiming::mark("runtime_start");
+    const bool awaitGStreamer = m_mode == Mode::Threaded && !factory;
+    const auto construct = [receiver, state, dispatcher, factory, generation, demo, pair = std::move(pair)] {
         if (state->stopping || !dispatcher) return;
         try {
             state->waitingForCatalogue = bool(pair);
@@ -527,6 +531,19 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 if (receiver) emit receiver->startupFailed(report);
             }, Qt::QueuedConnection);
         }
+    };
+    QMetaObject::invokeMethod(dispatcher, [state, dispatcher, awaitGStreamer, construct] {
+        StartupTiming::mark("runtime_start");
+        if (state->stopping || !dispatcher) return;
+        if (!awaitGStreamer || GStreamerInit::isReady()) return construct();
+        // The services need an initialized GStreamer. Waiting for it on the
+        // event loop instead of inside their construction lets a quit that
+        // arrives during a slow registry scan stop the runtime at once.
+        StartupTiming::mark("runtime_gst_wait");
+        GStreamerInit::whenReady(dispatcher, [construct] {
+            StartupTiming::mark("runtime_gst_ready");
+            construct();
+        });
     }, Qt::QueuedConnection);
     if (m_thread != nullptr) m_thread->start();
 }
@@ -693,6 +710,8 @@ void RuntimeHost::shutdown(std::chrono::milliseconds budget)
     }, Qt::QueuedConnection);
     const qint64 timeout = std::max<qint64>(0, budget.count());
     QTimer::singleShot(std::chrono::milliseconds(timeout), this, [receiver] {
-        if (receiver && !receiver->m_drained) receiver->m_shutdownDeadlineExceeded = true;
+        if (!receiver || receiver->m_drained) return;
+        receiver->m_shutdownDeadlineExceeded = true;
+        StartupTiming::mark("runtime_shutdown_deadline", false);
     });
 }

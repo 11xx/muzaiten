@@ -41,6 +41,8 @@
 - Quitting during startup, a scan, or extension playback waits for runtime and
   storage work to finish before releasing the desktop. Saved playback, queue
   entries, and pending extension reports remain recoverable.
+- Quitting while GStreamer builds its plugin cache on a first start exits
+  promptly and successfully instead of failing after the shutdown deadline.
 
 ### CLI
 
