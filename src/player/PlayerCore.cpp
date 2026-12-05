@@ -135,6 +135,27 @@ bool PlayerCore::sourceUsable(const PlayableSource &source) const
     return !source.url.isEmpty() && (source.expiresAtMs == 0 || source.expiresAtMs > nowMs() + 30000);
 }
 
+namespace {
+
+PlaybackBackend::ServiceStreamInfo makeServiceStreamInfo(const Track &track, const PlayableSource &source,
+                                                         bool restoringPosition)
+{
+    PlaybackBackend::ServiceStreamInfo info;
+    info.representation = source.representation;
+    info.deliveryKind = source.deliveryKind;
+    info.codec = source.actualRendition.codec.isEmpty() ? track.codec : source.actualRendition.codec;
+    info.bitrateKbps = source.actualRendition.bitrateKbps > 0 ? source.actualRendition.bitrateKbps : track.bitrateKbps;
+    info.sampleRateHz = source.actualRendition.sampleRateHz > 0 ? source.actualRendition.sampleRateHz : track.sampleRateHz;
+    info.bitDepth = source.actualRendition.bitDepth > 0 ? source.actualRendition.bitDepth : track.bitDepth;
+    info.channels = source.actualRendition.channels > 0 ? source.actualRendition.channels : track.channels;
+    info.durationMs = source.metadata.durationMs > 0 ? source.metadata.durationMs : track.durationMs;
+    info.expiresAtMs = source.expiresAtMs;
+    info.restoringPosition = restoringPosition;
+    return info;
+}
+
+} // namespace
+
 PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
     : QObject(parent)
     , m_backend(backend)
@@ -142,6 +163,24 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
     Q_ASSERT(m_backend != nullptr);
     m_backend->setParent(this);
     m_backend->setServiceSourceCheck([this](const QUrl &url) { return canOpenServiceSource(url); });
+    m_backend->setServiceReadHooks(
+        [this](const QUrl &url) -> std::optional<quint64> {
+            if (!m_mediaResolver || url != m_activeSource.url) return std::nullopt;
+            const QString extId = !m_activeSource.extensionId.isEmpty()
+                ? m_activeSource.extensionId : m_activeSource.lease.extensionId;
+            if (extId.isEmpty()) return std::nullopt;
+            const auto token = m_mediaResolver->beginRead(m_activeSource, /*speculative=*/false);
+            if (token.has_value()) m_activeReadReservations.insert(*token, extId);
+            return token;
+        },
+        [this](quint64 token) {
+            const auto it = m_activeReadReservations.find(token);
+            if (it == m_activeReadReservations.end()) return;
+            const QString extId = it.value();
+            m_activeReadReservations.erase(it);
+            if (m_mediaResolver) m_mediaResolver->endRead(extId, token);
+        });
+    m_backend->setServiceClock([this]() { return nowMs(); });
     connect(m_backend, &PlaybackBackend::serviceSourceOpenBlocked, this, &PlayerCore::recoverServiceSource);
     m_sessionTracker = new PlaybackSessionTracker(this);
     connect(m_sessionTracker, &PlaybackSessionTracker::eventReady, this, &PlayerCore::playbackSessionEvent);
@@ -204,7 +243,10 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
 
 PlayerCore::~PlayerCore()
 {
+    m_backend->setServiceReadHooks({}, {});
+    m_backend->setServiceClock({});
     cancelMediaResolution();
+    releaseReadReservations();
     releasePreparedLease();
     releaseActiveLease();
     if (m_mediaResolver) m_mediaResolver->setLeaseInvalidatedCallback({});
@@ -214,6 +256,7 @@ PlayerCore::~PlayerCore()
 void PlayerCore::setMediaResolver(MediaResolver *resolver)
 {
     cancelMediaResolution();
+    releaseReadReservations();
     releasePreparedLease();
     releaseActiveLease();
     m_activeLeaseInvalidated = true;
@@ -313,6 +356,16 @@ void PlayerCore::clearServiceArtworkSource()
     if (m_activeSource.artwork.ref.isEmpty()) return;
     m_activeSource.artwork = {};
     emit serviceArtworkSourceChanged();
+}
+
+void PlayerCore::releaseReadReservations()
+{
+    if (m_activeReadReservations.isEmpty()) return;
+    const auto reservations = std::exchange(m_activeReadReservations, {});
+    if (!m_mediaResolver) return;
+    for (auto it = reservations.cbegin(); it != reservations.cend(); ++it) {
+        m_mediaResolver->endRead(it.value(), it.key());
+    }
 }
 
 void PlayerCore::releaseActiveLease()
@@ -478,6 +531,9 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
             if (generation != guard->m_startGeneration) return;
             guard->m_backend->setTimingAttempt(attempt);
             guard->m_backend->setSourceIdentity(track.path, guard->m_activeSource.url);
+            guard->m_backend->setServiceStreamInfo(
+                guard->m_activeSource.url,
+                makeServiceStreamInfo(guard->m_currentTrack, guard->m_activeSource, position > 0));
             if (shouldPlay) guard->m_backend->play(guard->m_activeSource.url);
             else guard->m_backend->loadPaused(guard->m_activeSource.url);
             if (generation != guard->m_startGeneration) return;
@@ -608,6 +664,9 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bo
         }
         m_sessionTracker->beginOutputSwitch(positionMs);
         m_backend->setSourceIdentity(track.path, m_activeSource.url);
+        m_backend->setServiceStreamInfo(
+            m_activeSource.url,
+            makeServiceStreamInfo(m_currentTrack, m_activeSource, positionMs > 0));
         if (playing) m_backend->play(m_activeSource.url);
         else m_backend->loadPaused(m_activeSource.url);
         if (positionMs > 0) m_backend->seek(positionMs);
@@ -1263,6 +1322,11 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
     if (startGeneration != m_startGeneration) return;
     m_backend->setTimingAttempt(m_activeSource.timingAttempt);
     m_backend->setSourceIdentity(m_currentTrack.path, m_activeSource.url);
+    if (m_currentTrack.hasServiceSource()) {
+        m_backend->setServiceStreamInfo(
+            m_activeSource.url,
+            makeServiceStreamInfo(m_currentTrack, m_activeSource, /*restoringPosition=*/false));
+    }
     if (startPaused) {
         m_backend->loadPaused(m_activeSource.url);
     } else {

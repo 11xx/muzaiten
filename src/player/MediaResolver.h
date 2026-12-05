@@ -3,6 +3,7 @@
 #include "extensions/ServiceRouting.h"
 
 #include "core/AsyncResult.h"
+#include "core/StreamRepresentation.h"
 #include "core/Track.h"
 
 #include <QJsonObject>
@@ -11,17 +12,6 @@
 #include <optional>
 
 enum class ResolvePurpose { Play, PrepareNext, Revalidate, Prefetch };
-
-struct StreamRepresentation {
-    enum class Mode { Sequential, Ranged };
-    Mode mode = Mode::Sequential;
-    qint64 contentLength = 0;
-    QString etag;
-    QString identity;
-
-    bool acceptsContinuation(qint64 start, int status, const QString &contentRange,
-                             const QString &responseEtag, const QString &responseIdentity) const;
-};
 
 struct MediaRendition {
     QString codec;

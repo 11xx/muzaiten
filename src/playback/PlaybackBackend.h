@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/StreamRepresentation.h"
 #include "playback/PlaybackTypes.h"
 
 #include <QObject>
@@ -7,6 +8,7 @@
 #include <QVector>
 
 #include <functional>
+#include <optional>
 
 // A shared playback endpoint as the sound server names it: `name` is the stable
 // identity (PipeWire node.name / PulseAudio sink name), `label` its description.
@@ -90,6 +92,23 @@ public:
         Q_UNUSED(stableMediaUri);
         Q_UNUSED(resolvedUrl);
     }
+    struct ServiceStreamInfo {
+        StreamRepresentation representation;
+        QString deliveryKind;
+        QString codec;
+        int bitrateKbps = 0;
+        int sampleRateHz = 0;
+        int bitDepth = 0;
+        int channels = 0;
+        qint64 durationMs = 0;
+        qint64 expiresAtMs = 0;
+        bool restoringPosition = false;
+    };
+    virtual void setServiceStreamInfo(const QUrl &resolvedUrl, const ServiceStreamInfo &info)
+    {
+        Q_UNUSED(resolvedUrl);
+        Q_UNUSED(info);
+    }
     // Arms in-RAM audio fingerprinting for a contiguous playback pass starting
     // from 0:00 of stableMediaUri, or disarms when empty. Never writes to disk.
     virtual void setPlaybackFingerprintTarget(const QString &stableMediaUri)
@@ -98,6 +117,15 @@ public:
     }
     using ServiceSourceCheck = std::function<bool(const QUrl &)>;
     void setServiceSourceCheck(ServiceSourceCheck check) { m_serviceSourceCheck = std::move(check); }
+    using ServiceReadBegin = std::function<std::optional<quint64>(const QUrl &)>;
+    using ServiceReadEnd = std::function<void(quint64)>;
+    void setServiceReadHooks(ServiceReadBegin begin, ServiceReadEnd end)
+    {
+        m_serviceReadBegin = std::move(begin);
+        m_serviceReadEnd = std::move(end);
+    }
+    using ServiceClock = std::function<qint64()>;
+    void setServiceClock(ServiceClock clock) { m_serviceClock = std::move(clock); }
     virtual void setGaplessStopPending(bool pending)
     {
         Q_UNUSED(pending);
@@ -175,6 +203,15 @@ public:
 protected:
     void noteTransportRequest() { ++m_transportRequests; }
     bool serviceSourceMayOpen(const QUrl &url) const { return m_serviceSourceCheck && m_serviceSourceCheck(url); }
+    std::optional<quint64> beginServiceRead(const QUrl &url) const
+    {
+        return m_serviceReadBegin ? m_serviceReadBegin(url) : std::nullopt;
+    }
+    void endServiceRead(quint64 reservation) const
+    {
+        if (m_serviceReadEnd) m_serviceReadEnd(reservation);
+    }
+    ServiceClock serviceClock() const { return m_serviceClock; }
 
 signals:
     void stateChanged(PlaybackBackend::State state);
@@ -185,6 +222,7 @@ signals:
     void finished();
     void errorOccurred(QString message);
     void serviceDeliveryStalled(bool started);
+    void serviceContinuationStalled();
     void serviceSourceOpenBlocked(qint64 positionMs, bool playing);
     void technicalInfoChanged(QString text);
     void outputStatusChanged();
@@ -197,6 +235,9 @@ signals:
 private:
     quint64 m_transportRequests = 0;
     ServiceSourceCheck m_serviceSourceCheck;
+    ServiceReadBegin m_serviceReadBegin;
+    ServiceReadEnd m_serviceReadEnd;
+    ServiceClock m_serviceClock;
 };
 
 Q_DECLARE_METATYPE(OutputEndpoint)

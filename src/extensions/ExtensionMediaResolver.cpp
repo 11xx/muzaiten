@@ -126,22 +126,6 @@ QString purposeName(ResolvePurpose purpose, bool leaseGranted)
 }
 } // namespace
 
-bool StreamRepresentation::acceptsContinuation(qint64 start, int status, const QString &contentRange,
-                                                const QString &responseEtag, const QString &responseIdentity) const
-{
-    if (mode != Mode::Ranged || start <= 0 || start >= contentLength || status != 206) return false;
-    static const QRegularExpression range(QStringLiteral("\\Abytes ([0-9]+)-([0-9]+)/([0-9]+)\\z"));
-    const auto match = range.match(contentRange);
-    if (!match.hasMatch()) return false;
-    bool startOk = false, endOk = false, totalOk = false;
-    const qint64 first = match.captured(1).toLongLong(&startOk);
-    const qint64 last = match.captured(2).toLongLong(&endOk);
-    const qint64 total = match.captured(3).toLongLong(&totalOk);
-    if (!startOk || !endOk || !totalOk || first != start || last < first
-        || last >= total || total != contentLength) return false;
-    return !etag.isEmpty() ? responseEtag == etag : responseIdentity == identity;
-}
-
 ExtensionMediaResolver::ExtensionMediaResolver(ExtensionMediaHooks hooks)
     : m_hooks(std::move(hooks)) {}
 

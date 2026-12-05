@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/HostStreamFetcher.h"
 #include "playback/PlaybackBackend.h"
 #include "core/ThreadGuard.h"
 #include "features/AudioFingerprint.h"
@@ -10,6 +11,8 @@
 #include <QStringList>
 
 #include <atomic>
+#include <memory>
+#include <optional>
 #include <vector>
 
 class GstPlaybackTiming;
@@ -35,7 +38,14 @@ public:
     void loadPaused(const QUrl &url) override;
     void prepareNext(const QUrl &url) override;
     void setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl) override;
+    void setServiceStreamInfo(const QUrl &resolvedUrl, const ServiceStreamInfo &info) override;
     void setPlaybackFingerprintTarget(const QString &stableMediaUri) override;
+
+    void setStreamFetcherModeOverride(std::optional<StreamFetcherMode> mode);
+    void setStreamBufferCapacityOverride(qint64 capacityBytes);
+    void setContinuationStallTimeoutMs(int timeoutMs);
+    StreamFetcherMode effectiveStreamFetcherMode() const;
+    std::optional<HostStreamStats> activeHostStreamStats() const;
     void setGaplessStopPending(bool pending) override;
     void pause() override;
     void resume() override;
@@ -80,6 +90,14 @@ private:
     // Native-DSD analogue of play()/loadPaused(): tears down whatever pipeline is
     // live, builds the DSD passthrough graph for |url|, and drives it to target.
     void playDsd(const QUrl &url, State targetState);
+
+    static void sourceSetupCallback(GstElement *playbin, GstElement *source, void *userData);
+    bool useHostFetcherFor(const QString &uri) const;
+    void startHostFetch(const QString &uri, bool restoringPosition);
+    void stopHostFetch();
+    void releaseReadReservation(std::optional<quint64> expected = std::nullopt);
+    void handleHostContinuationRejected(quint64 revision);
+    void requestServiceReResolve(qint64 positionMs, bool playing);
 
     quint64 m_nextTimingAttempt = 0;
     quint64 m_currentTimingAttempt = 0;
@@ -222,6 +240,16 @@ private:
     PlaybackProfile m_profile;
     QStringList m_redactedSourceUris;
     QString m_nextServiceUri;
+    QString m_nextServiceStreamUri;
+    ServiceStreamInfo m_nextServiceStreamInfo;
+    ServiceStreamInfo m_activeServiceStreamInfo;
+    std::unique_ptr<HostStreamFetcher> m_hostFetcher;
+    std::shared_ptr<HostStreamSession> m_hostSession;
+    std::optional<quint64> m_activeReadReservation;
+    std::optional<StreamFetcherMode> m_fetcherModeOverride;
+    qint64 m_bufferCapacityOverride = 0;
+    int m_continuationStallTimeoutMs = 2500;
+    bool m_hostPolicyViolation = false;
     bool m_serviceSource = false;
     quint64 m_sourceRevision = 0;
     // The active top-level pipeline. Normally a playbin; in native-DSD mode it is

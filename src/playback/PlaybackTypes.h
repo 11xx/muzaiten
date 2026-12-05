@@ -25,6 +25,13 @@ struct PlaybackProfile {
     // cache is reclaimable RAM, and warmed pages also serve soft-pause resume.
     int readAheadMb = 0;
 
+    // Network stream fetcher selector ("auto", "host", or "gstreamer"). Can be
+    // overridden at launch with MUZAITEN_STREAM_FETCHER.
+    QString streamFetcher = QStringLiteral("auto");
+    // Upper capacity budget (in MiB) for the host stream fetcher's dynamic
+    // in-memory buffer. Time-based watermarks stay bounded within this budget.
+    int streamBufferMb = 16;
+
     // When muzaiten takes a card away from PipeWire (bit-perfect, or a DSD
     // takeover), optionally hand it back automatically after playback goes idle
     // (pause / end of queue) for this many seconds. Off by default: a takeover

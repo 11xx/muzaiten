@@ -79,6 +79,7 @@ endif()
 message(STATUS "Muzaiten memory allocator: ${MUZAITEN_ACTIVE_ALLOCATOR}")
 pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET
     gstreamer-1.0
+    gstreamer-app-1.0
     gstreamer-audio-1.0
     gstreamer-pbutils-1.0
     glib-2.0
@@ -220,6 +221,7 @@ set(MUZAITEN_SOURCES
     src/core/MetadataBlob.cpp
     src/core/MusicSort.cpp
     src/core/Rating.cpp
+    src/core/StreamRepresentation.cpp
     src/core/FileRatingObservation.cpp
     src/core/QueuePlaylistDiff.cpp
     src/core/TrackDisplay.cpp
@@ -269,10 +271,13 @@ set(MUZAITEN_SOURCES
     src/playback/DirectDeviceResolver.cpp
     src/playback/GStreamerPlaybackBackend.cpp
     src/playback/GstPlaybackTiming.cpp
+    src/playback/HostStreamFetcher.cpp
     src/playback/OutputEndpointMonitor.cpp
     src/playback/PipeWireStreamWatch.cpp
     src/playback/PlaybackProfileJson.cpp
     src/playback/QtPlaybackBackend.cpp
+    src/playback/StreamByteBuffer.cpp
+    src/playback/StreamWatermarks.cpp
     src/scanner/DirectoryWalker.cpp
     src/scanner/PathMetadataGuesser.cpp
     src/scanner/ScanPipeline.cpp
@@ -452,7 +457,10 @@ set(MUZAITEN_HEADERS
     src/playback/PlaybackProfileJson.h
     src/playback/PlaybackTypes.h
     src/playback/GStreamerPlaybackBackend.h
+    src/playback/HostStreamFetcher.h
     src/playback/QtPlaybackBackend.h
+    src/playback/StreamByteBuffer.h
+    src/playback/StreamWatermarks.h
     src/reco/AffinityPool.h
     src/reco/ArtistRadio.h
     src/reco/GenreCuration.h
@@ -587,6 +595,7 @@ set(MUZAITEN_CORE_SOURCES
     src/core/MetadataBlob.cpp
     src/core/MusicSort.cpp
     src/core/Rating.cpp
+    src/core/StreamRepresentation.cpp
     src/core/FileRatingObservation.cpp
     src/core/QueuePlaylistDiff.cpp
     src/core/TrackDisplay.cpp
@@ -703,12 +712,16 @@ set(MUZAITEN_PLAYBACK_SOURCES
     src/playback/DirectDeviceResolver.h
     src/playback/GStreamerPlaybackBackend.cpp
     src/playback/GstPlaybackTiming.cpp
+    src/playback/HostStreamFetcher.cpp
+    src/playback/HostStreamFetcher.h
     src/playback/OutputEndpointMonitor.cpp
     src/playback/OutputEndpointMonitor.h
     src/playback/PipeWireStreamWatch.cpp
     src/playback/PipeWireStreamWatch.h
     src/playback/PlaybackBackend.h
     src/playback/PlaybackProfileJson.cpp
+    src/playback/StreamByteBuffer.cpp
+    src/playback/StreamWatermarks.cpp
 )
 
 set(MUZAITEN_SCANNER_SOURCES

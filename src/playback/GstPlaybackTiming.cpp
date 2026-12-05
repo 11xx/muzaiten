@@ -54,6 +54,13 @@ struct GstPlaybackTiming::Observation {
         PlaybackTiming::mark(attempt, "network-continuation-progress");
     }
 
+    void customStage(const char *stage, bool ok)
+    {
+        const std::lock_guard lock(mutex);
+        if (closed) return;
+        PlaybackTiming::mark(attempt, stage, ok);
+    }
+
     static constexpr auto buffers = GstPadProbeType(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST);
 
     static bool hasBytes(GstPadProbeInfo *info)
@@ -194,4 +201,44 @@ GstPlaybackTiming::~GstPlaybackTiming()
     g_signal_handler_disconnect(m_bus, m_message);
     gst_bus_disable_sync_message_emission(m_bus);
     gst_object_unref(m_bus);
+}
+
+void GstPlaybackTiming::Handle::markSourceHeaders(bool ok) const
+{
+    if (m_observation) m_observation->mark(Observation::Headers, ok);
+}
+
+void GstPlaybackTiming::Handle::markSourceFirstBuffer(bool ok) const
+{
+    if (m_observation) m_observation->mark(Observation::FirstBuffer, ok);
+}
+
+void GstPlaybackTiming::Handle::markNetworkContinuation() const
+{
+    if (m_observation) m_observation->continuation();
+}
+
+void GstPlaybackTiming::Handle::markStage(const char *stage, bool ok) const
+{
+    if (m_observation) m_observation->customStage(stage, ok);
+}
+
+void GstPlaybackTiming::markSourceHeaders(bool ok)
+{
+    m_observation->mark(Observation::Headers, ok);
+}
+
+void GstPlaybackTiming::markSourceFirstBuffer(bool ok)
+{
+    m_observation->mark(Observation::FirstBuffer, ok);
+}
+
+void GstPlaybackTiming::markNetworkContinuation()
+{
+    m_observation->continuation();
+}
+
+void GstPlaybackTiming::markStage(const char *stage, bool ok)
+{
+    m_observation->customStage(stage, ok);
 }

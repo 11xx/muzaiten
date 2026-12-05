@@ -14,6 +14,7 @@
 
 #include <QCoreApplication>
 #include <QHostAddress>
+#include <QMetaMethod>
 #include <QMutexLocker>
 #include <QtGlobal>
 
@@ -278,10 +279,12 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(QObject *parent)
 GStreamerPlaybackBackend::~GStreamerPlaybackBackend()
 {
     assertRuntimeEntry();
+    stopHostFetch();
     m_timing.reset();
     removeAudioSinkProbe();
     retirePipeline();
     stopReadAhead();
+    m_hostFetcher.reset();
 }
 
 void GStreamerPlaybackBackend::assertRuntimeEntry() const
@@ -383,6 +386,10 @@ void GStreamerPlaybackBackend::play(const QUrl &url)
     ++m_sourceRevision;
     const QString uri = uriForUrl(url);
     m_serviceSource = std::exchange(m_nextServiceUri, {}) == uri;
+    m_activeServiceStreamInfo = (m_serviceSource && std::exchange(m_nextServiceStreamUri, {}) == uri)
+        ? std::exchange(m_nextServiceStreamInfo, {})
+        : ServiceStreamInfo{};
+    m_hostPolicyViolation = false;
     m_deferredDsdUri.clear();
     observeRouteBeforeClose();
     if (m_pendingOutputMode == OutputMode::NativeDsd && !m_serviceSource) {
@@ -436,6 +443,10 @@ void GStreamerPlaybackBackend::loadPaused(const QUrl &url)
     ++m_sourceRevision;
     const QString uri = uriForUrl(url);
     m_serviceSource = std::exchange(m_nextServiceUri, {}) == uri;
+    m_activeServiceStreamInfo = (m_serviceSource && std::exchange(m_nextServiceStreamUri, {}) == uri)
+        ? std::exchange(m_nextServiceStreamInfo, {})
+        : ServiceStreamInfo{};
+    m_hostPolicyViolation = false;
     m_deferredDsdUri.clear();
     observeRouteBeforeClose();
     if (m_pendingOutputMode == OutputMode::NativeDsd && !m_serviceSource) {
@@ -657,16 +668,28 @@ bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
         failPendingTimingOpen();
         return false;
     }
+    const bool network = uri.startsWith(QStringLiteral("http:"), Qt::CaseInsensitive)
+        || uri.startsWith(QStringLiteral("https:"), Qt::CaseInsensitive);
     if (m_nextTimingAttempt)
-        observeOpen(m_audioSink, uri.startsWith(QStringLiteral("http:"), Qt::CaseInsensitive)
-                                  || uri.startsWith(QStringLiteral("https:"), Qt::CaseInsensitive));
+        observeOpen(m_audioSink, network);
+    const bool useHost = useHostFetcherFor(uri);
+    if (!waiting) {
+        if (useHost) {
+            startHostFetch(uri, positionMs > 0 || m_activeServiceStreamInfo.restoringPosition);
+        } else {
+            stopHostFetch();
+        }
+    } else {
+        stopHostFetch();
+    }
     {
         QMutexLocker locker(&m_mutex);
         m_currentUri = uri;
         m_playingUri = uri;
         m_preparedUri.clear();
         invalidateGaplessAdvanceLocked();
-        g_object_set(G_OBJECT(m_playbin), "uri", uri.toUtf8().constData(), nullptr);
+        const QByteArray gstUri = useHost ? QByteArrayLiteral("appsrc://") : uri.toUtf8();
+        g_object_set(G_OBJECT(m_playbin), "uri", gstUri.constData(), nullptr);
     }
 
     if (waiting) {
@@ -734,6 +757,203 @@ void GStreamerPlaybackBackend::setSourceIdentity(const QString &stableMediaUri, 
         m_redactedSourceUris.removeAll(uri);
         m_redactedSourceUris.append(uri);
     }
+}
+
+void GStreamerPlaybackBackend::setServiceStreamInfo(const QUrl &resolvedUrl, const ServiceStreamInfo &info)
+{
+    assertRuntimeEntry();
+    m_nextServiceStreamUri = uriForUrl(resolvedUrl);
+    m_nextServiceStreamInfo = info;
+}
+
+void GStreamerPlaybackBackend::setStreamFetcherModeOverride(std::optional<StreamFetcherMode> mode)
+{
+    assertRuntimeEntry();
+    m_fetcherModeOverride = mode;
+}
+
+void GStreamerPlaybackBackend::setStreamBufferCapacityOverride(qint64 capacityBytes)
+{
+    assertRuntimeEntry();
+    m_bufferCapacityOverride = std::max<qint64>(0, capacityBytes);
+}
+
+void GStreamerPlaybackBackend::setContinuationStallTimeoutMs(int timeoutMs)
+{
+    assertRuntimeEntry();
+    m_continuationStallTimeoutMs = std::max(100, timeoutMs);
+}
+
+StreamFetcherMode GStreamerPlaybackBackend::effectiveStreamFetcherMode() const
+{
+    if (m_fetcherModeOverride.has_value()) return *m_fetcherModeOverride;
+    return resolveStreamFetcherMode(m_profile.streamFetcher);
+}
+
+std::optional<HostStreamStats> GStreamerPlaybackBackend::activeHostStreamStats() const
+{
+    assertRuntimeEntry();
+    std::shared_ptr<HostStreamSession> session;
+    {
+        QMutexLocker locker(&m_mutex);
+        session = m_hostSession;
+    }
+    if (!session) return std::nullopt;
+    return session->stats();
+}
+
+void GStreamerPlaybackBackend::sourceSetupCallback(GstElement *playbin, GstElement *source, void *userData)
+{
+    auto *self = static_cast<GStreamerPlaybackBackend *>(userData);
+    auto *factory = gst_element_get_factory(source);
+    if (factory != nullptr && qstrcmp(GST_OBJECT_NAME(factory), "appsrc") == 0 && self != nullptr) {
+        std::shared_ptr<HostStreamSession> session;
+        {
+            QMutexLocker locker(&self->m_mutex);
+            session = self->m_hostSession;
+        }
+        if (session) {
+            session->attachAppsrc(source);
+            return;
+        }
+    }
+    configureNetworkSource(playbin, source, nullptr);
+}
+
+bool GStreamerPlaybackBackend::useHostFetcherFor(const QString &uri) const
+{
+    if (!m_serviceSource) return false;
+    if (!uri.startsWith(QStringLiteral("http:"), Qt::CaseInsensitive)
+        && !uri.startsWith(QStringLiteral("https:"), Qt::CaseInsensitive)) {
+        return false;
+    }
+    return effectiveStreamFetcherMode() == StreamFetcherMode::Host;
+}
+
+void GStreamerPlaybackBackend::startHostFetch(const QString &uri, bool restoringPosition)
+{
+    stopHostFetch();
+    if (!m_hostFetcher) {
+        m_hostFetcher = std::make_unique<HostStreamFetcher>(this);
+    }
+    const QUrl url = QUrl::fromEncoded(uri.toUtf8());
+    m_activeReadReservation = beginServiceRead(url);
+    const std::optional<quint64> reservationToken = m_activeReadReservation;
+
+    NetworkStreamRequest req;
+    req.url = url;
+    req.deliveryKind = m_activeServiceStreamInfo.deliveryKind;
+    req.representation = m_activeServiceStreamInfo.representation;
+    req.codec = m_activeServiceStreamInfo.codec;
+    req.bitrateKbps = m_activeServiceStreamInfo.bitrateKbps;
+    req.sampleRateHz = m_activeServiceStreamInfo.sampleRateHz;
+    req.bitDepth = m_activeServiceStreamInfo.bitDepth;
+    req.channels = m_activeServiceStreamInfo.channels;
+    req.durationMs = m_activeServiceStreamInfo.durationMs;
+    req.expiresAtMs = m_activeServiceStreamInfo.expiresAtMs;
+    req.timingAttempt = m_currentTimingAttempt;
+    req.bufferCapacityBytes = m_bufferCapacityOverride > 0
+        ? m_bufferCapacityOverride
+        : resolveStreamBufferBytes(m_profile.streamBufferMb);
+    req.continuationStallTimeoutMs = m_continuationStallTimeoutMs;
+    req.allowSequentialForwardSkip = restoringPosition;
+    req.clock = serviceClock();
+
+    const GstPlaybackTiming::Handle timingHandle = m_timing ? m_timing->handle() : GstPlaybackTiming::Handle{};
+    const quint64 revision = m_sourceRevision;
+    req.timingHook = [timingHandle, attempt = m_currentTimingAttempt](const char *stage, bool ok) {
+        if (timingHandle) timingHandle.markStage(stage, ok);
+        else PlaybackTiming::mark(attempt, stage, ok);
+    };
+    req.headersHook = [timingHandle, attempt = m_currentTimingAttempt](bool ok) {
+        if (timingHandle) timingHandle.markSourceHeaders(ok);
+        else PlaybackTiming::mark(attempt, "source-headers", ok);
+    };
+    req.firstBufferHook = [timingHandle, attempt = m_currentTimingAttempt]() {
+        if (timingHandle) timingHandle.markSourceFirstBuffer(true);
+        else PlaybackTiming::mark(attempt, "source-first-buffer", true);
+    };
+    req.continuationProgressHook = [timingHandle, attempt = m_currentTimingAttempt]() {
+        if (timingHandle) timingHandle.markNetworkContinuation();
+        else PlaybackTiming::mark(attempt, "network-continuation-progress", true);
+    };
+    req.continuationStalled = [this, revision]() {
+        QMetaObject::invokeMethod(this, [this, revision]() {
+            if (revision == m_sourceRevision) emit serviceContinuationStalled();
+        }, Qt::QueuedConnection);
+    };
+    req.continuationRejected = [this, revision](const QString &) {
+        QMetaObject::invokeMethod(this, [this, revision]() {
+            handleHostContinuationRejected(revision);
+        }, Qt::QueuedConnection);
+    };
+    req.readFinished = [this, reservationToken]() {
+        if (!reservationToken.has_value()) return;
+        QMetaObject::invokeMethod(this, [this, reservationToken]() {
+            releaseReadReservation(reservationToken);
+        }, Qt::QueuedConnection);
+    };
+    req.fatalError = [this, revision](const QString &message) {
+        if (message.contains(QLatin1String("delivery policy"), Qt::CaseInsensitive)) {
+            QMetaObject::invokeMethod(this, [this, revision]() {
+                if (revision == m_sourceRevision) m_hostPolicyViolation = true;
+            }, Qt::QueuedConnection);
+        }
+    };
+
+    auto session = m_hostFetcher->open(std::move(req));
+    {
+        QMutexLocker locker(&m_mutex);
+        m_hostSession = std::move(session);
+    }
+}
+
+void GStreamerPlaybackBackend::stopHostFetch()
+{
+    std::shared_ptr<HostStreamSession> previous;
+    {
+        QMutexLocker locker(&m_mutex);
+        previous = std::exchange(m_hostSession, nullptr);
+    }
+    if (previous) {
+        previous->cancel();
+    }
+    releaseReadReservation();
+}
+
+void GStreamerPlaybackBackend::releaseReadReservation(std::optional<quint64> expected)
+{
+    if (!m_activeReadReservation.has_value()) return;
+    if (expected.has_value() && *expected != *m_activeReadReservation) return;
+    const quint64 token = *std::exchange(m_activeReadReservation, std::nullopt);
+    endServiceRead(token);
+}
+
+void GStreamerPlaybackBackend::handleHostContinuationRejected(quint64 revision)
+{
+    if (revision != m_sourceRevision) return;
+    const qint64 pos = std::max<qint64>(0, resumePosition());
+    const bool playing = m_targetState == State::Playing || m_state == State::Playing;
+    if (m_serviceSource && isSignalConnected(QMetaMethod::fromSignal(&PlaybackBackend::serviceSourceOpenBlocked))) {
+        requestServiceReResolve(pos, playing);
+        return;
+    }
+    stopHostFetch();
+    m_targetState = State::Error;
+    finishTargetTransition();
+    updateState(State::Error);
+    emit errorOccurred(QStringLiteral("Stream playback failed"));
+}
+
+void GStreamerPlaybackBackend::requestServiceReResolve(qint64 positionMs, bool playing)
+{
+    const auto revision = m_sourceRevision + 1;
+    stop();
+    QMetaObject::invokeMethod(this, [this, revision, positionMs, playing]() {
+        if (revision == m_sourceRevision) {
+            emit serviceSourceOpenBlocked(std::max<qint64>(0, positionMs), playing);
+        }
+    }, Qt::QueuedConnection);
 }
 
 void GStreamerPlaybackBackend::prepareNext(const QUrl &url)
@@ -834,6 +1054,7 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
             m_resumePositionMs = std::max<qint64>(0, m_positionMs);
         }
         observeRouteBeforeClose();
+        stopHostFetch();
         m_softPaused = true;
         m_serviceProgress.invalidate();
         // READY releases the audio device but keeps the element graph intact
@@ -914,6 +1135,10 @@ void GStreamerPlaybackBackend::resume()
         m_waitingForDirect = false;
         m_resumeOnOutput = false;
         m_softPaused = false;
+        if (useHostFetcherFor(m_playingUri)) {
+            startHostFetch(m_playingUri, m_resumePositionMs > 0);
+            g_object_set(G_OBJECT(m_playbin), "uri", "appsrc://", nullptr);
+        }
         beginTargetTransition(State::Playing);
         // Preroll asynchronously; bus messages drive the held-position seek.
         applyStreamTarget();
@@ -1115,6 +1340,7 @@ void GStreamerPlaybackBackend::stop()
 void GStreamerPlaybackBackend::clearSource(State finalState)
 {
     const bool hadSource = hasSource();
+    stopHostFetch();
     failPendingTimingOpen();
     m_timing.reset();
     m_serviceProgress.invalidate();
@@ -1122,7 +1348,11 @@ void GStreamerPlaybackBackend::clearSource(State finalState)
     noteTransportRequest();
     ++m_sourceRevision;
     m_serviceSource = false;
+    m_hostPolicyViolation = false;
     m_nextServiceUri.clear();
+    m_nextServiceStreamUri.clear();
+    m_nextServiceStreamInfo = {};
+    m_activeServiceStreamInfo = {};
     observeRouteBeforeClose();
     m_deferredDsdUri.clear();
     m_softPaused = false;
@@ -1216,6 +1446,14 @@ void GStreamerPlaybackBackend::seek(qint64 positionMs)
 
     // A newly authorized service source must preroll before it can seek.
     if (m_serviceSource && m_waitingForTargetState && !m_serviceProgress.isValid() && positionMs > 0) {
+        std::shared_ptr<HostStreamSession> session;
+        {
+            QMutexLocker locker(&m_mutex);
+            session = m_hostSession;
+        }
+        if (session && m_activeServiceStreamInfo.restoringPosition) {
+            session->setAllowSequentialForwardSkip(true);
+        }
         queuePositionRestore(positionMs);
         return;
     }
@@ -1287,6 +1525,21 @@ void GStreamerPlaybackBackend::failPositionRestore(const QString &message)
 bool GStreamerPlaybackBackend::issueSeek(qint64 positionMs)
 {
     m_lastSeekMs = positionMs;
+    std::shared_ptr<HostStreamSession> session;
+    {
+        QMutexLocker locker(&m_mutex);
+        session = m_hostSession;
+    }
+    if (m_serviceSource && m_pendingSeekMs < 0
+        && isSignalConnected(QMetaMethod::fromSignal(&PlaybackBackend::serviceSourceOpenBlocked))) {
+        if (session && session->isSequential() && !session->isTimeBuffered(positionMs, m_positionMs)) {
+            clearSeekInFlight();
+            const bool playing = m_targetState == State::Playing || m_state == State::Playing;
+            requestServiceReResolve(positionMs, playing);
+            return false;
+        }
+    }
+    if (session) session->setSeekInFlight(true);
     const bool ok = seekPipeline(m_playbin, positionMs);
     if (ok) {
         m_seekInFlight = true;
@@ -1307,6 +1560,13 @@ bool GStreamerPlaybackBackend::issueSeek(qint64 positionMs)
         }
     } else {
         clearSeekInFlight();
+        if (session && (session->consumeSequentialSeekRejected()
+                        || (session->isSequential() && m_pendingSeekMs < 0))
+            && m_serviceSource
+            && isSignalConnected(QMetaMethod::fromSignal(&PlaybackBackend::serviceSourceOpenBlocked))) {
+            const bool playing = m_targetState == State::Playing || m_state == State::Playing;
+            requestServiceReResolve(positionMs, playing);
+        }
     }
     return ok;
 }
@@ -1316,12 +1576,18 @@ void GStreamerPlaybackBackend::clearSeekInFlight()
     m_seekInFlight = false;
     m_queuedSeekMs = -1;
     m_seekWatchdog.stop();
+    std::shared_ptr<HostStreamSession> session;
+    {
+        QMutexLocker locker(&m_mutex);
+        session = m_hostSession;
+    }
+    if (session) session->setSeekInFlight(false);
 }
 
 bool GStreamerPlaybackBackend::tryRecoverFromStreamError()
 {
-    // A failing service seek must report its delivery error without reopening the lease.
-    if (m_playbin == nullptr || m_dsdActive || (m_serviceSource && m_seekInFlight)) {
+    // A failing service seek or policy refusal must report its delivery error without reopening the lease.
+    if (m_playbin == nullptr || m_dsdActive || m_hostPolicyViolation || (m_serviceSource && m_seekInFlight)) {
         return false;
     }
     QString uri;
@@ -1507,6 +1773,7 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
 
 void GStreamerPlaybackBackend::retirePipeline()
 {
+    stopHostFetch();
     GstElement *previous = std::exchange(m_playbin, nullptr);
     if (previous == nullptr) {
         releaseAudioSink();
@@ -1585,7 +1852,7 @@ void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)
     }
     setVolume(m_volume);
     g_signal_connect(m_playbin, "about-to-finish", G_CALLBACK(GStreamerPlaybackBackend::aboutToFinishCallback), this);
-    g_signal_connect(m_playbin, "source-setup", G_CALLBACK(configureNetworkSource), nullptr);
+    g_signal_connect(m_playbin, "source-setup", G_CALLBACK(GStreamerPlaybackBackend::sourceSetupCallback), this);
     g_signal_connect(m_playbin, "element-setup", G_CALLBACK(+[](GstElement *, GstElement *element, gpointer data) {
         auto *factory = gst_element_get_factory(element);
         const auto *kind = factory ? gst_element_factory_get_metadata(factory, GST_ELEMENT_METADATA_KLASS) : nullptr;
@@ -2428,6 +2695,20 @@ void GStreamerPlaybackBackend::pollPosition()
         }
     }
 
+    {
+        std::shared_ptr<HostStreamSession> session;
+        {
+            QMutexLocker locker(&m_mutex);
+            session = m_hostSession;
+        }
+        if (session) {
+            if (m_durationMs > 0) session->observeDurationMs(m_durationMs);
+            if (m_state == State::Playing && !m_seekInFlight) {
+                session->observeDecoderProgress(m_positionMs);
+            }
+        }
+    }
+
     quint64 fallbackGeneration = 0;
     if (m_audioSinkProbeId == 0 && handoffPending && m_state == State::Playing) {
         const bool positionReset = m_positionMs + 1000 < previousPositionMs;
@@ -2678,6 +2959,13 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
             if (m_seekInFlight) {
                 m_seekWatchdog.stop();
                 m_seekInFlight = false;
+                {
+                    QMutexLocker locker(&m_mutex);
+                    if (m_hostSession) {
+                        m_hostSession->setAllowSequentialForwardSkip(false);
+                        m_hostSession->setSeekInFlight(false);
+                    }
+                }
                 if (m_queuedSeekMs >= 0) {
                     const qint64 next = m_queuedSeekMs;
                     m_queuedSeekMs = -1;
@@ -2733,6 +3021,27 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
             }
         }
         break;
+    case GST_MESSAGE_TAG: {
+        std::shared_ptr<HostStreamSession> session;
+        {
+            QMutexLocker locker(&m_mutex);
+            session = m_hostSession;
+        }
+        if (session) {
+            GstTagList *tags = nullptr;
+            gst_message_parse_tag(message, &tags);
+            if (tags != nullptr) {
+                guint bitrate = 0;
+                if ((gst_tag_list_get_uint(tags, GST_TAG_BITRATE, &bitrate)
+                     || gst_tag_list_get_uint(tags, GST_TAG_NOMINAL_BITRATE, &bitrate))
+                    && bitrate > 0) {
+                    session->observeBitrateBps(static_cast<double>(bitrate) / 8.0);
+                }
+                gst_tag_list_unref(tags);
+            }
+        }
+        break;
+    }
     default:
         break;
     }

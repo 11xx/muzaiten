@@ -33,6 +33,14 @@ PlaybackProfile playbackProfileFromJson(const QString &json)
         const int legacyPreload = root.value(QStringLiteral("preloadPercent")).toInt(0);
         profile.readAheadMb = legacyPreload > 0 ? 32 : 0;
     }
+    const QString fetcher = root.value(QStringLiteral("streamFetcher")).toString().trimmed().toLower();
+    if (fetcher == QLatin1String("host") || fetcher == QLatin1String("gstreamer") || fetcher == QLatin1String("auto")) {
+        profile.streamFetcher = fetcher;
+    }
+    if (root.contains(QStringLiteral("streamBufferMb"))) {
+        profile.streamBufferMb = std::clamp(
+            root.value(QStringLiteral("streamBufferMb")).toInt(profile.streamBufferMb), 1, 256);
+    }
 
     // Cross-mode memory. Fall back to the active fields so profiles saved before
     // these were introduced still seed sensible per-mode defaults.
@@ -71,6 +79,8 @@ QString playbackProfileToJson(const PlaybackProfile &profile)
     root.insert(QStringLiteral("allowResample"), profile.allowResample);
     root.insert(QStringLiteral("releaseSinkOnPause"), profile.releaseSinkOnPause);
     root.insert(QStringLiteral("readAheadMb"), profile.readAheadMb);
+    root.insert(QStringLiteral("streamFetcher"), profile.streamFetcher);
+    root.insert(QStringLiteral("streamBufferMb"), profile.streamBufferMb);
     root.insert(QStringLiteral("sharedSink"), profile.sharedSink);
     root.insert(QStringLiteral("sharedSoftwareVolume"), profile.sharedSoftwareVolume);
     root.insert(QStringLiteral("sharedAllowResample"), profile.sharedAllowResample);

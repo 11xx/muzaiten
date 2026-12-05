@@ -5,6 +5,7 @@
 #include "player/PlaybackSessionEvent.h"
 
 #include <QDeadlineTimer>
+#include <QHash>
 #include <QObject>
 #include <QRandomGenerator>
 #include <QSet>
@@ -400,6 +401,7 @@ private:
     void clearPlaybackStall();
     void cancelMediaResolution();
     void releaseActiveLease();
+    void releaseReadReservations();
     void clearServiceArtworkSource();
     void releasePreparedLease();
     void revalidatePreparedLease();
@@ -503,6 +505,7 @@ private:
     std::optional<ServiceResume> m_pendingServiceResume;
     PlayableSource m_activeSource;
     PlayableSource m_preparedSource;
+    QHash<quint64, QString> m_activeReadReservations;
     QString m_preparedOccurrenceId;
     quint64 m_preparedSourceGeneration = 0;
     QDeadlineTimer m_stopAfterDeadline;

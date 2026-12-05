@@ -9,14 +9,38 @@ using GstPad = struct _GstPad;
 
 // Per-open observers retain their attempt across GStreamer streaming callbacks.
 class GstPlaybackTiming {
+    struct Observation;
+
 public:
+    // Thread-safe handle that outlives GstPlaybackTiming safely; calls after
+    // GstPlaybackTiming destruction become no-ops once closed.
+    class Handle {
+    public:
+        Handle() = default;
+        explicit operator bool() const { return static_cast<bool>(m_observation); }
+        void markSourceHeaders(bool ok = true) const;
+        void markSourceFirstBuffer(bool ok = true) const;
+        void markNetworkContinuation() const;
+        void markStage(const char *stage, bool ok = true) const;
+
+    private:
+        friend class GstPlaybackTiming;
+        explicit Handle(std::shared_ptr<Observation> obs) : m_observation(std::move(obs)) {}
+        std::shared_ptr<Observation> m_observation;
+    };
+
     GstPlaybackTiming(quint64 attempt, GstElement *pipeline, GstElement *sink, bool network);
     ~GstPlaybackTiming();
     GstPlaybackTiming(const GstPlaybackTiming &) = delete;
     GstPlaybackTiming &operator=(const GstPlaybackTiming &) = delete;
 
+    Handle handle() const { return Handle(m_observation); }
+    void markSourceHeaders(bool ok = true);
+    void markSourceFirstBuffer(bool ok = true);
+    void markNetworkContinuation();
+    void markStage(const char *stage, bool ok = true);
+
 private:
-    struct Observation;
     std::shared_ptr<Observation> m_observation;
     GstBus *m_bus;
     GstPad *m_sinkPad;
