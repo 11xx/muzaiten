@@ -487,6 +487,7 @@ private slots:
     void mediaResolveQualityPolicyAndPerTrackEntitlement();
     void renditionVerification_data();
     void renditionVerification();
+    void streamModeContract();
     void rejectedTimelyMediaResponseReleasesAllocatedLease();
     void leaseLifecycleReleaseInvalidateRevalidateAndLiveness();
     void acknowledgementsAndPlaybackFollowTheRecordedAccount();
@@ -720,6 +721,66 @@ void ExtensionLeasesReportingTest::renditionVerification()
     QCOMPARE(result.value->actualRendition.toJson(), actual.isEmpty() ? format : actual);
     QCOMPARE(result.value->renditionVerified, verified.isBool() ? std::optional{verified.toBool()} : std::nullopt);
     QVERIFY(released.isEmpty());
+}
+
+void ExtensionLeasesReportingTest::streamModeContract()
+{
+    Track track = makeExtTrack(u"example.stream"_s, u"fixture-song"_s);
+    track.queueOccurrenceId = u"stream-occurrence"_s;
+    const auto expiry = QDateTime::currentMSecsSinceEpoch() + 600000;
+    QJsonObject handle{{u"url"_s, u"http://127.0.0.1/stream"_s},
+                       {u"expires_at_ms"_s, expiry}, {u"report_context"_s, QJsonObject{}}};
+    QJsonObject sent;
+    ExtensionMediaHooks hooks;
+    hooks.request = [&](QString, QString, QJsonObject params, auto done, quint64) {
+        sent = params;
+        done({1, 0, Async::Status::Ok, QJsonObject{{u"handle"_s, handle}}, {}});
+        return 1;
+    };
+    ExtensionMediaResolver resolver(std::move(hooks));
+    const auto resolve = [&](ResolvePurpose purpose) {
+        Async::Result<PlayableSource> result;
+        resolver.resolve(track, purpose, QualityPolicy{}, [&](auto value) { result = std::move(value); });
+        return result;
+    };
+
+    auto result = resolve(ResolvePurpose::Play);
+    QVERIFY(result.ok());
+    QCOMPARE(result.value->representation.mode, StreamRepresentation::Mode::Sequential);
+    QVERIFY(!result.value->representation.acceptsContinuation(4, 206, u"bytes 4-7/8"_s, u"\"v1\""_s, {}));
+
+    handle.insert(u"stream_mode"_s, u"ranged"_s);
+    handle.insert(u"content_length"_s, 8);
+    result = resolve(ResolvePurpose::Play);
+    QCOMPARE(result.error.code, u"invalid_media_handle"_s);
+    handle.insert(u"etag"_s, u"\"v1\""_s);
+    result = resolve(ResolvePurpose::Play);
+    QVERIFY(result.ok());
+    const auto &representation = result.value->representation;
+    QCOMPARE(representation.mode, StreamRepresentation::Mode::Ranged);
+    QVERIFY(representation.acceptsContinuation(4, 206, u"bytes 4-7/8"_s, u"\"v1\""_s, {}));
+    QVERIFY(!representation.acceptsContinuation(4, 206, u"bytes 4-7/8"_s, u"\"v2\""_s, {}));
+    QVERIFY(!representation.acceptsContinuation(4, 206, u"bytes 4-7/9"_s, u"\"v1\""_s, {}));
+    QVERIFY(!representation.acceptsContinuation(4, 200, u"bytes 4-7/8"_s, u"\"v1\""_s, {}));
+
+    handle.insert(u"etag"_s, u"W/\"weak\""_s);
+    result = resolve(ResolvePurpose::Play);
+    QCOMPARE(result.error.code, u"invalid_media_handle"_s);
+
+    handle.remove(u"etag"_s);
+    handle.insert(u"representation_id"_s, u"fixture-identity"_s);
+    result = resolve(ResolvePurpose::Play);
+    QVERIFY(result.ok());
+    QVERIFY(result.value->representation.acceptsContinuation(4, 206, u"bytes 4-7/8"_s, {}, u"fixture-identity"_s));
+    QVERIFY(!result.value->representation.acceptsContinuation(4, 206, u"bytes 4-7/8"_s, {}, u"other"_s));
+
+    handle.remove(u"representation_id"_s);
+    handle.remove(u"content_length"_s);
+    handle.insert(u"stream_mode"_s, u"sequential"_s);
+    result = resolve(ResolvePurpose::Prefetch);
+    QVERIFY(result.ok());
+    QCOMPARE(sent.value(u"purpose"_s).toString(), u"prefetch"_s);
+    QCOMPARE(sent.value(u"prefetch_depth"_s).toInt(), 0);
 }
 
 void ExtensionLeasesReportingTest::rejectedTimelyMediaResponseReleasesAllocatedLease()
