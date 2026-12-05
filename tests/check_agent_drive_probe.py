@@ -1,8 +1,11 @@
 """Exercise navigation through the public command against a private desktop."""
 
+import atexit
 from contextlib import closing
 import json
+import shutil
 import sqlite3
+import tempfile
 import time
 import os
 from pathlib import Path
@@ -14,9 +17,14 @@ assert os.environ.get("QT_QPA_PLATFORM") == "offscreen"
 assert os.environ.get("MUZAITEN_STATE_ROOT") == "/tmp/profile"
 build = Path(sys.argv[1]).resolve()
 front = build / "muzaiten"
-action = Path("/tmp/navigation-action")
-env = dict(os.environ, MUZAITEN_REFUSE_SECOND_INSTANCE="1", MUZAITEN_TEST_ACTION_FILE=str(action),
-           LD_LIBRARY_PATH=str(build / "tests/shutdown"))
+# Checks in one session run concurrently. A desktop on the session's shared
+# profile would answer another check's commands.
+work = Path(tempfile.mkdtemp(prefix="agent-drive-"))
+atexit.register(shutil.rmtree, work, True)
+profile = work / "profile"
+action = work / "navigation-action"
+env = dict(os.environ, MUZAITEN_STATE_ROOT=str(profile), MUZAITEN_REFUSE_SECOND_INSTANCE="1",
+           MUZAITEN_TEST_ACTION_FILE=str(action), LD_LIBRARY_PATH=str(build / "tests/shutdown"))
 
 
 def command(*args):
@@ -43,7 +51,7 @@ with subprocess.Popen([front, "gui", "--tray", "-testability"], env=env, stdout=
         state = command("ui", "state")
         assert state.returncode == 0 and json.loads(state.stdout)["section"] == "queue", state
         assert json.loads(state.stdout)["window_visible"]
-        with closing(sqlite3.connect("/tmp/profile/data/playlists.sqlite")) as db:
+        with closing(sqlite3.connect(profile / "data/playlists.sqlite")) as db:
             db.execute("ALTER TABLE playlist_items RENAME TO held_items")
             failed = command("navigate", "playlists", "--wait", "--timeout", "4000")
             assert failed.returncode and "failed to load" in json.loads(failed.stdout)["error"], failed

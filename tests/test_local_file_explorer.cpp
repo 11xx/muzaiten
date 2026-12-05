@@ -10,6 +10,7 @@
 #include "mpris/MprisService.h"
 #include "ipc/IpcSocket.h"
 #include <QDBusConnection>
+#include <QDBusConnectionInterface>
 #include <QDBusMessage>
 #include <QDBusObjectPath>
 #include <QDBusVariant>
@@ -5960,8 +5961,16 @@ void LocalFileExplorerTest::portableControls()
     QVERIFY(!jump(second, revision - 1).value(u"ok"_s).toBool());
     QVERIFY(!ipc({u"jump"_s, u"occurrence_00000000000000000000000000"_s}).value(u"ok"_s).toBool());
     QVERIFY(jump(first, revision).value(u"ok"_s).toBool());
-    const auto dbus = [](const QString &interface, const QString &property) {
-        auto message = QDBusMessage::createMethodCall(u"org.mpris.MediaPlayer2.muzaiten"_s,
+    // Another desktop on the session bus can own the shared MPRIS name, and
+    // this one then registers its per-process name. Address the launched one.
+    const auto mprisService = [&] {
+        const auto base = u"org.mpris.MediaPlayer2.muzaiten"_s;
+        const auto owner = QDBusConnection::sessionBus().interface()->servicePid(base);
+        return owner.isValid() && qint64(owner.value()) == player.processId()
+            ? base : u"%1.instance%2"_s.arg(base).arg(player.processId());
+    };
+    const auto dbus = [&](const QString &interface, const QString &property) {
+        auto message = QDBusMessage::createMethodCall(mprisService(),
             u"/org/mpris/MediaPlayer2"_s, u"org.freedesktop.DBus.Properties"_s, u"Get"_s);
         message.setArguments({interface, property});
         const auto response = QDBusConnection::sessionBus().call(message, QDBus::Block, 2000);

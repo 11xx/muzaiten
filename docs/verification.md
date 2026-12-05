@@ -48,6 +48,11 @@ the plugin scanner with one that cannot finish before the quit. Each process
 must exit successfully with saved playback and queue state intact. Run the
 standalone driver with `--iterations 50` for 50 exits per quit path.
 
+Checks that run in one `tools/test-session` share its private bus, runtime
+directory and default profile, and CTest may run them concurrently. A check
+that launches a desktop gives it a private profile root, and one that reads
+MPRIS addresses the bus name of the process it launched.
+
 ### Seeding worktree builds
 
 In a source checkout, `make seed-build` builds a portable compiler cache

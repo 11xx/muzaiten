@@ -1,16 +1,23 @@
 """Measure private sequential desktop launches and profile-owner refusal."""
 
+import atexit
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 
 
 assert os.environ.get("QT_QPA_PLATFORM") == "offscreen"
 assert os.environ.get("MUZAITEN_STATE_ROOT") == "/tmp/profile"
 front = Path(sys.argv[1]).resolve() / "muzaiten"
-env = dict(os.environ, MUZAITEN_REFUSE_SECOND_INSTANCE="1")
+# Checks in one session run concurrently. A desktop on the session's shared
+# profile would refuse, or answer, another check's launches.
+work = Path(tempfile.mkdtemp(prefix="startup-probe-"))
+atexit.register(shutil.rmtree, work, True)
+env = dict(os.environ, MUZAITEN_STATE_ROOT=str(work / "profile"), MUZAITEN_REFUSE_SECOND_INSTANCE="1")
 
 
 def command(*args, timeout=90):
