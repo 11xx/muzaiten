@@ -43,6 +43,8 @@
   entries, and pending extension reports remain recoverable.
 - Quitting while GStreamer builds its plugin cache on a first start exits
   promptly and successfully instead of failing after the shutdown deadline.
+- Stopping the runtime finishes once its settings writers have stopped, instead
+  of occasionally hanging at quit while waiting on an unrelated thread.
 
 ### CLI
 

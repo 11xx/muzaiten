@@ -209,7 +209,12 @@ public:
         state->path = std::move(path);
         state->table = table;
         state->values = std::move(values);
-        thread = new QThread;
+        // The mirror owns its writer's handle. The handle follows the mirror
+        // to the application thread and lives until the mirror is destroyed,
+        // so the finished handler, which runs on the mirror's thread, always
+        // waits on this writer. The destructor joins the writer before
+        // QObject deletes the handle with the mirror's other children.
+        thread = new QThread(owner);
         thread->setObjectName(QStringLiteral("muzaiten-settings-writer"));
         worker = new SettingsWorker(state);
         worker->moveToThread(thread);
@@ -222,7 +227,6 @@ public:
             emit owner->stopped();
         });
         QObject::connect(thread, &QThread::finished, worker, &QObject::deleteLater);
-        QObject::connect(thread, &QThread::finished, thread, &QObject::deleteLater);
         thread->start();
     }
     std::shared_ptr<MirrorState> state;
