@@ -133,6 +133,14 @@ def stages(env, correlation):
     return {row["stage"]: row for play in plays for row in play["rows"] if row["process"] == "host"}
 
 
+def latest_render(env, previous):
+    plays = ctl(env, "playback-timing", "--last")["plays"]
+    if not plays or plays[0]["correlation"] == previous:
+        return None
+    rows = {row["stage"]: row for row in plays[0]["rows"] if row["process"] == "host"}
+    return rows if rows.get("first-audio-rendered", {}).get("ok") else None
+
+
 @contextmanager
 def desktop(env, trace):
     with trace.open("w") as output, subprocess.Popen([BUILD / "muzaiten"], env=env,
@@ -211,12 +219,14 @@ def main():
                 local = root / "local.mp3"
                 local.write_bytes(gateway.media)
                 ctl(env, "play-file", str(local))
+                until(lambda: latest_render(env, replay), "local file rendering", 4)
                 until(lambda: ctl(env, "instance")["pid"] == host.pid, "local source IPC")
                 fourth = ctl(env, "play-extension", EXT, "native-http")["correlation"]
                 rows = until(lambda: (r if (r := stages(env, fourth)).get("first-audio-rendered") else None),
                              "extension after local file", 4)
                 assert rows["first-audio-rendered"]["ok"], rows
                 ctl(env, "play-file", str(local))
+                until(lambda: latest_render(env, fourth), "local file after extension", 4)
                 assert ctl(env, "instance")["pid"] == host.pid
 
                 # Keep the first response held past the new source's open deadline.
