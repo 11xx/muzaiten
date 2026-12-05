@@ -8,6 +8,7 @@
 #include <QObject>
 #include <QThreadPool>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <list>
@@ -49,6 +50,8 @@ public:
                       QObject *parent = nullptr, bool isolated = false);
     ~RatingSyncService() override;
     bool running() const;
+    // Completed passes of the Core rating publication worker.
+    std::uint64_t publicationPasses() const;
     void bindCoreOwner(muzaiten::domain::DomainCoordinator &owner);
     void startCoreRatingWorker();
     void selectTrackForRating(QString path, std::function<void(Track, QString)> reply);

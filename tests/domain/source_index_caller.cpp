@@ -3434,8 +3434,9 @@ int publicationRuntime(int argc, char **argv)
     }
     std::string edit;
     if (operation == "--rating-publication-restart") {
+        // Recovery after a restart relies on the runtime starting the rating
+        // worker on its own once ready; the check posts no wake of its own.
         edit = argv[4];
-        runtime.caller.post([](AppCore &app) { app.ratingSyncService()->startCoreRatingWorker(); });
     } else if (operation == "--rating-publication-review") {
         edit = argv[5];
         const auto file = QString::fromUtf8(argv[4]);
@@ -3470,6 +3471,20 @@ int publicationRuntime(int argc, char **argv)
             return terminal && (*terminal == State::Published || *terminal == State::Cancelled);
         return terminal && *terminal != State::Pending;
     }, 20000), "File publication did not settle. Last notice: " + runtime.notice.toStdString());
+    if (operation == "--rating-publication-restart") {
+        // The worker is idle both before the runtime first starts it and after
+        // it finishes. Recovery has run once a pass the runtime started on its
+        // own, which begins with the publication journal, has completed.
+        require(QTest::qWaitFor([&] {
+            const auto passes = await<Async::Result<std::uint64_t>>([&](auto reply) {
+                runtime.caller.queryValue(&runtime.caller, [](AppCore &core) {
+                    return core.ratingSyncService()->publicationPasses();
+                }, std::move(reply));
+            });
+            return passes.ok() && *passes.value > 0;
+        }, 20000), "The runtime did not run the rating worker after restart. Last notice: "
+            + runtime.notice.toStdString());
+    }
     require(QTest::qWaitFor([&] {
         const auto idle = await<Async::Result<bool>>([&](auto reply) {
             runtime.caller.queryValue(&runtime.caller, [](AppCore &core) {

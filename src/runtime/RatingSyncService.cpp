@@ -64,6 +64,11 @@ bool RatingSyncService::running() const
     return m_thread || m_activeCoreReads > 0 || m_activeCoreCommits > 0 || !m_flushQueue.empty()
         || m_flushRetryScheduled || (m_publication && m_publication->running());
 }
+std::uint64_t RatingSyncService::publicationPasses() const
+{
+    return m_publication ? m_publication->passes() : 0;
+}
+
 void RatingSyncService::maybeEmitStopped()
 {
     if (m_stopping && !m_stoppedEmitted && !running()) {

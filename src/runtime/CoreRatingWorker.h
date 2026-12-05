@@ -5,6 +5,7 @@
 
 #include <QThreadPool>
 
+#include <cstdint>
 #include <set>
 #include <utility>
 #include <vector>
@@ -14,6 +15,8 @@ class CoreRatingWorker final : public QObject {
 public:
     explicit CoreRatingWorker(muzaiten::domain::DomainCoordinator &owner, QObject *parent);
     bool running() const { return active; }
+    // Passes that have run to completion, whatever woke them.
+    std::uint64_t passes() const { return finishedPasses; }
     void wake();
     void shutdown();
 
@@ -50,6 +53,7 @@ private:
     muzaiten::domain::DomainCoordinator &owner;
     QThreadPool files;
     std::int64_t cursor = 0, retriedIntent = 0;
+    std::uint64_t finishedPasses = 0;
     std::set<std::int64_t> deferredJournals;
     bool active = false, requested = false, closing = false, recovering = true, recoveryNeeded = true;
 };

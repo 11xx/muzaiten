@@ -514,6 +514,7 @@ void CoreRatingWorker::failed(const CoreError &error)
 void CoreRatingWorker::idle()
 {
     active = false;
+    ++finishedPasses;
     if (closing) emit stopped();
     else if (std::exchange(requested, false)) QTimer::singleShot(0, this, &CoreRatingWorker::wake);
 }
