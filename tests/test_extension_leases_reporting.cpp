@@ -93,6 +93,7 @@ class FakeBackend final : public PlaybackBackend {
 public:
     explicit FakeBackend(QObject *parent = nullptr) : PlaybackBackend(parent) {}
     void setProfile(const PlaybackProfile &) override {}
+    void setTimingAttempt(quint64 attempt) override { m_timingAttempt = attempt; }
     void play(const QUrl &url) override
     {
         noteTransportRequest();
@@ -152,6 +153,7 @@ public:
         emit positionChanged(posMs);
     }
     void triggerAboutToNeedNext() { emit aboutToNeedNext(); }
+    void triggerFirstAudio() { emit firstAudioRendered(std::exchange(m_timingAttempt, 0)); }
     void triggerGaplessAdvance()
     {
         m_current = m_prepared;
@@ -167,6 +169,7 @@ public:
     State m_state = State::Stopped;
     bool m_hasSource = false;
     qint64 m_position = 0;
+    quint64 m_timingAttempt = 0;
 
 private:
     void setState(State next)
@@ -1002,6 +1005,8 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
         makeExtTrack(id, u"item-2"_s, u"Two"_s),
     });
     player.playAt(0);
+    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    backend->triggerFirstAudio();
     QVERIFY(QTest::qWaitFor([&] {
         return backend->state() == PlaybackBackend::State::Playing
             && readJsonl(QDir(fx.stateDir(id)).filePath(u"resolves.jsonl"_s)).size() >= 2;
@@ -1135,6 +1140,8 @@ void ExtensionLeasesReportingTest::leaseLifecycleReleaseInvalidateRevalidateAndL
         makeExtTrack(expiringId, u"item-b"_s, u"B"_s),
     });
     player.playAt(0);
+    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    backend->triggerFirstAudio();
     QVERIFY(QTest::qWaitFor([&] {
         return backend->state() == PlaybackBackend::State::Playing
             && readJsonl(QDir(fx.stateDir(expiringId)).filePath(u"resolves.jsonl"_s)).size() >= 2;
