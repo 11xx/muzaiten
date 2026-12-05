@@ -864,6 +864,10 @@ def non_legacy_selection_and_portable_listener(root):
     def selected_env(profile, selector="selected"):
         return dict(os.environ, MUZAITEN_STATE_ROOT=str(profile), MUZAITEN_STORE_GENERATION=selector)
 
+    def historical_writer_env(profile, selector):
+        # A pre-projection writer leaves only its acknowledged database edit in the stage.
+        return dict(selected_env(profile, selector), MZT_DISABLE_MMAP_PROJECTIONS="1")
+
     def alias_list(profile, selector="selected"):
         return json.loads(run(ctl, "--json", "genre-alias", "list", env=selected_env(profile, selector)))
 
@@ -3153,7 +3157,7 @@ def non_legacy_selection_and_portable_listener(root):
     saved_fw_owner = fw_owner.read_bytes()
     fw_owner.unlink()
     try:
-        run(ctl, "genre-alias", "set", "recovered", "value", env=selected_env(fw_stage, "selected"))
+        run(ctl, "genre-alias", "set", "recovered", "value", env=historical_writer_env(fw_stage, "selected"))
         assert {"alias": "recovered", "canonical": "value"} in alias_list(fw_stage, "selected")
     finally:
         fw_owner.write_bytes(saved_fw_owner)
@@ -3299,7 +3303,7 @@ os._exit(0)
     # core.sqlite-journal beside core.sqlite: retry MUST refuse and keep prior=value intact.
     nc_owner.unlink()
     try:
-        run(ctl, "genre-alias", "set", "prior", "value", env=selected_env(nc_stage, nc_gen))
+        run(ctl, "genre-alias", "set", "prior", "value", env=historical_writer_env(nc_stage, nc_gen))
         assert {"alias": "prior", "canonical": "value"} in alias_list(nc_stage, nc_gen)
     finally:
         nc_owner.write_bytes(nc_owner_nocut)
@@ -3543,7 +3547,7 @@ os._exit(0)
     fr_preq_gen = fr_preq_map["generation"]
     fr_preq_owner.unlink()
     try:
-        run(ctl, "genre-alias", "set", "before-quarantine", "kept", env=selected_env(fr_preq_stage, fr_preq_gen))
+        run(ctl, "genre-alias", "set", "before-quarantine", "kept", env=historical_writer_env(fr_preq_stage, fr_preq_gen))
     finally:
         fr_preq_owner.write_bytes(encode_cbor_value(dict(fr_preq_map, reclaiming=True)))
         fr_preq_owner.chmod(0o600)
@@ -3630,7 +3634,7 @@ os._exit(0)
     pre_imp_gen = run(core, "mint").strip()
     pre_imp_stage = pre_imp_parent / f".muzaiten-restore-{pre_imp_gen}"
     pre_imp_stage.mkdir(mode=0o700)
-    run(caller, pre_imp_stage, pre_imp_gen, "init-only", env=selected_env(pre_imp_stage, pre_imp_gen))
+    run(caller, pre_imp_stage, pre_imp_gen, "init-only", env=historical_writer_env(pre_imp_stage, pre_imp_gen))
     pre_imp_gen_dir = pre_imp_stage / "data/generations" / pre_imp_gen
     pre_imp_stat = os.lstat(pre_imp_stage)
     pre_imp_owner = pre_imp_parent / ".muzaiten-restore.owner"
@@ -3645,7 +3649,7 @@ os._exit(0)
         "operation": "op-preimport-alias",
     })
     # Older writer commits genre-alias set aftercrash older on the pre-import pair (stamp 1 -> 2).
-    run(ctl, "genre-alias", "set", "aftercrash", "older", env=selected_env(pre_imp_stage, pre_imp_gen))
+    run(ctl, "genre-alias", "set", "aftercrash", "older", env=historical_writer_env(pre_imp_stage, pre_imp_gen))
     assert {"alias": "aftercrash", "canonical": "older"} in alias_list(pre_imp_stage, pre_imp_gen)
     with sqlite3.connect(pre_imp_gen_dir / "core.sqlite") as db:
         assert db.execute("SELECT count(*) FROM ops_command").fetchone() == (0,)
