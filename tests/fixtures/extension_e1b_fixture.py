@@ -118,6 +118,10 @@ class E1bFixture:
                 sys.stderr.write(f"playback 0.000 ext:{self.args.id} {req_id} disabled 1\n")
             sys.stderr.flush()
         append_jsonl(self.state_dir / "resolves.jsonl", params)
+        if self.fault == "prefetch-pushback" and params.get("purpose") == "prefetch":
+            emit({"type": "reply", "id": req_id,
+                  "error": {"code": "capacity_exhausted", "retry_after_ms": 60000}})
+            return
         item = params.get("item", "")
         occurrence = params.get("occurrence", "")
         purpose = params.get("purpose", "play")

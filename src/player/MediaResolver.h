@@ -10,7 +10,18 @@
 #include <functional>
 #include <optional>
 
-enum class ResolvePurpose { Play, PrepareNext, Revalidate };
+enum class ResolvePurpose { Play, PrepareNext, Revalidate, Prefetch };
+
+struct StreamRepresentation {
+    enum class Mode { Sequential, Ranged };
+    Mode mode = Mode::Sequential;
+    qint64 contentLength = 0;
+    QString etag;
+    QString identity;
+
+    bool acceptsContinuation(qint64 start, int status, const QString &contentRange,
+                             const QString &responseEtag, const QString &responseIdentity) const;
+};
 
 struct MediaRendition {
     QString codec;
@@ -114,6 +125,7 @@ struct MediaLease {
     qint64 connectionGeneration = 0;
     quint64 processGeneration = 0;
     qint64 expiresAtMs = 0;
+    bool speculative = false;
 
     bool valid() const { return !extensionId.isEmpty() && !leaseId.isEmpty(); }
     bool operator==(const MediaLease &) const = default;
@@ -159,6 +171,7 @@ struct PlayableSource {
     MediaRendition actualRendition;
     std::optional<bool> renditionVerified;
     QString deliveryKind;
+    StreamRepresentation representation;
     MediaArtworkRef artwork;
     QString sourceAttribution;
     ResolvedTrackMetadata metadata;
@@ -218,5 +231,16 @@ public:
         return 0;
     }
     virtual void releaseLease(const MediaLease &lease) { Q_UNUSED(lease); }
+    virtual std::optional<quint64> beginRead(const PlayableSource &source, bool speculative)
+    {
+        Q_UNUSED(source);
+        Q_UNUSED(speculative);
+        return std::nullopt;
+    }
+    virtual void endRead(const QString &extensionId, quint64 reservation)
+    {
+        Q_UNUSED(extensionId);
+        Q_UNUSED(reservation);
+    }
     virtual void setLeaseInvalidatedCallback(LeaseInvalidated callback) { Q_UNUSED(callback); }
 };

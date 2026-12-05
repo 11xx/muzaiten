@@ -17,6 +17,8 @@ struct GstPlaybackTiming::Observation {
     std::array<bool, 4> finished{};
     bool closed = false;
     std::atomic<bool> watchSink{true};
+    bool firstNetworkBuffer = false;
+    bool continuationObserved = false;
 
     Observation(quint64 id, GstElement *graph, bool network)
         : attempt(id), pipeline(graph), finished{!network, !network, false, false} {}
@@ -42,6 +44,14 @@ struct GstPlaybackTiming::Observation {
                 break;
             }
         }
+    }
+
+    void continuation()
+    {
+        const std::lock_guard lock(mutex);
+        if (closed || continuationObserved) return;
+        continuationObserved = true;
+        PlaybackTiming::mark(attempt, "network-continuation-progress");
     }
 
     static constexpr auto buffers = GstPadProbeType(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST);
@@ -93,7 +103,13 @@ struct GstPlaybackTiming::Observation {
             gst_pad_add_probe(pad, buffers,
                 +[](GstPad *, GstPadProbeInfo *info, gpointer ref) {
                     if (!hasBytes(info)) return GST_PAD_PROBE_OK;
-                    (*static_cast<Ref *>(ref))->mark(FirstBuffer);
+                    const auto &obs = *static_cast<Ref *>(ref);
+                    if (!obs->firstNetworkBuffer) {
+                        obs->firstNetworkBuffer = true;
+                        obs->mark(FirstBuffer);
+                        return GST_PAD_PROBE_OK;
+                    }
+                    obs->continuation();
                     return GST_PAD_PROBE_REMOVE;
                 }, new Ref(*static_cast<Ref *>(data)), dropRef);
             gst_object_unref(pad);

@@ -34,6 +34,14 @@ struct ExtensionServiceItem {
     std::optional<bool> playable = std::nullopt;
     bool operator==(const ExtensionServiceItem &) const = default;
 };
+struct ExtensionStreamingCapacity {
+    int peakLiveLeases = 2;
+    int concurrentReads = 1;
+    int minSpeculativeResolveIntervalMs = 0;
+    int maxPrefetchDepth = 1;
+    bool declared = false;
+    QJsonObject toJson() const;
+};
 struct ExtensionConnectionRef {
     QString id;
     qint64 generation = 0;
@@ -96,6 +104,7 @@ struct ExtensionStatus {
     QVector<ExtensionDestination> destinations;
     QStringList services;
     QVector<ExtensionServiceItem> serviceItems;
+    ExtensionStreamingCapacity streamingCapacity;
     qint64 outboxBacklog = 0;
     qint64 oldestUnackedMs = 0; // Unix time of the oldest retained event, zero when empty.
     QString lastError;

@@ -56,7 +56,8 @@ def check(binary):
             continue
         assert stages[:len(prefix)] == prefix, records
         if i == 0:
-            assert stages[len(prefix):] == ["source-headers", "source-first-buffer", "preroll", "first-audio-rendered"], records
+            network = [stage for stage in stages[len(prefix):] if stage != "network-continuation-progress"]
+            assert network == ["source-headers", "source-first-buffer", "preroll", "first-audio-rendered"], records
         else:
             assert any(r[4] == "0" for r in records), records
             assert all(r[3] != "first-audio-rendered" or r[4] == "0" for r in records), records

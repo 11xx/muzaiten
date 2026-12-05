@@ -5,6 +5,8 @@
 #include "playback/GStreamerPlaybackBackend.h"
 #undef private
 #include "core/MediaRef.h"
+#include "core/PlaybackTiming.h"
+#include "core/TimingHistory.h"
 #include "playback/OutputEndpointMonitor.h"
 #include "playback/QtPlaybackBackend.h"
 #include "player/PlayerCore.h"
@@ -161,6 +163,52 @@ private slots:
     void cleanupTestCase()
     {
         qunsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
+    }
+
+    void networkContinuationDripAndHold()
+    {
+        QTemporaryDir dir;
+        const auto audioPath = dir.filePath(QStringLiteral("drip.wav"));
+        QVERIFY(writeToneWav(audioPath, 440.0, 3000));
+        QFile audio(audioPath);
+        QVERIFY(audio.open(QIODevice::ReadOnly));
+        const QByteArray bytes = audio.readAll();
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        const QUrl url(QStringLiteral("http://127.0.0.1:%1/drip").arg(server.serverPort()));
+        GStreamerPlaybackBackend backend;
+        backend.setServiceSourceCheck([](const QUrl &) { return true; });
+        const auto previousCollecting = PlaybackTiming::collecting;
+        PlaybackTiming::collecting = true;
+        const auto restore = qScopeGuard([previousCollecting] { PlaybackTiming::collecting = previousCollecting; });
+        const auto attempt = PlaybackTiming::request();
+        backend.setTimingAttempt(attempt);
+        backend.setSourceIdentity(MediaRef{QStringLiteral("example.drip"), QStringLiteral("song")}.toUri(), url);
+        backend.play(url);
+        QTRY_VERIFY(server.hasPendingConnections());
+        auto *socket = server.nextPendingConnection();
+        QTRY_VERIFY(socket->canReadLine());
+        socket->readAll();
+        socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
+                      + QByteArray::number(bytes.size()) + "\r\n\r\n" + bytes.first(1024));
+        socket->flush();
+        const auto hasStage = [attempt](QStringView stage) {
+            const auto plays = TimingHistory::instance().playback(
+                QString::fromLatin1(PlaybackTiming::attemptToken(attempt)), false).value(QStringLiteral("plays")).toArray();
+            if (plays.isEmpty()) return false;
+            for (const auto &row : plays.first().toObject().value(QStringLiteral("rows")).toArray())
+                if (row.toObject().value(QStringLiteral("stage")).toString() == stage) return true;
+            return false;
+        };
+        QTRY_VERIFY(hasStage(u"source-first-buffer"));
+        QVERIFY(!hasStage(u"network-continuation-progress"));
+        QTest::qWait(100);
+        QVERIFY(!hasStage(u"network-continuation-progress"));
+        socket->write(bytes.mid(1024, 8000));
+        socket->flush();
+        QTRY_VERIFY(hasStage(u"network-continuation-progress"));
+        socket->write(bytes.mid(9024));
+        socket->disconnectFromHost();
     }
 
     void stalledHttpOpenPausesUntilExplicitPlay()

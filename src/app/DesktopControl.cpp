@@ -16,7 +16,8 @@ bool hostStage(const QString &name)
 {
     static const QSet<QString> names{u"play-request"_s, u"resolve-link"_s, u"resolve-dispatch"_s, u"resolve-reply"_s,
         u"lease-link"_s, u"handle-accepted"_s, u"durable-start-submitted"_s, u"durable-start-committed"_s,
-        u"backend-open"_s, u"source-headers"_s, u"source-first-buffer"_s, u"preroll"_s, u"first-audio-rendered"_s,
+        u"backend-open"_s, u"source-headers"_s, u"source-first-buffer"_s,
+        u"network-continuation-progress"_s, u"preroll"_s, u"first-audio-rendered"_s,
         u"previous-source-retired"_s};
     return names.contains(name);
 }

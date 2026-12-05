@@ -145,6 +145,13 @@ those identities, not a signed streaming URL. The extension resolves an item
 to a short-lived source when needed. Native DSD remains a local-file feature.
 Track selection and desktop controls stay responsive while a previous stream
 closes; the selected track opens independently of that stream's retirement.
+Helpers declare per-account streaming capacity in their manifests. The
+Extensions inspector and `muzaitenctl --json extensions status` show the
+effective lease limit, concurrent read limit, speculative resolve interval and
+maximum prefetch depth. A helper can decline speculative openings without
+stopping an explicit play. A sequential source stays on its original reader;
+a ranged source joins cached opening bytes only after the continuation's
+length and strong validator match.
 
 Muzaiten records playback starts, pauses, resumes, seeks, stalls, progress and
 ends with stable session, occurrence, connection and rendition identities,

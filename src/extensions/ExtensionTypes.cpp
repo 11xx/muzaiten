@@ -93,6 +93,15 @@ std::optional<ExtensionServiceItem> ExtensionStatus::playableServiceItem() const
     return std::nullopt;
 }
 
+QJsonObject ExtensionStreamingCapacity::toJson() const
+{
+    return {{QStringLiteral("peak_live_leases"), peakLiveLeases},
+            {QStringLiteral("concurrent_reads"), concurrentReads},
+            {QStringLiteral("min_speculative_resolve_interval_ms"), minSpeculativeResolveIntervalMs},
+            {QStringLiteral("max_prefetch_depth"), maxPrefetchDepth},
+            {QStringLiteral("declared"), declared}};
+}
+
 QJsonObject extensionStatusJson(const ExtensionStatus &status)
 {
     QJsonArray actions;
@@ -135,6 +144,7 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
             {QStringLiteral("granted"), QJsonArray::fromStringList(status.granted)},
             {QStringLiteral("services"), QJsonArray::fromStringList(status.services)},
             {QStringLiteral("service_items"), serviceItems},
+            {QStringLiteral("streaming_capacity"), status.streamingCapacity.toJson()},
             {QStringLiteral("sign_in_available"), status.signInAvailable},
             {QStringLiteral("update_available"), status.updateAvailable},
             {QStringLiteral("approved_version"), status.approvedVersion},

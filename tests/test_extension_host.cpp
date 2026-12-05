@@ -706,6 +706,24 @@ void ExtensionHostTest::manifestServicesAndServiceItemsValidation()
     QVERIFY(bare.status.serviceItems.isEmpty());
     QVERIFY(bare.status.primaryService().isEmpty());
     QVERIFY(!bare.status.playableServiceItem().has_value());
+    QCOMPARE(bare.status.streamingCapacity.maxPrefetchDepth, 1);
+    QVERIFY(!bare.status.streamingCapacity.declared);
+
+    const QJsonObject capacity{{QStringLiteral("peak_live_leases"), 2},
+                               {QStringLiteral("concurrent_reads"), 2},
+                               {QStringLiteral("min_speculative_resolve_interval_ms"), 500},
+                               {QStringLiteral("max_prefetch_depth"), 1}};
+    const auto capped = writeAndRead(QStringLiteral("example.capped"),
+                                     {{QStringLiteral("streaming_capacity"), capacity}});
+    QVERIFY2(capped.valid, qPrintable(capped.status.message));
+    QVERIFY(capped.status.streamingCapacity.declared);
+    QCOMPARE(capped.status.streamingCapacity.concurrentReads, 2);
+    QCOMPARE(extensionStatusJson(capped.status).value(QStringLiteral("streaming_capacity")).toObject()
+                 .value(QStringLiteral("min_speculative_resolve_interval_ms")).toInt(), 500);
+    auto invalidCapacity = capacity;
+    invalidCapacity.insert(QStringLiteral("concurrent_reads"), 0);
+    QVERIFY(!writeAndRead(QStringLiteral("example.bad-capacity"),
+                          {{QStringLiteral("streaming_capacity"), invalidCapacity}}).valid);
 
     // Valid services + service_items, including default service and secondary key space.
     const QJsonObject validItems{

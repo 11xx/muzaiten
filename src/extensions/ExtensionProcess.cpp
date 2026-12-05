@@ -54,7 +54,8 @@ QString requestError(const QString &method, const QJsonObject &error, const std:
         if (catalogue && code == "degraded"_L1) return code;
         if (resource && (code == "resource_unavailable"_L1 || code == "stale_ticket"_L1)) return code;
         if (mediaOrLease && (code == "rendition_unavailable"_L1 || code == "lease_unavailable"_L1
-                             || code == "source_unavailable"_L1)) return code;
+                             || code == "source_unavailable"_L1 || code == "capacity_exhausted"_L1
+                             || code == "prefetch_declined"_L1)) return code;
         if (playlistWrite && (code == "revision_conflict"_L1 || code == "playlist_not_found"_L1
                               || code == "read_only_playlist"_L1 || code == "invalid_diff"_L1)) return code;
         if (radio && (code == "radio_unavailable"_L1 || code == "unknown_session"_L1
@@ -268,7 +269,8 @@ void ExtensionProcess::dispatch()
         if (!send(message, it->timingAttempt)) return;
     }
 }
-void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value, QString code)
+void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value, QString code,
+                              std::optional<qint64> retryAfterMs)
 {
     auto it = m_pending.find(id);
     if (it == m_pending.end()) return;
@@ -300,6 +302,7 @@ void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value
             ? QStringLiteral("Sign-in required. Open Accounts and activity to connect or sign in.")
             : QStringLiteral("Extension request did not complete");
         result.error = {std::move(code), message};
+        result.error.retryAfterMs = retryAfterMs;
     }
     if (pending.done) pending.done(std::move(result));
 }
@@ -519,8 +522,19 @@ void ExtensionProcess::receive(const QJsonObject &message, qsizetype lineBytes)
             finish(id, Async::Status::Failed, value, QStringLiteral("stale_connection"));
             return;
         }
-        finish(id, success ? Async::Status::Ok : Async::Status::Failed, value,
-               success ? QString() : requestError(pending.method, message.value(QStringLiteral("error")).toObject(), scope));
+        const auto wireError = message.value(QStringLiteral("error")).toObject();
+        const auto code = success ? QString() : requestError(pending.method, wireError, scope);
+        std::optional<qint64> retryAfter;
+        if (code == QStringLiteral("capacity_exhausted") && wireError.contains(QStringLiteral("retry_after_ms"))) {
+            qint64 delay = 0;
+            if (!extensionPositiveInteger(wireError.value(QStringLiteral("retry_after_ms")), delay)
+                || delay > 60000) {
+                fail(QStringLiteral("extension_protocol_error"));
+                return;
+            }
+            retryAfter = delay;
+        }
+        finish(id, success ? Async::Status::Ok : Async::Status::Failed, value, code, retryAfter);
     } else if (lineBytes > defaultLineLimit) {
         fail(QStringLiteral("extension_protocol_error"));
     } else if (type == QStringLiteral("ack")) {

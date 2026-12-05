@@ -29,6 +29,8 @@ struct ExtensionMediaHooks {
     std::function<bool(const MediaLease &lease)> registerLease;
     std::function<void(const MediaLease &lease)> releaseLease;
     std::function<Async::RequestId(const MediaLease &lease, MediaResolver::CheckDone done)> checkLease;
+    std::function<std::optional<quint64>(const PlayableSource &, bool)> beginRead;
+    std::function<void(const QString &, quint64)> endRead;
 };
 
 class ExtensionMediaResolver final : public MediaResolver {
@@ -37,6 +39,7 @@ public:
     Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override;
     Async::RequestId resolve(const Track &track, ResolvePurpose purpose,
                              const QualityPolicy &policy, Done done, quint64 timingAttempt = 0) override;
+    Async::RequestId prefetch(const Track &track, int depth, const QualityPolicy &policy, Done done);
     void cancel(Async::RequestId request) override;
     std::shared_ptr<const ServiceRoutingTable> serviceRouting() const override;
     std::optional<ServiceRouteResult> trackRoute(const Track &track,
@@ -49,10 +52,14 @@ public:
     bool sourceIsCurrent(const PlayableSource &source) const override;
     Async::RequestId checkLease(const MediaLease &lease, CheckDone done) override;
     void releaseLease(const MediaLease &lease) override;
+    std::optional<quint64> beginRead(const PlayableSource &source, bool speculative) override;
+    void endRead(const QString &extensionId, quint64 reservation) override;
     void setLeaseInvalidatedCallback(LeaseInvalidated callback) override;
     void notifyLeaseInvalidated(const QString &extensionId, const QString &connectionId,
                                 const QString &leaseId, const QString &reason);
 private:
+    Async::RequestId resolveWithDepth(const Track &track, ResolvePurpose purpose, int depth,
+                                      const QualityPolicy &policy, Done done, quint64 timingAttempt);
     ExtensionMediaHooks m_hooks;
     LeaseInvalidated m_invalidated;
 };

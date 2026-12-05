@@ -79,7 +79,8 @@ private:
     void receive(const QJsonObject &message, qsizetype lineBytes);
     void tick();
     void fail(const QString &code);
-    void finish(qint64 wireId, Async::Status status, QJsonObject value, QString code);
+    void finish(qint64 wireId, Async::Status status, QJsonObject value, QString code,
+                std::optional<qint64> retryAfterMs = std::nullopt);
     void terminate(qint64 id, Async::Status status, const QString &code);
     void releaseAbandonedMedia(const QJsonObject &params, const QJsonObject &value);
     void finishIncoming(qint64 id, QJsonObject value, QString code);

@@ -84,6 +84,12 @@ Manifests that omit them remain valid.
   "artist":    {"service": "youtube", "item": "channel"},
   "playlist":  {"service": "youtube-music", "item": "playlist"},
   "genre":     {"service": "youtube-music", "item": "genre"}
+},
+"streaming_capacity": {
+  "peak_live_leases": 2,
+  "concurrent_reads": 2,
+  "min_speculative_resolve_interval_ms": 1000,
+  "max_prefetch_depth": 1
 }
 ```
 
@@ -102,6 +108,15 @@ Manifests that omit them remain valid.
   `release_group`), while service-specific item tokens are accepted for any
   subject kind. `playable` is allowed only on `recording` and `track`; when both
   `recording` and `track` are declared, exactly one must set `"playable": true`.
+
+`streaming_capacity` is an optional per-account declaration for a helper with
+`media.resolve`. It is covered by the manifest fingerprint. The required
+integers are `peak_live_leases` from 1 to 32, `concurrent_reads` from 1 to 16,
+and `min_speculative_resolve_interval_ms` from 0 to 60000. The optional
+`max_prefetch_depth` is from 1 to 3. Unknown fields and non-integral values
+refuse the manifest. An omitted declaration uses 2 peak leases, 1 read,
+0 ms interval, and depth 1. Extension status and its JSON expose the
+effective limits.
 
 The host publishes an immutable service routing table built from valid, enabled
 extensions granted `media.resolve`. Extensions without `media.resolve` never
@@ -741,9 +756,15 @@ identity, rather than a stream URL, is persisted in tracks and queue snapshots.
 ### Resolution and playback leases
 
 `media.resolve` takes `{ "item": "track-17", "purpose": "play" }`,
-`prepare-next`, or `revalidate`, plus optional `listing` (Core listing ID),
+`prepare-next`, `revalidate`, or `prefetch`, plus optional `listing` (Core listing ID),
 `occurrence` (portable queue occurrence ID), `connection`/`generation` when
 scoped, and `policy` (`{"mode":"best"}` or `{"mode":"strict","rendition":{...}}`).
+`prepare-next` reserves the immediate successor. `prefetch` requests an
+opening that may never play. Its `prefetch_depth` is 0 for the restored current
+track at boot and 2 or 3 for deeper queue lookahead. The host serializes
+speculative resolves, observes declared intervals and limits, and releases
+speculative leases before a new `play` needs capacity. A speculative request
+cannot block or fail `play`.
 Under `best`, the helper returns the highest actually available rendition for
 that specific track when it can bind the delivery source to a rendition.
 Album-advertised quality never substitutes for a track's own entitlement.
@@ -778,8 +799,35 @@ expires within 30 seconds of resolution. URL text is limited to 16 KiB.
 `report_context` is a non-secret object of at most 4 KiB; URLs and credential
 fields are rejected. The host rejects a handle if a report-context field name
 or string value contains its wire lease token, regardless of token length.
+`handle.stream_mode` is `ranged` or `sequential`; omission means `sequential`.
+Sequential handles carry no ranged identity fields and make no byte offset
+resumption promise. The original reader stays open, or a fresh resolve and
+time seek starts another reader. Ranged handles require `content_length`, an
+exact positive integer no greater than 9007199254740991, and exactly one of
+`etag` or `representation_id`. `etag` is a strong quoted HTTP entity tag of at
+most 256 UTF-8 bytes. `representation_id` is an opaque 1 to 128 character
+token of ASCII letters, digits, `.`, `_`, `~` or `-`; the endpoint echoes it in
+`X-Muzaiten-Representation-Id`. The endpoint accepts byte `Range` and returns
+`206`, a matching `Content-Range` start and exact total, and the same validator
+on continuation. The host checks all three before joining continuation bytes
+to an opening. A mismatch refuses the join; playback obtains a fresh source
+and seeks by time. Invalid mode or ranged identity refuses the handle with
+`invalid_media_handle`.
+The `network-continuation-progress` timing stage records a second network
+source buffer independently of the decoded `first-audio-rendered` stage. A
+gateway that holds after its first body bytes leaves that continuation stage
+absent while decoded playback can still advance from buffered audio.
 Native DSD output is local-file-only; extension media use
 normal output even when their container is DSD.
+
+For `media.resolve`, `capacity_exhausted` may include an integer
+`retry_after_ms` from 1 to 60000 in the error object. `prefetch_declined`
+declines speculative work without a hint. Either stops further speculative
+requests for that account immediately. Work resumes after a capacity hint
+expires or on the next user `play`; without a hint, only `play` clears the
+stop. Neither code changes admitted playback. `rendition_unavailable` refuses
+quality, `source_unavailable` refuses a source and `lease_unavailable` refuses
+lease validation.
 
 With the `lease` grant, `media.resolve` returns a process-scoped opaque `lease`
 token. Leases are live-only and never persisted to Core, History, settings,

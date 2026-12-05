@@ -11,6 +11,40 @@
 namespace {
 constexpr qint64 kLeaseSafetyMarginMs = 30000;
 
+std::optional<StreamRepresentation> parseRepresentation(const QJsonObject &handle)
+{
+    StreamRepresentation representation;
+    const auto mode = handle.value(QStringLiteral("stream_mode"));
+    if (mode.isUndefined() || mode == QJsonValue(QStringLiteral("sequential"))) {
+        if (handle.contains(QStringLiteral("content_length")) || handle.contains(QStringLiteral("etag"))
+            || handle.contains(QStringLiteral("representation_id"))) return std::nullopt;
+        return representation;
+    }
+    if (mode != QJsonValue(QStringLiteral("ranged"))) return std::nullopt;
+    qint64 length = 0;
+    if (!extensionPositiveInteger(handle.value(QStringLiteral("content_length")), length)) return std::nullopt;
+    const auto tag = handle.value(QStringLiteral("etag"));
+    const auto identity = handle.value(QStringLiteral("representation_id"));
+    if (tag.isUndefined() == identity.isUndefined()) return std::nullopt;
+    if (!tag.isUndefined()) {
+        if (!tag.isString()) return std::nullopt;
+        const QString value = tag.toString();
+        if (value.toUtf8().size() > 256 || value.size() < 2 || !value.startsWith(QLatin1Char('"'))
+            || !value.endsWith(QLatin1Char('"')) || value.contains(QChar::Null)
+            || value.contains(QLatin1Char('\n')) || value.contains(QLatin1Char('\r')))
+            return std::nullopt;
+        representation.etag = value;
+    } else {
+        if (!identity.isString()) return std::nullopt;
+        static const QRegularExpression token(QStringLiteral("\\A[A-Za-z0-9._~-]{1,128}\\z"));
+        if (!token.match(identity.toString()).hasMatch()) return std::nullopt;
+        representation.identity = identity.toString();
+    }
+    representation.mode = StreamRepresentation::Mode::Ranged;
+    representation.contentLength = length;
+    return representation;
+}
+
 bool safeReportText(const QString &text, const QString &wireToken)
 {
     if (!wireToken.isEmpty() && text.contains(wireToken))
@@ -86,10 +120,27 @@ QString purposeName(ResolvePurpose purpose, bool leaseGranted)
     case ResolvePurpose::Play: return QStringLiteral("play");
     case ResolvePurpose::PrepareNext: return QStringLiteral("prepare-next");
     case ResolvePurpose::Revalidate: return leaseGranted ? QStringLiteral("revalidate") : QStringLiteral("play");
+    case ResolvePurpose::Prefetch: return QStringLiteral("prefetch");
     }
     return QStringLiteral("play");
 }
 } // namespace
+
+bool StreamRepresentation::acceptsContinuation(qint64 start, int status, const QString &contentRange,
+                                                const QString &responseEtag, const QString &responseIdentity) const
+{
+    if (mode != Mode::Ranged || start <= 0 || start >= contentLength || status != 206) return false;
+    static const QRegularExpression range(QStringLiteral("\\Abytes ([0-9]+)-([0-9]+)/([0-9]+)\\z"));
+    const auto match = range.match(contentRange);
+    if (!match.hasMatch()) return false;
+    bool startOk = false, endOk = false, totalOk = false;
+    const qint64 first = match.captured(1).toLongLong(&startOk);
+    const qint64 last = match.captured(2).toLongLong(&endOk);
+    const qint64 total = match.captured(3).toLongLong(&totalOk);
+    if (!startOk || !endOk || !totalOk || first != start || last < first
+        || last >= total || total != contentLength) return false;
+    return !etag.isEmpty() ? responseEtag == etag : responseIdentity == identity;
+}
 
 ExtensionMediaResolver::ExtensionMediaResolver(ExtensionMediaHooks hooks)
     : m_hooks(std::move(hooks)) {}
@@ -129,6 +180,18 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
 Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurpose purpose,
                                                  const QualityPolicy &policy, Done done, quint64 timingAttempt)
 {
+    return resolveWithDepth(track, purpose, 0, policy, std::move(done), timingAttempt);
+}
+
+Async::RequestId ExtensionMediaResolver::prefetch(const Track &track, int depth,
+                                                  const QualityPolicy &policy, Done done)
+{
+    return resolveWithDepth(track, ResolvePurpose::Prefetch, depth, policy, std::move(done), 0);
+}
+
+Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, ResolvePurpose purpose, int depth,
+                                                          const QualityPolicy &policy, Done done, quint64 timingAttempt)
+{
     const auto route = trackRoute(track);
     if (route && route->status != ServiceRouteResult::Status::Routed) {
         using Status = ServiceRouteResult::Status;
@@ -154,7 +217,8 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
         }
     }
     QString storageError;
-    if (m_hooks.canAdmitPlayback && !m_hooks.canAdmitPlayback(ref->extensionId, &storageError)) {
+    if (purpose != ResolvePurpose::Prefetch && purpose != ResolvePurpose::PrepareNext
+        && m_hooks.canAdmitPlayback && !m_hooks.canAdmitPlayback(ref->extensionId, &storageError)) {
         done({0, 0, Async::Status::Failed, {},
               {QStringLiteral("storage_unavailable"),
                storageError.isEmpty() ? QStringLiteral("Extension report storage is unavailable") : storageError}});
@@ -189,13 +253,14 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
         params.insert(QStringLiteral("occurrence"), track.queueOccurrenceId);
     if (leaseGranted)
         params.insert(QStringLiteral("policy"), policy.toJson());
+    if (purpose == ResolvePurpose::Prefetch) params.insert(QStringLiteral("prefetch_depth"), depth);
 
     const QString extensionId = ref->extensionId;
     const QString expectedOccurrence = track.queueOccurrenceId;
     const QString listingId = track.extensionListingId;
     return m_hooks.request(extensionId, QStringLiteral("media.resolve"), std::move(params),
                            [this, extensionId, expectedOccurrence, listingId, path = ref->toUri(), account = connection,
-                            requiresConn, leaseGranted, policy,
+                            requiresConn, leaseGranted, purpose, policy,
                             done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
         Async::Result<PlayableSource> result;
         result.request = reply.request;
@@ -216,6 +281,7 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                 ? handle.value(QStringLiteral("report_context"))
                 : body.value(QStringLiteral("report_context"));
             const auto context = contextVal.toObject();
+            const auto representation = parseRepresentation(handle);
 
             qint64 expiry = handle.value(QStringLiteral("expires_at_ms")).toInteger(0);
             if (expiry <= 0 && body.value(QStringLiteral("lease")).isObject()) {
@@ -368,11 +434,12 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                 }
                 allocatedLease.processGeneration = currentGen;
                 allocatedLease.expiresAtMs = expiry;
+                allocatedLease.speculative = purpose != ResolvePurpose::Play && purpose != ResolvePurpose::Revalidate;
             }
 
             const bool tokenIsPrivate = leaseId.isEmpty() || (safeReportContextValue(context, 0, leaseId)
                 && actualRendition.codec != leaseId);
-            if (!scopeValid || !basicValid || !renditionValid || !metaValid || !leaseValid || !tokenIsPrivate) {
+            if (!scopeValid || !basicValid || !representation || !renditionValid || !metaValid || !leaseValid || !tokenIsPrivate) {
                 if (allocatedLease.valid() && m_hooks.releaseLease) m_hooks.releaseLease(allocatedLease);
                 result.status = Async::Status::Failed;
                 result.error = {scopeValid ? QStringLiteral("invalid_media_handle") : QStringLiteral("stale_connection"),
@@ -405,6 +472,7 @@ Async::RequestId ExtensionMediaResolver::resolve(const Track &track, ResolvePurp
                 source.actualRendition = actualRendition;
                 source.renditionVerified = renditionVerified;
                 source.deliveryKind = deliveryKind;
+                source.representation = *representation;
                 source.artwork = std::move(artworkRef);
                 source.sourceAttribution = std::move(sourceAttribution);
                 source.metadata = std::move(resolvedMeta);
@@ -452,6 +520,16 @@ Async::RequestId ExtensionMediaResolver::checkLease(const MediaLease &lease, Che
 void ExtensionMediaResolver::releaseLease(const MediaLease &lease)
 {
     if (lease.valid() && m_hooks.releaseLease) m_hooks.releaseLease(lease);
+}
+
+std::optional<quint64> ExtensionMediaResolver::beginRead(const PlayableSource &source, bool speculative)
+{
+    return m_hooks.beginRead ? m_hooks.beginRead(source, speculative) : std::nullopt;
+}
+
+void ExtensionMediaResolver::endRead(const QString &extensionId, quint64 reservation)
+{
+    if (m_hooks.endRead) m_hooks.endRead(extensionId, reservation);
 }
 
 void ExtensionMediaResolver::setLeaseInvalidatedCallback(LeaseInvalidated callback)

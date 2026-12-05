@@ -692,6 +692,12 @@ void ExtensionsDialog::updateInspector()
         m_detailCaps->setText(readable.join(QStringLiteral(", ")));
     }
 
+    const auto &capacity = ext->streamingCapacity;
+    m_detailCaps->setText(m_detailCaps->text()
+        + QStringLiteral("\nStreaming: %1 live lease(s), %2 concurrent read(s), %3 ms speculative interval, depth %4")
+              .arg(capacity.peakLiveLeases).arg(capacity.concurrentReads)
+              .arg(capacity.minSpeculativeResolveIntervalMs).arg(capacity.maxPrefetchDepth));
+
     // Diagnostics / Activity (shown only when actionable or non-zero)
     QStringList diag;
     if (!ext->message.isEmpty()) diag.append(ext->message);

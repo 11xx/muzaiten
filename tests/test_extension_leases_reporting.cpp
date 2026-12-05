@@ -326,7 +326,8 @@ struct HostFixture {
     bool addE1b(const QString &id, const QString &fault = {},
                 const QJsonArray &required = {u"actions"_s, u"media.resolve"_s, u"playback.report"_s},
                 const QJsonArray &optional = {u"connections"_s, u"lease"_s, u"library.read"_s, u"library.command"_s, u"library.files"_s},
-                const QString &account = u"acct-1"_s)
+                const QString &account = u"acct-1"_s,
+                const QJsonObject &streamingCapacity = {})
     {
         const QString exe = dir.filePath(u"bin/"_s + id + u".py"_s);
         QFile::remove(exe);
@@ -347,6 +348,7 @@ struct HostFixture {
             {u"protocol_versions"_s, QJsonArray{1}}, {u"capabilities"_s, required},
             {u"optional_capabilities"_s, optional}, {u"actions"_s, actions},
         };
+        if (!streamingCapacity.isEmpty()) manifest.insert(u"streaming_capacity"_s, streamingCapacity);
         QFile file(QDir(paths.manifestDirs.first()).filePath(id + u".extension.json"_s));
         if (!file.open(QIODevice::WriteOnly)) return false;
         const auto bytes = QJsonDocument(manifest).toJson(QJsonDocument::Compact);
@@ -488,6 +490,7 @@ private slots:
     void renditionVerification_data();
     void renditionVerification();
     void streamModeContract();
+    void speculativeCapacityAndPushback();
     void rejectedTimelyMediaResponseReleasesAllocatedLease();
     void leaseLifecycleReleaseInvalidateRevalidateAndLiveness();
     void acknowledgementsAndPlaybackFollowTheRecordedAccount();
@@ -781,6 +784,67 @@ void ExtensionLeasesReportingTest::streamModeContract()
     QVERIFY(result.ok());
     QCOMPARE(sent.value(u"purpose"_s).toString(), u"prefetch"_s);
     QCOMPARE(sent.value(u"prefetch_depth"_s).toInt(), 0);
+}
+
+void ExtensionLeasesReportingTest::speculativeCapacityAndPushback()
+{
+    const QJsonObject cap{{u"peak_live_leases"_s, 1}, {u"concurrent_reads"_s, 1},
+                          {u"min_speculative_resolve_interval_ms"_s, 0}, {u"max_prefetch_depth"_s, 1}};
+    HostFixture fx;
+    QVERIFY(fx.dir.isValid());
+    const QString ordinary = u"example.speculative"_s;
+    const QString pushback = u"example.pushback"_s;
+    QVERIFY(fx.addE1b(ordinary, {}, {u"actions"_s, u"media.resolve"_s, u"playback.report"_s},
+                      {u"connections"_s, u"lease"_s}, u"acct-1"_s, cap));
+    QVERIFY(fx.addE1b(pushback, u"prefetch-pushback"_s,
+                      {u"actions"_s, u"media.resolve"_s, u"playback.report"_s},
+                      {u"connections"_s, u"lease"_s}, u"acct-2"_s, cap));
+    QVERIFY(fx.start());
+    QVERIFY(fx.enableAndConnect(ordinary, {u"connections"_s, u"lease"_s}));
+    QVERIFY(fx.enableAndConnect(pushback, {u"connections"_s, u"lease"_s}));
+    const auto status = fx.status(ordinary);
+    QVERIFY(status.has_value());
+    QCOMPARE(status->streamingCapacity.peakLiveLeases, 1);
+    QCOMPARE(extensionStatusJson(*status).value(u"streaming_capacity"_s).toObject()
+                 .value(u"max_prefetch_depth"_s).toInt(), 1);
+
+    const auto resolve = [&](const QString &id, ResolvePurpose purpose, QString occurrence) {
+        auto result = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
+        Track track = makeExtTrack(id, u"speculative-song"_s);
+        track.queueOccurrenceId = std::move(occurrence);
+        fx.host->resolver().resolve(track, purpose, QualityPolicy{},
+            [result](auto reply) { *result = std::move(reply); });
+        if (!QTest::qWaitFor([result] { return result->has_value(); }, 5000)) {
+            QTest::qFail("Speculative resolve did not finish", __FILE__, __LINE__);
+            return std::optional<Async::Result<PlayableSource>>{};
+        }
+        return *result;
+    };
+    auto first = resolve(ordinary, ResolvePurpose::Prefetch, u"occ-one"_s);
+    QVERIFY(first.has_value());
+    QVERIFY(first->ok());
+    auto excess = resolve(ordinary, ResolvePurpose::Prefetch, u"occ-two"_s);
+    QVERIFY(excess.has_value());
+    QCOMPARE(excess->error.code, u"capacity_exhausted"_s);
+    QCOMPARE(readJsonl(QDir(fx.stateDir(ordinary)).filePath(u"resolves.jsonl"_s)).size(), 1);
+    auto play = resolve(ordinary, ResolvePurpose::Play, u"occ-three"_s);
+    QVERIFY(play.has_value());
+    QVERIFY(play->ok());
+    QTRY_COMPARE(readJsonl(QDir(fx.stateDir(ordinary)).filePath(u"lease_releases.jsonl"_s)).size(), 1);
+    fx.host->resolver().releaseLease(play->value->lease);
+
+    auto declined = resolve(pushback, ResolvePurpose::Prefetch, u"occ-four"_s);
+    QVERIFY(declined.has_value());
+    QCOMPARE(declined->error.code, u"capacity_exhausted"_s);
+    auto suppressed = resolve(pushback, ResolvePurpose::Prefetch, u"occ-five"_s);
+    QVERIFY(suppressed.has_value());
+    QCOMPARE(suppressed->error.code, u"prefetch_declined"_s);
+    QCOMPARE(readJsonl(QDir(fx.stateDir(pushback)).filePath(u"resolves.jsonl"_s)).size(), 1);
+    auto recovered = resolve(pushback, ResolvePurpose::Play, u"occ-six"_s);
+    QVERIFY(recovered.has_value());
+    QVERIFY(recovered->ok());
+    QCOMPARE(readJsonl(QDir(fx.stateDir(pushback)).filePath(u"resolves.jsonl"_s)).size(), 2);
+    fx.host->resolver().releaseLease(recovered->value->lease);
 }
 
 void ExtensionLeasesReportingTest::rejectedTimelyMediaResponseReleasesAllocatedLease()

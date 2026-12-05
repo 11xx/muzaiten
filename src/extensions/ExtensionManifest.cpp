@@ -181,6 +181,38 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
             result.status.services.append(token);
         }
     }
+    const auto capacityValue = object.value(QStringLiteral("streaming_capacity"));
+    if (!capacityValue.isUndefined()) {
+        if (!declared.contains(QStringLiteral("media.resolve")) || !capacityValue.isObject())
+            return fail(QStringLiteral("Streaming capacity requires media.resolve and an object"));
+        const auto capacity = capacityValue.toObject();
+        if (capacity.size() < 3 || capacity.size() > 4)
+            return fail(QStringLiteral("Invalid streaming capacity fields"));
+        const auto readInteger = [&](QLatin1StringView key, int min, int max, int &out) {
+            const auto value = capacity.value(key);
+            const qint64 n = value.toInteger(-1);
+            if (!value.isDouble() || n < min || n > max) return false;
+            out = static_cast<int>(n);
+            return true;
+        };
+        auto &caps = result.status.streamingCapacity;
+        if (!readInteger(QLatin1StringView("peak_live_leases"), 1, 32, caps.peakLiveLeases)
+            || !readInteger(QLatin1StringView("concurrent_reads"), 1, 16, caps.concurrentReads)
+            || !readInteger(QLatin1StringView("min_speculative_resolve_interval_ms"), 0, 60000,
+                            caps.minSpeculativeResolveIntervalMs))
+            return fail(QStringLiteral("Invalid streaming capacity limit"));
+        if (capacity.contains(QStringLiteral("max_prefetch_depth"))
+            && !readInteger(QLatin1StringView("max_prefetch_depth"), 1, 3, caps.maxPrefetchDepth))
+            return fail(QStringLiteral("Invalid maximum prefetch depth"));
+        for (auto it = capacity.cbegin(); it != capacity.cend(); ++it) {
+            if (it.key() != QLatin1String("peak_live_leases")
+                && it.key() != QLatin1String("concurrent_reads")
+                && it.key() != QLatin1String("min_speculative_resolve_interval_ms")
+                && it.key() != QLatin1String("max_prefetch_depth"))
+                return fail(QStringLiteral("Unknown streaming capacity field"));
+        }
+        caps.declared = true;
+    }
     const auto serviceItemsValue = object.value(QStringLiteral("service_items"));
     if (!serviceItemsValue.isUndefined()) {
         if (result.status.services.isEmpty())

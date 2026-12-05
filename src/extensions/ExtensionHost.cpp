@@ -271,6 +271,11 @@ public:
             quint64 timingAttempt = 0;
         };
         QHash<QString, MediaLease> leases;
+        QSet<Async::RequestId> speculativeResolves;
+        QHash<quint64, bool> readReservations;
+        QString speculativeAccount;
+        qint64 lastSpeculativeResolveAt = 0;
+        qint64 speculativeBlockedUntil = 0;
         QVector<PendingScopedRequest> pendingScoped;
         QHash<QString, ExtensionLibrary::CursorState> libraryCursors;
         QVector<QString> libraryCursorOrder;
@@ -483,6 +488,10 @@ public:
               .checkLease = [this](const MediaLease &lease, MediaResolver::CheckDone done) {
                   return checkLease(lease, std::move(done));
               },
+              .beginRead = [this](const PlayableSource &source, bool speculative) {
+                  return beginRead(source, speculative);
+              },
+              .endRead = [this](const QString &id, quint64 reservation) { endRead(id, reservation); },
           })
     {
         qRegisterMetaType<std::shared_ptr<const ServiceRoutingTable>>("std::shared_ptr<const ServiceRoutingTable>");
@@ -768,6 +777,8 @@ public:
     {
         failPendingScoped(entry, QStringLiteral("extension_unavailable"), failMessage);
         failPendingTrackThumbs(entry.manifest.status.id);
+        entry.speculativeResolves.clear();
+        entry.readReservations.clear();
         if (entry.process) {
             ++entry.generation;
             entry.process->stop();
@@ -901,13 +912,36 @@ public:
                     || existing->connectionId != lease.connectionId
                     || existing->connectionGeneration != lease.connectionGeneration))
                 return false;
-        } else if (entry->leases.size() >= 8) {
+        } else if (lease.speculative
+                   && entry->leases.size() >= entry->manifest.status.streamingCapacity.peakLiveLeases) {
             return false;
         }
         entry->leases.insert(lease.leaseId, lease);
         entry->idleSince = now();
         syncMaintenanceTimer();
         return true;
+    }
+    std::optional<quint64> beginRead(const PlayableSource &source, bool speculative)
+    {
+        auto *entry = find(source.extensionId);
+        if (!entry || !live(*entry, source.processGeneration) || entry->removing) return std::nullopt;
+        if (speculative) {
+            const auto &cap = entry->manifest.status.streamingCapacity;
+            if (entry->readReservations.size() >= cap.concurrentReads) return std::nullopt;
+            if (source.lease.valid() && !entry->leases.contains(source.lease.leaseId)) return std::nullopt;
+        } else {
+            for (auto it = entry->readReservations.begin(); it != entry->readReservations.end();) {
+                if (it.value()) it = entry->readReservations.erase(it);
+                else ++it;
+            }
+        }
+        const auto token = ++nextRequest;
+        entry->readReservations.insert(token, speculative);
+        return token;
+    }
+    void endRead(const QString &extensionId, quint64 reservation)
+    {
+        if (auto *entry = find(extensionId)) entry->readReservations.remove(reservation);
     }
     void sendLeaseRelease(Entry &entry, const MediaLease &lease)
     {
@@ -1894,6 +1928,51 @@ public:
             : hasStoredConn ? std::optional{storedConn->status.ref} : std::nullopt;
         const bool wrongAccount = !expectedId.isEmpty() && (!usesConnections || !expectedBinding
             || expectedBinding->id != expectedId);
+        const bool speculative = media && (params.value(QStringLiteral("purpose")) == QJsonValue(QStringLiteral("prefetch"))
+            || params.value(QStringLiteral("purpose")) == QJsonValue(QStringLiteral("prepare-next")));
+        if (entry && media && !wrongAccount) {
+            const QString accountKey = expectedBinding
+                ? expectedBinding->id + QLatin1Char(':') + QString::number(expectedBinding->generation) : QString{};
+            if (entry->speculativeAccount != accountKey) {
+                entry->speculativeAccount = accountKey;
+                entry->speculativeBlockedUntil = 0;
+                entry->lastSpeculativeResolveAt = 0;
+                entry->speculativeResolves.clear();
+                entry->readReservations.clear();
+            }
+            if (params.value(QStringLiteral("purpose")) == QJsonValue(QStringLiteral("play"))) {
+                entry->speculativeBlockedUntil = 0;
+                const auto pending = entry->speculativeResolves.values();
+                for (const auto pendingId : pending) cancel(pendingId);
+                const auto held = entry->leases.values();
+                for (const auto &lease : held) if (lease.speculative) releaseLease(lease);
+                for (auto it = entry->readReservations.begin(); it != entry->readReservations.end();) {
+                    if (it.value()) it = entry->readReservations.erase(it);
+                    else ++it;
+                }
+            }
+            if (speculative) {
+                const auto &cap = entry->manifest.status.streamingCapacity;
+                const int depth = params.value(QStringLiteral("purpose")) == QJsonValue(QStringLiteral("prepare-next"))
+                    ? 1 : params.value(QStringLiteral("prefetch_depth")).toInt(0);
+                const qint64 current = monotonicNow();
+                const bool paused = entry->speculativeBlockedUntil == -1
+                    || entry->speculativeBlockedUntil > current;
+                const bool full = depth < 0 || depth > cap.maxPrefetchDepth
+                    || !entry->speculativeResolves.isEmpty()
+                    || entry->leases.size() >= cap.peakLiveLeases
+                    || entry->readReservations.size() >= cap.concurrentReads
+                    || (entry->lastSpeculativeResolveAt > 0
+                        && current - entry->lastSpeculativeResolveAt < cap.minSpeculativeResolveIntervalMs);
+                if (paused || full) {
+                    const QString code = paused ? QStringLiteral("prefetch_declined") : QStringLiteral("capacity_exhausted");
+                    QTimer::singleShot(0, q, [requestId, code, done = std::move(done)]() mutable {
+                        done({requestId, 0, Async::Status::Failed, {}, {code, QStringLiteral("Speculative stream is unavailable")}});
+                    });
+                    return requestId;
+                }
+            }
+        }
         const bool reopenRejectedLive = entry && entry->reopenRejected && entry->process && entry->process->running();
         const bool deferForConnection = connectionScopedMethod
             && usesConnections && entry && !entry->binding && hasStoredConn && !entry->removing;
@@ -1913,6 +1992,26 @@ public:
             return requestId;
         }
         requests.insert(requestId, id);
+        if (speculative) {
+            entry->speculativeResolves.insert(requestId);
+            entry->lastSpeculativeResolveAt = monotonicNow();
+        }
+        if (speculative) {
+            auto original = std::move(done);
+            done = [this, id, requestId, account = entry->speculativeAccount,
+                    callback = std::move(original)](Async::Result<QJsonObject> result) mutable {
+                if (auto *current = find(id)) {
+                    current->speculativeResolves.remove(requestId);
+                    if (current->speculativeAccount == account
+                        && (result.error.code == QStringLiteral("capacity_exhausted")
+                            || result.error.code == QStringLiteral("prefetch_declined"))) {
+                        current->speculativeBlockedUntil = result.error.retryAfterMs
+                            ? monotonicNow() + *result.error.retryAfterMs : -1;
+                    }
+                }
+                callback(std::move(result));
+            };
+        }
         entry->idleSince = now();
         if (entry->activeWork == 0) entry->activeHoldStarted = false;
         const int requestDeadlineMs =
