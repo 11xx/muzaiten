@@ -70,6 +70,29 @@ QByteArray makeWebmOpusBytes(int durationSeconds, bool withCues)
     return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray{};
 }
 
+QByteArray makeDashMp4Bytes(int durationSeconds)
+{
+    QTemporaryDir dir;
+    if (!dir.isValid()) return {};
+    const QString outPath = dir.filePath(u"dash.m4a"_s);
+    QProcess proc;
+    proc.setStandardInputFile(QProcess::nullDevice());
+    proc.start(u"ffmpeg"_s, {
+        u"-nostdin"_s, u"-y"_s, u"-v"_s, u"error"_s,
+        u"-f"_s, u"lavfi"_s, u"-i"_s,
+        QStringLiteral("anoisesrc=d=%1:c=pink:r=44100").arg(durationSeconds),
+        u"-c:a"_s, u"aac"_s, u"-b:a"_s, u"256k"_s,
+        u"-movflags"_s, u"+dash+frag_keyframe+empty_moov"_s,
+        u"-frag_duration"_s, u"5000000"_s,
+        u"-f"_s, u"mp4"_s, outPath,
+    });
+    if (!proc.waitForFinished(30000) || proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+        return {};
+    }
+    QFile f(outPath);
+    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray{};
+}
+
 QByteArray makeToneWavBytes(double frequencyHz, int durationMs, quint32 sampleRate = 8000,
                             quint16 channels = 1, quint16 bitsPerSample = 16)
 {
@@ -2196,6 +2219,280 @@ private slots:
             player.stop();
             QVERIFY(player.playbackErrorCode().isEmpty());
         }
+    }
+
+    void rangedFragmentedDashSeeksAfterOpeningEviction()
+    {
+        const QByteArray dash = makeDashMp4Bytes(60);
+        QVERIFY2(dash.size() > 1024 * 1024, "Expected fragmented DASH MP4 larger than small test buffer");
+
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        int rangeRequests = 0;
+
+        connect(&server, &QTcpServer::newConnection, &server, [&] {
+            auto *socket = server.nextPendingConnection();
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                if (!socket->peek(4096).contains("\r\n\r\n")) return;
+                const QByteArray req = socket->readAll();
+                const QRegularExpression rangeRe(u"Range: bytes=(\\d+)-(\\d*)"_s,
+                                                 QRegularExpression::CaseInsensitiveOption);
+                const auto m = rangeRe.match(QString::fromLatin1(req));
+                if (m.hasMatch()) {
+                    ++rangeRequests;
+                    const qint64 start = m.captured(1).toLongLong();
+                    const qint64 end = m.captured(2).isEmpty()
+                        ? dash.size() - 1
+                        : std::min<qint64>(m.captured(2).toLongLong(), dash.size() - 1);
+                    const QByteArray slice = dash.mid(start, end - start + 1);
+                    socket->write("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\n"
+                                  "ETag: \"dash-v1\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes "
+                                  + QByteArray::number(start) + "-" + QByteArray::number(end) + "/"
+                                  + QByteArray::number(dash.size()) + "\r\nContent-Length: "
+                                  + QByteArray::number(slice.size()) + "\r\nConnection: close\r\n\r\n" + slice);
+                } else {
+                    socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\n"
+                                  "ETag: \"dash-v1\"\r\nAccept-Ranges: bytes\r\nContent-Length: "
+                                  + QByteArray::number(dash.size()) + "\r\nConnection: close\r\n\r\n" + dash);
+                }
+                socket->disconnectFromHost();
+            });
+        });
+
+        TrackedResolver resolver;
+        resolver.currentUrl = QUrl(QStringLiteral("http://127.0.0.1:%1/dash.m4a").arg(server.serverPort()));
+        resolver.representation.mode = StreamRepresentation::Mode::Ranged;
+        resolver.representation.contentLength = dash.size();
+        resolver.representation.etag = u"\"dash-v1\""_s;
+        resolver.durationMs = 60000;
+
+        auto *backend = new GStreamerPlaybackBackend;
+        backend->setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        backend->setStreamBufferCapacityOverride(256 * 1024);
+        PlayerCore player(backend);
+        player.setMediaResolver(&resolver);
+        Track track;
+        track.path = MediaRef{u"example.fetcher"_s, u"dash-evict"_s}.toUri();
+        track.durationMs = 60000;
+        player.resetQueue({track});
+        player.playAt(0);
+        QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() >= 250, 5000);
+
+        player.seekTo(15000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
+                                     && backend->position() >= 15200 && backend->position() < 23000,
+                                 8000);
+        // Advance far enough to push the 256 KiB sliding buffer past byte 0.
+        player.seekTo(45000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
+                                     && backend->position() >= 45200 && backend->position() < 53000,
+                                 8000);
+        // Backward seek after opening eviction must rewind via opening cache / Range without re-resolving.
+        player.seekTo(20000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
+                                     && backend->position() >= 20200 && backend->position() < 28000,
+                                 8000);
+        QCOMPARE(resolver.resolutions, 1);
+        QVERIFY(rangeRequests >= 1);
+        QVERIFY(player.playbackErrorCode().isEmpty());
+        player.stop();
+    }
+
+    void adoptedPreparedSessionRebindsRuntimeHooks()
+    {
+        const QByteArray wav = makeToneWavBytes(440.0, 20000);
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        int requests = 0;
+        QTcpSocket *firstSocket = nullptr;
+
+        connect(&server, &QTcpServer::newConnection, &server, [&] {
+            auto *socket = server.nextPendingConnection();
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                if (!socket->peek(4096).contains("\r\n\r\n")) return;
+                const QByteArray req = socket->readAll();
+                ++requests;
+                const QRegularExpression rangeRe(u"Range: bytes=(\\d+)-"_s,
+                                                 QRegularExpression::CaseInsensitiveOption);
+                const auto m = rangeRe.match(QString::fromLatin1(req));
+                if (!m.hasMatch()) {
+                    firstSocket = socket;
+                    socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nETag: \"v1\"\r\n"
+                                  "Accept-Ranges: bytes\r\nContent-Length: "
+                                  + QByteArray::number(wav.size()) + "\r\nConnection: keep-alive\r\n\r\n"
+                                  + wav.left(12 * 16000 + 44));
+                    socket->flush();
+                    return;
+                }
+                const qint64 start = m.captured(1).toLongLong();
+                const QByteArray tail = wav.mid(start);
+                socket->write("HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nETag: \"v2-mismatch\"\r\n"
+                              "Accept-Ranges: bytes\r\nContent-Range: bytes "
+                              + QByteArray::number(start) + "-" + QByteArray::number(wav.size() - 1) + "/"
+                              + QByteArray::number(wav.size()) + "\r\nContent-Length: "
+                              + QByteArray::number(tail.size()) + "\r\nConnection: close\r\n\r\n" + tail);
+                socket->disconnectFromHost();
+            });
+        });
+
+        const bool prevCollecting = PlaybackTiming::collecting;
+        PlaybackTiming::collecting = true;
+        const auto restoreTiming = qScopeGuard([prevCollecting] { PlaybackTiming::collecting = prevCollecting; });
+
+        GStreamerPlaybackBackend backend;
+        backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        backend.setServiceSourceCheck([](const QUrl &) { return true; });
+        const QUrl url(u"http://127.0.0.1:"_s + QString::number(server.serverPort()) + u"/adopt"_s);
+        PlaybackBackend::ServiceStreamInfo info;
+        info.deliveryKind = u"loopback-gateway"_s;
+        info.openingKey = u"adopt-rebind"_s;
+        info.extensionId = u"example.fetcher"_s;
+        info.connectionId = u"acct-1"_s;
+        info.bitrateKbps = 128;
+        info.durationMs = 20000;
+        info.representation.mode = StreamRepresentation::Mode::Ranged;
+        info.representation.contentLength = wav.size();
+        info.representation.etag = u"\"v1\""_s;
+
+        backend.prepareServiceOpening(url, info, false);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.preparedServiceOpeningUsable(url), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.serviceOpeningCacheBytes() > 100000, 3000);
+        QVERIFY(firstSocket != nullptr);
+
+        const quint64 attempt = PlaybackTiming::request();
+        backend.setTimingAttempt(attempt);
+        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"adopt"_s}.toUri(), url);
+        backend.setServiceStreamInfo(url, info);
+        backend.play(url);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() >= 100, 3000);
+        QVERIFY(hasTimingStage(attempt, u"prepared-hit", true));
+        QCOMPARE(requests, 1);
+
+        // Dropping the upstream socket after adoption forces a Range continuation whose validator mismatches.
+        // Without rebindRuntimeHooks(), continuationRejected would remain unbound and never surface an error.
+        firstSocket->disconnectFromHost();
+        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Error, 5000);
+        QCOMPARE(backend.lastErrorCode(), u"continuation_rejected"_s);
+        backend.stop();
+    }
+
+    void seekPastEndFinishesCleanlyAndClampsWhenPaused()
+    {
+        const QByteArray webm = makeWebmOpusBytes(30, /*withCues=*/false);
+        QVERIFY(!webm.isEmpty());
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        int requests = 0;
+
+        connect(&server, &QTcpServer::newConnection, &server, [&] {
+            auto *socket = server.nextPendingConnection();
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                if (!socket->peek(4096).contains("\r\n\r\n")) return;
+                socket->readAll();
+                ++requests;
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nAccept-Ranges: bytes\r\nContent-Length: "
+                              + QByteArray::number(webm.size()) + "\r\nConnection: close\r\n\r\n" + webm);
+                socket->disconnectFromHost();
+            });
+        });
+
+        TrackedResolver resolver;
+        resolver.currentUrl = QUrl(QStringLiteral("http://127.0.0.1:%1/past-end").arg(server.serverPort()));
+        resolver.representation.mode = StreamRepresentation::Mode::Sequential;
+        resolver.durationMs = 30000;
+
+        auto *backend = new GStreamerPlaybackBackend;
+        backend->setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        PlayerCore player(backend);
+        player.setMediaResolver(&resolver);
+
+        Track t1;
+        t1.path = MediaRef{u"example.fetcher"_s, u"past-end-1"_s}.toUri();
+        t1.durationMs = 30000;
+        Track t2;
+        t2.path = MediaRef{u"example.fetcher"_s, u"past-end-2"_s}.toUri();
+        t2.durationMs = 30000;
+
+        // 1. Playing single track: seek past end stops cleanly with no error and no extra fetch.
+        player.resetQueue({t1});
+        player.playAt(0);
+        QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() >= 250, 5000);
+        const int reqBefore = requests;
+        player.seekTo(30000000);
+        QTRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Stopped, 4000);
+        QVERIFY(player.playbackErrorCode().isEmpty());
+        QCOMPARE(requests, reqBefore);
+
+        // 2. Playing 2-track queue: seek past end advances cleanly to track 2.
+        player.resetQueue({t1, t2});
+        player.playAt(0);
+        QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() >= 250, 5000);
+        player.seekTo(30000000);
+        QTRY_VERIFY_WITH_TIMEOUT(player.queueIndex() == 1
+                                     && backend->state() == PlaybackBackend::State::Playing
+                                     && backend->position() >= 150,
+                                 5000);
+        QVERIFY(player.playbackErrorCode().isEmpty());
+
+        // 3. Paused track: seek past end clamps near duration without error.
+        player.pause();
+        QTRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Paused, 3000);
+        player.seekTo(30000000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Paused
+                                     && backend->position() >= 28000 && backend->position() <= 30000,
+                                 5000);
+        QVERIFY(player.playbackErrorCode().isEmpty());
+        player.stop();
+    }
+
+    void unrecoverableServiceSeekEmitsExplicitErrorCode()
+    {
+        const QByteArray webm = makeWebmOpusBytes(60, /*withCues=*/false);
+        QVERIFY(webm.size() > 300 * 1024);
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+
+        connect(&server, &QTcpServer::newConnection, &server, [&] {
+            auto *socket = server.nextPendingConnection();
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                if (!socket->peek(4096).contains("\r\n\r\n")) return;
+                socket->readAll();
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nAccept-Ranges: bytes\r\nContent-Length: "
+                              + QByteArray::number(webm.size()) + "\r\nConnection: close\r\n\r\n" + webm);
+                socket->disconnectFromHost();
+            });
+        });
+
+        // No serviceReResolve callback wired: once the 256 KiB sequential buffer evicts byte 0,
+        // backward seek cannot rewind or re-resolve and must surface explicit seek_failed instead of ignoring.
+        GStreamerPlaybackBackend backend;
+        backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        backend.setStreamBufferCapacityOverride(256 * 1024);
+        backend.setServiceSourceCheck([](const QUrl &) { return true; });
+        const QUrl url(QStringLiteral("http://127.0.0.1:%1/no-reresolve").arg(server.serverPort()));
+        PlaybackBackend::ServiceStreamInfo info;
+        info.deliveryKind = u"loopback-gateway"_s;
+        info.extensionId = u"example.fetcher"_s;
+        info.durationMs = 60000;
+        info.representation.mode = StreamRepresentation::Mode::Sequential;
+        backend.setSourceIdentity(MediaRef{u"example.fetcher"_s, u"no-reresolve"_s}.toUri(), url);
+        backend.setServiceStreamInfo(url, info);
+        backend.play(url);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing && backend.position() >= 250, 5000);
+
+        backend.seek(45000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.state() == PlaybackBackend::State::Playing
+                                     && backend.position() >= 45200 && backend.position() < 54000,
+                                 8000);
+
+        backend.seek(10000);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Error, 5000);
+        QCOMPARE(backend.lastErrorCode(), u"seek_failed"_s);
+        backend.stop();
     }
 };
 

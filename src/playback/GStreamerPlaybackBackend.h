@@ -153,6 +153,8 @@ private:
     std::unique_ptr<HostStreamFetcher> m_drainingServiceFetcher;
     void commitServiceHandoff(std::shared_ptr<ServiceHandoff> handoff);
     void adoptPreparedFetcher();
+    HostStreamSession::RuntimeHooks makeHostRuntimeHooks(quint64 revision, quint64 attempt,
+                                                         const QString &openingKey);
     struct GraphCallbacks;
     std::shared_ptr<GraphCallbacks> m_callbacks;
     bool configureSink();

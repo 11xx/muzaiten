@@ -168,7 +168,8 @@ def exercise(build, manifest, directory):
     starts = [i for i, row in enumerate(host_rows) if row[4] == "play-request"]
     assert len(starts) == 2, records
     stages = ["play-request", "resolve-link", "resolve-dispatch", "resolve-reply", "lease-link",
-              "handle-accepted", "durable-start-submitted", "durable-start-committed", "backend-open",
+              "handle-accepted", "durable-start-submitted", "durable-start-committed",
+              "store-observation-done", "track-presented", "pipeline-ready", "backend-open",
               "source-headers", "source-first-buffer", "preroll", "first-audio-rendered"]
     fetcher = ("fetcher-open", "fetcher-first-byte", "fetcher-low-watermark")
     for start, end in zip(starts, [starts[1], len(host_rows)]):

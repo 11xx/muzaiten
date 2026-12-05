@@ -2312,7 +2312,8 @@ void AppCore::setupMprisWiring()
         }
         m_mpris->setTrack(track, std::move(metadata));
     };
-    connect(m_player, &PlayerCore::currentTrackChanged, this, [this, publishMprisTrack](const Track &track, bool) {
+    connect(m_player, &PlayerCore::currentTrackChanged, this,
+            [this, publishMprisTrack, lastObservedAttempt = quint64{0}](const Track &track, bool) mutable {
         publishMprisTrack(track);
         m_mpris->setDurationMs(track.durationMs);
         m_mpris->setPositionMs(0);
@@ -2329,6 +2330,13 @@ void AppCore::setupMprisWiring()
         } else {
             armPlaybackFingerprintIfNeeded(track);
             syncExtensionPreferenceOnPlayback(track);
+        }
+        if (track.hasServiceSource()) {
+            const auto attempt = m_player->activeSource().timingAttempt;
+            if (attempt != 0 && attempt != lastObservedAttempt) {
+                lastObservedAttempt = attempt;
+                PlaybackTiming::mark(attempt, "store-observation-done");
+            }
         }
     });
     connect(m_player, &PlayerCore::currentTrackUpdated, this, publishMprisTrack);

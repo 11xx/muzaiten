@@ -49,7 +49,7 @@ def check(binary):
         stages = [r[3] for r in sorted(records, key=lambda row: row[0])]
         prefix = ["play-request", "resolve-link", "resolve-dispatch", "resolve.received", "resolve-reply",
                   "lease-link", "handle-accepted", "durable-start-submitted", "durable-start-committed",
-                  "backend-open"]
+                  "track-presented", "pipeline-ready", "backend-open"]
         if i > 1:
             # A redirect can schedule a retry before fixture shutdown.
             assert not any(r[3:] == ("first-audio-rendered", "1") for r in records), records

@@ -229,7 +229,7 @@ public:
         if (!session || session->isCancelled()) return;
         if (session->m_request.representation.mode != StreamRepresentation::Mode::Ranged) return;
         abortCurrentReply(session);
-        if (session->isExpired() || (session->m_request.mayContinue && !session->m_request.mayContinue())) {
+        if (session->isExpired() || !session->mayContinueNow()) {
             rejectContinuation(session, QStringLiteral("Stream handle expired before continuation"));
             return;
         }
@@ -388,8 +388,7 @@ private:
                 }
             }
             if (firstHeaders) {
-                if (session->m_request.headersHook) session->m_request.headersHook(ok, reason);
-                else PlaybackTiming::mark(session->m_request.timingAttempt, "source-headers", ok, reason);
+                session->emitHeadersHook(ok, reason);
             }
         };
 
@@ -660,9 +659,7 @@ private:
             if (stalledNotify) session->notifyContinuationState(*stalledNotify);
             if (emitStall) {
                 session->emitTimingStage("fetcher-continuation-stalled", false);
-                if (session->m_request.continuationStalled) {
-                    session->m_request.continuationStalled(emitTerminal);
-                }
+                session->notifyContinuationStalled(emitTerminal);
             }
             drainReply(session, gen);
             return;
@@ -760,8 +757,7 @@ private:
                 }
             }
             if (needHeadersFail) {
-                if (session->m_request.headersHook) session->m_request.headersHook(false, failureCode.constData());
-                else PlaybackTiming::mark(session->m_request.timingAttempt, "source-headers", false, failureCode.constData());
+                session->emitHeadersHook(false, failureCode.constData());
             }
             session->failSession(false, QStringLiteral("Stream playback failed"));
             return;
@@ -786,9 +782,7 @@ private:
         if (stalledNotify) session->notifyContinuationState(*stalledNotify);
         if (emitStall) {
             session->emitTimingStage("fetcher-continuation-stalled", false);
-            if (session->m_request.continuationStalled) {
-                session->m_request.continuationStalled(/*terminal=*/true);
-            }
+            session->notifyContinuationStalled(/*terminal=*/true);
         }
         session->notifyReadFinishedOnce();
     }
@@ -854,9 +848,7 @@ private:
         if (!stalledNow) return;
         if (stalledNotify) session->notifyContinuationState(*stalledNotify);
         session->emitTimingStage("fetcher-continuation-stalled", false);
-        if (session->m_request.continuationStalled) {
-            session->m_request.continuationStalled(/*terminal=*/false);
-        }
+        session->notifyContinuationStalled(/*terminal=*/false);
 
         if (tryRangeRetry) {
             if (session->isExpired() || (session->m_request.mayContinue && !session->m_request.mayContinue())) {
@@ -885,9 +877,7 @@ private:
         if (rejectNotify) session->notifyContinuationState(*rejectNotify);
         session->emitTimingStage("fetcher-continuation-stalled", false);
         session->notifyReadFinishedOnce();
-        if (session->m_request.continuationRejected) {
-            session->m_request.continuationRejected(reason);
-        } else {
+        if (!session->notifyContinuationRejected(reason)) {
             session->failSession(false, reason);
         }
     }
@@ -1009,12 +999,129 @@ bool HostStreamSession::isExpired() const
     return m_request.expiresAtMs > 0 && currentWallMs() >= m_request.expiresAtMs;
 }
 
+bool HostStreamSession::mayContinueNow() const
+{
+    std::function<bool()> hook;
+    {
+        std::lock_guard lock(m_mutex);
+        hook = m_request.mayContinue;
+    }
+    return !hook || hook();
+}
+
 void HostStreamSession::emitTimingStage(const char *stage, bool ok)
 {
-    if (m_request.timingHook) {
-        m_request.timingHook(stage, ok);
-    } else if (m_request.timingAttempt != 0) {
-        PlaybackTiming::mark(m_request.timingAttempt, stage, ok);
+    std::function<void(const char *, bool)> hook;
+    quint64 attempt = 0;
+    {
+        std::lock_guard lock(m_mutex);
+        hook = m_request.timingHook;
+        attempt = m_request.timingAttempt;
+    }
+    if (hook) {
+        hook(stage, ok);
+    } else if (attempt != 0) {
+        PlaybackTiming::mark(attempt, stage, ok);
+    }
+}
+
+void HostStreamSession::emitHeadersHook(bool ok, const char *reason)
+{
+    std::function<void(bool, const char *)> hook;
+    quint64 attempt = 0;
+    {
+        std::lock_guard lock(m_mutex);
+        hook = m_request.headersHook;
+        attempt = m_request.timingAttempt;
+    }
+    if (hook) {
+        hook(ok, reason);
+    } else if (attempt != 0) {
+        PlaybackTiming::mark(attempt, "source-headers", ok, reason);
+    }
+}
+
+void HostStreamSession::emitFirstBufferHook()
+{
+    std::function<void()> hook;
+    {
+        std::lock_guard lock(m_mutex);
+        hook = m_request.firstBufferHook;
+    }
+    if (hook) {
+        hook();
+    } else {
+        emitTimingStage("source-first-buffer", true);
+    }
+}
+
+void HostStreamSession::notifyContinuationStalled(bool terminal)
+{
+    std::function<void(bool)> hook;
+    {
+        std::lock_guard lock(m_mutex);
+        hook = m_request.continuationStalled;
+    }
+    if (hook) {
+        hook(terminal);
+    }
+}
+
+bool HostStreamSession::notifyContinuationRejected(const QString &reason)
+{
+    std::function<void(const QString &)> hook;
+    {
+        std::lock_guard lock(m_mutex);
+        hook = m_request.continuationRejected;
+    }
+    if (hook) {
+        hook(reason);
+        return true;
+    }
+    return false;
+}
+
+void HostStreamSession::notifyFatalError(const QString &message)
+{
+    std::function<void(const QString &)> hook;
+    {
+        std::lock_guard lock(m_mutex);
+        hook = m_request.fatalError;
+    }
+    if (hook) {
+        hook(message);
+    }
+}
+
+void HostStreamSession::rebindRuntimeHooks(RuntimeHooks hooks)
+{
+    bool alreadyFatal = false;
+    QString fatalMessage;
+    bool alreadyRejected = false;
+    bool alreadyTerminalStall = false;
+    {
+        std::lock_guard lock(m_mutex);
+        m_request.timingAttempt = hooks.timingAttempt;
+        m_request.continuationStallTimeoutMs = std::max(100, hooks.continuationStallTimeoutMs);
+        m_request.mayContinue = std::move(hooks.mayContinue);
+        m_request.timingHook = std::move(hooks.timingHook);
+        m_request.headersHook = std::move(hooks.headersHook);
+        m_request.firstBufferHook = std::move(hooks.firstBufferHook);
+        m_request.continuationStalled = std::move(hooks.continuationStalled);
+        m_request.continuationRejected = std::move(hooks.continuationRejected);
+        m_request.fatalError = std::move(hooks.fatalError);
+        alreadyFatal = m_fatalError;
+        fatalMessage = m_fatalMessage;
+        alreadyRejected = m_rejected;
+        alreadyTerminalStall = m_continuationTerminalNotified;
+    }
+    if (m_cancelled.load(std::memory_order_acquire)) return;
+    if (alreadyFatal) {
+        notifyFatalError(fatalMessage);
+    } else if (alreadyRejected) {
+        notifyContinuationRejected(QStringLiteral("Stream continuation validation failed"));
+    } else if (alreadyTerminalStall) {
+        notifyContinuationStalled(/*terminal=*/true);
     }
 }
 
@@ -1247,35 +1354,95 @@ bool HostStreamSession::hasOpeningBuffered() const
     return m_buffer.windowStart() == 0 && m_buffer.windowEnd() > 0;
 }
 
-bool HostStreamSession::rewindToStartForReattach()
+bool HostStreamSession::canRewindToStart() const
+{
+    std::lock_guard lock(m_mutex);
+    if (m_cancelled.load(std::memory_order_acquire) || m_fatalError || m_rejected) return false;
+    if (m_buffer.windowStart() == 0 && m_buffer.windowEnd() > 0) return true;
+    return m_request.representation.mode == StreamRepresentation::Mode::Ranged
+        && m_request.representation.contentLength > 0
+        && !isExpired();
+}
+
+bool HostStreamSession::rewindToStartForReattach(const QByteArray &cachedOpening)
 {
     bool wakeWorker = false;
-    std::optional<StreamContinuationState> activeNotify;
+    qint64 reopenOffset = -1;
+    std::optional<StreamContinuationState> stateNotify;
     {
         std::lock_guard lock(m_mutex);
         if (m_cancelled.load(std::memory_order_acquire) || m_fatalError || m_rejected) return false;
-        if (m_buffer.windowStart() != 0 || m_buffer.windowEnd() <= 0) return false;
-        m_buffer.seekWithinBuffer(0);
-        m_forwardSkipTarget = -1;
-        m_sequentialSeekRejected = false;
-        m_eosPushed = false;
-        m_appsrcNeedsData = false;
-        m_seekGeneration.fetch_add(1, std::memory_order_acq_rel);
-        m_eosSeekGeneration.store(0, std::memory_order_release);
-        if (m_pausedAtHighWatermark && !m_buffer.eof()
-            && m_watermarks.shouldResumeReading(m_buffer.bufferedAheadBytes())) {
-            m_pausedAtHighWatermark = false;
-            m_lastNetworkActivityMs = monotonicMs();
-            m_watermarks.noteReadResumed(m_lastNetworkActivityMs);
-            m_continuationStallMarkedForCurrentHold = false;
-            if (setContinuationStateLocked(StreamContinuationState::Active)) {
-                activeNotify = StreamContinuationState::Active;
+        if (m_buffer.windowStart() == 0 && m_buffer.windowEnd() > 0) {
+            m_buffer.seekWithinBuffer(0);
+            m_forwardSkipTarget = -1;
+            m_sequentialSeekRejected = false;
+            m_eosPushed = false;
+            m_appsrcNeedsData = false;
+            m_seekGeneration.fetch_add(1, std::memory_order_acq_rel);
+            m_eosSeekGeneration.store(0, std::memory_order_release);
+            if (m_pausedAtHighWatermark && !m_buffer.eof()
+                && m_watermarks.shouldResumeReading(m_buffer.bufferedAheadBytes())) {
+                m_pausedAtHighWatermark = false;
+                m_lastNetworkActivityMs = monotonicMs();
+                m_watermarks.noteReadResumed(m_lastNetworkActivityMs);
+                m_continuationStallMarkedForCurrentHold = false;
+                if (setContinuationStateLocked(StreamContinuationState::Active)) {
+                    stateNotify = StreamContinuationState::Active;
+                }
+                wakeWorker = true;
             }
-            wakeWorker = true;
+        } else if (m_request.representation.mode == StreamRepresentation::Mode::Ranged
+                   && m_request.representation.contentLength > 0
+                   && !isExpired()) {
+            ++m_rangeSeeks;
+            m_forwardSkipTarget = -1;
+            m_sequentialSeekRejected = false;
+            m_eosPushed = false;
+            m_appsrcNeedsData = false;
+            m_pausedAtHighWatermark = false;
+            m_continuationStallMarkedForCurrentHold = false;
+            m_rangeRetriesAtOffset = 0;
+            m_lastRetryOffset = -1;
+            m_seekGeneration.fetch_add(1, std::memory_order_acq_rel);
+            m_eosSeekGeneration.store(0, std::memory_order_release);
+            if (!cachedOpening.isEmpty()) {
+                const qint64 seeded = m_buffer.seedOpening(cachedOpening);
+                m_streamWriteOffset = seeded;
+                m_expectedStartOffset = seeded;
+                if (seeded >= m_request.representation.contentLength) {
+                    m_buffer.setEof(true);
+                    m_reopeningForSeek = false;
+                    m_waitingForInitialBytes = false;
+                    if (setContinuationStateLocked(StreamContinuationState::Completed)) {
+                        stateNotify = StreamContinuationState::Completed;
+                    }
+                } else {
+                    m_reopeningForSeek = true;
+                    m_waitingForInitialBytes = true;
+                    if (setContinuationStateLocked(StreamContinuationState::Opening)) {
+                        stateNotify = StreamContinuationState::Opening;
+                    }
+                    reopenOffset = seeded;
+                }
+            } else {
+                m_buffer.resetAtOffset(0);
+                m_streamWriteOffset = 0;
+                m_expectedStartOffset = 0;
+                m_reopeningForSeek = true;
+                m_waitingForInitialBytes = true;
+                if (setContinuationStateLocked(StreamContinuationState::Opening)) {
+                    stateNotify = StreamContinuationState::Opening;
+                }
+                reopenOffset = 0;
+            }
+        } else {
+            return false;
         }
     }
-    if (activeNotify) notifyContinuationState(*activeNotify);
-    if (wakeWorker && m_bridge) {
+    if (stateNotify) notifyContinuationState(*stateNotify);
+    if (reopenOffset >= 0 && m_bridge) {
+        m_bridge->dispatchReopenRange(shared_from_this(), reopenOffset);
+    } else if (wakeWorker && m_bridge) {
         m_bridge->dispatchResume(shared_from_this());
     }
     return true;
@@ -1568,8 +1735,7 @@ void HostStreamSession::pushToAppsrc()
             const GstFlowReturn ret = gst_app_src_push_buffer(GST_APP_SRC(src), gstBuf);
             gst_object_unref(src);
             if (markFirstBuffer) {
-                if (m_request.firstBufferHook) m_request.firstBufferHook();
-                else emitTimingStage("source-first-buffer", true);
+                emitFirstBufferHook();
             }
             if (ret != GST_FLOW_OK) {
                 std::lock_guard lock(m_mutex);
@@ -1639,9 +1805,7 @@ void HostStreamSession::failSession(bool policyViolation, const QString &hostMes
     notifyReadFinishedOnce();
     postAppsrcError(policyViolation,
                     policyViolation ? "Media source violates the delivery policy" : "Stream playback failed");
-    if (m_request.fatalError) {
-        m_request.fatalError(hostMessage);
-    }
+    notifyFatalError(hostMessage);
 }
 
 void HostStreamSession::onAppsrcNeedData(void *, unsigned int, void *userData)

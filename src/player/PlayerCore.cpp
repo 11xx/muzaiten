@@ -1813,6 +1813,9 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
         emit extensionTrackMetadataBackfilled(m_currentTrack);
     }
     if (startGeneration != m_startGeneration) return;
+    if (m_activeSource.timingAttempt != 0) {
+        PlaybackTiming::mark(m_activeSource.timingAttempt, "track-presented");
+    }
     m_backend->setTimingAttempt(m_activeSource.timingAttempt);
     m_backend->setSourceIdentity(m_currentTrack.path, m_activeSource.url);
     if (m_currentTrack.hasServiceSource()) {
@@ -2273,14 +2276,33 @@ void PlayerCore::seekTo(qint64 positionMs)
 {
     disarmServiceHandoff("seek");
     positionMs = std::max<qint64>(0, positionMs);
+    const qint64 serviceDuration = m_currentTrack.hasServiceSource()
+        ? std::max(m_currentTrack.durationMs, m_activeSource.metadata.durationMs)
+        : 0;
+    const qint64 duration = m_currentTrack.hasServiceSource()
+        ? (serviceDuration > 0 ? std::max(m_backend->duration(), serviceDuration) : 0)
+        : std::max(m_backend->duration(), m_currentTrack.durationMs);
     const auto from = seekPosition();
     const bool withdrawn = !m_backend->hasSource() && m_sessionTracker->hasSession()
         && m_currentTrack.hasServiceSource() && currentOccurrenceId() == m_currentTrack.queueOccurrenceId;
+    if (duration > 0 && positionMs >= duration) {
+        const auto backendState = m_backend->state();
+        const bool activePlaying = !withdrawn
+            && !m_pendingServiceResume
+            && (backendState == PlaybackBackend::State::Playing
+                || (backendState == PlaybackBackend::State::Buffering && m_backend->sourceStartPending()));
+        if (activePlaying) {
+            m_sessionTracker->seek(from, duration);
+            finishCurrentTrack(std::nullopt, /*emitFinishedSignal=*/false,
+                               PlaybackSessionEvent::EndReason::Skipped);
+            return;
+        }
+        positionMs = std::max<qint64>(0, duration - 250);
+    }
     if (withdrawn) m_withdrawnServicePosition = positionMs;
     if (m_pendingServiceResume) m_pendingServiceResume->position = positionMs;
     m_sessionTracker->seek(from, positionMs);
     if (!withdrawn) m_backend->seek(positionMs);
-    const qint64 duration = m_backend->duration();
     if (duration > 0 && positionMs >= std::max<qint64>(0, duration - 10000)) prepareNext();
 }
 
@@ -4759,10 +4781,11 @@ void PlayerCore::onFinished()
     finishCurrentTrack(std::nullopt, /*emitFinishedSignal=*/true);
 }
 
-void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolved, bool emitFinishedSignal)
+void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolved, bool emitFinishedSignal,
+                                    PlaybackSessionEvent::EndReason endReason)
 {
     releaseActiveLease();
-    m_sessionTracker->end(PlaybackSessionEvent::EndReason::Natural);
+    m_sessionTracker->end(endReason);
     if (m_queue.isEmpty() || m_queueIndex < 0) {
         releasePreparedLease();
         disarmStopAfter(/*restoreGaplessPreparation=*/false);

@@ -456,7 +456,8 @@ private:
     };
     void onPreparedTrackStarted();
     void onFinished();
-    void finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolved, bool emitFinishedSignal = true);
+    void finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolved, bool emitFinishedSignal = true,
+                            PlaybackSessionEvent::EndReason endReason = PlaybackSessionEvent::EndReason::Natural);
     QString resolvePath(const Track &track) const;
     bool acceptTrack(const Track &track) const;
     struct QueueEditSnapshot {

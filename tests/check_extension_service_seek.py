@@ -70,6 +70,25 @@ def make_webm(seconds: int, variant: str) -> bytes:
         return out.read_bytes()
 
 
+def make_dash_m4a(seconds: int) -> bytes:
+    """Build synthetic fragmented DASH MP4 (AAC-LC) matching real streaming service delivery."""
+    with TemporaryDirectory() as tmp:
+        out = Path(tmp) / "dash.m4a"
+        subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-y", "-v", "error",
+                "-f", "lavfi", "-i", f"anoisesrc=d={seconds}:c=pink:r=44100",
+                "-c:a", "aac", "-b:a", "256k",
+                "-movflags", "+dash+frag_keyframe+empty_moov",
+                "-frag_duration", "5000000",
+                "-f", "mp4", str(out),
+            ],
+            check=True, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60,
+        )
+        return out.read_bytes()
+
+
 HELPER_CODE = r'''#!/usr/bin/env python3
 import json
 import os
@@ -156,14 +175,19 @@ class SeekHelper:
             cfg = self.config()
             item = params.get("item", "")
             spec = cfg["items"][item]
+            resolve_log = cfg.get("resolve_log")
+            if resolve_log:
+                with open(resolve_log, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"item": item, "purpose": params.get("purpose", "")}) + "\n")
             now_ms = int(time.time() * 1000)
             exp = now_ms + 3600000
+            fmt = spec.get("format") or {"codec": "opus", "sample_rate_hz": 48000, "channels": 2, "bitrate_kbps": 96}
             handle = {
                 "url": f"http://127.0.0.1:{cfg['port']}/{item}",
                 "delivery_kind": "loopback-gateway",
                 "stream_mode": spec["stream_mode"],
                 "expires_at_ms": exp,
-                "format": {"codec": "opus", "sample_rate_hz": 48000, "channels": 2, "bitrate_kbps": 96},
+                "format": fmt,
                 "report_context": {"item": item},
             }
             if spec["stream_mode"] == "ranged":
@@ -181,7 +205,7 @@ class SeekHelper:
                 "handle": handle,
                 "rendition": {
                     "requested": (params.get("policy") or {}).get("rendition") or {},
-                    "actual": {"codec": "opus", "sample_rate_hz": 48000, "channels": 2, "bitrate_kbps": 96},
+                    "actual": fmt,
                 },
                 "metadata": {
                     "title": spec.get("title", item),
@@ -262,7 +286,7 @@ class Gateway(BaseHTTPRequestHandler):
                 self.send_header("ETag", spec["etag"])
             if spec.get("representation_id"):
                 self.send_header("X-Muzaiten-Representation-Id", spec["representation_id"])
-            self.send_header("Content-Type", "audio/webm")
+            self.send_header("Content-Type", spec.get("content_type", "audio/webm"))
             self.send_header("Connection", "close")
             self.end_headers()
             if send_body:
@@ -282,7 +306,7 @@ class Gateway(BaseHTTPRequestHandler):
             self.send_header("Accept-Ranges", spec.get("accept_ranges", "bytes"))
         if spec.get("send_content_length", True):
             self.send_header("Content-Length", str(total))
-        self.send_header("Content-Type", "audio/webm")
+        self.send_header("Content-Type", spec.get("content_type", "audio/webm"))
         self.send_header("Connection", "close")
         self.end_headers()
         if send_body:
@@ -373,7 +397,7 @@ def enable_extension(env, state_dir: Path, cfg: dict):
     )
 
 
-def verify_seek_sequence(env, gateway, item: str, label: str, sequential: bool):
+def verify_seek_sequence(env, gateway, item: str, label: str, sequential: bool, max_seek_s: float = 10.0):
     with gateway.lock:
         start_req = len(gateway.requests)
     attempt = ctl(env, "play-extension", EXT, item)["correlation"]
@@ -383,6 +407,7 @@ def verify_seek_sequence(env, gateway, item: str, label: str, sequential: bool):
           and ctl(env, "status")["playback"]["elapsed"] >= 0.3, f"{label} initial playback")
 
     for target in (30, 90, 15):
+        t0 = time.monotonic()
         ctl(env, "seek", str(target))
         def reached():
             st = ctl(env, "status")["playback"]
@@ -390,7 +415,9 @@ def verify_seek_sequence(env, gateway, item: str, label: str, sequential: bool):
             if st["state"] == "playing" and target - 1.5 <= st["elapsed"] <= target + 8.0:
                 return st
             return None
-        first = until(reached, f"{label} seek to {target}s", timeout=20.0)
+        first = until(reached, f"{label} seek to {target}s", timeout=max_seek_s)
+        seek_wall = time.monotonic() - t0
+        assert seek_wall < max_seek_s, f"{label} seek to {target}s too slow ({seek_wall:.2f}s >= {max_seek_s:.1f}s)"
         start_elapsed = first["elapsed"]
         def advancing():
             st = ctl(env, "status")["playback"]
@@ -440,6 +467,8 @@ def main():
     webm_40_front = make_webm(40, "cues-front")
     webm_40_nocues = make_webm(40, "no-cues")
     webm_8_next = make_webm(8, "cues-front")
+    dash_120 = make_dash_m4a(120)
+    aac_fmt = {"codec": "aac", "sample_rate_hz": 44100, "channels": 2, "bitrate_kbps": 256}
 
     specs = {
         "seq-cues-end": {
@@ -462,6 +491,18 @@ def main():
             "stream_mode": "ranged", "bytes": webm_120_front,
             "content_length": len(webm_120_front), "duration_ms": 120000,
             "representation_id": "rep-ranged-webm",
+        },
+        "dash-ranged": {
+            "stream_mode": "ranged", "bytes": dash_120,
+            "content_length": len(dash_120), "duration_ms": 120000,
+            "etag": '"dash-ranged-v1"', "content_type": "audio/mp4", "format": aac_fmt,
+            "title": "DASH Ranged",
+        },
+        "dash-seq": {
+            "stream_mode": "sequential", "bytes": dash_120,
+            "content_length": len(dash_120), "duration_ms": 120000,
+            "accept_ranges": "bytes", "content_type": "audio/mp4", "format": aac_fmt,
+            "title": "DASH Sequential",
         },
         "tail-ranged": {
             "stream_mode": "ranged", "bytes": webm_40_front,
@@ -503,8 +544,10 @@ def main():
         helper.write_text(HELPER_CODE, encoding="utf-8")
         helper.chmod(0o700)
         helper_cfg_path = root / "helper-config.json"
+        resolve_log = root / "resolves.jsonl"
         helper_cfg_path.write_text(json.dumps({
             "port": gateway.server_port,
+            "resolve_log": str(resolve_log),
             "items": {
                 k: {fk: fv for fk, fv in v.items() if fk != "bytes"}
                 for k, v in specs.items()
@@ -542,7 +585,7 @@ def main():
             )
             return env, prof, state_dir
 
-        # 1. Host fetcher: sequential (cues-end, cues-front, no-cues, paced), ranged, tail +1, failures.
+        # 1. Host fetcher: sequential (cues-end, cues-front, no-cues, paced), ranged, DASH MP4, tail +1, past-end, failures.
         env_host, prof_host, state_host = make_env("profile-host", "host")
         with desktop(env_host, root / "host.log"):
             enable_extension(env_host, state_host, helper_cfg)
@@ -551,7 +594,43 @@ def main():
             verify_seek_sequence(env_host, gateway, "seq-no-cues", "host/seq-no-cues", sequential=True)
             verify_seek_sequence(env_host, gateway, "seq-paced", "host/seq-paced", sequential=True)
             verify_seek_sequence(env_host, gateway, "ranged-webm", "host/ranged-webm", sequential=False)
-            print("PASS: host fetcher seeks (sequential cues-end/cues-front/no-cues/paced + ranged)")
+            verify_seek_sequence(env_host, gateway, "dash-seq", "host/dash-seq", sequential=True)
+            print("PASS: host fetcher seeks (sequential cues-end/cues-front/no-cues/paced/dash-seq + ranged)")
+
+            # Seek past end (30000s): single track stops cleanly without extra fetch; 2-track queue advances.
+            with gateway.lock:
+                req_before_past_end = len(gateway.requests)
+            pe_corr = ctl(env_host, "play-extension", EXT, "seq-cues-front")["correlation"]
+            ctl(env_host, "playback-timing", "--correlation", pe_corr, "--wait", "first-audio-rendered",
+                "--timeout", "15000", timeout=20)
+            until(lambda: ctl(env_host, "status")["playback"]["state"] == "playing"
+                  and ctl(env_host, "status")["playback"]["elapsed"] >= 0.3, "past-end single playing")
+            ctl(env_host, "seek", "30000")
+            st_pe = until(
+                lambda: (p if p["state"] == "stopped" else None)
+                if (p := ctl(env_host, "status")["playback"])["state"] != "error"
+                else (_ for _ in ()).throw(AssertionError(f"past-end single entered error: {p}")),
+                "past-end single clean stop",
+                timeout=6.0,
+            )
+            assert not st_pe.get("error_code"), st_pe
+            with gateway.lock:
+                pe_reqs = [r for r in gateway.requests[req_before_past_end:] if r[0] == "seq-cues-front"]
+            assert len(pe_reqs) == 1, f"seek past end triggered extra fetches: {pe_reqs}"
+            ctl(env_host, "play-extension", EXT, "dash-ranged")
+            until(lambda: ctl(env_host, "status")["track"]["title"] == "DASH Ranged"
+                  and ctl(env_host, "status")["playback"]["state"] == "playing", "past-end queue track 1")
+            ctl(env_host, "play-extension", EXT, "next-track-ranged")
+            until(lambda: ctl(env_host, "status")["track"]["title"] == "Prepared Successor Ranged"
+                  and ctl(env_host, "status")["playback"]["state"] == "playing", "past-end queue track 2")
+            ctl(env_host, "prev")
+            until(lambda: ctl(env_host, "status")["track"]["title"] == "DASH Ranged"
+                  and ctl(env_host, "status")["playback"]["state"] == "playing", "past-end back to track 1")
+            ctl(env_host, "seek", "30000")
+            until(lambda: ctl(env_host, "status")["track"]["title"] == "Prepared Successor Ranged"
+                  and ctl(env_host, "status")["playback"]["state"] == "playing",
+                  "past-end queue advance", timeout=10.0)
+            print("PASS: seek past end stops cleanly on last track and advances on multi-track queue")
 
             # Tail seek with prepared +1 (indexed -> gapless handoff)
             a1 = ctl(env_host, "play-extension", EXT, "tail-ranged")["correlation"]
@@ -695,12 +774,56 @@ def main():
                 ctl(env_boot, "playback-timing", "--correlation", fresh, "--wait", "first-audio-rendered",
                     "--timeout", "15000", timeout=20)
                 fresh_rows = stages(env_boot, fresh)
-                assert "durable-start-committed" in fresh_rows and "backend-open" in fresh_rows, fresh_rows
+                commit_chain = (
+                    "durable-start-committed",
+                    "store-observation-done",
+                    "track-presented",
+                    "pipeline-ready",
+                    "backend-open",
+                )
+                for st_name in commit_chain:
+                    assert st_name in fresh_rows and fresh_rows[st_name]["ok"], (
+                        f"Missing commit-to-open stage {st_name}: {list(fresh_rows)}"
+                    )
+                for a, b in zip(commit_chain, commit_chain[1:]):
+                    assert fresh_rows[a]["ms"] <= fresh_rows[b]["ms"], (
+                        f"Commit-to-open stage out of order ({a} > {b}): {fresh_rows[a]} vs {fresh_rows[b]}"
+                    )
                 gap_ms = fresh_rows["backend-open"]["ms"] - fresh_rows["durable-start-committed"]["ms"]
                 assert gap_ms < 500, f"Slow durable-start-committed -> backend-open on populated Core: {gap_ms}ms"
                 print(f"PASS: boot restore at {restored['elapsed']:.1f}s + Play, populated-Core open gap {gap_ms:.1f}ms")
         finally:
             case.doCleanups()
+
+        # 2b. Fragmented DASH MP4 ranged backward seek past evicted 1 MiB sliding buffer (no re-resolve) + pause/play/seek.
+        env_dash, prof_dash, state_dash = make_env("profile-dash-1mb", "host")
+        env_dash["MUZAITEN_STREAM_BUFFER_MB"] = "1"
+        resolve_before = len(resolve_log.read_text().splitlines()) if resolve_log.exists() else 0
+        with desktop(env_dash, root / "dash1mb.log"):
+            enable_extension(env_dash, state_dash, helper_cfg)
+            verify_seek_sequence(env_dash, gateway, "dash-ranged", "host/dash-ranged-1mb", sequential=False, max_seek_s=8.0)
+            ctl(env_dash, "pause")
+            until(lambda: ctl(env_dash, "status")["playback"]["state"] == "paused", "dash paused")
+            ctl(env_dash, "play")
+            until(lambda: ctl(env_dash, "status")["playback"]["state"] == "playing", "dash resumed")
+            t0 = time.monotonic()
+            ctl(env_dash, "seek", "75")
+            st75 = until(
+                lambda: (p if p["state"] == "playing" and 73.5 <= p["elapsed"] <= 83.0 else None)
+                if (p := ctl(env_dash, "status")["playback"])["state"] != "error"
+                else (_ for _ in ()).throw(AssertionError(f"dash seek 75 after pause failed: {p}")),
+                "dash seek 75 after pause",
+                timeout=8.0,
+            )
+            assert time.monotonic() - t0 < 8.0
+            until(lambda: ctl(env_dash, "status")["playback"]["elapsed"] >= st75["elapsed"] + 0.4,
+                  "dash advancing after seek 75", timeout=8.0)
+            dash_resolves = [
+                json.loads(line) for line in resolve_log.read_text().splitlines()[resolve_before:]
+                if json.loads(line)["item"] == "dash-ranged"
+            ]
+            assert len(dash_resolves) == 1, f"Ranged DASH MP4 backward seek re-resolved: {dash_resolves}"
+            print("PASS: fragmented DASH MP4 ranged backward seek past evicted 1 MiB buffer + pause/play/seek")
 
         # 3. GStreamer fallback fetcher witness (MUZAITEN_STREAM_FETCHER=gstreamer).
         env_gst, prof_gst, state_gst = make_env("profile-gst", "gstreamer")
@@ -708,7 +831,8 @@ def main():
             enable_extension(env_gst, state_gst, helper_cfg)
             verify_seek_sequence(env_gst, gateway, "seq-cues-end", "gstreamer/seq-cues-end", sequential=False)
             verify_seek_sequence(env_gst, gateway, "seq-no-cues", "gstreamer/seq-no-cues", sequential=False)
-            print("PASS: gstreamer fallback fetcher seeks (cues-end + no-cues)")
+            verify_seek_sequence(env_gst, gateway, "dash-ranged", "gstreamer/dash-ranged", sequential=False)
+            print("PASS: gstreamer fallback fetcher seeks (cues-end + no-cues + dash-ranged)")
 
 
 if __name__ == "__main__":

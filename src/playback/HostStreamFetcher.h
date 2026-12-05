@@ -112,9 +112,22 @@ public:
     // Validates URL, loopback/direct policy, and expiry without touching the network.
     static bool validateUrlPolicy(QUrl &url, const QString &deliveryKind);
 
+    struct RuntimeHooks {
+        quint64 timingAttempt = 0;
+        int continuationStallTimeoutMs = 2500;
+        std::function<bool()> mayContinue;
+        std::function<void(const char *stage, bool ok)> timingHook;
+        std::function<void(bool ok, const char *reason)> headersHook;
+        std::function<void()> firstBufferHook;
+        std::function<void(bool terminal)> continuationStalled;
+        std::function<void(const QString &reason)> continuationRejected;
+        std::function<void(const QString &message)> fatalError;
+    };
+
     void attachAppsrc(GstElement *appsrc);
     void detachAppsrc();
     void cancel();
+    void rebindRuntimeHooks(RuntimeHooks hooks);
 
     void observeDurationMs(qint64 durationMs);
     void observeBitrateBps(double bytesPerSec);
@@ -123,9 +136,11 @@ public:
     void setSeekInFlight(bool inFlight);
     bool consumeSequentialSeekRejected();
     bool isSequential() const { return m_request.representation.mode == StreamRepresentation::Mode::Sequential; }
+    StreamRepresentation::Mode representationMode() const { return m_request.representation.mode; }
     bool isTimeBuffered(qint64 targetMs, qint64 currentPositionMs = -1) const;
     bool hasOpeningBuffered() const;
-    bool rewindToStartForReattach();
+    bool canRewindToStart() const;
+    bool rewindToStartForReattach(const QByteArray &cachedOpening = {});
     qint64 totalBytesReceived() const;
     QString lastFailureCode() const;
     bool isCancelled() const { return m_cancelled.load(std::memory_order_acquire); }
@@ -149,7 +164,13 @@ private:
     static qint64 monotonicMs();
     qint64 currentWallMs() const;
     bool isExpired() const;
+    bool mayContinueNow() const;
     void emitTimingStage(const char *stage, bool ok);
+    void emitHeadersHook(bool ok, const char *reason = nullptr);
+    void emitFirstBufferHook();
+    void notifyContinuationStalled(bool terminal);
+    bool notifyContinuationRejected(const QString &reason);
+    void notifyFatalError(const QString &message);
     bool setContinuationStateLocked(StreamContinuationState state);
     void notifyContinuationState(StreamContinuationState state) const;
     void notifyReadFinishedOnce();
