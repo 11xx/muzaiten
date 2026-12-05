@@ -67,7 +67,9 @@ trap - EXIT
   driving a process launched in the background.
 - `startup [--wait PHASE]` returns `phases` with each name, monotonic
   milliseconds since exec and success flag. A wait can start before the
-  socket exists. Useful phases include `first_frame`, `storage_ready`,
+  socket exists. The timeout covers acquiring the owner and waiting for the
+  phase. If a runtime command such as `status` reports that the desktop is
+  starting, wait for `runtime_ready` and retry it. Useful phases include `first_frame`, `storage_ready`,
   `queue_restored` and `runtime_ready`.
 - `play-extension EXTENSION ITEM` appends the extension's item and requests
   playback through its normal resolver. The receipt's `correlation` identifies

@@ -3540,10 +3540,20 @@ int main(int argc, char **argv) try
     const auto generation = StoreGeneration::process();
     if (const auto core = generation.selectedCore())
         args.insert(QStringLiteral("store_generation"), QString::fromStdString(core->generationId().text()));
-    const QString serverPath = IpcSocket::serverPath(AppPaths::stateDir(generation.profile(), true));
+    const QString stateDir = AppPaths::stateDir(generation.profile(), true);
+    const QString serverPath = IpcSocket::serverPath(stateDir);
     QLocalSocket socket;
     socket.connectToServer(serverPath);
     if (!socket.waitForConnected(connectTimeoutMs)) {
+        QLocalSocket owner;
+        owner.connectToServer(IpcSocket::controlPath(stateDir));
+        if (owner.waitForConnected(connectTimeoutMs)) {
+            const QString message = QStringLiteral("The desktop is starting. Wait for startup --wait runtime_ready.");
+            if (!json) return fail(message);
+            std::puts(QJsonDocument(QJsonObject{{QStringLiteral("ok"), false},
+                                                {QStringLiteral("error"), message}}).toJson(QJsonDocument::Compact));
+            return 1;
+        }
         return fail(QStringLiteral("cannot connect to %1 (is muzaiten running?)").arg(serverPath));
     }
 

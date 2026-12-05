@@ -168,6 +168,7 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
     if (auto value = snapshot()) return *value;
 
     auto *timer = new QTimer(m_server.requester());
+    timer->setTimerType(Qt::PreciseTimer);
     timer->setSingleShot(true);
     const auto reply = m_server.deferReply([timer] { timer->deleteLater(); });
     const auto finish = [timer, reply](QJsonObject result) {

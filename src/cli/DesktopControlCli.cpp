@@ -141,22 +141,23 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
         }
     }
     if (command == u"ui-state" && (wait || timeout != 5000)) return fail(u"ui state takes no options"_s);
+    QDeadlineTimer deadline(timeout, Qt::PreciseTimer);
     const auto generation = StoreGeneration::process();
     if (const auto core = generation.selectedCore())
         args.insert(u"store_generation"_s, QString::fromStdString(core->generationId().text()));
     const auto path = IpcSocket::controlPath(AppPaths::stateDir(generation.profile(), false));
-    QDeadlineTimer deadline(timeout, Qt::PreciseTimer);
     QLocalSocket socket;
     const bool awaitOwner = wait && (command == u"instance" || command == u"startup");
     QFileSystemWatcher watcher;
     QEventLoop changes;
     QTimer timer;
+    timer.setTimerType(Qt::PreciseTimer);
     timer.setSingleShot(true);
     if (awaitOwner) {
         watcher.addPath(QFileInfo(path).absolutePath());
         QObject::connect(&watcher, &QFileSystemWatcher::directoryChanged, &changes, &QEventLoop::quit);
         QObject::connect(&timer, &QTimer::timeout, &changes, &QEventLoop::quit);
-        timer.start(timeout);
+        timer.start(static_cast<int>(deadline.remainingTime()));
     }
     for (;;) {
         socket.connectToServer(path);

@@ -78,6 +78,26 @@ def main(case):
                MUZAITEN_REFUSE_SECOND_INSTANCE="1")
     env.pop("MUZAITEN_DEMO_SILENT_AUDIO", None)
     trace = directory / "desktop.log"
+    # The phase deadline covers both the missing owner and the runtime opening its stores.
+    with subprocess.Popen([build / "muzaiten", "startup", "--wait", "runtime_ready", "--timeout", "15000", "--json"],
+                          env=env, stdout=subprocess.PIPE) as cold_wait:
+        time.sleep(1.25)
+        assert cold_wait.poll() is None
+        with closing(sqlite3.connect(case.data / "generations" / generation / "core.sqlite")) as busy:
+            busy.execute("PRAGMA locking_mode=EXCLUSIVE")
+            busy.execute("BEGIN EXCLUSIVE")
+            with desktop(dict(env, MUZAITEN_STARTUP_TIMING="1"), trace) as delayed:
+                assert not ctl(env, "instance", "--wait")["startup_complete"]
+                # A connected phase wait must survive a slow storage open as well.
+                with subprocess.Popen([build / "muzaiten", "startup", "--wait", "runtime_ready", "--timeout", "15000", "--json"],
+                                      env=env, stdout=subprocess.PIPE) as phase_wait:
+                    time.sleep(1.1)
+                    busy.rollback()
+                    busy.close()
+                    for waiting in (cold_wait, phase_wait):
+                        output, _ = waiting.communicate(timeout=16)
+                        assert waiting.returncode == 0 and json.loads(output)["ok"], (waiting.args, output, trace.read_text())
+                quit_and_verify(env, delayed)
     with desktop(env, trace) as host:
         identity = ctl(env, "instance", "--wait", "--timeout", "15000")
         assert identity["pid"] == host.pid and identity["null_sink"] and identity["version"], identity
@@ -94,7 +114,10 @@ def main(case):
         activate = subprocess.run([build / "muzaiten", "gui"], env=dict(env, MUZAITEN_REFUSE_SECOND_INSTANCE="0"),
                                   capture_output=True, timeout=5)
         assert activate.returncode == 0 and ctl(env, "instance")["pid"] == host.pid, activate
-        assert not ctl(env, "startup", "--wait", "absent", "--timeout", "60", success=False)["ok"]
+        for options, duration in (([], 5), (["--timeout", "1250"], 1.25)):
+            started = time.monotonic()
+            assert not ctl(env, "startup", "--wait", "absent", *options, success=False)["ok"]
+            assert duration <= time.monotonic() - started < duration + 2
         assert not ctl(env, "playback-timing", "--last", "--wait", "absent", "--timeout", "60", success=False)["ok"]
 
         ctl(env, "extensions", "enable", EXT)
@@ -190,6 +213,8 @@ def main(case):
         writer.execute("BEGIN EXCLUSIVE")
         with desktop(dict(env, MUZAITEN_STARTUP_TIMING="1"), trace) as host:
             assert not ctl(env, "instance", "--wait")["startup_complete"]
+            for command in (("status",), ("extensions", "status")):
+                assert "starting" in ctl(env, *command, success=False)["error"], command
             assert ctl(env, "quit")["requested"]
             writer.rollback()
             writer.close()

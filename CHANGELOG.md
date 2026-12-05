@@ -8,6 +8,8 @@
   desktop state identify the missing protocol or host feature. Helpers can opt
   in to speculative prefetch independently of ordinary playback.
 
+- Runtime commands identify a starting desktop. Startup waits use one precise
+  timeout across owner discovery and the requested phase.
 - Desktop navigation can reopen a tray window and reports failed loads. Portable
   history imports can run while the library is open. UI state and helper
   diagnostics expose fixed codes while the window retains the full notice.
