@@ -56,8 +56,15 @@ def check(binary):
             continue
         assert stages[:len(prefix)] == prefix, records
         if i == 0:
-            network = [stage for stage in stages[len(prefix):] if stage != "network-continuation-progress"]
-            assert network == ["source-headers", "source-first-buffer", "preroll", "first-audio-rendered"], records
+            tail = [stage for stage in stages[len(prefix):] if stage != "network-continuation-progress"]
+            assert "fetcher-open" in tail, records
+            assert "fetcher-first-byte" in tail, records
+            assert "fetcher-low-watermark" in tail, records
+            core = [stage for stage in tail
+                    if stage not in ("fetcher-open", "fetcher-first-byte", "fetcher-low-watermark")]
+            assert core == ["source-headers", "source-first-buffer", "preroll", "first-audio-rendered"], records
+            assert tail.index("fetcher-open") < tail.index("source-headers"), records
+            assert tail.index("source-headers") < tail.index("fetcher-first-byte"), records
         else:
             assert any(r[4] == "0" for r in records), records
             assert all(r[3] != "first-audio-rendered" or r[4] == "0" for r in records), records
@@ -69,7 +76,8 @@ def check_held_body(binary):
     first, retry = (row[3] for row in rows if row[4] == "play-request")
     assert first != retry
     held = [(row[4], row[5]) for row in rows if row[3] == first]
-    assert held[-3:] == [("backend-open", "1"), ("source-headers", "1"), ("source-first-buffer", "0")], held
+    assert held[-4:] == [("backend-open", "1"), ("fetcher-open", "1"),
+                         ("source-headers", "1"), ("source-first-buffer", "0")], held
     assert any(row[3:] == [retry, "first-audio-rendered", "1"] for row in rows), rows
 
 

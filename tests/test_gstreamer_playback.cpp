@@ -88,7 +88,8 @@ public:
                 } else {
                     headers += "200 OK";
                 }
-                socket->write(headers + "\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Length: "
+                socket->write(headers + "\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\n"
+                              "ETag: \"range-v1\"\r\nContent-Length: "
                               + QByteArray::number(last - first + 1) + "\r\nConnection: close\r\n\r\n");
                 if (offsets.size() == 1) {
                     socket->write(m_wav.first(24044));
@@ -114,6 +115,7 @@ public:
     QUrl original, replacement;
     bool grantLease = false;
     QString connectionId;
+    StreamRepresentation representation;
     qint64 now = 1000;
     int resolutions = 0;
     QList<PlaybackSessionEvent> admissions;
@@ -129,6 +131,7 @@ public:
         source.extensionId = QStringLiteral("example.native");
         source.connectionId = connectionId;
         source.expiresAtMs = now + 60000;
+        source.representation = representation;
         if (grantLease) {
             source.lease = {source.extensionId, QString::number(id), track.queueOccurrenceId,
                 connectionId, 0, 1, source.expiresAtMs};
@@ -359,13 +362,21 @@ private slots:
         QFile wav(dir.filePath(QStringLiteral("audio.wav")));
         QVERIFY(writeToneWav(wav.fileName(), 440.0, 30000));
         QVERIFY(wav.open(QIODevice::ReadOnly));
-        RangeAudioServer server(wav.readAll(), seekDelayMs);
+        const QByteArray wavBytes = wav.readAll();
+        RangeAudioServer server(wavBytes, seekDelayMs);
         QVERIFY(server.listen(QHostAddress::LocalHost));
         DelayedServiceResolver resolver;
         resolver.grantLease = true;
         resolver.connectionId = QStringLiteral("fixture-account");
         resolver.original = QUrl(QStringLiteral("http://127.0.0.1:%1/audio").arg(server.serverPort()));
+        resolver.representation = {StreamRepresentation::Mode::Ranged, wavBytes.size(),
+                                   QStringLiteral("\"range-v1\""), {}};
         auto *backend = new GStreamerPlaybackBackend;
+        if (waitBeforeSeekMs > 0) {
+            // Allow the pre-seek stall gap to elapse without auto-reopening so the
+            // seek itself drives the Range request and resets the 10 s progress timer.
+            backend->setContinuationStallTimeoutMs(waitBeforeSeekMs + 4000);
+        }
         PlayerCore player(backend);
         player.setClock([&] { return resolver.now; });
         player.setMediaResolver(&resolver);

@@ -159,10 +159,22 @@ LC_ALL=C sort -s -k2,2n playback.log |
 | `lease-link`, `handle-accepted` | An accepted gateway lease links `attempt-N/lease-<digest>` to the helper's gateway stages. The digest is the first 16 lowercase hex digits of SHA-256 over the UTF-8 protocol lease ID. The player accepts the resolved source for this occurrence. |
 | `durable-start-submitted`, `durable-start-committed` | The player submits the playback start for durable reporting and receives the storage result. These stages apply when the extension requires admission. |
 | `backend-open` | GStreamer begins opening the selected source. |
-| `source-headers`, `source-first-buffer` | The HTTP source reports its response headers and pushes its first encoded buffer. A successful HTTP status is 2xx. |
+| `fetcher-open` | The host stream fetcher validates the network handle policy and starts the HTTP request on its worker thread. |
+| `source-headers`, `source-first-buffer` | The HTTP source reports its response headers and pushes its first encoded buffer into the playback pipeline. A successful HTTP status is 2xx. |
+| `fetcher-first-byte`, `fetcher-low-watermark` | The host stream fetcher receives the first body byte into its memory buffer, then reaches its time-based low watermark (or end of stream). Playback prerolls immediately without waiting for the high watermark. |
+| `network-continuation-progress` | A second body read arrives from the network after the opening bytes, confirming the continuation is making progress independently of decoded playback. |
+| `fetcher-continuation-stalled` | The host stream fetcher detects a stalled or prematurely terminated network continuation while buffered audio may still be playing (recorded with `0`). |
 | `preroll` | The pipeline reaches PAUSED from READY with the first decoded data prepared. |
 | `first-audio-rendered` | The first buffer push returns from the audio sink with an increased render count. This measures software rendering. The sound server and hardware can add latency before the listener hears the sample. |
 | `previous-source-retired` | A previous pipeline finishes closing after a track switch. This stage is recorded for retirements taking at least 100 ms and remains attached to the previous attempt. |
+
+Network extension streams use the host stream fetcher by default, feeding
+GStreamer from a bounded per-stream memory buffer (16 MiB default) driven by
+time-based watermarks. Set `MUZAITEN_STREAM_FETCHER=gstreamer` or
+`MUZAITEN_STREAM_FETCHER=host` (or the `streamFetcher` playback profile field)
+to choose the HTTP fetcher explicitly, and `MUZAITEN_STREAM_BUFFER_MB` (or
+`streamBufferMb`, clamped to 1 to 256 MiB) to override the per-stream buffer
+budget.
 
 Subtract `resolve-dispatch` from `resolve-reply` for resolution time.
 Subtract `handle-accepted` from `backend-open` for host admission and

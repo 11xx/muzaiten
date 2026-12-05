@@ -1018,6 +1018,15 @@ target_compile_features(test_gstreamer_playback PRIVATE cxx_std_26)
 add_test(NAME test_gstreamer_playback COMMAND test_gstreamer_playback)
 set_tests_properties(test_gstreamer_playback PROPERTIES ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
 
+add_executable(test_host_stream_fetcher
+    test_host_stream_fetcher.cpp
+)
+target_include_directories(test_host_stream_fetcher PRIVATE ../src)
+target_link_libraries(test_host_stream_fetcher PRIVATE muzaiten_player muzaiten_playback Qt6::Core Qt6::Network Qt6::Test PkgConfig::GSTREAMER)
+target_compile_features(test_host_stream_fetcher PRIVATE cxx_std_26)
+add_test(NAME test_host_stream_fetcher COMMAND test_host_stream_fetcher)
+set_tests_properties(test_host_stream_fetcher PROPERTIES ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1")
+
 add_executable(test_audio_device_control
     test_audio_device_control.cpp
     AudioDeviceFixtures.h

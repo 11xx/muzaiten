@@ -21,6 +21,15 @@
 
 ### Performance
 
+- Extension network streams use a host-owned stream fetcher with a bounded
+  per-stream memory buffer (16 MiB default) and adaptive time-based watermarks
+  on a dedicated worker thread. Playback starts as soon as preroll can run,
+  in-buffer seeks stay in memory, ranged continuations enforce strict validator
+  checks, sequential out-of-buffer seeks re-resolve without `Range` headers,
+  and stalled continuations surface independently of buffered audio drain.
+  Select `host` or `gstreamer` with `MUZAITEN_STREAM_FETCHER` or the playback
+  profile `streamFetcher` setting.
+
 - Track switches keep desktop controls responsive while the previous stream
   closes. A slow previous-source retirement is visible in playback timing.
 

@@ -813,10 +813,21 @@ on continuation. The host checks all three before joining continuation bytes
 to an opening. A mismatch refuses the join; playback obtains a fresh source
 and seeks by time. Invalid mode or ranged identity refuses the handle with
 `invalid_media_handle`.
+The host fetches network media handles on a dedicated worker thread into a
+bounded in-memory buffer governed by time-based low and high watermarks
+derived from handle hints, container bitrate, and decoder progress. Playback
+begins as soon as preroll can proceed without waiting to fill the high
+watermark, and reading never requests a different rendition or quality. On
+`ranged` handles, the host serves seeks within the retained buffer from memory
+and opens validated `Range` continuations beyond it; on `sequential` handles,
+it never sends `Range`, serves seeks within the retained buffer from memory,
+and re-resolves with a time seek when seeking beyond the buffer.
 The `network-continuation-progress` timing stage records a second network
-source buffer independently of the decoded `first-audio-rendered` stage. A
+source read independently of the decoded `first-audio-rendered` stage. A
 gateway that holds after its first body bytes leaves that continuation stage
-absent while decoded playback can still advance from buffered audio.
+absent while decoded playback can still advance from buffered audio, and the
+host surfaces a stalled continuation promptly via `fetcher-continuation-stalled`
+even while buffered audio remains playable.
 Native DSD output is local-file-only; extension media use
 normal output even when their container is DSD.
 
