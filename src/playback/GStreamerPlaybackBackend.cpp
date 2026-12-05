@@ -482,7 +482,7 @@ void GStreamerPlaybackBackend::startSource(const QUrl &url, State target)
     if (!waitForRetirement(url, target, false)) openPlaybin(url, target);
 }
 
-void GStreamerPlaybackBackend::openPlaybin(const QUrl &url, State target)
+void GStreamerPlaybackBackend::openPlaybin(const QUrl &url, State target, qint64 positionMs)
 {
     m_softPaused = false;
     m_pendingSeekMs = -1;
@@ -491,7 +491,7 @@ void GStreamerPlaybackBackend::openPlaybin(const QUrl &url, State target)
     m_graphActivated = true;
     gst_element_set_state(m_playbin, GST_STATE_READY);
     resetTimeline();
-    if (!loadUri(uriForUrl(url), target)) return;
+    if (!loadUri(uriForUrl(url), target, positionMs)) return;
     m_pollTimer.start();
     if (m_serviceSource) stopReadAhead();
     else startReadAhead(url);
@@ -518,9 +518,12 @@ void GStreamerPlaybackBackend::retirementFinished(bool exclusive)
     if (exclusive) --m_closingExclusive;
     if (!m_waitingStart || !canOpenAfterRetirement(m_waitingStart->native)) return;
     const auto start = *std::exchange(m_waitingStart, std::nullopt);
+    if (!start.native) {
+        openPlaybin(start.url, start.target, std::max<qint64>(0, start.seekMs));
+        return;
+    }
     const auto revision = m_sourceRevision;
-    if (start.native) playDsd(start.url, start.target);
-    else openPlaybin(start.url, start.target);
+    playDsd(start.url, start.target);
     if (start.seekMs >= 0 && revision == m_sourceRevision) seek(start.seekMs);
 }
 
@@ -761,14 +764,10 @@ bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
     m_resumeOnOutput = false;
     applyStreamTarget();
     beginTargetTransition(targetState);
-    if (positionMs > 0
-        && (m_serviceSource || targetState == State::Playing || m_sinkFactory == QStringLiteral("pipewiresink"))) {
+    if (positionMs > 0) {
         queuePositionRestore(positionMs);
     } else {
         gst_element_set_state(m_playbin, targetState == State::Playing ? GST_STATE_PLAYING : GST_STATE_PAUSED);
-        if (targetState == State::Paused && positionMs > 0) {
-            seekPipeline(m_playbin, positionMs);
-        }
     }
     m_pollTimer.start();
     return true;
@@ -1672,12 +1671,12 @@ bool GStreamerPlaybackBackend::sourceStartPending() const
 void GStreamerPlaybackBackend::seek(qint64 positionMs)
 {
     assertRuntimeEntry();
+    if (positionMs > 0) disarmFingerprintCapture();
+    noteTransportRequest();
     if (m_waitingStart) {
         m_waitingStart->seekMs = std::max<qint64>(0, positionMs);
         return;
     }
-    if (positionMs > 0) disarmFingerprintCapture();
-    noteTransportRequest();
     if (m_playbin == nullptr) {
         return;
     }
@@ -1998,6 +1997,7 @@ qint64 GStreamerPlaybackBackend::position() const
 qint64 GStreamerPlaybackBackend::resumePosition() const
 {
     assertRuntimeEntry();
+    if (m_waitingStart && m_waitingStart->seekMs >= 0) return m_waitingStart->seekMs;
     if (m_softPaused) return m_resumePositionMs;
     if (m_queuedSeekMs >= 0) return m_queuedSeekMs;
     if (m_pendingSeekMs >= 0) return m_pendingSeekMs;

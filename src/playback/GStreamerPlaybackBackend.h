@@ -121,7 +121,7 @@ private:
     void rebuildPipeline(bool resetPosition = true);
     void retirePipeline();
     void startSource(const QUrl &url, State target);
-    void openPlaybin(const QUrl &url, State target);
+    void openPlaybin(const QUrl &url, State target, qint64 positionMs = 0);
     bool waitForRetirement(const QUrl &url, State target, bool native);
     bool canOpenAfterRetirement(bool native) const;
     void retirementFinished(bool exclusive);
