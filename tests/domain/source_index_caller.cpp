@@ -3091,6 +3091,10 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
     const QString &mode = {})
 {
     if (!anchor.isEmpty()) {
+        // Startup fills library metadata soon after readiness, and a fill can
+        // replace the placement a selection holds. Finish it before selecting.
+        runtime.caller.post([](AppCore &app) { app.scanService()->pumpMetadataFill(); });
+        runtime.waitIdle();
         runtime.caller.post([anchor](AppCore &app) {
             app.ratingSyncService()->selectTrackForRating(anchor, [&app](Track track, QString error) {
                 if (!error.isEmpty()) {
@@ -3190,6 +3194,24 @@ void useRatingReview(ScanRuntime &runtime, const QString &file, const QString &a
         for (int row = 0; row < table->rowCount(); ++row)
             std::cerr << "Rating review row " << table->item(row, 0)->toolTip().toStdString() << " "
                 << table->item(row, 2)->text().toStdString() << '\n';
+        // A stale selection names the placement the player holds and the current one.
+        const auto describe = [](const Track &track) {
+            if (!track.localFile) return std::string("no local file");
+            return track.localFile->id.toStdString() + " version " + std::to_string(track.localFile->placementVersion);
+        };
+        if (!anchor.isEmpty()) {
+            std::optional<Track> current;
+            runtime.caller.post([anchor, &runtime, &current](AppCore &app) {
+                app.ratingSyncService()->selectTrackForRating(anchor, [&runtime, &current](Track track, QString) {
+                    QMetaObject::invokeMethod(&runtime.caller, [&current, track = std::move(track)] { current = track; },
+                        Qt::QueuedConnection);
+                });
+            });
+            (void)QTest::qWaitFor([&] { return current.has_value(); }, 5000);
+            std::cerr << "Held placement " << describe(runtime.caller.player()->currentTrack())
+                << ", current placement " << (current ? describe(*current) : std::string("unavailable")) << '\n';
+        }
+        for (const auto &notice : runtime.notices) std::cerr << "Runtime notice " << notice.toStdString() << '\n';
         throw std::runtime_error("The requested file and its captured basis were absent in review");
     }
     const auto screenshots = qEnvironmentVariable("MZT_TEST_RATING_SHOTS");
