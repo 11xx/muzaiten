@@ -15,7 +15,7 @@ override MUZAITEN_LASTFM_SHARED_SECRET := $(value MUZAITEN_LASTFM_SHARED_SECRET)
 endif
 -include .env
 
-.PHONY: help configure build rebuild prepare-landing test test-all test-release smoke run dev demo-screens install uninstall clean distclean
+.PHONY: help configure build seed-build rebuild prepare-landing test test-all test-release smoke run dev demo-screens install uninstall clean distclean
 
 BUILD_DIR                  ?= build
 CMAKE                      ?= cmake
@@ -39,6 +39,10 @@ LINKER_TYPE                ?= $(if $(shell command -v mold 2>/dev/null),MOLD,$(i
 # every git worktree share one cache: a new worktree compiles only the files its
 # branch changed. Override: `COMPILER_CACHE=`.
 COMPILER_CACHE             ?= $(shell command -v ccache 2>/dev/null)
+# A seed cache stores file-clonable ccache objects. A fresh configure in each
+# checkout resolves local paths, private headers, flags and generated sources.
+seed_cache = $(abspath $(BUILD_DIR))/.seed-ccache
+cache_options = base_dir=$(CURDIR)$(if $(wildcard $(seed_cache)/.),;cache_dir=$(seed_cache);file_clone=true;hard_link=false)
 QT_QPA_PLATFORM            ?= offscreen
 MUZAITEN_LASTFM_API_KEY    ?=
 MUZAITEN_LASTFM_SHARED_SECRET ?=
@@ -76,6 +80,7 @@ help:
 		'Targets:' \
 		'  make configure  Configure the CMake build directory' \
 		'  make build      Configure and build the project' \
+		'  make seed-build [FROM=build-path]  Build a reusable seed or start from one' \
 		'  make test       Prepare and verify the landing witnesses' \
 		'  make test-all   Run all retained CTests for a full build' \
 		'  make test-release  Verify package, compatibility, and file-publication checks' \
@@ -136,7 +141,7 @@ configure:
 		$(if $(NINJA),-DCMAKE_MAKE_PROGRAM="$(NINJA)") \
 		$(if $(CMAKE_BUILD_TYPE),-DCMAKE_BUILD_TYPE="$(CMAKE_BUILD_TYPE)") \
 		$(if $(LINKER_TYPE),-DCMAKE_LINKER_TYPE="$(LINKER_TYPE)") \
-		-DCMAKE_CXX_COMPILER_LAUNCHER="$(if $(COMPILER_CACHE),$(COMPILER_CACHE);base_dir=$(CURDIR))"
+		-DCMAKE_CXX_COMPILER_LAUNCHER="$(if $(COMPILER_CACHE),$(COMPILER_CACHE);$(cache_options))"
 
 # Configure leaves a marker behind when the compiler, Qt, or a packaged
 # dependency differs from the recorded fingerprint; the objects may predate
@@ -154,6 +159,12 @@ build prepare-landing: configure
 		env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET \
 			$(CMAKE) --build $(BUILD_DIR) $(BUILD_TARGETS); \
 	fi
+
+seed-build: export MUZAITEN_SEED_COMPILER_CACHE := $(COMPILER_CACHE)
+seed-build:
+	@python3 tools/seed-build prepare "$(BUILD_DIR)" $(if $(FROM),"$(FROM)")
+	@$(MAKE) build
+	@python3 tools/seed-build share "$(BUILD_DIR)" $(if $(FROM),"$(FROM)")
 
 rebuild: clean build
 

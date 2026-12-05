@@ -46,6 +46,30 @@ startup, runtime readiness, scan, and extension playback points. Each process
 must exit successfully with saved playback and queue state intact. Run the
 standalone driver with `--iterations 50` for 50 exits per quit path.
 
+### Seeding worktree builds
+
+In a source checkout, `make seed-build` builds a portable compiler cache
+alongside the native outputs. In another worktree on the same reflink-capable
+filesystem, pass the source build directory to the same target.
+
+```sh
+make seed-build FROM=/path/to/source-checkout/build
+```
+
+The destination configures its own CMake and Ninja files. It clones the
+portable cache with copy-on-write and ccache checks each compilation against
+the destination's sources, headers, compiler and options. Unchanged objects
+share disk extents. Generated headers and build credentials come from the
+destination. Subsequent `make build` invocations use its local cache.
+
+A normal `make build` directory also works as a source. With this input the
+destination builds through its usual compiler cache. After linking, the
+filesystem shares matching ranges of objects, archives and executables. Allow
+space for the linker outputs while the build is running. On
+filesystems without reflinks, the target completes a normal build. `du` counts
+shared extents for each file. On btrfs, `btrfs filesystem du` also reports
+exclusive space.
+
 ### Streaming playback timing
 
 The `test_playback_timing` CTest captures a mock extension through the

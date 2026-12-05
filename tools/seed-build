@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Build with a reflinked compiler cache and share identical native outputs."""
+
+import argparse
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+
+
+def prepare(build, source):
+    if source is not None:
+        query = build / ".cmake/api/v1/query/client-muzaiten-seed/codemodel-v2"
+        query.parent.mkdir(parents=True, exist_ok=True)
+        query.touch()
+    cache = build / ".seed-ccache"
+    if cache.is_dir():
+        return
+    with tempfile.TemporaryDirectory(prefix=".seed-", dir=build) as temp:
+        staging = Path(temp)
+        probe = staging / "probe"
+        probe.write_bytes(b"reflink")
+        if subprocess.run(["cp", "--reflink=always", probe, staging / "clone"],
+                          stderr=subprocess.DEVNULL).returncode:
+            print("Reflinks unavailable. Using the normal build.", flush=True)
+            return
+        if not os.environ.get("MUZAITEN_SEED_COMPILER_CACHE"):
+            return
+        if source is None:
+            cache.mkdir(exist_ok=True)
+        elif (source / cache.name).is_dir():
+            clone = staging / "cache"
+            clone.mkdir()
+            # Only ccache's hexadecimal buckets carry compiler results.
+            # The donor's configuration and temporary files belong to its checkout.
+            buckets = [p for p in (source / cache.name).iterdir()
+                       if len(p.name) == 1 and p.name in "0123456789abcdef" and p.is_dir() and not p.is_symlink()]
+            if buckets and subprocess.run(["cp", "-R", "--reflink=always", "--", *buckets, clone]).returncode:
+                print("Source cache could not be cloned. Using the normal build.", flush=True)
+                return
+            try:
+                clone.rename(cache)
+            except OSError as error:
+                if error.errno not in {errno.EEXIST, errno.ENOTEMPTY} or not cache.is_dir():
+                    raise
+
+
+# linux/fs.h, struct file_dedupe_range followed by one file_dedupe_range_info.
+# The filesystem verifies both ranges before it shares their blocks. Even a
+# donor rebuilt concurrently cannot substitute different bytes in a recipient.
+FIDEDUPERANGE = 0xC0189436
+DEDUPE_RANGE = struct.Struct("=QQHHIqQQiI")
+
+
+def share_file(source, dest):
+    with source.open("rb") as src, dest.open("rb+") as dst:
+        size = os.fstat(dst.fileno()).st_size
+        if os.fstat(src.fileno()).st_size != size:
+            return 0
+        shared = 0
+        for offset in range(0, size, 16 << 20):
+            length = min(size - offset, 16 << 20)
+            data = DEDUPE_RANGE.pack(offset, length, 1, 0, 0, dst.fileno(), offset, 0, 0, 0)
+            result = DEDUPE_RANGE.unpack(fcntl.ioctl(src.fileno(), FIDEDUPERANGE, data))
+            copied, status = result[-3:-1]
+            if status < 0:
+                raise OSError(-status, os.strerror(-status))
+            shared += copied
+        return shared
+
+
+def build_outputs(build):
+    commands = build / "compile_commands.json"
+    if commands.is_file():
+        for entry in json.loads(commands.read_text()):
+            yield Path(entry["directory"]) / entry["output"]
+
+    reply = build / ".cmake/api/v1/reply"
+    index = json.loads(max(reply.glob("index-*.json")).read_text())
+    model = index["reply"]["client-muzaiten-seed"]["codemodel-v2"]["jsonFile"]
+    for config in json.loads((reply / model).read_text())["configurations"]:
+        for target in config["targets"]:
+            description = json.loads((reply / target["jsonFile"]).read_text())
+            for artifact in description.get("artifacts", []):
+                yield build / artifact["path"]
+
+
+def share_outputs(source, build):
+    shared = 0
+    for dest in sorted(set(build_outputs(build))):
+        if dest.is_symlink() or not dest.is_file() or not dest.resolve().is_relative_to(build):
+            continue
+        donor = source / dest.relative_to(build)
+        if not donor.is_file() or not donor.resolve().is_relative_to(source):
+            continue
+        try:
+            shared += share_file(donor, dest)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            if error.errno in {errno.EINVAL, errno.EPERM, errno.EACCES}:
+                continue
+            if error.errno not in {errno.EXDEV, errno.EOPNOTSUPP, errno.ENOTTY}:
+                raise
+            print("Filesystem cannot share file ranges. The completed build is usable.")
+            return
+    print(f"Verified and shared {shared:,} bytes of native build outputs.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=["prepare", "share"])
+    parser.add_argument("build", type=Path)
+    parser.add_argument("source", type=Path, nargs="?")
+    args = parser.parse_args()
+    build = args.build.resolve()
+    source = args.source.resolve() if args.source else None
+    if source:
+        if source == build or source in build.parents or build in source.parents:
+            parser.error("source and destination must be separate build directories")
+        info = source / "CMakeCache.txt"
+        if not info.is_file() or "CMAKE_PROJECT_NAME:STATIC=muzaiten" not in info.read_text().splitlines():
+            parser.error("FROM must name a configured Muzaiten build directory")
+    if args.operation == "prepare":
+        build.mkdir(parents=True, exist_ok=True)
+        prepare(build, source)
+    elif source:
+        share_outputs(source, build)
+
+
+if __name__ == "__main__":
+    main()
