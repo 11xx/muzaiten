@@ -508,11 +508,10 @@ Async::RequestId ExtensionMediaResolver::checkLease(const MediaLease &lease, Che
     return 0;
 }
 
-bool ExtensionMediaResolver::promoteLease(MediaLease &lease)
+bool ExtensionMediaResolver::promoteSource(PlayableSource &source)
 {
-    if (!lease.valid() || !lease.speculative) return true;
-    if (!m_hooks.promoteLease || !m_hooks.promoteLease(lease)) return false;
-    lease.speculative = false;
+    if (!sourceIsCurrent(source) || !m_hooks.promoteSource || !m_hooks.promoteSource(source)) return false;
+    source.lease.speculative = false;
     return true;
 }
 

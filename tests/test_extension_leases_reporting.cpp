@@ -847,10 +847,13 @@ void ExtensionLeasesReportingTest::speculativeCapacityAndPushback()
     auto prepared = resolve(multi, ResolvePurpose::PrepareNext, u"promoted"_s);
     QVERIFY(prepared && prepared->ok());
     auto &resolver = fx.host->resolver();
-    QVERIFY(resolver.promoteLease(prepared->value->lease));
+    const auto adoptedRead = resolver.beginRead(*prepared->value, true);
+    QVERIFY(adoptedRead);
+    QVERIFY(resolver.promoteSource(*prepared->value));
     QVERIFY(!prepared->value->lease.speculative);
     auto read = resolver.beginRead(*prepared->value, true);
     QVERIFY(read);
+    resolver.endRead(multi, *adoptedRead);
     auto nextPlay = resolve(multi, ResolvePurpose::Play, u"other-occurrence"_s);
     QVERIFY(nextPlay && nextPlay->ok());
     QVERIFY(resolver.sourceIsCurrent(*prepared->value));

@@ -291,6 +291,9 @@ public:
         QHash<Async::RequestId, QString> pendingLeaseResolves;
         struct ReadReservation {
             QString account;
+            QString occurrence;
+            QString leaseId;
+            quint64 generation;
             bool speculative;
         };
         QHash<quint64, ReadReservation> readReservations;
@@ -527,14 +530,22 @@ public:
                   return held != entry->leases.cend() && held->occurrenceId == source.lease.occurrenceId;
               },
               .registerLease = [this](const MediaLease &lease) { return registerLease(lease); },
-              .promoteLease = [this](const MediaLease &lease) {
-                  auto *entry = find(lease.extensionId);
-                  if (!entry || !live(*entry, lease.processGeneration)) return false;
-                  auto it = entry->leases.find(lease.leaseId);
-                  if (it == entry->leases.end() || it->occurrenceId != lease.occurrenceId
-                      || it->connectionId != lease.connectionId || it->connectionGeneration != lease.connectionGeneration)
-                      return false;
-                  it->speculative = false;
+              .promoteSource = [this](const PlayableSource &source) {
+                  auto *entry = find(source.extensionId);
+                  if (!entry || !live(*entry, source.processGeneration)) return false;
+                  const auto &lease = source.lease;
+                  if (lease.valid()) {
+                      auto held = entry->leases.find(lease.leaseId);
+                      if (held == entry->leases.end() || held->occurrenceId != lease.occurrenceId
+                          || held->connectionId != lease.connectionId || held->connectionGeneration != lease.connectionGeneration)
+                          return false;
+                      held->speculative = false;
+                  }
+                  for (auto &read : entry->readReservations) {
+                      if (read.account == source.connectionId && read.occurrence == source.queueOccurrenceId
+                          && read.leaseId == lease.leaseId && read.generation == source.processGeneration)
+                          read.speculative = false;
+                  }
                   return true;
               },
               .releaseLease = [this](const MediaLease &lease) { releaseLease(lease); },
@@ -1093,7 +1104,8 @@ public:
                 return std::nullopt;
         }
         const auto token = ++nextRequest;
-        entry->readReservations.insert(token, {source.connectionId, speculative});
+        entry->readReservations.insert(token, {source.connectionId, source.queueOccurrenceId,
+            source.lease.leaseId, source.processGeneration, speculative});
         return token;
     }
     void endRead(const QString &extensionId, quint64 reservation)

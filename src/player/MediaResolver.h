@@ -230,7 +230,7 @@ public:
         }
         return 0;
     }
-    virtual bool promoteLease(MediaLease &lease) { lease.speculative = false; return true; }
+    virtual bool promoteSource(PlayableSource &source) { source.lease.speculative = false; return true; }
     virtual void releaseLease(const MediaLease &lease) { Q_UNUSED(lease); }
     virtual std::optional<quint64> beginRead(const PlayableSource &source, bool speculative)
     {

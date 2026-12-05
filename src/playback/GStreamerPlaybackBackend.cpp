@@ -1339,7 +1339,7 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
 void GStreamerPlaybackBackend::resume()
 {
     assertRuntimeEntry();
-    PlaybackTiming::mark(m_currentTimingAttempt, "resume-request");
+    if (state() == State::Paused) PlaybackTiming::mark(m_currentTimingAttempt, "resume-request");
     if (m_waitingStart) {
         m_waitingStart->target = State::Playing;
         updateState(State::Buffering);

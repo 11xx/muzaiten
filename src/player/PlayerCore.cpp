@@ -1192,7 +1192,7 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
         && m_mediaResolver && m_mediaResolver->sourceIsCurrent(m_preparedSource)
         && m_backend->preparedServiceOpeningUsable(m_preparedSource.url,
             makeServiceStreamInfo(track, m_preparedSource, false).openingKey)
-        && m_mediaResolver->promoteLease(m_preparedSource.lease)) {
+        && m_mediaResolver->promoteSource(m_preparedSource)) {
         checked = std::exchange(m_preparedSource, {});
     }
     if (checked.url.isEmpty() && purpose == ResolvePurpose::Play
@@ -1202,7 +1202,7 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
         && m_mediaResolver && m_mediaResolver->sourceIsCurrent(m_bootSource)
         && m_backend->preparedServiceOpeningUsable(m_bootSource.url,
             makeServiceStreamInfo(track, m_bootSource, false).openingKey)
-        && m_mediaResolver->promoteLease(m_bootSource.lease)) {
+        && m_mediaResolver->promoteSource(m_bootSource)) {
         checked = std::exchange(m_bootSource, {});
         releaseBootPrefetch(true);
     } else if (!m_bootOccurrenceId.isEmpty()) {
@@ -3348,10 +3348,8 @@ void PlayerCore::prepareNext()
                 guard->m_preparedSource = *result.value;
                 guard->m_preparedLeaseInvalidated = false;
                 const auto reservation = resolver->beginRead(guard->m_preparedSource, true);
-                if (!reservation) {
-                    guard->releasePreparedLease();
-                    return;
-                }
+                // The prepared lease can still be checked at advance when no reader is available.
+                if (!reservation) return;
                 auto info = makeServiceStreamInfo(candidate, guard->m_preparedSource, false);
                 guard->m_preparedOpeningKey = info.openingKey;
                 guard->m_activeReadReservations.insert(*reservation, info.extensionId);
