@@ -66,7 +66,9 @@ def main():
             child.terminate()
             break
     code = child.wait()
-    sys.exit(128 - code if code < 0 else code)
+    # Every relayed line is already flushed. Exiting without interpreter
+    # finalization leaves the host relay thread blocked on stdin.
+    os._exit(128 - code if code < 0 else code)
 
 
 if __name__ == "__main__":
