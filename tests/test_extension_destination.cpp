@@ -306,6 +306,31 @@ bool waitForArtworkBudget(NavigationFixture &runtime, qint64 budget = 0)
 class ExtensionDestinationTest final : public QObject {
     Q_OBJECT
     QByteArray savedRoot;
+
+    // Why a cover is not showing: the visible page, each outstanding
+    // rendition job, and each cover the view has or has not requested.
+    static QString coverState(const ExtensionCatalogueView *view)
+    {
+        QStringList state{u"page=%1 visible=%2 jobs=%3"_s.arg(
+            view->m_stack->currentWidget() == view->m_detail ? u"detail"_s : u"page"_s)
+            .arg(view->isVisible()).arg(view->m_coverJobs.size())};
+        for (const auto &job : view->m_coverJobs)
+            state << u"job detail=%1 index=%2 serial=%3"_s.arg(job.detail).arg(job.index).arg(job.serial);
+        for (const auto *surface : {&view->m_pageCovers, &view->m_detailCovers}) {
+            for (const auto &cover : surface->covers) {
+                QStringList targets;
+                for (const auto &target : cover.targets)
+                    targets << (target.label ? u"label %1x%2 visible=%3 exposed=%4"_s.arg(target.label->width())
+                                    .arg(target.label->height()).arg(target.label->isVisible())
+                                    .arg(!target.label->visibleRegion().isEmpty()) : u"row"_s);
+                state << u"%1 cover serial=%2 ref=%3 size=%4 requested=%5 [%6]"_s.arg(
+                    surface == &view->m_detailCovers ? u"detail"_s : u"page"_s).arg(surface->serial)
+                    .arg(cover.descriptor.ref).arg(int(cover.size)).arg(cover.requested).arg(targets.join(u", "_s));
+            }
+        }
+        return state.join(u"\n"_s);
+    }
+
 private slots:
     void init() { savedRoot = qgetenv("MUZAITEN_STATE_ROOT"); }
     void cleanup() { qputenv("MUZAITEN_STATE_ROOT", savedRoot); }
@@ -1113,7 +1138,9 @@ private slots:
         QTRY_COMPARE(center(rowImage(view, 1)), red);
         QTRY_COMPARE(labelledCover(view, 96), red);
         QCOMPARE(fixture.traffic(amber).count(u"fetch:shared"_s), persist ? 3 : 4);
-        QCOMPARE(cachedCovers(dbPath), persist ? 5 : mode == u"unusable"_s ? -1 : 0);
+        // A shown cover is admitted to the cache by its worker afterwards.
+        if (persist) QTRY_COMPARE(cachedCovers(dbPath), 5);
+        else QCOMPARE(cachedCovers(dbPath), mode == u"unusable"_s ? -1 : 0);
         qInfo("Cache %s: %d shared fetches, %d extension rows", qPrintable(mode),
               int(fixture.traffic(amber).count(u"fetch:shared"_s)), cachedCovers(dbPath));
         if (persist) {
@@ -1170,7 +1197,8 @@ private slots:
         auto *list = results(view);
         list->setCurrentRow(1);
         press(list, Qt::Key_Return);
-        QTRY_COMPARE(labelledCover(view, 192), red);
+        QVERIFY2(QTest::qWaitFor([&] { return labelledCover(view, 192) == red; }),
+                 qPrintable(coverState(view) + u"\ntraffic: "_s + fixture.traffic(amber).join(u" "_s)));
         QVERIFY(containsText(view, u"Exact selected edition"_s));
         QCOMPARE(fixture.traffic(amber).count(u"detail:cover-1"_s), 1);
         QCOMPARE(fixture.traffic(amber).count(u"removed:shared"_s), 3);
