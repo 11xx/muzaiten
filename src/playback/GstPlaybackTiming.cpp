@@ -111,57 +111,62 @@ struct GstPlaybackTiming::Observation {
         }
     }
 
-    static guint64 renderCount(GstElement *sink)
-    {
-        GstStructure *stats = gst_base_sink_get_stats(GST_BASE_SINK(sink));
-        guint64 rendered = 0;
-        gst_structure_get_uint64(stats, "rendered", &rendered);
-        gst_structure_free(stats);
-        return rendered;
-    }
-
-    // A sink-pad buffer probe runs before preroll and clock synchronization.
-    // Its peer becomes idle after the push returns from the sink's render method.
     static GstPadProbeReturn sinkBuffer(GstPad *pad, GstPadProbeInfo *info, gpointer data)
     {
         const auto &obs = *static_cast<Ref *>(data);
-        if (!obs->watchSink.load(std::memory_order_relaxed) || !hasBytes(info)) return GST_PAD_PROBE_OK;
-        auto *target = GST_PAD(gst_object_ref(pad));
-        while (target && GST_IS_GHOST_PAD(target)) {
-            auto *child = gst_ghost_pad_get_target(GST_GHOST_PAD(target));
-            gst_object_unref(target);
-            target = child;
-        }
-        if (!target) return GST_PAD_PROBE_OK;
-        auto *sink = gst_pad_get_parent_element(target);
-        gst_object_unref(target);
-        if (!sink) return GST_PAD_PROBE_OK;
-        auto *peer = gst_pad_get_peer(pad);
-        if (!peer || !GST_IS_BASE_SINK(sink)) {
-            if (peer) gst_object_unref(peer);
-            gst_object_unref(sink);
-            return GST_PAD_PROBE_OK;
-        }
-        struct Push {
-            Ref obs;
-            GstElement *sink;
-            guint64 before;
-            ~Push() { gst_object_unref(sink); }
-        };
-        auto *pending = new Push{obs, sink, renderCount(sink)};
-        gst_pad_add_probe(peer, GST_PAD_PROBE_TYPE_IDLE,
-            +[](GstPad *, GstPadProbeInfo *, gpointer context) {
-                const auto &push = *static_cast<Push *>(context);
-                GST_OBJECT_LOCK(push.sink);
-                const bool playing = GST_STATE(push.sink) == GST_STATE_PLAYING;
-                GST_OBJECT_UNLOCK(push.sink);
-                if (playing && renderCount(push.sink) > push.before) push.obs->mark(Rendered);
-                return GST_PAD_PROBE_REMOVE;
-            }, pending, +[](gpointer context) { delete static_cast<Push *>(context); });
-        gst_object_unref(peer);
+        if (obs->watchSink.load(std::memory_order_relaxed) && hasBytes(info))
+            afterRendered(pad, [obs] { obs->mark(Rendered); });
         return GST_PAD_PROBE_OK;
     }
 };
+
+static guint64 renderCount(GstElement *sink)
+{
+    GstStructure *stats = gst_base_sink_get_stats(GST_BASE_SINK(sink));
+    guint64 rendered = 0;
+    gst_structure_get_uint64(stats, "rendered", &rendered);
+    gst_structure_free(stats);
+    return rendered;
+}
+
+// A sink-pad buffer probe runs before preroll and clock synchronization.
+// Its peer becomes idle after the push returns from the sink's render method.
+void GstPlaybackTiming::afterRendered(GstPad *pad, std::function<void()> rendered)
+{
+    auto *target = GST_PAD(gst_object_ref(pad));
+    while (target && GST_IS_GHOST_PAD(target)) {
+        auto *child = gst_ghost_pad_get_target(GST_GHOST_PAD(target));
+        gst_object_unref(target);
+        target = child;
+    }
+    if (!target) return;
+    auto *sink = gst_pad_get_parent_element(target);
+    gst_object_unref(target);
+    if (!sink) return;
+    auto *peer = gst_pad_get_peer(pad);
+    if (!peer || !GST_IS_BASE_SINK(sink)) {
+        if (peer) gst_object_unref(peer);
+        gst_object_unref(sink);
+        return;
+    }
+    struct Push {
+        std::function<void()> rendered;
+        GstElement *sink;
+        guint64 before;
+        ~Push() { gst_object_unref(sink); }
+    };
+    auto *pending = new Push{std::move(rendered), sink, renderCount(sink)};
+    gst_pad_add_probe(peer, GST_PAD_PROBE_TYPE_IDLE,
+        +[](GstPad *, GstPadProbeInfo *, gpointer context) {
+            const auto &push = *static_cast<Push *>(context);
+            GST_OBJECT_LOCK(push.sink);
+            const bool playing = GST_STATE(push.sink) == GST_STATE_PLAYING;
+            GST_OBJECT_UNLOCK(push.sink);
+            if (playing && renderCount(push.sink) > push.before) push.rendered();
+            return GST_PAD_PROBE_REMOVE;
+        }, pending, +[](gpointer context) { delete static_cast<Push *>(context); });
+    gst_object_unref(peer);
+}
 
 GstPlaybackTiming::GstPlaybackTiming(quint64 attempt, GstElement *pipeline, GstElement *sink, bool network,
                                      std::function<void(quint64)> rendered)

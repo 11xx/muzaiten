@@ -214,6 +214,13 @@ class E1bFixture:
         if item in {"track-gateway", "native-http", "native-redirect", "native-delayed"}:
             handle["delivery_kind"] = "loopback-gateway"
 
+        if item in {"boundary-first", "boundary-second", "boundary-third"}:
+            config = json.loads((self.state_dir / "boundary.json").read_text())
+            handle.update(url=f"http://127.0.0.1:{config['port']}/{item}", delivery_kind="loopback-gateway",
+                          stream_mode="ranged", etag=f'"{item}"', content_length=config[item])
+            if purpose == "prepare-next" and config.get("short_lease"):
+                handle["expires_at_ms"] = now_ms + 32000
+
         omit_scope = self.fault == "missing-connection" or item == "collide-missing-connection"
         result = {
             **({} if omit_scope else self.scope_fields()),

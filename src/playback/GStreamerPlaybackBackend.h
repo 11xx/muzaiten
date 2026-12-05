@@ -38,6 +38,9 @@ public:
     void setTimingAttempt(quint64 attempt) override { m_nextTimingAttempt = attempt; }
     void play(const QUrl &url) override;
     void loadPaused(const QUrl &url) override;
+    bool canArmServiceHandoff() const override;
+    bool armServiceHandoff(quint64 generation, quint64 attempt) override;
+    void withdrawServiceHandoff() override;
     void prepareNext(const QUrl &url) override;
     void setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl) override;
     void setServiceStreamInfo(const QUrl &resolvedUrl, const ServiceStreamInfo &info) override;
@@ -137,6 +140,11 @@ private:
     int m_closingExclusive = 0;
     bool m_graphActivated = false;
     bool m_graphExclusive = false;
+    struct ServiceHandoff;
+    std::shared_ptr<ServiceHandoff> m_serviceHandoff;
+    std::unique_ptr<HostStreamFetcher> m_drainingServiceFetcher;
+    void commitServiceHandoff(std::shared_ptr<ServiceHandoff> handoff);
+    void adoptPreparedFetcher();
     struct GraphCallbacks;
     std::shared_ptr<GraphCallbacks> m_callbacks;
     bool configureSink();

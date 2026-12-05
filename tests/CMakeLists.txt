@@ -139,6 +139,10 @@ foreach(mode IN ITEMS boot-only boot-mid boot-paused-zero quit-during-retirement
     add_test(NAME test_extension_switch_${mode} COMMAND "${Python3_EXECUTABLE}" -IB
         "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_switch_stall.py" "${CMAKE_BINARY_DIR}" "--${mode}")
 endforeach()
+foreach(mode IN ITEMS boundary local stop skip seek queue commit lease chain claimed)
+    add_test(NAME test_extension_service_gapless_${mode} COMMAND "${Python3_EXECUTABLE}" -IB
+        "${CMAKE_CURRENT_SOURCE_DIR}/check_service_gapless.py" "${CMAKE_BINARY_DIR}" ${mode})
+endforeach()
 add_test(NAME test_extension_switch_stall COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_switch_stall.py" "${CMAKE_BINARY_DIR}")
 set_tests_properties(test_extension_switch_stall PROPERTIES TIMEOUT 30)

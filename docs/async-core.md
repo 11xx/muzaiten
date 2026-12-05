@@ -27,6 +27,17 @@ its own generation and occurrence guard. Stream leases must extend more than
 at the boundary. Playback session events carry an occurrence ID and a
 runtime-local session generation.
 
+During the last eight seconds of shared PCM playback, the runtime can arm
+a usable prepared extension source. A reporting provider's start must commit
+before arming. Its pending session has its own identity while the outgoing
+session continues to collect position and listening time. The streaming
+callback claims the published generation and gives playbin its private
+appsrc URI. Each appsrc and its byte-seek probe retain their own reader.
+A transport or queue mutation withdraws the generation or observes its
+claim before changing playback. An unused committed start ends as replaced
+with zero audible time. Without an armed successor, end of stream starts
+the next occurrence through the ordinary admission path.
+
 Library readers and writers own separate connections on their workers.
 Results cross the boundary as values with a request identity and generation.
 A superseded query cannot replace a newer view, and callbacks cannot outlive

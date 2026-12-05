@@ -219,7 +219,18 @@ void PlaybackSessionTracker::gapless(const Track &track, const QJsonObject &cont
     gapless(track, source, sessionGeneration);
 }
 
-void PlaybackSessionTracker::gapless(const Track &track, const PlayableSource &source, quint64 sessionGeneration)
+PlaybackSessionEvent PlaybackSessionTracker::prepareGaplessStart(
+    const Track &track, const PlayableSource &source, quint64 generation) const
+{
+    PlaybackSessionTracker successor;
+    successor.stage(track, source, false, generation);
+    successor.m_event.prospectiveStart = true;
+    successor.m_event.gaplessFrom = currentSessionId();
+    return successor.prepareDurableStart();
+}
+
+void PlaybackSessionTracker::gapless(const Track &track, const PlayableSource &source, quint64 sessionGeneration,
+                                     const PlaybackSessionEvent *admitted)
 {
     const QString previous = m_started ? m_event.sessionId : QString();
     const qint64 prevPosition = std::max(m_lastPosition, m_event.positionMs);
@@ -229,7 +240,13 @@ void PlaybackSessionTracker::gapless(const Track &track, const PlayableSource &s
     m_awaitingGaplessBaseline = true;
     m_gaplessElapsed.start();
     m_lastPosition = -1;
-    begin(previous);
+    if (admitted) {
+        m_event = *admitted;
+        m_started = true;
+        publishDurableStart(*admitted);
+    } else {
+        begin(previous);
+    }
 }
 
 void PlaybackSessionTracker::recordResolveFailed(const Track &track, const QString &errorCode,

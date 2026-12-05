@@ -423,6 +423,9 @@ private:
     void cancelDeeperPrefetch();
     void startDeeperPrefetch(int depth);
     void revalidatePreparedLease();
+    bool serviceHandoffEligible() const;
+    void maybeArmServiceHandoff();
+    void disarmServiceHandoff(const char *reason);
     qint64 seekPosition() const;
     void revalidateAndResumeActive(qint64 resumePositionMs, bool playing);
     bool canOpenServiceSource(const QUrl &url) const;
@@ -569,6 +572,14 @@ private:
     // Set while m_preparedNext may still serve the boundary it was decided for.
     std::optional<DecisionContext> m_preparedContext;
     quint64 m_prepareNextGeneration = 0;
+    struct ServiceHandoff {
+        quint64 generation;
+        quint64 attempt;
+        std::optional<PlaybackSessionEvent> admitted;
+    };
+    std::optional<ServiceHandoff> m_serviceHandoff;
+    quint64 m_handoffGeneration = 0;
+    bool m_handoffRefused = false;
     // Counts structural queue changes (queueChanged / queueReset).
     quint64 m_queueRevision = 1;
     // Counts full queue replacements (resetQueue).

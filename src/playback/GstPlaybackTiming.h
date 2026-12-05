@@ -35,6 +35,7 @@ public:
     GstPlaybackTiming(const GstPlaybackTiming &) = delete;
     GstPlaybackTiming &operator=(const GstPlaybackTiming &) = delete;
 
+    static void afterRendered(GstPad *pad, std::function<void()> rendered);
     Handle handle() const { return Handle(m_observation); }
     void markSourceHeaders(bool ok = true);
     void markSourceFirstBuffer(bool ok = true);

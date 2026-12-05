@@ -114,6 +114,10 @@ public:
         Q_UNUSED(resolvedUrl);
         Q_UNUSED(info);
     }
+    virtual bool canArmServiceHandoff() const { return false; }
+    virtual bool armServiceHandoff(quint64, quint64) { return false; }
+    // A claimed handoff publishes preparedTrackStarted synchronously before a mutation.
+    virtual void withdrawServiceHandoff() {}
     virtual void prepareServiceOpening(const QUrl &, const ServiceStreamInfo &info, bool)
     {
         if (info.readFinished) info.readFinished();
@@ -242,6 +246,7 @@ signals:
     void durationChanged(qint64 durationMs);
     void aboutToNeedNext();
     void preparedTrackStarted();
+    void serviceHandoffInterrupted(const char *reason);
     void finished();
     void errorOccurred(QString message);
     void serviceDeliveryStalled(bool started);

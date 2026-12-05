@@ -15,7 +15,9 @@ public:
     void stage(const Track &track, const QJsonObject &context, bool userInitiated, quint64 sessionGeneration = 0);
     void stage(const Track &track, const PlayableSource &source, bool userInitiated, quint64 sessionGeneration = 0);
     void gapless(const Track &track, const QJsonObject &context, quint64 sessionGeneration = 0);
-    void gapless(const Track &track, const PlayableSource &source, quint64 sessionGeneration = 0);
+    PlaybackSessionEvent prepareGaplessStart(const Track &, const PlayableSource &, quint64 generation) const;
+    void gapless(const Track &track, const PlayableSource &source, quint64 sessionGeneration = 0,
+                 const PlaybackSessionEvent *admitted = nullptr);
     void recordResolveFailed(const Track &track, const QString &errorCode, const MediaRendition &requestedRendition,
                              const QString &connectionId, qint64 connectionGeneration,
                              bool userInitiated, quint64 sessionGeneration = 0,

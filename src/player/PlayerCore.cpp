@@ -229,6 +229,9 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
         disarmStopAfter(/*restoreGaplessPreparation=*/false);
         if (generation == m_startGeneration) emit playbackStallChanged();
     });
+    connect(m_backend, &PlaybackBackend::serviceHandoffInterrupted, this, &PlayerCore::disarmServiceHandoff);
+    connect(m_backend, &PlaybackBackend::positionChanged, this, &PlayerCore::maybeArmServiceHandoff);
+    connect(m_backend, &PlaybackBackend::durationChanged, this, &PlayerCore::maybeArmServiceHandoff);
     connect(m_backend, &PlaybackBackend::aboutToNeedNext, this, &PlayerCore::revalidatePreparedLease);
     connect(m_backend, &PlaybackBackend::preparedTrackStarted, this, &PlayerCore::onPreparedTrackStarted);
     connect(m_backend, &PlaybackBackend::finished, this, &PlayerCore::onFinished);
@@ -238,7 +241,10 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
         if (!m_startInProgress) prepareNext();
     });
     connect(m_backend, &PlaybackBackend::serviceOpeningReady, this, [this](const QString &key) {
-        if (key == m_preparedOpeningKey && !m_deeperBlocked) startDeeperPrefetch(2);
+        if (key == m_preparedOpeningKey) {
+            maybeArmServiceHandoff();
+            if (!m_deeperBlocked) startDeeperPrefetch(2);
+        }
     });
     connect(m_backend, &PlaybackBackend::stateChanged, this, [this](PlaybackBackend::State state) {
         // A successful start ends the one-prompt-per-DSD-block suppression. Do
@@ -298,6 +304,7 @@ void PlayerCore::setMediaResolver(MediaResolver *resolver)
 void PlayerCore::setQualityPolicy(QualityPolicy policy)
 {
     if (m_qualityPolicy == policy) return;
+    disarmServiceHandoff("quality");
     m_qualityPolicy = std::move(policy);
     m_backend->purgeServiceOpenings();
     releaseBootPrefetch();
@@ -415,6 +422,8 @@ void PlayerCore::releaseActiveLease()
 
 void PlayerCore::releasePreparedLease(bool preserveOpening, bool keepCachedOpening)
 {
+    disarmServiceHandoff("preparation-changed");
+    m_handoffRefused = false;
     cancelDeeperPrefetch();
     if (!preserveOpening && !m_preparedOpeningKey.isEmpty()) {
         if (keepCachedOpening) {
@@ -584,10 +593,93 @@ void PlayerCore::maybeBootPrefetch()
     if (!*completed) m_bootResolveRequest = request;
 }
 
+bool PlayerCore::serviceHandoffEligible() const
+{
+    const int row = m_preparedNext.index;
+    if (!m_currentFirstAudioRendered || !m_mediaResolver || m_preparedOpeningKey.isEmpty()
+        || m_stopAfterMode != StopAfterMode::None || m_repeatMode == RepeatMode::One
+        || row < 0 || row >= m_queue.size() || m_preparedNext.radioPick || !m_preparedNext.injected.path.isEmpty()
+        || m_preparedSourceGeneration != m_prepareNextGeneration || m_preparedLeaseInvalidated
+        || !m_preparedContext || *m_preparedContext != decisionContext()) return false;
+    const Track &candidate = m_queue.at(row);
+    const qint64 duration = m_backend->duration() > 0 ? m_backend->duration() : m_currentTrack.durationMs;
+    const qint64 remaining = std::max<qint64>(0, duration - m_backend->position());
+    const auto requiredUntil = nowMs() + remaining + 30000;
+    const auto coversBoundary = [requiredUntil](qint64 expiry) { return !expiry || expiry > requiredUntil; };
+    return duration > 0 && remaining <= 8000 && coversBoundary(m_preparedSource.expiresAtMs)
+        && coversBoundary(m_preparedSource.lease.expiresAtMs)
+        && candidate.hasServiceSource() && candidate.queueOccurrenceId == m_preparedOccurrenceId
+        && !isDsdTrack(candidate) && !isDsdTrack(m_currentTrack)
+        && !isDsdCodec(m_preparedSource.actualRendition.codec) && !isDsdCodec(m_activeSource.actualRendition.codec)
+        && m_preparedSource.requestedRendition == m_qualityPolicy.requested
+        && m_mediaResolver->sourceIsCurrent(m_preparedSource)
+        && sourceMatchesOccurrence(m_preparedSource, candidate)
+        && m_backend->preparedServiceOpeningUsable(m_preparedSource.url, m_preparedOpeningKey)
+        && m_backend->canArmServiceHandoff();
+}
+
+void PlayerCore::maybeArmServiceHandoff()
+{
+    if (m_serviceHandoff) {
+        if (m_backend->canArmServiceHandoff() && !serviceHandoffEligible())
+            disarmServiceHandoff("unavailable");
+        return;
+    }
+    if (m_handoffRefused || !serviceHandoffEligible()) return;
+    const auto generation = ++m_handoffGeneration;
+    const auto attempt = PlaybackTiming::request();
+    m_serviceHandoff = ServiceHandoff{generation, attempt, {}};
+    m_preparedSource.timingAttempt = attempt;
+    const Track track = m_queue.at(m_preparedNext.index);
+    recordAcceptedHandle(m_preparedSource);
+    const auto event = m_mediaResolver->requiresPlaybackAdmission(track)
+        ? std::optional(m_sessionTracker->prepareGaplessStart(track, m_preparedSource, ++m_playbackSessionGeneration))
+        : std::nullopt;
+    QPointer<PlayerCore> guard(this);
+    const auto ready = [guard, generation, attempt, event](bool ok, const QString &problem) {
+        if (event) PlaybackTiming::mark(attempt, "durable-start-committed", ok);
+        if (!guard) return;
+        if (!guard->m_serviceHandoff || guard->m_serviceHandoff->generation != generation) {
+            if (event && ok) guard->m_sessionTracker->settleAdmittedStart(*event, PlaybackSessionEvent::EndReason::Replaced);
+            return;
+        }
+        if (ok) guard->m_serviceHandoff->admitted = event;
+        if (!ok || !problem.isEmpty() || !guard->serviceHandoffEligible()
+            || !guard->m_mediaResolver->promoteSource(guard->m_preparedSource)
+            || !guard->m_backend->armServiceHandoff(generation, attempt)) {
+            guard->m_handoffRefused = true;
+            guard->disarmServiceHandoff(ok ? "unavailable" : "admission-failed");
+            return;
+        }
+        PlaybackTiming::record(attempt, PlaybackTiming::attemptToken(attempt), "gapless-armed", true, "prepared");
+    };
+    if (event) {
+        PlaybackTiming::mark(attempt, "durable-start-submitted");
+        m_mediaResolver->admitPlayback(*event, ready);
+    } else {
+        ready(true, {});
+    }
+}
+
+void PlayerCore::disarmServiceHandoff(const char *reason)
+{
+    if (!m_serviceHandoff) return;
+    const auto generation = m_serviceHandoff->generation;
+    m_backend->withdrawServiceHandoff();
+    if (!m_serviceHandoff || m_serviceHandoff->generation != generation) return;
+    const auto handoff = std::exchange(m_serviceHandoff, {});
+    PlaybackTiming::record(handoff->attempt, PlaybackTiming::attemptToken(handoff->attempt),
+                           "gapless-disarmed", true, reason);
+    if (handoff->admitted)
+        m_sessionTracker->settleAdmittedStart(*handoff->admitted, PlaybackSessionEvent::EndReason::Replaced);
+}
+
 void PlayerCore::revalidatePreparedLease()
 {
     if (!m_mediaResolver || m_preparedCheckRequest || m_preparedLeaseInvalidated
         || !m_preparedSource.lease.valid() || !sourceUsable(m_preparedSource)) return;
+    const auto remaining = std::max<qint64>(0, m_backend->duration() - m_backend->position());
+    if (m_preparedSource.expiresAtMs && m_preparedSource.expiresAtMs <= nowMs() + remaining + 30000) return;
     const quint64 generation = m_prepareNextGeneration;
     const auto lease = m_preparedSource.lease;
     QPointer<PlayerCore> guard(this);
@@ -805,6 +897,10 @@ void PlayerCore::onLeaseInvalidated(const QString &extensionId, const QString &c
 {
     if (extensionId.isEmpty()) return;
     cancelDeeperPrefetch();
+    if (m_preparedSource.extensionId == extensionId
+        && (connectionId.isEmpty() || connectionId == m_preparedSource.connectionId)
+        && (leaseId.isEmpty() || leaseId == m_preparedSource.lease.leaseId))
+        disarmServiceHandoff("lease");
     m_backend->purgeServiceOpenings(extensionId, connectionId, leaseId);
     const auto bootRef = m_queueIndex >= 0 && m_queueIndex < m_queue.size()
         ? MediaRef::fromUri(m_queue.at(m_queueIndex).path) : std::nullopt;
@@ -969,6 +1065,7 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bo
 void PlayerCore::cancelMediaResolution()
 {
     m_resumeAfterAdmission.reset();
+    disarmServiceHandoff("replacement");
     ++m_startGeneration;
     ++m_prepareNextGeneration;
     m_pendingServiceStart.reset();
@@ -1000,6 +1097,7 @@ void PlayerCore::cancelMediaResolution()
 
 void PlayerCore::finishPlaybackSession(PlaybackSessionEvent::EndReason reason)
 {
+    disarmServiceHandoff("session-ended");
     clearServiceArtworkSource();
     m_sessionTracker->end(reason);
 }
@@ -1019,6 +1117,7 @@ bool PlayerCore::acceptTrack(const Track &track) const
 
 void PlayerCore::setRandomTrackProvider(RandomTrackProvider provider)
 {
+    disarmServiceHandoff("provider");
     m_randomTracks = std::move(provider);
     ++m_providerRevision;
     if (m_shuffleMode == ShuffleMode::Library && m_libraryShufflePercent > 0
@@ -1032,6 +1131,7 @@ void PlayerCore::setRadioProvider(RandomTrackProvider provider, RadioPickCommit 
 {
     const bool hadProvider = static_cast<bool>(m_radioTracks);
     const bool hasProvider = static_cast<bool>(provider);
+    disarmServiceHandoff("provider");
     m_radioTracks = std::move(provider);
     m_commitRadioPick = std::move(commit);
     m_canCommitRadioPick = std::move(canCommit);
@@ -1832,6 +1932,7 @@ void PlayerCore::skipCurrentTrack(const QString &excludePath)
 
 void PlayerCore::next()
 {
+    disarmServiceHandoff("skip");
     const auto attempt = PlaybackTiming::request(!m_queue.isEmpty());
     m_routeWait.reset();
     if (m_queue.isEmpty()) {
@@ -1864,6 +1965,7 @@ void PlayerCore::next()
 
 void PlayerCore::previous()
 {
+    disarmServiceHandoff("skip");
     const auto attempt = PlaybackTiming::request(!m_queue.isEmpty());
     m_routeWait.reset();
     if (m_queue.isEmpty()) {
@@ -2026,6 +2128,7 @@ void PlayerCore::play()
 
 void PlayerCore::stop()
 {
+    disarmServiceHandoff("stop");
     m_bootPrefetchEligible = false;
     clearPlaybackStall();
     m_continuationRecoveryOccurrenceId.clear();
@@ -2106,6 +2209,7 @@ void PlayerCore::seekRelative(qint64 offsetMs)
 
 void PlayerCore::seekTo(qint64 positionMs)
 {
+    disarmServiceHandoff("seek");
     positionMs = std::max<qint64>(0, positionMs);
     const auto from = seekPosition();
     const bool withdrawn = !m_backend->hasSource() && m_sessionTracker->hasSession()
@@ -3417,8 +3521,7 @@ void PlayerCore::prepareNext()
                     }, Qt::QueuedConnection);
                 };
                 guard->m_backend->prepareServiceOpening(guard->m_preparedSource.url, info, false);
-                // The transport advances explicitly once validation and the
-                // durable start can be checked on the player thread.
+
             });
         if (!*completed) m_prepareResolveRequest = request;
         return;
@@ -3577,6 +3680,7 @@ void PlayerCore::setRadioActive(bool active)
     if (m_radioActive == active) {
         return;
     }
+    disarmServiceHandoff("radio");
     m_radioActive = active;
     if (!active) {
         if (m_pendingDsdTakeover.active && m_pendingDsdTakeover.radioPick) {
@@ -4439,6 +4543,11 @@ void PlayerCore::stageExistingAutoNext(const AutoNext &next)
 
 void PlayerCore::onPreparedTrackStarted()
 {
+    auto service = std::exchange(m_serviceHandoff, {});
+    const auto settleUnused = qScopeGuard([&] {
+        if (service && service->admitted)
+            m_sessionTracker->settleAdmittedStart(*service->admitted, PlaybackSessionEvent::EndReason::Replaced);
+    });
     // The backend started the track we gaplessly preloaded; commit the same row
     // it prepared (which, under shuffle/repeat-all, is not simply index + 1).
     const int target = m_preparedNext.index;
@@ -4554,7 +4663,16 @@ void PlayerCore::onPreparedTrackStarted()
     m_activeSource = std::exchange(m_preparedSource, PlayableSource{});
     m_activeLeaseInvalidated = false;
     const auto resolvedUpdate = applyResolvedSourceMetadata(m_activeSource);
-    m_sessionTracker->gapless(m_currentTrack, m_activeSource, ++m_playbackSessionGeneration);
+    const auto admitted = service ? std::exchange(service->admitted, {}) : std::nullopt;
+    if (service) {
+        m_currentFirstAudioRendered = false;
+        m_firstAudioAttempt = service->attempt;
+        m_preparedOpeningKey.clear();
+        m_preparedLeaseChecked = false;
+    }
+    m_sessionTracker->gapless(m_currentTrack, m_activeSource,
+                              admitted ? admitted->sessionGeneration : ++m_playbackSessionGeneration,
+                              admitted ? &*admitted : nullptr);
     if (triggered) {
         m_pendingStagedStartPath = m_currentTrack.path;
     }
@@ -4569,7 +4687,7 @@ void PlayerCore::onPreparedTrackStarted()
         emit stopAfterTriggered();
         return;
     }
-    prepareNext();
+    if (!service) prepareNext();
 }
 
 void PlayerCore::onFinished()

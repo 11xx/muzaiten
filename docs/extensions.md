@@ -270,6 +270,15 @@ is 32 MiB by default and is configurable with the playback profile's
 Queue, account, lease and quality changes withdraw preparations that no longer
 match the selected source.
 
+On shared output, an eligible prepared extension track can follow the current
+track on the same audio pipeline. This requires a lease valid more than
+30 seconds beyond the expected boundary and, for a reporting helper, a
+committed playback start. DSD, exclusive output, stop-after, repeat-one and
+proposed radio or injected picks use the ordinary boundary start.
+Playback timing records arming and withdrawal reasons. The successor's
+`gapless-handoff` row measures the interval from the previous rendered
+buffer's end to the first successor buffer in sink running-time nanoseconds.
+
 Muzaiten records playback starts, pauses, resumes, seeks, stalls, progress and
 ends with stable session, occurrence, connection and rendition identities,
 plus a host-generated lease correlation when applicable. Reported rendered duration is an estimate from bounded position

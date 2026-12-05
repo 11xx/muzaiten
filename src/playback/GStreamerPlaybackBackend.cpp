@@ -30,6 +30,7 @@
 #include <cstring>
 #include <mutex>
 #include <future>
+#include <limits>
 #include <utility>
 
 #include <fcntl.h>
@@ -237,11 +238,33 @@ bool seekPipeline(GstElement *pipeline, qint64 positionMs)
 
 } // namespace
 
+struct GStreamerPlaybackBackend::ServiceHandoff {
+    const quint64 generation;
+    const quint64 attempt;
+    const QByteArray uri;
+    const std::shared_ptr<HostStreamSession> session;
+    std::atomic<bool> attached{false};
+    std::atomic<bool> atSink{false};
+    std::atomic<bool> rendered{false};
+    GstClockTime previousEnd = GST_CLOCK_TIME_NONE; // Serialized sink pad only.
+};
+
 // GObject closures and Gst pad probes retain their data through in-flight calls.
 // The last closure acknowledges retirement even if it was disconnected mid-call.
 struct GStreamerPlaybackBackend::GraphCallbacks {
     using Ref = std::shared_ptr<GraphCallbacks>;
-    explicit GraphCallbacks(GStreamerPlaybackBackend *backend) : owner(backend) {}
+    explicit GraphCallbacks(GStreamerPlaybackBackend *backend) : owner(backend)
+    {
+        gst_segment_init(&segment, GST_FORMAT_TIME);
+    }
+    static constexpr quint64 closed = std::numeric_limits<quint64>::max();
+    std::atomic<quint64> boundary{0};
+    std::atomic<bool> localPrepared{false};
+    std::atomic<std::shared_ptr<ServiceHandoff>> route;
+    // Only the serialized audio sink pad accesses the segment and its stream boundary.
+    GstSegment segment;
+    std::shared_ptr<ServiceHandoff> incoming;
+    static void observeBuffer(const Ref &graph, GstPad *pad, GstBuffer *buffer);
     ~GraphCallbacks() { drained.set_value(); }
     GStreamerPlaybackBackend *owner;
     std::atomic<bool> active{true};
@@ -256,6 +279,36 @@ struct GStreamerPlaybackBackend::GraphCallbacks {
     static void drop(gpointer data) { delete static_cast<Ref *>(data); }
     static void dropClosure(gpointer data, GClosure *) { drop(data); }
 };
+
+void GStreamerPlaybackBackend::GraphCallbacks::observeBuffer(const Ref &graph, GstPad *pad, GstBuffer *buffer)
+{
+    const auto route = graph->route.load();
+    if (!route || route->rendered.load() || !GST_BUFFER_PTS_IS_VALID(buffer)
+        || graph->segment.format != GST_FORMAT_TIME) return;
+    const auto pts = GST_BUFFER_PTS(buffer);
+    if (graph->incoming != route) {
+        if (GST_BUFFER_DURATION_IS_VALID(buffer)) {
+            const auto end = gst_segment_to_running_time(&graph->segment, GST_FORMAT_TIME, pts + GST_BUFFER_DURATION(buffer));
+            GstPlaybackTiming::afterRendered(pad, [route, end] { route->previousEnd = end; });
+        }
+        return;
+    }
+    const auto start = gst_segment_to_running_time(&graph->segment, GST_FORMAT_TIME, pts);
+    std::optional<qint64> gap;
+    if (GST_CLOCK_TIME_IS_VALID(start) && GST_CLOCK_TIME_IS_VALID(route->previousEnd))
+        gap = qint64(start) - qint64(route->previousEnd);
+    GstPlaybackTiming::afterRendered(pad, [graph, route, gap] {
+        if (!graph->active.load() || route->rendered.exchange(true)) return;
+        PlaybackTiming::record(route->attempt, PlaybackTiming::attemptToken(route->attempt),
+                               "gapless-handoff", gap.has_value(), nullptr, gap);
+        PlaybackTiming::mark(route->attempt, "first-audio-rendered");
+        QMetaObject::invokeMethod(graph->owner, [weak = std::weak_ptr(graph), route] {
+            const auto live = weak.lock();
+            if (live && live->active.load() && live->owner->m_hostSession == route->session)
+                emit live->owner->firstAudioRendered(route->attempt);
+        }, Qt::QueuedConnection);
+    });
+}
 
 GStreamerPlaybackBackend::GStreamerPlaybackBackend(QObject *parent)
     : PlaybackBackend(parent)
@@ -737,9 +790,9 @@ bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
         m_playingUri = uri;
         m_preparedUri.clear();
         invalidateGaplessAdvanceLocked();
-        const QByteArray gstUri = useHost ? QByteArrayLiteral("appsrc://") : uri.toUtf8();
-        g_object_set(G_OBJECT(m_playbin), "uri", gstUri.constData(), nullptr);
     }
+    const QByteArray gstUri = useHost ? QByteArrayLiteral("appsrc://") : uri.toUtf8();
+    g_object_set(G_OBJECT(m_playbin), "uri", gstUri.constData(), nullptr);
 
     if (waiting) {
         // Hold the source in READY, exactly like a soft pause, so the
@@ -1025,8 +1078,21 @@ std::optional<HostStreamStats> GStreamerPlaybackBackend::activeHostStreamStats()
 void GStreamerPlaybackBackend::sourceSetupCallback(GstElement *playbin, GstElement *source, void *userData)
 {
     auto *self = GraphCallbacks::backend(userData);
+    const auto &graph = *static_cast<GraphCallbacks::Ref *>(userData);
+    graph->boundary.store(0);
     auto *factory = gst_element_get_factory(source);
     if (factory != nullptr && qstrcmp(GST_OBJECT_NAME(factory), "appsrc") == 0 && self != nullptr) {
+        const auto route = graph->route.load();
+        if (route) {
+            gchar *uri = gst_uri_handler_get_uri(GST_URI_HANDLER(source));
+            const bool matches = uri && route->uri == uri;
+            g_free(uri);
+            if (matches) {
+                route->attached.store(true);
+                route->session->attachAppsrc(source);
+                return;
+            }
+        }
         std::shared_ptr<HostStreamSession> session;
         {
             QMutexLocker locker(&self->m_mutex);
@@ -1051,6 +1117,88 @@ bool GStreamerPlaybackBackend::useHostFetcherFor(const QString &uri) const
     return effectiveStreamFetcherMode() == StreamFetcherMode::Host;
 }
 
+void GStreamerPlaybackBackend::adoptPreparedFetcher()
+{
+    retireFetcher(std::move(m_hostFetcher));
+    m_hostFetcher = std::move(m_preparedFetcher);
+    m_hostSessionInfo = std::exchange(m_preparedSessionInfo, {});
+    {
+        QMutexLocker locker(&m_mutex);
+        m_hostSession = std::exchange(m_preparedSession, nullptr);
+    }
+    m_preparedSessionUrl = QUrl{};
+    m_preparedOpeningSignaled = false;
+    m_preparedWholeTrack = false;
+    m_openings.promote(m_hostSessionInfo.openingKey, OpeningCache::Priority::Current);
+}
+
+bool GStreamerPlaybackBackend::canArmServiceHandoff() const
+{
+    const quint64 expected = m_serviceHandoff ? m_serviceHandoff->generation : 0;
+    return m_callbacks && m_callbacks->boundary.load() == expected
+        && m_audioSinkProbeId && !m_graphExclusive && !m_dsdActive && !m_seekInFlight
+        && m_state == State::Playing && m_targetState == State::Playing;
+}
+
+bool GStreamerPlaybackBackend::armServiceHandoff(quint64 generation, quint64 attempt)
+{
+    if (m_serviceHandoff || !canArmServiceHandoff() || !m_preparedSession) return false;
+    auto handoff = std::make_shared<ServiceHandoff>(
+        generation, attempt, "appsrc://prepared-" + QByteArray::number(generation), m_preparedSession);
+    m_callbacks->route.store(handoff);
+    quint64 idle = 0;
+    if (!m_callbacks->boundary.compare_exchange_strong(idle, generation)) {
+        m_callbacks->route.store(nullptr);
+        return false;
+    }
+    m_serviceHandoff = std::move(handoff);
+    return true;
+}
+
+void GStreamerPlaybackBackend::withdrawServiceHandoff()
+{
+    const auto handoff = m_serviceHandoff;
+    if (!handoff) return;
+    quint64 expected = handoff->generation;
+    if (m_callbacks->boundary.compare_exchange_strong(expected, 0)) {
+        m_callbacks->route.store(nullptr);
+        m_serviceHandoff.reset();
+    } else {
+        commitServiceHandoff(handoff);
+    }
+}
+
+void GStreamerPlaybackBackend::commitServiceHandoff(std::shared_ptr<ServiceHandoff> handoff)
+{
+    if (m_serviceHandoff != handoff) return;
+    m_serviceHandoff.reset();
+    const QString uri = uriForUrl(m_preparedSessionUrl);
+    if (handoff->atSink.load()) {
+        stopHostFetch();
+    } else {
+        // A command can observe the claim while the sink is still draining the outgoing stream.
+        sampleOpening(m_hostSession, m_hostSessionInfo, OpeningCache::Priority::Previous);
+        m_drainingServiceFetcher = std::move(m_hostFetcher);
+    }
+    adoptPreparedFetcher();
+    {
+        QMutexLocker lock(&m_mutex);
+        m_currentUri = m_playingUri = uri;
+    }
+    m_activeServiceStreamInfo = m_hostSessionInfo;
+    m_serviceSource = true;
+    m_hostPolicyViolation = false;
+    m_currentTimingAttempt = handoff->attempt;
+    const auto revision = ++m_sourceRevision;
+    resetServiceProgress();
+    const auto previousPosition = std::exchange(m_positionMs, 0);
+    const auto previousDuration = std::exchange(m_durationMs, m_hostSessionInfo.durationMs);
+    emit preparedTrackStarted();
+    if (revision != m_sourceRevision) return;
+    if (previousPosition != m_positionMs) emit positionChanged(m_positionMs);
+    if (previousDuration != m_durationMs) emit durationChanged(m_durationMs);
+}
+
 void GStreamerPlaybackBackend::startHostFetch(const QString &uri, bool restoringPosition)
 {
     stopHostFetch();
@@ -1058,18 +1206,11 @@ void GStreamerPlaybackBackend::startHostFetch(const QString &uri, bool restoring
     if (m_preparedSession && m_preparedSessionUrl == url
         && m_preparedSessionInfo.openingKey == m_activeServiceStreamInfo.openingKey
         && preparedServiceOpeningUsable(url, m_activeServiceStreamInfo.openingKey)) {
-        retireFetcher(std::move(m_hostFetcher));
-        m_hostFetcher = std::move(m_preparedFetcher);
-        m_hostSessionInfo = std::exchange(m_preparedSessionInfo, {});
+        adoptPreparedFetcher();
         {
             QMutexLocker locker(&m_mutex);
-            m_hostSession = std::exchange(m_preparedSession, nullptr);
             m_hostSession->setAllowSequentialForwardSkip(restoringPosition);
         }
-        m_preparedSessionUrl = QUrl{};
-        m_preparedOpeningSignaled = false;
-        m_preparedWholeTrack = false;
-        m_openings.promote(m_hostSessionInfo.openingKey, OpeningCache::Priority::Current);
         if (m_timing) {
             const auto timing = m_timing->handle();
             timing.markSourceHeaders();
@@ -1227,6 +1368,7 @@ void GStreamerPlaybackBackend::prepareNext(const QUrl &url)
     }
     QMutexLocker locker(&m_mutex);
     m_preparedUri = uri;
+    if (m_callbacks) m_callbacks->localPrepared.store(!uri.isEmpty());
 }
 
 void GStreamerPlaybackBackend::setGaplessStopPending(bool pending)
@@ -1241,6 +1383,7 @@ void GStreamerPlaybackBackend::setGaplessStopPending(bool pending)
 
 void GStreamerPlaybackBackend::pause()
 {
+    emit serviceHandoffInterrupted("pause");
     assertRuntimeEntry();
     if (m_waitingStart) {
         m_waitingStart->target = State::Paused;
@@ -1614,6 +1757,8 @@ void GStreamerPlaybackBackend::stop()
 
 void GStreamerPlaybackBackend::clearSource(State finalState)
 {
+    emit serviceHandoffInterrupted("stop");
+    retireFetcher(std::move(m_drainingServiceFetcher));
     m_waitingStart.reset();
     const bool hadSource = hasSource();
     stopHostFetch();
@@ -1670,6 +1815,7 @@ bool GStreamerPlaybackBackend::sourceStartPending() const
 
 void GStreamerPlaybackBackend::seek(qint64 positionMs)
 {
+    emit serviceHandoffInterrupted("seek");
     assertRuntimeEntry();
     if (positionMs > 0) disarmFingerprintCapture();
     noteTransportRequest();
@@ -1956,6 +2102,7 @@ bool GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State 
     {
         QMutexLocker locker(&m_mutex);
         m_preparedUri = nextUri;
+        if (m_callbacks) m_callbacks->localPrepared.store(!nextUri.isEmpty());
     }
     return true;
 }
@@ -2013,6 +2160,7 @@ qint64 GStreamerPlaybackBackend::duration() const
 
 void GStreamerPlaybackBackend::stabilizeGaplessHandoff()
 {
+    emit serviceHandoffInterrupted("queue");
     assertRuntimeEntry();
     // Once the sink has accepted the successor it is the audible truth, so
     // commit it before the owner mutates queue indices. An armed-only handoff
@@ -2040,8 +2188,16 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
 {
     auto *self = GraphCallbacks::backend(userData);
     if (!self) return;
+    const auto &graph = *static_cast<GraphCallbacks::Ref *>(userData);
+    const auto generation = graph->boundary.exchange(GraphCallbacks::closed);
+    if (generation != 0 && generation != GraphCallbacks::closed) {
+        const auto handoff = graph->route.load();
+        if (handoff && handoff->generation == generation)
+            g_object_set(playbin, "uri", handoff->uri.constData(), nullptr);
+        return;
+    }
     QString preparedUri;
-    {
+    if (graph->localPrepared.exchange(false)) {
         QMutexLocker locker(&self->m_mutex);
         if (!GraphCallbacks::backend(userData)) return;
         if (!self->m_gaplessStopPending) {
@@ -2062,17 +2218,19 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
             // still waiting to become audible. An empty nested callback must
             // likewise leave that first handoff armed.
             self->m_preparedUri = preparedUri;
+            graph->localPrepared.store(true);
         }
     }
 
     std::weak_ptr callbacks = *static_cast<GraphCallbacks::Ref *>(userData);
     QMetaObject::invokeMethod(self, [self, callbacks]() {
-        if (auto graph = callbacks.lock(); graph && graph->active.load()) emit self->aboutToNeedNext();
+        if (auto live = callbacks.lock(); live && live->active.load()) emit self->aboutToNeedNext();
     }, Qt::QueuedConnection);
 }
 
 void GStreamerPlaybackBackend::retirePipeline()
 {
+    retireFetcher(std::move(m_drainingServiceFetcher));
     stopHostFetch();
     GstElement *previous = std::exchange(m_playbin, nullptr);
     if (previous == nullptr) {
@@ -2110,6 +2268,7 @@ void GStreamerPlaybackBackend::retirePipeline()
 
 void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)
 {
+    emit serviceHandoffInterrupted("output");
     m_timing.reset();
     m_serviceProgress.invalidate();
     clearSeekInFlight();
@@ -2251,7 +2410,9 @@ bool GStreamerPlaybackBackend::configureSink()
         const auto probe = +[](GstPad *pad, GstPadProbeInfo *info, gpointer userData) -> GstPadProbeReturn {
             auto *self = GraphCallbacks::backend(userData);
             if (!self) return GST_PAD_PROBE_OK;
+            const auto &graph = *static_cast<GraphCallbacks::Ref *>(userData);
             if ((GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER) != 0) {
+                GraphCallbacks::observeBuffer(graph, pad, gst_pad_probe_info_get_buffer(info));
                 self->m_sinkBuffers.fetch_add(1, std::memory_order_relaxed);
                 if (self->m_fpArmed.load(std::memory_order_acquire)) {
                     if (GstBuffer *buffer = gst_pad_probe_info_get_buffer(info)) {
@@ -2267,7 +2428,19 @@ bool GStreamerPlaybackBackend::configureSink()
             if (event == nullptr) {
                 return GST_PAD_PROBE_OK;
             }
-            if (GST_EVENT_TYPE(event) == GST_EVENT_STREAM_START) {
+            if (GST_EVENT_TYPE(event) == GST_EVENT_SEGMENT) {
+                gst_event_copy_segment(event, &graph->segment);
+            } else if (GST_EVENT_TYPE(event) == GST_EVENT_STREAM_START) {
+                const auto route = graph->route.load();
+                graph->incoming = route && route->attached.load() ? route : nullptr;
+                if (graph->incoming && !route->atSink.exchange(true)) {
+                    QMetaObject::invokeMethod(self, [weak = std::weak_ptr(graph), route] {
+                        const auto live = weak.lock();
+                        if (!live || !live->active.load()) return;
+                        live->owner->commitServiceHandoff(route);
+                        live->owner->retireFetcher(std::move(live->owner->m_drainingServiceFetcher));
+                    }, Qt::QueuedConnection);
+                }
                 self->queueGaplessAdvanceFromSink();
             } else if (GST_EVENT_TYPE(event) == GST_EVENT_CAPS) {
                 self->handleSinkCapsForFingerprint(event);
@@ -2996,12 +3169,15 @@ void GStreamerPlaybackBackend::pollPosition()
         handoffPending = m_gaplessAdvancePending;
     }
 
+    const bool serviceClaimed = m_serviceHandoff && m_callbacks->boundary.load() != m_serviceHandoff->generation;
+    handoffPending |= serviceClaimed;
+
     gint64 position = GST_CLOCK_TIME_NONE;
     gint64 duration = GST_CLOCK_TIME_NONE;
     const qint64 previousPositionMs = m_positionMs;
     if (gst_element_query_position(m_playbin, GST_FORMAT_TIME, &position)) {
         const qint64 positionMs = clockTimeToMs(position);
-        if (positionMs != m_positionMs) {
+        if (positionMs != m_positionMs && (!serviceClaimed || positionMs > m_positionMs)) {
             m_positionMs = positionMs;
             emit positionChanged(m_positionMs);
         }
@@ -3236,6 +3412,16 @@ void GStreamerPlaybackBackend::handleMessage(GstMessage *message)
         // A short successor may reach EOS while its sink-start callback waits
         // on the runtime thread. Advance before publishing finished(), so
         // PlayerCore finishes the row that was actually audible.
+        if (m_serviceHandoff && m_serviceHandoff->atSink.load())
+            commitServiceHandoff(m_serviceHandoff);
+        else if (m_serviceHandoff) {
+            quint64 armed = m_serviceHandoff->generation;
+            if (!m_callbacks->boundary.compare_exchange_strong(armed, 0))
+                discardPreparedServiceOpening();
+            m_callbacks->route.store(nullptr);
+            m_serviceHandoff.reset();
+        }
+        emit serviceHandoffInterrupted("end-of-stream");
         commitSinkStartedGaplessAdvanceIfNeeded();
         m_pendingSeekMs = -1;
         m_targetState = State::Stopped;

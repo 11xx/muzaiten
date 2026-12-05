@@ -28,6 +28,7 @@ struct PlaybackSessionEvent {
     QString error;
     bool recovered = false;
     bool alreadyDurable = false;
+    bool prospectiveStart = false;
     QString accountingMethod = QStringLiteral("estimated-rendered-progress");
     QString occurrenceId;
     quint64 sessionGeneration = 0;

@@ -5,6 +5,7 @@
 #include <QObject>
 #include <deque>
 #include <mutex>
+#include <optional>
 
 // The process-local history contains only timing protocol fields.
 class TimingHistory final : public QObject {
@@ -13,7 +14,8 @@ public:
     static TimingHistory &instance();
     void startup(const char *phase, qint64 us, bool ok);
     QJsonArray timeline() const;
-    void host(quint64 attempt, qint64 us, const QByteArray &correlation, const char *stage, bool ok);
+    void host(quint64 attempt, qint64 us, const QByteArray &correlation, const char *stage, bool ok,
+              const char *reason = nullptr, std::optional<qint64> gapNs = {});
     void bind(quint64 attempt, quint64 helperRun, const QByteArray &token);
     void helper(quint64 helperRun, const QJsonObject &row);
     QJsonObject playback(QString correlation, bool last) const;

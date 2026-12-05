@@ -1061,8 +1061,11 @@ public:
             return;
         }
         ++entry->pendingWrites;
+        // A failed prospective start has no played event to preserve. The ordinary
+        // end-of-stream start still needs its own successful outbox commit.
         outbox.append(ref->extensionId, data,
-            [this, id = ref->extensionId, done = std::move(done)](bool ok, QString appendError) mutable {
+            [this, id = ref->extensionId, prospective = event.prospectiveStart && bool(done),
+             done = std::move(done)](bool ok, QString appendError) mutable {
                 auto *current = find(id);
                 if (current) --current->pendingWrites;
                 if (ok) {
@@ -1076,7 +1079,7 @@ public:
                     if (current && current->enabled
                         && current->manifest.status.granted.contains(u"playback.report"_s)
                         && (shutdownDraining || (!shuttingDown && start(*current)))) deliver(id);
-                } else {
+                } else if (!prospective) {
                     storageFailure(appendError);
                 }
                 if (shutdownDraining) checkShutdown();

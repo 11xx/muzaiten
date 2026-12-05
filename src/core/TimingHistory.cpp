@@ -27,7 +27,8 @@ QJsonArray TimingHistory::timeline() const
     return m_startup;
 }
 
-void TimingHistory::host(quint64 attempt, qint64 us, const QByteArray &correlation, const char *stage, bool ok)
+void TimingHistory::host(quint64 attempt, qint64 us, const QByteArray &correlation, const char *stage, bool ok,
+                         const char *reason, std::optional<qint64> gapNs)
 {
     {
         const std::lock_guard lock(m_mutex);
@@ -39,8 +40,11 @@ void TimingHistory::host(quint64 attempt, qint64 us, const QByteArray &correlati
         if (play == m_plays.end()) return;
         // Reserve host milestones even if a helper emits a burst of diagnostics.
         if (play->rows.size() >= 256) return;
-        play->rows.append(QJsonObject{{u"ms"_s, static_cast<double>(us) / 1000.0}, {u"process"_s, u"host"_s},
-            {u"correlation"_s, QString::fromLatin1(correlation)}, {u"stage"_s, QString::fromLatin1(stage)}, {u"ok"_s, ok}});
+        QJsonObject row{{u"ms"_s, static_cast<double>(us) / 1000.0}, {u"process"_s, u"host"_s},
+            {u"correlation"_s, QString::fromLatin1(correlation)}, {u"stage"_s, QString::fromLatin1(stage)}, {u"ok"_s, ok}};
+        if (reason) row.insert(u"reason"_s, QString::fromLatin1(reason));
+        if (gapNs) row.insert(u"gap_ns"_s, *gapNs);
+        play->rows.append(row);
     }
     emit changed();
 }
