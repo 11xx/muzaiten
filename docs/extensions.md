@@ -143,6 +143,8 @@ Actions can display a message or add items to the playback queue. An item has
 a stable extension identity and an opaque media identity. The queue stores
 those identities, not a signed streaming URL. The extension resolves an item
 to a short-lived source when needed. Native DSD remains a local-file feature.
+Track selection and desktop controls stay responsive while a previous stream
+closes; the selected track opens independently of that stream's retirement.
 
 Muzaiten records playback starts, pauses, resumes, seeks, stalls, progress and
 ends with stable session, occurrence, connection and rendition identities,

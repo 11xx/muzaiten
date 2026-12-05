@@ -425,17 +425,31 @@ private slots:
             QList<QUrl> urls;
         } opens;
         auto *backend = new GStreamerPlaybackBackend;
-        const auto observe = g_signal_connect(backend->m_playbin, "source-setup",
-            G_CALLBACK(+[](GstElement *, GstElement *source, gpointer data) {
-                auto &seen = *static_cast<Opens *>(data);
-                if (!GST_IS_URI_HANDLER(source)) return;
-                const auto uri = gst_uri_handler_get_uri(GST_URI_HANDLER(source));
-                const QMutexLocker lock(&seen.mutex);
-                seen.urls.append(QUrl::fromEncoded(uri));
-                g_free(uri);
-            }), &opens);
+        QList<std::pair<GstElement *, gulong>> observedPipelines;
+        const auto observePipeline = [&] {
+            auto *pipeline = backend->m_playbin;
+            if (!pipeline || (!observedPipelines.isEmpty() && observedPipelines.back().first == pipeline)) return;
+            gst_object_ref(pipeline);
+            const auto handler = g_signal_connect(pipeline, "source-setup",
+                G_CALLBACK(+[](GstElement *, GstElement *source, gpointer data) {
+                    auto &seen = *static_cast<Opens *>(data);
+                    if (!GST_IS_URI_HANDLER(source)) return;
+                    const auto uri = gst_uri_handler_get_uri(GST_URI_HANDLER(source));
+                    const QMutexLocker lock(&seen.mutex);
+                    seen.urls.append(QUrl::fromEncoded(uri));
+                    g_free(uri);
+                }), &opens);
+            observedPipelines.append({pipeline, handler});
+        };
+        observePipeline();
+        connect(backend, &PlaybackBackend::technicalInfoChanged, this, observePipeline);
         PlayerCore player(backend);
-        const auto disconnectSource = qScopeGuard([=] { g_signal_handler_disconnect(backend->m_playbin, observe); });
+        const auto disconnectSource = qScopeGuard([&] {
+            for (const auto &[pipeline, handler] : observedPipelines) {
+                g_signal_handler_disconnect(pipeline, handler);
+                gst_object_unref(pipeline);
+            }
+        });
         const auto opened = [&] {
             const QMutexLocker lock(&opens.mutex);
             return opens.urls;

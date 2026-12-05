@@ -16,6 +16,9 @@
 
 ### Performance
 
+- Track switches keep desktop controls responsive while the previous stream
+  closes. A slow previous-source retirement is visible in playback timing.
+
 - An opt-in playback trace times a track from its play request through
   resolution, durable admission, HTTP delivery, preroll and the first buffer
   rendered by the audio sink. [Capture a cold and repeat play](docs/cli.md#time-playback-from-request-to-first-sound).

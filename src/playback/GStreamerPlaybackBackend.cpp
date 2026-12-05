@@ -21,10 +21,12 @@
 #include <gst/gst.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <utility>
 
 #include <fcntl.h>
@@ -278,12 +280,7 @@ GStreamerPlaybackBackend::~GStreamerPlaybackBackend()
     assertRuntimeEntry();
     m_timing.reset();
     removeAudioSinkProbe();
-    if (m_playbin != nullptr) {
-        gst_element_set_state(m_playbin, GST_STATE_NULL);
-        gst_object_unref(m_playbin);
-        m_playbin = nullptr;
-    }
-    releaseAudioSink();
+    retirePipeline();
     stopReadAhead();
 }
 
@@ -396,7 +393,7 @@ void GStreamerPlaybackBackend::play(const QUrl &url)
     // Same after a pipeline error — GStreamer only guarantees recovery through
     // NULL, and a fresh playbin is the reliable way to leave the failed state
     // behind (READY alone can keep dead elements inside uridecodebin).
-    if (m_dsdActive || m_state == State::Error || m_playbin == nullptr) {
+    if (m_dsdActive || m_state == State::Error || m_playbin == nullptr || hasSource()) {
         rebuildPipeline();
     }
     if (m_playbin == nullptr) {
@@ -446,7 +443,7 @@ void GStreamerPlaybackBackend::loadPaused(const QUrl &url)
         return;
     }
     // As in play(): a fresh playbin after native DSD or a pipeline error.
-    if (m_dsdActive || m_state == State::Error || m_playbin == nullptr) {
+    if (m_dsdActive || m_state == State::Error || m_playbin == nullptr || hasSource()) {
         rebuildPipeline();
     }
     if (m_playbin == nullptr) {
@@ -716,6 +713,7 @@ void GStreamerPlaybackBackend::failPendingTimingOpen()
 void GStreamerPlaybackBackend::observeOpen(GstElement *sink, bool network)
 {
     const auto attempt = std::exchange(m_nextTimingAttempt, 0);
+    m_currentTimingAttempt = attempt;
     PlaybackTiming::mark(attempt, "backend-open");
     m_timing = std::make_unique<GstPlaybackTiming>(attempt, m_playbin, sink, network);
 }
@@ -1116,6 +1114,7 @@ void GStreamerPlaybackBackend::stop()
 
 void GStreamerPlaybackBackend::clearSource(State finalState)
 {
+    const bool hadSource = hasSource();
     failPendingTimingOpen();
     m_timing.reset();
     m_serviceProgress.invalidate();
@@ -1137,10 +1136,11 @@ void GStreamerPlaybackBackend::clearSource(State finalState)
     clearSeekInFlight();
     m_targetState = State::Stopped;
     finishTargetTransition();
-    if (m_playbin != nullptr) {
-        gst_element_set_state(m_playbin, GST_STATE_NULL);
-    }
     clearNativePositionRestore();
+    if (m_playbin != nullptr) {
+        if (hadSource) rebuildPipeline(finalState == State::Stopped);
+        else gst_element_set_state(m_playbin, GST_STATE_NULL);
+    }
     stopReadAhead();
     // Clear all source state so hasSource() is honest after stop/end-of-queue.
     {
@@ -1505,7 +1505,29 @@ void GStreamerPlaybackBackend::aboutToFinishCallback(GstElement *playbin, void *
     }, Qt::QueuedConnection);
 }
 
-void GStreamerPlaybackBackend::rebuildPipeline()
+void GStreamerPlaybackBackend::retirePipeline()
+{
+    GstElement *previous = std::exchange(m_playbin, nullptr);
+    if (previous == nullptr) {
+        releaseAudioSink();
+        return;
+    }
+    g_signal_handlers_disconnect_by_data(previous, this);
+    const quint64 attempt = m_nextTimingAttempt ? m_nextTimingAttempt : m_currentTimingAttempt;
+    m_currentTimingAttempt = 0;
+    releaseAudioSink();
+    m_nativeNodeName.clear();
+    std::thread([previous, attempt] {
+        const auto started = std::chrono::steady_clock::now();
+        gst_element_set_state(previous, GST_STATE_NULL);
+        gst_object_unref(previous);
+        if (!QCoreApplication::closingDown()
+            && std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(100))
+            PlaybackTiming::mark(attempt, "previous-source-retired");
+    }).detach();
+}
+
+void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)
 {
     m_timing.reset();
     m_serviceProgress.invalidate();
@@ -1518,16 +1540,11 @@ void GStreamerPlaybackBackend::rebuildPipeline()
         m_preparedUri.clear();
         invalidateGaplessAdvanceLocked();
     }
-    resetTimeline();
+    if (resetPosition) resetTimeline();
     removeAudioSinkProbe();
-    if (m_playbin != nullptr) {
-        gst_element_set_state(m_playbin, GST_STATE_NULL);
-        gst_object_unref(m_playbin);
-        m_playbin = nullptr;
-    }
+    retirePipeline();
     m_nativePositionRestore = false;
     m_nativeRestoreRelease = false;
-    releaseAudioSink();
     // Whatever we just tore down, we are about to build a playbin, so the active
     // pipeline is no longer the native-DSD graph.
     m_dsdActive = false;

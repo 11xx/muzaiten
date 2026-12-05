@@ -26,10 +26,12 @@ SLOW_STATE = r'''
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <string.h>
 #include <time.h>
 
 static atomic_int armed = 0;
+static atomic_uintptr_t first_playbin = 0;
 GstStateChangeReturn gst_element_set_state(GstElement *element, GstState state)
 {
     static GstStateChangeReturn (*real_set_state)(GstElement *, GstState);
@@ -37,9 +39,11 @@ GstStateChangeReturn gst_element_set_state(GstElement *element, GstState state)
     if (element && strcmp(GST_OBJECT_NAME(element), "muzaiten-playbin") == 0) {
         if (state == GST_STATE_PLAYING) {
             int expected = 0;
-            atomic_compare_exchange_strong(&armed, &expected, 1);
+            if (atomic_compare_exchange_strong(&armed, &expected, 1))
+                atomic_store(&first_playbin, (uintptr_t)element);
         }
-        if (state == GST_STATE_NULL || state == GST_STATE_READY) {
+        if ((state == GST_STATE_NULL || state == GST_STATE_READY)
+            && atomic_load(&first_playbin) == (uintptr_t)element) {
             int expected = 1;
             if (atomic_compare_exchange_strong(&armed, &expected, 2)) {
                 void *stack[32];
@@ -192,10 +196,15 @@ def main():
                 assert 0 <= delay < 150, (delay, rows)
                 assert gateway.held.is_set() and not gateway.release.is_set()
 
-                # Replay the same resolved item while the old response remains held.
+                # Replay a stable gateway URL after its first open.
                 third = ctl(env, "play-extension", EXT, "native-http")["correlation"]
                 rows = until(lambda: (r if (r := stages(env, third)).get("first-audio-rendered") else None),
                              "fast replay rendering", 4)
+                assert rows["first-audio-rendered"]["ok"], rows
+                assert rows["backend-open"]["ms"] - rows["durable-start-committed"]["ms"] < 150, rows
+                replay = ctl(env, "play-extension", EXT, "native-http")["correlation"]
+                rows = until(lambda: (r if (r := stages(env, replay)).get("first-audio-rendered") else None),
+                             "same-URL replay rendering", 4)
                 assert rows["first-audio-rendered"]["ok"], rows
                 assert rows["backend-open"]["ms"] - rows["durable-start-committed"]["ms"] < 150, rows
 
@@ -214,6 +223,9 @@ def main():
                 time.sleep(8.2)
                 assert ctl(env, "instance")["pid"] == host.pid
                 assert not any("Playback timed out waiting for audio" in line for line in trace.read_text().splitlines())
+                retired = until(lambda: stages(env, first).get("previous-source-retired"),
+                                "slow source retirement", 2)
+                assert retired["ms"] > stages(env, second)["backend-open"]["ms"] + 8000
                 gateway.release.set()
                 ctl(env, "quit", "--wait", "--timeout", "15000", timeout=18)
                 assert host.wait(5) == 0

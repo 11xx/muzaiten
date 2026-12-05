@@ -158,6 +158,7 @@ LC_ALL=C sort -s -k2,2n playback.log |
 | `source-headers`, `source-first-buffer` | The HTTP source reports its response headers and pushes its first encoded buffer. A successful HTTP status is 2xx. |
 | `preroll` | The pipeline reaches PAUSED from READY with the first decoded data prepared. |
 | `first-audio-rendered` | The first buffer push returns from the audio sink with an increased render count. This measures software rendering. The sound server and hardware can add latency before the listener hears the sample. |
+| `previous-source-retired` | A previous pipeline finishes closing after a track switch. This stage is recorded for retirements taking at least 100 ms and remains attached to the previous attempt. |
 
 Subtract `resolve-dispatch` from `resolve-reply` for resolution time.
 Subtract `handle-accepted` from `backend-open` for host admission and

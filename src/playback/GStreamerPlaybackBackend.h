@@ -82,10 +82,12 @@ private:
     void playDsd(const QUrl &url, State targetState);
 
     quint64 m_nextTimingAttempt = 0;
+    quint64 m_currentTimingAttempt = 0;
     std::unique_ptr<GstPlaybackTiming> m_timing;
     void observeOpen(GstElement *sink, bool network);
     void failPendingTimingOpen();
-    void rebuildPipeline();
+    void rebuildPipeline(bool resetPosition = true);
+    void retirePipeline();
     bool configureSink();
     void releaseAudioSink();
     // The endpoint the next shared stream must request, or empty to leave the
