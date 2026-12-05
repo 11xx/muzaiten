@@ -1,12 +1,6 @@
-# Each test imports the compile interface of the production library it exercises.
-# The shared image contains the actual production objects, including AUTOMOC
+# Tests import the compile interface of the production library they exercise.
+# Each shared image contains the actual production objects, including AUTOMOC
 # output and objects built with target-specific floating-point options.
-add_library(muzaiten_test_core SHARED)
-add_library(muzaiten_test_credentials SHARED)
-set_target_properties(muzaiten_test_core muzaiten_test_credentials PROPERTIES
-    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF
-    LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/tests")
-
 get_property(project_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
 set(test_archives "")
 foreach(target IN LISTS project_targets)
@@ -16,28 +10,43 @@ foreach(target IN LISTS project_targets)
     endif()
 endforeach()
 
-foreach(archive IN LISTS test_archives)
-    set(image muzaiten_test_core)
-    if(archive STREQUAL "muzaiten_lastfm_credentials")
-        # The build-input test configures and rebuilds this tiny caller in isolation.
-        set(image muzaiten_test_credentials)
-    endif()
-    target_sources(${image} PRIVATE "$<TARGET_OBJECTS:${archive}>")
-    string(REGEX REPLACE "^muzaiten_" "" component "${archive}")
-    add_library(muzaiten_test_link_${component} INTERFACE)
-    add_library(testlib::${component} ALIAS muzaiten_test_link_${component})
-    target_link_libraries(muzaiten_test_link_${component} INTERFACE
-        "$<COMPILE_ONLY:${archive}>" ${image})
+# Short-lived codec and storage callers only load their own dependencies.
+# The build-input test also rebuilds its credential caller in isolation.
+set(muzaiten_test_musicdata_members muzaiten_musicdata muzaiten_musicdata_adapter)
+set(muzaiten_test_domain_members muzaiten_core muzaiten_store_paths muzaiten_domain)
+set(muzaiten_test_credentials_members muzaiten_lastfm_credentials)
+set(muzaiten_test_core_members ${test_archives})
+list(REMOVE_ITEM muzaiten_test_core_members ${muzaiten_test_musicdata_members}
+    ${muzaiten_test_domain_members} ${muzaiten_test_credentials_members})
 
-    # External libraries satisfy both the image and direct calls in test code.
-    # Only the selected archive's compile definitions propagate to each test.
+foreach(image IN ITEMS muzaiten_test_musicdata muzaiten_test_domain muzaiten_test_credentials muzaiten_test_core)
+    add_library(${image} SHARED)
+    set_target_properties(${image} PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF
+        LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/tests")
+    foreach(archive IN LISTS ${image}_members)
+        set(test_image_${archive} ${image})
+        target_sources(${image} PRIVATE "$<TARGET_OBJECTS:${archive}>")
+        string(REGEX REPLACE "^muzaiten_" "" component "${archive}")
+        add_library(muzaiten_test_link_${component} INTERFACE)
+        add_library(testlib::${component} ALIAS muzaiten_test_link_${component})
+        target_link_libraries(muzaiten_test_link_${component} INTERFACE
+            "$<COMPILE_ONLY:${archive}>" ${image})
+    endforeach()
+endforeach()
+
+# Link edges between images and external dependencies follow the same archives.
+# LINK_ONLY keeps each test's compile flags scoped to its selected components.
+foreach(archive IN LISTS test_archives)
+    set(image ${test_image_${archive}})
     get_target_property(dependencies ${archive} LINK_LIBRARIES)
     if(dependencies)
         foreach(dependency IN LISTS dependencies)
-            if(NOT dependency IN_LIST test_archives)
+            if(dependency IN_LIST test_archives)
+                set(dependency ${test_image_${dependency}})
+            endif()
+            if(NOT dependency STREQUAL image)
                 target_link_libraries(${image} PUBLIC "$<LINK_ONLY:${dependency}>")
             endif()
         endforeach()
     endif()
 endforeach()
-target_link_libraries(muzaiten_test_core PRIVATE muzaiten_test_credentials)
