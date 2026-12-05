@@ -37,11 +37,10 @@ private:
     void refresh();
     void updateActions();
     void updateInspector();
-    void updateBannerButtonLabel();
     void selectSecretBackend(int index);
     void promptForPassphrase(bool create);
     void copyCredentials();
-    void approveSelectedUpdate(bool migrateSession);
+    void approveSelectedUpdate();
     void setSelectedEnabled(bool enabled, const QStringList &grants = {});
     void grantOptional();
     void changeConnection(bool remove);
@@ -70,10 +69,7 @@ private:
     QFrame *m_updateBanner = nullptr;
     QLabel *m_updateSummary = nullptr;
     QLabel *m_updateCaps = nullptr;
-    QCheckBox *m_keepSessionCheck = nullptr;
     QPushButton *m_updateBtn = nullptr;
-    QString m_updateBannerExtensionId;
-    bool m_updateBannerKeepSession = true;
     QLabel *m_detailAccount = nullptr;
     QLabel *m_detailCaps = nullptr;
     QLabel *m_detailActivityLabel = nullptr;
@@ -106,7 +102,6 @@ private:
     QAction *m_connectAction = nullptr;
     QAction *m_grantAction = nullptr;
     QAction *m_action = nullptr;
-    QAction *m_updateFreshAction = nullptr;
     QAction *m_disableAction = nullptr;
     QAction *m_removeAction = nullptr;
 

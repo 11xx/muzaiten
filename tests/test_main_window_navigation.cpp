@@ -4156,7 +4156,7 @@ private slots:
                  qPrintable(window.m_queueScreen->m_playlistDiffLabel->text()));
     }
 
-    void updateBannerPreservesKeepSessionAndRowsOnRefresh()
+    void updateBannerPreservesAccountAndRowsOnRefresh()
     {
         QTemporaryDir stateRoot;
         QVERIFY(stateRoot.isValid());
@@ -4241,8 +4241,6 @@ for raw in sys.stdin:
             auto windowOwner = updated.makeWindow();
             ExtensionsDialog dialog(updated.client(), windowOwner.get());
             QTRY_VERIFY(!dialog.m_updateBanner->isHidden() && dialog.m_table->rowCount() == 1);
-            QVERIFY(!dialog.m_keepSessionCheck->isHidden());
-            QVERIFY(dialog.m_keepSessionCheck->isChecked());
             QCOMPARE(dialog.m_updateBtn->text(), QStringLiteral("&Update and keep session"));
 
             auto *item0 = dialog.m_table->item(0, 0);
@@ -4250,35 +4248,25 @@ for raw in sys.stdin:
             auto *item2 = dialog.m_table->item(0, 2);
             QVERIFY(item0 && item1 && item2);
 
-            // Unchecking must update the button label and survive periodic refreshes; unchanged rows stay intact.
-            dialog.m_keepSessionCheck->setChecked(false);
-            QCOMPARE(dialog.m_updateBtn->text(), QStringLiteral("&Approve update"));
-
             const quint64 revBefore = dialog.m_revision;
             dialog.refresh();
             QTRY_VERIFY(dialog.m_revision > revBefore && !dialog.m_refreshPending);
 
-            QVERIFY(!dialog.m_keepSessionCheck->isChecked());
-            QCOMPARE(dialog.m_updateBtn->text(), QStringLiteral("&Approve update"));
+            QCOMPARE(dialog.m_updateBtn->text(), QStringLiteral("&Update and keep session"));
             QCOMPARE(dialog.m_table->item(0, 0), item0);
             QCOMPARE(dialog.m_table->item(0, 1), item1);
             QCOMPARE(dialog.m_table->item(0, 2), item2);
 
-            // Opt-out must survive session eligibility disappearing and returning while the same banner stays open.
             dialog.m_extensions[0].hasMigratableSession = false;
             dialog.updateInspector();
             QVERIFY(!dialog.m_updateBanner->isHidden());
-            QVERIFY(dialog.m_keepSessionCheck->isHidden());
             QCOMPARE(dialog.m_updateBtn->text(), QStringLiteral("&Approve update"));
 
             dialog.m_extensions[0].hasMigratableSession = true;
             dialog.updateInspector();
             QVERIFY(!dialog.m_updateBanner->isHidden());
-            QVERIFY(!dialog.m_keepSessionCheck->isHidden());
-            QVERIFY(!dialog.m_keepSessionCheck->isChecked());
-            QCOMPARE(dialog.m_updateBtn->text(), QStringLiteral("&Approve update"));
+            QCOMPARE(dialog.m_updateBtn->text(), QStringLiteral("&Update and keep session"));
 
-            // Closing and reopening the banner resets the default back to keeping the session.
             dialog.m_extensions[0].updateAvailable = false;
             dialog.updateInspector();
             QVERIFY(dialog.m_updateBanner->isHidden());
@@ -4286,7 +4274,6 @@ for raw in sys.stdin:
             dialog.m_extensions[0].updateAvailable = true;
             dialog.updateInspector();
             QVERIFY(!dialog.m_updateBanner->isHidden());
-            QVERIFY(dialog.m_keepSessionCheck->isChecked());
             QCOMPARE(dialog.m_updateBtn->text(), QStringLiteral("&Update and keep session"));
         }
     }

@@ -497,9 +497,10 @@ With the `connections` grant, the helper can send:
 a digest of the reference and keeps the raw reference and name out of
 introspection. There is one current binding per approved extension on this
 installation. Opening the same account for the same fingerprint keeps its
-host-issued connection ID and increments its generation. Opening a different
-account or opening under a new approved fingerprint creates a fresh ID and
-retires the earlier association. The optional context on `connections.open`
+host-issued connection ID and increments its generation. An approved update
+rebinds that ID and its credential slots to the new fingerprint. Opening a
+different account from the current live binding creates a fresh ID and retires
+the earlier association. The optional context on `connections.open`
 must match the calling process's live binding. A different extension's context
 cannot be used. A committed binding can survive losing the process before
 it receives the reply.
@@ -597,13 +598,19 @@ are rejected.
 | `storage_damaged`, `storage_unsupported` | The vault did not validate or its format or KDF is unsupported |
 | `canceled`, `timeout`, `extension_unavailable` | The v1 request ended, expired or lost its session |
 
-The host scopes storage by the local profile, approved extension ID and
-fingerprint, host-issued connection ID and registered slot. Profile paths
+The host authorizes slot access against the approved fingerprint, manifest
+slot declarations and live connection generation. Storage keys use the local
+profile, extension ID, connection's originating credential fingerprint,
+host-issued connection ID and slot name. Updating rebinds this namespace
+atomically with the connection and works with locked and inactive backends. Profile paths
 resolve existing directory symlinks even before helper directories exist. The generation
 authorizes the live exchange. Reopening the same approved account keeps its
 stored credentials across helper and app restarts when a persistent backend
-is selected and accessible. Replacing an account or fingerprint creates a
-distinct binding.
+is selected and accessible. Replacing an account creates a distinct binding.
+The host records slot and backend identities before admitting writes or
+transfers. After retirement commits, it deletes the recorded slots. Startup
+indexes existing connections using the installed manifest and retries pending
+deletions. A locked or unavailable backend leaves cleanup pending.
 Restored portable facts require local approval and a newly established
 association.
 
@@ -1057,6 +1064,7 @@ The runtime handles these commands, with arguments in an `args` object:
 | `extensions-list` | none | `extensions`, `storage_ready`, `storage_error`, `secret_storage` |
 | `extensions-status` | optional `id` | same, filtered by id |
 | `extensions-enable` | `id`, optional `grants` array | `accepted: true` after approval is accepted |
+| `extensions-update` | `id`, optional `grants` array | `accepted: true` after the update preserves the account |
 | `extensions-disable` | `id`, optional `acknowledge_backlog: true` | retains the backlog |
 | `extensions-connect` | `id` | starts the approved helper to open a connection |
 | `extensions-remove-connection` | `id`, `connection`, `generation` | accepts retirement of the current association |
@@ -1064,7 +1072,15 @@ The runtime handles these commands, with arguments in an `args` object:
 
 Status returns `capabilities` (required declarations), `optional_capabilities`,
 `available_optional` and `granted` separately. The `readiness` array
-contains capability snapshots. The `connections` array contains opaque IDs,
+contains capability snapshots. An account error from the active helper
+changes the extension state to `needs-sign-in` and exposes the error code in
+`last_error`. A pending update exposes `update_available`, `approved_version`,
+`version` and `capabilities_changed` (null for an unknown comparison).
+`credential_cleanup_pending` counts remaining slot/backend identities and
+`credential_cleanup_unindexed` counts retired connections whose historical
+manifest slot list is unknown. Available slot names are checked once. Newly
+discovered names can resolve more opaque historical keys.
+`credential_cleanup_error` gives the latest cleanup failure. The `connections` array contains opaque IDs,
 generations, connected and retired flags, and work snapshots. Status omits
 helper account references. Connection and action commands acknowledge
 submission. Status reports the resulting connection state. The runtime applies

@@ -401,7 +401,7 @@ void ExtensionOutboxTest::schemaOneMigrationPreservesBytesAndRollsBackOnRecovery
         QSqlQuery sql(inspect.db);
         QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version")) && sql.next());
         QCOMPARE(sql.value(0).toInt(), ExtensionOutbox::currentSchemaVersion);
-        QCOMPARE(ExtensionOutbox::currentSchemaVersion, 3);
+        QCOMPARE(ExtensionOutbox::currentSchemaVersion, 4);
         QVERIFY(sql.exec(QStringLiteral("SELECT payload,acked_ms FROM events WHERE seq=4")) && sql.next());
         QCOMPARE(sql.value(0).toByteArray(), finished);
         QCOMPARE(sql.value(1).toInt(), 333);
@@ -504,7 +504,7 @@ void ExtensionOutboxTest::schemaTwoMigrationPreservesConnectionsAndEnrichesEvent
     QVERIFY(inspect.db.open());
     QSqlQuery sql(inspect.db);
     QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version")) && sql.next());
-    QCOMPARE(sql.value(0).toInt(), 3);
+    QCOMPARE(sql.value(0).toInt(), ExtensionOutbox::currentSchemaVersion);
     QVERIFY(sql.exec(QStringLiteral("SELECT count(*) FROM connections WHERE id='conn-alpha'")) && sql.next());
     QCOMPARE(sql.value(0).toInt(), 1);
 }
@@ -674,7 +674,7 @@ void ExtensionOutboxTest::newerStoreIsRefusedWithoutChangingItsJournalMode()
         Connection newer(path);
         QVERIFY(newer.db.open());
         QSqlQuery sql(newer.db);
-        QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version=4")));
+        QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version=5")));
         QVERIFY(sql.exec(QStringLiteral("CREATE TABLE sentinel (value BLOB)")));
         QVERIFY(sql.exec(QStringLiteral("INSERT INTO sentinel VALUES (X'000102')")));
     }

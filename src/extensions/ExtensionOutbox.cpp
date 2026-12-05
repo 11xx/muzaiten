@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QPointer>
 #include <QSqlDatabase>
 #include <QSqlError>
@@ -175,7 +176,14 @@ public:
                                    " created_ms INTEGER NOT NULL, PRIMARY KEY(extension_id,session), UNIQUE(listen_id))"))
             && (from == 0 || backfillSchema3())
             && exec(QStringLiteral("PRAGMA user_version=3"))));
-        if (!step3) { db.rollback(); return false; }
+        const bool step4 = step3 && (from >= 4 || (
+            exec(QStringLiteral("ALTER TABLE connections ADD COLUMN legacy_credentials INTEGER NOT NULL DEFAULT 1"))
+            && exec(QStringLiteral("ALTER TABLE connections ADD COLUMN credential_fingerprint BLOB"))
+            && exec(QStringLiteral("ALTER TABLE connections ADD COLUMN legacy_slot_names TEXT"))
+            && exec(QStringLiteral("CREATE TABLE connection_credentials (connection_id TEXT NOT NULL, fingerprint BLOB NOT NULL,"
+                                   " slot TEXT NOT NULL, backend INTEGER NOT NULL, PRIMARY KEY(connection_id,fingerprint,slot,backend))"))
+            && exec(QStringLiteral("PRAGMA user_version=4"))));
+        if (!step4) { db.rollback(); return false; }
 
         if (from > 0 && from < ExtensionOutbox::currentSchemaVersion) {
             if (migrationHook && !migrationHook(db)) {
@@ -214,7 +222,7 @@ public:
         }
         if (!db.commit()) { db.rollback(); return false; }
         if (!exec(QStringLiteral("PRAGMA journal_mode=WAL"))) return false;
-        // Migrations preserve every existing row. Normal retention resumes on schema-3 opens.
+        // Migrations preserve every existing row. Retention runs when opening the current schema.
         if (from == ExtensionOutbox::currentSchemaVersion && !pruneAcknowledged()) return false;
         ready = true;
         return true;
@@ -326,19 +334,43 @@ public:
         if (!query.isNull(6)) row.status.work.unknown = query.value(6).toInt();
         row.status.work.nextWakeMs = query.value(7).toLongLong();
         row.accountHash = query.value(8).toByteArray();
+        row.legacyCredentials = query.value(9).toBool();
+        row.credentialFingerprint = query.value(10).toByteArray();
+        for (const auto &slot : QJsonDocument::fromJson(query.value(11).toByteArray()).array())
+            row.legacySlotNames.append(slot.toString());
         return row;
     }
     bool loadConnections(const QString &extension, QVector<ExtensionStoredConnection> &result)
     {
         QSqlQuery query(db);
-        const QString columns = QStringLiteral("SELECT extension_id,fingerprint,id,generation,retired,pending,unknown,wake_ms,account_hash FROM connections");
+        const QString columns = QStringLiteral("SELECT extension_id,fingerprint,id,generation,retired,pending,unknown,wake_ms,account_hash,legacy_credentials,COALESCE(credential_fingerprint,fingerprint),legacy_slot_names FROM connections");
         if (extension.isEmpty()) query.prepare(columns);
         else {
             query.prepare(columns + QStringLiteral(" WHERE extension_id=?"));
             query.addBindValue(extension);
         }
         if (!query.exec()) return false;
-        while (query.next()) result.append(stored(query));
+        QHash<QString, qsizetype> byId;
+        while (query.next()) {
+            auto row = stored(query);
+            byId.insert(row.status.ref.id, result.size());
+            result.append(std::move(row));
+        }
+        if (query.lastError().isValid()) return false;
+        query.finish();
+        QString select = QStringLiteral("SELECT s.connection_id,s.fingerprint,s.slot,s.backend FROM connection_credentials s");
+        if (!extension.isEmpty()) select += QStringLiteral(" JOIN connections c ON c.id=s.connection_id WHERE c.extension_id=?");
+        query.prepare(select);
+        if (!extension.isEmpty()) query.addBindValue(extension);
+        if (!query.exec()) return false;
+        while (query.next()) {
+            const auto row = byId.constFind(query.value(0).toString());
+            const auto backend = query.value(3).toInt();
+            if (row == byId.cend() || backend < 0 || backend > static_cast<int>(ExtensionSecretBackend::Passphrase))
+                return false;
+            result[*row].credentials.append({query.value(1).toByteArray(), query.value(2).toString(),
+                                             static_cast<ExtensionSecretBackend>(backend)});
+        }
         return !query.lastError().isValid();
     }
     QString openConnection(const ExtensionConnectionOperation &op, QVector<ExtensionStoredConnection> &result)
@@ -351,7 +383,9 @@ public:
         bool reopen = false;
         if (query.next()) {
             current = {query.value(0).toString(), query.value(1).toLongLong()};
-            reopen = query.value(2).toByteArray() == op.fingerprint && query.value(3).toByteArray() == op.accountHash;
+            if (query.value(2).toByteArray() != op.fingerprint) return QStringLiteral("stale_connection");
+            reopen = query.value(3).toByteArray() == op.accountHash;
+            if (!reopen && op.ref != current) return QStringLiteral("stale_connection");
             if (reopen && current.generation >= extensionSafeInteger) return QStringLiteral("connection_unavailable");
         } else if (query.lastError().isValid()) return QStringLiteral("storage_unavailable");
         query.finish();
@@ -373,7 +407,7 @@ public:
         }
         if (!current.id.isEmpty() && !query.exec()) return QStringLiteral("storage_unavailable");
         if (!reopen) {
-            query.prepare(QStringLiteral("INSERT INTO connections(extension_id,fingerprint,id,generation,account_hash) VALUES(?,?,?,1,?)"));
+            query.prepare(QStringLiteral("INSERT INTO connections(extension_id,fingerprint,id,generation,account_hash,legacy_credentials) VALUES(?,?,?,1,?,0)"));
             query.addBindValue(op.extension);
             query.addBindValue(op.fingerprint);
             query.addBindValue(QUuid::createUuid().toString(QUuid::Id128));
@@ -394,7 +428,7 @@ public:
         } else if (op.kind == Kind::MigrateFingerprint) {
             if (op.newFingerprint.isEmpty() || op.ref.generation >= extensionSafeInteger)
                 return QStringLiteral("connection_unavailable");
-            query.prepare(QStringLiteral("UPDATE connections SET fingerprint=?,generation=generation+1") + scope);
+            query.prepare(QStringLiteral("UPDATE connections SET credential_fingerprint=COALESCE(credential_fingerprint,fingerprint),fingerprint=?,generation=generation+1") + scope);
             query.addBindValue(op.newFingerprint);
         } else {
             query.prepare(QStringLiteral("UPDATE connections SET pending=?,unknown=?,wake_ms=?") + scope);
@@ -411,6 +445,47 @@ public:
         if (query.numRowsAffected() != 1) return QStringLiteral("stale_connection");
         return loadConnections(op.extension, result) ? QString() : QStringLiteral("storage_unavailable");
     }
+    QString credentials(const ExtensionConnectionOperation &op, QVector<ExtensionStoredConnection> &result)
+    {
+        using Kind = ExtensionConnectionOperation::Kind;
+        QSqlQuery query(db);
+        query.prepare(QStringLiteral("SELECT retired,legacy_credentials,legacy_slot_names FROM connections WHERE extension_id=? AND id=? AND fingerprint=? AND generation=?"));
+        query.addBindValue(op.extension);
+        query.addBindValue(op.ref.id);
+        query.addBindValue(op.fingerprint);
+        query.addBindValue(op.ref.generation);
+        if (!query.exec()) return QStringLiteral("storage_unavailable");
+        if (!query.next()) return query.lastError().isValid() ? QStringLiteral("storage_unavailable") : QStringLiteral("stale_connection");
+        const bool retired = query.value(0).toBool();
+        const bool legacy = query.value(1).toBool();
+        auto knownNames = QJsonDocument::fromJson(query.value(2).toByteArray()).array();
+        query.finish();
+        const bool forget = op.kind == Kind::ForgetCredential;
+        if ((forget && !retired) || (op.kind == Kind::RegisterCredentials && retired))
+            return QStringLiteral("stale_connection");
+        if (op.kind != Kind::IndexLegacyCredentials || legacy) {
+            query.prepare(forget
+                ? QStringLiteral("DELETE FROM connection_credentials WHERE connection_id=? AND fingerprint=? AND slot=? AND backend=?")
+                : QStringLiteral("INSERT OR IGNORE INTO connection_credentials(connection_id,fingerprint,slot,backend) VALUES(?,?,?,?)"));
+            for (const auto &slot : op.credentials) {
+                query.bindValue(0, op.ref.id);
+                query.bindValue(1, slot.fingerprint);
+                query.bindValue(2, slot.name);
+                query.bindValue(3, static_cast<int>(slot.backend));
+                if (!query.exec()) return QStringLiteral("storage_unavailable");
+            }
+            if (op.kind == Kind::IndexLegacyCredentials) {
+                for (const auto &slot : op.credentials)
+                    if (!knownNames.contains(slot.name)) knownNames.append(slot.name);
+                query.prepare(QStringLiteral("UPDATE connections SET legacy_credentials=?,legacy_slot_names=? WHERE id=?"));
+                query.addBindValue(!op.completeLegacyIndex);
+                query.addBindValue(QJsonDocument(knownNames).toJson(QJsonDocument::Compact));
+                query.addBindValue(op.ref.id);
+                if (!query.exec()) return QStringLiteral("storage_unavailable");
+            }
+        }
+        return loadConnections(op.extension, result) ? QString() : QStringLiteral("storage_unavailable");
+    }
     QString connections(const ExtensionConnectionOperation &op, QVector<ExtensionStoredConnection> &result)
     {
         using Kind = ExtensionConnectionOperation::Kind;
@@ -419,7 +494,14 @@ public:
             return loadConnections({}, result) ? QString() : QStringLiteral("storage_unavailable");
         if (op.stillRequested && !op.stillRequested()) return QStringLiteral("canceled");
         if (!db.transaction()) return QStringLiteral("storage_unavailable");
-        auto code = op.kind == Kind::Open ? openConnection(op, result) : updateConnection(op, result);
+        QString code;
+        switch (op.kind) {
+        case Kind::Open: code = openConnection(op, result); break;
+        case Kind::RegisterCredentials:
+        case Kind::IndexLegacyCredentials:
+        case Kind::ForgetCredential: code = credentials(op, result); break;
+        default: code = updateConnection(op, result); break;
+        }
         if (code.isEmpty() && op.stillRequested && !op.stillRequested()) code = QStringLiteral("canceled");
         if (code.isEmpty() && db.commit()) return {};
         db.rollback();

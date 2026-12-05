@@ -34,29 +34,41 @@ struct ExtensionSessionListen {
     QString connectionId;
     qint64 createdMs = 0;
 };
+struct ExtensionCredentialSlot {
+    QByteArray fingerprint;
+    QString name;
+    ExtensionSecretBackend backend;
+    bool operator==(const ExtensionCredentialSlot &) const = default;
+};
 struct ExtensionStoredConnection {
     QString extension;
     QByteArray fingerprint;
     ExtensionConnectionStatus status;
     bool removed = false;
     QByteArray accountHash;
+    QByteArray credentialFingerprint;
+    bool legacyCredentials = false;
+    QStringList legacySlotNames;
+    QList<ExtensionCredentialSlot> credentials;
 };
 struct ExtensionConnectionOperation {
-    enum class Kind { Load, Open, Remove, Work, ConsumeWake, MigrateFingerprint };
+    enum class Kind { Load, Open, Remove, Work, ConsumeWake, MigrateFingerprint, RegisterCredentials, IndexLegacyCredentials, ForgetCredential };
     Kind kind = Kind::Load;
     QString extension;
     QByteArray fingerprint, newFingerprint, accountHash;
     ExtensionConnectionRef ref;
     std::optional<ExtensionConnectionRef> reopenOnly;
     ExtensionWorkStatus work;
+    QList<ExtensionCredentialSlot> credentials;
     bool allowAfterRemoval = false;
+    bool completeLegacyIndex = false;
     std::function<bool()> stillRequested;
 };
 // The SQLite connection and every durable write belong to a dedicated worker.
 class ExtensionOutbox final : public QObject {
     Q_OBJECT
 public:
-    static constexpr int currentSchemaVersion = 3;
+    static constexpr int currentSchemaVersion = 4;
     using Completion = std::function<void(bool, QString)>;
     using MigrationHook = std::function<bool(QSqlDatabase &)>;
     explicit ExtensionOutbox(QString path, QObject *parent = nullptr);

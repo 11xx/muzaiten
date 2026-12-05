@@ -719,90 +719,6 @@ void ExtensionSecrets::transfer(const QString &extension, const QByteArray &fing
     }, true);
 }
 
-void ExtensionSecrets::migrateFingerprint(const QString &extension, const QByteArray &oldFingerprint,
-                                          const QByteArray &newFingerprint, const QString &connection,
-                                          const QStringList &registeredSlots, Active active, TransferReply reply)
-{
-    if (d->stopped || oldFingerprint.isEmpty() || newFingerprint.isEmpty() || oldFingerprint == newFingerprint
-        || connection.isEmpty() || !active()) {
-        reply({Result::Cancelled, {}});
-        return;
-    }
-    if (!idle()) { reply({Result::Busy, {}}); return; }
-    const Backend backend = d->status.backend;
-    if (backend == Backend::Passphrase && !d->stores.vault) {
-        reply({Result::Locked, {}});
-        return;
-    }
-    if (backend == Backend::SessionMemory) {
-        TransferReport report;
-        for (const auto &slot : registeredSlots) {
-            const auto oldKey = d->slotKey(extension, oldFingerprint, connection, slot);
-            const auto newKey = d->slotKey(extension, newFingerprint, connection, slot);
-            const auto value = d->stores.memory.value(oldKey);
-            if (!value) {
-                report.entries.append({slot, Result::Missing, {}});
-                continue;
-            }
-            if (!d->stores.memory.contains(newKey) && d->stores.memory.size() >= maxMemorySlots) {
-                report.entries.append({slot, Result::Busy, {}});
-                report.result = Result::Busy;
-                break;
-            }
-            d->stores.memory.insert(newKey, value);
-            report.entries.append({slot, Result::Ok, {}});
-        }
-        reply(std::move(report));
-        return;
-    }
-    const bool usesVault = backend == Backend::Passphrase;
-    Stores worker{d->stores.scope, d->stores.vaultScope, d->stores.stateRoot,
-                  usesVault ? d->stores.vault : nullptr, d->stores.keyring, {}};
-    struct KeyPair { QString slot; QByteArray oldKey; QByteArray newKey; };
-    QList<KeyPair> pairs;
-    pairs.reserve(registeredSlots.size());
-    for (const auto &slot : registeredSlots) {
-        pairs.append({slot,
-                      d->slotKey(extension, oldFingerprint, connection, slot),
-                      d->slotKey(extension, newFingerprint, connection, slot)});
-    }
-    const QDeadlineTimer deadline(30000, Qt::PreciseTimer);
-    auto current = [selection = d->selection, vault = d->vaultEpoch, usesVault, active = std::move(active)] {
-        return *selection && (!usesVault || *vault) && active();
-    };
-    d->launch(deadline, [pairs = std::move(pairs), worker = std::move(worker), current, deadline, backend](GCancellable *cancel) {
-        TransferReport report;
-        QByteArray keyringOwner;
-        for (const auto &pair : pairs) {
-            auto slotDeadline = QDeadlineTimer(8000, Qt::PreciseTimer);
-            if (deadline < slotDeadline) slotDeadline = deadline;
-            Task readTask{pair.oldKey, {}, Operation::Get, slotDeadline, current, {}, &keyringOwner};
-            const auto original = worker.access(backend, readTask, cancel);
-            if (original.result == Result::Missing) {
-                report.entries.append({pair.slot, Result::Missing, {}});
-                continue;
-            }
-            if (original.result != Result::Ok) {
-                report.entries.append({pair.slot, original.result, {}});
-                if (report.result == Result::Ok) report.result = original.result;
-                break;
-            }
-            Task writeTask{pair.newKey, original.value, Operation::PutIfMissing, slotDeadline, current, {},
-                           &keyringOwner, backend == Backend::Keyring};
-            const auto verified = putVerified(worker, backend, std::move(writeTask), cancel);
-            report.entries.append({pair.slot, verified.result, {}});
-            if (verified.result != Result::Ok) {
-                if (report.result == Result::Ok) report.result = verified.result;
-                break;
-            }
-        }
-        return report;
-    }, [current, reply = std::move(reply)](TransferReport report) {
-        if (!current()) report.result = Result::Cancelled;
-        reply(std::move(report));
-    }, true);
-}
-
 void ExtensionSecrets::request(const QString &extension, const QByteArray &fingerprint, const QString &connection,
                                const QString &slot, Operation operation, QByteArray value, QDeadlineTimer deadline,
                                Active active, Reply reply)
@@ -817,6 +733,25 @@ void ExtensionSecrets::request(const QString &extension, const QByteArray &finge
         [selection = d->selection, vault = d->vaultEpoch, passphrase, active = std::move(active)] {
             return *selection && (!passphrase || *vault) && active();
         }, std::move(reply)});
+    d->dispatch();
+}
+
+void ExtensionSecrets::discard(const QString &extension, const QByteArray &fingerprint, const QString &connection,
+                               const QString &slot, Backend backend, Reply reply)
+{
+    const auto key = d->slotKey(extension, fingerprint, connection, slot);
+    if (backend == Backend::SessionMemory) {
+        reply(d->stores.memory.remove(key) ? Result::Ok : Result::Missing, {});
+        return;
+    }
+    if (backend == Backend::Passphrase && !d->stores.vault) {
+        reply(ExtensionSecretVault::lockedSlotStatus(d->stores.stateRoot), {});
+        return;
+    }
+    if (d->stopped || d->pending.size() >= maxPending) { reply(Result::Busy, {}); return; }
+    d->pending.enqueue({key, {}, Operation::Delete, QDeadlineTimer(8000, Qt::PreciseTimer),
+        [epoch = d->vaultEpoch, backend] { return backend != Backend::Passphrase || *epoch; },
+        std::move(reply), nullptr, false, backend});
     d->dispatch();
 }
 

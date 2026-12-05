@@ -47,6 +47,7 @@ QString extensionStateName(ExtensionStatus::State state)
     case ExtensionStatus::State::Stopped: return QStringLiteral("stopped");
     case ExtensionStatus::State::Starting: return QStringLiteral("starting");
     case ExtensionStatus::State::Ready: return QStringLiteral("ready");
+    case ExtensionStatus::State::NeedsSignIn: return QStringLiteral("needs-sign-in");
     case ExtensionStatus::State::NeedsAttention: return QStringLiteral("needs-attention");
     case ExtensionStatus::State::Crashed: return QStringLiteral("crashed");
     case ExtensionStatus::State::Refused: return QStringLiteral("refused");
@@ -64,6 +65,7 @@ bool extensionCanInvokeActions(ExtensionStatus::State state)
     case ExtensionStatus::State::Stopped:
     case ExtensionStatus::State::Starting:
     case ExtensionStatus::State::Ready:
+    case ExtensionStatus::State::NeedsSignIn:
     case ExtensionStatus::State::NeedsAttention:
         return true;
     }
@@ -146,6 +148,10 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
             {QStringLiteral("service_items"), serviceItems},
             {QStringLiteral("streaming_capacity"), status.streamingCapacity.toJson()},
             {QStringLiteral("sign_in_available"), status.signInAvailable},
+            {QStringLiteral("credential_cleanup_error"), status.cleanupError},
+            {QStringLiteral("credential_cleanup_pending"), status.cleanupPending},
+            {QStringLiteral("credential_cleanup_unindexed"), status.cleanupUnindexed},
+            {QStringLiteral("capabilities_changed"), status.capabilitiesChanged ? QJsonValue(*status.capabilitiesChanged) : QJsonValue()},
             {QStringLiteral("update_available"), status.updateAvailable},
             {QStringLiteral("approved_version"), status.approvedVersion},
             {QStringLiteral("has_migratable_session"), status.hasMigratableSession},

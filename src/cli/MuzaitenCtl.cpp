@@ -208,6 +208,7 @@ void printUsage()
         "  extensions list | status [id]  inspect Extensions without starting them\n"
         "  extensions-log ID       read bounded, redacted helper diagnostics\n"
         "  extensions enable <id> [--grant <capability>]  approve unsandboxed user code\n"
+        "  extensions update <id> [--grant <capability>]  update and keep the account\n"
         "  extensions disable <id> [--acknowledge-backlog]  retain pending reports\n"
         "  extensions connect <id>  start the approved helper to open a connection\n"
         "  extensions remove-connection <id> <connection> <generation>  retire a connection\n"
@@ -3344,8 +3345,8 @@ int main(int argc, char **argv) try
             if (arguments.size() > (verb == QLatin1String("status") ? 1 : 0))
                 return fail(QStringLiteral("extensions list takes no arguments; status accepts an optional id"));
             if (!arguments.isEmpty()) args.insert(QStringLiteral("id"), arguments.takeFirst());
-        } else if (verb == QLatin1String("enable") || verb == QLatin1String("disable")) {
-            const bool enable = verb == QLatin1String("enable");
+        } else if (verb == QLatin1String("enable") || verb == QLatin1String("update") || verb == QLatin1String("disable")) {
+            const bool enable = verb != QLatin1String("disable");
             const bool acknowledge = !enable && arguments.removeAll(QStringLiteral("--acknowledge-backlog")) > 0;
             if (arguments.isEmpty()) return fail(QStringLiteral("Extension id is required"));
             args.insert(QStringLiteral("id"), arguments.takeFirst());
@@ -3358,7 +3359,7 @@ int main(int argc, char **argv) try
                 }
                 if (!grants.isEmpty()) args.insert(QStringLiteral("grants"), grants);
             }
-            if (!arguments.isEmpty()) return fail(QStringLiteral("Invalid extension enable or disable option"));
+            if (!arguments.isEmpty()) return fail(QStringLiteral("Invalid extension approval or disable option"));
         } else if (verb == QLatin1String("connect")) {
             if (arguments.size() != 1) return fail(QStringLiteral("extensions connect needs an id"));
             args.insert(QStringLiteral("id"), arguments.first());
@@ -3631,6 +3632,21 @@ int main(int argc, char **argv) try
                     qPrintable(extension.value(QStringLiteral("last_error")).toString()),
                     qPrintable(granted.join(QLatin1Char(','))));
                 if (command != QLatin1String("extensions-status")) continue;
+                const auto pending = extension.value(QStringLiteral("credential_cleanup_pending")).toInteger();
+                const auto unindexed = extension.value(QStringLiteral("credential_cleanup_unindexed")).toInteger();
+                if (pending || unindexed)
+                    std::printf("  credential cleanup pending: %lld slots, %lld unindexed connections\n",
+                                static_cast<long long>(pending), static_cast<long long>(unindexed));
+                const auto cleanupError = extension.value(QStringLiteral("credential_cleanup_error")).toString();
+                if (!cleanupError.isEmpty()) std::printf("  %s\n", qPrintable(cleanupError));
+                if (extension.value(QStringLiteral("update_available")).toBool()) {
+                    const auto changed = extension.value(QStringLiteral("capabilities_changed"));
+                    const auto oldVersion = extension.value(QStringLiteral("approved_version")).toString();
+                    std::printf("  update: %s -> %s (capabilities %s)\n",
+                        oldVersion.isEmpty() ? "unknown" : qPrintable(oldVersion),
+                        qPrintable(extension.value(QStringLiteral("version")).toString()),
+                        changed.isNull() ? "unknown" : changed.toBool() ? "changed" : "unchanged");
+                }
                 for (const auto &item : extension.value(QStringLiteral("readiness")).toArray()) {
                     const auto status = item.toObject();
                     std::printf("  %s\t%s\t%s\t%s\n", qPrintable(status.value(QStringLiteral("capability")).toString()),

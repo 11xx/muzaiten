@@ -136,6 +136,13 @@ public:
         return sameEntry(parent.get(), directory, dirInfo) ? Result::Ok : Result::Unavailable;
     }
 
+    Result lockedSlotStatus() const
+    {
+        struct stat info{};
+        if (fstatat(dir.get(), filename, &info, AT_SYMLINK_NOFOLLOW) != 0)
+            return errno == ENOENT ? Result::Missing : ioError(errno);
+        return Result::Locked;
+    }
     Result read(QByteArray &file, QByteArrayView scope)
     {
         Fd source(openat(dir.get(), filename, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
@@ -295,6 +302,13 @@ public:
     const QByteArray prefix;
     unsigned char *const data;
 };
+
+Result lockedSlotStatus(const QString &stateRoot)
+{
+    Store store;
+    const auto result = store.open(stateRoot, false);
+    return result == Result::Ok ? store.lockedSlotStatus() : result;
+}
 
 Opened open(const QString &stateRoot, QByteArrayView scope, bool create, QByteArrayView passphrase,
             const ExtensionSecrets::Active &current)

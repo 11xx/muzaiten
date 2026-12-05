@@ -216,7 +216,7 @@ public:
     void closeCatalogue(QUuid route);
     void submitDirectCatalogueAction(QObject *context, ExtensionCatalogue::DirectActionSelection selection,
                                      std::function<void(QJsonObject)> reply);
-    void approveExtensionUpdate(QObject *context, QString id, QStringList optionalGrants, bool migrateSession,
+    void approveExtensionUpdate(QObject *context, QString id, QStringList optionalGrants,
                                 std::function<void(bool, QString)> done);
     void listExtensionAccounts(QObject *context, QString id,
                                std::function<void(Async::Result<QVector<ExtensionAccountEntry>>)> done);

@@ -23,7 +23,10 @@ An enabled helper runs as the current user without a sandbox. Capability
 grants restrict the protocol operations the host accepts; they do not restrict
 the helper's operating-system permissions. Install only helpers you trust.
 Choose **Grant capability…** to approve a supported optional capability.
-The new grant takes effect on a fresh helper session.
+The new grant takes effect on a fresh helper session. Approve changed files
+with the update button or `muzaiten extensions update`. Both preserve the
+account and its stored credentials. The update retains optional grants still
+requested by the helper. Use `--grant` to approve additional optional capabilities.
 
 The same controls are available through the running instance:
 
@@ -31,6 +34,7 @@ The same controls are available through the running instance:
 muzaiten extensions list
 muzaiten extensions status example.provider
 muzaiten extensions enable example.provider --grant connections --grant work.status
+muzaiten extensions update example.provider
 muzaiten extensions connect example.provider
 muzaiten extensions invoke example.provider favorites
 muzaiten extensions disable example.provider
@@ -44,6 +48,14 @@ muzaiten extensions disable example.provider --acknowledge-backlog
 
 Acknowledgement permits disabling; it does not delete the backlog. Listing
 and status inspection do not start helpers.
+
+A helper that reports an expired or missing sign-in through a request shows
+**Needs sign-in**. Status includes pending credential cleanup. After a
+connection retires, the host deletes its registered slots from their recorded
+backends. Startup resumes pending deletions and checks older retired
+connections using available manifest slot names. A historical slot whose name
+and manifest are unavailable remains unidentified. Unlocking the vault retries
+pending cleanup.
 
 ## Connections and work
 

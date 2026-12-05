@@ -4,6 +4,11 @@
 
 ### Reliability
 
+- Approving an extension update in the desktop or with `muzaiten extensions
+  update` keeps its account and saved sign-in. Status shows pending updates,
+  helper sign-in errors and outstanding credential cleanup. Retiring a
+  connection schedules its credentials for deletion.
+
 - Quitting during startup, a scan, or extension playback waits for runtime and
   storage work to finish before releasing the desktop. Saved playback, queue
   entries, and pending extension reports remain recoverable.

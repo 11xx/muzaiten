@@ -154,7 +154,7 @@ bool defaultCheckedOptionalCapability(const QString &cap)
 
 bool extensionNeedsSignIn(const ExtensionStatus &ext)
 {
-    return std::ranges::any_of(ext.readiness, [](const ExtensionReadiness &r) {
+    return ext.state == ExtensionStatus::State::NeedsSignIn || std::ranges::any_of(ext.readiness, [](const ExtensionReadiness &r) {
         return r.state == ExtensionReadiness::State::NeedsSignIn;
     });
 }
@@ -178,6 +178,7 @@ QString friendlyStatusLabel(const ExtensionStatus &ext)
     case ExtensionStatus::State::Starting: return QStringLiteral("Starting…");
     case ExtensionStatus::State::Crashed: return QStringLiteral("Crashed");
     case ExtensionStatus::State::Refused: return QStringLiteral("Unavailable");
+    case ExtensionStatus::State::NeedsSignIn: return QStringLiteral("Needs sign-in");
     case ExtensionStatus::State::NeedsAttention:
         return extensionNeedsSignIn(ext) ? QStringLiteral("Needs sign-in") : QStringLiteral("Needs attention");
     case ExtensionStatus::State::Ready:
@@ -295,14 +296,11 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent, QString 
     m_updateSummary->setWordWrap(true);
     m_updateCaps = new QLabel(m_updateBanner);
     m_updateCaps->setWordWrap(true);
-    m_keepSessionCheck = new QCheckBox(QStringLiteral("Keep my saved sign-in session and credentials"), m_updateBanner);
-    m_keepSessionCheck->setChecked(true);
     m_updateBtn = new QPushButton(QStringLiteral("&Update and keep session"), m_updateBanner);
     m_updateBtn->setObjectName(QStringLiteral("extensionUpdateApply"));
     m_updateBtn->setCursor(Qt::PointingHandCursor);
     updLayout->addWidget(m_updateSummary);
     updLayout->addWidget(m_updateCaps);
-    updLayout->addWidget(m_keepSessionCheck);
     auto *updBtnRow = new QHBoxLayout;
     updBtnRow->addWidget(m_updateBtn);
     updBtnRow->addStretch(1);
@@ -379,7 +377,6 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent, QString 
     m_grantAction = m_manageMenu->addAction(QStringLiteral("Grant capabilities…"), this, &ExtensionsDialog::grantOptional);
     m_action = m_manageMenu->addAction(QStringLiteral("Run action…"), this, &ExtensionsDialog::invokeSelectedAction);
     m_manageMenu->addSeparator();
-    m_updateFreshAction = m_manageMenu->addAction(QStringLiteral("Update without keeping session…"), this, [this] { approveSelectedUpdate(false); });
     m_disableAction = m_manageMenu->addAction(QStringLiteral("Disable extension"), this, [this] { setSelectedEnabled(false); });
     m_removeAction = m_manageMenu->addAction(QStringLiteral("Remove connection…"), this, [this] { changeConnection(true); });
     m_manageMenu->addSeparator();
@@ -495,15 +492,7 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent, QString 
         emit openCatalogueRequested(ext->id, ext->destinations.first().id);
         accept();
     });
-    connect(m_keepSessionCheck, &QCheckBox::toggled, this, [this](bool checked) {
-        if (!m_updateBannerExtensionId.isEmpty()) {
-            m_updateBannerKeepSession = checked;
-        }
-        updateBannerButtonLabel();
-    });
-    connect(m_updateBtn, &QPushButton::clicked, this, [this] {
-        approveSelectedUpdate(!m_keepSessionCheck->isHidden() && m_keepSessionCheck->isChecked());
-    });
+    connect(m_updateBtn, &QPushButton::clicked, this, &ExtensionsDialog::approveSelectedUpdate);
     connect(m_enable, &QPushButton::clicked, this, [this] { setSelectedEnabled(true); });
     connect(m_signIn, &QPushButton::clicked, this, &ExtensionsDialog::signIn);
     connect(this, &QDialog::finished, this, &ExtensionsDialog::cancelSignIn);
@@ -598,14 +587,6 @@ const ExtensionStatus *ExtensionsDialog::selected() const
     return row >= 0 && row < m_extensions.size() ? &m_extensions.at(row) : nullptr;
 }
 
-void ExtensionsDialog::updateBannerButtonLabel()
-{
-    const bool keepSession = !m_keepSessionCheck->isHidden() && m_keepSessionCheck->isChecked();
-    m_updateBtn->setText(keepSession
-        ? QStringLiteral("&Update and keep session")
-        : QStringLiteral("&Approve update"));
-}
-
 void ExtensionsDialog::updateInspector()
 {
     const ExtensionStatus *ext = selected();
@@ -613,8 +594,6 @@ void ExtensionsDialog::updateInspector()
         m_detailName->setText(m_extensions.isEmpty() ? QStringLiteral("No extensions installed") : QStringLiteral("Select an extension"));
         m_detailVersion->clear();
         m_detailStatusPill->hide();
-        m_updateBannerExtensionId.clear();
-        m_updateBannerKeepSession = true;
         m_updateBanner->hide();
         m_detailAccount->setText(QStringLiteral("None"));
         m_detailCaps->setText(QStringLiteral("None"));
@@ -641,20 +620,9 @@ void ExtensionsDialog::updateInspector()
             for (const auto &c : ext->addedCapabilities) names.append(shortCapabilityName(c));
             m_updateCaps->setText(QStringLiteral("New capabilities available: %1").arg(names.join(QStringLiteral(", "))));
         }
-        if (m_updateBannerExtensionId != ext->id) {
-            m_updateBannerExtensionId = ext->id;
-            m_updateBannerKeepSession = true;
-        }
-        m_keepSessionCheck->setVisible(ext->hasMigratableSession);
-        {
-            const QSignalBlocker blocker(m_keepSessionCheck);
-            m_keepSessionCheck->setChecked(ext->hasMigratableSession && m_updateBannerKeepSession);
-        }
-        updateBannerButtonLabel();
+        m_updateBtn->setText(ext->hasMigratableSession ? QStringLiteral("&Update and keep session") : QStringLiteral("&Approve update"));
         m_updateBanner->show();
     } else {
-        m_updateBannerExtensionId.clear();
-        m_updateBannerKeepSession = true;
         m_updateBanner->hide();
     }
 
@@ -796,8 +764,6 @@ void ExtensionsDialog::updateActions()
             [extension](const auto &cap) { return !extension->granted.contains(cap); }));
     m_action->setEnabled(extension && !m_mutating && extensionCanInvokeActions(extension->state)
         && !extension->actions.isEmpty());
-    m_updateFreshAction->setVisible(extension && extension->updateAvailable);
-    m_updateFreshAction->setEnabled(extension && extension->updateAvailable && !m_mutating);
     m_disableAction->setEnabled(extension && !m_mutating && extension->state != ExtensionStatus::State::Disabled);
     m_removeAction->setEnabled(extension && !m_mutating
         && std::any_of(extension->connections.cbegin(), extension->connections.cend(), [](const auto &row) { return !row.retired; }));
@@ -984,7 +950,7 @@ void ExtensionsDialog::copyCredentials()
     });
 }
 
-void ExtensionsDialog::approveSelectedUpdate(bool migrateSession)
+void ExtensionsDialog::approveSelectedUpdate()
 {
     const auto *entry = selected();
     if (!entry || !m_client || m_mutating) return;
@@ -997,12 +963,13 @@ void ExtensionsDialog::approveSelectedUpdate(bool migrateSession)
 
     m_mutating = true;
     ++m_revision;
+    const bool migrateSession = extension.hasMigratableSession;
     m_message->setText(migrateSession
         ? QStringLiteral("Updating %1 and carrying over saved session…").arg(extension.name)
         : QStringLiteral("Approving update for %1…").arg(extension.name));
     updateActions();
 
-    m_client->approveExtensionUpdate(this, extension.id, grants, migrateSession,
+    m_client->approveExtensionUpdate(this, extension.id, grants,
         [this, name = extension.name, migrateSession](bool ok, QString error) {
             m_mutating = false;
             if (!ok) {

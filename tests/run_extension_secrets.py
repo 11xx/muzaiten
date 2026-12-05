@@ -176,7 +176,10 @@ def inside(binary, fixture, kind, preload, root):
     if os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").split(",", 1)[0] != f"unix:path={root}/session-bus":
         raise RuntimeError("refusing the credential test outside its private bus")
     app = root / "app"
-    if kind == "fake":
+    if kind == "memory":
+        child(binary, fixture, "retiredCredentials", app)
+        child(binary, fixture, "startupCredentialCleanup", root / "legacy")
+    elif kind == "fake":
         child(binary, fixture, "keyringFaults", app)
         child(binary, fixture, "retainedAfterFaults", app)
         child(binary, fixture, "volatileKeyringProbe", root / "volatile")

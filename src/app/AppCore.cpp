@@ -7434,6 +7434,29 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         });
         return {};
     }
+    if (command == QStringLiteral("extensions-update")) {
+        const auto reply = m_ipc->deferReply();
+        if (!reply) return error(QStringLiteral("Extension updates require a running IPC owner"));
+        QStringList grants;
+        const auto list = args.value(QStringLiteral("grants"));
+        if (!list.isUndefined()) {
+            if (!list.isArray() || list.toArray().size() > 64) {
+                reply(error(QStringLiteral("Invalid optional extension capabilities")));
+                return {};
+            }
+            for (const auto &grant : list.toArray()) {
+                if (!grant.isString() || grant.toString().isEmpty()) {
+                    reply(error(QStringLiteral("Invalid optional extension capability")));
+                    return {};
+                }
+                grants.append(grant.toString());
+            }
+        }
+        m_extensions->approveUpdate(args.value(QStringLiteral("id")).toString(), grants, [reply, error](bool ok, QString reason) {
+            reply(ok ? QJsonObject{{QStringLiteral("accepted"), true}} : error(reason));
+        });
+        return {};
+    }
     if (command.startsWith(QStringLiteral("extensions-"))) {
         return m_extensions->handleIpc(command, args);
     }

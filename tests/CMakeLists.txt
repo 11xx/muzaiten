@@ -106,6 +106,9 @@ target_include_directories(test_extension_leases_reporting PRIVATE ../src)
 target_link_libraries(test_extension_leases_reporting PRIVATE muzaiten_app muzaiten_domain muzaiten_runtime Qt6::Core Qt6::Sql Qt6::Network Qt6::Test ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_extension_leases_reporting PRIVATE cxx_std_26)
 add_test(NAME test_extension_leases_reporting COMMAND test_extension_leases_reporting)
+add_test(NAME test_extension_update_cli COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_update.py" "${CMAKE_BINARY_DIR}")
+set_tests_properties(test_extension_update_cli PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
 add_test(NAME test_desktop_control COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_desktop_control.py" "${CMAKE_BINARY_DIR}")
 set_tests_properties(test_desktop_control PROPERTIES TIMEOUT 75)
@@ -163,7 +166,7 @@ target_compile_features(test_extension_secrets PRIVATE cxx_std_26)
 add_library(extension_secret_reread_fixture MODULE fixtures/extension_secret_reread.cpp)
 target_link_libraries(extension_secret_reread_fixture PRIVATE PkgConfig::SECRET ${CMAKE_DL_LIBS})
 add_dependencies(test_extension_secrets extension_secret_reread_fixture)
-foreach(secret_test daemon fake vault host-vault host-keyring host-removal)
+foreach(secret_test memory daemon fake vault host-vault host-keyring host-removal)
     add_test(NAME test_extension_secrets_${secret_test}
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/run_extension_secrets.py
         $<TARGET_FILE:test_extension_secrets> ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_secrets_fixture.py
@@ -1158,7 +1161,7 @@ add_test(NAME test_s0_sidebar_add_to_playlist COMMAND test_main_window_navigatio
 set_tests_properties(test_s0_sidebar_add_to_playlist PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 add_test(NAME test_s0_lazy_queue_screen_hydration COMMAND test_main_window_navigation lazyQueueScreenReceivesRadioAndDiffState)
 set_tests_properties(test_s0_lazy_queue_screen_hydration PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
-add_test(NAME test_s0_extensions_dialog_update_banner COMMAND test_main_window_navigation updateBannerPreservesKeepSessionAndRowsOnRefresh)
+add_test(NAME test_s0_extensions_dialog_update_banner COMMAND test_main_window_navigation updateBannerPreservesAccountAndRowsOnRefresh)
 set_tests_properties(test_s0_extensions_dialog_update_banner PROPERTIES TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(test_local_file_explorer test_local_file_explorer.cpp ../resources/resources.qrc)

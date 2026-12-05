@@ -688,7 +688,7 @@ void CoreClient::submitDirectCatalogueAction(QObject *context, ExtensionCatalogu
         }
     });
 }
-void CoreClient::approveExtensionUpdate(QObject *context, QString id, QStringList optionalGrants, bool migrateSession,
+void CoreClient::approveExtensionUpdate(QObject *context, QString id, QStringList optionalGrants,
                                         std::function<void(bool, QString)> done)
 {
     QObject *target = context ? context : this;
@@ -701,9 +701,9 @@ void CoreClient::approveExtensionUpdate(QObject *context, QString id, QStringLis
             if (interest && done) done(ok, std::move(err));
         }, Qt::QueuedConnection);
     };
-    query(target, [id = std::move(id), optionalGrants = std::move(optionalGrants), migrateSession, finish](AppCore &core) mutable {
+    query(target, [id = std::move(id), optionalGrants = std::move(optionalGrants), finish](AppCore &core) mutable {
         if (auto *host = core.extensionHost())
-            host->approveUpdate(id, optionalGrants, migrateSession, finish);
+            host->approveUpdate(id, optionalGrants, finish);
         else
             finish(false, QStringLiteral("Extension host is unavailable."));
         return QJsonObject{};

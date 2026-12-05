@@ -8,8 +8,12 @@
 #include "scrobble/ListenHistoryStore.h"
 #include "app/AppPaths.h"
 #include "core/MediaRef.h"
-#include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionSecretVault.h"
+#define private public
+#include "extensions/ExtensionHost.h"
+#undef private
+#include "extensions/ExtensionOutbox.h"
+#include <QSqlQuery>
 #include "player/PlaybackSessionEvent.h"
 #include "ui/ExtensionsDialog.h"
 #include "ui/ScrobbleCredentialsDialog.h"
@@ -289,6 +293,7 @@ public:
         HoldSearch,
         DeletePrompt,
         HoldDelete,
+        DeleteUnprompted,
         VolatileDefault,
         PersistentDefault,
         PersistentItemVolatileDefault,
@@ -364,10 +369,12 @@ public:
                 return connection.send(message.createReply(
                     matches(true, false, u"/org/freedesktop/secrets/collection/session/item"_s)));
             }
-            return connection.send(message.createReply(matches(mode == DeletePrompt || mode == HoldDelete, mode == Locked)));
+            return connection.send(message.createReply(matches(mode == DeletePrompt || mode == HoldDelete || mode == DeleteUnprompted, mode == Locked)));
         }
         if (message.member() == u"Delete"_s) {
             ++deletes;
+            if (mode == DeleteUnprompted)
+                return connection.send(message.createReply(QVariant::fromValue(QDBusObjectPath(u"/"_s))));
             if (mode == HoldDelete) {
                 held = message;
                 return true;
@@ -1278,6 +1285,115 @@ private slots:
         qInfo("The accepted history write completed, then removal cleared only its target delivery");
     }
 
+    void retiredCredentials()
+    {
+        Fixture fixture;
+        QVERIFY(fixture.add(first));
+        QVERIFY(fixture.add(second));
+        QVERIFY(fixture.start());
+        QVERIFY(fixture.host()->selectSecretBackend(ExtensionSecretBackend::SessionMemory));
+        for (const auto &id : {first, second}) {
+            QVERIFY(fixture.grant(id));
+            QVERIFY(fixture.connectHelper(id));
+            QTRY_VERIFY(fixture.connection(id).connected);
+            for (const auto &name : {slot, u"other"_s})
+                QCOMPARE(fixture.call(u"put"_s, u"first"_s, id, name), u"ok"_s);
+        }
+        const auto fingerprint = fixture.status(first).approvedFingerprint;
+        const auto original = fixture.connection().ref;
+        const auto readSlot = [&](const ExtensionConnectionRef &ref, const QString &name) {
+            auto result = std::make_shared<std::optional<SecretResult>>();
+            fixture.host()->nativeSecrets().request(first, fingerprint, ref.id, name, ExtensionSecrets::Operation::Get,
+                {}, QDeadlineTimer(1000), [] { return true; }, [result](SecretResult observed, QByteArrayView) { *result = observed; });
+            QTest::qWaitFor([result] { return result->has_value(); }, 2000);
+            return result->value_or(SecretResult::Unavailable);
+        };
+        QCOMPARE(readSlot(original, slot), SecretResult::Ok);
+        QCOMPARE(fixture.run({{u"op"_s, u"replace"_s}}), u"opening"_s);
+        QTRY_VERIFY(fixture.connection().connected && fixture.connection().ref.id != original.id);
+        QTRY_COMPARE(readSlot(original, slot), SecretResult::Missing);
+        QTRY_COMPARE(readSlot(original, u"other"_s), SecretResult::Missing);
+        const auto replacement = fixture.connection().ref;
+        QCOMPARE(fixture.call(u"put"_s, u"first"_s), u"ok"_s);
+        QCOMPARE(readSlot(replacement, slot), SecretResult::Ok);
+        QVERIFY(fixture.command(u"remove-connection"_s, first, replacement.toJson()));
+        QTRY_VERIFY(fixture.connection().ref.id.isEmpty());
+        QTRY_COMPARE(readSlot(replacement, slot), SecretResult::Missing);
+        QTRY_COMPARE(fixture.status(first).cleanupPending, 0);
+        QCOMPARE(fixture.call(u"get"_s, u"first"_s, second), u"ok"_s);
+    }
+
+    void startupCredentialCleanup()
+    {
+        Fixture fixture;
+        QVERIFY(fixture.add(first));
+        const auto paths = ExtensionHost::defaultPaths(AppPaths::resolveProfile());
+        SettingsStore settings(fixture.root.filePath(u"settings.sqlite"_s));
+        QVERIFY(settings.setSetting(u"extensions/secret-backend"_s, u"session-memory"_s));
+        {
+            ExtensionOutbox schema(paths.outboxPath);
+            std::optional<bool> initialized;
+            schema.initialize([&](bool ok, QString) { initialized = ok; });
+            QTRY_VERIFY(initialized.has_value());
+            QVERIFY(*initialized);
+        }
+        const QByteArray fp("old-fingerprint");
+        const auto retired = u"retired-id"_s;
+        const auto active = u"active-id"_s;
+        const auto connectionName = u"legacy-secrets-seed"_s;
+        {
+            auto db = QSqlDatabase::addDatabase(u"QSQLITE"_s, connectionName);
+            db.setDatabaseName(paths.outboxPath);
+            QVERIFY(db.open());
+            QSqlQuery q(db);
+            QVERIFY(q.exec(u"DROP TABLE connection_credentials"_s));
+            QVERIFY(q.exec(u"ALTER TABLE connections DROP COLUMN legacy_credentials"_s));
+            QVERIFY(q.exec(u"ALTER TABLE connections DROP COLUMN credential_fingerprint"_s));
+            QVERIFY(q.exec(u"ALTER TABLE connections DROP COLUMN legacy_slot_names"_s));
+            QVERIFY(q.exec(u"PRAGMA user_version=3"_s));
+            for (const auto &id : {retired, active}) {
+                q.prepare(u"INSERT INTO connections(id,extension_id,fingerprint,account_hash,generation,retired) VALUES(?,?,?,?,1,?)"_s);
+                q.addBindValue(id);
+                q.addBindValue(first);
+                q.addBindValue(fp);
+                q.addBindValue(QByteArray("account"));
+                q.addBindValue(id == retired ? 1 : 0);
+                QVERIFY(q.exec());
+            }
+        }
+        QSqlDatabase::removeDatabase(connectionName);
+        ExtensionHost::Timing timing;
+        timing.credentialRetryMs = 80;
+        ExtensionHost host(paths, settings, timing, nullptr, ExtensionHost::ApprovalStart::AfterRecovery);
+        const auto access = [&](const QString &id, ExtensionSecrets::Operation op) {
+            auto result = std::make_shared<std::optional<SecretResult>>();
+            host.nativeSecrets().request(first, fp, id, slot, op,
+                op == ExtensionSecrets::Operation::Put ? QByteArray("test") : QByteArray{}, QDeadlineTimer(1000),
+                [] { return true; }, [result](SecretResult observed, QByteArrayView) { *result = observed; });
+            QTest::qWaitFor([result] { return result->has_value(); }, 2000);
+            return result->value_or(SecretResult::Unavailable);
+        };
+        QCOMPARE(access(retired, ExtensionSecrets::Operation::Put), SecretResult::Ok);
+        QCOMPARE(access(active, ExtensionSecrets::Operation::Put), SecretResult::Ok);
+        host.beginApprovalChecks();
+        QTRY_COMPARE(access(retired, ExtensionSecrets::Operation::Get), SecretResult::Missing);
+        QCOMPARE(access(active, ExtensionSecrets::Operation::Get), SecretResult::Ok);
+        // The private bus has no Secret Service. Its legacy candidates stay pending.
+        QTRY_COMPARE(host.extensions().first().cleanupPending, 2);
+        // The old fingerprint has no surviving manifest. Additional historical slot names are unknown.
+        QCOMPARE(host.extensions().first().cleanupUnindexed, 1);
+        QTRY_VERIFY(host.extensions().first().cleanupError.contains(u"keyring"_s));
+        FaultService service(u"cleanup-retry"_s);
+        service.mode = FaultService::DeleteUnprompted;
+        QVERIFY(service.start());
+        QTRY_COMPARE(host.extensions().first().cleanupPending, 0);
+        QTRY_VERIFY(host.extensions().first().cleanupError.isEmpty());
+        QCOMPARE(service.deletes, 2);
+        QCOMPARE(service.secretReadAttempts, 0);
+        QCOMPARE(access(active, ExtensionSecrets::Operation::Get), SecretResult::Ok);
+        QVERIFY(host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool());
+    }
+
     void fakeBrowser(const QUrl &) { ++m_browserRequests; }
 
     // Caller claim: only an approved registered slot in the live local binding
@@ -1336,20 +1452,14 @@ private slots:
         QCOMPARE(f.call(u"put"_s, u"first"_s, second), u"ok"_s);
         const auto previousApproval = f.connection(second).ref;
         QVERIFY(f.add(second, u"2"_s));
-        QVERIFY(f.grant(second));
-        QVERIFY(f.connectHelper(second));
-        QTRY_VERIFY(f.connection(second).connected);
-        QVERIFY(f.connection(second).ref.id != previousApproval.id);
-        QCOMPARE(f.run({{u"op"_s, u"delete"_s}, {u"context"_s, previousApproval.toJson()}}, second), u"stale_connection"_s);
-        QCOMPARE(f.call(u"get"_s, {}, second), u"secret_missing"_s);
+        QVERIFY(!f.grant(second));
+        QCOMPARE(f.connection(second).ref, previousApproval);
+        QCOMPARE(f.call(u"get"_s, u"first"_s, second), u"ok"_s);
 
-        // Approving an update with session migration carries both the connection ID
-        // and the registered keyring secret across the executable fingerprint change.
-        QCOMPARE(f.call(u"put"_s, u"first"_s, second), u"ok"_s);
         const auto migratedConn = f.connection(second).ref;
         QVERIFY(f.add(second, u"3"_s));
         std::optional<bool> updateOk;
-        f.host()->approveUpdate(second, {ExtensionSecrets::capability}, true,
+        f.host()->approveUpdate(second, {ExtensionSecrets::capability},
             [&updateOk](bool ok, QString) { updateOk = ok; });
         QTRY_VERIFY(updateOk.has_value());
         QVERIFY(*updateOk);

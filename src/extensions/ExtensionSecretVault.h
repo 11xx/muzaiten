@@ -13,6 +13,7 @@ struct Opened {
     Unlocked key;
 };
 
+ExtensionSecrets::Result lockedSlotStatus(const QString &stateRoot);
 Opened open(const QString &stateRoot, QByteArrayView scope, bool create, QByteArrayView passphrase,
             const ExtensionSecrets::Active &current);
 ExtensionSecrets::Result access(const QString &stateRoot, QByteArrayView scope, const Unlocked &key,

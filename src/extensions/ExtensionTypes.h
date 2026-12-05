@@ -81,7 +81,7 @@ struct ExtensionReadiness {
 QString extensionReadinessName(ExtensionReadiness::State state);
 bool extensionPositiveInteger(const QJsonValue &value, qint64 &out);
 inline constexpr qint64 extensionSafeInteger = 9007199254740991LL;
-enum class ExtensionSecretBackend { Keyring, SessionMemory, Passphrase };
+enum class ExtensionSecretBackend { Keyring = 0, SessionMemory = 1, Passphrase = 2 };
 QString extensionSecretBackendName(ExtensionSecretBackend backend);
 enum class ExtensionSecretHealth {
     Unchecked, Ready, Locked, Denied, Unavailable, ReadOnly, Damaged,
@@ -97,7 +97,7 @@ struct ExtensionStatus {
     QStringList capabilities, optionalCapabilities, availableOptional, granted;
     QVector<ExtensionReadiness> readiness;
     QVector<ExtensionConnectionStatus> connections;
-    enum class State { Disabled, NeedsApproval, Stopped, Starting, Ready, NeedsAttention, Crashed, Refused };
+    enum class State { Disabled, NeedsApproval, Stopped, Starting, Ready, NeedsSignIn, NeedsAttention, Crashed, Refused };
     State state = State::Disabled;
     QString message;
     QVector<ExtensionAction> actions;
@@ -111,6 +111,9 @@ struct ExtensionStatus {
     int diagnosticCount = 0;
     bool signInAvailable = false;
     bool updateAvailable = false;
+    QString cleanupError;
+    qsizetype cleanupPending = 0, cleanupUnindexed = 0;
+    std::optional<bool> capabilitiesChanged;
     QString approvedVersion;
     QByteArray approvedFingerprint;
     QByteArray currentFingerprint;

@@ -4243,7 +4243,7 @@ for raw in sys.stdin:
     std::optional<bool> updateOk;
     QString updateErr;
     const int beforeMigratedStart = gateConnections;
-    fx.host->approveUpdate(id, {u"radio"_s}, /*migrateSession=*/true, [&](bool ok, QString err) {
+    fx.host->approveUpdate(id, {u"radio"_s}, [&](bool ok, QString err) {
         updateOk = ok;
         updateErr = std::move(err);
     });

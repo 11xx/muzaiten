@@ -50,6 +50,7 @@
 #include <vector>
 
 namespace {
+using namespace Qt::StringLiterals;
 constexpr qsizetype maxConcurrentSignIns = 8;
 const QString secretBackendSetting = QStringLiteral("extensions/secret-backend");
 
@@ -88,7 +89,16 @@ struct Approval {
     bool enabled = false;
     bool legacy = false;
     QString version;
+    QJsonObject requested = {};
 };
+QJsonObject requestedCapabilities(const ExtensionStatus &status)
+{
+    auto required = status.capabilities;
+    auto optional = status.optionalCapabilities;
+    required.sort();
+    optional.sort();
+    return {{u"required"_s, QJsonArray::fromStringList(required)}, {u"optional"_s, QJsonArray::fromStringList(optional)}};
+}
 Approval readApproval(const QString &setting)
 {
     if (setting.isEmpty()) return {};
@@ -99,6 +109,7 @@ Approval readApproval(const QString &setting)
                       object.value(QStringLiteral("version")).toString()};
     for (const auto &capability : object.value(QStringLiteral("approved")).toArray())
         approval.capabilities.append(capability.toString());
+    approval.requested = object.value(u"requested"_s).toObject();
     return approval;
 }
 bool saveApproval(SettingsStore &settings, const QString &id, const Approval &approval)
@@ -106,6 +117,7 @@ bool saveApproval(SettingsStore &settings, const QString &id, const Approval &ap
     QJsonObject value{{QStringLiteral("fingerprint"), QString::fromLatin1(approval.fingerprint)},
         {QStringLiteral("approved"), QJsonArray::fromStringList(approval.capabilities)},
         {QStringLiteral("enabled"), approval.enabled}};
+    if (!approval.requested.isEmpty()) value.insert(u"requested"_s, approval.requested);
     if (!approval.version.isEmpty()) value.insert(QStringLiteral("version"), approval.version);
     return settings.setSetting(approvalKey(id), QString::fromUtf8(QJsonDocument(value).toJson(QJsonDocument::Compact)));
 }
@@ -249,6 +261,9 @@ public:
         std::shared_ptr<std::atomic_bool> secretBinding;
         bool removing = false, allowAfterRemoval = false, waking = false, wakeFailed = false, updating = false;
         QString accountLabel, accountHandle;
+        QMap<QString, QString> accountErrors;
+        QString cleanupError;
+        QString errorConnection;
         int activeWork = 0;
         bool activeHoldStarted = false;
         QDeadlineTimer activeUntil;
@@ -414,6 +429,15 @@ public:
     bool reportStorageStarted = false;
     bool checkingFingerprints = false;
     QTimer maintenance, shutdownTimer, wakeTimer;
+    QTimer credentialRetry;
+    struct CleanupItem {
+        QString extension;
+        ExtensionConnectionRef connection;
+        std::optional<ExtensionCredentialSlot> slot;
+    };
+    QList<CleanupItem> cleanupQueue;
+    bool cleanupRunning = false, cleanupRequested = false;
+    QSet<QString> cleanupFailures;
     std::vector<std::function<void(bool)>> shutdownDone;
     qint64 shutdownDeadline = 0;
     qint64 shutdownDrainUntil = 0;
@@ -515,7 +539,13 @@ public:
         checkingFingerprints = !approvedPaths.isEmpty();
         refreshServiceRouting(false);
         secrets.changed = [this] { emit q->extensionsChanged(); };
-        secrets.vaultChanged = [this] { emit q->secretVaultChanged(); };
+        credentialRetry.setSingleShot(true);
+        credentialRetry.setInterval(timing.credentialRetryMs);
+        QObject::connect(&credentialRetry, &QTimer::timeout, q, [this] { scheduleCredentialCleanup(); });
+        secrets.vaultChanged = [this] {
+            if (secrets.vaultState().unlocked) scheduleCredentialCleanup();
+            emit q->secretVaultChanged();
+        };
         wakeTimer.setSingleShot(true);
         wakeTimer.setTimerType(Qt::PreciseTimer);
         QObject::connect(&wakeTimer, &QTimer::timeout, q, [this] { serviceWakes(); });
@@ -557,7 +587,99 @@ public:
             storageHealthy = true;
             for (auto &row : rows) getOrRecordMissing(row.extension).connections.append(std::move(row));
             refresh();
+            scheduleCredentialCleanup();
         });
+    }
+
+    void scheduleCredentialCleanup()
+    {
+        if (shuttingDown || !storageHealthy) return;
+        if (cleanupRunning) { cleanupRequested = true; return; }
+        credentialRetry.stop();
+        for (const auto &[id, entry] : entries) {
+            for (const auto &row : entry.connections) {
+                if (row.legacyCredentials && entry.manifest.valid
+                    && (entry.manifest.fingerprint == row.credentialFingerprint
+                        || std::ranges::any_of(entry.manifest.secretSlots, [&](const QString &name) {
+                            return !row.legacySlotNames.contains(name);
+                        })))
+                    cleanupQueue.append({id, row.status.ref, std::nullopt});
+                if (row.status.retired)
+                    for (const auto &slot : row.credentials) cleanupQueue.append({id, row.status.ref, slot});
+            }
+        }
+        if (cleanupQueue.isEmpty()) return;
+        cleanupFailures.clear();
+        cleanupRunning = true;
+        QTimer::singleShot(0, q, [this] { nextCredentialCleanup(); });
+    }
+    void nextCredentialCleanup()
+    {
+        if (shuttingDown) return;
+        if (cleanupQueue.isEmpty()) {
+            cleanupRunning = false;
+            for (auto &[id, entry] : entries) {
+                if (!entry.cleanupError.isEmpty() && !cleanupFailures.contains(id)) {
+                    entry.cleanupError.clear();
+                    emit q->extensionsChanged();
+                }
+            }
+            if (std::exchange(cleanupRequested, false)) scheduleCredentialCleanup();
+            return;
+        }
+        const auto item = cleanupQueue.takeFirst();
+        const auto *entry = find(item.extension);
+        const auto it = std::ranges::find_if(entry->connections, [&](const auto &row) {
+            return row.status.ref == item.connection;
+        });
+        const auto next = [this] { QTimer::singleShot(0, q, [this] { nextCredentialCleanup(); }); };
+        if (it == entry->connections.end() || (item.slot && (!it->status.retired || !it->credentials.contains(*item.slot)))) {
+            next();
+            return;
+        }
+        ExtensionConnectionOperation op;
+        op.extension = item.extension;
+        op.fingerprint = it->fingerprint;
+        op.ref = it->status.ref;
+        const auto failed = [this, id = item.extension](QString reason) {
+            cleanupFailures.insert(id);
+            find(id)->cleanupError = std::move(reason);
+            credentialRetry.start();
+            emit q->extensionsChanged();
+        };
+        const auto saved = [this, item, next, failed](auto rows, QString code) {
+            if (code.isEmpty()) {
+                find(item.extension)->connections = std::move(rows);
+                if (!item.slot) cleanupRequested = true;
+                emit q->extensionsChanged();
+            } else failed(QStringLiteral("Credential cleanup could not be recorded"));
+            next();
+        };
+        if (!item.slot) {
+            op.kind = ExtensionConnectionOperation::Kind::IndexLegacyCredentials;
+            op.completeLegacyIndex = entry->manifest.fingerprint == it->credentialFingerprint;
+            for (const auto &name : entry->manifest.secretSlots) {
+                if (it->legacySlotNames.contains(name)) continue;
+                for (const auto backend : {ExtensionSecretBackend::SessionMemory, ExtensionSecretBackend::Passphrase,
+                                           ExtensionSecretBackend::Keyring})
+                    op.credentials.append({it->credentialFingerprint, name, backend});
+            }
+            outbox.connections(std::move(op), saved);
+            return;
+        }
+        const auto &slot = *item.slot;
+        op.kind = ExtensionConnectionOperation::Kind::ForgetCredential;
+        op.credentials.append(slot);
+        secrets.discard(item.extension, slot.fingerprint, item.connection.id, slot.name, slot.backend,
+            [this, op = std::move(op), saved, next, failed, backend = slot.backend](ExtensionSecrets::Result result, QByteArrayView) mutable {
+                if (result == ExtensionSecrets::Result::Ok || result == ExtensionSecrets::Result::Missing)
+                    outbox.connections(std::move(op), saved);
+                else {
+                    failed(QStringLiteral("Credential deletion pending in %1%2").arg(extensionSecretBackendName(backend),
+                        result == ExtensionSecrets::Result::Locked ? QStringLiteral(" (locked)") : QString{}));
+                    next();
+                }
+            });
     }
     void failStartupStorage(const QString &problem)
     {
@@ -593,6 +715,15 @@ public:
                     continue;
                 }
                 entry.manifest = std::move(manifest);
+                if (entry.manifest.valid && entry.approval.fingerprint == entry.manifest.fingerprint
+                    && entry.approval.requested.isEmpty()) {
+                    auto enriched = entry.approval;
+                    enriched.requested = requestedCapabilities(entry.manifest.status);
+                    enriched.version = entry.manifest.status.version;
+                    if (enriched.legacy) enriched.capabilities = entry.manifest.status.capabilities;
+                    enriched.legacy = false;
+                    if (saveApproval(settings, id, enriched)) entry.approval = std::move(enriched);
+                }
                 entry.enabled = entry.approval.enabled && entry.manifest.valid;
                 auto &status = entry.manifest.status;
                 status.granted = grantFor(entry.manifest, entry.approval);
@@ -1125,11 +1256,30 @@ public:
     bool currentSecretBinding(const Entry &entry, quint64 generation, const ExtensionConnectionRef &ref) const
     {
         const auto *row = currentConnection(entry);
-        return !shuttingDown && live(entry, generation) && !entry.opening && !entry.removing && !entry.blocked
+        return !shuttingDown && live(entry, generation) && !entry.opening && !entry.removing && !entry.updating && !entry.blocked
             && entry.binding == ref && row && row->status.ref == ref && row->fingerprint == entry.approval.fingerprint
             && entry.approval.enabled && entry.approval.fingerprint == entry.manifest.fingerprint
             && entry.manifest.status.granted.contains(ExtensionSecrets::capability);
     }
+    void recordCredentials(const ExtensionStoredConnection &row, const QStringList &names,
+                           ExtensionSecretBackend backend, std::function<void(bool)> done)
+    {
+        ExtensionConnectionOperation op;
+        op.kind = ExtensionConnectionOperation::Kind::RegisterCredentials;
+        op.extension = row.extension;
+        op.fingerprint = row.fingerprint;
+        op.ref = row.status.ref;
+        for (const auto &name : names) {
+            ExtensionCredentialSlot slot{row.credentialFingerprint, name, backend};
+            if (!row.credentials.contains(slot)) op.credentials.append(slot);
+        }
+        if (op.credentials.isEmpty()) { done(true); return; }
+        outbox.connections(std::move(op), [this, id = row.extension, done = std::move(done)](auto rows, QString code) {
+            if (code.isEmpty()) find(id)->connections = std::move(rows);
+            done(code.isEmpty());
+        });
+    }
+
     void requestSecret(Entry &entry, quint64 generation, ExtensionSecrets::Operation operation,
                        const QJsonObject &params, const std::shared_ptr<ExtensionProcess::Incoming> &incoming,
                        ExtensionProcess::IncomingReply reply)
@@ -1149,6 +1299,20 @@ public:
             reply({}, QStringLiteral("invalid_secret_request"));
             return;
         }
+        if (!entry.secretBinding) entry.secretBinding = std::make_shared<std::atomic_bool>(true);
+        const auto permit = entry.secretBinding;
+        const auto *row = currentConnection(entry);
+        const auto backend = secrets.status().backend;
+        if (!row->credentials.contains({row->credentialFingerprint, slot, backend})) {
+            recordCredentials(*row, {slot}, backend,
+                [this, id = row->extension, permit, backend, generation, operation, params, incoming, reply = std::move(reply)](bool ok) mutable {
+                    if (!incoming->active()) return;
+                    if (!*permit) { reply({}, QStringLiteral("stale_connection")); return; }
+                    if (!ok || secrets.status().backend != backend) { reply({}, QStringLiteral("storage_unavailable")); return; }
+                    requestSecret(*find(id), generation, operation, params, incoming, std::move(reply));
+                });
+            return;
+        }
         QByteArray value;
         if (put) {
             const auto text = params.value(QStringLiteral("value")).toString();
@@ -1160,11 +1324,9 @@ public:
             }
         }
 
-        if (!entry.secretBinding) entry.secretBinding = std::make_shared<std::atomic_bool>(true);
-        const auto permit = entry.secretBinding;
         const auto id = entry.manifest.status.id;
         const QDeadlineTimer deadline(incoming->remainingMs(), Qt::PreciseTimer);
-        secrets.request(id, entry.approval.fingerprint, ref->id, slot, operation, std::move(value), deadline,
+        secrets.request(id, row->credentialFingerprint, ref->id, slot, operation, std::move(value), deadline,
             [incoming, permit] { return *permit && incoming->active(); },
             [this, id, ref = *ref, generation, operation, incoming, permit, reply = std::move(reply)]
             (ExtensionSecrets::Result result, QByteArrayView bytes) {
@@ -1474,7 +1636,7 @@ public:
             rejectOpen(QStringLiteral("capability_denied")); return;
         }
         if (!initialized || !backlogsLoaded) { rejectOpen(QStringLiteral("storage_unavailable")); return; }
-        if (entry->opening || entry->removing) { rejectOpen(QStringLiteral("connection_busy")); return; }
+        if (entry->opening || entry->removing || entry->updating) { rejectOpen(QStringLiteral("connection_busy")); return; }
         const auto account = params.value(QStringLiteral("account")).toString();
         const auto name = params.value(QStringLiteral("name")).toString();
         if (account.isEmpty() || account == ExtensionCatalogue::extensionOwnerAccountToken
@@ -1496,6 +1658,7 @@ public:
         operation.kind = ExtensionConnectionOperation::Kind::Open;
         operation.extension = id;
         operation.fingerprint = entry->manifest.fingerprint;
+        operation.ref = ExtensionConnectionRef::read(params).value_or(ExtensionConnectionRef{});
         operation.accountHash = QCryptographicHash::hash(account.toUtf8(), QCryptographicHash::Sha256);
         operation.allowAfterRemoval = entry->allowAfterRemoval;
         if (entry->reopenOnly) operation.reopenOnly = entry->binding ? entry->binding : entry->reopenOnly;
@@ -1506,13 +1669,20 @@ public:
             if (updated->opening == incoming) updated->opening.reset();
             const bool sameGen = updated->generation == generation;
             if (code.isEmpty()) {
+                const auto *previous = currentConnection(*updated);
+                const bool replaced = previous && std::ranges::any_of(rows, [&](const auto &row) {
+                    return row.status.retired && row.status.ref.id == previous->status.ref.id;
+                });
                 updated->connections = std::move(rows);
+                if (replaced) scheduleCredentialCleanup();
                 const auto *row = currentConnection(*updated);
                 const bool current = row && row->fingerprint == updated->manifest.fingerprint;
                 if (current && live(*updated, generation) && updated->binding && updated->binding != row->status.ref)
                     invalidateBinding(*updated);
                 if (current && live(*updated, generation) && incoming->active()) {
                     updated->allowAfterRemoval = false;
+                    if (!updated->errorConnection.isEmpty() && updated->errorConnection != row->status.ref.id)
+                        updated->accountErrors.clear();
                     updated->binding = row->status.ref;
                     reply(row->status.ref.toJson(), {});
                     flushPendingScoped(*updated);
@@ -1656,7 +1826,7 @@ public:
     bool removeConnection(Entry &entry, const ExtensionConnectionRef &ref)
     {
         const auto *row = currentConnection(entry);
-        if (!row || row->status.ref != ref || entry.opening || entry.removing || !initialized || shuttingDown) return false;
+        if (!row || row->status.ref != ref || entry.opening || entry.updating || entry.removing || !initialized || shuttingDown) return false;
         entry.removing = true;
         failPendingScoped(entry, QStringLiteral("stale_connection"), QStringLiteral("Extension connection was removed"));
         failPendingTrackThumbs(entry.manifest.status.id);
@@ -1679,6 +1849,7 @@ public:
             }
             updated->connections = std::move(rows);
             updated->allowAfterRemoval = false;
+            scheduleCredentialCleanup();
             if (updated->binding == ref) invalidateBinding(*updated, QStringLiteral("connection_removed"));
             emit q->extensionsChanged();
             scheduleWakes();
@@ -1840,6 +2011,20 @@ public:
                 lease.connectionGeneration = scope->generation;
             }
             releaseLease(lease);
+        };
+        process->accountReply = [this, id, generation](const QString &method,
+                const std::optional<ExtensionConnectionRef> &scope, const QString &code) {
+            auto *current = find(id);
+            if (!current || !live(*current, generation) || current->removing || current->opening
+                || (scope && scope != current->binding)) return;
+            if (code.isEmpty()) {
+                if (!current->accountErrors.remove(method)) return;
+            } else {
+                if (current->accountErrors.value(method) == code) return;
+                current->accountErrors.insert(method, code);
+                current->errorConnection = scope ? scope->id : QString{};
+            }
+            emit q->extensionsChanged();
         };
         process->becameReady = [this, id, generation] {
             auto *current = find(id);
@@ -3346,10 +3531,22 @@ ExtensionHost::~ExtensionHost()
 }
 QVector<ExtensionStatus> ExtensionHost::extensions() const
 {
+    return extensionStatuses({}, false);
+}
+QVector<ExtensionStatus> ExtensionHost::extensionStatuses(const QString &filter, bool inspectFiles) const
+{
     QVector<ExtensionStatus> statuses;
     const bool hasSignInSlot = d->signInSlotAvailable();
     for (const auto &[id, entry] : d->entries) {
+        if (!filter.isEmpty() && id != filter) continue;
         auto status = entry.manifest.status;
+        if ((status.state == ExtensionStatus::State::Ready || status.state == ExtensionStatus::State::NeedsAttention
+             || status.state == ExtensionStatus::State::Stopped) && (!entry.accountErrors.isEmpty()
+             || std::ranges::any_of(status.readiness, [](const auto &r) { return r.state == ExtensionReadiness::State::NeedsSignIn; }))) {
+            status.state = ExtensionStatus::State::NeedsSignIn;
+            if (!entry.accountErrors.isEmpty()) status.lastError = entry.accountErrors.first();
+        }
+        status.cleanupError = entry.cleanupError;
         status.outboxBacklog += entry.pendingWrites;
         status.diagnosticCount = static_cast<int>(std::min<qsizetype>(200, entry.diagnostics.size()
             + (entry.process ? entry.process->diagnostics().size() : 0)));
@@ -3359,19 +3556,29 @@ QVector<ExtensionStatus> ExtensionHost::extensions() const
         status.approvedVersion = entry.approval.version;
         status.accountLabel = entry.accountLabel;
         status.accountHandle = entry.accountHandle;
-        status.updateAvailable = entry.manifest.valid && !entry.manifest.fingerprint.isEmpty()
-            && !entry.approval.fingerprint.isEmpty()
-            && entry.approval.fingerprint != entry.manifest.fingerprint;
+        const auto disk = inspectFiles && !entry.approval.fingerprint.isEmpty()
+            && entry.manifest.valid ? ExtensionManifestReader::read(entry.manifest.path) : entry.manifest;
+        status.updateAvailable = disk.valid && disk.status.id == id && !disk.fingerprint.isEmpty()
+            && !entry.approval.fingerprint.isEmpty() && entry.approval.fingerprint != disk.fingerprint;
         if (status.updateAvailable) {
+            status.version = disk.status.version;
+            status.currentFingerprint = disk.fingerprint;
+            status.capabilities = disk.status.capabilities;
+            status.availableOptional = disk.status.availableOptional;
+            status.optionalCapabilities = disk.status.optionalCapabilities;
+            if (!entry.approval.requested.isEmpty())
+                status.capabilitiesChanged = requestedCapabilities(status) != entry.approval.requested;
             for (const auto &cap : status.availableOptional) {
                 if (entry.approval.capabilities.contains(cap)) status.previousOptionalGrants.append(cap);
             }
+            auto previous = entry.approval.capabilities;
+            for (const auto &value : entry.approval.requested.value(u"optional"_s).toArray()) previous.append(value.toString());
             for (const auto &cap : status.capabilities) {
                 if (!entry.approval.capabilities.contains(cap) && !status.addedCapabilities.contains(cap))
                     status.addedCapabilities.append(cap);
             }
             for (const auto &cap : status.availableOptional) {
-                if (!entry.approval.capabilities.contains(cap) && !status.addedCapabilities.contains(cap))
+                if (!previous.contains(cap) && !status.addedCapabilities.contains(cap))
                     status.addedCapabilities.append(cap);
             }
             const auto *row = Impl::currentConnection(entry);
@@ -3380,6 +3587,10 @@ QVector<ExtensionStatus> ExtensionHost::extensions() const
         }
         if (extensionCanInvokeActions(status.state) && !status.granted.contains(QStringLiteral("actions"))) status.actions.clear();
         for (const auto &row : entry.connections) {
+            if (row.status.retired) {
+                status.cleanupPending += row.credentials.size();
+                if (row.legacyCredentials) ++status.cleanupUnindexed;
+            }
             auto connection = row.status;
             connection.connected = entry.binding == connection.ref;
             if (connection.connected) {
@@ -3439,6 +3650,7 @@ bool ExtensionHost::selectSecretBackend(ExtensionSecretBackend backend)
     if (d->shuttingDown) return false;
     if (d->secrets.status().backend == backend) return true;
     if (!d->settings.setSetting(secretBackendSetting, extensionSecretBackendName(backend))) return false;
+    for (auto &[id, entry] : d->entries) d->invalidateSecretBinding(entry);
     d->secrets.selectBackend(backend);
     return true;
 }
@@ -3462,16 +3674,29 @@ void ExtensionHost::transferSecrets(const QString &id, const ExtensionConnection
         return;
     }
     if (!entry->secretBinding) entry->secretBinding = std::make_shared<std::atomic_bool>(true);
-    d->secrets.transfer(id, entry->approval.fingerprint, connection.id, entry->manifest.secretSlots,
-        source, destination, removeVaultSource, [permit = entry->secretBinding, cancelPermit] { return *permit && *cancelPermit; }, std::move(reply));
+    const auto *row = Impl::currentConnection(*entry);
+    const auto names = entry->manifest.secretSlots;
+    const auto active = [permit = entry->secretBinding, cancelPermit] { return *permit && *cancelPermit; };
+    d->recordCredentials(*row, names, destination,
+        [this, id, fp = row->credentialFingerprint, connection, names, source, destination, removeVaultSource, active,
+         reply = std::move(reply)](bool ok) mutable {
+            if (!ok || !active()) { reply({ExtensionSecrets::Result::Cancelled, {}}); return; }
+            d->secrets.transfer(id, fp, connection.id, names, source, destination, removeVaultSource, active, std::move(reply));
+        });
 }
 bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog,
                                const QStringList &optionalGrants)
+{
+    return setEnabledForFingerprint(id, enabled, acknowledgeBacklog, optionalGrants, {});
+}
+bool ExtensionHost::setEnabledForFingerprint(const QString &id, bool enabled, bool acknowledgeBacklog,
+                                              const QStringList &optionalGrants, const QByteArray &updateFingerprint)
 {
     d->error.clear();
     auto *entry = d->find(id);
     if (!entry || d->shuttingDown) { d->error = QStringLiteral("Extension is unavailable"); return false; }
     if (!d->initialized || !d->backlogsLoaded) { d->error = QStringLiteral("Extension report storage is not ready"); return false; }
+    if (entry->updating) { d->error = QStringLiteral("An extension update is in progress"); return false; }
     if (!enabled && (entry->manifest.status.outboxBacklog > 0 || entry->pendingWrites > 0 || !entry->delivered.isEmpty()) && !acknowledgeBacklog) {
         d->error = QStringLiteral("Disabling retains pending reports; acknowledge the backlog explicitly"); return false;
     }
@@ -3481,7 +3706,17 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
         if (entry->manifest.status.message == QStringLiteral("Duplicate extension identifier")) {
             d->error = QStringLiteral("Duplicate extension identifier"); return false;
         }
-        Approval approval{current.fingerprint, current.status.capabilities, true, false, current.status.version};
+        if (!updateFingerprint.isEmpty() && current.fingerprint != updateFingerprint) {
+            d->error = QStringLiteral("Extension files changed during update approval");
+            return false;
+        }
+        const auto *row = Impl::currentConnection(*entry);
+        if ((!entry->approval.fingerprint.isEmpty() && entry->approval.fingerprint != current.fingerprint
+             && updateFingerprint != current.fingerprint) || (row && row->fingerprint != current.fingerprint)) {
+            d->error = QStringLiteral("A saved approval or account needs migration. Run muzaiten extensions update %1").arg(id);
+            return false;
+        }
+        Approval approval{current.fingerprint, current.status.capabilities, true, false, current.status.version, requestedCapabilities(current.status)};
         if (entry->approval.fingerprint == current.fingerprint)
             for (const auto &cap : current.status.availableOptional)
                 if (entry->approval.capabilities.contains(cap)) approval.capabilities.append(cap);
@@ -3582,6 +3817,7 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
     entry->enabled = enabled;
     entry->manifest.status.state = enabled ? ExtensionStatus::State::Stopped : ExtensionStatus::State::Disabled;
     if (!enabled && entry->process) entry->process->stop();
+    if (entry->updating) { d->error = QStringLiteral("An extension update is in progress"); return false; }
     if (!enabled && (entry->manifest.status.outboxBacklog > 0 || entry->pendingWrites > 0))
         emit notice(QStringLiteral("Extension disabled; pending reports are retained"), 12000);
     emit extensionsChanged();
@@ -3590,34 +3826,33 @@ bool ExtensionHost::setEnabled(const QString &id, bool enabled, bool acknowledge
     return true;
 }
 
-void ExtensionHost::approveUpdate(const QString &id, const QStringList &optionalGrants, bool migrateSession,
+void ExtensionHost::approveUpdate(const QString &id, const QStringList &optionalGrants,
                                   std::function<void(bool, QString)> done)
 {
-    auto settled = std::make_shared<std::atomic_bool>(false);
-    auto finish = std::make_shared<std::function<void(bool, QString)>>(
-        [settled, done = std::move(done)](bool ok, QString message) mutable {
-            if (settled->exchange(true, std::memory_order_acq_rel)) return;
-            if (done) done(ok, std::move(message));
-        });
+    const auto finish = [done = std::move(done)](bool ok, QString message) {
+        if (done) done(ok, std::move(message));
+    };
     auto *entry = d->find(id);
-    if (!entry || d->shuttingDown) { (*finish)(false, QStringLiteral("Extension is unavailable")); return; }
-    if (!d->initialized || !d->backlogsLoaded) { (*finish)(false, QStringLiteral("Extension report storage is not ready")); return; }
-    if (entry->updating) { (*finish)(false, QStringLiteral("An update for this extension is already in progress")); return; }
+    if (!entry || d->shuttingDown) { finish(false, QStringLiteral("Extension is unavailable")); return; }
+    if (!d->initialized || !d->backlogsLoaded) { finish(false, QStringLiteral("Extension report storage is not ready")); return; }
+    if (entry->updating) { finish(false, QStringLiteral("An update for this extension is already in progress")); return; }
 
     auto current = ExtensionManifestReader::read(entry->manifest.path);
     if (!current.valid || current.status.id != id) {
-        (*finish)(false, QStringLiteral("Extension manifest or executable is invalid"));
+        finish(false, QStringLiteral("Extension manifest or executable is invalid"));
         return;
     }
     if (entry->manifest.status.message == QStringLiteral("Duplicate extension identifier")) {
-        (*finish)(false, QStringLiteral("Duplicate extension identifier"));
+        finish(false, QStringLiteral("Duplicate extension identifier"));
         return;
     }
 
-    Approval approval{current.fingerprint, current.status.capabilities, true, false, current.status.version};
+    Approval approval{current.fingerprint, current.status.capabilities, true, false, current.status.version, requestedCapabilities(current.status)};
+    for (const auto &cap : current.status.availableOptional)
+        if (entry->approval.capabilities.contains(cap)) approval.capabilities.append(cap);
     for (const auto &cap : optionalGrants) {
         if (!current.status.availableOptional.contains(cap)) {
-            (*finish)(false, QStringLiteral("Optional capability is unavailable for this extension"));
+            finish(false, QStringLiteral("Optional capability is unavailable for this extension"));
             return;
         }
         if (!approval.capabilities.contains(cap)) approval.capabilities.append(cap);
@@ -3626,127 +3861,82 @@ void ExtensionHost::approveUpdate(const QString &id, const QStringList &optional
 
     const QByteArray oldFingerprint = entry->approval.fingerprint;
     const auto *row = Impl::currentConnection(*entry);
-    const bool canMigrate = migrateSession && !oldFingerprint.isEmpty() && oldFingerprint != current.fingerprint
-        && row != nullptr && row->fingerprint == oldFingerprint && !row->status.retired && !row->removed
-        && current.status.capabilities.contains(QStringLiteral("connections"));
-
-    if (!canMigrate) {
-        const bool ok = setEnabled(id, true, false, optionalGrants);
-        (*finish)(ok, ok ? QString() : d->error);
+    if (oldFingerprint.isEmpty() || oldFingerprint == current.fingerprint) {
+        finish(false, QStringLiteral("No pending extension update"));
         return;
     }
-
+    if (entry->opening || entry->removing) {
+        finish(false, QStringLiteral("The account connection is changing"));
+        return;
+    }
+    if (!row || row->fingerprint == current.fingerprint) {
+        QStringList retained;
+        for (const auto &cap : current.status.availableOptional)
+            if (approval.capabilities.contains(cap)) retained.append(cap);
+        const bool ok = setEnabledForFingerprint(id, true, false, retained, current.fingerprint);
+        finish(ok, ok ? QString() : d->error);
+        return;
+    }
+    if (row->fingerprint != oldFingerprint) {
+        finish(false, QStringLiteral("Saved connection does not match the approved extension"));
+        return;
+    }
     const ExtensionConnectionRef oldRef = row->status.ref;
     const QByteArray newFingerprint = current.fingerprint;
-    const QStringList slotsToMigrate = current.secretSlots;
-    const bool migrateSecrets = entry->approval.capabilities.contains(ExtensionSecrets::capability)
-        && approval.capabilities.contains(ExtensionSecrets::capability)
-        && !slotsToMigrate.isEmpty();
     entry->updating = true;
-    auto updatePermit = std::make_shared<std::atomic_bool>(true);
-
-    auto commitMigration = [this, id, oldFingerprint, newFingerprint, oldRef, approval, current = std::move(current),
-                            updatePermit, finish]() mutable {
-        ExtensionConnectionOperation op;
-        op.kind = ExtensionConnectionOperation::Kind::MigrateFingerprint;
-        op.extension = id;
-        op.fingerprint = oldFingerprint;
-        op.newFingerprint = newFingerprint;
-        op.ref = oldRef;
-        op.stillRequested = [updatePermit] {
-            return updatePermit->load(std::memory_order_acquire);
-        };
-        d->outbox.connections(std::move(op),
-            [this, id, approval, current = std::move(current), updatePermit, finish]
-            (QVector<ExtensionStoredConnection> rows, QString code) mutable {
-                updatePermit->store(false, std::memory_order_release);
-                auto *e = d->find(id);
-                if (!e || d->shuttingDown) { (*finish)(false, QStringLiteral("Extension is unavailable")); return; }
-                e->updating = false;
-                if (!code.isEmpty()) {
-                    (*finish)(false, QStringLiteral("Could not carry over saved session (%1)").arg(code));
-                    return;
-                }
-                if (!saveApproval(d->settings, id, approval)) {
-                    (*finish)(false, QStringLiteral("Cannot save extension approval"));
-                    return;
-                }
-                e->connections = std::move(rows);
-                d->invalidateCatalogue(*e, u"capability_denied"_s);
-                d->clearCheckedProvenance(*e);
-                e->approval = std::move(approval);
-                const auto backlog = e->manifest.status.outboxBacklog;
-                const auto oldest = e->manifest.status.oldestUnackedMs;
-                e->manifest = std::move(current);
-                e->manifest.status.outboxBacklog = backlog;
-                e->manifest.status.oldestUnackedMs = oldest;
-                if (e->disableStopTimer) {
-                    e->disableStopTimer->stop();
-                    e->disableStopTimer->deleteLater();
-                    e->disableStopTimer = nullptr;
-                }
-                d->invalidateSignIn(*e);
-                d->replaceProcess(*e, QStringLiteral("Extension restarted after update"));
-                d->clearBinding(*e, QStringLiteral("connection_replaced"));
-                e->opening.reset();
-                e->reopenOnly.reset();
-                e->reopenRejected = false;
-                e->allowAfterRemoval = false;
-                e->blocked = false; e->crashes.clear(); e->retryAt = 0; e->wakeFailed = false;
-                e->enabled = true;
-                e->manifest.status.state = ExtensionStatus::State::Stopped;
-                const auto *migrated = Impl::currentConnection(*e);
-                if (migrated && migrated->fingerprint == e->manifest.fingerprint) {
-                    d->start(*e, migrated->status.ref);
-                }
-                emit extensionsChanged();
-                d->tick();
-                d->scheduleWakes();
-                (*finish)(true, {});
-            });
-    };
-
-    if (!migrateSecrets) {
-        commitMigration();
-        return;
-    }
-
-    d->secrets.migrateFingerprint(id, oldFingerprint, newFingerprint, oldRef.id, slotsToMigrate,
-        [updatePermit] {
-            return updatePermit->load(std::memory_order_acquire);
-        },
-        [this, id, updatePermit, finish, commitMigration = std::move(commitMigration)](ExtensionSecrets::TransferReport report) mutable {
+    d->invalidateSecretBinding(*entry);
+    ExtensionConnectionOperation op;
+    op.kind = ExtensionConnectionOperation::Kind::MigrateFingerprint;
+    op.extension = id;
+    op.fingerprint = oldFingerprint;
+    op.newFingerprint = newFingerprint;
+    op.ref = oldRef;
+    d->outbox.connections(std::move(op),
+        [this, id, approval, current = std::move(current), finish]
+        (QVector<ExtensionStoredConnection> rows, QString code) mutable {
             auto *e = d->find(id);
-            if (!e || d->shuttingDown) {
-                updatePermit->store(false, std::memory_order_release);
-                (*finish)(false, QStringLiteral("Extension is unavailable"));
+            if (!e || d->shuttingDown) { finish(false, QStringLiteral("Extension is unavailable")); return; }
+            e->updating = false;
+            if (!code.isEmpty()) {
+                finish(false, QStringLiteral("Could not carry over saved session (%1)").arg(code));
                 return;
             }
-            if (report.result != ExtensionSecrets::Result::Ok) {
-                updatePermit->store(false, std::memory_order_release);
-                e->updating = false;
-                QString reason;
-                switch (report.result) {
-                case ExtensionSecrets::Result::Locked:
-                    reason = QStringLiteral("Unlock your passphrase vault first to carry over your saved session.");
-                    break;
-                case ExtensionSecrets::Result::Denied:
-                    reason = QStringLiteral("OS keyring denied access to saved credentials.");
-                    break;
-                case ExtensionSecrets::Result::Unavailable:
-                    reason = QStringLiteral("Credential storage is unavailable right now.");
-                    break;
-                case ExtensionSecrets::Result::Busy:
-                    reason = QStringLiteral("Credential storage is busy. Try again in a moment.");
-                    break;
-                default:
-                    reason = QStringLiteral("Saved credentials could not be migrated across the update.");
-                    break;
-                }
-                (*finish)(false, reason);
+            e->connections = std::move(rows);
+            if (!saveApproval(d->settings, id, approval)) {
+                finish(false, QStringLiteral("Cannot save extension approval"));
                 return;
             }
-            commitMigration();
+            d->invalidateCatalogue(*e, u"capability_denied"_s);
+            d->clearCheckedProvenance(*e);
+            e->approval = std::move(approval);
+            const auto backlog = e->manifest.status.outboxBacklog;
+            const auto oldest = e->manifest.status.oldestUnackedMs;
+            e->manifest = std::move(current);
+            e->manifest.status.outboxBacklog = backlog;
+            e->manifest.status.oldestUnackedMs = oldest;
+            if (e->disableStopTimer) {
+                e->disableStopTimer->stop();
+                e->disableStopTimer->deleteLater();
+                e->disableStopTimer = nullptr;
+            }
+            d->invalidateSignIn(*e);
+            d->replaceProcess(*e, QStringLiteral("Extension restarted after update"));
+            d->clearBinding(*e, QStringLiteral("connection_replaced"));
+            e->opening.reset();
+            e->reopenOnly.reset();
+            e->reopenRejected = false;
+            e->allowAfterRemoval = false;
+            e->blocked = false; e->crashes.clear(); e->retryAt = 0; e->wakeFailed = false;
+            e->enabled = true;
+            e->manifest.status.state = ExtensionStatus::State::Stopped;
+            const auto *migrated = Impl::currentConnection(*e);
+            if (migrated && e->manifest.status.granted.contains(u"connections"_s) && migrated->fingerprint == e->manifest.fingerprint) {
+                d->start(*e, migrated->status.ref);
+            }
+            emit extensionsChanged();
+            d->tick();
+            d->scheduleWakes();
+            finish(true, {});
         });
 }
 
@@ -5285,7 +5475,7 @@ QJsonObject ExtensionHost::handleIpc(const QString &command, const QJsonObject &
     if (command == QStringLiteral("extensions-list") || command == QStringLiteral("extensions-status")) {
         QJsonArray values;
         const QString id = args.value(QStringLiteral("id")).toString();
-        for (const auto &status : extensions()) if (id.isEmpty() || status.id == id) values.append(extensionStatusJson(status));
+        for (const auto &status : extensionStatuses(id, command == u"extensions-status"_s)) values.append(extensionStatusJson(status));
         return {{QStringLiteral("ok"), true}, {QStringLiteral("extensions"), values},
                 {QStringLiteral("secret_storage"), secretStatus().toJson()},
                 {QStringLiteral("storage_ready"), d->initialized && d->backlogsLoaded}, {QStringLiteral("storage_error"), d->error}};

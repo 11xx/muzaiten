@@ -58,15 +58,14 @@ public:
     void transfer(const QString &extension, const QByteArray &fingerprint, const QString &connection,
                   const QStringList &registeredSlots, ExtensionSecretBackend source, ExtensionSecretBackend destination,
                   bool removeVaultSource, Active active, TransferReply reply);
-    void migrateFingerprint(const QString &extension, const QByteArray &oldFingerprint,
-                            const QByteArray &newFingerprint, const QString &connection,
-                            const QStringList &registeredSlots, Active active, TransferReply reply);
     void request(const QString &extension, const QByteArray &fingerprint, const QString &connection,
                  const QString &slot, Operation operation, QByteArray value, QDeadlineTimer deadline,
                  Active active, Reply reply);
     enum class HostOperation { Get, Copy, Delete, Probe };
     void requestScrobbler(ExtensionSecretBackend backend, const QString &destination, const QString &incarnation,
                           HostOperation operation, Value value, Active active, Reply reply);
+    void discard(const QString &extension, const QByteArray &fingerprint, const QString &connection,
+                 const QString &slot, ExtensionSecretBackend backend, Reply reply);
     void stop();
     bool idle() const;
 

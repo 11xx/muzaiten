@@ -525,6 +525,7 @@ revision against those original IDs.
 muzaiten extensions list
 muzaiten extensions status [id]
 muzaiten extensions enable <id> [--grant <capability> ...]
+muzaiten extensions update <id> [--grant <capability> ...] [--json]
 muzaiten extensions connect <id>
 muzaiten extensions remove-connection <id> <connection> <generation>
 muzaiten extensions disable <id> [--acknowledge-backlog]
@@ -534,7 +535,13 @@ muzaiten extensions invoke <id> <action> [json-object]
 These commands target the running instance. `list` and `status` inspect helpers
 without starting them. `enable` approves the current manifest and executable;
 the helper runs as the current user without a sandbox. Repeat `--grant`
-to approve supported optional protocol capabilities. `connect` starts an
+to approve supported optional protocol capabilities. When approved files change,
+`enable` points to `update`. The update keeps the connection ID, saved sign-in
+and previously granted capabilities that the helper still requests. Status
+shows the approved and installed versions and whether the requested capabilities
+changed. Older approvals can have an unknown version or capability comparison.
+A helper reply of `needs_sign_in` or `auth_expired` appears as `needs-sign-in`.
+Status includes the number of retired credential slots awaiting deletion. `connect` starts an
 approved helper to open its connection. `remove-connection` retires the
 association named by the ID and generation in `status`. Status also shows
 capability readiness, local report backlog, per-connection work and credential

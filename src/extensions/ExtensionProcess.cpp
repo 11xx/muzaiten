@@ -47,10 +47,11 @@ QString requestError(const QString &method, const QJsonObject &error, const std:
     const bool accounts = method == "accounts.list"_L1 || method == "accounts.switch"_L1;
     const bool actions = method == "actions.invoke"_L1;
     const bool catalogue = method == "catalogue.page"_L1 || method == "catalogue.search"_L1 || method == "catalogue.detail"_L1;
+    if ((error.contains(QStringLiteral("connection")) || error.contains(QStringLiteral("generation")))
+        && ExtensionConnectionRef::read(error) != scope) return QStringLiteral("stale_connection");
+    const auto code = error.value(QStringLiteral("code")).toString();
+    if (code == "needs_sign_in"_L1 || code == "auth_expired"_L1) return code;
     if (resource || mediaOrLease || playlistWrite || radio || accounts || actions || catalogue) {
-        if ((error.contains(QStringLiteral("connection")) || error.contains(QStringLiteral("generation")))
-            && ExtensionConnectionRef::read(error) != scope) return QStringLiteral("stale_connection");
-        const auto code = error.value(QStringLiteral("code")).toString();
         if (catalogue && code == "degraded"_L1) return code;
         if (resource && (code == "resource_unavailable"_L1 || code == "stale_ticket"_L1)) return code;
         if (mediaOrLease && (code == "rendition_unavailable"_L1 || code == "lease_unavailable"_L1
@@ -61,7 +62,7 @@ QString requestError(const QString &method, const QJsonObject &error, const std:
         if (radio && (code == "radio_unavailable"_L1 || code == "unknown_session"_L1
                       || code == "invalid_chip"_L1)) return code;
         for (const auto &known : {QStringLiteral("unknown_item"), QStringLiteral("stale_cursor"),
-                 QStringLiteral("stale_connection"), QStringLiteral("needs_sign_in"), QStringLiteral("auth_expired"),
+                 QStringLiteral("stale_connection"),
                  QStringLiteral("upstream_unavailable"),
                  QStringLiteral("storage_unavailable"), QStringLiteral("unavailable"), QStringLiteral("canceled"),
                  QStringLiteral("capability_denied"), QStringLiteral("busy"), QStringLiteral("unknown_destination")})
@@ -563,6 +564,8 @@ void ExtensionProcess::receive(const QJsonObject &message, qsizetype lineBytes)
             }
             retryAfter = delay;
         }
+        if (accountReply && (success || code == QStringLiteral("needs_sign_in") || code == QStringLiteral("auth_expired")))
+            accountReply(pending.method, scope, code);
         finish(id, success ? Async::Status::Ok : Async::Status::Failed, value, code,
                success ? QString() : wireError.value(QStringLiteral("reason")).toString(), retryAfter);
     } else if (lineBytes > defaultLineLimit) {

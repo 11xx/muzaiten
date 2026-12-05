@@ -138,6 +138,12 @@ public:
     {
         return command(verb, id, std::move(args)).value(QStringLiteral("ok")).toBool();
     }
+    bool update(const QString &id)
+    {
+        std::optional<bool> result;
+        host->approveUpdate(id, {}, [&](bool ok, QString) { result = ok; });
+        return QTest::qWaitFor([&] { return result.has_value(); }) && *result;
+    }
     int fixtureLines(const QString &id, const QString &fileName) const
     {
         QFile file(QDir(extensionState(id)).filePath(fileName));
@@ -272,7 +278,8 @@ void ExtensionHostTest::changedExecutableRequiresApprovalBeforeAction()
     QVERIFY(fixture.status(id).has_value());
     QCOMPARE(fixture.status(id)->state, ExtensionStatus::State::NeedsApproval);
     QVERIFY(!QFileInfo::exists(fixture.extensionState(id)));
-    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(!fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.update(id));
     const auto accepted = fixture.invoke(id);
     QVERIFY(QTest::qWaitFor([&] { return accepted->values.size() == 1; }, 5000));
     QVERIFY(accepted->values.first().ok());
@@ -482,8 +489,9 @@ void ExtensionHostTest::optionalGrantsRequireExplicitApprovalForTheFingerprint()
     QVERIFY(QTest::qWaitFor([&] { return changed->values.size() == 1; }, 5000));
     QVERIFY(!changed->values.first().ok());
     QCOMPARE(fixture.launches(id), 1);
-    QVERIFY(fixture.accepted(QStringLiteral("enable"), id));
-    QVERIFY(!fixture.status(id)->granted.contains(connections));
+    QVERIFY(!fixture.accepted(QStringLiteral("enable"), id));
+    QVERIFY(fixture.update(id));
+    QVERIFY(fixture.status(id)->granted.contains(connections));
 }
 
 // The pipe can carry action 1 and helper request 1 concurrently. The native
@@ -535,7 +543,7 @@ void ExtensionHostTest::directionalRequestsAndConnectionRetirement()
     QCOMPARE(readiness.back().capability, work);
     QCOMPARE(readiness.back().state, ExtensionReadiness::State::NeedsSignIn);
     QVERIFY(readiness.back().reason.isEmpty());
-    QCOMPARE(fixture.status(id)->state, ExtensionStatus::State::NeedsAttention);
+    QCOMPARE(fixture.status(id)->state, ExtensionStatus::State::NeedsSignIn);
     QVERIFY(fixture.status(id)->granted.contains(work));
 
     fixture.session(id);

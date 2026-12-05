@@ -63,8 +63,9 @@ def check(case):
         first = wait_for(current)
         wait_for(lambda: any(e["event"] == "secrets.get" and not e["ok"] for e in events()))
         action(op="put", slot="credential", expect="first")
+        wait_for(lambda: any(e["event"] == "session-stored" for e in events()))
         action(op="use-secret", expect="first", tag="before")
-        wait_for(lambda: any(e.get("tag") == "before" and e["secrets_loaded"] for e in events()))
+        wait_for(lambda: any(e["event"] == "session-checked" and e["tag"] == "before" and e["matches"] for e in events()))
         manifest.update(version="2", args=[ext, "2", *manifest["args"][2:]])
         descriptor.write_text(json.dumps(manifest))
         refused = subprocess.run([build / "muzaiten", "extensions", "enable", ext, "--grant", "secrets"],
@@ -81,10 +82,22 @@ def check(case):
         assert updated["connection"] == first["connection"] and not status()["update_available"]
         wait_for(lambda: any(e["launch"] > 1 and e["event"] == "secrets.get" and e["ok"] for e in events()))
         action(op="use-secret", expect="first", tag="after")
-        wait_for(lambda: any(e.get("tag") == "after" and e["secrets_loaded"] for e in events()))
+        wait_for(lambda: any(e["event"] == "session-checked" and e["tag"] == "after" and e["matches"] for e in events()))
+        manifest.update(version="3", args=[ext, "3", *manifest["args"][2:]],
+                        optional_capabilities=["secrets", "work.status"])
+        descriptor.write_text(json.dumps(manifest))
+        assert status()["capabilities_changed"] is True
+        reply = subprocess.check_output([build / "muzaiten", "extensions", "update", ext,
+                                         "--grant", "work.status", "--json"], env=env, text=True)
+        assert json.loads(reply)["accepted"]
+        wait_for(lambda: (c := current()) and c["connection"] == first["connection"]
+                 and c["generation"] > updated["generation"])
+        assert {"secrets", "work.status"} <= set(status()["granted"])
         action(op="delete", slot="credential")
+        wait_for(lambda: any(e["event"] == "session-deleted" for e in events()))
         action(op="use-secret", expect="first", tag="expired")
         wait_for(lambda: status()["state"] == "needs-sign-in")
+        assert status()["last_error"] == "needs_sign_in"
         quit_and_verify(env, host)
 
 

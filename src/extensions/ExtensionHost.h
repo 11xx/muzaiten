@@ -40,6 +40,7 @@ public:
         int activeWorkMs = 300000;
         std::function<qint64()> wakeClock;
         std::function<qint64()> monotonicClock;
+        int credentialRetryMs = 60000;
     };
     static Paths defaultPaths(const AppPaths::Profile &profile);
     ExtensionHost(Paths paths, SettingsStore &settings, QObject *parent = nullptr);
@@ -50,7 +51,7 @@ public:
     bool setServiceRoute(const QString &service, const QString &extensionId);
     bool setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog = false,
                     const QStringList &optionalGrants = {});
-    void approveUpdate(const QString &id, const QStringList &optionalGrants, bool migrateSession,
+    void approveUpdate(const QString &id, const QStringList &optionalGrants,
                        std::function<void(bool, QString)> done);
     Async::RequestId listAccounts(const QString &id,
                                   std::function<void(Async::Result<QVector<ExtensionAccountEntry>>)> done);
@@ -182,6 +183,9 @@ private:
     friend class RuntimeHost;
     enum class ApprovalStart { Immediate, AfterRecovery };
     ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, QObject *parent, ApprovalStart start);
+    QVector<ExtensionStatus> extensionStatuses(const QString &filter, bool inspectFiles) const;
+    bool setEnabledForFingerprint(const QString &id, bool enabled, bool acknowledgeBacklog,
+                                  const QStringList &grants, const QByteArray &updateFingerprint);
     void startReportStorage();
     void beginApprovalChecks();
     ExtensionSecrets &nativeSecrets();

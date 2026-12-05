@@ -40,6 +40,7 @@ public:
     bool sendEvent(qint64 sequence, const QJsonObject &data);
     void stop();
     std::function<void()> becameReady;
+    std::function<void(QString, std::optional<ExtensionConnectionRef>, QString)> accountReply;
     std::function<void(QString, bool)> stopped;
     std::function<void(qint64)> acknowledged;
     std::function<void(QString, QJsonObject)> notified;

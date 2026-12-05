@@ -158,6 +158,8 @@ def main():
                 fail_wire(wire, scope, bootstrap_error)
                 return
             expected = spec.get("expect")
+            trace("session-checked", tag=spec.get("tag", ""),
+                  matches=bootstrap_secret is not None and expected is not None and bootstrap_secret == VALUES.get(expected))
             if expected is not None and bootstrap_secret != VALUES.get(expected):
                 result(action, "unexpected-value")
             elif bootstrap_secret is None:
@@ -245,8 +247,10 @@ def main():
                 if method == "secrets.put" and args.bootstrap_slot:
                     bootstrap_secret = VALUES.get(expected)
                     bootstrap_error = None
+                    trace("session-stored")
                 elif method == "secrets.delete" and args.bootstrap_slot:
                     bootstrap_secret = None
+                    trace("session-deleted")
             result(action, code or "ok")
         elif kind == "cancel":
             for idx, req in enumerate(held_requests):

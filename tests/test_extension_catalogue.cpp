@@ -3468,6 +3468,11 @@ for raw in sys.stdin:
         t.path = MediaRef{extId, u"trk-1"_s}.toUri();
         t.title = u"Track One"_s;
         host->resolver().resolve(t, ResolvePurpose::Play, QualityPolicy{}, [&](auto r) { mediaRes = std::move(r); });
+        QTRY_VERIFY(mediaRes.has_value());
+        const auto expired = host->handleIpc(u"extensions-status"_s, {{u"id"_s, extId}})
+            .value(u"extensions"_s).toArray().first().toObject();
+        QCOMPARE(expired.value(u"state"_s).toString(), u"needs-sign-in"_s);
+        QCOMPARE(expired.value(u"last_error"_s).toString(), u"auth_expired"_s);
         host->listExtensionPlaylists(extId, {}, [&](auto r) { plRes = std::move(r); });
         ExtensionRadioSeed seed;
         seed.kind = u"item"_s;
