@@ -813,9 +813,9 @@ void ExtensionLeasesReportingTest::speculativeCapacityAndPushback()
                       {u"actions"_s, u"media.resolve"_s, u"playback.report"_s},
                       {u"connections"_s, u"lease"_s}, u"acct-2"_s, cap));
     const QString onDemand = u"example.on-demand"_s;
-    QVERIFY(fx.addE1b(onDemand, {}, {u"media.resolve"_s, u"connections"_s}, {u"lease"_s}, u"acct-3"_s, cap, false));
+    QVERIFY(fx.addE1b(onDemand, {}, {u"media.resolve"_s}, {u"lease"_s, u"connections"_s}, u"acct-3"_s, cap, false));
     QVERIFY(fx.start());
-    QVERIFY(fx.enableAndConnect(onDemand, {u"lease"_s}));
+    QVERIFY(fx.enableAndConnect(onDemand, {u"lease"_s, u"connections"_s}));
     QVERIFY(fx.enableAndConnect(ordinary, {u"connections"_s, u"lease"_s}));
     QVERIFY(fx.enableAndConnect(pushback, {u"connections"_s, u"lease"_s}));
     QVERIFY(fx.enableAndConnect(multi, {u"connections"_s, u"lease"_s}));

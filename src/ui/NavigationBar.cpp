@@ -378,7 +378,7 @@ void NavigationBar::rebuildExtensionControls()
     const ExtensionStatus *needsApproval = nullptr;
 
     for (const auto &ext : m_extensions) {
-        if (ext.updateAvailable && !needsUpdate) needsUpdate = &ext;
+        if (!needsUpdate && (ext.updateAvailable || ext.state == ExtensionStatus::State::NeedsUpdate)) needsUpdate = &ext;
         if (ext.state == ExtensionStatus::State::NeedsApproval && !needsApproval) needsApproval = &ext;
         if (extensionCanInvokeActions(ext.state)
             && ext.granted.contains(QStringLiteral("catalogue"))
@@ -433,7 +433,9 @@ void NavigationBar::rebuildExtensionControls()
     m_extensionBtn->setPopupMode(catalogueExts.isEmpty() ? QToolButton::InstantPopup : QToolButton::MenuButtonPopup);
 
     if (needsUpdate) {
-        m_attentionBtn->setText(QStringLiteral("Update ready: %1").arg(needsUpdate->name));
+        m_attentionBtn->setText(needsUpdate->state == ExtensionStatus::State::NeedsUpdate
+            ? QStringLiteral("%1 needs an update").arg(needsUpdate->name)
+            : QStringLiteral("Update ready: %1").arg(needsUpdate->name));
         m_attentionBtn->setProperty("extensionId", needsUpdate->id);
         m_attentionBtn->show();
     } else if (needsApproval) {
