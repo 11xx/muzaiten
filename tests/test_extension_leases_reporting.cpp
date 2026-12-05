@@ -3150,10 +3150,20 @@ void ExtensionLeasesReportingTest::libraryReadRetiresQueuedAndRunningWork()
     QTRY_VERIFY(fx.callAction(id, u"lib-read"_s, query).contains(u"result"_s));
     QCOMPARE(cancelRunning(u"cancel-before-shutdown"_s), u"canceled"_s);
     bool clean = false;
+    bool blockedAtRelease = false;
+    QTimer releaseTimer;
+    releaseTimer.setSingleShot(true);
+    QObject::connect(&releaseTimer, &QTimer::timeout, this, [&] {
+        blockedAtRelease = gate.blocked;
+        gate.resume.release();
+    });
+    releaseTimer.start(1300);
+    QElapsedTimer shutdownTime;
+    shutdownTime.start();
     QVERIFY(fx.close(std::chrono::milliseconds(1000), &clean));
-    QVERIFY(clean);
-    QVERIFY(gate.blocked);
-    gate.resume.release();
+    QVERIFY(!clean);
+    QVERIFY(shutdownTime.elapsed() >= 1000);
+    QVERIFY(blockedAtRelease);
     QVERIFY(pool->waitForDone(5000));
 }
 
