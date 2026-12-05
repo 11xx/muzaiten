@@ -95,6 +95,8 @@ def run_one(env, action, scenario, action_file, state, core, scan_root):
     scan_receipt.unlink(missing_ok=True)
     mode = "-testability" if action in ("tray", "window") or scenario == "scan" else ""
     command = [build / "muzaiten-desktop", *([mode] if mode else [])]
+    if action == "tray":
+        command.append("--tray")
     run_env = dict(env)
     if scenario == "scan":
         run_env.update(MUZAITEN_TEST_SCAN_HOLD_MS="500", MUZAITEN_TEST_SCAN_MARKER=str(scan_marker))

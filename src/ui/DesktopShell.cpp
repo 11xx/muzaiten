@@ -42,7 +42,7 @@ DesktopShell::DesktopShell(RuntimeHost::Mode mode, RuntimeHost::BackendFactory f
     new StallProbe(this);
 #endif
     if (m_tray) {
-    m_tray->setIcon(qApp->windowIcon());
+        m_tray->setIcon(qApp->windowIcon());
     m_tray->setToolTip(QStringLiteral("muzaiten"));
     m_trayMenu->addAction(QStringLiteral("Show muzaiten"), this, &DesktopShell::showWindow);
     for (auto *action : {
@@ -215,7 +215,9 @@ void DesktopShell::showWindow()
             m_window = new MainWindow(m_client);
             StartupTiming::mark("window_constructed");
             m_window->setCloseHandler([this] {
-                if (!m_started || QSystemTrayIcon::isSystemTrayAvailable()) releaseWindow();
+                const bool trayAvailable = m_tray && (qApp->property("muzaiten.trayForced").toBool()
+                    || QSystemTrayIcon::isSystemTrayAvailable());
+                if (!m_started || trayAvailable) releaseWindow();
                 else quit();
             });
             if (!m_startupFailure.isEmpty()) m_window->showStartupFailure(m_startupFailure);

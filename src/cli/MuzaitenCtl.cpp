@@ -3017,7 +3017,7 @@ bool guiOnlyOption(std::string_view word)
 {
     constexpr std::string_view names[] = {
         "--verbose", "--check-storage", "--legacy-adoption", "--checkpoint-restore",
-        "--startup-probe", "--samples", "--input", "--no-tray",
+        "--startup-probe", "--samples", "--input", "--no-tray", "--tray",
         "--recovery-folder", "--platform", "-platform", "--style", "-style",
     };
     for (const auto name : names) {
@@ -3112,6 +3112,7 @@ void printGuiUsage()
         "  --verbose               enable diagnostic logging\n"
         "  --check-storage         inspect storage and exit\n"
         "  --no-tray               omit the desktop tray icon\n"
+        "  --tray                  create a tray icon on an offscreen platform\n"
         "  --startup-probe         launch, measure readiness and exit cleanly\n"
         "  --samples N             sequential probe launches (default 1)\n"
         "  --input                 include a synthetic first input event in the probe\n"

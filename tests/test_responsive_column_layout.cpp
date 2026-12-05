@@ -578,8 +578,9 @@ private slots:
         for (int v = 0; v < table.horizontalHeader()->count(); ++v) {
             order.push_back(table.horizontalHeader()->logicalIndex(v));
         }
-        QCOMPARE(order, (QVector<int>{1, 7, 2, 3, 4, 5, 6, 0}));
+        QCOMPARE(order, (QVector<int>{1, 7, 2, 3, 4, 5, 6, 8, 0}));
         QVERIFY(!table.isColumnHidden(7));
+        QVERIFY(table.isColumnHidden(8));
 
         table.setArtworkFitMode(ArtworkFitMode::FillHorizontal, false);
         const QString json = table.viewSettingsJson();

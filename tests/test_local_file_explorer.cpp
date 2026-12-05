@@ -7330,6 +7330,13 @@ void LocalFileExplorerTest::coreHistoryDesktop()
         desktop.client()->post([root = media.path()](AppCore &core) { core.database()->saveScanRoot(scanRoot(root)); });
         QVERIFY(desktop.drain());
         QVERIFY(awaitScan(desktop, media.path()));
+        {
+            const auto core = domain::CoreStore::open(history->corePath());
+            QVERIFY(core);
+            const auto selected = core->ratingSelection(QFile::encodeName(track.path).toStdString());
+            QVERIFY(selected && *selected && !(**selected).file.empty());
+            track.localFile.emplace().id = QString::fromStdString((**selected).file);
+        }
         auto setup = std::make_shared<std::atomic<bool>>(false);
         desktop.client()->post([=](AppCore &core) {
             auto *lastFm = core.lastFmScrobbler();

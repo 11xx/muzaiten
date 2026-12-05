@@ -194,6 +194,8 @@ private slots:
 
     void init()
     {
+        qApp->setProperty("muzaiten.trayEnabled", true);
+        qApp->setProperty("muzaiten.trayForced", true);
         QVERIFY(m_stateRoot.isValid());
         if (!qEnvironmentVariableIsEmpty("MUZAITEN_TEST_EVIDENCE_DIR")) {
             m_stateRoot.setAutoRemove(false);
@@ -208,6 +210,8 @@ private slots:
     }
     void cleanup()
     {
+        qApp->setProperty("muzaiten.trayEnabled", false);
+        qApp->setProperty("muzaiten.trayForced", false);
         qunsetenv("MUZAITEN_STATE_ROOT");
         qunsetenv("MUZAITEN_DEMO_SILENT_AUDIO");
     }
@@ -440,6 +444,20 @@ private slots:
         runtime.showWindow();
         QVERIFY(runtime.window() != nullptr);
         QVERIFY(runtime.window()->isVisible());
+    }
+
+    void closingWithoutTrayQuitsTheRuntime()
+    {
+        qApp->setProperty("muzaiten.trayEnabled", false);
+        qApp->setProperty("muzaiten.trayForced", false);
+        NavigationFixture runtime;
+        QVERIFY(runtime.start());
+        runtime.showWindow();
+        QVERIFY(runtime.shell().findChild<QSystemTrayIcon *>() == nullptr);
+        QVERIFY(runtime.window() != nullptr);
+        runtime.window()->close();
+        QTRY_VERIFY(runtime.shell().m_quitting);
+        QVERIFY(runtime.shutdown());
     }
 
     // A release that started before the user reopened the window cannot delete

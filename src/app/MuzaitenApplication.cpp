@@ -402,6 +402,8 @@ void MuzaitenApplication::configureCommandLine()
     parser.addOption(checkStorage);
     const QCommandLineOption noTray(QStringLiteral("no-tray"), QStringLiteral("Do not create a system tray icon."));
     parser.addOption(noTray);
+    const QCommandLineOption forceTray(QStringLiteral("tray"), QStringLiteral("Create a tray icon even on an offscreen platform."));
+    parser.addOption(forceTray);
     const QCommandLineOption startupProbeOption(QStringLiteral("startup-probe"), QStringLiteral("Measure startup and exit after readiness."));
     const QCommandLineOption probeInputOption(QStringLiteral("input"), QStringLiteral("Include synthetic input in the startup probe."));
     const QCommandLineOption probeJsonOption(QStringLiteral("json"), QStringLiteral("Print probe output as JSON."));
@@ -519,8 +521,10 @@ void MuzaitenApplication::configureCommandLine()
     setProperty("muzaiten.checkStorage", parser.isSet(checkStorage));
     setProperty("muzaiten.startupProbe", parser.isSet(startupProbeOption));
     setProperty("muzaiten.probeInput", parser.isSet(probeInputOption));
-    setProperty("muzaiten.trayEnabled", !parser.isSet(noTray)
-        && platformName() != QStringLiteral("offscreen") && platformName() != QStringLiteral("minimal"));
+    const bool trayForced = parser.isSet(forceTray) && !parser.isSet(noTray);
+    setProperty("muzaiten.trayForced", trayForced);
+    setProperty("muzaiten.trayEnabled", trayForced || (!parser.isSet(noTray)
+        && platformName() != QStringLiteral("offscreen") && platformName() != QStringLiteral("minimal")));
     setProperty("muzaiten.legacyAdoption", parser.isSet(legacyAdoption));
     setProperty("muzaiten.checkpointRestore", parser.isSet(checkpointRestore));
     const QString recoveryFolder = parser.value(recoveryFolderOption).trimmed();

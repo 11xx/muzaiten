@@ -44,3 +44,15 @@ with subprocess.Popen([front, "gui"], env=env, stdout=subprocess.DEVNULL,
         if desktop.poll() is None:
             desktop.terminate()
             desktop.wait(5)
+
+with subprocess.Popen([front, "gui", "--tray"], env=env, stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL) as desktop:
+    try:
+        owner = command("--json", "instance", "--wait", "--timeout", "15000")
+        assert owner.returncode == 0 and json.loads(owner.stdout)["tray_icon"] is True, owner
+        stopped = command("--json", "quit", "--wait", "--timeout", "15000")
+        assert stopped.returncode == 0 and desktop.wait(5) == 0, stopped
+    finally:
+        if desktop.poll() is None:
+            desktop.terminate()
+            desktop.wait(5)

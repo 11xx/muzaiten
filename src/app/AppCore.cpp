@@ -6681,6 +6681,10 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks)
     using namespace muzaiten::domain;
     using namespace muzaiten::musicdata;
     if (tracks.isEmpty()) return;
+    const bool hasAnyExtension = std::ranges::any_of(tracks, [](const Track &track) {
+        return track.hasServiceSource() || !track.extensionListingId.isEmpty();
+    });
+    if (!hasAnyExtension) return;
 
     const auto routing = serviceRouting();
     std::optional<CoreStore> core;
@@ -6688,10 +6692,8 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks)
         if (auto opened = CoreStore::open(m_selectedHistory->corePath())) core.emplace(std::move(*opened));
     }
 
-    bool hasAnyExtension = false;
     for (Track &track : tracks) {
         if (!track.hasServiceSource() && track.extensionListingId.isEmpty()) continue;
-        hasAnyExtension = true;
         if (core) QueueSession::hydrateListingIdentity(*core, *routing, track);
         const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
         const auto ownerKey = extensionTrackOwnerKey(track, routing.get(), &route);
@@ -6741,7 +6743,7 @@ void AppCore::hydrateExtensionTracks(QVector<Track> &tracks)
             }
         }
     }
-    if (!hasAnyExtension || !core) return;
+    if (!core) return;
     const auto install = core->installation();
     if (!install || install->listener.empty()) return;
     const auto sourceIndex = m_catalogueOwner ? m_catalogueOwner->sourceIndex() : nullptr;

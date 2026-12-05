@@ -2430,7 +2430,11 @@ void PlayerCore::patchTracksFromMetadata(const QVector<Track> &tracks)
         queuedTrack.queueOccurrenceId = occurrenceId;
         queuedTrack.queueOccurrenceBody = std::move(body);
         changedRows.push_back(row);
-        if (!m_currentTrack.localCatalogue && m_currentTrack.queueOccurrenceId == occurrenceId) {
+        const bool currentOccurrence = !occurrenceId.isEmpty()
+            && m_currentTrack.queueOccurrenceId == occurrenceId;
+        const bool currentWithoutOccurrence = m_currentTrack.queueOccurrenceId.isEmpty()
+            && row == m_queueIndex && m_currentTrack.path == queuedTrack.path;
+        if (!m_currentTrack.localCatalogue && (currentOccurrence || currentWithoutOccurrence)) {
             m_currentTrack = queuedTrack;
             currentTrackChangedAny = true;
         }

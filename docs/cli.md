@@ -110,7 +110,9 @@ ready views, the open dialog, visible notice or skip text with a fixed code
 where available, and window visibility. It excludes paths, URLs, account
 identifiers and credentials. `instance --json` includes `tray_icon`; an
 offscreen desktop or one launched with `muzaiten gui --no-tray` has no tray
-icon. `muzaiten extensions-log EXTENSION_ID --json` returns the helper's
+icon. `muzaiten gui --tray` explicitly creates the tray interface for an
+offscreen run that needs it. Closing a window without a tray quits the desktop
+cleanly. `muzaiten extensions-log EXTENSION_ID --json` returns the helper's
 recent redacted diagnostic lines. `muzaiten extensions status EXTENSION_ID
 --json` includes `diagnostic_count`. Diagnostics are bounded in memory and
 are cleared when the desktop exits.
