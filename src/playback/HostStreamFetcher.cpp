@@ -60,6 +60,38 @@ QString headerString(QNetworkReply *reply, const QByteArray &name)
     return QString::fromLatin1(reply->rawHeader(name)).trimmed();
 }
 
+GQuark seekGenerationQuark()
+{
+    static const GQuark quark = g_quark_from_static_string("muzaiten-host-fetcher-seek-gen");
+    return quark;
+}
+
+GstPadProbeReturn onAppsrcSrcPadProbe(GstPad *, GstPadProbeInfo *info, gpointer userData)
+{
+    auto *ref = static_cast<std::shared_ptr<HostStreamSession> *>(userData);
+    if (ref == nullptr || !(*ref) || info == nullptr) return GST_PAD_PROBE_OK;
+    const auto &session = *ref;
+    const GstPadProbeType type = GST_PAD_PROBE_INFO_TYPE(info);
+    if ((type & GST_PAD_PROBE_TYPE_BUFFER) != 0) {
+        GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+        if (buf != nullptr) {
+            const quint64 bufGen = static_cast<quint64>(GPOINTER_TO_SIZE(
+                gst_mini_object_get_qdata(GST_MINI_OBJECT_CAST(buf), seekGenerationQuark())));
+            if (bufGen != 0 && bufGen != session->seekGeneration()) {
+                return GST_PAD_PROBE_DROP;
+            }
+        }
+    } else if ((type & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM) != 0) {
+        GstEvent *ev = GST_PAD_PROBE_INFO_EVENT(info);
+        if (ev != nullptr && GST_EVENT_TYPE(ev) == GST_EVENT_EOS) {
+            if (session->eosSeekGeneration() != session->seekGeneration()) {
+                return GST_PAD_PROBE_DROP;
+            }
+        }
+    }
+    return GST_PAD_PROBE_OK;
+}
+
 } // namespace
 
 StreamFetcherMode defaultStreamFetcherMode()
@@ -102,6 +134,7 @@ struct HostStreamSession::WorkerContext {
     bool isContinuationRequest = false;
     bool sentRangeHeader = false;
     quint64 replyGeneration = 0;
+    qint64 lastReplyBytesAvailable = 0;
 };
 
 class HostStreamFetcher::Worker final : public QObject {
@@ -232,6 +265,7 @@ private:
         ctx->headersValidated = false;
         ctx->replyFinished = false;
         ctx->replyError = QNetworkReply::NoError;
+        ctx->lastReplyBytesAvailable = 0;
     }
 
     void ensureStallTimer(const std::shared_ptr<HostStreamSession> &session)
@@ -286,6 +320,7 @@ private:
         ctx->headersValidated = false;
         ctx->replyFinished = false;
         ctx->replyError = QNetworkReply::NoError;
+        ctx->lastReplyBytesAvailable = 0;
         ctx->requestStartOffset = offset;
         ctx->isContinuationRequest = isContinuation;
         ctx->sentRangeHeader = sendRange;
@@ -418,6 +453,11 @@ private:
 
         while (ctx->reply != nullptr && ctx->replyGeneration == gen && !session->isCancelled()) {
             const qint64 available = ctx->reply->bytesAvailable();
+            if (available > ctx->lastReplyBytesAvailable) {
+                ctx->lastReplyBytesAvailable = available;
+                std::lock_guard lock(session->m_mutex);
+                session->m_lastNetworkActivityMs = HostStreamSession::monotonicMs();
+            }
             if (available <= 0) break;
 
             qint64 maxTake = 0;
@@ -455,12 +495,15 @@ private:
 
             if (pausedNotify) session->notifyContinuationState(*pausedNotify);
             if (shouldPause) {
-                if (ctx->stallTimer) ctx->stallTimer->stop();
+                // Keep the stall timer active while paused so a silent hold
+                // (when the reply read buffer is not full) or premature close
+                // surfaces promptly without treating genuine backpressure as a stall.
                 return;
             }
             if (maxTake <= 0) break;
 
             const QByteArray chunk = ctx->reply->read(maxTake);
+            ctx->lastReplyBytesAvailable = ctx->reply ? ctx->reply->bytesAvailable() : 0;
             if (chunk.isEmpty()) break;
 
             bool adaptiveManifestDetected = false;
@@ -512,20 +555,15 @@ private:
                     }
 
                     if (session->m_forwardSkipTarget >= 0) {
-                        const qint64 chunkEnd = session->m_streamWriteOffset + chunk.size();
-                        if (chunkEnd <= session->m_forwardSkipTarget) {
-                            session->m_streamWriteOffset = chunkEnd;
-                            session->m_buffer.resetAtOffset(chunkEnd);
+                        const qint64 accepted = session->m_buffer.append(chunk);
+                        session->m_streamWriteOffset = session->m_buffer.windowEnd();
+                        if (session->m_buffer.windowEnd() <= session->m_forwardSkipTarget) {
+                            session->m_buffer.advanceReadToEnd();
                         } else {
-                            const qint64 skip = std::max<qint64>(0, session->m_forwardSkipTarget - session->m_streamWriteOffset);
-                            const qint64 startAt = session->m_streamWriteOffset + skip;
-                            session->m_buffer.resetAtOffset(startAt);
-                            const qint64 accepted = session->m_buffer.append(
-                                chunk.constData() + skip, chunk.size() - skip);
-                            session->m_streamWriteOffset = startAt + accepted;
+                            session->m_buffer.seekWithinBuffer(session->m_forwardSkipTarget);
                             session->m_forwardSkipTarget = -1;
-                            session->m_allowSequentialForwardSkip = false;
                         }
+                        Q_UNUSED(accepted);
                     } else {
                         const qint64 accepted = session->m_buffer.append(chunk);
                         session->m_streamWriteOffset = session->m_buffer.windowEnd();
@@ -536,6 +574,14 @@ private:
                         && session->m_watermarks.crossedLowWatermark(session->m_buffer.bufferedAheadBytes(), false)) {
                         session->m_lowWatermarkMarked = true;
                         emitLowWatermark = true;
+                    }
+                    if (session->m_forwardSkipTarget < 0
+                        && !session->m_buffer.eof()
+                        && session->m_watermarks.shouldPauseReading(session->m_buffer.bufferedAheadBytes())) {
+                        session->m_pausedAtHighWatermark = true;
+                        if (session->setContinuationStateLocked(StreamContinuationState::PausedAtHighWatermark)) {
+                            activeNotify = StreamContinuationState::PausedAtHighWatermark;
+                        }
                     }
                 }
             }
@@ -575,25 +621,42 @@ private:
             if (!validateHeadersIfNeeded(session, gen)) return;
         }
         if (ctx->reply && ctx->reply->bytesAvailable() > 0 && ctx->headersValidated) {
-            if (ctx->replyError != QNetworkReply::NoError) {
-                // Surface a broken continuation immediately even while unread
-                // bytes sit behind a full high-watermark buffer.
-                std::optional<StreamContinuationState> stalledNotify;
-                bool emitStall = false;
-                {
-                    std::lock_guard lock(session->m_mutex);
-                    if (session->m_hasReadAnyBodyBytes && !session->m_continuationStallMarkedForCurrentHold) {
+            const qint64 bufferedInReply = ctx->reply->bytesAvailable();
+            const bool isRanged = session->m_request.representation.mode == StreamRepresentation::Mode::Ranged;
+            std::optional<StreamContinuationState> stalledNotify;
+            bool emitStall = false;
+            bool emitTerminal = false;
+            {
+                std::lock_guard lock(session->m_mutex);
+                const qint64 expectedTotal = isRanged
+                    ? session->m_request.representation.contentLength
+                    : session->m_declaredResponseTotal;
+                const qint64 finalOffset = session->m_buffer.windowEnd() + bufferedInReply;
+                const bool premature = (ctx->replyError != QNetworkReply::NoError)
+                    || (expectedTotal > 0 && finalOffset < expectedTotal);
+                if (premature && session->m_hasReadAnyBodyBytes) {
+                    const bool canRetryRange = isRanged
+                        && finalOffset < session->m_request.representation.contentLength
+                        && (session->m_lastRetryOffset != finalOffset
+                            || session->m_rangeRetriesAtOffset < kMaxRangeRetriesPerOffset);
+                    const bool terminalNow = !canRetryRange;
+                    if (!session->m_continuationStallMarkedForCurrentHold
+                        || (terminalNow && !session->m_continuationTerminalNotified)) {
                         session->m_continuationStallMarkedForCurrentHold = true;
+                        if (terminalNow) session->m_continuationTerminalNotified = true;
                         emitStall = true;
-                        if (session->setContinuationStateLocked(StreamContinuationState::Stalled)) {
-                            stalledNotify = StreamContinuationState::Stalled;
-                        }
+                        emitTerminal = terminalNow;
+                    }
+                    if (session->setContinuationStateLocked(StreamContinuationState::Stalled)) {
+                        stalledNotify = StreamContinuationState::Stalled;
                     }
                 }
-                if (stalledNotify) session->notifyContinuationState(*stalledNotify);
-                if (emitStall) {
-                    session->emitTimingStage("fetcher-continuation-stalled", false);
-                    if (session->m_request.continuationStalled) session->m_request.continuationStalled();
+            }
+            if (stalledNotify) session->notifyContinuationState(*stalledNotify);
+            if (emitStall) {
+                session->emitTimingStage("fetcher-continuation-stalled", false);
+                if (session->m_request.continuationStalled) {
+                    session->m_request.continuationStalled(emitTerminal);
                 }
             }
             drainReply(session, gen);
@@ -633,6 +696,7 @@ private:
 
             if (!premature && headersOk) {
                 session->m_buffer.setEof(true);
+                session->m_forwardSkipTarget = -1;
                 if (!session->m_lowWatermarkMarked) {
                     session->m_lowWatermarkMarked = true;
                     markLowWatermark = true;
@@ -666,6 +730,9 @@ private:
         }
 
         if (isCompleted) {
+            if (expectedTotal <= 0 && windowEnd > 0) {
+                session->updateAppsrcSize(windowEnd);
+            }
             session->notifyReadFinishedOnce();
             session->pushToAppsrc();
             return;
@@ -689,13 +756,14 @@ private:
         }
 
         // Premature drop after buffered audio: surface dead continuation immediately
-        // while allowing remaining buffered bytes to play.
+        // as terminal so the playback owner can recover or fail promptly.
         std::optional<StreamContinuationState> stalledNotify;
         bool emitStall = false;
         {
             std::lock_guard lock(session->m_mutex);
-            if (!session->m_continuationStallMarkedForCurrentHold) {
+            if (!session->m_continuationTerminalNotified) {
                 session->m_continuationStallMarkedForCurrentHold = true;
+                session->m_continuationTerminalNotified = true;
                 emitStall = true;
             }
             if (session->setContinuationStateLocked(StreamContinuationState::Stalled)) {
@@ -706,7 +774,7 @@ private:
         if (emitStall) {
             session->emitTimingStage("fetcher-continuation-stalled", false);
             if (session->m_request.continuationStalled) {
-                session->m_request.continuationStalled();
+                session->m_request.continuationStalled(/*terminal=*/true);
             }
         }
         session->notifyReadFinishedOnce();
@@ -717,6 +785,13 @@ private:
         auto *ctx = session->m_workerCtx.get();
         if (ctx == nullptr || ctx->reply == nullptr || session->isCancelled()) return;
 
+        // While paused at the high watermark, a full reply read buffer (or an
+        // already-completed reply) proves backpressure is engaged rather than a
+        // silent upstream stall. Only open receive capacity that remains silent
+        // past the threshold counts as a stalled continuation.
+        const bool backpressured = ctx->replyFinished
+            || ctx->reply->bytesAvailable() >= kReplyReadBufferBytes;
+
         bool stalledNow = false;
         bool tryRangeRetry = false;
         qint64 retryOffset = 0;
@@ -725,9 +800,12 @@ private:
         {
             std::lock_guard lock(session->m_mutex);
             if (session->m_fatalError || session->m_rejected || session->m_buffer.eof()
-                || session->m_pausedAtHighWatermark || session->m_waitingForInitialBytes
+                || session->m_waitingForInitialBytes
                 || session->m_reopeningForSeek || !session->m_firstByteReceived
                 || session->m_continuationStallMarkedForCurrentHold) {
+                return;
+            }
+            if (session->m_pausedAtHighWatermark && backpressured) {
                 return;
             }
             const bool isRanged = session->m_request.representation.mode == StreamRepresentation::Mode::Ranged;
@@ -745,7 +823,8 @@ private:
             }
             stalledNow = true;
 
-            if (isRanged && session->m_buffer.windowEnd() < session->m_request.representation.contentLength) {
+            if (isRanged && !session->m_pausedAtHighWatermark
+                && session->m_buffer.windowEnd() < session->m_request.representation.contentLength) {
                 const qint64 end = session->m_buffer.windowEnd();
                 if (session->m_lastRetryOffset != end) {
                     session->m_lastRetryOffset = end;
@@ -763,7 +842,7 @@ private:
         if (stalledNotify) session->notifyContinuationState(*stalledNotify);
         session->emitTimingStage("fetcher-continuation-stalled", false);
         if (session->m_request.continuationStalled) {
-            session->m_request.continuationStalled();
+            session->m_request.continuationStalled(/*terminal=*/false);
         }
 
         if (tryRangeRetry) {
@@ -989,12 +1068,31 @@ void HostStreamSession::attachAppsrc(GstElement *appsrc)
         return HostStreamSession::onAppsrcSeekData(s, off, data);
     };
 
+    GstElement *old = nullptr;
+    unsigned long oldProbeId = 0;
+    unsigned long newProbeId = 0;
+    if (GstPad *srcPad = gst_element_get_static_pad(appsrc, "src")) {
+        auto *probeRef = new std::shared_ptr<HostStreamSession>(shared_from_this());
+        newProbeId = gst_pad_add_probe(
+            srcPad,
+            static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM),
+            onAppsrcSrcPadProbe, probeRef, HostStreamSession::destroyCallbackRef);
+        gst_object_unref(srcPad);
+    }
+
     {
         std::lock_guard lock(m_appsrcMutex);
-        if (m_appsrc != nullptr) {
-            gst_object_unref(m_appsrc);
+        old = std::exchange(m_appsrc, GST_ELEMENT(gst_object_ref(appsrc)));
+        oldProbeId = std::exchange(m_srcPadProbeId, newProbeId);
+    }
+    if (old != nullptr) {
+        if (oldProbeId != 0) {
+            if (GstPad *oldPad = gst_element_get_static_pad(old, "src")) {
+                gst_pad_remove_probe(oldPad, oldProbeId);
+                gst_object_unref(oldPad);
+            }
         }
-        m_appsrc = GST_ELEMENT(gst_object_ref(appsrc));
+        gst_object_unref(old);
     }
 
     auto *ref = new std::shared_ptr<HostStreamSession>(shared_from_this());
@@ -1020,11 +1118,19 @@ void HostStreamSession::attachAppsrc(GstElement *appsrc)
 void HostStreamSession::detachAppsrc()
 {
     GstElement *old = nullptr;
+    unsigned long oldProbeId = 0;
     {
         std::lock_guard lock(m_appsrcMutex);
         old = std::exchange(m_appsrc, nullptr);
+        oldProbeId = std::exchange(m_srcPadProbeId, 0);
     }
     if (old != nullptr) {
+        if (oldProbeId != 0) {
+            if (GstPad *oldPad = gst_element_get_static_pad(old, "src")) {
+                gst_pad_remove_probe(oldPad, oldProbeId);
+                gst_object_unref(oldPad);
+            }
+        }
         GstAppSrcCallbacks empty{};
         gst_app_src_set_callbacks(GST_APP_SRC(old), &empty, nullptr, nullptr);
         gst_object_unref(old);
@@ -1201,16 +1307,12 @@ bool HostStreamSession::requestSeek(qint64 offset)
     {
         std::lock_guard lock(m_mutex);
         if (m_cancelled.load(std::memory_order_acquire) || m_fatalError || m_rejected) return false;
-        ++m_seekGeneration;
-        m_eosPushed = false;
-        // Wait for appsrc's post-flush need-data callback before pushing new-offset
-        // buffers when attached so nothing is queued before gst_app_src_do_seek flushes.
-        m_appsrcNeedsData = !hasAppsrc;
 
         if (offset == m_buffer.readOffset() || m_buffer.canSeekWithinBuffer(offset)) {
             if (m_buffer.canSeekWithinBuffer(offset)) {
                 m_buffer.seekWithinBuffer(offset);
             }
+            m_forwardSkipTarget = -1;
             if (offset != 0 || m_firstByteReceived) ++m_inBufferSeeks;
             if (m_pausedAtHighWatermark && !m_buffer.eof()
                 && m_watermarks.shouldResumeReading(m_buffer.bufferedAheadBytes())) {
@@ -1242,7 +1344,7 @@ bool HostStreamSession::requestSeek(qint64 offset)
         } else {
             if (m_allowSequentialForwardSkip && !m_buffer.eof() && offset >= m_buffer.windowEnd()) {
                 m_forwardSkipTarget = offset;
-                m_buffer.discardUpTo(offset);
+                m_buffer.advanceReadToEnd();
                 if (m_pausedAtHighWatermark) {
                     m_pausedAtHighWatermark = false;
                     m_lastNetworkActivityMs = monotonicMs();
@@ -1258,6 +1360,13 @@ bool HostStreamSession::requestSeek(qint64 offset)
                 return false;
             }
         }
+
+        // Only advance seek generation and pause pushes once the seek is accepted,
+        // so a refused upstream probe never disturbs an ongoing stream segment.
+        m_seekGeneration.fetch_add(1, std::memory_order_acq_rel);
+        m_eosSeekGeneration.store(0, std::memory_order_release);
+        m_eosPushed = false;
+        m_appsrcNeedsData = !hasAppsrc;
     }
 
     if (stateNotify) notifyContinuationState(*stateNotify);
@@ -1294,6 +1403,7 @@ void HostStreamSession::pushToAppsrc()
 
         QByteArray chunk;
         qint64 offset = 0;
+        quint64 chunkGen = 0;
         bool sendEos = false;
         bool markFirstBuffer = false;
         bool wakeWorker = false;
@@ -1318,6 +1428,7 @@ void HostStreamSession::pushToAppsrc()
                 m_pushInProgress = false;
                 done = true;
             } else if (m_buffer.bufferedAheadBytes() > 0) {
+                chunkGen = m_seekGeneration.load(std::memory_order_acquire);
                 chunk = m_buffer.read(kAppsrcPushChunkBytes, &offset);
                 if (!chunk.isEmpty() && !m_firstBufferPushed) {
                     m_firstBufferPushed = true;
@@ -1335,6 +1446,8 @@ void HostStreamSession::pushToAppsrc()
                     wakeWorker = true;
                 }
             } else if (m_buffer.eof() && !m_eosPushed) {
+                chunkGen = m_seekGeneration.load(std::memory_order_acquire);
+                m_eosSeekGeneration.store(chunkGen, std::memory_order_release);
                 m_eosPushed = true;
                 sendEos = true;
             } else {
@@ -1358,6 +1471,10 @@ void HostStreamSession::pushToAppsrc()
         }
 
         if (!chunk.isEmpty()) {
+            if (m_seekGeneration.load(std::memory_order_acquire) != chunkGen) {
+                gst_object_unref(src);
+                continue;
+            }
             GstBuffer *gstBuf = gst_buffer_new_allocate(nullptr, static_cast<gsize>(chunk.size()), nullptr);
             if (gstBuf == nullptr) {
                 gst_object_unref(src);
@@ -1368,6 +1485,14 @@ void HostStreamSession::pushToAppsrc()
             gst_buffer_fill(gstBuf, 0, chunk.constData(), static_cast<gsize>(chunk.size()));
             GST_BUFFER_OFFSET(gstBuf) = static_cast<guint64>(offset);
             GST_BUFFER_OFFSET_END(gstBuf) = static_cast<guint64>(offset + chunk.size());
+            gst_mini_object_set_qdata(GST_MINI_OBJECT_CAST(gstBuf), seekGenerationQuark(),
+                                      GSIZE_TO_POINTER(static_cast<gsize>(chunkGen)), nullptr);
+
+            if (m_seekGeneration.load(std::memory_order_acquire) != chunkGen) {
+                gst_buffer_unref(gstBuf);
+                gst_object_unref(src);
+                continue;
+            }
 
             const GstFlowReturn ret = gst_app_src_push_buffer(GST_APP_SRC(src), gstBuf);
             gst_object_unref(src);
@@ -1386,6 +1511,10 @@ void HostStreamSession::pushToAppsrc()
         }
 
         if (sendEos) {
+            if (m_seekGeneration.load(std::memory_order_acquire) != chunkGen) {
+                gst_object_unref(src);
+                continue;
+            }
             gst_app_src_end_of_stream(GST_APP_SRC(src));
             gst_object_unref(src);
             std::lock_guard lock(m_mutex);

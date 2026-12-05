@@ -877,9 +877,9 @@ void GStreamerPlaybackBackend::startHostFetch(const QString &uri, bool restoring
         if (timingHandle) timingHandle.markNetworkContinuation();
         else PlaybackTiming::mark(attempt, "network-continuation-progress", true);
     };
-    req.continuationStalled = [this, revision]() {
-        QMetaObject::invokeMethod(this, [this, revision]() {
-            if (revision == m_sourceRevision) emit serviceContinuationStalled();
+    req.continuationStalled = [this, revision](bool terminal) {
+        QMetaObject::invokeMethod(this, [this, revision, terminal]() {
+            handleHostContinuationStalled(revision, terminal);
         }, Qt::QueuedConnection);
     };
     req.continuationRejected = [this, revision](const QString &) {
@@ -927,6 +927,19 @@ void GStreamerPlaybackBackend::releaseReadReservation(std::optional<quint64> exp
     if (expected.has_value() && *expected != *m_activeReadReservation) return;
     const quint64 token = *std::exchange(m_activeReadReservation, std::nullopt);
     endServiceRead(token);
+}
+
+void GStreamerPlaybackBackend::handleHostContinuationStalled(quint64 revision, bool terminal)
+{
+    if (revision != m_sourceRevision) return;
+    emit serviceContinuationStalled(terminal);
+    if (terminal && revision == m_sourceRevision) {
+        stopHostFetch();
+        m_targetState = State::Error;
+        finishTargetTransition();
+        updateState(State::Error);
+        emit errorOccurred(QStringLiteral("Stream connection closed unexpectedly"));
+    }
 }
 
 void GStreamerPlaybackBackend::handleHostContinuationRejected(quint64 revision)
@@ -1533,6 +1546,16 @@ bool GStreamerPlaybackBackend::issueSeek(qint64 positionMs)
     if (m_serviceSource && m_pendingSeekMs < 0
         && isSignalConnected(QMetaMethod::fromSignal(&PlaybackBackend::serviceSourceOpenBlocked))) {
         if (session && session->isSequential() && !session->isTimeBuffered(positionMs, m_positionMs)) {
+            gboolean pipelineSeekable = TRUE;
+            if (GstQuery *seekQuery = gst_query_new_seeking(GST_FORMAT_TIME)) {
+                if (gst_element_query(m_playbin, seekQuery)) {
+                    gst_query_parse_seeking(seekQuery, nullptr, &pipelineSeekable, nullptr, nullptr);
+                }
+                gst_query_unref(seekQuery);
+            }
+            if (!pipelineSeekable) {
+                return false;
+            }
             clearSeekInFlight();
             const bool playing = m_targetState == State::Playing || m_state == State::Playing;
             requestServiceReResolve(positionMs, playing);
@@ -1560,12 +1583,15 @@ bool GStreamerPlaybackBackend::issueSeek(qint64 positionMs)
         }
     } else {
         clearSeekInFlight();
-        if (session && (session->consumeSequentialSeekRejected()
-                        || (session->isSequential() && m_pendingSeekMs < 0))
-            && m_serviceSource
-            && isSignalConnected(QMetaMethod::fromSignal(&PlaybackBackend::serviceSourceOpenBlocked))) {
-            const bool playing = m_targetState == State::Playing || m_state == State::Playing;
-            requestServiceReResolve(positionMs, playing);
+        if (session) {
+            session->consumeSequentialSeekRejected();
+            if (session->isSequential() && m_pendingSeekMs < 0
+                && !session->isTimeBuffered(positionMs, m_positionMs)
+                && m_serviceSource
+                && isSignalConnected(QMetaMethod::fromSignal(&PlaybackBackend::serviceSourceOpenBlocked))) {
+                const bool playing = m_targetState == State::Playing || m_state == State::Playing;
+                requestServiceReResolve(positionMs, playing);
+            }
         }
     }
     return ok;

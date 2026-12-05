@@ -96,6 +96,7 @@ private:
     void startHostFetch(const QString &uri, bool restoringPosition);
     void stopHostFetch();
     void releaseReadReservation(std::optional<quint64> expected = std::nullopt);
+    void handleHostContinuationStalled(quint64 revision, bool terminal);
     void handleHostContinuationRejected(quint64 revision);
     void requestServiceReResolve(qint64 positionMs, bool playing);
 

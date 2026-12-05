@@ -27,19 +27,19 @@ bool StreamRepresentation::acceptsInitialResponse(int status, qint64 responseCon
         return status == 200;
     }
     if (contentLength <= 0) return false;
-    const auto validatorMatchesIfPresent = [&]() {
-        if (!etag.isEmpty()) return responseEtag.isEmpty() || responseEtag == etag;
-        return responseIdentity.isEmpty() || responseIdentity == identity;
+    const auto validatorMatches = [&]() {
+        if (!etag.isEmpty()) return responseEtag == etag;
+        return !identity.isEmpty() && responseIdentity == identity;
     };
     if (status == 200) {
         if (responseContentLength >= 0 && responseContentLength != contentLength) return false;
-        return validatorMatchesIfPresent();
+        return validatorMatches();
     }
     if (status == 206) {
         qint64 first = 0, last = 0, total = 0;
         if (!parseContentRange(contentRange, first, last, total)) return false;
         if (first != 0 || total != contentLength) return false;
-        return !etag.isEmpty() ? responseEtag == etag : responseIdentity == identity;
+        return validatorMatches();
     }
     return false;
 }

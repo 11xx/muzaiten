@@ -182,6 +182,8 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
         });
     m_backend->setServiceClock([this]() { return nowMs(); });
     connect(m_backend, &PlaybackBackend::serviceSourceOpenBlocked, this, &PlayerCore::recoverServiceSource);
+    connect(m_backend, &PlaybackBackend::serviceContinuationStalled,
+            this, &PlayerCore::handleServiceContinuationStalled);
     m_sessionTracker = new PlaybackSessionTracker(this);
     connect(m_sessionTracker, &PlaybackSessionTracker::eventReady, this, &PlayerCore::playbackSessionEvent);
     connect(m_backend, &PlaybackBackend::stateChanged, m_sessionTracker, &PlaybackSessionTracker::stateChanged);
@@ -446,6 +448,65 @@ void PlayerCore::recoverServiceSource(qint64 positionMs, bool playing)
     } else {
         revalidateAndResumeActive(positionMs, playing);
     }
+}
+
+void PlayerCore::handleServiceContinuationStalled(bool terminal)
+{
+    if (!terminal) return;
+    if (!m_currentTrack.hasServiceSource() || currentOccurrenceId() != m_currentTrack.queueOccurrenceId
+        || !playbackStallReason().isEmpty()) {
+        return;
+    }
+
+    const QString occId = m_currentTrack.queueOccurrenceId;
+    const qint64 pos = std::max<qint64>(0, m_backend->resumePosition());
+    const bool playing = m_backend->state() == PlaybackBackend::State::Playing || m_backend->sourceStartPending();
+
+    if (m_continuationRecoveryOccurrenceId != occId) {
+        m_continuationRecoveryOccurrenceId = occId;
+        m_continuationRecoveryCount = 0;
+        m_continuationRecoveryPositionMs = -1;
+    }
+
+    const bool sameSpotRepeat = m_continuationRecoveryCount > 0
+        && m_continuationRecoveryPositionMs >= 0
+        && std::abs(pos - m_continuationRecoveryPositionMs) < 3000;
+    const bool canRecover = m_mediaResolver != nullptr
+        && m_continuationRecoveryCount < 2
+        && !sameSpotRepeat;
+
+    if (canRecover) {
+        ++m_continuationRecoveryCount;
+        m_continuationRecoveryPositionMs = pos;
+        m_withdrawnServicePosition.reset();
+        m_backend->stop();
+        recoverServiceSource(pos, playing);
+        return;
+    }
+
+    cancelMediaResolution();
+    const auto generation = m_startGeneration;
+    const QString reason = QStringLiteral("Stream connection closed unexpectedly");
+    m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error, QStringLiteral("stream_truncated"));
+    if (generation != m_startGeneration) return;
+    const auto &lease = m_activeSource.lease;
+    const PlaybackStall stall{
+        m_currentTrack.queueOccurrenceId,
+        reason,
+        m_activeSource.extensionId.isEmpty() ? lease.extensionId : m_activeSource.extensionId,
+        m_activeSource.connectionId.isEmpty() ? lease.connectionId : m_activeSource.connectionId,
+        lease.leaseId,
+    };
+    releaseActiveLease();
+    if (generation != m_startGeneration) return;
+    releasePreparedLease();
+    if (generation != m_startGeneration) return;
+    m_activeSource = {};
+    m_pendingStagedStartPath.clear();
+    m_playbackStall = stall;
+    disarmStopAfter(/*restoreGaplessPreparation=*/false);
+    m_backend->stop();
+    if (generation == m_startGeneration) emit playbackStallChanged();
 }
 
 void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing)
@@ -802,6 +863,12 @@ void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
         return;
     }
     ++m_playbackCommandGeneration;
+    if (userInitiated || explicitJump
+        || m_queue.at(index).queueOccurrenceId != m_continuationRecoveryOccurrenceId) {
+        m_continuationRecoveryOccurrenceId.clear();
+        m_continuationRecoveryCount = 0;
+        m_continuationRecoveryPositionMs = -1;
+    }
     clearPlaybackStall();
     cancelMediaResolution();
     m_startUserInitiated = userInitiated;
@@ -1663,6 +1730,9 @@ void PlayerCore::play()
 void PlayerCore::stop()
 {
     clearPlaybackStall();
+    m_continuationRecoveryOccurrenceId.clear();
+    m_continuationRecoveryCount = 0;
+    m_continuationRecoveryPositionMs = -1;
     ++m_playbackCommandGeneration;
     m_pendingDsdTakeover.active = false;
     cancelMediaResolution();

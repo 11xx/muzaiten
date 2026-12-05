@@ -807,10 +807,11 @@ exact positive integer no greater than 9007199254740991, and exactly one of
 `etag` or `representation_id`. `etag` is a strong quoted HTTP entity tag of at
 most 256 UTF-8 bytes. `representation_id` is an opaque 1 to 128 character
 token of ASCII letters, digits, `.`, `_`, `~` or `-`; the endpoint echoes it in
-`X-Muzaiten-Representation-Id`. The endpoint accepts byte `Range` and returns
-`206`, a matching `Content-Range` start and exact total, and the same validator
-on continuation. The host checks all three before joining continuation bytes
-to an opening. A mismatch refuses the join; playback obtains a fresh source
+`X-Muzaiten-Representation-Id`. The endpoint accepts byte `Range` and echoes the handle's validator on the
+initial response as well as returning `206`, a matching `Content-Range` start
+and exact total, and the same validator on continuation. The host checks the
+initial validator and all continuation fields before joining bytes to an
+opening. A mismatch refuses the join; playback obtains a fresh source
 and seeks by time. Invalid mode or ranged identity refuses the handle with
 `invalid_media_handle`.
 The host fetches network media handles on a dedicated worker thread into a

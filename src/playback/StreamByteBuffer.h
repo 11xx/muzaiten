@@ -34,6 +34,7 @@ public:
 
     bool canSeekWithinBuffer(qint64 offset) const;
     bool seekWithinBuffer(qint64 offset);
+    void advanceReadToEnd() { m_readOffset = m_windowEnd; }
 
     void resetAtOffset(qint64 offset);
     // Drops bytes strictly before targetOffset (clamped to windowEnd) and moves

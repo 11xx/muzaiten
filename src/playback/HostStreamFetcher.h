@@ -66,7 +66,7 @@ struct NetworkStreamRequest {
     std::function<void()> firstBufferHook;
     std::function<void()> continuationProgressHook;
     std::function<void(StreamContinuationState)> continuationStateChanged;
-    std::function<void()> continuationStalled;
+    std::function<void(bool terminal)> continuationStalled;
     std::function<void(const QString &reason)> continuationRejected;
     std::function<void()> readFinished;
     std::function<void(const QString &message)> fatalError;
@@ -125,6 +125,8 @@ public:
     bool isSequential() const { return m_request.representation.mode == StreamRepresentation::Mode::Sequential; }
     bool isTimeBuffered(qint64 targetMs, qint64 currentPositionMs = -1) const;
     bool isCancelled() const { return m_cancelled.load(std::memory_order_acquire); }
+    quint64 seekGeneration() const { return m_seekGeneration.load(std::memory_order_acquire); }
+    quint64 eosSeekGeneration() const { return m_eosSeekGeneration.load(std::memory_order_acquire); }
 
     StreamContinuationState continuationState() const;
     HostStreamStats stats() const;
@@ -161,18 +163,20 @@ private:
     NetworkStreamRequest m_request;
     std::atomic<bool> m_cancelled{false};
     std::atomic<bool> m_readFinishedNotified{false};
+    std::atomic<quint64> m_seekGeneration{1};
+    std::atomic<quint64> m_eosSeekGeneration{0};
 
     mutable std::mutex m_mutex;
     StreamByteBuffer m_buffer;
     StreamWatermarks m_watermarks;
     StreamContinuationState m_continuationState = StreamContinuationState::Idle;
-    quint64 m_seekGeneration = 0;
     bool m_headersReceived = false;
     bool m_firstByteReceived = false;
     bool m_firstBufferPushed = false;
     bool m_continuationProgressMarked = false;
     bool m_lowWatermarkMarked = false;
     bool m_continuationStallMarkedForCurrentHold = false;
+    bool m_continuationTerminalNotified = false;
     bool m_waitingForInitialBytes = true;
     bool m_reopeningForSeek = false;
     bool m_pausedAtHighWatermark = false;
@@ -203,6 +207,7 @@ private:
 
     std::mutex m_appsrcMutex;
     GstElement *m_appsrc = nullptr;
+    unsigned long m_srcPadProbeId = 0;
     bool m_pushInProgress = false;
     bool m_pushRequested = false;
 

@@ -409,6 +409,7 @@ private:
     void revalidateAndResumeActive(qint64 resumePositionMs, bool playing);
     bool canOpenServiceSource(const QUrl &url) const;
     void recoverServiceSource(qint64 positionMs, bool playing);
+    void handleServiceContinuationStalled(bool terminal);
     void withdrawPendingServiceSource();
     void onLeaseInvalidated(const QString &extensionId, const QString &connectionId,
                             const QString &leaseId, const QString &reason);
@@ -468,6 +469,9 @@ private:
     qint64 m_pausedAtMs = 0;
     bool m_activeLeaseInvalidated = false;
     std::optional<qint64> m_withdrawnServicePosition;
+    QString m_continuationRecoveryOccurrenceId;
+    int m_continuationRecoveryCount = 0;
+    qint64 m_continuationRecoveryPositionMs = -1;
     bool m_preparedLeaseInvalidated = false;
     bool m_preparedLeaseChecked = false;
     struct ServiceStart {

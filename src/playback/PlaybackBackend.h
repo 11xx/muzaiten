@@ -222,7 +222,7 @@ signals:
     void finished();
     void errorOccurred(QString message);
     void serviceDeliveryStalled(bool started);
-    void serviceContinuationStalled();
+    void serviceContinuationStalled(bool terminal = false);
     void serviceSourceOpenBlocked(qint64 positionMs, bool playing);
     void technicalInfoChanged(QString text);
     void outputStatusChanged();
