@@ -868,6 +868,9 @@ def non_legacy_selection_and_portable_listener(root):
         # A pre-projection writer leaves only its acknowledged database edit in the stage.
         return dict(selected_env(profile, selector), MZT_DISABLE_MMAP_PROJECTIONS="1")
 
+    def initialize_staged_pair(stage, generation):
+        run(caller, stage, generation, "init-only", env=historical_writer_env(stage, generation))
+
     def alias_list(profile, selector="selected"):
         return json.loads(run(ctl, "--json", "genre-alias", "list", env=selected_env(profile, selector)))
 
@@ -3634,7 +3637,7 @@ os._exit(0)
     pre_imp_gen = run(core, "mint").strip()
     pre_imp_stage = pre_imp_parent / f".muzaiten-restore-{pre_imp_gen}"
     pre_imp_stage.mkdir(mode=0o700)
-    run(caller, pre_imp_stage, pre_imp_gen, "init-only", env=historical_writer_env(pre_imp_stage, pre_imp_gen))
+    initialize_staged_pair(pre_imp_stage, pre_imp_gen)
     pre_imp_gen_dir = pre_imp_stage / "data/generations" / pre_imp_gen
     pre_imp_stat = os.lstat(pre_imp_stage)
     pre_imp_owner = pre_imp_parent / ".muzaiten-restore.owner"
@@ -3673,7 +3676,7 @@ os._exit(0)
     pre_clean_gen = run(core, "mint").strip()
     pre_clean_stage = pre_clean_parent / f".muzaiten-restore-{pre_clean_gen}"
     pre_clean_stage.mkdir(mode=0o700)
-    run(caller, pre_clean_stage, pre_clean_gen, "init-only", env=selected_env(pre_clean_stage, pre_clean_gen))
+    initialize_staged_pair(pre_clean_stage, pre_clean_gen)
     pre_clean_stat = os.lstat(pre_clean_stage)
     pre_clean_owner = pre_clean_parent / ".muzaiten-restore.owner"
     pre_clean_owner.write_bytes(encode_cbor_value({
@@ -3732,7 +3735,7 @@ os._exit(0)
             bad_journal = pi_gen_dir / "core.sqlite-journal"
         else:
             pi_stage.mkdir(mode=0o700)
-            run(caller, pi_stage, pi_gen, "init-only", env=selected_env(pi_stage, pi_gen))
+            initialize_staged_pair(pi_stage, pi_gen)
             for f in ("core.sqlite.accepted", "history.sqlite.accepted",
                       "core.sqlite-wal", "core.sqlite-shm", "history.sqlite-wal", "history.sqlite-shm"):
                 p = pi_gen_dir / f
@@ -3790,7 +3793,7 @@ os._exit(0)
     wt_gen = run(core, "mint").strip()
     wt_stage = wt_parent / f".muzaiten-restore-{wt_gen}"
     wt_stage.mkdir(mode=0o700)
-    run(caller, wt_stage, wt_gen, "init-only", env=selected_env(wt_stage, wt_gen))
+    initialize_staged_pair(wt_stage, wt_gen)
     wt_gen_dir = wt_stage / "data/generations" / wt_gen
     wt_stat = os.lstat(wt_stage)
     wt_owner = wt_parent / ".muzaiten-restore.owner"
