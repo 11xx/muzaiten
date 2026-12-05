@@ -296,7 +296,7 @@ void TestCoreAdHocFiles::schemaV23ToV24Migration()
     const auto &pair = setup->path;
     const QString &coreFile = setup->coreFile;
 
-    // Downgrade cleanly to schema 23 (dropping ops_adhoc_file and setting user_version=23).
+    // Reconstruct the schema 23 object set before testing its upgrade.
     {
         sqlite3 *db = nullptr;
         QCOMPARE(sqlite3_open_v2(QFile::encodeName(coreFile).constData(), &db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
@@ -311,8 +311,12 @@ void TestCoreAdHocFiles::schemaV23ToV24Migration()
             "DROP TABLE IF EXISTS ops_binding_content_work;"
             "DROP TABLE IF EXISTS ops_binding_content_match_policy;"
             "DROP TABLE IF EXISTS ops_binding_audio_proof;"
+            "DROP TABLE IF EXISTS ops_local_credit_artist;"
+            "DROP TABLE IF EXISTS ops_observation_identity_v29;"
+            "DROP TABLE IF EXISTS ops_observation_identity;"
             "DROP TABLE ops_adhoc_file; PRAGMA user_version=23; PRAGMA wal_checkpoint(TRUNCATE);",
             nullptr, nullptr, nullptr), SQLITE_OK);
+        QCOMPARE(sqlite3_exec(db, domain::detail::observationSchema[0], nullptr, nullptr, nullptr), SQLITE_OK);
     }
 
     // Read-only open at v23 succeeds without modifying the database.

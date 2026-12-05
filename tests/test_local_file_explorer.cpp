@@ -5390,6 +5390,8 @@ void LocalFileExplorerTest::portableImportDesktop()
     QVERIFY(initializePair(stores.profile(), generation));
     const bool peer = entry == u"peer";
     const auto file = input.filePath(u"import.mzt"_s);
+    const auto queueFile = input.filePath(u"queue-fixture.wav"_s);
+    QVERIFY(taggedAudio(queueFile, nullptr));
     const auto playlist = peer ? "playlist_00000000000000000000000001" : TypeId::mint("playlist").format();
     const auto recording = peer ? "recording_00000000000000000000000001" : TypeId::mint("recording").format();
     const std::array ids{peer ? "occurrence_00000000000000000000000001" : TypeId::mint("occurrence").format(),
@@ -5477,13 +5479,24 @@ void LocalFileExplorerTest::portableImportDesktop()
             [&](QString id, QStringList, QString error) { sibling = id; creationError = error; });
         QTRY_VERIFY(!sibling.isEmpty() || !creationError.isEmpty());
         QVERIFY2(creationError.isEmpty(), qPrintable(creationError));
-        desktop.client()->post([](AppCore &core) {
-            Track queued;
-            queued.path = u"/tmp/queue-fixture.wav"_s;
-            core.player()->resetQueue({queued});
+        AppCore::LocalFileAdmissionResult admitted;
+        bool admittedDone = false;
+        desktop.client()->admitLocalFiles(desktop.client(), {queueFile},
+            [&](AppCore::LocalFileAdmissionResult result) {
+                admitted = std::move(result);
+                admittedDone = true;
+            });
+        QTRY_VERIFY(admittedDone);
+        QVERIFY2(admitted.error.isEmpty(), qPrintable(admitted.error));
+        QCOMPARE(admitted.items.size(), 1);
+        QVERIFY2(admitted.items.front().track.has_value(), qPrintable(admitted.items.front().error));
+        const Track admittedTrack = *admitted.items.front().track;
+        desktop.client()->post([admittedTrack](AppCore &core) {
+            core.player()->resetQueue({admittedTrack}, -1, -1);
         });
         QTRY_COMPARE(desktop.client()->player()->queue().size(), 1);
-        const auto queued = desktop.client()->player()->queue().front();
+        QTRY_VERIFY(!desktop.client()->player()->queue().front().queueOccurrenceId.isEmpty());
+        const Track queued = desktop.client()->player()->queue().front();
         desktop.showWindow();
         QVERIFY(triggerShortcut(desktop.window(), u"3"_s));
         auto *view = desktop.window()->findChild<PlaylistView *>();
@@ -5615,13 +5628,24 @@ void LocalFileExplorerTest::portableImportDesktop()
         QCOMPARE(desktop.client()->player()->queue().size(), 1);
         QCOMPARE(desktop.client()->player()->queue().front().path, queued.path);
         QCOMPARE(desktop.client()->player()->queue().front().queueOccurrenceId, queued.queueOccurrenceId);
+        // Paired import requires frontend read snapshots to release the Core journal.
+        desktop.releaseWindow();
+        QSignalSpy readerStopped(desktop.reader(), &LibraryReader::stopped);
+        desktop.reader()->stop();
+        QTRY_COMPARE(readerStopped.size(), 1);
+        QVERIFY(desktop.drain());
         std::optional<QJsonObject> imported;
-        desktop.client()->importPortable(view, {QFile::encodeName(historyFile).constData(), {}},
+        desktop.client()->importPortable(desktop.client(), {QFile::encodeName(historyFile).constData(), {}},
             [&](const QJsonObject &result) { imported = result; });
         QTRY_VERIFY(imported.has_value());
         QVERIFY2(!imported->contains(u"error"_s), qPrintable(imported->value(u"error"_s).toString()));
+        const auto &environment = desktop.client()->environment();
+        const LibraryReader::Paths paths{environment.libraryPath, environment.playlistPath,
+            environment.historyPath, environment.featuresPath, environment.selectedHistory,
+            environment.scrobbleDelivery};
+        LibraryReader verificationReader(paths, environment.localCatalogue, this);
         std::optional<Async::Result<QList<ListenHistoryStore::HistoryRow>>> shown;
-        desktop.reader()->read(view, 2, [](LibraryReader::Stores &stores) { return stores.historyRows(10); },
+        verificationReader.read(this, 2, [](LibraryReader::Stores &stores) { return stores.historyRows(10); },
             [&](auto result) { shown = std::move(result); });
         QTRY_VERIFY(shown && shown->ok());
         QCOMPARE(shown->value->size(), 2);
@@ -5631,6 +5655,9 @@ void LocalFileExplorerTest::portableImportDesktop()
             QCOMPARE(entry.listenedAtSecs, 2);
             QVERIFY(!entry.locallyRecorded && entry.deliveries.isEmpty());
         }
+        QSignalSpy verificationStopped(&verificationReader, &LibraryReader::stopped);
+        verificationReader.stop();
+        QTRY_COMPARE(verificationStopped.size(), 1);
         QVERIFY(desktop.shutdown());
     }
     const auto path = domain::HistoryPath::checked(stores.profile(), generation);
