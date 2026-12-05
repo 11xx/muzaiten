@@ -86,18 +86,24 @@ def main(case):
         with closing(sqlite3.connect(case.data / "generations" / generation / "core.sqlite")) as busy:
             busy.execute("PRAGMA locking_mode=EXCLUSIVE")
             busy.execute("BEGIN EXCLUSIVE")
-            with desktop(dict(env, MUZAITEN_STARTUP_TIMING="1"), trace) as delayed:
-                assert not ctl(env, "instance", "--wait")["startup_complete"]
-                # A connected phase wait must survive a slow storage open as well.
-                with subprocess.Popen([build / "muzaiten", "startup", "--wait", "runtime_ready", "--timeout", "15000", "--json"],
-                                      env=env, stdout=subprocess.PIPE) as phase_wait:
-                    time.sleep(1.1)
-                    busy.rollback()
-                    busy.close()
-                    for waiting in (cold_wait, phase_wait):
-                        output, _ = waiting.communicate(timeout=16)
-                        assert waiting.returncode == 0 and json.loads(output)["ok"], (waiting.args, output, trace.read_text())
-                quit_and_verify(env, delayed)
+            with subprocess.Popen([build / "muzaiten", "--json", "status"], env=env,
+                                  stdout=subprocess.PIPE) as early_status:
+                time.sleep(.15)
+                assert early_status.poll() is None, "runtime command failed before the owner could appear"
+                with desktop(env, trace) as delayed:
+                    output, _ = early_status.communicate(timeout=3)
+                    assert early_status.returncode != 0 and "starting" in json.loads(output)["error"], output
+                    assert not ctl(env, "instance", "--wait")["startup_complete"]
+                    # A connected phase wait must survive a slow storage open as well.
+                    with subprocess.Popen([build / "muzaiten", "startup", "--wait", "runtime_ready", "--timeout", "15000", "--json"],
+                                          env=env, stdout=subprocess.PIPE) as phase_wait:
+                        time.sleep(1.1)
+                        busy.rollback()
+                        busy.close()
+                        for waiting in (cold_wait, phase_wait):
+                            output, _ = waiting.communicate(timeout=16)
+                            assert waiting.returncode == 0 and json.loads(output)["ok"], (waiting.args, output, trace.read_text())
+                    quit_and_verify(env, delayed)
     with desktop(env, trace) as host:
         identity = ctl(env, "instance", "--wait", "--timeout", "15000")
         assert identity["pid"] == host.pid and identity["null_sink"] and identity["version"], identity

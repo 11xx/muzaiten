@@ -3542,19 +3542,22 @@ int main(int argc, char **argv) try
         args.insert(QStringLiteral("store_generation"), QString::fromStdString(core->generationId().text()));
     const QString stateDir = AppPaths::stateDir(generation.profile(), true);
     const QString serverPath = IpcSocket::serverPath(stateDir);
+    const QDeadlineTimer connectDeadline(connectTimeoutMs, Qt::PreciseTimer);
     QLocalSocket socket;
     socket.connectToServer(serverPath);
     if (!socket.waitForConnected(connectTimeoutMs)) {
         QLocalSocket owner;
-        owner.connectToServer(IpcSocket::controlPath(stateDir));
-        if (owner.waitForConnected(connectTimeoutMs)) {
+        const bool starting = connectToDesktopOwner(owner, stateDir, connectDeadline, true).isEmpty();
+        socket.abort();
+        socket.connectToServer(serverPath);
+        if (!socket.waitForConnected(static_cast<int>(connectDeadline.remainingTime()))) {
+            if (!starting) return fail(QStringLiteral("cannot connect to %1 (is muzaiten running?)").arg(serverPath));
             const QString message = QStringLiteral("The desktop is starting. Wait for startup --wait runtime_ready.");
             if (!json) return fail(message);
             std::puts(QJsonDocument(QJsonObject{{QStringLiteral("ok"), false},
                                                 {QStringLiteral("error"), message}}).toJson(QJsonDocument::Compact));
             return 1;
         }
-        return fail(QStringLiteral("cannot connect to %1 (is muzaiten running?)").arg(serverPath));
     }
 
     const bool deferredRadioStart = command == QLatin1String("start-artist-radio")

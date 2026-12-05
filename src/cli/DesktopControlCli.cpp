@@ -99,6 +99,31 @@ std::optional<int> exitStatus(int process, QFile &stat)
 }
 }
 
+QString connectToDesktopOwner(QLocalSocket &socket, const QString &stateDir, const QDeadlineTimer &deadline, bool wait)
+{
+    const auto path = IpcSocket::controlPath(stateDir);
+    QFileSystemWatcher watcher;
+    QEventLoop changes;
+    QTimer timer;
+    timer.setTimerType(Qt::PreciseTimer);
+    timer.setSingleShot(true);
+    if (wait) {
+        watcher.addPath(QFileInfo(path).absolutePath());
+        QObject::connect(&watcher, &QFileSystemWatcher::directoryChanged, &changes, &QEventLoop::quit);
+        QObject::connect(&timer, &QTimer::timeout, &changes, &QEventLoop::quit);
+        timer.start(static_cast<int>(deadline.remainingTime()));
+    }
+    for (;;) {
+        socket.connectToServer(path);
+        if (socket.waitForConnected(static_cast<int>(deadline.remainingTime()))) return {};
+        if (!wait) return u"No running desktop owns this profile"_s;
+        if (deadline.hasExpired() || !timer.isActive()) return u"Timed out waiting for the profile owner"_s;
+        if (watcher.directories().isEmpty()) return u"The profile runtime directory is unavailable"_s;
+        socket.abort();
+        changes.exec();
+    }
+}
+
 int runDesktopControlCli(const QString &command, QStringList arguments, bool json)
 {
     const auto fail = [json](const QString &message) {
@@ -145,29 +170,11 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
     const auto generation = StoreGeneration::process();
     if (const auto core = generation.selectedCore())
         args.insert(u"store_generation"_s, QString::fromStdString(core->generationId().text()));
-    const auto path = IpcSocket::controlPath(AppPaths::stateDir(generation.profile(), false));
+    const auto stateDir = AppPaths::stateDir(generation.profile(), false);
     QLocalSocket socket;
     const bool awaitOwner = wait && (command == u"instance" || command == u"startup");
-    QFileSystemWatcher watcher;
-    QEventLoop changes;
-    QTimer timer;
-    timer.setTimerType(Qt::PreciseTimer);
-    timer.setSingleShot(true);
-    if (awaitOwner) {
-        watcher.addPath(QFileInfo(path).absolutePath());
-        QObject::connect(&watcher, &QFileSystemWatcher::directoryChanged, &changes, &QEventLoop::quit);
-        QObject::connect(&timer, &QTimer::timeout, &changes, &QEventLoop::quit);
-        timer.start(static_cast<int>(deadline.remainingTime()));
-    }
-    for (;;) {
-        socket.connectToServer(path);
-        if (socket.waitForConnected(static_cast<int>(deadline.remainingTime()))) break;
-        if (!awaitOwner) return fail(u"No running desktop owns this profile"_s);
-        if (deadline.hasExpired() || !timer.isActive()) return fail(u"Timed out waiting for the profile owner"_s);
-        if (watcher.directories().isEmpty()) return fail(u"The profile runtime directory is unavailable"_s);
-        socket.abort();
-        changes.exec();
-    }
+    if (const auto error = connectToDesktopOwner(socket, stateDir, deadline, awaitOwner); !error.isEmpty())
+        return fail(error);
     QFile stat;
     pid_t pid = 0;
     int process = -1;
