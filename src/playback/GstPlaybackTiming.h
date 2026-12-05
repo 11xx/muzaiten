@@ -21,7 +21,6 @@ public:
         explicit operator bool() const { return static_cast<bool>(m_observation); }
         void markSourceHeaders(bool ok = true) const;
         void markSourceFirstBuffer(bool ok = true) const;
-        void markNetworkContinuation() const;
         void markStage(const char *stage, bool ok = true) const;
 
     private:
@@ -39,7 +38,7 @@ public:
     Handle handle() const { return Handle(m_observation); }
     void markSourceHeaders(bool ok = true);
     void markSourceFirstBuffer(bool ok = true);
-    void markNetworkContinuation();
+    void setPlayingRequested(bool playing);
     void markStage(const char *stage, bool ok = true);
 
 private:

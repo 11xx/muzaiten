@@ -288,7 +288,18 @@ public:
         };
         QHash<QString, MediaLease> leases;
         QSet<Async::RequestId> speculativeResolves;
-        QHash<quint64, bool> readReservations;
+        QHash<Async::RequestId, QString> pendingLeaseResolves;
+        struct ReadReservation {
+            QString account;
+            bool speculative;
+        };
+        QHash<quint64, ReadReservation> readReservations;
+        qsizetype readCount(const QString &account, bool speculativeOnly = false) const
+        {
+            return std::ranges::count_if(readReservations, [&](const ReadReservation &read) {
+                return read.account == account && (!speculativeOnly || read.speculative);
+            });
+        }
         QString speculativeAccount;
         qint64 lastSpeculativeResolveAt = 0;
         qint64 speculativeBlockedUntil = 0;
@@ -516,6 +527,16 @@ public:
                   return held != entry->leases.cend() && held->occurrenceId == source.lease.occurrenceId;
               },
               .registerLease = [this](const MediaLease &lease) { return registerLease(lease); },
+              .promoteLease = [this](const MediaLease &lease) {
+                  auto *entry = find(lease.extensionId);
+                  if (!entry || !live(*entry, lease.processGeneration)) return false;
+                  auto it = entry->leases.find(lease.leaseId);
+                  if (it == entry->leases.end() || it->occurrenceId != lease.occurrenceId
+                      || it->connectionId != lease.connectionId || it->connectionGeneration != lease.connectionGeneration)
+                      return false;
+                  it->speculative = false;
+                  return true;
+              },
               .releaseLease = [this](const MediaLease &lease) { releaseLease(lease); },
               .checkLease = [this](const MediaLease &lease, MediaResolver::CheckDone done) {
                   return checkLease(lease, std::move(done));
@@ -917,7 +938,6 @@ public:
         failPendingScoped(entry, QStringLiteral("extension_unavailable"), failMessage);
         failPendingTrackThumbs(entry.manifest.status.id);
         entry.speculativeResolves.clear();
-        entry.readReservations.clear();
         if (entry.process) {
             ++entry.generation;
             entry.process->stop();
@@ -1052,7 +1072,8 @@ public:
                     || existing->connectionGeneration != lease.connectionGeneration))
                 return false;
         } else if (lease.speculative
-                   && entry->leases.size() >= entry->manifest.status.streamingCapacity.peakLiveLeases) {
+                   && entry->leases.size() + std::ranges::count(entry->pendingLeaseResolves, lease.connectionId)
+                       >= entry->manifest.status.streamingCapacity.peakLiveLeases) {
             return false;
         }
         entry->leases.insert(lease.leaseId, lease);
@@ -1066,16 +1087,13 @@ public:
         if (!entry || !live(*entry, source.processGeneration) || entry->removing) return std::nullopt;
         if (speculative) {
             const auto &cap = entry->manifest.status.streamingCapacity;
-            if (entry->readReservations.size() >= cap.concurrentReads) return std::nullopt;
+            if (entry->readCount(source.connectionId) >= cap.concurrentReads) return std::nullopt;
             if (source.lease.valid() && !entry->leases.contains(source.lease.leaseId)) return std::nullopt;
-        } else {
-            for (auto it = entry->readReservations.begin(); it != entry->readReservations.end();) {
-                if (it.value()) it = entry->readReservations.erase(it);
-                else ++it;
-            }
+            if (entry->readCount(source.connectionId, true) >= cap.concurrentReads - 1)
+                return std::nullopt;
         }
         const auto token = ++nextRequest;
-        entry->readReservations.insert(token, speculative);
+        entry->readReservations.insert(token, {source.connectionId, speculative});
         return token;
     }
     void endRead(const QString &extensionId, quint64 reservation)
@@ -1099,7 +1117,7 @@ public:
             for (auto it = ctx.begin(); it != ctx.end(); ++it) params.insert(it.key(), it.value());
         }
         const auto reqId = ++nextRequest;
-        entry.process->request(reqId, QStringLiteral("lease.release"), params, 2000, [](Async::Result<QJsonObject>) {});
+        entry.process->request(reqId, QStringLiteral("lease.release"), params, 2000, [](Async::Result<QJsonObject>) {}, 0, lease.speculative);
     }
     void releaseLease(const MediaLease &lease)
     {
@@ -1995,11 +2013,17 @@ public:
         auto *process = new ExtensionProcess(entry.manifest,
             QDir(paths.dataRoot).filePath(id), QDir(paths.stateRoot).filePath(id), QDir(paths.cacheRoot).filePath(id), q, entry.diagnostics);
         entry.process = process;
+        process->speculativeLeaseCount = [this, id, generation]() -> qsizetype {
+            const auto *current = find(id);
+            if (!current || current->generation != generation) return 0;
+            return std::ranges::count_if(current->leases, &MediaLease::speculative);
+        };
         entry.manifest.status.state = ExtensionStatus::State::Starting;
         syncMaintenanceTimer();
         process->releaseAbandonedLease = [this, id, generation](const QString &leaseId, const QString &occurrence,
-                                                                const std::optional<ExtensionConnectionRef> &scope) {
+                                                                const std::optional<ExtensionConnectionRef> &scope, bool speculative) {
             MediaLease lease;
+            lease.speculative = speculative;
             lease.extensionId = id;
             lease.leaseId = leaseId;
             lease.occurrenceId = occurrence;
@@ -2125,6 +2149,7 @@ public:
             : hasStoredConn ? std::optional{storedConn->status.ref} : std::nullopt;
         const bool wrongAccount = !expectedId.isEmpty() && (!usesConnections || !expectedBinding
             || expectedBinding->id != expectedId);
+        const QString account = expectedBinding ? expectedBinding->id : QString{};
         const bool speculative = media && (params.value(QStringLiteral("purpose")) == QJsonValue(QStringLiteral("prefetch"))
             || params.value(QStringLiteral("purpose")) == QJsonValue(QStringLiteral("prepare-next")));
         if (entry && media && !wrongAccount) {
@@ -2134,8 +2159,6 @@ public:
                 entry->speculativeAccount = accountKey;
                 entry->speculativeBlockedUntil = 0;
                 entry->lastSpeculativeResolveAt = 0;
-                entry->speculativeResolves.clear();
-                entry->readReservations.clear();
             }
             if (params.value(QStringLiteral("purpose")) == QJsonValue(QStringLiteral("play"))) {
                 entry->speculativeBlockedUntil = 0;
@@ -2143,10 +2166,6 @@ public:
                 for (const auto pendingId : pending) cancel(pendingId);
                 const auto held = entry->leases.values();
                 for (const auto &lease : held) if (lease.speculative) releaseLease(lease);
-                for (auto it = entry->readReservations.begin(); it != entry->readReservations.end();) {
-                    if (it.value()) it = entry->readReservations.erase(it);
-                    else ++it;
-                }
             }
             if (speculative) {
                 const auto &cap = entry->manifest.status.streamingCapacity;
@@ -2157,8 +2176,8 @@ public:
                     || entry->speculativeBlockedUntil > current;
                 const bool full = depth < 0 || depth > cap.maxPrefetchDepth
                     || !entry->speculativeResolves.isEmpty()
-                    || entry->leases.size() >= cap.peakLiveLeases
-                    || entry->readReservations.size() >= cap.concurrentReads
+                    || entry->leases.size() + std::ranges::count(entry->pendingLeaseResolves, account) >= cap.peakLiveLeases
+                    || entry->readCount(account) >= cap.concurrentReads
                     || (entry->lastSpeculativeResolveAt > 0
                         && current - entry->lastSpeculativeResolveAt < cap.minSpeculativeResolveIntervalMs);
                 if (paused || full) {
@@ -2193,13 +2212,16 @@ public:
             entry->speculativeResolves.insert(requestId);
             entry->lastSpeculativeResolveAt = monotonicNow();
         }
-        if (speculative) {
+        if (media) {
+            if (entry->manifest.status.granted.contains(QStringLiteral("lease")))
+                entry->pendingLeaseResolves.insert(requestId, account);
             auto original = std::move(done);
-            done = [this, id, requestId, account = entry->speculativeAccount,
+            done = [this, id, requestId, speculative, account = entry->speculativeAccount,
                     callback = std::move(original)](Async::Result<QJsonObject> result) mutable {
                 if (auto *current = find(id)) {
+                    current->pendingLeaseResolves.remove(requestId);
                     current->speculativeResolves.remove(requestId);
-                    if (current->speculativeAccount == account
+                    if (speculative && current->speculativeAccount == account
                         && (result.error.code == QStringLiteral("capacity_exhausted")
                             || result.error.code == QStringLiteral("prefetch_declined"))) {
                         current->speculativeBlockedUntil = result.error.retryAfterMs

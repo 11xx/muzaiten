@@ -2906,7 +2906,7 @@ void AppCore::resumeScrobblers(const Track &track, qint64 elapsedMs, bool playin
 
 QJsonObject AppCore::ipcStatus() const
 {
-    QJsonObject status = QJsonDocument::fromJson(m_mpris->currentTrackJson().toUtf8()).object();
+    QJsonObject status = QJsonDocument::fromJson(m_mpris->currentTrackJson(m_playback->state()).toUtf8()).object();
     if (m_selectedHistory)
         status.insert(QStringLiteral("generation"), QString::fromStdString(m_selectedHistory->corePath().generationId().text()));
     status.insert(QStringLiteral("queue_revision"), static_cast<qint64>(m_player->queueRevision()));

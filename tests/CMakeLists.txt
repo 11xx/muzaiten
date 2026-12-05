@@ -62,8 +62,11 @@ foreach(extension_test protocol outbox host)
         ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
 endforeach()
 add_test(NAME test_s1_manifest_service_validation COMMAND test_extension_host manifestServicesAndServiceItemsValidation)
-add_test(NAME test_stream_gateway_conformance COMMAND "${Python3_EXECUTABLE}" -IB
+add_test(NAME test_stream_gateway_fixture COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/extension_conformance/stream_gateway_cases.py")
+add_test(NAME test_stream_host_conformance COMMAND test_extension_leases_reporting speculativeCapacityAndPushback)
+add_test(NAME test_stream_gateway_conformance COMMAND test_host_stream_fetcher
+    rangedJoinAndValidatorMismatchRefused heldContinuationDetectedWhileBufferIsFull)
 set_tests_properties(test_s1_manifest_service_validation PROPERTIES
     TIMEOUT 30 ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
 
@@ -118,6 +121,10 @@ set_tests_properties(test_agent_drive_navigation PROPERTIES TIMEOUT 45)
 add_test(NAME test_startup_probe COMMAND "${Python3_EXECUTABLE}" -IB
     ${CMAKE_CURRENT_SOURCE_DIR}/check_startup_probe.py ${CMAKE_BINARY_DIR})
 set_tests_properties(test_startup_probe PROPERTIES TIMEOUT 120)
+foreach(mode IN ITEMS boot-only quit-during-retirement exclusive)
+    add_test(NAME test_extension_switch_${mode} COMMAND "${Python3_EXECUTABLE}" -IB
+        "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_switch_stall.py" "${CMAKE_BINARY_DIR}" "--${mode}")
+endforeach()
 add_test(NAME test_extension_switch_stall COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_switch_stall.py" "${CMAKE_BINARY_DIR}")
 set_tests_properties(test_extension_switch_stall PROPERTIES TIMEOUT 30)

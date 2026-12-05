@@ -29,13 +29,27 @@ SLOW_STATE = r'''
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
+#include <stdlib.h>
+#include <unistd.h>
 
+static _Atomic(GstElement *) held_sink;
 static atomic_int armed = 0;
 static atomic_uintptr_t first_playbin = 0;
 GstStateChangeReturn gst_element_set_state(GstElement *element, GstState state)
 {
     static GstStateChangeReturn (*real_set_state)(GstElement *, GstState);
     if (!real_set_state) real_set_state = dlsym(RTLD_NEXT, "gst_element_set_state");
+    if (element && getenv("MUZAITEN_TEST_EXCLUSIVE") && held_sink
+        && (uintptr_t)element != atomic_load(&first_playbin)
+        && strcmp(GST_OBJECT_NAME(element), "muzaiten-playbin") == 0 && state >= GST_STATE_READY) {
+        GstState old;
+        gst_element_get_state(held_sink, &old, NULL, 0);
+        if (old != GST_STATE_NULL) {
+            write(2, "DEVICE BUSY\n", 12);
+            return GST_STATE_CHANGE_FAILURE;
+        }
+        write(2, "DEVICE AVAILABLE\n", 17);
+    }
     if (element && strcmp(GST_OBJECT_NAME(element), "muzaiten-playbin") == 0) {
         if (state == GST_STATE_PLAYING) {
             int expected = 0;
@@ -49,8 +63,20 @@ GstStateChangeReturn gst_element_set_state(GstElement *element, GstState state)
                 void *stack[32];
                 int frames = backtrace(stack, 32);
                 backtrace_symbols_fd(stack, frames, 2);
-                struct timespec delay = {9, 0};
+                if (getenv("MUZAITEN_TEST_EXCLUSIVE")) {
+                    GstElement *sink = NULL;
+                    g_object_get(element, "audio-sink", &sink, NULL);
+                    atomic_store(&held_sink, sink);
+                    GstState old;
+                    gst_element_get_state(held_sink, &old, NULL, 0);
+                    if (old == GST_STATE_PLAYING) write(2, "DEVICE HELD\n", 12);
+                }
+                write(2, "RETIRING\n", 9);
+                struct timespec delay = {getenv("MUZAITEN_TEST_SHORT_RETIREMENT") ? 2 : 9, 0};
                 nanosleep(&delay, 0);
+                int result = real_set_state(element, state);
+                write(2, "RETIRED\n", 8);
+                return result;
             }
         }
     }
@@ -171,10 +197,29 @@ def main():
             manifest_version=1, id=EXT, name="Switch fixture", version="1.0",
             executable=str(helper), args=["--id", EXT], protocol_versions=[1],
             capabilities=["media.resolve", "playback.report", "connections", "lease"])))
-        env = dict(os.environ, MUZAITEN_EXTENSIONS_PATH=str(root), MUZAITEN_AUDIO_SINK="fakesink",
+        env = dict(os.environ, MUZAITEN_STATE_ROOT=str(root / "profile"),
+                   MUZAITEN_EXTENSIONS_PATH=str(root), MUZAITEN_AUDIO_SINK="fakesink",
                    MUZAITEN_PLAYBACK_TIMING="1", MUZAITEN_REFUSE_SECOND_INSTANCE="1")
         desktop_env = dict(env, LD_PRELOAD=str(slow_state_library(root)))
+        quitting = "--quit-during-retirement" in sys.argv
+        if quitting:
+            desktop_env["MUZAITEN_TEST_SHORT_RETIREMENT"] = "1"
+        if "--boot-only" in sys.argv:
+            desktop_env = env
         trace = root / "desktop.log"
+        if "--exclusive" in sys.argv:
+            exclusive_env = dict(os.environ, LD_PRELOAD=desktop_env["LD_PRELOAD"],
+                                 MUZAITEN_TEST_EXCLUSIVE="1", MUZAITEN_TEST_SHORT_RETIREMENT="1")
+            for case in ("direct", "native", "missing"):
+                result = subprocess.run([BUILD / "tests/test_gstreamer_playback",
+                                         "exclusiveSourceReplacement:" + case], env=exclusive_env,
+                                        text=True, capture_output=True, timeout=15)
+                assert result.returncode == 0, (result.stdout, result.stderr)
+                assert "DEVICE HELD" in result.stderr and "RETIRED" in result.stderr, result.stderr
+                assert "DEVICE BUSY" not in result.stderr, result.stderr
+                if case == "direct":
+                    assert "DEVICE AVAILABLE" in result.stderr, result.stderr
+            return
         threading.Thread(target=gateway.serve_forever, daemon=True).start()
         try:
             with desktop(desktop_env, trace) as host:
@@ -184,9 +229,34 @@ def main():
                 ctl(env, "extensions", "connect", EXT)
                 until(lambda: any(c.get("connected") for e in ctl(env, "extensions", "status", EXT)["extensions"]
                                   for c in e["connections"]), "fixture connection")
-                state = Path("/tmp/profile/state/extensions") / EXT
+                state = Path(env["MUZAITEN_STATE_ROOT"]) / "state/extensions" / EXT
                 until(state.exists, "fixture state directory")
                 (state / "fixture-http").write_text(str(gateway.server_port))
+
+                if "--boot-only" in sys.argv:
+                    attempt = ctl(env, "play-extension", EXT, "native-http")["correlation"]
+                    until(lambda: stages(env, attempt).get("first-audio-rendered", {}).get("ok"), "initial render")
+                    until(lambda: ctl(env, "status")["playback"]["elapsed"] >= 1, "position to restore")
+                    ctl(env, "pause")
+                    until(lambda: ctl(env, "status")["playback"]["state"] == "paused", "saved pause")
+                    ctl(env, "quit", "--wait")
+                    assert host.wait(5) == 0
+                    with desktop(env, trace) as restored:
+                        until(lambda: ctl(env, "instance", optional=True).get("startup_complete"), "restored desktop", 15)
+                        def paused_preroll():
+                            plays = ctl(env, "playback-timing", "--last")["plays"]
+                            if plays and any(row["stage"] == "preroll" and row["ok"] for row in plays[0]["rows"]):
+                                return plays[0]["correlation"]
+                        boot = until(paused_preroll, "restored occurrence preroll", 12)
+                        assert ctl(env, "status")["playback"]["state"] == "paused", "restored preroll must report paused"
+                        assert "first-audio-rendered" not in stages(env, boot), stages(env, boot)
+                        ctl(env, "play")
+                        rows = until(lambda: (r if (r := stages(env, boot)).get("first-audio-rendered", {}).get("ok")
+                                              else None), "first rendered audio after resume")
+                        assert rows["preroll"]["ms"] <= rows["resume-request"]["ms"] < rows["first-audio-rendered"]["ms"]
+                        ctl(env, "quit", "--wait")
+                        assert restored.wait(5) == 0
+                    return
 
                 first = ctl(env, "play-extension", EXT, "native-delayed")["correlation"]
                 until(lambda: gateway.held.is_set() and "first-audio-rendered" in stages(env, first),
@@ -204,6 +274,21 @@ def main():
                 assert 0 <= delay < 150, (delay, rows)
                 assert gateway.held.is_set() and not gateway.release.is_set()
 
+                if quitting:
+                    until(lambda: "RETIRING" in trace.read_text(), "retirement start")
+                    assert "RETIRED" not in trace.read_text()
+                    ctl(env, "quit", "--wait", "--timeout", "15000", timeout=18)
+                    assert host.wait(5) == 0
+                    assert "RETIRED" in trace.read_text(), "desktop exited before retiring pipeline released"
+                    return
+
+                before = ctl(env, "status")
+                time.sleep(8.2)
+                after = ctl(env, "status")
+                assert after["playback"]["state"] == "playing", after
+                assert after["playback"]["elapsed"] > before["playback"]["elapsed"] + 6, (before, after)
+                assert ctl(env, "playback-timing", "--last")["plays"][0]["correlation"] == second
+                assert after["portable"]["occurrence_id"] == before["portable"]["occurrence_id"]
                 # Replay a stable gateway URL after its first open.
                 third = ctl(env, "play-extension", EXT, "native-http")["correlation"]
                 rows = until(lambda: (r if (r := stages(env, third)).get("first-audio-rendered") else None),
@@ -229,10 +314,6 @@ def main():
                 until(lambda: latest_render(env, fourth), "local file after extension", 4)
                 assert ctl(env, "instance")["pid"] == host.pid
 
-                # Keep the first response held past the new source's open deadline.
-                time.sleep(8.2)
-                assert ctl(env, "instance")["pid"] == host.pid
-                assert not any("Playback timed out waiting for audio" in line for line in trace.read_text().splitlines())
                 retired = until(lambda: stages(env, first).get("previous-source-retired"),
                                 "slow source retirement", 2)
                 assert retired["ms"] > stages(env, second)["backend-open"]["ms"] + 8000

@@ -185,6 +185,8 @@ private slots:
         PlaybackTiming::collecting = true;
         const auto restore = qScopeGuard([previousCollecting] { PlaybackTiming::collecting = previousCollecting; });
         const auto attempt = PlaybackTiming::request();
+        backend.setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        backend.setContinuationStallTimeoutMs(350);
         backend.setTimingAttempt(attempt);
         backend.setSourceIdentity(MediaRef{QStringLiteral("example.drip"), QStringLiteral("song")}.toUri(), url);
         backend.play(url);
@@ -205,11 +207,10 @@ private slots:
         };
         QTRY_VERIFY(hasStage(u"source-first-buffer"));
         QVERIFY(!hasStage(u"network-continuation-progress"));
-        QTest::qWait(100);
-        QVERIFY(!hasStage(u"network-continuation-progress"));
         socket->write(bytes.mid(1024, 8000));
         socket->flush();
-        QTRY_VERIFY(hasStage(u"network-continuation-progress"));
+        QTRY_VERIFY(hasStage(u"fetcher-continuation-stalled"));
+        QVERIFY(!hasStage(u"network-continuation-progress"));
         socket->write(bytes.mid(9024));
         socket->disconnectFromHost();
     }
@@ -1637,6 +1638,53 @@ private slots:
         backend.resume();
         QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Playing, 5000);
         backend.stop();
+    }
+
+    void exclusiveSourceReplacement_data()
+    {
+        QTest::addColumn<bool>("native");
+        QTest::addColumn<bool>("available");
+        QTest::newRow("direct") << false << true;
+        QTest::newRow("native") << true << true;
+        QTest::newRow("missing") << true << false;
+    }
+
+    void exclusiveSourceReplacement()
+    {
+        QFETCH(bool, native);
+        QFETCH(bool, available);
+        QTemporaryDir dir;
+        const auto path = dir.filePath(QStringLiteral("tone.wav"));
+        QVERIFY(writeToneWav(path, 440, 8000));
+        const auto url = QUrl::fromLocalFile(path);
+        GStreamerPlaybackBackend backend;
+        PlaybackProfile profile;
+        profile.mode = QStringLiteral("bit-perfect");
+        backend.setProfile(profile);
+        backend.play(url);
+        QTRY_COMPARE(backend.state(), PlaybackBackend::State::Playing);
+        if (native) {
+            backend.setOutputMode(PlaybackBackend::OutputMode::NativeDsd);
+            backend.setDirectDeviceCheck([available](const QString &, const QString &) {
+                PlaybackBackend::DirectDevice device;
+                device.available = available;
+                return device;
+            });
+        }
+        QElapsedTimer timer;
+        timer.start();
+        if (native) backend.loadPaused(QUrl::fromLocalFile(dir.filePath(QStringLiteral("missing.dsf"))));
+        else backend.play(url);
+        QVERIFY2(timer.elapsed() < 700, "source replacement blocked the runtime thread");
+        if (!native) {
+            QTRY_COMPARE(backend.state(), PlaybackBackend::State::Playing);
+            QTRY_VERIFY(backend.position() > 0);
+        } else if (available) {
+            QTRY_COMPARE(backend.state(), PlaybackBackend::State::Error);
+        } else {
+            QCOMPARE(backend.state(), PlaybackBackend::State::Paused);
+            QTRY_COMPARE(backend.outputStatus().route, OutputStatus::Route::Waiting);
+        }
     }
 
     void nativeDsdStartWaitsForItsCard()

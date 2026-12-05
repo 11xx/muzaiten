@@ -770,8 +770,11 @@ scoped, and `policy` (`{"mode":"best"}` or `{"mode":"strict","rendition":{...}}`
 opening that may never play. Its `prefetch_depth` is 0 for the restored current
 track at boot and 2 or 3 for deeper queue lookahead. The host serializes
 speculative resolves, observes declared intervals and limits, and releases
-speculative leases before a new `play` needs capacity. A speculative request
-cannot block or fail `play`.
+speculative leases before a new `play` needs capacity. An in-flight resolve reserves its prospective lease until the reply.
+A speculative lease reserves transport capacity for its release. Playback
+has a reserved transport slot during speculation and cancellation, and
+one reader is available for foreground playback. A promoted prepared lease
+belongs to playback until its owner releases it.
 Under `best`, the helper returns the highest actually available rendition for
 that specific track when it can bind the delivery source to a rendition.
 Album-advertised quality never substitutes for a track's own entitlement.
@@ -830,12 +833,9 @@ watermark, and reading never requests a different rendition or quality. On
 and opens validated `Range` continuations beyond it; on `sequential` handles,
 it never sends `Range`, serves seeks within the retained buffer from memory,
 and re-resolves with a time seek when seeking beyond the buffer.
-The `network-continuation-progress` timing stage records a second network
-source read independently of the decoded `first-audio-rendered` stage. A
-gateway that holds after its first body bytes leaves that continuation stage
-absent while decoded playback can still advance from buffered audio, and the
-host surfaces a stalled continuation promptly via `fetcher-continuation-stalled`
-even while buffered audio remains playable.
+The fetcher records `fetcher-continuation-stalled` when an outstanding
+network read stops making progress, including after multiple body reads.
+Decoded playback can continue from bytes already in memory.
 Native DSD output is local-file-only; extension media use
 normal output even when their container is DSD.
 

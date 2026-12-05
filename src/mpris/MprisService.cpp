@@ -402,7 +402,7 @@ QVariantMap MprisService::metadata() const
 
 QString MprisService::currentTrackJson() const
 {
-    return buildCurrentTrackJson(m_track);
+    return currentTrackJson(m_state);
 }
 
 double MprisService::volume() const
@@ -655,8 +655,9 @@ void MprisService::setArtworkUrl(const QUrl &url)
     emitPropertiesChanged(QString::fromLatin1(playerInterface), changed);
 }
 
-QString MprisService::buildCurrentTrackJson(const Track &track) const
+QString MprisService::currentTrackJson(PlaybackBackend::State state) const
 {
+    const Track &track = m_track;
     const qint64 durationMs = track.durationMs > 0 ? track.durationMs : m_durationMs;
     const qint64 elapsedMs = std::clamp(m_positionMs, qint64{0}, std::max<qint64>(0, durationMs));
     const double duration = round2(secondsFromMs(durationMs));
@@ -669,7 +670,7 @@ QString MprisService::buildCurrentTrackJson(const Track &track) const
     player.insert(QStringLiteral("source"), QString::fromLatin1(muzaitenPlayerInterface));
 
     QJsonObject playback;
-    playback.insert(QStringLiteral("state"), stateName(m_state));
+    playback.insert(QStringLiteral("state"), stateName(state));
     playback.insert(QStringLiteral("duration"), duration);
     playback.insert(QStringLiteral("elapsed"), elapsed);
     playback.insert(QStringLiteral("elapsed_percent"), elapsedPercent);

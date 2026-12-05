@@ -28,6 +28,7 @@ struct ExtensionMediaHooks {
     std::function<void(const PlaybackSessionEvent &, MediaResolver::AdmissionDone)> admitPlayback;
     std::function<bool(const PlayableSource &)> sourceIsCurrent;
     std::function<bool(const MediaLease &lease)> registerLease;
+    std::function<bool(const MediaLease &lease)> promoteLease;
     std::function<void(const MediaLease &lease)> releaseLease;
     std::function<Async::RequestId(const MediaLease &lease, MediaResolver::CheckDone done)> checkLease;
     std::function<std::optional<quint64>(const PlayableSource &, bool)> beginRead;
@@ -53,6 +54,7 @@ public:
     void admitPlayback(const PlaybackSessionEvent &event, AdmissionDone done) override;
     bool sourceIsCurrent(const PlayableSource &source) const override;
     Async::RequestId checkLease(const MediaLease &lease, CheckDone done) override;
+    bool promoteLease(MediaLease &lease) override;
     void releaseLease(const MediaLease &lease) override;
     std::optional<quint64> beginRead(const PlayableSource &source, bool speculative) override;
     void endRead(const QString &extensionId, quint64 reservation) override;

@@ -49,7 +49,7 @@ public:
     bool stopping() const { return m_stopping; }
     bool running() const;
     bool idle() const;
-    void request(Async::RequestId id, QString method, QJsonObject params, int timeoutMs, Reply done, quint64 timingAttempt = 0);
+    void request(Async::RequestId id, QString method, QJsonObject params, int timeoutMs, Reply done, quint64 timingAttempt = 0, bool speculativeCleanup = false);
     void cancel(Async::RequestId id);
     void retireConnection(const ExtensionConnectionRef &connection);
     bool sendEvent(qint64 sequence, const QJsonObject &data);
@@ -57,11 +57,12 @@ public:
     std::function<void()> becameReady;
     std::function<void(QString, std::optional<ExtensionConnectionRef>, QString)> accountReply;
     std::function<void(QString, bool)> stopped;
+    std::function<qsizetype()> speculativeLeaseCount;
     std::function<void(qint64)> acknowledged;
     std::function<void(QString, QJsonObject)> notified;
     std::function<void(QString, QJsonObject, std::shared_ptr<Incoming>, IncomingReply)> requested;
     std::function<void(const QString &leaseId, const QString &occurrence,
-                       const std::optional<ExtensionConnectionRef> &scope)> releaseAbandonedLease;
+                       const std::optional<ExtensionConnectionRef> &scope, bool speculative)> releaseAbandonedLease;
 private:
     struct Pending {
         Async::RequestId caller = 0;
@@ -83,6 +84,7 @@ private:
     std::shared_ptr<ExtensionDiagnostics> m_diagnostics;
     void readTimingOutput();
     QHash<qint64, Pending> m_pending;
+    QSet<qint64> m_speculativeWire;
     QHash<qint64, std::shared_ptr<Incoming>> m_incoming;
     QHash<qint64, qint64> m_incomingRetired;
     qint64 m_lastIncoming = 0;

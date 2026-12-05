@@ -121,7 +121,12 @@ class E1bFixture:
                 sys.stderr.write(f"playback 0.000 ext:{self.args.id} {req_id} disabled 1\n")
             sys.stderr.flush()
         append_jsonl(self.state_dir / "resolves.jsonl", params)
+        if params.get("item") == "held-prepare" and params.get("purpose") == "prepare-next":
+            return
         if self.fault == "prefetch-pushback" and params.get("purpose") == "prefetch":
+            if params.get("occurrence") == "no-hint":
+                self.reply_err(req_id, "prefetch_declined")
+                return
             emit({"type": "reply", "id": req_id,
                   "error": {"code": "capacity_exhausted", "retry_after_ms": 60000}})
             return
@@ -273,6 +278,8 @@ class E1bFixture:
 
     def handle_lease_release(self, req_id: int, params: dict) -> None:
         append_jsonl(self.state_dir / "lease_releases.jsonl", params)
+        if params.get("occurrence") == "cleanup-at-capacity":
+            return
         token = params.get("lease", "")
         self.leases.pop(token, None)
         self.reply_ok(req_id, {**self.scope_fields(), "released": True})
@@ -280,6 +287,9 @@ class E1bFixture:
     def handle_action(self, req_id: int, params: dict) -> None:
         action = params.get("action", "")
         inp = params.get("input") or {}
+        if inp.get("hold_transport"):
+            append_jsonl(self.state_dir / "held-actions.jsonl", {"id": req_id})
+            return
         if action == "lib-read":
             req_params = dict(inp)
             capture = req_params.pop("_capture", False)

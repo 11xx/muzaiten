@@ -126,6 +126,7 @@ bool ExtensionProcess::start()
     m_input.clear();
     m_tombstones.clear();
     m_cancelOutstanding.clear();
+    m_speculativeWire.clear();
     m_abandonedMedia.clear();
     clearIncoming();
     m_incomingRetired.clear();
@@ -245,17 +246,31 @@ bool ExtensionProcess::send(const QJsonObject &message, quint64 timingAttempt)
     }
     return true;
 }
-void ExtensionProcess::request(Async::RequestId id, QString method, QJsonObject params, int timeoutMs, Reply done, quint64 timingAttempt)
+void ExtensionProcess::request(Async::RequestId id, QString method, QJsonObject params, int timeoutMs, Reply done, quint64 timingAttempt, bool speculativeCleanup)
 {
     if (m_stopping || m_failureReported) {
         done({id, 0, Async::Status::Failed, {}, {QStringLiteral("extension_unavailable"), QStringLiteral("Extension is stopping or restarting")}});
         return;
     }
-    if (m_pending.size() + m_cancelOutstanding.size() >= pendingLimit || m_nextId == extensionSafeInteger) {
-        done({id, 0, Async::Status::Failed, {}, {QStringLiteral("extension_busy"), QStringLiteral("Extension request limit reached")}});
+    const auto purpose = params.value(QStringLiteral("purpose")).toString();
+    const bool media = method == QStringLiteral("media.resolve");
+    const bool speculative = speculativeCleanup || (media && (purpose == QStringLiteral("prefetch")
+        || purpose == QStringLiteral("prepare-next")));
+    const bool foreground = media && !speculative;
+    const auto leaseSlots = speculativeLeaseCount ? speculativeLeaseCount() : 0;
+    // Each speculative lease can exchange its credit for a release. One further
+    // wire ID is available for playback while those releases or cancels settle.
+    const bool protectPlay = speculative || !m_speculativeWire.isEmpty() || leaseSlots > 0;
+    const auto occupied = m_pending.size() + m_cancelOutstanding.size();
+    if (occupied + leaseSlots + (protectPlay && !foreground && !speculativeCleanup ? 1 : 0) >= pendingLimit
+        || m_nextId == extensionSafeInteger) {
+        const auto code = speculative && !speculativeCleanup
+            ? QStringLiteral("capacity_exhausted") : QStringLiteral("extension_busy");
+        done({id, 0, Async::Status::Failed, {}, {code, QStringLiteral("Extension request limit reached")}});
         return;
     }
     const qint64 wireId = ++m_nextId;
+    if (speculative) m_speculativeWire.insert(wireId);
     if (timingAttempt) {
         if (PlaybackTiming::collecting)
             TimingHistory::instance().bind(timingAttempt, m_timingRun, QByteArray::number(wireId));
@@ -293,6 +308,7 @@ void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value
     if (it == m_pending.end()) return;
     auto pending = std::move(it.value());
     m_pending.erase(it);
+    if (!m_cancelOutstanding.contains(id)) m_speculativeWire.remove(id);
     if (pending.sent) remember(m_tombstones, id);
     if (pending.timingAttempt && PlaybackTiming::collecting && status == Async::Status::Ok) {
         const auto lease = extensionLeaseToken(value);
@@ -358,14 +374,16 @@ void ExtensionProcess::releaseAbandonedMedia(const QJsonObject &params, const QJ
     if (scope ? (echoedScope.has_value() && echoedScope != scope) : echoedScope.has_value()) return;
     const auto token = extensionLeaseToken(value);
     if (token.isEmpty()) return;
+    const auto purpose = params.value(QStringLiteral("purpose")).toString();
+    const bool speculative = purpose == QStringLiteral("prefetch") || purpose == QStringLiteral("prepare-next");
     if (releaseAbandonedLease) {
-        releaseAbandonedLease(token, occurrence, scope);
+        releaseAbandonedLease(token, occurrence, scope, speculative);
         return;
     }
     auto release = scope ? scope->toJson() : QJsonObject{};
     release.insert(QStringLiteral("lease"), token);
     release.insert(QStringLiteral("occurrence"), occurrence);
-    request(0, QStringLiteral("lease.release"), std::move(release), 2000, [](auto) {});
+    request(0, QStringLiteral("lease.release"), std::move(release), 2000, [](auto) {}, 0, speculative);
 }
 void ExtensionProcess::cancel(Async::RequestId request)
 {
@@ -529,6 +547,7 @@ void ExtensionProcess::receive(const QJsonObject &message, qsizetype lineBytes)
         const auto value = message.value(QStringLiteral("result")).toObject();
         if (m_tombstones.contains(id) || m_cancelOutstanding.contains(id)) {
             m_cancelOutstanding.remove(id);
+            m_speculativeWire.remove(id);
             releaseAbandonedMedia(m_abandonedMedia.take(id), value);
             return;
         }

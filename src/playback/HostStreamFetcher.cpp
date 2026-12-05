@@ -510,7 +510,6 @@ private:
 
             bool adaptiveManifestDetected = false;
             bool emitFirstByte = false;
-            bool emitContinuationProgress = false;
             bool emitLowWatermark = false;
             std::optional<StreamContinuationState> activeNotify;
 
@@ -551,9 +550,6 @@ private:
                     if (!session->m_firstByteReceived) {
                         session->m_firstByteReceived = true;
                         emitFirstByte = true;
-                    } else if (!session->m_continuationProgressMarked) {
-                        session->m_continuationProgressMarked = true;
-                        emitContinuationProgress = true;
                     }
 
                     if (session->m_forwardSkipTarget >= 0) {
@@ -595,10 +591,6 @@ private:
             }
             if (activeNotify) session->notifyContinuationState(*activeNotify);
             if (emitFirstByte) session->emitTimingStage("fetcher-first-byte", true);
-            if (emitContinuationProgress) {
-                if (session->m_request.continuationProgressHook) session->m_request.continuationProgressHook();
-                else session->emitTimingStage("network-continuation-progress", true);
-            }
             if (emitLowWatermark) session->emitTimingStage("fetcher-low-watermark", true);
 
             session->pushToAppsrc();
@@ -684,12 +676,14 @@ private:
         bool tryRangeRecover = false;
         bool markLowWatermark = false;
         bool isCompleted = false;
+        bool canReopenRange = false;
         std::optional<StreamContinuationState> notifyState;
 
         {
             std::lock_guard lock(session->m_mutex);
             if (session->m_fatalError || session->m_rejected) return;
             windowEnd = session->m_buffer.windowEnd();
+            canReopenRange = isRanged && session->m_buffer.windowStart() > 0;
             expectedTotal = isRanged ? session->m_request.representation.contentLength
                                      : session->m_declaredResponseTotal;
             hadBody = session->m_hasReadAnyBodyBytes;
@@ -736,7 +730,7 @@ private:
             if (expectedTotal <= 0 && windowEnd > 0) {
                 session->updateAppsrcSize(windowEnd);
             }
-            session->notifyReadFinishedOnce();
+            if (!canReopenRange) session->notifyReadFinishedOnce();
             session->pushToAppsrc();
             return;
         }
@@ -1149,7 +1143,6 @@ void HostStreamSession::cancel()
 {
     if (m_cancelled.exchange(true, std::memory_order_acq_rel)) return;
     detachAppsrc();
-    notifyReadFinishedOnce();
     if (m_bridge) {
         m_bridge->dispatchCancel(shared_from_this());
     }

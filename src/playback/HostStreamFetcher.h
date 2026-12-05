@@ -65,7 +65,6 @@ struct NetworkStreamRequest {
     std::function<void(const char *stage, bool ok)> timingHook;
     std::function<void(bool ok)> headersHook;
     std::function<void()> firstBufferHook;
-    std::function<void()> continuationProgressHook;
     std::function<void(StreamContinuationState)> continuationStateChanged;
     std::function<void(bool terminal)> continuationStalled;
     std::function<void(const QString &reason)> continuationRejected;
@@ -176,7 +175,6 @@ private:
     bool m_headersReceived = false;
     bool m_firstByteReceived = false;
     bool m_firstBufferPushed = false;
-    bool m_continuationProgressMarked = false;
     bool m_lowWatermarkMarked = false;
     bool m_continuationStallMarkedForCurrentHold = false;
     bool m_continuationTerminalNotified = false;

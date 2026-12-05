@@ -465,9 +465,6 @@ private:
     Async::RequestId m_preparedCheckRequest = 0;
     Async::RequestId m_bootResolveRequest = 0;
     Async::RequestId m_deeperResolveRequest = 0;
-    quint64 m_preparedReadToken = 0;
-    quint64 m_bootReadToken = 0;
-    quint64 m_deeperReadToken = 0;
     quint64 m_deeperGeneration = 0;
     bool m_deeperBlocked = false;
     PlayableSource m_deeperSource;

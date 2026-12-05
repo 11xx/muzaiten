@@ -17,8 +17,7 @@ struct GstPlaybackTiming::Observation {
     std::array<bool, 4> finished{};
     bool closed = false;
     std::atomic<bool> watchSink{true};
-    bool firstNetworkBuffer = false;
-    bool continuationObserved = false;
+    bool playingRequested = false;
     std::function<void(quint64)> rendered;
 
     Observation(quint64 id, GstElement *graph, bool network, std::function<void(quint64)> onRendered)
@@ -27,7 +26,7 @@ struct GstPlaybackTiming::Observation {
     void mark(Stage stage, bool ok = true)
     {
         const std::lock_guard lock(mutex);
-        if (closed || finished[stage]) return;
+        if (closed || finished[stage] || (stage == Rendered && !playingRequested)) return;
         finished[stage] = true;
         if (stage == Rendered) watchSink.store(false, std::memory_order_relaxed);
         PlaybackTiming::mark(attempt, names[stage], ok);
@@ -41,19 +40,11 @@ struct GstPlaybackTiming::Observation {
         closed = true;
         watchSink.store(false, std::memory_order_relaxed);
         for (size_t i = 0; i < finished.size(); ++i) {
-            if (!finished[i]) {
+            if (!finished[i] && (i != Rendered || playingRequested)) {
                 PlaybackTiming::mark(attempt, names[i], false);
                 break;
             }
         }
-    }
-
-    void continuation()
-    {
-        const std::lock_guard lock(mutex);
-        if (closed || continuationObserved) return;
-        continuationObserved = true;
-        PlaybackTiming::mark(attempt, "network-continuation-progress");
     }
 
     void customStage(const char *stage, bool ok)
@@ -113,12 +104,7 @@ struct GstPlaybackTiming::Observation {
                 +[](GstPad *, GstPadProbeInfo *info, gpointer ref) {
                     if (!hasBytes(info)) return GST_PAD_PROBE_OK;
                     const auto &obs = *static_cast<Ref *>(ref);
-                    if (!obs->firstNetworkBuffer) {
-                        obs->firstNetworkBuffer = true;
-                        obs->mark(FirstBuffer);
-                        return GST_PAD_PROBE_OK;
-                    }
-                    obs->continuation();
+                    obs->mark(FirstBuffer);
                     return GST_PAD_PROBE_REMOVE;
                 }, new Ref(*static_cast<Ref *>(data)), dropRef);
             gst_object_unref(pad);
@@ -166,7 +152,10 @@ struct GstPlaybackTiming::Observation {
         gst_pad_add_probe(peer, GST_PAD_PROBE_TYPE_IDLE,
             +[](GstPad *, GstPadProbeInfo *, gpointer context) {
                 const auto &push = *static_cast<Push *>(context);
-                if (renderCount(push.sink) > push.before) push.obs->mark(Rendered);
+                GST_OBJECT_LOCK(push.sink);
+                const bool playing = GST_STATE(push.sink) == GST_STATE_PLAYING;
+                GST_OBJECT_UNLOCK(push.sink);
+                if (playing && renderCount(push.sink) > push.before) push.obs->mark(Rendered);
                 return GST_PAD_PROBE_REMOVE;
             }, pending, +[](gpointer context) { delete static_cast<Push *>(context); });
         gst_object_unref(peer);
@@ -216,11 +205,6 @@ void GstPlaybackTiming::Handle::markSourceFirstBuffer(bool ok) const
     if (m_observation) m_observation->mark(Observation::FirstBuffer, ok);
 }
 
-void GstPlaybackTiming::Handle::markNetworkContinuation() const
-{
-    if (m_observation) m_observation->continuation();
-}
-
 void GstPlaybackTiming::Handle::markStage(const char *stage, bool ok) const
 {
     if (m_observation) m_observation->customStage(stage, ok);
@@ -236,9 +220,10 @@ void GstPlaybackTiming::markSourceFirstBuffer(bool ok)
     m_observation->mark(Observation::FirstBuffer, ok);
 }
 
-void GstPlaybackTiming::markNetworkContinuation()
+void GstPlaybackTiming::setPlayingRequested(bool playing)
 {
-    m_observation->continuation();
+    const std::lock_guard lock(m_observation->mutex);
+    m_observation->playingRequested = playing;
 }
 
 void GstPlaybackTiming::markStage(const char *stage, bool ok)

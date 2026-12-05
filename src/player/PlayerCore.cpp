@@ -400,9 +400,6 @@ void PlayerCore::endReadReservation(quint64 token)
     const QString extId = it.value();
     m_activeReadReservations.erase(it);
     if (m_mediaResolver) m_mediaResolver->endRead(extId, token);
-    if (m_preparedReadToken == token) m_preparedReadToken = 0;
-    if (m_bootReadToken == token) m_bootReadToken = 0;
-    if (m_deeperReadToken == token) m_deeperReadToken = 0;
 }
 
 void PlayerCore::releaseActiveLease()
@@ -431,8 +428,6 @@ void PlayerCore::releasePreparedLease(bool preserveOpening, bool keepCachedOpeni
         }
     }
     m_preparedOpeningKey.clear();
-    if (!preserveOpening && m_preparedReadToken) endReadReservation(m_preparedReadToken);
-    m_preparedReadToken = 0;
     const auto check = std::exchange(m_preparedCheckRequest, 0);
     if (m_mediaResolver && check) m_mediaResolver->cancel(check);
     if (m_preparedSource.lease.valid() && m_mediaResolver)
@@ -448,8 +443,6 @@ void PlayerCore::cancelDeeperPrefetch()
     const auto request = std::exchange(m_deeperResolveRequest, 0);
     if (request && m_mediaResolver) m_mediaResolver->cancel(request);
     m_backend->cancelSpeculativeOpening();
-    if (m_deeperReadToken) endReadReservation(m_deeperReadToken);
-    m_deeperReadToken = 0;
     if (m_deeperSource.lease.valid() && m_mediaResolver)
         m_mediaResolver->releaseLease(m_deeperSource.lease);
     m_deeperSource = {};
@@ -500,7 +493,6 @@ void PlayerCore::startDeeperPrefetch(int depth)
                     return;
                 }
                 auto info = makeServiceStreamInfo(track, guard->m_deeperSource, false);
-                guard->m_deeperReadToken = *reservation;
                 guard->m_activeReadReservations.insert(*reservation, info.extensionId);
                 QPointer<PlayerCore> owner = guard;
                 info.readFinished = [owner, token = *reservation] {
@@ -512,8 +504,6 @@ void PlayerCore::startDeeperPrefetch(int depth)
                 guard->m_backend->fetchSpeculativeOpening(guard->m_deeperSource.url, info,
                     [owner, generation, depth](bool cached) {
                         if (!owner || generation != owner->m_deeperGeneration) return;
-                        if (owner->m_deeperReadToken) owner->endReadReservation(owner->m_deeperReadToken);
-                        owner->m_deeperReadToken = 0;
                         if (owner->m_deeperSource.lease.valid() && owner->m_mediaResolver)
                             owner->m_mediaResolver->releaseLease(owner->m_deeperSource.lease);
                         owner->m_deeperSource = {};
@@ -534,8 +524,6 @@ void PlayerCore::releaseBootPrefetch(bool preserveOpening, bool keepCachedOpenin
         else m_backend->purgeServiceOpenings(m_bootSource.extensionId, m_bootSource.connectionId,
                                              m_bootSource.lease.leaseId);
     }
-    if (!preserveOpening && m_bootReadToken) endReadReservation(m_bootReadToken);
-    m_bootReadToken = 0;
     if (m_bootSource.lease.valid() && m_mediaResolver) m_mediaResolver->releaseLease(m_bootSource.lease);
     m_bootSource = {};
     m_bootOccurrenceId.clear();
@@ -583,7 +571,6 @@ void PlayerCore::maybeBootPrefetch()
                 return;
             }
             auto info = makeServiceStreamInfo(track, guard->m_bootSource, false);
-            guard->m_bootReadToken = *reservation;
             guard->m_activeReadReservations.insert(*reservation, info.extensionId);
             QPointer<PlayerCore> owner = guard;
             info.readFinished = [owner, token = *reservation] {
@@ -864,7 +851,6 @@ void PlayerCore::onLeaseInvalidated(const QString &extensionId, const QString &c
         if (m_mediaResolver && check) m_mediaResolver->cancel(check);
         m_preparedSource.lease = {};
         m_preparedSource.url.clear();
-        if (m_preparedReadToken) endReadReservation(m_preparedReadToken);
         m_preparedOpeningKey.clear();
         m_preparedLeaseInvalidated = true;
         m_preparedLeaseChecked = false;
@@ -1205,7 +1191,8 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
         && m_preparedSource.requestedRendition == m_qualityPolicy.requested
         && m_mediaResolver && m_mediaResolver->sourceIsCurrent(m_preparedSource)
         && m_backend->preparedServiceOpeningUsable(m_preparedSource.url,
-            makeServiceStreamInfo(track, m_preparedSource, false).openingKey)) {
+            makeServiceStreamInfo(track, m_preparedSource, false).openingKey)
+        && m_mediaResolver->promoteLease(m_preparedSource.lease)) {
         checked = std::exchange(m_preparedSource, {});
     }
     if (checked.url.isEmpty() && purpose == ResolvePurpose::Play
@@ -1214,7 +1201,8 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
         && m_bootSource.requestedRendition == m_qualityPolicy.requested
         && m_mediaResolver && m_mediaResolver->sourceIsCurrent(m_bootSource)
         && m_backend->preparedServiceOpeningUsable(m_bootSource.url,
-            makeServiceStreamInfo(track, m_bootSource, false).openingKey)) {
+            makeServiceStreamInfo(track, m_bootSource, false).openingKey)
+        && m_mediaResolver->promoteLease(m_bootSource.lease)) {
         checked = std::exchange(m_bootSource, {});
         releaseBootPrefetch(true);
     } else if (!m_bootOccurrenceId.isEmpty()) {
@@ -3366,7 +3354,6 @@ void PlayerCore::prepareNext()
                 }
                 auto info = makeServiceStreamInfo(candidate, guard->m_preparedSource, false);
                 guard->m_preparedOpeningKey = info.openingKey;
-                guard->m_preparedReadToken = *reservation;
                 guard->m_activeReadReservations.insert(*reservation, info.extensionId);
                 QPointer<PlayerCore> owner = guard;
                 info.readFinished = [owner, token = *reservation] {

@@ -508,6 +508,14 @@ Async::RequestId ExtensionMediaResolver::checkLease(const MediaLease &lease, Che
     return 0;
 }
 
+bool ExtensionMediaResolver::promoteLease(MediaLease &lease)
+{
+    if (!lease.valid() || !lease.speculative) return true;
+    if (!m_hooks.promoteLease || !m_hooks.promoteLease(lease)) return false;
+    lease.speculative = false;
+    return true;
+}
+
 void ExtensionMediaResolver::releaseLease(const MediaLease &lease)
 {
     if (lease.valid() && m_hooks.releaseLease) m_hooks.releaseLease(lease);

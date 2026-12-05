@@ -175,6 +175,23 @@ class HostStreamFetcherTest final : public QObject {
     Q_OBJECT
 
 private slots:
+    void canceledReaderReleasesCapacityAfterClose()
+    {
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        std::atomic<int> closed{-1};
+        std::shared_ptr<HostStreamSession> session;
+        HostStreamFetcher fetcher;
+        NetworkStreamRequest request;
+        request.url = QUrl(QStringLiteral("http://127.0.0.1:%1/held").arg(server.serverPort()));
+        request.readFinished = [&] { closed.store(session->readerOpen() ? 0 : 1); };
+        session = fetcher.open(std::move(request));
+        QTRY_VERIFY(server.hasPendingConnections());
+        QVERIFY(session->readerOpen());
+        session->cancel();
+        QTRY_COMPARE(closed.load(), 1);
+    }
+
     void openingCacheBudgetPriorityAndPurge()
     {
         OpeningCache cache(12);
@@ -841,8 +858,10 @@ private slots:
                 socket->readAll();
                 socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
                               + QByteArray::number(wav.size()) + "\r\nConnection: close\r\n\r\n"
-                              + wav.left(136044)); // 8.5 s
+                              + wav.left(64044));
                 socket->flush();
+                QTimer::singleShot(70, socket, [socket, &wav] { socket->write(wav.mid(64044, 32000)); });
+                QTimer::singleShot(150, socket, [socket, &wav] { socket->write(wav.mid(96044, 40000)); });
             });
         });
 

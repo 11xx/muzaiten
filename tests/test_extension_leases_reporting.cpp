@@ -791,11 +791,18 @@ void ExtensionLeasesReportingTest::streamModeContract()
 
 void ExtensionLeasesReportingTest::speculativeCapacityAndPushback()
 {
-    const QJsonObject cap{{u"peak_live_leases"_s, 1}, {u"concurrent_reads"_s, 1},
+    const QJsonObject cap{{u"peak_live_leases"_s, 1}, {u"concurrent_reads"_s, 2},
                           {u"min_speculative_resolve_interval_ms"_s, 0}, {u"max_prefetch_depth"_s, 1}};
+    qint64 now = 100000;
     HostFixture fx;
+    fx.timing.monotonicClock = [&] { return now; };
     QVERIFY(fx.dir.isValid());
     const QString ordinary = u"example.speculative"_s;
+    const QString multi = u"example.multistream"_s;
+    auto multiCapacity = cap;
+    multiCapacity.insert(u"peak_live_leases"_s, 2);
+    QVERIFY(fx.addE1b(multi, {}, {u"actions"_s, u"media.resolve"_s, u"playback.report"_s},
+                      {u"connections"_s, u"lease"_s}, u"acct-3"_s, multiCapacity));
     const QString pushback = u"example.pushback"_s;
     QVERIFY(fx.addE1b(ordinary, {}, {u"actions"_s, u"media.resolve"_s, u"playback.report"_s},
                       {u"connections"_s, u"lease"_s}, u"acct-1"_s, cap));
@@ -805,6 +812,7 @@ void ExtensionLeasesReportingTest::speculativeCapacityAndPushback()
     QVERIFY(fx.start());
     QVERIFY(fx.enableAndConnect(ordinary, {u"connections"_s, u"lease"_s}));
     QVERIFY(fx.enableAndConnect(pushback, {u"connections"_s, u"lease"_s}));
+    QVERIFY(fx.enableAndConnect(multi, {u"connections"_s, u"lease"_s}));
     const auto status = fx.status(ordinary);
     QVERIFY(status.has_value());
     QCOMPARE(status->streamingCapacity.peakLiveLeases, 1);
@@ -836,6 +844,41 @@ void ExtensionLeasesReportingTest::speculativeCapacityAndPushback()
     QTRY_COMPARE(readJsonl(QDir(fx.stateDir(ordinary)).filePath(u"lease_releases.jsonl"_s)).size(), 1);
     fx.host->resolver().releaseLease(play->value->lease);
 
+    auto prepared = resolve(multi, ResolvePurpose::PrepareNext, u"promoted"_s);
+    QVERIFY(prepared && prepared->ok());
+    auto &resolver = fx.host->resolver();
+    QVERIFY(resolver.promoteLease(prepared->value->lease));
+    QVERIFY(!prepared->value->lease.speculative);
+    auto read = resolver.beginRead(*prepared->value, true);
+    QVERIFY(read);
+    auto nextPlay = resolve(multi, ResolvePurpose::Play, u"other-occurrence"_s);
+    QVERIFY(nextPlay && nextPlay->ok());
+    QVERIFY(resolver.sourceIsCurrent(*prepared->value));
+    const auto playingRead = resolver.beginRead(*nextPlay->value, false);
+    QVERIFY(playingRead);
+    QVERIFY(!resolver.beginRead(*prepared->value, true));
+    resolver.endRead(multi, *playingRead);
+    QVERIFY(!resolver.beginRead(*prepared->value, true));
+    resolver.endRead(multi, *read);
+    const auto reopened = resolver.beginRead(*prepared->value, true);
+    QVERIFY(reopened);
+    resolver.endRead(multi, *reopened);
+    resolver.releaseLease(prepared->value->lease);
+    resolver.releaseLease(nextPlay->value->lease);
+
+    // The foreground resolve owns a prospective lease before its wire reply.
+    auto foreground = std::make_shared<std::optional<Async::Result<PlayableSource>>>();
+    Track prospective = makeExtTrack(ordinary, u"speculative-song"_s);
+    prospective.queueOccurrenceId = u"prospective"_s;
+    resolver.resolve(prospective, ResolvePurpose::Play, QualityPolicy{},
+                     [foreground](auto result) { *foreground = std::move(result); });
+    const auto denied = resolve(ordinary, ResolvePurpose::PrepareNext, u"while-resolving"_s);
+    QVERIFY(denied);
+    QCOMPARE(denied->error.code, u"capacity_exhausted"_s);
+    QTRY_VERIFY(foreground->has_value());
+    QVERIFY((*foreground)->ok());
+    resolver.releaseLease((*foreground)->value->lease);
+
     auto declined = resolve(pushback, ResolvePurpose::Prefetch, u"occ-four"_s);
     QVERIFY(declined.has_value());
     QCOMPARE(declined->error.code, u"capacity_exhausted"_s);
@@ -843,11 +886,51 @@ void ExtensionLeasesReportingTest::speculativeCapacityAndPushback()
     QVERIFY(suppressed.has_value());
     QCOMPARE(suppressed->error.code, u"prefetch_declined"_s);
     QCOMPARE(readJsonl(QDir(fx.stateDir(pushback)).filePath(u"resolves.jsonl"_s)).size(), 1);
+    now += 60001;
+    auto withoutHint = resolve(pushback, ResolvePurpose::Prefetch, u"no-hint"_s);
+    QVERIFY(withoutHint);
+    QCOMPARE(withoutHint->error.code, u"prefetch_declined"_s);
+    QCOMPARE(readJsonl(QDir(fx.stateDir(pushback)).filePath(u"resolves.jsonl"_s)).size(), 2);
+    now += 60001;
+    auto stillDeclined = resolve(pushback, ResolvePurpose::Prefetch, u"still-declined"_s);
+    QVERIFY(stillDeclined);
+    QCOMPARE(stillDeclined->error.code, u"prefetch_declined"_s);
+    QCOMPARE(readJsonl(QDir(fx.stateDir(pushback)).filePath(u"resolves.jsonl"_s)).size(), 2);
     auto recovered = resolve(pushback, ResolvePurpose::Play, u"occ-six"_s);
     QVERIFY(recovered.has_value());
     QVERIFY(recovered->ok());
-    QCOMPARE(readJsonl(QDir(fx.stateDir(pushback)).filePath(u"resolves.jsonl"_s)).size(), 2);
+    QCOMPARE(readJsonl(QDir(fx.stateDir(pushback)).filePath(u"resolves.jsonl"_s)).size(), 3);
     fx.host->resolver().releaseLease(recovered->value->lease);
+
+    // Fill the ordinary wire slots, then leave the speculative cancel unacknowledged.
+    Track held = makeExtTrack(ordinary, u"held-prepare"_s);
+    held.queueOccurrenceId = u"held"_s;
+    auto canceled = std::make_shared<bool>(false);
+    resolver.resolve(held, ResolvePurpose::PrepareNext, QualityPolicy{},
+                     [canceled](auto result) { *canceled = result.status == Async::Status::Canceled; });
+    const QDir state(fx.stateDir(ordinary));
+    QTRY_COMPARE(readJsonl(state.filePath(u"resolves.jsonl"_s)).last().value(u"item"_s).toString(), u"held-prepare"_s);
+    for (int i = 0; i < 14; ++i)
+        fx.host->invokeAction(ordinary, u"lib-read"_s, {{u"hold_transport"_s, true}}, [](auto) {});
+    QTRY_COMPARE(readJsonl(state.filePath(u"held-actions.jsonl"_s)).size(), 14);
+    QCOMPARE(fx.callAction(ordinary, u"lib-read"_s, {{u"hold_transport"_s, true}}).value(u"action_error"_s).toString(),
+             u"extension_busy"_s);
+    const auto priorityPlay = resolve(ordinary, ResolvePurpose::Play, u"foreground-at-capacity"_s);
+    QVERIFY(*canceled);
+    QVERIFY(priorityPlay && priorityPlay->ok());
+    QCOMPARE(readJsonl(state.filePath(u"resolves.jsonl"_s)).last().value(u"occurrence"_s).toString(),
+             u"foreground-at-capacity"_s);
+
+    auto pendingRelease = resolve(multi, ResolvePurpose::PrepareNext, u"cleanup-at-capacity"_s);
+    QVERIFY(pendingRelease && pendingRelease->ok());
+    const QDir multiState(fx.stateDir(multi));
+    for (int i = 0; i < 14; ++i)
+        fx.host->invokeAction(multi, u"lib-read"_s, {{u"hold_transport"_s, true}}, [](auto) {});
+    QTRY_COMPARE(readJsonl(multiState.filePath(u"held-actions.jsonl"_s)).size(), 14);
+    auto afterCleanup = resolve(multi, ResolvePurpose::Play, u"play-during-release"_s);
+    QVERIFY(afterCleanup && afterCleanup->ok());
+    QCOMPARE(readJsonl(multiState.filePath(u"lease_releases.jsonl"_s)).last().value(u"lease"_s).toString(),
+             pendingRelease->value->lease.leaseId);
 }
 
 void ExtensionLeasesReportingTest::rejectedTimelyMediaResponseReleasesAllocatedLease()

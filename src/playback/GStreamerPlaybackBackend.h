@@ -9,6 +9,7 @@
 #include <QElapsedTimer>
 #include <QMutex>
 #include <QTimer>
+#include <QThreadPool>
 #include <QStringList>
 
 #include <atomic>
@@ -108,7 +109,6 @@ private:
     void sampleOpening(const std::shared_ptr<HostStreamSession> &session,
                        const ServiceStreamInfo &info, OpeningCache::Priority priority);
     void retireFetcher(std::unique_ptr<HostStreamFetcher> fetcher);
-    void releaseReadReservation(std::optional<quint64> expected = std::nullopt);
     void handleHostContinuationStalled(quint64 revision, bool terminal);
     void handleHostContinuationRejected(quint64 revision);
     void requestServiceReResolve(qint64 positionMs, bool playing);
@@ -120,6 +120,25 @@ private:
     void failPendingTimingOpen();
     void rebuildPipeline(bool resetPosition = true);
     void retirePipeline();
+    void startSource(const QUrl &url, State target);
+    void openPlaybin(const QUrl &url, State target);
+    bool waitForRetirement(const QUrl &url, State target, bool native);
+    bool canOpenAfterRetirement(bool native) const;
+    void retirementFinished(bool exclusive);
+    struct WaitingStart {
+        QUrl url;
+        State target;
+        bool native;
+        qint64 seekMs = -1;
+    };
+    std::optional<WaitingStart> m_waitingStart;
+    QThreadPool m_retirements;
+    int m_closingGraphs = 0;
+    int m_closingExclusive = 0;
+    bool m_graphActivated = false;
+    bool m_graphExclusive = false;
+    struct GraphCallbacks;
+    std::shared_ptr<GraphCallbacks> m_callbacks;
     bool configureSink();
     void releaseAudioSink();
     // The endpoint the next shared stream must request, or empty to leave the
@@ -274,7 +293,6 @@ private:
     QElapsedTimer m_specElapsed;
     OpeningCache m_openings;
     QTimer m_openingTimer;
-    std::optional<quint64> m_activeReadReservation;
     std::optional<StreamFetcherMode> m_fetcherModeOverride;
     qint64 m_bufferCapacityOverride = 0;
     int m_continuationStallTimeoutMs = 2500;

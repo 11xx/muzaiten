@@ -9,6 +9,11 @@
   diagnostics expose fixed codes while the window retains the full notice.
 - The CLI and desktop select the same installation for literal home-relative
   and working-directory-relative profile options.
+- Track changes keep the desktop responsive while the previous stream closes.
+  Exclusive output waits for device release, and quitting drains retired streams.
+  A restored paused track reports its state and records first audio on playback.
+- Foreground extension playback retains capacity during speculative cancellation
+  and keeps ownership of prepared leases when advancing.
 
 - Approving an extension update in the desktop or with `muzaiten extensions
   update` keeps its account and saved sign-in. Status shows pending updates,

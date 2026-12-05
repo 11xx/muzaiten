@@ -197,11 +197,11 @@ LC_ALL=C sort -s -k2,2n playback.log |
 | `fetcher-open` | The host stream fetcher validates the network handle policy and starts the HTTP request on its worker thread. |
 | `source-headers`, `source-first-buffer` | The HTTP source reports its response headers and pushes its first encoded buffer into the playback pipeline. A successful HTTP status is 2xx. |
 | `fetcher-first-byte`, `fetcher-low-watermark` | The host stream fetcher receives the first body byte into its memory buffer, then reaches its time-based low watermark (or end of stream). Playback prerolls immediately without waiting for the high watermark. |
-| `network-continuation-progress` | A second body read arrives from the network after the opening bytes, confirming the continuation is making progress independently of decoded playback. |
 | `prepared-hit`, `opening-cache-hit` | Playback starts from an already open prepared reader or a validated encoded opening held in RAM. |
 | `fetcher-continuation-stalled` | The host stream fetcher detects a stalled or prematurely terminated network continuation while buffered audio may still be playing (recorded with `0`). |
 | `preroll` | The pipeline reaches PAUSED from READY with the first decoded data prepared. |
-| `first-audio-rendered` | The first buffer push returns from the audio sink with an increased render count. This measures software rendering. The sound server and hardware can add latency before the listener hears the sample. |
+| `resume-request` | Play resumes the selected source, including a restored track that has already prerolled. |
+| `first-audio-rendered` | After playback is requested, the first buffer push returns from the playing audio sink with an increased render count. This measures software rendering. The sound server and hardware can add latency before the listener hears the sample. |
 | `previous-source-retired` | A previous pipeline finishes closing after a track switch. This stage is recorded for retirements taking at least 100 ms and remains attached to the previous attempt. |
 
 Network extension streams use the host stream fetcher by default, feeding
