@@ -18,6 +18,7 @@ class InertPlayback final : public PlaybackBackend {
 public:
     void setProfile(const PlaybackProfile &) override {}
     void play(const QUrl &url) override { m_source = url; setState(State::Playing); }
+    void loadPaused(const QUrl &url) override { m_source = url; setState(State::Paused); }
     void prepareNext(const QUrl &) override {}
     void pause() override { setState(State::Paused); }
     void resume() override { setState(State::Playing); }

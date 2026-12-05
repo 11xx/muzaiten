@@ -6285,12 +6285,17 @@ private:
             QCOMPARE(player.playNextInsertIndex(), resume ? 2 : 1);
             QVERIFY(!rowUpdated.isEmpty());
             if (resume) {
-                const auto expected = playing ? PlaybackBackend::State::Playing : PlaybackBackend::State::Paused;
-                QVERIFY(QTest::qWaitFor([&] { return backend->state() == expected && backend->position() == 45000; }));
+                QVERIFY(QTest::qWaitFor([&] {
+                    return backend->state() == PlaybackBackend::State::Paused && backend->position() == 45000;
+                }));
                 QVERIFY(skips.isEmpty());
                 QCOMPARE(player.queueIndex(), 0);
                 QCOMPARE(player.playNextInsertIndex(), 2);
-                if (reports) QCOMPARE(committedAtOpen, std::optional{true});
+                if (reports) {
+                    QVERIFY(!committedAtOpen.has_value());
+                    player.play();
+                    QTRY_COMPARE(committedAtOpen, std::optional{true});
+                }
             } else {
                 QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
                 QCOMPARE(host.serviceRouting()->routeTrack(player.currentTrack()).connectionId, connA);

@@ -316,8 +316,7 @@ void PlayerCore::setQualityPolicy(QualityPolicy policy)
     }
     if (const auto pending = m_pendingServiceStart) {
         cancelMediaResolution();
-        playCurrent(pending->notifyScrobbler, pending->startPaused, pending->stagedStart,
-                    ResolvePurpose::Play, pending->timingAttempt);
+        playCurrent(*pending);
         return;
     }
     releasePreparedLease();
@@ -404,6 +403,7 @@ void PlayerCore::endReadReservation(quint64 token)
 
 void PlayerCore::releaseActiveLease()
 {
+    m_resumeAfterAdmission.reset();
     const auto check = std::exchange(m_leaseCheckRequest, 0);
     if (m_mediaResolver && check) m_mediaResolver->cancel(check);
     if (m_activeSource.lease.valid() && m_mediaResolver)
@@ -787,12 +787,14 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
             guard->m_backend->setServiceStreamInfo(
                 guard->m_activeSource.url,
                 makeServiceStreamInfo(guard->m_currentTrack, guard->m_activeSource, position > 0));
-            if (shouldPlay) guard->m_backend->play(guard->m_activeSource.url);
+            const bool admitResume = shouldPlay && guard->needsResumeAdmission();
+            if (shouldPlay && !admitResume) guard->m_backend->play(guard->m_activeSource.url);
             else guard->m_backend->loadPaused(guard->m_activeSource.url);
             if (generation != guard->m_startGeneration) return;
             if (position > 0) guard->m_backend->seek(position);
             guard->m_sessionTracker->finishOutputSwitch(position);
             guard->m_pausedAtMs = shouldPlay ? 0 : guard->nowMs();
+            if (admitResume) guard->resumeActiveSource();
             guard->prepareNext();
         }, attempt);
     if (!*completed) m_resolveRequest = req;
@@ -966,6 +968,7 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bo
 
 void PlayerCore::cancelMediaResolution()
 {
+    m_resumeAfterAdmission.reset();
     ++m_startGeneration;
     ++m_prepareNextGeneration;
     m_pendingServiceStart.reset();
@@ -1060,7 +1063,17 @@ void PlayerCore::setRadioProvider(RandomTrackProvider provider, RadioPickCommit 
 void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
                         bool explicitJump, bool userInitiated, ResolvePurpose purpose, quint64 timingAttempt)
 {
-    if (!timingAttempt) timingAttempt = PlaybackTiming::request(index >= 0 && index < m_queue.size());
+    startAt(index, {notifyScrobbler, startPaused, false, timingAttempt}, explicitJump, userInitiated, purpose);
+}
+
+void PlayerCore::restoreServicePaused(int index, qint64 positionMs)
+{
+    startAt(index, {false, true, false, 0, std::max<qint64>(0, positionMs)}, false, false, ResolvePurpose::Play);
+}
+
+void PlayerCore::startAt(int index, ServiceStart start, bool explicitJump, bool userInitiated, ResolvePurpose purpose)
+{
+    if (!start.timingAttempt) start.timingAttempt = PlaybackTiming::request(index >= 0 && index < m_queue.size());
     m_bootPrefetchEligible = false;
     m_pendingStagedStartPath.clear();
     if (index < 0 || index >= m_queue.size()) {
@@ -1085,7 +1098,7 @@ void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
     // must not start the abandoned track.
     m_pendingDsdTakeover.active = false;
 
-    if (blockServiceStart(m_queue.at(index), {notifyScrobbler, startPaused, false, timingAttempt}, purpose, explicitJump, userInitiated))
+    if (blockServiceStart(m_queue.at(index), start, purpose, explicitJump, userInitiated))
         return;
     const int previousIndex = m_queueIndex;
     if (explicitJump && previousIndex >= 0) {
@@ -1107,7 +1120,7 @@ void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
     }
     emit currentIndexChanged(m_queueIndex, userInitiated);
     emit playNextRangeChanged();
-    playCurrent(notifyScrobbler, startPaused, false, purpose, timingAttempt);
+    playCurrent(start, purpose);
 }
 
 QString PlayerCore::playbackStallReason() const
@@ -1169,19 +1182,19 @@ void PlayerCore::cancelRouteWaitIfRowMovedOrRemoved()
     }
 }
 
-void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool stagedStart, ResolvePurpose purpose,
-                             quint64 timingAttempt)
+void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
 {
-    if (!timingAttempt) timingAttempt = PlaybackTiming::request();
+    if (!start.timingAttempt) start.timingAttempt = PlaybackTiming::request();
+    const auto timingAttempt = start.timingAttempt;
     m_firstAudioAttempt = timingAttempt;
     m_currentFirstAudioRendered = false;
     const Track track = m_queue.at(m_queueIndex);
     if (track.path.isEmpty()) {
         return;
     }
-    if (blockServiceStart(track, {notifyScrobbler, startPaused, stagedStart, timingAttempt}, purpose,
+    if (blockServiceStart(track, start, purpose,
                           false, m_startUserInitiated,
-                          stagedStart ? RouteWait::Kind::StagedAutoNext : RouteWait::Kind::PlayCurrent)) return;
+                          start.stagedStart ? RouteWait::Kind::StagedAutoNext : RouteWait::Kind::PlayCurrent)) return;
     ++m_playbackCommandGeneration;
     PlayableSource checked;
     if (((purpose == ResolvePurpose::Revalidate && m_preparedLeaseChecked)
@@ -1233,7 +1246,8 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
     if (track.hasServiceSource()) {
         if (!m_mediaResolver) {
             emit trackUnresolvable(track);
-            skipCurrentTrack();
+            if (start.restoredPositionMs >= 0) stop();
+            else skipCurrentTrack();
             return;
         }
         m_sessionTracker->end(PlaybackSessionEvent::EndReason::Replaced);
@@ -1242,12 +1256,12 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
             m_backend->prepareNext({});
             m_backend->stop();
         };
-        m_pendingServiceStart = ServiceStart{notifyScrobbler, startPaused, stagedStart, timingAttempt};
+        m_pendingServiceStart = start;
         if (!checked.url.isEmpty()) {
             checked.timingAttempt = timingAttempt;
             stopPrevious();
             if (superseded()) return;
-            admitResolvedTrack(track, std::move(checked), notifyScrobbler, startPaused, stagedStart, generation);
+            admitResolvedTrack(track, std::move(checked), start, generation);
             return;
         }
         QString routedExtensionId;
@@ -1268,7 +1282,7 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
         const auto dispatching = std::make_shared<bool>(true);
         const auto request = m_mediaResolver->resolve(track, purpose, m_qualityPolicy,
             [guard, resolver, dispatching, stopPrevious, generation, timingAttempt, occurrenceId = track.queueOccurrenceId, track,
-             routedConnectionId, routedMediaPath, notifyScrobbler, startPaused, stagedStart, purpose]
+             routedConnectionId, routedMediaPath, start, purpose]
             (Async::Result<PlayableSource> result) {
                 const bool inlineReply = std::exchange(*dispatching, false);
                 if (!guard || generation != guard->m_startGeneration
@@ -1294,9 +1308,9 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
                         resolver->releaseLease(result.value->lease);
                     guard->m_pendingServiceStart.reset();
                     const auto &selected = guard->m_queue.at(guard->m_queueIndex);
-                    if (guard->blockServiceStart(selected, {notifyScrobbler, startPaused, stagedStart, timingAttempt}, purpose,
+                    if (guard->blockServiceStart(selected, start, purpose,
                                                  false, guard->m_startUserInitiated,
-                                                 stagedStart ? RouteWait::Kind::StagedAutoNext
+                                                 start.stagedStart ? RouteWait::Kind::StagedAutoNext
                                                              : RouteWait::Kind::PlayCurrent))
                         return;
                     if (!result.ok() && result.error.code == QStringLiteral("storage_unavailable")) {
@@ -1310,6 +1324,12 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
                                          || result.error.code == QStringLiteral("extension_disabled"))) {
                         guard->stop();
                         emit guard->trackStartBlocked(result.error.message);
+                        return;
+                    }
+                    if (start.restoredPositionMs >= 0) {
+                        guard->stop();
+                        emit guard->trackStartSkipped(track, result.error.message.isEmpty()
+                            ? QStringLiteral("Could not restore the service track") : result.error.message);
                         return;
                     }
                     if (result.status != Async::Status::Canceled && result.status != Async::Status::Superseded) {
@@ -1332,7 +1352,7 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
                 }
                 result.value->timingAttempt = timingAttempt;
                 guard->admitResolvedTrack(guard->m_queue.at(guard->m_queueIndex), std::move(*result.value),
-                                          notifyScrobbler, startPaused, stagedStart, generation);
+                                          start, generation);
             }, timingAttempt);
         if (std::exchange(*dispatching, false) && generation == m_startGeneration) {
             m_resolveRequest = request;
@@ -1367,13 +1387,13 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
         m_backend->prepareNext({});
         m_pendingStagedStartPath.clear();
         m_backend->stop();
-        m_pendingDsdTakeover = {true, track, playbackPath, plan.device, notifyScrobbler, startPaused};
+        m_pendingDsdTakeover = {true, track, playbackPath, plan.device, start.notifyScrobbler, start.startPaused};
         m_pendingDsdTakeover.timingAttempt = timingAttempt;
         emit dsdTakeoverRequested(track, plan.device);
         return;
     }
 
-    startTrack(track, playbackPath, notifyScrobbler, startPaused, plan, timingAttempt);
+    startTrack(track, playbackPath, start.notifyScrobbler, start.startPaused, plan, timingAttempt);
 }
 
 void PlayerCore::startTrack(Track track, const QString &playbackPath, bool notifyScrobbler,
@@ -1385,22 +1405,23 @@ void PlayerCore::startTrack(Track track, const QString &playbackPath, bool notif
                        notifyScrobbler, startPaused, plan);
 }
 
-void PlayerCore::admitResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
-                                    bool startPaused, bool stagedStart, quint64 generation)
+void PlayerCore::admitResolvedTrack(Track track, PlayableSource source, ServiceStart start, quint64 generation,
+                                    bool resume)
 {
-    recordAcceptedHandle(source);
-    if (!m_mediaResolver->requiresPlaybackAdmission(track)) {
+    if (!resume) recordAcceptedHandle(source);
+    if (start.restoredPositionMs >= 0 || !m_mediaResolver->requiresPlaybackAdmission(track)) {
         m_pendingServiceStart.reset();
-        startResolvedTrack(std::move(track), std::move(source), notifyScrobbler, startPaused, {}, stagedStart);
+        startResolvedTrack(std::move(track), std::move(source), start.notifyScrobbler, start.startPaused, {},
+                           start.stagedStart, nullptr, start.restoredPositionMs);
         return;
     }
-    m_sessionTracker->stage(track, source, m_startUserInitiated, ++m_playbackSessionGeneration);
-    const auto event = m_sessionTracker->prepareDurableStart();
+    if (!resume) m_sessionTracker->stage(track, source, m_startUserInitiated, ++m_playbackSessionGeneration);
+    const auto event = m_sessionTracker->prepareDurableStart(resume);
     QPointer<PlayerCore> guard(this);
     auto *resolver = m_mediaResolver;
     PlaybackTiming::mark(source.timingAttempt, "durable-start-submitted");
     resolver->admitPlayback(event, [guard, resolver, event, generation, track, source = std::move(source),
-                                    notifyScrobbler, startPaused, stagedStart](bool ok, QString problem) {
+                                    start, resume](bool ok, QString problem) {
         PlaybackTiming::mark(source.timingAttempt, "durable-start-committed", ok);
         if (!guard) return;
         const bool sameResolver = guard->m_mediaResolver == resolver;
@@ -1410,7 +1431,7 @@ void PlayerCore::admitResolvedTrack(Track track, PlayableSource source, bool not
         if (!current || !ok || !problem.isEmpty() || !guard->sourceUsable(source)
             || !guard->sourceMatchesOccurrence(source, guard->m_queue.at(guard->m_queueIndex))
             || !resolver->sourceIsCurrent(source)) {
-            if (sameResolver && source.lease.valid()) resolver->releaseLease(source.lease);
+            if (!resume && sameResolver && source.lease.valid()) resolver->releaseLease(source.lease);
             if (!current) {
                 if (ok) guard->m_sessionTracker->settleAdmittedStart(event, PlaybackSessionEvent::EndReason::Replaced);
                 else guard->m_sessionTracker->discardDurableStart(event.sessionId);
@@ -1426,9 +1447,15 @@ void PlayerCore::admitResolvedTrack(Track track, PlayableSource source, bool not
             guard->stop();
             return;
         }
+        if (resume) {
+            guard->m_sessionTracker->publishDurableStart(event);
+            if (guard->m_startGeneration == generation && std::exchange(guard->m_resumeAfterAdmission, std::nullopt).value_or(false))
+                guard->resumeActiveSource();
+            return;
+        }
         guard->m_pendingServiceStart.reset();
         guard->startResolvedTrack(guard->m_queue.at(guard->m_queueIndex), source,
-                                  notifyScrobbler, startPaused, {}, stagedStart, &event);
+                                  start.notifyScrobbler, start.startPaused, {}, start.stagedStart, &event);
     });
 }
 
@@ -1597,7 +1624,7 @@ PlayerCore::ResolvedMetadataUpdate PlayerCore::applyResolvedSourceMetadata(const
 
 void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
                                    bool startPaused, const PlaybackStartPlan &plan, bool stagedStart,
-                                   const PlaybackSessionEvent *durableStart)
+                                   const PlaybackSessionEvent *durableStart, qint64 restoredPositionMs)
 {
     clearPlaybackStall();
     m_backend->setOutputMode(plan.action == PlaybackStartPlan::Action::NativeDsd
@@ -1629,11 +1656,12 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
     if (m_currentTrack.hasServiceSource()) {
         m_backend->setServiceStreamInfo(
             m_activeSource.url,
-            makeServiceStreamInfo(m_currentTrack, m_activeSource, /*restoringPosition=*/false));
+            makeServiceStreamInfo(m_currentTrack, m_activeSource, restoredPositionMs > 0));
     }
     m_startInProgress = true;
     if (startPaused) {
         m_backend->loadPaused(m_activeSource.url);
+        if (restoredPositionMs > 0 && startGeneration == m_startGeneration) seekTo(restoredPositionMs);
     } else {
         m_backend->play(m_activeSource.url);
     }
@@ -1884,11 +1912,16 @@ void PlayerCore::togglePlayPause()
         return;
     }
 
+    if (m_resumeAfterAdmission.value_or(false)) {
+        pause();
+        return;
+    }
+
     // Buffering holds an intent to play (the output may be waiting to come
     // back), so it toggles to a pause like audible playback does.
     if (m_backend->state() == PlaybackBackend::State::Playing
         || m_backend->state() == PlaybackBackend::State::Buffering) {
-        m_backend->pause();
+        pause();
     } else {
         play();
     }
@@ -1903,8 +1936,37 @@ void PlayerCore::consumePendingStagedStart()
     emit currentTrackChanged(m_currentTrack, /*notifyScrobbler=*/true);
 }
 
+bool PlayerCore::needsResumeAdmission() const
+{
+    return m_mediaResolver && m_currentTrack.hasServiceSource() && m_sessionTracker->hasSession()
+        && m_sessionTracker->currentSessionId().isEmpty() && m_mediaResolver->requiresPlaybackAdmission(m_currentTrack);
+}
+
+void PlayerCore::pause()
+{
+    if (m_resumeAfterAdmission) m_resumeAfterAdmission = false;
+    if (m_pendingServiceResume) m_pendingServiceResume->playing = false;
+    m_backend->pause();
+}
+
+void PlayerCore::resumeActiveSource()
+{
+    if (needsResumeAdmission()) {
+        m_resumeAfterAdmission = true;
+        admitResolvedTrack(m_currentTrack, m_activeSource, {true, false, false}, m_startGeneration, true);
+        return;
+    }
+    m_pausedAtMs = 0;
+    consumePendingStagedStart();
+    m_backend->resume();
+}
+
 void PlayerCore::play()
 {
+    if (m_resumeAfterAdmission && m_sessionTracker->isAdmitting()) {
+        m_resumeAfterAdmission = true;
+        return;
+    }
     m_routeWait.reset();
     if (m_pendingServiceResume) {
         m_pendingServiceResume->playing = true;
@@ -1942,9 +2004,7 @@ void PlayerCore::play()
                                 guard->m_activeSource.expiresAtMs = result.value->expiresAtMs;
                                 if (guard->m_activeSource.lease.valid())
                                     guard->m_activeSource.lease.expiresAtMs = result.value->expiresAtMs;
-                                guard->m_pausedAtMs = 0;
-                                guard->consumePendingStagedStart();
-                                guard->m_backend->resume();
+                                guard->resumeActiveSource();
                                 return;
                             }
                             guard->revalidateAndResumeActive(guard->seekPosition(), true);
@@ -1956,9 +2016,7 @@ void PlayerCore::play()
                 return;
             }
         }
-        m_pausedAtMs = 0;
-        consumePendingStagedStart();
-        m_backend->resume();
+        resumeActiveSource();
         return;
     }
     if (!m_queue.isEmpty()) {
@@ -2426,9 +2484,9 @@ void PlayerCore::removeRows(const QVector<int> &rows)
             // new track so the backend's source doesn't lag behind the queue.
             emit currentIndexChanged(m_queueIndex, /*userInitiated=*/false);
             if (wasPlaying) {
-                playCurrent(/*notifyScrobbler=*/true, /*startPaused=*/false);
+                playCurrent({true, false, false});
             } else if (hadSource) {
-                playCurrent(/*notifyScrobbler=*/false, /*startPaused=*/true);
+                playCurrent({false, true, false});
             } else {
                 presentTrack(m_queue.at(m_queueIndex));
             }
@@ -2901,11 +2959,9 @@ void PlayerCore::serviceRoutingChanged(bool approvalsSettled)
         case RouteWait::Kind::PlayAt:
             if (index == m_queueIndex && !pending.explicitJump) {
                 m_startUserInitiated = pending.userInitiated;
-                playCurrent(pending.start.notifyScrobbler, pending.start.startPaused,
-                            pending.start.stagedStart, pending.purpose, pending.start.timingAttempt);
+                playCurrent(pending.start, pending.purpose);
             } else {
-                playAt(index, pending.start.notifyScrobbler, pending.start.startPaused,
-                       pending.explicitJump, pending.userInitiated, pending.purpose, pending.start.timingAttempt);
+                startAt(index, pending.start, pending.explicitJump, pending.userInitiated, pending.purpose);
             }
             break;
         }
@@ -3408,7 +3464,7 @@ void PlayerCore::handleStopAfterDeadlineWakeup()
         scheduleStopAfterDeadlineWakeup();
         return;
     }
-    m_backend->pause();
+    pause();
     disarmStopAfter(/*restoreGaplessPreparation=*/false);
     emit stopAfterTriggered();
 }
@@ -4368,7 +4424,7 @@ void PlayerCore::stageExistingAutoNext(const AutoNext &next)
         emit currentTrackChanged(m_currentTrack, /*notifyScrobbler=*/false);
         if (extension) {
             m_startUserInitiated = false;
-            playCurrent(false, true, /*stagedStart=*/true);
+            playCurrent({false, true, /*stagedStart=*/true});
         } else {
             m_activeSource = localSource(QUrl::fromLocalFile(candidatePath));
             m_sessionTracker->stage(candidate, m_activeSource, false, ++m_playbackSessionGeneration);
@@ -4508,7 +4564,7 @@ void PlayerCore::onPreparedTrackStarted()
         emit extensionTrackMetadataBackfilled(m_currentTrack);
     }
     if (triggered) {
-        m_backend->pause();
+        pause();
         disarmStopAfter(/*restoreGaplessPreparation=*/true);
         emit stopAfterTriggered();
         return;

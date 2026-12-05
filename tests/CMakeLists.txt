@@ -135,7 +135,7 @@ set_tests_properties(test_agent_drive_navigation PROPERTIES TIMEOUT 45)
 add_test(NAME test_startup_probe COMMAND "${Python3_EXECUTABLE}" -IB
     ${CMAKE_CURRENT_SOURCE_DIR}/check_startup_probe.py ${CMAKE_BINARY_DIR})
 set_tests_properties(test_startup_probe PROPERTIES TIMEOUT 120)
-foreach(mode IN ITEMS boot-only quit-during-retirement exclusive)
+foreach(mode IN ITEMS boot-only boot-mid boot-paused-zero quit-during-retirement exclusive)
     add_test(NAME test_extension_switch_${mode} COMMAND "${Python3_EXECUTABLE}" -IB
         "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_switch_stall.py" "${CMAKE_BINARY_DIR}" "--${mode}")
 endforeach()

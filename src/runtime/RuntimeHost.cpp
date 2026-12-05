@@ -65,7 +65,6 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
 {
     CommandReply result{request, publisher.queueRevision(), Async::Status::Ok, {}};
     auto *player = core.player();
-    auto *backend = core.backend();
     auto *output = core.outputController();
     using Kind = CoreCommand::Kind;
     if (command.kind == Kind::PlayAt && !publisher.accepts(command.row)) {
@@ -101,7 +100,7 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
     }
     switch (command.kind) {
     case Kind::Play: player->play(); break;
-    case Kind::Pause: backend->pause(); break;
+    case Kind::Pause: player->pause(); break;
     case Kind::TogglePlayPause: player->togglePlayPause(); break;
     case Kind::Stop: player->stop(); break;
     case Kind::Next: player->next(); break;

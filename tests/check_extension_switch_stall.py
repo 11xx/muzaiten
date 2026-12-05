@@ -1,11 +1,12 @@
 """Exercise extension source switches while an earlier gateway body is held."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -121,6 +122,11 @@ class Gateway(BaseHTTPRequestHandler):
         self.end_headers()
         if not body:
             return
+        if getattr(self.server, "slow_restore", False):
+            self.wfile.write(data[:65536])
+            self.wfile.flush()
+            time.sleep(.8)
+            data = data[65536:]
         if held:
             prefix = int(os.getenv("MUZAITEN_SWITCH_STALL_PREFIX", "131072"))
             self.wfile.write(data[:prefix])
@@ -183,6 +189,52 @@ def desktop(env, trace):
                     host.wait()
 
 
+def started_sessions(state):
+    log = state / "events.jsonl"
+    if not log.exists():
+        return set()
+    events = (json.loads(line)["data"] for line in log.read_text().splitlines())
+    return {event["session"] for event in events if event.get("kind") == "started"}
+
+
+def check_restored(env, trace, saved_elapsed, state, received):
+    with desktop(env, trace) as restored:
+        ctl(env, "startup", "--wait", "runtime_ready", timeout=7)
+
+        def preroll():
+            plays = ctl(env, "playback-timing")["plays"]
+            if plays and any(row["stage"] == "preroll" and row["ok"] for row in plays[0]["rows"]):
+                return plays[0]["correlation"]
+        boot = until(preroll, "restored occurrence preroll", 12)
+        # Observe settlement, including a deferred seek or a second resolve.
+        deadline = time.monotonic() + 1.3
+        while time.monotonic() < deadline:
+            status = ctl(env, "status")
+            assert status["playback"]["state"] == "paused", (saved_elapsed, status["playback"])
+            time.sleep(.05)
+        elapsed = status["playback"]["elapsed"]
+        assert abs(elapsed - saved_elapsed) < .5, (elapsed, saved_elapsed)
+        play, = ctl(env, "playback-timing")["plays"]
+        rows = [r["stage"] for r in play["rows"] if r["process"] == "host"]
+        assert play["correlation"] == boot and rows.count("play-request") == 1, rows
+        assert not {"resume-request", "first-audio-rendered", "durable-start-submitted",
+                    "durable-start-committed"}.intersection(rows), rows
+        assert started_sessions(state) == received
+        ctl(env, "play")
+        ctl(env, "playback-timing", "--correlation", boot, "--wait", "first-audio-rendered",
+            "--timeout", "10000", timeout=12)
+        rows = stages(env, boot)
+        assert rows["preroll"]["ms"] <= rows["resume-request"]["ms"] < rows["first-audio-rendered"]["ms"]
+        assert rows["durable-start-committed"]["ok"]
+        assert rows["durable-start-committed"]["ms"] <= rows["first-audio-rendered"]["ms"]
+        until(lambda: len(started_sessions(state) - received) == 1, "one provider start after Play")
+        until(lambda: ctl(env, "status")["playback"]["elapsed"] > elapsed + .5, "resumed position")
+        assert len(ctl(env, "playback-timing")["plays"]) == 1
+        ctl(env, "quit", "--wait")
+        assert restored.wait(5) == 0
+        print(f"Restored at {elapsed}s, paused, one attempt and one provider start after Play.")
+
+
 def main():
     with TemporaryDirectory() as temporary, ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as gateway:
         root = Path(temporary)
@@ -200,12 +252,11 @@ def main():
         env = dict(os.environ, MUZAITEN_STATE_ROOT=str(root / "profile"),
                    MUZAITEN_EXTENSIONS_PATH=str(root), MUZAITEN_AUDIO_SINK="fakesink",
                    MUZAITEN_PLAYBACK_TIMING="1", MUZAITEN_REFUSE_SECOND_INSTANCE="1")
-        desktop_env = dict(env, LD_PRELOAD=str(slow_state_library(root)))
+        boot = any(mode in sys.argv for mode in ("--boot-only", "--boot-mid", "--boot-paused-zero"))
+        desktop_env = env if boot else dict(env, LD_PRELOAD=str(slow_state_library(root)))
         quitting = "--quit-during-retirement" in sys.argv
         if quitting:
             desktop_env["MUZAITEN_TEST_SHORT_RETIREMENT"] = "1"
-        if "--boot-only" in sys.argv:
-            desktop_env = env
         trace = root / "desktop.log"
         if "--exclusive" in sys.argv:
             exclusive_env = dict(os.environ, LD_PRELOAD=desktop_env["LD_PRELOAD"],
@@ -233,29 +284,36 @@ def main():
                 until(state.exists, "fixture state directory")
                 (state / "fixture-http").write_text(str(gateway.server_port))
 
-                if "--boot-only" in sys.argv:
+                if boot:
                     attempt = ctl(env, "play-extension", EXT, "native-http")["correlation"]
                     until(lambda: stages(env, attempt).get("first-audio-rendered", {}).get("ok"), "initial render")
-                    until(lambda: ctl(env, "status")["playback"]["elapsed"] >= 1, "position to restore")
-                    ctl(env, "pause")
-                    until(lambda: ctl(env, "status")["playback"]["state"] == "paused", "saved pause")
+                    if "--boot-mid" in sys.argv:
+                        ctl(env, "seek", "16")
+                        until(lambda: ctl(env, "status")["playback"]["elapsed"] >= 16, "mid-track position")
+                        ctl(env, "pause")
+                        until(lambda: ctl(env, "status")["playback"]["state"] == "paused", "saved pause")
+                    elif "--boot-paused-zero" in sys.argv:
+                        ctl(env, "pause")
+                        ctl(env, "seek", "0")
+                        until(lambda: ctl(env, "status")["playback"]["elapsed"] == 0, "zero position")
+                    status = ctl(env, "status")
+                    saved_elapsed = status["playback"]["elapsed"]
+                    if "--boot-mid" not in sys.argv:
+                        assert saved_elapsed < 1, saved_elapsed
+                    until(lambda: len(started_sessions(state)) == 1, "original provider start")
                     ctl(env, "quit", "--wait")
                     assert host.wait(5) == 0
-                    with desktop(env, trace) as restored:
-                        until(lambda: ctl(env, "instance", optional=True).get("startup_complete"), "restored desktop", 15)
-                        def paused_preroll():
-                            plays = ctl(env, "playback-timing", "--last")["plays"]
-                            if plays and any(row["stage"] == "preroll" and row["ok"] for row in plays[0]["rows"]):
-                                return plays[0]["correlation"]
-                        boot = until(paused_preroll, "restored occurrence preroll", 12)
-                        assert ctl(env, "status")["playback"]["state"] == "paused", "restored preroll must report paused"
-                        assert "first-audio-rendered" not in stages(env, boot), stages(env, boot)
-                        ctl(env, "play")
-                        rows = until(lambda: (r if (r := stages(env, boot)).get("first-audio-rendered", {}).get("ok")
-                                              else None), "first rendered audio after resume")
-                        assert rows["preroll"]["ms"] <= rows["resume-request"]["ms"] < rows["first-audio-rendered"]["ms"]
-                        ctl(env, "quit", "--wait")
-                        assert restored.wait(5) == 0
+                    with closing(sqlite3.connect(state.parents[1] / "state.sqlite")) as db:
+                        record, = db.execute("SELECT value FROM settings WHERE key='playback.state'").fetchone()
+                    saved = json.loads(record)
+                    assert saved["state"] == ("playing" if "--boot-only" in sys.argv and "--boot-mid" not in sys.argv
+                                              else "paused"), saved
+                    saved_position = int(saved["positionMs"]) / 1000
+                    if "--boot-paused-zero" in sys.argv:
+                        assert saved_position == 0, saved
+                    assert abs(saved_position - saved_elapsed) < .5, saved
+                    gateway.slow_restore = "--boot-mid" in sys.argv
+                    check_restored(env, trace, saved_position, state, started_sessions(state))
                     return
 
                 first = ctl(env, "play-extension", EXT, "native-delayed")["correlation"]

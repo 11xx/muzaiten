@@ -133,9 +133,10 @@ void PlaybackSessionTracker::begin(const QString &gaplessFrom)
     emitEvent(PlaybackSessionEvent::Kind::Started);
 }
 
-PlaybackSessionEvent PlaybackSessionTracker::prepareDurableStart()
+PlaybackSessionEvent PlaybackSessionTracker::prepareDurableStart(bool userResume)
 {
     Q_ASSERT(m_staged && !m_started);
+    if (userResume) m_event.userInitiated = true;
     m_admitting = true;
     m_started = true;
     m_event.sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -364,7 +365,7 @@ void PlaybackSessionTracker::seek(qint64 fromMs, qint64 toMs)
     m_event.positionMs = toMs;
     m_lastPosition = toMs;
     m_clock.start();
-    if (m_started && !m_outputSwitch) emitEvent(PlaybackSessionEvent::Kind::Seeked);
+    if (m_started && !m_admitting && !m_outputSwitch) emitEvent(PlaybackSessionEvent::Kind::Seeked);
 }
 
 void PlaybackSessionTracker::end(PlaybackSessionEvent::EndReason reason, const QString &error)

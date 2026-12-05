@@ -109,7 +109,7 @@ void PlaybackStateKeeper::schedule(bool immediate, int delayMs)
 void PlaybackStateKeeper::save(bool force)
 {
     if (!m_restored || m_stopping || (!m_savePosition && !m_restoreState)) return;
-    const qint64 sourcePosition = m_resume ? m_resume->positionMs : m_backend.position();
+    const qint64 sourcePosition = m_resume ? m_resume->positionMs : m_backend.resumePosition();
     const qint64 position = m_savePosition ? std::max<qint64>(0, sourcePosition) : 0;
     const QString name = m_resume ? (m_resume->playing ? QStringLiteral("playing") : QStringLiteral("paused"))
                                  : stateName(m_backend.state());
@@ -140,7 +140,8 @@ void PlaybackStateKeeper::restore()
     const QString state = root.value(QStringLiteral("state")).toString();
     if (index < 0 || index >= m_player.queue().size() || path.isEmpty() || m_player.queue().at(index).path != path
         || (state != QStringLiteral("playing") && state != QStringLiteral("paused"))) return;
-    resumeAt(index, root.value(QStringLiteral("positionMs")).toString().toLongLong(), state == QStringLiteral("playing"));
+    const bool playing = state == QStringLiteral("playing") && !m_player.queue().at(index).hasServiceSource();
+    resumeAt(index, root.value(QStringLiteral("positionMs")).toString().toLongLong(), playing);
 }
 
 void PlaybackStateKeeper::invalidateResume() { ++m_resumeGeneration; m_resume.reset(); }
@@ -167,7 +168,8 @@ void PlaybackStateKeeper::resumeAt(int queueIndex, qint64 positionMs, bool playi
     m_resume = ResumeIntent{queueIndex, row.path, row.queueOccurrenceId, positionMs, playing, settleDelayMs,
                             generation, ResumePhase::PendingStart};
     m_issuingResume = true;
-    m_player.playAt(queueIndex, false, !playing);
+    if (row.hasServiceSource() && !playing) m_player.restoreServicePaused(queueIndex, positionMs);
+    else m_player.playAt(queueIndex, false, !playing);
     if (m_player.pendingDsdTakeoverRequest()) {
         m_player.setPendingDsdResumePosition(positionMs, /*seekOnResolve=*/false);
     }
@@ -187,7 +189,7 @@ void PlaybackStateKeeper::settleResume(const ResumeIntent &intent)
         const auto settled = *m_resume;
         m_resume.reset();
         if (settled.positionMs > 0) {
-            m_player.seekTo(settled.positionMs);
+            if (!m_player.currentTrack().hasServiceSource() || settled.playing) m_player.seekTo(settled.positionMs);
             emit positionRestored(settled.positionMs);
         }
         const bool actuallyPlaying = settled.playing && m_backend.state() == PlaybackBackend::State::Playing;

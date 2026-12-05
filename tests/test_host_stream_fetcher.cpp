@@ -96,6 +96,9 @@ struct TrackedResolver final : MediaResolver {
     int bitrateKbps = 0;
     qint64 durationMs = 0;
     bool requireAdmission = false;
+    bool holdAdmission = false;
+    AdmissionDone admission;
+    int admissions = 0;
     int resolutions = 0;
     int activeReads = 0;
     int totalBegunReads = 0;
@@ -166,7 +169,12 @@ struct TrackedResolver final : MediaResolver {
     }
 
     bool requiresPlaybackAdmission(const Track &) const override { return requireAdmission; }
-    void admitPlayback(const PlaybackSessionEvent &, AdmissionDone done) override { done(true, {}); }
+    void admitPlayback(const PlaybackSessionEvent &, AdmissionDone done) override
+    {
+        ++admissions;
+        if (holdAdmission) admission = std::move(done);
+        else done(true, {});
+    }
 };
 
 } // namespace
@@ -441,8 +449,19 @@ private slots:
         QTRY_COMPARE(resolver.activeReads, 0);
     }
 
+    void bootPrefetchIsConsumedOrReleasedByPlay_data()
+    {
+        QTest::addColumn<bool>("sameTrack");
+        QTest::addColumn<bool>("restorePaused");
+        QTest::newRow("play current") << true << false;
+        QTest::newRow("play other") << false << false;
+        QTest::newRow("restore paused") << true << true;
+    }
+
     void bootPrefetchIsConsumedOrReleasedByPlay()
     {
+        QFETCH(bool, sameTrack);
+        QFETCH(bool, restorePaused);
         const QByteArray wav = makeToneWavBytes(440.0, 20000);
         QTcpServer server;
         QVERIFY(server.listen(QHostAddress::LocalHost));
@@ -466,43 +485,63 @@ private slots:
             track.path = MediaRef{u"example.fetcher"_s, std::move(item)}.toUri();
             return track;
         };
-        for (const bool sameTrack : {true, false}) {
-            TrackedResolver resolver;
-            resolver.currentUrl = url;
-            resolver.bitrateKbps = 128;
-            resolver.durationMs = 20000;
-            resolver.allowBootRoute = true;
-            auto *backend = new GStreamerPlaybackBackend;
-            backend->setStreamFetcherModeOverride(StreamFetcherMode::Host);
-            PlayerCore player(backend);
-            player.setMediaResolver(&resolver);
-            const Track first = makeTrack(u"one"_s);
-            const Track other = makeTrack(u"other"_s);
-            if (sameTrack) player.resetQueue({first}, 0);
-            else player.resetQueue({first, other}, 0);
-            player.presentTrack(player.queue().at(0));
-            player.armBootPrefetchForRestoredCurrent();
-            QTRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 1, 3000);
-            QCOMPARE(resolver.purposes.at(0), ResolvePurpose::Prefetch);
-            QTRY_VERIFY_WITH_TIMEOUT(backend->preparedServiceOpeningUsable(url), 3000);
-            const int before = requests;
-            QElapsedTimer elapsed;
-            elapsed.start();
+        TrackedResolver resolver;
+        resolver.currentUrl = url;
+        resolver.bitrateKbps = 128;
+        resolver.durationMs = 20000;
+        resolver.allowBootRoute = true;
+        resolver.requireAdmission = restorePaused;
+        resolver.holdAdmission = restorePaused;
+        auto *backend = new GStreamerPlaybackBackend;
+        backend->setStreamFetcherModeOverride(StreamFetcherMode::Host);
+        PlayerCore player(backend);
+        player.setMediaResolver(&resolver);
+        const Track first = makeTrack(u"one"_s);
+        const Track other = makeTrack(u"other"_s);
+        if (sameTrack) player.resetQueue({first}, 0);
+        else player.resetQueue({first, other}, 0);
+        player.presentTrack(player.queue().at(0));
+        player.armBootPrefetchForRestoredCurrent();
+        QTRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 1, 3000);
+        QCOMPARE(resolver.purposes.at(0), ResolvePurpose::Prefetch);
+        QTRY_VERIFY_WITH_TIMEOUT(backend->preparedServiceOpeningUsable(url), 3000);
+        const int before = requests;
+        QElapsedTimer elapsed;
+        elapsed.start();
+        if (restorePaused) {
+            player.restoreServicePaused(0, 3000);
+            QTRY_COMPARE(backend->state(), PlaybackBackend::State::Paused);
+            QTRY_COMPARE(backend->position(), 3000);
+            QCOMPARE(resolver.admissions, 0);
+            QCOMPARE(requests, before);
+            player.play();
+            player.play();
+            QCOMPARE(resolver.admissions, 1);
+            QVERIFY(resolver.admission);
+            QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
+            player.pause();
+            resolver.admission(true, {});
+            QCOMPARE(backend->state(), PlaybackBackend::State::Paused);
+            player.play();
+            QTRY_VERIFY_WITH_TIMEOUT(backend->position() > 3100, 3000);
+            QCOMPARE(resolver.admissions, 1);
+        } else {
             player.playAt(sameTrack ? 0 : 1);
             QVERIFY2(elapsed.elapsed() < 300, "An idle prefetch delayed an explicit play");
-            if (sameTrack) {
-                QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 100, 3000);
-                QCOMPARE(resolver.resolutions, 1);
-                QCOMPARE(requests, before);
-            } else {
-                QTRY_VERIFY_WITH_TIMEOUT(resolver.resolutions >= 2, 3000);
-                QCOMPARE(resolver.purposes.at(1), ResolvePurpose::Play);
-                QVERIFY(resolver.releasedLeases.contains(u"lease-1"_s));
-                QTRY_VERIFY_WITH_TIMEOUT(requests > before, 3000);
-            }
-            player.stop();
-            QTRY_COMPARE(resolver.activeReads, 0);
         }
+        if (sameTrack) {
+            QTRY_VERIFY_WITH_TIMEOUT(backend->position() >= 100, 3000);
+            QCOMPARE(resolver.resolutions, 1);
+            // The explicit Pause releases the sink, so its next Play reopens the same lease.
+            QCOMPARE(requests, before + (restorePaused ? 1 : 0));
+        } else {
+            QTRY_VERIFY_WITH_TIMEOUT(resolver.resolutions >= 2, 3000);
+            QCOMPARE(resolver.purposes.at(1), ResolvePurpose::Play);
+            QVERIFY(resolver.releasedLeases.contains(u"lease-1"_s));
+            QTRY_VERIFY_WITH_TIMEOUT(requests > before, 3000);
+        }
+        player.stop();
+        QTRY_COMPARE(resolver.activeReads, 0);
     }
 
     void rangedBootPrefetchCachesWholeTrackWithinBudget()

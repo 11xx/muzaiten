@@ -156,6 +156,9 @@ public:
     bool radioActive() const { return m_radioActive; }
     void setRadioActive(bool active);
 
+    void restoreServicePaused(int index, qint64 positionMs);
+    void pause();
+
     // -- transport ---------------------------------------------------------
     void playAt(int index, bool notifyScrobbler = true, bool startPaused = false,
                 bool explicitJump = false, bool userInitiated = true,
@@ -382,14 +385,23 @@ private:
     void refreshShuffleForManualPick(int previousIndex, int selectedIndex);
     void resetShuffleState();
 
+    struct ServiceStart {
+        bool notifyScrobbler;
+        bool startPaused;
+        bool stagedStart;
+        quint64 timingAttempt = 0;
+        qint64 restoredPositionMs = -1;
+    };
+    void startAt(int index, ServiceStart start, bool explicitJump, bool userInitiated, ResolvePurpose purpose);
     void consumePendingStagedStart();
-    void playCurrent(bool notifyScrobbler, bool startPaused, bool stagedStart = false,
-                     ResolvePurpose purpose = ResolvePurpose::Play, quint64 timingAttempt = 0);
+    void playCurrent(ServiceStart start, ResolvePurpose purpose = ResolvePurpose::Play);
+    void resumeActiveSource();
+    bool needsResumeAdmission() const;
     void startTrack(Track track, const QString &playbackPath, bool notifyScrobbler,
                     bool startPaused, const PlaybackStartPlan &plan, quint64 timingAttempt = 0);
     void startResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
                             bool startPaused, const PlaybackStartPlan &plan, bool stagedStart = false,
-                            const PlaybackSessionEvent *durableStart = nullptr);
+                            const PlaybackSessionEvent *durableStart = nullptr, qint64 restoredPositionMs = -1);
     struct ResolvedMetadataUpdate {
         bool rowChanged = false;
         bool metadataBackfilled = false;
@@ -397,8 +409,8 @@ private:
     ResolvedMetadataUpdate applySourceMetadata(Track &track, const PlayableSource &source,
                                                bool isPlayingRow = true) const;
     ResolvedMetadataUpdate applyResolvedSourceMetadata(const PlayableSource &source);
-    void admitResolvedTrack(Track track, PlayableSource source, bool notifyScrobbler,
-                            bool startPaused, bool stagedStart, quint64 generation);
+    void admitResolvedTrack(Track track, PlayableSource source, ServiceStart start, quint64 generation,
+                            bool resume = false);
     void clearPlaybackStall();
     void cancelMediaResolution();
     void releaseActiveLease();
@@ -490,14 +502,9 @@ private:
     PlayableSource m_bootSource;
     bool m_bootPrefetchEligible = false;
     bool m_currentFirstAudioRendered = false;
+    std::optional<bool> m_resumeAfterAdmission;
     bool m_startInProgress = false;
     quint64 m_firstAudioAttempt = 0;
-    struct ServiceStart {
-        bool notifyScrobbler;
-        bool startPaused;
-        bool stagedStart;
-        quint64 timingAttempt = 0;
-    };
     struct RouteWait {
         enum class Kind { PlayAt, PlayCurrent, AutoNext, StagedAutoNext, PreviousLinear, PreviousShuffle, NextLinear };
         QString occurrenceId;

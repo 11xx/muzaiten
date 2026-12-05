@@ -1065,6 +1065,7 @@ void GStreamerPlaybackBackend::startHostFetch(const QString &uri, bool restoring
         {
             QMutexLocker locker(&m_mutex);
             m_hostSession = std::exchange(m_preparedSession, nullptr);
+            m_hostSession->setAllowSequentialForwardSkip(restoringPosition);
         }
         m_preparedSessionUrl = QUrl{};
         m_preparedOpeningSignaled = false;

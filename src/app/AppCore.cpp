@@ -2267,7 +2267,7 @@ void AppCore::setupMprisWiring()
     });
     connect(m_mpris, &MprisService::repeatModeRequested, m_player, &PlayerCore::setRepeatMode);
     connect(m_mpris, &MprisService::shuffleModeRequested, m_player, &PlayerCore::setShuffleMode);
-    connect(m_mpris, &MprisService::pauseRequested, m_playback, &PlaybackBackend::pause);
+    connect(m_mpris, &MprisService::pauseRequested, m_player, &PlayerCore::pause);
     connect(m_mpris, &MprisService::playPauseRequested, m_player, &PlayerCore::togglePlayPause);
     connect(m_mpris, &MprisService::stopRequested, this, [this, externalTransport] {
         externalTransport(); m_player->stop();
@@ -7489,7 +7489,7 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         return status();
     }
     if (command == QLatin1String("pause")) {
-        m_playback->pause();
+        m_player->pause();
         return status();
     }
     if (command == QLatin1String("play-pause")) {

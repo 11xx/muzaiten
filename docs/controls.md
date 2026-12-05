@@ -58,8 +58,9 @@ Tab still reaches them.
 
 Muted extension rows show their waiting reason on hover. When playback waits
 for accounts to load, the queue cursor and the play-next range stay in place.
-A saved playback position and its playing or paused state resume when the
-required account storage is ready.
+On startup, a restored service track waits for its account, then prerolls
+paused at the saved position. Press Play to listen and start its provider
+playback session. Local files restore their saved playing or paused state.
 
 ## Context menus
 

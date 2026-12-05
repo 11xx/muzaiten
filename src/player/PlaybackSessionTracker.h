@@ -24,7 +24,7 @@ public:
     // in-place lease revalidation without resetting rendered progress or
     // emitting spurious seeks.
     void beginOutputSwitch(qint64 positionMs);
-    PlaybackSessionEvent prepareDurableStart();
+    PlaybackSessionEvent prepareDurableStart(bool userResume = false);
     void publishDurableStart(const PlaybackSessionEvent &event);
     void discardDurableStart(const QString &sessionId = {});
     void settleAdmittedStart(const PlaybackSessionEvent &started, PlaybackSessionEvent::EndReason reason,

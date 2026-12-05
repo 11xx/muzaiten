@@ -13,7 +13,7 @@ PlaybackResumeDialog::PlaybackResumeDialog(QWidget *parent)
 
     auto *layout = new QVBoxLayout(this);
     auto *description = new QLabel(QStringLiteral(
-        "Persist the current playback position and restore the last playback state on restart."));
+        "Restore the saved position on restart. Service tracks wait for Play. Local files can resume playing."));
     description->setWordWrap(true);
     layout->addWidget(description);
 

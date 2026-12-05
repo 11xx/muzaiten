@@ -942,8 +942,10 @@ revalidation sets the position for the replacement stream.
 
 The report's `lease` is a host-generated correlation stable for the session.
 Lease control uses the helper's separate live token. For reportable playback
-the `started` event is the durable admission to open the source. It begins
-with zero rendered progress. The host reports only an extension's own media.
+the host commits `started` before starting the transport. A service track
+restored on launch can open and preroll paused at its saved position. Its
+first Play requires durable admission before the transport resumes. The
+start event carries zero rendered progress. The host reports only an extension's own media.
 Kinds are `started`, `paused`,
 `resumed`, `seeked`, `stall_started`, `stall_ended`, `progress` and `ended`
 (including `reason: "resolve_failed"` for terminal resolution failures and
