@@ -1238,7 +1238,7 @@ private slots:
         Track track;
         track.path = m_stateRoot.filePath(QStringLiteral("queued-resume.wav"));
         track.durationMs = 120000;
-        QVERIFY(writeSilentWav(track.path));
+        QVERIFY(writeSilentWav(track.path, 20));
         core.player()->resetQueue({track}, 0);
         core.player()->playAt(0);
         QTRY_COMPARE_WITH_TIMEOUT(core.backend()->state(), PlaybackBackend::State::Playing, 5000);
