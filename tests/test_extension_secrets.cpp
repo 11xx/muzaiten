@@ -1311,8 +1311,7 @@ private slots:
             auto result = std::make_shared<std::optional<SecretResult>>();
             fixture.host()->nativeSecrets().request(first, fingerprint, ref.id, name, ExtensionSecrets::Operation::Get,
                 {}, QDeadlineTimer(1000), [] { return true; }, [result](SecretResult observed, QByteArrayView) { *result = observed; });
-            QTest::qWaitFor([result] { return result->has_value(); }, 2000);
-            return result->value_or(SecretResult::Unavailable);
+            return QTest::qWaitFor([result] { return result->has_value(); }, 2000) ? **result : SecretResult::Unavailable;
         };
         QCOMPARE(readSlot(original, slot), SecretResult::Ok);
         QCOMPARE(fixture.run({{u"op"_s, u"replace"_s}}), u"opening"_s);
@@ -1376,8 +1375,7 @@ private slots:
             host.nativeSecrets().request(first, fp, id, slot, op,
                 op == ExtensionSecrets::Operation::Put ? QByteArray("test") : QByteArray{}, QDeadlineTimer(1000),
                 [] { return true; }, [result](SecretResult observed, QByteArrayView) { *result = observed; });
-            QTest::qWaitFor([result] { return result->has_value(); }, 2000);
-            return result->value_or(SecretResult::Unavailable);
+            return QTest::qWaitFor([result] { return result->has_value(); }, 2000) ? **result : SecretResult::Unavailable;
         };
         QCOMPARE(access(retired, ExtensionSecrets::Operation::Put), SecretResult::Ok);
         QCOMPARE(access(active, ExtensionSecrets::Operation::Put), SecretResult::Ok);

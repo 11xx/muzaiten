@@ -160,10 +160,11 @@ def main():
             expected = spec.get("expect")
             trace("session-checked", tag=spec.get("tag", ""),
                   matches=bootstrap_secret is not None and expected is not None and bootstrap_secret == VALUES.get(expected))
-            if expected is not None and bootstrap_secret != VALUES.get(expected):
-                result(action, "unexpected-value")
-            elif bootstrap_secret is None:
+            if bootstrap_secret is None:
+                trace("sign-in-required", tag=spec.get("tag", ""))
                 fail_wire(wire, scope, "needs_sign_in")
+            elif expected is not None and bootstrap_secret != VALUES.get(expected):
+                result(action, "unexpected-value")
             else:
                 result(action, "loaded")
         elif op in ("replace", "reopen"):

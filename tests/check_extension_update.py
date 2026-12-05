@@ -96,6 +96,7 @@ def check(case):
         action(op="delete", slot="credential")
         wait_for(lambda: any(e["event"] == "session-deleted" for e in events()))
         action(op="use-secret", expect="first", tag="expired")
+        wait_for(lambda: any(e["event"] == "sign-in-required" and e["tag"] == "expired" for e in events()))
         wait_for(lambda: status()["state"] == "needs-sign-in")
         assert status()["last_error"] == "needs_sign_in"
         quit_and_verify(env, host)

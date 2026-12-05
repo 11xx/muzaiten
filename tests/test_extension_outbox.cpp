@@ -656,6 +656,11 @@ void ExtensionOutboxTest::migrateFingerprintPreservesConnectionIdAndBumpsGenerat
     QCOMPARE(migrated->rows.first().status.ref.id, origRef.id);
     QCOMPARE(migrated->rows.first().status.ref.generation, 2);
     QCOMPARE(migrated->rows.first().fingerprint, QByteArray("new-fp-hash"));
+    QCOMPARE(migrated->rows.first().credentialFingerprint, openOp.fingerprint);
+    QCOMPARE(runConn(openOp)->code, QStringLiteral("stale_connection"));
+    openOp.fingerprint = migrateOp.newFingerprint;
+    openOp.accountHash = QByteArray("different-account");
+    QCOMPARE(runConn(openOp)->code, QStringLiteral("stale_connection"));
     QVERIFY(!migrated->rows.first().status.retired);
 
     // Replaying with stale generation/old fingerprint is cleanly rejected.
