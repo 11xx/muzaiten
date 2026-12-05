@@ -28,18 +28,18 @@ The new grant takes effect on a fresh helper session.
 The same controls are available through the running instance:
 
 ```sh
-muzaitenctl extensions list
-muzaitenctl extensions status example.provider
-muzaitenctl extensions enable example.provider --grant connections --grant work.status
-muzaitenctl extensions connect example.provider
-muzaitenctl extensions invoke example.provider favorites
-muzaitenctl extensions disable example.provider
+muzaiten extensions list
+muzaiten extensions status example.provider
+muzaiten extensions enable example.provider --grant connections --grant work.status
+muzaiten extensions connect example.provider
+muzaiten extensions invoke example.provider favorites
+muzaiten extensions disable example.provider
 ```
 
 If reports remain pending, disabling needs an explicit acknowledgement:
 
 ```sh
-muzaitenctl extensions disable example.provider --acknowledge-backlog
+muzaiten extensions disable example.provider --acknowledge-backlog
 ```
 
 Acknowledgement permits disabling; it does not delete the backlog. Listing
@@ -54,7 +54,7 @@ unresolved work visible. The CLI equivalent uses the ID and generation from
 `extensions status`.
 
 ```sh
-muzaitenctl extensions remove-connection <extension-id> <connection> <generation>
+muzaiten extensions remove-connection <extension-id> <connection> <generation>
 ```
 
 A connected helper can report active work, pending work, unknown upstream
@@ -119,7 +119,7 @@ Echo the `connection` and `generation` at the top level. Return a `kind`
 equal to the declared outcome and a `binding` object echoing the action,
 route serial and subject from the request. A message outcome also returns `text`. A queue outcome
 uses the already checked subject. Invocation through the Extensions menu
-or `muzaitenctl extensions invoke` uses the v1 action contract.
+or `muzaiten extensions invoke` uses the v1 action contract.
 
 ## Sign in
 
@@ -168,7 +168,7 @@ while Muzaiten waits for the replacement stream.
 
 Under Best, a helper can grant a playable stream whose quality it cannot
 verify. The track information panel, the playing queue entry's Properties
-and `muzaitenctl status` show **Quality unverified**. Under Strict, Muzaiten
+and `muzaiten status` show **Quality unverified**. Under Strict, Muzaiten
 refuses that stream and releases its lease, even if the helper reports
 properties matching the request.
 

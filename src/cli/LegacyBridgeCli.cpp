@@ -48,8 +48,8 @@ int runRelink(const QString &verb, QStringList arguments, bool json, const std::
     const bool includeDiffering = arguments == QStringList{QStringLiteral("--include-differing")};
     const bool compatibleOnly = arguments == QStringList{QStringLiteral("--compatible-only")};
     if ((!arguments.isEmpty() && !includeDiffering && !compatibleOnly) || (confirm && digest.isEmpty())) {
-        QTextStream(stderr) << "Usage: muzaitenctl [--json] legacy-bridge relink-preview [--compatible-only|--include-differing]\n"
-            << "       muzaitenctl [--json] legacy-bridge relink-confirm REVIEW_DIGEST [--include-differing]\n";
+        QTextStream(stderr) << "Usage: muzaiten [--json] legacy-bridge relink-preview [--compatible-only|--include-differing]\n"
+            << "       muzaiten [--json] legacy-bridge relink-confirm REVIEW_DIGEST [--include-differing]\n";
         return 1;
     }
     const auto generation = StoreGeneration::process({}, StoreGeneration::DomainSelection::Enabled);
@@ -116,7 +116,7 @@ int runRelink(const QString &verb, QStringList arguments, bool json, const std::
 int runReconcileIdentities(const QStringList &arguments, bool json, const std::function<bool()> &stopped)
 {
     if (!arguments.isEmpty()) {
-        QTextStream(stderr) << "Usage: muzaitenctl [--json] legacy-bridge reconcile-identities\n";
+        QTextStream(stderr) << "Usage: muzaiten [--json] legacy-bridge reconcile-identities\n";
         return 1;
     }
     const auto generation = StoreGeneration::process({}, StoreGeneration::DomainSelection::Enabled);
@@ -197,14 +197,14 @@ int runLegacyBridge(QStringList arguments, bool json)
     }
     if (!relinking && !reconciling && !readingFacts && !inspecting && ((!preparing && !action) || arguments.size() < required || badOptions ||
             (action && (arguments.at(4) != QLatin1String("--prior") || arguments.at(5) != QLatin1String("legacy"))))) {
-        QTextStream(stderr) << "Usage: muzaitenctl [--json] legacy-bridge inspect [--scratch DIRECTORY]\n"
-            << "       muzaitenctl [--json] legacy-bridge prepare WORKSPACE OPERATION SOURCE_DIGEST [--media-root DIRECTORY]\n"
-            << "       muzaitenctl [--json] legacy-bridge confirm|rollback|resume|recover-matches WORKSPACE OPERATION SOURCE_DIGEST PREPARATION_DIGEST --prior legacy [--media-root DIRECTORY]\n"
+        QTextStream(stderr) << "Usage: muzaiten [--json] legacy-bridge inspect [--scratch DIRECTORY]\n"
+            << "       muzaiten [--json] legacy-bridge prepare WORKSPACE OPERATION SOURCE_DIGEST [--media-root DIRECTORY]\n"
+            << "       muzaiten [--json] legacy-bridge confirm|rollback|resume|recover-matches WORKSPACE OPERATION SOURCE_DIGEST PREPARATION_DIGEST --prior legacy [--media-root DIRECTORY]\n"
             << "       resume also accepts --current-source INSPECTED_SHA256 after reviewing the current legacy library\n"
-            << "       muzaitenctl [--json] legacy-bridge relink-preview [--include-differing]\n"
-            << "       muzaitenctl [--json] legacy-bridge relink-confirm REVIEW_DIGEST [--include-differing]\n"
-            << "       muzaitenctl [--json] legacy-bridge reconcile-identities\n"
-            << "       muzaitenctl [--json] legacy-bridge facts [AFTER_EVIDENCE_ID]\n";
+            << "       muzaiten [--json] legacy-bridge relink-preview [--include-differing]\n"
+            << "       muzaiten [--json] legacy-bridge relink-confirm REVIEW_DIGEST [--include-differing]\n"
+            << "       muzaiten [--json] legacy-bridge reconcile-identities\n"
+            << "       muzaiten [--json] legacy-bridge facts [AFTER_EVIDENCE_ID]\n";
         return 1;
     }
     cancelled = 0;

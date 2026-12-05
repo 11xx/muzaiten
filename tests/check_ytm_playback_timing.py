@@ -83,7 +83,7 @@ def exercise(build, manifest, directory):
     env = dict(os.environ, MUZAITEN_EXTENSIONS_PATH=str(directory), MUZAITEN_PLAYBACK_TIMING="1")
 
     def ctl(*args, optional=False):
-        result = subprocess.run([build / "muzaitenctl", "--json", *args], env=env,
+        result = subprocess.run([build / "muzaiten", "--json", *args], env=env,
                                 capture_output=True, text=True, timeout=6)
         if optional and result.returncode:
             return {}
@@ -91,7 +91,7 @@ def exercise(build, manifest, directory):
         return json.loads(result.stdout)
 
     trace = directory / "capture"
-    with trace.open("w") as stderr, subprocess.Popen([build / "muzaiten"], env=env,
+    with trace.open("w") as stderr, subprocess.Popen([build / "muzaiten", "gui"], env=env,
             stderr=stderr, stdout=subprocess.DEVNULL) as host:
         try:
             wait_for(lambda: ctl("status", optional=True), "IPC")

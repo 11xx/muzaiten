@@ -2013,11 +2013,11 @@ QString AppCore::featuresPath() const
 
 QString AppCore::featuresBinary()
 {
-    const QFileInfo sibling(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("muzaiten-features")));
+    const QFileInfo sibling(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("muzaiten")));
     if (sibling.exists() && sibling.isExecutable()) {
         return sibling.absoluteFilePath();
     }
-    return QStandardPaths::findExecutable(QStringLiteral("muzaiten-features"));
+    return QStandardPaths::findExecutable(QStringLiteral("muzaiten"));
 }
 
 bool AppCore::featureIndexMaintenanceRunning() const
@@ -2037,13 +2037,13 @@ void AppCore::maintainFeatureIndexes()
     }
     const QString binary = featuresBinary();
     if (binary.isEmpty()) {
-        QTextStream(stderr) << "feature index maintenance skipped: muzaiten-features was not found next to the app or on PATH\n";
+        QTextStream(stderr) << "feature index maintenance skipped: muzaiten was not found next to the app or on PATH\n";
         return;
     }
     auto *process = new QProcess(this);
     m_featureIndexProcess = process;
     process->setProgram(binary);
-    process->setArguments({QStringLiteral("indexes"), QStringLiteral("--features"), featuresPath()});
+    process->setArguments({QStringLiteral("features"), QStringLiteral("indexes"), QStringLiteral("--features"), featuresPath()});
     process->setStandardOutputFile(QProcess::nullDevice());
     connect(process, &QProcess::finished, this, [this, process](int exitCode, QProcess::ExitStatus exitStatus) {
         if (process != m_featureIndexProcess) {
@@ -2055,7 +2055,7 @@ void AppCore::maintainFeatureIndexes()
         }
         QString detail = QString::fromUtf8(process->readAllStandardError()).simplified();
         if (detail.isEmpty()) {
-            detail = exitStatus == QProcess::CrashExit ? QStringLiteral("muzaiten-features crashed")
+            detail = exitStatus == QProcess::CrashExit ? QStringLiteral("muzaiten features crashed")
                                                        : QStringLiteral("exit code %1").arg(exitCode);
         }
         finishFeatureIndexMaintenance(detail);
@@ -2178,7 +2178,7 @@ void AppCore::scheduleFeaturesProjectionMaintenance()
             }
         }
     });
-    worker->setObjectName(QStringLiteral("muzaiten-features-proj"));
+    worker->setObjectName(QStringLiteral("muzaiten-feature-proj"));
     m_featuresMaintenanceWorker = worker;
     connect(worker, &QThread::finished, this, [this, worker] {
         worker->wait();

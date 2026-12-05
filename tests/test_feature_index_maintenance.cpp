@@ -82,7 +82,7 @@ bool writeStoreWithoutIndex(const QString &path)
         });
 }
 
-// A stand-in for muzaiten-features on PATH. Each run appends its arguments to
+// A stand-in for muzaiten on PATH. Each run appends its arguments to
 // calls.log, then waits while `<command>.gate` exists. A refresh ends with an
 // empty terminal result.
 class FakeFeaturesHelper final {
@@ -96,7 +96,7 @@ public:
 
     bool install()
     {
-        const QString binary = QDir(root).filePath(QStringLiteral("muzaiten-features"));
+        const QString binary = QDir(root).filePath(QStringLiteral("muzaiten"));
         const QByteArray script = R"PY(#!/usr/bin/env python3
 import json
 import pathlib
@@ -107,9 +107,9 @@ root = pathlib.Path(__file__).resolve().parent
 args = sys.argv[1:]
 with open(root / "calls.log", "a") as log:
     log.write(json.dumps(args) + "\n")
-while (root / (args[0] + ".gate")).exists():
+while (root / (args[1] + ".gate")).exists():
     time.sleep(0.01)
-if args[0] == "refresh":
+if args[1] == "refresh":
     print(json.dumps({"event": "result", "result": {"scanned": 0}}), flush=True)
 )PY";
         if (!QDir().mkpath(root) || !writeFile(binary, script)
@@ -152,7 +152,7 @@ if args[0] == "refresh":
     {
         int total = 0;
         for (const QStringList &args : calls()) {
-            total += !args.isEmpty() && args.first() == command;
+            total += args.size() > 1 && args.first() == QStringLiteral("features") && args.at(1) == command;
         }
         return total;
     }
@@ -172,7 +172,7 @@ void settle(RuntimeFixture &runtime)
 } // namespace
 
 // The app adds a store's missing indexes once per launch, in the background,
-// through `muzaiten-features indexes`, unless an analysis run (which creates
+// through `muzaiten features indexes`, unless an analysis run (which creates
 // them itself) is active.
 class FeatureIndexMaintenanceTest final : public QObject {
     Q_OBJECT
@@ -206,7 +206,7 @@ private slots:
         AppCore &core = runtime.core();
         QTRY_COMPARE(helper.count(QStringLiteral("indexes")), 1);
         QCOMPARE(helper.calls().first(),
-                 (QStringList{QStringLiteral("indexes"), QStringLiteral("--features"), core.featuresPath()}));
+                 (QStringList{QStringLiteral("features"), QStringLiteral("indexes"), QStringLiteral("--features"), core.featuresPath()}));
         QTRY_VERIFY(!core.featureIndexMaintenanceRunning());
 
         core.maintainFeatureIndexes();
@@ -297,10 +297,10 @@ private slots:
     void realHelperIndexesTheOpenConnection()
     {
         const QString root = QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT")).filePath(QStringLiteral("real-helper"));
-        const QString helper = QDir(root).filePath(QStringLiteral("muzaiten-features"));
+        const QString helper = QDir(root).filePath(QStringLiteral("muzaiten"));
         QVERIFY(QDir().mkpath(root));
-        const QString featuresBinary = qEnvironmentVariable("MUZAITEN_FEATURES_BINARY");
-        QVERIFY2(QFileInfo(featuresBinary).isExecutable(), "Set MUZAITEN_FEATURES_BINARY to the built native helper");
+        const QString featuresBinary = qEnvironmentVariable("MUZAITEN_BINARY");
+        QVERIFY2(QFileInfo(featuresBinary).isExecutable(), "Set MUZAITEN_BINARY to the built native helper");
         QVERIFY(QFile::link(featuresBinary, helper));
         const QByteArray savedPath = qgetenv("PATH");
         qputenv("PATH", root.toUtf8() + ':' + savedPath);
@@ -313,7 +313,7 @@ private slots:
                                                  " file_size INTEGER, missing INTEGER, scan_error TEXT)")}));
         QVERIFY(QDir().mkpath(QFileInfo(store).absolutePath()));
         QProcess refresh;
-        refresh.start(helper, {QStringLiteral("refresh"), QStringLiteral("--library"), library,
+        refresh.start(helper, {QStringLiteral("features"), QStringLiteral("refresh"), QStringLiteral("--library"), library,
                                QStringLiteral("--features"), store, QStringLiteral("--no-semantic")});
         QVERIFY(refresh.waitForFinished(60000));
         QCOMPARE(refresh.exitCode(), 0);

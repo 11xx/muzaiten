@@ -23,6 +23,8 @@ class CliVersionTest(unittest.TestCase):
                         "-P", str(BUILD / "cmake_install.cmake")], check=True, capture_output=True)
         (BUILD / "install_local_manifest.txt").unlink(missing_ok=True)
         cls.bin = prefix / "bin"
+        assert sorted(path.name for path in cls.bin.iterdir()) == [
+            "muzaiten", "muzaiten-desktop", "muzaiten-import"]
 
     @classmethod
     def tearDownClass(cls):
@@ -69,30 +71,31 @@ class CliVersionTest(unittest.TestCase):
         self.assertEqual(app.returncode, 0, app.stderr)
         name, version = app.stdout.split()
         self.assertEqual((name, version), ("muzaiten", EXPECTED_VERSION))
-        for binary in ("muzaitenctl", "muzaiten-features"):
-            with self.subTest(binary=binary):
-                result = self.run_binary(binary, "--version")
+        for arguments, label in ((("--version",), "muzaiten"),
+                                 (("features", "--version"), "muzaiten features")):
+            with self.subTest(arguments=arguments):
+                result = self.run_binary("muzaiten", *arguments)
                 self.assertEqual((result.returncode, result.stdout, result.stderr),
-                                 (0, f"{binary} {version}\n", ""))
+                                 (0, f"{label} {version}\n", ""))
                 self.assertEqual(self.accepted(), 0)
                 self.assertEqual(self.entries(), before)
 
     def test_ordinary_commands_are_unchanged(self):
-        result = self.run_binary("muzaitenctl", "--help")
+        result = self.run_binary("muzaiten", "--help")
         self.assertEqual(result.returncode, 0)
         self.assertIn("--version", result.stderr)
-        self.assertEqual(self.run_binary("muzaitenctl").returncode, 1)
-        result = self.run_binary("muzaiten-features", "--help")
+        self.assertEqual(self.run_binary("muzaiten").returncode, 0)
+        result = self.run_binary("muzaiten", "features", "--help")
         self.assertEqual(result.returncode, 0)
-        self.assertIn("muzaiten-features --version", result.stderr)
-        self.assertEqual(self.run_binary("muzaiten-features").returncode, 2)
-        result = self.run_binary("muzaiten-features", "--versions")
+        self.assertIn("muzaiten features --version", result.stderr)
+        self.assertEqual(self.run_binary("muzaiten", "features").returncode, 2)
+        result = self.run_binary("muzaiten", "features", "--versions")
         self.assertEqual((result.returncode, result.stderr),
-                         (2, 'muzaiten-features: unknown command "--versions"\n'))
+                         (2, 'muzaiten features: unknown command "--versions"\n'))
         self.assertEqual(self.accepted(), 0)
         # Version is the only argument: anything else keeps the ordinary command path,
         # which is what reaches the instance socket (the listener is live).
-        result = self.run_binary("muzaitenctl", "--version", "status")
+        result = self.run_binary("muzaiten", "--version", "status")
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.accepted(), 1)
 

@@ -66,7 +66,7 @@ The AUR package uses `python-build --wheel --no-isolation` and
 `python-installer` and installs ordinary files under `/usr`. Neither the
 checkpoint nor the converted artifacts are packaged: the model remains an
 explicit, checksum-verified user download outside pacman ownership, fetched
-from the hosted bundle by `muzaiten-features model download`.
+from the hosted bundle by `muzaiten features model download`.
 
 Validate in a clean devtools chroot with a temporary local repository:
 source verification, Namcap, archive/privacy inspection, offline base status,

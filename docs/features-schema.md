@@ -1,7 +1,7 @@
 # features.sqlite Schema
 
-`features.sqlite` is written by the `muzaiten-features` C++ binary built with the
-Qt application. The app and `muzaitenctl` treat this database as read-only.
+`features.sqlite` is written by the `muzaiten features` C++ binary built with the
+Qt application. The app and `muzaiten` treat this database as read-only.
 
 Schema version: `5`
 
@@ -148,12 +148,12 @@ starts either refresh or writes the analysis database.
 - `last_scan_mean_ms_per_track`: elapsed milliseconds per scanned track.
 - `last_scan_power`: `background`, `balanced`, or `turbo`.
 
-Schema v1/v2 files are upgraded in place by `muzaiten-features refresh`; their old
+Schema v1/v2 files are upgraded in place by `muzaiten features refresh`; their old
 bliss-era `features` shape is dropped and recreated because no shipped database
 contains authoritative rows in that shape. Schema v3/v4 scalar rows are
 preserved. The v5 migration assigns a uniform known CLAP corpus to its current
 generation; mixed or unknown semantic rows become inactive and require refresh.
-`muzaiten-features status` and `doctor` read only a store that already has
+`muzaiten features status` and `doctor` read only a store that already has
 schema 5 with every table above; they report an absent, older, newer,
 incompletely shaped or unreadable store as a data error (exit 4) and leave it
 unchanged. See [cli.md](cli.md#feature-orchestration).
@@ -161,7 +161,7 @@ unchanged. See [cli.md](cli.md#feature-orchestration).
 Indexes are not part of that check: a schema-5 store without
 `idx_files_content_group`, last written before the index shipped, is current,
 and `status` lists the index under `missing_indexes`. Such a store gains it
-from any `refresh`, from `muzaiten-features indexes` (which adds missing
+from any `refresh`, from `muzaiten features indexes` (which adds missing
 indexes under the writer lock and changes nothing else), or from the app,
 which runs `indexes` in the background once per launch when its store lacks
 one. The app's own connection stays read-only throughout.
@@ -260,7 +260,7 @@ do not change.
 
 ## Scan JSON
 
-`muzaiten-features refresh --json` includes the stable count fields
+`muzaiten features refresh --json` includes the stable count fields
 `scanned`, `skipped`, `failed`, `groups`, and `featured_groups`, plus:
 
 - `featured_fresh`: existing feature rows whose `version` matches this build.
@@ -339,7 +339,7 @@ Caveats:
 
 ## Local feature-pack format
 
-`muzaiten-features pack export|import FILE` exchanges existing scalar
+`muzaiten features pack export|import FILE` exchanges existing scalar
 analysis between feature stores without copying a database. Version 1 is UTF-8 NDJSON: one header object
 on the first line, followed by exactly the declared number of record objects.
 Every line, including the last, ends in a newline. The header contains exactly:

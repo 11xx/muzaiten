@@ -129,20 +129,20 @@ Result viaFeatures(const QString &text, const StoreFile &settings, const QString
         return result;
     }
     const QString sibling = QDir(QCoreApplication::applicationDirPath())
-                                .filePath(QStringLiteral("muzaiten-features"));
+                                .filePath(QStringLiteral("muzaiten"));
     const QString executable = QFileInfo(sibling).isExecutable()
         ? sibling
-        : QStandardPaths::findExecutable(QStringLiteral("muzaiten-features"));
+        : QStandardPaths::findExecutable(QStringLiteral("muzaiten"));
     if (executable.isEmpty()) {
-        result.error = QStringLiteral("semantic search requires muzaiten-features");
+        result.error = QStringLiteral("semantic search requires muzaiten features");
         return result;
     }
 
     QProcess process;
-    process.start(executable, {QStringLiteral("query"), text, QStringLiteral("--json"),
+    process.start(executable, {QStringLiteral("features"), QStringLiteral("query"), text, QStringLiteral("--json"),
         QStringLiteral("--state"), settings.path(), QStringLiteral("--features"), featuresPath});
     if (!process.waitForStarted(5000)) {
-        result.error = QStringLiteral("semantic search could not start muzaiten-features");
+        result.error = QStringLiteral("semantic search could not start muzaiten features");
         return result;
     }
     QElapsedTimer elapsed;
@@ -157,7 +157,7 @@ Result viaFeatures(const QString &text, const StoreFile &settings, const QString
                 process.waitForFinished(1000);
             }
             result.error = cancelRequested ? QStringLiteral("semantic search canceled")
-                : QStringLiteral("semantic search query through muzaiten-features timed out");
+                : QStringLiteral("semantic search query through muzaiten features timed out");
             return result;
         }
     }

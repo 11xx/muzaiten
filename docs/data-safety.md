@@ -187,7 +187,7 @@ destination's records can never be inherited by a later one.
 ### Radio tuning-profile files
 
 `Radio > Customization…` Export…/Import… and
-`muzaitenctl radio-weights export|import` exchange local files only. A
+`muzaiten radio-weights export|import` exchange local files only. A
 `muzaiten-radio-profile` version 1 JSON file contains exactly:
 
 - `format`: `muzaiten-radio-profile`; `version`: 1.
@@ -250,7 +250,7 @@ representative decode hashes after the destination has indexed its files.
 
 ### Local scalar feature-pack files
 
-`muzaiten-features pack export|import FILE` exchanges local
+`muzaiten features pack export|import FILE` exchanges local
 `muzaiten-features-pack` v1 NDJSON files. There is no network transport,
 account, upload or automatic pack generation. Export uses existing current
 scalar analysis and never invokes a semantic provider. Taste, history and
@@ -297,7 +297,7 @@ exact payload keys and report counts.
 
 ### Aggregate taste-profile files
 
-`Radio > Taste profiles…` and `muzaitenctl radio-taste` exchange local
+`Radio > Taste profiles…` and `muzaiten radio-taste` exchange local
 `muzaiten-taste-profile` version 1 JSON files. The contents are exactly:
 
 - `format`: `muzaiten-taste-profile`; `version`: 1.
@@ -365,13 +365,13 @@ are provided. See [radio.md](radio.md#aggregate-taste-seeds) and
 
 ### Feature-store diagnostics
 
-`muzaiten-features status` and `doctor` never create, initialize, migrate or
+`muzaiten features status` and `doctor` never create, initialize, migrate or
 rewrite `features.sqlite`. The GUI's semantic provider checks run
 `status --semantic-only`, which resolves and opens no feature store. They read only a store with the running build's
 schema. An absent, unsupported or unreadable store is reported with exit 4
 and left exactly as it was, without consulting the semantic provider, and
 resolving the default paths creates no data, state or config directory. Only
-`muzaiten-features refresh` creates or upgrades the store. See
+`muzaiten features refresh` creates or upgrades the store. See
 [cli.md](cli.md#feature-orchestration).
 
 ### Storage locations

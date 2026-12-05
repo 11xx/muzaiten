@@ -158,11 +158,11 @@ def create_library(root, files, genre):
 
 
 def refresh(root, stage="all"):
-    return json.loads(run([BINARY, "refresh", "--stage", stage, "--jobs", "2", "--no-semantic", "--json"], root).stdout)
+    return json.loads(run([BINARY, "features", "refresh", "--stage", stage, "--jobs", "2", "--no-semantic", "--json"], root).stdout)
 
 
 def pack(root, operation, path, *options, expected=0):
-    return run([BINARY, "pack", operation, path, *options, "--json"], root, expected)
+    return run([BINARY, "features", "pack", operation, path, *options, "--json"], root, expected)
 
 
 class FeaturesPackTest(unittest.TestCase):
@@ -511,7 +511,7 @@ class FeaturesPackTest(unittest.TestCase):
             db.execute("UPDATE files SET decode_hash='invalid' WHERE path LIKE '%original.flac'")
             db.execute("UPDATE file_features SET energy='invalid' WHERE path LIKE '%shared.wav'")
         self.assertEqual(export(), (1, 2, 2))
-        plain = run([BINARY, "pack", "export", destination, "--replace", "--features", store], self.a)
+        plain = run([BINARY, "features", "pack", "export", destination, "--replace", "--features", store], self.a)
         self.assertIn("skipped=2", plain.stdout)
         self.assertIn("invalid=2", plain.stdout)
         # Export needs only per-file analysis, which identity refresh writes.
@@ -603,9 +603,9 @@ class FeaturesPackTest(unittest.TestCase):
         self.assertEqual(destination.read_bytes(), b"retain me")
         pack(self.a, "export", destination, "--replace")
         self.assertEqual(destination.read_bytes(), self.document)
-        failed = run([BINARY, "pack", "export", self.work / "absent/out.ndjson"], self.a, expected=4)
+        failed = run([BINARY, "features", "pack", "export", self.work / "absent/out.ndjson"], self.a, expected=4)
         self.assertIn("anyone with the same audio can tell you have it", failed.stdout)
-        plain = run([BINARY, "pack", "export", destination, "--replace"], self.a)
+        plain = run([BINARY, "features", "pack", "export", destination, "--replace"], self.a)
         self.assertEqual(plain.stdout.splitlines()[0], preview["contents"])
         self.assertEqual(plain.stdout.count(preview["contents"]), 1)
         store = self.a / "data/features.sqlite"
@@ -660,7 +660,7 @@ class FeaturesPackTest(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith("MUZAITEN_")}
         env.update(MUZAITEN_STATE_ROOT=str(self.b), QT_QPA_PLATFORM="offscreen",
                    XDG_RUNTIME_DIR=str(runtime), PROBE_READY=str(ready), PROBE_GATE=str(gate))
-        owner = subprocess.Popen([str(BINARY), "neighbors", "--force", "--features", str(self.store),
+        owner = subprocess.Popen([str(BINARY), "features", "neighbors", "--force", "--features", str(self.store),
                                   "--state", str(self.b / "state.sqlite"), "--provider", str(stub), "--json"],
                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:

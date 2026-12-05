@@ -315,9 +315,9 @@ void Dialog::readReceipt()
 void Dialog::run(const QString &verb, const QStringList &arguments)
 {
     if (process.state() != QProcess::NotRunning) return;
-    const auto ctl = QDir(QCoreApplication::applicationDirPath()).filePath(u"muzaitenctl"_s);
+    const auto ctl = QDir(QCoreApplication::applicationDirPath()).filePath(u"muzaiten"_s);
     if (!QFileInfo(ctl).isExecutable()) {
-        status->setText(u"The matching muzaitenctl executable is unavailable."_s);
+        status->setText(u"The matching muzaiten executable is unavailable."_s);
         return;
     }
     process.setProcessEnvironment(processEnvironment(u"legacy"_s));

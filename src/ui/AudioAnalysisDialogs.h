@@ -28,7 +28,7 @@ public:
 
 private:
     void refreshLiveStatus();
-    // Async `muzaiten-features status --json`: shows the provider's own
+    // Async `muzaiten features status --json`: shows the provider's own
     // feature revision next to the store's so an outdated provider (or a
     // pending re-embed after a provider upgrade) is visible at a glance.
     void fetchProviderStatus(const QString &featuresBinary, const QString &storeRevision);

@@ -1,7 +1,7 @@
 # muzaiten-features-clap
 
 `muzaiten-features-clap` is the optional CLAP capability provider used by the
-native `muzaiten-features` orchestrator. It is a small Python package by
+native `muzaiten features` orchestrator. It is a small Python package by
 default. Runtime inference uses NumPy, ONNX Runtime, and Tokenizers from the
 `model` extra, without PyTorch, torchvision, librosa, numba, or LAION-CLAP.
 
@@ -14,7 +14,7 @@ uv tool install 'muzaiten-features-clap[model]'
 The provider is not a human-facing command. One process handles one versioned
 JSON request on stdin and emits JSONL events on stdout. Supported operations are
 `capabilities`, `status`, `model-download`, `scan`, `neighbors`, and `query`.
-Diagnostics go to stderr. `muzaiten-features` owns provider discovery,
+Diagnostics go to stderr. `muzaiten features` owns provider discovery,
 orchestration, locking, progress presentation, and cancellation.
 
 Artifact replacement retains a backup until installation succeeds. A failed
@@ -28,7 +28,7 @@ from the isolated `convert` extra:
 
 ```sh
 uv tool install --reinstall 'muzaiten-features-clap[model,convert]'
-muzaiten-features model download
+muzaiten features model download
 uv tool install --reinstall 'muzaiten-features-clap[model]'
 ```
 

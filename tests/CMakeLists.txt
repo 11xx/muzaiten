@@ -130,7 +130,7 @@ set_tests_properties(test_extension_playlists_radio PROPERTIES
     TIMEOUT 60 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_PLAYLISTS_RADIO_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_playlists_radio_fixture.py")
 
 add_executable(test_extension_destination test_extension_destination.cpp ../resources/resources.qrc)
-add_dependencies(test_extension_destination muzaitenctl)
+add_dependencies(test_extension_destination muzaiten)
 target_link_libraries(test_extension_destination PRIVATE muzaiten_app muzaiten_ui_app Qt6::Test)
 target_compile_features(test_extension_destination PRIVATE cxx_std_26)
 add_test(NAME test_extension_destination COMMAND test_extension_destination journey guardedReopen catalogueSelectionDuringStartup startupStatus
@@ -291,7 +291,7 @@ target_link_libraries(test_search_cli PRIVATE
     Qt6::Test
 )
 target_compile_features(test_search_cli PRIVATE cxx_std_26)
-add_dependencies(test_search_cli muzaitenctl muzaiten-features)
+add_dependencies(test_search_cli muzaiten)
 add_test(NAME test_search_cli COMMAND test_search_cli)
 
 add_executable(test_playlist_database
@@ -499,7 +499,7 @@ target_compile_options(features_cancel_fixture PRIVATE
 target_include_directories(test_features_refresh PRIVATE ../src)
 target_link_libraries(test_features_refresh PRIVATE Qt6::Core Qt6::Sql Qt6::Test)
 target_compile_features(test_features_refresh PRIVATE cxx_std_26)
-add_dependencies(test_features_refresh muzaiten-features features_cancel_fixture)
+add_dependencies(test_features_refresh muzaiten features_cancel_fixture)
 add_test(NAME test_features_refresh COMMAND test_features_refresh)
 
 add_executable(test_quality_rank
@@ -872,28 +872,31 @@ add_test(NAME test_extension_service_exchange
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/extension_service_exchange.py
 )
 add_test(NAME test_features_pack
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_pack.py $<TARGET_FILE:muzaiten-features>
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_pack.py $<TARGET_FILE:muzaiten>
             --scratch ${CMAKE_CURRENT_BINARY_DIR}/test_features_pack)
 set_tests_properties(test_features_pack PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 add_test(NAME test_version
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_version.py
 )
 add_test(NAME test_features_status
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_status.py $<TARGET_FILE:muzaiten-features>
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_status.py $<TARGET_FILE:muzaiten>
 )
 add_test(NAME test_features_indexes
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_indexes.py $<TARGET_FILE:muzaiten-features>
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_indexes.py $<TARGET_FILE:muzaiten>
 )
 add_test(NAME test_cli_version
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_version.py
             ${CMAKE_COMMAND} ${CMAKE_BINARY_DIR} "${MUZAITEN_VERSION}"
 )
+add_test(NAME test_front_command
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_front_command.py $<TARGET_FILE:muzaiten>
+)
 add_test(NAME test_startup_storage
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_startup_storage.py $<TARGET_FILE:muzaiten>
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_startup_storage.py $<TARGET_FILE:muzaiten-desktop>
 )
 add_test(NAME test_store_generation
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_store_generation.py
-            $<TARGET_FILE:muzaiten> $<TARGET_FILE:muzaitenctl> $<TARGET_FILE:muzaiten-features>
+            $<TARGET_FILE:muzaiten-desktop> $<TARGET_FILE:muzaiten> $<TARGET_FILE:muzaiten>
 )
 add_test(NAME test_demo_screens
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_demo_screens.py
@@ -1053,7 +1056,7 @@ set_tests_properties(test_checkpoint_restore_dialog PROPERTIES ENVIRONMENT "QT_Q
 
 add_test(NAME test_ordinary_checkpoint_successor
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/test_ordinary_checkpoint_successor.py"
-        "$<TARGET_FILE:muzaitenctl>" "$<TARGET_FILE:muzaiten>" "${MUZAITEN_MUSICDATA_CONTRACT}"
+        "$<TARGET_FILE:muzaiten>" "$<TARGET_FILE:muzaiten-desktop>" "${MUZAITEN_MUSICDATA_CONTRACT}"
         "$<TARGET_FILE:test_domain_checkpoint_caller>")
 set_tests_properties(test_ordinary_checkpoint_successor PROPERTIES TIMEOUT 120 LABELS publication
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME=")
@@ -1221,10 +1224,10 @@ target_include_directories(test_semantic_status_navigation PRIVATE ../src)
 target_link_libraries(test_semantic_status_navigation PRIVATE
     muzaiten_app muzaiten_ui_app Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Test)
 target_compile_features(test_semantic_status_navigation PRIVATE cxx_std_26)
-add_dependencies(test_semantic_status_navigation semantic_status_fixture muzaiten-features)
+add_dependencies(test_semantic_status_navigation semantic_status_fixture muzaiten)
 add_test(NAME test_semantic_status_navigation COMMAND test_semantic_status_navigation)
 set_tests_properties(test_semantic_status_navigation PROPERTIES ENVIRONMENT
-    "QT_QPA_PLATFORM=offscreen;MUZAITEN_FEATURES_BINARY=$<TARGET_FILE:muzaiten-features>")
+    "QT_QPA_PLATFORM=offscreen;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>")
 
 foreach(navigation_part output scan)
     set(navigation_target "test_${navigation_part}_navigation")
@@ -1238,13 +1241,13 @@ foreach(navigation_part output scan)
 endforeach()
 
 add_executable(test_feature_index_maintenance test_feature_index_maintenance.cpp)
-add_dependencies(test_feature_index_maintenance muzaiten-features)
+add_dependencies(test_feature_index_maintenance muzaiten)
 target_include_directories(test_feature_index_maintenance PRIVATE ../src)
 target_link_libraries(test_feature_index_maintenance PRIVATE muzaiten_app muzaiten_ui_app Qt6::Core Qt6::Gui Qt6::Sql Qt6::Widgets Qt6::Test)
 target_compile_features(test_feature_index_maintenance PRIVATE cxx_std_26)
 add_test(NAME test_feature_index_maintenance COMMAND test_feature_index_maintenance)
 set_tests_properties(test_feature_index_maintenance PROPERTIES ENVIRONMENT
-    "QT_QPA_PLATFORM=offscreen;MUZAITEN_FEATURES_BINARY=$<TARGET_FILE:muzaiten-features>")
+    "QT_QPA_PLATFORM=offscreen;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>")
 
 # Offline matcher benchmark tool (dev only; not a registered test). Needs a real
 # library.sqlite copy: ./playlist_match_bench <library.sqlite> <playlist.jsonl ...>
@@ -1282,7 +1285,7 @@ add_executable(test_taste_profile test_taste_profile.cpp)
 target_include_directories(test_taste_profile PRIVATE ../src)
 target_link_libraries(test_taste_profile PRIVATE muzaiten_db muzaiten_features muzaiten_reco Qt6::Core Qt6::Sql Qt6::Test)
 target_compile_features(test_taste_profile PRIVATE cxx_std_26)
-add_dependencies(test_taste_profile muzaitenctl)
+add_dependencies(test_taste_profile muzaiten)
 add_test(NAME test_taste_profile COMMAND test_taste_profile)
 
 add_executable(test_taste_profile_dialog
@@ -1314,30 +1317,30 @@ add_executable(test_core_chromaprint_evidence test_core_chromaprint_evidence.cpp
 target_include_directories(test_core_chromaprint_evidence PRIVATE ../src)
 target_link_libraries(test_core_chromaprint_evidence PRIVATE muzaiten_app muzaiten_ui_app muzaiten_audio_fingerprint Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_core_chromaprint_evidence PRIVATE cxx_std_26)
-add_dependencies(test_core_chromaprint_evidence muzaitenctl mdm-conform)
+add_dependencies(test_core_chromaprint_evidence muzaiten mdm-conform)
 add_test(NAME test_core_chromaprint_evidence COMMAND test_core_chromaprint_evidence)
 set_tests_properties(test_core_chromaprint_evidence PROPERTIES
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITENCTL_BINARY=$<TARGET_FILE:muzaitenctl>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
     TIMEOUT 120)
 
 add_executable(test_core_local_audio_match test_core_local_audio_match.cpp)
 target_include_directories(test_core_local_audio_match PRIVATE ../src)
 target_link_libraries(test_core_local_audio_match PRIVATE muzaiten_app muzaiten_ui_app muzaiten_audio_fingerprint Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_core_local_audio_match PRIVATE cxx_std_26)
-add_dependencies(test_core_local_audio_match muzaitenctl mdm-conform)
+add_dependencies(test_core_local_audio_match muzaiten mdm-conform)
 add_test(NAME test_core_local_audio_match COMMAND test_core_local_audio_match)
 set_tests_properties(test_core_local_audio_match PROPERTIES
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITENCTL_BINARY=$<TARGET_FILE:muzaitenctl>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
     TIMEOUT 120)
 
 add_executable(test_core_authority_resolver test_core_authority_resolver.cpp)
 target_include_directories(test_core_authority_resolver PRIVATE ../src)
 target_link_libraries(test_core_authority_resolver PRIVATE muzaiten_app muzaiten_ui_app muzaiten_authority muzaiten_audio_fingerprint Qt6::Network Qt6::Test PkgConfig::TAGLIB ${MUZAITEN_SQLITE_TARGET})
 target_compile_features(test_core_authority_resolver PRIVATE cxx_std_26)
-add_dependencies(test_core_authority_resolver muzaitenctl mdm-conform)
+add_dependencies(test_core_authority_resolver muzaiten mdm-conform)
 add_test(NAME test_core_authority_resolver COMMAND test_core_authority_resolver)
 set_tests_properties(test_core_authority_resolver PROPERTIES
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITENCTL_BINARY=$<TARGET_FILE:muzaitenctl>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_BINARY=$<TARGET_FILE:muzaiten>;MDM_CONFORM_BINARY=$<TARGET_FILE:mdm-conform>"
     TIMEOUT 120)
 
 add_executable(test_radio_jit test_radio_jit.cpp)
@@ -1351,7 +1354,7 @@ add_executable(test_radio_start_preparation test_radio_start_preparation.cpp)
 target_include_directories(test_radio_start_preparation PRIVATE ../src)
 target_link_libraries(test_radio_start_preparation PRIVATE muzaiten_app muzaiten_ui_app Qt6::Test)
 target_compile_features(test_radio_start_preparation PRIVATE cxx_std_26)
-add_dependencies(test_radio_start_preparation muzaitenctl)
+add_dependencies(test_radio_start_preparation muzaiten)
 add_test(NAME test_radio_start_preparation COMMAND test_radio_start_preparation)
 set_tests_properties(test_radio_start_preparation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 60)
 

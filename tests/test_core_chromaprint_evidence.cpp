@@ -480,9 +480,9 @@ void CoreChromaprintEvidenceTest::admitChromaprintIdempotentStaleAndFeaturesImpo
 
 void CoreChromaprintEvidenceTest::cliIdentityFingerprintAndMdmConformExport()
 {
-    const QString ctlBin = QString::fromLocal8Bit(qgetenv("MUZAITENCTL_BINARY"));
+    const QString ctlBin = QString::fromLocal8Bit(qgetenv("MUZAITEN_BINARY"));
     const QString conformBin = QString::fromLocal8Bit(qgetenv("MDM_CONFORM_BINARY"));
-    QVERIFY2(!ctlBin.isEmpty() && QFileInfo::exists(ctlBin), "MUZAITENCTL_BINARY must point to muzaitenctl");
+    QVERIFY2(!ctlBin.isEmpty() && QFileInfo::exists(ctlBin), "MUZAITEN_BINARY must point to muzaiten");
     QVERIFY2(!conformBin.isEmpty() && QFileInfo::exists(conformBin), "MDM_CONFORM_BINARY must point to mdm-conform");
 
     const auto previous = qgetenv("MUZAITEN_STATE_ROOT");

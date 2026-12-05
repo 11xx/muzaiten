@@ -3,7 +3,7 @@
 #include <array>
 
 // Secondary indexes a current feature store carries. The writer creates every
-// one on each open and `muzaiten-features indexes` adds those an existing store
+// one on each open and `muzaiten features indexes` adds those an existing store
 // lacks; readers look them up by name to tell whether a store has them.
 namespace FeatureStoreIndexes {
 

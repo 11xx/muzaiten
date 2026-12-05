@@ -98,7 +98,7 @@ def without_new_sidecars(before, after, store, root):
 
 class FeaturesStatusTest(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(prefix="muzaiten-features-status-")
+        scratch = tempfile.TemporaryDirectory(prefix="muzaiten-feature-status-")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         self.env = {k: v for k, v in os.environ.items()
@@ -127,7 +127,7 @@ class FeaturesStatusTest(unittest.TestCase):
         self.provider_ran = Path(f"{self.provider}.ran")
 
     def features(self, command, *args, check=False, store=None, env=None):
-        result = subprocess.run([str(BINARY), command, "--features", str(store or self.store), "--state",
+        result = subprocess.run([str(BINARY), "features", command, "--features", str(store or self.store), "--state",
                                  str(self.root / "absent-state.sqlite"), *args],
                                 env=env or self.env, capture_output=True, text=True, timeout=60)
         if check:
@@ -143,13 +143,13 @@ class FeaturesStatusTest(unittest.TestCase):
 
     def refuse(self, command, store, state, *, env=None, default_paths=False):
         """Runs a diagnostic that must fail as a data error, and returns its stderr."""
-        args = [str(BINARY), command, "--provider", str(self.provider), "--json"]
+        args = [str(BINARY), "features", command, "--provider", str(self.provider), "--json"]
         if not default_paths:
-            args[2:2] = ["--features", str(store), "--state", str(self.root / "absent-state.sqlite")]
+            args[3:3] = ["--features", str(store), "--state", str(self.root / "absent-state.sqlite")]
         result = subprocess.run(args, env=env or self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 4, result.stderr)
         self.assertEqual(result.stdout, "")
-        self.assertIn(f"muzaiten-features: feature store {state}: {store}", result.stderr)
+        self.assertIn(f"muzaiten features: feature store {state}: {store}", result.stderr)
         self.assertEqual(result.stderr.count("\n"), 1, result.stderr)
         self.assertFalse(self.provider_ran.exists(), "a refused diagnostic invoked the provider")
         return result.stderr
@@ -455,7 +455,7 @@ class FeaturesStatusTest(unittest.TestCase):
                     log.unlink(missing_ok=True)
                     before = tree(self.root)
                     choice = provider if found else self.root / "absent-provider"
-                    result = subprocess.run([str(BINARY), "status", "--semantic-only", "--json",
+                    result = subprocess.run([str(BINARY), "features", "status", "--semantic-only", "--json",
                                              "--provider", str(choice)],
                                             env=env, capture_output=True, text=True, timeout=60)
                     self.assertEqual((result.returncode, result.stderr), (0, ""))
@@ -478,7 +478,7 @@ class FeaturesStatusTest(unittest.TestCase):
         for args in (["doctor", "--semantic-only"],
                      ["status", "--semantic-only", "--features", str(self.store)]):
             with self.subTest(args=args[0]):
-                result = subprocess.run([str(BINARY), *args, "--provider", str(self.provider)],
+                result = subprocess.run([str(BINARY), "features", *args, "--provider", str(self.provider)],
                                         env=self.env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(result.stdout, "")
@@ -494,7 +494,7 @@ class FeaturesStatusTest(unittest.TestCase):
         )
         for name, args, env, store in cases:
             with self.subTest(paths=name):
-                result = subprocess.run([str(BINARY), "refresh", "--library", str(self.library),
+                result = subprocess.run([str(BINARY), "features", "refresh", "--library", str(self.library),
                                          "--no-semantic", *args],
                                         env=env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stderr)

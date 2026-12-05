@@ -7,8 +7,8 @@
 #include <QVector>
 #include <functional>
 
-// Text -> CLAP query vector through the muzaiten-features orchestrator.
-// Shared by muzaitenctl and the GUI so both speak the same discovery,
+// Text -> CLAP query vector through the muzaiten features command.
+// Shared by muzaiten and the GUI so both speak the same discovery,
 // timeout, and error language. Blocking: run it off the UI thread.
 namespace QueryEmbedding {
 

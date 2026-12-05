@@ -20,7 +20,7 @@ development builds include a `.devN` suffix and local Git identity.
   Cyrillic, Armenian, Georgian, Korean, Japanese romaji↔kana/kanji and Chinese
   pinyin, each under its common romanizations (with MusicBrainz reading tags) —
   backed by an on-disk folded
-  cache, exposed in-app and through the `muzaitenctl` CLI (with an fzf picker).
+  cache, exposed in-app and through the `muzaiten` CLI (with an fzf picker).
 - Scrobbling to both ListenBrainz and Last.fm (now-playing + completed listens).
 - Optional MPD bridge for browsing MPD libraries alongside local sources.
 - MPRIS service and persistent UI state.
@@ -31,5 +31,5 @@ development builds include a `.devN` suffix and local Git identity.
 - Bit-depth-aware audio-quality scoring in search ranking.
 - Broader playlist import/export.
 - Dictionary readings for Japanese kanji compounds in search folding.
-- Shared persisted settings with a `muzaitenctl config` command (e.g. a default
+- Shared persisted settings with a `muzaiten config` command (e.g. a default
   fuzzy/exact mode for the CLI picker).

@@ -10,6 +10,11 @@
 
 ### CLI
 
+- `muzaiten` now opens the desktop on a graphical session and exposes every
+  command through one front executable. `muzaiten gui` opens the separate
+  desktop host explicitly, and `muzaiten features` runs audio analysis.
+  The old `muzaitenctl` and `muzaiten-features` executables are retired.
+
 - Agents can identify the profile owner, wait for startup, play an extension item
   by ID, read its timing through first rendered audio and wait for clean shutdown.
   The desktop can run offscreen with a clocked null output. [Desktop control](docs/cli.md#drive-a-desktop-instance).
@@ -91,25 +96,25 @@
 
 ### Added
 
-- The track information panel, playing track's Properties and `muzaitenctl status`
+- The track information panel, playing track's Properties and `muzaiten status`
   show **Quality unverified** when an extension cannot verify its stream.
   Strict playback refuses the grant and explains why.
 
 - A confirmed migration selects the existing installation’s Core and History for
   ordinary desktop and CLI launches. Rollback returns both to legacy storage.
 
-- `muzaitenctl legacy-bridge inspect` checks a closed legacy profile and
+- `muzaiten legacy-bridge inspect` checks a closed legacy profile and
   reports its schema versions and row counts, including committed WAL rows,
   before any migration or activation.
 
-- `muzaitenctl legacy-bridge prepare` converts an explicitly inspected legacy
+- `muzaiten legacy-bridge prepare` converts an explicitly inspected legacy
   cut into a private, writable Core and History pair and reports rating
   evidence, omissions, and deferred deliveries without selecting the pair.
-- `muzaitenctl legacy-bridge confirm` selects an exactly reviewed legacy cut
+- `muzaiten legacy-bridge confirm` selects an exactly reviewed legacy cut
   for an isolated profile. Rollback retains post-adoption edits, and the
   selected facts report preserves legacy album ratings and aggregate
   playcounts as private evidence.
-- `muzaitenctl legacy-bridge relink-preview` and `relink-confirm` let users
+- `muzaiten legacy-bridge relink-preview` and `relink-confirm` let users
   review scanned local files for unresolved migrated playlist and queue
   bindings while preserving occurrence, recording, rating, and listen IDs.
 - History 9 bridge conversion preserves coincident provider observations and
@@ -155,7 +160,7 @@
   on retry, and atomically switches `data/generations/selected.cbor` for
   explicit opt-in `MUZAITEN_STORE_GENERATION=selected` startup.
 - Isolated Core and History profiles import draft 4 playlist, history and
-  library files through the desktop or `muzaitenctl import`. Imports preserve
+  library files through the desktop or `muzaiten import`. Imports preserve
   portable IDs, repeated occurrences and listens, and listener-specific
   annotations. Imported listens appear in Listening History as imported. The desktop and CLI export playlist, listener history and
   whole-library files. Existing playlist orders can retain incoming proposals.
@@ -174,11 +179,11 @@
   Private checkpoints preserve those settings, including removals, for
   own-library restore.
 
-- `muzaitenctl checkpoint discover` and `checkpoint inspect` identify verified
+- `muzaiten checkpoint discover` and `checkpoint inspect` identify verified
   recovery points even when both original stores are missing. Discovery shows
   the available lineages, retained points or intact prefixes after damage,
   and which later segments could not be verified.
-- `muzaitenctl checkpoint survivor` inspects a single surviving Core or History
+- `muzaiten checkpoint survivor` inspects a single surviving Core or History
   database read-only against a verified checkpoint cut without activating a
   profile or splicing the survivor. It preserves source bytes via an isolated
   closed working copy, compares protected holdings, playlists, trust, portable
@@ -200,7 +205,7 @@
   available in status, queue and search replies. Queue jumps can require the
   revision seen by the caller. MPRIS distinguishes repeated queue occurrences
   and exposes opaque service references in place of stream URLs.
-- In isolated Core profiles, `muzaitenctl` can target portable keys for
+- In isolated Core profiles, `muzaiten` can target portable keys for
   playback and annotations. Offline search, genre, taste, learning and
   duplicate-copy commands use the selected stores.
 - Native catalogue layouts support explicit queue, playback, rating,
@@ -419,7 +424,7 @@
   verified transfers and conflicts slot by slot.
 
 - Extensions can request separately approved optional capabilities and open
-  private account connections. The Extensions dialog and `muzaitenctl` show
+  private account connections. The Extensions dialog and `muzaiten` show
   grants, capability readiness, connection state and pending or unknown work.
   Scheduled wakes survive restart and wait while the helper is disabled.
 
@@ -436,7 +441,7 @@
   timing identifies its rendered-progress estimate and excludes seek jumps.
 
 - Search takes fzf's whole-word and OR operators, in plain and fuzzy mode,
-  in the library search, panel search and `muzaitenctl search`. A term
+  in the library search, panel search and `muzaiten search`. A term
   quoted at both ends matches whole words only: `'night'` finds 8,678 tracks
   of a 100,000-track library where `night` also finds `Midnight` (15,312).
   `!`, `^`, `$` and field prefixes combine with it (`^'the'`,
@@ -484,7 +489,7 @@
   keeps changing (a first import) still starts, with the seed, the artist's
   opening track and the opening picks checked against the current library. Picks and their
   explanations are the same as before for the same seed and library.
-- `muzaitenctl start-artist-radio`, `start-mix` and `start-taste-radio` reply
+- `muzaiten start-artist-radio`, `start-mix` and `start-taste-radio` reply
   once the background preparation finishes, with the same words as before, or
   `canceled` when another start or `stop-radio` replaced the request first.
 - The listening history settles its write-ahead log when it opens at startup,
@@ -629,11 +634,11 @@
   unchanged.
 - A feature store written before radio's content-group index existed gains the
   index when the app starts, without an audio analysis run. The app runs
-  `muzaiten-features indexes` in the background, a command that adds a
+  `muzaiten features indexes` in the background, a command that adds a
   store's missing indexes under the writer lock and changes no rows; until
   then each radio pick on a large library scanned the store's file table, so
   a refill of fifteen held the window for about a third of a second.
-  `muzaiten-features status` lists missing indexes under `missing_indexes`.
+  `muzaiten features status` lists missing indexes under `missing_indexes`.
 
 ### Developer tooling
 
@@ -714,7 +719,7 @@
   Never play on radio, leaves no trace.
 ### Analysis
 
-- `muzaiten-features refresh` keeps one copy of each decoded track: it hashes
+- `muzaiten features refresh` keeps one copy of each decoded track: it hashes
   ffmpeg's output and stores the samples as they arrive, instead of buffering
   the whole stream and copying it. One 60-minute track at one job peaks at
   about 0.5 GB of analyzer memory instead of 1.2 GB; decode hashes and
@@ -812,7 +817,7 @@
 
 ### Added
 
-- `muzaitenctl --version` and `muzaiten-features --version` print the same build
+- `muzaiten --version` and `muzaiten features --version` print the same build
   version as `muzaiten --version` and exit 0. They answer locally, before any
   socket connection or state, configuration or database access, so they work
   with no running app and create no files.
@@ -827,7 +832,7 @@
   provide partial coverage of six rare sets.
 
 - Opt-in local aggregate taste-profile export/import in `Radio > Taste profiles…`
-  and `muzaitenctl radio-taste`, with exact previews, five-track support floors,
+  and `muzaiten radio-taste`, with exact previews, five-track support floors,
   strict versioned JSON and explicit replacement. File publication is atomic
   where hard links are supported; other drives use exclusive creation.
   Exports cover playable tracks in library-enabled source directories and leave
@@ -842,7 +847,7 @@
   retains seed names after seed removal. Import errors refer to the GUI's
   replacement checkbox.
 
-- Local scalar feature-pack export/import through `muzaiten-features pack`,
+- Local scalar feature-pack export/import through `muzaiten features pack`,
   with strict versioned NDJSON and dry-run counts. Imports use one transaction;
   file publication is atomic where hard links are supported and uses exclusive
   creation elsewhere. Each record carries a group representative's own analysis
@@ -856,7 +861,7 @@
   are bounded by 64 MiB and 16 KiB per line; the record guard permits every
   valid pack within the byte cap. Embeddings are excluded.
 - Local radio tuning-profile export/import in `Radio > Customization…` and
-  `muzaitenctl radio-weights`, preserving scoring weights and session decay
+  `muzaiten radio-weights`, preserving scoring weights and session decay
   in versioned JSON. Imports offer a preview and explicit replacement;
   learned and uncertain-origin exports require consent. Profile writes are
   atomic with hard-link support or `--replace`, and use exclusive creation
@@ -874,7 +879,7 @@
   mixer move off a chosen output holds from the very next stream and becomes
   the new choice, with the PulseAudio and the native PipeWire transport
   alike (the latter needs a build with `libpipewire-0.3`). The dialog,
-  the status bar and `muzaitenctl status` report the transport actually in
+  the status bar and `muzaiten status` report the transport actually in
   use, where playback is going, and any wait or fallback.
 - Search combines readings of Chinese polyphones across a title, up to 64
   pinyin variants: `yueqing` finds 乐清, and `changfa` or `zhangfa` finds 长发.
@@ -1006,7 +1011,7 @@
   are applied now reports that (`radio: taste-seed-too-large`, and a matching
   status-bar message) instead of calling the seed or candidate pool
   unavailable. Radio still does not start and no state changes.
-- `muzaiten-features status` and `doctor` now only read, and only a
+- `muzaiten features status` and `doctor` now only read, and only a
   current-schema feature store. They no longer rewrite its schema metadata or
   `dsp_version`, fail on read-only media, or wait out the busy timeout and
   exit 4 while a refresh holds a write transaction. They also no longer
@@ -1113,7 +1118,7 @@
   in the first moment is no longer overridden by that restore jumping to the
   old position.
 - Playback started before the window opens (from the tray, MPRIS or
-  `muzaitenctl`) uses the saved output profile instead of the default shared
+  `muzaiten`) uses the saved output profile instead of the default shared
   output.
 - Bit-perfect and native DSD output no longer open, take over or release
   another sound card that has taken a missing card's number (`hw:N`). The
@@ -1175,7 +1180,7 @@
   warnings. Store initialization validates supported versions and rolls back
   failed schema changes.
 
-- `muzaiten-features refresh --staging-bytes N` (or the `analysis.stagingBytes`
+- `muzaiten features refresh --staging-bytes N` (or the `analysis.stagingBytes`
   state setting) stages upcoming files' compressed bytes in memory ahead of
   the decoders, bounded by that byte budget, and feeds ffmpeg over stdin so a
   slow read on a network library stalls a reader instead of a decode slot.
@@ -1507,7 +1512,7 @@
   history for each profile. Profiles can be created, duplicated, renamed,
   reset, or deleted, and the active profile is restored on the next launch.
 
-- `muzaitenctl radio-weights` and `radio-learn` now manage those same persisted
+- `muzaiten radio-weights` and `radio-learn` now manage those same persisted
   radio profiles, so scripted tuning and learned suggestions apply after the
   next application launch.
 
@@ -1518,7 +1523,7 @@
 
 - The semantic model can now be installed audio-only: the download consent
   dialog offers "Audio only" (about 285 MB) alongside the full bundle
-  (about 790 MB), and `muzaiten-features model download` gained
+  (about 790 MB), and `muzaiten features model download` gained
   `--components full|audio`. Radio, neighbors, and the analysis scan work
   fully on the audio component; free-text semantic search asks for the full
   bundle by name when the text graph is absent, and upgrading later fetches
@@ -1530,9 +1535,9 @@
   rank, match score, title, artist, album, year, length, format quality, and
   star rating, with play now / play next / add to queue actions. Queries and
   ranking run off the UI thread; the loaded embeddings matrix and the
-  query-vector cache (shared with `muzaitenctl semantic-search`) make repeat
+  query-vector cache (shared with `muzaiten semantic-search`) make repeat
   queries immediate.
-- `muzaitenctl semantic-search` now memoizes text query vectors in a
+- `muzaiten semantic-search` now memoizes text query vectors in a
   persistent cache (`semantic-query.sqlite` under the cache directory) keyed
   by the active semantic generation's model identity, so repeating a query
   skips the CLAP provider process and its cold ONNX text-session load
@@ -1584,7 +1589,7 @@
   representatives in path order for on-disk locality. A new
   `--semantic-decode-workers N` refresh option (and provider
   `decode_workers` scan parameter) sizes the provider's decode pool.
-- `muzaiten-features` terminal JSON now reports decode and DSP stage timings
+- `muzaiten features` terminal JSON now reports decode and DSP stage timings
   for the scalar-refresh fallback (`feature_fill_timings`) and the CLAP
   provider reports per-decode and per-batch inference timings in its scan
   result, so decode-bound and compute-bound scans can be told apart without
@@ -1736,11 +1741,11 @@
   with a spurious "play next" badge; like an explicit jump, Back clears any
   pending play-next batch instead of mis-spanning it over rows it stepped over.
 - Native and AUR packages now declare the required Chromaprint runtime used by
-  `muzaiten-features`, so audio analysis does not depend on an undeclared host
+  `muzaiten features`, so audio analysis does not depend on an undeclared host
   library.
 - Prebuilt release executables are fully RELRO-hardened and stripped of
   build-only symbol tables before archive creation.
-- The audio-analysis executable is now `muzaiten-features`, and the optional
+- The audio-analysis executable is now `muzaiten features`, and the optional
   CLAP provider is packaged independently as `muzaiten-features-clap` from
   `tools/features-clap`. The retired executable, distribution, and import names
   are not installed or retained as compatibility aliases.
@@ -1748,7 +1753,7 @@
   exposes a stable feature revision. Model inspection and download are separate:
   scans and text queries never download weights implicitly, while explicit
   downloads stream byte progress, verify SHA-256, and install atomically.
-- `muzaiten-features refresh` now owns path resolution, persisted opt-in policy,
+- `muzaiten features refresh` now owns path resolution, persisted opt-in policy,
   provider discovery/handshake, serial native and semantic phases, cancellation,
   and `features.sqlite.lock`. The GUI consumes structured JSONL, exposes the
   semantic opt-in, provider setup, and explicit model-download consent, and
@@ -1757,7 +1762,7 @@
   provenance generation. Readers hide stale generations and reject stale
   neighbors; matching legacy CLAP corpora migrate in place while mixed or
   unknown semantic rows remain inactive. Semantic search now obtains query
-  vectors through `muzaiten-features` and verifies the generation fingerprint.
+  vectors through `muzaiten features` and verifies the generation fingerprint.
 - Interrupted schema-v5 migrations now resume transactionally without duplicate
   generations or abandoned legacy tables. Provider status allows enough time
   for checkpoint verification and device probing, and third-party model-loading
@@ -1785,7 +1790,7 @@
   `auto`, `cuda`, or `cpu`, report the selected device, and fail fast when CUDA
   is explicitly requested but unavailable.
 - Feature-fill progress is now first-class: after `phase features`,
-  `muzaiten-features` reports stale group n/m progress (with phase-local rate/
+  `muzaiten features` reports stale group n/m progress (with phase-local rate/
   ETA), JSON counters `feature_groups_processed` / `features_written` /
   `feature_groups_failed`, and the app menu + Analysis status dialog show a
   feature-domain progress line and Phase row instead of a frozen
@@ -1799,17 +1804,17 @@
   the audio, while a missing or stale fallback decodes once and backfills the
   cache for subsequent retries.
 
-- `muzaiten-features refresh` now reports elapsed time, per-stage timing aggregates,
+- `muzaiten features refresh` now reports elapsed time, per-stage timing aggregates,
   rich progress/ETA lines, phase markers, and optional per-file `--verbose`
   timing lines while keeping JSON output on stdout.
-- `muzaiten-features refresh` now streams completed analysis rows to `features.sqlite`
+- `muzaiten features refresh` now streams completed analysis rows to `features.sqlite`
   during long runs and exits cleanly with `"canceled": true` after SIGTERM or
   SIGINT, so canceling a scan preserves completed work for the next run.
-- `muzaiten-features refresh` is substantially faster on large libraries: mel
+- `muzaiten features refresh` is substantially faster on large libraries: mel
   analysis now skips zero filterbank weights, reuses per-thread filterbanks,
   groups tracks with a duration sliding window, and computes chromaprints
   in-process after a conformance check against fpcalc-era fingerprints.
-- Audio analysis now has explicit power levels. `muzaiten-features refresh --power`
+- Audio analysis now has explicit power levels. `muzaiten features refresh --power`
   accepts `background`, `balanced`, and `turbo`, reports the effective power
   and job count in JSON, and the app persists `Library > Audio analysis >
   Analysis power` with a background default.
@@ -1848,7 +1853,7 @@
 - Scalar features are now consumed only when their per-row DSP version matches
   the running build, so radio never treats an untouched old store or a
   cancel/resume mixed-version store as current. The analysis status dialog,
-  `muzaitenctl features-status`, and `muzaiten-features` JSON now expose the stale
+  `muzaiten features-status`, and `muzaiten features` JSON now expose the stale
   portion without redefining the existing total featured count.
 - Feature fill now uses the configured analysis worker count to decode and
   analyze stale group representatives concurrently while keeping
@@ -1926,7 +1931,7 @@
 
 - Documentation restructure: the README is now a concise front page and the
   deep guides moved to docs/ (search, radio/recommendation engine,
-  playlists, controls, muzaitenctl reference, runtime paths).
+  playlists, controls, muzaiten reference, runtime paths).
 - Track context menus now share one canonical action builder across the library
   table, queue, search results, playlist items, file explorers, and Music
   Explorer inline tracks. The shared menus add `Copy path`, make Search expose
@@ -1954,19 +1959,19 @@
   vocabulary, and `Library > Audio analysis` opens read-only status and
   duplicate-copy dialogs with pin/unpin controls.
 - `Library > Audio analysis > Analyze library audio` now starts the bundled
-  `muzaiten-features` from inside the app, with live menu progress, cancel, and a
+  `muzaiten features` from inside the app, with live menu progress, cancel, and a
   completion summary. The indexer gained a `--progress` stderr stream so JSON
   stdout stays machine-readable.
 - `Radio > Scoring weights...` now edits the active scoring weights, manages
   named tuning profiles, and can save suggestion-only learned profiles from the
-  same local radio telemetry used by `muzaitenctl radio-learn`.
-- Clean-room scalar extraction is now live end to end: `muzaiten-features` is a
+  same local radio telemetry used by `muzaiten radio-learn`.
+- Clean-room scalar extraction is now live end to end: `muzaiten features` is a
   C++ binary built with the app, writes schema-v3 `features.sqlite` rows with
   DSP tempo/loudness/energy/spectral scalars, and replaces the GPL-blocked
   bliss sidecar plan. The Rust indexer crate and top-level `sidecar/` layout
   were retired; the optional CLAP embedder now lives under `tools/features-clap`.
 - Start Radio: seed a radio session from any library track
-  (`muzaitenctl start-radio <path>` / `stop-radio`, plus a UI entry). Picks are
+  (`muzaiten start-radio <path>` / `stop-radio`, plus a UI entry). Picks are
   scored by genre, era, rating and listening affinity, with a novelty bonus for
   the unheard and artist/album throttling so a session never stalls on one
   artist or album — and every pick records why it was chosen. Song no-repeat
@@ -2030,12 +2035,12 @@
   queue state, while the radio brain restores its sequencing constraints and
   rolling mood but rebuilds candidates and listening affinity from fresh data.
 - Rediscovery and Deep cuts mixes: the Mixes menu and
-  `muzaitenctl start-mix <rediscovery|deepcuts>` can now start seedless,
+  `muzaiten start-mix <rediscovery|deepcuts>` can now start seedless,
   radio-backed sessions over long-unheard favorites or rarely played tracks by
   artists with strong listening history. Mixes reuse the normal radio queue,
   reasons, indicator, stop control, exploration, and batch-size behavior.
 - Start Artist Radio: right-click an artist in the library sidebar or run
-  `muzaitenctl start-artist-radio <artist>` to seed radio from that artist's
+  `muzaiten start-artist-radio <artist>` to seed radio from that artist's
   aggregate genres and era. The session opens with a representative track by
   the artist, then uses the normal radio batching, explanations, reroll,
   restore, and stop controls.
@@ -2054,7 +2059,7 @@
   launch, unless it was explicitly canceled — cancel is the only thing that
   stops eager auto-resume. The Scrobblers menu shows live import/sync
   progress (processed/stored counts, the point reached, and a total when
-  known) with start and cancel actions, and `muzaitenctl scrobble-backfill`
+  known) with start and cancel actions, and `muzaiten scrobble-backfill`
   gained `status` and `cancel` alongside `<listenbrainz|lastfm>`. Transient
   ListenBrainz failures (its deep-history pages are flaky) self-heal: rate
   limiting waits out the advertised window, a run that gives up retries on
@@ -2070,21 +2075,21 @@
   `Alternative | Other` no longer survive as one folded genre. A one-time
   library migration rebuilds `track_genres` from the already-stored metadata
   blobs without rescanning files.
-- `muzaitenctl genre-report` now dumps the folded genre vocabulary offline with
+- `muzaiten genre-report` now dumps the folded genre vocabulary offline with
   document frequency, radio-style IDF, alias/stoplist status, sample artists,
   and curation flags for near-duplicates, separators, classifier-looking tags,
   and non-ASCII genre names.
-- `muzaitenctl radio-reasons` now prints the active radio session's stored pick
+- `muzaiten radio-reasons` now prints the active radio session's stored pick
   explanations, including scorer components, so tuning can inspect the live
   queue without hovering UI tooltips.
 - Radio can now ignore curated real genres without hiding them elsewhere:
   schema v14 adds `radio_ignored_genres`, radio session genre joins/scoring skip
-  ignored canonical genres, `genre-report` marks them, and `muzaitenctl`
+  ignored canonical genres, `genre-report` marks them, and `muzaiten`
   provides `radio-genre`/`genre-alias` curation verbs.
-- `muzaitenctl radio-weights` now exposes validated get/set/save/apply/list/remove
+- `muzaiten radio-weights` now exposes validated get/set/save/apply/list/remove
   commands for radio scoring weights, with named profiles stored in the library
   database and active changes taking effect on the next radio session.
-- `muzaitenctl radio-learn` now suggests a local learned radio-weight profile
+- `muzaiten radio-learn` now suggests a local learned radio-weight profile
   from accumulated radio-pick telemetry and play outcomes; dry-runs print the
   multiplier table and JSON diff, while saves create a named profile for later
   explicit `radio-weights apply`.
@@ -2095,11 +2100,11 @@
   available Rust bliss crates are GPL-only.
 - The app now opens `features.sqlite` read-only when present and exposes a
   `FeatureStore` seam for later radio consumers, while
-  `muzaitenctl features-status` reports local coverage without a running app.
+  `muzaiten features-status` reports local coverage without a running app.
 - Radio now uses `features.sqlite` content groups when present: duplicate copies
   share one recommendation identity, candidate explanations follow the resolved
   queued copy, and playback prefers the highest-quality copy unless the user
-  pins a different path. `muzaitenctl duplicate-groups`, `pin-copy`, and
+  pins a different path. `muzaiten duplicate-groups`, `pin-copy`, and
   `unpin-copy` expose the local duplicate sets and per-group override.
 - When `features.sqlite` includes scalar feature rows, radio scoring now adds
   explainable tempo and energy proximity components to the existing genre, era,
@@ -2114,7 +2119,7 @@
   augments seeded/anchorless candidate pools with precomputed sonic neighbors,
   helping tag-poor tracks participate without changing behavior for libraries
   that have no embeddings.
-- `muzaitenctl semantic-search "<text>"` now performs CLI-only free-text
+- `muzaiten semantic-search "<text>"` now performs CLI-only free-text
   semantic library search by embedding the query through the optional
   semantic provider, cosine-ranking stored CLAP content-group
   embeddings, and returning each group as its preferred library copy with a
@@ -2131,12 +2136,12 @@
   component breakdown, active weights, session kind, exploration value, and
   total score in `history.sqlite`, without feeding that data back into current
   recommendation scoring.
-- `muzaitenctl scrobble-backfill reset <listenbrainz|lastfm>` clears a service's
+- `muzaiten scrobble-backfill reset <listenbrainz|lastfm>` clears a service's
   completed/synced marker so the next import re-walks full history. This recovers
   listens added *behind* an already-imported range, which the completed-import
   early-stop would otherwise never revisit; imported-listen dedup keeps the
   re-walk safe, and `reset` is refused while a backfill is running. README's
-  `muzaitenctl` reference now documents the full backfill verb set.
+  `muzaiten` reference now documents the full backfill verb set.
 
 ## [2026.07.01.2]
 
@@ -2452,7 +2457,7 @@
   and a gapless-safe next-track policy.
 - Added fold-aware search across diacritics, non-Latin scripts, and Japanese
   readings, with a persistent on-disk index cache.
-- Added `muzaitenctl search`, including streaming output and an interactive fzf
+- Added `muzaiten search`, including streaming output and an interactive fzf
   picker, plus an IPC command for enqueuing multiple tracks.
 
 ### Changed
@@ -2474,7 +2479,7 @@
 - Added playlist import from track lists and YouTube/YT Music via `yt-dlp`, with
   candidate matching, comments, and bulk import UI.
 - Added local listen history, shared offline scrobble buffering, a local command
-  socket, and the `muzaitenctl` client.
+  socket, and the `muzaiten` client.
 
 ### Changed
 

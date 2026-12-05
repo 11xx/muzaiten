@@ -300,7 +300,7 @@ playback uses the same card under the same rule.
 The line under both sides reports the transport in use (and why Auto chose
 it), where playback is going, and whether it is waiting or falling back. A
 waiting or falling-back output also shows in the status bar, and
-`muzaitenctl status` reports it (see [cli.md](cli.md)).
+`muzaiten status` reports it (see [cli.md](cli.md)).
 
 ## File explorers
 

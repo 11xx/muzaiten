@@ -1369,9 +1369,9 @@ foreach(frontend_target
     target_link_libraries(${frontend_target} PUBLIC muzaiten_runtime Qt6::Concurrent)
 endforeach()
 
-add_executable(muzaiten src/app/main.cpp resources/resources.qrc)
-muzaiten_configure_executable(muzaiten)
-target_link_libraries(muzaiten PRIVATE muzaiten_app muzaiten_ui_app)
+add_executable(muzaiten-desktop src/app/main.cpp resources/resources.qrc)
+muzaiten_configure_executable(muzaiten-desktop)
+target_link_libraries(muzaiten-desktop PRIVATE muzaiten_app muzaiten_ui_app)
 
 # Command-line client. Shares the state-path resolution (AppPaths) so it always
 # finds the instance matching its environment. `search` runs standalone: it
@@ -1381,7 +1381,7 @@ add_library(muzaiten_cli STATIC src/cli/SearchCli.cpp)
 muzaiten_configure_library(muzaiten_cli)
 target_link_libraries(muzaiten_cli PUBLIC muzaiten_catalogue_search Qt6::Core)
 
-add_executable(muzaitenctl
+add_executable(muzaiten
     src/cli/DesktopControlCli.cpp
     src/cli/MuzaitenCtl.cpp
     src/cli/PortableCli.cpp
@@ -1389,9 +1389,11 @@ add_executable(muzaitenctl
     src/cli/LegacyBridgeCli.cpp
     src/cli/IdentityCli.cpp
     src/cli/AuthorityCli.cpp
+    src/indexer/FeaturesMain.cpp
+    src/indexer/FeaturesPack.cpp
 )
-muzaiten_configure_executable(muzaitenctl)
-target_link_libraries(muzaitenctl PRIVATE
+muzaiten_configure_executable(muzaiten)
+target_link_libraries(muzaiten PRIVATE
     muzaiten_runtime
     muzaiten_version
     muzaiten_cli
@@ -1401,9 +1403,11 @@ target_link_libraries(muzaitenctl PRIVATE
     muzaiten_ipc
     muzaiten_reco
     muzaiten_scrobble
+    muzaiten_core
     Qt6::Core
     Qt6::Network
     Qt6::Sql
+    PkgConfig::Chromaprint
 )
 
 # The scalar analyzer is its own target so every consumer (indexer, tests,
@@ -1424,18 +1428,7 @@ target_compile_options(muzaiten_dsp PRIVATE
     $<$<AND:$<CXX_COMPILER_ID:GNU,Clang>,$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>>:-O3>
 )
 
-add_executable(muzaiten-features src/indexer/FeaturesMain.cpp src/indexer/FeaturesPack.cpp)
-muzaiten_configure_executable(muzaiten-features)
-target_link_libraries(muzaiten-features PRIVATE
-    muzaiten_version
-    muzaiten_core
-    muzaiten_dsp
-    muzaiten_features
-    muzaiten_audio_fingerprint
-    Qt6::Core
-    Qt6::Sql
-    PkgConfig::Chromaprint
-)
+target_link_libraries(muzaiten PRIVATE muzaiten_dsp)
 
 # Installation (freedesktop integration). Lets distro packaging and `make dev`
 # alike drop the binary plus a desktop entry, icon, and AppStream metadata into
@@ -1444,7 +1437,7 @@ include(GNUInstallDirs)
 include(cmake/HanNotices.cmake)
 muzaiten_install_han_notices("${CMAKE_CURRENT_SOURCE_DIR}" "${Python3_EXECUTABLE}")
 
-install(TARGETS muzaiten muzaitenctl muzaiten-features
+install(TARGETS muzaiten muzaiten-desktop
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 # The standalone playlist-import helper (convert/youtube subcommands). Deployed

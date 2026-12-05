@@ -528,7 +528,7 @@ class OnnxClapEmbedder:
             if not current.present or not current.valid:
                 raise FileNotFoundError(
                     f"converted CLAP model is missing or invalid: {current.path}; "
-                    "run `muzaiten-features model download`"
+                    "run `muzaiten features model download`"
                 )
             artifact_path = current.path
         else:
@@ -673,7 +673,7 @@ class OnnxClapEmbedder:
         if not path.is_file():
             raise FileNotFoundError(
                 f"the {component} model component is not installed ({path} is missing); "
-                "run `muzaiten-features model download` with the full bundle"
+                "run `muzaiten features model download` with the full bundle"
             )
         return path
 

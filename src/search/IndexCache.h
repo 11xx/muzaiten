@@ -7,7 +7,7 @@
 // expensive part. This cache stores the already-folded SearchRecords so a warm
 // start skips both the read and the fold. The streaming TrackSearchCursor is
 // the builder (and the cold-start fallback); this is the fast path the GUI and
-// muzaitenctl both load.
+// muzaiten both load.
 //
 // Freshness uses a trigger-maintained source revision, database identity/path,
 // and format/fold/schema versions. Signature reads do not scan library rows.

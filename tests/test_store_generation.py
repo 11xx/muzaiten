@@ -44,7 +44,7 @@ class StoreGenerationTest(unittest.TestCase):
                         XDG_RUNTIME_DIR=str(runtime), PATH="/usr/bin:/bin", UV_TOOL_BIN_DIR=str(self.root / "uv-bin"))
 
     def invoke(self, binary, *args, **env):
-        return subprocess.run([str(binary), *map(str, args)], cwd=self.root,
+        return subprocess.run([str(binary), *(["features"] if binary is FEATURES else []), *map(str, args)], cwd=self.root,
                               env=self.env | env, capture_output=True, text=True, timeout=30)
 
     def launch(self, root, **env):

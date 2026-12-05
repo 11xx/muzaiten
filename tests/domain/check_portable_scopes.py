@@ -239,7 +239,7 @@ def upgrade(tmp):
     old = extension("example.old/1", identity("playlist"), "legacy inert passage")
     rows = [header("mzt"), row("recording"), *places(identity("recording"), 1)]
     listed = document(tmp / "before-upgrade.mzt", "mzt", *rows, old)
-    baseline = legacy / "muzaitenctl"
+    baseline = legacy / "muzaiten"
     assert cli(env, "import", listed, executable=baseline)["playlists"] == 1
     listener, history, listen = (identity(k) for k in ("listener", "history", "listen"))
     old_history = extension("example.old/1", listen, "legacy history passage")

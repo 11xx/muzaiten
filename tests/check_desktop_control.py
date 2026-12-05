@@ -17,14 +17,14 @@ if (os.getenv("HOME"), os.getenv("MUZAITEN_STATE_ROOT"), os.getenv("QT_QPA_PLATF
 build = Path(sys.argv.pop(1)).resolve()
 tests = Path(__file__).resolve().parent
 sys.path.insert(0, str(tests / "bridge"))
-sys.argv[1:] = [str(build / "muzaitenctl"), str(build / "muzaiten"), str(tests / "musicdata/contract.tar.gz")]
+sys.argv[1:] = [str(build / "muzaiten"), str(build / "muzaiten-desktop"), str(tests / "musicdata/contract.tar.gz")]
 from check_cutover import LegacyCutover
 
 EXT = "example.measure"
 
 
 def ctl(env, *args, success=True):
-    proc = subprocess.run([build / "muzaitenctl", "--json", *args], env=env, text=True,
+    proc = subprocess.run([build / "muzaiten", "--json", *args], env=env, text=True,
                           capture_output=True, timeout=22)
     assert (proc.returncode == 0) == success, (args, proc.returncode, proc.stdout, proc.stderr)
     return json.loads(proc.stdout)
@@ -32,7 +32,7 @@ def ctl(env, *args, success=True):
 
 @contextmanager
 def desktop(env, trace):
-    with trace.open("w") as stream, subprocess.Popen([build / "muzaiten"], env=env, stderr=stream) as host:
+    with trace.open("w") as stream, subprocess.Popen([build / "muzaiten", "gui"], env=env, stderr=stream) as host:
         try:
             yield host
         finally:
@@ -86,9 +86,9 @@ def main(case):
         elapsed = [row["ms"] for row in timeline["phases"]]
         assert elapsed == sorted(elapsed) and elapsed[0] >= 0
         assert ctl(env, "instance")["startup_complete"]
-        refused = subprocess.run([build / "muzaiten"], env=env, capture_output=True, timeout=5)
+        refused = subprocess.run([build / "muzaiten", "gui"], env=env, capture_output=True, timeout=5)
         assert refused.returncode and b"own" in refused.stderr.lower(), refused
-        activate = subprocess.run([build / "muzaiten"], env=dict(env, MUZAITEN_REFUSE_SECOND_INSTANCE="0"),
+        activate = subprocess.run([build / "muzaiten", "gui"], env=dict(env, MUZAITEN_REFUSE_SECOND_INSTANCE="0"),
                                   capture_output=True, timeout=5)
         assert activate.returncode == 0 and ctl(env, "instance")["pid"] == host.pid, activate
         assert not ctl(env, "startup", "--wait", "absent", "--timeout", "60", success=False)["ok"]
@@ -163,7 +163,7 @@ def main(case):
         host.send_signal(signal.SIGSTOP)
         _, status = os.waitpid(host.pid, os.WUNTRACED)
         assert os.WIFSTOPPED(status)
-        with subprocess.Popen([build / "muzaitenctl", "quit", "--wait", "--json"], env=env,
+        with subprocess.Popen([build / "muzaiten", "quit", "--wait", "--json"], env=env,
                               text=True, stdout=subprocess.PIPE) as waiter:
             until = time.monotonic() + 4
             while time.monotonic() < until:

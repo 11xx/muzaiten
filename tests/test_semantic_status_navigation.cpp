@@ -291,7 +291,7 @@ class DelayedSemanticStatusFixture final {
 public:
     DelayedSemanticStatusFixture()
         : root(QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT")).filePath(QStringLiteral("semantic-helper")))
-        , binary(QDir(root).filePath(QStringLiteral("muzaiten-features")))
+        , binary(QDir(root).filePath(QStringLiteral("muzaiten")))
         , savedPath(qgetenv("PATH"))
     {
     }
@@ -308,7 +308,7 @@ import sys
 import time
 
 root = pathlib.Path(__file__).resolve().parent
-args = sys.argv[1:]
+args = sys.argv[2:] if sys.argv[1:2] == ["features"] else sys.argv[1:]
 
 def record_json(path, value):
     temporary = path.with_suffix(".tmp")
@@ -595,11 +595,11 @@ private slots:
     {
         QFETCH(bool, forDownload);
         const QString root = QDir(qEnvironmentVariable("MUZAITEN_STATE_ROOT")).filePath(QStringLiteral("real-helper"));
-        const QString helper = QDir(root).filePath(QStringLiteral("muzaiten-features"));
+        const QString helper = QDir(root).filePath(QStringLiteral("muzaiten"));
         const QString provider = QDir(root).filePath(QStringLiteral("provider"));
         QVERIFY(QDir().mkpath(root));
-        const QString featuresBinary = qEnvironmentVariable("MUZAITEN_FEATURES_BINARY");
-        QVERIFY2(QFileInfo(featuresBinary).isExecutable(), "Set MUZAITEN_FEATURES_BINARY to the built native helper");
+        const QString featuresBinary = qEnvironmentVariable("MUZAITEN_BINARY");
+        QVERIFY2(QFileInfo(featuresBinary).isExecutable(), "Set MUZAITEN_BINARY to the built native helper");
         QVERIFY(QFile::link(featuresBinary, helper));
         QVERIFY(writeFixtureFile(provider, R"PY(#!/usr/bin/env python3
 import json

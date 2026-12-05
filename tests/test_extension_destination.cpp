@@ -661,7 +661,7 @@ private slots:
             QCOMPARE(panelShows(u"999 kbps"_s), !unverified);
 
             QProcess status;
-            status.start(QCoreApplication::applicationDirPath() + u"/../muzaitenctl"_s, {u"status"_s});
+            status.start(QCoreApplication::applicationDirPath() + u"/../muzaiten"_s, {u"status"_s});
             QVERIFY(status.waitForFinished(5000));
             QCOMPARE(status.exitCode(), 0);
             const auto output = QString::fromUtf8(status.readAllStandardOutput());

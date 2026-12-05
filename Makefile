@@ -167,19 +167,19 @@ test-all:
 	tools/test-session "$(BUILD_DIR)" $(CTEST) --test-dir "$(BUILD_DIR)" -j1 --no-tests=error --output-on-failure
 
 smoke:
-	timeout 2s env QT_QPA_PLATFORM=$(QT_QPA_PLATFORM) ./$(APP); \
+	timeout 2s env QT_QPA_PLATFORM=$(QT_QPA_PLATFORM) ./$(APP) gui; \
 	status=$$?; \
 	if [ $$status -ne 0 ] && [ $$status -ne 124 ]; then \
 		exit $$status; \
 	fi
 
 run:
-	./$(APP) --verbose
+	./$(APP) gui --verbose
 
 # Dev launcher: MUZAITEN_DEV_STATE points all dirs at ./dev-state (CWD-relative),
 # so data/state/cache are isolated in the repo and shared across every build dir.
 dev: build
-	env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET MUZAITEN_DEV_STATE=1 ./$(APP) --verbose
+	env -u MUZAITEN_LASTFM_API_KEY -u MUZAITEN_LASTFM_SHARED_SECRET MUZAITEN_DEV_STATE=1 ./$(APP) gui --verbose
 
 # Captures still PNGs plus an animated PNG (02-search.png, an APNG) for the search
 # demo. The runner detects APNG chunks and optimizes only static images, since

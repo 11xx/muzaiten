@@ -109,7 +109,7 @@ class Gateway(BaseHTTPRequestHandler):
 
 
 def ctl(env, *args, timeout=3, optional=False):
-    result = subprocess.run([BUILD / "muzaitenctl", "--json", *args], env=env,
+    result = subprocess.run([BUILD / "muzaiten", "--json", *args], env=env,
                             capture_output=True, text=True, timeout=timeout)
     if optional and result.returncode:
         return {}
@@ -143,7 +143,7 @@ def latest_render(env, previous):
 
 @contextmanager
 def desktop(env, trace):
-    with trace.open("w") as output, subprocess.Popen([BUILD / "muzaiten"], env=env,
+    with trace.open("w") as output, subprocess.Popen([BUILD / "muzaiten", "gui"], env=env,
                                                        stderr=output, stdout=subprocess.DEVNULL) as host:
         try:
             yield host

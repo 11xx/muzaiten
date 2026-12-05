@@ -301,7 +301,7 @@ QByteArray TasteProfileTest::cli(const QString &root, const QStringList &argumen
     environment.insert(QStringLiteral("MUZAITEN_STATE_ROOT"), root);
     environment.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
     process.setProcessEnvironment(environment);
-    const QString binary = QCoreApplication::applicationDirPath() + QStringLiteral("/../muzaitenctl");
+    const QString binary = QCoreApplication::applicationDirPath() + QStringLiteral("/../muzaiten");
     process.start(binary, arguments);
     const bool finished = process.waitForFinished(30000);
     const QByteArray output = process.readAllStandardOutput();

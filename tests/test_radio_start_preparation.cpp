@@ -540,7 +540,7 @@ private slots:
     }
 
     // Claim: a delayed radio start taking longer than the generic 5s CLI reply
-    // timeout still completes cleanly through muzaitenctl with a matching
+    // timeout still completes cleanly through muzaiten with a matching
     // queue replacement.
     void delayedIpcStartSucceedsBeyondDefaultCliTimeout()
     {
@@ -569,7 +569,7 @@ private slots:
             gateCv.wait_for(lock, std::chrono::milliseconds(5300), [&] { return abortDelay; });
         };
 
-        const QString cliBinary = QCoreApplication::applicationDirPath() + QStringLiteral("/../muzaitenctl");
+        const QString cliBinary = QCoreApplication::applicationDirPath() + QStringLiteral("/../muzaiten");
         QVERIFY2(QFileInfo::exists(cliBinary), qPrintable(cliBinary));
 
         QProcess cli;
@@ -610,7 +610,7 @@ private slots:
         populateLibrary(core);
         const Track sentinel = sentinelQueue(core);
         const QString serverPath = core.ipc()->serverPath();
-        const QString cliBinary = QCoreApplication::applicationDirPath() + QStringLiteral("/../muzaitenctl");
+        const QString cliBinary = QCoreApplication::applicationDirPath() + QStringLiteral("/../muzaiten");
         QVERIFY2(QFileInfo::exists(cliBinary), qPrintable(cliBinary));
 
         struct Gate {
@@ -655,7 +655,7 @@ private slots:
         });
         core.m_radioPreparationWorkerHook = [&gate]() { gate.enter(); };
 
-        // 1. Real muzaitenctl terminated mid-preparation: disconnect cancels
+        // 1. Real muzaiten terminated mid-preparation: disconnect cancels
         // preparation and late worker completion never touches the queue.
         {
             gate.reset();

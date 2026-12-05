@@ -2,7 +2,7 @@
 
 #include <QString>
 
-// Shared between the app's IpcServer and the muzaitenctl client so both sides
+// Shared between the app's IpcServer and the muzaiten client so both sides
 // derive the same socket path from the same state-resolution rules (AppPaths).
 namespace IpcSocket {
 

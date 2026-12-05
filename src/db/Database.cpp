@@ -806,7 +806,7 @@ bool Database::migrate()
 
     // v15: named runtime radio scoring-weight profiles. The active profile
     // remains the existing app_settings radio.scoringWeights value; this table
-    // stores listable snapshots that muzaitenctl can apply without sqlite3.
+    // stores listable snapshots that muzaiten can apply without sqlite3.
     const QStringList v15Statements = {
         QStringLiteral("CREATE TABLE IF NOT EXISTS radio_weight_profiles (name TEXT PRIMARY KEY, weights_json TEXT NOT NULL, updated_at TEXT NOT NULL)"),
         QStringLiteral("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(15, datetime('now'))"),

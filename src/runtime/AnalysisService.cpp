@@ -30,7 +30,7 @@ void checkpointFeaturesWalIfPresent(const QString &featuresPath)
     if (lockFile.isEmpty()) return;
     QLockFile lock(lockFile);
     if (!lock.tryLock(0)) return;
-    const QString connectionName = QStringLiteral("muzaiten-features-checkpoint-%1")
+    const QString connectionName = QStringLiteral("muzaiten-feature-checkpoint-%1")
         .arg(QUuid::createUuid().toString(QUuid::Id128));
     {
         QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), connectionName);
@@ -80,7 +80,7 @@ void AnalysisService::start(const QString &binary, int power)
     if (m_stopping) return;
     if (running()) { emit notice(QStringLiteral("Audio analysis is already running"),5000); return; }
     m_binary = binary; m_power = std::clamp(power,0,2);
-    if (binary.isEmpty()) { emit notice(QStringLiteral("muzaiten-features was not found next to the app or on PATH"),8000); return; }
+    if (binary.isEmpty()) { emit notice(QStringLiteral("muzaiten was not found next to the app or on PATH"),8000); return; }
     if (m_indexes) { m_waiting = true; emit notice(QStringLiteral("Starting audio analysis..."),0); return; }
     m_stdout.clear(); m_stderr.clear(); m_diagnostics.clear(); m_result = {}; m_status = {};
     static const char *const powers[] = {"background","balanced","turbo"};
@@ -104,7 +104,7 @@ void AnalysisService::start(const QString &binary, int power)
         emit statusChanged(status()); emit finished({},failure,false); emit notice(failure,10000);
     });
     process->setProgram(binary);
-    process->setArguments({QStringLiteral("refresh"),QStringLiteral("--library"),m_database.path(),QStringLiteral("--state"),m_settings.path(),QStringLiteral("--features"),m_featuresPath,
+    process->setArguments({QStringLiteral("features"),QStringLiteral("refresh"),QStringLiteral("--library"),m_database.path(),QStringLiteral("--state"),m_settings.path(),QStringLiteral("--features"),m_featuresPath,
                            QStringLiteral("--power"),m_status.power,QStringLiteral("--progress=jsonl")});
     emit statusChanged(status());
     emit notice(QStringLiteral("Starting audio analysis..."),0);
@@ -199,7 +199,7 @@ void AnalysisService::requestSemanticStatus(const QString &binary, quint64 gener
     cancelSemanticStatus();
     m_semanticGeneration = generation;
     if (binary.isEmpty()) {
-        emit semanticStatusFinished(generation, {}, QStringLiteral("muzaiten-features was not found"));
+        emit semanticStatusFinished(generation, {}, QStringLiteral("muzaiten was not found"));
         return;
     }
     auto *process = new SemanticStatusProcess(this);
@@ -257,7 +257,7 @@ void AnalysisService::requestSemanticStatus(const QString &binary, quint64 gener
             QStringLiteral("Semantic provider status check timed out after 45 seconds"));
     });
     process->setProgram(binary);
-    process->setArguments({QStringLiteral("status"), QStringLiteral("--semantic-only"), QStringLiteral("--state"), m_settings.path(), QStringLiteral("--json")});
+    process->setArguments({QStringLiteral("features"), QStringLiteral("status"), QStringLiteral("--semantic-only"), QStringLiteral("--state"), m_settings.path(), QStringLiteral("--json")});
     timeout->start();
     process->start();
 }
@@ -280,7 +280,7 @@ void AnalysisService::cancelSemanticStatus(quint64 generation)
 void AnalysisService::downloadSemanticModel(const QString &binary, const QString &components)
 {
     if (m_stopping || m_model) { emit notice(QStringLiteral("Semantic model download is already running"),5000); return; }
-    if (binary.isEmpty()) { emit semanticModelFinished(QStringLiteral("muzaiten-features was not found")); return; }
+    if (binary.isEmpty()) { emit semanticModelFinished(QStringLiteral("muzaiten was not found")); return; }
     auto *process = new QProcess(this); m_model = process; trackProcess(process);
     m_modelOutput.clear(); m_modelError.clear();
     connect(process,&QProcess::readyReadStandardOutput,this,[this,process] { if (m_model == process) readOutput(process,m_modelOutput,false); });
@@ -302,7 +302,7 @@ void AnalysisService::downloadSemanticModel(const QString &binary, const QString
         if (error == QProcess::FailedToStart && m_model == process) { m_model = nullptr; emit semanticModelFinished(process->errorString()); }
     });
     process->setProgram(binary);
-    process->setArguments({QStringLiteral("model"),QStringLiteral("download"),QStringLiteral("--state"),m_settings.path(),
+    process->setArguments({QStringLiteral("features"),QStringLiteral("model"),QStringLiteral("download"),QStringLiteral("--state"),m_settings.path(),
                            QStringLiteral("--features"),m_featuresPath,QStringLiteral("--components"),components,QStringLiteral("--progress=jsonl")});
     emit notice(QStringLiteral("Starting semantic model download…"), 0);
     emit semanticModelProgress({});

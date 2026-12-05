@@ -66,7 +66,8 @@ int main(int argc, char **argv)
     QCoreApplication app(argc, argv);
     const QDir root(qEnvironmentVariable("MUZAITEN_SEMANTIC_FIXTURE_ROOT"));
     if (root.path() == QLatin1String(".")) return 2;
-    const QStringList args = app.arguments().mid(1);
+    QStringList args = app.arguments().mid(1);
+    if (args.value(0) == QLatin1String("features")) args.removeFirst();
     if (args.value(0) == QLatin1String("sentinel")) {
         if (!record(root, QStringLiteral("sentinel.json"), processIdentity())) return 2;
         hold(root, QStringLiteral("sentinel-release"));

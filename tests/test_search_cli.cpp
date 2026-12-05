@@ -212,11 +212,11 @@ bool createSemanticFeatureFixture(const QString &path, const QVector<SemanticFea
     return ok;
 }
 
-QString muzaitenCtlPath()
+QString muzaitenCommandPath()
 {
     QDir buildDir(QCoreApplication::applicationDirPath());
     buildDir.cdUp();
-    return buildDir.filePath(QStringLiteral("muzaitenctl"));
+    return buildDir.filePath(QStringLiteral("muzaiten"));
 }
 
 QJsonDocument runJsonCommand(const QString &program, const QStringList &arguments, QString *error)
@@ -514,7 +514,7 @@ private slots:
     {
         const auto runSearch = [](const QStringList &arguments, QByteArray &output, QString &failure) {
             QProcess process;
-            process.setProgram(muzaitenCtlPath());
+            process.setProgram(muzaitenCommandPath());
             process.setArguments(arguments);
             process.start();
             if (!process.waitForFinished(10000)) {
@@ -550,7 +550,7 @@ private slots:
 
     void fzfRecordsMatchWarmCacheAndRefresh()
     {
-        const QString ctlPath = muzaitenCtlPath();
+        const QString ctlPath = muzaitenCommandPath();
         const QString scriptPath = QStandardPaths::findExecutable(QStringLiteral("script"));
         QVERIFY2(QFileInfo::exists(ctlPath), qPrintable(ctlPath));
         if (scriptPath.isEmpty()) QSKIP("util-linux script is needed for the fzf PTY fixture");
@@ -717,7 +717,7 @@ private slots:
                                               &error),
                  qPrintable(error));
 
-        const QString ctlPath = muzaitenCtlPath();
+        const QString ctlPath = muzaitenCommandPath();
         QVERIFY2(QFileInfo::exists(ctlPath), qPrintable(ctlPath));
 
         QProcess ctl;
@@ -751,7 +751,7 @@ private slots:
 
     void semanticSearchWithoutEmbedderReportsCleanError()
     {
-        const QString ctlPath = muzaitenCtlPath();
+        const QString ctlPath = muzaitenCommandPath();
         QVERIFY2(QFileInfo::exists(ctlPath), qPrintable(ctlPath));
 
         const QString isolatedDataDir = m_temp.path() + QStringLiteral("/no-embedder-data");
@@ -873,7 +873,7 @@ private slots:
         }
         QCOMPARE(earlySkips, 2);
 
-        const QString ctlPath = muzaitenCtlPath();
+        const QString ctlPath = muzaitenCommandPath();
         QVERIFY2(QFileInfo::exists(ctlPath), qPrintable(ctlPath));
 
         QProcess dryRun;
@@ -944,7 +944,7 @@ private slots:
 
     void radioProfileExchangeUsesLocalFiles()
     {
-        const QString ctl = muzaitenCtlPath();
+        const QString ctl = muzaitenCommandPath();
         QVERIFY(QFileInfo::exists(ctl));
         QTemporaryDir isolated;
         QVERIFY(isolated.isValid());
@@ -1080,7 +1080,7 @@ private slots:
         QTRY_VERIFY(finished);
         QVERIFY(persisted);
 
-        const QString ctlPath = muzaitenCtlPath();
+        const QString ctlPath = muzaitenCommandPath();
         QVERIFY2(QFileInfo::exists(ctlPath), qPrintable(ctlPath));
         const auto run = [&ctlPath](const QStringList &arguments, QJsonDocument *document) {
             QString error;

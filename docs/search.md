@@ -433,7 +433,7 @@ track matching several alternatives ranks by its best one. As in fzf, a `|`
 before the first term or right after another `|` is literal text, a trailing
 `|` does nothing, and `a|b` without spaces is one term. In a terminal, quote
 the query so the shell does not read the bar as a pipe:
-`muzaitenctl search 'beatles | stones'`.
+`muzaiten search 'beatles | stones'`.
 
 A fuzzy free-text term matches a file path within one folder name or the
 file name, the library's own root folders included, so letters scattered
@@ -476,17 +476,17 @@ the full indexed library.
 
 ## Search from the terminal
 
-`muzaitenctl search` runs **entirely client-side**, opening the library
+`muzaiten search` runs **entirely client-side**, opening the library
 database and the shared folded-index cache directly, so it works whether or
 not the app is running:
 
 ```sh
-muzaitenctl search sanshin            # TSV: path  title  artist  album  date  ms  rating
-muzaitenctl search --plain utada      # human-readable blocks
-muzaitenctl search --limit 5 --json jazz
-muzaitenctl search --fuzzy nhuage     # fuzzy instead of exact substring
-muzaitenctl search --refresh          # rebuild the cache; --clear-cache to drop it
-muzaitenctl search --cache-info       # JSON decision, source revision and record count
+muzaiten search sanshin            # TSV: path  title  artist  album  date  ms  rating
+muzaiten search --plain utada      # human-readable blocks
+muzaiten search --limit 5 --json jazz
+muzaiten search --fuzzy nhuage     # fuzzy instead of exact substring
+muzaiten search --refresh          # rebuild the cache; --clear-cache to drop it
+muzaiten search --cache-info       # JSON decision, source revision and record count
 ```
 
 With no query in a terminal (and `fzf` installed) it launches an **fzf
@@ -515,5 +515,5 @@ inside the Search view: a semantic search dialog embeds the description
 with the CLAP provider and ranks the analyzed library by audio similarity,
 with play/queue actions on the rich result rows. Repeat queries answer
 instantly from the shared query-vector cache. The same engine drives
-`muzaitenctl semantic-search`; see [radio.md](radio.md) for the analysis
+`muzaiten semantic-search`; see [radio.md](radio.md) for the analysis
 pipeline behind it.

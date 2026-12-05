@@ -1018,12 +1018,12 @@ describes the backend type. `state` is `unchecked`, `ready`, `locked`,
 These fields carry no credential, slot name or account value.
 
 ```sh
-muzaitenctl extensions list
-muzaitenctl --json extensions status example.fixture
-muzaitenctl extensions enable example.fixture --grant connections --grant work.status
-muzaitenctl extensions connect example.fixture
-muzaitenctl extensions invoke example.fixture favorites '{"text":"example"}'
-muzaitenctl extensions disable example.fixture --acknowledge-backlog
+muzaiten extensions list
+muzaiten --json extensions status example.fixture
+muzaiten extensions enable example.fixture --grant connections --grant work.status
+muzaiten extensions connect example.fixture
+muzaiten extensions invoke example.fixture favorites '{"text":"example"}'
+muzaiten extensions disable example.fixture --acknowledge-backlog
 ```
 
 Enabling is authorization to run the fingerprinted local program without a

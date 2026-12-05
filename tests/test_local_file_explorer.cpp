@@ -4267,9 +4267,9 @@ void LocalFileExplorerTest::sharingPrivacyOccurrenceExtensions()
         QVERIFY(desktop.shutdown());
     }
 
-    // 4. Export private MZT and project under unclassified-only and personal+unclassified via muzaitenctl & mdm-conform.
+    // 4. Export private MZT and project under unclassified-only and personal+unclassified via muzaiten & mdm-conform.
     const auto binDir = QFileInfo(QCoreApplication::applicationFilePath()).dir().filePath(u".."_s);
-    const auto ctl = QDir::cleanPath(binDir + u"/muzaitenctl"_s);
+    const auto ctl = QDir::cleanPath(binDir + u"/muzaiten"_s);
     const auto conform = QDir::cleanPath(binDir + u"/mdm-conform"_s);
     QVERIFY(QFileInfo::exists(ctl) && QFileInfo::exists(conform));
     const auto runTool = [](const QString &program, const QStringList &args) -> QByteArray {
@@ -5842,8 +5842,8 @@ void LocalFileExplorerTest::portableControls()
     QVERIFY(QFileInfo(guard).isFile());
     environment.insert(u"LD_PRELOAD"_s, guard);
     const auto build = testDirectory.absoluteFilePath(u".."_s);
-    const auto app = qEnvironmentVariable("MUZAITEN_PORTABLE_APP", QDir(build).filePath(u"muzaiten"_s));
-    const auto ctl = qEnvironmentVariable("MUZAITEN_PORTABLE_CTL", QDir(build).filePath(u"muzaitenctl"_s));
+    const auto app = qEnvironmentVariable("MUZAITEN_PORTABLE_APP", QDir(build).filePath(u"muzaiten-desktop"_s));
+    const auto ctl = qEnvironmentVariable("MUZAITEN_PORTABLE_CTL", QDir(build).filePath(u"muzaiten"_s));
     struct Result { int code; QByteArray output, error; };
     const auto run = [&](QStringList args) {
         QProcess process;
@@ -7662,7 +7662,7 @@ void LocalFileExplorerTest::checkpointQueueListens()
     const QDir build(QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(u".."_s));
     QProcess publish;
     publish.setProcessEnvironment(environment);
-    publish.start(build.filePath(u"muzaitenctl"_s), {u"checkpoint"_s, u"advance"_s, recovery.path()});
+    publish.start(build.filePath(u"muzaiten"_s), {u"checkpoint"_s, u"advance"_s, recovery.path()});
     QVERIFY(publish.waitForFinished(15000));
     QVERIFY2(publish.exitCode() == 0, publish.readAllStandardError().constData());
     const auto manifest = QJsonDocument::fromJson(publish.readAllStandardOutput()).object();

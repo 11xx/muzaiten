@@ -346,9 +346,9 @@ public:
     QString playlistDatabasePath() const;
     QString featuresPath() const;
     QString listenHistoryPath() const;
-    // muzaiten-features next to the app binary, else on PATH; empty when neither exists.
+    // The front command next to the app binary, else on PATH; empty when neither exists.
     static QString featuresBinary();
-    // True while the launch's background `muzaiten-features indexes` run holds
+    // True while the launch's background `muzaiten features indexes` run holds
     // the feature store's writer lock.
     bool featureIndexMaintenanceRunning() const;
     bool scrobbleOffline() const;
@@ -436,7 +436,7 @@ private:
     // import if one is pending (see startBackfill's cancel-vs-interrupt rule).
     void maybeAutoResumeListenBrainzBackfill();
     // Once per launch: when the feature store lacks an index and no analysis
-    // run is active, adds it with `muzaiten-features indexes` in the background.
+    // run is active, adds it with `muzaiten features indexes` in the background.
     void maintainFeatureIndexes();
     void finishFeatureIndexMaintenance(const QString &failure);
     void setupMprisWiring();

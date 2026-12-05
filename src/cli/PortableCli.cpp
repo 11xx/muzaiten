@@ -32,7 +32,7 @@ int printResult(QJsonObject result, bool json)
         const auto encoded = QJsonDocument(result).toJson(QJsonDocument::Compact);
         std::printf("%s\n", encoded.constData());
     } else {
-        std::fprintf(stderr, "muzaitenctl: %s\n", qPrintable(result.value(QStringLiteral("error")).toString()));
+        std::fprintf(stderr, "muzaiten: %s\n", qPrintable(result.value(QStringLiteral("error")).toString()));
     }
     return ok ? 0 : 1;
 }
@@ -116,7 +116,7 @@ int runPortableImport(QStringList arguments, bool json)
     }
     if (input.file.empty() || !arguments.isEmpty())
         return printResult(IpcSocket::portableError({CoreErrorCode::Rejected,
-            "Usage: muzaitenctl import FILE [--base ROOT --base PREDECESSOR ...]"}), json);
+            "Usage: muzaiten import FILE [--base ROOT --base PREDECESSOR ...]"}), json);
     if (input.ancestors.size() > PortableInputLimits{}.ancestors)
         return printResult(IpcSocket::portableError({CoreErrorCode::ResourceRefused, "Too many bundle ancestors"}), json);
 
@@ -138,7 +138,7 @@ int runPortableExport(QStringList arguments, bool json)
 {
     const auto usage = [&] {
         return printResult(IpcSocket::portableError({CoreErrorCode::Rejected,
-            "Usage: muzaitenctl export playlist ID FILE [--sharing [--include personal|unclassified ...]], export history LISTENER FILE [--history ID ...] [--sharing [--include personal|unclassified ...]], or export library FILE [--sharing [--include personal|unclassified ...]]"}), json);
+            "Usage: muzaiten export playlist ID FILE [--sharing [--include personal|unclassified ...]], export history LISTENER FILE [--history ID ...] [--sharing [--include personal|unclassified ...]], or export library FILE [--sharing [--include personal|unclassified ...]]"}), json);
     };
     const bool sharing = arguments.removeAll(QStringLiteral("--sharing")) != 0;
     bool includePersonal = false;
@@ -229,7 +229,7 @@ int runPortableMatches(QStringList arguments, bool json, bool decision)
     if (!decision || arguments.size() != 4 || (arguments.front() != QLatin1String("accept")
             && arguments.front() != QLatin1String("withdraw")))
         return printResult(IpcSocket::portableError({CoreErrorCode::Rejected,
-            "Usage: muzaitenctl matches RECORDING or muzaitenctl match accept|withdraw RECORDING OTHER BASIS"}), json);
+            "Usage: muzaiten matches RECORDING or muzaiten match accept|withdraw RECORDING OTHER BASIS"}), json);
 
     const bool withdraw = arguments.front() == QLatin1String("withdraw");
     QLocalSocket socket;
@@ -298,5 +298,5 @@ int runPortableProposals(QStringList arguments, bool json)
         }
     }
     return printResult(IpcSocket::portableError({CoreErrorCode::Rejected,
-        "Usage: muzaitenctl proposals PLAYLIST [DIGEST [FIRST]]"}), json);
+        "Usage: muzaiten proposals PLAYLIST [DIGEST [FIRST]]"}), json);
 }

@@ -38,7 +38,7 @@ public:
     QVector<float> lookup(const Identity &identity, const QString &queryText);
     bool store(const Identity &identity, const QString &queryText, const QVector<float> &vector);
 
-    // XDG cache location shared by muzaitenctl and the GUI.
+    // XDG cache location shared by muzaiten and the GUI.
     static QString defaultPath();
     // Whitespace-insensitive key form so "piano  jazz" and "piano jazz" hit
     // the same row; semantic content is unchanged by whitespace runs.

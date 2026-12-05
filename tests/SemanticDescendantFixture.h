@@ -19,7 +19,7 @@
 class SemanticDescendantFixture final {
 public:
     explicit SemanticDescendantFixture(const QString &directory)
-        : root(directory), binary(root.filePath(QStringLiteral("muzaiten-features")))
+        : root(directory), binary(root.filePath(QStringLiteral("muzaiten")))
         , savedPath(qgetenv("PATH")), savedRoot(qgetenv("MUZAITEN_SEMANTIC_FIXTURE_ROOT"))
     {
     }

@@ -15,7 +15,7 @@ import time
 import unittest
 
 APP = Path(sys.argv.pop(1)).resolve()
-CTL = APP.with_name("muzaitenctl")
+CTL = APP.with_name("muzaiten")
 CONTRACT = Path(__file__).resolve().parent / "musicdata/contract.tar.gz"
 STORES = {"library": "data/library.sqlite", "playlists": "data/playlists.sqlite",
           "state": "state/state.sqlite", "history": "data/history.sqlite"}
@@ -560,7 +560,7 @@ class StartupStorageTest(unittest.TestCase):
             self.assertFalse(os.path.lexists(mangled_nested_parent))
 
     def test_fresh_desktop_startup_through_dangling_state_alias(self):
-        self.assertTrue(CTL.is_file(), f"Missing muzaitenctl next to {APP}")
+        self.assertTrue(CTL.is_file(), f"Missing muzaiten next to {APP}")
         for kind in ("parent", "leaf"):
             for absolute_target in (False, True):
                 with self.subTest(kind=kind, absolute=absolute_target), tempfile.TemporaryDirectory() as tmp:
@@ -594,7 +594,7 @@ class StartupStorageTest(unittest.TestCase):
                         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, umask=0o002,
                     ) as app:
                         try:
-                            # Wait directly on the desktop IPC socket without invoking muzaitenctl
+                            # Wait directly on the desktop IPC socket without invoking muzaiten
                             # so the client cannot create the dangling state target on behalf of the app.
                             self._wait_for_ipc_socket(app, socket_path)
                             self.assertTrue(os.path.samefile(state_arg, real_state))
@@ -629,7 +629,7 @@ class StartupStorageTest(unittest.TestCase):
             self.skipTest("root bypasses permissions")
         if shutil.which("bwrap") is None:
             self.skipTest("bwrap is required for bind-mount verification")
-        self.assertTrue(CTL.is_file(), f"Missing muzaitenctl next to {APP}")
+        self.assertTrue(CTL.is_file(), f"Missing muzaiten next to {APP}")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             root, generation, runtime_config, selected_env = self._prepare_confirmed_isolated_bridge(tmp_path)
@@ -681,7 +681,7 @@ class StartupStorageTest(unittest.TestCase):
             self.skipTest("root bypasses permissions")
         if shutil.which("bwrap") is None:
             self.skipTest("bwrap is required for bind-mount verification")
-        self.assertTrue(CTL.is_file(), f"Missing muzaitenctl next to {APP}")
+        self.assertTrue(CTL.is_file(), f"Missing muzaiten next to {APP}")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             root, _, runtime_config, selected_env = self._prepare_confirmed_isolated_bridge(tmp_path)
@@ -787,7 +787,7 @@ class StartupStorageTest(unittest.TestCase):
                     self.assertFalse(lock_path.exists())
 
     def test_selected_core_preflight_rejects_damaged_tracks_schema(self):
-        self.assertTrue(CTL.is_file(), f"Missing muzaitenctl next to {APP}")
+        self.assertTrue(CTL.is_file(), f"Missing muzaiten next to {APP}")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             root, generation, _, selected_env = self._prepare_confirmed_isolated_bridge(tmp_path)

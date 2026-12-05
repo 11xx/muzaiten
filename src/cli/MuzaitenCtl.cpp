@@ -1,9 +1,9 @@
-// muzaitenctl — command-line client for the muzaiten IPC socket.
+// muzaiten — command-line client for the muzaiten IPC socket.
 //
 // Talks newline-delimited JSON to the IpcServer inside a running muzaiten
 // instance (same state-root resolution rules, so MUZAITEN_* env vars select
 // which instance). Designed for scripting and compositor keybinds:
-//   muzaitenctl rate 4 && notify-send "rated $(muzaitenctl status --format artist-title)"
+//   muzaiten rate 4 && notify-send "rated $(muzaiten status --format artist-title)"
 
 #include "cli/SearchCli.h"
 #include "cli/PortableCli.h"
@@ -41,6 +41,7 @@
 #include "search/SearchQuery.h"
 #include "search/SearchRecord.h"
 #include "core/Version.h"
+#include "indexer/FeaturesMain.h"
 
 #include <QCoreApplication>
 #include <QDate>
@@ -64,10 +65,16 @@
 #include <QUuid>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <csignal>
+#include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <limits>
+#include <optional>
+#include <string_view>
+#include <vector>
 
 #include <unistd.h>
 
@@ -85,9 +92,13 @@ constexpr int defaultSemanticSearchLimit = 20;
 void printUsage()
 {
     std::fputs(
-        "Usage: muzaitenctl [--json] <command> [args]\n"
+        "Usage: muzaiten [--json] <command> [args]\n"
+        "       muzaiten gui [GUI flags]\n"
+        "       muzaiten features <command> [args]\n"
         "\n"
         "Commands:\n"
+        "  gui                     open the desktop interface\n"
+        "  features                maintain and inspect audio features\n"
         "  status                  show the current track and player state\n"
         "  play | pause | stop     transport control\n"
         "  play-pause | toggle     toggle playback\n"
@@ -347,7 +358,7 @@ QString trackLine(const QJsonObject &track)
 
 int fail(const QString &message)
 {
-    std::fprintf(stderr, "muzaitenctl: %s\n", qPrintable(message));
+    std::fprintf(stderr, "muzaiten: %s\n", qPrintable(message));
     return 1;
 }
 
@@ -544,7 +555,7 @@ QVector<SemanticSearchResult> rankSemanticMatches(const QVector<float> &queryVec
     const auto ranked = features.rankSemantic(queryVector, maxCandidates, &embeddingCount);
     if (embeddingCount == 0) {
         if (error != nullptr) {
-            *error = QStringLiteral("features.sqlite has no active embeddings; run muzaiten-features refresh --semantic");
+            *error = QStringLiteral("features.sqlite has no active embeddings; run muzaiten features refresh --semantic");
         }
         return {};
     }
@@ -817,7 +828,7 @@ bool loadRadioProfiles(const StoreGeneration &generation, RadioProfileStore *pro
     QByteArray legacyWeights;
     const QString libraryPath = generation.library().path();
     if (QFile::exists(libraryPath)) {
-        Database db(QStringLiteral("muzaitenctl-radio-profiles-%1")
+        Database db(QStringLiteral("muzaiten-radio-profiles-%1")
                         .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
         if (!(generation.selectedCore() ? db.openReadOnly(libraryPath) : db.open(libraryPath))) {
             return false;
@@ -1496,7 +1507,7 @@ QByteArray pickerRecord(const Search::SearchRecord &r)
 
 // Interactive fzf picker over the whole library. fzf does the fuzzy matching
 // (against our pre-folded field), so romaji finds kanji; Return queues the
-// selection, Alt-Return plays it — both via `muzaitenctl enqueue` over IPC.
+// selection, Alt-Return plays it — both via `muzaiten enqueue` over IPC.
 // fzf is launched before the index loads and records are streamed in, so the
 // TUI appears instantly and fills progressively.
 int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
@@ -1567,7 +1578,7 @@ int runPicker(const QString &fzfPath, bool fuzzy, bool refresh)
     return 0;
 }
 
-// `muzaitenctl search` — standalone, fold-aware library search. Opens the
+// `muzaiten search` — standalone, fold-aware library search. Opens the
 // library DB directly and queries the folded-index cache (no running instance
 // required). With no query in a terminal it launches an fzf picker; piped, it
 // dumps the whole library. Default output is TSV; --plain a human block; --json
@@ -1749,7 +1760,7 @@ int runSemanticSearch(QStringList arguments, bool json)
     if (!QFileInfo::exists(library.path())) {
         return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
-    Database db(QStringLiteral("muzaitenctl-semantic-search-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+    Database db(QStringLiteral("muzaiten-semantic-search-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
     if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) return fail(db.lastError());
     std::optional<CoreStore> core;
     SelectedRadioLibrary::SnapshotHandle snapHandle;
@@ -1878,7 +1889,7 @@ int runGenreReport(QStringList arguments, bool json)
         return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
 
-    Database db(QStringLiteral("muzaitenctl-genre-report-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+    Database db(QStringLiteral("muzaiten-genre-report-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
     if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) {
         return fail(db.lastError());
     }
@@ -2004,7 +2015,7 @@ int runDuplicateGroups(QStringList arguments, bool json)
     if (!QFileInfo::exists(library.path())) {
         return fail(QStringLiteral("library database not found at %1").arg(library.path()));
     }
-    Database db(QStringLiteral("muzaitenctl-duplicate-groups-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+    Database db(QStringLiteral("muzaiten-duplicate-groups-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
     if (!(selected ? db.openReadOnly(library.path()) : db.open(library.path()))) {
         return fail(db.lastError());
     }
@@ -2087,7 +2098,7 @@ int runDuplicateGroups(QStringList arguments, bool json)
 QString editCoreContentPin(const StoreGeneration &generation, const FeatureStore &features,
     qint64 groupId, const QString &path)
 {
-    Database config(QStringLiteral("muzaitenctl-core-pin-") + QUuid::createUuid().toString());
+    Database config(QStringLiteral("muzaiten-core-pin-") + QUuid::createUuid().toString());
     if (!config.openReadOnly(generation.library(false).path())) return config.lastError();
     QEventLoop loop;
     QString error;
@@ -2666,7 +2677,7 @@ int runPinCopy(QStringList arguments, bool json)
         if (!QFileInfo::exists(library.path())) {
             return fail(QStringLiteral("library database not found at %1").arg(library.path()));
         }
-        Database db(QStringLiteral("muzaitenctl-pin-copy-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        Database db(QStringLiteral("muzaiten-pin-copy-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
         if (!db.open(library.path())) {
             return fail(db.lastError());
         }
@@ -2710,7 +2721,7 @@ int runUnpinCopy(QStringList arguments, bool json)
         if (!QFileInfo::exists(library.path())) {
             return fail(QStringLiteral("library database not found at %1").arg(library.path()));
         }
-        Database db(QStringLiteral("muzaitenctl-unpin-copy-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+        Database db(QStringLiteral("muzaiten-unpin-copy-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
         if (!db.open(library.path())) {
             return fail(db.lastError());
         }
@@ -2743,7 +2754,7 @@ auto legacyGenreSettings(const StoreGeneration &generation, Read read)
     if (!QFileInfo::exists(IpcSocket::lockPath(generation.profile().state))) {
         LegacySource::inspectForStartup(LegacySource::Store::Library, library.path(), generation.profile().cache);
     }
-    Database db(QStringLiteral("muzaitenctl-genre-settings-") + QUuid::createUuid().toString());
+    Database db(QStringLiteral("muzaiten-genre-settings-") + QUuid::createUuid().toString());
     if (!db.open(library.path())) return Result(std::unexpected(db.lastError()));
     return read(db);
 }
@@ -2983,18 +2994,174 @@ bool takeTarget(QStringList &arguments, QJsonObject &args, const QStringList &al
     return true;
 }
 
+struct SharedOption {
+    std::string_view name;
+    const char *environment;
+    bool takesValue;
+};
+
+constexpr SharedOption sharedOptions[] = {
+    {"--state-root", "MUZAITEN_STATE_ROOT", true},
+    {"--dev-state", "MUZAITEN_DEV_STATE", false},
+    {"--data-dir", "MUZAITEN_DATA_DIR", true},
+    {"--state-dir", "MUZAITEN_STATE_DIR", true},
+    {"--cache-dir", "MUZAITEN_CACHE_DIR", true},
+    {"--config-dir", "MUZAITEN_CONFIG_DIR", true},
+};
+
+bool guiOnlyOption(std::string_view word)
+{
+    constexpr std::string_view names[] = {
+        "--verbose", "--check-storage", "--legacy-adoption", "--checkpoint-restore",
+        "--recovery-folder", "--platform", "-platform", "--style", "-style",
+    };
+    for (const auto name : names) {
+        if (word == name || word.starts_with(std::string(name) + "=")) return true;
+    }
+    return word.starts_with("--demo-");
+}
+
+void printGuiUsage()
+{
+    std::fputs(
+        "Usage: muzaiten [--state-root PATH | --dev-state] gui [GUI flags]\n"
+        "       muzaiten [--state-root PATH | --dev-state] [--data-dir PATH]"
+        " [--state-dir PATH] [--cache-dir PATH] [--config-dir PATH] gui [GUI flags]\n"
+        "\n"
+        "GUI flags:\n"
+        "  --verbose               enable diagnostic logging\n"
+        "  --check-storage         inspect storage and exit\n"
+        "  --legacy-adoption       open legacy adoption\n"
+        "  --checkpoint-restore    open checkpoint restore\n"
+        "  --recovery-folder PATH  choose the initial recovery folder\n"
+        "  --version               print the desktop build version\n"
+        "  --help                  show this help without starting the desktop\n"
+        "\n"
+        "The desktop executable is found beside muzaiten or on PATH.\n",
+        stdout);
+}
+
+std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &clientArguments)
+{
+    clientArguments = {argv[0]};
+    std::vector<bool> shared(static_cast<size_t>(argc), false);
+    bool seen[std::size(sharedOptions)]{};
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view word(argv[i]);
+        for (size_t option = 0; option < std::size(sharedOptions); ++option) {
+            const auto &spec = sharedOptions[option];
+            if (word != spec.name && !(spec.takesValue && word.starts_with(std::string(spec.name) + "="))) continue;
+            if (seen[option]) {
+                std::fprintf(stderr, "muzaiten: %.*s may be given once\n", static_cast<int>(spec.name.size()), spec.name.data());
+                return 2;
+            }
+            seen[option] = true;
+            shared[static_cast<size_t>(i)] = true;
+            if (!spec.takesValue) break;
+            const bool joined = word.size() > spec.name.size();
+            const char *value = joined ? argv[i] + spec.name.size() + 1 : (i + 1 < argc ? argv[i + 1] : nullptr);
+            if (value == nullptr || *value == '\0' || (!joined && *value == '-')) {
+                std::fprintf(stderr, "muzaiten: %.*s requires a nonempty directory\n", static_cast<int>(spec.name.size()), spec.name.data());
+                return 2;
+            }
+            if (!joined) shared[static_cast<size_t>(++i)] = true;
+            break;
+        }
+    }
+    if (seen[0] && seen[1]) {
+        std::fputs("muzaiten: choose either --state-root or --dev-state\n", stderr);
+        return 2;
+    }
+
+    int command = -1;
+    for (int i = 1; i < argc; ++i) {
+        if (shared[static_cast<size_t>(i)]) continue;
+        clientArguments.push_back(argv[i]);
+        if (command < 0 && std::string_view(argv[i]) != "--json") command = i;
+    }
+    const std::string_view selected = command < 0 ? std::string_view{} : std::string_view(argv[command]);
+    const bool graphical = selected == "gui" || (selected.empty()
+        && ((std::getenv("WAYLAND_DISPLAY") && *std::getenv("WAYLAND_DISPLAY"))
+            || (std::getenv("DISPLAY") && *std::getenv("DISPLAY"))));
+    if (graphical) {
+        if (selected == "gui") {
+            for (int i = command + 1; i < argc; ++i) {
+                if (std::string_view(argv[i]) == "--help" || std::string_view(argv[i]) == "-h") {
+                    printGuiUsage();
+                    return 0;
+                }
+            }
+        }
+        const auto resolved = QFileInfo(QString::fromLocal8Bit("/proc/self/exe")).canonicalFilePath();
+        const auto sibling = QDir(QFileInfo(resolved).absolutePath()).filePath(QStringLiteral("muzaiten-desktop"));
+        const auto desktop = QFileInfo(sibling).isExecutable()
+            ? sibling : QStandardPaths::findExecutable(QStringLiteral("muzaiten-desktop"));
+        if (desktop.isEmpty()) {
+            std::fputs("muzaiten: GUI is not installed (muzaiten-desktop)\n", stderr);
+            return 1;
+        }
+        const QByteArray executable = QFile::encodeName(desktop);
+        std::vector<char *> forwarded{const_cast<char *>(executable.constData())};
+        for (int i = 1; i < argc; ++i) if (i != command) forwarded.push_back(argv[i]);
+        forwarded.push_back(nullptr);
+        execv(executable.constData(), forwarded.data());
+        std::fprintf(stderr, "muzaiten: could not start GUI: %s\n", std::strerror(errno));
+        return 1;
+    }
+    if (selected.empty() || selected == "help") {
+        printUsage();
+        return 0;
+    }
+    for (int i = 1; i < argc; ++i) {
+        if (!shared[static_cast<size_t>(i)]) continue;
+        const std::string_view word(argv[i]);
+        for (const auto &spec : sharedOptions) {
+            if (word != spec.name && !(spec.takesValue && word.starts_with(std::string(spec.name) + "="))) continue;
+            const char *value = spec.takesValue
+                ? (word.size() > spec.name.size() ? argv[i] + spec.name.size() + 1 : argv[i + 1]) : "1";
+            if (setenv(spec.environment, value, 1) != 0) {
+                std::fprintf(stderr, "muzaiten: could not select state: %s\n", std::strerror(errno));
+                return 1;
+            }
+            break;
+        }
+    }
+    if (selected == "features") {
+        std::vector<char *> featureArguments{argv[0]};
+        for (size_t i = 1; i < clientArguments.size(); ++i)
+            if (clientArguments[i] != argv[command]
+                && std::string_view(clientArguments[i]) != "--json") featureArguments.push_back(clientArguments[i]);
+        for (size_t i = 1; i < clientArguments.size(); ++i)
+            if (std::string_view(clientArguments[i]) == "--json") featureArguments.push_back(clientArguments[i]);
+        int featureArgc = static_cast<int>(featureArguments.size());
+        return runFeatures(featureArgc, featureArguments.data());
+    }
+    for (int i = 1; i < argc; ++i) {
+        if (shared[static_cast<size_t>(i)]) continue;
+        if (guiOnlyOption(argv[i])) {
+            std::fprintf(stderr, "muzaiten: %s is a GUI flag; use muzaiten gui\n", argv[i]);
+            return 2;
+        }
+    }
+    clientArguments.push_back(nullptr);
+    return std::nullopt;
+}
+
 }
 
 int main(int argc, char **argv) try
 {
+    std::vector<char *> clientArguments;
+    if (const auto front = dispatchFront(argc, argv, clientArguments)) return *front;
     muzaiten::AllocatorTuning::configureProcess();
-    QCoreApplication app(argc, argv);
+    int clientArgc = static_cast<int>(clientArguments.size() - 1);
+    QCoreApplication app(clientArgc, clientArguments.data());
     QStringList arguments = QCoreApplication::arguments();
     arguments.removeFirst();
     // Answered locally from the compiled-in build identity, before any path,
     // store or socket is resolved: it describes this binary, not a running app.
     if (arguments.size() == 1 && arguments.first() == QLatin1String("--version")) {
-        std::printf("muzaitenctl %s\n", muzaiten::buildVersion);
+        std::printf("muzaiten %s\n", muzaiten::buildVersion);
         return 0;
     }
 

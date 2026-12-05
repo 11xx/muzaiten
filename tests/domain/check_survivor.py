@@ -1,4 +1,4 @@
-"""Exercise single-store survivor inspection via domain API and muzaitenctl CLI."""
+"""Exercise single-store survivor inspection via domain API and muzaiten CLI."""
 
 import fcntl
 import hashlib
@@ -40,7 +40,7 @@ def run_json(*args, **kwargs):
 
 
 def run_ctl(*args, status=0, contains=None, env=None, preexec_fn=None):
-    assert ctl is not None, "muzaitenctl binary path is required"
+    assert ctl is not None, "muzaiten binary path is required"
     result = subprocess.run(
         [str(ctl), *map(str, args)],
         capture_output=True,
@@ -239,7 +239,7 @@ def test_survivor_suite(root: Path):
     shutil.copytree(ckpt_dir, cut1_ckpt, symlinks=True)
 
     # 1. Both lone survivors at exact cut (peer removed), preserving all bytes,
-    # verified through both the domain caller AND the real muzaitenctl CLI with NO active profile!
+    # verified through both the domain caller AND the real muzaiten CLI with NO active profile!
     core_at_cut = root / "core-at-cut"
     shutil.copytree(profile, core_at_cut)
     core_at_cut_dir = gen_dir(core_at_cut, gen)
@@ -284,7 +284,7 @@ def test_survivor_suite(root: Path):
     assert snapshot_tree(hist_at_cut_dir) == before_hist
 
     if ctl is not None:
-        # Exercise real muzaitenctl checkpoint survivor for BOTH Core-only and History-only
+        # Exercise real muzaiten checkpoint survivor for BOTH Core-only and History-only
         # with NO active profile, verifying disk-backed default scratch creation/cleanup,
         # shared JSON output equivalence, and absence of private witness tokens.
         help_out = subprocess.run([str(ctl), "--help"], capture_output=True, text=True, timeout=30)
@@ -454,7 +454,7 @@ def test_survivor_suite(root: Path):
         run_ctl_json("--json", "radio-genre", "ignore", "Électro Pop", env=g_env)
         run_ctl_json("--json", "radio-genre", "ignore", "Noise", env=g_env)
 
-        # Inspect edited survivor against G0 (absent in cut) via muzaitenctl checkpoint survivor!
+        # Inspect edited survivor against G0 (absent in cut) via muzaiten checkpoint survivor!
         g1_surv_dir = root / "genre-g1-core"
         shutil.copytree(gen_dir(genre_prof, gen), g1_surv_dir)
         remove_peer(g1_surv_dir, "history")
@@ -642,7 +642,7 @@ def test_survivor_suite(root: Path):
 
         # Admit an opaque foreign extension on genre_prof and advance genre_ckpts,
         # then import that delta chain (carrying both org.muzaiten.recovery-genre-settings/1
-        # and org.example.opaque-passage/1) into recipient via ordinary muzaitenctl import!
+        # and org.example.opaque-passage/1) into recipient via ordinary muzaiten import!
         run_json("admit-opaque-ext", genre_prof, gen)
         g_cut4 = run_ctl_json("checkpoint", "advance", genre_ckpts, env=g_env)
         g4_ns = genre_ckpts / f"{g_cut4['installation']}_{g_cut4['core_origin']}_{g_cut4['history_origin']}"

@@ -42,7 +42,7 @@ int printError(const QString &message, bool json)
         };
         std::printf("%s\n", QJsonDocument(payload).toJson(QJsonDocument::Compact).constData());
     } else {
-        std::fprintf(stderr, "muzaitenctl: %s\n", qPrintable(message));
+        std::fprintf(stderr, "muzaiten: %s\n", qPrintable(message));
     }
     return 1;
 }
@@ -555,7 +555,7 @@ int runListMatches(QStringList arguments, bool json)
 int runResolve(ResolveAudioMatch::Decision decision, QStringList arguments, bool json)
 {
     if (arguments.size() != 2) {
-        return printError(QStringLiteral("Usage: muzaitenctl [--json] identity accept|reject|retract <REC_A> <REC_B>"), json);
+        return printError(QStringLiteral("Usage: muzaiten [--json] identity accept|reject|retract <REC_A> <REC_B>"), json);
     }
     const auto generation = StoreGeneration::process();
     const auto selected = generation.selectedHistory();
@@ -618,7 +618,7 @@ int runIdentityCli(QStringList arguments, bool json)
 {
     if (arguments.isEmpty()) {
         return printError(
-            QStringLiteral("Usage: muzaitenctl [--json] identity fingerprint|match|matches|accept|reject|retract ..."),
+            QStringLiteral("Usage: muzaiten [--json] identity fingerprint|match|matches|accept|reject|retract ..."),
             json);
     }
     const QString verb = arguments.takeFirst();

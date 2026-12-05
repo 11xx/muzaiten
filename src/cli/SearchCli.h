@@ -1,6 +1,6 @@
 #pragma once
 
-// Standalone library search for muzaitenctl.
+// Standalone library search for muzaiten.
 //
 // Opens the library database directly (app-independent — works whether or not a
 // muzaiten instance is running), loads the folded-index cache (or builds it from

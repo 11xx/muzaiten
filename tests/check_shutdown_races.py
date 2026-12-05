@@ -27,12 +27,12 @@ if (os.getenv("HOME"), os.getenv("MUZAITEN_STATE_ROOT"), os.getenv("QT_QPA_PLATF
 build = args.build.resolve(strict=True)
 tests = Path(__file__).resolve().parent
 sys.path.insert(0, str(tests / "bridge"))
-sys.argv[1:] = [str(build / "muzaitenctl"), str(build / "muzaiten"), str(tests / "musicdata/contract.tar.gz")]
+sys.argv[1:] = [str(build / "muzaiten"), str(build / "muzaiten-desktop"), str(tests / "musicdata/contract.tar.gz")]
 from check_cutover import LegacyCutover
 
 
 def ctl(env, *words):
-    result = subprocess.run([build / "muzaitenctl", "--json", *words], env=env,
+    result = subprocess.run([build / "muzaiten", "--json", *words], env=env,
                             text=True, capture_output=True, timeout=20)
     assert result.returncode == 0, (words, result.returncode, result.stdout, result.stderr)
     return json.loads(result.stdout)
@@ -94,7 +94,7 @@ def run_one(env, action, scenario, action_file, state, core, scan_root):
     scan_receipt = Path(str(action_file) + ".triggered")
     scan_receipt.unlink(missing_ok=True)
     mode = "-testability" if action in ("tray", "window") or scenario == "scan" else ""
-    command = [build / "muzaiten", *([mode] if mode else [])]
+    command = [build / "muzaiten-desktop", *([mode] if mode else [])]
     run_env = dict(env)
     if scenario == "scan":
         run_env.update(MUZAITEN_TEST_SCAN_HOLD_MS="500", MUZAITEN_TEST_SCAN_MARKER=str(scan_marker))

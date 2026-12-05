@@ -20,7 +20,7 @@ desktop on a private display, move a row and undo that move with the keyboard.
 
 ```sh
 MUZAITEN_LASTFM_API_KEY= MUZAITEN_LASTFM_SHARED_SECRET= cmake -S . -B build
-cmake --build build -j2 --target muzaiten muzaitenctl mdm-conform \
+cmake --build build -j2 --target muzaiten muzaiten mdm-conform \
     test_musicdata_codec test_domain_core_caller test_domain_paired_caller
 sha256sum -c tests/musicdata/fixtures/mahaf-roundtrip-v1/SHA256SUMS
 tools/test-session build bash -ec '

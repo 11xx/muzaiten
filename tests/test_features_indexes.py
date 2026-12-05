@@ -1,4 +1,4 @@
-"""`muzaiten-features indexes` adds a current store's missing indexes and nothing else.
+"""`muzaiten features indexes` adds a current store's missing indexes and nothing else.
 
 It creates an index the store lacks and leaves every row, table and metadata
 value as it was; it waits for no writer (exit 5 while another holds the
@@ -51,7 +51,7 @@ def plan(store):
 
 class FeaturesIndexesTest(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(prefix="muzaiten-features-indexes-")
+        scratch = tempfile.TemporaryDirectory(prefix="muzaiten-feature-indexes-")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         self.env = {k: v for k, v in os.environ.items()
@@ -79,11 +79,11 @@ class FeaturesIndexesTest(unittest.TestCase):
         self.assertNotIn(INDEX, indexes(self.store))
 
     def run_features(self, command, *args, store=None):
-        return subprocess.run([str(BINARY), command, "--features", str(store or self.store), *args],
+        return subprocess.run([str(BINARY), "features", command, "--features", str(store or self.store), *args],
                               env=self.env, capture_output=True, text=True, timeout=60)
 
     def status(self):
-        result = subprocess.run([str(BINARY), "status", "--features", str(self.store), "--state",
+        result = subprocess.run([str(BINARY), "features", "status", "--features", str(self.store), "--state",
                                  str(self.root / "absent-state.sqlite"), "--provider",
                                  str(self.root / "absent-provider"), "--json"],
                                 env=self.env, capture_output=True, text=True, timeout=60)

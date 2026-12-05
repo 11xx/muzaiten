@@ -7,7 +7,7 @@ history. There is no cloud, no account, and nothing leaves your machine.
 
 - **Start Radio** from any track's context menu (library, queue, playlists,
   explorers, search results), from `Radio > Start radio from current track`,
-  or `muzaitenctl start-radio <path>`. The seed's genres, era, and sound set
+  or `muzaiten start-radio <path>`. The seed's genres, era, and sound set
   the session's initial direction.
 - **Artist radio** from the artist sidebar's context menu or
   `Radio > Start artist radio`.
@@ -169,8 +169,8 @@ Revert baseline; Revert restores that baseline and applies it live.
 The same profile operations exist client-side:
 
 ```sh
-muzaitenctl radio-weights get | set '<json>' | save <name> | apply <name> | list | remove <name>
-muzaitenctl radio-learn [--dry-run] [--min-samples N]
+muzaiten radio-weights get | set '<json>' | save <name> | apply <name> | list | remove <name>
+muzaiten radio-learn [--dry-run] [--min-samples N]
 ```
 
 These commands edit the same `radio-profiles.json` store as the dialog: `set`
@@ -202,10 +202,10 @@ CLI import affects the next application launch. Dry-run and export remain
 available while the app runs.
 
 ```sh
-muzaitenctl radio-weights export evening.json --profile Evening
-muzaitenctl radio-weights import evening.json --dry-run
-muzaitenctl radio-weights import evening.json
-muzaitenctl radio-weights import evening.json --replace
+muzaiten radio-weights export evening.json --profile Evening
+muzaiten radio-weights import evening.json --dry-run
+muzaiten radio-weights import evening.json
+muzaiten radio-weights import evening.json --replace
 ```
 
 Without `--profile`, export uses the active profile. Both import and export
@@ -245,7 +245,7 @@ taste. An unknown-origin export is labeled learned so recipients retain this
 warning.
 
 ```sh
-muzaitenctl radio-weights export learned.json --profile learned-20260101 --allow-learned
+muzaiten radio-weights export learned.json --profile learned-20260101 --allow-learned
 ```
 
 The file contains no listening records or recording identifiers. Its custom
@@ -267,13 +267,13 @@ an explicit checkbox. Import does not start radio.
 Select an imported seed and press **Start radio**, or use:
 
 ```sh
-muzaitenctl radio-taste export taste.json --opt-in --dry-run
-muzaitenctl radio-taste export taste.json --opt-in
-muzaitenctl radio-taste import taste.json --name "Evening library" --dry-run
-muzaitenctl radio-taste import taste.json --name "Evening library"
-muzaitenctl start-taste-radio "Evening library"
-muzaitenctl stop-radio
-muzaitenctl radio-taste remove "Evening library"
+muzaiten radio-taste export taste.json --opt-in --dry-run
+muzaiten radio-taste export taste.json --opt-in
+muzaiten radio-taste import taste.json --name "Evening library" --dry-run
+muzaiten radio-taste import taste.json --name "Evening library"
+muzaiten start-taste-radio "Evening library"
+muzaiten stop-radio
+muzaiten radio-taste remove "Evening library"
 ```
 
 Every CLI export, including its preview, requires `--opt-in`; consent is never
@@ -324,7 +324,7 @@ received and once normalized to the export layout. Starting radio applies this
 library's genre aliases, which merge or drop labels and renormalize the
 remaining shares; a seed accepted near the limit can then exceed it. Radio does
 not start, and the status bar (or `radio: taste-seed-too-large` from
-`muzaitenctl start-taste-radio`) says so; nothing else changes. Unknown
+`muzaiten start-taste-radio`) says so; nothing else changes. Unknown
 keys, versions, duplicate keys, invalid shares,
 unordered/out-of-range/nonfinite quartiles, invalid UTF-8 and incomplete
 inputs are rejected before import changes. Existing export files and same-name
@@ -353,7 +353,7 @@ them for own-library restore. The legacy library keeps separate settings.
 ## Audio analysis (content-aware tier)
 
 `Library > Audio analysis > Analyze library audio` runs the bundled
-`muzaiten-features` over your library with live progress: one canonical decode
+`muzaiten features` over your library with live progress: one canonical decode
 per file computes exact audio identity, Chromaprint content groups
 (duplicate detection across formats/codecs), and clean-room DSP scalars
 (tempo, loudness, energy, brightness) into `features.sqlite`. Progress
@@ -363,13 +363,13 @@ rate, and ETA). Stopping mid-run keeps completed work; the next analysis
 resumes remaining files and stale groups. Terminal equivalent:
 
 ```sh
-muzaiten-features refresh --progress=jsonl
+muzaiten features refresh --progress=jsonl
 ```
 
 Radio finds a pick's duplicate copies through an index on the store's file
 table, which every analysis run creates. A store written before that index
 existed gains it when the app starts: a couple of seconds after launch, unless
-an analysis is already running, the app runs `muzaiten-features indexes` in
+an analysis is already running, the app runs `muzaiten features indexes` in
 the background, which adds the index and changes nothing else. It shows
 nothing when that works. When the helper is missing, another writer holds the
 store or the run fails, the app writes one line to stderr and radio keeps
@@ -378,7 +378,7 @@ that table. An analysis started while the index run holds the store begins as
 soon as it finishes.
 
 `Library > Audio analysis > Analysis status…` (or
-`muzaitenctl features-status`) reports coverage. `Duplicate copies…` (or
+`muzaiten features-status`) reports coverage. `Duplicate copies…` (or
 `duplicate-groups` / `pin-copy` / `unpin-copy`) inspects detected duplicate
 groups and pins which copy radio should prefer.
 
@@ -392,18 +392,18 @@ feature phase refreshes them; stale rows never enter scoring.
 
 ### Local scalar feature packs
 
-`muzaiten-features pack` exchanges scalar analysis through a local
+`muzaiten features pack` exchanges scalar analysis through a local
 `muzaiten-features-pack` v1 NDJSON file. Export writes each group
 representative's own current analysis under that file's decoded-audio hash; it
 never analyzes audio or generates embeddings. There are no accounts, uploads or
 network transport.
 
 ```sh
-muzaiten-features pack export scalars.ndjson --dry-run
-muzaiten-features pack export scalars.ndjson
-muzaiten-features refresh --stage identity --no-semantic
-muzaiten-features pack import scalars.ndjson --dry-run
-muzaiten-features pack import scalars.ndjson
+muzaiten features pack export scalars.ndjson --dry-run
+muzaiten features pack export scalars.ndjson
+muzaiten features refresh --stage identity --no-semantic
+muzaiten features pack import scalars.ndjson --dry-run
+muzaiten features pack import scalars.ndjson
 ```
 
 Run identity refresh on the recipient before previewing a pack. Adoption
@@ -452,8 +452,8 @@ uv—and explicitly consent to the model download:
 
 ```sh
 uv tool install 'muzaiten-features-clap[model]'
-muzaiten-features model download
-muzaiten-features refresh --semantic
+muzaiten features model download
+muzaiten features refresh --semantic
 ```
 
 The saved policy is disabled by default. The orchestrator discovers and
@@ -468,7 +468,7 @@ With embeddings present, radio pools get augmented with sonic neighbors
 search works:
 
 ```sh
-muzaitenctl semantic-search "melancholic shoegaze" --limit 10
+muzaiten semantic-search "melancholic shoegaze" --limit 10
 ```
 
 The full `features.sqlite` layout — identity, scalar, and embedding tables,

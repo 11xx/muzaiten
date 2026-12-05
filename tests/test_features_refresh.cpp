@@ -74,7 +74,7 @@ QString muzaitenIndexPath()
 {
     QDir buildDir(QCoreApplication::applicationDirPath());
     buildDir.cdUp();
-    return buildDir.filePath(QStringLiteral("muzaiten-features"));
+    return buildDir.filePath(QStringLiteral("muzaiten"));
 }
 
 void requireTool(const QString &name)
@@ -88,7 +88,8 @@ bool runProcess(const QString &program, const QStringList &arguments, QByteArray
                 QByteArray *stderrBytes, QString *error)
 {
     QProcess process;
-    process.start(program, arguments);
+    process.start(program, program == muzaitenIndexPath()
+        ? QStringList{QStringLiteral("features")} + arguments : arguments);
     if (!process.waitForStarted(5000)) {
         if (error != nullptr) {
             *error = QStringLiteral("could not start %1").arg(program);
@@ -1230,7 +1231,8 @@ void IndexerScanTest::cancelPersistsCompletedRowsAndRerunSkipsThem()
         }
     });
     process.setReadChannel(QProcess::StandardError);
-    process.start(muzaitenIndexPath(), scanArgs + QStringList{QStringLiteral("--verbose")});
+    process.start(muzaitenIndexPath(), QStringList{QStringLiteral("features")} + scanArgs
+        + QStringList{QStringLiteral("--verbose")});
     QVERIFY2(process.waitForStarted(5000), qPrintable(process.errorString()));
 
     // --verbose reports each analyzed file on stderr as it is recorded.
@@ -2371,6 +2373,7 @@ void IndexerScanTest::replacingAnalyzedFileWithOversizedClearsFileFeatures()
         });
         process.setReadChannel(QProcess::StandardError);
         process.start(muzaitenIndexPath(), {
+            QStringLiteral("features"),
             QStringLiteral("refresh"), QStringLiteral("--library"), library,
             QStringLiteral("--features"), features, QStringLiteral("--state"), state,
             QStringLiteral("--no-semantic"), QStringLiteral("--jobs"), QStringLiteral("1"),
@@ -2471,6 +2474,7 @@ sys.exit(2)
     env.insert(QStringLiteral("MUZAITEN_TEST_READY_MARKER"), readyMarker);
     process.setProcessEnvironment(env);
     process.start(muzaitenIndexPath(), {
+            QStringLiteral("features"),
         QStringLiteral("refresh"), QStringLiteral("--library"), library,
         QStringLiteral("--features"), features, QStringLiteral("--state"), state,
         QStringLiteral("--semantic"), QStringLiteral("--provider"), provider,
@@ -2600,6 +2604,7 @@ sys.exit(2)
     env.insert(QStringLiteral("MUZAITEN_TEST_COMMITTED_MARKER"), committedMarker);
     process.setProcessEnvironment(env);
     process.start(muzaitenIndexPath(), {
+            QStringLiteral("features"),
         QStringLiteral("refresh"), QStringLiteral("--library"), library,
         QStringLiteral("--features"), features, QStringLiteral("--state"), state,
         QStringLiteral("--semantic"), QStringLiteral("--provider"), provider,
@@ -2672,6 +2677,7 @@ sys.exit(2)
     QElapsedTimer completeTimer;
     completeTimer.start();
     completeProcess.start(muzaitenIndexPath(), {
+            QStringLiteral("features"),
         QStringLiteral("refresh"), QStringLiteral("--library"), library,
         QStringLiteral("--features"), features, QStringLiteral("--state"), state,
         QStringLiteral("--semantic"), QStringLiteral("--provider"), fastProvider,

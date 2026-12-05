@@ -1,7 +1,7 @@
 # Single-store survivor inspection
 
 `domain/CheckpointSurvivor.h` provides `inspectSurvivor` in `muzaiten_domain`,
-exposed on the command line through `muzaitenctl checkpoint survivor`, for
+exposed on the command line through `muzaiten checkpoint survivor`, for
 disaster recovery when one half of an isolated paired generation survives
 (`core.sqlite` alone or `history.sqlite` alone) and its companion database is
 lost. Both the CLI and test callers serialize reports through the shared

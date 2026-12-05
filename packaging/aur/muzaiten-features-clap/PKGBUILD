@@ -21,6 +21,6 @@ package() {
     python -m installer --destdir="$pkgdir" dist/*.whl
 }
 
-# The model is never packaged: `muzaiten-features model download` fetches the
+# The model is never packaged: `muzaiten features model download` fetches the
 # hash-verified ONNX bundle from https://huggingface.co/muzaiten/clap-htsat-base-onnx
 # into the user's cache after explicit consent.

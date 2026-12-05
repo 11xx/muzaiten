@@ -6148,7 +6148,7 @@ void MainWindow::startSemanticStatusRequest(bool forDownload)
     }
     m_semanticStatusPathTimer->start();
     if (m_semanticStatusBinary.isEmpty()) {
-        finishSemanticStatusRequest(generation, forDownload, {}, QStringLiteral("muzaiten-features was not found"));
+        finishSemanticStatusRequest(generation, forDownload, {}, QStringLiteral("muzaiten was not found"));
         return;
     }
     auto *waiting = new QDialog(this);

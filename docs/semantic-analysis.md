@@ -55,7 +55,7 @@ compatibility.
 
 Provider discovery is ordered and handshake-gated: `--provider`,
 `MUZAITEN_FEATURES_CLAP`, the saved GUI path, a sibling executable, uv tool-bin
-locations, then `PATH`. `muzaiten-features status --json` reports the accepted
+locations, then `PATH`. `muzaiten features status --json` reports the accepted
 path and source; `status --semantic-only --json` reports the provider alone, without
 reading a feature store. The GUI's provider setup dialog can select a custom executable
 or reset to automatic discovery.
@@ -80,7 +80,7 @@ Neither semantic scans nor text queries download weights. Use **Library > Audio
 analysis > Download semantic model…** or:
 
 ```sh
-muzaiten-features model download --progress=jsonl
+muzaiten features model download --progress=jsonl
 ```
 
 The download fetches the hosted, pre-converted model bundle from
@@ -119,11 +119,11 @@ holding `features.sqlite.lock` across all writing phases. Completed inference
 batches are resumable.
 
 ```sh
-muzaiten-features refresh --semantic --progress=jsonl
-muzaitenctl semantic-search "melancholic shoegaze" --limit 10
+muzaiten features refresh --semantic --progress=jsonl
+muzaiten semantic-search "melancholic shoegaze" --limit 10
 ```
 
-`muzaitenctl` asks `muzaiten-features query --json` for the text vector, then
+`muzaiten` asks `muzaiten features query --json` for the text vector, then
 keeps ranking and preferred-copy selection locally. Query provenance must match
 the active semantic generation. The hidden `--query-vector-json` option remains
 available only for deterministic tests.

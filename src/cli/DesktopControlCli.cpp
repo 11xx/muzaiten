@@ -35,7 +35,7 @@ int printResult(const QJsonObject &result, bool json)
     if (json) {
         std::puts(QJsonDocument(result).toJson(QJsonDocument::Compact).constData());
     } else if (!ok) {
-        std::fprintf(stderr, "muzaitenctl: %s\n", qPrintable(result.value(u"error"_s).toString()));
+        std::fprintf(stderr, "muzaiten: %s\n", qPrintable(result.value(u"error"_s).toString()));
     } else if (result.contains(u"phases"_s)) {
         for (const auto &value : result.value(u"phases"_s).toArray()) {
             const auto row = value.toObject();

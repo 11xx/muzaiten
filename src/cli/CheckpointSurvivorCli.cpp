@@ -45,7 +45,7 @@ bool installSurvivorCancellation()
 
 int cliFail(const QString &message, int code = 1)
 {
-    std::fprintf(stderr, "muzaitenctl: %s\n", qPrintable(message));
+    std::fprintf(stderr, "muzaiten: %s\n", qPrintable(message));
     return code;
 }
 

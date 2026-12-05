@@ -20,7 +20,7 @@ import time
 caller, core, ctl, codec = map(Path, sys.argv[1:5])
 extra_args = sys.argv[5:]
 landing = "--landing" in extra_args
-app_bin = next((Path(arg) for arg in extra_args if arg != "--landing"), ctl.with_name("muzaiten"))
+app_bin = next((Path(arg) for arg in extra_args if arg != "--landing"), ctl.with_name("muzaiten-desktop"))
 RECORDING = "recording_00000000000000000000000001"
 PORTABLE_LISTENER = "listener_00000000000000000000000001"
 

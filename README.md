@@ -65,7 +65,7 @@ development — see [CHANGELOG.md](CHANGELOG.md) for the detailed record.
 scripts, under each script's common romanizations: `cafe` finds `Café`,
 `sanshin no hana` finds `三線の花`, `ak dan chil` finds `악단광칠`, `sawasdee`
 finds `สวัสดี`. fzf-style in-app, and from the terminal via
-`muzaitenctl search` (with an actual fzf picker). Field filters, quality
+`muzaiten search` (with an actual fzf picker). Field filters, quality
 filters, configurable ranking. → [docs/search.md](docs/search.md)
 
 **Radio, entirely yours.** Start Radio from any track or artist, taste-aware
@@ -109,9 +109,10 @@ sudo make install PREFIX=/usr      # system-wide instead
 make uninstall                     # reverse it (mirrors the PREFIX used)
 ```
 
-This installs the app, the `muzaitenctl` CLI, the `muzaiten-features` audio
-analyzer, and the `muzaiten-import` playlist tool, plus desktop entry and
-icon. Packaging details and the Last.fm credential model:
+This installs the `muzaiten` front command, the `muzaiten-desktop` GUI host,
+and the `muzaiten-import` playlist tool, plus a desktop entry and icon.
+Audio analysis is available through `muzaiten features`. Packaging details
+and the Last.fm credential model:
 [docs/distribution.md](docs/distribution.md).
 
 Semantic/audio-similarity analysis is disabled by default and separately
@@ -161,7 +162,7 @@ albums, artists, and empty space all have menus. `Settings > Keybinds…` shows
 every screen's keys and changes those of the queue, library and file explorer.
 Full tour: [docs/controls.md](docs/controls.md).
 
-`muzaitenctl` drives a running instance (transport, queue, rating) and
+`muzaiten` drives a running instance (transport, queue, rating) and
 works standalone for search, radio tuning, audio-analysis inspection, and
 scrobble backfill. Full reference: [docs/cli.md](docs/cli.md).
 
@@ -173,7 +174,7 @@ scrobble backfill. Full reference: [docs/cli.md](docs/cli.md).
 | [docs/radio.md](docs/radio.md) | The recommendation engine: sessions, tuning, curation, audio analysis |
 | [docs/playlists.md](docs/playlists.md) | Playlist view, importing, queue linking |
 | [docs/controls.md](docs/controls.md) | Keys, context menus, explorer profiles |
-| [docs/cli.md](docs/cli.md) | `muzaitenctl` reference and related binaries |
+| [docs/cli.md](docs/cli.md) | `muzaiten` reference and related binaries |
 | [docs/state-and-paths.md](docs/state-and-paths.md) | XDG paths, overrides, config file |
 | [docs/data-safety.md](docs/data-safety.md) | The library-safety contract |
 | [docs/features-schema.md](docs/features-schema.md) | `features.sqlite` layout (analysis data) |

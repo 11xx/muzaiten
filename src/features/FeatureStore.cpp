@@ -172,7 +172,7 @@ QString representativeJoin(const QString &group)
 } // namespace
 
 FeatureStore::FeatureStore(const QString &path)
-    : m_connectionName(QStringLiteral("muzaiten-features-%1").arg(reinterpret_cast<quintptr>(this)))
+    : m_connectionName(QStringLiteral("muzaiten-feature-store-%1").arg(reinterpret_cast<quintptr>(this)))
 {
     if (!QFileInfo::exists(path)) {
         return;
@@ -256,7 +256,7 @@ void FeatureStore::releaseCacheMemory()
 std::unique_ptr<FeatureStore> FeatureStore::openInspected(const QString &path, QString *error)
 {
     auto store = std::unique_ptr<FeatureStore>(new FeatureStore());
-    store->m_connectionName = QStringLiteral("muzaiten-features-%1").arg(reinterpret_cast<quintptr>(store.get()));
+    store->m_connectionName = QStringLiteral("muzaiten-feature-store-%1").arg(reinterpret_cast<quintptr>(store.get()));
     store->m_db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), store->m_connectionName);
     store->m_connectionAdded = true;
     store->m_db.setDatabaseName(path);

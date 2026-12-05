@@ -376,8 +376,8 @@ void CoreAuthorityResolverTest::musicBrainzFourOutcomesRetryAndEtagCache()
     MockAuthorityServer server;
     QVERIFY(server.port() > 0);
 
-    const QString ctlBin = QString::fromLocal8Bit(qgetenv("MUZAITENCTL_BINARY"));
-    QVERIFY2(!ctlBin.isEmpty() && QFileInfo::exists(ctlBin), "MUZAITENCTL_BINARY required");
+    const QString ctlBin = QString::fromLocal8Bit(qgetenv("MUZAITEN_BINARY"));
+    QVERIFY2(!ctlBin.isEmpty() && QFileInfo::exists(ctlBin), "MUZAITEN_BINARY required");
 
     const auto prevRoot = qgetenv("MUZAITEN_STATE_ROOT");
     const auto prevGen = qgetenv("MUZAITEN_STORE_GENERATION");
@@ -490,9 +490,9 @@ void CoreAuthorityResolverTest::picardTaggedMultiCodecUnifiesUnderAuthorityUuidV
     MockAuthorityServer server;
     QVERIFY(server.port() > 0);
 
-    const QString ctlBin = QString::fromLocal8Bit(qgetenv("MUZAITENCTL_BINARY"));
+    const QString ctlBin = QString::fromLocal8Bit(qgetenv("MUZAITEN_BINARY"));
     const QString conformBin = QString::fromLocal8Bit(qgetenv("MDM_CONFORM_BINARY"));
-    QVERIFY2(!ctlBin.isEmpty() && QFileInfo::exists(ctlBin), "MUZAITENCTL_BINARY required");
+    QVERIFY2(!ctlBin.isEmpty() && QFileInfo::exists(ctlBin), "MUZAITEN_BINARY required");
     QVERIFY2(!conformBin.isEmpty() && QFileInfo::exists(conformBin), "MDM_CONFORM_BINARY required");
 
     const auto prevRoot = qgetenv("MUZAITEN_STATE_ROOT");
@@ -656,8 +656,8 @@ void CoreAuthorityResolverTest::optInAcoustIdLookupEmitsCandidateLinksOnly()
     MockAuthorityServer server;
     QVERIFY(server.port() > 0);
 
-    const QString ctlBin = QString::fromLocal8Bit(qgetenv("MUZAITENCTL_BINARY"));
-    QVERIFY2(!ctlBin.isEmpty() && QFileInfo::exists(ctlBin), "MUZAITENCTL_BINARY required");
+    const QString ctlBin = QString::fromLocal8Bit(qgetenv("MUZAITEN_BINARY"));
+    QVERIFY2(!ctlBin.isEmpty() && QFileInfo::exists(ctlBin), "MUZAITEN_BINARY required");
 
     const auto prevRoot = qgetenv("MUZAITEN_STATE_ROOT");
     const auto prevGen = qgetenv("MUZAITEN_STORE_GENERATION");

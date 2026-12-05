@@ -36,7 +36,7 @@ int printError(const QString &message, bool json)
         };
         std::printf("%s\n", QJsonDocument(payload).toJson(QJsonDocument::Compact).constData());
     } else {
-        std::fprintf(stderr, "muzaitenctl: %s\n", qPrintable(message));
+        std::fprintf(stderr, "muzaiten: %s\n", qPrintable(message));
     }
     return 1;
 }
@@ -572,7 +572,7 @@ int runAuthorityCli(QStringList arguments, bool json)
 {
     if (arguments.isEmpty()) {
         return printError(
-            QStringLiteral("Usage: muzaitenctl [--json] authority status|resolve|lookup-acoustid ..."),
+            QStringLiteral("Usage: muzaiten [--json] authority status|resolve|lookup-acoustid ..."),
             json);
     }
     const QString verb = arguments.takeFirst();

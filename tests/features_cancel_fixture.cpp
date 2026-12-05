@@ -6,9 +6,7 @@ void featuresTestCheckpoint(const char *point, int completed);
 }
 
 #define MUZAITEN_FEATURES_TEST_CHECKPOINTS
-#define main featuresMain
 #include "../src/indexer/FeaturesMain.cpp"
-#undef main
 
 namespace {
 
@@ -45,5 +43,5 @@ void featuresTestCheckpoint(const char *point, int completed)
 
 int main(int argc, char **argv)
 {
-    return featuresMain(argc, argv);
+    return runFeatures(argc, argv);
 }

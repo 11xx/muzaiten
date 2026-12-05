@@ -1,14 +1,18 @@
-# Command-line client (`muzaitenctl`)
+# Command-line client (`muzaiten`)
 
-`muzaitenctl` is installed alongside the app. Transport and queue commands
-talk to a running instance over its IPC socket (resolved from the same
+`muzaiten` opens the GUI when run without a command in a graphical session.
+Without a display variable, it prints help. `muzaiten gui` opens the GUI
+explicitly, while `muzaiten help`, `muzaiten --help`, and `muzaiten --version`
+select the CLI even in a graphical session. `muzaiten gui --help` prints
+launcher help without starting the GUI. Transport and queue commands talk to
+a running instance over its IPC socket (resolved from the same
 `MUZAITEN_*` environment as the app, so they target the matching instance).
 Pass `--json` for JSON transport replies and client-side reports. `radio-taste`
 keeps its fixed outputs described below, and `search --clear-cache` reports
 only on stderr.
-`muzaitenctl --version` prints the installed build's version (the same string
-as `muzaiten --version`) and exits without contacting an instance or creating
-state; `muzaiten-features --version` does the same for the analyzer.
+`muzaiten --version` prints the installed build's version (the same string
+as the GUI build) and exits without contacting an instance or creating
+state; `muzaiten features --version` does the same for the analyzer.
 
 `status` adds an `output:` line when the chosen output is missing (waiting,
 or playing through the system output) or cannot be used by the transport.
@@ -33,21 +37,21 @@ Set `extension` to its manifest ID and `item` to its catalogue item ID.
 set -eu
 export MUZAITEN_STATE_ROOT=/path/to/profile
 QT_QPA_PLATFORM=offscreen MUZAITEN_AUDIO_SINK=fakesink \
-  MUZAITEN_REFUSE_SECOND_INSTANCE=1 muzaiten &
+  MUZAITEN_REFUSE_SECOND_INSTANCE=1 muzaiten gui &
 app=$!
-owner=$(muzaitenctl instance --wait --timeout 15000 --json) || exit 1
+owner=$(muzaiten instance --wait --timeout 15000 --json) || exit 1
 [ "$(printf '%s' "$owner" | jq -r .pid)" = "$app" ] || exit 1
 trap 'kill -TERM "$app" 2>/dev/null || true; wait "$app" || true' EXIT
-muzaitenctl startup --wait runtime_ready --timeout 15000 --json
-receipt=$(muzaitenctl play-extension "$extension" "$item" --json) || exit 1
+muzaiten startup --wait runtime_ready --timeout 15000 --json
+receipt=$(muzaiten play-extension "$extension" "$item" --json) || exit 1
 attempt=$(printf '%s' "$receipt" | jq -er .correlation) || exit 1
-muzaitenctl playback-timing --correlation "$attempt" --wait first-audio-rendered \
+muzaiten playback-timing --correlation "$attempt" --wait first-audio-rendered \
   --timeout 30000 --json | jq -e '
     select(.ok) | .plays[0].rows |
     map(select(.process == "host")) |
     (map(select(.stage == "first-audio-rendered" and .ok))[0].ms -
      map(select(.stage == "play-request"))[0].ms)'
-muzaitenctl quit --wait --timeout 15000 --json
+muzaiten quit --wait --timeout 15000 --json
 wait "$app"
 trap - EXIT
 ```
@@ -187,7 +191,7 @@ a writable local filesystem so the inspection can take SQLite file locks.
 
 ```sh
 MUZAITEN_STATE_ROOT=/path/to/profile MUZAITEN_STORE_GENERATION=legacy \
-  muzaitenctl --json legacy-bridge inspect
+  muzaiten --json legacy-bridge inspect
 ```
 
 The report lists the four schema versions, row counts, and a digest of the
@@ -227,8 +231,8 @@ for this cut.
 ```sh
 mkdir -m 700 /path/to/workspace
 export MUZAITEN_STATE_ROOT=/path/to/profile MUZAITEN_STORE_GENERATION=legacy
-muzaitenctl --json legacy-bridge inspect
-muzaitenctl --json legacy-bridge prepare /path/to/workspace rehearsal SOURCE_DIGEST
+muzaiten --json legacy-bridge inspect
+muzaiten --json legacy-bridge prepare /path/to/workspace rehearsal SOURCE_DIGEST
 ```
 
 Preparation captures the source again and refuses if the cut has changed. It
@@ -263,8 +267,8 @@ a selected-generation pointer, and a workspace on the same filesystem.
 
 ```sh
 export MUZAITEN_STATE_ROOT=/path/to/profile MUZAITEN_STORE_GENERATION=legacy
-muzaitenctl --json legacy-bridge confirm /path/to/workspace rehearsal SOURCE_DIGEST PREPARATION_DIGEST --prior legacy
-MUZAITEN_STORE_GENERATION=selected muzaitenctl --json legacy-bridge facts
+muzaiten --json legacy-bridge confirm /path/to/workspace rehearsal SOURCE_DIGEST PREPARATION_DIGEST --prior legacy
+MUZAITEN_STORE_GENERATION=selected muzaiten --json legacy-bridge facts
 ```
 
 Confirmation checks the source databases, recorded media observations, and
@@ -304,7 +308,7 @@ reports the rollback. One bridge adoption is supported per installation.
 
 For the normal installation, run the same inspect, prepare and confirm commands
 without a state-root override. The reviewed pair is published under the normal
-data directory. Launch `muzaiten` or `muzaitenctl` with no selector to use it.
+data directory. Launch `muzaiten` or `muzaiten` with no selector to use it.
 Rollback returns ordinary startup to legacy. The ordinary installation retains
 its configured scan policy, view settings and extension credential namespace.
 
@@ -322,8 +326,8 @@ Scan the enabled music roots in the adopted generation first. Close the
 player before confirming.
 
 ```sh
-muzaitenctl legacy-bridge relink-preview
-muzaitenctl legacy-bridge relink-confirm REVIEW_DIGEST
+muzaiten legacy-bridge relink-preview
+muzaiten legacy-bridge relink-confirm REVIEW_DIGEST
 ```
 
 Preview reads the adopted library, active playlists, and current and saved
@@ -344,7 +348,7 @@ the file. A replacement requires a fresh scan and review.
 ### Reconcile migrated recording identities
 
 ```sh
-muzaitenctl [--json] legacy-bridge reconcile-identities
+muzaiten [--json] legacy-bridge reconcile-identities
 ```
 
 Verifies unmodified adoption witnesses in the active adopted generation against
@@ -360,15 +364,15 @@ acquire the Core generation lease.
 ## Transport and queue
 
 ```sh
-muzaitenctl status            # current track + player state
-muzaitenctl play | pause | play-pause | next | prev | stop
-muzaitenctl seek +30          # relative seconds, or absolute mm:ss
-muzaitenctl volume 70         # absolute 0-100, or +/-N
-muzaitenctl rate 4            # 0-5 stars (rate raw <0-100>, rate clear)
-muzaitenctl queue             # list the queue; `queue <n>` jumps to a row
-muzaitenctl enqueue [--play|--next] <path...>
-muzaitenctl play-file <path>  # append a file and play it
-muzaitenctl raise             # show and focus the window
+muzaiten status            # current track + player state
+muzaiten play | pause | play-pause | next | prev | stop
+muzaiten seek +30          # relative seconds, or absolute mm:ss
+muzaiten volume 70         # absolute 0-100, or +/-N
+muzaiten rate 4            # 0-5 stars (rate raw <0-100>, rate clear)
+muzaiten queue             # list the queue; `queue <n>` jumps to a row
+muzaiten enqueue [--play|--next] <path...>
+muzaiten play-file <path>  # append a file and play it
+muzaiten raise             # show and focus the window
 ```
 
 `queue --json` returns the queue's `revision` and a `portable` object on
@@ -378,8 +382,8 @@ matching queue rows. A jump accepts a row index or an occurrence ID.
 Pass the revision from the queue reply to refuse a jump if the queue changed.
 
 ```sh
-muzaitenctl jump <index-or-occurrence-id> [--revision <revision>]
-muzaitenctl queue <index-or-occurrence-id> [--revision <revision>]
+muzaiten jump <index-or-occurrence-id> [--revision <revision>]
+muzaiten queue <index-or-occurrence-id> [--revision <revision>]
 ```
 
 ### Isolated Core and History
@@ -392,13 +396,13 @@ before adoption and after rollback. `status --json` reports the
 selected `generation`.
 
 ```sh
-muzaitenctl enqueue --recording <recording-id>
-muzaitenctl play-file --file <file-id>
-muzaitenctl start-radio --recording <recording-id>
-muzaitenctl rate raw 80 --recording <recording-id>
-muzaitenctl rate clear --occurrence <occurrence-id> --revision <revision>
-muzaitenctl prefer dislike --occurrence <occurrence-id>
-muzaitenctl prefer clear --recording <recording-id>
+muzaiten enqueue --recording <recording-id>
+muzaiten play-file --file <file-id>
+muzaiten start-radio --recording <recording-id>
+muzaiten rate raw 80 --recording <recording-id>
+muzaiten rate clear --occurrence <occurrence-id> --revision <revision>
+muzaiten prefer dislike --occurrence <occurrence-id>
+muzaiten prefer clear --recording <recording-id>
 ```
 
 `enqueue` and `play-file` also take `--playlist` or `--occurrence`.
@@ -419,16 +423,16 @@ exclusive write access to that pair.
 ### Portable library data
 
 ```sh
-muzaitenctl --json import playlist.mzt
-muzaitenctl import history.mhm
-muzaitenctl import tip.mlb --base root.mlb --base previous.mlb
-muzaitenctl export playlist <playlist-id> playlist.mzt [--sharing]
-muzaitenctl export history <listener-id> history.mhm [--history <history-id>] [--sharing]
-muzaitenctl export library library.mlb [--sharing]
-muzaitenctl proposals <playlist-id> [<proposal-digest> [<first-place>]]
-muzaitenctl matches <recording-id>
-muzaitenctl match accept <recording-id> <other-recording-id> <basis>
-muzaitenctl match withdraw <recording-id> <other-recording-id> <accepted-link-id>
+muzaiten --json import playlist.mzt
+muzaiten import history.mhm
+muzaiten import tip.mlb --base root.mlb --base previous.mlb
+muzaiten export playlist <playlist-id> playlist.mzt [--sharing]
+muzaiten export history <listener-id> history.mhm [--history <history-id>] [--sharing]
+muzaiten export library library.mlb [--sharing]
+muzaiten proposals <playlist-id> [<proposal-digest> [<first-place>]]
+muzaiten matches <recording-id>
+muzaiten match accept <recording-id> <other-recording-id> <basis>
+muzaiten match withdraw <recording-id> <other-recording-id> <accepted-link-id>
 ```
 
 Imports and exports use the selected isolated Core and History generation.
@@ -467,13 +471,13 @@ revision against those original IDs.
 ## Extensions
 
 ```sh
-muzaitenctl extensions list
-muzaitenctl extensions status [id]
-muzaitenctl extensions enable <id> [--grant <capability> ...]
-muzaitenctl extensions connect <id>
-muzaitenctl extensions remove-connection <id> <connection> <generation>
-muzaitenctl extensions disable <id> [--acknowledge-backlog]
-muzaitenctl extensions invoke <id> <action> [json-object]
+muzaiten extensions list
+muzaiten extensions status [id]
+muzaiten extensions enable <id> [--grant <capability> ...]
+muzaiten extensions connect <id>
+muzaiten extensions remove-connection <id> <connection> <generation>
+muzaiten extensions disable <id> [--acknowledge-backlog]
+muzaiten extensions invoke <id> <action> [json-object]
 ```
 
 These commands target the running instance. `list` and `status` inspect helpers
@@ -494,18 +498,18 @@ not mean that playback or a provider-side operation completed. See
 ## Radio
 
 ```sh
-muzaitenctl start-radio <path> | stop-radio
-muzaitenctl start-artist-radio <artist>
-muzaitenctl start-mix rediscovery | deepcuts
-muzaitenctl radio-reasons                        # live pick explanations
-muzaitenctl radio-weights get | set '<json>'      # active profile weights
-muzaitenctl radio-weights save <name> | apply <name> | list | remove <name>
-muzaitenctl radio-weights export <file> [--profile <name>] [--allow-learned] [--replace]
-muzaitenctl radio-weights import <file> [--dry-run] [--replace]
-muzaitenctl radio-learn [--dry-run] [--min-samples N]
-muzaitenctl radio-genre ignore <genre> | unignore <genre> | list
-muzaitenctl genre-alias set <alias> <canonical> | remove <alias> | list
-muzaitenctl genre-report      # folded genre vocabulary stats
+muzaiten start-radio <path> | stop-radio
+muzaiten start-artist-radio <artist>
+muzaiten start-mix rediscovery | deepcuts
+muzaiten radio-reasons                        # live pick explanations
+muzaiten radio-weights get | set '<json>'      # active profile weights
+muzaiten radio-weights save <name> | apply <name> | list | remove <name>
+muzaiten radio-weights export <file> [--profile <name>] [--allow-learned] [--replace]
+muzaiten radio-weights import <file> [--dry-run] [--replace]
+muzaiten radio-learn [--dry-run] [--min-samples N]
+muzaiten radio-genre ignore <genre> | unignore <genre> | list
+muzaiten genre-alias set <alias> <canonical> | remove <alias> | list
+muzaiten genre-report      # folded genre vocabulary stats
 ```
 
 Starting and stopping radio, starting a mix, and `radio-reasons` require a
@@ -548,12 +552,12 @@ can read saved profiles while it runs.
 ### Aggregate taste export and named radio seeds
 
 ```sh
-muzaitenctl radio-taste export <file> --opt-in [--dry-run] [--decades] [--replace]
-muzaitenctl radio-taste import <file> --name <seed> [--dry-run] [--replace]
-muzaitenctl radio-taste list
-muzaitenctl radio-taste remove <seed>
-muzaitenctl start-taste-radio <seed>
-muzaitenctl stop-radio
+muzaiten radio-taste export <file> --opt-in [--dry-run] [--decades] [--replace]
+muzaiten radio-taste import <file> --name <seed> [--dry-run] [--replace]
+muzaiten radio-taste list
+muzaiten radio-taste remove <seed>
+muzaiten start-taste-radio <seed>
+muzaiten stop-radio
 ```
 
 Export and its dry run require explicit `--opt-in` every time. `--decades`
@@ -587,17 +591,17 @@ privacy and storage.
 ## Search and audio analysis
 
 ```sh
-muzaitenctl search [opts] [text]        # client-side folded search / fzf picker
-muzaitenctl semantic-search "<text>"    # CLAP text-to-library search
+muzaiten search [opts] [text]        # client-side folded search / fzf picker
+muzaiten semantic-search "<text>"    # CLAP text-to-library search
                                         #   [--limit N] [--no-cache]
-muzaitenctl features-status             # features.sqlite coverage report
-muzaitenctl duplicate-groups [--min-size N]
-muzaitenctl pin-copy <group-id> <path> | unpin-copy <group-id>
+muzaiten features-status             # features.sqlite coverage report
+muzaiten duplicate-groups [--min-size N]
+muzaiten pin-copy <group-id> <path> | unpin-copy <group-id>
 ```
 
 Search details and query syntax: [search.md](search.md). The analysis
 pipeline that produces `features.sqlite` (the in-app runner,
-`muzaiten-features`, and the optional CLAP embedder): [radio.md](radio.md).
+`muzaiten features`, and the optional CLAP embedder): [radio.md](radio.md).
 
 Repeated `semantic-search` texts answer from a persistent query-vector
 cache (`semantic-query.sqlite` under the cache directory) keyed by the
@@ -608,9 +612,9 @@ deleting the file only costs the next query a warm-up.
 ## Scrobble backfill
 
 ```sh
-muzaitenctl scrobble-backfill <listenbrainz|lastfm>   # import history / sync play counts
-muzaitenctl scrobble-backfill status | cancel
-muzaitenctl scrobble-backfill reset <listenbrainz|lastfm>
+muzaiten scrobble-backfill <listenbrainz|lastfm>   # import history / sync play counts
+muzaiten scrobble-backfill status | cancel
+muzaiten scrobble-backfill reset <listenbrainz|lastfm>
 ```
 
 The same controls live under `History > Scrobblers` in the app. A completed
@@ -628,21 +632,21 @@ Last.fm count sync uses the saved username and application API key.
 
 ## Feature orchestration
 
-`muzaiten-features` is the native analyzer and optional-provider orchestrator
+`muzaiten features` is the native analyzer and optional-provider orchestrator
 used by the app. Paths default through the same XDG/AppPaths rules as the GUI:
 
 ```sh
-muzaiten-features refresh --json
-muzaiten-features refresh --semantic --progress=jsonl
-muzaiten-features refresh --no-semantic --power background
-muzaiten-features status --json
-muzaiten-features status --semantic-only --json
-muzaiten-features doctor
-muzaiten-features indexes
-muzaiten-features model download --progress=jsonl
-muzaiten-features model download --components audio   # 285 MB, radio/analysis only
-muzaiten-features query "warm piano with brushed drums" --json
-muzaiten-features neighbors --force
+muzaiten features refresh --json
+muzaiten features refresh --semantic --progress=jsonl
+muzaiten features refresh --no-semantic --power background
+muzaiten features status --json
+muzaiten features status --semantic-only --json
+muzaiten features doctor
+muzaiten features indexes
+muzaiten features model download --progress=jsonl
+muzaiten features model download --components audio   # 285 MB, radio/analysis only
+muzaiten features query "warm piano with brushed drums" --json
+muzaiten features neighbors --force
 ```
 
 Semantic analysis reads `analysis.semantic.enabled` from `state.sqlite` and is
@@ -714,7 +718,7 @@ protocol and is normally instantaneous on an unchanged store.
 
 `status` and `doctor` only read, and only a store that already has this build's
 schema. They use a read-only connection and write nothing, including the
-`dsp_version` that `muzaitenctl features-status` compares; they report the last
+`dsp_version` that `muzaiten features-status` compares; they report the last
 committed state without waiting for a running refresh, and work on read-only
 media. They never create, initialize, migrate or rewrite a store. Any other
 store exits 4 with one stderr line naming its state, path and cause; stdout
@@ -747,9 +751,9 @@ combined with `--features`, and `doctor` does not accept it (exit 2). The
 GUI's provider setup, model download and Analysis status provider checks use
 it, so they work before a first analysis creates the store.
 
-Both `muzaiten-features status --json` and refresh JSON retain `featured_groups` as
+Both `muzaiten features status --json` and refresh JSON retain `featured_groups` as
 the total number of existing feature rows and add `featured_fresh` /
-`featured_stale` counts for the running build. `muzaitenctl features-status`
+`featured_stale` counts for the running build. `muzaiten features-status`
 shows the same split and reports when the store's recorded DSP version differs
 from the version expected by the installed binary. Missing or empty store
 version metadata is displayed as `unknown`; row versions remain the authority.
@@ -780,14 +784,14 @@ feature rows stay durable.
 ## Local scalar feature packs
 
 ```sh
-muzaiten-features pack export scalars.ndjson [--features PATH] [--dry-run] [--replace] [--json]
-muzaiten-features pack import scalars.ndjson [--features PATH] [--dry-run] [--replace] [--json]
+muzaiten features pack export scalars.ndjson [--features PATH] [--dry-run] [--replace] [--json]
+muzaiten features pack import scalars.ndjson [--features PATH] [--dry-run] [--replace] [--json]
 ```
 
 `--features` selects the feature store; otherwise the application's resolved
 data directory supplies `features.sqlite`. Both operations require an
 existing schema-5 store and use the native feature-writer lock. Run
-`muzaiten-features refresh --stage identity --no-semantic` before importing
+`muzaiten features refresh --stage identity --no-semantic` before importing
 to establish current local audio hashes. Export reads each group
 representative's own current per-file analysis, which identity refresh
 writes, without analyzing audio, invoking a provider or using the network.
@@ -824,20 +828,20 @@ rows in one transaction. Exit codes are 0 success/no-op, 2 invalid input,
 [features-schema.md](features-schema.md#local-feature-pack-format) for
 the exact keys, NULL handling, report fields and rejection rules.
 
-## Related binaries
+## Feature commands and related tools
 
-- `muzaiten-features` — native audio analysis plus optional semantic-provider
+- `muzaiten features` — native audio analysis plus optional semantic-provider
   orchestration. See [semantic-analysis.md](semantic-analysis.md), [radio.md](radio.md), and
   [features-schema.md](features-schema.md).
 - `muzaiten-import` prepares playlist JSONL for the legacy generation.
   Its subcommands are `convert` and `youtube`.
   [Legacy playlist JSONL](playlist-import-jsonl.md)
 - `muzaiten-features-clap` — optional protocol provider installed separately.
-  It is not a human-facing CLI; invoke it through `muzaiten-features`.
+  It is not a human-facing CLI; invoke it through `muzaiten features`.
 
 ## Private recovery checkpoints
 
-`muzaitenctl checkpoint advance /absolute/private-directory` captures the selected
+`muzaiten checkpoint advance /absolute/private-directory` captures the selected
 isolated Core and History generation. Use an existing owner-only folder and the
 same isolated environment used for offline library commands. The desktop owner
 must be closed to let the offline command acquire the generation lease.
@@ -862,7 +866,7 @@ also hold scoped portable extension passages and unapplied playlist proposals.
 The [recovery carrier contract](music-data-codec.md#private-muzaiten-recovery-extensions)
 describes how to decode their original identities and source coordinates.
 
-`muzaitenctl checkpoint compact /absolute/private-directory` consolidates the
+`muzaiten checkpoint compact /absolute/private-directory` consolidates the
 published chain into a standalone root when the effective holdings can be
 represented in one draft-4 document. Some references to retired sections need
 the ancestor that defined their target. If standalone verification fails for
@@ -871,11 +875,11 @@ Further changes can be published until the chain reaches 16 segments. At that
 limit an unchanged cut can reuse the manifest and a dirty cut requires a
 lossless standalone root before publication can advance.
 
-`muzaitenctl checkpoint verify /absolute/private-directory INSTALLATION CORE_ORIGIN HISTORY_ORIGIN`
+`muzaiten checkpoint verify /absolute/private-directory INSTALLATION CORE_ORIGIN HISTORY_ORIGIN`
 uses the lineage in the publication reply to verify the exact chain from a
 fresh process. Neither source database is required.
 
-`muzaitenctl checkpoint discover /absolute/private-directory` finds published
+`muzaiten checkpoint discover /absolute/private-directory` finds published
 lineages with no profile or source databases. Its JSON lists each installation
 and pair of origins, the state of its current manifest, and the best verified
 points. A point includes its exact tip generation and MLB trailer SHA-256,
@@ -892,7 +896,7 @@ suffix means the available manifests cannot establish the difference. Several
 points can appear when their verified cuts cannot be ordered.
 
 To identify a point explicitly, pass its lineage and `tip` values to
-`muzaitenctl checkpoint inspect /absolute/private-directory INSTALLATION CORE_ORIGIN HISTORY_ORIGIN GENERATION SHA256`.
+`muzaiten checkpoint inspect /absolute/private-directory INSTALLATION CORE_ORIGIN HISTORY_ORIGIN GENERATION SHA256`.
 Inspection verifies the requested generation and lowercase digest again.
 Discovery and inspection only read the recovery folder. They exit with
 status 3 on a resource limit, 4 if publication changed the folder during
@@ -905,7 +909,7 @@ owner-only directory. Use a path outside the source folder and the running
 profile.
 
 ```sh
-muzaitenctl checkpoint restore /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
+muzaiten checkpoint restore /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
   GENERATION SHA256 /private/rehearsal/restored OPERATION_ID --own-library
 ```
 
@@ -942,7 +946,7 @@ the ordinary XDG installation without modifying either the source or
 destination:
 
 ```sh
-muzaitenctl checkpoint preview /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
+muzaiten checkpoint preview /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
   GENERATION SHA256 </private/rehearsal/profile | --ordinary> [--prior-generation LOCALGEN] [--accept-prefix] [--listener LISTENER_ID]
 ```
 
@@ -971,7 +975,7 @@ ordinary XDG installation as a fresh generation while preserving the prior
 generation untouched:
 
 ```sh
-muzaitenctl checkpoint activate /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
+muzaiten checkpoint activate /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
   GENERATION SHA256 </private/rehearsal/profile | --ordinary> PRIOR_GENERATION OPERATION_ID --own-library \
   [--link-listeners | --keep-separate] [--accept-prefix] [--listener LISTENER_ID] \
   [--bridge-successor ADOPTION_GENERATION]
@@ -999,7 +1003,7 @@ process by setting `MUZAITEN_STATE_ROOT` to the profile and
 An ordinary split-XDG installation opens its selected generation automatically
 on launch without setting `MUZAITEN_STATE_ROOT` or `MUZAITEN_STORE_GENERATION`.
 To preview and activate a closed ordinary or isolated installation from the
-desktop dialog without starting the player, run `muzaiten --checkpoint-restore`
+desktop dialog without starting the player, run `muzaiten gui --checkpoint-restore`
 (optionally with `--recovery-folder /path/to/recovery`).
 
 To inspect a single surviving `core.sqlite` or `history.sqlite` file against a
@@ -1007,7 +1011,7 @@ verified checkpoint cut without activating a profile or modifying the surviving
 store, run:
 
 ```sh
-muzaitenctl checkpoint survivor /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
+muzaiten checkpoint survivor /private/recovery INSTALLATION CORE_ORIGIN HISTORY_ORIGIN \
   GENERATION SHA256 /private/survivor/core.sqlite [--expect core|history] [--accept-prefix] \
   [--max-changes N] [--max-pending N] [--scratch /private/scratch] [--lease /private/gen.lock]
 ```

@@ -213,7 +213,7 @@ void AudioAnalysisStatusDialog::fetchProviderStatus(const QString &featuresBinar
     process->setProgram(featuresBinary);
     // Provider-only: a store this app reads but the helper would not (an
     // older schema) must not be reported as a missing provider.
-    process->setArguments({QStringLiteral("status"), QStringLiteral("--semantic-only"), QStringLiteral("--json")});
+    process->setArguments({QStringLiteral("features"), QStringLiteral("status"), QStringLiteral("--semantic-only"), QStringLiteral("--json")});
     connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
             [this, process, storeRevision](int exitCode, QProcess::ExitStatus exitStatus) {
         process->deleteLater();

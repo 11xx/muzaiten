@@ -16,13 +16,13 @@ endfunction()
 set(s "${PROJECT_SOURCE_DIR}/tests")
 set(py "${Python3_EXECUTABLE}" -IB)
 landing_witness(profile-containment ${py} "${s}/test_store_generation.py"
-    muzaiten muzaitenctl muzaiten-features StoreGenerationTest.test_mixed_profiles_refuse_before_opening_or_bootstrap)
-landing_witness(future-store ${py} "${s}/test_startup_storage.py" muzaiten
+    muzaiten-desktop muzaiten muzaiten StoreGenerationTest.test_mixed_profiles_refuse_before_opening_or_bootstrap)
+landing_witness(future-store ${py} "${s}/test_startup_storage.py" muzaiten-desktop
     StartupStorageTest.test_newer_formats_are_rejected_and_not_rewritten)
 landing_witness(closed-legacy-source ${py} "${s}/bridge/check_source.py"
-    muzaitenctl muzaiten "${MUZAITEN_MUSICDATA_CONTRACT}" ClosedSourceTest.test_historical_profile_with_committed_wal_row)
+    muzaiten muzaiten-desktop "${MUZAITEN_MUSICDATA_CONTRACT}" ClosedSourceTest.test_historical_profile_with_committed_wal_row)
 landing_witness(writable-legacy-preparation ${py} "${s}/bridge/check_prepare.py"
-    muzaitenctl muzaiten "${MUZAITEN_MUSICDATA_CONTRACT}" PrepareLegacy.test_reopened_pair_and_stable_retry)
+    muzaiten muzaiten-desktop "${MUZAITEN_MUSICDATA_CONTRACT}" PrepareLegacy.test_reopened_pair_and_stable_retry)
 landing_witness(scan-return test_scan_delivery returnRestoresOnlyScanMarkedOccurrences)
 landing_witness(legacy-library ${py} "${s}/legacy_parity/check.py" "${s}/legacy_parity/expected.json" legacy_parity_fixture)
 landing_witness(audible-queue test_gstreamer_playback playerCorePresentsEveryTrackOnceInAudibleOrder)
@@ -32,7 +32,7 @@ landing_witness(report-retention test_extension_outbox failedAckDoesNotClaimDura
 landing_witness(paired-recovery "${CMAKE_COMMAND}" -E env MZT_PAIR_TEST_CASES=crashes
     ${py} "${s}/domain/check_paired.py" test_domain_paired_caller test_domain_coordinator_caller test_domain_core_caller)
 landing_witness(checkpoint-recovery ${py} "${s}/domain/check_checkpoint.py"
-    test_domain_checkpoint_caller test_domain_core_caller muzaitenctl mdm-conform --landing)
+    test_domain_checkpoint_caller test_domain_core_caller muzaiten mdm-conform --landing)
 landing_witness(private-sharing "${Python3_EXECUTABLE}" -BE "${s}/musicdata/check_transforms.py"
     mdm-conform test_musicdata_codec "${MUZAITEN_MUSICDATA_CONTRACT}" - share)
 landing_witness(rating-publication ${py} "${s}/scanner/check_rating_publication.py" test_domain_source_index --landing)

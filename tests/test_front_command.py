@@ -1,0 +1,103 @@
+"""Exercise front-command selection and desktop exec with a synthetic host."""
+
+import json
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+BINARY = Path(sys.argv.pop(1)).resolve()
+
+
+class FrontCommandTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="muzaiten-front-", dir=BINARY.parent)
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.front = self.root / "muzaiten"
+        os.link(BINARY, self.front)
+        self.record = self.root / "desktop.json"
+        self.env = os.environ.copy()
+        self.env.update(PATH="/usr/bin:/bin", MUZAITEN_STUB_RECORD=str(self.record),
+                        DISPLAY="", WAYLAND_DISPLAY="")
+
+    def stub(self, directory=None):
+        host = (directory or self.root) / "muzaiten-desktop"
+        host.write_text(
+            "#!/usr/bin/python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['MUZAITEN_STUB_RECORD'], 'w') as output:\n"
+            "    json.dump({'pid': os.getpid(), 'args': sys.argv[1:]}, output)\n"
+            "print('desktop launched')\n"
+        )
+        host.chmod(0o700)
+
+    def run_front(self, *args):
+        return subprocess.run([str(self.front), *args], env=self.env,
+                              text=True, capture_output=True, timeout=10)
+
+    def test_bare_command_uses_display_selection_and_exec(self):
+        self.stub()
+        bare = self.run_front()
+        self.assertEqual(bare.returncode, 0, bare.stderr)
+        self.assertIn("Usage: muzaiten", bare.stderr)
+        self.assertFalse(self.record.exists())
+
+        self.env["DISPLAY"] = ":synthetic"
+        process = subprocess.Popen([str(self.front)], env=self.env, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        output, error = process.communicate(timeout=10)
+        self.assertEqual((process.returncode, output, error), (0, "desktop launched\n", ""))
+        self.assertEqual(json.loads(self.record.read_text()), {"pid": process.pid, "args": []})
+
+    def test_gui_help_and_graphical_version_do_not_start_host(self):
+        self.stub()
+        self.env["WAYLAND_DISPLAY"] = "synthetic"
+        help_result = self.run_front("gui", "--help")
+        self.assertEqual(help_result.returncode, 0)
+        self.assertIn("Usage: muzaiten", help_result.stdout)
+        version = self.run_front("--version")
+        self.assertEqual(version.returncode, 0, version.stderr)
+        self.assertTrue(version.stdout.startswith("muzaiten "))
+        self.assertFalse(self.record.exists())
+
+    def test_missing_desktop_refuses(self):
+        result = self.run_front("gui")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("GUI is not installed", result.stderr)
+
+    def test_desktop_falls_back_to_path(self):
+        directory = self.root / "path"
+        directory.mkdir()
+        self.stub(directory)
+        self.env["PATH"] = f"{directory}:/usr/bin:/bin"
+        result = self.run_front("gui")
+        self.assertEqual((result.returncode, result.stdout), (0, "desktop launched\n"))
+        self.assertEqual(json.loads(self.record.read_text())["args"], [])
+
+    def test_cli_rejects_gui_flag(self):
+        result = self.run_front("status", "--check-storage")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("muzaiten gui", result.stderr)
+
+    def test_shared_flags_reach_desktop_byte_for_byte(self):
+        self.stub()
+        result = self.run_front("--state-root=relative-state", "gui", "--data-dir", "relative-data")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.record.read_text())["args"],
+                         ["--state-root=relative-state", "--data-dir", "relative-data"])
+
+    def test_state_root_selects_cli_socket(self):
+        profile = self.root / "isolated-profile"
+        result = self.run_front("--state-root", str(profile), "status", "--json")
+        self.assertEqual(result.returncode, 1)
+        socket_id = hashlib.sha1(str(profile / "state").encode()).hexdigest()[:8]
+        self.assertIn(f"muzaiten-{socket_id}.sock", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

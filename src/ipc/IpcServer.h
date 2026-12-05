@@ -12,7 +12,7 @@ class QLockFile;
 class QLocalServer;
 class QLocalSocket;
 
-// Newline-delimited JSON command socket (the muzaitenctl endpoint).
+// Newline-delimited JSON command socket (the muzaiten endpoint).
 //
 // Pure transport: it owns the QLocalServer, framing, and parse errors, and
 // hands every well-formed request to the installed handler. The handler

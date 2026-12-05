@@ -1,4 +1,4 @@
-"""Production source inspection and refusal through muzaitenctl and startup."""
+"""Production source inspection and refusal through muzaiten and startup."""
 
 from contextlib import closing
 import hashlib

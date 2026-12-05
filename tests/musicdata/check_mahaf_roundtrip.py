@@ -89,7 +89,7 @@ def desktop(build, root, log_path):
     run(pair, root, generation, "init")
     env = os.environ | {"MUZAITEN_STATE_ROOT": str(root), "MUZAITEN_STORE_GENERATION": generation,
                         "QT_QPA_PLATFORM": "xcb"}
-    ctl = build / "muzaitenctl"
+    ctl = build / "muzaiten"
 
     def command(*args, success=True):
         return json.loads(run(ctl, "--json", *args, env=env, success=success))
@@ -103,7 +103,7 @@ def desktop(build, root, log_path):
         return json.loads(run(codec, "dump", data=header))
 
     with log_path.open("wb") as log, subprocess.Popen(
-            [build / "muzaiten"], env=env, stdout=log, stderr=log) as app:
+            [build / "muzaiten", "gui"], env=env, stdout=log, stderr=log) as app:
         try:
             for _ in range(100):
                 probe = subprocess.run([ctl, "--json", "status"], capture_output=True, env=env, timeout=3)
@@ -201,7 +201,7 @@ def exchange(args, scratch):
         return actual
 
     print(sender.command("--version").decode().strip())
-    print(run(build / "muzaitenctl", "--version").decode().strip())
+    print(run(build / "muzaiten", "--version").decode().strip())
     print(run(args.reference, "--version").decode().strip())
     path, seed_rows = seed("mzt", "playlist")
     check(path)

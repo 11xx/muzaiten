@@ -267,7 +267,7 @@ struct ScalarExtraction {
 class SqlConnection final {
 public:
     SqlConnection()
-        : m_name(QStringLiteral("muzaiten-features-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)))
+        : m_name(QStringLiteral("muzaiten-feature-command-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)))
         , m_database(QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), m_name))
     {
     }
@@ -3948,8 +3948,8 @@ int runNeighbors(const ProviderOptions &options)
 void printUsage()
 {
     std::fputs(
-        "Usage: muzaiten-features <refresh|status|doctor|indexes|pack|model download|query|neighbors> [options]\n"
-        "       muzaiten-features --version\n"
+        "Usage: muzaiten features <refresh|status|doctor|indexes|pack|model download|query|neighbors> [options]\n"
+        "       muzaiten features --version\n"
         "\n"
         "refresh [--library PATH] [--features PATH] [--state PATH] [--semantic|--no-semantic] [--provider PATH]\n"
         "        [--stage identity|features|all]\n"
@@ -4161,7 +4161,7 @@ StatusOptions parseStatus(QStringList arguments, bool semanticOnlyAllowed)
 
 } // namespace
 
-int main(int argc, char **argv)
+int runFeatures(int argc, char **argv)
 {
     muzaiten::AllocatorTuning::configureProcess();
     QCoreApplication app(argc, argv);
@@ -4170,7 +4170,7 @@ int main(int argc, char **argv)
     // Answered from the compiled-in build identity before any store, state or
     // provider path is resolved.
     if (arguments.size() == 1 && arguments.first() == QLatin1String("--version")) {
-        std::printf("muzaiten-features %s\n", muzaiten::buildVersion);
+        std::printf("muzaiten features %s\n", muzaiten::buildVersion);
         return 0;
     }
     if (arguments.isEmpty()) {
@@ -4214,17 +4214,17 @@ int main(int argc, char **argv)
         }
         failWithCode(2, QStringLiteral("unknown command \"%1\"").arg(command));
     } catch (const FeaturesPack::Error &error) {
-        std::fprintf(stderr, "muzaiten-features: %s\n", error.what());
+        std::fprintf(stderr, "muzaiten features: %s\n", error.what());
         return error.code();
     } catch (const CommandError &error) {
-        std::fprintf(stderr, "muzaiten-features: %s\n", error.what());
+        std::fprintf(stderr, "muzaiten features: %s\n", error.what());
         return error.code();
     } catch (const StoreGeneration::Refusal &error) {
         const QString suffix = error.path.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(error.path);
-        std::fprintf(stderr, "muzaiten-features: %s%s\n", error.what(), qPrintable(suffix));
+        std::fprintf(stderr, "muzaiten features: %s%s\n", error.what(), qPrintable(suffix));
         return 2;
     } catch (const std::exception &error) {
-        std::fprintf(stderr, "muzaiten-features: %s\n", error.what());
+        std::fprintf(stderr, "muzaiten features: %s\n", error.what());
         return 4;
     }
 }

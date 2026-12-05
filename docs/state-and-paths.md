@@ -186,12 +186,12 @@ muzaiten --dev-state                         # isolated ./dev-state profile
 Environment equivalents:
 
 ```sh
-MUZAITEN_STATE_ROOT=/tmp/muzaiten-state muzaiten
-MUZAITEN_DEV_STATE=1 muzaiten
-MUZAITEN_DATA_DIR=... MUZAITEN_STATE_DIR=... MUZAITEN_CACHE_DIR=... MUZAITEN_CONFIG_DIR=... muzaiten
+MUZAITEN_STATE_ROOT=/tmp/muzaiten-state muzaiten gui
+MUZAITEN_DEV_STATE=1 muzaiten gui
+MUZAITEN_DATA_DIR=... MUZAITEN_STATE_DIR=... MUZAITEN_CACHE_DIR=... MUZAITEN_CONFIG_DIR=... muzaiten gui
 ```
 
-`muzaitenctl` and `muzaiten-features` resolve the same `MUZAITEN_*`
+`muzaiten` and `muzaiten features` resolve the same `MUZAITEN_*`
 environment, so client and analysis commands target the matching instance.
 Explicit analyzer automation can additionally pass `--library`, `--features`,
 and `--state` paths.
@@ -259,13 +259,13 @@ precedence over the config file.
 
 ## Diagnostics
 
-`muzaiten --check-storage` prints a `muzaiten-storage-health/1` JSON report and
+`muzaiten gui --check-storage` prints a `muzaiten-storage-health/1` JSON report and
 exits without starting services or creating database files. It honors the same
 path overrides and can create their parent directories. Exit 0 means preflight
 passed (`ready` or `degraded` for optional-store warnings); exit 2 means a
 required store failed. The check verifies access, schema versions and the
 required tables and columns. Close other SQLite users before running it. Use
-`muzaitenctl legacy-bridge inspect` when you need to inspect a closed legacy
+`muzaiten legacy-bridge inspect` when you need to inspect a closed legacy
 source before upgrading.
 
 Library, playlists, UI/queue state and listening history are required for normal
@@ -284,6 +284,6 @@ schemas are rejected. Artwork cache and analysis-feature failures produce
 warnings and allow degraded operation; an unavailable artwork cache is bypassed.
 
 ```sh
-muzaiten --verbose
-MUZAITEN_VERBOSE=1 muzaiten
+muzaiten gui --verbose
+MUZAITEN_VERBOSE=1 muzaiten gui
 ```

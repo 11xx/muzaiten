@@ -33,7 +33,8 @@ except ImportError as error:
 
 
 def run(*args, env, code=0):
-    result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=30)
+    command = (args[0], "features", *args[1:]) if args[0] is features else args
+    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
     assert result.returncode == code, (args, result)
     return result
 
