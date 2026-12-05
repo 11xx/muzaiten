@@ -2248,6 +2248,7 @@ void ExtensionCatalogueView::clearPage()
     m_items.clear();
     m_lastPage = {};
     m_lastPresentation = {};
+    m_pageFailed = false;
     m_hasRenderedPage = false;
     m_pageSections.clear();
     m_discoveredPageShelves.clear();
@@ -2436,6 +2437,7 @@ void ExtensionCatalogueView::accept(Update update)
                 m_back->setFocus(Qt::OtherFocusReason);
             }
         }
+        m_pageFailed = !detail;
         setStatus(detail && update.serial ? m_detailStatus : m_pageStatus, failure(update.reply.error.code));
         updateDetailFooter();
         updateLikedFooter();
@@ -2525,6 +2527,7 @@ void ExtensionCatalogueView::displayPage(Page page, const Presentation &presenta
     ++m_pageGeneration;
     m_lastPage = page;
     m_lastPresentation = presentation;
+    m_pageFailed = false;
     m_hasRenderedPage = true;
     rerenderCurrentPage();
 }

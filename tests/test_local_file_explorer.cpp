@@ -5628,24 +5628,13 @@ void LocalFileExplorerTest::portableImportDesktop()
         QCOMPARE(desktop.client()->player()->queue().size(), 1);
         QCOMPARE(desktop.client()->player()->queue().front().path, queued.path);
         QCOMPARE(desktop.client()->player()->queue().front().queueOccurrenceId, queued.queueOccurrenceId);
-        // Paired import requires frontend read snapshots to release the Core journal.
-        desktop.releaseWindow();
-        QSignalSpy readerStopped(desktop.reader(), &LibraryReader::stopped);
-        desktop.reader()->stop();
-        QTRY_COMPARE(readerStopped.size(), 1);
-        QVERIFY(desktop.drain());
-        std::optional<QJsonObject> imported;
-        desktop.client()->importPortable(desktop.client(), {QFile::encodeName(historyFile).constData(), {}},
-            [&](const QJsonObject &result) { imported = result; });
-        QTRY_VERIFY(imported.has_value());
-        QVERIFY2(!imported->contains(u"error"_s), qPrintable(imported->value(u"error"_s).toString()));
-        const auto &environment = desktop.client()->environment();
-        const LibraryReader::Paths paths{environment.libraryPath, environment.playlistPath,
-            environment.historyPath, environment.featuresPath, environment.selectedHistory,
-            environment.scrobbleDelivery};
-        LibraryReader verificationReader(paths, environment.localCatalogue, this);
+        notices.clear();
+        drag({QUrl::fromLocalFile(historyFile)}, true);
+        QTRY_VERIFY_WITH_TIMEOUT(!notices.isEmpty(), 5000);
+        QVERIFY2(notices.last().first().toString().contains(u"2 listens"_s),
+                 qPrintable(notices.last().first().toString()));
         std::optional<Async::Result<QList<ListenHistoryStore::HistoryRow>>> shown;
-        verificationReader.read(this, 2, [](LibraryReader::Stores &stores) { return stores.historyRows(10); },
+        desktop.reader()->read(this, 2, [](LibraryReader::Stores &stores) { return stores.historyRows(10); },
             [&](auto result) { shown = std::move(result); });
         QTRY_VERIFY(shown && shown->ok());
         QCOMPARE(shown->value->size(), 2);
@@ -5655,9 +5644,8 @@ void LocalFileExplorerTest::portableImportDesktop()
             QCOMPARE(entry.listenedAtSecs, 2);
             QVERIFY(!entry.locallyRecorded && entry.deliveries.isEmpty());
         }
-        QSignalSpy verificationStopped(&verificationReader, &LibraryReader::stopped);
-        verificationReader.stop();
-        QTRY_COMPARE(verificationStopped.size(), 1);
+        list->setCurrentItem(list->findItems(u"Existing playlist"_s, Qt::MatchExactly).front());
+        QTRY_COMPARE(table->model()->rowCount(), 0);
         QVERIFY(desktop.shutdown());
     }
     const auto path = domain::HistoryPath::checked(stores.profile(), generation);

@@ -460,6 +460,52 @@ private slots:
         QVERIFY(runtime.shutdown());
     }
 
+    void shareableBannersKeepThePrivateSkipInTheWindow()
+    {
+        NavigationFixture desktop;
+        QVERIFY(desktop.start());
+        desktop.showWindow();
+        auto *window = desktop.window();
+        Track track;
+        track.title = QStringLiteral("fixture: private-song");
+        const QString reason = QStringLiteral("This item is unavailable (unavailable: player_declined)");
+        emit desktop.client()->player()->trackStartSkipped(track, reason, QStringLiteral("unavailable"));
+        QCOMPARE(window->statusBar()->currentMessage(), QStringLiteral("Skipped fixture: private-song: ") + reason);
+        const auto banners = [window] { return window->uiState().value(QStringLiteral("banners")).toArray(); };
+        QCOMPARE(banners().first().toObject(), QJsonObject({{QStringLiteral("code"), QStringLiteral("unavailable")}}));
+        window->statusBar()->showMessage(QStringLiteral("Deleted saved queue private-song"));
+        QCOMPARE(banners().first().toObject(), QJsonObject({{QStringLiteral("code"), QStringLiteral("notice")}}));
+        QVERIFY(!QJsonDocument(window->uiState()).toJson().contains("private-song"));
+    }
+
+    void shutdownDeadlineRunsDuringRuntimeThreadExit()
+    {
+        struct ExitHold {
+            QSemaphore entered, release;
+        };
+        struct OnExit {
+            std::shared_ptr<ExitHold> hold;
+            ~OnExit() { hold->entered.release(); hold->release.tryAcquire(1, 5000); }
+        };
+        const auto hold = std::make_shared<ExitHold>();
+        DesktopShell shell(RuntimeHost::Mode::Threaded, [hold] {
+            thread_local OnExit delayed{hold};
+            return new RuntimeTest::InertPlayback;
+        });
+        QSignalSpy ready(&shell, &DesktopShell::ready);
+        QSignalSpy stopped(&shell, &DesktopShell::stopped);
+        shell.start(StoreGeneration::select());
+        QTRY_COMPARE(ready.size(), 1);
+        shell.m_shutdownTimer->setInterval(1000);
+        shell.quit();
+        QTRY_VERIFY_WITH_TIMEOUT(hold->entered.available(), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(stopped.size(), 1, 2500);
+        QVERIFY(!stopped.first().first().toBool());
+        QVERIFY(!shell.m_runtime->isDrained());
+        hold->release.release();
+        QTRY_VERIFY(shell.m_runtime->isDrained());
+    }
+
     // A release that started before the user reopened the window cannot delete
     // the window the runtime answered after the reopen.
     void releaseEchoCannotDeleteAReopenedWindow()

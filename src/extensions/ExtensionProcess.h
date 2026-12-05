@@ -10,6 +10,22 @@
 #include <atomic>
 #include <memory>
 
+class ExtensionDiagnostics {
+public:
+    void append(QString line)
+    {
+        bytes += line.toUtf8().size() + 1;
+        lines.append(std::move(line));
+        while (lines.size() > 200 || bytes > 65536)
+            bytes -= lines.takeFirst().toUtf8().size() + 1;
+    }
+    const QStringList &entries() const { return lines; }
+
+private:
+    QStringList lines;
+    qsizetype bytes = 0;
+};
+
 class ExtensionProcess final : public QObject {
     Q_OBJECT
 public:
@@ -26,14 +42,13 @@ public:
     using IncomingReply = std::function<void(QJsonObject, QString)>;
     using Reply = std::function<void(Async::Result<QJsonObject>)>;
     ExtensionProcess(ExtensionManifest manifest, QString data, QString state, QString cache,
-                     QObject *parent = nullptr);
+                     QObject *parent = nullptr, std::shared_ptr<ExtensionDiagnostics> diagnostics = std::make_shared<ExtensionDiagnostics>());
     ~ExtensionProcess() override;
     bool start();
     bool ready() const { return m_ready; }
     bool stopping() const { return m_stopping; }
     bool running() const;
     bool idle() const;
-    QStringList diagnostics() const { return m_diagnostics; }
     void request(Async::RequestId id, QString method, QJsonObject params, int timeoutMs, Reply done, quint64 timingAttempt = 0);
     void cancel(Async::RequestId id);
     void retireConnection(const ExtensionConnectionRef &connection);
@@ -65,8 +80,7 @@ private:
     quint64 m_timingRun = 0;
     QByteArray m_stderrLine;
     bool m_dropStderrLine = false;
-    QStringList m_diagnostics;
-    qsizetype m_diagnosticBytes = 0;
+    std::shared_ptr<ExtensionDiagnostics> m_diagnostics;
     void readTimingOutput();
     QHash<qint64, Pending> m_pending;
     QHash<qint64, std::shared_ptr<Incoming>> m_incoming;

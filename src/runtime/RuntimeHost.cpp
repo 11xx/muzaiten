@@ -1,3 +1,4 @@
+#include "core/ThreadJoin.h"
 #include "runtime/RuntimeHost.h"
 #include "core/StartupTiming.h"
 
@@ -318,8 +319,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
         m_dispatcher->moveToThread(m_thread);
         connect(m_thread, &QThread::finished, m_dispatcher, &QObject::deleteLater);
         connect(m_thread, &QThread::finished, m_thread, [thread = m_thread.data()] {
-            thread->wait();
-            thread->deleteLater();
+            ThreadJoin::deleteWhenJoined(thread);
         });
     }
     const QPointer<RuntimeHost> receiver(this);
@@ -399,8 +399,8 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             QObject::connect(core.player(), &PlayerCore::trackUnresolvable, host, [receiver](Track track) {
                 if (receiver) emit receiver->playerEvent(QStringLiteral("unresolvable"), track, {});
             }, Qt::QueuedConnection);
-            QObject::connect(core.player(), &PlayerCore::trackStartSkipped, host, [receiver](Track track, QString reason) {
-                if (receiver) emit receiver->playerEvent(QStringLiteral("skipped"), track, reason);
+            QObject::connect(core.player(), &PlayerCore::trackStartSkipped, host, [receiver](Track track, QString reason, QString code) {
+                if (receiver) emit receiver->playerEvent(QStringLiteral("skipped"), track, reason, code);
             }, Qt::QueuedConnection);
             QObject::connect(core.player(), &PlayerCore::stopAfterTriggered, host, [receiver] {
                 if (receiver) emit receiver->playerEvent(QStringLiteral("stop-after"), {}, {});
@@ -656,7 +656,7 @@ void RuntimeHost::shutdown(std::chrono::milliseconds budget)
         return;
     }
     if (thread) {
-        connect(thread, &QThread::finished, this, [receiver, state] {
+        connect(thread, &QObject::destroyed, this, [receiver, state] {
             if (!receiver) return;
             receiver->m_drained = true;
             if (!state->reported.exchange(true))

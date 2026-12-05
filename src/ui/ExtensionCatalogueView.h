@@ -56,6 +56,7 @@ public:
         bool *hasDeclaredServiceOut = nullptr);
     const QString &activeExtensionId() const { return m_extension; }
     const QString &activeDestinationId() const { return m_destination; }
+    bool pageFailed() const { return m_pageFailed && !m_opening && !m_pageLoading; }
     bool pageReady() const { return !m_suspended && m_ready && !m_opening && !m_pageLoading && m_hasRenderedPage; }
     void refreshTheme();
     void setExtensions(const QVector<ExtensionStatus> &extensions);
@@ -318,6 +319,7 @@ private:
     std::optional<int> m_detailTotalCount;
     bool m_detailDynamic = false;
     bool m_detailLoadingMore = false;
+    bool m_pageFailed = false;
     bool m_detailLoadFailed = false;
     QVector<DetailHistoryEntry> m_detailHistory;
     std::optional<DetailHistoryEntry> m_pendingDetailOpen;

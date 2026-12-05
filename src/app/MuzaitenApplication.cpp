@@ -1,4 +1,5 @@
 #include "app/MuzaitenApplication.h"
+#include "app/ProfileArguments.h"
 #include "core/StartupTiming.h"
 #include "core/TimingHistory.h"
 
@@ -222,7 +223,10 @@ int MuzaitenApplication::run() try
                           {QStringLiteral("offscreen"), qApp->platformName() == QStringLiteral("offscreen")}};
     };
     control.navigate = [&activeShell](const QString &target) {
-        return activeShell && activeShell->window() && activeShell->window()->navigateTarget(target);
+        if (!activeShell) return false;
+        if (!activeShell->window() || !activeShell->window()->isVisible()) activeShell->showWindow();
+        return activeShell->window() && activeShell->window()->runtimeAttached()
+            && activeShell->window()->navigateTarget(target);
     };
     const auto shutdown = [this, &activeShell, &restarting, &adopting, &shutdownRequested] {
         shutdownRequested = true;
@@ -336,9 +340,8 @@ int MuzaitenApplication::run() try
     if (startupProbe) {
         QElapsedTimer deadline;
         deadline.start();
-        bool inputPosted = false;
         connect(&probeTimer, &QTimer::timeout, this, [this, &probeTimer, &activeShell, &probeResult, &result,
-                                                      &deadline, &inputPosted, &shutdown] {
+                                                      deadline, inputPosted = false, &shutdown]() mutable {
             const auto rows = TimingHistory::instance().timeline();
             const auto reached = [&rows](const QString &name) {
                 for (const auto &row : rows) {
@@ -424,15 +427,12 @@ void MuzaitenApplication::configureCommandLine()
     QStringList verboseNames;
     verboseNames << QStringLiteral("verbose");
     const QCommandLineOption verboseOption(verboseNames, QStringLiteral("Enable verbose debug logging."));
-    // Path overrides. Default is XDG; these provide explicit, full customization.
-    const QCommandLineOption stateRootOption(QStringLiteral("state-root"), QStringLiteral("Store all data/state/cache/config under <path>/{data,state,cache,config}."), QStringLiteral("path"));
-    // Dev-only shortcut; functional but kept out of --help (HiddenFromHelp).
-    QCommandLineOption devStateOption(QStringLiteral("dev-state"), QStringLiteral("Shortcut for --state-root ./dev-state (relative to the current directory)."));
-    devStateOption.setFlags(QCommandLineOption::HiddenFromHelp);
-    const QCommandLineOption dataDirOption(QStringLiteral("data-dir"), QStringLiteral("Override the data directory (library database)."), QStringLiteral("path"));
-    const QCommandLineOption stateDirOption(QStringLiteral("state-dir"), QStringLiteral("Override the state directory (UI prefs, session, pending scrobbles)."), QStringLiteral("path"));
-    const QCommandLineOption cacheDirOption(QStringLiteral("cache-dir"), QStringLiteral("Override the cache directory (artwork)."), QStringLiteral("path"));
-    const QCommandLineOption configDirOption(QStringLiteral("config-dir"), QStringLiteral("Override the config directory (holds muzaiten.conf)."), QStringLiteral("path"));
+    for (const auto &spec : ProfileArguments::sharedOptions) {
+        QCommandLineOption option(QString::fromLatin1(spec.name.data() + 2),
+            QString::fromLatin1(spec.description), spec.takesValue ? QStringLiteral("path") : QString());
+        if (!spec.takesValue) option.setFlags(QCommandLineOption::HiddenFromHelp);
+        parser.addOption(option);
+    }
     QCommandLineOption demoScreensOption(QStringLiteral("demo-screens"), QStringLiteral("Hidden: capture publishing screenshots into <dir> and exit."), QStringLiteral("dir"));
     demoScreensOption.setFlags(QCommandLineOption::HiddenFromHelp);
     QCommandLineOption demoSearchOption(QStringLiteral("demo-search"), QStringLiteral("Hidden: query to type before the search screenshot."), QStringLiteral("query"));
@@ -469,12 +469,6 @@ void MuzaitenApplication::configureCommandLine()
     QCommandLineOption demoNowPlayingPositionOption(QStringLiteral("demo-now-playing-position"), QStringLiteral("Hidden: player-bar progress ratio, 0.0 to 1.0."), QStringLiteral("ratio"));
     demoNowPlayingPositionOption.setFlags(QCommandLineOption::HiddenFromHelp);
     parser.addOption(verboseOption);
-    parser.addOption(stateRootOption);
-    parser.addOption(devStateOption);
-    parser.addOption(dataDirOption);
-    parser.addOption(stateDirOption);
-    parser.addOption(cacheDirOption);
-    parser.addOption(configDirOption);
     parser.addOption(demoScreensOption);
     parser.addOption(demoSearchOption);
     parser.addOption(demoSearchVideoOption);
@@ -499,24 +493,6 @@ void MuzaitenApplication::configureCommandLine()
     const bool verbose = parser.isSet(verboseOption) || qEnvironmentVariableIsSet("MUZAITEN_VERBOSE");
     configureLogging(verbose);
     setProperty("muzaiten.verbose", verbose);
-
-    // Store CLI-flag-derived overrides as properties; AppPaths applies the full
-    // precedence (flag > env > combined root > XDG default) and reads env vars.
-    const QString cliRoot = parser.value(stateRootOption).trimmed();
-    if (!cliRoot.isEmpty()) {
-        setProperty("muzaiten.stateRoot", QDir(cliRoot).absolutePath());
-    }
-    setProperty("muzaiten.devState", parser.isSet(devStateOption));
-    const auto setDirProperty = [this, &parser](const QCommandLineOption &option, const char *property) {
-        const QString value = parser.value(option).trimmed();
-        if (!value.isEmpty()) {
-            setProperty(property, QDir(value).absolutePath());
-        }
-    };
-    setDirProperty(dataDirOption, "muzaiten.dataDir");
-    setDirProperty(stateDirOption, "muzaiten.stateDir");
-    setDirProperty(cacheDirOption, "muzaiten.cacheDir");
-    setDirProperty(configDirOption, "muzaiten.configDir");
 
     setProperty("muzaiten.checkStorage", parser.isSet(checkStorage));
     setProperty("muzaiten.startupProbe", parser.isSet(startupProbeOption));

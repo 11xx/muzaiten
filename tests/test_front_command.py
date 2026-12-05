@@ -91,6 +91,28 @@ class FrontCommandTest(unittest.TestCase):
         self.assertEqual(json.loads(self.record.read_text())["args"],
                          ["--state-root=relative-state", "--data-dir", "relative-data"])
 
+    def test_profile_flags_bind_to_the_real_desktop_owner(self):
+        home = self.root / "home"
+        home.mkdir()
+        env = self.env | {"HOME": str(home), "MUZAITEN_REFUSE_SECOND_INSTANCE": "1"}
+        for options, absolute in (
+            (["--state-root", "~/selected"], ["--state-root", home / "selected"]),
+            (["--state-root=relative"], ["--state-root", self.root / "relative"]),
+            (["--state-dir", "~/state"], ["--state-dir", home / "state"]),
+        ):
+            with self.subTest(options=options), subprocess.Popen(
+                    [BINARY, "gui", *options], env=env, cwd=self.root) as host:
+                try:
+                    for spelling in (options, absolute):
+                        client = subprocess.run([BINARY, *spelling, "--json", "instance", "--wait",
+                                                 "--timeout", "5000"], env=env, cwd=self.root,
+                                                capture_output=True, text=True, timeout=8)
+                        self.assertEqual(client.returncode, 0, (client.stdout, client.stderr))
+                        self.assertEqual(json.loads(client.stdout)["pid"], host.pid)
+                finally:
+                    host.terminate()
+                    host.wait(timeout=12)
+
     def test_state_root_selects_cli_socket(self):
         profile = self.root / "isolated-profile"
         result = self.run_front("--state-root", str(profile), "status", "--json")

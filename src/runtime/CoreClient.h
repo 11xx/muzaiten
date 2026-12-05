@@ -113,7 +113,7 @@ signals:
     void shuffleModeChanged(ShuffleMode mode); void libraryShufflePercentChanged(int percent);
     void radioShufflePercentChanged(int percent); void radioActiveChanged(bool active);
     void stopAfterChanged(); void stopAfterTriggered();
-    void trackUnresolvable(Track track); void trackStartSkipped(Track track, QString reason);
+    void trackUnresolvable(Track track); void trackStartSkipped(Track track, QString reason, QString code = {});
     void dsdTakeoverRequested(Track track, QString device);
 private:
     friend class CoreClient;

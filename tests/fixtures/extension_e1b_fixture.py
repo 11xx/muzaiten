@@ -127,14 +127,18 @@ class E1bFixture:
             return
         item = params.get("item", "")
         if item == "typed-refusal":
+            sys.stderr.write("fixture-private-label\nresolve reason=fixture-private-label\n")
             sys.stderr.write("resolve reason=below_floor token=synthetic-secret https://example.invalid/private\n")
             sys.stderr.flush()
             emit({"type": "reply", "id": req_id, "error": {
                 "code": "rendition_unavailable", "reason": "below_floor"}})
             return
-        if item == "typed-player-declined":
+        if item in ("typed-player-declined", "fixture-private-label"):
+            if item == "fixture-private-label":
+                sys.stderr.write("fixture-private-label\n" * 205 + "resolve reason=player_declined\n")
+                sys.stderr.flush()
             emit({"type": "reply", "id": req_id, "error": {
-                "code": "unavailable", "reason": "player_declined"}})
+                "code": "unavailable", "reason": "player_declined" if item == "typed-player-declined" else item}})
             return
         occurrence = params.get("occurrence", "")
         purpose = params.get("purpose", "play")
@@ -174,6 +178,8 @@ class E1bFixture:
 
         if item in {"native-first", "native-second"}:
             url = write_wav(self.data_dir / f"{item}.wav", 9600).as_uri()
+        elif item == "shutdown":
+            url = write_wav(self.data_dir / "shutdown.wav", 80000).as_uri()
         elif item in {"native-http", "native-redirect"}:
             endpoint = (self.state_dir / "fixture-http").read_text(encoding="utf-8").strip()
             url = f"http://localhost:{endpoint}/{item}"

@@ -828,12 +828,15 @@ void MainWindow::attachRuntime(LibraryReader *reader, LibraryWriter *writer,
                              QStringLiteral("Could not resolve a readable file for %1").arg(track.path));
     });
     connect(m_player, &PlayerClient::dsdTakeoverRequested, this, &MainWindow::showDsdTakeoverPrompt);
-    connect(m_player, &PlayerClient::trackStartSkipped, this, [this](const Track &track, const QString &reason) {
+    connect(statusBar(), &QStatusBar::messageChanged, this, [this] { m_statusCode.clear(); });
+    connect(m_player, &PlayerClient::trackStartSkipped, this, [this](const Track &track, const QString &reason, const QString &code) {
         const QString title = track.title.isEmpty() ? track.filename : track.title;
         statusBar()->showMessage(reason.isEmpty()
                                      ? QStringLiteral("Skipped %1").arg(title)
                                      : QStringLiteral("Skipped %1: %2").arg(title, reason),
                                  8000);
+        m_statusCode = code == QStringLiteral("rendition_unavailable") || code == QStringLiteral("unavailable")
+            ? code : QStringLiteral("track_skipped");
     });
     m_rightSidebar->setLibraryReader(m_libraryReader);
     connect(m_artworkCache, &ArtworkCache::artworkReady, this, &MainWindow::onArtworkReady);
@@ -3607,63 +3610,46 @@ QJsonObject MainWindow::uiState() const
     QString dialog;
     for (const auto *extensions : findChildren<ExtensionsDialog *>())
         if (extensions->isVisible()) { dialog = QStringLiteral("extensions"); break; }
+    ListeningHistoryPanel *historyPanel = nullptr;
     if (dialog.isEmpty()) for (const auto *history : findChildren<ScrobblingDialog *>())
-        if (history->isVisible()) { dialog = QStringLiteral("history"); section = dialog; break; }
+        if ((historyPanel = history->visibleHistory())) { dialog = QStringLiteral("history"); section = dialog; break; }
     if (dialog.isEmpty()) {
         for (const auto *open : findChildren<QDialog *>()) {
             if (open->isVisible()) { dialog = QStringLiteral("other"); break; }
         }
     }
     QJsonArray views;
-    const auto add = [&views](const QString &name, bool loaded, bool ready) {
+    const auto add = [&views](const QString &name, bool loaded, bool ready, bool failed = false) {
         views.append(QJsonObject{{QStringLiteral("target"), name}, {QStringLiteral("loaded"), loaded},
-                                 {QStringLiteral("ready"), ready}});
+                                 {QStringLiteral("ready"), ready && !failed}, {QStringLiteral("failed"), failed}});
     };
     const bool attached = !m_loadingPage;
-    add(QStringLiteral("library"), attached, attached);
+    const bool libraryFailed = attached && (m_artistSidebar->hasLoadError() || m_albumFailureBanner->hasError()
+        || m_trackFailureBanner->hasError());
+    const bool panelsLoaded = m_currentArtist.isEmpty()
+        || (m_confirmedAlbumsArtist == m_currentArtist && m_confirmedAlbumsSource == m_librarySource
+            && m_confirmedTracksArtist == m_currentArtist && m_confirmedTracksSource == m_librarySource
+            && m_confirmedTracksAlbumFilter == albumFilterKey(m_selectedAlbumTitles));
+    add(QStringLiteral("library"), attached, m_hasConfirmedArtists && m_confirmedArtistsSource == m_librarySource
+        && panelsLoaded, libraryFailed);
     add(QStringLiteral("queue"), m_queueScreen != nullptr, m_queueScreen != nullptr);
-    add(QStringLiteral("playlists"), m_playlistView != nullptr, m_playlistView && m_playlistView->isReady());
-    add(QStringLiteral("search"), m_searchView != nullptr, m_searchView && m_searchView->isReady());
-    add(QStringLiteral("files"), m_libraryFileExplorer != nullptr, m_libraryFileExplorer && m_fileExplorerReady);
-    add(QStringLiteral("history"), dialog == QStringLiteral("history"), dialog == QStringLiteral("history"));
+    add(QStringLiteral("playlists"), m_playlistView != nullptr, m_playlistView && m_playlistView->isReady(), m_playlistView && m_playlistView->hasLoadError());
+    add(QStringLiteral("search"), m_searchView != nullptr, m_searchView && m_searchView->isReady(), m_searchView && m_searchView->hasLoadError());
+    add(QStringLiteral("files"), m_libraryFileExplorer != nullptr, m_libraryFileExplorer && m_fileExplorerReady,
+        m_libraryFileExplorer && m_libraryFileExplorer->hasLoadError());
+    add(QStringLiteral("history"), historyPanel != nullptr, historyPanel && historyPanel->loaded(), historyPanel && historyPanel->loadFailed());
     if (m_catalogueView && !m_catalogueView->activeExtensionId().isEmpty()) {
-        add(QStringLiteral("extension:%1").arg(m_catalogueView->activeExtensionId()), true, m_catalogueView->pageReady());
+        add(QStringLiteral("extension:%1").arg(m_catalogueView->activeExtensionId()), true, m_catalogueView->pageReady(), m_catalogueView->pageFailed());
         add(QStringLiteral("extension:%1/%2").arg(m_catalogueView->activeExtensionId(),
-            m_catalogueView->activeDestinationId()), true, m_catalogueView->pageReady());
+            m_catalogueView->activeDestinationId()), true, m_catalogueView->pageReady(), m_catalogueView->pageFailed());
     }
     add(QStringLiteral("extensions-dialog"), dialog == QStringLiteral("extensions"), dialog == QStringLiteral("extensions"));
     QJsonArray banners;
-    QString notice = statusBar()->currentMessage();
-    if (!notice.isEmpty()) {
-        if (notice.startsWith(QStringLiteral("Skipped "))) {
-            const auto reason = notice.indexOf(QStringLiteral(": "));
-            notice = reason >= 0 ? QStringLiteral("Skipped item: ") + notice.mid(reason + 2) : QStringLiteral("Skipped item");
-        }
-        static const QRegularExpression privateText(QStringLiteral(
-            R"((\b[A-Za-z][A-Za-z0-9+.-]*://|\b(?:token|cookie|secret|password|credential|account|profile|username|login|last\.fm|authentication|signed in|connected)\b))"),
-            QRegularExpression::CaseInsensitiveOption);
-        if (notice.contains(QLatin1Char('/')) || notice.contains(QLatin1Char('@'))
-            || notice.size() > 256 || privateText.match(notice).hasMatch())
-            notice = QStringLiteral("Notice available in the desktop");
-        static const QRegularExpression codePattern(QStringLiteral(R"(\(([a-zA-Z0-9_.-]{1,64})(?:: [a-zA-Z0-9_.-]{1,64})?\)$)"));
-        const auto code = codePattern.match(notice);
-        QJsonObject banner{{QStringLiteral("text"), notice}};
-        if (code.hasMatch()) banner.insert(QStringLiteral("code"), code.captured(1));
-        banners.append(banner);
-    }
+    if (!statusBar()->currentMessage().isEmpty())
+        banners.append(QJsonObject{{QStringLiteral("code"), m_statusCode.isEmpty() ? QStringLiteral("notice") : m_statusCode}});
     for (const auto *banner : {m_albumFailureBanner, m_trackFailureBanner}) {
-        if (!banner || !banner->isVisible() || !banner->hasError()) continue;
-        QString text = banner->messageText();
-        static const QRegularExpression privateBanner(QStringLiteral(
-            R"((\b[A-Za-z][A-Za-z0-9+.-]*://|\b(?:token|cookie|secret|password|credential|account|profile|username|login|last\.fm|authentication)\b))"),
-            QRegularExpression::CaseInsensitiveOption);
-        if (text.contains(QLatin1Char('/')) || text.contains(QLatin1Char('@')) || text.size() > 256
-            || privateBanner.match(text).hasMatch())
-            text = QStringLiteral("Library read unavailable");
-        QJsonObject row{{QStringLiteral("text"), text}};
-        static const QRegularExpression safeCode(QStringLiteral(R"(^[a-zA-Z0-9_.-]{1,64}$)"));
-        if (safeCode.match(banner->error().code).hasMatch()) row.insert(QStringLiteral("code"), banner->error().code);
-        banners.append(row);
+        if (banner && banner->isVisible() && banner->hasError())
+            banners.append(QJsonObject{{QStringLiteral("code"), QStringLiteral("library_read_failed")}});
     }
     return {{QStringLiteral("section"), section},
             {QStringLiteral("tab"), m_catalogueView && section == QStringLiteral("extensions")

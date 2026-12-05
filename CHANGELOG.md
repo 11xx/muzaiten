@@ -4,6 +4,12 @@
 
 ### Reliability
 
+- Desktop navigation can reopen a tray window and reports failed loads. Portable
+  history imports can run while the library is open. UI state and helper
+  diagnostics expose fixed codes while the window retains the full notice.
+- The CLI and desktop select the same installation for literal home-relative
+  and working-directory-relative profile options.
+
 - Approving an extension update in the desktop or with `muzaiten extensions
   update` keeps its account and saved sign-in. Status shows pending updates,
   helper sign-in errors and outstanding credential cleanup. Retiring a

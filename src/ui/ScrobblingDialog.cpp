@@ -55,6 +55,11 @@ ScrobblingDialog::ScrobblingDialog(ScrobblersPanel *scrobblers, ListeningHistory
     m_close->setFocus(Qt::OtherFocusReason);
 }
 
+ListeningHistoryPanel *ScrobblingDialog::visibleHistory() const
+{
+    return isVisible() ? qobject_cast<ListeningHistoryPanel *>(m_tabs->currentWidget()) : nullptr;
+}
+
 void ScrobblingDialog::showTab(Tab tab)
 {
     m_tabs->setCurrentIndex(tab == Tab::Scrobblers ? 0 : 1);

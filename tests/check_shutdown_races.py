@@ -1,6 +1,6 @@
 """Exercise desktop quit paths against one disposable selected installation."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 import argparse
 import json
@@ -69,6 +69,33 @@ def wait_phase(proc, lines, phase):
     raise AssertionError(("startup phase timed out", phase, seen))
 
 
+@contextmanager
+def hold_startup(core, enabled):
+    if not enabled:
+        yield None
+        return
+    with closing(sqlite3.connect(core)) as writer:
+        writer.execute("PRAGMA locking_mode=EXCLUSIVE")
+        writer.execute("BEGIN EXCLUSIVE")
+        yield writer.close
+
+
+def selected_queue(core):
+    with closing(sqlite3.connect(core)) as db:
+        queue_id, cursor = db.execute("""SELECT playlist_rid,current_index FROM ops_queue_doc
+            WHERE role='current' AND retired=0""").fetchone()
+        order = [r[0] for r in db.execute("""SELECT i.public_id FROM occurrence o
+            JOIN identity i ON i.rid=o.occurrence_rid WHERE o.playlist_rid=? AND o.current=1
+            ORDER BY o.place""", (queue_id,))]
+        return order, cursor
+
+
+def pending_events(outbox):
+    with closing(sqlite3.connect(outbox)) as db:
+        return set(db.execute("""SELECT session,event_seq,occurrence_id,payload FROM events
+            WHERE extension_id='example.measure' AND acked_ms IS NULL"""))
+
+
 def run_one(env, action, scenario, action_file, state, core, scan_root):
     phase = {"startup": "show_done", "ready": "runtime_ready", "scan": "metadata_pump_posted",
              "extension": "runtime_ready"}[scenario]
@@ -78,10 +105,10 @@ def run_one(env, action, scenario, action_file, state, core, scan_root):
                 VALUES(?,1,1,datetime('now')) ON CONFLICT(path) DO UPDATE SET scan_enabled=1,library_enabled=1""",
                        (str(scan_root),))
             assert db.execute("SELECT scan_enabled FROM scan_roots WHERE path=?", (str(scan_root),)).fetchone() == (1,)
-    with closing(sqlite3.connect(core)) as db:
-        before_queue, = db.execute("SELECT count(*) FROM occurrence").fetchone()
-        track, = db.execute("""SELECT public_id FROM identity JOIN occurrence ON rid=occurrence_rid
-            JOIN ops_queue_doc USING(playlist_rid) WHERE role='current' AND current=1 AND place=1""").fetchone()
+    expected_order, expected_cursor = selected_queue(core)
+    track = expected_order[1]
+    expected_reports = set()
+    outbox = state.with_name("extensions.sqlite")
     with closing(sqlite3.connect(state)) as db, db:
         saved = json.dumps(dict(queueIndex=1, trackPath=f"queue-occurrence:{track}",
                                 positionMs="98765", state="paused"), separators=(",", ":"))
@@ -103,12 +130,17 @@ def run_one(env, action, scenario, action_file, state, core, scan_root):
     if scenario == "ready":
         run_env["MUZAITEN_TEST_QUEUE_REFRESH_MARKER"] = str(queue_marker)
     lines = queue.Queue()
-    with subprocess.Popen(command, env=run_env, text=True, stderr=subprocess.PIPE,
+    with hold_startup(core, scenario == "startup") as release, subprocess.Popen(
+            command, env=run_env, text=True, stderr=subprocess.PIPE,
                           stdout=subprocess.DEVNULL, bufsize=1) as proc:
         reader = threading.Thread(target=stream_lines, args=(proc.stderr, lines), daemon=True)
         reader.start()
         try:
             seen = wait_phase(proc, lines, phase)
+            if scenario in ("ready", "scan"):
+                live = ctl(env, "queue")
+                assert [item["portable"]["occurrence_id"] for item in live["tracks"]] == expected_order
+                expected_cursor = live["index"]
             if scenario == "scan":
                 action_file.write_text("scan")
                 end = time.monotonic() + 5
@@ -128,9 +160,26 @@ def run_one(env, action, scenario, action_file, state, core, scan_root):
                               for conn in entry["connections"]):
                     assert time.monotonic() < end, "helper did not connect"
                     time.sleep(.02)
-                ctl(env, "play-extension", "example.measure", "shutdown")
+                earlier = pending_events(outbox)
+                attempt = ctl(env, "play-extension", "example.measure", "shutdown")["correlation"]
+                ctl(env, "playback-timing", "--correlation", attempt, "--wait", "first-audio-rendered")
+                ctl(env, "pause")
+                ctl(env, "seek", "2")
+                live = ctl(env, "queue")
+                expected_cursor = live["index"]
+                expected_order = [item["portable"]["occurrence_id"] for item in live["tracks"]]
+                active = live["tracks"][expected_cursor]
+                end = time.monotonic() + 6
+                while not expected_reports:
+                    expected_reports = {row for row in pending_events(outbox) - earlier
+                                        if row[2] == expected_order[expected_cursor]}
+                    assert time.monotonic() < end, "missing unacknowledged playback report"
+                    if not expected_reports:
+                        time.sleep(.01)
             if action == "sigterm":
                 proc.send_signal(signal.SIGTERM)
+            elif action == "ipc" and release:
+                assert ctl(env, "quit")["requested"]
             elif action == "ipc":
                 try:
                     reply = ctl(env, "quit", "--wait", "--timeout", "15000")
@@ -142,6 +191,9 @@ def run_one(env, action, scenario, action_file, state, core, scan_root):
                 assert reply["pid"] == proc.pid and reply["exited"] and reply["exit_code"] == 0, reply
             else:
                 action_file.write_text(action)
+            if release:
+                seen.extend(wait_phase(proc, lines, "shutdown_requested"))
+                release()
             try:
                 code = proc.wait(timeout=18)
             except subprocess.TimeoutExpired as failure:
@@ -150,7 +202,7 @@ def run_one(env, action, scenario, action_file, state, core, scan_root):
                 raise AssertionError((action, scenario, action_file.exists(),
                                       scan_receipt.read_text() if scan_receipt.exists() else None,
                                       thread_waits(proc.pid), pending)) from failure
-            assert code == 0, (action, phase, code, seen)
+            assert code == 0, (action, phase, code, seen, list(lines.queue))
             if scenario == "ready":
                 assert queue_marker.read_text() == "posted\n"
             reader.join(timeout=1)
@@ -162,14 +214,20 @@ def run_one(env, action, scenario, action_file, state, core, scan_root):
                 proc.wait()
     with closing(sqlite3.connect(state)) as db:
         row = db.execute("SELECT value FROM settings WHERE key='playback.state'").fetchone()
-        assert row and json.loads(row[0])["state"] in ("paused", "playing", "stopped"), row
-        if scenario == "startup" and not any(line.startswith("startup queue_restored ") for line in observed):
-            assert json.loads(row[0]) == json.loads(saved), (action, phase, row)
-    with closing(sqlite3.connect(core)) as db:
-        after_queue, = db.execute("SELECT count(*) FROM occurrence").fetchone()
-        assert after_queue >= before_queue, (action, phase, before_queue, after_queue)
-    return dict(path=action, scenario=scenario, phase=phase, exit=code, queue_before=before_queue,
-                queue_after=after_queue)
+        assert row
+        restored = json.loads(row[0])
+        if scenario == "startup":
+            assert not any(line.startswith("startup queue_restored ") for line in observed), observed
+            assert restored == json.loads(saved), (action, phase, row)
+        if scenario == "extension":
+            assert restored["queueIndex"] == expected_cursor and restored["trackPath"] == active["path"], restored
+            assert restored["state"] == "paused" and abs(int(restored["positionMs"]) - 2000) <= 50, restored
+            assert expected_reports <= pending_events(outbox)
+    actual_order, actual_cursor = selected_queue(core)
+    assert actual_order == expected_order, (action, phase, expected_order, actual_order)
+    assert actual_cursor == expected_cursor, (action, phase, expected_cursor, actual_cursor)
+    return dict(path=action, scenario=scenario, phase=phase, exit=code, queue_length=len(actual_order),
+                cursor=actual_cursor, pending_reports=len(expected_reports))
 
 
 def main():
@@ -196,7 +254,7 @@ def main():
         (directory / "helper.py").chmod(0o700)
         (directory / "fixture.extension.json").write_text(json.dumps(dict(
             manifest_version=1, id="example.measure", name="Shutdown fixture", version="1.0",
-            executable="helper.py", args=["--id", "example.measure", "--fault", "timing-ipc"],
+            executable="helper.py", args=["--id", "example.measure", "--fault", "no-ack"],
             protocol_versions=[1], capabilities=["media.resolve", "playback.report", "connections", "lease"])))
         action_file = case.root / "shutdown-action"
         env = dict(case.selected(), MUZAITEN_AUDIO_SINK="fakesink",

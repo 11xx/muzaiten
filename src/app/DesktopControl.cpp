@@ -69,17 +69,25 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
         const int timeout = args.value(u"timeout_ms"_s).toInt(5000);
         if (target.isEmpty() || timeout < 0 || timeout > 3600000)
             return error(u"Invalid navigation target or timeout"_s);
-        auto ready = [this, target]() {
+        auto viewState = [this, target]() -> std::optional<bool> {
             const auto state = uiState ? uiState() : QJsonObject{};
+            const auto section = state.value(u"section"_s).toString();
+            const auto dialog = state.value(u"dialog"_s).toString();
+            const bool selected = target == u"extensions-dialog" ? dialog == u"extensions"
+                : target == u"history" ? dialog == u"history"
+                : dialog.isEmpty() && (target.startsWith(u"extension:") ? section == u"extensions" : section == target);
+            if (!selected) return {};
             for (const auto &item : state.value(u"views"_s).toArray()) {
                 const auto view = item.toObject();
-                if (view.value(u"target"_s).toString() == target && view.value(u"ready"_s).toBool()) return true;
+                if (view.value(u"target"_s).toString() != target) continue;
+                if (view.value(u"failed"_s).toBool()) return false;
+                if (view.value(u"ready"_s).toBool()) return true;
             }
-            return false;
+            return {};
         };
         if (!wait) {
             if (!navigate || !navigate(target)) return error(u"Navigation target is unavailable"_s);
-            return {{u"target"_s, target}, {u"ready"_s, ready()}};
+            return {{u"target"_s, target}, {u"ready"_s, viewState().value_or(false)}};
         }
         auto *timer = new QTimer(m_server.requester());
         timer->setInterval(25);
@@ -88,15 +96,17 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
         deadline->setSingleShot(true);
         auto sent = std::make_shared<bool>(false);
         auto finished = std::make_shared<bool>(false);
-        const auto attempt = [this, target, timer, deadline, reply, ready, sent, finished] {
+        const auto attempt = [this, target, timer, deadline, reply, viewState, sent, finished] {
             if (*finished) return;
             if (!*sent) *sent = navigate && navigate(target);
-            if (*sent && ready()) {
+            if (!*sent) return;
+            if (const auto outcome = viewState()) {
                 *finished = true;
                 timer->stop();
                 deadline->stop();
                 timer->deleteLater();
-                reply({{u"target"_s, target}, {u"ready"_s, true}});
+                if (*outcome) reply({{u"target"_s, target}, {u"ready"_s, true}});
+                else reply(error(u"Navigation target failed to load"_s));
             }
         };
         connect(timer, &QTimer::timeout, timer, attempt);

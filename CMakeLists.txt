@@ -1048,6 +1048,7 @@ add_library(muzaiten_domain STATIC
     src/extensions/CatalogueObservation.cpp
     src/domain/GenerationLease.cpp
     src/domain/DomainCoordinator.cpp
+    src/domain/PortableReadBarrier.cpp
     src/domain/PairProtocol.cpp
     src/domain/Checkpoint.cpp
     src/domain/CheckpointRestore.cpp

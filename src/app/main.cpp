@@ -1,4 +1,5 @@
 #include "app/MuzaitenApplication.h"
+#include "app/ProfileArguments.h"
 #include "core/AllocatorTuning.h"
 #include "core/ThreadGuard.h"
 #include "core/StartupTiming.h"
@@ -125,6 +126,13 @@ int main(int argc, char *argv[])
         ThreadGuard::markGuiThread();
         return app.run();
     };
+    ProfileArguments::Selection profile;
+    if (!profile.parse(argc, argv, false) || !profile.apply()) return 2;
+    int kept = 1;
+    for (int i = 1; i < argc; ++i)
+        if (!profile.consumed[i]) argv[kept++] = argv[i];
+    argv[kept] = nullptr;
+    argc = kept;
     TimedApplication app(argc, argv);
     const int result = run(app);
     StartupTiming::mark("desktop_exit", result == 0);

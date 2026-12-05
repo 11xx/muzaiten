@@ -28,6 +28,7 @@ public:
     ScrobblingDialog(ScrobblersPanel *scrobblers, ListeningHistoryPanel *history, QWidget *parent = nullptr);
 
     void showTab(Tab tab);
+    ListeningHistoryPanel *visibleHistory() const;
 
 protected:
     void changeEvent(QEvent *event) override;

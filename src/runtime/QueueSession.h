@@ -61,7 +61,7 @@ public:
     bool loadQueueState();
     void saveQueueState();
     void stopRefreshing();
-    void scheduleCoreSnapshotRefresh();
+    bool scheduleCoreSnapshotRefresh();
     void flushCoreQueue(std::function<void(bool)> done);
     std::function<void(const muzaiten::domain::CoreCommandOutcome *)> beginExtensionEnqueue(bool playNext);
     void scheduleQueueStateSave(bool immediate = false);

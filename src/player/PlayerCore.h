@@ -282,7 +282,7 @@ signals:
     void volumeChanged(double volume0To1);
     void trackUnresolvable(const Track &track);
     void dsdTakeoverRequested(const Track &track, const QString &device);
-    void trackStartSkipped(const Track &track, const QString &reason);
+    void trackStartSkipped(const Track &track, const QString &reason, QString code = {});
     void playbackStallChanged();
     void trackStartBlocked(const QString &reason);
     void repeatModeChanged(RepeatMode mode);

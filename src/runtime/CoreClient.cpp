@@ -162,9 +162,9 @@ CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
     connect(&host, &RuntimeHost::showWindowRequested, this, &CoreClient::showWindowRequested);
     connect(&host, &RuntimeHost::releaseWindowRequested, this, &CoreClient::releaseWindowRequested);
     connect(&host, &RuntimeHost::quitRequested, this, &CoreClient::quitRequested);
-    connect(&host, &RuntimeHost::playerEvent, this, [this](const QString &event, Track track, QString detail) {
+    connect(&host, &RuntimeHost::playerEvent, this, [this](const QString &event, Track track, QString detail, QString code) {
         if (event == QStringLiteral("unresolvable")) emit m_player->trackUnresolvable(track);
-        else if (event == QStringLiteral("skipped")) emit m_player->trackStartSkipped(track, detail);
+        else if (event == QStringLiteral("skipped")) emit m_player->trackStartSkipped(track, detail, code);
         else if (event == QStringLiteral("error")) emit m_backend->errorOccurred(detail);
         else if (event == QStringLiteral("stop-after")) emit m_player->stopAfterTriggered();
     });

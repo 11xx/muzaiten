@@ -479,6 +479,8 @@ void ListeningHistoryPanel::updateDestinationButton()
 
 void ListeningHistoryPanel::reload()
 {
+    m_loaded = false;
+    m_loadFailed = !m_reader;
     if (!m_reader) { m_summary->setText(QStringLiteral("Listening history is unavailable.")); return; }
     struct Snapshot { QList<ListenHistoryStore::HistoryRow> rows; int total = 0; QHash<QString,int> pending, sent; };
     const quint64 revision = ++m_revision;
@@ -495,7 +497,9 @@ void ListeningHistoryPanel::reload()
         return snapshot;
     }, [this, revision](Async::Result<Snapshot> result) {
         if (revision != m_revision) return;
-        if (!result.ok()) { m_summary->setText(result.error.message); return; }
+        m_loadFailed = !result.ok();
+        if (m_loadFailed) { m_summary->setText(result.error.message); return; }
+        m_loaded = true;
         static_cast<ListeningHistoryModel *>(m_model)->setRows(std::move(result.value->rows));
         const int total = result.value->total;
         m_pendingCounts = result.value->pending;

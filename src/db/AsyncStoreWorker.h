@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/ThreadJoin.h"
 #include "core/AsyncResult.h"
 
 #include <QHash>
@@ -84,8 +85,7 @@ public:
             lane->target->moveToThread(lane->thread);
             QObject::connect(lane->thread, &QThread::finished, lane->target, &QObject::deleteLater);
             QObject::connect(lane->thread, &QThread::finished, lane->thread, [thread = lane->thread] {
-                thread->wait();
-                thread->deleteLater();
+                ThreadJoin::deleteWhenJoined(thread);
             });
             lane->thread->start();
             m_lanes.push_back(std::move(lane));
@@ -256,7 +256,7 @@ public:
             }
         }
         for (const auto &lane : m_lanes) {
-            QObject::connect(lane->thread, &QThread::finished, m_state->owner, [state] {
+            QObject::connect(lane->thread, &QObject::destroyed, m_state->owner, [state] {
                 if (--state->remainingLanes != 0) return;
                 state->stopped = true;
                 auto callbacks = std::move(state->stopCallbacks);

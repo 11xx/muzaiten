@@ -11,6 +11,7 @@
 #include "db/PlaylistDatabase.h"
 #include "db/SqlUtil.h"
 #include "domain/CoreStore.h"
+#include "domain/PortableReadBarrier.h"
 #include "domain/FilePlacementsSql.h"
 #include "domain/HistoryStore.h"
 #include "extensions/CatalogueObservation.h"
@@ -99,8 +100,9 @@ namespace {
 
 class ReadStores final {
 public:
-    explicit ReadStores(LibraryReader::Paths storePaths)
-        : paths(std::move(storePaths)), library(QUuid::createUuid().toString()),
+    ReadStores(LibraryReader::Paths storePaths, const QString &coreFile)
+        : importLane(coreFile.isEmpty() && storePaths.selectedHistory ? storePaths.selectedHistory->corePath().filePath() : coreFile,
+                     [this] { core.store.reset(); }), paths(std::move(storePaths)), library(QUuid::createUuid().toString()),
           playlists(QUuid::createUuid().toString()), m_featuresStamp(featureStamp(this->paths.features))
     {
     }
@@ -161,6 +163,7 @@ public:
         core.shrinkMemory();
         muzaiten::AllocatorTuning::reclaimUnusedMemory();
     }
+    muzaiten::domain::PortableReadLane importLane;
     LibraryReader::Paths paths;
     Database library;
     PlaylistDatabase playlists;
@@ -236,13 +239,13 @@ struct RoutingState {
 
 class LibraryReader::Impl final {
 public:
-    Impl(LibraryReader *owner, Paths paths, bool selected)
-        : workers(owner, 2, [paths] { return std::make_unique<ReadStores>(paths); })
+    Impl(LibraryReader *owner, Paths paths, const QString &coreFile)
+        : workers(owner, 2, [paths, coreFile] { return std::make_unique<ReadStores>(paths, coreFile); })
         , budgets(std::make_shared<BudgetState>())
         , routing(std::make_shared<RoutingState>())
     {
-        if (selected) catalogue = std::make_unique<AsyncStoreWorker<ReadStores>>(owner, 1,
-            [paths = std::move(paths)] { return std::make_unique<ReadStores>(paths); });
+        if (!coreFile.isEmpty()) catalogue = std::make_unique<AsyncStoreWorker<ReadStores>>(owner, 1,
+            [paths = std::move(paths), coreFile] { return std::make_unique<ReadStores>(paths, coreFile); });
     }
     AsyncStoreWorker<ReadStores> workers;
     std::unique_ptr<AsyncStoreWorker<ReadStores>> catalogue;
@@ -256,7 +259,7 @@ LibraryReader::LibraryReader(Paths paths, QObject *parent)
 }
 
 LibraryReader::LibraryReader(Paths paths, std::shared_ptr<const muzaiten::domain::CorePath> catalogue, QObject *parent)
-    : QObject(parent), m_catalogue(std::move(catalogue)), m_impl(std::make_unique<Impl>(this, std::move(paths), bool(m_catalogue)))
+    : QObject(parent), m_catalogue(std::move(catalogue)), m_impl(std::make_unique<Impl>(this, std::move(paths), m_catalogue ? m_catalogue->filePath() : QString()))
 {
 }
 

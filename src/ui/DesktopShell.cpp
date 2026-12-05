@@ -1,5 +1,6 @@
 #include "ui/DesktopShell.h"
 #include "core/StartupTiming.h"
+#include "core/ThreadJoin.h"
 #include "core/AllocatorTuning.h"
 
 #include "app/AppCore.h"
@@ -316,6 +317,7 @@ void DesktopShell::quit()
     }
     if (m_quitting) return;
     m_quitting = true;
+    StartupTiming::mark("shutdown_requested");
     m_memoryTrimTimer->stop();
     m_releaseTimer->stop();
     releaseWindow();
@@ -344,9 +346,8 @@ void DesktopShell::maybeStopped()
     m_poolStopping = true;
     // All global-pool work must finish before process-wide state is released.
     auto *join = QThread::create([] { QThreadPool::globalInstance()->waitForDone(); });
-    connect(join, &QThread::finished, this, [this, join] {
-        join->wait();
-        join->deleteLater();
+    connect(join, &QThread::finished, join, [join] { ThreadJoin::deleteWhenJoined(join); });
+    connect(join, &QObject::destroyed, this, [this] {
         m_poolStopped = true;
         if (m_finished) return;
         m_finished = true;

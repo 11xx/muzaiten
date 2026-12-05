@@ -1089,8 +1089,8 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
 {
     if (m_shutdownStarted) return;
     m_shutdownStarted = true;
-    if (const QByteArray markerPath = qgetenv("MUZAITEN_TEST_QUEUE_REFRESH_MARKER"); !markerPath.isEmpty()) {
-        m_queueSession->scheduleCoreSnapshotRefresh();
+    const QByteArray markerPath = qgetenv("MUZAITEN_TEST_QUEUE_REFRESH_MARKER");
+    if (!markerPath.isEmpty() && m_queueSession->scheduleCoreSnapshotRefresh()) {
         QFile marker(QString::fromLocal8Bit(markerPath));
         if (marker.open(QIODevice::WriteOnly)) marker.write("posted\n");
     }

@@ -116,24 +116,36 @@ def main(case):
         while True:
             state = ctl(env, "ui", "state")
             lines = ctl(env, "extensions-log", EXT)["lines"]
-            if any(row.get("code") == "rendition_unavailable" and "below_floor" in row.get("text", "")
-                   and "Audio at the requested quality" in row.get("text", "")
-                   and "Extension request did not complete" not in row.get("text", "")
-                   for row in state["banners"]) and lines:
+            if {"code": "rendition_unavailable"} in state["banners"] and lines:
                 break
             assert time.monotonic() < until, (state, lines)
             time.sleep(.03)
-        assert any("below_floor" in line and "synthetic-secret" not in line and "http" not in line for line in lines)
-        assert ctl(env, "extensions", "status", EXT)["extensions"][0]["diagnostic_count"] >= 1
-        ctl(env, "play-extension", EXT, "typed-player-declined")
+        def check_lines(lines):
+            assert "helper_stderr reason=below_floor" in lines, lines
+            assert set(lines) <= {"helper_stderr", "helper_stderr reason=below_floor"}, lines
+            assert len(lines) <= 200 and sum(len(line.encode()) + 1 for line in lines) <= 65536
+        check_lines(lines)
+        assert ctl(env, "extensions", "status", EXT)["extensions"][0]["diagnostic_count"] == len(lines)
+        ctl(env, "extensions", "disable", EXT)
+        check_lines(ctl(env, "extensions-log", EXT)["lines"])
+        ctl(env, "extensions", "enable", EXT)
+        ctl(env, "extensions", "connect", EXT)
+        until = time.monotonic() + 6
+        while not any(c["connected"] for c in ctl(env, "extensions", "status", EXT)["extensions"][0]["connections"]):
+            assert time.monotonic() < until
+            time.sleep(.03)
+        ctl(env, "play-extension", EXT, "fixture-private-label")
         until = time.monotonic() + 6
         while True:
             state = ctl(env, "ui", "state")
-            if any(row.get("code") == "unavailable" and "player_declined" in row.get("text", "")
-                   and "This item is unavailable" in row.get("text", "") for row in state["banners"]):
+            assert "fixture-private-label" not in json.dumps(state), state
+            if {"code": "unavailable"} in state["banners"]:
                 break
             assert time.monotonic() < until, state
             time.sleep(.03)
+        lines = ctl(env, "extensions-log", EXT)["lines"]
+        assert len(lines) == 200 and set(lines) == {"helper_stderr", "helper_stderr reason=player_declined"}, lines
+        assert ctl(env, "extensions", "status", EXT)["extensions"][0]["diagnostic_count"] == 200
         attempts = []
         for item in ("native-first", "native-second"):
             attempt = ctl(env, "play-extension", EXT, item)["correlation"]

@@ -1,6 +1,9 @@
 """Exercise navigation through the public command against a private desktop."""
 
+from contextlib import closing
 import json
+import sqlite3
+import time
 import os
 from pathlib import Path
 import subprocess
@@ -11,7 +14,9 @@ assert os.environ.get("QT_QPA_PLATFORM") == "offscreen"
 assert os.environ.get("MUZAITEN_STATE_ROOT") == "/tmp/profile"
 build = Path(sys.argv[1]).resolve()
 front = build / "muzaiten"
-env = dict(os.environ, MUZAITEN_REFUSE_SECOND_INSTANCE="1")
+action = Path("/tmp/navigation-action")
+env = dict(os.environ, MUZAITEN_REFUSE_SECOND_INSTANCE="1", MUZAITEN_TEST_ACTION_FILE=str(action),
+           LD_LIBRARY_PATH=str(build / "tests/shutdown"))
 
 
 def command(*args):
@@ -19,7 +24,7 @@ def command(*args):
                           capture_output=True, timeout=20)
 
 
-with subprocess.Popen([front, "gui"], env=env, stdout=subprocess.DEVNULL,
+with subprocess.Popen([front, "gui", "--tray", "-testability"], env=env, stdout=subprocess.DEVNULL,
                       stderr=subprocess.DEVNULL) as desktop:
     try:
         owner = command("instance", "--wait", "--timeout", "15000")
@@ -28,10 +33,23 @@ with subprocess.Popen([front, "gui"], env=env, stdout=subprocess.DEVNULL,
         assert ready.returncode == 0 and any(
             row["phase"] == "runtime_ready" and row["ok"]
             for row in json.loads(ready.stdout)["phases"]), ready
+        action.write_text("window")
+        deadline = time.monotonic() + 5
+        while json.loads(command("ui", "state").stdout)["window_visible"]:
+            assert time.monotonic() < deadline, "window did not close to tray"
+            time.sleep(.02)
         opened = command("navigate", "queue", "--wait", "--timeout", "15000")
         assert opened.returncode == 0 and json.loads(opened.stdout)["ready"], opened
         state = command("ui", "state")
         assert state.returncode == 0 and json.loads(state.stdout)["section"] == "queue", state
+        assert json.loads(state.stdout)["window_visible"]
+        with closing(sqlite3.connect("/tmp/profile/data/playlists.sqlite")) as db:
+            db.execute("ALTER TABLE playlist_items RENAME TO held_items")
+            failed = command("navigate", "playlists", "--wait", "--timeout", "4000")
+            assert failed.returncode and "failed to load" in json.loads(failed.stdout)["error"], failed
+            view, = (v for v in json.loads(command("ui", "state").stdout)["views"] if v["target"] == "playlists")
+            assert view["failed"] and not view["ready"], view
+            db.execute("ALTER TABLE held_items RENAME TO playlist_items")
         stopped = command("quit", "--wait", "--timeout", "15000")
         assert stopped.returncode == 0 and json.loads(stopped.stdout)["exited"], stopped
         assert desktop.wait(5) == 0

@@ -105,7 +105,7 @@ signals:
     void featureIndexMaintenanceFinished();
     void ready();
     void environmentReady(RuntimeEnvironment environment);
-    void playerEvent(QString event, Track track, QString detail);
+    void playerEvent(QString event, Track track, QString detail, QString code = {});
     void extensionsChanged();
     void serviceRoutingChanged(std::shared_ptr<const ServiceRoutingTable> routing);
     void catalogueUpdated(ExtensionCatalogue::Update update);

@@ -36,6 +36,13 @@ void forgetExpired(QHash<qint64, qint64> &retired)
         if (it.value() <= now()) it = retired.erase(it); else ++it;
     }
 }
+QString publicReason(const QString &value)
+{
+    using namespace Qt::StringLiterals;
+    if (value == u"below_floor" || value == u"player_declined") return value;
+    return {};
+}
+
 QString requestError(const QString &method, const QJsonObject &error, const std::optional<ExtensionConnectionRef> &scope)
 {
     using namespace Qt::StringLiterals;
@@ -81,9 +88,9 @@ void ExtensionProcess::Incoming::retire()
 }
 
 ExtensionProcess::ExtensionProcess(ExtensionManifest manifest, QString data, QString state,
-                                   QString cache, QObject *parent)
+                                   QString cache, QObject *parent, std::shared_ptr<ExtensionDiagnostics> diagnostics)
     : QObject(parent), m_manifest(std::move(manifest)), m_data(std::move(data)),
-      m_state(std::move(state)), m_cache(std::move(cache))
+      m_state(std::move(state)), m_cache(std::move(cache)), m_diagnostics(std::move(diagnostics))
 {
     m_timer.setInterval(100);
     connect(&m_timer, &QTimer::timeout, this, &ExtensionProcess::tick);
@@ -177,7 +184,7 @@ void ExtensionProcess::readTimingOutput()
 {
     // Keep partial lines bounded and preserve record boundaries across pipe reads.
     static const QRegularExpression record(QStringLiteral(
-        R"(^playback [0-9]{1,16}\.[0-9]{3} ext:([a-zA-Z0-9._-]+) (?:[0-9]{1,16}|lease-[a-f0-9]{16}) [A-Za-z][A-Za-z0-9_.:+-]* [01]$)"));
+        R"(^playback [0-9]{1,16}\.[0-9]{3} ext:([a-zA-Z0-9._-]+) (?:[0-9]{1,16}|lease-[a-f0-9]{16}) (?:resolve\.received|resolve\.reply|first-audio-rendered|gateway\.request|gateway\.first-byte) [01]$)"));
     const auto bytes = m_process->readAllStandardError();
     for (char c : bytes) {
         if (c == '\n') {
@@ -199,22 +206,14 @@ void ExtensionProcess::readTimingOutput()
                 }
             }
             if (!timingRecord && !m_dropStderrLine && !m_stderrLine.isEmpty()) {
-                QString line = QString::fromUtf8(m_stderrLine).trimmed();
-                static const QRegularExpression sensitive(QStringLiteral(
-                    R"((\b[A-Za-z][A-Za-z0-9+.-]*://|\bwww\.|\b[\w.-]*(?:token|cookie|secret|password|credential|authorization|api[_-]?key)[\w.-]*["']?\s*[:=]|\bbearer\s+))"),
-                    QRegularExpression::CaseInsensitiveOption);
-                if (sensitive.match(line).hasMatch()) {
-                    static const QRegularExpression reason(QStringLiteral(R"(\breason=[a-zA-Z0-9_.-]{1,64}\b)"));
-                    const auto found = reason.match(line);
-                    line = QStringLiteral("[redacted]");
-                    if (found.hasMatch()) line += QStringLiteral(" ") + found.captured();
+                QString summary = QStringLiteral("helper_stderr");
+                for (const auto &field : m_stderrLine.split(' ')) {
+                    if (!field.startsWith("reason=")) continue;
+                    const auto reason = publicReason(QString::fromLatin1(field.sliced(7)));
+                    if (!reason.isEmpty()) summary += QStringLiteral(" reason=") + reason;
+                    break;
                 }
-                if (!line.isEmpty()) {
-                    m_diagnosticBytes += line.toUtf8().size();
-                    m_diagnostics.append(line);
-                    while (m_diagnostics.size() > 200 || m_diagnosticBytes > 65536)
-                        m_diagnosticBytes -= m_diagnostics.takeFirst().toUtf8().size();
-                }
+                m_diagnostics->append(std::move(summary));
             }
             m_stderrLine.clear();
             m_dropStderrLine = false;
@@ -327,8 +326,7 @@ void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value
                 message = QStringLiteral("This item is unavailable");
             else
                 message = QStringLiteral("Extension playback is unavailable");
-            static const QRegularExpression safeReason(QStringLiteral(R"(^[a-zA-Z0-9_.-]{1,64}$)"));
-            if (safeReason.match(reason).hasMatch()) message += QStringLiteral(" (%1: %2)").arg(code, reason);
+            if (!reason.isEmpty()) message += QStringLiteral(" (%1: %2)").arg(code, reason);
             else message += QStringLiteral(" (%1)").arg(code);
         } else message = QStringLiteral("Extension request did not complete");
         result.error = {std::move(code), message};
@@ -567,7 +565,7 @@ void ExtensionProcess::receive(const QJsonObject &message, qsizetype lineBytes)
         if (accountReply && (success || code == QStringLiteral("needs_sign_in") || code == QStringLiteral("auth_expired")))
             accountReply(pending.method, scope, code);
         finish(id, success ? Async::Status::Ok : Async::Status::Failed, value, code,
-               success ? QString() : wireError.value(QStringLiteral("reason")).toString(), retryAfter);
+               success ? QString() : publicReason(wireError.value(QStringLiteral("reason")).toString()), retryAfter);
     } else if (lineBytes > defaultLineLimit) {
         fail(QStringLiteral("extension_protocol_error"));
     } else if (type == QStringLiteral("ack")) {

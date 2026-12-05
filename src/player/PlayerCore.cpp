@@ -1334,7 +1334,7 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
                     const QString message = !result.ok() && !result.error.message.isEmpty()
                         ? result.error.message
                         : QStringLiteral("Extension media is unavailable or its stream handle has expired");
-                    emit guard->trackStartSkipped(track, message);
+                    emit guard->trackStartSkipped(track, message, result.error.code);
                     if (++guard->m_resolutionFailures >= guard->m_queue.size()) {
                         guard->stop();
                         return;
@@ -3933,7 +3933,7 @@ void PlayerCore::resolvePendingInjectedServiceStart(
                 const QString message = !result.ok() && !result.error.message.isEmpty()
                     ? result.error.message
                     : QStringLiteral("Extension media is unavailable or its stream handle has expired");
-                emit guard->trackStartSkipped(occurrence, message);
+                emit guard->trackStartSkipped(occurrence, message, result.error.code);
                 guard->m_transientExcludePaths.unite(failed.excludePaths);
                 guard->m_transientExcludePaths.insert(occurrence.path);
                 if (++guard->m_resolutionFailures >= 64 || guard->m_transientExcludePaths.size() >= 64) {

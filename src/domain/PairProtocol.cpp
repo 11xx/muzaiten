@@ -1,4 +1,5 @@
 #include "domain/PairProtocol.h"
+#include "domain/PortableReadBarrier.h"
 
 #include "domain/GenerationLease.h"
 #include "domain/CoreGraph.h"
@@ -856,6 +857,8 @@ PortableImportOutcome PairProtocol::importPortable(CoreStore &core, const Histor
         if (!mode.next() || mode.text(0) != "delete")
             fail(CoreErrorCode::Busy, "A pinned snapshot is using the selected library");
     };
+    std::optional<PortableReadBarrier> readers;
+    if (pairedCommit) readers.emplace(QFile::decodeName(sqlite3_db_filename(db.get(), "main")));
     bool historyRollback = false, coreRollback = false, attached = false;
     const auto restore = [&] {
         if (attached) db.exec("DETACH DATABASE imported_history");

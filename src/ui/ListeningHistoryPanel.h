@@ -34,6 +34,8 @@ public:
     // open, so the owner round-trips it through settings).
     void setRowHeight(int height);
     void refreshTheme();
+    bool loaded() const { return m_loaded; }
+    bool loadFailed() const { return m_loadFailed; }
 
 signals:
     void backlogChanged(QString service, int changedCount);
@@ -66,6 +68,8 @@ private:
 
     LibraryReader *m_reader = nullptr;
     LibraryWriter *m_writer = nullptr;
+    bool m_loaded = false;
+    bool m_loadFailed = false;
     quint64 m_revision = 0;
     QHash<QString, int> m_pendingCounts;
     QHash<QString, int> m_sentCounts;

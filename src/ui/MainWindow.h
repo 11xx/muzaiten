@@ -86,6 +86,7 @@ public:
     ~MainWindow() override;
 
     void showStartupFailure(const QString &summary);
+    bool runtimeAttached() const { return !m_loadingPage; }
     bool navigateTarget(const QString &target);
     QJsonObject uiState() const;
     void persistViewState();
@@ -489,6 +490,7 @@ private:
     QueueScreen *m_queueScreen = nullptr;
     QueueStore *m_queueStore = nullptr;
     FileExplorerView *m_libraryFileExplorer = nullptr;
+    QString m_statusCode;
     bool m_fileExplorerReady = false;
     FileExplorerView *m_freeRoamFileExplorer = nullptr;
     SearchView       *m_searchView = nullptr;

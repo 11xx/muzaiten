@@ -1,3 +1,4 @@
+#include "app/ProfileArguments.h"
 // muzaiten — command-line client for the muzaiten IPC socket.
 //
 // Talks newline-delimited JSON to the IpcServer inside a running muzaiten
@@ -2999,21 +3000,6 @@ bool takeTarget(QStringList &arguments, QJsonObject &args, const QStringList &al
     return true;
 }
 
-struct SharedOption {
-    std::string_view name;
-    const char *environment;
-    bool takesValue;
-};
-
-constexpr SharedOption sharedOptions[] = {
-    {"--state-root", "MUZAITEN_STATE_ROOT", true},
-    {"--dev-state", "MUZAITEN_DEV_STATE", false},
-    {"--data-dir", "MUZAITEN_DATA_DIR", true},
-    {"--state-dir", "MUZAITEN_STATE_DIR", true},
-    {"--cache-dir", "MUZAITEN_CACHE_DIR", true},
-    {"--config-dir", "MUZAITEN_CONFIG_DIR", true},
-};
-
 bool guiOnlyOption(std::string_view word)
 {
     constexpr std::string_view names[] = {
@@ -3131,35 +3117,9 @@ void printGuiUsage()
 std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &clientArguments)
 {
     clientArguments = {argv[0]};
-    std::vector<bool> shared(static_cast<size_t>(argc), false);
-    bool seen[std::size(sharedOptions)]{};
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view word(argv[i]);
-        for (size_t option = 0; option < std::size(sharedOptions); ++option) {
-            const auto &spec = sharedOptions[option];
-            if (word != spec.name && !(spec.takesValue && word.starts_with(std::string(spec.name) + "="))) continue;
-            if (seen[option]) {
-                std::fprintf(stderr, "muzaiten: %.*s may be given once\n", static_cast<int>(spec.name.size()), spec.name.data());
-                return 2;
-            }
-            seen[option] = true;
-            shared[static_cast<size_t>(i)] = true;
-            if (!spec.takesValue) break;
-            const bool joined = word.size() > spec.name.size();
-            const char *value = joined ? argv[i] + spec.name.size() + 1 : (i + 1 < argc ? argv[i + 1] : nullptr);
-            if (value == nullptr || *value == '\0' || (!joined && *value == '-')) {
-                std::fprintf(stderr, "muzaiten: %.*s requires a nonempty directory\n", static_cast<int>(spec.name.size()), spec.name.data());
-                return 2;
-            }
-            if (!joined) shared[static_cast<size_t>(++i)] = true;
-            break;
-        }
-    }
-    if (seen[0] && seen[1]) {
-        std::fputs("muzaiten: choose either --state-root or --dev-state\n", stderr);
-        return 2;
-    }
-
+    ProfileArguments::Selection profile;
+    if (!profile.parse(argc, argv, true)) return 2;
+    const auto &shared = profile.consumed;
     int command = -1;
     for (int i = 1; i < argc; ++i) {
         if (shared[static_cast<size_t>(i)]) continue;
@@ -3167,7 +3127,7 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
         if (command < 0 && std::string_view(argv[i]) != "--json") command = i;
     }
     const std::string_view selected = command < 0 ? std::string_view{} : std::string_view(argv[command]);
-    const bool graphical = selected == "gui" || (selected.empty()
+    const bool graphical = selected == "gui" || (selected.empty() && clientArguments.size() == 1
         && ((std::getenv("WAYLAND_DISPLAY") && *std::getenv("WAYLAND_DISPLAY"))
             || (std::getenv("DISPLAY") && *std::getenv("DISPLAY"))));
     if (graphical) {
@@ -3202,22 +3162,9 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
     }
     if (selected.empty() || selected == "help") {
         printUsage();
-        return 0;
+        return selected.empty() && clientArguments.size() > 1 ? 1 : 0;
     }
-    for (int i = 1; i < argc; ++i) {
-        if (!shared[static_cast<size_t>(i)]) continue;
-        const std::string_view word(argv[i]);
-        for (const auto &spec : sharedOptions) {
-            if (word != spec.name && !(spec.takesValue && word.starts_with(std::string(spec.name) + "="))) continue;
-            const char *value = spec.takesValue
-                ? (word.size() > spec.name.size() ? argv[i] + spec.name.size() + 1 : argv[i + 1]) : "1";
-            if (setenv(spec.environment, value, 1) != 0) {
-                std::fprintf(stderr, "muzaiten: could not select state: %s\n", std::strerror(errno));
-                return 1;
-            }
-            break;
-        }
-    }
+    if (!profile.apply()) return 1;
     if (selected == "features") {
         std::vector<char *> featureArguments{argv[0]};
         for (size_t i = 1; i < clientArguments.size(); ++i)
@@ -3230,7 +3177,7 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
     }
     for (int i = 1; i < argc; ++i) {
         if (shared[static_cast<size_t>(i)]) continue;
-        if (guiOnlyOption(argv[i])) {
+        if (guiOnlyOption(argv[i]) && !(selected == "play-extension" && i > command && i <= command + 2)) {
             std::fprintf(stderr, "muzaiten: %s is a GUI flag; use muzaiten gui\n", argv[i]);
             return 2;
         }

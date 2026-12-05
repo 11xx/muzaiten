@@ -1390,14 +1390,15 @@ void QueueSession::stopRefreshing()
     m_saveTimer->stop();
 }
 
-void QueueSession::scheduleCoreSnapshotRefresh()
+bool QueueSession::scheduleCoreSnapshotRefresh()
 {
-    if (m_refreshStopped || !m_core || !m_restored || m_coreSnapshotRefreshPending) return;
-    m_coreSnapshotRefreshPending = true;
-    QMetaObject::invokeMethod(this, [this] {
-        if (!m_coreSnapshotRefreshPending) return;
-        refreshCoreSnapshots();
-    }, Qt::QueuedConnection);
+    if (m_refreshStopped || !m_core || !m_restored) return false;
+    if (!m_coreSnapshotRefreshPending) {
+        m_coreSnapshotRefreshPending = QMetaObject::invokeMethod(this, [this] {
+            if (m_coreSnapshotRefreshPending) refreshCoreSnapshots();
+        }, Qt::QueuedConnection);
+    }
+    return m_coreSnapshotRefreshPending;
 }
 
 void QueueSession::refreshCoreSnapshots()

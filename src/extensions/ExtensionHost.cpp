@@ -250,7 +250,7 @@ public:
     struct Entry {
         ExtensionManifest manifest;
         ExtensionProcess *process = nullptr;
-        QStringList diagnostics;
+        std::shared_ptr<ExtensionDiagnostics> diagnostics = std::make_shared<ExtensionDiagnostics>();
         ExtensionAuth *signIn = nullptr;
         Approval approval;
         QVector<ExtensionStoredConnection> connections;
@@ -919,8 +919,6 @@ public:
         entry.speculativeResolves.clear();
         entry.readReservations.clear();
         if (entry.process) {
-            entry.diagnostics += entry.process->diagnostics();
-            while (entry.diagnostics.size() > 200) entry.diagnostics.removeFirst();
             ++entry.generation;
             entry.process->stop();
             entry.process->deleteLater();
@@ -1981,8 +1979,6 @@ public:
             return false;
         }
         if (entry.process) {
-            entry.diagnostics += entry.process->diagnostics();
-            while (entry.diagnostics.size() > 200) entry.diagnostics.removeFirst();
             entry.process->deleteLater();
             entry.process = nullptr;
         }
@@ -1997,7 +1993,7 @@ public:
         entry.retiredDelivery.clear();
         const auto generation = ++entry.generation;
         auto *process = new ExtensionProcess(entry.manifest,
-            QDir(paths.dataRoot).filePath(id), QDir(paths.stateRoot).filePath(id), QDir(paths.cacheRoot).filePath(id), q);
+            QDir(paths.dataRoot).filePath(id), QDir(paths.stateRoot).filePath(id), QDir(paths.cacheRoot).filePath(id), q, entry.diagnostics);
         entry.process = process;
         entry.manifest.status.state = ExtensionStatus::State::Starting;
         syncMaintenanceTimer();
@@ -3550,8 +3546,7 @@ QVector<ExtensionStatus> ExtensionHost::extensionStatuses(const QString &filter,
         }
         status.cleanupError = entry.cleanupError;
         status.outboxBacklog += entry.pendingWrites;
-        status.diagnosticCount = static_cast<int>(std::min<qsizetype>(200, entry.diagnostics.size()
-            + (entry.process ? entry.process->diagnostics().size() : 0)));
+        status.diagnosticCount = static_cast<int>(entry.diagnostics->entries().size());
         status.signInAvailable = hasSignInSlot && d->signInAvailable(entry) && (!entry.signIn || !entry.signIn->active());
         status.currentFingerprint = entry.manifest.fingerprint;
         status.approvedFingerprint = entry.approval.fingerprint;
@@ -5468,11 +5463,8 @@ QJsonObject ExtensionHost::handleIpc(const QString &command, const QJsonObject &
         const QString id = args.value(QStringLiteral("id")).toString();
         const auto *entry = d->find(id);
         if (!entry) return failure(QStringLiteral("Unknown extension"));
-        QStringList lines = entry->diagnostics;
-        if (entry->process) lines += entry->process->diagnostics();
-        while (lines.size() > 200) lines.removeFirst();
         return {{QStringLiteral("ok"), true}, {QStringLiteral("id"), id},
-                {QStringLiteral("lines"), QJsonArray::fromStringList(lines)}};
+                {QStringLiteral("lines"), QJsonArray::fromStringList(entry->diagnostics->entries())}};
     }
     if (command == QStringLiteral("extensions-list") || command == QStringLiteral("extensions-status")) {
         QJsonArray values;

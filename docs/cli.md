@@ -7,6 +7,10 @@ select the CLI even in a graphical session. `muzaiten gui --help` prints
 launcher help without starting the GUI. Transport and queue commands talk to
 a running instance over its IPC socket (resolved from the same
 `MUZAITEN_*` environment as the app, so they target the matching instance).
+The desktop and CLI expand a leading `~/` against the home directory and
+resolve relative profile directories from the working directory. The profile
+flags include `--state-root`, `--dev-state`, and the individual `--data-dir`,
+`--state-dir`, `--cache-dir` and `--config-dir` overrides.
 Pass `--json` for JSON transport replies and client-side reports. `radio-taste`
 keeps its fixed outputs described below, and `search --clear-cache` reports
 only on stderr.
@@ -103,17 +107,16 @@ targets are `queue`, `library`, `playlists`, `search`, `files`, `history`,
 from the extension manifest; for an extension with `home`, `library` and
 `playlists` destinations, the three tab targets are
 `extension:EXTENSION_ID/home`, `extension:EXTENSION_ID/library`, and
-`extension:EXTENSION_ID/playlists`. A wait fails when its deadline expires.
+`extension:EXTENSION_ID/playlists`. Navigation reopens a window released to the tray. A wait fails on a load error or timeout.
 
 `muzaiten ui state --json` returns the current section and tab, loaded and
-ready views, the open dialog, visible notice or skip text with a fixed code
-where available, and window visibility. It excludes paths, URLs, account
+ready views, the open dialog, fixed codes for visible notices and skipped tracks, and window visibility. It excludes paths, URLs, account
 identifiers and credentials. `instance --json` includes `tray_icon`; an
 offscreen desktop or one launched with `muzaiten gui --no-tray` has no tray
 icon. `muzaiten gui --tray` explicitly creates the tray interface for an
 offscreen run that needs it. Closing a window without a tray quits the desktop
 cleanly. `muzaiten extensions-log EXTENSION_ID --json` returns the helper's
-recent redacted diagnostic lines. `muzaiten extensions status EXTENSION_ID
+recent diagnostic events. Each entry contains a fixed event name and may include a recognized refusal reason. `muzaiten extensions status EXTENSION_ID
 --json` includes `diagnostic_count`. Diagnostics are bounded in memory and
 are cleared when the desktop exits.
 
