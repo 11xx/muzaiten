@@ -585,7 +585,8 @@ bool writeMappedProjection(const QString &path,
 
     const QFileInfo targetInfo(path);
     const QString parentPath = targetInfo.absolutePath();
-    if (!QDir().mkpath(parentPath)) {
+    // Projections hold library-derived data; their directory is as private as the profile.
+    if (!QDir().mkpath(parentPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner)) {
         return fail(QStringLiteral("Failed to create directory %1").arg(parentPath));
     }
 
