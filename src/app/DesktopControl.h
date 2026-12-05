@@ -2,6 +2,7 @@
 
 #include "ipc/IpcServer.h"
 #include <QObject>
+#include <functional>
 
 // The profile owner answers lifecycle queries even while its runtime is opening stores.
 class DesktopControl final : public QObject {
@@ -9,6 +10,8 @@ class DesktopControl final : public QObject {
 public:
     DesktopControl(QString stateDir, QString generation);
     bool listen();
+    std::function<QJsonObject()> uiState;
+    std::function<bool(const QString &)> navigate;
 signals:
     void shutdownRequested();
     void raiseRequested();

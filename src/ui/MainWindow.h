@@ -86,6 +86,8 @@ public:
     ~MainWindow() override;
 
     void showStartupFailure(const QString &summary);
+    bool navigateTarget(const QString &target);
+    QJsonObject uiState() const;
     void persistViewState();
     void setCloseHandler(std::function<void()> handler);
     void setLegacyAdoptionHandler(std::function<void()> handler);
@@ -487,6 +489,7 @@ private:
     QueueScreen *m_queueScreen = nullptr;
     QueueStore *m_queueStore = nullptr;
     FileExplorerView *m_libraryFileExplorer = nullptr;
+    bool m_fileExplorerReady = false;
     FileExplorerView *m_freeRoamFileExplorer = nullptr;
     SearchView       *m_searchView = nullptr;
     SemanticSearchDialog *m_semanticSearchDialog = nullptr;

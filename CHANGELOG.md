@@ -10,6 +10,12 @@
 
 ### CLI
 
+- Desktop navigation and UI state are available over the single command,
+  including extension tabs and visible notices. Startup probes run sequential
+  launches with optional synthetic input, and helper diagnostics are available
+  as a bounded, redacted in-memory log. Offscreen runs omit the tray icon.
+  Typed media refusals show a readable reason and its fixed code.
+
 - `muzaiten` now opens the desktop on a graphical session and exposes every
   command through one front executable. `muzaiten gui` opens the separate
   desktop host explicitly, and `muzaiten features` runs audio analysis.

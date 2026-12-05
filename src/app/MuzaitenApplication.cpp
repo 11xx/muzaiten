@@ -1,5 +1,6 @@
 #include "app/MuzaitenApplication.h"
 #include "core/StartupTiming.h"
+#include "core/TimingHistory.h"
 
 #include "app/ShutdownSignalGuard.h"
 
@@ -7,6 +8,7 @@
 #include "app/DesktopControl.h"
 #include "core/Version.h"
 #include "ui/DesktopShell.h"
+#include "ui/MainWindow.h"
 #include "runtime/CoreClient.h"
 #include "app/StartupStorage.h"
 #include "domain/CoreStore.h"
@@ -23,9 +25,12 @@
 #include <QCoreApplication>
 #include <QDebug>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QIcon>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonObject>
+#include <QMouseEvent>
 #include <QLocalSocket>
 #include <QLoggingCategory>
 #include <QPointer>
@@ -179,6 +184,7 @@ int MuzaitenApplication::run() try
         return health.ok() ? 0 : 2;
     }
     const QString demoScreensDir = property("muzaiten.demoScreensDir").toString().trimmed();
+    const bool startupProbe = property("muzaiten.startupProbe").toBool();
     if (!demoScreensDir.isEmpty()) {
         const bool isolated = !property("muzaiten.stateRoot").toString().trimmed().isEmpty()
             || property("muzaiten.devState").toBool() || qEnvironmentVariableIsSet("MUZAITEN_STATE_ROOT")
@@ -193,7 +199,7 @@ int MuzaitenApplication::run() try
     const auto generationId = core ? QString::fromStdString(core->generationId().text()) : QString();
     DesktopControl control(stateDir, generationId);
     if (!control.listen()) {
-        if (qgetenv("MUZAITEN_REFUSE_SECOND_INSTANCE") != "1" && demoScreensDir.isEmpty()
+        if (!startupProbe && qgetenv("MUZAITEN_REFUSE_SECOND_INSTANCE") != "1" && demoScreensDir.isEmpty()
             && raiseRunningInstance(stateDir, generationId)) {
             StartupTiming::mark("existing_instance_raised");
             qInfo("muzaiten is already running against this state root; raised its window instead.");
@@ -207,6 +213,17 @@ int MuzaitenApplication::run() try
     bool adopting = false;
     bool shutdownRequested = false;
     QPointer<DesktopShell> activeShell;
+    QJsonObject probeResult;
+    control.uiState = [&activeShell] {
+        return activeShell && activeShell->window() ? activeShell->window()->uiState()
+            : QJsonObject{{QStringLiteral("section"), QJsonValue(QJsonValue::Null)},
+                          {QStringLiteral("views"), QJsonArray{}}, {QStringLiteral("dialog"), QJsonValue(QJsonValue::Null)},
+                          {QStringLiteral("banners"), QJsonArray{}}, {QStringLiteral("window_visible"), false},
+                          {QStringLiteral("offscreen"), qApp->platformName() == QStringLiteral("offscreen")}};
+    };
+    control.navigate = [&activeShell](const QString &target) {
+        return activeShell && activeShell->window() && activeShell->window()->navigateTarget(target);
+    };
     const auto shutdown = [this, &activeShell, &restarting, &adopting, &shutdownRequested] {
         shutdownRequested = true;
         restarting = false;
@@ -315,8 +332,56 @@ int MuzaitenApplication::run() try
         shell->start(generation);
     };
     start();
+    QTimer probeTimer;
+    if (startupProbe) {
+        QElapsedTimer deadline;
+        deadline.start();
+        bool inputPosted = false;
+        connect(&probeTimer, &QTimer::timeout, this, [this, &probeTimer, &activeShell, &probeResult, &result,
+                                                      &deadline, &inputPosted, &shutdown] {
+            const auto rows = TimingHistory::instance().timeline();
+            const auto reached = [&rows](const QString &name) {
+                for (const auto &row : rows) {
+                    const auto phase = row.toObject();
+                    if (phase.value(QStringLiteral("phase")) == name && phase.value(QStringLiteral("ok")).toBool()) return true;
+                }
+                return false;
+            };
+            const bool input = property("muzaiten.probeInput").toBool();
+            if (input && !inputPosted && reached(QStringLiteral("first_frame")) && activeShell && activeShell->window()) {
+                if (auto *button = activeShell->window()->findChild<QWidget *>(QStringLiteral("navQueue"))) {
+                    inputPosted = true;
+                    const QPointF global = button->mapToGlobal(QPoint(8, 8));
+                    QCoreApplication::postEvent(button, new QMouseEvent(QEvent::MouseButtonPress,
+                        QPointF(8, 8), global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier));
+                    QCoreApplication::postEvent(button, new QMouseEvent(QEvent::MouseButtonRelease,
+                        QPointF(8, 8), global, Qt::LeftButton, Qt::NoButton, Qt::NoModifier));
+                }
+            }
+            if (reached(QStringLiteral("runtime_ready")) && reached(QStringLiteral("frame_event_loop_ready"))
+                && (!input || reached(QStringLiteral("first_input_handled")))) {
+                probeTimer.stop();
+                probeResult = {{QStringLiteral("ok"), true}, {QStringLiteral("phases"), rows}};
+                shutdown();
+            } else if (deadline.elapsed() >= 30000) {
+                probeTimer.stop();
+                probeResult = {{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("Startup readiness timed out")},
+                               {QStringLiteral("phases"), rows}};
+                result = 1;
+                shutdown();
+            }
+        });
+        probeTimer.start(20);
+    }
     StartupTiming::mark("event_loop_start");
     const int exitCode = exec();
+    if (startupProbe) {
+        if (probeResult.isEmpty()) probeResult = {{QStringLiteral("ok"), false},
+            {QStringLiteral("error"), QStringLiteral("Startup ended before readiness")},
+            {QStringLiteral("phases"), TimingHistory::instance().timeline()}};
+        if (exitCode != 0) probeResult.insert(QStringLiteral("ok"), false);
+        QTextStream(stdout) << QJsonDocument(probeResult).toJson(QJsonDocument::Compact) << '\n';
+    }
     emit control.finished(exitCode);
     return exitCode;
 } catch (const StoreGeneration::Refusal &failure) {
@@ -335,6 +400,14 @@ void MuzaitenApplication::configureCommandLine()
     parser.addHelpOption();
     QCommandLineOption checkStorage(QStringLiteral("check-storage"), QStringLiteral("Inspect storage paths and formats as JSON, without starting services."));
     parser.addOption(checkStorage);
+    const QCommandLineOption noTray(QStringLiteral("no-tray"), QStringLiteral("Do not create a system tray icon."));
+    parser.addOption(noTray);
+    const QCommandLineOption startupProbeOption(QStringLiteral("startup-probe"), QStringLiteral("Measure startup and exit after readiness."));
+    const QCommandLineOption probeInputOption(QStringLiteral("input"), QStringLiteral("Include synthetic input in the startup probe."));
+    const QCommandLineOption probeJsonOption(QStringLiteral("json"), QStringLiteral("Print probe output as JSON."));
+    parser.addOption(startupProbeOption);
+    parser.addOption(probeInputOption);
+    parser.addOption(probeJsonOption);
     const QCommandLineOption legacyAdoption(QStringLiteral("legacy-adoption"),
         QStringLiteral("Open legacy adoption for the resolved installation without starting the player."));
     parser.addOption(legacyAdoption);
@@ -444,6 +517,10 @@ void MuzaitenApplication::configureCommandLine()
     setDirProperty(configDirOption, "muzaiten.configDir");
 
     setProperty("muzaiten.checkStorage", parser.isSet(checkStorage));
+    setProperty("muzaiten.startupProbe", parser.isSet(startupProbeOption));
+    setProperty("muzaiten.probeInput", parser.isSet(probeInputOption));
+    setProperty("muzaiten.trayEnabled", !parser.isSet(noTray)
+        && platformName() != QStringLiteral("offscreen") && platformName() != QStringLiteral("minimal"));
     setProperty("muzaiten.legacyAdoption", parser.isSet(legacyAdoption));
     setProperty("muzaiten.checkpointRestore", parser.isSet(checkpointRestore));
     const QString recoveryFolder = parser.value(recoveryFolderOption).trimmed();

@@ -55,6 +55,8 @@ public:
         ExtensionCatalogue::SubjectKind kind, const QString &itemKey,
         bool *hasDeclaredServiceOut = nullptr);
     const QString &activeExtensionId() const { return m_extension; }
+    const QString &activeDestinationId() const { return m_destination; }
+    bool pageReady() const { return !m_suspended && m_ready && !m_opening && !m_pageLoading && m_hasRenderedPage; }
     void refreshTheme();
     void setExtensions(const QVector<ExtensionStatus> &extensions);
     void suspend();

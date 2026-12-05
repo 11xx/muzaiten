@@ -73,6 +73,7 @@ public:
     void selectCoreOccurrence(const QString &playlist, const QString &occurrence);
     void setSavedQueueEntries(const QVector<SavedQueuePlaylistEntry> &entries);
     void reloadPlaylists();
+    bool isReady() const { return !m_selectorLoading; }
     void reloadItems();
     // Selects (or re-selects) a playlist by id after an external change.
     void selectPlaylist(qint64 playlistId);

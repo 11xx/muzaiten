@@ -43,6 +43,7 @@ public:
     // Called by MainWindow when the view becomes visible; attaches the shared
     // mmap catalogue index (or loads the legacy index) on first use.
     void ensureIndexLoaded(const StoreFile &dbPath);
+    bool isReady() const { return m_indexLoaded && !m_indexStreaming; }
     // Force a rebuild of the index (after a scan/import, or manual F5 / re-press 3).
     void invalidateIndex(const StoreFile &dbPath, bool forceRefresh = false);
     void forceRefresh();

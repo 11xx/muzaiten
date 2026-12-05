@@ -108,6 +108,7 @@ struct ExtensionStatus {
     qint64 outboxBacklog = 0;
     qint64 oldestUnackedMs = 0; // Unix time of the oldest retained event, zero when empty.
     QString lastError;
+    int diagnosticCount = 0;
     bool signInAvailable = false;
     bool updateAvailable = false;
     QString approvedVersion;

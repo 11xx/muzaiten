@@ -238,6 +238,7 @@ public:
     struct Entry {
         ExtensionManifest manifest;
         ExtensionProcess *process = nullptr;
+        QStringList diagnostics;
         ExtensionAuth *signIn = nullptr;
         Approval approval;
         QVector<ExtensionStoredConnection> connections;
@@ -780,6 +781,8 @@ public:
         entry.speculativeResolves.clear();
         entry.readReservations.clear();
         if (entry.process) {
+            entry.diagnostics += entry.process->diagnostics();
+            while (entry.diagnostics.size() > 200) entry.diagnostics.removeFirst();
             ++entry.generation;
             entry.process->stop();
             entry.process->deleteLater();
@@ -1798,7 +1801,12 @@ public:
             emit q->extensionsChanged();
             return false;
         }
-        if (entry.process) { entry.process->deleteLater(); entry.process = nullptr; }
+        if (entry.process) {
+            entry.diagnostics += entry.process->diagnostics();
+            while (entry.diagnostics.size() > 200) entry.diagnostics.removeFirst();
+            entry.process->deleteLater();
+            entry.process = nullptr;
+        }
         entry.reopenOnly = std::move(reopenOnly);
         entry.reopenRejected = false;
         const QString id = entry.manifest.status.id;
@@ -3337,6 +3345,8 @@ QVector<ExtensionStatus> ExtensionHost::extensions() const
     for (const auto &[id, entry] : d->entries) {
         auto status = entry.manifest.status;
         status.outboxBacklog += entry.pendingWrites;
+        status.diagnosticCount = static_cast<int>(std::min<qsizetype>(200, entry.diagnostics.size()
+            + (entry.process ? entry.process->diagnostics().size() : 0)));
         status.signInAvailable = hasSignInSlot && d->signInAvailable(entry) && (!entry.signIn || !entry.signIn->active());
         status.currentFingerprint = entry.manifest.fingerprint;
         status.approvedFingerprint = entry.approval.fingerprint;
@@ -5256,6 +5266,16 @@ bool ExtensionHost::maintenanceTimerActiveForTest() const
 
 QJsonObject ExtensionHost::handleIpc(const QString &command, const QJsonObject &args)
 {
+    if (command == QStringLiteral("extensions-log")) {
+        const QString id = args.value(QStringLiteral("id")).toString();
+        const auto *entry = d->find(id);
+        if (!entry) return failure(QStringLiteral("Unknown extension"));
+        QStringList lines = entry->diagnostics;
+        if (entry->process) lines += entry->process->diagnostics();
+        while (lines.size() > 200) lines.removeFirst();
+        return {{QStringLiteral("ok"), true}, {QStringLiteral("id"), id},
+                {QStringLiteral("lines"), QJsonArray::fromStringList(lines)}};
+    }
     if (command == QStringLiteral("extensions-list") || command == QStringLiteral("extensions-status")) {
         QJsonArray values;
         const QString id = args.value(QStringLiteral("id")).toString();

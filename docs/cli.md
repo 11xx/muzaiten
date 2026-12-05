@@ -84,7 +84,7 @@ trap - EXIT
   CLI reports it (128 plus the signal for a signal death). An unavailable
   exit code is null. Timeouts and
   unsuccessful shutdowns exit nonzero.
-- The four observation and lifecycle commands take `--json` and
+- Desktop control commands take `--json` and, where a wait is available,
   `--timeout MS` (default 5000, maximum 3600000). A failed stage also produces
   a nonzero exit. Timing output contains phase names, times, opaque correlations
   and success flags.
@@ -92,6 +92,36 @@ trap - EXIT
   this launch. The saved output configuration applies to subsequent launches.
   `MUZAITEN_REFUSE_SECOND_INSTANCE=1` makes a second launch fail when the
   profile is owned. By default it raises the running window.
+
+### Navigate and inspect the desktop
+
+`muzaiten navigate TARGET --wait --timeout 15000 --json` opens a view through
+the desktop's normal navigation path and waits until that view is ready. Stable
+targets are `queue`, `library`, `playlists`, `search`, `files`, `history`,
+`extensions-dialog`, `extension:EXTENSION_ID`, and
+`extension:EXTENSION_ID/DESTINATION_ID`. Extension and destination IDs come
+from the extension manifest; for an extension with `home`, `library` and
+`playlists` destinations, the three tab targets are
+`extension:EXTENSION_ID/home`, `extension:EXTENSION_ID/library`, and
+`extension:EXTENSION_ID/playlists`. A wait fails when its deadline expires.
+
+`muzaiten ui state --json` returns the current section and tab, loaded and
+ready views, the open dialog, visible notice or skip text with a fixed code
+where available, and window visibility. It excludes paths, URLs, account
+identifiers and credentials. `instance --json` includes `tray_icon`; an
+offscreen desktop or one launched with `muzaiten gui --no-tray` has no tray
+icon. `muzaiten extensions-log EXTENSION_ID --json` returns the helper's
+recent redacted diagnostic lines. `muzaiten extensions status EXTENSION_ID
+--json` includes `diagnostic_count`. Diagnostics are bounded in memory and
+are cleared when the desktop exits.
+
+`muzaiten gui --startup-probe --samples 3 --json` launches three desktop
+processes in sequence. Each waits for runtime and frame readiness, records
+the same startup phases as `muzaiten startup`, and exits through normal
+shutdown. The result includes every sample and the median `runtime_ready`
+time in milliseconds. Add `--input` to post a synthetic navigation input and
+wait for `first_input_handled` in each launch. A probe fails if another
+desktop owns the profile. Use an isolated profile for scripted checks.
 
 ## Time a desktop launch
 

@@ -55,6 +55,7 @@
 #include <QJsonObject>
 #include <QLockFile>
 #include <QLocalSocket>
+#include <QMap>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QStringList>
@@ -186,6 +187,8 @@ void printUsage()
         "  play-file <path>        append a file to the queue and play it\n"
         "  instance [--wait]        identify the profile owner and its readiness\n"
         "  startup [--wait PHASE]   show the startup timeline\n"
+        "  navigate TARGET [--wait]  open a section, extension tab or dialog\n"
+        "  ui state                inspect the visible desktop state\n"
         "  quit [--wait]            request clean shutdown and optionally await exit\n"
         "  playback-timing [--wait STAGE] [--correlation ID|--last]\n"
         "                          show recorded playback stages\n"
@@ -203,6 +206,7 @@ void printUsage()
         "  radio-reasons          show live radio pick explanations\n"
         "  stop-radio              stop the current radio session\n"
         "  extensions list | status [id]  inspect Extensions without starting them\n"
+        "  extensions-log ID       read bounded, redacted helper diagnostics\n"
         "  extensions enable <id> [--grant <capability>]  approve unsandboxed user code\n"
         "  extensions disable <id> [--acknowledge-backlog]  retain pending reports\n"
         "  extensions connect <id>  start the approved helper to open a connection\n"
@@ -3013,12 +3017,88 @@ bool guiOnlyOption(std::string_view word)
 {
     constexpr std::string_view names[] = {
         "--verbose", "--check-storage", "--legacy-adoption", "--checkpoint-restore",
+        "--startup-probe", "--samples", "--input", "--no-tray",
         "--recovery-folder", "--platform", "-platform", "--style", "-style",
     };
     for (const auto name : names) {
         if (word == name || word.starts_with(std::string(name) + "=")) return true;
     }
     return word.starts_with("--demo-");
+}
+
+int runStartupProbe(const QString &desktop, int argc, char **argv, int guiCommand)
+{
+    int samples = 1;
+    bool json = false;
+    QStringList forwarded;
+    for (int i = 1; i < argc; ++i) {
+        if (i == guiCommand) continue;
+        const QString word = QString::fromLocal8Bit(argv[i]);
+        if (word == QStringLiteral("--samples")) {
+            if (++i >= argc) { std::fputs("muzaiten: --samples needs a number\n", stderr); return 2; }
+            bool valid = false;
+            samples = QString::fromLocal8Bit(argv[i]).toInt(&valid);
+            if (!valid || samples < 1 || samples > 20) { std::fputs("muzaiten: samples must be 1 to 20\n", stderr); return 2; }
+        } else if (word == QStringLiteral("--json")) json = true;
+        else forwarded.append(word);
+    }
+    if (!forwarded.contains(QStringLiteral("--no-tray"))) forwarded.append(QStringLiteral("--no-tray"));
+    QJsonArray measurements;
+    QVector<double> times;
+    for (int sample = 0; sample < samples; ++sample) {
+        QProcess child;
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert(QStringLiteral("MUZAITEN_REFUSE_SECOND_INSTANCE"), QStringLiteral("1"));
+        child.setProcessEnvironment(environment);
+        child.start(desktop, forwarded);
+        if (!child.waitForStarted(5000) || !child.waitForFinished(45000)) {
+            child.kill();
+            child.waitForFinished();
+            std::fputs("muzaiten: startup probe could not finish\n", stderr);
+            return 1;
+        }
+        const auto result = QJsonDocument::fromJson(child.readAllStandardOutput()).object();
+        if (child.exitCode() != 0 || !result.value(QStringLiteral("ok")).toBool()) {
+            const QJsonObject refusal{{QStringLiteral("ok"), false},
+                {QStringLiteral("error"), QStringLiteral("Startup probe failed or profile is already owned")},
+                {QStringLiteral("sample"), sample + 1}};
+            if (json) std::puts(QJsonDocument(refusal).toJson(QJsonDocument::Compact).constData());
+            else std::fputs("muzaiten: startup probe failed or profile is already owned\n", stderr);
+            return 1;
+        }
+        measurements.append(result);
+        for (const auto &value : result.value(QStringLiteral("phases")).toArray()) {
+            const auto row = value.toObject();
+            if (row.value(QStringLiteral("phase")) == QStringLiteral("runtime_ready") && row.value(QStringLiteral("ok")).toBool()) {
+                times.append(row.value(QStringLiteral("ms")).toDouble());
+                break;
+            }
+        }
+    }
+    if (times.size() != samples) return 1;
+    std::sort(times.begin(), times.end());
+    const double median = samples % 2 ? times[samples / 2] : (times[samples / 2 - 1] + times[samples / 2]) / 2;
+    QMap<QString, QVector<double>> phases;
+    for (const auto &sample : measurements) {
+        for (const auto &value : sample.toObject().value(QStringLiteral("phases")).toArray()) {
+            const auto row = value.toObject();
+            if (row.value(QStringLiteral("ok")).toBool())
+                phases[row.value(QStringLiteral("phase")).toString()].append(row.value(QStringLiteral("ms")).toDouble());
+        }
+    }
+    QJsonObject medians;
+    for (auto it = phases.begin(); it != phases.end(); ++it) {
+        auto values = it.value();
+        if (values.size() != samples) continue;
+        std::sort(values.begin(), values.end());
+        medians.insert(it.key(), samples % 2 ? values[samples / 2]
+            : (values[samples / 2 - 1] + values[samples / 2]) / 2);
+    }
+    const QJsonObject result{{QStringLiteral("ok"), true}, {QStringLiteral("samples"), measurements},
+                             {QStringLiteral("median_ms"), median}, {QStringLiteral("median_phases_ms"), medians}};
+    if (json) std::puts(QJsonDocument(result).toJson(QJsonDocument::Compact).constData());
+    else std::printf("%d launches, median runtime_ready %.3f ms\n", samples, median);
+    return 0;
 }
 
 void printGuiUsage()
@@ -3031,6 +3111,11 @@ void printGuiUsage()
         "GUI flags:\n"
         "  --verbose               enable diagnostic logging\n"
         "  --check-storage         inspect storage and exit\n"
+        "  --no-tray               omit the desktop tray icon\n"
+        "  --startup-probe         launch, measure readiness and exit cleanly\n"
+        "  --samples N             sequential probe launches (default 1)\n"
+        "  --input                 include a synthetic first input event in the probe\n"
+        "  --json                  print probe samples and medians as JSON\n"
         "  --legacy-adoption       open legacy adoption\n"
         "  --checkpoint-restore    open checkpoint restore\n"
         "  --recovery-folder PATH  choose the initial recovery folder\n"
@@ -3099,6 +3184,11 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
         if (desktop.isEmpty()) {
             std::fputs("muzaiten: GUI is not installed (muzaiten-desktop)\n", stderr);
             return 1;
+        }
+        if (selected == "gui") {
+            bool probe = false;
+            for (int i = command + 1; i < argc; ++i) probe |= std::string_view(argv[i]) == "--startup-probe";
+            if (probe) return runStartupProbe(desktop, argc, argv, command);
         }
         const QByteArray executable = QFile::encodeName(desktop);
         std::vector<char *> forwarded{const_cast<char *>(executable.constData())};
@@ -3172,8 +3262,14 @@ int main(int argc, char **argv) try
     }
 
     QString command = arguments.takeFirst();
+    if (command == QLatin1String("ui")) {
+        if (arguments != QStringList{QStringLiteral("state")}) return 2;
+        command = QStringLiteral("ui-state");
+        arguments.clear();
+    }
     if (command == QLatin1String("instance") || command == QLatin1String("startup")
-        || command == QLatin1String("quit") || command == QLatin1String("playback-timing"))
+        || command == QLatin1String("quit") || command == QLatin1String("playback-timing")
+        || command == QLatin1String("navigate") || command == QLatin1String("ui-state"))
         return runDesktopControlCli(command, arguments, json);
     if (command == QLatin1String("import")) return runPortableImport(arguments, json);
     if (command == QLatin1String("export")) return runPortableExport(arguments, json);
@@ -3291,6 +3387,10 @@ int main(int argc, char **argv) try
             args.insert(QStringLiteral("input"), input);
         } else return fail(QStringLiteral("Unknown extensions verb"));
         command = QStringLiteral("extensions-") + verb;
+    }
+    if (command == QLatin1String("extensions-log")) {
+        if (arguments.size() != 1) return fail(QStringLiteral("extensions-log needs an extension ID"));
+        args.insert(QStringLiteral("id"), arguments.takeFirst());
     }
 
     if (command == QLatin1String("play-extension")) {
@@ -3508,6 +3608,11 @@ int main(int argc, char **argv) try
     if (!response.value(QStringLiteral("ok")).toBool()) {
         return fail(response.value(QStringLiteral("error")).toString(QStringLiteral("unknown error")));
     }
+    if (command == QLatin1String("extensions-log")) {
+        for (const auto &line : response.value(QStringLiteral("lines")).toArray())
+            std::puts(qPrintable(line.toString()));
+        return 0;
+    }
     if (command.startsWith(QStringLiteral("extensions-"))) {
         if (response.contains(QStringLiteral("extensions"))) {
             const auto values = response.value(QStringLiteral("extensions")).toArray();
@@ -3517,11 +3622,12 @@ int main(int argc, char **argv) try
                 const qint64 age = oldest > 0 ? std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch() - oldest) / 1000 : 0;
                 QStringList granted;
                 for (const auto &item : extension.value(QStringLiteral("granted")).toArray()) granted.append(item.toString());
-                std::printf("%s\t%s\tbacklog=%lld\toldest=%llds\t%s\tgranted=%s\n",
+                std::printf("%s\t%s\tbacklog=%lld\toldest=%llds\tdiagnostics=%d\t%s\tgranted=%s\n",
                     qPrintable(extension.value(QStringLiteral("id")).toString()),
                     qPrintable(extension.value(QStringLiteral("state")).toString()),
                     static_cast<long long>(extension.value(QStringLiteral("outbox_backlog")).toInteger()),
-                    static_cast<long long>(age), qPrintable(extension.value(QStringLiteral("last_error")).toString()),
+                    static_cast<long long>(age), extension.value(QStringLiteral("diagnostic_count")).toInt(),
+                    qPrintable(extension.value(QStringLiteral("last_error")).toString()),
                     qPrintable(granted.join(QLatin1Char(','))));
                 if (command != QLatin1String("extensions-status")) continue;
                 for (const auto &item : extension.value(QStringLiteral("readiness")).toArray()) {

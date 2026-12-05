@@ -142,6 +142,8 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QStatusBar>
 #include <QTimer>
 #include <QToolButton>
@@ -3566,6 +3568,113 @@ void MainWindow::switchMainView(MainView view)
     saveMainWindowViewSettings();
 }
 
+bool MainWindow::navigateTarget(const QString &target)
+{
+    if (target == QStringLiteral("queue")) emit m_navBar->sectionRequested(NavigationBar::Section::Queue);
+    else if (target == QStringLiteral("library")) emit m_navBar->sectionRequested(NavigationBar::Section::Library);
+    else if (target == QStringLiteral("playlists")) emit m_navBar->sectionRequested(NavigationBar::Section::Playlists);
+    else if (target == QStringLiteral("search")) emit m_navBar->sectionRequested(NavigationBar::Section::Search);
+    else if (target == QStringLiteral("files")) emit m_navBar->sectionRequested(NavigationBar::Section::Files);
+    else if (target == QStringLiteral("history"))
+        QTimer::singleShot(0, this, [this] { emit m_navBar->historyRequested(); });
+    else if (target == QStringLiteral("extensions-dialog")) emit m_navBar->manageExtensionsRequested(QString());
+    else if (target.startsWith(QStringLiteral("extension:"))) {
+        const auto parts = target.mid(10).split(QLatin1Char('/'));
+        if (parts.isEmpty() || parts.size() > 2 || !m_extensionApprovalsSettled) return false;
+        const auto found = std::ranges::find(m_extensions, parts.first(), &ExtensionStatus::id);
+        if (found == m_extensions.end() || !extensionCanInvokeActions(found->state)
+            || !found->granted.contains(ExtensionCatalogue::capability) || found->destinations.isEmpty()) return false;
+        const QString destination = parts.size() == 2 ? parts.last() : found->destinations.first().id;
+        if (std::ranges::find(found->destinations, destination, &ExtensionDestination::id) == found->destinations.end())
+            return false;
+        emit m_navBar->extensionCatalogueRequested(found->id, destination);
+    } else return false;
+    return true;
+}
+
+QJsonObject MainWindow::uiState() const
+{
+    QString section = QStringLiteral("library");
+    switch (m_mainView) {
+    case MainView::Queue: section = QStringLiteral("queue"); break;
+    case MainView::Playlist: section = QStringLiteral("playlists"); break;
+    case MainView::Search: section = QStringLiteral("search"); break;
+    case MainView::LibraryFileExplorer:
+    case MainView::FreeRoamFileExplorer: section = QStringLiteral("files"); break;
+    case MainView::ExtensionCatalogue: section = QStringLiteral("extensions"); break;
+    default: break;
+    }
+    QString dialog;
+    for (const auto *extensions : findChildren<ExtensionsDialog *>())
+        if (extensions->isVisible()) { dialog = QStringLiteral("extensions"); break; }
+    if (dialog.isEmpty()) for (const auto *history : findChildren<ScrobblingDialog *>())
+        if (history->isVisible()) { dialog = QStringLiteral("history"); section = dialog; break; }
+    if (dialog.isEmpty()) {
+        for (const auto *open : findChildren<QDialog *>()) {
+            if (open->isVisible()) { dialog = QStringLiteral("other"); break; }
+        }
+    }
+    QJsonArray views;
+    const auto add = [&views](const QString &name, bool loaded, bool ready) {
+        views.append(QJsonObject{{QStringLiteral("target"), name}, {QStringLiteral("loaded"), loaded},
+                                 {QStringLiteral("ready"), ready}});
+    };
+    const bool attached = !m_loadingPage;
+    add(QStringLiteral("library"), attached, attached);
+    add(QStringLiteral("queue"), m_queueScreen != nullptr, m_queueScreen != nullptr);
+    add(QStringLiteral("playlists"), m_playlistView != nullptr, m_playlistView && m_playlistView->isReady());
+    add(QStringLiteral("search"), m_searchView != nullptr, m_searchView && m_searchView->isReady());
+    add(QStringLiteral("files"), m_libraryFileExplorer != nullptr, m_libraryFileExplorer && m_fileExplorerReady);
+    add(QStringLiteral("history"), dialog == QStringLiteral("history"), dialog == QStringLiteral("history"));
+    if (m_catalogueView && !m_catalogueView->activeExtensionId().isEmpty()) {
+        add(QStringLiteral("extension:%1").arg(m_catalogueView->activeExtensionId()), true, m_catalogueView->pageReady());
+        add(QStringLiteral("extension:%1/%2").arg(m_catalogueView->activeExtensionId(),
+            m_catalogueView->activeDestinationId()), true, m_catalogueView->pageReady());
+    }
+    add(QStringLiteral("extensions-dialog"), dialog == QStringLiteral("extensions"), dialog == QStringLiteral("extensions"));
+    QJsonArray banners;
+    QString notice = statusBar()->currentMessage();
+    if (!notice.isEmpty()) {
+        if (notice.startsWith(QStringLiteral("Skipped "))) {
+            const auto reason = notice.indexOf(QStringLiteral(": "));
+            notice = reason >= 0 ? QStringLiteral("Skipped item: ") + notice.mid(reason + 2) : QStringLiteral("Skipped item");
+        }
+        static const QRegularExpression privateText(QStringLiteral(
+            R"((\b[A-Za-z][A-Za-z0-9+.-]*://|\b(?:token|cookie|secret|password|credential|account|profile|username|login|last\.fm|authentication|signed in|connected)\b))"),
+            QRegularExpression::CaseInsensitiveOption);
+        if (notice.contains(QLatin1Char('/')) || notice.contains(QLatin1Char('@'))
+            || notice.size() > 256 || privateText.match(notice).hasMatch())
+            notice = QStringLiteral("Notice available in the desktop");
+        static const QRegularExpression codePattern(QStringLiteral(R"(\(([a-zA-Z0-9_.-]{1,64})(?:: [a-zA-Z0-9_.-]{1,64})?\)$)"));
+        const auto code = codePattern.match(notice);
+        QJsonObject banner{{QStringLiteral("text"), notice}};
+        if (code.hasMatch()) banner.insert(QStringLiteral("code"), code.captured(1));
+        banners.append(banner);
+    }
+    for (const auto *banner : {m_albumFailureBanner, m_trackFailureBanner}) {
+        if (!banner || !banner->isVisible() || !banner->hasError()) continue;
+        QString text = banner->messageText();
+        static const QRegularExpression privateBanner(QStringLiteral(
+            R"((\b[A-Za-z][A-Za-z0-9+.-]*://|\b(?:token|cookie|secret|password|credential|account|profile|username|login|last\.fm|authentication)\b))"),
+            QRegularExpression::CaseInsensitiveOption);
+        if (text.contains(QLatin1Char('/')) || text.contains(QLatin1Char('@')) || text.size() > 256
+            || privateBanner.match(text).hasMatch())
+            text = QStringLiteral("Library read unavailable");
+        QJsonObject row{{QStringLiteral("text"), text}};
+        static const QRegularExpression safeCode(QStringLiteral(R"(^[a-zA-Z0-9_.-]{1,64}$)"));
+        if (safeCode.match(banner->error().code).hasMatch()) row.insert(QStringLiteral("code"), banner->error().code);
+        banners.append(row);
+    }
+    return {{QStringLiteral("section"), section},
+            {QStringLiteral("tab"), m_catalogueView && section == QStringLiteral("extensions")
+                ? QJsonValue(m_catalogueView->activeDestinationId()) : QJsonValue(QJsonValue::Null)},
+            {QStringLiteral("extension"), m_catalogueView && section == QStringLiteral("extensions")
+                ? QJsonValue(m_catalogueView->activeExtensionId()) : QJsonValue(QJsonValue::Null)},
+            {QStringLiteral("views"), views}, {QStringLiteral("dialog"), dialog.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(dialog)},
+            {QStringLiteral("banners"), banners}, {QStringLiteral("window_visible"), isVisible()},
+            {QStringLiteral("offscreen"), qApp->platformName() == QStringLiteral("offscreen")}};
+}
+
 ExtensionCatalogueView *MainWindow::ensureCatalogueView()
 {
     if (m_catalogueView) return m_catalogueView;
@@ -4040,6 +4149,7 @@ void MainWindow::setFreeRoamDirectory(const QString &path)
 void MainWindow::refreshLibraryFileExplorer(std::function<void()> loaded, bool prioritizePending)
 {
     if (!m_libraryFileExplorer || m_librarySourcesChanging) return;
+    m_fileExplorerReady = false;
     const QString directory = m_libraryExplorerDirectory;
     const auto revision = ++m_readRevisions[m_directoryRequests];
     m_libraryReader->localDirectory(m_directoryRequests, revision, directory,
@@ -4074,6 +4184,7 @@ void MainWindow::refreshLibraryFileExplorer(std::function<void()> loaded, bool p
                 m_confirmedExplorerDirectory.clear();
                 m_libraryFileExplorer->setRootPath(QString());
                 m_libraryFileExplorer->setLibraryEntries(rows.rootDirectories, {});
+                m_fileExplorerReady = true;
                 return;
             }
             auto tracks = rows.tracks;
@@ -4082,6 +4193,7 @@ void MainWindow::refreshLibraryFileExplorer(std::function<void()> loaded, bool p
             m_confirmedExplorerDirectory = directory;
             m_libraryFileExplorer->setRootPath(directory);
             m_libraryFileExplorer->setLibraryEntries(rows.directories, tracks);
+            m_fileExplorerReady = true;
             if (!m_libraryReader->readsLocalCatalogue()) loadTrackAnnotations(tracks, m_directoryRequests);
             if (prioritizePending && rows.hasPendingFiles) ensureDirectoryScanned(directory);
             if (loaded) loaded();

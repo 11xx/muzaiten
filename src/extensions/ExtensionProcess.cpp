@@ -151,10 +151,7 @@ bool ExtensionProcess::start()
               {QStringLiteral("granted"), QJsonArray::fromStringList(m_manifest.status.granted)}});
     });
     connect(m_process, &QProcess::readyReadStandardOutput, this, &ExtensionProcess::readOutput);
-    if (PlaybackTiming::collecting || PlaybackTiming::enabled())
-        connect(m_process, &QProcess::readyReadStandardError, this, &ExtensionProcess::readTimingOutput);
-    else
-        connect(m_process, &QProcess::readyReadStandardError, this, [this] { m_process->readAllStandardError(); });
+    connect(m_process, &QProcess::readyReadStandardError, this, &ExtensionProcess::readTimingOutput);
     connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart) fail(QStringLiteral("extension_failed_to_start"));
     });
@@ -183,9 +180,11 @@ void ExtensionProcess::readTimingOutput()
     const auto bytes = m_process->readAllStandardError();
     for (char c : bytes) {
         if (c == '\n') {
+            bool timingRecord = false;
             if (!m_dropStderrLine && m_stderrLine.startsWith("playback ")) {
                 const auto match = record.match(QString::fromLatin1(m_stderrLine));
                 if (match.hasMatch() && match.captured(1) == m_manifest.status.id) {
+                    timingRecord = true;
                     if (PlaybackTiming::collecting) {
                         const auto fields = m_stderrLine.split(' ');
                         TimingHistory::instance().helper(m_timingRun, {
@@ -196,6 +195,24 @@ void ExtensionProcess::readTimingOutput()
                             {QStringLiteral("ok"), fields[5] == "1"}});
                     }
                     if (PlaybackTiming::enabled()) ::dprintf(PlaybackTiming::descriptor, "%s\n", m_stderrLine.constData());
+                }
+            }
+            if (!timingRecord && !m_dropStderrLine && !m_stderrLine.isEmpty()) {
+                QString line = QString::fromUtf8(m_stderrLine).trimmed();
+                static const QRegularExpression sensitive(QStringLiteral(
+                    R"((\b[A-Za-z][A-Za-z0-9+.-]*://|\bwww\.|\b[\w.-]*(?:token|cookie|secret|password|credential|authorization|api[_-]?key)[\w.-]*["']?\s*[:=]|\bbearer\s+))"),
+                    QRegularExpression::CaseInsensitiveOption);
+                if (sensitive.match(line).hasMatch()) {
+                    static const QRegularExpression reason(QStringLiteral(R"(\breason=[a-zA-Z0-9_.-]{1,64}\b)"));
+                    const auto found = reason.match(line);
+                    line = QStringLiteral("[redacted]");
+                    if (found.hasMatch()) line += QStringLiteral(" ") + found.captured();
+                }
+                if (!line.isEmpty()) {
+                    m_diagnosticBytes += line.toUtf8().size();
+                    m_diagnostics.append(line);
+                    while (m_diagnostics.size() > 200 || m_diagnosticBytes > 65536)
+                        m_diagnosticBytes -= m_diagnostics.takeFirst().toUtf8().size();
                 }
             }
             m_stderrLine.clear();
@@ -269,7 +286,7 @@ void ExtensionProcess::dispatch()
         if (!send(message, it->timingAttempt)) return;
     }
 }
-void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value, QString code,
+void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value, QString code, QString reason,
                               std::optional<qint64> retryAfterMs)
 {
     auto it = m_pending.find(id);
@@ -298,9 +315,21 @@ void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value
             && pending.method == QStringLiteral("media.resolve")
             && m_manifest.status.granted.contains(QStringLiteral("lease")))
             releaseAbandonedMedia(pending.params, value);
-        const QString message = (code == QStringLiteral("needs_sign_in") || code == QStringLiteral("auth_expired"))
-            ? QStringLiteral("Sign-in required. Open Accounts and activity to connect or sign in.")
-            : QStringLiteral("Extension request did not complete");
+        QString message;
+        if (code == QStringLiteral("needs_sign_in") || code == QStringLiteral("auth_expired"))
+            message = QStringLiteral("Sign-in required. Open Accounts and activity to connect or sign in.");
+        else if (pending.method == QStringLiteral("media.resolve")
+                 && (code != QStringLiteral("extension_request_failed") || !reason.isEmpty())) {
+            if (code == QStringLiteral("rendition_unavailable"))
+                message = QStringLiteral("Audio at the requested quality is unavailable");
+            else if (code == QStringLiteral("unavailable"))
+                message = QStringLiteral("This item is unavailable");
+            else
+                message = QStringLiteral("Extension playback is unavailable");
+            static const QRegularExpression safeReason(QStringLiteral(R"(^[a-zA-Z0-9_.-]{1,64}$)"));
+            if (safeReason.match(reason).hasMatch()) message += QStringLiteral(" (%1: %2)").arg(code, reason);
+            else message += QStringLiteral(" (%1)").arg(code);
+        } else message = QStringLiteral("Extension request did not complete");
         result.error = {std::move(code), message};
         result.error.retryAfterMs = retryAfterMs;
     }
@@ -534,7 +563,8 @@ void ExtensionProcess::receive(const QJsonObject &message, qsizetype lineBytes)
             }
             retryAfter = delay;
         }
-        finish(id, success ? Async::Status::Ok : Async::Status::Failed, value, code, retryAfter);
+        finish(id, success ? Async::Status::Ok : Async::Status::Failed, value, code,
+               success ? QString() : wireError.value(QStringLiteral("reason")).toString(), retryAfter);
     } else if (lineBytes > defaultLineLimit) {
         fail(QStringLiteral("extension_protocol_error"));
     } else if (type == QStringLiteral("ack")) {

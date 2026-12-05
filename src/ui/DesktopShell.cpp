@@ -32,14 +32,16 @@ DesktopShell::DesktopShell(QObject *parent)
 
 DesktopShell::DesktopShell(RuntimeHost::Mode mode, RuntimeHost::BackendFactory factory, QObject *parent)
     : QObject(parent), m_runtime(new RuntimeHost(mode, std::move(factory), this)),
-      m_client(new CoreClient(*m_runtime, this)), m_tray(new QSystemTrayIcon(this)),
-      m_trayMenu(new QMenu), m_releaseTimer(new QTimer(this)), m_shutdownTimer(new QTimer(this)),
+      m_client(new CoreClient(*m_runtime, this)),
+      m_tray(qApp->property("muzaiten.trayEnabled").toBool() ? new QSystemTrayIcon(this) : nullptr),
+      m_trayMenu(m_tray ? new QMenu : nullptr), m_releaseTimer(new QTimer(this)), m_shutdownTimer(new QTimer(this)),
       m_memoryTrimTimer(new QTimer(this))
 {
     qApp->setQuitOnLastWindowClosed(false);
 #ifndef NDEBUG
     new StallProbe(this);
 #endif
+    if (m_tray) {
     m_tray->setIcon(qApp->windowIcon());
     m_tray->setToolTip(QStringLiteral("muzaiten"));
     m_trayMenu->addAction(QStringLiteral("Show muzaiten"), this, &DesktopShell::showWindow);
@@ -68,6 +70,7 @@ DesktopShell::DesktopShell(RuntimeHost::Mode mode, RuntimeHost::BackendFactory f
     connect(m_client->player(), &PlayerClient::playbackCleared, this, [this] {
         m_tray->setToolTip(QStringLiteral("muzaiten"));
     });
+    }
     m_releaseTimer->setSingleShot(true);
     connect(m_releaseTimer, &QTimer::timeout, this, [this] { releaseWindow(); });
     m_shutdownTimer->setSingleShot(true);
@@ -298,6 +301,7 @@ void DesktopShell::releaseWindow(bool saveRuntimeState)
 }
 void DesktopShell::updateTray()
 {
+    if (!m_tray) return;
     const auto &state = m_client->environment().stateSettings;
     const bool always = state && state->setting(QStringLiteral("tray.alwaysVisible"), QStringLiteral("false")) == QStringLiteral("true");
     m_tray->setVisible(!m_quitting && (always || !m_window || !m_window->isVisible()));
@@ -313,7 +317,7 @@ void DesktopShell::quit()
     m_memoryTrimTimer->stop();
     m_releaseTimer->stop();
     releaseWindow();
-    m_tray->hide();
+    if (m_tray) m_tray->hide();
     m_shutdownTimer->start();
     if (m_reader) m_reader->stop(); else m_readerStopped = true;
     if (m_writer) m_writer->flush(this, [this](bool ok) { m_clean = m_clean && ok; m_writer->stop(); });

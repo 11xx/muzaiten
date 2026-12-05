@@ -69,8 +69,10 @@ def main(case):
     shutil.copy2(tests / "fixtures/extension_e1b_fixture.py", directory / "helper.py")
     (directory / "helper.py").chmod(0o700)
     manifest = dict(manifest_version=1, id=EXT, name="Measurement fixture", version="1.0",
-                    executable="helper.py", args=["--id", EXT, "--fault", "timing-ipc"], protocol_versions=[1],
-                    capabilities=["media.resolve", "playback.report", "connections", "lease"])
+                    executable="helper.py", args=["--id", EXT, "--fault", "agent-drive"], protocol_versions=[1],
+                    capabilities=["media.resolve", "playback.report", "connections", "lease", "catalogue"],
+                    destinations=[{"id": "home", "label": "Home"}, {"id": "library", "label": "Library"},
+                                  {"id": "playlists", "label": "Playlists"}])
     (directory / "fixture.extension.json").write_text(json.dumps(manifest))
     env = dict(case.selected(), MUZAITEN_AUDIO_SINK="fakesink", MUZAITEN_EXTENSIONS_PATH=str(directory),
                MUZAITEN_REFUSE_SECOND_INSTANCE="1")
@@ -79,6 +81,7 @@ def main(case):
     with desktop(env, trace) as host:
         identity = ctl(env, "instance", "--wait", "--timeout", "15000")
         assert identity["pid"] == host.pid and identity["null_sink"] and identity["version"], identity
+        assert identity["tray_icon"] is False, identity
         assert re.fullmatch(r"[a-f0-9]{64}", identity["profile"]), identity
         timeline = ctl(env, "startup", "--wait", "runtime_ready", "--timeout", "15000")
         assert {"runtime_ready", "storage_ready", "queue_restored", "main"} <= {
@@ -100,6 +103,36 @@ def main(case):
         while not any(conn["connected"] for entry in ctl(env, "extensions", "status", EXT)["extensions"]
                       for conn in entry["connections"]):
             assert time.monotonic() < until, "helper did not connect"
+            time.sleep(.03)
+        for tab in ("home", "library", "playlists"):
+            target = f"extension:{EXT}/{tab}"
+            opened = ctl(env, "navigate", target, "--wait", "--timeout", "10000")
+            assert opened["ready"], opened
+            state = ctl(env, "ui", "state")
+            assert state["section"] == "extensions" and state["tab"] == tab
+            assert any(view["target"] == target and view["ready"] for view in state["views"]), state
+        ctl(env, "play-extension", EXT, "typed-refusal")
+        until = time.monotonic() + 6
+        while True:
+            state = ctl(env, "ui", "state")
+            lines = ctl(env, "extensions-log", EXT)["lines"]
+            if any(row.get("code") == "rendition_unavailable" and "below_floor" in row.get("text", "")
+                   and "Audio at the requested quality" in row.get("text", "")
+                   and "Extension request did not complete" not in row.get("text", "")
+                   for row in state["banners"]) and lines:
+                break
+            assert time.monotonic() < until, (state, lines)
+            time.sleep(.03)
+        assert any("below_floor" in line and "synthetic-secret" not in line and "http" not in line for line in lines)
+        assert ctl(env, "extensions", "status", EXT)["extensions"][0]["diagnostic_count"] >= 1
+        ctl(env, "play-extension", EXT, "typed-player-declined")
+        until = time.monotonic() + 6
+        while True:
+            state = ctl(env, "ui", "state")
+            if any(row.get("code") == "unavailable" and "player_declined" in row.get("text", "")
+                   and "This item is unavailable" in row.get("text", "") for row in state["banners"]):
+                break
+            assert time.monotonic() < until, state
             time.sleep(.03)
         attempts = []
         for item in ("native-first", "native-second"):

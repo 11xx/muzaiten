@@ -1,0 +1,46 @@
+"""Measure private sequential desktop launches and profile-owner refusal."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+assert os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+assert os.environ.get("MUZAITEN_STATE_ROOT") == "/tmp/profile"
+front = Path(sys.argv[1]).resolve() / "muzaiten"
+env = dict(os.environ, MUZAITEN_REFUSE_SECOND_INSTANCE="1")
+
+
+def command(*args, timeout=90):
+    return subprocess.run([front, *args], env=env, text=True,
+                          capture_output=True, timeout=timeout)
+
+
+for extra in ((), ("--input",)):
+    result = command("gui", "--startup-probe", "--samples", "3", "--json", *extra)
+    assert result.returncode == 0, result
+    report = json.loads(result.stdout)
+    assert report["ok"] and len(report["samples"]) == 3 and report["median_ms"] >= 0, report
+    for sample in report["samples"]:
+        phases = {row["phase"] for row in sample["phases"] if row["ok"]}
+        assert {"runtime_ready", "first_frame", "frame_event_loop_ready"} <= phases, sample
+        if extra:
+            assert "first_input_handled" in phases, sample
+
+with subprocess.Popen([front, "gui"], env=env, stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL) as desktop:
+    try:
+        owner = command("--json", "instance", "--wait", "--timeout", "15000")
+        assert owner.returncode == 0 and json.loads(owner.stdout)["pid"] == desktop.pid, owner
+        refused = command("gui", "--startup-probe", "--json")
+        assert refused.returncode != 0, refused
+        again = command("--json", "instance")
+        assert json.loads(again.stdout)["pid"] == desktop.pid, again
+        stopped = command("--json", "quit", "--wait", "--timeout", "15000")
+        assert stopped.returncode == 0 and desktop.wait(5) == 0, stopped
+    finally:
+        if desktop.poll() is None:
+            desktop.terminate()
+            desktop.wait(5)

@@ -33,6 +33,7 @@ public:
     bool stopping() const { return m_stopping; }
     bool running() const;
     bool idle() const;
+    QStringList diagnostics() const { return m_diagnostics; }
     void request(Async::RequestId id, QString method, QJsonObject params, int timeoutMs, Reply done, quint64 timingAttempt = 0);
     void cancel(Async::RequestId id);
     void retireConnection(const ExtensionConnectionRef &connection);
@@ -63,6 +64,8 @@ private:
     quint64 m_timingRun = 0;
     QByteArray m_stderrLine;
     bool m_dropStderrLine = false;
+    QStringList m_diagnostics;
+    qsizetype m_diagnosticBytes = 0;
     void readTimingOutput();
     QHash<qint64, Pending> m_pending;
     QHash<qint64, std::shared_ptr<Incoming>> m_incoming;
@@ -79,7 +82,7 @@ private:
     void receive(const QJsonObject &message, qsizetype lineBytes);
     void tick();
     void fail(const QString &code);
-    void finish(qint64 wireId, Async::Status status, QJsonObject value, QString code,
+    void finish(qint64 wireId, Async::Status status, QJsonObject value, QString code, QString reason = {},
                 std::optional<qint64> retryAfterMs = std::nullopt);
     void terminate(qint64 id, Async::Status status, const QString &code);
     void releaseAbandonedMedia(const QJsonObject &params, const QJsonObject &value);

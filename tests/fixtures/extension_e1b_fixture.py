@@ -83,6 +83,9 @@ class E1bFixture:
                 res = msg["result"]
                 self.connection = (res["connection"], res["generation"])
                 append_jsonl(self.state_dir / "connections.jsonl", res)
+                if "catalogue" in self.granted:
+                    emit({"type": "notify", "name": "status", "data": {
+                        **self.scope_fields(), "capability": "catalogue", "state": "ready"}})
             if on_done:
                 on_done(msg)
 
@@ -103,7 +106,7 @@ class E1bFixture:
         emit({"type": "reply", "id": req_id, "error": err})
 
     def handle_resolve(self, req_id: int, params: dict) -> None:
-        if self.fault in ("timing", "timing-ipc"):
+        if self.fault in ("timing", "timing-ipc", "agent-drive"):
             if os.environ.get("MUZAITEN_PLAYBACK_TIMING") == "1":
                 stamp = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000
                 line = f"playback {stamp // 1000}.{stamp % 1000:03d} ext:{self.args.id} {req_id} resolve.received 1"
@@ -112,7 +115,7 @@ class E1bFixture:
                 sys.stderr.flush()
                 time.sleep(0.015)
                 sys.stderr.write(line[12:] + "\n")
-                if self.fault == "timing-ipc":
+                if self.fault in ("timing-ipc", "agent-drive"):
                     sys.stderr.write(line.replace("resolve.received 1", "first-audio-rendered 0") + "\n")
             else:
                 sys.stderr.write(f"playback 0.000 ext:{self.args.id} {req_id} disabled 1\n")
@@ -123,6 +126,16 @@ class E1bFixture:
                   "error": {"code": "capacity_exhausted", "retry_after_ms": 60000}})
             return
         item = params.get("item", "")
+        if item == "typed-refusal":
+            sys.stderr.write("resolve reason=below_floor token=synthetic-secret https://example.invalid/private\n")
+            sys.stderr.flush()
+            emit({"type": "reply", "id": req_id, "error": {
+                "code": "rendition_unavailable", "reason": "below_floor"}})
+            return
+        if item == "typed-player-declined":
+            emit({"type": "reply", "id": req_id, "error": {
+                "code": "unavailable", "reason": "player_declined"}})
+            return
         occurrence = params.get("occurrence", "")
         purpose = params.get("purpose", "play")
         policy = params.get("policy") or {"mode": "best"}
@@ -389,6 +402,8 @@ class E1bFixture:
                 params = msg.get("params") or {}
                 if method == "media.resolve":
                     self.handle_resolve(req_id, params)
+                elif method.startswith("catalogue.") and "catalogue" in self.granted:
+                    self.reply_ok(req_id, {**self.scope_fields(), "items": [], "next": None})
                 elif method == "lease.check":
                     self.handle_lease_check(req_id, params)
                 elif method == "lease.release":

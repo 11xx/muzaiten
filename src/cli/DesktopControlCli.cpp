@@ -105,10 +105,15 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
         return printResult({{u"ok"_s, false}, {u"error"_s, message}}, json);
     };
     const bool playback = command == u"playback-timing";
+    const bool navigation = command == u"navigate";
     const bool phaseWait = playback || command == u"startup";
     bool wait = false;
     int timeout = 5000;
     QJsonObject args;
+    if (navigation) {
+        if (arguments.isEmpty() || arguments.first().startsWith(u"--")) return fail(u"navigate needs a target"_s);
+        args.insert(u"target"_s, arguments.takeFirst());
+    }
     while (!arguments.isEmpty()) {
         const auto flag = arguments.takeFirst();
         if (flag == u"--wait" && !wait) {
@@ -135,6 +140,7 @@ int runDesktopControlCli(const QString &command, QStringList arguments, bool jso
             return fail(u"Invalid desktop control arguments"_s);
         }
     }
+    if (command == u"ui-state" && (wait || timeout != 5000)) return fail(u"ui state takes no options"_s);
     const auto generation = StoreGeneration::process();
     if (const auto core = generation.selectedCore())
         args.insert(u"store_generation"_s, QString::fromStdString(core->generationId().text()));

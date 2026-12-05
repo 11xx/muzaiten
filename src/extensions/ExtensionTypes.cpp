@@ -154,7 +154,8 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
             {QStringLiteral("readiness"), readiness}, {QStringLiteral("connections"), connections},
             {QStringLiteral("state"), extensionStateName(status.state)}, {QStringLiteral("message"), status.message},
             {QStringLiteral("actions"), actions}, {QStringLiteral("outbox_backlog"), status.outboxBacklog},
-            {QStringLiteral("oldest_unacked_ms"), status.oldestUnackedMs}, {QStringLiteral("last_error"), status.lastError}};
+            {QStringLiteral("oldest_unacked_ms"), status.oldestUnackedMs}, {QStringLiteral("last_error"), status.lastError},
+            {QStringLiteral("diagnostic_count"), status.diagnosticCount}};
 }
 
 QString extensionSecretBackendName(ExtensionSecretBackend backend)

@@ -109,6 +109,12 @@ add_test(NAME test_extension_leases_reporting COMMAND test_extension_leases_repo
 add_test(NAME test_desktop_control COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_desktop_control.py" "${CMAKE_BINARY_DIR}")
 set_tests_properties(test_desktop_control PROPERTIES TIMEOUT 75)
+add_test(NAME test_agent_drive_navigation COMMAND "${Python3_EXECUTABLE}" -IB
+    ${CMAKE_CURRENT_SOURCE_DIR}/check_agent_drive_probe.py ${CMAKE_BINARY_DIR})
+set_tests_properties(test_agent_drive_navigation PROPERTIES TIMEOUT 45)
+add_test(NAME test_startup_probe COMMAND "${Python3_EXECUTABLE}" -IB
+    ${CMAKE_CURRENT_SOURCE_DIR}/check_startup_probe.py ${CMAKE_BINARY_DIR})
+set_tests_properties(test_startup_probe PROPERTIES TIMEOUT 120)
 add_test(NAME test_extension_switch_stall COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_switch_stall.py" "${CMAKE_BINARY_DIR}")
 set_tests_properties(test_extension_switch_stall PROPERTIES TIMEOUT 30)

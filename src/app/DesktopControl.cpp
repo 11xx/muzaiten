@@ -3,8 +3,10 @@
 #include "ipc/IpcSocket.h"
 #include "playback/SilentOutput.h"
 #include <QCoreApplication>
+#include <QJsonArray>
 #include <QSet>
 #include <QTimer>
+#include <memory>
 #include <optional>
 
 using namespace Qt::StringLiterals;
@@ -57,7 +59,59 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
         return {{u"pid"_s, QCoreApplication::applicationPid()}, {u"profile"_s, IpcSocket::profileId(m_stateDir)},
             {u"version"_s, QCoreApplication::applicationVersion()},
             {u"startup_complete"_s, reached(history.timeline(), u"phase"_s, u"runtime_ready"_s).value_or(false)},
-            {u"null_sink"_s, clockedNullOutput()}};
+            {u"null_sink"_s, clockedNullOutput()},
+            {u"tray_icon"_s, QCoreApplication::instance()->property("muzaiten.trayEnabled").toBool()}};
+
+    if (command == u"ui-state") return uiState ? uiState() : QJsonObject{{u"error"_s, u"Desktop view is unavailable"_s}};
+    if (command == u"navigate") {
+        const QString target = args.value(u"target"_s).toString();
+        const bool wait = args.value(u"wait"_s).toBool();
+        const int timeout = args.value(u"timeout_ms"_s).toInt(5000);
+        if (target.isEmpty() || timeout < 0 || timeout > 3600000)
+            return error(u"Invalid navigation target or timeout"_s);
+        auto ready = [this, target]() {
+            const auto state = uiState ? uiState() : QJsonObject{};
+            for (const auto &item : state.value(u"views"_s).toArray()) {
+                const auto view = item.toObject();
+                if (view.value(u"target"_s).toString() == target && view.value(u"ready"_s).toBool()) return true;
+            }
+            return false;
+        };
+        if (!wait) {
+            if (!navigate || !navigate(target)) return error(u"Navigation target is unavailable"_s);
+            return {{u"target"_s, target}, {u"ready"_s, ready()}};
+        }
+        auto *timer = new QTimer(m_server.requester());
+        timer->setInterval(25);
+        const auto reply = m_server.deferReply([timer] { timer->deleteLater(); });
+        auto *deadline = new QTimer(timer);
+        deadline->setSingleShot(true);
+        auto sent = std::make_shared<bool>(false);
+        auto finished = std::make_shared<bool>(false);
+        const auto attempt = [this, target, timer, deadline, reply, ready, sent, finished] {
+            if (*finished) return;
+            if (!*sent) *sent = navigate && navigate(target);
+            if (*sent && ready()) {
+                *finished = true;
+                timer->stop();
+                deadline->stop();
+                timer->deleteLater();
+                reply({{u"target"_s, target}, {u"ready"_s, true}});
+            }
+        };
+        connect(timer, &QTimer::timeout, timer, attempt);
+        connect(deadline, &QTimer::timeout, timer, [timer, reply, finished] {
+            if (*finished) return;
+            *finished = true;
+            timer->stop();
+            timer->deleteLater();
+            reply(error(u"Timed out waiting for navigation target"_s));
+        });
+        timer->start();
+        deadline->start(timeout);
+        QTimer::singleShot(0, timer, attempt);
+        return {};
+    }
 
     if (command == u"quit") {
         if (args.value(u"wait"_s).toBool()) {
