@@ -392,6 +392,7 @@ public:
     SettingsStore &settings;
     ExtensionOutbox outbox;
     ExtensionSecrets secrets;
+    quint64 backendRevision = 0;
     ExtensionMediaResolver mediaResolver;
     std::map<QString, Entry> entries;
     std::shared_ptr<const ServiceRoutingTable> routingTable = ServiceRoutingTable::empty();
@@ -1305,10 +1306,11 @@ public:
         const auto backend = secrets.status().backend;
         if (!row->credentials.contains({row->credentialFingerprint, slot, backend})) {
             recordCredentials(*row, {slot}, backend,
-                [this, id = row->extension, permit, backend, generation, operation, params, incoming, reply = std::move(reply)](bool ok) mutable {
+                [this, id = row->extension, permit, selection = backendRevision, generation, operation, params, incoming, reply = std::move(reply)](bool ok) mutable {
                     if (!incoming->active()) return;
                     if (!*permit) { reply({}, QStringLiteral("stale_connection")); return; }
-                    if (!ok || secrets.status().backend != backend) { reply({}, QStringLiteral("storage_unavailable")); return; }
+                    if (selection != backendRevision) { reply({}, QStringLiteral("canceled")); return; }
+                    if (!ok) { reply({}, QStringLiteral("storage_unavailable")); return; }
                     requestSecret(*find(id), generation, operation, params, incoming, std::move(reply));
                 });
             return;
@@ -1658,7 +1660,7 @@ public:
         operation.kind = ExtensionConnectionOperation::Kind::Open;
         operation.extension = id;
         operation.fingerprint = entry->manifest.fingerprint;
-        operation.ref = ExtensionConnectionRef::read(params).value_or(ExtensionConnectionRef{});
+        operation.ref = entry->binding.value_or(ExtensionConnectionRef{});
         operation.accountHash = QCryptographicHash::hash(account.toUtf8(), QCryptographicHash::Sha256);
         operation.allowAfterRemoval = entry->allowAfterRemoval;
         if (entry->reopenOnly) operation.reopenOnly = entry->binding ? entry->binding : entry->reopenOnly;
@@ -3650,7 +3652,7 @@ bool ExtensionHost::selectSecretBackend(ExtensionSecretBackend backend)
     if (d->shuttingDown) return false;
     if (d->secrets.status().backend == backend) return true;
     if (!d->settings.setSetting(secretBackendSetting, extensionSecretBackendName(backend))) return false;
-    for (auto &[id, entry] : d->entries) d->invalidateSecretBinding(entry);
+    ++d->backendRevision;
     d->secrets.selectBackend(backend);
     return true;
 }
@@ -3678,9 +3680,9 @@ void ExtensionHost::transferSecrets(const QString &id, const ExtensionConnection
     const auto names = entry->manifest.secretSlots;
     const auto active = [permit = entry->secretBinding, cancelPermit] { return *permit && *cancelPermit; };
     d->recordCredentials(*row, names, destination,
-        [this, id, fp = row->credentialFingerprint, connection, names, source, destination, removeVaultSource, active,
+        [this, id, fp = row->credentialFingerprint, connection, names, source, destination, removeVaultSource, active, selection = d->backendRevision,
          reply = std::move(reply)](bool ok) mutable {
-            if (!ok || !active()) { reply({ExtensionSecrets::Result::Cancelled, {}}); return; }
+            if (!ok || !active() || selection != d->backendRevision) { reply({ExtensionSecrets::Result::Cancelled, {}}); return; }
             d->secrets.transfer(id, fp, connection.id, names, source, destination, removeVaultSource, active, std::move(reply));
         });
 }

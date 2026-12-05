@@ -304,6 +304,7 @@ public:
     int searches = 0, deletes = 0, continuationCalls = 0, dismissed = 0, secretReadAttempts = 0, sessionsClosed = 0;
     QString persistentSlot;
     QString lastSearchedSlot;
+    QStringList searchedSlots;
     QByteArray persistentSecret = QByteArrayLiteral("synthetic-persistent-keyring-secret");
     QByteArray sessionAesKey;
     QDBusMessage held;
@@ -354,6 +355,7 @@ public:
         if (message.member() == u"SearchItems"_s) {
             ++searches;
             lastSearchedSlot = extractSlot(message);
+            searchedSlots.append(lastSearchedSlot);
             if (mode == Denied)
                 return connection.send(message.createErrorReply(QDBusError::AccessDenied, u"fixture refusal"_s));
             if (mode == HoldSearch) {
@@ -1387,6 +1389,7 @@ private slots:
         // The old fingerprint has no surviving manifest. Additional historical slot names are unknown.
         QCOMPARE(host.extensions().first().cleanupUnindexed, 1);
         QTRY_VERIFY(host.extensions().first().cleanupError.contains(u"keyring"_s));
+        QVERIFY(host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool());
         FaultService service(u"cleanup-retry"_s);
         service.mode = FaultService::DeleteUnprompted;
         QVERIFY(service.start());
@@ -1589,6 +1592,7 @@ private slots:
         const auto deletion = f.invoke({{u"op"_s, u"delete"_s}});
         QTRY_COMPARE(fixture.held.member(), u"Delete"_s);
         const auto searches = fixture.searches;
+        const auto oldKey = fixture.lastSearchedSlot;
         const auto old = f.connection().ref;
         QCOMPARE(f.run({{u"op"_s, u"replace"_s}}), u"opening"_s);
         QTRY_VERIFY(f.connection().ref.id != old.id && f.connection().connected);
@@ -1599,7 +1603,10 @@ private slots:
         QVERIFY(fixture.release({QVariant::fromValue(QDBusObjectPath(u"/"_s))}));
         QTRY_COMPARE(*deletion, u"host-error"_s);
         QTRY_COMPARE(*current, u"secret_denied"_s);
-        QCOMPARE(fixture.searches, searches + 1);
+        QTRY_COMPARE(fixture.searches, searches + 2);
+        const auto searched = fixture.searchedSlots.sliced(searches);
+        QCOMPARE(searched.count(oldKey), 1);
+        QVERIFY(searched.first() != searched.last());
         QCOMPARE(fixture.deletes, 2);
         QCOMPARE(fixture.continuationCalls, 2);
 

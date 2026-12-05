@@ -9,7 +9,8 @@ from threading import Lock, Timer
 state = Path(os.environ["MUZAITEN_EXTENSION_STATE_DIR"])
 extension = sys.argv[1]
 connection = {}
-account = 1
+account_file = state / "account-number"
+account = int(account_file.read_text()) if account_file.exists() else 1
 next_request = 0
 opening = None
 held = {}
@@ -522,6 +523,7 @@ for line in sys.stdin:
     elif kind == "reply" and request == opening:
         if "result" in msg:
             connection = msg["result"]
+            account_file.write_text(str(account))
             send(status("ready"))
             if "resource.fetch" in grants:
                 send(status("ready", capability="resource.fetch"))
