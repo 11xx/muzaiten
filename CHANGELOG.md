@@ -4,6 +4,10 @@
 
 ### Reliability
 
+- Signed managed extensions support per-extension automatic updates. Playback
+  defers installation, new capabilities need approval, and a failed helper
+  launch restores the previous version with its sign-in.
+
 - Incompatible extension helpers stay stopped. The Extensions manager, CLI and
   desktop state identify the missing protocol or host feature. Helpers can opt
   in to speculative prefetch independently of ordinary playback.

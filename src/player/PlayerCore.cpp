@@ -368,6 +368,13 @@ void PlayerCore::attachListenId(const QString &sessionId, const QString &listenI
     m_sessionTracker->attachListenId(sessionId, listenId);
 }
 
+bool PlayerCore::usesExtensionForPlayback(const QString &id) const
+{
+    return (m_resolveRequest && m_activeResolveExtensionId == id)
+        || (m_activeSource.extensionId == id && (m_sessionTracker->hasSession()
+            || m_backend->state() != PlaybackBackend::State::Stopped));
+}
+
 const PlayableSource *PlayerCore::currentServiceArtworkSource() const
 {
     const auto &source = m_activeSource;

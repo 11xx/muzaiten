@@ -278,10 +278,26 @@ ExtensionsDialog::ExtensionsDialog(CoreClient *client, QWidget *parent, QString 
     m_detailStatusPill = new QLabel(m_inspector);
     m_detailStatusPill->setObjectName(QStringLiteral("extensionStatusPill"));
     titleRow->addWidget(m_detailName);
+    m_detailVersion->setTextFormat(Qt::PlainText);
     titleRow->addWidget(m_detailVersion);
     titleRow->addStretch(1);
     titleRow->addWidget(m_detailStatusPill);
     inspLayout->addLayout(titleRow);
+    m_autoUpdate = new QCheckBox(QStringLiteral("Automatically install signed updates when idle"), m_inspector);
+    m_autoUpdate->setObjectName(QStringLiteral("extensionAutoUpdate"));
+    inspLayout->addWidget(m_autoUpdate);
+    connect(m_autoUpdate, &QCheckBox::clicked, this, [this](bool enabled) {
+        if (!selected() || !m_client) return;
+        m_autoUpdate->setEnabled(false);
+        m_client->queryValue(this, [id = selected()->id, enabled](AppCore &core) {
+            auto *host = core.extensionHost();
+            return host ? host->setAutoUpdate(id, enabled) : QJsonObject{{"error", QStringLiteral("Extensions are unavailable.")}};
+        }, [this](Async::Result<QJsonObject> result) {
+            if (result.ok() && !result.value->value("ok").toBool())
+                m_message->setText(result.value->value("error").toString());
+            refresh();
+        });
+    });
 
     // Update Banner (visible only when extension.updateAvailable == true)
     m_updateBanner = new QFrame(m_inspector);
@@ -604,6 +620,12 @@ const ExtensionStatus *ExtensionsDialog::selected() const
 void ExtensionsDialog::updateInspector()
 {
     const ExtensionStatus *ext = selected();
+    m_autoUpdate->setVisible(ext);
+    m_autoUpdate->setEnabled(ext && ext->autoUpdateEligible);
+    m_autoUpdate->setChecked(ext && ext->autoUpdate);
+    m_autoUpdate->setToolTip(ext && ext->autoUpdateEligible
+        ? QStringLiteral("Takes effect while online extension checks are on")
+        : QStringLiteral("Requires a signed managed release with an update channel"));
     if (!ext) {
         m_detailName->setText(m_extensions.isEmpty() ? QStringLiteral("No extensions installed") : QStringLiteral("Select an extension"));
         m_detailVersion->clear();
@@ -620,6 +642,9 @@ void ExtensionsDialog::updateInspector()
     QString releaseLabel = QStringLiteral("v%1 · %2 · %3").arg(ext->version, ext->releaseTrust,
         ext->releaseSource == QStringLiteral("local") ? QStringLiteral("Locally managed") : QStringLiteral("Managed"));
     if (!ext->remoteVersion.isEmpty()) releaseLabel += QStringLiteral(" · Update available: %1").arg(ext->remoteVersion);
+    if (!ext->autoUpdateReason.isEmpty()) releaseLabel += QStringLiteral(" · ") + ext->autoUpdateReason;
+    if (!ext->failedVersion.isEmpty())
+        releaseLabel += QStringLiteral(" · Rolled back %1 (%2)").arg(ext->failedVersion, ext->rollbackReason);
     if (!ext->releaseHold.isEmpty()) releaseLabel += QStringLiteral(" · ") + ext->releaseHold;
     m_detailVersion->setText(releaseLabel);
     m_detailStatusPill->setText(friendlyStatusLabel(*ext));
@@ -639,6 +664,11 @@ void ExtensionsDialog::updateInspector()
             m_updateCaps->setText(QStringLiteral("New capabilities available: %1").arg(names.join(QStringLiteral(", "))));
         }
         m_updateBtn->setText(ext->hasMigratableSession ? QStringLiteral("&Update and keep session") : QStringLiteral("&Approve update"));
+        m_updateBanner->show();
+    } else if (!ext->reviewDigest.isEmpty()) {
+        m_updateSummary->setText(QStringLiteral("Review signed release %1").arg(ext->remoteVersion));
+        m_updateCaps->setText(ext->autoUpdateReason);
+        m_updateBtn->setText(QStringLiteral("&Install reviewed release"));
         m_updateBanner->show();
     } else {
         m_updateBanner->hide();
@@ -753,7 +783,7 @@ void ExtensionsDialog::updateActions()
     m_vaultToggle->setChecked(m_vaultExpandedManually);
     m_vaultToggle->setText(showVault ? QStringLiteral("Vault options ▴") : QStringLiteral("Vault options ▾"));
 
-    m_updateBtn->setEnabled(extension && extension->updateAvailable && !m_mutating);
+    m_updateBtn->setEnabled(extension && (extension->updateAvailable || (!extension->reviewDigest.isEmpty() && m_onlineChecks->isChecked())) && !m_mutating);
 
     const bool canOpen = extension && enabled && !m_mutating && !extension->updateAvailable
         && extension->granted.contains(QStringLiteral("catalogue"))
@@ -977,6 +1007,25 @@ void ExtensionsDialog::approveSelectedUpdate()
     const auto *entry = selected();
     if (!entry || !m_client || m_mutating) return;
     const ExtensionStatus extension = *entry;
+
+    if (!extension.updateAvailable && !extension.reviewDigest.isEmpty()) {
+        m_mutating = true;
+        updateActions();
+        const auto complete = [dialog = QPointer<ExtensionsDialog>(this)](QJsonObject result) {
+            QMetaObject::invokeMethod(QCoreApplication::instance(), [dialog, result] {
+                if (!dialog) return;
+                dialog->m_mutating = false;
+                if (!result.value("ok").toBool()) dialog->m_message->setText(result.value("error").toString());
+                dialog->refresh();
+            });
+        };
+        m_client->post([id = extension.id, digest = extension.reviewDigest, complete](AppCore &core) {
+            if (auto *host = core.extensionHost())
+                host->releaseCommand(QStringLiteral("download"), {{"id", id}, {"expected_digest", digest}}, complete);
+            else complete({{"error", QStringLiteral("Extensions are unavailable.")}});
+        });
+        return;
+    }
 
     QStringList grants = extension.previousOptionalGrants;
     for (const auto &cap : extension.availableOptional) {

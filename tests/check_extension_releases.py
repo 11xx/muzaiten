@@ -15,9 +15,10 @@ import tempfile
 import threading
 from urllib.parse import urlsplit
 
-channels = "--channels" in sys.argv
+automatic = "--automatic" in sys.argv
+channels = automatic or "--channels" in sys.argv
 shipping = "--shipping" in sys.argv
-sys.argv = [arg for arg in sys.argv if arg not in ("--channels", "--shipping")]
+sys.argv = [arg for arg in sys.argv if arg not in ("--channels", "--shipping", "--automatic")]
 sys.path.insert(0, str(Path.cwd() / "tests"))
 from check_desktop_control import LegacyCutover, build, ctl, desktop, quit_and_verify, tests
 from check_extension_update import wait_for
@@ -98,13 +99,22 @@ def check(case, root):
     other = Publisher(root / "successor")
     ext = "example.release"
 
-    def package(v, trust, pub=None, minimum="1", rotation=None, repository="owner/fixture"):
-        manifest = dict(manifest_version=1, protocol_versions=[1], id=ext, name="Release fixture",
+    def package(v, trust, pub=None, minimum="1", rotation=None, repository="owner/fixture", extra=(),
+                protocol=1, bad_hello=False):
+        manifest = dict(manifest_version=1, protocol_versions=[protocol], id=ext, name="Release fixture",
                         version=v, publisher="Fixture", executable="helper", release_repository=repository,
                         args=[ext, v, "--bootstrap-slot", "credential", "--trace", str(trace)],
                         capabilities=["connections", "actions"], optional_capabilities=["secrets"],
                         secret_slots=["credential"], actions=[dict(id="fixture", label="Fixture",
                         placement="extensions-menu", input="text")])
+        if automatic:
+            manifest["args"] += ["--audio-seconds", "30"]
+            manifest["capabilities"].append("media.resolve")
+        if bad_hello:
+            manifest["optional_capabilities"] = []
+            del manifest["secret_slots"]
+            manifest["args"][1] = "wrong-version"
+        manifest["optional_capabilities"].extend(extra)
         for file in src.glob("*.extension.json"):
             file.unlink()
         (src / (ext + ".extension.json")).write_text(json.dumps(manifest))
@@ -141,6 +151,79 @@ def check(case, root):
         ctl(env, "extensions", "invoke", ext, "fixture", json.dumps(args))
         wait_for(lambda: any(e.get("tag") == tag and e.get("matches") for e in events()))
 
+    def checked():
+        result = subprocess.run([str(build / "muzaiten"), "--json", "extensions", "check-updates", ext],
+                                env=env, text=True, capture_output=True)
+        if result.returncode:
+            assert "busy" in result.stdout, result
+            return False
+        return True
+
+    def check_automatic(host):
+        nonlocal ext
+        package("4", "third-party", signer, extra=["work.status"])
+        wait_for(checked)
+        wait_for(lambda: "work.status" in status()["auto_update_reason"])
+        assert status()["version"] == "3"
+        target, meta, sig = package("5", "third-party", other, rotation=signer.sign(other.key))
+        refused = ctl(env, "extensions", "check-updates", ext, success=False)
+        assert "WARNING" in refused["error"] and "WARNING" in status()["auto_update_reason"]
+        assert status()["publisher_fingerprint"] == signer.fp
+        package("6", "third-party", signer, minimum="9999")
+        wait_for(checked)
+        assert status()["release_hold"] == "Update Muzaiten to ≥ 9999 first" and status()["version"] == "3"
+        package("7", "third-party", signer, protocol=2)
+        wait_for(checked)
+        wait_for(lambda: bool(status()["auto_update_reason"]))
+        assert status()["version"] == "3"
+        attempt = ctl(env, "play-extension", ext, "test-audio")["correlation"]
+        timing = ctl(env, "playback-timing", "--correlation", attempt, "--wait", "first-audio-rendered", "--timeout", "10000")
+        assert any(row["ok"] and row["stage"] == "first-audio-rendered" for row in timing["plays"][0]["rows"]), timing
+        package("8", "third-party", signer)
+        wait_for(checked)
+        assert status()["version"] == "3" and "Deferred" in status()["auto_update_reason"]
+        ctl(env, "stop")
+        wait_for(lambda: status()["version"] == "8" and connection())
+        secret("after-idle")
+        before = status()
+        active = case.data / "managed-extensions" / ext / "active.json"
+        before_record = json.loads(active.read_bytes())
+        package("9", "third-party", signer, bad_hello=True)
+        wait_for(checked)
+        wait_for(lambda: status()["failed_version"] == "9" and connection())
+        rolled = status()
+        assert rolled["version"] == "8" and rolled["rollback_reason"] == "handshake_failed", rolled
+        after_record = json.loads(active.read_bytes())
+        assert after_record["approved_files"] == before_record["approved_files"]
+        assert after_record["directory"] == before_record["directory"] and rolled["approved_version"] == "8"
+        assert rolled["granted"] == before["granted"] and connection()["connection"] == first["connection"]
+        secret("after-rollback")
+        downloads = sum(path.endswith(".tar") for path, _ in requests)
+        wait_for(checked)
+        assert sum(path.endswith(".tar") for path, _ in requests) == downloads
+        quit_and_verify(env, host)
+        with desktop(env, root / "rollback-restart.log") as restarted:
+            ctl(env, "startup", "--wait", "runtime_ready", "--timeout", "15000")
+            wait_for(checked)
+            assert status()["auto_update"] and status()["failed_version"] == "9" and status()["version"] == "8"
+            assert sum(path.endswith(".tar") for path, _ in requests) == downloads
+            ext = "example.release"
+            ctl(env, "extensions", "enable", ext, "--grant", "secrets")
+            ctl(env, "extensions", "auto-update", ext, "on")
+            wait_for(checked)
+            release_dir = case.data / "managed-extensions" / ext
+            record = json.loads((release_dir / "active.json").read_bytes())
+            manifest_path = release_dir / record["directory"] / (ext + ".extension.json")
+            old_manifest = json.loads(manifest_path.read_bytes())
+            old_manifest["protocol_versions"] = [2]
+            manifest_path.write_text(json.dumps(old_manifest))
+            package("2", "first-party", signer)
+            refusal = ctl(env, "extensions", "update", ext, success=False)
+            assert "unsupported_protocol" in refusal["error"]
+            wait_for(lambda: status()["version"] == "2" and status()["approved_version"] == "2")
+            assert status()["trust"] == "first-party" and status()["state"] != "needs-update"
+            quit_and_verify(env, restarted)
+
     with server(assets) as (origin, requests):
         directory = root / "local"
         directory.mkdir()
@@ -151,6 +234,9 @@ def check(case, root):
         (directory / "example.local.extension.json").write_text(json.dumps(local_manifest))
         env = dict(case.selected(), MUZAITEN_EXTENSIONS_PATH=str(directory), MUZAITEN_FIXTURE_RELEASE_ORIGIN=origin,
                    MUZAITEN_FIXTURE_INTERRUPT_VERSION="60")
+        if automatic:
+            env["MUZAITEN_AUDIO_SINK"] = "fakesink"
+            env.pop("MUZAITEN_DEMO_SILENT_AUDIO", None)
         if channels or shipping:
             env.update(MUZAITEN_FIXTURE_CERTIFICATE=base64.b64encode(signer.key.read_bytes()).decode(),
                        MUZAITEN_FIXTURE_FINGERPRINT=signer.fp)
@@ -181,11 +267,23 @@ def check(case, root):
             plain = subprocess.check_output([build / "muzaiten", "extensions", "status", ext], env=env, text=True)
             assert "Managed, Unverified" in plain, plain
 
+            if automatic:
+                for identifier, reason in (("example.unverified", "signed update channel"), ("example.local", "locally managed")):
+                    refused = ctl(env, "extensions", "auto-update", identifier, "on", success=False)
+                    assert reason in refused["error"], refused
+                    assert not ctl(env, "extensions", "status", identifier)["extensions"][0]["auto_update"]
+
             ext = "example.publisher"
             target, meta, sig = package("1", "third-party", signer)
             install(target, sig, problem=signer.fp)
             install(target, sig, "--confirm-key", signer.fp)
             assert status()["publisher_fingerprint"] == signer.fp
+            if automatic:
+                ctl(env, "extensions", "auto-update", ext, "on")
+                assert status()["auto_update"] and not ctl(env, "extensions", "status")["online_checks"]
+                ctl(env, "extensions", "check-updates", ext, success=False)
+                assert not requests and status()["version"] == "1"
+                ctl(env, "extensions", "auto-update", ext, "off")
             target, meta, sig = package("2", "third-party", signer)
             archive, metadata, signature = target.read_bytes(), meta.read_bytes(), sig.read_bytes()
             sig.write_bytes(b"invalid fixture signature")
@@ -248,15 +346,13 @@ def check(case, root):
                 ctl(env, "extensions", "online-checks", "on")
                 wait_for(lambda: status()["remote_version"] == "3")
                 assert status()["version"] == "2" and connection()["generation"] == first["generation"]
-                def checked():
-                    result = subprocess.run([str(build / "muzaiten"), "--json", "extensions", "check-updates", ext],
-                                            env=env, text=True, capture_output=True)
-                    if result.returncode:
-                        assert "busy" in result.stdout, result
-                        return False
-                    return True
                 wait_for(checked)
-                ctl(env, "extensions", "install-update", ext)
+                if automatic:
+                    assert status()["auto_update"] is False
+                    ctl(env, "extensions", "auto-update", ext, "on")
+                    wait_for(lambda: status()["version"] == "3" and not status()["update_available"])
+                else:
+                    ctl(env, "extensions", "install-update", ext)
                 updated = wait_for(lambda: (c if (c := connection()) and c["generation"] > first["generation"] else None))
                 assert updated["connection"] == first["connection"]
                 secret("remote")
@@ -265,6 +361,9 @@ def check(case, root):
                 assert "signed update channel" in refused["error"]
                 assert all(set(map(str.lower, headers)) <= {"host", "accept-encoding", "user-agent", "connection"}
                            and "?" not in path for path, headers in requests), requests
+                if automatic:
+                    check_automatic(host)
+                    return
                 target, meta, sig = package("4", "third-party", other, rotation=signer.sign(other.key))
                 rejected = ctl(env, "extensions", "check-updates", ext, success=False)
                 assert "WARNING" in rejected["error"]

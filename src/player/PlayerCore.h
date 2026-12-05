@@ -104,6 +104,7 @@ public:
     quint64 queueRevision() const { return m_queueRevision; }
     QString currentPlaybackSessionId() const;
     std::optional<PlaybackReportScope> admittedReportScope(const Track &track) const;
+    bool usesExtensionForPlayback(const QString &id) const;
     const PlayableSource &activeSource() const { return m_activeSource; }
     const PlayableSource *currentServiceArtworkSource() const;
     void attachListenId(const QString &sessionId, const QString &listenId);

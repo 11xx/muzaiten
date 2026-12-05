@@ -21,6 +21,8 @@
 #include "musicdata/ReaderRules.h"
 #include "player/PlaybackSessionEvent.h"
 #include "player/PlayerCore.h"
+#include "playback/PlaybackBackend.h"
+#include <QScopeGuard>
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -290,6 +292,8 @@ public:
         };
         QHash<QString, MediaLease> leases;
         QSet<Async::RequestId> speculativeResolves;
+        QSet<Async::RequestId> mediaResolves;
+        bool checkingLaunch = false;
         QHash<Async::RequestId, QString> pendingLeaseResolves;
         struct ReadReservation {
             QString account;
@@ -407,6 +411,8 @@ public:
     ExtensionReleaseStore releases;
     QTimer releaseTimer;
     bool releaseBusy = false;
+    QSet<QString> pendingChecks, pendingUpdates, incompatibleChecked;
+    QTimer autoDispatch;
     Timing timing;
     SettingsStore &settings;
     ExtensionOutbox outbox;
@@ -580,6 +586,8 @@ public:
             releaseTimer.start((23 * 60 + QRandomGenerator::global()->bounded(121)) * 60000);
             q->releaseCommand(u"check"_s, {}, [](const auto &) {});
         });
+        autoDispatch.setSingleShot(true);
+        QObject::connect(&autoDispatch, &QTimer::timeout, q, [this] { dispatchAutoUpdate(); });
         checkingFingerprints = !approvedPaths.isEmpty();
         refreshServiceRouting(false);
         secrets.changed = [this] { emit q->extensionsChanged(); };
@@ -607,7 +615,175 @@ public:
         }
         QObject::connect(q, &ExtensionHost::extensionsChanged, q, [this] {
             for (const auto &route : catalogueRoutes.keys()) advanceCatalogueRoute(route);
+            if (!releases.records().isEmpty() && q->onlineReleaseChecks()) {
+                for (const auto &[id, entry] : entries) {
+                    if (!q->needsCompatibilityReleaseCheck(id, true) || !autoEnabled(id)) incompatibleChecked.remove(id);
+                    else if (!incompatibleChecked.contains(id)) {
+                        incompatibleChecked.insert(id);
+                        pendingChecks.insert(id);
+                    }
+                }
+                scheduleAutoUpdate();
+            }
         }, Qt::QueuedConnection);
+    }
+    bool autoEnabled(const QString &id) const
+    {
+        return settings.setting(u"extensions/auto-update/"_s + id) == u"1";
+    }
+    bool mediaBusy(const Entry &entry) const
+    {
+        return !entry.mediaResolves.isEmpty() || !entry.leases.isEmpty() || !entry.readReservations.isEmpty()
+            || (player && player->usesExtensionForPlayback(entry.manifest.status.id));
+    }
+    void scheduleAutoUpdate()
+    {
+        if (!releaseBusy && (!pendingChecks.isEmpty() || !pendingUpdates.isEmpty()) && !autoDispatch.isActive())
+            autoDispatch.start(0);
+    }
+    void dispatchAutoUpdate()
+    {
+        if (releaseBusy || shuttingDown || !q->onlineReleaseChecks() || !initialized || !backlogsLoaded) return;
+        QString id, operation;
+        if (!pendingChecks.isEmpty()) {
+            id = *pendingChecks.begin();
+            pendingChecks.remove(id);
+            operation = u"check"_s;
+        } else {
+            for (const auto &candidate : std::as_const(pendingUpdates)) {
+                auto *entry = find(candidate);
+                if (entry && !mediaBusy(*entry) && !entry->opening && !entry->updating && !entry->removing) {
+                    id = candidate;
+                    break;
+                }
+            }
+            if (id.isEmpty()) return;
+            pendingUpdates.remove(id);
+            operation = u"automatic"_s;
+        }
+        if (!autoEnabled(id)) return scheduleAutoUpdate();
+        q->releaseCommand(operation, {{"id", id}}, [this](const auto &) { scheduleAutoUpdate(); });
+    }
+    void finishLaunch(const QString &id)
+    {
+        auto record = releases.records().value(id).toObject();
+        if (!record.contains("probation")) return;
+        record.remove("probation");
+        if (!releases.save(id, record)) {
+            emit q->notice(u"Could not confirm the updated extension"_s, 12000);
+            return;
+        }
+        find(id)->checkingLaunch = false;
+    }
+    void checkLaunch(const QString &id, const QDeadlineTimer &deadline)
+    {
+        auto *entry = find(id);
+        if (deadline.hasExpired()) return rollbackRelease(id, u"handshake_timeout"_s);
+        entry->checkingLaunch = true;
+        const auto directory = releases.records().value(id).toObject().value("directory");
+        QTimer::singleShot(std::chrono::milliseconds(deadline.remainingTime()), q, [this, id, directory] {
+            if (!shuttingDown && find(id)->checkingLaunch && releases.records().value(id).toObject().value("directory") == directory)
+                rollbackRelease(id, u"handshake_timeout"_s);
+        });
+        const auto *row = currentConnection(*entry);
+        if (!start(*entry, row ? std::optional(row->status.ref) : std::nullopt)) {
+            rollbackRelease(id, entry->manifest.status.state == ExtensionStatus::State::NeedsUpdate
+                ? u"compatibility_failed"_s : u"launch_failed"_s);
+        } else if (entry->process->ready()) finishLaunch(id);
+    }
+    void rollbackRelease(const QString &id, const QString &code)
+    {
+        auto *entry = find(id);
+        auto record = releases.records().value(id).toObject();
+        const auto probation = record.value("probation").toObject();
+        entry->checkingLaunch = false;
+        if (!probation.isEmpty()) {
+            auto previous = probation.value("record").toObject();
+            previous.insert("previous", record.value("directory"));
+            previous.insert("previous_digest", record.value("installed_digest"));
+            previous.insert("highest", record.value("highest"));
+            previous.insert("highest_digest", record.value("highest_digest"));
+            previous.insert("failed_version", record.value("version"));
+            previous.insert("rollback_reason", code);
+            previous.insert("restore_approval", probation.value("approval"));
+            previous.insert("restore_from", record.value("approved_files"));
+            previous.remove("auto_reason");
+            previous.remove("review_digest");
+            previous.remove("migrate_from");
+            if (!releases.save(id, previous)) {
+                emit q->notice(u"Could not reactivate the previous extension release"_s, 12000);
+                return;
+            }
+            record = std::move(previous);
+        }
+        if (!record.contains("restore_approval")) return;
+        const auto saved = record.value("restore_approval").toString();
+        const auto approval = readApproval(saved);
+        auto previous = ExtensionManifestReader::read(releases.manifest(id, record));
+        const bool incompatible = previous.status.state == ExtensionStatus::State::NeedsUpdate;
+        if ((!incompatible && (!previous.valid || previous.fingerprint != approval.fingerprint))
+            || approval.fingerprint != record.value("approved_files").toString().toLatin1()) {
+            emit q->notice(u"Previous extension files do not match their approval"_s, 12000);
+            return;
+        }
+        entry->updating = true;
+        entry->enabled = false;
+        invalidateSecretBinding(*entry);
+        invalidateCatalogue(*entry, u"extension_unavailable"_s);
+        clearCheckedProvenance(*entry);
+        invalidateSignIn(*entry);
+        replaceProcess(*entry, u"Restoring the previous extension release"_s);
+        clearBinding(*entry);
+        previous.status.outboxBacklog = entry->manifest.status.outboxBacklog;
+        previous.status.oldestUnackedMs = entry->manifest.status.oldestUnackedMs;
+        entry->manifest = std::move(previous);
+        auto restored = [this, id, saved, approval, record](QString problem) mutable {
+            auto *e = find(id);
+            if (!problem.isEmpty() || !settings.setSetting(approvalKey(id), saved)) {
+                emit q->notice(u"Could not restore the extension connection approval"_s, 12000);
+                return;
+            }
+            e->approval = approval;
+            e->enabled = approval.enabled && e->manifest.valid;
+            e->manifest.status.granted = grantFor(e->manifest, approval);
+            if (e->enabled) e->manifest.status.state = ExtensionStatus::State::Stopped;
+            e->updating = false;
+            e->blocked = false;
+            e->retryAt = 0;
+            e->crashes.clear();
+            e->opening.reset();
+            e->reopenRejected = false;
+            e->allowAfterRemoval = false;
+            record.remove("restore_approval");
+            record.remove("restore_from");
+            if (!releases.save(id, record)) {
+                emit q->notice(u"Could not confirm extension rollback"_s, 12000);
+                return;
+            }
+            const auto *row = currentConnection(*e);
+            if (e->enabled && row) start(*e, row->status.ref);
+            emit q->extensionsChanged();
+            scheduleWakes();
+        };
+        const auto *row = currentConnection(*entry);
+        if (!row || row->fingerprint == approval.fingerprint) {
+            restored({});
+            return;
+        }
+        if (row->fingerprint != record.value("restore_from").toString().toLatin1()) {
+            emit q->notice(u"Saved connection does not match the failed release"_s, 12000);
+            return;
+        }
+        ExtensionConnectionOperation op;
+        op.kind = ExtensionConnectionOperation::Kind::MigrateFingerprint;
+        op.extension = id;
+        op.fingerprint = row->fingerprint;
+        op.newFingerprint = approval.fingerprint;
+        op.ref = row->status.ref;
+        outbox.connections(std::move(op), [this, id, restored](auto rows, QString problem) mutable {
+            if (problem.isEmpty()) find(id)->connections = std::move(rows);
+            restored(problem);
+        });
     }
     void resumeReleaseApprovals()
     {
@@ -615,6 +791,10 @@ public:
         // leave either side committed; the migrating update accepts either connection fingerprint.
         for (const auto &[id, entry] : entries) {
             const auto record = releases.records().value(id).toObject();
+            if (record.contains("probation") || record.contains("restore_approval")) {
+                rollbackRelease(id, u"launch_interrupted"_s);
+                continue;
+            }
             const auto previous = record.value("migrate_from").toString().toLatin1();
             if (previous.isEmpty() || !entry.approval.enabled || previous != entry.approval.fingerprint
                 || !entry.manifest.valid || entry.manifest.fingerprint != record.value("approved_files").toString().toLatin1()
@@ -1140,6 +1320,7 @@ public:
     void endRead(const QString &extensionId, quint64 reservation)
     {
         if (auto *entry = find(extensionId)) entry->readReservations.remove(reservation);
+        scheduleAutoUpdate();
     }
     void sendLeaseRelease(Entry &entry, const MediaLease &lease)
     {
@@ -1173,6 +1354,7 @@ public:
                 && (it->connectionId != lease.connectionId || it->connectionGeneration != lease.connectionGeneration))
                 return;
             entry->leases.erase(it);
+            scheduleAutoUpdate();
         }
         if (!entry->enabled && !shuttingDown) return;
         if (scopedConnections) {
@@ -1885,7 +2067,7 @@ public:
     bool removeConnection(Entry &entry, const ExtensionConnectionRef &ref)
     {
         const auto *row = currentConnection(entry);
-        if (!row || row->status.ref != ref || entry.opening || entry.updating || entry.removing || !initialized || shuttingDown) return false;
+        if (!row || row->status.ref != ref || entry.opening || entry.updating || entry.checkingLaunch || entry.removing || !initialized || shuttingDown) return false;
         entry.removing = true;
         failPendingScoped(entry, QStringLiteral("stale_connection"), QStringLiteral("Extension connection was removed"));
         failPendingTrackThumbs(entry.manifest.status.id);
@@ -2034,7 +2216,7 @@ public:
     }
     bool eligible(Entry &entry)
     {
-        return entry.enabled && entry.manifest.valid && !entry.blocked && !shuttingDown
+        return !entry.updating && entry.enabled && entry.manifest.valid && !entry.blocked && !shuttingDown
             && entry.manifest.status.state != ExtensionStatus::State::NeedsApproval
             && entry.manifest.status.state != ExtensionStatus::State::Refused
             && entry.retryAt <= now();
@@ -2113,6 +2295,7 @@ public:
         process->becameReady = [this, id, generation] {
             auto *current = find(id);
             if (!current || current->generation != generation) return;
+            if (current->checkingLaunch) finishLaunch(id);
             current->manifest.status.state = ExtensionStatus::State::Ready;
             current->manifest.status.message.clear();
             current->idleSince = now();
@@ -2123,6 +2306,15 @@ public:
         process->stopped = [this, id, generation](QString reason, bool crashed) {
             auto *current = find(id);
             if (!current || current->generation != generation) return;
+            if (current->checkingLaunch && !shuttingDown) {
+                QString code = u"handshake_failed"_s;
+                if (reason == u"extension_failed_to_start") code = u"launch_failed"_s;
+                if (reason == u"extension_hello_timeout") code = u"handshake_timeout"_s;
+                QTimer::singleShot(0, q, [this, id, generation, code] {
+                    auto *failed = find(id);
+                    if (failed && failed->checkingLaunch && failed->generation == generation) rollbackRelease(id, code);
+                });
+            }
             current->fetching = false;
             current->opening.reset();
             invalidateCatalogue(*current, reason == u"extension_protocol_error"_s
@@ -2279,10 +2471,13 @@ public:
         if (media) {
             if (entry->manifest.status.granted.contains(QStringLiteral("lease")))
                 entry->pendingLeaseResolves.insert(requestId, account);
+            entry->mediaResolves.insert(requestId);
             auto original = std::move(done);
             done = [this, id, requestId, speculative, account = entry->speculativeAccount,
                     callback = std::move(original)](Async::Result<QJsonObject> result) mutable {
                 if (auto *current = find(id)) {
+                    current->mediaResolves.remove(requestId);
+                    scheduleAutoUpdate();
                     current->pendingLeaseResolves.remove(requestId);
                     current->speculativeResolves.remove(requestId);
                     if (speculative && current->speculativeAccount == account
@@ -3637,6 +3832,13 @@ QVector<ExtensionStatus> ExtensionHost::extensionStatuses(const QString &filter,
             const auto trust = release.value("trust").toString();
             if (trust == u"first-party" || trust == u"third-party") status.releaseTrust = trust;
             status.publisherFingerprint = release.value("fingerprint").toString();
+            status.autoUpdateEligible = !status.publisherFingerprint.isEmpty() && !release.value("repository").toString().isEmpty()
+                && (trust == u"first-party" || trust == u"third-party");
+            status.autoUpdate = status.autoUpdateEligible && d->autoEnabled(id);
+            status.autoUpdateReason = release.value("auto_reason").toString();
+            status.reviewDigest = release.value("review_digest").toString();
+            status.failedVersion = release.value("failed_version").toString();
+            status.rollbackReason = release.value("rollback_reason").toString();
             const auto available = release.value("available").toObject();
             status.remoteVersion = available.value("version").toString();
             status.releaseHold = available.value("hold").toString();
@@ -3808,7 +4010,7 @@ bool ExtensionHost::setEnabledForFingerprint(const QString &id, bool enabled, bo
     auto *entry = d->find(id);
     if (!entry || d->shuttingDown) { d->error = QStringLiteral("Extension is unavailable"); return false; }
     if (!d->initialized || !d->backlogsLoaded) { d->error = QStringLiteral("Extension report storage is not ready"); return false; }
-    if (entry->updating) { d->error = QStringLiteral("An extension update is in progress"); return false; }
+    if (entry->updating || entry->checkingLaunch) { d->error = QStringLiteral("An extension update is in progress"); return false; }
     if (!enabled && (entry->manifest.status.outboxBacklog > 0 || entry->pendingWrites > 0 || !entry->delivered.isEmpty()) && !acknowledgeBacklog) {
         d->error = QStringLiteral("Disabling retains pending reports; acknowledge the backlog explicitly"); return false;
     }
@@ -3950,12 +4152,33 @@ bool ExtensionHost::onlineReleaseChecks() const
     return d->settings.setting(u"extensions/online-release-checks"_s) == u"1";
 }
 
+QJsonObject ExtensionHost::setAutoUpdate(const QString &id, bool enabled)
+{
+    const auto statuses = extensionStatuses(id, false);
+    if (id.isEmpty() || statuses.size() != 1) return failure(u"Unknown extension"_s);
+    const auto &status = statuses.first();
+    if (status.releaseSource != u"managed") return failure(u"Extension is locally managed"_s);
+    if (!status.autoUpdateEligible) return failure(u"Auto-update requires a signed update channel"_s);
+    if (!d->settings.setSetting(u"extensions/auto-update/"_s + id, enabled ? u"1"_s : u"0"_s))
+        return failure(u"Could not save the auto-update setting"_s);
+    if (enabled && onlineReleaseChecks()) d->pendingChecks.insert(id);
+    else {
+        d->pendingChecks.remove(id);
+        d->pendingUpdates.remove(id);
+    }
+    emit extensionsChanged();
+    return {{"ok", true}, {"id", id}, {"auto_update", enabled}};
+}
+
 bool ExtensionHost::setOnlineReleaseChecks(bool enabled)
 {
     if (!d->settings.setSetting(u"extensions/online-release-checks"_s, enabled ? u"1"_s : u"0"_s)) return false;
     if (enabled) d->releaseTimer.start(0);
     else {
         d->releaseTimer.stop();
+        d->pendingUpdates.clear();
+        d->pendingChecks.clear();
+        d->incompatibleChecked.clear();
         d->releases.cancelDownload();
     }
     emit extensionsChanged();
@@ -3975,10 +4198,14 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
     const auto selected = args.value("id").toString();
     for (const auto &[id, entry] : d->entries) {
         const auto record = d->releases.records().value(id).toObject();
-        const bool managed = !record.isEmpty() && entry.manifest.valid
+        const bool managed = !record.isEmpty() && (entry.manifest.valid || entry.manifest.status.state == ExtensionStatus::State::NeedsUpdate)
             && entry.manifest.path == d->releases.manifest(id, record);
         if (!managed) local.append(id);
         if (!remote || (!selected.isEmpty() && selected != id)) continue;
+        if (record.contains("probation") || record.contains("restore_approval")) {
+            if (id == selected) return done(failure(u"Extension activation in progress"_s));
+            continue;
+        }
         if (!managed || record.value("trust").toString() == u"unsigned" || record.value("repository").toString().isEmpty()) {
             if (id == selected) return done(failure(managed ? u"Release needs a signed update channel"_s : u"Extension is locally managed"_s));
             continue;
@@ -3994,39 +4221,112 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
     *next = [this, operation, args, ids, local, weak, done, errors = QStringList{}]() mutable {
         if (ids.isEmpty() || d->shuttingDown || (operation != u"install" && !onlineReleaseChecks())) {
             d->releaseBusy = false;
+            d->scheduleAutoUpdate();
             if (!errors.isEmpty()) return done(failure(errors.join(u"\n"_s)));
             return done(handleIpc(u"extensions-status"_s, args));
         }
         const auto id = ids.takeFirst();
+        if (operation == u"check") {
+            d->pendingChecks.remove(id);
+            if (needsCompatibilityReleaseCheck(id, d->autoEnabled(id))) d->incompatibleChecked.insert(id);
+        }
         auto choices = args;
         choices.insert("id", id);
         const auto continuation = weak.lock();
-        d->releases.prepare(this, operation, choices, local,
-            [this, operation, continuation, &errors, done](QJsonObject result) {
+        const bool automatic = operation == u"automatic";
+        d->releases.prepare(this, automatic ? u"download"_s : operation, choices, local,
+            [this, id, choices, automatic, operation, continuation, &errors, done](QJsonObject result) {
                 const auto failed = [&](QString message) {
                     errors.append(std::move(message));
                     (*continuation)();
                 };
-                if (d->shuttingDown || (operation != u"install" && !onlineReleaseChecks()))
-                    return failed(u"Release operation canceled"_s);
-                if (result.contains("error")) return failed(result.value("error").toString());
+                const auto staged = result.value("record").toObject();
                 const auto ext = result.value("id").toString();
+                const auto path = d->releases.manifest(ext, staged);
+                const auto discardInactive = qScopeGuard([&] {
+                    if (path.isEmpty()) return;
+                    const auto active = d->releases.records().value(ext).toObject();
+                    if (active.value("directory") != staged.value("directory") && active.value("previous") != staged.value("directory"))
+                        QDir(QFileInfo(path).absolutePath()).removeRecursively();
+                });
+                if (d->shuttingDown || (operation != u"install" && !onlineReleaseChecks())
+                    || (automatic && !d->autoEnabled(id)))
+                    return failed(u"Release operation canceled"_s);
+                if (result.contains("error")) {
+                    const auto reason = result.value("error").toString();
+                    if (operation != u"install" && d->autoEnabled(id)) {
+                        auto prior = d->releases.records().value(id).toObject();
+                        prior.remove("review_digest");
+                        prior.insert("auto_reason", reason.left(512));
+                        d->releases.save(id, prior);
+                        emit extensionsChanged();
+                    }
+                    return failed(reason);
+                }
                 auto record = d->releases.records().value(ext).toObject();
                 if (result.contains("observed")) {
                     const auto observed = result.value("observed").toObject();
                     for (auto it = observed.begin(); it != observed.end(); ++it) record.insert(it.key(), it.value());
+                    record.remove("auto_reason");
+                    record.remove("review_digest");
+                    const auto available = record.value("available").toObject();
+                    const auto version = available.value("version").toString();
+                    if (operation == u"check" && d->autoEnabled(ext) && !version.isEmpty()
+                        && available.value("hold").toString().isEmpty() && version != record.value("failed_version").toString()) {
+                        d->pendingUpdates.insert(ext);
+                        if (d->mediaBusy(*d->find(ext))) record.insert("auto_reason", u"Deferred until playback is idle"_s);
+                    } else d->pendingUpdates.remove(ext);
                     if (!d->releases.save(ext, record)) return failed(u"Could not save the release observation"_s);
                     emit extensionsChanged();
                     if (result.contains("hold")) return failed(result.value("hold").toString());
                     return (*continuation)();
                 }
-                record = result.value("record").toObject();
-                const auto path = d->releases.manifest(ext, record);
+                const auto prior = record;
+                if ((automatic && staged.value("installed_digest") != prior.value("highest_digest"))
+                    || (choices.contains("expected_digest") && staged.value("installed_digest") != choices.value("expected_digest")))
+                    return failed(u"Release changed. Check for updates again."_s);
+                auto *entry = d->find(ext);
+                if (prior.contains("probation") || prior.contains("restore_approval"))
+                    return failed(u"Extension activation in progress"_s);
+                record = staged;
                 auto manifest = ExtensionManifestReader::read(path);
+                if (automatic) {
+                    QString hold, reviewDigest;
+                    if (!entry || !entry->approval.enabled || entry->approval.fingerprint.isEmpty()
+                        || entry->approval.fingerprint != prior.value("approved_files").toString().toLatin1())
+                        hold = u"Explicit extension approval required"_s;
+                    else if (prior.value("fingerprint") != record.value("fingerprint") || prior.value("trust") != record.value("trust"))
+                        hold = u"Publisher key changed. Confirm the new fingerprint explicitly."_s;
+                    else if (prior.value("failed_version") == record.value("version"))
+                        hold = u"Previous automatic activation failed"_s;
+                    else if (manifest.status.state == ExtensionStatus::State::NeedsUpdate)
+                        hold = manifest.status.compatibilityMessage();
+                    else if (!manifest.valid) hold = u"Invalid staged extension manifest"_s;
+                    else {
+                        auto added = manifest.status.capabilities + manifest.status.optionalCapabilities;
+                        for (const auto &granted : entry->approval.capabilities) added.removeAll(granted);
+                        if (!added.isEmpty()) {
+                            hold = u"Approve new capabilities: "_s + added.join(u", "_s);
+                            reviewDigest = record.value("installed_digest").toString();
+                        }
+                        else if (d->mediaBusy(*entry) || entry->opening || entry->removing || entry->updating) {
+                            d->pendingUpdates.insert(ext);
+                            hold = u"Deferred until the extension is idle"_s;
+                        }
+                    }
+                    if (!hold.isEmpty()) {
+                        auto observation = prior;
+                        observation.insert("auto_reason", hold);
+                        if (!reviewDigest.isEmpty()) observation.insert("review_digest", reviewDigest);
+                        if (!d->releases.save(ext, observation)) return failed(u"Could not save the automatic update hold"_s);
+                        emit extensionsChanged();
+                        return (*continuation)();
+                    }
+                    record.insert("probation", QJsonObject{{"record", prior}, {"approval", d->settings.setting(approvalKey(ext))}});
+                }
                 if (path.isEmpty() || !manifest.valid || manifest.status.id != ext
                     || manifest.status.version != record.value("version").toString())
                     return failed(u"Invalid staged extension manifest"_s);
-                auto *entry = d->find(ext);
                 if (!entry && !d->settings.setting(approvalKey(ext)).isEmpty())
                     return failed(u"Extension ID already has a locally managed approval"_s);
                 if (entry && (entry->updating || entry->opening || entry->removing))
@@ -4034,7 +4334,12 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                 record.insert("approved_files", QString::fromLatin1(manifest.fingerprint));
                 if (entry && entry->approval.enabled && !entry->approval.fingerprint.isEmpty())
                     record.insert("migrate_from", QString::fromLatin1(entry->approval.fingerprint));
-                if (!d->releases.save(ext, record)) return failed(u"Could not activate the verified release"_s);
+                const QDeadlineTimer launchDeadline(10000);
+                if (!d->releases.save(ext, record)) {
+                    if (automatic && d->releases.records().value(ext).toObject() == record)
+                        d->rollbackRelease(ext, u"activation_failed"_s);
+                    return failed(u"Could not activate the verified release"_s);
+                }
                 if (!entry) entry = &d->entries[ext];
                 const auto trust = record.value("trust").toString();
                 const QJsonObject receipt{{"ok", true}, {"accepted", true}, {"id", ext}, {"source", "managed"},
@@ -4042,8 +4347,13 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                 // Approval re-reads the verified candidate and rebinds the active account in the outbox transaction.
                 entry->manifest.path = path;
                 if (entry->approval.enabled && !entry->approval.fingerprint.isEmpty()) {
-                    approveUpdate(ext, {}, [this, done, receipt](bool ok, QString reason) {
+                    approveUpdate(ext, {}, [this, ext, automatic, launchDeadline, done, receipt](bool ok, QString reason) {
+                        if (automatic) {
+                            if (ok) d->checkLaunch(ext, launchDeadline);
+                            else d->rollbackRelease(ext, u"approval_failed"_s);
+                        }
                         d->releaseBusy = false;
+                        d->scheduleAutoUpdate();
                         done(ok ? receipt : failure(reason));
                     });
                     return;
@@ -4051,6 +4361,7 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                 entry->manifest = std::move(manifest);
                 emit extensionsChanged();
                 d->releaseBusy = false;
+                d->scheduleAutoUpdate();
                 done(receipt);
             });
     };
@@ -5563,7 +5874,9 @@ void ExtensionHost::cancel(Async::RequestId request) { d->cancel(request); }
 void ExtensionHost::bindPlaybackArtwork(PlayerCore &player)
 {
     d->player = &player;
-    const auto refresh = [this] { d->refreshPlaybackArtwork(); };
+    connect(&player, &PlayerCore::playbackSessionEvent, this, [this] { d->scheduleAutoUpdate(); });
+    connect(player.backend(), &PlaybackBackend::stateChanged, this, [this] { d->scheduleAutoUpdate(); });
+    const auto refresh = [this] { d->refreshPlaybackArtwork(); d->scheduleAutoUpdate(); };
     connect(&player, &PlayerCore::currentTrackChanged, this, refresh);
     connect(&player, &PlayerCore::serviceArtworkSourceChanged, this, refresh);
     connect(&player, &PlayerCore::currentIndexChanged, this, refresh);

@@ -32,7 +32,7 @@ def map_secret_error(code):
     return "unavailable"
 
 
-def ensure_wav(data_dir):
+def ensure_wav(data_dir, seconds):
     wav_path = data_dir / "fixture.wav"
     if not wav_path.exists():
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -40,7 +40,7 @@ def ensure_wav(data_dir):
             handle.setnchannels(1)
             handle.setsampwidth(2)
             handle.setframerate(8000)
-            handle.writeframes(b"\0\0" * 400)
+            handle.writeframes(b"\0\0" * int(8000 * seconds))
     return wav_path
 
 
@@ -49,6 +49,7 @@ def main():
     parser.add_argument("id")
     parser.add_argument("version")
     parser.add_argument("--bootstrap-slot", default="")
+    parser.add_argument("--audio-seconds", type=float, default=0.05)
     parser.add_argument("--trace", default="")
     args = parser.parse_args()
 
@@ -134,7 +135,7 @@ def main():
             if args.bootstrap_slot and "secrets" in granted and bootstrap_error:
                 fail_wire(wire, scope, bootstrap_error)
                 return
-            wav_path = ensure_wav(data_dir)
+            wav_path = ensure_wav(data_dir, args.audio_seconds)
             emit("reply", id=wire, result={
                 **scope,
                 "handle": {

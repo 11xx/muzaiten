@@ -153,7 +153,9 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
     }
     return {{"source", status.releaseSource}, {"trust", status.releaseTrust},
             {"publisher_fingerprint", status.publisherFingerprint}, {"remote_version", status.remoteVersion},
-            {"release_hold", status.releaseHold},
+            {"release_hold", status.releaseHold}, {"auto_update", status.autoUpdate},
+            {"auto_update_eligible", status.autoUpdateEligible}, {"auto_update_reason", status.autoUpdateReason},
+            {"failed_version", status.failedVersion}, {"rollback_reason", status.rollbackReason},
             {QStringLiteral("id"), status.id}, {QStringLiteral("name"), status.name},
             {QStringLiteral("version"), status.version}, {QStringLiteral("publisher"), status.publisher},
             {QStringLiteral("executable"), status.executable},

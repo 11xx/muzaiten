@@ -94,7 +94,8 @@ struct ExtensionSecretStatus {
 };
 struct ExtensionStatus {
     QString releaseSource = QStringLiteral("local"), releaseTrust = QStringLiteral("Unverified");
-    QString publisherFingerprint, remoteVersion, releaseHold;
+    QString publisherFingerprint, remoteVersion, releaseHold, autoUpdateReason, failedVersion, rollbackReason, reviewDigest;
+    bool autoUpdate = false, autoUpdateEligible = false;
     QString id, name, version, publisher, executable;
     QStringList capabilities, optionalCapabilities, availableOptional, granted;
     QVector<ExtensionReadiness> readiness;

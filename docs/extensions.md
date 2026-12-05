@@ -98,6 +98,25 @@ the available version. A release requiring a newer host shows **Update Muzaiten
 to ≥ X first**. Installing a signed update uses the account-preserving approval
 operation. Extension updates affect the helper only.
 
+On an extension’s page, **Automatically install signed updates when idle**
+opts that extension in. This setting defaults to off and requires a verified
+first-party or pinned third-party release with an update channel. While online
+checks are enabled, a compatible release signed by the trusted key can replace
+an approved helper once playback and media resolution for that helper are idle.
+A helper that needs a compatibility update triggers a release check.
+
+New required or optional capabilities outside the current grants need explicit
+review. The extension page shows them before installation. A changed publisher
+key requires fingerprint confirmation. A minimum-host-version hold stays
+visible until the required host version is available.
+
+Automatic activation keeps the previous release and approval until the new
+helper completes its first handshake. A failed launch, incompatible handshake,
+or ten-second launch deadline restores the previous version and grants, including
+the associated sign-in and credentials. If the application exits during this
+window, startup resumes the rollback. Status and the extension page identify
+the failed version and reason. Future automatic checks skip that version.
+
 The profile data directory contains `managed-extensions/<id>/`. An immutable
 directory named for the version and a unique suffix contains each staged
 release. An atomic replacement of `active.json` selects the verified files,

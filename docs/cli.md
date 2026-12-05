@@ -544,6 +544,11 @@ muzaiten extensions disable <id> [--acknowledge-backlog]
 muzaiten extensions invoke <id> <action> [json-object]
 ```
 
+Use `muzaiten extensions auto-update <id> on|off` to choose automatic installation
+for a signed managed extension. The preference defaults to off and takes effect
+while online checks are enabled. `extensions status <id>` shows the preference,
+any update hold, and the version and reason for a rollback.
+
 Online release checks default to off. `check-updates` reports newer signed
 releases and any minimum-version hold. `install-update` downloads and approves
 an update. `install` reads metadata from `<archive>.json`. Status shows the

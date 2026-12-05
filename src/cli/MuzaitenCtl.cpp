@@ -211,6 +211,7 @@ void printUsage()
         "  extensions enable <id> [--grant <capability>]  approve unsandboxed user code\n"
         "  extensions install <archive> [--signature <file>] [--confirm-key <fingerprint>] [--confirm-unsigned]\n"
         "  extensions check-updates [id] | install-update <id> [--confirm-key <fingerprint>]\n"
+        "  extensions auto-update <id> on|off  update a signed managed extension when idle\n"
         "  extensions online-checks on|off  choose whether to check GitHub Releases\n"
         "  extensions update <id> [--grant <capability>]  update and keep the account\n"
         "  extensions disable <id> [--acknowledge-backlog]  retain pending reports\n"
@@ -3298,6 +3299,11 @@ int main(int argc, char **argv) try
         } else if (verb == QLatin1String("check-updates")) {
             if (arguments.size() > 1) return fail(QStringLiteral("check-updates accepts an optional extension ID"));
             if (!arguments.isEmpty()) args.insert("id", arguments.takeFirst());
+        } else if (verb == QLatin1String("auto-update")) {
+            if (arguments.size() != 2 || (arguments[1] != QLatin1String("on") && arguments[1] != QLatin1String("off")))
+                return fail(QStringLiteral("Use extensions auto-update <id> on|off"));
+            args.insert("id", arguments.first());
+            args.insert("enabled", arguments[1] == QLatin1String("on"));
         } else if (verb == QLatin1String("online-checks")) {
             if (arguments != QStringList{"on"} && arguments != QStringList{"off"})
                 return fail(QStringLiteral("Choose online-checks on or off"));
@@ -3626,6 +3632,12 @@ int main(int argc, char **argv) try
                     std::printf("  Update available: %s %s\n", qPrintable(extension.value("remote_version").toString()),
                                 qPrintable(extension.value("release_hold").toString()));
                 if (command != QLatin1String("extensions-status")) continue;
+                std::printf("  Auto-update: %s\n", extension.value("auto_update").toBool() ? "on" : "off");
+                if (!extension.value("auto_update_reason").toString().isEmpty())
+                    std::printf("  %s\n", qPrintable(extension.value("auto_update_reason").toString()));
+                if (!extension.value("failed_version").toString().isEmpty())
+                    std::printf("  Rolled back version: %s (%s)\n", qPrintable(extension.value("failed_version").toString()),
+                                qPrintable(extension.value("rollback_reason").toString()));
                 const auto pending = extension.value(QStringLiteral("credential_cleanup_pending")).toInteger();
                 const auto unindexed = extension.value(QStringLiteral("credential_cleanup_unindexed")).toInteger();
                 if (pending || unindexed)

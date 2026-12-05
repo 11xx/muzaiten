@@ -62,6 +62,7 @@ public:
                                    std::function<void(Async::Result<QJsonObject>)> done);
     bool onlineReleaseChecks() const;
     bool setOnlineReleaseChecks(bool enabled);
+    QJsonObject setAutoUpdate(const QString &id, bool enabled);
     void releaseCommand(const QString &operation, QJsonObject args, std::function<void(QJsonObject)> done);
     QString lastError() const;
     ExtensionSecretStatus secretStatus() const;

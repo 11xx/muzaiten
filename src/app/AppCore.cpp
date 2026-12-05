@@ -7445,6 +7445,10 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         m_extensions->releaseCommand(operation, args, reply);
         return {};
     }
+    if (command == QStringLiteral("extensions-auto-update")) {
+        if (!args.value("enabled").isBool()) return error(QStringLiteral("Choose on or off"));
+        return m_extensions->setAutoUpdate(args.value("id").toString(), args.value("enabled").toBool());
+    }
     if (command == QStringLiteral("extensions-online-checks")) {
         if (!args.value("enabled").isBool()) return error(QStringLiteral("Choose on or off"));
         if (!m_extensions->setOnlineReleaseChecks(args.value("enabled").toBool()))
