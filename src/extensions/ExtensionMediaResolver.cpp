@@ -173,6 +173,13 @@ Async::RequestId ExtensionMediaResolver::prefetch(const Track &track, int depth,
     return resolveWithDepth(track, ResolvePurpose::Prefetch, depth, policy, std::move(done), 0);
 }
 
+MediaResolver::PrefetchLimits ExtensionMediaResolver::prefetchLimits(const Track &track) const
+{
+    const auto route = trackRoute(track);
+    const auto ref = MediaRef::fromUri(route ? route->uri : track.path);
+    return ref && m_hooks.prefetchLimits ? m_hooks.prefetchLimits(ref->extensionId) : PrefetchLimits{};
+}
+
 Async::RequestId ExtensionMediaResolver::resolveWithDepth(const Track &track, ResolvePurpose purpose, int depth,
                                                           const QualityPolicy &policy, Done done, quint64 timingAttempt)
 {

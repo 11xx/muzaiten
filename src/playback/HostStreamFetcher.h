@@ -57,6 +57,7 @@ struct NetworkStreamRequest {
     int continuationStallTimeoutMs = 2500;
     bool allowSequentialForwardSkip = false;
     QByteArray initialOpeningBytes;
+    bool prefetchWholeTrack = false;
 
     // Optional hooks supplied by the owner (never carry secrets or URLs in logs).
     std::function<qint64()> clock;
@@ -125,6 +126,7 @@ public:
     bool isSequential() const { return m_request.representation.mode == StreamRepresentation::Mode::Sequential; }
     bool isTimeBuffered(qint64 targetMs, qint64 currentPositionMs = -1) const;
     bool isCancelled() const { return m_cancelled.load(std::memory_order_acquire); }
+    bool readerOpen() const { return m_readerOpen.load(std::memory_order_acquire); }
     quint64 seekGeneration() const { return m_seekGeneration.load(std::memory_order_acquire); }
     quint64 eosSeekGeneration() const { return m_eosSeekGeneration.load(std::memory_order_acquire); }
 
@@ -163,6 +165,7 @@ private:
     NetworkStreamRequest m_request;
     std::atomic<bool> m_cancelled{false};
     std::atomic<bool> m_readFinishedNotified{false};
+    std::atomic<bool> m_readerOpen{false};
     std::atomic<quint64> m_seekGeneration{1};
     std::atomic<quint64> m_eosSeekGeneration{0};
 

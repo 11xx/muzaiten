@@ -195,6 +195,7 @@ LC_ALL=C sort -s -k2,2n playback.log |
 | `source-headers`, `source-first-buffer` | The HTTP source reports its response headers and pushes its first encoded buffer into the playback pipeline. A successful HTTP status is 2xx. |
 | `fetcher-first-byte`, `fetcher-low-watermark` | The host stream fetcher receives the first body byte into its memory buffer, then reaches its time-based low watermark (or end of stream). Playback prerolls immediately without waiting for the high watermark. |
 | `network-continuation-progress` | A second body read arrives from the network after the opening bytes, confirming the continuation is making progress independently of decoded playback. |
+| `prepared-hit`, `opening-cache-hit` | Playback starts from an already open prepared reader or a validated encoded opening held in RAM. |
 | `fetcher-continuation-stalled` | The host stream fetcher detects a stalled or prematurely terminated network continuation while buffered audio may still be playing (recorded with `0`). |
 | `preroll` | The pipeline reaches PAUSED from READY with the first decoded data prepared. |
 | `first-audio-rendered` | The first buffer push returns from the audio sink with an increased render count. This measures software rendering. The sound server and hardware can add latency before the listener hears the sample. |
@@ -207,6 +208,12 @@ time-based watermarks. Set `MUZAITEN_STREAM_FETCHER=gstreamer` or
 to choose the HTTP fetcher explicitly, and `MUZAITEN_STREAM_BUFFER_MB` (or
 `streamBufferMb`, clamped to 1 to 256 MiB) to override the per-stream buffer
 budget.
+The playback profile `openingCacheMb` sets a separate process-local encoded
+opening budget (32 MiB by default, clamped to 1 to 256 MiB). Playback status
+reports `opening_cache.used_bytes` and `opening_cache.budget_bytes` without
+item identities. A matching ranged representation continues after its cached
+opening only when the response validator agrees. A sequential opening remains
+usable only while its original reader is open.
 
 Subtract `resolve-dispatch` from `resolve-reply` for resolution time.
 Subtract `handle-accepted` from `backend-open` for host admission and

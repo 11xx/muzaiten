@@ -22,6 +22,7 @@ struct ExtensionMediaHooks {
     std::function<bool(const QString &extensionId)> hasConnection;
     std::function<std::optional<ExtensionConnectionRef>(const QString &extensionId)> activeConnection;
     std::function<quint64(const QString &extensionId)> processGeneration;
+    std::function<MediaResolver::PrefetchLimits(const QString &extensionId)> prefetchLimits;
     std::function<bool(const QString &extensionId, QString *errorOut)> canAdmitPlayback;
     std::function<bool(const Track &)> requiresPlaybackAdmission;
     std::function<void(const PlaybackSessionEvent &, MediaResolver::AdmissionDone)> admitPlayback;
@@ -39,7 +40,8 @@ public:
     Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override;
     Async::RequestId resolve(const Track &track, ResolvePurpose purpose,
                              const QualityPolicy &policy, Done done, quint64 timingAttempt = 0) override;
-    Async::RequestId prefetch(const Track &track, int depth, const QualityPolicy &policy, Done done);
+    Async::RequestId prefetch(const Track &track, int depth, const QualityPolicy &policy, Done done) override;
+    PrefetchLimits prefetchLimits(const Track &track) const override;
     void cancel(Async::RequestId request) override;
     std::shared_ptr<const ServiceRoutingTable> serviceRouting() const override;
     std::optional<ServiceRouteResult> trackRoute(const Track &track,

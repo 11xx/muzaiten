@@ -258,6 +258,7 @@ private:
         if (ctx->reply) {
             QNetworkReply *old = ctx->reply;
             ctx->reply = nullptr;
+            session->m_readerOpen.store(false, std::memory_order_release);
             old->disconnect(this);
             old->abort();
             old->deleteLater();
@@ -334,6 +335,7 @@ private:
         QNetworkReply *reply = nam->get(req);
         reply->setReadBufferSize(kReplyReadBufferBytes);
         ctx->reply = reply;
+        session->m_readerOpen.store(true, std::memory_order_release);
         ensureStallTimer(session);
 
         std::weak_ptr<HostStreamSession> weak = session;
@@ -614,6 +616,7 @@ private:
         if (ctx == nullptr || ctx->replyGeneration != gen || ctx->reply == nullptr || session->isCancelled()) {
             return;
         }
+        session->m_readerOpen.store(false, std::memory_order_release);
         ctx->replyFinished = true;
         ctx->replyError = ctx->reply->error();
 
@@ -931,6 +934,11 @@ HostStreamSession::HostStreamSession(std::shared_ptr<WorkerBridge> bridge, Netwo
     , m_watermarks([&] {
         StreamWatermarks::Config cfg;
         cfg.capacityBytes = m_request.bufferCapacityBytes;
+        if (m_request.prefetchWholeTrack && m_request.durationMs > 0) {
+            const double durationSec = static_cast<double>(m_request.durationMs) / 1000.0 + 1.0;
+            cfg.baseHighSec = durationSec;
+            cfg.maxHighSec = durationSec;
+        }
         return cfg;
     }())
     , m_allowSequentialForwardSkip(m_request.allowSequentialForwardSkip)

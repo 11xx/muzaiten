@@ -13,9 +13,11 @@
 #include "playback/PipeWireStreamWatch.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QHostAddress>
 #include <QMetaMethod>
 #include <QMutexLocker>
+#include <QPointer>
 #include <QtGlobal>
 
 #include <gst/audio/audio.h>
@@ -248,6 +250,37 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(QObject *parent)
     // an idle player should not wake the process at 10 Hz.
     m_pollTimer.setInterval(100);
     connect(&m_pollTimer, &QTimer::timeout, this, &GStreamerPlaybackBackend::poll);
+    m_openingTimer.setInterval(100);
+    connect(&m_openingTimer, &QTimer::timeout, this, [this] {
+        sampleOpening(m_hostSession, m_hostSessionInfo, OpeningCache::Priority::Current);
+        sampleOpening(m_preparedSession, m_preparedSessionInfo, OpeningCache::Priority::Next);
+        if (m_preparedSession && !m_preparedOpeningSignaled) {
+            const auto stats = m_preparedSession->stats();
+            if (stats.storedBytes > 0 && (stats.bufferedSeconds >= 9.5 || stats.eof)) {
+                m_preparedOpeningSignaled = true;
+                emit serviceOpeningReady(m_preparedSessionInfo.openingKey);
+            }
+        }
+        if (m_specSession) {
+            const auto stats = m_specSession->stats();
+            const bool ready = stats.storedBytes > 0 && (stats.bufferedSeconds >= 9.5 || stats.eof);
+            const bool failed = m_specSession->isCancelled()
+                || stats.continuationState == StreamContinuationState::Failed
+                || stats.continuationState == StreamContinuationState::Rejected
+                || m_specElapsed.elapsed() > 8000;
+            if (ready) {
+                sampleOpening(m_specSession, m_specSessionInfo, OpeningCache::Priority::Speculative);
+                auto done = std::exchange(m_specDone, {});
+                cancelSpeculativeOpening();
+                if (done) done(true);
+            } else if (failed) {
+                auto done = std::exchange(m_specDone, {});
+                cancelSpeculativeOpening();
+                if (done) done(false);
+            }
+        }
+        if (!m_hostSession && !m_preparedSession && !m_specSession) m_openingTimer.stop();
+    });
     m_transitionTimer.setSingleShot(true);
     m_transitionTimer.setTimerType(Qt::PreciseTimer);
     connect(&m_transitionTimer,
@@ -280,6 +313,8 @@ GStreamerPlaybackBackend::~GStreamerPlaybackBackend()
 {
     assertRuntimeEntry();
     stopHostFetch();
+    discardPreparedServiceOpening();
+    cancelSpeculativeOpening();
     m_timing.reset();
     removeAudioSinkProbe();
     retirePipeline();
@@ -316,6 +351,7 @@ void GStreamerPlaybackBackend::setProfile(const PlaybackProfile &profile)
     const bool preferenceChanged = m_profile.mode != profile.mode
         || m_profile.sharedEndpoint != profile.sharedEndpoint;
     m_profile = profile;
+    m_openings.setBudgetBytes(static_cast<qint64>(std::clamp(profile.openingCacheMb, 1, 256)) * 1024 * 1024);
     if (preferenceChanged) {
         // A newer explicit choice replaces a mixer move not yet adopted.
         clearRouteOverride();
@@ -670,8 +706,7 @@ bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
     }
     const bool network = uri.startsWith(QStringLiteral("http:"), Qt::CaseInsensitive)
         || uri.startsWith(QStringLiteral("https:"), Qt::CaseInsensitive);
-    if (m_nextTimingAttempt)
-        observeOpen(m_audioSink, network);
+    observeOpen(m_audioSink, network);
     const bool useHost = useHostFetcherFor(uri);
     if (!waiting) {
         if (useHost) {
@@ -738,7 +773,16 @@ void GStreamerPlaybackBackend::observeOpen(GstElement *sink, bool network)
     const auto attempt = std::exchange(m_nextTimingAttempt, 0);
     m_currentTimingAttempt = attempt;
     PlaybackTiming::mark(attempt, "backend-open");
-    m_timing = std::make_unique<GstPlaybackTiming>(attempt, m_playbin, sink, network);
+    QPointer<GStreamerPlaybackBackend> guard(this);
+    const quint64 revision = m_sourceRevision;
+    m_timing = std::make_unique<GstPlaybackTiming>(attempt, m_playbin, sink, network,
+        [guard, revision](quint64 renderedAttempt) {
+            if (!guard) return;
+            QMetaObject::invokeMethod(guard, [guard, revision, renderedAttempt] {
+                if (guard && guard->m_sourceRevision == revision)
+                    emit guard->firstAudioRendered(renderedAttempt);
+            }, Qt::QueuedConnection);
+        });
 }
 
 void GStreamerPlaybackBackend::setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl)
@@ -764,6 +808,172 @@ void GStreamerPlaybackBackend::setServiceStreamInfo(const QUrl &resolvedUrl, con
     assertRuntimeEntry();
     m_nextServiceStreamUri = uriForUrl(resolvedUrl);
     m_nextServiceStreamInfo = info;
+}
+
+void GStreamerPlaybackBackend::prepareServiceOpening(const QUrl &url, const ServiceStreamInfo &info,
+                                                      bool wholeTrack)
+{
+    assertRuntimeEntry();
+    discardPreparedServiceOpening();
+    if (effectiveStreamFetcherMode() != StreamFetcherMode::Host || info.openingKey.isEmpty()) {
+        if (info.readFinished) info.readFinished();
+        return;
+    }
+    QUrl checked = url;
+    if (!HostStreamSession::validateUrlPolicy(checked, info.deliveryKind)
+        || (info.expiresAtMs > 0 && info.expiresAtMs <= QDateTime::currentMSecsSinceEpoch() + 30000)) {
+        if (info.readFinished) info.readFinished();
+        return;
+    }
+    NetworkStreamRequest request;
+    request.url = checked;
+    request.deliveryKind = info.deliveryKind;
+    request.representation = info.representation;
+    request.codec = info.codec;
+    request.bitrateKbps = info.bitrateKbps;
+    request.sampleRateHz = info.sampleRateHz;
+    request.bitDepth = info.bitDepth;
+    request.channels = info.channels;
+    request.durationMs = info.durationMs;
+    request.expiresAtMs = info.expiresAtMs;
+    request.bufferCapacityBytes = m_openings.budgetBytes();
+    request.prefetchWholeTrack = wholeTrack && info.representation.mode == StreamRepresentation::Mode::Ranged
+        && info.representation.contentLength > 0
+        && info.representation.contentLength <= request.bufferCapacityBytes * 9 / 10;
+    request.clock = serviceClock();
+    request.readFinished = info.readFinished;
+    m_preparedWholeTrack = request.prefetchWholeTrack;
+    m_preparedFetcher = std::make_unique<HostStreamFetcher>(this);
+    m_preparedSession = m_preparedFetcher->open(std::move(request));
+    m_preparedSessionInfo = info;
+    m_preparedSessionUrl = checked;
+    m_preparedOpeningSignaled = false;
+    m_openingTimer.start();
+}
+
+void GStreamerPlaybackBackend::fetchSpeculativeOpening(const QUrl &url, const ServiceStreamInfo &info,
+                                                        SpeculativeDone done)
+{
+    assertRuntimeEntry();
+    cancelSpeculativeOpening();
+    QUrl checked = url;
+    if (effectiveStreamFetcherMode() != StreamFetcherMode::Host || info.openingKey.isEmpty()
+        || !HostStreamSession::validateUrlPolicy(checked, info.deliveryKind)) {
+        if (info.readFinished) info.readFinished();
+        if (done) done(false);
+        return;
+    }
+    NetworkStreamRequest request;
+    request.url = checked;
+    request.deliveryKind = info.deliveryKind;
+    request.representation = info.representation;
+    request.codec = info.codec;
+    request.bitrateKbps = info.bitrateKbps;
+    request.sampleRateHz = info.sampleRateHz;
+    request.bitDepth = info.bitDepth;
+    request.channels = info.channels;
+    request.durationMs = info.durationMs;
+    request.expiresAtMs = info.expiresAtMs;
+    request.bufferCapacityBytes = m_openings.budgetBytes();
+    request.clock = serviceClock();
+    request.readFinished = info.readFinished;
+    m_specFetcher = std::make_unique<HostStreamFetcher>(this);
+    m_specSession = m_specFetcher->open(std::move(request));
+    m_specSessionInfo = info;
+    m_specDone = std::move(done);
+    m_specElapsed.start();
+    m_openingTimer.start();
+}
+
+void GStreamerPlaybackBackend::cancelSpeculativeOpening()
+{
+    assertRuntimeEntry();
+    if (m_specSession) m_specSession->cancel();
+    m_specSession.reset();
+    retireFetcher(std::move(m_specFetcher));
+    m_specSessionInfo = {};
+    auto done = std::exchange(m_specDone, {});
+    if (done) done(false);
+}
+
+void GStreamerPlaybackBackend::retireFetcher(std::unique_ptr<HostStreamFetcher> fetcher)
+{
+    if (!fetcher) return;
+    m_retiredFetchers.push_back(std::move(fetcher));
+    QTimer::singleShot(0, this, [this] { m_retiredFetchers.clear(); });
+}
+
+bool GStreamerPlaybackBackend::preparedServiceOpeningUsable(const QUrl &url, const QString &openingKey) const
+{
+    assertRuntimeEntry();
+    if (!m_preparedSession || m_preparedSession->isCancelled() || url != m_preparedSessionUrl
+        || (!openingKey.isEmpty() && openingKey != m_preparedSessionInfo.openingKey)) return false;
+    const auto state = m_preparedSession->continuationState();
+    return m_preparedSession->stats().storedBytes > 0
+        && state != StreamContinuationState::Failed && state != StreamContinuationState::Rejected
+        && (m_preparedSession->readerOpen()
+            || (m_preparedSessionInfo.representation.mode == StreamRepresentation::Mode::Ranged
+                && state == StreamContinuationState::Completed));
+}
+
+void GStreamerPlaybackBackend::discardPreparedServiceOpening()
+{
+    assertRuntimeEntry();
+    sampleOpening(m_preparedSession, m_preparedSessionInfo, OpeningCache::Priority::Next);
+    if (m_preparedSession) m_preparedSession->cancel();
+    m_preparedSession.reset();
+    retireFetcher(std::move(m_preparedFetcher));
+    m_preparedSessionInfo = {};
+    m_preparedSessionUrl = QUrl{};
+    m_preparedOpeningSignaled = false;
+    m_preparedWholeTrack = false;
+}
+
+void GStreamerPlaybackBackend::purgeServiceOpenings(const QString &extensionId,
+                                                     const QString &connectionId, const QString &leaseId)
+{
+    assertRuntimeEntry();
+    m_openings.purge(extensionId, connectionId, leaseId);
+    if (m_hostSession && (extensionId.isEmpty() || m_hostSessionInfo.extensionId == extensionId)
+        && (connectionId.isEmpty() || m_hostSessionInfo.connectionId == connectionId)
+        && (leaseId.isEmpty() || m_hostSessionInfo.leaseId == leaseId)) {
+        m_hostSessionInfo.openingKey.clear();
+    }
+    const auto &prepared = m_preparedSessionInfo;
+    if (m_preparedSession && (extensionId.isEmpty() || prepared.extensionId == extensionId)
+        && (connectionId.isEmpty() || prepared.connectionId == connectionId)
+        && (leaseId.isEmpty() || prepared.leaseId == leaseId)) {
+        if (m_preparedSession) m_preparedSession->cancel();
+        m_preparedSession.reset();
+        retireFetcher(std::move(m_preparedFetcher));
+        m_preparedSessionInfo = {};
+        m_preparedSessionUrl = QUrl{};
+        m_preparedOpeningSignaled = false;
+        m_preparedWholeTrack = false;
+    }
+    if (m_specSession && (extensionId.isEmpty() || m_specSessionInfo.extensionId == extensionId)
+        && (connectionId.isEmpty() || m_specSessionInfo.connectionId == connectionId)
+        && (leaseId.isEmpty() || m_specSessionInfo.leaseId == leaseId)) {
+        cancelSpeculativeOpening();
+    }
+}
+
+void GStreamerPlaybackBackend::sampleOpening(const std::shared_ptr<HostStreamSession> &session,
+                                              const ServiceStreamInfo &info, OpeningCache::Priority priority)
+{
+    if (!session || session->isCancelled() || info.openingKey.isEmpty()) return;
+    const auto stats = session->stats();
+    if (stats.continuationState == StreamContinuationState::Rejected
+        || stats.continuationState == StreamContinuationState::Failed) return;
+    const qint64 desired = m_preparedWholeTrack && session == m_preparedSession
+        ? info.representation.contentLength : static_cast<qint64>(stats.bytesPerSecond * 10.0);
+    const qint64 bytes = std::clamp<qint64>(desired,
+                                           16 * 1024, m_openings.budgetBytes());
+    auto opening = session->snapshotOpening(bytes);
+    if (!opening.isEmpty()) {
+        m_openings.put(info.openingKey, std::move(opening), info.extensionId,
+                       info.connectionId, info.leaseId, priority);
+    }
 }
 
 void GStreamerPlaybackBackend::setStreamFetcherModeOverride(std::optional<StreamFetcherMode> mode)
@@ -833,10 +1043,33 @@ bool GStreamerPlaybackBackend::useHostFetcherFor(const QString &uri) const
 void GStreamerPlaybackBackend::startHostFetch(const QString &uri, bool restoringPosition)
 {
     stopHostFetch();
+    const QUrl url = QUrl::fromEncoded(uri.toUtf8());
+    if (m_preparedSession && m_preparedSessionUrl == url
+        && m_preparedSessionInfo.openingKey == m_activeServiceStreamInfo.openingKey
+        && preparedServiceOpeningUsable(url, m_activeServiceStreamInfo.openingKey)) {
+        retireFetcher(std::move(m_hostFetcher));
+        m_hostFetcher = std::move(m_preparedFetcher);
+        m_hostSessionInfo = std::exchange(m_preparedSessionInfo, {});
+        {
+            QMutexLocker locker(&m_mutex);
+            m_hostSession = std::exchange(m_preparedSession, nullptr);
+        }
+        m_preparedSessionUrl = QUrl{};
+        m_preparedOpeningSignaled = false;
+        m_preparedWholeTrack = false;
+        m_openings.promote(m_hostSessionInfo.openingKey, OpeningCache::Priority::Current);
+        if (m_timing) {
+            const auto timing = m_timing->handle();
+            timing.markSourceHeaders();
+            timing.markSourceFirstBuffer();
+        }
+        PlaybackTiming::mark(m_currentTimingAttempt, "prepared-hit");
+        m_openingTimer.start();
+        return;
+    }
     if (!m_hostFetcher) {
         m_hostFetcher = std::make_unique<HostStreamFetcher>(this);
     }
-    const QUrl url = QUrl::fromEncoded(uri.toUtf8());
     m_activeReadReservation = beginServiceRead(url);
     const std::optional<quint64> reservationToken = m_activeReadReservation;
 
@@ -858,6 +1091,15 @@ void GStreamerPlaybackBackend::startHostFetch(const QString &uri, bool restoring
     req.continuationStallTimeoutMs = m_continuationStallTimeoutMs;
     req.allowSequentialForwardSkip = restoringPosition;
     req.clock = serviceClock();
+    if (m_activeServiceStreamInfo.representation.mode == StreamRepresentation::Mode::Ranged) {
+        if (const auto cached = m_openings.get(m_activeServiceStreamInfo.openingKey)) {
+            req.initialOpeningBytes = *cached;
+            m_openings.put(m_activeServiceStreamInfo.openingKey, *cached,
+                           m_activeServiceStreamInfo.extensionId, m_activeServiceStreamInfo.connectionId,
+                           m_activeServiceStreamInfo.leaseId, OpeningCache::Priority::Current);
+            PlaybackTiming::mark(m_currentTimingAttempt, "opening-cache-hit");
+        }
+    }
 
     const GstPlaybackTiming::Handle timingHandle = m_timing ? m_timing->handle() : GstPlaybackTiming::Handle{};
     const quint64 revision = m_sourceRevision;
@@ -882,8 +1124,9 @@ void GStreamerPlaybackBackend::startHostFetch(const QString &uri, bool restoring
             handleHostContinuationStalled(revision, terminal);
         }, Qt::QueuedConnection);
     };
-    req.continuationRejected = [this, revision](const QString &) {
-        QMetaObject::invokeMethod(this, [this, revision]() {
+    req.continuationRejected = [this, revision, key = m_activeServiceStreamInfo.openingKey](const QString &) {
+        QMetaObject::invokeMethod(this, [this, revision, key]() {
+            m_openings.erase(key);
             handleHostContinuationRejected(revision);
         }, Qt::QueuedConnection);
     };
@@ -906,6 +1149,8 @@ void GStreamerPlaybackBackend::startHostFetch(const QString &uri, bool restoring
         QMutexLocker locker(&m_mutex);
         m_hostSession = std::move(session);
     }
+    m_hostSessionInfo = m_activeServiceStreamInfo;
+    m_openingTimer.start();
 }
 
 void GStreamerPlaybackBackend::stopHostFetch()
@@ -915,6 +1160,8 @@ void GStreamerPlaybackBackend::stopHostFetch()
         QMutexLocker locker(&m_mutex);
         previous = std::exchange(m_hostSession, nullptr);
     }
+    sampleOpening(previous, m_hostSessionInfo, OpeningCache::Priority::Previous);
+    m_hostSessionInfo = {};
     if (previous) {
         previous->cancel();
     }

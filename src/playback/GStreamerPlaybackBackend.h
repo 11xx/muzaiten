@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/HostStreamFetcher.h"
+#include "playback/OpeningCache.h"
 #include "playback/PlaybackBackend.h"
 #include "core/ThreadGuard.h"
 #include "features/AudioFingerprint.h"
@@ -39,6 +40,15 @@ public:
     void prepareNext(const QUrl &url) override;
     void setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl) override;
     void setServiceStreamInfo(const QUrl &resolvedUrl, const ServiceStreamInfo &info) override;
+    void prepareServiceOpening(const QUrl &url, const ServiceStreamInfo &info, bool wholeTrack) override;
+    bool preparedServiceOpeningUsable(const QUrl &url, const QString &openingKey = {}) const override;
+    void discardPreparedServiceOpening() override;
+    void fetchSpeculativeOpening(const QUrl &url, const ServiceStreamInfo &info, SpeculativeDone done) override;
+    void cancelSpeculativeOpening() override;
+    void purgeServiceOpenings(const QString &extensionId = {}, const QString &connectionId = {},
+                              const QString &leaseId = {}) override;
+    qint64 serviceOpeningCacheBytes() const override { return m_openings.usedBytes(); }
+    qint64 serviceOpeningCacheBudgetBytes() const override { return m_openings.budgetBytes(); }
     void setPlaybackFingerprintTarget(const QString &stableMediaUri) override;
 
     void setStreamFetcherModeOverride(std::optional<StreamFetcherMode> mode);
@@ -95,6 +105,9 @@ private:
     bool useHostFetcherFor(const QString &uri) const;
     void startHostFetch(const QString &uri, bool restoringPosition);
     void stopHostFetch();
+    void sampleOpening(const std::shared_ptr<HostStreamSession> &session,
+                       const ServiceStreamInfo &info, OpeningCache::Priority priority);
+    void retireFetcher(std::unique_ptr<HostStreamFetcher> fetcher);
     void releaseReadReservation(std::optional<quint64> expected = std::nullopt);
     void handleHostContinuationStalled(quint64 revision, bool terminal);
     void handleHostContinuationRejected(quint64 revision);
@@ -246,6 +259,21 @@ private:
     ServiceStreamInfo m_activeServiceStreamInfo;
     std::unique_ptr<HostStreamFetcher> m_hostFetcher;
     std::shared_ptr<HostStreamSession> m_hostSession;
+    ServiceStreamInfo m_hostSessionInfo;
+    std::unique_ptr<HostStreamFetcher> m_preparedFetcher;
+    std::shared_ptr<HostStreamSession> m_preparedSession;
+    ServiceStreamInfo m_preparedSessionInfo;
+    QUrl m_preparedSessionUrl;
+    bool m_preparedOpeningSignaled = false;
+    bool m_preparedWholeTrack = false;
+    std::unique_ptr<HostStreamFetcher> m_specFetcher;
+    std::vector<std::unique_ptr<HostStreamFetcher>> m_retiredFetchers;
+    std::shared_ptr<HostStreamSession> m_specSession;
+    ServiceStreamInfo m_specSessionInfo;
+    SpeculativeDone m_specDone;
+    QElapsedTimer m_specElapsed;
+    OpeningCache m_openings;
+    QTimer m_openingTimer;
     std::optional<quint64> m_activeReadReservation;
     std::optional<StreamFetcherMode> m_fetcherModeOverride;
     qint64 m_bufferCapacityOverride = 0;

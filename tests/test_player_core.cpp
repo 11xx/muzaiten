@@ -5,6 +5,8 @@
 #include "playback/PlaybackBackend.h"
 
 #include <QDateTime>
+#include <QElapsedTimer>
+#include <QCoreApplication>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTest>
@@ -17,12 +19,14 @@ class FakeBackend final : public PlaybackBackend {
 
 public:
     void setProfile(const PlaybackProfile &) override {}
+    void setTimingAttempt(quint64 attempt) override { m_timingAttempt = attempt; }
     void play(const QUrl &url) override
     {
         noteTransportRequest();
         m_source = url;
         m_state = State::Playing;
         playedUrls.push_back(url);
+        emit firstAudioRendered(std::exchange(m_timingAttempt, 0));
     }
     void loadPaused(const QUrl &url) override
     {
@@ -34,6 +38,34 @@ public:
         loadedPausedPositions.push_back(positionMs);
     }
     void prepareNext(const QUrl &url) override { preparedUrls.push_back(url); }
+    void prepareServiceOpening(const QUrl &url, const ServiceStreamInfo &info, bool) override
+    {
+        if (simulateOpenings) {
+            preparedOpeningUrl = url;
+            preparedOpeningKey = info.openingKey;
+        }
+        if (info.readFinished) info.readFinished();
+    }
+    bool preparedServiceOpeningUsable(const QUrl &url, const QString &openingKey = {}) const override
+    {
+        return simulateOpenings && url == preparedOpeningUrl
+            && (openingKey.isEmpty() || openingKey == preparedOpeningKey);
+    }
+    void discardPreparedServiceOpening() override
+    {
+        preparedOpeningUrl = QUrl{};
+        preparedOpeningKey.clear();
+    }
+    void fetchSpeculativeOpening(const QUrl &, const ServiceStreamInfo &info, SpeculativeDone done) override
+    {
+        if (info.readFinished) info.readFinished();
+        if (done) done(true);
+    }
+    void purgeServiceOpenings(const QString &extensionId, const QString &connectionId,
+                              const QString &leaseId) override
+    {
+        purgedOpenings.push_back({extensionId, connectionId, leaseId});
+    }
     void setGaplessStopPending(bool pending) override
     {
         gaplessStopPending = pending;
@@ -110,8 +142,14 @@ public:
     bool commitOnStabilize = false;
     bool commitOnSuppression = false;
     bool loadPausedLeavesStopped = false;
+    bool simulateOpenings = false;
+    QString preparedOpeningKey;
+    QUrl preparedOpeningUrl;
+    struct PurgeCall { QString extension, connection, lease; };
+    QVector<PurgeCall> purgedOpenings;
 
 private:
+    quint64 m_timingAttempt = 0;
     QUrl m_source;
     State m_state = State::Stopped;
 };
@@ -278,6 +316,8 @@ private slots:
     void pendingPlayFollowsOccurrence();
     void supersededPlayRejectsLateResolve();
     void expiredPreparedLeaseResolvesAgain();
+    void preparedQueueEditAndDeeperPushback();
+    void openingPurgeFollowsAccountLeaseAndQualityChanges();
     void stopAfterFinalCompletionRejectsUnresolvableCandidate();
     void stopAfterFinalCompletionRejectsDsdPredecessor();
     void stopAfterFinalCompletionRejectsDsdCandidate();
@@ -1745,6 +1785,118 @@ void PlayerCoreTest::expiredPreparedLeaseResolvesAgain()
     QCOMPARE(m_backend->playedUrls.size(), 2);
 }
 
+void PlayerCoreTest::preparedQueueEditAndDeeperPushback()
+{
+    struct Resolver final : MediaResolver {
+        QVector<ResolvePurpose> purposes;
+        QVector<int> depths;
+        QStringList issued, released;
+        int maxDepth = 3;
+        int nextId = 0;
+        int reads = 0;
+        Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override
+        {
+            purposes.append(purpose);
+            const int id = ++nextId;
+            PlayableSource source;
+            source.url = QUrl(QStringLiteral("http://127.0.0.1:9/%1").arg(id));
+            source.local = false;
+            source.extensionId = QStringLiteral("example.provider");
+            source.mediaPath = track.path;
+            source.queueOccurrenceId = track.queueOccurrenceId;
+            source.expiresAtMs = QDateTime::currentMSecsSinceEpoch() + 60000;
+            source.representation.mode = StreamRepresentation::Mode::Ranged;
+            source.representation.contentLength = 100000;
+            source.representation.etag = QStringLiteral("\"v1\"");
+            source.lease = {source.extensionId, QStringLiteral("lease-%1").arg(id),
+                            track.queueOccurrenceId, QStringLiteral("acct"), 1, 1, source.expiresAtMs};
+            source.connectionId = QStringLiteral("acct");
+            issued.append(source.lease.leaseId);
+            done({static_cast<Async::RequestId>(id), 0, Async::Status::Ok, source, {}});
+            return static_cast<Async::RequestId>(id);
+        }
+        Async::RequestId prefetch(const Track &, int depth, const QualityPolicy &, Done done) override
+        {
+            depths.append(depth);
+            done({0, 0, Async::Status::Failed, {}, {QStringLiteral("capacity_exhausted"),
+                                                     QStringLiteral("Capacity full")}});
+            return 0;
+        }
+        PrefetchLimits prefetchLimits(const Track &) const override { return {maxDepth, 0}; }
+        std::optional<quint64> beginRead(const PlayableSource &, bool) override { return ++reads; }
+        void endRead(const QString &, quint64) override {}
+        void releaseLease(const MediaLease &lease) override { released.append(lease.leaseId); }
+        void cancel(Async::RequestId) override {}
+    } resolver;
+    const QScopeGuard detach([this] { m_core->setMediaResolver(nullptr); });
+    m_backend->simulateOpenings = true;
+    m_core->setMediaResolver(&resolver);
+    const auto ext = [](const QString &item) {
+        return makeTrack(MediaRef{QStringLiteral("example.provider"), item}.toUri());
+    };
+    m_core->resetQueue({makeTrack(QStringLiteral("/local")), ext(QStringLiteral("one")),
+                        ext(QStringLiteral("two")), ext(QStringLiteral("three"))});
+    m_core->playAt(0);
+    QCOMPARE(resolver.purposes, QVector<ResolvePurpose>{ResolvePurpose::PrepareNext});
+    const QString oldLease = resolver.issued.first();
+    const QString openingKey = m_backend->preparedOpeningKey;
+    QVERIFY(!openingKey.isEmpty());
+    emit m_backend->serviceOpeningReady(openingKey);
+    QTRY_COMPARE_WITH_TIMEOUT(resolver.depths.size(), 1, 1000);
+    QCOMPARE(resolver.depths.first(), 2);
+    emit m_backend->serviceOpeningReady(openingKey);
+    QCoreApplication::processEvents();
+    QCOMPARE(resolver.depths.size(), 1);
+
+    resolver.maxDepth = 1;
+    m_core->insertTracksAt(1, {ext(QStringLiteral("replacement"))});
+    QVERIFY(resolver.released.contains(oldLease));
+    QVERIFY(m_backend->preparedOpeningKey != openingKey);
+    emit m_backend->serviceOpeningReady(m_backend->preparedOpeningKey);
+    QCoreApplication::processEvents();
+    QCOMPARE(resolver.depths.size(), 1);
+
+    QElapsedTimer elapsed;
+    elapsed.start();
+    m_core->next();
+    QVERIFY(elapsed.elapsed() < 100);
+    m_core->stop();
+    for (const QString &lease : resolver.issued) QVERIFY(resolver.released.contains(lease));
+}
+
+void PlayerCoreTest::openingPurgeFollowsAccountLeaseAndQualityChanges()
+{
+    struct Resolver final : MediaResolver {
+        LeaseInvalidated invalidated;
+        Async::RequestId resolve(const Track &, ResolvePurpose, Done) override { return 0; }
+        void cancel(Async::RequestId) override {}
+        void setLeaseInvalidatedCallback(LeaseInvalidated callback) override
+        {
+            invalidated = std::move(callback);
+        }
+    } resolver;
+    m_core->setMediaResolver(&resolver);
+    const QScopeGuard detach([this] { m_core->setMediaResolver(nullptr); });
+    for (const QString &reason : {QStringLiteral("connection_replaced"), QStringLiteral("signed_out"),
+                                   QStringLiteral("extension_disabled"), QStringLiteral("connection_removed"),
+                                   QStringLiteral("lease_invalidated")}) {
+        resolver.invalidated(QStringLiteral("example.provider"), QStringLiteral("acct"),
+                             reason == QLatin1String("lease_invalidated") ? QStringLiteral("lease-1") : QString{},
+                             reason);
+        const auto &call = m_backend->purgedOpenings.last();
+        QCOMPARE(call.extension, QStringLiteral("example.provider"));
+        QCOMPARE(call.connection, QStringLiteral("acct"));
+        QCOMPARE(call.lease, reason == QLatin1String("lease_invalidated")
+            ? QStringLiteral("lease-1") : QString{});
+    }
+    QCOMPARE(m_backend->purgedOpenings.size(), 5);
+    QualityPolicy strict;
+    strict.mode = QualityPolicy::Mode::Strict;
+    m_core->setQualityPolicy(strict);
+    QCOMPARE(m_backend->purgedOpenings.size(), 6);
+    QVERIFY(m_backend->purgedOpenings.last().extension.isEmpty());
+}
+
 void PlayerCoreTest::stopAfterFinalCompletionStagesExtensionRow()
 {
     FakeMediaResolver resolver;
@@ -2792,6 +2944,7 @@ void PlayerCoreTest::inactiveShufflePercentPreservesGaplessHandoff()
             }
             void cancel(Async::RequestId) override {}
             void releaseLease(const MediaLease &lease) override { releasedLeases.push_back(lease); }
+            std::optional<quint64> beginRead(const PlayableSource &, bool) override { return 1; }
         };
 
         LeasingMediaResolver resolver;

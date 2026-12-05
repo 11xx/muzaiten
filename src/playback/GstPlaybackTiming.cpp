@@ -19,9 +19,10 @@ struct GstPlaybackTiming::Observation {
     std::atomic<bool> watchSink{true};
     bool firstNetworkBuffer = false;
     bool continuationObserved = false;
+    std::function<void(quint64)> rendered;
 
-    Observation(quint64 id, GstElement *graph, bool network)
-        : attempt(id), pipeline(graph), finished{!network, !network, false, false} {}
+    Observation(quint64 id, GstElement *graph, bool network, std::function<void(quint64)> onRendered)
+        : attempt(id), pipeline(graph), finished{!network, !network, false, false}, rendered(std::move(onRendered)) {}
 
     void mark(Stage stage, bool ok = true)
     {
@@ -30,6 +31,7 @@ struct GstPlaybackTiming::Observation {
         finished[stage] = true;
         if (stage == Rendered) watchSink.store(false, std::memory_order_relaxed);
         PlaybackTiming::mark(attempt, names[stage], ok);
+        if (stage == Rendered && ok && rendered) rendered(attempt);
     }
 
     void close()
@@ -172,8 +174,9 @@ struct GstPlaybackTiming::Observation {
     }
 };
 
-GstPlaybackTiming::GstPlaybackTiming(quint64 attempt, GstElement *pipeline, GstElement *sink, bool network)
-    : m_observation(std::make_shared<Observation>(attempt, pipeline, network)),
+GstPlaybackTiming::GstPlaybackTiming(quint64 attempt, GstElement *pipeline, GstElement *sink, bool network,
+                                     std::function<void(quint64)> rendered)
+    : m_observation(std::make_shared<Observation>(attempt, pipeline, network, std::move(rendered))),
       m_bus(gst_element_get_bus(pipeline))
 {
     using O = Observation;

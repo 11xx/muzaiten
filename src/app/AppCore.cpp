@@ -2912,6 +2912,9 @@ QJsonObject AppCore::ipcStatus() const
                   (m_player != nullptr && m_player->radioActive()) ? QStringLiteral("active")
                                                                    : QStringLiteral("inactive"));
     if (m_playback != nullptr) {
+        status.insert(QStringLiteral("opening_cache"), QJsonObject{
+            {QStringLiteral("used_bytes"), m_playback->serviceOpeningCacheBytes()},
+            {QStringLiteral("budget_bytes"), m_playback->serviceOpeningCacheBudgetBytes()}});
         const OutputStatus output = m_playback->outputStatus();
         static const QHash<OutputStatus::Route, QString> routeNames{
             {OutputStatus::Route::System, QStringLiteral("system")},

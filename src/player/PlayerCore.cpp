@@ -10,6 +10,8 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QPointer>
 #include <QRandomGenerator>
 #include <QScopeGuard>
@@ -151,6 +153,19 @@ PlaybackBackend::ServiceStreamInfo makeServiceStreamInfo(const Track &track, con
     info.durationMs = source.metadata.durationMs > 0 ? source.metadata.durationMs : track.durationMs;
     info.expiresAtMs = source.expiresAtMs;
     info.restoringPosition = restoringPosition;
+    info.extensionId = source.extensionId.isEmpty() ? source.lease.extensionId : source.extensionId;
+    info.connectionId = source.connectionId.isEmpty() ? source.lease.connectionId : source.connectionId;
+    info.leaseId = source.lease.leaseId;
+    const QJsonArray key{info.extensionId, info.connectionId, source.connectionGeneration,
+                         static_cast<qint64>(source.processGeneration),
+                         source.mediaPath.isEmpty() ? track.path : source.mediaPath,
+                         source.representation.etag, source.representation.identity,
+                         source.representation.contentLength,
+                         source.representation.mode == StreamRepresentation::Mode::Ranged
+                             ? QStringLiteral("ranged") : QStringLiteral("sequential"),
+                         QString::fromUtf8(QJsonDocument(source.requestedRendition.toJson()).toJson(QJsonDocument::Compact)),
+                         QString::fromUtf8(QJsonDocument(source.actualRendition.toJson()).toJson(QJsonDocument::Compact))};
+    info.openingKey = QString::fromUtf8(QJsonDocument(key).toJson(QJsonDocument::Compact));
     return info;
 }
 
@@ -174,11 +189,7 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
             return token;
         },
         [this](quint64 token) {
-            const auto it = m_activeReadReservations.find(token);
-            if (it == m_activeReadReservations.end()) return;
-            const QString extId = it.value();
-            m_activeReadReservations.erase(it);
-            if (m_mediaResolver) m_mediaResolver->endRead(extId, token);
+            endReadReservation(token);
         });
     m_backend->setServiceClock([this]() { return nowMs(); });
     connect(m_backend, &PlaybackBackend::serviceSourceOpenBlocked, this, &PlayerCore::recoverServiceSource);
@@ -221,6 +232,14 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
     connect(m_backend, &PlaybackBackend::aboutToNeedNext, this, &PlayerCore::revalidatePreparedLease);
     connect(m_backend, &PlaybackBackend::preparedTrackStarted, this, &PlayerCore::onPreparedTrackStarted);
     connect(m_backend, &PlaybackBackend::finished, this, &PlayerCore::onFinished);
+    connect(m_backend, &PlaybackBackend::firstAudioRendered, this, [this](quint64 attempt) {
+        if (attempt != m_firstAudioAttempt || m_currentFirstAudioRendered) return;
+        m_currentFirstAudioRendered = true;
+        if (!m_startInProgress) prepareNext();
+    });
+    connect(m_backend, &PlaybackBackend::serviceOpeningReady, this, [this](const QString &key) {
+        if (key == m_preparedOpeningKey && !m_deeperBlocked) startDeeperPrefetch(2);
+    });
     connect(m_backend, &PlaybackBackend::stateChanged, this, [this](PlaybackBackend::State state) {
         // A successful start ends the one-prompt-per-DSD-block suppression. Do
         // not reset it merely because a track was selected or preroll began.
@@ -248,6 +267,7 @@ PlayerCore::~PlayerCore()
     m_backend->setServiceReadHooks({}, {});
     m_backend->setServiceClock({});
     cancelMediaResolution();
+    releaseBootPrefetch();
     releaseReadReservations();
     releasePreparedLease();
     releaseActiveLease();
@@ -258,6 +278,7 @@ PlayerCore::~PlayerCore()
 void PlayerCore::setMediaResolver(MediaResolver *resolver)
 {
     cancelMediaResolution();
+    releaseBootPrefetch();
     releaseReadReservations();
     releasePreparedLease();
     releaseActiveLease();
@@ -278,6 +299,8 @@ void PlayerCore::setQualityPolicy(QualityPolicy policy)
 {
     if (m_qualityPolicy == policy) return;
     m_qualityPolicy = std::move(policy);
+    m_backend->purgeServiceOpenings();
+    releaseBootPrefetch();
     if (m_routeWait || m_waitingInjectedStart) return;
     if (m_pendingInjectedServiceStart) {
         PendingInjectedServiceStart pending = *m_pendingInjectedServiceStart;
@@ -370,6 +393,18 @@ void PlayerCore::releaseReadReservations()
     }
 }
 
+void PlayerCore::endReadReservation(quint64 token)
+{
+    const auto it = m_activeReadReservations.find(token);
+    if (it == m_activeReadReservations.end()) return;
+    const QString extId = it.value();
+    m_activeReadReservations.erase(it);
+    if (m_mediaResolver) m_mediaResolver->endRead(extId, token);
+    if (m_preparedReadToken == token) m_preparedReadToken = 0;
+    if (m_bootReadToken == token) m_bootReadToken = 0;
+    if (m_deeperReadToken == token) m_deeperReadToken = 0;
+}
+
 void PlayerCore::releaseActiveLease()
 {
     const auto check = std::exchange(m_leaseCheckRequest, 0);
@@ -381,8 +416,23 @@ void PlayerCore::releaseActiveLease()
     clearServiceArtworkSource();
 }
 
-void PlayerCore::releasePreparedLease()
+void PlayerCore::releasePreparedLease(bool preserveOpening, bool keepCachedOpening)
 {
+    cancelDeeperPrefetch();
+    if (!preserveOpening && !m_preparedOpeningKey.isEmpty()) {
+        if (keepCachedOpening) {
+            m_backend->discardPreparedServiceOpening();
+        } else if (m_preparedSource.lease.valid()) {
+            m_backend->purgeServiceOpenings(m_preparedSource.lease.extensionId,
+                                            m_preparedSource.lease.connectionId,
+                                            m_preparedSource.lease.leaseId);
+        } else {
+            m_backend->discardPreparedServiceOpening();
+        }
+    }
+    m_preparedOpeningKey.clear();
+    if (!preserveOpening && m_preparedReadToken) endReadReservation(m_preparedReadToken);
+    m_preparedReadToken = 0;
     const auto check = std::exchange(m_preparedCheckRequest, 0);
     if (m_mediaResolver && check) m_mediaResolver->cancel(check);
     if (m_preparedSource.lease.valid() && m_mediaResolver)
@@ -390,6 +440,160 @@ void PlayerCore::releasePreparedLease()
     m_preparedSource = {};
     m_preparedLeaseInvalidated = false;
     m_preparedLeaseChecked = false;
+}
+
+void PlayerCore::cancelDeeperPrefetch()
+{
+    ++m_deeperGeneration;
+    const auto request = std::exchange(m_deeperResolveRequest, 0);
+    if (request && m_mediaResolver) m_mediaResolver->cancel(request);
+    m_backend->cancelSpeculativeOpening();
+    if (m_deeperReadToken) endReadReservation(m_deeperReadToken);
+    m_deeperReadToken = 0;
+    if (m_deeperSource.lease.valid() && m_mediaResolver)
+        m_mediaResolver->releaseLease(m_deeperSource.lease);
+    m_deeperSource = {};
+}
+
+void PlayerCore::startDeeperPrefetch(int depth)
+{
+    if (m_deeperBlocked || !m_mediaResolver || depth > 3 || m_preparedSource.url.isEmpty()
+        || m_preparedNext.index != m_queueIndex + 1 || m_shuffleMode != ShuffleMode::Off
+        || m_repeatMode == RepeatMode::One || m_queueIndex + depth >= m_queue.size()) return;
+    const Track track = m_queue.at(m_queueIndex + depth);
+    if (!track.hasServiceSource()) return;
+    const auto limits = m_mediaResolver->prefetchLimits(track);
+    if (depth > limits.maxDepth) return;
+    const quint64 generation = ++m_deeperGeneration;
+    QTimer::singleShot(std::max(0, limits.intervalMs), this, [this, generation, depth, track] {
+        if (generation != m_deeperGeneration || m_deeperBlocked || !m_mediaResolver
+            || m_queueIndex + depth >= m_queue.size()
+            || m_queue.at(m_queueIndex + depth).queueOccurrenceId != track.queueOccurrenceId) return;
+        MediaResolver *resolver = m_mediaResolver;
+        QPointer<PlayerCore> guard(this);
+        const auto completed = std::make_shared<bool>(false);
+        const auto request = resolver->prefetch(track, depth, m_qualityPolicy,
+            [guard, resolver, completed, generation, depth, track](Async::Result<PlayableSource> result) {
+                *completed = true;
+                if (!guard || generation != guard->m_deeperGeneration) {
+                    if (result.ok() && result.value->lease.valid()) resolver->releaseLease(result.value->lease);
+                    return;
+                }
+                guard->m_deeperResolveRequest = 0;
+                if (!result.ok()) {
+                    guard->m_deeperBlocked = true;
+                    return;
+                }
+                if (!guard->sourceUsable(*result.value) || !resolver->sourceIsCurrent(*result.value)
+                    || !guard->sourceMatchesOccurrence(*result.value, track)
+                    || result.value->requestedRendition != guard->m_qualityPolicy.requested
+                    || result.value->representation.mode != StreamRepresentation::Mode::Ranged) {
+                    if (result.value->lease.valid()) resolver->releaseLease(result.value->lease);
+                    guard->m_deeperBlocked = true;
+                    return;
+                }
+                guard->m_deeperSource = *result.value;
+                const auto reservation = resolver->beginRead(guard->m_deeperSource, true);
+                if (!reservation) {
+                    guard->m_deeperBlocked = true;
+                    guard->cancelDeeperPrefetch();
+                    return;
+                }
+                auto info = makeServiceStreamInfo(track, guard->m_deeperSource, false);
+                guard->m_deeperReadToken = *reservation;
+                guard->m_activeReadReservations.insert(*reservation, info.extensionId);
+                QPointer<PlayerCore> owner = guard;
+                info.readFinished = [owner, token = *reservation] {
+                    if (!owner) return;
+                    QMetaObject::invokeMethod(owner, [owner, token] {
+                        if (owner) owner->endReadReservation(token);
+                    }, Qt::QueuedConnection);
+                };
+                guard->m_backend->fetchSpeculativeOpening(guard->m_deeperSource.url, info,
+                    [owner, generation, depth](bool cached) {
+                        if (!owner || generation != owner->m_deeperGeneration) return;
+                        if (owner->m_deeperReadToken) owner->endReadReservation(owner->m_deeperReadToken);
+                        owner->m_deeperReadToken = 0;
+                        if (owner->m_deeperSource.lease.valid() && owner->m_mediaResolver)
+                            owner->m_mediaResolver->releaseLease(owner->m_deeperSource.lease);
+                        owner->m_deeperSource = {};
+                        if (cached) owner->startDeeperPrefetch(depth + 1);
+                        else owner->m_deeperBlocked = true;
+                    });
+            });
+        if (!*completed) m_deeperResolveRequest = request;
+    });
+}
+
+void PlayerCore::releaseBootPrefetch(bool preserveOpening, bool keepCachedOpening)
+{
+    const auto request = std::exchange(m_bootResolveRequest, 0);
+    if (request && m_mediaResolver) m_mediaResolver->cancel(request);
+    if (!preserveOpening && !m_bootSource.url.isEmpty()) {
+        if (keepCachedOpening) m_backend->discardPreparedServiceOpening();
+        else m_backend->purgeServiceOpenings(m_bootSource.extensionId, m_bootSource.connectionId,
+                                             m_bootSource.lease.leaseId);
+    }
+    if (!preserveOpening && m_bootReadToken) endReadReservation(m_bootReadToken);
+    m_bootReadToken = 0;
+    if (m_bootSource.lease.valid() && m_mediaResolver) m_mediaResolver->releaseLease(m_bootSource.lease);
+    m_bootSource = {};
+    m_bootOccurrenceId.clear();
+}
+
+void PlayerCore::maybeBootPrefetch()
+{
+    if (!m_mediaResolver || m_bootResolveRequest || !m_bootOccurrenceId.isEmpty()
+        || m_queueIndex < 0 || m_queueIndex >= m_queue.size()
+        || m_backend->state() != PlaybackBackend::State::Stopped || m_backend->hasSource()
+        || m_routeWait || m_pendingServiceStart || m_resolveRequest) return;
+    const Track track = m_queue.at(m_queueIndex);
+    if (!track.hasServiceSource() || track.queueOccurrenceId.isEmpty()) return;
+    const auto route = m_mediaResolver->trackRoute(track);
+    if (!route || route->status != ServiceRouteResult::Status::Routed
+        || !m_mediaResolver->playbackWaitReason(track, *route).isEmpty()) return;
+    m_bootOccurrenceId = track.queueOccurrenceId;
+    QPointer<PlayerCore> guard(this);
+    MediaResolver *resolver = m_mediaResolver;
+    const auto completed = std::make_shared<bool>(false);
+    const auto request = resolver->prefetch(track, 0, m_qualityPolicy,
+        [guard, resolver, completed, track](Async::Result<PlayableSource> result) {
+            *completed = true;
+            if (!guard || guard->m_bootOccurrenceId != track.queueOccurrenceId
+                || guard->m_queueIndex < 0 || guard->m_queueIndex >= guard->m_queue.size()
+                || guard->m_backend->state() != PlaybackBackend::State::Stopped
+                || guard->m_queue.at(guard->m_queueIndex).queueOccurrenceId != track.queueOccurrenceId) {
+                if (result.ok() && result.value->lease.valid()) resolver->releaseLease(result.value->lease);
+                return;
+            }
+            guard->m_bootResolveRequest = 0;
+            if (!result.ok() || !guard->sourceUsable(*result.value)
+                || !guard->sourceMatchesOccurrence(*result.value, track)
+                || !resolver->sourceIsCurrent(*result.value)
+                || result.value->requestedRendition != guard->m_qualityPolicy.requested) {
+                if (result.ok() && result.value->lease.valid()) resolver->releaseLease(result.value->lease);
+                guard->m_bootOccurrenceId.clear();
+                return;
+            }
+            guard->m_bootSource = *result.value;
+            const auto reservation = resolver->beginRead(guard->m_bootSource, true);
+            if (!reservation) {
+                guard->releaseBootPrefetch();
+                return;
+            }
+            auto info = makeServiceStreamInfo(track, guard->m_bootSource, false);
+            guard->m_bootReadToken = *reservation;
+            guard->m_activeReadReservations.insert(*reservation, info.extensionId);
+            QPointer<PlayerCore> owner = guard;
+            info.readFinished = [owner, token = *reservation] {
+                if (!owner) return;
+                QMetaObject::invokeMethod(owner, [owner, token] {
+                    if (owner) owner->endReadReservation(token);
+                }, Qt::QueuedConnection);
+            };
+            guard->m_backend->prepareServiceOpening(guard->m_bootSource.url, info, true);
+        });
+    if (!*completed) m_bootResolveRequest = request;
 }
 
 void PlayerCore::revalidatePreparedLease()
@@ -610,6 +814,16 @@ void PlayerCore::onLeaseInvalidated(const QString &extensionId, const QString &c
                                     const QString &leaseId, const QString &reason)
 {
     if (extensionId.isEmpty()) return;
+    cancelDeeperPrefetch();
+    m_backend->purgeServiceOpenings(extensionId, connectionId, leaseId);
+    const auto bootRef = m_queueIndex >= 0 && m_queueIndex < m_queue.size()
+        ? MediaRef::fromUri(m_queue.at(m_queueIndex).path) : std::nullopt;
+    if ((!m_bootSource.extensionId.isEmpty() && m_bootSource.extensionId == extensionId
+         && (connectionId.isEmpty() || m_bootSource.connectionId == connectionId)
+         && (leaseId.isEmpty() || m_bootSource.lease.leaseId == leaseId))
+        || (m_bootResolveRequest && leaseId.isEmpty() && bootRef && bootRef->extensionId == extensionId
+            && (connectionId.isEmpty() || m_queue.at(m_queueIndex).extensionConnectionId.isEmpty()
+                || m_queue.at(m_queueIndex).extensionConnectionId == connectionId))) releaseBootPrefetch();
     const auto matchesTarget = [&](const QString &targetExt, const QString &targetConn) {
         if (targetExt != extensionId) return false;
         return connectionId.isEmpty() || targetConn.isEmpty() || targetConn == connectionId;
@@ -649,6 +863,8 @@ void PlayerCore::onLeaseInvalidated(const QString &extensionId, const QString &c
         if (m_mediaResolver && check) m_mediaResolver->cancel(check);
         m_preparedSource.lease = {};
         m_preparedSource.url.clear();
+        if (m_preparedReadToken) endReadReservation(m_preparedReadToken);
+        m_preparedOpeningKey.clear();
         m_preparedLeaseInvalidated = true;
         m_preparedLeaseChecked = false;
         m_backend->prepareNext({});
@@ -863,6 +1079,8 @@ void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
         return;
     }
     ++m_playbackCommandGeneration;
+    cancelDeeperPrefetch();
+    m_deeperBlocked = false;
     if (userInitiated || explicitJump
         || m_queue.at(index).queueOccurrenceId != m_continuationRecoveryOccurrenceId) {
         m_continuationRecoveryOccurrenceId.clear();
@@ -967,6 +1185,8 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
                              quint64 timingAttempt)
 {
     if (!timingAttempt) timingAttempt = PlaybackTiming::request();
+    m_firstAudioAttempt = timingAttempt;
+    m_currentFirstAudioRendered = false;
     const Track track = m_queue.at(m_queueIndex);
     if (track.path.isEmpty()) {
         return;
@@ -976,11 +1196,32 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
                           stagedStart ? RouteWait::Kind::StagedAutoNext : RouteWait::Kind::PlayCurrent)) return;
     ++m_playbackCommandGeneration;
     PlayableSource checked;
-    if (purpose == ResolvePurpose::Revalidate && m_preparedLeaseChecked && !m_preparedLeaseInvalidated
+    if (((purpose == ResolvePurpose::Revalidate && m_preparedLeaseChecked)
+         || purpose == ResolvePurpose::Play) && !m_preparedLeaseInvalidated
         && m_preparedOccurrenceId == track.queueOccurrenceId && sourceUsable(m_preparedSource)
         && sourceMatchesOccurrence(m_preparedSource, track)
-        && m_mediaResolver && m_mediaResolver->sourceIsCurrent(m_preparedSource)) {
+        && m_preparedSource.requestedRendition == m_qualityPolicy.requested
+        && m_mediaResolver && m_mediaResolver->sourceIsCurrent(m_preparedSource)
+        && m_backend->preparedServiceOpeningUsable(m_preparedSource.url,
+            makeServiceStreamInfo(track, m_preparedSource, false).openingKey)) {
         checked = std::exchange(m_preparedSource, {});
+    }
+    if (checked.url.isEmpty() && purpose == ResolvePurpose::Play
+        && m_bootOccurrenceId == track.queueOccurrenceId && sourceUsable(m_bootSource)
+        && sourceMatchesOccurrence(m_bootSource, track)
+        && m_bootSource.requestedRendition == m_qualityPolicy.requested
+        && m_mediaResolver && m_mediaResolver->sourceIsCurrent(m_bootSource)
+        && m_backend->preparedServiceOpeningUsable(m_bootSource.url,
+            makeServiceStreamInfo(track, m_bootSource, false).openingKey)) {
+        checked = std::exchange(m_bootSource, {});
+        releaseBootPrefetch(true);
+    } else if (!m_bootOccurrenceId.isEmpty()) {
+        const bool sameRanged = m_bootOccurrenceId == track.queueOccurrenceId
+            && m_bootSource.representation.mode == StreamRepresentation::Mode::Ranged
+            && m_bootSource.requestedRendition == m_qualityPolicy.requested
+            && m_mediaResolver && m_mediaResolver->sourceIsCurrent(m_bootSource)
+            && sourceMatchesOccurrence(m_bootSource, track);
+        releaseBootPrefetch(false, sameRanged);
     }
     const auto generation = m_startGeneration;
     auto *resolver = m_mediaResolver;
@@ -991,7 +1232,13 @@ void PlayerCore::playCurrent(bool notifyScrobbler, bool startPaused, bool staged
     };
     releaseActiveLease();
     if (superseded()) return;
-    releasePreparedLease();
+    const bool keepPreparedCache = checked.url.isEmpty()
+        && m_preparedOccurrenceId == track.queueOccurrenceId
+        && m_preparedSource.representation.mode == StreamRepresentation::Mode::Ranged
+        && m_preparedSource.requestedRendition == m_qualityPolicy.requested
+        && m_mediaResolver && m_mediaResolver->sourceIsCurrent(m_preparedSource)
+        && sourceMatchesOccurrence(m_preparedSource, track);
+    releasePreparedLease(!checked.url.isEmpty(), keepPreparedCache);
     if (superseded()) return;
     if (track.hasServiceSource()) {
         if (!m_mediaResolver) {
@@ -1394,11 +1641,13 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
             m_activeSource.url,
             makeServiceStreamInfo(m_currentTrack, m_activeSource, /*restoringPosition=*/false));
     }
+    m_startInProgress = true;
     if (startPaused) {
         m_backend->loadPaused(m_activeSource.url);
     } else {
         m_backend->play(m_activeSource.url);
     }
+    m_startInProgress = false;
     if (startGeneration == m_startGeneration && !m_withdrawnServicePosition) prepareNext();
 }
 
@@ -1816,6 +2065,8 @@ void PlayerCore::seekTo(qint64 positionMs)
     if (m_pendingServiceResume) m_pendingServiceResume->position = positionMs;
     m_sessionTracker->seek(from, positionMs);
     if (!withdrawn) m_backend->seek(positionMs);
+    const qint64 duration = m_backend->duration();
+    if (duration > 0 && positionMs >= std::max<qint64>(0, duration - 10000)) prepareNext();
 }
 
 void PlayerCore::setVolume(double volume0To1)
@@ -2683,6 +2934,7 @@ void PlayerCore::serviceRoutingChanged(bool approvalsSettled)
         releasePreparedLease();
         prepareNext();
     }
+    QTimer::singleShot(0, this, [this] { maybeBootPrefetch(); });
 }
 
 void PlayerCore::markTracksMissing(const QStringList &paths)
@@ -2821,6 +3073,7 @@ void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNex
     m_backend->stabilizeGaplessHandoff();
     m_pendingDsdTakeover.active = false;
     cancelMediaResolution();
+    releaseBootPrefetch();
     releasePreparedLease();
     m_backend->prepareNext({});
     QVector<Track> replacement;
@@ -2973,6 +3226,7 @@ void PlayerCore::presentTrack(const Track &track)
     m_pendingStagedStartPath.clear();
     m_currentTrack = track;
     emit currentTrackChanged(m_currentTrack, /*notifyScrobbler=*/false);
+    QTimer::singleShot(0, this, [this] { maybeBootPrefetch(); });
 }
 
 void PlayerCore::prepareNext()
@@ -3054,6 +3308,7 @@ void PlayerCore::prepareNext()
     }
     if (!stopGapless && candidate.hasServiceSource()) {
         m_backend->prepareNext({});
+        if (!m_currentFirstAudioRendered) return;
         if (!m_mediaResolver) return;
         m_preparedResolveExtensionId.clear();
         m_preparedResolveConnectionId.clear();
@@ -3083,13 +3338,33 @@ void PlayerCore::prepareNext()
                 guard->m_prepareResolveRequest = 0;
                 guard->m_preparedResolveExtensionId.clear();
                 guard->m_preparedResolveConnectionId.clear();
-                if (!result.ok() || !guard->sourceUsable(*result.value)) {
+                if (!result.ok() || !guard->sourceUsable(*result.value)
+                    || !resolver->sourceIsCurrent(*result.value)
+                    || !guard->sourceMatchesOccurrence(*result.value, candidate)
+                    || result.value->requestedRendition != guard->m_qualityPolicy.requested) {
                     if (result.ok() && result.value->lease.valid() && resolver)
                         resolver->releaseLease(result.value->lease);
                     return;
                 }
                 guard->m_preparedSource = *result.value;
                 guard->m_preparedLeaseInvalidated = false;
+                const auto reservation = resolver->beginRead(guard->m_preparedSource, true);
+                if (!reservation) {
+                    guard->releasePreparedLease();
+                    return;
+                }
+                auto info = makeServiceStreamInfo(candidate, guard->m_preparedSource, false);
+                guard->m_preparedOpeningKey = info.openingKey;
+                guard->m_preparedReadToken = *reservation;
+                guard->m_activeReadReservations.insert(*reservation, info.extensionId);
+                QPointer<PlayerCore> owner = guard;
+                info.readFinished = [owner, token = *reservation] {
+                    if (!owner) return;
+                    QMetaObject::invokeMethod(owner, [owner, token] {
+                        if (owner) owner->endReadReservation(token);
+                    }, Qt::QueuedConnection);
+                };
+                guard->m_backend->prepareServiceOpening(guard->m_preparedSource.url, info, false);
                 // The transport advances explicitly once validation and the
                 // durable start can be checked on the player thread.
             });

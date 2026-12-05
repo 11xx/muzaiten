@@ -2,6 +2,7 @@
 
 #include <QtGlobal>
 #include <memory>
+#include <functional>
 
 using GstElement = struct _GstElement;
 using GstBus = struct _GstBus;
@@ -29,7 +30,8 @@ public:
         std::shared_ptr<Observation> m_observation;
     };
 
-    GstPlaybackTiming(quint64 attempt, GstElement *pipeline, GstElement *sink, bool network);
+    GstPlaybackTiming(quint64 attempt, GstElement *pipeline, GstElement *sink, bool network,
+                      std::function<void(quint64)> rendered = {});
     ~GstPlaybackTiming();
     GstPlaybackTiming(const GstPlaybackTiming &) = delete;
     GstPlaybackTiming &operator=(const GstPlaybackTiming &) = delete;

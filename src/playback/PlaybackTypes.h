@@ -31,6 +31,8 @@ struct PlaybackProfile {
     // Upper capacity budget (in MiB) for the host stream fetcher's dynamic
     // in-memory buffer. Time-based watermarks stay bounded within this budget.
     int streamBufferMb = 16;
+    // Shared process-local budget for encoded extension openings.
+    int openingCacheMb = 32;
 
     // When muzaiten takes a card away from PipeWire (bit-perfect, or a DSD
     // takeover), optionally hand it back automatically after playback goes idle

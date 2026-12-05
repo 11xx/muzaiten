@@ -103,12 +103,33 @@ public:
         qint64 durationMs = 0;
         qint64 expiresAtMs = 0;
         bool restoringPosition = false;
+        QString openingKey;
+        QString extensionId;
+        QString connectionId;
+        QString leaseId;
+        std::function<void()> readFinished;
     };
     virtual void setServiceStreamInfo(const QUrl &resolvedUrl, const ServiceStreamInfo &info)
     {
         Q_UNUSED(resolvedUrl);
         Q_UNUSED(info);
     }
+    virtual void prepareServiceOpening(const QUrl &, const ServiceStreamInfo &info, bool)
+    {
+        if (info.readFinished) info.readFinished();
+    }
+    virtual bool preparedServiceOpeningUsable(const QUrl &, const QString & = {}) const { return false; }
+    virtual void discardPreparedServiceOpening() {}
+    using SpeculativeDone = std::function<void(bool)>;
+    virtual void fetchSpeculativeOpening(const QUrl &, const ServiceStreamInfo &info, SpeculativeDone done)
+    {
+        if (info.readFinished) info.readFinished();
+        if (done) done(false);
+    }
+    virtual void cancelSpeculativeOpening() {}
+    virtual void purgeServiceOpenings(const QString & = {}, const QString & = {}, const QString & = {}) {}
+    virtual qint64 serviceOpeningCacheBytes() const { return 0; }
+    virtual qint64 serviceOpeningCacheBudgetBytes() const { return 0; }
     // Arms in-RAM audio fingerprinting for a contiguous playback pass starting
     // from 0:00 of stableMediaUri, or disarms when empty. Never writes to disk.
     virtual void setPlaybackFingerprintTarget(const QString &stableMediaUri)
@@ -214,6 +235,8 @@ protected:
     ServiceClock serviceClock() const { return m_serviceClock; }
 
 signals:
+    void firstAudioRendered(quint64 attempt);
+    void serviceOpeningReady(const QString &key);
     void stateChanged(PlaybackBackend::State state);
     void positionChanged(qint64 positionMs);
     void durationChanged(qint64 durationMs);

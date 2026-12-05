@@ -41,6 +41,10 @@ PlaybackProfile playbackProfileFromJson(const QString &json)
         profile.streamBufferMb = std::clamp(
             root.value(QStringLiteral("streamBufferMb")).toInt(profile.streamBufferMb), 1, 256);
     }
+    if (root.contains(QStringLiteral("openingCacheMb"))) {
+        profile.openingCacheMb = std::clamp(
+            root.value(QStringLiteral("openingCacheMb")).toInt(profile.openingCacheMb), 1, 256);
+    }
 
     // Cross-mode memory. Fall back to the active fields so profiles saved before
     // these were introduced still seed sensible per-mode defaults.
@@ -81,6 +85,7 @@ QString playbackProfileToJson(const PlaybackProfile &profile)
     root.insert(QStringLiteral("readAheadMb"), profile.readAheadMb);
     root.insert(QStringLiteral("streamFetcher"), profile.streamFetcher);
     root.insert(QStringLiteral("streamBufferMb"), profile.streamBufferMb);
+    root.insert(QStringLiteral("openingCacheMb"), profile.openingCacheMb);
     root.insert(QStringLiteral("sharedSink"), profile.sharedSink);
     root.insert(QStringLiteral("sharedSoftwareVolume"), profile.sharedSoftwareVolume);
     root.insert(QStringLiteral("sharedAllowResample"), profile.sharedAllowResample);

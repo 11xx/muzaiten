@@ -402,8 +402,13 @@ private:
     void cancelMediaResolution();
     void releaseActiveLease();
     void releaseReadReservations();
+    void endReadReservation(quint64 token);
     void clearServiceArtworkSource();
-    void releasePreparedLease();
+    void releasePreparedLease(bool preserveOpening = false, bool keepCachedOpening = false);
+    void maybeBootPrefetch();
+    void releaseBootPrefetch(bool preserveOpening = false, bool keepCachedOpening = false);
+    void cancelDeeperPrefetch();
+    void startDeeperPrefetch(int depth);
     void revalidatePreparedLease();
     qint64 seekPosition() const;
     void revalidateAndResumeActive(qint64 resumePositionMs, bool playing);
@@ -457,6 +462,15 @@ private:
     Async::RequestId m_prepareResolveRequest = 0;
     Async::RequestId m_leaseCheckRequest = 0;
     Async::RequestId m_preparedCheckRequest = 0;
+    Async::RequestId m_bootResolveRequest = 0;
+    Async::RequestId m_deeperResolveRequest = 0;
+    quint64 m_preparedReadToken = 0;
+    quint64 m_bootReadToken = 0;
+    quint64 m_deeperReadToken = 0;
+    quint64 m_deeperGeneration = 0;
+    bool m_deeperBlocked = false;
+    PlayableSource m_deeperSource;
+    QString m_preparedOpeningKey;
     quint64 m_startGeneration = 0;
     // Counts explicit playback transport commands (playAt/playCurrent/stop/clearAll/stage).
     quint64 m_playbackCommandGeneration = 0;
@@ -474,6 +488,11 @@ private:
     qint64 m_continuationRecoveryPositionMs = -1;
     bool m_preparedLeaseInvalidated = false;
     bool m_preparedLeaseChecked = false;
+    QString m_bootOccurrenceId;
+    PlayableSource m_bootSource;
+    bool m_currentFirstAudioRendered = false;
+    bool m_startInProgress = false;
+    quint64 m_firstAudioAttempt = 0;
     struct ServiceStart {
         bool notifyScrobbler;
         bool startPaused;

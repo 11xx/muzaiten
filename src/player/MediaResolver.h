@@ -185,6 +185,10 @@ struct PlaybackSessionEvent;
 
 class MediaResolver {
 public:
+    struct PrefetchLimits {
+        int maxDepth = 1;
+        int intervalMs = 0;
+    };
     using Done = std::function<void(Async::Result<PlayableSource>)>;
     using CheckDone = std::function<void(Async::Result<LeaseCheckResult>)>;
     using LeaseInvalidated = std::function<void(const QString &extensionId, const QString &connectionId,
@@ -199,6 +203,12 @@ public:
         Q_UNUSED(timingAttempt);
         return resolve(track, purpose, std::move(done));
     }
+    virtual Async::RequestId prefetch(const Track &track, int depth, const QualityPolicy &policy, Done done)
+    {
+        Q_UNUSED(depth);
+        return resolve(track, ResolvePurpose::Prefetch, policy, std::move(done));
+    }
+    virtual PrefetchLimits prefetchLimits(const Track &) const { return {}; }
     virtual std::shared_ptr<const ServiceRoutingTable> serviceRouting() const { return nullptr; }
     virtual std::optional<ServiceRouteResult> trackRoute(
         const Track &, ServiceRoutingTable::TrackUse = ServiceRoutingTable::TrackUse::Playback) const { return std::nullopt; }

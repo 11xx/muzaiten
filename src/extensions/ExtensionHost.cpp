@@ -464,6 +464,12 @@ public:
                   const auto *entry = find(id);
                   return entry ? entry->generation : 0;
               },
+              .prefetchLimits = [this](const QString &id) -> MediaResolver::PrefetchLimits {
+                  const auto *entry = find(id);
+                  if (!entry) return {};
+                  const auto &cap = entry->manifest.status.streamingCapacity;
+                  return {cap.maxPrefetchDepth, cap.minSpeculativeResolveIntervalMs};
+              },
               .canAdmitPlayback = [this](const QString &id, QString *errorOut) {
                   return canAdmitReportablePlayback(id, errorOut);
               },

@@ -28,6 +28,12 @@
 
 ### Performance
 
+- Extension playback keeps encoded stream openings in a bounded RAM cache
+  (32 MiB default). The next queued extension track is prepared after first
+  rendered audio; a restored extension track can be prefetched while idle.
+  Matching ranged openings resume with validator-checked byte ranges, while
+  sequential openings retain their original reader until playback.
+
 - Extension network streams use a host-owned stream fetcher with a bounded
   per-stream memory buffer (16 MiB default) and adaptive time-based watermarks
   on a dedicated worker thread. Playback starts as soon as preroll can run,
