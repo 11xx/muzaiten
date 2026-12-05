@@ -671,7 +671,7 @@ public:
         record.remove("probation");
         if (!releases.save(id, record)) {
             emit q->notice(u"Could not confirm the updated extension"_s, 12000);
-            return;
+            if (releases.records().value(id).toObject() != record) return;
         }
         find(id)->checkingLaunch = false;
     }
@@ -696,7 +696,16 @@ public:
         auto *entry = find(id);
         auto record = releases.records().value(id).toObject();
         const auto probation = record.value("probation").toObject();
+        if (probation.isEmpty() && !record.contains("restore_approval")) return;
         entry->checkingLaunch = false;
+        entry->updating = true;
+        entry->enabled = false;
+        invalidateSecretBinding(*entry);
+        invalidateCatalogue(*entry, u"extension_unavailable"_s);
+        clearCheckedProvenance(*entry);
+        invalidateSignIn(*entry);
+        replaceProcess(*entry, u"Restoring the previous extension release"_s);
+        clearBinding(*entry);
         if (!probation.isEmpty()) {
             auto previous = probation.value("record").toObject();
             previous.insert("previous", record.value("directory"));
@@ -712,11 +721,10 @@ public:
             previous.remove("migrate_from");
             if (!releases.save(id, previous)) {
                 emit q->notice(u"Could not reactivate the previous extension release"_s, 12000);
-                return;
+                if (releases.records().value(id).toObject() != previous) return;
             }
             record = std::move(previous);
         }
-        if (!record.contains("restore_approval")) return;
         const auto saved = record.value("restore_approval").toString();
         const auto approval = readApproval(saved);
         auto previous = ExtensionManifestReader::read(releases.manifest(id, record));
@@ -726,14 +734,6 @@ public:
             emit q->notice(u"Previous extension files do not match their approval"_s, 12000);
             return;
         }
-        entry->updating = true;
-        entry->enabled = false;
-        invalidateSecretBinding(*entry);
-        invalidateCatalogue(*entry, u"extension_unavailable"_s);
-        clearCheckedProvenance(*entry);
-        invalidateSignIn(*entry);
-        replaceProcess(*entry, u"Restoring the previous extension release"_s);
-        clearBinding(*entry);
         previous.status.outboxBacklog = entry->manifest.status.outboxBacklog;
         previous.status.oldestUnackedMs = entry->manifest.status.oldestUnackedMs;
         entry->manifest = std::move(previous);
@@ -750,6 +750,7 @@ public:
             e->updating = false;
             e->blocked = false;
             e->retryAt = 0;
+            e->wakeFailed = false;
             e->crashes.clear();
             e->opening.reset();
             e->reopenRejected = false;
@@ -4308,8 +4309,7 @@ void ExtensionHost::releaseCommand(const QString &operation, QJsonObject args, s
                         if (!added.isEmpty()) {
                             hold = u"Approve new capabilities: "_s + added.join(u", "_s);
                             reviewDigest = record.value("installed_digest").toString();
-                        }
-                        else if (d->mediaBusy(*entry) || entry->opening || entry->removing || entry->updating) {
+                        } else if (d->mediaBusy(*entry) || entry->opening || entry->removing || entry->updating) {
                             d->pendingUpdates.insert(ext);
                             hold = u"Deferred until the extension is idle"_s;
                         }

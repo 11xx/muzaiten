@@ -100,7 +100,7 @@ def check(case, root):
     ext = "example.release"
 
     def package(v, trust, pub=None, minimum="1", rotation=None, repository="owner/fixture", extra=(),
-                protocol=1, bad_hello=False):
+                protocol=1, bad_hello=False, hold_hello=False):
         manifest = dict(manifest_version=1, protocol_versions=[protocol], id=ext, name="Release fixture",
                         version=v, publisher="Fixture", executable="helper", release_repository=repository,
                         args=[ext, v, "--bootstrap-slot", "credential", "--trace", str(trace)],
@@ -110,6 +110,8 @@ def check(case, root):
         if automatic:
             manifest["args"] += ["--audio-seconds", "30"]
             manifest["capabilities"].append("media.resolve")
+        if hold_hello:
+            manifest["args"].append("--hold-hello")
         if bad_hello:
             manifest["optional_capabilities"] = []
             del manifest["secret_slots"]
@@ -222,7 +224,21 @@ def check(case, root):
             assert "unsupported_protocol" in refusal["error"]
             wait_for(lambda: status()["version"] == "2" and status()["approved_version"] == "2")
             assert status()["trust"] == "first-party" and status()["state"] != "needs-update"
-            quit_and_verify(env, restarted)
+
+            ext = "example.publisher"
+            package("10", "third-party", signer, hold_hello=True)
+            wait_for(checked)
+            wait_for(lambda: any(e["event"] == "hello" and e["version"] == "10" for e in events()))
+            assert json.loads(active.read_bytes())["probation"]["record"]["version"] == "8"
+            restarted.kill()
+            restarted.wait(5)
+        with desktop(env, root / "interrupted-launch.log") as recovered:
+            ctl(env, "startup", "--wait", "runtime_ready", "--timeout", "15000")
+            wait_for(lambda: status()["failed_version"] == "10" and connection())
+            assert status()["rollback_reason"] == "launch_interrupted" and status()["approved_version"] == "8"
+            assert connection()["connection"] == first["connection"] and status()["granted"] == before["granted"]
+            assert json.loads(active.read_bytes())["approved_files"] == before_record["approved_files"]
+            quit_and_verify(env, recovered)
 
     with server(assets) as (origin, requests):
         directory = root / "local"

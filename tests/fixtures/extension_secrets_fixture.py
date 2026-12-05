@@ -49,6 +49,7 @@ def main():
     parser.add_argument("id")
     parser.add_argument("version")
     parser.add_argument("--bootstrap-slot", default="")
+    parser.add_argument("--hold-hello", action="store_true")
     parser.add_argument("--audio-seconds", type=float, default=0.05)
     parser.add_argument("--trace", default="")
     args = parser.parse_args()
@@ -200,8 +201,10 @@ def main():
         kind = message["type"]
         wire = message.get("id")
         if kind == "hello":
-            trace("hello", protocol_versions=message["protocol_versions"],
+            trace("hello", version=args.version, protocol_versions=message["protocol_versions"],
                   host_features=message.get("host_features", []), features=message.get("features", []))
+            if args.hold_hello:
+                return
             granted.clear()
             granted.update(message["granted"])
             emit("hello", protocol_version=1, extension={"id": args.id, "version": args.version},
