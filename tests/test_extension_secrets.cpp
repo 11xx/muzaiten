@@ -369,7 +369,13 @@ public:
                 return connection.send(message.createReply(
                     matches(true, false, u"/org/freedesktop/secrets/collection/session/item"_s)));
             }
-            return connection.send(message.createReply(matches(mode == DeletePrompt || mode == HoldDelete || mode == DeleteUnprompted, mode == Locked)));
+            if (mode == DeleteUnprompted) {
+                const QList<QDBusObjectPath> items{QDBusObjectPath(u"/org/freedesktop/secrets/collection/login/one"_s),
+                                                   QDBusObjectPath(u"/org/freedesktop/secrets/collection/login/two"_s)};
+                return connection.send(message.createReply({QVariant::fromValue(items),
+                                                            QVariant::fromValue(QList<QDBusObjectPath>{})}));
+            }
+            return connection.send(message.createReply(matches(mode == DeletePrompt || mode == HoldDelete, mode == Locked)));
         }
         if (message.member() == u"Delete"_s) {
             ++deletes;
@@ -1388,7 +1394,7 @@ private slots:
         QVERIFY(service.start());
         QTRY_COMPARE(host.extensions().first().cleanupPending, 0);
         QTRY_VERIFY(host.extensions().first().cleanupError.isEmpty());
-        QCOMPARE(service.deletes, 2);
+        QCOMPARE(service.deletes, 4);
         QCOMPARE(service.secretReadAttempts, 0);
         QCOMPARE(access(active, ExtensionSecrets::Operation::Get), SecretResult::Ok);
         QVERIFY(host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool());

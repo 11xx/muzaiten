@@ -47,6 +47,7 @@ struct Task {
     std::optional<Backend> hostBackend = {};
     bool verify = false;
     bool probeDestination = false;
+    bool retiredCleanup = false;
     bool current() const { return !deadline.hasExpired() && active(); }
 };
 
@@ -121,6 +122,15 @@ public:
         g_autoptr(GVariant) locked = g_variant_get_child_value(matches, 1);
         const auto unlockedCount = g_variant_n_children(unlocked);
         const auto lockedCount = g_variant_n_children(locked);
+        if (task.retiredCleanup && unlockedCount) {
+            for (gsize index = 0; index < unlockedCount; ++index) {
+                const char *path = nullptr;
+                g_variant_get_child(unlocked, index, "&o", &path);
+                auto removed = remove(path);
+                if (removed.result != Result::Ok && removed.result != Result::Missing) return removed;
+            }
+            return {lockedCount ? Result::Locked : Result::Ok, {}, false};
+        }
         if (unlockedCount + lockedCount > 1) return answer;
         if (lockedCount) return {Result::Locked, {}, {}};
         const char *item = nullptr;
@@ -507,7 +517,7 @@ public:
                 session(task);
                 continue;
             }
-            if (backend == Backend::Passphrase && !stores.vault) {
+            if (backend == Backend::Passphrase && !stores.vault && !task.retiredCleanup) {
                 task.reply(Result::Locked, {});
                 continue;
             }
@@ -515,6 +525,8 @@ public:
             const Stores worker{stores.scope, stores.vaultScope, stores.stateRoot,
                                 backend == Backend::Passphrase ? stores.vault : nullptr, stores.keyring, {}};
             launch(task.deadline, [task, backend, worker](GCancellable *cancel) {
+                if (task.retiredCleanup && backend == Backend::Passphrase && !worker.vault)
+                    return Answer{ExtensionSecretVault::lockedSlotStatus(worker.stateRoot), {}, false};
                 if (!task.verify) return worker.access(backend, task, cancel);
                 QByteArray keyringOwner;
                 auto verification = task;
@@ -744,14 +756,10 @@ void ExtensionSecrets::discard(const QString &extension, const QByteArray &finge
         reply(d->stores.memory.remove(key) ? Result::Ok : Result::Missing, {});
         return;
     }
-    if (backend == Backend::Passphrase && !d->stores.vault) {
-        reply(ExtensionSecretVault::lockedSlotStatus(d->stores.stateRoot), {});
-        return;
-    }
     if (d->stopped || d->pending.size() >= maxPending) { reply(Result::Busy, {}); return; }
     d->pending.enqueue({key, {}, Operation::Delete, QDeadlineTimer(8000, Qt::PreciseTimer),
         [epoch = d->vaultEpoch, backend] { return backend != Backend::Passphrase || *epoch; },
-        std::move(reply), nullptr, false, backend});
+        std::move(reply), nullptr, false, backend, false, false, true});
     d->dispatch();
 }
 
