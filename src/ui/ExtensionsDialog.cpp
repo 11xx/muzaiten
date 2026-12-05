@@ -173,6 +173,7 @@ QString friendlyStatusLabel(const ExtensionStatus &ext)
     if (ext.updateAvailable) return QStringLiteral("Update ready");
     switch (ext.state) {
     case ExtensionStatus::State::Disabled: return QStringLiteral("Disabled");
+    case ExtensionStatus::State::NeedsUpdate: return QStringLiteral("Needs an update");
     case ExtensionStatus::State::NeedsApproval: return QStringLiteral("Needs approval");
     case ExtensionStatus::State::Stopped: return QStringLiteral("Ready (idle)");
     case ExtensionStatus::State::Starting: return QStringLiteral("Starting…");
@@ -669,7 +670,8 @@ void ExtensionsDialog::updateInspector()
     // Diagnostics / Activity (shown only when actionable or non-zero)
     QStringList diag;
     if (!ext->message.isEmpty()) diag.append(ext->message);
-    if (!ext->lastError.isEmpty()) diag.append(ext->lastError);
+    if (ext->state == ExtensionStatus::State::NeedsUpdate) diag.append(ext->compatibilityMessage());
+    else if (!ext->lastError.isEmpty()) diag.append(ext->lastError);
     if (ext->outboxBacklog > 0) {
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
         const QString age = ext->oldestUnackedMs > 0
@@ -712,7 +714,8 @@ void ExtensionsDialog::updateInspector()
 void ExtensionsDialog::updateActions()
 {
     const ExtensionStatus *extension = selected();
-    const bool blocked = extension && (extension->state == ExtensionStatus::State::Crashed
+    const bool incompatible = extension && extension->state == ExtensionStatus::State::NeedsUpdate;
+    const bool blocked = extension && (incompatible || extension->state == ExtensionStatus::State::Crashed
         || extension->state == ExtensionStatus::State::Refused);
     const bool enabled = extension && !blocked && extension->state != ExtensionStatus::State::Disabled
         && extension->state != ExtensionStatus::State::NeedsApproval;
@@ -741,11 +744,11 @@ void ExtensionsDialog::updateActions()
     m_openBtn->setVisible(canOpen);
     m_openBtn->setEnabled(canOpen);
 
-    m_enable->setEnabled(extension && !m_mutating && !enabled);
+    m_enable->setEnabled(extension && !m_mutating && !incompatible && !enabled);
     m_enable->setText(extension && extension->state == ExtensionStatus::State::NeedsApproval
         ? QStringLiteral("Approve and enable")
         : blocked ? QStringLiteral("Re-enable") : QStringLiteral("Enable"));
-    m_enable->setVisible(extension != nullptr && !enabled && !extension->updateAvailable);
+    m_enable->setVisible(extension != nullptr && !incompatible && !enabled && !extension->updateAvailable);
 
     const bool signInActive = !m_signInOwner.isEmpty();
     const bool canSignIn = signInActive || (enabled && !m_mutating && extension->signInAvailable);

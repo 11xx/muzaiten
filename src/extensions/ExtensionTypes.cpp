@@ -44,6 +44,7 @@ QString extensionStateName(ExtensionStatus::State state)
     switch (state) {
     case ExtensionStatus::State::Disabled: return QStringLiteral("disabled");
     case ExtensionStatus::State::NeedsApproval: return QStringLiteral("needs-approval");
+    case ExtensionStatus::State::NeedsUpdate: return QStringLiteral("needs-update");
     case ExtensionStatus::State::Stopped: return QStringLiteral("stopped");
     case ExtensionStatus::State::Starting: return QStringLiteral("starting");
     case ExtensionStatus::State::Ready: return QStringLiteral("ready");
@@ -59,6 +60,7 @@ bool extensionCanInvokeActions(ExtensionStatus::State state)
     switch (state) {
     case ExtensionStatus::State::Disabled:
     case ExtensionStatus::State::NeedsApproval:
+    case ExtensionStatus::State::NeedsUpdate:
     case ExtensionStatus::State::Crashed:
     case ExtensionStatus::State::Refused:
         return false;
@@ -102,6 +104,18 @@ QJsonObject ExtensionStreamingCapacity::toJson() const
             {QStringLiteral("min_speculative_resolve_interval_ms"), minSpeculativeResolveIntervalMs},
             {QStringLiteral("max_prefetch_depth"), maxPrefetchDepth},
             {QStringLiteral("declared"), declared}};
+}
+
+QJsonObject ExtensionStatus::compatibilityJson() const
+{
+    if (state != State::NeedsUpdate) return {};
+    return {{QStringLiteral("reason"), lastError},
+            {QStringLiteral("missing"), QJsonArray::fromStringList(missingRequirements)}};
+}
+
+QString ExtensionStatus::compatibilityMessage() const
+{
+    return QStringLiteral("Needs an update (%1, %2)").arg(lastError, missingRequirements.join(QStringLiteral(", ")));
 }
 
 QJsonObject extensionStatusJson(const ExtensionStatus &status)
@@ -158,6 +172,7 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
             {QStringLiteral("account_label"), status.accountLabel},
             {QStringLiteral("account_handle"), status.accountHandle},
             {QStringLiteral("readiness"), readiness}, {QStringLiteral("connections"), connections},
+            {QStringLiteral("compatibility"), status.compatibilityJson()},
             {QStringLiteral("state"), extensionStateName(status.state)}, {QStringLiteral("message"), status.message},
             {QStringLiteral("actions"), actions}, {QStringLiteral("outbox_backlog"), status.outboxBacklog},
             {QStringLiteral("oldest_unacked_ms"), status.oldestUnackedMs}, {QStringLiteral("last_error"), status.lastError},

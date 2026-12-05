@@ -19,6 +19,19 @@ request waits for its stored approval to verify. The host assigns track
 ownership and reads account metadata only after it verifies approvals and
 loads saved connections. Each launch rechecks the executable and manifest against the approved fingerprint.
 
+**Needs an update** means the helper requires a protocol or host feature this
+installation cannot provide. The manager and `muzaiten extensions status`
+show which requirement failed. Install a compatible extension release, then
+approve the changed manifest through the update flow. An unavailable optional
+feature leaves the helper usable. Compatibility depends on the protocol and
+required features.
+
+The YouTube Music manifest uses `protocol_versions: [1]`. Its
+`requires_features` should include `stream-transport` and `services` for
+stream handles and service routing. Its `optional_features` should include
+`streaming-capacity` and `prefetch` when ordinary playback works with default
+stream limits and on-demand openings.
+
 An enabled helper runs as the current user without a sandbox. Capability
 grants restrict the protocol operations the host accepts; they do not restrict
 the helper's operating-system permissions. Install only helpers you trust.

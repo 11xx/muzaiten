@@ -66,6 +66,23 @@ def check(case):
         wait_for(lambda: any(e["event"] == "session-stored" for e in events()))
         action(op="use-secret", expect="first", tag="before")
         wait_for(lambda: any(e["event"] == "session-checked" and e["tag"] == "before" and e["matches"] for e in events()))
+        manifest["requires_features"] = ["presentation"]
+        descriptor.write_text(json.dumps(manifest))
+        assert status()["state"] == "needs-update"
+        refusal = ctl(env, "extensions", "update", ext, success=False)
+        assert "missing_host_feature" in refusal["error"] and "presentation" in refusal["error"]
+        retained, = [c for c in status()["connections"] if not c["retired"]]
+        assert retained["connection"] == first["connection"] and retained["generation"] == first["generation"]
+        manifest["requires_features"] = ["services"]
+        descriptor.write_text(json.dumps(manifest))
+        assert status()["update_available"] and status()["capabilities_changed"] is False
+        assert "extensions update" in ctl(env, "extensions", "enable", ext, success=False)["error"]
+        ctl(env, "extensions", "update", ext)
+        migrated = wait_for(lambda: (c if (c := current()) and c["generation"] > first["generation"] else None))
+        assert migrated["connection"] == first["connection"] and not status()["update_available"]
+        action(op="use-secret", expect="first", tag="feature-update")
+        wait_for(lambda: any(e["event"] == "session-checked" and e["tag"] == "feature-update"
+                             and e["matches"] for e in events()))
         manifest.update(version="2", args=[ext, "2", *manifest["args"][2:]])
         descriptor.write_text(json.dumps(manifest))
         refused = subprocess.run([build / "muzaiten", "extensions", "enable", ext, "--grant", "secrets"],
@@ -81,7 +98,7 @@ def check(case):
         plain = subprocess.check_output([build / "muzaiten", "extensions", "status", ext], env=env, text=True)
         assert "1 -> 2" in plain and "unchanged" in plain, plain
         ctl(env, "extensions", "update", ext)
-        updated = wait_for(lambda: (c if (c := current()) and c["generation"] > first["generation"] else None))
+        updated = wait_for(lambda: (c if (c := current()) and c["generation"] > migrated["generation"] else None))
         assert updated["connection"] == first["connection"] and not status()["update_available"]
         wait_for(lambda: any(e["launch"] > 1 and e["event"] == "secrets.get" and e["ok"] for e in events()))
         action(op="use-secret", expect="first", tag="after")

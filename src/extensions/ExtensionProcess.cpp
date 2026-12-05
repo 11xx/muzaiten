@@ -154,7 +154,9 @@ bool ExtensionProcess::start()
     m_process->setArguments(m_manifest.arguments);
     connect(m_process, &QProcess::started, this, [this] {
         send({{QStringLiteral("v"), 1}, {QStringLiteral("type"), QStringLiteral("hello")},
-              {QStringLiteral("protocol_versions"), QJsonArray{1}},
+              {QStringLiteral("protocol_versions"), ExtensionProtocol::versions},
+              {QStringLiteral("host_features"), QJsonArray::fromStringList(ExtensionProtocol::features)},
+              {QStringLiteral("features"), QJsonArray::fromStringList(m_manifest.negotiatedFeatures)},
               {QStringLiteral("host"), QJsonObject{{QStringLiteral("name"), QStringLiteral("muzaiten")},
                                                   {QStringLiteral("version"), QString::fromLatin1(muzaiten::buildVersion)}}},
               {QStringLiteral("granted"), QJsonArray::fromStringList(m_manifest.status.granted)}});
@@ -518,7 +520,9 @@ void ExtensionProcess::receive(const QJsonObject &message, qsizetype lineBytes)
     if (!m_ready) {
         if (lineBytes > defaultLineLimit) { fail(QStringLiteral("extension_protocol_error")); return; }
         const auto identity = message.value(QStringLiteral("extension")).toObject();
-        if (type != QStringLiteral("hello") || message.value(QStringLiteral("protocol_version")) != QJsonValue(1)
+        const auto selected = message.value(QStringLiteral("protocol_version"));
+        if (type != QStringLiteral("hello") || !ExtensionProtocol::versions.contains(selected)
+            || !m_manifest.protocolVersions.contains(selected)
             || identity.value(QStringLiteral("id")).toString() != m_manifest.status.id
             || identity.value(QStringLiteral("version")).toString() != m_manifest.status.version) {
             fail(QStringLiteral("protocol_mismatch")); return;

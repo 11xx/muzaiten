@@ -19,6 +19,7 @@ ExtensionManifest fixtureManifest(const QString &fault, bool bidirectional)
 {
     ExtensionManifest manifest;
     manifest.valid = true;
+    manifest.protocolVersions = {1};
     manifest.status.id = QStringLiteral("example.fixture");
     manifest.status.version = QStringLiteral("1.0");
     manifest.status.executable = bidirectional ? QFileInfo(fixturePath()).dir().filePath(QStringLiteral("extension_session_fixture.py"))

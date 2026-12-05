@@ -1469,6 +1469,26 @@ private slots:
         QCOMPARE(previous.count(), 1);
     }
 
+    void incompatibleExtensionShowsUpdateReason()
+    {
+        ExtensionsDialog dialog(nullptr);
+        ExtensionStatus ext;
+        ext.id = ext.name = QStringLiteral("example.fixture");
+        ext.state = ExtensionStatus::State::NeedsUpdate;
+        ext.lastError = QStringLiteral("unsupported_protocol");
+        ext.missingRequirements = {QStringLiteral("protocol-2")};
+        dialog.m_extensions = {ext};
+        dialog.m_table->setRowCount(1);
+        dialog.m_table->selectRow(0);
+        dialog.updateInspector();
+        dialog.updateActions();
+        QCOMPARE(dialog.m_detailStatusPill->text(), QStringLiteral("Needs an update"));
+        QVERIFY(dialog.m_detailActivity->text().contains(QStringLiteral("unsupported_protocol")));
+        QVERIFY(dialog.m_detailActivity->text().contains(QStringLiteral("protocol-2")));
+        QVERIFY(dialog.m_enable->isHidden());
+        QVERIFY(!dialog.m_updateBtn->isEnabled());
+    }
+
     void crashedExtensionCanBeReenabledInOneStep()
     {
         ExtensionsDialog dialog(nullptr);

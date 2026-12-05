@@ -505,7 +505,7 @@ public:
               },
               .prefetchLimits = [this](const QString &id) -> MediaResolver::PrefetchLimits {
                   const auto *entry = find(id);
-                  if (!entry) return {};
+                  if (!entry || !entry->manifest.negotiatedFeatures.contains(ExtensionProtocol::prefetch)) return {0, 0};
                   const auto &cap = entry->manifest.status.streamingCapacity;
                   return {cap.maxPrefetchDepth, cap.minSpeculativeResolveIntervalMs};
               },
@@ -1983,6 +1983,25 @@ public:
             if (!shuttingDown) { tick(); scheduleWakes(); }
         });
     }
+    bool recordIncompatibility(Entry &entry, const ExtensionManifest &current)
+    {
+        if (current.status.state != ExtensionStatus::State::NeedsUpdate
+            || current.status.id != entry.manifest.status.id
+            || entry.manifest.status.message == QStringLiteral("Duplicate extension identifier")) return false;
+        const auto &previous = entry.manifest.status;
+        if (previous.state == current.status.state && previous.lastError == current.status.lastError
+            && previous.missingRequirements == current.status.missingRequirements) return true;
+        entry.enabled = false;
+        replaceProcess(entry, current.status.compatibilityMessage());
+        clearCheckedProvenance(entry);
+        clearBinding(entry, QStringLiteral("extension_disabled"));
+        auto next = current;
+        next.status.outboxBacklog = entry.manifest.status.outboxBacklog;
+        next.status.oldestUnackedMs = entry.manifest.status.oldestUnackedMs;
+        entry.manifest = std::move(next);
+        emit q->extensionsChanged();
+        return true;
+    }
     bool eligible(Entry &entry)
     {
         return entry.enabled && entry.manifest.valid && !entry.blocked && !shuttingDown
@@ -1995,6 +2014,7 @@ public:
         if (!eligible(entry)) return false;
         if (entry.process && entry.process->running()) return true;
         const auto reread = ExtensionManifestReader::read(entry.manifest.path);
+        if (recordIncompatibility(entry, reread)) return false;
         if (!reread.valid || reread.fingerprint != entry.manifest.fingerprint
             || readApproval(settings.setting(approvalKey(entry.manifest.status.id))).fingerprint != reread.fingerprint) {
             failPendingScoped(entry, QStringLiteral("extension_unavailable"),
@@ -2184,7 +2204,9 @@ public:
                 const int depth = params.value(QStringLiteral("purpose")) == QJsonValue(QStringLiteral("prepare-next"))
                     ? 1 : params.value(QStringLiteral("prefetch_depth")).toInt(0);
                 const qint64 current = monotonicNow();
-                const bool paused = entry->speculativeBlockedUntil == -1
+                const bool prefetchOff = params.value(QStringLiteral("purpose")) == QJsonValue(ExtensionProtocol::prefetch)
+                    && !entry->manifest.negotiatedFeatures.contains(ExtensionProtocol::prefetch);
+                const bool paused = prefetchOff || entry->speculativeBlockedUntil == -1
                     || entry->speculativeBlockedUntil > current;
                 const bool full = depth < 0 || depth > cap.maxPrefetchDepth
                     || !entry->speculativeResolves.isEmpty()
@@ -3561,6 +3583,12 @@ ExtensionHost::~ExtensionHost()
         delete entry.signIn;
     }
 }
+bool ExtensionHost::needsCompatibilityReleaseCheck(const QString &id, bool remoteChecksEnabled) const
+{
+    const auto *entry = d->find(id);
+    return remoteChecksEnabled && entry && entry->manifest.status.state == ExtensionStatus::State::NeedsUpdate;
+}
+
 QVector<ExtensionStatus> ExtensionHost::extensions() const
 {
     return extensionStatuses({}, false);
@@ -3588,10 +3616,22 @@ QVector<ExtensionStatus> ExtensionHost::extensionStatuses(const QString &filter,
         status.accountLabel = entry.accountLabel;
         status.accountHandle = entry.accountHandle;
         const auto disk = inspectFiles && !entry.approval.fingerprint.isEmpty()
-            && entry.manifest.valid ? ExtensionManifestReader::read(entry.manifest.path) : entry.manifest;
+            && (entry.manifest.valid || status.state == ExtensionStatus::State::NeedsUpdate)
+            ? ExtensionManifestReader::read(entry.manifest.path) : entry.manifest;
+        if (disk.status.id == id && disk.status.state == ExtensionStatus::State::NeedsUpdate) {
+            status.state = disk.status.state;
+            status.lastError = disk.status.lastError;
+            status.missingRequirements = disk.status.missingRequirements;
+            status.signInAvailable = false;
+        }
         status.updateAvailable = disk.valid && disk.status.id == id && !disk.fingerprint.isEmpty()
             && !entry.approval.fingerprint.isEmpty() && entry.approval.fingerprint != disk.fingerprint;
         if (status.updateAvailable) {
+            if (status.state == ExtensionStatus::State::NeedsUpdate) {
+                status.state = ExtensionStatus::State::NeedsApproval;
+                status.lastError.clear();
+                status.missingRequirements.clear();
+            }
             status.version = disk.status.version;
             status.currentFingerprint = disk.fingerprint;
             status.capabilities = disk.status.capabilities;
@@ -3733,6 +3773,7 @@ bool ExtensionHost::setEnabledForFingerprint(const QString &id, bool enabled, bo
     }
     if (enabled) {
         auto current = ExtensionManifestReader::read(entry->manifest.path);
+        if (d->recordIncompatibility(*entry, current)) { d->error = current.status.compatibilityMessage(); return false; }
         if (!current.valid || current.status.id != id) { d->error = QStringLiteral("Extension manifest or executable is invalid"); return false; }
         if (entry->manifest.status.message == QStringLiteral("Duplicate extension identifier")) {
             d->error = QStringLiteral("Duplicate extension identifier"); return false;
@@ -3815,7 +3856,8 @@ bool ExtensionHost::setEnabledForFingerprint(const QString &id, bool enabled, bo
         const bool clearWillNotify = entry->binding.has_value() || !entry->leases.isEmpty();
         d->clearBinding(*entry, QStringLiteral("extension_disabled"));
         if (!clearWillNotify) d->invalidateLeases(*entry, {}, QStringLiteral("extension_disabled"));
-        entry->manifest.status.state = ExtensionStatus::State::Disabled;
+        if (entry->manifest.status.state != ExtensionStatus::State::NeedsUpdate)
+            entry->manifest.status.state = ExtensionStatus::State::Disabled;
         if (entry->process) {
             if (processReadyForRelease) {
                 if (entry->disableStopTimer) {
@@ -3869,6 +3911,7 @@ void ExtensionHost::approveUpdate(const QString &id, const QStringList &optional
     if (entry->updating) { finish(false, QStringLiteral("An update for this extension is already in progress")); return; }
 
     auto current = ExtensionManifestReader::read(entry->manifest.path);
+    if (d->recordIncompatibility(*entry, current)) { finish(false, current.status.compatibilityMessage()); return; }
     if (!current.valid || current.status.id != id) {
         finish(false, QStringLiteral("Extension manifest or executable is invalid"));
         return;

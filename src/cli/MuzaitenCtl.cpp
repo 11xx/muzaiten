@@ -3578,6 +3578,9 @@ int main(int argc, char **argv) try
                     static_cast<long long>(age), extension.value(QStringLiteral("diagnostic_count")).toInt(),
                     qPrintable(extension.value(QStringLiteral("last_error")).toString()),
                     qPrintable(granted.join(QLatin1Char(','))));
+                const auto compatibility = extension.value(QStringLiteral("compatibility")).toObject();
+                const auto missing = compatibility.value(QStringLiteral("missing")).toVariant().toStringList();
+                if (!missing.isEmpty()) std::printf("  missing: %s\n", qPrintable(missing.join(QStringLiteral(", "))));
                 if (command != QLatin1String("extensions-status")) continue;
                 const auto pending = extension.value(QStringLiteral("credential_cleanup_pending")).toInteger();
                 const auto unindexed = extension.value(QStringLiteral("credential_cleanup_unindexed")).toInteger();

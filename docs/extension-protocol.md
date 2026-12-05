@@ -36,6 +36,8 @@ failures are reported through the application's storage warning surface.
   "executable": "./extension",
   "args": [],
   "protocol_versions": [1],
+  "requires_features": ["stream-transport"],
+  "optional_features": ["prefetch"],
   "capabilities": ["actions", "media.resolve", "playback.report"],
   "optional_capabilities": ["connections", "work.status", "auth.interaction", "secrets", "catalogue", "resource.fetch"],
   "secret_slots": ["credential"],
@@ -51,6 +53,39 @@ world-writable. Manifests are limited to 1 MiB, arguments to 64 strings of at
 most 4096 characters, and actions to 100 entries. Action identifiers must be
 unique. Labels are plain text, at most 80 characters; UI code must escape `&`
 when constructing a QAction. Action input is `none` or `text`.
+
+### Host compatibility
+
+`protocol_versions` lists 1 to 16 distinct integer versions from 1 to 65535.
+The host and helper need at least one version in common. The optional arrays
+`requires_features` and `optional_features` list up to 64 distinct names each,
+using the identifier grammar above. Each name may appear only once across the
+two arrays. Omission means an empty list.
+
+| Host feature | Behavior |
+| --- | --- |
+| `stream-transport` | Sequential and validated ranged stream handles |
+| `streaming-capacity` | Per-account lease and read limits from `streaming_capacity` |
+| `prefetch` | Speculative `media.resolve` with purpose `prefetch` |
+| `services` | Routing by `services` and `service_items` |
+
+The host compares requirements at discovery, approval and launch. A helper
+requiring an unavailable feature or protocol stays stopped. Status reports
+`needs-update` and a `compatibility` object with a host reason and a list of
+missing names. `unsupported_protocol` takes precedence over
+`missing_host_feature` when both apply. Protocol names use `protocol-N` with
+the validated integer. A recognized unavailable feature such as `presentation`
+retains its name. Other names collapse to `unknown-feature`.
+
+The host hello includes its supported protocols and `host_features`.
+Its `features` array contains the intersection of the supported features and
+the manifest's required and optional lists. For manifests that omit both
+lists, an explicit `streaming_capacity.max_prefetch_depth` also declares
+`prefetch`. A helper can use the negotiated array to choose a fallback.
+The host sends the `prefetch` purpose only to helpers that declare support. Version 1 helpers can continue to return stream handles and
+declare services and capacity through their existing fields. Capability grants
+still control access to protocol operations. Changing either feature list
+changes the approval fingerprint.
 
 The two capability lists contain distinct, disjoint tokens. An unsupported
 required capability prevents launch. Unsupported optional capabilities are
@@ -169,11 +204,12 @@ remain available on restart.
 Host handshake:
 
 ```json
-{"v":1,"type":"hello","protocol_versions":[1],"host":{"name":"muzaiten","version":"..."},"granted":["actions","media.resolve","playback.report"]}
+{"v":1,"type":"hello","protocol_versions":[1],"host_features":["stream-transport","streaming-capacity","prefetch","services"],"features":["stream-transport","prefetch"],"host":{"name":"muzaiten","version":"..."},"granted":["actions","media.resolve","playback.report"]}
 ```
 
-The extension must answer within five seconds, with identity matching its
-manifest and the same granted capabilities:
+The extension must answer within five seconds with its manifest identity, a
+protocol version offered by both parties, and the same granted capabilities.
+The host version string is for display.
 
 ```json
 {"v":1,"type":"hello","protocol_version":1,"extension":{"id":"example.fixture","version":"1.0"},"capabilities":["actions","media.resolve","playback.report"]}

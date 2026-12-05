@@ -97,7 +97,7 @@ struct ExtensionStatus {
     QStringList capabilities, optionalCapabilities, availableOptional, granted;
     QVector<ExtensionReadiness> readiness;
     QVector<ExtensionConnectionStatus> connections;
-    enum class State { Disabled, NeedsApproval, Stopped, Starting, Ready, NeedsSignIn, NeedsAttention, Crashed, Refused };
+    enum class State { Disabled, NeedsApproval, NeedsUpdate, Stopped, Starting, Ready, NeedsSignIn, NeedsAttention, Crashed, Refused };
     State state = State::Disabled;
     QString message;
     QVector<ExtensionAction> actions;
@@ -108,6 +108,9 @@ struct ExtensionStatus {
     qint64 outboxBacklog = 0;
     qint64 oldestUnackedMs = 0; // Unix time of the oldest retained event, zero when empty.
     QString lastError;
+    QStringList missingRequirements;
+    QJsonObject compatibilityJson() const;
+    QString compatibilityMessage() const;
     int diagnosticCount = 0;
     bool signInAvailable = false;
     bool updateAvailable = false;

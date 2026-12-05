@@ -199,6 +199,8 @@ def main():
         kind = message["type"]
         wire = message.get("id")
         if kind == "hello":
+            trace("hello", protocol_versions=message["protocol_versions"],
+                  host_features=message.get("host_features", []), features=message.get("features", []))
             granted.clear()
             granted.update(message["granted"])
             emit("hello", protocol_version=1, extension={"id": args.id, "version": args.version},

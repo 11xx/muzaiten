@@ -93,6 +93,8 @@ public:
             {QStringLiteral("name"), QStringLiteral("Offline fixture")}, {QStringLiteral("version"), QStringLiteral("1.0")},
             {QStringLiteral("executable"), executable(id)}, {QStringLiteral("args"), arguments},
             {QStringLiteral("protocol_versions"), QJsonArray{1}},
+            {QStringLiteral("requires_features"), QJsonArray{QStringLiteral("stream-transport")}},
+            {QStringLiteral("optional_features"), QJsonArray{QStringLiteral("prefetch")}},
             {QStringLiteral("capabilities"), QJsonArray{QStringLiteral("actions"), QStringLiteral("media.resolve"), QStringLiteral("playback.report")}},
             {QStringLiteral("actions"), QJsonArray{QJsonObject{
                 {QStringLiteral("id"), QStringLiteral("fixture")}, {QStringLiteral("label"), QStringLiteral("Fixture")},
@@ -214,6 +216,7 @@ class ExtensionHostTest final : public QObject {
 private slots:
     void initTestCase();
     void disabledIntrospectionDoesNotStartCode();
+    void compatibilityChangePreventsLaunch();
     void changedExecutableRequiresApprovalBeforeAction();
     void restartVerifiesBeforePublishingGrants();
     void restartWaitsForAccountIdentity_data();
@@ -253,6 +256,39 @@ void ExtensionHostTest::disabledIntrospectionDoesNotStartCode()
     QCOMPARE(rejected->values.first().status, Async::Status::Failed);
     QVERIFY(!QFileInfo::exists(fixture.extensionState(id)));
     QVERIFY(!QFileInfo::exists(QDir(fixture.paths.dataRoot).filePath(id + QStringLiteral("/fixture.wav"))));
+}
+
+void ExtensionHostTest::compatibilityChangePreventsLaunch()
+{
+    Fixture fixture;
+    const QString id = QStringLiteral("example.fixture");
+    QVERIFY(fixture.add(id));
+    QVERIFY(fixture.start());
+    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(!fixture.host->needsCompatibilityReleaseCheck(id, true));
+
+    QFile file(fixture.manifestPath(id));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    auto descriptor = QJsonDocument::fromJson(file.readAll()).object();
+    file.close();
+    descriptor.insert(QStringLiteral("requires_features"),
+                      QJsonArray{QStringLiteral("presentation"), QStringLiteral("unlisted-private-name")});
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    const auto bytes = QJsonDocument(descriptor).toJson();
+    QCOMPARE(file.write(bytes), bytes.size());
+    file.close();
+
+    const auto rejected = fixture.invoke(id);
+    QTRY_COMPARE(rejected->values.size(), 1);
+    QCOMPARE(rejected->values.first().status, Async::Status::Failed);
+    const auto status = fixture.status(id);
+    QVERIFY(status.has_value());
+    QCOMPARE(status->state, ExtensionStatus::State::NeedsUpdate);
+    QCOMPARE(status->missingRequirements, (QStringList{QStringLiteral("presentation"), QStringLiteral("unknown-feature")}));
+    QVERIFY(!fixture.host->needsCompatibilityReleaseCheck(id, false));
+    QVERIFY(fixture.host->needsCompatibilityReleaseCheck(id, true));
+    QVERIFY(!fixture.host->setEnabled(id, true));
+    QVERIFY(!QFileInfo::exists(fixture.extensionState(id)));
 }
 
 // Claim: changing approved executable bytes prevents startup until reapproval.
@@ -725,6 +761,8 @@ void ExtensionHostTest::manifestServicesAndServiceItemsValidation()
                                      {{QStringLiteral("streaming_capacity"), capacity}});
     QVERIFY2(capped.valid, qPrintable(capped.status.message));
     QVERIFY(capped.status.streamingCapacity.declared);
+    QVERIFY(capped.negotiatedFeatures.contains(ExtensionProtocol::prefetch));
+    QVERIFY(!bare.negotiatedFeatures.contains(ExtensionProtocol::prefetch));
     QCOMPARE(capped.status.streamingCapacity.concurrentReads, 2);
     QCOMPARE(extensionStatusJson(capped.status).value(QStringLiteral("streaming_capacity")).toObject()
                  .value(QStringLiteral("min_speculative_resolve_interval_ms")).toInt(), 500);
@@ -741,11 +779,15 @@ void ExtensionHostTest::manifestServicesAndServiceItemsValidation()
         {QStringLiteral("playlist"), QJsonObject{{QStringLiteral("item"), QStringLiteral("playlist")}}},
         {QStringLiteral("genre"), QJsonObject{{QStringLiteral("item"), QStringLiteral("genre")}}},
     };
-    const auto valid = writeAndRead(QStringLiteral("example.valid"), {
+    const auto valid = writeAndRead(QStringLiteral("org.muzaiten.ytm"), {
+        {QStringLiteral("requires_features"), QJsonArray{QStringLiteral("stream-transport"), QStringLiteral("services")}},
+        {QStringLiteral("optional_features"), QJsonArray{QStringLiteral("streaming-capacity"), QStringLiteral("prefetch")}},
         {QStringLiteral("services"), QJsonArray{QStringLiteral("youtube-music"), QStringLiteral("youtube")}},
         {QStringLiteral("service_items"), validItems},
     });
     QVERIFY2(valid.valid, qPrintable(valid.status.message));
+    QCOMPARE(valid.negotiatedFeatures, (QStringList{QStringLiteral("stream-transport"), QStringLiteral("services"),
+                                                  QStringLiteral("streaming-capacity"), QStringLiteral("prefetch")}));
     QCOMPARE(valid.status.services, (QStringList{QStringLiteral("youtube-music"), QStringLiteral("youtube")}));
     QCOMPARE(valid.status.primaryService(), QStringLiteral("youtube-music"));
     const auto recItem = valid.status.serviceItemFor(QStringLiteral("recording"));

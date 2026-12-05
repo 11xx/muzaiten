@@ -47,6 +47,7 @@ public:
     ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, QObject *parent = nullptr);
     ~ExtensionHost() override;
     QVector<ExtensionStatus> extensions() const;
+    bool needsCompatibilityReleaseCheck(const QString &id, bool remoteChecksEnabled) const;
     std::shared_ptr<const ServiceRoutingTable> serviceRouting() const;
     bool setServiceRoute(const QString &service, const QString &extensionId);
     bool setEnabled(const QString &id, bool enabled, bool acknowledgeBacklog = false,

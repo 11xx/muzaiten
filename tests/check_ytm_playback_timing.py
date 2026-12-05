@@ -142,6 +142,9 @@ def main():
         threading.Thread(target=upstream.serve_forever, daemon=True).start()
         try:
             manifest = json.loads(template.read_text())
+            assert 1 in manifest["protocol_versions"]
+            assert {"stream-transport", "services"} <= set(manifest["requires_features"])
+            assert {"streaming-capacity", "prefetch"} <= set(manifest["optional_features"])
             manifest.update(executable=str(helper), args=["--base-url", f"http://127.0.0.1:{upstream.server_port}", "--no-pace"])
             exercise(build, manifest, Path(directory))
         finally:

@@ -3645,6 +3645,13 @@ QJsonObject MainWindow::uiState() const
     }
     add(QStringLiteral("extensions-dialog"), dialog == QStringLiteral("extensions"), dialog == QStringLiteral("extensions"));
     QJsonArray banners;
+    for (const auto &ext : m_extensions) {
+        if (ext.state != ExtensionStatus::State::NeedsUpdate) continue;
+        auto banner = ext.compatibilityJson();
+        banner.insert(QStringLiteral("code"), extensionStateName(ext.state));
+        banner.insert(QStringLiteral("extension"), ext.id);
+        banners.append(banner);
+    }
     if (!statusBar()->currentMessage().isEmpty())
         banners.append(QJsonObject{{QStringLiteral("code"), m_statusCode.isEmpty() ? QStringLiteral("notice") : m_statusCode}});
     for (const auto *banner : {m_albumFailureBanner, m_trackFailureBanner}) {

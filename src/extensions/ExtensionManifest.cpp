@@ -44,9 +44,51 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
     static const QRegularExpression idPattern(QStringLiteral("\\A[a-z0-9][a-z0-9.-]{0,63}\\z"));
     if (!idPattern.match(id).hasMatch()) return fail(QStringLiteral("Invalid extension identifier"));
     result.status.id = id;
-    if (object.value(QStringLiteral("manifest_version")) != QJsonValue(1)
-        || !object.value(QStringLiteral("protocol_versions")).toArray().contains(1))
-        return fail(QStringLiteral("Unsupported extension manifest or protocol version"));
+    if (object.value(QStringLiteral("manifest_version")) != QJsonValue(1))
+        return fail(QStringLiteral("Unsupported extension manifest version"));
+    const auto versions = object.value(QStringLiteral("protocol_versions")).toArray();
+    if (versions.isEmpty() || versions.size() > 16)
+        return fail(QStringLiteral("Invalid extension protocol versions"));
+    QStringList protocols;
+    for (const auto &value : versions) {
+        const int version = value.toInt();
+        if (version < 1 || version > 65535 || result.protocolVersions.contains(value))
+            return fail(QStringLiteral("Invalid or duplicate extension protocol version"));
+        result.protocolVersions.append(value);
+        protocols.append(QStringLiteral("protocol-%1").arg(version));
+    }
+
+    QSet<QString> declaredFeatures;
+    QStringList missing;
+    for (const auto &key : {QStringLiteral("requires_features"), QStringLiteral("optional_features")}) {
+        const auto field = object.value(key);
+        if (field.isUndefined()) continue;
+        if (!field.isArray() || field.toArray().size() > 64)
+            return fail(QStringLiteral("Invalid extension host feature list"));
+        for (const auto &value : field.toArray()) {
+            const QString name = value.toString();
+            if (!idPattern.match(name).hasMatch() || declaredFeatures.contains(name))
+                return fail(QStringLiteral("Invalid or duplicate extension host feature"));
+            declaredFeatures.insert(name);
+            if (ExtensionProtocol::features.contains(name))
+                result.negotiatedFeatures.append(name);
+            else if (key == QStringLiteral("requires_features")) {
+                const QString diagnostic = ExtensionProtocol::unavailableFeatures.contains(name)
+                    ? name : QStringLiteral("unknown-feature");
+                if (!missing.contains(diagnostic)) missing.append(diagnostic);
+            }
+        }
+    }
+    const bool commonProtocol = std::ranges::any_of(ExtensionProtocol::versions,
+        [&](const auto &version) { return result.protocolVersions.contains(version); });
+    if (!commonProtocol || !missing.isEmpty()) {
+        auto &status = result.status;
+        status.name = id;
+        status.state = ExtensionStatus::State::NeedsUpdate;
+        status.lastError = commonProtocol ? QStringLiteral("missing_host_feature") : QStringLiteral("unsupported_protocol");
+        status.missingRequirements = commonProtocol ? missing : protocols + missing;
+        return result;
+    }
     for (const auto &key : {QStringLiteral("args"), QStringLiteral("capabilities"),
                             QStringLiteral("optional_capabilities"), QStringLiteral("actions")}) {
         if (object.contains(key) && !object.value(key).isArray())
@@ -212,6 +254,9 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
                 return fail(QStringLiteral("Unknown streaming capacity field"));
         }
         caps.declared = true;
+        if (!object.contains(QStringLiteral("requires_features")) && !object.contains(QStringLiteral("optional_features"))
+            && capacity.contains(QStringLiteral("max_prefetch_depth")))
+            result.negotiatedFeatures.append(ExtensionProtocol::prefetch);
     }
     const auto serviceItemsValue = object.value(QStringLiteral("service_items"));
     if (!serviceItemsValue.isUndefined()) {
@@ -332,6 +377,7 @@ QVector<ExtensionManifest> discover(const QStringList &directories)
             if (previous != ids.cend()) {
                 auto &other = result[*previous];
                 other.valid = false;
+                other.status.missingRequirements.clear();
                 other.status.state = ExtensionStatus::State::Refused;
                 other.status.message = other.status.lastError = QStringLiteral("Duplicate extension identifier");
                 continue;

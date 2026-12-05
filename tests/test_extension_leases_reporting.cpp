@@ -330,7 +330,7 @@ struct HostFixture {
                 const QJsonArray &required = {u"actions"_s, u"media.resolve"_s, u"playback.report"_s},
                 const QJsonArray &optional = {u"connections"_s, u"lease"_s, u"library.read"_s, u"library.command"_s, u"library.files"_s},
                 const QString &account = u"acct-1"_s,
-                const QJsonObject &streamingCapacity = {})
+                const QJsonObject &streamingCapacity = {}, bool supportsPrefetch = true)
     {
         const QString exe = dir.filePath(u"bin/"_s + id + u".py"_s);
         QFile::remove(exe);
@@ -347,6 +347,9 @@ struct HostFixture {
         };
         QJsonObject manifest{
             {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"E1b Synthetic"_s},
+            {u"requires_features"_s, QJsonArray{u"stream-transport"_s}},
+            {u"optional_features"_s, supportsPrefetch ? QJsonArray{u"streaming-capacity"_s, u"prefetch"_s}
+                                                      : QJsonArray{u"streaming-capacity"_s}},
             {u"version"_s, u"1.0"_s}, {u"executable"_s, exe}, {u"args"_s, args},
             {u"protocol_versions"_s, QJsonArray{1}}, {u"capabilities"_s, required},
             {u"optional_capabilities"_s, optional}, {u"actions"_s, actions},
@@ -809,7 +812,10 @@ void ExtensionLeasesReportingTest::speculativeCapacityAndPushback()
     QVERIFY(fx.addE1b(pushback, u"prefetch-pushback"_s,
                       {u"actions"_s, u"media.resolve"_s, u"playback.report"_s},
                       {u"connections"_s, u"lease"_s}, u"acct-2"_s, cap));
+    const QString onDemand = u"example.on-demand"_s;
+    QVERIFY(fx.addE1b(onDemand, {}, {u"media.resolve"_s, u"connections"_s}, {u"lease"_s}, u"acct-3"_s, cap, false));
     QVERIFY(fx.start());
+    QVERIFY(fx.enableAndConnect(onDemand, {u"lease"_s}));
     QVERIFY(fx.enableAndConnect(ordinary, {u"connections"_s, u"lease"_s}));
     QVERIFY(fx.enableAndConnect(pushback, {u"connections"_s, u"lease"_s}));
     QVERIFY(fx.enableAndConnect(multi, {u"connections"_s, u"lease"_s}));
@@ -831,6 +837,15 @@ void ExtensionLeasesReportingTest::speculativeCapacityAndPushback()
         }
         return *result;
     };
+    auto skipped = resolve(onDemand, ResolvePurpose::Prefetch, u"occ-off"_s);
+    QVERIFY(skipped.has_value());
+    QCOMPARE(skipped->error.code, u"prefetch_declined"_s);
+    const auto wire = QDir(fx.stateDir(onDemand)).filePath(u"resolves.jsonl"_s);
+    QVERIFY(readJsonl(wire).isEmpty());
+    auto played = resolve(onDemand, ResolvePurpose::Play, u"occ-play"_s);
+    QVERIFY(played.has_value() && played->ok());
+    QCOMPARE(readJsonl(wire).size(), 1);
+
     auto first = resolve(ordinary, ResolvePurpose::Prefetch, u"occ-one"_s);
     QVERIFY(first.has_value());
     QVERIFY(first->ok());
@@ -3526,6 +3541,7 @@ void ExtensionLeasesReportingTest::coldStartScopedWaitsForSecrets()
         const QString traceFile = QDir(statePath).filePath(u"trace.jsonl"_s);
         ExtensionManifest manifest;
         manifest.valid = true;
+        manifest.protocolVersions = {1};
         manifest.status.id = u"example.secretsdirect"_s;
         manifest.status.version = u"1.0"_s;
         manifest.status.executable = secretsExe;

@@ -110,7 +110,9 @@ from the extension manifest; for an extension with `home`, `library` and
 `extension:EXTENSION_ID/playlists`. Navigation reopens a window released to the tray. A wait fails on a load error or timeout.
 
 `muzaiten ui state --json` returns the current section and tab, loaded and
-ready views, the open dialog, fixed codes for visible notices and skipped tracks, and window visibility. It excludes paths, URLs, account
+ready views, the open dialog, fixed codes for visible notices and skipped tracks,
+and window visibility. A `needs-update` banner carries the extension ID, a
+compatibility reason and the missing protocol or allowlisted feature names. It excludes paths, URLs, account
 identifiers and credentials. `instance --json` includes `tray_icon`; an
 offscreen desktop or one launched with `muzaiten gui --no-tray` has no tray
 icon. `muzaiten gui --tray` explicitly creates the tray interface for an
