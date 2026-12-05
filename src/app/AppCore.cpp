@@ -1054,8 +1054,10 @@ void AppCore::restoreQueueSession()
     StartupTiming::mark("queue_restore_start");
     if (!m_queueSession->loadQueueState()) return;
     restorePlaybackModes();
-    if (m_player->queueIndex() >= 0)
+    if (m_player->queueIndex() >= 0) {
         m_player->presentTrack(m_player->queue().at(m_player->queueIndex()));
+        m_player->armBootPrefetchForRestoredCurrent();
+    }
     if (!m_demo) {
         restoreSavedPlayback();
         maybeRestoreRadioSession();

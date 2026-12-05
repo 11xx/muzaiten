@@ -464,6 +464,7 @@ private slots:
             if (sameTrack) player.resetQueue({first}, 0);
             else player.resetQueue({first, other}, 0);
             player.presentTrack(player.queue().at(0));
+            player.armBootPrefetchForRestoredCurrent();
             QTRY_COMPARE_WITH_TIMEOUT(resolver.resolutions, 1, 3000);
             QCOMPARE(resolver.purposes.at(0), ResolvePurpose::Prefetch);
             QTRY_VERIFY_WITH_TIMEOUT(backend->preparedServiceOpeningUsable(url), 3000);
@@ -554,6 +555,7 @@ private slots:
         track.path = MediaRef{u"example.fetcher"_s, u"boot-seq"_s}.toUri();
         player.resetQueue({track}, 0);
         player.presentTrack(player.queue().at(0));
+        player.armBootPrefetchForRestoredCurrent();
         QTRY_VERIFY_WITH_TIMEOUT(backend->preparedServiceOpeningUsable(resolver.currentUrl), 3000);
         backend->discardPreparedServiceOpening();
         QVERIFY(!backend->preparedServiceOpeningUsable(resolver.currentUrl));
@@ -627,6 +629,7 @@ private slots:
         track.path = MediaRef{u"example.fetcher"_s, u"boot-range"_s}.toUri();
         player.resetQueue({track}, 0);
         player.presentTrack(player.queue().at(0));
+        player.armBootPrefetchForRestoredCurrent();
         QTRY_VERIFY_WITH_TIMEOUT(backend->serviceOpeningCacheBytes() > 100000, 3000);
         backend->discardPreparedServiceOpening();
         player.playAt(0);

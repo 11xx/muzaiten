@@ -543,7 +543,7 @@ void PlayerCore::releaseBootPrefetch(bool preserveOpening, bool keepCachedOpenin
 
 void PlayerCore::maybeBootPrefetch()
 {
-    if (!m_mediaResolver || m_bootResolveRequest || !m_bootOccurrenceId.isEmpty()
+    if (!m_bootPrefetchEligible || !m_mediaResolver || m_bootResolveRequest || !m_bootOccurrenceId.isEmpty()
         || m_queueIndex < 0 || m_queueIndex >= m_queue.size()
         || m_backend->state() != PlaybackBackend::State::Stopped || m_backend->hasSource()
         || m_routeWait || m_pendingServiceStart || m_resolveRequest) return;
@@ -552,6 +552,7 @@ void PlayerCore::maybeBootPrefetch()
     const auto route = m_mediaResolver->trackRoute(track);
     if (!route || route->status != ServiceRouteResult::Status::Routed
         || !m_mediaResolver->playbackWaitReason(track, *route).isEmpty()) return;
+    m_bootPrefetchEligible = false;
     m_bootOccurrenceId = track.queueOccurrenceId;
     QPointer<PlayerCore> guard(this);
     MediaResolver *resolver = m_mediaResolver;
@@ -1074,6 +1075,7 @@ void PlayerCore::playAt(int index, bool notifyScrobbler, bool startPaused,
                         bool explicitJump, bool userInitiated, ResolvePurpose purpose, quint64 timingAttempt)
 {
     if (!timingAttempt) timingAttempt = PlaybackTiming::request(index >= 0 && index < m_queue.size());
+    m_bootPrefetchEligible = false;
     m_pendingStagedStartPath.clear();
     if (index < 0 || index >= m_queue.size()) {
         return;
@@ -1978,6 +1980,7 @@ void PlayerCore::play()
 
 void PlayerCore::stop()
 {
+    m_bootPrefetchEligible = false;
     clearPlaybackStall();
     m_continuationRecoveryOccurrenceId.clear();
     m_continuationRecoveryCount = 0;
@@ -3070,6 +3073,7 @@ bool PlayerCore::applyRatingSync(const QString &path, int effectiveRating0To100)
 
 void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNextInsertIndex)
 {
+    m_bootPrefetchEligible = false;
     m_backend->stabilizeGaplessHandoff();
     m_pendingDsdTakeover.active = false;
     cancelMediaResolution();
@@ -3226,6 +3230,13 @@ void PlayerCore::presentTrack(const Track &track)
     m_pendingStagedStartPath.clear();
     m_currentTrack = track;
     emit currentTrackChanged(m_currentTrack, /*notifyScrobbler=*/false);
+}
+
+void PlayerCore::armBootPrefetchForRestoredCurrent()
+{
+    m_bootPrefetchEligible = m_queueIndex >= 0 && m_queueIndex < m_queue.size()
+        && m_queue.at(m_queueIndex).queueOccurrenceId == m_currentTrack.queueOccurrenceId
+        && m_currentTrack.hasServiceSource();
     QTimer::singleShot(0, this, [this] { maybeBootPrefetch(); });
 }
 

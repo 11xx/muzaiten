@@ -234,6 +234,7 @@ public:
     void resetQueue(const QVector<Track> &tracks, int index = -1, int playNextInsertIndex = -1);
     // Re-presents a track as current without starting playback.
     void presentTrack(const Track &track);
+    void armBootPrefetchForRestoredCurrent();
     void prepareNext();
 
 signals:
@@ -490,6 +491,7 @@ private:
     bool m_preparedLeaseChecked = false;
     QString m_bootOccurrenceId;
     PlayableSource m_bootSource;
+    bool m_bootPrefetchEligible = false;
     bool m_currentFirstAudioRendered = false;
     bool m_startInProgress = false;
     quint64 m_firstAudioAttempt = 0;
