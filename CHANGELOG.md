@@ -7,6 +7,11 @@
 - Signed managed extensions support per-extension automatic updates. Playback
   defers installation, new capabilities need approval, and a failed helper
   launch restores the previous version with its sign-in.
+- Service track seeks and positioned restores succeed across ranged, sequential,
+  and unindexed streams (including sequential WebM/Opus with trailing or missing
+  `Cues`) under both the host and GStreamer fetchers without sending `Range`
+  requests on sequential handles. Playback failures record fixed reason codes in
+  `playback-timing`, `status`, and visible window banners.
 
 - Incompatible extension helpers stay stopped. The Extensions manager, CLI and
   desktop state identify the missing protocol or host feature. Helpers can opt
@@ -65,6 +70,12 @@
   The desktop can run offscreen with a clocked null output. [Desktop control](docs/cli.md#drive-a-desktop-instance).
 
 ### Performance
+
+- Indexed chromaprint lookups filter by identity in SQL and avoid reading
+  fingerprint payloads when checking whether a service listing is already
+  indexed, keeping the first Play after boot responsive on populated profiles.
+  Shared PipeWire handoff sink probes run only when returning from exclusive
+  output.
 
 - Extension playback keeps encoded stream openings in a bounded RAM cache
   (32 MiB default). The next queued extension track is prepared after first

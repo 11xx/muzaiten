@@ -40,9 +40,9 @@ inline QByteArray attemptToken(quint64 id)
     return "attempt-" + QByteArray::number(id);
 }
 
-inline void mark(quint64 attempt, const char *stage, bool ok = true)
+inline void mark(quint64 attempt, const char *stage, bool ok = true, const char *reason = nullptr)
 {
-    if (attempt) record(attempt, attemptToken(attempt), stage, ok);
+    if (attempt) record(attempt, attemptToken(attempt), stage, ok, reason);
 }
 
 inline quint64 request(bool ok = true)

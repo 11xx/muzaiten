@@ -722,10 +722,21 @@ void MainWindow::attachRuntime(LibraryReader *reader, LibraryWriter *writer,
     auto *stallStatus = new QLabel(this);
     statusBar()->addPermanentWidget(stallStatus);
     const auto showPlaybackStall = [this, stallStatus](const PlayerSnapshot &snapshot) {
-        const auto &reason = snapshot.playbackStallReason;
-        if (stallStatus->text() != reason) stallStatus->setText(reason);
-        stallStatus->setVisible(!reason.isEmpty());
-        m_queueStore->setPlaybackStall(reason.isEmpty() ? QString{} : snapshot.currentTrack.queueOccurrenceId, reason);
+        const auto &stall = snapshot.playbackStallReason;
+        const QString display = !stall.isEmpty()
+            ? stall
+            : (!snapshot.playbackErrorMessage.isEmpty()
+                   ? QStringLiteral("Playback error: %1").arg(snapshot.playbackErrorMessage)
+                   : (!snapshot.playbackErrorCode.isEmpty()
+                          ? QStringLiteral("Playback error: %1").arg(snapshot.playbackErrorCode)
+                          : QString()));
+        if (stallStatus->text() != display) stallStatus->setText(display);
+        stallStatus->setVisible(!display.isEmpty());
+        if (!snapshot.playbackErrorCode.isEmpty()
+            && statusBar()->currentMessage().startsWith(QStringLiteral("Playback error:"))) {
+            m_statusCode = snapshot.playbackErrorCode;
+        }
+        m_queueStore->setPlaybackStall(stall.isEmpty() ? QString{} : snapshot.currentTrack.queueOccurrenceId, stall);
     };
     connect(m_core, &CoreClient::snapshotChanged, this, showPlaybackStall);
     showPlaybackStall(m_core->snapshot());
@@ -1647,7 +1658,11 @@ void MainWindow::attachRuntime(LibraryReader *reader, LibraryWriter *writer,
         }
     });
     connect(m_playback, &BackendClient::errorOccurred, this, [this](const QString &error) {
-        if (!error.isEmpty()) statusBar()->showMessage(QStringLiteral("Playback error: %1").arg(error), 10000);
+        if (!error.isEmpty()) {
+            statusBar()->showMessage(QStringLiteral("Playback error: %1").arg(error), 10000);
+            const QString code = m_core ? m_core->snapshot().playbackErrorCode : QString();
+            m_statusCode = code.isEmpty() ? QStringLiteral("playback_error") : code;
+        }
     });
 
     rebuildNavigationShortcuts();
@@ -3652,8 +3667,21 @@ QJsonObject MainWindow::uiState() const
         banner.insert(QStringLiteral("extension"), ext.id);
         banners.append(banner);
     }
-    if (!statusBar()->currentMessage().isEmpty())
-        banners.append(QJsonObject{{QStringLiteral("code"), m_statusCode.isEmpty() ? QStringLiteral("notice") : m_statusCode}});
+    const QString playbackErrorCode = m_core ? m_core->snapshot().playbackErrorCode : QString();
+    const QString playbackErrorMessage = m_core ? m_core->snapshot().playbackErrorMessage : QString();
+    if (!playbackErrorCode.isEmpty()) {
+        banners.append(QJsonObject{
+            {QStringLiteral("code"), playbackErrorCode},
+            {QStringLiteral("message"), playbackErrorMessage.isEmpty() ? playbackErrorCode : playbackErrorMessage},
+        });
+    }
+    if (!statusBar()->currentMessage().isEmpty()) {
+        const QString statusCode = m_statusCode.isEmpty() ? QStringLiteral("notice") : m_statusCode;
+        if (playbackErrorCode.isEmpty()
+            || (statusCode != playbackErrorCode && statusCode != QStringLiteral("playback_error"))) {
+            banners.append(QJsonObject{{QStringLiteral("code"), statusCode}});
+        }
+    }
     for (const auto *banner : {m_albumFailureBanner, m_trackFailureBanner}) {
         if (banner && banner->isVisible() && banner->hasError())
             banners.append(QJsonObject{{QStringLiteral("code"), QStringLiteral("library_read_failed")}});

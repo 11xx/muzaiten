@@ -80,6 +80,8 @@ struct PlayerSnapshot {
     qint64 positionMs = 0;
     qint64 durationMs = 0;
     QString playbackStallReason;
+    QString playbackErrorCode;
+    QString playbackErrorMessage;
     QString technicalInfo;
     OutputStatus output;
     PlaybackProfile playbackProfile;

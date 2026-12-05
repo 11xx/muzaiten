@@ -201,18 +201,29 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
     connect(m_backend, &PlaybackBackend::positionChanged, m_sessionTracker, &PlaybackSessionTracker::sample);
     connect(m_backend, &PlaybackBackend::errorOccurred, this, [this](const QString &error) {
         clearServiceArtworkSource();
-        m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error, error);
+        const QString code = m_backend->lastErrorCode().isEmpty()
+            ? QStringLiteral("playback_error")
+            : m_backend->lastErrorCode();
+        const QString occId = !m_currentTrack.queueOccurrenceId.isEmpty()
+            ? m_currentTrack.queueOccurrenceId
+            : currentOccurrenceId();
+        const auto generation = m_startGeneration;
+        m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error, code);
+        if (generation != m_startGeneration) return;
+        m_playbackError = PlaybackError{occId, code, error};
+        emit playbackStallChanged();
     });
     connect(m_backend, &PlaybackBackend::serviceDeliveryStalled, this, [this](bool started) {
         cancelMediaResolution();
         const auto generation = m_startGeneration;
-        m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error,
-            started ? QStringLiteral("stream_stalled") : QStringLiteral("stream_start_timeout"));
+        const QString code = started ? QStringLiteral("stream_stalled") : QStringLiteral("stream_start_timeout");
+        m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error, code);
         // Terminal observers can synchronously start another occurrence.
         if (generation != m_startGeneration) return;
         const auto &lease = m_activeSource.lease;
         const PlaybackStall stall{
             m_currentTrack.queueOccurrenceId,
+            code,
             started ? QStringLiteral("Playback timed out after audio stopped")
                     : QStringLiteral("Playback timed out waiting for audio"),
             m_activeSource.extensionId.isEmpty() ? lease.extensionId : m_activeSource.extensionId,
@@ -225,6 +236,7 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
         if (generation != m_startGeneration) return;
         m_activeSource = {};
         m_pendingStagedStartPath.clear();
+        m_playbackError = {};
         m_playbackStall = stall;
         disarmStopAfter(/*restoreGaplessPreparation=*/false);
         if (generation == m_startGeneration) emit playbackStallChanged();
@@ -252,6 +264,8 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
         if (state == PlaybackBackend::State::Playing) {
             m_skipDsdTakeoverBlock = false;
             m_pausedAtMs = 0;
+            clearPlaybackError();
+            maybeArmServiceHandoff();
         } else if (state == PlaybackBackend::State::Paused) {
             if (m_pausedAtMs == 0) m_pausedAtMs = nowMs();
         } else if (state == PlaybackBackend::State::Buffering) {
@@ -784,6 +798,7 @@ void PlayerCore::handleServiceContinuationStalled(bool terminal)
     const auto &lease = m_activeSource.lease;
     const PlaybackStall stall{
         m_currentTrack.queueOccurrenceId,
+        QStringLiteral("stream_truncated"),
         reason,
         m_activeSource.extensionId.isEmpty() ? lease.extensionId : m_activeSource.extensionId,
         m_activeSource.connectionId.isEmpty() ? lease.connectionId : m_activeSource.connectionId,
@@ -795,6 +810,7 @@ void PlayerCore::handleServiceContinuationStalled(bool terminal)
     if (generation != m_startGeneration) return;
     m_activeSource = {};
     m_pendingStagedStartPath.clear();
+    m_playbackError = {};
     m_playbackStall = stall;
     disarmStopAfter(/*restoreGaplessPreparation=*/false);
     m_backend->stop();
@@ -1238,10 +1254,48 @@ QString PlayerCore::playbackStallReason() const
     return m_playbackStall.reason;
 }
 
+QString PlayerCore::playbackErrorCode() const
+{
+    if (!playbackStallReason().isEmpty()) {
+        return m_playbackStall.code;
+    }
+    if (m_playbackError.code.isEmpty()) return {};
+    if (!m_playbackError.occurrenceId.isEmpty()
+        && m_playbackError.occurrenceId != m_currentTrack.queueOccurrenceId
+        && m_playbackError.occurrenceId != currentOccurrenceId()) {
+        return {};
+    }
+    return m_playbackError.code;
+}
+
+QString PlayerCore::playbackErrorMessage() const
+{
+    if (const QString stall = playbackStallReason(); !stall.isEmpty()) {
+        return stall;
+    }
+    if (m_playbackError.code.isEmpty()) return {};
+    if (!m_playbackError.occurrenceId.isEmpty()
+        && m_playbackError.occurrenceId != m_currentTrack.queueOccurrenceId
+        && m_playbackError.occurrenceId != currentOccurrenceId()) {
+        return {};
+    }
+    return m_playbackError.message;
+}
+
 void PlayerCore::clearPlaybackStall()
 {
-    if (m_playbackStall.reason.isEmpty()) return;
+    const bool hadStall = !m_playbackStall.reason.isEmpty();
+    const bool hadError = !m_playbackError.code.isEmpty();
+    if (!hadStall && !hadError) return;
     m_playbackStall = {};
+    m_playbackError = {};
+    emit playbackStallChanged();
+}
+
+void PlayerCore::clearPlaybackError()
+{
+    if (m_playbackError.code.isEmpty()) return;
+    m_playbackError = {};
     emit playbackStallChanged();
 }
 
@@ -2659,6 +2713,7 @@ void PlayerCore::clearAll()
     }
     ++m_playbackCommandGeneration;
     m_pendingDsdTakeover.active = false;
+    clearPlaybackStall();
     cancelMediaResolution();
     releasePreparedLease();
     releaseActiveLease();
@@ -3232,6 +3287,7 @@ void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNex
     m_bootPrefetchEligible = false;
     m_backend->stabilizeGaplessHandoff();
     m_pendingDsdTakeover.active = false;
+    clearPlaybackStall();
     cancelMediaResolution();
     releaseBootPrefetch();
     releasePreparedLease();

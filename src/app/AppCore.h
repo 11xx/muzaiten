@@ -638,14 +638,18 @@ private:
     std::string resolveExtensionFlagRecording(const muzaiten::domain::CoreStore &core,
                                             const ServiceRoutingTable &routing,
                                             const TrackFlagEdit &edit) const;
-    void armPlaybackFingerprintIfNeeded(const Track &track);
+    void armPlaybackFingerprintIfNeeded(const Track &track,
+                                        const muzaiten::domain::CoreStore *openedCore = nullptr,
+                                        std::string_view knownListingId = {});
     void observePlaybackArtworkEvidence(const ExtensionArtwork::PlaybackImage &cover);
     void admitPlaybackFingerprintEvidence(const QString &mediaUri, quint32 algorithm,
                                           quint64 durationMs, const QByteArray &rawFingerprint);
     void clearDynamicQueueContinuation();
     void maybeTopUpDynamicQueue(int currentIndex);
     void enrichExtensionTrackObservation(const Track &track);
-    void syncExtensionPreferenceOnPlayback(const Track &track);
+    void syncExtensionPreferenceOnPlayback(const Track &track,
+                                           const muzaiten::domain::CoreStore *openedCore = nullptr,
+                                           std::string_view knownRecordingId = {});
     void loadExtensionMetadataCache();
     void saveExtensionMetadataCache(bool force = false);
     void pumpExtensionQueueBackfill();

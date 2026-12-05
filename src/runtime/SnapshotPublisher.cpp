@@ -138,6 +138,8 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.stopAfter = player->stopAfterStatus();
     result.pendingDsdTakeover = player->pendingDsdTakeoverRequest();
     result.playbackStallReason = player->playbackStallReason();
+    result.playbackErrorCode = player->playbackErrorCode();
+    result.playbackErrorMessage = player->playbackErrorMessage();
     result.state = backend->state();
     result.hasSource = backend->hasSource();
     result.positionMs = backend->position();

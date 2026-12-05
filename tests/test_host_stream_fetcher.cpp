@@ -20,6 +20,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMutex>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSignalSpy>
@@ -40,6 +41,34 @@
 using namespace Qt::StringLiterals;
 
 namespace {
+
+QByteArray makeWebmOpusBytes(int durationSeconds, bool withCues)
+{
+    QStringList args{u"-nostdin"_s, u"-y"_s, u"-v"_s, u"error"_s,
+                     u"-f"_s, u"lavfi"_s, u"-i"_s,
+                     QStringLiteral("sine=frequency=440:duration=%1").arg(durationSeconds),
+                     u"-c:a"_s, u"libopus"_s, u"-b:a"_s, u"96k"_s};
+    QProcess proc;
+    proc.setStandardInputFile(QProcess::nullDevice());
+    if (!withCues) {
+        args << u"-f"_s << u"webm"_s << u"pipe:1"_s;
+        proc.start(u"ffmpeg"_s, args);
+        if (!proc.waitForFinished(30000) || proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+            return {};
+        }
+        return proc.readAllStandardOutput();
+    }
+    QTemporaryDir dir;
+    if (!dir.isValid()) return {};
+    const QString outPath = dir.filePath(u"out.webm"_s);
+    args << u"-f"_s << u"webm"_s << outPath;
+    proc.start(u"ffmpeg"_s, args);
+    if (!proc.waitForFinished(30000) || proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+        return {};
+    }
+    QFile f(outPath);
+    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray{};
+}
 
 QByteArray makeToneWavBytes(double frequencyHz, int durationMs, quint32 sampleRate = 8000,
                             quint16 channels = 1, quint16 bitsPerSample = 16)
@@ -2027,6 +2056,146 @@ private slots:
         QCOMPARE(resolveStreamBufferBytes(16), qint64(16) * 1024 * 1024);
         qputenv("MUZAITEN_STREAM_BUFFER_MB", "8");
         QCOMPARE(resolveStreamBufferBytes(16), qint64(8) * 1024 * 1024);
+    }
+
+    void sequentialWebmCuesEndOversizedAndUnindexedSeeks()
+    {
+        const QByteArray cuesEnd = makeWebmOpusBytes(60, /*withCues=*/true);
+        const QByteArray noCues = makeWebmOpusBytes(60, /*withCues=*/false);
+        QVERIFY2(cuesEnd.size() > 300 * 1024, "Expected synthetic cues-end WebM/Opus bytes");
+        QVERIFY2(noCues.size() > 300 * 1024, "Expected synthetic unindexed WebM/Opus bytes");
+
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        QList<QByteArray> allRequests;
+
+        connect(&server, &QTcpServer::newConnection, &server, [&] {
+            auto *socket = server.nextPendingConnection();
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+                if (!socket->peek(4096).contains("\r\n\r\n")) return;
+                const QByteArray req = socket->readAll();
+                allRequests.append(req);
+                if (req.contains("/fail-500")) {
+                    socket->write("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    socket->disconnectFromHost();
+                    return;
+                }
+                const QByteArray &body = req.contains("/no-cues") ? noCues : cuesEnd;
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nAccept-Ranges: bytes\r\nContent-Length: "
+                              + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            });
+        });
+
+        // A. Sequential cues-end larger than buffer capacity recovers via audio-pad skip with 0 Range headers.
+        {
+            allRequests.clear();
+            TrackedResolver resolver;
+            resolver.currentUrl = QUrl(QStringLiteral("http://127.0.0.1:%1/cues-end").arg(server.serverPort()));
+            resolver.revalidateUrl = resolver.currentUrl;
+            resolver.representation.mode = StreamRepresentation::Mode::Sequential;
+
+            auto *backend = new GStreamerPlaybackBackend;
+            backend->setStreamFetcherModeOverride(StreamFetcherMode::Host);
+            backend->setStreamBufferCapacityOverride(256 * 1024);
+            PlayerCore player(backend);
+            player.setMediaResolver(&resolver);
+            Track track;
+            track.path = MediaRef{QStringLiteral("example.fetcher"), QStringLiteral("oversized-cues")}.toUri();
+            track.durationMs = 60000;
+            player.resetQueue({track});
+            player.playAt(0);
+            QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() >= 250, 5000);
+
+            player.seekTo(25000);
+            QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
+                                         && backend->position() >= 25200 && backend->position() < 35000,
+                                     10000);
+            QVERIFY(player.playbackErrorCode().isEmpty());
+            for (const QByteArray &req : allRequests) {
+                QVERIFY2(!req.toLower().contains("\nrange:"), "Sequential oversized seek must not send Range");
+            }
+            player.stop();
+        }
+
+        // B. Sequential unindexed (no-cues) forward and backward seeks under both Host and GStreamer fetchers.
+        for (const StreamFetcherMode mode : {StreamFetcherMode::Host, StreamFetcherMode::GStreamer}) {
+            allRequests.clear();
+            TrackedResolver resolver;
+            resolver.currentUrl = QUrl(QStringLiteral("http://127.0.0.1:%1/no-cues").arg(server.serverPort()));
+            resolver.revalidateUrl = resolver.currentUrl;
+            resolver.representation.mode = StreamRepresentation::Mode::Sequential;
+
+            auto *backend = new GStreamerPlaybackBackend;
+            backend->setStreamFetcherModeOverride(mode);
+            PlayerCore player(backend);
+            player.setMediaResolver(&resolver);
+            Track track;
+            track.path = MediaRef{QStringLiteral("example.fetcher"), QStringLiteral("unindexed-webm")}.toUri();
+            track.durationMs = 60000;
+            player.resetQueue({track});
+            player.playAt(0);
+            QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing && backend->position() >= 250, 5000);
+
+            player.seekTo(20000);
+            QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
+                                         && backend->position() >= 20200 && backend->position() < 28000,
+                                     8000);
+            player.seekTo(8000);
+            QTRY_VERIFY_WITH_TIMEOUT(backend->state() == PlaybackBackend::State::Playing
+                                         && backend->position() >= 8200 && backend->position() < 15000,
+                                     8000);
+            QVERIFY(player.playbackErrorCode().isEmpty());
+            if (mode == StreamFetcherMode::Host) {
+                for (const QByteArray &req : allRequests) {
+                    QVERIFY2(!req.toLower().contains("\nrange:"), "Host sequential unindexed seek must not send Range");
+                }
+            }
+            player.stop();
+        }
+
+        // C. Forced HTTP 500 records fixed reason code source_open_failed in backend, PlayerCore, and TimingHistory.
+        {
+            const bool prevCollecting = PlaybackTiming::collecting;
+            PlaybackTiming::collecting = true;
+            const auto restoreTiming = qScopeGuard([prevCollecting] { PlaybackTiming::collecting = prevCollecting; });
+
+            TrackedResolver resolver;
+            resolver.currentUrl = QUrl(QStringLiteral("http://127.0.0.1:%1/fail-500").arg(server.serverPort()));
+            resolver.representation.mode = StreamRepresentation::Mode::Sequential;
+
+            auto *backend = new GStreamerPlaybackBackend;
+            backend->setStreamFetcherModeOverride(StreamFetcherMode::Host);
+            PlayerCore player(backend);
+            player.setMediaResolver(&resolver);
+            Track track;
+            track.path = MediaRef{QStringLiteral("example.fetcher"), QStringLiteral("fail-500")}.toUri();
+            player.resetQueue({track});
+            const quint64 attempt = PlaybackTiming::request();
+            player.playAt(0, true, false, false, true, ResolvePurpose::Play, attempt);
+
+            QTRY_COMPARE_WITH_TIMEOUT(backend->state(), PlaybackBackend::State::Error, 5000);
+            QCOMPARE(backend->lastErrorCode(), QStringLiteral("source_open_failed"));
+            QCOMPARE(player.playbackErrorCode(), QStringLiteral("source_open_failed"));
+            QVERIFY(!player.playbackErrorMessage().isEmpty());
+
+            const QJsonObject timing = TimingHistory::instance().playback(
+                QString::fromLatin1(PlaybackTiming::attemptToken(attempt)), false);
+            bool sawReason = false;
+            for (const QJsonValue &playVal : timing.value(QStringLiteral("plays")).toArray()) {
+                for (const QJsonValue &rowVal : playVal.toObject().value(QStringLiteral("rows")).toArray()) {
+                    const QJsonObject row = rowVal.toObject();
+                    if (!row.value(QStringLiteral("ok")).toBool(true)
+                        && row.value(QStringLiteral("reason")).toString() == QLatin1String("source_open_failed")) {
+                        sawReason = true;
+                    }
+                }
+            }
+            QVERIFY2(sawReason, "Expected TimingHistory failed row with reason=source_open_failed");
+            player.stop();
+            QVERIFY(player.playbackErrorCode().isEmpty());
+        }
     }
 };
 

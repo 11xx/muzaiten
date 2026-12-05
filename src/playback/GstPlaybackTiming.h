@@ -19,9 +19,9 @@ public:
     public:
         Handle() = default;
         explicit operator bool() const { return static_cast<bool>(m_observation); }
-        void markSourceHeaders(bool ok = true) const;
+        void markSourceHeaders(bool ok = true, const char *reason = nullptr) const;
         void markSourceFirstBuffer(bool ok = true) const;
-        void markStage(const char *stage, bool ok = true) const;
+        void markStage(const char *stage, bool ok = true, const char *reason = nullptr) const;
 
     private:
         friend class GstPlaybackTiming;
@@ -37,10 +37,11 @@ public:
 
     static void afterRendered(GstPad *pad, std::function<void()> rendered);
     Handle handle() const { return Handle(m_observation); }
-    void markSourceHeaders(bool ok = true);
+    void markSourceHeaders(bool ok = true, const char *reason = nullptr);
     void markSourceFirstBuffer(bool ok = true);
     void setPlayingRequested(bool playing);
-    void markStage(const char *stage, bool ok = true);
+    void markStage(const char *stage, bool ok = true, const char *reason = nullptr);
+    void close(const char *reason = nullptr);
 
 private:
     std::shared_ptr<Observation> m_observation;

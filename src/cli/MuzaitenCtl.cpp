@@ -268,8 +268,20 @@ void printStatus(const QJsonObject &status)
     const QString artist = track.value(QStringLiteral("artist")).toString();
     const QString album = track.value(QStringLiteral("album")).toString();
 
+    const QString errorCode = playback.value(QStringLiteral("error_code")).toString();
+    const QString errorText = playback.value(QStringLiteral("error")).toString();
+    const auto printErrorLine = [&]() {
+        if (errorCode.isEmpty() && errorText.isEmpty()) return;
+        if (!errorText.isEmpty() && !errorCode.isEmpty() && errorText != errorCode) {
+            std::printf("error: %s (%s)\n", qPrintable(errorText), qPrintable(errorCode));
+        } else {
+            std::printf("error: %s\n", qPrintable(!errorText.isEmpty() ? errorText : errorCode));
+        }
+    };
+
     if (title.isEmpty() && artist.isEmpty()) {
         std::printf("%s\n", qPrintable(playback.value(QStringLiteral("state")).toString(QStringLiteral("stopped"))));
+        printErrorLine();
         return;
     }
     std::printf("%s: %s - %s%s\n",
@@ -324,6 +336,7 @@ void printStatus(const QJsonObject &status)
         std::printf("output: %s cannot use the chosen output\n",
                     qPrintable(output.value(QStringLiteral("transport")).toString()));
     }
+    printErrorLine();
 }
 
 // Returns -1 on parse failure. Accepts "90", "1:30"; a leading +/- marks the

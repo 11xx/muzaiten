@@ -101,6 +101,8 @@ public:
     quint64 playbackSessionGeneration() const { return m_playbackSessionGeneration; }
     QString currentOccurrenceId() const;
     QString playbackStallReason() const;
+    QString playbackErrorCode() const;
+    QString playbackErrorMessage() const;
     quint64 queueRevision() const { return m_queueRevision; }
     QString currentPlaybackSessionId() const;
     std::optional<PlaybackReportScope> admittedReportScope(const Track &track) const;
@@ -413,6 +415,7 @@ private:
     void admitResolvedTrack(Track track, PlayableSource source, ServiceStart start, quint64 generation,
                             bool resume = false);
     void clearPlaybackStall();
+    void clearPlaybackError();
     void cancelMediaResolution();
     void releaseActiveLease();
     void releaseReadReservations();
@@ -467,11 +470,17 @@ private:
 
     struct PlaybackStall {
         QString occurrenceId;
+        QString code;
         QString reason;
         QString extensionId;
         QString connectionId;
         QString leaseId;
     } m_playbackStall;
+    struct PlaybackError {
+        QString occurrenceId;
+        QString code;
+        QString message;
+    } m_playbackError;
     PlaybackBackend *m_backend = nullptr;
     MediaResolver *m_mediaResolver = nullptr;
     PlaybackSessionTracker *m_sessionTracker = nullptr;

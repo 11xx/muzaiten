@@ -67,6 +67,8 @@ public:
     void seek(qint64 positionMs) override;
     void setVolume(double volume0To1) override;
     State state() const override;
+    QString lastErrorCode() const override;
+    QString lastErrorMessage() const override;
     bool hasSource() const override;
     bool sourceStartPending() const override;
     qint64 position() const override;
@@ -114,7 +116,13 @@ private:
     void retireFetcher(std::unique_ptr<HostStreamFetcher> fetcher);
     void handleHostContinuationStalled(quint64 revision, bool terminal);
     void handleHostContinuationRejected(quint64 revision);
-    void requestServiceReResolve(qint64 positionMs, bool playing);
+    void requestServiceReResolve(qint64 positionMs, bool playing, bool useAudioSkip = false);
+    bool startAudioSkip(qint64 positionMs, bool allowLiveInPlace, bool playing);
+    void completeAudioSkip(quint64 generation, qint64 ptsMs);
+    void cancelAudioSkip();
+    void recordTimingFailure(const char *code);
+    void recordFailureState(const char *code, const QString &message);
+    void clearFailureState();
 
     quint64 m_nextTimingAttempt = 0;
     quint64 m_currentTimingAttempt = 0;
@@ -192,7 +200,7 @@ private:
     // the current track from its beginning instead (PlayerCore::playAt).
     // Publishes Error and returns; the caller must not publish the state it was
     // handling.
-    void failPositionRestore(const QString &message);
+    void failPositionRestore(const QString &message, const char *code = "position_restore_failed");
     // The state a terminal restore failure leaves: soft-paused in Error. Loads,
     // resumes, stops and profile rebuilds leave it.
     bool softPausedInError() const { return m_softPaused && m_state == State::Error; }
@@ -350,6 +358,7 @@ private:
     // it dodges a transient default while the card's sink is rebuilt, and must
     // not outlive that into a lasting choice.
     QString m_handoffTarget;
+    bool m_needSharedHandoffTarget = false;
 
     OutputEndpointMonitor *m_endpoints = nullptr;
     QString m_monitoredFactory;
@@ -388,6 +397,8 @@ private:
     QElapsedTimer m_serviceProgress;
     std::atomic<quint64> m_sinkBuffers{0};
     quint64 m_observedSinkBuffers = 0;
+    quint64 m_observedSkipDroppedBuffers = 0;
+    qint64 m_observedHostBytes = 0;
 
     // Soft-pause: the pipeline is driven to READY (releasing the audio device)
     // while we remember the position for a seamless seek on resume.
@@ -410,9 +421,13 @@ private:
     // latest requested target waits in m_queuedSeekMs until ASYNC_DONE, and the
     // local seek watchdog can reload the source if ASYNC_DONE never arrives.
     bool m_seekInFlight = false;
+    bool m_audioSkipInFlight = false;
+    qint64 m_pendingAudioSkipOnNextOpenMs = -1;
     qint64 m_queuedSeekMs = -1;
     qint64 m_lastSeekMs = -1;
     QTimer m_seekWatchdog;
+    QString m_lastErrorCode;
+    QString m_lastErrorMessage;
 
     // Error-recovery budget: where the last in-place reload happened. A second
     // pipeline error near the same spot on the same uri means the file is

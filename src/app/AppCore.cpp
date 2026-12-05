@@ -2317,8 +2317,19 @@ void AppCore::setupMprisWiring()
         m_mpris->setDurationMs(track.durationMs);
         m_mpris->setPositionMs(0);
         updateMprisCapabilities();
-        armPlaybackFingerprintIfNeeded(track);
-        syncExtensionPreferenceOnPlayback(track);
+        if (track.hasServiceSource() && !m_shutdownStarted && m_selectedHistory) {
+            const auto core = muzaiten::domain::CoreStore::open(m_selectedHistory->corePath());
+            ExtensionObservationMatch match;
+            if (core) {
+                match = resolveExtensionObservation(*core, *serviceRouting(), track);
+            }
+            const auto *corePtr = core ? &*core : nullptr;
+            armPlaybackFingerprintIfNeeded(track, corePtr, match.listingId);
+            syncExtensionPreferenceOnPlayback(track, corePtr, match.recordingId);
+        } else {
+            armPlaybackFingerprintIfNeeded(track);
+            syncExtensionPreferenceOnPlayback(track);
+        }
     });
     connect(m_player, &PlayerCore::currentTrackUpdated, this, publishMprisTrack);
     connect(m_player, &PlayerCore::extensionTrackMetadataBackfilled, this, &AppCore::enrichExtensionTrackObservation);
@@ -2371,7 +2382,9 @@ void AppCore::setupMprisWiring()
     });
 }
 
-void AppCore::armPlaybackFingerprintIfNeeded(const Track &track)
+void AppCore::armPlaybackFingerprintIfNeeded(const Track &track,
+                                             const muzaiten::domain::CoreStore *openedCore,
+                                             std::string_view knownListingId)
 {
     if (!m_playback) return;
     const auto disarm = [&] {
@@ -2396,11 +2409,23 @@ void AppCore::armPlaybackFingerprintIfNeeded(const Track &track)
         disarm();
         return;
     }
-    if (const auto core = muzaiten::domain::CoreStore::open(m_selectedHistory->corePath())) {
-        const auto match = resolveExtensionObservation(*core, *serviceRouting(), track);
-        if (!match.listingId.empty()) {
-            const auto existing = core->indexedChromaprints(match.listingId);
-            if (existing && !existing->empty()) {
+    std::optional<muzaiten::domain::CoreStore> ownedCore;
+    const muzaiten::domain::CoreStore *core = openedCore;
+    std::string listingId(knownListingId);
+    if (core == nullptr) {
+        if (auto opened = muzaiten::domain::CoreStore::open(m_selectedHistory->corePath())) {
+            ownedCore.emplace(std::move(*opened));
+            core = &*ownedCore;
+        }
+    }
+    if (core != nullptr) {
+        if (listingId.empty() && openedCore == nullptr) {
+            const auto match = resolveExtensionObservation(*core, *serviceRouting(), track);
+            listingId = match.listingId;
+        }
+        if (!listingId.empty()) {
+            const auto indexed = core->hasIndexedChromaprint(listingId);
+            if (indexed && *indexed) {
                 disarm();
                 return;
             }
@@ -2909,6 +2934,16 @@ void AppCore::resumeScrobblers(const Track &track, qint64 elapsedMs, bool playin
 QJsonObject AppCore::ipcStatus() const
 {
     QJsonObject status = QJsonDocument::fromJson(m_mpris->currentTrackJson(m_playback->state()).toUtf8()).object();
+    if (m_player != nullptr) {
+        const QString errorCode = m_player->playbackErrorCode();
+        const QString errorMessage = m_player->playbackErrorMessage();
+        if (!errorCode.isEmpty() || !errorMessage.isEmpty()) {
+            QJsonObject playback = status.value(QStringLiteral("playback")).toObject();
+            if (!errorCode.isEmpty()) playback.insert(QStringLiteral("error_code"), errorCode);
+            if (!errorMessage.isEmpty()) playback.insert(QStringLiteral("error"), errorMessage);
+            status.insert(QStringLiteral("playback"), playback);
+        }
+    }
     if (m_selectedHistory)
         status.insert(QStringLiteral("generation"), QString::fromStdString(m_selectedHistory->corePath().generationId().text()));
     status.insert(QStringLiteral("queue_revision"), static_cast<qint64>(m_player->queueRevision()));
@@ -7164,7 +7199,9 @@ void AppCore::propagatePreferenceToExtension(const Track &track, const QString &
         targetConnectionId);
 }
 
-void AppCore::syncExtensionPreferenceOnPlayback(const Track &track)
+void AppCore::syncExtensionPreferenceOnPlayback(const Track &track,
+                                                const muzaiten::domain::CoreStore *openedCore,
+                                                std::string_view knownRecordingId)
 {
     using namespace muzaiten::domain;
     using namespace muzaiten::musicdata;
@@ -7174,15 +7211,23 @@ void AppCore::syncExtensionPreferenceOnPlayback(const Track &track)
     const auto ref = MediaRef::fromUri(route.uri);
     if (!ref || !m_extensions->canSendTrackFeedback(ref->extensionId)) return;
 
-    const auto core = CoreStore::open(m_selectedHistory->corePath());
-    if (!core) return;
+    std::optional<CoreStore> ownedCore;
+    const CoreStore *core = openedCore;
+    if (core == nullptr) {
+        auto opened = CoreStore::open(m_selectedHistory->corePath());
+        if (!opened) return;
+        ownedCore.emplace(std::move(*opened));
+        core = &*ownedCore;
+    }
     const auto install = core->installation();
     if (!install || install->listener.empty()) return;
 
     std::string recording;
     if (track.localCatalogue && !track.localCatalogue->recording.isEmpty()) {
         recording = track.localCatalogue->recording.toStdString();
-    } else {
+    } else if (!knownRecordingId.empty()) {
+        recording.assign(knownRecordingId);
+    } else if (openedCore == nullptr) {
         const auto match = resolveExtensionObservation(*core, *serviceRouting(), track);
         if (match.found()) recording = match.recordingId;
     }

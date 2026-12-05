@@ -23,35 +23,40 @@ struct GstPlaybackTiming::Observation {
     Observation(quint64 id, GstElement *graph, bool network, std::function<void(quint64)> onRendered)
         : attempt(id), pipeline(graph), finished{!network, !network, false, false}, rendered(std::move(onRendered)) {}
 
-    void mark(Stage stage, bool ok = true)
+    void mark(Stage stage, bool ok = true, const char *reason = nullptr)
     {
         const std::lock_guard lock(mutex);
         if (closed || finished[stage] || (stage == Rendered && !playingRequested)) return;
         finished[stage] = true;
         if (stage == Rendered) watchSink.store(false, std::memory_order_relaxed);
-        PlaybackTiming::mark(attempt, names[stage], ok);
+        PlaybackTiming::mark(attempt, names[stage], ok, reason);
         if (stage == Rendered && ok && rendered) rendered(attempt);
     }
 
-    void close()
+    void close(const char *reason = nullptr)
     {
         const std::lock_guard lock(mutex);
         if (closed) return;
         closed = true;
         watchSink.store(false, std::memory_order_relaxed);
+        bool marked = false;
         for (size_t i = 0; i < finished.size(); ++i) {
             if (!finished[i] && (i != Rendered || playingRequested)) {
-                PlaybackTiming::mark(attempt, names[i], false);
+                PlaybackTiming::mark(attempt, names[i], false, reason);
+                marked = true;
                 break;
             }
         }
+        if (!marked && reason != nullptr && reason[0] != '\0') {
+            PlaybackTiming::mark(attempt, "playback-error", false, reason);
+        }
     }
 
-    void customStage(const char *stage, bool ok)
+    void customStage(const char *stage, bool ok, const char *reason = nullptr)
     {
         const std::lock_guard lock(mutex);
         if (closed) return;
-        PlaybackTiming::mark(attempt, stage, ok);
+        PlaybackTiming::mark(attempt, stage, ok, reason);
     }
 
     static constexpr auto buffers = GstPadProbeType(GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST);
@@ -76,7 +81,8 @@ struct GstPlaybackTiming::Observation {
             if (s && gst_structure_has_name(s, "http-headers")) {
                 guint status = 0;
                 gst_structure_get_uint(s, "http-status-code", &status);
-                obs->mark(Headers, status >= 200 && status < 300);
+                const bool ok = status >= 200 && status < 300;
+                obs->mark(Headers, ok, ok ? nullptr : "source_open_failed");
             }
             break;
         }
@@ -86,9 +92,6 @@ struct GstPlaybackTiming::Observation {
                 gst_message_parse_state_changed(msg, &before, &after, nullptr);
                 if (before == GST_STATE_READY && after == GST_STATE_PAUSED) obs->mark(Preroll);
             }
-            break;
-        case GST_MESSAGE_ERROR:
-            obs->close();
             break;
         default:
             break;
@@ -200,9 +203,9 @@ GstPlaybackTiming::~GstPlaybackTiming()
     gst_object_unref(m_bus);
 }
 
-void GstPlaybackTiming::Handle::markSourceHeaders(bool ok) const
+void GstPlaybackTiming::Handle::markSourceHeaders(bool ok, const char *reason) const
 {
-    if (m_observation) m_observation->mark(Observation::Headers, ok);
+    if (m_observation) m_observation->mark(Observation::Headers, ok, reason);
 }
 
 void GstPlaybackTiming::Handle::markSourceFirstBuffer(bool ok) const
@@ -210,14 +213,14 @@ void GstPlaybackTiming::Handle::markSourceFirstBuffer(bool ok) const
     if (m_observation) m_observation->mark(Observation::FirstBuffer, ok);
 }
 
-void GstPlaybackTiming::Handle::markStage(const char *stage, bool ok) const
+void GstPlaybackTiming::Handle::markStage(const char *stage, bool ok, const char *reason) const
 {
-    if (m_observation) m_observation->customStage(stage, ok);
+    if (m_observation) m_observation->customStage(stage, ok, reason);
 }
 
-void GstPlaybackTiming::markSourceHeaders(bool ok)
+void GstPlaybackTiming::markSourceHeaders(bool ok, const char *reason)
 {
-    m_observation->mark(Observation::Headers, ok);
+    m_observation->mark(Observation::Headers, ok, reason);
 }
 
 void GstPlaybackTiming::markSourceFirstBuffer(bool ok)
@@ -231,7 +234,12 @@ void GstPlaybackTiming::setPlayingRequested(bool playing)
     m_observation->playingRequested = playing;
 }
 
-void GstPlaybackTiming::markStage(const char *stage, bool ok)
+void GstPlaybackTiming::markStage(const char *stage, bool ok, const char *reason)
 {
-    m_observation->customStage(stage, ok);
+    m_observation->customStage(stage, ok, reason);
+}
+
+void GstPlaybackTiming::close(const char *reason)
+{
+    m_observation->close(reason);
 }

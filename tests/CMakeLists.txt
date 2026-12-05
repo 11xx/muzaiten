@@ -153,6 +153,9 @@ endforeach()
 add_test(NAME test_extension_switch_stall COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_switch_stall.py" "${CMAKE_BINARY_DIR}")
 set_tests_properties(test_extension_switch_stall PROPERTIES TIMEOUT 30)
+add_test(NAME test_extension_service_seek COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_extension_service_seek.py" "${CMAKE_BINARY_DIR}")
+set_tests_properties(test_extension_service_seek PROPERTIES TIMEOUT 180)
 add_test(NAME test_playback_timing COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/check_playback_timing.py" $<TARGET_FILE:test_extension_leases_reporting> $<TARGET_FILE:test_gstreamer_playback>)
 set_tests_properties(test_extension_leases_reporting PROPERTIES

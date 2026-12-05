@@ -63,7 +63,7 @@ struct NetworkStreamRequest {
     std::function<qint64()> clock;
     std::function<bool()> mayContinue;
     std::function<void(const char *stage, bool ok)> timingHook;
-    std::function<void(bool ok)> headersHook;
+    std::function<void(bool ok, const char *reason)> headersHook;
     std::function<void()> firstBufferHook;
     std::function<void(StreamContinuationState)> continuationStateChanged;
     std::function<void(bool terminal)> continuationStalled;
@@ -124,6 +124,10 @@ public:
     bool consumeSequentialSeekRejected();
     bool isSequential() const { return m_request.representation.mode == StreamRepresentation::Mode::Sequential; }
     bool isTimeBuffered(qint64 targetMs, qint64 currentPositionMs = -1) const;
+    bool hasOpeningBuffered() const;
+    bool rewindToStartForReattach();
+    qint64 totalBytesReceived() const;
+    QString lastFailureCode() const;
     bool isCancelled() const { return m_cancelled.load(std::memory_order_acquire); }
     bool readerOpen() const { return m_readerOpen.load(std::memory_order_acquire); }
     quint64 seekGeneration() const { return m_seekGeneration.load(std::memory_order_acquire); }
@@ -186,6 +190,7 @@ private:
     bool m_fatalError = false;
     bool m_fatalPolicyViolation = false;
     QString m_fatalMessage;
+    QString m_lastFailureCode;
     bool m_rejected = false;
     bool m_allowSequentialForwardSkip = false;
     bool m_seekInFlight = false;

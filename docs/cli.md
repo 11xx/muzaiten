@@ -112,8 +112,13 @@ from the extension manifest; for an extension with `home`, `library` and
 `extension:EXTENSION_ID/playlists`. Navigation reopens a window released to the tray. A wait fails on a load error or timeout.
 
 `muzaiten ui state --json` returns the current section and tab, loaded and
-ready views, the open dialog, fixed codes for visible notices and skipped tracks,
-and window visibility. A `needs-update` banner carries the extension ID, a
+ready views, the open dialog, fixed codes for visible notices, playback errors
+and skipped tracks, and window visibility. Active playback failures also appear
+in `status --json` (`playback.error_code` and `playback.error`), `status`
+output, and `playback-timing --json` failed rows (`reason`) using fixed codes
+(`delivery_policy_violation`, `source_open_failed`, `continuation_rejected`,
+`stream_truncated`, `stream_start_timeout`, `stream_stalled`,
+`position_restore_failed`, `decode_error`, `playback_error`). A `needs-update` banner carries the extension ID, a
 compatibility reason and the missing protocol or allowlisted feature names. It excludes paths, URLs, account
 identifiers and credentials. `instance --json` includes `tray_icon`; an
 offscreen desktop or one launched with `muzaiten gui --no-tray` has no tray
@@ -206,6 +211,7 @@ LC_ALL=C sort -s -k2,2n playback.log |
 | `preroll` | The pipeline reaches PAUSED from READY with the first decoded data prepared. |
 | `resume-request` | Play resumes the selected source, including a restored track that has already prerolled. |
 | `first-audio-rendered` | After playback is requested, the first buffer push returns from the playing audio sink with an increased render count. This measures software rendering. The sound server and hardware can add latency before the listener hears the sample. |
+| `playback-error` | A playback failure occurred after initial audio had already rendered, carrying the fixed error code in `reason`. |
 | `previous-source-retired` | A previous pipeline finishes closing after a track switch. This stage is recorded for retirements taking at least 100 ms and remains attached to the previous attempt. |
 
 Network extension streams use the host stream fetcher by default, feeding
@@ -214,7 +220,15 @@ time-based watermarks. Set `MUZAITEN_STREAM_FETCHER=gstreamer` or
 `MUZAITEN_STREAM_FETCHER=host` (or the `streamFetcher` playback profile field)
 to choose the HTTP fetcher explicitly, and `MUZAITEN_STREAM_BUFFER_MB` (or
 `streamBufferMb`, clamped to 1 to 256 MiB) to override the per-stream buffer
-budget.
+budget. Both fetchers honour seeks and positioned restores on ranged,
+sequential, and unindexed streams: when the demuxer cannot execute a native
+flushing seek (such as push-mode WebM without `Cues` or a sequential stream
+whose container index sits beyond the retained buffer), the audio sink drops
+pre-target decoded buffers and adjusts its segment to start at the target
+timestamp without issuing `Range` requests on sequential handles. Tracks that
+used the audio-skip fallback advance to a prepared next track on end-of-stream
+rather than arming an in-pipeline gapless handoff; natively sought tracks
+retain gapless handoff.
 The playback profile `openingCacheMb` sets a separate process-local encoded
 opening budget (32 MiB by default, clamped to 1 to 256 MiB). Playback status
 reports `opening_cache.used_bytes` and `opening_cache.budget_bytes` without

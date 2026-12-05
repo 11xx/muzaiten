@@ -161,6 +161,8 @@ public:
     virtual void seek(qint64 positionMs) = 0;
     virtual void setVolume(double volume0To1) = 0;
     virtual State state() const = 0;
+    virtual QString lastErrorCode() const { return {}; }
+    virtual QString lastErrorMessage() const { return {}; }
     virtual bool hasSource() const = 0;
     // A held or starting transport can still open before it reports Playing.
     virtual bool sourceStartPending() const
