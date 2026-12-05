@@ -2,7 +2,7 @@ add_executable(test_legacy_bridge_caller ../../src/bridge/native.cpp preview_cal
 set_target_properties(test_legacy_bridge_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_legacy_bridge_caller)
 target_include_directories(test_legacy_bridge_caller PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../domain" "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(test_legacy_bridge_caller PRIVATE muzaiten_domain muzaiten_runtime ${MUZAITEN_SQLITE_TARGET})
+target_link_libraries(test_legacy_bridge_caller PRIVATE testlib::domain testlib::runtime ${MUZAITEN_SQLITE_TARGET})
 
 add_test(NAME test_legacy_bridge
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_bridge.py"
@@ -24,7 +24,7 @@ set_tests_properties(test_legacy_preparation PROPERTIES TIMEOUT 240 LABELS publi
 
 add_executable(test_legacy_delivery_authority delivery_authority.cpp)
 target_include_directories(test_legacy_delivery_authority PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
-target_link_libraries(test_legacy_delivery_authority PRIVATE muzaiten_app muzaiten_ui_app muzaiten_domain Qt6::Test)
+target_link_libraries(test_legacy_delivery_authority PRIVATE testlib::app testlib::ui_app testlib::domain Qt6::Test)
 target_compile_features(test_legacy_delivery_authority PRIVATE cxx_std_26)
 
 add_test(NAME test_legacy_delivery
@@ -36,7 +36,7 @@ set_tests_properties(test_legacy_delivery PROPERTIES TIMEOUT 150 LABELS publicat
 
 add_executable(test_migrated_playback_caller migrated_playback.cpp)
 target_include_directories(test_migrated_playback_caller PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
-target_link_libraries(test_migrated_playback_caller PRIVATE muzaiten_runtime muzaiten_domain muzaiten_search muzaiten_reco Qt6::Test)
+target_link_libraries(test_migrated_playback_caller PRIVATE testlib::runtime testlib::domain testlib::search testlib::reco Qt6::Test)
 target_compile_features(test_migrated_playback_caller PRIVATE cxx_std_26)
 
 add_test(NAME test_migrated_playback

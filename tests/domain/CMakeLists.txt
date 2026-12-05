@@ -1,7 +1,7 @@
 add_executable(test_domain_core_caller core_caller.cpp view_caller.cpp history_caller.cpp)
 set_target_properties(test_domain_core_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_core_caller)
-target_link_libraries(test_domain_core_caller PRIVATE muzaiten_domain PkgConfig::GLIB)
+target_link_libraries(test_domain_core_caller PRIVATE testlib::domain PkgConfig::GLIB)
 add_test(NAME test_domain_core
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_core.py"
             "$<TARGET_FILE:test_domain_core_caller>")
@@ -24,7 +24,7 @@ add_test(NAME test_domain_history
 add_executable(test_domain_coordinator_caller coordinator_caller.cpp)
 set_target_properties(test_domain_coordinator_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_coordinator_caller)
-target_link_libraries(test_domain_coordinator_caller PRIVATE muzaiten_domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
+target_link_libraries(test_domain_coordinator_caller PRIVATE testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
 add_test(NAME test_domain_coordinator
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_coordinator.py"
         "$<TARGET_FILE:test_domain_coordinator_caller>" "$<TARGET_FILE:test_domain_core_caller>"
@@ -33,7 +33,7 @@ add_test(NAME test_domain_coordinator
 add_executable(test_domain_paired_caller paired_caller.cpp count_caller.cpp)
 set_target_properties(test_domain_paired_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_paired_caller)
-target_link_libraries(test_domain_paired_caller PRIVATE muzaiten_domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
+target_link_libraries(test_domain_paired_caller PRIVATE testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
 add_test(NAME test_domain_paired
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_paired.py"
         "$<TARGET_FILE:test_domain_paired_caller>" "$<TARGET_FILE:test_domain_coordinator_caller>"
@@ -48,7 +48,7 @@ add_executable(test_domain_source_index source_index_caller.cpp)
 set_target_properties(test_domain_source_index PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_source_index)
 target_include_directories(test_domain_source_index PRIVATE ..)
-target_link_libraries(test_domain_source_index PRIVATE muzaiten_app Qt6::Test ${MUZAITEN_SQLITE_TARGET} PkgConfig::TAGLIB)
+target_link_libraries(test_domain_source_index PRIVATE testlib::app Qt6::Test ${MUZAITEN_SQLITE_TARGET} PkgConfig::TAGLIB)
 add_test(NAME test_domain_source_index COMMAND test_domain_source_index)
 add_test(NAME test_domain_core_scanner COMMAND test_domain_source_index --core-scan)
 add_test(NAME test_domain_rating_intents COMMAND test_domain_source_index --rating-intents)
@@ -73,7 +73,7 @@ add_test(NAME test_domain_source_migration
 add_executable(test_domain_file_placement_caller file_placement_caller.cpp)
 set_target_properties(test_domain_file_placement_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_file_placement_caller)
-target_link_libraries(test_domain_file_placement_caller PRIVATE muzaiten_domain muzaiten_scanner
+target_link_libraries(test_domain_file_placement_caller PRIVATE testlib::domain testlib::scanner
     ${MUZAITEN_SQLITE_TARGET})
 add_test(NAME test_domain_file_placement
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_file_placement.py"
@@ -96,14 +96,14 @@ set_tests_properties(test_domain_rating_publication PROPERTIES LABELS publicatio
 add_executable(test_domain_playlists playlist_caller.cpp)
 set_target_properties(test_domain_playlists PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_playlists)
-target_link_libraries(test_domain_playlists PRIVATE muzaiten_domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
+target_link_libraries(test_domain_playlists PRIVATE testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
 add_test(NAME test_domain_playlists COMMAND test_domain_playlists)
 add_test(NAME test_domain_queues COMMAND test_domain_playlists --queues)
 
 add_executable(test_domain_checkpoint_caller checkpoint_caller.cpp)
 set_target_properties(test_domain_checkpoint_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_checkpoint_caller)
-target_link_libraries(test_domain_checkpoint_caller PRIVATE muzaiten_domain PkgConfig::GLIB)
+target_link_libraries(test_domain_checkpoint_caller PRIVATE testlib::domain PkgConfig::GLIB)
 add_test(NAME test_domain_checkpoint
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_checkpoint.py"
         "$<TARGET_FILE:test_domain_checkpoint_caller>" "$<TARGET_FILE:test_domain_core_caller>"
@@ -113,7 +113,7 @@ set_tests_properties(test_domain_checkpoint PROPERTIES TIMEOUT 600)
 add_executable(test_domain_survivor_caller survivor_caller.cpp)
 set_target_properties(test_domain_survivor_caller PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 muzaiten_configure_executable(test_domain_survivor_caller)
-target_link_libraries(test_domain_survivor_caller PRIVATE muzaiten_domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
+target_link_libraries(test_domain_survivor_caller PRIVATE testlib::domain ${MUZAITEN_SQLITE_TARGET} PkgConfig::GLIB)
 add_test(NAME test_domain_survivor
     COMMAND "${Python3_EXECUTABLE}" -IB "${CMAKE_CURRENT_SOURCE_DIR}/check_survivor.py"
         "$<TARGET_FILE:test_domain_survivor_caller>" "$<TARGET_FILE:muzaiten>" "$<TARGET_FILE:mdm-conform>")

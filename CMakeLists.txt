@@ -26,6 +26,17 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 # and a compiler cache can hand it to every other checkout.
 add_compile_options($<$<CXX_COMPILER_ID:GNU,Clang>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=>)
 
+# Preserve full DWARF for packaged binaries and test helpers. Check the actual
+# linker selected for this configuration, including the Makefile's fast linker.
+include(CheckLinkerFlag)
+foreach(codec zstd zlib)
+    check_linker_flag(CXX "LINKER:--compress-debug-sections=${codec}" MUZAITEN_LINK_DEBUG_${codec})
+    if(MUZAITEN_LINK_DEBUG_${codec})
+        add_link_options("LINKER:--compress-debug-sections=${codec}")
+        break()
+    endif()
+endforeach()
+
 include(CheckPIESupported)
 check_pie_supported()
 
@@ -1488,6 +1499,8 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+    include(cmake/TestLibraries.cmake)
     add_subdirectory(tests)
     add_subdirectory(tests/musicdata)
     add_subdirectory(tests/domain)
