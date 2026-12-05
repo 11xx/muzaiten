@@ -21,6 +21,8 @@ landing_witness(future-store ${py} "${s}/test_startup_storage.py" muzaiten-deskt
     StartupStorageTest.test_newer_formats_are_rejected_and_not_rewritten)
 landing_witness(closed-legacy-source ${py} "${s}/bridge/check_source.py"
     muzaiten muzaiten-desktop "${MUZAITEN_MUSICDATA_CONTRACT}" ClosedSourceTest.test_historical_profile_with_committed_wal_row)
+landing_witness(bridge-ctest-registration ${py} "${s}/bridge/check_registration.py"
+    "${CMAKE_CTEST_COMMAND}" "${CMAKE_BINARY_DIR}" muzaiten muzaiten-desktop)
 landing_witness(writable-legacy-preparation ${py} "${s}/bridge/check_prepare.py"
     muzaiten muzaiten-desktop "${MUZAITEN_MUSICDATA_CONTRACT}" PrepareLegacy.test_reopened_pair_and_stable_retry)
 landing_witness(scan-return test_scan_delivery returnRestoresOnlyScanMarkedOccurrences)

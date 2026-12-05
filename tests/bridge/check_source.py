@@ -338,7 +338,12 @@ db.close()
                 self.assertIn("profile lease", json.loads(result.stdout)["issues"][0]["error"])
             finally:
                 app.terminate()
-                app.wait(timeout=5)
+                try:
+                    app.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    app.kill()
+                    app.wait(timeout=5)
+                    raise
 
 
 if __name__ == "__main__":

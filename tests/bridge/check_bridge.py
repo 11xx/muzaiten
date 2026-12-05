@@ -805,6 +805,7 @@ def restored_file_binding(bridge, bundle, records, report, receipt, placement, c
 
 
 def main():
+    os.umask(0o077)
     native, reader, contract, caller, placement = map(lambda arg: Path(arg).resolve(), sys.argv[1:6])
     history9 = None
     if len(sys.argv) > 6:

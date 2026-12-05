@@ -305,6 +305,8 @@ private slots:
                     RuntimeFixture liveRuntime([&] { liveBackend = new CapturePlayback; return liveBackend; });
                     QVERIFY2(liveRuntime.start([](AppCore &core) { core.setScrobbleOffline(true); }),
                         qPrintable(liveRuntime.startupError()));
+                    liveRuntime.client().post([](AppCore &core) { core.scheduleLegacyIdentityReconciliation(); });
+                    QVERIFY(liveRuntime.drain());
                     {
                         std::unique_lock<std::mutex> lock(gateMutex);
                         QVERIFY(gateCv.wait_for(lock, std::chrono::seconds(15), [&] { return hookEntered; }));
@@ -412,6 +414,8 @@ private slots:
                     });
                     QVERIFY2(windowCloseRuntime.start([](AppCore &core) { core.setScrobbleOffline(true); }),
                         qPrintable(windowCloseRuntime.startupError()));
+                    windowCloseRuntime.client().post([](AppCore &core) { core.scheduleLegacyIdentityReconciliation(); });
+                    QVERIFY(windowCloseRuntime.drain());
                     {
                         std::unique_lock<std::mutex> lock(coreGateMutex);
                         QVERIFY(coreGateCv.wait_for(lock, std::chrono::seconds(15), [&] { return coreHookEntered; }));
@@ -647,6 +651,8 @@ private slots:
         CapturePlayback *backend = nullptr;
         RuntimeFixture runtime([&] { backend = new CapturePlayback; return backend; });
         QVERIFY2(runtime.start([](AppCore &core) { core.setScrobbleOffline(true); }), qPrintable(runtime.startupError()));
+        runtime.client().post([](AppCore &core) { core.scheduleLegacyIdentityReconciliation(); });
+        QVERIFY(runtime.drain());
         QTRY_VERIFY_WITH_TIMEOUT(runtime.core().legacyIdentityReconciliationIdle(), 15000);
         if (phase == u"scan"_s) {
             QSignalSpy finished(&runtime.client(), &CoreClient::scanFinished);
