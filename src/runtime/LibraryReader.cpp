@@ -1754,6 +1754,12 @@ void LibraryReader::localPlaylistCandidates(QObject *context, Async::Revision re
                     auto &identity = track.localCatalogue.emplace();
                     identity.observedRecording = QString::fromStdString(std::string(file.recording));
                     identity.recording = identity.observedRecording;
+                    if (const auto held = core.ratingSelection(native); held && *held
+                        && (*held)->file == file.id && (*held)->version == file.placementVersion
+                        && (!(*held)->selectedSource || *(*held)->selectedSource == file.observed)
+                        && !(*held)->recording.empty()) {
+                        identity.recording = QString::fromStdString((*held)->recording);
+                    }
                     result->push_back(std::move(track));
                 }));
             }

@@ -195,6 +195,13 @@ void RatingSyncService::selectTrackForRating(QString path, std::function<void(Tr
                     track->title = metadata->tags.value(QStringLiteral("TITLE")).value(0);
                     track->albumTitle = metadata->tags.value(QStringLiteral("ALBUM")).value(0);
                     track->localFile = LocalFileIdentity{QString::fromStdString(selected.file), selected.version, *native};
+                    auto &identity = track->localCatalogue.emplace();
+                    identity.recording = QString::fromStdString(selected.recording);
+                    identity.observedRecording = QString::fromStdString(current.recording);
+                    if (const auto group = snapshot.core.canonical(AliasRelation::SameAs, selected.recording))
+                        identity.canonicalRecording = QString::fromStdString(group->canonical);
+                    else
+                        identity.canonicalRecording = identity.recording;
                     return {};
                 }
             }

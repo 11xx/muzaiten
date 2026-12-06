@@ -14,6 +14,7 @@
 #include "scanner/ScanPipeline.h"
 #include "runtime/LibraryReader.h"
 #include "runtime/LibraryWriter.h"
+#include "runtime/QueueSession.h"
 #include "scanner/ArtworkCache.h"
 #include "ui/MainWindow.h"
 #include "app/AppPaths.h"
@@ -4270,6 +4271,38 @@ void qualifyRestoration(const StoreGeneration &profile, const QDir &scratch, con
     const auto outside = album.filePath(u"c.flac"_s);
     const auto untouched = std::pair{digest(other), digest(outside)};
     ScanRuntime restored(profile, local);
+    // Persisting a queued restored file whose Track carries only localFile
+    // must record the inherited recording rather than the provisional scanner
+    // recording so rating selection and Apply remain authorized.
+    const auto restoredPresent = capture(localPath.corePath(), album.path(), "b.flac");
+    {
+        const auto witness = scanPathWitness(QFile::encodeName(target).toStdString());
+        require(witness.has_value(), "Restored fixture witness missing");
+        Track bare;
+        bare.path = target;
+        bare.localFile = LocalFileIdentity{
+            QString::fromStdString(restoredPresent.placement.handle.file), restoredPresent.placement.handle.version, *witness};
+        std::optional<bool> flushed;
+        restored.caller.post([bare, &restored, &flushed](AppCore &app) {
+            app.player()->resetQueue({bare}, 0);
+            app.queueSession()->flushCoreQueue([&restored, &flushed](bool ok) {
+                QMetaObject::invokeMethod(&restored.caller, [&flushed, ok] { flushed = ok; }, Qt::QueuedConnection);
+            });
+        });
+        require(QTest::qWaitFor([&] { return flushed.has_value(); }, 8000) && *flushed,
+            "Restored queue flush failed");
+        const auto provisionalOccurrences = coreSql(profile, local,
+            "SELECT count(*) FROM occurrence o JOIN identity r ON r.rid=o.recording_rid WHERE r.public_id=?1",
+            {restoredPresent.capture.recording});
+        require(provisionalOccurrences.size() == 1 && provisionalOccurrences[0][0] == "0",
+            "Persisting a restored queue entry referenced its provisional scanner recording");
+        const auto inheritedOccurrences = coreSql(profile, local,
+            "SELECT count(*) FROM occurrence o JOIN ops_queue_doc q ON q.playlist_rid=o.playlist_rid "
+            "JOIN identity r ON r.rid=o.recording_rid WHERE q.role='current' AND o.current=1 AND r.public_id=?1",
+            {original.capture.recording});
+        require(inheritedOccurrences.size() == 1 && inheritedOccurrences[0][0] == "1",
+            "Persisting a restored queue entry did not record its inherited recording");
+    }
     useRatingReview(restored, target, u"Apply"_s, target, u"restored"_s);
     require(QTest::qWaitFor([&] {
         const auto rating = take(d::CoreStore::open(localPath.corePath()));
@@ -4279,6 +4312,13 @@ void qualifyRestoration(const StoreGeneration &profile, const QDir &scratch, con
         });
     }, 15000), "Fresh native Apply did not publish the restored copy: " + restored.notice.toStdString());
     restored.stop();
+    {
+        const auto provisionalAfterStop = coreSql(profile, local,
+            "SELECT count(*) FROM occurrence o JOIN identity r ON r.rid=o.recording_rid WHERE r.public_id=?1",
+            {restoredPresent.capture.recording});
+        require(provisionalAfterStop.size() == 1 && provisionalAfterStop[0][0] == "0",
+            "Rating review queue persistence referenced the provisional scanner recording");
+    }
     {
         TagLib::FileRef file(QFile::encodeName(target).constData());
         require(!file.isNull() && file.properties().value("RATING").toString() == TagLib::String("87")

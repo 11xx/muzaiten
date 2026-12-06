@@ -1011,6 +1011,38 @@ QVector<Track> hydrateQueueTracks(CoreStore &core, LegacySource::PlaybackWitness
     return tracks;
 }
 
+std::string resolveLocalTrackRecording(CoreStore &core, const Track &track)
+{
+    if (!track.localFile) return {};
+    const auto nativePath = QFile::encodeName(track.path).toStdString();
+    if (nativePath.empty()) return {};
+    if (!track.localFile->adHoc) {
+        if (const auto selected = core.ratingSelection(nativePath); selected && *selected) {
+            const auto &held = **selected;
+            if (held.file == track.localFile->id.toStdString() && !held.recording.empty()) {
+                const bool witnessMatches = [&] {
+                    if (held.version == track.localFile->placementVersion)
+                        return !held.selectedSource || *held.selectedSource == track.localFile->observed;
+                    if (held.version < track.localFile->placementVersion || !held.selectedSource)
+                        return false;
+                    const auto published = core.isRatingPublicationSuccessor(
+                        held.file, track.localFile->observed, *held.selectedSource);
+                    return published && *published;
+                }();
+                if (witnessMatches) return held.recording;
+            }
+        }
+    }
+    std::string recording;
+    (void)core.visitLocalFile(nativePath,
+        {track.localFile->id.toStdString(), track.localFile->placementVersion},
+        [&](const LocalDirectoryFile &file) {
+            if (file.observed == track.localFile->observed && !file.recording.empty())
+                recording = std::string(file.recording);
+        });
+    return recording;
+}
+
 std::vector<QueueOccurrenceInput> queueInputs(const QVector<Track> &tracks, const CorePath &path)
 {
     std::vector<QueueOccurrenceInput> inputs;
@@ -1033,15 +1065,12 @@ std::vector<QueueOccurrenceInput> queueInputs(const QVector<Track> &tracks, cons
     for (const auto &track : tracks) {
         if (track.path.isEmpty()) continue;
         auto [body, privateHints] = queueOccurrenceParts(track);
-        if (track.localFile && !track.localCatalogue && track.queueOccurrenceBody.isEmpty()) {
+        if (track.localFile && textMember(body, "recording").empty() && track.queueOccurrenceBody.isEmpty()) {
             if (auto *core = ensureReader()) {
-                (void)core->visitLocalFile(QFile::encodeName(track.path).toStdString(),
-                    {track.localFile->id.toStdString(), track.localFile->placementVersion},
-                    [&](const LocalDirectoryFile &file) {
-                        if (file.observed != track.localFile->observed || file.recording.empty()) return;
-                        setMember(body, "recording", stringValue(file.recording));
-                        setMember(body, "status", stringValue("resolved"));
-                    });
+                if (const auto recording = resolveLocalTrackRecording(*core, track); !recording.empty()) {
+                    setMember(body, "recording", stringValue(recording));
+                    setMember(body, "status", stringValue("resolved"));
+                }
             }
         }
         if (const auto bound = textMember(body, "bound_to"); !bound.empty() && !isHeld(bound, prefix(bound)))
@@ -1123,12 +1152,7 @@ std::vector<PlaylistOccurrenceInput> playlistMirrorInputs(const QVector<Track> &
         std::string extensionListing = track.extensionListingId.toStdString();
         if (recording.empty() && track.localFile) {
             if (auto *core = ensureReader()) {
-                (void)core->visitLocalFile(QFile::encodeName(track.path).toStdString(),
-                    {track.localFile->id.toStdString(), track.localFile->placementVersion},
-                    [&](const LocalDirectoryFile &file) {
-                        if (file.observed == track.localFile->observed && !file.recording.empty())
-                            recording = std::string(file.recording);
-                    });
+                recording = resolveLocalTrackRecording(*core, track);
             }
         } else if (track.hasServiceSource() && (recording.empty() || extensionListing.empty())) {
             if (auto *core = ensureReader()) {
