@@ -264,6 +264,8 @@ def check(case, root):
             if channels:
                 install(target, sig)
                 assert status()["trust"] == "first-party"
+            elif shipping:
+                install(target, sig, problem="without a signature from the trusted key")
             else:
                 install(target, sig, problem="not configured")
 
