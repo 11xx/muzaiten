@@ -1815,12 +1815,16 @@ void HostStreamSession::onAppsrcNeedData(void *, unsigned int, void *userData)
     auto session = *ref;
     if (session->m_cancelled.load(std::memory_order_acquire)) return;
 
+    bool fatal = false;
+    bool fatalPolicy = false;
     bool reopenStalledRangeForSeek = false;
     qint64 reopenOffset = -1;
     {
         std::lock_guard lock(session->m_mutex);
         session->m_appsrcNeedsData = true;
-        if (session->m_buffer.bufferedAheadBytes() == 0 && !session->m_buffer.eof()
+        fatal = session->m_fatalError;
+        fatalPolicy = session->m_fatalPolicyViolation;
+        if (!fatal && session->m_buffer.bufferedAheadBytes() == 0 && !session->m_buffer.eof()
             && session->m_firstByteReceived && !session->m_waitingForInitialBytes
             && !session->m_reopeningForSeek && session->m_forwardSkipTarget < 0) {
             ++session->m_underruns;
@@ -1846,6 +1850,11 @@ void HostStreamSession::onAppsrcNeedData(void *, unsigned int, void *userData)
                 }
             }
         }
+    }
+    if (fatal) {
+        session->postAppsrcError(fatalPolicy,
+                                 fatalPolicy ? "Media source violates the delivery policy" : "Stream playback failed");
+        return;
     }
     if (reopenStalledRangeForSeek && session->m_bridge) {
         session->m_bridge->dispatchReopenRange(session, reopenOffset);

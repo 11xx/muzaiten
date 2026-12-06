@@ -87,6 +87,14 @@ void configureNetworkSource(GstElement *, GstElement *source, gpointer)
     }
 }
 
+std::atomic<quint64> g_hostAppsrcUriSeq{0};
+
+QByteArray nextHostAppsrcUri()
+{
+    return QByteArrayLiteral("appsrc://host-")
+        + QByteArray::number(g_hostAppsrcUriSeq.fetch_add(1, std::memory_order_relaxed) + 1);
+}
+
 bool factoryExists(const char *name)
 {
     GstElementFactory *factory = gst_element_factory_find(name);
@@ -857,7 +865,7 @@ bool GStreamerPlaybackBackend::loadUri(const QString &uri, State targetState, qi
         m_preparedUri.clear();
         invalidateGaplessAdvanceLocked();
     }
-    const QByteArray gstUri = useHost ? QByteArrayLiteral("appsrc://") : uri.toUtf8();
+    const QByteArray gstUri = useHost ? nextHostAppsrcUri() : uri.toUtf8();
     g_object_set(G_OBJECT(m_playbin), "uri", gstUri.constData(), nullptr);
 
     if (waiting) {
@@ -938,8 +946,11 @@ void GStreamerPlaybackBackend::observeOpen(GstElement *sink, bool network)
         [guard, revision](quint64 renderedAttempt) {
             if (!guard) return;
             QMetaObject::invokeMethod(guard, [guard, revision, renderedAttempt] {
-                if (guard && guard->m_sourceRevision == revision)
-                    emit guard->firstAudioRendered(renderedAttempt);
+                if (guard && guard->m_sourceRevision == revision) {
+                    guard->pollBus();
+                    if (guard && guard->m_sourceRevision == revision)
+                        emit guard->firstAudioRendered(renderedAttempt);
+                }
             }, Qt::QueuedConnection);
         });
 }
@@ -1589,7 +1600,9 @@ bool GStreamerPlaybackBackend::startAudioSkip(qint64 positionMs, bool allowLiveI
             }
         }
         session->detachAppsrc();
-        gst_element_set_state(m_playbin, GST_STATE_READY);
+        // Going through NULL ensures uridecodebin drops the previous appsrc so
+        // source-setup fires again when reattaching the rewound session.
+        gst_element_set_state(m_playbin, GST_STATE_NULL);
         if (GstBus *bus = gst_element_get_bus(m_playbin)) {
             gst_bus_set_flushing(bus, TRUE);
             gst_bus_set_flushing(bus, FALSE);
@@ -1613,7 +1626,8 @@ bool GStreamerPlaybackBackend::startAudioSkip(qint64 positionMs, bool allowLiveI
         m_seekInFlight = true;
         m_lastSeekMs = targetMs;
         m_pendingSeekMs = -1;
-        g_object_set(G_OBJECT(m_playbin), "uri", "appsrc://", nullptr);
+        const QByteArray hostUri = nextHostAppsrcUri();
+        g_object_set(G_OBJECT(m_playbin), "uri", hostUri.constData(), nullptr);
     } else {
         if (uri.isEmpty()) return false;
         if (m_serviceSource && !serviceSourceMayOpen(QUrl::fromEncoded(uri.toUtf8()))) {
@@ -1776,9 +1790,37 @@ void GStreamerPlaybackBackend::pauseInternal(bool release)
     }
     if (handoffPending && !m_dsdActive) {
         gint64 pos = GST_CLOCK_TIME_NONE;
-        handoffPositionMs = gst_element_query_position(m_playbin, GST_FORMAT_TIME, &pos)
+        GstElement *const posTarget = m_audioSink != nullptr ? m_audioSink : m_playbin;
+        handoffPositionMs = gst_element_query_position(posTarget, GST_FORMAT_TIME, &pos)
             ? clockTimeToMs(pos)
             : std::max<qint64>(0, m_positionMs);
+        if (release) {
+            QString audibleUri;
+            QString nextUri;
+            {
+                QMutexLocker locker(&m_mutex);
+                audibleUri = m_playingUri.isEmpty() ? m_currentUri : m_playingUri;
+                nextUri = m_currentUri;
+                m_currentUri = audibleUri;
+                m_preparedUri = nextUri;
+                if (m_callbacks) m_callbacks->localPrepared.store(!nextUri.isEmpty());
+                invalidateGaplessAdvanceLocked();
+            }
+            if (audibleUri.isEmpty()) return;
+            m_resumePositionMs = handoffPositionMs;
+            observeRouteBeforeClose();
+            stopHostFetch();
+            m_softPaused = true;
+            m_serviceProgress.invalidate();
+            gst_element_set_state(m_playbin, GST_STATE_READY);
+            g_object_set(G_OBJECT(m_playbin), "uri", audibleUri.toUtf8().constData(), nullptr);
+            m_pendingSeekMs = -1;
+            clearSeekInFlight();
+            clearNativePositionRestore();
+            finishTargetTransition();
+            updateState(m_waitingForOutput && m_resumeOnOutput ? State::Buffering : State::Paused);
+            return;
+        }
         // about-to-finish has already handed playbin the successor URI. Restore
         // the still-audible source before pausing and keep that successor armed.
         if (!reloadCurrentAtPosition(handoffPositionMs, State::Paused)) return;
@@ -1896,8 +1938,10 @@ void GStreamerPlaybackBackend::resume()
         clearFailureState();
         m_pendingAudioSkipOnNextOpenMs = -1;
         if (useHostFetcherFor(m_playingUri)) {
+            gst_element_set_state(m_playbin, GST_STATE_NULL);
             startHostFetch(m_playingUri, m_resumePositionMs > 0);
-            g_object_set(G_OBJECT(m_playbin), "uri", "appsrc://", nullptr);
+            const QByteArray hostUri = nextHostAppsrcUri();
+            g_object_set(G_OBJECT(m_playbin), "uri", hostUri.constData(), nullptr);
         }
         beginTargetTransition(State::Playing);
         // Preroll asynchronously; bus messages drive the held-position seek.
@@ -2515,9 +2559,9 @@ bool GStreamerPlaybackBackend::reloadCurrentAtPosition(qint64 positionMs, State 
     }
     clearSeekInFlight();
     observeRouteBeforeClose();
-    // playbin only picks up a new uri from READY; this restarts the source
-    // cleanly, which is exactly the point of the recovery.
-    gst_element_set_state(m_playbin, GST_STATE_READY);
+    // playbin picks up a fresh URI from READY, while host appsrc sessions go
+    // through NULL so uridecodebin creates a new appsrc and emits source-setup.
+    gst_element_set_state(m_playbin, useHostFetcherFor(uri) ? GST_STATE_NULL : GST_STATE_READY);
     if (!loadUri(uri, targetState, positionMs)) return false;
     {
         QMutexLocker locker(&m_mutex);
@@ -2542,9 +2586,10 @@ void GStreamerPlaybackBackend::setVolume(double volume0To1)
 PlaybackBackend::State GStreamerPlaybackBackend::state() const
 {
     assertRuntimeEntry();
-    // Status can be requested between preroll and the runtime's next bus drain.
-    if (m_state == State::Stopped && m_waitingForTargetState && m_targetState == State::Paused
-        && m_playbin && pipelineSettledAt(State::Paused)) return State::Paused;
+    // Status can be requested between preroll/start and the runtime's next bus drain.
+    if (m_state == State::Stopped && m_waitingForTargetState
+        && (m_targetState == State::Paused || m_targetState == State::Playing)
+        && m_playbin && pipelineSettledAt(m_targetState)) return m_targetState;
     return m_state;
 }
 
@@ -2721,10 +2766,14 @@ void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)
     // pipeline is no longer the native-DSD graph.
     m_dsdActive = false;
 
-    m_playbin = gst_element_factory_make("playbin3", "muzaiten-playbin");
-    const QString playbinName = m_playbin != nullptr ? QStringLiteral("playbin3") : QStringLiteral("playbin");
+    // Prefer playbin for single-stream audio playback: decodebin3 and
+    // uridecodebin3 in playbin3 can deadlock on internal lock inversions when
+    // state transitions to READY or NULL race with async preroll or gapless
+    // successor typefinding.
+    m_playbin = gst_element_factory_make("playbin", "muzaiten-playbin");
+    const QString playbinName = m_playbin != nullptr ? QStringLiteral("playbin") : QStringLiteral("playbin3");
     if (m_playbin == nullptr) {
-        m_playbin = gst_element_factory_make("playbin", "muzaiten-playbin");
+        m_playbin = gst_element_factory_make("playbin3", "muzaiten-playbin");
     }
     if (m_playbin == nullptr) {
         recordFailureState("playback_error", QStringLiteral("GStreamer playbin is not available"));
@@ -3695,13 +3744,15 @@ void GStreamerPlaybackBackend::pollPosition()
         handoffPending = m_gaplessAdvancePending;
     }
 
-    const bool serviceClaimed = m_serviceHandoff && m_callbacks->boundary.load() != m_serviceHandoff->generation;
+    const bool serviceClaimed = (m_serviceHandoff && m_callbacks->boundary.load() != m_serviceHandoff->generation)
+        || (m_callbacks && m_callbacks->boundary.load() == GraphCallbacks::closed);
     handoffPending |= serviceClaimed;
 
     gint64 position = GST_CLOCK_TIME_NONE;
     gint64 duration = GST_CLOCK_TIME_NONE;
     const qint64 previousPositionMs = m_positionMs;
-    if (gst_element_query_position(m_playbin, GST_FORMAT_TIME, &position)) {
+    GstElement *const positionTarget = (serviceClaimed && m_audioSink != nullptr) ? m_audioSink : m_playbin;
+    if (gst_element_query_position(positionTarget, GST_FORMAT_TIME, &position)) {
         const qint64 positionMs = clockTimeToMs(position);
         if (positionMs != m_positionMs && (!serviceClaimed || positionMs > m_positionMs)) {
             m_positionMs = positionMs;

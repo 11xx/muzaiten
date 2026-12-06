@@ -2211,6 +2211,81 @@ private slots:
             player.stop();
         }
     }
+
+    void retiringPrerollingPipelineDoesNotDeadlock()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString wavPath = dir.filePath(QStringLiteral("preroll-retire.wav"));
+        QVERIFY(writeToneWav(wavPath, 440.0, 2000));
+        const QUrl wavUrl = QUrl::fromLocalFile(wavPath);
+
+        // Warm GStreamer plugin registry initialization before timing teardown cycles.
+        {
+            GStreamerPlaybackBackend warmup;
+            Q_UNUSED(warmup);
+        }
+
+        // Rapidly start paused prerolls and immediately destroy the backend
+        // (retirePipeline -> GST_STATE_NULL + waitForDone) while the pipeline
+        // is mid-transition from READY to PAUSED.
+        for (int i = 0; i < 30; ++i) {
+            QElapsedTimer elapsed;
+            elapsed.start();
+            {
+                GStreamerPlaybackBackend backend;
+                backend.loadPaused(wavUrl);
+                if (i % 6 > 0) {
+                    QTest::qWait(i % 6);
+                }
+            }
+            QVERIFY2(elapsed.elapsed() < 2000,
+                     qPrintable(QStringLiteral("Iteration %1 stalled during preroll teardown (%2 ms)")
+                                    .arg(i).arg(elapsed.elapsed())));
+        }
+    }
+
+    void immediatePauseOnAboutToNeedNextDoesNotDeadlock()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString firstPath = dir.filePath(QStringLiteral("immed-one.wav"));
+        const QString secondPath = dir.filePath(QStringLiteral("immed-two.wav"));
+        QVERIFY(writeToneWav(firstPath, 440.0, 2200));
+        QVERIFY(writeToneWav(secondPath, 660.0, 2200));
+
+        for (const bool releaseOnPause : {true, false}) {
+            for (int iter = 0; iter < 4; ++iter) {
+                GStreamerPlaybackBackend backend;
+                PlaybackProfile profile;
+                profile.releaseSinkOnPause = releaseOnPause;
+                backend.setProfile(profile);
+
+                bool pausedOnSignal = false;
+                QSignalSpy advanced(&backend, &PlaybackBackend::preparedTrackStarted);
+                qint64 positionAtAdvance = -1;
+                connect(&backend, &PlaybackBackend::preparedTrackStarted, this, [&]() {
+                    positionAtAdvance = backend.position();
+                });
+                connect(&backend, &PlaybackBackend::aboutToNeedNext, this, [&]() {
+                    if (pausedOnSignal) return;
+                    pausedOnSignal = true;
+                    backend.pause();
+                });
+
+                backend.play(QUrl::fromLocalFile(firstPath));
+                backend.prepareNext(QUrl::fromLocalFile(secondPath));
+                QTRY_VERIFY_WITH_TIMEOUT(pausedOnSignal, 4000);
+                QTRY_COMPARE_WITH_TIMEOUT(backend.state(), PlaybackBackend::State::Paused, 4000);
+                QTest::qWait(300);
+                QCOMPARE(advanced.count(), 0);
+
+                backend.resume();
+                QTRY_COMPARE_WITH_TIMEOUT(advanced.count(), 1, 5000);
+                QCOMPARE(positionAtAdvance, 0);
+            }
+        }
+    }
 };
 
 QTEST_GUILESS_MAIN(GStreamerPlaybackTest)
