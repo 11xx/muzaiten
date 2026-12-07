@@ -3924,10 +3924,17 @@ void MainWindow::showDemoNowPlaying(const QString &query, bool playing, double p
         if (track.path.isEmpty()) { done(true, {}); return; }
         m_core->post([track](AppCore &core) {
             auto queuedTracks = core.player()->queue();
-            const auto found = std::ranges::find(queuedTracks, track.path, &Track::path);
+            auto found = queuedTracks.end();
+            if (!track.queueOccurrenceId.isEmpty()) {
+                found = std::ranges::find(queuedTracks, track.queueOccurrenceId, &Track::queueOccurrenceId);
+            }
+            if (found == queuedTracks.end()) {
+                found = std::ranges::find(queuedTracks, track.path, &Track::path);
+            }
             const int index = static_cast<int>(std::distance(queuedTracks.begin(), found));
             if (found == queuedTracks.end()) queuedTracks.append(track);
-            core.player()->resetQueue(queuedTracks, index, index + 1);
+            core.player()->resetQueue(queuedTracks, index, index + 1,
+                                      PlayerCore::QueueResetIntent::DerivedEdit);
             core.player()->presentTrack(track);
         });
         m_core->barrier(this, [this, track, playing, positionRatio, done = std::move(done)]() mutable {
@@ -4503,6 +4510,9 @@ void MainWindow::openQueuePlaylistDiffDialog()
         int playNextBegin = -1;
         int playNextEnd = -1;
         bool liveMirror = false;
+        Async::Revision queueRevision = 0;
+        Async::Revision playlistRevision = 0;
+        QString currentOccurrenceId;
         QVector<QueuePlaylistDiffDialog::RevisionEntry> revisions;
     };
     m_core->queryValue(this, [](AppCore &core) {
@@ -4516,6 +4526,9 @@ void MainWindow::openQueuePlaylistDiffDialog()
         ctx.playNextBegin = player->queueIndex() >= 0 ? player->queueIndex() + 1 : -1;
         ctx.playNextEnd = player->playNextInsertIndex();
         ctx.liveMirror = session->playlistSyncMode() == PlaylistSyncMode::LiveMirror;
+        ctx.queueRevision = player->queueRevision();
+        ctx.playlistRevision = session->playlistRevision();
+        ctx.currentOccurrenceId = player->currentOccurrenceId();
         for (const auto &rev : session->playlistRevisions()) {
             ctx.revisions.push_back({rev.label, rev.tracks});
         }
@@ -4556,10 +4569,17 @@ void MainWindow::openQueuePlaylistDiffDialog()
                     extIndices.push_back(i);
                 }
             }
-            auto applyNow = [this](QVector<Track> readyTracks) {
-                m_core->post([readyTracks = std::move(readyTracks)](AppCore &core) {
-                    if (core.queueSession()->applyTracksToBackingPlaylist(readyTracks)) {
+            const Async::Revision expectedQueueRev = ctx.queueRevision;
+            const Async::Revision expectedPlaylistRev = ctx.playlistRevision;
+            auto applyNow = [this, expectedQueueRev, expectedPlaylistRev](QVector<Track> readyTracks) {
+                m_core->post([readyTracks = std::move(readyTracks), expectedQueueRev, expectedPlaylistRev](AppCore &core) {
+                    const auto status = core.queueSession()->applyTracksToBackingPlaylistFenced(
+                        readyTracks, {expectedQueueRev, expectedPlaylistRev});
+                    if (status == QueueSession::PreconditionStatus::Ok) {
                         emit core.notice(QStringLiteral("Applied queue changes to playlist"), 3500);
+                    } else if (status == QueueSession::PreconditionStatus::StaleQueue
+                               || status == QueueSession::PreconditionStatus::StalePlaylist) {
+                        emit core.notice(QStringLiteral("Queue or playlist changed while diff was open; reopen to apply"), 4500);
                     }
                 });
             };
@@ -4591,29 +4611,48 @@ void MainWindow::openQueuePlaylistDiffDialog()
         case QueuePlaylistDiffDialog::Outcome::RevertSelected: {
             const QVector<Track> reverted = revertSelectedDiffHunks(
                 ctx.baseTracks, ctx.liveTracks, dialog.currentDiff(), dialog.selectedHunkIds());
-            const QString currentPath = m_player->currentTrack().path;
+            const QString currentOccId = !ctx.currentOccurrenceId.isEmpty()
+                ? ctx.currentOccurrenceId
+                : m_player->currentOccurrenceId();
             int newIndex = -1;
-            for (int i = 0; i < reverted.size(); ++i) {
-                if (reverted.at(i).path == currentPath) { newIndex = i; break; }
+            if (!currentOccId.isEmpty()) {
+                for (int i = 0; i < reverted.size(); ++i) {
+                    if (reverted.at(i).queueOccurrenceId == currentOccId) { newIndex = i; break; }
+                }
             }
-            m_player->resetQueue(reverted, newIndex);
+            m_player->replaceQueueDerived(reverted, ctx.queueRevision, ctx.playlistRevision, newIndex);
             statusBar()->showMessage(QStringLiteral("Reverted selected changes in queue"), 3000);
             return;
         }
-        case QueuePlaylistDiffDialog::Outcome::ResetQueueToPlaylist:
-            m_core->post([](AppCore &core) {
-                core.queueSession()->resetQueueToBasePlaylist();
-                emit core.notice(QStringLiteral("Reset queue to backing playlist"), 3000);
+        case QueuePlaylistDiffDialog::Outcome::ResetQueueToPlaylist: {
+            const Async::Revision expectedQueueRev = ctx.queueRevision;
+            const Async::Revision expectedPlaylistRev = ctx.playlistRevision;
+            const QString actor = m_core->actorId();
+            m_core->post([expectedQueueRev, expectedPlaylistRev, actor](AppCore &core) {
+                const auto status = core.queueSession()->resetQueueToBasePlaylistFenced(
+                    {expectedQueueRev, expectedPlaylistRev}, actor);
+                if (status == QueueSession::PreconditionStatus::Ok) {
+                    emit core.notice(QStringLiteral("Reset queue to backing playlist"), 3000);
+                } else if (status == QueueSession::PreconditionStatus::StaleQueue
+                           || status == QueueSession::PreconditionStatus::StalePlaylist) {
+                    emit core.notice(QStringLiteral("Queue or playlist changed while diff was open; reopen to reset"), 4500);
+                }
             });
             return;
+        }
         case QueuePlaylistDiffDialog::Outcome::RestoreRevision: {
             const int revIdx = dialog.selectedRevisionIndex();
             if (revIdx < 0 || revIdx >= ctx.revisions.size()) return;
             const QVector<Track> restored = ctx.revisions.at(revIdx).tracks;
             const QString revLabel = QStringLiteral("Restore %1").arg(ctx.revisions.at(revIdx).label);
-            m_core->post([restored, revLabel](AppCore &core) {
-                if (core.queueSession()->applyTracksToBackingPlaylist(restored, revLabel)) {
+            const Async::Revision expectedPlaylistRev = ctx.playlistRevision;
+            m_core->post([restored, revLabel, expectedPlaylistRev](AppCore &core) {
+                const auto status = core.queueSession()->applyTracksToBackingPlaylistFenced(
+                    restored, {std::nullopt, expectedPlaylistRev}, revLabel);
+                if (status == QueueSession::PreconditionStatus::Ok) {
                     emit core.notice(QStringLiteral("Restored earlier playlist revision"), 3500);
+                } else if (status == QueueSession::PreconditionStatus::StalePlaylist) {
+                    emit core.notice(QStringLiteral("Playlist changed while diff was open; reopen to restore"), 4500);
                 }
             });
             return;
@@ -7842,11 +7881,31 @@ void MainWindow::syncPlaylistBackedQueue(qint64 id)
         QStringList paths;
         for (const auto &item : core.playlistDatabase()->items(id))
             if (!item.trackPath.isEmpty() && (item.status == PlaylistItemStatus::Matched || item.status == PlaylistItemStatus::Approximate)) paths.append(item.trackPath);
-        const auto tracks = playableTracks(core.database()->tracksForPaths(paths));
-        const QString current = core.player()->currentTrack().path;
+        auto tracks = playableTracks(core.database()->tracksForPaths(paths));
+        const QVector<Track> liveQueue = core.player()->queue();
+        const QString currentOccId = core.player()->currentOccurrenceId();
+        // Preserve existing occurrence IDs in order for matching rows so
+        // duplicate recordings keep distinct occurrences and active lookup
+        // matches strictly by queueOccurrenceId.
+        QHash<QString, QVector<QString>> liveOccByPath;
+        for (const Track &lt : liveQueue) {
+            if (!lt.queueOccurrenceId.isEmpty()) liveOccByPath[lt.path].push_back(lt.queueOccurrenceId);
+        }
+        QHash<QString, int> cursorByPath;
         int index = -1;
-        for (int row = 0; row < tracks.size(); ++row) if (tracks[row].path == current) { index = row; break; }
-        core.player()->resetQueue(tracks, index);
+        for (int row = 0; row < tracks.size(); ++row) {
+            auto it = liveOccByPath.constFind(tracks[row].path);
+            if (it != liveOccByPath.cend()) {
+                int &cursor = cursorByPath[tracks[row].path];
+                if (cursor < it->size()) {
+                    tracks[row].queueOccurrenceId = it->at(cursor++);
+                }
+            }
+            if (!currentOccId.isEmpty() && tracks[row].queueOccurrenceId == currentOccId) {
+                index = row;
+            }
+        }
+        core.player()->resetQueue(tracks, index, -1, PlayerCore::QueueResetIntent::DerivedEdit);
         core.player()->prepareNext();
     });
 }

@@ -46,6 +46,10 @@ BackendClient *PlayerClient::backend() const { return m_client.backend(); }
 const QVector<Track> &PlayerClient::queue() const { return m_client.snapshot().queue.tracks; }
 int PlayerClient::queueIndex() const { return m_client.snapshot().queue.currentIndex; }
 int PlayerClient::playNextInsertIndex() const { return m_client.snapshot().queue.playNextInsertIndex; }
+QString PlayerClient::currentOccurrenceId() const { return m_client.snapshot().queue.currentOccurrenceId; }
+QString PlayerClient::playNextBoundaryOccurrenceId() const { return m_client.snapshot().queue.playNextBoundaryOccurrenceId; }
+Async::Revision PlayerClient::playlistRevision() const { return m_client.snapshot().queue.playlistRevision; }
+Async::Revision PlayerClient::playlistDiffRevision() const { return m_client.snapshot().queue.playlistDiffRevision; }
 const Track &PlayerClient::currentTrack() const { return m_client.snapshot().currentTrack; }
 double PlayerClient::volume() const { return m_client.snapshot().volume; }
 RepeatMode PlayerClient::repeatMode() const { return m_client.snapshot().repeatMode; }
@@ -59,9 +63,9 @@ std::optional<PlayerCore::DsdTakeoverRequest> PlayerClient::pendingDsdTakeoverRe
 RowRef PlayerClient::rowRef(int row) const
 {
     const auto &queue = m_client.snapshot().queue;
-    if (row < 0 || row >= queue.tracks.size()) return {queue.revision, row, {}, {}};
+    if (row < 0 || row >= queue.tracks.size()) return {queue.revision, row, {}, {}, m_client.environment().storeGeneration};
     const auto &track = queue.tracks.at(row);
-    return {queue.revision, row, track.path, track.queueOccurrenceId};
+    return {queue.revision, row, track.path, track.queueOccurrenceId, m_client.environment().storeGeneration};
 }
 void PlayerClient::playAt(int row, bool notify, bool paused, bool jump, bool user)
 { playAt(rowRef(row), notify, paused, jump, user); }
@@ -71,6 +75,13 @@ Async::RequestId PlayerClient::playAt(RowRef row, bool notify, bool paused, bool
     command.notifyScrobbler = notify; command.startPaused = paused;
     command.explicitJump = jump; command.userInitiated = user;
     return m_client.post(std::move(command));
+}
+Async::RequestId PlayerClient::playOccurrence(const QString &occurrenceId, bool notify, bool paused,
+                                              bool jump, bool user)
+{
+    RowRef ref;
+    ref.occurrenceId = occurrenceId;
+    return playAt(std::move(ref), notify, paused, jump, user);
 }
 void PlayerClient::next() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::Next}); }
 void PlayerClient::previous() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::Previous}); }
@@ -97,9 +108,46 @@ void PlayerClient::insertTracksAt(int destination, const QVector<Track> &tracks)
 void PlayerClient::moveRows(const QVector<int> &rows, int destination)
 {
     CoreCommand command{.kind = CoreCommand::Kind::MoveRows};
-    command.row.queueRevision = m_client.snapshot().queue.revision;
-    for (int row : rows) command.rows.append(rowRef(row));
-    command.destination = destination; m_client.post(std::move(command));
+    const auto &queue = m_client.snapshot().queue;
+    command.row.queueRevision = queue.revision;
+    QSet<int> movedSet;
+    for (int row : rows) {
+        command.rows.append(rowRef(row));
+        movedSet.insert(row);
+    }
+    command.destination = destination;
+    if (destination == 0) {
+        command.moveTargetKind = CoreCommand::MoveTargetKind::BeforeStart;
+    } else if (destination > 0 && destination <= queue.tracks.size()) {
+        int anchorIdx = destination - 1;
+        while (anchorIdx >= 0 && movedSet.contains(anchorIdx)) {
+            --anchorIdx;
+        }
+        if (anchorIdx >= 0 && !queue.tracks.at(anchorIdx).queueOccurrenceId.isEmpty()) {
+            command.moveTargetKind = CoreCommand::MoveTargetKind::AfterOccurrence;
+            command.afterOccurrenceId = queue.tracks.at(anchorIdx).queueOccurrenceId;
+        } else if (anchorIdx < 0) {
+            command.moveTargetKind = CoreCommand::MoveTargetKind::BeforeStart;
+        }
+    }
+    m_client.post(std::move(command));
+}
+Async::RequestId PlayerClient::moveOccurrences(const QStringList &occurrenceIds, const QString &afterOccurrenceId,
+                                               bool beforeStart)
+{
+    CoreCommand command{.kind = CoreCommand::Kind::MoveRows};
+    for (const QString &occ : occurrenceIds) {
+        RowRef ref;
+        ref.occurrenceId = occ;
+        command.rows.append(std::move(ref));
+    }
+    if (beforeStart) {
+        command.moveTargetKind = CoreCommand::MoveTargetKind::BeforeStart;
+    } else {
+        command.moveTargetKind = CoreCommand::MoveTargetKind::AfterOccurrence;
+        command.afterOccurrenceId = afterOccurrenceId;
+    }
+    return m_client.post(std::move(command));
 }
 void PlayerClient::removeRows(const QVector<int> &rows)
 {
@@ -108,9 +156,35 @@ void PlayerClient::removeRows(const QVector<int> &rows)
     for (int row : rows) command.rows.append(rowRef(row));
     m_client.post(std::move(command));
 }
+Async::RequestId PlayerClient::removeOccurrences(const QStringList &occurrenceIds)
+{
+    CoreCommand command{.kind = CoreCommand::Kind::RemoveRows};
+    for (const QString &occ : occurrenceIds) {
+        RowRef ref;
+        ref.occurrenceId = occ;
+        command.rows.append(std::move(ref));
+    }
+    return m_client.post(std::move(command));
+}
+Async::RequestId PlayerClient::refreshRadioPicksBelow(const QString &occurrenceId)
+{
+    CoreCommand command{.kind = CoreCommand::Kind::RefreshRadioPicks};
+    command.row.occurrenceId = occurrenceId;
+    return m_client.post(std::move(command));
+}
 void PlayerClient::deduplicateQueue() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::DeduplicateQueue}); }
-void PlayerClient::undoQueueEdit() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit}); }
-void PlayerClient::redoQueueEdit() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::RedoQueueEdit}); }
+Async::RequestId PlayerClient::undoQueueEdit(PlayerCore::UndoPolicy policy)
+{
+    CoreCommand command{.kind = CoreCommand::Kind::UndoQueueEdit};
+    command.undoPolicy = policy;
+    return m_client.post(std::move(command));
+}
+Async::RequestId PlayerClient::redoQueueEdit(PlayerCore::UndoPolicy policy)
+{
+    CoreCommand command{.kind = CoreCommand::Kind::RedoQueueEdit};
+    command.undoPolicy = policy;
+    return m_client.post(std::move(command));
+}
 bool PlayerClient::canUndoQueueEdit() const { return m_client.snapshot().queue.canUndoEdit; }
 bool PlayerClient::canRedoQueueEdit() const { return m_client.snapshot().queue.canRedoEdit; }
 void PlayerClient::clearKeepingCurrent() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::ClearKeepingCurrent}); }
@@ -128,6 +202,43 @@ void PlayerClient::applyRatingSync(const QString &path, int rating)
 { m_client.post(CoreCommand{.kind = CoreCommand::Kind::ApplyRatingSync, .text = path, .number = rating}); }
 void PlayerClient::resetQueue(const QVector<Track> &tracks, int index, int boundary)
 { m_client.post(CoreCommand{.kind = CoreCommand::Kind::ResetQueue, .tracks = tracks, .index = index, .boundary = boundary}); }
+Async::RequestId PlayerClient::replaceQueueAbsolute(const QVector<Track> &tracks, int index, int boundary)
+{
+    CoreCommand command{.kind = CoreCommand::Kind::ReplaceQueueAbsolute, .tracks = tracks,
+                        .index = index, .boundary = boundary};
+    command.resetIntent = PlayerCore::QueueResetIntent::IntentionalReplace;
+    return m_client.post(std::move(command));
+}
+Async::RequestId PlayerClient::replaceQueueDerived(const QVector<Track> &tracks,
+                                                   Async::Revision expectedQueueRevision,
+                                                   std::optional<Async::Revision> expectedPlaylistRevision,
+                                                   int index, int boundary)
+{
+    CoreCommand command{.kind = CoreCommand::Kind::ReplaceQueueDerived, .tracks = tracks,
+                        .index = index, .boundary = boundary};
+    command.resetIntent = PlayerCore::QueueResetIntent::DerivedEdit;
+    command.expectedQueueRevision = expectedQueueRevision;
+    command.expectedPlaylistRevision = expectedPlaylistRevision;
+    return m_client.post(std::move(command));
+}
+Async::RequestId PlayerClient::applyPlaylistDiff(const QVector<Track> &tracks,
+                                                 Async::Revision expectedQueueRevision,
+                                                 Async::Revision expectedPlaylistRevision,
+                                                 const QString &revisionLabel)
+{
+    CoreCommand command{.kind = CoreCommand::Kind::ApplyPlaylistDiff, .tracks = tracks, .text = revisionLabel};
+    command.expectedQueueRevision = expectedQueueRevision;
+    command.expectedPlaylistRevision = expectedPlaylistRevision;
+    return m_client.post(std::move(command));
+}
+Async::RequestId PlayerClient::restorePlaylistRevision(const QVector<Track> &tracks,
+                                                       Async::Revision expectedPlaylistRevision,
+                                                       const QString &revisionLabel)
+{
+    CoreCommand command{.kind = CoreCommand::Kind::RestorePlaylistRevision, .tracks = tracks, .text = revisionLabel};
+    command.expectedPlaylistRevision = expectedPlaylistRevision;
+    return m_client.post(std::move(command));
+}
 void PlayerClient::replaceAndPlay(const QVector<Track> &tracks, int index, bool notify, bool paused, bool jump, bool user)
 {
     CoreCommand command{.kind = CoreCommand::Kind::ReplaceAndPlay, .tracks = tracks, .index = index};
@@ -146,7 +257,14 @@ void PlayerClient::resolveDsdTakeover(bool accepted)
 void PlayerClient::setPendingDsdResumePosition(qint64 position) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetPendingDsdResumePosition, .number = position}); }
 
 CoreClient::CoreClient(RuntimeHost &host, QObject *parent)
-    : QObject(parent), m_host(&host), m_player(new PlayerClient(*this)), m_backend(new BackendClient(*this))
+    : CoreClient(host, PlayerCore::defaultActorId(), parent)
+{
+}
+
+CoreClient::CoreClient(RuntimeHost &host, QString actorId, QObject *parent)
+    : QObject(parent), m_host(&host),
+      m_actorId(actorId.isEmpty() ? PlayerCore::defaultActorId() : std::move(actorId)),
+      m_player(new PlayerClient(*this)), m_backend(new BackendClient(*this))
 {
     connect(&host, &RuntimeHost::environmentReady, this, [this](RuntimeEnvironment environment) {
         m_environment = std::move(environment);
@@ -228,6 +346,7 @@ Async::RequestId CoreClient::post(CoreCommand command)
     case Kind::Next: case Kind::Previous: case Kind::Seek: case Kind::SeekRelative:
     case Kind::AppendAndPlay:
     case Kind::ClearAll: case Kind::ResetQueue: case Kind::ReplaceAndPlay:
+    case Kind::ReplaceQueueAbsolute:
     case Kind::StartRadio: case Kind::StartArtistRadio: case Kind::StartTasteRadio: case Kind::StartMix:
         emit playbackIntentChanged();
         break;
@@ -239,6 +358,15 @@ Async::RequestId CoreClient::post(CoreCommand command)
         break;
     default:
         break;
+    }
+    if (command.envelope.actorId.isEmpty()) {
+        command.envelope.actorId = m_actorId;
+    }
+    if (m_autoStampGeneration && command.storeGeneration.isEmpty() && command.envelope.storeGeneration.isEmpty()) {
+        QString gen = m_environment.storeGeneration;
+        if (gen.isEmpty() && m_host) gen = m_host->storeGeneration();
+        command.storeGeneration = gen;
+        command.envelope.storeGeneration = gen;
     }
     const auto request = ++m_nextRequest;
     if (m_host) m_host->enqueue(request, std::move(command));
@@ -505,6 +633,21 @@ void CoreClient::submitPlaylist(QObject *context, muzaiten::domain::PlaylistComm
     if (m_host) m_host->enqueuePlaylist(context, QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
         std::move(command), std::move(done));
     else if (done) done({}, {}, QStringLiteral("Runtime is unavailable"));
+}
+
+void CoreClient::readPair(
+    QObject *context,
+    std::function<muzaiten::domain::CoreResult<void>(const muzaiten::domain::PairedRead &,
+                                                     const std::function<bool()> &)> scan,
+    std::function<void(Async::Result<muzaiten::domain::PairedCut>)> done)
+{
+    if (m_host) {
+        m_host->enqueueReadPair(context ? context : this, std::move(scan), std::move(done));
+    } else if (done) {
+        done({0, 0, Async::Status::Canceled, std::nullopt,
+              {QStringLiteral("runtime_gone"), QStringLiteral("Runtime is unavailable"),
+               Async::ErrorKind::Cancelled}});
+    }
 }
 
 void CoreClient::admitLocalFiles(QObject *context, QStringList paths,

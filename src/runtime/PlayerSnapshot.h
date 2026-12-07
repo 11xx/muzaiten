@@ -14,15 +14,28 @@ struct RowRef {
     int row = -1;
     QString path;
     QString occurrenceId;
+    QString storeGeneration;
+};
+
+template <typename T>
+struct DerivedValue {
+    Async::Revision revision = 0;
+    QVector<Async::Revision> inputTokens;
+    T value{};
+    bool valid = false;
 };
 
 struct QueueSnapshot {
     Async::Revision revision = 0;
     Async::Revision contentRevision = 0;
+    Async::Revision playlistRevision = 0;
+    Async::Revision playlistDiffRevision = 0;
     quint64 resetSerial = 0;
     QVector<Track> tracks;
     int currentIndex = -1;
     int playNextInsertIndex = -1;
+    QString currentOccurrenceId;
+    QString playNextBoundaryOccurrenceId;
     bool canUndoEdit = false;
     bool canRedoEdit = false;
     QString id;

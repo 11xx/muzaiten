@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <span>
@@ -258,8 +259,9 @@ struct PackedBrowseSource {
 };
 static_assert(std::is_trivially_copyable_v<PackedBrowseSource>);
 
-// Lightweight thread-safe live overlay layered over an immutable CatalogueSnapshot
+// Copy-on-write live overlay layered over an immutable CatalogueSnapshot
 // for user rating and radio-flag edits before the next background projection refresh.
+// Readers pinning Snapshot observe an immutable point-in-time view without torn reads.
 class CatalogueDelta final {
 public:
     struct RatingEdit {
@@ -271,24 +273,6 @@ public:
         std::optional<bool> noLearn;
         std::optional<bool> contentPin;
     };
-
-    void setRatingByPath(std::string_view pathUtf8, int rating0To100, bool hasUserRating = true);
-    void setRatingByRecording(std::string_view recordingUtf8, int rating0To100, bool hasUserRating = true);
-    void setFlagBySubject(std::string_view subjectUtf8, std::optional<bool> neverRadio,
-                          std::optional<bool> noLearn, std::optional<bool> contentPin);
-    void clear();
-
-    bool isEmpty() const noexcept { return m_empty.load(std::memory_order_acquire); }
-    std::uint64_t version() const noexcept { return m_version.load(std::memory_order_acquire); }
-
-    std::optional<RatingEdit> ratingFor(std::string_view pathUtf8,
-                                        std::string_view recordingUtf8,
-                                        std::string_view canonicalRecordingUtf8,
-                                        std::string_view observedRecordingUtf8) const;
-    FlagEdit flagsFor(std::string_view fileIdUtf8,
-                      std::string_view recordingUtf8,
-                      std::string_view canonicalRecordingUtf8,
-                      std::string_view observedRecordingUtf8) const;
 
 private:
     struct TransparentHash {
@@ -307,12 +291,60 @@ private:
         bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
     };
 
-    mutable std::shared_mutex m_mutex;
-    std::unordered_map<std::string, RatingEdit, TransparentHash, TransparentEq> m_ratingsByPath;
-    std::unordered_map<std::string, RatingEdit, TransparentHash, TransparentEq> m_ratingsByRecording;
-    std::unordered_map<std::string, FlagEdit, TransparentHash, TransparentEq> m_flagsBySubject;
-    std::atomic<bool> m_empty{true};
-    std::atomic<std::uint64_t> m_version{0};
+    struct State {
+        std::unordered_map<std::string, RatingEdit, TransparentHash, TransparentEq> ratingsByPath;
+        std::unordered_map<std::string, RatingEdit, TransparentHash, TransparentEq> ratingsByRecording;
+        std::unordered_map<std::string, FlagEdit, TransparentHash, TransparentEq> flagsBySubject;
+        std::uint64_t version = 0;
+        bool empty = true;
+    };
+
+public:
+    class Snapshot final {
+    public:
+        Snapshot() = default;
+        explicit Snapshot(std::shared_ptr<const State> state) : m_state(std::move(state)) {}
+
+        bool isEmpty() const noexcept { return !m_state || m_state->empty; }
+        std::uint64_t version() const noexcept { return m_state ? m_state->version : 0; }
+
+        std::optional<RatingEdit> ratingFor(std::string_view pathUtf8,
+                                            std::string_view recordingUtf8,
+                                            std::string_view canonicalRecordingUtf8,
+                                            std::string_view observedRecordingUtf8) const;
+        FlagEdit flagsFor(std::string_view fileIdUtf8,
+                          std::string_view recordingUtf8,
+                          std::string_view canonicalRecordingUtf8,
+                          std::string_view observedRecordingUtf8) const;
+
+    private:
+        std::shared_ptr<const State> m_state;
+    };
+
+    CatalogueDelta();
+
+    void setRatingByPath(std::string_view pathUtf8, int rating0To100, bool hasUserRating = true);
+    void setRatingByRecording(std::string_view recordingUtf8, int rating0To100, bool hasUserRating = true);
+    void setFlagBySubject(std::string_view subjectUtf8, std::optional<bool> neverRadio,
+                          std::optional<bool> noLearn, std::optional<bool> contentPin);
+    void clear();
+
+    Snapshot snapshot() const noexcept;
+    bool isEmpty() const noexcept { return snapshot().isEmpty(); }
+    std::uint64_t version() const noexcept { return snapshot().version(); }
+
+    std::optional<RatingEdit> ratingFor(std::string_view pathUtf8,
+                                        std::string_view recordingUtf8,
+                                        std::string_view canonicalRecordingUtf8,
+                                        std::string_view observedRecordingUtf8) const;
+    FlagEdit flagsFor(std::string_view fileIdUtf8,
+                      std::string_view recordingUtf8,
+                      std::string_view canonicalRecordingUtf8,
+                      std::string_view observedRecordingUtf8) const;
+
+private:
+    mutable std::mutex m_writeMutex;
+    std::atomic<std::shared_ptr<const State>> m_state;
 };
 
 // Zero-copy reader over a mapped catalogue.idx snapshot.
@@ -370,15 +402,21 @@ public:
     Search::SearchRecord materializeSearchRecord(std::uint32_t index,
                                                  std::optional<int> ratingOverride = std::nullopt) const;
     Track materializeTrack(std::uint32_t index, const CatalogueDelta *delta = nullptr) const;
+    Track materializeTrack(std::uint32_t index, const CatalogueDelta::Snapshot &delta) const;
     // Materializes a local Track matching file-captured tags (not browse release
     // display overrides) and single-membership binding rules for Radio/Taste/Analysis.
     Track materializeRadioTrack(std::uint32_t index, const CatalogueDelta *delta = nullptr) const;
+    Track materializeRadioTrack(std::uint32_t index, const CatalogueDelta::Snapshot &delta) const;
     void resolveRadioFlags(std::uint32_t index, const CatalogueDelta *delta,
+                           bool &neverRadio, bool &noLearn, bool &contentPin) const;
+    void resolveRadioFlags(std::uint32_t index, const CatalogueDelta::Snapshot &delta,
                            bool &neverRadio, bool &noLearn, bool &contentPin) const;
     // Resolves NeverRadio / NoLearn across the track's full MDM canonical
     // recording / SameAs equivalence group (for radio filtering and taste
     // exclusion), while contentPin stays file-scoped.
     void resolveCanonicalRadioFlags(std::uint32_t index, const CatalogueDelta *delta,
+                                    bool &neverRadio, bool &noLearn, bool &contentPin) const;
+    void resolveCanonicalRadioFlags(std::uint32_t index, const CatalogueDelta::Snapshot &delta,
                                     bool &neverRadio, bool &noLearn, bool &contentPin) const;
     Artist materializeBrowseArtist(std::uint32_t artistIndex) const;
     Album materializeBrowseAlbum(std::uint32_t albumIndex) const;

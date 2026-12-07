@@ -1434,6 +1434,8 @@ target_link_libraries(test_history_affinity_projection PRIVATE testlib::reco tes
 target_compile_features(test_history_affinity_projection PRIVATE cxx_std_26)
 add_test(NAME test_history_affinity_projection COMMAND test_history_affinity_projection)
 
+add_subdirectory(p4)
+
 set_tests_properties(test_version test_cli_version test_fold_han_notice test_arch_provider_gate
     test_lastfm_build_credentials test_lastfm_build_inputs
     PROPERTIES LABELS publication)

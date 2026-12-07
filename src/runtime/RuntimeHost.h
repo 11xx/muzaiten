@@ -2,6 +2,7 @@
 
 #include "app/StartupStorage.h"
 #include "app/StoreFile.h"
+#include "domain/DomainCommands.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "runtime/CoreCommands.h"
 #include "runtime/ScanService.h"
@@ -23,7 +24,7 @@ class PlaybackBackend;
 class QThread;
 class SnapshotPublisher;
 class SettingsMirror;
-namespace muzaiten::domain { class GenerationId; class CorePath; class HistoryPath; struct PlaylistCommand; }
+namespace muzaiten::domain { class GenerationId; class CorePath; class HistoryPath; struct PlaylistCommand; class PairedRead; struct PairedCut; }
 
 struct RetainedLastFmApplicationConfig {
     QString apiKey;
@@ -43,6 +44,7 @@ struct RuntimeEnvironment {
     std::shared_ptr<const muzaiten::domain::HistoryPath> selectedHistory = {};
     ScrobbleDeliveryPath scrobbleDelivery = {};
     std::shared_ptr<const ServiceRoutingTable> serviceRouting = ServiceRoutingTable::empty();
+    QString storeGeneration;
 };
 Q_DECLARE_METATYPE(RuntimeEnvironment)
 
@@ -60,6 +62,13 @@ public:
     void shutdown(std::chrono::milliseconds budget = std::chrono::milliseconds(5000));
     // Owning-thread setup and inspection for Inline tests only.
     AppCore *inlineRuntime() const;
+    SnapshotPublisher *inlinePublisher() const;
+    QString storeGeneration() const;
+    void setStoreGeneration(QString generation);
+    quint64 incarnation() const;
+    void bumpIncarnation();
+    void setClock(std::function<qint64()> clock);
+    void setDedupPolicy(qint64 windowMs, int maxEntriesPerActor);
     bool isReady() const { return m_ready; }
     bool isStopping() const { return m_stopping; }
     bool isDrained() const { return m_drained; }
@@ -130,7 +139,15 @@ private:
     void enqueueWork(Async::RequestId request, QObject *context,
                      std::function<QJsonObject(AppCore &)> work,
                      std::function<void(Async::Result<QJsonObject>)> done);
+    void enqueueReadPair(
+        QObject *context,
+        std::function<muzaiten::domain::CoreResult<void>(const muzaiten::domain::PairedRead &,
+                                                         const std::function<bool()> &)> scan,
+        std::function<void(Async::Result<muzaiten::domain::PairedCut>)> done);
     struct State;
+    static CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
+                                       State &hostState, Async::RequestId request,
+                                       const CoreCommand &command);
     std::shared_ptr<State> m_state;
     Mode m_mode;
     BackendFactory m_backendFactory;

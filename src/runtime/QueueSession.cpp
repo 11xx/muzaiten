@@ -2237,6 +2237,7 @@ void QueueSession::setQueueIdentity(const QString &id, const QString &kind,
         m_basePlaylistTracks = m_queueSourceKind == QStringLiteral("playlist")
             ? m_player.queue()
             : QVector<Track>{};
+        ++m_playlistRevision;
     }
     emit sourceChanged();
     scheduleQueueStateSave();
@@ -2245,7 +2246,14 @@ void QueueSession::setQueueIdentity(const QString &id, const QString &kind,
 void QueueSession::setBasePlaylistTracks(const QVector<Track> &tracks)
 {
     m_basePlaylistTracks = tracks;
+    ++m_playlistRevision;
     emit sourceChanged();
+}
+
+void QueueSession::bumpPlaylistRevision()
+{
+    ++m_playlistRevision;
+    emit playlistItemsChanged();
 }
 
 void QueueSession::setPlaylistSyncMode(PlaylistSyncMode mode)
@@ -2542,6 +2550,7 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
                             PlaylistCommand{ReorderPlaylistOccurrences{playlistCore, std::move(finalOrder)}}, {}});
             }
             m_basePlaylistTracks = targetTracks;
+            ++m_playlistRevision;
             emit sourceChanged();
             emit playlistItemsChanged();
         };
@@ -2701,9 +2710,31 @@ bool QueueSession::applyTracksToBackingPlaylist(const QVector<Track> &targetTrac
         return false;
     }
     m_basePlaylistTracks = targetTracks;
+    ++m_playlistRevision;
     emit sourceChanged();
     emit playlistItemsChanged();
     return true;
+}
+
+QueueSession::PreconditionStatus QueueSession::applyTracksToBackingPlaylistFenced(
+    const QVector<Track> &targetTracks,
+    const PlaylistDiffPrecondition &precondition,
+    const QString &revisionLabel)
+{
+    if (m_queueSourceKind != QStringLiteral("playlist")) {
+        return PreconditionStatus::NotPlaylistSourced;
+    }
+    if (precondition.expectedQueueRevision.has_value()
+        && *precondition.expectedQueueRevision != m_player.queueRevision()) {
+        return PreconditionStatus::StaleQueue;
+    }
+    if (precondition.expectedPlaylistRevision.has_value()
+        && *precondition.expectedPlaylistRevision != m_playlistRevision) {
+        return PreconditionStatus::StalePlaylist;
+    }
+    return applyTracksToBackingPlaylist(targetTracks, revisionLabel)
+        ? PreconditionStatus::Ok
+        : PreconditionStatus::Failed;
 }
 
 bool QueueSession::forkQueueAsNewPlaylist(const QString &name, const QVector<Track> &tracks)
@@ -2749,11 +2780,11 @@ void QueueSession::resetQueueToBasePlaylist()
     if (m_queueSourceKind != QStringLiteral("playlist")) {
         return;
     }
-    const QString currentPath = m_player.currentTrack().path;
+    const QString currentOccId = m_player.currentOccurrenceId();
     int restoredIndex = -1;
-    if (!currentPath.isEmpty()) {
+    if (!currentOccId.isEmpty()) {
         for (int i = 0; i < m_basePlaylistTracks.size(); ++i) {
-            if (m_basePlaylistTracks.at(i).path == currentPath) {
+            if (m_basePlaylistTracks.at(i).queueOccurrenceId == currentOccId) {
                 restoredIndex = i;
                 break;
             }
@@ -2761,10 +2792,45 @@ void QueueSession::resetQueueToBasePlaylist()
     }
     m_ephemeralOccurrenceIds.clear();
     m_pendingEphemeralPaths.clear();
-    m_player.resetQueue(m_basePlaylistTracks, restoredIndex);
+    m_player.resetQueue(m_basePlaylistTracks, restoredIndex, -1,
+                        PlayerCore::QueueResetIntent::DerivedEdit, {}, /*recordUndo=*/true);
     m_player.prepareNext();
     emit sourceChanged();
     scheduleQueueStateSave();
+}
+
+QueueSession::PreconditionStatus QueueSession::resetQueueToBasePlaylistFenced(
+    const PlaylistDiffPrecondition &precondition, const QString &actorId)
+{
+    if (m_queueSourceKind != QStringLiteral("playlist")) {
+        return PreconditionStatus::NotPlaylistSourced;
+    }
+    if (precondition.expectedQueueRevision.has_value()
+        && *precondition.expectedQueueRevision != m_player.queueRevision()) {
+        return PreconditionStatus::StaleQueue;
+    }
+    if (precondition.expectedPlaylistRevision.has_value()
+        && *precondition.expectedPlaylistRevision != m_playlistRevision) {
+        return PreconditionStatus::StalePlaylist;
+    }
+    const QString currentOccId = m_player.currentOccurrenceId();
+    int restoredIndex = -1;
+    if (!currentOccId.isEmpty()) {
+        for (int i = 0; i < m_basePlaylistTracks.size(); ++i) {
+            if (m_basePlaylistTracks.at(i).queueOccurrenceId == currentOccId) {
+                restoredIndex = i;
+                break;
+            }
+        }
+    }
+    m_ephemeralOccurrenceIds.clear();
+    m_pendingEphemeralPaths.clear();
+    m_player.resetQueue(m_basePlaylistTracks, restoredIndex, -1,
+                        PlayerCore::QueueResetIntent::DerivedEdit, actorId, /*recordUndo=*/true);
+    m_player.prepareNext();
+    emit sourceChanged();
+    scheduleQueueStateSave();
+    return PreconditionStatus::Ok;
 }
 
 void QueueSession::syncQueueIdentity()

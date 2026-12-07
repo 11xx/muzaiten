@@ -160,45 +160,108 @@ bool validRange(std::uint32_t off, std::uint32_t len, std::size_t tableSize) noe
 
 // ---- CatalogueDelta --------------------------------------------------------
 
+CatalogueDelta::CatalogueDelta()
+    : m_state(std::make_shared<const State>())
+{
+}
+
+CatalogueDelta::Snapshot CatalogueDelta::snapshot() const noexcept
+{
+    return Snapshot(m_state.load(std::memory_order_acquire));
+}
+
 void CatalogueDelta::setRatingByPath(std::string_view pathUtf8, int rating0To100, bool hasUserRating)
 {
     if (pathUtf8.empty()) return;
-    std::unique_lock lock(m_mutex);
-    m_ratingsByPath.insert_or_assign(std::string(pathUtf8), RatingEdit{rating0To100, hasUserRating});
-    m_empty.store(false, std::memory_order_release);
-    m_version.fetch_add(1, std::memory_order_release);
+    std::scoped_lock lock(m_writeMutex);
+    const auto prev = m_state.load(std::memory_order_relaxed);
+    auto next = std::make_shared<State>(*prev);
+    next->ratingsByPath.insert_or_assign(std::string(pathUtf8), RatingEdit{rating0To100, hasUserRating});
+    next->empty = false;
+    ++next->version;
+    m_state.store(std::move(next), std::memory_order_release);
 }
 
 void CatalogueDelta::setRatingByRecording(std::string_view recordingUtf8, int rating0To100, bool hasUserRating)
 {
     if (recordingUtf8.empty()) return;
-    std::unique_lock lock(m_mutex);
-    m_ratingsByRecording.insert_or_assign(std::string(recordingUtf8), RatingEdit{rating0To100, hasUserRating});
-    m_empty.store(false, std::memory_order_release);
-    m_version.fetch_add(1, std::memory_order_release);
+    std::scoped_lock lock(m_writeMutex);
+    const auto prev = m_state.load(std::memory_order_relaxed);
+    auto next = std::make_shared<State>(*prev);
+    next->ratingsByRecording.insert_or_assign(std::string(recordingUtf8), RatingEdit{rating0To100, hasUserRating});
+    next->empty = false;
+    ++next->version;
+    m_state.store(std::move(next), std::memory_order_release);
 }
 
 void CatalogueDelta::setFlagBySubject(std::string_view subjectUtf8, std::optional<bool> neverRadio,
                                       std::optional<bool> noLearn, std::optional<bool> contentPin)
 {
     if (subjectUtf8.empty()) return;
-    std::unique_lock lock(m_mutex);
-    auto &edit = m_flagsBySubject[std::string(subjectUtf8)];
+    std::scoped_lock lock(m_writeMutex);
+    const auto prev = m_state.load(std::memory_order_relaxed);
+    auto next = std::make_shared<State>(*prev);
+    auto &edit = next->flagsBySubject[std::string(subjectUtf8)];
     if (neverRadio) edit.neverRadio = *neverRadio;
     if (noLearn) edit.noLearn = *noLearn;
     if (contentPin) edit.contentPin = *contentPin;
-    m_empty.store(false, std::memory_order_release);
-    m_version.fetch_add(1, std::memory_order_release);
+    next->empty = false;
+    ++next->version;
+    m_state.store(std::move(next), std::memory_order_release);
 }
 
 void CatalogueDelta::clear()
 {
-    std::unique_lock lock(m_mutex);
-    m_ratingsByPath.clear();
-    m_ratingsByRecording.clear();
-    m_flagsBySubject.clear();
-    m_empty.store(true, std::memory_order_release);
-    m_version.fetch_add(1, std::memory_order_release);
+    std::scoped_lock lock(m_writeMutex);
+    const auto prev = m_state.load(std::memory_order_relaxed);
+    auto next = std::make_shared<State>();
+    next->version = prev->version + 1;
+    next->empty = true;
+    m_state.store(std::move(next), std::memory_order_release);
+}
+
+std::optional<CatalogueDelta::RatingEdit> CatalogueDelta::Snapshot::ratingFor(
+    std::string_view pathUtf8,
+    std::string_view recordingUtf8,
+    std::string_view canonicalRecordingUtf8,
+    std::string_view observedRecordingUtf8) const
+{
+    if (!m_state || m_state->empty) return std::nullopt;
+    if (!pathUtf8.empty()) {
+        if (const auto it = m_state->ratingsByPath.find(pathUtf8); it != m_state->ratingsByPath.end()) {
+            return it->second;
+        }
+    }
+    for (const std::string_view rec : {recordingUtf8, canonicalRecordingUtf8, observedRecordingUtf8}) {
+        if (rec.empty()) continue;
+        if (const auto it = m_state->ratingsByRecording.find(rec); it != m_state->ratingsByRecording.end()) {
+            return it->second;
+        }
+    }
+    return std::nullopt;
+}
+
+CatalogueDelta::FlagEdit CatalogueDelta::Snapshot::flagsFor(
+    std::string_view fileIdUtf8,
+    std::string_view recordingUtf8,
+    std::string_view canonicalRecordingUtf8,
+    std::string_view observedRecordingUtf8) const
+{
+    FlagEdit out;
+    if (!m_state || m_state->empty) return out;
+    if (!fileIdUtf8.empty()) {
+        if (const auto it = m_state->flagsBySubject.find(fileIdUtf8); it != m_state->flagsBySubject.end()) {
+            if (it->second.contentPin) out.contentPin = it->second.contentPin;
+        }
+    }
+    for (const std::string_view rec : {observedRecordingUtf8, recordingUtf8, canonicalRecordingUtf8}) {
+        if (rec.empty()) continue;
+        if (const auto it = m_state->flagsBySubject.find(rec); it != m_state->flagsBySubject.end()) {
+            if (it->second.neverRadio && !out.neverRadio) out.neverRadio = it->second.neverRadio;
+            if (it->second.noLearn && !out.noLearn) out.noLearn = it->second.noLearn;
+        }
+    }
+    return out;
 }
 
 std::optional<CatalogueDelta::RatingEdit> CatalogueDelta::ratingFor(
@@ -207,20 +270,7 @@ std::optional<CatalogueDelta::RatingEdit> CatalogueDelta::ratingFor(
     std::string_view canonicalRecordingUtf8,
     std::string_view observedRecordingUtf8) const
 {
-    if (m_empty.load(std::memory_order_acquire)) return std::nullopt;
-    std::shared_lock lock(m_mutex);
-    if (!pathUtf8.empty()) {
-        if (const auto it = m_ratingsByPath.find(pathUtf8); it != m_ratingsByPath.end()) {
-            return it->second;
-        }
-    }
-    for (const std::string_view rec : {recordingUtf8, canonicalRecordingUtf8, observedRecordingUtf8}) {
-        if (rec.empty()) continue;
-        if (const auto it = m_ratingsByRecording.find(rec); it != m_ratingsByRecording.end()) {
-            return it->second;
-        }
-    }
-    return std::nullopt;
+    return snapshot().ratingFor(pathUtf8, recordingUtf8, canonicalRecordingUtf8, observedRecordingUtf8);
 }
 
 CatalogueDelta::FlagEdit CatalogueDelta::flagsFor(
@@ -229,22 +279,7 @@ CatalogueDelta::FlagEdit CatalogueDelta::flagsFor(
     std::string_view canonicalRecordingUtf8,
     std::string_view observedRecordingUtf8) const
 {
-    FlagEdit out;
-    if (m_empty.load(std::memory_order_acquire)) return out;
-    std::shared_lock lock(m_mutex);
-    if (!fileIdUtf8.empty()) {
-        if (const auto it = m_flagsBySubject.find(fileIdUtf8); it != m_flagsBySubject.end()) {
-            if (it->second.contentPin) out.contentPin = it->second.contentPin;
-        }
-    }
-    for (const std::string_view rec : {observedRecordingUtf8, recordingUtf8, canonicalRecordingUtf8}) {
-        if (rec.empty()) continue;
-        if (const auto it = m_flagsBySubject.find(rec); it != m_flagsBySubject.end()) {
-            if (it->second.neverRadio && !out.neverRadio) out.neverRadio = it->second.neverRadio;
-            if (it->second.noLearn && !out.noLearn) out.noLearn = it->second.noLearn;
-        }
-    }
-    return out;
+    return snapshot().flagsFor(fileIdUtf8, recordingUtf8, canonicalRecordingUtf8, observedRecordingUtf8);
 }
 
 // ---- CatalogueSnapshot -----------------------------------------------------
@@ -550,16 +585,16 @@ Search::SearchRecord CatalogueSnapshot::materializeSearchRecord(std::uint32_t in
     return r;
 }
 
-Track CatalogueSnapshot::materializeTrack(std::uint32_t index, const CatalogueDelta *delta) const
+Track CatalogueSnapshot::materializeTrack(std::uint32_t index, const CatalogueDelta::Snapshot &delta) const
 {
     Track t;
     if (index >= m_tracks.size()) return t;
     const PackedTrack &tr = m_tracks[index];
     std::optional<int> ratingOverride;
     bool hasUserRating = (tr.flags & TrackFlagHasUserRating) != 0;
-    if (delta && !delta->isEmpty()) {
-        if (const auto edit = delta->ratingFor(string(tr.path), string(tr.recording),
-                                               string(tr.canonicalRecording), string(tr.observedRecording))) {
+    if (!delta.isEmpty()) {
+        if (const auto edit = delta.ratingFor(string(tr.path), string(tr.recording),
+                                              string(tr.canonicalRecording), string(tr.observedRecording))) {
             ratingOverride = edit->effectiveRating;
             hasUserRating = edit->hasUserRating;
         }
@@ -575,7 +610,12 @@ Track CatalogueSnapshot::materializeTrack(std::uint32_t index, const CatalogueDe
     return t;
 }
 
-Track CatalogueSnapshot::materializeRadioTrack(std::uint32_t index, const CatalogueDelta *delta) const
+Track CatalogueSnapshot::materializeTrack(std::uint32_t index, const CatalogueDelta *delta) const
+{
+    return materializeTrack(index, delta ? delta->snapshot() : CatalogueDelta::Snapshot{});
+}
+
+Track CatalogueSnapshot::materializeRadioTrack(std::uint32_t index, const CatalogueDelta::Snapshot &delta) const
 {
     Track t = materializeTrack(index, delta);
     if (index >= m_tracks.size()) return t;
@@ -610,7 +650,12 @@ Track CatalogueSnapshot::materializeRadioTrack(std::uint32_t index, const Catalo
     return t;
 }
 
-void CatalogueSnapshot::resolveRadioFlags(std::uint32_t index, const CatalogueDelta *delta,
+Track CatalogueSnapshot::materializeRadioTrack(std::uint32_t index, const CatalogueDelta *delta) const
+{
+    return materializeRadioTrack(index, delta ? delta->snapshot() : CatalogueDelta::Snapshot{});
+}
+
+void CatalogueSnapshot::resolveRadioFlags(std::uint32_t index, const CatalogueDelta::Snapshot &delta,
                                           bool &neverRadio, bool &noLearn, bool &contentPin) const
 {
     neverRadio = false;
@@ -621,16 +666,23 @@ void CatalogueSnapshot::resolveRadioFlags(std::uint32_t index, const CatalogueDe
     neverRadio = (tr.flags & TrackFlagObservedNeverRadio) != 0;
     noLearn = (tr.flags & TrackFlagObservedNoLearn) != 0;
     contentPin = (tr.flags & TrackFlagContentPin) != 0;
-    if (delta && !delta->isEmpty()) {
-        const auto edit = delta->flagsFor(string(tr.fileId), string(tr.recording),
-                                          string(tr.canonicalRecording), string(tr.observedRecording));
+    if (!delta.isEmpty()) {
+        const auto edit = delta.flagsFor(string(tr.fileId), string(tr.recording),
+                                         string(tr.canonicalRecording), string(tr.observedRecording));
         if (edit.neverRadio) neverRadio = *edit.neverRadio;
         if (edit.noLearn) noLearn = *edit.noLearn;
         if (edit.contentPin) contentPin = *edit.contentPin;
     }
 }
 
-void CatalogueSnapshot::resolveCanonicalRadioFlags(std::uint32_t index, const CatalogueDelta *delta,
+void CatalogueSnapshot::resolveRadioFlags(std::uint32_t index, const CatalogueDelta *delta,
+                                          bool &neverRadio, bool &noLearn, bool &contentPin) const
+{
+    resolveRadioFlags(index, delta ? delta->snapshot() : CatalogueDelta::Snapshot{},
+                      neverRadio, noLearn, contentPin);
+}
+
+void CatalogueSnapshot::resolveCanonicalRadioFlags(std::uint32_t index, const CatalogueDelta::Snapshot &delta,
                                                    bool &neverRadio, bool &noLearn, bool &contentPin) const
 {
     neverRadio = false;
@@ -641,13 +693,20 @@ void CatalogueSnapshot::resolveCanonicalRadioFlags(std::uint32_t index, const Ca
     neverRadio = (tr.flags & TrackFlagNeverRadio) != 0;
     noLearn = (tr.flags & TrackFlagNoLearn) != 0;
     contentPin = (tr.flags & TrackFlagContentPin) != 0;
-    if (delta && !delta->isEmpty()) {
-        const auto edit = delta->flagsFor(string(tr.fileId), string(tr.recording),
-                                          string(tr.canonicalRecording), string(tr.observedRecording));
+    if (!delta.isEmpty()) {
+        const auto edit = delta.flagsFor(string(tr.fileId), string(tr.recording),
+                                         string(tr.canonicalRecording), string(tr.observedRecording));
         if (edit.neverRadio) neverRadio = *edit.neverRadio;
         if (edit.noLearn) noLearn = *edit.noLearn;
         if (edit.contentPin) contentPin = *edit.contentPin;
     }
+}
+
+void CatalogueSnapshot::resolveCanonicalRadioFlags(std::uint32_t index, const CatalogueDelta *delta,
+                                                   bool &neverRadio, bool &noLearn, bool &contentPin) const
+{
+    resolveCanonicalRadioFlags(index, delta ? delta->snapshot() : CatalogueDelta::Snapshot{},
+                               neverRadio, noLearn, contentPin);
 }
 
 Artist CatalogueSnapshot::materializeBrowseArtist(std::uint32_t artistIndex) const

@@ -1305,6 +1305,30 @@ QString PlayerCore::currentOccurrenceId() const
         ? m_queue.at(m_queueIndex).queueOccurrenceId : QString{};
 }
 
+QString PlayerCore::playNextBoundaryOccurrenceId() const
+{
+    if (m_queueIndex < 0 || m_queueIndex >= m_queue.size()) {
+        return {};
+    }
+    if (m_playNextInsertIndex <= m_queueIndex + 1 || m_playNextInsertIndex > m_queue.size()) {
+        return {};
+    }
+    return m_queue.at(m_playNextInsertIndex - 1).queueOccurrenceId;
+}
+
+int PlayerCore::indexOfOccurrence(const QString &occurrenceId) const
+{
+    if (occurrenceId.isEmpty()) {
+        return -1;
+    }
+    for (int i = 0; i < m_queue.size(); ++i) {
+        if (m_queue.at(i).queueOccurrenceId == occurrenceId) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 bool PlayerCore::blockServiceStart(const Track &track, ServiceStart start, ResolvePurpose purpose,
                                    bool explicitJump, bool userInitiated, RouteWait::Kind kind,
                                    bool endSessionAsSkipped)
@@ -2313,7 +2337,7 @@ void PlayerCore::setVolume(double volume0To1)
     emit volumeChanged(m_volume);
 }
 
-void PlayerCore::appendAndPlay(const Track &track)
+void PlayerCore::appendAndPlay(const Track &track, const QString &actorId)
 {
     if (!acceptTrack(track)) {
         return;
@@ -2341,15 +2365,32 @@ void PlayerCore::appendAndPlay(const Track &track)
         return;
     }
 
+    const QString prevAnchor = m_queue.isEmpty() ? QString{} : m_queue.last().queueOccurrenceId;
+    const QString playNextBefore = playNextBoundaryOccurrenceId();
     cancelPendingInjectedServiceStart();
     emit aboutToAddTracks(QVector<Track>{track});
-    m_queue.push_back(queueOccurrence(track, m_queue));
+    const Track added = queueOccurrence(track, m_queue);
+    m_queue.push_back(added);
+    const quint64 seq = nextQueueOpSeq();
+    stampOccurrencesTouched({added.queueOccurrenceId}, seq);
+    if (!m_suppressQueueUndo) {
+        QueueUndoOp op;
+        op.kind = QueueUndoOp::Kind::Insert;
+        op.opSeq = seq;
+        op.actorId = normalizeActorId(actorId);
+        op.playNextBoundaryBefore = playNextBefore;
+        op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
+        op.insertedTracks = {added};
+        op.insertPrevAnchorOccId = prevAnchor;
+        pushActorUndoOp(actorId, std::move(op));
+        recordQueueHistory(actorId, QStringLiteral("append"), {added.queueOccurrenceId});
+    }
     ++m_queueRevision;
     emit queueChanged();
     playAt(static_cast<int>(m_queue.size() - 1), true, false, /*explicitJump=*/true);
 }
 
-void PlayerCore::playTracksNext(const QVector<Track> &tracks)
+void PlayerCore::playTracksNext(const QVector<Track> &tracks, const QString &actorId)
 {
     QVector<Track> accepted;
     accepted.reserve(tracks.size());
@@ -2362,12 +2403,38 @@ void PlayerCore::playTracksNext(const QVector<Track> &tracks)
     cancelPendingInjectedServiceStart();
     m_backend->stabilizeGaplessHandoff();
     emit aboutToAddTracks(accepted);
-    pushQueueUndoSnapshot();
+
+    QVector<QString> oldOrder;
+    oldOrder.reserve(m_queue.size());
+    for (const Track &t : m_queue) oldOrder.push_back(t.queueOccurrenceId);
+    const QString playNextBefore = playNextBoundaryOccurrenceId();
 
     if (m_queueIndex < 0 || m_queue.isEmpty()) {
+        const QString prevAnchor = m_queue.isEmpty() ? QString{} : m_queue.last().queueOccurrenceId;
         const int start = static_cast<int>(m_queue.size());
+        QVector<Track> insertedTracks;
+        QStringList ids;
+        insertedTracks.reserve(accepted.size());
         for (const Track &track : accepted) {
-            m_queue.push_back(queueOccurrence(track, m_queue));
+            const Track occ = queueOccurrence(track, m_queue);
+            m_queue.push_back(occ);
+            insertedTracks.push_back(occ);
+            ids.push_back(occ.queueOccurrenceId);
+        }
+        const quint64 seq = nextQueueOpSeq();
+        stampOccurrencesTouched(ids, seq);
+        if (!m_suppressQueueUndo) {
+            QueueUndoOp op;
+            op.kind = QueueUndoOp::Kind::Insert;
+            op.opSeq = seq;
+            op.actorId = normalizeActorId(actorId);
+            op.playNextBoundaryBefore = playNextBefore;
+            op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
+            op.insertedTracks = std::move(insertedTracks);
+            op.insertPrevAnchorOccId = prevAnchor;
+            op.insertWasPlayNext = true;
+            pushActorUndoOp(actorId, std::move(op));
+            recordQueueHistory(actorId, QStringLiteral("play-next"), ids);
         }
         ++m_queueRevision;
         if (m_queueIndex < 0 && start < m_queue.size()) {
@@ -2385,23 +2452,46 @@ void PlayerCore::playTracksNext(const QVector<Track> &tracks)
     if (insertAt <= m_queueIndex || insertAt > m_queue.size()) {
         insertAt = m_queueIndex + 1;
     }
+    const QString prevAnchor = insertAt > 0 ? m_queue.at(insertAt - 1).queueOccurrenceId : QString{};
+    const QString nextAnchor = insertAt < m_queue.size() ? m_queue.at(insertAt).queueOccurrenceId : QString{};
 
     int inserted = 0;
+    QVector<Track> insertedTracks;
+    QStringList ids;
+    insertedTracks.reserve(accepted.size());
     for (const Track &track : accepted) {
-        m_queue.insert(insertAt + inserted, queueOccurrence(track, m_queue));
+        const Track occ = queueOccurrence(track, m_queue);
+        m_queue.insert(insertAt + inserted, occ);
+        insertedTracks.push_back(occ);
+        ids.push_back(occ.queueOccurrenceId);
         ++inserted;
     }
 
     m_playNextInsertIndex = insertAt + inserted;
+    const quint64 seq = nextQueueOpSeq();
+    stampOccurrencesTouched(ids, seq);
+    if (!m_suppressQueueUndo) {
+        QueueUndoOp op;
+        op.kind = QueueUndoOp::Kind::Insert;
+        op.opSeq = seq;
+        op.actorId = normalizeActorId(actorId);
+        op.playNextBoundaryBefore = playNextBefore;
+        op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
+        op.insertedTracks = std::move(insertedTracks);
+        op.insertPrevAnchorOccId = prevAnchor;
+        op.insertNextAnchorOccId = nextAnchor;
+        op.insertWasPlayNext = true;
+        pushActorUndoOp(actorId, std::move(op));
+        recordQueueHistory(actorId, QStringLiteral("play-next"), ids);
+    }
     cancelRouteWaitIfRowMovedOrRemoved();
-    // Inserting mid-queue shifts later rows, invalidating the shuffle bag/history.
-    resetShuffleState();
+    remapShuffleStateByOccurrence(oldOrder);
     ++m_queueRevision;
     prepareNext();
     emit queueChanged();
 }
 
-void PlayerCore::appendTracks(const QVector<Track> &tracks)
+void PlayerCore::appendTracks(const QVector<Track> &tracks, const QString &actorId)
 {
     QVector<Track> accepted;
     accepted.reserve(tracks.size());
@@ -2412,13 +2502,38 @@ void PlayerCore::appendTracks(const QVector<Track> &tracks)
         return;
     }
     cancelPendingInjectedServiceStart();
-    m_backend->stabilizeGaplessHandoff();
+    // Tail appends cannot change an already-prepared in-queue successor.
+    const bool mayChangeSuccessor = m_preparedOccurrenceId.isEmpty() || m_queueIndex < 0;
+    if (mayChangeSuccessor) {
+        m_backend->stabilizeGaplessHandoff();
+    }
     emit aboutToAddTracks(accepted);
-    pushQueueUndoSnapshot();
+    const QString prevAnchor = m_queue.isEmpty() ? QString{} : m_queue.last().queueOccurrenceId;
+    const QString playNextBefore = playNextBoundaryOccurrenceId();
+    QVector<Track> insertedTracks;
+    QStringList ids;
+    insertedTracks.reserve(accepted.size());
     for (const Track &track : accepted) {
-        m_queue.push_back(queueOccurrence(track, m_queue));
+        const Track occ = queueOccurrence(track, m_queue);
+        m_queue.push_back(occ);
+        insertedTracks.push_back(occ);
+        ids.push_back(occ.queueOccurrenceId);
     }
     collapsePlayNextIfStale();
+    const quint64 seq = nextQueueOpSeq();
+    stampOccurrencesTouched(ids, seq);
+    if (!m_suppressQueueUndo) {
+        QueueUndoOp op;
+        op.kind = QueueUndoOp::Kind::Insert;
+        op.opSeq = seq;
+        op.actorId = normalizeActorId(actorId);
+        op.playNextBoundaryBefore = playNextBefore;
+        op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
+        op.insertedTracks = std::move(insertedTracks);
+        op.insertPrevAnchorOccId = prevAnchor;
+        pushActorUndoOp(actorId, std::move(op));
+        recordQueueHistory(actorId, QStringLiteral("append"), ids);
+    }
     ++m_queueRevision;
     prepareNext();
     emit queueChanged();
@@ -2428,6 +2543,9 @@ void PlayerCore::restoreEnqueuedTracks(const QVector<std::pair<qsizetype, Track>
 {
     cancelPendingInjectedServiceStart();
     m_backend->stabilizeGaplessHandoff();
+    QVector<QString> oldOrder;
+    oldOrder.reserve(m_queue.size());
+    for (const Track &t : m_queue) oldOrder.push_back(t.queueOccurrenceId);
     for (const auto &[place, track] : placements) {
         if (!acceptTrack(track)) continue;
         const auto index = std::clamp(place, qsizetype{0}, m_queue.size());
@@ -2436,7 +2554,7 @@ void PlayerCore::restoreEnqueuedTracks(const QVector<std::pair<qsizetype, Track>
         if (index < m_playNextInsertIndex) ++m_playNextInsertIndex;
     }
     cancelRouteWaitIfRowMovedOrRemoved();
-    resetShuffleState();
+    remapShuffleStateByOccurrence(oldOrder);
     ++m_queueRevision;
     prepareNext();
     emit queueChanged();
@@ -2444,14 +2562,20 @@ void PlayerCore::restoreEnqueuedTracks(const QVector<std::pair<qsizetype, Track>
 
 void PlayerCore::injectTracks(const QVector<Track> &tracks)
 {
-    m_backend->stabilizeGaplessHandoff();
+    // Runtime-internal injections append at the tail and never push undo entries.
+    const bool mayChangeSuccessor = m_preparedOccurrenceId.isEmpty() || m_queueIndex < 0;
+    if (mayChangeSuccessor) {
+        m_backend->stabilizeGaplessHandoff();
+    }
     bool appended = false;
     for (const Track &track : tracks) {
         if (!acceptTrack(track)) {
             continue;
         }
         emit aboutToInjectLibraryTrack(track);
-        m_queue.push_back(queueOccurrence(track, m_queue));
+        const Track occ = queueOccurrence(track, m_queue);
+        m_queue.push_back(occ);
+        m_runtimeInjectedOccurrences.insert(occ.queueOccurrenceId);
         appended = true;
     }
     if (!appended) {
@@ -2464,7 +2588,7 @@ void PlayerCore::injectTracks(const QVector<Track> &tracks)
     emit queueChanged();
 }
 
-void PlayerCore::insertTracksAt(int destinationRow, const QVector<Track> &tracks)
+void PlayerCore::insertTracksAt(int destinationRow, const QVector<Track> &tracks, const QString &actorId)
 {
     QVector<Track> accepted;
     accepted.reserve(tracks.size());
@@ -2475,14 +2599,33 @@ void PlayerCore::insertTracksAt(int destinationRow, const QVector<Track> &tracks
         return;
     }
     cancelPendingInjectedServiceStart();
-    m_backend->stabilizeGaplessHandoff();
+    const int clampedDest = std::clamp(destinationRow, 0, static_cast<int>(m_queue.size()));
+    const bool touchesActiveOrSuccessor = m_preparedOccurrenceId.isEmpty()
+        || m_queueIndex < 0
+        || clampedDest <= m_queueIndex + 1
+        || (m_preparedNext.index >= 0 && clampedDest <= m_preparedNext.index);
+    if (touchesActiveOrSuccessor) {
+        m_backend->stabilizeGaplessHandoff();
+    }
     emit aboutToAddTracks(accepted);
-    pushQueueUndoSnapshot();
+
+    QVector<QString> oldOrder;
+    oldOrder.reserve(m_queue.size());
+    for (const Track &t : m_queue) oldOrder.push_back(t.queueOccurrenceId);
+    const QString playNextBefore = playNextBoundaryOccurrenceId();
 
     const int insertAt = std::clamp(destinationRow, 0, static_cast<int>(m_queue.size()));
+    const QString prevAnchor = insertAt > 0 ? m_queue.at(insertAt - 1).queueOccurrenceId : QString{};
+    const QString nextAnchor = insertAt < m_queue.size() ? m_queue.at(insertAt).queueOccurrenceId : QString{};
     int inserted = 0;
+    QVector<Track> insertedTracks;
+    QStringList ids;
+    insertedTracks.reserve(accepted.size());
     for (const Track &track : accepted) {
-        m_queue.insert(insertAt + inserted, queueOccurrence(track, m_queue));
+        const Track occ = queueOccurrence(track, m_queue);
+        m_queue.insert(insertAt + inserted, occ);
+        insertedTracks.push_back(occ);
+        ids.push_back(occ.queueOccurrenceId);
         ++inserted;
     }
     if (m_queueIndex >= insertAt) {
@@ -2492,20 +2635,34 @@ void PlayerCore::insertTracksAt(int destinationRow, const QVector<Track> &tracks
         m_playNextInsertIndex += inserted;
     }
     collapsePlayNextIfStale();
+    const quint64 seq = nextQueueOpSeq();
+    stampOccurrencesTouched(ids, seq);
+    if (!m_suppressQueueUndo) {
+        QueueUndoOp op;
+        op.kind = QueueUndoOp::Kind::Insert;
+        op.opSeq = seq;
+        op.actorId = normalizeActorId(actorId);
+        op.playNextBoundaryBefore = playNextBefore;
+        op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
+        op.insertedTracks = std::move(insertedTracks);
+        op.insertPrevAnchorOccId = prevAnchor;
+        op.insertNextAnchorOccId = nextAnchor;
+        pushActorUndoOp(actorId, std::move(op));
+        recordQueueHistory(actorId, QStringLiteral("insert"), ids);
+    }
     cancelRouteWaitIfRowMovedOrRemoved();
-    resetShuffleState();
+    remapShuffleStateByOccurrence(oldOrder);
     ++m_queueRevision;
     prepareNext();
     emit queueChanged();
     emit playNextRangeChanged();
 }
 
-void PlayerCore::moveRows(const QVector<int> &rows, int destinationRow)
+void PlayerCore::moveRows(const QVector<int> &rows, int destinationRow, const QString &actorId)
 {
     if (rows.isEmpty() || m_queue.isEmpty()) {
         return;
     }
-    m_backend->stabilizeGaplessHandoff();
 
     QVector<int> sortedRows = rows;
     std::sort(sortedRows.begin(), sortedRows.end());
@@ -2520,6 +2677,34 @@ void PlayerCore::moveRows(const QVector<int> &rows, int destinationRow)
     // Allow dropping anywhere, including above the current track: newQueueIndex
     // below tracks where the playing track lands, so playback stays correct.
     destinationRow = std::clamp(destinationRow, 0, static_cast<int>(m_queue.size()));
+    const int minProtected = std::max(m_queueIndex, m_preparedNext.index);
+    const bool tailOnlyReorder = !m_preparedOccurrenceId.isEmpty()
+        && m_queueIndex >= 0
+        && minProtected >= 0
+        && destinationRow > minProtected + 1
+        && sortedRows.first() > minProtected;
+    if (!tailOnlyReorder) {
+        m_backend->stabilizeGaplessHandoff();
+        // Re-validate indices if stabilizeGaplessHandoff committed a gapless advance.
+        sortedRows.erase(std::remove_if(sortedRows.begin(), sortedRows.end(), [this](int row) {
+                             return row < 0 || row >= m_queue.size();
+                         }),
+                         sortedRows.end());
+        if (sortedRows.isEmpty()) {
+            return;
+        }
+        destinationRow = std::clamp(destinationRow, 0, static_cast<int>(m_queue.size()));
+    }
+
+    QSet<int> movedSet;
+    movedSet.reserve(sortedRows.size());
+    for (int row : sortedRows) movedSet.insert(row);
+
+    QVector<QString> oldOrder;
+    oldOrder.reserve(m_queue.size());
+    for (const Track &t : m_queue) oldOrder.push_back(t.queueOccurrenceId);
+    const QString playNextBefore = playNextBoundaryOccurrenceId();
+
     QVector<Track> moving;
     moving.reserve(sortedRows.size());
     int removedBeforeDestination = 0;
@@ -2556,7 +2741,29 @@ void PlayerCore::moveRows(const QVector<int> &rows, int destinationRow)
     if (!orderChanged) {
         return;
     }
-    pushQueueUndoSnapshot();
+
+    QVector<QueueUndoOp::MovedOccurrence> movedUndoItems;
+    movedUndoItems.reserve(sortedRows.size());
+    QStringList movedIds;
+    for (int row : sortedRows) {
+        QString prevSurviving;
+        for (int p = row - 1; p >= 0; --p) {
+            if (!movedSet.contains(p)) { prevSurviving = m_queue.at(p).queueOccurrenceId; break; }
+        }
+        QString nextSurviving;
+        for (int n = row + 1; n < m_queue.size(); ++n) {
+            if (!movedSet.contains(n)) { nextSurviving = m_queue.at(n).queueOccurrenceId; break; }
+        }
+        const QString prevOriginal = row > 0 ? m_queue.at(row - 1).queueOccurrenceId : QString{};
+        const QString occId = m_queue.at(row).queueOccurrenceId;
+        movedUndoItems.push_back({occId, prevOriginal, prevSurviving, nextSurviving});
+        movedIds.push_back(occId);
+    }
+    const bool newBeforeStart = adjustedDestination == 0;
+    const QString newAfterAnchor = adjustedDestination > 0
+        ? remaining.at(adjustedDestination - 1).queueOccurrenceId
+        : QString{};
+
     m_queue = std::move(reordered);
 
     int newQueueIndex = -1;
@@ -2576,17 +2783,34 @@ void PlayerCore::moveRows(const QVector<int> &rows, int destinationRow)
     }
     m_queueIndex = newQueueIndex;
     // Manually reordering the upcoming tracks collapses the play-next priority
-    // block (its ordinals no longer reflect a single "play next" batch).
-    m_playNextInsertIndex = std::clamp(m_queueIndex + 1, 0, static_cast<int>(m_queue.size()));
+    // block only when the edit touches rows at or before the play-next boundary.
+    if (!tailOnlyReorder) {
+        m_playNextInsertIndex = std::clamp(m_queueIndex + 1, 0, static_cast<int>(m_queue.size()));
+    }
+    const quint64 seq = nextQueueOpSeq();
+    stampOccurrencesTouched(movedIds, seq);
+    if (!m_suppressQueueUndo) {
+        QueueUndoOp op;
+        op.kind = QueueUndoOp::Kind::Move;
+        op.opSeq = seq;
+        op.actorId = normalizeActorId(actorId);
+        op.playNextBoundaryBefore = playNextBefore;
+        op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
+        op.movedItems = std::move(movedUndoItems);
+        op.moveAfterAnchorOccId = newAfterAnchor;
+        op.moveBeforeStart = newBeforeStart;
+        pushActorUndoOp(actorId, std::move(op));
+        recordQueueHistory(actorId, QStringLiteral("move"), movedIds);
+    }
     cancelPendingInjectedServiceStart();
     cancelRouteWaitIfRowMovedOrRemoved();
-    resetShuffleState();
+    remapShuffleStateByOccurrence(oldOrder);
     ++m_queueRevision;
     prepareNext();
     emit queueChanged();
 }
 
-void PlayerCore::removeRows(const QVector<int> &rows)
+void PlayerCore::removeRows(const QVector<int> &rows, const QString &actorId)
 {
     if (rows.isEmpty() || m_queue.isEmpty()) {
         return;
@@ -2609,7 +2833,32 @@ void PlayerCore::removeRows(const QVector<int> &rows)
     if (sortedRows.isEmpty()) {
         return;
     }
-    pushQueueUndoSnapshot();
+
+    QSet<int> removedSet;
+    removedSet.reserve(sortedRows.size());
+    for (int row : sortedRows) removedSet.insert(row);
+
+    QVector<QString> oldOrder;
+    oldOrder.reserve(m_queue.size());
+    for (const Track &t : m_queue) oldOrder.push_back(t.queueOccurrenceId);
+    const QString playNextBefore = playNextBoundaryOccurrenceId();
+
+    QVector<QueueUndoOp::AnchoredTrack> removedUndoItems;
+    removedUndoItems.reserve(sortedRows.size());
+    QStringList removedIds;
+    for (int row : sortedRows) {
+        QString prevSurviving;
+        for (int p = row - 1; p >= 0; --p) {
+            if (!removedSet.contains(p)) { prevSurviving = m_queue.at(p).queueOccurrenceId; break; }
+        }
+        QString nextSurviving;
+        for (int n = row + 1; n < m_queue.size(); ++n) {
+            if (!removedSet.contains(n)) { nextSurviving = m_queue.at(n).queueOccurrenceId; break; }
+        }
+        const QString prevOriginal = row > 0 ? m_queue.at(row - 1).queueOccurrenceId : QString{};
+        removedUndoItems.push_back({m_queue.at(row), prevOriginal, prevSurviving, nextSurviving, row == m_queueIndex});
+        removedIds.push_back(m_queue.at(row).queueOccurrenceId);
+    }
 
     // The play-next region is [m_queueIndex+1, m_playNextInsertIndex). Removing
     // rows shifts its end left by the number of removed rows that sat before it,
@@ -2657,9 +2906,22 @@ void PlayerCore::removeRows(const QVector<int> &rows)
     // range; if it lands at/below m_queueIndex+1 the region empties on its own.
     m_playNextInsertIndex = std::clamp(oldPlayNextInsertIndex - removedBeforePlayNextEnd,
                                        m_queueIndex + 1, static_cast<int>(m_queue.size()));
+    const quint64 seq = nextQueueOpSeq();
+    stampOccurrencesTouched(removedIds, seq);
+    if (!m_suppressQueueUndo) {
+        QueueUndoOp op;
+        op.kind = QueueUndoOp::Kind::Remove;
+        op.opSeq = seq;
+        op.actorId = normalizeActorId(actorId);
+        op.playNextBoundaryBefore = playNextBefore;
+        op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
+        op.removedItems = std::move(removedUndoItems);
+        pushActorUndoOp(actorId, std::move(op));
+        recordQueueHistory(actorId, QStringLiteral("remove"), removedIds);
+    }
     cancelPendingInjectedServiceStart();
     cancelRouteWaitIfRowMovedOrRemoved();
-    resetShuffleState();
+    remapShuffleStateByOccurrence(oldOrder);
     ++m_queueRevision;
     prepareNext();
     emit queueChanged();
@@ -2694,22 +2956,33 @@ void PlayerCore::removeRows(const QVector<int> &rows)
     }
 }
 
-void PlayerCore::clearKeepingCurrent()
+void PlayerCore::clearKeepingCurrent(const QString &actorId)
 {
     m_backend->stabilizeGaplessHandoff();
     const bool keepCurrent = m_queueIndex >= 0 && m_queueIndex < m_queue.size();
     if (!keepCurrent) {
-        clearAll();
+        clearAll(actorId);
         return;
     }
+    const QString playNextBefore = playNextBoundaryOccurrenceId();
+    QVector<QueueUndoOp::AnchoredTrack> removedUndoItems;
+    QStringList removedIds;
     if (m_queue.size() > 1) {
-        pushQueueUndoSnapshot();
+        const QString currentOcc = m_queue.at(m_queueIndex).queueOccurrenceId;
+        for (int row = 0; row < m_queue.size(); ++row) {
+            if (row == m_queueIndex) continue;
+            const QString prevOriginal = row > 0 ? m_queue.at(row - 1).queueOccurrenceId : QString{};
+            const QString prevSurviving = row > m_queueIndex ? currentOcc : QString{};
+            const QString nextSurviving = row < m_queueIndex ? currentOcc : QString{};
+            removedUndoItems.push_back({m_queue.at(row), prevOriginal, prevSurviving, nextSurviving, false});
+            removedIds.push_back(m_queue.at(row).queueOccurrenceId);
+        }
     }
     const Track current = m_queue.at(m_queueIndex);
     const bool preservePendingStagedStart = m_backend->hasSource()
         && !m_pendingStagedStartPath.isEmpty()
         && m_pendingStagedStartPath == m_currentTrack.path
-        && m_currentTrack.path == current.path;
+        && m_currentTrack.queueOccurrenceId == current.queueOccurrenceId;
     if (!preservePendingStagedStart) {
         m_pendingStagedStartPath.clear();
     }
@@ -2717,22 +2990,41 @@ void PlayerCore::clearKeepingCurrent()
     m_queue.push_back(current);
     m_queueIndex = 0;
     m_playNextInsertIndex = 1;
+    if (!removedUndoItems.isEmpty()) {
+        const quint64 seq = nextQueueOpSeq();
+        stampOccurrencesTouched(removedIds, seq);
+        if (!m_suppressQueueUndo) {
+            QueueUndoOp op;
+            op.kind = QueueUndoOp::Kind::Remove;
+            op.opSeq = seq;
+            op.actorId = normalizeActorId(actorId);
+            op.playNextBoundaryBefore = playNextBefore;
+            op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
+            op.removedItems = std::move(removedUndoItems);
+            pushActorUndoOp(actorId, std::move(op));
+            recordQueueHistory(actorId, QStringLiteral("clear-keeping-current"), removedIds);
+        }
+    }
     m_routeWait.reset();
     cancelPendingInjectedServiceStart();
     resetShuffleState();
     ++m_queueRevision;
     prepareNext();
     emit queueChanged();
-    if (m_currentTrack.path != current.path) {
+    if (m_currentTrack.queueOccurrenceId != current.queueOccurrenceId) {
         presentTrack(current);
     }
 }
 
-void PlayerCore::clearAll()
+void PlayerCore::clearAll(const QString &actorId)
 {
-    if (!m_queue.isEmpty()) {
-        pushQueueUndoSnapshot();
-    }
+    const QVector<Track> beforeQueue = m_queue;
+    const QString beforeCurOcc = currentOccurrenceId();
+    const int beforeCurIndex = m_queueIndex;
+    const QString playNextBefore = playNextBoundaryOccurrenceId();
+    QStringList removedIds;
+    for (const Track &t : beforeQueue) removedIds.push_back(t.queueOccurrenceId);
+
     ++m_playbackCommandGeneration;
     m_pendingDsdTakeover.active = false;
     clearPlaybackStall();
@@ -2748,6 +3040,27 @@ void PlayerCore::clearAll()
     m_queueIndex = -1;
     m_playNextInsertIndex = -1;
     m_currentTrack = {};
+    if (!beforeQueue.isEmpty()) {
+        const quint64 seq = nextQueueOpSeq();
+        stampOccurrencesTouched(removedIds, seq);
+        if (!m_suppressQueueUndo) {
+            QueueUndoOp op;
+            op.kind = QueueUndoOp::Kind::Replace;
+            op.opSeq = seq;
+            op.actorId = normalizeActorId(actorId);
+            op.playNextBoundaryBefore = playNextBefore;
+            op.playNextBoundaryAfter = {};
+            op.beforeQueue = beforeQueue;
+            op.beforeCurrentOccurrenceId = beforeCurOcc;
+            op.beforeCurrentIndex = beforeCurIndex;
+            op.afterQueue = {};
+            op.afterOccurrenceIds = {};
+            op.afterCurrentOccurrenceId = {};
+            op.replaceIntent = QueueResetIntent::IntentionalReplace;
+            pushActorUndoOp(actorId, std::move(op));
+            recordQueueHistory(actorId, QStringLiteral("clear-all"), removedIds);
+        }
+    }
     resetShuffleState();
     ++m_queueRevision;
     prepareNext();
@@ -2756,7 +3069,7 @@ void PlayerCore::clearAll()
     emit playbackCleared();
 }
 
-int PlayerCore::deduplicateQueue()
+int PlayerCore::deduplicateQueue(const QString &actorId)
 {
     if (m_queue.size() <= 1) {
         return 0;
@@ -2785,98 +3098,570 @@ int PlayerCore::deduplicateQueue()
     if (duplicateRows.isEmpty()) {
         return 0;
     }
-    removeRows(duplicateRows);
+    removeRows(duplicateRows, actorId);
     return static_cast<int>(duplicateRows.size());
 }
 
-void PlayerCore::pushQueueUndoSnapshot()
+QString PlayerCore::normalizeActorId(const QString &actorId)
+{
+    return actorId.isEmpty() ? defaultActorId() : actorId;
+}
+
+void PlayerCore::stampOccurrencesTouched(const QStringList &occurrenceIds, quint64 opSeq)
+{
+    for (const QString &id : occurrenceIds) {
+        if (!id.isEmpty()) {
+            m_occurrenceLastTouchSeq.insert(id, opSeq);
+        }
+    }
+}
+
+void PlayerCore::pushActorUndoOp(const QString &actorId, QueueUndoOp op)
 {
     if (m_suppressQueueUndo) {
         return;
     }
     constexpr int kMaxQueueUndo = 64;
-    m_queueUndoStack.push_back({m_queue, m_queueIndex, m_playNextInsertIndex});
-    if (m_queueUndoStack.size() > kMaxQueueUndo) {
-        m_queueUndoStack.removeFirst();
+    const QString key = normalizeActorId(actorId);
+    op.actorId = key;
+    auto &stacks = m_actorUndoStacks[key];
+    stacks.undoStack.push_back(std::move(op));
+    if (stacks.undoStack.size() > kMaxQueueUndo) {
+        stacks.undoStack.removeFirst();
     }
-    m_queueRedoStack.clear();
+    stacks.redoStack.clear();
     emit queueUndoStateChanged();
 }
 
-void PlayerCore::restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot)
+void PlayerCore::recordQueueHistory(const QString &actorId, const QString &operation, const QStringList &occurrenceIds)
 {
-    m_backend->stabilizeGaplessHandoff();
-    const bool suppressPrev = m_suppressQueueUndo;
-    m_suppressQueueUndo = true;
-    const auto restoreFlag = qScopeGuard([this, suppressPrev] { m_suppressQueueUndo = suppressPrev; });
+    constexpr int kMaxHistory = 256;
+    m_queueOperationHistory.push_back(QueueHistoryEntry{
+        m_queueOpSeq,
+        nowMs(),
+        normalizeActorId(actorId),
+        operation,
+        occurrenceIds,
+    });
+    if (m_queueOperationHistory.size() > kMaxHistory) {
+        m_queueOperationHistory.removeFirst();
+    }
+}
 
-    const QString prevOccurrence = m_currentTrack.queueOccurrenceId;
-    const QString prevPath = m_currentTrack.path;
-    const int prevIndex = m_queueIndex;
+void PlayerCore::restorePlayNextBoundaryByOccurrence(const QString &boundaryOccurrenceId)
+{
+    if (m_queueIndex < 0 || m_queue.isEmpty()) {
+        m_playNextInsertIndex = -1;
+        return;
+    }
+    if (boundaryOccurrenceId.isEmpty()) {
+        m_playNextInsertIndex = m_queueIndex + 1;
+        return;
+    }
+    const int idx = indexOfOccurrence(boundaryOccurrenceId);
+    if (idx > m_queueIndex) {
+        m_playNextInsertIndex = idx + 1;
+    } else {
+        m_playNextInsertIndex = m_queueIndex + 1;
+    }
+}
 
-    m_queue = snapshot.queue;
-    m_queueIndex = std::clamp(snapshot.queueIndex, -1, static_cast<int>(m_queue.size()) - 1);
-    m_playNextInsertIndex = m_queue.isEmpty() || m_queueIndex < 0
-        ? -1
-        : std::clamp(snapshot.playNextInsertIndex, m_queueIndex + 1, static_cast<int>(m_queue.size()));
+bool PlayerCore::hasActivePlayback() const
+{
+    if (currentOccurrenceId().isEmpty()) {
+        return false;
+    }
+    const auto st = m_backend->state();
+    return m_backend->hasSource()
+        || st == PlaybackBackend::State::Playing
+        || st == PlaybackBackend::State::Paused
+        || st == PlaybackBackend::State::Buffering;
+}
+
+bool PlayerCore::canUndoQueueEdit(const QString &actorId) const
+{
+    const auto it = m_actorUndoStacks.constFind(normalizeActorId(actorId));
+    return it != m_actorUndoStacks.cend() && !it->undoStack.isEmpty();
+}
+
+bool PlayerCore::canRedoQueueEdit(const QString &actorId) const
+{
+    const auto it = m_actorUndoStacks.constFind(normalizeActorId(actorId));
+    return it != m_actorUndoStacks.cend() && !it->redoStack.isEmpty();
+}
+
+int PlayerCore::undoDepthForActor(const QString &actorId) const
+{
+    const auto it = m_actorUndoStacks.constFind(normalizeActorId(actorId));
+    return it == m_actorUndoStacks.cend() ? 0 : static_cast<int>(it->undoStack.size());
+}
+
+int PlayerCore::redoDepthForActor(const QString &actorId) const
+{
+    const auto it = m_actorUndoStacks.constFind(normalizeActorId(actorId));
+    return it == m_actorUndoStacks.cend() ? 0 : static_cast<int>(it->redoStack.size());
+}
+
+PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const QString &actorId, QueueUndoOp &op, bool isRedo,
+                                                UndoPolicy policy, QueueUndoOp &inverseOut)
+{
+    const QString key = normalizeActorId(actorId);
+    const QString curOccBefore = currentOccurrenceId();
+    const int curIdxBefore = m_queueIndex;
+    const bool activePlayback = hasActivePlayback();
+    const QString playNextBefore = playNextBoundaryOccurrenceId();
+
+    QVector<QString> oldOrder;
+    oldOrder.reserve(m_queue.size());
+    for (const Track &t : m_queue) oldOrder.push_back(t.queueOccurrenceId);
+
+    const auto conflict = [](const QString &msg) -> UndoOutcome {
+        return {UndoStatus::Conflict, QStringLiteral("undo-conflict"), msg};
+    };
+
+    if (op.kind == QueueUndoOp::Kind::Insert) {
+        // Inverse of Insert: remove only the occurrences introduced by this op.
+        QVector<int> indices;
+        indices.reserve(op.insertedTracks.size());
+        QStringList touchedIds;
+        for (const Track &t : op.insertedTracks) {
+            const int idx = indexOfOccurrence(t.queueOccurrenceId);
+            if (idx < 0) {
+                return conflict(QStringLiteral("Inserted queue item was already removed"));
+            }
+            if (m_occurrenceLastTouchSeq.value(t.queueOccurrenceId, 0) != op.opSeq) {
+                return conflict(QStringLiteral("Inserted queue item was modified by a later edit"));
+            }
+            if (activePlayback && t.queueOccurrenceId == curOccBefore) {
+                return conflict(QStringLiteral("Undoing this insertion would disrupt active playback"));
+            }
+            indices.push_back(idx);
+            touchedIds.push_back(t.queueOccurrenceId);
+        }
+        std::sort(indices.begin(), indices.end());
+        QSet<int> removeSet(indices.cbegin(), indices.cend());
+        QVector<QueueUndoOp::AnchoredTrack> removedForInverse;
+        removedForInverse.reserve(indices.size());
+        for (int row : indices) {
+            QString prevSurviving;
+            for (int p = row - 1; p >= 0; --p) {
+                if (!removeSet.contains(p)) { prevSurviving = m_queue.at(p).queueOccurrenceId; break; }
+            }
+            QString nextSurviving;
+            for (int n = row + 1; n < m_queue.size(); ++n) {
+                if (!removeSet.contains(n)) { nextSurviving = m_queue.at(n).queueOccurrenceId; break; }
+            }
+            const QString prevOriginal = row > 0 ? m_queue.at(row - 1).queueOccurrenceId : QString{};
+            removedForInverse.push_back({m_queue.at(row), prevOriginal, prevSurviving, nextSurviving, false});
+        }
+        QVector<Track> nextQueue;
+        nextQueue.reserve(m_queue.size() - indices.size());
+        for (int row = 0; row < m_queue.size(); ++row) {
+            if (!removeSet.contains(row)) nextQueue.push_back(m_queue.at(row));
+        }
+        m_queue = std::move(nextQueue);
+        m_queueIndex = curOccBefore.isEmpty() ? -1 : indexOfOccurrence(curOccBefore);
+        restorePlayNextBoundaryByOccurrence(op.playNextBoundaryBefore);
+        const quint64 newSeq = nextQueueOpSeq();
+        stampOccurrencesTouched(touchedIds, newSeq);
+
+        inverseOut = {};
+        inverseOut.kind = QueueUndoOp::Kind::Remove;
+        inverseOut.opSeq = newSeq;
+        inverseOut.actorId = key;
+        inverseOut.playNextBoundaryBefore = playNextBefore;
+        inverseOut.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
+        inverseOut.removedItems = std::move(removedForInverse);
+
+        m_routeWait.reset();
+        cancelPendingInjectedServiceStart();
+        remapShuffleStateByOccurrence(oldOrder);
+        ++m_queueRevision;
+        prepareNext();
+        emit queueChanged();
+        emit playNextRangeChanged();
+        if (m_queueIndex >= 0 && m_queueIndex < m_queue.size()) {
+            if (m_queueIndex != curIdxBefore) {
+                emit currentIndexChanged(m_queueIndex, /*userInitiated=*/false);
+            }
+        } else if (!activePlayback && !curOccBefore.isEmpty()) {
+            m_currentTrack = {};
+            m_pendingStagedStartPath.clear();
+            emit playbackCleared();
+        }
+        recordQueueHistory(key, isRedo ? QStringLiteral("redo") : QStringLiteral("undo"), touchedIds);
+        return {UndoStatus::Applied, {}, {}};
+    }
+
+    if (op.kind == QueueUndoOp::Kind::Remove) {
+        // Inverse of Remove: re-insert each removed track at its recorded neighbor anchor.
+        QStringList touchedIds;
+        for (const auto &item : op.removedItems) {
+            if (indexOfOccurrence(item.track.queueOccurrenceId) >= 0) {
+                return conflict(QStringLiteral("Removed queue item already exists in queue"));
+            }
+            if (m_occurrenceLastTouchSeq.value(item.track.queueOccurrenceId, 0) != op.opSeq) {
+                return conflict(QStringLiteral("Removed queue item was modified by a later edit"));
+            }
+            if (!item.prevSurvivingOccId.isEmpty() && !item.nextSurvivingOccId.isEmpty()
+                && indexOfOccurrence(item.prevSurvivingOccId) < 0
+                && indexOfOccurrence(item.nextSurvivingOccId) < 0) {
+                return conflict(QStringLiteral("Original anchor occurrences are no longer present"));
+            }
+            touchedIds.push_back(item.track.queueOccurrenceId);
+        }
+        QVector<Track> reinserted;
+        reinserted.reserve(op.removedItems.size());
+        for (const auto &item : op.removedItems) {
+            int insertPos = static_cast<int>(m_queue.size());
+            if (const int pOrig = indexOfOccurrence(item.prevOriginalOccId); pOrig >= 0) {
+                insertPos = pOrig + 1;
+            } else if (const int pSurv = indexOfOccurrence(item.prevSurvivingOccId); pSurv >= 0) {
+                insertPos = pSurv + 1;
+            } else if (const int nSurv = indexOfOccurrence(item.nextSurvivingOccId); nSurv >= 0) {
+                insertPos = nSurv;
+            } else if (item.prevSurvivingOccId.isEmpty()) {
+                insertPos = 0;
+            }
+            insertPos = std::clamp(insertPos, 0, static_cast<int>(m_queue.size()));
+            m_queue.insert(insertPos, item.track);
+            reinserted.push_back(item.track);
+        }
+        if (!curOccBefore.isEmpty()) {
+            m_queueIndex = indexOfOccurrence(curOccBefore);
+        } else if (!activePlayback) {
+            for (const auto &item : op.removedItems) {
+                if (item.wasCurrent) {
+                    m_queueIndex = indexOfOccurrence(item.track.queueOccurrenceId);
+                    break;
+                }
+            }
+        }
+        restorePlayNextBoundaryByOccurrence(op.playNextBoundaryBefore);
+        const quint64 newSeq = nextQueueOpSeq();
+        stampOccurrencesTouched(touchedIds, newSeq);
+
+        inverseOut = {};
+        inverseOut.kind = QueueUndoOp::Kind::Insert;
+        inverseOut.opSeq = newSeq;
+        inverseOut.actorId = key;
+        inverseOut.playNextBoundaryBefore = playNextBefore;
+        inverseOut.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
+        inverseOut.insertedTracks = std::move(reinserted);
+
+        m_routeWait.reset();
+        cancelPendingInjectedServiceStart();
+        remapShuffleStateByOccurrence(oldOrder);
+        ++m_queueRevision;
+        prepareNext();
+        emit queueChanged();
+        emit playNextRangeChanged();
+        if (m_queueIndex >= 0 && m_queueIndex < m_queue.size()) {
+            if (m_queueIndex != curIdxBefore) {
+                emit currentIndexChanged(m_queueIndex, /*userInitiated=*/false);
+            }
+        }
+        recordQueueHistory(key, isRedo ? QStringLiteral("redo") : QStringLiteral("undo"), touchedIds);
+        return {UndoStatus::Applied, {}, {}};
+    }
+
+    if (op.kind == QueueUndoOp::Kind::Move) {
+        // Inverse of Move: verify every moved occurrence is still present and untouched by later edits.
+        QSet<QString> movedIdSet;
+        QStringList movedIds;
+        movedIdSet.reserve(op.movedItems.size());
+        for (const auto &item : op.movedItems) {
+            if (indexOfOccurrence(item.occurrenceId) < 0) {
+                return conflict(QStringLiteral("Moved occurrence is no longer in the queue"));
+            }
+            if (m_occurrenceLastTouchSeq.value(item.occurrenceId, 0) != op.opSeq) {
+                return conflict(QStringLiteral("Moved occurrence was edited by another actor"));
+            }
+            if (!item.prevSurvivingOccId.isEmpty() && !item.nextSurvivingOccId.isEmpty()
+                && indexOfOccurrence(item.prevSurvivingOccId) < 0
+                && indexOfOccurrence(item.nextSurvivingOccId) < 0) {
+                return conflict(QStringLiteral("Move anchors were removed by another edit"));
+            }
+            movedIdSet.insert(item.occurrenceId);
+            movedIds.push_back(item.occurrenceId);
+        }
+
+        // Capture current anchors before moving back so redo is exact.
+        QVector<QueueUndoOp::MovedOccurrence> inverseMoved;
+        inverseMoved.reserve(op.movedItems.size());
+        QHash<QString, Track> extracted;
+        extracted.reserve(op.movedItems.size());
+        for (int row = 0; row < m_queue.size(); ++row) {
+            const QString &occ = m_queue.at(row).queueOccurrenceId;
+            if (!movedIdSet.contains(occ)) continue;
+            QString prevSurv;
+            for (int p = row - 1; p >= 0; --p) {
+                if (!movedIdSet.contains(m_queue.at(p).queueOccurrenceId)) {
+                    prevSurv = m_queue.at(p).queueOccurrenceId;
+                    break;
+                }
+            }
+            QString nextSurv;
+            for (int n = row + 1; n < m_queue.size(); ++n) {
+                if (!movedIdSet.contains(m_queue.at(n).queueOccurrenceId)) {
+                    nextSurv = m_queue.at(n).queueOccurrenceId;
+                    break;
+                }
+            }
+            const QString prevOrig = row > 0 ? m_queue.at(row - 1).queueOccurrenceId : QString{};
+            inverseMoved.push_back({occ, prevOrig, prevSurv, nextSurv});
+            extracted.insert(occ, m_queue.at(row));
+        }
+
+        QVector<Track> working;
+        working.reserve(m_queue.size());
+        for (const Track &t : m_queue) {
+            if (!movedIdSet.contains(t.queueOccurrenceId)) {
+                working.push_back(t);
+            }
+        }
+        const auto indexInWorking = [&working](const QString &occId) -> int {
+            if (occId.isEmpty()) return -1;
+            for (int i = 0; i < working.size(); ++i) {
+                if (working.at(i).queueOccurrenceId == occId) return i;
+            }
+            return -1;
+        };
+        for (const auto &item : op.movedItems) {
+            int insertPos = static_cast<int>(working.size());
+            if (const int pOrig = indexInWorking(item.prevOriginalOccId); pOrig >= 0) {
+                insertPos = pOrig + 1;
+            } else if (const int pSurv = indexInWorking(item.prevSurvivingOccId); pSurv >= 0) {
+                insertPos = pSurv + 1;
+            } else if (const int nSurv = indexInWorking(item.nextSurvivingOccId); nSurv >= 0) {
+                insertPos = nSurv;
+            } else if (item.prevSurvivingOccId.isEmpty()) {
+                insertPos = 0;
+            }
+            insertPos = std::clamp(insertPos, 0, static_cast<int>(working.size()));
+            working.insert(insertPos, extracted.value(item.occurrenceId));
+        }
+
+        m_queue = std::move(working);
+        m_queueIndex = curOccBefore.isEmpty() ? -1 : indexOfOccurrence(curOccBefore);
+        restorePlayNextBoundaryByOccurrence(op.playNextBoundaryBefore);
+        const quint64 newSeq = nextQueueOpSeq();
+        stampOccurrencesTouched(movedIds, newSeq);
+
+        inverseOut = {};
+        inverseOut.kind = QueueUndoOp::Kind::Move;
+        inverseOut.opSeq = newSeq;
+        inverseOut.actorId = key;
+        inverseOut.playNextBoundaryBefore = playNextBefore;
+        inverseOut.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
+        inverseOut.movedItems = std::move(inverseMoved);
+
+        m_routeWait.reset();
+        cancelPendingInjectedServiceStart();
+        remapShuffleStateByOccurrence(oldOrder);
+        ++m_queueRevision;
+        prepareNext();
+        emit queueChanged();
+        emit playNextRangeChanged();
+        if (m_queueIndex >= 0 && m_queueIndex != curIdxBefore) {
+            emit currentIndexChanged(m_queueIndex, /*userInitiated=*/false);
+        }
+        recordQueueHistory(key, isRedo ? QStringLiteral("redo") : QStringLiteral("undo"), movedIds);
+        return {UndoStatus::Applied, {}, {}};
+    }
+
+    // QueueUndoOp::Kind::Replace (actor-scoped undoable queue replacement)
+    QSet<QString> currentIds;
+    currentIds.reserve(m_queue.size());
+    for (const Track &t : m_queue) {
+        currentIds.insert(t.queueOccurrenceId);
+    }
+    // Any non-runtime-injected occurrence touched after this replacement conflicts.
+    for (const Track &t : m_queue) {
+        if (m_runtimeInjectedOccurrences.contains(t.queueOccurrenceId)) {
+            continue;
+        }
+        if (m_occurrenceLastTouchSeq.value(t.queueOccurrenceId, 0) > op.opSeq) {
+            return conflict(QStringLiteral("Queue was modified by an intervening edit after replacement"));
+        }
+    }
+    for (const QString &afterId : op.afterOccurrenceIds) {
+        if (!currentIds.contains(afterId)) {
+            return conflict(QStringLiteral("Replaced queue rows were modified or removed by another edit"));
+        }
+    }
+
+    // Collect runtime-injected tracks added after the replacement so user undo never drops them.
+    QSet<QString> afterIdSet(op.afterOccurrenceIds.cbegin(), op.afterOccurrenceIds.cend());
+    QVector<Track> preservedInjections;
+    for (const Track &t : m_queue) {
+        if (m_runtimeInjectedOccurrences.contains(t.queueOccurrenceId) && !afterIdSet.contains(t.queueOccurrenceId)) {
+            preservedInjections.push_back(t);
+        }
+    }
+
+    const QVector<Track> currentQueueSnapshot = m_queue;
+    const QString currentOccSnapshot = curOccBefore;
+    const int currentIdxSnapshot = curIdxBefore;
+
+    QVector<Track> restored = op.beforeQueue;
+    QSet<QString> restoredIds;
+    restoredIds.reserve(restored.size() + preservedInjections.size() + 1);
+    for (const Track &t : restored) restoredIds.insert(t.queueOccurrenceId);
+
+    int newIndex = -1;
+    if (activePlayback) {
+        int activePos = -1;
+        for (int i = 0; i < restored.size(); ++i) {
+            if (restored.at(i).queueOccurrenceId == curOccBefore) {
+                activePos = i;
+                break;
+            }
+        }
+        if (activePos >= 0) {
+            newIndex = activePos;
+        } else {
+            // Active playing occurrence is not in the prior queue.
+            const bool activeChangedExternally = !op.afterCurrentOccurrenceId.isEmpty()
+                && curOccBefore != op.afterCurrentOccurrenceId;
+            if (policy == UndoPolicy::RefuseIfWouldRemoveActive || activeChangedExternally) {
+                return conflict(QStringLiteral("Undoing replacement conflicts with active playback policy"));
+            }
+            // Default policy: restore prior queue order/intent around active playback
+            // without stopping, seeking, restarting audio, or creating a new listen.
+            const Track activeTrack = m_queue.at(curIdxBefore);
+            const int insertAt = op.beforeCurrentIndex >= 0
+                ? std::clamp(op.beforeCurrentIndex, 0, static_cast<int>(restored.size()))
+                : 0;
+            restored.insert(insertAt, activeTrack);
+            restoredIds.insert(activeTrack.queueOccurrenceId);
+            newIndex = insertAt;
+        }
+    } else if (!op.beforeCurrentOccurrenceId.isEmpty()) {
+        for (int i = 0; i < restored.size(); ++i) {
+            if (restored.at(i).queueOccurrenceId == op.beforeCurrentOccurrenceId) {
+                newIndex = i;
+                break;
+            }
+        }
+    }
+
+    for (const Track &inj : preservedInjections) {
+        if (!restoredIds.contains(inj.queueOccurrenceId)) {
+            restored.push_back(inj);
+            restoredIds.insert(inj.queueOccurrenceId);
+        }
+    }
+
+    QStringList restoredIdList;
+    restoredIdList.reserve(restored.size());
+    for (const Track &t : restored) restoredIdList.push_back(t.queueOccurrenceId);
+
+    const quint64 newSeq = nextQueueOpSeq();
+    stampOccurrencesTouched(restoredIdList, newSeq);
+
+    m_queue = std::move(restored);
+    m_queueIndex = newIndex;
+    restorePlayNextBoundaryByOccurrence(op.playNextBoundaryBefore);
+
+    inverseOut = {};
+    inverseOut.kind = QueueUndoOp::Kind::Replace;
+    inverseOut.opSeq = newSeq;
+    inverseOut.actorId = key;
+    inverseOut.playNextBoundaryBefore = playNextBefore;
+    inverseOut.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
+    inverseOut.beforeQueue = currentQueueSnapshot;
+    inverseOut.beforeCurrentOccurrenceId = currentOccSnapshot;
+    inverseOut.beforeCurrentIndex = currentIdxSnapshot;
+    inverseOut.afterQueue = m_queue;
+    inverseOut.afterOccurrenceIds = restoredIdList;
+    inverseOut.afterCurrentOccurrenceId = currentOccurrenceId();
+    inverseOut.replaceIntent = op.replaceIntent;
+
     m_routeWait.reset();
     cancelPendingInjectedServiceStart();
-    resetShuffleState();
+    remapShuffleStateByOccurrence(oldOrder);
     ++m_queueRevision;
     prepareNext();
     emit queueChanged();
     emit playNextRangeChanged();
-    if (m_queueIndex >= 0 && m_queueIndex < m_queue.size()) {
-        const Track restoredCurrent = m_queue.at(m_queueIndex);
-        const bool sameActive = (!prevOccurrence.isEmpty() && restoredCurrent.queueOccurrenceId == prevOccurrence)
-            || (!prevPath.isEmpty() && restoredCurrent.path == prevPath);
-        if (sameActive) {
-            if (m_queueIndex != prevIndex) {
-                emit currentIndexChanged(m_queueIndex, /*userInitiated=*/false);
-            }
-        } else {
-            emit currentIndexChanged(m_queueIndex, /*userInitiated=*/false);
-            presentTrack(restoredCurrent);
-        }
-    } else if (!prevPath.isEmpty() || m_backend->hasSource()) {
-        ++m_playbackCommandGeneration;
-        m_currentTrack = {};
-        m_pendingStagedStartPath.clear();
-        disarmStopAfter(/*restoreGaplessPreparation=*/false);
-        m_backend->stop();
-        emit playbackCleared();
+    if (m_queueIndex >= 0 && m_queueIndex != curIdxBefore) {
+        emit currentIndexChanged(m_queueIndex, /*userInitiated=*/false);
+    }
+    recordQueueHistory(key, isRedo ? QStringLiteral("redo") : QStringLiteral("undo"), restoredIdList);
+    return {UndoStatus::Applied, {}, {}};
+}
+
+PlayerCore::UndoOutcome PlayerCore::undoQueueEditForActor(const QString &actorId, UndoPolicy policy)
+{
+    const QString key = normalizeActorId(actorId);
+    auto it = m_actorUndoStacks.find(key);
+    if (it == m_actorUndoStacks.end() || it->undoStack.isEmpty()) {
+        return {UndoStatus::Empty, QStringLiteral("undo-empty"), QStringLiteral("Nothing to undo")};
+    }
+    QueueUndoOp top = it->undoStack.last();
+    QueueUndoOp inverse;
+    const UndoOutcome outcome = applyUndoOp(key, top, /*isRedo=*/false, policy, inverse);
+    if (outcome.status != UndoStatus::Applied) {
+        // Conflict preserves the actor's stack intact (never silently pops or skips).
+        return outcome;
+    }
+    constexpr int kMaxQueueUndo = 64;
+    it->undoStack.removeLast();
+    it->redoStack.push_back(std::move(inverse));
+    if (it->redoStack.size() > kMaxQueueUndo) {
+        it->redoStack.removeFirst();
     }
     emit queueUndoStateChanged();
+    return outcome;
+}
+
+PlayerCore::UndoOutcome PlayerCore::redoQueueEditForActor(const QString &actorId, UndoPolicy policy)
+{
+    const QString key = normalizeActorId(actorId);
+    auto it = m_actorUndoStacks.find(key);
+    if (it == m_actorUndoStacks.end() || it->redoStack.isEmpty()) {
+        return {UndoStatus::Empty, QStringLiteral("redo-empty"), QStringLiteral("Nothing to redo")};
+    }
+    QueueUndoOp top = it->redoStack.last();
+    QueueUndoOp inverse;
+    const UndoOutcome outcome = applyUndoOp(key, top, /*isRedo=*/true, policy, inverse);
+    if (outcome.status != UndoStatus::Applied) {
+        return outcome;
+    }
+    constexpr int kMaxQueueUndo = 64;
+    it->redoStack.removeLast();
+    it->undoStack.push_back(std::move(inverse));
+    if (it->undoStack.size() > kMaxQueueUndo) {
+        it->undoStack.removeFirst();
+    }
+    emit queueUndoStateChanged();
+    return outcome;
 }
 
 bool PlayerCore::undoQueueEdit()
 {
-    if (m_queueUndoStack.isEmpty()) {
-        return false;
-    }
-    constexpr int kMaxQueueUndo = 64;
-    m_queueRedoStack.push_back({m_queue, m_queueIndex, m_playNextInsertIndex});
-    if (m_queueRedoStack.size() > kMaxQueueUndo) {
-        m_queueRedoStack.removeFirst();
-    }
-    const QueueEditSnapshot snapshot = m_queueUndoStack.takeLast();
-    restoreQueueEditSnapshot(snapshot);
-    return true;
+    return undoQueueEditForActor(defaultActorId()).status == UndoStatus::Applied;
 }
 
 bool PlayerCore::redoQueueEdit()
 {
-    if (m_queueRedoStack.isEmpty()) {
-        return false;
+    return redoQueueEditForActor(defaultActorId()).status == UndoStatus::Applied;
+}
+
+void PlayerCore::clearQueueUndoHistory()
+{
+    const bool hadState = !m_actorUndoStacks.isEmpty()
+        || !m_occurrenceLastTouchSeq.isEmpty()
+        || !m_runtimeInjectedOccurrences.isEmpty()
+        || !m_queueOperationHistory.isEmpty();
+    m_actorUndoStacks.clear();
+    m_occurrenceLastTouchSeq.clear();
+    m_runtimeInjectedOccurrences.clear();
+    m_queueOperationHistory.clear();
+    if (hadState) {
+        emit queueUndoStateChanged();
     }
-    constexpr int kMaxQueueUndo = 64;
-    m_queueUndoStack.push_back({m_queue, m_queueIndex, m_playNextInsertIndex});
-    if (m_queueUndoStack.size() > kMaxQueueUndo) {
-        m_queueUndoStack.removeFirst();
-    }
-    const QueueEditSnapshot snapshot = m_queueRedoStack.takeLast();
-    restoreQueueEditSnapshot(snapshot);
-    return true;
 }
 
 void PlayerCore::collapsePlayNext()
@@ -3304,47 +4089,174 @@ bool PlayerCore::applyRatingSync(const QString &path, int effectiveRating0To100)
     return currentUpdated;
 }
 
-void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNextInsertIndex)
+void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNextInsertIndex,
+                            QueueResetIntent intent, const QString &actorId, bool recordUndo)
 {
-    m_bootPrefetchEligible = false;
-    m_backend->stabilizeGaplessHandoff();
-    m_pendingDsdTakeover.active = false;
-    clearPlaybackStall();
-    cancelMediaResolution();
-    releaseBootPrefetch();
-    releasePreparedLease();
-    m_backend->prepareNext({});
+    const QVector<Track> beforeQueue = m_queue;
+    const QString beforeCurOcc = !currentOccurrenceId().isEmpty()
+        ? currentOccurrenceId()
+        : m_currentTrack.queueOccurrenceId;
+    const int beforeCurIndex = m_queueIndex;
+    const QString playNextBefore = playNextBoundaryOccurrenceId();
+
+    QVector<QString> oldOrder;
+    oldOrder.reserve(m_queue.size());
+    for (const Track &t : m_queue) oldOrder.push_back(t.queueOccurrenceId);
+
     QVector<Track> replacement;
     replacement.reserve(tracks.size());
+    QVector<bool> hadExplicitOccurrenceId;
+    hadExplicitOccurrenceId.reserve(tracks.size());
     QSet<QString> usedIds;
     usedIds.reserve(tracks.size());
     for (const Track &track : tracks) {
         if (!acceptTrack(track)) continue;
+        const bool hadExplicitId = !track.queueOccurrenceId.isEmpty();
         Track &row = replacement.emplaceBack(track);
         while (row.queueOccurrenceId.isEmpty() || usedIds.contains(row.queueOccurrenceId))
             row.queueOccurrenceId = QString::fromStdString(muzaiten::musicdata::TypeId::mint("occurrence").format());
         usedIds.insert(row.queueOccurrenceId);
+        hadExplicitOccurrenceId.push_back(hadExplicitId);
     }
+
+    int targetIndex = -1;
+    if (intent == QueueResetIntent::DerivedEdit && !beforeCurOcc.isEmpty()) {
+        if (index >= 0 && index < replacement.size()
+            && replacement.at(index).queueOccurrenceId == beforeCurOcc) {
+            targetIndex = index;
+        } else {
+            for (int i = 0; i < replacement.size(); ++i) {
+                if (replacement.at(i).queueOccurrenceId == beforeCurOcc) {
+                    targetIndex = i;
+                    break;
+                }
+            }
+        }
+    } else {
+        targetIndex = std::clamp(index, -1, static_cast<int>(replacement.size()) - 1);
+    }
+
+    const bool activeOccurrenceRetained = !beforeCurOcc.isEmpty()
+        && targetIndex >= 0 && targetIndex < replacement.size()
+        && replacement.at(targetIndex).queueOccurrenceId == beforeCurOcc;
+    const bool preserveActive = intent == QueueResetIntent::DerivedEdit && activeOccurrenceRetained;
+
+    // Determine whether the prepared successor also survives untouched so we can
+    // keep active resolution, boot prefetch, prepared lease, and gapless handoff intact.
+    int preservedPreparedIndex = -1;
+    bool preservePrepared = false;
+    if (preserveActive && m_preparedContext) {
+        if (!m_preparedOccurrenceId.isEmpty()) {
+            for (int i = 0; i < replacement.size(); ++i) {
+                if (replacement.at(i).queueOccurrenceId == m_preparedOccurrenceId) {
+                    preservedPreparedIndex = i;
+                    break;
+                }
+            }
+            if (preservedPreparedIndex >= 0 && preservedPreparedIndex != targetIndex) {
+                if (m_shuffleMode == ShuffleMode::Off || (m_radioActive && m_radioTracks)) {
+                    const int expectedNext = (targetIndex + 1 < replacement.size())
+                        ? targetIndex + 1
+                        : (m_repeatMode == RepeatMode::All && !replacement.isEmpty() ? 0 : -1);
+                    preservePrepared = (preservedPreparedIndex == expectedNext);
+                } else {
+                    preservePrepared = true;
+                }
+            }
+        } else if (!m_preparedNext.injected.path.isEmpty()) {
+            const bool dup = std::ranges::any_of(replacement, [this](const Track &t) {
+                return t.path == m_preparedNext.injected.path;
+            });
+            preservePrepared = !dup;
+        }
+    }
+
+    if (!preserveActive) {
+        m_bootPrefetchEligible = false;
+        m_backend->stabilizeGaplessHandoff();
+        m_pendingDsdTakeover.active = false;
+        clearPlaybackStall();
+        cancelMediaResolution();
+        releaseBootPrefetch();
+        releasePreparedLease();
+        m_backendGaplessCleared = true;
+        m_backend->prepareNext({});
+    } else if (!preservePrepared) {
+        m_backend->stabilizeGaplessHandoff();
+        releasePreparedLease();
+        m_backendGaplessCleared = true;
+        m_backend->prepareNext({});
+    }
+
     m_queue = std::move(replacement);
-    m_preparedNext = {};
-    m_preparedContext.reset();
-    m_preparedOccurrenceId.clear();
-    m_queueIndex = std::clamp(index, -1, static_cast<int>(m_queue.size()) - 1);
-    m_playNextInsertIndex = m_queue.isEmpty() || m_queueIndex < 0
-        ? -1
-        : std::clamp(playNextInsertIndex, m_queueIndex + 1, static_cast<int>(m_queue.size()));
-    resetShuffleState();
-    if (m_queueIndex < 0 || m_queueIndex >= m_queue.size()
-        || m_queue.at(m_queueIndex).path != m_currentTrack.path
-        || m_pendingStagedStartPath != m_currentTrack.path) {
+    m_queueIndex = targetIndex;
+    if (playNextInsertIndex >= 0) {
+        m_playNextInsertIndex = m_queue.isEmpty() || m_queueIndex < 0
+            ? -1
+            : std::clamp(playNextInsertIndex, m_queueIndex + 1, static_cast<int>(m_queue.size()));
+    } else if (preserveActive) {
+        restorePlayNextBoundaryByOccurrence(playNextBefore);
+    } else {
+        m_playNextInsertIndex = m_queue.isEmpty() || m_queueIndex < 0
+            ? -1
+            : std::clamp(playNextInsertIndex, m_queueIndex + 1, static_cast<int>(m_queue.size()));
+    }
+
+    if (preservePrepared) {
+        if (!m_preparedOccurrenceId.isEmpty()) {
+            m_preparedNext.index = preservedPreparedIndex;
+        }
+        remapShuffleStateByOccurrence(oldOrder);
+        m_preparedContext = decisionContext();
+    } else {
+        m_preparedNext = {};
+        m_preparedContext.reset();
+        m_preparedOccurrenceId.clear();
+        if (preserveActive) {
+            remapShuffleStateByOccurrence(oldOrder);
+        } else {
+            resetShuffleState();
+        }
+    }
+
+    const bool stagedRowPreserved = activeOccurrenceRetained
+        || (intent == QueueResetIntent::IntentionalReplace
+            && m_queueIndex >= 0 && m_queueIndex < m_queue.size()
+            && !hadExplicitOccurrenceId.at(m_queueIndex)
+            && m_queue.at(m_queueIndex).path == m_currentTrack.path);
+    if (!stagedRowPreserved || m_pendingStagedStartPath != m_currentTrack.path) {
         m_pendingStagedStartPath.clear();
     }
     ++m_queueRevision;
-    ++m_queueResetGeneration;
-    if (!m_queueUndoStack.isEmpty() || !m_queueRedoStack.isEmpty()) {
-        m_queueUndoStack.clear();
-        m_queueRedoStack.clear();
-        emit queueUndoStateChanged();
+    if (!preserveActive) {
+        ++m_queueResetGeneration;
+    }
+
+    QStringList afterIds;
+    afterIds.reserve(m_queue.size());
+    for (const Track &t : m_queue) afterIds.push_back(t.queueOccurrenceId);
+    const quint64 seq = nextQueueOpSeq();
+    stampOccurrencesTouched(afterIds, seq);
+
+    if (recordUndo && !m_suppressQueueUndo) {
+        QueueUndoOp op;
+        op.kind = QueueUndoOp::Kind::Replace;
+        op.opSeq = seq;
+        op.actorId = normalizeActorId(actorId);
+        op.playNextBoundaryBefore = playNextBefore;
+        op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
+        op.beforeQueue = beforeQueue;
+        op.beforeCurrentOccurrenceId = beforeCurOcc;
+        op.beforeCurrentIndex = beforeCurIndex;
+        op.afterQueue = m_queue;
+        op.afterOccurrenceIds = afterIds;
+        op.afterCurrentOccurrenceId = currentOccurrenceId();
+        op.replaceIntent = intent;
+        pushActorUndoOp(actorId, std::move(op));
+        recordQueueHistory(actorId,
+                           intent == QueueResetIntent::DerivedEdit ? QStringLiteral("replace-derived")
+                                                                   : QStringLiteral("replace"),
+                           afterIds);
     }
     emit queueReset();
 }
@@ -3483,6 +4395,7 @@ void PlayerCore::prepareNext()
         if (m_mediaResolver && pending) m_mediaResolver->cancel(pending);
         const quint64 generation = ++m_prepareNextGeneration;
         m_preparedSourceGeneration = generation;
+        m_backendGaplessCleared = true;
         m_backend->setGaplessStopPending(true);
         if (generation != m_prepareNextGeneration) {
             return;
@@ -3499,6 +4412,7 @@ void PlayerCore::prepareNext()
         m_preparedContext.reset();
         m_preparedOccurrenceId.clear();
         m_preparedSource = {};
+        m_backendGaplessCleared = true;
         m_backend->setGaplessStopPending(stopGapless);
         if (generation != m_prepareNextGeneration) {
             return;
@@ -3506,8 +4420,63 @@ void PlayerCore::prepareNext()
         m_backend->prepareNext({});
         return;
     }
+
+    // Preserve an existing prepared advance (including positive shuffle pull
+    // roll outcome, prepared lease, and armed gapless handoff) when the
+    // narrowed decision context has not changed.
+    std::optional<AutoNext> reusedTarget;
+    if (!stopGapless && m_preparedContext && *m_preparedContext == decisionContext()) {
+        if (!m_preparedNext.injected.path.isEmpty()) {
+            if (isInjectedPullPlayable(m_preparedNext)) {
+                return;
+            }
+            // The prepared pull candidate became unplayable or was duplicated in
+            // the queue: preserve the positive pull roll outcome and pick a fresh
+            // candidate via ShufflePull::ForcePull without re-rolling.
+            const quint64 beforeRepick = m_prepareNextGeneration;
+            const AutoNext repicked = decideAutoNext(ShufflePull::ForcePull);
+            if (m_prepareNextGeneration != beforeRepick) {
+                return;
+            }
+            reusedTarget = repicked;
+        } else if (m_preparedNext.index >= 0 && m_preparedNext.index < m_queue.size()
+                   && !m_preparedOccurrenceId.isEmpty()
+                   && m_queue.at(m_preparedNext.index).queueOccurrenceId == m_preparedOccurrenceId) {
+            const Track &candidate = m_queue.at(m_preparedNext.index);
+            if (candidate.hasServiceSource()) {
+                if (!m_preparedLeaseInvalidated
+                    && (sourceUsable(m_preparedSource) || m_prepareResolveRequest != 0)) {
+                    if (m_backendGaplessCleared) {
+                        m_backend->setGaplessStopPending(false);
+                        m_backendGaplessCleared = false;
+                    }
+                    return;
+                }
+                if (!m_currentFirstAudioRendered) {
+                    return;
+                }
+                reusedTarget = m_preparedNext;
+            } else if (!isDsdTrack(m_currentTrack) && !isDsdTrack(candidate)) {
+                const QString nextPath = resolvePath(candidate);
+                const QUrl expectedUrl = nextPath.isEmpty() ? QUrl() : QUrl::fromLocalFile(nextPath);
+                if (m_preparedSource.url == expectedUrl) {
+                    if (m_backendGaplessCleared && !expectedUrl.isEmpty()) {
+                        m_backend->setGaplessStopPending(false);
+                        m_backend->setSourceIdentity(candidate.path, m_preparedSource.url);
+                        m_backend->prepareNext(expectedUrl);
+                        m_backendGaplessCleared = false;
+                    }
+                    return;
+                }
+                reusedTarget = m_preparedNext;
+            } else {
+                return;
+            }
+        }
+    }
+
     const quint64 beforeDecide = m_prepareNextGeneration;
-    const AutoNext target = decideAutoNext();
+    const AutoNext target = reusedTarget ? *reusedTarget : decideAutoNext();
     if (m_prepareNextGeneration != beforeDecide) {
         return;
     }
@@ -3529,7 +4498,6 @@ void PlayerCore::prepareNext()
     releasePreparedLease();
     const quint64 generation = ++m_prepareNextGeneration;
     m_preparedNext = target;
-    m_preparedContext = decisionContext();
     m_preparedOccurrenceId.clear();
     m_preparedSource = {};
     // Only an in-queue follow-up can be gaplessly preloaded; injections (and
@@ -3537,6 +4505,8 @@ void PlayerCore::prepareNext()
     // stays a proposal the owner may still decline at the boundary, which a
     // backend already playing it could not honour.
     if (!gapless || isDsdTrack(m_currentTrack) || isDsdTrack(candidate)) {
+        m_preparedContext = decisionContext();
+        m_backendGaplessCleared = true;
         m_backend->setGaplessStopPending(stopGapless);
         if (generation != m_prepareNextGeneration) {
             return;
@@ -3546,12 +4516,14 @@ void PlayerCore::prepareNext()
     }
     m_preparedOccurrenceId = candidate.queueOccurrenceId;
     m_preparedSourceGeneration = generation;
+    m_preparedContext = decisionContext();
     const QString nextPath = candidate.hasServiceSource() ? QString() : resolvePath(candidate);
     m_backend->setGaplessStopPending(stopGapless);
     if (generation != m_prepareNextGeneration) {
         return;
     }
     if (!stopGapless && candidate.hasServiceSource()) {
+        m_backendGaplessCleared = true;
         m_backend->prepareNext({});
         if (!m_currentFirstAudioRendered) return;
         if (!m_mediaResolver) return;
@@ -3614,9 +4586,11 @@ void PlayerCore::prepareNext()
     }
     m_preparedSource = localSource(nextPath.isEmpty() ? QUrl() : QUrl::fromLocalFile(nextPath));
     m_backend->setSourceIdentity(candidate.path, m_preparedSource.url);
-    m_backend->prepareNext(stopGapless || nextPath.isEmpty()
-                                ? QUrl()
-                                : QUrl::fromLocalFile(nextPath));
+    const QUrl preparedUrl = stopGapless || nextPath.isEmpty()
+        ? QUrl()
+        : QUrl::fromLocalFile(nextPath);
+    m_backendGaplessCleared = preparedUrl.isEmpty();
+    m_backend->prepareNext(preparedUrl);
 }
 
 void PlayerCore::collapsePlayNextIfStale()
@@ -3781,6 +4755,38 @@ void PlayerCore::setRadioActive(bool active)
     emit radioActiveChanged(m_radioActive);
 }
 
+QString PlayerCore::effectiveNextOccurrenceId() const
+{
+    if (m_queueIndex < 0 || m_queueIndex >= m_queue.size()) {
+        return {};
+    }
+    if (m_shuffleMode != ShuffleMode::Off && !m_shuffleForward.isEmpty()) {
+        const int idx = std::clamp(m_shuffleForward.last(), 0, static_cast<int>(m_queue.size()) - 1);
+        return m_queue.at(idx).queueOccurrenceId;
+    }
+    if ((m_radioActive && m_radioTracks) || m_shuffleMode == ShuffleMode::Off) {
+        if (m_queueIndex + 1 < m_queue.size()) {
+            return m_queue.at(m_queueIndex + 1).queueOccurrenceId;
+        }
+        if (!(m_radioActive && m_radioTracks) && m_repeatMode == RepeatMode::All && !m_queue.isEmpty()) {
+            return m_queue.at(0).queueOccurrenceId;
+        }
+        return {};
+    }
+    if (!m_preparedOccurrenceId.isEmpty()) {
+        if (m_preparedNext.index >= 0 && m_preparedNext.index < m_queue.size()
+            && m_preparedNext.index != m_queueIndex
+            && m_queue.at(m_preparedNext.index).queueOccurrenceId == m_preparedOccurrenceId) {
+            return m_preparedOccurrenceId;
+        }
+        const int idx = indexOfOccurrence(m_preparedOccurrenceId);
+        if (idx >= 0 && idx != m_queueIndex) {
+            return m_preparedOccurrenceId;
+        }
+    }
+    return {};
+}
+
 PlayerCore::DecisionContext PlayerCore::decisionContext() const
 {
     const bool radioHandled = m_radioActive && m_preparedNext.radioDecided;
@@ -3790,8 +4796,32 @@ PlayerCore::DecisionContext PlayerCore::decisionContext() const
         ? m_libraryShufflePercent : 0;
     const int effectiveRadioPercent = (!radioHandled && m_shuffleMode == ShuffleMode::Radio)
         ? m_radioShufflePercent : 0;
-    return {m_queueIndex, m_queueRevision, m_shuffleMode, effectiveLibraryPercent,
-            effectiveRadioPercent, effectiveRadioActive, !m_shuffleForward.isEmpty()};
+    return {
+        currentOccurrenceId(),
+        effectiveNextOccurrenceId(),
+        playNextBoundaryOccurrenceId(),
+        m_shufflePoolVersion,
+        m_shuffleMode,
+        effectiveLibraryPercent,
+        effectiveRadioPercent,
+        effectiveRadioActive,
+        !m_shuffleForward.isEmpty(),
+        m_repeatMode,
+    };
+}
+
+bool PlayerCore::isInjectedPullPlayable(const AutoNext &prepared) const
+{
+    if (prepared.injected.path.isEmpty()) {
+        return false;
+    }
+    const bool resolvable = prepared.injected.hasServiceSource()
+        ? (m_mediaResolver != nullptr && (m_mediaResolver->trackRoute(prepared.injected).has_value()
+                                          || MediaRef::fromUri(prepared.injected.path).has_value()))
+        : !resolvePath(prepared.injected).isEmpty();
+    return resolvable && std::ranges::none_of(m_queue, [&prepared](const Track &track) {
+        return track.path == prepared.injected.path;
+    });
 }
 
 PlayerCore::AutoNext PlayerCore::decideAutoNext(ShufflePull pull)
@@ -3825,11 +4855,12 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext(ShufflePull pull)
             return {-1, picks.first(), /*radioPick=*/true, /*radioDecided=*/true};
         }
     }
-    // Library-wide shuffle: with the configured probability, pull a fresh track
-    // from the whole library instead of advancing within the queue.
-    if (pull == ShufflePull::Roll && m_shuffleMode == ShuffleMode::Library && m_randomTracks
+    // Library-wide shuffle: with the configured probability (or ForcePull when
+    // re-picking a candidate after a positive roll), pull a fresh track from
+    // the whole library instead of advancing within the queue.
+    if (pull != ShufflePull::Skip && m_shuffleMode == ShuffleMode::Library && m_randomTracks
         && m_libraryShufflePercent > 0) {
-        if (m_random.bounded(100) < m_libraryShufflePercent) {
+        if (pull == ShufflePull::ForcePull || m_random.bounded(100) < m_libraryShufflePercent) {
             QSet<QString> exclude = m_transientExcludePaths;
             exclude.reserve(m_queue.size() + m_transientExcludePaths.size());
             for (const Track &track : m_queue) {
@@ -3844,9 +4875,9 @@ PlayerCore::AutoNext PlayerCore::decideAutoNext(ShufflePull pull)
     // Ambient Radio shuffle: same queue-vs-library semantics as Library shuffle,
     // but taste-aware pulls use the radio provider. Explicit Start Radio is
     // handled above by m_radioActive and always takes precedence.
-    if (pull == ShufflePull::Roll && m_shuffleMode == ShuffleMode::Radio && m_radioTracks
+    if (pull != ShufflePull::Skip && m_shuffleMode == ShuffleMode::Radio && m_radioTracks
         && m_radioShufflePercent > 0) {
-        if (m_random.bounded(100) < m_radioShufflePercent) {
+        if (pull == ShufflePull::ForcePull || m_random.bounded(100) < m_radioShufflePercent) {
             QSet<QString> exclude = m_transientExcludePaths;
             exclude.reserve(m_queue.size() + m_transientExcludePaths.size());
             for (const Track &track : m_queue) {
@@ -3884,14 +4915,9 @@ PlayerCore::AutoNext PlayerCore::boundaryAutoNext()
     if (prepared.injected.path.isEmpty()) {
         return validatedRadioAutoNext(decideAutoNext(ShufflePull::Skip));
     }
-    const bool pullPlayable = (prepared.injected.hasServiceSource()
-            ? (m_mediaResolver != nullptr && (m_mediaResolver->trackRoute(prepared.injected).has_value()
-                                              || MediaRef::fromUri(prepared.injected.path).has_value()))
-            : !resolvePath(prepared.injected).isEmpty())
-        && std::ranges::none_of(m_queue, [&prepared](const Track &track) {
-               return track.path == prepared.injected.path;
-           });
-    return validatedRadioAutoNext(pullPlayable ? prepared : decideAutoNext());
+    return validatedRadioAutoNext(isInjectedPullPlayable(prepared)
+                                      ? prepared
+                                      : decideAutoNext(ShufflePull::ForcePull));
 }
 
 PlayerCore::AutoNext PlayerCore::validatedRadioAutoNext(AutoNext next)
@@ -3946,6 +4972,7 @@ void PlayerCore::commitInjectedLocalTrack(const Track &track, const QString &pla
     const Track occurrence = queueOccurrence(track, m_queue);
     emit aboutToInjectLibraryTrack(track);
     m_queue.push_back(occurrence);
+    m_runtimeInjectedOccurrences.insert(occurrence.queueOccurrenceId);
     if (recordHistory) {
         pushHistory(m_queueIndex);
         m_shuffleForward.clear();
@@ -4308,6 +5335,7 @@ PlayerCore::InjectedAdmission PlayerCore::commitInjectedServiceTrack(
     m_transientExcludePaths.clear();
     emit aboutToInjectLibraryTrack(pending.occurrence);
     m_queue.push_back(pending.occurrence);
+    m_runtimeInjectedOccurrences.insert(pending.occurrence.queueOccurrenceId);
     if (pending.recordHistory) {
         pushHistory(m_queueIndex);
         m_shuffleForward.clear();
@@ -4570,9 +5598,53 @@ void PlayerCore::resetShuffleState()
     m_shuffleHistory.clear();
     m_shuffleForward.clear();
     m_shuffleVisited.clear();
+    ++m_shufflePoolVersion;
     if (m_queueIndex >= 0 && m_queueIndex < m_queue.size()) {
         m_shuffleVisited.insert(m_queueIndex);
     }
+}
+
+void PlayerCore::remapShuffleStateByOccurrence(const QVector<QString> &oldOrder)
+{
+    QHash<QString, int> newIndexByOcc;
+    newIndexByOcc.reserve(m_queue.size());
+    for (int i = 0; i < m_queue.size(); ++i) {
+        newIndexByOcc.insert(m_queue.at(i).queueOccurrenceId, i);
+    }
+    if (!m_preparedOccurrenceId.isEmpty()) {
+        m_preparedNext.index = newIndexByOcc.value(m_preparedOccurrenceId, -1);
+    }
+    QSet<int> remappedVisited;
+    for (int oldIdx : m_shuffleVisited) {
+        if (oldIdx >= 0 && oldIdx < oldOrder.size()) {
+            const auto it = newIndexByOcc.constFind(oldOrder.at(oldIdx));
+            if (it != newIndexByOcc.cend()) remappedVisited.insert(it.value());
+        }
+    }
+    if (m_queueIndex >= 0 && m_queueIndex < m_queue.size()) {
+        remappedVisited.insert(m_queueIndex);
+    }
+    m_shuffleVisited = std::move(remappedVisited);
+
+    QVector<int> remappedHistory;
+    remappedHistory.reserve(m_shuffleHistory.size());
+    for (int oldIdx : m_shuffleHistory) {
+        if (oldIdx >= 0 && oldIdx < oldOrder.size()) {
+            const auto it = newIndexByOcc.constFind(oldOrder.at(oldIdx));
+            if (it != newIndexByOcc.cend()) remappedHistory.push_back(it.value());
+        }
+    }
+    m_shuffleHistory = std::move(remappedHistory);
+
+    QVector<int> remappedForward;
+    remappedForward.reserve(m_shuffleForward.size());
+    for (int oldIdx : m_shuffleForward) {
+        if (oldIdx >= 0 && oldIdx < oldOrder.size()) {
+            const auto it = newIndexByOcc.constFind(oldOrder.at(oldIdx));
+            if (it != newIndexByOcc.cend()) remappedForward.push_back(it.value());
+        }
+    }
+    m_shuffleForward = std::move(remappedForward);
 }
 
 void PlayerCore::stageExistingAutoNext(const AutoNext &next)

@@ -1,9 +1,20 @@
 #pragma once
 
+#include "core/RuntimeIdentity.h"
 #include "extensions/ServiceRouting.h"
 #include "runtime/PlayerSnapshot.h"
+#include <QByteArray>
 #include <QJsonObject>
 #include <optional>
+
+struct CommandEnvelope {
+    QString actorId;
+    QString storeGeneration;
+    quint64 incarnation = 0;
+    quint64 commandId = 0;
+    QByteArray payloadHash{};
+    std::optional<qint64> notAfterMs{};
+};
 
 struct CoreCommand {
     enum class Kind {
@@ -12,7 +23,9 @@ struct CoreCommand {
         SetRadioShufflePercent, SetRadioActive, PlayAt, AppendAndPlay,
         PlayTracksNext, AppendTracks, InjectTracks, InsertTracksAt, MoveRows, RemoveRows,
         DeduplicateQueue, UndoQueueEdit, RedoQueueEdit,
-        ClearKeepingCurrent, ClearAll, CollapsePlayNext, ResetQueue, ReplaceAndPlay, PresentTrack,
+        ClearKeepingCurrent, ClearAll, CollapsePlayNext, ResetQueue, ReplaceAndPlay,
+        ReplaceQueueAbsolute, ReplaceQueueDerived, ApplyPlaylistDiff, RestorePlaylistRevision,
+        PresentTrack,
         PatchTracks, MarkMissing, UpdateRating, ApplyRatingSync, PrepareNext,
         ArmStopAfterMinutes, ArmStopAfterDuration, ArmStopAfterCompletions,
         CancelStopAfter, ResolveDsdTakeover, SetPendingDsdResumePosition,
@@ -21,9 +34,15 @@ struct CoreCommand {
         SetRadioBatchSize, SetRadioRefillThreshold, SetRadioAnchorMode,
         SetRadioAdventurous, ShowWindow, ReleaseWindow, Quit
     };
+    enum class MoveTargetKind { Index, AfterOccurrence, BeforeStart };
     Kind kind = Kind::Play;
+    CommandEnvelope envelope{};
+    QString storeGeneration{};
     RowRef row{};
     QVector<RowRef> rows{};
+    MoveTargetKind moveTargetKind = MoveTargetKind::Index;
+    QString afterOccurrenceId{};
+    QString afterOccurrenceGeneration{};
     QVector<Track> tracks{};
     QStringList paths{};
     QString text{};
@@ -39,6 +58,11 @@ struct CoreCommand {
     bool startPaused = false;
     bool explicitJump = false;
     bool userInitiated = true;
+    PlayerCore::QueueResetIntent resetIntent = PlayerCore::QueueResetIntent::IntentionalReplace;
+    std::optional<Async::Revision> expectedQueueRevision{};
+    std::optional<Async::Revision> expectedPlaylistRevision{};
+    PlayerCore::UndoPolicy undoPolicy = PlayerCore::UndoPolicy::PreserveActiveAround;
+    bool recordUndo = true;
     PlaybackProfile profile{};
 };
 
@@ -47,5 +71,8 @@ struct CommandReply {
     Async::Revision revision = 0;
     Async::Status status = Async::Status::Failed;
     Async::Error error{};
+    bool deduplicated = false;
+    quint64 incarnation = 0;
+    QString actorId{};
 };
 Q_DECLARE_METATYPE(CommandReply)

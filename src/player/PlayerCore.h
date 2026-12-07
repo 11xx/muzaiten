@@ -82,6 +82,36 @@ public:
 
     enum class StopAfterMode { None, Deadline, NaturalCompletions };
 
+    enum class QueueResetIntent {
+        IntentionalReplace,
+        DerivedEdit,
+    };
+
+    enum class UndoStatus {
+        Applied,
+        Empty,
+        Conflict,
+    };
+
+    enum class UndoPolicy {
+        PreserveActiveAround,
+        RefuseIfWouldRemoveActive,
+    };
+
+    struct UndoOutcome {
+        UndoStatus status = UndoStatus::Empty;
+        QString errorCode;
+        QString errorMessage;
+    };
+
+    struct QueueHistoryEntry {
+        quint64 seq = 0;
+        qint64 timestampMs = 0;
+        QString actorId;
+        QString operation;
+        QStringList occurrenceIds;
+    };
+
     struct StopAfterStatus {
         StopAfterMode mode = StopAfterMode::None;
         qint64 remainingMs = 0;
@@ -100,6 +130,12 @@ public:
     void setClock(std::function<qint64()> clock) { m_clock = std::move(clock); }
     quint64 playbackSessionGeneration() const { return m_playbackSessionGeneration; }
     QString currentOccurrenceId() const;
+    QString playNextBoundaryOccurrenceId() const;
+    int indexOfOccurrence(const QString &occurrenceId) const;
+    QString preparedOccurrenceId() const { return m_preparedOccurrenceId; }
+    const PlayableSource &preparedSource() const { return m_preparedSource; }
+    bool hasArmedServiceHandoff() const { return m_serviceHandoff.has_value(); }
+    static QString defaultActorId() { return QStringLiteral("default"); }
     QString playbackStallReason() const;
     QString playbackErrorCode() const;
     QString playbackErrorMessage() const;
@@ -198,9 +234,9 @@ public:
     void backfillCurrentTrackDuration(qint64 durationMs);
 
     // -- queue mutation ------------------------------------------------------
-    void appendAndPlay(const Track &track);
-    void playTracksNext(const QVector<Track> &tracks);
-    void appendTracks(const QVector<Track> &tracks);
+    void appendAndPlay(const Track &track, const QString &actorId = {});
+    void playTracksNext(const QVector<Track> &tracks, const QString &actorId = {});
+    void appendTracks(const QVector<Track> &tracks, const QString &actorId = {});
     void restoreEnqueuedTracks(const QVector<std::pair<qsizetype, Track>> &placements);
     // Radio's batch-append path: appends each track through the SAME
     // aboutToInjectLibraryTrack signal a single JIT pick uses, one emission per
@@ -210,18 +246,26 @@ public:
     // (see MainWindow::prepareQueueForTrackAddition) -- exactly what a batch of
     // radio picks must NOT do, since they were never part of that playlist.
     void injectTracks(const QVector<Track> &tracks);
-    void insertTracksAt(int destinationRow, const QVector<Track> &tracks);
-    void moveRows(const QVector<int> &rows, int destinationRow);
-    void removeRows(const QVector<int> &rows);
-    int deduplicateQueue();
+    void insertTracksAt(int destinationRow, const QVector<Track> &tracks, const QString &actorId = {});
+    void moveRows(const QVector<int> &rows, int destinationRow, const QString &actorId = {});
+    void removeRows(const QVector<int> &rows, const QString &actorId = {});
+    int deduplicateQueue(const QString &actorId = {});
+    UndoOutcome undoQueueEditForActor(const QString &actorId,
+                                      UndoPolicy policy = UndoPolicy::PreserveActiveAround);
+    UndoOutcome redoQueueEditForActor(const QString &actorId,
+                                      UndoPolicy policy = UndoPolicy::PreserveActiveAround);
     bool undoQueueEdit();
     bool redoQueueEdit();
-    bool canUndoQueueEdit() const { return !m_queueUndoStack.isEmpty(); }
-    bool canRedoQueueEdit() const { return !m_queueRedoStack.isEmpty(); }
+    bool canUndoQueueEdit(const QString &actorId = {}) const;
+    bool canRedoQueueEdit(const QString &actorId = {}) const;
+    int undoDepthForActor(const QString &actorId) const;
+    int redoDepthForActor(const QString &actorId) const;
+    void clearQueueUndoHistory();
+    QVector<QueueHistoryEntry> queueOperationHistory() const { return m_queueOperationHistory; }
     // Queue clearing; user confirmation and snapshot/backlog policy stay with
     // the caller.
-    void clearKeepingCurrent();
-    void clearAll();
+    void clearKeepingCurrent(const QString &actorId = {});
+    void clearAll(const QString &actorId = {});
     void collapsePlayNext();
     void patchTracksFromMetadata(const QVector<Track> &tracks);
     bool mergeExtensionTrackMetadata(const QVector<Track> &updates);
@@ -235,9 +279,12 @@ public:
     bool applyRatingSync(const QString &path, int effectiveRating0To100);
 
     // -- restore / snapshot support ----------------------------------------
-    // Replaces the queue triple without touching playback and without signals;
-    // restore/adopt paths drive their own follow-up.
-    void resetQueue(const QVector<Track> &tracks, int index = -1, int playNextInsertIndex = -1);
+    // Replaces the queue triple. IntentionalReplace clears/rebuilds preparation
+    // when the active occurrence is excluded; DerivedEdit matches the active
+    // row strictly by queueOccurrenceId and preserves untouched preparation.
+    void resetQueue(const QVector<Track> &tracks, int index = -1, int playNextInsertIndex = -1,
+                    QueueResetIntent intent = QueueResetIntent::IntentionalReplace,
+                    const QString &actorId = {}, bool recordUndo = false);
     // Re-presents a track as current without starting playback.
     void presentTrack(const Track &track);
     void armBootPrefetchForRestoredCurrent();
@@ -312,22 +359,27 @@ private:
         bool radioPick = false;
         bool radioDecided = false;
     };
-    // What an advance was decided under. A prepared advance is the boundary's
-    // only while the player still matches the context it was decided in.
+    // What an advance was decided under. Narrowed to the advance decision's
+    // actual read set so unrelated tail edits never force re-rolls or teardown.
     struct DecisionContext {
-        int queueIndex = -1;
-        quint64 queueRevision = 0;
+        QString currentOccurrenceId;
+        QString nextOccurrenceId;
+        QString playNextBoundaryOccurrenceId;
+        quint64 shufflePoolVersion = 0;
         ShuffleMode shuffleMode = ShuffleMode::Off;
         int libraryShufflePercent = 0;
         int radioShufflePercent = 0;
         bool radioActive = false;
         bool retracing = false;
+        RepeatMode repeatMode = RepeatMode::Off;
         bool operator==(const DecisionContext &) const = default;
     };
     DecisionContext decisionContext() const;
-    // Whether an advance rolls the Library or Radio shuffle pull chance, or
-    // keeps to the queue because the step's roll already came up empty.
-    enum class ShufflePull { Roll, Skip };
+    QString effectiveNextOccurrenceId() const;
+    // Whether an advance rolls the Library or Radio shuffle pull chance, keeps
+    // to the queue because the roll came up empty, or keeps a positive roll
+    // outcome while picking a fresh candidate.
+    enum class ShufflePull { Roll, Skip, ForcePull };
     AutoNext decideAutoNext(ShufflePull pull = ShufflePull::Roll);
     // The advance a track boundary makes. While the advance prepared for it
     // still applies, its pull plays, and a prepared advance without a pull
@@ -387,6 +439,8 @@ private:
     // adding the row we left as the immediate Previous target.
     void refreshShuffleForManualPick(int previousIndex, int selectedIndex);
     void resetShuffleState();
+    void remapShuffleStateByOccurrence(const QVector<QString> &oldOrder);
+    bool isInjectedPullPlayable(const AutoNext &prepared) const;
 
     struct ServiceStart {
         bool notifyScrobbler;
@@ -460,13 +514,59 @@ private:
                             PlaybackSessionEvent::EndReason endReason = PlaybackSessionEvent::EndReason::Natural);
     QString resolvePath(const Track &track) const;
     bool acceptTrack(const Track &track) const;
-    struct QueueEditSnapshot {
-        QVector<Track> queue;
-        int queueIndex = -1;
-        int playNextInsertIndex = -1;
+    struct QueueUndoOp {
+        enum class Kind { Insert, Remove, Move, Replace };
+        struct AnchoredTrack {
+            Track track;
+            QString prevOriginalOccId;
+            QString prevSurvivingOccId;
+            QString nextSurvivingOccId;
+            bool wasCurrent = false;
+        };
+        struct MovedOccurrence {
+            QString occurrenceId;
+            QString prevOriginalOccId;
+            QString prevSurvivingOccId;
+            QString nextSurvivingOccId;
+        };
+        Kind kind = Kind::Insert;
+        quint64 opSeq = 0;
+        QString actorId;
+        QString playNextBoundaryBefore;
+        QString playNextBoundaryAfter;
+        // Insert
+        QVector<Track> insertedTracks;
+        QString insertPrevAnchorOccId;
+        QString insertNextAnchorOccId;
+        bool insertWasPlayNext = false;
+        // Remove
+        QVector<AnchoredTrack> removedItems;
+        // Move
+        QVector<MovedOccurrence> movedItems;
+        QString moveAfterAnchorOccId;
+        bool moveBeforeStart = false;
+        // Replace
+        QVector<Track> beforeQueue;
+        QString beforeCurrentOccurrenceId;
+        int beforeCurrentIndex = -1;
+        QVector<Track> afterQueue;
+        QVector<QString> afterOccurrenceIds;
+        QString afterCurrentOccurrenceId;
+        QueueResetIntent replaceIntent = QueueResetIntent::IntentionalReplace;
     };
-    void pushQueueUndoSnapshot();
-    void restoreQueueEditSnapshot(const QueueEditSnapshot &snapshot);
+    struct ActorUndoStacks {
+        QVector<QueueUndoOp> undoStack;
+        QVector<QueueUndoOp> redoStack;
+    };
+    static QString normalizeActorId(const QString &actorId);
+    quint64 nextQueueOpSeq() { return ++m_queueOpSeq; }
+    void stampOccurrencesTouched(const QStringList &occurrenceIds, quint64 opSeq);
+    void pushActorUndoOp(const QString &actorId, QueueUndoOp op);
+    void recordQueueHistory(const QString &actorId, const QString &operation, const QStringList &occurrenceIds);
+    void restorePlayNextBoundaryByOccurrence(const QString &boundaryOccurrenceId);
+    bool hasActivePlayback() const;
+    UndoOutcome applyUndoOp(const QString &actorId, QueueUndoOp &op, bool isRedo, UndoPolicy policy,
+                            QueueUndoOp &inverseOut);
     bool sourceMatchesOccurrence(const PlayableSource &source, const Track &track) const;
 
     struct PlaybackStall {
@@ -582,6 +682,7 @@ private:
     AutoNext m_preparedNext;
     // Set while m_preparedNext may still serve the boundary it was decided for.
     std::optional<DecisionContext> m_preparedContext;
+    bool m_backendGaplessCleared = false;
     quint64 m_prepareNextGeneration = 0;
     struct ServiceHandoff {
         quint64 generation;
@@ -595,6 +696,8 @@ private:
     quint64 m_queueRevision = 1;
     // Counts full queue replacements (resetQueue).
     quint64 m_queueResetGeneration = 0;
+    // Increments when shuffle cycle state is reset (not on unrelated tail edits).
+    quint64 m_shufflePoolVersion = 1;
     // Counts provider installations or replacements (setRandomTrackProvider / setRadioProvider).
     quint64 m_providerRevision = 1;
     QRandomGenerator m_random{QRandomGenerator::global()->generate()};
@@ -636,7 +739,10 @@ private:
     // one loop instead of recursing a stack frame per skipped track.
     bool m_skipInProgress = false;
     bool m_skipPending = false;
-    QVector<QueueEditSnapshot> m_queueUndoStack;
-    QVector<QueueEditSnapshot> m_queueRedoStack;
+    QHash<QString, ActorUndoStacks> m_actorUndoStacks;
+    quint64 m_queueOpSeq = 0;
+    QHash<QString, quint64> m_occurrenceLastTouchSeq;
+    QSet<QString> m_runtimeInjectedOccurrences;
+    QVector<QueueHistoryEntry> m_queueOperationHistory;
     bool m_suppressQueueUndo = false;
 };

@@ -14,14 +14,14 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
 {
     auto *player = core.player();
     auto *backend = core.backend();
-    const auto structureChanged = [this] { ++m_contentRevision; publish(); };
+    const auto structureChanged = [this] { ++m_contentRevision; invalidatePlaylistDiff(); publish(); };
     connect(player, &PlayerCore::queueChanged, this, structureChanged);
     connect(player, &PlayerCore::playbackStallChanged, this, &SnapshotPublisher::publish);
     connect(player, &PlayerCore::queueUndoStateChanged, this, &SnapshotPublisher::publish);
     connect(player, &PlayerCore::queueReset, this, [this, structureChanged] { ++m_queueResetSerial; structureChanged(); });
     connect(player, &PlayerCore::queueTracksChanged, this, [this] { ++m_contentRevision; publish(); });
     connect(player, &PlayerCore::currentIndexChanged, this, [this](int, bool userInitiated) {
-        ++m_currentIndexSerial; m_userInitiated = userInitiated; publish();
+        ++m_currentIndexSerial; m_userInitiated = userInitiated; invalidatePlaylistDiff(); publish();
     });
     connect(player, &PlayerCore::currentTrackChanged, this, [this](const Track &, bool notify) {
         ++m_currentTrackSerial; m_notifyScrobbler = notify; publish();
@@ -29,8 +29,8 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
     connect(player, &PlayerCore::currentTrackUpdated, this, [this] {
         ++m_contentRevision; ++m_currentTrackUpdateSerial; publish();
     });
-    connect(player, &PlayerCore::playbackCleared, this, [this] { ++m_currentTrackSerial; publish(); });
-    connect(player, &PlayerCore::playNextRangeChanged, this, &SnapshotPublisher::publish);
+    connect(player, &PlayerCore::playbackCleared, this, [this] { ++m_currentTrackSerial; invalidatePlaylistDiff(); publish(); });
+    connect(player, &PlayerCore::playNextRangeChanged, this, [this] { invalidatePlaylistDiff(); publish(); });
     connect(player, &PlayerCore::volumeChanged, this, &SnapshotPublisher::publish);
     connect(player, &PlayerCore::repeatModeChanged, this, &SnapshotPublisher::publish);
     connect(player, &PlayerCore::shuffleModeChanged, this, &SnapshotPublisher::publish);
@@ -59,7 +59,8 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
     connect(&core, &AppCore::radioLoadingChanged, this, &SnapshotPublisher::publish);
     connect(&core, &AppCore::dynamicQueueStateChanged, this, &SnapshotPublisher::publish);
     connect(&core, &AppCore::queueAutoplayChanged, this, &SnapshotPublisher::publish);
-    connect(core.queueSession(), &QueueSession::sourceChanged, this, &SnapshotPublisher::publish);
+    connect(core.queueSession(), &QueueSession::sourceChanged, this, [this] { invalidatePlaylistDiff(); publish(); });
+    connect(core.queueSession(), &QueueSession::playlistItemsChanged, this, [this] { invalidatePlaylistDiff(); publish(); });
     connect(core.queueSession(), &QueueSession::snapshotsChanged, this, &SnapshotPublisher::publish);
     if (auto *output = core.outputController()) {
         connect(output, &OutputController::profileChanged, this, &SnapshotPublisher::publish);
@@ -74,19 +75,62 @@ Async::Revision SnapshotPublisher::queueRevision() const
     return m_core.player()->queueRevision();
 }
 
+void SnapshotPublisher::invalidatePlaylistDiff()
+{
+    m_playlistDiffDirty = true;
+}
+
+void SnapshotPublisher::refreshPlaylistDiffIfNeeded() const
+{
+    const auto *player = m_core.player();
+    const auto *session = m_core.queueSession();
+    const QVector<Async::Revision> currentTokens{
+        player->queueRevision(),
+        session->playlistRevision(),
+        static_cast<Async::Revision>(player->queueIndex() >= 0 ? player->queueIndex() + 1 : 0),
+        static_cast<Async::Revision>(player->playNextInsertIndex() >= 0 ? player->playNextInsertIndex() : 0),
+    };
+    const QString sourceKind = session->sourceKind();
+    const QString playNextBoundaryOcc = player->playNextBoundaryOccurrenceId();
+    if (!m_playlistDiffDirty && m_playlistDiff.valid
+        && m_playlistDiff.inputTokens == currentTokens
+        && m_lastDiffSourceKind == sourceKind
+        && m_lastDiffPlayNextBoundaryOcc == playNextBoundaryOcc) {
+        return;
+    }
+    m_playlistDiffDirty = false;
+    m_lastDiffSourceKind = sourceKind;
+    m_lastDiffPlayNextBoundaryOcc = playNextBoundaryOcc;
+    m_playlistDiff.inputTokens = currentTokens;
+    m_playlistDiff.valid = true;
+    if (sourceKind == QStringLiteral("playlist")) {
+        ++m_playlistDiffComputeCount;
+        const auto diff = session->currentPlaylistDiff(/*includeEphemeral=*/false);
+        m_playlistDiff.value = {diff.addedCount, diff.removedCount, diff.movedCount, diff.ephemeralCount};
+    } else {
+        m_playlistDiff.value = {};
+    }
+    ++m_playlistDiff.revision;
+}
+
 PlayerSnapshot SnapshotPublisher::snapshot() const
 {
     const auto *player = m_core.player();
     const auto *backend = m_core.backend();
     const auto *session = m_core.queueSession();
+    refreshPlaylistDiffIfNeeded();
     PlayerSnapshot result;
     result.revision = m_revision;
     result.queue.revision = queueRevision();
     result.queue.contentRevision = m_contentRevision;
+    result.queue.playlistRevision = session->playlistRevision();
+    result.queue.playlistDiffRevision = m_playlistDiff.revision;
     result.queue.resetSerial = m_queueResetSerial;
     result.queue.tracks = player->queue();
     result.queue.currentIndex = player->queueIndex();
     result.queue.playNextInsertIndex = player->playNextInsertIndex();
+    result.queue.currentOccurrenceId = player->currentOccurrenceId();
+    result.queue.playNextBoundaryOccurrenceId = player->playNextBoundaryOccurrenceId();
     result.queue.canUndoEdit = player->canUndoQueueEdit();
     result.queue.canRedoEdit = player->canRedoQueueEdit();
     result.queue.id = session->queueId();
@@ -96,11 +140,10 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.queue.sourceName = session->sourceName();
     result.queue.playlistLiveMirror = session->playlistSyncMode() == PlaylistSyncMode::LiveMirror;
     if (result.queue.sourceKind == QStringLiteral("playlist")) {
-        const auto diff = session->currentPlaylistDiff(/*includeEphemeral=*/false);
-        result.queue.playlistDiffAdded = diff.addedCount;
-        result.queue.playlistDiffRemoved = diff.removedCount;
-        result.queue.playlistDiffMoved = diff.movedCount;
-        result.queue.playlistDiffEphemeral = diff.ephemeralCount;
+        result.queue.playlistDiffAdded = m_playlistDiff.value.added;
+        result.queue.playlistDiffRemoved = m_playlistDiff.value.removed;
+        result.queue.playlistDiffMoved = m_playlistDiff.value.moved;
+        result.queue.playlistDiffEphemeral = m_playlistDiff.value.ephemeral;
     }
     result.currentTrack = player->currentTrack();
     result.unverifiedRendition = player->activeSource().unverifiedRenditionFor(result.currentTrack);
@@ -159,17 +202,31 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     return result;
 }
 
-bool SnapshotPublisher::accepts(const RowRef &row) const
+int SnapshotPublisher::resolveOccurrenceRow(const RowRef &row) const
 {
     const auto &queue = m_core.player()->queue();
-    return row.queueRevision == queueRevision() && row.row >= 0 && row.row < queue.size()
-        && queue.at(row.row).path == row.path
-        && (row.occurrenceId.isEmpty() || queue.at(row.row).queueOccurrenceId == row.occurrenceId);
+    if (!row.occurrenceId.isEmpty()) {
+        for (int i = 0; i < queue.size(); ++i) {
+            if (queue.at(i).queueOccurrenceId == row.occurrenceId) {
+                return i;
+            }
+        }
+        return -1;
+    }
+    if (row.row >= 0 && row.row < queue.size()
+        && (row.path.isEmpty() || queue.at(row.row).path == row.path)) {
+        return row.row;
+    }
+    return -1;
 }
 
-bool SnapshotPublisher::accepts(const QVector<RowRef> &rows, Async::Revision revision) const
+bool SnapshotPublisher::accepts(const RowRef &row) const
 {
-    if (revision != queueRevision()) return false;
+    return resolveOccurrenceRow(row) >= 0;
+}
+
+bool SnapshotPublisher::accepts(const QVector<RowRef> &rows, Async::Revision /*revision*/) const
+{
     for (const auto &row : rows) if (!accepts(row)) return false;
     return true;
 }

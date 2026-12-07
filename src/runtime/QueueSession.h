@@ -7,6 +7,7 @@
 #include <QSet>
 #include <QStringList>
 #include <QVector>
+#include "core/AsyncResult.h"
 #include "core/QueuePlaylistDiff.h"
 #include "domain/DomainCommands.h"
 
@@ -53,10 +54,28 @@ public:
     const QVector<PlaylistRevision> &playlistRevisions() const { return m_playlistRevisions; }
     PlaylistSyncMode playlistSyncMode() const { return m_playlistSyncMode; }
     void setPlaylistSyncMode(PlaylistSyncMode mode);
+    struct PlaylistDiffPrecondition {
+        std::optional<Async::Revision> expectedQueueRevision;
+        std::optional<Async::Revision> expectedPlaylistRevision;
+    };
+    enum class PreconditionStatus {
+        Ok,
+        StaleQueue,
+        StalePlaylist,
+        NotPlaylistSourced,
+        Failed,
+    };
+    Async::Revision playlistRevision() const { return m_playlistRevision; }
+    void bumpPlaylistRevision();
     QueuePlaylistDiffResult currentPlaylistDiff(bool includeEphemeral = false) const;
     bool applyTracksToBackingPlaylist(const QVector<Track> &targetTracks, const QString &revisionLabel = {});
+    PreconditionStatus applyTracksToBackingPlaylistFenced(const QVector<Track> &targetTracks,
+                                                          const PlaylistDiffPrecondition &precondition,
+                                                          const QString &revisionLabel = {});
     bool forkQueueAsNewPlaylist(const QString &name, const QVector<Track> &tracks);
     void resetQueueToBasePlaylist();
+    PreconditionStatus resetQueueToBasePlaylistFenced(const PlaylistDiffPrecondition &precondition,
+                                                      const QString &actorId = {});
     void setPlaylistMirrorSuppressed(bool suppressed) { m_suppressPlaylistMirror = suppressed; }
     bool loadQueueState();
     void saveQueueState();
@@ -134,6 +153,7 @@ private:
     bool m_restored = false;
     bool m_suppressPlaylistMirror = false;
     PlaylistSyncMode m_playlistSyncMode = PlaylistSyncMode::Staged;
+    Async::Revision m_playlistRevision = 1;
     QVector<Track> m_basePlaylistTracks;
     QSet<QString> m_ephemeralOccurrenceIds;
     QStringList m_pendingEphemeralPaths;

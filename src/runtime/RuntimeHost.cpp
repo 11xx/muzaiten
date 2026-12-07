@@ -19,20 +19,54 @@
 #include "scanner/CoreScanStore.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QHash>
 #include <QMetaObject>
 #include <QThread>
 #include <QTimer>
 #include <atomic>
 #include <algorithm>
+#include <deque>
 #include <exception>
+#include <mutex>
 
 struct RuntimeHost::State {
+    struct DedupEntry {
+        quint64 commandId = 0;
+        QByteArray payloadHash;
+        qint64 recordedAtMs = 0;
+        CommandReply reply;
+    };
+    struct ActorDedupWindow {
+        quint64 evictedFloorId = 0;
+        QHash<quint64, DedupEntry> entries;
+        std::deque<quint64> order;
+    };
+
     QPointer<AppCore> core;
     QPointer<SnapshotPublisher> publisher;
     std::atomic<bool> stopping = false;
     bool waitingForCatalogue = false;
     std::atomic<bool> clean = false;
     std::atomic<bool> reported = false;
+    mutable std::mutex policyMutex;
+    QString storeGeneration;
+    quint64 incarnation = 1;
+    std::function<qint64()> clock;
+    qint64 dedupWindowMs = 60000;
+    int dedupMaxEntriesPerActor = 256;
+    QHash<QString, ActorDedupWindow> dedupWindows;
+
+    qint64 nowMs() const
+    {
+        std::function<qint64()> fn;
+        {
+            std::scoped_lock lock(policyMutex);
+            fn = clock;
+        }
+        return fn ? fn() : QDateTime::currentMSecsSinceEpoch();
+    }
 };
 
 namespace {
@@ -61,41 +95,314 @@ void deliverCommand(const QPointer<RuntimeHost> &receiver, CommandReply reply)
     }, Qt::QueuedConnection);
 }
 
-CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
-                            Async::RequestId request, const CoreCommand &command)
+QByteArray computeCommandPayloadHash(const CoreCommand &command)
 {
-    CommandReply result{request, publisher.queueRevision(), Async::Status::Ok, {}};
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    const auto addInt = [&hash](qint64 v) {
+        hash.addData(QByteArrayView(reinterpret_cast<const char *>(&v), sizeof(v)));
+    };
+    const auto addDouble = [&hash](double v) {
+        hash.addData(QByteArrayView(reinterpret_cast<const char *>(&v), sizeof(v)));
+    };
+    const auto addStr = [&hash, &addInt](const QString &s) {
+        const QByteArray utf8 = s.toUtf8();
+        addInt(utf8.size());
+        hash.addData(utf8);
+    };
+    addInt(static_cast<qint64>(command.kind));
+    addStr(command.row.occurrenceId);
+    addStr(command.row.path);
+    addInt(command.row.row);
+    addInt(command.rows.size());
+    for (const auto &r : command.rows) {
+        addStr(r.occurrenceId);
+        addStr(r.path);
+        addInt(r.row);
+    }
+    addInt(static_cast<qint64>(command.moveTargetKind));
+    addStr(command.afterOccurrenceId);
+    addInt(command.tracks.size());
+    for (const auto &t : command.tracks) {
+        addStr(t.path);
+        addStr(t.queueOccurrenceId);
+        addStr(t.title);
+    }
+    addInt(command.paths.size());
+    for (const auto &p : command.paths) addStr(p);
+    addStr(command.text);
+    addStr(command.subject);
+    addInt(command.number);
+    addInt(command.destination);
+    addInt(command.index);
+    addInt(command.boundary);
+    addDouble(command.real);
+    addInt(command.flag ? 1 : 0);
+    addInt(command.notifyScrobbler ? 1 : 0);
+    addInt(command.startPaused ? 1 : 0);
+    addInt(command.explicitJump ? 1 : 0);
+    addInt(command.userInitiated ? 1 : 0);
+    addInt(static_cast<qint64>(command.resetIntent));
+    addInt(command.expectedQueueRevision ? static_cast<qint64>(*command.expectedQueueRevision) : -1);
+    addInt(command.expectedPlaylistRevision ? static_cast<qint64>(*command.expectedPlaylistRevision) : -1);
+    addInt(static_cast<qint64>(command.undoPolicy));
+    return hash.result();
+}
+
+}
+
+CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publisher,
+                                         RuntimeHost::State &hostState,
+                                         Async::RequestId request, const CoreCommand &command)
+{
+    QString hostGeneration;
+    quint64 hostIncarnation = 1;
+    qint64 dedupWindowMs = 60000;
+    int dedupMaxEntries = 256;
+    {
+        std::scoped_lock lock(hostState.policyMutex);
+        hostGeneration = hostState.storeGeneration;
+        hostIncarnation = hostState.incarnation;
+        dedupWindowMs = hostState.dedupWindowMs;
+        dedupMaxEntries = hostState.dedupMaxEntriesPerActor;
+    }
+
+    const QString effectiveActor = command.envelope.actorId.isEmpty()
+        ? PlayerCore::defaultActorId()
+        : command.envelope.actorId;
+    CommandReply result{request, publisher.queueRevision(), Async::Status::Ok, {}, false, hostIncarnation, effectiveActor};
+
+    // I1: Store generation fencing before dedup or any state mutation.
+    const QString cmdGeneration = !command.envelope.storeGeneration.isEmpty()
+        ? command.envelope.storeGeneration
+        : command.storeGeneration;
+    const auto generationMatches = [&hostGeneration](const QString &candidate) {
+        if (hostGeneration.isEmpty()) {
+            return candidate.isEmpty();
+        }
+        return candidate == hostGeneration;
+    };
+    bool generationBad = !generationMatches(cmdGeneration);
+    if (!generationBad && !command.row.storeGeneration.isEmpty() && command.row.storeGeneration != hostGeneration) {
+        generationBad = true;
+    }
+    if (!generationBad && !command.afterOccurrenceGeneration.isEmpty()
+        && command.afterOccurrenceGeneration != hostGeneration) {
+        generationBad = true;
+    }
+    for (const auto &r : command.rows) {
+        if (!r.storeGeneration.isEmpty() && r.storeGeneration != hostGeneration) {
+            generationBad = true;
+            break;
+        }
+    }
+    if (generationBad) {
+        result.status = Async::Status::Failed;
+        result.error = {QStringLiteral("wrong-generation"),
+                        QStringLiteral("Command store generation does not match the running instance")};
+        return result;
+    }
+
+    // I8: Runtime incarnation check.
+    if (command.envelope.incarnation != 0 && command.envelope.incarnation != hostIncarnation) {
+        result.status = Async::Status::Failed;
+        result.error = {QStringLiteral("resync-required"),
+                        QStringLiteral("Runtime incarnation changed; client must resync")};
+        return result;
+    }
+
+    // I8: Bounded per-(actor, generation) command idempotency and expiry window.
+    const qint64 nowMs = hostState.nowMs();
+    const bool hasCommandId = command.envelope.commandId != 0;
+    QString dedupKey;
+    QByteArray payloadHash;
+    if (hasCommandId) {
+        dedupKey = effectiveActor + QLatin1Char('\x1f') + hostGeneration;
+        payloadHash = command.envelope.payloadHash.isEmpty()
+            ? computeCommandPayloadHash(command)
+            : command.envelope.payloadHash;
+
+        std::scoped_lock lock(hostState.policyMutex);
+        auto &window = hostState.dedupWindows[dedupKey];
+        while (!window.order.empty()) {
+            const quint64 oldestId = window.order.front();
+            const auto it = window.entries.find(oldestId);
+            if (it == window.entries.end()) {
+                window.order.pop_front();
+                continue;
+            }
+            if (dedupWindowMs >= 0 && nowMs - it->recordedAtMs > dedupWindowMs) {
+                window.evictedFloorId = std::max(window.evictedFloorId, oldestId);
+                window.entries.erase(it);
+                window.order.pop_front();
+            } else {
+                break;
+            }
+        }
+        if (const auto it = window.entries.constFind(command.envelope.commandId); it != window.entries.cend()) {
+            if (it->payloadHash != payloadHash) {
+                result.status = Async::Status::Failed;
+                result.error = {QStringLiteral("idempotency-conflict"),
+                                QStringLiteral("Command ID was reused with a different payload")};
+                return result;
+            }
+            CommandReply cached = it->reply;
+            cached.request = request;
+            cached.deduplicated = true;
+            return cached;
+        }
+        if (command.envelope.commandId <= window.evictedFloorId) {
+            result.status = Async::Status::Failed;
+            result.error = {QStringLiteral("expired"),
+                            QStringLiteral("Command ID fell outside the deduplication window")};
+            return result;
+        }
+    }
+
+    // I8: Optional remote freshness fence (`not_after`).
+    if (command.envelope.notAfterMs.has_value() && nowMs > *command.envelope.notAfterMs) {
+        result.status = Async::Status::Failed;
+        result.error = {QStringLiteral("command-expired"),
+                        QStringLiteral("Command arrived after its freshness deadline")};
+        return result;
+    }
+
+    auto recordDedup = [&](const CommandReply &finalReply) {
+        if (!hasCommandId) return;
+        std::scoped_lock lock(hostState.policyMutex);
+        auto &window = hostState.dedupWindows[dedupKey];
+        window.entries.insert(command.envelope.commandId,
+                              {command.envelope.commandId, payloadHash, nowMs, finalReply});
+        window.order.push_back(command.envelope.commandId);
+        const int cap = std::max(1, dedupMaxEntries);
+        while (window.entries.size() > cap && !window.order.empty()) {
+            const quint64 oldestId = window.order.front();
+            window.order.pop_front();
+            if (window.entries.remove(oldestId) > 0) {
+                window.evictedFloorId = std::max(window.evictedFloorId, oldestId);
+            }
+        }
+    };
+
     auto *player = core.player();
     auto *output = core.outputController();
     using Kind = CoreCommand::Kind;
-    if (command.kind == Kind::PlayAt && !publisher.accepts(command.row)) {
-        result.status = Async::Status::Superseded;
-    }
-    if ((command.kind == Kind::MoveRows || command.kind == Kind::RemoveRows)
-        && !publisher.accepts(command.rows, command.row.queueRevision)) {
-        result.status = Async::Status::Superseded;
-    }
-    if (result.status != Async::Status::Ok) {
-        result.error = {QStringLiteral("queue_changed"), QStringLiteral("The queue changed before the command was applied")};
-        return result;
-    }
+
+    // I9: Class B occurrence/anchor resolution for row-addressed commands.
+    int resolvedPlayAtRow = -1;
+    int resolvedRefreshRow = -1;
     QVector<int> rows;
-    for (const auto &row : command.rows) rows.append(row.row);
-    if (command.kind == Kind::MoveRows && (command.destination < 0 || command.destination > player->queue().size())) {
-        result.status = Async::Status::Failed;
-        result.error = {QStringLiteral("invalid_destination"), QStringLiteral("Queue destination is outside the queue")};
-        return result;
+    int resolvedMoveDestination = command.destination;
+    if (command.kind == Kind::PlayAt) {
+        resolvedPlayAtRow = publisher.resolveOccurrenceRow(command.row);
+        if (resolvedPlayAtRow < 0) {
+            result.status = Async::Status::Failed;
+            result.error = {QStringLiteral("not-found"),
+                            QStringLiteral("Target queue occurrence was not found")};
+            recordDedup(result);
+            return result;
+        }
     }
+    if (command.kind == Kind::RefreshRadioPicks) {
+        resolvedRefreshRow = publisher.resolveOccurrenceRow(command.row);
+        if (resolvedRefreshRow < 0) {
+            result.status = Async::Status::Failed;
+            result.error = {QStringLiteral("not-found"),
+                            QStringLiteral("Target queue occurrence was not found")};
+            recordDedup(result);
+            return result;
+        }
+    }
+    if (command.kind == Kind::MoveRows || command.kind == Kind::RemoveRows) {
+        rows.reserve(command.rows.size());
+        for (const auto &rowRef : command.rows) {
+            const int resolved = publisher.resolveOccurrenceRow(rowRef);
+            if (resolved < 0) {
+                result.status = Async::Status::Failed;
+                result.error = {QStringLiteral("not-found"),
+                                QStringLiteral("One or more target queue occurrences were not found")};
+                recordDedup(result);
+                return result;
+            }
+            rows.append(resolved);
+        }
+        if (command.kind == Kind::MoveRows) {
+            if (command.moveTargetKind == CoreCommand::MoveTargetKind::BeforeStart) {
+                resolvedMoveDestination = 0;
+            } else if (command.moveTargetKind == CoreCommand::MoveTargetKind::AfterOccurrence) {
+                const int anchorIdx = player->indexOfOccurrence(command.afterOccurrenceId);
+                if (anchorIdx < 0) {
+                    result.status = Async::Status::Failed;
+                    result.error = {QStringLiteral("anchor-missing"),
+                                    QStringLiteral("Move anchor occurrence was not found in the queue")};
+                    recordDedup(result);
+                    return result;
+                }
+                if (rows.contains(anchorIdx)) {
+                    result.status = Async::Status::Failed;
+                    result.error = {QStringLiteral("anchor-in-moved-set"),
+                                    QStringLiteral("Move anchor occurrence cannot be part of the moved set")};
+                    recordDedup(result);
+                    return result;
+                }
+                resolvedMoveDestination = anchorIdx + 1;
+            } else if (resolvedMoveDestination < 0 || resolvedMoveDestination > player->queue().size()) {
+                result.status = Async::Status::Failed;
+                result.error = {QStringLiteral("invalid_destination"),
+                                QStringLiteral("Queue destination is outside the queue")};
+                recordDedup(result);
+                return result;
+            }
+        }
+    }
+
+    // I9: Class C multi-domain read-set precondition checks for derived queue/playlist writes.
+    const bool derivedReset = command.kind == Kind::ReplaceQueueDerived
+        || (command.kind == Kind::ResetQueue
+            && (command.resetIntent == PlayerCore::QueueResetIntent::DerivedEdit
+                || command.expectedQueueRevision.has_value()
+                || command.expectedPlaylistRevision.has_value()));
+    if (derivedReset) {
+        if (command.kind == Kind::ReplaceQueueDerived && !command.expectedQueueRevision.has_value()) {
+            result.status = Async::Status::Failed;
+            result.error = {QStringLiteral("missing-precondition"),
+                            QStringLiteral("Derived queue replacement requires a queue revision precondition")};
+            recordDedup(result);
+            return result;
+        }
+        if (command.expectedQueueRevision.has_value()
+            && *command.expectedQueueRevision != player->queueRevision()) {
+            result.status = Async::Status::Failed;
+            result.error = {QStringLiteral("stale-precondition"),
+                            QStringLiteral("The queue changed before the derived replacement was applied")};
+            recordDedup(result);
+            return result;
+        }
+        if (command.expectedPlaylistRevision.has_value()
+            && *command.expectedPlaylistRevision != core.queueSession()->playlistRevision()) {
+            result.status = Async::Status::Failed;
+            result.error = {QStringLiteral("stale-precondition"),
+                            QStringLiteral("The backing playlist changed before the derived replacement was applied")};
+            recordDedup(result);
+            return result;
+        }
+    }
+
     // A queued output resume must never override a later explicit transport
-    // edit. Queue-only edits leave the current track in place, and the resumed
-    // row is checked against the queue when the resume runs.
+    // edit. Queue-only and derived edits that keep the active occurrence leave
+    // transport resume intact.
     switch (command.kind) {
     case Kind::Stop:
     case Kind::Next: case Kind::Previous: case Kind::Seek: case Kind::SeekRelative:
-    case Kind::PlayAt: case Kind::AppendAndPlay: case Kind::ClearAll: case Kind::ResetQueue:
-    case Kind::ReplaceAndPlay:
+    case Kind::PlayAt: case Kind::AppendAndPlay: case Kind::ClearAll:
+    case Kind::ReplaceAndPlay: case Kind::ReplaceQueueAbsolute:
         output->invalidatePendingTransport();
         core.playbackStateKeeper()->invalidateResume();
+        break;
+    case Kind::ResetQueue:
+        if (!derivedReset) {
+            output->invalidatePendingTransport();
+            core.playbackStateKeeper()->invalidateResume();
+        }
         break;
     default: break;
     }
@@ -115,13 +422,13 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
     case Kind::SetRadioShufflePercent: player->setRadioShufflePercent(static_cast<int>(command.number)); break;
     case Kind::SetRadioActive: player->setRadioActive(command.flag); break;
     case Kind::PlayAt:
-        player->playAt(command.row.row, command.notifyScrobbler, command.startPaused,
+        player->playAt(resolvedPlayAtRow, command.notifyScrobbler, command.startPaused,
                        command.explicitJump, command.userInitiated); break;
     case Kind::AppendAndPlay:
         if (!command.tracks.isEmpty()) {
             auto tracks = command.tracks;
             core.hydrateExtensionTracks(tracks);
-            player->appendAndPlay(tracks.first());
+            player->appendAndPlay(tracks.first(), effectiveActor);
             core.scheduleExtensionQueueBackfill();
         }
         break;
@@ -129,8 +436,8 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
     case Kind::AppendTracks: {
         auto tracks = command.tracks;
         core.hydrateExtensionTracks(tracks);
-        if (command.kind == Kind::PlayTracksNext) player->playTracksNext(tracks);
-        else player->appendTracks(tracks);
+        if (command.kind == Kind::PlayTracksNext) player->playTracksNext(tracks, effectiveActor);
+        else player->appendTracks(tracks, effectiveActor);
         core.scheduleExtensionQueueBackfill();
         break;
     }
@@ -144,14 +451,14 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
     case Kind::InsertTracksAt: {
         auto tracks = command.tracks;
         core.hydrateExtensionTracks(tracks);
-        player->insertTracksAt(command.destination, tracks);
+        player->insertTracksAt(command.destination, tracks, effectiveActor);
         core.scheduleExtensionQueueBackfill();
         break;
     }
-    case Kind::MoveRows: player->moveRows(rows, command.destination); break;
-    case Kind::RemoveRows: core.recordUserQueueRemovals(rows); player->removeRows(rows); break;
+    case Kind::MoveRows: player->moveRows(rows, resolvedMoveDestination, effectiveActor); break;
+    case Kind::RemoveRows: core.recordUserQueueRemovals(rows); player->removeRows(rows, effectiveActor); break;
     case Kind::DeduplicateQueue: {
-        const int removed = player->deduplicateQueue();
+        const int removed = player->deduplicateQueue(effectiveActor);
         emit core.notice(removed > 0
             ? (removed == 1 ? QStringLiteral("Removed 1 duplicate track from queue")
                             : QStringLiteral("Removed %1 duplicate tracks from queue").arg(removed))
@@ -160,31 +467,72 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
     }
     case Kind::UndoQueueEdit:
     case Kind::RedoQueueEdit: {
-        if (command.kind == Kind::UndoQueueEdit) {
-            if (player->undoQueueEdit()) emit core.notice(QStringLiteral("Undid queue edit"), 2500);
-        } else if (player->redoQueueEdit()) {
-            emit core.notice(QStringLiteral("Redid queue edit"), 2500);
+        const auto outcome = command.kind == Kind::UndoQueueEdit
+            ? player->undoQueueEditForActor(effectiveActor, command.undoPolicy)
+            : player->redoQueueEditForActor(effectiveActor, command.undoPolicy);
+        if (outcome.status == PlayerCore::UndoStatus::Applied) {
+            emit core.notice(command.kind == Kind::UndoQueueEdit
+                ? QStringLiteral("Undid queue edit")
+                : QStringLiteral("Redid queue edit"), 2500);
+        } else if (outcome.status == PlayerCore::UndoStatus::Conflict) {
+            result.status = Async::Status::Failed;
+            result.error = {outcome.errorCode, outcome.errorMessage};
         }
         break;
     }
-    case Kind::ClearKeepingCurrent: player->clearKeepingCurrent(); break;
-    case Kind::ClearAll: player->clearAll(); break;
+    case Kind::ClearKeepingCurrent: player->clearKeepingCurrent(effectiveActor); break;
+    case Kind::ClearAll: player->clearAll(effectiveActor); break;
     case Kind::CollapsePlayNext: player->collapsePlayNext(); break;
-    case Kind::ResetQueue: {
+    case Kind::ResetQueue:
+    case Kind::ReplaceQueueAbsolute:
+    case Kind::ReplaceQueueDerived: {
         auto tracks = command.tracks;
         core.hydrateExtensionTracks(tracks);
-        player->resetQueue(tracks, command.index, command.boundary);
+        const auto intent = (command.kind == Kind::ReplaceQueueDerived || derivedReset)
+            ? PlayerCore::QueueResetIntent::DerivedEdit
+            : (command.kind == Kind::ReplaceQueueAbsolute
+                ? PlayerCore::QueueResetIntent::IntentionalReplace
+                : command.resetIntent);
+        player->resetQueue(tracks, command.index, command.boundary, intent, effectiveActor, command.recordUndo);
         core.scheduleExtensionQueueBackfill();
         break;
     }
     case Kind::ReplaceAndPlay: {
         auto tracks = command.tracks;
         core.hydrateExtensionTracks(tracks);
-        player->resetQueue(tracks, command.index);
+        player->resetQueue(tracks, command.index, command.boundary,
+                           PlayerCore::QueueResetIntent::IntentionalReplace,
+                           effectiveActor, command.recordUndo);
         if (command.index >= 0 && command.index < player->queue().size())
             player->playAt(command.index, command.notifyScrobbler, command.startPaused,
                            command.explicitJump, command.userInitiated);
         core.scheduleExtensionQueueBackfill();
+        break;
+    }
+    case Kind::ApplyPlaylistDiff:
+    case Kind::RestorePlaylistRevision: {
+        const QueueSession::PlaylistDiffPrecondition pre{
+            command.expectedQueueRevision,
+            command.expectedPlaylistRevision,
+        };
+        if (!pre.expectedPlaylistRevision.has_value()) {
+            result.status = Async::Status::Failed;
+            result.error = {QStringLiteral("missing-precondition"),
+                            QStringLiteral("Playlist diff write requires a playlist revision precondition")};
+            break;
+        }
+        const auto status = core.queueSession()->applyTracksToBackingPlaylistFenced(
+            command.tracks, pre, command.text);
+        if (status == QueueSession::PreconditionStatus::StaleQueue
+            || status == QueueSession::PreconditionStatus::StalePlaylist) {
+            result.status = Async::Status::Failed;
+            result.error = {QStringLiteral("stale-precondition"),
+                            QStringLiteral("Playlist or queue changed before the diff action was applied")};
+        } else if (status != QueueSession::PreconditionStatus::Ok) {
+            result.status = Async::Status::Failed;
+            result.error = {QStringLiteral("playlist_write_failed"),
+                            QStringLiteral("Unable to update the backing playlist")};
+        }
         break;
     }
     case Kind::PresentTrack: if (!command.tracks.isEmpty()) player->presentTrack(command.tracks.first()); break;
@@ -234,8 +582,7 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
         break;
     case Kind::StopRadio: core.stopRadio(); break;
     case Kind::RefreshRadioPicks:
-        if (!publisher.accepts(command.row)) result.status = Async::Status::Superseded;
-        else if (!core.refreshRadioPicksBelow(command.row.row)) result.status = Async::Status::Failed;
+        if (!core.refreshRadioPicksBelow(resolvedRefreshRow)) result.status = Async::Status::Failed;
         break;
     case Kind::SetRadioExploration: core.setRadioExploration(static_cast<int>(command.number), command.flag); break;
     case Kind::SetRadioBatchSize: core.setRadioBatchSize(static_cast<int>(command.number)); break;
@@ -253,8 +600,8 @@ CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
     }
     publisher.publish();
     result.revision = publisher.queueRevision();
+    recordDedup(result);
     return result;
-}
 }
 
 RuntimeHost::RuntimeHost(QObject *parent) : RuntimeHost(Mode::Threaded, {}, parent) {}
@@ -279,6 +626,50 @@ AppCore *RuntimeHost::inlineRuntime() const
 {
     if (m_mode != Mode::Inline || !m_dispatcher || m_dispatcher->thread() != QThread::currentThread()) return nullptr;
     return m_state->core.data();
+}
+
+SnapshotPublisher *RuntimeHost::inlinePublisher() const
+{
+    if (m_mode != Mode::Inline || !m_dispatcher || m_dispatcher->thread() != QThread::currentThread()) return nullptr;
+    return m_state->publisher.data();
+}
+
+QString RuntimeHost::storeGeneration() const
+{
+    std::scoped_lock lock(m_state->policyMutex);
+    return m_state->storeGeneration;
+}
+
+void RuntimeHost::setStoreGeneration(QString generation)
+{
+    std::scoped_lock lock(m_state->policyMutex);
+    m_state->storeGeneration = std::move(generation);
+}
+
+quint64 RuntimeHost::incarnation() const
+{
+    std::scoped_lock lock(m_state->policyMutex);
+    return m_state->incarnation;
+}
+
+void RuntimeHost::bumpIncarnation()
+{
+    std::scoped_lock lock(m_state->policyMutex);
+    ++m_state->incarnation;
+    m_state->dedupWindows.clear();
+}
+
+void RuntimeHost::setClock(std::function<qint64()> clock)
+{
+    std::scoped_lock lock(m_state->policyMutex);
+    m_state->clock = std::move(clock);
+}
+
+void RuntimeHost::setDedupPolicy(qint64 windowMs, int maxEntriesPerActor)
+{
+    std::scoped_lock lock(m_state->policyMutex);
+    m_state->dedupWindowMs = windowMs;
+    m_state->dedupMaxEntriesPerActor = std::max(1, maxEntriesPerActor);
 }
 
 void RuntimeHost::start(const StoreGeneration &generation)
@@ -314,6 +705,12 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             return;
         }
         pair = std::make_shared<const HistoryPath>(std::move(*path));
+    }
+    if (pair) {
+        std::scoped_lock lock(m_state->policyMutex);
+        if (m_state->storeGeneration.isEmpty()) {
+            m_state->storeGeneration = QString::fromStdString(pair->corePath().generationId().text());
+        }
     }
     m_dispatcher = new QObject;
     if (m_mode == Mode::Threaded) {
@@ -416,13 +813,18 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                 retainedLastFm.apiKey = core.m_retainedScrobbles.value(QStringLiteral("lastfm.apiKey")).trimmed();
                 retainedLastFm.sharedSecret = core.m_retainedScrobbles.value(QStringLiteral("lastfm.sharedSecret")).trimmed();
             }
+            QString activeGeneration;
+            {
+                std::scoped_lock lock(state->policyMutex);
+                activeGeneration = state->storeGeneration;
+            }
             RuntimeEnvironment environment{core.settings()->mirror(), core.database()->settingsMirror(),
                 core.scrobbleSettings().settingsMirror(), std::move(retainedLastFm),
                 generation.library(false), pair ? StoreFile{} : generation.playlists(false), core.legacyHistoryFile(), generation.settings(false),
                 generation.features(false), generation.artwork(false), core.storageWarnings(),
                 core.ratingSyncService()->isolated(),
                 pair ? std::make_shared<const CorePath>(pair->corePath()) : nullptr, core.m_selectedHistory, core.m_deliveryPath,
-                core.extensionHost()->serviceRouting()};
+                core.extensionHost()->serviceRouting(), activeGeneration};
             QMetaObject::invokeMethod(host, [receiver, environment = std::move(environment)] {
                 if (receiver) emit receiver->environmentReady(environment);
             }, Qt::QueuedConnection);
@@ -493,7 +895,8 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         if (receiver) emit receiver->coreRatingsChanged();
                     }, Qt::QueuedConnection);
                 });
-                owner->observePlaylistChanges(&core, [receiver] {
+                owner->observePlaylistChanges(&core, [receiver, session = core.queueSession()] {
+                    if (session) session->bumpPlaylistRevision();
                     if (receiver) QMetaObject::invokeMethod(receiver, [receiver] {
                         if (receiver) emit receiver->playlistsChanged();
                     }, Qt::QueuedConnection);
@@ -571,7 +974,7 @@ void RuntimeHost::enqueue(Async::RequestId request, CoreCommand command)
             return;
         }
         try {
-            deliverCommand(receiver, executeCommand(*state->core, *state->publisher, request, command));
+            deliverCommand(receiver, RuntimeHost::executeCommand(*state->core, *state->publisher, *state, request, command));
         } catch (...) {
             deliverCommand(receiver, {request, state->publisher->queueRevision(), Async::Status::Failed,
                 {QStringLiteral("command_failed"), QStringLiteral("The runtime command failed")}});
@@ -652,6 +1055,67 @@ void RuntimeHost::enqueueWork(Async::RequestId request, QObject *context,
             result.error = {QStringLiteral("request_failed"), QStringLiteral("The runtime request failed")};
         }
         finish(std::move(result));
+    }, Qt::QueuedConnection);
+}
+
+void RuntimeHost::enqueueReadPair(
+    QObject *context,
+    std::function<muzaiten::domain::CoreResult<void>(const muzaiten::domain::PairedRead &,
+                                                     const std::function<bool()> &)> scan,
+    std::function<void(Async::Result<muzaiten::domain::PairedCut>)> done)
+{
+    using namespace muzaiten::domain;
+    const QPointer<QObject> receiver(context ? context : this);
+    const auto finish = [receiver, done = std::move(done)](Async::Result<PairedCut> result) {
+        if (!receiver || !done) return;
+        QMetaObject::invokeMethod(receiver, [receiver, done, result = std::move(result)]() mutable {
+            if (receiver && done) done(std::move(result));
+        }, Qt::QueuedConnection);
+    };
+    if (m_stopping || !m_dispatcher) {
+        finish({0, 0, Async::Status::Canceled, std::nullopt,
+                {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable"),
+                 Async::ErrorKind::Cancelled}});
+        return;
+    }
+    const auto state = m_state;
+    QMetaObject::invokeMethod(m_dispatcher, [state, scan = std::move(scan), finish]() mutable {
+        if (state->stopping || state->waitingForCatalogue || !state->core || !state->core->m_catalogueOwner) {
+            finish({0, 0, Async::Status::Failed, std::nullopt,
+                    {QStringLiteral("catalogue_unavailable"), QStringLiteral("Domain coordinator is unavailable"),
+                     Async::ErrorKind::None}});
+            return;
+        }
+        auto *owner = state->core->m_catalogueOwner.data();
+        const auto admitted = owner->readPair(
+            owner,
+            std::move(scan),
+            [finish](CoreResult<PairedCut> cut) mutable {
+                if (cut) {
+                    finish({0, 0, Async::Status::Ok, std::move(*cut), {}});
+                } else {
+                    const auto kind = cut.error().code == CoreErrorCode::Busy
+                        ? Async::ErrorKind::Busy
+                        : (cut.error().code == CoreErrorCode::Cancelled ? Async::ErrorKind::Cancelled
+                                                                        : Async::ErrorKind::None);
+                    finish({0, 0,
+                            cut.error().code == CoreErrorCode::Cancelled ? Async::Status::Canceled
+                                                                         : Async::Status::Failed,
+                            std::nullopt,
+                            {cut.error().code == CoreErrorCode::Busy ? QStringLiteral("busy")
+                                                                     : QStringLiteral("read_pair_failed"),
+                             QString::fromStdString(cut.error().detail), kind}});
+                }
+            });
+        if (!admitted) {
+            const auto kind = admitted.error().code == CoreErrorCode::Busy
+                ? Async::ErrorKind::Busy
+                : Async::ErrorKind::None;
+            finish({0, 0, Async::Status::Failed, std::nullopt,
+                    {admitted.error().code == CoreErrorCode::Busy ? QStringLiteral("busy")
+                                                                  : QStringLiteral("read_pair_refused"),
+                     QString::fromStdString(admitted.error().detail), kind}});
+        }
     }, Qt::QueuedConnection);
 }
 

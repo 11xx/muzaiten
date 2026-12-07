@@ -60,6 +60,10 @@ public:
     const QVector<Track> &queue() const;
     int queueIndex() const;
     int playNextInsertIndex() const;
+    QString currentOccurrenceId() const;
+    QString playNextBoundaryOccurrenceId() const;
+    Async::Revision playlistRevision() const;
+    Async::Revision playlistDiffRevision() const;
     const Track &currentTrack() const;
     double volume() const;
     RepeatMode repeatMode() const;
@@ -74,6 +78,9 @@ public:
                 bool explicitJump = false, bool userInitiated = true);
     Async::RequestId playAt(RowRef row, bool notifyScrobbler = true, bool startPaused = false,
                             bool explicitJump = false, bool userInitiated = true);
+    Async::RequestId playOccurrence(const QString &occurrenceId, bool notifyScrobbler = true,
+                                    bool startPaused = false, bool explicitJump = false,
+                                    bool userInitiated = true);
     void next(); void previous(); void togglePlayPause(); void play(); void stop();
     void seekRelative(qint64 offsetMs); void setVolume(double volume);
     void setRepeatMode(RepeatMode mode); void setShuffleMode(ShuffleMode mode);
@@ -83,10 +90,14 @@ public:
     void appendTracks(const QVector<Track> &tracks); void injectTracks(const QVector<Track> &tracks);
     void insertTracksAt(int destinationRow, const QVector<Track> &tracks);
     void moveRows(const QVector<int> &rows, int destinationRow);
+    Async::RequestId moveOccurrences(const QStringList &occurrenceIds, const QString &afterOccurrenceId,
+                                     bool beforeStart = false);
     void removeRows(const QVector<int> &rows);
+    Async::RequestId removeOccurrences(const QStringList &occurrenceIds);
+    Async::RequestId refreshRadioPicksBelow(const QString &occurrenceId);
     void deduplicateQueue();
-    void undoQueueEdit();
-    void redoQueueEdit();
+    Async::RequestId undoQueueEdit(PlayerCore::UndoPolicy policy = PlayerCore::UndoPolicy::PreserveActiveAround);
+    Async::RequestId redoQueueEdit(PlayerCore::UndoPolicy policy = PlayerCore::UndoPolicy::PreserveActiveAround);
     bool canUndoQueueEdit() const;
     bool canRedoQueueEdit() const;
     void clearKeepingCurrent(); void clearAll(); void collapsePlayNext();
@@ -96,6 +107,18 @@ public:
                            const std::optional<ExtensionTrackOwnerKey> &ownerKey = std::nullopt);
     void applyRatingSync(const QString &path, int rating);
     void resetQueue(const QVector<Track> &tracks, int index = -1, int boundary = -1);
+    Async::RequestId replaceQueueAbsolute(const QVector<Track> &tracks, int index = -1, int boundary = -1);
+    Async::RequestId replaceQueueDerived(const QVector<Track> &tracks,
+                                         Async::Revision expectedQueueRevision,
+                                         std::optional<Async::Revision> expectedPlaylistRevision = std::nullopt,
+                                         int index = -1, int boundary = -1);
+    Async::RequestId applyPlaylistDiff(const QVector<Track> &tracks,
+                                       Async::Revision expectedQueueRevision,
+                                       Async::Revision expectedPlaylistRevision,
+                                       const QString &revisionLabel = {});
+    Async::RequestId restorePlaylistRevision(const QVector<Track> &tracks,
+                                             Async::Revision expectedPlaylistRevision,
+                                             const QString &revisionLabel = {});
     void replaceAndPlay(const QVector<Track> &tracks, int index = 0,
                         bool notifyScrobbler = true, bool startPaused = false,
                         bool explicitJump = false, bool userInitiated = true);
@@ -124,6 +147,10 @@ class CoreClient final : public QObject {
     Q_OBJECT
 public:
     explicit CoreClient(RuntimeHost &host, QObject *parent = nullptr);
+    CoreClient(RuntimeHost &host, QString actorId, QObject *parent = nullptr);
+    QString actorId() const { return m_actorId; }
+    void setActorId(QString actorId) { m_actorId = std::move(actorId); }
+    void setAutoStampGeneration(bool enabled) { m_autoStampGeneration = enabled; }
     PlayerClient *player() const { return m_player; }
     BackendClient *backend() const { return m_backend; }
     const QJsonObject &queueSnapshots() const { return m_queueSnapshots; }
@@ -195,6 +222,11 @@ public:
         std::function<void(Async::Result<bool>)> done);
     void submitPlaylist(QObject *context, muzaiten::domain::PlaylistCommand command,
         std::function<void(QString, QStringList, QString)> done);
+    void readPair(
+        QObject *context,
+        std::function<muzaiten::domain::CoreResult<void>(const muzaiten::domain::PairedRead &,
+                                                         const std::function<bool()> &)> scan,
+        std::function<void(Async::Result<muzaiten::domain::PairedCut>)> done);
     void admitLocalFiles(QObject *context, QStringList paths,
         std::function<void(AppCore::LocalFileAdmissionResult)> done,
         std::shared_ptr<const std::atomic_bool> cancelled = {});
@@ -282,6 +314,8 @@ private:
     void acceptSnapshot(PlayerSnapshot snapshot);
     void acceptScrobbleRemoval(const QString &id, ScrobbleRemovalStatus status);
     QPointer<RuntimeHost> m_host;
+    QString m_actorId;
+    bool m_autoStampGeneration = true;
     PlayerClient *m_player;
     BackendClient *m_backend;
     PlayerSnapshot m_snapshot;
