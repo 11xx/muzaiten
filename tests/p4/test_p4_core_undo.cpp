@@ -1147,6 +1147,212 @@ private slots:
         QVERIFY(titlesOf(player().queue()).contains(QStringLiteral("Radio3")));
         QVERIFY(titlesOf(player().queue()).contains(QStringLiteral("Radio1")));
     }
+
+    // ---- I12: Single-actor replace -> remove -> undo -> undo unwinds touch stack and redoes cleanly ----
+    void singleActorReplaceRemoveUndoUndoAndRedo()
+    {
+        CoreClient clientB(*m_host, QStringLiteral("client-b"));
+        QVERIFY(drain(clientB));
+
+        // Step 1: Derived replacement from empty queue installs [T3, T4, T0].
+        CoreCommand rep{.kind = CoreCommand::Kind::ReplaceQueueDerived,
+                        .tracks = {makeTrack("T3", "o-t3"), makeTrack("T4", "o-t4"), makeTrack("T0", "o-t0")}};
+        rep.expectedQueueRevision = player().queueRevision();
+        rep.recordUndo = true;
+        QCOMPARE(submitAndAwait(clientB, std::move(rep)).status, Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t3", "o-t4", "o-t0"}));
+        QCOMPARE(player().undoDepthForActor(QStringLiteral("client-b")), 1);
+
+        // Step 2: Same actor removes [o-t0, o-t3], leaving [o-t4].
+        CoreCommand rem{.kind = CoreCommand::Kind::RemoveRows};
+        rem.rows = {RowRef{0, -1, {}, QStringLiteral("o-t0"), {}},
+                    RowRef{0, -1, {}, QStringLiteral("o-t3"), {}}};
+        QCOMPARE(submitAndAwait(clientB, std::move(rem)).status, Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t4"}));
+        QCOMPARE(player().undoDepthForActor(QStringLiteral("client-b")), 2);
+
+        // Step 3: First undo restores [o-t3, o-t4, o-t0] and unwinds the remove's touch.
+        QCOMPARE(submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit}).status,
+                 Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t3", "o-t4", "o-t0"}));
+        QCOMPARE(player().undoDepthForActor(QStringLiteral("client-b")), 1);
+        QCOMPARE(player().redoDepthForActor(QStringLiteral("client-b")), 1);
+
+        // Step 4: Second undo must succeed rather than failing with a stale touch conflict.
+        QCOMPARE(submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit}).status,
+                 Async::Status::Ok);
+        QVERIFY(player().queue().isEmpty());
+        QCOMPARE(player().undoDepthForActor(QStringLiteral("client-b")), 0);
+        QCOMPARE(player().redoDepthForActor(QStringLiteral("client-b")), 2);
+
+        // An intervening edit from another actor blocks redo until that edit itself is undone.
+        CoreClient clientA(*m_host, QStringLiteral("client-a"));
+        QVERIFY(drain(clientA));
+        QCOMPARE(submitAndAwait(clientA, CoreCommand{.kind = CoreCommand::Kind::AppendTracks,
+                                                     .tracks = {makeTrack("Other", "o-other")}}).status,
+                 Async::Status::Ok);
+        const CommandReply blockedRedo = submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::RedoQueueEdit});
+        QCOMPARE(blockedRedo.status, Async::Status::Failed);
+        QCOMPARE(blockedRedo.error.code, QStringLiteral("undo-conflict"));
+        QCOMPARE(player().redoDepthForActor(QStringLiteral("client-b")), 2);
+
+        // Undoing client-a's intervening append unblocks client-b's full two-step redo.
+        QCOMPARE(submitAndAwait(clientA, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit}).status,
+                 Async::Status::Ok);
+        QCOMPARE(submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::RedoQueueEdit}).status,
+                 Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t3", "o-t4", "o-t0"}));
+        QCOMPARE(player().undoDepthForActor(QStringLiteral("client-b")), 1);
+        QCOMPARE(player().redoDepthForActor(QStringLiteral("client-b")), 1);
+
+        QCOMPARE(submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::RedoQueueEdit}).status,
+                 Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t4"}));
+        QCOMPARE(player().undoDepthForActor(QStringLiteral("client-b")), 2);
+        QCOMPARE(player().redoDepthForActor(QStringLiteral("client-b")), 0);
+    }
+
+    // ---- I12: Cross-actor move undo restores causal eligibility for earlier actor's undo and redo ----
+    void crossActorMoveUndoUnblocksEarlierActorUndoAndRedo()
+    {
+        CoreClient clientA(*m_host, QStringLiteral("client-a"));
+        CoreClient clientB(*m_host, QStringLiteral("client-b"));
+        CoreClient agentC(*m_host, QStringLiteral("agent-c"));
+        QVERIFY(drain(clientA) && drain(clientB) && drain(agentC));
+
+        // Step 1: client-a appends T4.
+        QCOMPARE(submitAndAwait(clientA, CoreCommand{.kind = CoreCommand::Kind::AppendTracks,
+                                                     .tracks = {makeTrack("T4", "o-t4")}}).status,
+                 Async::Status::Ok);
+        // Step 2: client-b appends T3.
+        QCOMPARE(submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::AppendTracks,
+                                                     .tracks = {makeTrack("T3", "o-t3")}}).status,
+                 Async::Status::Ok);
+        // Step 3: agent-c moves o-t4 after o-t3 -> [o-t3, o-t4].
+        CoreCommand moveCmd{.kind = CoreCommand::Kind::MoveRows};
+        moveCmd.rows = {RowRef{0, -1, {}, QStringLiteral("o-t4"), {}}};
+        moveCmd.moveTargetKind = CoreCommand::MoveTargetKind::AfterOccurrence;
+        moveCmd.afterOccurrenceId = QStringLiteral("o-t3");
+        QCOMPARE(submitAndAwait(agentC, std::move(moveCmd)).status, Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t3", "o-t4"}));
+
+        // While agent-c's move is still active, client-a's undo must refuse with undo-conflict.
+        const CommandReply activeConflict = submitAndAwait(clientA, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit});
+        QCOMPARE(activeConflict.status, Async::Status::Failed);
+        QCOMPARE(activeConflict.error.code, QStringLiteral("undo-conflict"));
+        QCOMPARE(player().undoDepthForActor(QStringLiteral("client-a")), 1);
+
+        // Step 4: Empty redo on agent-c is a harmless no-op.
+        QCOMPARE(submitAndAwait(agentC, CoreCommand{.kind = CoreCommand::Kind::RedoQueueEdit}).status,
+                 Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t3", "o-t4"}));
+
+        // Step 5: agent-c undoes its move -> [o-t4, o-t3], unwinding o-t4's move touch.
+        QCOMPARE(submitAndAwait(agentC, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit}).status,
+                 Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t4", "o-t3"}));
+        QCOMPARE(player().undoDepthForActor(QStringLiteral("agent-c")), 0);
+        QCOMPARE(player().redoDepthForActor(QStringLiteral("agent-c")), 1);
+
+        // Step 6: client-a undoes its original append -> must now succeed and leave [o-t3].
+        CoreCommand undoA{.kind = CoreCommand::Kind::UndoQueueEdit};
+        undoA.undoPolicy = PlayerCore::UndoPolicy::RefuseIfWouldRemoveActive;
+        QCOMPARE(submitAndAwait(clientA, std::move(undoA)).status, Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t3"}));
+        QCOMPARE(player().undoDepthForActor(QStringLiteral("client-a")), 0);
+        QCOMPARE(player().redoDepthForActor(QStringLiteral("client-a")), 1);
+
+        // agent-c cannot redo its move while o-t4 is removed.
+        const CommandReply blockedMoveRedo = submitAndAwait(agentC, CoreCommand{.kind = CoreCommand::Kind::RedoQueueEdit});
+        QCOMPARE(blockedMoveRedo.status, Async::Status::Failed);
+        QCOMPARE(blockedMoveRedo.error.code, QStringLiteral("undo-conflict"));
+        QCOMPARE(player().redoDepthForActor(QStringLiteral("agent-c")), 1);
+
+        // client-a redoes its append, restoring [o-t4, o-t3]; agent-c can then redo its move cleanly.
+        QCOMPARE(submitAndAwait(clientA, CoreCommand{.kind = CoreCommand::Kind::RedoQueueEdit}).status,
+                 Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t4", "o-t3"}));
+        QCOMPARE(submitAndAwait(agentC, CoreCommand{.kind = CoreCommand::Kind::RedoQueueEdit}).status,
+                 Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t3", "o-t4"}));
+
+        // Undoing clearAll also unwinds its touch on restored rows so earlier actors can undo.
+        QCOMPARE(submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::ClearAll}).status,
+                 Async::Status::Ok);
+        QVERIFY(player().queue().isEmpty());
+        QCOMPARE(submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit}).status,
+                 Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t3", "o-t4"}));
+        QCOMPARE(submitAndAwait(agentC, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit}).status,
+                 Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t4", "o-t3"}));
+    }
+
+    // ---- I2 / I12: IntentionalReplace never misattributes prior playback to a never-played row ----
+    void intentionalReplaceUndoDoesNotSpliceNeverPlayedRow()
+    {
+        CoreClient clientA(*m_host, QStringLiteral("client-a"));
+        CoreClient clientB(*m_host, QStringLiteral("client-b"));
+        CoreClient agentC(*m_host, QStringLiteral("agent-c"));
+        QVERIFY(drain(clientA) && drain(clientB) && drain(agentC));
+
+        // Mirror pending-play backend state (source loaded before first audio rendered).
+        m_backend->autoEmitFirstAudio = false;
+
+        // Step 1: client-a inserts T5 at index 0.
+        CoreCommand ins{.kind = CoreCommand::Kind::InsertTracksAt,
+                        .tracks = {makeTrack("T5", "o-t5")},
+                        .index = 0};
+        QCOMPARE(submitAndAwait(clientA, std::move(ins)).status, Async::Status::Ok);
+
+        // Step 2: agent-c appends T1.
+        QCOMPARE(submitAndAwait(agentC, CoreCommand{.kind = CoreCommand::Kind::AppendTracks,
+                                                    .tracks = {makeTrack("T1", "o-t1")}}).status,
+                 Async::Status::Ok);
+
+        // Step 3: agent-c jumps to o-t5 -> active (Pending) playback belongs to o-t5.
+        CoreCommand jump{.kind = CoreCommand::Kind::PlayAt};
+        jump.row = RowRef{0, -1, {}, QStringLiteral("o-t5"), {}};
+        QCOMPARE(submitAndAwait(agentC, std::move(jump)).status, Async::Status::Ok);
+        QCOMPARE(player().currentOccurrenceId(), QStringLiteral("o-t5"));
+        QCOMPARE(player().playInstanceOccurrenceId(), QStringLiteral("o-t5"));
+        QCOMPARE(player().playInstanceState(), PlayInstanceState::Pending);
+        QVERIFY(m_backend->hasSource());
+
+        // Step 4: client-b performs IntentionalReplace at index 0 with fresh tracks (no playAt).
+        CoreCommand absRep{.kind = CoreCommand::Kind::ReplaceQueueAbsolute,
+                           .tracks = {makeTrack("T1", "o-new-1"), makeTrack("T2", "o-new-2")},
+                           .index = 0};
+        absRep.recordUndo = true;
+        QCOMPARE(submitAndAwait(clientB, std::move(absRep)).status, Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-new-1", "o-new-2"}));
+        QCOMPARE(player().queueIndex(), 0);
+
+        // Step 5: client-b undoes IntentionalReplace with PreserveActiveAround.
+        // Never-played row 0 (o-new-1) must NOT be spliced into the restored queue.
+        CoreCommand undoRep{.kind = CoreCommand::Kind::UndoQueueEdit};
+        undoRep.undoPolicy = PlayerCore::UndoPolicy::PreserveActiveAround;
+        QCOMPARE(submitAndAwait(clientB, std::move(undoRep)).status, Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t5", "o-t1"}));
+        QCOMPARE(player().queueIndex(), 0);
+        QCOMPARE(player().currentOccurrenceId(), QStringLiteral("o-t5"));
+
+        // Follow-up redo and earlier-actor undo must also observe detached playback (no stale resurrection).
+        CoreCommand redoRep{.kind = CoreCommand::Kind::RedoQueueEdit};
+        redoRep.undoPolicy = PlayerCore::UndoPolicy::PreserveActiveAround;
+        QCOMPARE(submitAndAwait(clientB, std::move(redoRep)).status, Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-new-1", "o-new-2"}));
+        QCOMPARE(player().queueIndex(), 0);
+
+        QCOMPARE(submitAndAwait(clientB, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit}).status,
+                 Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t5", "o-t1"}));
+
+        QCOMPARE(submitAndAwait(clientA, CoreCommand{.kind = CoreCommand::Kind::UndoQueueEdit}).status,
+                 Async::Status::Ok);
+        QCOMPARE(occurrenceIdsOf(player().queue()), (QStringList{"o-t1"}));
+        QCOMPARE(player().queueIndex(), -1);
+    }
 };
 
 QTEST_MAIN(P4CoreUndoTest)

@@ -187,6 +187,7 @@ muzaiten::PlayInstanceId PlayerCore::mintPlayInstance(
     const QString minted = QString::fromStdString(
         muzaiten::musicdata::TypeId::mint("play_instance").format());
     ++m_playInstanceMintCount;
+    m_activePlaybackDetachedByReset = false;
     m_playInstanceId = minted;
     m_playInstanceOccurrenceId = occurrenceId;
     m_playInstanceState = initialState;
@@ -2085,6 +2086,7 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
                              plan.device);
 
     m_pendingStagedStartPath.clear();
+    m_activePlaybackDetachedByReset = false;
     m_currentTrack = std::move(track);
     const auto resolvedUpdate = applyResolvedSourceMetadata(source);
     // A staged silent start defers its session notification to Play.
@@ -2511,6 +2513,7 @@ void PlayerCore::stop()
     m_activeSource = {};
     m_sessionTracker->end(PlaybackSessionEvent::EndReason::Stopped);
     m_pendingStagedStartPath.clear();
+    m_activePlaybackDetachedByReset = false;
     disarmStopAfter(/*restoreGaplessPreparation=*/false);
     if (m_playInstanceState != muzaiten::PlayInstanceState::None
         && m_playInstanceState != muzaiten::PlayInstanceState::Refused) {
@@ -2661,18 +2664,20 @@ void PlayerCore::appendAndPlay(const Track &track, const QString &actorId)
     const Track added = queueOccurrence(track, m_queue);
     m_queue.push_back(added);
     const quint64 seq = nextQueueOpSeq();
-    stampOccurrencesTouched({added.queueOccurrenceId}, seq);
+    const QStringList touchedIds{added.queueOccurrenceId};
+    pushOccurrenceTouch(touchedIds, seq);
     if (!m_suppressQueueUndo) {
         QueueUndoOp op;
         op.kind = QueueUndoOp::Kind::Insert;
         op.opSeq = seq;
         op.actorId = normalizeActorId(actorId);
+        op.touchedOccurrenceIds = touchedIds;
         op.playNextBoundaryBefore = playNextBefore;
         op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
         op.insertedTracks = {added};
         op.insertPrevAnchorOccId = prevAnchor;
         pushActorUndoOp(actorId, std::move(op));
-        recordQueueHistory(actorId, QStringLiteral("append"), {added.queueOccurrenceId});
+        recordQueueHistory(actorId, QStringLiteral("append"), touchedIds);
     }
     ++m_queueRevision;
     emit queueChanged();
@@ -2711,12 +2716,13 @@ void PlayerCore::playTracksNext(const QVector<Track> &tracks, const QString &act
             ids.push_back(occ.queueOccurrenceId);
         }
         const quint64 seq = nextQueueOpSeq();
-        stampOccurrencesTouched(ids, seq);
+        pushOccurrenceTouch(ids, seq);
         if (!m_suppressQueueUndo) {
             QueueUndoOp op;
             op.kind = QueueUndoOp::Kind::Insert;
             op.opSeq = seq;
             op.actorId = normalizeActorId(actorId);
+            op.touchedOccurrenceIds = ids;
             op.playNextBoundaryBefore = playNextBefore;
             op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
             op.insertedTracks = std::move(insertedTracks);
@@ -2758,12 +2764,13 @@ void PlayerCore::playTracksNext(const QVector<Track> &tracks, const QString &act
 
     m_playNextInsertIndex = insertAt + inserted;
     const quint64 seq = nextQueueOpSeq();
-    stampOccurrencesTouched(ids, seq);
+    pushOccurrenceTouch(ids, seq);
     if (!m_suppressQueueUndo) {
         QueueUndoOp op;
         op.kind = QueueUndoOp::Kind::Insert;
         op.opSeq = seq;
         op.actorId = normalizeActorId(actorId);
+        op.touchedOccurrenceIds = ids;
         op.playNextBoundaryBefore = playNextBefore;
         op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
         op.insertedTracks = std::move(insertedTracks);
@@ -2810,12 +2817,13 @@ void PlayerCore::appendTracks(const QVector<Track> &tracks, const QString &actor
     }
     collapsePlayNextIfStale();
     const quint64 seq = nextQueueOpSeq();
-    stampOccurrencesTouched(ids, seq);
+    pushOccurrenceTouch(ids, seq);
     if (!m_suppressQueueUndo) {
         QueueUndoOp op;
         op.kind = QueueUndoOp::Kind::Insert;
         op.opSeq = seq;
         op.actorId = normalizeActorId(actorId);
+        op.touchedOccurrenceIds = ids;
         op.playNextBoundaryBefore = playNextBefore;
         op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
         op.insertedTracks = std::move(insertedTracks);
@@ -2925,12 +2933,13 @@ void PlayerCore::insertTracksAt(int destinationRow, const QVector<Track> &tracks
     }
     collapsePlayNextIfStale();
     const quint64 seq = nextQueueOpSeq();
-    stampOccurrencesTouched(ids, seq);
+    pushOccurrenceTouch(ids, seq);
     if (!m_suppressQueueUndo) {
         QueueUndoOp op;
         op.kind = QueueUndoOp::Kind::Insert;
         op.opSeq = seq;
         op.actorId = normalizeActorId(actorId);
+        op.touchedOccurrenceIds = ids;
         op.playNextBoundaryBefore = playNextBefore;
         op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
         op.insertedTracks = std::move(insertedTracks);
@@ -3077,12 +3086,13 @@ void PlayerCore::moveRows(const QVector<int> &rows, int destinationRow, const QS
         m_playNextInsertIndex = std::clamp(m_queueIndex + 1, 0, static_cast<int>(m_queue.size()));
     }
     const quint64 seq = nextQueueOpSeq();
-    stampOccurrencesTouched(movedIds, seq);
+    pushOccurrenceTouch(movedIds, seq);
     if (!m_suppressQueueUndo) {
         QueueUndoOp op;
         op.kind = QueueUndoOp::Kind::Move;
         op.opSeq = seq;
         op.actorId = normalizeActorId(actorId);
+        op.touchedOccurrenceIds = movedIds;
         op.playNextBoundaryBefore = playNextBefore;
         op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
         op.movedItems = std::move(movedUndoItems);
@@ -3108,9 +3118,11 @@ void PlayerCore::removeRows(const QVector<int> &rows, const QString &actorId)
 
     // Capture playback state before mutating: if the current track is among the
     // removed rows we advance the backend onto its successor instead of leaving
-    // the (now-removed) audio playing.
-    const bool wasPlaying = m_backend->state() == PlaybackBackend::State::Playing;
-    const bool hadSource = m_backend->hasSource();
+    // the (now-removed) audio playing. Only attribute playback when the removed
+    // row actually owns active playback, never from a stale prior-queue source.
+    const bool hadActiveCurrent = hasActivePlayback();
+    const bool wasPlaying = hadActiveCurrent && m_backend->state() == PlaybackBackend::State::Playing;
+    const bool hadSource = hadActiveCurrent && m_backend->hasSource();
 
     QVector<int> sortedRows = rows;
     std::sort(sortedRows.begin(), sortedRows.end());
@@ -3196,12 +3208,13 @@ void PlayerCore::removeRows(const QVector<int> &rows, const QString &actorId)
     m_playNextInsertIndex = std::clamp(oldPlayNextInsertIndex - removedBeforePlayNextEnd,
                                        m_queueIndex + 1, static_cast<int>(m_queue.size()));
     const quint64 seq = nextQueueOpSeq();
-    stampOccurrencesTouched(removedIds, seq);
+    pushOccurrenceTouch(removedIds, seq);
     if (!m_suppressQueueUndo) {
         QueueUndoOp op;
         op.kind = QueueUndoOp::Kind::Remove;
         op.opSeq = seq;
         op.actorId = normalizeActorId(actorId);
+        op.touchedOccurrenceIds = removedIds;
         op.playNextBoundaryBefore = playNextBefore;
         op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
         op.removedItems = std::move(removedUndoItems);
@@ -3239,6 +3252,7 @@ void PlayerCore::removeRows(const QVector<int> &rows, const QString &actorId)
         ++m_playbackCommandGeneration;
         m_currentTrack = {};
         m_pendingStagedStartPath.clear();
+        m_activePlaybackDetachedByReset = false;
         disarmStopAfter(/*restoreGaplessPreparation=*/false);
         transitionPlayInstanceState(muzaiten::PlayInstanceState::Ended);
         m_backend->stop();
@@ -3282,12 +3296,13 @@ void PlayerCore::clearKeepingCurrent(const QString &actorId)
     m_playNextInsertIndex = 1;
     if (!removedUndoItems.isEmpty()) {
         const quint64 seq = nextQueueOpSeq();
-        stampOccurrencesTouched(removedIds, seq);
+        pushOccurrenceTouch(removedIds, seq);
         if (!m_suppressQueueUndo) {
             QueueUndoOp op;
             op.kind = QueueUndoOp::Kind::Remove;
             op.opSeq = seq;
             op.actorId = normalizeActorId(actorId);
+            op.touchedOccurrenceIds = removedIds;
             op.playNextBoundaryBefore = playNextBefore;
             op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
             op.removedItems = std::move(removedUndoItems);
@@ -3323,6 +3338,7 @@ void PlayerCore::clearAll(const QString &actorId)
     releaseActiveLease();
     m_activeSource = {};
     m_pendingStagedStartPath.clear();
+    m_activePlaybackDetachedByReset = false;
     disarmStopAfter(/*restoreGaplessPreparation=*/false);
     m_backend->stabilizeGaplessHandoff();
     m_sessionTracker->end(PlaybackSessionEvent::EndReason::Stopped);
@@ -3332,12 +3348,13 @@ void PlayerCore::clearAll(const QString &actorId)
     m_currentTrack = {};
     if (!beforeQueue.isEmpty()) {
         const quint64 seq = nextQueueOpSeq();
-        stampOccurrencesTouched(removedIds, seq);
+        pushOccurrenceTouch(removedIds, seq);
         if (!m_suppressQueueUndo) {
             QueueUndoOp op;
             op.kind = QueueUndoOp::Kind::Replace;
             op.opSeq = seq;
             op.actorId = normalizeActorId(actorId);
+            op.touchedOccurrenceIds = removedIds;
             op.playNextBoundaryBefore = playNextBefore;
             op.playNextBoundaryAfter = {};
             op.beforeQueue = beforeQueue;
@@ -3398,13 +3415,126 @@ QString PlayerCore::normalizeActorId(const QString &actorId)
     return actorId.isEmpty() ? defaultActorId() : actorId;
 }
 
-void PlayerCore::stampOccurrencesTouched(const QStringList &occurrenceIds, quint64 opSeq)
+quint64 PlayerCore::topOccurrenceTouchSeq(const QString &occurrenceId) const
+{
+    if (occurrenceId.isEmpty()) {
+        return 0;
+    }
+    const auto it = m_occurrenceTouchStacks.constFind(occurrenceId);
+    return (it != m_occurrenceTouchStacks.cend() && !it->isEmpty()) ? it->last() : 0;
+}
+
+void PlayerCore::pushOccurrenceTouch(const QStringList &occurrenceIds, quint64 opSeq)
 {
     for (const QString &id : occurrenceIds) {
-        if (!id.isEmpty()) {
-            m_occurrenceLastTouchSeq.insert(id, opSeq);
+        if (id.isEmpty()) {
+            continue;
+        }
+        auto &stack = m_occurrenceTouchStacks[id];
+        if (stack.isEmpty() || stack.last() != opSeq) {
+            stack.push_back(opSeq);
         }
     }
+    if (m_occurrenceTouchStacks.size() > m_touchPruneThreshold) {
+        pruneOccurrenceTouchStacks();
+    }
+}
+
+void PlayerCore::popOccurrenceTouch(const QStringList &occurrenceIds, quint64 expectedSeq)
+{
+    for (const QString &id : occurrenceIds) {
+        if (id.isEmpty()) {
+            continue;
+        }
+        const auto it = m_occurrenceTouchStacks.find(id);
+        if (it != m_occurrenceTouchStacks.end() && !it->isEmpty() && it->last() == expectedSeq) {
+            it->removeLast();
+            if (it->isEmpty()) {
+                m_occurrenceTouchStacks.erase(it);
+            }
+        }
+    }
+}
+
+bool PlayerCore::checkCausalTopTouch(const QString &occurrenceId, const QueueUndoOp &op, bool isRedo) const
+{
+    if (!isRedo) {
+        return topOccurrenceTouchSeq(occurrenceId) == op.opSeq;
+    }
+    return topOccurrenceTouchSeq(occurrenceId) == op.expectedTopTouchByOccurrence.value(occurrenceId, 0);
+}
+
+void PlayerCore::pruneOccurrenceTouchStacks()
+{
+    if (m_occurrenceTouchStacks.isEmpty()) {
+        m_touchPruneThreshold = 256;
+        return;
+    }
+    QSet<quint64> activeUndoSeqs;
+    QSet<QString> liveOccurrences;
+    liveOccurrences.reserve(m_queue.size() + 64);
+    for (const Track &t : m_queue) {
+        if (!t.queueOccurrenceId.isEmpty()) {
+            liveOccurrences.insert(t.queueOccurrenceId);
+        }
+    }
+    const auto markOpOccurrences = [&liveOccurrences](const QueueUndoOp &op) {
+        for (const QString &id : op.touchedOccurrenceIds) {
+            if (!id.isEmpty()) liveOccurrences.insert(id);
+        }
+        for (const Track &t : op.insertedTracks) {
+            if (!t.queueOccurrenceId.isEmpty()) liveOccurrences.insert(t.queueOccurrenceId);
+        }
+        for (const auto &item : op.removedItems) {
+            if (!item.track.queueOccurrenceId.isEmpty()) liveOccurrences.insert(item.track.queueOccurrenceId);
+        }
+        for (const auto &item : op.movedItems) {
+            if (!item.occurrenceId.isEmpty()) liveOccurrences.insert(item.occurrenceId);
+        }
+        for (const Track &t : op.beforeQueue) {
+            if (!t.queueOccurrenceId.isEmpty()) liveOccurrences.insert(t.queueOccurrenceId);
+        }
+        for (const Track &t : op.afterQueue) {
+            if (!t.queueOccurrenceId.isEmpty()) liveOccurrences.insert(t.queueOccurrenceId);
+        }
+        for (const QString &id : op.afterOccurrenceIds) {
+            if (!id.isEmpty()) liveOccurrences.insert(id);
+        }
+        for (auto expIt = op.expectedTopTouchByOccurrence.cbegin();
+             expIt != op.expectedTopTouchByOccurrence.cend(); ++expIt) {
+            if (!expIt.key().isEmpty()) liveOccurrences.insert(expIt.key());
+        }
+    };
+    for (auto it = m_actorUndoStacks.cbegin(); it != m_actorUndoStacks.cend(); ++it) {
+        for (const QueueUndoOp &op : it->undoStack) {
+            activeUndoSeqs.insert(op.opSeq);
+            markOpOccurrences(op);
+        }
+        for (const QueueUndoOp &op : it->redoStack) {
+            markOpOccurrences(op);
+        }
+    }
+    for (auto it = m_occurrenceTouchStacks.begin(); it != m_occurrenceTouchStacks.end();) {
+        if (!liveOccurrences.contains(it.key()) || it->isEmpty()) {
+            it = m_occurrenceTouchStacks.erase(it);
+            continue;
+        }
+        // Any entry strictly below the highest non-undoable sequence number can
+        // never be exposed as the stack top again.
+        auto &stack = it.value();
+        qsizetype keepFrom = 0;
+        for (qsizetype i = stack.size() - 1; i >= 0; --i) {
+            if (!activeUndoSeqs.contains(stack.at(i))) {
+                keepFrom = i;
+                break;
+            }
+        }
+        if (keepFrom > 0) {
+            stack.remove(0, keepFrom);
+        }
+        ++it;
+    }
+    m_touchPruneThreshold = std::max<qsizetype>(256, m_occurrenceTouchStacks.size() * 2);
 }
 
 void PlayerCore::pushActorUndoOp(const QString &actorId, QueueUndoOp op)
@@ -3417,10 +3547,18 @@ void PlayerCore::pushActorUndoOp(const QString &actorId, QueueUndoOp op)
     op.actorId = key;
     auto &stacks = m_actorUndoStacks[key];
     stacks.undoStack.push_back(std::move(op));
+    bool evictedOrCleared = false;
     if (stacks.undoStack.size() > kMaxQueueUndo) {
         stacks.undoStack.removeFirst();
+        evictedOrCleared = true;
     }
-    stacks.redoStack.clear();
+    if (!stacks.redoStack.isEmpty()) {
+        stacks.redoStack.clear();
+        evictedOrCleared = true;
+    }
+    if (evictedOrCleared) {
+        pruneOccurrenceTouchStacks();
+    }
     emit queueUndoStateChanged();
 }
 
@@ -3428,7 +3566,7 @@ void PlayerCore::recordQueueHistory(const QString &actorId, const QString &opera
 {
     constexpr int kMaxHistory = 256;
     m_queueOperationHistory.push_back(QueueHistoryEntry{
-        m_queueOpSeq,
+        ++m_queueHistorySeq,
         nowMs(),
         normalizeActorId(actorId),
         operation,
@@ -3459,11 +3597,22 @@ void PlayerCore::restorePlayNextBoundaryByOccurrence(const QString &boundaryOccu
 
 bool PlayerCore::hasActivePlayback() const
 {
-    if (currentOccurrenceId().isEmpty()) {
+    if (m_activePlaybackDetachedByReset) {
+        return false;
+    }
+    const QString curOcc = currentOccurrenceId();
+    if (curOcc.isEmpty()) {
+        return false;
+    }
+    const bool playInstanceMatchesCurrent = isPlayInstanceActive()
+        && m_playInstanceOccurrenceId == curOcc;
+    const bool loadedTrackMatchesCurrent = m_currentTrack.queueOccurrenceId == curOcc;
+    if (!playInstanceMatchesCurrent && !loadedTrackMatchesCurrent) {
         return false;
     }
     const auto st = m_backend->state();
-    return m_backend->hasSource()
+    return playInstanceMatchesCurrent
+        || m_backend->hasSource()
         || st == PlaybackBackend::State::Playing
         || st == PlaybackBackend::State::Paused
         || st == PlaybackBackend::State::Buffering;
@@ -3520,7 +3669,7 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const QString &actorId, QueueUnd
             if (idx < 0) {
                 return conflict(QStringLiteral("Inserted queue item was already removed"));
             }
-            if (m_occurrenceLastTouchSeq.value(t.queueOccurrenceId, 0) != op.opSeq) {
+            if (!checkCausalTopTouch(t.queueOccurrenceId, op, isRedo)) {
                 return conflict(QStringLiteral("Inserted queue item was modified by a later edit"));
             }
             if (activePlayback && t.queueOccurrenceId == curOccBefore) {
@@ -3553,16 +3702,24 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const QString &actorId, QueueUnd
         m_queue = std::move(nextQueue);
         m_queueIndex = curOccBefore.isEmpty() ? -1 : indexOfOccurrence(curOccBefore);
         restorePlayNextBoundaryByOccurrence(op.playNextBoundaryBefore);
-        const quint64 newSeq = nextQueueOpSeq();
-        stampOccurrencesTouched(touchedIds, newSeq);
 
         inverseOut = {};
         inverseOut.kind = QueueUndoOp::Kind::Remove;
-        inverseOut.opSeq = newSeq;
+        inverseOut.opSeq = op.opSeq;
         inverseOut.actorId = key;
+        inverseOut.touchedOccurrenceIds = touchedIds;
         inverseOut.playNextBoundaryBefore = playNextBefore;
         inverseOut.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
         inverseOut.removedItems = std::move(removedForInverse);
+        if (isRedo) {
+            pushOccurrenceTouch(touchedIds, op.opSeq);
+        } else {
+            popOccurrenceTouch(touchedIds, op.opSeq);
+            inverseOut.expectedTopTouchByOccurrence.reserve(touchedIds.size());
+            for (const QString &occ : touchedIds) {
+                inverseOut.expectedTopTouchByOccurrence.insert(occ, topOccurrenceTouchSeq(occ));
+            }
+        }
 
         m_routeWait.reset();
         cancelPendingInjectedServiceStart();
@@ -3591,7 +3748,7 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const QString &actorId, QueueUnd
             if (indexOfOccurrence(item.track.queueOccurrenceId) >= 0) {
                 return conflict(QStringLiteral("Removed queue item already exists in queue"));
             }
-            if (m_occurrenceLastTouchSeq.value(item.track.queueOccurrenceId, 0) != op.opSeq) {
+            if (!checkCausalTopTouch(item.track.queueOccurrenceId, op, isRedo)) {
                 return conflict(QStringLiteral("Removed queue item was modified by a later edit"));
             }
             if (!item.prevSurvivingOccId.isEmpty() && !item.nextSurvivingOccId.isEmpty()
@@ -3629,16 +3786,24 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const QString &actorId, QueueUnd
             }
         }
         restorePlayNextBoundaryByOccurrence(op.playNextBoundaryBefore);
-        const quint64 newSeq = nextQueueOpSeq();
-        stampOccurrencesTouched(touchedIds, newSeq);
 
         inverseOut = {};
         inverseOut.kind = QueueUndoOp::Kind::Insert;
-        inverseOut.opSeq = newSeq;
+        inverseOut.opSeq = op.opSeq;
         inverseOut.actorId = key;
+        inverseOut.touchedOccurrenceIds = touchedIds;
         inverseOut.playNextBoundaryBefore = playNextBefore;
         inverseOut.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
         inverseOut.insertedTracks = std::move(reinserted);
+        if (isRedo) {
+            pushOccurrenceTouch(touchedIds, op.opSeq);
+        } else {
+            popOccurrenceTouch(touchedIds, op.opSeq);
+            inverseOut.expectedTopTouchByOccurrence.reserve(touchedIds.size());
+            for (const QString &occ : touchedIds) {
+                inverseOut.expectedTopTouchByOccurrence.insert(occ, topOccurrenceTouchSeq(occ));
+            }
+        }
 
         m_routeWait.reset();
         cancelPendingInjectedServiceStart();
@@ -3665,7 +3830,7 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const QString &actorId, QueueUnd
             if (indexOfOccurrence(item.occurrenceId) < 0) {
                 return conflict(QStringLiteral("Moved occurrence is no longer in the queue"));
             }
-            if (m_occurrenceLastTouchSeq.value(item.occurrenceId, 0) != op.opSeq) {
+            if (!checkCausalTopTouch(item.occurrenceId, op, isRedo)) {
                 return conflict(QStringLiteral("Moved occurrence was edited by another actor"));
             }
             if (!item.prevSurvivingOccId.isEmpty() && !item.nextSurvivingOccId.isEmpty()
@@ -3736,16 +3901,24 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const QString &actorId, QueueUnd
         m_queue = std::move(working);
         m_queueIndex = curOccBefore.isEmpty() ? -1 : indexOfOccurrence(curOccBefore);
         restorePlayNextBoundaryByOccurrence(op.playNextBoundaryBefore);
-        const quint64 newSeq = nextQueueOpSeq();
-        stampOccurrencesTouched(movedIds, newSeq);
 
         inverseOut = {};
         inverseOut.kind = QueueUndoOp::Kind::Move;
-        inverseOut.opSeq = newSeq;
+        inverseOut.opSeq = op.opSeq;
         inverseOut.actorId = key;
+        inverseOut.touchedOccurrenceIds = movedIds;
         inverseOut.playNextBoundaryBefore = playNextBefore;
         inverseOut.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
         inverseOut.movedItems = std::move(inverseMoved);
+        if (isRedo) {
+            pushOccurrenceTouch(movedIds, op.opSeq);
+        } else {
+            popOccurrenceTouch(movedIds, op.opSeq);
+            inverseOut.expectedTopTouchByOccurrence.reserve(movedIds.size());
+            for (const QString &occ : movedIds) {
+                inverseOut.expectedTopTouchByOccurrence.insert(occ, topOccurrenceTouchSeq(occ));
+            }
+        }
 
         m_routeWait.reset();
         cancelPendingInjectedServiceStart();
@@ -3767,12 +3940,13 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const QString &actorId, QueueUnd
     for (const Track &t : m_queue) {
         currentIds.insert(t.queueOccurrenceId);
     }
-    // Any non-runtime-injected occurrence touched after this replacement conflicts.
+    // Any non-runtime-injected occurrence touched above the causal ceiling conflicts.
+    const quint64 causalCeiling = (isRedo && op.hasRedoWatermark) ? op.redoWatermark : op.opSeq;
     for (const Track &t : m_queue) {
         if (m_runtimeInjectedOccurrences.contains(t.queueOccurrenceId)) {
             continue;
         }
-        if (m_occurrenceLastTouchSeq.value(t.queueOccurrenceId, 0) > op.opSeq) {
+        if (topOccurrenceTouchSeq(t.queueOccurrenceId) > causalCeiling) {
             return conflict(QStringLiteral("Queue was modified by an intervening edit after replacement"));
         }
     }
@@ -3848,17 +4022,23 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const QString &actorId, QueueUnd
     restoredIdList.reserve(restored.size());
     for (const Track &t : restored) restoredIdList.push_back(t.queueOccurrenceId);
 
-    const quint64 newSeq = nextQueueOpSeq();
-    stampOccurrencesTouched(restoredIdList, newSeq);
-
     m_queue = std::move(restored);
     m_queueIndex = newIndex;
     restorePlayNextBoundaryByOccurrence(op.playNextBoundaryBefore);
 
+    if (isRedo) {
+        pushOccurrenceTouch(op.touchedOccurrenceIds, op.opSeq);
+    } else {
+        popOccurrenceTouch(op.touchedOccurrenceIds, op.opSeq);
+    }
+
     inverseOut = {};
     inverseOut.kind = QueueUndoOp::Kind::Replace;
-    inverseOut.opSeq = newSeq;
+    inverseOut.opSeq = op.opSeq;
     inverseOut.actorId = key;
+    inverseOut.touchedOccurrenceIds = op.touchedOccurrenceIds;
+    inverseOut.hasRedoWatermark = !isRedo;
+    inverseOut.redoWatermark = isRedo ? 0 : m_queueOpSeq;
     inverseOut.playNextBoundaryBefore = playNextBefore;
     inverseOut.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
     inverseOut.beforeQueue = currentQueueSnapshot;
@@ -3902,6 +4082,7 @@ PlayerCore::UndoOutcome PlayerCore::undoQueueEditForActor(const QString &actorId
     it->redoStack.push_back(std::move(inverse));
     if (it->redoStack.size() > kMaxQueueUndo) {
         it->redoStack.removeFirst();
+        pruneOccurrenceTouchStacks();
     }
     emit queueUndoStateChanged();
     return outcome;
@@ -3925,6 +4106,7 @@ PlayerCore::UndoOutcome PlayerCore::redoQueueEditForActor(const QString &actorId
     it->undoStack.push_back(std::move(inverse));
     if (it->undoStack.size() > kMaxQueueUndo) {
         it->undoStack.removeFirst();
+        pruneOccurrenceTouchStacks();
     }
     emit queueUndoStateChanged();
     return outcome;
@@ -3943,11 +4125,13 @@ bool PlayerCore::redoQueueEdit()
 void PlayerCore::clearQueueUndoHistory()
 {
     const bool hadState = !m_actorUndoStacks.isEmpty()
-        || !m_occurrenceLastTouchSeq.isEmpty()
+        || !m_occurrenceTouchStacks.isEmpty()
         || !m_runtimeInjectedOccurrences.isEmpty()
         || !m_queueOperationHistory.isEmpty();
     m_actorUndoStacks.clear();
-    m_occurrenceLastTouchSeq.clear();
+    m_occurrenceTouchStacks.clear();
+    m_touchPruneThreshold = 256;
+    m_queueHistorySeq = 0;
     m_runtimeInjectedOccurrences.clear();
     m_queueOperationHistory.clear();
     if (hadState) {
@@ -4384,9 +4568,7 @@ void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNex
                             QueueResetIntent intent, const QString &actorId, bool recordUndo)
 {
     const QVector<Track> beforeQueue = m_queue;
-    const QString beforeCurOcc = !currentOccurrenceId().isEmpty()
-        ? currentOccurrenceId()
-        : m_currentTrack.queueOccurrenceId;
+    const QString beforeCurOcc = currentOccurrenceId();
     const int beforeCurIndex = m_queueIndex;
     const QString playNextBefore = playNextBoundaryOccurrenceId();
 
@@ -4521,19 +4703,21 @@ void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNex
     ++m_queueRevision;
     if (!preserveActive) {
         ++m_queueResetGeneration;
+        m_activePlaybackDetachedByReset = true;
     }
 
     QStringList afterIds;
     afterIds.reserve(m_queue.size());
     for (const Track &t : m_queue) afterIds.push_back(t.queueOccurrenceId);
     const quint64 seq = nextQueueOpSeq();
-    stampOccurrencesTouched(afterIds, seq);
+    pushOccurrenceTouch(afterIds, seq);
 
     if (recordUndo && !m_suppressQueueUndo) {
         QueueUndoOp op;
         op.kind = QueueUndoOp::Kind::Replace;
         op.opSeq = seq;
         op.actorId = normalizeActorId(actorId);
+        op.touchedOccurrenceIds = afterIds;
         op.playNextBoundaryBefore = playNextBefore;
         op.playNextBoundaryAfter = playNextBoundaryOccurrenceId();
         op.beforeQueue = beforeQueue;
@@ -5982,6 +6166,7 @@ void PlayerCore::stageExistingAutoNext(const AutoNext &next)
             playCurrent({false, true, /*stagedStart=*/true});
         } else {
             m_activeSource = localSource(QUrl::fromLocalFile(candidatePath));
+            m_activePlaybackDetachedByReset = false;
             m_sessionTracker->stage(candidate, m_activeSource, false, ++m_playbackSessionGeneration);
             m_backend->loadPaused(m_activeSource.url);
             prepareNext();

@@ -562,6 +562,10 @@ private:
         Kind kind = Kind::Insert;
         quint64 opSeq = 0;
         QString actorId;
+        QStringList touchedOccurrenceIds;
+        QHash<QString, quint64> expectedTopTouchByOccurrence;
+        quint64 redoWatermark = 0;
+        bool hasRedoWatermark = false;
         QString playNextBoundaryBefore;
         QString playNextBoundaryAfter;
         // Insert
@@ -590,7 +594,11 @@ private:
     };
     static QString normalizeActorId(const QString &actorId);
     quint64 nextQueueOpSeq() { return ++m_queueOpSeq; }
-    void stampOccurrencesTouched(const QStringList &occurrenceIds, quint64 opSeq);
+    quint64 topOccurrenceTouchSeq(const QString &occurrenceId) const;
+    void pushOccurrenceTouch(const QStringList &occurrenceIds, quint64 opSeq);
+    void popOccurrenceTouch(const QStringList &occurrenceIds, quint64 expectedSeq);
+    bool checkCausalTopTouch(const QString &occurrenceId, const QueueUndoOp &op, bool isRedo) const;
+    void pruneOccurrenceTouchStacks();
     void pushActorUndoOp(const QString &actorId, QueueUndoOp op);
     void recordQueueHistory(const QString &actorId, const QString &operation, const QStringList &occurrenceIds);
     void restorePlayNextBoundaryByOccurrence(const QString &boundaryOccurrenceId);
@@ -780,8 +788,14 @@ private:
     bool m_skipPending = false;
     QHash<QString, ActorUndoStacks> m_actorUndoStacks;
     quint64 m_queueOpSeq = 0;
-    QHash<QString, quint64> m_occurrenceLastTouchSeq;
+    quint64 m_queueHistorySeq = 0;
+    QHash<QString, QVector<quint64>> m_occurrenceTouchStacks;
+    qsizetype m_touchPruneThreshold = 256;
     QSet<QString> m_runtimeInjectedOccurrences;
     QVector<QueueHistoryEntry> m_queueOperationHistory;
     bool m_suppressQueueUndo = false;
+    // Set when resetQueue() does not preserve the active occurrence, detaching any
+    // prior backend or play-instance state from queue-undo attribution until a new
+    // playback start occurs on the current queue.
+    bool m_activePlaybackDetachedByReset = false;
 };
