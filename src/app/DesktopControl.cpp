@@ -1,5 +1,7 @@
 #include "app/DesktopControl.h"
+#include "core/RuntimeIdentity.h"
 #include "core/TimingHistory.h"
+#include "ipc/IpcPolicy.h"
 #include "ipc/IpcSocket.h"
 #include "playback/SilentOutput.h"
 #include <QCoreApplication>
@@ -49,8 +51,48 @@ bool DesktopControl::listen()
 
 QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &args)
 {
+    const auto *req = m_server.currentRequest();
+    const auto caps = req ? req->capabilities : muzaiten::ipc::ClientCapabilities::legacyDefault();
+
+    if (command == u"hello"_s) {
+        std::optional<muzaiten::ipc::ClientCapabilities> requestedCaps;
+        const bool hasTier = args.contains(u"access_tier"_s) || args.contains(u"tier"_s);
+        if (hasTier) {
+            const QString tierText = args.contains(u"access_tier"_s)
+                ? args.value(u"access_tier"_s).toString()
+                : args.value(u"tier"_s).toString();
+            const auto parsed = muzaiten::parseAccessTier(tierText);
+            if (!parsed.has_value()) {
+                return {{u"code"_s, u"invalid-tier"_s}, {u"error"_s, u"Unknown access tier"_s}};
+            }
+            std::optional<bool> interactiveOpt;
+            if (args.contains(u"interactive"_s)) interactiveOpt = args.value(u"interactive"_s).toBool();
+            requestedCaps = muzaiten::ipc::ClientCapabilities::forTier(*parsed, interactiveOpt);
+        }
+        QString errCode, errMsg;
+        if (!m_server.configureCurrentClient(args.value(u"client_id"_s).toString().trimmed(),
+                                             args.value(u"actor_id"_s).toString().trimmed(),
+                                             requestedCaps, std::nullopt, &errCode, &errMsg)) {
+            return {{u"code"_s, errCode}, {u"error"_s, errMsg}};
+        }
+        const auto *updated = m_server.currentRequest();
+        const auto effective = updated ? updated->capabilities : caps;
+        return {{u"client_id"_s, updated ? updated->clientId : QString{}},
+                {u"tier"_s, muzaiten::accessTierName(effective.tier)},
+                {u"capabilities"_s, effective.toJson()},
+                {u"pid"_s, QCoreApplication::applicationPid()},
+                {u"profile"_s, IpcSocket::profileId(m_stateDir)},
+                {u"generation"_s, m_generation}};
+    }
+
+    QString denial;
+    if (!muzaiten::ipc::isDesktopCommandAllowed(caps, command, args, &denial)) {
+        return {{u"code"_s, u"unauthorized-tier"_s}, {u"error"_s, denial}};
+    }
+
     if (args.contains(u"store_generation"_s) && args.value(u"store_generation"_s).toString() != m_generation)
-        return error(u"The running instance has a different store generation"_s);
+        return {{u"code"_s, u"wrong-generation"_s},
+                {u"error"_s, u"The running instance has a different store generation"_s}};
     if (command == u"raise") {
         emit raiseRequested();
         return {{u"status"_s, QJsonObject{{u"generation"_s, m_generation}}}};

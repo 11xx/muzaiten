@@ -2,6 +2,7 @@
 #define SECRET_API_SUBJECT_TO_CHANGE
 #include <libsecret/secret.h>
 
+#include "core/SecretRedactor.h"
 #include "extensions/ExtensionSecrets.h"
 #include "extensions/ExtensionSecretVault.h"
 #include <QCryptographicHash>
@@ -613,7 +614,18 @@ void ExtensionSecrets::wipe(QByteArray &bytes)
     bytes.clear();
 }
 
-ExtensionSecrets::Sensitive::~Sensitive() { wipe(bytes); }
+ExtensionSecrets::Sensitive::Sensitive(QByteArray value)
+    : bytes(std::move(value))
+    , redactionHandle(muzaiten::SecretRedactor::global().registerProtectedValue(bytes))
+{
+}
+
+ExtensionSecrets::Sensitive::~Sensitive()
+{
+    muzaiten::SecretRedactor::global().unregisterProtectedValue(redactionHandle);
+    redactionHandle = 0;
+    wipe(bytes);
+}
 
 ExtensionSecrets::Value ExtensionSecrets::passphrase(QString text)
 {

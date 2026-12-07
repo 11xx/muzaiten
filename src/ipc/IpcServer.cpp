@@ -1,8 +1,8 @@
 #include "ipc/IpcServer.h"
 #include "ipc/IpcSocket.h"
-#include <mutex>
 
-
+#include <QCryptographicHash>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QLockFile>
@@ -11,6 +11,9 @@
 #include <QPointer>
 #include <QSet>
 
+#include <algorithm>
+#include <limits>
+#include <mutex>
 #include <utility>
 
 #ifdef Q_OS_UNIX
@@ -23,22 +26,53 @@ namespace {
 std::mutex ownerMutex;
 QSet<QString> desktopOwners;
 
-// Each newline-delimited request has a bounded buffer.
-constexpr qsizetype maxRequestBytes = 64 * 1024;
-
-QByteArray encodeReply(QJsonObject payload)
+QJsonObject errorPayload(const QString &message, const QString &code = {})
 {
-    const QString error = payload.take(QStringLiteral("error")).toString();
-    payload.insert(QStringLiteral("ok"), error.isEmpty());
-    if (!error.isEmpty()) {
-        payload.insert(QStringLiteral("error"), error);
+    QJsonObject out{{QStringLiteral("error"), message}};
+    if (!code.isEmpty()) {
+        out.insert(QStringLiteral("code"), code);
     }
-    return QJsonDocument(payload).toJson(QJsonDocument::Compact) + '\n';
+    return out;
 }
 
-QJsonObject errorPayload(const QString &message)
+QJsonValue envelopeValue(const QJsonObject &request, const QJsonObject &args, const QString &key)
 {
-    return {{QStringLiteral("error"), message}};
+    if (request.contains(key)) {
+        return request.value(key);
+    }
+    if (args.contains(key)) {
+        return args.value(key);
+    }
+    return QJsonValue::Undefined;
+}
+
+bool hasEnvelopeKey(const QJsonObject &request, const QJsonObject &args, const QString &key)
+{
+    return request.contains(key) || args.contains(key);
+}
+
+QByteArray computeCanonicalPayloadHash(const QString &command, const QJsonObject &args)
+{
+    QJsonObject stripped = args;
+    static const QStringList envelopeKeys{
+        QStringLiteral("actor_id"),
+        QStringLiteral("client_id"),
+        QStringLiteral("store_generation"),
+        QStringLiteral("incarnation"),
+        QStringLiteral("command_id"),
+        QStringLiteral("not_after_ms"),
+        QStringLiteral("access_tier"),
+        QStringLiteral("tier"),
+    };
+    for (const QString &k : envelopeKeys) {
+        stripped.remove(k);
+    }
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    const QByteArray cmdUtf8 = command.toUtf8();
+    hash.addData(cmdUtf8);
+    hash.addData(QByteArrayView("\x1f", 1));
+    hash.addData(QJsonDocument(stripped).toJson(QJsonDocument::Compact));
+    return hash.result();
 }
 
 } // namespace
@@ -46,6 +80,7 @@ QJsonObject errorPayload(const QString &message)
 IpcServer::IpcServer(QObject *parent)
     : QObject(parent)
     , m_server(new QLocalServer(this))
+    , m_redactor(&muzaiten::SecretRedactor::global())
 {
     m_server->setSocketOptions(QLocalServer::UserAccessOption);
     connect(m_server, &QLocalServer::newConnection, this, &IpcServer::onNewConnection);
@@ -56,6 +91,31 @@ IpcServer::~IpcServer()
     const std::lock_guard lock(ownerMutex);
     m_server->close();
     if (!m_desktopState.isEmpty()) desktopOwners.remove(m_desktopState);
+}
+
+void IpcServer::setLimits(ClientLimits limits)
+{
+    limits.maxRequestBytes = std::max<qsizetype>(1024, limits.maxRequestBytes);
+    limits.maxOutboundBytes = std::max<qsizetype>(1024, limits.maxOutboundBytes);
+    limits.maxReadyReplyBytes = std::max<qsizetype>(1024, limits.maxReadyReplyBytes);
+    limits.maxPendingDeferredReplies = std::max(1, limits.maxPendingDeferredReplies);
+    limits.maxDeltaBacklog = std::max(1, limits.maxDeltaBacklog);
+    m_limits = limits;
+    for (auto it = m_clients.begin(); it != m_clients.end(); ++it) {
+        if (QLocalSocket *socket = it.key()) {
+            socket->setReadBufferSize(m_limits.maxRequestBytes + 1);
+        }
+    }
+}
+
+void IpcServer::setRedactor(const muzaiten::SecretRedactor *redactor)
+{
+    m_redactor = redactor != nullptr ? redactor : &muzaiten::SecretRedactor::global();
+}
+
+void IpcServer::setDefaultCapabilities(muzaiten::ipc::ClientCapabilities capabilities)
+{
+    m_defaultCapabilities = capabilities;
 }
 
 bool IpcServer::listenForDesktop(const QString &stateDir)
@@ -79,6 +139,27 @@ void IpcServer::setHandler(Handler handler)
     m_handler = std::move(handler);
 }
 
+QByteArray IpcServer::encodeReply(QJsonObject payload) const
+{
+    if (m_redactor != nullptr) {
+        payload = m_redactor->redactJson(payload);
+    }
+    const QString error = payload.take(QStringLiteral("error")).toString();
+    payload.insert(QStringLiteral("ok"), error.isEmpty());
+    if (!error.isEmpty()) {
+        payload.insert(QStringLiteral("error"), error);
+    }
+    return QJsonDocument(payload).toJson(QJsonDocument::Compact) + '\n';
+}
+
+QByteArray IpcServer::encodeEvent(QJsonObject payload) const
+{
+    if (m_redactor != nullptr) {
+        payload = m_redactor->redactJson(payload);
+    }
+    return QJsonDocument(payload).toJson(QJsonDocument::Compact) + '\n';
+}
+
 IpcServer::Reply IpcServer::deferReply(DisconnectHandler onDisconnect)
 {
     if (m_handlerCall == nullptr) {
@@ -88,7 +169,14 @@ IpcServer::Reply IpcServer::deferReply(DisconnectHandler onDisconnect)
     if (order == m_replyOrder.end()) {
         return {};
     }
+    if (order->pendingDeferred >= m_limits.maxPendingDeferredReplies) {
+        m_handlerCall->deferralRefused = true;
+        ++m_stats.refusedDeferredReplies;
+        return [](const QJsonObject &) {};
+    }
     m_handlerCall->deferred = true;
+    ++order->pendingDeferred;
+    order->deferredRequests.insert(m_handlerCall->request);
     if (onDisconnect) {
         order->disconnectHandlers.insert(m_handlerCall->request, std::move(onDisconnect));
     }
@@ -97,13 +185,18 @@ IpcServer::Reply IpcServer::deferReply(DisconnectHandler onDisconnect)
         if (server.isNull() || socket.isNull()) {
             return;
         }
-        server->answer(socket, request, encodeReply(payload));
+        server->answer(socket, request, server->encodeReply(payload));
     };
 }
 
 QObject *IpcServer::requester() const
 {
     return m_handlerCall ? m_handlerCall->socket : nullptr;
+}
+
+const IpcServer::RequestContext *IpcServer::currentRequest() const
+{
+    return m_handlerCall ? &m_handlerCall->context : nullptr;
 }
 
 bool IpcServer::isRequesterConnected(const QObject *requester) const
@@ -128,22 +221,388 @@ bool IpcServer::isRequesterConnected(const QObject *requester) const
     return true;
 }
 
+bool IpcServer::configureCurrentClient(const QString &clientId, const QString &actorId,
+                                       std::optional<muzaiten::ipc::ClientCapabilities> requestedCaps,
+                                       std::optional<bool> requireGeneration,
+                                       QString *errorCode, QString *errorMessage)
+{
+    if (m_handlerCall == nullptr || m_handlerCall->socket == nullptr) {
+        if (errorCode) *errorCode = QStringLiteral("unavailable");
+        if (errorMessage) *errorMessage = QStringLiteral("No active IPC client connection");
+        return false;
+    }
+    auto it = m_clients.find(m_handlerCall->socket);
+    if (it == m_clients.end()) {
+        if (errorCode) *errorCode = QStringLiteral("unavailable");
+        if (errorMessage) *errorMessage = QStringLiteral("IPC client session not found");
+        return false;
+    }
+    if (requestedCaps.has_value()) {
+        if (!it->capabilities.canNarrowTo(*requestedCaps)) {
+            if (errorCode) *errorCode = QStringLiteral("unauthorized-tier");
+            if (errorMessage) *errorMessage = QStringLiteral("Cannot escalate connection access tier");
+            return false;
+        }
+        it->capabilities = it->capabilities.narrowTo(*requestedCaps);
+        m_handlerCall->context.capabilities = it->capabilities;
+    }
+    if (!clientId.isEmpty()) {
+        it->clientId = clientId;
+        m_handlerCall->context.clientId = clientId;
+        if (it->actorId.isEmpty() && actorId.isEmpty()) {
+            it->actorId = clientId;
+            m_handlerCall->context.actorId = clientId;
+        }
+    }
+    if (!actorId.isEmpty()) {
+        it->actorId = actorId;
+        m_handlerCall->context.actorId = actorId;
+    }
+    if (requireGeneration.has_value()) {
+        it->requireGeneration = it->requireGeneration || *requireGeneration;
+        m_handlerCall->context.requireGeneration = it->requireGeneration;
+    }
+    return true;
+}
+
+void IpcServer::setCurrentClientSubscribed(bool subscribed, const QStringList &domains, quint64 initialAckRevision)
+{
+    if (m_handlerCall == nullptr || m_handlerCall->socket == nullptr) {
+        return;
+    }
+    auto it = m_clients.find(m_handlerCall->socket);
+    if (it == m_clients.end()) {
+        return;
+    }
+    it->subscribed = subscribed;
+    it->subscribedDomains.clear();
+    for (const QString &domain : domains) {
+        const QString trimmed = domain.trimmed().toLower();
+        if (!trimmed.isEmpty()) {
+            it->subscribedDomains.insert(trimmed);
+        }
+    }
+    if (subscribed) {
+        it->acknowledgedRevision = initialAckRevision;
+        it->lastOfferedRevision = initialAckRevision;
+        it->unackedDeltas = 0;
+        it->rebaseRequired = false;
+        it->rebaseNoticePending = false;
+    }
+}
+
+bool IpcServer::acknowledgeCurrentClientRevision(quint64 revision, bool *rebaseRequiredOut,
+                                                 quint64 *droppedDeltasOut)
+{
+    if (m_handlerCall == nullptr || m_handlerCall->socket == nullptr) {
+        return false;
+    }
+    auto it = m_clients.find(m_handlerCall->socket);
+    if (it == m_clients.end()) {
+        return false;
+    }
+    if (revision > it->acknowledgedRevision) {
+        it->acknowledgedRevision = revision;
+    }
+    if (!it->rebaseRequired && it->acknowledgedRevision >= it->lastOfferedRevision) {
+        it->unackedDeltas = 0;
+    } else if (!it->rebaseRequired && it->unackedDeltas > 0) {
+        it->unackedDeltas = std::max(0, it->unackedDeltas - 1);
+    }
+    if (rebaseRequiredOut != nullptr) {
+        *rebaseRequiredOut = it->rebaseRequired;
+    }
+    if (droppedDeltasOut != nullptr) {
+        *droppedDeltasOut = it->droppedDeltas;
+    }
+    return true;
+}
+
+quint64 IpcServer::clearCurrentClientRebase(quint64 rebasedRevision)
+{
+    if (m_handlerCall == nullptr || m_handlerCall->socket == nullptr) {
+        return 0;
+    }
+    auto it = m_clients.find(m_handlerCall->socket);
+    if (it == m_clients.end()) {
+        return 0;
+    }
+    const quint64 dropped = it->droppedDeltas;
+    it->rebaseRequired = false;
+    it->rebaseNoticePending = false;
+    it->unackedDeltas = 0;
+    it->acknowledgedRevision = std::max(it->acknowledgedRevision, rebasedRevision);
+    it->lastOfferedRevision = std::max(it->lastOfferedRevision, rebasedRevision);
+    it->latestSkippedRevision = 0;
+    return dropped;
+}
+
+bool IpcServer::isCurrentClientSubscribed(const QString &domain) const
+{
+    if (m_handlerCall == nullptr || m_handlerCall->socket == nullptr) {
+        return false;
+    }
+    const auto it = m_clients.constFind(m_handlerCall->socket);
+    if (it == m_clients.cend() || !it->subscribed) {
+        return false;
+    }
+    if (domain.isEmpty() || it->subscribedDomains.isEmpty()) {
+        return true;
+    }
+    return it->subscribedDomains.contains(domain.toLower());
+}
+
+void IpcServer::publishEvent(const QString &domain, quint64 revision, const QJsonObject &eventPayload,
+                             QObject *onlySocket)
+{
+    if (m_clients.isEmpty()) {
+        return;
+    }
+    const QString normalizedDomain = domain.trimmed().toLower();
+    QJsonObject envelope = eventPayload;
+    if (!envelope.contains(QStringLiteral("domain"))) {
+        envelope.insert(QStringLiteral("domain"), normalizedDomain);
+    }
+    if (revision != 0 && !envelope.contains(QStringLiteral("revision"))) {
+        envelope.insert(QStringLiteral("revision"), static_cast<qint64>(revision));
+    }
+    const QByteArray frame = encodeEvent(std::move(envelope));
+
+    auto *targetSocket = qobject_cast<QLocalSocket *>(onlySocket);
+    const auto sockets = m_clients.keys();
+    for (QLocalSocket *socket : sockets) {
+        if (targetSocket != nullptr && socket != targetSocket) {
+            continue;
+        }
+        auto clientIt = m_clients.find(socket);
+        auto orderIt = m_replyOrder.find(socket);
+        if (clientIt == m_clients.end() || orderIt == m_replyOrder.end()) {
+            continue;
+        }
+        ClientSession &client = clientIt.value();
+        if (!client.subscribed) {
+            continue;
+        }
+        if (!client.subscribedDomains.isEmpty() && !client.subscribedDomains.contains(normalizedDomain)) {
+            continue;
+        }
+        if (socket->state() != QLocalSocket::ConnectedState) {
+            continue;
+        }
+        if (client.rebaseRequired) {
+            ++client.droppedDeltas;
+            ++m_stats.totalDroppedDeltas;
+            client.latestSkippedRevision = std::max(client.latestSkippedRevision, revision);
+            continue;
+        }
+        const qsizetype currentQueued = static_cast<qsizetype>(socket->bytesToWrite()) + orderIt->readyBytes;
+        const bool overOutboundBytes = (currentQueued + frame.size()) > m_limits.maxOutboundBytes;
+        const bool overDeltaBacklog = client.unackedDeltas >= m_limits.maxDeltaBacklog;
+        if (overOutboundBytes || overDeltaBacklog) {
+            client.rebaseRequired = true;
+            client.rebaseNoticePending = true;
+            ++client.rebaseTransitions;
+            ++client.droppedDeltas;
+            ++m_stats.totalRebaseTransitions;
+            ++m_stats.totalDroppedDeltas;
+            client.latestSkippedRevision = std::max(client.latestSkippedRevision, revision);
+            tryFlushRebaseNotice(socket);
+            continue;
+        }
+        socket->write(frame);
+        socket->flush();
+        const qsizetype queuedAfter = static_cast<qsizetype>(socket->bytesToWrite()) + orderIt->readyBytes;
+        client.peakOutboundBytes = std::max(client.peakOutboundBytes, queuedAfter);
+        client.lastOfferedRevision = std::max(client.lastOfferedRevision, revision);
+        ++client.unackedDeltas;
+    }
+}
+
+void IpcServer::tryFlushRebaseNotice(QLocalSocket *socket)
+{
+    auto clientIt = m_clients.find(socket);
+    auto orderIt = m_replyOrder.find(socket);
+    if (clientIt == m_clients.end() || orderIt == m_replyOrder.end()) {
+        return;
+    }
+    ClientSession &client = clientIt.value();
+    if (!client.rebaseRequired || !client.rebaseNoticePending || socket->state() != QLocalSocket::ConnectedState) {
+        return;
+    }
+    const QByteArray notice = encodeEvent({
+        {QStringLiteral("type"), QStringLiteral("rebase-required")},
+        {QStringLiteral("acknowledged_revision"), static_cast<qint64>(client.acknowledgedRevision)},
+        {QStringLiteral("current_revision"), static_cast<qint64>(std::max(client.lastOfferedRevision, client.latestSkippedRevision))},
+        {QStringLiteral("dropped_deltas"), static_cast<qint64>(client.droppedDeltas)},
+    });
+    const qsizetype currentQueued = static_cast<qsizetype>(socket->bytesToWrite()) + orderIt->readyBytes;
+    if (currentQueued + notice.size() <= m_limits.maxOutboundBytes) {
+        socket->write(notice);
+        socket->flush();
+        const qsizetype queuedAfter = static_cast<qsizetype>(socket->bytesToWrite()) + orderIt->readyBytes;
+        client.peakOutboundBytes = std::max(client.peakOutboundBytes, queuedAfter);
+        client.rebaseNoticePending = false;
+    }
+}
+
+void IpcServer::registerExternalPin(ExternalPin pin)
+{
+    if (pin.pinId.isEmpty()) {
+        return;
+    }
+    m_externalPins.insert(pin.pinId, std::move(pin));
+}
+
+void IpcServer::releaseExternalPin(const QString &pinId)
+{
+    m_externalPins.remove(pinId);
+}
+
+QVector<IpcServer::ExternalPin> IpcServer::externalPins() const
+{
+    return m_externalPins.values().toVector();
+}
+
+QJsonObject IpcServer::diagnosticsJson(quint64 currentRuntimeRevision) const
+{
+    QJsonArray clientsArray;
+    int slowClients = 0;
+    int subscribedClients = 0;
+    quint64 minAckRevision = std::numeric_limits<quint64>::max();
+
+    for (auto it = m_clients.constBegin(); it != m_clients.constEnd(); ++it) {
+        QLocalSocket *socket = it.key();
+        const ClientSession &client = it.value();
+        const auto orderIt = m_replyOrder.constFind(socket);
+        const qsizetype readyBytes = orderIt != m_replyOrder.cend() ? orderIt->readyBytes : 0;
+        const int pendingDeferred = orderIt != m_replyOrder.cend() ? orderIt->pendingDeferred : 0;
+        const qsizetype outboundQueued = static_cast<qsizetype>(socket ? socket->bytesToWrite() : 0) + readyBytes;
+        const bool isSlow = client.rebaseRequired || outboundQueued >= (m_limits.maxOutboundBytes / 2);
+        if (isSlow) {
+            ++slowClients;
+        }
+        if (client.subscribed) {
+            ++subscribedClients;
+            minAckRevision = std::min(minAckRevision, client.acknowledgedRevision);
+        }
+        clientsArray.append(QJsonObject{
+            {QStringLiteral("client_id"), client.clientId},
+            {QStringLiteral("actor_id"), client.actorId},
+            {QStringLiteral("tier"), muzaiten::accessTierName(client.capabilities.tier)},
+            {QStringLiteral("subscribed"), client.subscribed},
+            {QStringLiteral("acknowledged_revision"), static_cast<qint64>(client.acknowledgedRevision)},
+            {QStringLiteral("last_offered_revision"), static_cast<qint64>(client.lastOfferedRevision)},
+            {QStringLiteral("outbound_queued_bytes"), static_cast<qint64>(outboundQueued)},
+            {QStringLiteral("peak_outbound_bytes"), static_cast<qint64>(std::max(client.peakOutboundBytes, outboundQueued))},
+            {QStringLiteral("pending_deferred_replies"), pendingDeferred},
+            {QStringLiteral("unacked_deltas"), client.unackedDeltas},
+            {QStringLiteral("rebase_required"), client.rebaseRequired},
+            {QStringLiteral("dropped_deltas"), static_cast<qint64>(client.droppedDeltas)},
+            {QStringLiteral("rebase_transitions"), static_cast<qint64>(client.rebaseTransitions)},
+        });
+    }
+
+    QJsonArray pinsArray;
+    for (auto it = m_externalPins.constBegin(); it != m_externalPins.constEnd(); ++it) {
+        const ExternalPin &pin = it.value();
+        pinsArray.append(QJsonObject{
+            {QStringLiteral("pin_id"), pin.pinId},
+            {QStringLiteral("owner"), pin.owner},
+            {QStringLiteral("reason"), pin.reason},
+            {QStringLiteral("base_generation"), pin.baseGeneration},
+            {QStringLiteral("bytes_held"), pin.bytesHeld},
+            {QStringLiteral("reclaimable"), pin.reclaimable},
+        });
+    }
+
+    QJsonObject out{
+        {QStringLiteral("limits"), QJsonObject{
+            {QStringLiteral("max_request_bytes"), static_cast<qint64>(m_limits.maxRequestBytes)},
+            {QStringLiteral("max_outbound_bytes"), static_cast<qint64>(m_limits.maxOutboundBytes)},
+            {QStringLiteral("max_ready_reply_bytes"), static_cast<qint64>(m_limits.maxReadyReplyBytes)},
+            {QStringLiteral("max_pending_deferred_replies"), m_limits.maxPendingDeferredReplies},
+            {QStringLiteral("max_delta_backlog"), m_limits.maxDeltaBacklog},
+        }},
+        {QStringLiteral("connected_clients"), static_cast<int>(m_clients.size())},
+        {QStringLiteral("subscribed_clients"), subscribedClients},
+        {QStringLiteral("slow_clients"), slowClients},
+        {QStringLiteral("current_revision"), static_cast<qint64>(currentRuntimeRevision)},
+        {QStringLiteral("min_acknowledged_revision"),
+         subscribedClients > 0 ? QJsonValue(static_cast<qint64>(minAckRevision)) : QJsonValue(QJsonValue::Null)},
+        {QStringLiteral("total_dropped_deltas"), static_cast<qint64>(m_stats.totalDroppedDeltas)},
+        {QStringLiteral("total_rebase_transitions"), static_cast<qint64>(m_stats.totalRebaseTransitions)},
+        {QStringLiteral("evicted_slow_clients"), static_cast<qint64>(m_stats.evictedSlowClients)},
+        {QStringLiteral("refused_deferred_replies"), static_cast<qint64>(m_stats.refusedDeferredReplies)},
+        {QStringLiteral("clients"), clientsArray},
+        {QStringLiteral("external_pins"), pinsArray},
+    };
+    if (!m_stats.lastEvictedClientId.isEmpty()) {
+        out.insert(QStringLiteral("last_evicted_client_id"), m_stats.lastEvictedClientId);
+        out.insert(QStringLiteral("last_eviction_reason"), m_stats.lastEvictionReason);
+    }
+    return m_redactor != nullptr ? m_redactor->redactJson(out) : out;
+}
+
+void IpcServer::evictSlowClient(QLocalSocket *socket, const QString &reason)
+{
+    const auto clientIt = m_clients.find(socket);
+    const QString clientId = clientIt != m_clients.end() ? clientIt->clientId : QStringLiteral("unknown");
+    ++m_stats.evictedSlowClients;
+    m_stats.lastEvictedClientId = clientId;
+    m_stats.lastEvictionReason = reason;
+
+    m_buffers.remove(socket);
+    m_clients.remove(socket);
+    const ReplyOrder dropped = m_replyOrder.take(socket);
+    if (socket != nullptr) {
+        socket->disconnect(this);
+        socket->abort();
+        socket->deleteLater();
+    }
+    for (const DisconnectHandler &onDisconnect : dropped.disconnectHandlers) {
+        if (onDisconnect) {
+            onDisconnect();
+        }
+    }
+}
+
 void IpcServer::answer(QLocalSocket *socket, quint64 request, const QByteArray &reply)
 {
     const auto order = m_replyOrder.find(socket);
     if (order == m_replyOrder.end() || request < order->nextReply || order->ready.contains(request)) {
         return;
     }
+    if (order->deferredRequests.remove(request)) {
+        order->pendingDeferred = std::max(0, order->pendingDeferred - 1);
+    }
     order->disconnectHandlers.remove(request);
+
+    if (order->readyBytes + reply.size() > m_limits.maxReadyReplyBytes) {
+        evictSlowClient(socket, QStringLiteral("ready-reply-buffer-exceeded"));
+        return;
+    }
     order->ready.insert(request, reply);
+    order->readyBytes += reply.size();
+
     bool wrote = false;
     while (order->ready.contains(order->nextReply)) {
-        socket->write(order->ready.take(order->nextReply));
+        const QByteArray chunk = order->ready.take(order->nextReply);
+        order->readyBytes = std::max<qsizetype>(0, order->readyBytes - chunk.size());
         ++order->nextReply;
+
+        if (static_cast<qsizetype>(socket->bytesToWrite()) + chunk.size() > m_limits.maxOutboundBytes) {
+            evictSlowClient(socket, QStringLiteral("outbound-buffer-exceeded"));
+            return;
+        }
+        socket->write(chunk);
         wrote = true;
     }
     if (wrote) {
         socket->flush();
+        if (auto clientIt = m_clients.find(socket); clientIt != m_clients.end()) {
+            const qsizetype queuedAfter = static_cast<qsizetype>(socket->bytesToWrite()) + order->readyBytes;
+            clientIt->peakOutboundBytes = std::max(clientIt->peakOutboundBytes, queuedAfter);
+        }
     }
 }
 
@@ -187,20 +646,35 @@ QString IpcServer::lastError() const
 void IpcServer::onNewConnection()
 {
     while (QLocalSocket *socket = m_server->nextPendingConnection()) {
-        socket->setReadBufferSize(maxRequestBytes + 1);
+        socket->setReadBufferSize(m_limits.maxRequestBytes + 1);
         m_buffers.insert(socket, {});
         m_replyOrder.insert(socket, {});
+        ClientSession session;
+        session.clientId = QStringLiteral("conn-%1").arg(++m_nextConnId);
+        session.capabilities = m_defaultCapabilities;
+        m_clients.insert(socket, std::move(session));
+
         connect(socket, &QLocalSocket::readyRead, this, [this, socket]() { onReadyRead(socket); });
-        connect(socket, &QLocalSocket::disconnected, this, [this, socket]() {
-            m_buffers.remove(socket);
-            const ReplyOrder dropped = m_replyOrder.take(socket);
-            socket->deleteLater();
-            for (const DisconnectHandler &onDisconnect : dropped.disconnectHandlers) {
-                if (onDisconnect) {
-                    onDisconnect();
-                }
-            }
-        });
+        connect(socket, &QLocalSocket::bytesWritten, this, [this, socket](qint64) { onBytesWritten(socket); });
+        connect(socket, &QLocalSocket::disconnected, this, [this, socket]() { onClientDisconnected(socket); });
+    }
+}
+
+void IpcServer::onBytesWritten(QLocalSocket *socket)
+{
+    tryFlushRebaseNotice(socket);
+}
+
+void IpcServer::onClientDisconnected(QLocalSocket *socket)
+{
+    m_buffers.remove(socket);
+    m_clients.remove(socket);
+    const ReplyOrder dropped = m_replyOrder.take(socket);
+    socket->deleteLater();
+    for (const DisconnectHandler &onDisconnect : dropped.disconnectHandlers) {
+        if (onDisconnect) {
+            onDisconnect();
+        }
     }
 }
 
@@ -217,8 +691,8 @@ void IpcServer::onReadyRead(QLocalSocket *socket)
     QPointer<QLocalSocket> guard(socket);
     qsizetype newline = -1;
     while (m_buffers.contains(socket) && (newline = m_buffers[socket].indexOf('\n')) >= 0) {
-        if (newline > maxRequestBytes) {
-            socket->write(encodeReply(errorPayload(QStringLiteral("request too large"))));
+        if (newline > m_limits.maxRequestBytes) {
+            socket->write(encodeReply(errorPayload(QStringLiteral("request too large"), QStringLiteral("request-too-large"))));
             m_buffers.remove(socket);
             socket->disconnectFromServer();
             return;
@@ -228,24 +702,39 @@ void IpcServer::onReadyRead(QLocalSocket *socket)
         if (line.isEmpty()) {
             continue;
         }
-        HandlerCall call{socket, m_replyOrder[socket].nextRequest++};
-        HandlerCall *const outerCall = std::exchange(m_handlerCall, &call);
-        const QByteArray reply = replyFor(line);
-        m_handlerCall = outerCall;
-        if (guard.isNull()) {
-            return;  // the client went away while the handler ran
+        HandlerCall call;
+        call.socket = socket;
+        call.request = m_replyOrder[socket].nextRequest++;
+        call.context.socket = socket;
+        call.context.requestSeq = call.request;
+        if (const auto clientIt = m_clients.constFind(socket); clientIt != m_clients.cend()) {
+            call.context.clientId = clientIt->clientId;
+            call.context.actorId = clientIt->actorId;
+            call.context.capabilities = clientIt->capabilities;
+            call.context.requireGeneration = clientIt->requireGeneration;
         }
-        if (!call.deferred) {
+
+        HandlerCall *const outerCall = std::exchange(m_handlerCall, &call);
+        const QByteArray reply = replyFor(socket, line);
+        m_handlerCall = outerCall;
+        if (guard.isNull() || !m_replyOrder.contains(socket)) {
+            return;  // the client went away or was evicted while the handler ran
+        }
+        if (call.deferralRefused) {
+            answer(socket, call.request,
+                   encodeReply(errorPayload(QStringLiteral("Too many pending deferred replies on this connection"),
+                                            QStringLiteral("client-backpressure"))));
+        } else if (!call.deferred) {
             answer(socket, call.request, reply);
         }
     }
-    if (!guard.isNull() && m_buffers.contains(socket) && m_buffers[socket].size() > maxRequestBytes) {
-        socket->write(encodeReply(errorPayload(QStringLiteral("request too large"))));
+    if (!guard.isNull() && m_buffers.contains(socket) && m_buffers[socket].size() > m_limits.maxRequestBytes) {
+        socket->write(encodeReply(errorPayload(QStringLiteral("request too large"), QStringLiteral("request-too-large"))));
         socket->disconnectFromServer();
     }
 }
 
-QByteArray IpcServer::replyFor(const QByteArray &line)
+QByteArray IpcServer::replyFor(QLocalSocket *socket, const QByteArray &line)
 {
     QJsonParseError parseError;
     const QJsonDocument doc = QJsonDocument::fromJson(line, &parseError);
@@ -260,5 +749,67 @@ QByteArray IpcServer::replyFor(const QByteArray &line)
     if (!m_handler) {
         return encodeReply(errorPayload(QStringLiteral("server not ready")));
     }
-    return encodeReply(m_handler(command, request.value(QStringLiteral("args")).toObject()));
+
+    const QJsonObject args = request.value(QStringLiteral("args")).toObject();
+    if (m_handlerCall != nullptr && m_handlerCall->socket == socket) {
+        auto &ctx = m_handlerCall->context;
+        const QString reqClientId = envelopeValue(request, args, QStringLiteral("client_id")).toString().trimmed();
+        if (!reqClientId.isEmpty()) {
+            ctx.clientId = reqClientId;
+        }
+        const QString reqActorId = envelopeValue(request, args, QStringLiteral("actor_id")).toString().trimmed();
+        if (!reqActorId.isEmpty()) {
+            ctx.actorId = reqActorId;
+        } else if (ctx.actorId.isEmpty() && !reqClientId.isEmpty()) {
+            ctx.actorId = reqClientId;
+        }
+        ctx.hasStoreGeneration = hasEnvelopeKey(request, args, QStringLiteral("store_generation"));
+        if (ctx.hasStoreGeneration) {
+            ctx.storeGeneration = envelopeValue(request, args, QStringLiteral("store_generation")).toString();
+        }
+        if (hasEnvelopeKey(request, args, QStringLiteral("incarnation"))) {
+            const qint64 inc = envelopeValue(request, args, QStringLiteral("incarnation")).toInteger(0);
+            if (inc > 0) {
+                ctx.incarnation = static_cast<quint64>(inc);
+            }
+        }
+        if (hasEnvelopeKey(request, args, QStringLiteral("command_id"))) {
+            const qint64 cmdId = envelopeValue(request, args, QStringLiteral("command_id")).toInteger(0);
+            if (cmdId > 0) {
+                ctx.commandId = static_cast<quint64>(cmdId);
+            }
+        }
+        if (hasEnvelopeKey(request, args, QStringLiteral("not_after_ms"))) {
+            const QJsonValue notAfterVal = envelopeValue(request, args, QStringLiteral("not_after_ms"));
+            if (notAfterVal.isDouble()) {
+                ctx.notAfterMs = static_cast<qint64>(notAfterVal.toDouble());
+            }
+        }
+        ctx.canonicalPayloadHash = computeCanonicalPayloadHash(command, args);
+
+        // Per-request access tier downgrade (non-escalation enforced; `hello` handles
+        // persistent connection narrowing in its own handler).
+        const bool hasTierOverride = hasEnvelopeKey(request, args, QStringLiteral("access_tier"))
+            || hasEnvelopeKey(request, args, QStringLiteral("tier"));
+        if (hasTierOverride && command != QLatin1String("hello")) {
+            const QString tierText = hasEnvelopeKey(request, args, QStringLiteral("access_tier"))
+                ? envelopeValue(request, args, QStringLiteral("access_tier")).toString()
+                : envelopeValue(request, args, QStringLiteral("tier")).toString();
+            const auto parsedTier = muzaiten::parseAccessTier(tierText);
+            if (!parsedTier.has_value()) {
+                return encodeReply(errorPayload(QStringLiteral("Unknown access tier"), QStringLiteral("invalid-tier")));
+            }
+            std::optional<bool> interactiveOpt;
+            if (hasEnvelopeKey(request, args, QStringLiteral("interactive"))) {
+                interactiveOpt = envelopeValue(request, args, QStringLiteral("interactive")).toBool();
+            }
+            const auto requestedCaps = muzaiten::ipc::ClientCapabilities::forTier(*parsedTier, interactiveOpt);
+            if (!ctx.capabilities.canNarrowTo(requestedCaps)) {
+                return encodeReply(errorPayload(QStringLiteral("Request cannot escalate beyond connection access tier"),
+                                                QStringLiteral("unauthorized-tier")));
+            }
+            ctx.capabilities = ctx.capabilities.narrowTo(requestedCaps);
+        }
+    }
+    return encodeReply(m_handler(command, args));
 }

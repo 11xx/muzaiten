@@ -1,12 +1,20 @@
 #pragma once
 
+#include "core/SecretRedactor.h"
+#include "ipc/IpcPolicy.h"
+
+#include <QByteArray>
 #include <QHash>
 #include <QJsonObject>
 #include <QObject>
+#include <QSet>
 #include <QString>
+#include <QStringList>
+#include <QVector>
 
 #include <functional>
 #include <memory>
+#include <optional>
 
 class QLockFile;
 class QLocalServer;
@@ -14,13 +22,14 @@ class QLocalSocket;
 
 // Newline-delimited JSON command socket (the muzaiten endpoint).
 //
-// Pure transport: it owns the QLocalServer, framing, and parse errors, and
-// hands every well-formed request to the installed handler. The handler
-// returns the reply payload; a payload carrying an "error" key is sent as
-// {"ok": false, "error": ...}, anything else as {"ok": true, ...payload}.
-// A handler that can only answer later calls deferReply() instead, and the
-// connection's replies still go out in request order.
-// Requests look like {"command": "status", "args": {...}} — one per line.
+// Owns the QLocalServer, framing, parse errors, per-client access-tier session
+// ceilings, universal secret redaction on outbound payloads, and bounded
+// per-client offering (outbound byte cap, pending deferred-reply cap, delta
+// backlog cap with rebase transition or slow-client eviction).
+//
+// Requests look like {"command": "status", "args": {...}} — one per line — and
+// may carry envelope fields (actor_id, client_id, store_generation,
+// incarnation, command_id, not_after_ms, access_tier).
 class IpcServer final : public QObject {
     Q_OBJECT
 
@@ -29,21 +38,98 @@ public:
     using Reply = std::function<void(const QJsonObject &payload)>;
     using DisconnectHandler = std::function<void()>;
 
+    struct ClientLimits {
+        qsizetype maxRequestBytes = 64 * 1024;
+        qsizetype maxOutboundBytes = 256 * 1024;
+        qsizetype maxReadyReplyBytes = 256 * 1024;
+        int maxPendingDeferredReplies = 32;
+        int maxDeltaBacklog = 64;
+    };
+
+    struct ExternalPin {
+        QString pinId;
+        QString owner;
+        QString reason;
+        QString baseGeneration;
+        qint64 bytesHeld = 0;
+        bool reclaimable = false;
+    };
+
+    struct RequestContext {
+        QLocalSocket *socket = nullptr;
+        quint64 requestSeq = 0;
+        QString clientId;
+        QString actorId;
+        muzaiten::ipc::ClientCapabilities capabilities;
+        QString storeGeneration;
+        bool hasStoreGeneration = false;
+        bool requireGeneration = false;
+        quint64 incarnation = 0;
+        quint64 commandId = 0;
+        std::optional<qint64> notAfterMs;
+        QByteArray canonicalPayloadHash;
+    };
+
+    struct ServerStats {
+        quint64 totalDroppedDeltas = 0;
+        quint64 totalRebaseTransitions = 0;
+        quint64 evictedSlowClients = 0;
+        quint64 refusedDeferredReplies = 0;
+        QString lastEvictedClientId;
+        QString lastEvictionReason;
+    };
+
     explicit IpcServer(QObject *parent = nullptr);
     ~IpcServer() override;
 
     void setHandler(Handler handler);
+    void setLimits(ClientLimits limits);
+    ClientLimits limits() const { return m_limits; }
+    void setRedactor(const muzaiten::SecretRedactor *redactor);
+    void setDefaultCapabilities(muzaiten::ipc::ClientCapabilities capabilities);
+    muzaiten::ipc::ClientCapabilities defaultCapabilities() const { return m_defaultCapabilities; }
+
     // Called by the handler while it runs: the request is answered by the
     // first call of the returned Reply, from any later point on the owning
     // thread, and the handler's return value is discarded. Replies to later
     // requests on the same connection wait for it. When `onDisconnect` is
     // given, it runs if the client disconnects before this request is answered.
-    // Outside a handler call it returns an empty Reply.
+    // Outside a handler call it returns an empty Reply. When the client's
+    // pending deferred-reply budget is exhausted, marks the request backpressured
+    // and returns a safe no-op Reply.
     Reply deferReply(DisconnectHandler onDisconnect = {});
     QObject *requester() const;
+    const RequestContext *currentRequest() const;
     // Returns whether `requester` (from requester()) is still an open, live
     // client connection able to receive a reply.
     bool isRequesterConnected(const QObject *requester) const;
+
+    // Session & subscription controls for the currently executing handler call.
+    bool configureCurrentClient(const QString &clientId, const QString &actorId,
+                                std::optional<muzaiten::ipc::ClientCapabilities> requestedCaps,
+                                std::optional<bool> requireGeneration,
+                                QString *errorCode = nullptr, QString *errorMessage = nullptr);
+    void setCurrentClientSubscribed(bool subscribed, const QStringList &domains = {},
+                                    quint64 initialAckRevision = 0);
+    bool acknowledgeCurrentClientRevision(quint64 revision, bool *rebaseRequiredOut = nullptr,
+                                          quint64 *droppedDeltasOut = nullptr);
+    quint64 clearCurrentClientRebase(quint64 rebasedRevision);
+    bool isCurrentClientSubscribed(const QString &domain = {}) const;
+
+    // Non-blocking bounded event push to subscribed clients (or one target
+    // socket when `onlySocket` is non-null). Transitions stalled or backlogged
+    // clients to rebase-required without blocking playback or healthy clients.
+    void publishEvent(const QString &domain, quint64 revision, const QJsonObject &eventPayload,
+                      QObject *onlySocket = nullptr);
+
+    // Un-reclaimable external pin accounting reported in diagnosticsJson().
+    void registerExternalPin(ExternalPin pin);
+    void releaseExternalPin(const QString &pinId);
+    QVector<ExternalPin> externalPins() const;
+
+    ServerStats stats() const { return m_stats; }
+    int connectedClientCount() const { return static_cast<int>(m_clients.size()); }
+    QJsonObject diagnosticsJson(quint64 currentRuntimeRevision = 0) const;
 
     // Listens at the given path, taking an
     // atomic per-state lock before removing any stale socket file. False +
@@ -55,30 +141,64 @@ public:
     QString lastError() const;
 
 private:
-    void onNewConnection();
-    void onReadyRead(QLocalSocket *socket);
-    QByteArray replyFor(const QByteArray &line);
-    void answer(QLocalSocket *socket, quint64 request, const QByteArray &reply);
-
-    // Per connection: the next request number, the next reply to write, and
-    // replies that are ready but wait for an earlier deferred one.
     struct ReplyOrder {
         quint64 nextRequest = 0;
         quint64 nextReply = 0;
+        qsizetype readyBytes = 0;
+        int pendingDeferred = 0;
+        QSet<quint64> deferredRequests;
         QHash<quint64, QByteArray> ready;
         QHash<quint64, DisconnectHandler> disconnectHandlers;
     };
-    // The request a handler is answering right now; deferReply() reads it.
+
+    struct ClientSession {
+        QString clientId;
+        QString actorId;
+        muzaiten::ipc::ClientCapabilities capabilities;
+        bool requireGeneration = false;
+        bool subscribed = false;
+        QSet<QString> subscribedDomains;
+        quint64 acknowledgedRevision = 0;
+        quint64 lastOfferedRevision = 0;
+        quint64 latestSkippedRevision = 0;
+        int unackedDeltas = 0;
+        bool rebaseRequired = false;
+        bool rebaseNoticePending = false;
+        quint64 droppedDeltas = 0;
+        quint64 rebaseTransitions = 0;
+        qsizetype peakOutboundBytes = 0;
+    };
+
     struct HandlerCall {
         QLocalSocket *socket = nullptr;
         quint64 request = 0;
         bool deferred = false;
+        bool deferralRefused = false;
+        RequestContext context;
     };
+
+    void onNewConnection();
+    void onReadyRead(QLocalSocket *socket);
+    void onBytesWritten(QLocalSocket *socket);
+    void onClientDisconnected(QLocalSocket *socket);
+    QByteArray encodeReply(QJsonObject payload) const;
+    QByteArray encodeEvent(QJsonObject payload) const;
+    QByteArray replyFor(QLocalSocket *socket, const QByteArray &line);
+    void answer(QLocalSocket *socket, quint64 request, const QByteArray &reply);
+    void evictSlowClient(QLocalSocket *socket, const QString &reason);
+    void tryFlushRebaseNotice(QLocalSocket *socket);
 
     QLocalServer *m_server = nullptr;
     Handler m_handler;
+    ClientLimits m_limits;
+    const muzaiten::SecretRedactor *m_redactor = nullptr;
+    muzaiten::ipc::ClientCapabilities m_defaultCapabilities = muzaiten::ipc::ClientCapabilities::legacyDefault();
+    quint64 m_nextConnId = 0;
     QHash<QLocalSocket *, QByteArray> m_buffers;
     QHash<QLocalSocket *, ReplyOrder> m_replyOrder;
+    QHash<QLocalSocket *, ClientSession> m_clients;
+    QHash<QString, ExternalPin> m_externalPins;
+    ServerStats m_stats;
     HandlerCall *m_handlerCall = nullptr;
     std::unique_ptr<QLockFile> m_lock;
     QString m_desktopState;

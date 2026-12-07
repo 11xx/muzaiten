@@ -19,11 +19,12 @@ public:
     static constexpr qsizetype maxPassphraseBytes = 1024;
 
     struct Sensitive {
-        explicit Sensitive(QByteArray value) : bytes(std::move(value)) {}
+        explicit Sensitive(QByteArray value);
         ~Sensitive();
         Sensitive(const Sensitive &) = delete;
         Sensitive &operator=(const Sensitive &) = delete;
         QByteArray bytes;
+        quint64 redactionHandle = 0;
     };
     using Value = std::shared_ptr<const Sensitive>;
     static void wipe(QByteArray &bytes);

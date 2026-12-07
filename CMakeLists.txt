@@ -235,6 +235,7 @@ set(MUZAITEN_SOURCES
     src/core/StreamRepresentation.cpp
     src/core/FileRatingObservation.cpp
     src/core/QueuePlaylistDiff.cpp
+    src/core/SecretRedactor.cpp
     src/core/TrackDisplay.cpp
     src/projections/MappedProjection.cpp
     src/projections/FeaturesProjection.cpp
@@ -257,6 +258,7 @@ set(MUZAITEN_SOURCES
     src/mpd/MpdConfig.cpp
     src/mpd/MpdClient.cpp
     src/mpd/MpdImportWorker.cpp
+    src/ipc/IpcPolicy.cpp
     src/ipc/IpcServer.cpp
     src/ipc/IpcSocket.cpp
     src/mpris/MprisService.cpp
@@ -457,6 +459,7 @@ set(MUZAITEN_HEADERS
     src/mpd/MpdClient.h
     src/mpd/MpdTrack.h
     src/mpd/MpdImportWorker.h
+    src/ipc/IpcPolicy.h
     src/ipc/IpcServer.h
     src/ipc/IpcSocket.h
     src/mpris/MprisService.h
@@ -611,6 +614,7 @@ set(MUZAITEN_CORE_SOURCES
     src/core/StreamRepresentation.cpp
     src/core/FileRatingObservation.cpp
     src/core/QueuePlaylistDiff.cpp
+    src/core/SecretRedactor.cpp
     src/core/TrackDisplay.cpp
     src/projections/MappedProjection.cpp
     src/fs/FilePublish.cpp
@@ -760,6 +764,7 @@ set(MUZAITEN_SCANNER_SOURCES
 
 set(MUZAITEN_IPC_SOURCES
     src/ipc/PortableReply.cpp
+    src/ipc/IpcPolicy.cpp
     src/ipc/IpcServer.cpp
     src/ipc/IpcSocket.cpp
 )

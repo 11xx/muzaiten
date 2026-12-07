@@ -75,13 +75,39 @@ target_link_libraries(test_p4_scale_witness PRIVATE
 target_compile_features(test_p4_scale_witness PRIVATE cxx_std_26)
 add_test(NAME test_p4_scale_witness COMMAND test_p4_scale_witness)
 
+# Stage 4: Multi-client IPC boundary, access tiers, secret redaction & bounded offering
+add_executable(test_p4_ipc_boundary test_p4_ipc_boundary.cpp)
+target_link_libraries(test_p4_ipc_boundary PRIVATE
+    muzaiten_p4_harness
+    testlib::ipc
+    testlib::app
+    muzaiten_test_offscreen
+    Qt6::Network
+    Qt6::Test
+)
+target_compile_features(test_p4_ipc_boundary PRIVATE cxx_std_26)
+add_test(NAME test_p4_ipc_boundary COMMAND test_p4_ipc_boundary)
+
+add_test(NAME test_p4_ipc_multiclient
+    COMMAND "${Python3_EXECUTABLE}" -IB
+        "${CMAKE_CURRENT_SOURCE_DIR}/check_ipc_multiclient.py"
+        "${PROJECT_BINARY_DIR}"
+)
+
 set_tests_properties(
     test_p4_core_undo
     test_p4_projections_and_cuts
     test_p4_playback_instance
     test_p4_scale_witness
+    test_p4_ipc_boundary
     PROPERTIES
         LABELS p4-contract
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME="
         TIMEOUT 30
+)
+set_tests_properties(
+    test_p4_ipc_multiclient
+    PROPERTIES
+        LABELS p4-contract
+        TIMEOUT 60
 )

@@ -1,0 +1,427 @@
+#include "core/SecretRedactor.h"
+
+#include <QRegularExpression>
+#include <QSet>
+#include <QUrl>
+
+#include <utility>
+
+namespace muzaiten {
+
+namespace {
+
+constexpr int kMaxJsonDepth = 32;
+constexpr qsizetype kMinSecretLength = 6;
+constexpr int kMaxRegisteredSecrets = 1024;
+
+QString normalizeKey(QStringView key)
+{
+    QString out;
+    out.reserve(key.size());
+    for (const QChar ch : key) {
+        if (ch == QLatin1Char('-') || ch == QLatin1Char('.') || ch == QLatin1Char(' ')) {
+            out.append(QLatin1Char('_'));
+        } else {
+            out.append(ch.toLower());
+        }
+    }
+    return out;
+}
+
+bool isMetadataAllowlistedKey(const QString &normalized)
+{
+    if (normalized == QLatin1String("secret_storage")
+        || normalized == QLatin1String("credential_fingerprint")
+        || normalized == QLatin1String("has_secret")
+        || normalized == QLatin1String("has_password")
+        || normalized == QLatin1String("has_token")) {
+        return true;
+    }
+    if (normalized.startsWith(QLatin1String("credential_cleanup_"))) {
+        return true;
+    }
+    if (normalized.endsWith(QLatin1String("_count"))
+        || normalized.endsWith(QLatin1String("_available"))
+        || normalized.endsWith(QLatin1String("_enabled"))
+        || normalized.endsWith(QLatin1String("_backend"))
+        || normalized.endsWith(QLatin1String("_state"))
+        || normalized.endsWith(QLatin1String("_mode"))) {
+        return true;
+    }
+    return false;
+}
+
+bool isProtectedContainerObject(const QJsonObject &obj)
+{
+    return obj.value(QStringLiteral("protected")).toBool(false)
+        || obj.value(QStringLiteral("sensitive")).toBool(false)
+        || obj.value(QStringLiteral("is_secret")).toBool(false)
+        || obj.value(QStringLiteral("echo_mode")).toString().compare(QStringLiteral("password"), Qt::CaseInsensitive) == 0;
+}
+
+bool isProtectedContentField(const QString &normalized)
+{
+    return normalized == QLatin1String("value")
+        || normalized == QLatin1String("text")
+        || normalized == QLatin1String("content")
+        || normalized == QLatin1String("input")
+        || normalized == QLatin1String("raw")
+        || normalized == QLatin1String("payload")
+        || normalized == QLatin1String("buffer");
+}
+
+QString redactPatterns(QString text)
+{
+    if (text.isEmpty()) {
+        return text;
+    }
+
+    // PEM private key blocks.
+    static const QRegularExpression pemPrivateKey(
+        QStringLiteral("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"));
+    text.replace(pemPrivateKey, QStringLiteral("[redacted private key]"));
+
+    // Authorization / Proxy-Authorization headers (including scheme + credentials).
+    static const QRegularExpression authHeader(
+        QStringLiteral("(?i)\\b((?:Proxy-)?Authorization)\\s*:\\s*(?:(?:Bearer|Basic|Digest|OAuth|Token)\\s+[^\\s,;\"'\\r\\n]+|[^\\r\\n,;\"']+)"));
+    text.replace(authHeader, QStringLiteral("\\1: [redacted]"));
+
+    // Standalone Bearer / Basic credentials.
+    static const QRegularExpression bearerOrBasic(
+        QStringLiteral("(?i)\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]{8,}"));
+    text.replace(bearerOrBasic, QStringLiteral("\\1 [redacted]"));
+
+    // Cookie / Set-Cookie headers.
+    static const QRegularExpression cookieHeader(
+        QStringLiteral("(?i)\\b(Set-Cookie|Cookie)\\s*:\\s*[^\\r\\n]+"));
+    text.replace(cookieHeader, QStringLiteral("\\1: [redacted]"));
+
+    // Common browser/service auth cookies embedded in free text.
+    static const QRegularExpression cookieAssignments(
+        QStringLiteral("(?i)\\b(__Secure-3PAPISID|__Secure-3PSID|__Secure-1PSID|SAPISID|APISID|HSID|SSID|SID|sessionid|auth_cookie|csrftoken)\\s*=\\s*[^\\s;,\"'\\r\\n]+"));
+    text.replace(cookieAssignments, QStringLiteral("\\1=[redacted]"));
+
+    // Well-known OAuth/API token prefixes and JWTs.
+    static const QRegularExpression wellKnownTokens(
+        QStringLiteral("(?:ya29\\.[A-Za-z0-9._-]{8,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9_]{16,}|sk-(?:live_|test_|proj-)?[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,})"));
+    text.replace(wellKnownTokens, QStringLiteral("[redacted]"));
+
+    // URL userinfo credentials (`scheme://user:pass@host`).
+    static const QRegularExpression urlUserInfo(
+        QStringLiteral("(?i)\\b((?:https?|wss?|ftp)://)[^/\\s:@]+:[^/\\s@]+@"));
+    text.replace(urlUserInfo, QStringLiteral("\\1[redacted]@"));
+
+    // Key/value assignments and URL query parameters carrying secrets.
+    static const QRegularExpression secretAssignments(
+        QStringLiteral("(?i)\\b(access_token|refresh_token|id_token|oauth_token|bearer_token|auth_token|session_token|token|api_key|apikey|x-api-key|x_api_key|client_secret|shared_secret|session_key|session_secret|secret_value|secret|vault_passphrase|passphrase|password|passwd|private_key|signing_key|cookie)\\s*([:=])\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s&,;}\\]\\)\\r\\n]+)"));
+    text.replace(secretAssignments, QStringLiteral("\\1\\2[redacted]"));
+
+    return text;
+}
+
+} // namespace
+
+SecretRedactor::ScopedSecret::ScopedSecret(SecretRedactor &redactor, QByteArrayView value)
+    : m_redactor(&redactor)
+    , m_handle(redactor.registerProtectedValue(value))
+{
+}
+
+SecretRedactor::ScopedSecret::~ScopedSecret()
+{
+    reset();
+}
+
+SecretRedactor::ScopedSecret::ScopedSecret(ScopedSecret &&other) noexcept
+    : m_redactor(std::exchange(other.m_redactor, nullptr))
+    , m_handle(std::exchange(other.m_handle, 0))
+{
+}
+
+SecretRedactor::ScopedSecret &SecretRedactor::ScopedSecret::operator=(ScopedSecret &&other) noexcept
+{
+    if (this != &other) {
+        reset();
+        m_redactor = std::exchange(other.m_redactor, nullptr);
+        m_handle = std::exchange(other.m_handle, 0);
+    }
+    return *this;
+}
+
+void SecretRedactor::ScopedSecret::reset()
+{
+    if (m_redactor != nullptr && m_handle != 0) {
+        m_redactor->unregisterProtectedValue(m_handle);
+    }
+    m_redactor = nullptr;
+    m_handle = 0;
+}
+
+SecretRedactor::~SecretRedactor()
+{
+    std::scoped_lock lock(m_mutex);
+    for (auto it = m_secrets.begin(); it != m_secrets.end(); ++it) {
+        wipeEntry(it.value());
+    }
+    m_secrets.clear();
+}
+
+SecretRedactor &SecretRedactor::global()
+{
+    static SecretRedactor instance;
+    return instance;
+}
+
+void SecretRedactor::wipeBytes(QByteArray &bytes)
+{
+    if (!bytes.isEmpty()) {
+        volatile char *ptr = bytes.data();
+        for (qsizetype i = 0; i < bytes.size(); ++i) {
+            ptr[i] = 0;
+        }
+    }
+    bytes.clear();
+}
+
+void SecretRedactor::wipeString(QString &text)
+{
+    if (!text.isEmpty()) {
+        auto *ptr = reinterpret_cast<volatile unsigned char *>(text.data());
+        const qsizetype byteCount = text.size() * static_cast<qsizetype>(sizeof(QChar));
+        for (qsizetype i = 0; i < byteCount; ++i) {
+            ptr[i] = 0;
+        }
+    }
+    text.clear();
+}
+
+void SecretRedactor::wipeEntry(RegisteredSecret &entry)
+{
+    wipeBytes(entry.raw);
+    wipeString(entry.utf8);
+    wipeString(entry.percentEncoded);
+    wipeString(entry.base64);
+    wipeString(entry.base64Url);
+}
+
+quint64 SecretRedactor::registerProtectedValue(QByteArrayView value)
+{
+    if (value.size() < kMinSecretLength) {
+        return 0;
+    }
+    const QByteArray copy = value.toByteArray();
+    if (copy.trimmed().size() < kMinSecretLength) {
+        return 0;
+    }
+
+    RegisteredSecret entry;
+    entry.raw = copy;
+    entry.utf8 = QString::fromUtf8(copy);
+    const QString encoded = QString::fromLatin1(QUrl::toPercentEncoding(entry.utf8));
+    if (encoded != entry.utf8 && encoded.size() >= kMinSecretLength) {
+        entry.percentEncoded = encoded;
+    }
+    entry.base64 = QString::fromLatin1(copy.toBase64(QByteArray::OmitTrailingEquals));
+    const QString b64Url = QString::fromLatin1(copy.toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals));
+    if (b64Url != entry.base64) {
+        entry.base64Url = b64Url;
+    }
+
+    std::scoped_lock lock(m_mutex);
+    if (m_secrets.size() >= kMaxRegisteredSecrets) {
+        // Evict the oldest handle to keep registry memory strictly bounded.
+        quint64 oldest = 0;
+        for (auto it = m_secrets.constBegin(); it != m_secrets.constEnd(); ++it) {
+            if (oldest == 0 || it.key() < oldest) {
+                oldest = it.key();
+            }
+        }
+        if (oldest != 0) {
+            auto victim = m_secrets.find(oldest);
+            if (victim != m_secrets.end()) {
+                wipeEntry(victim.value());
+                m_secrets.erase(victim);
+            }
+        }
+    }
+    const quint64 handle = ++m_nextHandle;
+    m_secrets.insert(handle, std::move(entry));
+    return handle;
+}
+
+void SecretRedactor::unregisterProtectedValue(quint64 handle)
+{
+    if (handle == 0) {
+        return;
+    }
+    std::scoped_lock lock(m_mutex);
+    auto it = m_secrets.find(handle);
+    if (it != m_secrets.end()) {
+        wipeEntry(it.value());
+        m_secrets.erase(it);
+    }
+}
+
+int SecretRedactor::registeredCount() const
+{
+    std::scoped_lock lock(m_mutex);
+    return static_cast<int>(m_secrets.size());
+}
+
+bool SecretRedactor::isSensitiveKey(QStringView key)
+{
+    const QString normalized = normalizeKey(key);
+    if (normalized.isEmpty() || isMetadataAllowlistedKey(normalized)) {
+        return false;
+    }
+    static const QSet<QString> exactKeys{
+        QStringLiteral("token"),
+        QStringLiteral("access_token"),
+        QStringLiteral("refresh_token"),
+        QStringLiteral("id_token"),
+        QStringLiteral("oauth_token"),
+        QStringLiteral("bearer_token"),
+        QStringLiteral("auth_token"),
+        QStringLiteral("session_token"),
+        QStringLiteral("csrf_token"),
+        QStringLiteral("api_token"),
+        QStringLiteral("authorization"),
+        QStringLiteral("proxy_authorization"),
+        QStringLiteral("cookie"),
+        QStringLiteral("cookies"),
+        QStringLiteral("set_cookie"),
+        QStringLiteral("api_key"),
+        QStringLiteral("apikey"),
+        QStringLiteral("x_api_key"),
+        QStringLiteral("shared_secret"),
+        QStringLiteral("client_secret"),
+        QStringLiteral("secret"),
+        QStringLiteral("secret_value"),
+        QStringLiteral("secret_payload"),
+        QStringLiteral("password"),
+        QStringLiteral("passwd"),
+        QStringLiteral("passphrase"),
+        QStringLiteral("vault_passphrase"),
+        QStringLiteral("private_key"),
+        QStringLiteral("signing_key"),
+        QStringLiteral("master_key"),
+        QStringLiteral("vault_key"),
+        QStringLiteral("vault_payload"),
+        QStringLiteral("keyring_payload"),
+        QStringLiteral("session_key"),
+        QStringLiteral("session_secret"),
+        QStringLiteral("session_memory_value"),
+        QStringLiteral("session_memory_secret"),
+        QStringLiteral("credentials"),
+        QStringLiteral("credential"),
+        QStringLiteral("credential_value"),
+        QStringLiteral("protected_field"),
+        QStringLiteral("protected_text"),
+        QStringLiteral("protected_value"),
+        QStringLiteral("sensitive_value"),
+    };
+    if (exactKeys.contains(normalized)) {
+        return true;
+    }
+    static const QStringList sensitiveSuffixes{
+        QStringLiteral("_secret"),
+        QStringLiteral("_password"),
+        QStringLiteral("_passphrase"),
+        QStringLiteral("_api_key"),
+        QStringLiteral("_access_token"),
+        QStringLiteral("_refresh_token"),
+        QStringLiteral("_oauth_token"),
+        QStringLiteral("_bearer_token"),
+        QStringLiteral("_auth_token"),
+        QStringLiteral("_cookie"),
+        QStringLiteral("_cookies"),
+        QStringLiteral("_private_key"),
+        QStringLiteral("_auth_header"),
+        QStringLiteral("_session_key"),
+        QStringLiteral("_vault_payload"),
+        QStringLiteral("_keyring_payload"),
+    };
+    for (const QString &suffix : sensitiveSuffixes) {
+        if (normalized.endsWith(suffix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QString SecretRedactor::redactString(QString text) const
+{
+    if (text.isEmpty()) {
+        return text;
+    }
+    const QString placeholder = QStringLiteral("[redacted]");
+    {
+        std::scoped_lock lock(m_mutex);
+        for (auto it = m_secrets.constBegin(); it != m_secrets.constEnd(); ++it) {
+            const RegisteredSecret &entry = it.value();
+            if (!entry.utf8.isEmpty() && text.contains(entry.utf8)) {
+                text.replace(entry.utf8, placeholder);
+            }
+            if (!entry.percentEncoded.isEmpty() && text.contains(entry.percentEncoded)) {
+                text.replace(entry.percentEncoded, placeholder);
+            }
+            if (!entry.base64.isEmpty() && text.contains(entry.base64)) {
+                text.replace(entry.base64, placeholder);
+            }
+            if (!entry.base64Url.isEmpty() && text.contains(entry.base64Url)) {
+                text.replace(entry.base64Url, placeholder);
+            }
+        }
+    }
+    return redactPatterns(std::move(text));
+}
+
+QJsonValue SecretRedactor::redactValue(const QJsonValue &value, int depth) const
+{
+    if (depth >= kMaxJsonDepth) {
+        return QStringLiteral("[redacted]");
+    }
+    if (value.isString()) {
+        return redactString(value.toString());
+    }
+    if (value.isObject()) {
+        return redactJson(value.toObject(), depth + 1);
+    }
+    if (value.isArray()) {
+        return redactArray(value.toArray(), depth + 1);
+    }
+    return value;
+}
+
+QJsonObject SecretRedactor::redactJson(const QJsonObject &object, int depth) const
+{
+    if (depth >= kMaxJsonDepth) {
+        return {{QStringLiteral("redacted"), true}};
+    }
+    const bool protectedContainer = isProtectedContainerObject(object);
+    QJsonObject sanitized;
+    for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+        const QString &key = it.key();
+        const QString normalized = normalizeKey(key);
+        if (isSensitiveKey(key) || (protectedContainer && isProtectedContentField(normalized))) {
+            sanitized.insert(key, QStringLiteral("[redacted]"));
+            continue;
+        }
+        sanitized.insert(key, redactValue(it.value(), depth + 1));
+    }
+    return sanitized;
+}
+
+QJsonArray SecretRedactor::redactArray(const QJsonArray &array, int depth) const
+{
+    if (depth >= kMaxJsonDepth) {
+        return QJsonArray{QStringLiteral("[redacted]")};
+    }
+    QJsonArray sanitized;
+    for (const QJsonValue &item : array) {
+        sanitized.append(redactValue(item, depth + 1));
+    }
+    return sanitized;
+}
+
+} // namespace muzaiten

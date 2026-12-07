@@ -216,6 +216,33 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     CommandReply &result = execOutcome.reply;
     result = {request, publisher.queueRevision(), Async::Status::Ok, {}, false, hostIncarnation, effectiveActor};
 
+    // I14: Enforce access-tier boundaries for CoreCommand dispatch.
+    if (command.envelope.accessTier.has_value()) {
+        const auto tier = *command.envelope.accessTier;
+        if (tier == muzaiten::ClientAccessTier::Diagnostic) {
+            result.status = Async::Status::Failed;
+            result.error = {QStringLiteral("unauthorized-tier"),
+                            QStringLiteral("Diagnostic access tier cannot mutate runtime state")};
+            return execOutcome;
+        }
+        if (tier == muzaiten::ClientAccessTier::Semantic) {
+            using Kind = CoreCommand::Kind;
+            switch (command.kind) {
+            case Kind::ApplyPlaybackProfile:
+            case Kind::ReleaseOutputDevice:
+            case Kind::ShowWindow:
+            case Kind::ReleaseWindow:
+            case Kind::Quit:
+                result.status = Async::Status::Failed;
+                result.error = {QStringLiteral("unauthorized-tier"),
+                                QStringLiteral("Semantic access tier is not authorized for administrative or desktop commands")};
+                return execOutcome;
+            default:
+                break;
+            }
+        }
+    }
+
     // I1: Store generation fencing before dedup or any state mutation.
     const QString cmdGeneration = !command.envelope.storeGeneration.isEmpty()
         ? command.envelope.storeGeneration
@@ -742,8 +769,18 @@ QString RuntimeHost::storeGeneration() const
 
 void RuntimeHost::setStoreGeneration(QString generation)
 {
-    std::scoped_lock lock(m_state->policyMutex);
-    m_state->storeGeneration = std::move(generation);
+    {
+        std::scoped_lock lock(m_state->policyMutex);
+        m_state->storeGeneration = generation;
+    }
+    if (m_mode == Mode::Inline && m_state->core) {
+        m_state->core->setIpcStoreGeneration(generation);
+    } else if (m_dispatcher) {
+        const auto state = m_state;
+        QMetaObject::invokeMethod(m_dispatcher, [state, generation = std::move(generation)]() mutable {
+            if (state->core) state->core->setIpcStoreGeneration(std::move(generation));
+        }, Qt::QueuedConnection);
+    }
 }
 
 quint64 RuntimeHost::incarnation() const
@@ -754,22 +791,53 @@ quint64 RuntimeHost::incarnation() const
 
 void RuntimeHost::bumpIncarnation()
 {
-    std::scoped_lock lock(m_state->policyMutex);
-    ++m_state->incarnation;
-    m_state->dedupWindows.clear();
+    {
+        std::scoped_lock lock(m_state->policyMutex);
+        ++m_state->incarnation;
+        m_state->dedupWindows.clear();
+    }
+    if (m_mode == Mode::Inline && m_state->core) {
+        m_state->core->bumpIpcIncarnation();
+    } else if (m_dispatcher) {
+        const auto state = m_state;
+        QMetaObject::invokeMethod(m_dispatcher, [state] {
+            if (state->core) state->core->bumpIpcIncarnation();
+        }, Qt::QueuedConnection);
+    }
 }
 
 void RuntimeHost::setClock(std::function<qint64()> clock)
 {
-    std::scoped_lock lock(m_state->policyMutex);
-    m_state->clock = std::move(clock);
+    {
+        std::scoped_lock lock(m_state->policyMutex);
+        m_state->clock = clock;
+    }
+    if (m_mode == Mode::Inline && m_state->core) {
+        m_state->core->setIpcClock(clock);
+    } else if (m_dispatcher) {
+        const auto state = m_state;
+        QMetaObject::invokeMethod(m_dispatcher, [state, clock = std::move(clock)]() mutable {
+            if (state->core) state->core->setIpcClock(std::move(clock));
+        }, Qt::QueuedConnection);
+    }
 }
 
 void RuntimeHost::setDedupPolicy(qint64 windowMs, int maxEntriesPerActor)
 {
-    std::scoped_lock lock(m_state->policyMutex);
-    m_state->dedupWindowMs = windowMs;
-    m_state->dedupMaxEntriesPerActor = std::max(1, maxEntriesPerActor);
+    const int capped = std::max(1, maxEntriesPerActor);
+    {
+        std::scoped_lock lock(m_state->policyMutex);
+        m_state->dedupWindowMs = windowMs;
+        m_state->dedupMaxEntriesPerActor = capped;
+    }
+    if (m_mode == Mode::Inline && m_state->core) {
+        m_state->core->setIpcDedupPolicy(windowMs, capped);
+    } else if (m_dispatcher) {
+        const auto state = m_state;
+        QMetaObject::invokeMethod(m_dispatcher, [state, windowMs, capped] {
+            if (state->core) state->core->setIpcDedupPolicy(windowMs, capped);
+        }, Qt::QueuedConnection);
+    }
 }
 
 bool RuntimeHost::pollPromptDeadlines()
@@ -851,8 +919,26 @@ CommandAdmission RuntimeHost::admitCommand(Async::RequestId request, CoreCommand
                 {}, outcome.reply.deduplicated};
     }
 
-    // Threaded mode: perform synchronous generation / incarnation / freshness
+    // Threaded mode: perform synchronous tier / generation / incarnation / freshness
     // admission on the caller thread, then queue execution onto the runtime thread.
+    if (command.envelope.accessTier.has_value()) {
+        const auto tier = *command.envelope.accessTier;
+        const bool tierDenied = tier == muzaiten::ClientAccessTier::Diagnostic
+            || (tier == muzaiten::ClientAccessTier::Semantic
+                && (command.kind == CoreCommand::Kind::ApplyPlaybackProfile
+                    || command.kind == CoreCommand::Kind::ReleaseOutputDevice
+                    || command.kind == CoreCommand::Kind::ShowWindow
+                    || command.kind == CoreCommand::Kind::ReleaseWindow
+                    || command.kind == CoreCommand::Kind::Quit));
+        if (tierDenied) {
+            return {CommandAdmission::Status::Refused, request, effectiveCommandId,
+                    m_state->latestSnapshotRevision.load(std::memory_order_acquire), hostIncarnation,
+                    effectiveActor, {},
+                    {QStringLiteral("unauthorized-tier"),
+                     QStringLiteral("Client access tier is not authorized for this command")},
+                    false};
+        }
+    }
     QString hostGeneration;
     {
         std::scoped_lock lock(m_state->policyMutex);
@@ -955,6 +1041,25 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             state->core = new AppCore(generation, factory ? factory() : nullptr, dispatcher,
                 pair ? &*pair : nullptr, demo);
             auto &core = *state->core;
+            {
+                QString initialGen;
+                quint64 initialInc = 1;
+                std::function<qint64()> initialClock;
+                qint64 initialWindowMs = 60000;
+                int initialMaxEntries = 256;
+                {
+                    std::scoped_lock lock(state->policyMutex);
+                    initialGen = state->storeGeneration;
+                    initialInc = state->incarnation;
+                    initialClock = state->clock;
+                    initialWindowMs = state->dedupWindowMs;
+                    initialMaxEntries = state->dedupMaxEntriesPerActor;
+                }
+                if (!initialGen.isEmpty()) core.setIpcStoreGeneration(initialGen);
+                while (core.ipcIncarnation() < initialInc) core.bumpIpcIncarnation();
+                if (initialClock) core.setIpcClock(std::move(initialClock));
+                core.setIpcDedupPolicy(initialWindowMs, initialMaxEntries);
+            }
             StartupTiming::mark("runtime_services_constructed");
             state->publisher = new SnapshotPublisher(core, dispatcher);
             auto *publisher = state->publisher.data();

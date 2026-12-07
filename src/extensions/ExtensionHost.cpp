@@ -17,6 +17,7 @@
 #include "extensions/ExtensionSecrets.h"
 #include "app/AppPaths.h"
 #include "core/MediaRef.h"
+#include "core/SecretRedactor.h"
 #include "db/SettingsMirror.h"
 #include "db/SettingsStore.h"
 #include "musicdata/ReaderRules.h"
@@ -148,7 +149,7 @@ QString plainText(const QString &text)
     static const QRegularExpression url(QStringLiteral("(?:https?|file)://[^\\s]+"), QRegularExpression::CaseInsensitiveOption);
     QString safe = text.left(4096);
     safe.replace(url, QStringLiteral("[redacted URL]"));
-    return safe;
+    return muzaiten::SecretRedactor::global().redactString(std::move(safe));
 }
 bool validReportContextValue(const QJsonValue &value, int depth = 0)
 {
@@ -6436,16 +6437,24 @@ QJsonObject ExtensionHost::handleIpc(const QString &command, const QJsonObject &
         const QString id = args.value(QStringLiteral("id")).toString();
         const auto *entry = d->find(id);
         if (!entry) return failure(QStringLiteral("Unknown extension"));
-        return {{QStringLiteral("ok"), true}, {QStringLiteral("id"), id},
-                {QStringLiteral("lines"), QJsonArray::fromStringList(entry->diagnostics->entries())}};
+        return muzaiten::SecretRedactor::global().redactJson({
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("id"), id},
+            {QStringLiteral("lines"), QJsonArray::fromStringList(entry->diagnostics->entries())},
+        });
     }
     if (command == QStringLiteral("extensions-list") || command == QStringLiteral("extensions-status")) {
         QJsonArray values;
         const QString id = args.value(QStringLiteral("id")).toString();
         for (const auto &status : extensionStatuses(id, command == u"extensions-status"_s)) values.append(extensionStatusJson(status));
-        return {{QStringLiteral("ok"), true}, {QStringLiteral("extensions"), values},
-                {QStringLiteral("secret_storage"), secretStatus().toJson()},
-                {"online_checks", onlineReleaseChecks()}, {QStringLiteral("storage_ready"), d->initialized && d->backlogsLoaded}, {QStringLiteral("storage_error"), d->storageError}};
+        return muzaiten::SecretRedactor::global().redactJson({
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("extensions"), values},
+            {QStringLiteral("secret_storage"), secretStatus().toJson()},
+            {QStringLiteral("online_checks"), onlineReleaseChecks()},
+            {QStringLiteral("storage_ready"), d->initialized && d->backlogsLoaded},
+            {QStringLiteral("storage_error"), d->storageError},
+        });
     }
     const QString id = args.value(QStringLiteral("id")).toString();
     if (command == QStringLiteral("extensions-enable") || command == QStringLiteral("extensions-disable")) {

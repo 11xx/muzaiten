@@ -6,6 +6,8 @@
 #include <QVector>
 #include <QtTypes>
 
+#include <optional>
+
 namespace muzaiten {
 
 // Typed namespaced identity carrying the owning store_generation alongside its
@@ -63,7 +65,32 @@ enum class ClientAccessTier {
     Semantic,
     Diagnostic,
     Admin,
+    Administrative = Admin,
 };
+using AccessTier = ClientAccessTier;
+
+inline QString accessTierName(ClientAccessTier tier)
+{
+    switch (tier) {
+    case ClientAccessTier::Interactive: return QStringLiteral("interactive");
+    case ClientAccessTier::Semantic: return QStringLiteral("semantic");
+    case ClientAccessTier::Diagnostic: return QStringLiteral("diagnostic");
+    case ClientAccessTier::Admin: return QStringLiteral("administrative");
+    }
+    return QStringLiteral("semantic");
+}
+
+inline std::optional<ClientAccessTier> parseAccessTier(QStringView text)
+{
+    const QString normalized = text.trimmed().toString().toLower();
+    if (normalized == QLatin1String("interactive")) return ClientAccessTier::Interactive;
+    if (normalized == QLatin1String("semantic")) return ClientAccessTier::Semantic;
+    if (normalized == QLatin1String("diagnostic")) return ClientAccessTier::Diagnostic;
+    if (normalized == QLatin1String("admin") || normalized == QLatin1String("administrative")) {
+        return ClientAccessTier::Administrative;
+    }
+    return std::nullopt;
+}
 
 struct RuntimePrompt {
     enum class Kind { DsdTakeover };

@@ -1,5 +1,6 @@
 #include "core/TimingHistory.h"
 #include "core/PlaybackTiming.h"
+#include "core/SecretRedactor.h"
 #include <algorithm>
 
 using namespace Qt::StringLiterals;
@@ -42,7 +43,7 @@ void TimingHistory::host(quint64 attempt, qint64 us, const QByteArray &correlati
         if (play->rows.size() >= 256) return;
         QJsonObject row{{u"ms"_s, static_cast<double>(us) / 1000.0}, {u"process"_s, u"host"_s},
             {u"correlation"_s, QString::fromLatin1(correlation)}, {u"stage"_s, QString::fromLatin1(stage)}, {u"ok"_s, ok}};
-        if (reason) row.insert(u"reason"_s, QString::fromLatin1(reason));
+        if (reason) row.insert(u"reason"_s, muzaiten::SecretRedactor::global().redactString(QString::fromLatin1(reason)));
         if (gapNs) row.insert(u"gap_ns"_s, *gapNs);
         play->rows.append(row);
     }
@@ -68,7 +69,8 @@ void TimingHistory::bind(quint64 attempt, quint64 helperRun, const QByteArray &t
 
 void TimingHistory::helper(quint64 helperRun, const QJsonObject &row)
 {
-    const auto token = row.value(u"correlation"_s).toString().toLatin1();
+    const QJsonObject sanitized = muzaiten::SecretRedactor::global().redactJson(row);
+    const auto token = sanitized.value(u"correlation"_s).toString().toLatin1();
     {
         const std::lock_guard lock(m_mutex);
         const auto play = std::find_if(m_plays.rbegin(), m_plays.rend(), [&](const Play &p) {
@@ -80,12 +82,12 @@ void TimingHistory::helper(quint64 helperRun, const QJsonObject &row)
             // A gateway can open before the resolve reply supplies its lease identity.
             if (token.startsWith("lease-")) {
                 if (m_earlyGateway.size() == 64) m_earlyGateway.pop_front();
-                m_earlyGateway.emplace_back(helperRun, row);
+                m_earlyGateway.emplace_back(helperRun, sanitized);
             }
             return;
         }
         if (play->rows.size() >= 192) return;
-        play->rows.append(row);
+        play->rows.append(sanitized);
     }
     emit changed();
 }
@@ -101,5 +103,5 @@ QJsonObject TimingHistory::playback(QString correlation, bool last) const
         if (!correlation.isEmpty() && correlation != id) continue;
         plays.append(QJsonObject{{u"correlation"_s, id}, {u"rows"_s, play.rows}});
     }
-    return {{u"plays"_s, plays}};
+    return muzaiten::SecretRedactor::global().redactJson({{u"plays"_s, plays}});
 }

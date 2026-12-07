@@ -159,6 +159,14 @@ public:
     void importPortable(QObject *requester, muzaiten::domain::ImportPortable command,
         std::function<void(muzaiten::domain::CoreResult<muzaiten::domain::PortableImportOutcome>)> reply);
     IpcServer           *ipc() const;
+    QString ipcStoreGeneration() const;
+    void setIpcStoreGeneration(QString generation);
+    quint64 ipcIncarnation() const { return m_ipcIncarnation; }
+    void bumpIpcIncarnation();
+    void setIpcClock(std::function<qint64()> clock);
+    void setIpcDedupPolicy(qint64 windowMs, int maxEntriesPerActor);
+    quint64 ipcEffectWatermark() const { return m_ipcEffectWatermark; }
+    QJsonObject ipcDiagnosticStatus() const;
     // Resolves the direct output card by identity for playback and output policy.
     DirectDeviceResolver *directDevices() const { return m_directDevices; }
     const PlaybackProfile &activePlaybackProfile() const { return m_activePlaybackProfile; }
@@ -460,7 +468,7 @@ private:
     void notifyScrobblersTrackStarted(const Track &track);
     enum class QueuePlacement { Append, Next, Play, Replace };
     QJsonObject submitQueueTracks(const QVector<Track> &tracks, QueuePlacement placement, bool play = false,
-                                  int replaceStartIndex = 0);
+                                  int replaceStartIndex = 0, const QString &actorId = {});
     QVector<Track> portableTracks(const QString &kind, const QString &id) const;
     Track ipcPathTrack(const RadioSources &sources, const QString &path) const;
     QString queuePrecondition(const QJsonObject &args) const;
@@ -473,7 +481,19 @@ private:
     QPointer<QObject> m_portableRequester;
     int m_portableAncestors = 0;
     QJsonObject handleIpcCommand(const QString &command, const QJsonObject &args);
+    QJsonObject dispatchIpcCommand(const QString &command, const QJsonObject &args,
+                                   const QString &effectiveActor, quint64 effectiveCommandId);
     QJsonObject ipcStatus() const;
+    QJsonObject ipcPromptJson() const;
+    QJsonArray ipcQueueArray() const;
+    void publishIpcCoveringDelta(const QString &domain, const QStringList &changedKeys,
+                                 const QString &actorId = {}, quint64 commandId = 0);
+    void publishIpcMilestone(const QString &stage, quint64 commandId, const QString &actorId,
+                             quint64 watermark, const QString &playInstanceId,
+                             const QString &supersededBy = {}, quint64 supersededByCommandId = 0,
+                             const QString &reportingSessionId = {},
+                             const QString &errorCode = {}, const QString &errorMessage = {});
+    qint64 ipcNowMs() const;
     // Build the scrobbler-backfill match index from the library DB (folded
     // artist+title and recording MBID -> track path).
     ScrobbleBackfill::LibraryIndex buildLibraryIndex() const;
@@ -778,6 +798,49 @@ private:
     BackfillStatus    m_backfillStatus;
     MprisService     *m_mpris = nullptr;
     IpcServer        *m_ipc = nullptr;
+    bool              m_ipcWired = false;
+    QString           m_ipcStoreGeneration;
+    quint64           m_ipcIncarnation = 1;
+    std::function<qint64()> m_ipcClock;
+    qint64            m_ipcDedupWindowMs = 60000;
+    int               m_ipcDedupMaxEntries = 256;
+    quint64           m_ipcEffectWatermark = 0;
+    bool              m_inIpcCommand = false;
+    quint64           m_ipcActiveCommandId = 0;
+    QString           m_ipcActiveActorId;
+    QString           m_ipcMintedPlayInstanceId;
+    struct IpcDedupEntry {
+        quint64 commandId = 0;
+        QByteArray payloadHash;
+        qint64 recordedAtMs = 0;
+        QJsonObject reply;
+    };
+    struct IpcActorDedupWindow {
+        quint64 evictedFloorId = 0;
+        QHash<quint64, IpcDedupEntry> entries;
+        std::deque<quint64> order;
+    };
+    struct IpcTrackedPlayInstance {
+        quint64 commandId = 0;
+        QString actorId;
+        QString playInstanceId;
+        bool durableEmitted = false;
+        bool terminalEmitted = false;
+    };
+    struct IpcDeferredMilestone {
+        QString stage;
+        quint64 commandId = 0;
+        QString actorId;
+        QString playInstanceId;
+        QString supersededBy;
+        quint64 supersededByCommandId = 0;
+        QString reportingSessionId;
+        QString errorCode;
+        QString errorMessage;
+    };
+    QHash<QString, IpcActorDedupWindow> m_ipcDedupWindows;
+    QHash<QString, IpcTrackedPlayInstance> m_ipcTrackedPlayInstances;
+    QVector<IpcDeferredMilestone> m_ipcDeferredMilestones;
     QProcess         *m_featureIndexProcess = nullptr;
     bool              m_featureIndexMaintenanceTried = false;
     QueueSession *m_queueSession = nullptr;

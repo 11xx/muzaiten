@@ -37,6 +37,9 @@
 #include "projections/FeaturesProjection.h"
 #include "projections/HistoryAffinityProjection.h"
 #include "fs/LinkRoot.h"
+#include "core/SecretRedactor.h"
+#include "core/TimingHistory.h"
+#include "ipc/IpcPolicy.h"
 #include "ipc/IpcServer.h"
 #include "core/PlaybackTiming.h"
 #include "mpris/MprisService.h"
@@ -1483,6 +1486,156 @@ ListenTracker *AppCore::listenTracker() const { return m_listenTracker; }
 PlayEventRecorder *AppCore::playEventRecorder() const { return m_playEventRecorder; }
 MprisService *AppCore::mpris() const { return m_mpris; }
 IpcServer *AppCore::ipc() const { return m_ipc; }
+
+QString AppCore::ipcStoreGeneration() const
+{
+    if (m_selectedHistory) {
+        return QString::fromStdString(m_selectedHistory->corePath().generationId().text());
+    }
+    return m_ipcStoreGeneration;
+}
+
+void AppCore::setIpcStoreGeneration(QString generation)
+{
+    m_ipcStoreGeneration = std::move(generation);
+}
+
+void AppCore::bumpIpcIncarnation()
+{
+    ++m_ipcIncarnation;
+    m_ipcDedupWindows.clear();
+}
+
+void AppCore::setIpcClock(std::function<qint64()> clock)
+{
+    m_ipcClock = std::move(clock);
+}
+
+void AppCore::setIpcDedupPolicy(qint64 windowMs, int maxEntriesPerActor)
+{
+    m_ipcDedupWindowMs = windowMs;
+    m_ipcDedupMaxEntries = std::max(1, maxEntriesPerActor);
+}
+
+qint64 AppCore::ipcNowMs() const
+{
+    return m_ipcClock ? m_ipcClock() : QDateTime::currentMSecsSinceEpoch();
+}
+
+QJsonObject AppCore::ipcPromptJson() const
+{
+    if (!m_output) return {};
+    const auto active = m_output->activePrompt();
+    if (!active.has_value()) return {};
+    QJsonArray allowedTiers;
+    for (const auto tier : active->allowedTiers) {
+        allowedTiers.append(muzaiten::accessTierName(tier));
+    }
+    return {
+        {QStringLiteral("request_id"), static_cast<qint64>(active->requestId)},
+        {QStringLiteral("kind"), QStringLiteral("dsd-takeover")},
+        {QStringLiteral("device_label"), active->deviceLabel},
+        {QStringLiteral("issued_monotonic_ms"), static_cast<qint64>(active->issuedMonotonicMs)},
+        {QStringLiteral("deadline_monotonic_ms"), static_cast<qint64>(active->deadlineMonotonicMs)},
+        {QStringLiteral("default_action"), active->defaultAction == muzaiten::RuntimePrompt::Action::Accept
+            ? QStringLiteral("accept") : QStringLiteral("decline")},
+        {QStringLiteral("allowed_tiers"), allowedTiers},
+    };
+}
+
+QJsonArray AppCore::ipcQueueArray() const
+{
+    QJsonArray tracks;
+    if (!m_player) return tracks;
+    for (int i = 0; i < m_player->queue().size(); ++i) {
+        tracks.append(trackJson(m_player->queue().at(i), i));
+    }
+    return tracks;
+}
+
+void AppCore::publishIpcCoveringDelta(const QString &domain, const QStringList &changedKeys,
+                                      const QString &actorId, quint64 commandId)
+{
+    if (!m_ipc) return;
+    QJsonObject delta{
+        {QStringLiteral("type"), QStringLiteral("delta")},
+        {QStringLiteral("domain"), domain},
+        {QStringLiteral("revision"), static_cast<qint64>(m_ipcEffectWatermark)},
+        {QStringLiteral("effect_watermark"), static_cast<qint64>(m_ipcEffectWatermark)},
+        {QStringLiteral("queue_revision"), static_cast<qint64>(m_player ? m_player->queueRevision() : 0)},
+        {QStringLiteral("queue_size"), static_cast<int>(m_player ? m_player->queue().size() : 0)},
+        {QStringLiteral("queue_index"), m_player ? m_player->queueIndex() : -1},
+        {QStringLiteral("current_occurrence_id"), m_player ? m_player->currentOccurrenceId() : QString{}},
+        {QStringLiteral("changed_keys"), QJsonArray::fromStringList(changedKeys)},
+        {QStringLiteral("status"), ipcStatus()},
+    };
+    if (!actorId.isEmpty()) delta.insert(QStringLiteral("actor_id"), actorId);
+    if (commandId != 0) delta.insert(QStringLiteral("command_id"), static_cast<qint64>(commandId));
+    m_ipc->publishEvent(domain, m_ipcEffectWatermark, delta);
+}
+
+void AppCore::publishIpcMilestone(const QString &stage, quint64 commandId, const QString &actorId,
+                                  quint64 watermark, const QString &playInstanceId,
+                                  const QString &supersededBy, quint64 supersededByCommandId,
+                                  const QString &reportingSessionId,
+                                  const QString &errorCode, const QString &errorMessage)
+{
+    if (!m_ipc) return;
+    QJsonObject milestone{
+        {QStringLiteral("type"), QStringLiteral("milestone")},
+        {QStringLiteral("domain"), QStringLiteral("milestones")},
+        {QStringLiteral("stage"), stage},
+        {QStringLiteral("effect_watermark"), static_cast<qint64>(watermark)},
+        {QStringLiteral("queue_revision"), static_cast<qint64>(m_player ? m_player->queueRevision() : 0)},
+        {QStringLiteral("actor_id"), actorId},
+    };
+    if (commandId != 0) milestone.insert(QStringLiteral("command_id"), static_cast<qint64>(commandId));
+    if (!playInstanceId.isEmpty()) milestone.insert(QStringLiteral("play_instance_id"), playInstanceId);
+    if (!supersededBy.isEmpty()) milestone.insert(QStringLiteral("superseded_by_play_instance_id"), supersededBy);
+    if (supersededByCommandId != 0) milestone.insert(QStringLiteral("superseded_by_command_id"), static_cast<qint64>(supersededByCommandId));
+    if (!reportingSessionId.isEmpty()) milestone.insert(QStringLiteral("reporting_session_id"), reportingSessionId);
+    if (!errorCode.isEmpty()) milestone.insert(QStringLiteral("error_code"), errorCode);
+    if (!errorMessage.isEmpty()) milestone.insert(QStringLiteral("error"), errorMessage);
+    m_ipc->publishEvent(QStringLiteral("milestones"), watermark, milestone);
+}
+
+QJsonObject AppCore::ipcDiagnosticStatus() const
+{
+    QJsonObject ipcDiag = m_ipc ? m_ipc->diagnosticsJson(m_ipcEffectWatermark) : QJsonObject{};
+    QJsonArray pins = ipcDiag.value(QStringLiteral("external_pins")).toArray();
+    if (const auto transfer = m_portableActive.lock()) {
+        pins.append(QJsonObject{
+            {QStringLiteral("pin_id"), QStringLiteral("portable-transfer-staging")},
+            {QStringLiteral("owner"), QStringLiteral("portable-ipc")},
+            {QStringLiteral("reason"), QStringLiteral("Active portable bundle staging directory")},
+            {QStringLiteral("base_generation"), ipcStoreGeneration()},
+            {QStringLiteral("bytes_held"), 0},
+            {QStringLiteral("reclaimable"), false},
+        });
+        ipcDiag.insert(QStringLiteral("external_pins"), pins);
+    }
+
+    QJsonObject out{
+        {QStringLiteral("incarnation"), static_cast<qint64>(m_ipcIncarnation)},
+        {QStringLiteral("effect_watermark"), static_cast<qint64>(m_ipcEffectWatermark)},
+        {QStringLiteral("queue_revision"), static_cast<qint64>(m_player ? m_player->queueRevision() : 0)},
+        {QStringLiteral("status"), ipcStatus()},
+        {QStringLiteral("ipc"), ipcDiag},
+        {QStringLiteral("external_pins"), pins},
+        {QStringLiteral("timing"), QJsonObject{
+            {QStringLiteral("startup"), TimingHistory::instance().timeline()},
+            {QStringLiteral("playback"), TimingHistory::instance().playback({}, false)},
+        }},
+    };
+    const QString gen = ipcStoreGeneration();
+    if (!gen.isEmpty()) {
+        out.insert(QStringLiteral("generation"), gen);
+    }
+    if (m_extensions != nullptr) {
+        out.insert(QStringLiteral("extensions"), m_extensions->handleIpc(QStringLiteral("extensions-status"), {}));
+    }
+    return muzaiten::SecretRedactor::global().redactJson(out);
+}
 void AppCore::initializeScrobbleDelivery()
 {
     const auto generation = m_selectedHistory
@@ -2681,6 +2834,133 @@ void AppCore::setupIpcHandler()
     m_ipc->setHandler([this](const QString &command, const QJsonObject &args) {
         return handleIpcCommand(command, args);
     });
+    if (!m_ipcWired && m_player != nullptr) {
+        m_ipcWired = true;
+        connect(m_player, &PlayerCore::playInstanceChanged, this,
+            [this](const muzaiten::PlayInstanceId &playInstanceId, muzaiten::PlayInstanceState piState, const QString &) {
+                if (m_inIpcCommand && !playInstanceId.isEmpty()
+                    && (piState == muzaiten::PlayInstanceState::Pending
+                        || piState == muzaiten::PlayInstanceState::Audible)
+                    && m_ipcMintedPlayInstanceId.isEmpty()) {
+                    m_ipcMintedPlayInstanceId = playInstanceId;
+                    m_ipcTrackedPlayInstances.insert(playInstanceId, IpcTrackedPlayInstance{
+                        m_ipcActiveCommandId,
+                        m_ipcActiveActorId,
+                        playInstanceId,
+                        false,
+                        false,
+                    });
+                    return;
+                }
+                if (!m_inIpcCommand) {
+                    ++m_ipcEffectWatermark;
+                    publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("play_instance")});
+                }
+            });
+        connect(m_player, &PlayerCore::playInstanceDurable, this,
+            [this](const muzaiten::PlayInstanceId &playInstanceId, const QString &sessionId) {
+                auto it = m_ipcTrackedPlayInstances.find(playInstanceId);
+                if (it == m_ipcTrackedPlayInstances.end() || it->terminalEmitted || it->durableEmitted) return;
+                it->durableEmitted = true;
+                if (m_inIpcCommand) {
+                    m_ipcDeferredMilestones.push_back({QStringLiteral("durable"), it->commandId, it->actorId,
+                                                       playInstanceId, {}, 0, sessionId, {}, {}});
+                    return;
+                }
+                ++m_ipcEffectWatermark;
+                publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("play_instance"), QStringLiteral("durable")},
+                                        it->actorId, it->commandId);
+                publishIpcMilestone(QStringLiteral("durable"), it->commandId, it->actorId, m_ipcEffectWatermark,
+                                    playInstanceId, {}, 0, sessionId);
+            });
+        connect(m_player, &PlayerCore::playInstanceFirstAudible, this,
+            [this](const muzaiten::PlayInstanceId &playInstanceId) {
+                auto it = m_ipcTrackedPlayInstances.find(playInstanceId);
+                if (it == m_ipcTrackedPlayInstances.end() || it->terminalEmitted) return;
+                it->terminalEmitted = true;
+                const quint64 cmdId = it->commandId;
+                const QString actor = it->actorId;
+                m_ipcTrackedPlayInstances.erase(it);
+                if (m_inIpcCommand) {
+                    m_ipcDeferredMilestones.push_back({QStringLiteral("first-audible"), cmdId, actor,
+                                                       playInstanceId, {}, 0, {}, {}, {}});
+                    return;
+                }
+                ++m_ipcEffectWatermark;
+                publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("play_instance"), QStringLiteral("first_audible")},
+                                        actor, cmdId);
+                publishIpcMilestone(QStringLiteral("first-audible"), cmdId, actor, m_ipcEffectWatermark, playInstanceId);
+            });
+        connect(m_player, &PlayerCore::playInstanceSuperseded, this,
+            [this](const muzaiten::PlayInstanceId &playInstanceId,
+                   const muzaiten::PlayInstanceId &supersededByPlayInstanceId) {
+                auto it = m_ipcTrackedPlayInstances.find(playInstanceId);
+                if (it == m_ipcTrackedPlayInstances.end() || it->terminalEmitted) return;
+                it->terminalEmitted = true;
+                const quint64 cmdId = it->commandId;
+                const QString actor = it->actorId;
+                const quint64 byCmd = m_inIpcCommand ? m_ipcActiveCommandId : 0;
+                m_ipcTrackedPlayInstances.erase(it);
+                if (m_inIpcCommand) {
+                    m_ipcDeferredMilestones.push_back({QStringLiteral("superseded"), cmdId, actor,
+                                                       playInstanceId, supersededByPlayInstanceId, byCmd, {}, {}, {}});
+                    return;
+                }
+                ++m_ipcEffectWatermark;
+                publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("play_instance"), QStringLiteral("superseded")},
+                                        actor, cmdId);
+                publishIpcMilestone(QStringLiteral("superseded"), cmdId, actor, m_ipcEffectWatermark,
+                                    playInstanceId, supersededByPlayInstanceId, byCmd);
+            });
+        connect(m_player, &PlayerCore::playInstanceFailed, this,
+            [this](const muzaiten::PlayInstanceId &playInstanceId,
+                   const QString &errorCode, const QString &errorMessage) {
+                auto it = m_ipcTrackedPlayInstances.find(playInstanceId);
+                if (it == m_ipcTrackedPlayInstances.end() || it->terminalEmitted) return;
+                it->terminalEmitted = true;
+                const quint64 cmdId = it->commandId;
+                const QString actor = it->actorId;
+                m_ipcTrackedPlayInstances.erase(it);
+                if (m_inIpcCommand) {
+                    m_ipcDeferredMilestones.push_back({QStringLiteral("failed"), cmdId, actor,
+                                                       playInstanceId, {}, 0, {}, errorCode, errorMessage});
+                    return;
+                }
+                ++m_ipcEffectWatermark;
+                publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("play_instance"), QStringLiteral("failed")},
+                                        actor, cmdId);
+                publishIpcMilestone(QStringLiteral("failed"), cmdId, actor, m_ipcEffectWatermark,
+                                    playInstanceId, {}, 0, {}, errorCode, errorMessage);
+            });
+        const auto notifyQueueDelta = [this](const QString &key) {
+            if (m_inIpcCommand) return;
+            ++m_ipcEffectWatermark;
+            publishIpcCoveringDelta(QStringLiteral("queue"), {key});
+        };
+        connect(m_player, &PlayerCore::queueChanged, this, [notifyQueueDelta] { notifyQueueDelta(QStringLiteral("queue")); });
+        connect(m_player, &PlayerCore::queueReset, this, [notifyQueueDelta] { notifyQueueDelta(QStringLiteral("queue_reset")); });
+        connect(m_player, &PlayerCore::volumeChanged, this, [notifyQueueDelta](double) { notifyQueueDelta(QStringLiteral("volume")); });
+        if (m_output != nullptr) {
+            connect(m_output, &OutputController::runtimePromptOpened, this, [this](const muzaiten::RuntimePrompt &) {
+                ++m_ipcEffectWatermark;
+                if (m_ipc) {
+                    m_ipc->publishEvent(QStringLiteral("prompts"), m_ipcEffectWatermark, {
+                        {QStringLiteral("type"), QStringLiteral("prompt-opened")},
+                        {QStringLiteral("prompt"), ipcPromptJson()},
+                    });
+                }
+            });
+            connect(m_output, &OutputController::takeoverPromptClosed, this, [this](quint64 requestId) {
+                ++m_ipcEffectWatermark;
+                if (m_ipc) {
+                    m_ipc->publishEvent(QStringLiteral("prompts"), m_ipcEffectWatermark, {
+                        {QStringLiteral("type"), QStringLiteral("prompt-closed")},
+                        {QStringLiteral("request_id"), static_cast<qint64>(requestId)},
+                    });
+                }
+            });
+        }
+    }
     const QString stateDir = AppPaths::stateDir(m_stores.profile(), true);
     if (!m_ipc->listenForRuntime(stateDir)) {
         qWarning("muzaiten: IPC socket unavailable: %s", qPrintable(m_ipc->lastError()));
@@ -2952,9 +3232,28 @@ QJsonObject AppCore::ipcStatus() const
             status.insert(QStringLiteral("playback"), playback);
         }
     }
-    if (m_selectedHistory)
-        status.insert(QStringLiteral("generation"), QString::fromStdString(m_selectedHistory->corePath().generationId().text()));
+    if (const QString generation = ipcStoreGeneration(); !generation.isEmpty()) {
+        status.insert(QStringLiteral("generation"), generation);
+    }
     status.insert(QStringLiteral("queue_revision"), static_cast<qint64>(m_player->queueRevision()));
+    status.insert(QStringLiteral("effect_watermark"), static_cast<qint64>(m_ipcEffectWatermark));
+    status.insert(QStringLiteral("incarnation"), static_cast<qint64>(m_ipcIncarnation));
+    if (m_player != nullptr) {
+        const auto piId = m_player->playInstanceId();
+        if (!piId.isEmpty()) {
+            status.insert(QStringLiteral("play_instance_id"), piId);
+        }
+        QString piStateName = QStringLiteral("none");
+        switch (m_player->playInstanceState()) {
+        case muzaiten::PlayInstanceState::None: piStateName = QStringLiteral("none"); break;
+        case muzaiten::PlayInstanceState::Pending: piStateName = QStringLiteral("pending"); break;
+        case muzaiten::PlayInstanceState::Audible: piStateName = QStringLiteral("audible"); break;
+        case muzaiten::PlayInstanceState::Paused: piStateName = QStringLiteral("paused"); break;
+        case muzaiten::PlayInstanceState::Ended: piStateName = QStringLiteral("ended"); break;
+        case muzaiten::PlayInstanceState::Refused: piStateName = QStringLiteral("refused"); break;
+        }
+        status.insert(QStringLiteral("play_instance_state"), piStateName);
+    }
     status.insert(QStringLiteral("radio"),
                   (m_player != nullptr && m_player->radioActive()) ? QStringLiteral("active")
                                                                    : QStringLiteral("inactive"));
@@ -2988,7 +3287,7 @@ QJsonObject AppCore::ipcStatus() const
         }
         status.insert(QStringLiteral("output"), object);
     }
-    return status;
+    return muzaiten::SecretRedactor::global().redactJson(status);
 }
 
 QStringList AppCore::pathsForSongKeyOfTrack(const QString &trackPath) const
@@ -6169,7 +6468,7 @@ QVector<Track> AppCore::portableTracks(const QString &kind, const QString &id) c
 }
 
 QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacement placement, bool play,
-                                       int replaceStartIndex)
+                                       int replaceStartIndex, const QString &actorId)
 {
     QVector<Track> hydrated = tracks;
     hydrateExtensionTracks(hydrated);
@@ -6192,13 +6491,13 @@ QJsonObject AppCore::submitQueueTracks(const QVector<Track> &tracks, QueuePlacem
         m_queueSession->snapshotCurrentQueueAsPrevious();
         stopRadio();
         m_queueSession->markQueueAsSpontaneous();
-        m_player->resetQueue(hydrated, startIndex);
+        m_player->resetQueue(hydrated, startIndex, -1, PlayerCore::QueueResetIntent::IntentionalReplace, actorId, false);
     } else if (placement == QueuePlacement::Play && hydrated.size() == 1) {
-        m_player->appendAndPlay(hydrated.front());
+        m_player->appendAndPlay(hydrated.front(), actorId);
     } else if (next) {
-        m_player->playTracksNext(hydrated);
+        m_player->playTracksNext(hydrated, actorId);
     } else {
-        m_player->appendTracks(hydrated);
+        m_player->appendTracks(hydrated, actorId);
     }
     quint64 attempt = 0;
     if (start && !(placement == QueuePlacement::Play && hydrated.size() == 1)) {
@@ -7445,23 +7744,572 @@ void AppCore::editPortableAnnotation(const Track &track, QString recording, cons
 
 QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject &args)
 {
-    const auto error = [](const QString &message) {
-        return QJsonObject{{QStringLiteral("error"), message}};
+    const auto codedError = [](const QString &code, const QString &message) {
+        QJsonObject out{{QStringLiteral("error"), message}};
+        if (!code.isEmpty()) out.insert(QStringLiteral("code"), code);
+        return out;
+    };
+
+    const auto *req = m_ipc ? m_ipc->currentRequest() : nullptr;
+    const auto caps = req ? req->capabilities : muzaiten::ipc::ClientCapabilities::legacyDefault();
+    const QString effectiveActor = (req && !req->actorId.isEmpty())
+        ? req->actorId
+        : (!args.value(QStringLiteral("actor_id")).toString().trimmed().isEmpty()
+            ? args.value(QStringLiteral("actor_id")).toString().trimmed()
+            : PlayerCore::defaultActorId());
+    const quint64 effectiveCommandId = req ? req->commandId : 0;
+
+    // Session negotiation (`hello`) enforces non-escalation via IpcServer::configureCurrentClient.
+    if (command == QLatin1String("hello")) {
+        std::optional<muzaiten::ipc::ClientCapabilities> requestedCaps;
+        const bool hasTier = args.contains(QStringLiteral("access_tier")) || args.contains(QStringLiteral("tier"));
+        if (hasTier) {
+            const QString tierText = args.contains(QStringLiteral("access_tier"))
+                ? args.value(QStringLiteral("access_tier")).toString()
+                : args.value(QStringLiteral("tier")).toString();
+            const auto parsed = muzaiten::parseAccessTier(tierText);
+            if (!parsed.has_value()) {
+                return codedError(QStringLiteral("invalid-tier"), QStringLiteral("Unknown access tier"));
+            }
+            std::optional<bool> interactiveOpt;
+            if (args.contains(QStringLiteral("interactive"))) {
+                interactiveOpt = args.value(QStringLiteral("interactive")).toBool();
+            }
+            requestedCaps = muzaiten::ipc::ClientCapabilities::forTier(*parsed, interactiveOpt);
+        }
+        std::optional<bool> requireGen;
+        if (args.contains(QStringLiteral("require_generation"))) {
+            requireGen = args.value(QStringLiteral("require_generation")).toBool();
+        }
+        if (m_ipc != nullptr) {
+            QString errCode, errMsg;
+            if (!m_ipc->configureCurrentClient(args.value(QStringLiteral("client_id")).toString().trimmed(),
+                                               args.value(QStringLiteral("actor_id")).toString().trimmed(),
+                                               requestedCaps, requireGen, &errCode, &errMsg)) {
+                return codedError(errCode, errMsg);
+            }
+        }
+        const auto *updated = m_ipc ? m_ipc->currentRequest() : nullptr;
+        const auto effectiveCaps = updated ? updated->capabilities : caps;
+        QJsonObject out{
+            {QStringLiteral("client_id"), updated ? updated->clientId : QString{}},
+            {QStringLiteral("actor_id"), updated && !updated->actorId.isEmpty() ? updated->actorId : effectiveActor},
+            {QStringLiteral("tier"), muzaiten::accessTierName(effectiveCaps.tier)},
+            {QStringLiteral("capabilities"), effectiveCaps.toJson()},
+            {QStringLiteral("incarnation"), static_cast<qint64>(m_ipcIncarnation)},
+            {QStringLiteral("queue_revision"), static_cast<qint64>(m_player ? m_player->queueRevision() : 0)},
+            {QStringLiteral("effect_watermark"), static_cast<qint64>(m_ipcEffectWatermark)},
+        };
+        if (const QString gen = ipcStoreGeneration(); !gen.isEmpty()) {
+            out.insert(QStringLiteral("generation"), gen);
+        }
+        return out;
+    }
+
+    // I14 / I13: Access-tier gate before any generation/dedup/state mutation.
+    QString denial;
+    if (!muzaiten::ipc::isRuntimeCommandAllowed(caps, command, args, &denial)) {
+        return codedError(QStringLiteral("unauthorized-tier"), denial);
+    }
+
+    // I1: Store generation fencing (both envelope and typed occurrence/play_instance refs).
+    const QString hostGen = ipcStoreGeneration();
+    const bool hasGen = req ? req->hasStoreGeneration : args.contains(QStringLiteral("store_generation"));
+    const QString cmdGen = req ? req->storeGeneration : args.value(QStringLiteral("store_generation")).toString();
+    const bool requireGen = req && req->requireGeneration;
+    const bool genMismatch = (hasGen || (requireGen && !hostGen.isEmpty())) && (cmdGen != hostGen);
+    bool typedRefGenMismatch = false;
+    for (const QString &refGenKey : {QStringLiteral("occurrence_generation"),
+                                     QStringLiteral("after_occurrence_generation"),
+                                     QStringLiteral("play_instance_generation")}) {
+        if (args.contains(refGenKey)) {
+            const QString refGen = args.value(refGenKey).toString();
+            if (!refGen.isEmpty() && refGen != hostGen) {
+                typedRefGenMismatch = true;
+                break;
+            }
+        }
+    }
+    if (genMismatch || typedRefGenMismatch) {
+        return codedError(command.startsWith(QLatin1String("portable-"))
+                              ? QStringLiteral("wrong-owner")
+                              : QStringLiteral("wrong-generation"),
+                          QStringLiteral("The running instance has a different store generation"));
+    }
+
+    if (m_shutdownStarted && command != QLatin1String("status")
+        && command != QLatin1String("diagnostic-status")
+        && command != QLatin1String("ipc-diagnostics")) {
+        return codedError(QStringLiteral("shutting-down"), QStringLiteral("Runtime is shutting down"));
+    }
+
+    // I8: Runtime incarnation check.
+    const quint64 reqIncarnation = req ? req->incarnation : 0;
+    if (reqIncarnation != 0 && reqIncarnation != m_ipcIncarnation) {
+        QJsonObject out = codedError(QStringLiteral("resync-required"),
+                                     QStringLiteral("Runtime incarnation changed; client must resync"));
+        out.insert(QStringLiteral("incarnation"), static_cast<qint64>(m_ipcIncarnation));
+        return out;
+    }
+
+    // I8: Bounded per-(actor, generation) command idempotency and expiry window.
+    const qint64 nowMs = ipcNowMs();
+    const bool hasCommandId = effectiveCommandId != 0;
+    QString dedupKey;
+    QByteArray payloadHash;
+    if (hasCommandId) {
+        dedupKey = effectiveActor + QLatin1Char('\x1f') + hostGen;
+        payloadHash = req ? req->canonicalPayloadHash : QByteArray{};
+        auto &window = m_ipcDedupWindows[dedupKey];
+        while (!window.order.empty()) {
+            const quint64 oldestId = window.order.front();
+            const auto it = window.entries.find(oldestId);
+            if (it == window.entries.end()) {
+                window.order.pop_front();
+                continue;
+            }
+            if (m_ipcDedupWindowMs >= 0 && nowMs - it->recordedAtMs > m_ipcDedupWindowMs) {
+                window.evictedFloorId = std::max(window.evictedFloorId, oldestId);
+                window.entries.erase(it);
+                window.order.pop_front();
+            } else {
+                break;
+            }
+        }
+        if (const auto it = window.entries.constFind(effectiveCommandId); it != window.entries.cend()) {
+            if (it->payloadHash != payloadHash) {
+                return codedError(QStringLiteral("idempotency-conflict"),
+                                  QStringLiteral("Command ID was reused with a different payload"));
+            }
+            QJsonObject replay = it->reply;
+            replay.insert(QStringLiteral("deduplicated"), true);
+            return replay;
+        }
+        if (effectiveCommandId <= window.evictedFloorId) {
+            return codedError(QStringLiteral("expired"),
+                              QStringLiteral("Command ID fell outside the deduplication window"));
+        }
+    }
+
+    // I8: Optional remote freshness fence (`not_after_ms`).
+    if (req && req->notAfterMs.has_value() && nowMs > *req->notAfterMs) {
+        return codedError(QStringLiteral("command-expired"),
+                          QStringLiteral("Command arrived after its freshness deadline"));
+    }
+
+    const quint64 atEpoch = m_ipcEffectWatermark;
+    const quint64 queueRevBefore = m_player ? m_player->queueRevision() : 0;
+    const auto category = muzaiten::ipc::classifyRuntimeCommand(command, args);
+
+    m_inIpcCommand = true;
+    m_ipcActiveCommandId = effectiveCommandId;
+    m_ipcActiveActorId = effectiveActor;
+    m_ipcMintedPlayInstanceId.clear();
+    m_ipcDeferredMilestones.clear();
+    const auto finishIpcScope = qScopeGuard([this] {
+        m_inIpcCommand = false;
+        m_ipcActiveCommandId = 0;
+        m_ipcActiveActorId.clear();
+    });
+
+    QJsonObject reply = dispatchIpcCommand(command, args, effectiveActor, effectiveCommandId);
+    if (reply.isEmpty()) {
+        // Deferred reply owned by m_ipc->deferReply().
+        return {};
+    }
+
+    const QString mintedPlayInstance = std::exchange(m_ipcMintedPlayInstanceId, {});
+    const auto deferredMilestones = std::exchange(m_ipcDeferredMilestones, {});
+    const bool succeeded = !reply.contains(QStringLiteral("error"));
+    const quint64 queueRevAfter = m_player ? m_player->queueRevision() : 0;
+    const bool isMutating = category == muzaiten::ipc::CommandCategory::SemanticWrite
+        || category == muzaiten::ipc::CommandCategory::PrivilegedPrompt
+        || category == muzaiten::ipc::CommandCategory::Administrative;
+
+    if (succeeded && (isMutating || queueRevAfter != queueRevBefore || !mintedPlayInstance.isEmpty())) {
+        ++m_ipcEffectWatermark;
+        const bool queueChanged = queueRevAfter != queueRevBefore
+            || command.startsWith(QLatin1String("queue-"))
+            || command == QLatin1String("enqueue")
+            || command == QLatin1String("play-file");
+        const QString deltaDomain = queueChanged ? QStringLiteral("queue") : QStringLiteral("playback");
+        QStringList changedKeys{command};
+        if (queueChanged) changedKeys.append(QStringLiteral("queue"));
+        if (!mintedPlayInstance.isEmpty()) changedKeys.append(QStringLiteral("play_instance"));
+        // I10: Covering state delta MUST hit subscribed channels ahead of Executed/later milestones.
+        publishIpcCoveringDelta(deltaDomain, changedKeys, effectiveActor, effectiveCommandId);
+        publishIpcMilestone(QStringLiteral("executed"), effectiveCommandId, effectiveActor,
+                            m_ipcEffectWatermark, mintedPlayInstance);
+        for (const auto &ms : deferredMilestones) {
+            publishIpcMilestone(ms.stage, ms.commandId, ms.actorId, m_ipcEffectWatermark,
+                                ms.playInstanceId, ms.supersededBy, ms.supersededByCommandId,
+                                ms.reportingSessionId, ms.errorCode, ms.errorMessage);
+        }
+        if (reply.contains(QStringLiteral("status")) && reply.value(QStringLiteral("status")).isObject()) {
+            QJsonObject st = reply.value(QStringLiteral("status")).toObject();
+            st.insert(QStringLiteral("effect_watermark"), static_cast<qint64>(m_ipcEffectWatermark));
+            reply.insert(QStringLiteral("status"), st);
+        }
+    }
+
+    if (isMutating || hasCommandId) {
+        if (!reply.contains(QStringLiteral("at_epoch"))) {
+            reply.insert(QStringLiteral("at_epoch"), static_cast<qint64>(atEpoch));
+        }
+        if (!reply.contains(QStringLiteral("effect_watermark"))) {
+            reply.insert(QStringLiteral("effect_watermark"), static_cast<qint64>(m_ipcEffectWatermark));
+        }
+        if (!reply.contains(QStringLiteral("incarnation"))) {
+            reply.insert(QStringLiteral("incarnation"), static_cast<qint64>(m_ipcIncarnation));
+        }
+        if (!reply.contains(QStringLiteral("actor_id"))) {
+            reply.insert(QStringLiteral("actor_id"), effectiveActor);
+        }
+        if (hasCommandId) {
+            reply.insert(QStringLiteral("command_id"), static_cast<qint64>(effectiveCommandId));
+            reply.insert(QStringLiteral("deduplicated"), false);
+        }
+        if (!mintedPlayInstance.isEmpty() && !reply.contains(QStringLiteral("play_instance_id"))) {
+            reply.insert(QStringLiteral("play_instance_id"), mintedPlayInstance);
+        }
+    }
+
+    if (hasCommandId) {
+        auto &window = m_ipcDedupWindows[dedupKey];
+        window.entries.insert(effectiveCommandId, {effectiveCommandId, payloadHash, nowMs, reply});
+        window.order.push_back(effectiveCommandId);
+        const int cap = std::max(1, m_ipcDedupMaxEntries);
+        while (window.entries.size() > cap && !window.order.empty()) {
+            const quint64 oldestId = window.order.front();
+            window.order.pop_front();
+            if (window.entries.remove(oldestId) > 0) {
+                window.evictedFloorId = std::max(window.evictedFloorId, oldestId);
+            }
+        }
+    }
+    return reply;
+}
+
+QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObject &args,
+                                        const QString &effectiveActor, quint64 effectiveCommandId)
+{
+    Q_UNUSED(effectiveCommandId);
+    const auto error = [](const QString &message, const QString &code = {}) {
+        QJsonObject out{{QStringLiteral("error"), message}};
+        if (!code.isEmpty()) out.insert(QStringLiteral("code"), code);
+        return out;
     };
     const auto status = [this] {
         return QJsonObject{{QStringLiteral("status"), ipcStatus()}};
     };
 
-    if (args.contains(QStringLiteral("store_generation"))
-        && (!m_selectedHistory || args.value(QStringLiteral("store_generation")).toString()
-            != QString::fromStdString(m_selectedHistory->corePath().generationId().text()))) {
-        auto mismatch = error(QStringLiteral("The running instance has a different store generation"));
-        if (command.startsWith(QLatin1String("portable-")))
-            mismatch.insert(QStringLiteral("code"), QStringLiteral("wrong-owner"));
-        return mismatch;
+    if (command == QLatin1String("subscribe")) {
+        QStringList domains;
+        if (args.contains(QStringLiteral("domains")) && args.value(QStringLiteral("domains")).isArray()) {
+            for (const auto &item : args.value(QStringLiteral("domains")).toArray()) {
+                if (item.isString() && !item.toString().trimmed().isEmpty()) {
+                    domains.append(item.toString().trimmed().toLower());
+                }
+            }
+        }
+        if (domains.isEmpty()) {
+            domains = {QStringLiteral("queue"), QStringLiteral("playback"),
+                       QStringLiteral("milestones"), QStringLiteral("prompts")};
+        }
+        const quint64 sinceRev = args.contains(QStringLiteral("since_revision"))
+            ? static_cast<quint64>(std::max<qint64>(0, args.value(QStringLiteral("since_revision")).toInteger(0)))
+            : m_ipcEffectWatermark;
+        if (m_ipc != nullptr) {
+            m_ipc->setCurrentClientSubscribed(true, domains, sinceRev);
+        }
+        QJsonObject out{
+            {QStringLiteral("subscribed"), true},
+            {QStringLiteral("domains"), QJsonArray::fromStringList(domains)},
+            {QStringLiteral("acknowledged_revision"), static_cast<qint64>(sinceRev)},
+            {QStringLiteral("current_revision"), static_cast<qint64>(m_ipcEffectWatermark)},
+            {QStringLiteral("queue_revision"), static_cast<qint64>(m_player ? m_player->queueRevision() : 0)},
+            {QStringLiteral("effect_watermark"), static_cast<qint64>(m_ipcEffectWatermark)},
+            {QStringLiteral("incarnation"), static_cast<qint64>(m_ipcIncarnation)},
+        };
+        if (const QString gen = ipcStoreGeneration(); !gen.isEmpty()) {
+            out.insert(QStringLiteral("generation"), gen);
+        }
+        return out;
     }
-    if (m_shutdownStarted && command != QStringLiteral("status"))
-        return error(QStringLiteral("Runtime is shutting down"));
+    if (command == QLatin1String("unsubscribe")) {
+        if (m_ipc != nullptr) {
+            m_ipc->setCurrentClientSubscribed(false);
+        }
+        return {{QStringLiteral("subscribed"), false}};
+    }
+    if (command == QLatin1String("ack")) {
+        const quint64 ackRev = static_cast<quint64>(std::max<qint64>(0, args.value(QStringLiteral("revision")).toInteger(0)));
+        bool rebaseRequired = false;
+        quint64 droppedDeltas = 0;
+        if (m_ipc != nullptr) {
+            m_ipc->acknowledgeCurrentClientRevision(ackRev, &rebaseRequired, &droppedDeltas);
+        }
+        return {
+            {QStringLiteral("acknowledged_revision"), static_cast<qint64>(ackRev)},
+            {QStringLiteral("current_revision"), static_cast<qint64>(m_ipcEffectWatermark)},
+            {QStringLiteral("rebase_required"), rebaseRequired},
+            {QStringLiteral("dropped_deltas"), static_cast<qint64>(droppedDeltas)},
+        };
+    }
+    if (command == QLatin1String("sync")) {
+        const quint64 dropped = m_ipc ? m_ipc->clearCurrentClientRebase(m_ipcEffectWatermark) : 0;
+        QJsonObject out{
+            {QStringLiteral("rebased"), true},
+            {QStringLiteral("rebase_required"), false},
+            {QStringLiteral("dropped_deltas"), static_cast<qint64>(dropped)},
+            {QStringLiteral("status"), ipcStatus()},
+            {QStringLiteral("index"), m_player ? m_player->queueIndex() : -1},
+            {QStringLiteral("queue_revision"), static_cast<qint64>(m_player ? m_player->queueRevision() : 0)},
+            {QStringLiteral("effect_watermark"), static_cast<qint64>(m_ipcEffectWatermark)},
+            {QStringLiteral("incarnation"), static_cast<qint64>(m_ipcIncarnation)},
+            {QStringLiteral("tracks"), ipcQueueArray()},
+        };
+        if (const QString gen = ipcStoreGeneration(); !gen.isEmpty()) {
+            out.insert(QStringLiteral("generation"), gen);
+        }
+        if (const QJsonObject prompt = ipcPromptJson(); !prompt.isEmpty()) {
+            out.insert(QStringLiteral("active_prompt"), prompt);
+        }
+        return out;
+    }
+    if (command == QLatin1String("diagnostic-status") || command == QLatin1String("ipc-diagnostics")) {
+        return ipcDiagnosticStatus();
+    }
+    if (command == QLatin1String("prompt-status")) {
+        const QJsonObject prompt = ipcPromptJson();
+        QJsonObject out{{QStringLiteral("active"), !prompt.isEmpty()}};
+        if (!prompt.isEmpty()) out.insert(QStringLiteral("prompt"), prompt);
+        return out;
+    }
+    if (command == QLatin1String("prompt-resolve") || command == QLatin1String("resolve-dsd-takeover")) {
+        const qint64 reqIdRaw = args.value(QStringLiteral("request_id")).toInteger(0);
+        if (reqIdRaw <= 0) {
+            return error(QStringLiteral("prompt-resolve needs a positive \"request_id\""), QStringLiteral("invalid-request"));
+        }
+        const bool accepted = args.contains(QStringLiteral("accepted"))
+            ? args.value(QStringLiteral("accepted")).toBool(false)
+            : args.value(QStringLiteral("accept")).toBool(false);
+        const auto *req = m_ipc ? m_ipc->currentRequest() : nullptr;
+        const auto caps = req ? req->capabilities : muzaiten::ipc::ClientCapabilities::legacyDefault();
+        const auto reply = m_output->resolveDsdTakeover(static_cast<quint64>(reqIdRaw), accepted, caps.promptAccessTier());
+        if (reply.status != muzaiten::PromptReplyStatus::Accepted) {
+            QJsonObject out = error(reply.errorMessage, reply.errorCode);
+            out.insert(QStringLiteral("request_id"), reqIdRaw);
+            return out;
+        }
+        return {
+            {QStringLiteral("resolved"), true},
+            {QStringLiteral("request_id"), reqIdRaw},
+            {QStringLiteral("accepted"), accepted},
+            {QStringLiteral("status"), ipcStatus()},
+        };
+    }
+
+    const auto parseTracksArg = [this](const QJsonObject &obj, QVector<Track> &out) -> QString {
+        if (obj.contains(QStringLiteral("tracks")) && obj.value(QStringLiteral("tracks")).isArray()) {
+            for (const auto &item : obj.value(QStringLiteral("tracks")).toArray()) {
+                if (!item.isObject()) return QStringLiteral("Each track entry must be an object");
+                const QJsonObject tObj = item.toObject();
+                Track t;
+                t.path = tObj.value(QStringLiteral("path")).toString();
+                if (t.path.isEmpty()) return QStringLiteral("Track entry requires a non-empty \"path\"");
+                t.title = tObj.value(QStringLiteral("title")).toString();
+                if (t.title.isEmpty()) t.title = QFileInfo(t.path).completeBaseName();
+                t.artistName = tObj.value(QStringLiteral("artist")).toString();
+                t.albumTitle = tObj.value(QStringLiteral("album")).toString();
+                t.durationMs = static_cast<qint64>(tObj.value(QStringLiteral("duration_ms")).toDouble(180000));
+                t.queueOccurrenceId = tObj.value(QStringLiteral("occurrence_id")).toString();
+                t.extensionConnectionId = tObj.value(QStringLiteral("extension_connection_id")).toString();
+                out.push_back(std::move(t));
+            }
+            return {};
+        }
+        if (obj.contains(QStringLiteral("paths")) && obj.value(QStringLiteral("paths")).isArray()) {
+            const auto sources = radioSources();
+            for (const auto &item : obj.value(QStringLiteral("paths")).toArray()) {
+                const QString p = item.toString();
+                if (p.isEmpty()) continue;
+                Track t = ipcPathTrack(sources, p);
+                if (t.path.isEmpty() && QFileInfo::exists(p)) {
+                    t.path = QFileInfo(p).absoluteFilePath();
+                    t.title = QFileInfo(t.path).completeBaseName();
+                }
+                if (!t.path.isEmpty()) out.push_back(std::move(t));
+            }
+            return {};
+        }
+        return QStringLiteral("Expected \"tracks\" or \"paths\" array");
+    };
+
+    if (command == QLatin1String("queue-append") || command == QLatin1String("queue-insert")) {
+        QVector<Track> tracks;
+        if (const QString err = parseTracksArg(args, tracks); !err.isEmpty()) return error(err);
+        if (tracks.isEmpty()) return error(QStringLiteral("No tracks supplied"));
+        hydrateExtensionTracks(tracks);
+        const int beforeSize = static_cast<int>(m_player->queue().size());
+        int dest = beforeSize;
+        if (command == QLatin1String("queue-insert")) {
+            dest = std::clamp(args.value(QStringLiteral("destination")).toInt(beforeSize), 0, beforeSize);
+            m_player->insertTracksAt(dest, tracks, effectiveActor);
+        } else {
+            m_player->appendTracks(tracks, effectiveActor);
+        }
+        scheduleExtensionQueueBackfill();
+        QJsonArray addedIds;
+        const auto &q = m_player->queue();
+        for (int i = dest; i < std::min<int>(dest + static_cast<int>(tracks.size()), static_cast<int>(q.size())); ++i) {
+            addedIds.append(q.at(i).queueOccurrenceId);
+        }
+        return {
+            {QStringLiteral("status"), ipcStatus()},
+            {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())},
+            {QStringLiteral("added"), static_cast<int>(tracks.size())},
+            {QStringLiteral("occurrence_ids"), addedIds},
+            {QStringLiteral("undo_depth"), m_player->undoDepthForActor(effectiveActor)},
+        };
+    }
+    if (command == QLatin1String("queue-move") || command == QLatin1String("queue-remove")) {
+        QVector<int> rows;
+        if (args.contains(QStringLiteral("occurrences")) && args.value(QStringLiteral("occurrences")).isArray()) {
+            for (const auto &item : args.value(QStringLiteral("occurrences")).toArray()) {
+                const int idx = m_player->indexOfOccurrence(item.toString());
+                if (idx < 0) return error(QStringLiteral("One or more target queue occurrences were not found"), QStringLiteral("not-found"));
+                rows.append(idx);
+            }
+        } else if (args.contains(QStringLiteral("rows")) && args.value(QStringLiteral("rows")).isArray()) {
+            for (const auto &item : args.value(QStringLiteral("rows")).toArray()) {
+                const int idx = item.toInt(-1);
+                if (idx < 0 || idx >= m_player->queue().size()) {
+                    return error(QStringLiteral("Target queue row is out of bounds"), QStringLiteral("not-found"));
+                }
+                rows.append(idx);
+            }
+        } else {
+            return error(QStringLiteral("Expected \"occurrences\" or \"rows\" array"));
+        }
+        if (rows.isEmpty()) return error(QStringLiteral("Target row list is empty"));
+        if (command == QLatin1String("queue-remove")) {
+            recordUserQueueRemovals(rows);
+            m_player->removeRows(rows, effectiveActor);
+        } else {
+            int dest = args.value(QStringLiteral("destination")).toInt(-1);
+            if (args.value(QStringLiteral("before_start")).toBool(false)) {
+                dest = 0;
+            } else if (args.contains(QStringLiteral("after_occurrence"))) {
+                const int anchorIdx = m_player->indexOfOccurrence(args.value(QStringLiteral("after_occurrence")).toString());
+                if (anchorIdx < 0) {
+                    return error(QStringLiteral("Move anchor occurrence was not found in the queue"), QStringLiteral("anchor-missing"));
+                }
+                if (rows.contains(anchorIdx)) {
+                    return error(QStringLiteral("Move anchor occurrence cannot be part of the moved set"), QStringLiteral("anchor-in-moved-set"));
+                }
+                dest = anchorIdx + 1;
+            }
+            if (dest < 0 || dest > m_player->queue().size()) {
+                return error(QStringLiteral("Queue destination is outside the queue"), QStringLiteral("invalid_destination"));
+            }
+            m_player->moveRows(rows, dest, effectiveActor);
+        }
+        return {
+            {QStringLiteral("status"), ipcStatus()},
+            {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())},
+            {QStringLiteral("undo_depth"), m_player->undoDepthForActor(effectiveActor)},
+        };
+    }
+    if (command == QLatin1String("queue-clear")) {
+        if (args.value(QStringLiteral("keep_current")).toBool(false)) {
+            m_player->clearKeepingCurrent(effectiveActor);
+        } else {
+            m_output->invalidatePendingTransport();
+            m_playbackStateKeeper->invalidateResume();
+            m_player->clearAll(effectiveActor);
+        }
+        return {
+            {QStringLiteral("status"), ipcStatus()},
+            {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())},
+            {QStringLiteral("undo_depth"), m_player->undoDepthForActor(effectiveActor)},
+        };
+    }
+    if (command == QLatin1String("queue-replace")) {
+        const bool derived = args.value(QStringLiteral("derived")).toBool(false);
+        if (derived) {
+            if (!args.contains(QStringLiteral("expected_queue_revision"))) {
+                return error(QStringLiteral("Derived queue replacement requires a queue revision precondition"),
+                             QStringLiteral("missing-precondition"));
+            }
+            const quint64 expectedRev = static_cast<quint64>(std::max<qint64>(0, args.value(QStringLiteral("expected_queue_revision")).toInteger(-1)));
+            if (expectedRev != m_player->queueRevision()) {
+                return error(QStringLiteral("The queue changed before the derived replacement was applied"),
+                             QStringLiteral("stale-precondition"));
+            }
+        }
+        QVector<Track> tracks;
+        if (args.contains(QStringLiteral("tracks")) || args.contains(QStringLiteral("paths"))) {
+            if (const QString err = parseTracksArg(args, tracks); !err.isEmpty()) return error(err);
+        }
+        hydrateExtensionTracks(tracks);
+        const int idx = args.value(QStringLiteral("index")).toInt(-1);
+        const int boundary = args.value(QStringLiteral("boundary")).toInt(-1);
+        const bool recordUndo = args.value(QStringLiteral("record_undo")).toBool(true);
+        if (!derived) {
+            m_output->invalidatePendingTransport();
+            m_playbackStateKeeper->invalidateResume();
+        }
+        m_player->resetQueue(tracks, idx, boundary,
+                             derived ? PlayerCore::QueueResetIntent::DerivedEdit
+                                     : PlayerCore::QueueResetIntent::IntentionalReplace,
+                             effectiveActor, recordUndo);
+        scheduleExtensionQueueBackfill();
+        return {
+            {QStringLiteral("status"), ipcStatus()},
+            {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())},
+            {QStringLiteral("undo_depth"), m_player->undoDepthForActor(effectiveActor)},
+        };
+    }
+    if (command == QLatin1String("queue-undo") || command == QLatin1String("queue-redo")) {
+        const QString policyText = args.value(QStringLiteral("policy")).toString().trimmed().toLower();
+        const auto policy = (policyText == QLatin1String("refuse-if-would-remove-active"))
+            ? PlayerCore::UndoPolicy::RefuseIfWouldRemoveActive
+            : PlayerCore::UndoPolicy::PreserveActiveAround;
+        const auto outcome = command == QLatin1String("queue-undo")
+            ? m_player->undoQueueEditForActor(effectiveActor, policy)
+            : m_player->redoQueueEditForActor(effectiveActor, policy);
+        if (outcome.status == PlayerCore::UndoStatus::Conflict) {
+            QJsonObject out = error(outcome.errorMessage, outcome.errorCode);
+            out.insert(QStringLiteral("undo_status"), QStringLiteral("conflict"));
+            out.insert(QStringLiteral("undo_depth"), m_player->undoDepthForActor(effectiveActor));
+            out.insert(QStringLiteral("redo_depth"), m_player->redoDepthForActor(effectiveActor));
+            return out;
+        }
+        return {
+            {QStringLiteral("applied"), outcome.status == PlayerCore::UndoStatus::Applied},
+            {QStringLiteral("undo_status"), outcome.status == PlayerCore::UndoStatus::Applied
+                ? QStringLiteral("applied") : QStringLiteral("empty")},
+            {QStringLiteral("undo_depth"), m_player->undoDepthForActor(effectiveActor)},
+            {QStringLiteral("redo_depth"), m_player->redoDepthForActor(effectiveActor)},
+            {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())},
+            {QStringLiteral("status"), ipcStatus()},
+        };
+    }
+    if (command == QLatin1String("queue-history")) {
+        QJsonArray entries;
+        for (const auto &entry : m_player->queueOperationHistory()) {
+            entries.append(QJsonObject{
+                {QStringLiteral("seq"), static_cast<qint64>(entry.seq)},
+                {QStringLiteral("timestamp_ms"), static_cast<qint64>(entry.timestampMs)},
+                {QStringLiteral("actor_id"), entry.actorId},
+                {QStringLiteral("operation"), entry.operation},
+                {QStringLiteral("occurrence_ids"), QJsonArray::fromStringList(entry.occurrenceIds)},
+            });
+        }
+        return {{QStringLiteral("entries"), entries}};
+    }
+
     if (command == QLatin1String("portable-prepare") || command == QLatin1String("portable-import")
         || command == QLatin1String("portable-export") || command == QLatin1String("portable-match"))
         return handlePortableIpc(command, args);
@@ -7685,7 +8533,7 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         const auto route = serviceRouting()->routeTrack(track);
         if (route.status != ServiceRouteResult::Status::Routed && route.status != ServiceRouteResult::Status::ConnectionsLoading)
             return error(route.message.isEmpty() ? QStringLiteral("Extension playback is unavailable") : route.message);
-        return submitQueueTracks({track}, QueuePlacement::Append, true);
+        return submitQueueTracks({track}, QueuePlacement::Append, true, 0, effectiveActor);
     }
     if (command == QLatin1String("play-file") || command == QLatin1String("enqueue")) {
         if (const auto stale = queuePrecondition(args); !stale.isEmpty()) return error(stale);
@@ -7696,7 +8544,7 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
             if (args.contains(QStringLiteral("path")) || args.contains(QStringLiteral("paths")))
                 return error(QStringLiteral("Use one portable target or local paths"));
             if (!enqueue && m_selectedHistory && kind == QLatin1String("occurrence"))
-                return handleIpcCommand(QStringLiteral("queue-jump"), args);
+                return dispatchIpcCommand(QStringLiteral("queue-jump"), args, effectiveActor, effectiveCommandId);
             tracks = portableTracks(kind, id);
             if (tracks.isEmpty()) return error(QStringLiteral("Portable playback target is unavailable"));
         } else {
@@ -7737,7 +8585,7 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
                     const qint64 expectedRevision = args.value(QStringLiteral("revision")).toInteger(-1);
                     admitLocalFiles(this, std::move(unmanagedPaths),
                         [this, ipcCancel, deferred = std::move(deferred), error, enqueue, placement, play,
-                         hasExpectedRevision, expectedRevision, resolved = std::move(resolved),
+                         effectiveActor, hasExpectedRevision, expectedRevision, resolved = std::move(resolved),
                          unmanagedIndices = std::move(unmanagedIndices)](LocalFileAdmissionResult admitted) mutable {
                             if (ipcCancel->load(std::memory_order_acquire)) return;
                             if (m_shutdownStarted) {
@@ -7768,7 +8616,7 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
                                     : QStringLiteral("No playable Core file at the supplied paths: %1").arg(firstError)));
                                 return;
                             }
-                            auto reply = submitQueueTracks(merged, placement, play);
+                            auto reply = submitQueueTracks(merged, placement, play, 0, effectiveActor);
                             if (enqueue) reply.insert(QStringLiteral("enqueued"), static_cast<int>(merged.size()));
                             deferred(reply);
                         }, [ipcCancel] { return ipcCancel->load(std::memory_order_acquire); });
@@ -7791,7 +8639,7 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         }
         const auto placement = !enqueue ? QueuePlacement::Play
             : args.value(QStringLiteral("next")).toBool() ? QueuePlacement::Next : QueuePlacement::Append;
-        auto reply = submitQueueTracks(tracks, placement, args.value(QStringLiteral("play")).toBool() && enqueue);
+        auto reply = submitQueueTracks(tracks, placement, args.value(QStringLiteral("play")).toBool() && enqueue, 0, effectiveActor);
         if (enqueue) reply.insert(QStringLiteral("enqueued"), static_cast<int>(tracks.size()));
         return reply;
     }
