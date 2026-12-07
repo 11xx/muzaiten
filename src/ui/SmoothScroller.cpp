@@ -3,6 +3,7 @@
 #include <QAbstractScrollArea>
 #include <QApplication>
 #include <QEvent>
+#include <QInputDevice>
 #include <QScreen>
 #include <QScrollBar>
 #include <QWheelEvent>
@@ -31,6 +32,47 @@ int SmoothScrollDriver::defaultWheelStepPixels()
 {
     const int lines = std::max(1, QApplication::wheelScrollLines());
     return std::max(1, static_cast<int>(std::lround(kWheelStepBasePx * (static_cast<double>(lines) / 3.0))));
+}
+
+bool SmoothScrollDriver::isPrecisionPixelWheel(const QWheelEvent *event, int axisPixel, int axisAngle)
+{
+    if (!event || axisPixel == 0) {
+        return false;
+    }
+    if (event->phase() != Qt::NoScrollPhase) {
+        return true;
+    }
+    if (event->source() == Qt::MouseEventSynthesizedBySystem) {
+        return true;
+    }
+    if (const QInputDevice *dev = event->device();
+        dev != nullptr && dev->type() == QInputDevice::DeviceType::TouchPad) {
+        return true;
+    }
+    return axisAngle == 0;
+}
+
+SmoothScrollDriver::WheelDelta SmoothScrollDriver::wheelEventDelta(
+    const QWheelEvent *event, int axisPixel, int axisAngle, int notchPx)
+{
+    if (!event || (axisPixel == 0 && axisAngle == 0)) {
+        return {};
+    }
+
+    // Wayland populates pixelDelta alongside angleDelta even for discrete mouse
+    // wheels (from wl_pointer.axis). Only touchpads and continuous scroll
+    // gestures (or events lacking angleDelta) consume pixelDelta directly;
+    // discrete mouse wheels always scale angleDelta by the wheel step.
+    if (isPrecisionPixelWheel(event, axisPixel, axisAngle)) {
+        const bool immediate = event->phase() != Qt::NoScrollPhase
+            || event->source() == Qt::MouseEventSynthesizedBySystem
+            || (event->device() != nullptr
+                && event->device()->type() == QInputDevice::DeviceType::TouchPad);
+        return {-static_cast<double>(axisPixel), immediate};
+    }
+
+    const int stepPx = notchPx > 0 ? notchPx : defaultWheelStepPixels();
+    return {-(static_cast<double>(axisAngle) / 120.0) * static_cast<double>(stepPx), false};
 }
 
 double SmoothScrollDriver::stepProgress(double frictionPerSec, double stopSec, double elapsedSec)
@@ -294,19 +336,14 @@ bool SmoothScroller::eventFilter(QObject *watched, QEvent *event)
         return false;
     }
 
-    const bool isPrecisionTouchpad = axisPixel != 0 && we->phase() != Qt::NoScrollPhase;
-    double deltaPx = 0.0;
-    if (axisPixel != 0) {
-        deltaPx = -static_cast<double>(axisPixel);
-    } else {
-        int notchPx = m_notchPixels ? m_notchPixels() : 0;
-        if (notchPx <= 0) {
-            notchPx = SmoothScrollDriver::defaultWheelStepPixels();
-        }
-        deltaPx = -(static_cast<double>(axisAngle) / 120.0) * notchPx;
+    const int notchPx = m_notchPixels ? m_notchPixels() : 0;
+    const SmoothScrollDriver::WheelDelta wheel =
+        SmoothScrollDriver::wheelEventDelta(we, axisPixel, axisAngle, notchPx);
+    if (wheel.pixels == 0.0) {
+        return false;
     }
 
-    if (m_driver->applyWheelDelta(deltaPx, isPrecisionTouchpad)) {
+    if (m_driver->applyWheelDelta(wheel.pixels, wheel.immediate)) {
         we->accept();
         return true;
     }

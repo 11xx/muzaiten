@@ -4374,17 +4374,10 @@ bool ExtensionCatalogueView::eventFilter(QObject *object, QEvent *event)
             const int rawX = pd.x() != 0 ? pd.x() : ad.x();
             const int rawY = pd.y() != 0 ? pd.y() : ad.y();
             if (rawY != 0 && std::abs(rawY) >= std::abs(rawX)) {
-                const int notchPx = SmoothScrollDriver::defaultWheelStepPixels();
-                double deltaPx = 0.0;
-                bool immediate = false;
-                if (pd.y() != 0) {
-                    deltaPx = -static_cast<double>(pd.y());
-                    immediate = (we->phase() != Qt::NoScrollPhase);
-                } else {
-                    deltaPx = -(static_cast<double>(ad.y()) / 120.0) * static_cast<double>(notchPx);
-                }
-                if (deltaPx != 0.0) {
-                    const bool moved = m_detailUnifiedScroller->applyWheelDelta(deltaPx, immediate);
+                const SmoothScrollDriver::WheelDelta wheel = SmoothScrollDriver::wheelEventDelta(
+                    we, pd.y(), ad.y(), SmoothScrollDriver::defaultWheelStepPixels());
+                if (wheel.pixels != 0.0) {
+                    const bool moved = m_detailUnifiedScroller->applyWheelDelta(wheel.pixels, wheel.immediate);
                     touchInteraction();
                     if (moved || !m_detailScroll || m_detailScroll->verticalScrollBar()->maximum() <= 0) {
                         we->accept();

@@ -29,6 +29,7 @@
 #include <QResizeEvent>
 #include <QWheelEvent>
 #include <algorithm>
+#include <cmath>
 
 namespace {
 constexpr int albumBatchSize = 24;
@@ -857,28 +858,22 @@ void AlbumGrid::wheelEvent(QWheelEvent *event)
     }
 
     QScrollBar *scrollBar = verticalScrollBar();
-    QPoint pixelDelta = event->pixelDelta();
-    QPoint angleDelta = event->angleDelta();
-    int delta = 0;
-
-    if (std::abs(pixelDelta.x()) > std::abs(pixelDelta.y()) && horizontalScrollBar()->isVisible()) {
+    const QPoint pixelDelta = event->pixelDelta();
+    const QPoint angleDelta = event->angleDelta();
+    const bool useHorizontal =
+        horizontalScrollBar()->isVisible()
+        && ((angleDelta.x() != 0 || angleDelta.y() != 0)
+                ? std::abs(angleDelta.x()) > std::abs(angleDelta.y())
+                : std::abs(pixelDelta.x()) > std::abs(pixelDelta.y()));
+    if (useHorizontal) {
         scrollBar = horizontalScrollBar();
-        delta = -pixelDelta.x();
-        if (delta == 0 && angleDelta.x() != 0) {
-            m_wheelAngleRemainder.rx() += angleDelta.x();
-            const int steps = m_wheelAngleRemainder.x() / 120;
-            m_wheelAngleRemainder.rx() -= steps * 120;
-            delta = -(steps * scrollBar->singleStep());
-        }
-    } else {
-        delta = -pixelDelta.y();
-        if (delta == 0 && angleDelta.y() != 0) {
-            m_wheelAngleRemainder.ry() += angleDelta.y();
-            const int steps = m_wheelAngleRemainder.y() / 120;
-            m_wheelAngleRemainder.ry() -= steps * 120;
-            delta = -(steps * scrollBar->singleStep());
-        }
     }
+
+    const int axisPixel = useHorizontal ? pixelDelta.x() : pixelDelta.y();
+    const int axisAngle = useHorizontal ? angleDelta.x() : angleDelta.y();
+    const SmoothScrollDriver::WheelDelta wheel = SmoothScrollDriver::wheelEventDelta(
+        event, axisPixel, axisAngle, SmoothScrollDriver::defaultWheelStepPixels());
+    const int delta = static_cast<int>(std::lround(wheel.pixels));
 
     if (delta == 0) {
         event->ignore();

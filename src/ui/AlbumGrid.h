@@ -217,5 +217,4 @@ private:
     bool m_sortDescending = true; // newest first for Year
     bool m_sortReverseGroups = false;
     bool m_refreshingTheme = false;
-    QPoint m_wheelAngleRemainder;
 };

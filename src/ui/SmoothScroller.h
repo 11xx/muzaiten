@@ -30,11 +30,18 @@ public:
         std::function<int()> notchPixels;
     };
 
+    struct WheelDelta {
+        double pixels = 0.0;
+        bool immediate = false;
+    };
+
     static constexpr double kWheelStepBasePx = 192.0;
     static constexpr double kWheelFrictionPerSec = 10.0;
     static constexpr double kWheelStopSec = 0.30;
 
     static int defaultWheelStepPixels();
+    static bool isPrecisionPixelWheel(const QWheelEvent *event, int axisPixel, int axisAngle);
+    static WheelDelta wheelEventDelta(const QWheelEvent *event, int axisPixel, int axisAngle, int notchPx = 0);
     static double stepProgress(double frictionPerSec, double stopSec, double elapsedSec);
 
     explicit SmoothScrollDriver(Hooks hooks, QObject *parent = nullptr);

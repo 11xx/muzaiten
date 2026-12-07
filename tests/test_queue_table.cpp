@@ -21,11 +21,13 @@
 #include <QLabel>
 #include <QMenu>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QSignalSpy>
 #include <QTableView>
 #include <QTest>
 #include <QTimer>
+#include <QWheelEvent>
 
 #include <utility>
 
@@ -1023,6 +1025,79 @@ private slots:
         }
         QCOMPARE(value, 650);
         QVERIFY(!driver.isActive());
+    }
+
+    void smoothScrollIgnoresWaylandMousePixelDeltaAndKeepsTouchpadImmediate()
+    {
+        const int prevLines = QApplication::wheelScrollLines();
+        QApplication::setWheelScrollLines(3);
+
+        // Wayland discrete mouse wheel supplies pixelDelta (-15) alongside angleDelta (-120)
+        // with NoScrollPhase and MouseEventNotSynthesized; it must scale angleDelta by
+        // defaultWheelStepPixels() rather than moving only 15px.
+        QWheelEvent waylandMouse(QPointF(10, 10), QPointF(10, 10),
+                                 QPoint(0, -15), QPoint(0, -120),
+                                 Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase,
+                                 false, Qt::MouseEventNotSynthesized);
+        const auto mouseDelta = SmoothScrollDriver::wheelEventDelta(&waylandMouse, -15, -120);
+        QCOMPARE(mouseDelta.pixels, 192.0);
+        QVERIFY(!mouseDelta.immediate);
+
+        // Compositor scroll_factor scales angleDelta proportionally (1.5x -> -180 -> 288px).
+        QWheelEvent scaledMouse(QPointF(10, 10), QPointF(10, 10),
+                                QPoint(0, -23), QPoint(0, -180),
+                                Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase,
+                                false, Qt::MouseEventNotSynthesized);
+        const auto scaledDelta = SmoothScrollDriver::wheelEventDelta(&scaledMouse, -23, -180);
+        QCOMPARE(scaledDelta.pixels, 288.0);
+        QVERIFY(!scaledDelta.immediate);
+
+        // System wheelScrollLines scales the smooth step proportionally (4 lines -> 256px).
+        QApplication::setWheelScrollLines(4);
+        const auto fourLineDelta = SmoothScrollDriver::wheelEventDelta(&waylandMouse, -15, -120);
+        QCOMPARE(fourLineDelta.pixels, 256.0);
+        QVERIFY(!fourLineDelta.immediate);
+        QApplication::setWheelScrollLines(3);
+
+        // Wayland precision touchpad carries ScrollUpdate and MouseEventSynthesizedBySystem;
+        // it must pass pixelDelta through 1:1 immediately.
+        QWheelEvent waylandTouchpad(QPointF(10, 10), QPointF(10, 10),
+                                    QPoint(0, -18), QPoint(0, -144),
+                                    Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate,
+                                    false, Qt::MouseEventSynthesizedBySystem);
+        const auto padDelta = SmoothScrollDriver::wheelEventDelta(&waylandTouchpad, -18, -144);
+        QCOMPARE(padDelta.pixels, 18.0);
+        QVERIFY(padDelta.immediate);
+
+        // End-to-end SmoothScroller filter on a QScrollArea: Wayland mouse wheel glides to 192px.
+        QScrollArea area;
+        area.resize(200, 200);
+        auto *content = new QWidget;
+        content->resize(200, 1200);
+        area.setWidget(content);
+        area.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&area));
+        SmoothScroller::install(&area, Qt::Vertical);
+        QCOMPARE(area.verticalScrollBar()->value(), 0);
+
+        QWheelEvent liveMouse(QPointF(20, 20), area.viewport()->mapToGlobal(QPointF(20, 20)),
+                              QPoint(0, -15), QPoint(0, -120),
+                              Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase,
+                              false, Qt::MouseEventNotSynthesized);
+        QCoreApplication::sendEvent(area.viewport(), &liveMouse);
+        QVERIFY(liveMouse.isAccepted());
+        QTRY_COMPARE_WITH_TIMEOUT(area.verticalScrollBar()->value(), 192, 1000);
+
+        // Touchpad pixelDelta applies immediately 1:1 on top of the current scroll position.
+        QWheelEvent livePad(QPointF(20, 20), area.viewport()->mapToGlobal(QPointF(20, 20)),
+                            QPoint(0, -18), QPoint(0, -144),
+                            Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate,
+                            false, Qt::MouseEventSynthesizedBySystem);
+        QCoreApplication::sendEvent(area.viewport(), &livePad);
+        QVERIFY(livePad.isAccepted());
+        QCOMPARE(area.verticalScrollBar()->value(), 210);
+
+        QApplication::setWheelScrollLines(prevLines);
     }
 };
 
