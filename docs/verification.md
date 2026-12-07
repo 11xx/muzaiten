@@ -104,6 +104,42 @@ tools/test-session build python3 -IB tests/check_ytm_playback_timing.py \
   build /path/to/built/muzaiten-ytm /path/to/org.muzaiten.ytm.extension.json
 ```
 
+### Managed YouTube Music release activation
+
+The `tests/check_ytm_release_activation.py` witness drives real staged
+`org.muzaiten.ytm` release archives built through `muzaiten-ytm`'s
+`tools/package-release.py` and Muzaiten's `tools/extension-release` with
+ephemeral OpenPGP keys. Against a build configured with
+`-DMUZAITEN_RELEASE_FIXTURES=ON` and a release `muzaiten-ytm` binary supporting
+`self-check` plus `/usr/bin/deno`, it verifies:
+
+- `--adopt-local` cutover from a local `org.muzaiten.ytm` install, refusing
+  adoption while the local manifest remains on disk and migrating the active
+  connection once removed.
+- Stage 1 offline pre-activation checks (`--allow-offline-activation` after a
+  deferred Phase 2 check, `--offline-only` with zero network requests, and
+  rejection of a broken `muzaiten-ytm-po-minter.js` even with
+  `--allow-offline-activation`), executing the real helper and Deno solver under
+  the runner's scrubbed environment.
+- Stage 1 loopback Phase 2 checks against a mock YouTube player server over the
+  online release feed: HTTP 200 valid player activates, HTTP 503 defers with
+  exit 75 without blacklisting the candidate version, and an unsupported player
+  script exits 1 and refuses activation without leaking untrusted response
+  bodies (even when `--allow-offline-activation` is passed).
+- Stage 2 post-activation probation rollback to the prior managed version on a
+  protocol `hello` mismatch.
+- Managed sibling file integrity rejection on a one-byte edit or symlink
+  replacement of `muzaiten-ytm-po-minter.js`.
+
+When invoked without `--ytm-repo`, `--ytm-bin`, or `--require`, the script
+auto-discovers a sibling `muzaiten-ytm` checkout and skips cleanly when the
+checkout, compatible release binary, or `/usr/bin/deno` is absent.
+
+```sh
+tools/test-session fixture-build python3 -IB tests/check_ytm_release_activation.py \
+  fixture-build --ytm-repo /path/to/muzaiten-ytm --ytm-bin /path/to/release/muzaiten-ytm
+```
+
 ### Desktop startup
 
 Both startup checks launch the desktop against 1,500 synthetic recordings. A
