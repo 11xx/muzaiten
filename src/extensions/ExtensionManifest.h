@@ -8,9 +8,18 @@ inline const QJsonArray versions{1};
 // Recognized wire features outside the supported host registry have safe diagnostic names.
 inline const QStringList unavailableFeatures{QStringLiteral("presentation")};
 inline const QString prefetch = QStringLiteral("prefetch");
+inline const QString activationCheck = QStringLiteral("activation-check");
 inline const QStringList features{QStringLiteral("stream-transport"), QStringLiteral("streaming-capacity"),
-                                  prefetch, QStringLiteral("services")};
+                                  prefetch, QStringLiteral("services"), activationCheck};
 }
+
+struct ExtensionActivationCheck {
+    bool declared = false;
+    QStringList arguments;
+    int timeoutMs = 15000;
+    bool requiresNetwork = false;
+    bool operator==(const ExtensionActivationCheck &) const = default;
+};
 
 struct ExtensionManifest {
     ExtensionStatus status;
@@ -18,6 +27,7 @@ struct ExtensionManifest {
     QStringList arguments, secretSlots;
     QJsonArray protocolVersions;
     QStringList negotiatedFeatures;
+    ExtensionActivationCheck activationCheck;
     QByteArray fingerprint;
     bool valid = false;
 };

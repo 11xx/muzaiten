@@ -14,6 +14,7 @@ public:
     const QJsonObject &records() const { return m_records; }
     QStringList directories() const;
     QString manifest(const QString &id, const QJsonObject &record) const;
+    bool verifyManagedFiles(const QString &id, const QJsonObject &record) const;
     bool save(const QString &id, const QJsonObject &record);
     void cancelDownload();
     void prepare(QObject *owner, QString operation, const QJsonObject &choices,

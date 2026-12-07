@@ -8,6 +8,8 @@ from pathlib import Path
 import select
 import sys
 import time
+import urllib.error
+import urllib.request
 import wave
 
 VALUES = {
@@ -44,7 +46,57 @@ def ensure_wav(data_dir, seconds):
     return wav_path
 
 
+def run_self_check(argv):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--mode", default="ok", choices=("ok", "fail", "defer", "remote"))
+    parser.add_argument("--reason", default="")
+    parser.add_argument("--sibling", default="")
+    args = parser.parse_args(argv)
+
+    def finish(exit_code, status, reason, revision=""):
+        payload = {"v": 1, "status": status, "reason": reason}
+        if revision:
+            payload["player_revision"] = revision
+        print(json.dumps(payload, separators=(",", ":")), flush=True)
+        sys.exit(exit_code)
+
+    if args.sibling and not (Path(__file__).resolve().parent / args.sibling).is_file():
+        finish(1, "failed", "minter_script_missing")
+
+    if args.mode == "ok":
+        finish(0, "ok", "ok", "fixture01")
+    if args.mode == "fail":
+        finish(1, "failed", args.reason or "player_js_unsupported")
+    if args.mode == "defer":
+        finish(75, "deferred", args.reason or "offline")
+
+    base = os.environ.get("MUZAITEN_FIXTURE_SELF_CHECK_BASE_URL", "")
+    if not base:
+        finish(75, "deferred", "offline")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(base + "/self-check", timeout=3) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (429, 500, 502, 503, 504):
+            finish(75, "deferred", "upstream_unavailable")
+        finish(1, "failed", "http_error")
+    except Exception:
+        finish(75, "deferred", "offline")
+
+    status = body.get("status", "failed")
+    reason = body.get("reason", "ok" if status == "ok" else "player_js_unsupported")
+    if status == "ok":
+        finish(0, "ok", reason, body.get("player_revision", "fixture01"))
+    if status == "deferred":
+        finish(75, "deferred", reason)
+    finish(1, "failed", reason)
+
+
 def main():
+    if sys.argv[1:2] == ["self-check"]:
+        run_self_check(sys.argv[2:])
     parser = argparse.ArgumentParser()
     parser.add_argument("id")
     parser.add_argument("version")

@@ -1,6 +1,7 @@
 #include "extensions/ExtensionReleaseStore.h"
 #include "core/Version.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -11,11 +12,95 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QTimer>
+#include <array>
+#include <cerrno>
 #include <mutex>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace Qt::StringLiterals;
+
+namespace {
+struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int value = -1) : fd(value) {}
+    ~ScopedFd()
+    {
+        if (fd >= 0) ::close(fd);
+    }
+    ScopedFd(const ScopedFd &) = delete;
+    ScopedFd &operator=(const ScopedFd &) = delete;
+    ScopedFd(ScopedFd &&other) noexcept : fd(other.fd) { other.fd = -1; }
+    ScopedFd &operator=(ScopedFd &&other) noexcept
+    {
+        if (this != &other) {
+            if (fd >= 0) ::close(fd);
+            fd = other.fd;
+            other.fd = -1;
+        }
+        return *this;
+    }
+    bool valid() const { return fd >= 0; }
+};
+
+bool validSafeRelativePath(const QString &path)
+{
+    if (path.isEmpty() || path.size() > 220) return false;
+    static const QRegularExpression component(u"\\A[A-Za-z0-9_][A-Za-z0-9._+-]{0,119}\\z"_s);
+    const auto parts = path.split(QLatin1Char('/'));
+    for (const auto &part : parts) {
+        if (!component.match(part).hasMatch()) return false;
+    }
+    return true;
+}
+
+bool readRegularFd(int fd, qint64 maxBytes, bool allowEmpty, QByteArray &out)
+{
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > maxBytes)
+        return false;
+    out.clear();
+    out.reserve(static_cast<qsizetype>(st.st_size));
+    std::array<char, 16384> buf{};
+    qint64 total = 0;
+    for (;;) {
+        const ssize_t n = ::read(fd, buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) break;
+        total += n;
+        if (total > maxBytes) return false;
+        out.append(buf.data(), static_cast<qsizetype>(n));
+    }
+    return allowEmpty || total > 0;
+}
+
+bool hashRegularFd(int fd, qint64 maxBytes, QByteArray &hexDigest)
+{
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > maxBytes)
+        return false;
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    std::array<char, 65536> buf{};
+    qint64 total = 0;
+    for (;;) {
+        const ssize_t n = ::read(fd, buf.data(), buf.size());
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) break;
+        total += n;
+        if (total > maxBytes) return false;
+        hash.addData(QByteArrayView(buf.data(), static_cast<qsizetype>(n)));
+    }
+    hexDigest = hash.result().toHex();
+    return true;
+}
+}
 
 ExtensionReleaseStore::ExtensionReleaseStore(QString root) : m_root(std::move(root))
 {
@@ -47,6 +132,80 @@ QString ExtensionReleaseStore::manifest(const QString &id, const QJsonObject &re
     const auto path = QDir(m_root).filePath(id + '/' + directory + '/' + id + u".extension.json"_s);
     if (QFileInfo(path).canonicalFilePath() != path) return {};
     return path;
+}
+
+bool ExtensionReleaseStore::verifyManagedFiles(const QString &id, const QJsonObject &record) const
+{
+    constexpr qint64 metaLimit = 256LL << 10;
+    constexpr qint64 entryLimit = 32LL << 20;
+    constexpr int fileLimit = 256;
+    static const QRegularExpression sha256Pattern(u"\\A[a-f0-9]{64}\\z"_s);
+
+    const QString manifestPath = manifest(id, record);
+    if (manifestPath.isEmpty()) return false;
+    const QString versionDirPath = QFileInfo(manifestPath).absolutePath();
+    if (QFileInfo(versionDirPath).canonicalFilePath() != versionDirPath) return false;
+
+    const QString expectedMetaDigest = record.value(u"installed_digest"_s).toString();
+    if (!sha256Pattern.match(expectedMetaDigest).hasMatch()) return false;
+
+    ScopedFd versionDir(::open(QFile::encodeName(versionDirPath).constData(),
+                               O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!versionDir.valid()) return false;
+
+    ScopedFd releaseDir(::openat(versionDir.fd, ".release", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!releaseDir.valid()) return false;
+
+    ScopedFd metaFd(::openat(releaseDir.fd, "metadata.json", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
+    if (!metaFd.valid()) return false;
+
+    QByteArray metaBytes;
+    if (!readRegularFd(metaFd.fd, metaLimit, false, metaBytes)) return false;
+    if (QCryptographicHash::hash(metaBytes, QCryptographicHash::Sha256).toHex() != expectedMetaDigest.toLatin1())
+        return false;
+
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(metaBytes, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) return false;
+    const QJsonObject meta = doc.object();
+    const QString expectedVersion = record.value(u"version"_s).toString();
+    if (meta.value(u"format"_s).toString() != u"muzaiten-release/1"_s || meta.value(u"id"_s).toString() != id
+        || (!expectedVersion.isEmpty() && meta.value(u"version"_s).toString() != expectedVersion))
+        return false;
+
+    const QJsonValue filesValue = meta.value(u"files"_s);
+    if (!filesValue.isObject()) return false;
+    const QJsonObject files = filesValue.toObject();
+    if (files.isEmpty() || files.size() > fileLimit || !files.contains(id + u".extension.json"_s))
+        return false;
+
+    for (auto it = files.constBegin(); it != files.constEnd(); ++it) {
+        const QString relPath = it.key();
+        if (!validSafeRelativePath(relPath) || !it.value().isString()) return false;
+        const QString expectedDigest = it.value().toString();
+        if (!sha256Pattern.match(expectedDigest).hasMatch()) return false;
+
+        const QStringList parts = relPath.split(QLatin1Char('/'));
+        int currentDirFd = versionDir.fd;
+        ScopedFd ownedDir;
+        for (qsizetype i = 0; i + 1 < parts.size(); ++i) {
+            const QByteArray name = parts.at(i).toUtf8();
+            ScopedFd nextDir(::openat(currentDirFd, name.constData(),
+                                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+            if (!nextDir.valid()) return false;
+            ownedDir = std::move(nextDir);
+            currentDirFd = ownedDir.fd;
+        }
+        const QByteArray leaf = parts.last().toUtf8();
+        ScopedFd fileFd(::openat(currentDirFd, leaf.constData(),
+                                 O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
+        if (!fileFd.valid()) return false;
+
+        QByteArray actualDigest;
+        if (!hashRegularFd(fileFd.fd, entryLimit, actualDigest)) return false;
+        if (actualDigest != expectedDigest.toLatin1()) return false;
+    }
+    return true;
 }
 
 QStringList ExtensionReleaseStore::directories() const

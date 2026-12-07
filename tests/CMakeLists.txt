@@ -61,6 +61,12 @@ foreach(extension_test protocol outbox host)
     set_tests_properties(${extension_target} PROPERTIES
         ENVIRONMENT "MUZAITEN_EXTENSION_FIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/extension_fixture.py")
 endforeach()
+add_executable(test_extension_activation_check test_extension_activation_check.cpp)
+target_include_directories(test_extension_activation_check PRIVATE ../src)
+target_link_libraries(test_extension_activation_check PRIVATE testlib::runtime Qt6::Core Qt6::Sql Qt6::Network Qt6::Test)
+target_compile_features(test_extension_activation_check PRIVATE cxx_std_26)
+add_test(NAME test_extension_activation_check COMMAND test_extension_activation_check)
+set_tests_properties(test_extension_activation_check PROPERTIES TIMEOUT 30)
 add_test(NAME test_s1_manifest_service_validation COMMAND test_extension_host manifestServicesAndServiceItemsValidation)
 add_test(NAME test_stream_gateway_fixture COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/extension_conformance/stream_gateway_cases.py")

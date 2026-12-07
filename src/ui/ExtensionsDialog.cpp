@@ -647,6 +647,16 @@ void ExtensionsDialog::updateInspector()
         releaseLabel += QStringLiteral(" · Rolled back %1 (%2)").arg(ext->failedVersion, ext->rollbackReason);
     if (!ext->releaseHold.isEmpty()) releaseLabel += QStringLiteral(" · ") + ext->releaseHold;
     m_detailVersion->setText(releaseLabel);
+    if (!ext->failedVersion.isEmpty() && ext->rollbackReason.startsWith(QStringLiteral("self_check_"))) {
+        m_detailVersion->setToolTip(
+            QStringLiteral("Release %1 failed its pre-activation self-check (%2). The previous release remains active.")
+                .arg(ext->failedVersion, ext->rollbackReason));
+    } else if (!ext->autoUpdateReason.isEmpty() && ext->autoUpdateReason.startsWith(QStringLiteral("Deferred:"))) {
+        m_detailVersion->setToolTip(
+            QStringLiteral("Activation check deferred while offline or upstream was unavailable; it retries on the next check."));
+    } else {
+        m_detailVersion->setToolTip(QString());
+    }
     m_detailStatusPill->setText(friendlyStatusLabel(*ext));
     m_detailStatusPill->show();
 

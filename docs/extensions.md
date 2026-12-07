@@ -81,6 +81,7 @@ manager before enabling it.
 
 ```sh
 muzaiten extensions install example.provider-x86_64.tar --signature example.provider-x86_64.tar.json.sig
+muzaiten extensions install example.provider-x86_64.tar --signature example.provider-x86_64.tar.json.sig --adopt-local
 muzaiten extensions check-updates example.provider --json
 muzaiten extensions install-update example.provider
 ```
@@ -110,12 +111,37 @@ review. The extension page shows them before installation. A changed publisher
 key requires fingerprint confirmation. A minimum-host-version hold stays
 visible until the required host version is available.
 
-Automatic activation keeps the previous release and approval until the new
-helper completes its first handshake. A failed launch, incompatible handshake,
-or ten-second launch deadline restores the previous version and grants, including
-the associated sign-in and credentials. If the application exits during this
-window, startup resumes the rollback. Status and the extension page identify
-the failed version and reason. Future automatic checks skip that version.
+Activating an upgrade for an already-enabled managed extension runs a two-stage
+gate for both automatic and manual (`install-update` and local `install`)
+updates. When the candidate manifest declares `activation_check`, Stage 1 runs
+the staged helper in an isolated temporary directory with a scrubbed environment,
+closed standard input, drained standard error, a 64 KiB standard output cap, and
+a bounded process-group timeout before `active.json` changes. A failed,
+timed-out, crashed, or malformed check leaves the active release untouched,
+deletes the staged directory, and records `failed_version` and `rollback_reason`
+(`self_check_<reason>`). A deferred check (exit 75 with `status: "deferred"`)
+keeps the active release without recording `failed_version` so the same signed
+release retries once online; manual `install` and `install-update` accept
+`--allow-offline-activation` to proceed past an offline deferral after offline
+checks pass.
+
+Stage 2 keeps the previous release and approval in `active.json` probation until
+the new helper completes its first `hello` handshake. A failed launch,
+incompatible handshake, or ten-second launch deadline restores the previous
+version and grants, including the associated sign-in and credentials. If the
+application exits during this window, startup resumes the rollback. Status and
+the extension page identify the failed version and reason. Future automatic
+checks skip that version.
+
+To migrate an existing locally installed extension to managed releases without
+losing its saved connection or credentials, remove the local manifest file first
+and run `muzaiten extensions install <archive> --signature <file> --adopt-local`.
+If the managed release expands required or optional capabilities beyond the
+prior local approval, installation stops in `needs-approval` for explicit review
+via `muzaiten extensions update <id>`. Every launch, enablement, update, and
+rollback of a managed extension also verifies the SHA-256 digests of all files
+recorded in `<versionDir>/.release/metadata.json` and refuses execution if any
+managed sibling file was altered or replaced with a symlink on disk.
 
 The profile data directory contains `managed-extensions/<id>/`. An immutable
 directory named for the version and a unique suffix contains each staged

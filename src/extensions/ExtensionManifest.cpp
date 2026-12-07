@@ -337,6 +337,51 @@ static ExtensionManifest read(const QString &path, bool verifyExecutable)
         if (hasRecording && hasTrack && explicitPlayableCount != 1)
             return fail(QStringLiteral("Extension service_items declaring both recording and track must mark exactly one as playable"));
     }
+    const auto activationCheckValue = object.value(QStringLiteral("activation_check"));
+    if (!activationCheckValue.isUndefined()) {
+        if (!activationCheckValue.isObject())
+            return fail(QStringLiteral("Extension manifest activation_check must be an object"));
+        const auto checkObj = activationCheckValue.toObject();
+        for (auto it = checkObj.constBegin(); it != checkObj.constEnd(); ++it) {
+            if (it.key() != QLatin1String("mode") && it.key() != QLatin1String("args")
+                && it.key() != QLatin1String("timeout_ms") && it.key() != QLatin1String("requires_network"))
+                return fail(QStringLiteral("Unknown field in extension activation_check"));
+        }
+        const auto modeVal = checkObj.value(QStringLiteral("mode"));
+        if (!modeVal.isString() || modeVal.toString() != QLatin1String("command"))
+            return fail(QStringLiteral("Unsupported extension activation_check mode"));
+        const auto argsVal = checkObj.value(QStringLiteral("args"));
+        const auto checkArgs = argsVal.toArray();
+        if (!argsVal.isArray() || checkArgs.isEmpty() || checkArgs.size() > 16)
+            return fail(QStringLiteral("Extension activation_check args must contain one to sixteen arguments"));
+        ExtensionActivationCheck check;
+        for (const auto &argVal : checkArgs) {
+            if (!argVal.isString())
+                return fail(QStringLiteral("Invalid extension activation_check argument"));
+            const QString text = argVal.toString();
+            const qsizetype utf8Size = text.toUtf8().size();
+            if (utf8Size < 1 || utf8Size > 256 || text.contains(QChar::Null)
+                || text.contains(QLatin1Char('\r')) || text.contains(QLatin1Char('\n')))
+                return fail(QStringLiteral("Invalid extension activation_check argument"));
+            check.arguments.append(text);
+        }
+        const auto timeoutVal = checkObj.value(QStringLiteral("timeout_ms"));
+        if (!timeoutVal.isUndefined()) {
+            const qint64 ms = timeoutVal.toInteger(-1);
+            if (!timeoutVal.isDouble() || static_cast<double>(ms) != timeoutVal.toDouble()
+                || ms < 1000 || ms > 20000)
+                return fail(QStringLiteral("Extension activation_check timeout_ms must be an integer between 1000 and 20000"));
+            check.timeoutMs = static_cast<int>(ms);
+        }
+        const auto networkVal = checkObj.value(QStringLiteral("requires_network"));
+        if (!networkVal.isUndefined()) {
+            if (!networkVal.isBool())
+                return fail(QStringLiteral("Extension activation_check requires_network must be a boolean"));
+            check.requiresNetwork = networkVal.toBool();
+        }
+        check.declared = true;
+        result.activationCheck = std::move(check);
+    }
     if (verifyExecutable) {
         QFile binary(result.status.executable);
         QCryptographicHash hash(QCryptographicHash::Sha256);

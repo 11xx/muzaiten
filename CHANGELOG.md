@@ -4,6 +4,16 @@
 
 ### Reliability
 
+- Managed extension upgrades for already-enabled extensions now run an isolated
+  pre-activation self-check (when declared by `activation_check`) and Stage 2
+  handshake probation with automatic rollback for both automatic and manual
+  (`install-update` and local `install`) updates, while keeping fresh unapproved
+  installs unexecuted. Offline self-check deferrals leave the active release
+  untouched without setting `failed_version` and retry once online (or proceed
+  explicitly on manual updates with `--allow-offline-activation`). Local
+  extensions can migrate to managed releases with `extensions install
+  --adopt-local` after removing the local manifest, and managed launches verify
+  the SHA-256 digests of all packaged sibling files against `.release/metadata.json`.
 - Signed managed extensions support per-extension automatic updates. Playback
   defers installation, new capabilities need approval, and a failed helper
   launch restores the previous version with its sign-in.

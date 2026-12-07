@@ -31,6 +31,7 @@ landing_witness(audible-queue test_gstreamer_playback playerCorePresentsEveryTra
 landing_witness(scoped-sign-in "${CMAKE_COMMAND}" -E env "MUZAITEN_AUTH_FIXTURE=${s}/fixtures/extension_auth_fixture.py"
     test_extension_sign_in typedForms:loopback)
 landing_witness(report-retention test_extension_outbox failedAckDoesNotClaimDurabilityOrClearBacklog)
+landing_witness(extension-activation-check test_extension_activation_check)
 landing_witness(paired-recovery "${CMAKE_COMMAND}" -E env MZT_PAIR_TEST_CASES=crashes
     ${py} "${s}/domain/check_paired.py" test_domain_paired_caller test_domain_coordinator_caller test_domain_core_caller)
 landing_witness(checkpoint-recovery ${py} "${s}/domain/check_checkpoint.py"

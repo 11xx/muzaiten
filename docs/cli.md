@@ -545,11 +545,11 @@ revision against those original IDs.
 ```sh
 muzaiten extensions list
 muzaiten extensions status [id]
-muzaiten extensions install <archive> --signature <file> [--confirm-key <fingerprint>]
-muzaiten extensions install <archive> --confirm-unsigned
+muzaiten extensions install <archive> --signature <file> [--confirm-key <fingerprint>] [--adopt-local] [--allow-offline-activation]
+muzaiten extensions install <archive> --confirm-unsigned [--adopt-local] [--allow-offline-activation]
 muzaiten extensions online-checks on|off
 muzaiten extensions check-updates [id] [--json]
-muzaiten extensions install-update <id> [--confirm-key <fingerprint>]
+muzaiten extensions install-update <id> [--confirm-key <fingerprint>] [--allow-offline-activation]
 muzaiten extensions enable <id> [--grant <capability> ...]
 muzaiten extensions update <id> [--grant <capability> ...] [--json]
 muzaiten extensions connect <id>
@@ -565,7 +565,11 @@ any update hold, and the version and reason for a rollback.
 
 Online release checks default to off. `check-updates` reports newer signed
 releases and any minimum-version hold. `install-update` downloads and approves
-an update. `install` reads metadata from `<archive>.json`. Status shows the
+an update with pre-activation self-check and launch probation rollback.
+`install` reads metadata from `<archive>.json`; pass `--adopt-local` after
+removing a local manifest to migrate an existing local approval and saved
+session, or `--allow-offline-activation` to allow a manual activation when a
+declared self-check defers due to being offline. Status shows the
 installed source and signing trust. See [managed releases](extensions.md#managed-releases)
 for packaging, fingerprint confirmation and key rotation.
 

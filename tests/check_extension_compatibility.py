@@ -66,7 +66,7 @@ def check(case):
         events = [json.loads(line) for line in (directory / (optional + ".events")).read_text().splitlines()]
         hello = next(e for e in events if e["event"] == "hello")
         assert hello["protocol_versions"] == [1] and hello["features"] == ["services"], hello
-        assert set(hello["host_features"]) == {"stream-transport", "streaming-capacity", "prefetch", "services"}
+        assert set(hello["host_features"]) == {"stream-transport", "streaming-capacity", "prefetch", "services", "activation-check"}
         assert private not in json.dumps(hello)
         print("Both incompatible helpers stayed unexecuted. The compatible helper connected with services only.")
         quit_and_verify(env, host)

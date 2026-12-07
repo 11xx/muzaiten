@@ -21,6 +21,7 @@ times are recorded in the build directory in `landing-timings.tsv`.
 | Desktop startup | A 12,000-row queue loses rows, fails to paint or navigate, rescans earlier occurrence IDs, or opens a disabled helper. |
 | Playback | GStreamer presents, finishes or orders three tracks differently from the queue, or publishes the outgoing position for the successor. |
 | Extension account | Sign-in accepts a callback for the wrong interaction, or an unsuccessful acknowledgement clears retained reports. |
+| Extension activation | A managed upgrade skips its isolated pre-activation self-check, executes an unapproved fresh install, ignores tampered managed sibling files, or fails to roll back a broken manual upgrade. |
 | Core and History | A crash between commits leaves a partial operation or a retry duplicates it. |
 | Portable sharing | The native exporter includes private evidence in a shared document. |
 | File writes | Restart rewrites a published rating, alters decoded audio, or an export clobbers another writer's file. |

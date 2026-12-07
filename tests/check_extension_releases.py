@@ -52,11 +52,29 @@ class Publisher:
 @contextmanager
 def server(assets):
     requests = []
+    self_check = {"mode": "ok", "reason": "ok"}
+    self_check_requests = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            requests.append((self.path, dict(self.headers)))
             path = urlsplit(self.path)
+            if path.path == "/self-check":
+                self_check_requests.append((self.path, dict(self.headers)))
+                if self_check["mode"] == "offline":
+                    self.send_error(503)
+                    return
+                payload = json.dumps({
+                    "status": "failed" if self_check["mode"] == "fail" else "ok",
+                    "reason": self_check["reason"],
+                    "player_revision": "fixture01",
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            requests.append((self.path, dict(self.headers)))
             target = assets / Path(path.path).name
             if path.query or not path.path.startswith("/owner/fixture/releases/latest/download/") or not target.is_file():
                 self.send_error(404)
@@ -75,7 +93,7 @@ def server(assets):
         thread = threading.Thread(target=http.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{http.server_port}", requests
+            yield f"http://127.0.0.1:{http.server_port}", requests, self_check, self_check_requests
         finally:
             http.shutdown()
             thread.join()
@@ -94,20 +112,26 @@ def check(case, root):
     assets.mkdir()
     helper = src / "helper"
     shutil.copyfile(tests / "fixtures/extension_secrets_fixture.py", helper)
+    (src / "solver.js").write_text("export const solver = true;\n")
     trace = root / "trace"
+    adopt_trace = root / "adopt-trace"
     signer = Publisher(root / "publisher")
     other = Publisher(root / "successor")
     ext = "example.release"
 
     def package(v, trust, pub=None, minimum="1", rotation=None, repository="owner/fixture", extra=(),
-                protocol=1, bad_hello=False, hold_hello=False):
-        manifest = dict(manifest_version=1, protocol_versions=[protocol], id=ext, name="Release fixture",
+                protocol=1, bad_hello=False, hold_hello=False, activation_check=None,
+                include_media=None, trace_file=None, ext_id=None):
+        target_id = ext_id or ext
+        use_media = automatic if include_media is None else include_media
+        target_trace = trace_file or trace
+        manifest = dict(manifest_version=1, protocol_versions=[protocol], id=target_id, name="Release fixture",
                         version=v, publisher="Fixture", executable="helper", release_repository=repository,
-                        args=[ext, v, "--bootstrap-slot", "credential", "--trace", str(trace)],
+                        args=[target_id, v, "--bootstrap-slot", "credential", "--trace", str(target_trace)],
                         capabilities=["connections", "actions"], optional_capabilities=["secrets"],
                         secret_slots=["credential"], actions=[dict(id="fixture", label="Fixture",
                         placement="extensions-menu", input="text")])
-        if automatic:
+        if use_media:
             manifest["args"] += ["--audio-seconds", "30"]
             manifest["capabilities"].append("media.resolve")
         if hold_hello:
@@ -116,10 +140,13 @@ def check(case, root):
             manifest["optional_capabilities"] = []
             del manifest["secret_slots"]
             manifest["args"][1] = "wrong-version"
+        if activation_check is not None:
+            manifest["optional_features"] = ["activation-check"]
+            manifest["activation_check"] = activation_check
         manifest["optional_capabilities"].extend(extra)
         for file in src.glob("*.extension.json"):
             file.unlink()
-        (src / (ext + ".extension.json")).write_text(json.dumps(manifest))
+        (src / (target_id + ".extension.json")).write_text(json.dumps(manifest))
         args = ["tools/extension-release", str(src), str(assets), "--minimum-muzaiten", minimum, "--trust", trust]
         if pub:
             args += ["--fingerprint", pub.fp, "--public-key", str(pub.key)]
@@ -139,19 +166,31 @@ def check(case, root):
             assert problem.lower() in result["error"].lower(), result
         return result
 
+    def status_for(identifier):
+        return ctl(env, "extensions", "status", identifier)["extensions"][0]
+
     def status():
-        return ctl(env, "extensions", "status", ext)["extensions"][0]
+        return status_for(ext)
+
+    def connection_for(identifier):
+        return next((c for c in status_for(identifier)["connections"] if c["connected"]), None)
 
     def connection():
-        return next((c for c in status()["connections"] if c["connected"]), None)
+        return connection_for(ext)
+
+    def events_for(path):
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def events():
-        return [json.loads(line) for line in trace.read_text().splitlines()] if trace.exists() else []
+        return events_for(trace)
+
+    def secret_for(identifier, path, tag):
+        args = dict(op="use-secret", expect="first", tag=tag)
+        ctl(env, "extensions", "invoke", identifier, "fixture", json.dumps(args))
+        wait_for(lambda: any(e.get("tag") == tag and e.get("matches") for e in events_for(path)))
 
     def secret(tag):
-        args = dict(op="use-secret", expect="first", tag=tag)
-        ctl(env, "extensions", "invoke", ext, "fixture", json.dumps(args))
-        wait_for(lambda: any(e.get("tag") == tag and e.get("matches") for e in events()))
+        secret_for(ext, trace, tag)
 
     def checked():
         result = subprocess.run([str(build / "muzaiten"), "--json", "extensions", "check-updates", ext],
@@ -203,12 +242,51 @@ def check(case, root):
         downloads = sum(path.endswith(".tar") for path, _ in requests)
         wait_for(checked)
         assert sum(path.endswith(".tar") for path, _ in requests) == downloads
+
+        remote_check = dict(mode="command", args=["self-check", "--json", "--mode", "remote", "--sibling", "solver.js"],
+                            timeout_ms=5000, requires_network=True)
+        live_gen = connection()["generation"]
+        self_check.update(mode="fail", reason="player_js_unsupported")
+        package("10", "third-party", signer, activation_check=remote_check)
+        wait_for(checked)
+        wait_for(lambda: status()["failed_version"] == "10")
+        assert status()["version"] == "8" and status()["rollback_reason"] == "self_check_player_js_unsupported", status()
+        assert connection()["generation"] == live_gen
+        secret("auto-after-selfcheck-fail")
+        downloads_after_fail = sum(path.endswith(".tar") for path, _ in requests)
+        wait_for(checked)
+        assert sum(path.endswith(".tar") for path, _ in requests) == downloads_after_fail
+
+        self_check.update(mode="offline", reason="offline")
+        package("11", "third-party", signer, activation_check=remote_check)
+        wait_for(checked)
+        wait_for(lambda: status()["auto_update_reason"].startswith("Deferred:"))
+        assert status()["version"] == "8" and status()["failed_version"] == "10", status()
+        assert connection()["generation"] == live_gen
+        secret("auto-after-selfcheck-defer")
+
+        self_check.update(mode="ok", reason="ok")
+        wait_for(checked)
+        wait_for(lambda: status()["version"] == "11" and status()["approved_version"] == "11"
+                 and (c := connection()) and c["generation"] > live_gen)
+        assert status()["failed_version"] == "" and connection()["connection"] == first["connection"]
+        secret("auto-after-selfcheck-retry")
+
+        self_check.update(mode="fail", reason="player_js_unsupported")
+        package("12", "third-party", signer, activation_check=remote_check)
+        wait_for(checked)
+        wait_for(lambda: status()["failed_version"] == "12")
+        assert status()["version"] == "11" and status()["rollback_reason"] == "self_check_player_js_unsupported"
+        before = status()
+        before_record = json.loads(active.read_bytes())
+        downloads_at_v12 = sum(path.endswith(".tar") for path, _ in requests)
+
         quit_and_verify(env, host)
         with desktop(env, root / "rollback-restart.log") as restarted:
             ctl(env, "startup", "--wait", "runtime_ready", "--timeout", "15000")
             wait_for(checked)
-            assert status()["auto_update"] and status()["failed_version"] == "9" and status()["version"] == "8"
-            assert sum(path.endswith(".tar") for path, _ in requests) == downloads
+            assert status()["auto_update"] and status()["failed_version"] == "12" and status()["version"] == "11"
+            assert sum(path.endswith(".tar") for path, _ in requests) == downloads_at_v12
             ext = "example.release"
             ctl(env, "extensions", "enable", ext, "--grant", "secrets")
             ctl(env, "extensions", "auto-update", ext, "on")
@@ -226,28 +304,35 @@ def check(case, root):
             assert status()["trust"] == "first-party" and status()["state"] != "needs-update"
 
             ext = "example.publisher"
-            package("10", "third-party", signer, hold_hello=True)
+            package("13", "third-party", signer, hold_hello=True)
             wait_for(checked)
-            wait_for(lambda: any(e["event"] == "hello" and e["version"] == "10" for e in events()))
-            assert json.loads(active.read_bytes())["probation"]["record"]["version"] == "8"
+            wait_for(lambda: any(e["event"] == "hello" and e["version"] == "13" for e in events()))
+            assert json.loads(active.read_bytes())["probation"]["record"]["version"] == "11"
             restarted.kill()
             restarted.wait(5)
         with desktop(env, root / "interrupted-launch.log") as recovered:
             ctl(env, "startup", "--wait", "runtime_ready", "--timeout", "15000")
-            wait_for(lambda: status()["failed_version"] == "10" and connection())
-            assert status()["rollback_reason"] == "launch_interrupted" and status()["approved_version"] == "8"
+            wait_for(lambda: status()["failed_version"] == "13" and connection())
+            assert status()["rollback_reason"] == "launch_interrupted" and status()["approved_version"] == "11"
             assert connection()["connection"] == first["connection"] and status()["granted"] == before["granted"]
             assert json.loads(active.read_bytes())["approved_files"] == before_record["approved_files"]
             quit_and_verify(env, recovered)
 
-    with server(assets) as (origin, requests):
+    with server(assets) as (origin, requests, self_check, self_check_requests):
         directory = root / "local"
         directory.mkdir()
         local_manifest = dict(manifest_version=1, protocol_versions=[1], id="example.local", version="1",
                               name="Local fixture", executable=str(helper), capabilities=["actions"],
                               actions=[dict(id="fixture", label="Fixture", placement="extensions-menu", input="text")])
+        adopt_manifest = dict(manifest_version=1, protocol_versions=[1], id="example.adopt", version="1",
+                              name="Adopt fixture", executable=str(helper),
+                              args=["example.adopt", "1", "--bootstrap-slot", "credential", "--trace", str(adopt_trace)],
+                              capabilities=["connections", "actions"], optional_capabilities=["secrets"],
+                              secret_slots=["credential"],
+                              actions=[dict(id="fixture", label="Fixture", placement="extensions-menu", input="text")])
         helper.chmod(0o700)
         (directory / "example.local.extension.json").write_text(json.dumps(local_manifest))
+        (directory / "example.adopt.extension.json").write_text(json.dumps(adopt_manifest))
         env = dict(case.selected(), MUZAITEN_EXTENSIONS_PATH=str(directory), MUZAITEN_FIXTURE_RELEASE_ORIGIN=origin,
                    MUZAITEN_FIXTURE_INTERRUPT_VERSION="60")
         if automatic:
@@ -256,6 +341,115 @@ def check(case, root):
         if channels or shipping:
             env.update(MUZAITEN_FIXTURE_CERTIFICATE=base64.b64encode(signer.key.read_bytes()).decode(),
                        MUZAITEN_FIXTURE_FINGERPRINT=signer.fp)
+        if channels:
+            env["MUZAITEN_FIXTURE_SELF_CHECK_BASE_URL"] = origin
+
+        def run_adopt_and_local_selfcheck():
+            adopt_id = "example.adopt"
+            assert status_for(adopt_id)["source"] == "local"
+            ctl(env, "extensions", "enable", adopt_id, "--grant", "secrets")
+            ctl(env, "extensions", "connect", adopt_id)
+            adopt_first = wait_for(lambda: connection_for(adopt_id))
+            wait_for(lambda: any(e["event"] == "secrets.get" for e in events_for(adopt_trace)))
+            ctl(env, "extensions", "invoke", adopt_id, "fixture", json.dumps(dict(op="put", slot="credential", expect="first")))
+            wait_for(lambda: any(e["event"] == "session-stored" for e in events_for(adopt_trace)))
+            secret_for(adopt_id, adopt_trace, "adopt-before")
+
+            pass_check = dict(mode="command", args=["self-check", "--json", "--mode", "ok", "--sibling", "solver.js"],
+                              timeout_ms=5000, requires_network=False)
+            target, meta, sig = package("2", "third-party", signer, activation_check=pass_check,
+                                        include_media=False, trace_file=adopt_trace, ext_id=adopt_id)
+            install(target, sig, "--confirm-key", signer.fp, "--adopt-local", problem="locally managed")
+            (directory / "example.adopt.extension.json").unlink()
+            install(target, sig, "--confirm-key", signer.fp, problem="locally managed")
+            install(target, sig, "--confirm-key", signer.fp, "--adopt-local")
+            adopted = status_for(adopt_id)
+            assert adopted["source"] == "managed" and adopted["version"] == "2" and adopted["trust"] == "third-party", adopted
+            adopt_conn = wait_for(lambda: (c if (c := connection_for(adopt_id)) and c["generation"] > adopt_first["generation"] else None))
+            assert adopt_conn["connection"] == adopt_first["connection"]
+            secret_for(adopt_id, adopt_trace, "adopt-after")
+
+            fail_check = dict(mode="command", args=["self-check", "--json", "--mode", "fail", "--reason", "player_js_unsupported", "--sibling", "solver.js"],
+                              timeout_ms=5000, requires_network=False)
+            target, meta, sig = package("3", "third-party", signer, activation_check=fail_check,
+                                        include_media=False, trace_file=adopt_trace, ext_id=adopt_id)
+            install(target, sig, problem="self_check_player_js_unsupported")
+            after_fail = status_for(adopt_id)
+            assert after_fail["version"] == "2" and after_fail["failed_version"] == "3"
+            assert after_fail["rollback_reason"] == "self_check_player_js_unsupported", after_fail
+            secret_for(adopt_id, adopt_trace, "adopt-after-fail")
+
+            defer_check = dict(mode="command", args=["self-check", "--json", "--mode", "defer", "--sibling", "solver.js"],
+                               timeout_ms=5000, requires_network=True)
+            target, meta, sig = package("4", "third-party", signer, activation_check=defer_check,
+                                        include_media=False, trace_file=adopt_trace, ext_id=adopt_id)
+            install(target, sig, problem="deferred")
+            after_defer = status_for(adopt_id)
+            assert after_defer["version"] == "2" and after_defer["failed_version"] == "3", after_defer
+            assert after_defer["auto_update_reason"].startswith("Deferred:"), after_defer
+            install(target, sig, "--allow-offline-activation")
+            assert status_for(adopt_id)["version"] == "4"
+            wait_for(lambda: connection_for(adopt_id))
+            secret_for(adopt_id, adopt_trace, "adopt-after-offline-override")
+
+            target, meta, sig = package("5", "third-party", signer, activation_check=pass_check,
+                                        bad_hello=True, include_media=False, trace_file=adopt_trace, ext_id=adopt_id)
+            install(target, sig, problem="handshake_failed")
+            after_rb = status_for(adopt_id)
+            assert after_rb["version"] == "4" and after_rb["approved_version"] == "4"
+            assert after_rb["failed_version"] == "5" and after_rb["rollback_reason"] == "handshake_failed", after_rb
+            wait_for(lambda: connection_for(adopt_id))
+            secret_for(adopt_id, adopt_trace, "adopt-after-manual-rollback")
+
+        def run_adopt_online_and_tamper():
+            adopt_id = "example.adopt"
+            if channels and not automatic:
+                remote_check = dict(mode="command", args=["self-check", "--json", "--mode", "remote", "--sibling", "solver.js"],
+                                    timeout_ms=5000, requires_network=True)
+                self_check.update(mode="fail", reason="player_js_unsupported")
+                package("6", "third-party", signer, activation_check=remote_check,
+                        include_media=False, trace_file=adopt_trace, ext_id=adopt_id)
+                failed_remote = ctl(env, "extensions", "install-update", adopt_id, success=False)
+                assert "self_check_player_js_unsupported" in failed_remote["error"], failed_remote
+                st6 = status_for(adopt_id)
+                assert st6["version"] == "4" and st6["failed_version"] == "6"
+                assert st6["rollback_reason"] == "self_check_player_js_unsupported", st6
+                secret_for(adopt_id, adopt_trace, "adopt-online-after-fail")
+
+                self_check.update(mode="offline", reason="offline")
+                package("7", "third-party", signer, activation_check=remote_check,
+                        include_media=False, trace_file=adopt_trace, ext_id=adopt_id)
+                deferred_remote = ctl(env, "extensions", "install-update", adopt_id, success=False)
+                assert "deferred" in deferred_remote["error"].lower(), deferred_remote
+                st7_defer = status_for(adopt_id)
+                assert st7_defer["version"] == "4" and st7_defer["failed_version"] == "6", st7_defer
+                assert st7_defer["auto_update_reason"].startswith("Deferred:"), st7_defer
+
+                self_check.update(mode="ok", reason="ok")
+                ctl(env, "extensions", "install-update", adopt_id)
+                assert status_for(adopt_id)["version"] == "7"
+                wait_for(lambda: connection_for(adopt_id))
+                secret_for(adopt_id, adopt_trace, "adopt-online-retry")
+
+                package("8", "third-party", signer, activation_check=remote_check, bad_hello=True,
+                        include_media=False, trace_file=adopt_trace, ext_id=adopt_id)
+                rolled_remote = ctl(env, "extensions", "install-update", adopt_id, success=False)
+                assert "handshake_failed" in rolled_remote["error"], rolled_remote
+                st8 = status_for(adopt_id)
+                assert st8["version"] == "7" and st8["failed_version"] == "8"
+                assert st8["rollback_reason"] == "handshake_failed", st8
+                wait_for(lambda: connection_for(adopt_id))
+                secret_for(adopt_id, adopt_trace, "adopt-online-rollback")
+
+            adopt_dir = case.data / "managed-extensions" / adopt_id
+            adopt_record = json.loads((adopt_dir / "active.json").read_bytes())
+            sibling = adopt_dir / adopt_record["directory"] / "solver.js"
+            sibling.write_text("export const solver = false;\n")
+            tampered = status_for(adopt_id)
+            assert tampered["state"] == "needs-approval" and "Managed files changed" in tampered["message"], tampered
+            ctl(env, "extensions", "disable", adopt_id)
+            blocked_enable = ctl(env, "extensions", "enable", adopt_id, success=False)
+            assert "Managed files changed" in blocked_enable["error"], blocked_enable
         with desktop(env, root / "desktop.log") as host:
             ctl(env, "startup", "--wait", "runtime_ready", "--timeout", "15000")
             assert ctl(env, "extensions", "status")["online_checks"] is False
@@ -290,6 +484,10 @@ def check(case, root):
                     refused = ctl(env, "extensions", "auto-update", identifier, "on", success=False)
                     assert reason in refused["error"], refused
                     assert not ctl(env, "extensions", "status", identifier)["extensions"][0]["auto_update"]
+
+            run_adopt_and_local_selfcheck()
+            if not channels or automatic:
+                run_adopt_online_and_tamper()
 
             ext = "example.publisher"
             target, meta, sig = package("1", "third-party", signer)
@@ -395,6 +593,7 @@ def check(case, root):
                 blocked = ctl(env, "extensions", "install-update", ext, success=False)
                 assert "Update Muzaiten to ≥ 9999 first" in blocked["error"]
                 assert status()["version"] == "4"
+                run_adopt_online_and_tamper()
             quit_and_verify(env, host)
         before_restart = len(requests)
         with desktop(env, root / "restart.log") as host:

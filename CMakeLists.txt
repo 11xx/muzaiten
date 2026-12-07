@@ -929,6 +929,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/runtime/ScanService.cpp
     src/runtime/SnapshotPublisher.cpp
     src/extensions/ExtensionAuth.cpp
+    src/extensions/ExtensionActivationCheck.cpp
     src/extensions/ExtensionArtworkWorker.cpp
     src/extensions/ExtensionHost.cpp
     src/extensions/ExtensionReleaseStore.cpp
@@ -1510,7 +1511,8 @@ if(MUZAITEN_RELEASE_FIXTURES)
     if(NOT BUILD_TESTING)
         message(FATAL_ERROR "Release fixtures require a test build")
     endif()
-    set_property(SOURCE src/extensions/ExtensionReleaseStore.cpp APPEND PROPERTY
+    set_property(SOURCE src/extensions/ExtensionReleaseStore.cpp
+                        src/extensions/ExtensionActivationCheck.cpp APPEND PROPERTY
         COMPILE_DEFINITIONS MUZAITEN_RELEASE_FIXTURES)
 endif()
 if(BUILD_TESTING)

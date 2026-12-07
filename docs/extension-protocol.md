@@ -75,6 +75,7 @@ two arrays. Omission means an empty list.
 | `streaming-capacity` | Per-account lease and read limits from `streaming_capacity` |
 | `prefetch` | Speculative `media.resolve` with purpose `prefetch` |
 | `services` | Routing by `services` and `service_items` |
+| `activation-check` | Isolated pre-activation `activation_check` command gate for managed upgrades |
 
 The host compares requirements at discovery, approval and launch. A helper
 requiring an unavailable feature or protocol stays stopped. Status reports
@@ -211,7 +212,7 @@ remain available on restart.
 Host handshake:
 
 ```json
-{"v":1,"type":"hello","protocol_versions":[1],"host_features":["stream-transport","streaming-capacity","prefetch","services"],"features":["stream-transport","prefetch"],"host":{"name":"muzaiten","version":"..."},"granted":["actions","media.resolve","playback.report"]}
+{"v":1,"type":"hello","protocol_versions":[1],"host_features":["stream-transport","streaming-capacity","prefetch","services","activation-check"],"features":["stream-transport","prefetch"],"host":{"name":"muzaiten","version":"..."},"granted":["actions","media.resolve","playback.report"]}
 ```
 
 The extension must answer within five seconds with its manifest identity, a

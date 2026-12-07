@@ -7495,6 +7495,16 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         if (!reply) return error(QStringLiteral("Extension releases require a running instance"));
         const auto operation = command.endsWith(QLatin1String("check-updates")) ? QStringLiteral("check")
             : command.endsWith(QLatin1String("install-update")) ? QStringLiteral("download") : QStringLiteral("install");
+        if ((args.contains(QStringLiteral("adopt_local")) && !args.value(QStringLiteral("adopt_local")).isBool())
+            || (args.contains(QStringLiteral("allow_offline_activation"))
+                && !args.value(QStringLiteral("allow_offline_activation")).isBool())) {
+            reply(error(QStringLiteral("Invalid extension release option")));
+            return {};
+        }
+        if (operation != QLatin1String("install") && args.value(QStringLiteral("adopt_local")).toBool()) {
+            reply(error(QStringLiteral("--adopt-local is only supported for local installs")));
+            return {};
+        }
         m_extensions->releaseCommand(operation, args, reply);
         return {};
     }

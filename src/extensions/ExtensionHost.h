@@ -42,6 +42,8 @@ public:
         std::function<qint64()> wakeClock;
         std::function<qint64()> monotonicClock;
         int credentialRetryMs = 60000;
+        int activationCheckTimeoutOverrideMs = 0;
+        int launchProbationMs = 10000;
     };
     static Paths defaultPaths(const AppPaths::Profile &profile);
     ExtensionHost(Paths paths, SettingsStore &settings, QObject *parent = nullptr);
@@ -191,7 +193,10 @@ private:
     ExtensionHost(Paths paths, SettingsStore &settings, Timing timing, QObject *parent, ApprovalStart start);
     QVector<ExtensionStatus> extensionStatuses(const QString &filter, bool inspectFiles) const;
     bool setEnabledForFingerprint(const QString &id, bool enabled, bool acknowledgeBacklog,
-                                  const QStringList &grants, const QByteArray &updateFingerprint);
+                                  const QStringList &grants, const QByteArray &updateFingerprint,
+                                  bool deferStart = false);
+    void approveUpdateInternal(const QString &id, const QStringList &optionalGrants,
+                               bool deferStart, std::function<void(bool, QString)> done);
     void startReportStorage();
     void beginApprovalChecks();
     ExtensionSecrets &nativeSecrets();

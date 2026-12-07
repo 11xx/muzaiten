@@ -209,8 +209,8 @@ void printUsage()
         "  extensions list | status [id]  inspect Extensions without starting them\n"
         "  extensions-log ID       read bounded, redacted helper diagnostics\n"
         "  extensions enable <id> [--grant <capability>]  approve unsandboxed user code\n"
-        "  extensions install <archive> [--signature <file>] [--confirm-key <fingerprint>] [--confirm-unsigned]\n"
-        "  extensions check-updates [id] | install-update <id> [--confirm-key <fingerprint>]\n"
+        "  extensions install <archive> [--signature <file>] [--confirm-key <fingerprint>] [--confirm-unsigned] [--adopt-local] [--allow-offline-activation]\n"
+        "  extensions check-updates [id] | install-update <id> [--confirm-key <fingerprint>] [--allow-offline-activation]\n"
         "  extensions auto-update <id> on|off  update a signed managed extension when idle\n"
         "  extensions online-checks on|off  choose whether to check GitHub Releases\n"
         "  extensions update <id> [--grant <capability>]  update and keep the account\n"
@@ -3329,6 +3329,8 @@ int main(int argc, char **argv) try
             while (!arguments.isEmpty()) {
                 const auto option = arguments.takeFirst();
                 if (local && option == QLatin1String("--confirm-unsigned")) args.insert("confirm_unsigned", true);
+                else if (local && option == QLatin1String("--adopt-local")) args.insert("adopt_local", true);
+                else if (option == QLatin1String("--allow-offline-activation")) args.insert("allow_offline_activation", true);
                 else if (local && option == QLatin1String("--signature") && !arguments.isEmpty())
                     args.insert("signature", QFileInfo(arguments.takeFirst()).absoluteFilePath());
                 else if (option == QLatin1String("--confirm-key") && !arguments.isEmpty())
@@ -3700,6 +3702,10 @@ int main(int argc, char **argv) try
         } else if (response.contains("trust")) {
             std::printf("Installed %s %s (%s)\n", qPrintable(response.value("id").toString()),
                         qPrintable(response.value("version").toString()), qPrintable(response.value("trust").toString()));
+            if (response.value(QStringLiteral("review_required")).toBool()) {
+                const auto added = response.value(QStringLiteral("added_capabilities")).toVariant().toStringList();
+                std::printf("  Review required before activation: %s\n", qPrintable(added.join(QStringLiteral(", "))));
+            }
         } else if (command == QLatin1String("extensions-invoke")) {
             std::printf("Action accepted: request %lld\n", static_cast<long long>(response.value(QStringLiteral("request")).toInteger()));
         } else std::printf("Extension change accepted\n");
