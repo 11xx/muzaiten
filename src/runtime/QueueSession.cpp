@@ -584,7 +584,9 @@ bool trackUsesServiceRouting(const Track &track)
 bool effectiveSnapshotRoutingEqual(const ServiceRoutingTable &a, const ServiceRoutingTable &b)
 {
     if (&a == &b || a == b) return true;
-    return a.isEmpty() && b.isEmpty() && a.preferredRoutes() == b.preferredRoutes();
+    return a.isEmpty() && b.isEmpty()
+        && a.observationOwnersReady() == b.observationOwnersReady()
+        && a.preferredRoutes() == b.preferredRoutes();
 }
 
 Track queueOccurrenceTrack(const Value &body, const Value &privateHints = {})

@@ -322,6 +322,7 @@ private slots:
         m_clock.setWallMs(1750000000000LL);
         m_host->setStoreGeneration(QStringLiteral("gen-ipc-1"));
         m_host->setDedupPolicy(5000, 64);
+        core().setIpcDedupBounds(128, 2 * 1024 * 1024);
         m_host->bumpIncarnation();
         ipc().setLimits(IpcServer::ClientLimits{});
         ipc().setDefaultCapabilities(ClientCapabilities::legacyDefault());
@@ -1344,8 +1345,12 @@ private slots:
         holdClient.sendRaw({{QStringLiteral("command"), QStringLiteral("hold")}});
         QVERIFY(QTest::qWaitFor([&] { return capServer.stats().refusedDeferredReplies >= 1; }, 2000));
         QVERIFY(siblingClient.requestReply({{QStringLiteral("command"), QStringLiteral("ping")}}).value(QStringLiteral("pong")).toBool());
-        // Release the 2 valid held replies; 3rd reply in order is the backpressure error!
-        for (int i = 0; i < 2 && i < heldReplies.size(); ++i) {
+        // Release the 2 valid held replies; 3rd deferral returned empty and its reply in order is client-backpressure.
+        QCOMPARE(heldReplies.size(), 3);
+        QVERIFY(static_cast<bool>(heldReplies[0]));
+        QVERIFY(static_cast<bool>(heldReplies[1]));
+        QVERIFY(!static_cast<bool>(heldReplies[2]));
+        for (int i = 0; i < 2; ++i) {
             heldReplies[i]({{QStringLiteral("released"), i}});
         }
         QVector<QJsonObject> holdFrames;
@@ -1360,12 +1365,467 @@ private slots:
         }, 2000));
         QCOMPARE(holdFrames[2].value(QStringLiteral("code")).toString(), QStringLiteral("client-backpressure"));
 
-        // 2. Direct-reply exceeding maxOutboundBytes evicts ONLY the oversized/stalled client, sibling stays alive!
+        // 2. A single legitimate head-of-line reply > maxOutboundBytes succeeds on a healthy empty socket.
+        const QJsonObject bigOk = siblingClient.requestReply({{QStringLiteral("command"), QStringLiteral("big")}});
+        QVERIFY(bigOk.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(bigOk.value(QStringLiteral("blob")).toString().size(), 3000);
+        QCOMPARE(capServer.stats().evictedSlowClients, quint64{0});
+
+        // 3. Out-of-order replies queued behind a pending deferral exceeding maxReadyReplyBytes evict ONLY that client.
+        JsonLineClient readyOverflowClient;
+        QVERIFY(readyOverflowClient.connectTo(capSock));
+        readyOverflowClient.sendRaw({{QStringLiteral("command"), QStringLiteral("hold")}});
+        readyOverflowClient.sendRaw({{QStringLiteral("command"), QStringLiteral("big")}});
+        QVERIFY(QTest::qWaitFor([&] { return capServer.stats().evictedSlowClients >= 1; }, 2000));
+        QCOMPARE(capServer.stats().lastEvictionReason, QStringLiteral("ready-reply-buffer-exceeded"));
+        QVERIFY(siblingClient.requestReply({{QStringLiteral("command"), QStringLiteral("ping")}}).value(QStringLiteral("pong")).toBool());
+
+        // 4. Stalled unread client saturating kernel + outbound userspace buffer is evicted with outbound-buffer-exceeded.
+        const quint64 evictedBeforeFlood = capServer.stats().evictedSlowClients;
         JsonLineClient overflowClient;
         QVERIFY(overflowClient.connectTo(capSock));
-        overflowClient.sendRaw({{QStringLiteral("command"), QStringLiteral("big")}});
-        QVERIFY(QTest::qWaitFor([&] { return capServer.stats().evictedSlowClients >= 1; }, 2000));
+        for (int i = 0; i < 256; ++i) {
+            overflowClient.sendRaw({{QStringLiteral("command"), QStringLiteral("big")}});
+        }
+        QVERIFY(QTest::qWaitFor([&] { return capServer.stats().evictedSlowClients > evictedBeforeFlood; }, 3000));
+        QCOMPARE(capServer.stats().lastEvictionReason, QStringLiteral("outbound-buffer-exceeded"));
         QVERIFY(siblingClient.requestReply({{QStringLiteral("command"), QStringLiteral("ping")}}).value(QStringLiteral("pong")).toBool());
+    }
+
+    // ---- Blocking #1 witness: >256 KiB queue/sync replies at default 256 KiB limits ----
+    void largeQueueDefaultLimitsAndSyncRecovery()
+    {
+        // Keep exact default production limits (256 KiB outbound / 256 KiB ready-reply caps).
+        const IpcServer::ClientLimits defaults;
+        QCOMPARE(defaults.maxOutboundBytes, qsizetype{256 * 1024});
+        QCOMPARE(defaults.maxReadyReplyBytes, qsizetype{256 * 1024});
+        ipc().setLimits(defaults);
+
+        const QString sock = ipc().serverPath();
+        const QString gen = QStringLiteral("gen-ipc-1");
+
+        JsonLineClient healthy;
+        JsonLineClient subClient;
+        QVERIFY(healthy.connectTo(sock));
+        QVERIFY(subClient.connectTo(sock));
+
+        QVERIFY(healthy.requestReply({
+            {QStringLiteral("command"), QStringLiteral("hello")},
+            {QStringLiteral("args"), QJsonObject{{QStringLiteral("client_id"), QStringLiteral("healthy-large")}, {QStringLiteral("tier"), QStringLiteral("interactive")}}},
+        }).value(QStringLiteral("ok")).toBool());
+
+        // Append 2,100 rows in 100-row batches (each request stays under the 64 KiB request cap).
+        constexpr int kBatchCount = 21;
+        constexpr int kBatchSize = 100;
+        constexpr int kTotalRows = kBatchCount * kBatchSize;
+        for (int b = 0; b < kBatchCount; ++b) {
+            QJsonArray batch;
+            for (int j = 0; j < kBatchSize; ++j) {
+                const int idx = b * kBatchSize + j;
+                batch.append(makeTrackJson(QStringLiteral("LargeQueueTrack-%1").arg(idx, 4, 10, QLatin1Char('0')),
+                                           QStringLiteral("occ-large-%1").arg(idx)));
+            }
+            const QJsonObject rep = healthy.requestReply({
+                {QStringLiteral("command"), QStringLiteral("queue-append")},
+                {QStringLiteral("store_generation"), gen},
+                {QStringLiteral("args"), QJsonObject{{QStringLiteral("tracks"), batch}}},
+            });
+            QVERIFY2(rep.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(rep).toJson(QJsonDocument::Compact)));
+        }
+        QCOMPARE(player().queue().size(), kTotalRows);
+
+        const quint64 evictedBefore = ipc().stats().evictedSlowClients;
+
+        // `queue` reply exceeds 256 KiB yet succeeds cleanly on a healthy client with 0 evictions.
+        healthy.clearRawLog();
+        const QJsonObject queueRep = healthy.requestReply({
+            {QStringLiteral("command"), QStringLiteral("queue")},
+            {QStringLiteral("store_generation"), gen},
+        }, nullptr, 5000);
+        QVERIFY(queueRep.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(queueRep.value(QStringLiteral("tracks")).toArray().size(), kTotalRows);
+        QVERIFY2(healthy.allRawBytes().size() > defaults.maxOutboundBytes,
+                 qPrintable(QStringLiteral("Expected queue reply > %1 bytes, got %2")
+                                .arg(defaults.maxOutboundBytes).arg(healthy.allRawBytes().size())));
+        QCOMPARE(ipc().stats().evictedSlowClients, evictedBefore);
+
+        // Drive subscribed client into rebase-required, then verify `sync` (>256 KiB) recovers cleanly!
+        QVERIFY(subClient.requestReply({
+            {QStringLiteral("command"), QStringLiteral("hello")},
+            {QStringLiteral("args"), QJsonObject{{QStringLiteral("client_id"), QStringLiteral("large-rebase-sub")}, {QStringLiteral("tier"), QStringLiteral("semantic")}}},
+        }).value(QStringLiteral("ok")).toBool());
+        const QJsonObject subRep = subClient.requestReply({
+            {QStringLiteral("command"), QStringLiteral("subscribe")},
+            {QStringLiteral("store_generation"), gen},
+            {QStringLiteral("args"), QJsonObject{{QStringLiteral("domains"), QJsonArray{QStringLiteral("queue"), QStringLiteral("playback")}}}},
+        });
+        QVERIFY(subRep.value(QStringLiteral("ok")).toBool());
+        const qint64 subInitialAck = subRep.value(QStringLiteral("acknowledged_revision")).toInteger();
+
+        // Overflow maxDeltaBacklog (64) without acking so subClient transitions to rebase_required.
+        for (int i = 0; i < defaults.maxDeltaBacklog + 16; ++i) {
+            QVERIFY(healthy.requestReply({
+                {QStringLiteral("command"), QStringLiteral("volume")},
+                {QStringLiteral("store_generation"), gen},
+                {QStringLiteral("args"), QJsonObject{{QStringLiteral("percent"), 20 + (i % 70)}}},
+            }).value(QStringLiteral("ok")).toBool());
+        }
+        (void)subClient.drainEvents(20);
+        const QJsonObject ackRep = subClient.requestReply({
+            {QStringLiteral("command"), QStringLiteral("ack")},
+            {QStringLiteral("store_generation"), gen},
+            {QStringLiteral("args"), QJsonObject{{QStringLiteral("revision"), subInitialAck}}},
+        });
+        QVERIFY(ackRep.value(QStringLiteral("ok")).toBool());
+        QVERIFY(ackRep.value(QStringLiteral("rebase_required")).toBool());
+
+        subClient.clearRawLog();
+        const QJsonObject syncRep = subClient.requestReply({
+            {QStringLiteral("command"), QStringLiteral("sync")},
+            {QStringLiteral("store_generation"), gen},
+        }, nullptr, 5000);
+        QVERIFY(syncRep.value(QStringLiteral("ok")).toBool());
+        QVERIFY(syncRep.value(QStringLiteral("rebased")).toBool());
+        QCOMPARE(syncRep.value(QStringLiteral("rebase_required")).toBool(), false);
+        QCOMPARE(syncRep.value(QStringLiteral("tracks")).toArray().size(), kTotalRows);
+        QVERIFY2(subClient.allRawBytes().size() > defaults.maxOutboundBytes,
+                 qPrintable(QStringLiteral("Expected sync reply > %1 bytes, got %2")
+                                .arg(defaults.maxOutboundBytes).arg(subClient.allRawBytes().size())));
+        QCOMPARE(ipc().stats().evictedSlowClients, evictedBefore);
+
+        // Live delta flow resumes after large sync rebase!
+        QVERIFY(healthy.requestReply({
+            {QStringLiteral("command"), QStringLiteral("volume")},
+            {QStringLiteral("store_generation"), gen},
+            {QStringLiteral("args"), QJsonObject{{QStringLiteral("percent"), 64}}},
+        }).value(QStringLiteral("ok")).toBool());
+        QVector<QJsonObject> resumedEvents;
+        QVERIFY(subClient.waitForEvent([](const QJsonObject &ev) {
+            return ev.value(QStringLiteral("type")) == QLatin1String("delta");
+        }, resumedEvents));
+
+        // Meanwhile, a stalled unread client pipelining large `queue` replies STILL gets evicted cleanly.
+        JsonLineClient stalledClient;
+        QVERIFY(stalledClient.connectTo(sock));
+        for (int i = 0; i < 8; ++i) {
+            stalledClient.sendRaw({
+                {QStringLiteral("command"), QStringLiteral("queue")},
+                {QStringLiteral("store_generation"), gen},
+            });
+        }
+        QVERIFY(QTest::qWaitFor([&] { return ipc().stats().evictedSlowClients > evictedBefore; }, 3000));
+        QCOMPARE(ipc().stats().lastEvictionReason, QStringLiteral("outbound-buffer-exceeded"));
+        QVERIFY(healthy.requestReply({
+            {QStringLiteral("command"), QStringLiteral("status")},
+            {QStringLiteral("store_generation"), gen},
+        }).value(QStringLiteral("ok")).toBool());
+    }
+
+    // ---- Blocking #2 witness: pipelining >32 deferring requests returns client-backpressure with zero side effects ----
+    void refusedDeferReplyExecutesZeroSideEffects()
+    {
+        // 1. IpcServer at default limits (maxPendingDeferredReplies == 32).
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        IpcServer server;
+        const int cap = server.limits().maxPendingDeferredReplies;
+        QCOMPARE(cap, 32);
+
+        int executedSideEffects = 0;
+        QVector<IpcServer::Reply> held;
+        server.setHandler([&](const QString &cmd, const QJsonObject &args) -> QJsonObject {
+            if (cmd == QLatin1String("defer-mutate")) {
+                auto reply = server.deferReply();
+                if (!reply) {
+                    return {{QStringLiteral("error"), QStringLiteral("Deferred reply unavailable")}};
+                }
+                ++executedSideEffects;
+                held.push_back(std::move(reply));
+                return {};
+            }
+            Q_UNUSED(args);
+            return {{QStringLiteral("ok_ping"), true}};
+        });
+        const QString sock = dir.filePath(QStringLiteral("defer.sock"));
+        QVERIFY(server.listen(sock));
+
+        JsonLineClient client;
+        QVERIFY(client.connectTo(sock));
+        constexpr int kTotal = 40;
+        for (int i = 0; i < kTotal; ++i) {
+            client.sendRaw({
+                {QStringLiteral("command"), QStringLiteral("defer-mutate")},
+                {QStringLiteral("args"), QJsonObject{{QStringLiteral("seq"), i}}},
+            });
+        }
+        QVERIFY(QTest::qWaitFor([&] {
+            return held.size() == cap && server.stats().refusedDeferredReplies == static_cast<quint64>(kTotal - cap);
+        }, 3000));
+        // Requests 33..40 MUST NOT execute any side effects.
+        QCOMPARE(executedSideEffects, cap);
+
+        for (int i = 0; i < held.size(); ++i) {
+            held[i]({{QStringLiteral("seq"), i}});
+        }
+        QVector<QJsonObject> frames;
+        QVERIFY(QTest::qWaitFor([&] {
+            client.pumpRead();
+            frames += client.drainEvents(0);
+            return frames.size() >= kTotal;
+        }, 3000));
+        QCOMPARE(frames.size(), kTotal);
+        for (int i = 0; i < cap; ++i) {
+            QVERIFY2(frames[i].value(QStringLiteral("ok")).toBool(), qPrintable(QString::number(i)));
+            QCOMPARE(frames[i].value(QStringLiteral("seq")).toInt(), i);
+        }
+        for (int i = cap; i < kTotal; ++i) {
+            QVERIFY(!frames[i].value(QStringLiteral("ok")).toBool());
+            QCOMPARE(frames[i].value(QStringLiteral("code")).toString(), QStringLiteral("client-backpressure"));
+        }
+        QCOMPARE(executedSideEffects, cap);
+
+        // 2. DesktopControl deferring callers (`navigate` wait=true and `quit` wait=true) execute zero side effects on refusal.
+        QTemporaryDir ctlDir;
+        QVERIFY(ctlDir.isValid());
+        DesktopControl desktopCtl(ctlDir.path(), QStringLiteral("gen-ipc-1"));
+        int navigateCalls = 0;
+        int shutdownCalls = 0;
+        desktopCtl.navigate = [&](const QString &) {
+            ++navigateCalls;
+            return false;
+        };
+        connect(&desktopCtl, &DesktopControl::shutdownRequested, this, [&] { ++shutdownCalls; });
+        QVERIFY(desktopCtl.listen());
+
+        JsonLineClient ctlClient;
+        QVERIFY(ctlClient.connectTo(IpcSocket::controlPath(ctlDir.path())));
+        // Occupy all 32 deferred slots with short-lived `startup` wait requests.
+        for (int i = 0; i < cap; ++i) {
+            ctlClient.sendRaw({
+                {QStringLiteral("command"), QStringLiteral("startup")},
+                {QStringLiteral("args"), QJsonObject{{QStringLiteral("wait"), QStringLiteral("never_stage")}, {QStringLiteral("timeout_ms"), 120}}},
+            });
+        }
+        // 33rd and 34th are mutating deferred commands; both must fail with client-backpressure and ZERO side effects!
+        ctlClient.sendRaw({
+            {QStringLiteral("command"), QStringLiteral("navigate")},
+            {QStringLiteral("args"), QJsonObject{{QStringLiteral("target"), QStringLiteral("queue")}, {QStringLiteral("wait"), true}, {QStringLiteral("timeout_ms"), 120}}},
+        });
+        ctlClient.sendRaw({
+            {QStringLiteral("command"), QStringLiteral("quit")},
+            {QStringLiteral("args"), QJsonObject{{QStringLiteral("wait"), true}}},
+        });
+
+        QVector<QJsonObject> ctlFrames;
+        QVERIFY(QTest::qWaitFor([&] {
+            ctlClient.pumpRead();
+            ctlFrames += ctlClient.drainEvents(0);
+            return ctlFrames.size() >= cap + 2;
+        }, 3000));
+        QCOMPARE(ctlFrames.size(), cap + 2);
+        QCOMPARE(ctlFrames[cap].value(QStringLiteral("ok")).toBool(), false);
+        QCOMPARE(ctlFrames[cap].value(QStringLiteral("code")).toString(), QStringLiteral("client-backpressure"));
+        QCOMPARE(ctlFrames[cap + 1].value(QStringLiteral("ok")).toBool(), false);
+        QCOMPARE(ctlFrames[cap + 1].value(QStringLiteral("code")).toString(), QStringLiteral("client-backpressure"));
+        QCOMPARE(navigateCalls, 0);
+        QCOMPARE(shutdownCalls, 0);
+    }
+
+    // ---- Item #4 witness: global actor/byte bounds + read-only bypass + idle expiry sweep on dedup cache ----
+    void dedupCacheGlobalBoundsAndReadOnlyBypass()
+    {
+        const QString sock = ipc().serverPath();
+        const QString gen = QStringLiteral("gen-ipc-1");
+        const qint64 inc = static_cast<qint64>(core().ipcIncarnation());
+
+        JsonLineClient diagClient;
+        JsonLineClient mutClient;
+        QVERIFY(diagClient.connectTo(sock));
+        QVERIFY(mutClient.connectTo(sock));
+
+        QVERIFY(diagClient.requestReply({
+            {QStringLiteral("command"), QStringLiteral("hello")},
+            {QStringLiteral("args"), QJsonObject{{QStringLiteral("client_id"), QStringLiteral("diag-flood")}, {QStringLiteral("tier"), QStringLiteral("diagnostic")}}},
+        }).value(QStringLiteral("ok")).toBool());
+
+        // 1. Read-only queries rotating 200 unique actor_ids with command_id MUST NOT allocate dedup windows or bytes!
+        const auto beforeReads = core().ipcDedupStats();
+        QCOMPARE(beforeReads.trackedActors, 0);
+        QCOMPARE(beforeReads.totalEntries, 0);
+        QCOMPARE(beforeReads.totalBytes, qsizetype{0});
+        for (int i = 0; i < 200; ++i) {
+            const QString actor = QStringLiteral("diag-actor-%1").arg(i);
+            const QJsonObject rep = diagClient.requestReply({
+                {QStringLiteral("command"), (i % 2 == 0) ? QStringLiteral("status") : QStringLiteral("diagnostic-status")},
+                {QStringLiteral("actor_id"), actor},
+                {QStringLiteral("command_id"), 1},
+                {QStringLiteral("store_generation"), gen},
+                {QStringLiteral("incarnation"), inc},
+            });
+            QVERIFY(rep.value(QStringLiteral("ok")).toBool());
+        }
+        const auto afterReads = core().ipcDedupStats();
+        QCOMPARE(afterReads.trackedActors, 0);
+        QCOMPARE(afterReads.totalEntries, 0);
+        QCOMPARE(afterReads.totalBytes, qsizetype{0});
+
+        // 2. Rotating 550 unique actor_ids on mutating commands stays strictly under default global bounds (128 actors, 2 MiB)!
+        constexpr int kRotatedActors = 550;
+        for (int i = 0; i < kRotatedActors; ++i) {
+            const QString actor = QStringLiteral("mut-actor-%1").arg(i);
+            const QJsonObject rep = mutClient.requestReply({
+                {QStringLiteral("command"), QStringLiteral("volume")},
+                {QStringLiteral("actor_id"), actor},
+                {QStringLiteral("command_id"), 1},
+                {QStringLiteral("store_generation"), gen},
+                {QStringLiteral("incarnation"), inc},
+                {QStringLiteral("args"), QJsonObject{{QStringLiteral("percent"), 20 + (i % 70)}}},
+            });
+            QVERIFY(rep.value(QStringLiteral("ok")).toBool());
+            QCOMPARE(rep.value(QStringLiteral("deduplicated")).toBool(), false);
+        }
+        const auto stats = core().ipcDedupStats();
+        QVERIFY2(stats.trackedActors > 0 && stats.trackedActors <= stats.maxActors,
+                 qPrintable(QStringLiteral("trackedActors=%1 maxActors=%2").arg(stats.trackedActors).arg(stats.maxActors)));
+        QVERIFY2(stats.totalBytes > 0 && stats.totalBytes <= stats.maxTotalBytes,
+                 qPrintable(QStringLiteral("totalBytes=%1 maxTotalBytes=%2").arg(stats.totalBytes).arg(stats.maxTotalBytes)));
+
+        // Diagnostic status reports matching dedup_cache bounds.
+        const QJsonObject diag = diagClient.requestReply({
+            {QStringLiteral("command"), QStringLiteral("diagnostic-status")},
+            {QStringLiteral("store_generation"), gen},
+        });
+        QVERIFY(diag.value(QStringLiteral("ok")).toBool());
+        const QJsonObject dedupJson = diag.value(QStringLiteral("dedup_cache")).toObject();
+        QCOMPARE(dedupJson.value(QStringLiteral("tracked_actors")).toInt(), stats.trackedActors);
+        QCOMPARE(dedupJson.value(QStringLiteral("total_bytes")).toInteger(), static_cast<qint64>(stats.totalBytes));
+
+        // Most recent actor still deduplicates cleanly!
+        const int lastIdx = kRotatedActors - 1;
+        const QJsonObject replayLast = mutClient.requestReply({
+            {QStringLiteral("command"), QStringLiteral("volume")},
+            {QStringLiteral("actor_id"), QStringLiteral("mut-actor-%1").arg(lastIdx)},
+            {QStringLiteral("command_id"), 1},
+            {QStringLiteral("store_generation"), gen},
+            {QStringLiteral("incarnation"), inc},
+            {QStringLiteral("args"), QJsonObject{{QStringLiteral("percent"), 20 + (lastIdx % 70)}}},
+        });
+        QVERIFY(replayLast.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(replayLast.value(QStringLiteral("deduplicated")).toBool(), true);
+
+        // 3. Advancing clock past dedup window reclaims expired entries even from idle actors that never return!
+        m_clock.advanceMs(6000);
+        QVERIFY(mutClient.requestReply({
+            {QStringLiteral("command"), QStringLiteral("volume")},
+            {QStringLiteral("actor_id"), QStringLiteral("fresh-post-expiry")},
+            {QStringLiteral("command_id"), 1},
+            {QStringLiteral("store_generation"), gen},
+            {QStringLiteral("incarnation"), inc},
+            {QStringLiteral("args"), QJsonObject{{QStringLiteral("percent"), 45}}},
+        }).value(QStringLiteral("ok")).toBool());
+        const auto afterSweep = core().ipcDedupStats();
+        QCOMPARE(afterSweep.totalEntries, 1);
+        QVERIFY(afterSweep.totalBytes < stats.totalBytes);
+
+        // 4. Tight global byte bound evicts globally oldest entries to stay strictly <= maxTotalBytes.
+        core().setIpcDedupBounds(128, 4096);
+        for (int i = 0; i < 40; ++i) {
+            QVERIFY(mutClient.requestReply({
+                {QStringLiteral("command"), QStringLiteral("volume")},
+                {QStringLiteral("actor_id"), QStringLiteral("byte-cap-actor-%1").arg(i)},
+                {QStringLiteral("command_id"), 1},
+                {QStringLiteral("store_generation"), gen},
+                {QStringLiteral("incarnation"), inc},
+                {QStringLiteral("args"), QJsonObject{{QStringLiteral("percent"), 30 + (i % 50)}}},
+            }).value(QStringLiteral("ok")).toBool());
+        }
+        const auto tightStats = core().ipcDedupStats();
+        QVERIFY2(tightStats.totalBytes <= 4096,
+                 qPrintable(QStringLiteral("totalBytes=%1 exceeded 4096").arg(tightStats.totalBytes)));
+    }
+
+    // ---- Item #5 witness: SecretRedactor JSON object key redaction, deep (20-level) JSON preservation, live retention >1024 ----
+    void secretRedactorKeysDeepJsonAndLiveRetention()
+    {
+        SecretRedactor redactor;
+        const QString liveSecret = QStringLiteral("CANARY_KEY_SECRET_LIVE_998877");
+        const QString patternBearer = QStringLiteral("CANARY_KEY_BEARER_887766");
+        const QString patternOAuth = QStringLiteral("ya29.CANARY_KEY_OAUTH_776655");
+        SecretRedactor::ScopedSecret guard(redactor, liveSecret.toUtf8());
+
+        // 1. JSON object keys containing registered secrets or credential patterns are scrubbed.
+        const QJsonObject inputWithSecretKeys{
+            {QStringLiteral("safe_key"), QStringLiteral("safe_value")},
+            {QStringLiteral("prefix_%1_suffix").arg(liveSecret), QStringLiteral("nested_val")},
+            {QStringLiteral("Authorization: Bearer %1").arg(patternBearer), 42},
+            {QStringLiteral("oauth_%1").arg(patternOAuth), QJsonObject{
+                {QStringLiteral("inner_%1").arg(liveSecret), QStringLiteral("inner_safe")},
+            }},
+        };
+        const QJsonObject redactedKeys = redactor.redactJson(inputWithSecretKeys);
+        const QByteArray serializedKeys = QJsonDocument(redactedKeys).toJson(QJsonDocument::Compact);
+        QVERIFY(!serializedKeys.contains(liveSecret.toUtf8()));
+        QVERIFY(!serializedKeys.contains(patternBearer.toUtf8()));
+        QVERIFY(!serializedKeys.contains(patternOAuth.toUtf8()));
+        QCOMPARE(redactedKeys.value(QStringLiteral("safe_key")).toString(), QStringLiteral("safe_value"));
+        QVERIFY(redactedKeys.contains(QStringLiteral("prefix_[redacted]_suffix")));
+
+        // 2. Deep (20-level) JSON is preserved (not prematurely blanked at ~16 levels), while secrets at depth 20 are redacted.
+        QJsonObject deepLeaf{
+            {QStringLiteral("keep"), QStringLiteral("legitimate-leaf-20")},
+            {QStringLiteral("leak"), QStringLiteral("wrapped %1").arg(liveSecret)},
+        };
+        QJsonObject nested20 = deepLeaf;
+        for (int level = 19; level >= 0; --level) {
+            nested20 = QJsonObject{{QStringLiteral("lvl_%1").arg(level), nested20}};
+        }
+        const QJsonObject redacted20 = redactor.redactJson(nested20);
+        QJsonObject cursor = redacted20;
+        for (int level = 0; level <= 19; ++level) {
+            const QString k = QStringLiteral("lvl_%1").arg(level);
+            QVERIFY2(cursor.contains(k), qPrintable(QStringLiteral("Missing %1 at level %2").arg(k).arg(level)));
+            QVERIFY2(!cursor.value(QStringLiteral("redacted")).toBool(),
+                     qPrintable(QStringLiteral("Prematurely blanked at level %1").arg(level)));
+            cursor = cursor.value(k).toObject();
+        }
+        QCOMPARE(cursor.value(QStringLiteral("keep")).toString(), QStringLiteral("legitimate-leaf-20"));
+        QCOMPARE(cursor.value(QStringLiteral("leak")).toString(), QStringLiteral("wrapped [redacted]"));
+        QVERIFY(!QJsonDocument(redacted20).toJson(QJsonDocument::Compact).contains(liveSecret.toUtf8()));
+
+        // Excessively deep (36-level) JSON is still bounded cleanly at depth 32.
+        QJsonObject nested36{{QStringLiteral("too_deep"), QStringLiteral("value")}};
+        for (int level = 35; level >= 0; --level) {
+            nested36 = QJsonObject{{QStringLiteral("d_%1").arg(level), nested36}};
+        }
+        const QJsonObject redacted36 = redactor.redactJson(nested36);
+        QVERIFY(!QJsonDocument(redacted36).toJson(QJsonDocument::Compact).contains("too_deep"));
+
+        // 3. Registering >1,024 live secrets never silently evicts earlier still-live secrets; duplicate handles refcount cleanly.
+        SecretRedactor manyRedactor;
+        std::vector<SecretRedactor::ScopedSecret> liveGuards;
+        constexpr int kSecretCount = 1100;
+        liveGuards.reserve(kSecretCount);
+        for (int i = 0; i < kSecretCount; ++i) {
+            const QByteArray s = QStringLiteral("LIVE_SECRET_RETENTION_%1_CANARY").arg(i, 4, 10, QLatin1Char('0')).toUtf8();
+            liveGuards.emplace_back(manyRedactor, s);
+        }
+        QCOMPARE(manyRedactor.registeredCount(), kSecretCount);
+        const QString firstSecret = QStringLiteral("LIVE_SECRET_RETENTION_0000_CANARY");
+        const QString lastSecret = QStringLiteral("LIVE_SECRET_RETENTION_1099_CANARY");
+        QCOMPARE(manyRedactor.redactString(QStringLiteral("a=%1 b=%2").arg(firstSecret, lastSecret)),
+                 QStringLiteral("a=[redacted] b=[redacted]"));
+
+        // Duplicate registration + unregistration keeps original live secret redacted.
+        {
+            SecretRedactor::ScopedSecret dup(manyRedactor, firstSecret.toUtf8());
+            QCOMPARE(manyRedactor.registeredCount(), kSecretCount + 1);
+        }
+        QCOMPARE(manyRedactor.registeredCount(), kSecretCount);
+        QCOMPARE(manyRedactor.redactString(firstSecret), QStringLiteral("[redacted]"));
+
+        liveGuards.clear();
+        QCOMPARE(manyRedactor.registeredCount(), 0);
+        QCOMPARE(manyRedactor.redactString(firstSecret), firstSecret);
     }
 };
 

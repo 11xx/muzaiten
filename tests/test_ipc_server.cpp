@@ -67,6 +67,8 @@ private slots:
     void rejectsOversizedCompleteRequest();
     void deferredReplyKeepsRequestOrder();
     void deferredReplyNotifiesOnClientDisconnect();
+    void headOfLineLargeReplySucceedsWhileOutOfOrderAndBackloggedEvict();
+    void refusedDeferReplyReturnsEmptyCallable();
 
 private:
     QJsonObject roundTrip(const QByteArray &line);
@@ -360,6 +362,85 @@ void IpcServerTest::deferredReplyNotifiesOnClientDisconnect()
         QTest::qWait(50);
         QCOMPARE(disconnects, 0);
     }
+}
+
+void IpcServerTest::headOfLineLargeReplySucceedsWhileOutOfOrderAndBackloggedEvict()
+{
+    IpcServer::ClientLimits tight;
+    tight.maxOutboundBytes = 2048;
+    tight.maxReadyReplyBytes = 2048;
+    tight.maxPendingDeferredReplies = 4;
+    m_server->setLimits(tight);
+
+    IpcServer::Reply held;
+    m_server->setHandler([&](const QString &command, const QJsonObject &) -> QJsonObject {
+        if (command == QLatin1String("hold")) {
+            held = m_server->deferReply();
+            return {};
+        }
+        if (command == QLatin1String("big")) {
+            return {{QStringLiteral("blob"), QString(4096, QLatin1Char('Z'))}};
+        }
+        return {{QStringLiteral("ok_ping"), true}};
+    });
+
+    // Head-of-line large reply > 2048 bytes succeeds on a healthy empty socket.
+    const QJsonObject okBig = roundTrip(R"({"command":"big"})");
+    QVERIFY(okBig.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(okBig.value(QStringLiteral("blob")).toString().size(), 4096);
+    QCOMPARE(m_server->stats().evictedSlowClients, quint64{0});
+
+    // Out-of-order large reply held behind a pending deferred request exceeds maxReadyReplyBytes and evicts.
+    QLocalSocket ooSocket;
+    ooSocket.connectToServer(m_path);
+    QVERIFY(QTest::qWaitFor([&] { return ooSocket.state() == QLocalSocket::ConnectedState; }, 2000));
+    ooSocket.write(R"({"command":"hold"})" "\n" R"({"command":"big"})" "\n");
+    QVERIFY(QTest::qWaitFor([&] { return m_server->stats().evictedSlowClients == 1; }, 2000));
+    QCOMPARE(m_server->stats().lastEvictionReason, QStringLiteral("ready-reply-buffer-exceeded"));
+}
+
+void IpcServerTest::refusedDeferReplyReturnsEmptyCallable()
+{
+    IpcServer::ClientLimits tight;
+    tight.maxPendingDeferredReplies = 2;
+    m_server->setLimits(tight);
+
+    QVector<IpcServer::Reply> replies;
+    int sideEffects = 0;
+    m_server->setHandler([&](const QString &command, const QJsonObject &) -> QJsonObject {
+        if (command == QLatin1String("defer")) {
+            auto r = m_server->deferReply();
+            if (!r) {
+                return {{QStringLiteral("error"), QStringLiteral("refused")}};
+            }
+            ++sideEffects;
+            replies.push_back(std::move(r));
+            return {};
+        }
+        return {};
+    });
+
+    QLocalSocket socket;
+    socket.connectToServer(m_path);
+    QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+    socket.write(R"({"command":"defer"})" "\n" R"({"command":"defer"})" "\n" R"({"command":"defer"})" "\n");
+    QVERIFY(QTest::qWaitFor([&] { return m_server->stats().refusedDeferredReplies == 1; }, 2000));
+    QCOMPARE(sideEffects, 2);
+    QCOMPARE(replies.size(), 2);
+
+    replies[0]({{QStringLiteral("n"), 0}});
+    replies[1]({{QStringLiteral("n"), 1}});
+    QByteArray data;
+    QVERIFY(QTest::qWaitFor([&] {
+        data += socket.readAll();
+        return data.count('\n') >= 3;
+    }, 2000));
+    const QList<QByteArray> lines = data.split('\n');
+    QCOMPARE(QJsonDocument::fromJson(lines[0]).object().value(QStringLiteral("n")).toInt(), 0);
+    QCOMPARE(QJsonDocument::fromJson(lines[1]).object().value(QStringLiteral("n")).toInt(), 1);
+    QCOMPARE(QJsonDocument::fromJson(lines[2]).object().value(QStringLiteral("code")).toString(),
+             QStringLiteral("client-backpressure"));
+    QCOMPARE(sideEffects, 2);
 }
 
 QTEST_GUILESS_MAIN(IpcServerTest)

@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstddef>
 #include <deque>
+#include <list>
 #include <memory>
 #include <optional>
 
@@ -164,7 +165,16 @@ public:
     quint64 ipcIncarnation() const { return m_ipcIncarnation; }
     void bumpIpcIncarnation();
     void setIpcClock(std::function<qint64()> clock);
+    struct IpcDedupStats {
+        int trackedActors = 0;
+        int totalEntries = 0;
+        qsizetype totalBytes = 0;
+        int maxActors = 0;
+        qsizetype maxTotalBytes = 0;
+    };
     void setIpcDedupPolicy(qint64 windowMs, int maxEntriesPerActor);
+    void setIpcDedupBounds(int maxActors, qsizetype maxTotalBytes);
+    IpcDedupStats ipcDedupStats() const;
     quint64 ipcEffectWatermark() const { return m_ipcEffectWatermark; }
     QJsonObject ipcDiagnosticStatus() const;
     // Resolves the direct output card by identity for playback and output policy.
@@ -804,22 +814,39 @@ private:
     std::function<qint64()> m_ipcClock;
     qint64            m_ipcDedupWindowMs = 60000;
     int               m_ipcDedupMaxEntries = 256;
+    int               m_ipcDedupMaxActors = 128;
+    qsizetype         m_ipcDedupMaxTotalBytes = 2 * 1024 * 1024;
+    qsizetype         m_ipcDedupTotalBytes = 0;
     quint64           m_ipcEffectWatermark = 0;
     bool              m_inIpcCommand = false;
     quint64           m_ipcActiveCommandId = 0;
     QString           m_ipcActiveActorId;
     QString           m_ipcMintedPlayInstanceId;
+    struct IpcDedupGlobalRef {
+        QString dedupKey;
+        quint64 commandId = 0;
+        qint64 recordedAtMs = 0;
+    };
     struct IpcDedupEntry {
         quint64 commandId = 0;
         QByteArray payloadHash;
         qint64 recordedAtMs = 0;
+        qsizetype estimatedBytes = 0;
         QJsonObject reply;
+        std::list<IpcDedupGlobalRef>::iterator globalIt;
     };
     struct IpcActorDedupWindow {
         quint64 evictedFloorId = 0;
+        qint64 lastAccessMs = 0;
+        qsizetype totalBytes = 0;
+        std::list<QString>::iterator lruIt;
         QHash<quint64, IpcDedupEntry> entries;
         std::deque<quint64> order;
     };
+    void sweepExpiredIpcDedupEntries(qint64 nowMs);
+    void evictIpcDedupEntry(const QString &dedupKey, quint64 commandId, bool updateFloor);
+    void evictOldestIpcDedupActor();
+    void enforceIpcDedupBounds(qsizetype incomingBytes);
     struct IpcTrackedPlayInstance {
         quint64 commandId = 0;
         QString actorId;
@@ -839,6 +866,8 @@ private:
         QString errorMessage;
     };
     QHash<QString, IpcActorDedupWindow> m_ipcDedupWindows;
+    std::list<QString> m_ipcDedupActorLru;
+    std::list<IpcDedupGlobalRef> m_ipcDedupGlobalEntries;
     QHash<QString, IpcTrackedPlayInstance> m_ipcTrackedPlayInstances;
     QVector<IpcDeferredMilestone> m_ipcDeferredMilestones;
     QProcess         *m_featureIndexProcess = nullptr;

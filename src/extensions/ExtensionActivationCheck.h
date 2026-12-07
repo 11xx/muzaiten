@@ -43,6 +43,7 @@ private:
     QTimer *m_timer = nullptr;
     std::unique_ptr<QTemporaryDir> m_tempDir;
     QByteArray m_stdout;
+    qint64 m_processGroupId = 0;
     bool m_running = false;
     bool m_timedOut = false;
     bool m_stdoutOverflow = false;

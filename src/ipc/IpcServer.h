@@ -94,10 +94,12 @@ public:
     // thread, and the handler's return value is discarded. Replies to later
     // requests on the same connection wait for it. When `onDisconnect` is
     // given, it runs if the client disconnects before this request is answered.
-    // Outside a handler call it returns an empty Reply. When the client's
-    // pending deferred-reply budget is exhausted, marks the request backpressured
-    // and returns a safe no-op Reply.
+    // Outside a handler call, or when the client's pending deferred-reply
+    // budget is exhausted, returns an empty Reply. In the exhausted case the
+    // request is marked backpressured so onReadyRead emits client-backpressure
+    // and callers abort without executing side effects.
     Reply deferReply(DisconnectHandler onDisconnect = {});
+    bool isCurrentCallDeferralRefused() const;
     QObject *requester() const;
     const RequestContext *currentRequest() const;
     // Returns whether `requester` (from requester()) is still an open, live

@@ -79,8 +79,10 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
         const auto basis = args.value(QStringLiteral("basis")).toString();
         if (recording.size() > 128 || other.size() > 128 || basis.size() > 256)
             return error(CoreErrorCode::ResourceRefused, "Portable match request is too large");
+        auto reply = m_ipc->deferReply();
+        if (!reply) return error(CoreErrorCode::Busy, "Deferred IPC reply is unavailable");
         matchPortable(requester, {recording.toStdString(), other.toStdString(), basis.toStdString(),
-            args.value(QStringLiteral("withdraw")).toBool(), {}}, m_ipc->deferReply());
+            args.value(QStringLiteral("withdraw")).toBool(), {}}, std::move(reply));
         return {};
     }
 
@@ -108,7 +110,9 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
                 return error(CoreErrorCode::Rejected, "Invalid portable history selection");
             output.histories.push_back(value.toString().toStdString());
         }
-        exportPortable(requester, std::move(output), m_ipc->deferReply());
+        auto reply = m_ipc->deferReply();
+        if (!reply) return error(CoreErrorCode::Busy, "Deferred IPC reply is unavailable");
+        exportPortable(requester, std::move(output), std::move(reply));
         return {};
     }
 
@@ -182,6 +186,7 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
         return IpcSocket::portableError({CoreErrorCode::UnsafePath, refusal.what()});
     }
     auto reply = m_ipc->deferReply();
+    if (!reply) return error(CoreErrorCode::Busy, "Deferred IPC reply is unavailable");
     m_portableRequester.clear();
     importPortable(requester, std::move(input),
         [transfer = std::exchange(m_portableTransfer, {}), reply = std::move(reply)](auto result) mutable {

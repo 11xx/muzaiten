@@ -1090,9 +1090,12 @@ private slots:
         QCoreApplication::processEvents();
         QCOMPARE(session->coreSnapshotRefreshCount(), std::uint64_t{1});
 
-        // Now save a queue containing an extension service track and verify:
-        // (a) identical ServiceRoutingTable -> NO refresh
-        // (b) genuinely changed ServiceRoutingTable (extension enabled) -> DOES refresh!
+        // Now save a queue containing an extension service track hydrated under {[], Loading} and verify:
+        // (a) zero-extension transition {[], Loading} -> {[], Loaded} DOES refresh (observationOwnersReady changed!)
+        // (b) zero-extension transition {[], Loaded, checkingFingerprints=true} -> {[], Loaded, false} refreshes
+        // (c) identical {[], Loaded} -> {[], Loaded} does NOT refresh
+        // (d) genuinely changed ServiceRoutingTable (extension disabled / enabled) DOES refresh!
+        currentTable = emptyLoading;
         Track extTrack;
         extTrack.path = QStringLiteral("muzaiten-ext:example.ext/item-42");
         extTrack.title = QStringLiteral("Service Song");
@@ -1103,6 +1106,27 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(client.queueSnapshots().value(QStringLiteral("saved")).toArray().size(),
                                   fixture.savedQueueCount + 1, 5000);
         const auto countAfterExtSave = session->coreSnapshotRefreshCount();
+
+        // Transition {[], Loading} -> {[], Loaded} MUST refresh because observationOwnersReady() changed false -> true.
+        currentTable = emptyLoaded;
+        session->serviceRoutingChanged();
+        QTRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterExtSave + 1, 5000);
+
+        // Identical {[], Loaded} -> {[], Loaded} MUST NOT refresh again.
+        currentTable = ServiceRoutingTable::build({}, {}, ServiceRoutingTable::ConnectionStorage::Loaded, false);
+        session->serviceRoutingChanged();
+        QCoreApplication::processEvents();
+        QCOMPARE(session->coreSnapshotRefreshCount(), countAfterExtSave + 1);
+
+        // {[], Loaded, checkingFingerprints=true} -> {[], Loaded, checkingFingerprints=false} transitions readiness too.
+        currentTable = ServiceRoutingTable::build({}, {}, ServiceRoutingTable::ConnectionStorage::Loaded, true);
+        session->serviceRoutingChanged();
+        QTRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterExtSave + 2, 5000);
+        currentTable = emptyLoaded;
+        session->serviceRoutingChanged();
+        QTRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterExtSave + 3, 5000);
+
+        const auto countAfterReadiness = session->coreSnapshotRefreshCount();
 
         ExtensionRouteEntry disabledExt;
         disabledExt.id = QStringLiteral("example.ext");
@@ -1119,18 +1143,18 @@ private slots:
         // First transition from empty -> disabledExt is a real routing change -> refreshes once.
         currentTable = ServiceRoutingTable::build({disabledExt}, {}, ServiceRoutingTable::ConnectionStorage::Loaded, false);
         session->serviceRoutingChanged();
-        QTRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterExtSave + 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterReadiness + 1, 5000);
 
         // Identical ServiceRoutingTable copy -> NO refresh!
         currentTable = ServiceRoutingTable::build({disabledExt}, {}, ServiceRoutingTable::ConnectionStorage::Loaded, false);
         session->serviceRoutingChanged();
         QCoreApplication::processEvents();
-        QCOMPARE(session->coreSnapshotRefreshCount(), countAfterExtSave + 1);
+        QCOMPARE(session->coreSnapshotRefreshCount(), countAfterReadiness + 1);
 
         // Enabling the extension -> genuine effective routing change -> refreshes once!
         currentTable = ServiceRoutingTable::build({enabledExt}, {}, ServiceRoutingTable::ConnectionStorage::Loaded, false);
         session->serviceRoutingChanged();
-        QTRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterExtSave + 2, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(session->coreSnapshotRefreshCount(), countAfterReadiness + 2, 5000);
 
         // Restore real routing provider before shutdown.
         session->setServiceRoutingProvider([ext = core->extensionHost()] { return ext->serviceRouting(); });

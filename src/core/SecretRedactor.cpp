@@ -4,6 +4,8 @@
 #include <QSet>
 #include <QUrl>
 
+#include <atomic>
+#include <cctype>
 #include <utility>
 
 namespace muzaiten {
@@ -12,7 +14,6 @@ namespace {
 
 constexpr int kMaxJsonDepth = 32;
 constexpr qsizetype kMinSecretLength = 6;
-constexpr int kMaxRegisteredSecrets = 1024;
 
 QString normalizeKey(QStringView key)
 {
@@ -164,6 +165,7 @@ SecretRedactor::~SecretRedactor()
         wipeEntry(it.value());
     }
     m_secrets.clear();
+    m_handleToEntry.clear();
 }
 
 SecretRedactor &SecretRedactor::global()
@@ -179,6 +181,7 @@ void SecretRedactor::wipeBytes(QByteArray &bytes)
         for (qsizetype i = 0; i < bytes.size(); ++i) {
             ptr[i] = 0;
         }
+        std::atomic_signal_fence(std::memory_order_seq_cst);
     }
     bytes.clear();
 }
@@ -191,6 +194,7 @@ void SecretRedactor::wipeString(QString &text)
         for (qsizetype i = 0; i < byteCount; ++i) {
             ptr[i] = 0;
         }
+        std::atomic_signal_fence(std::memory_order_seq_cst);
     }
     text.clear();
 }
@@ -209,43 +213,70 @@ quint64 SecretRedactor::registerProtectedValue(QByteArrayView value)
     if (value.size() < kMinSecretLength) {
         return 0;
     }
-    const QByteArray copy = value.toByteArray();
-    if (copy.trimmed().size() < kMinSecretLength) {
+    qsizetype first = 0;
+    qsizetype last = value.size();
+    while (first < last && std::isspace(static_cast<unsigned char>(value[first])) != 0) {
+        ++first;
+    }
+    while (last > first && std::isspace(static_cast<unsigned char>(value[last - 1])) != 0) {
+        --last;
+    }
+    if (last - first < kMinSecretLength) {
         return 0;
     }
 
-    RegisteredSecret entry;
-    entry.raw = copy;
-    entry.utf8 = QString::fromUtf8(copy);
-    const QString encoded = QString::fromLatin1(QUrl::toPercentEncoding(entry.utf8));
-    if (encoded != entry.utf8 && encoded.size() >= kMinSecretLength) {
-        entry.percentEncoded = encoded;
+    {
+        std::scoped_lock lock(m_mutex);
+        for (auto it = m_secrets.begin(); it != m_secrets.end(); ++it) {
+            if (QByteArrayView(it.value().raw) == value) {
+                ++it.value().refCount;
+                const quint64 handle = ++m_nextHandle;
+                m_handleToEntry.insert(handle, it.key());
+                return handle;
+            }
+        }
     }
-    entry.base64 = QString::fromLatin1(copy.toBase64(QByteArray::OmitTrailingEquals));
-    const QString b64Url = QString::fromLatin1(copy.toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals));
+
+    RegisteredSecret entry;
+    entry.raw = value.toByteArray();
+    entry.utf8 = QString::fromUtf8(entry.raw);
+
+    QByteArray percentBytes = QUrl::toPercentEncoding(entry.utf8);
+    QString encoded = QString::fromLatin1(percentBytes);
+    wipeBytes(percentBytes);
+    if (encoded != entry.utf8 && encoded.size() >= kMinSecretLength) {
+        entry.percentEncoded = std::move(encoded);
+    } else {
+        wipeString(encoded);
+    }
+
+    QByteArray b64Bytes = entry.raw.toBase64(QByteArray::OmitTrailingEquals);
+    entry.base64 = QString::fromLatin1(b64Bytes);
+    wipeBytes(b64Bytes);
+
+    QByteArray b64UrlBytes = entry.raw.toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+    QString b64Url = QString::fromLatin1(b64UrlBytes);
+    wipeBytes(b64UrlBytes);
     if (b64Url != entry.base64) {
-        entry.base64Url = b64Url;
+        entry.base64Url = std::move(b64Url);
+    } else {
+        wipeString(b64Url);
     }
 
     std::scoped_lock lock(m_mutex);
-    if (m_secrets.size() >= kMaxRegisteredSecrets) {
-        // Evict the oldest handle to keep registry memory strictly bounded.
-        quint64 oldest = 0;
-        for (auto it = m_secrets.constBegin(); it != m_secrets.constEnd(); ++it) {
-            if (oldest == 0 || it.key() < oldest) {
-                oldest = it.key();
-            }
-        }
-        if (oldest != 0) {
-            auto victim = m_secrets.find(oldest);
-            if (victim != m_secrets.end()) {
-                wipeEntry(victim.value());
-                m_secrets.erase(victim);
-            }
+    for (auto it = m_secrets.begin(); it != m_secrets.end(); ++it) {
+        if (it.value().raw == entry.raw) {
+            wipeEntry(entry);
+            ++it.value().refCount;
+            const quint64 handle = ++m_nextHandle;
+            m_handleToEntry.insert(handle, it.key());
+            return handle;
         }
     }
+    const quint64 entryId = ++m_nextEntryId;
     const quint64 handle = ++m_nextHandle;
-    m_secrets.insert(handle, std::move(entry));
+    m_secrets.insert(entryId, std::move(entry));
+    m_handleToEntry.insert(handle, entryId);
     return handle;
 }
 
@@ -255,17 +286,26 @@ void SecretRedactor::unregisterProtectedValue(quint64 handle)
         return;
     }
     std::scoped_lock lock(m_mutex);
-    auto it = m_secrets.find(handle);
-    if (it != m_secrets.end()) {
-        wipeEntry(it.value());
-        m_secrets.erase(it);
+    auto handleIt = m_handleToEntry.find(handle);
+    if (handleIt == m_handleToEntry.end()) {
+        return;
+    }
+    const quint64 entryId = handleIt.value();
+    m_handleToEntry.erase(handleIt);
+    auto secretIt = m_secrets.find(entryId);
+    if (secretIt != m_secrets.end()) {
+        --secretIt.value().refCount;
+        if (secretIt.value().refCount <= 0) {
+            wipeEntry(secretIt.value());
+            m_secrets.erase(secretIt);
+        }
     }
 }
 
 int SecretRedactor::registeredCount() const
 {
     std::scoped_lock lock(m_mutex);
-    return static_cast<int>(m_secrets.size());
+    return static_cast<int>(m_handleToEntry.size());
 }
 
 bool SecretRedactor::isSensitiveKey(QStringView key)
@@ -385,10 +425,10 @@ QJsonValue SecretRedactor::redactValue(const QJsonValue &value, int depth) const
         return redactString(value.toString());
     }
     if (value.isObject()) {
-        return redactJson(value.toObject(), depth + 1);
+        return redactJson(value.toObject(), depth);
     }
     if (value.isArray()) {
-        return redactArray(value.toArray(), depth + 1);
+        return redactArray(value.toArray(), depth);
     }
     return value;
 }
@@ -403,11 +443,12 @@ QJsonObject SecretRedactor::redactJson(const QJsonObject &object, int depth) con
     for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
         const QString &key = it.key();
         const QString normalized = normalizeKey(key);
+        const QString safeKey = redactString(key);
         if (isSensitiveKey(key) || (protectedContainer && isProtectedContentField(normalized))) {
-            sanitized.insert(key, QStringLiteral("[redacted]"));
+            sanitized.insert(safeKey, QStringLiteral("[redacted]"));
             continue;
         }
-        sanitized.insert(key, redactValue(it.value(), depth + 1));
+        sanitized.insert(safeKey, redactValue(it.value(), depth + 1));
     }
     return sanitized;
 }

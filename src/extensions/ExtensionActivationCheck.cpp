@@ -132,6 +132,7 @@ void ExtensionActivationCheckRunner::start(const QString &executable, const Exte
     if (m_running) cancel();
     m_done = std::move(done);
     m_stdout.clear();
+    m_processGroupId = 0;
     m_timedOut = false;
     m_stdoutOverflow = false;
     m_canceled = false;
@@ -205,6 +206,10 @@ void ExtensionActivationCheckRunner::start(const QString &executable, const Exte
 
     connect(process, &QProcess::started, this, [this, process] {
         if (m_process != process) return;
+#ifdef Q_OS_UNIX
+        const qint64 pid = process->processId();
+        if (pid > 0) m_processGroupId = pid;
+#endif
         process->closeWriteChannel();
     });
     connect(process, &QProcess::readyReadStandardOutput, this, [this, process] {
@@ -232,6 +237,10 @@ void ExtensionActivationCheckRunner::start(const QString &executable, const Exte
         if (m_process != process || !m_running) return;
         const QByteArray remaining = process->readAllStandardOutput();
         (void)process->readAllStandardError();
+        // Terminate any surviving grandchildren in the child's process group
+        // before parsing output or tearing down the temporary directories.
+        killProcessGroup();
+        m_processGroupId = 0;
         if (!m_stdoutOverflow) {
             if (m_stdout.size() + remaining.size() > maxStdoutBytes) {
                 m_stdoutOverflow = true;
@@ -259,16 +268,26 @@ void ExtensionActivationCheckRunner::start(const QString &executable, const Exte
     const int effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : check.timeoutMs;
     m_timer->start(effectiveTimeoutMs);
     process->start();
+#ifdef Q_OS_UNIX
+    if (m_process == process) {
+        const qint64 pid = process->processId();
+        if (pid > 0) m_processGroupId = pid;
+    }
+#endif
 }
 
 void ExtensionActivationCheckRunner::killProcessGroup()
 {
-    if (!m_process || m_process->state() == QProcess::NotRunning) return;
 #ifdef Q_OS_UNIX
-    const qint64 pid = m_process->processId();
-    if (pid > 0) ::kill(-static_cast<pid_t>(pid), SIGKILL);
+    qint64 pgid = m_processGroupId;
+    if (pgid <= 0 && m_process) pgid = m_process->processId();
+    if (pgid > 0 && pgid != static_cast<qint64>(::getpid()) && pgid != static_cast<qint64>(::getpgrp())) {
+        ::kill(-static_cast<pid_t>(pgid), SIGKILL);
+    }
 #endif
-    m_process->kill();
+    if (m_process && m_process->state() != QProcess::NotRunning) {
+        m_process->kill();
+    }
 }
 
 void ExtensionActivationCheckRunner::cancel()
@@ -281,11 +300,13 @@ void ExtensionActivationCheckRunner::cancel()
         QProcess *process = m_process;
         m_process = nullptr;
         process->disconnect(this);
-        if (process->state() != QProcess::NotRunning) {
 #ifdef Q_OS_UNIX
-            const qint64 pid = process->processId();
-            if (pid > 0) ::kill(-static_cast<pid_t>(pid), SIGKILL);
+        const qint64 pgid = m_processGroupId > 0 ? m_processGroupId : process->processId();
+        if (pgid > 0 && pgid != static_cast<qint64>(::getpid()) && pgid != static_cast<qint64>(::getpgrp())) {
+            ::kill(-static_cast<pid_t>(pgid), SIGKILL);
+        }
 #endif
+        if (process->state() != QProcess::NotRunning) {
             process->kill();
             process->waitForFinished(250);
         }
@@ -297,7 +318,15 @@ void ExtensionActivationCheckRunner::cancel()
                     process, &QObject::deleteLater);
             process->kill();
         }
+    } else if (m_processGroupId > 0) {
+#ifdef Q_OS_UNIX
+        if (m_processGroupId != static_cast<qint64>(::getpid())
+            && m_processGroupId != static_cast<qint64>(::getpgrp())) {
+            ::kill(-static_cast<pid_t>(m_processGroupId), SIGKILL);
+        }
+#endif
     }
+    m_processGroupId = 0;
     m_stdout.clear();
     m_tempDir.reset();
     auto done = std::exchange(m_done, {});
@@ -310,6 +339,8 @@ void ExtensionActivationCheckRunner::complete(ExtensionActivationCheckResult res
 {
     m_timer->stop();
     m_running = false;
+    killProcessGroup();
+    m_processGroupId = 0;
     if (m_process) {
         QProcess *process = m_process;
         m_process = nullptr;

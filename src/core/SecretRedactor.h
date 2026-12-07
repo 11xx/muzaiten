@@ -72,6 +72,7 @@ private:
         QString percentEncoded;
         QString base64;
         QString base64Url;
+        int refCount = 1;
     };
 
     static void wipeBytes(QByteArray &bytes);
@@ -80,6 +81,8 @@ private:
 
     mutable std::mutex m_mutex;
     quint64 m_nextHandle = 0;
+    quint64 m_nextEntryId = 0;
+    QHash<quint64, quint64> m_handleToEntry;
     QHash<quint64, RegisteredSecret> m_secrets;
 };
 

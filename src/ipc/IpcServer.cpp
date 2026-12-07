@@ -172,7 +172,7 @@ IpcServer::Reply IpcServer::deferReply(DisconnectHandler onDisconnect)
     if (order->pendingDeferred >= m_limits.maxPendingDeferredReplies) {
         m_handlerCall->deferralRefused = true;
         ++m_stats.refusedDeferredReplies;
-        return [](const QJsonObject &) {};
+        return {};
     }
     m_handlerCall->deferred = true;
     ++order->pendingDeferred;
@@ -192,6 +192,11 @@ IpcServer::Reply IpcServer::deferReply(DisconnectHandler onDisconnect)
 QObject *IpcServer::requester() const
 {
     return m_handlerCall ? m_handlerCall->socket : nullptr;
+}
+
+bool IpcServer::isCurrentCallDeferralRefused() const
+{
+    return m_handlerCall != nullptr && m_handlerCall->deferralRefused;
 }
 
 const IpcServer::RequestContext *IpcServer::currentRequest() const
@@ -568,7 +573,7 @@ void IpcServer::evictSlowClient(QLocalSocket *socket, const QString &reason)
 
 void IpcServer::answer(QLocalSocket *socket, quint64 request, const QByteArray &reply)
 {
-    const auto order = m_replyOrder.find(socket);
+    auto order = m_replyOrder.find(socket);
     if (order == m_replyOrder.end() || request < order->nextReply || order->ready.contains(request)) {
         return;
     }
@@ -577,28 +582,62 @@ void IpcServer::answer(QLocalSocket *socket, quint64 request, const QByteArray &
     }
     order->disconnectHandlers.remove(request);
 
-    if (order->readyBytes + reply.size() > m_limits.maxReadyReplyBytes) {
-        evictSlowClient(socket, QStringLiteral("ready-reply-buffer-exceeded"));
-        return;
-    }
-    order->ready.insert(request, reply);
-    order->readyBytes += reply.size();
+    QPointer<QLocalSocket> guard(socket);
+    const auto writeHeadOfLine = [&](const QByteArray &chunk) -> bool {
+        // Admit the next head-of-line reply whenever the outbound socket buffer
+        // has no backlog that would push unread queued bytes over the cap; a
+        // single legitimate large reply on a healthy empty socket is allowed.
+        const qsizetype priorBytes = static_cast<qsizetype>(socket->bytesToWrite());
+        if (priorBytes > m_limits.maxOutboundBytes
+            || (priorBytes > 0 && priorBytes + chunk.size() > m_limits.maxOutboundBytes)) {
+            evictSlowClient(socket, QStringLiteral("outbound-buffer-exceeded"));
+            return false;
+        }
+        socket->write(chunk);
+        socket->flush();
+        if (guard.isNull() || !m_replyOrder.contains(socket)) {
+            return false;
+        }
+        return true;
+    };
 
     bool wrote = false;
+    if (request == order->nextReply) {
+        ++order->nextReply;
+        if (!writeHeadOfLine(reply)) {
+            return;
+        }
+        wrote = true;
+        order = m_replyOrder.find(socket);
+        if (order == m_replyOrder.end()) {
+            return;
+        }
+    } else {
+        // Enforce maxReadyReplyBytes strictly on out-of-order replies held
+        // behind an earlier pending deferred request.
+        if (order->readyBytes + reply.size() > m_limits.maxReadyReplyBytes) {
+            evictSlowClient(socket, QStringLiteral("ready-reply-buffer-exceeded"));
+            return;
+        }
+        order->ready.insert(request, reply);
+        order->readyBytes += reply.size();
+    }
+
     while (order->ready.contains(order->nextReply)) {
         const QByteArray chunk = order->ready.take(order->nextReply);
         order->readyBytes = std::max<qsizetype>(0, order->readyBytes - chunk.size());
         ++order->nextReply;
 
-        if (static_cast<qsizetype>(socket->bytesToWrite()) + chunk.size() > m_limits.maxOutboundBytes) {
-            evictSlowClient(socket, QStringLiteral("outbound-buffer-exceeded"));
+        if (!writeHeadOfLine(chunk)) {
             return;
         }
-        socket->write(chunk);
         wrote = true;
+        order = m_replyOrder.find(socket);
+        if (order == m_replyOrder.end()) {
+            return;
+        }
     }
     if (wrote) {
-        socket->flush();
         if (auto clientIt = m_clients.find(socket); clientIt != m_clients.end()) {
             const qsizetype queuedAfter = static_cast<qsizetype>(socket->bytesToWrite()) + order->readyBytes;
             clientIt->peakOutboundBytes = std::max(clientIt->peakOutboundBytes, queuedAfter);

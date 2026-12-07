@@ -245,8 +245,12 @@ public:
         });
         if (state->reply) {
             m_state = std::move(state);
+        } else if (ipc->isCurrentCallDeferralRefused()) {
+            m_refused = true;
         }
     }
+
+    bool refusedDeferral() const { return m_refused; }
 
     AppCore::RadioStartHooks hooks() const
     {
@@ -393,6 +397,7 @@ private:
     std::shared_ptr<State> m_state;
     QString m_key;
     int m_deadlineMs = kDefaultDeferredRadioTimeoutMs;
+    bool m_refused = false;
 };
 
 // Radio settings defaults/limits (plans/music-recommendation-plan.md, "Batch
@@ -1504,6 +1509,9 @@ void AppCore::bumpIpcIncarnation()
 {
     ++m_ipcIncarnation;
     m_ipcDedupWindows.clear();
+    m_ipcDedupActorLru.clear();
+    m_ipcDedupGlobalEntries.clear();
+    m_ipcDedupTotalBytes = 0;
 }
 
 void AppCore::setIpcClock(std::function<qint64()> clock)
@@ -1515,6 +1523,99 @@ void AppCore::setIpcDedupPolicy(qint64 windowMs, int maxEntriesPerActor)
 {
     m_ipcDedupWindowMs = windowMs;
     m_ipcDedupMaxEntries = std::max(1, maxEntriesPerActor);
+}
+
+void AppCore::setIpcDedupBounds(int maxActors, qsizetype maxTotalBytes)
+{
+    m_ipcDedupMaxActors = std::max(1, maxActors);
+    m_ipcDedupMaxTotalBytes = std::max<qsizetype>(1024, maxTotalBytes);
+    enforceIpcDedupBounds(0);
+}
+
+AppCore::IpcDedupStats AppCore::ipcDedupStats() const
+{
+    return {
+        static_cast<int>(m_ipcDedupWindows.size()),
+        static_cast<int>(m_ipcDedupGlobalEntries.size()),
+        m_ipcDedupTotalBytes,
+        m_ipcDedupMaxActors,
+        m_ipcDedupMaxTotalBytes,
+    };
+}
+
+void AppCore::evictIpcDedupEntry(const QString &dedupKey, quint64 commandId, bool updateFloor)
+{
+    auto windowIt = m_ipcDedupWindows.find(dedupKey);
+    if (windowIt == m_ipcDedupWindows.end()) {
+        return;
+    }
+    auto entryIt = windowIt->entries.find(commandId);
+    if (entryIt == windowIt->entries.end()) {
+        return;
+    }
+    m_ipcDedupGlobalEntries.erase(entryIt->globalIt);
+    const qsizetype bytes = entryIt->estimatedBytes;
+    windowIt->totalBytes = std::max<qsizetype>(0, windowIt->totalBytes - bytes);
+    m_ipcDedupTotalBytes = std::max<qsizetype>(0, m_ipcDedupTotalBytes - bytes);
+    if (updateFloor) {
+        windowIt->evictedFloorId = std::max(windowIt->evictedFloorId, commandId);
+    }
+    windowIt->entries.erase(entryIt);
+    while (!windowIt->order.empty() && !windowIt->entries.contains(windowIt->order.front())) {
+        windowIt->order.pop_front();
+    }
+}
+
+void AppCore::sweepExpiredIpcDedupEntries(qint64 nowMs)
+{
+    if (m_ipcDedupWindowMs < 0) {
+        return;
+    }
+    while (!m_ipcDedupGlobalEntries.empty()) {
+        const IpcDedupGlobalRef front = m_ipcDedupGlobalEntries.front();
+        if (nowMs - front.recordedAtMs <= m_ipcDedupWindowMs) {
+            break;
+        }
+        const auto sizeBefore = m_ipcDedupGlobalEntries.size();
+        evictIpcDedupEntry(front.dedupKey, front.commandId, /*updateFloor=*/true);
+        if (m_ipcDedupGlobalEntries.size() == sizeBefore) {
+            m_ipcDedupGlobalEntries.pop_front();
+        }
+    }
+}
+
+void AppCore::evictOldestIpcDedupActor()
+{
+    if (m_ipcDedupActorLru.empty()) {
+        return;
+    }
+    const QString victimKey = m_ipcDedupActorLru.back();
+    m_ipcDedupActorLru.pop_back();
+    auto victimIt = m_ipcDedupWindows.find(victimKey);
+    if (victimIt == m_ipcDedupWindows.end()) {
+        return;
+    }
+    for (auto it = victimIt->entries.begin(); it != victimIt->entries.end(); ++it) {
+        m_ipcDedupGlobalEntries.erase(it->globalIt);
+    }
+    m_ipcDedupTotalBytes = std::max<qsizetype>(0, m_ipcDedupTotalBytes - victimIt->totalBytes);
+    m_ipcDedupWindows.erase(victimIt);
+}
+
+void AppCore::enforceIpcDedupBounds(qsizetype incomingBytes)
+{
+    while (static_cast<int>(m_ipcDedupWindows.size()) > m_ipcDedupMaxActors && !m_ipcDedupActorLru.empty()) {
+        evictOldestIpcDedupActor();
+    }
+    while (!m_ipcDedupGlobalEntries.empty()
+           && m_ipcDedupTotalBytes + incomingBytes > m_ipcDedupMaxTotalBytes) {
+        const IpcDedupGlobalRef front = m_ipcDedupGlobalEntries.front();
+        const auto sizeBefore = m_ipcDedupGlobalEntries.size();
+        evictIpcDedupEntry(front.dedupKey, front.commandId, /*updateFloor=*/true);
+        if (m_ipcDedupGlobalEntries.size() == sizeBefore) {
+            m_ipcDedupGlobalEntries.pop_front();
+        }
+    }
 }
 
 qint64 AppCore::ipcNowMs() const
@@ -1621,6 +1722,13 @@ QJsonObject AppCore::ipcDiagnosticStatus() const
         {QStringLiteral("queue_revision"), static_cast<qint64>(m_player ? m_player->queueRevision() : 0)},
         {QStringLiteral("status"), ipcStatus()},
         {QStringLiteral("ipc"), ipcDiag},
+        {QStringLiteral("dedup_cache"), QJsonObject{
+            {QStringLiteral("tracked_actors"), static_cast<int>(m_ipcDedupWindows.size())},
+            {QStringLiteral("total_entries"), static_cast<int>(m_ipcDedupGlobalEntries.size())},
+            {QStringLiteral("total_bytes"), static_cast<qint64>(m_ipcDedupTotalBytes)},
+            {QStringLiteral("max_actors"), m_ipcDedupMaxActors},
+            {QStringLiteral("max_total_bytes"), static_cast<qint64>(m_ipcDedupMaxTotalBytes)},
+        }},
         {QStringLiteral("external_pins"), pins},
         {QStringLiteral("timing"), QJsonObject{
             {QStringLiteral("startup"), TimingHistory::instance().timeline()},
@@ -7852,42 +7960,37 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         return out;
     }
 
-    // I8: Bounded per-(actor, generation) command idempotency and expiry window.
+    // I8: Globally bounded per-(actor, generation) command idempotency and expiry window.
+    // Read-only and session-handshake commands bypass the mutating reply dedup cache.
+    const auto category = muzaiten::ipc::classifyRuntimeCommand(command, args);
+    const bool isReadOnly = category == muzaiten::ipc::CommandCategory::SessionHandshake
+        || category == muzaiten::ipc::CommandCategory::SemanticRead
+        || category == muzaiten::ipc::CommandCategory::DiagnosticRead;
     const qint64 nowMs = ipcNowMs();
     const bool hasCommandId = effectiveCommandId != 0;
+    const bool useDedup = hasCommandId && !isReadOnly;
     QString dedupKey;
     QByteArray payloadHash;
-    if (hasCommandId) {
+    if (useDedup) {
+        sweepExpiredIpcDedupEntries(nowMs);
         dedupKey = effectiveActor + QLatin1Char('\x1f') + hostGen;
         payloadHash = req ? req->canonicalPayloadHash : QByteArray{};
-        auto &window = m_ipcDedupWindows[dedupKey];
-        while (!window.order.empty()) {
-            const quint64 oldestId = window.order.front();
-            const auto it = window.entries.find(oldestId);
-            if (it == window.entries.end()) {
-                window.order.pop_front();
-                continue;
+        if (auto windowIt = m_ipcDedupWindows.find(dedupKey); windowIt != m_ipcDedupWindows.end()) {
+            m_ipcDedupActorLru.splice(m_ipcDedupActorLru.begin(), m_ipcDedupActorLru, windowIt->lruIt);
+            windowIt->lastAccessMs = nowMs;
+            if (const auto it = windowIt->entries.constFind(effectiveCommandId); it != windowIt->entries.cend()) {
+                if (it->payloadHash != payloadHash) {
+                    return codedError(QStringLiteral("idempotency-conflict"),
+                                      QStringLiteral("Command ID was reused with a different payload"));
+                }
+                QJsonObject replay = it->reply;
+                replay.insert(QStringLiteral("deduplicated"), true);
+                return replay;
             }
-            if (m_ipcDedupWindowMs >= 0 && nowMs - it->recordedAtMs > m_ipcDedupWindowMs) {
-                window.evictedFloorId = std::max(window.evictedFloorId, oldestId);
-                window.entries.erase(it);
-                window.order.pop_front();
-            } else {
-                break;
+            if (effectiveCommandId <= windowIt->evictedFloorId) {
+                return codedError(QStringLiteral("expired"),
+                                  QStringLiteral("Command ID fell outside the deduplication window"));
             }
-        }
-        if (const auto it = window.entries.constFind(effectiveCommandId); it != window.entries.cend()) {
-            if (it->payloadHash != payloadHash) {
-                return codedError(QStringLiteral("idempotency-conflict"),
-                                  QStringLiteral("Command ID was reused with a different payload"));
-            }
-            QJsonObject replay = it->reply;
-            replay.insert(QStringLiteral("deduplicated"), true);
-            return replay;
-        }
-        if (effectiveCommandId <= window.evictedFloorId) {
-            return codedError(QStringLiteral("expired"),
-                              QStringLiteral("Command ID fell outside the deduplication window"));
         }
     }
 
@@ -7899,7 +8002,6 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
 
     const quint64 atEpoch = m_ipcEffectWatermark;
     const quint64 queueRevBefore = m_player ? m_player->queueRevision() : 0;
-    const auto category = muzaiten::ipc::classifyRuntimeCommand(command, args);
 
     m_inIpcCommand = true;
     m_ipcActiveCommandId = effectiveCommandId;
@@ -7913,6 +8015,10 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
     });
 
     QJsonObject reply = dispatchIpcCommand(command, args, effectiveActor, effectiveCommandId);
+    if (m_ipc && m_ipc->isCurrentCallDeferralRefused()) {
+        // IpcServer::onReadyRead answers client-backpressure; leave dedup and watermarks untouched.
+        return {};
+    }
     if (reply.isEmpty()) {
         // Deferred reply owned by m_ipc->deferReply().
         return {};
@@ -7974,16 +8080,43 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         }
     }
 
-    if (hasCommandId) {
-        auto &window = m_ipcDedupWindows[dedupKey];
-        window.entries.insert(effectiveCommandId, {effectiveCommandId, payloadHash, nowMs, reply});
-        window.order.push_back(effectiveCommandId);
-        const int cap = std::max(1, m_ipcDedupMaxEntries);
-        while (window.entries.size() > cap && !window.order.empty()) {
-            const quint64 oldestId = window.order.front();
-            window.order.pop_front();
-            if (window.entries.remove(oldestId) > 0) {
-                window.evictedFloorId = std::max(window.evictedFloorId, oldestId);
+    if (useDedup) {
+        const qsizetype entryBytes = QJsonDocument(reply).toJson(QJsonDocument::Compact).size()
+            + payloadHash.size() + static_cast<qsizetype>(sizeof(IpcDedupEntry));
+        auto windowIt = m_ipcDedupWindows.find(dedupKey);
+        if (windowIt == m_ipcDedupWindows.end()) {
+            while (static_cast<int>(m_ipcDedupWindows.size()) >= m_ipcDedupMaxActors && !m_ipcDedupActorLru.empty()) {
+                evictOldestIpcDedupActor();
+            }
+            m_ipcDedupActorLru.push_front(dedupKey);
+            IpcActorDedupWindow newWindow;
+            newWindow.lastAccessMs = nowMs;
+            newWindow.lruIt = m_ipcDedupActorLru.begin();
+            windowIt = m_ipcDedupWindows.insert(dedupKey, std::move(newWindow));
+        } else {
+            m_ipcDedupActorLru.splice(m_ipcDedupActorLru.begin(), m_ipcDedupActorLru, windowIt->lruIt);
+            windowIt->lastAccessMs = nowMs;
+        }
+        if (entryBytes <= m_ipcDedupMaxTotalBytes) {
+            if (windowIt->entries.contains(effectiveCommandId)) {
+                evictIpcDedupEntry(dedupKey, effectiveCommandId, /*updateFloor=*/false);
+            }
+            enforceIpcDedupBounds(entryBytes);
+            windowIt = m_ipcDedupWindows.find(dedupKey);
+            if (windowIt != m_ipcDedupWindows.end()) {
+                m_ipcDedupGlobalEntries.push_back({dedupKey, effectiveCommandId, nowMs});
+                const auto globalIt = std::prev(m_ipcDedupGlobalEntries.end());
+                windowIt->entries.insert(effectiveCommandId,
+                                         {effectiveCommandId, payloadHash, nowMs, entryBytes, reply, globalIt});
+                windowIt->order.push_back(effectiveCommandId);
+                windowIt->totalBytes += entryBytes;
+                m_ipcDedupTotalBytes += entryBytes;
+                const int cap = std::max(1, m_ipcDedupMaxEntries);
+                while (windowIt->entries.size() > cap && !windowIt->order.empty()) {
+                    const quint64 oldestId = windowIt->order.front();
+                    windowIt->order.pop_front();
+                    evictIpcDedupEntry(dedupKey, oldestId, /*updateFloor=*/true);
+                }
             }
         }
     }
@@ -8675,6 +8808,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         }
         if (m_selectedHistory) {
             auto reply = m_ipc->deferReply();
+            if (!reply) return error(QStringLiteral("Deferred IPC reply is unavailable"));
             const auto revision = args.value(QStringLiteral("revision")).toInteger(-1);
             std::function<bool()> stillCurrent;
             if (revision >= 0)
@@ -8766,6 +8900,10 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         const QString unavailable = QStringLiteral("unavailable-taste-seed");
         DeferredRadioReply reply(this, m_ipc, QStringLiteral("radio"), unavailable,
                                  cancelDeferredRadio, timeoutMs);
+        if (reply.refusedDeferral()) {
+            return error(QStringLiteral("Too many pending deferred replies on this connection"),
+                         QStringLiteral("client-backpressure"));
+        }
         switch (startTasteRadio(name, reply.hooks())) {
         case TasteRadioStart::Started:
             return reply.accepted(m_radioStartPreparationId);
@@ -8805,6 +8943,10 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         }
         DeferredRadioReply reply(this, m_ipc, QStringLiteral("radio"), QStringLiteral("unknown-artist"),
                                  cancelDeferredRadio, timeoutMs);
+        if (reply.refusedDeferral()) {
+            return error(QStringLiteral("Too many pending deferred replies on this connection"),
+                         QStringLiteral("client-backpressure"));
+        }
         return startArtistRadio(artist, reply.hooks())
             ? reply.accepted(m_radioStartPreparationId)
             : reply.refused(QStringLiteral("unknown-artist"));
@@ -8821,6 +8963,10 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         }
         DeferredRadioReply reply(this, m_ipc, QStringLiteral("mix"), QStringLiteral("empty-pool"),
                                  cancelDeferredRadio, timeoutMs);
+        if (reply.refusedDeferral()) {
+            return error(QStringLiteral("Too many pending deferred replies on this connection"),
+                         QStringLiteral("client-backpressure"));
+        }
         return startMix(mode, reply.hooks())
             ? reply.accepted(m_radioStartPreparationId)
             : reply.refused(QStringLiteral("empty-pool"));

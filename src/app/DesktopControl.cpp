@@ -135,6 +135,10 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
         auto *timer = new QTimer(m_server.requester());
         timer->setInterval(25);
         const auto reply = m_server.deferReply([timer] { timer->deleteLater(); });
+        if (!reply) {
+            timer->deleteLater();
+            return error(u"Deferred IPC reply is unavailable"_s);
+        }
         auto *deadline = new QTimer(timer);
         deadline->setSingleShot(true);
         auto sent = std::make_shared<bool>(false);
@@ -170,6 +174,7 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
         if (args.value(u"wait"_s).toBool()) {
             auto *client = m_server.requester();
             const auto reply = m_server.deferReply();
+            if (!reply) return error(u"Deferred IPC reply is unavailable"_s);
             connect(this, &DesktopControl::finished, client, [reply](int code) {
                 reply({{u"exit_code"_s, code}, {u"pid"_s, QCoreApplication::applicationPid()}});
             });
@@ -214,6 +219,10 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
     timer->setTimerType(Qt::PreciseTimer);
     timer->setSingleShot(true);
     const auto reply = m_server.deferReply([timer] { timer->deleteLater(); });
+    if (!reply) {
+        timer->deleteLater();
+        return error(u"Deferred IPC reply is unavailable"_s);
+    }
     const auto finish = [timer, reply](QJsonObject result) {
         if (!timer->isActive()) return;
         timer->stop();

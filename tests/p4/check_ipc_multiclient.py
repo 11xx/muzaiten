@@ -492,6 +492,39 @@ def main() -> int:
                     slow_proc = None
                     rss_after_kib = read_rss_kib(server_pid)
 
+                    # 4b. Large legitimate queue (>256 KiB reply at default production limits) must NOT evict healthy clients!
+                    evicted_before_large = int(diag.request({"command": "diagnostic-status"})["ipc"]["evicted_slow_clients"])
+                    for batch_idx in range(20):
+                        batch_tracks = [
+                            {
+                                "path": str(wav_b),
+                                "title": f"LargeQueue-{batch_idx:02d}-{j:03d}",
+                                "artist": "ScaleArtist",
+                                "duration_ms": 8000,
+                            }
+                            for j in range(100)
+                        ]
+                        assert healthy.request({
+                            "command": "queue-append",
+                            "args": {"tracks": batch_tracks},
+                        })["ok"]
+                    healthy.raw_lines.clear()
+                    large_q = healthy.request({"command": "queue"}, timeout=10.0)
+                    assert large_q.get("ok"), large_q
+                    assert len(large_q["tracks"]) >= 2100, len(large_q["tracks"])
+                    large_q_bytes = len(healthy.raw_lines[-1])
+                    assert large_q_bytes > max_outbound, (large_q_bytes, max_outbound)
+
+                    healthy.raw_lines.clear()
+                    large_sync = healthy.request({"command": "sync"}, timeout=10.0)
+                    assert large_sync.get("ok") and large_sync.get("rebased") is True, large_sync
+                    assert len(large_sync["tracks"]) >= 2100, len(large_sync["tracks"])
+                    large_sync_bytes = len(healthy.raw_lines[-1])
+                    assert large_sync_bytes > max_outbound, (large_sync_bytes, max_outbound)
+
+                    evicted_after_large = int(diag.request({"command": "diagnostic-status"})["ipc"]["evicted_slow_clients"])
+                    assert evicted_after_large == evicted_before_large, (evicted_before_large, evicted_after_large)
+
                 # 5. Multi-client reconnect undo isolation (I12) & dedup / payload-mismatch (I8).
                 with UnixJsonClient(str(runtime_sock), timeout=5.0) as reset_cli:
                     assert reset_cli.request({"command": "queue-clear"})["ok"]

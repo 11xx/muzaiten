@@ -470,6 +470,12 @@ void ExtensionActivationCheckTest::runnerProtocolAndIsolation()
         "    echo $! > \"$2\"\n"
         "    wait\n"
         "    ;;\n"
+        "  stray_child)\n"
+        "    sleep 30 >/dev/null 2>&1 </dev/null &\n"
+        "    echo $! > \"$2\"\n"
+        "    printf '{\"v\":1,\"status\":\"ok\",\"reason\":\"ok\"}\\n'\n"
+        "    exit 0\n"
+        "    ;;\n"
         "esac\n"), true));
 
     auto runCheck = [&](const QStringList &args, int timeoutOverrideMs = 0) -> std::optional<ExtensionActivationCheckResult> {
@@ -531,6 +537,28 @@ void ExtensionActivationCheckTest::runnerProtocolAndIsolation()
         QVERIFY(res.has_value());
         QCOMPARE(res->outcome, ExtensionActivationCheckResult::Outcome::Failed);
         QCOMPARE(res->rollbackReason, u"self_check_timeout"_s);
+        QFile f(pidFile);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        bool ok = false;
+        const pid_t grandchild = static_cast<pid_t>(QString::fromUtf8(f.readAll()).trimmed().toLongLong(&ok));
+        QVERIFY(ok && grandchild > 0);
+        bool dead = false;
+        for (int attempt = 0; attempt < 250; ++attempt) {
+            if (::kill(grandchild, 0) != 0 && errno == ESRCH) {
+                dead = true;
+                break;
+            }
+            ::usleep(2000);
+        }
+        QVERIFY(dead);
+    }
+
+    // Normal exit also kills the child process group so stray background grandchildren cannot linger.
+    {
+        const QString pidFile = dir.filePath(u"stray-child.pid"_s);
+        const auto res = runCheck({u"stray_child"_s, pidFile});
+        QVERIFY(res.has_value());
+        QCOMPARE(res->outcome, ExtensionActivationCheckResult::Outcome::Passed);
         QFile f(pidFile);
         QVERIFY(f.open(QIODevice::ReadOnly));
         bool ok = false;
