@@ -48,6 +48,10 @@ int PlayerClient::queueIndex() const { return m_client.snapshot().queue.currentI
 int PlayerClient::playNextInsertIndex() const { return m_client.snapshot().queue.playNextInsertIndex; }
 QString PlayerClient::currentOccurrenceId() const { return m_client.snapshot().queue.currentOccurrenceId; }
 QString PlayerClient::playNextBoundaryOccurrenceId() const { return m_client.snapshot().queue.playNextBoundaryOccurrenceId; }
+muzaiten::PlayInstanceId PlayerClient::playInstanceId() const { return m_client.snapshot().playInstanceId; }
+muzaiten::PlayInstanceState PlayerClient::playInstanceState() const { return m_client.snapshot().playInstanceState; }
+muzaiten::TimebaseSnapshot PlayerClient::timebase() const { return m_client.snapshot().timebase; }
+std::optional<muzaiten::RuntimePrompt> PlayerClient::activePrompt() const { return m_client.snapshot().activePrompt; }
 Async::Revision PlayerClient::playlistRevision() const { return m_client.snapshot().queue.playlistRevision; }
 Async::Revision PlayerClient::playlistDiffRevision() const { return m_client.snapshot().queue.playlistDiffRevision; }
 const Track &PlayerClient::currentTrack() const { return m_client.snapshot().currentTrack; }
@@ -88,6 +92,35 @@ void PlayerClient::previous() { m_client.post(CoreCommand{.kind = CoreCommand::K
 void PlayerClient::togglePlayPause() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::TogglePlayPause}); }
 void PlayerClient::play() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::Play}); }
 void PlayerClient::stop() { m_client.post(CoreCommand{.kind = CoreCommand::Kind::Stop}); }
+Async::RequestId PlayerClient::pauseInstance(const QString &playInstanceId, bool global)
+{
+    CoreCommand cmd{.kind = CoreCommand::Kind::Pause};
+    cmd.expectedPlayInstanceId = playInstanceId;
+    cmd.globalTransport = global;
+    return m_client.post(std::move(cmd));
+}
+Async::RequestId PlayerClient::nextFromInstance(const QString &playInstanceId, bool global)
+{
+    CoreCommand cmd{.kind = CoreCommand::Kind::Next};
+    cmd.expectedPlayInstanceId = playInstanceId;
+    cmd.globalTransport = global;
+    return m_client.post(std::move(cmd));
+}
+Async::RequestId PlayerClient::seekInstance(qint64 positionMs, const QString &playInstanceId, bool global)
+{
+    CoreCommand cmd{.kind = CoreCommand::Kind::Seek};
+    cmd.number = positionMs;
+    cmd.expectedPlayInstanceId = playInstanceId;
+    cmd.globalTransport = global;
+    return m_client.post(std::move(cmd));
+}
+Async::RequestId PlayerClient::resolveDsdTakeoverPrompt(quint64 requestId, bool accepted)
+{
+    CoreCommand cmd{.kind = CoreCommand::Kind::ResolveDsdTakeover};
+    cmd.number = static_cast<qint64>(requestId);
+    cmd.flag = accepted;
+    return m_client.post(std::move(cmd));
+}
 void PlayerClient::seekRelative(qint64 offset) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SeekRelative, .number = offset}); }
 void PlayerClient::setVolume(double volume) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetVolume, .real = volume}); }
 void PlayerClient::setRepeatMode(RepeatMode mode) { m_client.post(CoreCommand{.kind = CoreCommand::Kind::SetRepeatMode, .number = static_cast<int>(mode)}); }
@@ -276,6 +309,7 @@ CoreClient::CoreClient(RuntimeHost &host, QString actorId, QObject *parent)
     connect(&host, &RuntimeHost::stopped, this, [this] { m_ready = false; });
     connect(&host, &RuntimeHost::snapshotChanged, this, &CoreClient::acceptSnapshot);
     connect(&host, &RuntimeHost::commandFinished, this, &CoreClient::commandFinished);
+    connect(&host, &RuntimeHost::commandMilestone, this, &CoreClient::commandMilestone);
     connect(&host, &RuntimeHost::notice, this, &CoreClient::notice);
     connect(&host, &RuntimeHost::showWindowRequested, this, &CoreClient::showWindowRequested);
     connect(&host, &RuntimeHost::releaseWindowRequested, this, &CoreClient::releaseWindowRequested);
@@ -338,6 +372,48 @@ CoreClient::CoreClient(RuntimeHost &host, QString actorId, QObject *parent)
     connect(&host, &RuntimeHost::featureIndexMaintenanceFinished, this, &CoreClient::featureIndexMaintenanceFinished);
 }
 
+CommandAdmission CoreClient::submit(CoreCommand command)
+{
+    using Kind = CoreCommand::Kind;
+    switch (command.kind) {
+    case Kind::Play: case Kind::Pause: case Kind::TogglePlayPause: case Kind::Stop:
+    case Kind::Next: case Kind::Previous: case Kind::Seek: case Kind::SeekRelative:
+    case Kind::AppendAndPlay:
+    case Kind::ClearAll: case Kind::ResetQueue: case Kind::ReplaceAndPlay:
+    case Kind::ReplaceQueueAbsolute:
+    case Kind::StartRadio: case Kind::StartArtistRadio: case Kind::StartTasteRadio: case Kind::StartMix:
+        emit playbackIntentChanged();
+        break;
+    case Kind::PlayAt:
+        if (command.userInitiated) emit playbackIntentChanged();
+        break;
+    case Kind::PlayTracksNext:
+        if (m_snapshot.queue.currentIndex < 0 && !command.tracks.isEmpty()) emit playbackIntentChanged();
+        break;
+    default:
+        break;
+    }
+    if (command.envelope.actorId.isEmpty()) {
+        command.envelope.actorId = m_actorId;
+    }
+    if (!command.envelope.accessTier.has_value()) {
+        command.envelope.accessTier = m_accessTier;
+    }
+    if (m_autoStampGeneration && command.storeGeneration.isEmpty() && command.envelope.storeGeneration.isEmpty()) {
+        QString gen = m_environment.storeGeneration;
+        if (gen.isEmpty() && m_host) gen = m_host->storeGeneration();
+        command.storeGeneration = gen;
+        command.envelope.storeGeneration = gen;
+    }
+    const auto request = ++m_nextRequest;
+    if (!m_host) {
+        const quint64 cmdId = command.envelope.commandId != 0 ? command.envelope.commandId : request;
+        return {CommandAdmission::Status::Refused, request, cmdId, 0, 0, command.envelope.actorId, {},
+                {QStringLiteral("runtime_gone"), QStringLiteral("Runtime is unavailable")}, false};
+    }
+    return m_host->admitCommand(request, std::move(command));
+}
+
 Async::RequestId CoreClient::post(CoreCommand command)
 {
     using Kind = CoreCommand::Kind;
@@ -361,6 +437,9 @@ Async::RequestId CoreClient::post(CoreCommand command)
     }
     if (command.envelope.actorId.isEmpty()) {
         command.envelope.actorId = m_actorId;
+    }
+    if (!command.envelope.accessTier.has_value()) {
+        command.envelope.accessTier = m_accessTier;
     }
     if (m_autoStampGeneration && command.storeGeneration.isEmpty() && command.envelope.storeGeneration.isEmpty()) {
         QString gen = m_environment.storeGeneration;
@@ -913,6 +992,7 @@ void CoreClient::quit() { post(CoreCommand{.kind = CoreCommand::Kind::Quit}); }
 
 void CoreClient::acceptSnapshot(PlayerSnapshot snapshot)
 {
+    if (!m_stateSubscribed) return;
     if (snapshot.revision < m_snapshot.revision) return;
     const PlayerSnapshot old = std::move(m_snapshot);
     m_snapshot = std::move(snapshot);

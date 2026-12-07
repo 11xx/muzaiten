@@ -831,15 +831,22 @@ private slots:
         auto windowOwner = runtime.makeWindow();
         auto &window = *windowOwner;
         auto *output = core.outputController();
+        qint64 fakeNowMs = 5000;
+        output->setClock([&fakeNowMs] { return fakeNowMs; });
         output->initializeProfile(directProfile(QStringLiteral("alsa_card.a"), QStringLiteral("hw:3")));
         output->showDsdTakeoverPrompt(Track{}, QStringLiteral("hw:3"));
         QVERIFY(runtime.drain());
         const int reads = graph.dumps;
-        for (int tick = 0; tick < 3; ++tick)
-            QVERIFY(QMetaObject::invokeMethod(&output->m_promptTimer, "timeout", Qt::DirectConnection));
+        QSignalSpy promptUpdates(output, &OutputController::takeoverPromptChanged);
+        for (int tick = 0; tick < 3; ++tick) {
+            fakeNowMs += 1000;
+            QVERIFY(!output->pollPromptDeadline());
+        }
         QVERIFY(runtime.drain());
         QCOMPARE(graph.dumps, reads);
-        QCOMPARE(runtime.client()->snapshot().takeoverSecondsRemaining, 7);
+        QCOMPARE(promptUpdates.size(), 0);
+        QCOMPARE(output->takeoverSecondsRemaining(), 7);
+        QCOMPARE(output->takeoverDeadlineMonotonicMs(), qint64{15000});
         QVERIFY(window.statusBar()->currentMessage().startsWith(QStringLiteral("DSD needs Card A.")));
         window.resolveDsdTakeoverPrompt(false);
         QVERIFY(runtime.drain());

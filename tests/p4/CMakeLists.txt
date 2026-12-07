@@ -53,9 +53,20 @@ target_link_libraries(test_p4_projections_and_cuts PRIVATE
 target_compile_features(test_p4_projections_and_cuts PRIVATE cxx_std_26)
 add_test(NAME test_p4_projections_and_cuts COMMAND test_p4_projections_and_cuts)
 
+# Stage 2: Playback admission, play_instance lifecycle, gapless, milestones & prompts
+add_executable(test_p4_playback_instance test_p4_playback_instance.cpp)
+target_link_libraries(test_p4_playback_instance PRIVATE
+    muzaiten_p4_harness
+    muzaiten_test_offscreen
+    Qt6::Test
+)
+target_compile_features(test_p4_playback_instance PRIVATE cxx_std_26)
+add_test(NAME test_p4_playback_instance COMMAND test_p4_playback_instance)
+
 set_tests_properties(
     test_p4_core_undo
     test_p4_projections_and_cuts
+    test_p4_playback_instance
     PROPERTIES
         LABELS p4-contract
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORMTHEME="

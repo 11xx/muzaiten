@@ -23,6 +23,7 @@
 #include <QDateTime>
 #include <QHash>
 #include <QMetaObject>
+#include <QScopeGuard>
 #include <QThread>
 #include <QTimer>
 #include <atomic>
@@ -37,11 +38,21 @@ struct RuntimeHost::State {
         QByteArray payloadHash;
         qint64 recordedAtMs = 0;
         CommandReply reply;
+        muzaiten::PlayInstanceId playInstanceId;
+        Async::Revision effectWatermark = 0;
     };
     struct ActorDedupWindow {
         quint64 evictedFloorId = 0;
         QHash<quint64, DedupEntry> entries;
         std::deque<quint64> order;
+    };
+    struct TrackedPlayInstance {
+        Async::RequestId request = 0;
+        quint64 commandId = 0;
+        QString actorId;
+        muzaiten::PlayInstanceId playInstanceId;
+        bool durableEmitted = false;
+        bool terminalEmitted = false;
     };
 
     QPointer<AppCore> core;
@@ -50,6 +61,7 @@ struct RuntimeHost::State {
     bool waitingForCatalogue = false;
     std::atomic<bool> clean = false;
     std::atomic<bool> reported = false;
+    std::atomic<Async::Revision> latestSnapshotRevision = 0;
     mutable std::mutex policyMutex;
     QString storeGeneration;
     quint64 incarnation = 1;
@@ -57,6 +69,15 @@ struct RuntimeHost::State {
     qint64 dedupWindowMs = 60000;
     int dedupMaxEntriesPerActor = 256;
     QHash<QString, ActorDedupWindow> dedupWindows;
+
+    // Runtime-thread-only causal milestone tracking (I10).
+    bool inExecuteCommand = false;
+    Async::RequestId activeRequest = 0;
+    quint64 activeCommandId = 0;
+    QString activeActorId;
+    muzaiten::PlayInstanceId activeMintedPlayInstanceId;
+    QVector<CommandMilestone> deferredMilestones;
+    QHash<QString, TrackedPlayInstance> trackedPlayInstances;
 
     qint64 nowMs() const
     {
@@ -95,6 +116,14 @@ void deliverCommand(const QPointer<RuntimeHost> &receiver, CommandReply reply)
     }, Qt::QueuedConnection);
 }
 
+void deliverMilestone(const QPointer<RuntimeHost> &receiver, CommandMilestone milestone)
+{
+    if (!receiver) return;
+    QMetaObject::invokeMethod(receiver, [receiver, milestone = std::move(milestone)] {
+        if (receiver) emit receiver->commandMilestone(milestone);
+    }, Qt::QueuedConnection);
+}
+
 QByteArray computeCommandPayloadHash(const CoreCommand &command)
 {
     QCryptographicHash hash(QCryptographicHash::Sha256);
@@ -121,6 +150,9 @@ QByteArray computeCommandPayloadHash(const CoreCommand &command)
     }
     addInt(static_cast<qint64>(command.moveTargetKind));
     addStr(command.afterOccurrenceId);
+    addStr(command.expectedPlayInstanceId);
+    addInt(command.globalTransport ? 1 : 0);
+    addInt(command.envelope.accessTier ? static_cast<qint64>(*command.envelope.accessTier) : -1);
     addInt(command.tracks.size());
     for (const auto &t : command.tracks) {
         addStr(t.path);
@@ -154,6 +186,14 @@ CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publi
                                          RuntimeHost::State &hostState,
                                          Async::RequestId request, const CoreCommand &command)
 {
+    return executeCommandWithMilestones(core, publisher, hostState, request, command).reply;
+}
+
+RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
+    AppCore &core, SnapshotPublisher &publisher,
+    RuntimeHost::State &hostState,
+    Async::RequestId request, const CoreCommand &command)
+{
     QString hostGeneration;
     quint64 hostIncarnation = 1;
     qint64 dedupWindowMs = 60000;
@@ -169,7 +209,12 @@ CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publi
     const QString effectiveActor = command.envelope.actorId.isEmpty()
         ? PlayerCore::defaultActorId()
         : command.envelope.actorId;
-    CommandReply result{request, publisher.queueRevision(), Async::Status::Ok, {}, false, hostIncarnation, effectiveActor};
+    const quint64 effectiveCommandId = command.envelope.commandId != 0
+        ? command.envelope.commandId
+        : request;
+    ExecutionOutcome execOutcome;
+    CommandReply &result = execOutcome.reply;
+    result = {request, publisher.queueRevision(), Async::Status::Ok, {}, false, hostIncarnation, effectiveActor};
 
     // I1: Store generation fencing before dedup or any state mutation.
     const QString cmdGeneration = !command.envelope.storeGeneration.isEmpty()
@@ -189,6 +234,10 @@ CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publi
         && command.afterOccurrenceGeneration != hostGeneration) {
         generationBad = true;
     }
+    if (!generationBad && !command.expectedPlayInstanceGeneration.isEmpty()
+        && command.expectedPlayInstanceGeneration != hostGeneration) {
+        generationBad = true;
+    }
     for (const auto &r : command.rows) {
         if (!r.storeGeneration.isEmpty() && r.storeGeneration != hostGeneration) {
             generationBad = true;
@@ -199,7 +248,7 @@ CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publi
         result.status = Async::Status::Failed;
         result.error = {QStringLiteral("wrong-generation"),
                         QStringLiteral("Command store generation does not match the running instance")};
-        return result;
+        return execOutcome;
     }
 
     // I8: Runtime incarnation check.
@@ -207,7 +256,7 @@ CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publi
         result.status = Async::Status::Failed;
         result.error = {QStringLiteral("resync-required"),
                         QStringLiteral("Runtime incarnation changed; client must resync")};
-        return result;
+        return execOutcome;
     }
 
     // I8: Bounded per-(actor, generation) command idempotency and expiry window.
@@ -243,18 +292,20 @@ CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publi
                 result.status = Async::Status::Failed;
                 result.error = {QStringLiteral("idempotency-conflict"),
                                 QStringLiteral("Command ID was reused with a different payload")};
-                return result;
+                return execOutcome;
             }
-            CommandReply cached = it->reply;
-            cached.request = request;
-            cached.deduplicated = true;
-            return cached;
+            execOutcome.reply = it->reply;
+            execOutcome.reply.request = request;
+            execOutcome.reply.deduplicated = true;
+            execOutcome.mintedPlayInstanceId = it->playInstanceId;
+            execOutcome.effectWatermark = it->effectWatermark;
+            return execOutcome;
         }
         if (command.envelope.commandId <= window.evictedFloorId) {
             result.status = Async::Status::Failed;
             result.error = {QStringLiteral("expired"),
                             QStringLiteral("Command ID fell outside the deduplication window")};
-            return result;
+            return execOutcome;
         }
     }
 
@@ -263,15 +314,16 @@ CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publi
         result.status = Async::Status::Failed;
         result.error = {QStringLiteral("command-expired"),
                         QStringLiteral("Command arrived after its freshness deadline")};
-        return result;
+        return execOutcome;
     }
 
-    auto recordDedup = [&](const CommandReply &finalReply) {
+    auto recordDedup = [&](const ExecutionOutcome &finalOutcome) {
         if (!hasCommandId) return;
         std::scoped_lock lock(hostState.policyMutex);
         auto &window = hostState.dedupWindows[dedupKey];
         window.entries.insert(command.envelope.commandId,
-                              {command.envelope.commandId, payloadHash, nowMs, finalReply});
+                              {command.envelope.commandId, payloadHash, nowMs, finalOutcome.reply,
+                               finalOutcome.mintedPlayInstanceId, finalOutcome.effectWatermark});
         window.order.push_back(command.envelope.commandId);
         const int cap = std::max(1, dedupMaxEntries);
         while (window.entries.size() > cap && !window.order.empty()) {
@@ -287,6 +339,23 @@ CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publi
     auto *output = core.outputController();
     using Kind = CoreCommand::Kind;
 
+    // I9: Track-targeted play_instance fence vs expressly global hardware transport.
+    if (!command.globalTransport && !command.expectedPlayInstanceId.isEmpty()) {
+        const QString activePi = player->playInstanceId();
+        const auto activeState = player->playInstanceState();
+        const bool activeAddressable = !activePi.isEmpty()
+            && activeState != muzaiten::PlayInstanceState::None
+            && activeState != muzaiten::PlayInstanceState::Ended
+            && activeState != muzaiten::PlayInstanceState::Refused;
+        if (!activeAddressable || activePi != command.expectedPlayInstanceId) {
+            result.status = Async::Status::Failed;
+            result.error = {QStringLiteral("stale-play-instance"),
+                            QStringLiteral("Target playback instance is no longer active")};
+            recordDedup(execOutcome);
+            return execOutcome;
+        }
+    }
+
     // I9: Class B occurrence/anchor resolution for row-addressed commands.
     int resolvedPlayAtRow = -1;
     int resolvedRefreshRow = -1;
@@ -298,8 +367,8 @@ CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publi
             result.status = Async::Status::Failed;
             result.error = {QStringLiteral("not-found"),
                             QStringLiteral("Target queue occurrence was not found")};
-            recordDedup(result);
-            return result;
+            recordDedup(execOutcome);
+            return execOutcome;
         }
     }
     if (command.kind == Kind::RefreshRadioPicks) {
@@ -308,8 +377,8 @@ CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publi
             result.status = Async::Status::Failed;
             result.error = {QStringLiteral("not-found"),
                             QStringLiteral("Target queue occurrence was not found")};
-            recordDedup(result);
-            return result;
+            recordDedup(execOutcome);
+            return execOutcome;
         }
     }
     if (command.kind == Kind::MoveRows || command.kind == Kind::RemoveRows) {
@@ -320,8 +389,8 @@ CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publi
                 result.status = Async::Status::Failed;
                 result.error = {QStringLiteral("not-found"),
                                 QStringLiteral("One or more target queue occurrences were not found")};
-                recordDedup(result);
-                return result;
+                recordDedup(execOutcome);
+                return execOutcome;
             }
             rows.append(resolved);
         }
@@ -334,23 +403,23 @@ CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publi
                     result.status = Async::Status::Failed;
                     result.error = {QStringLiteral("anchor-missing"),
                                     QStringLiteral("Move anchor occurrence was not found in the queue")};
-                    recordDedup(result);
-                    return result;
+                    recordDedup(execOutcome);
+                    return execOutcome;
                 }
                 if (rows.contains(anchorIdx)) {
                     result.status = Async::Status::Failed;
                     result.error = {QStringLiteral("anchor-in-moved-set"),
                                     QStringLiteral("Move anchor occurrence cannot be part of the moved set")};
-                    recordDedup(result);
-                    return result;
+                    recordDedup(execOutcome);
+                    return execOutcome;
                 }
                 resolvedMoveDestination = anchorIdx + 1;
             } else if (resolvedMoveDestination < 0 || resolvedMoveDestination > player->queue().size()) {
                 result.status = Async::Status::Failed;
                 result.error = {QStringLiteral("invalid_destination"),
                                 QStringLiteral("Queue destination is outside the queue")};
-                recordDedup(result);
-                return result;
+                recordDedup(execOutcome);
+                return execOutcome;
             }
         }
     }
@@ -366,26 +435,40 @@ CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publi
             result.status = Async::Status::Failed;
             result.error = {QStringLiteral("missing-precondition"),
                             QStringLiteral("Derived queue replacement requires a queue revision precondition")};
-            recordDedup(result);
-            return result;
+            recordDedup(execOutcome);
+            return execOutcome;
         }
         if (command.expectedQueueRevision.has_value()
             && *command.expectedQueueRevision != player->queueRevision()) {
             result.status = Async::Status::Failed;
             result.error = {QStringLiteral("stale-precondition"),
                             QStringLiteral("The queue changed before the derived replacement was applied")};
-            recordDedup(result);
-            return result;
+            recordDedup(execOutcome);
+            return execOutcome;
         }
         if (command.expectedPlaylistRevision.has_value()
             && *command.expectedPlaylistRevision != core.queueSession()->playlistRevision()) {
             result.status = Async::Status::Failed;
             result.error = {QStringLiteral("stale-precondition"),
                             QStringLiteral("The backing playlist changed before the derived replacement was applied")};
-            recordDedup(result);
-            return result;
+            recordDedup(execOutcome);
+            return execOutcome;
         }
     }
+
+    // Track causal milestones minted/triggered synchronously during dispatch (I10).
+    hostState.inExecuteCommand = true;
+    hostState.activeRequest = request;
+    hostState.activeCommandId = effectiveCommandId;
+    hostState.activeActorId = effectiveActor;
+    hostState.activeMintedPlayInstanceId.clear();
+    hostState.deferredMilestones.clear();
+    const auto finishExecuteScope = qScopeGuard([&hostState] {
+        hostState.inExecuteCommand = false;
+        hostState.activeRequest = 0;
+        hostState.activeCommandId = 0;
+        hostState.activeActorId.clear();
+    });
 
     // A queued output resume must never override a later explicit transport
     // edit. Queue-only and derived edits that keep the active occurrence leave
@@ -545,7 +628,15 @@ CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publi
     case Kind::ArmStopAfterDuration: player->armStopAfterDuration(std::chrono::milliseconds(command.number)); break;
     case Kind::ArmStopAfterCompletions: player->armStopAfterCompletions(static_cast<int>(command.number)); break;
     case Kind::CancelStopAfter: player->cancelStopAfter(); break;
-    case Kind::ResolveDsdTakeover: output->resolveDsdTakeover(static_cast<quint64>(command.number), command.flag); break;
+    case Kind::ResolveDsdTakeover: {
+        const auto tier = command.envelope.accessTier.value_or(muzaiten::ClientAccessTier::Interactive);
+        const auto promptReply = output->resolveDsdTakeover(static_cast<quint64>(command.number), command.flag, tier);
+        if (promptReply.status != muzaiten::PromptReplyStatus::Accepted) {
+            result.status = Async::Status::Failed;
+            result.error = {promptReply.errorCode, promptReply.errorMessage};
+        }
+        break;
+    }
     case Kind::SetPendingDsdResumePosition: player->setPendingDsdResumePosition(command.number); break;
     case Kind::ApplyPlaybackProfile: core.playbackStateKeeper()->invalidateResume(); output->applyProfile(command.profile); break;
     case Kind::ReleaseOutputDevice: output->releaseHeldOutputDevice(); break;
@@ -599,9 +690,18 @@ CommandReply RuntimeHost::executeCommand(AppCore &core, SnapshotPublisher &publi
         emit core.notice(result.error.message, 5000);
     }
     publisher.publish();
+    const Async::Revision watermark = publisher.revision();
+    hostState.latestSnapshotRevision.store(watermark, std::memory_order_release);
     result.revision = publisher.queueRevision();
-    recordDedup(result);
-    return result;
+    execOutcome.mintedPlayInstanceId = std::exchange(hostState.activeMintedPlayInstanceId, {});
+    execOutcome.effectWatermark = watermark;
+    execOutcome.deferredMilestones = std::exchange(hostState.deferredMilestones, {});
+    for (auto &milestone : execOutcome.deferredMilestones) {
+        milestone.effectWatermark = watermark;
+        milestone.queueRevision = result.revision;
+    }
+    recordDedup(execOutcome);
+    return execOutcome;
 }
 
 RuntimeHost::RuntimeHost(QObject *parent) : RuntimeHost(Mode::Threaded, {}, parent) {}
@@ -672,6 +772,126 @@ void RuntimeHost::setDedupPolicy(qint64 windowMs, int maxEntriesPerActor)
     m_state->dedupMaxEntriesPerActor = std::max(1, maxEntriesPerActor);
 }
 
+bool RuntimeHost::pollPromptDeadlines()
+{
+    if (m_mode != Mode::Inline || !m_state->core || !m_state->core->outputController()) {
+        return false;
+    }
+    return m_state->core->outputController()->pollPromptDeadline();
+}
+
+CommandAdmission RuntimeHost::admitCommand(Async::RequestId request, CoreCommand command)
+{
+    const quint64 effectiveCommandId = command.envelope.commandId != 0
+        ? command.envelope.commandId
+        : request;
+    const QString effectiveActor = command.envelope.actorId.isEmpty()
+        ? PlayerCore::defaultActorId()
+        : command.envelope.actorId;
+    quint64 hostIncarnation = 1;
+    {
+        std::scoped_lock lock(m_state->policyMutex);
+        hostIncarnation = m_state->incarnation;
+    }
+
+    if (m_stopping || !m_dispatcher) {
+        return {CommandAdmission::Status::Refused, request, effectiveCommandId, 0, hostIncarnation,
+                effectiveActor, {}, {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}, false};
+    }
+
+    const QPointer<RuntimeHost> receiver(this);
+    if (m_mode == Mode::Inline && m_dispatcher->thread() == QThread::currentThread()) {
+        if (m_state->stopping || m_state->waitingForCatalogue || !m_state->core || !m_state->publisher) {
+            return {CommandAdmission::Status::Refused, request, effectiveCommandId, 0, hostIncarnation,
+                    effectiveActor, {}, {QStringLiteral("runtime_unavailable"), QStringLiteral("Runtime is unavailable")}, false};
+        }
+        const Async::Revision atEpoch = m_state->publisher->revision();
+        ExecutionOutcome outcome;
+        try {
+            outcome = executeCommandWithMilestones(*m_state->core, *m_state->publisher, *m_state, request, command);
+        } catch (...) {
+            CommandReply failed{request, m_state->publisher->queueRevision(), Async::Status::Failed,
+                                {QStringLiteral("command_failed"), QStringLiteral("The runtime command failed")},
+                                false, hostIncarnation, effectiveActor};
+            deliverCommand(receiver, failed);
+            return {CommandAdmission::Status::Refused, request, effectiveCommandId, atEpoch, hostIncarnation,
+                    effectiveActor, {}, failed.error, false};
+        }
+
+        deliverCommand(receiver, outcome.reply);
+        if (outcome.reply.status == Async::Status::Failed) {
+            return {CommandAdmission::Status::Refused, request, effectiveCommandId, atEpoch,
+                    outcome.reply.incarnation, outcome.reply.actorId, {}, outcome.reply.error,
+                    outcome.reply.deduplicated};
+        }
+
+        if (!outcome.reply.deduplicated) {
+            // Covering snapshot at outcome.effectWatermark has already been queued
+            // onto `receiver` via SnapshotPublisher::publish(), so FIFO delivery
+            // guarantees subscribed channels observe state >= effectWatermark first.
+            deliverMilestone(receiver, CommandMilestone{
+                request,
+                effectiveCommandId,
+                outcome.reply.actorId,
+                CommandMilestone::Stage::Executed,
+                outcome.effectWatermark,
+                outcome.reply.revision,
+                outcome.mintedPlayInstanceId,
+                {},
+                0,
+                {},
+                {},
+            });
+            for (const auto &milestone : outcome.deferredMilestones) {
+                deliverMilestone(receiver, milestone);
+            }
+        }
+        return {CommandAdmission::Status::Admitted, request, effectiveCommandId, atEpoch,
+                outcome.reply.incarnation, outcome.reply.actorId, outcome.mintedPlayInstanceId,
+                {}, outcome.reply.deduplicated};
+    }
+
+    // Threaded mode: perform synchronous generation / incarnation / freshness
+    // admission on the caller thread, then queue execution onto the runtime thread.
+    QString hostGeneration;
+    {
+        std::scoped_lock lock(m_state->policyMutex);
+        hostGeneration = m_state->storeGeneration;
+    }
+    const QString cmdGeneration = !command.envelope.storeGeneration.isEmpty()
+        ? command.envelope.storeGeneration
+        : command.storeGeneration;
+    const bool genMismatch = hostGeneration.isEmpty() ? !cmdGeneration.isEmpty() : (cmdGeneration != hostGeneration);
+    if (genMismatch) {
+        return {CommandAdmission::Status::Refused, request, effectiveCommandId,
+                m_state->latestSnapshotRevision.load(std::memory_order_acquire), hostIncarnation,
+                effectiveActor, {},
+                {QStringLiteral("wrong-generation"),
+                 QStringLiteral("Command store generation does not match the running instance")},
+                false};
+    }
+    if (command.envelope.incarnation != 0 && command.envelope.incarnation != hostIncarnation) {
+        return {CommandAdmission::Status::Refused, request, effectiveCommandId,
+                m_state->latestSnapshotRevision.load(std::memory_order_acquire), hostIncarnation,
+                effectiveActor, {},
+                {QStringLiteral("resync-required"),
+                 QStringLiteral("Runtime incarnation changed; client must resync")},
+                false};
+    }
+    if (command.envelope.notAfterMs.has_value() && m_state->nowMs() > *command.envelope.notAfterMs) {
+        return {CommandAdmission::Status::Refused, request, effectiveCommandId,
+                m_state->latestSnapshotRevision.load(std::memory_order_acquire), hostIncarnation,
+                effectiveActor, {},
+                {QStringLiteral("command-expired"),
+                 QStringLiteral("Command arrived after its freshness deadline")},
+                false};
+    }
+    const Async::Revision atEpoch = m_state->latestSnapshotRevision.load(std::memory_order_acquire);
+    enqueue(request, std::move(command));
+    return {CommandAdmission::Status::Admitted, request, effectiveCommandId, atEpoch,
+            hostIncarnation, effectiveActor, {}, {}, false};
+}
+
 void RuntimeHost::start(const StoreGeneration &generation)
 {
     startWithCatalogue(generation, nullptr);
@@ -740,7 +960,148 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             auto *publisher = state->publisher.data();
             auto *host = receiver.data();
             if (!host) return;
-            QObject::connect(publisher, &SnapshotPublisher::snapshotChanged, host, &RuntimeHost::snapshotChanged, Qt::QueuedConnection);
+            QObject::connect(publisher, &SnapshotPublisher::snapshotChanged, host, [receiver, state](PlayerSnapshot snapshot) {
+                state->latestSnapshotRevision.store(snapshot.revision, std::memory_order_release);
+                if (receiver) emit receiver->snapshotChanged(std::move(snapshot));
+            }, Qt::QueuedConnection);
+            QObject::connect(core.player(), &PlayerCore::playInstanceChanged, dispatcher,
+                [state](const muzaiten::PlayInstanceId &playInstanceId, muzaiten::PlayInstanceState piState, const QString &) {
+                    if (!state->inExecuteCommand || playInstanceId.isEmpty()) return;
+                    if ((piState == muzaiten::PlayInstanceState::Pending
+                         || piState == muzaiten::PlayInstanceState::Audible)
+                        && state->activeMintedPlayInstanceId.isEmpty()) {
+                        state->activeMintedPlayInstanceId = playInstanceId;
+                        state->trackedPlayInstances.insert(playInstanceId, RuntimeHost::State::TrackedPlayInstance{
+                            state->activeRequest,
+                            state->activeCommandId,
+                            state->activeActorId,
+                            playInstanceId,
+                            false,
+                            false,
+                        });
+                    }
+                }, Qt::DirectConnection);
+            QObject::connect(core.player(), &PlayerCore::playInstanceDurable, dispatcher,
+                [receiver, state](const muzaiten::PlayInstanceId &playInstanceId, const QString &sessionId) {
+                    auto it = state->trackedPlayInstances.find(playInstanceId);
+                    if (it == state->trackedPlayInstances.end() || it->terminalEmitted || it->durableEmitted) return;
+                    it->durableEmitted = true;
+                    CommandMilestone milestone{
+                        it->request,
+                        it->commandId,
+                        it->actorId,
+                        CommandMilestone::Stage::Durable,
+                        0,
+                        0,
+                        playInstanceId,
+                        {},
+                        0,
+                        sessionId,
+                        {},
+                    };
+                    if (state->inExecuteCommand) {
+                        state->deferredMilestones.push_back(std::move(milestone));
+                        return;
+                    }
+                    if (!state->publisher) return;
+                    state->publisher->publish();
+                    milestone.effectWatermark = state->publisher->revision();
+                    milestone.queueRevision = state->publisher->queueRevision();
+                    state->latestSnapshotRevision.store(milestone.effectWatermark, std::memory_order_release);
+                    deliverMilestone(receiver, std::move(milestone));
+                }, Qt::DirectConnection);
+            QObject::connect(core.player(), &PlayerCore::playInstanceFirstAudible, dispatcher,
+                [receiver, state](const muzaiten::PlayInstanceId &playInstanceId) {
+                    auto it = state->trackedPlayInstances.find(playInstanceId);
+                    if (it == state->trackedPlayInstances.end() || it->terminalEmitted) return;
+                    it->terminalEmitted = true;
+                    CommandMilestone milestone{
+                        it->request,
+                        it->commandId,
+                        it->actorId,
+                        CommandMilestone::Stage::FirstAudible,
+                        0,
+                        0,
+                        playInstanceId,
+                        {},
+                        0,
+                        {},
+                        {},
+                    };
+                    state->trackedPlayInstances.erase(it);
+                    if (state->inExecuteCommand) {
+                        state->deferredMilestones.push_back(std::move(milestone));
+                        return;
+                    }
+                    if (!state->publisher) return;
+                    state->publisher->publish();
+                    milestone.effectWatermark = state->publisher->revision();
+                    milestone.queueRevision = state->publisher->queueRevision();
+                    state->latestSnapshotRevision.store(milestone.effectWatermark, std::memory_order_release);
+                    deliverMilestone(receiver, std::move(milestone));
+                }, Qt::DirectConnection);
+            QObject::connect(core.player(), &PlayerCore::playInstanceSuperseded, dispatcher,
+                [receiver, state](const muzaiten::PlayInstanceId &playInstanceId,
+                                  const muzaiten::PlayInstanceId &supersededByPlayInstanceId) {
+                    auto it = state->trackedPlayInstances.find(playInstanceId);
+                    if (it == state->trackedPlayInstances.end() || it->terminalEmitted) return;
+                    it->terminalEmitted = true;
+                    CommandMilestone milestone{
+                        it->request,
+                        it->commandId,
+                        it->actorId,
+                        CommandMilestone::Stage::Superseded,
+                        0,
+                        0,
+                        playInstanceId,
+                        supersededByPlayInstanceId,
+                        state->inExecuteCommand ? state->activeCommandId : 0,
+                        {},
+                        {},
+                    };
+                    state->trackedPlayInstances.erase(it);
+                    if (state->inExecuteCommand) {
+                        state->deferredMilestones.push_back(std::move(milestone));
+                        return;
+                    }
+                    if (!state->publisher) return;
+                    state->publisher->publish();
+                    milestone.effectWatermark = state->publisher->revision();
+                    milestone.queueRevision = state->publisher->queueRevision();
+                    state->latestSnapshotRevision.store(milestone.effectWatermark, std::memory_order_release);
+                    deliverMilestone(receiver, std::move(milestone));
+                }, Qt::DirectConnection);
+            QObject::connect(core.player(), &PlayerCore::playInstanceFailed, dispatcher,
+                [receiver, state](const muzaiten::PlayInstanceId &playInstanceId,
+                                  const QString &errorCode, const QString &errorMessage) {
+                    auto it = state->trackedPlayInstances.find(playInstanceId);
+                    if (it == state->trackedPlayInstances.end() || it->terminalEmitted) return;
+                    it->terminalEmitted = true;
+                    CommandMilestone milestone{
+                        it->request,
+                        it->commandId,
+                        it->actorId,
+                        CommandMilestone::Stage::Failed,
+                        0,
+                        0,
+                        playInstanceId,
+                        {},
+                        0,
+                        {},
+                        {errorCode, errorMessage},
+                    };
+                    state->trackedPlayInstances.erase(it);
+                    if (state->inExecuteCommand) {
+                        state->deferredMilestones.push_back(std::move(milestone));
+                        return;
+                    }
+                    if (!state->publisher) return;
+                    state->publisher->publish();
+                    milestone.effectWatermark = state->publisher->revision();
+                    milestone.queueRevision = state->publisher->queueRevision();
+                    state->latestSnapshotRevision.store(milestone.effectWatermark, std::memory_order_release);
+                    deliverMilestone(receiver, std::move(milestone));
+                }, Qt::DirectConnection);
             QObject::connect(&core, &AppCore::notice, host, &RuntimeHost::notice, Qt::QueuedConnection);
             QObject::connect(&core, &AppCore::showWindowRequested, host, &RuntimeHost::showWindowRequested, Qt::QueuedConnection);
             QObject::connect(&core, &AppCore::releaseWindowRequested, host, &RuntimeHost::releaseWindowRequested, Qt::QueuedConnection);
@@ -974,7 +1335,43 @@ void RuntimeHost::enqueue(Async::RequestId request, CoreCommand command)
             return;
         }
         try {
-            deliverCommand(receiver, RuntimeHost::executeCommand(*state->core, *state->publisher, *state, request, command));
+            const quint64 effectiveCommandId = command.envelope.commandId != 0
+                ? command.envelope.commandId
+                : request;
+            auto outcome = RuntimeHost::executeCommandWithMilestones(*state->core, *state->publisher, *state, request, command);
+            deliverCommand(receiver, outcome.reply);
+            if (outcome.reply.status == Async::Status::Ok && !outcome.reply.deduplicated) {
+                deliverMilestone(receiver, CommandMilestone{
+                    request,
+                    effectiveCommandId,
+                    outcome.reply.actorId,
+                    CommandMilestone::Stage::Executed,
+                    outcome.effectWatermark,
+                    outcome.reply.revision,
+                    outcome.mintedPlayInstanceId,
+                    {},
+                    0,
+                    {},
+                    {},
+                });
+                for (auto &milestone : outcome.deferredMilestones) {
+                    deliverMilestone(receiver, std::move(milestone));
+                }
+            } else if (outcome.reply.status == Async::Status::Failed && !outcome.reply.deduplicated) {
+                deliverMilestone(receiver, CommandMilestone{
+                    request,
+                    effectiveCommandId,
+                    outcome.reply.actorId,
+                    CommandMilestone::Stage::Failed,
+                    outcome.effectWatermark,
+                    outcome.reply.revision,
+                    {},
+                    {},
+                    0,
+                    {},
+                    outcome.reply.error,
+                });
+            }
         } catch (...) {
             deliverCommand(receiver, {request, state->publisher->queueRevision(), Async::Status::Failed,
                 {QStringLiteral("command_failed"), QStringLiteral("The runtime command failed")}});

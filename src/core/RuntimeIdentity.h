@@ -1,7 +1,10 @@
 #pragma once
 
+#include <QMetaType>
 #include <QString>
 #include <QStringView>
+#include <QVector>
+#include <QtTypes>
 
 namespace muzaiten {
 
@@ -33,4 +36,70 @@ using PlayInstanceIdRef = TypedId<PlayInstanceIdTag>;
 using RecordingIdRef = TypedId<RecordingIdTag>;
 using CommandIdRef = TypedId<CommandIdTag>;
 
+using PlayInstanceId = QString;
+
+enum class PlayInstanceState {
+    None,
+    Pending,
+    Audible,
+    Paused,
+    Ended,
+    Refused,
+};
+
+struct TimebaseSnapshot {
+    PlayInstanceId playInstanceId;
+    QString occurrenceId;
+    PlayInstanceState state = PlayInstanceState::None;
+    qint64 positionMs = 0;
+    double rate = 0.0;
+    qint64 monotonicAtMs = 0;
+
+    bool operator==(const TimebaseSnapshot &) const = default;
+};
+
+enum class ClientAccessTier {
+    Interactive,
+    Semantic,
+    Diagnostic,
+    Admin,
+};
+
+struct RuntimePrompt {
+    enum class Kind { DsdTakeover };
+    enum class Action { Decline, Accept };
+
+    quint64 requestId = 0;
+    Kind kind = Kind::DsdTakeover;
+    QString deviceLabel;
+    qint64 issuedMonotonicMs = 0;
+    qint64 deadlineMonotonicMs = 0;
+    Action defaultAction = Action::Decline;
+    QVector<ClientAccessTier> allowedTiers{ClientAccessTier::Interactive};
+
+    bool allowsTier(ClientAccessTier tier) const { return allowedTiers.contains(tier); }
+    bool operator==(const RuntimePrompt &) const = default;
+};
+
+enum class PromptReplyStatus {
+    Accepted,
+    AlreadyResolved,
+    Unauthorized,
+    Expired,
+};
+
+struct PromptReplyResult {
+    PromptReplyStatus status = PromptReplyStatus::AlreadyResolved;
+    QString errorCode;
+    QString errorMessage;
+    quint64 requestId = 0;
+};
+
 } // namespace muzaiten
+
+Q_DECLARE_METATYPE(muzaiten::PlayInstanceState)
+Q_DECLARE_METATYPE(muzaiten::TimebaseSnapshot)
+Q_DECLARE_METATYPE(muzaiten::ClientAccessTier)
+Q_DECLARE_METATYPE(muzaiten::RuntimePrompt)
+Q_DECLARE_METATYPE(muzaiten::PromptReplyStatus)
+Q_DECLARE_METATYPE(muzaiten::PromptReplyResult)

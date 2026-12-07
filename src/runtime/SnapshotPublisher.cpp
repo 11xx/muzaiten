@@ -17,6 +17,7 @@ SnapshotPublisher::SnapshotPublisher(AppCore &core, QObject *parent)
     const auto structureChanged = [this] { ++m_contentRevision; invalidatePlaylistDiff(); publish(); };
     connect(player, &PlayerCore::queueChanged, this, structureChanged);
     connect(player, &PlayerCore::playbackStallChanged, this, &SnapshotPublisher::publish);
+    connect(player, &PlayerCore::timebaseChanged, this, &SnapshotPublisher::publish);
     connect(player, &PlayerCore::queueUndoStateChanged, this, &SnapshotPublisher::publish);
     connect(player, &PlayerCore::queueReset, this, [this, structureChanged] { ++m_queueResetSerial; structureChanged(); });
     connect(player, &PlayerCore::queueTracksChanged, this, [this] { ++m_contentRevision; publish(); });
@@ -187,6 +188,9 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.hasSource = backend->hasSource();
     result.positionMs = backend->position();
     result.durationMs = backend->duration();
+    result.playInstanceId = player->playInstanceId();
+    result.playInstanceState = player->playInstanceState();
+    result.timebase = player->timebaseSnapshot();
     result.technicalInfo = m_technicalInfo;
     result.output = backend->outputStatus();
     result.playbackProfile = m_core.activePlaybackProfile();
@@ -197,7 +201,9 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
         result.canTakeOverOutputDevice = output->takeoverAvailable();
         result.takeoverRequestId = output->takeoverRequestId();
         result.takeoverDeviceLabel = output->takeoverDeviceLabel();
+        result.takeoverDeadlineMonotonicMs = output->takeoverDeadlineMonotonicMs();
         result.takeoverSecondsRemaining = output->takeoverSecondsRemaining();
+        result.activePrompt = output->activePrompt();
     }
     return result;
 }

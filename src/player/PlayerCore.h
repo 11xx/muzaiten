@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/RuntimeIdentity.h"
 #include "core/Track.h"
 #include "player/MediaResolver.h"
 #include "player/PlaybackSessionEvent.h"
@@ -128,7 +129,15 @@ public:
     const QualityPolicy &qualityPolicy() const { return m_qualityPolicy; }
     void setLongPauseThresholdMs(qint64 thresholdMs) { m_longPauseThresholdMs = std::max<qint64>(0, thresholdMs); }
     void setClock(std::function<qint64()> clock) { m_clock = std::move(clock); }
+    void setSessionClock(std::function<qint64()> monotonicClock, std::function<qint64()> wallClock = {});
+    PlaybackSessionTracker *sessionTracker() const { return m_sessionTracker; }
+    quint64 startGeneration() const { return m_startGeneration; }
     quint64 playbackSessionGeneration() const { return m_playbackSessionGeneration; }
+    muzaiten::PlayInstanceId playInstanceId() const { return m_playInstanceId; }
+    muzaiten::PlayInstanceState playInstanceState() const { return m_playInstanceState; }
+    QString playInstanceOccurrenceId() const { return m_playInstanceOccurrenceId; }
+    quint64 playInstanceMintCount() const { return m_playInstanceMintCount; }
+    muzaiten::TimebaseSnapshot timebaseSnapshot() const;
     QString currentOccurrenceId() const;
     QString playNextBoundaryOccurrenceId() const;
     int indexOfOccurrence(const QString &occurrenceId) const;
@@ -292,6 +301,16 @@ public:
 
 signals:
     void playbackSessionEvent(const PlaybackSessionEvent &event);
+    void playInstanceChanged(const muzaiten::PlayInstanceId &playInstanceId,
+                             muzaiten::PlayInstanceState state,
+                             const QString &occurrenceId);
+    void timebaseChanged(const muzaiten::TimebaseSnapshot &timebase);
+    void playInstanceDurable(const muzaiten::PlayInstanceId &playInstanceId, const QString &sessionId);
+    void playInstanceFirstAudible(const muzaiten::PlayInstanceId &playInstanceId);
+    void playInstanceSuperseded(const muzaiten::PlayInstanceId &playInstanceId,
+                                const muzaiten::PlayInstanceId &supersededByPlayInstanceId);
+    void playInstanceFailed(const muzaiten::PlayInstanceId &playInstanceId,
+                            const QString &errorCode, const QString &errorMessage);
     // Emitted before a navigation that should not count as rejecting the
     // outgoing track: Previous, or a direct jump to a chosen queue row.
     void aboutToNavigateWithoutRejecting();
@@ -448,6 +467,7 @@ private:
         bool stagedStart;
         quint64 timingAttempt = 0;
         qint64 restoredPositionMs = -1;
+        bool preservePlayInstance = false;
     };
     void startAt(int index, ServiceStart start, bool explicitJump, bool userInitiated, ResolvePurpose purpose);
     void consumePendingStagedStart();
@@ -493,6 +513,16 @@ private:
     void onLeaseInvalidated(const QString &extensionId, const QString &connectionId,
                             const QString &leaseId, const QString &reason);
     qint64 nowMs() const;
+    qint64 monotonicNowMs() const;
+    muzaiten::PlayInstanceId mintPlayInstance(
+        const QString &occurrenceId,
+        muzaiten::PlayInstanceState initialState = muzaiten::PlayInstanceState::Pending,
+        qint64 initialPositionMs = 0);
+    void transitionPlayInstanceState(muzaiten::PlayInstanceState newState,
+                                     const QString &errorCode = {},
+                                     const QString &errorMessage = {});
+    void publishTimebaseSnapshot(qint64 positionMs, double rate);
+    bool isPlayInstanceActive() const;
     bool sourceUsable(const PlayableSource &source) const;
     void skipCurrentTrack(const QString &excludePath = {});
     void collapsePlayNextIfStale();
@@ -599,6 +629,15 @@ private:
     // Counts explicit playback transport commands (playAt/playCurrent/stop/clearAll/stage).
     quint64 m_playbackCommandGeneration = 0;
     quint64 m_playbackSessionGeneration = 0;
+    muzaiten::PlayInstanceId m_playInstanceId;
+    QString m_playInstanceOccurrenceId;
+    muzaiten::PlayInstanceState m_playInstanceState = muzaiten::PlayInstanceState::None;
+    quint64 m_playInstanceMintCount = 0;
+    bool m_playInstanceHasRenderedAudio = false;
+    qint64 m_playInstancePositionMs = 0;
+    double m_playInstanceRate = 0.0;
+    qint64 m_playInstanceMonotonicAtMs = 0;
+    bool m_inOutputSwitch = false;
     bool m_startUserInitiated = true;
     qsizetype m_resolutionFailures = 0;
     QualityPolicy m_qualityPolicy;

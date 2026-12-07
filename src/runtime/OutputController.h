@@ -1,13 +1,16 @@
 #pragma once
 
+#include "core/RuntimeIdentity.h"
 #include "playback/AudioDeviceControl.h"
 #include "playback/PlaybackBackend.h"
 #include "player/PlayerCore.h"
 
+#include <QHash>
 #include <QObject>
 #include <QTimer>
 
 #include <functional>
+#include <optional>
 
 class DirectDeviceResolver;
 
@@ -17,10 +20,14 @@ class OutputController final : public QObject {
 
 public:
     using ProfileSaver = std::function<bool(const PlaybackProfile &, QString *error)>;
+    using Clock = std::function<qint64()>;
 
     OutputController(PlayerCore *player, PlaybackBackend *backend,
                      DirectDeviceResolver *directDevices, QObject *parent = nullptr);
     void setProfileSaver(ProfileSaver saver);
+    void setClock(Clock clock);
+    void setPromptTimeoutMs(qint64 timeoutMs);
+    void setTakeoverSettleDelayMs(int delayMs);
     void initializeProfile(const PlaybackProfile &profile);
     const PlaybackProfile &profile() const { return m_profile; }
     const QString &profileSaveError() const { return m_profileSaveError; }
@@ -30,14 +37,19 @@ public:
     bool takeoverAvailable() const { return m_takeoverAvailable; }
     quint64 takeoverRequestId() const { return m_promptId; }
     QString takeoverDeviceLabel() const { return m_promptLabel; }
-    int takeoverSecondsRemaining() const { return m_promptSeconds; }
+    qint64 takeoverDeadlineMonotonicMs() const { return m_promptId != 0 ? m_promptDeadlineMs : 0; }
+    int takeoverSecondsRemaining() const;
+    std::optional<muzaiten::RuntimePrompt> activePrompt() const { return m_activePrompt; }
+    bool pollPromptDeadline();
     PlayerCore::PlaybackStartPlan playbackStartPlan(const Track &track) const;
 
 public slots:
     void applyProfile(const PlaybackProfile &profile, const QString &manuallyReleasedHw = {},
                       int previousSinkNodeId = -1);
     void attemptDeviceTakeover();
-    void resolveDsdTakeover(quint64 requestId, bool accepted);
+    muzaiten::PromptReplyResult resolveDsdTakeover(
+        quint64 requestId, bool accepted,
+        muzaiten::ClientAccessTier tier = muzaiten::ClientAccessTier::Interactive);
     void releaseHeldOutputDevice();
     void setFrontendAvailable(bool available);
     void querySharedEndpoints(quint64 requestId, const QString &sinkChoice);
@@ -49,6 +61,7 @@ signals:
     void profileChanged(PlaybackProfile profile);
     void notice(QString message, int durationMs);
     void takeoverPromptChanged(quint64 requestId, QString deviceLabel, int secondsRemaining);
+    void runtimePromptOpened(muzaiten::RuntimePrompt prompt);
     void takeoverPromptClosed(quint64 requestId);
     void deviceActionsChanged(bool canRelease, bool canTakeOver);
     void outputStatusChanged(OutputStatus status);
@@ -58,10 +71,12 @@ signals:
     void playbackResumed(Track track, qint64 positionMs, bool playing);
 
 private:
+    qint64 monotonicNowMs() const;
+    QString promptNoticeText() const;
     void saveProfile();
     void publishActions();
     void showDsdTakeoverPrompt(const Track &track, const QString &device);
-    void closeDsdPrompt();
+    void closeDsdPrompt(std::optional<muzaiten::PromptReplyStatus> resolutionStatus = std::nullopt);
     void publishDsdPrompt();
     void handlePlaybackState(PlaybackBackend::State state);
     void handlePlaybackError(const QString &message);
@@ -81,6 +96,7 @@ private:
     PlaybackBackend *m_backend;
     DirectDeviceResolver *m_directDevices;
     ProfileSaver m_saveProfile;
+    Clock m_clock;
     PlaybackProfile m_profile;
     QString m_profileSaveError;
     QTimer m_promptTimer;
@@ -96,7 +112,12 @@ private:
     QString m_promptDevice;
     QString m_promptDeviceId;
     QString m_promptLabel;
-    int m_promptSeconds = 0;
+    qint64 m_promptTimeoutMs = 10000;
+    qint64 m_promptIssuedMs = 0;
+    qint64 m_promptDeadlineMs = 0;
+    int m_takeoverSettleDelayMs = 400;
+    std::optional<muzaiten::RuntimePrompt> m_activePrompt;
+    QHash<quint64, muzaiten::PromptReplyStatus> m_resolvedPrompts;
     QString m_takenOverDevice;
     QString m_takenOverDeviceId;
     int m_restoreProfile = -1;

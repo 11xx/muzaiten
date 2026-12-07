@@ -10,6 +10,7 @@ class SnapshotPublisher final : public QObject {
 public:
     explicit SnapshotPublisher(AppCore &core, QObject *parent = nullptr);
     PlayerSnapshot snapshot() const;
+    Async::Revision revision() const { return m_revision; }
     Async::Revision queueRevision() const;
     Async::Revision playlistDiffRevision() const { return m_playlistDiff.revision; }
     quint64 playlistDiffComputeCount() const { return m_playlistDiffComputeCount; }

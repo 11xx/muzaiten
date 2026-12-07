@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/AsyncResult.h"
+#include "core/RuntimeIdentity.h"
 #include "extensions/ExtensionArtwork.h"
 #include "app/AppCore.h"
 #include "playback/PlaybackBackend.h"
@@ -92,6 +93,9 @@ struct PlayerSnapshot {
     bool hasSource = false;
     qint64 positionMs = 0;
     qint64 durationMs = 0;
+    muzaiten::PlayInstanceId playInstanceId;
+    muzaiten::PlayInstanceState playInstanceState = muzaiten::PlayInstanceState::None;
+    muzaiten::TimebaseSnapshot timebase;
     QString playbackStallReason;
     QString playbackErrorCode;
     QString playbackErrorMessage;
@@ -104,7 +108,9 @@ struct PlayerSnapshot {
     bool canTakeOverOutputDevice = false;
     quint64 takeoverRequestId = 0;
     QString takeoverDeviceLabel;
+    qint64 takeoverDeadlineMonotonicMs = 0;
     int takeoverSecondsRemaining = 0;
+    std::optional<muzaiten::RuntimePrompt> activePrompt;
 };
 
 Q_DECLARE_METATYPE(RowRef)

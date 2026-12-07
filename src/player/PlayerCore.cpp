@@ -132,6 +132,118 @@ qint64 PlayerCore::nowMs() const
     return m_clock ? m_clock() : QDateTime::currentMSecsSinceEpoch();
 }
 
+qint64 PlayerCore::monotonicNowMs() const
+{
+    if (m_clock) return m_clock();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void PlayerCore::setSessionClock(std::function<qint64()> monotonicClock, std::function<qint64()> wallClock)
+{
+    if (m_sessionTracker) {
+        m_sessionTracker->setClock(std::move(monotonicClock), std::move(wallClock));
+    }
+}
+
+bool PlayerCore::isPlayInstanceActive() const
+{
+    return !m_playInstanceId.isEmpty()
+        && m_playInstanceState != muzaiten::PlayInstanceState::None
+        && m_playInstanceState != muzaiten::PlayInstanceState::Ended
+        && m_playInstanceState != muzaiten::PlayInstanceState::Refused;
+}
+
+muzaiten::TimebaseSnapshot PlayerCore::timebaseSnapshot() const
+{
+    muzaiten::TimebaseSnapshot snapshot;
+    snapshot.playInstanceId = m_playInstanceId;
+    snapshot.occurrenceId = m_playInstanceOccurrenceId;
+    snapshot.state = m_playInstanceState;
+    snapshot.monotonicAtMs = m_playInstanceMonotonicAtMs;
+    if (m_playInstanceState == muzaiten::PlayInstanceState::Pending) {
+        snapshot.positionMs = m_playInstancePositionMs;
+        snapshot.rate = 0.0;
+        return snapshot;
+    }
+    const bool stalled = !playbackStallReason().isEmpty()
+        || m_pendingServiceResume.has_value()
+        || m_withdrawnServicePosition.has_value()
+        || m_backend->state() == PlaybackBackend::State::Buffering;
+    snapshot.positionMs = m_playInstancePositionMs;
+    snapshot.rate = (m_playInstanceState == muzaiten::PlayInstanceState::Audible && !stalled)
+        ? m_playInstanceRate
+        : 0.0;
+    return snapshot;
+}
+
+muzaiten::PlayInstanceId PlayerCore::mintPlayInstance(
+    const QString &occurrenceId,
+    muzaiten::PlayInstanceState initialState,
+    qint64 initialPositionMs)
+{
+    const QString previousId = m_playInstanceId;
+    const auto previousState = m_playInstanceState;
+    const QString minted = QString::fromStdString(
+        muzaiten::musicdata::TypeId::mint("play_instance").format());
+    ++m_playInstanceMintCount;
+    m_playInstanceId = minted;
+    m_playInstanceOccurrenceId = occurrenceId;
+    m_playInstanceState = initialState;
+    m_playInstanceHasRenderedAudio = (initialState == muzaiten::PlayInstanceState::Audible);
+    m_playInstancePositionMs = std::max<qint64>(0, initialPositionMs);
+    m_playInstanceRate = (initialState == muzaiten::PlayInstanceState::Audible) ? 1.0 : 0.0;
+    m_playInstanceMonotonicAtMs = monotonicNowMs();
+    if (!previousId.isEmpty() && previousState == muzaiten::PlayInstanceState::Pending) {
+        emit playInstanceSuperseded(previousId, minted);
+    }
+    emit playInstanceChanged(m_playInstanceId, m_playInstanceState, m_playInstanceOccurrenceId);
+    emit timebaseChanged(timebaseSnapshot());
+    return minted;
+}
+
+void PlayerCore::transitionPlayInstanceState(
+    muzaiten::PlayInstanceState newState,
+    const QString &errorCode,
+    const QString &errorMessage)
+{
+    if (m_playInstanceId.isEmpty()) return;
+    const auto previous = m_playInstanceState;
+    if (previous == newState && newState != muzaiten::PlayInstanceState::Refused) return;
+    m_playInstanceState = newState;
+    if (newState == muzaiten::PlayInstanceState::Audible) {
+        m_playInstanceHasRenderedAudio = true;
+        const bool stalled = m_backend->state() == PlaybackBackend::State::Buffering
+            || !playbackStallReason().isEmpty()
+            || m_pendingServiceResume.has_value()
+            || m_withdrawnServicePosition.has_value();
+        m_playInstanceRate = stalled ? 0.0 : 1.0;
+    } else {
+        m_playInstanceRate = 0.0;
+    }
+    m_playInstanceMonotonicAtMs = monotonicNowMs();
+    emit playInstanceChanged(m_playInstanceId, m_playInstanceState, m_playInstanceOccurrenceId);
+    emit timebaseChanged(timebaseSnapshot());
+    if (newState == muzaiten::PlayInstanceState::Refused
+        && previous == muzaiten::PlayInstanceState::Pending) {
+        emit playInstanceFailed(m_playInstanceId,
+                                errorCode.isEmpty() ? QStringLiteral("playback_refused") : errorCode,
+                                errorMessage);
+    } else if (newState == muzaiten::PlayInstanceState::Ended
+               && previous == muzaiten::PlayInstanceState::Pending) {
+        emit playInstanceSuperseded(m_playInstanceId, {});
+    }
+}
+
+void PlayerCore::publishTimebaseSnapshot(qint64 positionMs, double rate)
+{
+    if (m_playInstanceId.isEmpty()) return;
+    m_playInstancePositionMs = std::max<qint64>(0, positionMs);
+    m_playInstanceRate = rate;
+    m_playInstanceMonotonicAtMs = monotonicNowMs();
+    emit timebaseChanged(timebaseSnapshot());
+}
+
 bool PlayerCore::sourceUsable(const PlayableSource &source) const
 {
     return !source.url.isEmpty() && (source.expiresAtMs == 0 || source.expiresAtMs > nowMs() + 30000);
@@ -199,6 +311,20 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
     connect(m_sessionTracker, &PlaybackSessionTracker::eventReady, this, &PlayerCore::playbackSessionEvent);
     connect(m_backend, &PlaybackBackend::stateChanged, m_sessionTracker, &PlaybackSessionTracker::stateChanged);
     connect(m_backend, &PlaybackBackend::positionChanged, m_sessionTracker, &PlaybackSessionTracker::sample);
+    connect(m_backend, &PlaybackBackend::positionChanged, this, [this](qint64 pos) {
+        if (m_playInstanceId.isEmpty() || m_inOutputSwitch || m_pendingServiceResume
+            || !playbackStallReason().isEmpty()) {
+            return;
+        }
+        if (m_playInstanceState == muzaiten::PlayInstanceState::Pending) {
+            return;
+        }
+        if (m_playInstanceState == muzaiten::PlayInstanceState::Audible
+            || m_playInstanceState == muzaiten::PlayInstanceState::Paused) {
+            m_playInstancePositionMs = std::max<qint64>(0, pos);
+            m_playInstanceMonotonicAtMs = monotonicNowMs();
+        }
+    });
     connect(m_backend, &PlaybackBackend::errorOccurred, this, [this](const QString &error) {
         clearServiceArtworkSource();
         const QString code = m_backend->lastErrorCode().isEmpty()
@@ -211,6 +337,11 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
         m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error, code);
         if (generation != m_startGeneration) return;
         m_playbackError = PlaybackError{occId, code, error};
+        if (m_playInstanceState == muzaiten::PlayInstanceState::Pending) {
+            transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, error);
+        } else if (isPlayInstanceActive()) {
+            publishTimebaseSnapshot(m_playInstancePositionMs, 0.0);
+        }
         emit playbackStallChanged();
     });
     connect(m_backend, &PlaybackBackend::serviceDeliveryStalled, this, [this](bool started) {
@@ -239,6 +370,7 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
         m_playbackError = {};
         m_playbackStall = stall;
         disarmStopAfter(/*restoreGaplessPreparation=*/false);
+        publishTimebaseSnapshot(m_playInstancePositionMs, 0.0);
         if (generation == m_startGeneration) emit playbackStallChanged();
     });
     connect(m_backend, &PlaybackBackend::serviceHandoffInterrupted, this, &PlayerCore::disarmServiceHandoff);
@@ -250,6 +382,19 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
     connect(m_backend, &PlaybackBackend::firstAudioRendered, this, [this](quint64 attempt) {
         if (attempt != m_firstAudioAttempt || m_currentFirstAudioRendered) return;
         m_currentFirstAudioRendered = true;
+        if (!m_playInstanceId.isEmpty() && m_playInstanceState == muzaiten::PlayInstanceState::Pending) {
+            m_playInstanceHasRenderedAudio = true;
+            m_playInstancePositionMs = std::max<qint64>(0, m_backend->position());
+            transitionPlayInstanceState(muzaiten::PlayInstanceState::Audible);
+            emit playInstanceFirstAudible(m_playInstanceId);
+        } else if (!m_playInstanceId.isEmpty() && !m_playInstanceHasRenderedAudio) {
+            m_playInstanceHasRenderedAudio = true;
+            if (m_backend->state() == PlaybackBackend::State::Playing && playbackStallReason().isEmpty()) {
+                m_playInstancePositionMs = std::max<qint64>(0, m_backend->position());
+                transitionPlayInstanceState(muzaiten::PlayInstanceState::Audible);
+                emit playInstanceFirstAudible(m_playInstanceId);
+            }
+        }
         if (!m_startInProgress) prepareNext();
     });
     connect(m_backend, &PlaybackBackend::serviceOpeningReady, this, [this](const QString &key) {
@@ -265,10 +410,42 @@ PlayerCore::PlayerCore(PlaybackBackend *backend, QObject *parent)
             m_skipDsdTakeoverBlock = false;
             m_pausedAtMs = 0;
             clearPlaybackError();
+            if (!m_inOutputSwitch && !m_playInstanceId.isEmpty()
+                && !m_pendingServiceResume && playbackStallReason().isEmpty()) {
+                if (m_playInstanceHasRenderedAudio) {
+                    const qint64 pos = std::max<qint64>(0, m_backend->position());
+                    if (m_playInstanceState != muzaiten::PlayInstanceState::Audible) {
+                        m_playInstancePositionMs = pos;
+                        transitionPlayInstanceState(muzaiten::PlayInstanceState::Audible);
+                    } else if (m_playInstanceRate != 1.0) {
+                        publishTimebaseSnapshot(pos, 1.0);
+                    }
+                } else if (m_playInstanceState == muzaiten::PlayInstanceState::Paused) {
+                    m_playInstancePositionMs = std::max<qint64>(0, m_backend->position());
+                    transitionPlayInstanceState(muzaiten::PlayInstanceState::Audible);
+                    emit playInstanceFirstAudible(m_playInstanceId);
+                }
+            }
             maybeArmServiceHandoff();
         } else if (state == PlaybackBackend::State::Paused) {
             if (m_pausedAtMs == 0) m_pausedAtMs = nowMs();
+            if (!m_inOutputSwitch && !m_playInstanceId.isEmpty()) {
+                if (m_playInstanceState == muzaiten::PlayInstanceState::Audible) {
+                    m_playInstancePositionMs = std::max<qint64>(0, m_backend->position());
+                    transitionPlayInstanceState(muzaiten::PlayInstanceState::Paused);
+                } else if (m_playInstanceState == muzaiten::PlayInstanceState::Pending
+                           && !m_pendingServiceStart && !m_resolveRequest
+                           && !m_sessionTracker->isAdmitting() && m_backend->hasSource()) {
+                    transitionPlayInstanceState(muzaiten::PlayInstanceState::Paused);
+                }
+            }
         } else if (state == PlaybackBackend::State::Buffering) {
+            if (!m_playInstanceId.isEmpty() && isPlayInstanceActive()) {
+                const qint64 frozenPos = m_playInstanceHasRenderedAudio
+                    ? std::max<qint64>(0, m_backend->position())
+                    : m_playInstancePositionMs;
+                publishTimebaseSnapshot(frozenPos, 0.0);
+            }
             if (m_activeLeaseInvalidated || m_pendingServiceResume) withdrawPendingServiceSource();
         } else if (state == PlaybackBackend::State::Stopped) {
             m_pausedAtMs = 0;
@@ -729,6 +906,7 @@ void PlayerCore::withdrawPendingServiceSource()
     if (m_withdrawnServicePosition || m_activeSource.url.isEmpty()) return;
     if (!m_backend->hasSource()) ++m_startGeneration;
     m_withdrawnServicePosition = seekPosition();
+    publishTimebaseSnapshot(*m_withdrawnServicePosition, 0.0);
     m_backend->stop();
 }
 
@@ -785,6 +963,7 @@ void PlayerCore::handleServiceContinuationStalled(bool terminal)
         ++m_continuationRecoveryCount;
         m_continuationRecoveryPositionMs = pos;
         m_withdrawnServicePosition.reset();
+        publishTimebaseSnapshot(pos, 0.0);
         m_backend->stop();
         recoverServiceSource(pos, playing);
         return;
@@ -813,6 +992,7 @@ void PlayerCore::handleServiceContinuationStalled(bool terminal)
     m_playbackError = {};
     m_playbackStall = stall;
     disarmStopAfter(/*restoreGaplessPreparation=*/false);
+    publishTimebaseSnapshot(pos, 0.0);
     m_backend->stop();
     if (generation == m_startGeneration) emit playbackStallChanged();
 }
@@ -823,7 +1003,8 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
     Track track = m_queue.at(m_queueIndex);
     if (!track.hasServiceSource()) return;
     if (!m_sessionTracker->hasSession()) {
-        playAt(m_queueIndex, true, !playing);
+        startAt(m_queueIndex, {true, !playing, false, 0, -1, /*preservePlayInstance=*/true},
+                false, false, ResolvePurpose::Play);
         return;
     }
     const auto attempt = PlaybackTiming::request();
@@ -833,6 +1014,7 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
     m_activeResolveConnectionId = connection;
     const quint64 generation = ++m_startGeneration;
     m_pendingServiceResume = ServiceResume{resumePositionMs, playing};
+    publishTimebaseSnapshot(resumePositionMs, 0.0);
     const auto prevResolve = std::exchange(m_resolveRequest, 0);
     if (prevResolve) m_mediaResolver->cancel(prevResolve);
     releaseActiveLease();
@@ -869,6 +1051,7 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
                 }
                 guard->m_withdrawnServicePosition.reset();
                 guard->m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error, code);
+                guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Ended);
                 guard->m_backend->stop();
                 const bool qualityRefused = code == QStringLiteral("rendition_unavailable");
                 emit guard->trackStartSkipped(track, qualityRefused && !result.error.message.isEmpty()
@@ -877,7 +1060,8 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
             }
             if (!guard->m_sessionTracker->hasSession()) {
                 if (result.value->lease.valid()) resolver->releaseLease(result.value->lease);
-                guard->playAt(guard->m_queueIndex, true, !shouldPlay);
+                guard->startAt(guard->m_queueIndex, {true, !shouldPlay, false, 0, -1, /*preservePlayInstance=*/true},
+                               false, false, ResolvePurpose::Play);
                 return;
             }
             guard->m_withdrawnServicePosition.reset();
@@ -893,11 +1077,16 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
                     emit guard->currentTrackUpdated(guard->m_currentTrack);
                 if (updated.metadataBackfilled) emit guard->extensionTrackMetadataBackfilled(guard->m_currentTrack);
             }
+            guard->m_inOutputSwitch = true;
+            const auto clearOutputSwitch = qScopeGuard([guard] {
+                if (guard) guard->m_inOutputSwitch = false;
+            });
             guard->m_sessionTracker->beginOutputSwitch(position);
             guard->m_sessionTracker->updateSource(guard->m_activeSource);
             emit guard->serviceArtworkSourceChanged();
             if (shouldPlay) guard->consumePendingStagedStart();
             if (generation != guard->m_startGeneration) return;
+            guard->m_firstAudioAttempt = attempt;
             guard->m_backend->setTimingAttempt(attempt);
             guard->m_backend->setSourceIdentity(track.path, guard->m_activeSource.url);
             guard->m_backend->setServiceStreamInfo(
@@ -909,6 +1098,16 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
             if (generation != guard->m_startGeneration) return;
             if (position > 0) guard->m_backend->seek(position);
             guard->m_sessionTracker->finishOutputSwitch(position);
+            guard->m_inOutputSwitch = false;
+            guard->m_playInstancePositionMs = std::max<qint64>(0, position);
+            if (shouldPlay && !admitResume) {
+                if (guard->m_playInstanceHasRenderedAudio || guard->m_currentFirstAudioRendered) {
+                    guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Audible);
+                    guard->publishTimebaseSnapshot(std::max<qint64>(0, position), 1.0);
+                }
+            } else if (!shouldPlay) {
+                guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Paused);
+            }
             guard->m_pausedAtMs = shouldPlay ? 0 : guard->nowMs();
             if (admitResume) guard->resumeActiveSource();
             guard->prepareNext();
@@ -1019,6 +1218,7 @@ void PlayerCore::onLeaseInvalidated(const QString &extensionId, const QString &c
             : PlaybackSessionEvent::EndReason::Stopped);
         m_pendingStagedStartPath.clear();
         disarmStopAfter(/*restoreGaplessPreparation=*/false);
+        transitionPlayInstanceState(muzaiten::PlayInstanceState::Ended);
         m_backend->prepareNext({});
         m_backend->stop();
         return;
@@ -1048,6 +1248,8 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bo
             recoverServiceSource(std::max<qint64>(0, positionMs), playing);
             return;
         }
+        m_inOutputSwitch = true;
+        const auto clearOutputSwitch = qScopeGuard([this] { m_inOutputSwitch = false; });
         m_sessionTracker->beginOutputSwitch(positionMs);
         m_backend->setSourceIdentity(track.path, m_activeSource.url);
         m_backend->setServiceStreamInfo(
@@ -1057,6 +1259,16 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bo
         else m_backend->loadPaused(m_activeSource.url);
         if (positionMs > 0) m_backend->seek(positionMs);
         m_sessionTracker->finishOutputSwitch(positionMs);
+        m_inOutputSwitch = false;
+        m_playInstancePositionMs = std::max<qint64>(0, positionMs);
+        if (playing) {
+            if (m_playInstanceHasRenderedAudio) {
+                transitionPlayInstanceState(muzaiten::PlayInstanceState::Audible);
+                publishTimebaseSnapshot(std::max<qint64>(0, positionMs), 1.0);
+            }
+        } else {
+            transitionPlayInstanceState(muzaiten::PlayInstanceState::Paused);
+        }
         prepareNext();
         return;
     }
@@ -1068,9 +1280,12 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bo
     const PlaybackStartPlan plan = m_playbackStartPlanner
         ? m_playbackStartPlanner(track) : PlaybackStartPlan{};
     if (plan.action != PlaybackStartPlan::Action::Normal && plan.action != PlaybackStartPlan::Action::NativeDsd) {
-        playAt(index, false, !playing, false, false);
+        startAt(index, {false, !playing, false, 0, -1, /*preservePlayInstance=*/true},
+                false, false, ResolvePurpose::Play);
         return;
     }
+    m_inOutputSwitch = true;
+    const auto clearOutputSwitch = qScopeGuard([this] { m_inOutputSwitch = false; });
     m_sessionTracker->beginOutputSwitch(positionMs);
     m_backend->setOutputMode(plan.action == PlaybackStartPlan::Action::NativeDsd
                                  ? PlaybackBackend::OutputMode::NativeDsd
@@ -1083,6 +1298,16 @@ void PlayerCore::resumeCurrentAfterOutputSwitch(int index, qint64 positionMs, bo
     else m_backend->loadPaused(url);
     if (positionMs > 0) m_backend->seek(positionMs);
     m_sessionTracker->finishOutputSwitch(positionMs);
+    m_inOutputSwitch = false;
+    m_playInstancePositionMs = std::max<qint64>(0, positionMs);
+    if (playing) {
+        if (m_playInstanceHasRenderedAudio) {
+            transitionPlayInstanceState(muzaiten::PlayInstanceState::Audible);
+            publishTimebaseSnapshot(std::max<qint64>(0, positionMs), 1.0);
+        }
+    } else {
+        transitionPlayInstanceState(muzaiten::PlayInstanceState::Paused);
+    }
     prepareNext();
 }
 
@@ -1242,6 +1467,13 @@ void PlayerCore::startAt(int index, ServiceStart start, bool explicitJump, bool 
     } else {
         collapsePlayNextIfStale();
     }
+    const QString targetOccurrence = m_queue.at(m_queueIndex).queueOccurrenceId;
+    if (!start.preservePlayInstance || m_playInstanceId.isEmpty()
+        || m_playInstanceOccurrenceId != targetOccurrence) {
+        mintPlayInstance(targetOccurrence, muzaiten::PlayInstanceState::Pending,
+                         start.restoredPositionMs > 0 ? start.restoredPositionMs : 0);
+    }
+    start.preservePlayInstance = true;
     emit currentIndexChanged(m_queueIndex, userInitiated);
     emit playNextRangeChanged();
     playCurrent(start, purpose);
@@ -1381,6 +1613,12 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
     if (blockServiceStart(track, start, purpose,
                           false, m_startUserInitiated,
                           start.stagedStart ? RouteWait::Kind::StagedAutoNext : RouteWait::Kind::PlayCurrent)) return;
+    if (!start.preservePlayInstance || m_playInstanceId.isEmpty()
+        || m_playInstanceOccurrenceId != track.queueOccurrenceId) {
+        mintPlayInstance(track.queueOccurrenceId, muzaiten::PlayInstanceState::Pending,
+                         start.restoredPositionMs > 0 ? start.restoredPositionMs : 0);
+        start.preservePlayInstance = true;
+    }
     ++m_playbackCommandGeneration;
     PlayableSource checked;
     if (((purpose == ResolvePurpose::Revalidate && m_preparedLeaseChecked)
@@ -1431,6 +1669,9 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
     if (superseded()) return;
     if (track.hasServiceSource()) {
         if (!m_mediaResolver) {
+            transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused,
+                                        QStringLiteral("unresolvable"),
+                                        QStringLiteral("No media resolver available"));
             emit trackUnresolvable(track);
             if (start.restoredPositionMs >= 0) stop();
             else skipCurrentTrack();
@@ -1499,7 +1740,13 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
                                                  start.stagedStart ? RouteWait::Kind::StagedAutoNext
                                                              : RouteWait::Kind::PlayCurrent))
                         return;
+                    const QString code = !result.ok() && !result.error.code.isEmpty()
+                        ? result.error.code : QStringLiteral("resolve_failed");
+                    const QString message = !result.ok() && !result.error.message.isEmpty()
+                        ? result.error.message
+                        : QStringLiteral("Extension media is unavailable or its stream handle has expired");
                     if (!result.ok() && result.error.code == QStringLiteral("storage_unavailable")) {
+                        guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
                         guard->stop();
                         emit guard->trackStartSkipped(track, result.error.message.isEmpty()
                             ? QStringLiteral("Extension report storage is unavailable") : result.error.message);
@@ -1508,26 +1755,24 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
                     if (!result.ok() && (result.error.code == QStringLiteral("needs_sign_in")
                                          || result.error.code == QStringLiteral("choose_account")
                                          || result.error.code == QStringLiteral("extension_disabled"))) {
+                        guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
                         guard->stop();
                         emit guard->trackStartBlocked(result.error.message);
                         return;
                     }
                     if (start.restoredPositionMs >= 0) {
+                        guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
                         guard->stop();
                         emit guard->trackStartSkipped(track, result.error.message.isEmpty()
                             ? QStringLiteral("Could not restore the service track") : result.error.message);
                         return;
                     }
                     if (result.status != Async::Status::Canceled && result.status != Async::Status::Superseded) {
-                        const QString code = !result.ok() && !result.error.code.isEmpty()
-                            ? result.error.code : QStringLiteral("resolve_failed");
                         guard->m_sessionTracker->recordResolveFailed(track, code, guard->m_qualityPolicy.requested,
                             routedConnectionId, 0, guard->m_startUserInitiated, ++guard->m_playbackSessionGeneration,
                             routedMediaPath);
                     }
-                    const QString message = !result.ok() && !result.error.message.isEmpty()
-                        ? result.error.message
-                        : QStringLiteral("Extension media is unavailable or its stream handle has expired");
+                    guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, code, message);
                     emit guard->trackStartSkipped(track, message, result.error.code);
                     if (++guard->m_resolutionFailures >= guard->m_queue.size()) {
                         guard->stop();
@@ -1537,8 +1782,12 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
                     return;
                 }
                 result.value->timingAttempt = timingAttempt;
+                ServiceStart effectiveStart = start;
+                if (guard->m_pendingServiceStart) {
+                    effectiveStart.startPaused = guard->m_pendingServiceStart->startPaused;
+                }
                 guard->admitResolvedTrack(guard->m_queue.at(guard->m_queueIndex), std::move(*result.value),
-                                          start, generation);
+                                          effectiveStart, generation);
             }, timingAttempt);
         if (std::exchange(*dispatching, false) && generation == m_startGeneration) {
             m_resolveRequest = request;
@@ -1548,12 +1797,18 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
     }
     const QString playbackPath = resolvePath(track);
     if (playbackPath.isEmpty()) {
+        transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused,
+                                    QStringLiteral("unresolvable"),
+                                    QStringLiteral("Track path could not be resolved"));
         emit trackUnresolvable(track);
         skipCurrentTrack();
         return;
     }
 
     if (isDsdTrack(track) && m_skipDsdTakeoverBlock) {
+        transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused,
+                                    QStringLiteral("dsd-takeover-declined"),
+                                    QStringLiteral("DSD device takeover was declined for this queue block"));
         emit trackStartSkipped(track, QStringLiteral("DSD device takeover was declined for this queue block"));
         skipCurrentTrack();
         return;
@@ -1562,6 +1817,8 @@ void PlayerCore::playCurrent(ServiceStart start, ResolvePurpose purpose)
     const PlaybackStartPlan plan = m_playbackStartPlanner
         ? m_playbackStartPlanner(track) : PlaybackStartPlan{};
     if (plan.action == PlaybackStartPlan::Action::Skip) {
+        transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused,
+                                    QStringLiteral("start-skipped"), plan.reason);
         emit trackStartSkipped(track, plan.reason);
         skipCurrentTrack();
         return;
@@ -1627,21 +1884,30 @@ void PlayerCore::admitResolvedTrack(Track track, PlayableSource source, ServiceS
             if (!ok) guard->m_sessionTracker->discardDurableStart(event.sessionId);
             else guard->m_sessionTracker->settleAdmittedStart(event, PlaybackSessionEvent::EndReason::Error,
                                                               QStringLiteral("lease_unavailable"));
-            emit guard->trackStartSkipped(track, !problem.isEmpty() ? problem
+            const QString failCode = !ok ? QStringLiteral("storage_unavailable") : QStringLiteral("lease_unavailable");
+            const QString failMsg = !problem.isEmpty() ? problem
                 : !ok ? QStringLiteral("Extension report storage is unavailable")
-                      : QStringLiteral("Extension stream source is unavailable"));
+                      : QStringLiteral("Extension stream source is unavailable");
+            guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused, failCode, failMsg);
+            emit guard->trackStartSkipped(track, failMsg);
             guard->stop();
             return;
         }
         if (resume) {
             guard->m_sessionTracker->publishDurableStart(event);
+            if (!guard->m_playInstanceId.isEmpty()) {
+                emit guard->playInstanceDurable(guard->m_playInstanceId, event.sessionId);
+            }
             if (guard->m_startGeneration == generation && std::exchange(guard->m_resumeAfterAdmission, std::nullopt).value_or(false))
                 guard->resumeActiveSource();
             return;
         }
+        const bool effectiveStartPaused = guard->m_pendingServiceStart
+            ? guard->m_pendingServiceStart->startPaused
+            : start.startPaused;
         guard->m_pendingServiceStart.reset();
         guard->startResolvedTrack(guard->m_queue.at(guard->m_queueIndex), source,
-                                  start.notifyScrobbler, start.startPaused, {}, start.stagedStart, &event);
+                                  start.notifyScrobbler, effectiveStartPaused, {}, start.stagedStart, &event);
     });
 }
 
@@ -1828,8 +2094,14 @@ void PlayerCore::startResolvedTrack(Track track, PlayableSource source, bool not
     m_pausedAtMs = 0;
     m_resolutionFailures = 0;
     const auto startGeneration = m_startGeneration;
-    if (durableStart) m_sessionTracker->publishDurableStart(*durableStart);
-    else m_sessionTracker->stage(m_currentTrack, m_activeSource, m_startUserInitiated, ++m_playbackSessionGeneration);
+    if (durableStart) {
+        m_sessionTracker->publishDurableStart(*durableStart);
+        if (!m_playInstanceId.isEmpty()) {
+            emit playInstanceDurable(m_playInstanceId, durableStart->sessionId);
+        }
+    } else {
+        m_sessionTracker->stage(m_currentTrack, m_activeSource, m_startUserInitiated, ++m_playbackSessionGeneration);
+    }
     if (startGeneration != m_startGeneration) return;
     markVisited(m_queueIndex);
     emit currentTrackChanged(m_currentTrack, notifyScrobbler);
@@ -1867,6 +2139,9 @@ void PlayerCore::resolveDsdTakeover(bool accepted)
     m_pendingDsdTakeover.active = false;
     if (!accepted) {
         m_skipDsdTakeoverBlock = true;
+        transitionPlayInstanceState(muzaiten::PlayInstanceState::Refused,
+                                    QStringLiteral("dsd-takeover-declined"),
+                                    QStringLiteral("DSD device takeover was declined"));
         emit trackStartSkipped(pending.track, QStringLiteral("DSD device takeover was declined"));
         skipCurrentTrack(pending.injectTrack ? pending.track.path : QString());
         return;
@@ -2137,6 +2412,7 @@ void PlayerCore::pause()
 {
     if (m_resumeAfterAdmission) m_resumeAfterAdmission = false;
     if (m_pendingServiceResume) m_pendingServiceResume->playing = false;
+    if (m_pendingServiceStart) m_pendingServiceStart->startPaused = true;
     m_backend->pause();
 }
 
@@ -2159,6 +2435,10 @@ void PlayerCore::play()
         return;
     }
     m_routeWait.reset();
+    if (m_pendingServiceStart) {
+        m_pendingServiceStart->startPaused = false;
+        return;
+    }
     if (m_pendingServiceResume) {
         m_pendingServiceResume->playing = true;
         return;
@@ -2232,6 +2512,10 @@ void PlayerCore::stop()
     m_sessionTracker->end(PlaybackSessionEvent::EndReason::Stopped);
     m_pendingStagedStartPath.clear();
     disarmStopAfter(/*restoreGaplessPreparation=*/false);
+    if (m_playInstanceState != muzaiten::PlayInstanceState::None
+        && m_playInstanceState != muzaiten::PlayInstanceState::Refused) {
+        transitionPlayInstanceState(muzaiten::PlayInstanceState::Ended);
+    }
     m_backend->stop();
 }
 
@@ -2327,6 +2611,11 @@ void PlayerCore::seekTo(qint64 positionMs)
     if (m_pendingServiceResume) m_pendingServiceResume->position = positionMs;
     m_sessionTracker->seek(from, positionMs);
     if (!withdrawn) m_backend->seek(positionMs);
+    if (!m_playInstanceId.isEmpty()
+        && (m_playInstanceState == muzaiten::PlayInstanceState::Audible
+            || m_playInstanceState == muzaiten::PlayInstanceState::Paused)) {
+        publishTimebaseSnapshot(positionMs, m_playInstanceRate);
+    }
     if (duration > 0 && positionMs >= std::max<qint64>(0, duration - 10000)) prepareNext();
 }
 
@@ -2951,6 +3240,7 @@ void PlayerCore::removeRows(const QVector<int> &rows, const QString &actorId)
         m_currentTrack = {};
         m_pendingStagedStartPath.clear();
         disarmStopAfter(/*restoreGaplessPreparation=*/false);
+        transitionPlayInstanceState(muzaiten::PlayInstanceState::Ended);
         m_backend->stop();
         emit playbackCleared();
     }
@@ -3065,6 +3355,7 @@ void PlayerCore::clearAll(const QString &actorId)
     ++m_queueRevision;
     prepareNext();
     emit queueChanged();
+    transitionPlayInstanceState(muzaiten::PlayInstanceState::Ended);
     m_backend->stop();
     emit playbackCleared();
 }
@@ -4999,6 +5290,7 @@ void PlayerCore::commitInjectedLocalTrack(const Track &track, const QString &pla
     ++m_playbackCommandGeneration;
     releaseActiveLease();
     releasePreparedLease();
+    mintPlayInstance(occurrence.queueOccurrenceId, muzaiten::PlayInstanceState::Pending, 0);
     startTrack(m_queue.at(m_queueIndex), playbackPath, notifyScrobbler, startPaused, plan, timingAttempt);
 }
 
@@ -5078,6 +5370,7 @@ PlayerCore::InjectedAdmission PlayerCore::startInjectedExtensionTrack(
     pending.excludePaths = m_transientExcludePaths;
     pending.excludePaths.insert(occurrence.path);
     m_pendingInjectedServiceStart = pending;
+    mintPlayInstance(occurrence.queueOccurrenceId, muzaiten::PlayInstanceState::Pending, 0);
 
     auto syncOutcome = std::make_shared<InjectedAdmission>(InjectedAdmission::Deferred);
     resolvePendingInjectedServiceStart(std::move(pending), syncOutcome);
@@ -5831,6 +6124,16 @@ void PlayerCore::onPreparedTrackStarted()
     m_sessionTracker->gapless(m_currentTrack, m_activeSource,
                               admitted ? admitted->sessionGeneration : ++m_playbackSessionGeneration,
                               admitted ? &*admitted : nullptr);
+    const auto gaplessState = triggered
+        ? muzaiten::PlayInstanceState::Paused
+        : muzaiten::PlayInstanceState::Audible;
+    mintPlayInstance(m_currentTrack.queueOccurrenceId, gaplessState, 0);
+    if (admitted) {
+        emit playInstanceDurable(m_playInstanceId, admitted->sessionId);
+    }
+    if (gaplessState == muzaiten::PlayInstanceState::Audible) {
+        emit playInstanceFirstAudible(m_playInstanceId);
+    }
     if (triggered) {
         m_pendingStagedStartPath = m_currentTrack.path;
     }
@@ -5936,5 +6239,6 @@ void PlayerCore::finishCurrentTrack(std::optional<PreResolvedAutoNext> preResolv
     releasePreparedLease();
     disarmStopAfter(/*restoreGaplessPreparation=*/false);
     m_pendingStagedStartPath.clear();
+    transitionPlayInstanceState(muzaiten::PlayInstanceState::Ended);
     m_backend->stop();
 }

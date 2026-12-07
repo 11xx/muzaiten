@@ -7,11 +7,14 @@
 
 #include <QElapsedTimer>
 #include <QObject>
+#include <functional>
 
 class PlaybackSessionTracker final : public QObject {
     Q_OBJECT
 public:
+    using Clock = std::function<qint64()>;
     explicit PlaybackSessionTracker(QObject *parent = nullptr);
+    void setClock(Clock monotonicClock, Clock wallClock = {});
     void stage(const Track &track, const QJsonObject &context, bool userInitiated, quint64 sessionGeneration = 0);
     void stage(const Track &track, const PlayableSource &source, bool userInitiated, quint64 sessionGeneration = 0);
     void gapless(const Track &track, const QJsonObject &context, quint64 sessionGeneration = 0);
@@ -49,12 +52,23 @@ private:
     void begin(const QString &gaplessFrom = {});
     void emitEvent(PlaybackSessionEvent::Kind kind);
     void applySource(const PlayableSource &source);
+    qint64 wallNowMs() const;
+    void startMonotonicClock();
+    qint64 restartMonotonicClock();
+    void startGaplessClock();
+    std::optional<qint64> gaplessElapsedMs() const;
     PlaybackSessionEvent m_event;
     QString m_stagedTrackPath;
     std::optional<QString> m_admittedConnection;
     PlaybackBackend::State m_state = PlaybackBackend::State::Stopped;
+    Clock m_monotonicClock;
+    Clock m_wallClock;
     QElapsedTimer m_clock;
     QElapsedTimer m_gaplessElapsed;
+    qint64 m_monotonicStartMs = 0;
+    qint64 m_gaplessStartMs = 0;
+    bool m_monotonicValid = false;
+    bool m_gaplessValid = false;
     qint64 m_lastPosition = -1;
     qint64 m_lastProgress = 0;
     qint64 m_gaplessPrevPositionMs = -1;

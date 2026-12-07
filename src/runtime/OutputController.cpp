@@ -8,6 +8,7 @@
 #include <QUrl>
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 
 namespace {
@@ -94,12 +95,16 @@ OutputController::OutputController(PlayerCore *player, PlaybackBackend *backend,
     assertOwner(this);
     Q_ASSERT(player != nullptr && backend != nullptr);
     Q_ASSERT(player->thread() == thread() && backend->thread() == thread());
-    m_promptTimer.setInterval(1000);
+    m_promptTimer.setSingleShot(true);
     connect(&m_promptTimer, &QTimer::timeout, this, [this]() {
-        if (--m_promptSeconds <= 0)
-            resolveDsdTakeover(m_promptId, false);
-        else
-            publishDsdPrompt();
+        if (m_promptId == 0)
+            return;
+        if (pollPromptDeadline())
+            return;
+        if (!m_clock) {
+            const qint64 remaining = std::max<qint64>(1, m_promptDeadlineMs - monotonicNowMs());
+            m_promptTimer.start(static_cast<int>(std::min<qint64>(remaining, qint64{60000})));
+        }
     });
     m_releaseTimer.setSingleShot(true);
     connect(&m_releaseTimer, &QTimer::timeout, this, &OutputController::releaseHeldOutputDevice);
@@ -130,6 +135,58 @@ void OutputController::setProfileSaver(ProfileSaver saver)
 {
     assertOwner(this);
     m_saveProfile = std::move(saver);
+}
+
+void OutputController::setClock(Clock clock)
+{
+    assertOwner(this);
+    m_clock = std::move(clock);
+    if (m_clock && m_promptTimer.isActive()) {
+        m_promptTimer.stop();
+    }
+}
+
+void OutputController::setPromptTimeoutMs(qint64 timeoutMs)
+{
+    assertOwner(this);
+    m_promptTimeoutMs = std::max<qint64>(1, timeoutMs);
+}
+
+void OutputController::setTakeoverSettleDelayMs(int delayMs)
+{
+    assertOwner(this);
+    m_takeoverSettleDelayMs = std::max(0, delayMs);
+}
+
+qint64 OutputController::monotonicNowMs() const
+{
+    if (m_clock) return m_clock();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+int OutputController::takeoverSecondsRemaining() const
+{
+    if (m_promptId == 0) return 0;
+    const qint64 remainingMs = std::max<qint64>(0, m_promptDeadlineMs - monotonicNowMs());
+    return static_cast<int>((remainingMs + 999) / 1000);
+}
+
+QString OutputController::promptNoticeText() const
+{
+    return QStringLiteral("DSD needs %1. Take over for bit-perfect playback? Skipping in %2s")
+        .arg(m_promptLabel)
+        .arg(takeoverSecondsRemaining());
+}
+
+bool OutputController::pollPromptDeadline()
+{
+    assertOwner(this);
+    if (m_promptId == 0) return false;
+    if (monotonicNowMs() < m_promptDeadlineMs) return false;
+    closeDsdPrompt(muzaiten::PromptReplyStatus::Expired);
+    m_player->resolveDsdTakeover(false);
+    return true;
 }
 
 void OutputController::initializeProfile(const PlaybackProfile &profile)
@@ -393,8 +450,8 @@ void OutputController::showDsdTakeoverPrompt(const Track &, const QString &devic
         m_player->resolveDsdTakeover(false);
         return;
     }
-    if (!m_frontendAvailable) {
-        if (m_frontendSeen) m_player->resolveDsdTakeover(false);
+    if (!m_frontendAvailable && m_frontendSeen) {
+        m_player->resolveDsdTakeover(false);
         return;
     }
     m_promptId = ++m_nextPromptId;
@@ -402,47 +459,102 @@ void OutputController::showDsdTakeoverPrompt(const Track &, const QString &devic
     m_promptDeviceId = m_profile.deviceId;
     const auto dev = AudioDeviceControl::findSelected(m_promptDeviceId, device);
     m_promptLabel = dev ? dev->description : device;
-    m_promptSeconds = 10;
+    m_promptIssuedMs = monotonicNowMs();
+    m_promptDeadlineMs = m_promptIssuedMs + m_promptTimeoutMs;
+    m_activePrompt = muzaiten::RuntimePrompt{
+        m_promptId,
+        muzaiten::RuntimePrompt::Kind::DsdTakeover,
+        m_promptLabel,
+        m_promptIssuedMs,
+        m_promptDeadlineMs,
+        muzaiten::RuntimePrompt::Action::Decline,
+        {muzaiten::ClientAccessTier::Interactive},
+    };
     publishDsdPrompt();
-    m_promptTimer.start();
+    if (!m_clock) {
+        m_promptTimer.start(static_cast<int>(std::min<qint64>(m_promptTimeoutMs, qint64{60000})));
+    }
 }
 
 void OutputController::publishDsdPrompt()
 {
-    emit takeoverPromptChanged(m_promptId, m_promptLabel, m_promptSeconds);
-    emit notice(QStringLiteral("DSD needs %1. Take over for bit-perfect playback? Skipping in %2s")
-                    .arg(m_promptLabel).arg(m_promptSeconds), 0);
+    emit takeoverPromptChanged(m_promptId, m_promptLabel, takeoverSecondsRemaining());
+    if (m_activePrompt) {
+        emit runtimePromptOpened(*m_activePrompt);
+    }
+    emit notice(promptNoticeText(), 0);
 }
 
-void OutputController::closeDsdPrompt()
+void OutputController::closeDsdPrompt(std::optional<muzaiten::PromptReplyStatus> resolutionStatus)
 {
     m_promptTimer.stop();
     const quint64 id = std::exchange(m_promptId, 0);
     m_promptDevice.clear();
     m_promptDeviceId.clear();
     m_promptLabel.clear();
-    m_promptSeconds = 0;
-    if (id != 0)
+    m_promptIssuedMs = 0;
+    m_promptDeadlineMs = 0;
+    m_activePrompt.reset();
+    if (id != 0) {
+        if (resolutionStatus.has_value()) {
+            m_resolvedPrompts.insert(id, *resolutionStatus);
+        } else if (!m_resolvedPrompts.contains(id)) {
+            m_resolvedPrompts.insert(id, muzaiten::PromptReplyStatus::AlreadyResolved);
+        }
         emit takeoverPromptClosed(id);
+    }
 }
 
-void OutputController::resolveDsdTakeover(quint64 requestId, bool accepted)
+muzaiten::PromptReplyResult OutputController::resolveDsdTakeover(
+    quint64 requestId, bool accepted, muzaiten::ClientAccessTier tier)
 {
     assertOwner(this);
-    if (requestId == 0 || requestId != m_promptId)
-        return;
+    if (requestId == 0) {
+        return {muzaiten::PromptReplyStatus::AlreadyResolved,
+                QStringLiteral("already-resolved"),
+                QStringLiteral("DSD takeover prompt is not active"),
+                requestId};
+    }
+    if (requestId != m_promptId) {
+        const auto recorded = m_resolvedPrompts.value(requestId, muzaiten::PromptReplyStatus::AlreadyResolved);
+        if (recorded == muzaiten::PromptReplyStatus::Expired) {
+            return {muzaiten::PromptReplyStatus::Expired,
+                    QStringLiteral("prompt-expired"),
+                    QStringLiteral("DSD takeover prompt expired before a response arrived"),
+                    requestId};
+        }
+        return {muzaiten::PromptReplyStatus::AlreadyResolved,
+                QStringLiteral("already-resolved"),
+                QStringLiteral("DSD takeover prompt has already been resolved"),
+                requestId};
+    }
+    if (monotonicNowMs() >= m_promptDeadlineMs) {
+        pollPromptDeadline();
+        return {muzaiten::PromptReplyStatus::Expired,
+                QStringLiteral("prompt-expired"),
+                QStringLiteral("DSD takeover prompt deadline elapsed and safe default was applied"),
+                requestId};
+    }
+    if (!m_activePrompt || !m_activePrompt->allowsTier(tier)) {
+        return {muzaiten::PromptReplyStatus::Unauthorized,
+                QStringLiteral("unauthorized-tier"),
+                QStringLiteral("Client access tier is not authorized to respond to this prompt"),
+                requestId};
+    }
     const QString hw = m_promptDevice;
     const QString id = m_promptDeviceId;
-    closeDsdPrompt();
+    closeDsdPrompt(muzaiten::PromptReplyStatus::AlreadyResolved);
+    const muzaiten::PromptReplyResult acceptedReply{
+        muzaiten::PromptReplyStatus::Accepted, {}, {}, requestId};
     if (!accepted) {
         m_player->resolveDsdTakeover(false);
-        return;
+        return acceptedReply;
     }
     const auto dev = AudioDeviceControl::findSelected(id, hw);
     if (!dev) {
         emit notice(QStringLiteral("The requested DSD device is no longer available"), 8000);
         m_player->resolveDsdTakeover(false);
-        return;
+        return acceptedReply;
     }
     const quint64 transition = ++m_transition;
     const quint64 transport = m_transportGeneration;
@@ -452,7 +564,7 @@ void OutputController::resolveDsdTakeover(quint64 requestId, bool accepted)
         if (!AudioDeviceControl::takeOver(*dev, &error)) {
             emit notice(QStringLiteral("DSD takeover failed: %1").arg(error), 8000);
             m_player->resolveDsdTakeover(false);
-            return;
+            return acceptedReply;
         }
         tookOver = true;
         m_takenOverDevice = dev->hwPath;
@@ -485,10 +597,11 @@ void OutputController::resolveDsdTakeover(quint64 requestId, bool accepted)
         if (requestId == m_nextPromptId)
             m_player->resolveDsdTakeover(false);
     };
-    if (tookOver)
-        QTimer::singleShot(400, this, start);
+    if (tookOver && m_takeoverSettleDelayMs > 0)
+        QTimer::singleShot(m_takeoverSettleDelayMs, this, start);
     else
         start();
+    return acceptedReply;
 }
 
 bool OutputController::canReleaseOutputDevice() const
@@ -630,9 +743,12 @@ void OutputController::setFrontendAvailable(bool available)
     m_frontendAvailable = available;
     if (available) {
         m_frontendSeen = true;
-        if (m_promptId == 0) {
-            if (const auto pending = m_player->pendingDsdTakeoverRequest())
-                showDsdTakeoverPrompt(pending->track, pending->device);
+        if (m_promptId != 0) {
+            if (!pollPromptDeadline() && m_promptId != 0) {
+                emit notice(promptNoticeText(), 0);
+            }
+        } else if (const auto pending = m_player->pendingDsdTakeoverRequest()) {
+            showDsdTakeoverPrompt(pending->track, pending->device);
         }
     } else if (m_promptId != 0) {
         resolveDsdTakeover(m_promptId, false);

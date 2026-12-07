@@ -69,6 +69,8 @@ public:
     void bumpIncarnation();
     void setClock(std::function<qint64()> clock);
     void setDedupPolicy(qint64 windowMs, int maxEntriesPerActor);
+    CommandAdmission admitCommand(Async::RequestId request, CoreCommand command);
+    bool pollPromptDeadlines();
     bool isReady() const { return m_ready; }
     bool isStopping() const { return m_stopping; }
     bool isDrained() const { return m_drained; }
@@ -125,6 +127,7 @@ signals:
     void stopped(bool clean);
     void snapshotChanged(PlayerSnapshot snapshot);
     void commandFinished(CommandReply reply);
+    void commandMilestone(CommandMilestone milestone);
     void notice(QString message, int timeoutMs);
     void showWindowRequested();
     void releaseWindowRequested(quint64 showGeneration);
@@ -145,9 +148,18 @@ private:
                                                          const std::function<bool()> &)> scan,
         std::function<void(Async::Result<muzaiten::domain::PairedCut>)> done);
     struct State;
+    struct ExecutionOutcome {
+        CommandReply reply;
+        muzaiten::PlayInstanceId mintedPlayInstanceId;
+        Async::Revision effectWatermark = 0;
+        QVector<CommandMilestone> deferredMilestones;
+    };
     static CommandReply executeCommand(AppCore &core, SnapshotPublisher &publisher,
                                        State &hostState, Async::RequestId request,
                                        const CoreCommand &command);
+    static ExecutionOutcome executeCommandWithMilestones(AppCore &core, SnapshotPublisher &publisher,
+                                                         State &hostState, Async::RequestId request,
+                                                         const CoreCommand &command);
     std::shared_ptr<State> m_state;
     Mode m_mode;
     BackendFactory m_backendFactory;

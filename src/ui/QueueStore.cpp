@@ -139,7 +139,7 @@ void QueueStore::setSnapshot(const QueueSnapshot &snapshot)
 }
 RowRef QueueStore::rowRef(int row) const
 {
-    if (row < 0 || row >= m_tracks.size()) return {m_revision, row, {}, {}};
+    if (row < 0 || row >= m_tracks.size()) return {m_revision, row, {}, {}, {}};
     const auto &track = m_tracks.at(row);
-    return {m_revision, row, track.path, track.queueOccurrenceId};
+    return {m_revision, row, track.path, track.queueOccurrenceId, {}};
 }

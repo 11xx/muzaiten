@@ -82,6 +82,65 @@ QJsonObject PlaybackSessionEvent::toJson() const
 
 PlaybackSessionTracker::PlaybackSessionTracker(QObject *parent) : QObject(parent) {}
 
+void PlaybackSessionTracker::setClock(Clock monotonicClock, Clock wallClock)
+{
+    m_monotonicClock = std::move(monotonicClock);
+    m_wallClock = std::move(wallClock);
+    m_monotonicValid = false;
+    m_gaplessValid = false;
+    m_clock.invalidate();
+    m_gaplessElapsed.invalidate();
+}
+
+qint64 PlaybackSessionTracker::wallNowMs() const
+{
+    if (m_wallClock) return m_wallClock();
+    if (m_monotonicClock) return m_monotonicClock();
+    return QDateTime::currentMSecsSinceEpoch();
+}
+
+void PlaybackSessionTracker::startMonotonicClock()
+{
+    if (m_monotonicClock) {
+        m_monotonicStartMs = m_monotonicClock();
+        m_monotonicValid = true;
+    } else {
+        m_clock.start();
+    }
+}
+
+qint64 PlaybackSessionTracker::restartMonotonicClock()
+{
+    if (m_monotonicClock) {
+        const qint64 now = m_monotonicClock();
+        const qint64 elapsed = m_monotonicValid ? std::max<qint64>(0, now - m_monotonicStartMs) : 0;
+        m_monotonicStartMs = now;
+        m_monotonicValid = true;
+        return elapsed;
+    }
+    return m_clock.isValid() ? m_clock.restart() : 0;
+}
+
+void PlaybackSessionTracker::startGaplessClock()
+{
+    if (m_monotonicClock) {
+        m_gaplessStartMs = m_monotonicClock();
+        m_gaplessValid = true;
+    } else {
+        m_gaplessElapsed.start();
+    }
+}
+
+std::optional<qint64> PlaybackSessionTracker::gaplessElapsedMs() const
+{
+    if (m_monotonicClock) {
+        if (!m_gaplessValid) return std::nullopt;
+        return std::max<qint64>(0, m_monotonicClock() - m_gaplessStartMs);
+    }
+    if (!m_gaplessElapsed.isValid()) return std::nullopt;
+    return m_gaplessElapsed.elapsed();
+}
+
 void PlaybackSessionTracker::applySource(const PlayableSource &source)
 {
     m_event.reportContext = source.reportContext;
@@ -121,7 +180,7 @@ void PlaybackSessionTracker::stage(const Track &track, const PlayableSource &sou
     m_pendingSeek = false;
     m_awaitingGaplessBaseline = false;
     m_outputSwitch = false;
-    m_clock.start();
+    startMonotonicClock();
 }
 
 void PlaybackSessionTracker::begin(const QString &gaplessFrom)
@@ -141,7 +200,7 @@ PlaybackSessionEvent PlaybackSessionTracker::prepareDurableStart(bool userResume
     m_started = true;
     m_event.sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     m_event.kind = PlaybackSessionEvent::Kind::Started;
-    m_event.atMs = QDateTime::currentMSecsSinceEpoch();
+    m_event.atMs = wallNowMs();
     ++m_event.eventSeq;
     return m_event;
 }
@@ -185,7 +244,7 @@ void PlaybackSessionTracker::settleAdmittedStart(const PlaybackSessionEvent &sta
         m_event.endReason = reason;
         m_event.error = error;
         m_event.kind = PlaybackSessionEvent::Kind::Ended;
-        m_event.atMs = QDateTime::currentMSecsSinceEpoch();
+        m_event.atMs = wallNowMs();
         ++m_event.eventSeq;
         terminal = m_event;
         terminal.alreadyDurable = false;
@@ -204,7 +263,7 @@ void PlaybackSessionTracker::settleAdmittedStart(const PlaybackSessionEvent &sta
         terminal.alreadyDurable = false;
         terminal.positionMs = 0;
         terminal.audibleMs = 0;
-        terminal.atMs = QDateTime::currentMSecsSinceEpoch();
+        terminal.atMs = wallNowMs();
         terminal.eventSeq = started.eventSeq + 1;
     }
     emit eventReady(terminal);
@@ -223,6 +282,7 @@ PlaybackSessionEvent PlaybackSessionTracker::prepareGaplessStart(
     const Track &track, const PlayableSource &source, quint64 generation) const
 {
     PlaybackSessionTracker successor;
+    successor.setClock(m_monotonicClock, m_wallClock);
     successor.stage(track, source, false, generation);
     successor.m_event.prospectiveStart = true;
     successor.m_event.gaplessFrom = currentSessionId();
@@ -238,7 +298,7 @@ void PlaybackSessionTracker::gapless(const Track &track, const PlayableSource &s
     stage(track, source, false, sessionGeneration);
     m_gaplessPrevPositionMs = prevPosition;
     m_awaitingGaplessBaseline = true;
-    m_gaplessElapsed.start();
+    startGaplessClock();
     m_lastPosition = -1;
     if (admitted) {
         m_event = *admitted;
@@ -269,7 +329,7 @@ void PlaybackSessionTracker::recordResolveFailed(const Track &track, const QStri
     terminal.userInitiated = userInitiated;
     terminal.endReason = PlaybackSessionEvent::EndReason::ResolveFailed;
     terminal.error = errorCode.isEmpty() ? QStringLiteral("resolve_failed") : errorCode;
-    terminal.atMs = QDateTime::currentMSecsSinceEpoch();
+    terminal.atMs = wallNowMs();
     terminal.positionMs = 0;
     terminal.audibleMs = 0;
     emit eventReady(terminal);
@@ -284,7 +344,7 @@ void PlaybackSessionTracker::beginOutputSwitch(qint64 positionMs)
         m_lastPosition = positionMs;
         m_event.positionMs = positionMs;
     }
-    m_clock.start();
+    startMonotonicClock();
 }
 
 void PlaybackSessionTracker::updateSource(const PlayableSource &source)
@@ -302,7 +362,7 @@ void PlaybackSessionTracker::finishOutputSwitch(qint64 positionMs)
         m_lastPosition = positionMs;
         m_event.positionMs = positionMs;
     }
-    m_clock.start();
+    startMonotonicClock();
 }
 
 bool PlaybackSessionTracker::attachListenId(const QString &sessionId, const QString &listenId)
@@ -318,7 +378,7 @@ void PlaybackSessionTracker::stateChanged(PlaybackBackend::State state)
 {
     const auto previous = m_state;
     m_state = state;
-    m_clock.start();
+    startMonotonicClock();
     if (m_outputSwitch || m_admitting || !m_started || previous == state) return;
     if (state == PlaybackBackend::State::Paused) emitEvent(PlaybackSessionEvent::Kind::Paused);
     else if (state == PlaybackBackend::State::Buffering) emitEvent(PlaybackSessionEvent::Kind::StallStarted);
@@ -331,12 +391,13 @@ void PlaybackSessionTracker::stateChanged(PlaybackBackend::State state)
 void PlaybackSessionTracker::sample(qint64 positionMs)
 {
     if (!m_staged || m_admitting || m_outputSwitch || positionMs < 0) return;
-    const qint64 elapsed = m_clock.isValid() ? m_clock.restart() : 0;
+    const qint64 elapsed = restartMonotonicClock();
     if (m_awaitingGaplessBaseline) {
         // Ignore a trailing position poll left over from the outgoing track at
         // the gapless boundary, and accept the successor's initial position
         // without emitting a spurious seek.
-        if (m_gaplessElapsed.isValid() && m_gaplessElapsed.elapsed() < 1500
+        if (const auto gaplessElapsed = gaplessElapsedMs();
+            gaplessElapsed.has_value() && *gaplessElapsed < 1500
             && m_gaplessPrevPositionMs > 2000 && positionMs >= m_gaplessPrevPositionMs - 1500) {
             return;
         }
@@ -381,7 +442,7 @@ void PlaybackSessionTracker::seek(qint64 fromMs, qint64 toMs)
     m_event.seekFromMs = fromMs;
     m_event.positionMs = toMs;
     m_lastPosition = toMs;
-    m_clock.start();
+    startMonotonicClock();
     if (m_started && !m_admitting && !m_outputSwitch) emitEvent(PlaybackSessionEvent::Kind::Seeked);
 }
 
@@ -392,7 +453,7 @@ void PlaybackSessionTracker::end(PlaybackSessionEvent::EndReason reason, const Q
         m_event.endReason = reason;
         m_event.error = error;
         m_event.kind = PlaybackSessionEvent::Kind::Ended;
-        m_event.atMs = QDateTime::currentMSecsSinceEpoch();
+        m_event.atMs = wallNowMs();
         ++m_event.eventSeq;
         terminal = m_event;
     }
@@ -411,7 +472,7 @@ void PlaybackSessionTracker::end(PlaybackSessionEvent::EndReason reason, const Q
 void PlaybackSessionTracker::emitEvent(PlaybackSessionEvent::Kind kind)
 {
     m_event.kind = kind;
-    m_event.atMs = QDateTime::currentMSecsSinceEpoch();
+    m_event.atMs = wallNowMs();
     ++m_event.eventSeq;
     emit eventReady(m_event);
 }

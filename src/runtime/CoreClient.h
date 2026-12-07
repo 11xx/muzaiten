@@ -62,6 +62,10 @@ public:
     int playNextInsertIndex() const;
     QString currentOccurrenceId() const;
     QString playNextBoundaryOccurrenceId() const;
+    muzaiten::PlayInstanceId playInstanceId() const;
+    muzaiten::PlayInstanceState playInstanceState() const;
+    muzaiten::TimebaseSnapshot timebase() const;
+    std::optional<muzaiten::RuntimePrompt> activePrompt() const;
     Async::Revision playlistRevision() const;
     Async::Revision playlistDiffRevision() const;
     const Track &currentTrack() const;
@@ -82,6 +86,10 @@ public:
                                     bool startPaused = false, bool explicitJump = false,
                                     bool userInitiated = true);
     void next(); void previous(); void togglePlayPause(); void play(); void stop();
+    Async::RequestId pauseInstance(const QString &playInstanceId, bool global = false);
+    Async::RequestId nextFromInstance(const QString &playInstanceId, bool global = false);
+    Async::RequestId seekInstance(qint64 positionMs, const QString &playInstanceId, bool global = false);
+    Async::RequestId resolveDsdTakeoverPrompt(quint64 requestId, bool accepted);
     void seekRelative(qint64 offsetMs); void setVolume(double volume);
     void setRepeatMode(RepeatMode mode); void setShuffleMode(ShuffleMode mode);
     void setLibraryShufflePercent(int percent); void setRadioShufflePercent(int percent);
@@ -150,6 +158,10 @@ public:
     CoreClient(RuntimeHost &host, QString actorId, QObject *parent = nullptr);
     QString actorId() const { return m_actorId; }
     void setActorId(QString actorId) { m_actorId = std::move(actorId); }
+    muzaiten::ClientAccessTier accessTier() const { return m_accessTier; }
+    void setAccessTier(muzaiten::ClientAccessTier tier) { m_accessTier = tier; }
+    bool isStateSubscribed() const { return m_stateSubscribed; }
+    void setStateSubscribed(bool subscribed) { m_stateSubscribed = subscribed; }
     void setAutoStampGeneration(bool enabled) { m_autoStampGeneration = enabled; }
     PlayerClient *player() const { return m_player; }
     BackendClient *backend() const { return m_backend; }
@@ -182,6 +194,7 @@ public:
     const QHash<QString, ScrobbleRemovalStatus> &scrobbleRemovals() const { return m_scrobbleRemovals; }
     AppCore::BackfillStatus backfillStatus() const { return m_snapshot.backfill; }
     bool scrobbleOffline() const { return m_snapshot.scrobbleOffline; }
+    CommandAdmission submit(CoreCommand command);
     Async::RequestId post(CoreCommand command);
     Async::RequestId query(QObject *context, std::function<QJsonObject(AppCore &)> work,
                            std::function<void(Async::Result<QJsonObject>)> done);
@@ -303,6 +316,7 @@ signals:
     void playbackArtworkChanged();
     void snapshotChanged(PlayerSnapshot snapshot);
     void commandFinished(CommandReply reply);
+    void commandMilestone(CommandMilestone milestone);
     void playbackIntentChanged();
     void notice(QString message, int timeoutMs);
     void radioLoadingChanged(bool loading);
@@ -315,6 +329,8 @@ private:
     void acceptScrobbleRemoval(const QString &id, ScrobbleRemovalStatus status);
     QPointer<RuntimeHost> m_host;
     QString m_actorId;
+    muzaiten::ClientAccessTier m_accessTier = muzaiten::ClientAccessTier::Interactive;
+    bool m_stateSubscribed = true;
     bool m_autoStampGeneration = true;
     PlayerClient *m_player;
     BackendClient *m_backend;

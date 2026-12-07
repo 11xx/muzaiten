@@ -14,6 +14,7 @@ struct CommandEnvelope {
     quint64 commandId = 0;
     QByteArray payloadHash{};
     std::optional<qint64> notAfterMs{};
+    std::optional<muzaiten::ClientAccessTier> accessTier{};
 };
 
 struct CoreCommand {
@@ -43,6 +44,9 @@ struct CoreCommand {
     MoveTargetKind moveTargetKind = MoveTargetKind::Index;
     QString afterOccurrenceId{};
     QString afterOccurrenceGeneration{};
+    QString expectedPlayInstanceId{};
+    QString expectedPlayInstanceGeneration{};
+    bool globalTransport = false;
     QVector<Track> tracks{};
     QStringList paths{};
     QString text{};
@@ -76,3 +80,41 @@ struct CommandReply {
     QString actorId{};
 };
 Q_DECLARE_METATYPE(CommandReply)
+
+struct CommandAdmission {
+    enum class Status { Admitted, Refused };
+    Status status = Status::Refused;
+    Async::RequestId request = 0;
+    quint64 commandId = 0;
+    Async::Revision atEpoch = 0;
+    quint64 incarnation = 0;
+    QString actorId{};
+    muzaiten::PlayInstanceId playInstanceId{};
+    Async::Error error{};
+    bool deduplicated = false;
+
+    bool admitted() const { return status == Status::Admitted; }
+};
+Q_DECLARE_METATYPE(CommandAdmission)
+
+struct CommandMilestone {
+    enum class Stage {
+        Executed,
+        Durable,
+        FirstAudible,
+        Superseded,
+        Failed,
+    };
+    Async::RequestId request = 0;
+    quint64 commandId = 0;
+    QString actorId{};
+    Stage stage = Stage::Executed;
+    Async::Revision effectWatermark = 0;
+    Async::Revision queueRevision = 0;
+    muzaiten::PlayInstanceId playInstanceId{};
+    muzaiten::PlayInstanceId supersededByPlayInstanceId{};
+    quint64 supersededByCommandId = 0;
+    QString reportingSessionId{};
+    Async::Error error{};
+};
+Q_DECLARE_METATYPE(CommandMilestone)
