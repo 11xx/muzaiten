@@ -37,6 +37,8 @@ public:
     QJsonObject queueSnapshotObject(const QString &name, const QString &source = {}) const;
     QJsonObject loadQueueSnapshotsRoot() const;
     QJsonObject queueSnapshotByKey(const QString &key) const;
+    void ensureLoaded();
+    void withSnapshots(QObject *context, std::function<void(QJsonObject)> done);
     int savedQueueLimitSetting() const;
     int radioSavedQueueLimitSetting() const;
     bool savedQueueUnlimitedSetting() const;

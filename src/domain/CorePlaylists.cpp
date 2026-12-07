@@ -4597,24 +4597,39 @@ CoreCommandOutcome writeQueue(const Database &db, const QueueCommand &command,
 std::vector<CoreQueueDocument> readQueues(const Database &db, std::string_view role, std::string_view key,
     bool hasQueueHints)
 {
-    Query documents(db, R"(SELECT q.playlist_rid,i.public_id,q.role,q.queue_key,q.name,q.current_index,q.play_next_index,
-        q.source_kind,coalesce(q.source_playlist,''),q.source_name,q.saved_at,q.radio_session,q.ring_seq
-        FROM ops_queue_doc q JOIN identity i ON i.rid=q.playlist_rid WHERE q.retired=0
-        AND (CASE WHEN ?1<>'' THEN q.role=?1 WHEN ?2='' THEN q.role<>'current'
-                  ELSE q.queue_key=?2 OR i.public_id=?2 END)
-        ORDER BY q.saved_at DESC,q.ring_seq DESC,q.playlist_rid DESC)", role, key);
+    constexpr auto kSelectPrefix =
+        "SELECT q.playlist_rid,i.public_id,q.role,q.queue_key,q.name,q.current_index,q.play_next_index,"
+        "q.source_kind,coalesce(q.source_playlist,''),q.source_name,q.saved_at,q.radio_session,q.ring_seq "
+        "FROM ops_queue_doc q JOIN identity i ON i.rid=q.playlist_rid ";
+    std::optional<Query> documents;
+    if (role == "current") {
+        documents.emplace(db, std::string(kSelectPrefix)
+            + "WHERE q.retired=0 AND q.role='current'");
+    } else if (!role.empty()) {
+        documents.emplace(db, std::string(kSelectPrefix)
+            + "WHERE q.retired=0 AND q.role=?1 "
+              "ORDER BY q.saved_at DESC,q.ring_seq DESC,q.playlist_rid DESC", role);
+    } else if (!key.empty()) {
+        documents.emplace(db, std::string(kSelectPrefix)
+            + "WHERE q.retired=0 AND (q.queue_key=?1 OR q.playlist_rid=(SELECT rid FROM identity WHERE public_id=?1)) "
+              "ORDER BY q.saved_at DESC,q.ring_seq DESC,q.playlist_rid DESC", key);
+    } else {
+        documents.emplace(db, std::string(kSelectPrefix)
+            + "WHERE q.retired=0 AND q.role IN ('saved','auto','radio') "
+              "ORDER BY q.saved_at DESC,q.ring_seq DESC,q.playlist_rid DESC");
+    }
     std::vector<CoreQueueDocument> result;
-    while (documents.next()) {
-        const auto text = [&](int column) { return std::string(documents.text(column)); };
-        QueueMetadata metadata{text(3), text(4), documents.integer(5), documents.integer(6),
-            text(7), text(8), text(9), documents.integer(10), text(11)};
-        CoreQueueDocument document{text(1), text(2), std::move(metadata), documents.integer(12), {}};
+    while (documents->next()) {
+        const auto text = [&](int column) { return std::string(documents->text(column)); };
+        QueueMetadata metadata{text(3), text(4), documents->integer(5), documents->integer(6),
+            text(7), text(8), text(9), documents->integer(10), text(11)};
+        CoreQueueDocument document{text(1), text(2), std::move(metadata), documents->integer(12), {}};
         Query rows(db, hasQueueHints
                 ? R"(SELECT o.occurrence_rid,o.place,o.body,h.body FROM occurrence o
                     LEFT JOIN ops_queue_occurrence_hint h ON h.occurrence_rid=o.occurrence_rid
                     WHERE o.playlist_rid=?1 AND o.current=1 ORDER BY o.place)"
                 : "SELECT occurrence_rid,place,body,NULL FROM occurrence WHERE playlist_rid=?1 AND current=1 ORDER BY place",
-            documents.integer(0));
+            documents->integer(0));
         while (rows.next()) {
             const auto hints = rows.bytes(3);
             document.occurrences.push_back({rows.integer(0), rows.integer(1), decodeRecord(rows.bytes(2)),

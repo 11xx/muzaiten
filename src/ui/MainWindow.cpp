@@ -3353,6 +3353,7 @@ PlaylistView *MainWindow::ensurePlaylistView()
         if (!m_libraryReader->readsLocalCatalogue()) loadTrackAnnotationsForPaths(paths, m_playlistView);
     });
     m_playlistView->applyViewSettingsJson(m_state->setting(QStringLiteral("playlistView.view")));
+    m_queueSnapshotStore->ensureLoaded();
     m_playlistView->setSavedQueueEntries(savedQueuePlaylistEntries());
     m_playlistView->setQueueIsPlaylistSourced(queueIsPlaylistSourced());
     if (!m_player->currentTrack().path.isEmpty()) {
@@ -5517,33 +5518,34 @@ void MainWindow::replaceQueueWithTracks(const QVector<Track> &tracks, int playIn
 
 void MainWindow::restorePreviousQueue()
 {
-    const QJsonObject root = loadQueueSnapshotsRoot();
-    const QVector<QueueSnapshotChoice> choices = queueSnapshotChoicesFromRoot(root);
-    if (choices.isEmpty()) {
-        statusBar()->showMessage(QStringLiteral("No saved queues to restore"), 3000);
-        return;
-    }
-    const int index = chooseQueueSnapshot(this,
-                                          QStringLiteral("Restore queue"),
-                                          QStringLiteral("Restore saved queue:"),
-                                          choices);
-    if (index < 0) {
-        return;
-    }
-    const QueueSnapshotChoice choice = choices.at(index);
-    const QJsonObject snapshot = choice.snapshot;
-    const QVector<Track> tracks = tracksFromSnapshotObject(snapshot);
-    if (tracks.isEmpty()) {
-        statusBar()->showMessage(QStringLiteral("Saved queue is empty"), 3000);
-        return;
-    }
-    // The queue being displaced returns to the backlog under its existing id, so
-    // restore can toggle without manufacturing duplicate queue identities.
-    const int restoreIndex = std::clamp(snapshot.value(QStringLiteral("index")).toInt(0),
-                                        0, static_cast<int>(tracks.size()) - 1);
-    beginQueueReplaceIntent();
-    m_queueSnapshotStore->restoreSnapshot(snapshot, choice.key, restoreIndex);
-    statusBar()->showMessage(QStringLiteral("Restored \"%1\" (%2 tracks)").arg(choice.name).arg(tracks.size()), 4000);
+    m_queueSnapshotStore->withSnapshots(this, [this](const QJsonObject &root) {
+        const QVector<QueueSnapshotChoice> choices = queueSnapshotChoicesFromRoot(root);
+        if (choices.isEmpty()) {
+            statusBar()->showMessage(QStringLiteral("No saved queues to restore"), 3000);
+            return;
+        }
+        const int index = chooseQueueSnapshot(this,
+                                              QStringLiteral("Restore queue"),
+                                              QStringLiteral("Restore saved queue:"),
+                                              choices);
+        if (index < 0) {
+            return;
+        }
+        const QueueSnapshotChoice choice = choices.at(index);
+        const QJsonObject snapshot = choice.snapshot;
+        const QVector<Track> tracks = tracksFromSnapshotObject(snapshot);
+        if (tracks.isEmpty()) {
+            statusBar()->showMessage(QStringLiteral("Saved queue is empty"), 3000);
+            return;
+        }
+        // The queue being displaced returns to the backlog under its existing id, so
+        // restore can toggle without manufacturing duplicate queue identities.
+        const int restoreIndex = std::clamp(snapshot.value(QStringLiteral("index")).toInt(0),
+                                            0, static_cast<int>(tracks.size()) - 1);
+        beginQueueReplaceIntent();
+        m_queueSnapshotStore->restoreSnapshot(snapshot, choice.key, restoreIndex);
+        statusBar()->showMessage(QStringLiteral("Restored \"%1\" (%2 tracks)").arg(choice.name).arg(tracks.size()), 4000);
+    });
 }
 
 void MainWindow::saveCurrentQueueAs()
@@ -5552,42 +5554,49 @@ void MainWindow::saveCurrentQueueAs()
         statusBar()->showMessage(QStringLiteral("Queue is empty"), 3000);
         return;
     }
-    const QString defaultName = nextSavedQueueName(loadQueueSnapshotsRoot());
-    bool ok = false;
-    const QString name = QInputDialog::getText(this, QStringLiteral("Save queue as"),
-                                               QStringLiteral("Queue-playlist name:"),
-                                               QLineEdit::Normal, defaultName, &ok)
-                             .trimmed();
-    if (!ok || name.isEmpty()) {
-        return;
-    }
-    m_queueSnapshotStore->saveCurrentQueueAs(name);
-    statusBar()->showMessage(QStringLiteral("Saved queue \"%1\"").arg(name), 4000);
+    m_queueSnapshotStore->withSnapshots(this, [this](const QJsonObject &root) {
+        if (m_player->queue().isEmpty()) {
+            statusBar()->showMessage(QStringLiteral("Queue is empty"), 3000);
+            return;
+        }
+        const QString defaultName = nextSavedQueueName(root);
+        bool ok = false;
+        const QString name = QInputDialog::getText(this, QStringLiteral("Save queue as"),
+                                                   QStringLiteral("Queue-playlist name:"),
+                                                   QLineEdit::Normal, defaultName, &ok)
+                                 .trimmed();
+        if (!ok || name.isEmpty()) {
+            return;
+        }
+        m_queueSnapshotStore->saveCurrentQueueAs(name);
+        statusBar()->showMessage(QStringLiteral("Saved queue \"%1\"").arg(name), 4000);
+    });
 }
 
 void MainWindow::mergeSavedQueueViaPlayNext()
 {
-    const QJsonObject root = loadQueueSnapshotsRoot();
-    const QVector<QueueSnapshotChoice> choices = queueSnapshotChoicesFromRoot(root);
-    if (choices.isEmpty()) {
-        statusBar()->showMessage(QStringLiteral("No saved queues"), 3000);
-        return;
-    }
-    const int index = chooseQueueSnapshot(this,
-                                          QStringLiteral("Merge saved queue"),
-                                          QStringLiteral("Insert via play-next:"),
-                                          choices);
-    if (index < 0) {
-        return;
-    }
-    const QueueSnapshotChoice choice = choices.at(index);
-    const QVector<Track> tracks = tracksFromSnapshotObject(choice.snapshot);
-    if (tracks.isEmpty()) {
-        statusBar()->showMessage(QStringLiteral("Saved queue is empty"), 3000);
-        return;
-    }
-    enqueueSavedQueueTracks(tracks, true);
-    statusBar()->showMessage(QStringLiteral("Merged \"%1\" (%2 tracks)").arg(choice.name).arg(tracks.size()), 4000);
+    m_queueSnapshotStore->withSnapshots(this, [this](const QJsonObject &root) {
+        const QVector<QueueSnapshotChoice> choices = queueSnapshotChoicesFromRoot(root);
+        if (choices.isEmpty()) {
+            statusBar()->showMessage(QStringLiteral("No saved queues"), 3000);
+            return;
+        }
+        const int index = chooseQueueSnapshot(this,
+                                              QStringLiteral("Merge saved queue"),
+                                              QStringLiteral("Insert via play-next:"),
+                                              choices);
+        if (index < 0) {
+            return;
+        }
+        const QueueSnapshotChoice choice = choices.at(index);
+        const QVector<Track> tracks = tracksFromSnapshotObject(choice.snapshot);
+        if (tracks.isEmpty()) {
+            statusBar()->showMessage(QStringLiteral("Saved queue is empty"), 3000);
+            return;
+        }
+        enqueueSavedQueueTracks(tracks, true);
+        statusBar()->showMessage(QStringLiteral("Merged \"%1\" (%2 tracks)").arg(choice.name).arg(tracks.size()), 4000);
+    });
 }
 
 void MainWindow::loadExplorerState()

@@ -166,6 +166,8 @@ public:
     PlayerClient *player() const { return m_player; }
     BackendClient *backend() const { return m_backend; }
     const QJsonObject &queueSnapshots() const { return m_queueSnapshots; }
+    bool queueSnapshotsLoaded() const { return m_queueSnapshotsLoaded; }
+    void requestQueueSnapshots();
     const PlayerSnapshot &snapshot() const { return m_snapshot; }
     const RuntimeEnvironment &environment() const { return m_environment; }
     std::shared_ptr<const ServiceRoutingTable> serviceRouting() const
@@ -336,6 +338,9 @@ private:
     BackendClient *m_backend;
     PlayerSnapshot m_snapshot;
     QJsonObject m_queueSnapshots;
+    bool m_queueSnapshotsLoaded = false;
+    bool m_queueSnapshotsRequested = false;
+    bool m_queueSnapshotsRequestPending = false;
     QHash<QString, ScrobbleRemovalStatus> m_scrobbleRemovals;
     RuntimeEnvironment m_environment;
     std::shared_ptr<const ServiceRoutingTable> m_serviceRouting = ServiceRoutingTable::empty();

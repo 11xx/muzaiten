@@ -293,6 +293,7 @@ const std::vector<std::string_view> &expectedCoreSchemaDefinitions(RowId version
     if (version >= chromaprintMatchSchemaVersion) appendRange(chromaprintMatchSchema);
     if (version == fileSummarySchemaVersion) definitions.push_back(fileSummarySchema);
     else if (version >= fileSummaryRadioSchemaVersion) definitions.push_back(fileSummaryRadioSchema);
+    if (version >= fileSummaryPendingSchemaVersion) appendRange(fileSummaryPendingSchema);
     std::sort(definitions.begin(), definitions.end());
     definitions.erase(std::unique(definitions.begin(), definitions.end()), definitions.end());
     return cache.emplace(version, std::move(definitions)).first->second;
@@ -473,7 +474,8 @@ enum class FileState {
     ChromaprintMatch = chromaprintMatchSchemaVersion,
     FileSummary = fileSummarySchemaVersion,
     FileSummaryRadio = fileSummaryRadioSchemaVersion,
-    ObservationCoordinate = observationCoordinateSchemaVersion
+    ObservationCoordinate = observationCoordinateSchemaVersion,
+    FileSummaryPending = fileSummaryPendingSchemaVersion
 };
 
 FileState diskFile(const fs::path &file)
@@ -515,6 +517,7 @@ FileState diskFile(const fs::path &file)
     case fileSummarySchemaVersion: return FileState::FileSummary;
     case fileSummaryRadioSchemaVersion: return FileState::FileSummaryRadio;
     case observationCoordinateSchemaVersion: return FileState::ObservationCoordinate;
+    case fileSummaryPendingSchemaVersion: return FileState::FileSummaryPending;
     default: fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
     }
 }
@@ -734,6 +737,14 @@ void upgrade(const Database &db, const GenerationId &generation, const std::func
             }
         }
     }
+    if (version < fileSummaryPendingSchemaVersion) {
+        for (const auto *definition : fileSummaryPendingSchema) db.exec(definition);
+        db.exec(R"(INSERT OR IGNORE INTO ops_file_summary_pending(file_rid)
+            SELECT c.file_rid
+            FROM ops_file_capture c
+            LEFT JOIN ops_file_summary s ON s.file_rid=c.file_rid AND s.version=c.version
+            WHERE s.file_rid IS NULL)");
+    }
     if (sourceInputsMigrated) db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     tx.commit();
@@ -815,6 +826,7 @@ void initializeCoreSchema(const Database &db, std::string_view generation, std::
     for (const auto *definition : adHocContentProofSchema) db.exec(definition);
     for (const auto *definition : chromaprintMatchSchema) db.exec(definition);
     db.exec(fileSummaryRadioSchema);
+    for (const auto *definition : fileSummaryPendingSchema) db.exec(definition);
     db.exec(("PRAGMA user_version=" + std::to_string(schemaVersion)).c_str());
     write(db, "INSERT INTO core_meta VALUES(1,?1,?2,?3,0)", generation, listener, origin);
     write(db, "INSERT INTO identity(public_id,required_kind) VALUES(?1,'listener'),(?2,'origin')", listener, origin);
@@ -1728,6 +1740,11 @@ CoreResult<bool> CoreStore::hasUnbackfilledFileSummaries() const
     return storeResult([&]() -> bool {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
         if (db->version < fileSummarySchemaVersion) return false;
+        if (db->version >= fileSummaryPendingSchemaVersion) {
+            Query row(db->sql,
+                "SELECT 1 FROM ops_file_summary_pending WHERE file_rid>=-9223372036854775808 LIMIT 1");
+            return row.next();
+        }
         Query row(db->sql, R"(SELECT 1
             FROM ops_file_capture c
             LEFT JOIN ops_file_summary s ON s.file_rid=c.file_rid AND s.version=c.version
@@ -1758,15 +1775,27 @@ CoreResult<std::size_t> CoreStore::backfillFileSummaries(unsigned limit, const s
 
         Transaction tx(db->sql);
         {
-            Query rows(db->sql, R"(SELECT c.file_rid,c.version,r.absolute_path,p.relative_path,
-                    c.archive,c.archive_size,c.comparable
-                FROM ops_file_capture c
-                JOIN ops_file_placement p ON p.file_rid=c.file_rid
-                JOIN ops_file_root r ON r.root=p.root
-                LEFT JOIN ops_file_summary s ON s.file_rid=c.file_rid AND s.version=c.version
-                WHERE s.file_rid IS NULL
-                ORDER BY c.file_rid
-                LIMIT ?1)", static_cast<RowId>(limit));
+            const char *pendingSql = db->version >= fileSummaryPendingSchemaVersion
+                ? R"(SELECT c.file_rid,c.version,r.absolute_path,p.relative_path,
+                        c.archive,c.archive_size,c.comparable
+                    FROM ops_file_summary_pending q
+                    JOIN ops_file_capture c ON c.file_rid=q.file_rid
+                    JOIN ops_file_placement p ON p.file_rid=c.file_rid
+                    JOIN ops_file_root r ON r.root=p.root
+                    LEFT JOIN ops_file_summary s ON s.file_rid=c.file_rid AND s.version=c.version
+                    WHERE q.file_rid>=-9223372036854775808 AND s.file_rid IS NULL
+                    ORDER BY q.file_rid
+                    LIMIT ?1)"
+                : R"(SELECT c.file_rid,c.version,r.absolute_path,p.relative_path,
+                        c.archive,c.archive_size,c.comparable
+                    FROM ops_file_capture c
+                    JOIN ops_file_placement p ON p.file_rid=c.file_rid
+                    JOIN ops_file_root r ON r.root=p.root
+                    LEFT JOIN ops_file_summary s ON s.file_rid=c.file_rid AND s.version=c.version
+                    WHERE s.file_rid IS NULL
+                    ORDER BY c.file_rid
+                    LIMIT ?1)";
+            Query rows(db->sql, pendingSql, static_cast<RowId>(limit));
             while (rows.next()) {
                 cancel.check();
                 const auto raw = rows.bytes(4);

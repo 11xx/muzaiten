@@ -70,6 +70,11 @@ struct DomainStoreFixture {
         return store.append(listen, stop);
     }
 
+    static CoreResult<bool> hasUnbackfilledFileSummaries(const CoreStore &store)
+    {
+        return store.hasUnbackfilledFileSummaries();
+    }
+
 private:
     // Concurrent receipt probes model callers resubmitting after a typed
     // contention refusal. The production acquisition itself never waits.

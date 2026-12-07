@@ -643,7 +643,6 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
     struct Startup {
         std::weak_ptr<GenerationLease> lease;
         CoreInstallation installation;
-        bool needsFileSummaryBackfill = false;
     };
     auto core = std::make_shared<CoreResult<Startup>>();
     const auto pathForCore = path.core;
@@ -662,16 +661,12 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
             StartupTiming::mark("core_writer_open", bool(opened));
             if (!opened) opened.error().operation = StoreOperation::OpenCore;
             lane.store.emplace(detail::checkedResult(std::move(opened)));
-            const bool needsBackfill = !fresh
-                && detail::checkedResult(lane.store->hasUnbackfilledFileSummaries());
-            StartupTiming::mark("core_summary_probe_done");
-            return Startup{lease, detail::checkedResult(lane.store->installation()), needsBackfill};
+            return Startup{lease, detail::checkedResult(lane.store->installation())};
         });
     }, [this, life, core, path = std::move(path), fresh, cancel](auto, auto, Async::Status status, Async::Error error) {
         if (!life || phase != Phase::Starting) return;
         if (status != Async::Status::Ok) return stop(dispatcherError(error));
         if (!*core) return stop(std::move(core->error()));
-        fileSummaryBackfillNeeded = core->value().needsFileSummaryBackfill;
         auto history = std::make_shared<CoreResult<void>>();
         auto owner = core->value().lease.lock();
         lanes->history.submit(this, {}, [history, path, fresh, core, owner = std::move(owner)](HistoryLane &lane) {
@@ -692,7 +687,7 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
                     result.error().operation = StoreOperation::OpenHistory;
                 *history = std::unexpected(std::move(result.error()));
             }
-        }, [this, life, history, core, generation = path.core.generation, cancel]
+        }, [this, life, history, core, generation = path.core.generation, fresh, cancel]
             (auto, auto, Async::Status second, Async::Error reason) {
             if (!life || phase != Phase::Starting) return;
             if (second != Async::Status::Ok) return stop(dispatcherError(reason));
@@ -700,9 +695,10 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
             struct InitialPair {
                 DomainIdentity identity;
                 PairedCut cut;
+                bool needsFileSummaryBackfill = false;
             };
             auto recovered = std::make_shared<CoreResult<InitialPair>>();
-            lanes->pair(this, [recovered, sources = publishedSources, generation, cancel]
+            lanes->pair(this, [recovered, sources = publishedSources, generation, fresh, cancel]
                 (CoreStore *store, const PairProtocol::HistoryCall &peer) {
                 *recovered = detail::storeResult([&] {
                     if (!store) detail::fail(CoreErrorCode::Unopened, "Core writer lane is unavailable");
@@ -710,6 +706,9 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
                     StartupTiming::mark("pair_recovered");
                     store->startSourceIndex(sources, generation, cancel);
                     StartupTiming::mark("source_index_ready");
+                    const bool needsBackfill = !fresh
+                        && detail::checkedResult(store->hasUnbackfilledFileSummaries());
+                    StartupTiming::mark("core_summary_probe_done");
                     const auto coreMeta = detail::checkedResult(store->installation());
                     std::string historyOrigin;
                     PairedCut initialCut{};
@@ -718,12 +717,13 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
                         initialCut = PairProtocol::cut(*store, historyStore);
                     });
                     return InitialPair{{coreMeta.localGeneration, coreMeta.listener,
-                        coreMeta.writerOrigin, std::move(historyOrigin)}, std::move(initialCut)};
+                        coreMeta.writerOrigin, std::move(historyOrigin)}, std::move(initialCut), needsBackfill};
                 });
             }, [this, life, recovered, core](auto, auto, Async::Status recoveryStatus, const Async::Error &recoveryError) {
                 if (!life || phase != Phase::Starting) return;
                 if (recoveryStatus != Async::Status::Ok) return stop(dispatcherError(recoveryError));
                 if (!*recovered) return stop(std::move(recovered->error()));
+                fileSummaryBackfillNeeded = recovered->value().needsFileSummaryBackfill;
                 domainIdentity = recovered->value().identity;
                 observedCut = recovered->value().cut;
                 generationLease = core->value().lease;

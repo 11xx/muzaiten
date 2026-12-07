@@ -13,7 +13,7 @@ def main():
     desktop = Path(sys.argv[4]).resolve(strict=True)
     result = subprocess.run([ctest, "--test-dir", str(build), "--show-only=json-v1"],
                             check=True, capture_output=True, text=True, timeout=10)
-    catalogue = {test["name"]: test["command"] for test in json.loads(result.stdout)["tests"]}
+    catalogue = {test["name"]: test.get("command", []) for test in json.loads(result.stdout)["tests"]}
     scripts = {
         "test_legacy_source": "check_source.py",
         "test_legacy_preparation": "check_prepare.py",

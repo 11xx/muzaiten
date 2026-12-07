@@ -3708,6 +3708,8 @@ void LocalFileExplorerTest::coreQueueParity()
     NavigationFixture reopened(factory, RuntimeHost::Mode::Threaded);
     QVERIFY(reopened.start({}, 10000, &generation));
     const auto &queue = reopened.client()->snapshot().queue;
+    reopened.client()->requestQueueSnapshots();
+    QTRY_COMPARE(reopened.client()->queueSnapshots().value(u"saved"_s).toArray().size(), 1);
     const auto saved = reopened.client()->queueSnapshots().value(u"saved"_s).toArray().at(0).toObject();
     QJsonArray livePaths, savedPaths;
     QSet<QString> occurrenceIds;
@@ -7877,7 +7879,8 @@ void LocalFileExplorerTest::coreQueueDesktop()
     QTRY_VERIFY(!reopened.client()->snapshot().hasSource);
     QCOMPARE(reopened.client()->snapshot().queue.tracks.front().queueOccurrenceId, originalId);
     QCOMPARE(reopened.client()->snapshot().queue.tracks.front().title, u"Original display"_s);
-    QCOMPARE(reopened.client()->queueSnapshots().value(u"saved"_s).toArray().size(), 1);
+    reopened.client()->requestQueueSnapshots();
+    QTRY_COMPARE(reopened.client()->queueSnapshots().value(u"saved"_s).toArray().size(), 1);
     QCOMPARE(reopened.client()->queueSnapshots().value(u"backlog"_s).toArray().size(), 1);
 
     const auto named = reopened.client()->queueSnapshots().value(u"saved"_s).toArray().at(0).toObject();
@@ -8191,6 +8194,7 @@ void LocalFileExplorerTest::coreQueueRatingsAndLegacyPaths()
         return {};
     };
 
+    reopened.client()->requestQueueSnapshots();
     QTRY_COMPARE(cachedSavedTracks().size(), 12);
     const QVector<Track> savedTracks = cachedSavedTracks();
 

@@ -130,6 +130,8 @@ public:
     bool checkingFingerprints() const { return m_checkingFingerprints; }
     bool observationOwnersReady() const { return !m_checkingFingerprints && m_connectionStorage == ConnectionStorage::Loaded; }
     ConnectionStorage connectionStorage() const { return m_connectionStorage; }
+    bool isEmpty() const { return m_extensions.isEmpty(); }
+    const QHash<QString, QString> &preferredRoutes() const { return m_preferredRoutes; }
 
     ServiceRouteResult routePublicListing(const QString &service, const QString &key) const;
     ServiceRouteResult routeAccountListing(const QString &service, const QString &key,

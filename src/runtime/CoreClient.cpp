@@ -11,6 +11,7 @@
 #include "runtime/CoreErrorClassify.h"
 #include "runtime/LibraryWriter.h"
 #include "runtime/OutputController.h"
+#include "runtime/QueueSession.h"
 #include "scrobble/LastFmCredentials.h"
 #include <QMetaObject>
 #include <algorithm>
@@ -305,8 +306,17 @@ CoreClient::CoreClient(RuntimeHost &host, QString actorId, QObject *parent)
         emit environmentReady(m_environment);
         emit serviceRoutingChanged(m_serviceRouting);
     });
-    connect(&host, &RuntimeHost::ready, this, [this] { m_ready = true; emit ready(); });
-    connect(&host, &RuntimeHost::stopped, this, [this] { m_ready = false; });
+    connect(&host, &RuntimeHost::ready, this, [this] {
+        m_ready = true;
+        if (m_queueSnapshotsRequested && !m_queueSnapshotsLoaded && !m_queueSnapshotsRequestPending) {
+            requestQueueSnapshots();
+        }
+        emit ready();
+    });
+    connect(&host, &RuntimeHost::stopped, this, [this] {
+        m_ready = false;
+        m_queueSnapshotsRequestPending = false;
+    });
     connect(&host, &RuntimeHost::snapshotChanged, this, &CoreClient::acceptSnapshot);
     connect(&host, &RuntimeHost::commandFinished, this, &CoreClient::commandFinished);
     connect(&host, &RuntimeHost::commandMilestone, this, &CoreClient::commandMilestone);
@@ -346,8 +356,11 @@ CoreClient::CoreClient(RuntimeHost &host, QString actorId, QObject *parent)
     connect(&host, &RuntimeHost::libraryChanged, this, &CoreClient::libraryChanged);
     connect(&host, &RuntimeHost::playlistsChanged, this, &CoreClient::playlistsChanged);
     connect(&host, &RuntimeHost::queueSnapshotsChanged, this, [this](QJsonObject snapshots) {
+        const bool changed = !m_queueSnapshotsLoaded || m_queueSnapshots != snapshots;
         m_queueSnapshots = std::move(snapshots);
-        emit queueSnapshotsChanged();
+        m_queueSnapshotsLoaded = true;
+        m_queueSnapshotsRequested = false;
+        if (changed) emit queueSnapshotsChanged();
     });
     connect(&host, &RuntimeHost::tracksCommitted, this, &CoreClient::tracksCommitted);
     connect(&host, &RuntimeHost::tracksMarkedMissing, this, &CoreClient::tracksMarkedMissing);
@@ -412,6 +425,27 @@ CommandAdmission CoreClient::submit(CoreCommand command)
                 {QStringLiteral("runtime_gone"), QStringLiteral("Runtime is unavailable")}, false};
     }
     return m_host->admitCommand(request, std::move(command));
+}
+
+void CoreClient::requestQueueSnapshots()
+{
+    if (m_queueSnapshotsLoaded || m_queueSnapshotsRequestPending) return;
+    if (!m_ready) {
+        m_queueSnapshotsRequested = true;
+        return;
+    }
+    m_queueSnapshotsRequested = false;
+    m_queueSnapshotsRequestPending = true;
+    query(this, [](AppCore &core) {
+        return core.queueSession() ? core.queueSession()->loadQueueSnapshotsRoot() : QJsonObject{};
+    }, [this](Async::Result<QJsonObject> result) {
+        m_queueSnapshotsRequestPending = false;
+        if (!result.ok() || !result.value) return;
+        const bool changed = !m_queueSnapshotsLoaded || m_queueSnapshots != *result.value;
+        m_queueSnapshots = std::move(*result.value);
+        m_queueSnapshotsLoaded = true;
+        if (changed) emit queueSnapshotsChanged();
+    });
 }
 
 Async::RequestId CoreClient::post(CoreCommand command)

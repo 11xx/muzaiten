@@ -7742,6 +7742,13 @@ for raw in sys.stdin:
         const QString dbFile = corePath->filePath();
         const QString downgradeSql = QStringLiteral(
             "DROP TABLE ops_observation_identity;"
+            "DROP TRIGGER IF EXISTS ops_file_summary_pending_capture_ins;"
+            "DROP TRIGGER IF EXISTS ops_file_summary_pending_capture_upd;"
+            "DROP TRIGGER IF EXISTS ops_file_summary_pending_capture_del;"
+            "DROP TRIGGER IF EXISTS ops_file_summary_pending_summary_ins;"
+            "DROP TRIGGER IF EXISTS ops_file_summary_pending_summary_upd;"
+            "DROP TRIGGER IF EXISTS ops_file_summary_pending_summary_del;"
+            "DROP TABLE IF EXISTS ops_file_summary_pending;"
             "DROP TABLE ops_observation_identity_v29;"
             "DROP TABLE ops_local_credit_artist;"
             "DELETE FROM ops_portable_listing_key WHERE instance = '';"
@@ -7784,15 +7791,15 @@ for raw in sys.stdin:
         QVERIFY(QTest::qWaitFor([&] { return flushed; }));
         runSql(dbFile, "PRAGMA wal_checkpoint(TRUNCATE);");
 
-        // Header bytes 60..63 and PRAGMA user_version must both report 30.
-        QCOMPARE(queryInt(dbFile, "PRAGMA user_version"), qint64(30));
+        // Header bytes 60..63 and PRAGMA user_version must both report the current schema version.
+        QCOMPARE(queryInt(dbFile, "PRAGMA user_version"), qint64(domain::detail::schemaVersion));
         const QByteArray rawHeader = readFile(dbFile).left(68);
         QCOMPARE(rawHeader.size(), 68);
         const quint32 headerVersion = (static_cast<quint32>(static_cast<unsigned char>(rawHeader[60])) << 24)
             | (static_cast<quint32>(static_cast<unsigned char>(rawHeader[61])) << 16)
             | (static_cast<quint32>(static_cast<unsigned char>(rawHeader[62])) << 8)
             | static_cast<quint32>(static_cast<unsigned char>(rawHeader[63]));
-        QCOMPARE(headerVersion, quint32(30));
+        QCOMPARE(headerVersion, quint32(domain::detail::schemaVersion));
 
         // Lossless v29 retention preserves all 4 original rows; active table holds only non-colliding scope=1 rows.
         QCOMPARE(queryInt(dbFile, "SELECT count(*) FROM ops_observation_identity_v29"), qint64(4));
@@ -7858,13 +7865,16 @@ for raw in sys.stdin:
         owner.close([&] { closed = true; });
         QVERIFY(QTest::qWaitFor([&] { return closed; }));
 
-        // Future schema version (v31) is refused cleanly with UnknownSchema without mutating the file.
+        // Future schema version is refused cleanly with UnknownSchema without mutating the file.
         const auto futureGen = domain::GenerationId::mint();
         const auto futureCore = domain::CorePath::checked(stores.profile(), futureGen);
         QVERIFY(futureCore);
         QVERIFY(QDir().mkpath(QFileInfo(futureCore->filePath()).dir().absolutePath()));
         QVERIFY(QFile::copy(dbFile, futureCore->filePath()));
-        runSql(futureCore->filePath(), "PRAGMA user_version = 31; PRAGMA wal_checkpoint(TRUNCATE);");
+        const QByteArray futureSql = QByteArray("PRAGMA user_version = ")
+            + QByteArray::number(domain::detail::schemaVersion + 1)
+            + "; PRAGMA wal_checkpoint(TRUNCATE);";
+        runSql(futureCore->filePath(), futureSql.constData());
         const auto refusedFuture = domain::CoreStore::open(*futureCore);
         QVERIFY(!refusedFuture.has_value());
         QCOMPARE(refusedFuture.error().code, domain::CoreErrorCode::UnknownSchema);

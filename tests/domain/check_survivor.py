@@ -602,6 +602,11 @@ def test_survivor_suite(root: Path):
                 "        PRIMARY KEY(extension,account,service,item,opaque_key,subject_kind,record_kind)\n"
                 "    ) WITHOUT ROWID"
             )
+            for trig in ("ops_file_summary_pending_capture_ins", "ops_file_summary_pending_capture_upd",
+                         "ops_file_summary_pending_capture_del", "ops_file_summary_pending_summary_ins",
+                         "ops_file_summary_pending_summary_upd", "ops_file_summary_pending_summary_del"):
+                con.execute(f"DROP TRIGGER IF EXISTS {trig}")
+            con.execute("DROP TABLE IF EXISTS ops_file_summary_pending")
             con.execute("DROP TABLE IF EXISTS ops_file_summary")
             con.execute("DROP TABLE IF EXISTS ops_chromaprint_band")
             con.execute("DROP TABLE IF EXISTS ops_chromaprint_index")

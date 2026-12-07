@@ -611,14 +611,14 @@ def schema3(pair):
     assert pair.view("binding", listen=A5)["entry"]["recording"] == R
     assert old == [private_rows(path) for path in stores]
     assert original == [path.read_bytes() for path in witnesses]
-    for path, version in zip(stores, (30, 9), strict=True):
+    for path, version in zip(stores, (31, 9), strict=True):
         with closing(sqlite3.connect(path)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (version,)
             if path == pair.history:
                 assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='history_count_subject'").fetchone()
                 assert db.execute("SELECT 1 FROM sqlite_master WHERE name='ops_history_binding_target'").fetchone()
             if path == pair.file:
-                for table in ("ops_rating_act", "ops_rating_intent", "ops_rating_publication", "ops_queue_doc", "ops_queue_occurrence_hint", "ops_genre_settings", "ops_adhoc_file", "ops_observation_identity_v29", "ops_local_credit_artist"):
+                for table in ("ops_rating_act", "ops_rating_intent", "ops_rating_publication", "ops_queue_doc", "ops_queue_occurrence_hint", "ops_genre_settings", "ops_adhoc_file", "ops_observation_identity_v29", "ops_local_credit_artist", "ops_file_summary_pending"):
                     assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
     assert pair.single("listen", identity("listen", 90), "-", R, 1234).split()[1] == "1"
     pair.verify()

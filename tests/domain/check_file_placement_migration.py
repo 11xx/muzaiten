@@ -45,9 +45,9 @@ def state(directory, core_version, history_version=9):
                       "ops_portable_proposal_record", "ops_portable_inert", "ops_portable_occurrence_owner",
                       "ops_portable_meaning", "ops_genre_settings", "ops_queue_occurrence_hint", "ops_adhoc_file",
                       "ops_adhoc_content", "ops_chromaprint_index", "ops_chromaprint_band", "ops_file_summary",
-                      "ops_local_credit_artist"}
-            assert names & added == (added if version == 30 else set())
-            if version == 30:
+                      "ops_file_summary_pending", "ops_local_credit_artist"}
+            assert names & added == (added if version == 31 else set())
+            if version == 31:
                 assert all(db.execute(f'SELECT count(*) FROM "{name}"').fetchone() == (0,) for name in added)
                 assert "ops_observation_identity_v29" in names
             if store == "history.sqlite":
@@ -57,7 +57,7 @@ def state(directory, core_version, history_version=9):
                 assert bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='ops_history_binding_target'").fetchone())
                 assert bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='history_count_subject'").fetchone()) == (3 <= version < 9)
             binding = {name for name in names if name.startswith("ops_binding_")}
-            if store == "core.sqlite" and version == 30:
+            if store == "core.sqlite" and version == 31:
                 assert db.execute("SELECT count(*) FROM ops_binding_installation").fetchone() == (1,)
                 assert all(db.execute(f'SELECT count(*) FROM "{name}"').fetchone() == (0,)
                            for name in binding - {"ops_binding_installation"})
@@ -66,11 +66,11 @@ def state(directory, core_version, history_version=9):
                                       "ops_portable_scope", "ops_portable_extension_source", "ops_portable_listing_key",
                                       "ops_portable_proposal_segment", "ops_portable_proposal_carrier",
                                       "ops_observation_identity_v29"}
-            if store == "core.sqlite" and version == 30:
+            if store == "core.sqlite" and version == 31:
                 skip |= {"ops_observation_identity"}
             result[store] = {name: sorted(db.execute(f'SELECT * FROM "{name}"').fetchall(), key=repr)
                              for name in names - skip}
-            if store == "core.sqlite" and version == 30:
+            if store == "core.sqlite" and version == 31:
                 v29_rows = sorted(db.execute('SELECT * FROM "ops_observation_identity_v29"').fetchall(), key=repr)
                 result[store]["ops_observation_identity"] = v29_rows
                 active_rows = sorted(db.execute('SELECT scope,extension,account,service,item,opaque_key,record_kind,public_id FROM "ops_observation_identity"').fetchall(), key=repr)
@@ -107,13 +107,13 @@ def upgrade(root, label, info):
     # The paired opener upgrades History before it attempts the gated Core migration.
     assert state(directory, 7) == before and file.read_bytes() == original
     run([sources, "--reopen", root, generation, *info["recordings"]])
-    assert state(directory, 30) == before
+    assert state(directory, 31) == before
     run([sources, "--reopen", root, generation, *info["recordings"]])
-    assert state(directory, 30) == before
+    assert state(directory, 31) == before
     command, frontier = ("trust-index-fixture", 1) if label == "sources" else ("old-grant", 2)
     actor = "origin_00000000000000000000000005"
     assert run([paired, root, generation, "trust", command, actor, "grant"]).splitlines()[0] == f"core {frontier} 1"
-    assert state(directory, 30) == before
+    assert state(directory, 31) == before
     if label == "sources":
         baseline = run([paired, root, generation, "read"]).splitlines()[0]
         assert baseline == "cut 2 1 2 2 2 0 1"

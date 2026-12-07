@@ -35,7 +35,76 @@ inline constexpr int chromaprintMatchSchemaVersion = 27;
 inline constexpr int fileSummarySchemaVersion = 28;
 inline constexpr int fileSummaryRadioSchemaVersion = 29;
 inline constexpr int observationCoordinateSchemaVersion = 30;
-inline constexpr int schemaVersion = observationCoordinateSchemaVersion;
+inline constexpr int fileSummaryPendingSchemaVersion = 31;
+inline constexpr int schemaVersion = fileSummaryPendingSchemaVersion;
+
+inline constexpr const char *fileSummaryPendingSchema[] = {
+    R"(CREATE TABLE ops_file_summary_pending(
+        file_rid INTEGER PRIMARY KEY REFERENCES ops_file_capture(file_rid) ON DELETE CASCADE
+    ))",
+    R"(CREATE TRIGGER ops_file_summary_pending_capture_ins
+    AFTER INSERT ON ops_file_capture
+    BEGIN
+        INSERT OR IGNORE INTO ops_file_summary_pending(file_rid)
+        SELECT NEW.file_rid
+        WHERE NOT EXISTS (
+            SELECT 1 FROM ops_file_summary s
+            WHERE s.file_rid=NEW.file_rid AND s.version=NEW.version
+        );
+    END)",
+    R"(CREATE TRIGGER ops_file_summary_pending_capture_upd
+    AFTER UPDATE OF file_rid,version ON ops_file_capture
+    BEGIN
+        DELETE FROM ops_file_summary_pending WHERE file_rid=OLD.file_rid;
+        INSERT OR IGNORE INTO ops_file_summary_pending(file_rid)
+        SELECT NEW.file_rid
+        WHERE NOT EXISTS (
+            SELECT 1 FROM ops_file_summary s
+            WHERE s.file_rid=NEW.file_rid AND s.version=NEW.version
+        );
+    END)",
+    R"(CREATE TRIGGER ops_file_summary_pending_capture_del
+    AFTER DELETE ON ops_file_capture
+    BEGIN
+        DELETE FROM ops_file_summary_pending WHERE file_rid=OLD.file_rid;
+    END)",
+    R"(CREATE TRIGGER ops_file_summary_pending_summary_ins
+    AFTER INSERT ON ops_file_summary
+    BEGIN
+        DELETE FROM ops_file_summary_pending
+        WHERE file_rid=NEW.file_rid
+          AND EXISTS (
+              SELECT 1 FROM ops_file_capture c
+              WHERE c.file_rid=NEW.file_rid AND c.version=NEW.version
+          );
+        INSERT OR IGNORE INTO ops_file_summary_pending(file_rid)
+        SELECT c.file_rid FROM ops_file_capture c
+        WHERE c.file_rid=NEW.file_rid AND c.version<>NEW.version;
+    END)",
+    R"(CREATE TRIGGER ops_file_summary_pending_summary_upd
+    AFTER UPDATE OF file_rid,version ON ops_file_summary
+    BEGIN
+        INSERT OR IGNORE INTO ops_file_summary_pending(file_rid)
+        SELECT c.file_rid FROM ops_file_capture c
+        WHERE c.file_rid=OLD.file_rid AND OLD.file_rid<>NEW.file_rid;
+        DELETE FROM ops_file_summary_pending
+        WHERE file_rid=NEW.file_rid
+          AND EXISTS (
+              SELECT 1 FROM ops_file_capture c
+              WHERE c.file_rid=NEW.file_rid AND c.version=NEW.version
+          );
+        INSERT OR IGNORE INTO ops_file_summary_pending(file_rid)
+        SELECT c.file_rid FROM ops_file_capture c
+        WHERE c.file_rid=NEW.file_rid AND c.version<>NEW.version;
+    END)",
+    R"(CREATE TRIGGER ops_file_summary_pending_summary_del
+    AFTER DELETE ON ops_file_summary
+    BEGIN
+        INSERT OR IGNORE INTO ops_file_summary_pending(file_rid)
+        SELECT c.file_rid FROM ops_file_capture c
+        WHERE c.file_rid=OLD.file_rid;
+    END)",
+};
 
 inline constexpr const char *fileSummarySchema = R"(CREATE TABLE ops_file_summary(
         file_rid INTEGER PRIMARY KEY REFERENCES ops_file_capture(file_rid) ON DELETE CASCADE,

@@ -81,6 +81,8 @@ public:
     void saveQueueState();
     void stopRefreshing();
     bool scheduleCoreSnapshotRefresh();
+    bool coreSnapshotsLoaded() const { return m_coreSnapshotsLoaded; }
+    std::uint64_t coreSnapshotRefreshCount() const { return m_coreSnapshotRefreshCount; }
     void flushCoreQueue(std::function<void(bool)> done);
     std::function<void(const muzaiten::domain::CoreCommandOutcome *)> beginExtensionEnqueue(bool playNext);
     void scheduleQueueStateSave(bool immediate = false);
@@ -138,10 +140,15 @@ private:
     struct HydratedSnapshotCache {
         QByteArray fingerprint;
         QJsonArray tracks;
+        bool hasExtensionTracks = false;
     };
     QHash<QString, HydratedSnapshotCache> m_hydratedSnapshots;
     std::optional<std::int64_t> m_hydratedSnapshotRevision;
     std::optional<bool> m_hydratedSnapshotPreferLocal;
+    std::shared_ptr<const ServiceRoutingTable> m_hydratedSnapshotRouting;
+    bool m_hydratedSnapshotHasExtensionTracks = false;
+    bool m_coreSnapshotsLoaded = false;
+    std::uint64_t m_coreSnapshotRefreshCount = 0;
     std::optional<std::vector<std::string>> m_coreSourceRoots;
     std::optional<std::pair<int, int>> m_coreCursor;
     bool m_coreSaveFailed = false;

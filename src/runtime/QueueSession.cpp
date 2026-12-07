@@ -573,6 +573,20 @@ bool hasCoreSavedQueues(const QJsonObject &root)
         || !root.value(QStringLiteral("radioBacklog")).toArray().isEmpty();
 }
 
+bool trackUsesServiceRouting(const Track &track)
+{
+    return track.hasServiceSource()
+        || !track.extensionListingId.isEmpty()
+        || !track.extensionConnectionId.isEmpty()
+        || !track.extensionListingError.isEmpty();
+}
+
+bool effectiveSnapshotRoutingEqual(const ServiceRoutingTable &a, const ServiceRoutingTable &b)
+{
+    if (&a == &b || a == b) return true;
+    return a.isEmpty() && b.isEmpty() && a.preferredRoutes() == b.preferredRoutes();
+}
+
 Track queueOccurrenceTrack(const Value &body, const Value &privateHints = {})
 {
     QJsonObject json;
@@ -1393,7 +1407,9 @@ void QueueSession::bindCore(DomainCoordinator &owner)
     owner.observeSavedQueueInvalidation(this, [this](bool immediate) {
         m_hydratedSnapshots.clear();
         m_hydratedSnapshotRevision.reset();
-        if (!m_restored || (!m_coreSnapshots.isEmpty() && !hasCoreSavedQueues(m_coreSnapshots))) return;
+        m_hydratedSnapshotRouting.reset();
+        if (!m_restored || !m_coreSnapshotsLoaded
+            || (!m_coreSnapshots.isEmpty() && !hasCoreSavedQueues(m_coreSnapshots))) return;
         if (immediate) refreshCoreSnapshots();
         else scheduleCoreSnapshotRefresh();
     });
@@ -1401,9 +1417,20 @@ void QueueSession::bindCore(DomainCoordinator &owner)
 
 void QueueSession::serviceRoutingChanged()
 {
+    if (!m_core || !m_restored || !m_coreSnapshotsLoaded) return;
+    if (!m_coreSnapshots.isEmpty() && !hasCoreSavedQueues(m_coreSnapshots)) return;
+    const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
+    if (!m_hydratedSnapshotHasExtensionTracks) {
+        m_hydratedSnapshotRouting = routing;
+        return;
+    }
+    if (m_hydratedSnapshotRouting && routing
+        && effectiveSnapshotRoutingEqual(*m_hydratedSnapshotRouting, *routing)) {
+        return;
+    }
     m_hydratedSnapshots.clear();
     m_hydratedSnapshotRevision.reset();
-    if (!m_core || !m_restored || (!m_coreSnapshots.isEmpty() && !hasCoreSavedQueues(m_coreSnapshots))) return;
+    m_hydratedSnapshotRouting.reset();
     scheduleCoreSnapshotRefresh();
 }
 
@@ -1444,8 +1471,12 @@ void QueueSession::refreshCoreSnapshots()
     const auto routing = m_serviceRouting ? m_serviceRouting() : ServiceRoutingTable::empty();
     const auto revision = core->localCatalogueRevision();
     const std::optional<std::int64_t> currentRevision = revision ? std::optional(revision->revision) : std::nullopt;
+    const bool routingChanged = m_hydratedSnapshotHasExtensionTracks
+        && (!m_hydratedSnapshotRouting || !routing
+            || !effectiveSnapshotRoutingEqual(*m_hydratedSnapshotRouting, *routing));
     if (!currentRevision || m_hydratedSnapshotRevision != currentRevision
-        || m_hydratedSnapshotPreferLocal != preferences.preferLocal) {
+        || m_hydratedSnapshotPreferLocal != preferences.preferLocal
+        || routingChanged) {
         m_hydratedSnapshots.clear();
         m_hydratedSnapshotRevision = currentRevision;
         m_hydratedSnapshotPreferLocal = preferences.preferLocal;
@@ -1453,22 +1484,28 @@ void QueueSession::refreshCoreSnapshots()
     std::optional<LegacySource::PlaybackWitnesses> bridge;
     QHash<QString, HydratedSnapshotCache> nextCache;
     nextCache.reserve(static_cast<qsizetype>(docs->size()));
+    bool anyExtensionTracks = false;
     QJsonArray saved, autoRing, radio;
     for (const auto &doc : *docs) {
         const auto &metadata = doc.metadata;
         const QString docId = QString::fromStdString(doc.id);
         const QByteArray fingerprint = snapshotOccurrencesFingerprint(doc.occurrences);
         QJsonArray tracks;
+        bool docHasExtensionTracks = false;
         const auto cached = m_hydratedSnapshots.constFind(docId);
         if (cached != m_hydratedSnapshots.cend() && cached->fingerprint == fingerprint) {
             tracks = cached->tracks;
+            docHasExtensionTracks = cached->hasExtensionTracks;
         } else {
             if (!bridge) bridge.emplace(m_core->ratingCorePath());
             for (const auto &track : hydrateQueueTracks(*core, *bridge, index, m_coreSourceRoots,
-                    doc.occurrences, preferences, /*clearOccurrenceId=*/false, *routing))
+                    doc.occurrences, preferences, /*clearOccurrenceId=*/false, *routing)) {
+                if (trackUsesServiceRouting(track)) docHasExtensionTracks = true;
                 tracks.append(snapshotTrackToJson(track, true, /*includeListingIdentity=*/true));
+            }
         }
-        nextCache.insert(docId, {fingerprint, tracks});
+        anyExtensionTracks |= docHasExtensionTracks;
+        nextCache.insert(docId, {fingerprint, tracks, docHasExtensionTracks});
         QJsonObject snapshot{{QStringLiteral("id"), docId},
             {QStringLiteral("key"), QString::fromStdString(metadata.key)},
             {QStringLiteral("name"), QString::fromStdString(metadata.name)},
@@ -1489,6 +1526,10 @@ void QueueSession::refreshCoreSnapshots()
         }
     }
     m_hydratedSnapshots = std::move(nextCache);
+    m_hydratedSnapshotRouting = routing;
+    m_hydratedSnapshotHasExtensionTracks = anyExtensionTracks;
+    m_coreSnapshotsLoaded = true;
+    ++m_coreSnapshotRefreshCount;
     auto root = QJsonObject{{QStringLiteral("saved"), saved}, {QStringLiteral("backlog"), autoRing},
         {QStringLiteral("radioBacklog"), radio}};
     if (std::exchange(m_coreSnapshots, root) != root) emit snapshotsChanged();
@@ -1648,8 +1689,9 @@ void QueueSession::setCoreSourceDirectories(const QVector<ScanRoot> &roots)
     m_coreSourceRoots = std::move(scope);
     m_hydratedSnapshots.clear();
     m_hydratedSnapshotRevision.reset();
+    m_hydratedSnapshotRouting.reset();
     if (!m_player.queue().isEmpty()) m_player.prepareNext();
-    if (m_core && m_restored) refreshCoreSnapshots();
+    if (m_core && m_restored && m_coreSnapshotsLoaded) refreshCoreSnapshots();
 }
 
 QString QueueSession::corePlaybackPath(const Track &track) const
@@ -1794,8 +1836,6 @@ bool QueueSession::loadQueueState()
             m_coreCursor = std::pair{m_player.queueIndex(), m_player.playNextInsertIndex()};
         }
         m_restored = true;
-        refreshCoreSnapshots();
-        StartupTiming::mark("queue_saved_snapshots_ready");
         return true;
     }
     m_savedStructureFingerprint.clear();
@@ -1929,7 +1969,9 @@ QJsonObject QueueSession::queueSnapshotObject(const QString &name, const QString
 QJsonObject QueueSession::loadQueueSnapshotsRoot() const
 {
     if (!m_legacyPlaylists) {
-        if (m_coreSnapshotRefreshPending) const_cast<QueueSession *>(this)->refreshCoreSnapshots();
+        if (m_core && m_restored && (!m_coreSnapshotsLoaded || m_coreSnapshotRefreshPending)) {
+            const_cast<QueueSession *>(this)->refreshCoreSnapshots();
+        }
         return m_coreSnapshots;
     }
     return QJsonDocument::fromJson(m_state.setting(QStringLiteral("queue.snapshots")).toUtf8()).object();

@@ -93,6 +93,25 @@ QJsonObject QueueSnapshotStore::loadQueueSnapshotsRoot() const
     if (m_client.environment().localCatalogue) return m_client.queueSnapshots();
     return QJsonDocument::fromJson(m_state.setting(QStringLiteral("queue.snapshots")).toUtf8()).object();
 }
+void QueueSnapshotStore::ensureLoaded()
+{
+    if (m_client.environment().localCatalogue && !m_client.queueSnapshotsLoaded()) {
+        m_client.requestQueueSnapshots();
+    }
+}
+void QueueSnapshotStore::withSnapshots(QObject *context, std::function<void(QJsonObject)> done)
+{
+    if (!done) return;
+    if (!m_client.environment().localCatalogue || m_client.queueSnapshotsLoaded()) {
+        done(loadQueueSnapshotsRoot());
+        return;
+    }
+    m_client.query(context ? context : this, [](AppCore &core) {
+        return core.queueSession()->loadQueueSnapshotsRoot();
+    }, [done = std::move(done)](Async::Result<QJsonObject> result) {
+        if (result.ok()) done(std::move(*result.value));
+    });
+}
 QJsonObject QueueSnapshotStore::queueSnapshotByKey(const QString &key) const
 {
     const auto root = loadQueueSnapshotsRoot();

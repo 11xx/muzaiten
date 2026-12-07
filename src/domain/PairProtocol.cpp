@@ -1,4 +1,5 @@
 #include "domain/PairProtocol.h"
+#include "domain/CoreSchema.h"
 #include "domain/PortableReadBarrier.h"
 
 #include "domain/GenerationLease.h"
@@ -690,11 +691,22 @@ void PairProtocol::start(CoreStore &core, const HistoryCall &history)
     });
     checkPeer(peer, db, own);
     const auto state = bound ? progress(db, peer.own.origin) : Progress{};
-    Query ledger(db, R"(SELECT count(*),count(*) FILTER(WHERE seq<=?1 AND state!=0),
-        count(*) FILTER(WHERE state!=0),count(*) FILTER(WHERE state=2) FROM ops_pair_event)", state.settled);
-    if (!ledger.next() || ledger.integer(0) != admitted || ledger.integer(1) != state.settled
-        || ledger.integer(2) != state.settled || ledger.integer(3) != state.quarantined)
-        recovery("Core event sequence has a hole or a mismatched settlement");
+    if (pragma(db, "PRAGMA user_version") >= pairEventIndexSchemaVersion) {
+        const auto total = pragma(db, "SELECT count(*) FROM ops_pair_event");
+        if (total != admitted || state.settled > admitted)
+            recovery("Core event sequence has a hole or a mismatched settlement");
+        if (Query(db, "SELECT 1 FROM ops_pair_event WHERE state=0 AND seq<=?1 LIMIT 1", state.settled).next()
+            || Query(db, "SELECT 1 FROM ops_pair_event WHERE state IN (1,2) AND seq>?1 LIMIT 1", state.settled).next()
+            || pragma(db, "SELECT count(*) FROM ops_pair_event WHERE state=2") != state.quarantined) {
+            recovery("Core event sequence has a hole or a mismatched settlement");
+        }
+    } else {
+        Query ledger(db, R"(SELECT count(*),count(*) FILTER(WHERE seq<=?1 AND state!=0),
+            count(*) FILTER(WHERE state!=0),count(*) FILTER(WHERE state=2) FROM ops_pair_event)", state.settled);
+        if (!ledger.next() || ledger.integer(0) != admitted || ledger.integer(1) != state.settled
+            || ledger.integer(2) != state.settled || ledger.integer(3) != state.quarantined)
+            recovery("Core event sequence has a hole or a mismatched settlement");
+    }
     const auto tips = checkedWatermarks(db, state.settled, admitted, applied);
     history([&](HistoryStore &store) {
         const auto &other = sql(store);

@@ -443,6 +443,11 @@ def test_private_derived_privacy(directory):
         public_id TEXT NOT NULL COLLATE BINARY UNIQUE REFERENCES identity(public_id),
         PRIMARY KEY(extension,account,service,item,opaque_key,subject_kind,record_kind)
     ) WITHOUT ROWID""")
+                    for trig in ("ops_file_summary_pending_capture_ins", "ops_file_summary_pending_capture_upd",
+                                 "ops_file_summary_pending_capture_del", "ops_file_summary_pending_summary_ins",
+                                 "ops_file_summary_pending_summary_upd", "ops_file_summary_pending_summary_del"):
+                        db.execute(f"DROP TRIGGER IF EXISTS {trig}")
+                    db.execute("DROP TABLE IF EXISTS ops_file_summary_pending")
                     db.execute("DROP TABLE IF EXISTS ops_file_summary")
                     db.execute("DROP TABLE IF EXISTS ops_chromaprint_band")
                     db.execute("DROP TABLE IF EXISTS ops_chromaprint_index")
@@ -457,10 +462,10 @@ def test_private_derived_privacy(directory):
                     db.execute("PRAGMA user_version=20")
                     assert db.execute("SELECT private_derived, private_rid FROM link").fetchall() == [(1, None)]
                 db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            # Reopening via a writer command upgrades schema 20 -> 30 and backfills link.private_rid.
+            # Reopening via a writer command upgrades schema 20 -> 31 and backfills link.private_rid.
             command(env, "genre-alias", "set", "backfill-probe", "backfill-canonical")
             with sqlite3.connect(f"{core_db.as_uri()}?mode=ro", uri=True) as db:
-                assert db.execute("PRAGMA user_version").fetchone() == (30,)
+                assert db.execute("PRAGMA user_version").fetchone() == (31,)
                 assert db.execute(
                     "SELECT l.private_derived, i.public_id FROM link l LEFT JOIN identity i ON i.rid=l.private_rid"
                 ).fetchall() == [(1, rec)]
