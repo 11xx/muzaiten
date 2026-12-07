@@ -441,17 +441,34 @@ muzaiten play | pause | play-pause | next | prev | stop
 muzaiten seek +30          # relative seconds, or absolute mm:ss
 muzaiten volume 70         # absolute 0-100, or +/-N
 muzaiten rate 4            # 0-5 stars (rate raw <0-100>, rate clear)
-muzaiten queue             # list the queue; `queue <n>` jumps to a row
+muzaiten queue [--offset N] [--limit N] [--around-current]
+                           # list the queue or a viewport slice; `queue <n>` jumps to a row
+muzaiten runtime status    # inspect the running runtime instance over the runtime socket
+muzaiten runtime stop      # cleanly drain and stop the running runtime instance
 muzaiten enqueue [--play|--next] <path...>
 muzaiten play-file <path>  # append a file and play it
 muzaiten raise             # show and focus the window
 ```
 
-`queue --json` returns the queue's `revision` and a `portable` object on
-rows with an occurrence or other portable identity. The same keys appear
-in `status --json` for the current track and in `radio-reasons --json` for
-matching queue rows. A jump accepts a row index or an occurrence ID.
-Pass the revision from the queue reply to refuse a jump if the queue changed.
+`queue --json` returns `total_count`, `offset`, `sliced`, `has_more` (and `limit`
+when sliced), the queue's `revision` / `queue_revision`, `effect_watermark`,
+`incarnation`, and a `portable` object on rows with an occurrence or other portable
+identity. Pass `--offset N`, `--limit N` (clamped to `0..1000`), or
+`--around-current` to fetch a bounded viewport window instead of the full queue.
+The same track keys appear in `status --json` for the current track and in
+`radio-reasons --json` for matching queue rows. A jump accepts a row index or an
+occurrence ID. Pass the revision from the queue reply to refuse a jump if the queue
+changed.
+
+The standalone headless runtime executable `muzaiten-runtime` serves the same
+profile runtime IPC socket without linking `Qt6Widgets` or `Qt6Gui`, honors the
+shared profile flags (`--state-root`, `--data-dir`, `--state-dir`, `--cache-dir`,
+`--config-dir`, `--dev-state`, `--verbose`, `--version`, `--help`, and
+`--startup-probe`), and refuses to start if another process already owns the
+profile lock. `muzaiten runtime status` queries `runtime-info` and `muzaiten
+runtime stop` sends an administrative `runtime-shutdown` (waiting for clean drain
+and process exit by default; pass `--no-wait` to return immediately or `--timeout MS`
+to adjust the wait deadline).
 
 ```sh
 muzaiten jump <index-or-occurrence-id> [--revision <revision>]

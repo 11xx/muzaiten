@@ -22,9 +22,10 @@
 
 namespace {
 
-// The desktop holds the profile lock across runtime startup, retries and teardown.
+// A desktop shell or standalone runtime host holds the profile lock across
+// runtime startup, retries and teardown.
 std::mutex ownerMutex;
-QSet<QString> desktopOwners;
+QSet<QString> profileOwners;
 
 QJsonObject errorPayload(const QString &message, const QString &code = {})
 {
@@ -77,6 +78,47 @@ QByteArray computeCanonicalPayloadHash(const QString &command, const QJsonObject
 
 } // namespace
 
+IpcServer::ProfileLock::ProfileLock() = default;
+
+IpcServer::ProfileLock::~ProfileLock()
+{
+    release();
+}
+
+bool IpcServer::ProfileLock::acquire(const QString &stateDir)
+{
+    release();
+    const QString lockPath = IpcSocket::lockPath(stateDir);
+    const std::lock_guard lock(ownerMutex);
+    if (profileOwners.contains(stateDir)) {
+        m_lastError = QStringLiteral("another muzaiten instance already owns %1").arg(lockPath);
+        return false;
+    }
+    auto fileLock = std::make_unique<QLockFile>(lockPath);
+    if (!fileLock->tryLock(0)) {
+        m_lastError = QStringLiteral("another muzaiten instance already owns %1").arg(lockPath);
+        return false;
+    }
+    m_lock = std::move(fileLock);
+    m_stateDir = stateDir;
+    m_lastError.clear();
+    profileOwners.insert(stateDir);
+    return true;
+}
+
+void IpcServer::ProfileLock::release()
+{
+    const std::lock_guard lock(ownerMutex);
+    if (m_lock) {
+        m_lock->unlock();
+        m_lock.reset();
+    }
+    if (!m_stateDir.isEmpty()) {
+        profileOwners.remove(m_stateDir);
+        m_stateDir.clear();
+    }
+}
+
 IpcServer::IpcServer(QObject *parent)
     : QObject(parent)
     , m_server(new QLocalServer(this))
@@ -90,7 +132,7 @@ IpcServer::~IpcServer()
 {
     const std::lock_guard lock(ownerMutex);
     m_server->close();
-    if (!m_desktopState.isEmpty()) desktopOwners.remove(m_desktopState);
+    if (!m_desktopState.isEmpty()) profileOwners.remove(m_desktopState);
 }
 
 void IpcServer::setLimits(ClientLimits limits)
@@ -121,9 +163,13 @@ void IpcServer::setDefaultCapabilities(muzaiten::ipc::ClientCapabilities capabil
 bool IpcServer::listenForDesktop(const QString &stateDir)
 {
     const std::lock_guard lock(ownerMutex);
+    if (profileOwners.contains(stateDir)) {
+        m_lastError = QStringLiteral("another muzaiten instance already owns %1").arg(IpcSocket::lockPath(stateDir));
+        return false;
+    }
     if (!listen(IpcSocket::controlPath(stateDir), IpcSocket::lockPath(stateDir))) return false;
     m_desktopState = stateDir;
-    desktopOwners.insert(stateDir);
+    profileOwners.insert(stateDir);
     return true;
 }
 
@@ -131,7 +177,7 @@ bool IpcServer::listenForRuntime(const QString &stateDir)
 {
     const std::lock_guard lock(ownerMutex);
     return listen(IpcSocket::serverPath(stateDir),
-        desktopOwners.contains(stateDir) ? QString{} : IpcSocket::lockPath(stateDir));
+        profileOwners.contains(stateDir) ? QString{} : IpcSocket::lockPath(stateDir));
 }
 
 void IpcServer::setHandler(Handler handler)

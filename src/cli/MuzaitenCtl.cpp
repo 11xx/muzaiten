@@ -58,6 +58,7 @@
 #include <QLocalSocket>
 #include <QMap>
 #include <QProcess>
+#include <QScopeGuard>
 #include <QStandardPaths>
 #include <QStringList>
 #include <QSqlDatabase>
@@ -78,6 +79,9 @@
 #include <string_view>
 #include <vector>
 
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 namespace {
@@ -110,7 +114,9 @@ void printUsage()
         "  rate <stars>            rate the current track: 0-5 (halves allowed)\n"
         "  rate raw <0-100>        rate on the raw 0-100 scale\n"
         "  rate clear              remove the user rating\n"
-        "  queue                   list the queue (current row marked with >)\n"
+        "  queue [--offset N] [--limit N] [--around-current]\n"
+        "                          list the queue or a viewport slice (current row marked with >)\n"
+        "  runtime status|stop     inspect or cleanly stop the running runtime instance\n"
         "  import FILE [--base FILE ...]  import portable data into the selected library\n"
         "  export playlist ID FILE | history LISTENER FILE | library FILE\n"
         "  proposals PLAYLIST [DIGEST [FIRST]]  inspect imported order proposals\n"
@@ -2983,6 +2989,39 @@ int runGenreAlias(QStringList arguments, bool json)
     return 0;
 }
 
+int openPeerPidFd(int socketFd)
+{
+    ucred peer{};
+    socklen_t length = sizeof(peer);
+    if (::getsockopt(socketFd, SOL_SOCKET, SO_PEERCRED, &peer, &length) != 0 || peer.pid <= 0) {
+        return -1;
+    }
+    int fd = -1;
+#ifdef SO_PEERPIDFD
+    socklen_t size = sizeof(fd);
+    if (::getsockopt(socketFd, SOL_SOCKET, SO_PEERPIDFD, &fd, &size) == 0 && fd >= 0) {
+        return fd;
+    }
+#endif
+#ifdef SYS_pidfd_open
+    fd = static_cast<int>(::syscall(SYS_pidfd_open, peer.pid, 0));
+#endif
+    return fd;
+}
+
+bool waitPidFdExit(int pidFd, const QDeadlineTimer &deadline)
+{
+    if (pidFd < 0) return true;
+    pollfd event{pidFd, POLLIN, 0};
+    int ready = 0;
+    do {
+        const qint64 remaining = deadline.remainingTime();
+        if (remaining <= 0) return false;
+        ready = ::poll(&event, 1, static_cast<int>(std::min<qint64>(remaining, std::numeric_limits<int>::max())));
+    } while (ready < 0 && errno == EINTR);
+    return ready > 0 && (event.revents & POLLIN) != 0;
+}
+
 } // namespace
 
 namespace {
@@ -3392,8 +3431,104 @@ int main(int argc, char **argv) try
         args.insert(QStringLiteral("extension"), arguments[0]);
         args.insert(QStringLiteral("item"), arguments[1]);
     }
-    if (command == QLatin1String("jump")
-        || (command == QLatin1String("queue") && !arguments.isEmpty())) {
+    bool runtimeStopWait = false;
+    int runtimeStopTimeoutMs = 15000;
+    if (command == QLatin1String("runtime")) {
+        if (arguments.isEmpty()) {
+            return fail(QStringLiteral("runtime needs a subcommand: status or stop"));
+        }
+        const QString verb = arguments.takeFirst();
+        if (verb == QLatin1String("status")) {
+            if (!arguments.isEmpty()) {
+                return fail(QStringLiteral("runtime status takes no arguments"));
+            }
+            command = QStringLiteral("runtime-info");
+        } else if (verb == QLatin1String("stop")) {
+            bool wait = true;
+            bool sawWaitFlag = false;
+            while (!arguments.isEmpty()) {
+                const QString opt = arguments.takeFirst();
+                if (opt == QLatin1String("--wait") && !sawWaitFlag) {
+                    wait = true;
+                    sawWaitFlag = true;
+                } else if (opt == QLatin1String("--no-wait") && !sawWaitFlag) {
+                    wait = false;
+                    sawWaitFlag = true;
+                } else if (opt == QLatin1String("--timeout") && !arguments.isEmpty()) {
+                    bool ok = false;
+                    runtimeStopTimeoutMs = arguments.takeFirst().toInt(&ok);
+                    if (!ok || runtimeStopTimeoutMs < 0 || runtimeStopTimeoutMs > 3600000) {
+                        return fail(QStringLiteral("runtime stop --timeout must be 0 to 3600000 ms"));
+                    }
+                } else {
+                    return fail(QStringLiteral("runtime stop accepts [--wait | --no-wait] [--timeout MS]"));
+                }
+            }
+            runtimeStopWait = wait;
+            args.insert(QStringLiteral("wait"), wait);
+            command = QStringLiteral("runtime-shutdown");
+        } else {
+            return fail(QStringLiteral("runtime needs a subcommand: status or stop"));
+        }
+    }
+
+    const auto isQueueSliceArg = [](const QString &word) {
+        return word == QLatin1String("--offset")
+            || word == QLatin1String("--limit")
+            || word == QLatin1String("--around-current")
+            || word.startsWith(QLatin1String("--offset="))
+            || word.startsWith(QLatin1String("--limit="));
+    };
+    if (command == QLatin1String("queue") && !arguments.isEmpty()
+        && std::ranges::any_of(arguments, isQueueSliceArg)) {
+        bool sawOffset = false;
+        bool sawLimit = false;
+        bool sawAround = false;
+        while (!arguments.isEmpty()) {
+            const QString opt = arguments.takeFirst();
+            if (opt == QLatin1String("--around-current") && !sawAround) {
+                sawAround = true;
+                args.insert(QStringLiteral("around_current"), true);
+            } else if ((opt == QLatin1String("--offset") || opt.startsWith(QLatin1String("--offset="))) && !sawOffset) {
+                sawOffset = true;
+                QString value;
+                if (opt.startsWith(QLatin1String("--offset="))) {
+                    value = opt.mid(9);
+                } else {
+                    if (arguments.isEmpty()) {
+                        return fail(QStringLiteral("queue --offset needs a non-negative integer"));
+                    }
+                    value = arguments.takeFirst();
+                }
+                bool ok = false;
+                const qint64 offset = value.toLongLong(&ok);
+                if (!ok || offset < 0 || offset > std::numeric_limits<int>::max()) {
+                    return fail(QStringLiteral("queue --offset needs a non-negative integer"));
+                }
+                args.insert(QStringLiteral("offset"), offset);
+            } else if ((opt == QLatin1String("--limit") || opt.startsWith(QLatin1String("--limit="))) && !sawLimit) {
+                sawLimit = true;
+                QString value;
+                if (opt.startsWith(QLatin1String("--limit="))) {
+                    value = opt.mid(8);
+                } else {
+                    if (arguments.isEmpty()) {
+                        return fail(QStringLiteral("queue --limit needs a non-negative integer"));
+                    }
+                    value = arguments.takeFirst();
+                }
+                bool ok = false;
+                const qint64 limit = value.toLongLong(&ok);
+                if (!ok || limit < 0 || limit > std::numeric_limits<int>::max()) {
+                    return fail(QStringLiteral("queue --limit needs a non-negative integer"));
+                }
+                args.insert(QStringLiteral("limit"), limit);
+            } else {
+                return fail(QStringLiteral("queue slice accepts --offset N, --limit N, and --around-current"));
+            }
+        }
+    } else if (command == QLatin1String("jump")
+               || (command == QLatin1String("queue") && !arguments.isEmpty())) {
         if (!takeRevision(arguments, args) || arguments.size() != 1)
             return fail(QStringLiteral("queue jump needs one row index or occurrence ID and an optional revision"));
         command = QStringLiteral("queue-jump");
@@ -3588,13 +3723,23 @@ int main(int argc, char **argv) try
         args.insert(QStringLiteral("timeout_ms"), radioStartServerTimeoutMs);
     }
 
+    int runtimePeerPidFd = -1;
+    const auto closeRuntimePidFd = qScopeGuard([&] {
+        if (runtimePeerPidFd >= 0) ::close(runtimePeerPidFd);
+    });
+    if (command == QLatin1String("runtime-shutdown") && runtimeStopWait) {
+        runtimePeerPidFd = openPeerPidFd(static_cast<int>(socket.socketDescriptor()));
+    }
+
     const QJsonObject request{{QStringLiteral("command"), command}, {QStringLiteral("args"), args}};
     socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
     socket.flush();
 
     const bool releaseRequest = command == QLatin1String("extensions-install") || command == QLatin1String("extensions-install-update")
         || command == QLatin1String("extensions-check-updates");
-    const int waitTimeoutMs = releaseRequest ? 120000 : deferredRadioStart ? radioStartClientTimeoutMs : replyTimeoutMs;
+    const int waitTimeoutMs = releaseRequest ? 120000
+        : (command == QLatin1String("runtime-shutdown") && runtimeStopWait) ? runtimeStopTimeoutMs
+        : deferredRadioStart ? radioStartClientTimeoutMs : replyTimeoutMs;
     QDeadlineTimer deadline(waitTimeoutMs);
     QByteArray reply;
     while (!reply.contains('\n')) {
@@ -3609,7 +3754,16 @@ int main(int argc, char **argv) try
         reply += socket.readAll();
     }
 
-    const QJsonObject response = QJsonDocument::fromJson(reply.left(reply.indexOf('\n'))).object();
+    QJsonObject response = QJsonDocument::fromJson(reply.left(reply.indexOf('\n'))).object();
+    if (command == QLatin1String("runtime-shutdown") && runtimeStopWait && response.value(QStringLiteral("ok")).toBool()) {
+        socket.disconnectFromServer();
+        if (runtimePeerPidFd >= 0) {
+            if (!waitPidFdExit(runtimePeerPidFd, deadline)) {
+                return fail(QStringLiteral("timed out waiting for runtime process exit"));
+            }
+            response.insert(QStringLiteral("exited"), true);
+        }
+    }
     if (json) {
         std::printf("%s\n", QJsonDocument(response).toJson(QJsonDocument::Compact).constData());
         return response.value(QStringLiteral("ok")).toBool() ? 0 : 1;
@@ -3711,15 +3865,53 @@ int main(int argc, char **argv) try
         } else std::printf("Extension change accepted\n");
         return 0;
     }
+    if (command == QLatin1String("runtime-info")) {
+        std::printf("pid: %lld\n", static_cast<long long>(response.value(QStringLiteral("pid")).toInteger()));
+        std::printf("mode: %s\n", response.value(QStringLiteral("headless")).toBool() ? "headless" : "desktop");
+        std::printf("version: %s\n", qPrintable(response.value(QStringLiteral("version")).toString()));
+        std::printf("profile: %s\n", qPrintable(response.value(QStringLiteral("profile")).toString()));
+        const QString gen = response.value(QStringLiteral("generation")).toString();
+        if (!gen.isEmpty()) {
+            std::printf("generation: %s\n", qPrintable(gen));
+        }
+        std::printf("incarnation: %lld\n", static_cast<long long>(response.value(QStringLiteral("incarnation")).toInteger()));
+        std::printf("startup_complete: %s\n", response.value(QStringLiteral("startup_complete")).toBool() ? "yes" : "no");
+        std::printf("runtime_socket: %s\n", qPrintable(response.value(QStringLiteral("runtime_socket")).toString()));
+        std::printf("connected_clients: %d\n", response.value(QStringLiteral("connected_clients")).toInt());
+        std::printf("queue_total_count: %d\n", response.value(QStringLiteral("queue_total_count")).toInt());
+        return 0;
+    }
+    if (command == QLatin1String("runtime-shutdown")) {
+        const long long pid = static_cast<long long>(response.value(QStringLiteral("pid")).toInteger());
+        if (response.value(QStringLiteral("drained")).toBool()) {
+            std::printf("runtime stopped (pid %lld, exit %d)\n", pid, response.value(QStringLiteral("exit_code")).toInt());
+        } else {
+            std::printf("runtime shutdown requested (pid %lld)\n", pid);
+        }
+        return 0;
+    }
     if (command == QLatin1String("queue")) {
         const QJsonArray tracks = response.value(QStringLiteral("tracks")).toArray();
         const int current = response.value(QStringLiteral("index")).toInt(-1);
+        const int offset = response.value(QStringLiteral("offset")).toInt(0);
+        const int totalCount = response.value(QStringLiteral("total_count")).toInt(static_cast<int>(tracks.size()));
+        const bool sliced = response.value(QStringLiteral("sliced")).toBool(false);
         for (qsizetype i = 0; i < tracks.size(); ++i) {
-            std::printf("%c %3lld  %s\n", i == current ? '>' : ' ', static_cast<long long>(i),
-                        qPrintable(trackLine(tracks.at(i).toObject())));
+            const QJsonObject track = tracks.at(i).toObject();
+            const int row = track.value(QStringLiteral("index")).toInt(offset + static_cast<int>(i));
+            std::printf("%c %3d  %s\n", row == current ? '>' : ' ', row,
+                        qPrintable(trackLine(track)));
         }
         if (tracks.isEmpty()) {
-            std::printf("queue is empty\n");
+            if (sliced && totalCount > 0) {
+                std::printf("no queue rows in slice (%d total)\n", totalCount);
+            } else {
+                std::printf("queue is empty\n");
+            }
+        } else if (sliced) {
+            const int endRow = offset + static_cast<int>(tracks.size()) - 1;
+            std::printf("showing rows %d..%d of %d%s\n", offset, endRow, totalCount,
+                        response.value(QStringLiteral("has_more")).toBool() ? " (more available)" : "");
         }
         return 0;
     }

@@ -160,6 +160,9 @@ public:
     void importPortable(QObject *requester, muzaiten::domain::ImportPortable command,
         std::function<void(muzaiten::domain::CoreResult<muzaiten::domain::PortableImportOutcome>)> reply);
     IpcServer           *ipc() const;
+    bool isHeadlessRuntime() const;
+    void markStartupComplete() { m_startupComplete.store(true, std::memory_order_release); }
+    void completeShutdownReplies(bool clean);
     QString ipcStoreGeneration() const;
     void setIpcStoreGeneration(QString generation);
     quint64 ipcIncarnation() const { return m_ipcIncarnation; }
@@ -468,8 +471,8 @@ private:
     void finishScrobbleCredentialChange(const QString &id, bool preserveSameRouteInFlight);
     QString startListenBrainzBackfill(bool manual);
     void setupScrobbleWiring();
-    void publishExternalControls();
-    void setupIpcHandler();
+    bool publishExternalControls();
+    bool setupIpcHandler();
     void restoreQueueSession();
     void restoreSavedPlayback();
     void restorePlaybackModes();
@@ -493,9 +496,18 @@ private:
     QJsonObject handleIpcCommand(const QString &command, const QJsonObject &args);
     QJsonObject dispatchIpcCommand(const QString &command, const QJsonObject &args,
                                    const QString &effectiveActor, quint64 effectiveCommandId);
+    struct QueueSliceSpec {
+        int totalCount = 0;
+        int offset = 0;
+        int limit = 0;
+        bool sliced = false;
+        bool hasMore = false;
+    };
     QJsonObject ipcStatus() const;
+    QJsonObject ipcRuntimeInfo() const;
     QJsonObject ipcPromptJson() const;
     QJsonArray ipcQueueArray() const;
+    QJsonArray ipcQueueSlice(const QJsonObject &args, bool defaultSliced, QueueSliceSpec &spec) const;
     void publishIpcCoveringDelta(const QString &domain, const QStringList &changedKeys,
                                  const QString &actorId = {}, quint64 commandId = 0);
     void publishIpcMilestone(const QString &stage, quint64 commandId, const QString &actorId,
@@ -808,6 +820,9 @@ private:
     BackfillStatus    m_backfillStatus;
     MprisService     *m_mpris = nullptr;
     IpcServer        *m_ipc = nullptr;
+    QString           m_ipcStateDir;
+    std::atomic<bool> m_startupComplete{false};
+    QVector<std::function<void(const QJsonObject &)>> m_pendingShutdownReplies;
     bool              m_ipcWired = false;
     QString           m_ipcStoreGeneration;
     quint64           m_ipcIncarnation = 1;

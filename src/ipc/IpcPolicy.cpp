@@ -138,7 +138,9 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
     static const QSet<QString> semanticReads{
         QStringLiteral("status"),
         QStringLiteral("queue"),
+        QStringLiteral("queue-slice"),
         QStringLiteral("queue-history"),
+        QStringLiteral("runtime-info"),
         QStringLiteral("search"),
         QStringLiteral("radio-reasons"),
         QStringLiteral("prompt-status"),
@@ -184,10 +186,14 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         return CommandCategory::InteractiveUi;
     }
 
+    if (command == QLatin1String("runtime-shutdown")) {
+        return CommandCategory::Administrative;
+    }
+
     // All remaining commands (extensions-install/enable/disable/connect/update/
     // remove-connection/invoke/auto-update/online-checks, portable-*,
     // genre-settings-edit, apply-playback-profile, release-output-device,
-    // quit, and any unknown privileged verbs) default to Administrative.
+    // runtime-shutdown, quit, and any unknown privileged verbs) default to Administrative.
     return CommandCategory::Administrative;
 }
 

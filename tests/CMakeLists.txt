@@ -1323,6 +1323,17 @@ target_link_libraries(playlist_match_bench PRIVATE testlib::playlist Qt6::Core Q
 target_compile_features(playlist_match_bench PRIVATE cxx_std_26)
 endif()
 
+add_test(NAME test_headless_runtime_sliced_ipc
+    COMMAND "${Python3_EXECUTABLE}" -IB
+        "${CMAKE_CURRENT_SOURCE_DIR}/check_headless_runtime.py"
+        "$<TARGET_FILE:muzaiten-runtime>"
+        "$<TARGET_FILE:muzaiten>"
+)
+set_tests_properties(test_headless_runtime_sliced_ipc PROPERTIES
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
 get_property(MUZAITEN_REGISTERED_TESTS DIRECTORY PROPERTY TESTS)
 foreach(registered_test IN LISTS MUZAITEN_REGISTERED_TESTS)
     get_property(test_environment TEST ${registered_test} PROPERTY ENVIRONMENT)

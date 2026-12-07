@@ -79,6 +79,26 @@ public:
         QString lastEvictionReason;
     };
 
+    // Process-lifetime atomic profile ownership lock (shared with desktop/runtime
+    // startup so contenders fail before opening stores or touching live sockets).
+    class ProfileLock final {
+    public:
+        ProfileLock();
+        ~ProfileLock();
+        ProfileLock(const ProfileLock &) = delete;
+        ProfileLock &operator=(const ProfileLock &) = delete;
+
+        bool acquire(const QString &stateDir);
+        void release();
+        bool isHeld() const { return m_lock != nullptr; }
+        QString lastError() const { return m_lastError; }
+
+    private:
+        std::unique_ptr<QLockFile> m_lock;
+        QString m_stateDir;
+        QString m_lastError;
+    };
+
     explicit IpcServer(QObject *parent = nullptr);
     ~IpcServer() override;
 

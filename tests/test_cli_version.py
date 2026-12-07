@@ -24,7 +24,7 @@ class CliVersionTest(unittest.TestCase):
         (BUILD / "install_local_manifest.txt").unlink(missing_ok=True)
         cls.bin = prefix / "bin"
         assert sorted(path.name for path in cls.bin.iterdir()) == [
-            "muzaiten", "muzaiten-desktop", "muzaiten-import"]
+            "muzaiten", "muzaiten-desktop", "muzaiten-import", "muzaiten-runtime"]
 
     @classmethod
     def tearDownClass(cls):
@@ -79,6 +79,11 @@ class CliVersionTest(unittest.TestCase):
                                  (0, f"{label} {version}\n", ""))
                 self.assertEqual(self.accepted(), 0)
                 self.assertEqual(self.entries(), before)
+        runtime = self.run_binary("muzaiten-runtime", "--version")
+        self.assertEqual((runtime.returncode, runtime.stdout, runtime.stderr),
+                         (0, f"muzaiten-runtime {version}\n", ""))
+        self.assertEqual(self.accepted(), 0)
+        self.assertEqual(self.entries(), before)
 
     def test_ordinary_commands_are_unchanged(self):
         result = self.run_binary("muzaiten", "--help")

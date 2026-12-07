@@ -1,4 +1,5 @@
 #include "ipc/IpcServer.h"
+#include "ipc/IpcSocket.h"
 
 #include <QDateTime>
 #include <QFile>
@@ -69,6 +70,7 @@ private slots:
     void deferredReplyNotifiesOnClientDisconnect();
     void headOfLineLargeReplySucceedsWhileOutOfOrderAndBackloggedEvict();
     void refusedDeferReplyReturnsEmptyCallable();
+    void profileLockCoordinatesWithRuntimeListener();
 
 private:
     QJsonObject roundTrip(const QByteArray &line);
@@ -441,6 +443,36 @@ void IpcServerTest::refusedDeferReplyReturnsEmptyCallable()
     QCOMPARE(QJsonDocument::fromJson(lines[2]).object().value(QStringLiteral("code")).toString(),
              QStringLiteral("client-backpressure"));
     QCOMPARE(sideEffects, 2);
+}
+
+void IpcServerTest::profileLockCoordinatesWithRuntimeListener()
+{
+    QTemporaryDir stateRoot;
+    QVERIFY(stateRoot.isValid());
+    const QString prevRuntime = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    qputenv("XDG_RUNTIME_DIR", stateRoot.path().toUtf8());
+    const auto restoreEnv = qScopeGuard([&] {
+        if (prevRuntime.isEmpty()) qunsetenv("XDG_RUNTIME_DIR");
+        else qputenv("XDG_RUNTIME_DIR", prevRuntime.toUtf8());
+    });
+
+    const QString stateDir = stateRoot.path();
+    IpcServer::ProfileLock owner;
+    QVERIFY2(owner.acquire(stateDir), qPrintable(owner.lastError()));
+    QVERIFY(owner.isHeld());
+
+    IpcServer::ProfileLock contender;
+    QVERIFY(!contender.acquire(stateDir));
+    QVERIFY(!contender.lastError().isEmpty());
+
+    // Runtime socket in the same owning process succeeds while ProfileLock holds muzaiten.lock.
+    IpcServer runtimeServer;
+    QVERIFY2(runtimeServer.listenForRuntime(stateDir), qPrintable(runtimeServer.lastError()));
+    QCOMPARE(runtimeServer.serverPath(), IpcSocket::serverPath(stateDir));
+
+    owner.release();
+    QVERIFY(!owner.isHeld());
+    QVERIFY2(contender.acquire(stateDir), qPrintable(contender.lastError()));
 }
 
 QTEST_GUILESS_MAIN(IpcServerTest)

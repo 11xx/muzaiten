@@ -39,8 +39,10 @@
 #include "fs/LinkRoot.h"
 #include "core/SecretRedactor.h"
 #include "core/TimingHistory.h"
+#include "core/Version.h"
 #include "ipc/IpcPolicy.h"
 #include "ipc/IpcServer.h"
+#include "ipc/IpcSocket.h"
 #include "core/PlaybackTiming.h"
 #include "mpris/MprisService.h"
 #include "core/TrackJson.h"
@@ -1049,7 +1051,10 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         restoreQueueSession();
     }
     updateMprisCapabilities();
-    if (!selected) publishExternalControls();
+    if (!selected && !publishExternalControls() && isHeadlessRuntime()) {
+        StartupStorage::fail(QStringLiteral("ipc"), IpcSocket::serverPath(m_ipcStateDir),
+                             m_ipc ? m_ipc->lastError() : QStringLiteral("IPC socket unavailable"));
+    }
 
     // Eagerly resume an interrupted ListenBrainz backfill, but not immediately:
     // give startup I/O (library/db opens, scan resume, tray/mpris wiring) a
@@ -1077,6 +1082,7 @@ void AppCore::restoreQueueSession()
 
 AppCore::~AppCore()
 {
+    completeShutdownReplies(false);
     invalidateAllScrobbleUploadPermits();
     // Normal destruction follows beginShutdown. A caller that releases a core
     // directly still cannot destroy a live QThread or join its event loop.
@@ -1644,12 +1650,125 @@ QJsonObject AppCore::ipcPromptJson() const
     };
 }
 
+bool AppCore::isHeadlessRuntime() const
+{
+    const auto *app = QCoreApplication::instance();
+    if (!app) return true;
+    if (app->property("muzaiten.headlessRuntime").isValid()) {
+        return app->property("muzaiten.headlessRuntime").toBool();
+    }
+    return !app->inherits("QGuiApplication");
+}
+
+void AppCore::completeShutdownReplies(bool clean)
+{
+    const auto replies = std::exchange(m_pendingShutdownReplies, {});
+    if (replies.isEmpty()) return;
+    const QJsonObject payload{
+        {QStringLiteral("requested"), true},
+        {QStringLiteral("drained"), true},
+        {QStringLiteral("clean"), clean},
+        {QStringLiteral("exit_code"), clean ? 0 : 1},
+        {QStringLiteral("pid"), QCoreApplication::applicationPid()},
+    };
+    for (const auto &reply : replies) {
+        if (reply) reply(payload);
+    }
+}
+
+QJsonObject AppCore::ipcRuntimeInfo() const
+{
+    bool startupComplete = m_startupComplete.load(std::memory_order_acquire);
+    if (!startupComplete) {
+        const QJsonArray rows = TimingHistory::instance().timeline();
+        for (auto it = rows.end(); it != rows.begin();) {
+            const QJsonObject row = (*--it).toObject();
+            if (row.value(QStringLiteral("phase")).toString() == QLatin1String("runtime_ready")) {
+                startupComplete = row.value(QStringLiteral("ok")).toBool();
+                break;
+            }
+        }
+    }
+    const QString stateDir = !m_ipcStateDir.isEmpty()
+        ? m_ipcStateDir
+        : AppPaths::stateDir(m_stores.profile(), false);
+    QString version = QCoreApplication::applicationVersion();
+    if (version.isEmpty()) {
+        version = QString::fromLatin1(muzaiten::buildVersion);
+    }
+    return {
+        {QStringLiteral("pid"), QCoreApplication::applicationPid()},
+        {QStringLiteral("headless"), isHeadlessRuntime()},
+        {QStringLiteral("version"), version},
+        {QStringLiteral("profile"), IpcSocket::profileId(stateDir)},
+        {QStringLiteral("generation"), ipcStoreGeneration()},
+        {QStringLiteral("incarnation"), static_cast<qint64>(m_ipcIncarnation)},
+        {QStringLiteral("startup_complete"), startupComplete},
+        {QStringLiteral("runtime_socket"), m_ipc ? m_ipc->serverPath() : QString{}},
+        {QStringLiteral("connected_clients"), m_ipc ? m_ipc->connectedClientCount() : 0},
+        {QStringLiteral("queue_total_count"), m_player ? static_cast<int>(m_player->queue().size()) : 0},
+    };
+}
+
 QJsonArray AppCore::ipcQueueArray() const
 {
     QJsonArray tracks;
     if (!m_player) return tracks;
     for (int i = 0; i < m_player->queue().size(); ++i) {
         tracks.append(trackJson(m_player->queue().at(i), i));
+    }
+    return tracks;
+}
+
+QJsonArray AppCore::ipcQueueSlice(const QJsonObject &args, bool defaultSliced, QueueSliceSpec &spec) const
+{
+    constexpr int kMaxSliceLimit = 1000;
+    constexpr int kDefaultSliceLimit = 200;
+
+    const int total = m_player ? static_cast<int>(m_player->queue().size()) : 0;
+    const bool hasOffset = args.contains(QStringLiteral("offset"));
+    const bool hasLimit = args.contains(QStringLiteral("limit"));
+    const bool aroundCurrent = args.value(QStringLiteral("around_current")).toBool(false);
+    const bool sliced = defaultSliced || hasOffset || hasLimit || aroundCurrent;
+
+    spec.totalCount = total;
+    spec.sliced = sliced;
+
+    if (!sliced) {
+        spec.offset = 0;
+        spec.limit = 0;
+        spec.hasMore = false;
+        return ipcQueueArray();
+    }
+
+    const qint64 rawLimit = hasLimit
+        ? args.value(QStringLiteral("limit")).toInteger(kDefaultSliceLimit)
+        : kDefaultSliceLimit;
+    const int limit = static_cast<int>(std::clamp<qint64>(rawLimit, 0, kMaxSliceLimit));
+
+    int offset = 0;
+    if (aroundCurrent) {
+        const int current = m_player ? m_player->queueIndex() : -1;
+        const int anchor = (current >= 0 && current < total) ? current : 0;
+        const int maxStart = std::max(0, total - limit);
+        offset = std::clamp(anchor - (limit / 2), 0, maxStart);
+    } else {
+        const qint64 rawOffset = args.value(QStringLiteral("offset")).toInteger(0);
+        offset = static_cast<int>(std::clamp<qint64>(rawOffset, 0, total));
+    }
+
+    const int end = std::min(total, offset + limit);
+    spec.offset = offset;
+    spec.limit = limit;
+    spec.hasMore = end < total;
+
+    QJsonArray tracks;
+    if (!m_player || offset >= end) {
+        return tracks;
+    }
+    const auto &queue = m_player->queue();
+    for (int i = offset; i < end; ++i) {
+        tracks.append(trackJson(queue.at(i), i));
     }
     return tracks;
 }
@@ -2929,15 +3048,16 @@ void AppCore::setupScrobbleWiring()
     });
 }
 
-void AppCore::publishExternalControls()
+bool AppCore::publishExternalControls()
 {
     m_mpris->registerService();
-    setupIpcHandler();
+    const bool ipcReady = setupIpcHandler();
     // Restored playback and due outbox work may launch helpers as soon as grants appear.
     m_extensions->beginApprovalChecks();
+    return ipcReady;
 }
 
-void AppCore::setupIpcHandler()
+bool AppCore::setupIpcHandler()
 {
     m_ipc->setHandler([this](const QString &command, const QJsonObject &args) {
         return handleIpcCommand(command, args);
@@ -3069,10 +3189,12 @@ void AppCore::setupIpcHandler()
             });
         }
     }
-    const QString stateDir = AppPaths::stateDir(m_stores.profile(), true);
-    if (!m_ipc->listenForRuntime(stateDir)) {
+    m_ipcStateDir = AppPaths::stateDir(m_stores.profile(), true);
+    if (!m_ipc->listenForRuntime(m_ipcStateDir)) {
         qWarning("muzaiten: IPC socket unavailable: %s", qPrintable(m_ipc->lastError()));
+        return false;
     }
+    return true;
 }
 
 bool AppCore::recordRatingEvent(const Track &track,
@@ -7947,7 +8069,9 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
 
     if (m_shutdownStarted && command != QLatin1String("status")
         && command != QLatin1String("diagnostic-status")
-        && command != QLatin1String("ipc-diagnostics")) {
+        && command != QLatin1String("ipc-diagnostics")
+        && command != QLatin1String("runtime-info")
+        && !(command == QLatin1String("runtime-shutdown") && args.value(QStringLiteral("wait")).toBool(false))) {
         return codedError(QStringLiteral("shutting-down"), QStringLiteral("Runtime is shutting down"));
     }
 
@@ -8191,17 +8315,28 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
     }
     if (command == QLatin1String("sync")) {
         const quint64 dropped = m_ipc ? m_ipc->clearCurrentClientRebase(m_ipcEffectWatermark) : 0;
+        QueueSliceSpec slice;
+        const QJsonArray tracks = ipcQueueSlice(args, false, slice);
+        const qint64 queueRev = static_cast<qint64>(m_player ? m_player->queueRevision() : 0);
         QJsonObject out{
             {QStringLiteral("rebased"), true},
             {QStringLiteral("rebase_required"), false},
             {QStringLiteral("dropped_deltas"), static_cast<qint64>(dropped)},
             {QStringLiteral("status"), ipcStatus()},
             {QStringLiteral("index"), m_player ? m_player->queueIndex() : -1},
-            {QStringLiteral("queue_revision"), static_cast<qint64>(m_player ? m_player->queueRevision() : 0)},
+            {QStringLiteral("revision"), queueRev},
+            {QStringLiteral("queue_revision"), queueRev},
             {QStringLiteral("effect_watermark"), static_cast<qint64>(m_ipcEffectWatermark)},
             {QStringLiteral("incarnation"), static_cast<qint64>(m_ipcIncarnation)},
-            {QStringLiteral("tracks"), ipcQueueArray()},
+            {QStringLiteral("total_count"), slice.totalCount},
+            {QStringLiteral("offset"), slice.offset},
+            {QStringLiteral("sliced"), slice.sliced},
+            {QStringLiteral("has_more"), slice.hasMore},
+            {QStringLiteral("tracks"), tracks},
         };
+        if (slice.sliced) {
+            out.insert(QStringLiteral("limit"), slice.limit);
+        }
         if (const QString gen = ipcStoreGeneration(); !gen.isEmpty()) {
             out.insert(QStringLiteral("generation"), gen);
         }
@@ -8209,6 +8344,36 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             out.insert(QStringLiteral("active_prompt"), prompt);
         }
         return out;
+    }
+    if (command == QLatin1String("runtime-info")) {
+        return ipcRuntimeInfo();
+    }
+    if (command == QLatin1String("runtime-shutdown")) {
+        const bool wait = args.value(QStringLiteral("wait")).toBool(false);
+        if (wait) {
+            if (!m_ipc) {
+                return error(QStringLiteral("Deferred IPC reply is unavailable"));
+            }
+            const auto reply = m_ipc->deferReply();
+            if (!reply) {
+                if (m_ipc->isCurrentCallDeferralRefused()) {
+                    return {};
+                }
+                return error(QStringLiteral("Deferred IPC reply is unavailable"));
+            }
+            m_pendingShutdownReplies.push_back(reply);
+            if (!m_shutdownStarted) {
+                QMetaObject::invokeMethod(this, [this] { quit(); }, Qt::QueuedConnection);
+            }
+            return {};
+        }
+        if (!m_shutdownStarted) {
+            QMetaObject::invokeMethod(this, [this] { quit(); }, Qt::QueuedConnection);
+        }
+        return {
+            {QStringLiteral("requested"), true},
+            {QStringLiteral("pid"), QCoreApplication::applicationPid()},
+        };
     }
     if (command == QLatin1String("diagnostic-status") || command == QLatin1String("ipc-diagnostics")) {
         return ipcDiagnosticStatus();
@@ -8594,14 +8759,29 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         m_player->setVolume(percent / 100.0);
         return status();
     }
-    if (command == QLatin1String("queue")) {
-        QJsonArray tracks;
-        for (int i = 0; i < m_player->queue().size(); ++i) {
-            tracks.append(trackJson(m_player->queue().at(i), i));
+    if (command == QLatin1String("queue") || command == QLatin1String("queue-slice")) {
+        QueueSliceSpec slice;
+        const QJsonArray tracks = ipcQueueSlice(args, command == QLatin1String("queue-slice"), slice);
+        const qint64 queueRev = static_cast<qint64>(m_player ? m_player->queueRevision() : 0);
+        QJsonObject out{
+            {QStringLiteral("index"), m_player ? m_player->queueIndex() : -1},
+            {QStringLiteral("revision"), queueRev},
+            {QStringLiteral("queue_revision"), queueRev},
+            {QStringLiteral("effect_watermark"), static_cast<qint64>(m_ipcEffectWatermark)},
+            {QStringLiteral("incarnation"), static_cast<qint64>(m_ipcIncarnation)},
+            {QStringLiteral("total_count"), slice.totalCount},
+            {QStringLiteral("offset"), slice.offset},
+            {QStringLiteral("sliced"), slice.sliced},
+            {QStringLiteral("has_more"), slice.hasMore},
+            {QStringLiteral("tracks"), tracks},
+        };
+        if (slice.sliced) {
+            out.insert(QStringLiteral("limit"), slice.limit);
         }
-        return QJsonObject{{QStringLiteral("index"), m_player->queueIndex()},
-                           {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())},
-                           {QStringLiteral("tracks"), tracks}};
+        if (const QString gen = ipcStoreGeneration(); !gen.isEmpty()) {
+            out.insert(QStringLiteral("generation"), gen);
+        }
+        return out;
     }
     if (command == QLatin1String("queue-jump")) {
         if (const auto stale = queuePrecondition(args); !stale.isEmpty()) return error(stale);

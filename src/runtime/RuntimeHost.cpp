@@ -8,6 +8,8 @@
 #include "db/SettingsStore.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionHost.h"
+#include "ipc/IpcServer.h"
+#include "ipc/IpcSocket.h"
 #include "playback/GStreamerInit.h"
 #include "scrobble/LastFmScrobbler.h"
 #include "scrobble/ListenBrainzHub.h"
@@ -1315,7 +1317,21 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         QTimer::singleShot(20000, state->core.data(), &AppCore::maybeAutoResumeListenBrainzBackfill);
                         StartupTiming::mark("recovery_ready");
                         state->core->restoreQueueSession();
-                        state->core->publishExternalControls();
+                        if (!state->core->publishExternalControls() && state->core->isHeadlessRuntime()) {
+                            const QString err = state->core->ipc()
+                                ? state->core->ipc()->lastError()
+                                : QStringLiteral("IPC socket unavailable");
+                            const StartupStorage::Report report{{{QStringLiteral("ipc"),
+                                IpcSocket::serverPath(AppPaths::stateDir(state->core->stores().profile(), false)),
+                                err, true}}, QStringLiteral("initialize")};
+                            if (receiver) {
+                                QMetaObject::invokeMethod(receiver, [receiver, report] {
+                                    if (!receiver || receiver->m_stopping) return;
+                                    emit receiver->startupFailed(report);
+                                }, Qt::QueuedConnection);
+                            }
+                            return;
+                        }
                         const QPointer<AppCore> coreGuard(state->core.data());
                         const auto scheduleStartupJob = [state, coreGuard](int delayMs, auto &&job) {
                             QTimer::singleShot(delayMs, state->core.data(),
@@ -1332,6 +1348,9 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                         scheduleStartupJob(2500, [](AppCore &c) { c.scheduleLegacyIdentityReconciliation(); });
                         scheduleStartupJob(3500, [](AppCore &c) { c.scheduleFeaturesProjectionMaintenance(); });
                         state->core->scheduleFileSummaryBackfill();
+                    }
+                    if (!state->stopping && state->core) {
+                        state->core->markStartupComplete();
                     }
                 }
                 if (!receiver) return;
@@ -1653,7 +1672,11 @@ void RuntimeHost::shutdown(std::chrono::milliseconds budget)
         if (state->waitingForCatalogue && state->core && state->core->m_catalogueOwner)
             state->core->m_catalogueOwner->close({});
         const auto finish = [receiver, state, dispatcher, thread](bool clean) {
-            if (state->core) { delete state->core.data(); state->core = nullptr; }
+            if (state->core) {
+                state->core->completeShutdownReplies(clean);
+                delete state->core.data();
+                state->core = nullptr;
+            }
             state->clean = clean;
             if (thread) thread->quit();
             else {

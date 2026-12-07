@@ -63,6 +63,14 @@
 
 ### CLI
 
+- Added the standalone headless `muzaiten-runtime` executable with zero `Qt6Gui`
+  or `Qt6Widgets` linkage, profile-lock exclusivity, clean signal and IPC drain,
+  and `--startup-probe` JSON reporting. Extended the runtime IPC `queue` and
+  `sync` verbs (plus `queue-slice`) with optional viewport slicing (`offset`,
+  `limit`, `around_current`) while preserving unsliced compatibility, added
+  `runtime-info` and admin-only `runtime-shutdown`, and exposed `muzaiten queue
+  [--offset N] [--limit N] [--around-current]` and `muzaiten runtime status|stop`.
+
 - Desktop navigation and UI state are available over the single command,
   including extension tabs and visible notices. Startup probes run sequential
   launches with optional synthetic input, and helper diagnostics are available

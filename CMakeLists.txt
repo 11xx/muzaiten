@@ -1410,6 +1410,15 @@ add_executable(muzaiten-desktop src/app/main.cpp resources/resources.qrc)
 muzaiten_configure_executable(muzaiten-desktop)
 target_link_libraries(muzaiten-desktop PRIVATE muzaiten_app muzaiten_ui_app)
 
+add_executable(muzaiten-runtime src/app/RuntimeMain.cpp)
+muzaiten_configure_executable(muzaiten-runtime)
+target_link_libraries(muzaiten-runtime PRIVATE
+    muzaiten_runtime
+    muzaiten_version
+    Qt6::Core
+)
+muzaiten_require_headless(muzaiten-runtime "")
+
 # Command-line client. Shares the state-path resolution (AppPaths) so it always
 # finds the instance matching its environment. `search` runs standalone: it
 # opens the library DB and the folded-index cache directly (no running instance
@@ -1474,7 +1483,7 @@ include(GNUInstallDirs)
 include(cmake/HanNotices.cmake)
 muzaiten_install_han_notices("${CMAKE_CURRENT_SOURCE_DIR}" "${Python3_EXECUTABLE}")
 
-install(TARGETS muzaiten muzaiten-desktop
+install(TARGETS muzaiten muzaiten-desktop muzaiten-runtime
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 # The standalone playlist-import helper (convert/youtube subcommands). Deployed
