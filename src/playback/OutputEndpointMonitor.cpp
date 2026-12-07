@@ -1,6 +1,7 @@
 #include "playback/OutputEndpointMonitor.h"
 
 #include "playback/AudioDeviceControl.h"
+#include "playback/GStreamerInit.h"
 #include "core/ThreadGuard.h"
 
 #include <QMetaObject>
@@ -52,6 +53,7 @@ GstDeviceProvider *makeProvider(const QString &sinkFactory)
     if (provider.isEmpty()) {
         return nullptr;
     }
+    GStreamerInit::ensureInitialized();
     return gst_device_provider_factory_get_by_name(provider.toLatin1().constData());
 }
 

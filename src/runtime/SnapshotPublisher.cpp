@@ -194,7 +194,9 @@ PlayerSnapshot SnapshotPublisher::snapshot() const
     result.technicalInfo = m_technicalInfo;
     result.output = backend->outputStatus();
     result.playbackProfile = m_core.activePlaybackProfile();
-    result.dsdSupport = backend->dsdSupport();
+    if (backend->isOutputInitialized()) {
+        result.dsdSupport = backend->dsdSupport();
+    }
     result.supportsSharedEndpoint = backend->supportsSharedEndpoint();
     if (auto *output = m_core.outputController()) {
         result.canReleaseOutputDevice = output->canReleaseOutputDevice();

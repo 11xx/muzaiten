@@ -36,7 +36,9 @@ State &state()
 
 void initialize(State &s)
 {
+    StartupTiming::mark("gst_init_start");
     gst_init(nullptr, nullptr);
+    StartupTiming::mark("gst_init_done");
     s.ready.store(true, std::memory_order_release);
     s.promise.finish();
 }
@@ -59,6 +61,22 @@ void begin()
             initialize(s);
         }
     });
+}
+
+void ensureInitialized()
+{
+    auto &s = state();
+    if (s.ready.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::call_once(s.once, [&s] {
+        s.future = s.promise.future();
+        s.promise.start();
+        initialize(s);
+    });
+    if (!s.ready.load(std::memory_order_acquire)) {
+        s.future.waitForFinished();
+    }
 }
 
 bool isReady()

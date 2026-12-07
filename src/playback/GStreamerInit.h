@@ -13,6 +13,10 @@ namespace GStreamerInit {
 // Starts initialization once per process. Later calls do nothing.
 void begin();
 
+// Initializes GStreamer synchronously if not yet ready, or joins an in-flight
+// begin() call. Safe to call repeatedly from any thread.
+void ensureInitialized();
+
 bool isReady();
 
 // Starts initialization if needed. Called on the thread of `context`, it

@@ -189,6 +189,10 @@ public:
         Q_UNUSED(mode);
         Q_UNUSED(dsdDevice);
     }
+    // Whether the underlying audio engine has been initialized. Backends using
+    // lazy initialization return false until first playback or device query.
+    virtual bool isOutputInitialized() const { return true; }
+
     // DSD capability of this backend with the currently-installed plugins.
     virtual DsdSupport dsdSupport() const { return {}; }
 

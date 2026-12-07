@@ -1169,7 +1169,7 @@ void QueueTable::onExtensionCoverStored(const QString &mediaPath, const QString 
 
 void QueueTable::setServiceRouting(std::shared_ptr<const ServiceRoutingTable> routing)
 {
-    if (m_serviceRouting == routing) return;
+    if (m_serviceRouting == routing || (m_serviceRouting && routing && *m_serviceRouting == *routing)) return;
     m_serviceRouting = std::move(routing);
     clearMissingExtensionArtwork();
     static_cast<QueueTableModel *>(m_model)->setServiceRouting(m_serviceRouting);

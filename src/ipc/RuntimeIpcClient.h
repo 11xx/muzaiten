@@ -1,0 +1,164 @@
+#pragma once
+
+#include "core/RuntimeIdentity.h"
+
+#include <QByteArray>
+#include <QJsonObject>
+#include <QObject>
+#include <QQueue>
+#include <QString>
+#include <QStringList>
+
+#include <functional>
+#include <optional>
+
+class QLocalSocket;
+
+// Headless async client for Muzaiten's newline-delimited JSON runtime socket.
+//
+// Manages connection lifecycle, automatic `hello` session negotiation and
+// `subscribe` activation, FIFO pipelined command replies separated from server
+// push events, automatic sliced `sync` recovery on `rebase-required`, and
+// explicit reconnect preserving persistent `(client_id, actor_id)` identity.
+class RuntimeIpcClient final : public QObject {
+    Q_OBJECT
+
+public:
+    enum class State {
+        Disconnected,
+        Connecting,
+        Handshaking,
+        Ready,
+    };
+    Q_ENUM(State)
+
+    struct Options {
+        QString clientId;
+        QString actorId;
+        std::optional<muzaiten::AccessTier> accessTier;
+        std::optional<bool> interactive;
+        QString storeGeneration;
+        bool requireGeneration = false;
+        bool autoSubscribe = true;
+        QStringList subscribeDomains = {
+            QStringLiteral("queue"),
+            QStringLiteral("playback"),
+            QStringLiteral("milestones"),
+            QStringLiteral("prompts"),
+        };
+        std::optional<quint64> sinceRevision;
+        bool autoAckEvents = false;
+        bool autoRebaseOnRequired = true;
+        int rebaseSliceOffset = 0;
+        int rebaseSliceLimit = 100;
+        bool rebaseSliceAroundCurrent = true;
+        qsizetype maxInboundLineBytes = 16 * 1024 * 1024;
+    };
+
+    using ReplyCallback = std::function<void(const QJsonObject &reply)>;
+
+    explicit RuntimeIpcClient(QObject *parent = nullptr);
+    explicit RuntimeIpcClient(Options options, QObject *parent = nullptr);
+    ~RuntimeIpcClient() override;
+
+    const Options &options() const { return m_options; }
+    void setOptions(Options options);
+    void setClientIdentity(const QString &clientId, const QString &actorId = {});
+    void setAccessTier(std::optional<muzaiten::AccessTier> tier, std::optional<bool> interactive = std::nullopt);
+    void setStoreGeneration(const QString &storeGeneration, bool requireGeneration = false);
+    void setSubscribeDomains(const QStringList &domains);
+    void setAutoAckEvents(bool enabled);
+    void setAutoRebaseOnRequired(bool enabled);
+    void setRebaseSlice(int offset, int limit, bool aroundCurrent = false);
+
+    State state() const { return m_state; }
+    bool isConnected() const;
+    bool isReady() const { return m_state == State::Ready; }
+    bool isSubscribed() const { return m_subscribed; }
+    QString socketPath() const { return m_socketPath; }
+    QString clientId() const;
+    QString actorId() const;
+    QString storeGeneration() const { return m_negotiatedGeneration; }
+    quint64 incarnation() const { return m_incarnation; }
+    quint64 lastSeenRevision() const { return m_lastSeenRevision; }
+    quint64 lastAcknowledgedRevision() const { return m_lastAcknowledgedRevision; }
+    qsizetype pendingCommandCount() const { return m_inFlight.size() + m_queued.size(); }
+
+    void connectToRuntime(const QString &stateDir);
+    void connectToSocket(const QString &socketPath);
+    bool reconnect();
+    void disconnectFromRuntime();
+
+    bool sendCommand(const QString &command, const QJsonObject &args = {}, ReplyCallback callback = {});
+    bool subscribe(const QStringList &domains = {}, std::optional<quint64> sinceRevision = std::nullopt,
+                   ReplyCallback callback = {});
+
+    bool requestRuntimeInfo(ReplyCallback callback = {});
+    bool requestQueueSlice(int offset, int limit, bool aroundCurrent = false, ReplyCallback callback = {});
+    bool requestSyncSlice(int offset, int limit, bool aroundCurrent = false, ReplyCallback callback = {});
+    bool acknowledgeRevision(quint64 revision, ReplyCallback callback = {});
+    bool requestRuntimeShutdown(bool wait = false, ReplyCallback callback = {});
+
+signals:
+    void stateChanged(RuntimeIpcClient::State state);
+    void ready();
+    void disconnected();
+    void eventReceived(const QJsonObject &event);
+    void rebaseRequired(quint64 acknowledgedRevision, quint64 currentRevision, quint64 droppedDeltas);
+    void rebased(const QJsonObject &syncReply);
+    void rebaseFailed(const QString &code, const QString &error);
+    void handshakeFailed(const QString &code, const QString &error);
+    void transportError(const QString &error);
+    void protocolError(const QString &error);
+
+private:
+    struct PendingCommand {
+        QString command;
+        QJsonObject args;
+        ReplyCallback callback;
+        bool internal = false;
+    };
+
+    void ensurePersistentIdentity();
+    void setState(State next);
+    void teardownSocket(const QString &failCode, const QString &failMessage, bool emitDisconnectedSignal);
+    void failCommands(QQueue<PendingCommand> &queue, const QString &code, const QString &message);
+    bool writeCommandImmediate(const QString &command, const QJsonObject &args, ReplyCallback callback, bool internal);
+    void flushQueuedCommands();
+    void beginHandshake();
+    void beginAutoSubscribe();
+    void finishReadyTransition();
+    void onSocketConnected(quint64 epoch);
+    void onSocketReadyRead(quint64 epoch);
+    void onSocketDisconnected(quint64 epoch);
+    void onSocketError(quint64 epoch, int socketError, const QString &errorString);
+    void handleMessage(quint64 epoch, const QJsonObject &message);
+    void handleReply(quint64 epoch, const QJsonObject &reply);
+    void handleEvent(quint64 epoch, const QJsonObject &event);
+    void updateMetadataFromPayload(const QJsonObject &payload);
+    void triggerRebaseRecovery(quint64 epoch, quint64 acknowledgedRevision,
+                               quint64 currentRevision, quint64 droppedDeltas);
+    void startRebaseSync(quint64 epoch);
+
+    static QJsonObject buildSliceArgs(int offset, int limit, bool aroundCurrent);
+    static QJsonObject errorReply(const QString &code, const QString &message);
+
+    Options m_options;
+    QLocalSocket *m_socket = nullptr;
+    QString m_socketPath;
+    State m_state = State::Disconnected;
+    quint64 m_connectionEpoch = 0;
+    QByteArray m_readBuffer;
+    QQueue<PendingCommand> m_inFlight;
+    QQueue<PendingCommand> m_queued;
+
+    QString m_negotiatedClientId;
+    QString m_negotiatedActorId;
+    QString m_negotiatedGeneration;
+    quint64 m_incarnation = 0;
+    quint64 m_lastSeenRevision = 0;
+    quint64 m_lastAcknowledgedRevision = 0;
+    bool m_subscribed = false;
+    bool m_rebaseInFlight = false;
+    bool m_rebasePendingAgain = false;
+};

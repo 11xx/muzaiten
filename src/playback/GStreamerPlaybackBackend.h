@@ -31,7 +31,12 @@ class GStreamerPlaybackBackend final : public PlaybackBackend {
     Q_OBJECT
 
 public:
-    explicit GStreamerPlaybackBackend(QObject *parent = nullptr);
+    enum class InitPolicy {
+        Eager,
+        Lazy,
+    };
+
+    explicit GStreamerPlaybackBackend(QObject *parent = nullptr, InitPolicy initPolicy = InitPolicy::Eager);
     ~GStreamerPlaybackBackend() override;
 
     void setProfile(const PlaybackProfile &profile) override;
@@ -77,6 +82,7 @@ public:
     void stabilizeGaplessHandoff() override;
     void onGaplessTrackAdvanced() override;
     void setOutputMode(OutputMode mode, const QString &dsdDevice = QString()) override;
+    bool isOutputInitialized() const override { assertRuntimeEntry(); return m_gstInitialized; }
     DsdSupport dsdSupport() const override;
     bool supportsSharedEndpoint() const override { assertRuntimeEntry(); return true; }
     OutputStatus outputStatus() const override;
@@ -93,6 +99,7 @@ public:
 
 private:
     void assertRuntimeEntry() const;
+    void ensureGStreamerReady();
     bool acceptsSource(const QUrl &url) const;
     static void aboutToFinishCallback(GstElement *playbin, void *userData);
     // Links avdemux_dsf's dynamically-added src pad to dsdconvert (userData).
@@ -317,6 +324,8 @@ private:
     bool m_hostPolicyViolation = false;
     bool m_serviceSource = false;
     quint64 m_sourceRevision = 0;
+    // True once GStreamer has been initialized for this backend instance.
+    bool m_gstInitialized = false;
     // The active top-level pipeline. Normally a playbin; in native-DSD mode it is
     // instead the hand-built DSD passthrough GstPipeline. Keeping the single
     // handle lets every generic operation (state, seek, bus, position) stay

@@ -261,6 +261,7 @@ set(MUZAITEN_SOURCES
     src/ipc/IpcPolicy.cpp
     src/ipc/IpcServer.cpp
     src/ipc/IpcSocket.cpp
+    src/ipc/RuntimeIpcClient.cpp
     src/mpris/MprisService.cpp
     src/player/PlayerCore.cpp
     src/projections/HistoryAffinityProjection.cpp
@@ -767,6 +768,7 @@ set(MUZAITEN_IPC_SOURCES
     src/ipc/IpcPolicy.cpp
     src/ipc/IpcServer.cpp
     src/ipc/IpcSocket.cpp
+    src/ipc/RuntimeIpcClient.cpp
 )
 
 set(MUZAITEN_MPD_SOURCES

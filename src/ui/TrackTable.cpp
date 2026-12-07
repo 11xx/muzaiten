@@ -890,7 +890,7 @@ ArtworkFitMode TrackTable::artworkFitMode() const
 
 void TrackTable::setServiceRouting(std::shared_ptr<const ServiceRoutingTable> routing)
 {
-    if (m_serviceRouting == routing) return;
+    if (m_serviceRouting == routing || (m_serviceRouting && routing && *m_serviceRouting == *routing)) return;
     m_serviceRouting = std::move(routing);
     clearMissingExtensionArtwork();
     static_cast<TrackTableModel *>(model())->setServiceRouting(m_serviceRouting);

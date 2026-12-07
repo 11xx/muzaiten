@@ -549,7 +549,10 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     }
     StartupTiming::mark("operational_stores_open");
     if (!selected) StartupTiming::mark("storage_ready");
-    m_player = new PlayerCore(backend != nullptr ? backend : new GStreamerPlaybackBackend(), this);
+    const auto gstInitPolicy = isHeadlessRuntime()
+        ? GStreamerPlaybackBackend::InitPolicy::Lazy
+        : GStreamerPlaybackBackend::InitPolicy::Eager;
+    m_player = new PlayerCore(backend != nullptr ? backend : new GStreamerPlaybackBackend(nullptr, gstInitPolicy), this);
     m_playback = m_player->backend();
     // Every direct open asks which card the profile's identity names now. The
     // resolver lives as long as playback does, window or not.
@@ -690,11 +693,14 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
             m_extensions->notePublicTrackMetadata(it.key(), it.value().title, it.value().durationMs);
     }
     connect(m_extensions, &ExtensionHost::serviceRoutingChanged, m_player,
-        [this, checking = m_extensions->serviceRouting()->checkingFingerprints()](const auto &routing) mutable {
+        [this, lastRouting = m_extensions->serviceRouting()](const auto &routing) mutable {
             if (m_shutdownStarted) return;
+            const auto next = routing ? routing : ServiceRoutingTable::empty();
+            if (lastRouting && *lastRouting == *next) return;
+            const bool wasChecking = lastRouting && lastRouting->checkingFingerprints();
+            lastRouting = next;
             if (m_queueSession) m_queueSession->serviceRoutingChanged();
-            const bool wasChecking = std::exchange(checking, routing->checkingFingerprints());
-            m_player->serviceRoutingChanged(wasChecking && !checking);
+            m_player->serviceRoutingChanged(wasChecking && !next->checkingFingerprints());
         });
     connect(m_player, &PlayerCore::trackStartBlocked, this, [this](const QString &message) {
         emit notice(message, 8000);

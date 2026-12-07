@@ -1,6 +1,7 @@
 #include "playback/GStreamerPlaybackBackend.h"
 #include "core/StartupTiming.h"
 #include "core/PlaybackTiming.h"
+#include "playback/GStreamerInit.h"
 #include "playback/GstPlaybackTiming.h"
 #include "playback/SilentOutput.h"
 
@@ -46,12 +47,7 @@ constexpr int kTransitionTimeoutMs = 15000;
 
 void initializeGStreamer()
 {
-    static std::once_flag once;
-    std::call_once(once, []() {
-        StartupTiming::mark("gst_init_start");
-        gst_init(nullptr, nullptr);
-        StartupTiming::mark("gst_init_done");
-    });
+    GStreamerInit::ensureInitialized();
 }
 
 void rejectNetworkElement(GstElement *element)
@@ -363,16 +359,18 @@ void GStreamerPlaybackBackend::GraphCallbacks::observeBuffer(const Ref &graph, G
     });
 }
 
-GStreamerPlaybackBackend::GStreamerPlaybackBackend(QObject *parent)
+GStreamerPlaybackBackend::GStreamerPlaybackBackend(QObject *parent, InitPolicy initPolicy)
     : PlaybackBackend(parent)
 {
     assertRuntimeEntry();
     StartupTiming::mark("audio_backend_start");
-    initializeGStreamer();
     m_retirements.setMaxThreadCount(kRetirementWorkers);
     m_profile.backend = QStringLiteral("gstreamer");
     m_profile.sink = QStringLiteral("auto");
-    rebuildPipeline();
+    if (initPolicy == InitPolicy::Eager) {
+        ensureGStreamerReady();
+        rebuildPipeline();
+    }
 
     // The poll timer only runs while the pipeline is live (see updateState);
     // an idle player should not wake the process at 10 Hz.
@@ -434,7 +432,7 @@ GStreamerPlaybackBackend::GStreamerPlaybackBackend(QObject *parent)
     m_externalMoveTimer.setSingleShot(true);
     m_externalMoveTimer.setInterval(1000);
     connect(&m_externalMoveTimer, &QTimer::timeout, this, &GStreamerPlaybackBackend::confirmExternalMove);
-    StartupTiming::mark("audio_backend_constructed", m_playbin != nullptr);
+    StartupTiming::mark("audio_backend_constructed", initPolicy == InitPolicy::Lazy || m_playbin != nullptr);
 }
 
 GStreamerPlaybackBackend::~GStreamerPlaybackBackend()
@@ -455,6 +453,15 @@ void GStreamerPlaybackBackend::assertRuntimeEntry() const
 {
     MUZAITEN_ASSERT_NOT_GUI("GStreamerPlaybackBackend");
     Q_ASSERT(thread() == QThread::currentThread());
+}
+
+void GStreamerPlaybackBackend::ensureGStreamerReady()
+{
+    if (m_gstInitialized) {
+        return;
+    }
+    initializeGStreamer();
+    m_gstInitialized = true;
 }
 
 bool GStreamerPlaybackBackend::acceptsSource(const QUrl &url) const
@@ -492,6 +499,16 @@ void GStreamerPlaybackBackend::setProfile(const PlaybackProfile &profile)
     if (preferenceChanged) {
         // A newer explicit choice replaces a mixer move not yet adopted.
         clearRouteOverride();
+    }
+    if (!m_gstInitialized) {
+        m_softPaused = false;
+        m_pendingSeekMs = -1;
+        m_waitingForOutput = false;
+        m_waitingForDirect = false;
+        m_resumeOnOutput = false;
+        finishTargetTransition();
+        publishOutputStatus();
+        return;
     }
     if (rebuild) {
         m_softPaused = false;
@@ -661,6 +678,7 @@ void GStreamerPlaybackBackend::setOutputMode(OutputMode mode, const QString &dsd
 PlaybackBackend::DsdSupport GStreamerPlaybackBackend::dsdSupport() const
 {
     assertRuntimeEntry();
+    initializeGStreamer();
     DsdSupport support;
     // The .dsf/.dsdiff demuxer comes from gst-libav; the DSD→PCM decoders too.
     // dsdconvert (gst-plugins-base) plus alsasink's audio/x-dsd support give the
@@ -749,6 +767,7 @@ bool GStreamerPlaybackBackend::buildDsdPipeline(const QString &filePath, QString
 
 void GStreamerPlaybackBackend::playDsd(const QUrl &url, State targetState)
 {
+    ensureGStreamerReady();
     clearFailureState();
     m_timing.reset();
     const QString filePath = url.toLocalFile();
@@ -2766,6 +2785,8 @@ void GStreamerPlaybackBackend::rebuildPipeline(bool resetPosition)
     // pipeline is no longer the native-DSD graph.
     m_dsdActive = false;
 
+    ensureGStreamerReady();
+
     // Prefer playbin for single-stream audio playback: decodebin3 and
     // uridecodebin3 in playbin3 can deadlock on internal lock inversions when
     // state transitions to READY or NULL race with async preroll or gapless
@@ -3561,6 +3582,34 @@ OutputStatus GStreamerPlaybackBackend::outputStatus() const
         if (status.route == OutputStatus::Route::Waiting) {
             status.preferredLabel = m_directLabel;
         }
+        return status;
+    }
+    if (!m_gstInitialized && m_playbin == nullptr) {
+        if (clockedNullOutput()) {
+            status.transport = QStringLiteral("silent");
+        } else if (m_profile.sink == QStringLiteral("alsa")) {
+            status.transport = QStringLiteral("ALSA");
+        } else if (m_profile.sink == QStringLiteral("pipewire")) {
+            status.transport = QStringLiteral("PipeWire");
+        } else if (m_profile.sink == QStringLiteral("pulse")) {
+            status.transport = QStringLiteral("PulseAudio");
+        } else {
+            status.transport = PipeWireStreamWatch::supported()
+                ? QStringLiteral("PipeWire") : QStringLiteral("PulseAudio");
+        }
+        if (m_profile.sharedEndpoint.isEmpty()) {
+            status.route = OutputStatus::Route::System;
+            return status;
+        }
+        status.preferredEndpoint = m_profile.sharedEndpoint;
+        status.preferredLabel = m_profile.sharedEndpointLabel;
+        const bool routable = !clockedNullOutput() && m_profile.sink != QStringLiteral("alsa");
+        if (!routable) {
+            status.route = OutputStatus::Route::Unsupported;
+            return status;
+        }
+        status.preferredAvailable = true;
+        status.route = OutputStatus::Route::Preferred;
         return status;
     }
     status.transport = transportLabel(m_sinkFactory);

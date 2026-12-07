@@ -1334,6 +1334,28 @@ set_tests_properties(test_headless_runtime_sliced_ipc PROPERTIES
     ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
+add_executable(test_runtime_ipc_client test_runtime_ipc_client.cpp)
+add_dependencies(test_runtime_ipc_client muzaiten-runtime)
+target_include_directories(test_runtime_ipc_client PRIVATE ../src)
+target_link_libraries(test_runtime_ipc_client PRIVATE testlib::ipc Qt6::Core Qt6::Network Qt6::Test)
+target_compile_features(test_runtime_ipc_client PRIVATE cxx_std_26)
+add_test(NAME test_runtime_ipc_client COMMAND test_runtime_ipc_client)
+set_tests_properties(test_runtime_ipc_client PROPERTIES
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=$<TARGET_FILE:muzaiten-runtime>;MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
+add_executable(test_startup_stall_regression test_startup_stall_regression.cpp)
+add_dependencies(test_startup_stall_regression muzaiten-runtime)
+target_include_directories(test_startup_stall_regression PRIVATE ../src)
+target_link_libraries(test_startup_stall_regression PRIVATE testlib::runtime testlib::ipc testlib::playback testlib::domain Qt6::Core Qt6::Network Qt6::Test)
+target_compile_features(test_startup_stall_regression PRIVATE cxx_std_26)
+add_test(NAME test_startup_stall_regression COMMAND test_startup_stall_regression)
+set_tests_properties(test_startup_stall_regression PROPERTIES
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=$<TARGET_FILE:muzaiten-runtime>;MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
 get_property(MUZAITEN_REGISTERED_TESTS DIRECTORY PROPERTY TESTS)
 foreach(registered_test IN LISTS MUZAITEN_REGISTERED_TESTS)
     get_property(test_environment TEST ${registered_test} PROPERTY ENVIRONMENT)

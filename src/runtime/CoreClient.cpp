@@ -341,7 +341,9 @@ CoreClient::CoreClient(RuntimeHost &host, QString actorId, QObject *parent)
     connect(&host, &RuntimeHost::scrobbleDestinationDisabled, this, &CoreClient::scrobbleDestinationDisabled);
     connect(&host, &RuntimeHost::extensionsChanged, this, &CoreClient::extensionsChanged);
     connect(&host, &RuntimeHost::serviceRoutingChanged, this, [this](std::shared_ptr<const ServiceRoutingTable> routing) {
-        m_serviceRouting = routing ? std::move(routing) : ServiceRoutingTable::empty();
+        const auto next = routing ? std::move(routing) : ServiceRoutingTable::empty();
+        if (m_serviceRouting && *m_serviceRouting == *next) return;
+        m_serviceRouting = std::move(next);
         emit serviceRoutingChanged(m_serviceRouting);
     });
     connect(&host, &RuntimeHost::catalogueUpdated, this, &CoreClient::catalogueUpdated);

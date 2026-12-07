@@ -733,14 +733,29 @@ RuntimeHost::ExecutionOutcome RuntimeHost::executeCommandWithMilestones(
     return execOutcome;
 }
 
+namespace {
+
+bool isHeadlessRuntimeProcess()
+{
+    const auto *app = QCoreApplication::instance();
+    if (!app) return false;
+    if (app->property("muzaiten.headlessRuntime").isValid()) {
+        return app->property("muzaiten.headlessRuntime").toBool();
+    }
+    return !app->inherits("QGuiApplication");
+}
+
+} // namespace
+
 RuntimeHost::RuntimeHost(QObject *parent) : RuntimeHost(Mode::Threaded, {}, parent) {}
 RuntimeHost::RuntimeHost(Mode mode, BackendFactory factory, QObject *parent)
     : QObject(parent), m_state(std::make_shared<State>()), m_mode(mode), m_backendFactory(std::move(factory))
 {
     qRegisterMetaType<std::shared_ptr<const ServiceRoutingTable>>("std::shared_ptr<const ServiceRoutingTable>");
-    // The production runtime plays through GStreamer. Its initialization
-    // overlaps the window's construction and never blocks the runtime thread.
-    if (m_mode == Mode::Threaded && !m_backendFactory) GStreamerInit::begin();
+    // The desktop runtime plays through GStreamer and overlaps its plugin scan
+    // with window construction. Headless runtime defers GStreamer init lazily
+    // until first playback or audio-device inspection.
+    if (m_mode == Mode::Threaded && !m_backendFactory && !isHeadlessRuntimeProcess()) GStreamerInit::begin();
 }
 
 RuntimeHost::~RuntimeHost()
@@ -1035,7 +1050,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
     const QPointer<QObject> dispatcher = m_dispatcher;
     const auto factory = m_backendFactory;
     const bool demo = qApp && !qApp->property("muzaiten.demoScreensDir").toString().isEmpty();
-    const bool awaitGStreamer = m_mode == Mode::Threaded && !factory;
+    const bool awaitGStreamer = m_mode == Mode::Threaded && !factory && !isHeadlessRuntimeProcess();
     const auto construct = [receiver, state, dispatcher, factory, generation, demo, pair = std::move(pair)] {
         if (state->stopping || !dispatcher) return;
         try {
