@@ -3935,7 +3935,7 @@ void MainWindow::showDemoNowPlaying(const QString &query, bool playing, double p
             const int index = static_cast<int>(std::distance(queuedTracks.begin(), found));
             if (found == queuedTracks.end()) queuedTracks.append(track);
             core.player()->resetQueue(queuedTracks, index, index + 1,
-                                      PlayerCore::QueueResetIntent::DerivedEdit);
+                                      PlayerCore::QueueResetIntent::IntentionalReplace);
             core.player()->presentTrack(track);
         });
         m_core->barrier(this, [this, track, playing, positionRatio, done = std::move(done)]() mutable {
