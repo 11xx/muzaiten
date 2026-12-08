@@ -4,6 +4,7 @@
 #include "core/Track.h"
 #include "player/MediaResolver.h"
 #include "player/PlaybackSessionEvent.h"
+#include "player/PlaybackSourceBreaker.h"
 
 #include <QDeadlineTimer>
 #include <QHash>
@@ -148,6 +149,7 @@ public:
     QString playbackStallReason() const;
     QString playbackErrorCode() const;
     QString playbackErrorMessage() const;
+    bool isSourceBreakerOpen(const QString &extensionId, const QString &connectionId = {}) const;
     quint64 queueRevision() const { return m_queueRevision; }
     QString currentPlaybackSessionId() const;
     std::optional<PlaybackReportScope> admittedReportScope(const Track &track) const;
@@ -512,6 +514,14 @@ private:
     void withdrawPendingServiceSource();
     void onLeaseInvalidated(const QString &extensionId, const QString &connectionId,
                             const QString &leaseId, const QString &reason);
+    void onSourceReadinessChanged(const QString &extensionId, const QString &connectionId,
+                                  bool ready, const QString &code, const QString &reason);
+    std::optional<PlaybackSourceKey> serviceSourceKey(const Track &track) const;
+    QString sourceDisplayName(const QString &extensionId) const;
+    bool hasReachableHealthyTrackFrom(int fromIndex) const;
+    void stopForTrippedSource(const PlaybackSourceKey &key, const Track &fallbackTrack,
+                              const QString &code = {}, const QString &reason = {},
+                              const QString &fallbackMessage = {}, bool preserveExactTrack = false);
     qint64 nowMs() const;
     qint64 monotonicNowMs() const;
     muzaiten::PlayInstanceId mintPlayInstance(
@@ -648,6 +658,10 @@ private:
     bool m_inOutputSwitch = false;
     bool m_startUserInitiated = true;
     qsizetype m_resolutionFailures = 0;
+    PlaybackSourceBreaker m_sourceBreaker;
+    QString m_failureStreakAnchorOccurrenceId;
+    std::optional<PlaybackSourceKey> m_pendingTrippedSourceKey;
+    Track m_pendingTrippedTrack;
     QualityPolicy m_qualityPolicy;
     std::function<qint64()> m_clock;
     qint64 m_longPauseThresholdMs = 60000;

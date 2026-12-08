@@ -13,6 +13,7 @@
 #include <QStringDecoder>
 #include <QRegularExpression>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <utility>
 
@@ -36,14 +37,43 @@ void forgetExpired(QHash<qint64, qint64> &retired)
         if (it.value() <= now()) it = retired.erase(it); else ++it;
     }
 }
-QString publicReason(const QString &value)
+bool isSystemicOrUpstreamReason(const QString &reason)
 {
     using namespace Qt::StringLiterals;
-    if (value == u"below_floor" || value == u"player_declined") return value;
+    return reason == "upstream_request_failed"_L1
+        || reason == "player_js_missing"_L1
+        || reason == "player_js_unsupported"_L1
+        || reason == "challenge_solver_unavailable"_L1
+        || reason == "sig_solve_failed"_L1
+        || reason == "n_solve_failed"_L1
+        || reason == "unexpected_response"_L1
+        || reason == "local_storage"_L1;
+}
+}
+
+QString ExtensionProcess::publicReason(const QString &value)
+{
+    static constexpr std::array kPublicReasons = {
+        QLatin1StringView("below_floor"),
+        QLatin1StringView("player_declined"),
+        QLatin1StringView("upstream_request_failed"),
+        QLatin1StringView("player_js_missing"),
+        QLatin1StringView("player_js_unsupported"),
+        QLatin1StringView("challenge_solver_unavailable"),
+        QLatin1StringView("sig_solve_failed"),
+        QLatin1StringView("n_solve_failed"),
+        QLatin1StringView("bad_signature_cipher"),
+        QLatin1StringView("unexpected_response"),
+        QLatin1StringView("local_storage"),
+    };
+    for (const auto allowed : kPublicReasons) {
+        if (value == allowed) return value;
+    }
     return {};
 }
 
-QString requestError(const QString &method, const QJsonObject &error, const std::optional<ExtensionConnectionRef> &scope)
+QString ExtensionProcess::requestError(const QString &method, const QJsonObject &error,
+                                       const std::optional<ExtensionConnectionRef> &scope)
 {
     using namespace Qt::StringLiterals;
     const bool resource = method == "resource.fetch"_L1 || method == "resource.consumed"_L1;
@@ -63,7 +93,8 @@ QString requestError(const QString &method, const QJsonObject &error, const std:
         if (resource && (code == "resource_unavailable"_L1 || code == "stale_ticket"_L1)) return code;
         if (mediaOrLease && (code == "rendition_unavailable"_L1 || code == "lease_unavailable"_L1
                              || code == "source_unavailable"_L1 || code == "capacity_exhausted"_L1
-                             || code == "prefetch_declined"_L1)) return code;
+                             || code == "prefetch_declined"_L1 || code == "po_token_unavailable"_L1
+                             || code == "sabr_error"_L1 || code == "sabr_protection_blocked"_L1)) return code;
         if (playlistWrite && (code == "revision_conflict"_L1 || code == "playlist_not_found"_L1
                               || code == "read_only_playlist"_L1 || code == "invalid_diff"_L1)) return code;
         if (radio && (code == "radio_unavailable"_L1 || code == "unknown_session"_L1
@@ -76,7 +107,6 @@ QString requestError(const QString &method, const QJsonObject &error, const std:
             if (code == known) return known;
     }
     return QStringLiteral("extension_request_failed");
-}
 }
 ExtensionProcess::Incoming::Incoming(qint64 deadlineMs) : deadline(now() + deadlineMs) {}
 qint64 ExtensionProcess::Incoming::remainingMs() const { return std::max<qint64>(0, deadline - now()); }
@@ -338,16 +368,24 @@ void ExtensionProcess::finish(qint64 id, Async::Status status, QJsonObject value
             message = QStringLiteral("Sign-in required. Open Accounts and activity to connect or sign in.");
         else if (pending.method == QStringLiteral("media.resolve")
                  && (code != QStringLiteral("extension_request_failed") || !reason.isEmpty())) {
-            if (code == QStringLiteral("rendition_unavailable"))
+            if (code == QStringLiteral("rendition_unavailable")) {
                 message = QStringLiteral("Audio at the requested quality is unavailable");
-            else if (code == QStringLiteral("unavailable"))
+                if (!reason.isEmpty()) message += QStringLiteral(" (%1: %2)").arg(code, reason);
+                else message += QStringLiteral(" (%1)").arg(code);
+            } else if (code == QStringLiteral("unavailable") && isSystemicOrUpstreamReason(reason)) {
+                message = QStringLiteral("Extension playback is unavailable (%1)").arg(reason);
+            } else if (code == QStringLiteral("unavailable")) {
                 message = QStringLiteral("This item is unavailable");
-            else
+                if (!reason.isEmpty()) message += QStringLiteral(" (%1: %2)").arg(code, reason);
+                else message += QStringLiteral(" (%1)").arg(code);
+            } else {
                 message = QStringLiteral("Extension playback is unavailable");
-            if (!reason.isEmpty()) message += QStringLiteral(" (%1: %2)").arg(code, reason);
-            else message += QStringLiteral(" (%1)").arg(code);
+                if (!reason.isEmpty()) message += QStringLiteral(" (%1: %2)").arg(code, reason);
+                else message += QStringLiteral(" (%1)").arg(code);
+            }
         } else message = QStringLiteral("Extension request did not complete");
         result.error = {std::move(code), message};
+        result.error.reason = std::move(reason);
         result.error.retryAfterMs = retryAfterMs;
     }
     if (pending.done) pending.done(std::move(result));
@@ -576,14 +614,19 @@ void ExtensionProcess::receive(const QJsonObject &message, qsizetype lineBytes)
         const auto wireError = message.value(QStringLiteral("error")).toObject();
         const auto code = success ? QString() : requestError(pending.method, wireError, scope);
         std::optional<qint64> retryAfter;
-        if (code == QStringLiteral("capacity_exhausted") && wireError.contains(QStringLiteral("retry_after_ms"))) {
+        if (!success && wireError.contains(QStringLiteral("retry_after_ms"))) {
             qint64 delay = 0;
-            if (!extensionPositiveInteger(wireError.value(QStringLiteral("retry_after_ms")), delay)
-                || delay > 60000) {
-                fail(QStringLiteral("extension_protocol_error"));
-                return;
+            if (code == QStringLiteral("capacity_exhausted")) {
+                if (!extensionPositiveInteger(wireError.value(QStringLiteral("retry_after_ms")), delay)
+                    || delay > 60000) {
+                    fail(QStringLiteral("extension_protocol_error"));
+                    return;
+                }
+                retryAfter = delay;
+            } else if (extensionPositiveInteger(wireError.value(QStringLiteral("retry_after_ms")), delay)) {
+                constexpr qint64 kMaxNonCapacityRetryAfterMs = 300000;
+                retryAfter = std::min(delay, kMaxNonCapacityRetryAfterMs);
             }
-            retryAfter = delay;
         }
         if (accountReply && (success || code == QStringLiteral("needs_sign_in") || code == QStringLiteral("auth_expired")))
             accountReply(pending.method, scope, code);

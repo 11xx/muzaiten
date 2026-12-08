@@ -1135,6 +1135,9 @@ public:
                 || entry.approval.capabilities.contains(u"connections"_s);
             row.usesConnections = row.enabled && status.granted.contains(QStringLiteral("connections"));
             row.reportsPlayback = row.enabled && reportable(&entry);
+            const auto mediaReadiness = explicitCapabilityReadiness(entry, QStringLiteral("media.resolve"));
+            row.accountAuthExpired = !entry.accountErrors.isEmpty()
+                || (mediaReadiness && mediaReadiness->state == ExtensionReadiness::State::NeedsSignIn);
             row.services = status.services;
             row.serviceItems = status.serviceItems;
             const ExtensionStoredConnection *activeConn = nullptr;
@@ -2052,6 +2055,8 @@ public:
                     if (!updated->errorConnection.isEmpty() && updated->errorConnection != row->status.ref.id)
                         updated->accountErrors.clear();
                     updated->binding = row->status.ref;
+                    refreshServiceRouting(true);
+                    mediaResolver.notifySourceReadinessChanged(id, row->status.ref.id, true, {}, {});
                     reply(row->status.ref.toJson(), {});
                     flushPendingScoped(*updated);
                     deliver(id);
@@ -2106,7 +2111,11 @@ public:
                 const auto state = ExtensionReadiness::parseState(stateName);
                 if (!state || !status.granted.contains(cap)) return;
                 auto reason = data.value(QStringLiteral("reason")).toString();
-                if (reason != QStringLiteral("storage_unavailable") && reason != QStringLiteral("upstream_unavailable")) reason.clear();
+                if (reason != QStringLiteral("storage_unavailable")
+                    && reason != QStringLiteral("upstream_unavailable")
+                    && ExtensionProcess::publicReason(reason).isEmpty()) {
+                    reason.clear();
+                }
                 const ExtensionReadiness value{cap, *state, ref, reason};
                 for (auto &known : status.readiness) {
                     if (known.capability == cap && known.connection == ref) {
@@ -2423,6 +2432,7 @@ public:
                 current->accountErrors.insert(method, code);
                 current->errorConnection = scope ? scope->id : QString{};
             }
+            refreshServiceRouting(true);
             emit q->extensionsChanged();
         };
         process->becameReady = [this, id, generation] {
@@ -2432,6 +2442,7 @@ public:
             current->manifest.status.state = ExtensionStatus::State::Ready;
             current->manifest.status.message.clear();
             current->idleSince = now();
+            mediaResolver.notifySourceReadinessChanged(id, {}, true, {}, {});
             emit q->extensionsChanged();
             scheduleWakes();
             deliver(id);
@@ -2540,6 +2551,38 @@ public:
         const bool speculative = media && (params.value(QStringLiteral("purpose")) == QJsonValue(QStringLiteral("prefetch"))
             || params.value(QStringLiteral("purpose")) == QJsonValue(QStringLiteral("prepare-next")));
         if (entry && media && !wrongAccount) {
+            if (const auto readiness = explicitCapabilityReadiness(*entry, QStringLiteral("media.resolve"));
+                readiness && readiness->state != ExtensionReadiness::State::Ready) {
+                QString code;
+                QString message;
+                switch (readiness->state) {
+                case ExtensionReadiness::State::NeedsSignIn:
+                    code = QStringLiteral("needs_sign_in");
+                    message = QStringLiteral("Sign-in required. Open Accounts and activity to connect or sign in.");
+                    break;
+                case ExtensionReadiness::State::Degraded:
+                    code = readiness->reason.isEmpty() ? QStringLiteral("degraded") : readiness->reason;
+                    message = QStringLiteral("Extension playback is unavailable (%1)").arg(code);
+                    break;
+                case ExtensionReadiness::State::Unavailable:
+                    code = readiness->reason == QStringLiteral("storage_unavailable")
+                        ? readiness->reason : QStringLiteral("unavailable");
+                    message = code == QStringLiteral("storage_unavailable")
+                        ? QStringLiteral("Extension report storage is unavailable")
+                        : (!readiness->reason.isEmpty()
+                            ? QStringLiteral("Extension playback is unavailable (%1)").arg(readiness->reason)
+                            : QStringLiteral("Extension playback is unavailable (unavailable)"));
+                    break;
+                case ExtensionReadiness::State::Ready:
+                    break;
+                }
+                Async::Error err{code, message};
+                err.reason = ExtensionProcess::publicReason(readiness->reason);
+                QTimer::singleShot(0, q, [requestId, err = std::move(err), done = std::move(done)]() mutable {
+                    done({requestId, 0, Async::Status::Failed, {}, std::move(err)});
+                });
+                return requestId;
+            }
             const QString accountKey = expectedBinding
                 ? expectedBinding->id + QLatin1Char(':') + QString::number(expectedBinding->generation) : QString{};
             if (entry->speculativeAccount != accountKey) {
@@ -2676,6 +2719,16 @@ public:
             if (entry->process) entry->process->cancel(requestId);
         }
     }
+    static std::optional<ExtensionReadiness> explicitCapabilityReadiness(const Entry &entry, const QString &capability)
+    {
+        const ExtensionReadiness *effective = nullptr;
+        for (const auto &ready : entry.manifest.status.readiness) {
+            if (ready.capability != capability) continue;
+            if (ready.connection == entry.binding) return ready;
+            if (!ready.connection) effective = &ready;
+        }
+        return effective ? std::optional{*effective} : std::nullopt;
+    }
     static QString serviceReadiness(const Entry &entry, const QString &capability)
     {
         const ExtensionReadiness *effective = nullptr;
@@ -2787,8 +2840,42 @@ public:
             if (catalogue.value(owner).session.extension == entry.manifest.status.id)
                 abandonCatalogue(owner, code, cancelWire);
     }
-    void serviceReadinessChanged(const Entry &entry, const QString &capability)
+    void serviceReadinessChanged(Entry &entry, const QString &capability)
     {
+        if (capability == QStringLiteral("media.resolve")) {
+            const auto readiness = explicitCapabilityReadiness(entry, capability);
+            const QString connectionId = (readiness && readiness->connection)
+                ? readiness->connection->id
+                : (entry.binding ? entry.binding->id : QString{});
+            if (!readiness || readiness->state == ExtensionReadiness::State::Ready) {
+                entry.accountErrors.remove(QStringLiteral("media.resolve"));
+                refreshServiceRouting(true);
+                mediaResolver.notifySourceReadinessChanged(entry.manifest.status.id, connectionId, true, {}, {});
+                return;
+            }
+            QString code;
+            switch (readiness->state) {
+            case ExtensionReadiness::State::NeedsSignIn:
+                code = QStringLiteral("needs_sign_in");
+                break;
+            case ExtensionReadiness::State::Degraded:
+                code = readiness->reason.isEmpty() ? QStringLiteral("degraded") : readiness->reason;
+                break;
+            case ExtensionReadiness::State::Unavailable:
+                code = readiness->reason == QStringLiteral("storage_unavailable")
+                    ? readiness->reason : QStringLiteral("unavailable");
+                break;
+            case ExtensionReadiness::State::Ready:
+                break;
+            }
+            const auto pendingSpec = entry.speculativeResolves.values();
+            for (const auto reqId : pendingSpec) cancel(reqId);
+            if (readiness->state == ExtensionReadiness::State::NeedsSignIn)
+                refreshServiceRouting(true);
+            mediaResolver.notifySourceReadinessChanged(
+                entry.manifest.status.id, connectionId, false, code, ExtensionProcess::publicReason(readiness->reason));
+            return;
+        }
         if (capability != ExtensionCatalogue::capability && capability != ExtensionArtwork::capability) return;
         const auto code = serviceReadiness(entry, capability);
         if (code.isEmpty()) {
@@ -4218,6 +4305,9 @@ bool ExtensionHost::setEnabledForFingerprint(const QString &id, bool enabled, bo
         entry->reopenRejected = false;
         entry->allowAfterRemoval = false;
         entry->blocked = false; entry->crashes.clear(); entry->retryAt = 0; entry->wakeFailed = false;
+        entry->accountErrors.clear();
+        entry->errorConnection.clear();
+        d->mediaResolver.notifySourceReadinessChanged(id, {}, true, {}, {});
     } else {
         auto approval = entry->approval;
         approval.enabled = false;
@@ -4879,6 +4969,9 @@ void ExtensionHost::approveUpdateInternal(const QString &id, const QStringList &
             e->reopenRejected = false;
             e->allowAfterRemoval = false;
             e->blocked = false; e->crashes.clear(); e->retryAt = 0; e->wakeFailed = false;
+            e->accountErrors.clear();
+            e->errorConnection.clear();
+            d->mediaResolver.notifySourceReadinessChanged(id, {}, true, {}, {});
             e->enabled = true;
             e->manifest.status.state = ExtensionStatus::State::Stopped;
             auto activeRelease = d->releases.records().value(id).toObject();
@@ -4976,8 +5069,14 @@ bool ExtensionHost::beginSignIn(const QString &id, const ExtensionConnectionRef 
     if (!d->signInSlotAvailable()) return false;
     if (entry->signIn) entry->signIn->deleteLater();
     entry->signIn = new ExtensionAuth(*entry->process, connection, entry->manifest.status.name, owner,
-        ++d->nextRequest, [this, entry] {
+        ++d->nextRequest, [this, id, connection, entry] {
             entry->idleSince = now();
+            if (entry->signIn && entry->signIn->view().state == ExtensionSignIn::State::Finished) {
+                entry->accountErrors.clear();
+                entry->errorConnection.clear();
+                d->refreshServiceRouting(true);
+                d->mediaResolver.notifySourceReadinessChanged(id, connection.id, true, {}, {});
+            }
             emit extensionsChanged();
         }, this);
     entry->signIn->begin();

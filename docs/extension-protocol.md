@@ -890,7 +890,19 @@ requests for that account immediately. Work resumes after a capacity hint
 expires or on the next user `play`; without a hint, only `play` clears the
 stop. Neither code changes admitted playback. `rendition_unavailable` refuses
 quality, `source_unavailable` refuses a source and `lease_unavailable` refuses
-lease validation.
+lease validation. `media.resolve` also admits `po_token_unavailable`,
+`sabr_error`, and `sabr_protection_blocked`. Non-capacity `media.resolve`
+errors may include a positive integer `retry_after_ms` hint, which the host
+bounds to at most 300000 ms for per-source playback backoff. The host passes
+through a closed, secret-free `error.reason` vocabulary for `media.resolve`
+errors and `helper_stderr` diagnostics: `below_floor`, `player_declined`,
+`upstream_request_failed`, `player_js_missing`, `player_js_unsupported`,
+`challenge_solver_unavailable`, `sig_solve_failed`, `n_solve_failed`,
+`bad_signature_cipher`, `unexpected_response`, and `local_storage`. Unrecognized
+reason strings are discarded. Capability readiness updates for `media.resolve`
+immediately trip playback resolution for the affected source when non-ready
+(`needs-sign-in`, `degraded`, or `unavailable`) and clear a latched breaker when
+readiness returns to `ready`.
 
 With the `lease` grant, `media.resolve` returns a process-scoped opaque `lease`
 token. Leases are live-only and never persisted to Core, History, settings,

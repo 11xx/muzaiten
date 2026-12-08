@@ -193,6 +193,8 @@ public:
     using CheckDone = std::function<void(Async::Result<LeaseCheckResult>)>;
     using LeaseInvalidated = std::function<void(const QString &extensionId, const QString &connectionId,
                                                 const QString &leaseId, const QString &reason)>;
+    using SourceReadinessChanged = std::function<void(const QString &extensionId, const QString &connectionId,
+                                                      bool ready, const QString &code, const QString &reason)>;
 
     virtual ~MediaResolver() = default;
     virtual Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) = 0;
@@ -244,4 +246,5 @@ public:
         Q_UNUSED(reservation);
     }
     virtual void setLeaseInvalidatedCallback(LeaseInvalidated callback) { Q_UNUSED(callback); }
+    virtual void setSourceReadinessChangedCallback(SourceReadinessChanged callback) { Q_UNUSED(callback); }
 };

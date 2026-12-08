@@ -410,27 +410,35 @@ ServiceRouteResult ServiceRoutingTable::routeTrack(const Track &track, TrackUse 
             if (ext && ext->usesConnections) {
                 if (const auto active = connectionForAccountPin(ref->extensionId, track.extensionConnectionId)) {
                     route.connectionId = *active;
-                    return route;
+                } else {
+                    return {Status::AccountNotSignedIn, ref->extensionId, {}, service, {}, {},
+                            QStringLiteral("Sign in to the owning account to play this item.")};
                 }
+            } else {
+                return {Status::AccountNotSignedIn, ref->extensionId, {}, service, {}, {},
+                        QStringLiteral("Sign in to the owning account to play this item.")};
             }
-            return {Status::AccountNotSignedIn, ref->extensionId, {}, service, {}, {},
-                    QStringLiteral("Sign in to the owning account to play this item.")};
         }
     }
     if (route.status == Status::Routed && requirePlayback) {
-        if (const auto ext = extension(route.extensionId);
-            ext && ext->usesConnections && ext->activeConnectionId.isEmpty()) {
-            if (m_connectionStorage == ConnectionStorage::Loading) {
-                return {Status::ConnectionsLoading, ext->id, {}, route.service, {}, {ext->id},
-                        QStringLiteral("Waiting for accounts to load")};
+        if (const auto ext = extension(route.extensionId); ext) {
+            if (ext->accountAuthExpired) {
+                return {Status::AccountNotSignedIn, ext->id, route.connectionId, route.service, {}, {ext->id},
+                        QStringLiteral("Sign-in required. Open Accounts and activity to connect or sign in.")};
             }
-            if (m_connectionStorage == ConnectionStorage::Unavailable) {
-                return {Status::NoProvider, ext->id, {}, route.service, {}, {ext->id},
-                        QStringLiteral("Extension account storage is unavailable.")};
+            if (ext->usesConnections && ext->activeConnectionId.isEmpty()) {
+                if (m_connectionStorage == ConnectionStorage::Loading) {
+                    return {Status::ConnectionsLoading, ext->id, {}, route.service, {}, {ext->id},
+                            QStringLiteral("Waiting for accounts to load")};
+                }
+                if (m_connectionStorage == ConnectionStorage::Unavailable) {
+                    return {Status::NoProvider, ext->id, {}, route.service, {}, {ext->id},
+                            QStringLiteral("Extension account storage is unavailable.")};
+                }
+                const QString displayName = ext->name.isEmpty() ? ext->id : ext->name;
+                return {Status::AccountNotSignedIn, ext->id, {}, route.service, {}, {ext->id},
+                        QStringLiteral("Sign in to %1 to play this item.").arg(displayName)};
             }
-            const QString displayName = ext->name.isEmpty() ? ext->id : ext->name;
-            return {Status::AccountNotSignedIn, ext->id, {}, route.service, {}, {ext->id},
-                    QStringLiteral("Sign in to %1 to play this item.").arg(displayName)};
         }
     }
     return route;

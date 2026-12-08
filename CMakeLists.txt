@@ -263,6 +263,7 @@ set(MUZAITEN_SOURCES
     src/ipc/IpcSocket.cpp
     src/ipc/RuntimeIpcClient.cpp
     src/mpris/MprisService.cpp
+    src/player/PlaybackSourceBreaker.cpp
     src/player/PlayerCore.cpp
     src/projections/HistoryAffinityProjection.cpp
     src/reco/AffinityPool.cpp
@@ -722,6 +723,7 @@ set(MUZAITEN_PLAYLIST_SOURCES
 )
 
 set(MUZAITEN_PLAYER_SOURCES
+    src/player/PlaybackSourceBreaker.cpp
     src/player/PlayerCore.cpp
     src/player/LocalMediaResolver.cpp
     src/player/PlaybackSessionTracker.cpp

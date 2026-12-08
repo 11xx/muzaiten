@@ -1,0 +1,1149 @@
+#include "core/MediaRef.h"
+#include "db/SettingsStore.h"
+#include "extensions/ExtensionHost.h"
+#include "extensions/ExtensionProcess.h"
+#include "playback/PlaybackBackend.h"
+#include "player/PlaybackSourceBreaker.h"
+#include "player/PlayerCore.h"
+
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QTest>
+
+namespace {
+
+using namespace Qt::StringLiterals;
+
+class BreakerFakeBackend final : public PlaybackBackend {
+public:
+    void setProfile(const PlaybackProfile &) override {}
+    void setTimingAttempt(quint64 attempt) override { m_timingAttempt = attempt; }
+    void play(const QUrl &url) override
+    {
+        noteTransportRequest();
+        m_source = url;
+        m_state = State::Playing;
+        playedUrls.push_back(url);
+        emit firstAudioRendered(std::exchange(m_timingAttempt, 0));
+    }
+    void loadPaused(const QUrl &url) override
+    {
+        noteTransportRequest();
+        m_source = url;
+        m_state = State::Paused;
+    }
+    void prepareNext(const QUrl &url) override { preparedUrls.push_back(url); }
+    void prepareServiceOpening(const QUrl &, const ServiceStreamInfo &info, bool) override
+    {
+        if (info.readFinished) info.readFinished();
+    }
+    void fetchSpeculativeOpening(const QUrl &, const ServiceStreamInfo &info, SpeculativeDone done) override
+    {
+        if (info.readFinished) info.readFinished();
+        if (done) done(true);
+    }
+    void pause() override { m_state = State::Paused; }
+    void resume() override { m_state = State::Playing; }
+    void stop() override
+    {
+        noteTransportRequest();
+        m_source.clear();
+        m_state = State::Stopped;
+    }
+    void seek(qint64) override { noteTransportRequest(); }
+    void setVolume(double) override {}
+    State state() const override { return m_state; }
+    bool hasSource() const override { return !m_source.isEmpty(); }
+    qint64 position() const override { return 0; }
+    qint64 duration() const override { return 180000; }
+
+    void finishCurrent() { emit finished(); }
+
+    QVector<QUrl> playedUrls;
+    QVector<QUrl> preparedUrls;
+
+private:
+    QUrl m_source;
+    State m_state = State::Stopped;
+    quint64 m_timingAttempt = 0;
+};
+
+struct ResolveCall {
+    QString path;
+    QString extensionId;
+    QString connectionId;
+    ResolvePurpose purpose;
+    int depth = 0;
+};
+
+class ScriptedMediaResolver final : public MediaResolver {
+public:
+    std::function<Async::Result<PlayableSource>(const Track &, ResolvePurpose, int)> handler;
+    std::shared_ptr<const ServiceRoutingTable> routing;
+    QHash<QString, PrefetchLimits> limitsByExtension;
+    QVector<ResolveCall> calls;
+    SourceReadinessChanged readinessCallback;
+
+    void setSourceReadinessChangedCallback(SourceReadinessChanged callback) override
+    {
+        readinessCallback = std::move(callback);
+    }
+
+    void emitReadiness(const QString &extensionId, const QString &connectionId, bool ready,
+                       const QString &code = {}, const QString &reason = {})
+    {
+        if (readinessCallback) readinessCallback(extensionId, connectionId, ready, code, reason);
+    }
+
+    PrefetchLimits prefetchLimits(const Track &track) const override
+    {
+        if (const auto ref = MediaRef::fromUri(track.path)) {
+            return limitsByExtension.value(ref->extensionId, PrefetchLimits{3, 0});
+        }
+        return PrefetchLimits{3, 0};
+    }
+
+    std::shared_ptr<const ServiceRoutingTable> serviceRouting() const override { return routing; }
+
+    std::optional<ServiceRouteResult> trackRoute(
+        const Track &track, ServiceRoutingTable::TrackUse use = ServiceRoutingTable::TrackUse::Playback) const override
+    {
+        if (routing) return routing->routeTrack(track, use);
+        const auto ref = MediaRef::fromUri(track.path);
+        if (!ref) return std::nullopt;
+        return ServiceRouteResult{
+            ServiceRouteResult::Status::Routed,
+            ref->extensionId,
+            track.extensionConnectionId,
+            ref->extensionId,
+            ref->toUri(),
+            {},
+            {},
+        };
+    }
+
+    Async::RequestId resolve(const Track &track, ResolvePurpose purpose, Done done) override
+    {
+        return resolve(track, purpose, QualityPolicy{}, std::move(done), 0);
+    }
+
+    Async::RequestId resolve(const Track &track, ResolvePurpose purpose,
+                             const QualityPolicy &, Done done, quint64) override
+    {
+        return dispatch(track, purpose, 0, std::move(done));
+    }
+
+    Async::RequestId prefetch(const Track &track, int depth, const QualityPolicy &, Done done) override
+    {
+        return dispatch(track, ResolvePurpose::Prefetch, depth, std::move(done));
+    }
+
+    void cancel(Async::RequestId) override {}
+
+    int callsForExtension(const QString &extensionId, const QString &connectionId = {}) const
+    {
+        int n = 0;
+        for (const auto &c : calls) {
+            if (c.extensionId == extensionId
+                && (connectionId.isEmpty() || c.connectionId == connectionId)) {
+                ++n;
+            }
+        }
+        return n;
+    }
+
+    int speculativeCallsForExtension(const QString &extensionId) const
+    {
+        int n = 0;
+        for (const auto &c : calls) {
+            if (c.extensionId == extensionId
+                && (c.purpose == ResolvePurpose::PrepareNext || c.purpose == ResolvePurpose::Prefetch)) {
+                ++n;
+            }
+        }
+        return n;
+    }
+
+private:
+    Async::RequestId dispatch(const Track &track, ResolvePurpose purpose, int depth, Done done)
+    {
+        const Async::RequestId id = ++m_nextId;
+        const auto ref = MediaRef::fromUri(track.path);
+        calls.push_back({track.path, ref ? ref->extensionId : QString{}, track.extensionConnectionId, purpose, depth});
+        Async::Result<PlayableSource> res = handler
+            ? handler(track, purpose, depth)
+            : okSource(track);
+        res.request = id;
+        done(std::move(res));
+        return id;
+    }
+
+    static Async::Result<PlayableSource> okSource(const Track &track)
+    {
+        const auto ref = MediaRef::fromUri(track.path);
+        PlayableSource src;
+        src.url = QUrl(u"https://example.invalid/stream/"_s + (ref ? ref->item : u"item"_s));
+        src.local = false;
+        src.extensionId = ref ? ref->extensionId : QString{};
+        src.connectionId = track.extensionConnectionId;
+        src.mediaPath = track.path;
+        src.queueOccurrenceId = track.queueOccurrenceId;
+        src.representation.mode = StreamRepresentation::Mode::Ranged;
+        src.representation.contentLength = 1024 * 1024;
+        src.representation.identity = u"rep-1"_s;
+        Async::Result<PlayableSource> out;
+        out.status = Async::Status::Ok;
+        out.value = std::move(src);
+        return out;
+    }
+
+    Async::RequestId m_nextId = 0;
+};
+
+Track makeExtTrack(const QString &extId, const QString &item, const QString &connId = u"conn-1"_s)
+{
+    Track t;
+    t.path = MediaRef{extId, item}.toUri();
+    t.title = item;
+    t.extensionConnectionId = connId;
+    return t;
+}
+
+Track makeLocalTrack(const QString &path, const QString &title)
+{
+    Track t;
+    t.localFile = LocalFileIdentity{path};
+    t.path = path;
+    t.title = title;
+    return t;
+}
+
+Async::Result<PlayableSource> makeOkSource(const Track &track, qint64 nowMs = 1000000)
+{
+    const auto ref = MediaRef::fromUri(track.path);
+    PlayableSource src;
+    src.url = QUrl(u"https://example.invalid/audio/"_s + (ref ? ref->item : u"item"_s));
+    src.expiresAtMs = nowMs + 600000;
+    src.local = false;
+    src.extensionId = ref ? ref->extensionId : QString{};
+    src.connectionId = track.extensionConnectionId;
+    src.mediaPath = track.path;
+    src.queueOccurrenceId = track.queueOccurrenceId;
+    src.representation.mode = StreamRepresentation::Mode::Ranged;
+    src.representation.contentLength = 1024 * 1024;
+    src.representation.identity = u"rep-1"_s;
+    Async::Result<PlayableSource> out;
+    out.status = Async::Status::Ok;
+    out.value = std::move(src);
+    return out;
+}
+
+Async::Result<PlayableSource> makeFailedResult(const QString &code, const QString &reason = {},
+                                               const QString &message = {},
+                                               std::optional<qint64> retryAfterMs = std::nullopt)
+{
+    Async::Result<PlayableSource> out;
+    out.status = Async::Status::Failed;
+    out.error = {code, message.isEmpty() ? u"Extension playback is unavailable"_s : message};
+    out.error.reason = reason;
+    out.error.retryAfterMs = retryAfterMs;
+    return out;
+}
+
+bool containsEmDash(const QString &text)
+{
+    return text.contains(QChar(0x2014));
+}
+
+QString writeInteractiveHelperScript(const QDir &dir);
+
+} // namespace
+
+class PlaybackSourceBreakerTest final : public QObject {
+    Q_OBJECT
+
+private slots:
+    void breakerPolicyClassificationAndBackoffMath();
+    void pureExtensionQueueThresholdsAndCursorPreservation();
+    void mixedSourceQueueBypassesTrippedSourceWithZeroResolves();
+    void speculativePrefetchPrepareNextAndRadioRespectOpenBreaker();
+    void manualPlayAndNextRunSingleHalfOpenProbe();
+    void authExpiredStopsImmediatelyAndRefreshesRouting();
+    void wireReasonWordingRetryAfterAndDiagnosticsFidelity();
+    void mediaResolveReadinessTripsAndRecoversEndToEnd();
+    void localMissingFileSkippingRegressionPreserved();
+};
+
+namespace {
+
+QString writeInteractiveHelperScript(const QDir &dir)
+{
+    const QString scriptPath = dir.filePath(u"breaker_helper.py"_s);
+    QFile file(scriptPath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) return {};
+    static const QByteArray script = R"PY(#!/usr/bin/env python3
+import json, os, sys
+
+state_dir = os.environ.get("MUZAITEN_EXTENSION_STATE_DIR", ".")
+log_path = os.path.join(state_dir, "resolves.jsonl")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+conn = None
+gen = None
+next_req = 1
+mode = "ok"
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mtype = msg.get("type")
+    if mtype == "hello":
+        send({
+            "v": 1,
+            "type": "hello",
+            "protocol_version": 1,
+            "extension": {"id": "example.breaker", "version": "1.0"},
+            "capabilities": msg.get("granted", []),
+        })
+        if "connections" in msg.get("granted", []):
+            send({
+                "v": 1,
+                "type": "request",
+                "id": next_req,
+                "method": "connections.open",
+                "params": {"account": "acct-1", "name": "Breaker Test"},
+                "deadline_ms": 2000,
+            })
+            next_req += 1
+    elif mtype == "reply":
+        res = msg.get("result") or {}
+        if "connection" in res and "generation" in res:
+            conn = res["connection"]
+            gen = res["generation"]
+            send({
+                "v": 1,
+                "type": "notify",
+                "name": "status",
+                "data": {"capability": "media.resolve", "state": "ready", "connection": conn, "generation": gen},
+            })
+    elif mtype == "request":
+        rid = msg["id"]
+        method = msg["method"]
+        params = msg.get("params") or {}
+        if method == "actions.invoke":
+            cmd = (params.get("input") or {}).get("cmd", "")
+            if cmd.startswith("mode:"):
+                mode = cmd.split(":", 1)[1]
+            elif cmd == "readiness:unavailable":
+                send({
+                    "v": 1,
+                    "type": "notify",
+                    "name": "status",
+                    "data": {
+                        "capability": "media.resolve",
+                        "state": "unavailable",
+                        "reason": "challenge_solver_unavailable",
+                        "connection": conn,
+                        "generation": gen,
+                    },
+                })
+            elif cmd == "readiness:needs-sign-in":
+                send({
+                    "v": 1,
+                    "type": "notify",
+                    "name": "status",
+                    "data": {
+                        "capability": "media.resolve",
+                        "state": "needs-sign-in",
+                        "connection": conn,
+                        "generation": gen,
+                    },
+                })
+            elif cmd == "readiness:ready":
+                send({
+                    "v": 1,
+                    "type": "notify",
+                    "name": "status",
+                    "data": {
+                        "capability": "media.resolve",
+                        "state": "ready",
+                        "connection": conn,
+                        "generation": gen,
+                    },
+                })
+            res = {"kind": "message", "text": "ok"}
+            if conn is not None:
+                res["connection"] = conn
+                res["generation"] = gen
+            send({"v": 1, "type": "reply", "id": rid, "result": res})
+        elif method == "media.resolve":
+            with open(log_path, "a", encoding="utf-8") as lf:
+                lf.write(json.dumps({"item": params.get("item"), "purpose": params.get("purpose")}) + "\n")
+            if mode == "auth_expired":
+                err = {"code": "auth_expired"}
+                if conn is not None:
+                    err["connection"] = conn
+                    err["generation"] = gen
+                send({"v": 1, "type": "reply", "id": rid, "error": err})
+            elif mode == "upstream_reason":
+                sys.stderr.write("resolve reason=upstream_request_failed secret=do_not_leak\n")
+                sys.stderr.flush()
+                err = {"code": "unavailable", "reason": "upstream_request_failed", "retry_after_ms": 25000}
+                if conn is not None:
+                    err["connection"] = conn
+                    err["generation"] = gen
+                send({"v": 1, "type": "reply", "id": rid, "error": err})
+            elif mode == "solver_reason":
+                sys.stderr.write("resolve reason=challenge_solver_unavailable https://secret.invalid/x\n")
+                sys.stderr.flush()
+                err = {"code": "unavailable", "reason": "challenge_solver_unavailable"}
+                if conn is not None:
+                    err["connection"] = conn
+                    err["generation"] = gen
+                send({"v": 1, "type": "reply", "id": rid, "error": err})
+            elif mode == "po_token":
+                err = {"code": "po_token_unavailable"}
+                if conn is not None:
+                    err["connection"] = conn
+                    err["generation"] = gen
+                send({"v": 1, "type": "reply", "id": rid, "error": err})
+            elif mode == "sabr_blocked":
+                err = {"code": "sabr_protection_blocked", "retry_after_ms": 40000}
+                if conn is not None:
+                    err["connection"] = conn
+                    err["generation"] = gen
+                send({"v": 1, "type": "reply", "id": rid, "error": err})
+            else:
+                res = {
+                    "handle": {
+                        "url": "https://example.invalid/stream/" + str(params.get("item", "x")),
+                        "expires_at_ms": 4102444800000,
+                        "report_context": {"id": "ok"},
+                    }
+                }
+                if conn is not None:
+                    res["connection"] = conn
+                    res["generation"] = gen
+                send({"v": 1, "type": "reply", "id": rid, "result": res})
+)PY";
+    file.write(script);
+    file.close();
+    QFile::setPermissions(scriptPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    return scriptPath;
+}
+
+} // namespace
+
+void PlaybackSourceBreakerTest::breakerPolicyClassificationAndBackoffMath()
+{
+    using enum PlaybackFailureClass;
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"auth_expired"_s, {}), ImmediateTerminal);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"needs_sign_in"_s, {}), ImmediateTerminal);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"choose_account"_s, {}), ImmediateTerminal);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"extension_disabled"_s, {}), ImmediateTerminal);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"storage_unavailable"_s, {}), ImmediateTerminal);
+
+    for (const QString &code : {u"po_token_unavailable"_s, u"extension_unavailable"_s,
+                                u"extension_exited"_s, u"extension_failed_to_start"_s}) {
+        QCOMPARE(PlaybackSourceBreaker::classifyFailure(code, {}), Systemic);
+    }
+    for (const QString &reason : {u"challenge_solver_unavailable"_s, u"player_js_missing"_s,
+                                  u"player_js_unsupported"_s, u"sig_solve_failed"_s,
+                                  u"n_solve_failed"_s, u"local_storage"_s}) {
+        QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unavailable"_s, reason), Systemic);
+    }
+
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"sabr_protection_blocked"_s, {}), ProtectionOrRetryHint);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"upstream_unavailable"_s, {}, 20000), ProtectionOrRetryHint);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"upstream_unavailable"_s, {}), Transient);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unavailable"_s, u"upstream_request_failed"_s), Transient);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"timeout"_s, {}), Transient);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"sabr_error"_s, {}), Transient);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unavailable"_s, u"unexpected_response"_s), Transient);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"extension_busy"_s, {}), Transient);
+
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unknown_item"_s, {}), PerItem);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unavailable"_s, u"player_declined"_s), PerItem);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"rendition_unavailable"_s, u"below_floor"_s), PerItem);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unavailable"_s, u"bad_signature_cipher"_s), PerItem);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"unavailable"_s, {}), PerItem);
+    QCOMPARE(PlaybackSourceBreaker::classifyFailure(u"resolve_failed"_s, {}), PerItem);
+
+    // Verify bounded exponential backoff (15s -> 45s -> 120s) and retryAfterMs floor clamping [5s, 300s].
+    PlaybackSourceBreaker breaker;
+    const PlaybackSourceKey key{u"ext.ytm"_s, u"conn-1"_s};
+    qint64 now = 100'000;
+
+    auto out1 = breaker.recordFailure(key, u"sabr_protection_blocked"_s, {}, {}, std::nullopt, now);
+    QVERIFY(out1.trippedNow && out1.open && !out1.latched);
+    QCOMPARE(out1.cooldownMs, PlaybackBreakerPolicy::kBackoffTier1Ms);
+    QVERIFY(breaker.isOpen(key, now + 14'999));
+    QVERIFY(!breaker.isOpen(key, now + 15'000));
+
+    // Cooldown expired -> next failure immediately re-trips at tier 2 (45s).
+    now += 15'000;
+    auto out2 = breaker.recordFailure(key, u"timeout"_s, {}, {}, std::nullopt, now);
+    QVERIFY(out2.trippedNow && out2.open);
+    QCOMPARE(out2.cooldownMs, PlaybackBreakerPolicy::kBackoffTier2Ms);
+    QVERIFY(breaker.isOpen(key, now + 44'999));
+    QVERIFY(!breaker.isOpen(key, now + 45'000));
+
+    // Tier 3 caps at 120s.
+    now += 45'000;
+    auto out3 = breaker.recordFailure(key, u"timeout"_s, {}, {}, std::nullopt, now);
+    QVERIFY(out3.trippedNow && out3.open);
+    QCOMPARE(out3.cooldownMs, PlaybackBreakerPolicy::kBackoffMaxMs);
+
+    // retryAfterMs clamped to [5s, 300s] acts as a floor.
+    breaker.recordSuccess(key);
+    QVERIFY(!breaker.isOpen(key, now));
+    auto outHint = breaker.recordFailure(key, u"upstream_unavailable"_s, {}, {}, 600'000, now);
+    QVERIFY(outHint.trippedNow);
+    QCOMPARE(outHint.cooldownMs, PlaybackBreakerPolicy::kRetryAfterMaxMs);
+
+    // Formatted block messages contain no em-dashes.
+    const QString msg = PlaybackSourceBreaker::formatBlockMessage(
+        u"YouTube Music"_s, u"unavailable"_s, u"upstream_request_failed"_s);
+    QVERIFY(!msg.isEmpty());
+    QVERIFY(!containsEmDash(msg));
+    QVERIFY(msg.contains(u"YouTube Music"_s));
+    QVERIFY(msg.contains(u"upstream request failed"_s));
+}
+
+void PlaybackSourceBreakerTest::pureExtensionQueueThresholdsAndCursorPreservation()
+{
+    // 1. Systemic failure trips on strike 1 (zero further resolves), cursor stays on first failed track.
+    {
+        auto *backend = new BreakerFakeBackend;
+        PlayerCore player(backend);
+        qint64 clockMs = 1'000'000;
+        player.setClock([&] { return clockMs; });
+
+        ScriptedMediaResolver resolver;
+        resolver.handler = [&](const Track &track, ResolvePurpose, int) {
+            if (track.title == u"t0"_s) return makeOkSource(track, clockMs);
+            return makeFailedResult(u"unavailable"_s, u"challenge_solver_unavailable"_s,
+                                    u"Extension playback is unavailable (challenge_solver_unavailable)"_s);
+        };
+        player.setMediaResolver(&resolver);
+        player.resetQueue({
+            makeExtTrack(u"ext.ytm"_s, u"t0"_s),
+            makeExtTrack(u"ext.ytm"_s, u"t1"_s),
+            makeExtTrack(u"ext.ytm"_s, u"t2"_s),
+            makeExtTrack(u"ext.ytm"_s, u"t3"_s),
+        });
+        QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
+        player.playAt(0);
+        QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+        resolver.calls.clear();
+
+        backend->finishCurrent();
+        QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), 1);
+        QCOMPARE(player.queueIndex(), 1);
+        QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
+        QCOMPARE(blocked.count(), 1);
+        QVERIFY(!containsEmDash(blocked.first().first().toString()));
+        QVERIFY(player.isSourceBreakerOpen(u"ext.ytm"_s, u"conn-1"_s));
+
+        // Latched systemic breaker does NOT expire after 10 minutes of monotonic clock advance.
+        clockMs += 600'000;
+        QVERIFY(player.isSourceBreakerOpen(u"ext.ytm"_s, u"conn-1"_s));
+    }
+
+    // 2. Transient failure trips on strike 2, restores cursor to first failed track of the streak (index 1).
+    {
+        auto *backend = new BreakerFakeBackend;
+        PlayerCore player(backend);
+        qint64 clockMs = 1'000'000;
+        player.setClock([&] { return clockMs; });
+
+        ScriptedMediaResolver resolver;
+        resolver.handler = [&](const Track &track, ResolvePurpose, int) {
+            if (track.title == u"t0"_s) return makeOkSource(track, clockMs);
+            return makeFailedResult(u"unavailable"_s, u"upstream_request_failed"_s,
+                                    u"Extension playback is unavailable (upstream_request_failed)"_s);
+        };
+        player.setMediaResolver(&resolver);
+        player.resetQueue({
+            makeExtTrack(u"ext.ytm"_s, u"t0"_s),
+            makeExtTrack(u"ext.ytm"_s, u"t1"_s),
+            makeExtTrack(u"ext.ytm"_s, u"t2"_s),
+            makeExtTrack(u"ext.ytm"_s, u"t3"_s),
+            makeExtTrack(u"ext.ytm"_s, u"t4"_s),
+        });
+        QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
+        player.playAt(0);
+        resolver.calls.clear();
+
+        backend->finishCurrent();
+        QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), PlaybackBreakerPolicy::kTransientStrikeThreshold);
+        QCOMPARE(player.queueIndex(), 1);
+        QCOMPARE(player.currentTrack().title, u"t1"_s);
+        QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
+        QCOMPARE(blocked.count(), 1);
+        QVERIFY(!containsEmDash(blocked.first().first().toString()));
+
+        // Transient breaker expires deterministically after 15 s.
+        clockMs += PlaybackBreakerPolicy::kBackoffTier1Ms - 1;
+        QVERIFY(player.isSourceBreakerOpen(u"ext.ytm"_s, u"conn-1"_s));
+        clockMs += 1;
+        QVERIFY(!player.isSourceBreakerOpen(u"ext.ytm"_s, u"conn-1"_s));
+    }
+
+    // 3. Per-item refusal trips on strike 4, restores cursor to first failed track of streak (index 1).
+    {
+        auto *backend = new BreakerFakeBackend;
+        PlayerCore player(backend);
+        qint64 clockMs = 1'000'000;
+        player.setClock([&] { return clockMs; });
+
+        ScriptedMediaResolver resolver;
+        resolver.handler = [&](const Track &track, ResolvePurpose, int) {
+            if (track.title == u"t0"_s) return makeOkSource(track, clockMs);
+            return makeFailedResult(u"unavailable"_s, u"player_declined"_s,
+                                    u"This item is unavailable (unavailable: player_declined)"_s);
+        };
+        player.setMediaResolver(&resolver);
+        player.resetQueue({
+            makeExtTrack(u"ext.ytm"_s, u"t0"_s),
+            makeExtTrack(u"ext.ytm"_s, u"t1"_s),
+            makeExtTrack(u"ext.ytm"_s, u"t2"_s),
+            makeExtTrack(u"ext.ytm"_s, u"t3"_s),
+            makeExtTrack(u"ext.ytm"_s, u"t4"_s),
+            makeExtTrack(u"ext.ytm"_s, u"t5"_s),
+            makeExtTrack(u"ext.ytm"_s, u"t6"_s),
+        });
+        QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
+        player.playAt(0);
+        resolver.calls.clear();
+
+        backend->finishCurrent();
+        QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), PlaybackBreakerPolicy::kPerItemStrikeThreshold);
+        QCOMPARE(player.queueIndex(), 1);
+        QCOMPARE(player.currentTrack().title, u"t1"_s);
+        QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
+        QCOMPARE(blocked.count(), 1);
+    }
+}
+
+void PlaybackSourceBreakerTest::mixedSourceQueueBypassesTrippedSourceWithZeroResolves()
+{
+    auto *backend = new BreakerFakeBackend;
+    PlayerCore player(backend);
+    qint64 clockMs = 1'000'000;
+    player.setClock([&] { return clockMs; });
+    player.setPathResolver([](const Track &t) { return t.path; });
+
+    ScriptedMediaResolver resolver;
+    resolver.handler = [&](const Track &track, ResolvePurpose, int) {
+        const auto ref = MediaRef::fromUri(track.path);
+        if (ref && ref->extensionId == u"ext.ytm"_s && track.extensionConnectionId == u"conn-bad"_s
+            && track.title != u"ytm-seed"_s) {
+            return makeFailedResult(u"po_token_unavailable"_s, {},
+                                    u"Extension playback is unavailable (po_token_unavailable)"_s);
+        }
+        return makeOkSource(track, clockMs);
+    };
+    player.setMediaResolver(&resolver);
+
+    // Queue mixes broken (ext.ytm, conn-bad) with local, healthy other extension (ext.other),
+    // and healthy alternate connection (ext.ytm, conn-good).
+    player.resetQueue({
+        makeExtTrack(u"ext.ytm"_s, u"ytm-seed"_s, u"conn-bad"_s),
+        makeExtTrack(u"ext.ytm"_s, u"ytm-fail-1"_s, u"conn-bad"_s),
+        makeExtTrack(u"ext.ytm"_s, u"ytm-bypass-2"_s, u"conn-bad"_s),
+        makeLocalTrack(u"/music/local-ok.flac"_s, u"Local OK"_s),
+        makeExtTrack(u"ext.ytm"_s, u"ytm-bypass-3"_s, u"conn-bad"_s),
+        makeExtTrack(u"ext.other"_s, u"other-ok"_s, u"conn-other"_s),
+        makeExtTrack(u"ext.ytm"_s, u"ytm-good-conn"_s, u"conn-good"_s),
+    });
+
+    player.playAt(0);
+    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+    resolver.calls.clear();
+
+    // Advance from ytm-seed -> ytm-fail-1 trips (ext.ytm, conn-bad) on strike 1,
+    // bypasses ytm-bypass-2 with ZERO resolves, and plays Local OK!
+    backend->finishCurrent();
+    QCOMPARE(player.queueIndex(), 3);
+    QCOMPARE(player.currentTrack().title, u"Local OK"_s);
+    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s, u"conn-bad"_s), 1);
+
+    // Advance from Local OK -> bypasses ytm-bypass-3 with ZERO resolves and plays other-ok!
+    resolver.calls.clear();
+    backend->finishCurrent();
+    QCOMPARE(player.queueIndex(), 5);
+    QCOMPARE(player.currentTrack().title, u"other-ok"_s);
+    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s, u"conn-bad"_s), 0);
+    QCOMPARE(resolver.callsForExtension(u"ext.other"_s, u"conn-other"_s), 1);
+
+    // Advance from other-ok -> plays (ext.ytm, conn-good) because breaker is scoped by (extensionId, connectionId)!
+    resolver.calls.clear();
+    backend->finishCurrent();
+    QCOMPARE(player.queueIndex(), 6);
+    QCOMPARE(player.currentTrack().title, u"ytm-good-conn"_s);
+    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s, u"conn-good"_s), 1);
+    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s, u"conn-bad"_s), 0);
+}
+
+void PlaybackSourceBreakerTest::speculativePrefetchPrepareNextAndRadioRespectOpenBreaker()
+{
+    auto *backend = new BreakerFakeBackend;
+    PlayerCore player(backend);
+    qint64 clockMs = 1'000'000;
+    player.setClock([&] { return clockMs; });
+    player.setPathResolver([](const Track &t) { return t.path; });
+
+    ScriptedMediaResolver resolver;
+    resolver.handler = [&](const Track &track, ResolvePurpose, int) {
+        const auto ref = MediaRef::fromUri(track.path);
+        if (ref && ref->extensionId == u"ext.ytm"_s) {
+            return makeFailedResult(u"po_token_unavailable"_s, {},
+                                    u"Extension playback is unavailable (po_token_unavailable)"_s);
+        }
+        return makeOkSource(track, clockMs);
+    };
+    player.setMediaResolver(&resolver);
+
+    // Trip ext.ytm via readiness loss first.
+    resolver.emitReadiness(u"ext.ytm"_s, u"conn-1"_s, false, u"unavailable"_s, u"challenge_solver_unavailable"_s);
+    QVERIFY(player.isSourceBreakerOpen(u"ext.ytm"_s, u"conn-1"_s));
+
+    // 1. prepareNext and deeper prefetch issue 0 media.resolve calls while breaker is open.
+    player.resetQueue({
+        makeLocalTrack(u"/music/local-0.flac"_s, u"Local 0"_s),
+        makeExtTrack(u"ext.ytm"_s, u"ytm-1"_s),
+        makeExtTrack(u"ext.ytm"_s, u"ytm-2"_s),
+    });
+    player.playAt(0);
+    QCoreApplication::processEvents();
+    QCOMPARE(resolver.speculativeCallsForExtension(u"ext.ytm"_s), 0);
+    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), 0);
+
+    // 2. Boot prefetch respects open breaker with 0 media.resolve calls.
+    player.stop();
+    player.resetQueue({makeExtTrack(u"ext.ytm"_s, u"boot-1"_s)}, 0, 1);
+    player.presentTrack(player.queue().first());
+    player.armBootPrefetchForRestoredCurrent();
+    QCoreApplication::processEvents();
+    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), 0);
+
+    // 3. Radio / injected auto-next respects open breaker with 0 resolves, AND trips cleanly
+    //    on a fresh failing radio source instead of looping 64 times.
+    resolver.emitReadiness(u"ext.ytm"_s, u"conn-1"_s, true);
+    QVERIFY(!player.isSourceBreakerOpen(u"ext.ytm"_s, u"conn-1"_s));
+    int pickSeq = 0;
+    player.setRadioProvider([&](int, const QSet<QString> &) {
+        return QVector<Track>{makeExtTrack(u"ext.ytm"_s, QStringLiteral("radio-%1").arg(++pickSeq))};
+    });
+    player.setRadioActive(true);
+    player.resetQueue({makeLocalTrack(u"/music/seed.flac"_s, u"Seed"_s)}, 0, 1);
+    QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
+    player.playAt(0);
+    resolver.calls.clear();
+
+    backend->finishCurrent();
+    // Systemic po_token_unavailable trips on strike 1 (NOT 64!) and stops with 0 further resolves.
+    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), 1);
+    QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
+    QCOMPARE(blocked.count(), 1);
+
+    // Subsequent auto-advance into radio while breaker is open makes 0 resolves.
+    resolver.calls.clear();
+    player.playAt(0);
+    backend->finishCurrent();
+    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), 0);
+    QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
+}
+
+void PlaybackSourceBreakerTest::manualPlayAndNextRunSingleHalfOpenProbe()
+{
+    auto *backend = new BreakerFakeBackend;
+    PlayerCore player(backend);
+    qint64 clockMs = 1'000'000;
+    player.setClock([&] { return clockMs; });
+    player.setPathResolver([](const Track &t) { return t.path; });
+
+    bool extHealthy = false;
+    ScriptedMediaResolver resolver;
+    resolver.handler = [&](const Track &track, ResolvePurpose, int) {
+        if (!extHealthy) {
+            return makeFailedResult(u"unavailable"_s, u"challenge_solver_unavailable"_s,
+                                    u"Extension playback is unavailable (challenge_solver_unavailable)"_s);
+        }
+        return makeOkSource(track, clockMs);
+    };
+    player.setMediaResolver(&resolver);
+
+    player.resetQueue({
+        makeExtTrack(u"ext.ytm"_s, u"t0"_s),
+        makeExtTrack(u"ext.ytm"_s, u"t1"_s),
+        makeLocalTrack(u"/music/local-2.flac"_s, u"Local 2"_s),
+    });
+
+    // Trip the breaker on ext.ytm.
+    resolver.emitReadiness(u"ext.ytm"_s, u"conn-1"_s, false, u"unavailable"_s, u"challenge_solver_unavailable"_s);
+    QVERIFY(player.isSourceBreakerOpen(u"ext.ytm"_s, u"conn-1"_s));
+
+    // 1. Manual playAt on tripped source runs a SINGLE half-open probe.
+    //    Failure stays stopped on t0 and NEVER cascades to t1 or Local 2!
+    QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
+    player.playAt(0, true, false, true, /*userInitiated=*/true);
+    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), 1);
+    QCOMPARE(player.queueIndex(), 0);
+    QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
+    QCOMPARE(blocked.count(), 1);
+    QVERIFY(!player.playbackErrorMessage().isEmpty());
+
+    // 2. Manual Next onto t1 while tripped ALSO runs a single half-open probe and stays stopped on t1.
+    resolver.calls.clear();
+    player.next();
+    QCOMPARE(resolver.callsForExtension(u"ext.ytm"_s), 1);
+    QCOMPARE(player.queueIndex(), 1);
+    QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
+    QCOMPARE(blocked.count(), 2);
+
+    // 3. When the extension recovers, manual Play succeeds, resets the breaker, and resumes normal auto-advance + prepareNext!
+    extHealthy = true;
+    resolver.calls.clear();
+    player.playAt(0, true, false, true, /*userInitiated=*/true);
+    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+    QCOMPARE(player.queueIndex(), 0);
+    QVERIFY(!player.isSourceBreakerOpen(u"ext.ytm"_s, u"conn-1"_s));
+    // prepareNext should have run for t1 now that breaker cleared!
+    QVERIFY(resolver.speculativeCallsForExtension(u"ext.ytm"_s) >= 1);
+
+    backend->finishCurrent();
+    QCOMPARE(player.queueIndex(), 1);
+    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+}
+
+void PlaybackSourceBreakerTest::authExpiredStopsImmediatelyAndRefreshesRouting()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString helperPath = writeInteractiveHelperScript(QDir(dir.path()));
+    QVERIFY(!helperPath.isEmpty());
+
+    const QString manifestDir = dir.filePath(u"manifests"_s);
+    QVERIFY(QDir().mkpath(manifestDir));
+    const QString manifestPath = QDir(manifestDir).filePath(u"example.breaker.extension.json"_s);
+    {
+        QFile mf(manifestPath);
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QJsonObject m{
+            {u"manifest_version"_s, 1},
+            {u"id"_s, u"example.breaker"_s},
+            {u"name"_s, u"Breaker Fixture"_s},
+            {u"version"_s, u"1.0"_s},
+            {u"publisher"_s, u"Test"_s},
+            {u"executable"_s, helperPath},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"actions"_s, u"media.resolve"_s}},
+            {u"optional_capabilities"_s, QJsonArray{u"connections"_s}},
+            {u"services"_s, QJsonArray{u"breaker-svc"_s}},
+            {u"actions"_s, QJsonArray{QJsonObject{
+                {u"id"_s, u"ctrl"_s}, {u"label"_s, u"Ctrl"_s},
+                {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"text"_s},
+            }}},
+        };
+        mf.write(QJsonDocument(m).toJson(QJsonDocument::Compact));
+    }
+
+    QVERIFY(QDir().mkpath(dir.filePath(u"state"_s)));
+    SettingsStore settings(dir.filePath(u"state/state.sqlite"_s));
+    QVERIFY(settings.isOpen());
+    ExtensionHost::Paths paths{
+        {manifestDir},
+        dir.filePath(u"data"_s),
+        dir.filePath(u"state"_s),
+        dir.filePath(u"cache"_s),
+        dir.filePath(u"state/extensions.sqlite"_s),
+        dir.path(),
+        dir.filePath(u"config"_s),
+    };
+    ExtensionHost host(paths, settings);
+    QVERIFY(QTest::qWaitFor([&] {
+        return !host.extensions().isEmpty()
+            && host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+    }, 5000));
+    QVERIFY2(host.setEnabled(u"example.breaker"_s, true, false, {u"connections"_s}),
+             qPrintable(host.lastError()));
+    QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, u"example.breaker"_s}}).value(u"ok"_s).toBool());
+    QVERIFY(QTest::qWaitFor([&] { return !host.activeConnectionId(u"example.breaker"_s).isEmpty(); }, 5000));
+    const QString connId = host.activeConnectionId(u"example.breaker"_s);
+
+    // Switch helper to return auth_expired on media.resolve.
+    bool ctrlDone = false;
+    host.invokeAction(u"example.breaker"_s, u"ctrl"_s, {{u"cmd"_s, u"mode:auth_expired"_s}},
+                      [&](auto) { ctrlDone = true; });
+    QVERIFY(QTest::qWaitFor([&] { return ctrlDone; }, 5000));
+
+    auto *backend = new BreakerFakeBackend;
+    PlayerCore player(backend);
+    player.setMediaResolver(&host.resolver());
+
+    const Track t0 = makeExtTrack(u"example.breaker"_s, u"item-1"_s, connId);
+    const Track t1 = makeExtTrack(u"example.breaker"_s, u"item-2"_s, connId);
+    QCOMPARE(host.serviceRouting()->routeTrack(t0).status, ServiceRouteResult::Status::Routed);
+
+    QSignalSpy routingSpy(&host, &ExtensionHost::serviceRoutingChanged);
+    QSignalSpy blockedSpy(&player, &PlayerCore::trackStartBlocked);
+    QSignalSpy skippedSpy(&player, &PlayerCore::trackStartSkipped);
+    player.resetQueue({t0, t1});
+    player.playAt(0);
+
+    QVERIFY(QTest::qWaitFor([&] { return blockedSpy.count() == 1; }, 5000));
+    QCOMPARE(skippedSpy.count(), 0);
+    QCOMPARE(player.queueIndex(), 0);
+    QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
+
+    // ExtensionHost::accountReply refreshed service routing so routeTrack() now reflects AccountNotSignedIn!
+    QVERIFY(routingSpy.count() >= 1);
+    QCOMPARE(host.serviceRouting()->routeTrack(t0).status, ServiceRouteResult::Status::AccountNotSignedIn);
+    QCOMPARE(host.serviceRouting()->routeTrack(t1).status, ServiceRouteResult::Status::AccountNotSignedIn);
+
+    // Verify only 1 media.resolve reached the helper (no cascade to item-2).
+    QFile logFile(QDir(paths.stateRoot).filePath(u"example.breaker/resolves.jsonl"_s));
+    QVERIFY(logFile.open(QIODevice::ReadOnly));
+    const QList<QByteArray> lines = logFile.readAll().trimmed().split('\n');
+    QCOMPARE(lines.size(), 1);
+
+    bool shutdownDone = false;
+    host.shutdown(std::chrono::milliseconds(2000), [&](bool) { shutdownDone = true; });
+    QVERIFY(QTest::qWaitFor([&] { return shutdownDone; }, 5000));
+}
+
+void PlaybackSourceBreakerTest::wireReasonWordingRetryAfterAndDiagnosticsFidelity()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString helperPath = writeInteractiveHelperScript(QDir(dir.path()));
+    QVERIFY(!helperPath.isEmpty());
+
+    ExtensionManifest manifest;
+    manifest.valid = true;
+    manifest.protocolVersions = {1};
+    manifest.status.id = u"example.breaker"_s;
+    manifest.status.version = u"1.0"_s;
+    manifest.status.executable = helperPath;
+    manifest.status.capabilities = {u"actions"_s, u"media.resolve"_s};
+    manifest.status.granted = manifest.status.capabilities;
+
+    auto diagnostics = std::make_shared<ExtensionDiagnostics>();
+    ExtensionProcess proc(manifest, dir.filePath(u"data"_s), dir.filePath(u"state"_s),
+                          dir.filePath(u"cache"_s), nullptr, diagnostics);
+    QVERIFY(proc.start());
+    QVERIFY(QTest::qWaitFor([&] { return proc.ready(); }, 5000));
+
+    auto setMode = [&](const QString &mode) {
+        bool done = false;
+        proc.request(1, u"actions.invoke"_s,
+                     {{u"action"_s, u"ctrl"_s}, {u"input"_s, QJsonObject{{u"cmd"_s, u"mode:"_s + mode}}}},
+                     2000, [&](auto) { done = true; });
+        return QTest::qWaitFor([&] { return done; }, 5000);
+    };
+    auto resolveOnce = [&]() -> std::optional<Async::Result<QJsonObject>> {
+        std::optional<Async::Result<QJsonObject>> out;
+        proc.request(2, u"media.resolve"_s, {{u"item"_s, u"trk-1"_s}, {u"purpose"_s, u"play"_s}},
+                     2000, [&](auto r) { out = std::move(r); });
+        if (!QTest::qWaitFor([&] { return out.has_value(); }, 5000)) return std::nullopt;
+        return out;
+    };
+
+    // 1. upstream_request_failed: structured reason preserved, accurate source-level copy, bounded retryAfterMs, secret-free stderr diagnostics.
+    QVERIFY(setMode(u"upstream_reason"_s));
+    const auto upRes = resolveOnce();
+    QVERIFY(upRes.has_value() && !upRes->ok());
+    QCOMPARE(upRes->error.code, u"unavailable"_s);
+    QCOMPARE(upRes->error.reason, u"upstream_request_failed"_s);
+    QCOMPARE(upRes->error.message, u"Extension playback is unavailable (upstream_request_failed)"_s);
+    QCOMPARE(upRes->error.retryAfterMs, std::optional<qint64>{25000});
+    QVERIFY(!containsEmDash(upRes->error.message));
+
+    // 2. challenge_solver_unavailable: accurate source-level copy.
+    QVERIFY(setMode(u"solver_reason"_s));
+    const auto solverRes = resolveOnce();
+    QVERIFY(solverRes.has_value() && !solverRes->ok());
+    QCOMPARE(solverRes->error.code, u"unavailable"_s);
+    QCOMPARE(solverRes->error.reason, u"challenge_solver_unavailable"_s);
+    QCOMPARE(solverRes->error.message, u"Extension playback is unavailable (challenge_solver_unavailable)"_s);
+
+    // 3. po_token_unavailable and sabr_protection_blocked admitted directly.
+    QVERIFY(setMode(u"po_token"_s));
+    const auto poRes = resolveOnce();
+    QVERIFY(poRes.has_value() && !poRes->ok());
+    QCOMPARE(poRes->error.code, u"po_token_unavailable"_s);
+    QCOMPARE(poRes->error.message, u"Extension playback is unavailable (po_token_unavailable)"_s);
+
+    QVERIFY(setMode(u"sabr_blocked"_s));
+    const auto sabrRes = resolveOnce();
+    QVERIFY(sabrRes.has_value() && !sabrRes->ok());
+    QCOMPARE(sabrRes->error.code, u"sabr_protection_blocked"_s);
+    QCOMPARE(sabrRes->error.retryAfterMs, std::optional<qint64>{40000});
+
+    // Diagnostics captured the allowlisted reasons without leaking secrets or URLs.
+    QVERIFY(QTest::qWaitFor([&] {
+        return diagnostics->entries().contains(u"helper_stderr reason=upstream_request_failed"_s)
+            && diagnostics->entries().contains(u"helper_stderr reason=challenge_solver_unavailable"_s);
+    }, 5000));
+    for (const QString &line : diagnostics->entries()) {
+        QVERIFY(!line.contains(u"do_not_leak"_s));
+        QVERIFY(!line.contains(u"secret.invalid"_s));
+    }
+    proc.stop();
+}
+
+void PlaybackSourceBreakerTest::mediaResolveReadinessTripsAndRecoversEndToEnd()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString helperPath = writeInteractiveHelperScript(QDir(dir.path()));
+    QVERIFY(!helperPath.isEmpty());
+
+    const QString manifestDir = dir.filePath(u"manifests"_s);
+    QVERIFY(QDir().mkpath(manifestDir));
+    const QString manifestPath = QDir(manifestDir).filePath(u"example.breaker.extension.json"_s);
+    {
+        QFile mf(manifestPath);
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QJsonObject m{
+            {u"manifest_version"_s, 1},
+            {u"id"_s, u"example.breaker"_s},
+            {u"name"_s, u"Breaker Fixture"_s},
+            {u"version"_s, u"1.0"_s},
+            {u"publisher"_s, u"Test"_s},
+            {u"executable"_s, helperPath},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"actions"_s, u"media.resolve"_s}},
+            {u"optional_capabilities"_s, QJsonArray{u"connections"_s}},
+            {u"services"_s, QJsonArray{u"breaker-svc"_s}},
+            {u"actions"_s, QJsonArray{QJsonObject{
+                {u"id"_s, u"ctrl"_s}, {u"label"_s, u"Ctrl"_s},
+                {u"placement"_s, u"extensions-menu"_s}, {u"input"_s, u"text"_s},
+            }}},
+        };
+        mf.write(QJsonDocument(m).toJson(QJsonDocument::Compact));
+    }
+
+    QVERIFY(QDir().mkpath(dir.filePath(u"state"_s)));
+    SettingsStore settings(dir.filePath(u"state/state.sqlite"_s));
+    QVERIFY(settings.isOpen());
+    ExtensionHost::Paths paths{
+        {manifestDir},
+        dir.filePath(u"data"_s),
+        dir.filePath(u"state"_s),
+        dir.filePath(u"cache"_s),
+        dir.filePath(u"state/extensions.sqlite"_s),
+        dir.path(),
+        dir.filePath(u"config"_s),
+    };
+    ExtensionHost host(paths, settings);
+    QVERIFY(QTest::qWaitFor([&] {
+        return !host.extensions().isEmpty()
+            && host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+    }, 5000));
+    QVERIFY2(host.setEnabled(u"example.breaker"_s, true, false, {u"connections"_s}),
+             qPrintable(host.lastError()));
+    QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, u"example.breaker"_s}}).value(u"ok"_s).toBool());
+    QVERIFY(QTest::qWaitFor([&] { return !host.activeConnectionId(u"example.breaker"_s).isEmpty(); }, 5000));
+    const QString connId = host.activeConnectionId(u"example.breaker"_s);
+
+    auto sendCtrl = [&](const QString &cmd) {
+        bool done = false;
+        host.invokeAction(u"example.breaker"_s, u"ctrl"_s, {{u"cmd"_s, cmd}}, [&](auto) { done = true; });
+        return QTest::qWaitFor([&] { return done; }, 5000);
+    };
+
+    auto *backend = new BreakerFakeBackend;
+    PlayerCore player(backend);
+    player.setMediaResolver(&host.resolver());
+
+    const Track t0 = makeExtTrack(u"example.breaker"_s, u"item-a"_s, connId);
+    const Track t1 = makeExtTrack(u"example.breaker"_s, u"item-b"_s, connId);
+    player.resetQueue({t0, t1});
+
+    // Helper reports media.resolve readiness = unavailable -> trips breaker immediately!
+    QVERIFY(sendCtrl(u"readiness:unavailable"_s));
+    QVERIFY(QTest::qWaitFor([&] { return player.isSourceBreakerOpen(u"example.breaker"_s, connId); }, 5000));
+
+    // Attempting to resolve while readiness is unavailable is blocked immediately with ZERO wire resolves.
+    QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
+    player.playAt(0);
+    QVERIFY(QTest::qWaitFor([&] { return blocked.count() == 1; }, 5000));
+    QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
+    const QString logPath = QDir(paths.stateRoot).filePath(u"example.breaker/resolves.jsonl"_s);
+    QVERIFY(!QFile::exists(logPath));
+
+    // Helper reports media.resolve readiness = ready -> clears latched breaker, playback succeeds!
+    QVERIFY(sendCtrl(u"readiness:ready"_s));
+    QVERIFY(QTest::qWaitFor([&] { return !player.isSourceBreakerOpen(u"example.breaker"_s, connId); }, 5000));
+    player.playAt(0);
+    QVERIFY(QTest::qWaitFor([&] { return backend->state() == PlaybackBackend::State::Playing; }, 5000));
+    QCOMPARE(player.queueIndex(), 0);
+
+    bool shutdownDone = false;
+    host.shutdown(std::chrono::milliseconds(2000), [&](bool) { shutdownDone = true; });
+    QVERIFY(QTest::qWaitFor([&] { return shutdownDone; }, 5000));
+}
+
+void PlaybackSourceBreakerTest::localMissingFileSkippingRegressionPreserved()
+{
+    auto *backend = new BreakerFakeBackend;
+    PlayerCore player(backend);
+    player.setPathResolver([](const Track &t) {
+        return t.path.startsWith(u"/missing/"_s) ? QString{} : t.path;
+    });
+
+    // 5 missing local tracks followed by 5 playable local tracks:
+    // must skip all 5 missing tracks and play the remaining 5 tracks cleanly.
+    QVector<Track> queue;
+    for (int i = 0; i < 5; ++i) {
+        queue.push_back(makeLocalTrack(QStringLiteral("/missing/track-%1.flac").arg(i),
+                                       QStringLiteral("Missing %1").arg(i)));
+    }
+    for (int i = 0; i < 5; ++i) {
+        queue.push_back(makeLocalTrack(QStringLiteral("/music/track-%1.flac").arg(i),
+                                       QStringLiteral("Playable %1").arg(i)));
+    }
+
+    QSignalSpy unresolvable(&player, &PlayerCore::trackUnresolvable);
+    QSignalSpy blocked(&player, &PlayerCore::trackStartBlocked);
+    player.resetQueue(queue);
+    player.playAt(0);
+
+    QCOMPARE(unresolvable.count(), 5);
+    QCOMPARE(blocked.count(), 0);
+    QCOMPARE(player.queueIndex(), 5);
+    QCOMPARE(player.currentTrack().title, u"Playable 0"_s);
+    QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+
+    for (int i = 1; i < 5; ++i) {
+        backend->finishCurrent();
+        QCOMPARE(player.queueIndex(), 5 + i);
+        QCOMPARE(player.currentTrack().title, QStringLiteral("Playable %1").arg(i));
+        QCOMPARE(backend->state(), PlaybackBackend::State::Playing);
+    }
+
+    // All-missing local queue still stops cleanly without spinning.
+    QVector<Track> allMissing;
+    for (int i = 0; i < 5; ++i) {
+        allMissing.push_back(makeLocalTrack(QStringLiteral("/missing/only-%1.flac").arg(i),
+                                            QStringLiteral("Only Missing %1").arg(i)));
+    }
+    player.resetQueue(allMissing);
+    player.playAt(0);
+    QCOMPARE(backend->state(), PlaybackBackend::State::Stopped);
+}
+
+QTEST_GUILESS_MAIN(PlaybackSourceBreakerTest)
+#include "test_playback_source_breaker.moc"

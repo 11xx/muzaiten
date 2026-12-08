@@ -67,6 +67,13 @@ target_link_libraries(test_extension_activation_check PRIVATE testlib::runtime Q
 target_compile_features(test_extension_activation_check PRIVATE cxx_std_26)
 add_test(NAME test_extension_activation_check COMMAND test_extension_activation_check)
 set_tests_properties(test_extension_activation_check PROPERTIES TIMEOUT 30)
+
+add_executable(test_playback_source_breaker test_playback_source_breaker.cpp)
+target_include_directories(test_playback_source_breaker PRIVATE ../src)
+target_link_libraries(test_playback_source_breaker PRIVATE testlib::runtime testlib::player testlib::playback Qt6::Core Qt6::Sql Qt6::Network Qt6::Test)
+target_compile_features(test_playback_source_breaker PRIVATE cxx_std_26)
+add_test(NAME test_playback_source_breaker COMMAND test_playback_source_breaker)
+set_tests_properties(test_playback_source_breaker PROPERTIES TIMEOUT 60)
 add_test(NAME test_s1_manifest_service_validation COMMAND test_extension_host manifestServicesAndServiceItemsValidation)
 add_test(NAME test_stream_gateway_fixture COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/extension_conformance/stream_gateway_cases.py")

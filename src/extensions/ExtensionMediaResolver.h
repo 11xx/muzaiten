@@ -61,9 +61,13 @@ public:
     void setLeaseInvalidatedCallback(LeaseInvalidated callback) override;
     void notifyLeaseInvalidated(const QString &extensionId, const QString &connectionId,
                                 const QString &leaseId, const QString &reason);
+    void setSourceReadinessChangedCallback(SourceReadinessChanged callback) override;
+    void notifySourceReadinessChanged(const QString &extensionId, const QString &connectionId,
+                                      bool ready, const QString &code = {}, const QString &reason = {});
 private:
     Async::RequestId resolveWithDepth(const Track &track, ResolvePurpose purpose, int depth,
                                       const QualityPolicy &policy, Done done, quint64 timingAttempt);
     ExtensionMediaHooks m_hooks;
     LeaseInvalidated m_invalidated;
+    SourceReadinessChanged m_sourceReadinessChanged;
 };

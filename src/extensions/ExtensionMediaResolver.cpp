@@ -540,3 +540,14 @@ void ExtensionMediaResolver::notifyLeaseInvalidated(const QString &extensionId, 
 {
     if (m_invalidated) m_invalidated(extensionId, connectionId, leaseId, reason);
 }
+
+void ExtensionMediaResolver::setSourceReadinessChangedCallback(SourceReadinessChanged callback)
+{
+    m_sourceReadinessChanged = std::move(callback);
+}
+
+void ExtensionMediaResolver::notifySourceReadinessChanged(const QString &extensionId, const QString &connectionId,
+                                                          bool ready, const QString &code, const QString &reason)
+{
+    if (m_sourceReadinessChanged) m_sourceReadinessChanged(extensionId, connectionId, ready, code, reason);
+}

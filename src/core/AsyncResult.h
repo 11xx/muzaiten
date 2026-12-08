@@ -31,6 +31,7 @@ struct Error {
     std::optional<qint64> budget;
     std::optional<qint64> observed;
     std::optional<qint64> retryAfterMs;
+    QString reason;
 
     Error() = default;
     Error(QString codeIn, QString messageIn, ErrorKind kindIn = ErrorKind::None,
@@ -49,7 +50,7 @@ struct Error {
 
     bool isEmpty() const
     {
-        return kind == ErrorKind::None && code.isEmpty() && message.isEmpty();
+        return kind == ErrorKind::None && code.isEmpty() && message.isEmpty() && reason.isEmpty();
     }
 };
 

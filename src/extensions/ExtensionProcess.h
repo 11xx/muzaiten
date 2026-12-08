@@ -44,6 +44,9 @@ public:
     ExtensionProcess(ExtensionManifest manifest, QString data, QString state, QString cache,
                      QObject *parent = nullptr, std::shared_ptr<ExtensionDiagnostics> diagnostics = std::make_shared<ExtensionDiagnostics>());
     ~ExtensionProcess() override;
+    static QString publicReason(const QString &value);
+    static QString requestError(const QString &method, const QJsonObject &error,
+                                const std::optional<ExtensionConnectionRef> &scope = std::nullopt);
     bool start();
     bool ready() const { return m_ready; }
     bool stopping() const { return m_stopping; }

@@ -76,6 +76,7 @@ private slots:
     void helperRequestsRespectCancelAndDeadline();
     void helperDirectionRejectsRepeatedAndOverLimitIds_data();
     void helperDirectionRejectsRepeatedAndOverLimitIds();
+    void publicReasonAndRequestErrorAllowlist();
 };
 
 void ExtensionProtocolTest::initTestCase()
@@ -242,6 +243,60 @@ void ExtensionProtocolTest::helperDirectionRejectsRepeatedAndOverLimitIds()
     QCOMPARE(session.observed->stopReason, QStringLiteral("extension_protocol_error"));
     QCOMPARE(admittedRequests.size(), admitted);
     for (const auto &request : admittedRequests) QVERIFY(!request->active());
+}
+
+void ExtensionProtocolTest::publicReasonAndRequestErrorAllowlist()
+{
+    const QStringList allowedReasons = {
+        QStringLiteral("below_floor"),
+        QStringLiteral("player_declined"),
+        QStringLiteral("upstream_request_failed"),
+        QStringLiteral("player_js_missing"),
+        QStringLiteral("player_js_unsupported"),
+        QStringLiteral("challenge_solver_unavailable"),
+        QStringLiteral("sig_solve_failed"),
+        QStringLiteral("n_solve_failed"),
+        QStringLiteral("bad_signature_cipher"),
+        QStringLiteral("unexpected_response"),
+        QStringLiteral("local_storage"),
+    };
+    for (const QString &reason : allowedReasons) {
+        QCOMPARE(ExtensionProcess::publicReason(reason), reason);
+    }
+    for (const QString &rejected : {
+             QStringLiteral("https://secret.invalid/token=123"),
+             QStringLiteral("arbitrary_internal_error"),
+             QStringLiteral("cookie=abc"),
+             QStringLiteral("below_floor extra"),
+             QString(),
+         }) {
+        QVERIFY(ExtensionProcess::publicReason(rejected).isEmpty());
+    }
+
+    for (const QString &code : {
+             QStringLiteral("po_token_unavailable"),
+             QStringLiteral("sabr_error"),
+             QStringLiteral("sabr_protection_blocked"),
+             QStringLiteral("rendition_unavailable"),
+             QStringLiteral("upstream_unavailable"),
+             QStringLiteral("auth_expired"),
+             QStringLiteral("needs_sign_in"),
+         }) {
+        QCOMPARE(ExtensionProcess::requestError(
+                     QStringLiteral("media.resolve"),
+                     QJsonObject{{QStringLiteral("code"), code}}),
+                 code);
+    }
+    // Non-media methods do not admit media-only codes.
+    QCOMPARE(ExtensionProcess::requestError(
+                 QStringLiteral("actions.invoke"),
+                 QJsonObject{{QStringLiteral("code"), QStringLiteral("po_token_unavailable")}}),
+             QStringLiteral("extension_request_failed"));
+    // Unrecognized / secret codes collapse to extension_request_failed.
+    QCOMPARE(ExtensionProcess::requestError(
+                 QStringLiteral("media.resolve"),
+                 QJsonObject{{QStringLiteral("code"), QStringLiteral("secret_token_xyz")}}),
+             QStringLiteral("extension_request_failed"));
 }
 
 QTEST_GUILESS_MAIN(ExtensionProtocolTest)

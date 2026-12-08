@@ -31,6 +31,7 @@ struct ExtensionRouteEntry {
     bool usesConnections = false;
     bool reportsPlayback = false;
     bool declaresConnections = false;
+    bool accountAuthExpired = false;
     QStringList services;
     QVector<ExtensionServiceItem> serviceItems;
     QString activeConnectionId;
