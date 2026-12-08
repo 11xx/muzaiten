@@ -2670,10 +2670,18 @@ void AppCore::setupMprisWiring()
     connect(m_player, &PlayerCore::repeatModeChanged, this, [this](RepeatMode mode) {
         m_mpris->setRepeatMode(mode);
         m_state->setSetting(QStringLiteral("playback.repeatMode"), repeatModeToString(mode));
+        if (!m_inIpcCommand && m_ipc) {
+            ++m_ipcEffectWatermark;
+            publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("repeat")});
+        }
     });
     connect(m_player, &PlayerCore::shuffleModeChanged, this, [this](ShuffleMode mode) {
         m_mpris->setShuffleMode(mode);
         m_state->setSetting(QStringLiteral("playback.shuffleMode"), shuffleModeToString(mode));
+        if (!m_inIpcCommand && m_ipc) {
+            ++m_ipcEffectWatermark;
+            publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("shuffle")});
+        }
     });
     connect(m_player, &PlayerCore::libraryShufflePercentChanged, this, [this](int percent) {
         m_state->setSetting(QStringLiteral("playback.libraryShufflePercent"), QString::number(percent));
@@ -8700,6 +8708,10 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         return ipcStatus();
     }
     if (command == QLatin1String("raise")) {
+        if (isHeadlessRuntime()) {
+            return error(QStringLiteral("Headless runtime has no desktop window to raise"),
+                         QStringLiteral("headless-runtime"));
+        }
         QMetaObject::invokeMethod(this, [this]() { showWindow(); }, Qt::QueuedConnection);
         return status();
     }
@@ -8763,6 +8775,40 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             return error(QStringLiteral("volume needs \"percent\" or \"delta_percent\""));
         }
         m_player->setVolume(percent / 100.0);
+        return status();
+    }
+    if (command == QLatin1String("repeat")) {
+        const QString modeText = args.value(QStringLiteral("mode")).toString().trimmed().toLower();
+        RepeatMode mode = RepeatMode::Off;
+        if (modeText == QLatin1String("off")) {
+            mode = RepeatMode::Off;
+        } else if (modeText == QLatin1String("one")) {
+            mode = RepeatMode::One;
+        } else if (modeText == QLatin1String("all")) {
+            mode = RepeatMode::All;
+        } else {
+            return error(QStringLiteral("repeat needs \"mode\" of off, one, or all"),
+                         QStringLiteral("invalid-mode"));
+        }
+        m_player->setRepeatMode(mode);
+        return status();
+    }
+    if (command == QLatin1String("shuffle")) {
+        const QString modeText = args.value(QStringLiteral("mode")).toString().trimmed().toLower();
+        ShuffleMode mode = ShuffleMode::Off;
+        if (modeText == QLatin1String("off")) {
+            mode = ShuffleMode::Off;
+        } else if (modeText == QLatin1String("queue")) {
+            mode = ShuffleMode::Queue;
+        } else if (modeText == QLatin1String("library")) {
+            mode = ShuffleMode::Library;
+        } else if (modeText == QLatin1String("radio")) {
+            mode = ShuffleMode::Radio;
+        } else {
+            return error(QStringLiteral("shuffle needs \"mode\" of off, queue, library, or radio"),
+                         QStringLiteral("invalid-mode"));
+        }
+        m_player->setShuffleMode(mode);
         return status();
     }
     if (command == QLatin1String("queue") || command == QLatin1String("queue-slice")) {

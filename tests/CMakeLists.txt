@@ -1334,6 +1334,18 @@ set_tests_properties(test_headless_runtime_sliced_ipc PROPERTIES
     ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
+add_test(NAME test_desktop_remote_attach
+    COMMAND "${Python3_EXECUTABLE}" -IB
+        "${CMAKE_CURRENT_SOURCE_DIR}/check_desktop_remote_attach.py"
+        "$<TARGET_FILE:muzaiten-runtime>"
+        "$<TARGET_FILE:muzaiten-desktop>"
+        "$<TARGET_FILE:muzaiten>"
+)
+set_tests_properties(test_desktop_remote_attach PROPERTIES
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
 add_executable(test_runtime_ipc_client test_runtime_ipc_client.cpp)
 add_dependencies(test_runtime_ipc_client muzaiten-runtime)
 target_include_directories(test_runtime_ipc_client PRIVATE ../src)

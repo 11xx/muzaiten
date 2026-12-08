@@ -35,4 +35,9 @@ QString lockPath(const QString &stateDir)
     return QDir(stateDir).filePath(QStringLiteral("muzaiten.lock"));
 }
 
+QString desktopLockPath(const QString &stateDir)
+{
+    return QDir(stateDir).filePath(QStringLiteral("desktop.lock"));
+}
+
 } // namespace IpcSocket

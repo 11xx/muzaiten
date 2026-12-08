@@ -614,6 +614,98 @@ private slots:
         }
         QVERIFY2(playing, qPrintable(QString::fromUtf8(QJsonDocument(lastStatus).toJson(QJsonDocument::Compact))));
     }
+
+    void repeatShuffleAndHeadlessRaiseSemantics()
+    {
+        const QString bin = runtimeBinaryPath();
+        QVERIFY2(!bin.isEmpty(), "MUZAITEN_RUNTIME_BINARY not found");
+
+        IsolatedRuntimeFixture fx;
+        QVERIFY(fx.start(bin));
+        QVERIFY(fx.waitReady());
+
+        RuntimeIpcClient::Options adminOpts;
+        adminOpts.clientId = QStringLiteral("repeat-shuffle-admin");
+        adminOpts.accessTier = muzaiten::AccessTier::Administrative;
+        adminOpts.autoSubscribe = true;
+        adminOpts.autoAckEvents = true;
+        RuntimeIpcClient admin(adminOpts);
+        admin.connectToRuntime(fx.stateDir);
+        QTRY_VERIFY_WITH_TIMEOUT(admin.isReady(), 5000);
+
+        QVector<QJsonObject> events;
+        connect(&admin, &RuntimeIpcClient::eventReceived, this, [&](const QJsonObject &ev) {
+            events.append(ev);
+        });
+
+        // 1. Headless raise returns coded error headless-runtime instead of pretending a window was raised.
+        const auto raiseRep = waitCommand(admin, QStringLiteral("raise"));
+        QVERIFY(raiseRep.has_value());
+        QCOMPARE(raiseRep->value(QStringLiteral("ok")).toBool(), false);
+        QCOMPARE(raiseRep->value(QStringLiteral("code")).toString(), QStringLiteral("headless-runtime"));
+
+        // 2. Valid repeat and shuffle modes update status and publish playback deltas.
+        for (const QString &mode : {QStringLiteral("one"), QStringLiteral("all"), QStringLiteral("off")}) {
+            std::optional<QJsonObject> rep;
+            QVERIFY(admin.setRepeatMode(mode, [&](const QJsonObject &r) { rep = r; }));
+            QTRY_VERIFY_WITH_TIMEOUT(rep.has_value(), 5000);
+            QVERIFY(rep->value(QStringLiteral("ok")).toBool());
+            QCOMPARE(rep->value(QStringLiteral("status")).toObject()
+                         .value(QStringLiteral("playback")).toObject()
+                         .value(QStringLiteral("repeat")).toString(),
+                     mode);
+        }
+        for (const QString &mode : {QStringLiteral("queue"), QStringLiteral("library"), QStringLiteral("radio"), QStringLiteral("off")}) {
+            std::optional<QJsonObject> rep;
+            QVERIFY(admin.setShuffleMode(mode, [&](const QJsonObject &r) { rep = r; }));
+            QTRY_VERIFY_WITH_TIMEOUT(rep.has_value(), 5000);
+            QVERIFY(rep->value(QStringLiteral("ok")).toBool());
+            QCOMPARE(rep->value(QStringLiteral("status")).toObject()
+                         .value(QStringLiteral("playback")).toObject()
+                         .value(QStringLiteral("shuffle")).toString(),
+                     mode);
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::any_of(events, [](const QJsonObject &ev) {
+            return ev.value(QStringLiteral("type")).toString() == QLatin1String("delta")
+                && ev.value(QStringLiteral("domain")).toString() == QLatin1String("playback");
+        }), 5000);
+
+        // 3. Invalid repeat and shuffle modes fail with coded error invalid-mode.
+        {
+            std::optional<QJsonObject> badRepeat;
+            QVERIFY(admin.setRepeatMode(QStringLiteral("bogus"), [&](const QJsonObject &r) { badRepeat = r; }));
+            QTRY_VERIFY_WITH_TIMEOUT(badRepeat.has_value(), 5000);
+            QCOMPARE(badRepeat->value(QStringLiteral("ok")).toBool(), false);
+            QCOMPARE(badRepeat->value(QStringLiteral("code")).toString(), QStringLiteral("invalid-mode"));
+
+            std::optional<QJsonObject> badShuffle;
+            QVERIFY(admin.setShuffleMode(QStringLiteral("bogus"), [&](const QJsonObject &r) { badShuffle = r; }));
+            QTRY_VERIFY_WITH_TIMEOUT(badShuffle.has_value(), 5000);
+            QCOMPARE(badShuffle->value(QStringLiteral("ok")).toBool(), false);
+            QCOMPARE(badShuffle->value(QStringLiteral("code")).toString(), QStringLiteral("invalid-mode"));
+        }
+
+        // 4. Diagnostic-tier client is denied repeat and shuffle writes.
+        RuntimeIpcClient::Options diagOpts;
+        diagOpts.clientId = QStringLiteral("repeat-shuffle-diag");
+        diagOpts.accessTier = muzaiten::AccessTier::Diagnostic;
+        diagOpts.autoSubscribe = false;
+        RuntimeIpcClient diag(diagOpts);
+        diag.connectToRuntime(fx.stateDir);
+        QTRY_VERIFY_WITH_TIMEOUT(diag.isReady(), 5000);
+
+        std::optional<QJsonObject> deniedRepeat;
+        QVERIFY(diag.setRepeatMode(QStringLiteral("one"), [&](const QJsonObject &r) { deniedRepeat = r; }));
+        QTRY_VERIFY_WITH_TIMEOUT(deniedRepeat.has_value(), 5000);
+        QCOMPARE(deniedRepeat->value(QStringLiteral("ok")).toBool(), false);
+        QCOMPARE(deniedRepeat->value(QStringLiteral("code")).toString(), QStringLiteral("unauthorized-tier"));
+
+        std::optional<QJsonObject> deniedShuffle;
+        QVERIFY(diag.setShuffleMode(QStringLiteral("queue"), [&](const QJsonObject &r) { deniedShuffle = r; }));
+        QTRY_VERIFY_WITH_TIMEOUT(deniedShuffle.has_value(), 5000);
+        QCOMPARE(deniedShuffle->value(QStringLiteral("ok")).toBool(), false);
+        QCOMPARE(deniedShuffle->value(QStringLiteral("code")).toString(), QStringLiteral("unauthorized-tier"));
+    }
 };
 
 QTEST_GUILESS_MAIN(RuntimeIpcClientTest)

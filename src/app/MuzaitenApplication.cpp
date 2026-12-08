@@ -10,6 +10,8 @@
 #include "core/Version.h"
 #include "ui/DesktopShell.h"
 #include "ui/MainWindow.h"
+#include "ui/RemoteRuntimeShell.h"
+#include "ui/RemoteRuntimeWindow.h"
 #include "runtime/CoreClient.h"
 #include "app/StartupStorage.h"
 #include "domain/CoreStore.h"
@@ -24,9 +26,11 @@
 
 #include <QCommandLineParser>
 #include <QCoreApplication>
+#include <QDeadlineTimer>
 #include <QDebug>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFileInfo>
 #include <QIcon>
 #include <QJsonDocument>
 #include <QJsonArray>
@@ -37,12 +41,15 @@
 #include <QPointer>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QThread>
 #include <QTimer>
 #include <QMessageBox>
 #include <QProcess>
 #include <functional>
 #include <QTextStream>
 
+#include <cerrno>
+#include <csignal>
 #include <taglib/tdebuglistener.h>
 
 namespace {
@@ -103,6 +110,18 @@ QStringList parseDemoThemes(const QStringList &values)
     return themes;
 }
 
+QString findSiblingRuntimeExecutable()
+{
+    const QString resolved = QFileInfo(QString::fromLocal8Bit("/proc/self/exe")).canonicalFilePath();
+    if (!resolved.isEmpty()) {
+        const QString sibling = QDir(QFileInfo(resolved).absolutePath()).filePath(QStringLiteral("muzaiten-runtime"));
+        if (QFileInfo(sibling).isExecutable()) {
+            return sibling;
+        }
+    }
+    return QStandardPaths::findExecutable(QStringLiteral("muzaiten-runtime"));
+}
+
 } // namespace
 
 MuzaitenApplication::MuzaitenApplication(int &argc, char **argv)
@@ -131,32 +150,134 @@ MuzaitenApplication::MuzaitenApplication(int &argc, char **argv)
     StartupTiming::mark("application_constructed");
 }
 
+MuzaitenApplication::RuntimeProbeResult MuzaitenApplication::probeRunningRuntime(
+    const QString &socketPath, const QString &expectedGeneration, bool enforceGeneration)
+{
+    RuntimeProbeResult result;
+    if (socketPath.trimmed().isEmpty()) {
+        return result;
+    }
+    QLocalSocket socket;
+    socket.connectToServer(socketPath);
+    if (!socket.waitForConnected(500)) {
+        return result;
+    }
+    result.reachable = true;
+    const QJsonObject request{{QStringLiteral("command"), QStringLiteral("runtime-info")}};
+    socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
+    socket.flush();
+    socket.waitForBytesWritten(1000);
+    while (!socket.canReadLine()) {
+        if (!socket.waitForReadyRead(1000)) {
+            return result;
+        }
+    }
+    const QJsonObject response = QJsonDocument::fromJson(socket.readLine()).object();
+    result.ok = response.value(QStringLiteral("ok")).toBool();
+    if (!result.ok) {
+        return result;
+    }
+    result.headless = response.value(QStringLiteral("headless")).toBool();
+    result.startupComplete = response.value(QStringLiteral("startup_complete")).toBool();
+    result.generation = response.value(QStringLiteral("generation")).toString();
+    result.runtimeSocket = response.value(QStringLiteral("runtime_socket")).toString();
+    result.pid = response.value(QStringLiteral("pid")).toInteger();
+    if (enforceGeneration && !expectedGeneration.isEmpty() && result.generation != expectedGeneration) {
+        result.generationMismatch = true;
+    }
+    return result;
+}
+
+bool MuzaitenApplication::hasRunningHeadlessRuntime(const QString &stateDir, const QString &generationId,
+                                                    RuntimeProbeResult *outProbe)
+{
+    const RuntimeProbeResult probe = probeRunningRuntime(
+        IpcSocket::serverPath(stateDir), generationId, /*enforceGeneration=*/true);
+    if (outProbe != nullptr) {
+        *outProbe = probe;
+    }
+    if (probe.generationMismatch) {
+        throw StoreGeneration::Refusal(stateDir, QStringLiteral("The running instance has a different store generation"));
+    }
+    return probe.ok && probe.headless;
+}
+
 // Single-instance check, scoped to the resolved state dir: instances with
 // different state roots (dev-state, agent-state, ...) use different sockets
-// and stay fully isolated, but launching a second copy against the same state
-// just raises the running one's window — two processes sharing one set of
-// sqlite stores would corrupt each other's view of the world.
+// and stay fully isolated, but launching a second desktop GUI against the same
+// state raises the running GUI window. A standalone headless muzaiten-runtime
+// has no desktop window to raise and returns false.
 bool MuzaitenApplication::raiseRunningInstance(const QString &stateDir, const QString &generationId)
 {
+    // 1. Check the desktop control socket first (in-process or remote-attached GUI).
+    {
+        QLocalSocket socket;
+        socket.connectToServer(IpcSocket::controlPath(stateDir));
+        if (socket.waitForConnected(500)) {
+            QJsonObject request{{QStringLiteral("command"), QStringLiteral("raise")}};
+            if (!generationId.isEmpty()) {
+                request.insert(QStringLiteral("args"), QJsonObject{{QStringLiteral("store_generation"), generationId}});
+            }
+            socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
+            socket.flush();
+            socket.waitForBytesWritten(1000);
+            if (!socket.canReadLine()) {
+                socket.waitForReadyRead(1000);
+            }
+            const QJsonObject response = QJsonDocument::fromJson(socket.readLine()).object();
+            if (!generationId.isEmpty()) {
+                const QString code = response.value(QStringLiteral("code")).toString();
+                const QString respGen = response.value(QStringLiteral("status")).toObject()
+                    .value(QStringLiteral("generation")).toString();
+                if (code == QLatin1String("wrong-generation") || respGen != generationId) {
+                    throw StoreGeneration::Refusal(
+                        stateDir, QStringLiteral("The running instance has a different store generation"));
+                }
+            }
+            return response.value(QStringLiteral("ok")).toBool(false);
+        }
+    }
+
+    // 2. No desktop control socket is listening. Probe the runtime socket with
+    //    runtime-info before sending raise so a headless muzaiten-runtime is
+    //    never mistaken for a GUI window.
+    RuntimeProbeResult runtimeProbe;
+    if (hasRunningHeadlessRuntime(stateDir, generationId, &runtimeProbe)) {
+        return false;
+    }
+    if (!runtimeProbe.reachable || !runtimeProbe.ok) {
+        return false;
+    }
+
+    // Non-headless server listening on serverPath without controlPath.
     QLocalSocket socket;
-    socket.connectToServer(IpcSocket::controlPath(stateDir));
+    socket.connectToServer(IpcSocket::serverPath(stateDir));
     if (!socket.waitForConnected(500)) {
-        socket.abort();
-        socket.connectToServer(IpcSocket::serverPath(stateDir));
-        if (!socket.waitForConnected(500)) return false;
+        return false;
     }
     QJsonObject request{{QStringLiteral("command"), QStringLiteral("raise")}};
-    if (!generationId.isEmpty())
-        request.insert(QStringLiteral("args"), QJsonObject{{QStringLiteral("store_generation"), generationId}});
-    socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
-    socket.waitForBytesWritten(1000);
     if (!generationId.isEmpty()) {
-        if (!socket.canReadLine()) socket.waitForReadyRead(1000);
-        const auto response = QJsonDocument::fromJson(socket.readLine()).object();
-        if (response.value(QStringLiteral("status")).toObject().value(QStringLiteral("generation")) != generationId)
-            throw StoreGeneration::Refusal(stateDir, QStringLiteral("The running instance has a different store generation"));
+        request.insert(QStringLiteral("args"), QJsonObject{{QStringLiteral("store_generation"), generationId}});
     }
-    return true;
+    socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
+    socket.flush();
+    socket.waitForBytesWritten(1000);
+    if (!socket.canReadLine()) {
+        socket.waitForReadyRead(1000);
+    }
+    const QJsonObject response = QJsonDocument::fromJson(socket.readLine()).object();
+    if (response.value(QStringLiteral("code")).toString() == QLatin1String("headless-runtime")) {
+        return false;
+    }
+    if (!generationId.isEmpty()) {
+        const QString respGen = response.value(QStringLiteral("status")).toObject()
+            .value(QStringLiteral("generation")).toString();
+        if (respGen != generationId) {
+            throw StoreGeneration::Refusal(
+                stateDir, QStringLiteral("The running instance has a different store generation"));
+        }
+    }
+    return response.value(QStringLiteral("ok")).toBool(false);
 }
 
 int MuzaitenApplication::run() try
@@ -186,7 +307,14 @@ int MuzaitenApplication::run() try
     }
     const QString demoScreensDir = property("muzaiten.demoScreensDir").toString().trimmed();
     const bool startupProbe = property("muzaiten.startupProbe").toBool();
+    const QString explicitRuntimeSocket = property("muzaiten.runtimeSocket").toString().trimmed();
+    const bool explicitAttachRuntime = property("muzaiten.attachRuntime").toBool() || !explicitRuntimeSocket.isEmpty();
+    const bool startRuntimeOption = property("muzaiten.startRuntime").toBool();
     if (!demoScreensDir.isEmpty()) {
+        if (explicitAttachRuntime) {
+            qCritical("Cannot combine --demo-screens with --attach-runtime or --runtime-socket");
+            return 2;
+        }
         const bool isolated = !property("muzaiten.stateRoot").toString().trimmed().isEmpty()
             || property("muzaiten.devState").toBool() || qEnvironmentVariableIsSet("MUZAITEN_STATE_ROOT")
             || qEnvironmentVariableIsSet("MUZAITEN_DEV_STATE");
@@ -198,41 +326,160 @@ int MuzaitenApplication::run() try
     }
     const auto stateDir = AppPaths::stateDir(generation.profile(), true);
     const auto generationId = core ? QString::fromStdString(core->generationId().text()) : QString();
+    const auto failStartup = [startupProbe](const QString &message) {
+        if (startupProbe) {
+            const QJsonObject report{
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("error"), message},
+                {QStringLiteral("phases"), TimingHistory::instance().timeline()},
+            };
+            QTextStream(stdout) << QJsonDocument(report).toJson(QJsonDocument::Compact) << '\n';
+        }
+        QTextStream(stderr) << message << '\n';
+        return 1;
+    };
+
     DesktopControl control(stateDir, generationId);
-    if (!control.listen()) {
+    bool remoteAttachMode = false;
+    QString remoteRuntimeSocket;
+    QString remoteGenerationId = generationId;
+
+    if (explicitAttachRuntime) {
+        const QString profileSocket = IpcSocket::serverPath(stateDir);
+        const QString targetSocket = explicitRuntimeSocket.isEmpty() ? profileSocket : explicitRuntimeSocket;
+        const bool enforceGen = (targetSocket == profileSocket)
+            || qEnvironmentVariableIsSet("MUZAITEN_STORE_GENERATION");
+
+        RuntimeProbeResult probe = probeRunningRuntime(targetSocket, generationId, enforceGen);
+        if (probe.generationMismatch) {
+            throw StoreGeneration::Refusal(stateDir, QStringLiteral("The running instance has a different store generation"));
+        }
+        if (!probe.ok && startRuntimeOption && explicitRuntimeSocket.isEmpty()) {
+            const QString runtimeBin = findSiblingRuntimeExecutable();
+            if (runtimeBin.isEmpty()) {
+                return failStartup(QStringLiteral("Runtime executable is not installed (muzaiten-runtime)."));
+            }
+            QProcess launcher;
+            launcher.setProgram(runtimeBin);
+            launcher.setStandardInputFile(QProcess::nullDevice());
+            launcher.setStandardOutputFile(QProcess::nullDevice());
+            launcher.setStandardErrorFile(QProcess::nullDevice());
+            qint64 spawnedPid = 0;
+            if (!launcher.startDetached(&spawnedPid) || spawnedPid <= 0) {
+                return failStartup(QStringLiteral("Failed to launch standalone muzaiten-runtime."));
+            }
+            QDeadlineTimer deadline(15000);
+            while (!deadline.hasExpired()) {
+                probe = probeRunningRuntime(targetSocket, generationId, enforceGen);
+                if (probe.generationMismatch) {
+                    throw StoreGeneration::Refusal(
+                        stateDir, QStringLiteral("The running instance has a different store generation"));
+                }
+                if (probe.ok && probe.startupComplete) {
+                    break;
+                }
+                if (::kill(static_cast<pid_t>(spawnedPid), 0) != 0 && errno == ESRCH) {
+                    return failStartup(QStringLiteral("muzaiten-runtime exited before becoming ready."));
+                }
+                QThread::msleep(25);
+            }
+        }
+        if (!probe.ok) {
+            return failStartup(QStringLiteral(
+                "No muzaiten-runtime is listening at %1. Start one with 'muzaiten runtime start' or pass --start-runtime.")
+                .arg(targetSocket));
+        }
+        if (!probe.generation.isEmpty() && !enforceGen) {
+            remoteGenerationId = probe.generation;
+            control.setGeneration(remoteGenerationId);
+        }
+        if (!control.listenRemote(targetSocket)) {
+            if (!startupProbe && qgetenv("MUZAITEN_REFUSE_SECOND_INSTANCE") != "1"
+                && raiseRunningInstance(stateDir, remoteGenerationId)) {
+                StartupTiming::mark("existing_instance_raised");
+                qInfo("muzaiten is already running against this state root; raised its window instead.");
+                return 0;
+            }
+            return failStartup(QStringLiteral("Another desktop instance already owns this profile's desktop control socket."));
+        }
+        remoteAttachMode = true;
+        remoteRuntimeSocket = targetSocket;
+    } else if (!control.listen()) {
+        // First check if a desktop GUI is already listening on desktop.sock or
+        // a non-headless owner exists.
         if (!startupProbe && qgetenv("MUZAITEN_REFUSE_SECOND_INSTANCE") != "1" && demoScreensDir.isEmpty()
             && raiseRunningInstance(stateDir, generationId)) {
             StartupTiming::mark("existing_instance_raised");
             qInfo("muzaiten is already running against this state root; raised its window instead.");
             return 0;
         }
-        QTextStream(stderr) << "Cannot own this profile. Another instance or maintenance operation may own it.\n";
-        return 1;
+        // If no desktop GUI owns desktop.sock, check whether a standalone
+        // headless muzaiten-runtime owns this profile and auto-attach to it.
+        RuntimeProbeResult headlessProbe;
+        if (demoScreensDir.isEmpty() && hasRunningHeadlessRuntime(stateDir, generationId, &headlessProbe)) {
+            const QString targetSocket = IpcSocket::serverPath(stateDir);
+            if (control.listenRemote(targetSocket)) {
+                remoteAttachMode = true;
+                remoteRuntimeSocket = targetSocket;
+            } else {
+                if (!startupProbe && qgetenv("MUZAITEN_REFUSE_SECOND_INSTANCE") != "1"
+                    && raiseRunningInstance(stateDir, generationId)) {
+                    StartupTiming::mark("existing_instance_raised");
+                    qInfo("muzaiten is already running against this state root; raised its window instead.");
+                    return 0;
+                }
+                return failStartup(QStringLiteral("Another desktop instance already owns this profile's desktop control socket."));
+            }
+        } else {
+            return failStartup(QStringLiteral("Cannot own this profile. Another instance or maintenance operation may own it."));
+        }
     }
+
     int result = 0;
     bool restarting = false;
     bool adopting = false;
     bool shutdownRequested = false;
     QPointer<DesktopShell> activeShell;
+    QPointer<RemoteRuntimeShell> activeRemoteShell;
     QJsonObject probeResult;
-    control.uiState = [&activeShell] {
-        return activeShell && activeShell->window() ? activeShell->window()->uiState()
-            : QJsonObject{{QStringLiteral("section"), QJsonValue(QJsonValue::Null)},
-                          {QStringLiteral("views"), QJsonArray{}}, {QStringLiteral("dialog"), QJsonValue(QJsonValue::Null)},
-                          {QStringLiteral("banners"), QJsonArray{}}, {QStringLiteral("window_visible"), false},
-                          {QStringLiteral("offscreen"), qApp->platformName() == QStringLiteral("offscreen")}};
-    };
-    control.navigate = [&activeShell](const QString &target) {
-        if (!activeShell) return false;
-        if (!activeShell->window() || !activeShell->window()->isVisible()) activeShell->showWindow();
-        return activeShell->window() && activeShell->window()->runtimeAttached()
-            && activeShell->window()->navigateTarget(target);
-    };
-    const auto shutdown = [this, &activeShell, &restarting, &adopting, &shutdownRequested] {
+
+    if (remoteAttachMode) {
+        control.uiState = [&activeRemoteShell] {
+            return activeRemoteShell && activeRemoteShell->window() ? activeRemoteShell->window()->uiState()
+                : QJsonObject{{QStringLiteral("section"), QJsonValue(QJsonValue::Null)},
+                              {QStringLiteral("views"), QJsonArray{}}, {QStringLiteral("dialog"), QJsonValue(QJsonValue::Null)},
+                              {QStringLiteral("banners"), QJsonArray{}}, {QStringLiteral("window_visible"), false},
+                              {QStringLiteral("offscreen"), qApp->platformName() == QStringLiteral("offscreen")},
+                              {QStringLiteral("remote_runtime"), true}};
+        };
+        control.navigate = [&activeRemoteShell](const QString &target) {
+            if (!activeRemoteShell) return false;
+            if (!activeRemoteShell->window() || !activeRemoteShell->window()->isVisible()) activeRemoteShell->showWindow();
+            return activeRemoteShell->window() && activeRemoteShell->window()->navigateTarget(target);
+        };
+    } else {
+        control.uiState = [&activeShell] {
+            return activeShell && activeShell->window() ? activeShell->window()->uiState()
+                : QJsonObject{{QStringLiteral("section"), QJsonValue(QJsonValue::Null)},
+                              {QStringLiteral("views"), QJsonArray{}}, {QStringLiteral("dialog"), QJsonValue(QJsonValue::Null)},
+                              {QStringLiteral("banners"), QJsonArray{}}, {QStringLiteral("window_visible"), false},
+                              {QStringLiteral("offscreen"), qApp->platformName() == QStringLiteral("offscreen")}};
+        };
+        control.navigate = [&activeShell](const QString &target) {
+            if (!activeShell) return false;
+            if (!activeShell->window() || !activeShell->window()->isVisible()) activeShell->showWindow();
+            return activeShell->window() && activeShell->window()->runtimeAttached()
+                && activeShell->window()->navigateTarget(target);
+        };
+    }
+
+    const auto shutdown = [this, &activeShell, &activeRemoteShell, &restarting, &adopting, &shutdownRequested] {
         shutdownRequested = true;
         restarting = false;
         adopting = false;
-        if (activeShell) {
+        if (activeRemoteShell) {
+            activeRemoteShell->quit();
+        } else if (activeShell) {
             activeShell->quit();
         } else {
             quit();
@@ -240,107 +487,123 @@ int MuzaitenApplication::run() try
     };
     ShutdownSignalGuard shutdownSignals(this, shutdown);
     connect(&control, &DesktopControl::shutdownRequested, this, shutdown);
-    connect(&control, &DesktopControl::raiseRequested, this, [&activeShell] {
-        if (activeShell) activeShell->showWindow();
+    connect(&control, &DesktopControl::raiseRequested, this, [&activeShell, &activeRemoteShell] {
+        if (activeRemoteShell) activeRemoteShell->showWindow();
+        else if (activeShell) activeShell->showWindow();
     });
-    std::function<void()> start;
-    start = [this, &control, &start, &result, &restarting, &generation, &adopting, &shutdownRequested, &activeShell, demoScreensDir] {
-        auto *shell = new DesktopShell(this);
-        activeShell = shell;
-        if (demoScreensDir.isEmpty()) {
-            try {
-                generation.checkAdoptionProfile();
-                shell->enableLegacyAdoption();
-            } catch (const StoreGeneration::Refusal &) {
-                // Mixed path overrides do not identify a single adoption source.
+
+    if (remoteAttachMode) {
+        auto *remoteShell = new RemoteRuntimeShell(this);
+        activeRemoteShell = remoteShell;
+        connect(remoteShell, &RemoteRuntimeShell::stopped, this, [this, remoteShell, &activeRemoteShell, &result](bool clean) {
+            if (activeRemoteShell == remoteShell) {
+                activeRemoteShell.clear();
             }
-        }
-        connect(shell, &DesktopShell::legacyAdoptionRequested, this, [&adopting] { adopting = true; });
-        connect(shell, &DesktopShell::stopped, this, [this, shell, &control, &start, &result, &restarting, &adopting, &shutdownRequested, &activeShell, &generation](bool clean) {
-            if (!shell->isDrained()) {
-                const int failure = result == 0 ? 1 : result;
-                // The deadline expired with a live worker. Keep the profile
-                // lock and Qt globals alive until the kernel exits the process.
-                emit control.finished(failure);
-                StartupTiming::mark("desktop_exit", false);
-                std::_Exit(failure);
-            }
-            if (activeShell == shell) {
-                activeShell.clear();
-            }
-            shell->deleteLater();
-            if (restarting && !shutdownRequested) { restarting = false; start(); }
-            else {
-                if (adopting && clean && !shutdownRequested) {
-                    const auto &profile = generation.profile();
-                    if (!QProcess::startDetached(applicationFilePath(), {QStringLiteral("--legacy-adoption"),
-                            QStringLiteral("--state-root"), profile.root, QStringLiteral("--data-dir"), profile.data,
-                            QStringLiteral("--state-dir"), profile.state, QStringLiteral("--cache-dir"), profile.cache,
-                            QStringLiteral("--config-dir"), profile.config}))
-                        result = 1;
+            remoteShell->deleteLater();
+            exit(clean ? result : (result == 0 ? 1 : result));
+        });
+        remoteShell->start(remoteRuntimeSocket, remoteGenerationId);
+    } else {
+        std::function<void()> start;
+        start = [this, &control, &start, &result, &restarting, &generation, &adopting, &shutdownRequested, &activeShell, demoScreensDir] {
+            auto *shell = new DesktopShell(this);
+            activeShell = shell;
+            if (demoScreensDir.isEmpty()) {
+                try {
+                    generation.checkAdoptionProfile();
+                    shell->enableLegacyAdoption();
+                } catch (const StoreGeneration::Refusal &) {
+                    // Mixed path overrides do not identify a single adoption source.
                 }
-                exit(clean ? result : result == 0 ? 1 : result);
             }
-        });
-        connect(shell, &DesktopShell::startupFailed, this, [this, shell, &result, &restarting, demoScreensDir](const StartupStorage::Report &report) {
-            QTextStream(stderr) << QJsonDocument(report.json()).toJson(QJsonDocument::Compact) << '\n';
-            StartupTiming::mark("runtime_ready", false);
-            result = 2;
-            if (platformName() == QStringLiteral("offscreen") || platformName() == QStringLiteral("minimal") || !demoScreensDir.isEmpty()) {
-                shell->quit();
-                return;
-            }
-            auto *dialog = new QMessageBox(QMessageBox::Critical, QStringLiteral("Storage unavailable"),
-                report.summary(), QMessageBox::Retry | QMessageBox::Close);
-            dialog->setAttribute(Qt::WA_DeleteOnClose);
-            dialog->setTextFormat(Qt::PlainText);
-            dialog->setDefaultButton(QMessageBox::Close);
-            connect(dialog, &QDialog::finished, shell, [shell, &restarting, &result](int answer) {
-                restarting = answer == QMessageBox::Retry;
-                if (restarting) result = 0;
-                shell->quit();
+            connect(shell, &DesktopShell::legacyAdoptionRequested, this, [&adopting] { adopting = true; });
+            connect(shell, &DesktopShell::stopped, this, [this, shell, &control, &start, &result, &restarting, &adopting, &shutdownRequested, &activeShell, &generation](bool clean) {
+                if (!shell->isDrained()) {
+                    const int failure = result == 0 ? 1 : result;
+                    // The deadline expired with a live worker. Keep the profile
+                    // lock and Qt globals alive until the kernel exits the process.
+                    emit control.finished(failure);
+                    StartupTiming::mark("desktop_exit", false);
+                    std::_Exit(failure);
+                }
+                if (activeShell == shell) {
+                    activeShell.clear();
+                }
+                shell->deleteLater();
+                if (restarting && !shutdownRequested) { restarting = false; start(); }
+                else {
+                    if (adopting && clean && !shutdownRequested) {
+                        const auto &profile = generation.profile();
+                        if (!QProcess::startDetached(applicationFilePath(), {QStringLiteral("--legacy-adoption"),
+                                QStringLiteral("--state-root"), profile.root, QStringLiteral("--data-dir"), profile.data,
+                                QStringLiteral("--state-dir"), profile.state, QStringLiteral("--cache-dir"), profile.cache,
+                                QStringLiteral("--config-dir"), profile.config}))
+                            result = 1;
+                    }
+                    exit(clean ? result : result == 0 ? 1 : result);
+                }
             });
-            dialog->open();
-        });
-        connect(shell, &DesktopShell::ready, this, [this, shell, demoScreensDir, &result] {
-            QTextStream errors(stderr);
-            for (const auto &warning : shell->client()->environment().storageWarnings)
-                errors << warning << Qt::endl;
-            if (demoScreensDir.isEmpty()) return;
-            DemoScreens::Options options;
-            options.outputDir = demoScreensDir;
-            options.searchQuery = property("muzaiten.demoSearch").toString();
-            options.artistName = property("muzaiten.demoArtist").toString();
-            options.albumTitle = property("muzaiten.demoAlbum").toString();
-            options.libraryTrack = property("muzaiten.demoLibraryTrack").toString();
-            options.queueTrack = property("muzaiten.demoQueueTrack").toString();
-            options.playlistName = property("muzaiten.demoPlaylistName").toString();
-            options.playlistTrack = property("muzaiten.demoPlaylistTrack").toString();
-            options.fileExplorerLibraryPath = property("muzaiten.demoFileExplorerLibraryPath").toString();
-            options.fileExplorerLibraryTrack = property("muzaiten.demoFileExplorerLibraryTrack").toString();
-            options.fileExplorerSystemPath = property("muzaiten.demoFileExplorerSystemPath").toString();
-            options.fileExplorerSystemTrack = property("muzaiten.demoFileExplorerSystemTrack").toString();
-            options.nowPlayingQuery = property("muzaiten.demoNowPlaying").toString();
-            options.colorSchemes = property("muzaiten.demoThemes").toStringList();
-            options.windowSize = property("muzaiten.demoSize").toSize();
-            options.nowPlaying = property("muzaiten.demoNowPlayingState").toString() == QStringLiteral("playing");
-            options.searchVideo = property("muzaiten.demoSearchVideo").toBool();
-            options.searchKeyDelayMs = property("muzaiten.demoSearchDelayMs").toInt();
-            options.nowPlayingPositionRatio = property("muzaiten.demoNowPlayingPosition").toDouble();
-            DemoScreens::capture(*shell, options, [shell, &result](bool ok, const QString &error) {
-                if (!ok) qCritical().noquote() << error;
-                result = ok ? 0 : 1;
-                shell->quit();
+            connect(shell, &DesktopShell::startupFailed, this, [this, shell, &result, &restarting, demoScreensDir](const StartupStorage::Report &report) {
+                QTextStream(stderr) << QJsonDocument(report.json()).toJson(QJsonDocument::Compact) << '\n';
+                StartupTiming::mark("runtime_ready", false);
+                result = 2;
+                if (platformName() == QStringLiteral("offscreen") || platformName() == QStringLiteral("minimal") || !demoScreensDir.isEmpty()) {
+                    shell->quit();
+                    return;
+                }
+                auto *dialog = new QMessageBox(QMessageBox::Critical, QStringLiteral("Storage unavailable"),
+                    report.summary(), QMessageBox::Retry | QMessageBox::Close);
+                dialog->setAttribute(Qt::WA_DeleteOnClose);
+                dialog->setTextFormat(Qt::PlainText);
+                dialog->setDefaultButton(QMessageBox::Close);
+                connect(dialog, &QDialog::finished, shell, [shell, &restarting, &result](int answer) {
+                    restarting = answer == QMessageBox::Retry;
+                    if (restarting) result = 0;
+                    shell->quit();
+                });
+                dialog->open();
             });
-        });
-        shell->start(generation);
-    };
-    start();
+            connect(shell, &DesktopShell::ready, this, [this, shell, demoScreensDir, &result] {
+                QTextStream errors(stderr);
+                for (const auto &warning : shell->client()->environment().storageWarnings)
+                    errors << warning << Qt::endl;
+                if (demoScreensDir.isEmpty()) return;
+                DemoScreens::Options options;
+                options.outputDir = demoScreensDir;
+                options.searchQuery = property("muzaiten.demoSearch").toString();
+                options.artistName = property("muzaiten.demoArtist").toString();
+                options.albumTitle = property("muzaiten.demoAlbum").toString();
+                options.libraryTrack = property("muzaiten.demoLibraryTrack").toString();
+                options.queueTrack = property("muzaiten.demoQueueTrack").toString();
+                options.playlistName = property("muzaiten.demoPlaylistName").toString();
+                options.playlistTrack = property("muzaiten.demoPlaylistTrack").toString();
+                options.fileExplorerLibraryPath = property("muzaiten.demoFileExplorerLibraryPath").toString();
+                options.fileExplorerLibraryTrack = property("muzaiten.demoFileExplorerLibraryTrack").toString();
+                options.fileExplorerSystemPath = property("muzaiten.demoFileExplorerSystemPath").toString();
+                options.fileExplorerSystemTrack = property("muzaiten.demoFileExplorerSystemTrack").toString();
+                options.nowPlayingQuery = property("muzaiten.demoNowPlaying").toString();
+                options.colorSchemes = property("muzaiten.demoThemes").toStringList();
+                options.windowSize = property("muzaiten.demoSize").toSize();
+                options.nowPlaying = property("muzaiten.demoNowPlayingState").toString() == QStringLiteral("playing");
+                options.searchVideo = property("muzaiten.demoSearchVideo").toBool();
+                options.searchKeyDelayMs = property("muzaiten.demoSearchDelayMs").toInt();
+                options.nowPlayingPositionRatio = property("muzaiten.demoNowPlayingPosition").toDouble();
+                DemoScreens::capture(*shell, options, [shell, &result](bool ok, const QString &error) {
+                    if (!ok) qCritical().noquote() << error;
+                    result = ok ? 0 : 1;
+                    shell->quit();
+                });
+            });
+            shell->start(generation);
+        };
+        start();
+    }
     QTimer probeTimer;
     if (startupProbe) {
         QElapsedTimer deadline;
         deadline.start();
-        connect(&probeTimer, &QTimer::timeout, this, [this, &probeTimer, &activeShell, &probeResult, &result,
+        connect(&probeTimer, &QTimer::timeout, this, [this, &probeTimer, &activeShell, &activeRemoteShell,
+                                                      &probeResult, &result, remoteAttachMode, remoteRuntimeSocket,
                                                       deadline, inputPosted = false, &shutdown]() mutable {
             const auto rows = TimingHistory::instance().timeline();
             const auto reached = [&rows](const QString &name) {
@@ -351,8 +614,11 @@ int MuzaitenApplication::run() try
                 return false;
             };
             const bool input = property("muzaiten.probeInput").toBool();
-            if (input && !inputPosted && reached(QStringLiteral("first_frame")) && activeShell && activeShell->window()) {
-                if (auto *button = activeShell->window()->findChild<QWidget *>(QStringLiteral("navQueue"))) {
+            QWidget *activeWindow = activeRemoteShell
+                ? static_cast<QWidget *>(activeRemoteShell->window())
+                : (activeShell ? static_cast<QWidget *>(activeShell->window()) : nullptr);
+            if (input && !inputPosted && reached(QStringLiteral("first_frame")) && activeWindow) {
+                if (auto *button = activeWindow->findChild<QWidget *>(QStringLiteral("navQueue"))) {
                     inputPosted = true;
                     const QPointF global = button->mapToGlobal(QPoint(8, 8));
                     QCoreApplication::postEvent(button, new QMouseEvent(QEvent::MouseButtonPress,
@@ -364,12 +630,16 @@ int MuzaitenApplication::run() try
             if (reached(QStringLiteral("runtime_ready")) && reached(QStringLiteral("frame_event_loop_ready"))
                 && (!input || reached(QStringLiteral("first_input_handled")))) {
                 probeTimer.stop();
-                probeResult = {{QStringLiteral("ok"), true}, {QStringLiteral("phases"), rows}};
+                probeResult = {{QStringLiteral("ok"), true}, {QStringLiteral("phases"), rows},
+                               {QStringLiteral("remote_runtime"), remoteAttachMode}};
+                if (remoteAttachMode && !remoteRuntimeSocket.isEmpty()) {
+                    probeResult.insert(QStringLiteral("runtime_socket"), remoteRuntimeSocket);
+                }
                 shutdown();
             } else if (deadline.elapsed() >= 30000) {
                 probeTimer.stop();
                 probeResult = {{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("Startup readiness timed out")},
-                               {QStringLiteral("phases"), rows}};
+                               {QStringLiteral("phases"), rows}, {QStringLiteral("remote_runtime"), remoteAttachMode}};
                 result = 1;
                 shutdown();
             }
@@ -422,6 +692,15 @@ void MuzaitenApplication::configureCommandLine()
     const QCommandLineOption recoveryFolderOption(QStringLiteral("recovery-folder"),
         QStringLiteral("Initial recovery directory for --checkpoint-restore."), QStringLiteral("path"));
     parser.addOption(recoveryFolderOption);
+    const QCommandLineOption attachRuntimeOption(QStringLiteral("attach-runtime"),
+        QStringLiteral("Attach to a standalone headless muzaiten-runtime over IPC."));
+    const QCommandLineOption runtimeSocketOption(QStringLiteral("runtime-socket"),
+        QStringLiteral("Attach to a standalone muzaiten-runtime at the given socket path."), QStringLiteral("path"));
+    const QCommandLineOption startRuntimeOption(QStringLiteral("start-runtime"),
+        QStringLiteral("Start a detached headless muzaiten-runtime if none is running when attaching."));
+    parser.addOption(attachRuntimeOption);
+    parser.addOption(runtimeSocketOption);
+    parser.addOption(startRuntimeOption);
     parser.addVersionOption();
 
     QStringList verboseNames;
@@ -503,6 +782,12 @@ void MuzaitenApplication::configureCommandLine()
         && platformName() != QStringLiteral("offscreen") && platformName() != QStringLiteral("minimal")));
     setProperty("muzaiten.legacyAdoption", parser.isSet(legacyAdoption));
     setProperty("muzaiten.checkpointRestore", parser.isSet(checkpointRestore));
+    setProperty("muzaiten.attachRuntime", parser.isSet(attachRuntimeOption));
+    setProperty("muzaiten.startRuntime", parser.isSet(startRuntimeOption));
+    const QString runtimeSocket = parser.value(runtimeSocketOption).trimmed();
+    if (!runtimeSocket.isEmpty()) {
+        setProperty("muzaiten.runtimeSocket", runtimeSocket);
+    }
     const QString recoveryFolder = parser.value(recoveryFolderOption).trimmed();
     if (!recoveryFolder.isEmpty()) {
         setProperty("muzaiten.recoveryFolder", QDir(recoveryFolder).absolutePath());

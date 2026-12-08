@@ -65,6 +65,7 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QTextStream>
+#include <QThread>
 #include <QUuid>
 
 #include <algorithm>
@@ -111,12 +112,14 @@ void printUsage()
         "  next | prev             queue navigation\n"
         "  seek <pos>              absolute seconds or mm:ss; +N / -N seeks relative\n"
         "  volume <pct>            absolute 0-100; +N / -N adjusts relative\n"
+        "  repeat <off|one|all>    set playback repeat mode\n"
+        "  shuffle <off|queue|library|radio>  set playback shuffle mode\n"
         "  rate <stars>            rate the current track: 0-5 (halves allowed)\n"
         "  rate raw <0-100>        rate on the raw 0-100 scale\n"
         "  rate clear              remove the user rating\n"
         "  queue [--offset N] [--limit N] [--around-current]\n"
         "                          list the queue or a viewport slice (current row marked with >)\n"
-        "  runtime status|stop     inspect or cleanly stop the running runtime instance\n"
+        "  runtime start|status|stop  start, inspect, or cleanly stop the standalone runtime\n"
         "  import FILE [--base FILE ...]  import portable data into the selected library\n"
         "  export playlist ID FILE | history LISTENER FILE | library FILE\n"
         "  proposals PLAYLIST [DIGEST [FIRST]]  inspect imported order proposals\n"
@@ -3061,6 +3064,7 @@ bool guiOnlyOption(std::string_view word)
     constexpr std::string_view names[] = {
         "--verbose", "--check-storage", "--legacy-adoption", "--checkpoint-restore",
         "--startup-probe", "--samples", "--input", "--no-tray", "--tray",
+        "--attach-runtime", "--runtime-socket", "--start-runtime",
         "--recovery-folder", "--platform", "-platform", "--style", "-style",
     };
     for (const auto name : names) {
@@ -3156,6 +3160,9 @@ void printGuiUsage()
         "  --check-storage         inspect storage and exit\n"
         "  --no-tray               omit the desktop tray icon\n"
         "  --tray                  create a tray icon on an offscreen platform\n"
+        "  --attach-runtime        attach to a standalone headless muzaiten-runtime\n"
+        "  --runtime-socket PATH   attach to a standalone runtime at the given socket\n"
+        "  --start-runtime         start a detached headless runtime if none is listening\n"
         "  --startup-probe         launch, measure readiness and exit cleanly\n"
         "  --samples N             sequential probe launches (default 1)\n"
         "  --input                 include a synthetic first input event in the probe\n"
@@ -3435,10 +3442,166 @@ int main(int argc, char **argv) try
     int runtimeStopTimeoutMs = 15000;
     if (command == QLatin1String("runtime")) {
         if (arguments.isEmpty()) {
-            return fail(QStringLiteral("runtime needs a subcommand: status or stop"));
+            return fail(QStringLiteral("runtime needs a subcommand: start, status, or stop"));
         }
         const QString verb = arguments.takeFirst();
-        if (verb == QLatin1String("status")) {
+        if (verb == QLatin1String("start")) {
+            bool wait = true;
+            bool sawWaitFlag = false;
+            int timeoutMs = 15000;
+            while (!arguments.isEmpty()) {
+                const QString opt = arguments.takeFirst();
+                if (opt == QLatin1String("--wait") && !sawWaitFlag) {
+                    wait = true;
+                    sawWaitFlag = true;
+                } else if (opt == QLatin1String("--no-wait") && !sawWaitFlag) {
+                    wait = false;
+                    sawWaitFlag = true;
+                } else if (opt == QLatin1String("--timeout") && !arguments.isEmpty()) {
+                    bool ok = false;
+                    timeoutMs = arguments.takeFirst().toInt(&ok);
+                    if (!ok || timeoutMs < 0 || timeoutMs > 3600000) {
+                        return fail(QStringLiteral("runtime start --timeout must be 0 to 3600000 ms"));
+                    }
+                } else {
+                    return fail(QStringLiteral("runtime start accepts [--wait | --no-wait] [--timeout MS]"));
+                }
+            }
+            const auto reportStartError = [json](const QString &message) {
+                if (json) {
+                    const QJsonObject out{{QStringLiteral("ok"), false}, {QStringLiteral("error"), message}};
+                    std::printf("%s\n", QJsonDocument(out).toJson(QJsonDocument::Compact).constData());
+                    return 1;
+                }
+                return fail(message);
+            };
+            const auto generation = StoreGeneration::process();
+            const QString expectedGen = generation.selectedCore()
+                ? QString::fromStdString(generation.selectedCore()->generationId().text())
+                : QString();
+            const QString stateDir = AppPaths::stateDir(generation.profile(), true);
+            const QString serverPath = IpcSocket::serverPath(stateDir);
+
+            const auto probeRuntimeInfo = [&](QJsonObject &outInfo, int connectMs, int readMs) -> bool {
+                QLocalSocket probe;
+                probe.connectToServer(serverPath);
+                if (!probe.waitForConnected(connectMs)) {
+                    return false;
+                }
+                const QJsonObject req{{QStringLiteral("command"), QStringLiteral("runtime-info")}};
+                probe.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+                probe.flush();
+                probe.waitForBytesWritten(readMs);
+                QByteArray line;
+                QDeadlineTimer readDeadline(readMs, Qt::PreciseTimer);
+                while (!line.contains('\n')) {
+                    if (probe.bytesAvailable() > 0) {
+                        line += probe.readAll();
+                        continue;
+                    }
+                    const qint64 rem = readDeadline.remainingTime();
+                    if (rem <= 0 || !probe.waitForReadyRead(static_cast<int>(rem))) {
+                        return false;
+                    }
+                    line += probe.readAll();
+                }
+                outInfo = QJsonDocument::fromJson(line.left(line.indexOf('\n'))).object();
+                return outInfo.value(QStringLiteral("ok")).toBool();
+            };
+
+            QJsonObject existing;
+            if (probeRuntimeInfo(existing, 250, 1000)) {
+                const QString runningGen = existing.value(QStringLiteral("generation")).toString();
+                if (!expectedGen.isEmpty() && !runningGen.isEmpty() && runningGen != expectedGen) {
+                    return reportStartError(QStringLiteral("The running instance has a different store generation"));
+                }
+                existing.insert(QStringLiteral("started"), false);
+                existing.insert(QStringLiteral("already_running"), true);
+                existing.insert(QStringLiteral("waited"), false);
+                if (json) {
+                    std::printf("%s\n", QJsonDocument(existing).toJson(QJsonDocument::Compact).constData());
+                } else {
+                    std::printf("runtime already running (pid %lld, mode %s)\n",
+                                static_cast<long long>(existing.value(QStringLiteral("pid")).toInteger()),
+                                existing.value(QStringLiteral("headless")).toBool() ? "headless" : "desktop");
+                    std::printf("runtime_socket: %s\n",
+                                qPrintable(existing.value(QStringLiteral("runtime_socket")).toString(serverPath)));
+                }
+                return 0;
+            }
+
+            const QString resolvedSelf = QFileInfo(QString::fromLocal8Bit("/proc/self/exe")).canonicalFilePath();
+            const QString siblingRuntime = QDir(QFileInfo(resolvedSelf).absolutePath()).filePath(QStringLiteral("muzaiten-runtime"));
+            const QString runtimeBin = QFileInfo(siblingRuntime).isExecutable()
+                ? siblingRuntime
+                : QStandardPaths::findExecutable(QStringLiteral("muzaiten-runtime"));
+            if (runtimeBin.isEmpty()) {
+                return reportStartError(QStringLiteral("Runtime executable is not installed (muzaiten-runtime)"));
+            }
+
+            QProcess launcher;
+            launcher.setProgram(runtimeBin);
+            launcher.setStandardInputFile(QProcess::nullDevice());
+            launcher.setStandardOutputFile(QProcess::nullDevice());
+            launcher.setStandardErrorFile(QProcess::nullDevice());
+            qint64 spawnedPid = 0;
+            if (!launcher.startDetached(&spawnedPid) || spawnedPid <= 0) {
+                return reportStartError(QStringLiteral("Could not launch muzaiten-runtime"));
+            }
+
+            if (!wait) {
+                const QJsonObject out{
+                    {QStringLiteral("ok"), true},
+                    {QStringLiteral("started"), true},
+                    {QStringLiteral("already_running"), false},
+                    {QStringLiteral("waited"), false},
+                    {QStringLiteral("pid"), spawnedPid},
+                    {QStringLiteral("runtime_socket"), serverPath},
+                };
+                if (json) {
+                    std::printf("%s\n", QJsonDocument(out).toJson(QJsonDocument::Compact).constData());
+                } else {
+                    std::printf("runtime started (pid %lld)\n", static_cast<long long>(spawnedPid));
+                    std::printf("runtime_socket: %s\n", qPrintable(serverPath));
+                }
+                return 0;
+            }
+
+            QDeadlineTimer waitDeadline(timeoutMs, Qt::PreciseTimer);
+            QJsonObject readyInfo;
+            bool becameReady = false;
+            while (!waitDeadline.hasExpired()) {
+                if (probeRuntimeInfo(readyInfo, 200, 1000)
+                    && readyInfo.value(QStringLiteral("startup_complete")).toBool()) {
+                    becameReady = true;
+                    break;
+                }
+                if (::kill(static_cast<pid_t>(spawnedPid), 0) != 0 && errno == ESRCH) {
+                    return reportStartError(QStringLiteral("muzaiten-runtime exited before becoming ready"));
+                }
+                QThread::msleep(25);
+            }
+            if (!becameReady) {
+                return reportStartError(QStringLiteral("Timed out waiting for muzaiten-runtime to become ready"));
+            }
+            const QString runningGen = readyInfo.value(QStringLiteral("generation")).toString();
+            if (!expectedGen.isEmpty() && !runningGen.isEmpty() && runningGen != expectedGen) {
+                return reportStartError(QStringLiteral("The running instance has a different store generation"));
+            }
+            readyInfo.insert(QStringLiteral("started"), true);
+            readyInfo.insert(QStringLiteral("already_running"), false);
+            readyInfo.insert(QStringLiteral("waited"), true);
+            if (json) {
+                std::printf("%s\n", QJsonDocument(readyInfo).toJson(QJsonDocument::Compact).constData());
+            } else {
+                std::printf("runtime started (pid %lld, mode %s)\n",
+                            static_cast<long long>(readyInfo.value(QStringLiteral("pid")).toInteger(spawnedPid)),
+                            readyInfo.value(QStringLiteral("headless")).toBool() ? "headless" : "desktop");
+                std::printf("runtime_socket: %s\n",
+                            qPrintable(readyInfo.value(QStringLiteral("runtime_socket")).toString(serverPath)));
+            }
+            return 0;
+        } else if (verb == QLatin1String("status")) {
             if (!arguments.isEmpty()) {
                 return fail(QStringLiteral("runtime status takes no arguments"));
             }
@@ -3468,7 +3631,7 @@ int main(int argc, char **argv) try
             args.insert(QStringLiteral("wait"), wait);
             command = QStringLiteral("runtime-shutdown");
         } else {
-            return fail(QStringLiteral("runtime needs a subcommand: status or stop"));
+            return fail(QStringLiteral("runtime needs a subcommand: start, status, or stop"));
         }
     }
 
@@ -3654,6 +3817,25 @@ int main(int argc, char **argv) try
         }
         const bool relative = value.startsWith(QLatin1Char('+')) || value.startsWith(QLatin1Char('-'));
         args.insert(relative ? QStringLiteral("delta_percent") : QStringLiteral("percent"), percent);
+    } else if (command == QLatin1String("repeat")) {
+        if (arguments.size() != 1) {
+            return fail(QStringLiteral("repeat needs one mode: off, one, or all"));
+        }
+        const QString mode = arguments.takeFirst().trimmed().toLower();
+        if (mode != QLatin1String("off") && mode != QLatin1String("one") && mode != QLatin1String("all")) {
+            return fail(QStringLiteral("repeat mode must be off, one, or all"));
+        }
+        args.insert(QStringLiteral("mode"), mode);
+    } else if (command == QLatin1String("shuffle")) {
+        if (arguments.size() != 1) {
+            return fail(QStringLiteral("shuffle needs one mode: off, queue, library, or radio"));
+        }
+        const QString mode = arguments.takeFirst().trimmed().toLower();
+        if (mode != QLatin1String("off") && mode != QLatin1String("queue")
+            && mode != QLatin1String("library") && mode != QLatin1String("radio")) {
+            return fail(QStringLiteral("shuffle mode must be off, queue, library, or radio"));
+        }
+        args.insert(QStringLiteral("mode"), mode);
     } else if (command == QLatin1String("prefer") || command == QLatin1String("rate")) {
         if (!takeRevision(arguments, args)
             || !takeTarget(arguments, args, {QStringLiteral("recording"), QStringLiteral("file"), QStringLiteral("occurrence")}))

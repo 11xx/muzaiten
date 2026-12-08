@@ -71,6 +71,7 @@ private slots:
     void headOfLineLargeReplySucceedsWhileOutOfOrderAndBackloggedEvict();
     void refusedDeferReplyReturnsEmptyCallable();
     void profileLockCoordinatesWithRuntimeListener();
+    void desktopRemoteLockCoexistsWithProfileLockAndBlocksSecondDesktop();
 
 private:
     QJsonObject roundTrip(const QByteArray &line);
@@ -473,6 +474,50 @@ void IpcServerTest::profileLockCoordinatesWithRuntimeListener()
     owner.release();
     QVERIFY(!owner.isHeld());
     QVERIFY2(contender.acquire(stateDir), qPrintable(contender.lastError()));
+}
+
+void IpcServerTest::desktopRemoteLockCoexistsWithProfileLockAndBlocksSecondDesktop()
+{
+    QTemporaryDir stateRoot;
+    QVERIFY(stateRoot.isValid());
+    const QString prevRuntime = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    qputenv("XDG_RUNTIME_DIR", stateRoot.path().toUtf8());
+    const auto restoreEnv = qScopeGuard([&] {
+        if (prevRuntime.isEmpty()) qunsetenv("XDG_RUNTIME_DIR");
+        else qputenv("XDG_RUNTIME_DIR", prevRuntime.toUtf8());
+    });
+
+    const QString stateDir = stateRoot.path();
+
+    // 1. Standalone runtime owns ProfileLock + runtime socket; remote desktop
+    //    acquires desktop.lock + desktop control socket without colliding.
+    {
+        IpcServer::ProfileLock runtimeLock;
+        QVERIFY2(runtimeLock.acquire(stateDir), qPrintable(runtimeLock.lastError()));
+        IpcServer runtimeServer;
+        QVERIFY2(runtimeServer.listenForRuntime(stateDir), qPrintable(runtimeServer.lastError()));
+
+        IpcServer remoteDesktop;
+        QVERIFY2(remoteDesktop.listenForDesktopRemote(stateDir), qPrintable(remoteDesktop.lastError()));
+        QCOMPARE(remoteDesktop.serverPath(), IpcSocket::controlPath(stateDir));
+
+        // A second remote desktop or in-process desktop is blocked.
+        IpcServer secondRemote;
+        QVERIFY(!secondRemote.listenForDesktopRemote(stateDir));
+        IpcServer secondInProcess;
+        QVERIFY(!secondInProcess.listenForDesktop(stateDir));
+    }
+
+    // 2. In-process desktop acquires both profile.lock and desktop.lock,
+    //    preventing a remote desktop from stealing desktop.sock.
+    {
+        IpcServer inProcessDesktop;
+        QVERIFY2(inProcessDesktop.listenForDesktop(stateDir), qPrintable(inProcessDesktop.lastError()));
+        IpcServer remoteContender;
+        QVERIFY(!remoteContender.listenForDesktopRemote(stateDir));
+        IpcServer::ProfileLock runtimeContender;
+        QVERIFY(!runtimeContender.acquire(stateDir));
+    }
 }
 
 QTEST_GUILESS_MAIN(IpcServerTest)

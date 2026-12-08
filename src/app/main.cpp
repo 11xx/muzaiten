@@ -81,7 +81,9 @@ public:
         if (QThread::currentThread() != thread() || inputHandled)
             return QApplication::notify(receiver, event);
         const auto type = event->type();
-        if (!frame && type == QEvent::Paint && receiver->inherits("MainWindow"))
+        if (!frame && type == QEvent::Paint
+            && (receiver->inherits("MainWindow") || receiver->inherits("RemoteRuntimeWindow")
+                || receiver->property("muzaiten.primaryWindow").toBool()))
             window = qobject_cast<QWidget *>(receiver);
         const bool input = frame && window && (type == QEvent::MouseButtonPress
             || type == QEvent::MouseButtonRelease || type == QEvent::KeyPress || type == QEvent::TouchBegin)

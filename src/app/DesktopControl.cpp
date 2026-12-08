@@ -46,7 +46,18 @@ DesktopControl::DesktopControl(QString stateDir, QString generation)
 
 bool DesktopControl::listen()
 {
-    return m_server.listenForDesktop(m_stateDir);
+    if (!m_server.listenForDesktop(m_stateDir)) return false;
+    m_remoteRuntime = false;
+    m_runtimeSocket.clear();
+    return true;
+}
+
+bool DesktopControl::listenRemote(QString runtimeSocket)
+{
+    if (!m_server.listenForDesktopRemote(m_stateDir)) return false;
+    m_remoteRuntime = true;
+    m_runtimeSocket = std::move(runtimeSocket);
+    return true;
 }
 
 QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &args)
@@ -98,12 +109,18 @@ QJsonObject DesktopControl::handle(const QString &command, const QJsonObject &ar
         return {{u"status"_s, QJsonObject{{u"generation"_s, m_generation}}}};
     }
     auto &history = TimingHistory::instance();
-    if (command == u"instance")
-        return {{u"pid"_s, QCoreApplication::applicationPid()}, {u"profile"_s, IpcSocket::profileId(m_stateDir)},
+    if (command == u"instance") {
+        QJsonObject out{{u"pid"_s, QCoreApplication::applicationPid()}, {u"profile"_s, IpcSocket::profileId(m_stateDir)},
             {u"version"_s, QCoreApplication::applicationVersion()},
             {u"startup_complete"_s, reached(history.timeline(), u"phase"_s, u"runtime_ready"_s).value_or(false)},
             {u"null_sink"_s, clockedNullOutput()},
-            {u"tray_icon"_s, QCoreApplication::instance()->property("muzaiten.trayEnabled").toBool()}};
+            {u"tray_icon"_s, QCoreApplication::instance()->property("muzaiten.trayEnabled").toBool()},
+            {u"remote_runtime"_s, m_remoteRuntime}};
+        if (m_remoteRuntime && !m_runtimeSocket.isEmpty()) {
+            out.insert(u"runtime_socket"_s, m_runtimeSocket);
+        }
+        return out;
+    }
 
     if (command == u"ui-state") return uiState ? uiState() : QJsonObject{{u"error"_s, u"Desktop view is unavailable"_s}};
     if (command == u"navigate") {

@@ -375,6 +375,16 @@ bool RuntimeIpcClient::requestRuntimeInfo(ReplyCallback callback)
     return sendCommand(QStringLiteral("runtime-info"), {}, std::move(callback));
 }
 
+bool RuntimeIpcClient::requestStatus(ReplyCallback callback)
+{
+    return sendCommand(QStringLiteral("status"), {}, std::move(callback));
+}
+
+bool RuntimeIpcClient::requestDiagnostics(ReplyCallback callback)
+{
+    return sendCommand(QStringLiteral("ipc-diagnostics"), {}, std::move(callback));
+}
+
 bool RuntimeIpcClient::requestQueueSlice(int offset, int limit, bool aroundCurrent, ReplyCallback callback)
 {
     return sendCommand(QStringLiteral("queue"), buildSliceArgs(offset, limit, aroundCurrent), std::move(callback));
@@ -383,6 +393,20 @@ bool RuntimeIpcClient::requestQueueSlice(int offset, int limit, bool aroundCurre
 bool RuntimeIpcClient::requestSyncSlice(int offset, int limit, bool aroundCurrent, ReplyCallback callback)
 {
     return sendCommand(QStringLiteral("sync"), buildSliceArgs(offset, limit, aroundCurrent), std::move(callback));
+}
+
+bool RuntimeIpcClient::setRepeatMode(const QString &mode, ReplyCallback callback)
+{
+    return sendCommand(QStringLiteral("repeat"),
+                       {{QStringLiteral("mode"), mode.trimmed().toLower()}},
+                       std::move(callback));
+}
+
+bool RuntimeIpcClient::setShuffleMode(const QString &mode, ReplyCallback callback)
+{
+    return sendCommand(QStringLiteral("shuffle"),
+                       {{QStringLiteral("mode"), mode.trimmed().toLower()}},
+                       std::move(callback));
 }
 
 bool RuntimeIpcClient::acknowledgeRevision(quint64 revision, ReplyCallback callback)

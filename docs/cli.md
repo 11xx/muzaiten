@@ -61,7 +61,9 @@ trap - EXIT
 ```
 
 - `instance [--wait]` returns the owning PID, a profile hash, the running
-  version, `startup_complete` (successful `runtime_ready`) and `null_sink`.
+  version, `startup_complete` (successful `runtime_ready`), `null_sink`,
+  `tray_icon`, and `remote_runtime` (plus `runtime_socket` when attached to a
+  standalone headless `muzaiten-runtime`).
   Without a running desktop it exits nonzero. `--wait` allows time for a
   starting process to acquire ownership. Check the returned PID before
   driving a process launched in the background.
@@ -440,9 +442,14 @@ muzaiten status            # current track + player state
 muzaiten play | pause | play-pause | next | prev | stop
 muzaiten seek +30          # relative seconds, or absolute mm:ss
 muzaiten volume 70         # absolute 0-100, or +/-N
+muzaiten repeat off|one|all
+                           # set playback repeat mode
+muzaiten shuffle off|queue|library|radio
+                           # set playback shuffle mode
 muzaiten rate 4            # 0-5 stars (rate raw <0-100>, rate clear)
 muzaiten queue [--offset N] [--limit N] [--around-current]
                            # list the queue or a viewport slice; `queue <n>` jumps to a row
+muzaiten runtime start     # start a detached standalone headless runtime (waits for readiness)
 muzaiten runtime status    # inspect the running runtime instance over the runtime socket
 muzaiten runtime stop      # cleanly drain and stop the running runtime instance
 muzaiten enqueue [--play|--next] <path...>
@@ -465,10 +472,34 @@ profile runtime IPC socket without linking `Qt6Widgets` or `Qt6Gui`, honors the
 shared profile flags (`--state-root`, `--data-dir`, `--state-dir`, `--cache-dir`,
 `--config-dir`, `--dev-state`, `--verbose`, `--version`, `--help`, and
 `--startup-probe`), and refuses to start if another process already owns the
-profile lock. `muzaiten runtime status` queries `runtime-info` and `muzaiten
-runtime stop` sends an administrative `runtime-shutdown` (waiting for clean drain
-and process exit by default; pass `--no-wait` to return immediately or `--timeout MS`
-to adjust the wait deadline).
+profile lock. `muzaiten runtime start` spawns `muzaiten-runtime` detached for the
+resolved profile (waiting for `runtime-info` readiness by default; pass
+`--no-wait` to return immediately or `--timeout MS` to adjust the wait deadline,
+and exits cleanly if a matching runtime is already running). `muzaiten runtime
+status` queries `runtime-info` and `muzaiten runtime stop` sends an
+administrative `runtime-shutdown` (waiting for clean drain and process exit by
+default; pass `--no-wait` to return immediately or `--timeout MS` to adjust the
+wait deadline).
+
+When a standalone headless `muzaiten-runtime` owns a profile, launching
+`muzaiten gui` (or `muzaiten-desktop`) automatically attaches a remote desktop
+client over `RuntimeIpcClient` without opening the profile's SQLite stores or
+taking `muzaiten.lock`. The desktop acquires only the separate per-profile
+`desktop.lock` and desktop control socket so a second desktop launch raises the
+existing window instead of stealing it, and closing or quitting the attached
+desktop detaches cleanly while leaving `muzaiten-runtime` running. Pass
+`--attach-runtime` to require remote-attach mode (failing if no runtime is
+listening unless `--start-runtime` is also passed), or `--runtime-socket PATH`
+to connect to an explicit runtime socket path. In remote-attach mode, `muzaiten
+instance --json` reports `remote_runtime: true` and `runtime_socket`, and
+`muzaiten navigate` accepts `queue`, `search`, and `diagnostics`. Sending
+`raise` directly to a headless `muzaiten-runtime` returns the coded error
+`headless-runtime`.
+
+The runtime IPC `repeat` (`{"mode": "off"|"one"|"all"}`) and `shuffle`
+(`{"mode": "off"|"queue"|"library"|"radio"}`) commands are semantic writes that
+reject unknown modes with `invalid-mode` and publish playback deltas to
+subscribed clients.
 
 ```sh
 muzaiten jump <index-or-occurrence-id> [--revision <revision>]

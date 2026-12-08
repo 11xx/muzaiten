@@ -94,8 +94,12 @@ public:
                    ReplyCallback callback = {});
 
     bool requestRuntimeInfo(ReplyCallback callback = {});
+    bool requestStatus(ReplyCallback callback = {});
+    bool requestDiagnostics(ReplyCallback callback = {});
     bool requestQueueSlice(int offset, int limit, bool aroundCurrent = false, ReplyCallback callback = {});
     bool requestSyncSlice(int offset, int limit, bool aroundCurrent = false, ReplyCallback callback = {});
+    bool setRepeatMode(const QString &mode, ReplyCallback callback = {});
+    bool setShuffleMode(const QString &mode, ReplyCallback callback = {});
     bool acknowledgeRevision(quint64 revision, ReplyCallback callback = {});
     bool requestRuntimeShutdown(bool wait = false, ReplyCallback callback = {});
 

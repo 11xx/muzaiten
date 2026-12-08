@@ -401,6 +401,8 @@ set(MUZAITEN_SOURCES
     src/ui/QueueStore.cpp
     src/ui/QueueTable.cpp
     src/ui/ReadFailureBanner.cpp
+    src/ui/RemoteRuntimeShell.cpp
+    src/ui/RemoteRuntimeWindow.cpp
     src/ui/RankingDialog.cpp
     src/ui/ReorderableTableWidget.cpp
     src/ui/RowReorderSupport.cpp
@@ -577,6 +579,8 @@ set(MUZAITEN_HEADERS
     src/ui/QueueStore.h
     src/ui/QueueTable.h
     src/ui/ReadFailureBanner.h
+    src/ui/RemoteRuntimeShell.h
+    src/ui/RemoteRuntimeWindow.h
     src/ui/RankingDialog.h
     src/ui/ReorderableTableWidget.h
     src/ui/RightSidebar.h
@@ -891,6 +895,8 @@ set(MUZAITEN_UI_APP_SOURCES
     src/ui/QueueSnapshotStore.cpp
     src/ui/RadioCustomizationDialog.cpp
     src/ui/RatingSyncController.cpp
+    src/ui/RemoteRuntimeShell.cpp
+    src/ui/RemoteRuntimeWindow.cpp
     src/ui/RightSidebar.cpp
     src/ui/ScanController.cpp
     src/ui/ViewStatePersistence.cpp

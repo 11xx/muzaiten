@@ -158,6 +158,7 @@ public:
     // lastError() on failure; never fatal to the app.
     bool listen(QString path, QString lockPath = {});
     bool listenForDesktop(const QString &stateDir);
+    bool listenForDesktopRemote(const QString &stateDir);
     bool listenForRuntime(const QString &stateDir);
     QString serverPath() const;
     QString lastError() const;
@@ -223,7 +224,9 @@ private:
     ServerStats m_stats;
     HandlerCall *m_handlerCall = nullptr;
     std::unique_ptr<QLockFile> m_lock;
+    std::unique_ptr<QLockFile> m_desktopLock;
     QString m_desktopState;
+    QString m_desktopRemoteState;
     QString m_path;
     QString m_lastError;
 };

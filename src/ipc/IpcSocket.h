@@ -13,5 +13,6 @@ QString serverPath(const QString &stateDir);
 QString controlPath(const QString &stateDir);
 QString profileId(const QString &stateDir);
 QString lockPath(const QString &stateDir);
+QString desktopLockPath(const QString &stateDir);
 
 } // namespace IpcSocket

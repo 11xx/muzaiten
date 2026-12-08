@@ -63,6 +63,16 @@
 
 ### CLI
 
+- Added `muzaiten-desktop` remote-attach mode against standalone headless
+  `muzaiten-runtime` (auto-attach when a matching headless runtime owns the
+  profile, plus explicit `--attach-runtime`, `--runtime-socket PATH`, and
+  `--start-runtime`), backed strictly by `RuntimeIpcClient` with separate
+  `desktop.lock` ownership, `remote_runtime`/`runtime_socket` reporting in
+  `instance`, honest headless `raise` refusal (`headless-runtime`), and
+  detach-without-stop shutdown semantics. Added symmetric `muzaiten runtime
+  start [--wait | --no-wait] [--timeout MS]` and semantic-write `repeat` /
+  `shuffle` runtime IPC and CLI commands.
+
 - Added the standalone headless `muzaiten-runtime` executable with zero `Qt6Gui`
   or `Qt6Widgets` linkage, profile-lock exclusivity, clean signal and IPC drain,
   and `--startup-probe` JSON reporting. Extended the runtime IPC `queue` and

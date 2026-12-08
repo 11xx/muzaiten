@@ -23,9 +23,12 @@
 namespace {
 
 // A desktop shell or standalone runtime host holds the profile lock across
-// runtime startup, retries and teardown.
+// runtime startup, retries and teardown. Desktop shells (both in-process and
+// remote-attached) also hold the per-profile desktop control lock so a second
+// GUI cannot steal controlPath().
 std::mutex ownerMutex;
 QSet<QString> profileOwners;
+QSet<QString> desktopOwners;
 
 QJsonObject errorPayload(const QString &message, const QString &code = {})
 {
@@ -133,6 +136,11 @@ IpcServer::~IpcServer()
     const std::lock_guard lock(ownerMutex);
     m_server->close();
     if (!m_desktopState.isEmpty()) profileOwners.remove(m_desktopState);
+    if (!m_desktopRemoteState.isEmpty()) desktopOwners.remove(m_desktopRemoteState);
+    if (m_desktopLock) {
+        m_desktopLock->unlock();
+        m_desktopLock.reset();
+    }
 }
 
 void IpcServer::setLimits(ClientLimits limits)
@@ -167,9 +175,39 @@ bool IpcServer::listenForDesktop(const QString &stateDir)
         m_lastError = QStringLiteral("another muzaiten instance already owns %1").arg(IpcSocket::lockPath(stateDir));
         return false;
     }
-    if (!listen(IpcSocket::controlPath(stateDir), IpcSocket::lockPath(stateDir))) return false;
+    if (desktopOwners.contains(stateDir)) {
+        m_lastError = QStringLiteral("another muzaiten desktop already owns %1").arg(IpcSocket::desktopLockPath(stateDir));
+        return false;
+    }
+    auto desktopLock = std::make_unique<QLockFile>(IpcSocket::desktopLockPath(stateDir));
+    if (!desktopLock->tryLock(0)) {
+        m_lastError = QStringLiteral("another muzaiten desktop already owns %1").arg(IpcSocket::desktopLockPath(stateDir));
+        return false;
+    }
+    if (!listen(IpcSocket::controlPath(stateDir), IpcSocket::lockPath(stateDir))) {
+        desktopLock->unlock();
+        return false;
+    }
+    m_desktopLock = std::move(desktopLock);
     m_desktopState = stateDir;
+    m_desktopRemoteState = stateDir;
     profileOwners.insert(stateDir);
+    desktopOwners.insert(stateDir);
+    return true;
+}
+
+bool IpcServer::listenForDesktopRemote(const QString &stateDir)
+{
+    const std::lock_guard lock(ownerMutex);
+    if (desktopOwners.contains(stateDir)) {
+        m_lastError = QStringLiteral("another muzaiten desktop already owns %1").arg(IpcSocket::desktopLockPath(stateDir));
+        return false;
+    }
+    if (!listen(IpcSocket::controlPath(stateDir), IpcSocket::desktopLockPath(stateDir))) {
+        return false;
+    }
+    m_desktopRemoteState = stateDir;
+    desktopOwners.insert(stateDir);
     return true;
 }
 

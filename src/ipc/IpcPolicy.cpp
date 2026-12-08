@@ -158,6 +158,8 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("prev"),
         QStringLiteral("seek"),
         QStringLiteral("volume"),
+        QStringLiteral("repeat"),
+        QStringLiteral("shuffle"),
         QStringLiteral("queue-jump"),
         QStringLiteral("play-file"),
         QStringLiteral("enqueue"),
