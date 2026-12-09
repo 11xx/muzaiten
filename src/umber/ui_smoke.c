@@ -2344,6 +2344,433 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         }
     }
 
+    /* 29. Slice 4: Verify lazy-stopped extension eligibility (stopped + connected=false -> browsable) */
+    {
+        mzt_ipc_state *syn_lazy = (mzt_ipc_state *)calloc(1U, sizeof(*syn_lazy));
+        mzt_ext_info *exts = (mzt_ext_info *)calloc(2U, sizeof(*exts));
+        mzt_ext_dest *dests0 = (mzt_ext_dest *)calloc(2U, sizeof(*dests0));
+        bool lazy_ok = (syn_lazy != NULL && exts != NULL && dests0 != NULL);
+        if (lazy_ok) {
+            syn_lazy->conn = MZT_CONN_CONNECTED;
+            syn_lazy->extensions_loaded = true;
+            syn_lazy->extensions = exts;
+            syn_lazy->extension_count = 2U;
+            syn_lazy->extension_cap = 2U;
+
+            /* Extension 0: disabled -> must NOT be browsable */
+            cat_copy(exts[0].id, sizeof(exts[0].id), "disabled-ext");
+            cat_copy(exts[0].name, sizeof(exts[0].name), "Disabled Ext");
+            cat_copy(exts[0].state, sizeof(exts[0].state), "disabled");
+            exts[0].enabled = false;
+            exts[0].can_invoke_actions = false;
+            exts[0].has_can_invoke_actions = true;
+            exts[0].connected = false;
+            exts[0].has_catalogue = true;
+
+            /* Extension 1: lazy-stopped YouTube Music (connected=false, enabled=true, can_invoke_actions=true) */
+            cat_copy(exts[1].id, sizeof(exts[1].id), "youtube-music");
+            cat_copy(exts[1].name, sizeof(exts[1].name), "YouTube Music");
+            cat_copy(exts[1].version, sizeof(exts[1].version), "0.4.0");
+            cat_copy(exts[1].state, sizeof(exts[1].state), "stopped");
+            exts[1].enabled = true;
+            exts[1].can_invoke_actions = true;
+            exts[1].has_can_invoke_actions = true;
+            exts[1].connected = false;
+            exts[1].has_catalogue = true;
+            cat_copy(dests0[0].id, sizeof(dests0[0].id), "home");
+            cat_copy(dests0[0].label, sizeof(dests0[0].label), "Home");
+            cat_copy(dests0[1].id, sizeof(dests0[1].id), "library");
+            cat_copy(dests0[1].label, sizeof(dests0[1].label), "Library");
+            exts[1].destinations = dests0;
+            exts[1].destination_count = 2;
+            exts[1].destination_cap = 2;
+
+            bool dis_ok = !mzt_ext_can_browse(&exts[0]);
+            bool stop_ok = mzt_ext_can_browse(&exts[1]) && (mzt_pick_browsable_ext(syn_lazy) == &exts[1]);
+            /* Verify fallback heuristic when server omits can_invoke_actions */
+            mzt_ext_info fb_ext = exts[1];
+            fb_ext.has_can_invoke_actions = false;
+            fb_ext.can_invoke_actions = false;
+            bool fallback_ok = mzt_ext_can_browse(&fb_ext);
+
+            mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+            mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+            mzt_close_all_popups(ui);
+            syn_lazy->ext_route_open = false;
+            syn_lazy->ext_loading = true;
+            bool frame_ok = mzt_ui_build_frame(ui, width, height, syn_lazy, rnd, &uf) &&
+                            validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "ext-lazy-stopped") &&
+                            buf_contains_bytes(ui->text_arena, ui->text_used, "Starting YouTube Music") &&
+                            !buf_contains_bytes(ui->text_arena, ui->text_used, "\xE2\x80\x94");
+            mzt_ui_post_draw_scrub(ui);
+            lazy_ok = dis_ok && stop_ok && fallback_ok && frame_ok;
+        }
+        free(dests0);
+        free(exts);
+        free(syn_lazy);
+        if (!lazy_ok) {
+            fprintf(stderr, "smoke-layout: ext_lazy_stopped_ok failed\n");
+            return false;
+        }
+    }
+
+    /* 30. Slice 4: Verify uncapped Extensions destinations (7), 5 sections (15-card & 25-row), scroll, nav stack, ctx menu */
+    {
+        static const struct { const char *id; const char *lbl; } k_dests[7] = {
+            {"home", "Home"}, {"mixes", "Mixes"}, {"explore", "Explore"},
+            {"library", "Library"}, {"playlists", "Playlists"},
+            {"liked", "Liked Songs"}, {"history", "History"},
+        };
+        mzt_ipc_state *syn_u = (mzt_ipc_state *)calloc(1U, sizeof(*syn_u));
+        mzt_ext_info *exts = (mzt_ext_info *)calloc(1U, sizeof(*exts));
+        mzt_ext_dest *dests = (mzt_ext_dest *)calloc(7U, sizeof(*dests));
+        mzt_ext_section *secs = (mzt_ext_section *)calloc(5U, sizeof(*secs));
+        mzt_ext_item *items = (mzt_ext_item *)calloc(95U, sizeof(*items));
+        mzt_ext_account *accts = (mzt_ext_account *)calloc(2U, sizeof(*accts));
+        mzt_ext_comp_action *acts = (mzt_ext_comp_action *)calloc(2U, sizeof(*acts));
+        bool uncapped_ok = (syn_u != NULL && exts != NULL && dests != NULL && secs != NULL &&
+                            items != NULL && accts != NULL && acts != NULL);
+        if (uncapped_ok) {
+            syn_u->conn = MZT_CONN_CONNECTED;
+            syn_u->extensions_loaded = true;
+            syn_u->extensions = exts;
+            syn_u->extension_count = 1U;
+            syn_u->extension_cap = 1U;
+
+            cat_copy(exts[0].id, sizeof(exts[0].id), "youtube-music");
+            cat_copy(exts[0].name, sizeof(exts[0].name), "YouTube Music");
+            cat_copy(exts[0].state, sizeof(exts[0].state), "ready");
+            exts[0].enabled = true;
+            exts[0].can_invoke_actions = true;
+            exts[0].has_can_invoke_actions = true;
+            exts[0].connected = true;
+            exts[0].has_catalogue = true;
+            for (int d = 0; d < 7; ++d) {
+                cat_copy(dests[d].id, sizeof(dests[d].id), k_dests[d].id);
+                cat_copy(dests[d].label, sizeof(dests[d].label), k_dests[d].lbl);
+                dests[d].searchable = true;
+            }
+            exts[0].destinations = dests;
+            exts[0].destination_count = 7;
+            exts[0].destination_cap = 7;
+
+            cat_copy(accts[0].id, sizeof(accts[0].id), "acct-main");
+            cat_copy(accts[0].label, sizeof(accts[0].label), "Primary Account");
+            cat_copy(accts[0].handle, sizeof(accts[0].handle), "@primary");
+            accts[0].active = true;
+            cat_copy(accts[1].id, sizeof(accts[1].id), "acct-brand");
+            cat_copy(accts[1].label, sizeof(accts[1].label), "Brand Channel");
+            cat_copy(accts[1].handle, sizeof(accts[1].handle), "@brand");
+            accts[1].is_brand = true;
+            syn_u->ext_accounts = accts;
+            syn_u->ext_account_count = 2U;
+            syn_u->ext_account_cap = 2U;
+
+            cat_copy(acts[0].label, sizeof(acts[0].label), "Play All");
+            cat_copy(acts[0].action, sizeof(acts[0].action), "play_now");
+            acts[0].action_row = -1;
+            acts[0].section_index = -1;
+            cat_copy(acts[1].label, sizeof(acts[1].label), "Save Playlist");
+            cat_copy(acts[1].action, sizeof(acts[1].action), "custom");
+            acts[1].action_row = 0;
+            acts[1].section_index = 0;
+            syn_u->ext_actions = acts;
+            syn_u->ext_action_count = 2U;
+            syn_u->ext_action_cap = 2U;
+
+            syn_u->ext_route_open = true;
+            cat_copy(syn_u->ext_active_id, sizeof(syn_u->ext_active_id), "youtube-music");
+            cat_copy(syn_u->ext_destination, sizeof(syn_u->ext_destination), "home");
+            syn_u->ext_has_more = true;
+            cat_copy(syn_u->ext_next_cursor, sizeof(syn_u->ext_next_cursor), "cursor_page_2");
+
+            static const int k_sec_counts[5] = {15, 25, 15, 25, 15};
+            static const bool k_sec_list[5] = {false, true, false, true, false};
+            static const char *const k_sec_titles[5] = {
+                "Listen Again", "Quick Picks", "Recommended Playlists", "Trending Tracks", "Featured Artists"
+            };
+            int item_pos = 0;
+            for (int s = 0; s < 5; ++s) {
+                cat_copy(secs[s].title, sizeof(secs[s].title), k_sec_titles[s]);
+                secs[s].is_list = k_sec_list[s];
+                secs[s].row_indices = (int *)calloc((size_t)k_sec_counts[s], sizeof(int));
+                if (secs[s].row_indices == NULL) { uncapped_ok = false; break; }
+                secs[s].row_cap = k_sec_counts[s];
+                secs[s].row_count = k_sec_counts[s];
+                if (s == 4) {
+                    secs[s].has_more = true;
+                    cat_copy(secs[s].next_cursor, sizeof(secs[s].next_cursor), "sec4_next");
+                }
+                for (int r = 0; r < k_sec_counts[s]; ++r) {
+                    secs[s].row_indices[r] = item_pos;
+                    mzt_ext_item *it = &items[item_pos];
+                    it->row_index = item_pos;
+                    cat_copy(it->service, sizeof(it->service), "ytm");
+                    if (k_sec_list[s]) {
+                        cat_copy(it->kind, sizeof(it->kind), "track");
+                        cat_copy(it->item_type, sizeof(it->item_type), "track");
+                        snprintf(it->title, sizeof(it->title), "Track S%d #%d", s + 1, r + 1);
+                        snprintf(it->artist, sizeof(it->artist), "Artist %d", r + 1);
+                        it->duration_sec = 195.0 + (double)r;
+                        it->playable = true;
+                    } else {
+                        cat_copy(it->kind, sizeof(it->kind), s == 4 ? "artist" : (s == 2 ? "playlist" : "album"));
+                        cat_copy(it->item_type, sizeof(it->item_type), it->kind);
+                        snprintf(it->title, sizeof(it->title), "Collection S%d #%d", s + 1, r + 1);
+                        snprintf(it->artist, sizeof(it->artist), "Creator %d", r + 1);
+                        it->playable = true;
+                    }
+                    snprintf(it->key, sizeof(it->key), "key_%d_%d", s, r);
+                    item_pos++;
+                }
+            }
+            syn_u->ext_sections = secs;
+            syn_u->ext_section_count = 5U;
+            syn_u->ext_section_cap = 5U;
+            syn_u->ext_items = items;
+            syn_u->ext_item_count = (size_t)item_pos;
+            syn_u->ext_item_cap = 95U;
+
+            if (uncapped_ok) {
+                mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+                mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+                mzt_close_all_popups(ui);
+                mzt_ext_nav_clear(ui);
+                ui->ext_scroll_y = 0.0;
+                mzt_smooth_cancel(&ui->ext_smooth);
+                ui->ext_subtab = 0;
+                cat_copy(ui->ext_active_dest, sizeof(ui->ext_active_dest), "home");
+
+                bool build1 = mzt_ui_build_frame(ui, width, height, syn_u, rnd, &uf) &&
+                              validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "ext-uncapped-top") &&
+                              mzt_renderer_draw(rnd, &uf, false, true);
+                mzt_ui_post_draw_scrub(ui);
+
+                /* All 7 destinations accounted for (directly visible pills + overflow remainder if narrow) */
+                int dest_pills = 0;
+                bool has_card_hit = false;
+                gishur_box card_box = {0};
+                for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
+                    if (ui->ext_hits[hi].kind == MZT_EXT_HIT_DEST_PILL) dest_pills++;
+                    if (!has_card_hit && ui->ext_hits[hi].kind == MZT_EXT_HIT_CARD) {
+                        has_card_hit = true;
+                        card_box = ui->ext_hits[hi].rect;
+                    }
+                }
+                int overflow_rem = (ui->ext_dest_overflow_first >= 0 && ui->ext_dest_overflow_first < 7)
+                    ? (7 - ui->ext_dest_overflow_first) : 0;
+                bool all_7_dests = (dest_pills + overflow_rem == 7) && (dest_pills >= 1);
+
+                /* Vertical wheel scrolling advances ext_scroll_y > 0 */
+                gishur_box vp_b = {0};
+                bool has_vp = mzt_find_box(&ui->last_gframe, ID_LIST_VIEWPORT, &vp_b);
+                bool has_scroll_range = (ui->last_ext_max_scroll > 400.0);
+                if (has_vp) {
+                    (void)mzt_ui_handle_wheel(ui, vp_b.x + 40.0f, vp_b.y + 40.0f, -4.0f, false, true, ipc);
+                }
+                bool scrolled_ok = (ui->ext_scroll_y > 20.0) &&
+                                   mzt_ui_build_frame(ui, width, height, syn_u, rnd, &uf) &&
+                                   validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "ext-uncapped-scrolled");
+
+                /* Context menu on catalogue item opens with mzt_has_any_overlay(ui) == true */
+                ui->ext_scroll_y = 0.0;
+                (void)mzt_ui_build_frame(ui, width, height, syn_u, rnd, &uf);
+                bool ctx_ok = false;
+                if (has_card_hit &&
+                    mzt_ui_open_context_menu_at(ui, card_box.x + 12.0f, card_box.y + 12.0f, syn_u) &&
+                    ui->ctx_menu.open && mzt_has_any_overlay(ui)) {
+                    ctx_ok = true;
+                    for (int ci = 0; ci < ui->ctx_menu.count; ++ci) {
+                        if (strstr(ui->ctx_menu.items[ci].label, "\xE2\x80\x94") != NULL) ctx_ok = false;
+                    }
+                    mzt_ctx_menu_close(ui);
+                }
+
+                /* Detail nav stack push/pop + Back navigation */
+                mzt_ext_nav_entry n1, n2;
+                memset(&n1, 0, sizeof(n1));
+                memset(&n2, 0, sizeof(n2));
+                n1.is_detail = true;
+                cat_copy(n1.title, sizeof(n1.title), "Artist One");
+                cat_copy(n1.key, sizeof(n1.key), "art_1");
+                cat_copy(n1.kind, sizeof(n1.kind), "artist");
+                n2.is_detail = true;
+                cat_copy(n2.title, sizeof(n2.title), "Album One");
+                cat_copy(n2.key, sizeof(n2.key), "alb_1");
+                cat_copy(n2.kind, sizeof(n2.kind), "album");
+                bool nav_ok = mzt_ext_nav_push(ui, &n1) && mzt_ext_nav_push(ui, &n2) && ui->ext_nav_count == 2;
+                syn_u->ext_in_detail = true;
+                syn_u->ext_detail_root = items[0];
+                nav_ok = nav_ok && mzt_ui_build_frame(ui, width, height, syn_u, rnd, &uf);
+                bool saw_bc = false;
+                for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
+                    if (ui->ext_hits[hi].kind == MZT_EXT_HIT_BREADCRUMB) saw_bc = true;
+                }
+                send_key_ev(ui, ipc, SDLK_LEFT, SDL_KMOD_ALT);
+                bool popped_1 = (ui->ext_nav_count == 1);
+                send_key_ev(ui, ipc, SDLK_LEFT, SDL_KMOD_ALT);
+                bool popped_0 = (ui->ext_nav_count == 0);
+                nav_ok = nav_ok && saw_bc && popped_1 && popped_0;
+
+                uncapped_ok = build1 && all_7_dests && has_vp && has_scroll_range && scrolled_ok && ctx_ok && nav_ok;
+            }
+        }
+        if (secs != NULL) {
+            for (int s = 0; s < 5; ++s) free(secs[s].row_indices);
+        }
+        free(acts);
+        free(accts);
+        free(items);
+        free(secs);
+        free(dests);
+        free(exts);
+        free(syn_u);
+        if (!uncapped_ok) {
+            fprintf(stderr, "smoke-layout: ext_uncapped_scroll_ok failed\n");
+            return false;
+        }
+    }
+
+    /* 31. Slice 4: Verify Extensions Manager, Passphrase Vault, Interactive Sign-In, & Secret Scrubbing */
+    {
+        mzt_ipc *mgr_ipc = mzt_ipc_create();
+        mzt_ipc_state *syn_mgr = (mzt_ipc_state *)calloc(1U, sizeof(*syn_mgr));
+        mzt_ext_info *exts = (mzt_ext_info *)calloc(2U, sizeof(*exts));
+        mzt_ext_conn *conns = (mzt_ext_conn *)calloc(1U, sizeof(*conns));
+        bool mgr_ok = (mgr_ipc != NULL && syn_mgr != NULL && exts != NULL && conns != NULL);
+        if (mgr_ok) {
+            mzt_ipc_load_demo_fixture(mgr_ipc);
+            const mzt_ipc_state *mst = mzt_ipc_get_state(mgr_ipc);
+
+            /* Exercise demo Vault & Sign-In IPC transitions directly */
+            bool demo_ipc_ok =
+                mzt_ipc_ext_vault_select_backend(mgr_ipc, "passphrase") &&
+                strcmp(mst->ext_vault.backend, "passphrase") == 0 &&
+                !mst->ext_vault.unlocked &&
+                mzt_ipc_ext_vault_open(mgr_ipc, true, "demo-vault-pass") &&
+                mst->ext_vault.unlocked && mst->ext_vault.exists &&
+                mzt_ipc_ext_vault_lock(mgr_ipc) && !mst->ext_vault.unlocked &&
+                mzt_ipc_ext_vault_select_backend(mgr_ipc, "memory") && !mst->ext_vault.persistent &&
+                mzt_ipc_ext_signin_begin(mgr_ipc, "youtube-music", "default", 1, NULL) &&
+                mst->ext_signin.active &&
+                strcmp(mst->ext_signin.stage, "device_code") == 0 &&
+                mst->ext_signin.user_code[0] != '\0' &&
+                mzt_ipc_ext_signin_launch(mgr_ipc, "youtube-music", mst->ext_signin.owner, mst->ext_signin.ticket);
+            char launch_url[256] = "";
+            mzt_ipc_ext_signin_take_launch_url(mgr_ipc, launch_url, sizeof(launch_url));
+            demo_ipc_ok = demo_ipc_ok && (launch_url[0] != '\0') &&
+                          mzt_ipc_ext_signin_cancel(mgr_ipc, "youtube-music", mst->ext_signin.owner) &&
+                          !mst->ext_signin.active &&
+                          mzt_ipc_ext_set_online_checks(mgr_ipc, false) && !mst->ext_online_checks &&
+                          mzt_ipc_ext_set_online_checks(mgr_ipc, true) && mst->ext_online_checks;
+
+            /* Build full Extensions Manager + Vault + Sign-In sheet frame */
+            syn_mgr->conn = MZT_CONN_CONNECTED;
+            syn_mgr->extensions_loaded = true;
+            syn_mgr->ext_online_checks = true;
+            syn_mgr->ext_storage_ready = true;
+            syn_mgr->extensions = exts;
+            syn_mgr->extension_count = 2U;
+            syn_mgr->extension_cap = 2U;
+
+            cat_copy(exts[0].id, sizeof(exts[0].id), "youtube-music");
+            cat_copy(exts[0].name, sizeof(exts[0].name), "YouTube Music");
+            cat_copy(exts[0].version, sizeof(exts[0].version), "0.4.0");
+            cat_copy(exts[0].latest_version, sizeof(exts[0].latest_version), "0.4.1");
+            cat_copy(exts[0].state, sizeof(exts[0].state), "needs-sign-in");
+            exts[0].enabled = true;
+            exts[0].can_invoke_actions = true;
+            exts[0].has_can_invoke_actions = true;
+            exts[0].has_catalogue = true;
+            exts[0].update_available = true;
+            exts[0].auto_update = true;
+            cat_copy(conns[0].connection, sizeof(conns[0].connection), "primary");
+            cat_copy(conns[0].account_label, sizeof(conns[0].account_label), "Studio Account");
+            conns[0].generation = 1;
+            conns[0].connected = true;
+            exts[0].connections = conns;
+            exts[0].connection_count = 1;
+            exts[0].connection_cap = 1;
+
+            cat_copy(exts[1].id, sizeof(exts[1].id), "bandcamp");
+            cat_copy(exts[1].name, sizeof(exts[1].name), "Bandcamp");
+            cat_copy(exts[1].version, sizeof(exts[1].version), "0.1.0");
+            cat_copy(exts[1].state, sizeof(exts[1].state), "disabled");
+            exts[1].enabled = false;
+            exts[1].has_can_invoke_actions = true;
+
+            cat_copy(syn_mgr->ext_vault.backend, sizeof(syn_mgr->ext_vault.backend), "passphrase");
+            cat_copy(syn_mgr->ext_vault.state, sizeof(syn_mgr->ext_vault.state), "locked");
+            cat_copy(syn_mgr->ext_vault.description, sizeof(syn_mgr->ext_vault.description), "The passphrase vault is locked.");
+            syn_mgr->ext_vault.persistent = true;
+            syn_mgr->ext_vault.exists = true;
+            syn_mgr->ext_vault.unlocked = false;
+            syn_mgr->ext_vault.loaded = true;
+
+            syn_mgr->ext_signin.active = true;
+            syn_mgr->ext_signin.can_launch = true;
+            cat_copy(syn_mgr->ext_signin.extension_id, sizeof(syn_mgr->ext_signin.extension_id), "youtube-music");
+            cat_copy(syn_mgr->ext_signin.stage, sizeof(syn_mgr->ext_signin.stage), "device_code");
+            cat_copy(syn_mgr->ext_signin.title, sizeof(syn_mgr->ext_signin.title), "Sign in to YouTube Music");
+            cat_copy(syn_mgr->ext_signin.message, sizeof(syn_mgr->ext_signin.message), "Enter this code in your browser.");
+            cat_copy(syn_mgr->ext_signin.user_code, sizeof(syn_mgr->ext_signin.user_code), "WXYZ-1234");
+            cat_copy(syn_mgr->ext_signin.verification_uri, sizeof(syn_mgr->ext_signin.verification_uri),
+                     "https://example.invalid/device");
+
+            mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, NULL);
+            ui->ext_mgr_selected = 0;
+            bool sh_build_ok = mzt_ui_build_frame(ui, width, height, syn_mgr, rnd, &uf) &&
+                               mzt_renderer_draw(rnd, &uf, false, true) &&
+                               ui->has_sheet_gframe &&
+                               !buf_contains_bytes(ui->text_arena, ui->text_used, "\xE2\x80\x94");
+            mzt_ui_post_draw_scrub(ui);
+
+            gishur_box b_vp = {0}, b_vu = {0}, b_pw = {0};
+            bool sh_nodes_ok = mzt_find_box(&ui->last_sheet_gframe, ID_SH_VAULT_PASS, &b_vp) &&
+                               mzt_find_box(&ui->last_sheet_gframe, ID_SH_VAULT_UNLOCK, &b_vu) &&
+                               mzt_find_box(&ui->last_sheet_gframe, ID_SH_PW_FIELD, &b_pw);
+            bool saw_toggle = false, saw_signin = false, saw_copy = false, saw_launch = false, saw_conn_rm = false;
+            for (int mi = 0; mi < ui->ext_mgr_hit_count; ++mi) {
+                if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_EXT_TOGGLE) saw_toggle = true;
+                if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_EXT_SIGNIN) saw_signin = true;
+                if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_SIGNIN_COPY) saw_copy = true;
+                if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_SIGNIN_LAUNCH) saw_launch = true;
+                if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_CONN_REMOVE) saw_conn_rm = true;
+            }
+
+            /* Click Passphrase backend, type secret, click Unlock Vault -> vault unlocks & secret scrubbed */
+            bool click_ok = false;
+            if (sh_nodes_ok) {
+                send_mouse_btn_ev(ui, mgr_ipc, true, SDL_BUTTON_LEFT, b_vp.x + 8.0f, b_vp.y + 8.0f, 1);
+                send_mouse_btn_ev(ui, mgr_ipc, true, SDL_BUTTON_LEFT, b_pw.x + 8.0f, b_pw.y + 8.0f, 1);
+                send_text_ev(ui, mgr_ipc, "vault-secret-7788");
+                send_mouse_btn_ev(ui, mgr_ipc, true, SDL_BUTTON_LEFT, b_vu.x + 8.0f, b_vu.y + 8.0f, 1);
+                bool unlocked_scrubbed = mst->ext_vault.unlocked && mzt_backing_buffer_is_zeroed(ui);
+
+                /* Type another secret and press Esc -> sheet closes & backing buffer zeroed */
+                send_mouse_btn_ev(ui, mgr_ipc, true, SDL_BUTTON_LEFT, b_pw.x + 8.0f, b_pw.y + 8.0f, 1);
+                send_text_ev(ui, mgr_ipc, "close-secret-9900");
+                send_key_ev(ui, mgr_ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+                bool closed_scrubbed = (ui->active_sheet == MZT_SHEET_NONE) && mzt_backing_buffer_is_zeroed(ui);
+                click_ok = unlocked_scrubbed && closed_scrubbed;
+            }
+
+            mgr_ok = demo_ipc_ok && sh_build_ok && sh_nodes_ok &&
+                     saw_toggle && saw_signin && saw_copy && saw_launch && saw_conn_rm && click_ok;
+        }
+        mzt_ui_set_sheet(ui, MZT_SHEET_NONE, NULL);
+        mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+        (void)mzt_ui_build_frame(ui, width, height, st, rnd, &uf);
+        free(conns);
+        free(exts);
+        free(syn_mgr);
+        mzt_ipc_destroy(mgr_ipc);
+        if (!mgr_ok) {
+            fprintf(stderr, "smoke-layout: ext_manager_vault_signin_ok failed\n");
+            return false;
+        }
+    }
+
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
            "\"themes_verified\":[\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
            "\"pane_toggles_ok\":true,\"tab_reorder_ok\":true,\"column_toggles_ok\":true,"
@@ -2358,6 +2785,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"overlay_hover_guard_ok\":true,\"multiselect_nav_seek_groupby_ok\":true,"
            "\"p6_text_input_ok\":true,\"search_fuzzy_spans_ok\":true,"
            "\"text_prompt_modals_ok\":true,\"multiscript_thai_ok\":true,"
+           "\"ext_lazy_stopped_ok\":true,\"ext_uncapped_scroll_ok\":true,\"ext_manager_vault_signin_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
            save_path);
     fflush(stdout);

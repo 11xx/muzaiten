@@ -646,6 +646,11 @@ ExtensionSecrets::~ExtensionSecrets() { stop(); }
 
 ExtensionSecretStatus ExtensionSecrets::status() const { return d->status; }
 ExtensionSecrets::VaultState ExtensionSecrets::vaultState() const { return d->vaultState; }
+bool ExtensionSecrets::vaultExists() const
+{
+    if (d->stores.vault) return true;
+    return QFileInfo::exists(QDir(d->stores.stateRoot).filePath(QStringLiteral("extension-credentials/vault")));
+}
 bool ExtensionSecrets::idle() const { return !d->running && d->pending.isEmpty(); }
 
 void ExtensionSecrets::selectBackend(Backend backend)

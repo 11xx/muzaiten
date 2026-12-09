@@ -18,7 +18,9 @@
 #include "domain/DomainCommands.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionArtwork.h"
+#include "extensions/ExtensionAuth.h"
 #include "extensions/ExtensionHost.h"
+#include "extensions/ExtensionSecrets.h"
 #include "fs/FilePublish.h"
 #include "fs/LinkRoot.h"
 #include "playback/PlaybackBackend.h"
@@ -54,6 +56,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <utility>
@@ -479,6 +482,7 @@ QJsonObject catalogueResultToJson(const QUuid &routeId, quint64 serial, const Ex
         out.insert(QStringLiteral("items"), items);
         out.insert(QStringLiteral("next_cursor"),
                    page->next.isNull() ? QString{} : page->next.toString(QUuid::WithoutBraces));
+        out.insert(QStringLiteral("has_more"), !page->next.isNull());
         if (page->totalCount) out.insert(QStringLiteral("total_count"), *page->totalCount);
         else out.insert(QStringLiteral("total_count"), QJsonValue::Null);
     } else if (const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&res.content)) {
@@ -489,11 +493,338 @@ QJsonObject catalogueResultToJson(const QUuid &routeId, quint64 serial, const Ex
         out.insert(QStringLiteral("items"), items);
         out.insert(QStringLiteral("next_cursor"),
                    res.detailNext.isNull() ? QString{} : res.detailNext.toString(QUuid::WithoutBraces));
+        out.insert(QStringLiteral("has_more"), !res.detailNext.isNull());
         if (res.detailTotalCount) out.insert(QStringLiteral("total_count"), *res.detailTotalCount);
         else out.insert(QStringLiteral("total_count"), QJsonValue::Null);
         out.insert(QStringLiteral("detail_dynamic"), res.detailDynamic);
     }
     return out;
+}
+
+void wipeQString(QString &text)
+{
+    if (!text.isEmpty()) {
+        auto *ptr = reinterpret_cast<volatile unsigned char *>(text.data());
+        const qsizetype byteCount = text.size() * static_cast<qsizetype>(sizeof(QChar));
+        for (qsizetype i = 0; i < byteCount; ++i) {
+            ptr[i] = 0;
+        }
+        std::atomic_signal_fence(std::memory_order_seq_cst);
+    }
+    text.clear();
+}
+
+QString extensionIdFromArgs(const QJsonObject &args)
+{
+    QString id = args.value(QStringLiteral("id")).toString().trimmed();
+    if (id.isEmpty()) {
+        id = args.value(QStringLiteral("extension_id")).toString().trimmed();
+    }
+    return id;
+}
+
+QString signInStateName(ExtensionSignIn::State state, bool hasSession)
+{
+    using enum ExtensionSignIn::State;
+    if (!hasSession && state == Unavailable) {
+        return QStringLiteral("idle");
+    }
+    switch (state) {
+    case Pending: return QStringLiteral("pending");
+    case Finished: return QStringLiteral("finished");
+    case Cancelled: return QStringLiteral("cancelled");
+    case TimedOut: return QStringLiteral("timed_out");
+    case Unavailable: return QStringLiteral("unavailable");
+    case Failed: return QStringLiteral("failed");
+    case Invalidated: return QStringLiteral("invalidated");
+    }
+    return QStringLiteral("unavailable");
+}
+
+QString signInStateMessage(ExtensionSignIn::State state, bool hasSession)
+{
+    using enum ExtensionSignIn::State;
+    if (!hasSession && state == Unavailable) {
+        return {};
+    }
+    switch (state) {
+    case Pending: return QStringLiteral("Waiting for the extension's sign-in request.");
+    case Finished: return QStringLiteral("Sign-in interaction finished. Checking account readiness.");
+    case Cancelled: return QStringLiteral("Sign-in cancelled.");
+    case TimedOut: return QStringLiteral("Sign-in timed out.");
+    case Unavailable: return QStringLiteral("Native sign-in is unavailable for this connection.");
+    case Failed: return QStringLiteral("The extension could not complete sign-in.");
+    case Invalidated: return QStringLiteral("Sign-in ended because the extension or connection changed.");
+    }
+    return {};
+}
+
+QJsonObject serializeSignInView(const QString &extensionId, const ExtensionSignIn::View &view, bool hasSession)
+{
+    using namespace ExtensionSignIn;
+    const bool active = view.state == State::Pending;
+    const bool done = hasSession && view.state != State::Pending;
+    const bool succeeded = view.state == State::Finished;
+    const QString stateStr = signInStateName(view.state, hasSession);
+    QString stage = stateStr;
+    QString statusText = signInStateMessage(view.state, hasSession);
+    QString errorText;
+    if (hasSession && (view.state == State::TimedOut || view.state == State::Unavailable
+                       || view.state == State::Failed || view.state == State::Invalidated)) {
+        errorText = statusText;
+    }
+
+    QString message = statusText;
+    QString ticket;
+    bool waiting = false;
+    QString promptKind;
+    QString actionLabel;
+    QString promptLabel;
+    bool promptSecret = false;
+    QString inputKind;
+    bool canAnswer = false;
+    bool canLaunch = false;
+    QString launchUrl;
+    QString verificationUri;
+    QString userCode;
+    QJsonArray choicesArr;
+    QJsonArray fieldsArr;
+
+    if (active && !view.prompt) {
+        stage = QStringLiteral("waiting");
+    } else if (view.prompt) {
+        const Prompt &prompt = *view.prompt;
+        ticket = prompt.ticket;
+        waiting = prompt.waiting;
+        if (!prompt.purpose.isEmpty()) {
+            message = prompt.purpose;
+        }
+        if (std::holds_alternative<Confirm>(prompt.form)) {
+            stage = QStringLiteral("confirm");
+            promptKind = QStringLiteral("confirm");
+            actionLabel = QStringLiteral("Confirm");
+            promptLabel = QStringLiteral("Confirm");
+            statusText = message;
+            canAnswer = true;
+        } else if (const auto *choose = std::get_if<Choose>(&prompt.form)) {
+            stage = QStringLiteral("choose");
+            promptKind = QStringLiteral("choose");
+            actionLabel = QStringLiteral("Continue");
+            promptLabel = QStringLiteral("Choose an option");
+            statusText = message;
+            canAnswer = true;
+            for (const auto &opt : choose->options) {
+                choicesArr.append(QJsonObject{
+                    {QStringLiteral("id"), opt.id},
+                    {QStringLiteral("label"), opt.label},
+                });
+            }
+            fieldsArr.append(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("value")},
+                {QStringLiteral("label"), promptLabel},
+                {QStringLiteral("kind"), QStringLiteral("choice")},
+                {QStringLiteral("masked"), false},
+                {QStringLiteral("required"), true},
+                {QStringLiteral("options"), choicesArr},
+            });
+        } else if (const auto *open = std::get_if<OpenUrl>(&prompt.form)) {
+            stage = QStringLiteral("open_url");
+            promptKind = QStringLiteral("open_url");
+            actionLabel = QStringLiteral("Open browser");
+            promptLabel = QStringLiteral("Browser sign-in");
+            launchUrl = open->url.toString(QUrl::FullyEncoded);
+            verificationUri = launchUrl;
+            statusText = QStringLiteral("Open %1 in the browser?").arg(open->url.authority());
+            canLaunch = true;
+        } else if (std::holds_alternative<Loopback>(prompt.form)) {
+            stage = prompt.waiting ? QStringLiteral("loopback_waiting") : QStringLiteral("loopback");
+            promptKind = QStringLiteral("loopback_wait");
+            actionLabel = QStringLiteral("Wait for callback");
+            promptLabel = QStringLiteral("Browser callback");
+            statusText = prompt.waiting ? QStringLiteral("Waiting for the browser callback.") : message;
+            canAnswer = !prompt.waiting;
+        } else if (const auto *device = std::get_if<DeviceCode>(&prompt.form)) {
+            stage = QStringLiteral("device_code");
+            promptKind = QStringLiteral("device_code");
+            actionLabel = QStringLiteral("Open browser");
+            promptLabel = QStringLiteral("Device code");
+            launchUrl = device->url.toString(QUrl::FullyEncoded);
+            verificationUri = launchUrl;
+            userCode = device->code;
+            statusText = QStringLiteral("Copy or note this code before opening the browser.");
+            canLaunch = true;
+        } else if (const auto *masked = std::get_if<MaskedInput>(&prompt.form)) {
+            stage = QStringLiteral("masked_input");
+            promptKind = QStringLiteral("masked_input");
+            actionLabel = QStringLiteral("Submit");
+            inputKind = masked->credential;
+            promptLabel = masked->credential == QLatin1String("password")
+                ? QStringLiteral("Password")
+                : (masked->credential == QLatin1String("token")
+                    ? QStringLiteral("Access token")
+                    : QStringLiteral("One-time code"));
+            promptSecret = true;
+            statusText = message;
+            canAnswer = true;
+            fieldsArr.append(QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("value")},
+                {QStringLiteral("label"), promptLabel},
+                {QStringLiteral("kind"), inputKind},
+                {QStringLiteral("masked"), true},
+                {QStringLiteral("required"), true},
+                {QStringLiteral("max_bytes"), 1024},
+            });
+        }
+    }
+
+    const QString title = view.extensionName.isEmpty()
+        ? QStringLiteral("Sign in")
+        : QStringLiteral("Sign in to %1").arg(view.extensionName);
+
+    return {
+        {QStringLiteral("extension_id"), extensionId},
+        {QStringLiteral("extension_name"), view.extensionName},
+        {QStringLiteral("connection_id"), view.connectionId},
+        {QStringLiteral("active"), active},
+        {QStringLiteral("state"), stateStr},
+        {QStringLiteral("stage"), stage},
+        {QStringLiteral("title"), title},
+        {QStringLiteral("message"), message},
+        {QStringLiteral("status_text"), statusText},
+        {QStringLiteral("error"), errorText},
+        {QStringLiteral("done"), done},
+        {QStringLiteral("succeeded"), succeeded},
+        {QStringLiteral("ticket"), ticket},
+        {QStringLiteral("waiting"), waiting},
+        {QStringLiteral("prompt_kind"), promptKind},
+        {QStringLiteral("action_label"), actionLabel},
+        {QStringLiteral("prompt_label"), promptLabel},
+        {QStringLiteral("prompt_secret"), promptSecret},
+        {QStringLiteral("input_kind"), inputKind},
+        {QStringLiteral("can_answer"), canAnswer},
+        {QStringLiteral("can_launch"), canLaunch},
+        {QStringLiteral("can_cancel"), active},
+        {QStringLiteral("launch_url"), launchUrl},
+        {QStringLiteral("verification_uri"), verificationUri},
+        {QStringLiteral("user_code"), userCode},
+        {QStringLiteral("choices"), choicesArr},
+        {QStringLiteral("fields"), fieldsArr},
+    };
+}
+
+QString vaultBackendRpcName(ExtensionSecretBackend backend)
+{
+    switch (backend) {
+    case ExtensionSecretBackend::Keyring: return QStringLiteral("keyring");
+    case ExtensionSecretBackend::SessionMemory: return QStringLiteral("memory");
+    case ExtensionSecretBackend::Passphrase: return QStringLiteral("passphrase");
+    }
+    return QStringLiteral("keyring");
+}
+
+QString vaultBackendDisplayName(ExtensionSecretBackend backend)
+{
+    switch (backend) {
+    case ExtensionSecretBackend::Keyring: return QStringLiteral("OS keyring");
+    case ExtensionSecretBackend::SessionMemory: return QStringLiteral("Memory for this session");
+    case ExtensionSecretBackend::Passphrase: return QStringLiteral("Passphrase vault");
+    }
+    return QStringLiteral("OS keyring");
+}
+
+std::optional<ExtensionSecretBackend> parseVaultBackend(const QString &name)
+{
+    const QString lower = name.trimmed().toLower();
+    if (lower == QLatin1String("keyring")) return ExtensionSecretBackend::Keyring;
+    if (lower == QLatin1String("passphrase")) return ExtensionSecretBackend::Passphrase;
+    if (lower == QLatin1String("memory") || lower == QLatin1String("session-memory")
+        || lower == QLatin1String("session_memory")) {
+        return ExtensionSecretBackend::SessionMemory;
+    }
+    return std::nullopt;
+}
+
+QString vaultResultName(ExtensionSecrets::Result result)
+{
+    using R = ExtensionSecrets::Result;
+    switch (result) {
+    case R::Ok: return QStringLiteral("ok");
+    case R::Missing: return QStringLiteral("missing");
+    case R::Locked: return QStringLiteral("locked");
+    case R::Denied: return QStringLiteral("denied");
+    case R::Unavailable: return QStringLiteral("unavailable");
+    case R::Busy: return QStringLiteral("busy");
+    case R::Cancelled: return QStringLiteral("cancelled");
+    case R::ReadOnly: return QStringLiteral("read_only");
+    case R::Damaged: return QStringLiteral("damaged");
+    case R::Unsupported: return QStringLiteral("unsupported");
+    case R::AuthenticationFailed: return QStringLiteral("authentication_failed");
+    case R::InvalidPassphrase: return QStringLiteral("invalid_passphrase");
+    case R::WrongProfile: return QStringLiteral("wrong_profile");
+    case R::Conflict: return QStringLiteral("conflict");
+    case R::VolatileDestination: return QStringLiteral("volatile_destination");
+    }
+    return QStringLiteral("unavailable");
+}
+
+QString vaultStorageDescription(ExtensionSecretStatus status)
+{
+    if (status.backend == ExtensionSecretBackend::SessionMemory) {
+        return QStringLiteral("Stored in memory for this session only.");
+    }
+    switch (status.health) {
+    case ExtensionSecretHealth::Unchecked:
+    case ExtensionSecretHealth::Ready:
+        return QStringLiteral("Managed automatically by your desktop OS keyring.");
+    case ExtensionSecretHealth::Locked:
+        return QStringLiteral("The OS keyring is locked. Unlock it in your desktop and retry.");
+    case ExtensionSecretHealth::Denied:
+        return QStringLiteral("The OS keyring denied access.");
+    default:
+        return QStringLiteral("OS keyring unavailable. Switch to Passphrase vault or Memory for this session.");
+    }
+}
+
+QString vaultStateDescription(ExtensionSecrets::VaultState vault, ExtensionSecretBackend backend, bool vaultExists)
+{
+    using R = ExtensionSecrets::Result;
+    if (vault.opening) {
+        return QStringLiteral("Checking passphrase vault...");
+    }
+    if (backend != ExtensionSecretBackend::Passphrase) {
+        if (vault.unlocked) {
+            return QStringLiteral("Passphrase vault unlocked (not active while %1 is selected).")
+                .arg(vaultBackendDisplayName(backend));
+        }
+        if (vault.result == R::Ok || vault.result == R::Missing || vault.result == R::Locked) {
+            return QStringLiteral("Passphrase vault is optional. Use it only if your desktop has no OS keyring or you want to copy credentials.");
+        }
+    }
+    switch (vault.result) {
+    case R::Ok:
+    case R::Missing:
+        if (vault.unlocked) return QStringLiteral("Passphrase vault unlocked.");
+        return QStringLiteral("Create a passphrase vault for this profile.");
+    case R::Locked:
+        return vaultExists
+            ? QStringLiteral("The passphrase vault is locked.")
+            : QStringLiteral("Create a passphrase vault for this profile.");
+    case R::Denied: return QStringLiteral("Check the passphrase vault's file permissions.");
+    case R::VolatileDestination:
+    case R::Unavailable: return QStringLiteral("The passphrase vault is unavailable.");
+    case R::ReadOnly: return QStringLiteral("The passphrase vault is read-only.");
+    case R::Damaged: return QStringLiteral("The passphrase vault is damaged.");
+    case R::Unsupported: return QStringLiteral("This passphrase vault format or KDF is unsupported.");
+    case R::WrongProfile: return QStringLiteral("The passphrase vault belongs to a different profile.");
+    case R::AuthenticationFailed:
+        return QStringLiteral("The passphrase did not authenticate this vault. Check the passphrase and try again.");
+    case R::InvalidPassphrase:
+        return QStringLiteral("Enter 1 to 1,024 UTF-8 bytes of valid single-line text.");
+    case R::Conflict: return QStringLiteral("A passphrase vault already exists. Use Unlock vault.");
+    case R::Busy: return QStringLiteral("Credential storage is busy. Try again.");
+    case R::Cancelled: return QStringLiteral("The vault operation was cancelled.");
+    }
+    return QStringLiteral("The passphrase vault is unavailable.");
 }
 
 QJsonObject albumToJson(const Album &album, const QString &representativePath)
@@ -894,6 +1225,7 @@ RuntimeIpcV2::RuntimeIpcV2(AppCore &core, QObject *parent)
 RuntimeIpcV2::~RuntimeIpcV2()
 {
     m_shuttingDown = true;
+    cancelAllSignIns();
     closeAllCatalogueRoutes();
     if (m_searchWorker != nullptr) {
         m_searchWorker->supersedeBuild();
@@ -924,6 +1256,8 @@ QJsonArray RuntimeIpcV2::v2Capabilities()
         QStringLiteral("scrobble"),
         QStringLiteral("ratings"),
         QStringLiteral("extensions-catalogue"),
+        QStringLiteral("extensions-signin"),
+        QStringLiteral("extensions-vault"),
         QStringLiteral("radio"),
         QStringLiteral("timebase"),
     };
@@ -1158,6 +1492,13 @@ void RuntimeIpcV2::wireSignals()
         connect(m_core.m_extensions, &ExtensionHost::extensionsChanged, this, [this] {
             publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("extensions")});
         });
+        connect(m_core.m_extensions, &ExtensionHost::signInChanged, this, [this](const QString &extensionId) {
+            publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("signin")},
+                               {{QStringLiteral("extension_id"), extensionId}});
+        });
+        connect(m_core.m_extensions, &ExtensionHost::secretVaultChanged, this, [this] {
+            publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("vault")});
+        });
         connect(m_core.m_extensions, &ExtensionHost::serviceRoutingChanged, this,
                 [this](std::shared_ptr<const ServiceRoutingTable> routing) {
                     if (m_libraryReader != nullptr) {
@@ -1263,6 +1604,7 @@ void RuntimeIpcV2::beginShutdown(std::function<void()> done)
         return;
     }
     m_shuttingDown = true;
+    cancelAllSignIns();
     closeAllCatalogueRoutes();
     m_pendingSearchQueries.clear();
     m_pendingArtwork.clear();
@@ -1628,6 +1970,17 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("extension-catalogue-direct-action")) return handleExtensionCatalogueDirectAction(args);
     if (command == QLatin1String("extension-accounts-list")) return handleExtensionAccountsList(args);
     if (command == QLatin1String("extension-account-switch")) return handleExtensionAccountSwitch(args);
+
+    // Extension Sign-In & Secret Vault
+    if (command == QLatin1String("extension-signin-begin")) return handleExtensionSignInBegin(args);
+    if (command == QLatin1String("extension-signin-view")) return handleExtensionSignInView(args);
+    if (command == QLatin1String("extension-signin-answer")) return handleExtensionSignInAnswer(args);
+    if (command == QLatin1String("extension-signin-launch")) return handleExtensionSignInLaunch(args);
+    if (command == QLatin1String("extension-signin-cancel")) return handleExtensionSignInCancel(args);
+    if (command == QLatin1String("extension-vault-status")) return handleExtensionVaultStatus();
+    if (command == QLatin1String("extension-vault-select-backend")) return handleExtensionVaultSelectBackend(args);
+    if (command == QLatin1String("extension-vault-open")) return handleExtensionVaultOpen(args);
+    if (command == QLatin1String("extension-vault-lock")) return handleExtensionVaultLock();
 
     // Radio
     if (command == QLatin1String("radio-status")) return handleRadioStatus();
@@ -5311,6 +5664,7 @@ QJsonObject RuntimeIpcV2::handleTrackFlagsSet(const QJsonObject &args)
 void RuntimeIpcV2::onClientDisconnected(quint64 clientId)
 {
     if (clientId == 0) return;
+    cancelClientSignIns(clientId);
     QVector<QUuid> toClose;
     for (auto it = m_catalogueRoutes.cbegin(); it != m_catalogueRoutes.cend(); ++it) {
         if (it.value().clientId == clientId) toClose.push_back(it.key());
@@ -5415,11 +5769,22 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
             route.lastDetailSerial = update.serial;
             route.lastDetailResult = *update.reply.value;
         }
+        if (!route.queuedBeforeSession.isEmpty() && m_core.m_extensions != nullptr) {
+            auto queued = std::exchange(route.queuedBeforeSession, {});
+            for (auto &q : queued) {
+                if (!m_catalogueRoutes.contains(update.route)) break;
+                m_core.m_extensions->queryCatalogueRoute(update.route, q.serial, std::move(q.query), q.accountPin);
+            }
+            it = m_catalogueRoutes.find(update.route);
+            if (it == m_catalogueRoutes.end()) return;
+        }
     }
 
-    for (qsizetype i = 0; i < route.pending.size(); ++i) {
-        if (route.pending.at(i).serial != update.serial) continue;
-        auto pending = route.pending.takeAt(i);
+    CatalogueRouteState &activeRoute = it.value();
+
+    for (qsizetype i = 0; i < activeRoute.pending.size(); ++i) {
+        if (activeRoute.pending.at(i).serial != update.serial) continue;
+        auto pending = activeRoute.pending.takeAt(i);
         if (!pending.reply) return;
         if (update.reply.ok() && update.reply.value) {
             pending.reply(catalogueResultToJson(update.route, update.serial, *update.reply.value));
@@ -5431,8 +5796,8 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
         return;
     }
 
-    if (update.serial == route.initialSerial && !route.initialConsumed) {
-        route.cachedInitialUpdate = update;
+    if (update.serial == activeRoute.initialSerial && !activeRoute.initialConsumed) {
+        activeRoute.cachedInitialUpdate = update;
     }
 }
 
@@ -5528,7 +5893,11 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueBrowse(const QJsonObject &args
     route.pending.push_back({serial, /*isDetail=*/false, std::move(reply)});
     if (destination != route.destination && cursor.isNull()) {
         route.destination = destination;
+        route.lastSession.reset();
+        route.queuedBeforeSession.clear();
         m_core.m_extensions->openCatalogueRoute(routeId, serial, route.extensionId, destination);
+    } else if (!route.lastSession) {
+        route.queuedBeforeSession.push_back({serial, ExtensionCatalogue::Browse{destination, cursor}, accountPin});
     } else {
         m_core.m_extensions->queryCatalogueRoute(routeId, serial, ExtensionCatalogue::Browse{destination, cursor}, accountPin);
     }
@@ -5558,7 +5927,11 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueSearch(const QJsonObject &args
     route.cachedInitialUpdate.reset();
     const quint64 serial = ++route.nextSerial;
     route.pending.push_back({serial, /*isDetail=*/false, std::move(reply)});
-    m_core.m_extensions->queryCatalogueRoute(routeId, serial, ExtensionCatalogue::Search{query, cursor}, accountPin);
+    if (!route.lastSession) {
+        route.queuedBeforeSession.push_back({serial, ExtensionCatalogue::Search{query, cursor}, accountPin});
+    } else {
+        m_core.m_extensions->queryCatalogueRoute(routeId, serial, ExtensionCatalogue::Search{query, cursor}, accountPin);
+    }
     return {};
 }
 
@@ -5591,8 +5964,12 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDetail(const QJsonObject &args
     CatalogueRouteState &route = it.value();
     const quint64 serial = ++route.nextSerial;
     route.pending.push_back({serial, /*isDetail=*/true, std::move(reply)});
-    m_core.m_extensions->queryCatalogueRoute(
-        routeId, serial, ExtensionCatalogue::Detail{{service, item, key}, *kind, cursor, limit}, accountPin);
+    ExtensionCatalogue::Detail detailQuery{{service, item, key}, *kind, cursor, limit};
+    if (!route.lastSession) {
+        route.queuedBeforeSession.push_back({serial, std::move(detailQuery), accountPin});
+    } else {
+        m_core.m_extensions->queryCatalogueRoute(routeId, serial, std::move(detailQuery), accountPin);
+    }
     return {};
 }
 
@@ -5697,7 +6074,11 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDirectAction(const QJsonObject
         : m_core.m_player->queueRevision();
 
     const auto &cachedResult = detail ? it->lastDetailResult : it->lastPageResult;
-    if (args.contains(QStringLiteral("rows")) && args.value(QStringLiteral("rows")).isArray() && cachedResult) {
+    if (args.value(QStringLiteral("detail_root")).toBool(false) && detail && cachedResult) {
+        if (const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&cachedResult->content)) {
+            sel.items.push_back(ExtensionCatalogue::DirectActionItem::fromItem(*rootItem, std::nullopt));
+        }
+    } else if (args.contains(QStringLiteral("rows")) && args.value(QStringLiteral("rows")).isArray() && cachedResult) {
         const QVector<ExtensionCatalogue::Item> *sourceItems = nullptr;
         if (detail) {
             sourceItems = &cachedResult->detailItems;
@@ -5723,6 +6104,23 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDirectAction(const QJsonObject
             };
             if (obj.contains(QStringLiteral("row"))) item.row = obj.value(QStringLiteral("row")).toInt();
             sel.items.push_back(std::move(item));
+        }
+    }
+
+    if (sel.action == QLatin1String("play_now") && args.value(QStringLiteral("with_continuation")).toBool(true) && cachedResult) {
+        if (detail && !cachedResult->detailNext.isNull()) {
+            if (const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&cachedResult->content)) {
+                sel.continuationDetailRef = rootItem->source.ref;
+                sel.continuationDetailKind = rootItem->kind;
+                sel.continuationNext = cachedResult->detailNext;
+                sel.continuationDynamic = cachedResult->detailDynamic;
+            }
+        } else if (!detail) {
+            if (const auto *page = std::get_if<ExtensionCatalogue::Page>(&cachedResult->content); page && !page->next.isNull()) {
+                sel.continuationDestination = it->destination;
+                sel.continuationNext = page->next;
+                sel.continuationDynamic = true;
+            }
         }
     }
 
@@ -5802,6 +6200,355 @@ QJsonObject RuntimeIpcV2::handleExtensionAccountSwitch(const QJsonObject &args)
             });
         });
     return {};
+}
+
+// ============================================================================
+// 9b. Extension Sign-In & Secret Vault
+// ============================================================================
+
+void RuntimeIpcV2::cancelClientSignIns(quint64 clientId)
+{
+    if (clientId == 0) return;
+    QVector<QPair<quint64, QString>> keys;
+    for (auto it = m_clientSignInOwners.cbegin(); it != m_clientSignInOwners.cend(); ++it) {
+        if (it.key().first == clientId) {
+            keys.push_back(it.key());
+        }
+    }
+    for (const auto &key : keys) {
+        const QString owner = m_clientSignInOwners.take(key);
+        if (m_core.m_extensions != nullptr && !owner.isEmpty()) {
+            m_core.m_extensions->cancelSignIn(key.second, owner);
+        }
+    }
+}
+
+void RuntimeIpcV2::cancelAllSignIns()
+{
+    const auto owners = std::exchange(m_clientSignInOwners, {});
+    if (m_core.m_extensions == nullptr) return;
+    for (auto it = owners.cbegin(); it != owners.cend(); ++it) {
+        if (!it.value().isEmpty()) {
+            m_core.m_extensions->cancelSignIn(it.key().second, it.value());
+        }
+    }
+}
+
+QJsonObject RuntimeIpcV2::handleExtensionSignInBegin(const QJsonObject &args)
+{
+    if (m_core.m_extensions == nullptr) {
+        return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
+    }
+    const QString id = extensionIdFromArgs(args);
+    if (id.isEmpty()) {
+        return makeError(QStringLiteral("extension-signin-begin requires \"id\""), QStringLiteral("invalid-request"));
+    }
+
+    const auto statuses = m_core.m_extensions->extensions();
+    const auto extIt = std::ranges::find_if(statuses, [&](const ExtensionStatus &s) { return s.id == id; });
+    if (extIt == statuses.end()) {
+        return makeError(QStringLiteral("Unknown extension"), QStringLiteral("not-found"));
+    }
+
+    const quint64 clientId = m_core.m_ipc ? m_core.m_ipc->currentIpcClientId() : 0;
+    const QPair<quint64, QString> key{clientId, id};
+    if (const auto existingOwner = m_clientSignInOwners.value(key); !existingOwner.isEmpty()) {
+        const auto existingView = m_core.m_extensions->signInView(id, existingOwner);
+        if (existingView.state == ExtensionSignIn::State::Pending) {
+            return {
+                {QStringLiteral("started"), false},
+                {QStringLiteral("view"), serializeSignInView(id, existingView, /*hasSession=*/true)},
+            };
+        }
+    }
+
+    QString requestedConnId = args.value(QStringLiteral("connection_id")).toString().trimmed();
+    if (requestedConnId.isEmpty()) {
+        requestedConnId = args.value(QStringLiteral("connection")).toString().trimmed();
+    }
+    qint64 requestedGen = args.value(QStringLiteral("generation")).toInteger(0);
+    if (requestedGen <= 0) {
+        requestedGen = args.value(QStringLiteral("connection_generation")).toInteger(0);
+    }
+
+    std::optional<ExtensionConnectionRef> connRef;
+    if (!requestedConnId.isEmpty()) {
+        for (const auto &row : extIt->connections) {
+            if (row.ref.id == requestedConnId
+                && (requestedGen <= 0 || row.ref.generation == requestedGen)
+                && row.connected && !row.retired) {
+                connRef = row.ref;
+                break;
+            }
+        }
+        if (!connRef) {
+            for (const auto &row : extIt->connections) {
+                if (row.ref.id == requestedConnId && (requestedGen <= 0 || row.ref.generation == requestedGen)) {
+                    connRef = row.ref;
+                    break;
+                }
+            }
+        }
+        if (!connRef && requestedGen > 0) {
+            connRef = ExtensionConnectionRef{requestedConnId, requestedGen};
+        }
+    } else {
+        for (const auto &row : extIt->connections) {
+            if (row.connected && !row.retired) {
+                connRef = row.ref;
+                break;
+            }
+        }
+    }
+
+    if (!connRef) {
+        ExtensionSignIn::View unavailable;
+        unavailable.state = ExtensionSignIn::State::Unavailable;
+        unavailable.extensionName = extIt->name;
+        return {
+            {QStringLiteral("started"), false},
+            {QStringLiteral("view"), serializeSignInView(id, unavailable, /*hasSession=*/true)},
+        };
+    }
+
+    const QString owner = QStringLiteral("ipc:%1:%2")
+        .arg(clientId)
+        .arg(QUuid::createUuid().toString(QUuid::Id128));
+    const bool started = m_core.m_extensions->beginSignIn(id, *connRef, owner);
+    if (!started) {
+        ExtensionSignIn::View unavailable;
+        unavailable.state = ExtensionSignIn::State::Unavailable;
+        unavailable.extensionName = extIt->name;
+        unavailable.connectionId = connRef->id;
+        return {
+            {QStringLiteral("started"), false},
+            {QStringLiteral("view"), serializeSignInView(id, unavailable, /*hasSession=*/true)},
+        };
+    }
+
+    m_clientSignInOwners.insert(key, owner);
+    return {
+        {QStringLiteral("started"), true},
+        {QStringLiteral("view"), serializeSignInView(id, m_core.m_extensions->signInView(id, owner), /*hasSession=*/true)},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleExtensionSignInView(const QJsonObject &args)
+{
+    if (m_core.m_extensions == nullptr) {
+        return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
+    }
+    const QString id = extensionIdFromArgs(args);
+    if (id.isEmpty()) {
+        return makeError(QStringLiteral("extension-signin-view requires \"id\""), QStringLiteral("invalid-request"));
+    }
+    const quint64 clientId = m_core.m_ipc ? m_core.m_ipc->currentIpcClientId() : 0;
+    const QString owner = m_clientSignInOwners.value({clientId, id});
+    if (owner.isEmpty()) {
+        return {{QStringLiteral("view"), serializeSignInView(id, {}, /*hasSession=*/false)}};
+    }
+    return {{QStringLiteral("view"), serializeSignInView(id, m_core.m_extensions->signInView(id, owner), /*hasSession=*/true)}};
+}
+
+QJsonObject RuntimeIpcV2::handleExtensionSignInAnswer(const QJsonObject &args)
+{
+    if (m_core.m_extensions == nullptr) {
+        return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
+    }
+    const QString id = extensionIdFromArgs(args);
+    const QString ticket = args.value(QStringLiteral("ticket")).toString().trimmed();
+    if (id.isEmpty() || ticket.isEmpty()) {
+        return makeError(QStringLiteral("extension-signin-answer requires \"id\" and \"ticket\""),
+                         QStringLiteral("invalid-request"));
+    }
+
+    QString value;
+    const auto wipeValue = qScopeGuard([&value] { wipeQString(value); });
+    if (args.contains(QStringLiteral("value"))) {
+        if (!args.value(QStringLiteral("value")).isString()) {
+            return makeError(QStringLiteral("extension-signin-answer \"value\" must be a string"),
+                             QStringLiteral("invalid-request"));
+        }
+        value = args.value(QStringLiteral("value")).toString();
+    } else if (args.value(QStringLiteral("fields")).isObject()) {
+        const QJsonObject fields = args.value(QStringLiteral("fields")).toObject();
+        if (fields.contains(QStringLiteral("value"))) {
+            value = fields.value(QStringLiteral("value")).toString();
+        } else if (fields.size() == 1) {
+            value = fields.constBegin().value().toString();
+        }
+    }
+
+    const quint64 clientId = m_core.m_ipc ? m_core.m_ipc->currentIpcClientId() : 0;
+    const QString owner = m_clientSignInOwners.value({clientId, id});
+    if (owner.isEmpty()) {
+        return makeError(QStringLiteral("No active sign-in for this extension"), QStringLiteral("not-found"));
+    }
+
+    const auto currentView = m_core.m_extensions->signInView(id, owner);
+    if (currentView.state != ExtensionSignIn::State::Pending || !currentView.prompt
+        || currentView.prompt->ticket != ticket) {
+        return makeError(QStringLiteral("Sign-in ticket is stale or inactive"), QStringLiteral("invalid-request"));
+    }
+
+    if (std::holds_alternative<ExtensionSignIn::MaskedInput>(currentView.prompt->form)
+        && !ExtensionSignIn::validMaskedValue(value)) {
+        return makeError(QStringLiteral("Enter valid text of at most 1,024 UTF-8 bytes."),
+                         QStringLiteral("invalid-request"));
+    }
+    if (const auto *choose = std::get_if<ExtensionSignIn::Choose>(&currentView.prompt->form)) {
+        const bool match = std::ranges::any_of(choose->options, [&value](const auto &opt) { return opt.id == value; });
+        if (!match) {
+            return makeError(QStringLiteral("Invalid sign-in choice"), QStringLiteral("invalid-request"));
+        }
+    }
+
+    m_core.m_extensions->answerSignIn(id, owner, ticket, value);
+    wipeQString(value);
+    return {{QStringLiteral("view"), serializeSignInView(id, m_core.m_extensions->signInView(id, owner), /*hasSession=*/true)}};
+}
+
+QJsonObject RuntimeIpcV2::handleExtensionSignInLaunch(const QJsonObject &args)
+{
+    if (m_core.m_extensions == nullptr) {
+        return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
+    }
+    const QString id = extensionIdFromArgs(args);
+    const QString ticket = args.value(QStringLiteral("ticket")).toString().trimmed();
+    if (id.isEmpty() || ticket.isEmpty()) {
+        return makeError(QStringLiteral("extension-signin-launch requires \"id\" and \"ticket\""),
+                         QStringLiteral("invalid-request"));
+    }
+    const quint64 clientId = m_core.m_ipc ? m_core.m_ipc->currentIpcClientId() : 0;
+    const QString owner = m_clientSignInOwners.value({clientId, id});
+    if (owner.isEmpty()) {
+        return makeError(QStringLiteral("No active sign-in for this extension"), QStringLiteral("not-found"));
+    }
+    const auto permit = m_core.m_extensions->prepareSignInLaunch(id, owner, ticket);
+    if (!permit) {
+        return makeError(QStringLiteral("Sign-in launch URL is unavailable for this ticket"),
+                         QStringLiteral("unavailable"));
+    }
+    const QUrl url = permit->claim();
+    if (!url.isValid() || url.isEmpty()) {
+        return makeError(QStringLiteral("Sign-in launch permit expired or was already claimed"),
+                         QStringLiteral("unavailable"));
+    }
+    const bool opened = args.contains(QStringLiteral("opened"))
+        ? args.value(QStringLiteral("opened")).toBool(true)
+        : true;
+    m_core.m_extensions->signInLaunched(id, owner, ticket, opened);
+    return {
+        {QStringLiteral("url"), url.toString(QUrl::FullyEncoded)},
+        {QStringLiteral("opened"), opened},
+        {QStringLiteral("view"), serializeSignInView(id, m_core.m_extensions->signInView(id, owner), /*hasSession=*/true)},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleExtensionSignInCancel(const QJsonObject &args)
+{
+    if (m_core.m_extensions == nullptr) {
+        return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
+    }
+    const QString id = extensionIdFromArgs(args);
+    if (id.isEmpty()) {
+        return makeError(QStringLiteral("extension-signin-cancel requires \"id\""), QStringLiteral("invalid-request"));
+    }
+    const quint64 clientId = m_core.m_ipc ? m_core.m_ipc->currentIpcClientId() : 0;
+    const QString owner = m_clientSignInOwners.value({clientId, id});
+    if (owner.isEmpty()) {
+        return {
+            {QStringLiteral("cancelled"), false},
+            {QStringLiteral("view"), serializeSignInView(id, {}, /*hasSession=*/false)},
+        };
+    }
+    m_core.m_extensions->cancelSignIn(id, owner);
+    return {
+        {QStringLiteral("cancelled"), true},
+        {QStringLiteral("view"), serializeSignInView(id, m_core.m_extensions->signInView(id, owner), /*hasSession=*/true)},
+    };
+}
+
+QJsonObject RuntimeIpcV2::extensionVaultStatusJson() const
+{
+    const ExtensionSecretStatus status = m_core.m_extensions->secretStatus();
+    const ExtensionSecrets::VaultState vault = m_core.m_extensions->secretVaultState();
+    const bool vaultExists = m_core.m_extensions->secretVaultExists();
+    bool keyringAvailable = true;
+    if (status.backend == ExtensionSecretBackend::Keyring) {
+        keyringAvailable = status.health == ExtensionSecretHealth::Unchecked
+            || status.health == ExtensionSecretHealth::Ready
+            || status.health == ExtensionSecretHealth::Locked;
+    }
+    const QString vaultDesc = vaultStateDescription(vault, status.backend, vaultExists);
+    const QString description = status.backend == ExtensionSecretBackend::Passphrase
+        ? vaultDesc
+        : vaultStorageDescription(status);
+    return {
+        {QStringLiteral("backend"), vaultBackendRpcName(status.backend)},
+        {QStringLiteral("backend_id"), extensionSecretBackendName(status.backend)},
+        {QStringLiteral("secret_storage"), status.toJson()},
+        {QStringLiteral("keyring_available"), keyringAvailable},
+        {QStringLiteral("vault_exists"), vaultExists},
+        {QStringLiteral("vault_unlocked"), vault.unlocked},
+        {QStringLiteral("vault_opening"), vault.opening},
+        {QStringLiteral("vault_result"), vaultResultName(vault.result)},
+        {QStringLiteral("description"), description},
+        {QStringLiteral("vault_description"), vaultDesc},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleExtensionVaultStatus()
+{
+    if (m_core.m_extensions == nullptr) {
+        return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
+    }
+    return extensionVaultStatusJson();
+}
+
+QJsonObject RuntimeIpcV2::handleExtensionVaultSelectBackend(const QJsonObject &args)
+{
+    if (m_core.m_extensions == nullptr) {
+        return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
+    }
+    const auto backend = parseVaultBackend(args.value(QStringLiteral("backend")).toString());
+    if (!backend) {
+        return makeError(QStringLiteral("extension-vault-select-backend requires \"backend\" of keyring, passphrase, or memory"),
+                         QStringLiteral("invalid-request"));
+    }
+    if (!m_core.m_extensions->selectSecretBackend(*backend)) {
+        return makeError(QStringLiteral("Could not save the credential storage choice."),
+                         QStringLiteral("unavailable"));
+    }
+    publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("vault")});
+    return extensionVaultStatusJson();
+}
+
+QJsonObject RuntimeIpcV2::handleExtensionVaultOpen(const QJsonObject &args)
+{
+    if (m_core.m_extensions == nullptr) {
+        return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
+    }
+    const bool create = args.value(QStringLiteral("create")).toBool(false);
+    QString rawPassphrase = args.value(QStringLiteral("passphrase")).toString();
+    const auto wipeRaw = qScopeGuard([&rawPassphrase] { wipeQString(rawPassphrase); });
+    auto pass = ExtensionSecrets::passphrase(std::move(rawPassphrase));
+    wipeQString(rawPassphrase);
+    if (!pass) {
+        return makeError(QStringLiteral("Enter 1 to 1,024 UTF-8 bytes of valid single-line text."),
+                         QStringLiteral("invalid-passphrase"));
+    }
+    m_core.m_extensions->openSecretVault(create, std::move(pass));
+    return extensionVaultStatusJson();
+}
+
+QJsonObject RuntimeIpcV2::handleExtensionVaultLock()
+{
+    if (m_core.m_extensions == nullptr) {
+        return makeError(QStringLiteral("Extensions host is unavailable"), QStringLiteral("unavailable"));
+    }
+    m_core.m_extensions->lockSecretVault();
+    return extensionVaultStatusJson();
 }
 
 // ============================================================================

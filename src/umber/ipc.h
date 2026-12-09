@@ -184,21 +184,60 @@ typedef struct mzt_scrobbler_dest {
 
 typedef struct mzt_ext_dest {
     char id[64];
-    char label[64];
+    char label[128];
+    char kind[32];
+    bool searchable;
 } mzt_ext_dest;
+
+typedef struct mzt_ext_conn {
+    char connection[96];
+    int64_t generation;
+    bool connected;
+    bool retired;
+    char account_label[128];
+    char account_handle[128];
+    int work_active;
+} mzt_ext_conn;
+
+typedef struct mzt_ext_action_def {
+    char id[64];
+    char label[128];
+    char placement[32];
+} mzt_ext_action_def;
 
 typedef struct mzt_ext_info {
     char id[96];
     char name[128];
+    char version[64];
+    char latest_version[64];
+    char publisher[128];
     char state[32];
-    char message[160];
+    char message[192];
+    char last_error[192];
     char account_label[96];
     char account_handle[96];
+    char release_source[32];
+    bool enabled;
+    bool can_invoke_actions;
+    bool has_can_invoke_actions;
     bool connected;
     bool has_catalogue;
+    bool sign_in_available;
+    bool update_available;
+    bool auto_update;
+    bool auto_update_eligible;
+    char (*granted)[64];
+    int granted_count;
+    int granted_cap;
     mzt_ext_dest *destinations;
     int destination_count;
     int destination_cap;
+    mzt_ext_conn *connections;
+    int connection_count;
+    int connection_cap;
+    mzt_ext_action_def *actions;
+    int action_count;
+    int action_cap;
 } mzt_ext_info;
 
 typedef struct mzt_ext_account {
@@ -206,6 +245,7 @@ typedef struct mzt_ext_account {
     char label[128];
     char handle[128];
     bool active;
+    bool is_brand;
 } mzt_ext_account;
 
 typedef struct mzt_ext_item {
@@ -221,16 +261,71 @@ typedef struct mzt_ext_item {
     char artwork_sha256[96];
     double duration_sec;
     int row_index;
+    uint64_t item_serial;
     bool playable;
 } mzt_ext_item;
+
+typedef struct mzt_ext_comp_action {
+    char label[128];
+    char action[32];
+    char target[192];
+    char preference[32];
+    int action_index;
+    int action_row;
+    int rating;
+    int section_index;
+    uint64_t serial;
+} mzt_ext_comp_action;
 
 typedef struct mzt_ext_section {
     char title[128];
     bool is_list;
+    bool has_more;
+    char next_cursor[96];
     int *row_indices;
     int row_count;
     int row_cap;
 } mzt_ext_section;
+
+typedef struct mzt_ext_signin_choice {
+    char id[64];
+    char label[160];
+} mzt_ext_signin_choice;
+
+typedef struct mzt_ext_signin_state {
+    bool active;
+    bool waiting;
+    bool can_answer;
+    bool prompt_secret;
+    bool can_launch;
+    char extension_id[96];
+    char extension_name[128];
+    char connection_id[96];
+    char owner[96];
+    char ticket[128];
+    char stage[48];
+    char prompt_kind[32];
+    char credential[32];
+    char title[160];
+    char message[320];
+    char user_code[96];
+    char verification_uri[512];
+    char pending_launch_url[512];
+    mzt_ext_signin_choice *choices;
+    int choice_count;
+    int choice_cap;
+} mzt_ext_signin_state;
+
+typedef struct mzt_ext_vault_state {
+    bool loaded;
+    char backend[32];
+    char state[48];
+    bool persistent;
+    bool unlocked;
+    bool opening;
+    bool exists;
+    char description[256];
+} mzt_ext_vault_state;
 
 typedef struct mzt_diag_client {
     char client_id[96];
@@ -484,20 +579,33 @@ typedef struct mzt_ipc_state {
     bool scrobblers_offline;
     bool scrobblers_loaded;
 
-    /* Live Extensions Catalogue */
+    /* Live Extensions Catalogue & Manager */
     mzt_ext_info *extensions;
     size_t extension_count;
     size_t extension_cap;
     bool extensions_loaded;
+    bool ext_online_checks;
+    bool ext_storage_ready;
+    char ext_storage_error[192];
+    bool ext_release_busy;
+    char ext_manager_notice[256];
+    bool ext_manager_notice_is_error;
+    mzt_ext_vault_state ext_vault;
+    mzt_ext_signin_state ext_signin;
+
     char ext_active_id[96];
     char ext_route_id[96];
     char ext_connection_id[128];
     char ext_destination[64];
     char ext_next_cursor[96];
+    bool ext_has_more;
     bool ext_route_open;
     bool ext_route_closed_err;
     bool ext_loading;
     char ext_error[192];
+    char ext_search_active_query[256];
+    uint64_t ext_page_serial;
+    uint64_t ext_detail_serial;
     mzt_ext_account *ext_accounts;
     size_t ext_account_count;
     size_t ext_account_cap;
@@ -508,8 +616,14 @@ typedef struct mzt_ipc_state {
     mzt_ext_section *ext_sections;
     size_t ext_section_count;
     size_t ext_section_cap;
+    mzt_ext_comp_action *ext_actions;
+    size_t ext_action_count;
+    size_t ext_action_cap;
     bool ext_in_detail;
+    bool ext_has_detail_root;
+    mzt_ext_item ext_detail_root;
     char ext_detail_title[192];
+    char ext_detail_subtitle[256];
 
     /* Diagnostics */
     int diag_connected_clients;
@@ -708,15 +822,52 @@ bool mzt_ipc_start_mix(mzt_ipc *c, const char *mode);
 bool mzt_ipc_radio_set_adventurous(mzt_ipc *c, bool adventurous);
 bool mzt_ipc_stop_radio(mzt_ipc *c);
 
-/* Extensions Catalogue v2 */
+/* Extensions Catalogue, Manager, Sign-In & Secret Vault v2 */
+bool mzt_ext_can_browse(const mzt_ext_info *e);
 bool mzt_ipc_fetch_extensions_list(mzt_ipc *c);
+bool mzt_ipc_fetch_extensions_status(mzt_ipc *c);
 bool mzt_ipc_ext_catalogue_open(mzt_ipc *c, const char *extension_id, const char *destination);
 bool mzt_ipc_ext_catalogue_browse(mzt_ipc *c, const char *destination, const char *cursor);
 bool mzt_ipc_ext_catalogue_search(mzt_ipc *c, const char *query, const char *cursor);
 bool mzt_ipc_ext_catalogue_detail(mzt_ipc *c, const char *service, const char *item_type,
                                   const char *key, const char *kind);
+bool mzt_ipc_ext_catalogue_detail_ex(mzt_ipc *c, const char *service, const char *item_type,
+                                     const char *key, const char *kind, const char *cursor);
+bool mzt_ipc_ext_catalogue_close(mzt_ipc *c, bool detail_only);
+bool mzt_ipc_ext_catalogue_action(mzt_ipc *c, bool detail, uint64_t serial, int action_index,
+                                  const char *service, const char *item_type, const char *key);
 bool mzt_ipc_ext_catalogue_direct_action(mzt_ipc *c, const char *action, int row_index, bool detail);
+bool mzt_ipc_ext_catalogue_direct_action_item(mzt_ipc *c, const char *action,
+                                              const mzt_ext_item *it, bool detail);
 bool mzt_ipc_ext_accounts_list(mzt_ipc *c, const char *extension_id);
+bool mzt_ipc_ext_account_switch(mzt_ipc *c, const char *extension_id, const char *account_id,
+                                const char *label, const char *handle);
+
+bool mzt_ipc_ext_set_enabled(mzt_ipc *c, const char *extension_id, bool enabled, bool ack_backlog);
+bool mzt_ipc_ext_approve_update(mzt_ipc *c, const char *extension_id);
+bool mzt_ipc_ext_check_updates(mzt_ipc *c, const char *extension_id_opt);
+bool mzt_ipc_ext_install_update(mzt_ipc *c, const char *extension_id);
+bool mzt_ipc_ext_install(mzt_ipc *c, const char *archive_or_url);
+bool mzt_ipc_ext_set_auto_update(mzt_ipc *c, const char *extension_id, bool enabled);
+bool mzt_ipc_ext_set_online_checks(mzt_ipc *c, bool enabled);
+bool mzt_ipc_ext_remove_connection(mzt_ipc *c, const char *extension_id,
+                                   const char *connection_id, int64_t generation);
+bool mzt_ipc_ext_connect(mzt_ipc *c, const char *extension_id);
+
+bool mzt_ipc_ext_signin_begin(mzt_ipc *c, const char *extension_id, const char *connection_id,
+                              int64_t generation, const char *owner);
+bool mzt_ipc_ext_signin_view(mzt_ipc *c, const char *extension_id, const char *owner);
+bool mzt_ipc_ext_signin_answer(mzt_ipc *c, const char *extension_id, const char *owner,
+                               const char *ticket, const char *value, bool secret);
+bool mzt_ipc_ext_signin_launch(mzt_ipc *c, const char *extension_id, const char *owner,
+                               const char *ticket);
+bool mzt_ipc_ext_signin_cancel(mzt_ipc *c, const char *extension_id, const char *owner);
+void mzt_ipc_ext_signin_take_launch_url(mzt_ipc *c, char *out_url, size_t out_cap);
+
+bool mzt_ipc_ext_vault_status(mzt_ipc *c);
+bool mzt_ipc_ext_vault_select_backend(mzt_ipc *c, const char *backend);
+bool mzt_ipc_ext_vault_open(mzt_ipc *c, bool create, const char *passphrase);
+bool mzt_ipc_ext_vault_lock(mzt_ipc *c);
 
 /* Looks up a queue track by global queue index from the currently cached slice. */
 const mzt_track *mzt_ipc_queue_item_at(const mzt_ipc_state *st, int global_index);

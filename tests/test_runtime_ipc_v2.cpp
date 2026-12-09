@@ -766,6 +766,7 @@ private slots:
     void slice2ParityLegacy();
     void slice2ParityCore();
     void extensionStatusJsonSerializesDestinations();
+    void extensionVaultPolicyAndSignIn();
 };
 
 void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
@@ -2491,10 +2492,18 @@ void RuntimeIpcV2Test::extensionStatusJsonSerializesDestinations()
     status.id = QStringLiteral("org.muzaiten.ytmusic");
     status.name = QStringLiteral("YouTube Music");
     status.state = ExtensionStatus::State::Ready;
+    status.granted = {QStringLiteral("connections"), QStringLiteral("catalogue"), QStringLiteral("actions")};
     status.destinations = {
         {QStringLiteral("home"), QStringLiteral("Home")},
         {QStringLiteral("library"), QStringLiteral("Library")},
     };
+    ExtensionAction radioAction;
+    radioAction.id = QStringLiteral("start-radio");
+    radioAction.label = QStringLiteral("Start radio");
+    radioAction.placement = QStringLiteral("catalogue");
+    radioAction.input = QStringLiteral("none");
+    radioAction.catalogue = CatalogueInvocation{QStringLiteral("play-now"), {{QStringLiteral("mood"), QStringLiteral("Mood")}}};
+    status.actions = {radioAction};
 
     const QJsonObject json = extensionStatusJson(status);
     QVERIFY(json.contains(QStringLiteral("destinations")));
@@ -2504,6 +2513,463 @@ void RuntimeIpcV2Test::extensionStatusJsonSerializesDestinations()
     QCOMPARE(dests.at(0).toObject().value(QStringLiteral("label")).toString(), QStringLiteral("Home"));
     QCOMPARE(dests.at(1).toObject().value(QStringLiteral("id")).toString(), QStringLiteral("library"));
     QCOMPARE(dests.at(1).toObject().value(QStringLiteral("label")).toString(), QStringLiteral("Library"));
+
+    QCOMPARE(json.value(QStringLiteral("enabled")).toBool(), true);
+    QCOMPARE(json.value(QStringLiteral("can_invoke_actions")).toBool(), true);
+    QCOMPARE(json.value(QStringLiteral("has_catalogue")).toBool(), true);
+
+    const QJsonArray actions = json.value(QStringLiteral("actions")).toArray();
+    QCOMPARE(actions.size(), 1);
+    const QJsonObject catInv = actions.at(0).toObject().value(QStringLiteral("catalogue")).toObject();
+    QCOMPARE(catInv.value(QStringLiteral("outcome")).toString(), QStringLiteral("play-now"));
+    QCOMPARE(catInv.value(QStringLiteral("fields")).toArray().size(), 1);
+
+    // Lazy-stopped (disconnected/idle) extensions remain enabled and invokable.
+    status.connections.clear();
+    status.granted = {QStringLiteral("connections")};
+    for (const auto st : {ExtensionStatus::State::Stopped, ExtensionStatus::State::Starting,
+                          ExtensionStatus::State::Ready, ExtensionStatus::State::NeedsSignIn,
+                          ExtensionStatus::State::NeedsAttention}) {
+        status.state = st;
+        const QJsonObject s = extensionStatusJson(status);
+        QCOMPARE(s.value(QStringLiteral("enabled")).toBool(), true);
+        QCOMPARE(s.value(QStringLiteral("can_invoke_actions")).toBool(), true);
+        QCOMPARE(s.value(QStringLiteral("has_catalogue")).toBool(), false);
+    }
+    for (const auto st : {ExtensionStatus::State::Disabled, ExtensionStatus::State::NeedsApproval,
+                          ExtensionStatus::State::NeedsUpdate, ExtensionStatus::State::Crashed,
+                          ExtensionStatus::State::Refused}) {
+        status.state = st;
+        const QJsonObject s = extensionStatusJson(status);
+        QCOMPARE(s.value(QStringLiteral("enabled")).toBool(), false);
+        QCOMPARE(s.value(QStringLiteral("can_invoke_actions")).toBool(), false);
+    }
+}
+
+void RuntimeIpcV2Test::extensionVaultPolicyAndSignIn()
+{
+    RuntimeFixture fx;
+    QVERIFY2(fx.seed(), "Failed to seed isolated synthetic profile");
+
+    // Install a minimal synthetic extension supporting connections + auth.interaction.
+    const QString extId = QStringLiteral("fixture.ipc.auth");
+    const QDir manifestDir(QDir(fx.stateRoot).filePath(QStringLiteral("data/extensions")));
+    QVERIFY(QDir().mkpath(manifestDir.path()));
+    const QString helperPath = QDir(fx.tempDir.path()).filePath(QStringLiteral("ipc_auth_helper.py"));
+    {
+        QFile py(helperPath);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray script = R"PY(#!/usr/bin/python3
+import json, sys
+
+def send(kind, **body):
+    print(json.dumps(dict(v=1, type=kind, **body)), flush=True)
+
+context = {}
+flow = {}
+next_id = 0
+pending = {}
+tickets = {}
+begin_id = None
+
+def req(tag, method, params):
+    global next_id
+    next_id += 1
+    pending[next_id] = tag
+    send("request", id=next_id, method=method, params=params, deadline_ms=4000)
+
+def reply(rid, **result):
+    send("reply", id=rid, result=result)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind = msg["type"]
+    method = msg.get("method")
+    if kind == "hello":
+        send("hello", protocol_version=1, extension={"id": "fixture.ipc.auth", "version": "1.0.0"},
+             capabilities=msg["granted"])
+        req("connect", "connections.open", {"account": "acct-1", "name": "Fixture Account"})
+    elif kind == "reply":
+        tag = pending.pop(msg["id"], None)
+        data = msg.get("result", {})
+        if tag == "connect" and "connection" in data:
+            context = {"connection": data["connection"], "generation": data["generation"]}
+            send("notify", name="status", data=dict(context, capability="auth.interaction", state="needs-sign-in"))
+        elif tag in ("step1", "step2") and "ticket" in data:
+            ticket = data["ticket"]
+            tickets[ticket] = tag
+            if tag == "step1" and begin_id is not None:
+                reply(begin_id, **context, ticket=ticket)
+                begin_id = None
+    elif kind == "request":
+        if method == "auth.begin":
+            begin_id = msg["id"]
+            flow = dict(context, flow=msg["params"]["flow"])
+            req("step1", "auth.interaction", dict(
+                flow, kind="device-code", purpose="Enter device code on example host",
+                url="https://sign-in.example.invalid/device?step=1", code="ABCD-1234", expires_in_ms=20000))
+        elif method == "auth.answer":
+            params = msg["params"]
+            ticket = params["ticket"]
+            tag = tickets.pop(ticket, None)
+            outcome = params["outcome"]
+            cont = (tag == "step1" and outcome == "opened")
+            reply(msg["id"], **context, ticket=ticket, accepted=True, **({"continue": True} if cont else {}))
+            if cont:
+                req("step2", "auth.interaction", dict(
+                    flow, kind="masked-input", purpose="Enter account password", credential="password"))
+        elif method == "shutdown":
+            reply(msg["id"])
+            break
+)PY";
+        QCOMPARE(py.write(script), script.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(helperPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    }
+    {
+        const QJsonObject manifest{
+            {QStringLiteral("manifest_version"), 1},
+            {QStringLiteral("id"), extId},
+            {QStringLiteral("name"), QStringLiteral("Fixture IPC Auth")},
+            {QStringLiteral("version"), QStringLiteral("1.0.0")},
+            {QStringLiteral("executable"), helperPath},
+            {QStringLiteral("protocol_versions"), QJsonArray{1}},
+            {QStringLiteral("capabilities"), QJsonArray{QStringLiteral("connections"), QStringLiteral("actions")}},
+            {QStringLiteral("optional_capabilities"), QJsonArray{QStringLiteral("auth.interaction")}},
+            {QStringLiteral("actions"), QJsonArray{QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("ping")},
+                {QStringLiteral("label"), QStringLiteral("Ping")},
+                {QStringLiteral("placement"), QStringLiteral("extensions-menu")},
+                {QStringLiteral("input"), QStringLiteral("none")},
+            }}},
+        };
+        QFile mf(manifestDir.filePath(extId + QStringLiteral(".extension.json")));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(manifest).toJson();
+        QCOMPARE(mf.write(bytes), bytes.size());
+    }
+
+    QVERIFY2(fx.start(), "Failed to start isolated muzaiten-runtime");
+
+    // 1. Policy enforcement: diagnostic, semantic, and interactive tiers must be denied on all 9 RPCs.
+    const QStringList restrictedCommands{
+        QStringLiteral("extension-signin-begin"),
+        QStringLiteral("extension-signin-view"),
+        QStringLiteral("extension-signin-answer"),
+        QStringLiteral("extension-signin-launch"),
+        QStringLiteral("extension-signin-cancel"),
+        QStringLiteral("extension-vault-status"),
+        QStringLiteral("extension-vault-select-backend"),
+        QStringLiteral("extension-vault-open"),
+        QStringLiteral("extension-vault-lock"),
+    };
+    for (const QString &tier : {QStringLiteral("diagnostic"), QStringLiteral("semantic"), QStringLiteral("interactive")}) {
+        JsonIpcClient restricted;
+        QVERIFY(restricted.connectTo(fx.socketPath));
+        const QJsonObject h = restricted.request(QStringLiteral("hello"), {
+            {QStringLiteral("client_id"), QStringLiteral("tier-check-") + tier},
+            {QStringLiteral("access_tier"), tier},
+        });
+        QVERIFY(h.value(QStringLiteral("ok")).toBool());
+        for (const QString &cmd : restrictedCommands) {
+            const QJsonObject rep = restricted.request(cmd, {{QStringLiteral("id"), extId}});
+            QVERIFY2(!rep.value(QStringLiteral("ok")).toBool(), qPrintable(tier + QLatin1Char(':') + cmd));
+            QCOMPARE(rep.value(QStringLiteral("code")).toString(), QStringLiteral("unauthorized-tier"));
+        }
+        restricted.close();
+    }
+
+    // 2. Administrative client + extensions event subscriber.
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    const QJsonObject adminHello = admin.request(QStringLiteral("hello"), {
+        {QStringLiteral("client_id"), QStringLiteral("admin-ext-client")},
+        {QStringLiteral("access_tier"), QStringLiteral("admin")},
+    });
+    QVERIFY(adminHello.value(QStringLiteral("ok")).toBool());
+    const QJsonArray v2Caps = adminHello.value(QStringLiteral("v2_capabilities")).toArray();
+    QVERIFY(v2Caps.contains(QStringLiteral("extensions-signin")));
+    QVERIFY(v2Caps.contains(QStringLiteral("extensions-vault")));
+
+    JsonIpcClient subscriber;
+    QVERIFY(subscriber.connectTo(fx.socketPath));
+    QVERIFY(subscriber.request(QStringLiteral("subscribe"), {
+        {QStringLiteral("domains"), QJsonArray{QStringLiteral("extensions")}},
+    }).value(QStringLiteral("ok")).toBool());
+
+    // 3. Vault status, backend selection, open/create, lock, wrong passphrase, unlock, secret hygiene.
+    const QJsonObject vaultInit = admin.request(QStringLiteral("extension-vault-status"));
+    QVERIFY2(vaultInit.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(vaultInit).toJson(QJsonDocument::Compact)));
+    QCOMPARE(vaultInit.value(QStringLiteral("backend")).toString(), QStringLiteral("keyring"));
+    QCOMPARE(vaultInit.value(QStringLiteral("vault_exists")).toBool(), false);
+    QCOMPARE(vaultInit.value(QStringLiteral("vault_unlocked")).toBool(), false);
+    QCOMPARE(vaultInit.value(QStringLiteral("vault_opening")).toBool(), false);
+    QVERIFY(!vaultInit.value(QStringLiteral("description")).toString().isEmpty());
+    QVERIFY(!vaultInit.value(QStringLiteral("description")).toString().contains(QChar(0x2014)));
+
+    subscriber.clearEvents();
+    const QJsonObject memRep = admin.request(QStringLiteral("extension-vault-select-backend"), {
+        {QStringLiteral("backend"), QStringLiteral("memory")},
+    });
+    QVERIFY(memRep.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(memRep.value(QStringLiteral("backend")).toString(), QStringLiteral("memory"));
+    QCOMPARE(memRep.value(QStringLiteral("backend_id")).toString(), QStringLiteral("session-memory"));
+    QVERIFY(!memRep.value(QStringLiteral("description")).toString().contains(QChar(0x2014)));
+    QVERIFY(subscriber.waitForEvent([](const QJsonObject &ev) {
+        return ev.value(QStringLiteral("domain")) == QLatin1String("extensions")
+            && ev.value(QStringLiteral("changed_keys")).toArray().contains(QStringLiteral("vault"));
+    }, 5000));
+
+    const QJsonObject badBackend = admin.request(QStringLiteral("extension-vault-select-backend"), {
+        {QStringLiteral("backend"), QStringLiteral("bogus")},
+    });
+    QVERIFY(!badBackend.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(badBackend.value(QStringLiteral("code")).toString(), QStringLiteral("invalid-request"));
+
+    QVERIFY(admin.request(QStringLiteral("extension-vault-select-backend"), {
+        {QStringLiteral("backend"), QStringLiteral("passphrase")},
+    }).value(QStringLiteral("ok")).toBool());
+
+    const QJsonObject emptyPass = admin.request(QStringLiteral("extension-vault-open"), {
+        {QStringLiteral("create"), true},
+        {QStringLiteral("passphrase"), QStringLiteral("")},
+    });
+    QVERIFY(!emptyPass.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(emptyPass.value(QStringLiteral("code")).toString(), QStringLiteral("invalid-passphrase"));
+
+    const QString canaryPassphrase = QStringLiteral("canary-vault-passphrase-9911");
+    subscriber.clearEvents();
+    const QJsonObject createRep = admin.request(QStringLiteral("extension-vault-open"), {
+        {QStringLiteral("create"), true},
+        {QStringLiteral("passphrase"), canaryPassphrase},
+    });
+    QVERIFY2(createRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(createRep).toJson(QJsonDocument::Compact)));
+    QVERIFY(!QJsonDocument(createRep).toJson(QJsonDocument::Compact).contains(canaryPassphrase.toUtf8()));
+
+    QJsonObject vaultAfterCreate;
+    QVERIFY(QTest::qWaitFor([&] {
+        vaultAfterCreate = admin.request(QStringLiteral("extension-vault-status"));
+        return vaultAfterCreate.value(QStringLiteral("ok")).toBool()
+            && !vaultAfterCreate.value(QStringLiteral("vault_opening")).toBool()
+            && vaultAfterCreate.value(QStringLiteral("vault_unlocked")).toBool();
+    }, 10000));
+    QCOMPARE(vaultAfterCreate.value(QStringLiteral("vault_exists")).toBool(), true);
+    QCOMPARE(vaultAfterCreate.value(QStringLiteral("vault_result")).toString(), QStringLiteral("ok"));
+    QVERIFY(subscriber.waitForEvent([](const QJsonObject &ev) {
+        return ev.value(QStringLiteral("domain")) == QLatin1String("extensions")
+            && ev.value(QStringLiteral("changed_keys")).toArray().contains(QStringLiteral("vault"));
+    }, 5000));
+    for (const QJsonObject &ev : subscriber.events()) {
+        QVERIFY(!QJsonDocument(ev).toJson(QJsonDocument::Compact).contains(canaryPassphrase.toUtf8()));
+    }
+
+    const QJsonObject lockRep = admin.request(QStringLiteral("extension-vault-lock"));
+    QVERIFY(lockRep.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(lockRep.value(QStringLiteral("vault_unlocked")).toBool(), false);
+    QCOMPARE(lockRep.value(QStringLiteral("vault_exists")).toBool(), true);
+    QCOMPARE(lockRep.value(QStringLiteral("vault_result")).toString(), QStringLiteral("locked"));
+
+    // Wrong passphrase fails cleanly; right passphrase unlocks cleanly.
+    QVERIFY(admin.request(QStringLiteral("extension-vault-open"), {
+        {QStringLiteral("create"), false},
+        {QStringLiteral("passphrase"), QStringLiteral("wrong-passphrase-0000")},
+    }).value(QStringLiteral("ok")).toBool());
+    QJsonObject vaultAfterWrong;
+    QVERIFY(QTest::qWaitFor([&] {
+        vaultAfterWrong = admin.request(QStringLiteral("extension-vault-status"));
+        return vaultAfterWrong.value(QStringLiteral("ok")).toBool()
+            && !vaultAfterWrong.value(QStringLiteral("vault_opening")).toBool()
+            && vaultAfterWrong.value(QStringLiteral("vault_result")).toString() == QLatin1String("authentication_failed");
+    }, 10000));
+    QCOMPARE(vaultAfterWrong.value(QStringLiteral("vault_unlocked")).toBool(), false);
+
+    QVERIFY(admin.request(QStringLiteral("extension-vault-open"), {
+        {QStringLiteral("create"), false},
+        {QStringLiteral("passphrase"), canaryPassphrase},
+    }).value(QStringLiteral("ok")).toBool());
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject st = admin.request(QStringLiteral("extension-vault-status"));
+        return st.value(QStringLiteral("ok")).toBool()
+            && !st.value(QStringLiteral("vault_opening")).toBool()
+            && st.value(QStringLiteral("vault_unlocked")).toBool();
+    }, 10000));
+    QVERIFY(admin.request(QStringLiteral("extension-vault-lock")).value(QStringLiteral("ok")).toBool());
+
+    // 4. Sign-in error paths & idle state.
+    QCOMPARE(admin.request(QStringLiteral("extension-signin-begin")).value(QStringLiteral("code")).toString(),
+             QStringLiteral("invalid-request"));
+    QCOMPARE(admin.request(QStringLiteral("extension-signin-begin"), {{QStringLiteral("id"), QStringLiteral("no.such.ext")}})
+                 .value(QStringLiteral("code")).toString(),
+             QStringLiteral("not-found"));
+
+    const QJsonObject idleViewRep = admin.request(QStringLiteral("extension-signin-view"), {{QStringLiteral("id"), extId}});
+    QVERIFY(idleViewRep.value(QStringLiteral("ok")).toBool());
+    const QJsonObject idleView = idleViewRep.value(QStringLiteral("view")).toObject();
+    QCOMPARE(idleView.value(QStringLiteral("active")).toBool(), false);
+    QCOMPARE(idleView.value(QStringLiteral("done")).toBool(), false);
+    QCOMPARE(idleView.value(QStringLiteral("stage")).toString(), QStringLiteral("idle"));
+    QVERIFY(idleView.value(QStringLiteral("prompt_secret")).isBool());
+    QCOMPARE(idleView.value(QStringLiteral("prompt_secret")).toBool(), false);
+
+    const QJsonObject idleCancel = admin.request(QStringLiteral("extension-signin-cancel"), {{QStringLiteral("id"), extId}});
+    QVERIFY(idleCancel.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(idleCancel.value(QStringLiteral("cancelled")).toBool(), false);
+
+    // 5. Enable & connect fixture extension, verify extensions-status fields.
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(QStringLiteral("extensions-status")).value(QStringLiteral("storage_ready")).toBool();
+    }, 10000));
+    QVERIFY(admin.request(QStringLiteral("extensions-enable"), {
+        {QStringLiteral("id"), extId},
+        {QStringLiteral("grants"), QJsonArray{QStringLiteral("auth.interaction")}},
+    }).value(QStringLiteral("ok")).toBool());
+    QVERIFY(admin.request(QStringLiteral("extensions-connect"), {
+        {QStringLiteral("id"), extId},
+    }).value(QStringLiteral("ok")).toBool());
+
+    QJsonObject extEntry;
+    const bool signInReady = QTest::qWaitFor([&] {
+        const QJsonObject st = admin.request(QStringLiteral("extensions-status"), {{QStringLiteral("id"), extId}});
+        const QJsonArray exts = st.value(QStringLiteral("extensions")).toArray();
+        if (exts.isEmpty()) return false;
+        extEntry = exts.at(0).toObject();
+        return extEntry.value(QStringLiteral("sign_in_available")).toBool();
+    }, 10000);
+    QVERIFY2(signInReady, qPrintable(QJsonDocument(extEntry).toJson(QJsonDocument::Compact)
+                                     + QLatin1String(" log=")
+                                     + QJsonDocument(admin.request(QStringLiteral("extensions-log"),
+                                                                   {{QStringLiteral("id"), extId}}))
+                                           .toJson(QJsonDocument::Compact)));
+    QCOMPARE(extEntry.value(QStringLiteral("enabled")).toBool(), true);
+    QCOMPARE(extEntry.value(QStringLiteral("can_invoke_actions")).toBool(), true);
+    QCOMPARE(extEntry.value(QStringLiteral("has_catalogue")).toBool(), false);
+
+    // 6. Full 2-step sign-in flow: device-code -> launch -> masked-input -> answer -> finished.
+    subscriber.clearEvents();
+    const QJsonObject beginRep = admin.request(QStringLiteral("extension-signin-begin"), {{QStringLiteral("id"), extId}});
+    QVERIFY2(beginRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(beginRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(beginRep.value(QStringLiteral("started")).toBool(), true);
+    QCOMPARE(beginRep.value(QStringLiteral("view")).toObject().value(QStringLiteral("active")).toBool(), true);
+
+    QVERIFY(subscriber.waitForEvent([&extId](const QJsonObject &ev) {
+        return ev.value(QStringLiteral("domain")) == QLatin1String("extensions")
+            && ev.value(QStringLiteral("changed_keys")).toArray().contains(QStringLiteral("signin"))
+            && ev.value(QStringLiteral("extension_id")).toString() == extId;
+    }, 5000));
+
+    QJsonObject deviceView;
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject r = admin.request(QStringLiteral("extension-signin-view"), {{QStringLiteral("id"), extId}});
+        deviceView = r.value(QStringLiteral("view")).toObject();
+        return deviceView.value(QStringLiteral("stage")).toString() == QLatin1String("device_code");
+    }, 8000));
+    QCOMPARE(deviceView.value(QStringLiteral("can_launch")).toBool(), true);
+    QCOMPARE(deviceView.value(QStringLiteral("can_answer")).toBool(), false);
+    QCOMPARE(deviceView.value(QStringLiteral("can_cancel")).toBool(), true);
+    QCOMPARE(deviceView.value(QStringLiteral("user_code")).toString(), QStringLiteral("ABCD-1234"));
+    QCOMPARE(deviceView.value(QStringLiteral("verification_uri")).toString(), QStringLiteral("https://sign-in.example.invalid"));
+    QVERIFY(deviceView.value(QStringLiteral("prompt_secret")).isBool());
+    QCOMPARE(deviceView.value(QStringLiteral("prompt_secret")).toBool(), false);
+    const QString ticket1 = deviceView.value(QStringLiteral("ticket")).toString();
+    QVERIFY(!ticket1.isEmpty());
+
+    // Broadcast deltas must never leak user codes or full launch URLs.
+    for (const QJsonObject &ev : subscriber.events()) {
+        const QByteArray raw = QJsonDocument(ev).toJson(QJsonDocument::Compact);
+        QVERIFY(!raw.contains("ABCD-1234"));
+        QVERIFY(!raw.contains("step=1"));
+    }
+
+    const QJsonObject launchRep = admin.request(QStringLiteral("extension-signin-launch"), {
+        {QStringLiteral("id"), extId},
+        {QStringLiteral("ticket"), ticket1},
+    });
+    QVERIFY2(launchRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(launchRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(launchRep.value(QStringLiteral("url")).toString(),
+             QStringLiteral("https://sign-in.example.invalid/device?step=1"));
+    QCOMPARE(launchRep.value(QStringLiteral("opened")).toBool(), true);
+
+    QJsonObject maskedView;
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject r = admin.request(QStringLiteral("extension-signin-view"), {{QStringLiteral("id"), extId}});
+        maskedView = r.value(QStringLiteral("view")).toObject();
+        return maskedView.value(QStringLiteral("stage")).toString() == QLatin1String("masked_input");
+    }, 8000));
+    QCOMPARE(maskedView.value(QStringLiteral("can_answer")).toBool(), true);
+    QCOMPARE(maskedView.value(QStringLiteral("can_launch")).toBool(), false);
+    QVERIFY2(maskedView.value(QStringLiteral("prompt_secret")).isBool(),
+             qPrintable(QJsonDocument(maskedView).toJson(QJsonDocument::Compact)));
+    QCOMPARE(maskedView.value(QStringLiteral("prompt_secret")).toBool(), true);
+    QCOMPARE(maskedView.value(QStringLiteral("input_kind")).toString(), QStringLiteral("password"));
+    QCOMPARE(maskedView.value(QStringLiteral("fields")).toArray().size(), 1);
+    const QString ticket2 = maskedView.value(QStringLiteral("ticket")).toString();
+    QVERIFY(!ticket2.isEmpty());
+
+    const QString canarySecret = QStringLiteral("synthetic-secret-answer-7788");
+    const QJsonObject ansRep = admin.request(QStringLiteral("extension-signin-answer"), {
+        {QStringLiteral("id"), extId},
+        {QStringLiteral("ticket"), ticket2},
+        {QStringLiteral("value"), canarySecret},
+    });
+    QVERIFY2(ansRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(ansRep).toJson(QJsonDocument::Compact)));
+    QVERIFY(!QJsonDocument(ansRep).toJson(QJsonDocument::Compact).contains(canarySecret.toUtf8()));
+
+    QJsonObject doneView;
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject r = admin.request(QStringLiteral("extension-signin-view"), {{QStringLiteral("id"), extId}});
+        doneView = r.value(QStringLiteral("view")).toObject();
+        return doneView.value(QStringLiteral("done")).toBool();
+    }, 8000));
+    QCOMPARE(doneView.value(QStringLiteral("succeeded")).toBool(), true);
+    QCOMPARE(doneView.value(QStringLiteral("stage")).toString(), QStringLiteral("finished"));
+    QCOMPARE(doneView.value(QStringLiteral("active")).toBool(), false);
+
+    // 7. Disconnect auto-cancel: open sign-in on a transient admin client, disconnect, verify slot frees up.
+    {
+        JsonIpcClient transient;
+        QVERIFY(transient.connectTo(fx.socketPath));
+        const QJsonObject b2 = transient.request(QStringLiteral("extension-signin-begin"), {{QStringLiteral("id"), extId}});
+        QVERIFY(b2.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(b2.value(QStringLiteral("started")).toBool(), true);
+        QVERIFY(QTest::qWaitFor([&] {
+            const QJsonObject r = transient.request(QStringLiteral("extension-signin-view"), {{QStringLiteral("id"), extId}});
+            return r.value(QStringLiteral("view")).toObject().value(QStringLiteral("stage")).toString()
+                == QLatin1String("device_code");
+        }, 8000));
+        transient.close();
+    }
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject st = admin.request(QStringLiteral("extensions-status"), {{QStringLiteral("id"), extId}});
+        const QJsonArray exts = st.value(QStringLiteral("extensions")).toArray();
+        return !exts.isEmpty() && exts.at(0).toObject().value(QStringLiteral("sign_in_available")).toBool();
+    }, 8000));
+
+    // 8. Explicit extension-signin-cancel frees slot and reports cancelled view.
+    const QJsonObject b3 = admin.request(QStringLiteral("extension-signin-begin"), {{QStringLiteral("id"), extId}});
+    QVERIFY(b3.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(b3.value(QStringLiteral("started")).toBool(), true);
+    QVERIFY(QTest::qWaitFor([&] {
+        const QJsonObject r = admin.request(QStringLiteral("extension-signin-view"), {{QStringLiteral("id"), extId}});
+        return r.value(QStringLiteral("view")).toObject().value(QStringLiteral("stage")).toString()
+            == QLatin1String("device_code");
+    }, 8000));
+    const QJsonObject cancelRep = admin.request(QStringLiteral("extension-signin-cancel"), {{QStringLiteral("id"), extId}});
+    QVERIFY(cancelRep.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(cancelRep.value(QStringLiteral("cancelled")).toBool(), true);
+    QCOMPARE(cancelRep.value(QStringLiteral("view")).toObject().value(QStringLiteral("stage")).toString(),
+             QStringLiteral("cancelled"));
+    QCOMPARE(cancelRep.value(QStringLiteral("view")).toObject().value(QStringLiteral("active")).toBool(), false);
+
+    const QJsonObject shutdownRep = admin.request(QStringLiteral("runtime-shutdown"), {{QStringLiteral("wait"), true}});
+    QVERIFY(shutdownRep.value(QStringLiteral("ok")).toBool());
+    QVERIFY(shutdownRep.value(QStringLiteral("clean")).toBool());
+    admin.close();
+    subscriber.close();
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)

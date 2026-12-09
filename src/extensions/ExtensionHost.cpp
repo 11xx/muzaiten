@@ -4215,6 +4215,7 @@ bool ExtensionHost::selectSecretBackend(ExtensionSecretBackend backend)
     return true;
 }
 ExtensionSecrets::VaultState ExtensionHost::secretVaultState() const { return d->secrets.vaultState(); }
+bool ExtensionHost::secretVaultExists() const { return d->secrets.vaultExists(); }
 void ExtensionHost::openSecretVault(bool create, ExtensionSecrets::Value passphrase)
 {
     if (!d->shuttingDown) d->secrets.openVault(create, std::move(passphrase));
@@ -5096,9 +5097,11 @@ bool ExtensionHost::beginSignIn(const QString &id, const ExtensionConnectionRef 
                 d->mediaResolver.notifySourceReadinessChanged(id, connection.id, true, {}, {});
             }
             emit extensionsChanged();
+            emit signInChanged(id);
         }, this);
     entry->signIn->begin();
     emit extensionsChanged();
+    emit signInChanged(id);
     return true;
 }
 ExtensionSignIn::View ExtensionHost::signInView(const QString &id, const QString &owner) const

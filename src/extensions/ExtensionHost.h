@@ -70,6 +70,7 @@ public:
     ExtensionSecretStatus secretStatus() const;
     bool selectSecretBackend(ExtensionSecretBackend backend);
     ExtensionSecrets::VaultState secretVaultState() const;
+    bool secretVaultExists() const;
     void openSecretVault(bool create, ExtensionSecrets::Value passphrase);
     void lockSecretVault();
     void transferSecrets(const QString &id, const ExtensionConnectionRef &connection,
@@ -193,6 +194,7 @@ signals:
     void playbackArtworkReady(ExtensionArtwork::PlaybackImage image);
     void trackThumbnailVerified(QString extensionId, QString artworkRef, QString sha256Hex);
     void secretVaultChanged();
+    void signInChanged(QString extensionId);
     void notice(QString message, int timeoutMs);
     // IPC invokes use this signal. The runtime applies queue-only semantics.
     void actionReady(ActionResult result);

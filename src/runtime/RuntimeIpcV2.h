@@ -13,6 +13,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QObject>
+#include <QPair>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -115,6 +116,11 @@ private:
             bool isDetail = false;
             IpcServer::Reply reply;
         };
+        struct DeferredQuery {
+            quint64 serial = 0;
+            ExtensionCatalogue::Query query;
+            QString accountPin;
+        };
 
         QUuid routeId;
         quint64 clientId = 0;
@@ -130,6 +136,7 @@ private:
         std::optional<ExtensionCatalogue::Result> lastPageResult;
         std::optional<ExtensionCatalogue::Result> lastDetailResult;
         QVector<PendingQuery> pending;
+        QVector<DeferredQuery> queuedBeforeSession;
     };
 
     LibraryReader *ensureLibraryReader();
@@ -164,7 +171,10 @@ private:
     void onCatalogueUpdated(const ExtensionCatalogue::Update &update);
     void onClientDisconnected(quint64 clientId);
     void closeAllCatalogueRoutes();
+    void cancelClientSignIns(quint64 clientId);
+    void cancelAllSignIns();
     QJsonObject closedCatalogueRouteError(const QUuid &routeId);
+    QJsonObject extensionVaultStatusJson() const;
 
     void publishDomainEvent(const QString &domain, const QStringList &changedKeys,
                             const QJsonObject &extra = {});
@@ -237,6 +247,17 @@ private:
     QJsonObject handleExtensionAccountsList(const QJsonObject &args);
     QJsonObject handleExtensionAccountSwitch(const QJsonObject &args);
 
+    QJsonObject handleExtensionSignInBegin(const QJsonObject &args);
+    QJsonObject handleExtensionSignInView(const QJsonObject &args);
+    QJsonObject handleExtensionSignInAnswer(const QJsonObject &args);
+    QJsonObject handleExtensionSignInLaunch(const QJsonObject &args);
+    QJsonObject handleExtensionSignInCancel(const QJsonObject &args);
+
+    QJsonObject handleExtensionVaultStatus();
+    QJsonObject handleExtensionVaultSelectBackend(const QJsonObject &args);
+    QJsonObject handleExtensionVaultOpen(const QJsonObject &args);
+    QJsonObject handleExtensionVaultLock();
+
     QJsonObject handleRadioStatus();
     QJsonObject handleRadioToggle(const QJsonObject &args);
     QJsonObject handleRadioRefresh(const QJsonObject &args);
@@ -292,4 +313,7 @@ private:
     QUuid m_openingCatalogueRoute;
     std::optional<Async::Error> m_openingCatalogueError;
     QHash<QUuid, Async::Error> m_closedCatalogueErrors;
+
+    // Per-client extension sign-in owners keyed by (clientId, extensionId).
+    QHash<QPair<quint64, QString>, QString> m_clientSignInOwners;
 };

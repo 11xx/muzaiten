@@ -251,7 +251,16 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
 
     if (command == QLatin1String("runtime-shutdown")
         || command == QLatin1String("artwork-cache-set-budget")
-        || command == QLatin1String("artwork-cache-clear")) {
+        || command == QLatin1String("artwork-cache-clear")
+        || command == QLatin1String("extension-signin-begin")
+        || command == QLatin1String("extension-signin-view")
+        || command == QLatin1String("extension-signin-answer")
+        || command == QLatin1String("extension-signin-launch")
+        || command == QLatin1String("extension-signin-cancel")
+        || command == QLatin1String("extension-vault-status")
+        || command == QLatin1String("extension-vault-select-backend")
+        || command == QLatin1String("extension-vault-open")
+        || command == QLatin1String("extension-vault-lock")) {
         return CommandCategory::Administrative;
     }
 

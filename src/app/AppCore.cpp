@@ -8541,14 +8541,21 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
     }
 
     // I8: Globally bounded per-(actor, generation) command idempotency and expiry window.
-    // Read-only and session-handshake commands bypass the mutating reply dedup cache.
+    // Read-only, session-handshake, and sensitive extension sign-in/vault commands
+    // bypass the mutating reply dedup cache so one-time launch URLs and credential
+    // operations are never cached or replayed.
     const auto category = muzaiten::ipc::classifyRuntimeCommand(command, args);
+    const bool isSensitiveAuthOrVault = command.startsWith(QLatin1String("extension-signin-"))
+        || command.startsWith(QLatin1String("extension-vault-"));
+    const bool isAdminRead = command == QLatin1String("extension-signin-view")
+        || command == QLatin1String("extension-vault-status");
     const bool isReadOnly = category == muzaiten::ipc::CommandCategory::SessionHandshake
         || category == muzaiten::ipc::CommandCategory::SemanticRead
-        || category == muzaiten::ipc::CommandCategory::DiagnosticRead;
+        || category == muzaiten::ipc::CommandCategory::DiagnosticRead
+        || isAdminRead;
     const qint64 nowMs = ipcNowMs();
     const bool hasCommandId = effectiveCommandId != 0;
-    const bool useDedup = hasCommandId && !isReadOnly;
+    const bool useDedup = hasCommandId && !isReadOnly && !isSensitiveAuthOrVault;
     QString dedupKey;
     QByteArray payloadHash;
     if (useDedup) {
@@ -8608,9 +8615,9 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
     const auto deferredMilestones = std::exchange(m_ipcDeferredMilestones, {});
     const bool succeeded = !reply.contains(QStringLiteral("error"));
     const quint64 queueRevAfter = m_player ? m_player->queueRevision() : 0;
-    const bool isMutating = category == muzaiten::ipc::CommandCategory::SemanticWrite
+    const bool isMutating = !isAdminRead && (category == muzaiten::ipc::CommandCategory::SemanticWrite
         || category == muzaiten::ipc::CommandCategory::PrivilegedPrompt
-        || category == muzaiten::ipc::CommandCategory::Administrative;
+        || category == muzaiten::ipc::CommandCategory::Administrative);
 
     if (succeeded && (isMutating || queueRevAfter != queueRevBefore || !mintedPlayInstance.isEmpty())) {
         ++m_ipcEffectWatermark;
@@ -8618,7 +8625,11 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
             || command.startsWith(QLatin1String("queue-"))
             || command == QLatin1String("enqueue")
             || command == QLatin1String("play-file");
-        const QString deltaDomain = queueChanged ? QStringLiteral("queue") : QStringLiteral("playback");
+        const bool extensionDomain = command.startsWith(QLatin1String("extensions-"))
+            || command.startsWith(QLatin1String("extension-"));
+        const QString deltaDomain = queueChanged
+            ? QStringLiteral("queue")
+            : (extensionDomain ? QStringLiteral("extensions") : QStringLiteral("playback"));
         QStringList changedKeys{command};
         if (queueChanged) changedKeys.append(QStringLiteral("queue"));
         if (!mintedPlayInstance.isEmpty()) changedKeys.append(QStringLiteral("play_instance"));

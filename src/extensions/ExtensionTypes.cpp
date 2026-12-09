@@ -121,9 +121,28 @@ QString ExtensionStatus::compatibilityMessage() const
 QJsonObject extensionStatusJson(const ExtensionStatus &status)
 {
     QJsonArray actions;
-    for (const auto &a : status.actions)
-        actions.append(QJsonObject{{QStringLiteral("id"), a.id}, {QStringLiteral("label"), a.label},
-                                   {QStringLiteral("placement"), a.placement}, {QStringLiteral("input"), a.input}});
+    for (const auto &a : status.actions) {
+        QJsonObject actionObj{
+            {QStringLiteral("id"), a.id},
+            {QStringLiteral("label"), a.label},
+            {QStringLiteral("placement"), a.placement},
+            {QStringLiteral("input"), a.input},
+        };
+        if (a.catalogue.has_value()) {
+            QJsonArray fields;
+            for (const auto &field : a.catalogue->fields) {
+                fields.append(QJsonObject{
+                    {QStringLiteral("id"), field.id},
+                    {QStringLiteral("label"), field.label},
+                });
+            }
+            actionObj.insert(QStringLiteral("catalogue"), QJsonObject{
+                {QStringLiteral("outcome"), a.catalogue->outcome},
+                {QStringLiteral("fields"), fields},
+            });
+        }
+        actions.append(actionObj);
+    }
     QJsonArray destinations;
     for (const auto &d : status.destinations) {
         destinations.append(QJsonObject{{QStringLiteral("id"), d.id}, {QStringLiteral("label"), d.label}});
@@ -182,6 +201,9 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
             {QStringLiteral("account_handle"), status.accountHandle},
             {QStringLiteral("readiness"), readiness}, {QStringLiteral("connections"), connections},
             {QStringLiteral("compatibility"), status.compatibilityJson()},
+            {QStringLiteral("enabled"), extensionCanInvokeActions(status.state)},
+            {QStringLiteral("can_invoke_actions"), extensionCanInvokeActions(status.state)},
+            {QStringLiteral("has_catalogue"), status.granted.contains(QStringLiteral("catalogue"))},
             {QStringLiteral("state"), extensionStateName(status.state)}, {QStringLiteral("message"), status.message},
             {QStringLiteral("actions"), actions}, {QStringLiteral("destinations"), destinations},
             {QStringLiteral("outbox_backlog"), status.outboxBacklog},

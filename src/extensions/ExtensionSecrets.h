@@ -54,6 +54,7 @@ public:
     ExtensionSecretStatus status() const;
     void selectBackend(ExtensionSecretBackend backend);
     VaultState vaultState() const;
+    bool vaultExists() const;
     void openVault(bool create, Value passphrase);
     void lockVault();
     void transfer(const QString &extension, const QByteArray &fingerprint, const QString &connection,

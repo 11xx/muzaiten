@@ -125,6 +125,74 @@ typedef struct mzt_ctx_item {
     char arg_str[256];
 } mzt_ctx_item;
 
+typedef struct mzt_ext_nav_entry {
+    bool is_detail;
+    bool is_search;
+    char extension_id[96];
+    char destination[64];
+    char query[256];
+    char service[64];
+    char item_type[64];
+    char key[192];
+    char kind[32];
+    char title[192];
+} mzt_ext_nav_entry;
+
+typedef enum mzt_ext_hit_kind {
+    MZT_EXT_HIT_NONE = 0,
+    MZT_EXT_HIT_DEST_PILL,
+    MZT_EXT_HIT_DEST_OVERFLOW,
+    MZT_EXT_HIT_BREADCRUMB,
+    MZT_EXT_HIT_SEC_HDR,
+    MZT_EXT_HIT_CARD,
+    MZT_EXT_HIT_LIST_HDR,
+    MZT_EXT_HIT_LIST_ROW,
+    MZT_EXT_HIT_COMP_ACTION,
+    MZT_EXT_HIT_SEC_LOAD_MORE,
+    MZT_EXT_HIT_PAGE_LOAD_MORE,
+} mzt_ext_hit_kind;
+
+typedef struct mzt_ext_hit {
+    mzt_ext_hit_kind kind;
+    gishur_box rect;
+    int index;      /* dest idx, breadcrumb idx (-1=root), section idx, item idx, or action idx */
+    int aux;        /* section idx for cards/rows, or sub-index */
+} mzt_ext_hit;
+
+typedef struct mzt_ext_drop_item {
+    bool is_sep;
+    bool is_header;
+    bool is_manage;
+    char extension_id[96];
+    char destination_id[64];
+    char label[160];
+} mzt_ext_drop_item;
+
+typedef enum mzt_ext_mgr_hit_kind {
+    MZT_MGR_HIT_NONE = 0,
+    MZT_MGR_HIT_EXT_ROW,
+    MZT_MGR_HIT_EXT_TOGGLE,
+    MZT_MGR_HIT_EXT_AUTO_UPD,
+    MZT_MGR_HIT_EXT_UPDATE,
+    MZT_MGR_HIT_EXT_SIGNIN,
+    MZT_MGR_HIT_EXT_CONNECT,
+    MZT_MGR_HIT_EXT_OPEN,
+    MZT_MGR_HIT_CONN_REMOVE,
+    MZT_MGR_HIT_SIGNIN_CHOICE,
+    MZT_MGR_HIT_SIGNIN_COPY,
+    MZT_MGR_HIT_SIGNIN_LAUNCH,
+    MZT_MGR_HIT_SIGNIN_SUBMIT,
+    MZT_MGR_HIT_SIGNIN_CANCEL,
+    MZT_MGR_HIT_SIGNIN_INPUT,
+} mzt_ext_mgr_hit_kind;
+
+typedef struct mzt_ext_mgr_hit {
+    mzt_ext_mgr_hit_kind kind;
+    gishur_box rect;
+    int ext_index;
+    int aux_index;
+} mzt_ext_mgr_hit;
+
 typedef struct mzt_ctx_menu {
     bool open;
     float anchor_x;
@@ -275,16 +343,20 @@ enum {
     ID_EXT_SUBHDR = 600,
     ID_EXT_BACK,
     ID_EXT_TITLE,
+    ID_EXT_BREADCRUMBS,
+    ID_EXT_DEST_BAR,
+    ID_EXT_SEARCH_CLEAR,
     ID_EXT_SEARCH_BOX = 606,
     ID_EXT_SEARCH_BTN,
     ID_EXT_ACCT_BTN,
     ID_EXT_MORE_BTN,
     ID_EXT_TELEMETRY,
     ID_EXT_NEXT_PAGE,
-    ID_EXT_SEC_HDR_0 = 612,
+    ID_EXT_MANAGE_BTN,
+    ID_EXT_SEC_HDR_0 = 613,
     ID_EXT_SEC_HDR_1,
     ID_EXT_SEC_HDR_2,
-    ID_EXT_CAROUSEL_0 = 615,
+    ID_EXT_CAROUSEL_0 = 616,
     ID_EXT_CAROUSEL_1,
     ID_EXT_CARD_0_BASE = 620, /* 620..629 */
     ID_EXT_CARD_1_BASE = 630, /* 630..639 */
@@ -389,7 +461,30 @@ enum {
     ID_SH_BTN_RESET_LAYOUT,
     ID_SH_BTN_SAVE_LAYOUT,
 
-    /* Auth sheet controls (P6b) */
+    /* Auth & Extensions Manager sheet controls (P6b + Slice 4) */
+    ID_SH_EXT_TOPBAR,
+    ID_SH_EXT_CHECK_UPD,
+    ID_SH_EXT_ONLINE_CHK,
+    ID_SH_EXT_INSTALL_BOX,
+    ID_SH_EXT_INSTALL_BTN,
+    ID_SH_EXT_LIST_VP,
+    ID_SH_EXT_DETAIL_VP,
+    ID_SH_SIGNIN_PANEL,
+    ID_SH_SIGNIN_INPUT,
+    ID_SH_SIGNIN_LAUNCH,
+    ID_SH_SIGNIN_COPY,
+    ID_SH_SIGNIN_SUBMIT,
+    ID_SH_SIGNIN_CANCEL,
+    ID_SH_VAULT_ROW,
+    ID_SH_VAULT_KEYRING,
+    ID_SH_VAULT_PASS,
+    ID_SH_VAULT_MEM,
+    ID_SH_VAULT_STATUS,
+    ID_SH_VAULT_BTNS,
+    ID_SH_VAULT_CREATE,
+    ID_SH_VAULT_UNLOCK,
+    ID_SH_VAULT_LOCK,
+
     ID_SH_PW_GRP,
     ID_SH_PW_LBL,
     ID_SH_PW_FIELD,
@@ -700,6 +795,8 @@ struct mzt_ui {
     int open_menu_idx; /* -1 or 0..9 */
     bool compact_menu_open;
     bool ext_dropdown_open;
+    bool ext_acct_popover_open;
+    bool ext_dest_overflow_open;
     bool volume_popover_open;
     bool heart_menu_open;
     bool details_dialog_open;
@@ -728,6 +825,12 @@ struct mzt_ui {
     mzt_popup_rect popup_compact_picker_rect;
     int compact_picker_hover;
     mzt_popup_rect popup_ext_rect;
+    mzt_popup_rect popup_ext_acct_rect;
+    mzt_popup_rect popup_ext_dest_overflow_rect;
+    int ext_dest_overflow_first;
+    mzt_ext_drop_item *ext_drop_items;
+    int ext_drop_count;
+    int ext_drop_cap;
     mzt_popup_rect popup_vol_rect;
     mzt_popup_rect popup_vol_slider_rect;
     mzt_popup_rect popup_heart_rect;
@@ -830,11 +933,42 @@ struct mzt_ui {
     bool scrobbler_offline_mode;
     char scrobbler_status[3][64];
 
-    /* Extensions (YouTube Music) catalogue state */
-    int ext_subtab; /* 0=Home, 1=Library, 2=Playlists */
-    bool ext_sec_collapsed[3];
-    int ext_selected_card[2];
+    /* Extensions Catalogue state (dynamically grown, zero fixed caps) */
+    int ext_subtab;
+    char ext_active_dest[64];
+    bool *ext_sec_collapsed;
+    int ext_sec_collapsed_cap;
+    int ext_selected_item;
     p6_text_input ext_search_input;
+    double ext_scroll_y;
+    double last_ext_max_scroll;
+    mzt_smooth_scroller ext_smooth;
+    mzt_overlay_scrollbar ext_sb;
+    mzt_ext_nav_entry *ext_nav_stack;
+    int ext_nav_count;
+    int ext_nav_cap;
+    mzt_ext_hit *ext_hits;
+    int ext_hit_count;
+    int ext_hit_cap;
+
+    /* Extensions Manager sheet state (dynamically grown, zero fixed caps) */
+    int ext_mgr_selected;
+    double ext_mgr_list_scroll_y;
+    double ext_mgr_list_max_scroll;
+    mzt_smooth_scroller ext_mgr_list_smooth;
+    double ext_mgr_detail_scroll_y;
+    double ext_mgr_detail_max_scroll;
+    mzt_smooth_scroller ext_mgr_detail_smooth;
+    p6_text_input ext_install_input;
+    gishur_box last_ext_install_text_box;
+    p6_text_input ext_signin_text_input;
+    gishur_box last_ext_signin_text_box;
+    int ext_signin_selected_choice;
+    bool live_ext_vault_requested;
+    double live_ext_signin_poll_ms;
+    mzt_ext_mgr_hit *ext_mgr_hits;
+    int ext_mgr_hit_count;
+    int ext_mgr_hit_cap;
 
     /* Live IPC v2 view synchronization state */
     bool live_lib_init_requested;
@@ -881,6 +1015,7 @@ struct mzt_ui {
     uint64_t live_seen_ext_rev;
     uint64_t live_ext_retry_rev;
     char live_ext_opened_id[96];
+    char live_ext_dest_sent[64];
     int live_ext_subtab_sent;
 
     char live_art_current_key_sent[96];
@@ -1060,6 +1195,8 @@ static inline bool mzt_has_any_overlay(const mzt_ui *ui) {
            ui->active_modal != MZT_MODAL_NONE ||
            ui->diff_modal_open ||
            ui->ext_dropdown_open ||
+           ui->ext_acct_popover_open ||
+           ui->ext_dest_overflow_open ||
            ui->volume_popover_open ||
            ui->heart_menu_open ||
            ui->details_dialog_open ||
@@ -1151,7 +1288,27 @@ void mzt_blur_all_text_inputs(mzt_ui *ui);
 bool mzt_str_assign(char **dst, const char *src);
 const char *mzt_str_or_empty(const char *s);
 
+/* Dynamic Extensions catalogue & manager helpers (ui_core.c) */
+const mzt_ext_info *mzt_pick_browsable_ext(const mzt_ipc_state *st);
+int mzt_ext_find_dest_index(const mzt_ext_info *ext, const char *dest_id);
+bool mzt_ext_item_is_browsable(const mzt_ext_item *it);
+void mzt_ext_nav_clear(mzt_ui *ui);
+bool mzt_ext_nav_push(mzt_ui *ui, const mzt_ext_nav_entry *entry);
+bool mzt_ext_nav_pop(mzt_ui *ui, mzt_ext_nav_entry *out_top);
+void mzt_ext_nav_truncate(mzt_ui *ui, int new_count);
+bool mzt_ext_sec_is_collapsed(const mzt_ui *ui, int sec_idx);
+void mzt_ext_sec_toggle_collapsed(mzt_ui *ui, int sec_idx);
+void mzt_ext_hits_clear(mzt_ui *ui);
+bool mzt_ext_hits_push(mzt_ui *ui, mzt_ext_hit_kind kind, const gishur_box *rect, int index, int aux);
+const mzt_ext_hit *mzt_ext_hit_at(const mzt_ui *ui, float mx, float my);
+void mzt_ext_drop_clear(mzt_ui *ui);
+bool mzt_ext_drop_push(mzt_ui *ui, const mzt_ext_drop_item *item);
+void mzt_ext_mgr_hits_clear(mzt_ui *ui);
+bool mzt_ext_mgr_hits_push(mzt_ui *ui, mzt_ext_mgr_hit_kind kind, const gishur_box *rect,
+                           int ext_index, int aux_index);
+const mzt_ext_mgr_hit *mzt_ext_mgr_hit_at(const mzt_ui *ui, float mx, float my);
+
 /* Modal sheets frame builder (ui_sheets.c) */
-void mzt_ui_build_sheet_overlay(mzt_ui *ui, float vw, float vh, umber_frame *out_frame);
+void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh, umber_frame *out_frame);
 
 #endif

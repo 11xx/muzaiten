@@ -3,8 +3,31 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
-void mzt_ui_build_sheet_overlay(mzt_ui *ui, float vw, float vh, umber_frame *out_frame) {
+static uint32_t ext_state_badge_bg(const mzt_theme *th, const char *state) {
+    if (state == NULL || state[0] == '\0') return th->btn_normal;
+    if (strcasecmp(state, "ready") == 0 || strcasecmp(state, "connected") == 0) return th->ok_bg;
+    if (strcasecmp(state, "crashed") == 0 || strcasecmp(state, "refused") == 0 ||
+        strcasecmp(state, "error") == 0) return th->err_bg;
+    if (strcasecmp(state, "needs-sign-in") == 0 || strcasecmp(state, "needs_sign_in") == 0 ||
+        strcasecmp(state, "needs-attention") == 0 || strcasecmp(state, "needs_attention") == 0 ||
+        strcasecmp(state, "starting") == 0) return th->info_bg;
+    return th->btn_normal;
+}
+
+static uint32_t ext_state_badge_fg(const mzt_theme *th, const char *state) {
+    if (state == NULL || state[0] == '\0') return th->text_muted;
+    if (strcasecmp(state, "ready") == 0 || strcasecmp(state, "connected") == 0) return th->ok_text;
+    if (strcasecmp(state, "crashed") == 0 || strcasecmp(state, "refused") == 0 ||
+        strcasecmp(state, "error") == 0) return th->err_text;
+    if (strcasecmp(state, "needs-sign-in") == 0 || strcasecmp(state, "needs_sign_in") == 0 ||
+        strcasecmp(state, "needs-attention") == 0 || strcasecmp(state, "needs_attention") == 0 ||
+        strcasecmp(state, "starting") == 0) return th->info_text;
+    return th->text_secondary;
+}
+
+void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh, umber_frame *out_frame) {
     const mzt_layout_config *cfg = &ui->layout;
     const mzt_theme *th = ui->theme;
     gishur_box b = {0};
@@ -12,7 +35,8 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, float vw, float vh, umber_frame *out
     bool compact_h = (vh < 460.0f);
     bool is_settings = (ui->active_sheet == MZT_SHEET_SETTINGS);
     bool two_col = is_settings && !compact_h && vw >= 760.0f;
-    float card_w = is_settings ? (two_col ? 740.0f : 520.0f) : 520.0f;
+    bool two_col_mgr = !is_settings && !compact_h && vw >= 780.0f && vh >= 520.0f;
+    float card_w = is_settings ? (two_col ? 740.0f : 520.0f) : (two_col_mgr ? 860.0f : 540.0f);
     if (card_w > vw - 32.0f) card_w = vw - 32.0f;
     if (card_w < 300.0f) card_w = 300.0f;
 
@@ -79,7 +103,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, float vw, float vh, umber_frame *out
         shdr.gap = 8.0f;
         gishur_node_idx n_shdr = mzt_push_node(ui->sheet_gctx, &shdr);
 
-        const char *stitle = is_settings ? "Settings & Layout" : "Extensions & Protected Credentials";
+        const char *stitle = is_settings ? "Settings & Layout" : "Extensions Manager & Secret Storage";
         mzt_push_text_node(ui->sheet_gctx, ID_SH_TITLE, n_shdr, stitle, STYLE_HEADING,
                            gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(22.0f));
         gishur_decl sclose = gishur_decl_default(gishur_id_make(ID_SH_CLOSE), n_shdr);
@@ -89,7 +113,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, float vw, float vh, umber_frame *out
 
         const char *ssub = is_settings
             ? "Audio playback controls, live runtime sync, theme, and declarative workspace layout"
-            : "Protected API token entry with clipboard refusal and secure memory wipe";
+            : "Manage installed extensions, updates, connections, sign-in, and protected vault storage";
         mzt_push_text_node(ui->sheet_gctx, ID_SH_SUBTITLE, n_sh_card, ssub, STYLE_CAPTION,
                            gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
 
@@ -379,46 +403,181 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, float vw, float vh, umber_frame *out
                 mzt_push_node(ui->sheet_gctx, &bsav);
             }
         } else {
-            gishur_decl pwg = gishur_decl_default(gishur_id_make(ID_SH_PW_GRP), n_sh_card);
+            bool has_signin = (ipc != NULL && (ipc->ext_signin.active || ipc->ext_signin.stage[0] != '\0'));
+            bool has_notice = (ui->auth_notice[0] != '\0' || (ipc != NULL && ipc->ext_manager_notice[0] != '\0'));
+
+            /* Top bar: Check for Updates | Online checks | Install from path/URL + Install */
+            gishur_decl tbar = gishur_decl_default(gishur_id_make(ID_SH_EXT_TOPBAR), n_sh_card);
+            tbar.axis = GISHUR_AXIS_HORIZONTAL;
+            tbar.cross_align = GISHUR_ALIGN_CENTER;
+            tbar.width = gishur_size_grow(0.0f, 0.0f);
+            tbar.height = gishur_size_fixed(28.0f);
+            tbar.gap = 6.0f;
+            gishur_node_idx n_tbar = mzt_push_node(ui->sheet_gctx, &tbar);
+
+            gishur_decl bchk = gishur_decl_default(gishur_id_make(ID_SH_EXT_CHECK_UPD), n_tbar);
+            bchk.width = gishur_size_fixed(122.0f); bchk.height = gishur_size_fixed(26.0f);
+            mzt_push_node(ui->sheet_gctx, &bchk);
+
+            gishur_decl bonl = gishur_decl_default(gishur_id_make(ID_SH_EXT_ONLINE_CHK), n_tbar);
+            bonl.width = gishur_size_fixed(154.0f); bonl.height = gishur_size_fixed(24.0f);
+            mzt_push_node(ui->sheet_gctx, &bonl);
+
+            gishur_decl bins_box = gishur_decl_default(gishur_id_make(ID_SH_EXT_INSTALL_BOX), n_tbar);
+            bins_box.width = gishur_size_grow(100.0f, 0.0f); bins_box.height = gishur_size_fixed(26.0f);
+            mzt_push_node(ui->sheet_gctx, &bins_box);
+
+            gishur_decl bins_btn = gishur_decl_default(gishur_id_make(ID_SH_EXT_INSTALL_BTN), n_tbar);
+            bins_btn.width = gishur_size_fixed(62.0f); bins_btn.height = gishur_size_fixed(26.0f);
+            mzt_push_node(ui->sheet_gctx, &bins_btn);
+
+            gishur_node_idx n_mgr_right = n_sh_card;
+            if (two_col_mgr) {
+                float body_max_h = vh - 190.0f;
+                if (body_max_h < 280.0f) body_max_h = 280.0f;
+                if (body_max_h > 440.0f) body_max_h = 440.0f;
+
+                gishur_decl cols = gishur_decl_default(gishur_id_make(ID_SH_COLUMNS), n_sh_card);
+                cols.axis = GISHUR_AXIS_HORIZONTAL;
+                cols.cross_align = GISHUR_ALIGN_STRETCH;
+                cols.width = gishur_size_grow(0.0f, 0.0f);
+                cols.height = gishur_size_fit(0.0f, 0.0f);
+                cols.gap = 14.0f;
+                gishur_node_idx n_cols = mzt_push_node(ui->sheet_gctx, &cols);
+
+                float ext_col_w = floorf((card_w - 40.0f - 14.0f) * 0.45f);
+                gishur_decl cl = gishur_decl_default(gishur_id_make(ID_SH_COL_LEFT), n_cols);
+                cl.axis = GISHUR_AXIS_VERTICAL;
+                cl.cross_align = GISHUR_ALIGN_STRETCH;
+                cl.width = gishur_size_fixed(ext_col_w);
+                cl.height = gishur_size_fixed(body_max_h);
+                cl.gap = 4.0f;
+                gishur_node_idx n_cl = mzt_push_node(ui->sheet_gctx, &cl);
+
+                gishur_decl lvp = gishur_decl_default(gishur_id_make(ID_SH_EXT_LIST_VP), n_cl);
+                lvp.width = gishur_size_grow(0.0f, 0.0f);
+                lvp.height = gishur_size_grow(0.0f, 0.0f);
+                lvp.flags |= GISHUR_DECL_CLIP;
+                mzt_push_node(ui->sheet_gctx, &lvp);
+
+                gishur_decl cr = gishur_decl_default(gishur_id_make(ID_SH_COL_RIGHT), n_cols);
+                cr.axis = GISHUR_AXIS_VERTICAL;
+                cr.cross_align = GISHUR_ALIGN_STRETCH;
+                cr.width = gishur_size_grow(260.0f, 0.0f);
+                cr.height = gishur_size_fit(0.0f, 0.0f);
+                cr.gap = 6.0f;
+                n_mgr_right = mzt_push_node(ui->sheet_gctx, &cr);
+
+                /* Connections & Selected Extension Inspector viewport */
+                gishur_decl dvp = gishur_decl_default(gishur_id_make(ID_SH_EXT_DETAIL_VP), n_mgr_right);
+                dvp.width = gishur_size_grow(0.0f, 0.0f);
+                dvp.height = gishur_size_fixed(has_signin ? 104.0f : 138.0f);
+                dvp.flags |= GISHUR_DECL_CLIP;
+                mzt_push_node(ui->sheet_gctx, &dvp);
+            } else {
+                gishur_decl lvp = gishur_decl_default(gishur_id_make(ID_SH_EXT_LIST_VP), n_sh_card);
+                lvp.width = gishur_size_grow(0.0f, 0.0f);
+                lvp.height = gishur_size_fixed(compact_h ? 64.0f : 96.0f);
+                lvp.flags |= GISHUR_DECL_CLIP;
+                mzt_push_node(ui->sheet_gctx, &lvp);
+            }
+
+            /* Interactive Sign-In Panel (shown when sign-in flow is active or has status) */
+            if (has_signin) {
+                bool show_nonsecret_in = (ipc->ext_signin.can_answer && !ipc->ext_signin.prompt_secret &&
+                                          ipc->ext_signin.choice_count == 0);
+                float sp_h = 84.0f;
+                if (ipc->ext_signin.user_code[0] != '\0') sp_h += 24.0f;
+                if (ipc->ext_signin.choice_count > 0) sp_h += 28.0f;
+                if (show_nonsecret_in) sp_h += 30.0f;
+                gishur_decl sp = gishur_decl_default(gishur_id_make(ID_SH_SIGNIN_PANEL), n_mgr_right);
+                sp.axis = GISHUR_AXIS_VERTICAL;
+                sp.cross_align = GISHUR_ALIGN_STRETCH;
+                sp.width = gishur_size_grow(0.0f, 0.0f);
+                sp.height = gishur_size_fixed(sp_h);
+                sp.padding = gishur_edges_xy(8.0f, 6.0f);
+                sp.gap = 4.0f;
+                sp.flags |= GISHUR_DECL_CLIP;
+                mzt_push_node(ui->sheet_gctx, &sp);
+            }
+
+            /* Secret Storage & Passphrase Vault selector + status */
+            gishur_decl vrow = gishur_decl_default(gishur_id_make(ID_SH_VAULT_ROW), n_mgr_right);
+            vrow.axis = GISHUR_AXIS_HORIZONTAL;
+            vrow.cross_align = GISHUR_ALIGN_CENTER;
+            vrow.width = gishur_size_grow(0.0f, 0.0f);
+            vrow.height = gishur_size_fixed(26.0f);
+            vrow.gap = 6.0f;
+            gishur_node_idx n_vrow = mzt_push_node(ui->sheet_gctx, &vrow);
+
+            uint64_t vids[3] = {ID_SH_VAULT_KEYRING, ID_SH_VAULT_PASS, ID_SH_VAULT_MEM};
+            for (int vi = 0; vi < 3; ++vi) {
+                gishur_decl vb = gishur_decl_default(gishur_id_make(vids[vi]), n_vrow);
+                vb.width = gishur_size_grow(0.0f, 0.0f);
+                vb.height = gishur_size_fixed(24.0f);
+                mzt_push_node(ui->sheet_gctx, &vb);
+            }
+
+            mzt_push_text_node(ui->sheet_gctx, ID_SH_VAULT_STATUS, n_mgr_right, "Secret storage status",
+                               STYLE_CAPTION, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
+
+            /* Protected password field (serves Vault Passphrase, Secret Sign-In, & P6b credential entry) */
+            gishur_decl pwg = gishur_decl_default(gishur_id_make(ID_SH_PW_GRP), n_mgr_right);
             pwg.axis = GISHUR_AXIS_VERTICAL;
             pwg.cross_align = GISHUR_ALIGN_STRETCH;
             pwg.width = gishur_size_grow(0.0f, 0.0f);
-            pwg.gap = 6.0f;
+            pwg.gap = 4.0f;
             gishur_node_idx n_pwg = mzt_push_node(ui->sheet_gctx, &pwg);
-            mzt_push_text_node(ui->sheet_gctx, ID_SH_PW_LBL, n_pwg, "Service API Token (ListenBrainz / Last.fm)",
-                               STYLE_SMALL_BOLD, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(16.0f));
+            mzt_push_text_node(ui->sheet_gctx, ID_SH_PW_LBL, n_pwg, "Vault Passphrase / Protected Credential",
+                               STYLE_SMALL_BOLD, gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
             gishur_decl pwf = gishur_decl_default(gishur_id_make(ID_SH_PW_FIELD), n_pwg);
             pwf.width = gishur_size_grow(0.0f, 0.0f);
-            pwf.height = gishur_size_fixed(36.0f);
+            pwf.height = gishur_size_fixed(34.0f);
             mzt_push_node(ui->sheet_gctx, &pwf);
 
-            gishur_decl rrow = gishur_decl_default(gishur_id_make(ID_SH_REVEAL_ROW), n_sh_card);
+            gishur_decl rrow = gishur_decl_default(gishur_id_make(ID_SH_REVEAL_ROW), n_mgr_right);
             rrow.axis = GISHUR_AXIS_HORIZONTAL;
             rrow.cross_align = GISHUR_ALIGN_CENTER;
             rrow.width = gishur_size_grow(0.0f, 0.0f);
-            rrow.height = gishur_size_fixed(28.0f);
-            rrow.gap = 12.0f;
+            rrow.height = gishur_size_fixed(24.0f);
+            rrow.gap = 10.0f;
             gishur_node_idx n_rrow = mzt_push_node(ui->sheet_gctx, &rrow);
             mzt_push_text_node(ui->sheet_gctx, ID_SH_REVEAL_LBL, n_rrow,
-                               "Reveal Token (visual only, snapshots stay masked)", STYLE_SMALL_BOLD,
-                               gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(16.0f));
+                               "Reveal secret (visual only, snapshots stay masked)", STYLE_CAPTION,
+                               gishur_size_grow(0.0f, 0.0f), gishur_size_fixed(15.0f));
             gishur_decl rsw = gishur_decl_default(gishur_id_make(ID_SH_REVEAL_SW), n_rrow);
             rsw.width = gishur_size_fixed(42.0f);
             rsw.height = gishur_size_fixed(22.0f);
             mzt_push_node(ui->sheet_gctx, &rsw);
 
-            if (ui->auth_notice[0] != '\0') {
-                gishur_decl nbox = gishur_decl_default(gishur_id_make(ID_SH_AUTH_NOTICE), n_sh_card);
+            /* Vault action buttons: Create Vault | Unlock Vault | Lock Vault */
+            gishur_decl vbtns = gishur_decl_default(gishur_id_make(ID_SH_VAULT_BTNS), n_mgr_right);
+            vbtns.axis = GISHUR_AXIS_HORIZONTAL;
+            vbtns.cross_align = GISHUR_ALIGN_CENTER;
+            vbtns.width = gishur_size_grow(0.0f, 0.0f);
+            vbtns.height = gishur_size_fixed(26.0f);
+            vbtns.gap = 6.0f;
+            gishur_node_idx n_vbtns = mzt_push_node(ui->sheet_gctx, &vbtns);
+            uint64_t vbids[3] = {ID_SH_VAULT_CREATE, ID_SH_VAULT_UNLOCK, ID_SH_VAULT_LOCK};
+            for (int vi = 0; vi < 3; ++vi) {
+                gishur_decl vb = gishur_decl_default(gishur_id_make(vbids[vi]), n_vbtns);
+                vb.width = gishur_size_grow(0.0f, 0.0f);
+                vb.height = gishur_size_fixed(26.0f);
+                mzt_push_node(ui->sheet_gctx, &vb);
+            }
+
+            if (has_notice) {
+                gishur_decl nbox = gishur_decl_default(gishur_id_make(ID_SH_AUTH_NOTICE), n_mgr_right);
                 nbox.width = gishur_size_grow(0.0f, 0.0f);
-                nbox.height = gishur_size_fixed(28.0f);
+                nbox.height = gishur_size_fixed(26.0f);
                 mzt_push_node(ui->sheet_gctx, &nbox);
             }
 
-            gishur_decl abtns = gishur_decl_default(gishur_id_make(ID_SH_AUTH_BTNS), n_sh_card);
+            gishur_decl abtns = gishur_decl_default(gishur_id_make(ID_SH_AUTH_BTNS), n_mgr_right);
             abtns.axis = GISHUR_AXIS_HORIZONTAL;
             abtns.cross_align = GISHUR_ALIGN_CENTER;
             abtns.width = gishur_size_grow(0.0f, 0.0f);
-            abtns.height = gishur_size_fixed(32.0f);
+            abtns.height = gishur_size_fixed(30.0f);
             abtns.gap = 8.0f;
             gishur_node_idx n_abtns = mzt_push_node(ui->sheet_gctx, &abtns);
 
@@ -428,13 +587,13 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, float vw, float vh, umber_frame *out
             mzt_push_node(ui->sheet_gctx, &asp);
 
             gishur_decl bcancel = gishur_decl_default(gishur_id_make(ID_SH_BTN_CANCEL), n_abtns);
-            bcancel.width = gishur_size_fixed(86.0f);
-            bcancel.height = gishur_size_fixed(32.0f);
+            bcancel.width = gishur_size_fixed(80.0f);
+            bcancel.height = gishur_size_fixed(30.0f);
             mzt_push_node(ui->sheet_gctx, &bcancel);
 
             gishur_decl bsub = gishur_decl_default(gishur_id_make(ID_SH_BTN_SUBMIT), n_abtns);
-            bsub.width = gishur_size_fixed(112.0f);
-            bsub.height = gishur_size_fixed(32.0f);
+            bsub.width = gishur_size_fixed(108.0f);
+            bsub.height = gishur_size_fixed(30.0f);
             mzt_push_node(ui->sheet_gctx, &bsub);
         }
 
@@ -519,7 +678,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, float vw, float vh, umber_frame *out
     }
 
     if (mzt_find_box(&sgf, ID_SH_TITLE, &b)) {
-        const char *stitle = is_settings ? "Settings & Layout" : "Extensions & Protected Credentials";
+        const char *stitle = is_settings ? "Settings & Layout" : "Extensions Manager & Secret Storage";
         mzt_emit_text(ui, ID_SH_TITLE, &b, stitle, STYLE_HEADING, th->text_primary, false, false, 0U);
     }
     if (mzt_find_box(&sgf, ID_SH_CLOSE, &b)) {
@@ -528,7 +687,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, float vw, float vh, umber_frame *out
     if (mzt_find_box(&sgf, ID_SH_SUBTITLE, &b)) {
         const char *ssub = is_settings
             ? "Audio playback controls, live runtime sync, theme, and declarative workspace layout"
-            : "Protected API token entry with clipboard refusal and secure memory wipe";
+            : "Manage installed extensions, updates, connections, sign-in, and protected vault storage";
         mzt_emit_text(ui, ID_SH_SUBTITLE, &b, ssub, STYLE_CAPTION, th->text_secondary, false, false, 0U);
     }
 
@@ -762,10 +921,328 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, float vw, float vh, umber_frame *out
             }
         }
     } else {
+        mzt_ext_mgr_hits_clear(ui);
+        size_t ext_n = (ipc != NULL) ? ipc->extension_count : 0U;
+        if (ext_n == 0U) ui->ext_mgr_selected = 0;
+        else if (ui->ext_mgr_selected < 0) ui->ext_mgr_selected = 0;
+        else if ((size_t)ui->ext_mgr_selected >= ext_n) ui->ext_mgr_selected = (int)(ext_n - 1U);
+
+        /* Top bar: Check for Updates | Online checks | Install from path/URL | Install */
+        if (mzt_find_box(&sgf, ID_SH_EXT_CHECK_UPD, &b)) {
+            const char *clbl = (ipc != NULL && ipc->ext_release_busy) ? "Checking..." : "Check for Updates";
+            mzt_emit_kv_button(ui, ID_SH_EXT_CHECK_UPD, &b, clbl, false, false,
+                               mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+        }
+        if (mzt_find_box(&sgf, ID_SH_EXT_ONLINE_CHK, &b)) {
+            mzt_emit_adwaita_checkbox_row(ui, ID_SH_EXT_ONLINE_CHK, &b, "Online release checks",
+                                          ipc != NULL && ipc->ext_online_checks,
+                                          mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+        }
+        if (mzt_find_box(&sgf, ID_SH_EXT_INSTALL_BOX, &b)) {
+            mzt_emit_text_input(ui, ID_SH_EXT_INSTALL_BOX, &b, &ui->ext_install_input,
+                                "Install from path or URL...", STYLE_SMALL, 8.0f, 8.0f, 4.0f, 0U,
+                                &ui->last_ext_install_text_box);
+        }
+        if (mzt_find_box(&sgf, ID_SH_EXT_INSTALL_BTN, &b)) {
+            mzt_emit_kv_button(ui, ID_SH_EXT_INSTALL_BTN, &b, "Install", false, false,
+                               mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+        }
+
+        /* Installed Extensions scrollable list (ZERO fixed cap) */
+        if (mzt_find_box(&sgf, ID_SH_EXT_LIST_VP, &b)) {
+            mzt_emit_fill(ui, ID_SH_EXT_LIST_VP, &b, 6.0f, th->surface_content, 0U);
+            mzt_emit_border(ui, ID_SH_EXT_LIST_VP, &b, 6.0f, 1.0f, th->border_subtle, 0U);
+            uint16_t lclip = mzt_push_clip(ui, &b);
+
+            if (ext_n == 0U) {
+                ui->ext_mgr_list_max_scroll = 0.0;
+                ui->ext_mgr_list_scroll_y = 0.0;
+                mzt_emit_text(ui, ID_SH_EXT_LIST_VP, &b, "No extensions installed.",
+                              STYLE_SMALL, th->text_muted, true, false, lclip);
+            } else {
+                float card_h = 72.0f;
+                float gap = 6.0f;
+                float total_h = 8.0f + (float)ext_n * (card_h + gap);
+                double max_sc = (double)total_h - (double)b.height;
+                if (max_sc < 0.0) max_sc = 0.0;
+                ui->ext_mgr_list_max_scroll = max_sc;
+                if (ui->ext_mgr_list_scroll_y < 0.0) ui->ext_mgr_list_scroll_y = 0.0;
+                if (ui->ext_mgr_list_scroll_y > max_sc) ui->ext_mgr_list_scroll_y = max_sc;
+
+                float cy = b.y + 6.0f - (float)ui->ext_mgr_list_scroll_y;
+                for (size_t ei = 0U; ei < ext_n; ++ei) {
+                    float ry = cy + (float)ei * (card_h + gap);
+                    if (ry + card_h < b.y - 4.0f) continue;
+                    if (ry > b.y + b.height + 4.0f) break;
+
+                    const mzt_ext_info *ex = &ipc->extensions[ei];
+                    bool is_sel = ((int)ei == ui->ext_mgr_selected);
+                    gishur_box rb = {b.x + 6.0f, ry, b.width - 12.0f, card_h, gishur_attach_idx_invalid(), 0U};
+                    bool rhov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rb);
+                    mzt_emit_fill(ui, ID_SH_EXT_LIST_VP, &rb, 5.0f,
+                                  is_sel ? th->album_card_selected : (rhov ? th->row_hover : th->window_base), lclip);
+                    mzt_emit_border(ui, ID_SH_EXT_LIST_VP, &rb, 5.0f, is_sel ? 1.25f : 1.0f,
+                                    is_sel ? th->accent : th->border_subtle, lclip);
+                    (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_EXT_ROW, &rb, (int)ei, 0);
+
+                    /* Row 1: Name + version + state badge */
+                    const char *st_lbl = ex->state[0] ? ex->state : (ex->enabled ? "enabled" : "disabled");
+                    float bw_st = mzt_measure_text_w(ui, st_lbl, STYLE_CAPTION) + 14.0f;
+                    if (bw_st < 52.0f) bw_st = 52.0f;
+                    if (bw_st > 108.0f) bw_st = 108.0f;
+                    gishur_box stbox = {rb.x + rb.width - bw_st - 8.0f, rb.y + 6.0f, bw_st, 18.0f,
+                                        gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_fill(ui, ID_SH_EXT_LIST_VP, &stbox, 4.0f, ext_state_badge_bg(th, st_lbl), lclip);
+                    mzt_emit_text(ui, ID_SH_EXT_LIST_VP, &stbox, st_lbl, STYLE_CAPTION,
+                                  ext_state_badge_fg(th, st_lbl), true, false, lclip);
+
+                    const char *hdr = ex->version[0]
+                        ? mzt_arena_printf(ui, "%s  v%s", ex->name[0] ? ex->name : ex->id, ex->version)
+                        : (ex->name[0] ? ex->name : ex->id);
+                    gishur_box nb = {rb.x + 8.0f, rb.y + 5.0f, rb.width - bw_st - 22.0f, 18.0f,
+                                     gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_text(ui, ID_SH_EXT_LIST_VP, &nb, hdr, STYLE_SMALL_BOLD,
+                                  th->text_primary, false, false, lclip);
+
+                    /* Row 2: Action buttons (Enable/Disable | Auto-update | Update? | Sign in) */
+                    float ax = rb.x + 8.0f;
+                    float ay = rb.y + 40.0f;
+
+                    gishur_box btog = {ax, ay, 60.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_kv_button(ui, ID_SH_EXT_LIST_VP, &btog, ex->enabled ? "Disable" : "Enable",
+                                       !ex->enabled, false, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &btog), lclip);
+                    (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_EXT_TOGGLE, &btog, (int)ei, 0);
+                    ax += 66.0f;
+
+                    gishur_box bauto = {ax, ay + 1.0f, 88.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_adwaita_checkbox_row(ui, ID_SH_EXT_LIST_VP, &bauto, "Auto-upd",
+                                                  ex->auto_update,
+                                                  mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bauto), lclip);
+                    (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_EXT_AUTO_UPD, &bauto, (int)ei, 0);
+                    ax += 92.0f;
+
+                    if (ex->update_available && ax + 64.0f <= rb.x + rb.width - 66.0f) {
+                        gishur_box bupd = {ax, ay, 62.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+                        mzt_emit_kv_button(ui, ID_SH_EXT_LIST_VP, &bupd, "Update", true, false,
+                                           mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bupd), lclip);
+                        (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_EXT_UPDATE, &bupd, (int)ei, 0);
+                        ax += 68.0f;
+                    }
+
+                    if (ax + 56.0f <= rb.x + rb.width - 6.0f) {
+                        gishur_box bsi = {rb.x + rb.width - 64.0f, ay, 56.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+                        mzt_emit_kv_button(ui, ID_SH_EXT_LIST_VP, &bsi, "Sign in", false, false,
+                                           mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bsi), lclip);
+                        (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_EXT_SIGNIN, &bsi, (int)ei, 0);
+                    }
+                }
+            }
+        }
+
+        /* Selected Extension Inspector & Connections list (two-column desktop sheet) */
+        if (mzt_find_box(&sgf, ID_SH_EXT_DETAIL_VP, &b)) {
+            mzt_emit_fill(ui, ID_SH_EXT_DETAIL_VP, &b, 6.0f, th->surface_content, 0U);
+            mzt_emit_border(ui, ID_SH_EXT_DETAIL_VP, &b, 6.0f, 1.0f, th->border_subtle, 0U);
+            uint16_t dclip = mzt_push_clip(ui, &b);
+
+            if (ext_n == 0U) {
+                ui->ext_mgr_detail_max_scroll = 0.0;
+                ui->ext_mgr_detail_scroll_y = 0.0;
+                mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &b,
+                              "Select an extension to view connections, status, and actions.",
+                              STYLE_CAPTION, th->text_muted, true, false, dclip);
+            } else {
+                const mzt_ext_info *sel = &ipc->extensions[ui->ext_mgr_selected];
+                float total_dh = 64.0f + (float)(sel->connection_count > 0 ? sel->connection_count : 1) * 26.0f + 12.0f;
+                if (sel->last_error[0] != '\0') total_dh += 18.0f;
+                double dmax = (double)total_dh - (double)b.height;
+                if (dmax < 0.0) dmax = 0.0;
+                ui->ext_mgr_detail_max_scroll = dmax;
+                if (ui->ext_mgr_detail_scroll_y < 0.0) ui->ext_mgr_detail_scroll_y = 0.0;
+                if (ui->ext_mgr_detail_scroll_y > dmax) ui->ext_mgr_detail_scroll_y = dmax;
+
+                float dy = b.y + 6.0f - (float)ui->ext_mgr_detail_scroll_y;
+                const char *title_line = sel->latest_version[0] && sel->update_available
+                    ? mzt_arena_printf(ui, "%s (v%s -> v%s)", sel->name[0] ? sel->name : sel->id,
+                                       sel->version, sel->latest_version)
+                    : mzt_arena_printf(ui, "%s  %s", sel->name[0] ? sel->name : sel->id,
+                                       sel->version[0] ? mzt_arena_printf(ui, "v%s", sel->version) : "");
+                gishur_box tb = {b.x + 8.0f, dy, b.width - 16.0f, 18.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &tb, title_line, STYLE_SMALL_BOLD,
+                              th->text_primary, false, false, dclip);
+                dy += 20.0f;
+
+                if (sel->last_error[0] != '\0') {
+                    gishur_box eb = {b.x + 8.0f, dy, b.width - 16.0f, 16.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &eb, sel->last_error, STYLE_CAPTION,
+                                  th->err_text, false, false, dclip);
+                    dy += 18.0f;
+                }
+
+                /* Connections header + action buttons (+ Add / Re-sign-in, Open) */
+                gishur_box chb = {b.x + 8.0f, dy, 120.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &chb,
+                              mzt_arena_printf(ui, "Connections (%d)", sel->connection_count),
+                              STYLE_CAPTION, th->text_secondary, false, false, dclip);
+
+                float bx = b.x + b.width - 8.0f;
+                if (mzt_ext_can_browse(sel)) {
+                    bx -= 58.0f;
+                    gishur_box bop = {bx, dy, 58.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_kv_button(ui, ID_SH_EXT_DETAIL_VP, &bop, "Browse", false, false,
+                                       mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bop), dclip);
+                    (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_EXT_OPEN, &bop, ui->ext_mgr_selected, 0);
+                    bx -= 6.0f;
+                }
+                bx -= 124.0f;
+                gishur_box badd = {bx, dy, 124.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_kv_button(ui, ID_SH_EXT_DETAIL_VP, &badd, "+ Add / Re-sign-in", false, false,
+                                   mzt_point_in_box(ui->mouse_x, ui->mouse_y, &badd), dclip);
+                (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_EXT_SIGNIN, &badd, ui->ext_mgr_selected, 0);
+                dy += 26.0f;
+
+                if (sel->connection_count == 0) {
+                    gishur_box ncb = {b.x + 8.0f, dy, b.width - 16.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &ncb, "No active connections yet.",
+                                  STYLE_CAPTION, th->text_muted, false, false, dclip);
+                } else {
+                    for (int ci = 0; ci < sel->connection_count; ++ci) {
+                        float ry = dy + (float)ci * 26.0f;
+                        if (ry + 24.0f < b.y - 2.0f || ry > b.y + b.height + 2.0f) continue;
+                        const mzt_ext_conn *cn = &sel->connections[ci];
+                        const char *clbl = cn->account_label[0] ? cn->account_label
+                                         : (cn->account_handle[0] ? cn->account_handle : cn->connection);
+                        const char *cdesc = mzt_arena_printf(ui, "%s (%s)", clbl,
+                                                             cn->connected ? "connected" : (cn->retired ? "retired" : "saved"));
+                        gishur_box clb = {b.x + 8.0f, ry, b.width - 84.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                        mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &clb, cdesc, STYLE_SMALL,
+                                      cn->retired ? th->text_muted : th->text_primary, false, false, dclip);
+                        gishur_box brm = {b.x + b.width - 68.0f, ry, 60.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                        mzt_emit_kv_button(ui, ID_SH_EXT_DETAIL_VP, &brm, "Remove", false, false,
+                                           mzt_point_in_box(ui->mouse_x, ui->mouse_y, &brm), dclip);
+                        (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_CONN_REMOVE, &brm, ui->ext_mgr_selected, ci);
+                    }
+                }
+            }
+        }
+
+        /* Interactive Sign-In Panel */
+        if (ipc != NULL && (ipc->ext_signin.active || ipc->ext_signin.stage[0] != '\0') &&
+            mzt_find_box(&sgf, ID_SH_SIGNIN_PANEL, &b)) {
+            const mzt_ext_signin_state *si = &ipc->ext_signin;
+            mzt_emit_fill(ui, ID_SH_SIGNIN_PANEL, &b, 6.0f, th->info_bg, 0U);
+            mzt_emit_border(ui, ID_SH_SIGNIN_PANEL, &b, 6.0f, 1.0f, th->accent, 0U);
+            uint16_t sclip = mzt_push_clip(ui, &b);
+
+            float sy = b.y + 6.0f;
+            const char *sttl = mzt_arena_printf(ui, "%s  [%s]",
+                                                si->title[0] ? si->title : "Sign-In",
+                                                si->stage[0] ? si->stage : "pending");
+            gishur_box tbox = {b.x + 8.0f, sy, b.width - 16.0f, 16.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, ID_SH_SIGNIN_PANEL, &tbox, sttl, STYLE_SMALL_BOLD, th->info_text, false, false, sclip);
+            sy += 18.0f;
+
+            if (si->message[0] != '\0') {
+                gishur_box mbox = {b.x + 8.0f, sy, b.width - 16.0f, 16.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, ID_SH_SIGNIN_PANEL, &mbox, si->message, STYLE_CAPTION, th->text_primary, false, false, sclip);
+                sy += 18.0f;
+            }
+
+            if (si->user_code[0] != '\0') {
+                gishur_box cbox = {b.x + 8.0f, sy, b.width - 102.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_fill(ui, ID_SH_SIGNIN_PANEL, &cbox, 4.0f, th->input_bg, sclip);
+                mzt_emit_border(ui, ID_SH_SIGNIN_PANEL, &cbox, 4.0f, 1.0f, th->btn_border, sclip);
+                mzt_emit_text(ui, ID_SH_SIGNIN_PANEL, &cbox, si->user_code, STYLE_MONO_BOLD,
+                              th->text_primary, true, false, sclip);
+                gishur_box cpbtn = {b.x + b.width - 88.0f, sy, 80.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_kv_button(ui, ID_SH_SIGNIN_COPY, &cpbtn, "Copy Code", false, false,
+                                   mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cpbtn), sclip);
+                (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_SIGNIN_COPY, &cpbtn, 0, 0);
+                sy += 26.0f;
+            }
+
+            if (si->choice_count > 0) {
+                float cx = b.x + 8.0f;
+                for (int ci = 0; ci < si->choice_count; ++ci) {
+                    float cw = mzt_measure_text_w(ui, si->choices[ci].label, STYLE_SMALL) + 18.0f;
+                    if (cw < 64.0f) cw = 64.0f;
+                    if (cx + cw > b.x + b.width - 8.0f) break;
+                    gishur_box chb = {cx, sy, cw, 22.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_kv_button(ui, ID_SH_SIGNIN_PANEL, &chb, si->choices[ci].label, false,
+                                       ui->ext_signin_selected_choice == ci,
+                                       mzt_point_in_box(ui->mouse_x, ui->mouse_y, &chb), sclip);
+                    (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_SIGNIN_CHOICE, &chb, 0, ci);
+                    cx += cw + 6.0f;
+                }
+                sy += 26.0f;
+            } else if (si->can_answer && !si->prompt_secret) {
+                gishur_box ibox = {b.x + 8.0f, sy, b.width - 16.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text_input(ui, ID_SH_SIGNIN_INPUT, &ibox, &ui->ext_signin_text_input,
+                                    "Enter response...", STYLE_SMALL, 8.0f, 8.0f, 4.0f, sclip,
+                                    &ui->last_ext_signin_text_box);
+                (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_SIGNIN_INPUT, &ibox, 0, 0);
+                sy += 28.0f;
+            }
+
+            /* Action row: Open in Browser | Submit | Cancel */
+            float bx = b.x + 8.0f;
+            float by = b.y + b.height - 28.0f;
+            if (si->can_launch || si->verification_uri[0] != '\0') {
+                gishur_box lb = {bx, by, 118.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_kv_button(ui, ID_SH_SIGNIN_LAUNCH, &lb, "Open in Browser", true, false,
+                                   mzt_point_in_box(ui->mouse_x, ui->mouse_y, &lb), sclip);
+                (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_SIGNIN_LAUNCH, &lb, 0, 0);
+                bx += 124.0f;
+            }
+            if (si->can_answer || si->choice_count > 0) {
+                gishur_box sb = {bx, by, 72.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_kv_button(ui, ID_SH_SIGNIN_SUBMIT, &sb, "Submit", true, false,
+                                   mzt_point_in_box(ui->mouse_x, ui->mouse_y, &sb), sclip);
+                (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_SIGNIN_SUBMIT, &sb, 0, 0);
+                bx += 78.0f;
+            }
+            gishur_box cb = {b.x + b.width - 74.0f, by, 66.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_kv_button(ui, ID_SH_SIGNIN_CANCEL, &cb, "Cancel", false, false,
+                               mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cb), sclip);
+            (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_SIGNIN_CANCEL, &cb, 0, 0);
+        }
+
+        /* Secret Storage Backend Selector + Status */
+        const char *cur_bk = (ipc != NULL && ipc->ext_vault.backend[0] != '\0')
+            ? ipc->ext_vault.backend : "keyring";
+        if (mzt_find_box(&sgf, ID_SH_VAULT_KEYRING, &b)) {
+            mzt_emit_kv_button(ui, ID_SH_VAULT_KEYRING, &b, "OS Keyring", false,
+                               strcasecmp(cur_bk, "keyring") == 0,
+                               mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+        }
+        if (mzt_find_box(&sgf, ID_SH_VAULT_PASS, &b)) {
+            mzt_emit_kv_button(ui, ID_SH_VAULT_PASS, &b, "Passphrase Vault", false,
+                               strcasecmp(cur_bk, "passphrase") == 0,
+                               mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+        }
+        if (mzt_find_box(&sgf, ID_SH_VAULT_MEM, &b)) {
+            mzt_emit_kv_button(ui, ID_SH_VAULT_MEM, &b, "Memory", false,
+                               strcasecmp(cur_bk, "session-memory") == 0 || strcasecmp(cur_bk, "memory") == 0,
+                               mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+        }
+        if (mzt_find_box(&sgf, ID_SH_VAULT_STATUS, &b)) {
+            const char *vdesc = (ipc != NULL && ipc->ext_vault.description[0] != '\0')
+                ? ipc->ext_vault.description
+                : "OS Keyring: Unchecked";
+            mzt_emit_text(ui, ID_SH_VAULT_STATUS, &b, vdesc, STYLE_CAPTION, th->text_secondary, false, false, 0U);
+        }
+
+        /* Protected password field (P6b hygiene preserved 100%) */
         const p6_password_field *pw = &ui->auth_password;
+        bool secret_signin = (ipc != NULL && ipc->ext_signin.active &&
+                              ipc->ext_signin.can_answer && ipc->ext_signin.prompt_secret);
         if (mzt_find_box(&sgf, ID_SH_PW_LBL, &b)) {
-            mzt_emit_text(ui, ID_SH_PW_LBL, &b, "Service API Token (ListenBrainz / Last.fm)",
-                          STYLE_SMALL_BOLD, th->text_primary, false, false, 0U);
+            const char *plbl = secret_signin
+                ? "Sign-In Secret (masked, scrubbed on submit)"
+                : (strcasecmp(cur_bk, "passphrase") == 0
+                    ? "Vault Passphrase (Create / Unlock)"
+                    : "Vault Passphrase / Protected Credential");
+            mzt_emit_text(ui, ID_SH_PW_LBL, &b, plbl, STYLE_SMALL_BOLD, th->text_primary, false, false, 0U);
         }
         if (mzt_find_box(&sgf, ID_SH_PW_FIELD, &b)) {
             mzt_emit_fill(ui, ID_SH_PW_FIELD, &b, 5.0f, th->input_bg, 0U);
@@ -821,8 +1298,8 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, float vw, float vh, umber_frame *out
             if (render_len > 0U) {
                 mzt_emit_text_raw(ui, ID_SH_PW_FIELD, &inner, render_dst, render_len, STYLE_BODY, th->text_primary, pw_clip);
             } else {
-                mzt_emit_text(ui, ID_SH_PW_FIELD, &inner, "Paste or enter protected service API token...",
-                              STYLE_SMALL, th->text_muted, false, false, pw_clip);
+                const char *pph = secret_signin ? "Enter sign-in secret..." : "Enter passphrase or protected token...";
+                mzt_emit_text(ui, ID_SH_PW_FIELD, &inner, pph, STYLE_SMALL, th->text_muted, false, false, pw_clip);
             }
 
             if (pw->focused && caret_bytes <= render_len) {
@@ -835,7 +1312,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, float vw, float vh, umber_frame *out
                                    0.75f, th->accent, pw_clip);
             }
 
-            gishur_box badge = {b.x + b.width - 68.0f, b.y + 7.0f, 58.0f, 22.0f,
+            gishur_box badge = {b.x + b.width - 68.0f, b.y + 6.0f, 58.0f, 22.0f,
                                 gishur_attach_idx_invalid(), 0U};
             mzt_emit_fill(ui, ID_SH_PW_FIELD, &badge, 4.0f, pw->reveal ? th->err_bg : th->info_bg, 0U);
             mzt_emit_border(ui, ID_SH_PW_FIELD, &badge, 4.0f, 1.0f, pw->reveal ? th->err_red : th->accent, 0U);
@@ -844,21 +1321,41 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, float vw, float vh, umber_frame *out
         }
 
         if (mzt_find_box(&sgf, ID_SH_REVEAL_LBL, &b)) {
-            mzt_emit_text(ui, ID_SH_REVEAL_LBL, &b, "Reveal Token (visual only, snapshots stay masked)",
-                          STYLE_SMALL, th->text_primary, false, false, 0U);
+            mzt_emit_text(ui, ID_SH_REVEAL_LBL, &b, "Reveal secret (visual only, snapshots stay masked)",
+                          STYLE_CAPTION, th->text_primary, false, false, 0U);
         }
         if (mzt_find_box(&sgf, ID_SH_REVEAL_SW, &b)) {
             mzt_emit_adwaita_switch(ui, ID_SH_REVEAL_SW, &b, ui->auth_reveal_toggle.checked, ui->auth_reveal_toggle.focused, 0U);
         }
 
-        if (ui->auth_notice[0] != '\0' && mzt_find_box(&sgf, ID_SH_AUTH_NOTICE, &b)) {
-            uint32_t bg = ui->auth_notice_is_error ? th->err_bg : th->ok_bg;
-            uint32_t bd = ui->auth_notice_is_error ? th->err_red : th->ok_green;
-            uint32_t fg = ui->auth_notice_is_error ? th->err_text : th->ok_text;
+        if (mzt_find_box(&sgf, ID_SH_VAULT_CREATE, &b)) {
+            mzt_emit_kv_button(ui, ID_SH_VAULT_CREATE, &b, "Create Vault", false, false,
+                               mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+        }
+        if (mzt_find_box(&sgf, ID_SH_VAULT_UNLOCK, &b)) {
+            mzt_emit_kv_button(ui, ID_SH_VAULT_UNLOCK, &b, "Unlock Vault",
+                               strcasecmp(cur_bk, "passphrase") == 0 && (ipc == NULL || !ipc->ext_vault.unlocked),
+                               false, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+        }
+        if (mzt_find_box(&sgf, ID_SH_VAULT_LOCK, &b)) {
+            mzt_emit_kv_button(ui, ID_SH_VAULT_LOCK, &b, "Lock Vault", false, false,
+                               mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+        }
+
+        const char *notice_txt = ui->auth_notice[0] != '\0'
+            ? ui->auth_notice
+            : ((ipc != NULL && ipc->ext_manager_notice[0] != '\0') ? ipc->ext_manager_notice : "");
+        bool notice_err = ui->auth_notice[0] != '\0'
+            ? ui->auth_notice_is_error
+            : (ipc != NULL && ipc->ext_manager_notice_is_error);
+        if (notice_txt[0] != '\0' && mzt_find_box(&sgf, ID_SH_AUTH_NOTICE, &b)) {
+            uint32_t bg = notice_err ? th->err_bg : th->ok_bg;
+            uint32_t bd = notice_err ? th->err_red : th->ok_green;
+            uint32_t fg = notice_err ? th->err_text : th->ok_text;
             mzt_emit_fill(ui, ID_SH_AUTH_NOTICE, &b, 4.0f, bg, 0U);
             mzt_emit_border(ui, ID_SH_AUTH_NOTICE, &b, 4.0f, 1.0f, bd, 0U);
             gishur_box nb = {b.x + 10.0f, b.y, b.width - 20.0f, b.height, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, ID_SH_AUTH_NOTICE, &nb, ui->auth_notice, STYLE_CAPTION, fg, false, false, 0U);
+            mzt_emit_text(ui, ID_SH_AUTH_NOTICE, &nb, notice_txt, STYLE_CAPTION, fg, false, false, 0U);
         }
 
         if (mzt_find_box(&sgf, ID_SH_BTN_CANCEL, &b)) {
@@ -866,12 +1363,13 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, float vw, float vh, umber_frame *out
                                mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
         }
         if (mzt_find_box(&sgf, ID_SH_BTN_SUBMIT, &b)) {
-            mzt_emit_kv_button(ui, ID_SH_BTN_SUBMIT, &b, "Save Token", true, false,
+            const char *slbl = secret_signin ? "Submit" : "Save Token";
+            mzt_emit_kv_button(ui, ID_SH_BTN_SUBMIT, &b, slbl, true, false,
                                mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
         }
         if (mzt_find_box(&sgf, ID_SH_FOOTER, &b)) {
             mzt_emit_text(ui, ID_SH_FOOTER, &b,
-                          "Token buffer is scrubbed with p6_secure_zero on Save, Cancel, or Esc",
+                          "Protected fields scrub memory with p6_secure_zero on Submit, Unlock, Cancel, or Esc",
                           STYLE_CAPTION, th->text_muted, false, false, 0U);
         }
     }

@@ -444,7 +444,10 @@ QJsonObject SecretRedactor::redactJson(const QJsonObject &object, int depth) con
         const QString &key = it.key();
         const QString normalized = normalizeKey(key);
         const QString safeKey = redactString(key);
-        if (isSensitiveKey(key) || (protectedContainer && isProtectedContentField(normalized))) {
+        const bool allowBoolMetadata = it.value().isBool()
+            && normalized == QLatin1String("prompt_secret");
+        if ((!allowBoolMetadata && isSensitiveKey(key))
+            || (protectedContainer && isProtectedContentField(normalized))) {
             sanitized.insert(safeKey, QStringLiteral("[redacted]"));
             continue;
         }
