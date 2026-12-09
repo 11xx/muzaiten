@@ -39,6 +39,15 @@ static const mzt_menu_entry MENU_LIBRARY_ITEMS[] = {
     {"Stop scan", NULL, false, false, false, MZT_ACT_LIB_STOP_SCAN},
     {"Force full rescan", NULL, false, false, false, MZT_ACT_LIB_FORCE_RESCAN},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Source directories...", NULL, false, false, false, MZT_ACT_LIB_SOURCE_DIRS},
+    {"Link library roots...", NULL, false, false, false, MZT_ACT_LIB_LINK_ROOTS},
+    {"Genre curation...", NULL, false, false, false, MZT_ACT_LIB_GENRE_CURATION},
+    {"Audio analysis...", NULL, false, false, false, MZT_ACT_LIB_AUDIO_ANALYSIS},
+    {"Semantic search...", "Ctrl+Shift+F", false, false, false, MZT_ACT_LIB_SEMANTIC_SEARCH},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Checkpoint restore & recovery...", NULL, false, false, false, MZT_ACT_LIB_CHECKPOINTS},
+    {"Legacy database adoption...", NULL, false, false, false, MZT_ACT_LIB_LEGACY_ADOPTION},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Show guessed metadata while scanning", NULL, false, true, false, MZT_ACT_LIB_GUESSED_META},
     {"Open library directory...", "Ctrl+O", false, false, false, MZT_ACT_LIB_OPEN_DIR},
     {"Rating tags", NULL, false, false, false, MZT_ACT_LIB_RATING_TAGS},
@@ -47,9 +56,11 @@ static const mzt_menu_entry MENU_LIBRARY_ITEMS[] = {
 static const mzt_menu_entry MENU_VIEW_ITEMS[] = {
     {"Show tab bar", NULL, false, true, false, MZT_ACT_VIEW_TAB_BAR},
     {"Customize tabs...", NULL, false, false, false, MZT_ACT_VIEW_CUSTOMIZE_TABS},
+    {"Panel order...", NULL, false, false, false, MZT_ACT_VIEW_PANEL_ORDER},
+    {"Column options...", NULL, false, false, false, MZT_ACT_VIEW_COLUMN_OPTIONS},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Show track information pane", NULL, false, true, false, MZT_ACT_VIEW_TRACK_INFO},
-    {"Track information panel...", NULL, false, false, false, MZT_ACT_VIEW_TRACK_INFO_PANEL},
+    {"Track properties...", "Alt+Enter", false, false, false, MZT_ACT_VIEW_TRACK_INFO_PANEL},
     {"Album art resolution...", NULL, false, false, false, MZT_ACT_VIEW_ART_RES},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Separate Art column", NULL, false, true, false, MZT_ACT_VIEW_ART_SEPARATE},
@@ -76,6 +87,7 @@ static const mzt_menu_entry MENU_PLAYLISTS_ITEMS[] = {
     {"Show playlists", "3", false, false, false, MZT_ACT_PL_SHOW},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"New playlist...", "Ctrl+N", false, false, false, MZT_ACT_PL_NEW},
+    {"Import playlist...", NULL, false, false, false, MZT_ACT_PL_IMPORT},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Play playlist", NULL, false, false, false, MZT_ACT_PL_PLAY},
     {"Play playlist next", NULL, false, false, false, MZT_ACT_PL_PLAY_NEXT},
@@ -93,6 +105,10 @@ static const mzt_menu_entry MENU_PLAYBACK_ITEMS[] = {
     {"Previous", "[", false, false, false, MZT_ACT_PB_PREV},
     {"Stop", NULL, false, false, false, MZT_ACT_PB_STOP},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Output & playback profile...", NULL, false, false, false, MZT_ACT_PB_PROFILE},
+    {"Stop after...", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_DLG},
+    {"Playback resume...", NULL, false, false, false, MZT_ACT_PB_RESUME},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Stop after: Current song", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_1},
     {"Stop after: 15 minutes", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_15M},
     {"Stop after: 30 minutes", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_30M},
@@ -107,13 +123,19 @@ static const mzt_menu_entry MENU_RADIO_ITEMS[] = {
     {"Play Rediscovery mix", NULL, false, false, false, MZT_ACT_RADIO_REDISCOVERY},
     {"Play Deep cuts mix", NULL, false, false, false, MZT_ACT_RADIO_DEEPCUTS},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Radio customization...", NULL, false, false, false, MZT_ACT_RADIO_CUSTOMIZE},
+    {"Taste profile...", NULL, false, false, false, MZT_ACT_RADIO_TASTE_PROFILE},
+    {"Ranking settings...", NULL, false, false, false, MZT_ACT_RADIO_RANKING},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Stop radio", NULL, false, false, false, MZT_ACT_RADIO_STOP},
     {"Adventurous (this session)", NULL, false, true, false, MZT_ACT_RADIO_ADVENTUROUS},
 };
 
 static const mzt_menu_entry MENU_HISTORY_ITEMS[] = {
     {"Listening history", "6", false, false, false, MZT_ACT_HIST_LOG},
-    {"Scrobblers", NULL, false, false, false, MZT_ACT_HIST_SCROBBLERS},
+    {"Manage scrobblers", NULL, false, false, false, MZT_ACT_HIST_SCROBBLERS},
+    {"Add scrobbler destination...", NULL, false, false, false, MZT_ACT_HIST_ADD_SCROBBLER},
+    {"Backfill listening history", NULL, false, false, false, MZT_ACT_HIST_BACKFILL},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Offline mode (buffer listens locally)", NULL, false, true, false, MZT_ACT_HIST_OFFLINE},
 };
@@ -128,6 +150,9 @@ static const mzt_menu_entry MENU_EXTENSIONS_ITEMS[] = {
 
 static const mzt_menu_entry MENU_SETTINGS_ITEMS[] = {
     {"Preferences...", "Ctrl+,", false, false, false, MZT_ACT_SET_PREFS},
+    {"Keybindings...", NULL, false, false, false, MZT_ACT_SET_KEYBINDINGS},
+    {"Artwork cache...", NULL, false, false, false, MZT_ACT_SET_ARTWORK_CACHE},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Light / Dark theme", "Ctrl+Shift+T", false, false, false, MZT_ACT_SET_THEME},
     {"Use compact menu", NULL, false, true, false, MZT_ACT_SET_COMPACT_MENU},
 #if MUZAITEN_UMBER_DEV_TOOLS
@@ -578,6 +603,7 @@ void mzt_blur_all_text_inputs(mzt_ui *ui) {
     p6_text_input_set_focused(&ui->filter_albums_input, false, 0ULL);
     p6_text_input_set_focused(&ui->filter_tracks_input, false, 0ULL);
     p6_text_input_set_focused(&ui->modal_text_input, false, 0ULL);
+    mzt_dialogs_blur_inputs(ui);
     ui->lib_active_filter_panel = -1;
 }
 
@@ -597,6 +623,9 @@ p6_text_input *mzt_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_
         return NULL;
     }
     if (ui->active_sheet != MZT_SHEET_NONE) return NULL;
+    if (ui->dlg.active != MZT_DLG_NONE) {
+        return mzt_dialogs_active_text_input(ui, out_style_id, out_text_box);
+    }
     if (ui->active_modal == MZT_MODAL_TEXT_PROMPT && ui->modal_text_input.focused) {
         if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
         if (out_text_box != NULL) *out_text_box = ui->last_prompt_text_box;
@@ -1493,15 +1522,10 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     ui->last_nonzero_volume = 76.0;
     ui->sidebar_tab = MZT_SIDEBAR_ARTISTS;
     ui->menu_show_guessed_meta = true;
-    ui->scrobbler_enabled[0] = true;
-    ui->scrobbler_enabled[1] = true;
-    ui->scrobbler_enabled[2] = false;
-    snprintf(ui->scrobbler_status[0], sizeof(ui->scrobbler_status[0]), "Connected as demo");
-    snprintf(ui->scrobbler_status[1], sizeof(ui->scrobbler_status[1]), "Connected as demo");
-    snprintf(ui->scrobbler_status[2], sizeof(ui->scrobbler_status[2]), "Checking...");
     snprintf(ui->files_current_path, sizeof(ui->files_current_path), "Library/music");
     mzt_icon_bank_init(&ui->icon_bank);
     mzt_skin_init_defaults(&ui->skin);
+    mzt_dialogs_init(ui);
     mzt_smooth_init(&ui->list_smooth);
     mzt_smooth_init(&ui->facet_smooth);
     mzt_smooth_init(&ui->album_smooth);
@@ -1674,6 +1698,7 @@ void mzt_ui_destroy(mzt_ui *ui) {
     free(ui->ext_hits);
     free(ui->ext_drop_items);
     free(ui->ext_mgr_hits);
+    mzt_dialogs_destroy(ui);
     p6_password_deinit(&ui->auth_password);
     p6_secure_zero(ui->auth_token_buf, sizeof(ui->auth_token_buf));
     p6_secure_zero(ui->text_arena, sizeof(ui->text_arena));
@@ -1696,6 +1721,7 @@ void mzt_ui_set_paths(mzt_ui *ui, const mzt_paths *paths) {
     if (!ui->layout_path_explicit) {
         mzt_paths_layout_file(&ui->paths, ui->layout_path, sizeof(ui->layout_path));
     }
+    mzt_dialogs_load_keybindings(ui);
 }
 
 static const char *effective_group_mode(const mzt_ui *ui) {
@@ -1911,6 +1937,7 @@ bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
         if (mzt_smooth_tick(&ui->ext_mgr_detail_smooth, &ui->ext_mgr_detail_scroll_y,
                             ui->ext_mgr_detail_max_scroll, now_ms)) dirty = true;
     }
+    if (mzt_dialogs_tick(ui, now_ms)) dirty = true;
 
     if (ui->status_notice[0] != '\0' && ui->status_notice_until_ms > 0.0 && now_ms >= ui->status_notice_until_ms) {
         ui->status_notice[0] = '\0';
@@ -2628,6 +2655,11 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     }
 
     /* 6. Live History & Scrobblers. */
+    if (st->scrobbler_pending_auth_url[0] != '\0') {
+        char aurl[512];
+        mzt_ipc_scrobbler_take_auth_url(ipc, aurl, sizeof(aurl));
+        if (aurl[0] != '\0') (void)SDL_OpenURL(aurl);
+    }
     if (ui->view == MZT_VIEW_HISTORY) {
         const char *dest_id = "";
         if (ui->history_dest_filter > 0 && (size_t)(ui->history_dest_filter - 1) < st->scrobbler_count) {
@@ -2642,6 +2674,10 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             ui->live_history_req_off = 0;
             (void)mzt_ipc_fetch_history(ipc, 0, 200, "", dest_id);
             (void)mzt_ipc_fetch_history_stats(ipc);
+            (void)mzt_ipc_fetch_scrobblers(ipc);
+        } else if (ui->history_subtab == 1 && st->scrobbler_backfill.running &&
+                   now_ms - ui->live_ext_signin_poll_ms >= 1200.0) {
+            ui->live_ext_signin_poll_ms = now_ms;
             (void)mzt_ipc_fetch_scrobblers(ipc);
         } else if (ui->history_subtab == 0 && st->history_has_more && !st->history_loading &&
                    st->history_count > 0U && ui->vis_row_count > 0) {
@@ -2769,6 +2805,9 @@ void mzt_close_all_popups(mzt_ui *ui) {
         ui->prompt_action = MZT_PROMPT_NONE;
     }
     ui->active_modal = MZT_MODAL_NONE;
+    if (ui->dlg.active != MZT_DLG_NONE) {
+        mzt_dialogs_close(ui, NULL);
+    }
     mzt_ctx_menu_close(ui);
 }
 
@@ -3018,6 +3057,8 @@ void mzt_sync_text_input_mode(mzt_ui *ui, SDL_Window *win) {
     uint32_t active_style = STYLE_SMALL;
     p6_text_input *active_ti = NULL;
     if (ui->active_sheet == MZT_SHEET_AUTH && ui->auth_password.focused) {
+        need_text = true;
+    } else if (mzt_dialogs_has_password_focus(ui)) {
         need_text = true;
     } else if (ui->active_sheet == MZT_SHEET_SETTINGS &&
                !ui->repeat_select.expanded &&

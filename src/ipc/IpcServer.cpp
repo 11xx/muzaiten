@@ -10,6 +10,8 @@
 #include <QLocalSocket>
 #include <QPointer>
 #include <QSet>
+#include <QUrl>
+#include <QUrlQuery>
 
 #include <algorithm>
 #include <limits>
@@ -224,10 +226,33 @@ void IpcServer::setHandler(Handler handler)
     m_handler = std::move(handler);
 }
 
-QByteArray IpcServer::encodeReply(QJsonObject payload, bool hasRequestId, const QJsonValue &requestId) const
+QByteArray IpcServer::encodeReply(QJsonObject payload, bool hasRequestId, const QJsonValue &requestId,
+                                  bool preserveLastFmAuthUrl) const
 {
+    QString verifiedLastFmAuthUrl;
+    if (preserveLastFmAuthUrl && payload.value(QStringLiteral("url")).isString()) {
+        const QUrl parsed(payload.value(QStringLiteral("url")).toString());
+        if (parsed.isValid() && parsed.scheme() == QLatin1String("https")
+            && parsed.host() == QLatin1String("www.last.fm")
+            && parsed.path() == QLatin1String("/api/auth/")) {
+            const QUrlQuery query(parsed);
+            bool querySafe = !query.isEmpty();
+            for (const auto &item : query.queryItems(QUrl::FullyDecoded)) {
+                if (item.first != QLatin1String("api_key") && item.first != QLatin1String("token")) {
+                    querySafe = false;
+                    break;
+                }
+            }
+            if (querySafe) {
+                verifiedLastFmAuthUrl = parsed.toString(QUrl::FullyEncoded);
+            }
+        }
+    }
     if (m_redactor != nullptr) {
         payload = m_redactor->redactJson(payload);
+    }
+    if (!verifiedLastFmAuthUrl.isEmpty()) {
+        payload.insert(QStringLiteral("url"), verifiedLastFmAuthUrl);
     }
     const QString error = payload.take(QStringLiteral("error")).toString();
     payload.insert(QStringLiteral("ok"), error.isEmpty());
@@ -277,6 +302,43 @@ IpcServer::Reply IpcServer::deferReply(DisconnectHandler onDisconnect)
             return;
         }
         const QByteArray encoded = server->encodeReply(payload, isMultiplexed, requestId);
+        if (isMultiplexed) {
+            server->answerMultiplexed(socket, request, encoded);
+        } else {
+            server->answer(socket, request, fifoSeq, encoded);
+        }
+    };
+}
+
+IpcServer::Reply IpcServer::deferAuthUrlReply(DisconnectHandler onDisconnect)
+{
+    if (m_handlerCall == nullptr) {
+        return {};
+    }
+    const auto order = m_replyOrder.find(m_handlerCall->socket);
+    if (order == m_replyOrder.end()) {
+        return {};
+    }
+    if (order->pendingDeferred >= m_limits.maxPendingDeferredReplies) {
+        m_handlerCall->deferralRefused = true;
+        ++m_stats.refusedDeferredReplies;
+        return {};
+    }
+    m_handlerCall->deferred = true;
+    ++order->pendingDeferred;
+    order->deferredRequests.insert(m_handlerCall->request);
+    if (onDisconnect) {
+        order->disconnectHandlers.insert(m_handlerCall->request, std::move(onDisconnect));
+    }
+    const bool isMultiplexed = m_handlerCall->context.hasRequestId;
+    const QJsonValue requestId = m_handlerCall->context.requestId;
+    const quint64 fifoSeq = m_handlerCall->fifoSeq;
+    return [server = QPointer<IpcServer>(this), socket = QPointer<QLocalSocket>(m_handlerCall->socket),
+            request = m_handlerCall->request, fifoSeq, isMultiplexed, requestId](const QJsonObject &payload) {
+        if (server.isNull() || socket.isNull()) {
+            return;
+        }
+        const QByteArray encoded = server->encodeReply(payload, isMultiplexed, requestId, /*preserveLastFmAuthUrl=*/true);
         if (isMultiplexed) {
             server->answerMultiplexed(socket, request, encoded);
         } else {

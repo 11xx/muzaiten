@@ -13,11 +13,20 @@ Both desktop clients coexist in the same installation and operate on the same XD
 - `sdl3`
 - `freetype2` and `harfbuzz`
 - `libpng`, `libjxl`, and `libjxl_threads`
-- Optional: `libsystemd` (`sd-bus` StatusNotifierItem + DBusMenu system tray) and `fontconfig` (CJK fallback font discovery alongside standard Noto Sans CJK paths)
+- Optional: `libsystemd` (`sd-bus` StatusNotifierItem + DBusMenu system tray) and `fontconfig` (multi-script fallback discovery covering CJK, Thai, Arabic, Devanagari, Hebrew, Symbols/Symbols2, and Color Emoji alongside standard Noto Sans paths)
 
-`make install` installs `muzaiten-umber` alongside `muzaiten`, `muzaiten-desktop`, and `muzaiten-runtime`. Configure with `-DMUZAITEN_UMBER_DEV_TOOLS=OFF` for release packaging without Umber Studio, Inspector, or Spatial Pins, or `-DMUZAITEN_BUILD_UMBER=OFF` to omit `muzaiten-umber` entirely.
+`make install` installs `muzaiten-umber` alongside `muzaiten`, `muzaiten-desktop`, and `muzaiten-runtime`. Configure with `-DMUZAITEN_UMBER_DEV_TOOLS=ON` (default for local development builds) to include Umber Studio, Inspector, Autopsy, and Spatial Pins, `-DMUZAITEN_UMBER_DEV_TOOLS=OFF` for release packaging with zero dev-tools symbols linked, or `-DMUZAITEN_BUILD_UMBER=OFF` to omit `muzaiten-umber` entirely.
 
 ## Launching and runtime attachment
+
+You can start `muzaiten-umber` either through the unified `muzaiten` launcher or directly. `muzaiten gui` and bare graphical `muzaiten` resolve the desktop frontend in strict precedence order (highest first):
+
+1. CLI flag: `--ui umber` or `--ui=umber` (`--ui qt` selects `muzaiten-desktop`)
+2. Environment variable: `MUZAITEN_UI=umber` (case-insensitive)
+3. Config file: `ui = umber` in `<config_dir>/muzaiten.conf` (top-level or under `[general]` / `[ui]`)
+4. Default: `qt` (`muzaiten-desktop`)
+
+Invalid frontend values exit with code `2` without falling back; `--ui` is stripped before launching `muzaiten-umber` while profile and remaining GUI flags are forwarded unchanged. See [CLI reference](cli.md#select-the-desktop-frontend) for full launcher rules.
 
 `muzaiten-umber` resolves profile directories using the exact same six-tier precedence as `muzaiten`:
 
@@ -38,11 +47,15 @@ When built with `libsystemd` and a StatusNotifierHost is active on the session D
 - **Quitting (`Ctrl+Q`, tray `Quit`, `SIGTERM`/`SIGINT`, or closing without a tray)** saves session state and cleanly shuts down `muzaiten-runtime` (`runtime-shutdown`) if `muzaiten-umber` auto-spawned it (or when explicitly choosing tray `Quit`). Choosing tray `Detach UI` when attached to an externally started runtime exits the UI while leaving that runtime running.
 
 ```sh
-# Launch against the default profile (auto-spawns muzaiten-runtime if needed)
+# Launch via the unified muzaiten launcher
+muzaiten gui --ui umber
+
+# Launch via MUZAITEN_UI or directly (auto-spawns muzaiten-runtime if needed)
+MUZAITEN_UI=umber muzaiten gui
 muzaiten-umber
 
 # Launch against an isolated profile root
-muzaiten-umber --state-root /path/to/isolated-profile
+muzaiten gui --ui umber --state-root /path/to/isolated-profile
 
 # Attach to an explicit runtime socket without spawning a runtime
 muzaiten-umber --socket "$XDG_RUNTIME_DIR/muzaiten-12345678.sock" --no-start-runtime
@@ -198,9 +211,15 @@ scroll stop 0.30
 `muzaiten-umber` implements the desktop interaction vocabulary of Muzaiten:
 
 - **Top menu bar:** 10 top-level menus (`Library`, `View`, `Queue`, `Playlists`, `Playback`, `Radio`, `History`, `Extensions`, `Settings`, `Help`).
+- **Uncapped dynamic collections:** artists, albums, tracks, playlists, search results, history pages, extensions catalogues, and add-to-playlist menus grow dynamically with no fixed client-side item caps, matching albums by `selection_key` so same-title editions highlight distinctly and backing visible covers with 384 GPU texture slots.
+- **Two-tier status UI:** transient notices and confirmations appear in a floating bottom-left toast bubble, while a docked status bar appears only while a real runtime job (library scan, scrobble backfill, or audio analysis) is active.
+- **Playlists and 3-group saved queues drawer:** the scrollable Playlists sidebar pairs user playlists with a bottom-pinned, foldable 3-group drawer (`Saved queues`, `Auto-saved`, `Radio sessions`). Both Queue rows and Playlist tracks support drag-to-reorder, `Add to Playlist` opens an uncapped scrollable picker, and playlist-linked queues provide a `Review Diff` modal to inspect and sync edits back to the source playlist.
+- **Desktop text input (`p6_text_input`) and multi-script typography:** single-line text editing uses Umber shaped-run geometry and UAX #29 grapheme/word boundaries with click/drag/double/triple-click selection, horizontal scrolling, coalescing undo/redo, SDL clipboard, IME preedit/input-area positioning, blinking caret, and I-beam cursor across Search (with Fuzzy toggle, UTF-8 highlight spans, and scroll pagination), Extensions Search, Library inline filters, and text-prompt modals (`New Playlist`, `Rename Playlist`, `Save Queue As`). Both Vulkan and CPU backends discover deduplicated Fontconfig fallbacks for Latin, CJK, Thai, Arabic, Devanagari, Hebrew, Symbols/Symbols2, and Color Emoji, filtering UMBF capture faces per Unicode script block so captures stay compact.
+- **Selection, scrubbing, and overlay hygiene:** the seek bar supports drag scrubbing and floating hover timestamp previews; tables support dynamic multi-select (`Ctrl`-click, `Shift`-click, `Ctrl+A`) and keyboard row navigation (`Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End`/`Enter`/`Delete`) with auto-scroll; base-layer hover highlights are suppressed whenever any menu, popover, or modal overlay is open.
+- **Library, Files, and History controls:** Library supports inline panel filters, all 6 Artist Group By modes across Core and Legacy stores, and Album sort controls; Files supports Library Explorer and Free-roam switching with root selection; History supports unbounded pagination and live action controls.
 - **Two-column neighbor resizing:** dragging a table column divider (6 px grip; the rightmost visible edge stays locked) trades width strictly between the two adjacent columns (`NeighborColumnResizer` behavior) so resizing one column never squishes unrelated columns across the table.
 - **Responsive column hiding:** columns carry priority tiers (`Keep`, `Normal`, `HideEarly`) and drop gracefully in drop order when a viewport narrows, allocating surplus to the absorber column and restoring hidden columns automatically as space returns.
-- **Drag-to-reorder:** table column headers and navigation bar tabs can be dragged to reorder.
+- **Drag-to-reorder:** table column headers, navigation bar tabs, queue rows, and playlist tracks can be dragged to reorder.
 - **Table artwork presentation:** covers can be displayed in a dedicated `Art` column (`separate`, default), inline within the `Title` column (`inline`), or both (`both`), with four fit modes (`Fit inside cell`, `Fill cell (crop)`, `Fill width`, `Fill height`).
 - **Draggable splitters:** sidebar and view splitters drag smoothly while enforcing minimum pane floors (library left/center/right: `180`/`500`/`220 px`; album grid/track table: `140`/`140 px`; right sidebar queue/track info/album art: `60`/`48`/`120 px`; playlists list/items: `180`/`360 px`).
 - **Smooth scrolling and overlay scrollbars:** wheel scrolling uses finite-stop velocity smoothing (`192 px` base step, `0.30 s` stop) with immediate 1:1 passthrough for precision touchpads; floating zero-gutter overlay scrollbars rest as a 2 px hairline and expand to a 10 px handle on a 16 px edge hover zone.
@@ -211,7 +230,19 @@ scroll stop 0.30
   - Search result row padding: `6–40 px`
   - Album grid cover tiles: `96–260 px`
   - Extension catalogue grid covers (`72–240 px`) and list rows (`18–64 px`)
-- **Context menus:** right-clicking tracks, albums, artists, playlists, queue rows, file explorer items, empty view areas, and the player bar opens context-appropriate action menus.
+- **Context menus:** right-clicking tracks, albums, artists, playlists, queue rows, file explorer items, extension items, empty view areas, and the player bar opens context-appropriate action menus.
+
+## Extensions, YouTube Music, and Extensions Manager
+
+`muzaiten-umber` provides full parity with the Qt desktop for optional provider extensions (including YouTube Music):
+
+- **Lazy activation and uncapped catalogue browsing:** enabled extensions with catalogue capability start on demand when opened, queuing initial browse/search queries until the helper finishes startup. The Extensions workspace renders all advertised destinations, full vertical scrolling, uncapped dynamic sections/cards/rows/actions, cursor pagination, unlimited detail breadcrumb navigation, account switching, and full item context menus.
+- **Extensions Manager (`Ctrl+Shift+A` or `Extensions > Manage Extensions...`):** manages extension enable/disable, updates, local archive installs, and auto-update toggles; drives guided browser and credential sign-in flows; manages connections and secret storage backends (OS keyring, local encrypted passphrase vault create/unlock/lock, and session memory); and scrubs sensitive credential buffers immediately when closing or switching flows.
+
+## Scrobblers and dialogs
+
+- **Scrobblers:** the `History > Scrobblers` view and scrobbler dialogs inspect and control ListenBrainz, Last.fm, and custom destinations live over runtime IPC, including offline-mode toggling, destination configuration and authentication, connection testing, pending submission status, and listening-history backfill start, progress, cancel, and reset.
+- **Desktop dialog suite:** modal sheets and dialogs cover Preferences and Settings (workspace layout, visual theme, audio output and playback options, library roots and scanning, artwork resolution and cache budget, radio tuning), Extensions Manager (sign-in and credential vault), Track Details/Properties, Listening History Statistics, Review Queue/Playlist Diff, Customize Tabs, Add to Playlist, real text-input prompts (`New Playlist`, `Rename Playlist`, `Save Queue As`), and About.
 
 ### Keyboard shortcuts
 
@@ -282,10 +313,11 @@ Clients subscribe to push deltas across 11 domains via `subscribe`:
 
 ### Protocol highlights
 
-- **60 fps playback timebase:** `status` and `playback` deltas carry a monotonic `timebase` snapshot (`PlayerCore` anchor position, timestamp, and playback rate), letting clients interpolate the seek timeline at 60 fps without polling.
-- **Viewport-sliced queue and sparse track payloads:** `queue` and `queue-slice` support `offset`, `limit`, and `around_current`, while `trackToJson` includes `duration_ms`, top-level `occurrence_id`, audio format fields, ratings, flags, artwork keys, and extension metadata sparsely.
+- **Request-ID multiplexed IPC:** requests carry an opt-in `request_id` (advertised via `multiplexed_requests` on `hello`/`runtime-info`) so replies correlate out-of-order without head-of-line blocking behind slow reader, artwork (up to 32 concurrent in-flight requests), or extension queries while preserving FIFO ordering when `request_id` is omitted.
+- **Authoritative live track-advance sync:** `status` and `playback` deltas carry current track metadata from `PlayerCore::currentTrack()`, firing on track change, metadata update, and duration change with generation-guarded current artwork updates and a monotonic `timebase` snapshot (`PlayerCore` anchor position, timestamp, and playback rate) for 60 fps seek-bar interpolation without polling.
+- **Uncapped list queries and viewport-sliced queue:** runtime list RPCs accept `limit: 0` for unbounded reads while `queue` and `queue-slice` support `offset`, `limit`, and `around_current`; `status` exposes `dynamic_queue_has_more`/`loading`/`generated` and `active_jobs`, and `trackToJson` includes `duration_ms`, top-level `occurrence_id`, audio format fields, ratings, flags, artwork keys, and extension metadata sparsely.
 - **Resident library search:** `search-query` runs against the runtime's resident search index (supporting libraries of 98k+ tracks) and returns paged hits, UTF-8 byte highlight spans (`title`, `artist`, `album`, `path`), narrowing-cache state, and `timing_us` telemetry.
-- **Local and remote-ready artwork resolution:** `artwork-resolve` accepts `delivery` of `path` (default for local clients: atomically materializes content-addressed PNG files in `$XDG_CACHE_HOME/muzaiten/artwork-files/` with `0700` permissions), `base64` (returns `bytes_b64` inline for remote transport without shared storage), or `auto`.
+- **Local and remote-ready artwork resolution:** `artwork-resolve` accepts `delivery` of `path` (default for local clients: atomically materializes content-addressed PNG files in `$XDG_CACHE_HOME/muzaiten/artwork-files/` with `0700` permissions), `base64` (returns `bytes_b64` inline for remote transport without shared storage), or `auto`, reporting `ready`, `definitive_missing`, or `transient_missing` with `force_check` re-probing, size-aware extension thumbnails, `artwork-cache-clear`, and `artwork_updated` push invalidation events.
 
 ### IPC v2 command families
 
@@ -293,13 +325,13 @@ Clients subscribe to push deltas across 11 domains via `subscribe`:
 |--------|----------|
 | Library | `library-artists`, `library-albums`, `library-tracks`, `library-track-details`, `library-roots-list`, `library-scan-start`, `library-scan-status`, `library-scan-cancel` |
 | Search | `search-query`, `search`, `search-status`, `search-rebuild` |
-| Artwork | `artwork-resolve`, `artwork-cache-status`, `artwork-cache-set-budget` |
-| Queue & transport extras | `queue-play-next`, `queue-deduplicate`, `queue-collapse-play-next`, `queue-set-autoplay`, `queue-set-live-mirror`, `stop-after-set`, `shuffle-percent` (alongside v1 transport, `queue`, `queue-slice`, `repeat`, `shuffle`, `undo`/`redo`) |
+| Artwork | `artwork-resolve`, `artwork-cache-status`, `artwork-cache-set-budget`, `artwork-cache-clear` |
+| Queue & transport extras | `queue-play-next`, `queue-deduplicate`, `queue-collapse-play-next`, `queue-set-autoplay`, `queue-set-live-mirror`, `queue-load-more`, `queue-playlist-diff`, `queue-playlist-sync`, `stop-after-set`, `shuffle-percent` (alongside v1 transport, `queue`, `queue-slice`, `repeat`, `shuffle`, `undo`/`redo`) |
 | Playlists & queue snapshots | `playlists-list`, `playlist-tracks`, `playlist-create`, `playlist-rename`, `playlist-delete`, `playlist-add-items`, `playlist-remove-items`, `playlist-reorder-items`, `playlist-play`, `playlist-enqueue`, `queue-snapshots-list`, `queue-snapshot-tracks`, `queue-snapshot-restore`, `queue-snapshot-save-as`, `queue-snapshots-remove` |
 | Files | `files-roots`, `files-list`, `files-import-directory` |
 | History & scrobblers | `history-list`, `history-stats`, `scrobblers-status`, `scrobblers-set-offline` |
 | Ratings & track flags | `rate-album`, `track-flags-get`, `track-flags-set` (alongside `rate` and track preferences) |
-| Extensions catalogue | `extension-catalogue-open`, `extension-catalogue-browse`, `extension-catalogue-search`, `extension-catalogue-detail`, `extension-catalogue-close`, `extension-catalogue-action`, `extension-catalogue-direct-action`, `extension-accounts-list`, `extension-account-switch` |
+| Extensions catalogue, sign-in & vault | `extension-catalogue-open`, `extension-catalogue-browse`, `extension-catalogue-search`, `extension-catalogue-detail`, `extension-catalogue-close`, `extension-catalogue-action`, `extension-catalogue-direct-action`, `extension-accounts-list`, `extension-account-switch`, `extension-signin-begin`, `extension-signin-view`, `extension-signin-answer`, `extension-signin-launch`, `extension-signin-cancel`, `extension-vault-status`, `extension-vault-select-backend`, `extension-vault-open`, `extension-vault-lock` |
 | Radio | `radio-status`, `radio-toggle`, `radio-refresh`, `radio-config-set` |
 
 See [CLI reference](cli.md) for managing `muzaiten-runtime` from the command line (`muzaiten runtime start|status|stop`) and [Runtime state and paths](state-and-paths.md) for the complete directory layout.

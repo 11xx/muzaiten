@@ -2771,6 +2771,292 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         }
     }
 
+    /* 26. Slice 5: Real Scrobblers view + IPC wiring + protected password scrubbing */
+    {
+        bool scrob_ok = false;
+        mzt_ipc *sc_ipc = mzt_ipc_create();
+        if (sc_ipc != NULL) {
+            mzt_ipc_load_demo_fixture(sc_ipc);
+            const mzt_ipc_state *sst = mzt_ipc_get_state(sc_ipc);
+            mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+            mzt_ui_set_view(ui, MZT_VIEW_HISTORY);
+            ui->history_subtab = 1;
+
+            bool frame_ok = mzt_ui_build_frame(ui, width, height, sst, rnd, &uf) &&
+                            mzt_renderer_draw(rnd, &uf, false, true);
+            bool has_real_dests = buf_contains_bytes(ui->text_arena, ui->text_used, "ListenBrainz") &&
+                                  buf_contains_bytes(ui->text_arena, ui->text_used, "Koito") &&
+                                  buf_contains_bytes(ui->text_arena, ui->text_used, "Last.fm") &&
+                                  buf_contains_bytes(ui->text_arena, ui->text_used, "Authenticated as listener");
+            bool no_fake_demo = !buf_contains_bytes(ui->text_arena, ui->text_used, "Connected as demo");
+            bool no_emdash = !buf_contains_bytes(ui->text_arena, ui->text_used, "\xE2\x80\x94");
+            mzt_ui_post_draw_scrub(ui);
+
+            gishur_box b_tog = {0}, b_test = {0}, b_bf_go = {0}, b_bf_can = {0}, b_add = {0};
+            bool boxes_ok = mzt_find_box(&ui->last_gframe, ID_SCROB_ROW_BASE + 1ULL, &b_tog) &&
+                            mzt_find_box(&ui->last_gframe, ID_SCROB_ROW_BASE + 7ULL, &b_test) &&
+                            mzt_find_box(&ui->last_gframe, ID_SCROB_BF_START, &b_bf_go) &&
+                            mzt_find_box(&ui->last_gframe, ID_SCROB_BF_CANCEL, &b_bf_can) &&
+                            mzt_find_box(&ui->last_gframe, ID_HIST_BTN_BASE + 0U, &b_add);
+
+            bool toggle_ok = false, test_ok = false, backfill_ok = false, creds_scrub_ok = false;
+            if (boxes_ok && sst->scrobbler_count >= 1U) {
+                bool before_en = sst->scrobblers[0].enabled;
+                send_mouse_btn_ev(ui, sc_ipc, true, SDL_BUTTON_LEFT, b_tog.x + 8.0f, b_tog.y + 8.0f, 1);
+                toggle_ok = (sst->scrobblers[0].enabled != before_en);
+
+                send_mouse_btn_ev(ui, sc_ipc, true, SDL_BUTTON_LEFT, b_test.x + 8.0f, b_test.y + 8.0f, 1);
+                test_ok = (sst->scrobbler_notice[0] != '\0');
+
+                send_mouse_btn_ev(ui, sc_ipc, true, SDL_BUTTON_LEFT, b_bf_go.x + 8.0f, b_bf_go.y + 8.0f, 1);
+                bool bf_started = sst->scrobbler_backfill.running && sst->backfill_running && mzt_ipc_has_active_job(sst);
+                bool bf_frame = mzt_ui_build_frame(ui, width, height, sst, rnd, &uf);
+                gishur_box b_stat = {0};
+                bool bf_bar = bf_frame && mzt_find_box(&ui->last_gframe, ID_STATUS_BAR, &b_stat);
+                (void)mzt_find_box(&ui->last_gframe, ID_SCROB_BF_CANCEL, &b_bf_can);
+                send_mouse_btn_ev(ui, sc_ipc, true, SDL_BUTTON_LEFT, b_bf_can.x + 8.0f, b_bf_can.y + 8.0f, 1);
+                bool bf_cancelled = !sst->scrobbler_backfill.running && !sst->backfill_running;
+                backfill_ok = bf_started && bf_bar && bf_cancelled;
+
+                /* Open MZT_DLG_SCROBBLE_CREDS via Add Destination button, type secret, test copy block + Esc scrub */
+                (void)mzt_ui_build_frame(ui, width, height, sst, rnd, &uf);
+                (void)mzt_find_box(&ui->last_gframe, ID_HIST_BTN_BASE + 0U, &b_add);
+                send_mouse_btn_ev(ui, sc_ipc, true, SDL_BUTTON_LEFT, b_add.x + 8.0f, b_add.y + 8.0f, 1);
+                bool opened_creds = (ui->dlg.active == MZT_DLG_SCROBBLE_CREDS) && mzt_has_any_overlay(ui);
+                (void)mzt_ui_build_frame(ui, width, height, sst, rnd, &uf);
+                gishur_box pw_rect = {0};
+                bool found_pw = false;
+                for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                    if (ui->dlg.hits[hi].kind == MZT_DHIT_PW_INPUT) {
+                        pw_rect = ui->dlg.hits[hi].rect;
+                        found_pw = true;
+                        break;
+                    }
+                }
+                if (opened_creds && found_pw) {
+                    send_mouse_btn_ev(ui, sc_ipc, true, SDL_BUTTON_LEFT, pw_rect.x + 8.0f, pw_rect.y + 8.0f, 1);
+                    send_text_ev(ui, sc_ipc, "scrob-secret-4242");
+                    bool has_sec = !mzt_dialogs_secret_is_zeroed(ui);
+                    uint32_t blk_before = ui->dlg.scrob_clipboard_blocked;
+                    send_key_ev(ui, sc_ipc, SDLK_C, SDL_KMOD_CTRL);
+                    bool copy_blocked = (ui->dlg.scrob_clipboard_blocked > blk_before);
+                    send_key_ev(ui, sc_ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+                    bool esc_scrubbed = (ui->dlg.active == MZT_DLG_NONE) && mzt_dialogs_secret_is_zeroed(ui);
+                    creds_scrub_ok = has_sec && copy_blocked && esc_scrubbed;
+                    if (!creds_scrub_ok) {
+                        fprintf(stderr, "smoke-layout: creds detail: has_sec=%d copy_blocked=%d esc_scrubbed=%d pw_foc=%d\n",
+                                (int)has_sec, (int)copy_blocked, (int)esc_scrubbed, (int)ui->dlg.scrob_token_pw.focused);
+                    }
+                } else {
+                    fprintf(stderr, "smoke-layout: creds pre: opened=%d found_pw=%d active=%d hits=%d\n",
+                            (int)opened_creds, (int)found_pw, (int)ui->dlg.active, ui->dlg.hit_count);
+                }
+            }
+            scrob_ok = frame_ok && has_real_dests && no_fake_demo && no_emdash &&
+                       boxes_ok && toggle_ok && test_ok && backfill_ok && creds_scrub_ok;
+            if (!scrob_ok) {
+                fprintf(stderr,
+                        "smoke-layout: real_scrobblers_ok detail: frame=%d dests=%d no_fake=%d no_em=%d boxes=%d tog=%d test=%d bf=%d creds=%d\n",
+                        (int)frame_ok, (int)has_real_dests, (int)no_fake_demo, (int)no_emdash,
+                        (int)boxes_ok, (int)toggle_ok, (int)test_ok, (int)backfill_ok, (int)creds_scrub_ok);
+            }
+            mzt_ipc_destroy(sc_ipc);
+        }
+        mzt_dialogs_close(ui, NULL);
+        if (!scrob_ok) {
+            fprintf(stderr, "smoke-layout: real_scrobblers_ok failed\n");
+            return false;
+        }
+    }
+
+    /* 27. Slice 5: Full Qt Dialog Parity (all 20 dialogs open, frame bounds/overlap/overlay guard, interactive checks, Esc close) */
+    {
+        bool dialogs_ok = true;
+        mzt_ipc *dlg_ipc = mzt_ipc_create();
+        if (dlg_ipc == NULL) {
+            dialogs_ok = false;
+        } else {
+            mzt_ipc_load_demo_fixture(dlg_ipc);
+            const mzt_ipc_state *dst = mzt_ipc_get_state(dlg_ipc);
+            mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+            mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+
+            for (int did = (int)MZT_DLG_SOURCE_DIRS; did < (int)MZT_DLG_COUNT; ++did) {
+                mzt_dialog_id d_id = (mzt_dialog_id)did;
+                if (d_id == MZT_DLG_TRACK_PROPERTIES) {
+                    mzt_dialogs_open_track_properties(ui, dst->current_path, dlg_ipc, NULL);
+                } else {
+                    mzt_dialogs_open(ui, d_id, dlg_ipc, NULL);
+                }
+                if (ui->dlg.active != d_id || !mzt_has_any_overlay(ui)) {
+                    fprintf(stderr, "smoke-layout: dialog %d failed to open or guard overlay\n", did);
+                    dialogs_ok = false;
+                    break;
+                }
+                bool built = mzt_ui_build_frame(ui, width, height, dst, rnd, &uf) &&
+                             mzt_renderer_draw(rnd, &uf, false, true);
+                bool has_title = buf_contains_bytes(ui->text_arena, ui->text_used, mzt_dialog_title(d_id));
+                bool no_em = !buf_contains_bytes(ui->text_arena, ui->text_used, "\xE2\x80\x94");
+                mzt_ui_post_draw_scrub(ui);
+
+                const gishur_box cr = ui->dlg.card_rect;
+                const gishur_box br = ui->dlg.body_rect;
+                bool bounds_ok = cr.x >= -0.5f && cr.y >= -0.5f &&
+                                 (cr.x + cr.width) <= (float)width + 0.5f &&
+                                 (cr.y + cr.height) <= (float)height + 0.5f &&
+                                 br.x >= cr.x - 0.5f && br.y >= cr.y + 40.0f &&
+                                 (br.y + br.height) <= (cr.y + cr.height - 40.0f);
+                /* Verify no hit rect overflows outside card_rect */
+                bool hits_ok = ui->dlg.hit_count > 0;
+                for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                    const gishur_box hr = ui->dlg.hits[hi].rect;
+                    if (hr.x < cr.x - 1.0f || hr.y < cr.y - 1.0f ||
+                        (hr.x + hr.width) > (cr.x + cr.width) + 1.0f ||
+                        (hr.y + hr.height) > (cr.y + cr.height) + 1.0f) {
+                        hits_ok = false;
+                        break;
+                    }
+                }
+                if (!built || !has_title || !no_em || !bounds_ok || !hits_ok) {
+                    fprintf(stderr, "smoke-layout: dialog %d ('%s') geometry/render failed (built=%d title=%d em=%d bounds=%d hits=%d)\n",
+                            did, mzt_dialog_title(d_id), built, has_title, no_em, bounds_ok, hits_ok);
+                    dialogs_ok = false;
+                    break;
+                }
+
+                /* Targeted interactive checks across key dialogs */
+                if (d_id == MZT_DLG_TRACK_PROPERTIES) {
+                    if (!dst->track_details.loaded) { dialogs_ok = false; break; }
+                    if (ui->dlg.max_scroll > 0.0) {
+                        ui->dlg.scroll_y = ui->dlg.max_scroll;
+                        (void)mzt_ui_build_frame(ui, width, height, dst, rnd, &uf);
+                    }
+                    bool prev_nr = dst->track_details.never_radio;
+                    /* Toggle 'Never play on radio' switch (second toggle in Track Properties) */
+                    int t_seen = 0;
+                    for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_TOGGLE) {
+                            if (t_seen == 1) {
+                                gishur_box r = ui->dlg.hits[hi].rect;
+                                send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, r.x + 8.0f, r.y + 8.0f, 1);
+                                break;
+                            }
+                            t_seen++;
+                        }
+                    }
+                    if (dst->track_details.never_radio == prev_nr) {
+                        fprintf(stderr, "smoke-layout: Track Properties flag toggle failed\n");
+                        dialogs_ok = false; break;
+                    }
+                } else if (d_id == MZT_DLG_STOP_AFTER) {
+                    /* Click 2nd mode ('Stop after current track') */
+                    int b_seen = 0;
+                    for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN) {
+                            if (b_seen == 1) {
+                                gishur_box r = ui->dlg.hits[hi].rect;
+                                send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, r.x + 8.0f, r.y + 8.0f, 1);
+                                break;
+                            }
+                            b_seen++;
+                        }
+                    }
+                    if (!dst->stop_after_active || strcasecmp(dst->stop_after_mode, "current") != 0) {
+                        fprintf(stderr, "smoke-layout: Stop After mode select failed\n");
+                        dialogs_ok = false; break;
+                    }
+                } else if (d_id == MZT_DLG_PANEL_ORDER) {
+                    int p0_before = ui->layout.panel_order[0];
+                    int p1_before = ui->layout.panel_order[1];
+                    /* 3rd button on row 0 is 'Down' (Visible, Up, Down) */
+                    int b_seen = 0;
+                    for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN) {
+                            if (b_seen == 2) {
+                                gishur_box r = ui->dlg.hits[hi].rect;
+                                send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, r.x + 8.0f, r.y + 8.0f, 1);
+                                break;
+                            }
+                            b_seen++;
+                        }
+                    }
+                    if (ui->layout.panel_order[0] != p1_before || ui->layout.panel_order[1] != p0_before) {
+                        fprintf(stderr, "smoke-layout: Panel Order swap failed\n");
+                        dialogs_ok = false; break;
+                    }
+                    /* Click footer Reset Panels (last button hit) */
+                    gishur_box rst = ui->dlg.hits[ui->dlg.hit_count - 1].rect;
+                    send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, rst.x + 8.0f, rst.y + 8.0f, 1);
+                    if (ui->layout.panel_order[0] != 0 || ui->layout.panel_order[1] != 1) {
+                        fprintf(stderr, "smoke-layout: Panel Order reset failed\n");
+                        dialogs_ok = false; break;
+                    }
+                } else if (d_id == MZT_DLG_COLUMN_OPTIONS) {
+                    float w0_before = ui->layout.track_cols.cols[0].baseline_width;
+                    /* First 4 buttons are table tabs; row 0 buttons: Show(4), -(5), +(6) */
+                    int b_seen = 0;
+                    for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN) {
+                            if (b_seen == 6) {
+                                gishur_box r = ui->dlg.hits[hi].rect;
+                                send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, r.x + 8.0f, r.y + 8.0f, 1);
+                                break;
+                            }
+                            b_seen++;
+                        }
+                    }
+                    if (ui->layout.track_cols.cols[0].baseline_width <= w0_before) {
+                        fprintf(stderr, "smoke-layout: Column Options width adjust failed\n");
+                        dialogs_ok = false; break;
+                    }
+                    gishur_box rst = ui->dlg.hits[ui->dlg.hit_count - 1].rect;
+                    send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, rst.x + 8.0f, rst.y + 8.0f, 1);
+                } else if (d_id == MZT_DLG_KEYBINDINGS) {
+                    /* Click first keybinding button to enter capture, bind Ctrl+P, then reset */
+                    for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN) {
+                            gishur_box r = ui->dlg.hits[hi].rect;
+                            send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, r.x + 8.0f, r.y + 8.0f, 1);
+                            break;
+                        }
+                    }
+                    bool cap_ok = (ui->dlg.rebinding_idx == 0);
+                    send_key_ev(ui, dlg_ipc, SDLK_P, SDL_KMOD_CTRL);
+                    bool bound_ok = (ui->dlg.rebinding_idx == -1) &&
+                                    (ui->dlg.keybind_count > 0U && ui->dlg.keybinds[0].key == SDLK_P);
+                    mzt_dialogs_reset_keybindings(ui);
+                    if (!cap_ok || !bound_ok) {
+                        fprintf(stderr, "smoke-layout: Keybindings rebind failed\n");
+                        dialogs_ok = false; break;
+                    }
+                } else if (d_id == MZT_DLG_SEMANTIC_SEARCH) {
+                    send_text_ev(ui, dlg_ipc, "warm late night jazz");
+                    send_key_ev(ui, dlg_ipc, SDLK_RETURN, SDL_KMOD_NONE);
+                    if (dst->semantic.result_count == 0U) {
+                        fprintf(stderr, "smoke-layout: Semantic Search query returned 0 results\n");
+                        dialogs_ok = false; break;
+                    }
+                }
+
+                /* Esc closes cleanly and clears overlay guard */
+                send_key_ev(ui, dlg_ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+                if (ui->dlg.active != MZT_DLG_NONE || mzt_has_any_overlay(ui)) {
+                    fprintf(stderr, "smoke-layout: dialog %d failed to close on Esc\n", did);
+                    dialogs_ok = false;
+                    break;
+                }
+            }
+            mzt_ipc_destroy(dlg_ipc);
+        }
+        mzt_dialogs_close(ui, NULL);
+        mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+        (void)mzt_ui_build_frame(ui, width, height, st, rnd, &uf);
+        if (!dialogs_ok) {
+            fprintf(stderr, "smoke-layout: qt_dialogs_parity_ok failed\n");
+            return false;
+        }
+    }
+
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
            "\"themes_verified\":[\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
            "\"pane_toggles_ok\":true,\"tab_reorder_ok\":true,\"column_toggles_ok\":true,"
@@ -2786,6 +3072,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"p6_text_input_ok\":true,\"search_fuzzy_spans_ok\":true,"
            "\"text_prompt_modals_ok\":true,\"multiscript_thai_ok\":true,"
            "\"ext_lazy_stopped_ok\":true,\"ext_uncapped_scroll_ok\":true,\"ext_manager_vault_signin_ok\":true,"
+           "\"real_scrobblers_ok\":true,\"qt_dialogs_parity_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
            save_path);
     fflush(stdout);

@@ -9,6 +9,7 @@
 #include "mzt_workspace_state.h"
 #include "ui.h"
 #include "ui_catalog.h"
+#include "ui_dialogs.h"
 #include "ui_icons.h"
 #include "ui_theme.h"
 
@@ -297,6 +298,12 @@ enum {
     ID_HIST_DEST_BTN,
     ID_HIST_FOOTER,
     ID_HIST_BTN_BASE = 325, /* 325..329 (5 footer buttons) */
+    ID_SCROB_BACKFILL_BAR = 760,
+    ID_SCROB_BF_SVC,
+    ID_SCROB_BF_START,
+    ID_SCROB_BF_CANCEL,
+    ID_SCROB_BF_RESET,
+    ID_SCROB_BF_MSG,
 
     /* Table / Content pane */
     ID_TABLE_PANE = 330,
@@ -530,6 +537,13 @@ typedef enum mzt_menu_action {
     MZT_ACT_LIB_SCAN,
     MZT_ACT_LIB_STOP_SCAN,
     MZT_ACT_LIB_FORCE_RESCAN,
+    MZT_ACT_LIB_SOURCE_DIRS,
+    MZT_ACT_LIB_LINK_ROOTS,
+    MZT_ACT_LIB_GENRE_CURATION,
+    MZT_ACT_LIB_AUDIO_ANALYSIS,
+    MZT_ACT_LIB_SEMANTIC_SEARCH,
+    MZT_ACT_LIB_CHECKPOINTS,
+    MZT_ACT_LIB_LEGACY_ADOPTION,
     MZT_ACT_LIB_GUESSED_META,
     MZT_ACT_LIB_OPEN_DIR,
     MZT_ACT_LIB_RATING_TAGS,
@@ -537,6 +551,8 @@ typedef enum mzt_menu_action {
     /* View */
     MZT_ACT_VIEW_TAB_BAR,
     MZT_ACT_VIEW_CUSTOMIZE_TABS,
+    MZT_ACT_VIEW_PANEL_ORDER,
+    MZT_ACT_VIEW_COLUMN_OPTIONS,
     MZT_ACT_VIEW_TRACK_INFO,
     MZT_ACT_VIEW_TRACK_INFO_PANEL,
     MZT_ACT_VIEW_ART_RES,
@@ -558,6 +574,7 @@ typedef enum mzt_menu_action {
     /* Playlists */
     MZT_ACT_PL_SHOW,
     MZT_ACT_PL_NEW,
+    MZT_ACT_PL_IMPORT,
     MZT_ACT_PL_PLAY,
     MZT_ACT_PL_PLAY_NEXT,
     MZT_ACT_PL_ENQUEUE,
@@ -570,6 +587,9 @@ typedef enum mzt_menu_action {
     MZT_ACT_PB_NEXT,
     MZT_ACT_PB_PREV,
     MZT_ACT_PB_STOP,
+    MZT_ACT_PB_PROFILE,
+    MZT_ACT_PB_STOP_AFTER_DLG,
+    MZT_ACT_PB_RESUME,
     MZT_ACT_PB_STOP_AFTER_1,
     MZT_ACT_PB_STOP_AFTER_15M,
     MZT_ACT_PB_STOP_AFTER_30M,
@@ -583,10 +603,15 @@ typedef enum mzt_menu_action {
     MZT_ACT_RADIO_DEEPCUTS,
     MZT_ACT_RADIO_STOP,
     MZT_ACT_RADIO_ADVENTUROUS,
+    MZT_ACT_RADIO_CUSTOMIZE,
+    MZT_ACT_RADIO_TASTE_PROFILE,
+    MZT_ACT_RADIO_RANKING,
 
-    /* History */
+    /* History & Scrobblers */
     MZT_ACT_HIST_LOG,
     MZT_ACT_HIST_SCROBBLERS,
+    MZT_ACT_HIST_ADD_SCROBBLER,
+    MZT_ACT_HIST_BACKFILL,
     MZT_ACT_HIST_OFFLINE,
 
     /* Extensions */
@@ -597,6 +622,8 @@ typedef enum mzt_menu_action {
 
     /* Settings */
     MZT_ACT_SET_PREFS,
+    MZT_ACT_SET_KEYBINDINGS,
+    MZT_ACT_SET_ARTWORK_CACHE,
     MZT_ACT_SET_THEME,
     MZT_ACT_SET_COMPACT_MENU,
     MZT_ACT_SET_STUDIO,
@@ -928,10 +955,14 @@ struct mzt_ui {
 
     /* History & Scrobblers state */
     int history_subtab; /* 0=Listening history, 1=Scrobblers */
-    int history_dest_filter; /* 0=All, 1=ListenBrainz, 2=Koito, 3=Last.fm */
-    bool scrobbler_enabled[3];
+    int history_dest_filter; /* 0=All, 1..N=configured scrobbler destinations */
     bool scrobbler_offline_mode;
-    char scrobbler_status[3][64];
+    double scrobbler_scroll_y;
+    double last_scrobbler_max_scroll;
+    int scrobbler_backfill_svc_idx; /* 0=listenbrainz, 1=lastfm */
+
+    /* Modular Qt-parity dialog engine state */
+    mzt_dialog_state dlg;
 
     /* Extensions Catalogue state (dynamically grown, zero fixed caps) */
     int ext_subtab;
@@ -1189,6 +1220,7 @@ const char *mzt_demo_playlist_name(int index);
 static inline bool mzt_has_any_overlay(const mzt_ui *ui) {
     if (ui == NULL) return false;
     return ui->active_sheet != MZT_SHEET_NONE ||
+           ui->dlg.active != MZT_DLG_NONE ||
            ui->open_menu_idx >= 0 ||
            ui->compact_menu_open ||
            ui->ctx_menu.open ||

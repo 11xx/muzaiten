@@ -100,11 +100,11 @@ void printUsage()
 {
     std::fputs(
         "Usage: muzaiten [--json] <command> [args]\n"
-        "       muzaiten gui [GUI flags]\n"
+        "       muzaiten gui [--ui qt|umber] [GUI flags]\n"
         "       muzaiten features <command> [args]\n"
         "\n"
         "Commands:\n"
-        "  gui                     open the desktop interface\n"
+        "  gui [--ui qt|umber]     open the desktop interface (default: qt; MUZAITEN_UI or muzaiten.conf)\n"
         "  features                maintain and inspect audio features\n"
         "  status                  show the current track and player state\n"
         "  play | pause | stop     transport control\n"
@@ -3059,10 +3059,244 @@ bool takeTarget(QStringList &arguments, QJsonObject &args, const QStringList &al
     return true;
 }
 
+enum class GuiFrontend {
+    Qt,
+    Umber,
+};
+
+const char *guiFrontendExecutable(GuiFrontend frontend)
+{
+    return frontend == GuiFrontend::Umber ? "muzaiten-umber" : "muzaiten-desktop";
+}
+
+std::optional<GuiFrontend> parseGuiFrontend(QStringView raw)
+{
+    const QString normalized = raw.trimmed().toString().toLower();
+    if (normalized == QLatin1String("qt")) return GuiFrontend::Qt;
+    if (normalized == QLatin1String("umber")) return GuiFrontend::Umber;
+    return std::nullopt;
+}
+
+QString expandHomePath(const QString &path)
+{
+    if (path == QLatin1String("~")) {
+        return QDir::homePath();
+    }
+    if (path.startsWith(QLatin1String("~/"))) {
+        return QDir::homePath() + path.mid(1);
+    }
+    return path;
+}
+
+QString resolveLauncherConfigDir(int argc, char **argv, int guiCommand, const std::vector<bool> &skipArgs)
+{
+    QString cliConfigDir;
+    QString cliStateRoot;
+    bool cliDevState = false;
+
+    for (int i = 1; i < argc; ++i) {
+        if (i == guiCommand || (static_cast<size_t>(i) < skipArgs.size() && skipArgs[static_cast<size_t>(i)])) {
+            continue;
+        }
+        const std::string_view word(argv[i]);
+        if (word == "--") {
+            break;
+        }
+        if (word == "--config-dir" && i + 1 < argc) {
+            cliConfigDir = QString::fromLocal8Bit(argv[++i]).trimmed();
+        } else if (word.starts_with("--config-dir=")) {
+            cliConfigDir = QString::fromLocal8Bit(argv[i] + 13).trimmed();
+        } else if (word == "--state-root" && i + 1 < argc) {
+            cliStateRoot = QString::fromLocal8Bit(argv[++i]).trimmed();
+        } else if (word.starts_with("--state-root=")) {
+            cliStateRoot = QString::fromLocal8Bit(argv[i] + 13).trimmed();
+        } else if (word == "--dev-state") {
+            cliDevState = true;
+        }
+    }
+
+    if (!cliConfigDir.isEmpty()) {
+        return QDir(expandHomePath(cliConfigDir)).absolutePath();
+    }
+    const QString envConfigDir = qEnvironmentVariable("MUZAITEN_CONFIG_DIR").trimmed();
+    if (!envConfigDir.isEmpty()) {
+        return QDir(expandHomePath(envConfigDir)).absolutePath();
+    }
+
+    QString root;
+    if (!cliStateRoot.isEmpty()) {
+        root = QDir(expandHomePath(cliStateRoot)).absolutePath();
+    } else {
+        const QString envRoot = qEnvironmentVariable("MUZAITEN_STATE_ROOT").trimmed();
+        if (!envRoot.isEmpty()) {
+            root = QDir(expandHomePath(envRoot)).absolutePath();
+        } else if (cliDevState || qEnvironmentVariableIsSet("MUZAITEN_DEV_STATE")) {
+            root = QDir(QStringLiteral("dev-state")).absolutePath();
+        }
+    }
+    if (!root.isEmpty()) {
+        return QDir(root).filePath(QStringLiteral("config"));
+    }
+
+    const QString xdgConfig = qEnvironmentVariable("XDG_CONFIG_HOME").trimmed();
+    const QString base = !xdgConfig.isEmpty()
+        ? QDir(expandHomePath(xdgConfig)).absolutePath()
+        : QDir::homePath() + QStringLiteral("/.config");
+    return QDir(base).filePath(QStringLiteral("muzaiten"));
+}
+
+struct ConfigUiEntry {
+    bool present = false;
+    QString rawValue;
+};
+
+ConfigUiEntry readUiFromConfigFile(const QString &configPath)
+{
+    QFile file(configPath);
+    if (!file.exists() || !file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return {};
+    }
+    ConfigUiEntry entry;
+    QString section;
+    bool firstLine = true;
+    while (!file.atEnd()) {
+        QString line = QString::fromUtf8(file.readLine());
+        if (firstLine) {
+            firstLine = false;
+            if (line.startsWith(QChar(0xFEFF))) {
+                line.remove(0, 1);
+            }
+        }
+        line = line.trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1Char('#')) || line.startsWith(QLatin1Char(';'))) {
+            continue;
+        }
+        if (line.startsWith(QLatin1Char('['))) {
+            const qsizetype close = line.indexOf(QLatin1Char(']'));
+            if (close > 0) {
+                section = line.mid(1, close - 1).trimmed().toLower();
+            }
+            continue;
+        }
+        if (!section.isEmpty() && section != QLatin1String("general") && section != QLatin1String("ui")) {
+            continue;
+        }
+        const qsizetype eq = line.indexOf(QLatin1Char('='));
+        if (eq < 0) {
+            continue;
+        }
+        const QString key = line.left(eq).trimmed().toLower();
+        if (key != QLatin1String("ui")) {
+            continue;
+        }
+        QString val = line.mid(eq + 1).trimmed();
+        if (!val.isEmpty() && (val.at(0) == QLatin1Char('"') || val.at(0) == QLatin1Char('\''))) {
+            const QChar quote = val.at(0);
+            const qsizetype endQuote = val.indexOf(quote, 1);
+            if (endQuote > 0) {
+                const QString rest = val.mid(endQuote + 1).trimmed();
+                if (rest.isEmpty() || rest.startsWith(QLatin1Char('#')) || rest.startsWith(QLatin1Char(';'))) {
+                    val = val.mid(1, endQuote - 1).trimmed();
+                }
+            }
+        } else {
+            for (qsizetype pos = 0; pos < val.size(); ++pos) {
+                if (val.at(pos) == QLatin1Char('#') || val.at(pos) == QLatin1Char(';')) {
+                    val = val.left(pos).trimmed();
+                    break;
+                }
+            }
+        }
+        entry.present = true;
+        entry.rawValue = val;
+    }
+    return entry;
+}
+
+bool extractCliUiFlags(int argc, char **argv, int guiCommand, std::vector<bool> &skipArgs,
+                       std::optional<GuiFrontend> &cliFrontend)
+{
+    skipArgs.assign(static_cast<size_t>(argc), false);
+    for (int i = 1; i < argc; ++i) {
+        if (i == guiCommand) {
+            continue;
+        }
+        const std::string_view word(argv[i]);
+        if (word == "--") {
+            break;
+        }
+        QString rawValue;
+        if (word == "--ui") {
+            skipArgs[static_cast<size_t>(i)] = true;
+            if (i + 1 >= argc) {
+                std::fputs("muzaiten: --ui requires a frontend value (allowed: qt, umber)\n", stderr);
+                return false;
+            }
+            ++i;
+            skipArgs[static_cast<size_t>(i)] = true;
+            rawValue = QString::fromLocal8Bit(argv[i]);
+        } else if (word.starts_with("--ui=")) {
+            skipArgs[static_cast<size_t>(i)] = true;
+            rawValue = QString::fromLocal8Bit(argv[i] + 5);
+        } else {
+            continue;
+        }
+        if (rawValue.trimmed().isEmpty()) {
+            std::fputs("muzaiten: --ui requires a frontend value (allowed: qt, umber)\n", stderr);
+            return false;
+        }
+        const auto parsed = parseGuiFrontend(rawValue);
+        if (!parsed) {
+            std::fprintf(stderr, "muzaiten: invalid --ui value \"%s\" (allowed: qt, umber)\n",
+                         qPrintable(rawValue.trimmed()));
+            return false;
+        }
+        cliFrontend = *parsed;
+    }
+    return true;
+}
+
+std::optional<GuiFrontend> resolveGuiFrontend(int argc, char **argv, int guiCommand, std::vector<bool> &skipArgs)
+{
+    std::optional<GuiFrontend> cliFrontend;
+    if (!extractCliUiFlags(argc, argv, guiCommand, skipArgs, cliFrontend)) {
+        return std::nullopt;
+    }
+    if (cliFrontend) {
+        return cliFrontend;
+    }
+
+    const QString envUi = qEnvironmentVariable("MUZAITEN_UI").trimmed();
+    if (!envUi.isEmpty()) {
+        const auto parsed = parseGuiFrontend(envUi);
+        if (!parsed) {
+            std::fprintf(stderr, "muzaiten: invalid MUZAITEN_UI value \"%s\" (allowed: qt, umber)\n",
+                         qPrintable(envUi));
+            return std::nullopt;
+        }
+        return *parsed;
+    }
+
+    const QString configDir = resolveLauncherConfigDir(argc, argv, guiCommand, skipArgs);
+    const QString configPath = QDir(configDir).filePath(QStringLiteral("muzaiten.conf"));
+    const ConfigUiEntry configured = readUiFromConfigFile(configPath);
+    if (configured.present) {
+        const auto parsed = parseGuiFrontend(configured.rawValue);
+        if (!parsed) {
+            std::fprintf(stderr, "muzaiten: invalid ui value \"%s\" in %s (allowed: qt, umber)\n",
+                         qPrintable(configured.rawValue), qPrintable(configPath));
+            return std::nullopt;
+        }
+        return *parsed;
+    }
+
+    return GuiFrontend::Qt;
+}
+
 bool guiOnlyOption(std::string_view word)
 {
     constexpr std::string_view names[] = {
-        "--verbose", "--check-storage", "--legacy-adoption", "--checkpoint-restore",
+        "--ui", "--verbose", "--check-storage", "--legacy-adoption", "--checkpoint-restore",
         "--startup-probe", "--samples", "--input", "--no-tray", "--tray",
         "--attach-runtime", "--runtime-socket", "--start-runtime",
         "--recovery-folder", "--platform", "-platform", "--style", "-style",
@@ -3073,13 +3307,13 @@ bool guiOnlyOption(std::string_view word)
     return word.starts_with("--demo-");
 }
 
-int runStartupProbe(const QString &desktop, int argc, char **argv, int guiCommand)
+int runStartupProbe(const QString &desktop, int argc, char **argv, int guiCommand, const std::vector<bool> &skipArgs)
 {
     int samples = 1;
     bool json = false;
     QStringList forwarded;
     for (int i = 1; i < argc; ++i) {
-        if (i == guiCommand) continue;
+        if (i == guiCommand || (static_cast<size_t>(i) < skipArgs.size() && skipArgs[static_cast<size_t>(i)])) continue;
         const QString word = QString::fromLocal8Bit(argv[i]);
         if (word == QStringLiteral("--samples")) {
             if (++i >= argc) { std::fputs("muzaiten: --samples needs a number\n", stderr); return 2; }
@@ -3151,9 +3385,14 @@ int runStartupProbe(const QString &desktop, int argc, char **argv, int guiComman
 void printGuiUsage()
 {
     std::fputs(
-        "Usage: muzaiten [--state-root PATH | --dev-state] gui [GUI flags]\n"
+        "Usage: muzaiten [--state-root PATH | --dev-state] gui [--ui qt|umber] [GUI flags]\n"
         "       muzaiten [--state-root PATH | --dev-state] [--data-dir PATH]"
-        " [--state-dir PATH] [--cache-dir PATH] [--config-dir PATH] gui [GUI flags]\n"
+        " [--state-dir PATH] [--cache-dir PATH] [--config-dir PATH] gui [--ui qt|umber] [GUI flags]\n"
+        "\n"
+        "Frontend selection (highest precedence first):\n"
+        "  --ui qt|umber           select the desktop frontend (qt: muzaiten-desktop, umber: muzaiten-umber)\n"
+        "  MUZAITEN_UI             environment variable override (qt or umber)\n"
+        "  muzaiten.conf           ui = qt|umber in <config_dir>/muzaiten.conf (default: qt)\n"
         "\n"
         "GUI flags:\n"
         "  --verbose               enable diagnostic logging\n"
@@ -3163,7 +3402,7 @@ void printGuiUsage()
         "  --attach-runtime        attach to a standalone headless muzaiten-runtime\n"
         "  --runtime-socket PATH   attach to a standalone runtime at the given socket\n"
         "  --start-runtime         start a detached headless runtime if none is listening\n"
-        "  --startup-probe         launch, measure readiness and exit cleanly\n"
+        "  --startup-probe         launch, measure readiness and exit cleanly (qt only)\n"
         "  --samples N             sequential probe launches (default 1)\n"
         "  --input                 include a synthetic first input event in the probe\n"
         "  --json                  print probe samples and medians as JSON\n"
@@ -3173,7 +3412,7 @@ void printGuiUsage()
         "  --version               print the desktop build version\n"
         "  --help                  show this help without starting the desktop\n"
         "\n"
-        "The desktop executable is found beside muzaiten or on PATH.\n",
+        "The selected desktop executable (muzaiten-desktop or muzaiten-umber) is found beside muzaiten or on PATH.\n",
         stdout);
 }
 
@@ -3183,47 +3422,91 @@ std::optional<int> dispatchFront(int argc, char **argv, std::vector<char *> &cli
     ProfileArguments::Selection profile;
     if (!profile.parse(argc, argv, true)) return 2;
     const auto &shared = profile.consumed;
+    bool sawJson = false;
+    bool sawBareUi = false;
     int command = -1;
     for (int i = 1; i < argc; ++i) {
         if (shared[static_cast<size_t>(i)]) continue;
         clientArguments.push_back(argv[i]);
-        if (command < 0 && std::string_view(argv[i]) != "--json") command = i;
+        if (command < 0) {
+            const std::string_view word(argv[i]);
+            if (word == "--json") {
+                sawJson = true;
+                continue;
+            }
+            if (word == "--ui") {
+                sawBareUi = true;
+                if (i + 1 < argc && !shared[static_cast<size_t>(i + 1)]) {
+                    ++i;
+                    clientArguments.push_back(argv[i]);
+                }
+                continue;
+            }
+            if (word.starts_with("--ui=")) {
+                sawBareUi = true;
+                continue;
+            }
+            command = i;
+        }
     }
     const std::string_view selected = command < 0 ? std::string_view{} : std::string_view(argv[command]);
-    const bool graphical = selected == "gui" || (selected.empty() && clientArguments.size() == 1
-        && ((std::getenv("WAYLAND_DISPLAY") && *std::getenv("WAYLAND_DISPLAY"))
-            || (std::getenv("DISPLAY") && *std::getenv("DISPLAY"))));
+    const bool hasDisplay = (std::getenv("WAYLAND_DISPLAY") && *std::getenv("WAYLAND_DISPLAY"))
+        || (std::getenv("DISPLAY") && *std::getenv("DISPLAY"));
+    const bool graphical = selected == "gui" || (selected.empty() && !sawJson && hasDisplay);
     if (graphical) {
         if (selected == "gui") {
             for (int i = command + 1; i < argc; ++i) {
-                if (std::string_view(argv[i]) == "--help" || std::string_view(argv[i]) == "-h") {
+                const std::string_view word(argv[i]);
+                if (word == "--") break;
+                if (word == "--help" || word == "-h") {
                     printGuiUsage();
                     return 0;
                 }
             }
         }
+        std::vector<bool> skipArgs;
+        const auto frontend = resolveGuiFrontend(argc, argv, command, skipArgs);
+        if (!frontend) {
+            return 2;
+        }
+        bool probe = false;
+        if (selected == "gui") {
+            for (int i = command + 1; i < argc; ++i) {
+                if (skipArgs[static_cast<size_t>(i)]) continue;
+                const std::string_view word(argv[i]);
+                if (word == "--") break;
+                if (word == "--startup-probe") probe = true;
+            }
+        }
+        if (probe && *frontend == GuiFrontend::Umber) {
+            std::fputs(
+                "muzaiten: --startup-probe is only supported with --ui qt "
+                "(for muzaiten-umber, use --timing or --smoke-ipc)\n",
+                stderr);
+            return 2;
+        }
+        const char *exeName = guiFrontendExecutable(*frontend);
+        const QString exeNameQ = QString::fromLatin1(exeName);
         const auto resolved = QFileInfo(QString::fromLocal8Bit("/proc/self/exe")).canonicalFilePath();
-        const auto sibling = QDir(QFileInfo(resolved).absolutePath()).filePath(QStringLiteral("muzaiten-desktop"));
+        const auto sibling = QDir(QFileInfo(resolved).absolutePath()).filePath(exeNameQ);
         const auto desktop = QFileInfo(sibling).isExecutable()
-            ? sibling : QStandardPaths::findExecutable(QStringLiteral("muzaiten-desktop"));
+            ? sibling : QStandardPaths::findExecutable(exeNameQ);
         if (desktop.isEmpty()) {
-            std::fputs("muzaiten: GUI is not installed (muzaiten-desktop)\n", stderr);
+            std::fprintf(stderr, "muzaiten: GUI is not installed (%s)\n", exeName);
             return 1;
         }
-        if (selected == "gui") {
-            bool probe = false;
-            for (int i = command + 1; i < argc; ++i) probe |= std::string_view(argv[i]) == "--startup-probe";
-            if (probe) return runStartupProbe(desktop, argc, argv, command);
-        }
+        if (probe) return runStartupProbe(desktop, argc, argv, command, skipArgs);
         const QByteArray executable = QFile::encodeName(desktop);
         std::vector<char *> forwarded{const_cast<char *>(executable.constData())};
-        for (int i = 1; i < argc; ++i) if (i != command) forwarded.push_back(argv[i]);
+        for (int i = 1; i < argc; ++i) {
+            if (i != command && !skipArgs[static_cast<size_t>(i)]) forwarded.push_back(argv[i]);
+        }
         forwarded.push_back(nullptr);
         execv(executable.constData(), forwarded.data());
-        std::fprintf(stderr, "muzaiten: could not start GUI: %s\n", std::strerror(errno));
+        std::fprintf(stderr, "muzaiten: could not start %s: %s\n", exeName, std::strerror(errno));
         return 1;
     }
-    if (selected.empty() || selected == "help") {
+    if ((selected.empty() && !sawBareUi) || selected == "help") {
         printUsage();
         return selected.empty() && clientArguments.size() > 1 ? 1 : 0;
     }

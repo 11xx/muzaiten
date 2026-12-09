@@ -73,19 +73,32 @@ typedef struct mzt_lib_album {
     bool has_user_rating;
 } mzt_lib_album;
 
+typedef struct mzt_tag_kv {
+    char key[64];
+    char value[256];
+} mzt_tag_kv;
+
 typedef struct mzt_track_details {
     bool loaded;
     char path[512];
     mzt_track track;
+    char composer[192];
+    char comment[512];
     char genres[192];
     int channels;
+    int play_count;
     int64_t file_size;
     int file_rating;
     int effective_rating;
     bool has_user_rating;
     char preference[16];
+    bool skip;
     bool never_radio;
+    bool favorite;
     bool no_learn;
+    mzt_tag_kv *tags;
+    size_t tag_count;
+    size_t tag_cap;
 } mzt_track_details;
 
 typedef struct mzt_span {
@@ -173,14 +186,235 @@ typedef struct mzt_history_row {
 
 typedef struct mzt_scrobbler_dest {
     char id[96];
+    char kind[32];
     char type[32];
     char name[128];
+    char endpoint[256];
     char api_root[256];
+    char username[128];
+    char status_text[192];
+    char last_error[192];
     bool enabled;
+    bool authenticated;
     bool reserved;
+    bool token_set;
+    int queued_count;
     int pending;
     int sent;
 } mzt_scrobbler_dest;
+
+typedef struct mzt_scrobbler_backfill {
+    bool running;
+    char service[64];
+    double progress; /* 0.0..1.0 or < 0.0 indeterminate */
+    int imported;
+    int total;
+    char message[256];
+    bool can_resume_lb;
+} mzt_scrobbler_backfill;
+
+typedef struct mzt_library_root {
+    int64_t id;
+    char name[128];
+    char path[PATH_MAX];
+    bool scan_enabled;
+    bool library_enabled;
+    int64_t last_scanned_at;
+    char last_error[192];
+} mzt_library_root;
+
+typedef struct mzt_audio_device {
+    char id[128];
+    char name[192];
+    char backend[64];
+    bool is_default;
+    bool active;
+} mzt_audio_device;
+
+typedef struct mzt_audio_profile {
+    bool loaded;
+    char device_id[128];
+    bool exclusive_mode;
+    bool gapless;
+    char replaygain_mode[24]; /* "off", "track", "album" */
+    double preamp_db;
+    int buffer_ms;
+    int crossfade_ms;
+    int resample_rate;
+    mzt_audio_device *devices;
+    size_t device_count;
+    size_t device_cap;
+} mzt_audio_profile;
+
+typedef struct mzt_artwork_cache_info {
+    bool loaded;
+    bool persistent;
+    int64_t disk_bytes;
+    int64_t payload_bytes;
+    int64_t budget_bytes;
+    int64_t user_budget_bytes;
+    int64_t recommended_budget_bytes;
+    int entry_count;
+    char cache_dir[PATH_MAX];
+} mzt_artwork_cache_info;
+
+typedef struct mzt_radio_profile {
+    char id[96];
+    char name[128];
+    bool active;
+    int exploration;
+    int batch_size;
+    int refill_threshold;
+    char anchor_mode[32];
+    bool adventurous;
+} mzt_radio_profile;
+
+typedef struct mzt_radio_config {
+    bool loaded;
+    char active_profile[128];
+    int exploration;
+    int batch_size;
+    int refill_threshold;
+    char anchor_mode[32];
+    bool adventurous;
+    mzt_radio_profile *profiles;
+    size_t profile_count;
+    size_t profile_cap;
+} mzt_radio_config;
+
+typedef struct mzt_taste_item {
+    char name[192];
+    char subtitle[192];
+    char path[512];
+    int play_count;
+    double affinity; /* 0.0..1.0 */
+} mzt_taste_item;
+
+typedef struct mzt_taste_exclusion {
+    char kind[32]; /* "artist", "genre", "track" */
+    char value[256];
+} mzt_taste_exclusion;
+
+typedef struct mzt_taste_profile {
+    bool loaded;
+    int total_listens;
+    mzt_taste_item *top_artists;
+    size_t top_artist_count;
+    size_t top_artist_cap;
+    mzt_taste_item *top_genres;
+    size_t top_genre_count;
+    size_t top_genre_cap;
+    mzt_taste_item *top_tracks;
+    size_t top_track_count;
+    size_t top_track_cap;
+    mzt_taste_exclusion *exclusions;
+    size_t exclusion_count;
+    size_t exclusion_cap;
+} mzt_taste_profile;
+
+typedef struct mzt_ranking_weight {
+    char key[64];
+    char label[128];
+    double value;
+    double min_val;
+    double max_val;
+    double default_val;
+    double step;
+} mzt_ranking_weight;
+
+typedef struct mzt_genre_entry {
+    char name[128];
+    char canonical[128];
+    int track_count;
+    bool hidden;
+} mzt_genre_entry;
+
+typedef struct mzt_genre_alias {
+    char from[128];
+    char to[128];
+} mzt_genre_alias;
+
+typedef struct mzt_analysis_status {
+    bool loaded;
+    bool available;
+    bool running;
+    char provider[128];
+    char message[256];
+    int analyzed;
+    int pending;
+    int failed;
+    int total;
+    double progress;
+} mzt_analysis_status;
+
+typedef struct mzt_semantic_hit {
+    mzt_track track;
+    double similarity;
+} mzt_semantic_hit;
+
+typedef struct mzt_semantic_state {
+    bool loaded;
+    bool available;
+    bool searching;
+    char provider[128];
+    char message[256];
+    int indexed_tracks;
+    char query[256];
+    mzt_semantic_hit *results;
+    size_t result_count;
+    size_t result_cap;
+} mzt_semantic_state;
+
+typedef struct mzt_checkpoint_entry {
+    char id[128];
+    char path[PATH_MAX];
+    char timestamp[64];
+    int64_t created_at;
+    int track_count;
+    int playlist_count;
+    int64_t size_bytes;
+} mzt_checkpoint_entry;
+
+typedef struct mzt_legacy_adoption {
+    bool loaded;
+    bool detected;
+    bool running;
+    char legacy_path[PATH_MAX];
+    int track_count;
+    int rating_count;
+    int playlist_count;
+    char message[256];
+} mzt_legacy_adoption;
+
+typedef struct mzt_link_root {
+    char old_prefix[PATH_MAX];
+    char new_prefix[PATH_MAX];
+    int affected_tracks;
+} mzt_link_root;
+
+typedef struct mzt_playlist_import_result {
+    bool has_result;
+    bool ok;
+    int imported_count;
+    int unmatched_count;
+    char playlist_name[192];
+    char message[256];
+} mzt_playlist_import_result;
+
+typedef struct mzt_playback_resume {
+    bool loaded;
+    bool available;
+    char title[256];
+    char artist[192];
+    char album[192];
+    char path[512];
+    double position_sec;
+    double duration_sec;
+    int queue_index;
+    int queue_count;
+    char saved_at[64];
+    char message[256];
+} mzt_playback_resume;
 
 typedef struct mzt_ext_dest {
     char id[64];
@@ -578,6 +812,63 @@ typedef struct mzt_ipc_state {
     size_t scrobbler_cap;
     bool scrobblers_offline;
     bool scrobblers_loaded;
+    mzt_scrobbler_backfill scrobbler_backfill;
+    int scrobble_percent;
+    int scrobble_min_secs;
+    char scrobbler_notice[256];
+    bool scrobbler_notice_is_error;
+    char scrobbler_pending_auth_url[512];
+
+    /* Runtime dialog state (all collections dynamically grown, zero fixed caps) */
+    mzt_library_root *lib_roots;
+    size_t lib_root_count;
+    size_t lib_root_cap;
+    bool lib_roots_loaded;
+
+    mzt_audio_profile audio_profile;
+    char stop_after_mode[32]; /* "off", "current_track", "after_n", "current_album", "end_of_queue" */
+    int stop_after_tracks;
+    bool stop_after_loaded;
+
+    mzt_artwork_cache_info artwork_cache;
+    mzt_radio_config radio_cfg;
+    mzt_taste_profile taste_profile;
+
+    mzt_ranking_weight *ranking_weights;
+    size_t ranking_weight_count;
+    size_t ranking_weight_cap;
+    bool ranking_loaded;
+
+    mzt_genre_entry *genres;
+    size_t genre_count;
+    size_t genre_cap;
+    mzt_genre_alias *genre_aliases;
+    size_t genre_alias_count;
+    size_t genre_alias_cap;
+    bool genres_loaded;
+
+    mzt_analysis_status analysis_status;
+    mzt_semantic_state semantic;
+
+    mzt_checkpoint_entry *checkpoints;
+    size_t checkpoint_count;
+    size_t checkpoint_cap;
+    bool checkpoints_loaded;
+    char recovery_folder[PATH_MAX];
+
+    mzt_legacy_adoption legacy_adoption;
+
+    mzt_link_root *link_roots;
+    size_t link_root_count;
+    size_t link_root_cap;
+    bool link_roots_loaded;
+    char link_roots_notice[256];
+
+    mzt_playlist_import_result playlist_import;
+    mzt_playback_resume playback_resume;
+
+    char dialog_notice[256];
+    bool dialog_notice_is_error;
 
     /* Live Extensions Catalogue & Manager */
     mzt_ext_info *extensions;
@@ -808,6 +1099,62 @@ bool mzt_ipc_fetch_history(mzt_ipc *c, int offset, int limit, const char *filter
 bool mzt_ipc_fetch_history_stats(mzt_ipc *c);
 bool mzt_ipc_fetch_scrobblers(mzt_ipc *c);
 bool mzt_ipc_scrobblers_set_offline(mzt_ipc *c, bool offline);
+bool mzt_ipc_scrobbler_set_enabled(mzt_ipc *c, const char *id, bool enabled);
+bool mzt_ipc_scrobbler_add(mzt_ipc *c, const char *kind, const char *name,
+                           const char *endpoint, const char *username, const char *token);
+bool mzt_ipc_scrobbler_credentials_set(mzt_ipc *c, const char *id, const char *username,
+                                       const char *endpoint, const char *token);
+bool mzt_ipc_scrobbler_remove(mzt_ipc *c, const char *id);
+bool mzt_ipc_scrobbler_test(mzt_ipc *c, const char *id);
+bool mzt_ipc_scrobbler_lastfm_auth_begin(mzt_ipc *c);
+void mzt_ipc_scrobbler_take_auth_url(mzt_ipc *c, char *out_url, size_t out_cap);
+bool mzt_ipc_scrobbler_backfill_start(mzt_ipc *c, const char *service);
+bool mzt_ipc_scrobbler_backfill_cancel(mzt_ipc *c);
+bool mzt_ipc_scrobbler_backfill_reset(mzt_ipc *c, const char *service);
+
+/* Dialog RPCs (Source Directories, Audio Profile, Track Flags, Stop After, Artwork Cache,
+ * Radio Profiles/Config, Taste Profile, Ranking, Genre Curation, Audio Analysis,
+ * Semantic Search, Checkpoints/Recovery, Legacy Adoption, Link Roots, Playlist Import, Resume) */
+bool mzt_ipc_library_roots_list(mzt_ipc *c);
+bool mzt_ipc_library_roots_add(mzt_ipc *c, const char *path);
+bool mzt_ipc_library_roots_remove(mzt_ipc *c, int64_t id, const char *path);
+bool mzt_ipc_audio_profile_status(mzt_ipc *c);
+bool mzt_ipc_audio_profile_set(mzt_ipc *c, const char *device_id, bool exclusive_mode,
+                               bool gapless, const char *replaygain_mode, double preamp_db,
+                               int buffer_ms, int crossfade_ms, int resample_rate);
+bool mzt_ipc_track_flags_get(mzt_ipc *c, const char *path);
+bool mzt_ipc_stop_after_status(mzt_ipc *c);
+bool mzt_ipc_stop_after_set_mode(mzt_ipc *c, const char *mode, int count);
+bool mzt_ipc_artwork_cache_status(mzt_ipc *c);
+bool mzt_ipc_artwork_cache_set_budget(mzt_ipc *c, int64_t budget_bytes);
+bool mzt_ipc_artwork_cache_clear(mzt_ipc *c);
+bool mzt_ipc_radio_profiles_list(mzt_ipc *c);
+bool mzt_ipc_radio_profile_select(mzt_ipc *c, const char *name_or_id);
+bool mzt_ipc_radio_config_set(mzt_ipc *c, int exploration, int batch_size, int refill_threshold,
+                              const char *anchor_mode, bool adventurous);
+bool mzt_ipc_radio_refresh(mzt_ipc *c);
+bool mzt_ipc_taste_profile_status(mzt_ipc *c);
+bool mzt_ipc_taste_profile_exclude(mzt_ipc *c, const char *action, const char *kind, const char *value);
+bool mzt_ipc_ranking_config_get(mzt_ipc *c);
+bool mzt_ipc_ranking_config_set(mzt_ipc *c, const mzt_ranking_weight *weights, size_t count, bool reset);
+bool mzt_ipc_genre_curation_status(mzt_ipc *c);
+bool mzt_ipc_genre_curation_set(mzt_ipc *c, const char *action, const char *genre,
+                                const char *target, bool hidden);
+bool mzt_ipc_analysis_status(mzt_ipc *c);
+bool mzt_ipc_analysis_start(mzt_ipc *c, bool force);
+bool mzt_ipc_analysis_cancel(mzt_ipc *c);
+bool mzt_ipc_semantic_search_status(mzt_ipc *c);
+bool mzt_ipc_semantic_search_query(mzt_ipc *c, const char *query, int limit);
+bool mzt_ipc_checkpoints_list(mzt_ipc *c);
+bool mzt_ipc_recovery_folder_set(mzt_ipc *c, const char *path);
+bool mzt_ipc_checkpoint_restore(mzt_ipc *c, const char *id, const char *path);
+bool mzt_ipc_legacy_adoption_status(mzt_ipc *c);
+bool mzt_ipc_legacy_adoption_run(mzt_ipc *c, bool adopt_ratings, bool adopt_playlists);
+bool mzt_ipc_library_link_roots_list(mzt_ipc *c);
+bool mzt_ipc_library_link_roots_apply(mzt_ipc *c, const char *old_prefix, const char *new_prefix);
+bool mzt_ipc_playlist_import_file(mzt_ipc *c, const char *path, const char *name);
+bool mzt_ipc_playback_resume_status(mzt_ipc *c);
+bool mzt_ipc_playback_resume_apply(mzt_ipc *c, const char *action);
 
 /* Ratings, Preference & Radio v2 */
 bool mzt_ipc_rate_track(mzt_ipc *c, const char *path, int rating0to100, bool clear);

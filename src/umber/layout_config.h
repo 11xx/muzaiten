@@ -64,7 +64,9 @@ typedef struct mzt_layout_config {
     bool show_nav_bar;
     bool show_artist_sidebar;
     bool show_album_grid;
+    bool show_tracks_pane;
     bool show_right_sidebar;
+    int panel_order[4]; /* 0=Artists, 1=Albums, 2=Tracks, 3=Right Sidebar */
     bool show_right_queue;
     bool show_right_track_info;
     bool show_right_album_art;

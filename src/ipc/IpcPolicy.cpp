@@ -149,9 +149,13 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("library-tracks"),
         QStringLiteral("library-track-details"),
         QStringLiteral("library-roots-list"),
+        QStringLiteral("library-link-roots-list"),
         QStringLiteral("library-scan-status"),
         QStringLiteral("artwork-resolve"),
         QStringLiteral("artwork-cache-status"),
+        QStringLiteral("audio-profile-status"),
+        QStringLiteral("playback-resume-status"),
+        QStringLiteral("stop-after-status"),
         QStringLiteral("playlists-list"),
         QStringLiteral("playlist-tracks"),
         QStringLiteral("queue-playlist-diff"),
@@ -170,7 +174,16 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("extension-catalogue-close"),
         QStringLiteral("extension-accounts-list"),
         QStringLiteral("radio-status"),
+        QStringLiteral("radio-profiles-list"),
         QStringLiteral("radio-reasons"),
+        QStringLiteral("taste-profile-status"),
+        QStringLiteral("ranking-config-get"),
+        QStringLiteral("genre-curation-status"),
+        QStringLiteral("analysis-status"),
+        QStringLiteral("semantic-search-status"),
+        QStringLiteral("semantic-search-query"),
+        QStringLiteral("checkpoints-list"),
+        QStringLiteral("legacy-adoption-status"),
         QStringLiteral("prompt-status"),
     };
     if (semanticReads.contains(command)) {
@@ -190,6 +203,7 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("shuffle"),
         QStringLiteral("shuffle-percent"),
         QStringLiteral("stop-after-set"),
+        QStringLiteral("playback-resume-apply"),
         QStringLiteral("queue-jump"),
         QStringLiteral("play-file"),
         QStringLiteral("enqueue"),
@@ -220,6 +234,7 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("playlist-reorder-items"),
         QStringLiteral("playlist-play"),
         QStringLiteral("playlist-enqueue"),
+        QStringLiteral("playlist-import-file"),
         QStringLiteral("queue-snapshot-restore"),
         QStringLiteral("queue-snapshot-save-as"),
         QStringLiteral("queue-snapshots-remove"),
@@ -240,6 +255,12 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("radio-toggle"),
         QStringLiteral("radio-refresh"),
         QStringLiteral("radio-config-set"),
+        QStringLiteral("radio-profile-select"),
+        QStringLiteral("radio-profile-undo"),
+        QStringLiteral("radio-profile-redo"),
+        QStringLiteral("taste-profile-exclude"),
+        QStringLiteral("ranking-config-set"),
+        QStringLiteral("genre-curation-set"),
     };
     if (semanticWrites.contains(command)) {
         return CommandCategory::SemanticWrite;
@@ -252,6 +273,24 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
     if (command == QLatin1String("runtime-shutdown")
         || command == QLatin1String("artwork-cache-set-budget")
         || command == QLatin1String("artwork-cache-clear")
+        || command == QLatin1String("scrobbler-set-enabled")
+        || command == QLatin1String("scrobbler-add")
+        || command == QLatin1String("scrobbler-remove")
+        || command == QLatin1String("scrobbler-credentials-set")
+        || command == QLatin1String("scrobbler-test")
+        || command == QLatin1String("scrobbler-lastfm-auth-begin")
+        || command == QLatin1String("scrobbler-backfill-start")
+        || command == QLatin1String("scrobbler-backfill-cancel")
+        || command == QLatin1String("scrobbler-backfill-reset")
+        || command == QLatin1String("library-roots-add")
+        || command == QLatin1String("library-roots-remove")
+        || command == QLatin1String("library-link-roots-apply")
+        || command == QLatin1String("audio-profile-set")
+        || command == QLatin1String("analysis-start")
+        || command == QLatin1String("analysis-cancel")
+        || command == QLatin1String("checkpoint-restore")
+        || command == QLatin1String("recovery-folder-set")
+        || command == QLatin1String("legacy-adoption-run")
         || command == QLatin1String("extension-signin-begin")
         || command == QLatin1String("extension-signin-view")
         || command == QLatin1String("extension-signin-answer")

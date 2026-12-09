@@ -1,0 +1,190 @@
+#ifndef MUZAITEN_UI_DIALOGS_H
+#define MUZAITEN_UI_DIALOGS_H
+
+#include "ipc.h"
+#include "mzt_scroll.h"
+#include "p6/p6_controls.h"
+#include "p6/p6_text_input.h"
+
+#include <SDL3/SDL.h>
+#include <gishur.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct mzt_ui mzt_ui;
+
+typedef enum mzt_dialog_id {
+    MZT_DLG_NONE = 0,
+    MZT_DLG_SOURCE_DIRS,        /* 1. Source Directories */
+    MZT_DLG_PLAYBACK_PROFILE,   /* 2. Output & Playback Profile */
+    MZT_DLG_TRACK_PROPERTIES,   /* 3. Track Properties */
+    MZT_DLG_STOP_AFTER,         /* 4. Stop After */
+    MZT_DLG_ARTWORK_CACHE,      /* 5. Artwork Cache */
+    MZT_DLG_RADIO_CUSTOM,       /* 6. Radio Customization */
+    MZT_DLG_TASTE_PROFILE,      /* 7. Taste Profile */
+    MZT_DLG_RANKING,            /* 8. Ranking Settings */
+    MZT_DLG_GENRE_CURATION,     /* 9. Genre Curation */
+    MZT_DLG_AUDIO_ANALYSIS,     /* 10. Audio Analysis */
+    MZT_DLG_SEMANTIC_SEARCH,    /* 11. Semantic Search */
+    MZT_DLG_CHECKPOINT_RESTORE, /* 12. Checkpoint Restore & Recovery Folder */
+    MZT_DLG_LEGACY_ADOPTION,    /* 13. Legacy Adoption */
+    MZT_DLG_LINK_ROOTS,         /* 14. Link Roots */
+    MZT_DLG_KEYBINDINGS,        /* 15. Keybindings */
+    MZT_DLG_PLAYLIST_IMPORT,    /* 16. Import Playlist */
+    MZT_DLG_PANEL_ORDER,        /* 17. Panel Order */
+    MZT_DLG_COLUMN_OPTIONS,     /* 18. Responsive Column Options */
+    MZT_DLG_PLAYBACK_RESUME,    /* 19. Playback Resume */
+    MZT_DLG_SCROBBLE_CREDS,     /* 20. Scrobbler Credentials / Add Destination */
+    MZT_DLG_COUNT
+} mzt_dialog_id;
+
+typedef enum mzt_dlg_hit_kind {
+    MZT_DHIT_NONE = 0,
+    MZT_DHIT_CLOSE,
+    MZT_DHIT_BTN,
+    MZT_DHIT_TOGGLE,
+    MZT_DHIT_ROW,
+    MZT_DHIT_TEXT_INPUT,
+    MZT_DHIT_PW_INPUT,
+    MZT_DHIT_STARS,
+    MZT_DHIT_TAB,
+} mzt_dlg_hit_kind;
+
+typedef struct mzt_dlg_hit {
+    mzt_dlg_hit_kind kind;
+    gishur_box rect;
+    int action_id;
+    int index;
+    int aux;
+} mzt_dlg_hit;
+
+typedef struct mzt_keybinding {
+    char action_id[48];
+    char label[96];
+    char category[32];
+    SDL_Keycode key;
+    SDL_Keymod mod;
+    SDL_Keycode default_key;
+    SDL_Keymod default_mod;
+} mzt_keybinding;
+
+typedef struct mzt_dialog_state {
+    mzt_dialog_id active;
+    gishur_box card_rect;
+    gishur_box body_rect;
+    double scroll_y;
+    double max_scroll;
+    mzt_smooth_scroller smooth;
+    mzt_overlay_scrollbar sb;
+
+    /* Dynamic hit-test table (zero fixed cap) */
+    mzt_dlg_hit *hits;
+    int hit_count;
+    int hit_cap;
+
+    /* Reusable plain text inputs (0..2) */
+    p6_text_input inputs[3];
+    gishur_box input_boxes[3];
+
+    /* Protected password field for scrobbler API tokens / secrets */
+    char scrob_token_buf[256];
+    p6_password_field scrob_token_pw;
+    bool scrob_token_reveal;
+    bool scrob_edit_mode;
+    char scrob_edit_id[96];
+    int scrob_kind_idx; /* 0=ListenBrainz, 1=Last.fm, 2=Koito */
+    uint32_t scrob_clipboard_blocked;
+
+    /* Transient status message inside active dialog */
+    char notice[256];
+    bool notice_is_error;
+
+    /* Per-dialog draft & selection state */
+    char props_path[512];
+
+    bool audio_draft_dirty;
+    char audio_device_id[128];
+    bool audio_exclusive;
+    bool audio_gapless;
+    int audio_rg_idx; /* 0=off, 1=track, 2=album */
+    double audio_preamp_db;
+    int audio_buffer_ms;
+    int audio_crossfade_ms;
+    int audio_resample_rate;
+
+    int stop_after_count;
+
+    bool art_budget_dirty;
+    int art_budget_mib;
+
+    bool radio_draft_dirty;
+    int radio_exploration;
+    int radio_batch_size;
+    int radio_refill_threshold;
+    int radio_anchor_idx; /* 0=seed, 1=artist, 2=taste, 3=queue */
+    bool radio_adventurous;
+
+    int taste_tab;       /* 0=Artists, 1=Genres, 2=Tracks, 3=Exclusions */
+    int taste_excl_kind; /* 0=artist, 1=genre, 2=track */
+
+    double *ranking_draft;
+    size_t ranking_draft_count;
+    size_t ranking_draft_cap;
+    bool ranking_draft_dirty;
+
+    int selected_genre_idx;
+    bool legacy_adopt_ratings;
+    bool legacy_adopt_playlists;
+
+    int col_table_idx; /* 0=Tracks, 1=Queue, 2=Playlists, 3=Search */
+    int col_selected_idx;
+
+    /* Dynamic keybindings table (zero fixed cap, persisted cleanly) */
+    mzt_keybinding *keybinds;
+    size_t keybind_count;
+    size_t keybind_cap;
+    int rebinding_idx; /* -1 when not capturing */
+} mzt_dialog_state;
+
+void mzt_dialogs_init(mzt_ui *ui);
+void mzt_dialogs_destroy(mzt_ui *ui);
+
+void mzt_dialogs_scrub_secret(mzt_ui *ui);
+bool mzt_dialogs_secret_is_zeroed(const mzt_ui *ui);
+
+void mzt_dialogs_open(mzt_ui *ui, mzt_dialog_id id, mzt_ipc *ipc, SDL_Window *win);
+void mzt_dialogs_open_track_properties(mzt_ui *ui, const char *path, mzt_ipc *ipc, SDL_Window *win);
+void mzt_dialogs_open_scrobble_creds(mzt_ui *ui, const mzt_scrobbler_dest *edit_dest,
+                                     mzt_ipc *ipc, SDL_Window *win);
+void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win);
+
+const char *mzt_dialog_title(mzt_dialog_id id);
+
+/* Frame emission (called from mzt_ui_build_frame over main workspace). */
+void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh);
+
+/* Tick active dialog smooth scroller. Returns true if redraw needed. */
+bool mzt_dialogs_tick(mzt_ui *ui, double now_ms);
+
+/* Text input / password focus integration. */
+p6_text_input *mzt_dialogs_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_box *out_text_box);
+bool mzt_dialogs_has_password_focus(const mzt_ui *ui);
+void mzt_dialogs_blur_inputs(mzt_ui *ui);
+
+/* Input handlers when ui->dlg.active != MZT_DLG_NONE. */
+bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ipc, SDL_Window *win);
+bool mzt_dialogs_handle_mouse_move(mzt_ui *ui, float mx, float my);
+bool mzt_dialogs_handle_mouse_up(mzt_ui *ui);
+bool mzt_dialogs_handle_wheel(mzt_ui *ui, float mx, float my, float wheel_y, bool is_precise);
+bool mzt_dialogs_handle_text_input(mzt_ui *ui, const char *utf8, size_t len);
+bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc *ipc, SDL_Window *win);
+
+/* Keybinding persistence and lookup (returns action_id or NULL). */
+void mzt_dialogs_load_keybindings(mzt_ui *ui);
+void mzt_dialogs_save_keybindings(const mzt_ui *ui);
+void mzt_dialogs_reset_keybindings(mzt_ui *ui);
+const char *mzt_dialogs_match_keybinding(const mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod);
+void mzt_dialogs_format_shortcut(SDL_Keycode key, SDL_Keymod mod, char *out, size_t cap);
+
+#endif

@@ -767,6 +767,7 @@ private slots:
     void slice2ParityCore();
     void extensionStatusJsonSerializesDestinations();
     void extensionVaultPolicyAndSignIn();
+    void slice5DialogsAndScrobblers();
 };
 
 void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
@@ -2964,6 +2965,628 @@ for line in sys.stdin:
     QCOMPARE(cancelRep.value(QStringLiteral("view")).toObject().value(QStringLiteral("stage")).toString(),
              QStringLiteral("cancelled"));
     QCOMPARE(cancelRep.value(QStringLiteral("view")).toObject().value(QStringLiteral("active")).toBool(), false);
+
+    const QJsonObject shutdownRep = admin.request(QStringLiteral("runtime-shutdown"), {{QStringLiteral("wait"), true}});
+    QVERIFY(shutdownRep.value(QStringLiteral("ok")).toBool());
+    QVERIFY(shutdownRep.value(QStringLiteral("clean")).toBool());
+    admin.close();
+    subscriber.close();
+}
+
+void RuntimeIpcV2Test::slice5DialogsAndScrobblers()
+{
+    RuntimeFixture fx;
+    QVERIFY2(fx.seed(), "Failed to seed isolated synthetic profile for Slice 5");
+    QVERIFY2(fx.start(), "Failed to start isolated muzaiten-runtime for Slice 5");
+
+    // Helper: confirm no user-facing error/message text contains an em-dash.
+    auto assertNoEmDash = [](const QJsonObject &obj) {
+        for (const QString &key : {QStringLiteral("message"), QStringLiteral("error"), QStringLiteral("status_text")}) {
+            if (obj.contains(key)) {
+                QVERIFY2(!obj.value(key).toString().contains(QChar(0x2014)),
+                         qPrintable(QStringLiteral("Unexpected em-dash in %1: %2").arg(key, obj.value(key).toString())));
+            }
+        }
+    };
+
+    // 1. Policy checks: Administrative commands must reject diagnostic, semantic, and interactive tiers.
+    {
+        const QStringList adminCmds = {
+            QStringLiteral("scrobbler-set-enabled"),
+            QStringLiteral("scrobbler-add"),
+            QStringLiteral("scrobbler-remove"),
+            QStringLiteral("scrobbler-credentials-set"),
+            QStringLiteral("scrobbler-test"),
+            QStringLiteral("scrobbler-lastfm-auth-begin"),
+            QStringLiteral("scrobbler-backfill-start"),
+            QStringLiteral("scrobbler-backfill-cancel"),
+            QStringLiteral("scrobbler-backfill-reset"),
+            QStringLiteral("library-roots-add"),
+            QStringLiteral("library-roots-remove"),
+            QStringLiteral("library-link-roots-apply"),
+            QStringLiteral("audio-profile-set"),
+            QStringLiteral("analysis-start"),
+            QStringLiteral("analysis-cancel"),
+            QStringLiteral("checkpoint-restore"),
+            QStringLiteral("recovery-folder-set"),
+            QStringLiteral("legacy-adoption-run"),
+        };
+        for (const QString &tier : {QStringLiteral("diagnostic"), QStringLiteral("semantic"), QStringLiteral("interactive")}) {
+            JsonIpcClient restricted;
+            QVERIFY(restricted.connectTo(fx.socketPath));
+            QVERIFY(restricted.request(QStringLiteral("hello"), {
+                {QStringLiteral("client_id"), QStringLiteral("s5-tier-") + tier},
+                {QStringLiteral("access_tier"), tier},
+            }).value(QStringLiteral("ok")).toBool());
+            for (const QString &cmd : adminCmds) {
+                const QJsonObject rep = restricted.request(cmd, {{QStringLiteral("id"), QStringLiteral("listenbrainz")}});
+                QVERIFY2(!rep.value(QStringLiteral("ok")).toBool(), qPrintable(tier + QLatin1Char(':') + cmd));
+                QCOMPARE(rep.value(QStringLiteral("code")).toString(), QStringLiteral("unauthorized-tier"));
+            }
+            // SemanticRead must work on semantic tier.
+            if (tier == QLatin1String("semantic")) {
+                QVERIFY(restricted.request(QStringLiteral("stop-after-status")).value(QStringLiteral("ok")).toBool());
+                QVERIFY(restricted.request(QStringLiteral("ranking-config-get")).value(QStringLiteral("ok")).toBool());
+                QVERIFY(restricted.request(QStringLiteral("radio-profiles-list")).value(QStringLiteral("ok")).toBool());
+            }
+            // Diagnostic must be denied on SemanticWrite.
+            if (tier == QLatin1String("diagnostic")) {
+                const QJsonObject deniedWrite = restricted.request(QStringLiteral("ranking-config-set"), {
+                    {QStringLiteral("reset"), true},
+                });
+                QVERIFY(!deniedWrite.value(QStringLiteral("ok")).toBool());
+                QCOMPARE(deniedWrite.value(QStringLiteral("code")).toString(), QStringLiteral("unauthorized-tier"));
+            }
+            restricted.close();
+        }
+    }
+
+    // 2. Connect Administrative client and domain subscriber.
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    const QJsonObject hello = admin.request(QStringLiteral("hello"), {
+        {QStringLiteral("client_id"), QStringLiteral("s5-admin")},
+        {QStringLiteral("access_tier"), QStringLiteral("admin")},
+    });
+    QVERIFY(hello.value(QStringLiteral("ok")).toBool());
+    const QJsonArray caps = hello.value(QStringLiteral("v2_capabilities")).toArray();
+    QVERIFY(caps.contains(QStringLiteral("audio-profile")));
+    QVERIFY(caps.contains(QStringLiteral("curation")));
+    QVERIFY(caps.contains(QStringLiteral("analysis")));
+    QVERIFY(caps.contains(QStringLiteral("semantic-search")));
+    QVERIFY(caps.contains(QStringLiteral("recovery")));
+
+    JsonIpcClient subscriber;
+    QVERIFY(subscriber.connectTo(fx.socketPath));
+    QVERIFY(subscriber.request(QStringLiteral("subscribe"), {
+        {QStringLiteral("domains"), QJsonArray{
+            QStringLiteral("scrobble"), QStringLiteral("playlists"),
+            QStringLiteral("library"), QStringLiteral("radio"), QStringLiteral("playback"),
+        }},
+    }).value(QStringLiteral("ok")).toBool());
+
+    // 3. Scrobblers: status, add with token (secret hygiene), enable, credentials update,
+    //    test, Last.fm auth begin, backfill start/cancel/reset, remove.
+    {
+        const QJsonObject st0 = admin.request(QStringLiteral("scrobblers-status"));
+        QVERIFY2(st0.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(st0).toJson(QJsonDocument::Compact)));
+        QCOMPARE(st0.value(QStringLiteral("scrobble_percent")).toInt(), 50);
+        QCOMPARE(st0.value(QStringLiteral("scrobble_min_secs")).toInt(), 240);
+        QVERIFY(st0.value(QStringLiteral("destinations")).toArray().size() >= 2);
+        const QJsonObject bf = st0.value(QStringLiteral("backfill")).toObject();
+        QVERIFY(bf.contains(QStringLiteral("running")));
+        QVERIFY(bf.contains(QStringLiteral("progress")));
+        QVERIFY(bf.contains(QStringLiteral("imported")));
+        QVERIFY(bf.contains(QStringLiteral("total")));
+        QVERIFY(bf.contains(QStringLiteral("can_resume_lb")));
+
+        const QString canaryToken1 = QStringLiteral("canary-scrobble-token-alpha-9182");
+        const QString canaryToken2 = QStringLiteral("canary-scrobble-token-beta-4455");
+        subscriber.clearEvents();
+
+        const QJsonObject added = admin.request(QStringLiteral("scrobbler-add"), {
+            {QStringLiteral("kind"), QStringLiteral("maloja")},
+            {QStringLiteral("name"), QStringLiteral("Home Maloja")},
+            {QStringLiteral("endpoint"), QStringLiteral("http://127.0.0.1:42010/apis/listenbrainz/1")},
+            {QStringLiteral("username"), QStringLiteral("testlistener")},
+            {QStringLiteral("token"), canaryToken1},
+        });
+        QVERIFY2(added.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(added).toJson(QJsonDocument::Compact)));
+        QVERIFY(!QJsonDocument(added).toJson(QJsonDocument::Compact).contains(canaryToken1.toUtf8()));
+        const QString destId = added.value(QStringLiteral("id")).toString();
+        QVERIFY(!destId.isEmpty());
+        const QJsonObject addedDest = added.value(QStringLiteral("destination")).toObject();
+        QCOMPARE(addedDest.value(QStringLiteral("kind")).toString(), QStringLiteral("maloja"));
+        QCOMPARE(addedDest.value(QStringLiteral("username")).toString(), QStringLiteral("testlistener"));
+        QCOMPARE(addedDest.value(QStringLiteral("token_set")).toBool(), true);
+        QCOMPARE(addedDest.value(QStringLiteral("authenticated")).toBool(), true);
+
+        QVERIFY(subscriber.waitForEvent([](const QJsonObject &ev) {
+            return ev.value(QStringLiteral("domain")) == QLatin1String("scrobble");
+        }));
+
+        // Verify token is NEVER echoed in scrobblers-status or events.
+        const QJsonObject stAfterAdd = admin.request(QStringLiteral("scrobblers-status"));
+        QVERIFY(stAfterAdd.value(QStringLiteral("ok")).toBool());
+        const QByteArray statusBytes = QJsonDocument(stAfterAdd).toJson(QJsonDocument::Compact);
+        QVERIFY(!statusBytes.contains(canaryToken1.toUtf8()));
+        for (const QJsonObject &ev : subscriber.events()) {
+            QVERIFY(!QJsonDocument(ev).toJson(QJsonDocument::Compact).contains(canaryToken1.toUtf8()));
+        }
+
+        subscriber.clearEvents();
+        const QJsonObject enabledRep = admin.request(QStringLiteral("scrobbler-set-enabled"), {
+            {QStringLiteral("id"), destId},
+            {QStringLiteral("enabled"), true},
+        });
+        QVERIFY(enabledRep.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(enabledRep.value(QStringLiteral("enabled")).toBool(), true);
+        QVERIFY(subscriber.waitForEvent([](const QJsonObject &ev) {
+            return ev.value(QStringLiteral("domain")) == QLatin1String("scrobble");
+        }));
+
+        // Update credentials (dedup bypassed + secret never echoed).
+        const QJsonObject credRep = admin.request(QStringLiteral("scrobbler-credentials-set"), {
+            {QStringLiteral("id"), destId},
+            {QStringLiteral("username"), QStringLiteral("updatedlistener")},
+            {QStringLiteral("token"), canaryToken2},
+        });
+        QVERIFY2(credRep.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(credRep).toJson(QJsonDocument::Compact)));
+        QVERIFY(!QJsonDocument(credRep).toJson(QJsonDocument::Compact).contains(canaryToken2.toUtf8()));
+        QCOMPARE(credRep.value(QStringLiteral("token_set")).toBool(), true);
+
+        // Put scrobbler offline so scrobbler-test returns cleanly offline without touching the network.
+        QVERIFY(admin.request(QStringLiteral("scrobblers-set-offline"), {{QStringLiteral("offline"), true}})
+                    .value(QStringLiteral("ok")).toBool());
+        const QJsonObject testOff = admin.request(QStringLiteral("scrobbler-test"), {
+            {QStringLiteral("id"), destId},
+        });
+        QVERIFY(testOff.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(testOff.value(QStringLiteral("passed")).toBool(), false);
+        assertNoEmDash(testOff);
+        QVERIFY(admin.request(QStringLiteral("scrobblers-set-offline"), {{QStringLiteral("offline"), false}})
+                    .value(QStringLiteral("ok")).toBool());
+
+        // Built-in destination without token reports passed: false cleanly.
+        const QJsonObject testNoCred = admin.request(QStringLiteral("scrobbler-test"), {
+            {QStringLiteral("id"), QStringLiteral("listenbrainz")},
+        });
+        QVERIFY(testNoCred.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(testNoCred.value(QStringLiteral("passed")).toBool(), false);
+        assertNoEmDash(testNoCred);
+
+        // Last.fm auth begin without configured API key returns clean not-configured error.
+        const QJsonObject lfmAuth = admin.request(QStringLiteral("scrobbler-lastfm-auth-begin"));
+        QCOMPARE(lfmAuth.value(QStringLiteral("ok")).toBool(), false);
+        QCOMPARE(lfmAuth.value(QStringLiteral("code")).toString(), QStringLiteral("not-configured"));
+        assertNoEmDash(lfmAuth);
+
+        // Backfill start (missing credentials), cancel, and reset.
+        const QJsonObject bfStart = admin.request(QStringLiteral("scrobbler-backfill-start"), {
+            {QStringLiteral("service"), QStringLiteral("listenbrainz")},
+        });
+        QVERIFY(bfStart.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(bfStart.value(QStringLiteral("result")).toString(), QStringLiteral("missing-credentials"));
+        QVERIFY(bfStart.value(QStringLiteral("backfill")).isObject());
+
+        const QJsonObject bfCancel = admin.request(QStringLiteral("scrobbler-backfill-cancel"));
+        QVERIFY(bfCancel.value(QStringLiteral("ok")).toBool());
+        QVERIFY(bfCancel.value(QStringLiteral("backfill")).isObject());
+
+        const QJsonObject bfReset = admin.request(QStringLiteral("scrobbler-backfill-reset"), {
+            {QStringLiteral("service"), QStringLiteral("listenbrainz")},
+        });
+        QVERIFY(bfReset.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(bfReset.value(QStringLiteral("result")).toString(), QStringLiteral("reset"));
+
+        // Remove custom destination.
+        const QJsonObject removed = admin.request(QStringLiteral("scrobbler-remove"), {
+            {QStringLiteral("id"), destId},
+        });
+        QVERIFY2(removed.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(removed).toJson(QJsonDocument::Compact)));
+        QCOMPARE(removed.value(QStringLiteral("id")).toString(), destId);
+    }
+
+    // 4. Library roots add/list/remove & Link roots list/apply
+    {
+        const QString extraRoot = QDir(fx.tempDir.path()).filePath(QStringLiteral("extra-music"));
+        QVERIFY(QDir().mkpath(extraRoot));
+
+        const QJsonObject roots0 = admin.request(QStringLiteral("library-roots-list"));
+        QVERIFY(roots0.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(roots0.value(QStringLiteral("roots")).toArray().size(), 1);
+        const QJsonObject firstRoot = roots0.value(QStringLiteral("roots")).toArray().at(0).toObject();
+        QCOMPARE(firstRoot.value(QStringLiteral("exists")).toBool(), true);
+        QCOMPARE(firstRoot.value(QStringLiteral("track_count")).toInt(), 3);
+
+        const QJsonObject rootsAdded = admin.request(QStringLiteral("library-roots-add"), {
+            {QStringLiteral("path"), extraRoot},
+        });
+        QVERIFY2(rootsAdded.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(rootsAdded).toJson(QJsonDocument::Compact)));
+        QCOMPARE(rootsAdded.value(QStringLiteral("roots")).toArray().size(), 2);
+
+        const QJsonObject rootsRemoved = admin.request(QStringLiteral("library-roots-remove"), {
+            {QStringLiteral("path"), extraRoot},
+        });
+        QVERIFY2(rootsRemoved.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(rootsRemoved).toJson(QJsonDocument::Compact)));
+        QCOMPARE(rootsRemoved.value(QStringLiteral("roots")).toArray().size(), 1);
+
+        const QJsonObject linkList0 = admin.request(QStringLiteral("library-link-roots-list"));
+        QVERIFY(linkList0.value(QStringLiteral("ok")).toBool());
+        QVERIFY(linkList0.value(QStringLiteral("link_roots")).isArray());
+        QVERIFY(linkList0.value(QStringLiteral("unlinked_prefixes")).isArray());
+
+        const QJsonObject linkApply = admin.request(QStringLiteral("library-link-roots-apply"), {
+            {QStringLiteral("old_prefix"), QStringLiteral("/mnt/old-nas/music")},
+            {QStringLiteral("new_prefix"), fx.mediaDir},
+        });
+        QVERIFY2(linkApply.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(linkApply).toJson(QJsonDocument::Compact)));
+        assertNoEmDash(linkApply);
+        const QJsonObject linkList1 = admin.request(QStringLiteral("library-link-roots-list"));
+        QCOMPARE(linkList1.value(QStringLiteral("link_roots")).toArray().size(), 1);
+    }
+
+    // 5. Audio profile status/set & Playback resume status/apply
+    {
+        const QJsonObject audio0 = admin.request(QStringLiteral("audio-profile-status"));
+        QVERIFY2(audio0.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(audio0).toJson(QJsonDocument::Compact)));
+        QVERIFY(audio0.value(QStringLiteral("devices")).isArray());
+        QVERIFY(!audio0.value(QStringLiteral("devices")).toArray().isEmpty());
+        QVERIFY(audio0.contains(QStringLiteral("active_device")));
+        QVERIFY(audio0.contains(QStringLiteral("exclusive")));
+        QVERIFY(audio0.contains(QStringLiteral("resample_rate")));
+        QVERIFY(audio0.contains(QStringLiteral("buffer_ms")));
+        QVERIFY(audio0.contains(QStringLiteral("replaygain_mode")));
+        QVERIFY(audio0.contains(QStringLiteral("replaygain_preamp_db")));
+        QVERIFY(audio0.contains(QStringLiteral("crossfade_ms")));
+        QVERIFY(audio0.contains(QStringLiteral("gapless")));
+        QVERIFY(audio0.contains(QStringLiteral("dsd_mode")));
+
+        const QJsonObject audioSet = admin.request(QStringLiteral("audio-profile-set"), {
+            {QStringLiteral("exclusive"), false},
+            {QStringLiteral("resample_rate"), 48000},
+            {QStringLiteral("buffer_ms"), 350},
+            {QStringLiteral("replaygain_mode"), QStringLiteral("album")},
+            {QStringLiteral("replaygain_preamp_db"), -1.5},
+            {QStringLiteral("crossfade_ms"), 1200},
+            {QStringLiteral("gapless"), true},
+            {QStringLiteral("dsd_mode"), QStringLiteral("dop")},
+        });
+        QVERIFY2(audioSet.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(audioSet).toJson(QJsonDocument::Compact)));
+        QCOMPARE(audioSet.value(QStringLiteral("resample_rate")).toInt(), 48000);
+        QCOMPARE(audioSet.value(QStringLiteral("buffer_ms")).toInt(), 350);
+        QCOMPARE(audioSet.value(QStringLiteral("replaygain_mode")).toString(), QStringLiteral("album"));
+        QCOMPARE(audioSet.value(QStringLiteral("crossfade_ms")).toInt(), 1200);
+        QCOMPARE(audioSet.value(QStringLiteral("gapless")).toBool(), true);
+        QCOMPARE(audioSet.value(QStringLiteral("dsd_mode")).toString(), QStringLiteral("dop"));
+
+        const QJsonObject resume0 = admin.request(QStringLiteral("playback-resume-status"));
+        QVERIFY(resume0.value(QStringLiteral("ok")).toBool());
+        QVERIFY(resume0.contains(QStringLiteral("available")));
+        QVERIFY(resume0.contains(QStringLiteral("position_sec")));
+        QVERIFY(resume0.contains(QStringLiteral("duration_sec")));
+        QVERIFY(resume0.contains(QStringLiteral("saved_at")));
+
+        const QJsonObject resumeDismiss = admin.request(QStringLiteral("playback-resume-apply"), {
+            {QStringLiteral("action"), QStringLiteral("dismiss")},
+        });
+        QVERIFY(resumeDismiss.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(resumeDismiss.value(QStringLiteral("action")).toString(), QStringLiteral("dismiss"));
+    }
+
+    // 6. Track details rich flat fields & Stop After status/set modes
+    {
+        const QJsonObject details = admin.request(QStringLiteral("library-track-details"), {
+            {QStringLiteral("path"), fx.track1Path},
+        });
+        QVERIFY(details.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(details.value(QStringLiteral("title")).toString(), QStringLiteral("Café Sunrise"));
+        QCOMPARE(details.value(QStringLiteral("artist")).toString(), QStringLiteral("Artist Alpha"));
+        QCOMPARE(details.value(QStringLiteral("album")).toString(), QStringLiteral("Album One"));
+        QCOMPARE(details.value(QStringLiteral("year")).toInt(), 2021);
+        QCOMPARE(details.value(QStringLiteral("genre")).toString(), QStringLiteral("Ambient"));
+        QCOMPARE(details.value(QStringLiteral("sample_rate_hz")).toInt(), 44100);
+        QCOMPARE(details.value(QStringLiteral("channels")).toInt(), 2);
+        QCOMPARE(details.value(QStringLiteral("play_count")).toInt(), 1);
+        QCOMPARE(details.value(QStringLiteral("last_played")).toInteger(), qint64{1700000100});
+        QVERIFY(details.value(QStringLiteral("rating")).isObject());
+
+        // Queue all 3 tracks so album/end modes compute real remaining counts.
+        QVERIFY(admin.request(QStringLiteral("queue-replace"), {
+            {QStringLiteral("paths"), QJsonArray{fx.track1Path, fx.track2Path, fx.track3Path}},
+            {QStringLiteral("index"), 0},
+            {QStringLiteral("play"), false},
+        }).value(QStringLiteral("ok")).toBool());
+
+        const QJsonObject saCur = admin.request(QStringLiteral("stop-after-set"), {
+            {QStringLiteral("mode"), QStringLiteral("current")},
+        });
+        QVERIFY(saCur.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(saCur.value(QStringLiteral("mode")).toString(), QStringLiteral("current"));
+        QCOMPARE(saCur.value(QStringLiteral("remaining")).toInt(), 1);
+
+        const QJsonObject saAlb = admin.request(QStringLiteral("stop-after-set"), {
+            {QStringLiteral("mode"), QStringLiteral("album")},
+        });
+        QVERIFY(saAlb.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(saAlb.value(QStringLiteral("mode")).toString(), QStringLiteral("album"));
+        QCOMPARE(saAlb.value(QStringLiteral("remaining")).toInt(), 2);
+
+        const QJsonObject saEnd = admin.request(QStringLiteral("stop-after-set"), {
+            {QStringLiteral("mode"), QStringLiteral("end")},
+        });
+        QVERIFY(saEnd.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(saEnd.value(QStringLiteral("mode")).toString(), QStringLiteral("end"));
+        QCOMPARE(saEnd.value(QStringLiteral("remaining")).toInt(), 3);
+
+        const QJsonObject saCount = admin.request(QStringLiteral("stop-after-set"), {
+            {QStringLiteral("mode"), QStringLiteral("count")},
+            {QStringLiteral("count"), 4},
+        });
+        QVERIFY(saCount.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(saCount.value(QStringLiteral("mode")).toString(), QStringLiteral("count"));
+        QCOMPARE(saCount.value(QStringLiteral("remaining")).toInt(), 4);
+
+        const QJsonObject saStatus = admin.request(QStringLiteral("stop-after-status"));
+        QVERIFY(saStatus.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(saStatus.value(QStringLiteral("mode")).toString(), QStringLiteral("count"));
+        QCOMPARE(saStatus.value(QStringLiteral("remaining")).toInt(), 4);
+
+        const QJsonObject saOff = admin.request(QStringLiteral("stop-after-set"), {
+            {QStringLiteral("mode"), QStringLiteral("off")},
+        });
+        QVERIFY(saOff.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(saOff.value(QStringLiteral("mode")).toString(), QStringLiteral("off"));
+        QCOMPARE(saOff.value(QStringLiteral("remaining")).toInt(), 0);
+    }
+
+    // 7. Radio profiles, Taste profile, Ranking config, Genre curation
+    {
+        const QJsonObject rpList = admin.request(QStringLiteral("radio-profiles-list"));
+        QVERIFY2(rpList.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(rpList).toJson(QJsonDocument::Compact)));
+        const QString activeProfile = rpList.value(QStringLiteral("active_profile")).toString();
+        QVERIFY(!activeProfile.isEmpty());
+        QVERIFY(!rpList.value(QStringLiteral("profiles")).toArray().isEmpty());
+
+        const QJsonObject rpSelect = admin.request(QStringLiteral("radio-profile-select"), {
+            {QStringLiteral("name"), activeProfile},
+        });
+        QVERIFY(rpSelect.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(rpSelect.value(QStringLiteral("active_profile")).toString(), activeProfile);
+
+        const QJsonObject taste0 = admin.request(QStringLiteral("taste-profile-status"));
+        QVERIFY2(taste0.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(taste0).toJson(QJsonDocument::Compact)));
+        QCOMPARE(taste0.value(QStringLiteral("total_listens")).toInt(), 2);
+        QVERIFY(taste0.value(QStringLiteral("top_artists")).toArray().size() >= 2);
+        QVERIFY(taste0.value(QStringLiteral("top_genres")).toArray().size() >= 2);
+        QVERIFY(taste0.value(QStringLiteral("top_tracks")).toArray().size() >= 2);
+
+        const QJsonObject exclAdd = admin.request(QStringLiteral("taste-profile-exclude"), {
+            {QStringLiteral("kind"), QStringLiteral("artist")},
+            {QStringLiteral("value"), QStringLiteral("Artist Beta")},
+        });
+        QVERIFY(exclAdd.value(QStringLiteral("ok")).toBool());
+        QVERIFY(!exclAdd.value(QStringLiteral("exclusions")).toArray().isEmpty());
+
+        const QJsonObject exclRem = admin.request(QStringLiteral("taste-profile-exclude"), {
+            {QStringLiteral("kind"), QStringLiteral("artist")},
+            {QStringLiteral("value"), QStringLiteral("Artist Beta")},
+            {QStringLiteral("remove"), true},
+        });
+        QVERIFY(exclRem.value(QStringLiteral("ok")).toBool());
+
+        // Ranking config get / set / undo / redo / reset
+        const QJsonObject rank0 = admin.request(QStringLiteral("ranking-config-get"));
+        QVERIFY(rank0.value(QStringLiteral("ok")).toBool());
+        QVERIFY(!rank0.value(QStringLiteral("weights")).toArray().isEmpty());
+
+        const QJsonObject rankSet = admin.request(QStringLiteral("ranking-config-set"), {
+            {QStringLiteral("weights"), QJsonObject{
+                {QStringLiteral("genreWeight"), 4.25},
+                {QStringLiteral("eraWeight"), 1.5},
+            }},
+        });
+        QVERIFY2(rankSet.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(rankSet).toJson(QJsonDocument::Compact)));
+        bool sawGenreWeight = false;
+        for (const QJsonValue &v : rankSet.value(QStringLiteral("weights")).toArray()) {
+            const QJsonObject w = v.toObject();
+            if (w.value(QStringLiteral("key")).toString() == QLatin1String("genreWeight")) {
+                sawGenreWeight = true;
+                QCOMPARE(w.value(QStringLiteral("value")).toDouble(), 4.25);
+            }
+        }
+        QVERIFY(sawGenreWeight);
+
+        const QJsonObject undoRep = admin.request(QStringLiteral("radio-profile-undo"));
+        QVERIFY(undoRep.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(undoRep.value(QStringLiteral("applied")).toBool(), true);
+        const QJsonObject redoRep = admin.request(QStringLiteral("radio-profile-redo"));
+        QVERIFY(redoRep.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(redoRep.value(QStringLiteral("applied")).toBool(), true);
+
+        const QJsonObject rankReset = admin.request(QStringLiteral("ranking-config-set"), {
+            {QStringLiteral("reset"), true},
+        });
+        QVERIFY(rankReset.value(QStringLiteral("ok")).toBool());
+
+        // Genre curation status & set (alias, unalias, hide, unhide, reset)
+        const QJsonObject gc0 = admin.request(QStringLiteral("genre-curation-status"));
+        QVERIFY2(gc0.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(gc0).toJson(QJsonDocument::Compact)));
+        QVERIFY(gc0.value(QStringLiteral("genres")).toArray().size() >= 2);
+        const qsizetype initialAliases = gc0.value(QStringLiteral("aliases")).toArray().size();
+        const qsizetype initialHidden = gc0.value(QStringLiteral("hidden")).toArray().size();
+
+        const QJsonObject gcAlias = admin.request(QStringLiteral("genre-curation-set"), {
+            {QStringLiteral("action"), QStringLiteral("alias")},
+            {QStringLiteral("genre"), QStringLiteral("ambient")},
+            {QStringLiteral("target"), QStringLiteral("electronic")},
+        });
+        QVERIFY2(gcAlias.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(gcAlias).toJson(QJsonDocument::Compact)));
+        QCOMPARE(gcAlias.value(QStringLiteral("aliases")).toArray().size(), initialAliases + 1);
+
+        const QJsonObject gcUnalias = admin.request(QStringLiteral("genre-curation-set"), {
+            {QStringLiteral("action"), QStringLiteral("unalias")},
+            {QStringLiteral("genre"), QStringLiteral("ambient")},
+        });
+        QVERIFY(gcUnalias.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(gcUnalias.value(QStringLiteral("aliases")).toArray().size(), initialAliases);
+
+        const QJsonObject gcHide = admin.request(QStringLiteral("genre-curation-set"), {
+            {QStringLiteral("action"), QStringLiteral("hide")},
+            {QStringLiteral("genre"), QStringLiteral("electronic")},
+        });
+        QVERIFY(gcHide.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(gcHide.value(QStringLiteral("hidden")).toArray().size(), initialHidden + 1);
+
+        const QJsonObject gcUnhide = admin.request(QStringLiteral("genre-curation-set"), {
+            {QStringLiteral("action"), QStringLiteral("unhide")},
+            {QStringLiteral("genre"), QStringLiteral("electronic")},
+        });
+        QVERIFY(gcUnhide.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(gcUnhide.value(QStringLiteral("hidden")).toArray().size(), initialHidden);
+
+        // Re-apply an alias + hidden genre, then verify full reset clears both.
+        QVERIFY(admin.request(QStringLiteral("genre-curation-set"), {
+            {QStringLiteral("action"), QStringLiteral("alias")},
+            {QStringLiteral("genre"), QStringLiteral("ambient")},
+            {QStringLiteral("target"), QStringLiteral("electronic")},
+        }).value(QStringLiteral("ok")).toBool());
+        QVERIFY(admin.request(QStringLiteral("genre-curation-set"), {
+            {QStringLiteral("action"), QStringLiteral("hide")},
+            {QStringLiteral("genre"), QStringLiteral("electronic")},
+        }).value(QStringLiteral("ok")).toBool());
+
+        const QJsonObject gcReset = admin.request(QStringLiteral("genre-curation-set"), {
+            {QStringLiteral("action"), QStringLiteral("reset")},
+        });
+        QVERIFY(gcReset.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(gcReset.value(QStringLiteral("aliases")).toArray().size(), 0);
+        QCOMPARE(gcReset.value(QStringLiteral("hidden")).toArray().size(), 0);
+    }
+
+    // 8. Analysis & Semantic Search status + query (unbounded limit: 0 accepted; unavailable when no embeddings)
+    {
+        const QJsonObject anSt = admin.request(QStringLiteral("analysis-status"));
+        QVERIFY2(anSt.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(anSt).toJson(QJsonDocument::Compact)));
+        QCOMPARE(anSt.value(QStringLiteral("running")).toBool(), false);
+        QCOMPARE(anSt.value(QStringLiteral("total_tracks")).toInt(), 3);
+        assertNoEmDash(anSt);
+
+        const QJsonObject anCancel = admin.request(QStringLiteral("analysis-cancel"));
+        QVERIFY(anCancel.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(anCancel.value(QStringLiteral("running")).toBool(), false);
+
+        const QJsonObject semSt = admin.request(QStringLiteral("semantic-search-status"));
+        QVERIFY(semSt.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(semSt.value(QStringLiteral("ready")).toBool(), false);
+        QCOMPARE(semSt.value(QStringLiteral("total_tracks")).toInt(), 3);
+        assertNoEmDash(semSt);
+
+        const QJsonObject semQuery = admin.request(QStringLiteral("semantic-search-query"), {
+            {QStringLiteral("query"), QStringLiteral("warm ambient synth")},
+            {QStringLiteral("limit"), 0},
+        });
+        QCOMPARE(semQuery.value(QStringLiteral("ok")).toBool(), false);
+        QCOMPARE(semQuery.value(QStringLiteral("code")).toString(), QStringLiteral("unavailable"));
+        assertNoEmDash(semQuery);
+    }
+
+    // 9. Checkpoints, Recovery folder, Legacy adoption
+    {
+        const QJsonObject cp0 = admin.request(QStringLiteral("checkpoints-list"));
+        QVERIFY(cp0.value(QStringLiteral("ok")).toBool());
+        QVERIFY(cp0.value(QStringLiteral("checkpoints")).isArray());
+
+        const QString recoveryDir = QDir(fx.tempDir.path()).filePath(QStringLiteral("recovery-out"));
+        QVERIFY(QDir().mkpath(recoveryDir));
+        QCOMPARE(::chmod(QFile::encodeName(recoveryDir).constData(), 0700), 0);
+        const QJsonObject rfSet = admin.request(QStringLiteral("recovery-folder-set"), {
+            {QStringLiteral("path"), recoveryDir},
+        });
+        QVERIFY2(rfSet.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(rfSet).toJson(QJsonDocument::Compact)));
+        QCOMPARE(rfSet.value(QStringLiteral("recovery_folder")).toString(), recoveryDir);
+
+        const QJsonObject cpRestoreMiss = admin.request(QStringLiteral("checkpoint-restore"), {
+            {QStringLiteral("id"), QStringLiteral("nonexistent-checkpoint")},
+        });
+        QCOMPARE(cpRestoreMiss.value(QStringLiteral("ok")).toBool(), false);
+        QCOMPARE(cpRestoreMiss.value(QStringLiteral("code")).toString(), QStringLiteral("not-found"));
+
+        const QJsonObject legSt = admin.request(QStringLiteral("legacy-adoption-status"));
+        QVERIFY(legSt.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(legSt.value(QStringLiteral("legacy_detected")).toBool(), true);
+        QCOMPARE(legSt.value(QStringLiteral("adopted")).toBool(), false);
+        QCOMPARE(legSt.value(QStringLiteral("track_count")).toInt(), 3);
+        assertNoEmDash(legSt);
+
+        const QJsonObject legRun = admin.request(QStringLiteral("legacy-adoption-run"), {
+            {QStringLiteral("adopt_ratings"), true},
+            {QStringLiteral("adopt_playlists"), true},
+        });
+        QVERIFY(legRun.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(legRun.value(QStringLiteral("adopted")).toBool(), false);
+        assertNoEmDash(legRun);
+    }
+
+    // 10. Playlist import from a temp .m3u fixture (verifies matching, unmatched count, delta, & readback)
+    {
+        const QString m3uPath = QDir(fx.tempDir.path()).filePath(QStringLiteral("slice5-import.m3u"));
+        {
+            QFile f(m3uPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+            const QByteArray body = QStringLiteral(
+                "#EXTM3U\n"
+                "#EXTINF:2,Artist Alpha - Café Sunrise\n"
+                "%1\n"
+                "#EXTINF:3,Artist Beta - Neon Drift\n"
+                "%2\n"
+                "#EXTINF:180,Unknown Artist - Missing Song\n"
+                "/nonexistent/missing-track-9999.flac\n")
+                .arg(fx.track1Path, fx.track3Path)
+                .toUtf8();
+            QCOMPARE(f.write(body), body.size());
+        }
+
+        subscriber.clearEvents();
+        const QJsonObject impRep = admin.request(QStringLiteral("playlist-import-file"), {
+            {QStringLiteral("path"), m3uPath},
+            {QStringLiteral("name"), QStringLiteral("Imported Mix")},
+        });
+        QVERIFY2(impRep.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(impRep).toJson(QJsonDocument::Compact)));
+        QCOMPARE(impRep.value(QStringLiteral("name")).toString(), QStringLiteral("Imported Mix"));
+        QCOMPARE(impRep.value(QStringLiteral("imported_count")).toInt(), 2);
+        QCOMPARE(impRep.value(QStringLiteral("unmatched_count")).toInt(), 1);
+        const qint64 plId = impRep.value(QStringLiteral("playlist_id")).toInteger();
+        QVERIFY(plId > 0);
+        assertNoEmDash(impRep);
+
+        QVERIFY(subscriber.waitForEvent([](const QJsonObject &ev) {
+            return ev.value(QStringLiteral("domain")) == QLatin1String("playlists");
+        }));
+
+        const QJsonObject plTracks = admin.request(QStringLiteral("playlist-tracks"), {
+            {QStringLiteral("id"), plId},
+        });
+        QVERIFY(plTracks.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(plTracks.value(QStringLiteral("total_count")).toInt(), 2);
+    }
 
     const QJsonObject shutdownRep = admin.request(QStringLiteral("runtime-shutdown"), {{QStringLiteral("wait"), true}});
     QVERIFY(shutdownRep.value(QStringLiteral("ok")).toBool());

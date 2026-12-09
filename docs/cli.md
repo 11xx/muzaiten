@@ -1,11 +1,11 @@
 # Command-line client (`muzaiten`)
 
 `muzaiten` opens the GUI when run without a command in a graphical session.
-Without a display variable, it prints help. `muzaiten gui` opens the GUI
-explicitly, while `muzaiten help`, `muzaiten --help`, and `muzaiten --version`
-select the CLI even in a graphical session. `muzaiten gui --help` prints
-launcher help without starting the GUI. Transport and queue commands talk to
-a running instance over its IPC socket (resolved from the same
+Without a display variable, it prints help. `muzaiten gui [--ui qt|umber]`
+opens the GUI explicitly, while `muzaiten help`, `muzaiten --help`, and
+`muzaiten --version` select the CLI even in a graphical session. `muzaiten gui
+--help` prints launcher help without starting the GUI. Transport and queue
+commands talk to a running instance over its IPC socket (resolved from the same
 `MUZAITEN_*` environment as the app, so they target the matching instance).
 The desktop and CLI expand a leading `~/` against the home directory and
 resolve relative profile directories from the working directory. The profile
@@ -17,6 +17,41 @@ only on stderr.
 `muzaiten --version` prints the installed build's version (the same string
 as the GUI build) and exits without contacting an instance or creating
 state; `muzaiten features --version` does the same for the analyzer.
+
+## Select the desktop frontend
+
+`muzaiten gui` and bare graphical `muzaiten` can launch either the Qt desktop
+(`muzaiten-desktop`) or the Qt-free Umber desktop ([`muzaiten-umber`](umber.md)).
+The launcher resolves the frontend in strict precedence order (highest first):
+
+1. CLI flag: `--ui qt`, `--ui umber`, `--ui=qt`, or `--ui=umber` (accepted with
+   `muzaiten gui` and in bare graphical mode; stripped before launching the
+   selected executable and rejected with exit code `2` on non-GUI commands).
+2. Environment variable: `MUZAITEN_UI` (`qt` or `umber`, case-insensitive).
+3. Config file: `ui = qt` or `ui = umber` in `<config_dir>/muzaiten.conf`
+   (top-level or under `[general]` / `[ui]`, using the profile's resolved
+   config directory from `--config-dir`, `MUZAITEN_CONFIG_DIR`, `--state-root`,
+   `MUZAITEN_STATE_ROOT`, `--dev-state`, `MUZAITEN_DEV_STATE`, or
+   `XDG_CONFIG_HOME`).
+4. Default: `qt` (`muzaiten-desktop`).
+
+```sh
+# Launch the Umber frontend for this invocation
+muzaiten gui --ui umber
+
+# Launch Umber via environment variable
+MUZAITEN_UI=umber muzaiten gui
+
+# Make Umber the default for a profile in <config_dir>/muzaiten.conf
+printf '[ui]\nui = umber\n' >> "${XDG_CONFIG_HOME:-$HOME/.config}/muzaiten/muzaiten.conf"
+```
+
+An invalid value in `--ui`, `MUZAITEN_UI`, or `muzaiten.conf` prints a
+diagnostic naming the source and allowed values (`qt`, `umber`) to `stderr`
+and exits with code `2` without falling back. The launcher locates the chosen
+executable (`muzaiten-desktop` or `muzaiten-umber`) beside `muzaiten` first,
+then on `PATH`, exiting with code `1` if it is missing. Profile flags and
+remaining GUI flags are forwarded unchanged.
 
 `status` adds an `output:` line when the chosen output is missing (waiting,
 or playing through the system output) or cannot be used by the transport.
@@ -131,13 +166,15 @@ recent diagnostic events. Each entry contains a fixed event name and may include
 --json` includes `diagnostic_count`. Diagnostics are bounded in memory and
 are cleared when the desktop exits.
 
-`muzaiten gui --startup-probe --samples 3 --json` launches three desktop
-processes in sequence. Each waits for runtime and frame readiness, records
-the same startup phases as `muzaiten startup`, and exits through normal
+`muzaiten gui --startup-probe --samples 3 --json` launches three Qt desktop
+(`--ui qt`) processes in sequence. Each waits for runtime and frame readiness,
+records the same startup phases as `muzaiten startup`, and exits through normal
 shutdown. The result includes every sample and the median `runtime_ready`
 time in milliseconds. Add `--input` to post a synthetic navigation input and
 wait for `first_input_handled` in each launch. A probe fails if another
-desktop owns the profile. Use an isolated profile for scripted checks.
+desktop owns the profile. Combining `--startup-probe` with `--ui umber` exits
+with code `2` (use `muzaiten-umber --timing` or `--smoke-ipc` to benchmark or
+probe the Umber frontend). Use an isolated profile for scripted checks.
 
 ## Time a desktop launch
 

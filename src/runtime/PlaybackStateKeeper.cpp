@@ -4,6 +4,7 @@
 #include "db/SettingsStore.h"
 #include "player/PlayerCore.h"
 #include "playback/PlaybackBackend.h"
+#include <QDateTime>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <algorithm>
@@ -118,7 +119,8 @@ void PlaybackStateKeeper::save(bool force)
     const QJsonObject root{{QStringLiteral("queueIndex"), m_resume ? m_resume->index : m_player.queueIndex()},
                            {QStringLiteral("trackPath"), track},
                            {QStringLiteral("positionMs"), QString::number(position)},
-                           {QStringLiteral("state"), name}};
+                           {QStringLiteral("state"), name},
+                           {QStringLiteral("savedAt"), QDateTime::currentSecsSinceEpoch()}};
     m_queue.scheduleQueueStateSave(true);
     if (!m_state.setSetting(QStringLiteral("playback.state"), QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)))) {
         emit failed(m_state.lastError());

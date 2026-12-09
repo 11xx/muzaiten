@@ -126,6 +126,10 @@ public:
     // request is marked backpressured so onReadyRead emits client-backpressure
     // and callers abort without executing side effects.
     Reply deferReply(DisconnectHandler onDisconnect = {});
+    // Deferred reply for interactive browser authorization URLs (Last.fm auth).
+    // Applies full SecretRedactor scrubbing to all fields while preserving a
+    // verified https://www.last.fm/api/auth/ launch URL in top-level "url".
+    Reply deferAuthUrlReply(DisconnectHandler onDisconnect = {});
     bool isCurrentCallDeferralRefused() const;
     QObject *requester() const;
     const RequestContext *currentRequest() const;
@@ -221,7 +225,8 @@ private:
     void onBytesWritten(QLocalSocket *socket);
     void onClientDisconnected(QLocalSocket *socket);
     QByteArray encodeReply(QJsonObject payload, bool hasRequestId = false,
-                           const QJsonValue &requestId = QJsonValue::Undefined) const;
+                           const QJsonValue &requestId = QJsonValue::Undefined,
+                           bool preserveLastFmAuthUrl = false) const;
     QByteArray encodeEvent(QJsonObject payload) const;
     QByteArray replyFor(QLocalSocket *socket, const QByteArray &line);
     bool writeOutboundChunk(QLocalSocket *socket, const QByteArray &chunk);

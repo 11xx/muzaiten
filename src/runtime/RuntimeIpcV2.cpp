@@ -2,8 +2,14 @@
 
 #include "app/AppCore.h"
 #include "app/AppPaths.h"
+#include "app/LegacyConversion.h"
+#include "app/LegacySource.h"
+#include "app/RecoveryFolder.h"
+#include "app/StoreGeneration.h"
+#include "app/StorePathChecks.h"
 #include "core/Album.h"
 #include "core/Artist.h"
+#include "core/GenreTags.h"
 #include "core/MediaRef.h"
 #include "core/MetadataBlob.h"
 #include "core/MusicSort.h"
@@ -15,18 +21,34 @@
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
+#include "domain/Checkpoint.h"
+#include "domain/CheckpointRestore.h"
+#include "domain/CoreStore.h"
 #include "domain/DomainCommands.h"
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionArtwork.h"
 #include "extensions/ExtensionAuth.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionSecrets.h"
+#include "features/FeatureStore.h"
+#include "features/QueryEmbedding.h"
+#include "features/QueryVectorCache.h"
 #include "fs/FilePublish.h"
 #include "fs/LinkRoot.h"
+#include "musicdata/TypeId.h"
+#include "playback/AudioDeviceControl.h"
 #include "playback/PlaybackBackend.h"
+#include "playback/PlaybackProfileJson.h"
 #include "player/PlayerCore.h"
+#include "playlist/PlaylistImport.h"
+#include "playlist/PlaylistMatcher.h"
+#include "playlist/PlaylistMatchIndex.h"
+#include "reco/GenreCuration.h"
+#include "reco/RadioProfile.h"
 #include "reco/RadioSession.h"
+#include "reco/SelectedRadioLibrary.h"
 #include "reco/TasteProfile.h"
+#include "reco/TrackScorer.h"
 #include "runtime/AnalysisService.h"
 #include "runtime/LibraryReader.h"
 #include "runtime/LocalCatalogue.h"
@@ -37,28 +59,43 @@
 #include "scanner/ArtworkCodec.h"
 #include "scanner/ArtworkSizing.h"
 #include "scanner/LibraryScanner.h"
+#include "scrobble/LastFmScrobbler.h"
+#include "scrobble/ListenBrainzHub.h"
+#include "scrobble/ListenBrainzUrl.h"
 #include "scrobble/ListenHistoryStore.h"
 #include "scrobble/ScrobbleDeliveryStore.h"
 #include "scrobble/ScrobbleDestination.h"
+#include "search/Exclusion.h"
+#include "search/RankConfig.h"
 #include "search/SearchIndex.h"
 #include "search/SearchQuery.h"
 #include "search/SearchRecord.h"
+#include "search/SearchSource.h"
 
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QPointer>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QThread>
+#include <QTimeZone>
 #include <QTimer>
+#include <QUrl>
+#include <QUrlQuery>
+#include <QXmlStreamReader>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <limits>
 #include <utility>
 
 #ifdef Q_OS_UNIX
@@ -79,6 +116,266 @@ QJsonObject makeError(const QString &message, const QString &code = {})
     QJsonObject out{{QStringLiteral("error"), message}};
     if (!code.isEmpty()) out.insert(QStringLiteral("code"), code);
     return out;
+}
+
+QString cleanDirPath(const QString &raw)
+{
+    const QString trimmed = raw.trimmed();
+    if (trimmed.isEmpty()) return {};
+    QString cleaned = QDir::cleanPath(QFileInfo(trimmed).absoluteFilePath());
+    if (cleaned.size() > 1 && cleaned.endsWith(QLatin1Char('/'))) {
+        cleaned.chop(1);
+    }
+    return cleaned;
+}
+
+QString scrobbleStorageOutcomeText(ScrobbleSessions::Result result)
+{
+    using R = ScrobbleSessions::Result;
+    switch (result) {
+    case R::Ok: return QStringLiteral("Credential available");
+    case R::Missing: return QStringLiteral("No credential configured");
+    case R::Locked: return QStringLiteral("Credential storage is locked");
+    case R::Denied: return QStringLiteral("Credential storage access was denied");
+    case R::Unavailable: return QStringLiteral("Credential storage is unavailable");
+    case R::Busy: return QStringLiteral("Credential storage is busy");
+    case R::Cancelled: return QStringLiteral("The destination or storage changed");
+    case R::ReadOnly: return QStringLiteral("Credential storage is read-only");
+    case R::Damaged: return QStringLiteral("The credential vault is damaged");
+    case R::Unsupported: return QStringLiteral("The credential vault format is unsupported");
+    case R::AuthenticationFailed: return QStringLiteral("The vault passphrase was rejected");
+    case R::InvalidPassphrase: return QStringLiteral("Invalid passphrase");
+    case R::WrongProfile: return QStringLiteral("The vault belongs to a different profile");
+    case R::Conflict: return QStringLiteral("The stored values conflict or changed during verification");
+    case R::VolatileDestination: return QStringLiteral("Choose a persistent keyring collection");
+    }
+    return QStringLiteral("Credential storage is unavailable");
+}
+
+QVector<QPair<QString, QString>> enumerateAlsaCardsFallback()
+{
+    QVector<QPair<QString, QString>> cards;
+    QFile f(QStringLiteral("/proc/asound/cards"));
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return cards;
+    }
+    static const QRegularExpression re(
+        QStringLiteral(R"(^\s*(\d+)\s+\[.*?\]\s*:\s*\S+\s+-\s+(.+)$)"));
+    const QString text = QString::fromLocal8Bit(f.readAll());
+    for (const QString &line : text.split(QLatin1Char('\n'))) {
+        const QRegularExpressionMatch m = re.match(line);
+        if (!m.hasMatch()) continue;
+        const QString index = m.captured(1).trimmed();
+        const QString name = m.captured(2).trimmed();
+        const QString hw = QStringLiteral("hw:%1").arg(index);
+        cards.append({name, hw});
+    }
+    return cards;
+}
+
+QString outputRouteName(OutputStatus::Route route)
+{
+    switch (route) {
+    case OutputStatus::Route::System: return QStringLiteral("system");
+    case OutputStatus::Route::Preferred: return QStringLiteral("preferred");
+    case OutputStatus::Route::Waiting: return QStringLiteral("waiting");
+    case OutputStatus::Route::Fallback: return QStringLiteral("fallback");
+    case OutputStatus::Route::Direct: return QStringLiteral("direct");
+    case OutputStatus::Route::Unsupported: return QStringLiteral("unsupported");
+    }
+    return QStringLiteral("system");
+}
+
+double cosineSimilarity(const QVector<float> &left, const QVector<float> &right)
+{
+    if (left.isEmpty() || left.size() != right.size()) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    double dot = 0.0;
+    double leftNorm = 0.0;
+    double rightNorm = 0.0;
+    for (qsizetype i = 0; i < left.size(); ++i) {
+        const double a = left.at(i);
+        const double b = right.at(i);
+        if (!std::isfinite(a) || !std::isfinite(b)) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        dot += a * b;
+        leftNorm += a * a;
+        rightNorm += b * b;
+    }
+    if (!(leftNorm > 0.0) || !(rightNorm > 0.0)) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return dot / (std::sqrt(leftNorm) * std::sqrt(rightNorm));
+}
+
+QString resolvePlaylistEntryPath(const QString &rawPath, const QDir &baseDir)
+{
+    QString p = rawPath.trimmed();
+    if (p.isEmpty()) return {};
+    if (p.startsWith(QLatin1String("file://"), Qt::CaseInsensitive)) {
+        const QUrl url(p);
+        if (url.isLocalFile()) {
+            p = url.toLocalFile();
+        }
+    }
+    if (p.contains(QLatin1String("://"))) {
+        return p;
+    }
+    const QFileInfo fi(p);
+    if (fi.isAbsolute()) {
+        return QDir::cleanPath(p);
+    }
+    return QDir::cleanPath(baseDir.filePath(p));
+}
+
+QVector<PlaylistImport::ImportEntry> parsePlsFile(const QString &filePath, QString *errorOut)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        if (errorOut) *errorOut = QStringLiteral("Could not open playlist file: %1").arg(file.errorString());
+        return {};
+    }
+    QMap<int, QString> files;
+    QMap<int, QString> titles;
+    QMap<int, qint64> lengths;
+    static const QRegularExpression keyRe(QStringLiteral("^(File|Title|Length)(\\d+)=(.*)$"),
+                                          QRegularExpression::CaseInsensitiveOption);
+    while (!file.atEnd()) {
+        const QString line = QString::fromUtf8(file.readLine()).trimmed();
+        const auto m = keyRe.match(line);
+        if (!m.hasMatch()) continue;
+        const QString kind = m.captured(1).toLower();
+        const int idx = m.captured(2).toInt();
+        const QString val = m.captured(3).trimmed();
+        if (idx <= 0) continue;
+        if (kind == QLatin1String("file")) files.insert(idx, val);
+        else if (kind == QLatin1String("title")) titles.insert(idx, val);
+        else if (kind == QLatin1String("length")) lengths.insert(idx, val.toLongLong());
+    }
+    QVector<PlaylistImport::ImportEntry> entries;
+    for (auto it = files.cbegin(); it != files.cend(); ++it) {
+        const int idx = it.key();
+        const QString titleText = titles.value(idx);
+        PlaylistImport::ImportEntry entry = !titleText.isEmpty()
+            ? PlaylistImport::parseLine(titleText)
+            : PlaylistImport::parseLine(QFileInfo(it.value()).completeBaseName());
+        entry.directPath = it.value();
+        if (entry.rawLine.isEmpty()) entry.rawLine = it.value();
+        const qint64 secs = lengths.value(idx, 0);
+        if (secs > 0) entry.durationMs = secs * 1000;
+        entries.push_back(std::move(entry));
+    }
+    return entries;
+}
+
+QVector<PlaylistImport::ImportEntry> parseXspfFile(const QString &filePath, QString *playlistTitleOut,
+                                                   QString *errorOut)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        if (errorOut) *errorOut = QStringLiteral("Could not open playlist file: %1").arg(file.errorString());
+        return {};
+    }
+    QXmlStreamReader xml(&file);
+    QVector<PlaylistImport::ImportEntry> entries;
+    bool inTrackList = false;
+    bool inTrack = false;
+    PlaylistImport::ImportEntry current;
+    while (!xml.atEnd()) {
+        const auto token = xml.readNext();
+        if (token == QXmlStreamReader::StartElement) {
+            const QString name = xml.name().toString().toLower();
+            if (name == QLatin1String("tracklist")) {
+                inTrackList = true;
+            } else if (inTrackList && name == QLatin1String("track")) {
+                inTrack = true;
+                current = {};
+            } else if (!inTrackList && !inTrack && name == QLatin1String("title")) {
+                const QString title = xml.readElementText().trimmed();
+                if (playlistTitleOut && playlistTitleOut->isEmpty()) *playlistTitleOut = title;
+            } else if (inTrack) {
+                if (name == QLatin1String("location")) current.directPath = xml.readElementText().trimmed();
+                else if (name == QLatin1String("title")) current.title = xml.readElementText().trimmed();
+                else if (name == QLatin1String("creator")) current.artist = xml.readElementText().trimmed();
+                else if (name == QLatin1String("album")) current.album = xml.readElementText().trimmed();
+                else if (name == QLatin1String("annotation")) current.comment = xml.readElementText().trimmed();
+                else if (name == QLatin1String("duration")) {
+                    const qint64 ms = xml.readElementText().trimmed().toLongLong();
+                    if (ms > 0) current.durationMs = ms;
+                }
+            }
+        } else if (token == QXmlStreamReader::EndElement) {
+            const QString name = xml.name().toString().toLower();
+            if (name == QLatin1String("track") && inTrack) {
+                inTrack = false;
+                if (!current.directPath.isEmpty() || !current.title.isEmpty()) {
+                    if (current.title.isEmpty() && !current.directPath.isEmpty()) {
+                        const auto guessed = PlaylistImport::parseLine(QFileInfo(current.directPath).completeBaseName());
+                        current.title = guessed.title;
+                        if (current.artist.isEmpty()) current.artist = guessed.artist;
+                    }
+                    if (current.rawLine.isEmpty()) {
+                        current.rawLine = !current.directPath.isEmpty() ? current.directPath : current.title;
+                    }
+                    entries.push_back(std::move(current));
+                }
+            } else if (name == QLatin1String("tracklist")) {
+                inTrackList = false;
+            }
+        }
+    }
+    if (xml.hasError() && errorOut) {
+        *errorOut = QStringLiteral("Invalid XSPF playlist XML: %1").arg(xml.errorString());
+        return {};
+    }
+    return entries;
+}
+
+QString checkpointDigestHex(const muzaiten::musicdata::BundleRecoveryPoint &point)
+{
+    return QString::fromLatin1(
+        QByteArray(reinterpret_cast<const char *>(point.digest.data()), static_cast<qsizetype>(point.digest.size())).toHex());
+}
+
+QString checkpointKindName(muzaiten::domain::CheckpointPointKind kind)
+{
+    using muzaiten::domain::CheckpointPointKind;
+    switch (kind) {
+    case CheckpointPointKind::Current: return QStringLiteral("current");
+    case CheckpointPointKind::Retained: return QStringLiteral("retained");
+    case CheckpointPointKind::Prefix: return QStringLiteral("prefix");
+    }
+    return QStringLiteral("current");
+}
+
+qint64 checkpointDirSizeBytes(const QString &dirPath)
+{
+    qint64 total = 0;
+    QDirIterator it(dirPath, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        it.next();
+        total += it.fileInfo().size();
+    }
+    return total;
+}
+
+bool pathOverlapsProfile(const std::filesystem::path &candidate, const AppPaths::Profile &profile)
+{
+    try {
+        const auto resolved = StorePaths::resolvedPath(QFile::decodeName(candidate.c_str()));
+        for (const auto &path : {profile.root, profile.data, profile.state, profile.cache, profile.config}) {
+            if (path.isEmpty()) continue;
+            const auto storage = StorePaths::resolvedPath(path);
+            if (StorePaths::within(resolved, storage) || StorePaths::within(storage, resolved)) {
+                return true;
+            }
+        }
+    } catch (const StorePaths::Refusal &) {
+        return true;
+    }
+    return false;
 }
 
 int parseClampedInt(const QJsonObject &args, const QString &key, int fallback, int minVal, int maxVal)
@@ -1260,6 +1557,11 @@ QJsonArray RuntimeIpcV2::v2Capabilities()
         QStringLiteral("extensions-vault"),
         QStringLiteral("radio"),
         QStringLiteral("timebase"),
+        QStringLiteral("audio-profile"),
+        QStringLiteral("curation"),
+        QStringLiteral("analysis"),
+        QStringLiteral("semantic-search"),
+        QStringLiteral("recovery"),
     };
 }
 
@@ -1513,6 +1815,10 @@ void RuntimeIpcV2::wireSignals()
                                {{QStringLiteral("active"), active}});
         });
         connect(m_core.m_player, &PlayerCore::stopAfterChanged, this, [this] {
+            if (m_core.m_player != nullptr
+                && m_core.m_player->stopAfterStatus().mode == PlayerCore::StopAfterMode::None) {
+                m_stopAfterModeLabel = QStringLiteral("off");
+            }
             if (!m_core.m_inIpcCommand) {
                 ++m_core.m_ipcEffectWatermark;
                 m_core.publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("stop_after")});
@@ -1571,13 +1877,45 @@ void RuntimeIpcV2::wireSignals()
         });
     });
     connect(&m_core, &AppCore::scrobbleCredentialsChanged, this, [this](const QString &id) {
+        if (!id.isEmpty()) {
+            m_scrobbleLastErrors.remove(id);
+            m_scrobbleLastTestStatus.remove(id);
+        }
         publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("credentials")},
                            {{QStringLiteral("destination_id"), id}});
     });
-    connect(&m_core, &AppCore::scrobbleDestinationDisabled, this, [this](const QString &id, const QString &) {
+    connect(&m_core, &AppCore::scrobbleDestinationDisabled, this, [this](const QString &id, const QString &message) {
+        if (!id.isEmpty() && !message.isEmpty()) {
+            m_scrobbleLastErrors.insert(id, message);
+        }
         publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("destination_disabled")},
                            {{QStringLiteral("destination_id"), id}});
     });
+    if (m_core.m_listenBrainzHub != nullptr) {
+        connect(m_core.m_listenBrainzHub, &ListenBrainzHub::submissionFailed, this,
+                [this](const QString &id, const QString &message) {
+                    if (!id.isEmpty()) m_scrobbleLastErrors.insert(id, message);
+                });
+        connect(m_core.m_listenBrainzHub, &ListenBrainzHub::disabledAfterFailures, this,
+                [this](const QString &id, const QString &message) {
+                    if (!id.isEmpty()) m_scrobbleLastErrors.insert(id, message);
+                });
+    }
+    if (m_core.m_lastFmScrobbler != nullptr) {
+        connect(m_core.m_lastFmScrobbler, &LastFmScrobbler::submissionFailed, this,
+                [this](const QString &message) {
+                    m_scrobbleLastErrors.insert(ScrobbleDestinationConfig::lastFmId(), message);
+                });
+        connect(m_core.m_lastFmScrobbler, &LastFmScrobbler::disabledAfterFailures, this,
+                [this](const QString &message) {
+                    m_scrobbleLastErrors.insert(ScrobbleDestinationConfig::lastFmId(), message);
+                });
+    }
+    if (m_core.m_recoveryFolder != nullptr) {
+        connect(m_core.m_recoveryFolder, &RecoveryFolder::changed, this, [this] {
+            publishDomainEvent(QStringLiteral("library"), {QStringLiteral("recovery_folder")});
+        });
+    }
 
     onCoreCatalogueBound();
 }
@@ -1899,6 +2237,10 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("library-tracks")) return handleLibraryTracks(args);
     if (command == QLatin1String("library-track-details")) return handleLibraryTrackDetails(args);
     if (command == QLatin1String("library-roots-list")) return handleLibraryRootsList();
+    if (command == QLatin1String("library-roots-add")) return handleLibraryRootsAdd(args);
+    if (command == QLatin1String("library-roots-remove")) return handleLibraryRootsRemove(args);
+    if (command == QLatin1String("library-link-roots-list")) return handleLibraryLinkRootsList();
+    if (command == QLatin1String("library-link-roots-apply")) return handleLibraryLinkRootsApply(args);
     if (command == QLatin1String("library-scan-start")) return handleLibraryScanStart(args);
     if (command == QLatin1String("library-scan-status")) return handleLibraryScanStatus();
     if (command == QLatin1String("library-scan-cancel")) return handleLibraryScanCancel();
@@ -1924,8 +2266,15 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("queue-load-more")) return handleQueueLoadMore();
     if (command == QLatin1String("queue-playlist-diff")) return handleQueuePlaylistDiff(args);
     if (command == QLatin1String("queue-playlist-sync")) return handleQueuePlaylistSync(args, effectiveActor);
+    if (command == QLatin1String("stop-after-status")) return handleStopAfterStatus();
     if (command == QLatin1String("stop-after-set")) return handleStopAfterSet(args);
     if (command == QLatin1String("shuffle-percent")) return handleShufflePercent(args);
+
+    // Output / Playback Profile & Playback Resume
+    if (command == QLatin1String("audio-profile-status")) return handleAudioProfileStatus();
+    if (command == QLatin1String("audio-profile-set")) return handleAudioProfileSet(args);
+    if (command == QLatin1String("playback-resume-status")) return handlePlaybackResumeStatus();
+    if (command == QLatin1String("playback-resume-apply")) return handlePlaybackResumeApply(args);
 
     // Playlists & Auto-saved Queue Snapshots
     if (command == QLatin1String("playlists-list")) return handlePlaylistsList();
@@ -1938,6 +2287,7 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("playlist-reorder-items")) return handlePlaylistReorderItems(args);
     if (command == QLatin1String("playlist-play")) return handlePlaylistPlayOrEnqueue(args, /*play=*/true, effectiveActor);
     if (command == QLatin1String("playlist-enqueue")) return handlePlaylistPlayOrEnqueue(args, /*play=*/false, effectiveActor);
+    if (command == QLatin1String("playlist-import-file")) return handlePlaylistImportFile(args);
     if (command == QLatin1String("queue-snapshots-list")) return handleQueueSnapshotsList();
     if (command == QLatin1String("queue-snapshot-tracks")) return handleQueueSnapshotTracks(args);
     if (command == QLatin1String("queue-snapshot-restore")) return handleQueueSnapshotRestore(args);
@@ -1954,6 +2304,15 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("history-stats")) return handleHistoryStats();
     if (command == QLatin1String("scrobblers-status")) return handleScrobblersStatus();
     if (command == QLatin1String("scrobblers-set-offline")) return handleScrobblersSetOffline(args);
+    if (command == QLatin1String("scrobbler-set-enabled")) return handleScrobblerSetEnabled(args);
+    if (command == QLatin1String("scrobbler-add")) return handleScrobblerAdd(args);
+    if (command == QLatin1String("scrobbler-remove")) return handleScrobblerRemove(args);
+    if (command == QLatin1String("scrobbler-credentials-set")) return handleScrobblerCredentialsSet(args);
+    if (command == QLatin1String("scrobbler-test")) return handleScrobblerTest(args);
+    if (command == QLatin1String("scrobbler-lastfm-auth-begin")) return handleScrobblerLastFmAuthBegin(args);
+    if (command == QLatin1String("scrobbler-backfill-start")) return handleScrobblerBackfillStart(args);
+    if (command == QLatin1String("scrobbler-backfill-cancel")) return handleScrobblerBackfillCancel();
+    if (command == QLatin1String("scrobbler-backfill-reset")) return handleScrobblerBackfillReset(args);
 
     // Rating / Flags
     if (command == QLatin1String("rate-album")) return handleRateAlbum(args);
@@ -1982,11 +2341,35 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("extension-vault-open")) return handleExtensionVaultOpen(args);
     if (command == QLatin1String("extension-vault-lock")) return handleExtensionVaultLock();
 
-    // Radio
+    // Radio, Taste, Ranking, Genre Curation
     if (command == QLatin1String("radio-status")) return handleRadioStatus();
     if (command == QLatin1String("radio-toggle")) return handleRadioToggle(args);
     if (command == QLatin1String("radio-refresh")) return handleRadioRefresh(args);
     if (command == QLatin1String("radio-config-set")) return handleRadioConfigSet(args);
+    if (command == QLatin1String("radio-profiles-list")) return handleRadioProfilesList();
+    if (command == QLatin1String("radio-profile-select")) return handleRadioProfileSelect(args);
+    if (command == QLatin1String("radio-profile-undo")) return handleRadioProfileUndo();
+    if (command == QLatin1String("radio-profile-redo")) return handleRadioProfileRedo();
+    if (command == QLatin1String("taste-profile-status")) return handleTasteProfileStatus();
+    if (command == QLatin1String("taste-profile-exclude")) return handleTasteProfileExclude(args);
+    if (command == QLatin1String("ranking-config-get")) return handleRankingConfigGet();
+    if (command == QLatin1String("ranking-config-set")) return handleRankingConfigSet(args);
+    if (command == QLatin1String("genre-curation-status")) return handleGenreCurationStatus();
+    if (command == QLatin1String("genre-curation-set")) return handleGenreCurationSet(args);
+
+    // Audio Analysis & Semantic Search
+    if (command == QLatin1String("analysis-status")) return handleAnalysisStatus();
+    if (command == QLatin1String("analysis-start")) return handleAnalysisStart(args);
+    if (command == QLatin1String("analysis-cancel")) return handleAnalysisCancel();
+    if (command == QLatin1String("semantic-search-status")) return handleSemanticSearchStatus();
+    if (command == QLatin1String("semantic-search-query")) return handleSemanticSearchQuery(args);
+
+    // Checkpoints, Recovery Folder, Legacy Adoption
+    if (command == QLatin1String("checkpoints-list")) return handleCheckpointsList(args);
+    if (command == QLatin1String("checkpoint-restore")) return handleCheckpointRestore(args);
+    if (command == QLatin1String("recovery-folder-set")) return handleRecoveryFolderSet(args);
+    if (command == QLatin1String("legacy-adoption-status")) return handleLegacyAdoptionStatus();
+    if (command == QLatin1String("legacy-adoption-run")) return handleLegacyAdoptionRun(args);
 
     return std::nullopt;
 }
@@ -2521,6 +2904,8 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
         QStringList genres;
         bool neverRadio = false;
         bool noLearn = false;
+        int listenCount = 0;
+        qint64 lastPlayedSecs = 0;
     };
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
@@ -2543,11 +2928,58 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
         const int bitrate = bundle.track.bitrateKbps > 0 ? bundle.track.bitrateKbps : bundle.fullMeta.bitrateKbps;
         const int bitDepth = bundle.track.bitDepth > 0 ? bundle.track.bitDepth : bundle.fullMeta.bitDepth;
         const int channels = bundle.track.channels > 0 ? bundle.track.channels : bundle.fullMeta.channels;
+        const QString composer = bundle.fullMeta.tags.value(QStringLiteral("COMPOSER")).join(QStringLiteral("; "));
+        const QString comment = bundle.fullMeta.tags.value(QStringLiteral("COMMENT")).join(QStringLiteral("\n"));
+        const QString genreJoined = bundle.genres.join(QStringLiteral(", "));
+        const QString yearStr = !extractFourDigitYear(bundle.track.date).isEmpty()
+            ? extractFourDigitYear(bundle.track.date)
+            : extractFourDigitYear(bundle.track.originalDate);
+        const int yearVal = yearStr.toInt();
+        const int playCount = std::max(bundle.track.playCount, bundle.listenCount);
+        const double durationSec = static_cast<double>(bundle.track.durationMs) / 1000.0;
+        const QString publicPath = TrackJson::publicPath(bundle.track.path);
+        const QString titleDisplay = bundle.track.title.isEmpty() && !publicPath.isEmpty()
+            ? bundle.track.filename
+            : bundle.track.title;
 
         QJsonObject trackObj = trackToJson(bundle.track, -1, &ctx);
+        if (!composer.isEmpty()) trackObj.insert(QStringLiteral("composer"), composer);
+        if (!genreJoined.isEmpty()) trackObj.insert(QStringLiteral("genre"), genreJoined);
+        if (!comment.isEmpty()) trackObj.insert(QStringLiteral("comment"), comment);
+        if (yearVal > 0) trackObj.insert(QStringLiteral("year"), yearVal);
+        if (channels > 0) trackObj.insert(QStringLiteral("channels"), channels);
+        if (bundle.track.fileSize > 0) trackObj.insert(QStringLiteral("file_size"), bundle.track.fileSize);
+        trackObj.insert(QStringLiteral("duration_sec"), durationSec);
+        trackObj.insert(QStringLiteral("play_count"), playCount);
+        trackObj.insert(QStringLiteral("date_added"), bundle.track.fileMtime);
+        trackObj.insert(QStringLiteral("last_played"), bundle.lastPlayedSecs);
+
         if (*sharedReply) {
             (*sharedReply)({
                 {QStringLiteral("found"), true},
+                {QStringLiteral("title"), titleDisplay},
+                {QStringLiteral("artist"), bundle.track.artistName},
+                {QStringLiteral("album"), bundle.track.albumTitle},
+                {QStringLiteral("album_artist"), bundle.track.albumArtistName},
+                {QStringLiteral("composer"), composer},
+                {QStringLiteral("genre"), genreJoined},
+                {QStringLiteral("date"), bundle.track.date},
+                {QStringLiteral("year"), yearVal},
+                {QStringLiteral("track_number"), bundle.track.trackNumber},
+                {QStringLiteral("disc_number"), bundle.track.discNumber},
+                {QStringLiteral("comment"), comment},
+                {QStringLiteral("path"), publicPath},
+                {QStringLiteral("file_size"), bundle.track.fileSize},
+                {QStringLiteral("codec"), codec},
+                {QStringLiteral("bitrate_kbps"), bitrate},
+                {QStringLiteral("sample_rate_hz"), sampleRate},
+                {QStringLiteral("bit_depth"), bitDepth},
+                {QStringLiteral("channels"), channels},
+                {QStringLiteral("duration_sec"), durationSec},
+                {QStringLiteral("duration_ms"), bundle.track.durationMs},
+                {QStringLiteral("play_count"), playCount},
+                {QStringLiteral("date_added"), bundle.track.fileMtime},
+                {QStringLiteral("last_played"), bundle.lastPlayedSecs},
                 {QStringLiteral("track"), trackObj},
                 {QStringLiteral("audio"), QJsonObject{
                     {QStringLiteral("codec"), codec},
@@ -2556,6 +2988,7 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
                     {QStringLiteral("bit_depth"), bitDepth},
                     {QStringLiteral("channels"), channels},
                     {QStringLiteral("duration_ms"), bundle.track.durationMs},
+                    {QStringLiteral("duration_sec"), durationSec},
                     {QStringLiteral("file_size"), bundle.track.fileSize},
                     {QStringLiteral("file_mtime"), bundle.track.fileMtime},
                 }},
@@ -2595,6 +3028,11 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
                 }
                 bundle.neverRadio = m_core.trackFlag(bundle.track.path, QStringLiteral("never_radio"));
                 bundle.noLearn = m_core.trackFlag(bundle.track.path, QStringLiteral("no_learn"));
+                if (m_core.m_listenHistory != nullptr) {
+                    const auto aff = m_core.m_listenHistory->trackAffinities().value(bundle.track.path);
+                    bundle.listenCount = std::max(aff.listenCount, aff.playEvents);
+                    bundle.lastPlayedSecs = aff.lastPlayedAtSecs;
+                }
                 sendBundle(std::move(bundle));
             });
         return {};
@@ -2613,6 +3051,9 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
             }
             bundle.neverRadio = stores.library.trackFlag(bundle.track.path, Database::TrackFlag::NeverRadio);
             bundle.noLearn = stores.library.trackFlag(bundle.track.path, Database::TrackFlag::NoLearn);
+            const auto aff = stores.history.trackAffinities().value(bundle.track.path);
+            bundle.listenCount = std::max(aff.listenCount, aff.playEvents);
+            bundle.lastPlayedSecs = aff.lastPlayedAtSecs;
             return bundle;
         },
         [ctx, sendBundle = std::move(sendBundle), sharedReply](Async::Result<DetailBundle> res) mutable {
@@ -2626,23 +3067,339 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
     return {};
 }
 
+void RuntimeIpcV2::replyWithLibraryRoots(IpcServer::Reply reply)
+{
+    auto *ctx = new QObject(this);
+    ensureLibraryReader()->read(
+        ctx, 1,
+        [](LibraryReader::Stores &stores) -> QJsonArray {
+            QJsonArray roots;
+            for (const ScanRoot &r : stores.library.scanRoots()) {
+                int trackCount = 0;
+                if (const auto fps = stores.library.trackFingerprints(r.path); fps.has_value()) {
+                    for (auto it = fps->cbegin(); it != fps->cend(); ++it) {
+                        if (!it.value().missing) ++trackCount;
+                    }
+                }
+                roots.append(QJsonObject{
+                    {QStringLiteral("id"), r.id},
+                    {QStringLiteral("name"), r.name},
+                    {QStringLiteral("path"), r.path},
+                    {QStringLiteral("exists"), QFileInfo(r.path).isDir()},
+                    {QStringLiteral("track_count"), trackCount},
+                    {QStringLiteral("scan_enabled"), r.scanEnabled},
+                    {QStringLiteral("library_enabled"), r.libraryEnabled},
+                    {QStringLiteral("last_scanned_at"), r.lastScannedAt},
+                    {QStringLiteral("last_error"), r.lastError},
+                });
+            }
+            return roots;
+        },
+        [ctx, reply = std::move(reply)](Async::Result<QJsonArray> res) mutable {
+            ctx->deleteLater();
+            if (!res.ok() || !res.value) {
+                reply(makeError(res.error.message.isEmpty()
+                    ? QStringLiteral("Failed to list source directories") : res.error.message));
+                return;
+            }
+            reply({{QStringLiteral("roots"), *res.value}});
+        });
+}
+
 QJsonObject RuntimeIpcV2::handleLibraryRootsList()
 {
-    QJsonArray roots;
-    if (m_core.m_database != nullptr) {
-        for (const ScanRoot &r : m_core.m_database->scanRoots()) {
-            roots.append(QJsonObject{
-                {QStringLiteral("id"), r.id},
-                {QStringLiteral("name"), r.name},
-                {QStringLiteral("path"), r.path},
-                {QStringLiteral("scan_enabled"), r.scanEnabled},
-                {QStringLiteral("library_enabled"), r.libraryEnabled},
-                {QStringLiteral("last_scanned_at"), r.lastScannedAt},
-                {QStringLiteral("last_error"), r.lastError},
-            });
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+    replyWithLibraryRoots(std::move(reply));
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleLibraryRootsAdd(const QJsonObject &args)
+{
+    if (m_core.m_database == nullptr) {
+        return makeError(QStringLiteral("Library database is unavailable"), QStringLiteral("unavailable"));
+    }
+    const QString cleaned = cleanDirPath(args.value(QStringLiteral("path")).toString());
+    if (cleaned.isEmpty()) {
+        return makeError(QStringLiteral("library-roots-add requires a non-empty \"path\""),
+                         QStringLiteral("invalid-request"));
+    }
+    const QFileInfo info(cleaned);
+    if (!info.exists() || !info.isDir()) {
+        return makeError(QStringLiteral("Directory does not exist: %1").arg(cleaned),
+                         QStringLiteral("not-found"));
+    }
+
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+
+    const QString explicitName = args.value(QStringLiteral("name")).toString().trimmed();
+    const bool hasScanEnabled = args.contains(QStringLiteral("scan_enabled"));
+    const bool hasLibraryEnabled = args.contains(QStringLiteral("library_enabled"));
+    const bool scanEnabled = args.value(QStringLiteral("scan_enabled")).toBool(true);
+    const bool libraryEnabled = args.value(QStringLiteral("library_enabled")).toBool(true);
+
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    m_core.beginLibraryRootsUpdate([this, cleaned, explicitName, hasScanEnabled, hasLibraryEnabled,
+                                    scanEnabled, libraryEnabled, sharedReply]() mutable {
+        const QVector<ScanRoot> existing = m_core.m_database->scanRoots();
+        ScanRoot target;
+        bool found = false;
+        for (const ScanRoot &r : existing) {
+            if (cleanDirPath(r.path) == cleaned) {
+                target = r;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            target.name = !explicitName.isEmpty()
+                ? explicitName
+                : (QFileInfo(cleaned).fileName().isEmpty() ? cleaned : QFileInfo(cleaned).fileName());
+            target.path = cleaned;
+            target.scanEnabled = scanEnabled;
+            target.libraryEnabled = libraryEnabled;
+        } else {
+            if (!explicitName.isEmpty()) target.name = explicitName;
+            if (hasScanEnabled) target.scanEnabled = scanEnabled;
+            if (hasLibraryEnabled) target.libraryEnabled = libraryEnabled;
+        }
+        if (!m_core.m_database->saveScanRoot(target)) {
+            const QString err = m_core.m_database->lastError();
+            m_core.endLibraryRootsUpdate(std::nullopt);
+            if (*sharedReply) (*sharedReply)(makeError(err.isEmpty() ? QStringLiteral("Failed to save source directory") : err));
+            return;
+        }
+        const QVector<ScanRoot> updated = m_core.m_database->scanRoots();
+        m_core.endLibraryRootsUpdate(updated);
+        notifyLibraryChanged();
+        if (*sharedReply) {
+            replyWithLibraryRoots(std::move(*sharedReply));
+        }
+    });
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleLibraryRootsRemove(const QJsonObject &args)
+{
+    if (m_core.m_database == nullptr) {
+        return makeError(QStringLiteral("Library database is unavailable"), QStringLiteral("unavailable"));
+    }
+    const QString cleaned = cleanDirPath(args.value(QStringLiteral("path")).toString());
+    const int targetId = args.value(QStringLiteral("id")).toInt(0);
+    if (cleaned.isEmpty() && targetId <= 0) {
+        return makeError(QStringLiteral("library-roots-remove requires \"path\" or \"id\""),
+                         QStringLiteral("invalid-request"));
+    }
+
+    const QVector<ScanRoot> existing = m_core.m_database->scanRoots();
+    int foundId = 0;
+    for (const ScanRoot &r : existing) {
+        if ((targetId > 0 && r.id == targetId)
+            || (!cleaned.isEmpty() && cleanDirPath(r.path) == cleaned)) {
+            foundId = r.id;
+            break;
         }
     }
-    return {{QStringLiteral("roots"), roots}};
+    if (foundId <= 0) {
+        return makeError(QStringLiteral("Source directory not found"), QStringLiteral("not-found"));
+    }
+
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    m_core.beginLibraryRootsUpdate([this, foundId, sharedReply]() mutable {
+        if (!m_core.m_database->removeScanRoot(foundId)) {
+            const QString err = m_core.m_database->lastError();
+            m_core.endLibraryRootsUpdate(std::nullopt);
+            if (*sharedReply) (*sharedReply)(makeError(err.isEmpty() ? QStringLiteral("Failed to remove source directory") : err));
+            return;
+        }
+        const QVector<ScanRoot> updated = m_core.m_database->scanRoots();
+        m_core.endLibraryRootsUpdate(updated);
+        notifyLibraryChanged();
+        if (*sharedReply) {
+            replyWithLibraryRoots(std::move(*sharedReply));
+        }
+    });
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleLibraryLinkRootsList()
+{
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+
+    auto *ctx = new QObject(this);
+    ensureLibraryReader()->read(
+        ctx, 1,
+        [](LibraryReader::Stores &stores) -> QJsonObject {
+            QJsonArray rootsArr;
+            const QVector<LinkRoot> roots = stores.library.linkRoots();
+            for (const LinkRoot &lr : roots) {
+                rootsArr.append(QJsonObject{
+                    {QStringLiteral("id"), lr.id},
+                    {QStringLiteral("name"), lr.name},
+                    {QStringLiteral("source_prefix"), lr.sourcePrefix},
+                    {QStringLiteral("target_prefix"), lr.targetPrefix},
+                    {QStringLiteral("old_prefix"), lr.sourcePrefix},
+                    {QStringLiteral("new_prefix"), lr.targetPrefix},
+                    {QStringLiteral("priority"), lr.priority},
+                    {QStringLiteral("readable"), lr.readable},
+                    {QStringLiteral("writable"), lr.writable},
+                    {QStringLiteral("enabled"), lr.enabled},
+                    {QStringLiteral("target_exists"), QFileInfo(lr.targetPrefix).isDir()},
+                });
+            }
+            QSet<QString> unlinkedSet;
+            for (const ScanRoot &sr : stores.library.scanRoots()) {
+                if (!QFileInfo(sr.path).isDir()) {
+                    bool covered = false;
+                    for (const LinkRoot &lr : roots) {
+                        if (lr.enabled && !lr.sourcePrefix.isEmpty()
+                            && (sr.path == lr.sourcePrefix || sr.path.startsWith(lr.sourcePrefix + QLatin1Char('/')))) {
+                            covered = true;
+                            break;
+                        }
+                    }
+                    if (!covered) unlinkedSet.insert(sr.path);
+                }
+            }
+            for (const QString &missingPath : stores.library.missingTrackPaths()) {
+                const QString parent = QFileInfo(missingPath).absolutePath();
+                if (parent.isEmpty() || QFileInfo(parent).isDir()) continue;
+                bool covered = false;
+                for (const LinkRoot &lr : roots) {
+                    if (lr.enabled && !lr.sourcePrefix.isEmpty()
+                        && (missingPath == lr.sourcePrefix || missingPath.startsWith(lr.sourcePrefix + QLatin1Char('/')))) {
+                        covered = true;
+                        break;
+                    }
+                }
+                if (!covered) unlinkedSet.insert(parent);
+            }
+            QStringList unlinkedList = unlinkedSet.values();
+            unlinkedList.sort(Qt::CaseInsensitive);
+            return {
+                {QStringLiteral("link_roots"), rootsArr},
+                {QStringLiteral("unlinked_prefixes"), QJsonArray::fromStringList(unlinkedList)},
+            };
+        },
+        [ctx, reply = std::move(reply)](Async::Result<QJsonObject> res) mutable {
+            ctx->deleteLater();
+            if (!res.ok() || !res.value) {
+                reply(makeError(res.error.message.isEmpty()
+                    ? QStringLiteral("Failed to list link roots") : res.error.message));
+                return;
+            }
+            reply(*res.value);
+        });
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleLibraryLinkRootsApply(const QJsonObject &args)
+{
+    if (m_core.m_database == nullptr) {
+        return makeError(QStringLiteral("Library database is unavailable"), QStringLiteral("unavailable"));
+    }
+    const QString oldRaw = args.contains(QStringLiteral("old_prefix"))
+        ? args.value(QStringLiteral("old_prefix")).toString()
+        : args.value(QStringLiteral("source_prefix")).toString();
+    const QString newRaw = args.contains(QStringLiteral("new_prefix"))
+        ? args.value(QStringLiteral("new_prefix")).toString()
+        : args.value(QStringLiteral("target_prefix")).toString();
+    const bool remove = args.value(QStringLiteral("remove")).toBool(false);
+
+    const QString oldPrefix = cleanDirPath(oldRaw);
+    const QString newPrefix = cleanDirPath(newRaw);
+    if (oldPrefix.isEmpty()) {
+        return makeError(QStringLiteral("library-link-roots-apply requires a non-empty \"old_prefix\""),
+                         QStringLiteral("invalid-request"));
+    }
+    if (!remove) {
+        if (newPrefix.isEmpty()) {
+            return makeError(QStringLiteral("library-link-roots-apply requires a non-empty \"new_prefix\""),
+                             QStringLiteral("invalid-request"));
+        }
+        if (!QFileInfo(newPrefix).isDir()) {
+            return makeError(QStringLiteral("Target directory does not exist: %1").arg(newPrefix),
+                             QStringLiteral("not-found"));
+        }
+    }
+
+    const QVector<LinkRoot> existing = m_core.m_database->linkRoots();
+    LinkRoot match;
+    bool found = false;
+    for (const LinkRoot &lr : existing) {
+        if (cleanDirPath(lr.sourcePrefix) == oldPrefix) {
+            match = lr;
+            found = true;
+            break;
+        }
+    }
+
+    if (remove) {
+        if (!found) {
+            return makeError(QStringLiteral("Link root not found for prefix: %1").arg(oldPrefix),
+                             QStringLiteral("not-found"));
+        }
+        if (!m_core.m_database->removeLinkRoot(match.id)) {
+            return makeError(m_core.m_database->lastError());
+        }
+        publishDomainEvent(QStringLiteral("library"), {QStringLiteral("link_roots")});
+        return {
+            {QStringLiteral("updated_count"), 0},
+            {QStringLiteral("removed"), true},
+            {QStringLiteral("message"), QStringLiteral("Removed link root for %1.").arg(oldPrefix)},
+        };
+    }
+
+    LinkRoot target = found ? match : LinkRoot{};
+    target.name = args.value(QStringLiteral("name")).toString().trimmed();
+    if (target.name.isEmpty()) {
+        target.name = found && !match.name.isEmpty()
+            ? match.name
+            : (QFileInfo(newPrefix).fileName().isEmpty() ? newPrefix : QFileInfo(newPrefix).fileName());
+    }
+    target.sourcePrefix = oldPrefix;
+    target.targetPrefix = newPrefix;
+    if (args.contains(QStringLiteral("priority"))) {
+        target.priority = args.value(QStringLiteral("priority")).toInt(100);
+    } else if (!found) {
+        target.priority = 100 + static_cast<int>(existing.size()) * 10;
+    }
+    target.readable = args.value(QStringLiteral("readable")).toBool(true);
+    target.writable = args.value(QStringLiteral("writable")).toBool(false);
+    target.enabled = args.value(QStringLiteral("enabled")).toBool(true);
+
+    if (!m_core.m_database->saveLinkRoot(target)) {
+        return makeError(m_core.m_database->lastError());
+    }
+
+    int updatedCount = 0;
+    if (const auto fps = m_core.m_database->trackFingerprints(oldPrefix); fps.has_value()) {
+        updatedCount = static_cast<int>(fps->size());
+    }
+    publishDomainEvent(QStringLiteral("library"), {QStringLiteral("link_roots")});
+    return {
+        {QStringLiteral("updated_count"), updatedCount},
+        {QStringLiteral("old_prefix"), oldPrefix},
+        {QStringLiteral("new_prefix"), newPrefix},
+        {QStringLiteral("message"),
+         QStringLiteral("Linked %1 to %2 (%3 library tracks matched).").arg(oldPrefix, newPrefix).arg(updatedCount)},
+    };
 }
 
 QJsonObject RuntimeIpcV2::handleLibraryScanStart(const QJsonObject &args)
@@ -4014,30 +4771,659 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistSync(const QJsonObject &args, const
     };
 }
 
+QJsonObject RuntimeIpcV2::stopAfterStatusJson() const
+{
+    if (m_core.m_player == nullptr) {
+        return {
+            {QStringLiteral("active"), false},
+            {QStringLiteral("mode"), QStringLiteral("off")},
+            {QStringLiteral("kind"), QStringLiteral("none")},
+            {QStringLiteral("remaining"), 0},
+            {QStringLiteral("remaining_tracks"), 0},
+            {QStringLiteral("remaining_ms"), 0},
+            {QStringLiteral("status"), m_core.ipcStatus()},
+        };
+    }
+    const auto sa = m_core.m_player->stopAfterStatus();
+    QString kind = QStringLiteral("none");
+    QString mode = QStringLiteral("off");
+    int remaining = 0;
+    if (sa.mode == PlayerCore::StopAfterMode::Deadline) {
+        kind = QStringLiteral("minutes");
+        mode = QStringLiteral("minutes");
+        remaining = static_cast<int>((std::max<qint64>(0, sa.remainingMs) + 59999) / 60000);
+    } else if (sa.mode == PlayerCore::StopAfterMode::NaturalCompletions) {
+        kind = QStringLiteral("completions");
+        remaining = sa.remainingCompletions;
+        if (m_stopAfterModeLabel == QLatin1String("current")
+            || m_stopAfterModeLabel == QLatin1String("count")
+            || m_stopAfterModeLabel == QLatin1String("album")
+            || m_stopAfterModeLabel == QLatin1String("end")) {
+            mode = m_stopAfterModeLabel;
+        } else {
+            mode = sa.remainingCompletions == 1 ? QStringLiteral("current") : QStringLiteral("count");
+        }
+    }
+    return {
+        {QStringLiteral("active"), sa.mode != PlayerCore::StopAfterMode::None},
+        {QStringLiteral("mode"), mode},
+        {QStringLiteral("kind"), kind},
+        {QStringLiteral("remaining"), remaining},
+        {QStringLiteral("remaining_tracks"), sa.remainingCompletions},
+        {QStringLiteral("remaining_ms"), sa.remainingMs},
+        {QStringLiteral("status"), m_core.ipcStatus()},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleStopAfterStatus()
+{
+    return stopAfterStatusJson();
+}
+
 QJsonObject RuntimeIpcV2::handleStopAfterSet(const QJsonObject &args)
 {
-    const QString kind = args.value(QStringLiteral("kind")).toString().trimmed().toLower();
-    if (kind == QLatin1String("none") || kind.isEmpty()) {
+    if (m_core.m_player == nullptr) {
+        return makeError(QStringLiteral("Player is unavailable"), QStringLiteral("unavailable"));
+    }
+    const bool hasMode = args.contains(QStringLiteral("mode")) && !args.value(QStringLiteral("mode")).toString().trimmed().isEmpty();
+    const QString mode = hasMode
+        ? args.value(QStringLiteral("mode")).toString().trimmed().toLower()
+        : args.value(QStringLiteral("kind")).toString().trimmed().toLower();
+
+    if (mode.isEmpty() || mode == QLatin1String("off") || mode == QLatin1String("none")) {
         m_core.m_player->cancelStopAfter();
-    } else if (kind == QLatin1String("minutes")) {
-        const int value = args.value(QStringLiteral("value")).toInt(0);
+        m_stopAfterModeLabel = QStringLiteral("off");
+    } else if (mode == QLatin1String("current")) {
+        m_core.m_player->armStopAfterCompletions(1);
+        m_stopAfterModeLabel = QStringLiteral("current");
+    } else if (mode == QLatin1String("count") || mode == QLatin1String("completions")) {
+        const int value = args.contains(QStringLiteral("count"))
+            ? args.value(QStringLiteral("count")).toInt(0)
+            : args.value(QStringLiteral("value")).toInt(0);
         if (value <= 0) {
-            return makeError(QStringLiteral("stop-after-set minutes needs a positive \"value\""),
-                             QStringLiteral("invalid-request"));
-        }
-        m_core.m_player->armStopAfterMinutes(value);
-    } else if (kind == QLatin1String("completions")) {
-        const int value = args.value(QStringLiteral("value")).toInt(0);
-        if (value <= 0) {
-            return makeError(QStringLiteral("stop-after-set completions needs a positive \"value\""),
+            return makeError(QStringLiteral("stop-after-set requires a positive \"count\" or \"value\""),
                              QStringLiteral("invalid-request"));
         }
         m_core.m_player->armStopAfterCompletions(value);
+        m_stopAfterModeLabel = QStringLiteral("count");
+    } else if (mode == QLatin1String("album")) {
+        const QVector<Track> &queue = m_core.m_player->queue();
+        const int idx = m_core.m_player->queueIndex();
+        int remainingInAlbum = 1;
+        if (idx >= 0 && idx < queue.size()) {
+            const Track &cur = queue.at(idx);
+            remainingInAlbum = 1;
+            for (int i = idx + 1; i < queue.size(); ++i) {
+                const Track &next = queue.at(i);
+                if (next.albumTitle == cur.albumTitle && next.albumArtistName == cur.albumArtistName) {
+                    ++remainingInAlbum;
+                } else {
+                    break;
+                }
+            }
+        }
+        m_core.m_player->armStopAfterCompletions(remainingInAlbum);
+        m_stopAfterModeLabel = QStringLiteral("album");
+    } else if (mode == QLatin1String("end")) {
+        const QVector<Track> &queue = m_core.m_player->queue();
+        const int idx = m_core.m_player->queueIndex();
+        int remainingToEnd = 1;
+        if (!queue.isEmpty()) {
+            remainingToEnd = idx >= 0 && idx < queue.size()
+                ? static_cast<int>(queue.size()) - idx
+                : static_cast<int>(queue.size());
+        }
+        m_core.m_player->armStopAfterCompletions(std::max(1, remainingToEnd));
+        m_stopAfterModeLabel = QStringLiteral("end");
+    } else if (mode == QLatin1String("minutes")) {
+        const int value = args.contains(QStringLiteral("minutes"))
+            ? args.value(QStringLiteral("minutes")).toInt(0)
+            : (args.contains(QStringLiteral("value"))
+                   ? args.value(QStringLiteral("value")).toInt(0)
+                   : args.value(QStringLiteral("count")).toInt(0));
+        if (value <= 0) {
+            return makeError(QStringLiteral("stop-after-set minutes needs a positive \"value\" or \"minutes\""),
+                             QStringLiteral("invalid-request"));
+        }
+        m_core.m_player->armStopAfterMinutes(value);
+        m_stopAfterModeLabel = QStringLiteral("minutes");
     } else {
-        return makeError(QStringLiteral("stop-after-set \"kind\" must be none, minutes, or completions"),
+        return makeError(QStringLiteral("stop-after-set \"mode\" must be off, current, count, album, end, or minutes"),
                          QStringLiteral("invalid-request"));
     }
-    return {{QStringLiteral("status"), m_core.ipcStatus()}};
+    return stopAfterStatusJson();
+}
+
+QJsonObject RuntimeIpcV2::audioProfileJson(const QVector<AudioDeviceControl::DeviceState> &directDevices) const
+{
+    const PlaybackProfile profile = m_core.m_output != nullptr
+        ? m_core.m_output->profile()
+        : m_core.activePlaybackProfile();
+    const bool exclusive = profile.mode == QLatin1String("bit-perfect");
+
+    const QString sharedSink = profile.mode == QLatin1String("bit-perfect")
+        ? (profile.sharedSink.isEmpty() ? QStringLiteral("auto") : profile.sharedSink)
+        : (profile.sink.isEmpty() ? QStringLiteral("auto") : profile.sink);
+    const QVector<OutputEndpoint> endpoints = m_core.m_playback != nullptr
+        ? m_core.m_playback->sharedEndpoints(sharedSink)
+        : QVector<OutputEndpoint>{};
+
+    QJsonArray devicesArr;
+    QSet<QString> seenIds;
+
+    const bool defaultActive = !exclusive && profile.sharedEndpoint.isEmpty();
+    devicesArr.append(QJsonObject{
+        {QStringLiteral("id"), QStringLiteral("default")},
+        {QStringLiteral("name"), QStringLiteral("System default")},
+        {QStringLiteral("active"), defaultActive},
+        {QStringLiteral("description"), QStringLiteral("Follow desktop audio session manager")},
+        {QStringLiteral("kind"), QStringLiteral("shared")},
+    });
+    seenIds.insert(QStringLiteral("default"));
+
+    for (const OutputEndpoint &ep : endpoints) {
+        if (ep.name.isEmpty() || seenIds.contains(ep.name)) continue;
+        seenIds.insert(ep.name);
+        devicesArr.append(QJsonObject{
+            {QStringLiteral("id"), ep.name},
+            {QStringLiteral("name"), ep.label.isEmpty() ? ep.name : ep.label},
+            {QStringLiteral("active"), !exclusive && profile.sharedEndpoint == ep.name},
+            {QStringLiteral("description"), ep.name},
+            {QStringLiteral("kind"), QStringLiteral("shared")},
+        });
+    }
+
+    if (!directDevices.isEmpty()) {
+        for (const AudioDeviceControl::DeviceState &dev : directDevices) {
+            const QString id = !dev.stableId.isEmpty() ? dev.stableId : dev.hwPath;
+            if (id.isEmpty() || seenIds.contains(id)) continue;
+            seenIds.insert(id);
+            const bool isActive = exclusive
+                && ((!profile.deviceId.isEmpty() && profile.deviceId == dev.stableId)
+                    || (!profile.device.isEmpty() && profile.device == dev.hwPath));
+            const QString label = !dev.description.isEmpty() ? dev.description : dev.hwPath;
+            QString desc = dev.hwPath;
+            if (dev.heldByPipeWire()) {
+                desc += QStringLiteral(" (held by PipeWire)");
+            }
+            devicesArr.append(QJsonObject{
+                {QStringLiteral("id"), id},
+                {QStringLiteral("hw_path"), dev.hwPath},
+                {QStringLiteral("name"), label},
+                {QStringLiteral("active"), isActive},
+                {QStringLiteral("description"), desc},
+                {QStringLiteral("kind"), QStringLiteral("direct")},
+                {QStringLiteral("held_by_pipewire"), dev.heldByPipeWire()},
+            });
+        }
+    } else {
+        for (const auto &[name, hw] : enumerateAlsaCardsFallback()) {
+            if (hw.isEmpty() || seenIds.contains(hw)) continue;
+            seenIds.insert(hw);
+            const bool isActive = exclusive && profile.device == hw;
+            devicesArr.append(QJsonObject{
+                {QStringLiteral("id"), hw},
+                {QStringLiteral("hw_path"), hw},
+                {QStringLiteral("name"), name.isEmpty() ? hw : name},
+                {QStringLiteral("active"), isActive},
+                {QStringLiteral("description"), QStringLiteral("ALSA direct (%1)").arg(hw)},
+                {QStringLiteral("kind"), QStringLiteral("direct")},
+            });
+        }
+    }
+
+    QString activeDevice = QStringLiteral("default");
+    if (exclusive) {
+        if (!profile.deviceId.isEmpty()) activeDevice = profile.deviceId;
+        else if (!profile.device.isEmpty()) activeDevice = profile.device;
+    } else if (!profile.sharedEndpoint.isEmpty()) {
+        activeDevice = profile.sharedEndpoint;
+    }
+
+    const int resampleRate = m_core.m_database != nullptr
+        ? std::max(0, m_core.m_database->setting(QStringLiteral("playback.resampleRate"), QStringLiteral("0")).toInt())
+        : 0;
+    const int bufferMs = m_core.m_database != nullptr
+        ? std::max(10, m_core.m_database->setting(QStringLiteral("playback.bufferMs"), QStringLiteral("200")).toInt())
+        : 200;
+    QString replayGainMode = m_core.m_database != nullptr
+        ? m_core.m_database->setting(QStringLiteral("playback.replayGainMode")).trimmed().toLower()
+        : QString{};
+    if (replayGainMode.isEmpty()) {
+        replayGainMode = profile.replayGain ? QStringLiteral("track") : QStringLiteral("off");
+    }
+    const double replayGainPreampDb = m_core.m_database != nullptr
+        ? m_core.m_database->setting(QStringLiteral("playback.replayGainPreampDb"), QStringLiteral("0.0")).toDouble()
+        : 0.0;
+    const int crossfadeMs = m_core.m_database != nullptr
+        ? std::max(0, m_core.m_database->setting(QStringLiteral("playback.crossfadeMs"), QStringLiteral("0")).toInt())
+        : 0;
+    const bool gapless = m_core.m_database == nullptr
+        || m_core.m_database->setting(QStringLiteral("playback.gapless"), QStringLiteral("1")) != QLatin1String("0");
+    QString dsdMode = m_core.m_database != nullptr
+        ? m_core.m_database->setting(QStringLiteral("playback.dsdMode"), QStringLiteral("pcm")).trimmed().toLower()
+        : QStringLiteral("pcm");
+    if (dsdMode.isEmpty()) dsdMode = QStringLiteral("pcm");
+
+    const OutputStatus outStatus = m_core.m_playback != nullptr ? m_core.m_playback->outputStatus() : OutputStatus{};
+    const auto dsdCap = m_core.m_playback != nullptr ? m_core.m_playback->dsdSupport() : PlaybackBackend::DsdSupport{};
+
+    return {
+        {QStringLiteral("backend"), profile.backend},
+        {QStringLiteral("mode"), profile.mode},
+        {QStringLiteral("sink"), profile.sink},
+        {QStringLiteral("devices"), devicesArr},
+        {QStringLiteral("active_device"), activeDevice},
+        {QStringLiteral("exclusive"), exclusive},
+        {QStringLiteral("resample_rate"), resampleRate},
+        {QStringLiteral("buffer_ms"), bufferMs},
+        {QStringLiteral("replaygain_mode"), replayGainMode},
+        {QStringLiteral("replaygain_preamp_db"), replayGainPreampDb},
+        {QStringLiteral("crossfade_ms"), crossfadeMs},
+        {QStringLiteral("gapless"), gapless},
+        {QStringLiteral("dsd_mode"), dsdMode},
+        {QStringLiteral("software_volume"), profile.softwareVolume},
+        {QStringLiteral("allow_resample"), profile.allowResample},
+        {QStringLiteral("release_sink_on_pause"), profile.releaseSinkOnPause},
+        {QStringLiteral("read_ahead_mb"), profile.readAheadMb},
+        {QStringLiteral("stream_buffer_mb"), profile.streamBufferMb},
+        {QStringLiteral("auto_release_exclusive"), profile.autoReleaseExclusiveDevice},
+        {QStringLiteral("auto_release_timeout_sec"), profile.autoReleaseTimeoutSec},
+        {QStringLiteral("shared_endpoint_fallback"), profile.sharedEndpointFallback},
+        {QStringLiteral("route"), outputRouteName(outStatus.route)},
+        {QStringLiteral("dsd_native_supported"), dsdCap.nativePassthrough},
+        {QStringLiteral("dsd_pcm_supported"), dsdCap.pcmDecode},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleAudioProfileStatus()
+{
+    if (!AudioDeviceControl::toolingAvailable()) {
+        return audioProfileJson({});
+    }
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return audioProfileJson({});
+    }
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    auto *ctx = new QObject(this);
+    AudioDeviceControl::readSnapshot(ctx, [this, ctx, sharedReply](const AudioDeviceControl::Snapshot &snap) mutable {
+        ctx->deleteLater();
+        if (*sharedReply) {
+            (*sharedReply)(audioProfileJson(AudioDeviceControl::enumerate(snap)));
+        }
+    });
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleAudioProfileSet(const QJsonObject &args)
+{
+    PlaybackProfile profile = m_core.m_output != nullptr
+        ? m_core.m_output->profile()
+        : m_core.activePlaybackProfile();
+
+    bool exclusive = profile.mode == QLatin1String("bit-perfect");
+    if (args.contains(QStringLiteral("exclusive"))) {
+        exclusive = args.value(QStringLiteral("exclusive")).toBool(exclusive);
+    } else if (args.contains(QStringLiteral("mode"))) {
+        const QString mode = args.value(QStringLiteral("mode")).toString().trimmed().toLower();
+        if (mode == QLatin1String("bit-perfect") || mode == QLatin1String("exclusive")) {
+            exclusive = true;
+        } else if (mode == QLatin1String("shared")) {
+            exclusive = false;
+        } else {
+            return makeError(QStringLiteral("audio-profile-set \"mode\" must be shared or bit-perfect"),
+                             QStringLiteral("invalid-request"));
+        }
+    }
+
+    if (args.contains(QStringLiteral("sink"))) {
+        const QString sink = args.value(QStringLiteral("sink")).toString().trimmed().toLower();
+        if (!sink.isEmpty()) {
+            profile.sharedSink = sink;
+            if (!exclusive) profile.sink = sink;
+        }
+    }
+    if (args.contains(QStringLiteral("software_volume"))) {
+        const bool swVol = args.value(QStringLiteral("software_volume")).toBool(true);
+        profile.sharedSoftwareVolume = swVol;
+        if (!exclusive) profile.softwareVolume = swVol;
+    }
+    if (args.contains(QStringLiteral("allow_resample"))) {
+        const bool allowRes = args.value(QStringLiteral("allow_resample")).toBool(false);
+        profile.sharedAllowResample = allowRes;
+        if (!exclusive) profile.allowResample = allowRes;
+    }
+    if (args.contains(QStringLiteral("release_sink_on_pause"))) {
+        const bool rel = args.value(QStringLiteral("release_sink_on_pause")).toBool(true);
+        profile.sharedReleaseSinkOnPause = rel;
+        if (!exclusive) profile.releaseSinkOnPause = rel;
+    }
+    if (args.contains(QStringLiteral("read_ahead_mb"))) {
+        profile.readAheadMb = std::clamp(args.value(QStringLiteral("read_ahead_mb")).toInt(profile.readAheadMb), 0, 512);
+    }
+    if (args.contains(QStringLiteral("stream_buffer_mb"))) {
+        profile.streamBufferMb = std::clamp(args.value(QStringLiteral("stream_buffer_mb")).toInt(profile.streamBufferMb), 4, 512);
+    }
+    if (args.contains(QStringLiteral("auto_release_exclusive"))) {
+        profile.autoReleaseExclusiveDevice = args.value(QStringLiteral("auto_release_exclusive")).toBool(false);
+    }
+    if (args.contains(QStringLiteral("auto_release_timeout_sec"))) {
+        profile.autoReleaseTimeoutSec = std::clamp(args.value(QStringLiteral("auto_release_timeout_sec")).toInt(15), 1, 3600);
+    }
+    if (args.contains(QStringLiteral("shared_endpoint_fallback"))) {
+        profile.sharedEndpointFallback = args.value(QStringLiteral("shared_endpoint_fallback")).toBool(false);
+    }
+
+    if (args.contains(QStringLiteral("resample_rate"))) {
+        const int rate = args.value(QStringLiteral("resample_rate")).toInt(-1);
+        if (rate < 0 || rate > 768000) {
+            return makeError(QStringLiteral("audio-profile-set \"resample_rate\" must be between 0 and 768000"),
+                             QStringLiteral("invalid-request"));
+        }
+        profile.sharedAllowResample = rate > 0;
+        if (!exclusive) profile.allowResample = rate > 0;
+        if (m_core.m_database != nullptr) {
+            m_core.m_database->setSetting(QStringLiteral("playback.resampleRate"), QString::number(rate));
+        }
+    }
+    if (args.contains(QStringLiteral("buffer_ms"))) {
+        const int bufferMs = args.value(QStringLiteral("buffer_ms")).toInt(0);
+        if (bufferMs < 10 || bufferMs > 30000) {
+            return makeError(QStringLiteral("audio-profile-set \"buffer_ms\" must be between 10 and 30000"),
+                             QStringLiteral("invalid-request"));
+        }
+        if (m_core.m_database != nullptr) {
+            m_core.m_database->setSetting(QStringLiteral("playback.bufferMs"), QString::number(bufferMs));
+        }
+    }
+    if (args.contains(QStringLiteral("replaygain_mode"))) {
+        const QString rg = args.value(QStringLiteral("replaygain_mode")).toString().trimmed().toLower();
+        if (rg != QLatin1String("off") && rg != QLatin1String("track")
+            && rg != QLatin1String("album") && rg != QLatin1String("auto")) {
+            return makeError(QStringLiteral("audio-profile-set \"replaygain_mode\" must be off, track, album, or auto"),
+                             QStringLiteral("invalid-request"));
+        }
+        profile.replayGain = (rg != QLatin1String("off"));
+        if (m_core.m_database != nullptr) {
+            m_core.m_database->setSetting(QStringLiteral("playback.replayGainMode"), rg);
+        }
+    }
+    if (args.contains(QStringLiteral("replaygain_preamp_db"))) {
+        const double preamp = args.value(QStringLiteral("replaygain_preamp_db")).toDouble(0.0);
+        if (!std::isfinite(preamp) || preamp < -24.0 || preamp > 24.0) {
+            return makeError(QStringLiteral("audio-profile-set \"replaygain_preamp_db\" must be between -24 and 24"),
+                             QStringLiteral("invalid-request"));
+        }
+        if (m_core.m_database != nullptr) {
+            m_core.m_database->setSetting(QStringLiteral("playback.replayGainPreampDb"), QString::number(preamp, 'f', 2));
+        }
+    }
+    if (args.contains(QStringLiteral("crossfade_ms"))) {
+        const int xfade = args.value(QStringLiteral("crossfade_ms")).toInt(-1);
+        if (xfade < 0 || xfade > 30000) {
+            return makeError(QStringLiteral("audio-profile-set \"crossfade_ms\" must be between 0 and 30000"),
+                             QStringLiteral("invalid-request"));
+        }
+        if (m_core.m_database != nullptr) {
+            m_core.m_database->setSetting(QStringLiteral("playback.crossfadeMs"), QString::number(xfade));
+        }
+    }
+    if (args.contains(QStringLiteral("gapless"))) {
+        const bool gapless = args.value(QStringLiteral("gapless")).toBool(true);
+        if (m_core.m_database != nullptr) {
+            m_core.m_database->setSetting(QStringLiteral("playback.gapless"), gapless ? QStringLiteral("1") : QStringLiteral("0"));
+        }
+    }
+    if (args.contains(QStringLiteral("dsd_mode"))) {
+        const QString dsd = args.value(QStringLiteral("dsd_mode")).toString().trimmed().toLower();
+        if (dsd != QLatin1String("pcm") && dsd != QLatin1String("native")
+            && dsd != QLatin1String("dop") && dsd != QLatin1String("auto")) {
+            return makeError(QStringLiteral("audio-profile-set \"dsd_mode\" must be pcm, native, dop, or auto"),
+                             QStringLiteral("invalid-request"));
+        }
+        if (m_core.m_database != nullptr) {
+            m_core.m_database->setSetting(QStringLiteral("playback.dsdMode"), dsd);
+        }
+    }
+
+    const QString requestedDevice = args.contains(QStringLiteral("device"))
+        ? args.value(QStringLiteral("device")).toString().trimmed()
+        : (args.contains(QStringLiteral("active_device"))
+               ? args.value(QStringLiteral("active_device")).toString().trimmed()
+               : QString{});
+
+    auto applyAndRespond = [this, profile, exclusive, requestedDevice](
+                               const QVector<AudioDeviceControl::DeviceState> &directDevices) mutable -> QJsonObject {
+        if (exclusive) {
+            profile.mode = QStringLiteral("bit-perfect");
+            profile.sink = QStringLiteral("alsa");
+            profile.softwareVolume = false;
+            profile.allowResample = false;
+            profile.releaseSinkOnPause = true;
+            if (!requestedDevice.isEmpty() && requestedDevice != QLatin1String("default")) {
+                bool matched = false;
+                for (const AudioDeviceControl::DeviceState &dev : directDevices) {
+                    if ((!dev.stableId.isEmpty() && dev.stableId == requestedDevice)
+                        || dev.hwPath == requestedDevice) {
+                        profile.deviceId = dev.stableId;
+                        profile.device = dev.hwPath;
+                        profile.deviceLabel = dev.description;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    profile.device = requestedDevice;
+                    profile.deviceId = requestedDevice.startsWith(QLatin1String("hw:")) ? QString{} : requestedDevice;
+                    profile.deviceLabel = requestedDevice;
+                }
+            }
+        } else {
+            profile = profile.toSharedMode();
+            if (requestedDevice == QLatin1String("default")) {
+                profile.sharedEndpoint.clear();
+                profile.sharedEndpointLabel.clear();
+            } else if (!requestedDevice.isEmpty()) {
+                profile.sharedEndpoint = requestedDevice;
+                profile.sharedEndpointLabel = requestedDevice;
+                if (m_core.m_playback != nullptr) {
+                    for (const OutputEndpoint &ep : m_core.m_playback->sharedEndpoints(profile.sink)) {
+                        if (ep.name == requestedDevice && !ep.label.isEmpty()) {
+                            profile.sharedEndpointLabel = ep.label;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (m_core.m_output != nullptr) {
+            m_core.m_output->applyProfile(profile);
+        } else {
+            m_core.setActivePlaybackProfile(profile);
+            m_core.saveActivePlaybackProfile(profile);
+        }
+        publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("audio_profile")});
+        return audioProfileJson(directDevices);
+    };
+
+    if (!AudioDeviceControl::toolingAvailable()) {
+        return applyAndRespond({});
+    }
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return applyAndRespond({});
+    }
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    auto *ctx = new QObject(this);
+    AudioDeviceControl::readSnapshot(
+        ctx, [ctx, sharedReply, applyAndRespond = std::move(applyAndRespond)](
+                 const AudioDeviceControl::Snapshot &snap) mutable {
+            ctx->deleteLater();
+            const QJsonObject out = applyAndRespond(AudioDeviceControl::enumerate(snap));
+            if (*sharedReply) (*sharedReply)(out);
+        });
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handlePlaybackResumeStatus()
+{
+    QJsonObject saved;
+    if (m_core.m_state != nullptr) {
+        saved = QJsonDocument::fromJson(m_core.m_state->setting(QStringLiteral("playback.state")).toUtf8()).object();
+    }
+    const int queueIndex = saved.value(QStringLiteral("queueIndex")).toInt(-1);
+    const QString trackPath = saved.value(QStringLiteral("trackPath")).toString();
+    const QString state = saved.value(QStringLiteral("state")).toString();
+    const qint64 positionMs = saved.value(QStringLiteral("positionMs")).isString()
+        ? saved.value(QStringLiteral("positionMs")).toString().toLongLong()
+        : saved.value(QStringLiteral("positionMs")).toInteger(0);
+    const qint64 savedAt = saved.value(QStringLiteral("savedAt")).toInteger(0);
+    const bool available = !trackPath.isEmpty()
+        && (state == QLatin1String("playing") || state == QLatin1String("paused"));
+
+    Track resolved;
+    if (!trackPath.isEmpty()) {
+        if (m_core.m_player != nullptr) {
+            const QVector<Track> &q = m_core.m_player->queue();
+            if (queueIndex >= 0 && queueIndex < q.size() && q.at(queueIndex).path == trackPath) {
+                resolved = q.at(queueIndex);
+            } else {
+                for (const Track &t : q) {
+                    if (t.path == trackPath) {
+                        resolved = t;
+                        break;
+                    }
+                }
+            }
+        }
+        if (resolved.path.isEmpty() && m_core.m_database != nullptr) {
+            resolved = m_core.m_database->trackForPath(trackPath);
+        }
+        if (resolved.path.isEmpty()) {
+            resolved.path = trackPath;
+            resolved.filename = QFileInfo(trackPath).fileName();
+            resolved.title = QFileInfo(trackPath).completeBaseName();
+        }
+    }
+
+    const QString titleDisplay = resolved.title.isEmpty() && !resolved.path.isEmpty()
+        ? resolved.filename
+        : resolved.title;
+    return {
+        {QStringLiteral("available"), available},
+        {QStringLiteral("path"), TrackJson::publicPath(trackPath)},
+        {QStringLiteral("title"), titleDisplay},
+        {QStringLiteral("artist"), resolved.artistName},
+        {QStringLiteral("album"), resolved.albumTitle},
+        {QStringLiteral("position_sec"), static_cast<double>(std::max<qint64>(0, positionMs)) / 1000.0},
+        {QStringLiteral("duration_sec"), static_cast<double>(std::max<qint64>(0, resolved.durationMs)) / 1000.0},
+        {QStringLiteral("position_ms"), std::max<qint64>(0, positionMs)},
+        {QStringLiteral("duration_ms"), std::max<qint64>(0, resolved.durationMs)},
+        {QStringLiteral("queue_index"), queueIndex},
+        {QStringLiteral("state"), state},
+        {QStringLiteral("saved_at"), savedAt},
+        {QStringLiteral("save_position"), m_core.m_playbackStateKeeper == nullptr || m_core.m_playbackStateKeeper->savePositionEnabled()},
+        {QStringLiteral("restore_state"), m_core.m_playbackStateKeeper == nullptr || m_core.m_playbackStateKeeper->restoreStateEnabled()},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handlePlaybackResumeApply(const QJsonObject &args)
+{
+    if (m_core.m_playbackStateKeeper != nullptr
+        && (args.contains(QStringLiteral("save_position")) || args.contains(QStringLiteral("restore_state")))) {
+        const bool savePos = args.contains(QStringLiteral("save_position"))
+            ? args.value(QStringLiteral("save_position")).toBool(m_core.m_playbackStateKeeper->savePositionEnabled())
+            : m_core.m_playbackStateKeeper->savePositionEnabled();
+        const bool restoreState = args.contains(QStringLiteral("restore_state"))
+            ? args.value(QStringLiteral("restore_state")).toBool(m_core.m_playbackStateKeeper->restoreStateEnabled())
+            : m_core.m_playbackStateKeeper->restoreStateEnabled();
+        m_core.m_playbackStateKeeper->setResumeSettings(savePos, restoreState);
+    }
+
+    const QString action = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+    if (action != QLatin1String("resume") && action != QLatin1String("dismiss")) {
+        return makeError(QStringLiteral("playback-resume-apply requires \"action\" of resume or dismiss"),
+                         QStringLiteral("invalid-request"));
+    }
+
+    if (action == QLatin1String("dismiss")) {
+        if (m_core.m_playbackStateKeeper != nullptr) {
+            m_core.m_playbackStateKeeper->invalidateResume();
+        }
+        if (m_core.m_state != nullptr) {
+            m_core.m_state->removeSetting(QStringLiteral("playback.state"));
+        }
+        publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("resume")});
+        return {
+            {QStringLiteral("action"), QStringLiteral("dismiss")},
+            {QStringLiteral("available"), false},
+        };
+    }
+
+    // action == "resume"
+    QJsonObject saved;
+    if (m_core.m_state != nullptr) {
+        saved = QJsonDocument::fromJson(m_core.m_state->setting(QStringLiteral("playback.state")).toUtf8()).object();
+    }
+    const QString trackPath = saved.value(QStringLiteral("trackPath")).toString();
+    const QString state = saved.value(QStringLiteral("state")).toString();
+    const int savedIdx = saved.value(QStringLiteral("queueIndex")).toInt(-1);
+    const qint64 positionMs = saved.value(QStringLiteral("positionMs")).isString()
+        ? saved.value(QStringLiteral("positionMs")).toString().toLongLong()
+        : saved.value(QStringLiteral("positionMs")).toInteger(0);
+    if (trackPath.isEmpty() || (state != QLatin1String("playing") && state != QLatin1String("paused"))) {
+        return makeError(QStringLiteral("No saved playback state is available to resume"), QStringLiteral("unavailable"));
+    }
+    if (m_core.m_player == nullptr) {
+        return makeError(QStringLiteral("Player is unavailable"), QStringLiteral("unavailable"));
+    }
+
+    int targetIdx = -1;
+    const QVector<Track> &q = m_core.m_player->queue();
+    if (savedIdx >= 0 && savedIdx < q.size() && q.at(savedIdx).path == trackPath) {
+        targetIdx = savedIdx;
+    } else {
+        for (int i = 0; i < q.size(); ++i) {
+            if (q.at(i).path == trackPath) {
+                targetIdx = i;
+                break;
+            }
+        }
+    }
+    if (targetIdx < 0) {
+        Track track = m_core.m_database != nullptr ? m_core.m_database->trackForPath(trackPath) : Track{};
+        if (track.path.isEmpty() && QFileInfo::exists(trackPath)) {
+            track.path = trackPath;
+            track.filename = QFileInfo(trackPath).fileName();
+            track.title = QFileInfo(trackPath).completeBaseName();
+        }
+        if (track.path.isEmpty()) {
+            return makeError(QStringLiteral("Saved track is no longer available"), QStringLiteral("not-found"));
+        }
+        m_core.m_player->appendTracks({track});
+        targetIdx = static_cast<int>(m_core.m_player->queue().size()) - 1;
+    }
+
+    const bool playing = state == QLatin1String("playing")
+        && !m_core.m_player->queue().at(targetIdx).hasServiceSource();
+    if (m_core.m_playbackStateKeeper != nullptr) {
+        m_core.m_playbackStateKeeper->resumeAt(targetIdx, std::max<qint64>(0, positionMs), playing, 0);
+    } else {
+        m_core.m_player->playAt(targetIdx, false, !playing);
+        if (positionMs > 0) m_core.m_player->seekTo(positionMs);
+    }
+    publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("resume")});
+    return {
+        {QStringLiteral("action"), QStringLiteral("resume")},
+        {QStringLiteral("resumed"), true},
+        {QStringLiteral("path"), TrackJson::publicPath(trackPath)},
+        {QStringLiteral("position_sec"), static_cast<double>(std::max<qint64>(0, positionMs)) / 1000.0},
+        {QStringLiteral("status"), m_core.ipcStatus()},
+    };
 }
 
 QJsonObject RuntimeIpcV2::handleShufflePercent(const QJsonObject &args)
@@ -4766,6 +6152,271 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
     return applyTracks(pl, std::move(playable));
 }
 
+QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
+{
+    const QString rawPath = args.value(QStringLiteral("path")).toString().trimmed();
+    if (rawPath.isEmpty()) {
+        return makeError(QStringLiteral("playlist-import-file requires \"path\""), QStringLiteral("invalid-request"));
+    }
+    const QFileInfo fi(rawPath);
+    if (!fi.exists() || !fi.isFile()) {
+        return makeError(QStringLiteral("Playlist file does not exist"), QStringLiteral("not-found"));
+    }
+    const QString filePath = fi.absoluteFilePath();
+    const QString explicitName = args.value(QStringLiteral("name")).toString().trimmed();
+    const bool exactOnly = args.value(QStringLiteral("exact_only")).toBool(false);
+
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+
+    struct ImportWorkResult {
+        QString error;
+        QString playlistName;
+        QString comment;
+        QVector<PlaylistItem> matchedItems;
+        QStringList matchedPaths;
+        int totalEntries = 0;
+        int importedCount = 0;
+        int unmatchedCount = 0;
+    };
+
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    auto *ctx = new QObject(this);
+    ensureLibraryReader()->read(
+        ctx, 1,
+        [filePath, explicitName, exactOnly](LibraryReader::Stores &stores) -> ImportWorkResult {
+            ImportWorkResult out;
+            const QString ext = QFileInfo(filePath).suffix().toLower();
+            QString parseErr;
+            PlaylistImport::ImportHeader header;
+            QString xspfTitle;
+            QVector<PlaylistImport::ImportEntry> entries;
+
+            if (ext == QLatin1String("pls")) {
+                entries = parsePlsFile(filePath, &parseErr);
+            } else if (ext == QLatin1String("xspf")) {
+                entries = parseXspfFile(filePath, &xspfTitle, &parseErr);
+            } else {
+                entries = PlaylistImport::parseFile(filePath, &parseErr, &header);
+            }
+            if (!parseErr.isEmpty()) {
+                out.error = parseErr;
+                return out;
+            }
+
+            if (!explicitName.isEmpty()) out.playlistName = explicitName;
+            else if (header.present && !header.name.isEmpty()) out.playlistName = header.name;
+            else if (!xspfTitle.isEmpty()) out.playlistName = xspfTitle;
+            else out.playlistName = QFileInfo(filePath).completeBaseName();
+            if (out.playlistName.isEmpty()) out.playlistName = QStringLiteral("Imported Playlist");
+            out.comment = header.comment;
+
+            const QDir baseDir = QFileInfo(filePath).dir();
+            for (PlaylistImport::ImportEntry &entry : entries) {
+                if (!entry.directPath.isEmpty()) {
+                    entry.directPath = resolvePlaylistEntryPath(entry.directPath, baseDir);
+                }
+            }
+
+            Search::SearchIndex index;
+            if (stores.selectedCatalogue != nullptr) {
+                Search::SelectedSearchSource source(stores.library, *stores.selectedCatalogue);
+                QVector<Search::SearchRecord> records = source.read({});
+                const auto rankCfg = Search::RankConfig::fromJsonString(
+                    stores.library.setting(QStringLiteral("search.ranking")));
+                if (!rankCfg.excludes.isEmpty()) {
+                    const auto compiled = Search::compileExcludes(rankCfg.excludes);
+                    QVector<Search::SearchRecord> filtered;
+                    filtered.reserve(records.size());
+                    for (auto &rec : records) {
+                        bool excluded = false;
+                        for (const auto &matcher : compiled) {
+                            if (matcher.matches(rec)) {
+                                excluded = true;
+                                break;
+                            }
+                        }
+                        if (!excluded) filtered.push_back(std::move(rec));
+                    }
+                    records = std::move(filtered);
+                }
+                index.build(std::move(records));
+            } else {
+                index = PlaylistImport::buildMatchIndex(stores.library);
+            }
+
+            // Build canonical-path fallback table so symlinks / relative paths resolve cleanly.
+            QHash<QString, Search::SearchRecord> byCanonicalPath;
+            for (const Search::SearchRecord &rec : index.records()) {
+                if (!rec.path.isEmpty()) {
+                    const QString clean = QDir::cleanPath(rec.path);
+                    byCanonicalPath.insert(clean, rec);
+                    const QString canon = QFileInfo(clean).canonicalFilePath();
+                    if (!canon.isEmpty()) byCanonicalPath.insert(canon, rec);
+                }
+            }
+
+            out.totalEntries = static_cast<int>(entries.size());
+            for (const PlaylistImport::ImportEntry &entry : entries) {
+                PlaylistMatcher::Outcome outcome = PlaylistMatcher::match(index, entry, exactOnly);
+                if (outcome.decision != PlaylistMatcher::Decision::Matched
+                    && outcome.decision != PlaylistMatcher::Decision::Approximate
+                    && !entry.directPath.isEmpty()) {
+                    const QString clean = QDir::cleanPath(entry.directPath);
+                    auto it = byCanonicalPath.constFind(clean);
+                    if (it == byCanonicalPath.cend()) {
+                        const QString canon = QFileInfo(clean).canonicalFilePath();
+                        if (!canon.isEmpty()) it = byCanonicalPath.constFind(canon);
+                    }
+                    if (it != byCanonicalPath.cend()) {
+                        outcome.decision = PlaylistMatcher::Decision::Matched;
+                        outcome.best = it.value();
+                    }
+                }
+
+                if (outcome.decision == PlaylistMatcher::Decision::Matched
+                    || outcome.decision == PlaylistMatcher::Decision::Approximate) {
+                    PlaylistItem item;
+                    item.trackPath = outcome.best.path;
+                    item.titleSnapshot = outcome.best.title;
+                    item.artistSnapshot = outcome.best.artistName;
+                    item.albumSnapshot = outcome.best.albumTitle;
+                    item.durationMs = outcome.best.durationMs;
+                    item.status = outcome.decision == PlaylistMatcher::Decision::Matched
+                        ? PlaylistItemStatus::Matched
+                        : PlaylistItemStatus::Approximate;
+                    item.query = outcome.queryUsed;
+                    item.comment = entry.comment;
+                    out.matchedItems.push_back(std::move(item));
+                    out.matchedPaths.push_back(outcome.best.path);
+                    ++out.importedCount;
+                } else {
+                    ++out.unmatchedCount;
+                }
+            }
+            return out;
+        },
+        [this, ctx, sharedReply](Async::Result<ImportWorkResult> res) mutable {
+            ctx->deleteLater();
+            if (!*sharedReply) return;
+            if (!res.ok() || !res.value) {
+                (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlist import failed")
+                                                                     : res.error.message));
+                return;
+            }
+            ImportWorkResult work = std::move(*res.value);
+            if (!work.error.isEmpty()) {
+                (*sharedReply)(makeError(work.error, QStringLiteral("invalid-request")));
+                return;
+            }
+
+            const QString summaryMsg = QStringLiteral("Imported %1 of %2 tracks into \"%3\" (%4 unmatched).")
+                .arg(work.importedCount)
+                .arg(work.totalEntries)
+                .arg(work.playlistName)
+                .arg(work.unmatchedCount);
+
+            if (m_core.m_selectedHistory && m_core.m_catalogueOwner) {
+                auto submitCore = [this, work, summaryMsg, sharedReply](const QVector<Track> &tracks) mutable {
+                    using namespace muzaiten::domain;
+                    CreatePlaylist cmd;
+                    cmd.name = work.playlistName.toStdString();
+                    cmd.description = work.comment.toStdString();
+                    for (const Track &t : tracks) {
+                        cmd.occurrences.push_back(LocalCatalogue::playlistInput(playlistItemFromTrack(t)));
+                    }
+                    const auto cmdId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
+                    const auto sent = m_core.m_catalogueOwner->submit(
+                        this, CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
+                        [this, work, summaryMsg, sharedReply](CoreResult<CoreCommandOutcome> out) mutable {
+                            if (!*sharedReply) return;
+                            if (!out) {
+                                (*sharedReply)(makeError(QString::fromStdString(out.error().detail)));
+                                return;
+                            }
+                            notifyPlaylistsChanged();
+                            (*sharedReply)({
+                                {QStringLiteral("playlist_id"), 0},
+                                {QStringLiteral("core_id"), QString::fromStdString(out->playlistId.value_or(""))},
+                                {QStringLiteral("is_core"), true},
+                                {QStringLiteral("name"), work.playlistName},
+                                {QStringLiteral("imported_count"), static_cast<int>(out->occurrenceIds.size())},
+                                {QStringLiteral("unmatched_count"), work.unmatchedCount},
+                                {QStringLiteral("total_entries"), work.totalEntries},
+                                {QStringLiteral("message"), summaryMsg},
+                            });
+                        });
+                    if (!sent && *sharedReply) {
+                        (*sharedReply)(makeError(QString::fromStdString(sent.error().detail)));
+                    }
+                };
+                if (work.matchedPaths.isEmpty()) {
+                    submitCore({});
+                    return;
+                }
+                auto *candCtx = new QObject(this);
+                ensureLibraryReader()->localPlaylistCandidates(
+                    candCtx, 1, work.matchedPaths,
+                    [candCtx, submitCore = std::move(submitCore), sharedReply](Async::Result<QVector<Track>> candRes) mutable {
+                        candCtx->deleteLater();
+                        if (!candRes.ok() || !candRes.value) {
+                            if (*sharedReply) {
+                                (*sharedReply)(makeError(candRes.error.message.isEmpty()
+                                                             ? QStringLiteral("Failed to resolve playlist tracks")
+                                                             : candRes.error.message));
+                            }
+                            return;
+                        }
+                        submitCore(*candRes.value);
+                    });
+                return;
+            }
+
+            if (m_core.m_playlistDb == nullptr) {
+                (*sharedReply)(makeError(QStringLiteral("Playlist store is unavailable")));
+                return;
+            }
+            const qint64 playlistId = m_core.m_playlistDb->createPlaylist(work.playlistName, work.comment);
+            if (playlistId <= 0) {
+                (*sharedReply)(makeError(m_core.m_playlistDb->lastError()));
+                return;
+            }
+            if (!work.matchedItems.isEmpty()) {
+                const QVector<Track> resolved = m_core.m_database != nullptr
+                    ? m_core.m_database->tracksForPaths(work.matchedPaths)
+                    : QVector<Track>{};
+                for (qsizetype i = 0; i < work.matchedItems.size(); ++i) {
+                    if (i < resolved.size() && !resolved.at(i).path.isEmpty()) {
+                        PlaylistItem enriched = playlistItemFromTrack(resolved.at(i));
+                        enriched.status = work.matchedItems.at(i).status;
+                        enriched.query = work.matchedItems.at(i).query;
+                        enriched.comment = work.matchedItems.at(i).comment;
+                        work.matchedItems[i] = std::move(enriched);
+                    }
+                }
+                const auto addedIds = m_core.m_playlistDb->appendItems(playlistId, work.matchedItems);
+                if (addedIds.size() != work.matchedItems.size()) {
+                    (*sharedReply)(makeError(m_core.m_playlistDb->lastError()));
+                    return;
+                }
+            }
+            notifyPlaylistsChanged();
+            (*sharedReply)({
+                {QStringLiteral("playlist_id"), playlistId},
+                {QStringLiteral("is_core"), false},
+                {QStringLiteral("name"), work.playlistName},
+                {QStringLiteral("imported_count"), work.importedCount},
+                {QStringLiteral("unmatched_count"), work.unmatchedCount},
+                {QStringLiteral("total_entries"), work.totalEntries},
+                {QStringLiteral("message"), summaryMsg},
+            });
+        });
+    return {};
+}
+
 QJsonObject RuntimeIpcV2::handleQueueSnapshotsList()
 {
     const QJsonObject root = m_core.m_queueSession ? m_core.m_queueSession->loadQueueSnapshotsRoot() : QJsonObject{};
@@ -5380,6 +7031,133 @@ QJsonObject RuntimeIpcV2::handleHistoryStats()
     return {};
 }
 
+QJsonObject RuntimeIpcV2::backfillStatusJson() const
+{
+    const AppCore::BackfillStatus bf = m_core.backfillStatus();
+    const int imported = bf.storedTotal > 0 ? bf.storedTotal : bf.inserted;
+    double progress = 0.0;
+    if (bf.totalListens > 0) {
+        const double num = static_cast<double>(imported > 0 ? imported : bf.processed);
+        progress = std::clamp(num / static_cast<double>(bf.totalListens), 0.0, 1.0);
+    }
+    return {
+        {QStringLiteral("running"), bf.running},
+        {QStringLiteral("service"), bf.service},
+        {QStringLiteral("progress"), progress},
+        {QStringLiteral("imported"), imported},
+        {QStringLiteral("total"), bf.totalListens},
+        {QStringLiteral("message"), bf.lastMessage},
+        {QStringLiteral("can_resume_lb"), m_core.canResumeListenBrainzBackfill()},
+        // Backwards-compatible fields.
+        {QStringLiteral("processed"), bf.processed},
+        {QStringLiteral("inserted"), bf.inserted},
+        {QStringLiteral("stored_total"), bf.storedTotal},
+        {QStringLiteral("reached_ts"), bf.reachedTs},
+        {QStringLiteral("total_listens"), bf.totalListens},
+    };
+}
+
+QString RuntimeIpcV2::scrobbleDestinationKind(const ScrobbleDestination &d) const
+{
+    if (d.id == ScrobbleDestinationConfig::lastFmId() || d.type == ScrobbleDestination::Type::LastFm) {
+        return QStringLiteral("lastfm");
+    }
+    if (d.id == ScrobbleDestinationConfig::listenBrainzId()) {
+        return QStringLiteral("listenbrainz");
+    }
+    const QString hint = m_core.scrobbleSettings().setting(
+        QStringLiteral("scrobble.destination.%1.kind").arg(d.id)).trimmed().toLower();
+    if (hint == QLatin1String("maloja") || hint == QLatin1String("listenbrainz") || hint == QLatin1String("custom")) {
+        return hint;
+    }
+    if (d.name.contains(QLatin1String("maloja"), Qt::CaseInsensitive)) {
+        return QStringLiteral("maloja");
+    }
+    return QStringLiteral("custom");
+}
+
+QString RuntimeIpcV2::scrobbleDestinationUsername(const ScrobbleDestination &d) const
+{
+    if (m_core.m_scrobbleSessions != nullptr) {
+        const QString acct = m_core.m_scrobbleSessions->status(d.id).account.trimmed();
+        if (!acct.isEmpty()) return acct;
+    }
+    if (d.id == ScrobbleDestinationConfig::lastFmId()) {
+        return m_core.scrobbleSettings().setting(QStringLiteral("lastfm.username")).trimmed();
+    }
+    if (d.id == ScrobbleDestinationConfig::listenBrainzId()) {
+        return m_core.scrobbleSettings().setting(QStringLiteral("listenbrainz.username")).trimmed();
+    }
+    return m_core.scrobbleSettings().setting(
+        QStringLiteral("scrobble.destination.%1.username").arg(d.id)).trimmed();
+}
+
+QJsonObject RuntimeIpcV2::serializeScrobbleDestination(const ScrobbleDestination &d, int queuedCount, int sentCount,
+                                                       bool offline) const
+{
+    ScrobbleSessions::Status sessStatus;
+    if (m_core.m_scrobbleSessions != nullptr) {
+        sessStatus = m_core.m_scrobbleSessions->status(d.id);
+    }
+    const bool tokenSet = sessStatus.backend.has_value() || sessStatus.legacyActive || sessStatus.environmentActive;
+    const QString kind = scrobbleDestinationKind(d);
+    const QString username = scrobbleDestinationUsername(d);
+    const QString endpoint = d.type == ScrobbleDestination::Type::LastFm
+        ? QStringLiteral("https://ws.audioscrobbler.com/2.0/")
+        : d.apiRoot;
+    const QString lastError = m_scrobbleLastErrors.value(d.id);
+    const QString lastTestStatus = m_scrobbleLastTestStatus.value(d.id);
+
+    QString statusText;
+    if (m_core.m_removingScrobblers.contains(d.id)) {
+        statusText = QStringLiteral("Removing...");
+    } else if (!lastError.isEmpty()) {
+        statusText = lastError;
+    } else if (!lastTestStatus.isEmpty()) {
+        statusText = lastTestStatus;
+    } else if (offline) {
+        statusText = QStringLiteral("Offline (buffering locally)");
+    } else if (!tokenSet) {
+        statusText = QStringLiteral("Not authenticated");
+    } else if (!d.enabled) {
+        statusText = QStringLiteral("Disabled");
+    } else if (!username.isEmpty()) {
+        statusText = QStringLiteral("Connected as %1").arg(username);
+    } else {
+        statusText = QStringLiteral("Ready");
+    }
+
+    QString storageBackend = QStringLiteral("none");
+    if (sessStatus.backend.has_value()) {
+        storageBackend = vaultBackendRpcName(*sessStatus.backend);
+    } else if (sessStatus.legacyActive) {
+        storageBackend = QStringLiteral("legacy");
+    } else if (sessStatus.environmentActive) {
+        storageBackend = QStringLiteral("environment");
+    }
+
+    return {
+        {QStringLiteral("id"), d.id},
+        {QStringLiteral("kind"), kind},
+        {QStringLiteral("type"),
+         d.type == ScrobbleDestination::Type::LastFm ? QStringLiteral("lastfm") : QStringLiteral("listenbrainz")},
+        {QStringLiteral("name"), d.name},
+        {QStringLiteral("enabled"), d.enabled},
+        {QStringLiteral("authenticated"), tokenSet},
+        {QStringLiteral("token_set"), tokenSet},
+        {QStringLiteral("username"), username},
+        {QStringLiteral("endpoint"), endpoint},
+        {QStringLiteral("api_root"), d.apiRoot},
+        {QStringLiteral("reserved"), d.isReserved()},
+        {QStringLiteral("status_text"), statusText},
+        {QStringLiteral("queued_count"), queuedCount},
+        {QStringLiteral("pending"), queuedCount},
+        {QStringLiteral("sent"), sentCount},
+        {QStringLiteral("last_error"), lastError},
+        {QStringLiteral("storage_backend"), storageBackend},
+    };
+}
+
 QJsonObject RuntimeIpcV2::handleScrobblersStatus()
 {
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -5390,47 +7168,41 @@ QJsonObject RuntimeIpcV2::handleScrobblersStatus()
 
     const bool offline = m_core.scrobbleOffline();
     const ScrobbleDestinationSet destinations = m_core.scrobbleDestinations();
-    const AppCore::BackfillStatus bf = m_core.backfillStatus();
+    const QJsonObject backfill = backfillStatusJson();
+
+    struct CountsOut {
+        QHash<QString, int> pending;
+        QHash<QString, int> sent;
+    };
 
     auto *ctx = new QObject(this);
     ensureLibraryReader()->read(
         ctx, 1,
-        [destinations](LibraryReader::Stores &stores) -> QJsonArray {
-            QJsonArray arr;
+        [destinations](LibraryReader::Stores &stores) -> CountsOut {
+            CountsOut out;
             for (const ScrobbleDestination &d : destinations.items) {
-                arr.append(QJsonObject{
-                    {QStringLiteral("id"), d.id},
-                    {QStringLiteral("type"),
-                     d.type == ScrobbleDestination::Type::LastFm ? QStringLiteral("lastfm") : QStringLiteral("listenbrainz")},
-                    {QStringLiteral("name"), d.name},
-                    {QStringLiteral("api_root"), d.apiRoot},
-                    {QStringLiteral("enabled"), d.enabled},
-                    {QStringLiteral("reserved"), d.isReserved()},
-                    {QStringLiteral("pending"), stores.deliveryCount(d.id, false)},
-                    {QStringLiteral("sent"), stores.deliveryCount(d.id, true)},
-                });
+                out.pending.insert(d.id, stores.deliveryCount(d.id, false));
+                out.sent.insert(d.id, stores.deliveryCount(d.id, true));
             }
-            return arr;
+            return out;
         },
-        [ctx, offline, bf, reply = std::move(reply)](Async::Result<QJsonArray> res) mutable {
+        [this, ctx, offline, destinations, backfill, reply = std::move(reply)](Async::Result<CountsOut> res) mutable {
             ctx->deleteLater();
             if (!res.ok() || !res.value) {
                 reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Scrobblers status failed") : res.error.message));
                 return;
             }
+            QJsonArray arr;
+            for (const ScrobbleDestination &d : destinations.items) {
+                arr.append(serializeScrobbleDestination(
+                    d, res.value->pending.value(d.id, 0), res.value->sent.value(d.id, 0), offline));
+            }
             reply({
                 {QStringLiteral("offline"), offline},
-                {QStringLiteral("destinations"), *res.value},
-                {QStringLiteral("backfill"), QJsonObject{
-                    {QStringLiteral("service"), bf.service},
-                    {QStringLiteral("running"), bf.running},
-                    {QStringLiteral("processed"), bf.processed},
-                    {QStringLiteral("inserted"), bf.inserted},
-                    {QStringLiteral("stored_total"), bf.storedTotal},
-                    {QStringLiteral("reached_ts"), bf.reachedTs},
-                    {QStringLiteral("total_listens"), bf.totalListens},
-                    {QStringLiteral("message"), bf.lastMessage},
-                }},
+                {QStringLiteral("scrobble_percent"), 50},
+                {QStringLiteral("scrobble_min_secs"), 240},
+                {QStringLiteral("destinations"), arr},
+                {QStringLiteral("backfill"), backfill},
             });
         });
     return {};
@@ -5447,6 +7219,786 @@ QJsonObject RuntimeIpcV2::handleScrobblersSetOffline(const QJsonObject &args)
         {QStringLiteral("offline"), m_core.scrobbleOffline()},
     });
     return {{QStringLiteral("offline"), m_core.scrobbleOffline()}};
+}
+
+QJsonObject RuntimeIpcV2::handleScrobblerSetEnabled(const QJsonObject &args)
+{
+    const QString id = args.value(QStringLiteral("id")).toString().trimmed();
+    if (id.isEmpty() || !args.value(QStringLiteral("enabled")).isBool()) {
+        return makeError(QStringLiteral("scrobbler-set-enabled requires \"id\" and boolean \"enabled\""),
+                         QStringLiteral("invalid-request"));
+    }
+    auto destinations = m_core.scrobbleDestinations();
+    if (!destinations.find(id)) {
+        return makeError(QStringLiteral("Unknown scrobbler destination"), QStringLiteral("not-found"));
+    }
+    const bool enabled = args.value(QStringLiteral("enabled")).toBool();
+    destinations.setEnabled(id, enabled);
+    m_core.setScrobbleDestinations(destinations);
+    if (enabled) {
+        m_scrobbleLastErrors.remove(id);
+    }
+    publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("destination_enabled")}, {
+        {QStringLiteral("id"), id},
+        {QStringLiteral("enabled"), enabled},
+    });
+    return {
+        {QStringLiteral("id"), id},
+        {QStringLiteral("enabled"), enabled},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleScrobblerAdd(const QJsonObject &args)
+{
+    QString rawToken = args.value(QStringLiteral("token")).toString();
+    const auto wipeToken = qScopeGuard([&rawToken] { wipeQString(rawToken); });
+
+    const QString kindRaw = args.value(QStringLiteral("kind")).toString().trimmed().toLower();
+    const QString kind = kindRaw.isEmpty() ? QStringLiteral("custom") : kindRaw;
+    if (kind == QLatin1String("lastfm")) {
+        return makeError(QStringLiteral("Last.fm is a built-in destination; configure it directly instead of adding a new one."),
+                         QStringLiteral("invalid-request"));
+    }
+    if (kind != QLatin1String("listenbrainz") && kind != QLatin1String("maloja") && kind != QLatin1String("custom")) {
+        return makeError(QStringLiteral("scrobbler-add \"kind\" must be listenbrainz, maloja, or custom"),
+                         QStringLiteral("invalid-request"));
+    }
+
+    QString endpointRaw = args.value(QStringLiteral("endpoint")).toString().trimmed();
+    if (endpointRaw.isEmpty()) endpointRaw = args.value(QStringLiteral("api_root")).toString().trimmed();
+    if (endpointRaw.isEmpty()) endpointRaw = args.value(QStringLiteral("url")).toString().trimmed();
+    if (endpointRaw.isEmpty()) {
+        return makeError(QStringLiteral("scrobbler-add requires a server \"endpoint\""),
+                         QStringLiteral("invalid-request"));
+    }
+
+    const ListenBrainzUrl::Normalized normalized = ListenBrainzUrl::normalizeBase(endpointRaw);
+    if (!normalized.valid) {
+        return makeError(normalized.error.isEmpty() ? QStringLiteral("Invalid server endpoint URL") : normalized.error,
+                         QStringLiteral("invalid-request"));
+    }
+
+    std::optional<ExtensionSecretBackend> explicitBackend;
+    if (args.contains(QStringLiteral("backend")) && !args.value(QStringLiteral("backend")).toString().trimmed().isEmpty()) {
+        explicitBackend = parseVaultBackend(args.value(QStringLiteral("backend")).toString());
+        if (!explicitBackend) {
+            return makeError(QStringLiteral("Invalid credential storage backend; expected keyring, passphrase, or memory"),
+                             QStringLiteral("invalid-request"));
+        }
+    }
+
+    const QString nameArg = args.value(QStringLiteral("name")).toString().trimmed();
+    const QString username = args.value(QStringLiteral("username")).toString().trimmed();
+    const bool enabled = args.value(QStringLiteral("enabled")).toBool(false);
+
+    ScrobbleDestinationSet minted;
+    const QString id = minted.addCustom(nameArg.isEmpty() ? normalized.apiRoot : nameArg, normalized.apiRoot, enabled);
+    const ScrobbleDestination *created = minted.find(id);
+    if (created == nullptr) {
+        return makeError(QStringLiteral("Failed to create scrobbler destination"));
+    }
+    const ScrobbleDestination dest = *created;
+
+    m_core.saveScrobbleDestination(dest, /*newDestination=*/true);
+    if (kind != QLatin1String("custom")) {
+        m_core.scrobbleSettings().setSetting(QStringLiteral("scrobble.destination.%1.kind").arg(id), kind);
+    }
+    if (!username.isEmpty()) {
+        m_core.scrobbleSettings().setSetting(QStringLiteral("scrobble.destination.%1.username").arg(id), username);
+    }
+
+    const QString trimmedToken = rawToken.trimmed();
+    QString tokenCopy = trimmedToken;
+    const auto wipeCopy = qScopeGuard([&tokenCopy] { wipeQString(tokenCopy); });
+    wipeQString(rawToken);
+
+    if (tokenCopy.isEmpty()) {
+        publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("destinations")}, {
+            {QStringLiteral("id"), id},
+        });
+        return {
+            {QStringLiteral("id"), id},
+            {QStringLiteral("destination"), serializeScrobbleDestination(dest, 0, 0, m_core.scrobbleOffline())},
+        };
+    }
+
+    auto secretVal = ScrobbleSessions::secret(std::move(tokenCopy));
+    wipeQString(tokenCopy);
+    if (!secretVal) {
+        return makeError(QStringLiteral("Enter a valid single-line token of up to 16 KiB."),
+                         QStringLiteral("invalid-request"));
+    }
+
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+
+    ExtensionSecretBackend chosenBackend = explicitBackend.value_or(
+        m_core.m_extensions != nullptr ? m_core.m_extensions->secretStatus().backend : ExtensionSecretBackend::Keyring);
+    if (!explicitBackend && chosenBackend == ExtensionSecretBackend::Passphrase
+        && !m_core.scrobbleSecrets().vaultState().unlocked) {
+        chosenBackend = ExtensionSecretBackend::SessionMemory;
+    }
+
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    auto finishStore = [this, id, dest, sharedReply](ScrobbleSessions::Result result) mutable {
+        if (!*sharedReply) return;
+        publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("destinations"), QStringLiteral("credentials")}, {
+            {QStringLiteral("id"), id},
+        });
+        if (result != ScrobbleSessions::Result::Ok) {
+            (*sharedReply)(makeError(scrobbleStorageOutcomeText(result), QStringLiteral("credential-storage-error")));
+            return;
+        }
+        (*sharedReply)({
+            {QStringLiteral("id"), id},
+            {QStringLiteral("destination"), serializeScrobbleDestination(dest, 0, 0, m_core.scrobbleOffline())},
+        });
+    };
+
+    m_core.storeScrobbleCredential(
+        id, chosenBackend, secretVal,
+        [this, id, explicitBackend, chosenBackend, secretVal, finishStore = std::move(finishStore)](ScrobbleSessions::Result result) mutable {
+            if (result != ScrobbleSessions::Result::Ok && !explicitBackend
+                && chosenBackend != ExtensionSecretBackend::SessionMemory) {
+                const ExtensionSecretBackend fallback = m_core.scrobbleSecrets().vaultState().unlocked
+                    ? ExtensionSecretBackend::Passphrase
+                    : ExtensionSecretBackend::SessionMemory;
+                m_core.storeScrobbleCredential(id, fallback, std::move(secretVal), std::move(finishStore));
+                return;
+            }
+            finishStore(result);
+        });
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleScrobblerRemove(const QJsonObject &args)
+{
+    const QString id = args.value(QStringLiteral("id")).toString().trimmed();
+    if (id.isEmpty()) {
+        return makeError(QStringLiteral("scrobbler-remove requires \"id\""), QStringLiteral("invalid-request"));
+    }
+    const auto destinations = m_core.scrobbleDestinations();
+    const ScrobbleDestination *dest = destinations.find(id);
+    if (dest == nullptr) {
+        return makeError(QStringLiteral("Unknown scrobbler destination"), QStringLiteral("not-found"));
+    }
+    if (dest->isReserved() || !ScrobbleDestinationConfig::isCustomId(id)) {
+        return makeError(QStringLiteral("Built-in scrobbler destinations cannot be removed."),
+                         QStringLiteral("invalid-request"));
+    }
+    if (m_core.m_removingScrobblers.contains(id)) {
+        return makeError(QStringLiteral("This scrobbler destination is already being removed."),
+                         QStringLiteral("busy"));
+    }
+
+    auto conn = std::make_shared<QMetaObject::Connection>();
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([conn] {
+        QObject::disconnect(*conn);
+    }) : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+
+    *conn = connect(&m_core, &AppCore::scrobbleRemovalChanged, this,
+                    [this, id, conn, sharedReply](const QString &changedId, ScrobbleRemovalStatus status) mutable {
+                        if (changedId != id || status.stage == ScrobbleRemovalStatus::Stage::Removing) {
+                            return;
+                        }
+                        QObject::disconnect(*conn);
+                        if (!*sharedReply) return;
+                        if (status.stage == ScrobbleRemovalStatus::Stage::Removed) {
+                            m_core.scrobbleSettings().removeSetting(QStringLiteral("scrobble.destination.%1.kind").arg(id));
+                            m_core.scrobbleSettings().removeSetting(QStringLiteral("scrobble.destination.%1.username").arg(id));
+                            m_scrobbleLastErrors.remove(id);
+                            m_scrobbleLastTestStatus.remove(id);
+                            publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("destinations")}, {
+                                {QStringLiteral("id"), id},
+                                {QStringLiteral("removed"), true},
+                            });
+                            (*sharedReply)({
+                                {QStringLiteral("id"), id},
+                                {QStringLiteral("removed"), true},
+                            });
+                            return;
+                        }
+                        QString errMsg = QStringLiteral("Failed to remove scrobbler destination.");
+                        if (status.stage == ScrobbleRemovalStatus::Stage::CredentialFailed) {
+                            errMsg = scrobbleStorageOutcomeText(status.credential);
+                        } else if (status.stage == ScrobbleRemovalStatus::Stage::HistoryFailed
+                                   || status.stage == ScrobbleRemovalStatus::Stage::HistoryQueueFailed) {
+                            errMsg = QStringLiteral("Failed to remove scrobbler delivery history.");
+                        } else if (status.stage == ScrobbleRemovalStatus::Stage::ConfigurationFailed) {
+                            errMsg = QStringLiteral("Failed to save updated scrobbler configuration.");
+                        }
+                        (*sharedReply)(makeError(errMsg));
+                    });
+
+    m_core.removeScrobbleDestination(id);
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleScrobblerCredentialsSet(const QJsonObject &args)
+{
+    QString rawToken = args.value(QStringLiteral("token")).toString();
+    QString rawApiKey = args.value(QStringLiteral("api_key")).toString();
+    QString rawApiSecret = args.contains(QStringLiteral("api_secret"))
+        ? args.value(QStringLiteral("api_secret")).toString()
+        : args.value(QStringLiteral("shared_secret")).toString();
+    const auto wipeAllSecrets = qScopeGuard([&rawToken, &rawApiKey, &rawApiSecret] {
+        wipeQString(rawToken);
+        wipeQString(rawApiKey);
+        wipeQString(rawApiSecret);
+    });
+
+    const QString id = args.value(QStringLiteral("id")).toString().trimmed();
+    if (id.isEmpty()) {
+        return makeError(QStringLiteral("scrobbler-credentials-set requires \"id\""),
+                         QStringLiteral("invalid-request"));
+    }
+    const auto destinations = m_core.scrobbleDestinations();
+    const ScrobbleDestination *existing = destinations.find(id);
+    if (existing == nullptr) {
+        return makeError(QStringLiteral("Unknown scrobbler destination"), QStringLiteral("not-found"));
+    }
+
+    const bool hasUsername = args.contains(QStringLiteral("username"));
+    const QString username = args.value(QStringLiteral("username")).toString().trimmed();
+    const bool hasEndpoint = args.contains(QStringLiteral("endpoint")) || args.contains(QStringLiteral("api_root"));
+    const QString endpointRaw = args.contains(QStringLiteral("endpoint"))
+        ? args.value(QStringLiteral("endpoint")).toString().trimmed()
+        : args.value(QStringLiteral("api_root")).toString().trimmed();
+    const bool hasToken = args.contains(QStringLiteral("token"));
+    const bool clearToken = args.value(QStringLiteral("clear_token")).toBool(false)
+        || args.value(QStringLiteral("disconnect")).toBool(false);
+    const bool hasApiKey = args.contains(QStringLiteral("api_key"));
+    const bool hasApiSecret = args.contains(QStringLiteral("api_secret")) || args.contains(QStringLiteral("shared_secret"));
+
+    if (id == ScrobbleDestinationConfig::lastFmId()) {
+        if (hasApiKey) {
+            QString k = rawApiKey.trimmed();
+            const auto wipeK = qScopeGuard([&k] { wipeQString(k); });
+            if (k.isEmpty()) m_core.scrobbleSettings().removeSetting(QStringLiteral("lastfm.apiKey"));
+            else m_core.scrobbleSettings().setSetting(QStringLiteral("lastfm.apiKey"), k);
+        }
+        if (hasApiSecret) {
+            QString s = rawApiSecret.trimmed();
+            const auto wipeS = qScopeGuard([&s] { wipeQString(s); });
+            if (s.isEmpty()) m_core.scrobbleSettings().removeSetting(QStringLiteral("lastfm.sharedSecret"));
+            else m_core.scrobbleSettings().setSetting(QStringLiteral("lastfm.sharedSecret"), s);
+        }
+        if (hasUsername) {
+            if (username.isEmpty()) m_core.scrobbleSettings().removeSetting(QStringLiteral("lastfm.username"));
+            else m_core.scrobbleSettings().setSetting(QStringLiteral("lastfm.username"), username);
+        }
+        if (clearToken) {
+            auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+            if (!reply) {
+                if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+                return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+            }
+            m_core.disconnectScrobbleCredential(id, [this, id, reply = std::move(reply)](ScrobbleSessions::Result result) mutable {
+                if (result != ScrobbleSessions::Result::Ok) {
+                    reply(makeError(scrobbleStorageOutcomeText(result)));
+                    return;
+                }
+                publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("credentials")}, {{QStringLiteral("id"), id}});
+                reply({{QStringLiteral("id"), id}, {QStringLiteral("token_set"), false}});
+            });
+            return {};
+        }
+        if (hasToken && !rawToken.trimmed().isEmpty() && !hasApiKey && !hasApiSecret && !hasUsername) {
+            return makeError(QStringLiteral("Last.fm sessions are created via browser authentication (scrobbler-lastfm-auth-begin)."),
+                             QStringLiteral("invalid-request"));
+        }
+        m_core.reconfigureScrobblers();
+        m_scrobbleLastErrors.remove(id);
+        publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("credentials")}, {{QStringLiteral("id"), id}});
+        const auto st = m_core.m_scrobbleSessions->status(id);
+        const bool tokenSet = st.backend.has_value() || st.legacyActive || st.environmentActive;
+        return {
+            {QStringLiteral("id"), id},
+            {QStringLiteral("token_set"), tokenSet},
+        };
+    }
+
+    // ListenBrainz / custom destination.
+    ScrobbleDestination updated = *existing;
+    bool destModified = false;
+    if (hasEndpoint) {
+        const ListenBrainzUrl::Normalized normalized = ListenBrainzUrl::normalizeBase(endpointRaw);
+        if (!normalized.valid) {
+            return makeError(normalized.error.isEmpty() ? QStringLiteral("Invalid endpoint URL") : normalized.error,
+                             QStringLiteral("invalid-request"));
+        }
+        if (updated.isReserved() && normalized.apiRoot != ListenBrainzUrl::officialApiRoot()) {
+            return makeError(QStringLiteral("Built-in ListenBrainz endpoint cannot be changed."),
+                             QStringLiteral("invalid-request"));
+        }
+        if (updated.apiRoot != normalized.apiRoot) {
+            updated.apiRoot = normalized.apiRoot;
+            destModified = true;
+        }
+    }
+    if (args.contains(QStringLiteral("name")) && !updated.isReserved()) {
+        const QString newName = args.value(QStringLiteral("name")).toString().trimmed();
+        if (!newName.isEmpty() && newName != updated.name) {
+            updated.name = newName;
+            destModified = true;
+        }
+    }
+    if (destModified) {
+        m_core.saveScrobbleDestination(updated, /*newDestination=*/false);
+    }
+    if (hasUsername) {
+        const QString userKey = id == ScrobbleDestinationConfig::listenBrainzId()
+            ? QStringLiteral("listenbrainz.username")
+            : QStringLiteral("scrobble.destination.%1.username").arg(id);
+        if (username.isEmpty()) m_core.scrobbleSettings().removeSetting(userKey);
+        else m_core.scrobbleSettings().setSetting(userKey, username);
+    }
+
+    if (clearToken) {
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        if (!reply) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+        }
+        m_core.disconnectScrobbleCredential(id, [this, id, reply = std::move(reply)](ScrobbleSessions::Result result) mutable {
+            if (result != ScrobbleSessions::Result::Ok) {
+                reply(makeError(scrobbleStorageOutcomeText(result)));
+                return;
+            }
+            m_scrobbleLastErrors.remove(id);
+            m_scrobbleLastTestStatus.remove(id);
+            publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("credentials")}, {{QStringLiteral("id"), id}});
+            reply({{QStringLiteral("id"), id}, {QStringLiteral("token_set"), false}});
+        });
+        return {};
+    }
+
+    if (!hasToken) {
+        publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("credentials")}, {{QStringLiteral("id"), id}});
+        const auto st = m_core.m_scrobbleSessions->status(id);
+        const bool tokenSet = st.backend.has_value() || st.legacyActive || st.environmentActive;
+        return {
+            {QStringLiteral("id"), id},
+            {QStringLiteral("token_set"), tokenSet},
+        };
+    }
+
+    std::optional<ExtensionSecretBackend> explicitBackend;
+    if (args.contains(QStringLiteral("backend")) && !args.value(QStringLiteral("backend")).toString().trimmed().isEmpty()) {
+        explicitBackend = parseVaultBackend(args.value(QStringLiteral("backend")).toString());
+        if (!explicitBackend) {
+            return makeError(QStringLiteral("Invalid credential storage backend; expected keyring, passphrase, or memory"),
+                             QStringLiteral("invalid-request"));
+        }
+    }
+
+    QString trimmedToken = rawToken.trimmed();
+    const auto wipeTrimmed = qScopeGuard([&trimmedToken] { wipeQString(trimmedToken); });
+    wipeQString(rawToken);
+    auto secretVal = ScrobbleSessions::secret(std::move(trimmedToken));
+    wipeQString(trimmedToken);
+    if (!secretVal) {
+        return makeError(QStringLiteral("Enter a valid single-line token of up to 16 KiB."),
+                         QStringLiteral("invalid-request"));
+    }
+
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+
+    const auto currentStatus = m_core.m_scrobbleSessions->status(id);
+    ExtensionSecretBackend chosenBackend = explicitBackend.value_or(
+        currentStatus.backend.value_or(
+            m_core.m_extensions != nullptr ? m_core.m_extensions->secretStatus().backend : ExtensionSecretBackend::Keyring));
+    if (!explicitBackend && !currentStatus.backend.has_value()
+        && chosenBackend == ExtensionSecretBackend::Passphrase
+        && !m_core.scrobbleSecrets().vaultState().unlocked) {
+        chosenBackend = ExtensionSecretBackend::SessionMemory;
+    }
+
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    auto finishStore = [this, id, sharedReply](ExtensionSecretBackend usedBackend, ScrobbleSessions::Result result) mutable {
+        if (!*sharedReply) return;
+        if (result != ScrobbleSessions::Result::Ok) {
+            (*sharedReply)(makeError(scrobbleStorageOutcomeText(result), QStringLiteral("credential-storage-error")));
+            return;
+        }
+        m_scrobbleLastErrors.remove(id);
+        m_scrobbleLastTestStatus.remove(id);
+        publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("credentials")}, {{QStringLiteral("id"), id}});
+        (*sharedReply)({
+            {QStringLiteral("id"), id},
+            {QStringLiteral("token_set"), true},
+            {QStringLiteral("storage_backend"), vaultBackendRpcName(usedBackend)},
+        });
+    };
+
+    m_core.storeScrobbleCredential(
+        id, chosenBackend, secretVal,
+        [this, id, explicitBackend, chosenBackend, secretVal, finishStore = std::move(finishStore)](ScrobbleSessions::Result result) mutable {
+            if (result != ScrobbleSessions::Result::Ok && !explicitBackend
+                && chosenBackend != ExtensionSecretBackend::SessionMemory) {
+                const ExtensionSecretBackend fallback = m_core.scrobbleSecrets().vaultState().unlocked
+                    ? ExtensionSecretBackend::Passphrase
+                    : ExtensionSecretBackend::SessionMemory;
+                m_core.storeScrobbleCredential(id, fallback, std::move(secretVal),
+                    [fallback, finishStore = std::move(finishStore)](ScrobbleSessions::Result fallbackResult) mutable {
+                        finishStore(fallback, fallbackResult);
+                    });
+                return;
+            }
+            finishStore(chosenBackend, result);
+        });
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleScrobblerTest(const QJsonObject &args)
+{
+    const QString id = args.value(QStringLiteral("id")).toString().trimmed();
+    if (id.isEmpty()) {
+        return makeError(QStringLiteral("scrobbler-test requires \"id\""), QStringLiteral("invalid-request"));
+    }
+    const auto destinations = m_core.scrobbleDestinations();
+    const ScrobbleDestination *dest = destinations.find(id);
+    if (dest == nullptr) {
+        return makeError(QStringLiteral("Unknown scrobbler destination"), QStringLiteral("not-found"));
+    }
+
+    if (dest->type == ScrobbleDestination::Type::LastFm) {
+        const auto [key, secret] = m_core.resolvedLastFmCredentials();
+        if (key.isEmpty() || secret.isEmpty()) {
+            const QString msg = QStringLiteral("Last.fm API key and shared secret are not configured.");
+            m_scrobbleLastErrors.insert(id, msg);
+            return {
+                {QStringLiteral("id"), id},
+                {QStringLiteral("passed"), false},
+                {QStringLiteral("message"), msg},
+            };
+        }
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        if (!reply) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+        }
+        m_core.scrobbleCredentialStatus(id, [this, id, reply = std::move(reply)](ScrobbleSessions::Status st) mutable {
+            const bool ok = st.result == ScrobbleSessions::Result::Ok;
+            const QString username = !st.account.trimmed().isEmpty()
+                ? st.account.trimmed()
+                : m_core.scrobbleSettings().setting(QStringLiteral("lastfm.username")).trimmed();
+            QString msg;
+            if (ok) {
+                msg = username.isEmpty()
+                    ? QStringLiteral("Last.fm credentials are configured.")
+                    : QStringLiteral("Connected as %1").arg(username);
+                m_scrobbleLastErrors.remove(id);
+                m_scrobbleLastTestStatus.insert(id, msg);
+            } else {
+                msg = QStringLiteral("Last.fm is not authenticated. Sign in with Last.fm first.");
+                m_scrobbleLastErrors.insert(id, msg);
+            }
+            publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("test")}, {{QStringLiteral("id"), id}});
+            reply({
+                {QStringLiteral("id"), id},
+                {QStringLiteral("passed"), ok},
+                {QStringLiteral("username"), username},
+                {QStringLiteral("message"), msg},
+            });
+        });
+        return {};
+    }
+
+    if (dest->apiRoot.isEmpty()) {
+        const QString msg = QStringLiteral("Server endpoint URL is required.");
+        m_scrobbleLastErrors.insert(id, msg);
+        return {
+            {QStringLiteral("id"), id},
+            {QStringLiteral("passed"), false},
+            {QStringLiteral("message"), msg},
+        };
+    }
+
+    const auto sessStatus = m_core.m_scrobbleSessions->status(id);
+    const bool hasCredential = sessStatus.backend.has_value() || sessStatus.legacyActive || sessStatus.environmentActive;
+    if (!hasCredential) {
+        const QString msg = QStringLiteral("No token configured for this destination.");
+        m_scrobbleLastErrors.insert(id, msg);
+        return {
+            {QStringLiteral("id"), id},
+            {QStringLiteral("passed"), false},
+            {QStringLiteral("message"), msg},
+        };
+    }
+
+    if (m_core.scrobbleOffline()) {
+        const QString msg = QStringLiteral("Scrobbling is in offline mode. Disable offline mode to test the connection.");
+        return {
+            {QStringLiteral("id"), id},
+            {QStringLiteral("passed"), false},
+            {QStringLiteral("message"), msg},
+        };
+    }
+
+    if (m_core.m_listenBrainzHub == nullptr) {
+        return makeError(QStringLiteral("ListenBrainz service is unavailable"), QStringLiteral("unavailable"));
+    }
+
+    const quint64 reqId = ++m_nextScrobbleTestId;
+    auto conn = std::make_shared<QMetaObject::Connection>();
+    auto timer = new QTimer(this);
+    timer->setSingleShot(true);
+    auto doneFlag = std::make_shared<bool>(false);
+
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply([conn, timer, doneFlag] {
+        *doneFlag = true;
+        QObject::disconnect(*conn);
+        timer->stop();
+        timer->deleteLater();
+    }) : IpcServer::Reply{};
+    if (!reply) {
+        timer->deleteLater();
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+
+    *conn = connect(m_core.m_listenBrainzHub, &ListenBrainzHub::tokenValidated, this,
+                    [this, id, reqId, conn, timer, doneFlag, sharedReply](
+                        const QString &destId, quint64 ansId, const ScrobbleTestResult &result) mutable {
+                        if (*doneFlag || destId != id || ansId != reqId) return;
+                        *doneFlag = true;
+                        QObject::disconnect(*conn);
+                        timer->stop();
+                        timer->deleteLater();
+
+                        bool passed = false;
+                        QString msg;
+                        switch (result.outcome) {
+                        case ScrobbleTestResult::Outcome::Accepted:
+                            passed = true;
+                            msg = result.userName.isEmpty()
+                                ? QStringLiteral("Credential accepted.")
+                                : QStringLiteral("Connected as %1").arg(result.userName);
+                            m_scrobbleLastErrors.remove(id);
+                            m_scrobbleLastTestStatus.insert(id, msg);
+                            if (!result.userName.trimmed().isEmpty()) {
+                                const QString userKey = id == ScrobbleDestinationConfig::listenBrainzId()
+                                    ? QStringLiteral("listenbrainz.username")
+                                    : QStringLiteral("scrobble.destination.%1.username").arg(id);
+                                m_core.scrobbleSettings().setSetting(userKey, result.userName.trimmed());
+                            }
+                            break;
+                        case ScrobbleTestResult::Outcome::Rejected:
+                            msg = QStringLiteral("Token rejected by server.");
+                            m_scrobbleLastErrors.insert(id, msg);
+                            break;
+                        case ScrobbleTestResult::Outcome::StorageUnavailable:
+                            msg = result.error.isEmpty()
+                                ? QStringLiteral("Credential storage is unavailable.")
+                                : result.error;
+                            m_scrobbleLastErrors.insert(id, msg);
+                            break;
+                        case ScrobbleTestResult::Outcome::Unanswered:
+                            msg = result.error.isEmpty()
+                                ? QStringLiteral("No answer from server.")
+                                : result.error;
+                            m_scrobbleLastErrors.insert(id, msg);
+                            break;
+                        }
+                        publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("test")}, {{QStringLiteral("id"), id}});
+                        if (*sharedReply) {
+                            (*sharedReply)({
+                                {QStringLiteral("id"), id},
+                                {QStringLiteral("passed"), passed},
+                                {QStringLiteral("username"), result.userName},
+                                {QStringLiteral("message"), msg},
+                            });
+                        }
+                    });
+
+    connect(timer, &QTimer::timeout, this, [this, id, conn, timer, doneFlag, sharedReply]() mutable {
+        if (*doneFlag) return;
+        *doneFlag = true;
+        QObject::disconnect(*conn);
+        timer->deleteLater();
+        const QString msg = QStringLiteral("Timed out waiting for scrobbler test response.");
+        m_scrobbleLastErrors.insert(id, msg);
+        if (*sharedReply) {
+            (*sharedReply)({
+                {QStringLiteral("id"), id},
+                {QStringLiteral("passed"), false},
+                {QStringLiteral("message"), msg},
+            });
+        }
+    });
+    timer->start(15'000);
+
+    m_core.testScrobbleCredential(id, reqId, dest->apiRoot);
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleScrobblerLastFmAuthBegin(const QJsonObject &args)
+{
+    const auto [apiKey, apiSecret] = m_core.resolvedLastFmCredentials();
+    if (apiKey.isEmpty() || apiSecret.isEmpty()) {
+        const QString msg = QStringLiteral("Last.fm API key and shared secret are not configured.");
+        return {
+            {QStringLiteral("error"), msg},
+            {QStringLiteral("code"), QStringLiteral("not-configured")},
+            {QStringLiteral("message"), msg},
+        };
+    }
+
+    std::optional<ExtensionSecretBackend> explicitBackend;
+    if (args.contains(QStringLiteral("backend")) && !args.value(QStringLiteral("backend")).toString().trimmed().isEmpty()) {
+        explicitBackend = parseVaultBackend(args.value(QStringLiteral("backend")).toString());
+        if (!explicitBackend) {
+            return makeError(QStringLiteral("Invalid credential storage backend; expected keyring, passphrase, or memory"),
+                             QStringLiteral("invalid-request"));
+        }
+    }
+    ExtensionSecretBackend backend = explicitBackend.value_or(
+        m_core.m_extensions != nullptr ? m_core.m_extensions->secretStatus().backend : ExtensionSecretBackend::Keyring);
+    if (!explicitBackend && backend == ExtensionSecretBackend::Passphrase
+        && !m_core.scrobbleSecrets().vaultState().unlocked) {
+        backend = ExtensionSecretBackend::SessionMemory;
+    }
+
+    auto urlConn = std::make_shared<QMetaObject::Connection>();
+    auto failConn = std::make_shared<QMetaObject::Connection>();
+    auto timer = new QTimer(this);
+    timer->setSingleShot(true);
+    auto doneFlag = std::make_shared<bool>(false);
+
+    auto cleanup = [urlConn, failConn, timer] {
+        QObject::disconnect(*urlConn);
+        QObject::disconnect(*failConn);
+        timer->stop();
+        timer->deleteLater();
+    };
+
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferAuthUrlReply([doneFlag, cleanup] {
+        *doneFlag = true;
+        cleanup();
+    }) : IpcServer::Reply{};
+    if (!reply) {
+        timer->deleteLater();
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+
+    *urlConn = connect(&m_core, &AppCore::lastFmAuthenticationUrlReady, this,
+                       [doneFlag, cleanup, sharedReply](const QUrl &url) mutable {
+                           if (*doneFlag) return;
+                           *doneFlag = true;
+                           cleanup();
+                           if (*sharedReply) {
+                               (*sharedReply)({
+                                   {QStringLiteral("url"), url.toString(QUrl::FullyEncoded)},
+                                   {QStringLiteral("message"),
+                                    QStringLiteral("Open the authorization URL in your browser to complete Last.fm sign-in.")},
+                               });
+                           }
+                       });
+
+    *failConn = connect(&m_core, &AppCore::lastFmAuthenticationFailed, this,
+                        [doneFlag, cleanup, sharedReply](const QString &message) mutable {
+                            if (*doneFlag) return;
+                            *doneFlag = true;
+                            cleanup();
+                            if (*sharedReply) {
+                                const QString msg = message.isEmpty()
+                                    ? QStringLiteral("Last.fm authentication failed.")
+                                    : message;
+                                (*sharedReply)({
+                                    {QStringLiteral("error"), msg},
+                                    {QStringLiteral("code"), QStringLiteral("auth-failed")},
+                                    {QStringLiteral("message"), msg},
+                                });
+                            }
+                        });
+
+    connect(timer, &QTimer::timeout, this, [doneFlag, cleanup, sharedReply]() mutable {
+        if (*doneFlag) return;
+        *doneFlag = true;
+        cleanup();
+        if (*sharedReply) {
+            const QString msg = QStringLiteral("Timed out waiting for Last.fm authorization URL.");
+            (*sharedReply)({
+                {QStringLiteral("error"), msg},
+                {QStringLiteral("code"), QStringLiteral("timeout")},
+                {QStringLiteral("message"), msg},
+            });
+        }
+    });
+    timer->start(15'000);
+
+    m_core.startLastFmAuthentication(backend);
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleScrobblerBackfillStart(const QJsonObject &args)
+{
+    const QString service = args.value(QStringLiteral("service")).toString().trimmed().toLower();
+    if (service.isEmpty()) {
+        return makeError(QStringLiteral("scrobbler-backfill-start requires \"service\" (listenbrainz or lastfm)"),
+                         QStringLiteral("invalid-request"));
+    }
+    const QString result = m_core.startBackfill(service);
+    if (result == QLatin1String("unknown-service")) {
+        return makeError(QStringLiteral("Unknown backfill service; expected listenbrainz or lastfm"),
+                         QStringLiteral("invalid-request"));
+    }
+    return {
+        {QStringLiteral("service"), service},
+        {QStringLiteral("result"), result},
+        {QStringLiteral("backfill"), backfillStatusJson()},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleScrobblerBackfillCancel()
+{
+    m_core.cancelBackfill();
+    return {
+        {QStringLiteral("canceled"), true},
+        {QStringLiteral("backfill"), backfillStatusJson()},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleScrobblerBackfillReset(const QJsonObject &args)
+{
+    const QString service = args.value(QStringLiteral("service")).toString().trimmed().toLower();
+    if (service.isEmpty()) {
+        return makeError(QStringLiteral("scrobbler-backfill-reset requires \"service\" (listenbrainz or lastfm)"),
+                         QStringLiteral("invalid-request"));
+    }
+    const QString result = m_core.resetBackfill(service);
+    if (result == QLatin1String("unknown-service")) {
+        return makeError(QStringLiteral("Unknown backfill service; expected listenbrainz or lastfm"),
+                         QStringLiteral("invalid-request"));
+    }
+    if (result == QLatin1String("already-running")) {
+        return makeError(QStringLiteral("Cannot reset while a backfill is running; cancel it first."),
+                         QStringLiteral("busy"));
+    }
+    if (result == QLatin1String("history-unavailable")) {
+        return makeError(QStringLiteral("Listen history store is unavailable."), QStringLiteral("unavailable"));
+    }
+    return {
+        {QStringLiteral("service"), service},
+        {QStringLiteral("result"), result},
+        {QStringLiteral("backfill"), backfillStatusJson()},
+    };
 }
 
 // ============================================================================
@@ -6697,4 +9249,1784 @@ QJsonObject RuntimeIpcV2::handleRadioConfigSet(const QJsonObject &args)
     }
     publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("config")});
     return radioStatusJson();
+}
+
+QJsonObject RuntimeIpcV2::handleRadioProfilesList()
+{
+    const QString activeName = m_core.activeRadioProfile().name;
+    const int exploration = m_core.radioExploration();
+    const int batchSize = m_core.radioBatchSize();
+    const int refillThreshold = m_core.radioRefillThreshold();
+    const QString anchorMode = m_core.radioAnchorMode();
+    const auto specs = TrackScorer::weightSpecs();
+
+    QJsonArray profilesArr;
+    for (const RadioProfile &p : m_core.radioProfiles()) {
+        QJsonObject weightsObj;
+        for (const TrackScorer::WeightSpec &spec : specs) {
+            double val = spec.defaultValue;
+            TrackScorer::weightValue(p.weights, spec.key, &val);
+            weightsObj.insert(spec.key, val);
+        }
+        profilesArr.append(QJsonObject{
+            {QStringLiteral("name"), p.name},
+            {QStringLiteral("active"), p.name == activeName},
+            {QStringLiteral("exploration"), exploration},
+            {QStringLiteral("batch_size"), batchSize},
+            {QStringLiteral("refill_threshold"), refillThreshold},
+            {QStringLiteral("anchor_mode"), anchorMode},
+            {QStringLiteral("created_at"), p.createdAtUtc},
+            {QStringLiteral("modified_at"), p.modifiedAtUtc},
+            {QStringLiteral("weights"), weightsObj},
+        });
+    }
+
+    return {
+        {QStringLiteral("active_profile"), activeName},
+        {QStringLiteral("exploration"), exploration},
+        {QStringLiteral("batch_size"), batchSize},
+        {QStringLiteral("refill_threshold"), refillThreshold},
+        {QStringLiteral("anchor_mode"), anchorMode},
+        {QStringLiteral("adventurous"), m_core.radioAdventurous()},
+        {QStringLiteral("can_undo"), m_core.canUndoRadioProfile()},
+        {QStringLiteral("can_redo"), m_core.canRedoRadioProfile()},
+        {QStringLiteral("profiles"), profilesArr},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleRadioProfileSelect(const QJsonObject &args)
+{
+    const QString name = args.value(QStringLiteral("name")).toString().trimmed();
+    if (name.isEmpty()) {
+        return makeError(QStringLiteral("radio-profile-select requires \"name\""), QStringLiteral("invalid-request"));
+    }
+    if (!m_core.selectRadioProfile(name)) {
+        return makeError(QStringLiteral("Radio profile not found"), QStringLiteral("not-found"));
+    }
+    publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("profile")});
+    return {
+        {QStringLiteral("active_profile"), m_core.activeRadioProfile().name},
+        {QStringLiteral("can_undo"), m_core.canUndoRadioProfile()},
+        {QStringLiteral("can_redo"), m_core.canRedoRadioProfile()},
+        {QStringLiteral("status"), radioStatusJson()},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleRadioProfileUndo()
+{
+    const bool applied = m_core.undoRadioProfile();
+    if (applied) {
+        publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("profile"), QStringLiteral("weights")});
+    }
+    QJsonObject out = rankingConfigJson();
+    out.insert(QStringLiteral("applied"), applied);
+    return out;
+}
+
+QJsonObject RuntimeIpcV2::handleRadioProfileRedo()
+{
+    const bool applied = m_core.redoRadioProfile();
+    if (applied) {
+        publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("profile"), QStringLiteral("weights")});
+    }
+    QJsonObject out = rankingConfigJson();
+    out.insert(QStringLiteral("applied"), applied);
+    return out;
+}
+
+QJsonArray RuntimeIpcV2::collectExclusionsJson() const
+{
+    QJsonArray out;
+    if (m_core.m_database == nullptr) return out;
+
+    QStringList neverRadio = m_core.m_database->flaggedPaths(Database::TrackFlag::NeverRadio).values();
+    std::sort(neverRadio.begin(), neverRadio.end());
+    for (const QString &path : neverRadio) {
+        out.append(QJsonObject{
+            {QStringLiteral("kind"), QStringLiteral("track")},
+            {QStringLiteral("value"), TrackJson::publicPath(path)},
+        });
+    }
+
+    QStringList ignoredGenres = m_core.m_database->ignoredRadioGenres().values();
+    std::sort(ignoredGenres.begin(), ignoredGenres.end());
+    for (const QString &genre : ignoredGenres) {
+        out.append(QJsonObject{
+            {QStringLiteral("kind"), QStringLiteral("genre")},
+            {QStringLiteral("value"), genre},
+        });
+    }
+
+    const Search::RankConfig rankCfg = Search::RankConfig::fromJsonString(
+        m_core.m_database->setting(QStringLiteral("search.ranking")));
+    for (const Search::ExcludeRule &rule : rankCfg.excludes) {
+        out.append(QJsonObject{
+            {QStringLiteral("kind"), rule.scope == Search::ExcludeScope::Path
+                 ? QStringLiteral("path")
+                 : QStringLiteral("any")},
+            {QStringLiteral("value"), rule.glob},
+        });
+    }
+
+    const QJsonArray custom = QJsonDocument::fromJson(
+        m_core.m_database->setting(QStringLiteral("taste.exclusions")).toUtf8()).array();
+    for (const QJsonValue &v : custom) {
+        const QJsonObject obj = v.toObject();
+        const QString kind = obj.value(QStringLiteral("kind")).toString().trimmed().toLower();
+        const QString value = obj.value(QStringLiteral("value")).toString().trimmed();
+        if (!kind.isEmpty() && !value.isEmpty()) {
+            out.append(QJsonObject{
+                {QStringLiteral("kind"), kind},
+                {QStringLiteral("value"), value},
+            });
+        }
+    }
+    return out;
+}
+
+QJsonObject RuntimeIpcV2::handleTasteProfileStatus()
+{
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+
+    struct ArtistAgg {
+        QString name;
+        double score = 0.0;
+        int plays = 0;
+    };
+    struct GenreAgg {
+        QString name;
+        double score = 0.0;
+        int plays = 0;
+    };
+    struct TrackAgg {
+        QString title;
+        QString artist;
+        QString album;
+        QString path;
+        double score = 0.0;
+        int plays = 0;
+    };
+    struct TasteSnapshot {
+        int totalListens = 0;
+        QVector<ArtistAgg> topArtists;
+        QVector<GenreAgg> topGenres;
+        QVector<TrackAgg> topTracks;
+        QStringList coreIgnoredGenres;
+    };
+
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    auto *ctx = new QObject(this);
+    ensureLibraryReader()->read(
+        ctx, 1,
+        [](LibraryReader::Stores &stores) -> TasteSnapshot {
+            TasteSnapshot snap;
+            snap.totalListens = stores.totalListens();
+
+            QHash<QString, Track> trackByPath;
+            QHash<QString, QStringList> genresByPath;
+            QHash<QString, QString> genreAliases;
+
+            if (stores.selectedCatalogue != nullptr) {
+                const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
+                if (core) {
+                    if (const auto gs = core->genreSettings()) {
+                        genreAliases = gs->aliases;
+                        snap.coreIgnoredGenres = gs->ignored.values();
+                    }
+                    if (const auto files = SelectedRadioLibrary::read(*core, stores.library)) {
+                        for (const auto &file : *files) {
+                            trackByPath.insert(file.track.path, file.track);
+                            genresByPath.insert(file.track.path, file.foldedGenres);
+                        }
+                    }
+                }
+            } else {
+                genreAliases = stores.library.genreAliases();
+                const QVector<Track> all = stores.library.allTracks();
+                trackByPath.reserve(all.size());
+                for (const Track &t : all) {
+                    trackByPath.insert(t.path, t);
+                    const QStringList genres = stores.library.genresForTrack(t.path);
+                    if (!genres.isEmpty()) {
+                        genresByPath.insert(t.path, genres);
+                    }
+                }
+            }
+
+            const QHash<QString, ListenHistoryStore::TrackAffinityRow> affinities = stores.history.trackAffinities();
+            const QList<ListenHistoryStore::HistoryRow> listens = stores.historyRows(kMaxCollectionLimit, 0);
+
+            QHash<QString, int> listenCountsByPath;
+            QHash<QString, Track> fallbackTrackByPath;
+            for (const ListenHistoryStore::HistoryRow &row : listens) {
+                const QString key = !row.track.path.isEmpty()
+                    ? row.track.path
+                    : (row.track.artistName + QLatin1Char('\x1f') + row.track.title);
+                ++listenCountsByPath[key];
+                if (!fallbackTrackByPath.contains(key)) {
+                    fallbackTrackByPath.insert(key, row.track);
+                }
+            }
+
+            QSet<QString> allKeys;
+            for (auto it = affinities.cbegin(); it != affinities.cend(); ++it) allKeys.insert(it.key());
+            for (auto it = listenCountsByPath.cbegin(); it != listenCountsByPath.cend(); ++it) allKeys.insert(it.key());
+
+            QHash<QString, ArtistAgg> artistMap;
+            QHash<QString, GenreAgg> genreMap;
+
+            for (const QString &key : allKeys) {
+                const auto aff = affinities.value(key);
+                const int plays = std::max({aff.listenCount, aff.baselineMax, listenCountsByPath.value(key)});
+                if (plays <= 0 && aff.playEvents <= 0) continue;
+
+                Track t = trackByPath.value(key);
+                if (t.path.isEmpty()) t = fallbackTrackByPath.value(key);
+                const QString title = !t.title.isEmpty()
+                    ? t.title
+                    : (!t.filename.isEmpty() ? t.filename : QFileInfo(key).completeBaseName());
+                const QString artist = !t.artistName.isEmpty() ? t.artistName : t.albumArtistName;
+
+                double score = static_cast<double>(plays)
+                    + static_cast<double>(aff.finished) * 0.5
+                    - static_cast<double>(aff.skipped) * 0.25;
+                if (t.effectiveRating0To100 >= 0) {
+                    score += (static_cast<double>(t.effectiveRating0To100) / 100.0) * 1.5;
+                }
+                if (score < 0.0) score = 0.0;
+
+                snap.topTracks.push_back(TrackAgg{
+                    title, artist, t.albumTitle, TrackJson::publicPath(t.path.isEmpty() ? key : t.path), score, plays});
+
+                if (!artist.isEmpty()) {
+                    const QString foldedArtist = artist.toLower();
+                    auto &agg = artistMap[foldedArtist];
+                    if (agg.name.isEmpty()) agg.name = artist;
+                    agg.score += score;
+                    agg.plays += plays;
+                }
+
+                const QStringList trackGenres = genresByPath.value(key);
+                QSet<QString> seenCanon;
+                for (const QString &g : trackGenres) {
+                    const QString canon = GenreTags::canonical(GenreTags::folded(g), genreAliases);
+                    if (canon.isEmpty() || GenreTags::isNonGenre(canon) || seenCanon.contains(canon)) continue;
+                    seenCanon.insert(canon);
+                    auto &gAgg = genreMap[canon];
+                    if (gAgg.name.isEmpty()) gAgg.name = canon;
+                    gAgg.score += score;
+                    gAgg.plays += plays;
+                }
+            }
+
+            // Fallback to library genre counts when no listening history exists yet.
+            if (genreMap.isEmpty()) {
+                for (auto it = genresByPath.cbegin(); it != genresByPath.cend(); ++it) {
+                    QSet<QString> seenCanon;
+                    for (const QString &g : it.value()) {
+                        const QString canon = GenreTags::canonical(GenreTags::folded(g), genreAliases);
+                        if (canon.isEmpty() || GenreTags::isNonGenre(canon) || seenCanon.contains(canon)) continue;
+                        seenCanon.insert(canon);
+                        auto &gAgg = genreMap[canon];
+                        if (gAgg.name.isEmpty()) gAgg.name = canon;
+                        gAgg.score += 1.0;
+                    }
+                }
+            }
+
+            snap.topArtists.reserve(artistMap.size());
+            for (auto it = artistMap.cbegin(); it != artistMap.cend(); ++it) {
+                snap.topArtists.push_back(it.value());
+            }
+            snap.topGenres.reserve(genreMap.size());
+            for (auto it = genreMap.cbegin(); it != genreMap.cend(); ++it) {
+                snap.topGenres.push_back(it.value());
+            }
+
+            std::sort(snap.topArtists.begin(), snap.topArtists.end(), [](const ArtistAgg &a, const ArtistAgg &b) {
+                if (a.score != b.score) return a.score > b.score;
+                if (a.plays != b.plays) return a.plays > b.plays;
+                return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
+            });
+            std::sort(snap.topGenres.begin(), snap.topGenres.end(), [](const GenreAgg &a, const GenreAgg &b) {
+                if (a.score != b.score) return a.score > b.score;
+                if (a.plays != b.plays) return a.plays > b.plays;
+                return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
+            });
+            std::sort(snap.topTracks.begin(), snap.topTracks.end(), [](const TrackAgg &a, const TrackAgg &b) {
+                if (a.score != b.score) return a.score > b.score;
+                if (a.plays != b.plays) return a.plays > b.plays;
+                return a.title.compare(b.title, Qt::CaseInsensitive) < 0;
+            });
+            return snap;
+        },
+        [this, ctx, sharedReply](Async::Result<TasteSnapshot> res) mutable {
+            ctx->deleteLater();
+            if (!*sharedReply) return;
+            if (!res.ok() || !res.value) {
+                (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Taste profile read failed")
+                                                                     : res.error.message));
+                return;
+            }
+            const TasteSnapshot &snap = *res.value;
+            QJsonArray artistsArr;
+            for (const ArtistAgg &a : snap.topArtists) {
+                artistsArr.append(QJsonObject{
+                    {QStringLiteral("name"), a.name},
+                    {QStringLiteral("score"), std::round(a.score * 100.0) / 100.0},
+                    {QStringLiteral("plays"), a.plays},
+                });
+            }
+            QJsonArray genresArr;
+            for (const GenreAgg &g : snap.topGenres) {
+                genresArr.append(QJsonObject{
+                    {QStringLiteral("name"), g.name},
+                    {QStringLiteral("score"), std::round(g.score * 100.0) / 100.0},
+                    {QStringLiteral("plays"), g.plays},
+                });
+            }
+            QJsonArray tracksArr;
+            for (const TrackAgg &t : snap.topTracks) {
+                tracksArr.append(QJsonObject{
+                    {QStringLiteral("title"), t.title},
+                    {QStringLiteral("artist"), t.artist},
+                    {QStringLiteral("album"), t.album},
+                    {QStringLiteral("path"), t.path},
+                    {QStringLiteral("score"), std::round(t.score * 100.0) / 100.0},
+                    {QStringLiteral("plays"), t.plays},
+                });
+            }
+
+            QJsonArray exclusions = collectExclusionsJson();
+            if (m_core.m_selectedHistory && !snap.coreIgnoredGenres.isEmpty()) {
+                QSet<QString> existingGenres;
+                for (const QJsonValue &v : exclusions) {
+                    const QJsonObject obj = v.toObject();
+                    if (obj.value(QStringLiteral("kind")).toString() == QLatin1String("genre")) {
+                        existingGenres.insert(obj.value(QStringLiteral("value")).toString());
+                    }
+                }
+                QStringList sortedCore = snap.coreIgnoredGenres;
+                std::sort(sortedCore.begin(), sortedCore.end());
+                for (const QString &g : sortedCore) {
+                    if (!existingGenres.contains(g)) {
+                        exclusions.append(QJsonObject{
+                            {QStringLiteral("kind"), QStringLiteral("genre")},
+                            {QStringLiteral("value"), g},
+                        });
+                    }
+                }
+            }
+
+            QJsonArray tasteSeeds;
+            QMap<QString, TasteProfile> seeds;
+            QString seedErr;
+            if (TasteProfiles::load(&seeds, &seedErr)) {
+                for (auto it = seeds.cbegin(); it != seeds.cend(); ++it) {
+                    tasteSeeds.append(it.key());
+                }
+            }
+
+            (*sharedReply)({
+                {QStringLiteral("total_listens"), snap.totalListens},
+                {QStringLiteral("top_artists"), artistsArr},
+                {QStringLiteral("top_genres"), genresArr},
+                {QStringLiteral("top_tracks"), tracksArr},
+                {QStringLiteral("exclusions"), exclusions},
+                {QStringLiteral("taste_seeds"), tasteSeeds},
+                {QStringLiteral("active_taste_seed"), m_core.activeTasteSeedName()},
+            });
+        });
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleTasteProfileExclude(const QJsonObject &args)
+{
+    const QString kind = args.value(QStringLiteral("kind")).toString().trimmed().toLower();
+    const QString value = args.value(QStringLiteral("value")).toString().trimmed();
+    const bool remove = args.value(QStringLiteral("remove")).toBool(false);
+    if (kind.isEmpty() || value.isEmpty()) {
+        return makeError(QStringLiteral("taste-profile-exclude requires \"kind\" and \"value\""),
+                         QStringLiteral("invalid-request"));
+    }
+    if (m_core.m_database == nullptr) {
+        return makeError(QStringLiteral("Library database is unavailable"));
+    }
+
+    if (kind == QLatin1String("track")) {
+        if (m_core.m_selectedHistory) {
+            auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+            if (!reply) {
+                if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+                return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+            }
+            auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+            m_core.setTrackFlagForSongAsync(
+                value, QStringLiteral("never_radio"), !remove,
+                [this, kind, value, remove, sharedReply](bool ok, const QStringList &) mutable {
+                    if (!*sharedReply) return;
+                    if (!ok) {
+                        (*sharedReply)(makeError(QStringLiteral("Failed to update track exclusion")));
+                        return;
+                    }
+                    publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("exclusions")});
+                    (*sharedReply)({
+                        {QStringLiteral("kind"), kind},
+                        {QStringLiteral("value"), value},
+                        {QStringLiteral("removed"), remove},
+                        {QStringLiteral("exclusions"), collectExclusionsJson()},
+                    });
+                });
+            return {};
+        }
+        if (!m_core.setTrackFlagForSong(value, QStringLiteral("never_radio"), !remove)) {
+            return makeError(QStringLiteral("Track not found or could not update track exclusion"),
+                             QStringLiteral("not-found"));
+        }
+        publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("exclusions")});
+        return {
+            {QStringLiteral("kind"), kind},
+            {QStringLiteral("value"), value},
+            {QStringLiteral("removed"), remove},
+            {QStringLiteral("exclusions"), collectExclusionsJson()},
+        };
+    }
+
+    if (kind == QLatin1String("genre")) {
+        const QString folded = GenreTags::folded(value);
+        if (folded.isEmpty()) {
+            return makeError(QStringLiteral("Genre name cannot be empty"), QStringLiteral("invalid-request"));
+        }
+        const muzaiten::domain::EditIgnoredRadioGenre edit{folded, !remove, !remove};
+        if (m_core.m_selectedHistory) {
+            auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+            if (!reply) {
+                if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+                return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+            }
+            auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+            m_core.editGenreSettings(
+                edit, this,
+                [this, kind, folded, remove, sharedReply](muzaiten::domain::CoreResult<QString> res) mutable {
+                    if (!*sharedReply) return;
+                    if (!res) {
+                        (*sharedReply)(makeError(QString::fromStdString(res.error().detail)));
+                        return;
+                    }
+                    publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("exclusions")});
+                    publishDomainEvent(QStringLiteral("library"), {QStringLiteral("genres")});
+                    (*sharedReply)({
+                        {QStringLiteral("kind"), kind},
+                        {QStringLiteral("value"), *res},
+                        {QStringLiteral("removed"), remove},
+                        {QStringLiteral("exclusions"), collectExclusionsJson()},
+                    });
+                });
+            return {};
+        }
+        QString err;
+        const QString canonical = GenreCuration::editLegacySettings(*m_core.m_database, edit, err);
+        if (!err.isEmpty()) {
+            return makeError(err);
+        }
+        publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("exclusions")});
+        publishDomainEvent(QStringLiteral("library"), {QStringLiteral("genres")});
+        return {
+            {QStringLiteral("kind"), kind},
+            {QStringLiteral("value"), canonical},
+            {QStringLiteral("removed"), remove},
+            {QStringLiteral("exclusions"), collectExclusionsJson()},
+        };
+    }
+
+    if (kind == QLatin1String("path") || kind == QLatin1String("any")) {
+        Search::RankConfig cfg = Search::RankConfig::fromJsonString(
+            m_core.m_database->setting(QStringLiteral("search.ranking")));
+        const Search::ExcludeScope scope = kind == QLatin1String("path")
+            ? Search::ExcludeScope::Path
+            : Search::ExcludeScope::AnyField;
+        if (remove) {
+            cfg.excludes.removeIf([&](const Search::ExcludeRule &r) {
+                return r.scope == scope && r.glob == value;
+            });
+        } else {
+            const bool exists = std::ranges::any_of(cfg.excludes, [&](const Search::ExcludeRule &r) {
+                return r.scope == scope && r.glob == value;
+            });
+            if (!exists) {
+                cfg.excludes.push_back(Search::ExcludeRule{value, scope});
+            }
+        }
+        if (!m_core.m_database->setSetting(QStringLiteral("search.ranking"), cfg.toJsonString())) {
+            return makeError(m_core.m_database->lastError());
+        }
+        publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("exclusions")});
+        return {
+            {QStringLiteral("kind"), kind},
+            {QStringLiteral("value"), value},
+            {QStringLiteral("removed"), remove},
+            {QStringLiteral("exclusions"), collectExclusionsJson()},
+        };
+    }
+
+    if (kind == QLatin1String("artist") || kind == QLatin1String("pattern") || kind == QLatin1String("album")) {
+        QJsonArray current = QJsonDocument::fromJson(
+            m_core.m_database->setting(QStringLiteral("taste.exclusions")).toUtf8()).array();
+        QJsonArray next;
+        bool exists = false;
+        for (const QJsonValue &v : current) {
+            const QJsonObject obj = v.toObject();
+            const QString k = obj.value(QStringLiteral("kind")).toString().trimmed().toLower();
+            const QString val = obj.value(QStringLiteral("value")).toString().trimmed();
+            if (k.isEmpty() || val.isEmpty()) continue;
+            if (k == kind && val.compare(value, Qt::CaseInsensitive) == 0) {
+                exists = true;
+                if (remove) continue;
+            }
+            next.append(QJsonObject{{QStringLiteral("kind"), k}, {QStringLiteral("value"), val}});
+        }
+        if (!remove && !exists) {
+            next.append(QJsonObject{{QStringLiteral("kind"), kind}, {QStringLiteral("value"), value}});
+        }
+        if (!m_core.m_database->setSetting(
+                QStringLiteral("taste.exclusions"),
+                QString::fromUtf8(QJsonDocument(next).toJson(QJsonDocument::Compact)))) {
+            return makeError(m_core.m_database->lastError());
+        }
+        publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("exclusions")});
+        return {
+            {QStringLiteral("kind"), kind},
+            {QStringLiteral("value"), value},
+            {QStringLiteral("removed"), remove},
+            {QStringLiteral("exclusions"), collectExclusionsJson()},
+        };
+    }
+
+    return makeError(QStringLiteral("taste-profile-exclude \"kind\" must be track, genre, artist, album, path, any, or pattern"),
+                     QStringLiteral("invalid-request"));
+}
+
+QJsonObject RuntimeIpcV2::rankingConfigJson() const
+{
+    const RadioProfile &profile = m_core.activeRadioProfile();
+    const auto specs = TrackScorer::weightSpecs();
+    QJsonArray weightsArr;
+    for (const TrackScorer::WeightSpec &spec : specs) {
+        double currentVal = spec.defaultValue;
+        TrackScorer::weightValue(profile.weights, spec.key, &currentVal);
+        weightsArr.append(QJsonObject{
+            {QStringLiteral("key"), spec.key},
+            {QStringLiteral("label"), spec.label},
+            {QStringLiteral("tooltip"), spec.tooltip},
+            {QStringLiteral("value"), currentVal},
+            {QStringLiteral("min"), spec.minimum},
+            {QStringLiteral("max"), spec.maximum},
+            {QStringLiteral("default_value"), spec.defaultValue},
+            {QStringLiteral("fallback_only"), spec.fallbackOnly},
+        });
+    }
+
+    const Search::RankConfig searchCfg = m_core.m_database != nullptr
+        ? Search::RankConfig::fromJsonString(m_core.m_database->setting(QStringLiteral("search.ranking")))
+        : Search::RankConfig::defaultConfig();
+    const QJsonObject searchJson = searchCfg.toJson();
+
+    return {
+        {QStringLiteral("active_profile"), profile.name},
+        {QStringLiteral("can_undo"), m_core.canUndoRadioProfile()},
+        {QStringLiteral("can_redo"), m_core.canRedoRadioProfile()},
+        {QStringLiteral("weights"), weightsArr},
+        {QStringLiteral("rules"), searchJson.value(QStringLiteral("rules")).toArray()},
+        {QStringLiteral("excludes"), searchJson.value(QStringLiteral("excludes")).toArray()},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleRankingConfigGet()
+{
+    return rankingConfigJson();
+}
+
+QJsonObject RuntimeIpcV2::handleRankingConfigSet(const QJsonObject &args)
+{
+    const bool reset = args.value(QStringLiteral("reset")).toBool(false);
+    if (reset) {
+        m_core.resetActiveRadioProfile();
+        if (m_core.m_database != nullptr) {
+            m_core.m_database->setSetting(QStringLiteral("search.ranking"),
+                                          Search::RankConfig::defaultConfig().toJsonString());
+        }
+    }
+
+    if (args.contains(QStringLiteral("weights"))) {
+        RadioProfile updated = m_core.activeRadioProfile();
+        const auto specs = TrackScorer::weightSpecs();
+        QHash<QString, TrackScorer::WeightSpec> specByKey;
+        for (const auto &s : specs) specByKey.insert(s.key, s);
+
+        const QJsonValue rawWeights = args.value(QStringLiteral("weights"));
+        auto applyEntry = [&](const QString &key, const QJsonValue &val) -> QString {
+            const auto it = specByKey.constFind(key);
+            if (it == specByKey.cend()) {
+                return QStringLiteral("Unknown ranking weight key: %1").arg(key);
+            }
+            if (!val.isDouble()) {
+                return QStringLiteral("Ranking weight \"%1\" must be numeric").arg(key);
+            }
+            const double num = val.toDouble();
+            if (!std::isfinite(num)) {
+                return QStringLiteral("Ranking weight \"%1\" must be finite").arg(key);
+            }
+            const double clamped = std::clamp(num, it->minimum, it->maximum);
+            TrackScorer::setWeightValue(updated.weights, key, clamped);
+            return {};
+        };
+
+        if (rawWeights.isObject()) {
+            const QJsonObject obj = rawWeights.toObject();
+            for (auto it = obj.cbegin(); it != obj.cend(); ++it) {
+                const QString err = applyEntry(it.key(), it.value());
+                if (!err.isEmpty()) return makeError(err, QStringLiteral("invalid-request"));
+            }
+        } else if (rawWeights.isArray()) {
+            for (const QJsonValue &item : rawWeights.toArray()) {
+                const QJsonObject obj = item.toObject();
+                const QString err = applyEntry(obj.value(QStringLiteral("key")).toString(),
+                                               obj.value(QStringLiteral("value")));
+                if (!err.isEmpty()) return makeError(err, QStringLiteral("invalid-request"));
+            }
+        } else {
+            return makeError(QStringLiteral("ranking-config-set \"weights\" must be an object or array"),
+                             QStringLiteral("invalid-request"));
+        }
+
+        m_core.previewActiveRadioProfile(updated);
+        m_core.commitActiveRadioProfilePreview();
+    }
+
+    if (m_core.m_database != nullptr
+        && (args.contains(QStringLiteral("rules")) || args.contains(QStringLiteral("excludes")))) {
+        Search::RankConfig current = Search::RankConfig::fromJsonString(
+            m_core.m_database->setting(QStringLiteral("search.ranking")));
+        QJsonObject merged = current.toJson();
+        if (args.contains(QStringLiteral("rules")) && args.value(QStringLiteral("rules")).isArray()) {
+            merged.insert(QStringLiteral("rules"), args.value(QStringLiteral("rules")).toArray());
+        }
+        if (args.contains(QStringLiteral("excludes")) && args.value(QStringLiteral("excludes")).isArray()) {
+            merged.insert(QStringLiteral("excludes"), args.value(QStringLiteral("excludes")).toArray());
+        }
+        const Search::RankConfig parsed = Search::RankConfig::fromJson(merged);
+        if (!m_core.m_database->setSetting(QStringLiteral("search.ranking"), parsed.toJsonString())) {
+            return makeError(m_core.m_database->lastError());
+        }
+    }
+
+    publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("weights")});
+    return rankingConfigJson();
+}
+
+void RuntimeIpcV2::replyWithGenreCurationStatus(IpcServer::Reply reply)
+{
+    struct GenreSnapshot {
+        QVector<GenreCuration::ReportRow> rows;
+        QHash<QString, QString> aliases;
+        QSet<QString> ignored;
+        int taggedTrackTotal = 0;
+    };
+
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    auto *ctx = new QObject(this);
+    ensureLibraryReader()->read(
+        ctx, 1,
+        [](LibraryReader::Stores &stores) -> GenreSnapshot {
+            GenreSnapshot snap;
+            muzaiten::domain::GenreSettings settings;
+            if (stores.selectedCatalogue != nullptr) {
+                const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
+                if (!core) throw std::runtime_error(core.error().detail);
+                auto current = core->genreSettings();
+                if (!current) throw std::runtime_error(current.error().detail);
+                auto rows = GenreCuration::buildReportRows(*core, stores.library, *current, &snap.taggedTrackTotal);
+                if (!rows) throw std::runtime_error(rows.error().detail);
+                snap.rows = std::move(*rows);
+                settings = std::move(*current);
+            } else {
+                snap.rows = GenreCuration::buildReportRows(stores.library, &snap.taggedTrackTotal);
+                settings = GenreCuration::legacySettings(stores.library);
+            }
+            snap.aliases = std::move(settings.aliases);
+            snap.ignored = std::move(settings.ignored);
+            return snap;
+        },
+        [ctx, sharedReply](Async::Result<GenreSnapshot> res) mutable {
+            ctx->deleteLater();
+            if (!*sharedReply) return;
+            if (!res.ok() || !res.value) {
+                (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Genre curation read failed")
+                                                                     : res.error.message));
+                return;
+            }
+            const GenreSnapshot &snap = *res.value;
+            QJsonArray genresArr;
+            for (const GenreCuration::ReportRow &row : snap.rows) {
+                const QString aliasOf = snap.aliases.value(row.genre);
+                const bool hidden = snap.ignored.contains(row.canonical) || snap.ignored.contains(row.genre);
+                genresArr.append(QJsonObject{
+                    {QStringLiteral("name"), row.genre},
+                    {QStringLiteral("track_count"), row.df},
+                    {QStringLiteral("alias_of"), aliasOf},
+                    {QStringLiteral("canonical"), row.canonical},
+                    {QStringLiteral("hidden"), hidden},
+                    {QStringLiteral("status"), row.status},
+                    {QStringLiteral("idf"), std::round(row.idf * 1000.0) / 1000.0},
+                    {QStringLiteral("sample_artists"), QJsonArray::fromStringList(row.sampleArtists)},
+                    {QStringLiteral("flags"), QJsonArray::fromStringList(row.flags)},
+                });
+            }
+
+            QStringList aliasKeys = snap.aliases.keys();
+            std::sort(aliasKeys.begin(), aliasKeys.end());
+            QJsonArray aliasesArr;
+            for (const QString &from : aliasKeys) {
+                aliasesArr.append(QJsonObject{
+                    {QStringLiteral("from"), from},
+                    {QStringLiteral("to"), snap.aliases.value(from)},
+                });
+            }
+
+            QStringList hiddenList = snap.ignored.values();
+            std::sort(hiddenList.begin(), hiddenList.end());
+            (*sharedReply)({
+                {QStringLiteral("genres"), genresArr},
+                {QStringLiteral("aliases"), aliasesArr},
+                {QStringLiteral("hidden"), QJsonArray::fromStringList(hiddenList)},
+                {QStringLiteral("tagged_track_total"), snap.taggedTrackTotal},
+            });
+        });
+}
+
+QJsonObject RuntimeIpcV2::handleGenreCurationStatus()
+{
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+    replyWithGenreCurationStatus(std::move(reply));
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleGenreCurationSet(const QJsonObject &args)
+{
+    const QString action = args.value(QStringLiteral("action")).toString().trimmed().toLower();
+    const QString genre = args.value(QStringLiteral("genre")).toString().trimmed();
+    const QString target = args.value(QStringLiteral("target")).toString().trimmed();
+
+    if (action != QLatin1String("alias") && action != QLatin1String("unalias")
+        && action != QLatin1String("hide") && action != QLatin1String("unhide")
+        && action != QLatin1String("reset")) {
+        return makeError(QStringLiteral("genre-curation-set \"action\" must be alias, unalias, hide, unhide, or reset"),
+                         QStringLiteral("invalid-request"));
+    }
+
+    QVector<muzaiten::domain::GenreSettingsEdit> edits;
+    if (action == QLatin1String("alias")) {
+        const auto valid = GenreCuration::validateAlias(genre, target);
+        if (!valid.ok()) {
+            return makeError(valid.error, QStringLiteral("invalid-request"));
+        }
+        edits.push_back(muzaiten::domain::EditGenreAlias{valid.aliasFolded, valid.canonicalFolded, {}});
+    } else if (action == QLatin1String("unalias")) {
+        const QString folded = GenreTags::folded(genre);
+        if (folded.isEmpty()) {
+            return makeError(QStringLiteral("genre-curation-set unalias requires \"genre\""),
+                             QStringLiteral("invalid-request"));
+        }
+        edits.push_back(muzaiten::domain::EditGenreAlias{folded, std::nullopt, {}});
+    } else if (action == QLatin1String("hide") || action == QLatin1String("unhide")) {
+        const QString folded = GenreTags::folded(genre);
+        if (folded.isEmpty()) {
+            return makeError(QStringLiteral("genre-curation-set %1 requires \"genre\"").arg(action),
+                             QStringLiteral("invalid-request"));
+        }
+        const bool hide = action == QLatin1String("hide");
+        edits.push_back(muzaiten::domain::EditIgnoredRadioGenre{folded, hide, hide});
+    } else if (action == QLatin1String("reset")) {
+        const QString folded = GenreTags::folded(genre);
+        if (!folded.isEmpty()) {
+            edits.push_back(muzaiten::domain::EditGenreAlias{folded, std::nullopt, {}});
+            edits.push_back(muzaiten::domain::EditIgnoredRadioGenre{folded, false, false});
+        }
+    }
+
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+
+    auto runCoreEdits = [this](QVector<muzaiten::domain::GenreSettingsEdit> pendingEdits, IpcServer::Reply finalReply) mutable {
+        auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(finalReply));
+        auto state = std::make_shared<std::pair<QVector<muzaiten::domain::GenreSettingsEdit>, qsizetype>>(
+            std::move(pendingEdits), 0);
+        auto step = std::make_shared<std::function<void()>>();
+        *step = [this, state, sharedReply, step]() mutable {
+            if (state->second >= state->first.size()) {
+                publishDomainEvent(QStringLiteral("library"), {QStringLiteral("genres")});
+                publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("genres")});
+                if (*sharedReply) replyWithGenreCurationStatus(std::move(*sharedReply));
+                *step = nullptr;
+                return;
+            }
+            const auto edit = state->first.at(state->second++);
+            m_core.editGenreSettings(
+                edit, this,
+                [sharedReply, step](muzaiten::domain::CoreResult<QString> res) mutable {
+                    if (!res) {
+                        if (*sharedReply) (*sharedReply)(makeError(QString::fromStdString(res.error().detail)));
+                        *step = nullptr;
+                        return;
+                    }
+                    (*step)();
+                });
+        };
+        (*step)();
+    };
+
+    if (m_core.m_selectedHistory) {
+        if (action == QLatin1String("reset") && edits.isEmpty()) {
+            auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+            auto *ctx = new QObject(this);
+            ensureLibraryReader()->read(
+                ctx, 1,
+                [](LibraryReader::Stores &stores) -> muzaiten::domain::GenreSettings {
+                    if (stores.selectedCatalogue != nullptr) {
+                        const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
+                        if (!core) throw std::runtime_error(core.error().detail);
+                        auto gs = core->genreSettings();
+                        if (!gs) throw std::runtime_error(gs.error().detail);
+                        return *gs;
+                    }
+                    return GenreCuration::legacySettings(stores.library);
+                },
+                [ctx, sharedReply, runCoreEdits = std::move(runCoreEdits)](
+                    Async::Result<muzaiten::domain::GenreSettings> res) mutable {
+                    ctx->deleteLater();
+                    if (!*sharedReply) return;
+                    if (!res.ok() || !res.value) {
+                        (*sharedReply)(makeError(res.error.message.isEmpty()
+                                                     ? QStringLiteral("Failed to read genre settings")
+                                                     : res.error.message));
+                        return;
+                    }
+                    QVector<muzaiten::domain::GenreSettingsEdit> clearEdits;
+                    for (auto it = res.value->aliases.cbegin(); it != res.value->aliases.cend(); ++it) {
+                        clearEdits.push_back(muzaiten::domain::EditGenreAlias{it.key(), std::nullopt, {}});
+                    }
+                    for (const QString &g : res.value->ignored) {
+                        clearEdits.push_back(muzaiten::domain::EditIgnoredRadioGenre{g, false, false});
+                    }
+                    runCoreEdits(std::move(clearEdits), std::move(*sharedReply));
+                });
+            return {};
+        }
+        runCoreEdits(std::move(edits), std::move(reply));
+        return {};
+    }
+
+    if (m_core.m_database == nullptr) {
+        reply(makeError(QStringLiteral("Library database is unavailable")));
+        return {};
+    }
+    if (action == QLatin1String("reset") && edits.isEmpty()) {
+        const auto current = GenreCuration::legacySettings(*m_core.m_database);
+        for (auto it = current.aliases.cbegin(); it != current.aliases.cend(); ++it) {
+            edits.push_back(muzaiten::domain::EditGenreAlias{it.key(), std::nullopt, {}});
+        }
+        for (const QString &g : current.ignored) {
+            edits.push_back(muzaiten::domain::EditIgnoredRadioGenre{g, false, false});
+        }
+    }
+    for (const auto &edit : edits) {
+        QString err;
+        (void)GenreCuration::editLegacySettings(*m_core.m_database, edit, err);
+        if (!err.isEmpty()) {
+            reply(makeError(err));
+            return {};
+        }
+    }
+    publishDomainEvent(QStringLiteral("library"), {QStringLiteral("genres")});
+    publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("genres")});
+    replyWithGenreCurationStatus(std::move(reply));
+    return {};
+}
+
+// ============================================================================
+// 11. Audio Analysis & Semantic Search
+// ============================================================================
+
+QJsonObject RuntimeIpcV2::handleAnalysisStatus()
+{
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+
+    struct AnalysisSnapshot {
+        FeatureStore::Status fs;
+        qint64 totalTracks = 0;
+        bool storeOpen = false;
+    };
+
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    auto *ctx = new QObject(this);
+    ensureLibraryReader()->read(
+        ctx, 1,
+        [](LibraryReader::Stores &stores) -> AnalysisSnapshot {
+            AnalysisSnapshot snap;
+            snap.storeOpen = stores.features.isOpen();
+            if (snap.storeOpen) {
+                snap.fs = stores.features.status();
+            }
+            if (stores.selectedCatalogue != nullptr) {
+                const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
+                if (core) {
+                    if (const auto files = SelectedRadioLibrary::read(*core, stores.library)) {
+                        snap.totalTracks = static_cast<qint64>(files->size());
+                    }
+                }
+            } else {
+                snap.totalTracks = static_cast<qint64>(stores.library.allTracks().size());
+            }
+            return snap;
+        },
+        [this, ctx, sharedReply](Async::Result<AnalysisSnapshot> res) mutable {
+            ctx->deleteLater();
+            if (!*sharedReply) return;
+            if (!res.ok() || !res.value) {
+                (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Analysis status read failed")
+                                                                     : res.error.message));
+                return;
+            }
+            const AnalysisSnapshot &snap = *res.value;
+            const AnalysisStatus svc = m_core.m_analysisService != nullptr
+                ? m_core.m_analysisService->status()
+                : AnalysisStatus{};
+            const QString binary = AppCore::featuresBinary();
+            const bool available = m_core.m_analysisService != nullptr && !binary.isEmpty();
+
+            QString provider = m_core.m_state != nullptr
+                ? m_core.m_state->setting(QStringLiteral("analysis.semantic.providerPath")).trimmed()
+                : QString{};
+            if (provider.isEmpty() && !snap.fs.embeddingModel.isEmpty()) {
+                provider = snap.fs.embeddingModel;
+            }
+            if (provider.isEmpty() && available) {
+                provider = QStringLiteral("dsp");
+            }
+
+            const qint64 analyzed = std::max<qint64>(0, snap.fs.ok);
+            const qint64 failed = std::max<qint64>(0, snap.fs.failed);
+            const qint64 total = std::max<qint64>(snap.totalTracks, analyzed + failed);
+            const qint64 pending = std::max<qint64>(0, total - analyzed - failed);
+
+            double progress = 0.0;
+            if (svc.running && svc.progress.contains(QStringLiteral("done"))
+                && svc.progress.contains(QStringLiteral("total"))) {
+                const double pDone = svc.progress.value(QStringLiteral("done")).toDouble(0.0);
+                const double pTotal = svc.progress.value(QStringLiteral("total")).toDouble(0.0);
+                if (pTotal > 0.0) progress = std::clamp(pDone / pTotal, 0.0, 1.0);
+            } else if (total > 0) {
+                progress = std::clamp(static_cast<double>(analyzed) / static_cast<double>(total), 0.0, 1.0);
+            }
+
+            QString message;
+            if (svc.running) {
+                message = svc.phase.isEmpty()
+                    ? QStringLiteral("Audio analysis is running.")
+                    : QStringLiteral("Audio analysis running (%1).").arg(svc.phase);
+            } else if (!available) {
+                message = QStringLiteral("Audio analysis helper binary (muzaiten) was not found.");
+            } else if (total == 0) {
+                message = QStringLiteral("No tracks in library to analyze.");
+            } else if (pending == 0) {
+                message = QStringLiteral("All %1 tracks analyzed.").arg(analyzed);
+            } else {
+                message = QStringLiteral("%1 of %2 tracks analyzed (%3 pending).")
+                    .arg(analyzed).arg(total).arg(pending);
+            }
+
+            (*sharedReply)({
+                {QStringLiteral("running"), svc.running},
+                {QStringLiteral("available"), available},
+                {QStringLiteral("provider"), provider},
+                {QStringLiteral("analyzed_tracks"), analyzed},
+                {QStringLiteral("total_tracks"), total},
+                {QStringLiteral("pending_tracks"), pending},
+                {QStringLiteral("failed_tracks"), failed},
+                {QStringLiteral("progress"), std::round(progress * 10000.0) / 10000.0},
+                {QStringLiteral("message"), message},
+                {QStringLiteral("phase"), svc.phase},
+                {QStringLiteral("elapsed_secs"), svc.elapsedSecs},
+                {QStringLiteral("embedded_groups"), snap.fs.embeddedGroups},
+                {QStringLiteral("embedding_model"), snap.fs.embeddingModel},
+                {QStringLiteral("dsp_version"), snap.fs.dspVersion},
+                {QStringLiteral("expected_dsp_version"), snap.fs.expectedDspVersion},
+                {QStringLiteral("index_maintenance_running"), m_core.featureIndexMaintenanceRunning()},
+            });
+        });
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleAnalysisStart(const QJsonObject &args)
+{
+    if (m_core.m_analysisService == nullptr) {
+        return makeError(QStringLiteral("Analysis service is unavailable"), QStringLiteral("unavailable"));
+    }
+    if (m_core.m_analysisService->running()) {
+        return {
+            {QStringLiteral("running"), true},
+            {QStringLiteral("started"), false},
+            {QStringLiteral("message"), QStringLiteral("Audio analysis is already running.")},
+        };
+    }
+    const QString binary = AppCore::featuresBinary();
+    if (binary.isEmpty()) {
+        return makeError(QStringLiteral("Audio analysis helper binary (muzaiten) was not found."),
+                         QStringLiteral("unavailable"));
+    }
+    const int power = std::clamp(args.value(QStringLiteral("power")).toInt(0), 0, 2);
+    const bool force = args.value(QStringLiteral("force")).toBool(false);
+    m_core.m_analysisService->start(binary, power);
+    publishDomainEvent(QStringLiteral("library"), {QStringLiteral("analysis")});
+    return {
+        {QStringLiteral("running"), m_core.m_analysisService->running()},
+        {QStringLiteral("started"), true},
+        {QStringLiteral("force"), force},
+        {QStringLiteral("message"), QStringLiteral("Audio analysis started.")},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleAnalysisCancel()
+{
+    if (m_core.m_analysisService == nullptr) {
+        return {
+            {QStringLiteral("running"), false},
+            {QStringLiteral("cancelled"), false},
+        };
+    }
+    const bool wasRunning = m_core.m_analysisService->running();
+    if (wasRunning) {
+        m_core.m_analysisService->cancel();
+        publishDomainEvent(QStringLiteral("library"), {QStringLiteral("analysis")});
+    }
+    return {
+        {QStringLiteral("running"), m_core.m_analysisService->running()},
+        {QStringLiteral("cancelled"), wasRunning},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleSemanticSearchStatus()
+{
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+
+    struct SemanticSnap {
+        bool storeOpen = false;
+        FeatureStore::Status fs;
+        FeatureStore::SemanticGeneration gen;
+        qint64 totalTracks = 0;
+    };
+
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    auto *ctx = new QObject(this);
+    ensureLibraryReader()->read(
+        ctx, 1,
+        [](LibraryReader::Stores &stores) -> SemanticSnap {
+            SemanticSnap snap;
+            snap.storeOpen = stores.features.isOpen();
+            if (snap.storeOpen) {
+                snap.fs = stores.features.status();
+                snap.gen = stores.features.activeSemanticGeneration();
+            }
+            if (stores.selectedCatalogue != nullptr) {
+                const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
+                if (core) {
+                    if (const auto files = SelectedRadioLibrary::read(*core, stores.library)) {
+                        snap.totalTracks = static_cast<qint64>(files->size());
+                    }
+                }
+            } else {
+                snap.totalTracks = static_cast<qint64>(stores.library.allTracks().size());
+            }
+            return snap;
+        },
+        [this, ctx, sharedReply](Async::Result<SemanticSnap> res) mutable {
+            ctx->deleteLater();
+            if (!*sharedReply) return;
+            if (!res.ok() || !res.value) {
+                (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Semantic search status read failed")
+                                                                     : res.error.message));
+                return;
+            }
+            const SemanticSnap &snap = *res.value;
+            const bool binaryAvailable = !AppCore::featuresBinary().isEmpty();
+            const QString providerPath = m_core.m_state != nullptr
+                ? m_core.m_state->setting(QStringLiteral("analysis.semantic.providerPath")).trimmed()
+                : QString{};
+            const QString model = !snap.gen.model.isEmpty() ? snap.gen.model : snap.fs.embeddingModel;
+            const bool available = binaryAvailable && (!providerPath.isEmpty() || snap.gen.valid());
+            const bool ready = binaryAvailable && snap.storeOpen && snap.fs.embeddedGroups > 0 && snap.gen.valid();
+
+            QString message;
+            if (ready) {
+                message = QStringLiteral("Semantic search ready (%1 indexed groups).").arg(snap.fs.embeddedGroups);
+            } else if (!binaryAvailable) {
+                message = QStringLiteral("Semantic search helper binary (muzaiten) was not found.");
+            } else if (!snap.storeOpen || snap.fs.embeddedGroups <= 0 || !snap.gen.valid()) {
+                message = QStringLiteral("No semantic embeddings are indexed yet. Run audio analysis with a semantic provider first.");
+            } else {
+                message = QStringLiteral("Semantic search is unavailable.");
+            }
+
+            (*sharedReply)({
+                {QStringLiteral("available"), available},
+                {QStringLiteral("ready"), ready},
+                {QStringLiteral("indexed_tracks"), snap.fs.embeddedGroups},
+                {QStringLiteral("total_tracks"), snap.totalTracks},
+                {QStringLiteral("model"), model},
+                {QStringLiteral("message"), message},
+            });
+        });
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleSemanticSearchQuery(const QJsonObject &args)
+{
+    const QString query = args.value(QStringLiteral("query")).toString().trimmed();
+    if (query.isEmpty()) {
+        return makeError(QStringLiteral("semantic-search-query requires a non-empty \"query\""),
+                         QStringLiteral("invalid-request"));
+    }
+    const int limit = parseClampedInt(args, QStringLiteral("limit"), 0, 0, kMaxCollectionLimit);
+
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+
+    struct SemanticQueryPrecheck {
+        bool ready = false;
+        FeatureStore::SemanticGeneration gen;
+        QString reason;
+    };
+
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    auto *ctx = new QObject(this);
+    ensureLibraryReader()->read(
+        ctx, 1,
+        [](LibraryReader::Stores &stores) -> SemanticQueryPrecheck {
+            SemanticQueryPrecheck pre;
+            if (!stores.features.isOpen()) {
+                pre.reason = QStringLiteral("Feature store is not open. Run audio analysis first.");
+                return pre;
+            }
+            const auto st = stores.features.status();
+            const auto gen = stores.features.activeSemanticGeneration();
+            if (st.embeddedGroups <= 0 || !gen.valid()) {
+                pre.reason = QStringLiteral("Semantic search embeddings are not available. Run audio analysis with a semantic provider first.");
+                return pre;
+            }
+            pre.ready = true;
+            pre.gen = gen;
+            return pre;
+        },
+        [this, ctx, query, limit, sharedReply](Async::Result<SemanticQueryPrecheck> preRes) mutable {
+            ctx->deleteLater();
+            if (!*sharedReply) return;
+            if (!preRes.ok() || !preRes.value) {
+                const QString msg = preRes.error.message.isEmpty()
+                    ? QStringLiteral("Semantic search read failed")
+                    : preRes.error.message;
+                (*sharedReply)({
+                    {QStringLiteral("error"), msg},
+                    {QStringLiteral("code"), QStringLiteral("unavailable")},
+                    {QStringLiteral("message"), msg},
+                });
+                return;
+            }
+            if (!preRes.value->ready) {
+                const QString msg = preRes.value->reason;
+                (*sharedReply)({
+                    {QStringLiteral("error"), msg},
+                    {QStringLiteral("code"), QStringLiteral("unavailable")},
+                    {QStringLiteral("message"), msg},
+                });
+                return;
+            }
+
+            const FeatureStore::SemanticGeneration gen = preRes.value->gen;
+            const StoreFile settingsFile = m_core.m_stores.settings(false);
+            const QString featuresPath = m_core.featuresPath();
+            QPointer<RuntimeIpcV2> self(this);
+
+            (void)QtConcurrent::run([self, query, limit, gen, settingsFile, featuresPath, sharedReply]() mutable {
+                QVector<float> queryVec;
+                QueryVectorCache::Identity cacheId;
+                cacheId.capability = gen.capability;
+                cacheId.model = gen.model;
+                cacheId.checkpointSha256 = gen.checkpointSha256;
+                cacheId.featureRevision = gen.featureRevision;
+                cacheId.vectorDimension = gen.vectorDimension;
+
+                QueryVectorCache cache(QueryVectorCache::defaultPath());
+                if (cache.isOpen() && cacheId.valid()) {
+                    queryVec = cache.lookup(cacheId, query);
+                }
+
+                QString embedErr;
+                if (queryVec.isEmpty()) {
+                    const auto emb = QueryEmbedding::viaFeatures(query, settingsFile, featuresPath, 15000);
+                    if (!emb.ok()) {
+                        embedErr = emb.error.isEmpty()
+                            ? QStringLiteral("Semantic query embedding provider is unavailable.")
+                            : emb.error;
+                    } else {
+                        queryVec = emb.vector;
+                        if (cache.isOpen() && cacheId.valid()) {
+                            cache.store(cacheId, query, queryVec);
+                        }
+                    }
+                }
+
+                if (self.isNull()) return;
+                QMetaObject::invokeMethod(
+                    self.data(),
+                    [self, query, limit, queryVec = std::move(queryVec), embedErr, sharedReply]() mutable {
+                        if (self.isNull() || !*sharedReply) return;
+                        if (!embedErr.isEmpty() || queryVec.isEmpty()) {
+                            const QString msg = embedErr.isEmpty()
+                                ? QStringLiteral("Semantic query embedding provider is unavailable.")
+                                : embedErr;
+                            (*sharedReply)({
+                                {QStringLiteral("error"), msg},
+                                {QStringLiteral("code"), QStringLiteral("unavailable")},
+                                {QStringLiteral("message"), msg},
+                            });
+                            return;
+                        }
+
+                        struct RankedTrack {
+                            double score = 0.0;
+                            qint64 groupId = -1;
+                            Track track;
+                        };
+                        auto *rankCtx = new QObject(self.data());
+                        const int rankLimit = limit > 0 ? limit : kMaxCollectionLimit;
+                        self->ensureLibraryReader()->read(
+                            rankCtx, 1,
+                            [queryVec = std::move(queryVec), rankLimit](LibraryReader::Stores &stores) -> QVector<RankedTrack> {
+                                QVector<FeatureStore::SemanticRankMatch> matches =
+                                    stores.features.rankSemantic(queryVec, rankLimit);
+                                if (matches.isEmpty()) {
+                                    // Fallback brute-force cosine similarity across all embedded groups.
+                                    const QVector<qint64> groupIds = stores.features.contentGroupIds(1);
+                                    QList<qint64> groupList(groupIds.cbegin(), groupIds.cend());
+                                    const QHash<qint64, QVector<float>> embs = stores.features.embeddingsForGroups(groupList);
+                                    for (auto it = embs.cbegin(); it != embs.cend(); ++it) {
+                                        const double sim = cosineSimilarity(queryVec, it.value());
+                                        if (std::isfinite(sim)) {
+                                            matches.push_back({it.key(), sim});
+                                        }
+                                    }
+                                    std::sort(matches.begin(), matches.end(),
+                                              [](const auto &a, const auto &b) { return a.score > b.score; });
+                                    if (matches.size() > rankLimit) matches.resize(rankLimit);
+                                }
+
+                                QHash<QString, Track> coreTracksByPath;
+                                if (stores.selectedCatalogue != nullptr) {
+                                    const auto core = muzaiten::domain::CoreStore::open(*stores.selectedCatalogue);
+                                    if (core) {
+                                        if (const auto files = SelectedRadioLibrary::read(*core, stores.library)) {
+                                            for (const auto &f : *files) {
+                                                coreTracksByPath.insert(f.track.path, f.track);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                QVector<RankedTrack> results;
+                                results.reserve(matches.size());
+                                for (const auto &m : matches) {
+                                    const QStringList paths = stores.features.pathsInGroup(m.groupId);
+                                    if (paths.isEmpty()) continue;
+                                    Track resolved;
+                                    if (stores.selectedCatalogue != nullptr) {
+                                        for (const QString &p : paths) {
+                                            auto it = coreTracksByPath.constFind(p);
+                                            if (it != coreTracksByPath.cend()) {
+                                                resolved = it.value();
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        const QVector<Track> candidates = stores.library.tracksForPaths(paths);
+                                        for (const Track &t : candidates) {
+                                            if (!t.path.isEmpty()) {
+                                                resolved = t;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (!resolved.path.isEmpty()) {
+                                        results.push_back({m.score, m.groupId, std::move(resolved)});
+                                    }
+                                }
+                                return results;
+                            },
+                            [self, rankCtx, query, limit, sharedReply](Async::Result<QVector<RankedTrack>> rankRes) mutable {
+                                rankCtx->deleteLater();
+                                if (self.isNull() || !*sharedReply) return;
+                                if (!rankRes.ok() || !rankRes.value) {
+                                    (*sharedReply)(makeError(rankRes.error.message.isEmpty()
+                                                                 ? QStringLiteral("Semantic search ranking failed")
+                                                                 : rankRes.error.message));
+                                    return;
+                                }
+                                QJsonArray arr;
+                                for (const RankedTrack &item : *rankRes.value) {
+                                    arr.append(QJsonObject{
+                                        {QStringLiteral("score"), std::round(item.score * 10000.0) / 10000.0},
+                                        {QStringLiteral("group_id"), item.groupId},
+                                        {QStringLiteral("track"), self->serializeTrack(item.track)},
+                                    });
+                                }
+                                (*sharedReply)({
+                                    {QStringLiteral("query"), query},
+                                    {QStringLiteral("limit"), limit},
+                                    {QStringLiteral("total_count"), static_cast<int>(arr.size())},
+                                    {QStringLiteral("results"), arr},
+                                });
+                            });
+                    },
+                    Qt::QueuedConnection);
+            });
+        });
+    return {};
+}
+
+// ============================================================================
+// 12. Checkpoints, Recovery Folder, Legacy Adoption
+// ============================================================================
+
+void RuntimeIpcV2::replyWithCheckpointsList(const QString &folderOverride, IpcServer::Reply reply)
+{
+    QJsonObject recoveryStatus;
+    QString folder = folderOverride.trimmed();
+    if (m_core.m_recoveryFolder != nullptr) {
+        recoveryStatus = m_core.m_recoveryFolder->status();
+        if (folder.isEmpty()) {
+            folder = recoveryStatus.value(QStringLiteral("folder")).toString();
+        }
+    }
+    if (folder.isEmpty() && m_core.m_database != nullptr) {
+        folder = m_core.m_database->setting(QStringLiteral("recovery.folder")).trimmed();
+    }
+
+    if (folder.isEmpty() || !QFileInfo(folder).isDir()) {
+        QJsonObject out{
+            {QStringLiteral("recovery_folder"), folder},
+            {QStringLiteral("checkpoints"), QJsonArray{}},
+        };
+        if (!recoveryStatus.isEmpty()) out.insert(QStringLiteral("recovery_status"), recoveryStatus);
+        reply(out);
+        return;
+    }
+
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    QPointer<RuntimeIpcV2> self(this);
+    (void)QtConcurrent::run([self, folder, recoveryStatus, sharedReply]() mutable {
+        QJsonArray checkpointsArr;
+        QString discoveryError;
+        const std::filesystem::path fsFolder = std::filesystem::path(QFile::encodeName(folder).constData());
+        const qint64 dirSize = checkpointDirSizeBytes(folder);
+        const auto scan = muzaiten::domain::discoverCheckpoints(
+            fsFolder, {}, {}, muzaiten::domain::CheckpointDiscovery::IncludeEarlier);
+        if (!scan) {
+            discoveryError = QString::fromStdString(scan.error().detail);
+        } else {
+            for (const auto &lineage : scan->lineages) {
+                for (const auto &point : lineage.points) {
+                    const QString installation = QString::fromStdString(point.manifest.lineage.installation);
+                    const QString coreOrigin = QString::fromStdString(point.manifest.lineage.coreOrigin);
+                    const QString historyOrigin = QString::fromStdString(point.manifest.lineage.historyOrigin);
+                    QString generation;
+                    QString digestHex;
+                    if (!point.manifest.segments.empty()) {
+                        const auto &tip = point.manifest.segments.back();
+                        generation = QString::fromStdString(tip.generation);
+                        digestHex = checkpointDigestHex(tip);
+                    }
+                    const QString id = QStringLiteral("%1:%2:%3")
+                        .arg(installation, generation, digestHex.left(16));
+                    const qint64 createdAt = static_cast<qint64>(
+                        (point.manifest.completedAtMs > 0 ? point.manifest.completedAtMs : point.manifest.capturedAtMs) / 1000);
+                    const QString kind = checkpointKindName(point.kind);
+                    const QString timeLabel = createdAt > 0
+                        ? QDateTime::fromSecsSinceEpoch(createdAt, QTimeZone::utc()).toString(QStringLiteral("yyyy-MM-dd HH:mm 'UTC'"))
+                        : QStringLiteral("unknown time");
+                    const QString label = QStringLiteral("%1 checkpoint (%2)").arg(kind, timeLabel);
+
+                    checkpointsArr.append(QJsonObject{
+                        {QStringLiteral("id"), id},
+                        {QStringLiteral("label"), label},
+                        {QStringLiteral("kind"), kind},
+                        {QStringLiteral("created_at"), createdAt},
+                        {QStringLiteral("path"), folder},
+                        {QStringLiteral("track_count"), 0},
+                        {QStringLiteral("playlist_count"), 0},
+                        {QStringLiteral("size_bytes"), dirSize},
+                        {QStringLiteral("generation"), generation},
+                        {QStringLiteral("digest"), digestHex},
+                        {QStringLiteral("segment_count"), static_cast<int>(point.manifest.segments.size())},
+                        {QStringLiteral("lineage"), QJsonObject{
+                            {QStringLiteral("installation"), installation},
+                            {QStringLiteral("core_origin"), coreOrigin},
+                            {QStringLiteral("history_origin"), historyOrigin},
+                        }},
+                    });
+                }
+            }
+        }
+
+        if (self.isNull()) return;
+        QMetaObject::invokeMethod(
+            self.data(),
+            [folder, recoveryStatus, checkpointsArr = std::move(checkpointsArr), discoveryError, sharedReply]() mutable {
+                if (!*sharedReply) return;
+                QJsonObject out{
+                    {QStringLiteral("recovery_folder"), folder},
+                    {QStringLiteral("checkpoints"), checkpointsArr},
+                };
+                if (!recoveryStatus.isEmpty()) out.insert(QStringLiteral("recovery_status"), recoveryStatus);
+                if (!discoveryError.isEmpty()) out.insert(QStringLiteral("message"), discoveryError);
+                (*sharedReply)(out);
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+QJsonObject RuntimeIpcV2::handleCheckpointsList(const QJsonObject &args)
+{
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+    const QString overridePath = args.value(QStringLiteral("path")).toString().trimmed();
+    replyWithCheckpointsList(overridePath, std::move(reply));
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleCheckpointRestore(const QJsonObject &args)
+{
+    const QString id = args.value(QStringLiteral("id")).toString().trimmed();
+    QString folder = args.value(QStringLiteral("path")).toString().trimmed();
+    const QString destination = args.value(QStringLiteral("destination")).toString().trimmed();
+    const bool acceptPrefix = args.value(QStringLiteral("accept_prefix")).toBool(false);
+
+    if (folder.isEmpty() && m_core.m_recoveryFolder != nullptr) {
+        folder = m_core.m_recoveryFolder->status().value(QStringLiteral("folder")).toString();
+    }
+    if (folder.isEmpty() && m_core.m_database != nullptr) {
+        folder = m_core.m_database->setting(QStringLiteral("recovery.folder")).trimmed();
+    }
+    if (id.isEmpty()) {
+        return makeError(QStringLiteral("checkpoint-restore requires \"id\""), QStringLiteral("invalid-request"));
+    }
+    if (folder.isEmpty() || !QFileInfo(folder).isDir()) {
+        return makeError(QStringLiteral("Recovery checkpoint folder is not configured or does not exist"),
+                         QStringLiteral("not-found"));
+    }
+
+    const AppPaths::Profile activeProfile = m_core.m_stores.profile();
+    if (!destination.isEmpty()) {
+        const std::filesystem::path destFs(QFile::encodeName(destination).constData());
+        if (pathOverlapsProfile(destFs, activeProfile)) {
+            return makeError(QStringLiteral("Restore destination cannot overlap the active runtime profile directory"),
+                             QStringLiteral("invalid-request"));
+        }
+    }
+
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    QPointer<RuntimeIpcV2> self(this);
+    (void)QtConcurrent::run([self, id, folder, destination, acceptPrefix, sharedReply]() mutable {
+        const std::filesystem::path sourceFs(QFile::encodeName(folder).constData());
+        const auto scan = muzaiten::domain::discoverCheckpoints(
+            sourceFs, {}, {}, muzaiten::domain::CheckpointDiscovery::IncludeEarlier);
+        QJsonObject out;
+        if (!scan) {
+            out = makeError(QString::fromStdString(scan.error().detail), QStringLiteral("unavailable"));
+        } else {
+            std::optional<muzaiten::domain::CheckpointRecoveryPoint> matched;
+            for (const auto &lineage : scan->lineages) {
+                for (const auto &point : lineage.points) {
+                    if (point.manifest.segments.empty()) continue;
+                    const auto &tip = point.manifest.segments.back();
+                    const QString installation = QString::fromStdString(point.manifest.lineage.installation);
+                    const QString generation = QString::fromStdString(tip.generation);
+                    const QString digestHex = checkpointDigestHex(tip);
+                    const QString compositeId = QStringLiteral("%1:%2:%3").arg(installation, generation, digestHex.left(16));
+                    if (id == compositeId || id == digestHex || id == generation
+                        || (id == QLatin1String("latest") && point.kind == muzaiten::domain::CheckpointPointKind::Current)) {
+                        matched = point;
+                        break;
+                    }
+                }
+                if (matched) break;
+            }
+            if (!matched) {
+                out = makeError(QStringLiteral("Checkpoint \"%1\" was not found in recovery folder").arg(id),
+                                QStringLiteral("not-found"));
+            } else {
+                const auto &tip = matched->manifest.segments.back();
+                const auto inspected = muzaiten::domain::inspectCheckpoint(
+                    sourceFs, matched->manifest.lineage, tip);
+                if (!inspected) {
+                    out = makeError(QString::fromStdString(inspected.error().detail), QStringLiteral("corrupt"));
+                } else if (!destination.isEmpty()) {
+                    muzaiten::domain::RestoreCheckpoint cmd;
+                    cmd.source = sourceFs;
+                    cmd.destination = std::filesystem::path(QFile::encodeName(destination).constData());
+                    cmd.lineage = inspected->manifest.lineage;
+                    cmd.point = tip;
+                    cmd.operation = muzaiten::musicdata::TypeId::mint("op").format();
+                    cmd.listener = !inspected->manifest.localListener.empty()
+                        ? inspected->manifest.localListener
+                        : muzaiten::musicdata::TypeId::mint("lis").format();
+                    cmd.acceptPrefix = acceptPrefix;
+                    const auto restored = muzaiten::domain::restoreCheckpoint(cmd);
+                    if (!restored) {
+                        out = makeError(QString::fromStdString(restored.error().detail));
+                    } else {
+                        out = {
+                            {QStringLiteral("restored"), true},
+                            {QStringLiteral("verified"), true},
+                            {QStringLiteral("id"), id},
+                            {QStringLiteral("destination"), destination},
+                            {QStringLiteral("operation"), QString::fromStdString(restored->operation)},
+                            {QStringLiteral("message"), QStringLiteral("Checkpoint restored to destination directory.")},
+                        };
+                    }
+                } else {
+                    out = {
+                        {QStringLiteral("restored"), false},
+                        {QStringLiteral("verified"), true},
+                        {QStringLiteral("requires_offline_restore"), true},
+                        {QStringLiteral("id"), id},
+                        {QStringLiteral("path"), folder},
+                        {QStringLiteral("message"),
+                         QStringLiteral("Checkpoint verified. In-place restore requires stopping the active runtime or supplying a separate \"destination\" directory.")},
+                    };
+                }
+            }
+        }
+
+        if (self.isNull()) return;
+        QMetaObject::invokeMethod(
+            self.data(),
+            [out = std::move(out), sharedReply]() mutable {
+                if (*sharedReply) (*sharedReply)(out);
+            },
+            Qt::QueuedConnection);
+    });
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleRecoveryFolderSet(const QJsonObject &args)
+{
+    const QString path = args.value(QStringLiteral("path")).toString().trimmed();
+    const bool decline = args.value(QStringLiteral("decline")).toBool(false);
+
+    if (m_core.m_recoveryFolder != nullptr) {
+        const QString err = (decline || path.isEmpty())
+            ? m_core.m_recoveryFolder->decline()
+            : m_core.m_recoveryFolder->choose(path);
+        if (!err.isEmpty()) {
+            return makeError(err, QStringLiteral("invalid-request"));
+        }
+        publishDomainEvent(QStringLiteral("library"), {QStringLiteral("recovery_folder")});
+        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+        if (!reply) {
+            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+            return {
+                {QStringLiteral("recovery_folder"), m_core.m_recoveryFolder->status().value(QStringLiteral("folder")).toString()},
+                {QStringLiteral("checkpoints"), QJsonArray{}},
+            };
+        }
+        replyWithCheckpointsList({}, std::move(reply));
+        return {};
+    }
+
+    if (m_core.m_database == nullptr) {
+        return makeError(QStringLiteral("Library database is unavailable"));
+    }
+    if (decline || path.isEmpty()) {
+        m_core.m_database->removeSetting(QStringLiteral("recovery.folder"));
+    } else {
+        const QString cleaned = cleanDirPath(path);
+        const QFileInfo fi(cleaned);
+        if (!fi.exists() || !fi.isDir()) {
+            return makeError(QStringLiteral("Recovery folder does not exist or is not a directory"),
+                             QStringLiteral("invalid-request"));
+        }
+        const std::filesystem::path fsPath(QFile::encodeName(cleaned).constData());
+        if (pathOverlapsProfile(fsPath, m_core.m_stores.profile())) {
+            return makeError(QStringLiteral("Choose a recovery folder outside application data, cache, state, and configuration."),
+                             QStringLiteral("invalid-request"));
+        }
+        if (!m_core.m_database->setSetting(QStringLiteral("recovery.folder"), cleaned)) {
+            return makeError(m_core.m_database->lastError());
+        }
+    }
+    publishDomainEvent(QStringLiteral("library"), {QStringLiteral("recovery_folder")});
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return {
+            {QStringLiteral("recovery_folder"), m_core.m_database->setting(QStringLiteral("recovery.folder"))},
+            {QStringLiteral("checkpoints"), QJsonArray{}},
+        };
+    }
+    replyWithCheckpointsList({}, std::move(reply));
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleLegacyAdoptionStatus()
+{
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+
+    const AppPaths::Profile profile = m_core.m_stores.profile();
+    const QString legacyLibPath = QDir(profile.data).filePath(QStringLiteral("library.sqlite"));
+    const bool legacyDetected = QFileInfo::exists(legacyLibPath);
+    const bool adopted = bool(m_core.m_selectedHistory);
+    const bool legacyBridge = m_core.m_stores.legacyBridge();
+    const bool interrupted = StoreGeneration::interruptedLegacyAdoption(profile);
+    const bool reconcileIdle = m_core.legacyIdentityReconciliationIdle();
+
+    struct AdoptionCounts {
+        int trackCount = 0;
+        int playlistCount = 0;
+    };
+
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    auto *ctx = new QObject(this);
+    ensureLibraryReader()->read(
+        ctx, 1,
+        [](LibraryReader::Stores &stores) -> AdoptionCounts {
+            AdoptionCounts c;
+            c.trackCount = static_cast<int>(stores.library.allTracks().size());
+            c.playlistCount = static_cast<int>(stores.playlists.playlists().size());
+            return c;
+        },
+        [ctx, legacyDetected, legacyLibPath, adopted, legacyBridge, interrupted, reconcileIdle, sharedReply](
+            Async::Result<AdoptionCounts> res) mutable {
+            ctx->deleteLater();
+            if (!*sharedReply) return;
+            const int tracks = (res.ok() && res.value) ? res.value->trackCount : 0;
+            const int playlists = (res.ok() && res.value) ? res.value->playlistCount : 0;
+
+            QString message;
+            if (interrupted) {
+                message = QStringLiteral("An earlier legacy adoption was interrupted and needs offline recovery.");
+            } else if (adopted && legacyBridge) {
+                message = reconcileIdle
+                    ? QStringLiteral("Legacy library is adopted into the active Core store.")
+                    : QStringLiteral("Legacy library is adopted; background identity reconciliation is running.");
+            } else if (adopted) {
+                message = QStringLiteral("Core store is active.");
+            } else if (legacyDetected) {
+                message = QStringLiteral("Legacy SQLite library detected (%1 tracks, %2 playlists).")
+                    .arg(tracks).arg(playlists);
+            } else {
+                message = QStringLiteral("No legacy SQLite library detected.");
+            }
+
+            (*sharedReply)({
+                {QStringLiteral("legacy_detected"), legacyDetected},
+                {QStringLiteral("legacy_path"), legacyDetected ? legacyLibPath : QString{}},
+                {QStringLiteral("adopted"), adopted},
+                {QStringLiteral("legacy_bridge"), legacyBridge},
+                {QStringLiteral("interrupted"), interrupted},
+                {QStringLiteral("reconciliation_idle"), reconcileIdle},
+                {QStringLiteral("track_count"), tracks},
+                {QStringLiteral("playlist_count"), playlists},
+                {QStringLiteral("message"), message},
+            });
+        });
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleLegacyAdoptionRun(const QJsonObject &args)
+{
+    const QString requestedPath = args.value(QStringLiteral("path")).toString().trimmed();
+    const bool adoptRatings = args.value(QStringLiteral("adopt_ratings")).toBool(true);
+    const bool adoptPlaylists = args.value(QStringLiteral("adopt_playlists")).toBool(true);
+
+    if (!requestedPath.isEmpty() && !QFileInfo::exists(requestedPath)) {
+        return makeError(QStringLiteral("Requested legacy library path does not exist"), QStringLiteral("not-found"));
+    }
+
+    if (m_core.m_selectedHistory) {
+        if (m_core.m_stores.legacyBridge()) {
+            m_core.scheduleLegacyIdentityReconciliation();
+            return {
+                {QStringLiteral("adopted"), true},
+                {QStringLiteral("reconciliation_scheduled"), true},
+                {QStringLiteral("adopt_ratings"), adoptRatings},
+                {QStringLiteral("adopt_playlists"), adoptPlaylists},
+                {QStringLiteral("message"),
+                 QStringLiteral("Legacy library is already adopted; identity reconciliation has been scheduled.")},
+            };
+        }
+        return {
+            {QStringLiteral("adopted"), true},
+            {QStringLiteral("reconciliation_scheduled"), false},
+            {QStringLiteral("adopt_ratings"), adoptRatings},
+            {QStringLiteral("adopt_playlists"), adoptPlaylists},
+            {QStringLiteral("message"), QStringLiteral("Core store is already active.")},
+        };
+    }
+
+    const QString legacyLibPath = !requestedPath.isEmpty()
+        ? requestedPath
+        : QDir(m_core.m_stores.profile().data).filePath(QStringLiteral("library.sqlite"));
+    return {
+        {QStringLiteral("adopted"), false},
+        {QStringLiteral("requires_offline_adoption"), true},
+        {QStringLiteral("legacy_path"), QFileInfo::exists(legacyLibPath) ? legacyLibPath : QString{}},
+        {QStringLiteral("adopt_ratings"), adoptRatings},
+        {QStringLiteral("adopt_playlists"), adoptPlaylists},
+        {QStringLiteral("message"),
+         QStringLiteral("Legacy adoption must run before opening the legacy stores. Restart with Core store adoption enabled.")},
+    };
 }

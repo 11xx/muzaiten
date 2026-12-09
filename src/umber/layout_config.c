@@ -113,6 +113,11 @@ void mzt_layout_apply_preset(mzt_layout_config *cfg, mzt_preset preset) {
     cfg->playlists_split_mins[1] = MZT_SPLIT_PL_MIN_TABLE;
 
     set_default_tabs(cfg);
+    cfg->show_tracks_pane = true;
+    cfg->panel_order[0] = 0;
+    cfg->panel_order[1] = 1;
+    cfg->panel_order[2] = 2;
+    cfg->panel_order[3] = 3;
 
     cfg->library_explorer_mode = false;
     cfg->artists_row_height = 18;

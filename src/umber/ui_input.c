@@ -946,6 +946,9 @@ bool mzt_ui_handle_wheel(mzt_ui *ui, float mx, float my, float wheel_y,
         return false;
     }
     if (ui->active_sheet != MZT_SHEET_NONE) return false;
+    if (ui->dlg.active != MZT_DLG_NONE) {
+        return mzt_dialogs_handle_wheel(ui, mx, my, wheel_y, is_precise);
+    }
     if (ui->active_modal == MZT_MODAL_ADD_TO_PLAYLIST &&
         mzt_point_in_popup(mx, my, &ui->popup_add_pl_list_rect)) {
         ui->add_pl_scroll_y += step_px;
@@ -1438,7 +1441,7 @@ static void open_track_ctx_menu(mzt_ui *ui, float mx, float my,
     mzt_ctx_menu_add_item(ui, "Dislike", NULL, CTX_TRACK_DISLIKE, 0, NULL);
     mzt_ctx_menu_add_sep(ui);
     mzt_ctx_menu_add_item(ui, "Copy path", NULL, CTX_TRACK_COPY_PATH, 0, NULL);
-    mzt_ctx_menu_add_item(ui, "Properties", NULL, CTX_TRACK_PROPERTIES, 0, NULL);
+    mzt_ctx_menu_add_item(ui, "Properties...", "Alt+Enter", CTX_TRACK_PROPERTIES, 0, NULL);
 }
 
 static void open_queue_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_visible_row_meta *rm) {
@@ -1932,8 +1935,7 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
         }
         return true;
     case CTX_TRACK_PROPERTIES:
-        ui->details_dialog_open = true;
-        if (ipc != NULL && t_path[0] != '\0') mzt_ipc_fetch_track_details(ipc, t_path);
+        mzt_dialogs_open_track_properties(ui, t_path[0] ? t_path : (st != NULL ? st->current_path : NULL), ipc, win);
         return true;
 
     case CTX_Q_PLAY:
@@ -2133,6 +2135,27 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         if (ipc != NULL) mzt_ipc_library_scan_start(ipc, true);
         mzt_ui_set_notice(ui, "Full library rescan started");
         break;
+    case MZT_ACT_LIB_SOURCE_DIRS:
+        mzt_dialogs_open(ui, MZT_DLG_SOURCE_DIRS, ipc, win);
+        break;
+    case MZT_ACT_LIB_LINK_ROOTS:
+        mzt_dialogs_open(ui, MZT_DLG_LINK_ROOTS, ipc, win);
+        break;
+    case MZT_ACT_LIB_GENRE_CURATION:
+        mzt_dialogs_open(ui, MZT_DLG_GENRE_CURATION, ipc, win);
+        break;
+    case MZT_ACT_LIB_AUDIO_ANALYSIS:
+        mzt_dialogs_open(ui, MZT_DLG_AUDIO_ANALYSIS, ipc, win);
+        break;
+    case MZT_ACT_LIB_SEMANTIC_SEARCH:
+        mzt_dialogs_open(ui, MZT_DLG_SEMANTIC_SEARCH, ipc, win);
+        break;
+    case MZT_ACT_LIB_CHECKPOINTS:
+        mzt_dialogs_open(ui, MZT_DLG_CHECKPOINT_RESTORE, ipc, win);
+        break;
+    case MZT_ACT_LIB_LEGACY_ADOPTION:
+        mzt_dialogs_open(ui, MZT_DLG_LEGACY_ADOPTION, ipc, win);
+        break;
     case MZT_ACT_LIB_GUESSED_META:
         ui->menu_show_guessed_meta = !ui->menu_show_guessed_meta;
         return true;
@@ -2153,15 +2176,18 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
     case MZT_ACT_VIEW_CUSTOMIZE_TABS:
         ui->active_modal = MZT_MODAL_CUSTOMIZE_TABS;
         break;
+    case MZT_ACT_VIEW_PANEL_ORDER:
+        mzt_dialogs_open(ui, MZT_DLG_PANEL_ORDER, ipc, win);
+        break;
+    case MZT_ACT_VIEW_COLUMN_OPTIONS:
+        mzt_dialogs_open(ui, MZT_DLG_COLUMN_OPTIONS, ipc, win);
+        break;
     case MZT_ACT_VIEW_TRACK_INFO:
         ui->layout.show_right_track_info = !ui->layout.show_right_track_info;
         mzt_ui_persist_workspace_runtime(ui);
         return true;
     case MZT_ACT_VIEW_TRACK_INFO_PANEL:
-        ui->details_dialog_open = true;
-        if (ipc != NULL && st != NULL && st->current_path[0] != '\0') {
-            mzt_ipc_fetch_track_details(ipc, st->current_path);
-        }
+        mzt_dialogs_open_track_properties(ui, st != NULL ? st->current_path : NULL, ipc, win);
         break;
     case MZT_ACT_VIEW_ART_RES:
         ui->active_modal = MZT_MODAL_ART_RES;
@@ -2233,6 +2259,9 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
                                "Enter a name for the new playlist:", "Playlist name",
                                "Create", "", false, 0, NULL, win);
         break;
+    case MZT_ACT_PL_IMPORT:
+        mzt_dialogs_open(ui, MZT_DLG_PLAYLIST_IMPORT, ipc, win);
+        break;
     case MZT_ACT_PL_PLAY:
         if (ipc != NULL && st != NULL && !ui->selected_is_snapshot &&
             ui->selected_playlist >= 0 && (size_t)ui->selected_playlist < st->playlist_count) {
@@ -2293,6 +2322,15 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
     case MZT_ACT_PB_STOP:
         if (ipc != NULL) mzt_ipc_stop(ipc);
         break;
+    case MZT_ACT_PB_PROFILE:
+        mzt_dialogs_open(ui, MZT_DLG_PLAYBACK_PROFILE, ipc, win);
+        break;
+    case MZT_ACT_PB_STOP_AFTER_DLG:
+        mzt_dialogs_open(ui, MZT_DLG_STOP_AFTER, ipc, win);
+        break;
+    case MZT_ACT_PB_RESUME:
+        mzt_dialogs_open(ui, MZT_DLG_PLAYBACK_RESUME, ipc, win);
+        break;
     case MZT_ACT_PB_STOP_AFTER_1:
         if (ipc != NULL) mzt_ipc_stop_after_set(ipc, "completions", 1);
         break;
@@ -2339,8 +2377,17 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         ui->menu_adventurous = !ui->menu_adventurous;
         if (ipc != NULL) mzt_ipc_radio_set_adventurous(ipc, ui->menu_adventurous);
         return true;
+    case MZT_ACT_RADIO_CUSTOMIZE:
+        mzt_dialogs_open(ui, MZT_DLG_RADIO_CUSTOM, ipc, win);
+        break;
+    case MZT_ACT_RADIO_TASTE_PROFILE:
+        mzt_dialogs_open(ui, MZT_DLG_TASTE_PROFILE, ipc, win);
+        break;
+    case MZT_ACT_RADIO_RANKING:
+        mzt_dialogs_open(ui, MZT_DLG_RANKING, ipc, win);
+        break;
 
-    /* History */
+    /* History & Scrobblers */
     case MZT_ACT_HIST_LOG:
         ui->view = MZT_VIEW_HISTORY;
         ui->history_subtab = 0;
@@ -2348,6 +2395,20 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
     case MZT_ACT_HIST_SCROBBLERS:
         ui->view = MZT_VIEW_HISTORY;
         ui->history_subtab = 1;
+        if (ipc != NULL) (void)mzt_ipc_fetch_scrobblers(ipc);
+        break;
+    case MZT_ACT_HIST_ADD_SCROBBLER:
+        mzt_dialogs_open_scrobble_creds(ui, NULL, ipc, win);
+        break;
+    case MZT_ACT_HIST_BACKFILL:
+        ui->view = MZT_VIEW_HISTORY;
+        ui->history_subtab = 1;
+        if (ipc != NULL) {
+            (void)mzt_ipc_fetch_scrobblers(ipc);
+            if (st == NULL || !st->scrobbler_backfill.running) {
+                (void)mzt_ipc_scrobbler_backfill_start(ipc, ui->scrobbler_backfill_svc_idx == 1 ? "lastfm" : "listenbrainz");
+            }
+        }
         break;
     case MZT_ACT_HIST_OFFLINE:
         ui->scrobbler_offline_mode = !ui->scrobbler_offline_mode;
@@ -2371,6 +2432,12 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
     /* Settings */
     case MZT_ACT_SET_PREFS:
         mzt_ui_set_sheet(ui, MZT_SHEET_SETTINGS, win);
+        break;
+    case MZT_ACT_SET_KEYBINDINGS:
+        mzt_dialogs_open(ui, MZT_DLG_KEYBINDINGS, ipc, win);
+        break;
+    case MZT_ACT_SET_ARTWORK_CACHE:
+        mzt_dialogs_open(ui, MZT_DLG_ARTWORK_CACHE, ipc, win);
         break;
     case MZT_ACT_SET_THEME:
         mzt_ui_set_theme(ui, ui->layout.theme == MZT_THEME_LIGHT ? MZT_THEME_DARK : MZT_THEME_LIGHT);
@@ -3704,6 +3771,10 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             }
         }
 
+        if (ui->dlg.active != MZT_DLG_NONE) {
+            if (mzt_dialogs_handle_mouse_move(ui, mx, my)) return true;
+        }
+
         /* 0a. Active Seek bar drag scrubbing (tracks horizontally even outside bar height) */
         if (ui->seek_dragging && ui->has_last_seek_box && ui->last_seek_box.width > 1.0f) {
             double frac = (double)(mx - ui->last_seek_box.x) / (double)ui->last_seek_box.width;
@@ -3985,6 +4056,7 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         if (p6_text_input_mouse_up(&ui->filter_albums_input)) handled = true;
         if (p6_text_input_mouse_up(&ui->filter_tracks_input)) handled = true;
         if (p6_text_input_mouse_up(&ui->modal_text_input)) handled = true;
+        if (mzt_dialogs_handle_mouse_up(ui)) handled = true;
 
         if (ui->seek_dragging) {
             ui->seek_dragging = false;
@@ -4101,8 +4173,8 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
 
         /* Right-click handling: direct Reset on Repeat/Shuffle, toggle Volume, or open anchored Context Menu */
         if (ev->button.button == SDL_BUTTON_RIGHT) {
-            if (ui->active_sheet != MZT_SHEET_NONE || ui->active_modal != MZT_MODAL_NONE ||
-                ui->diff_modal_open || !ui->has_gframe) {
+            if (ui->active_sheet != MZT_SHEET_NONE || ui->dlg.active != MZT_DLG_NONE ||
+                ui->active_modal != MZT_MODAL_NONE || ui->diff_modal_open || !ui->has_gframe) {
                 return false;
             }
             uint64_t rhit = 0ULL;
@@ -4127,6 +4199,9 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
 
         if (ui->active_sheet != MZT_SHEET_NONE) {
             return handle_sheet_pointer_down(ui, mx, my, ipc, win);
+        }
+        if (ui->dlg.active != MZT_DLG_NONE) {
+            return mzt_dialogs_handle_pointer_down(ui, mx, my, ipc, win);
         }
         if (handle_floating_popups_click(ui, mx, my, ipc, win)) {
             return true;
@@ -4582,33 +4657,53 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         }
         if (ui->view == MZT_VIEW_HISTORY && ui->history_subtab == 1) {
             if (hit_id == ID_HIST_BTN_BASE + 0U) {
-                mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, win);
+                mzt_dialogs_open_scrobble_creds(ui, NULL, ipc, win);
                 return true;
             }
             if (hit_id == ID_HIST_BTN_BASE + 1U) {
                 ui->scrobbler_offline_mode = !ui->scrobbler_offline_mode;
-                mzt_ipc_scrobblers_set_offline(ipc, ui->scrobbler_offline_mode);
+                (void)mzt_ipc_scrobblers_set_offline(ipc, ui->scrobbler_offline_mode);
                 return true;
             }
             if (hit_id == ID_HIST_BTN_BASE + 2U) {
-                mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, win);
+                (void)mzt_ipc_scrobbler_lastfm_auth_begin(ipc);
+                char url[512] = "";
+                mzt_ipc_scrobbler_take_auth_url(ipc, url, sizeof(url));
+                if (url[0] != '\0') (void)SDL_OpenURL(url);
+                return true;
+            }
+            if (hit_id == ID_SCROB_BF_SVC) {
+                ui->scrobbler_backfill_svc_idx = (ui->scrobbler_backfill_svc_idx + 1) % 2;
+                return true;
+            }
+            if (hit_id == ID_SCROB_BF_START) {
+                const char *svc = ui->scrobbler_backfill_svc_idx == 1 ? "lastfm" : "listenbrainz";
+                (void)mzt_ipc_scrobbler_backfill_start(ipc, svc);
+                return true;
+            }
+            if (hit_id == ID_SCROB_BF_CANCEL) {
+                (void)mzt_ipc_scrobbler_backfill_cancel(ipc);
+                return true;
+            }
+            if (hit_id == ID_SCROB_BF_RESET) {
+                const char *svc = ui->scrobbler_backfill_svc_idx == 1 ? "lastfm" : "listenbrainz";
+                (void)mzt_ipc_scrobbler_backfill_reset(ipc, svc);
                 return true;
             }
             if (hit_id >= ID_SCROB_ROW_BASE) {
                 uint64_t soff = hit_id - ID_SCROB_ROW_BASE;
                 int r = (int)(soff / 10ULL);
                 int col = (int)(soff % 10ULL);
-                bool live_sc = (st != NULL && st->conn == MZT_CONN_CONNECTED && st->scrobblers_loaded);
-                int max_r = live_sc ? (int)st->scrobbler_count : 3;
-                if (r >= 0 && r < max_r) {
-                    if (col == 4) {
-                        mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, win);
-                    } else if (!live_sc && r < 3) {
-                        if (col == 1) ui->scrobbler_enabled[r] = !ui->scrobbler_enabled[r];
-                        else if (col == 7) {
-                            ui->scrobbler_enabled[r] = true;
-                            snprintf(ui->scrobbler_status[r], sizeof(ui->scrobbler_status[r]), "Connected as demo");
-                        }
+                if (st != NULL && r >= 0 && (size_t)r < st->scrobbler_count) {
+                    const mzt_scrobbler_dest *sd = &st->scrobblers[r];
+                    if (col == 1) {
+                        (void)mzt_ipc_scrobbler_set_enabled(ipc, sd->id, !sd->enabled);
+                    } else if (col == 4) {
+                        mzt_dialogs_open_scrobble_creds(ui, sd, ipc, win);
+                    } else if (col == 7) {
+                        (void)mzt_ipc_scrobbler_test(ipc, sd->id);
+                    } else if (col == 8 && !sd->reserved) {
+                        (void)mzt_ipc_scrobbler_remove(ipc, sd->id);
                     }
                 }
                 return true;
@@ -5103,6 +5198,9 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             }
             return false;
         }
+        if (ui->dlg.active != MZT_DLG_NONE) {
+            return mzt_dialogs_handle_text_input(ui, ev->text.text, add);
+        }
         uint32_t ti_style = STYLE_SMALL;
         gishur_box ti_tb = {0};
         p6_text_input *active_ti = mzt_active_text_input(ui, &ti_style, &ti_tb);
@@ -5325,6 +5423,11 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             return true;
         }
 
+        /* Active modular dialog owns keyboard input before menus/workspace shortcuts */
+        if (ui->dlg.active != MZT_DLG_NONE) {
+            return mzt_dialogs_handle_key(ui, key, mod, ipc, win);
+        }
+
         /* Keyboard navigation inside open context menu (Esc / Up / Down / Enter) */
         if (ui->ctx_menu.open) {
             if (key == SDLK_ESCAPE) { mzt_ctx_menu_close(ui); return true; }
@@ -5483,6 +5586,38 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             }
             if (key == SDLK_ESCAPE) { set_search_focus(ui, false, win); return true; }
             return false;
+        }
+
+        if ((mod & SDL_KMOD_ALT) != 0 && (key == SDLK_RETURN || key == SDLK_KP_ENTER) &&
+            !mzt_has_any_overlay(ui)) {
+            int fb = (ui->focused_row >= 0) ? ui->focused_row : ui->selected_row;
+            const char *p = (fb >= 0) ? resolve_row_path(ui, st, fb) : NULL;
+            if (p == NULL || p[0] == '\0') p = (st != NULL && st->current_path[0] != '\0') ? st->current_path : NULL;
+            mzt_dialogs_open_track_properties(ui, p, ipc, win);
+            return true;
+        }
+        if (ctrl && shift && key == SDLK_F && !mzt_has_any_overlay(ui)) {
+            mzt_dialogs_open(ui, MZT_DLG_SEMANTIC_SEARCH, ipc, win);
+            return true;
+        }
+        if (!mzt_has_any_overlay(ui)) {
+            const char *kb_act = mzt_dialogs_match_keybinding(ui, key, mod);
+            if (kb_act != NULL) {
+                if (strcmp(kb_act, "track.properties") == 0) {
+                    int fb = (ui->focused_row >= 0) ? ui->focused_row : ui->selected_row;
+                    const char *p = (fb >= 0) ? resolve_row_path(ui, st, fb) : NULL;
+                    if (p == NULL || p[0] == '\0') p = (st != NULL && st->current_path[0] != '\0') ? st->current_path : NULL;
+                    mzt_dialogs_open_track_properties(ui, p, ipc, win);
+                    return true;
+                }
+                if (strcmp(kb_act, "search.semantic") == 0) {
+                    mzt_dialogs_open(ui, MZT_DLG_SEMANTIC_SEARCH, ipc, win);
+                    return true;
+                }
+                if (strcmp(kb_act, "library.scan") == 0) {
+                    return mzt_ui_execute_menu_action(ui, MZT_ACT_LIB_SCAN, ipc, win);
+                }
+            }
         }
 
         if (ui->view == MZT_VIEW_EXTENSIONS && (mod & SDL_KMOD_ALT) != 0 && key == SDLK_LEFT &&

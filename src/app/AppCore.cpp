@@ -8546,7 +8546,11 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
     // operations are never cached or replayed.
     const auto category = muzaiten::ipc::classifyRuntimeCommand(command, args);
     const bool isSensitiveAuthOrVault = command.startsWith(QLatin1String("extension-signin-"))
-        || command.startsWith(QLatin1String("extension-vault-"));
+        || command.startsWith(QLatin1String("extension-vault-"))
+        || command == QLatin1String("scrobbler-add")
+        || command == QLatin1String("scrobbler-credentials-set")
+        || command == QLatin1String("scrobbler-lastfm-auth-begin")
+        || command == QLatin1String("scrobbler-test");
     const bool isAdminRead = command == QLatin1String("extension-signin-view")
         || command == QLatin1String("extension-vault-status");
     const bool isReadOnly = category == muzaiten::ipc::CommandCategory::SessionHandshake
@@ -8627,9 +8631,23 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
             || command == QLatin1String("play-file");
         const bool extensionDomain = command.startsWith(QLatin1String("extensions-"))
             || command.startsWith(QLatin1String("extension-"));
+        const bool scrobbleDomain = command.startsWith(QLatin1String("scrobbler-"))
+            || command.startsWith(QLatin1String("scrobblers-"));
+        const bool radioDomain = command.startsWith(QLatin1String("radio-"))
+            || command.startsWith(QLatin1String("taste-profile-"));
+        const bool libraryDomain = command.startsWith(QLatin1String("library-"))
+            || command.startsWith(QLatin1String("genre-curation-"))
+            || command.startsWith(QLatin1String("analysis-"))
+            || command == QLatin1String("recovery-folder-set");
+        const bool playlistDomain = command.startsWith(QLatin1String("playlist-"));
         const QString deltaDomain = queueChanged
             ? QStringLiteral("queue")
-            : (extensionDomain ? QStringLiteral("extensions") : QStringLiteral("playback"));
+            : (extensionDomain ? QStringLiteral("extensions")
+                : (scrobbleDomain ? QStringLiteral("scrobble")
+                    : (radioDomain ? QStringLiteral("radio")
+                        : (playlistDomain ? QStringLiteral("playlists")
+                            : (libraryDomain ? QStringLiteral("library")
+                                : QStringLiteral("playback"))))));
         QStringList changedKeys{command};
         if (queueChanged) changedKeys.append(QStringLiteral("queue"));
         if (!mintedPlayInstance.isEmpty()) changedKeys.append(QStringLiteral("play_instance"));

@@ -1655,6 +1655,7 @@ if(MUZAITEN_BUILD_UMBER)
         src/umber/ui_core.c
         src/umber/ui_build.c
         src/umber/ui_sheets.c
+        src/umber/ui_dialogs.c
         src/umber/ui_input.c
         src/umber/ui_smoke.c
         src/umber/main.c

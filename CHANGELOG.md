@@ -63,6 +63,17 @@
 
 ### CLI
 
+- Added desktop frontend selection to `muzaiten gui` and bare graphical
+  `muzaiten` via `--ui qt|umber` (`--ui=qt`, `--ui=umber`), `MUZAITEN_UI`, and
+  `ui = qt|umber` in `<config_dir>/muzaiten.conf` (top-level or under
+  `[general]` / `[ui]`, honoring the resolved profile config directory),
+  defaulting to `qt` (`muzaiten-desktop`) for backward compatibility. Strips
+  `--ui` before launching the sibling or `PATH` binary (`muzaiten-desktop` or
+  `muzaiten-umber`), forwards profile and remaining GUI flags intact, exits
+  with code `2` on invalid frontend values or non-GUI `--ui` usage without
+  falling back, and refuses `--startup-probe` with `--ui umber`.
+  [Select the desktop frontend](docs/cli.md#select-the-desktop-frontend).
+
 - Added `muzaiten-desktop` remote-attach mode against standalone headless
   `muzaiten-runtime` (auto-attach when a matching headless runtime owns the
   profile, plus explicit `--attach-runtime`, `--runtime-socket PATH`, and
@@ -194,6 +205,50 @@
   checkpoints do not loop on every commit or track listen.
 
 ### Added
+
+- Expanded `muzaiten-umber` and `muzaiten-runtime` IPC v2 with request-ID
+  multiplexing (`request_id` / `multiplexed_requests`, up to 32 concurrent
+  artwork requests without head-of-line blocking), uncapped `limit: 0` list
+  queries and dynamically grown client collections across Library, Playlists,
+  Search, History, and Extensions, 384 GPU cover texture slots, `selection_key`
+  duplicate-album matching, authoritative live track-advance metadata sync, and
+  `ready`/`definitive_missing`/`transient_missing` artwork states with
+  `force_check` re-probing, `artwork-cache-clear`, and `artwork_updated`
+  invalidation pushes.
+- Added `muzaiten-umber` core workspace parity: two-tier status UI (floating
+  bottom-left toast bubble plus a transient docked status bar shown only while
+  a real scan, backfill, or analysis job is active), scrollable uncapped
+  Playlists sidebar with a bottom-pinned 3-group foldable drawer (`Saved
+  queues`, `Auto-saved`, `Radio sessions`), Queue and Playlist drag-to-reorder,
+  uncapped scrollable Add-to-Playlist picker, `queue-load-more` /
+  `queue-playlist-diff` / `queue-playlist-sync` with a Review Diff modal,
+  seek-bar scrubbing with floating hover timestamp preview, dynamic
+  multi-select and keyboard row navigation, overlay hover suppression, all 6
+  Artist Group By modes across Core and Legacy stores, Album sort controls,
+  Files mode and root controls, and unbounded History pagination.
+- Added the `p6_text_input` C11 desktop text widget in `muzaiten-umber` powered
+  by Umber shaped-run geometry and UAX #29 boundaries (grapheme/word editing,
+  drag/double/triple-click selection, horizontal scrolling, coalescing
+  undo/redo, SDL clipboard, IME preedit/area, blinking caret, and I-beam
+  cursor) across Search (with Fuzzy toggle, UTF-8 highlight spans, and scroll
+  pagination), Extensions Search, Library inline filters, and text-prompt
+  modals (`New Playlist`, `Rename Playlist`, `Save Queue As`), plus
+  Fontconfig-backed multi-script typography across Vulkan and CPU backends
+  (CJK, Thai, Arabic, Devanagari, Hebrew, Symbols/Symbols2, and Color Emoji)
+  with per-script UMBF capture face filtering.
+- Added full Extensions and YouTube Music parity, real Scrobblers controls, and
+  the desktop dialog suite in `muzaiten-umber`: lazy-started extension
+  activation with startup request queuing, full vertical scrolling across all
+  advertised destinations, uncapped sections/cards/rows/actions, cursor
+  pagination, unlimited detail breadcrumbs, account switching, item context
+  menus, administrative `extension-signin-*` and `extension-vault-*` IPC RPCs,
+  an interactive Extensions Manager sheet (enable/disable/update/install/
+  auto-update, guided browser and credential sign-in, OS keyring / passphrase
+  vault / session-memory backend controls, and connection management with
+  secret wiping), live Scrobblers configuration and backfill controls, and
+  modal dialogs for Preferences/Settings, Track Details/Properties, Listening
+  History Statistics, Review Diff, Customize Tabs, Add to Playlist, text
+  prompts, and About.
 
 - Added the coexisting, Qt-free C11 `muzaiten-umber` desktop client target
   (`MUZAITEN_BUILD_UMBER=ON` by default, enforced Qt-free at configure time),

@@ -5,8 +5,10 @@
 #include "extensions/ExtensionArtwork.h"
 #include "extensions/ExtensionCatalogue.h"
 #include "ipc/IpcServer.h"
+#include "playback/AudioDeviceControl.h"
 #include "runtime/ScanService.h"
 #include "scanner/ArtworkCache.h"
+#include "scrobble/ScrobbleDestination.h"
 #include "search/SearchWorker.h"
 
 #include <QHash>
@@ -185,6 +187,10 @@ private:
     QJsonObject handleLibraryTracks(const QJsonObject &args);
     QJsonObject handleLibraryTrackDetails(const QJsonObject &args);
     QJsonObject handleLibraryRootsList();
+    QJsonObject handleLibraryRootsAdd(const QJsonObject &args);
+    QJsonObject handleLibraryRootsRemove(const QJsonObject &args);
+    QJsonObject handleLibraryLinkRootsList();
+    QJsonObject handleLibraryLinkRootsApply(const QJsonObject &args);
     QJsonObject handleLibraryScanStart(const QJsonObject &args);
     QJsonObject handleLibraryScanStatus();
     QJsonObject handleLibraryScanCancel();
@@ -206,8 +212,14 @@ private:
     QJsonObject handleQueueLoadMore();
     QJsonObject handleQueuePlaylistDiff(const QJsonObject &args);
     QJsonObject handleQueuePlaylistSync(const QJsonObject &args, const QString &effectiveActor);
+    QJsonObject handleStopAfterStatus();
     QJsonObject handleStopAfterSet(const QJsonObject &args);
     QJsonObject handleShufflePercent(const QJsonObject &args);
+
+    QJsonObject handleAudioProfileStatus();
+    QJsonObject handleAudioProfileSet(const QJsonObject &args);
+    QJsonObject handlePlaybackResumeStatus();
+    QJsonObject handlePlaybackResumeApply(const QJsonObject &args);
 
     QJsonObject handlePlaylistsList();
     QJsonObject handlePlaylistTracks(const QJsonObject &args);
@@ -218,6 +230,7 @@ private:
     QJsonObject handlePlaylistRemoveItems(const QJsonObject &args);
     QJsonObject handlePlaylistReorderItems(const QJsonObject &args);
     QJsonObject handlePlaylistPlayOrEnqueue(const QJsonObject &args, bool play, const QString &effectiveActor);
+    QJsonObject handlePlaylistImportFile(const QJsonObject &args);
     QJsonObject handleQueueSnapshotsList();
     QJsonObject handleQueueSnapshotTracks(const QJsonObject &args);
     QJsonObject handleQueueSnapshotRestore(const QJsonObject &args);
@@ -232,6 +245,15 @@ private:
     QJsonObject handleHistoryStats();
     QJsonObject handleScrobblersStatus();
     QJsonObject handleScrobblersSetOffline(const QJsonObject &args);
+    QJsonObject handleScrobblerSetEnabled(const QJsonObject &args);
+    QJsonObject handleScrobblerAdd(const QJsonObject &args);
+    QJsonObject handleScrobblerRemove(const QJsonObject &args);
+    QJsonObject handleScrobblerCredentialsSet(const QJsonObject &args);
+    QJsonObject handleScrobblerTest(const QJsonObject &args);
+    QJsonObject handleScrobblerLastFmAuthBegin(const QJsonObject &args);
+    QJsonObject handleScrobblerBackfillStart(const QJsonObject &args);
+    QJsonObject handleScrobblerBackfillCancel();
+    QJsonObject handleScrobblerBackfillReset(const QJsonObject &args);
 
     QJsonObject handleRateAlbum(const QJsonObject &args);
     QJsonObject handleTrackFlagsGet(const QJsonObject &args);
@@ -262,8 +284,42 @@ private:
     QJsonObject handleRadioToggle(const QJsonObject &args);
     QJsonObject handleRadioRefresh(const QJsonObject &args);
     QJsonObject handleRadioConfigSet(const QJsonObject &args);
+    QJsonObject handleRadioProfilesList();
+    QJsonObject handleRadioProfileSelect(const QJsonObject &args);
+    QJsonObject handleRadioProfileUndo();
+    QJsonObject handleRadioProfileRedo();
+    QJsonObject handleTasteProfileStatus();
+    QJsonObject handleTasteProfileExclude(const QJsonObject &args);
+    QJsonObject handleRankingConfigGet();
+    QJsonObject handleRankingConfigSet(const QJsonObject &args);
+    QJsonObject handleGenreCurationStatus();
+    QJsonObject handleGenreCurationSet(const QJsonObject &args);
+
+    QJsonObject handleAnalysisStatus();
+    QJsonObject handleAnalysisStart(const QJsonObject &args);
+    QJsonObject handleAnalysisCancel();
+    QJsonObject handleSemanticSearchStatus();
+    QJsonObject handleSemanticSearchQuery(const QJsonObject &args);
+
+    QJsonObject handleCheckpointsList(const QJsonObject &args);
+    QJsonObject handleCheckpointRestore(const QJsonObject &args);
+    QJsonObject handleRecoveryFolderSet(const QJsonObject &args);
+    QJsonObject handleLegacyAdoptionStatus();
+    QJsonObject handleLegacyAdoptionRun(const QJsonObject &args);
 
     QJsonObject radioStatusJson() const;
+    QJsonObject backfillStatusJson() const;
+    QJsonObject stopAfterStatusJson() const;
+    QJsonObject rankingConfigJson() const;
+    QJsonObject audioProfileJson(const QVector<AudioDeviceControl::DeviceState> &directDevices) const;
+    QJsonObject serializeScrobbleDestination(const ScrobbleDestination &d, int queuedCount, int sentCount,
+                                             bool offline) const;
+    QString scrobbleDestinationKind(const ScrobbleDestination &d) const;
+    QString scrobbleDestinationUsername(const ScrobbleDestination &d) const;
+    QJsonArray collectExclusionsJson() const;
+    void replyWithLibraryRoots(IpcServer::Reply reply);
+    void replyWithGenreCurationStatus(IpcServer::Reply reply);
+    void replyWithCheckpointsList(const QString &folderOverride, IpcServer::Reply reply);
     QJsonObject serializeTrack(const Track &track, int index = -1) const;
     bool parseTracksOrPathsArg(const QJsonObject &args, QVector<Track> &out, QString &errOut) const;
 
@@ -316,4 +372,13 @@ private:
 
     // Per-client extension sign-in owners keyed by (clientId, extensionId).
     QHash<QPair<quint64, QString>, QString> m_clientSignInOwners;
+
+    // Scrobbler runtime error/test tracking (non-secret status strings only).
+    QHash<QString, QString> m_scrobbleLastErrors;
+    QHash<QString, QString> m_scrobbleLastTestStatus;
+    quint64 m_nextScrobbleTestId = 1;
+
+    // Semantic label for the active stop-after mode ("off", "current", "count",
+    // "album", "end", "minutes").
+    QString m_stopAfterModeLabel = QStringLiteral("off");
 };
