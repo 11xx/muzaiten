@@ -1,7 +1,12 @@
 #ifndef MUZAITEN_UI_INTERNAL_H
 #define MUZAITEN_UI_INTERNAL_H
 
+#include "mzt_columns.h"
+#include "mzt_layout_dsl.h"
 #include "mzt_paths.h"
+#include "mzt_scroll.h"
+#include "mzt_skin.h"
+#include "mzt_workspace_state.h"
 #include "ui.h"
 #include "ui_catalog.h"
 #include "ui_icons.h"
@@ -34,17 +39,76 @@ enum {
 /* Column kinds across tables */
 enum {
     COL_KIND_INDEX = 0,     /* # / Track */
-    COL_KIND_ART,           /* Art (18x18 cover thumbnail) */
+    COL_KIND_ART,           /* Art (cover thumbnail) */
     COL_KIND_TITLE,         /* Title / Name */
     COL_KIND_ARTIST,        /* Artist */
     COL_KIND_ALBUM,         /* Album */
     COL_KIND_DURATION,      /* Duration / Length */
-    COL_KIND_YEAR,          /* Year / Date */
+    COL_KIND_YEAR,          /* Year */
+    COL_KIND_DATE,          /* Release date (YYYY-MM-DD) */
     COL_KIND_RATING,        /* Rating (5-star half-step) */
     COL_KIND_SIZE,          /* File size */
     COL_KIND_LISTENED,      /* Listened timestamp */
     COL_KIND_SCROBBLED,     /* Scrobble status */
 };
+
+typedef struct mzt_popup_rect {
+    float x, y, w, h;
+    bool visible;
+} mzt_popup_rect;
+
+typedef enum mzt_splitter_id {
+    MZT_SPLIT_NONE = 0,
+    MZT_SPLIT_LIB_LEFT,     /* Artists | Center */
+    MZT_SPLIT_LIB_RIGHT,    /* Center | RightSidebar */
+    MZT_SPLIT_CENTER_V,     /* Albums / Tracks */
+    MZT_SPLIT_RS_Q_INFO,    /* RightSidebar Queue / TrackInfo */
+    MZT_SPLIT_RS_INFO_ART,  /* RightSidebar TrackInfo / AlbumArt */
+    MZT_SPLIT_PLAYLISTS_H,  /* PlaylistList | ItemTable */
+    MZT_SPLIT_COUNT
+} mzt_splitter_id;
+
+typedef enum mzt_modal_kind {
+    MZT_MODAL_NONE = 0,
+    MZT_MODAL_CUSTOMIZE_TABS,
+    MZT_MODAL_ART_RES,
+    MZT_MODAL_ABOUT,
+    MZT_MODAL_ADD_TO_PLAYLIST,
+} mzt_modal_kind;
+
+enum {
+    MZT_CTX_MAX_ITEMS = 32,
+};
+
+typedef struct mzt_ctx_item {
+    char label[64];
+    char shortcut[24];
+    bool is_sep;
+    bool is_header;
+    bool is_check;
+    bool checked;
+    bool disabled;
+    int action_id;
+    int arg_int;
+    char arg_str[256];
+} mzt_ctx_item;
+
+typedef struct mzt_ctx_menu {
+    bool open;
+    float anchor_x;
+    float anchor_y;
+    int count;
+    int hover_idx;
+    mzt_ctx_item items[MZT_CTX_MAX_ITEMS];
+    char target_path[512];
+    char target_title[192];
+    char target_artist[192];
+    char target_album[192];
+    char target_occ[128];
+    int target_row;
+    int target_playlist_idx;
+    mzt_popup_rect rect;
+} mzt_ctx_menu;
 
 /* Stable semantic node IDs for main gishur tree */
 enum {
@@ -300,17 +364,17 @@ enum {
 enum {
     MAX_VISIBLE_ROWS = 48,
     MAX_VISIBLE_FACETS = 48,
-    MAX_VISIBLE_ALBUMS = 24,
+    MAX_VISIBLE_ALBUMS = 36,
     MAX_VISIBLE_RS_QUEUE = 28,
-    MAX_ACTIVE_COLS = 8,
+    MAX_ACTIVE_COLS = MZT_MAX_TABLE_COLS,
     MAX_FILES_ENTRIES = 128,
     MAX_COMMANDS = 12288,
     MAX_CLIPS = 256,
     TEXT_ARENA_CAP = 196608,
-    TABLE_ROW_H = 22,
+    TABLE_ROW_H = 20,
     SEARCH_CARD_H = 74,
-    FACET_ROW_H = 20,
-    RS_QUEUE_ROW_H = 20,
+    FACET_ROW_H = 18,
+    RS_QUEUE_ROW_H = 18,
 };
 
 extern const p6_select_option MZT_REPEAT_OPTIONS[3];
@@ -376,20 +440,22 @@ typedef struct mzt_file_entry {
     bool is_audio;
 } mzt_file_entry;
 
-typedef struct mzt_popup_rect {
-    float x, y, w, h;
-    bool visible;
-} mzt_popup_rect;
-
 struct mzt_ui {
     umber *measure_core;
     mzt_renderer *renderer_mut;
+    mzt_skin skin;
     mzt_theme active_theme;
     const mzt_theme *theme;
     bool theme_ov_enabled[MZT_TCOL_COUNT];
     uint32_t theme_ov_rgba[MZT_TCOL_COUNT];
     bool theme_compare_base;
     mzt_icon_bank icon_bank;
+
+    /* Cached SDL system cursors for splitter & column resize feedback */
+    SDL_Cursor *cur_default;
+    SDL_Cursor *cur_ew;
+    SDL_Cursor *cur_ns;
+    int active_cursor_kind; /* 0=default, 1=ew, 2=ns */
 
     /* Caller-owned gishur arena */
     unsigned char *gishur_mem_raw;
@@ -405,11 +471,21 @@ struct mzt_ui {
     bool has_sheet_gframe;
     uint64_t sheet_env_rev;
 
-    /* Declarative layout configuration & resolved profile paths */
+    /* Declarative layout configuration, hash-aware workspace ownership & profile paths */
     mzt_paths paths;
     mzt_layout_config layout;
     char layout_path[PATH_MAX];
+    char base_layout_sha256[65];
     bool layout_path_explicit;
+    bool workspace_dirty_runtime;
+
+    /* Non-intrusive transient status notice */
+    char status_notice[160];
+    double status_notice_until_ms;
+
+    /* Pending cross-bridge requests from menu bar */
+    bool request_toggle_studio;
+    bool request_arm_pin;
 
     /* View & interactive state */
     mzt_view view;
@@ -426,8 +502,9 @@ struct mzt_ui {
     bool queue_synced_banner;
     bool queue_live_mirror;
 
-    /* Menu bar & floating popovers */
+    /* Menu bar, anchored context menus, modals & floating popovers */
     int open_menu_idx; /* -1 or 0..9 */
+    bool compact_menu_open;
     bool ext_dropdown_open;
     bool volume_popover_open;
     bool heart_menu_open;
@@ -436,6 +513,10 @@ struct mzt_ui {
     bool menu_compact_menu;
     bool menu_tray_icon;
     bool menu_adventurous;
+    mzt_ctx_menu ctx_menu;
+    mzt_modal_kind active_modal;
+    char modal_add_pl_path[512];
+    char modal_add_pl_title[192];
     mzt_popup_rect popup_menu_rect;
     mzt_popup_rect popup_ext_rect;
     mzt_popup_rect popup_vol_rect;
@@ -443,6 +524,52 @@ struct mzt_ui {
     mzt_popup_rect popup_heart_rect;
     mzt_popup_rect popup_details_rect;
     mzt_popup_rect popup_details_close_rect;
+    mzt_popup_rect popup_modal_rect;
+    mzt_popup_rect popup_modal_close_rect;
+
+    /* Draggable splitters, column resize/reorder & tab drag-reorder state */
+    mzt_splitter_id hover_splitter;
+    mzt_splitter_id drag_splitter;
+    float drag_split_start_pos;
+    float drag_split_start_vals[3];
+    float drag_split_total_span;
+    mzt_popup_rect split_rects[7]; /* indexed by mzt_splitter_id */
+
+    int hover_col_handle;
+    int drag_col_handle;
+    float drag_col_start_x;
+    mzt_col_table drag_col_start_table;
+    mzt_col_solved last_solved_cols;
+    float last_col_x[MAX_ACTIVE_COLS];
+    float last_col_w[MAX_ACTIVE_COLS];
+
+    int drag_col_reorder_vis;
+    bool drag_col_reorder_active;
+    float drag_col_reorder_start_x;
+
+    int drag_tab_view;
+    bool drag_tab_active;
+    float drag_tab_start_x;
+    float drag_tab_start_y;
+    bool suppress_next_tab_click;
+
+    /* SmoothScroller physics + OverlayScrollBar controllers */
+    mzt_smooth_scroller list_smooth;
+    mzt_smooth_scroller facet_smooth;
+    mzt_smooth_scroller album_smooth;
+    mzt_smooth_scroller rs_queue_smooth;
+    mzt_overlay_scrollbar list_sb;
+    mzt_overlay_scrollbar facet_sb;
+    mzt_overlay_scrollbar album_sb;
+    mzt_overlay_scrollbar rs_queue_sb;
+    double album_scroll_y;
+    double rs_queue_scroll_y;
+    double last_list_max_scroll;
+    double last_facet_max_scroll;
+    double last_album_max_scroll;
+    double last_rs_queue_max_scroll;
+    float last_vw;
+    float last_vh;
 
     /* Files view state */
     bool files_freeroam;
@@ -634,12 +761,30 @@ void mzt_scrub_auth_sheet_secret(mzt_ui *ui, bool clear_notice);
 void mzt_sync_ipc_to_settings(mzt_ui *ui, const mzt_ipc_state *ipc);
 void mzt_refresh_active_theme(mzt_ui *ui);
 void mzt_close_all_popups(mzt_ui *ui);
+void mzt_ui_set_notice(mzt_ui *ui, const char *msg);
+void mzt_ui_persist_workspace_runtime(mzt_ui *ui);
+void mzt_ui_sync_cursor(mzt_ui *ui, int cursor_kind);
 void mzt_refresh_files_entries(mzt_ui *ui);
 void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc);
 
+/* Context menu helpers (ui_core.c / ui_input.c) */
+void mzt_ctx_menu_close(mzt_ui *ui);
+void mzt_ctx_menu_begin(mzt_ui *ui, float ax, float ay);
+void mzt_ctx_menu_add_item(mzt_ui *ui, const char *label, const char *shortcut,
+                           int action_id, int arg_int, const char *arg_str);
+void mzt_ctx_menu_add_check(mzt_ui *ui, const char *label, bool checked,
+                            int action_id, int arg_int, const char *arg_str);
+void mzt_ctx_menu_add_header(mzt_ui *ui, const char *label);
+void mzt_ctx_menu_add_sep(mzt_ui *ui);
+bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window *win);
+bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st);
+bool mzt_ui_is_col_table_responsive_view(mzt_view v);
+int mzt_ui_current_row_height(const mzt_ui *ui);
+int mzt_ui_current_search_card_height(const mzt_ui *ui);
+
 bool mzt_right_sidebar_active(const mzt_layout_config *cfg, mzt_view view);
 void mzt_build_active_columns(mzt_ui *ui);
-void mzt_solve_table_columns(const mzt_ui *ui, float table_w, float out_w[MAX_ACTIVE_COLS]);
+void mzt_solve_table_columns(mzt_ui *ui, float table_w, float out_w[MAX_ACTIVE_COLS]);
 void mzt_presolve_shell_metrics(mzt_ui *ui, float vw, float vh, mzt_shell_metrics *m);
 const mzt_cat_track *mzt_resolve_active_track(const mzt_ui *ui, const mzt_ipc_state *ipc);
 

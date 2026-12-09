@@ -1,0 +1,531 @@
+#include "mzt_skin.h"
+#include "mzt_layout_dsl.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+typedef enum skin_sec {
+    SEC_NONE = 0,
+    SEC_LIGHT,
+    SEC_DARK,
+    SEC_GEOMETRY,
+    SEC_TYPE,
+    SEC_RADIUS,
+    SEC_BORDER,
+    SEC_SHADOW,
+    SEC_MOTION,
+} skin_sec;
+
+typedef struct skin_buf {
+    char *dst;
+    size_t cap;
+    size_t len;
+    bool overflow;
+} skin_buf;
+
+static void sb_printf(skin_buf *b, const char *fmt, ...) {
+    if (b->overflow || b->dst == NULL || b->cap == 0U) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(b->dst + b->len, b->cap - b->len, fmt, ap);
+    va_end(ap);
+    if (n < 0 || b->len + (size_t)n >= b->cap) {
+        b->overflow = true;
+        if (b->cap > 0U) {
+            b->len = b->cap - 1U;
+            b->dst[b->len] = '\0';
+        }
+        return;
+    }
+    b->len += (size_t)n;
+}
+
+static void set_skin_err(char *err, size_t cap, const char *src_name, int line_no, const char *fmt, ...) {
+    if (err == NULL || cap == 0U) return;
+    const char *sn = (src_name != NULL && src_name[0] != '\0') ? src_name : "<skin>";
+    char body[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(body, sizeof(body), fmt, ap);
+    va_end(ap);
+    snprintf(err, cap, "%s:%d: %s", sn, line_no, body);
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+bool mzt_skin_parse_hex(const char *s, uint32_t *out_rgba) {
+    if (s == NULL || out_rgba == NULL || s[0] != '#') return false;
+    size_t n = strlen(s + 1);
+    if (n != 6U && n != 8U) return false;
+    int d[8];
+    for (size_t i = 0U; i < n; ++i) {
+        d[i] = hex_val(s[1 + i]);
+        if (d[i] < 0) return false;
+    }
+    uint32_t r = (uint32_t)((d[0] << 4) | d[1]);
+    uint32_t g = (uint32_t)((d[2] << 4) | d[3]);
+    uint32_t b = (uint32_t)((d[4] << 4) | d[5]);
+    uint32_t a = (n == 8U) ? (uint32_t)((d[6] << 4) | d[7]) : 255U;
+    *out_rgba = MZT_RGBA(r, g, b, a);
+    return true;
+}
+
+static void fmt_hex(uint32_t rgba, char out[10]) {
+    uint32_t r = rgba & 0xFFU;
+    uint32_t g = (rgba >> 8) & 0xFFU;
+    uint32_t b = (rgba >> 16) & 0xFFU;
+    uint32_t a = (rgba >> 24) & 0xFFU;
+    if (a == 255U) {
+        snprintf(out, 10U, "#%02x%02x%02x", r, g, b);
+    } else {
+        snprintf(out, 10U, "#%02x%02x%02x%02x", r, g, b, a);
+    }
+}
+
+void mzt_skin_init_defaults(mzt_skin *skin) {
+    if (skin == NULL) return;
+    memset(skin, 0, sizeof(*skin));
+    snprintf(skin->name, sizeof(skin->name), "classic");
+    skin->light = *mzt_theme_get(MZT_THEME_LIGHT);
+    skin->dark = *mzt_theme_get(MZT_THEME_DARK);
+
+    skin->geometry = (mzt_skin_geometry){
+        .menu_height = 22.0f,
+        .player_height = 62.0f,
+        .nav_height = 34.0f,
+        .header_height = 22.0f,
+        .splitter_grip = 6.0f,
+    };
+    skin->type = (mzt_skin_type){
+        .body_size = 12.0f,
+        .small_size = 11.5f,
+        .mono_size = 11.0f,
+        .caption_size = 10.5f,
+    };
+    skin->radius = (mzt_skin_radius){
+        .control_r = 4.0f,
+        .card_r = 6.0f,
+        .sheet_r = 8.0f,
+    };
+    skin->border = (mzt_skin_border){
+        .hairline_w = 1.0f,
+        .focus_w = 1.5f,
+    };
+    skin->shadow = (mzt_skin_shadow){
+        .popup_blur = 14.0f,
+        .sheet_blur = 18.0f,
+    };
+    skin->motion = (mzt_skin_motion){
+        .scroll_friction = 10.0,
+        .scroll_stop_sec = 0.30,
+    };
+}
+
+static bool apply_theme_token(mzt_theme *th, const char *key, const char *prop, uint32_t col) {
+    if (strcasecmp(key, "accent") == 0 && (strcasecmp(prop, "bg") == 0 || strcasecmp(prop, "fg") == 0)) {
+        th->accent = col;
+        th->accent_hover = col;
+        th->accent_pressed = col;
+        th->folder_blue = col;
+        return true;
+    }
+    if (strcasecmp(key, "chrome") == 0 && strcasecmp(prop, "bg") == 0) {
+        th->window_base = col;
+        th->status_bg = col;
+        th->chrome_elev = col;
+        return true;
+    }
+    if (strcasecmp(key, "popup") == 0 && strcasecmp(prop, "bg") == 0) {
+        th->popup_bg = col;
+        th->surface_mid = col;
+        return true;
+    }
+    if (strcasecmp(key, "surface") == 0 && strcasecmp(prop, "bg") == 0) {
+        th->surface_content = col;
+        th->input_bg = col;
+        return true;
+    }
+    if (strcasecmp(key, "header") == 0 && strcasecmp(prop, "bg") == 0) {
+        th->table_header_bg = col;
+        th->recessed_dark = col;
+        return true;
+    }
+    if (strcasecmp(key, "row") == 0 && strcasecmp(prop, "alt") == 0) {
+        th->row_alt = col;
+        return true;
+    }
+    if (strcasecmp(key, "row") == 0 && strcasecmp(prop, "hover") == 0) {
+        th->row_hover = col;
+        return true;
+    }
+    if (strcasecmp(key, "row") == 0 && strcasecmp(prop, "selected") == 0) {
+        th->row_selected = col;
+        th->album_card_selected = col;
+        return true;
+    }
+    if (strcasecmp(key, "row") == 0 && strcasecmp(prop, "playing") == 0) {
+        th->row_playing = col;
+        return true;
+    }
+    if (strcasecmp(key, "seek") == 0 && strcasecmp(prop, "fill") == 0) {
+        th->seek_fill = col;
+        return true;
+    }
+    if (strcasecmp(key, "seek") == 0 && strcasecmp(prop, "trough") == 0) {
+        th->slider_trough = col;
+        return true;
+    }
+    if (strcasecmp(key, "tab") == 0 && strcasecmp(prop, "active") == 0) {
+        th->tab_active_bg = col;
+        return true;
+    }
+    if (strcasecmp(key, "text") == 0 && strcasecmp(prop, "primary") == 0) {
+        th->text_primary = col;
+        th->tab_active_text = col;
+        return true;
+    }
+    if (strcasecmp(key, "text") == 0 && strcasecmp(prop, "secondary") == 0) {
+        th->text_secondary = col;
+        return true;
+    }
+    if (strcasecmp(key, "text") == 0 && strcasecmp(prop, "muted") == 0) {
+        th->text_muted = col;
+        return true;
+    }
+    if (strcasecmp(key, "hairline") == 0 && strcasecmp(prop, "dark") == 0) {
+        th->hairline_dark = col;
+        return true;
+    }
+    if (strcasecmp(key, "border") == 0 && strcasecmp(prop, "subtle") == 0) {
+        th->border_subtle = col;
+        return true;
+    }
+    if (strcasecmp(key, "star") == 0 && strcasecmp(prop, "filled") == 0) {
+        th->star_filled = col;
+        return true;
+    }
+    if (strcasecmp(key, "star") == 0 && strcasecmp(prop, "empty") == 0) {
+        th->star_empty = col;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_f(const char *s, float *out) {
+    if (s == NULL || s[0] == '\0' || out == NULL) return false;
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (end == s || *end != '\0' || !isfinite(v)) return false;
+    *out = (float)v;
+    return true;
+}
+
+bool mzt_skin_parse(mzt_skin *skin, const char *src, size_t len,
+                    const char *source_name, char *err, size_t err_cap) {
+    if (skin == NULL || src == NULL) {
+        set_skin_err(err, err_cap, source_name, 0, "null skin input");
+        return false;
+    }
+
+    mzt_skin out = *skin;
+    skin_sec sec = SEC_NONE;
+    size_t pos = 0U;
+    int line_no = 0;
+
+    while (pos < len) {
+        line_no++;
+        size_t start = pos;
+        while (pos < len && src[pos] != '\n') pos++;
+        size_t end = pos;
+        if (pos < len && src[pos] == '\n') pos++;
+        if (end > start && src[end - 1U] == '\r') end--;
+
+        while (start < end && isspace((unsigned char)src[start])) start++;
+        if (start >= end || src[start] == '#') continue;
+
+        /* Strip trailing comments (only when preceded by whitespace so #RRGGBB stays intact!). */
+        size_t cend = end;
+        for (size_t k = start + 1U; k < end; ++k) {
+            if (src[k] == '#' && isspace((unsigned char)src[k - 1U])) {
+                /* Check if followed by 6 or 8 hex digits -> hex color, not comment! */
+                size_t rem = end - (k + 1U);
+                size_t hrun = 0U;
+                while (k + 1U + hrun < end && hex_val(src[k + 1U + hrun]) >= 0) hrun++;
+                bool next_space_or_end = (k + 1U + hrun == end || isspace((unsigned char)src[k + 1U + hrun]));
+                if ((hrun == 6U || hrun == 8U) && next_space_or_end && rem >= 6U) {
+                    continue;
+                }
+                cend = k;
+                break;
+            }
+        }
+        while (cend > start && isspace((unsigned char)src[cend - 1U])) cend--;
+        if (cend <= start) continue;
+
+        size_t clen = cend - start;
+        if (clen >= 512U) {
+            set_skin_err(err, err_cap, source_name, line_no, "line too long");
+            return false;
+        }
+        char buf[512];
+        memcpy(buf, src + start, clen);
+        buf[clen] = '\0';
+
+        /* Mahaf skin format forbids '=' assignments. */
+        if (strchr(buf, '=') != NULL) {
+            set_skin_err(err, err_cap, source_name, line_no,
+                         "skin format uses whitespace-separated 'key prop val', not '='");
+            return false;
+        }
+
+        if (buf[0] == '[') {
+            if (buf[clen - 1U] != ']') {
+                set_skin_err(err, err_cap, source_name, line_no, "unterminated section header");
+                return false;
+            }
+            buf[clen - 1U] = '\0';
+            const char *sname = buf + 1;
+            if (strcasecmp(sname, "light") == 0) sec = SEC_LIGHT;
+            else if (strcasecmp(sname, "dark") == 0) sec = SEC_DARK;
+            else if (strcasecmp(sname, "geometry") == 0) sec = SEC_GEOMETRY;
+            else if (strcasecmp(sname, "type") == 0) sec = SEC_TYPE;
+            else if (strcasecmp(sname, "radius") == 0) sec = SEC_RADIUS;
+            else if (strcasecmp(sname, "border") == 0) sec = SEC_BORDER;
+            else if (strcasecmp(sname, "shadow") == 0) sec = SEC_SHADOW;
+            else if (strcasecmp(sname, "motion") == 0) sec = SEC_MOTION;
+            else {
+                set_skin_err(err, err_cap, source_name, line_no, "unknown skin section '[%s]'", sname);
+                return false;
+            }
+            continue;
+        }
+
+        if (sec == SEC_NONE) {
+            set_skin_err(err, err_cap, source_name, line_no, "token outside any [section]");
+            return false;
+        }
+
+        char *toks[4] = {NULL, NULL, NULL, NULL};
+        int ntok = 0;
+        char *p = buf;
+        while (*p != '\0') {
+            while (*p != '\0' && isspace((unsigned char)*p)) p++;
+            if (*p == '\0') break;
+            if (ntok >= 4) {
+                set_skin_err(err, err_cap, source_name, line_no, "expected 3 tokens: key prop val");
+                return false;
+            }
+            toks[ntok++] = p;
+            while (*p != '\0' && !isspace((unsigned char)*p)) p++;
+            if (*p != '\0') *p++ = '\0';
+        }
+        if (ntok != 3) {
+            set_skin_err(err, err_cap, source_name, line_no,
+                         "expected 'key prop val' (got %d tokens)", ntok);
+            return false;
+        }
+
+        const char *k = toks[0];
+        const char *pr = toks[1];
+        const char *v = toks[2];
+
+        if (sec == SEC_LIGHT || sec == SEC_DARK) {
+            uint32_t rgba = 0U;
+            if (!mzt_skin_parse_hex(v, &rgba)) {
+                set_skin_err(err, err_cap, source_name, line_no, "invalid hex color '%s'", v);
+                return false;
+            }
+            mzt_theme *th = (sec == SEC_LIGHT) ? &out.light : &out.dark;
+            if (!apply_theme_token(th, k, pr, rgba)) {
+                set_skin_err(err, err_cap, source_name, line_no, "unknown theme token '%s %s'", k, pr);
+                return false;
+            }
+        } else {
+            float fv = 0.0f;
+            if (!parse_f(v, &fv)) {
+                set_skin_err(err, err_cap, source_name, line_no, "invalid numeric value '%s'", v);
+                return false;
+            }
+            if (sec == SEC_GEOMETRY) {
+                if (strcasecmp(k, "menu") == 0 && strcasecmp(pr, "height") == 0) out.geometry.menu_height = fv;
+                else if (strcasecmp(k, "player") == 0 && strcasecmp(pr, "height") == 0) out.geometry.player_height = fv;
+                else if (strcasecmp(k, "nav") == 0 && strcasecmp(pr, "height") == 0) out.geometry.nav_height = fv;
+                else if (strcasecmp(k, "header") == 0 && strcasecmp(pr, "height") == 0) out.geometry.header_height = fv;
+                else if (strcasecmp(k, "splitter") == 0 && strcasecmp(pr, "grip") == 0) out.geometry.splitter_grip = fv;
+                else {
+                    set_skin_err(err, err_cap, source_name, line_no, "unknown [geometry] token '%s %s'", k, pr);
+                    return false;
+                }
+            } else if (sec == SEC_TYPE) {
+                if (strcasecmp(k, "body") == 0 && strcasecmp(pr, "size") == 0) out.type.body_size = fv;
+                else if (strcasecmp(k, "small") == 0 && strcasecmp(pr, "size") == 0) out.type.small_size = fv;
+                else if (strcasecmp(k, "mono") == 0 && strcasecmp(pr, "size") == 0) out.type.mono_size = fv;
+                else if (strcasecmp(k, "caption") == 0 && strcasecmp(pr, "size") == 0) out.type.caption_size = fv;
+                else {
+                    set_skin_err(err, err_cap, source_name, line_no, "unknown [type] token '%s %s'", k, pr);
+                    return false;
+                }
+            } else if (sec == SEC_RADIUS) {
+                if (strcasecmp(k, "control") == 0 && strcasecmp(pr, "r") == 0) out.radius.control_r = fv;
+                else if (strcasecmp(k, "card") == 0 && strcasecmp(pr, "r") == 0) out.radius.card_r = fv;
+                else if (strcasecmp(k, "sheet") == 0 && strcasecmp(pr, "r") == 0) out.radius.sheet_r = fv;
+                else {
+                    set_skin_err(err, err_cap, source_name, line_no, "unknown [radius] token '%s %s'", k, pr);
+                    return false;
+                }
+            } else if (sec == SEC_BORDER) {
+                if (strcasecmp(k, "hairline") == 0 && strcasecmp(pr, "w") == 0) out.border.hairline_w = fv;
+                else if (strcasecmp(k, "focus") == 0 && strcasecmp(pr, "w") == 0) out.border.focus_w = fv;
+                else {
+                    set_skin_err(err, err_cap, source_name, line_no, "unknown [border] token '%s %s'", k, pr);
+                    return false;
+                }
+            } else if (sec == SEC_SHADOW) {
+                if (strcasecmp(k, "popup") == 0 && strcasecmp(pr, "blur") == 0) out.shadow.popup_blur = fv;
+                else if (strcasecmp(k, "sheet") == 0 && strcasecmp(pr, "blur") == 0) out.shadow.sheet_blur = fv;
+                else {
+                    set_skin_err(err, err_cap, source_name, line_no, "unknown [shadow] token '%s %s'", k, pr);
+                    return false;
+                }
+            } else if (sec == SEC_MOTION) {
+                if (strcasecmp(k, "scroll") == 0 && strcasecmp(pr, "friction") == 0 && fv > 0.1f) {
+                    out.motion.scroll_friction = (double)fv;
+                } else if (strcasecmp(k, "scroll") == 0 && strcasecmp(pr, "stop") == 0 && fv > 0.01f) {
+                    out.motion.scroll_stop_sec = (double)fv;
+                } else {
+                    set_skin_err(err, err_cap, source_name, line_no, "unknown [motion] token '%s %s'", k, pr);
+                    return false;
+                }
+            }
+        }
+    }
+
+    *skin = out;
+    return true;
+}
+
+static void emit_theme_sec(skin_buf *b, const char *sec_name, const mzt_theme *th) {
+    char hex[10];
+    sb_printf(b, "[%s]\n", sec_name);
+    fmt_hex(th->accent, hex);          sb_printf(b, "accent bg %s\n", hex);
+    fmt_hex(th->window_base, hex);     sb_printf(b, "chrome bg %s\n", hex);
+    fmt_hex(th->popup_bg, hex);        sb_printf(b, "popup bg %s\n", hex);
+    fmt_hex(th->surface_content, hex); sb_printf(b, "surface bg %s\n", hex);
+    fmt_hex(th->table_header_bg, hex); sb_printf(b, "header bg %s\n", hex);
+    fmt_hex(th->row_alt, hex);         sb_printf(b, "row alt %s\n", hex);
+    fmt_hex(th->row_hover, hex);       sb_printf(b, "row hover %s\n", hex);
+    fmt_hex(th->row_selected, hex);    sb_printf(b, "row selected %s\n", hex);
+    fmt_hex(th->row_playing, hex);     sb_printf(b, "row playing %s\n", hex);
+    fmt_hex(th->seek_fill, hex);       sb_printf(b, "seek fill %s\n", hex);
+    fmt_hex(th->slider_trough, hex);   sb_printf(b, "seek trough %s\n", hex);
+    fmt_hex(th->tab_active_bg, hex);   sb_printf(b, "tab active %s\n", hex);
+    fmt_hex(th->text_primary, hex);    sb_printf(b, "text primary %s\n", hex);
+    fmt_hex(th->text_secondary, hex);  sb_printf(b, "text secondary %s\n", hex);
+    fmt_hex(th->text_muted, hex);      sb_printf(b, "text muted %s\n", hex);
+    fmt_hex(th->hairline_dark, hex);   sb_printf(b, "hairline dark %s\n", hex);
+    fmt_hex(th->border_subtle, hex);   sb_printf(b, "border subtle %s\n", hex);
+    fmt_hex(th->star_filled, hex);     sb_printf(b, "star filled %s\n", hex);
+    fmt_hex(th->star_empty, hex);      sb_printf(b, "star empty %s\n\n", hex);
+}
+
+size_t mzt_skin_format(const mzt_skin *skin, char *out, size_t cap) {
+    if (skin == NULL || out == NULL || cap == 0U) return 0U;
+    out[0] = '\0';
+    skin_buf b = {out, cap, 0U, false};
+
+    sb_printf(&b, "# Muzaiten skin\n\n");
+    emit_theme_sec(&b, "light", &skin->light);
+    emit_theme_sec(&b, "dark", &skin->dark);
+
+    sb_printf(&b, "[geometry]\n");
+    sb_printf(&b, "menu height %.0f\n", (double)skin->geometry.menu_height);
+    sb_printf(&b, "player height %.0f\n", (double)skin->geometry.player_height);
+    sb_printf(&b, "nav height %.0f\n", (double)skin->geometry.nav_height);
+    sb_printf(&b, "header height %.0f\n", (double)skin->geometry.header_height);
+    sb_printf(&b, "splitter grip %.0f\n\n", (double)skin->geometry.splitter_grip);
+
+    sb_printf(&b, "[type]\n");
+    sb_printf(&b, "body size %.1f\n", (double)skin->type.body_size);
+    sb_printf(&b, "small size %.1f\n", (double)skin->type.small_size);
+    sb_printf(&b, "mono size %.1f\n", (double)skin->type.mono_size);
+    sb_printf(&b, "caption size %.1f\n\n", (double)skin->type.caption_size);
+
+    sb_printf(&b, "[radius]\n");
+    sb_printf(&b, "control r %.1f\n", (double)skin->radius.control_r);
+    sb_printf(&b, "card r %.1f\n", (double)skin->radius.card_r);
+    sb_printf(&b, "sheet r %.1f\n\n", (double)skin->radius.sheet_r);
+
+    sb_printf(&b, "[border]\n");
+    sb_printf(&b, "hairline w %.1f\n", (double)skin->border.hairline_w);
+    sb_printf(&b, "focus w %.1f\n\n", (double)skin->border.focus_w);
+
+    sb_printf(&b, "[shadow]\n");
+    sb_printf(&b, "popup blur %.1f\n", (double)skin->shadow.popup_blur);
+    sb_printf(&b, "sheet blur %.1f\n\n", (double)skin->shadow.sheet_blur);
+
+    sb_printf(&b, "[motion]\n");
+    sb_printf(&b, "scroll friction %.1f\n", skin->motion.scroll_friction);
+    sb_printf(&b, "scroll stop %.2f\n", skin->motion.scroll_stop_sec);
+
+    return b.overflow ? 0U : b.len;
+}
+
+bool mzt_skin_load_file(mzt_skin *skin, const char *path, char *err, size_t err_cap) {
+    if (skin == NULL || path == NULL || path[0] == '\0') {
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "invalid skin path");
+        return false;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) {
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "open %s: %s", path, strerror(errno));
+        return false;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return false;
+    }
+    long sz = ftell(fp);
+    if (sz <= 0 || sz > 131072L) {
+        fclose(fp);
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "invalid skin file size");
+        return false;
+    }
+    rewind(fp);
+    char *buf = (char *)malloc((size_t)sz + 1U);
+    if (buf == NULL) {
+        fclose(fp);
+        return false;
+    }
+    size_t rd = fread(buf, 1U, (size_t)sz, fp);
+    fclose(fp);
+    buf[rd] = '\0';
+
+    bool ok = mzt_skin_parse(skin, buf, rd, path, err, err_cap);
+    free(buf);
+    return ok;
+}
+
+bool mzt_skin_save_file(const mzt_skin *skin, const char *path, char *err, size_t err_cap) {
+    if (skin == NULL || path == NULL || path[0] == '\0') {
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "invalid skin path");
+        return false;
+    }
+    char buf[8192];
+    size_t len = mzt_skin_format(skin, buf, sizeof(buf));
+    if (len == 0U || len >= sizeof(buf)) {
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "skin buffer overflow");
+        return false;
+    }
+    return mzt_atomic_write_file(path, buf, len, err, err_cap);
+}

@@ -69,7 +69,9 @@ saved item. See [Extensions](extensions.md).
 
 ## Artwork cache
 
-`artwork.sqlite` caches rendered covers as PNG. Each view requests covers at
+`artwork.sqlite` caches rendered covers as PNG using native headless decoders
+(PNG, JPEG, BMP, and optional WebP, JPEG XL, TIFF, and GIF) with header-first
+dimension and pixel-byte bounds. Each view requests covers at
 the size it draws them. The album grid and Music Explorer take their tile's
 art size in device pixels, so HiDPI screens get sharp covers, rounded up to a
 fixed ladder of square sizes (128, 192, 256, 384, 512, 768, 1024 px and
@@ -78,6 +80,13 @@ larger) so neighbouring zoom steps share entries; a cover is drawn at most
 player bar uses `View > Album art resolution…` (`artwork.size`, 1024 px by
 default). A cover that fills its square opaquely is stored as an RGB PNG;
 letterboxed covers keep transparent bars.
+
+For local IPC v2 clients (such as `muzaiten-umber`), `muzaiten-runtime` also
+materializes content-addressed PNG renditions from `artwork.sqlite` into the
+private (`0700`) `$XDG_CACHE_HOME/muzaiten/artwork-files/` directory using
+atomic file publication, allowing local clients to open cached artwork directly
+from disk without transmitting image bytes over the socket. Remote-style
+callers may request inline base64 PNG payloads instead.
 
 Extension catalogue rows, headers and details use small rendered covers in
 the same budget and retention ledger. A rendition can persist when the
@@ -170,6 +179,29 @@ whose id matches the saved queue wins; otherwise the cursor fields that
 count either way. Saved and automatic queue snapshots live under
 `queue.snapshots`.
 
+## Umber client paths
+
+The Qt-free [`muzaiten-umber`](umber.md) desktop client keeps user-owned
+configuration separate from app-owned runtime state and disposable caches:
+
+- `$XDG_CONFIG_HOME/muzaiten/layouts/` — user-owned declarative `.layout`
+  workspace files (and `.json` layout files).
+- `$XDG_CONFIG_HOME/muzaiten/skins/` — user-owned `.skin` visual theme files.
+- `$XDG_STATE_HOME/muzaiten/umber/` — app-owned runtime state split into
+  `session.state` (ephemeral window geometry, active view, scroll offsets, and
+  last folder), `workspace.state` (live GUI splitter, column, density, and tab
+  adjustments tagged with the active `.layout` file's content hash), and
+  `pins.json` (default `F9` spatial pin annotations).
+- `$XDG_CACHE_HOME/muzaiten/umber/` — disposable caches and Studio captures,
+  including `vk-cache/` (Vulkan pipeline cache) and `studio-capture-NNN.umbf`
+  archives.
+
+Files under `$XDG_CONFIG_HOME/muzaiten/` are never auto-written by ordinary
+clicking, splitter dragging, column resizing, or `Ctrl+Scroll` zooming, keeping
+them safe for dotfiles repositories and read-only Nix or Stow symlinks. When a
+`.layout` file is edited on disk, its content hash changes and the edited file
+immediately takes precedence over stale deltas in `workspace.state`.
+
 ## Overrides
 
 CLI flags:
@@ -206,7 +238,9 @@ Explicit `MUZAITEN_STORE_GENERATION=legacy` addresses the retained legacy stores
 A separate test installation uses an explicit combined root from
 `MUZAITEN_STATE_ROOT`, `--state-root` or the dev-state shortcut. The root must
 be separate from the ordinary XDG and config-defined profile. Category
-overrides, explicit analyzer store paths, database files and sidecars must
+overrides, explicit analyzer store paths, database files, sidecars, and client
+subdirectories (`config/layouts`, `config/skins`, `state/umber`,
+`state/umber/workspace.state`, `cache/artwork-files`, and `cache/umber`) must
 resolve inside the isolated root, including through existing symlinks.
 A selected `localgen_…` must name an existing Core and History pair. Setting
 `MUZAITEN_STORE_GENERATION=selected` resolves the private canonical CBOR
@@ -243,6 +277,26 @@ directory and its marker must be accessible before any write.
 This choice belongs to the local installation and is outside portable
 exports and checkpoint payloads. A newly restored generation has its own
 choice.
+
+#### Recovery UI configuration snapshots
+
+Alongside each verified recovery checkpoint in the private **Muzaiten
+Recovery** directory, `RecoveryFolder` publishes a companion `ui-config/`
+snapshot containing a `manifest.json` (`muzaiten-ui-config-snapshot/1`,
+recording each entry's relative path, byte size, and SHA-256 digest) and
+private (`0700` directories, `0600` files) atomic copies of:
+
+- `config/muzaiten.conf`
+- `config/layouts/*.layout` and `config/layouts/*.json`
+- `config/skins/*.skin`
+- `state/umber/workspace.state`
+
+Snapshots are bounded to 128 files and 1 MiB per file, exclude ephemeral
+session state (`session.state`) and disposable caches, and refuse symbolic
+links, hardlinks, and traversal components. Restoring a companion snapshot
+validates the manifest schema, allowed relative paths, private permissions,
+file sizes, and SHA-256 checksums for every entry and pre-checks all target
+paths before atomically publishing any restored file.
 
 Semantic policy lives in `state.sqlite` under
 `analysis.semantic.enabled` (default `false`),

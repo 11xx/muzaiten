@@ -18,28 +18,126 @@ static void set_default_tabs(mzt_layout_config *cfg) {
     cfg->tab_order[4] = MZT_VIEW_FILES;
     cfg->tab_order[5] = MZT_VIEW_HISTORY;
     cfg->tab_order[6] = MZT_VIEW_EXTENSIONS;
+
+    static const char *const icons[MZT_NAV_TAB_COUNT] = {
+        "queue", "library", "playlists", "search", "files", "history", "radio"
+    };
     for (int i = 0; i < MZT_NAV_TAB_COUNT; ++i) {
         cfg->tab_visible[i] = true;
+        snprintf(cfg->tab_icons[i], sizeof(cfg->tab_icons[i]), "%s", icons[i]);
     }
+}
+
+void mzt_layout_sync_cols_from_table(mzt_layout_config *cfg) {
+    if (cfg == NULL) return;
+    int idx = -1;
+    idx = mzt_col_table_find_kind(&cfg->track_cols, MZT_CK_TRACK);
+    if (idx >= 0) cfg->col_index = cfg->track_cols.cols[idx].visible;
+    idx = mzt_col_table_find_kind(&cfg->track_cols, MZT_CK_TITLE);
+    if (idx >= 0) {
+        cfg->track_cols.cols[idx].visible = true;
+        cfg->col_title = true;
+    }
+    idx = mzt_col_table_find_kind(&cfg->track_cols, MZT_CK_ARTIST);
+    if (idx >= 0) cfg->col_artist = cfg->track_cols.cols[idx].visible;
+    idx = mzt_col_table_find_kind(&cfg->track_cols, MZT_CK_ALBUM);
+    if (idx >= 0) cfg->col_album = cfg->track_cols.cols[idx].visible;
+    idx = mzt_col_table_find_kind(&cfg->track_cols, MZT_CK_RATING);
+    if (idx >= 0) cfg->col_rating = cfg->track_cols.cols[idx].visible;
+    idx = mzt_col_table_find_kind(&cfg->track_cols, MZT_CK_DURATION);
+    if (idx >= 0) cfg->col_duration = cfg->track_cols.cols[idx].visible;
+}
+
+void mzt_layout_sync_table_from_legacy_cols(mzt_layout_config *cfg) {
+    if (cfg == NULL) return;
+    int idx = -1;
+    idx = mzt_col_table_find_kind(&cfg->track_cols, MZT_CK_TRACK);
+    if (idx >= 0) cfg->track_cols.cols[idx].visible = cfg->col_index;
+    idx = mzt_col_table_find_kind(&cfg->track_cols, MZT_CK_TITLE);
+    if (idx >= 0) cfg->track_cols.cols[idx].visible = true;
+    idx = mzt_col_table_find_kind(&cfg->track_cols, MZT_CK_ARTIST);
+    if (idx >= 0) cfg->track_cols.cols[idx].visible = cfg->col_artist;
+    idx = mzt_col_table_find_kind(&cfg->track_cols, MZT_CK_ALBUM);
+    if (idx >= 0) cfg->track_cols.cols[idx].visible = cfg->col_album;
+    idx = mzt_col_table_find_kind(&cfg->track_cols, MZT_CK_RATING);
+    if (idx >= 0) cfg->track_cols.cols[idx].visible = cfg->col_rating;
+    idx = mzt_col_table_find_kind(&cfg->track_cols, MZT_CK_DURATION);
+    if (idx >= 0) cfg->track_cols.cols[idx].visible = cfg->col_duration;
+    cfg->col_title = true;
 }
 
 void mzt_layout_apply_preset(mzt_layout_config *cfg, mzt_preset preset) {
     if (cfg == NULL) return;
     memset(cfg, 0, sizeof(*cfg));
-    cfg->version = 2;
+    cfg->version = 1;
     cfg->preset = preset;
     cfg->theme = MZT_THEME_LIGHT;
-    cfg->artist_sidebar_width = 198.0f;
-    cfg->right_sidebar_width = 294.0f;
-    cfg->album_grid_ratio = 0.50f;
+    snprintf(cfg->skin_name, sizeof(cfg->skin_name), "classic");
+
+    cfg->compact_menu = false;
+    cfg->player_bar_height = 62.0f;
+    cfg->player_cover_size = 50.0f;
+    cfg->rating_stars = 5;
+    cfg->rating_half = true;
+    cfg->preference_split = true;
+    snprintf(cfg->volume_mode, sizeof(cfg->volume_mode), "popover");
+    snprintf(cfg->tabs_position, sizeof(cfg->tabs_position), "top");
+    cfg->tabs_width = 186.0f;
+
+    cfg->artist_sidebar_width = 197.0f;
+    cfg->right_sidebar_width = 298.0f;
+    cfg->album_grid_ratio = 540.0f / (540.0f + 430.0f);
+
+    cfg->lib_split_sizes[0] = 197.0f;
+    cfg->lib_split_sizes[1] = 1296.0f;
+    cfg->lib_split_sizes[2] = 298.0f;
+    cfg->lib_split_mins[0] = MZT_SPLIT_LIB_MIN_LEFT;
+    cfg->lib_split_mins[1] = MZT_SPLIT_LIB_MIN_CENTER;
+    cfg->lib_split_mins[2] = MZT_SPLIT_LIB_MIN_RIGHT;
+
+    cfg->center_split_sizes[0] = 540.0f;
+    cfg->center_split_sizes[1] = 430.0f;
+    cfg->center_split_mins[0] = MZT_SPLIT_CENTER_MIN_ALBUMS;
+    cfg->center_split_mins[1] = MZT_SPLIT_CENTER_MIN_TRACKS;
+
+    cfg->right_split_sizes[0] = 519.0f;
+    cfg->right_split_sizes[1] = 152.0f;
+    cfg->right_split_sizes[2] = 286.0f;
+    cfg->right_split_mins[0] = MZT_SPLIT_RS_MIN_QUEUE;
+    cfg->right_split_mins[1] = MZT_SPLIT_RS_MIN_INFO;
+    cfg->right_split_mins[2] = MZT_SPLIT_RS_MIN_ART;
+
+    cfg->playlists_split_sizes[0] = 269.0f;
+    cfg->playlists_split_sizes[1] = 331.0f;
+    cfg->playlists_split_mins[0] = MZT_SPLIT_PL_MIN_LIST;
+    cfg->playlists_split_mins[1] = MZT_SPLIT_PL_MIN_TABLE;
+
     set_default_tabs(cfg);
 
-    cfg->col_index = true;
-    cfg->col_title = true;
-    cfg->col_artist = true;
-    cfg->col_album = true;
-    cfg->col_rating = true;
-    cfg->col_duration = true;
+    cfg->library_explorer_mode = false;
+    cfg->artists_row_height = 18;
+    cfg->artists_show_counts = true;
+    snprintf(cfg->artists_group_by, sizeof(cfg->artists_group_by), "album_artist");
+    cfg->albums_art_size = 176;
+    snprintf(cfg->albums_sort, sizeof(cfg->albums_sort), "year");
+    cfg->albums_sort_desc = true;
+    cfg->tracks_row_height = 20;
+    cfg->tracks_art_mode = MZT_ART_SEPARATE;
+    cfg->tracks_art_fit = MZT_ART_FIT;
+    cfg->queue_row_height = 20;
+    cfg->rs_queue_row_height = 18;
+    cfg->playlists_list_row_height = 18;
+    cfg->playlists_row_height = 20;
+    cfg->search_row_pad = 16;
+    cfg->files_system_mode = false;
+    cfg->files_row_height = 18;
+    cfg->history_row_height = 18;
+    cfg->ext_grid_cover = 152;
+    cfg->ext_list_row_height = 48;
+    cfg->album_art_resolution = 512;
+
+    mzt_col_table_init_tracks(&cfg->track_cols);
+    mzt_layout_sync_cols_from_table(cfg);
 
     switch (preset) {
     case MZT_PRESET_CLASSIC:
@@ -96,18 +194,39 @@ bool mzt_layout_move_tab(mzt_layout_config *cfg, mzt_view tab, int delta) {
     }
     if (pos < 0) return false;
     int target = pos + (delta < 0 ? -1 : 1);
-    if (target < 0 || target >= MZT_NAV_TAB_COUNT) return false;
-    mzt_view tmp = cfg->tab_order[target];
-    cfg->tab_order[target] = cfg->tab_order[pos];
-    cfg->tab_order[pos] = tmp;
+    return mzt_layout_swap_tabs(cfg, pos, target);
+}
+
+bool mzt_layout_swap_tabs(mzt_layout_config *cfg, int pos_a, int pos_b) {
+    if (cfg == NULL || pos_a < 0 || pos_b < 0 ||
+        pos_a >= MZT_NAV_TAB_COUNT || pos_b >= MZT_NAV_TAB_COUNT || pos_a == pos_b) {
+        return false;
+    }
+    mzt_view tmp = cfg->tab_order[pos_b];
+    cfg->tab_order[pos_b] = cfg->tab_order[pos_a];
+    cfg->tab_order[pos_a] = tmp;
     return true;
+}
+
+bool mzt_layout_split_stable(const float sizes[], const float mins[], int count, float min_total) {
+    if (sizes == NULL || mins == NULL || count <= 0) return false;
+    float sum = 0.0f;
+    for (int i = 0; i < count; ++i) {
+        if (!isfinite(sizes[i]) || sizes[i] + 0.5f < mins[i]) {
+            return false;
+        }
+        sum += sizes[i];
+    }
+    return sum + 0.5f >= min_total;
 }
 
 bool mzt_layout_equals(const mzt_layout_config *a, const mzt_layout_config *b) {
     if (a == NULL || b == NULL) return false;
     if (a->version != b->version || a->preset != b->preset || a->theme != b->theme ||
         a->default_view != b->default_view) return false;
+    if (strcmp(a->skin_name, b->skin_name) != 0) return false;
     if (a->show_menu_bar != b->show_menu_bar ||
+        a->compact_menu != b->compact_menu ||
         a->show_nav_bar != b->show_nav_bar ||
         a->show_artist_sidebar != b->show_artist_sidebar ||
         a->show_album_grid != b->show_album_grid ||
@@ -119,20 +238,62 @@ bool mzt_layout_equals(const mzt_layout_config *a, const mzt_layout_config *b) {
         a->player_bar_bottom != b->player_bar_bottom) {
         return false;
     }
+    if (fabsf(a->player_bar_height - b->player_bar_height) > 0.5f ||
+        fabsf(a->player_cover_size - b->player_cover_size) > 0.5f ||
+        a->rating_stars != b->rating_stars ||
+        a->rating_half != b->rating_half ||
+        a->preference_split != b->preference_split ||
+        strcmp(a->volume_mode, b->volume_mode) != 0 ||
+        strcmp(a->tabs_position, b->tabs_position) != 0 ||
+        fabsf(a->tabs_width - b->tabs_width) > 0.5f) {
+        return false;
+    }
     if (fabsf(a->artist_sidebar_width - b->artist_sidebar_width) > 0.5f ||
         fabsf(a->right_sidebar_width - b->right_sidebar_width) > 0.5f ||
         fabsf(a->album_grid_ratio - b->album_grid_ratio) > 0.01f) {
         return false;
     }
+    for (int i = 0; i < 3; ++i) {
+        if (fabsf(a->lib_split_sizes[i] - b->lib_split_sizes[i]) > 0.5f ||
+            fabsf(a->lib_split_mins[i] - b->lib_split_mins[i]) > 0.5f ||
+            fabsf(a->right_split_sizes[i] - b->right_split_sizes[i]) > 0.5f) {
+            return false;
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (fabsf(a->center_split_sizes[i] - b->center_split_sizes[i]) > 0.5f ||
+            fabsf(a->center_split_mins[i] - b->center_split_mins[i]) > 0.5f ||
+            fabsf(a->playlists_split_sizes[i] - b->playlists_split_sizes[i]) > 0.5f) {
+            return false;
+        }
+    }
     for (int i = 0; i < MZT_NAV_TAB_COUNT; ++i) {
         if (a->tab_order[i] != b->tab_order[i] || a->tab_visible[i] != b->tab_visible[i]) return false;
     }
-    if (a->col_index != b->col_index ||
-        a->col_title != b->col_title ||
-        a->col_artist != b->col_artist ||
-        a->col_album != b->col_album ||
-        a->col_rating != b->col_rating ||
-        a->col_duration != b->col_duration) {
+    if (a->library_explorer_mode != b->library_explorer_mode ||
+        a->artists_row_height != b->artists_row_height ||
+        a->artists_show_counts != b->artists_show_counts ||
+        strcmp(a->artists_group_by, b->artists_group_by) != 0 ||
+        a->albums_art_size != b->albums_art_size ||
+        strcmp(a->albums_sort, b->albums_sort) != 0 ||
+        a->albums_sort_desc != b->albums_sort_desc ||
+        a->tracks_row_height != b->tracks_row_height ||
+        a->tracks_art_mode != b->tracks_art_mode ||
+        a->tracks_art_fit != b->tracks_art_fit ||
+        a->queue_row_height != b->queue_row_height ||
+        a->rs_queue_row_height != b->rs_queue_row_height ||
+        a->playlists_list_row_height != b->playlists_list_row_height ||
+        a->playlists_row_height != b->playlists_row_height ||
+        a->search_row_pad != b->search_row_pad ||
+        a->files_system_mode != b->files_system_mode ||
+        a->files_row_height != b->files_row_height ||
+        a->history_row_height != b->history_row_height ||
+        a->ext_grid_cover != b->ext_grid_cover ||
+        a->ext_list_row_height != b->ext_list_row_height ||
+        a->album_art_resolution != b->album_art_resolution) {
+        return false;
+    }
+    if (!mzt_col_table_equals(&a->track_cols, &b->track_cols)) {
         return false;
     }
     return true;
@@ -275,7 +436,7 @@ size_t mzt_layout_format_json(const mzt_layout_config *cfg, char *out, size_t ca
         "  \"player_bar_bottom\": %s,\n"
         "  \"artist_sidebar_width\": %.1f,\n"
         "  \"right_sidebar_width\": %.1f,\n"
-        "  \"album_grid_ratio\": %.2f,\n"
+        "  \"album_grid_ratio\": %.4f,\n"
         "  \"tab_order\": [%s],\n"
         "  \"tab_visible\": {%s},\n"
         "  \"columns\": {\n"
@@ -336,7 +497,7 @@ bool mzt_layout_parse_json(mzt_layout_config *cfg, const char *json_str, size_t 
 
     const mzt_json *ver = mzt_json_get(root, "version");
     if (ver != NULL && ver->type == MZT_JSON_NUMBER) {
-        cfg->version = (int)mzt_json_i64(ver, 2);
+        cfg->version = (int)mzt_json_i64(ver, 1);
     }
 
     const char *th = mzt_json_str(mzt_json_get(root, "theme"), NULL);
@@ -363,11 +524,21 @@ bool mzt_layout_parse_json(mzt_layout_config *cfg, const char *json_str, size_t 
     cfg->player_bar_bottom = mzt_json_bool(mzt_json_get(root, "player_bar_bottom"), cfg->player_bar_bottom);
 
     float aw = (float)mzt_json_num(mzt_json_get(root, "artist_sidebar_width"), (double)cfg->artist_sidebar_width);
-    if (aw >= 140.0f && aw <= 360.0f) cfg->artist_sidebar_width = aw;
+    if (aw >= 140.0f && aw <= 500.0f) {
+        cfg->artist_sidebar_width = aw;
+        cfg->lib_split_sizes[0] = aw;
+    }
     float rw = (float)mzt_json_num(mzt_json_get(root, "right_sidebar_width"), (double)cfg->right_sidebar_width);
-    if (rw >= 200.0f && rw <= 460.0f) cfg->right_sidebar_width = rw;
+    if (rw >= 200.0f && rw <= 600.0f) {
+        cfg->right_sidebar_width = rw;
+        cfg->lib_split_sizes[2] = rw;
+    }
     float ar = (float)mzt_json_num(mzt_json_get(root, "album_grid_ratio"), (double)cfg->album_grid_ratio);
-    if (ar >= 0.25f && ar <= 0.75f) cfg->album_grid_ratio = ar;
+    if (ar >= 0.20f && ar <= 0.80f && fabsf(ar - cfg->album_grid_ratio) > 0.005f) {
+        cfg->album_grid_ratio = ar;
+        cfg->center_split_sizes[0] = floorf(ar * 970.0f + 0.5f);
+        cfg->center_split_sizes[1] = 970.0f - cfg->center_split_sizes[0];
+    }
 
     const mzt_json *ord = mzt_json_get(root, "tab_order");
     if (ord != NULL && ord->type == MZT_JSON_ARRAY) {
@@ -407,13 +578,12 @@ bool mzt_layout_parse_json(mzt_layout_config *cfg, const char *json_str, size_t 
     const mzt_json *cols = mzt_json_get(root, "columns");
     if (cols != NULL && cols->type == MZT_JSON_OBJECT) {
         cfg->col_index = mzt_json_bool(mzt_json_get(cols, "index"), cfg->col_index);
-        cfg->col_title = mzt_json_bool(mzt_json_get(cols, "title"), cfg->col_title);
+        cfg->col_title = true;
         cfg->col_artist = mzt_json_bool(mzt_json_get(cols, "artist"), cfg->col_artist);
         cfg->col_album = mzt_json_bool(mzt_json_get(cols, "album"), cfg->col_album);
         cfg->col_rating = mzt_json_bool(mzt_json_get(cols, "rating"), cfg->col_rating);
         cfg->col_duration = mzt_json_bool(mzt_json_get(cols, "duration"), cfg->col_duration);
-        /* Title always remains visible so rows are never empty */
-        cfg->col_title = true;
+        mzt_layout_sync_table_from_legacy_cols(cfg);
     }
 
     mzt_json_free(root);

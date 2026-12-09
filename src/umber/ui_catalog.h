@@ -239,6 +239,69 @@ static inline int cat_cmp_album_year_desc(const void *a, const void *b) {
     return strcasecmp(aa->album, ab->album);
 }
 
+static inline int cat_cmp_album_year_asc(const void *a, const void *b) {
+    const mzt_cat_album *aa = (const mzt_cat_album *)a;
+    const mzt_cat_album *ab = (const mzt_cat_album *)b;
+    int yr = strcmp(aa->release_date, ab->release_date);
+    if (yr != 0) return yr;
+    return strcasecmp(aa->album, ab->album);
+}
+
+static inline int cat_cmp_album_title_asc(const void *a, const void *b) {
+    const mzt_cat_album *aa = (const mzt_cat_album *)a;
+    const mzt_cat_album *ab = (const mzt_cat_album *)b;
+    return strcasecmp(aa->album, ab->album);
+}
+
+static inline int cat_cmp_album_title_desc(const void *a, const void *b) {
+    const mzt_cat_album *aa = (const mzt_cat_album *)a;
+    const mzt_cat_album *ab = (const mzt_cat_album *)b;
+    return strcasecmp(ab->album, aa->album);
+}
+
+static inline int cat_cmp_album_rating_desc(const void *a, const void *b) {
+    const mzt_cat_album *aa = (const mzt_cat_album *)a;
+    const mzt_cat_album *ab = (const mzt_cat_album *)b;
+    if (ab->avg_rating != aa->avg_rating) return ab->avg_rating - aa->avg_rating;
+    return strcasecmp(aa->album, ab->album);
+}
+
+static inline int cat_cmp_album_rating_asc(const void *a, const void *b) {
+    const mzt_cat_album *aa = (const mzt_cat_album *)a;
+    const mzt_cat_album *ab = (const mzt_cat_album *)b;
+    if (aa->avg_rating != ab->avg_rating) return aa->avg_rating - ab->avg_rating;
+    return strcasecmp(aa->album, ab->album);
+}
+
+static inline int cat_cmp_album_tracks_desc(const void *a, const void *b) {
+    const mzt_cat_album *aa = (const mzt_cat_album *)a;
+    const mzt_cat_album *ab = (const mzt_cat_album *)b;
+    if (ab->track_count != aa->track_count) return ab->track_count - aa->track_count;
+    return strcasecmp(aa->album, ab->album);
+}
+
+static inline int cat_cmp_album_tracks_asc(const void *a, const void *b) {
+    const mzt_cat_album *aa = (const mzt_cat_album *)a;
+    const mzt_cat_album *ab = (const mzt_cat_album *)b;
+    if (aa->track_count != ab->track_count) return aa->track_count - ab->track_count;
+    return strcasecmp(aa->album, ab->album);
+}
+
+static inline void cat_sort_albums_by(mzt_catalog *cat, const char *sort_mode, bool desc) {
+    if (cat == NULL || cat->album_count <= 1) return;
+    int (*cmp)(const void *, const void *) = desc ? cat_cmp_album_year_desc : cat_cmp_album_year_asc;
+    if (sort_mode != NULL) {
+        if (strcmp(sort_mode, "title") == 0) {
+            cmp = desc ? cat_cmp_album_title_desc : cat_cmp_album_title_asc;
+        } else if (strcmp(sort_mode, "rating") == 0) {
+            cmp = desc ? cat_cmp_album_rating_desc : cat_cmp_album_rating_asc;
+        } else if (strcmp(sort_mode, "track_count") == 0) {
+            cmp = desc ? cat_cmp_album_tracks_desc : cat_cmp_album_tracks_asc;
+        }
+    }
+    qsort(cat->albums, (size_t)cat->album_count, sizeof(cat->albums[0]), cmp);
+}
+
 static inline void cat_extract_year(const char *date_str, char year_out[16]) {
     if (date_str == NULL || date_str[0] == '\0') {
         year_out[0] = '\0';

@@ -488,6 +488,7 @@ bool mzt_ipc_search(mzt_ipc *c, const char *query, int limit);
 bool mzt_ipc_search_v2(mzt_ipc *c, const char *query, bool fuzzy, int offset, int limit);
 
 bool mzt_ipc_play_pause(mzt_ipc *c);
+bool mzt_ipc_stop(mzt_ipc *c);
 bool mzt_ipc_next(mzt_ipc *c);
 bool mzt_ipc_prev(mzt_ipc *c);
 bool mzt_ipc_seek_ms(mzt_ipc *c, int64_t ms);
@@ -499,6 +500,9 @@ bool mzt_ipc_queue_jump(mzt_ipc *c, const char *occurrence_id, int fallback_inde
 bool mzt_ipc_queue_undo(mzt_ipc *c);
 bool mzt_ipc_queue_redo(mzt_ipc *c);
 bool mzt_ipc_queue_clear(mzt_ipc *c);
+bool mzt_ipc_queue_deduplicate(mzt_ipc *c);
+bool mzt_ipc_queue_collapse_play_next(mzt_ipc *c);
+bool mzt_ipc_queue_move(mzt_ipc *c, const char *occurrence_id, int fallback_row, int destination);
 bool mzt_ipc_queue_append_path(mzt_ipc *c, const char *path);
 bool mzt_ipc_queue_play_next_path(mzt_ipc *c, const char *path);
 bool mzt_ipc_queue_remove(mzt_ipc *c, const char *occurrence_id, int fallback_row);
@@ -506,6 +510,8 @@ bool mzt_ipc_play_file(mzt_ipc *c, const char *path);
 bool mzt_ipc_stop_after_set(mzt_ipc *c, const char *kind, int value);
 
 /* Library v2 */
+bool mzt_ipc_library_scan_start(mzt_ipc *c, bool force);
+bool mzt_ipc_library_scan_cancel(mzt_ipc *c);
 bool mzt_ipc_fetch_library_artists(mzt_ipc *c, const char *group_mode, const char *filter,
                                    const char *sort, const char *dir, int offset, int limit);
 bool mzt_ipc_fetch_library_albums(mzt_ipc *c, const char *group_mode, const char *artist,
@@ -515,6 +521,7 @@ bool mzt_ipc_fetch_library_tracks(mzt_ipc *c, const char *group_mode, const char
                                   const char *album, const char *filter, const char *sort,
                                   const char *dir, int offset, int limit);
 bool mzt_ipc_fetch_track_details(mzt_ipc *c, const char *path);
+bool mzt_ipc_track_flags_set(mzt_ipc *c, const char *path, const char *flag, bool on);
 
 /* Artwork v2 */
 bool mzt_ipc_artwork_resolve_local(mzt_ipc *c, const char *req_key,
@@ -529,6 +536,7 @@ bool mzt_ipc_fetch_playlist_tracks(mzt_ipc *c, int64_t id, const char *core_id, 
 bool mzt_ipc_playlist_play(mzt_ipc *c, int64_t id, const char *core_id, int start_index);
 bool mzt_ipc_playlist_enqueue(mzt_ipc *c, int64_t id, const char *core_id, bool play_next);
 bool mzt_ipc_playlist_create(mzt_ipc *c, const char *name, const char *comment);
+bool mzt_ipc_playlist_add_item(mzt_ipc *c, int64_t id, const char *core_id, const char *path);
 bool mzt_ipc_playlist_rename(mzt_ipc *c, int64_t id, const char *core_id, const char *new_name);
 bool mzt_ipc_playlist_delete(mzt_ipc *c, int64_t id, const char *core_id);
 bool mzt_ipc_snapshot_restore(mzt_ipc *c, const char *key, int play_index);
@@ -555,6 +563,8 @@ bool mzt_ipc_radio_status(mzt_ipc *c);
 bool mzt_ipc_radio_toggle(mzt_ipc *c, const char *artist, const char *seed_path);
 bool mzt_ipc_start_radio(mzt_ipc *c, const char *path);
 bool mzt_ipc_start_artist_radio(mzt_ipc *c, const char *artist);
+bool mzt_ipc_start_mix(mzt_ipc *c, const char *mode);
+bool mzt_ipc_radio_set_adventurous(mzt_ipc *c, bool adventurous);
 bool mzt_ipc_stop_radio(mzt_ipc *c);
 
 /* Extensions Catalogue v2 */

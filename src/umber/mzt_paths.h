@@ -39,7 +39,11 @@ bool mzt_paths_mkdir_p(const char *path, mode_t mode);
 /* Sub-paths owned by the Umber desktop client under resolved XDG/profile dirs. */
 void mzt_paths_vk_cache_dir(const mzt_paths *p, char *out, size_t cap);
 void mzt_paths_layout_file(const mzt_paths *p, char *out, size_t cap);
+void mzt_paths_named_layout_file(const mzt_paths *p, const char *name, char *out, size_t cap);
+void mzt_paths_skin_file(const mzt_paths *p, const char *name, char *out, size_t cap);
 void mzt_paths_state_dir_umber(const mzt_paths *p, char *out, size_t cap);
+void mzt_paths_workspace_state_file(const mzt_paths *p, char *out, size_t cap);
+void mzt_paths_session_state_file(const mzt_paths *p, char *out, size_t cap);
 void mzt_paths_pins_file(const mzt_paths *p, char *out, size_t cap);
 void mzt_paths_studio_capture_file(const mzt_paths *p, unsigned seq, char *out, size_t cap);
 void mzt_paths_smoke_layout_file(const mzt_paths *p, char *out, size_t cap);

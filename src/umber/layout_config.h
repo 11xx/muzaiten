@@ -1,6 +1,8 @@
 #ifndef MUZAITEN_LAYOUT_CONFIG_H
 #define MUZAITEN_LAYOUT_CONFIG_H
 
+#include "mzt_columns.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -30,14 +32,35 @@ enum {
     MZT_NAV_TAB_COUNT = 7, /* Queue, Library, Playlists, Search, Files, History, Extensions */
 };
 
+/* Exact Qt splitter minimum floors and combined minimum totals. */
+#define MZT_SPLIT_LIB_MIN_LEFT      180.0f
+#define MZT_SPLIT_LIB_MIN_CENTER    500.0f
+#define MZT_SPLIT_LIB_MIN_RIGHT     220.0f
+#define MZT_SPLIT_LIB_MIN_TOTAL     800.0f
+
+#define MZT_SPLIT_CENTER_MIN_ALBUMS 140.0f
+#define MZT_SPLIT_CENTER_MIN_TRACKS 140.0f
+#define MZT_SPLIT_CENTER_MIN_TOTAL  300.0f
+
+#define MZT_SPLIT_RS_MIN_QUEUE      60.0f
+#define MZT_SPLIT_RS_MIN_INFO       48.0f
+#define MZT_SPLIT_RS_MIN_ART        120.0f
+#define MZT_SPLIT_RS_MIN_TOTAL      300.0f
+
+#define MZT_SPLIT_PL_MIN_LIST       180.0f
+#define MZT_SPLIT_PL_MIN_TABLE      360.0f
+#define MZT_SPLIT_PL_MIN_TOTAL      600.0f
+
 typedef struct mzt_layout_config {
     int version;
     mzt_preset preset;
     mzt_theme_id theme;
     mzt_view default_view;
+    char skin_name[64];
 
     /* Chrome & pane visibility */
     bool show_menu_bar;
+    bool compact_menu;
     bool show_nav_bar;
     bool show_artist_sidebar;
     bool show_album_grid;
@@ -48,16 +71,61 @@ typedef struct mzt_layout_config {
     bool show_status_bar;
     bool player_bar_bottom;
 
-    /* Pane sizing */
+    /* Chrome declarative attributes */
+    float player_bar_height;
+    float player_cover_size;
+    int rating_stars;
+    bool rating_half;
+    bool preference_split;
+    char volume_mode[16];
+    char tabs_position[16]; /* "top" or "left" */
+    float tabs_width;
+
+    /* Pane & splitter sizing */
     float artist_sidebar_width;
     float right_sidebar_width;
     float album_grid_ratio;
+    float lib_split_sizes[3];       /* artists, center, right-sidebar */
+    float lib_split_mins[3];        /* 180, 500, 220 */
+    float center_split_sizes[2];    /* albums, tracks */
+    float center_split_mins[2];     /* 140, 140 */
+    float right_split_sizes[3];     /* queue, track-info, album-art */
+    float right_split_mins[3];      /* 60, 48, 120 */
+    float playlists_split_sizes[2]; /* playlist-list, item-table */
+    float playlists_split_mins[2];  /* 180, 360 */
 
     /* Navigation tabs: ordered sequence of views (0..6) and per-view visibility */
     mzt_view tab_order[MZT_NAV_TAB_COUNT];
     bool tab_visible[MZT_NAV_TAB_COUNT];
+    char tab_icons[MZT_NAV_TAB_COUNT][24];
 
-    /* Track / queue table column visibility */
+    /* View submodes & panel densities (exact Qt Ctrl+Scroll bounds) */
+    bool library_explorer_mode;
+    int artists_row_height;         /* 18..40, default 18 */
+    bool artists_show_counts;       /* default true */
+    char artists_group_by[24];      /* album_artist|track_artist|genre|year|composer */
+    int albums_art_size;            /* 96..260, default 176 */
+    char albums_sort[24];           /* year|title|rating|track_count|recent */
+    bool albums_sort_desc;          /* default true */
+    int tracks_row_height;          /* 18..48, default 20 */
+    mzt_art_mode tracks_art_mode;   /* separate|inline|both */
+    mzt_art_fit tracks_art_fit;     /* fit|fill-cell|fill-width|fill-height */
+    int queue_row_height;           /* 18..48, default 20 */
+    int rs_queue_row_height;        /* 18..48, default 18 */
+    int playlists_list_row_height;  /* 18..48, default 18 */
+    int playlists_row_height;       /* 18..48, default 20 */
+    int search_row_pad;             /* 6..40, default 16 */
+    bool files_system_mode;         /* library vs system */
+    int files_row_height;           /* 16..40, default 18 */
+    int history_row_height;         /* 18..48, default 18 */
+    int ext_grid_cover;             /* 72..240, default 152 */
+    int ext_list_row_height;        /* 18..64, default 48 */
+    int album_art_resolution;       /* 128..4096 step 64, default 512 */
+
+    /* Responsive column table definition */
+    mzt_col_table track_cols;
+
+    /* Legacy column visibility flags kept synced with track_cols */
     bool col_index;
     bool col_title;
     bool col_artist;
@@ -68,7 +136,13 @@ typedef struct mzt_layout_config {
 
 void mzt_layout_apply_preset(mzt_layout_config *cfg, mzt_preset preset);
 bool mzt_layout_move_tab(mzt_layout_config *cfg, mzt_view tab, int delta);
+bool mzt_layout_swap_tabs(mzt_layout_config *cfg, int pos_a, int pos_b);
+void mzt_layout_sync_cols_from_table(mzt_layout_config *cfg);
+void mzt_layout_sync_table_from_legacy_cols(mzt_layout_config *cfg);
 bool mzt_layout_equals(const mzt_layout_config *a, const mzt_layout_config *b);
+
+/* Stability checks for splitter persistence. */
+bool mzt_layout_split_stable(const float sizes[], const float mins[], int count, float min_total);
 
 const char *mzt_preset_name(mzt_preset preset);
 const char *mzt_preset_label(mzt_preset preset);
@@ -82,6 +156,7 @@ const char *mzt_view_name(mzt_view view);
 const char *mzt_view_label(mzt_view view);
 bool mzt_view_from_name(const char *name, mzt_view *out);
 
+/* Legacy JSON format/load helpers retained for backward-compatible reads. */
 size_t mzt_layout_format_json(const mzt_layout_config *cfg, char *out, size_t cap);
 bool mzt_layout_parse_json(mzt_layout_config *cfg, const char *json_str, size_t len);
 bool mzt_layout_load_json_file(mzt_layout_config *cfg, const char *path, char *err, size_t err_cap);

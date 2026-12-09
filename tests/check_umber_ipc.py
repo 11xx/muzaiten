@@ -195,6 +195,22 @@ def run_demo_and_capture_checks(umber_bin: Path, root: Path, env: dict[str, str]
         f"Demo smoke + JXL capture failed ({res_jxl.returncode}):\nSTDOUT:\n{res_jxl.stdout}\nSTDERR:\n{res_jxl.stderr}"
     )
     assert "LAYOUT_SMOKE_JSON {\"ok\":true" in res_jxl.stdout, f"Missing LAYOUT_SMOKE_JSON ok:\n{res_jxl.stdout}"
+    layout_line = next(
+        (ln for ln in res_jxl.stdout.splitlines() if ln.startswith("LAYOUT_SMOKE_JSON ")),
+        "",
+    )
+    layout_data = json.loads(layout_line.split(" ", 1)[1])
+    for req_key in (
+        "dsl_roundtrip_ok",
+        "dsl_invalid_refused_ok",
+        "skin_parse_ok",
+        "hash_state_ok",
+        "column_trade_ok",
+        "ctrl_scroll_ok",
+        "context_menu_ok",
+        "zero_emdash_ok",
+    ):
+        assert layout_data.get(req_key) is True, f"Expected {req_key}=true in LAYOUT_SMOKE_JSON: {layout_data}"
     assert "PINS_SMOKE_JSON {\"ok\":true" in res_jxl.stdout, f"Missing PINS_SMOKE_JSON ok:\n{res_jxl.stdout}"
     assert jxl_path.exists(), f"Missing JXL capture output: {jxl_path}"
     jxl_bytes = jxl_path.read_bytes()

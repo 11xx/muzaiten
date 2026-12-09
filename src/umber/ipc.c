@@ -452,9 +452,11 @@ static bool is_reader_req(req_kind kind) {
     case REQ_TRACK_DETAILS:
     case REQ_PLAYLISTS_LIST:
     case REQ_PLAYLIST_TRACKS:
+    case REQ_PLAYLIST_MUTATE:
     case REQ_FILES_LIST:
     case REQ_HISTORY_LIST:
     case REQ_HISTORY_STATS:
+    case REQ_SCROBBLERS_STATUS:
         return true;
     default:
         return false;
@@ -3126,6 +3128,118 @@ bool mzt_ipc_stop_radio(mzt_ipc *c) {
         return true;
     }
     return send_simple_action(c, "stop-radio", "{}", REQ_ACTION);
+}
+
+bool mzt_ipc_stop(mzt_ipc *c) {
+    if (c == NULL) return false;
+    if (c->st.conn != MZT_CONN_CONNECTED) {
+        c->st.is_playing = false;
+        copy_str(c->st.playback_state, sizeof(c->st.playback_state), "Stopped");
+        c->st.elapsed_sec = 0.0;
+        c->st.state_version++;
+        return true;
+    }
+    return send_simple_action(c, "stop", "{}", REQ_ACTION);
+}
+
+bool mzt_ipc_library_scan_start(mzt_ipc *c, bool force) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
+    char args[64];
+    snprintf(args, sizeof(args), "{\"force\":%s}", force ? "true" : "false");
+    return send_simple_action(c, "library-scan-start", args, REQ_ACTION);
+}
+
+bool mzt_ipc_library_scan_cancel(mzt_ipc *c) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
+    return send_simple_action(c, "library-scan-cancel", "{}", REQ_ACTION);
+}
+
+bool mzt_ipc_queue_deduplicate(mzt_ipc *c) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
+    return send_simple_action(c, "queue-deduplicate", "{}", REQ_ACTION);
+}
+
+bool mzt_ipc_queue_collapse_play_next(mzt_ipc *c) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
+    return send_simple_action(c, "queue-collapse-play-next", "{}", REQ_ACTION);
+}
+
+bool mzt_ipc_queue_move(mzt_ipc *c, const char *occurrence_id, int fallback_row, int destination) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
+    if (destination < 0) destination = 0;
+    char args[384];
+    if (occurrence_id != NULL && occurrence_id[0] != '\0') {
+        char qo[256];
+        if (mzt_json_quote(occurrence_id, qo, sizeof(qo)) == 0U) return false;
+        snprintf(args, sizeof(args), "{\"occurrences\":[%s],\"destination\":%d}", qo, destination);
+    } else if (fallback_row >= 0) {
+        snprintf(args, sizeof(args), "{\"rows\":[%d],\"destination\":%d}", fallback_row, destination);
+    } else {
+        return false;
+    }
+    return send_simple_action(c, "queue-move", args, REQ_ACTION);
+}
+
+bool mzt_ipc_track_flags_set(mzt_ipc *c, const char *path, const char *flag, bool on) {
+    if (c == NULL || flag == NULL || flag[0] == '\0') return false;
+    const char *p = (path != NULL && path[0] != '\0') ? path : c->st.current_path;
+    if (p == NULL || p[0] == '\0') return false;
+    if (c->st.conn != MZT_CONN_CONNECTED) {
+        if (strcmp(flag, "never_radio") == 0) c->st.track_details.never_radio = on;
+        else if (strcmp(flag, "no_learn") == 0) c->st.track_details.no_learn = on;
+        c->st.state_version++;
+        return true;
+    }
+    char qp[1024], qf[64];
+    if (mzt_json_quote(p, qp, sizeof(qp)) == 0U) return false;
+    if (mzt_json_quote(flag, qf, sizeof(qf)) == 0U) return false;
+    char args[1280];
+    snprintf(args, sizeof(args), "{\"flag\":%s,\"on\":%s,\"paths\":[%s]}",
+             qf, on ? "true" : "false", qp);
+    return send_simple_action(c, "track-flags-set", args, REQ_ACTION);
+}
+
+bool mzt_ipc_playlist_add_item(mzt_ipc *c, int64_t id, const char *core_id, const char *path) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || path == NULL || path[0] == '\0') return false;
+    char qp[1024];
+    if (mzt_json_quote(path, qp, sizeof(qp)) == 0U) return false;
+    char args[1400];
+    if (core_id != NULL && core_id[0] != '\0') {
+        char qc[256];
+        if (mzt_json_quote(core_id, qc, sizeof(qc)) == 0U) return false;
+        snprintf(args, sizeof(args), "{\"id\":%lld,\"core_id\":%s,\"paths\":[%s]}",
+                 (long long)id, qc, qp);
+    } else {
+        snprintf(args, sizeof(args), "{\"id\":%lld,\"paths\":[%s]}", (long long)id, qp);
+    }
+    return send_simple_action(c, "playlist-add-items", args, REQ_ACTION);
+}
+
+bool mzt_ipc_start_mix(mzt_ipc *c, const char *mode) {
+    if (c == NULL || mode == NULL || mode[0] == '\0') return false;
+    if (c->st.conn != MZT_CONN_CONNECTED) {
+        c->st.radio_active = true;
+        copy_str(c->st.radio_kind, sizeof(c->st.radio_kind), mode);
+        c->st.state_version++;
+        return true;
+    }
+    char qm[64];
+    if (mzt_json_quote(mode, qm, sizeof(qm)) == 0U) return false;
+    char args[128];
+    snprintf(args, sizeof(args), "{\"mode\":%s}", qm);
+    return send_simple_action(c, "start-mix", args, REQ_ACTION);
+}
+
+bool mzt_ipc_radio_set_adventurous(mzt_ipc *c, bool adventurous) {
+    if (c == NULL) return false;
+    if (c->st.conn != MZT_CONN_CONNECTED) {
+        c->st.state_version++;
+        return true;
+    }
+    char args[96];
+    snprintf(args, sizeof(args), "{\"adventurous\":%s,\"persist\":false}",
+             adventurous ? "true" : "false");
+    return send_simple_action(c, "radio-config-set", args, REQ_ACTION);
 }
 
 bool mzt_ipc_fetch_extensions_list(mzt_ipc *c) {

@@ -195,6 +195,52 @@
 
 ### Added
 
+- Added the coexisting, Qt-free C11 `muzaiten-umber` desktop client target
+  (`MUZAITEN_BUILD_UMBER=ON` by default, enforced Qt-free at configure time),
+  combining Umber GPU rendering (fast CPU startup with async Vulkan handoff),
+  Gishur layout, SDL3, and integrated `libumber_studio` (`F12` live Studio and
+  Inspector panel, `Ctrl+B` OKLCH layout boxes, and `F9` node-anchored spatial
+  pins). Supports strictly declarative 2-space-indented `.layout` files under
+  `$XDG_CONFIG_HOME/muzaiten/layouts/`, Mahaf-style `[section]` `.skin` themes
+  under `$XDG_CONFIG_HOME/muzaiten/skins/`, hash-aware Config-vs-State
+  separation (`$XDG_STATE_HOME/muzaiten/umber/{session.state,workspace.state}`
+  so hand-edited `.layout` files take precedence immediately while keeping
+  `$XDG_CONFIG_HOME/muzaiten/` untouched by ordinary GUI edits), extension-driven
+  lossless JPEG XL (`libjxl`, distance `0`) and PNG capture (defaulting `F9`
+  pin captures to lossless `.jxl`), automatic detached sibling `muzaiten-runtime`
+  spawn, and Qt desktop interaction parity (two-column neighbor resizing,
+  responsive column hiding, drag-to-reorder columns and tabs, separate vs.
+  inline Art-in-Title with four fit modes, draggable splitters, smooth
+  scrolling, floating overlay scrollbars, `Ctrl+Scroll` density zoom,
+  right-click context menus, and wired 10-menu top bar). [Umber desktop client](docs/umber.md).
+
+- Formalized the `muzaiten-runtime` IPC v2 surface (`protocol_version: 2`, 2 MiB
+  default outbound/reply buffer caps, 11 advertised `v2_capabilities`, and 11
+  push-event `subscribe` domains) hosting headless `LibraryReader`, resident
+  `SearchWorker`, and headless `ArtworkCache` inside `AppCore`. Adds v2 RPC
+  families for Library browsing and scans, resident 98k+ Search (`search-query`
+  with UTF-8 byte highlight spans and `timing_us` telemetry), content-addressed
+  local (`$XDG_CACHE_HOME/muzaiten/artwork-files/`) and inline `base64` Artwork
+  resolution, Queue and transport extras (`queue-play-next`,
+  `queue-deduplicate`, `queue-collapse-play-next`, `stop-after-set`,
+  `shuffle-percent`), Playlists and auto-saved Queue Snapshots, Files
+  (`files-roots`, `files-list`, `files-import-directory`), History and
+  Scrobblers, Path/Album Ratings and Track Flags, Extensions Catalogue
+  navigation and actions, Radio status/control, and 60 fps `status.timebase`
+  playback interpolation.
+
+- Added `RecoveryFolder` companion `ui-config/` snapshots and verified restore:
+  each verified recovery checkpoint publishes a `manifest.json`
+  (`muzaiten-ui-config-snapshot/1` with sizes and SHA-256 digests) and private
+  (`0700`/`0600`) atomic copies of `config/muzaiten.conf`,
+  `config/layouts/*.layout` and `*.json`, `config/skins/*.skin`, and
+  `state/umber/workspace.state` (bounded to 128 files / 1 MiB per file,
+  refusing symlinks, hardlinks, and traversal paths), while
+  `restoreUiConfigSnapshot` verifies every entry and pre-validates destinations
+  before atomically publishing restored files. Isolated `StoreGeneration`
+  containment checks cover `<config>/{layouts,skins}`,
+  `<state>/umber{,/workspace.state}`, and `<cache>/{artwork-files,umber}`.
+
 - The track information panel, playing track's Properties and `muzaiten status`
   show **Quality unverified** when an extension cannot verify its stream.
   Strict playback refuses the grant and explains why.
@@ -551,6 +597,15 @@
   before, and the index answers both exactly as the per-track matcher does.
 
 ### Changed
+
+- Replaced `Qt6::Gui` (`QImage`, `QImageReader`, `QPainter`) in
+  `muzaiten_artwork` with headless native PNG (`libpng`), JPEG
+  (`libjpeg-turbo`), built-in BMP, and optional WebP (`libwebp`), JPEG XL
+  (`libjxl`), TIFF (`libtiff-4`), and GIF (`giflib`) decoders enforcing
+  header-first dimension and pixel-byte bounds (`16384` px / `128 MiB`), smooth
+  square scaling, opaque RGB-only PNG encoding, and headless PNG-blob cache
+  lookups, allowing `muzaiten-runtime` to link artwork resolution directly
+  while remaining strictly headless.
 
 - Isolated Core playlists use **Import portable data…**, the selector's **i**
   shortcut and single-file drops to import MZT, MHM and MLB. Foreign playlists

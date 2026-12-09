@@ -1,0 +1,1078 @@
+#include "mzt_layout_dsl.h"
+#include "mzt_paths.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+
+typedef enum dsl_ctx_kind {
+    CTX_ROOT = 0,
+    CTX_LAYOUT,
+    CTX_CHROME,
+    CTX_PLAYER_BAR,
+    CTX_TABS,
+    CTX_TAB_LIBRARY,
+    CTX_TAB_OTHER,
+    CTX_SPLIT_H,
+    CTX_SPLIT_V,
+    CTX_PANEL_TRACKS,
+    CTX_PANEL_OTHER,
+    CTX_COLUMNS,
+} dsl_ctx_kind;
+
+typedef struct dsl_buf {
+    char *dst;
+    size_t cap;
+    size_t len;
+    bool overflow;
+} dsl_buf;
+
+static void db_printf(dsl_buf *b, const char *fmt, ...) {
+    if (b->overflow || b->dst == NULL || b->cap == 0U) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(b->dst + b->len, b->cap - b->len, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        b->overflow = true;
+        return;
+    }
+    if (b->len + (size_t)n >= b->cap) {
+        b->overflow = true;
+        b->len = b->cap - 1U;
+        b->dst[b->len] = '\0';
+        return;
+    }
+    b->len += (size_t)n;
+}
+
+static const char *yesno(bool v) {
+    return v ? "yes" : "no";
+}
+
+static bool parse_bool_tok(const char *s, bool *out) {
+    if (s == NULL || out == NULL) return false;
+    if (strcasecmp(s, "yes") == 0 || strcasecmp(s, "true") == 0 || strcmp(s, "1") == 0) {
+        *out = true;
+        return true;
+    }
+    if (strcasecmp(s, "no") == 0 || strcasecmp(s, "false") == 0 || strcmp(s, "0") == 0) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_int_tok(const char *s, int *out) {
+    if (s == NULL || s[0] == '\0' || out == NULL) return false;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0' || v < INT_MIN || v > INT_MAX) return false;
+    *out = (int)v;
+    return true;
+}
+
+static bool parse_float_tok(const char *s, float *out) {
+    if (s == NULL || s[0] == '\0' || out == NULL) return false;
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (end == s || *end != '\0' || !isfinite(v)) return false;
+    *out = (float)v;
+    return true;
+}
+
+static int parse_csv_floats(const char *s, float *out, int max_n) {
+    if (s == NULL || out == NULL || max_n <= 0) return 0;
+    int count = 0;
+    const char *p = s;
+    while (*p != '\0' && count < max_n) {
+        const char *comma = strchr(p, ',');
+        char tok[32];
+        size_t len = comma != NULL ? (size_t)(comma - p) : strlen(p);
+        if (len == 0U || len >= sizeof(tok)) return -1;
+        memcpy(tok, p, len);
+        tok[len] = '\0';
+        float v = 0.0f;
+        if (!parse_float_tok(tok, &v)) return -1;
+        out[count++] = v;
+        if (comma == NULL) break;
+        p = comma + 1;
+    }
+    return count;
+}
+
+static int clamp_i(int v, int lo, int hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static void set_err(char *err, size_t err_cap, const char *src_name, int line_no, const char *fmt, ...) {
+    if (err == NULL || err_cap == 0U) return;
+    const char *sn = (src_name != NULL && src_name[0] != '\0') ? src_name : "<layout>";
+    char body[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(body, sizeof(body), fmt, ap);
+    va_end(ap);
+    snprintf(err, err_cap, "%s:%d: %s", sn, line_no, body);
+}
+
+static bool contains_forbidden_syntax(const char *s, size_t len) {
+    for (size_t i = 0U; i < len; ++i) {
+        char c = s[i];
+        if (c == '{' || c == '}' || c == '(' || c == ')' || c == '[' || c == ']' ||
+            c == ';' || c == '&' || c == '|' || c == '?' || c == '!' || c == '$') {
+            return true;
+        }
+        if (c == '=' && i + 1U < len && s[i + 1U] == '=') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int split_tokens(char *line, char *toks[], int max_toks) {
+    int count = 0;
+    char *p = line;
+    while (*p != '\0') {
+        while (*p == ' ') p++;
+        if (*p == '\0') break;
+        if (count >= max_toks) return -1;
+        toks[count++] = p;
+        while (*p != '\0' && *p != ' ') p++;
+        if (*p == ' ') {
+            *p = '\0';
+            p++;
+        }
+    }
+    return count;
+}
+
+static void ccopy(char *dst, size_t cap, const char *src) {
+    if (dst == NULL || cap == 0U) return;
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1U;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
+                          const char *source_name, char *err, size_t err_cap) {
+    if (cfg == NULL || src == NULL) {
+        set_err(err, err_cap, source_name, 0, "null layout input");
+        return false;
+    }
+
+    mzt_layout_config out;
+    mzt_layout_apply_preset(&out, MZT_PRESET_CLASSIC);
+
+    dsl_ctx_kind stack[16];
+    memset(stack, 0, sizeof(stack));
+    stack[0] = CTX_ROOT;
+    int prev_level = -1;
+    bool saw_layout = false;
+
+    bool saw_tabs = false;
+    bool tab_seen[MZT_NAV_TAB_COUNT] = {false};
+    mzt_view parsed_tab_order[MZT_NAV_TAB_COUNT];
+    int parsed_tab_count = 0;
+
+    bool saw_columns = false;
+    mzt_col_table parsed_cols;
+    memset(&parsed_cols, 0, sizeof(parsed_cols));
+    bool explicit_art_mode = false;
+
+    size_t pos = 0U;
+    int line_no = 0;
+
+    while (pos < len) {
+        line_no++;
+        size_t line_start = pos;
+        while (pos < len && src[pos] != '\n') pos++;
+        size_t line_end = pos;
+        if (pos < len && src[pos] == '\n') pos++;
+        if (line_end > line_start && src[line_end - 1U] == '\r') line_end--;
+
+        /* Count leading indentation and reject tabs. */
+        size_t i = line_start;
+        int spaces = 0;
+        while (i < line_end) {
+            if (src[i] == ' ') {
+                spaces++;
+                i++;
+            } else if (src[i] == '\t') {
+                set_err(err, err_cap, source_name, line_no, "tabs are not allowed in indentation");
+                return false;
+            } else {
+                break;
+            }
+        }
+
+        /* Skip blank lines and comment-only lines. */
+        if (i >= line_end || src[i] == '#') {
+            continue;
+        }
+
+        /* Strip trailing inline comment starting with ' #' or leading '#' and trailing whitespace. */
+        size_t content_end = line_end;
+        for (size_t k = i; k < line_end; ++k) {
+            if (src[k] == '\t') {
+                set_err(err, err_cap, source_name, line_no, "tabs are not allowed in layout directives");
+                return false;
+            }
+            if (src[k] == '#' && k > i && src[k - 1U] == ' ') {
+                content_end = k;
+                break;
+            }
+        }
+        while (content_end > i && src[content_end - 1U] == ' ') {
+            content_end--;
+        }
+
+        if ((spaces % 2) != 0) {
+            set_err(err, err_cap, source_name, line_no,
+                    "odd indentation (%d spaces): must be a multiple of 2 spaces", spaces);
+            return false;
+        }
+        int level = spaces / 2;
+        if (level >= 15) {
+            set_err(err, err_cap, source_name, line_no, "nesting depth exceeds limit");
+            return false;
+        }
+        if (prev_level < 0) {
+            if (level != 0) {
+                set_err(err, err_cap, source_name, line_no, "first directive must start at column 0");
+                return false;
+            }
+        } else if (level > prev_level + 1) {
+            set_err(err, err_cap, source_name, line_no,
+                    "indentation jumped more than 1 level (%d -> %d)", prev_level, level);
+            return false;
+        }
+
+        size_t clen = content_end - i;
+        if (clen >= 1024U) {
+            set_err(err, err_cap, source_name, line_no, "line too long");
+            return false;
+        }
+        if (contains_forbidden_syntax(src + i, clen)) {
+            set_err(err, err_cap, source_name, line_no,
+                    "non-declarative syntax (braces, parens, or operators) is forbidden");
+            return false;
+        }
+
+        char line_buf[1024];
+        memcpy(line_buf, src + i, clen);
+        line_buf[clen] = '\0';
+
+        char *toks[32];
+        int ntok = split_tokens(line_buf, toks, 32);
+        if (ntok <= 0) {
+            set_err(err, err_cap, source_name, line_no, "too many tokens on line");
+            return false;
+        }
+
+        dsl_ctx_kind parent_ctx = (level == 0) ? CTX_ROOT : stack[level];
+        dsl_ctx_kind this_ctx = parent_ctx;
+        const char *kw = toks[0];
+
+        if (level == 0) {
+            if (strcmp(kw, "layout") != 0) {
+                set_err(err, err_cap, source_name, line_no,
+                        "expected root 'layout' directive, got '%s'", kw);
+                return false;
+            }
+            saw_layout = true;
+            /* Apply preset first so explicit attributes on the same line or children override it. */
+            for (int t = 1; t < ntok; ++t) {
+                char *eq = strchr(toks[t], '=');
+                if (eq != NULL && (size_t)(eq - toks[t]) == 6U && strncmp(toks[t], "preset", 6U) == 0) {
+                    mzt_preset pr;
+                    if (!mzt_preset_from_name(eq + 1, &pr)) {
+                        set_err(err, err_cap, source_name, line_no, "unknown preset '%s'", eq + 1);
+                        return false;
+                    }
+                    mzt_layout_apply_preset(&out, pr);
+                }
+            }
+            for (int t = 1; t < ntok; ++t) {
+                char *eq = strchr(toks[t], '=');
+                if (eq == NULL) {
+                    set_err(err, err_cap, source_name, line_no, "expected key=value attribute, got '%s'", toks[t]);
+                    return false;
+                }
+                *eq = '\0';
+                const char *k = toks[t];
+                const char *v = eq + 1;
+                if (strcmp(k, "version") == 0) {
+                    int ver = 1;
+                    if (!parse_int_tok(v, &ver) || ver < 1) {
+                        set_err(err, err_cap, source_name, line_no, "invalid version '%s'", v);
+                        return false;
+                    }
+                    out.version = ver;
+                } else if (strcmp(k, "preset") == 0) {
+                    /* Already handled above. */
+                } else if (strcmp(k, "theme") == 0) {
+                    if (!mzt_theme_from_name(v, &out.theme)) {
+                        set_err(err, err_cap, source_name, line_no, "unknown theme '%s'", v);
+                        return false;
+                    }
+                } else if (strcmp(k, "skin") == 0) {
+                    ccopy(out.skin_name, sizeof(out.skin_name), v);
+                } else if (strcmp(k, "default-view") == 0) {
+                    if (!mzt_view_from_name(v, &out.default_view)) {
+                        set_err(err, err_cap, source_name, line_no, "unknown default-view '%s'", v);
+                        return false;
+                    }
+                } else if (strcmp(k, "status-bar") == 0) {
+                    if (!parse_bool_tok(v, &out.show_status_bar)) {
+                        set_err(err, err_cap, source_name, line_no, "invalid status-bar '%s'", v);
+                        return false;
+                    }
+                } else if (strcmp(k, "art-resolution") == 0) {
+                    int res = 512;
+                    if (!parse_int_tok(v, &res)) {
+                        set_err(err, err_cap, source_name, line_no, "invalid art-resolution '%s'", v);
+                        return false;
+                    }
+                    out.album_art_resolution = clamp_i(res, 128, 4096);
+                } else {
+                    set_err(err, err_cap, source_name, line_no, "unknown layout attribute '%s'", k);
+                    return false;
+                }
+            }
+            this_ctx = CTX_LAYOUT;
+        } else if (parent_ctx == CTX_LAYOUT) {
+            if (strcmp(kw, "chrome") == 0) {
+                this_ctx = CTX_CHROME;
+            } else if (strcmp(kw, "tabs") == 0) {
+                saw_tabs = true;
+                for (int t = 1; t < ntok; ++t) {
+                    char *eq = strchr(toks[t], '=');
+                    if (eq == NULL) {
+                        set_err(err, err_cap, source_name, line_no, "invalid tabs attribute '%s'", toks[t]);
+                        return false;
+                    }
+                    *eq = '\0';
+                    const char *k = toks[t];
+                    const char *v = eq + 1;
+                    if (strcmp(k, "position") == 0) {
+                        ccopy(out.tabs_position, sizeof(out.tabs_position), v);
+                    } else if (strcmp(k, "width") == 0) {
+                        float w = 186.0f;
+                        if (!parse_float_tok(v, &w)) {
+                            set_err(err, err_cap, source_name, line_no, "invalid tabs width '%s'", v);
+                            return false;
+                        }
+                        if (w >= 80.0f && w <= 420.0f) out.tabs_width = w;
+                    } else if (strcmp(k, "visible") == 0) {
+                        if (!parse_bool_tok(v, &out.show_nav_bar)) {
+                            set_err(err, err_cap, source_name, line_no, "invalid tabs visible '%s'", v);
+                            return false;
+                        }
+                    } else {
+                        set_err(err, err_cap, source_name, line_no, "unknown tabs attribute '%s'", k);
+                        return false;
+                    }
+                }
+                this_ctx = CTX_TABS;
+            } else {
+                set_err(err, err_cap, source_name, line_no, "unexpected directive '%s' under layout", kw);
+                return false;
+            }
+        } else if (parent_ctx == CTX_CHROME) {
+            if (strcmp(kw, "menu-bar") == 0) {
+                for (int t = 1; t < ntok; ++t) {
+                    char *eq = strchr(toks[t], '=');
+                    if (eq == NULL) continue;
+                    *eq = '\0';
+                    if (strcmp(toks[t], "visible") == 0) {
+                        if (!parse_bool_tok(eq + 1, &out.show_menu_bar)) {
+                            set_err(err, err_cap, source_name, line_no, "invalid menu-bar visible '%s'", eq + 1);
+                            return false;
+                        }
+                    } else if (strcmp(toks[t], "compact") == 0) {
+                        if (!parse_bool_tok(eq + 1, &out.compact_menu)) {
+                            set_err(err, err_cap, source_name, line_no, "invalid menu-bar compact '%s'", eq + 1);
+                            return false;
+                        }
+                    }
+                }
+                this_ctx = CTX_CHROME;
+            } else if (strcmp(kw, "player-bar") == 0) {
+                for (int t = 1; t < ntok; ++t) {
+                    char *eq = strchr(toks[t], '=');
+                    if (eq == NULL) continue;
+                    *eq = '\0';
+                    if (strcmp(toks[t], "dock") == 0) {
+                        if (strcasecmp(eq + 1, "bottom") == 0) out.player_bar_bottom = true;
+                        else if (strcasecmp(eq + 1, "top") == 0) out.player_bar_bottom = false;
+                        else {
+                            set_err(err, err_cap, source_name, line_no, "invalid player-bar dock '%s'", eq + 1);
+                            return false;
+                        }
+                    } else if (strcmp(toks[t], "height") == 0) {
+                        float h = 62.0f;
+                        if (!parse_float_tok(eq + 1, &h)) {
+                            set_err(err, err_cap, source_name, line_no, "invalid player-bar height '%s'", eq + 1);
+                            return false;
+                        }
+                        if (h >= 44.0f && h <= 120.0f) out.player_bar_height = h;
+                    }
+                }
+                this_ctx = CTX_PLAYER_BAR;
+            } else if (strcmp(kw, "status-bar") == 0) {
+                for (int t = 1; t < ntok; ++t) {
+                    char *eq = strchr(toks[t], '=');
+                    if (eq != NULL && strncmp(toks[t], "visible=", 8U) == 0) {
+                        (void)parse_bool_tok(eq + 1, &out.show_status_bar);
+                    }
+                }
+                this_ctx = CTX_CHROME;
+            } else {
+                set_err(err, err_cap, source_name, line_no, "unexpected directive '%s' under chrome", kw);
+                return false;
+            }
+        } else if (parent_ctx == CTX_PLAYER_BAR) {
+            if (strcmp(kw, "cover") == 0) {
+                for (int t = 1; t < ntok; ++t) {
+                    char *eq = strchr(toks[t], '=');
+                    if (eq != NULL && strncmp(toks[t], "size=", 5U) == 0) {
+                        float sz = 50.0f;
+                        if (parse_float_tok(eq + 1, &sz) && sz >= 24.0f && sz <= 96.0f) {
+                            out.player_cover_size = sz;
+                        }
+                    }
+                }
+            } else if (strcmp(kw, "controls") == 0 || strcmp(kw, "track-info") == 0) {
+                /* Declarative player-bar slots accepted as valid. */
+            } else if (strcmp(kw, "rating") == 0) {
+                for (int t = 1; t < ntok; ++t) {
+                    char *eq = strchr(toks[t], '=');
+                    if (eq == NULL) continue;
+                    *eq = '\0';
+                    if (strcmp(toks[t], "stars") == 0) {
+                        int st = 5;
+                        if (parse_int_tok(eq + 1, &st)) out.rating_stars = clamp_i(st, 1, 10);
+                    } else if (strcmp(toks[t], "half") == 0) {
+                        (void)parse_bool_tok(eq + 1, &out.rating_half);
+                    }
+                }
+            } else if (strcmp(kw, "preference") == 0) {
+                for (int t = 1; t < ntok; ++t) {
+                    char *eq = strchr(toks[t], '=');
+                    if (eq != NULL && strncmp(toks[t], "split=", 6U) == 0) {
+                        (void)parse_bool_tok(eq + 1, &out.preference_split);
+                    }
+                }
+            } else if (strcmp(kw, "volume") == 0) {
+                if (ntok >= 2) {
+                    ccopy(out.volume_mode, sizeof(out.volume_mode), toks[1]);
+                }
+            } else {
+                set_err(err, err_cap, source_name, line_no, "unexpected directive '%s' under player-bar", kw);
+                return false;
+            }
+            this_ctx = CTX_PLAYER_BAR;
+        } else if (parent_ctx == CTX_TABS) {
+            if (strcmp(kw, "tab") != 0 || ntok < 2) {
+                set_err(err, err_cap, source_name, line_no, "expected 'tab <name>' under tabs");
+                return false;
+            }
+            mzt_view tv;
+            if (!mzt_view_from_name(toks[1], &tv) || (int)tv < 0 || (int)tv >= MZT_NAV_TAB_COUNT) {
+                set_err(err, err_cap, source_name, line_no, "unknown tab '%s'", toks[1]);
+                return false;
+            }
+            if (!tab_seen[(int)tv] && parsed_tab_count < MZT_NAV_TAB_COUNT) {
+                tab_seen[(int)tv] = true;
+                parsed_tab_order[parsed_tab_count++] = tv;
+            }
+            for (int t = 2; t < ntok; ++t) {
+                char *eq = strchr(toks[t], '=');
+                if (eq == NULL) {
+                    set_err(err, err_cap, source_name, line_no, "expected key=value on tab '%s'", toks[1]);
+                    return false;
+                }
+                *eq = '\0';
+                const char *k = toks[t];
+                const char *v = eq + 1;
+                if (strcmp(k, "icon") == 0) {
+                    ccopy(out.tab_icons[(int)tv], sizeof(out.tab_icons[(int)tv]), v);
+                } else if (strcmp(k, "visible") == 0) {
+                    if (!parse_bool_tok(v, &out.tab_visible[(int)tv])) {
+                        set_err(err, err_cap, source_name, line_no, "invalid tab visible '%s'", v);
+                        return false;
+                    }
+                } else if (tv == MZT_VIEW_LIBRARY && strcmp(k, "mode") == 0) {
+                    if (strcasecmp(v, "explorer") == 0) out.library_explorer_mode = true;
+                    else if (strcasecmp(v, "panels") == 0) out.library_explorer_mode = false;
+                    else {
+                        set_err(err, err_cap, source_name, line_no, "invalid library mode '%s'", v);
+                        return false;
+                    }
+                } else if (tv == MZT_VIEW_QUEUE && strcmp(k, "row-height") == 0) {
+                    int rh = 20;
+                    if (parse_int_tok(v, &rh)) out.queue_row_height = clamp_i(rh, 18, 48);
+                } else if (tv == MZT_VIEW_PLAYLISTS && strcmp(k, "split") == 0) {
+                    float sp[2];
+                    if (parse_csv_floats(v, sp, 2) == 2) {
+                        out.playlists_split_sizes[0] = sp[0];
+                        out.playlists_split_sizes[1] = sp[1];
+                    }
+                } else if (tv == MZT_VIEW_PLAYLISTS && strcmp(k, "list-row-height") == 0) {
+                    int rh = 18;
+                    if (parse_int_tok(v, &rh)) out.playlists_list_row_height = clamp_i(rh, 18, 48);
+                } else if (tv == MZT_VIEW_PLAYLISTS && strcmp(k, "row-height") == 0) {
+                    int rh = 20;
+                    if (parse_int_tok(v, &rh)) out.playlists_row_height = clamp_i(rh, 18, 48);
+                } else if (tv == MZT_VIEW_SEARCH && strcmp(k, "row-pad") == 0) {
+                    int rp = 16;
+                    if (parse_int_tok(v, &rp)) out.search_row_pad = clamp_i(rp, 6, 40);
+                } else if (tv == MZT_VIEW_FILES && strcmp(k, "mode") == 0) {
+                    if (strcasecmp(v, "system") == 0 || strcasecmp(v, "freeroam") == 0) out.files_system_mode = true;
+                    else if (strcasecmp(v, "library") == 0) out.files_system_mode = false;
+                    else {
+                        set_err(err, err_cap, source_name, line_no, "invalid files mode '%s'", v);
+                        return false;
+                    }
+                } else if (tv == MZT_VIEW_FILES && strcmp(k, "row-height") == 0) {
+                    int rh = 18;
+                    if (parse_int_tok(v, &rh)) out.files_row_height = clamp_i(rh, 16, 40);
+                } else if (tv == MZT_VIEW_HISTORY && strcmp(k, "row-height") == 0) {
+                    int rh = 18;
+                    if (parse_int_tok(v, &rh)) out.history_row_height = clamp_i(rh, 18, 48);
+                } else if (tv == MZT_VIEW_EXTENSIONS && strcmp(k, "grid-cover") == 0) {
+                    int gc = 152;
+                    if (parse_int_tok(v, &gc)) out.ext_grid_cover = clamp_i(gc, 72, 240);
+                } else if (tv == MZT_VIEW_EXTENSIONS && strcmp(k, "list-row-height") == 0) {
+                    int rh = 48;
+                    if (parse_int_tok(v, &rh)) out.ext_list_row_height = clamp_i(rh, 18, 64);
+                } else {
+                    set_err(err, err_cap, source_name, line_no, "unknown attribute '%s' on tab '%s'", k, toks[1]);
+                    return false;
+                }
+            }
+            this_ctx = (tv == MZT_VIEW_LIBRARY) ? CTX_TAB_LIBRARY : CTX_TAB_OTHER;
+        } else if (parent_ctx == CTX_TAB_LIBRARY || parent_ctx == CTX_SPLIT_H || parent_ctx == CTX_SPLIT_V) {
+            if (strcmp(kw, "split") == 0 && ntok >= 2) {
+                bool is_h = (strcasecmp(toks[1], "horizontal") == 0);
+                bool is_v = (strcasecmp(toks[1], "vertical") == 0);
+                if (!is_h && !is_v) {
+                    set_err(err, err_cap, source_name, line_no, "invalid split axis '%s'", toks[1]);
+                    return false;
+                }
+                for (int t = 2; t < ntok; ++t) {
+                    char *eq = strchr(toks[t], '=');
+                    if (eq == NULL) continue;
+                    *eq = '\0';
+                    if (is_h && strcmp(toks[t], "sizes") == 0) {
+                        float vals[3];
+                        if (parse_csv_floats(eq + 1, vals, 3) == 3) {
+                            out.lib_split_sizes[0] = vals[0];
+                            out.lib_split_sizes[1] = vals[1];
+                            out.lib_split_sizes[2] = vals[2];
+                            out.artist_sidebar_width = vals[0];
+                            out.right_sidebar_width = vals[2];
+                        }
+                    } else if (is_h && strcmp(toks[t], "mins") == 0) {
+                        float vals[3];
+                        if (parse_csv_floats(eq + 1, vals, 3) == 3) {
+                            out.lib_split_mins[0] = vals[0];
+                            out.lib_split_mins[1] = vals[1];
+                            out.lib_split_mins[2] = vals[2];
+                        }
+                    } else if (is_v && strcmp(toks[t], "sizes") == 0) {
+                        float vals[2];
+                        if (parse_csv_floats(eq + 1, vals, 2) == 2) {
+                            out.center_split_sizes[0] = vals[0];
+                            out.center_split_sizes[1] = vals[1];
+                            float tot = vals[0] + vals[1];
+                            if (tot > 1.0f) out.album_grid_ratio = vals[0] / tot;
+                        }
+                    } else if (is_v && strcmp(toks[t], "mins") == 0) {
+                        float vals[2];
+                        if (parse_csv_floats(eq + 1, vals, 2) == 2) {
+                            out.center_split_mins[0] = vals[0];
+                            out.center_split_mins[1] = vals[1];
+                        }
+                    }
+                }
+                this_ctx = is_h ? CTX_SPLIT_H : CTX_SPLIT_V;
+            } else if (strcmp(kw, "panel") == 0 && ntok >= 2) {
+                const char *pname = toks[1];
+                if (strcmp(pname, "artists") == 0) {
+                    for (int t = 2; t < ntok; ++t) {
+                        char *eq = strchr(toks[t], '=');
+                        if (eq == NULL) continue;
+                        *eq = '\0';
+                        if (strcmp(toks[t], "row-height") == 0) {
+                            int rh = 18;
+                            if (parse_int_tok(eq + 1, &rh)) out.artists_row_height = clamp_i(rh, 18, 40);
+                        } else if (strcmp(toks[t], "show-counts") == 0) {
+                            (void)parse_bool_tok(eq + 1, &out.artists_show_counts);
+                        } else if (strcmp(toks[t], "group-by") == 0) {
+                            ccopy(out.artists_group_by, sizeof(out.artists_group_by), eq + 1);
+                        } else if (strcmp(toks[t], "visible") == 0) {
+                            (void)parse_bool_tok(eq + 1, &out.show_artist_sidebar);
+                        }
+                    }
+                    this_ctx = CTX_PANEL_OTHER;
+                } else if (strcmp(pname, "albums") == 0) {
+                    for (int t = 2; t < ntok; ++t) {
+                        char *eq = strchr(toks[t], '=');
+                        if (eq == NULL) continue;
+                        *eq = '\0';
+                        if (strcmp(toks[t], "art-size") == 0) {
+                            int sz = 176;
+                            if (parse_int_tok(eq + 1, &sz)) out.albums_art_size = clamp_i(sz, 96, 260);
+                        } else if (strcmp(toks[t], "sort") == 0) {
+                            ccopy(out.albums_sort, sizeof(out.albums_sort), eq + 1);
+                        } else if (strcmp(toks[t], "desc") == 0) {
+                            (void)parse_bool_tok(eq + 1, &out.albums_sort_desc);
+                        } else if (strcmp(toks[t], "visible") == 0) {
+                            (void)parse_bool_tok(eq + 1, &out.show_album_grid);
+                        }
+                    }
+                    this_ctx = CTX_PANEL_OTHER;
+                } else if (strcmp(pname, "tracks") == 0) {
+                    for (int t = 2; t < ntok; ++t) {
+                        char *eq = strchr(toks[t], '=');
+                        if (eq == NULL) continue;
+                        *eq = '\0';
+                        if (strcmp(toks[t], "row-height") == 0) {
+                            int rh = 20;
+                            if (parse_int_tok(eq + 1, &rh)) out.tracks_row_height = clamp_i(rh, 18, 48);
+                        } else if (strcmp(toks[t], "art-mode") == 0) {
+                            if (!mzt_art_mode_from_name(eq + 1, &out.tracks_art_mode)) {
+                                set_err(err, err_cap, source_name, line_no, "invalid art-mode '%s'", eq + 1);
+                                return false;
+                            }
+                            explicit_art_mode = true;
+                        } else if (strcmp(toks[t], "art-fit") == 0) {
+                            if (!mzt_art_fit_from_name(eq + 1, &out.tracks_art_fit)) {
+                                set_err(err, err_cap, source_name, line_no, "invalid art-fit '%s'", eq + 1);
+                                return false;
+                            }
+                        }
+                    }
+                    this_ctx = CTX_PANEL_TRACKS;
+                } else if (strcmp(pname, "right-sidebar") == 0) {
+                    for (int t = 2; t < ntok; ++t) {
+                        char *eq = strchr(toks[t], '=');
+                        if (eq == NULL) continue;
+                        *eq = '\0';
+                        if (strcmp(toks[t], "show-track-info") == 0) {
+                            (void)parse_bool_tok(eq + 1, &out.show_right_track_info);
+                        } else if (strcmp(toks[t], "show-queue") == 0) {
+                            (void)parse_bool_tok(eq + 1, &out.show_right_queue);
+                        } else if (strcmp(toks[t], "show-art") == 0) {
+                            (void)parse_bool_tok(eq + 1, &out.show_right_album_art);
+                        } else if (strcmp(toks[t], "visible") == 0) {
+                            (void)parse_bool_tok(eq + 1, &out.show_right_sidebar);
+                        } else if (strcmp(toks[t], "queue-row-height") == 0) {
+                            int rh = 18;
+                            if (parse_int_tok(eq + 1, &rh)) out.rs_queue_row_height = clamp_i(rh, 18, 48);
+                        } else if (strcmp(toks[t], "split") == 0) {
+                            float vals[3];
+                            if (parse_csv_floats(eq + 1, vals, 3) == 3) {
+                                out.right_split_sizes[0] = vals[0];
+                                out.right_split_sizes[1] = vals[1];
+                                out.right_split_sizes[2] = vals[2];
+                            }
+                        }
+                    }
+                    this_ctx = CTX_PANEL_OTHER;
+                } else {
+                    set_err(err, err_cap, source_name, line_no, "unknown panel '%s'", pname);
+                    return false;
+                }
+            } else {
+                set_err(err, err_cap, source_name, line_no, "unexpected directive '%s' inside library split", kw);
+                return false;
+            }
+        } else if (parent_ctx == CTX_PANEL_TRACKS) {
+            if (strcmp(kw, "columns") != 0) {
+                set_err(err, err_cap, source_name, line_no, "expected 'columns' under panel tracks, got '%s'", kw);
+                return false;
+            }
+            saw_columns = true;
+            memset(&parsed_cols, 0, sizeof(parsed_cols));
+            this_ctx = CTX_COLUMNS;
+        } else if (parent_ctx == CTX_COLUMNS) {
+            if (strcmp(kw, "col") != 0 || ntok < 2) {
+                set_err(err, err_cap, source_name, line_no, "expected 'col <key>' under columns");
+                return false;
+            }
+            if (parsed_cols.count >= MZT_MAX_TABLE_COLS) {
+                set_err(err, err_cap, source_name, line_no, "too many columns in table");
+                return false;
+            }
+            mzt_col_kind ck;
+            const char *clabel = NULL;
+            bool ralign = false;
+            float def_min = 40.0f;
+            if (!mzt_col_kind_from_key(toks[1], &ck, &clabel, &ralign, &def_min)) {
+                set_err(err, err_cap, source_name, line_no, "unknown column key '%s'", toks[1]);
+                return false;
+            }
+            mzt_col_spec *cs = &parsed_cols.cols[parsed_cols.count++];
+            memset(cs, 0, sizeof(*cs));
+            cs->kind = ck;
+            ccopy(cs->key, sizeof(cs->key), strcmp(toks[1], "art") == 0 ? "cover" : toks[1]);
+            ccopy(cs->label, sizeof(cs->label), clabel);
+            cs->right_align = ralign;
+            cs->min_width = def_min;
+            cs->baseline_width = def_min > 80.0f ? def_min : 80.0f;
+            cs->priority = MZT_COL_NORMAL;
+            cs->visible = true;
+            cs->absorber = (ck == MZT_CK_TITLE);
+
+            for (int t = 2; t < ntok; ++t) {
+                char *eq = strchr(toks[t], '=');
+                if (eq == NULL) {
+                    set_err(err, err_cap, source_name, line_no, "expected key=value on col '%s'", toks[1]);
+                    return false;
+                }
+                *eq = '\0';
+                const char *k = toks[t];
+                const char *v = eq + 1;
+                if (strcmp(k, "width") == 0) {
+                    float w = 0.0f;
+                    if (!parse_float_tok(v, &w) || w < 16.0f) {
+                        set_err(err, err_cap, source_name, line_no, "invalid column width '%s'", v);
+                        return false;
+                    }
+                    cs->baseline_width = w;
+                } else if (strcmp(k, "min") == 0) {
+                    float m = 0.0f;
+                    if (!parse_float_tok(v, &m) || m < 16.0f) {
+                        set_err(err, err_cap, source_name, line_no, "invalid column min '%s'", v);
+                        return false;
+                    }
+                    cs->min_width = m;
+                } else if (strcmp(k, "priority") == 0) {
+                    if (!mzt_col_priority_from_name(v, &cs->priority)) {
+                        set_err(err, err_cap, source_name, line_no, "invalid column priority '%s'", v);
+                        return false;
+                    }
+                } else if (strcmp(k, "absorber") == 0) {
+                    if (!parse_bool_tok(v, &cs->absorber)) {
+                        set_err(err, err_cap, source_name, line_no, "invalid column absorber '%s'", v);
+                        return false;
+                    }
+                } else if (strcmp(k, "visible") == 0) {
+                    if (!parse_bool_tok(v, &cs->visible)) {
+                        set_err(err, err_cap, source_name, line_no, "invalid column visible '%s'", v);
+                        return false;
+                    }
+                } else if (strcmp(k, "art") == 0) {
+                    if (strcasecmp(v, "inline") == 0) {
+                        cs->inline_art = true;
+                        if (!explicit_art_mode) out.tracks_art_mode = MZT_ART_INLINE;
+                    } else if (strcasecmp(v, "none") == 0) {
+                        cs->inline_art = false;
+                    } else {
+                        set_err(err, err_cap, source_name, line_no, "invalid column art '%s'", v);
+                        return false;
+                    }
+                } else {
+                    set_err(err, err_cap, source_name, line_no, "unknown column attribute '%s'", k);
+                    return false;
+                }
+            }
+            if (cs->kind == MZT_CK_TITLE) cs->visible = true;
+            this_ctx = CTX_COLUMNS;
+        } else {
+            set_err(err, err_cap, source_name, line_no, "unexpected directive '%s'", kw);
+            return false;
+        }
+
+        stack[level + 1] = this_ctx;
+        prev_level = level;
+    }
+
+    if (!saw_layout) {
+        set_err(err, err_cap, source_name, 0, "missing root 'layout' directive");
+        return false;
+    }
+
+    if (saw_tabs && parsed_tab_count > 0) {
+        for (int i = 0; i < MZT_NAV_TAB_COUNT && parsed_tab_count < MZT_NAV_TAB_COUNT; ++i) {
+            if (!tab_seen[i]) {
+                parsed_tab_order[parsed_tab_count++] = (mzt_view)i;
+            }
+        }
+        for (int i = 0; i < MZT_NAV_TAB_COUNT; ++i) {
+            out.tab_order[i] = parsed_tab_order[i];
+        }
+    }
+
+    if (saw_columns && parsed_cols.count > 0) {
+        /* Copy default drop order keys and replace track_cols. */
+        parsed_cols.drop_order_count = out.track_cols.drop_order_count;
+        for (int i = 0; i < out.track_cols.drop_order_count; ++i) {
+            ccopy(parsed_cols.drop_order[i], sizeof(parsed_cols.drop_order[i]), out.track_cols.drop_order[i]);
+        }
+        out.track_cols = parsed_cols;
+    }
+
+    /* Keep inline_art synced with tracks_art_mode. */
+    int tidx = mzt_col_table_find_kind(&out.track_cols, MZT_CK_TITLE);
+    if (tidx >= 0) {
+        if (out.tracks_art_mode == MZT_ART_INLINE || out.tracks_art_mode == MZT_ART_BOTH) {
+            out.track_cols.cols[tidx].inline_art = true;
+        } else {
+            out.track_cols.cols[tidx].inline_art = false;
+        }
+    }
+    mzt_layout_sync_cols_from_table(&out);
+
+    *cfg = out;
+    return true;
+}
+
+size_t mzt_layout_dsl_format(const mzt_layout_config *cfg, char *out, size_t cap) {
+    if (cfg == NULL || out == NULL || cap == 0U) return 0U;
+    out[0] = '\0';
+    dsl_buf b = {out, cap, 0U, false};
+
+    db_printf(&b, "# Muzaiten workspace layout\n");
+    db_printf(&b, "layout version=%d preset=%s theme=%s skin=%s default-view=%s status-bar=%s art-resolution=%d\n",
+              cfg->version > 0 ? cfg->version : 1,
+              mzt_preset_name(cfg->preset),
+              mzt_theme_name(cfg->theme),
+              cfg->skin_name[0] ? cfg->skin_name : "classic",
+              mzt_view_name(cfg->default_view),
+              yesno(cfg->show_status_bar),
+              cfg->album_art_resolution > 0 ? cfg->album_art_resolution : 512);
+
+    db_printf(&b, "  chrome\n");
+    db_printf(&b, "    menu-bar visible=%s compact=%s\n",
+              yesno(cfg->show_menu_bar), yesno(cfg->compact_menu));
+    db_printf(&b, "    player-bar dock=%s height=%d\n",
+              cfg->player_bar_bottom ? "bottom" : "top",
+              (int)lroundf(cfg->player_bar_height > 0.0f ? cfg->player_bar_height : 62.0f));
+    db_printf(&b, "      cover size=%d\n",
+              (int)lroundf(cfg->player_cover_size > 0.0f ? cfg->player_cover_size : 50.0f));
+    db_printf(&b, "      controls prev play next\n");
+    db_printf(&b, "      track-info\n");
+    db_printf(&b, "      rating stars=%d half=%s\n",
+              cfg->rating_stars > 0 ? cfg->rating_stars : 5, yesno(cfg->rating_half));
+    db_printf(&b, "      preference split=%s\n", yesno(cfg->preference_split));
+    db_printf(&b, "      volume %s\n", cfg->volume_mode[0] ? cfg->volume_mode : "popover");
+
+    db_printf(&b, "  tabs position=%s width=%d visible=%s\n",
+              cfg->tabs_position[0] ? cfg->tabs_position : "top",
+              (int)lroundf(cfg->tabs_width > 0.0f ? cfg->tabs_width : 186.0f),
+              yesno(cfg->show_nav_bar));
+
+    for (int i = 0; i < MZT_NAV_TAB_COUNT; ++i) {
+        mzt_view tv = cfg->tab_order[i];
+        if ((int)tv < 0 || (int)tv >= MZT_NAV_TAB_COUNT) continue;
+        const char *icon = cfg->tab_icons[(int)tv][0] ? cfg->tab_icons[(int)tv] : mzt_view_name(tv);
+        const char *vis = yesno(cfg->tab_visible[(int)tv]);
+
+        if (tv == MZT_VIEW_QUEUE) {
+            db_printf(&b, "    tab queue icon=%s visible=%s row-height=%d\n",
+                      icon, vis, cfg->queue_row_height);
+        } else if (tv == MZT_VIEW_LIBRARY) {
+            db_printf(&b, "    tab library icon=%s visible=%s mode=%s\n",
+                      icon, vis, cfg->library_explorer_mode ? "explorer" : "panels");
+            db_printf(&b, "      split horizontal sizes=%d,%d,%d mins=%d,%d,%d\n",
+                      (int)lroundf(cfg->artist_sidebar_width),
+                      (int)lroundf(cfg->lib_split_sizes[1]),
+                      (int)lroundf(cfg->right_sidebar_width),
+                      (int)lroundf(cfg->lib_split_mins[0]),
+                      (int)lroundf(cfg->lib_split_mins[1]),
+                      (int)lroundf(cfg->lib_split_mins[2]));
+            db_printf(&b, "        panel artists row-height=%d show-counts=%s group-by=%s visible=%s\n",
+                      cfg->artists_row_height,
+                      yesno(cfg->artists_show_counts),
+                      cfg->artists_group_by[0] ? cfg->artists_group_by : "album_artist",
+                      yesno(cfg->show_artist_sidebar));
+            db_printf(&b, "        split vertical sizes=%d,%d mins=%d,%d\n",
+                      (int)lroundf(cfg->center_split_sizes[0]),
+                      (int)lroundf(cfg->center_split_sizes[1]),
+                      (int)lroundf(cfg->center_split_mins[0]),
+                      (int)lroundf(cfg->center_split_mins[1]));
+            db_printf(&b, "          panel albums art-size=%d sort=%s desc=%s visible=%s\n",
+                      cfg->albums_art_size,
+                      cfg->albums_sort[0] ? cfg->albums_sort : "year",
+                      yesno(cfg->albums_sort_desc),
+                      yesno(cfg->show_album_grid));
+            db_printf(&b, "          panel tracks row-height=%d art-mode=%s art-fit=%s\n",
+                      cfg->tracks_row_height,
+                      mzt_art_mode_name(cfg->tracks_art_mode),
+                      mzt_art_fit_name(cfg->tracks_art_fit));
+            db_printf(&b, "            columns\n");
+            for (int c = 0; c < cfg->track_cols.count; ++c) {
+                const mzt_col_spec *cs = &cfg->track_cols.cols[c];
+                db_printf(&b, "              col %s width=%d min=%d priority=%s",
+                          cs->key,
+                          (int)lroundf(cs->baseline_width),
+                          (int)lroundf(cs->min_width),
+                          mzt_col_priority_name(cs->priority));
+                if (cs->absorber) db_printf(&b, " absorber=yes");
+                if (cs->kind == MZT_CK_TITLE) {
+                    bool inl = (cfg->tracks_art_mode == MZT_ART_INLINE ||
+                                cfg->tracks_art_mode == MZT_ART_BOTH || cs->inline_art);
+                    db_printf(&b, " art=%s", inl ? "inline" : "none");
+                }
+                db_printf(&b, " visible=%s\n", yesno(cs->visible));
+            }
+            db_printf(&b, "        panel right-sidebar show-track-info=%s show-queue=%s show-art=%s visible=%s queue-row-height=%d split=%d,%d,%d\n",
+                      yesno(cfg->show_right_track_info),
+                      yesno(cfg->show_right_queue),
+                      yesno(cfg->show_right_album_art),
+                      yesno(cfg->show_right_sidebar),
+                      cfg->rs_queue_row_height,
+                      (int)lroundf(cfg->right_split_sizes[0]),
+                      (int)lroundf(cfg->right_split_sizes[1]),
+                      (int)lroundf(cfg->right_split_sizes[2]));
+        } else if (tv == MZT_VIEW_PLAYLISTS) {
+            db_printf(&b, "    tab playlists icon=%s visible=%s split=%d,%d list-row-height=%d row-height=%d\n",
+                      icon, vis,
+                      (int)lroundf(cfg->playlists_split_sizes[0]),
+                      (int)lroundf(cfg->playlists_split_sizes[1]),
+                      cfg->playlists_list_row_height,
+                      cfg->playlists_row_height);
+        } else if (tv == MZT_VIEW_SEARCH) {
+            db_printf(&b, "    tab search icon=%s visible=%s row-pad=%d\n",
+                      icon, vis, cfg->search_row_pad);
+        } else if (tv == MZT_VIEW_FILES) {
+            db_printf(&b, "    tab files icon=%s visible=%s mode=%s row-height=%d\n",
+                      icon, vis, cfg->files_system_mode ? "system" : "library", cfg->files_row_height);
+        } else if (tv == MZT_VIEW_HISTORY) {
+            db_printf(&b, "    tab history icon=%s visible=%s row-height=%d\n",
+                      icon, vis, cfg->history_row_height);
+        } else if (tv == MZT_VIEW_EXTENSIONS) {
+            db_printf(&b, "    tab extensions icon=%s visible=%s grid-cover=%d list-row-height=%d\n",
+                      icon, vis, cfg->ext_grid_cover, cfg->ext_list_row_height);
+        }
+    }
+
+    return b.overflow ? 0U : b.len;
+}
+
+bool mzt_atomic_write_file(const char *path, const void *data, size_t len,
+                           char *err, size_t err_cap) {
+    if (path == NULL || path[0] == '\0' || (data == NULL && len > 0U)) {
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "invalid file path");
+        return false;
+    }
+
+    const char *slash = strrchr(path, '/');
+    if (slash != NULL && slash > path) {
+        char dir[PATH_MAX];
+        size_t dlen = (size_t)(slash - path);
+        if (dlen < sizeof(dir)) {
+            memcpy(dir, path, dlen);
+            dir[dlen] = '\0';
+            (void)mzt_paths_mkdir_p(dir, 0755);
+        }
+    }
+
+    char tmp_path[PATH_MAX];
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", path, (long)getpid());
+    if (n <= 0 || (size_t)n >= sizeof(tmp_path)) {
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "path too long");
+        return false;
+    }
+
+    FILE *fp = fopen(tmp_path, "wb");
+    if (fp == NULL) {
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "open %s: %s", tmp_path, strerror(errno));
+        return false;
+    }
+    size_t wr = len > 0U ? fwrite(data, 1U, len, fp) : 0U;
+    int fl = fflush(fp);
+    int cl = fclose(fp);
+    if (wr != len || fl != 0 || cl != 0) {
+        (void)unlink(tmp_path);
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "write failed for %s", path);
+        return false;
+    }
+    if (rename(tmp_path, path) != 0) {
+        int e = errno;
+        (void)unlink(tmp_path);
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "rename %s: %s", path, strerror(e));
+        return false;
+    }
+    return true;
+}
+
+bool mzt_layout_dsl_load_file(mzt_layout_config *cfg, const char *path,
+                              char *err, size_t err_cap) {
+    if (cfg == NULL || path == NULL || path[0] == '\0') {
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "invalid layout path");
+        return false;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) {
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "open %s: %s", path, strerror(errno));
+        return false;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return false;
+    }
+    long sz = ftell(fp);
+    if (sz <= 0 || sz > 262144L) {
+        fclose(fp);
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "invalid layout file size: %s", path);
+        return false;
+    }
+    rewind(fp);
+    char *buf = (char *)malloc((size_t)sz + 1U);
+    if (buf == NULL) {
+        fclose(fp);
+        return false;
+    }
+    size_t rd = fread(buf, 1U, (size_t)sz, fp);
+    fclose(fp);
+    buf[rd] = '\0';
+
+    /* Backward read fallback for legacy JSON layout files if explicitly passed. */
+    size_t p = 0U;
+    while (p < rd && isspace((unsigned char)buf[p])) p++;
+    bool ok = false;
+    if (p < rd && buf[p] == '{') {
+        ok = mzt_layout_parse_json(cfg, buf, rd);
+        if (!ok && err != NULL && err_cap > 0U) {
+            snprintf(err, err_cap, "failed parsing legacy layout JSON: %s", path);
+        }
+    } else {
+        ok = mzt_layout_dsl_parse(cfg, buf, rd, path, err, err_cap);
+    }
+    free(buf);
+    return ok;
+}
+
+bool mzt_layout_dsl_save_file(const mzt_layout_config *cfg, const char *path,
+                              char *err, size_t err_cap) {
+    if (cfg == NULL || path == NULL || path[0] == '\0') {
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "invalid layout path");
+        return false;
+    }
+    char buf[8192];
+    size_t len = mzt_layout_dsl_format(cfg, buf, sizeof(buf));
+    if (len == 0U || len >= sizeof(buf)) {
+        if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "layout DSL buffer overflow");
+        return false;
+    }
+    return mzt_atomic_write_file(path, buf, len, err, err_cap);
+}

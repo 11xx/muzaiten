@@ -1,4 +1,5 @@
 #include "ui_internal.h"
+#include "sha256.h"
 #include "studio_bridge.h"
 
 #include <umber/autopsy.h>
@@ -562,7 +563,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         return false;
     }
 
-    /* 4. Verify column toggles */
+    /* 4. Verify column toggles (accounting for responsive auto-drop at narrow table widths) */
     int cols_before = ui->active_col_count;
     ui->layout.col_album = false;
     ui->layout.col_rating = false;
@@ -570,17 +571,22 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         !validate_frame_geometry(&ui->last_gframe, vw, vh, "col-toggles")) {
         return false;
     }
-    if (ui->active_col_count != cols_before - 2) {
-        fprintf(stderr, "smoke-layout: expected %d active columns after hiding album+rating, got %d\n",
-                cols_before - 2, ui->active_col_count);
+    bool found_album = false, found_rating = false;
+    for (int ci = 0; ci < ui->active_col_count; ++ci) {
+        if (ui->active_cols[ci].col_kind == COL_KIND_ALBUM) found_album = true;
+        if (ui->active_cols[ci].col_kind == COL_KIND_RATING) found_rating = true;
+    }
+    if (found_album || found_rating || ui->active_col_count >= cols_before) {
+        fprintf(stderr, "smoke-layout: hiding album+rating failed (before=%d after=%d album=%d rating=%d)\n",
+                cols_before, ui->active_col_count, found_album ? 1 : 0, found_rating ? 1 : 0);
         return false;
     }
-    if (mzt_find_box(&ui->last_gframe, (uint64_t)(ID_TH_BASE + (cols_before - 2)), &chk)) {
+    if (mzt_find_box(&ui->last_gframe, (uint64_t)(ID_TH_BASE + ui->active_col_count), &chk)) {
         fprintf(stderr, "smoke-layout: unexpected extra table header box after hiding columns\n");
         return false;
     }
 
-    /* 5. Verify JSON save + reload round-trip (including theme) */
+    /* 5. Verify 2-space .layout DSL parse -> format -> parse exact round-trip + invalid-indent refusal */
     char save_path[PATH_MAX];
     if (layout_roundtrip_path != NULL && layout_roundtrip_path[0] != '\0') {
         snprintf(save_path, sizeof(save_path), "%s", layout_roundtrip_path);
@@ -588,25 +594,339 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         mzt_paths_smoke_layout_file(&ui->paths, save_path, sizeof(save_path));
     }
     char err[256] = "";
-    if (!mzt_layout_save_json_file(&ui->layout, save_path, err, sizeof(err))) {
-        fprintf(stderr, "smoke-layout: JSON save failed: %s\n", err);
+    char dsl_buf1[16384], dsl_buf2[16384];
+    if (!mzt_layout_dsl_format(&ui->layout, dsl_buf1, sizeof(dsl_buf1))) {
+        fprintf(stderr, "smoke-layout: .layout DSL format failed\n");
+        return false;
+    }
+    mzt_layout_config dsl_parsed;
+    mzt_layout_apply_preset(&dsl_parsed, MZT_PRESET_COMPACT);
+    if (!mzt_layout_dsl_parse(&dsl_parsed, dsl_buf1, strlen(dsl_buf1), "smoke.layout", err, sizeof(err))) {
+        fprintf(stderr, "smoke-layout: .layout DSL parse failed: %s\n", err);
+        return false;
+    }
+    if (!mzt_layout_dsl_format(&dsl_parsed, dsl_buf2, sizeof(dsl_buf2)) ||
+        strcmp(dsl_buf1, dsl_buf2) != 0 ||
+        !mzt_layout_equals(&ui->layout, &dsl_parsed)) {
+        fprintf(stderr, "smoke-layout: .layout DSL parse->format->parse round-trip mismatch\n");
+        return false;
+    }
+    /* Invalid indent & non-declarative refusals must fail with explicit error */
+    static const char *const bad_dsls[4] = {
+        "layout version=1\n\tchrome\n",
+        "layout version=1\n   chrome\n",
+        "layout version=1\n    chrome\n",
+        "layout version=1\n  chrome { visible=yes }\n",
+    };
+    for (int bi = 0; bi < 4; ++bi) {
+        mzt_layout_config tmp_bad;
+        mzt_layout_apply_preset(&tmp_bad, MZT_PRESET_CLASSIC);
+        err[0] = '\0';
+        if (mzt_layout_dsl_parse(&tmp_bad, bad_dsls[bi], strlen(bad_dsls[bi]),
+                                 "bad.layout", err, sizeof(err)) || err[0] == '\0') {
+            fprintf(stderr, "smoke-layout: bad .layout case %d was not refused cleanly\n", bi);
+            return false;
+        }
+    }
+
+    /* Legacy JSON fallback round-trip */
+    char json_tmp[PATH_MAX + 32];
+    int jn = snprintf(json_tmp, sizeof(json_tmp), "%s.legacy.json", save_path);
+    if (jn <= 0 || (size_t)jn >= sizeof(json_tmp)) {
+        fprintf(stderr, "smoke-layout: legacy JSON path overflow\n");
+        return false;
+    }
+    if (!mzt_layout_save_json_file(&ui->layout, json_tmp, err, sizeof(err))) {
+        fprintf(stderr, "smoke-layout: legacy JSON save failed: %s\n", err);
         return false;
     }
     mzt_layout_config reloaded;
     mzt_layout_apply_preset(&reloaded, MZT_PRESET_COMPACT);
-    if (!mzt_layout_load_json_file(&reloaded, save_path, err, sizeof(err))) {
-        fprintf(stderr, "smoke-layout: JSON reload failed: %s\n", err);
+    err[0] = '\0';
+    if (!mzt_layout_dsl_load_file(&reloaded, json_tmp, err, sizeof(err)) ||
+        !mzt_layout_equals(&ui->layout, &reloaded)) {
+        fprintf(stderr, "smoke-layout: legacy JSON fallback load mismatch: %s\n", err);
+        (void)remove(json_tmp);
         return false;
     }
-    if (!mzt_layout_equals(&ui->layout, &reloaded)) {
-        fprintf(stderr, "smoke-layout: reloaded layout config does not match saved config\n");
+    (void)remove(json_tmp);
+
+    /* 6. Verify Mahaf-style .skin parser + token application + '=' refusal */
+    static const char sample_skin[] =
+        "# Sample skin\n"
+        "[light]\n"
+        "accent bg #2ec27e\n"
+        "chrome bg #f5f4f3\n"
+        "[motion]\n"
+        "scroll friction 12.5\n"
+        "scroll stop 0.28\n";
+    mzt_skin sk;
+    mzt_skin_init_defaults(&sk);
+    if (!mzt_skin_parse(&sk, sample_skin, sizeof(sample_skin) - 1U, "sample.skin", err, sizeof(err)) ||
+        sk.light.accent != MZT_RGBA(0x2e, 0xc2, 0x7e, 0xff) ||
+        sk.light.window_base != MZT_RGBA(0xf5, 0xf4, 0xf3, 0xff) ||
+        fabs(sk.motion.scroll_friction - 12.5) > 0.01 ||
+        fabs(sk.motion.scroll_stop_sec - 0.28) > 0.01) {
+        fprintf(stderr, "smoke-layout: .skin parse/application failed: %s\n", err);
         return false;
+    }
+    char skin_fmt[8192];
+    size_t sk_len = mzt_skin_format(&sk, skin_fmt, sizeof(skin_fmt));
+    mzt_skin sk_rt;
+    mzt_skin_init_defaults(&sk_rt);
+    if (sk_len == 0U || !mzt_skin_parse(&sk_rt, skin_fmt, sk_len, "rt.skin", err, sizeof(err)) ||
+        sk_rt.light.accent != sk.light.accent ||
+        fabs(sk_rt.motion.scroll_friction - sk.motion.scroll_friction) > 0.01) {
+        fprintf(stderr, "smoke-layout: .skin format->parse round-trip failed: %s\n", err);
+        return false;
+    }
+    mzt_skin bad_sk;
+    mzt_skin_init_defaults(&bad_sk);
+    static const char bad_skin_src[] = "[light]\naccent = #112233\n";
+    if (mzt_skin_parse(&bad_sk, bad_skin_src, sizeof(bad_skin_src) - 1U, "bad.skin", err, sizeof(err))) {
+        fprintf(stderr, "smoke-layout: .skin parser failed to refuse '=' syntax\n");
+        return false;
+    }
+
+    /* 7. Verify Hash-Aware Config-vs-State Ownership */
+    mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+    char ws_state_path[PATH_MAX], sess_state_path[PATH_MAX];
+    mzt_paths_workspace_state_file(&ui->paths, ws_state_path, sizeof(ws_state_path));
+    mzt_paths_session_state_file(&ui->paths, sess_state_path, sizeof(sess_state_path));
+    (void)remove(save_path);
+    (void)remove(ws_state_path);
+    (void)remove(sess_state_path);
+    mzt_ui_set_layout_path(ui, save_path);
+    /* Initial save creates clean base .layout in config */
+    if (!mzt_ui_save_layout_to_config(ui, err, sizeof(err))) {
+        fprintf(stderr, "smoke-layout: initial save_layout_to_config failed: %s\n", err);
+        return false;
+    }
+    char hash_before[65] = "";
+    if (!mzt_sha256_file_hex(save_path, hash_before)) {
+        fprintf(stderr, "smoke-layout: sha256_file_hex failed on saved .layout\n");
+        return false;
+    }
+    /* Runtime adjustment persists ONLY to workspace.state, NEVER touches .layout on disk */
+    ui->layout.artist_sidebar_width = 246.0f;
+    ui->layout.lib_split_sizes[0] = 246.0f;
+    ui->layout.tracks_row_height = 28;
+    mzt_ui_persist_workspace_runtime(ui);
+    mzt_ui_save_session(ui, width, height);
+
+    char hash_after_drag[65] = "";
+    if (!mzt_sha256_file_hex(save_path, hash_after_drag) || strcmp(hash_before, hash_after_drag) != 0) {
+        fprintf(stderr, "smoke-layout: runtime drag unexpectedly modified base .layout on disk!\n");
+        return false;
+    }
+    /* Reload with matching hash: runtime deltas MUST persist! */
+    mzt_layout_config loaded_ws;
+    mzt_workspace_load_result wres;
+    if (!mzt_workspace_load(&ui->paths, save_path, MZT_PRESET_CLASSIC, &loaded_ws, &wres, err, sizeof(err)) ||
+        !wres.applied_workspace_state ||
+        fabsf(loaded_ws.artist_sidebar_width - 246.0f) > 0.5f ||
+        loaded_ws.tracks_row_height != 28) {
+        fprintf(stderr, "smoke-layout: matching-hash workspace.state reload failed (applied=%d w=%.1f rh=%d)\n",
+                wres.applied_workspace_state ? 1 : 0, (double)loaded_ws.artist_sidebar_width,
+                loaded_ws.tracks_row_height);
+        return false;
+    }
+    /* Hand-edit .layout on disk: hash mismatch -> edited .layout MUST win immediately! */
+    mzt_layout_config hand_edited = loaded_ws;
+    hand_edited.artist_sidebar_width = 212.0f;
+    hand_edited.lib_split_sizes[0] = 212.0f;
+    hand_edited.tracks_row_height = 24;
+    if (!mzt_layout_dsl_save_file(&hand_edited, save_path, err, sizeof(err))) {
+        fprintf(stderr, "smoke-layout: hand-edit write failed: %s\n", err);
+        return false;
+    }
+    if (!mzt_workspace_load(&ui->paths, save_path, MZT_PRESET_CLASSIC, &loaded_ws, &wres, err, sizeof(err)) ||
+        !wres.base_hash_changed ||
+        wres.applied_workspace_state ||
+        fabsf(loaded_ws.artist_sidebar_width - 212.0f) > 0.5f ||
+        loaded_ws.tracks_row_height != 24 ||
+        strcmp(wres.notice, "Reloaded layout from config") != 0) {
+        fprintf(stderr, "smoke-layout: hash-changed .layout did not override stale workspace.state (chg=%d w=%.1f notice='%s')\n",
+                wres.base_hash_changed ? 1 : 0, (double)loaded_ws.artist_sidebar_width, wres.notice);
+        return false;
+    }
+    /* Reset layout to base clears workspace.state without wiping session.state */
+    ui->layout.tracks_row_height = 36;
+    mzt_ui_persist_workspace_runtime(ui);
+    if (!mzt_ui_reset_layout_to_base(ui, err, sizeof(err)) || ui->layout.tracks_row_height != 24) {
+        fprintf(stderr, "smoke-layout: reset_layout_to_base failed (rh=%d)\n", ui->layout.tracks_row_height);
+        return false;
+    }
+    mzt_session_state sess_check;
+    if (!mzt_session_load(&ui->paths, &sess_check) || sess_check.window_w != width) {
+        fprintf(stderr, "smoke-layout: reset_layout_to_base unexpectedly wiped session.state\n");
+        return false;
+    }
+
+    /* 8. Verify NeighborColumnResizer trade math + ResponsiveColumnLayout drop order */
+    mzt_col_table ctbl;
+    mzt_col_table_init_tracks(&ctbl);
+    mzt_col_solved solved_wide;
+    mzt_columns_solve(&ctbl, MZT_ART_SEPARATE, 1100.0f, 6.0f, &solved_wide);
+    if (solved_wide.count < 6) {
+        fprintf(stderr, "smoke-layout: expected >=6 visible cols on wide viewport, got %d\n", solved_wide.count);
+        return false;
+    }
+    /* Trade resize between col 2 (title) and col 3 (album): pair sum constant & locked right edge */
+    int idx_a = solved_wide.col_indices[2];
+    int idx_b = solved_wide.col_indices[3];
+    float sum_before = solved_wide.widths[2] + solved_wide.widths[3];
+    float last_before = solved_wide.widths[solved_wide.count - 1];
+    if (!mzt_columns_trade_resize(&ctbl, &solved_wide, 2, 40.0f)) {
+        fprintf(stderr, "smoke-layout: NeighborColumnResizer trade resize returned false\n");
+        return false;
+    }
+    float sum_after = ctbl.cols[idx_a].baseline_width + ctbl.cols[idx_b].baseline_width;
+    if (fabsf(sum_after - sum_before) > 0.5f) {
+        fprintf(stderr, "smoke-layout: column trade did not preserve pair sum (%.1f vs %.1f)\n",
+                (double)sum_before, (double)sum_after);
+        return false;
+    }
+    /* Last visible column handle must be refused (locked right edge) */
+    if (mzt_columns_trade_resize(&ctbl, &solved_wide, solved_wide.count - 1, 20.0f) ||
+        fabsf(solved_wide.widths[solved_wide.count - 1] - last_before) > 0.5f) {
+        fprintf(stderr, "smoke-layout: rightmost column edge was not locked\n");
+        return false;
+    }
+    /* Narrow viewport must drop HideEarly before Normal and keep Keep (title) */
+    mzt_col_table ctbl_narrow;
+    mzt_col_table_init_tracks(&ctbl_narrow);
+    mzt_col_solved solved_narrow;
+    mzt_columns_solve(&ctbl_narrow, MZT_ART_SEPARATE, 340.0f, 6.0f, &solved_narrow);
+    bool title_present = false;
+    for (int i = 0; i < solved_narrow.count; ++i) {
+        if (ctbl_narrow.cols[solved_narrow.col_indices[i]].kind == MZT_CK_TITLE) title_present = true;
+    }
+    if (!title_present || solved_narrow.count >= solved_wide.count) {
+        fprintf(stderr, "smoke-layout: ResponsiveColumnLayout failed dropping on narrow viewport (vis=%d)\n",
+                solved_narrow.count);
+        return false;
+    }
+
+    /* 9. Verify Ctrl+Scroll clamping on Artists, AlbumGrid, Tracks, Files, Extensions + SmoothScroller */
+    mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+    gishur_box b_as = {0}, b_alb = {0}, b_lv = {0};
+    if (!mzt_find_box(&ui->last_gframe, ID_ARTIST_SIDEBAR, &b_as) ||
+        !mzt_find_box(&ui->last_gframe, ID_ALBUM_PANE, &b_alb) ||
+        !mzt_find_box(&ui->last_gframe, ID_LIST_VIEWPORT, &b_lv)) {
+        fprintf(stderr, "smoke-layout: missing boxes for Ctrl+Scroll check\n");
+        return false;
+    }
+    for (int k = 0; k < 30; ++k) (void)mzt_ui_handle_wheel(ui, b_as.x + 10.0f, b_as.y + 10.0f, 1.0f, true, false, ipc);
+    int art_max = ui->layout.artists_row_height;
+    for (int k = 0; k < 30; ++k) (void)mzt_ui_handle_wheel(ui, b_as.x + 10.0f, b_as.y + 10.0f, -1.0f, true, false, ipc);
+    int art_min = ui->layout.artists_row_height;
+
+    for (int k = 0; k < 30; ++k) (void)mzt_ui_handle_wheel(ui, b_alb.x + 10.0f, b_alb.y + 10.0f, 1.0f, true, false, ipc);
+    int alb_max = ui->layout.albums_art_size;
+    for (int k = 0; k < 30; ++k) (void)mzt_ui_handle_wheel(ui, b_alb.x + 10.0f, b_alb.y + 10.0f, -1.0f, true, false, ipc);
+    int alb_min = ui->layout.albums_art_size;
+
+    for (int k = 0; k < 30; ++k) (void)mzt_ui_handle_wheel(ui, b_lv.x + 10.0f, b_lv.y + 10.0f, 1.0f, true, false, ipc);
+    int trk_max = ui->layout.tracks_row_height;
+    for (int k = 0; k < 30; ++k) (void)mzt_ui_handle_wheel(ui, b_lv.x + 10.0f, b_lv.y + 10.0f, -1.0f, true, false, ipc);
+    int trk_min = ui->layout.tracks_row_height;
+
+    mzt_ui_set_view(ui, MZT_VIEW_FILES);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+    for (int k = 0; k < 30; ++k) (void)mzt_ui_handle_wheel(ui, 300.0f, 300.0f, 1.0f, true, false, ipc);
+    int fil_max = ui->layout.files_row_height;
+    for (int k = 0; k < 30; ++k) (void)mzt_ui_handle_wheel(ui, 300.0f, 300.0f, -1.0f, true, false, ipc);
+    int fil_min = ui->layout.files_row_height;
+
+    mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+    for (int k = 0; k < 30; ++k) (void)mzt_ui_handle_wheel(ui, 300.0f, 220.0f, 1.0f, true, false, ipc);
+    int ext_max = ui->layout.ext_grid_cover;
+    for (int k = 0; k < 30; ++k) (void)mzt_ui_handle_wheel(ui, 300.0f, 220.0f, -1.0f, true, false, ipc);
+    int ext_min = ui->layout.ext_grid_cover;
+
+    if (art_min != 18 || art_max != 40 || alb_min != 96 || alb_max != 260 ||
+        trk_min != 18 || trk_max != 48 || fil_min != 16 || fil_max != 40 ||
+        ext_min != 72 || ext_max != 240) {
+        fprintf(stderr,
+                "smoke-layout: Ctrl+Scroll clamping mismatch: art=%d..%d alb=%d..%d trk=%d..%d fil=%d..%d ext=%d..%d\n",
+                art_min, art_max, alb_min, alb_max, trk_min, trk_max, fil_min, fil_max, ext_min, ext_max);
+        return false;
+    }
+
+    /* SmoothScroller curve check */
+    mzt_smooth_scroller sm_test;
+    mzt_smooth_init(&sm_test);
+    double sc_pos = 0.0;
+    (void)mzt_smooth_apply_wheel(&sm_test, &sc_pos, MZT_SCROLL_WHEEL_STEP_PX, false, 1000.0, 1000.0);
+    for (int f = 1; f <= 30; ++f) {
+        (void)mzt_smooth_tick(&sm_test, &sc_pos, 1000.0, 1000.0 + (double)f * 16.0);
+    }
+    if (sm_test.active || sc_pos < 100.0 || sc_pos > 220.0) {
+        fprintf(stderr, "smoke-layout: SmoothScroller glide check failed (active=%d pos=%.1f)\n",
+                sm_test.active ? 1 : 0, sc_pos);
+        return false;
+    }
+
+    /* 10. Verify Right-Click Context Menu on Table Header + toggling Inline vs Separate Art */
+    mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+    gishur_box th_box = {0};
+    if (!mzt_find_box(&ui->last_gframe, ID_TABLE_HEADER, &th_box) ||
+        !mzt_ui_open_context_menu_at(ui, th_box.x + 24.0f, th_box.y + 10.0f, st) ||
+        !ui->ctx_menu.open) {
+        fprintf(stderr, "smoke-layout: failed opening table header right-click context menu\n");
+        return false;
+    }
+    int inline_idx = -1, sep_idx = -1;
+    for (int ci = 0; ci < ui->ctx_menu.count; ++ci) {
+        if (strcmp(ui->ctx_menu.items[ci].label, "Art inline in Title") == 0) inline_idx = ci;
+        if (strcmp(ui->ctx_menu.items[ci].label, "Separate Art column") == 0) sep_idx = ci;
+        if (strstr(ui->ctx_menu.items[ci].label, "\xE2\x80\x94") != NULL) {
+            fprintf(stderr, "smoke-layout: forbidden em-dash in context menu label '%s'\n",
+                    ui->ctx_menu.items[ci].label);
+            return false;
+        }
+    }
+    if (inline_idx < 0 || sep_idx < 0 || !mzt_ui_invoke_ctx_action(ui, inline_idx, ipc, NULL) ||
+        ui->layout.tracks_art_mode != MZT_ART_INLINE) {
+        fprintf(stderr, "smoke-layout: toggling Art inline in Title via context menu failed\n");
+        return false;
+    }
+    /* Re-open and switch back to Separate Art column */
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf) ||
+        !mzt_ui_open_context_menu_at(ui, th_box.x + 24.0f, th_box.y + 10.0f, st) ||
+        !mzt_ui_invoke_ctx_action(ui, sep_idx, ipc, NULL) ||
+        ui->layout.tracks_art_mode != MZT_ART_SEPARATE) {
+        fprintf(stderr, "smoke-layout: toggling back to Separate Art column failed\n");
+        return false;
+    }
+
+    /* 11. Verify zero em-dashes across all 10 top menus and entries */
+    for (int mi = 0; mi < 10; ++mi) {
+        if (strstr(MZT_MENU_ITEMS[mi], "\xE2\x80\x94") != NULL) {
+            fprintf(stderr, "smoke-layout: forbidden em-dash in top menu '%s'\n", MZT_MENU_ITEMS[mi]);
+            return false;
+        }
+        const mzt_menu_def *md = mzt_get_menu_def(mi);
+        if (md == NULL) continue;
+        for (int ei = 0; ei < md->count; ++ei) {
+            if (md->entries[ei].label != NULL && strstr(md->entries[ei].label, "\xE2\x80\x94") != NULL) {
+                fprintf(stderr, "smoke-layout: forbidden em-dash in menu item '%s'\n", md->entries[ei].label);
+                return false;
+            }
+        }
     }
 
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
            "\"themes_verified\":[\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
            "\"pane_toggles_ok\":true,\"tab_reorder_ok\":true,\"column_toggles_ok\":true,"
-           "\"json_roundtrip_ok\":true,\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
+           "\"json_roundtrip_ok\":true,\"dsl_roundtrip_ok\":true,\"dsl_invalid_refused_ok\":true,"
+           "\"skin_parse_ok\":true,\"hash_state_ok\":true,\"column_trade_ok\":true,"
+           "\"ctrl_scroll_ok\":true,\"context_menu_ok\":true,\"zero_emdash_ok\":true,"
+           "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
            save_path);
     fflush(stdout);
     return true;

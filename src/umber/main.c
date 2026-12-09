@@ -77,7 +77,7 @@ static void print_usage(const char *prog) {
             "  --height <px>                     Window/render height (default: 800)\n"
             "  --preset classic|queue-focus|compact  Declarative layout preset (default: classic)\n"
             "  --theme light|dark                Color theme (default: light, Qt Adwaita Classic)\n"
-            "  --layout <path>                   Load/save declarative layout JSON file\n"
+            "  --layout <path>                   Load/save declarative .layout DSL file\n"
             "  --view library|queue|playlists|search|files|history|extensions|diagnostics\n"
             "                                    Initial workspace view (default: preset view)\n"
             "  --submode <name>                  Initial submode (explorer|panels|freeroam|library|scrobblers|history)\n"
@@ -99,7 +99,7 @@ static void print_usage(const char *prog) {
             "  --wait-vulkan                     In auto mode, wait for Vulkan handoff before final capture\n"
             "  --smoke-ipc, --smoke-runtime      Verify live IPC v2 attach, views, actions, undo, and capture\n"
             "  --smoke-sheets                    Verify P6b/P6c Settings & Auth sheets, flip, IPC, and wipe\n"
-            "  --smoke-layout                    Verify declarative presets, toggles, reorder, and JSON round-trip\n"
+            "  --smoke-layout                    Verify .layout DSL, .skin, hash state, columns, zoom, and menus\n"
             "  --smoke-pins                      Verify studio_pins UAX #29 wrap, UMBF v4 readback, JSON & resize\n"
             "  --smoke-studio                    Verify libumber_studio contract, tabs, boxes, metrics & live tweaks\n"
             "  --timing                          Emit detailed startup and frame timing metrics\n",
@@ -592,20 +592,9 @@ int main(int argc, char **argv) {
     }
     mzt_renderer_set_studio_hooks(rnd, ui, studio);
 
-    /* Apply declarative layout file and/or preset */
-    if (opts.layout_path != NULL && opts.layout_path[0] != '\0') {
-        mzt_ui_set_layout_path(ui, opts.layout_path);
-        mzt_layout_config loaded;
-        mzt_layout_apply_preset(&loaded, opts.preset);
-        char lerr[256] = "";
-        if (mzt_layout_load_json_file(&loaded, opts.layout_path, lerr, sizeof(lerr))) {
-            mzt_ui_set_layout(ui, &loaded, !opts.has_view);
-        } else if (opts.has_preset) {
-            mzt_ui_apply_preset(ui, opts.preset, !opts.has_view);
-        }
-    } else if (opts.has_preset) {
-        mzt_ui_apply_preset(ui, opts.preset, !opts.has_view);
-    }
+    /* Apply hash-aware declarative .layout, .skin, and workspace/session state */
+    mzt_ui_load_workspace_and_skin(ui, opts.layout_path, opts.has_preset, opts.preset,
+                                   !opts.has_view && !any_smoke);
 
     if (opts.has_theme) {
         mzt_ui_set_theme(ui, opts.theme);
@@ -900,6 +889,27 @@ int main(int argc, char **argv) {
 
         double now = mzt_now_ms();
         mzt_ui_sync_live_ipc(ui, ipc, now);
+        if (mzt_ui_tick(ui, now)) {
+            dirty = true;
+        }
+        if (mzt_ui_take_studio_toggle_request(ui)) {
+            mzt_studio_bridge_set_active(studio, !mzt_studio_bridge_active(studio));
+            mzt_renderer_sync_studio_recording(rnd);
+            mzt_studio_bridge_sync(studio, ui, rnd, win_w, win_h);
+            dirty = true;
+        }
+        if (mzt_ui_take_pin_arm_request(ui)) {
+            umber_studio_pins *pins = mzt_studio_bridge_pins(studio);
+            if (pins != NULL) {
+                int next_armed = umber_studio_pins_armed(pins) ? 0 : 1;
+                umber_studio_pins_set_armed(pins, next_armed);
+                if (next_armed) {
+                    umber_studio_pins_set_banner(pins,
+                        "PIN MODE (F9 exit) - Click element to pin - Enter saves - Shift+Enter newline - Esc closes");
+                }
+            }
+            dirty = true;
+        }
 
         if (st->state_version != last_state_ver) {
             last_state_ver = st->state_version;
@@ -955,6 +965,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    mzt_ui_save_session(ui, win_w, win_h);
     if (opts.timing) print_timings(rnd, opts.backend);
     mzt_ipc_destroy(ipc);
     mzt_studio_bridge_destroy(studio);

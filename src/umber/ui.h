@@ -39,6 +39,24 @@ void mzt_ui_attach_renderer(mzt_ui *ui, mzt_renderer *renderer);
 /* Applies resolved AppPaths-compatible profile directories to UI state & default layout path. */
 void mzt_ui_set_paths(mzt_ui *ui, const mzt_paths *paths);
 
+/* Loads base .layout, hash-aware workspace.state, user .skin overlay, and session.state. */
+void mzt_ui_load_workspace_and_skin(mzt_ui *ui, const char *explicit_layout_path,
+                                    bool has_preset_override, mzt_preset preset_override,
+                                    bool update_view);
+void mzt_ui_save_session(const mzt_ui *ui, int win_w, int win_h);
+bool mzt_ui_save_layout_to_config(mzt_ui *ui, char *err, size_t err_cap);
+bool mzt_ui_save_skin_to_config(mzt_ui *ui, char *err, size_t err_cap);
+bool mzt_ui_reset_layout_to_base(mzt_ui *ui, char *err, size_t err_cap);
+bool mzt_ui_load_skin_name(mzt_ui *ui, const char *name, char *err, size_t err_cap);
+
+/* Advances active SmoothScroller animations and expires transient notices.
+ * Returns true if a redraw is needed (0% idle CPU when settled). */
+bool mzt_ui_tick(mzt_ui *ui, double now_ms);
+
+/* Consumes pending menu-bar requests to toggle Umber Studio or arm Pin drop. */
+bool mzt_ui_take_studio_toggle_request(mzt_ui *ui);
+bool mzt_ui_take_pin_arm_request(mzt_ui *ui);
+
 /* Drives lazy/reactive IPC v2 queries for the active view, debounced search, and bounded artwork. */
 void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms);
 
@@ -90,6 +108,10 @@ void mzt_ui_post_draw_scrub(mzt_ui *ui);
 /* Handles SDL3 input events (mouse clicks, wheel, hover, keyboard shortcuts, search & sheet input).
  * Dispatches IPC actions directly through ipc. Returns true if UI needs redraw. */
 bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Window *win);
+
+/* Deterministic wheel handler with explicit modifier flags (used by input and parity smoke tests). */
+bool mzt_ui_handle_wheel(mzt_ui *ui, float mx, float my, float wheel_y,
+                         bool ctrl, bool is_precise, mzt_ipc *ipc);
 
 /* Shared pointer precision & inspection hooks (gishur_ctx_hit_test + umber_snap_rect). */
 bool mzt_ui_hit_test_node(const mzt_ui *ui, float px, float py,

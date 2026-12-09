@@ -1100,15 +1100,23 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
             }
             break;
         case UMBER_STUDIO_ACT_SAVE: {
-            const mzt_layout_config *lay = mzt_ui_get_layout(ui);
-            const char *path = mzt_ui_get_layout_path(ui);
             char err[160] = "";
-            if (lay != NULL && path != NULL && path[0] != '\0' &&
-                mzt_layout_save_json_file(lay, path, err, sizeof(err))) {
+            bool ok = false;
+            if (strcmp(b->active_tab, "theme") == 0) {
+                ok = mzt_ui_save_skin_to_config(ui, err, sizeof(err));
+                if (ok) {
+                    snprintf(b->diagnostic, sizeof(b->diagnostic), "Saved skin to config");
+                }
+            } else {
+                ok = mzt_ui_save_layout_to_config(ui, err, sizeof(err));
+                if (ok) {
+                    snprintf(b->diagnostic, sizeof(b->diagnostic), "Saved layout to config");
+                }
+            }
+            if (ok) {
                 capture_snapshot(ui, &b->baseline);
                 b->has_baseline = true;
                 b->dirty_count = 0;
-                snprintf(b->diagnostic, sizeof(b->diagnostic), "Saved layout JSON");
             } else {
                 snprintf(b->diagnostic, sizeof(b->diagnostic), "Save failed: %.120s", err);
             }
@@ -1247,8 +1255,8 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                 case H_LAY_RIGHT_SB:   cfg.show_right_sidebar = on; break;
                 case H_LAY_STATUS_BAR: cfg.show_status_bar = on; break;
                 case H_LAY_PB_BOTTOM:  cfg.player_bar_bottom = on; break;
-                case H_LAY_COL_ALBUM:  cfg.col_album = on; break;
-                case H_LAY_COL_RATING: cfg.col_rating = on; break;
+                case H_LAY_COL_ALBUM:  cfg.col_album = on; mzt_layout_sync_table_from_legacy_cols(&cfg); break;
+                case H_LAY_COL_RATING: cfg.col_rating = on; mzt_layout_sync_table_from_legacy_cols(&cfg); break;
                 default: break;
                 }
                 mzt_ui_set_layout(ui, &cfg, false);

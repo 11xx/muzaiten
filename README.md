@@ -109,8 +109,10 @@ sudo make install PREFIX=/usr      # system-wide instead
 make uninstall                     # reverse it (mirrors the PREFIX used)
 ```
 
-This installs the `muzaiten` front command, the `muzaiten-desktop` GUI host,
-and the `muzaiten-import` playlist tool, plus a desktop entry and icon.
+This installs the `muzaiten` front command, the `muzaiten-desktop` Qt GUI host,
+the standalone headless `muzaiten-runtime` daemon, the Qt-free `muzaiten-umber`
+desktop client (when `MUZAITEN_BUILD_UMBER=ON`, the default), and the
+`muzaiten-import` playlist tool, plus a desktop entry and icon.
 Audio analysis is available through `muzaiten features`. Packaging details
 and the Last.fm credential model:
 [docs/distribution.md](docs/distribution.md).
@@ -133,9 +135,15 @@ Dependencies: CMake 4.x, Ninja, Python 3, a C++26 compiler, Qt 6.11+ (Concurrent
 Core, DBus, Gui, Multimedia, Network, Widgets, Sql, Test), TagLib 2.x,
 Chromaprint, GStreamer 1.x (audio + pbutils), libsecret, libsodium, zstd,
 libpng and libjpeg-turbo.
+Optional native artwork decoders: `libwebp`, `libjxl`, `libtiff-4`, `giflib`.
 Optional for DSD: `gst-plugins-bad` + `gst-libav`.
 Optional: `libpipewire-0.3`, so the native PipeWire transport can follow mixer
 moves (without it, Auto uses the PulseAudio transport).
+For the coexisting Qt-free `muzaiten-umber` desktop client (enabled by default;
+pass `-DMUZAITEN_BUILD_UMBER=OFF` to omit): `gishur`, `umber` (with
+`libumber_studio`, `libumber_inspector`, and `libumber_autopsy`), `sdl3`,
+`freetype2`, `harfbuzz`, `libjxl`, and `libjxl_threads` — see
+[docs/umber.md](docs/umber.md).
 
 ```sh
 make build        # configure + compile (wraps CMake/Ninja)
@@ -174,8 +182,9 @@ scrobble backfill. Full reference: [docs/cli.md](docs/cli.md).
 | [docs/radio.md](docs/radio.md) | The recommendation engine: sessions, tuning, curation, audio analysis |
 | [docs/playlists.md](docs/playlists.md) | Playlist view, importing, queue linking |
 | [docs/controls.md](docs/controls.md) | Keys, context menus, explorer profiles |
+| [docs/umber.md](docs/umber.md) | Qt-free `muzaiten-umber` client, `.layout`/`.skin` customization, Studio/Pins, IPC v2 |
 | [docs/cli.md](docs/cli.md) | `muzaiten` reference and related binaries |
-| [docs/state-and-paths.md](docs/state-and-paths.md) | XDG paths, overrides, config file |
+| [docs/state-and-paths.md](docs/state-and-paths.md) | XDG paths, overrides, config vs. state ownership, recovery snapshots |
 | [docs/data-safety.md](docs/data-safety.md) | The library-safety contract |
 | [docs/features-schema.md](docs/features-schema.md) | `features.sqlite` layout (analysis data) |
 | [docs/semantic-analysis.md](docs/semantic-analysis.md) | Optional CLAP provider, model consent, provenance |

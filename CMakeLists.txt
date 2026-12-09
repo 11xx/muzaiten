@@ -1624,9 +1624,15 @@ if(MUZAITEN_BUILD_UMBER)
 
     add_executable(muzaiten-umber
         src/umber/sha1.c
+        src/umber/sha256.c
         src/umber/json.c
         src/umber/mzt_paths.c
+        src/umber/mzt_columns.c
+        src/umber/mzt_scroll.c
         src/umber/layout_config.c
+        src/umber/mzt_layout_dsl.c
+        src/umber/mzt_skin.c
+        src/umber/mzt_workspace_state.c
         src/umber/ipc.c
         src/umber/render_cpu.c
         src/umber/renderer.c

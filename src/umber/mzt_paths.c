@@ -338,11 +338,30 @@ void mzt_paths_vk_cache_dir(const mzt_paths *p, char *out, size_t cap) {
 }
 
 void mzt_paths_layout_file(const mzt_paths *p, char *out, size_t cap) {
+    mzt_paths_named_layout_file(p, "classic", out, cap);
+}
+
+void mzt_paths_named_layout_file(const mzt_paths *p, const char *name, char *out, size_t cap) {
     if (out == NULL || cap == 0U) return;
+    const char *n = (name != NULL && name[0] != '\0') ? name : "classic";
+    char sub[128];
+    snprintf(sub, sizeof(sub), "layouts/%s.layout", n);
     if (p != NULL && p->config_dir[0] != '\0') {
-        (void)join_path(p->config_dir, "layouts/umber.json", out, cap);
+        (void)join_path(p->config_dir, sub, out, cap);
     } else {
-        copy_str(out, cap, "umber-layout.json");
+        snprintf(out, cap, "%s.layout", n);
+    }
+}
+
+void mzt_paths_skin_file(const mzt_paths *p, const char *name, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) return;
+    const char *n = (name != NULL && name[0] != '\0') ? name : "classic";
+    char sub[128];
+    snprintf(sub, sizeof(sub), "skins/%s.skin", n);
+    if (p != NULL && p->config_dir[0] != '\0') {
+        (void)join_path(p->config_dir, sub, out, cap);
+    } else {
+        snprintf(out, cap, "%s.skin", n);
     }
 }
 
@@ -352,6 +371,24 @@ void mzt_paths_state_dir_umber(const mzt_paths *p, char *out, size_t cap) {
         (void)join_path(p->state_dir, "umber", out, cap);
     } else {
         copy_str(out, cap, ".");
+    }
+}
+
+void mzt_paths_workspace_state_file(const mzt_paths *p, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) return;
+    if (p != NULL && p->state_dir[0] != '\0') {
+        (void)join_path(p->state_dir, "umber/workspace.state", out, cap);
+    } else {
+        copy_str(out, cap, "workspace.state");
+    }
+}
+
+void mzt_paths_session_state_file(const mzt_paths *p, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) return;
+    if (p != NULL && p->state_dir[0] != '\0') {
+        (void)join_path(p->state_dir, "umber/session.state", out, cap);
+    } else {
+        copy_str(out, cap, "session.state");
     }
 }
 
@@ -378,9 +415,9 @@ void mzt_paths_studio_capture_file(const mzt_paths *p, unsigned seq, char *out, 
 void mzt_paths_smoke_layout_file(const mzt_paths *p, char *out, size_t cap) {
     if (out == NULL || cap == 0U) return;
     if (p != NULL && p->cache_dir[0] != '\0') {
-        (void)join_path(p->cache_dir, "umber/smoke-layout-roundtrip.json", out, cap);
+        (void)join_path(p->cache_dir, "umber/smoke-layout-roundtrip.layout", out, cap);
     } else {
-        copy_str(out, cap, "/tmp/muzaiten-umber-smoke-layout.json");
+        copy_str(out, cap, "smoke-layout-roundtrip.layout");
     }
 }
 

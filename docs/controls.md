@@ -433,3 +433,21 @@ The file worker retires its recovery original after Core has recorded
 the verified publication and retained the prior rating fields. A retained
 original is shown in the file outcome if the worker cannot prove or
 complete retirement.
+
+## Umber client
+
+The Qt-free [`muzaiten-umber`](umber.md) desktop client shares Muzaiten's
+interaction vocabulary (two-column neighbor resizing, responsive column hiding,
+drag-to-reorder columns and tabs, separate or inline album artwork with four fit
+modes, `Ctrl+scroll` density zoom, smooth scrolling, floating overlay
+scrollbars, context menus, and the 10-menu top bar) and adds integrated Umber
+Studio inspection shortcuts:
+
+- `F12` — toggle the live Umber Studio panel (`Element`, `Theme`, `Layout`, and
+  `Inspector` tabs)
+- `F9` — toggle node-anchored Spatial Pin mode (click any element to attach a
+  note and capture a lossless `.jxl` + `.umbf` pair)
+- `Ctrl+B` — toggle persistent OKLCH layout bounding boxes while Studio is open
+
+See [Umber desktop client](umber.md) for the complete `muzaiten-umber` shortcut
+table, `.layout` and `.skin` customization, and CLI options.
