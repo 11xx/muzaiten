@@ -1415,23 +1415,23 @@ QJsonObject RuntimeIpcV2::handleLibraryAlbums(const QJsonObject &args)
     reader->read(this, rev,
         [artist](LibraryReader::Stores &stores) -> QVector<AlbumRow> {
             QVector<AlbumRow> rows;
-            const auto addForArtist = [&](const QString &artistName) {
-                const QVector<Album> albums = stores.library.albumsForArtist(artistName);
+            if (!artist.isEmpty()) {
+                const QVector<Album> albums = stores.library.albumsForArtist(artist);
                 QHash<QString, QString> firstPathByAlbum;
-                for (const Track &t : stores.library.tracksForArtist(artistName)) {
+                for (const Track &t : stores.library.tracksForArtist(artist)) {
                     if (!firstPathByAlbum.contains(t.albumTitle)) {
                         firstPathByAlbum.insert(t.albumTitle, t.path);
                     }
                 }
+                rows.reserve(albums.size());
                 for (const Album &a : albums) {
                     rows.push_back({a, firstPathByAlbum.value(a.title)});
                 }
-            };
-            if (!artist.isEmpty()) {
-                addForArtist(artist);
             } else {
-                for (const Artist &a : stores.library.albumArtists()) {
-                    addForArtist(a.name);
+                const QVector<Database::AlbumWithPath> all = stores.library.allAlbumsWithRepresentativePath();
+                rows.reserve(all.size());
+                for (const Database::AlbumWithPath &entry : all) {
+                    rows.push_back({entry.album, entry.representativePath});
                 }
             }
             return rows;
@@ -1557,10 +1557,7 @@ QJsonObject RuntimeIpcV2::handleLibraryTracks(const QJsonObject &args)
             if (!artist.isEmpty()) {
                 page.tracks = stores.library.tracksForArtist(artist, albums);
             } else {
-                for (const Artist &a : stores.library.albumArtists()) {
-                    const QVector<Track> batch = stores.library.tracksForArtist(a.name, albums);
-                    page.tracks.append(batch);
-                }
+                page.tracks = stores.library.allTracks(albums);
             }
             page.neverRadio = stores.library.flaggedPaths(Database::TrackFlag::NeverRadio);
             page.noLearn = stores.library.flaggedPaths(Database::TrackFlag::NoLearn);

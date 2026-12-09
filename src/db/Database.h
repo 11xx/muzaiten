@@ -304,10 +304,17 @@ public:
     // Narrow to several albums in a single query (album-sort order). An empty
     // list returns the whole artist; empty entries are ignored.
     QVector<Track> mpdTracksForArtist(const QString &albumArtist, const QString &musicDirectory, const QStringList &albumTitleFilters) const;
+    struct AlbumWithPath {
+        Album album;
+        QString representativePath;
+    };
+
     QVector<Artist> albumArtists() const;
     QVector<Album> albumsForArtist(const QString &albumArtist) const;
+    QVector<AlbumWithPath> allAlbumsWithRepresentativePath() const;
     QVector<Track> tracksForArtist(const QString &albumArtist, const QString &albumTitleFilter = {}) const;
     QVector<Track> tracksForArtist(const QString &albumArtist, const QStringList &albumTitleFilters) const;
+    QVector<Track> allTracks(const QStringList &albumTitleFilters = {}) const;
     // Lightweight row set for building the search index — all non-missing local
     // tracks, folded (CJK romaji + sort-reading enrichment) for matching.
     QVector<Search::SearchRecord> allTracksForSearch() const;

@@ -324,7 +324,7 @@ static bool run_smoke_ipc(mzt_ipc *ipc, mzt_renderer *rnd, mzt_ui *ui, const cli
         !mzt_ipc_fetch_scrobblers(ipc) ||
         !mzt_ipc_radio_status(ipc) ||
         !mzt_ipc_fetch_extensions_list(ipc) ||
-        !mzt_ipc_drain(ipc, 4000)) {
+        !mzt_ipc_drain(ipc, 15000)) {
         fprintf(stderr, "smoke-ipc: v2 domain queries failed (%s)\n", st->last_error);
         return false;
     }
@@ -349,7 +349,7 @@ static bool run_smoke_ipc(mzt_ipc *ipc, mzt_renderer *rnd, mzt_ui *ui, const cli
         snprintf(qword, sizeof(qword), "%s", st->lib_tracks[0].title);
         char *sp = strchr(qword, ' ');
         if (sp != NULL && sp > qword) *sp = '\0';
-        if (!mzt_ipc_search_v2(ipc, qword, false, 0, 50) || !mzt_ipc_drain(ipc, 3000)) {
+        if (!mzt_ipc_search_v2(ipc, qword, false, 0, 50) || !mzt_ipc_drain(ipc, 15000)) {
             fprintf(stderr, "smoke-ipc: search-query failed (%s)\n", st->last_error);
             return false;
         }

@@ -1943,6 +1943,49 @@ QVector<Album> Database::albumsForArtist(const QString &albumArtist) const
     return albums;
 }
 
+QVector<Database::AlbumWithPath> Database::allAlbumsWithRepresentativePath() const
+{
+    MUZAITEN_ASSERT_NOT_GUI("Database::allAlbumsWithRepresentativePath");
+    QVector<AlbumWithPath> albums;
+    SqlUtil::Query query(m_db);
+    const QString effectiveTrackRating = effectiveRatingSql(QStringLiteral("t.rating_0_100"),
+                                                            QStringLiteral("utr.rating_0_100"),
+                                                            QStringLiteral("p.status"));
+    query.prepare(QStringLiteral(
+        "SELECT t.album_artist_name, t.album_title, MIN(t.date), COUNT(*), "
+        "AVG(%1), "
+        "COUNT(%1), "
+        "MIN(t.parent_dir), uar.rating_0_100, "
+        "MIN(t.original_date), MAX(t.file_mtime), MIN(t.path) "
+        "FROM tracks t "
+        "LEFT JOIN user_track_ratings utr ON utr.track_path = t.path "
+        "LEFT JOIN pending_track_rating_writes p ON p.track_path = t.path "
+        "LEFT JOIN user_album_ratings uar ON uar.album_artist_name = t.album_artist_name AND uar.album_title = t.album_title "
+        "WHERE t.missing = 0 AND %3 %2 "
+        "GROUP BY t.album_artist_name, t.album_title, uar.rating_0_100")
+                      .arg(effectiveTrackRating,
+                           hasScanRoots(m_db) ? QStringLiteral("AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots())) : QString(),
+                           visibleTrackPredicate(QStringLiteral("t"), m_showGuessedPlaceholders)));
+    query.exec();
+    while (query.next()) {
+        AlbumWithPath row;
+        row.album.albumArtistName = query.value(0).toString();
+        row.album.title = query.value(1).toString();
+        row.album.date = query.value(2).toString();
+        row.album.trackCount = query.value(3).toInt();
+        row.album.averageRating0To100 = query.value(4).isNull() ? -1 : query.value(4).toInt();
+        row.album.knownRatingCount = query.value(5).toInt();
+        row.album.representativeDir = query.value(6).toString();
+        row.album.hasUserRating = !query.value(7).isNull();
+        row.album.effectiveRating0To100 = row.album.hasUserRating ? query.value(7).toInt() : row.album.averageRating0To100;
+        row.album.originalDate = query.value(8).toString();
+        row.album.addedMtime = query.value(9).toLongLong();
+        row.representativePath = query.value(10).toString();
+        albums.push_back(std::move(row));
+    }
+    return albums;
+}
+
 QVector<Track> Database::tracksForArtist(const QString &albumArtist, const QString &albumTitleFilter) const
 {
     MUZAITEN_ASSERT_NOT_GUI("Database::tracksForArtist");
@@ -1970,6 +2013,35 @@ QVector<Track> Database::tracksForArtist(const QString &albumArtist, const QStri
     sql += QStringLiteral(" ORDER BY lower(t.album_title), t.disc_number, t.track_number, lower(t.title)");
     query.prepare(sql);
     query.addBindValue(albumArtist);
+    for (const QString &filter : filters) {
+        query.addBindValue(filter);
+    }
+    query.exec();
+    while (query.next()) {
+        tracks.push_back(readTrackRow(query));
+    }
+    return tracks;
+}
+
+QVector<Track> Database::allTracks(const QStringList &albumTitleFilters) const
+{
+    MUZAITEN_ASSERT_NOT_GUI("Database::allTracks");
+    QStringList filters = albumTitleFilters;
+    filters.removeAll(QString());
+
+    QVector<Track> tracks;
+    SqlUtil::Query query(m_db);
+    QString sql = trackSelectPrefix()
+        + QStringLiteral("WHERE t.missing = 0 AND ")
+        + visibleTrackPredicate(QStringLiteral("t"), m_showGuessedPlaceholders);
+    if (hasScanRoots(m_db)) {
+        sql += QStringLiteral(" AND %1").arg(enabledLibraryRootPredicate(QStringLiteral("t"), enabledLibraryRoots()));
+    }
+    if (!filters.isEmpty()) {
+        sql += QStringLiteral(" AND t.album_title IN (%1)").arg(SqlUtil::sqlPlaceholders(filters.size()));
+    }
+    sql += QStringLiteral(" ORDER BY lower(t.album_artist_name), lower(t.album_title), t.disc_number, t.track_number, lower(t.title)");
+    query.prepare(sql);
     for (const QString &filter : filters) {
         query.addBindValue(filter);
     }
