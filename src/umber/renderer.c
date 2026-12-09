@@ -1,0 +1,1158 @@
+#include "renderer.h"
+#include "render_cpu.h"
+#include "studio_bridge.h"
+#include "ui.h"
+
+#include <SDL3/SDL_vulkan.h>
+#include <jxl/encode.h>
+#include <jxl/resizable_parallel_runner.h>
+#include <png.h>
+#include <pthread.h>
+#include <umber/autopsy.h>
+#include <umber/inspector.h>
+#include <umber_vulkan.h>
+
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+double mzt_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static bool file_exists(const char *path) {
+    return path != NULL && path[0] != '\0' && access(path, R_OK) == 0;
+}
+
+static const char *first_existing(const char *const *paths, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        if (file_exists(paths[i])) return paths[i];
+    }
+    return NULL;
+}
+
+static void mkdir_p(const char *path) {
+    char tmp[PATH_MAX];
+    size_t len = strlen(path);
+    if (len == 0U || len >= sizeof(tmp)) return;
+    memcpy(tmp, path, len + 1U);
+    for (size_t i = 1U; i < len; ++i) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            mkdir(tmp, 0755);
+            tmp[i] = '/';
+        }
+    }
+    mkdir(tmp, 0755);
+}
+
+static void resolve_cache_dir(const mzt_paths *paths, char *out, size_t cap) {
+    mzt_paths fallback;
+    if (paths == NULL) {
+        (void)mzt_paths_resolve(NULL, &fallback);
+        paths = &fallback;
+    }
+    mzt_paths_vk_cache_dir(paths, out, cap);
+    (void)mzt_paths_mkdir_p(out, 0700);
+}
+
+enum {
+    MZT_MAX_FACES = 12,
+};
+
+static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX_FACES],
+                         char paths_storage[MZT_MAX_FACES][PATH_MAX]) {
+    static const char *const sans_reg[] = {
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+    };
+    static const char *const sans_bold[] = {
+        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+    };
+    static const char *const mono_reg[] = {
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    };
+    static const char *const mono_bold[] = {
+        "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/noto/NotoSansMono-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+    };
+
+    const char *sys_sr = first_existing(sans_reg, sizeof(sans_reg) / sizeof(*sans_reg));
+    const char *p_sr = file_exists(font_override) ? font_override : sys_sr;
+    const char *p_sb = first_existing(sans_bold, sizeof(sans_bold) / sizeof(*sans_bold));
+    const char *p_mr = first_existing(mono_reg, sizeof(mono_reg) / sizeof(*mono_reg));
+    const char *p_mb = first_existing(mono_bold, sizeof(mono_bold) / sizeof(*mono_bold));
+    if (sys_sr == NULL) sys_sr = p_sr;
+    if (p_sb == NULL) p_sb = p_sr;
+    if (p_mr == NULL) p_mr = sys_sr;
+    if (p_mb == NULL) p_mb = p_mr;
+
+    /* Dedicated font group isolation:
+     * - Group 0: app sans (family 0) and app mono (family 1)
+     * - Group 1: Studio proportional UI (family MZT_STUDIO_UI_FAMILY)
+     * - Group 2: Studio tabular mono & inspector (family MZT_STUDIO_MONO_FAMILY) */
+    const struct {
+        const char *path;
+        int family;
+        int weight;
+        int group;
+    } specs[8] = {
+        {p_sr,   0,                         400, 0},
+        {p_sb,   0,                         700, 0},
+        {p_mr,   1,                         400, 0},
+        {p_mb,   1,                         700, 0},
+        {sys_sr, (int)MZT_STUDIO_UI_FAMILY,   400, MZT_STUDIO_UI_GROUP},
+        {p_sb,   (int)MZT_STUDIO_UI_FAMILY,   700, MZT_STUDIO_UI_GROUP},
+        {p_mr,   (int)MZT_STUDIO_MONO_FAMILY, 400, MZT_STUDIO_MONO_GROUP},
+        {p_mb,   (int)MZT_STUDIO_MONO_FAMILY, 700, MZT_STUDIO_MONO_GROUP},
+    };
+    int count = 0;
+    for (int i = 0; i < 8 && count < MZT_MAX_FACES; ++i) {
+        if (specs[i].path == NULL) continue;
+        snprintf(paths_storage[count], PATH_MAX, "%s", specs[i].path);
+        memset(&out_faces[count], 0, sizeof(out_faces[count]));
+        out_faces[count].path = paths_storage[count];
+        out_faces[count].family = specs[i].family;
+        out_faces[count].weight = specs[i].weight;
+        out_faces[count].group = specs[i].group;
+        count++;
+    }
+    return count;
+}
+
+typedef struct vk_async_state {
+    pthread_mutex_t mu;
+    bool started;
+    bool done;
+    bool ok;
+    double ready_ms;
+    umber_backend *backend;
+    umber *core;
+    umber_target *target;
+    char desc[256];
+    char err[256];
+    /* Inputs */
+    umber_face faces[MZT_MAX_FACES];
+    int face_count;
+    int width;
+    int height;
+    char cache_dir[PATH_MAX];
+} vk_async_state;
+
+enum {
+    MZT_RENDERER_MAX_IMAGES = 256,
+};
+
+typedef struct mzt_renderer_image {
+    int width;
+    int height;
+    uint8_t *rgba;
+} mzt_renderer_image;
+
+struct mzt_renderer {
+    mzt_backend_pref pref;
+    bool offscreen_only;
+    int width;
+    int height;
+
+    SDL_Window *window;
+    bool window_is_vulkan_wsi;
+
+    char face_paths[MZT_MAX_FACES][PATH_MAX];
+    umber_face faces[MZT_MAX_FACES];
+    int face_count;
+    char cache_dir[PATH_MAX];
+
+    /* Measurement-only Umber core (always fast, ~1 ms open) */
+    umber *measure_core;
+
+    /* Fast CPU rasterizer */
+    mzt_cpu_raster *cpu;
+    uint8_t *rgba_buf;
+    size_t rgba_cap;
+
+    /* Shared straight-RGBA image slot mirror (replayed on async Vulkan handoff & embedded in UMBF) */
+    mzt_renderer_image images[MZT_RENDERER_MAX_IMAGES + 1];
+
+    /* Active Vulkan backend + core + target */
+    umber_backend *vk_backend;
+    umber *vk_core;
+    umber_target *vk_target;
+    bool vk_active;
+    bool vk_target_is_window;
+
+    /* Background async Vulkan init for MZT_BACKEND_AUTO */
+    pthread_t vk_thread;
+    vk_async_state vk_async;
+
+    /* Native Umber Studio + Inspector + Pins overlay hooks */
+    bool suppress_overlay;
+    umber_glass glass_mode;
+    const mzt_ui *hook_ui;
+    mzt_studio_bridge *hook_studio;
+    umber_record last_record;
+
+    char badge[96];
+    char device_desc[256];
+    mzt_render_timings timings;
+};
+
+static void mzt_combined_overlay(void *data, const umber_overlay_view *view, umber_overlay_sink *sink) {
+    mzt_renderer *r = (mzt_renderer *)data;
+    if (r == NULL || r->suppress_overlay || r->hook_studio == NULL) return;
+    mzt_studio_bridge_draw_vk_overlay(r->hook_studio, r->hook_ui, view, sink);
+}
+
+static void replay_images_to_vk(mzt_renderer *r) {
+    if (r == NULL || !r->vk_active || r->vk_core == NULL) return;
+    for (uint32_t s = 1U; s <= (uint32_t)MZT_RENDERER_MAX_IMAGES; ++s) {
+        if (r->images[s].rgba != NULL && r->images[s].width > 0 && r->images[s].height > 0) {
+            (void)umber_image(r->vk_core, s, r->images[s].width, r->images[s].height, r->images[s].rgba);
+        }
+    }
+}
+
+bool mzt_renderer_set_image(mzt_renderer *r, uint32_t slot, int w, int h, const uint8_t *rgba) {
+    if (r == NULL || slot < 1U || slot > (uint32_t)MZT_RENDERER_MAX_IMAGES || w <= 0 || h <= 0 || rgba == NULL) {
+        return false;
+    }
+    size_t bytes = (size_t)w * (size_t)h * 4U;
+    uint8_t *copy = (uint8_t *)malloc(bytes);
+    if (copy == NULL) return false;
+    memcpy(copy, rgba, bytes);
+    free(r->images[slot].rgba);
+    r->images[slot].rgba = copy;
+    r->images[slot].width = w;
+    r->images[slot].height = h;
+
+    bool ok = true;
+    if (r->cpu != NULL) {
+        ok = mzt_cpu_raster_set_image(r->cpu, slot, w, h, copy) && ok;
+    }
+    if (r->vk_active && r->vk_core != NULL) {
+        ok = (umber_image(r->vk_core, slot, w, h, copy) != 0) && ok;
+    }
+    return ok;
+}
+
+static void attach_vk_overlay(mzt_renderer *r) {
+    if (r == NULL || r->vk_core == NULL) return;
+    umber_glass_mode(r->vk_core, r->glass_mode);
+    if (r->hook_studio != NULL) {
+        mzt_studio_bridge_set_overlay_target(r->hook_studio, r->vk_target);
+    }
+    mzt_renderer_sync_studio_recording(r);
+    (void)umber_overlay(r->vk_core, mzt_combined_overlay, r);
+}
+
+static bool ensure_rgba_buf(mzt_renderer *r, int w, int h) {
+    size_t need = (size_t)w * (size_t)h * 4U;
+    if (need <= r->rgba_cap && r->rgba_buf != NULL) return true;
+    uint8_t *nb = (uint8_t *)realloc(r->rgba_buf, need);
+    if (nb == NULL) return false;
+    r->rgba_buf = nb;
+    r->rgba_cap = need;
+    return true;
+}
+
+static void unpremultiply_rgba(uint8_t *rgba, int w, int h) {
+    size_t n = (size_t)w * (size_t)h;
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t *p = rgba + i * 4U;
+        uint8_t a = p[3];
+        if (a > 0U && a < 255U) {
+            uint32_t r = ((uint32_t)p[0] * 255U + (uint32_t)a / 2U) / (uint32_t)a;
+            uint32_t g = ((uint32_t)p[1] * 255U + (uint32_t)a / 2U) / (uint32_t)a;
+            uint32_t b = ((uint32_t)p[2] * 255U + (uint32_t)a / 2U) / (uint32_t)a;
+            p[0] = (uint8_t)(r > 255U ? 255U : r);
+            p[1] = (uint8_t)(g > 255U ? 255U : g);
+            p[2] = (uint8_t)(b > 255U ? 255U : b);
+        }
+    }
+}
+
+static void extract_short_device(const char *desc, char *out, size_t cap) {
+    if (desc == NULL || desc[0] == '\0') {
+        snprintf(out, cap, "Vulkan");
+        return;
+    }
+    const char *p = desc;
+    if (strncmp(p, "device=", 7U) == 0) p += 7;
+    const char *end = strstr(p, " driver=");
+    if (end == NULL) end = strchr(p, ';');
+    if (end == NULL) end = strchr(p, ',');
+    size_t len = end != NULL ? (size_t)(end - p) : strlen(p);
+    /* Shorten verbose "NVIDIA GeForce " prefix cleanly for the compact header badge. */
+    if (len > 15U && strncmp(p, "NVIDIA GeForce ", 15U) == 0) {
+        p += 15; /* -> "RTX 3080" */
+        len -= 15U;
+    }
+    if (len > 24U) len = 24U;
+    if (len >= cap) len = cap - 1U;
+    memcpy(out, p, len);
+    out[len] = '\0';
+}
+
+static void *vk_async_worker(void *arg) {
+    vk_async_state *a = (vk_async_state *)arg;
+    char why[256] = "";
+    umber_backend *b = NULL;
+    umber *core = NULL;
+    umber_target *target = NULL;
+    char desc[256] = "";
+    bool ok = false;
+
+    if (umber_vulkan_load(why, sizeof(why))) {
+        umber_vulkan_options opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.frames_in_flight = 2;
+        opts.cpu = false;
+        opts.cpu_retry = true;
+        opts.pipeline_cache_dir = a->cache_dir;
+
+        b = umber_vulkan_open(&opts, why, sizeof(why));
+        if (b != NULL) {
+            core = umber_open(b, a->faces, a->face_count, why, sizeof(why));
+            if (core != NULL) {
+                target = umber_offscreen_target(b, a->width, a->height, why, sizeof(why));
+                if (target != NULL) {
+                    const char *d = umber_vulkan_describe(b);
+                    if (d != NULL) snprintf(desc, sizeof(desc), "%s", d);
+                    ok = true;
+                }
+            }
+        }
+    }
+
+    if (!ok) {
+        if (target != NULL) umber_target_close(target);
+        if (core != NULL) umber_close(core);
+        if (b != NULL) umber_backend_close(b);
+        b = NULL;
+        core = NULL;
+        target = NULL;
+    }
+
+    double ready = mzt_now_ms();
+    pthread_mutex_lock(&a->mu);
+    a->backend = b;
+    a->core = core;
+    a->target = target;
+    a->ok = ok;
+    a->ready_ms = ready;
+    snprintf(a->desc, sizeof(a->desc), "%s", desc);
+    snprintf(a->err, sizeof(a->err), "%s", why);
+    a->done = true;
+    pthread_mutex_unlock(&a->mu);
+    return NULL;
+}
+
+static VkSurfaceKHR sdl_make_surface(void *context, VkInstance instance) {
+    SDL_Window *win = (SDL_Window *)context;
+    VkSurfaceKHR surf = VK_NULL_HANDLE;
+    if (!SDL_Vulkan_CreateSurface(win, instance, NULL, &surf)) {
+        return VK_NULL_HANDLE;
+    }
+    return surf;
+}
+
+static bool init_vulkan_sync(mzt_renderer *r, bool try_window_wsi, char *why, size_t why_size) {
+    umber_vulkan_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.frames_in_flight = 2;
+    opts.cpu = false;
+    opts.cpu_retry = true;
+    opts.pipeline_cache_dir = r->cache_dir;
+
+    bool use_wsi = false;
+    const char *const *ext = NULL;
+    Uint32 ext_count = 0;
+
+    if (try_window_wsi && !r->offscreen_only) {
+        const char *drv = SDL_GetCurrentVideoDriver();
+        if (drv != NULL && strcmp(drv, "offscreen") != 0 && strcmp(drv, "dummy") != 0) {
+            r->window = SDL_CreateWindow("Muzaiten", r->width, r->height,
+                                         SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+            if (r->window != NULL) {
+                ext = SDL_Vulkan_GetInstanceExtensions(&ext_count);
+                if (ext != NULL && ext_count > 0U) {
+                    opts.instance_extensions = ext;
+                    opts.instance_extension_count = ext_count;
+                    opts.get_instance_proc_addr = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
+                    use_wsi = true;
+                    r->window_is_vulkan_wsi = true;
+                } else {
+                    SDL_DestroyWindow(r->window);
+                    r->window = NULL;
+                }
+            }
+        }
+    }
+
+    if (!use_wsi) {
+        if (!umber_vulkan_load(why, why_size)) {
+            return false;
+        }
+    }
+
+    r->vk_backend = umber_vulkan_open(&opts, why, why_size);
+    if (r->vk_backend == NULL) {
+        return false;
+    }
+
+    r->vk_core = umber_open(r->vk_backend, r->faces, r->face_count, why, why_size);
+    if (r->vk_core == NULL) {
+        umber_backend_close(r->vk_backend);
+        r->vk_backend = NULL;
+        return false;
+    }
+
+    if (use_wsi && r->window != NULL) {
+        VkSurfaceKHR surf = sdl_make_surface(r->window, umber_vulkan_instance(r->vk_backend));
+        if (surf != VK_NULL_HANDLE) {
+            umber_window_options wopts;
+            memset(&wopts, 0, sizeof(wopts));
+            wopts.width = r->width;
+            wopts.height = r->height;
+            wopts.vsync = false;
+            wopts.make_surface = sdl_make_surface;
+            wopts.surface_context = r->window;
+            r->vk_target = umber_window_target(r->vk_backend, surf, &wopts, why, why_size);
+            if (r->vk_target != NULL) {
+                r->vk_target_is_window = true;
+            }
+        }
+    }
+
+    if (r->vk_target == NULL) {
+        r->vk_target = umber_offscreen_target(r->vk_backend, r->width, r->height, why, why_size);
+        r->vk_target_is_window = false;
+        if (r->vk_target == NULL) {
+            umber_close(r->vk_core);
+            umber_backend_close(r->vk_backend);
+            r->vk_core = NULL;
+            r->vk_backend = NULL;
+            return false;
+        }
+        if (!r->offscreen_only && r->window == NULL) {
+            r->window = SDL_CreateWindow("Muzaiten", r->width, r->height, SDL_WINDOW_RESIZABLE);
+        }
+    }
+
+    const char *d = umber_vulkan_describe(r->vk_backend);
+    snprintf(r->device_desc, sizeof(r->device_desc), "%s", d != NULL ? d : "Vulkan");
+    char short_dev[40];
+    extract_short_device(r->device_desc, short_dev, sizeof(short_dev));
+    snprintf(r->badge, sizeof(r->badge), "VK · %s", short_dev);
+    r->vk_active = true;
+    r->timings.vk_ready_ms = mzt_now_ms();
+    return true;
+}
+
+mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
+                                  bool offscreen_only, const char *font_override,
+                                  const mzt_paths *paths,
+                                  double exec_start_ms, char *why, size_t why_size) {
+    mzt_renderer *r = (mzt_renderer *)calloc(1U, sizeof(*r));
+    if (r == NULL) {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "out of memory");
+        return NULL;
+    }
+    r->pref = pref;
+    r->offscreen_only = offscreen_only;
+    r->width = width > 0 ? width : 1280;
+    r->height = height > 0 ? height : 760;
+    r->timings.exec_start_ms = exec_start_ms;
+    pthread_mutex_init(&r->vk_async.mu, NULL);
+    resolve_cache_dir(paths, r->cache_dir, sizeof(r->cache_dir));
+
+    r->face_count = resolve_faces(font_override, r->faces, r->face_paths);
+    if (r->face_count == 0) {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "no sans/mono TrueType font found");
+        mzt_renderer_destroy(r);
+        return NULL;
+    }
+
+    /* SDL initialization: in pure offscreen-shot CPU/Vulkan mode we still init SDL video if needed. */
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        if (!offscreen_only) {
+            if (why != NULL && why_size > 0U) snprintf(why, why_size, "SDL_Init(VIDEO): %s", SDL_GetError());
+            mzt_renderer_destroy(r);
+            return NULL;
+        }
+    }
+    r->timings.sdl_ready_ms = mzt_now_ms();
+
+    /* Always open lightweight measurement-only Umber core (~1 ms, zero GPU/Vulkan). */
+    r->measure_core = umber_open(NULL, r->faces, r->face_count, why, why_size);
+    if (r->measure_core == NULL) {
+        mzt_renderer_destroy(r);
+        return NULL;
+    }
+
+    if (!ensure_rgba_buf(r, r->width, r->height)) {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "RGBA buffer allocation failed");
+        mzt_renderer_destroy(r);
+        return NULL;
+    }
+
+    if (pref == MZT_BACKEND_VULKAN) {
+        if (!init_vulkan_sync(r, true, why, why_size)) {
+            mzt_renderer_destroy(r);
+            return NULL;
+        }
+        attach_vk_overlay(r);
+    } else {
+        /* MZT_BACKEND_CPU or MZT_BACKEND_AUTO: fast CPU-first path with zero Vulkan load on startup! */
+        r->cpu = mzt_cpu_raster_create(r->faces, r->face_count, why, why_size);
+        if (r->cpu == NULL) {
+            mzt_renderer_destroy(r);
+            return NULL;
+        }
+        if (!offscreen_only) {
+            r->window = SDL_CreateWindow("Muzaiten", r->width, r->height, SDL_WINDOW_RESIZABLE);
+            if (r->window == NULL) {
+                if (why != NULL && why_size > 0U) snprintf(why, why_size, "SDL_CreateWindow: %s", SDL_GetError());
+                mzt_renderer_destroy(r);
+                return NULL;
+            }
+        }
+        if (pref == MZT_BACKEND_AUTO) {
+            snprintf(r->badge, sizeof(r->badge), "CPU (fast-start)");
+            snprintf(r->device_desc, sizeof(r->device_desc), "CPU software bootstrap -> async Vulkan handoff");
+        } else {
+            snprintf(r->badge, sizeof(r->badge), "CPU");
+            snprintf(r->device_desc, sizeof(r->device_desc), "CPU software Umber-frame rasterizer");
+        }
+    }
+
+    r->timings.renderer_ready_ms = mzt_now_ms();
+    return r;
+}
+
+void mzt_renderer_start_async_vulkan(mzt_renderer *r) {
+    if (r == NULL || r->pref != MZT_BACKEND_AUTO) return;
+    pthread_mutex_lock(&r->vk_async.mu);
+    if (r->vk_async.started) {
+        pthread_mutex_unlock(&r->vk_async.mu);
+        return;
+    }
+    r->vk_async.started = true;
+    r->vk_async.done = false;
+    r->vk_async.ok = false;
+    r->vk_async.width = r->width;
+    r->vk_async.height = r->height;
+    r->vk_async.face_count = r->face_count;
+    for (int i = 0; i < r->face_count; ++i) {
+        r->vk_async.faces[i] = r->faces[i];
+    }
+    snprintf(r->vk_async.cache_dir, sizeof(r->vk_async.cache_dir), "%s", r->cache_dir);
+    pthread_mutex_unlock(&r->vk_async.mu);
+
+    if (pthread_create(&r->vk_thread, NULL, vk_async_worker, &r->vk_async) != 0) {
+        pthread_mutex_lock(&r->vk_async.mu);
+        r->vk_async.started = false;
+        pthread_mutex_unlock(&r->vk_async.mu);
+    }
+}
+
+bool mzt_renderer_poll_handoff(mzt_renderer *r) {
+    if (r == NULL || r->pref != MZT_BACKEND_AUTO || r->vk_active) return false;
+    pthread_mutex_lock(&r->vk_async.mu);
+    bool ready = r->vk_async.started && r->vk_async.done;
+    pthread_mutex_unlock(&r->vk_async.mu);
+    if (!ready) return false;
+
+    pthread_join(r->vk_thread, NULL);
+
+    pthread_mutex_lock(&r->vk_async.mu);
+    r->vk_async.started = false;
+    bool ok = r->vk_async.ok;
+    if (ok) {
+        r->vk_backend = r->vk_async.backend;
+        r->vk_core = r->vk_async.core;
+        r->vk_target = r->vk_async.target;
+        r->vk_async.backend = NULL;
+        r->vk_async.core = NULL;
+        r->vk_async.target = NULL;
+        r->vk_target_is_window = false;
+        r->vk_active = true;
+        r->timings.vk_ready_ms = r->vk_async.ready_ms;
+        r->timings.vk_handoff_ms = mzt_now_ms();
+        snprintf(r->device_desc, sizeof(r->device_desc), "%s", r->vk_async.desc);
+        char short_dev[40];
+        extract_short_device(r->device_desc, short_dev, sizeof(short_dev));
+        snprintf(r->badge, sizeof(r->badge), "Auto -> VK · %s", short_dev);
+        if (r->vk_target != NULL) {
+            umber_target_resize(r->vk_target, r->width, r->height);
+        }
+        replay_images_to_vk(r);
+        attach_vk_overlay(r);
+    } else {
+        snprintf(r->badge, sizeof(r->badge), "CPU (VK unavailable)");
+        snprintf(r->device_desc, sizeof(r->device_desc), "CPU fallback (%.230s)", r->vk_async.err);
+    }
+    pthread_mutex_unlock(&r->vk_async.mu);
+    return ok;
+}
+
+bool mzt_renderer_wait_handoff(mzt_renderer *r, int timeout_ms) {
+    if (r == NULL || r->pref != MZT_BACKEND_AUTO) return r != NULL && r->vk_active;
+    if (!r->vk_active) mzt_renderer_start_async_vulkan(r);
+    double deadline = mzt_now_ms() + (double)timeout_ms;
+    while (!r->vk_active && mzt_now_ms() < deadline) {
+        if (mzt_renderer_poll_handoff(r)) return true;
+        pthread_mutex_lock(&r->vk_async.mu);
+        bool failed = (!r->vk_async.started && r->vk_async.done && !r->vk_async.ok);
+        pthread_mutex_unlock(&r->vk_async.mu);
+        if (failed) return false;
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 5 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    return r->vk_active;
+}
+
+void mzt_renderer_destroy(mzt_renderer *r) {
+    if (r == NULL) return;
+
+    pthread_mutex_lock(&r->vk_async.mu);
+    bool join_needed = r->vk_async.started;
+    pthread_mutex_unlock(&r->vk_async.mu);
+    if (join_needed) {
+        pthread_join(r->vk_thread, NULL);
+    }
+    if (r->vk_async.target != NULL) umber_target_close(r->vk_async.target);
+    if (r->vk_async.core != NULL) umber_close(r->vk_async.core);
+    if (r->vk_async.backend != NULL) umber_backend_close(r->vk_async.backend);
+    pthread_mutex_destroy(&r->vk_async.mu);
+
+    if (r->vk_core != NULL) {
+        (void)umber_overlay(r->vk_core, NULL, NULL);
+        umber_forget_record(r->vk_core, &r->last_record);
+    }
+    if (r->vk_target != NULL) umber_target_close(r->vk_target);
+    if (r->vk_core != NULL) umber_close(r->vk_core);
+    if (r->vk_backend != NULL) umber_backend_close(r->vk_backend);
+    if (r->measure_core != NULL) umber_close(r->measure_core);
+    if (r->cpu != NULL) mzt_cpu_raster_destroy(r->cpu);
+    for (uint32_t s = 1U; s <= (uint32_t)MZT_RENDERER_MAX_IMAGES; ++s) {
+        free(r->images[s].rgba);
+    }
+    free(r->rgba_buf);
+    if (r->window != NULL) SDL_DestroyWindow(r->window);
+    SDL_Quit();
+    free(r);
+}
+
+umber *mzt_renderer_measure_core(mzt_renderer *r) {
+    return r != NULL ? r->measure_core : NULL;
+}
+
+SDL_Window *mzt_renderer_window(mzt_renderer *r) {
+    return r != NULL ? r->window : NULL;
+}
+
+void mzt_renderer_resize(mzt_renderer *r, int width, int height) {
+    if (r == NULL || width <= 0 || height <= 0) return;
+    r->width = width;
+    r->height = height;
+    ensure_rgba_buf(r, width, height);
+    if (r->vk_target != NULL) {
+        umber_target_resize(r->vk_target, width, height);
+    }
+}
+
+static bool blit_rgba_to_sdl_window(SDL_Window *win, const uint8_t *rgba, int w, int h) {
+    if (win == NULL || rgba == NULL) return true;
+    SDL_Surface *surf = SDL_GetWindowSurface(win);
+    if (surf == NULL) return false;
+    int cw = w < surf->w ? w : surf->w;
+    int ch = h < surf->h ? h : surf->h;
+    if (cw <= 0 || ch <= 0) return true;
+    if (!SDL_ConvertPixels(cw, ch, SDL_PIXELFORMAT_RGBA32, rgba, w * 4,
+                           surf->format, surf->pixels, surf->pitch)) {
+        return false;
+    }
+    return SDL_UpdateWindowSurface(win);
+}
+
+void mzt_renderer_set_studio_hooks(mzt_renderer *r, const mzt_ui *ui, mzt_studio_bridge *studio) {
+    if (r == NULL) return;
+    r->hook_ui = ui;
+    r->hook_studio = studio;
+    if (r->vk_core != NULL) attach_vk_overlay(r);
+}
+
+void mzt_renderer_sync_studio_recording(mzt_renderer *r) {
+    if (r == NULL || r->vk_core == NULL) return;
+    if (r->hook_studio != NULL && mzt_studio_bridge_needs_recording(r->hook_studio)) {
+        umber_recording(r->vk_core,
+                        UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES | UMBER_RECORD_LENSES |
+                        UMBER_RECORD_KINDS | UMBER_RECORD_VIEWPORT_AREA | UMBER_RECORD_DIAGNOSTICS);
+    } else {
+        umber_recording(r->vk_core, 0U);
+    }
+}
+
+void mzt_renderer_set_inspector_parts(mzt_renderer *r, uint32_t parts, umber_inspector_heat heat) {
+    if (r == NULL || r->hook_studio == NULL) return;
+    mzt_studio_bridge_set_inspector_parts(r->hook_studio, parts, heat);
+    mzt_renderer_sync_studio_recording(r);
+}
+
+void mzt_renderer_set_glass_mode(mzt_renderer *r, umber_glass mode) {
+    if (r == NULL) return;
+    r->glass_mode = mode;
+    if (r->vk_core != NULL) {
+        umber_glass_mode(r->vk_core, mode);
+    }
+}
+
+static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool capture,
+                          bool is_meaningful, bool skip_overlay) {
+    if (r == NULL || frame == NULL) return false;
+    double t0 = mzt_now_ms();
+    bool ok = false;
+    bool prev_sup = r->suppress_overlay;
+    r->suppress_overlay = skip_overlay;
+
+    if (r->vk_active && r->vk_core != NULL && r->vk_target != NULL) {
+        bool need_readback = capture || (!r->vk_target_is_window && r->window != NULL);
+        bool want_rec = (!skip_overlay && r->hook_studio != NULL &&
+                         mzt_studio_bridge_needs_recording(r->hook_studio));
+        umber_record *rec = want_rec ? &r->last_record : NULL;
+        if (r->vk_target_is_window) {
+            if (capture) umber_vulkan_capture_presented(r->vk_target);
+            ok = umber_draw(r->vk_core, r->vk_target, frame, rec) != 0 &&
+                 umber_finish(r->vk_core, rec) != 0;
+            if (ok && capture && ensure_rgba_buf(r, r->width, r->height)) {
+                int cw = 0, ch = 0;
+                if (umber_target_captured(r->vk_target, &cw, &ch) &&
+                    cw == r->width && ch == r->height &&
+                    umber_target_read(r->vk_target, r->rgba_buf, r->rgba_cap)) {
+                    unpremultiply_rgba(r->rgba_buf, cw, ch);
+                }
+            }
+        } else {
+            if (need_readback) umber_target_capture(r->vk_target);
+            ok = umber_draw(r->vk_core, r->vk_target, frame, rec) != 0 &&
+                 umber_finish(r->vk_core, rec) != 0;
+            if (ok && need_readback && ensure_rgba_buf(r, r->width, r->height)) {
+                if (!umber_target_read(r->vk_target, r->rgba_buf, r->rgba_cap)) {
+                    ok = false;
+                } else {
+                    unpremultiply_rgba(r->rgba_buf, r->width, r->height);
+                    if (r->window != NULL && !r->window_is_vulkan_wsi) {
+                        blit_rgba_to_sdl_window(r->window, r->rgba_buf, r->width, r->height);
+                    }
+                }
+            }
+        }
+        if (ok && rec != NULL && r->hook_studio != NULL) {
+            umber_diagnostics diag;
+            memset(&diag, 0, sizeof(diag));
+            int has_diag = umber_frame_diagnostics(r->vk_core, rec, &diag);
+            const uint32_t *ov_ids = NULL;
+            uint32_t ov_count = 0U;
+            (void)umber_overflow_elements(r->vk_core, rec, &ov_ids, &ov_count);
+            umber_studio_update_diagnostics(mzt_studio_bridge_ctx(r->hook_studio), rec,
+                                            has_diag ? &diag : NULL, ov_count);
+        }
+        if (ok) r->timings.vk_frames++;
+    } else if (r->cpu != NULL) {
+        if (!ensure_rgba_buf(r, r->width, r->height)) {
+            r->suppress_overlay = prev_sup;
+            return false;
+        }
+        bool has_studio_ov = !skip_overlay && r->hook_studio != NULL &&
+                             mzt_studio_bridge_has_overlay(r->hook_studio);
+        if (has_studio_ov) {
+            uint32_t cap_cmds = frame->count + 1024U;
+            uint32_t clip_cap = frame->clip_count + 64U;
+            size_t tcap = 65536U;
+            umber_command *tmp_cmds = (umber_command *)malloc((size_t)cap_cmds * sizeof(*tmp_cmds));
+            int32_t *tmp_clips = (int32_t *)malloc((size_t)clip_cap * 4U * sizeof(int32_t));
+            char *tmp_txt = (char *)malloc(tcap);
+            if (tmp_cmds != NULL && tmp_clips != NULL && tmp_txt != NULL) {
+                if (frame->count > 0U && frame->commands != NULL) {
+                    memcpy(tmp_cmds, frame->commands, (size_t)frame->count * sizeof(*tmp_cmds));
+                }
+                if (frame->clip_count > 0U && frame->clips != NULL) {
+                    memcpy(tmp_clips, frame->clips, (size_t)frame->clip_count * 4U * sizeof(int32_t));
+                }
+                uint32_t cnt = frame->count;
+                uint32_t ccnt = frame->clip_count;
+                size_t tused = 0U;
+                (void)mzt_studio_bridge_emit_cpu_overlay(r->hook_studio, r->hook_ui, r->width, r->height,
+                                                         &tmp_cmds, &cnt, &cap_cmds,
+                                                         &tmp_clips, &ccnt, &clip_cap,
+                                                         &tmp_txt, &tused, &tcap);
+                umber_frame ov_frame = *frame;
+                ov_frame.commands = tmp_cmds;
+                ov_frame.count = cnt;
+                ov_frame.clips = tmp_clips;
+                ov_frame.clip_count = ccnt;
+                ok = mzt_cpu_raster_draw(r->cpu, &ov_frame, r->rgba_buf, r->width, r->height);
+            } else {
+                ok = mzt_cpu_raster_draw(r->cpu, frame, r->rgba_buf, r->width, r->height);
+            }
+            free(tmp_txt);
+            free(tmp_clips);
+            free(tmp_cmds);
+        } else {
+            ok = mzt_cpu_raster_draw(r->cpu, frame, r->rgba_buf, r->width, r->height);
+        }
+        if (ok && r->window != NULL && !skip_overlay) {
+            blit_rgba_to_sdl_window(r->window, r->rgba_buf, r->width, r->height);
+        }
+        if (ok) r->timings.cpu_frames++;
+    }
+
+    r->suppress_overlay = prev_sup;
+    if (ok && !skip_overlay) {
+        double now = mzt_now_ms();
+        r->timings.last_draw_ms = now - t0;
+        r->timings.frames_presented++;
+        if (r->timings.first_frame_ms == 0.0) {
+            r->timings.first_frame_ms = now;
+        }
+        if (is_meaningful && r->timings.first_meaningful_frame_ms == 0.0) {
+            r->timings.first_meaningful_frame_ms = now;
+        }
+    }
+    return ok;
+}
+
+bool mzt_renderer_draw(mzt_renderer *r, const umber_frame *frame, bool capture, bool is_meaningful) {
+    return draw_internal(r, frame, capture, is_meaningful, false);
+}
+
+bool mzt_renderer_draw_clean(mzt_renderer *r, const umber_frame *frame, bool capture) {
+    return draw_internal(r, frame, capture, false, true);
+}
+
+bool mzt_renderer_save_umbf(const mzt_renderer *r, const umber_frame *frame,
+                            const mzt_ui *ui, const char *path, char *why, size_t why_size) {
+    (void)ui;
+    if (r == NULL || frame == NULL || path == NULL || path[0] == '\0') {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "invalid umbf arguments");
+        return false;
+    }
+    const char *slash = strrchr(path, '/');
+    if (slash != NULL && slash > path) {
+        char dir[PATH_MAX];
+        size_t dlen = (size_t)(slash - path);
+        if (dlen < sizeof(dir)) {
+            memcpy(dir, path, dlen);
+            dir[dlen] = '\0';
+            mkdir_p(dir);
+        }
+    }
+
+    /* Collect unique semantic element names for autopsy reports */
+    enum { MAX_CAP_NAMES = 256 };
+    umber_capture_name names[MAX_CAP_NAMES];
+    char name_bufs[MAX_CAP_NAMES][64];
+    uint32_t name_count = 0U;
+    for (uint32_t i = 0U; i < frame->count && name_count < MAX_CAP_NAMES; ++i) {
+        uint32_t elem = frame->commands[i].element;
+        if (elem == 0U) continue;
+        bool seen = false;
+        for (uint32_t j = 0U; j < name_count; ++j) {
+            if (names[j].element == elem) { seen = true; break; }
+        }
+        if (seen) continue;
+        (void)mzt_ui_node_label((uint64_t)elem, name_bufs[name_count], sizeof(name_bufs[name_count]));
+        names[name_count].element = elem;
+        names[name_count].name = name_bufs[name_count];
+        name_count++;
+    }
+
+    /* Collect referenced images so UMBF v4 captures replay self-contained with all icons/art */
+    umber_capture_image cap_images[MZT_RENDERER_MAX_IMAGES];
+    uint32_t cap_image_count = 0U;
+    bool img_seen[MZT_RENDERER_MAX_IMAGES + 1];
+    memset(img_seen, 0, sizeof(img_seen));
+    for (uint32_t i = 0U; i < frame->count; ++i) {
+        if (frame->commands[i].kind != UMBER_IMAGE) continue;
+        uint32_t slot = frame->commands[i].ref;
+        if (slot < 1U || slot > (uint32_t)MZT_RENDERER_MAX_IMAGES || img_seen[slot]) continue;
+        if (r->images[slot].rgba != NULL && r->images[slot].width > 0 && r->images[slot].height > 0) {
+            img_seen[slot] = true;
+            cap_images[cap_image_count].ref = slot;
+            cap_images[cap_image_count].width = r->images[slot].width;
+            cap_images[cap_image_count].height = r->images[slot].height;
+            cap_images[cap_image_count].rgba = r->images[slot].rgba;
+            cap_image_count++;
+        }
+    }
+
+    umber_capture cap;
+    memset(&cap, 0, sizeof(cap));
+    cap.width = r->width;
+    cap.height = r->height;
+    cap.faces = r->faces;
+    cap.face_count = (uint32_t)r->face_count;
+    cap.images = cap_image_count > 0U ? cap_images : NULL;
+    cap.image_count = cap_image_count;
+    cap.names = names;
+    cap.name_count = name_count;
+    cap.frames = frame;
+    cap.frame_count = 1U;
+    return umber_capture_write(path, &cap, why, why_size) != 0;
+}
+
+bool mzt_renderer_save_png(const mzt_renderer *r, const char *path, char *why, size_t why_size) {
+    if (r == NULL || path == NULL || r->rgba_buf == NULL) {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "no captured pixels");
+        return false;
+    }
+
+    /* Ensure parent directory exists */
+    const char *slash = strrchr(path, '/');
+    if (slash != NULL && slash > path) {
+        char dir[PATH_MAX];
+        size_t dlen = (size_t)(slash - path);
+        if (dlen < sizeof(dir)) {
+            memcpy(dir, path, dlen);
+            dir[dlen] = '\0';
+            mkdir_p(dir);
+        }
+    }
+
+    FILE *fp = fopen(path, "wb");
+    if (fp == NULL) {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "fopen(%s): %s", path, strerror(errno));
+        return false;
+    }
+
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    if (png == NULL) {
+        fclose(fp);
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "png_create_write_struct failed");
+        return false;
+    }
+    png_infop info = png_create_info_struct(png);
+    if (info == NULL) {
+        png_destroy_write_struct(&png, NULL);
+        fclose(fp);
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "png_create_info_struct failed");
+        return false;
+    }
+    if (setjmp(png_jmpbuf(png)) != 0) {
+        png_destroy_write_struct(&png, &info);
+        fclose(fp);
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "libpng write error");
+        return false;
+    }
+
+    png_init_io(png, fp);
+    png_set_IHDR(png, info, (png_uint_32)r->width, (png_uint_32)r->height,
+                 8, PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE,
+                 PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_write_info(png, info);
+
+    png_bytep *rows = (png_bytep *)malloc((size_t)r->height * sizeof(*rows));
+    if (rows == NULL) {
+        png_destroy_write_struct(&png, &info);
+        fclose(fp);
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "out of memory");
+        return false;
+    }
+    for (int y = 0; y < r->height; ++y) {
+        rows[y] = (png_bytep)(r->rgba_buf + (size_t)y * (size_t)r->width * 4U);
+    }
+    png_write_image(png, rows);
+    png_write_end(png, NULL);
+    free(rows);
+    png_destroy_write_struct(&png, &info);
+    fclose(fp);
+    return true;
+}
+
+bool mzt_renderer_save_jxl(const mzt_renderer *r, const char *path, char *why, size_t why_size) {
+    if (r == NULL || path == NULL || path[0] == '\0' || r->rgba_buf == NULL ||
+        r->width <= 0 || r->height <= 0) {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "no captured pixels");
+        return false;
+    }
+
+    const char *slash = strrchr(path, '/');
+    if (slash != NULL && slash > path) {
+        char dir[PATH_MAX];
+        size_t dlen = (size_t)(slash - path);
+        if (dlen < sizeof(dir)) {
+            memcpy(dir, path, dlen);
+            dir[dlen] = '\0';
+            mkdir_p(dir);
+        }
+    }
+
+    JxlEncoder *enc = JxlEncoderCreate(NULL);
+    if (enc == NULL) {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlEncoderCreate failed");
+        return false;
+    }
+    void *runner = JxlResizableParallelRunnerCreate(NULL);
+    if (runner == NULL) {
+        JxlEncoderDestroy(enc);
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlResizableParallelRunnerCreate failed");
+        return false;
+    }
+
+    bool ok = false;
+    FILE *fp = NULL;
+    uint32_t threads = JxlResizableParallelRunnerSuggestThreads((uint64_t)r->width, (uint64_t)r->height);
+    if (threads < 1U) threads = 1U;
+    JxlResizableParallelRunnerSetThreads(runner, (size_t)threads);
+
+    if (JxlEncoderSetParallelRunner(enc, JxlResizableParallelRunner, runner) != JXL_ENC_SUCCESS) {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlEncoderSetParallelRunner failed");
+        goto cleanup;
+    }
+
+    JxlBasicInfo basic;
+    JxlEncoderInitBasicInfo(&basic);
+    basic.xsize = (uint32_t)r->width;
+    basic.ysize = (uint32_t)r->height;
+    basic.bits_per_sample = 8U;
+    basic.num_color_channels = 3U;
+    basic.num_extra_channels = 1U;
+    basic.alpha_bits = 8U;
+    basic.alpha_premultiplied = JXL_FALSE;
+    basic.uses_original_profile = JXL_TRUE;
+    if (JxlEncoderSetBasicInfo(enc, &basic) != JXL_ENC_SUCCESS) {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlEncoderSetBasicInfo failed");
+        goto cleanup;
+    }
+
+    JxlColorEncoding color;
+    JxlColorEncodingSetToSRGB(&color, JXL_FALSE);
+    if (JxlEncoderSetColorEncoding(enc, &color) != JXL_ENC_SUCCESS) {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlEncoderSetColorEncoding failed");
+        goto cleanup;
+    }
+
+    JxlEncoderFrameSettings *fs = JxlEncoderFrameSettingsCreate(enc, NULL);
+    if (fs == NULL) {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlEncoderFrameSettingsCreate failed");
+        goto cleanup;
+    }
+    if (JxlEncoderSetFrameLossless(fs, JXL_TRUE) != JXL_ENC_SUCCESS ||
+        JxlEncoderSetFrameDistance(fs, 0.0f) != JXL_ENC_SUCCESS ||
+        JxlEncoderFrameSettingsSetOption(fs, JXL_ENC_FRAME_SETTING_EFFORT, 5) != JXL_ENC_SUCCESS) {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlEncoder lossless frame settings failed");
+        goto cleanup;
+    }
+
+    JxlPixelFormat fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.num_channels = 4U;
+    fmt.data_type = JXL_TYPE_UINT8;
+    fmt.endianness = JXL_NATIVE_ENDIAN;
+    fmt.align = 0U;
+
+    size_t rgba_bytes = (size_t)r->width * (size_t)r->height * 4U;
+    if (JxlEncoderAddImageFrame(fs, &fmt, r->rgba_buf, rgba_bytes) != JXL_ENC_SUCCESS) {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlEncoderAddImageFrame failed");
+        goto cleanup;
+    }
+    JxlEncoderCloseInput(enc);
+
+    fp = fopen(path, "wb");
+    if (fp == NULL) {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "fopen(%s): %s", path, strerror(errno));
+        goto cleanup;
+    }
+
+    uint8_t chunk[65536];
+    JxlEncoderStatus st = JXL_ENC_NEED_MORE_OUTPUT;
+    while (st == JXL_ENC_NEED_MORE_OUTPUT) {
+        uint8_t *next_out = chunk;
+        size_t avail_out = sizeof(chunk);
+        st = JxlEncoderProcessOutput(enc, &next_out, &avail_out);
+        size_t produced = (size_t)(next_out - chunk);
+        if (produced > 0U) {
+            if (fwrite(chunk, 1U, produced, fp) != produced) {
+                if (why != NULL && why_size > 0U) snprintf(why, why_size, "fwrite(%s): %s", path, strerror(errno));
+                goto cleanup;
+            }
+        }
+    }
+    if (st != JXL_ENC_SUCCESS) {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "JxlEncoderProcessOutput failed (%d)", (int)st);
+        goto cleanup;
+    }
+    if (fclose(fp) != 0) {
+        fp = NULL;
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "fclose(%s): %s", path, strerror(errno));
+        goto cleanup;
+    }
+    fp = NULL;
+    ok = true;
+
+cleanup:
+    if (fp != NULL) fclose(fp);
+    JxlResizableParallelRunnerDestroy(runner);
+    JxlEncoderDestroy(enc);
+    return ok;
+}
+
+bool mzt_renderer_save_image(const mzt_renderer *r, const char *path, char *why, size_t why_size) {
+    if (path == NULL || path[0] == '\0') {
+        if (why != NULL && why_size > 0U) snprintf(why, why_size, "empty output path");
+        return false;
+    }
+    const char *base = strrchr(path, '/');
+    const char *dot = strrchr(base != NULL ? base + 1 : path, '.');
+    if (dot != NULL) {
+        if (strcasecmp(dot, ".jxl") == 0) {
+            return mzt_renderer_save_jxl(r, path, why, why_size);
+        }
+        if (strcasecmp(dot, ".png") == 0) {
+            return mzt_renderer_save_png(r, path, why, why_size);
+        }
+    }
+    if (why != NULL && why_size > 0U) {
+        snprintf(why, why_size, "unsupported image extension for '%s' (expected .jxl or .png)", path);
+    }
+    return false;
+}
+
+const char *mzt_renderer_badge(const mzt_renderer *r) {
+    return r != NULL ? r->badge : "none";
+}
+
+const char *mzt_renderer_device_desc(const mzt_renderer *r) {
+    return r != NULL ? r->device_desc : "";
+}
+
+bool mzt_renderer_is_vulkan_active(const mzt_renderer *r) {
+    return r != NULL && r->vk_active;
+}
+
+const mzt_render_timings *mzt_renderer_timings(const mzt_renderer *r) {
+    return r != NULL ? &r->timings : NULL;
+}
+
+void mzt_renderer_mark_ipc_ready(mzt_renderer *r) {
+    if (r != NULL && r->timings.ipc_ready_ms == 0.0) {
+        r->timings.ipc_ready_ms = mzt_now_ms();
+    }
+}

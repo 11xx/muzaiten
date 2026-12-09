@@ -3,21 +3,32 @@
 
 #include "app/StorePathChecks.h"
 #include "domain/CoreStore.h"
+#include "fs/FilePublish.h"
 
+#include <QCryptographicHash>
 #include <QDBusConnection>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonParseError>
 #include <QSaveFile>
 #include <QSocketNotifier>
 #include <QStorageInfo>
 #include <QUuid>
+#include <QtLogging>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <dirent.h>
 #include <fcntl.h>
+#include <set>
+#include <string_view>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 using namespace Qt::StringLiterals;
 using namespace muzaiten::domain;
@@ -154,6 +165,617 @@ void drainMountTable(int fd)
     char buffer[4096];
     if (::lseek(fd, 0, SEEK_SET) >= 0)
         while (::read(fd, buffer, sizeof buffer) > 0) {}
+}
+
+constexpr qint64 kMaxUiConfigFileBytes = 1024 * 1024;
+constexpr std::size_t kMaxUiConfigFiles = 128;
+constexpr qint64 kMaxUiConfigManifestBytes = 256 * 1024;
+constexpr int kMaxUiConfigTreeDepth = 4;
+constexpr auto kUiConfigDirName = "ui-config";
+constexpr auto kUiConfigManifestName = "manifest.json";
+constexpr auto kUiConfigSchema = "muzaiten-ui-config-snapshot/1";
+
+class ScopedFd final {
+public:
+    explicit ScopedFd(int fd = -1) noexcept : m_fd(fd) {}
+    ~ScopedFd() { reset(); }
+    ScopedFd(const ScopedFd &) = delete;
+    ScopedFd &operator=(const ScopedFd &) = delete;
+    ScopedFd(ScopedFd &&other) noexcept : m_fd(other.m_fd) { other.m_fd = -1; }
+    ScopedFd &operator=(ScopedFd &&other) noexcept
+    {
+        if (this != &other) {
+            reset();
+            m_fd = other.m_fd;
+            other.m_fd = -1;
+        }
+        return *this;
+    }
+
+    int get() const noexcept { return m_fd; }
+    explicit operator bool() const noexcept { return m_fd >= 0; }
+    void reset(int fd = -1) noexcept
+    {
+        if (m_fd >= 0) ::close(m_fd);
+        m_fd = fd;
+    }
+
+private:
+    int m_fd = -1;
+};
+
+class ScopedDir final {
+public:
+    explicit ScopedDir(DIR *dir = nullptr) noexcept : m_dir(dir) {}
+    ~ScopedDir()
+    {
+        if (m_dir) ::closedir(m_dir);
+    }
+    ScopedDir(const ScopedDir &) = delete;
+    ScopedDir &operator=(const ScopedDir &) = delete;
+
+    DIR *get() const noexcept { return m_dir; }
+    explicit operator bool() const noexcept { return m_dir != nullptr; }
+
+private:
+    DIR *m_dir = nullptr;
+};
+
+struct UiConfigEntry {
+    QString rel;
+    QByteArray bytes;
+    QString sha256;
+};
+
+struct RelParts {
+    std::vector<std::string> subdirs;
+    std::string leafName;
+};
+
+enum class ReadPresence {
+    Missing,
+    Present,
+    Failed,
+};
+
+enum class DirOpenPresence {
+    Missing,
+    Present,
+    Failed,
+};
+
+bool failUiConfig(QString *error, const QString &message)
+{
+    if (error) *error = message;
+    return false;
+}
+
+bool hasUnsafeRawPath(const QString &path)
+{
+    if (path.isEmpty() || path.contains(QChar(u'\\')) || path.contains(QChar(u'\0'))) return true;
+    const auto parts = path.split(QChar(u'/'));
+    for (const auto &part : parts) {
+        if (part == u".."_s || part == u"."_s) return true;
+    }
+    return false;
+}
+
+QString stripTrailingSlashes(QString path)
+{
+    while (path.size() > 1 && path.endsWith(QChar(u'/'))) path.chop(1);
+    return path;
+}
+
+bool isSafeLeafName(const QString &name)
+{
+    if (name.isEmpty() || name.size() > 255 || name == u"."_s || name == u".."_s || name.startsWith(QChar(u'.')))
+        return false;
+    for (const QChar ch : name) {
+        const char16_t code = ch.unicode();
+        if (ch == QChar(u'/') || ch == QChar(u'\\') || code < char16_t{0x20} || code == char16_t{0x7f}) return false;
+    }
+    return true;
+}
+
+bool isAllowedUiConfigRelPath(const QString &rel)
+{
+    if (rel.isEmpty() || rel.startsWith(QChar(u'/')) || rel.endsWith(QChar(u'/')) || rel.contains(QChar(u'\\'))
+        || rel.contains(QChar(u'\0')))
+        return false;
+    if (rel == u"config/muzaiten.conf"_s || rel == u"state/umber/workspace.state"_s) return true;
+    const auto parts = rel.split(QChar(u'/'));
+    if (parts.size() != 3 || parts.at(0) != u"config"_s) return false;
+    const QString &dirName = parts.at(1);
+    const QString &fileName = parts.at(2);
+    if (!isSafeLeafName(fileName)) return false;
+    if (dirName == u"layouts"_s)
+        return fileName.endsWith(u".layout"_s) || fileName.endsWith(u".json"_s);
+    if (dirName == u"skins"_s)
+        return fileName.endsWith(u".skin"_s);
+    return false;
+}
+
+bool isValidSha256Hex(const QString &hex)
+{
+    if (hex.size() != 64) return false;
+    for (const QChar ch : hex) {
+        const char16_t code = ch.unicode();
+        const bool ok = (code >= u'0' && code <= u'9') || (code >= u'a' && code <= u'f');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+QString sha256Hex(const QByteArray &bytes)
+{
+    return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+}
+
+RelParts splitValidatedRel(const QString &rel)
+{
+    const auto parts = rel.split(QChar(u'/'));
+    RelParts result;
+    for (qsizetype i = 0; i + 1 < parts.size(); ++i)
+        result.subdirs.push_back(QFile::encodeName(parts.at(i)).toStdString());
+    result.leafName = QFile::encodeName(parts.constLast()).toStdString();
+    return result;
+}
+
+bool validateRecoveryRoot(const QString &recoveryFolder, bool writable, fs::path &outFolder, QString *error)
+{
+    if (hasUnsafeRawPath(recoveryFolder))
+        return failUiConfig(error, u"The recovery directory path contains unsafe traversal components."_s);
+    const QString trimmed = stripTrailingSlashes(recoveryFolder);
+    const fs::path folder = StorePaths::absolute(trimmed);
+    try {
+        (void)directoryIdentity(folder, writable);
+    } catch (const StorePaths::Refusal &failure) {
+        return failUiConfig(error, QString::fromUtf8(failure.what()));
+    }
+    outFolder = folder;
+    return true;
+}
+
+bool validateProfileCategoryDir(const QString &rawPath, const char *label, fs::path &outPath, bool &exists,
+                                QString *error)
+{
+    exists = false;
+    const QString labelText = QString::fromLatin1(label);
+    if (rawPath.isEmpty())
+        return failUiConfig(error, u"The %1 directory path is empty."_s.arg(labelText));
+    if (hasUnsafeRawPath(rawPath))
+        return failUiConfig(error, u"The %1 directory path contains unsafe traversal components."_s.arg(labelText));
+    const QString trimmed = stripTrailingSlashes(rawPath);
+    const fs::path absPath = StorePaths::absolute(trimmed);
+    if (!absPath.is_absolute())
+        return failUiConfig(error, u"The %1 directory path must be absolute."_s.arg(labelText));
+    try {
+        if (StorePaths::resolvedPath(trimmed) != absPath)
+            return failUiConfig(error, u"The %1 directory path uses a symbolic link or alias."_s.arg(labelText));
+    } catch (const StorePaths::Refusal &failure) {
+        return failUiConfig(error, QString::fromUtf8(failure.what()));
+    }
+    struct stat info {};
+    if (::lstat(absPath.c_str(), &info) != 0) {
+        if (errno == ENOENT) {
+            outPath = absPath;
+            return true;
+        }
+        return failUiConfig(error, u"Cannot inspect the %1 directory at %2."_s.arg(labelText, trimmed));
+    }
+    if (S_ISLNK(info.st_mode))
+        return failUiConfig(error, u"Refusing symbolic link for the %1 directory at %2."_s.arg(labelText, trimmed));
+    if (!S_ISDIR(info.st_mode) || info.st_uid != ::geteuid())
+        return failUiConfig(error, u"The %1 directory at %2 must be a directory owned by you."_s
+            .arg(labelText, trimmed));
+    outPath = absPath;
+    exists = true;
+    return true;
+}
+
+ReadPresence readRegularFileAt(int parentFd, const char *name, const QString &displayPath,
+                               qint64 maxBytes, bool requirePrivate, QByteArray &outBytes, QString *error)
+{
+    outBytes.clear();
+    struct stat linfo {};
+    if (::fstatat(parentFd, name, &linfo, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) return ReadPresence::Missing;
+        failUiConfig(error, u"Cannot inspect %1."_s.arg(displayPath));
+        return ReadPresence::Failed;
+    }
+    if (S_ISLNK(linfo.st_mode)) {
+        failUiConfig(error, u"Refusing symbolic link at %1."_s.arg(displayPath));
+        return ReadPresence::Failed;
+    }
+    if (!S_ISREG(linfo.st_mode)) {
+        failUiConfig(error, u"Refusing non-regular file at %1."_s.arg(displayPath));
+        return ReadPresence::Failed;
+    }
+
+    const ScopedFd fd(::openat(parentFd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    if (!fd) {
+        if (errno == ELOOP) {
+            failUiConfig(error, u"Refusing symbolic link at %1."_s.arg(displayPath));
+        } else {
+            failUiConfig(error, u"Cannot open %1 for reading."_s.arg(displayPath));
+        }
+        return ReadPresence::Failed;
+    }
+
+    struct stat st {};
+    if (::fstat(fd.get(), &st) != 0) {
+        failUiConfig(error, u"Cannot inspect open file %1."_s.arg(displayPath));
+        return ReadPresence::Failed;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        failUiConfig(error, u"Refusing non-regular file at %1."_s.arg(displayPath));
+        return ReadPresence::Failed;
+    }
+    if (st.st_uid != ::geteuid()) {
+        failUiConfig(error, u"Refusing file not owned by you at %1."_s.arg(displayPath));
+        return ReadPresence::Failed;
+    }
+    if (requirePrivate && (st.st_nlink != 1 || (st.st_mode & 077U) != 0U)) {
+        failUiConfig(error, u"Refusing unsafe file permissions or link count at %1."_s.arg(displayPath));
+        return ReadPresence::Failed;
+    }
+    if (st.st_size < 0 || static_cast<qint64>(st.st_size) > maxBytes) {
+        failUiConfig(error, u"File %1 exceeds the maximum UI configuration snapshot size."_s.arg(displayPath));
+        return ReadPresence::Failed;
+    }
+
+    QByteArray buffer;
+    buffer.reserve(static_cast<qsizetype>(st.st_size));
+    std::array<char, 16384> chunk {};
+    for (;;) {
+        const ssize_t got = ::read(fd.get(), chunk.data(), chunk.size());
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            failUiConfig(error, u"Failed reading %1."_s.arg(displayPath));
+            return ReadPresence::Failed;
+        }
+        if (got == 0) break;
+        if (static_cast<qint64>(buffer.size()) + static_cast<qint64>(got) > maxBytes) {
+            failUiConfig(error, u"File %1 exceeds the maximum UI configuration snapshot size."_s.arg(displayPath));
+            return ReadPresence::Failed;
+        }
+        buffer.append(chunk.data(), static_cast<qsizetype>(got));
+    }
+    outBytes = std::move(buffer);
+    return ReadPresence::Present;
+}
+
+DirOpenPresence openSubdirNoFollow(int parentFd, const char *name, const QString &displayPath,
+                                   bool requirePrivate, ScopedFd &outFd, QString *error)
+{
+    outFd.reset();
+    struct stat linfo {};
+    if (::fstatat(parentFd, name, &linfo, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) return DirOpenPresence::Missing;
+        failUiConfig(error, u"Cannot inspect directory %1."_s.arg(displayPath));
+        return DirOpenPresence::Failed;
+    }
+    if (S_ISLNK(linfo.st_mode)) {
+        failUiConfig(error, u"Refusing symbolic link directory at %1."_s.arg(displayPath));
+        return DirOpenPresence::Failed;
+    }
+    if (!S_ISDIR(linfo.st_mode)) {
+        failUiConfig(error, u"Expected a directory at %1."_s.arg(displayPath));
+        return DirOpenPresence::Failed;
+    }
+
+    ScopedFd fd(::openat(parentFd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!fd) {
+        if (errno == ELOOP) {
+            failUiConfig(error, u"Refusing symbolic link directory at %1."_s.arg(displayPath));
+        } else {
+            failUiConfig(error, u"Cannot open directory %1."_s.arg(displayPath));
+        }
+        return DirOpenPresence::Failed;
+    }
+    struct stat st {};
+    if (::fstat(fd.get(), &st) != 0) {
+        failUiConfig(error, u"Cannot inspect open directory %1."_s.arg(displayPath));
+        return DirOpenPresence::Failed;
+    }
+    if (!S_ISDIR(st.st_mode) || st.st_uid != ::geteuid()) {
+        failUiConfig(error, u"Directory %1 must be owned by you."_s.arg(displayPath));
+        return DirOpenPresence::Failed;
+    }
+    if (requirePrivate && (st.st_mode & 077U) != 0U) {
+        failUiConfig(error, u"Directory %1 must have private 0700 permissions."_s.arg(displayPath));
+        return DirOpenPresence::Failed;
+    }
+    outFd = std::move(fd);
+    return DirOpenPresence::Present;
+}
+
+bool ensureSubdirNoFollow(int parentFd, const char *name, const QString &displayPath,
+                          bool requirePrivate, ScopedFd &outFd, QString *error)
+{
+    bool created = false;
+    if (::mkdirat(parentFd, name, 0700U) == 0) {
+        created = true;
+    } else if (errno != EEXIST) {
+        return failUiConfig(error, u"Cannot create directory %1."_s.arg(displayPath));
+    }
+    const auto presence = openSubdirNoFollow(parentFd, name, displayPath, requirePrivate, outFd, error);
+    if (presence != DirOpenPresence::Present) {
+        if (presence == DirOpenPresence::Missing)
+            return failUiConfig(error, u"Directory %1 disappeared during creation."_s.arg(displayPath));
+        return false;
+    }
+    if (created && ::fsync(parentFd) != 0)
+        return failUiConfig(error, u"Cannot sync parent directory for %1."_s.arg(displayPath));
+    return true;
+}
+
+bool listDirectoryNames(int dirFd, const QString &displayPath, std::vector<std::string> &outNames, QString *error)
+{
+    outNames.clear();
+    const int dupFd = ::fcntl(dirFd, F_DUPFD_CLOEXEC, 0);
+    if (dupFd < 0)
+        return failUiConfig(error, u"Cannot inspect directory %1."_s.arg(displayPath));
+    ScopedDir dir(::fdopendir(dupFd));
+    if (!dir) {
+        ::close(dupFd);
+        return failUiConfig(error, u"Cannot read directory %1."_s.arg(displayPath));
+    }
+    ::rewinddir(dir.get());
+    for (;;) {
+        errno = 0;
+        const dirent *item = ::readdir(dir.get());
+        if (!item) {
+            if (errno != 0)
+                return failUiConfig(error, u"Failed reading directory %1."_s.arg(displayPath));
+            break;
+        }
+        const std::string_view name(item->d_name);
+        if (name == "." || name == "..") continue;
+        outNames.emplace_back(name);
+    }
+    std::ranges::sort(outNames);
+    return true;
+}
+
+bool collectFilteredDir(int parentFd, const char *subdirName, const fs::path &parentPath, const QString &relDir,
+                        bool allowJson, std::vector<UiConfigEntry> &entries, QString *error)
+{
+    const fs::path dirPath = parentPath / subdirName;
+    ScopedFd subFd;
+    const auto opened = openSubdirNoFollow(parentFd, subdirName, nativeName(dirPath), false, subFd, error);
+    if (opened == DirOpenPresence::Missing) return true;
+    if (opened == DirOpenPresence::Failed) return false;
+
+    std::vector<std::string> names;
+    if (!listDirectoryNames(subFd.get(), nativeName(dirPath), names, error)) return false;
+
+    for (const auto &rawName : names) {
+        const QString name = QFile::decodeName(rawName.c_str());
+        const bool match = allowJson
+            ? (name.endsWith(u".layout"_s) || name.endsWith(u".json"_s))
+            : name.endsWith(u".skin"_s);
+        if (!match) continue;
+        if (!isSafeLeafName(name))
+            return failUiConfig(error, u"Refusing unsafe UI configuration filename %1."_s
+                .arg(nativeName(dirPath / rawName)));
+        if (entries.size() >= kMaxUiConfigFiles)
+            return failUiConfig(error, u"UI configuration snapshot exceeds the limit of %1 files."_s
+                .arg(static_cast<qulonglong>(kMaxUiConfigFiles)));
+        QByteArray bytes;
+        const auto presence = readRegularFileAt(subFd.get(), rawName.c_str(), nativeName(dirPath / rawName),
+                                                kMaxUiConfigFileBytes, false, bytes, error);
+        if (presence == ReadPresence::Failed) return false;
+        if (presence == ReadPresence::Missing) continue;
+        const QString rel = relDir + u"/"_s + name;
+        if (!isAllowedUiConfigRelPath(rel))
+            return failUiConfig(error, u"Refusing unexpected UI configuration relative path %1."_s.arg(rel));
+        const QString digest = sha256Hex(bytes);
+        entries.push_back({rel, std::move(bytes), digest});
+    }
+    return true;
+}
+
+bool rejectUnsafeUiConfigTree(int dirFd, const fs::path &dirPath, int depth, QString *error)
+{
+    if (depth > kMaxUiConfigTreeDepth)
+        return failUiConfig(error, u"UI configuration snapshot directory depth limit exceeded at %1."_s
+            .arg(nativeName(dirPath)));
+    std::vector<std::string> names;
+    if (!listDirectoryNames(dirFd, nativeName(dirPath), names, error)) return false;
+
+    for (const auto &rawName : names) {
+        const fs::path childPath = dirPath / rawName;
+        struct stat st {};
+        if (::fstatat(dirFd, rawName.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0)
+            return failUiConfig(error, u"Cannot inspect snapshot entry %1."_s.arg(nativeName(childPath)));
+        if (S_ISLNK(st.st_mode))
+            return failUiConfig(error, u"Refusing symbolic link inside UI configuration snapshot at %1."_s
+                .arg(nativeName(childPath)));
+        if (st.st_uid != ::geteuid())
+            return failUiConfig(error, u"Refusing snapshot entry not owned by you at %1."_s
+                .arg(nativeName(childPath)));
+        if (S_ISDIR(st.st_mode)) {
+            if ((st.st_mode & 077U) != 0U)
+                return failUiConfig(error, u"Snapshot directory %1 must have private 0700 permissions."_s
+                    .arg(nativeName(childPath)));
+            ScopedFd subFd;
+            const auto opened = openSubdirNoFollow(dirFd, rawName.c_str(), nativeName(childPath), true, subFd, error);
+            if (opened != DirOpenPresence::Present) return false;
+            if (!rejectUnsafeUiConfigTree(subFd.get(), childPath, depth + 1, error)) return false;
+        } else if (S_ISREG(st.st_mode)) {
+            if (st.st_nlink != 1 || (st.st_mode & 077U) != 0U)
+                return failUiConfig(error, u"Snapshot file %1 must have private 0600 permissions."_s
+                    .arg(nativeName(childPath)));
+        } else {
+            return failUiConfig(error, u"Refusing non-regular file inside UI configuration snapshot at %1."_s
+                .arg(nativeName(childPath)));
+        }
+    }
+    return true;
+}
+
+bool publishPrivateFile(int parentFd, const char *leafName, const fs::path &fullPath,
+                        const QByteArray &bytes, QString *error)
+{
+    struct stat existing {};
+    if (::fstatat(parentFd, leafName, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISLNK(existing.st_mode))
+            return failUiConfig(error, u"Refusing to overwrite symbolic link at %1."_s.arg(nativeName(fullPath)));
+        if (!S_ISREG(existing.st_mode))
+            return failUiConfig(error, u"Refusing to overwrite non-regular file at %1."_s.arg(nativeName(fullPath)));
+        if (existing.st_uid != ::geteuid() || existing.st_nlink != 1)
+            return failUiConfig(error, u"Refusing to overwrite unsafe file at %1."_s.arg(nativeName(fullPath)));
+    } else if (errno != ENOENT) {
+        return failUiConfig(error, u"Cannot inspect destination file %1."_s.arg(nativeName(fullPath)));
+    }
+
+    if (FilePublish::publish(nativeName(fullPath), bytes, /*replace=*/true) != FilePublish::Outcome::Published)
+        return failUiConfig(error, u"Cannot atomically publish %1."_s.arg(nativeName(fullPath)));
+
+    const ScopedFd written(::openat(parentFd, leafName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    if (!written)
+        return failUiConfig(error, u"Cannot verify published file %1."_s.arg(nativeName(fullPath)));
+    struct stat after {};
+    if (::fstat(written.get(), &after) != 0 || !S_ISREG(after.st_mode) || after.st_uid != ::geteuid()
+        || after.st_nlink != 1)
+        return failUiConfig(error, u"Published file %1 failed ownership or type verification."_s
+            .arg(nativeName(fullPath)));
+    if (::fchmod(written.get(), 0600U) != 0)
+        return failUiConfig(error, u"Cannot set private 0600 permissions on %1."_s.arg(nativeName(fullPath)));
+    if (::fsync(written.get()) != 0)
+        return failUiConfig(error, u"Cannot sync published file %1."_s.arg(nativeName(fullPath)));
+    return true;
+}
+
+bool pruneStaleUiConfig(int dirFd, const fs::path &dirPath, const QString &relPrefix,
+                        const std::set<QString> &keepRel, int depth, QString *error)
+{
+    if (depth > kMaxUiConfigTreeDepth)
+        return failUiConfig(error, u"UI configuration snapshot directory depth limit exceeded at %1."_s
+            .arg(nativeName(dirPath)));
+    std::vector<std::string> names;
+    if (!listDirectoryNames(dirFd, nativeName(dirPath), names, error)) return false;
+
+    for (const auto &rawName : names) {
+        const fs::path childPath = dirPath / rawName;
+        const QString decoded = QFile::decodeName(rawName.c_str());
+        const QString childRel = relPrefix.isEmpty() ? decoded : relPrefix + u"/"_s + decoded;
+        struct stat st {};
+        if (::fstatat(dirFd, rawName.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) continue;
+            return failUiConfig(error, u"Cannot inspect snapshot entry %1 during cleanup."_s
+                .arg(nativeName(childPath)));
+        }
+        if (S_ISLNK(st.st_mode))
+            return failUiConfig(error, u"Refusing symbolic link at %1 during cleanup."_s.arg(nativeName(childPath)));
+        if (S_ISDIR(st.st_mode)) {
+            ScopedFd subFd;
+            const auto opened = openSubdirNoFollow(dirFd, rawName.c_str(), nativeName(childPath), true, subFd, error);
+            if (opened == DirOpenPresence::Missing) continue;
+            if (opened != DirOpenPresence::Present) return false;
+            if (!pruneStaleUiConfig(subFd.get(), childPath, childRel, keepRel, depth + 1, error)) return false;
+            subFd.reset();
+            if (::unlinkat(dirFd, rawName.c_str(), AT_REMOVEDIR) != 0 && errno != ENOTEMPTY && errno != EEXIST
+                && errno != ENOENT)
+                return failUiConfig(error, u"Cannot remove stale snapshot directory %1."_s
+                    .arg(nativeName(childPath)));
+        } else if (S_ISREG(st.st_mode)) {
+            if (!keepRel.contains(childRel) && ::unlinkat(dirFd, rawName.c_str(), 0) != 0 && errno != ENOENT)
+                return failUiConfig(error, u"Cannot remove stale snapshot file %1."_s.arg(nativeName(childPath)));
+        } else {
+            return failUiConfig(error, u"Refusing non-regular file at %1 during cleanup."_s
+                .arg(nativeName(childPath)));
+        }
+    }
+    if (::fsync(dirFd) != 0)
+        return failUiConfig(error, u"Cannot sync snapshot directory %1."_s.arg(nativeName(dirPath)));
+    return true;
+}
+
+bool precheckTargetFilePath(const fs::path &baseDir, const std::vector<std::string> &subdirs,
+                            const std::string &leafName, QString *error)
+{
+    fs::path cursor = baseDir;
+    struct stat st {};
+    if (::lstat(cursor.c_str(), &st) != 0) {
+        if (errno == ENOENT) return true;
+        return failUiConfig(error, u"Cannot inspect target directory %1."_s.arg(nativeName(cursor)));
+    }
+    if (S_ISLNK(st.st_mode))
+        return failUiConfig(error, u"Refusing symbolic link at %1."_s.arg(nativeName(cursor)));
+    if (!S_ISDIR(st.st_mode) || st.st_uid != ::geteuid())
+        return failUiConfig(error, u"Target path %1 must be a directory owned by you."_s.arg(nativeName(cursor)));
+
+    for (const auto &sub : subdirs) {
+        cursor /= sub;
+        if (::lstat(cursor.c_str(), &st) != 0) {
+            if (errno == ENOENT) return true;
+            return failUiConfig(error, u"Cannot inspect target directory %1."_s.arg(nativeName(cursor)));
+        }
+        if (S_ISLNK(st.st_mode))
+            return failUiConfig(error, u"Refusing symbolic link at %1."_s.arg(nativeName(cursor)));
+        if (!S_ISDIR(st.st_mode) || st.st_uid != ::geteuid())
+            return failUiConfig(error, u"Target path %1 must be a directory owned by you."_s.arg(nativeName(cursor)));
+    }
+
+    cursor /= leafName;
+    if (::lstat(cursor.c_str(), &st) != 0) {
+        if (errno == ENOENT) return true;
+        return failUiConfig(error, u"Cannot inspect target file %1."_s.arg(nativeName(cursor)));
+    }
+    if (S_ISLNK(st.st_mode))
+        return failUiConfig(error, u"Refusing symbolic link at %1."_s.arg(nativeName(cursor)));
+    if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || st.st_nlink != 1)
+        return failUiConfig(error, u"Refusing unsafe destination file at %1."_s.arg(nativeName(cursor)));
+    return true;
+}
+
+bool ensureTargetDirChain(const fs::path &dir, ScopedFd &outFd, QString *error)
+{
+    outFd.reset();
+    if (!dir.is_absolute())
+        return failUiConfig(error, u"Target directory path must be absolute."_s);
+
+    ScopedFd cur(::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
+    if (!cur) return failUiConfig(error, u"Cannot open root directory."_s);
+
+    fs::path walked("/");
+    for (const auto &part : dir.relative_path()) {
+        const std::string comp = part.string();
+        if (comp.empty() || comp == ".") continue;
+        if (comp == "..")
+            return failUiConfig(error, u"Target directory path contains unsafe traversal components."_s);
+        walked /= part;
+
+        ScopedFd next(::openat(cur.get(), comp.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (!next) {
+            if (errno == ENOENT) {
+                if (::mkdirat(cur.get(), comp.c_str(), 0700U) != 0 && errno != EEXIST)
+                    return failUiConfig(error, u"Cannot create target directory %1."_s.arg(nativeName(walked)));
+                next.reset(::openat(cur.get(), comp.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+                if (!next)
+                    return failUiConfig(error, u"Cannot open target directory %1."_s.arg(nativeName(walked)));
+            } else if (errno == ELOOP || errno == ENOTDIR) {
+                struct stat st {};
+                if (::fstatat(cur.get(), comp.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode))
+                    return failUiConfig(error, u"Refusing symbolic link at %1."_s.arg(nativeName(walked)));
+                return failUiConfig(error, u"Expected a directory at %1."_s.arg(nativeName(walked)));
+            } else {
+                return failUiConfig(error, u"Cannot access target directory %1."_s.arg(nativeName(walked)));
+            }
+        }
+        cur = std::move(next);
+    }
+
+    ScopedFd rdFd(::openat(cur.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!rdFd)
+        return failUiConfig(error, u"Cannot open target directory %1."_s.arg(nativeName(dir)));
+    struct stat st {};
+    if (::fstat(rdFd.get(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::geteuid())
+        return failUiConfig(error, u"Target directory %1 must be a directory owned by you."_s.arg(nativeName(dir)));
+    outFd = std::move(rdFd);
+    return true;
 }
 
 }
@@ -482,6 +1104,11 @@ void RecoveryFolder::finish(CoreResult<CheckpointOutcome> result)
         m_lastPoint = pointStatus(result->manifest);
         m_choice.insert(u"last"_s, m_lastPoint);
         if (!save(m_choice)) m_error = u"The checkpoint was verified, but its status could not be saved."_s;
+        QString uiConfigError;
+        if (!snapshotUiConfig(m_profile, pathOf(m_choice), &uiConfigError)) {
+            qWarning("RecoveryFolder: companion UI configuration snapshot skipped: %s",
+                qPrintable(uiConfigError));
+        }
         if (current()) m_firstDirty.reset();
         else if (!m_firstDirty) markDirty();
     } else {
@@ -593,4 +1220,315 @@ void RecoveryFolder::stop()
     m_mountWatch = nullptr;
     if (m_mounts >= 0) ::close(m_mounts);
     m_mounts = -1;
+}
+
+bool RecoveryFolder::snapshotUiConfig(const AppPaths::Profile &sourceProfile, const QString &recoveryFolder,
+                                      QString *error)
+{
+    if (error) error->clear();
+
+    fs::path folder;
+    if (!validateRecoveryRoot(recoveryFolder, /*writable=*/true, folder, error)) return false;
+
+    fs::path configPath;
+    bool configExists = false;
+    if (!validateProfileCategoryDir(sourceProfile.config, "configuration", configPath, configExists, error))
+        return false;
+
+    fs::path statePath;
+    bool stateExists = false;
+    if (!validateProfileCategoryDir(sourceProfile.state, "state", statePath, stateExists, error))
+        return false;
+
+    if (StorePaths::within(folder, configPath) || StorePaths::within(configPath, folder)
+        || StorePaths::within(folder, statePath) || StorePaths::within(statePath, folder)) {
+        return failUiConfig(error, u"The recovery directory overlaps the source profile directories."_s);
+    }
+
+    std::vector<UiConfigEntry> entries;
+    if (configExists) {
+        const ScopedFd configFd(::open(configPath.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (!configFd)
+            return failUiConfig(error, u"Cannot open configuration directory %1."_s.arg(nativeName(configPath)));
+        struct stat configStat {};
+        if (::fstat(configFd.get(), &configStat) != 0 || !S_ISDIR(configStat.st_mode)
+            || configStat.st_uid != ::geteuid())
+            return failUiConfig(error, u"Configuration directory %1 must be owned by you."_s
+                .arg(nativeName(configPath)));
+
+        QByteArray confBytes;
+        const auto confPresence = readRegularFileAt(configFd.get(), "muzaiten.conf",
+            nativeName(configPath / "muzaiten.conf"), kMaxUiConfigFileBytes, false, confBytes, error);
+        if (confPresence == ReadPresence::Failed) return false;
+        if (confPresence == ReadPresence::Present) {
+            const QString digest = sha256Hex(confBytes);
+            entries.push_back({u"config/muzaiten.conf"_s, std::move(confBytes), digest});
+        }
+
+        if (!collectFilteredDir(configFd.get(), "layouts", configPath, u"config/layouts"_s, true, entries, error))
+            return false;
+        if (!collectFilteredDir(configFd.get(), "skins", configPath, u"config/skins"_s, false, entries, error))
+            return false;
+    }
+
+    if (stateExists) {
+        const ScopedFd stateFd(::open(statePath.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (!stateFd)
+            return failUiConfig(error, u"Cannot open state directory %1."_s.arg(nativeName(statePath)));
+        struct stat stateStat {};
+        if (::fstat(stateFd.get(), &stateStat) != 0 || !S_ISDIR(stateStat.st_mode)
+            || stateStat.st_uid != ::geteuid())
+            return failUiConfig(error, u"State directory %1 must be owned by you."_s.arg(nativeName(statePath)));
+
+        ScopedFd umberFd;
+        const auto umberPresence = openSubdirNoFollow(stateFd.get(), "umber", nativeName(statePath / "umber"),
+                                                      false, umberFd, error);
+        if (umberPresence == DirOpenPresence::Failed) return false;
+        if (umberPresence == DirOpenPresence::Present) {
+            QByteArray stateBytes;
+            const auto wsPresence = readRegularFileAt(umberFd.get(), "workspace.state",
+                nativeName(statePath / "umber" / "workspace.state"), kMaxUiConfigFileBytes, false, stateBytes, error);
+            if (wsPresence == ReadPresence::Failed) return false;
+            if (wsPresence == ReadPresence::Present) {
+                if (entries.size() >= kMaxUiConfigFiles)
+                    return failUiConfig(error, u"UI configuration snapshot exceeds the limit of %1 files."_s
+                        .arg(static_cast<qulonglong>(kMaxUiConfigFiles)));
+                const QString digest = sha256Hex(stateBytes);
+                entries.push_back({u"state/umber/workspace.state"_s, std::move(stateBytes), digest});
+            }
+        }
+    }
+
+    std::ranges::sort(entries, [](const UiConfigEntry &a, const UiConfigEntry &b) {
+        return a.rel < b.rel;
+    });
+
+    QJsonArray filesArray;
+    for (const auto &entry : entries) {
+        filesArray.append(QJsonObject{
+            {u"rel"_s, entry.rel},
+            {u"size"_s, static_cast<qint64>(entry.bytes.size())},
+            {u"sha256"_s, entry.sha256},
+        });
+    }
+    const QJsonObject manifest{
+        {u"schema"_s, QString::fromLatin1(kUiConfigSchema)},
+        {u"files"_s, filesArray},
+    };
+    const QByteArray manifestBytes = QJsonDocument(manifest).toJson(QJsonDocument::Indented);
+
+    const ScopedFd folderFd(::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!folderFd)
+        return failUiConfig(error, u"Cannot open recovery directory %1."_s.arg(nativeName(folder)));
+    struct stat folderStat {};
+    if (::fstat(folderFd.get(), &folderStat) != 0 || !S_ISDIR(folderStat.st_mode)
+        || folderStat.st_uid != ::geteuid() || (folderStat.st_mode & 077U) != 0U)
+        return failUiConfig(error, u"Recovery directory %1 must have private 0700 permissions."_s
+            .arg(nativeName(folder)));
+
+    const fs::path uiConfigPath = folder / kUiConfigDirName;
+    ScopedFd uiConfigFd;
+    if (!ensureSubdirNoFollow(folderFd.get(), kUiConfigDirName, nativeName(uiConfigPath), true, uiConfigFd, error))
+        return false;
+    if (!rejectUnsafeUiConfigTree(uiConfigFd.get(), uiConfigPath, 0, error)) return false;
+
+    std::set<QString> keepRel{QString::fromLatin1(kUiConfigManifestName)};
+    for (const auto &entry : entries) {
+        const RelParts parts = splitValidatedRel(entry.rel);
+        ScopedFd stepFd;
+        int parentFd = uiConfigFd.get();
+        fs::path currentPath = uiConfigPath;
+        for (const auto &sub : parts.subdirs) {
+            currentPath /= sub;
+            ScopedFd nextFd;
+            if (!ensureSubdirNoFollow(parentFd, sub.c_str(), nativeName(currentPath), true, nextFd, error))
+                return false;
+            stepFd = std::move(nextFd);
+            parentFd = stepFd.get();
+        }
+        const fs::path destPath = currentPath / parts.leafName;
+        if (!publishPrivateFile(parentFd, parts.leafName.c_str(), destPath, entry.bytes, error))
+            return false;
+        if (::fsync(parentFd) != 0)
+            return failUiConfig(error, u"Cannot sync snapshot directory %1."_s.arg(nativeName(currentPath)));
+        keepRel.insert(entry.rel);
+    }
+
+    const fs::path manifestPath = uiConfigPath / kUiConfigManifestName;
+    if (!publishPrivateFile(uiConfigFd.get(), kUiConfigManifestName, manifestPath, manifestBytes, error))
+        return false;
+    if (::fsync(uiConfigFd.get()) != 0)
+        return failUiConfig(error, u"Cannot sync snapshot directory %1."_s.arg(nativeName(uiConfigPath)));
+
+    return pruneStaleUiConfig(uiConfigFd.get(), uiConfigPath, {}, keepRel, 0, error);
+}
+
+bool RecoveryFolder::restoreUiConfigSnapshot(const QString &recoveryFolder, const AppPaths::Profile &targetProfile,
+                                             QString *error)
+{
+    if (error) error->clear();
+
+    fs::path folder;
+    if (!validateRecoveryRoot(recoveryFolder, /*writable=*/false, folder, error)) return false;
+
+    fs::path targetConfig;
+    bool targetConfigExists = false;
+    if (!validateProfileCategoryDir(targetProfile.config, "target configuration", targetConfig, targetConfigExists,
+                                    error))
+        return false;
+
+    fs::path targetState;
+    bool targetStateExists = false;
+    if (!validateProfileCategoryDir(targetProfile.state, "target state", targetState, targetStateExists, error))
+        return false;
+    Q_UNUSED(targetConfigExists);
+    Q_UNUSED(targetStateExists);
+
+    if (StorePaths::within(folder, targetConfig) || StorePaths::within(targetConfig, folder)
+        || StorePaths::within(folder, targetState) || StorePaths::within(targetState, folder)) {
+        return failUiConfig(error, u"The recovery directory overlaps the target profile directories."_s);
+    }
+
+    const ScopedFd folderFd(::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!folderFd)
+        return failUiConfig(error, u"Cannot open recovery directory %1."_s.arg(nativeName(folder)));
+    struct stat folderStat {};
+    if (::fstat(folderFd.get(), &folderStat) != 0 || !S_ISDIR(folderStat.st_mode)
+        || folderStat.st_uid != ::geteuid() || (folderStat.st_mode & 077U) != 0U)
+        return failUiConfig(error, u"Recovery directory %1 must have private 0700 permissions."_s
+            .arg(nativeName(folder)));
+
+    const fs::path uiConfigPath = folder / kUiConfigDirName;
+    ScopedFd uiConfigFd;
+    const auto uiDirPresence = openSubdirNoFollow(folderFd.get(), kUiConfigDirName, nativeName(uiConfigPath),
+                                                  true, uiConfigFd, error);
+    if (uiDirPresence == DirOpenPresence::Missing)
+        return failUiConfig(error, u"UI configuration snapshot directory is missing at %1."_s
+            .arg(nativeName(uiConfigPath)));
+    if (uiDirPresence != DirOpenPresence::Present) return false;
+    if (!rejectUnsafeUiConfigTree(uiConfigFd.get(), uiConfigPath, 0, error)) return false;
+
+    const fs::path manifestPath = uiConfigPath / kUiConfigManifestName;
+    QByteArray manifestBytes;
+    const auto manifestPresence = readRegularFileAt(uiConfigFd.get(), kUiConfigManifestName, nativeName(manifestPath),
+                                                    kMaxUiConfigManifestBytes, true, manifestBytes, error);
+    if (manifestPresence == ReadPresence::Missing)
+        return failUiConfig(error, u"UI configuration snapshot manifest is missing at %1."_s
+            .arg(nativeName(manifestPath)));
+    if (manifestPresence != ReadPresence::Present) return false;
+
+    QJsonParseError parseError {};
+    const QJsonDocument doc = QJsonDocument::fromJson(manifestBytes, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject())
+        return failUiConfig(error, u"UI configuration snapshot manifest is not valid JSON."_s);
+    const QJsonObject manifest = doc.object();
+    if (manifest.value(u"schema"_s).toString() != QString::fromLatin1(kUiConfigSchema))
+        return failUiConfig(error, u"Unsupported UI configuration snapshot manifest schema."_s);
+    if (!manifest.value(u"files"_s).isArray())
+        return failUiConfig(error, u"UI configuration snapshot manifest is missing its files list."_s);
+    const QJsonArray filesArray = manifest.value(u"files"_s).toArray();
+    if (static_cast<std::size_t>(filesArray.size()) > kMaxUiConfigFiles)
+        return failUiConfig(error, u"UI configuration snapshot manifest exceeds the limit of %1 files."_s
+            .arg(static_cast<qulonglong>(kMaxUiConfigFiles)));
+
+    struct VerifiedRestoreItem {
+        fs::path targetBase;
+        std::vector<std::string> targetSubdirs;
+        std::string leafName;
+        QByteArray bytes;
+    };
+    std::vector<VerifiedRestoreItem> verified;
+    verified.reserve(static_cast<std::size_t>(filesArray.size()));
+    std::set<QString> seenRel;
+
+    for (const auto rawItem : filesArray) {
+        if (!rawItem.isObject())
+            return failUiConfig(error, u"Invalid entry in UI configuration snapshot manifest."_s);
+        const QJsonObject item = rawItem.toObject();
+        const QJsonValue relValue = item.value(u"rel"_s);
+        const QJsonValue sizeValue = item.value(u"size"_s);
+        const QJsonValue shaValue = item.value(u"sha256"_s);
+        if (!relValue.isString() || !sizeValue.isDouble() || !shaValue.isString())
+            return failUiConfig(error, u"Malformed entry in UI configuration snapshot manifest."_s);
+
+        const QString rel = relValue.toString();
+        if (!isAllowedUiConfigRelPath(rel))
+            return failUiConfig(error, u"Refusing disallowed path %1 in UI configuration snapshot manifest."_s
+                .arg(rel));
+        if (!seenRel.insert(rel).second)
+            return failUiConfig(error, u"Duplicate entry %1 in UI configuration snapshot manifest."_s.arg(rel));
+
+        const qint64 declaredSize = sizeValue.toInteger(-1);
+        if (declaredSize < 0 || declaredSize > kMaxUiConfigFileBytes
+            || static_cast<double>(declaredSize) != sizeValue.toDouble())
+            return failUiConfig(error, u"Invalid file size for %1 in UI configuration snapshot manifest."_s.arg(rel));
+
+        const QString expectedSha = shaValue.toString();
+        if (!isValidSha256Hex(expectedSha))
+            return failUiConfig(error, u"Invalid SHA-256 digest for %1 in UI configuration snapshot manifest."_s
+                .arg(rel));
+
+        const RelParts parts = splitValidatedRel(rel);
+        ScopedFd stepFd;
+        int parentFd = uiConfigFd.get();
+        fs::path currentPath = uiConfigPath;
+        for (const auto &sub : parts.subdirs) {
+            currentPath /= sub;
+            ScopedFd nextFd;
+            const auto opened = openSubdirNoFollow(parentFd, sub.c_str(), nativeName(currentPath), true, nextFd, error);
+            if (opened == DirOpenPresence::Missing)
+                return failUiConfig(error, u"UI configuration snapshot entry is missing at %1."_s
+                    .arg(nativeName(currentPath)));
+            if (opened != DirOpenPresence::Present) return false;
+            stepFd = std::move(nextFd);
+            parentFd = stepFd.get();
+        }
+        const fs::path filePath = currentPath / parts.leafName;
+        QByteArray bytes;
+        const auto readState = readRegularFileAt(parentFd, parts.leafName.c_str(), nativeName(filePath),
+                                                 kMaxUiConfigFileBytes, true, bytes, error);
+        if (readState == ReadPresence::Missing)
+            return failUiConfig(error, u"UI configuration snapshot file is missing at %1."_s
+                .arg(nativeName(filePath)));
+        if (readState != ReadPresence::Present) return false;
+        if (static_cast<qint64>(bytes.size()) != declaredSize)
+            return failUiConfig(error, u"UI configuration snapshot size mismatch for %1."_s.arg(rel));
+        if (sha256Hex(bytes) != expectedSha)
+            return failUiConfig(error, u"UI configuration snapshot checksum mismatch for %1."_s.arg(rel));
+
+        const fs::path targetBase = parts.subdirs.front() == "config" ? targetConfig : targetState;
+        std::vector<std::string> targetSubdirs(parts.subdirs.begin() + 1, parts.subdirs.end());
+        verified.push_back({targetBase, std::move(targetSubdirs), parts.leafName, std::move(bytes)});
+    }
+
+    // Validate every destination path before publishing any file so a refusal on
+    // a later entry cannot leave partial writes behind.
+    for (const auto &item : verified) {
+        if (!precheckTargetFilePath(item.targetBase, item.targetSubdirs, item.leafName, error))
+            return false;
+    }
+
+    for (const auto &item : verified) {
+        ScopedFd baseFd;
+        if (!ensureTargetDirChain(item.targetBase, baseFd, error)) return false;
+
+        ScopedFd stepFd;
+        int parentFd = baseFd.get();
+        fs::path currentPath = item.targetBase;
+        for (const auto &sub : item.targetSubdirs) {
+            currentPath /= sub;
+            ScopedFd nextFd;
+            if (!ensureSubdirNoFollow(parentFd, sub.c_str(), nativeName(currentPath), false, nextFd, error))
+                return false;
+            stepFd = std::move(nextFd);
+            parentFd = stepFd.get();
+        }
+        const fs::path destPath = currentPath / item.leafName;
+        if (!publishPrivateFile(parentFd, item.leafName.c_str(), destPath, item.bytes, error))
+            return false;
+        if (::fsync(parentFd) != 0)
+            return failUiConfig(error, u"Cannot sync target directory %1."_s.arg(nativeName(currentPath)));
+    }
+
+    return true;
 }

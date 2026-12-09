@@ -26,6 +26,13 @@ public:
     void stop();
     void setBulkActivity(bool active);
 
+    // Publishes a verified companion UI configuration snapshot under <recoveryFolder>/ui-config/.
+    static bool snapshotUiConfig(const AppPaths::Profile &sourceProfile, const QString &recoveryFolder,
+                                 QString *error = nullptr);
+    // Verifies every entry in <recoveryFolder>/ui-config/manifest.json before atomically restoring it.
+    static bool restoreUiConfigSnapshot(const QString &recoveryFolder, const AppPaths::Profile &targetProfile,
+                                        QString *error = nullptr);
+
 signals:
     void changed();
 

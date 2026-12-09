@@ -1,0 +1,964 @@
+#include "ipc.h"
+#include "layout_config.h"
+#include "mzt_paths.h"
+#include "renderer.h"
+#include "studio_bridge.h"
+#include "ui.h"
+
+#include <SDL3/SDL.h>
+#include <umber/studio_sdl.h>
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct cli_opts {
+    const char *socket_path;
+    const char *state_root;
+    const char *data_dir;
+    const char *state_dir;
+    const char *cache_dir;
+    const char *config_dir;
+    bool dev_state;
+    bool no_start_runtime;
+    const char *offscreen_shot;
+    const char *dump_umbf;
+    const char *pins_path;
+    const char *font_path;
+    const char *layout_path;
+    mzt_backend_pref backend;
+    mzt_preset preset;
+    bool has_preset;
+    mzt_theme_id theme;
+    bool has_theme;
+    mzt_view initial_view;
+    bool has_view;
+    const char *submode;
+    const char *search_query;
+    const char *open_popover;
+    int open_menu;
+    mzt_sheet initial_sheet;
+    int width;
+    int height;
+    bool demo_fixture;
+    bool sheet_demo_state;
+    bool inspector;
+    bool studio;
+    const char *studio_tab;
+    bool studio_boxes;
+    int open_pin;
+    bool smoke_ipc;
+    bool smoke_sheets;
+    bool smoke_layout;
+    bool smoke_pins;
+    bool smoke_studio;
+    bool timing;
+    bool wait_vulkan;
+} cli_opts;
+
+static void print_usage(const char *prog) {
+    fprintf(stderr,
+            "Usage: %s [options]\n"
+            "  --socket, --runtime-socket <path> AF_UNIX path to Muzaiten runtime IPC socket\n"
+            "  --state-root <dir>                Combined Muzaiten profile root (or MUZAITEN_STATE_ROOT)\n"
+            "  --data-dir <dir>                  Override Muzaiten data directory\n"
+            "  --state-dir <dir>                 Override Muzaiten state directory\n"
+            "  --cache-dir <dir>                 Override Muzaiten cache directory\n"
+            "  --config-dir <dir>                Override Muzaiten config directory\n"
+            "  --dev-state                       Use <cwd>/dev-state profile root\n"
+            "  --no-start-runtime                Do not auto-spawn sibling muzaiten-runtime\n"
+            "  --demo-fixture                    Run with built-in offline Classic fixture\n"
+            "  --backend auto|cpu|vulkan         Presentation backend (default: auto)\n"
+            "  --size <WxH>                      Window/render size (default: 1280x800)\n"
+            "  --width <px>                      Window/render width (default: 1280)\n"
+            "  --height <px>                     Window/render height (default: 800)\n"
+            "  --preset classic|queue-focus|compact  Declarative layout preset (default: classic)\n"
+            "  --theme light|dark                Color theme (default: light, Qt Adwaita Classic)\n"
+            "  --layout <path>                   Load/save declarative layout JSON file\n"
+            "  --view library|queue|playlists|search|files|history|extensions|diagnostics\n"
+            "                                    Initial workspace view (default: preset view)\n"
+            "  --submode <name>                  Initial submode (explorer|panels|freeroam|library|scrobblers|history)\n"
+            "  --search-query <text>             Initial search query text\n"
+            "  --open-menu <0..9>                Open top menu dropdown by index\n"
+            "  --open-popover <name>             Open floating popover (volume|heart|ext|details)\n"
+            "  --sheet, --open-sheet none|settings|auth  Initial modal sheet (default: none)\n"
+            "  --sheet-demo-state                Populate deterministic sheet state for offscreen renders\n"
+            "  --font <path>                     Override primary sans TrueType font\n"
+            "  --capture, --offscreen-shot, --capture-png <path>\n"
+            "                                    Render a frame offscreen, save lossless .jxl or .png, and exit\n"
+            "  --dump-umbf <path.umbf>           Write self-contained Umber UMBF v4 capture and exit\n"
+            "  --pins <path.json>                Load/save native node-anchored pin annotations\n"
+            "  --open-pin <idx>                  Open pin card at index on startup\n"
+            "  --studio                          Start with Umber Studio panel open (F12 toggles)\n"
+            "  --studio-tab <element|theme|layout|inspector>  Initial Studio tab\n"
+            "  --studio-boxes                    Enable persistent OKLCH gishur layout boxes (Ctrl+B)\n"
+            "  --inspector                       Enable integrated Umber Inspector layers via Studio\n"
+            "  --wait-vulkan                     In auto mode, wait for Vulkan handoff before final capture\n"
+            "  --smoke-ipc, --smoke-runtime      Verify live IPC v2 attach, views, actions, undo, and capture\n"
+            "  --smoke-sheets                    Verify P6b/P6c Settings & Auth sheets, flip, IPC, and wipe\n"
+            "  --smoke-layout                    Verify declarative presets, toggles, reorder, and JSON round-trip\n"
+            "  --smoke-pins                      Verify studio_pins UAX #29 wrap, UMBF v4 readback, JSON & resize\n"
+            "  --smoke-studio                    Verify libumber_studio contract, tabs, boxes, metrics & live tweaks\n"
+            "  --timing                          Emit detailed startup and frame timing metrics\n",
+            prog);
+}
+
+static bool parse_size_arg(const char *s, int *out_w, int *out_h) {
+    if (s == NULL) return false;
+    int w = 0, h = 0;
+    if (sscanf(s, "%dx%d", &w, &h) == 2 || sscanf(s, "%dX%d", &w, &h) == 2) {
+        if (w >= 320 && h >= 240) {
+            *out_w = w;
+            *out_h = h;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool parse_args(int argc, char **argv, cli_opts *o) {
+    memset(o, 0, sizeof(*o));
+    o->backend = MZT_BACKEND_AUTO;
+    o->preset = MZT_PRESET_CLASSIC;
+    o->theme = MZT_THEME_LIGHT;
+    o->initial_view = MZT_VIEW_LIBRARY;
+    o->open_menu = -1;
+    o->open_pin = -1;
+    o->width = 1280;
+    o->height = 800;
+
+    for (int i = 1; i < argc; ++i) {
+        const char *a = argv[i];
+        if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
+            print_usage(argv[0]);
+            exit(0);
+        } else if ((strcmp(a, "--socket") == 0 || strcmp(a, "--runtime-socket") == 0) && i + 1 < argc) {
+            o->socket_path = argv[++i];
+        } else if (strcmp(a, "--state-root") == 0 && i + 1 < argc) {
+            o->state_root = argv[++i];
+        } else if (strcmp(a, "--data-dir") == 0 && i + 1 < argc) {
+            o->data_dir = argv[++i];
+        } else if (strcmp(a, "--state-dir") == 0 && i + 1 < argc) {
+            o->state_dir = argv[++i];
+        } else if (strcmp(a, "--cache-dir") == 0 && i + 1 < argc) {
+            o->cache_dir = argv[++i];
+        } else if (strcmp(a, "--config-dir") == 0 && i + 1 < argc) {
+            o->config_dir = argv[++i];
+        } else if (strcmp(a, "--dev-state") == 0) {
+            o->dev_state = true;
+        } else if (strcmp(a, "--no-start-runtime") == 0) {
+            o->no_start_runtime = true;
+        } else if ((strcmp(a, "--capture") == 0 || strcmp(a, "--offscreen-shot") == 0 ||
+                    strcmp(a, "--capture-png") == 0) && i + 1 < argc) {
+            o->offscreen_shot = argv[++i];
+        } else if (strcmp(a, "--dump-umbf") == 0 && i + 1 < argc) {
+            o->dump_umbf = argv[++i];
+        } else if (strcmp(a, "--pins") == 0 && i + 1 < argc) {
+            o->pins_path = argv[++i];
+        } else if (strcmp(a, "--open-pin") == 0 && i + 1 < argc) {
+            o->open_pin = atoi(argv[++i]);
+        } else if (strcmp(a, "--studio") == 0) {
+            o->studio = true;
+        } else if (strcmp(a, "--studio-tab") == 0 && i + 1 < argc) {
+            const char *tab = argv[++i];
+            if (strcmp(tab, "element") != 0 && strcmp(tab, "theme") != 0 &&
+                strcmp(tab, "layout") != 0 && strcmp(tab, "inspector") != 0) {
+                fprintf(stderr, "Unknown --studio-tab: %s (expected element|theme|layout|inspector)\n", tab);
+                return false;
+            }
+            o->studio_tab = tab;
+        } else if (strcmp(a, "--studio-boxes") == 0) {
+            o->studio_boxes = true;
+        } else if (strcmp(a, "--font") == 0 && i + 1 < argc) {
+            o->font_path = argv[++i];
+        } else if (strcmp(a, "--layout") == 0 && i + 1 < argc) {
+            o->layout_path = argv[++i];
+        } else if (strcmp(a, "--preset") == 0 && i + 1 < argc) {
+            const char *p = argv[++i];
+            if (!mzt_preset_from_name(p, &o->preset)) {
+                fprintf(stderr, "Unknown --preset: %s (expected classic|queue-focus|compact)\n", p);
+                return false;
+            }
+            o->has_preset = true;
+        } else if (strcmp(a, "--theme") == 0 && i + 1 < argc) {
+            const char *t = argv[++i];
+            if (!mzt_theme_from_name(t, &o->theme)) {
+                fprintf(stderr, "Unknown --theme: %s (expected light|dark)\n", t);
+                return false;
+            }
+            o->has_theme = true;
+        } else if (strcmp(a, "--backend") == 0 && i + 1 < argc) {
+            const char *b = argv[++i];
+            if (strcmp(b, "auto") == 0) o->backend = MZT_BACKEND_AUTO;
+            else if (strcmp(b, "cpu") == 0) o->backend = MZT_BACKEND_CPU;
+            else if (strcmp(b, "vulkan") == 0) o->backend = MZT_BACKEND_VULKAN;
+            else {
+                fprintf(stderr, "Unknown --backend: %s (expected auto|cpu|vulkan)\n", b);
+                return false;
+            }
+        } else if (strcmp(a, "--view") == 0 && i + 1 < argc) {
+            const char *v = argv[++i];
+            if (!mzt_view_from_name(v, &o->initial_view)) {
+                fprintf(stderr, "Unknown --view: %s\n", v);
+                return false;
+            }
+            o->has_view = true;
+        } else if (strcmp(a, "--submode") == 0 && i + 1 < argc) {
+            o->submode = argv[++i];
+        } else if (strcmp(a, "--search-query") == 0 && i + 1 < argc) {
+            o->search_query = argv[++i];
+        } else if (strcmp(a, "--open-menu") == 0 && i + 1 < argc) {
+            o->open_menu = atoi(argv[++i]);
+        } else if (strcmp(a, "--open-popover") == 0 && i + 1 < argc) {
+            o->open_popover = argv[++i];
+        } else if ((strcmp(a, "--sheet") == 0 || strcmp(a, "--open-sheet") == 0) && i + 1 < argc) {
+            const char *sh = argv[++i];
+            if (strcmp(sh, "none") == 0) o->initial_sheet = MZT_SHEET_NONE;
+            else if (strcmp(sh, "settings") == 0) o->initial_sheet = MZT_SHEET_SETTINGS;
+            else if (strcmp(sh, "auth") == 0) o->initial_sheet = MZT_SHEET_AUTH;
+            else {
+                fprintf(stderr, "Unknown --sheet: %s (expected none|settings|auth)\n", sh);
+                return false;
+            }
+        } else if (strcmp(a, "--sheet-demo-state") == 0) {
+            o->sheet_demo_state = true;
+        } else if (strcmp(a, "--inspector") == 0) {
+            o->inspector = true;
+        } else if (strcmp(a, "--size") == 0 && i + 1 < argc) {
+            const char *sz = argv[++i];
+            if (!parse_size_arg(sz, &o->width, &o->height)) {
+                fprintf(stderr, "Invalid --size: %s (expected WxH, e.g. 1280x800)\n", sz);
+                return false;
+            }
+        } else if (strcmp(a, "--width") == 0 && i + 1 < argc) {
+            o->width = atoi(argv[++i]);
+        } else if (strcmp(a, "--height") == 0 && i + 1 < argc) {
+            o->height = atoi(argv[++i]);
+        } else if (strcmp(a, "--demo-fixture") == 0) {
+            o->demo_fixture = true;
+        } else if (strcmp(a, "--smoke-ipc") == 0 || strcmp(a, "--smoke-runtime") == 0) {
+            o->smoke_ipc = true;
+        } else if (strcmp(a, "--smoke-sheets") == 0) {
+            o->smoke_sheets = true;
+        } else if (strcmp(a, "--smoke-layout") == 0) {
+            o->smoke_layout = true;
+        } else if (strcmp(a, "--smoke-pins") == 0) {
+            o->smoke_pins = true;
+        } else if (strcmp(a, "--smoke-studio") == 0) {
+            o->smoke_studio = true;
+        } else if (strcmp(a, "--timing") == 0) {
+            o->timing = true;
+        } else if (strcmp(a, "--wait-vulkan") == 0) {
+            o->wait_vulkan = true;
+        } else {
+            fprintf(stderr, "Unknown argument: %s\n", a);
+            print_usage(argv[0]);
+            return false;
+        }
+    }
+    if (o->width < 320) o->width = 320;
+    if (o->height < 240) o->height = 240;
+    return true;
+}
+
+static void print_timings(const mzt_renderer *r, mzt_backend_pref pref) {
+    const mzt_render_timings *t = mzt_renderer_timings(r);
+    if (t == NULL) return;
+    const char *pref_name = (pref == MZT_BACKEND_AUTO) ? "auto" : (pref == MZT_BACKEND_CPU ? "cpu" : "vulkan");
+    double sdl_ms = t->sdl_ready_ms > 0.0 ? (t->sdl_ready_ms - t->exec_start_ms) : 0.0;
+    double rnd_ms = t->renderer_ready_ms > 0.0 ? (t->renderer_ready_ms - t->exec_start_ms) : 0.0;
+    double ff_ms = t->first_frame_ms > 0.0 ? (t->first_frame_ms - t->exec_start_ms) : 0.0;
+    double ipc_ms = t->ipc_ready_ms > 0.0 ? (t->ipc_ready_ms - t->exec_start_ms) : 0.0;
+    double fmf_exec_ms = t->first_meaningful_frame_ms > 0.0 ? (t->first_meaningful_frame_ms - t->exec_start_ms) : 0.0;
+    double ipc_to_fmf_ms = (t->first_meaningful_frame_ms > 0.0 && t->ipc_ready_ms > 0.0)
+        ? (t->first_meaningful_frame_ms - t->ipc_ready_ms)
+        : 0.0;
+    double vk_ready = t->vk_ready_ms > 0.0 ? (t->vk_ready_ms - t->exec_start_ms) : -1.0;
+    double vk_handoff = t->vk_handoff_ms > 0.0 ? (t->vk_handoff_ms - t->exec_start_ms) : -1.0;
+
+    printf("TIMING_JSON {\"backend_pref\":\"%s\",\"active_badge\":\"%s\",\"vulkan_active\":%s,"
+           "\"exec_to_sdl_ms\":%.3f,\"exec_to_renderer_ms\":%.3f,"
+           "\"exec_to_first_frame_ms\":%.3f,\"exec_to_ipc_ready_ms\":%.3f,"
+           "\"ipc_ready_to_first_meaningful_frame_ms\":%.3f,\"exec_to_first_meaningful_frame_ms\":%.3f,"
+           "\"vk_ready_ms\":%.3f,\"vk_handoff_ms\":%.3f,\"last_draw_ms\":%.3f,"
+           "\"frames_presented\":%llu,\"cpu_frames\":%llu,\"vk_frames\":%llu}\n",
+           pref_name,
+           mzt_renderer_badge(r),
+           mzt_renderer_is_vulkan_active(r) ? "true" : "false",
+           sdl_ms, rnd_ms, ff_ms, ipc_ms, ipc_to_fmf_ms, fmf_exec_ms,
+           vk_ready, vk_handoff, t->last_draw_ms,
+           (unsigned long long)t->frames_presented,
+           (unsigned long long)t->cpu_frames,
+           (unsigned long long)t->vk_frames);
+    fflush(stdout);
+}
+
+static bool run_smoke_ipc(mzt_ipc *ipc, mzt_renderer *rnd, mzt_ui *ui, const cli_opts *opts) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (st->conn != MZT_CONN_CONNECTED) {
+        fprintf(stderr, "smoke-ipc: not connected to live Muzaiten IPC (%s)\n", st->last_error);
+        return false;
+    }
+    if (!st->hello_done || !st->subscribed || !st->initial_status_done || !st->initial_queue_done) {
+        fprintf(stderr, "smoke-ipc: handshake incomplete (hello=%d sub=%d status=%d queue=%d)\n",
+                st->hello_done, st->subscribed, st->initial_status_done, st->initial_queue_done);
+        return false;
+    }
+    if (st->protocol_version < 2) {
+        fprintf(stderr, "smoke-ipc: expected protocol_version >= 2, got %d\n", st->protocol_version);
+        return false;
+    }
+
+    /* Exercise live IPC v2 read endpoints across all views. */
+    if (!mzt_ipc_fetch_library_artists(ipc, "album_artist", "", "name", "asc", 0, 100) ||
+        !mzt_ipc_fetch_library_albums(ipc, "album_artist", "", "", "year", "desc", 0, 100) ||
+        !mzt_ipc_fetch_library_tracks(ipc, "album_artist", "", "", "", "album_track", "asc", 0, 200) ||
+        !mzt_ipc_fetch_playlists(ipc) ||
+        !mzt_ipc_fetch_files_roots(ipc) ||
+        !mzt_ipc_fetch_files_list(ipc, "library", "", 0, 100) ||
+        !mzt_ipc_fetch_history(ipc, 0, 50, "", "") ||
+        !mzt_ipc_fetch_history_stats(ipc) ||
+        !mzt_ipc_fetch_scrobblers(ipc) ||
+        !mzt_ipc_radio_status(ipc) ||
+        !mzt_ipc_fetch_extensions_list(ipc) ||
+        !mzt_ipc_drain(ipc, 4000)) {
+        fprintf(stderr, "smoke-ipc: v2 domain queries failed (%s)\n", st->last_error);
+        return false;
+    }
+    if (!st->lib_artists_loaded || !st->lib_albums_loaded || !st->lib_tracks_loaded ||
+        !st->playlists_loaded || !st->snapshots_loaded ||
+        !st->files_roots_loaded || !st->files_loaded ||
+        !st->history_loaded || !st->scrobblers_loaded || !st->extensions_loaded) {
+        fprintf(stderr,
+                "smoke-ipc: v2 loaders incomplete: art=%d alb=%d trk=%d pl=%d snap=%d "
+                "froot=%d flist=%d hist=%d scrob=%d ext=%d err='%s'\n",
+                st->lib_artists_loaded, st->lib_albums_loaded, st->lib_tracks_loaded,
+                st->playlists_loaded, st->snapshots_loaded,
+                st->files_roots_loaded, st->files_loaded,
+                st->history_loaded, st->scrobblers_loaded, st->extensions_loaded,
+                st->last_error);
+        return false;
+    }
+
+    /* Live search-query (with spans & timing_us) when library has tracks. */
+    if (st->lib_track_count > 0U && st->lib_tracks[0].title[0] != '\0') {
+        char qword[256];
+        snprintf(qword, sizeof(qword), "%s", st->lib_tracks[0].title);
+        char *sp = strchr(qword, ' ');
+        if (sp != NULL && sp > qword) *sp = '\0';
+        if (!mzt_ipc_search_v2(ipc, qword, false, 0, 50) || !mzt_ipc_drain(ipc, 3000)) {
+            fprintf(stderr, "smoke-ipc: search-query failed (%s)\n", st->last_error);
+            return false;
+        }
+        if (st->search_hit_count == 0U) {
+            fprintf(stderr, "smoke-ipc: search-query(%s) returned 0 hits (indexed=%d)\n",
+                    qword, st->search_indexed_tracks);
+            return false;
+        }
+    }
+
+    /* Live artwork-resolve for first album or current track. */
+    bool art_resolved_hit = false;
+    if (st->lib_album_count > 0U &&
+        (st->lib_albums[0].representative_dir[0] != '\0' || st->lib_albums[0].representative_path[0] != '\0')) {
+        const char *rk = st->lib_albums[0].artwork_token[0] ? st->lib_albums[0].artwork_token
+                       : (st->lib_albums[0].representative_dir[0]
+                          ? st->lib_albums[0].representative_dir
+                          : st->lib_albums[0].representative_path);
+        (void)mzt_ipc_artwork_resolve_local(ipc, rk, st->lib_albums[0].representative_dir,
+                                            st->lib_albums[0].representative_path, 256);
+        (void)mzt_ipc_drain(ipc, 3000);
+        art_resolved_hit = (mzt_ipc_artwork_lookup(st, rk, NULL, NULL) != NULL);
+    } else if (st->current_path[0] != '\0') {
+        (void)mzt_ipc_artwork_resolve_current(ipc, 256);
+        (void)mzt_ipc_drain(ipc, 3000);
+        art_resolved_hit = (st->current_artwork_path[0] != '\0');
+    }
+
+    /* Frame 0: immediate meaningful render on active startup backend */
+    umber_frame uf = {0};
+    if (!mzt_ui_build_frame(ui, opts->width, opts->height, st, rnd, &uf) ||
+        !mzt_renderer_draw(rnd, &uf, opts->offscreen_shot != NULL, true)) {
+        mzt_ui_post_draw_scrub(ui);
+        fprintf(stderr, "smoke-ipc: initial frame draw failed\n");
+        return false;
+    }
+    mzt_ui_post_draw_scrub(ui);
+
+    /* Kick off async Vulkan in auto mode so GPU init overlaps with IPC round-trip checks */
+    if (opts->backend == MZT_BACKEND_AUTO) {
+        mzt_renderer_start_async_vulkan(rnd);
+    }
+
+    /* 1. Play/Pause round-trip (first playback in a fresh cache dir may build GStreamer's registry) */
+    uint64_t wm_before = st->effect_watermark;
+    bool playing_before = st->is_playing;
+    bool pp_sent = mzt_ipc_play_pause(ipc);
+    bool pp_drained = pp_sent && mzt_ipc_drain(ipc, 10000);
+    if (!pp_sent || !pp_drained) {
+        fprintf(stderr,
+                "smoke-ipc: play-pause failed (sent=%d drained=%d conn=%d replies=%llu events=%llu last_event='%s' err='%s')\n",
+                pp_sent ? 1 : 0, pp_drained ? 1 : 0, (int)st->conn,
+                (unsigned long long)st->replies_received, (unsigned long long)st->events_received,
+                st->last_event, st->last_error);
+        return false;
+    }
+    if (st->queue_total > 0 && st->effect_watermark <= wm_before) {
+        fprintf(stderr, "smoke-ipc: play-pause did not advance effect_watermark (%llu -> %llu)\n",
+                (unsigned long long)wm_before, (unsigned long long)st->effect_watermark);
+        return false;
+    }
+
+    /* 2. Queue-jump by occurrence_id */
+    int target_row = st->queue_count >= 2U ? 1 : 0;
+    if (st->queue_count > 0U) {
+        const mzt_track *tr = &st->queue_items[target_row];
+        if (tr->occurrence_id[0] == '\0') {
+            fprintf(stderr, "smoke-ipc: queue item %d missing occurrence_id\n", target_row);
+            return false;
+        }
+        char target_occ[128];
+        snprintf(target_occ, sizeof(target_occ), "%s", tr->occurrence_id);
+        if (!mzt_ipc_queue_jump(ipc, target_occ, tr->index) || !mzt_ipc_drain(ipc, 3000)) {
+            fprintf(stderr, "smoke-ipc: queue-jump by occurrence failed (%s)\n", st->last_error);
+            return false;
+        }
+        if (st->last_error[0] != '\0') {
+            fprintf(stderr, "smoke-ipc: queue-jump rejected: %s\n", st->last_error);
+            return false;
+        }
+        if (st->current_occurrence_id[0] != '\0' && strcmp(st->current_occurrence_id, target_occ) != 0) {
+            fprintf(stderr, "smoke-ipc: queue-jump occurrence mismatch (%s vs %s)\n",
+                    st->current_occurrence_id, target_occ);
+            return false;
+        }
+    }
+
+    /* 3. Volume round-trip */
+    if (!mzt_ipc_volume(ipc, 64.0) || !mzt_ipc_drain(ipc, 3000)) {
+        fprintf(stderr, "smoke-ipc: volume failed (%s)\n", st->last_error);
+        return false;
+    }
+    if (fabs(st->volume_percent - 64.0) > 2.0) {
+        fprintf(stderr, "smoke-ipc: volume expected ~64%%, got %.1f%%\n", st->volume_percent);
+        return false;
+    }
+
+    /* 4. Actor-scoped queue-append + queue-undo round-trip */
+    if (st->queue_count > 0U && st->queue_items[0].path[0] != '\0') {
+        int count_before = st->queue_total;
+        char sample_path[512];
+        snprintf(sample_path, sizeof(sample_path), "%s", st->queue_items[0].path);
+        if (!mzt_ipc_queue_append_path(ipc, sample_path) || !mzt_ipc_drain(ipc, 3000)) {
+            fprintf(stderr, "smoke-ipc: queue-append failed (%s)\n", st->last_error);
+            return false;
+        }
+        mzt_ipc_fetch_queue(ipc, 0, 64, false);
+        mzt_ipc_drain(ipc, 3000);
+        int count_after_append = st->queue_total;
+        if (count_after_append != count_before + 1) {
+            fprintf(stderr, "smoke-ipc: queue-append count mismatch (%d -> %d)\n",
+                    count_before, count_after_append);
+            return false;
+        }
+        if (!mzt_ipc_queue_undo(ipc) || !mzt_ipc_drain(ipc, 3000)) {
+            fprintf(stderr, "smoke-ipc: queue-undo failed (%s)\n", st->last_error);
+            return false;
+        }
+        mzt_ipc_fetch_queue(ipc, 0, 64, false);
+        mzt_ipc_drain(ipc, 3000);
+        if (st->queue_total != count_before) {
+            fprintf(stderr, "smoke-ipc: queue-undo did not restore count (%d vs %d)\n",
+                    st->queue_total, count_before);
+            return false;
+        }
+    }
+
+    /* 5. Diagnostics refresh */
+    if (!mzt_ipc_fetch_diagnostics(ipc) || !mzt_ipc_drain(ipc, 3000)) {
+        fprintf(stderr, "smoke-ipc: diagnostic-status failed (%s)\n", st->last_error);
+        return false;
+    }
+    if (st->diag_connected_clients < 1) {
+        fprintf(stderr, "smoke-ipc: expected >=1 connected client in diagnostics\n");
+        return false;
+    }
+
+    /* 6. Complete async Vulkan handoff if running in auto mode, then capture final live frame */
+    if (opts->backend == MZT_BACKEND_AUTO) {
+        (void)mzt_renderer_wait_handoff(rnd, 5000);
+    }
+
+    if (!mzt_ui_build_frame(ui, opts->width, opts->height, st, rnd, &uf) ||
+        !mzt_renderer_draw(rnd, &uf, opts->offscreen_shot != NULL, true)) {
+        mzt_ui_post_draw_scrub(ui);
+        fprintf(stderr, "smoke-ipc: post-action render failed\n");
+        return false;
+    }
+    mzt_ui_post_draw_scrub(ui);
+
+    if (opts->offscreen_shot != NULL) {
+        char why[256] = "";
+        if (!mzt_renderer_save_image(rnd, opts->offscreen_shot, why, sizeof(why))) {
+            fprintf(stderr, "smoke-ipc: save image failed: %s\n", why);
+            return false;
+        }
+    }
+
+    printf("SMOKE_IPC_OK proto=%d lib_artists=%zu lib_albums=%zu lib_tracks=%zu "
+           "search_hits=%zu art_hit=%d playlists=%zu snapshots=%zu history=%zu extensions=%zu "
+           "queue_total=%d current_index=%d playing_before=%d playing_after=%d "
+           "volume=%.0f clients=%d watermark=%llu queue_rev=%llu vulkan_active=%d\n",
+           st->protocol_version, st->lib_artist_count, st->lib_album_count, st->lib_track_count,
+           st->search_hit_count, art_resolved_hit ? 1 : 0, st->playlist_count, st->snapshot_count,
+           st->history_count, st->extension_count,
+           st->queue_total, st->current_index, playing_before ? 1 : 0, st->is_playing ? 1 : 0,
+           st->volume_percent, st->diag_connected_clients,
+           (unsigned long long)st->effect_watermark, (unsigned long long)st->queue_revision,
+           mzt_renderer_is_vulkan_active(rnd) ? 1 : 0);
+    fflush(stdout);
+    return true;
+}
+
+int main(int argc, char **argv) {
+    double exec_start_ms = mzt_now_ms();
+    cli_opts opts;
+    if (!parse_args(argc, argv, &opts)) return 2;
+
+    mzt_paths_cli pcli = {
+        .data_dir = opts.data_dir,
+        .state_dir = opts.state_dir,
+        .cache_dir = opts.cache_dir,
+        .config_dir = opts.config_dir,
+        .state_root = opts.state_root,
+        .dev_state = opts.dev_state,
+    };
+    mzt_paths paths;
+    memset(&paths, 0, sizeof(paths));
+    (void)mzt_paths_resolve(&pcli, &paths);
+
+    bool any_smoke = (opts.smoke_ipc || opts.smoke_sheets || opts.smoke_layout ||
+                      opts.smoke_pins || opts.smoke_studio);
+    bool offscreen_only = (opts.offscreen_shot != NULL || opts.dump_umbf != NULL || any_smoke);
+    char why[256] = "";
+
+    mzt_renderer *rnd = mzt_renderer_create(opts.backend, opts.width, opts.height,
+                                            offscreen_only, opts.font_path, &paths,
+                                            exec_start_ms, why, sizeof(why));
+    if (rnd == NULL) {
+        fprintf(stderr, "muzaiten-umber: renderer init failed: %s\n", why);
+        return 1;
+    }
+
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    if (ui == NULL) {
+        fprintf(stderr, "muzaiten-umber: gishur UI init failed\n");
+        mzt_renderer_destroy(rnd);
+        return 1;
+    }
+    mzt_ui_set_paths(ui, &paths);
+    mzt_ui_attach_renderer(ui, rnd);
+
+    mzt_studio_bridge *studio = mzt_studio_bridge_create(mzt_renderer_measure_core(rnd),
+                                                         &paths, opts.pins_path);
+    if (studio == NULL) {
+        fprintf(stderr, "muzaiten-umber: Umber Studio init failed\n");
+        mzt_ui_destroy(ui);
+        mzt_renderer_destroy(rnd);
+        return 1;
+    }
+    if (opts.pins_path != NULL && opts.pins_path[0] != '\0' && !opts.smoke_pins) {
+        (void)mzt_studio_bridge_load_pins(studio, opts.pins_path, NULL, 0U);
+        if (opts.open_pin >= 0) {
+            (void)umber_studio_pins_set_open(mzt_studio_bridge_pins(studio), opts.open_pin);
+        }
+    }
+    if (opts.studio) {
+        mzt_studio_bridge_set_active(studio, true);
+    }
+    if (opts.studio_tab != NULL) {
+        mzt_studio_bridge_set_tab(studio, opts.studio_tab);
+    }
+    if (opts.studio_boxes) {
+        mzt_studio_bridge_set_boxes(studio, true);
+    }
+    if (opts.inspector) {
+        mzt_studio_bridge_set_inspector_parts(studio,
+                                              UMBER_INSPECT_BOXES | UMBER_INSPECT_LENSES | UMBER_INSPECT_TOTALS,
+                                              UMBER_HEAT_GPU);
+    }
+    mzt_renderer_set_studio_hooks(rnd, ui, studio);
+
+    /* Apply declarative layout file and/or preset */
+    if (opts.layout_path != NULL && opts.layout_path[0] != '\0') {
+        mzt_ui_set_layout_path(ui, opts.layout_path);
+        mzt_layout_config loaded;
+        mzt_layout_apply_preset(&loaded, opts.preset);
+        char lerr[256] = "";
+        if (mzt_layout_load_json_file(&loaded, opts.layout_path, lerr, sizeof(lerr))) {
+            mzt_ui_set_layout(ui, &loaded, !opts.has_view);
+        } else if (opts.has_preset) {
+            mzt_ui_apply_preset(ui, opts.preset, !opts.has_view);
+        }
+    } else if (opts.has_preset) {
+        mzt_ui_apply_preset(ui, opts.preset, !opts.has_view);
+    }
+
+    if (opts.has_theme) {
+        mzt_ui_set_theme(ui, opts.theme);
+    }
+    if (opts.has_view) {
+        mzt_ui_set_view(ui, opts.initial_view);
+    }
+    if (opts.submode != NULL) {
+        mzt_ui_set_submode(ui, opts.submode);
+    }
+    if (opts.search_query != NULL) {
+        mzt_ui_set_search_query(ui, opts.search_query);
+    }
+    if (opts.open_menu >= 0) {
+        mzt_ui_set_open_menu(ui, opts.open_menu);
+    }
+    if (opts.open_popover != NULL) {
+        mzt_ui_set_open_popover(ui, opts.open_popover);
+    }
+
+    mzt_ipc *ipc = mzt_ipc_create();
+    if (ipc == NULL) {
+        fprintf(stderr, "muzaiten-umber: IPC client alloc failed\n");
+        mzt_studio_bridge_destroy(studio);
+        mzt_ui_destroy(ui);
+        mzt_renderer_destroy(rnd);
+        return 1;
+    }
+
+    bool offline_smoke_only = !opts.smoke_ipc &&
+                              (opts.smoke_layout || opts.smoke_pins || opts.smoke_studio);
+
+    if (opts.demo_fixture) {
+        mzt_ipc_load_demo_fixture(ipc);
+        mzt_renderer_mark_ipc_ready(rnd);
+    } else {
+        char sock_path[512] = "";
+        bool connected = false;
+        if (mzt_ipc_resolve_socket_paths(opts.socket_path, &paths, sock_path, sizeof(sock_path))) {
+            if (!mzt_ipc_connect(ipc, sock_path)) {
+                if (!opts.no_start_runtime && opts.socket_path == NULL && !offline_smoke_only) {
+                    char rerr[256] = "";
+                    if (mzt_ipc_ensure_runtime(&paths, &pcli, 10000, rerr, sizeof(rerr))) {
+                        (void)mzt_ipc_connect(ipc, sock_path);
+                    } else if (rerr[0] != '\0') {
+                        fprintf(stderr, "muzaiten-umber: auto-spawn warning: %s\n", rerr);
+                    }
+                }
+            }
+            if (mzt_ipc_get_state(ipc)->conn == MZT_CONN_CONNECTED &&
+                mzt_ipc_wait_ready(ipc, 3000)) {
+                mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+                (void)mzt_ipc_drain(ipc, 2000);
+                mzt_renderer_mark_ipc_ready(rnd);
+                connected = true;
+            }
+        }
+        if (!connected && offline_smoke_only) {
+            mzt_ipc_load_demo_fixture(ipc);
+            mzt_renderer_mark_ipc_ready(rnd);
+        }
+    }
+
+    if (opts.initial_sheet != MZT_SHEET_NONE) {
+        if (opts.sheet_demo_state) {
+            mzt_ui_apply_sheet_demo_state(ui, opts.initial_sheet, ipc);
+            (void)mzt_ipc_drain(ipc, 1500);
+        } else {
+            mzt_ui_set_sheet(ui, opts.initial_sheet, mzt_renderer_window(rnd));
+        }
+    }
+
+    if (any_smoke) {
+        if (opts.backend == MZT_BACKEND_AUTO && opts.wait_vulkan && !opts.smoke_ipc) {
+            mzt_renderer_start_async_vulkan(rnd);
+            (void)mzt_renderer_wait_handoff(rnd, 5000);
+        }
+        bool ok = true;
+        bool shot_written = false;
+
+        if (ok && opts.smoke_layout) {
+            ok = mzt_ui_run_smoke_layout(ui, ipc, rnd, opts.width, opts.height, opts.layout_path);
+        }
+        if (ok && opts.smoke_sheets) {
+            ok = mzt_ui_run_smoke_sheets(ui, ipc, rnd, opts.width, opts.height);
+        }
+        if (ok && opts.smoke_pins) {
+            ok = mzt_ui_run_smoke_pins(ui, ipc, rnd, studio, opts.width, opts.height,
+                                       opts.offscreen_shot, opts.dump_umbf);
+            if (ok && opts.offscreen_shot != NULL) shot_written = true;
+        }
+        if (ok && opts.smoke_studio) {
+            ok = mzt_ui_run_smoke_studio(ui, ipc, rnd, studio, opts.width, opts.height,
+                                         shot_written ? NULL : opts.offscreen_shot);
+            if (ok && opts.offscreen_shot != NULL) shot_written = true;
+        }
+        if (ok && opts.smoke_ipc) {
+            ok = run_smoke_ipc(ipc, rnd, ui, &opts);
+            if (ok && opts.offscreen_shot != NULL) shot_written = true;
+        }
+        if (ok && opts.offscreen_shot != NULL && !shot_written) {
+            const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+            umber_frame uf = {0};
+            if (!mzt_ui_build_frame(ui, opts.width, opts.height, st, rnd, &uf) ||
+                !mzt_renderer_draw(rnd, &uf, true, true) ||
+                !mzt_renderer_save_image(rnd, opts.offscreen_shot, why, sizeof(why))) {
+                fprintf(stderr, "muzaiten-umber: smoke capture failed: %s\n", why);
+                ok = false;
+            }
+            mzt_ui_post_draw_scrub(ui);
+        }
+        if (opts.timing) print_timings(rnd, opts.backend);
+        mzt_ipc_destroy(ipc);
+        mzt_studio_bridge_destroy(studio);
+        mzt_ui_destroy(ui);
+        mzt_renderer_destroy(rnd);
+        return ok ? 0 : 1;
+    }
+
+    if (opts.offscreen_shot != NULL || opts.dump_umbf != NULL) {
+        const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+        umber_frame uf = {0};
+        bool meaningful = (st->conn == MZT_CONN_DEMO || (st->initial_status_done && st->initial_queue_done));
+        umber_studio_layout slay;
+        mzt_studio_bridge_compute_layout(studio, opts.width, opts.height, &slay);
+        int app_w = (int)lroundf(slay.canvas_rect.w > 1.0f ? slay.canvas_rect.w : (float)opts.width);
+        int app_h = (int)lroundf(slay.canvas_rect.h > 1.0f ? slay.canvas_rect.h : (float)opts.height);
+
+        if (!mzt_ui_build_frame(ui, app_w, app_h, st, rnd, &uf)) {
+            mzt_ui_post_draw_scrub(ui);
+            fprintf(stderr, "muzaiten-umber: offscreen frame build failed\n");
+            mzt_ipc_destroy(ipc);
+            mzt_studio_bridge_destroy(studio);
+            mzt_ui_destroy(ui);
+            mzt_renderer_destroy(rnd);
+            return 1;
+        }
+        if (slay.is_framed) {
+            mzt_ui_offset_frame(ui, &uf, slay.canvas_rect.x, slay.canvas_rect.y);
+        }
+        if (mzt_studio_bridge_has_overlay(studio)) {
+            mzt_studio_bridge_sync(studio, ui, rnd, opts.width, opts.height);
+        }
+
+        if (mzt_studio_bridge_needs_recording(studio) && opts.offscreen_shot != NULL && !opts.wait_vulkan) {
+            (void)mzt_renderer_draw(rnd, &uf, false, meaningful);
+            mzt_studio_bridge_sync(studio, ui, rnd, opts.width, opts.height);
+        }
+
+        if (!mzt_renderer_draw(rnd, &uf, opts.offscreen_shot != NULL && !opts.wait_vulkan, meaningful)) {
+            mzt_ui_post_draw_scrub(ui);
+            fprintf(stderr, "muzaiten-umber: offscreen draw failed\n");
+            mzt_ipc_destroy(ipc);
+            mzt_studio_bridge_destroy(studio);
+            mzt_ui_destroy(ui);
+            mzt_renderer_destroy(rnd);
+            return 1;
+        }
+        if (opts.backend == MZT_BACKEND_AUTO && opts.wait_vulkan) {
+            mzt_ui_post_draw_scrub(ui);
+            mzt_renderer_start_async_vulkan(rnd);
+            (void)mzt_renderer_wait_handoff(rnd, 5000);
+            if (!mzt_ui_build_frame(ui, app_w, app_h, st, rnd, &uf)) {
+                mzt_ui_post_draw_scrub(ui);
+                fprintf(stderr, "muzaiten-umber: post-handoff offscreen build failed\n");
+                mzt_ipc_destroy(ipc);
+                mzt_studio_bridge_destroy(studio);
+                mzt_ui_destroy(ui);
+                mzt_renderer_destroy(rnd);
+                return 1;
+            }
+            if (slay.is_framed) mzt_ui_offset_frame(ui, &uf, slay.canvas_rect.x, slay.canvas_rect.y);
+            if (mzt_studio_bridge_has_overlay(studio)) {
+                mzt_studio_bridge_sync(studio, ui, rnd, opts.width, opts.height);
+            }
+            if (!mzt_renderer_draw(rnd, &uf, opts.offscreen_shot != NULL, meaningful)) {
+                mzt_ui_post_draw_scrub(ui);
+                fprintf(stderr, "muzaiten-umber: post-handoff offscreen draw failed\n");
+                mzt_ipc_destroy(ipc);
+                mzt_studio_bridge_destroy(studio);
+                mzt_ui_destroy(ui);
+                mzt_renderer_destroy(rnd);
+                return 1;
+            }
+        }
+        if (opts.dump_umbf != NULL) {
+            if (!mzt_renderer_save_umbf(rnd, &uf, ui, opts.dump_umbf, why, sizeof(why))) {
+                mzt_ui_post_draw_scrub(ui);
+                fprintf(stderr, "muzaiten-umber: failed writing %s: %s\n", opts.dump_umbf, why);
+                mzt_ipc_destroy(ipc);
+                mzt_studio_bridge_destroy(studio);
+                mzt_ui_destroy(ui);
+                mzt_renderer_destroy(rnd);
+                return 1;
+            }
+        }
+        mzt_ui_post_draw_scrub(ui);
+        if (opts.offscreen_shot != NULL) {
+            if (!mzt_renderer_save_image(rnd, opts.offscreen_shot, why, sizeof(why))) {
+                fprintf(stderr, "muzaiten-umber: failed writing %s: %s\n", opts.offscreen_shot, why);
+                mzt_ipc_destroy(ipc);
+                mzt_studio_bridge_destroy(studio);
+                mzt_ui_destroy(ui);
+                mzt_renderer_destroy(rnd);
+                return 1;
+            }
+        }
+        if (opts.timing) print_timings(rnd, opts.backend);
+        mzt_ipc_destroy(ipc);
+        mzt_studio_bridge_destroy(studio);
+        mzt_ui_destroy(ui);
+        mzt_renderer_destroy(rnd);
+        return 0;
+    }
+
+    /* Interactive desktop loop: present Frame 0 immediately, then kick off async Vulkan handoff. */
+    int win_w = opts.width;
+    int win_h = opts.height;
+    bool running = true;
+    bool dirty = true;
+    uint64_t last_state_ver = UINT64_MAX;
+    bool vk_kicked = false;
+    double last_status_poll_ms = mzt_now_ms();
+    double last_play_tick_ms = last_status_poll_ms;
+    SDL_Window *win = mzt_renderer_window(rnd);
+    umber_frame last_uf = {0};
+
+    while (running) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_EVENT_QUIT) {
+                running = false;
+                break;
+            }
+            if (ev.type == SDL_EVENT_MOUSE_MOTION &&
+                (umber_studio_dragging(mzt_studio_bridge_ctx(studio)) ||
+                 umber_studio_pins_dragging(mzt_studio_bridge_pins(studio)))) {
+                (void)umber_studio_sdl_coalesce_motion(&ev, 32);
+            }
+
+            bool studio_consumed = false;
+            if (mzt_studio_bridge_handle_event(studio, ui, rnd, &last_uf, &ev,
+                                               win_w, win_h, win, &studio_consumed)) {
+                dirty = true;
+            }
+            if (studio_consumed) {
+                continue;
+            }
+
+            if (ev.type == SDL_EVENT_WINDOW_RESIZED || ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+                if (win != NULL) {
+                    SDL_GetWindowSizeInPixels(win, &win_w, &win_h);
+                    mzt_renderer_resize(rnd, win_w, win_h);
+                    dirty = true;
+                }
+            } else if (ev.type == SDL_EVENT_WINDOW_EXPOSED) {
+                dirty = true;
+            } else {
+                SDL_Event app_ev = ev;
+                umber_studio_layout slay;
+                mzt_studio_bridge_compute_layout(studio, win_w, win_h, &slay);
+                if (slay.is_framed) {
+                    if (app_ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || app_ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                        app_ev.button.x -= slay.canvas_rect.x;
+                        app_ev.button.y -= slay.canvas_rect.y;
+                    } else if (app_ev.type == SDL_EVENT_MOUSE_MOTION) {
+                        app_ev.motion.x -= slay.canvas_rect.x;
+                        app_ev.motion.y -= slay.canvas_rect.y;
+                    } else if (app_ev.type == SDL_EVENT_MOUSE_WHEEL) {
+                        app_ev.wheel.mouse_x -= slay.canvas_rect.x;
+                        app_ev.wheel.mouse_y -= slay.canvas_rect.y;
+                    }
+                }
+                if (mzt_ui_handle_event(ui, &app_ev, ipc, win)) {
+                    dirty = true;
+                }
+            }
+        }
+
+        if (mzt_ipc_poll(ipc, 0)) {
+            dirty = true;
+        }
+        if (mzt_renderer_poll_handoff(rnd)) {
+            dirty = true;
+            if (opts.timing) print_timings(rnd, opts.backend);
+        }
+
+        const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+        if (st->initial_status_done && st->initial_queue_done) {
+            mzt_renderer_mark_ipc_ready(rnd);
+        }
+
+        double now = mzt_now_ms();
+        mzt_ui_sync_live_ipc(ui, ipc, now);
+
+        if (st->state_version != last_state_ver) {
+            last_state_ver = st->state_version;
+            dirty = true;
+        }
+
+        /* Smooth 60 fps PlayerBar interpolation when timebase is available; fallback poll only when absent. */
+        if (st->conn == MZT_CONN_CONNECTED && st->is_playing) {
+            if (st->has_timebase) {
+                if ((now - last_play_tick_ms) >= 16.0) {
+                    last_play_tick_ms = now;
+                    dirty = true;
+                }
+            } else if ((now - last_status_poll_ms) >= 500.0) {
+                last_status_poll_ms = now;
+                mzt_ipc_fetch_status(ipc);
+            }
+        }
+        if (umber_studio_flash_active(mzt_studio_bridge_ctx(studio), (uint64_t)now)) {
+            dirty = true;
+        }
+
+        if (dirty) {
+            umber_frame uf = {0};
+            bool meaningful = (st->conn == MZT_CONN_DEMO || (st->initial_status_done && st->initial_queue_done));
+            umber_studio_layout slay;
+            mzt_studio_bridge_compute_layout(studio, win_w, win_h, &slay);
+            int app_w = (int)lroundf(slay.canvas_rect.w > 1.0f ? slay.canvas_rect.w : (float)win_w);
+            int app_h = (int)lroundf(slay.canvas_rect.h > 1.0f ? slay.canvas_rect.h : (float)win_h);
+            if (mzt_ui_build_frame(ui, app_w, app_h, st, rnd, &uf)) {
+                if (slay.is_framed) {
+                    mzt_ui_offset_frame(ui, &uf, slay.canvas_rect.x, slay.canvas_rect.y);
+                }
+                if (mzt_studio_bridge_has_overlay(studio)) {
+                    mzt_studio_bridge_sync(studio, ui, rnd, win_w, win_h);
+                }
+                (void)mzt_studio_bridge_process_pending_shot(studio, ui, rnd, &uf);
+                mzt_renderer_draw(rnd, &uf, false, meaningful);
+                mzt_studio_bridge_draw_popout(studio);
+                last_uf = uf;
+                mzt_ui_post_draw_scrub(ui);
+                if (!vk_kicked) {
+                    vk_kicked = true;
+                    if (opts.timing) print_timings(rnd, opts.backend);
+                    if (opts.backend == MZT_BACKEND_AUTO) {
+                        mzt_renderer_start_async_vulkan(rnd);
+                    }
+                }
+            }
+            dirty = false;
+        } else {
+            SDL_WaitEventTimeout(NULL, 16);
+        }
+    }
+
+    if (opts.timing) print_timings(rnd, opts.backend);
+    mzt_ipc_destroy(ipc);
+    mzt_studio_bridge_destroy(studio);
+    mzt_ui_destroy(ui);
+    mzt_renderer_destroy(rnd);
+    return 0;
+}

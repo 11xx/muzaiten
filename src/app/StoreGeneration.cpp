@@ -53,7 +53,10 @@ void validateContainedProfile(const AppPaths::Profile &profile, const std::files
     }
     for (const auto &path : {child(profile.config, "muzaiten.conf"), child(profile.config, "radio-profiles.json"),
                              child(profile.config, "radio-taste-seeds.json"), child(profile.config, "radio-taste-seeds.json.lock"),
+                             child(profile.config, "layouts"), child(profile.config, "skins"),
                              child(profile.data, "extensions-data"), child(profile.state, "extensions"),
+                             child(profile.state, "umber"),
+                             child(child(profile.state, "umber"), "workspace.state"),
                              child(child(profile.root, "data"), "extensions"),
                              child(child(profile.data, "generations"), "selected.cbor"),
                              child(child(profile.data, "generations"), ".selected.cbor.tmp"),
@@ -62,6 +65,7 @@ void validateContainedProfile(const AppPaths::Profile &profile, const std::files
                              child(child(profile.data, "generations"), muzaiten::domain::legacyAdoptionName),
                              child(child(profile.data, "generations"), muzaiten::domain::legacyRollbackName),
                              child(profile.cache, "extensions"), child(profile.cache, "mpd-artwork"),
+                             child(profile.cache, "artwork-files"), child(profile.cache, "umber"),
                              child(profile.cache, "search-index.cache"), child(profile.state, "muzaiten.lock")}) {
         contained(path, root);
     }

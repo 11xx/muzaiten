@@ -44,5 +44,9 @@ landing_witness(export-collision test_file_publish refusesDestinationAppearingBe
 landing_witness(startup-navigation ${py} "${s}/startup/check.py" "${CMAKE_BINARY_DIR}"
     startup_navigation startup_comparisons queue --result "${CMAKE_BINARY_DIR}/landing-startup.json")
 
+if(TARGET muzaiten-umber)
+    landing_witness(umber-classic ${py} "${s}/check_umber_ipc.py" muzaiten-umber muzaiten-runtime)
+endif()
+
 get_property(rows GLOBAL PROPERTY MUZAITEN_WITNESSES)
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/landing-witnesses.tsv" CONTENT "${rows}")

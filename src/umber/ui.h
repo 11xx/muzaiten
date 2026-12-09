@@ -1,0 +1,123 @@
+#ifndef MUZAITEN_UI_H
+#define MUZAITEN_UI_H
+
+#include "ipc.h"
+#include "layout_config.h"
+#include "mzt_paths.h"
+#include "renderer.h"
+
+#include <SDL3/SDL.h>
+#include <gishur.h>
+#include <umber.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef enum mzt_sheet {
+    MZT_SHEET_NONE = 0,
+    MZT_SHEET_SETTINGS,
+    MZT_SHEET_AUTH,
+} mzt_sheet;
+
+typedef struct mzt_ui mzt_ui;
+typedef struct mzt_studio_bridge mzt_studio_bridge;
+
+typedef enum mzt_theme_color_slot {
+    MZT_TCOL_ACCENT = 0,
+    MZT_TCOL_WINDOW_BASE,
+    MZT_TCOL_SURFACE_CONTENT,
+    MZT_TCOL_ROW_SELECTED,
+    MZT_TCOL_SEEK_FILL,
+    MZT_TCOL_COUNT,
+} mzt_theme_color_slot;
+
+mzt_ui *mzt_ui_create(umber *measure_core);
+void mzt_ui_destroy(mzt_ui *ui);
+
+/* Attaches the mutable renderer so UI can upload 2x supersampled icons & cover textures. */
+void mzt_ui_attach_renderer(mzt_ui *ui, mzt_renderer *renderer);
+
+/* Applies resolved AppPaths-compatible profile directories to UI state & default layout path. */
+void mzt_ui_set_paths(mzt_ui *ui, const mzt_paths *paths);
+
+/* Drives lazy/reactive IPC v2 queries for the active view, debounced search, and bounded artwork. */
+void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms);
+
+/* Declarative layout configuration, presets & theme */
+void mzt_ui_apply_preset(mzt_ui *ui, mzt_preset preset, bool update_view);
+void mzt_ui_set_layout(mzt_ui *ui, const mzt_layout_config *cfg, bool update_view);
+const mzt_layout_config *mzt_ui_get_layout(const mzt_ui *ui);
+void mzt_ui_set_layout_path(mzt_ui *ui, const char *path);
+const char *mzt_ui_get_layout_path(const mzt_ui *ui);
+void mzt_ui_set_theme(mzt_ui *ui, mzt_theme_id theme);
+mzt_theme_id mzt_ui_get_theme(const mzt_ui *ui);
+uint32_t mzt_ui_get_theme_color(const mzt_ui *ui, mzt_theme_color_slot slot);
+uint32_t mzt_ui_get_base_theme_color(const mzt_ui *ui, mzt_theme_color_slot slot);
+void mzt_ui_set_theme_color_override(mzt_ui *ui, mzt_theme_color_slot slot, bool enabled, uint32_t rgba);
+bool mzt_ui_has_theme_color_override(const mzt_ui *ui, mzt_theme_color_slot slot);
+void mzt_ui_clear_theme_overrides(mzt_ui *ui);
+void mzt_ui_set_theme_compare_base(mzt_ui *ui, bool compare_base);
+
+void mzt_ui_set_view(mzt_ui *ui, mzt_view view);
+mzt_view mzt_ui_get_view(const mzt_ui *ui);
+void mzt_ui_set_search_query(mzt_ui *ui, const char *query);
+
+/* Deterministic submode / popup setters (used by CLI flags & verification harnesses). */
+void mzt_ui_set_submode(mzt_ui *ui, const char *submode);
+void mzt_ui_set_open_menu(mzt_ui *ui, int menu_idx);
+void mzt_ui_set_open_popover(mzt_ui *ui, const char *popover_name);
+
+/* Active Listening Sheet control (scrubs protected auth buffer when closing auth sheet). */
+void mzt_ui_set_sheet(mzt_ui *ui, mzt_sheet sheet, SDL_Window *win);
+mzt_sheet mzt_ui_get_sheet(const mzt_ui *ui);
+
+/* Configures deterministic sheet visual state for offscreen screenshot captures. */
+void mzt_ui_apply_sheet_demo_state(mzt_ui *ui, mzt_sheet sheet, mzt_ipc *ipc);
+
+/* Solves ALL geometry via gishur and emits the Umber command list into out_frame.
+ * Returned pointers inside out_frame remain valid until the next mzt_ui_build_frame or destroy. */
+bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
+                        const mzt_ipc_state *ipc_state,
+                        const mzt_renderer *renderer,
+                        umber_frame *out_frame);
+
+/* Offsets all emitted commands and clips in FRAME by (dx, dy) for framed Studio canvases. */
+void mzt_ui_offset_frame(mzt_ui *ui, umber_frame *frame, float dx, float dy);
+
+/* Scrubs ui->text_arena with p6_secure_zero immediately after rendering a frame
+ * that contained revealed auth token plaintext. Safe and cheap to call after every draw. */
+void mzt_ui_post_draw_scrub(mzt_ui *ui);
+
+/* Handles SDL3 input events (mouse clicks, wheel, hover, keyboard shortcuts, search & sheet input).
+ * Dispatches IPC actions directly through ipc. Returns true if UI needs redraw. */
+bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Window *win);
+
+/* Shared pointer precision & inspection hooks (gishur_ctx_hit_test + umber_snap_rect). */
+bool mzt_ui_hit_test_node(const mzt_ui *ui, float px, float py,
+                          uint64_t *out_id, gishur_rect *out_rect);
+bool mzt_ui_find_node_box(const mzt_ui *ui, uint64_t id, gishur_box *out_box);
+const gishur_frame *mzt_ui_gishur_frame(const mzt_ui *ui);
+int mzt_ui_node_ancestry(const mzt_ui *ui, uint64_t node_id, uint64_t *out_ids, int max_ids);
+size_t mzt_ui_node_label(uint64_t id, char *out, size_t cap);
+
+/* Formats the semantic/diagnostic sheet state as single-line JSON into out.
+ * Auth token plaintext is NEVER emitted even when reveal == true. */
+size_t mzt_ui_format_sheet_snapshot_json(const mzt_ui *ui, char *out, size_t cap);
+
+/* Deterministic end-to-end Stage 1B P6b + P6c verification harness (--smoke-sheets). */
+bool mzt_ui_run_smoke_sheets(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd, int width, int height);
+
+/* Deterministic declarative layout preset/toggle/reorder/JSON round-trip harness (--smoke-layout). */
+bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
+                             int width, int height, const char *layout_roundtrip_path);
+
+/* Deterministic native pins + UMBF v4 readback + resize tracking harness (--smoke-pins). */
+bool mzt_ui_run_smoke_pins(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
+                           mzt_studio_bridge *studio, int width, int height,
+                           const char *offscreen_shot, const char *dump_umbf);
+
+/* Deterministic Umber Studio panel + contract + live tweak harness (--smoke-studio). */
+bool mzt_ui_run_smoke_studio(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
+                             mzt_studio_bridge *studio, int width, int height,
+                             const char *offscreen_shot);
+
+#endif

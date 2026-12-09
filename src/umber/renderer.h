@@ -1,0 +1,95 @@
+#ifndef MUZAITEN_RENDERER_H
+#define MUZAITEN_RENDERER_H
+
+#include "mzt_paths.h"
+
+#include <SDL3/SDL.h>
+#include <umber.h>
+#include <umber/inspector.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef enum mzt_backend_pref {
+    MZT_BACKEND_AUTO = 0,
+    MZT_BACKEND_CPU,
+    MZT_BACKEND_VULKAN,
+} mzt_backend_pref;
+
+typedef struct mzt_render_timings {
+    double exec_start_ms;
+    double sdl_ready_ms;
+    double renderer_ready_ms;
+    double first_frame_ms;
+    double ipc_ready_ms;
+    double first_meaningful_frame_ms;
+    double vk_ready_ms;
+    double vk_handoff_ms;
+    double last_draw_ms;
+    uint64_t frames_presented;
+    uint64_t cpu_frames;
+    uint64_t vk_frames;
+} mzt_render_timings;
+
+typedef struct mzt_renderer mzt_renderer;
+typedef struct mzt_ui mzt_ui;
+typedef struct mzt_studio_bridge mzt_studio_bridge;
+
+double mzt_now_ms(void);
+
+mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
+                                  bool offscreen_only, const char *font_override,
+                                  const mzt_paths *paths,
+                                  double exec_start_ms, char *why, size_t why_size);
+void mzt_renderer_destroy(mzt_renderer *r);
+
+/* Starts async Vulkan initialization in MZT_BACKEND_AUTO after frame 0 is presented. */
+void mzt_renderer_start_async_vulkan(mzt_renderer *r);
+
+/* Checks if async Vulkan init finished and hands off rendering cleanly. Returns true on handoff. */
+bool mzt_renderer_poll_handoff(mzt_renderer *r);
+
+/* Waits up to timeout_ms for async Vulkan handoff in MZT_BACKEND_AUTO. */
+bool mzt_renderer_wait_handoff(mzt_renderer *r, int timeout_ms);
+
+/* Returns the Umber core handle for text measurement/ellipsize (never NULL on valid renderer). */
+umber *mzt_renderer_measure_core(mzt_renderer *r);
+
+SDL_Window *mzt_renderer_window(mzt_renderer *r);
+void mzt_renderer_resize(mzt_renderer *r, int width, int height);
+
+/* Presents FRAME to window (if windowed) and/or captures RGBA into internal buffer if capture==true. */
+bool mzt_renderer_draw(mzt_renderer *r, const umber_frame *frame, bool capture, bool is_meaningful);
+
+/* Captures a clean pre-overlay frame (skipping pin/inspector overlays) into internal RGBA buffer. */
+bool mzt_renderer_draw_clean(mzt_renderer *r, const umber_frame *frame, bool capture);
+
+/* Uploads straight-RGBA8 image to slot (1..256) on CPU & Vulkan (replayed on async handoff + UMBF). */
+bool mzt_renderer_set_image(mzt_renderer *r, uint32_t slot, int w, int h, const uint8_t *rgba);
+
+/* Attaches live UI & Umber Studio bridge for native overlay rendering (Studio + Inspector + Pins). */
+void mzt_renderer_set_studio_hooks(mzt_renderer *r, const mzt_ui *ui, mzt_studio_bridge *studio);
+void mzt_renderer_sync_studio_recording(mzt_renderer *r);
+void mzt_renderer_set_inspector_parts(mzt_renderer *r, uint32_t parts, umber_inspector_heat heat);
+void mzt_renderer_set_glass_mode(mzt_renderer *r, umber_glass mode);
+
+/* Writes the most recently captured straight-RGBA frame to a PNG file via libpng. */
+bool mzt_renderer_save_png(const mzt_renderer *r, const char *path, char *why, size_t why_size);
+
+/* Writes the most recently captured straight-RGBA frame to a mathematically lossless JXL file via libjxl. */
+bool mzt_renderer_save_jxl(const mzt_renderer *r, const char *path, char *why, size_t why_size);
+
+/* Dispatches image capture by case-insensitive extension (.jxl -> lossless JXL, .png -> PNG). */
+bool mzt_renderer_save_image(const mzt_renderer *r, const char *path, char *why, size_t why_size);
+
+/* Writes FRAME as a standalone UMBF v4 capture file via libumber_autopsy. */
+bool mzt_renderer_save_umbf(const mzt_renderer *r, const umber_frame *frame,
+                            const mzt_ui *ui, const char *path, char *why, size_t why_size);
+
+/* Human-readable active backend badge and detailed Vulkan device description. */
+const char *mzt_renderer_badge(const mzt_renderer *r);
+const char *mzt_renderer_device_desc(const mzt_renderer *r);
+bool mzt_renderer_is_vulkan_active(const mzt_renderer *r);
+const mzt_render_timings *mzt_renderer_timings(const mzt_renderer *r);
+void mzt_renderer_mark_ipc_ready(mzt_renderer *r);
+
+#endif

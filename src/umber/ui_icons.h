@@ -1,0 +1,116 @@
+#ifndef MUZAITEN_UI_ICONS_H
+#define MUZAITEN_UI_ICONS_H
+
+#include "renderer.h"
+#include "ui_theme.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* Reserved UMBER_IMAGE slot indices (1..63 icons & fallbacks, 64..255 cover art LRU pool). */
+typedef enum mzt_icon_slot {
+    MZT_IMG_STAR_FULL = 1,
+    MZT_IMG_STAR_HALF = 2,
+    MZT_IMG_STAR_HALF_SEL = 3,
+    MZT_IMG_STAR_EMPTY = 4,
+    MZT_IMG_HEART_OUTLINE = 5,
+    MZT_IMG_HEART_FILLED = 6,
+    MZT_IMG_DISLIKE = 7,
+    MZT_IMG_CHEVRON_DOWN = 8,
+    MZT_IMG_CHEVRON_RIGHT = 9,
+    MZT_IMG_UP_ARROW = 10,
+    MZT_IMG_CHECK = 11,
+    MZT_IMG_CLEAR_X = 12,
+
+    /* 7 NavigationBar icons (exact 16x16 @ 2x DPR geometry from Qt NavigationBar.cpp) */
+    MZT_IMG_NAV_QUEUE = 13,
+    MZT_IMG_NAV_LIBRARY = 14,
+    MZT_IMG_NAV_PLAYLISTS = 15,
+    MZT_IMG_NAV_SEARCH = 16,
+    MZT_IMG_NAV_FILES = 17,
+    MZT_IMG_NAV_HISTORY = 18,
+    MZT_IMG_NAV_EXTENSION = 19,
+
+    /* Transport & playback mode icons */
+    MZT_IMG_PREV = 20,
+    MZT_IMG_PLAY = 21,
+    MZT_IMG_PAUSE = 22,
+    MZT_IMG_NEXT = 23,
+    MZT_IMG_VOL_MUTE = 24,
+    MZT_IMG_VOL_LOW = 25,
+    MZT_IMG_VOL_MED = 26,
+    MZT_IMG_VOL_HIGH = 27,
+    MZT_IMG_REPEAT = 28,
+    MZT_IMG_REPEAT_ONE = 29,
+    MZT_IMG_SHUFFLE = 30,
+    MZT_IMG_SHUFFLE_LIB = 31,
+    MZT_IMG_SHUFFLE_RADIO = 32,
+    MZT_IMG_RADIO = 33,
+
+    /* View & control icons */
+    MZT_IMG_MUSIC_NOTE = 34,
+    MZT_IMG_PERSON = 35,
+    MZT_IMG_DISC = 36,
+    MZT_IMG_FOLDER_OUTLINE = 37,
+    MZT_IMG_FOLDER_FILLED = 38,
+    MZT_IMG_DOCUMENT = 39,
+    MZT_IMG_TRASH = 40,
+    MZT_IMG_PLAY_OVERLAY = 41,
+    MZT_IMG_TRI_DOWN = 42,
+    MZT_IMG_TRI_RIGHT = 43,
+    MZT_IMG_POINTER_UP = 44,
+
+    /* Vinyl-peeking-from-sleeve album fallback artwork */
+    MZT_IMG_ALBUM_FALLBACK_LIGHT = 48,
+    MZT_IMG_ALBUM_FALLBACK_DARK = 49,
+
+    /* Cover art LRU pool bounds */
+    MZT_IMG_COVER_BASE = 64,
+    MZT_IMG_COVER_MAX = 255,
+} mzt_icon_slot;
+
+enum {
+    MZT_COVER_CACHE_SLOTS = 64,
+};
+
+typedef struct mzt_cover_entry {
+    char key[384];
+    uint32_t slot;        /* 0 if miss (no sidecar PNG on disk), else MZT_IMG_COVER_BASE.. */
+    uint8_t avg_r;
+    uint8_t avg_g;
+    uint8_t avg_b;
+    uint64_t last_used;
+    bool occupied;
+} mzt_cover_entry;
+
+typedef struct mzt_icon_bank {
+    bool static_uploaded;
+    bool theme_uploaded;
+    mzt_theme_id uploaded_theme;
+    uint64_t lru_clock;
+    mzt_cover_entry covers[MZT_COVER_CACHE_SLOTS];
+} mzt_icon_bank;
+
+void mzt_icon_bank_init(mzt_icon_bank *bank);
+
+/* Ensures all 2x supersampled UI icons & vinyl fallbacks are uploaded to R for TH.
+ * Static white-mask icons upload once; theme-dependent multi-color icons regenerate on theme switch. */
+void mzt_icon_bank_sync(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th);
+
+/* Resolves a track's sidecar cover PNG (cover.png / folder.png / front.png / album.png beside audio_path)
+ * into an LRU UMBER_IMAGE slot (160x160 max). Returns the image slot, or the active theme's vinyl
+ * fallback slot if no sidecar cover image exists. Optionally outputs cover average RGB tint. */
+uint32_t mzt_icon_bank_resolve_cover(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
+                                     const char *audio_path, const char *album_key,
+                                     uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
+
+/* Loads a runtime-resolved local PNG artwork path directly into an LRU UMBER_IMAGE slot
+ * (160x160 max). Returns the slot or the active theme's vinyl fallback slot on error. */
+uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
+                                        const char *png_path,
+                                        uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
+
+/* Maps a mzt_view to its NavigationBar UMBER_IMAGE icon slot. */
+uint32_t mzt_icon_slot_for_nav(mzt_view view);
+
+#endif

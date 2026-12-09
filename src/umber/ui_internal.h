@@ -1,0 +1,649 @@
+#ifndef MUZAITEN_UI_INTERNAL_H
+#define MUZAITEN_UI_INTERNAL_H
+
+#include "mzt_paths.h"
+#include "ui.h"
+#include "ui_catalog.h"
+#include "ui_icons.h"
+#include "ui_theme.h"
+
+#include <gishur.h>
+#include "p6/p6_controls.h"
+#include <umber.h>
+
+#include <limits.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    STYLE_HEADING = 1,
+    STYLE_TITLE,
+    STYLE_BODY,
+    STYLE_BODY_BOLD,
+    STYLE_SMALL,
+    STYLE_SMALL_BOLD,
+    STYLE_MONO,
+    STYLE_MONO_BOLD,
+    STYLE_CAPTION,
+    STYLE_METRIC_VAL,
+    STYLE_MONOGRAM,
+    STYLE_MONOGRAM_LG,
+};
+
+/* Column kinds across tables */
+enum {
+    COL_KIND_INDEX = 0,     /* # / Track */
+    COL_KIND_ART,           /* Art (18x18 cover thumbnail) */
+    COL_KIND_TITLE,         /* Title / Name */
+    COL_KIND_ARTIST,        /* Artist */
+    COL_KIND_ALBUM,         /* Album */
+    COL_KIND_DURATION,      /* Duration / Length */
+    COL_KIND_YEAR,          /* Year / Date */
+    COL_KIND_RATING,        /* Rating (5-star half-step) */
+    COL_KIND_SIZE,          /* File size */
+    COL_KIND_LISTENED,      /* Listened timestamp */
+    COL_KIND_SCROBBLED,     /* Scrobble status */
+};
+
+/* Stable semantic node IDs for main gishur tree */
+enum {
+    ID_ROOT = 1,
+
+    /* Menu strip (22px) */
+    ID_MENU_STRIP = 10,
+    ID_MENU_HAMBURGER,
+    ID_MENU_ITEM_BASE = 20, /* 20..29 (10 items) */
+
+    /* PlayerBar transport & now-playing row (60px) */
+    ID_PLAYER_BAR = 40,
+    ID_PB_MINI_ART,
+    ID_PB_TRANSPORT,
+    ID_BTN_PREV,
+    ID_BTN_PLAY,
+    ID_BTN_NEXT,
+    ID_PB_CENTER,
+    ID_PB_META_ROW,
+    ID_PB_TITLE_GRP,
+    ID_PB_TITLE,
+    ID_PB_SUBTITLE,
+    ID_PB_RATING_STRIP,
+    ID_PB_FAV_BTN,
+    ID_PB_DISLIKE_BTN,
+    ID_PB_DETAILS_BTN,
+    ID_PB_TIMELINE_ROW,
+    ID_TIME_ELAPSED,
+    ID_SEEK_TRACK,
+    ID_TIME_TOTAL,
+    ID_PB_RIGHT,
+    ID_BTN_SHUFFLE,
+    ID_BTN_REPEAT,
+    ID_BTN_VOL_ICON,
+    ID_BTN_RADIO_IND,
+
+    /* NavigationBar (34px) */
+    ID_NAV_BAR = 80,
+    ID_NAV_TAB_BASE = 90, /* 90..96 (7 tabs) */
+    ID_NAV_EXT_DIV = 99,
+    ID_NAV_SPACER = 100,
+
+    /* Main Workspace Body */
+    ID_BODY = 110,
+
+    /* Left ArtistSidebar (~198px) */
+    ID_ARTIST_SIDEBAR = 120,
+    ID_AS_LIST_AREA,
+    ID_AS_VIEWPORT,
+    ID_AS_SCROLLBAR,
+    ID_AS_ROW_BASE = 140, /* 140..199 */
+
+    /* Center MainCenterFrame */
+    ID_CENTER_PANE = 210,
+    ID_ALBUM_PANE,
+    ID_ALBUM_GRID,
+    ID_ALBUM_ROW_BASE = 220,     /* 220..239 */
+    ID_ALBUM_TILE_BASE = 250,    /* 250..299 */
+    ID_EXPLORER_DRAWER = 300,    /* LibraryMusicExplorer inline tracklist drawer */
+    ID_EXPLORER_HDR = 301,
+    ID_EXPLORER_ROW_BASE = 302,  /* 302..309 (up to 8 visible drawer tracks) */
+
+    /* Toolbar / Sub-header bars for Queue / Search / Files / History / Extensions */
+    ID_VIEW_TOOLBAR = 310,
+    ID_SEARCH_BOX,
+    ID_SEARCH_CLEAR,
+    ID_TOOLBAR_SUMMARY,
+    ID_BTN_FILES_UP,
+    ID_BTN_QUEUE_DIFF,
+    ID_CHK_LIVE_MIRROR,
+    ID_BTN_ACTION_AUX,
+    ID_HIST_SUBTABS = 320,
+    ID_HIST_TAB_LOG,
+    ID_HIST_TAB_SCROB,
+    ID_HIST_DEST_BTN,
+    ID_HIST_FOOTER,
+    ID_HIST_BTN_BASE = 325, /* 325..329 (5 footer buttons) */
+
+    /* Table / Content pane */
+    ID_TABLE_PANE = 330,
+    ID_TABLE_HEADER,
+    ID_TH_BASE = 340, /* 340..349 */
+    ID_LIST_ROW_AREA = 360,
+    ID_LIST_VIEWPORT,
+    ID_SCROLLBAR_TRACK,
+    ID_SCROLLBAR_THUMB,
+    ID_QUEUE_FOOTER,
+    ID_BTN_LOAD_MORE,
+    ID_CHK_AUTOPLAY,
+
+    /* Secondary left pane for Playlists (260px) */
+    ID_SEC_SIDEBAR = 380,
+    ID_SEC_AUTOSAVED_HDR,
+    ID_SEC_ITEM_BASE = 390, /* 390..415 */
+
+    /* RightSidebar (~294px) */
+    ID_RIGHT_SIDEBAR = 420,
+    ID_RS_QUEUE_PANE,
+    ID_RS_QUEUE_HDR,
+    ID_RS_QUEUE_LIST,
+    ID_RS_AUTOPLAY,
+    ID_RS_QUEUE_ROW_BASE = 430, /* 430..479 */
+    ID_RS_INFO_PANE = 490,
+    ID_RS_INFO_ROW_BASE = 500,  /* 500..509 */
+    ID_RS_ART_PANE = 520,
+    ID_RS_ART_BOX,
+
+    /* Diagnostics cards */
+    ID_DIAG_CARDS = 540,
+    ID_DIAG_CARD_0,
+    ID_DIAG_CARD_1,
+    ID_DIAG_CARD_2,
+    ID_DIAG_CARD_3,
+    ID_DIAG_CARD_CHILD_BASE = 550, /* 550..561 */
+    ID_DIAG_RUNTIME = 570,
+    ID_DIAG_RT_LINE0,
+    ID_DIAG_RT_LINE1,
+    ID_DIAG_RT_LINE2,
+    ID_DIAG_RT_LINE3,
+
+    /* Extension Catalogue (YouTube Music) nodes */
+    ID_EXT_SUBHDR = 600,
+    ID_EXT_BACK,
+    ID_EXT_TITLE,
+    ID_EXT_PILL_BASE = 603, /* 603..605 (Home/Library/Playlists) */
+    ID_EXT_SEARCH_BOX = 606,
+    ID_EXT_SEARCH_BTN,
+    ID_EXT_ACCT_BTN,
+    ID_EXT_MORE_BTN,
+    ID_EXT_TELEMETRY,
+    ID_EXT_NEXT_PAGE,
+    ID_EXT_SEC_HDR_0 = 612,
+    ID_EXT_SEC_HDR_1,
+    ID_EXT_SEC_HDR_2,
+    ID_EXT_CAROUSEL_0 = 615,
+    ID_EXT_CAROUSEL_1,
+    ID_EXT_CARD_0_BASE = 620, /* 620..629 */
+    ID_EXT_CARD_1_BASE = 630, /* 630..639 */
+    ID_EXT_MIX_HDR = 640,
+    ID_EXT_MIX_ROW_BASE = 641, /* 641..659 */
+
+    /* Playlists toolbar buttons (Play, New, Rename, Delete / Restore) */
+    ID_PL_BTN_BASE = 650, /* 650..653 */
+
+    /* Scrobblers rows (8 columns per row, up to 4 rows) */
+    ID_SCROB_ROW_BASE = 660, /* 660 + r*10 + col */
+
+    /* Bottom Status Bar (24px) */
+    ID_STATUS_BAR = 590,
+    ID_STATUS_LEFT,
+    ID_STATUS_LAYOUT,
+    ID_STATUS_BACKEND,
+
+    /* Dynamic virtualized table rows & cells: 1000 + slot*16 + col (0..15) */
+    ID_ROW_BASE = 1000,
+
+    /* Modal Sheet nodes (solved in dedicated sheet_gctx) */
+    ID_SH_ROOT = 5000,
+    ID_SH_CARD,
+    ID_SH_HDR,
+    ID_SH_TITLE,
+    ID_SH_CLOSE,
+    ID_SH_SUBTITLE,
+    ID_SH_COLUMNS,
+    ID_SH_COL_LEFT,
+    ID_SH_COL_RIGHT,
+
+    /* Settings sheet left column (P6c controls) */
+    ID_SH_SEC_AUDIO,
+    ID_SH_VOL_GRP,
+    ID_SH_VOL_LBL,
+    ID_SH_VOL_ROW,
+    ID_SH_VOL_DEC,
+    ID_SH_VOL_FIELD,
+    ID_SH_VOL_INC,
+    ID_SH_VOL_SLIDER,
+    ID_SH_VOL_NOTE,
+
+    ID_SH_SLICE_GRP,
+    ID_SH_SLICE_LBL,
+    ID_SH_SLICE_ROW,
+    ID_SH_SLICE_DEC,
+    ID_SH_SLICE_FIELD,
+    ID_SH_SLICE_INC,
+    ID_SH_SLICE_NOTE,
+
+    ID_SH_FOLLOW_ROW,
+    ID_SH_FOLLOW_LBL,
+    ID_SH_FOLLOW_SW,
+
+    ID_SH_BOTTOM_ROW,
+    ID_SH_BOTTOM_LBL,
+    ID_SH_BOTTOM_SW,
+
+    ID_SH_SELECTS_ROW,
+    ID_SH_REP_GRP,
+    ID_SH_REP_LBL,
+    ID_SH_REP_TRIG,
+    ID_SH_SHUF_GRP,
+    ID_SH_SHUF_LBL,
+    ID_SH_SHUF_TRIG,
+
+    /* Settings sheet right column */
+    ID_SH_SEC_LAYOUT,
+    ID_SH_PRESET_ROW,
+    ID_SH_PRESET_CLASSIC,
+    ID_SH_PRESET_QUEUE,
+    ID_SH_PRESET_COMPACT,
+
+    ID_SH_THEME_ROW,
+    ID_SH_THEME_LIGHT,
+    ID_SH_THEME_DARK,
+
+    ID_SH_TOG_MENU,
+    ID_SH_TOG_NAV,
+    ID_SH_TOG_ARTIST,
+    ID_SH_TOG_ALBUM,
+    ID_SH_TOG_RIGHT,
+    ID_SH_TOG_STATUS,
+
+    ID_SH_COL_ROW,
+    ID_SH_COL_ALBUM_BTN,
+    ID_SH_COL_RATING_BTN,
+
+    ID_SH_TAB_ROW,
+    ID_SH_TAB_LEFT_BTN,
+    ID_SH_TAB_RIGHT_BTN,
+
+    ID_SH_LAYOUT_ACTIONS,
+    ID_SH_BTN_RESET_LAYOUT,
+    ID_SH_BTN_SAVE_LAYOUT,
+
+    /* Auth sheet controls (P6b) */
+    ID_SH_PW_GRP,
+    ID_SH_PW_LBL,
+    ID_SH_PW_FIELD,
+    ID_SH_REVEAL_ROW,
+    ID_SH_REVEAL_LBL,
+    ID_SH_REVEAL_SW,
+    ID_SH_AUTH_NOTICE,
+    ID_SH_AUTH_BTNS,
+    ID_SH_AUTH_SPACER,
+    ID_SH_BTN_CANCEL,
+    ID_SH_BTN_SUBMIT,
+
+    ID_SH_FOOTER,
+
+    /* Popover overlay */
+    ID_SH_POPOVER = 5200,
+    ID_SH_POP_OPT_BASE = 5210,
+};
+
+enum {
+    MAX_VISIBLE_ROWS = 48,
+    MAX_VISIBLE_FACETS = 48,
+    MAX_VISIBLE_ALBUMS = 24,
+    MAX_VISIBLE_RS_QUEUE = 28,
+    MAX_ACTIVE_COLS = 8,
+    MAX_FILES_ENTRIES = 128,
+    MAX_COMMANDS = 12288,
+    MAX_CLIPS = 256,
+    TEXT_ARENA_CAP = 196608,
+    TABLE_ROW_H = 22,
+    SEARCH_CARD_H = 74,
+    FACET_ROW_H = 20,
+    RS_QUEUE_ROW_H = 20,
+};
+
+extern const p6_select_option MZT_REPEAT_OPTIONS[3];
+extern const char *const MZT_REPEAT_MODES[3];
+extern const p6_select_option MZT_SHUFFLE_OPTIONS[4];
+extern const char *const MZT_SHUFFLE_MODES[4];
+extern const char *const MZT_MENU_ITEMS[10];
+
+typedef struct mzt_menu_entry {
+    const char *label;
+    const char *shortcut; /* right-aligned shortcut hint or NULL */
+    bool is_sep;
+    bool is_check;
+    bool has_submenu;
+    int action_id;
+} mzt_menu_entry;
+
+typedef struct mzt_menu_def {
+    const mzt_menu_entry *entries;
+    int count;
+} mzt_menu_def;
+
+const mzt_menu_def *mzt_get_menu_def(int menu_idx);
+
+typedef struct mzt_text_style {
+    float size;
+    int weight;
+    uint32_t family;
+} mzt_text_style;
+
+typedef struct mzt_visible_row_meta {
+    int global_index;
+    int catalog_index;
+    char occurrence_id[128];
+    char title[192];
+    char path[512];
+} mzt_visible_row_meta;
+
+typedef struct mzt_active_col_spec {
+    int col_kind;
+    const char *label;
+    bool right_align;
+} mzt_active_col_spec;
+
+typedef struct mzt_shell_metrics {
+    float artist_list_h;
+    float album_w;
+    float album_h;
+    float table_w;
+    float table_h;
+    float rs_queue_h;
+} mzt_shell_metrics;
+
+typedef struct mzt_file_entry {
+    char name[192];
+    char full_path[PATH_MAX];
+    char artist[96];
+    char album[96];
+    double duration_sec;
+    int rating;
+    uint64_t size_bytes;
+    bool is_dir;
+    bool is_audio;
+} mzt_file_entry;
+
+typedef struct mzt_popup_rect {
+    float x, y, w, h;
+    bool visible;
+} mzt_popup_rect;
+
+struct mzt_ui {
+    umber *measure_core;
+    mzt_renderer *renderer_mut;
+    mzt_theme active_theme;
+    const mzt_theme *theme;
+    bool theme_ov_enabled[MZT_TCOL_COUNT];
+    uint32_t theme_ov_rgba[MZT_TCOL_COUNT];
+    bool theme_compare_base;
+    mzt_icon_bank icon_bank;
+
+    /* Caller-owned gishur arena */
+    unsigned char *gishur_mem_raw;
+    gishur_ctx *gctx;
+    gishur_frame last_gframe;
+    bool has_gframe;
+    uint64_t env_rev;
+
+    /* Dedicated gishur arena for Modal Sheets + GISHUR_ATTACH_POPOVER */
+    unsigned char *sheet_gishur_mem_raw;
+    gishur_ctx *sheet_gctx;
+    gishur_frame last_sheet_gframe;
+    bool has_sheet_gframe;
+    uint64_t sheet_env_rev;
+
+    /* Declarative layout configuration & resolved profile paths */
+    mzt_paths paths;
+    mzt_layout_config layout;
+    char layout_path[PATH_MAX];
+    bool layout_path_explicit;
+
+    /* View & interactive state */
+    mzt_view view;
+    mzt_sidebar_tab sidebar_tab;
+    bool library_music_explorer;
+    char explorer_expanded_album[128];
+    char selected_facet[128];
+    char selected_album[128];
+    int selected_playlist;
+    bool playlists_autosaved_collapsed;
+    int selected_row;
+    bool autoplay_enabled;
+    int track_preference; /* 0=none, 1=liked, -1=disliked */
+    bool queue_synced_banner;
+    bool queue_live_mirror;
+
+    /* Menu bar & floating popovers */
+    int open_menu_idx; /* -1 or 0..9 */
+    bool ext_dropdown_open;
+    bool volume_popover_open;
+    bool heart_menu_open;
+    bool details_dialog_open;
+    bool menu_show_guessed_meta;
+    bool menu_compact_menu;
+    bool menu_tray_icon;
+    bool menu_adventurous;
+    mzt_popup_rect popup_menu_rect;
+    mzt_popup_rect popup_ext_rect;
+    mzt_popup_rect popup_vol_rect;
+    mzt_popup_rect popup_vol_slider_rect;
+    mzt_popup_rect popup_heart_rect;
+    mzt_popup_rect popup_details_rect;
+    mzt_popup_rect popup_details_close_rect;
+
+    /* Files view state */
+    bool files_freeroam;
+    char files_current_path[PATH_MAX];
+    char files_loaded_dir[PATH_MAX];
+    bool files_loaded_freeroam;
+    mzt_file_entry files_entries[MAX_FILES_ENTRIES];
+    int files_entry_count;
+
+    /* History & Scrobblers state */
+    int history_subtab; /* 0=Listening history, 1=Scrobblers */
+    int history_dest_filter; /* 0=All, 1=ListenBrainz, 2=Koito, 3=Last.fm */
+    bool scrobbler_enabled[3];
+    bool scrobbler_offline_mode;
+    char scrobbler_status[3][64];
+
+    /* Extensions (YouTube Music) catalogue state */
+    int ext_subtab; /* 0=Home, 1=Library, 2=Playlists */
+    bool ext_sec_collapsed[3];
+    int ext_selected_card[2];
+    bool ext_search_focused;
+    char ext_search_input[256];
+
+    /* Live IPC v2 view synchronization state */
+    bool live_lib_init_requested;
+    uint64_t live_seen_lib_rev;
+    mzt_sidebar_tab live_lib_tab_sent;
+    char live_lib_facet_sent[128];
+    char live_lib_album_sent[128];
+    bool live_radio_init_requested;
+
+    bool live_search_dirty;
+    double live_search_dirty_ms;
+    char live_search_sent[256];
+    bool live_search_fuzzy;
+
+    bool live_playlists_requested;
+    uint64_t live_seen_playlists_rev;
+    int64_t live_playlist_tracks_id_sent;
+    char live_playlist_tracks_core_sent[128];
+    int live_playlist_create_seq;
+
+    bool live_files_roots_requested;
+    bool live_files_list_requested;
+    bool live_files_freeroam_sent;
+    char live_files_dir_sent[PATH_MAX];
+
+    bool live_history_requested;
+    uint64_t live_seen_scrobble_rev;
+    int live_history_dest_sent;
+
+    bool live_ext_list_requested;
+    uint64_t live_seen_ext_rev;
+    char live_ext_opened_id[96];
+    int live_ext_subtab_sent;
+
+    char live_art_current_key_sent[96];
+    bool live_art_current_requested;
+
+    /* Scroll & pointer state */
+    double queue_scroll_y;
+    double library_scroll_y;
+    double search_scroll_y;
+    double facet_scroll_y;
+    float mouse_x;
+    float mouse_y;
+    bool search_focused;
+    char search_input[256];
+    double last_nonzero_volume;
+
+    /* Library catalog derived from live IPC or preview fallback */
+    mzt_catalog catalog;
+
+    /* Settings & Auth Sheets (P6b + P6c) */
+    mzt_sheet active_sheet;
+    p6_select repeat_select;
+    p6_select shuffle_select;
+    p6_numeric volume_numeric;
+    p6_numeric slice_numeric;
+    p6_toggle follow_toggle;
+    p6_toggle bottom_bar_toggle;
+    char settings_status[160];
+    bool initial_ipc_synced;
+    double last_synced_volume;
+    char last_synced_repeat[32];
+    char last_synced_shuffle[32];
+
+    char auth_token_buf[256];
+    p6_password_field auth_password;
+    p6_toggle auth_reveal_toggle;
+    uint32_t auth_clipboard_blocked_count;
+    char auth_notice[192];
+    bool auth_notice_is_error;
+    bool auth_submitted;
+    bool text_arena_has_revealed_secret;
+
+    /* Hit-test metadata from last solved frame */
+    mzt_visible_row_meta vis_rows[MAX_VISIBLE_ROWS];
+    int vis_row_count;
+    int vis_facet_indices[MAX_VISIBLE_FACETS];
+    int vis_facet_count;
+    int vis_album_indices[MAX_VISIBLE_ALBUMS];
+    int vis_album_count;
+    mzt_visible_row_meta vis_rs_rows[MAX_VISIBLE_RS_QUEUE];
+    int vis_rs_row_count;
+    mzt_visible_row_meta vis_drawer_rows[8];
+    int vis_drawer_row_count;
+    mzt_active_col_spec active_cols[MAX_ACTIVE_COLS];
+    int active_col_count;
+    int rating_col_slot;
+    float last_list_viewport_h;
+    float last_table_w;
+
+    /* Per-frame Umber command + clip + text scratch buffers */
+    umber_command cmds[MAX_COMMANDS];
+    uint32_t cmd_count;
+    int32_t clips[MAX_CLIPS * 4];
+    uint32_t clip_count;
+    char text_arena[TEXT_ARENA_CAP];
+    size_t text_used;
+};
+
+/* Core helpers (ui_core.c) */
+mzt_text_style mzt_style_info(uint32_t style_id);
+gishur_status mzt_gishur_umber_measure(void *user_data, gishur_id node_id,
+                                       const gishur_text_spec *text,
+                                       const gishur_text_constraint *constraint,
+                                       gishur_paragraph_result *out_result);
+gishur_hit_config mzt_ui_hit_config(void);
+const char *mzt_arena_printf(mzt_ui *ui, const char *fmt, ...);
+const char *mzt_arena_ellipsize(mzt_ui *ui, const char *src, float max_w, uint32_t style_id);
+void mzt_format_duration(double sec, char out[32]);
+void mzt_format_bytes(uint64_t bytes, char out[24]);
+uint16_t mzt_push_clip(mzt_ui *ui, const gishur_box *b);
+void mzt_emit_fill_xywh(void *ctx, uint32_t elem, float x, float y, float w, float h,
+                        float r, uint32_t col, uint16_t clip);
+void mzt_emit_border_xywh(void *ctx, uint32_t elem, float x, float y, float w, float h,
+                          float r, float bw, uint32_t col, uint16_t clip);
+void mzt_emit_grad_xywh(void *ctx, uint32_t elem, float x, float y, float w, float h,
+                        float r, uint32_t c0, uint32_t c1, float deg, uint16_t clip);
+void mzt_emit_arc_xywh(void *ctx, uint32_t elem, float x, float y, float w, float h,
+                       float bw, float start_turn, float sweep_turn, uint32_t col, uint16_t clip);
+void mzt_emit_image_xywh(mzt_ui *ui, uint32_t elem, uint32_t slot,
+                         float x, float y, float w, float h,
+                         float r, uint32_t tint, uint16_t clip);
+void mzt_emit_fill(mzt_ui *ui, uint32_t elem, const gishur_box *b, float r, uint32_t col, uint16_t clip);
+void mzt_emit_border(mzt_ui *ui, uint32_t elem, const gishur_box *b, float r,
+                     float width, uint32_t col, uint16_t clip);
+void mzt_emit_shadow(mzt_ui *ui, uint32_t elem, const gishur_box *b, float r,
+                     float blur, float dy, uint32_t col, uint16_t clip);
+void mzt_emit_text_raw(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                       const char *str, uint32_t len, uint32_t style_id, uint32_t col, uint16_t clip);
+void mzt_emit_text(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                   const char *str, uint32_t style_id, uint32_t col,
+                   bool center_x, bool right_x, uint16_t clip);
+void mzt_emit_highlighted_text(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                               const char *str, const char *query,
+                               uint32_t style_normal, uint32_t style_bold,
+                               uint32_t col_normal, uint32_t col_match, uint16_t clip);
+void mzt_emit_span_highlighted_text(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                                    const char *str, const mzt_span *spans, int span_count,
+                                    uint32_t style_normal, uint32_t style_bold,
+                                    uint32_t col_normal, uint32_t col_match, uint16_t clip);
+void mzt_emit_stars_row(mzt_ui *ui, uint32_t elem, float x, float cy,
+                        int rating0to100, float star_step, float star_draw_sz,
+                        bool on_accent_sel, bool show_when_unrated, uint16_t clip);
+float mzt_measure_text_w(mzt_ui *ui, const char *str, uint32_t style_id);
+p6_rect mzt_box_to_p6_rect(const gishur_box *b);
+bool mzt_point_in_box(float px, float py, const gishur_box *b);
+bool mzt_point_in_popup(float px, float py, const mzt_popup_rect *p);
+bool mzt_find_box(const gishur_frame *f, uint64_t id, gishur_box *out);
+gishur_node_idx mzt_push_node(gishur_ctx *ctx, const gishur_decl *d);
+gishur_node_idx mzt_push_text_node(gishur_ctx *ctx, uint64_t id, gishur_node_idx parent,
+                                   const char *txt, uint32_t style_id,
+                                   gishur_axis_sizing w, gishur_axis_sizing h);
+void mzt_emit_kv_button(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                        const char *label, bool primary, bool active, bool hov, uint16_t clip);
+void mzt_emit_adwaita_switch(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                             bool checked, bool focused, uint16_t clip);
+void mzt_emit_adwaita_checkbox_row(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                                   const char *label, bool checked, bool hov, uint16_t clip);
+
+bool mzt_backing_buffer_is_zeroed(const mzt_ui *ui);
+void mzt_sync_text_input_mode(mzt_ui *ui, SDL_Window *win);
+void mzt_clear_settings_focus(mzt_ui *ui);
+void mzt_set_settings_focus_slot(mzt_ui *ui, int slot, SDL_Window *win);
+int mzt_current_settings_focus_slot(const mzt_ui *ui);
+void mzt_scrub_auth_sheet_secret(mzt_ui *ui, bool clear_notice);
+void mzt_sync_ipc_to_settings(mzt_ui *ui, const mzt_ipc_state *ipc);
+void mzt_refresh_active_theme(mzt_ui *ui);
+void mzt_close_all_popups(mzt_ui *ui);
+void mzt_refresh_files_entries(mzt_ui *ui);
+void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc);
+
+bool mzt_right_sidebar_active(const mzt_layout_config *cfg, mzt_view view);
+void mzt_build_active_columns(mzt_ui *ui);
+void mzt_solve_table_columns(const mzt_ui *ui, float table_w, float out_w[MAX_ACTIVE_COLS]);
+void mzt_presolve_shell_metrics(mzt_ui *ui, float vw, float vh, mzt_shell_metrics *m);
+const mzt_cat_track *mzt_resolve_active_track(const mzt_ui *ui, const mzt_ipc_state *ipc);
+
+/* Modal sheets frame builder (ui_sheets.c) */
+void mzt_ui_build_sheet_overlay(mzt_ui *ui, float vw, float vh, umber_frame *out_frame);
+
+#endif

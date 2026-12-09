@@ -6,7 +6,7 @@ include(cmake/MuzaitenVersion.cmake)
 project(muzaiten
     VERSION ${MUZAITEN_PROJECT_VERSION}
     DESCRIPTION "Native Linux music player inspired by MusicBee and ncmpcpp"
-    LANGUAGES CXX
+    LANGUAGES C CXX
 )
 
 set(CMAKE_CXX_STANDARD 26)
@@ -24,7 +24,10 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 # Paths inside the checkout are recorded relative to its root, in debug info and
 # in __FILE__ alike, so an object does not depend on where its checkout lives
 # and a compiler cache can hand it to every other checkout.
-add_compile_options($<$<CXX_COMPILER_ID:GNU,Clang>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=>)
+add_compile_options(
+    $<$<C_COMPILER_ID:GNU,Clang>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=>
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=>
+)
 
 # Preserve full DWARF for packaged binaries and test helpers. Check the actual
 # linker selected for this configuration, including the Makefile's fast linker.
@@ -48,6 +51,32 @@ pkg_check_modules(WEBP IMPORTED_TARGET libwebp)
 pkg_check_modules(JXL IMPORTED_TARGET libjxl)
 pkg_check_modules(TIFF IMPORTED_TARGET libtiff-4)
 find_package(GIF)
+
+option(MUZAITEN_BUILD_UMBER "Build the Qt-free Umber desktop client (muzaiten-umber)" ON)
+if(MUZAITEN_BUILD_UMBER)
+    if(DEFINED ENV{HOME} AND EXISTS "$ENV{HOME}/.local/lib/pkgconfig")
+        if(DEFINED ENV{PKG_CONFIG_PATH} AND NOT "$ENV{PKG_CONFIG_PATH}" STREQUAL "")
+            set(ENV{PKG_CONFIG_PATH} "$ENV{HOME}/.local/lib/pkgconfig:$ENV{PKG_CONFIG_PATH}")
+        else()
+            set(ENV{PKG_CONFIG_PATH} "$ENV{HOME}/.local/lib/pkgconfig")
+        endif()
+    endif()
+    pkg_check_modules(GISHUR REQUIRED IMPORTED_TARGET gishur)
+    pkg_check_modules(UMBER REQUIRED IMPORTED_TARGET umber)
+    pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
+    pkg_check_modules(FREETYPE2 REQUIRED IMPORTED_TARGET freetype2)
+    pkg_check_modules(HARFBUZZ REQUIRED IMPORTED_TARGET harfbuzz)
+    if(NOT JXL_FOUND)
+        pkg_check_modules(JXL REQUIRED IMPORTED_TARGET libjxl)
+    endif()
+    pkg_check_modules(JXL_THREADS REQUIRED IMPORTED_TARGET libjxl_threads)
+    find_library(UMBER_STUDIO_LIB NAMES umber_studio
+        HINTS "${UMBER_LIBDIR}" "$ENV{HOME}/.local/lib" REQUIRED)
+    find_library(UMBER_INSPECTOR_LIB NAMES umber_inspector
+        HINTS "${UMBER_LIBDIR}" "$ENV{HOME}/.local/lib" REQUIRED)
+    find_library(UMBER_AUTOPSY_LIB NAMES umber_autopsy
+        HINTS "${UMBER_LIBDIR}" "$ENV{HOME}/.local/lib" REQUIRED)
+endif()
 
 pkg_check_modules(TAGLIB REQUIRED IMPORTED_TARGET taglib)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
@@ -218,6 +247,13 @@ if(TIFF_FOUND)
 endif()
 if(GIF_FOUND)
     string(APPEND MUZAITEN_TOOLCHAIN_ID "-GIF${GIF_VERSION}")
+endif()
+if(MUZAITEN_BUILD_UMBER)
+    string(APPEND MUZAITEN_TOOLCHAIN_ID
+        "-C${CMAKE_C_COMPILER_ID}-${CMAKE_C_COMPILER_VERSION}"
+        "-SDL3${SDL3_VERSION}"
+        "-Umber${UMBER_VERSION}"
+        "-Gishur${GISHUR_VERSION}")
 endif()
 set(MUZAITEN_TOOLCHAIN_MARKER "${CMAKE_BINARY_DIR}/toolchain-changed.stamp")
 if(DEFINED CACHE{MUZAITEN_TOOLCHAIN_CONFIGURED}
@@ -1539,6 +1575,104 @@ target_compile_options(muzaiten_dsp PRIVATE
 
 target_link_libraries(muzaiten PRIVATE muzaiten_dsp)
 
+function(muzaiten_require_qt_free target visited)
+    if(target IN_LIST visited)
+        return()
+    endif()
+    list(APPEND visited "${target}")
+    foreach(property LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
+        get_target_property(dependencies "${target}" "${property}")
+        if(NOT dependencies)
+            continue()
+        endif()
+        foreach(dependency IN LISTS dependencies)
+            if(dependency MATCHES "Qt6?::" OR dependency MATCHES "(^|[/\\\\])libQt6?")
+                message(FATAL_ERROR "Qt-free target ${target} links ${dependency}")
+            endif()
+            string(REGEX REPLACE "^\\$<LINK_ONLY:([^>]+)>$" "\\1" dependency "${dependency}")
+            if(TARGET "${dependency}")
+                muzaiten_require_qt_free("${dependency}" "${visited}")
+            endif()
+        endforeach()
+    endforeach()
+endfunction()
+
+if(MUZAITEN_BUILD_UMBER)
+    add_library(muzaiten_p6 STATIC
+        src/umber/p6/p6_utf8.c
+        src/umber/p6/p6_password.c
+        src/umber/p6/p6_forms.c
+    )
+    set_target_properties(muzaiten_p6 PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    target_include_directories(muzaiten_p6 PUBLIC src/umber/p6)
+    target_compile_definitions(muzaiten_p6 PRIVATE _XOPEN_SOURCE=700)
+    target_compile_options(muzaiten_p6 PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
+    )
+    target_link_libraries(muzaiten_p6 PUBLIC
+        PkgConfig::GISHUR
+        PkgConfig::UMBER
+        PkgConfig::SDL3
+    )
+
+    add_executable(muzaiten-umber
+        src/umber/sha1.c
+        src/umber/json.c
+        src/umber/mzt_paths.c
+        src/umber/layout_config.c
+        src/umber/ipc.c
+        src/umber/render_cpu.c
+        src/umber/renderer.c
+        src/umber/ui_theme.c
+        src/umber/ui_icons.c
+        src/umber/ui_core.c
+        src/umber/ui_build.c
+        src/umber/ui_sheets.c
+        src/umber/ui_input.c
+        src/umber/ui_smoke.c
+        src/umber/studio_bridge.c
+        src/umber/main.c
+    )
+    set_target_properties(muzaiten-umber PROPERTIES
+        AUTOMOC OFF
+        AUTOUIC OFF
+        AUTORCC OFF
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    target_include_directories(muzaiten-umber PRIVATE src/umber)
+    target_compile_definitions(muzaiten-umber PRIVATE _XOPEN_SOURCE=700)
+    target_compile_options(muzaiten-umber PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
+    )
+    target_link_libraries(muzaiten-umber PRIVATE
+        muzaiten_p6
+        ${UMBER_STUDIO_LIB}
+        ${UMBER_INSPECTOR_LIB}
+        ${UMBER_AUTOPSY_LIB}
+        PkgConfig::GISHUR
+        PkgConfig::UMBER
+        PkgConfig::FREETYPE2
+        PkgConfig::HARFBUZZ
+        PNG::PNG
+        PkgConfig::SDL3
+        PkgConfig::JXL
+        PkgConfig::JXL_THREADS
+        pthread
+        m
+        dl
+    )
+    muzaiten_require_qt_free(muzaiten-umber "")
+endif()
+
 # Installation (freedesktop integration). Lets distro packaging and `make dev`
 # alike drop the binary plus a desktop entry, icon, and AppStream metadata into
 # the standard prefix.
@@ -1546,7 +1680,11 @@ include(GNUInstallDirs)
 include(cmake/HanNotices.cmake)
 muzaiten_install_han_notices("${CMAKE_CURRENT_SOURCE_DIR}" "${Python3_EXECUTABLE}")
 
-install(TARGETS muzaiten muzaiten-desktop muzaiten-runtime
+set(MUZAITEN_INSTALL_TARGETS muzaiten muzaiten-desktop muzaiten-runtime)
+if(MUZAITEN_BUILD_UMBER)
+    list(APPEND MUZAITEN_INSTALL_TARGETS muzaiten-umber)
+endif()
+install(TARGETS ${MUZAITEN_INSTALL_TARGETS}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 # The standalone playlist-import helper (convert/youtube subcommands). Deployed

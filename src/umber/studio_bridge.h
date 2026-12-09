@@ -1,0 +1,101 @@
+#ifndef MUZAITEN_STUDIO_BRIDGE_H
+#define MUZAITEN_STUDIO_BRIDGE_H
+
+#include "mzt_paths.h"
+#include "renderer.h"
+#include "ui.h"
+
+#include <SDL3/SDL.h>
+#include <umber/studio.h>
+#include <umber/studio_isolate.h>
+#include <umber/studio_pins.h>
+#include <umber/studio_thumb.h>
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    MZT_STUDIO_UI_FAMILY = 2U,
+    MZT_STUDIO_MONO_FAMILY = 3U,
+    MZT_STUDIO_INSPECTOR_FAMILY = 3U,
+    MZT_STUDIO_UI_GROUP = 1,
+    MZT_STUDIO_MONO_GROUP = 2,
+    MZT_STUDIO_THUMB_IMAGE_REF = 256U,
+};
+
+/* Opaque Studio + Pins + Isolate + Thumb + Pop-out host adapter (zero mutable globals). */
+typedef struct mzt_studio_bridge mzt_studio_bridge;
+
+mzt_studio_bridge *mzt_studio_bridge_create(umber *measure_core, const mzt_paths *paths,
+                                            const char *pins_json_path);
+void mzt_studio_bridge_destroy(mzt_studio_bridge *b);
+
+/* Direct accessors for smoke tests and renderer integration. */
+umber_studio_ctx *mzt_studio_bridge_ctx(mzt_studio_bridge *b);
+umber_studio_pins *mzt_studio_bridge_pins(mzt_studio_bridge *b);
+umber_studio_isolate *mzt_studio_bridge_isolate(mzt_studio_bridge *b);
+umber_studio_thumb *mzt_studio_bridge_thumb(mzt_studio_bridge *b);
+
+/* Studio workspace & inspector controls. */
+void mzt_studio_bridge_set_active(mzt_studio_bridge *b, bool active);
+bool mzt_studio_bridge_active(const mzt_studio_bridge *b);
+void mzt_studio_bridge_set_tab(mzt_studio_bridge *b, const char *tab_id);
+const char *mzt_studio_bridge_tab(const mzt_studio_bridge *b);
+void mzt_studio_bridge_set_boxes(mzt_studio_bridge *b, bool on);
+bool mzt_studio_bridge_boxes(const mzt_studio_bridge *b);
+void mzt_studio_bridge_set_frame_preset(mzt_studio_bridge *b, const char *frame_id);
+void mzt_studio_bridge_set_inspector_parts(mzt_studio_bridge *b, uint32_t parts, umber_inspector_heat heat);
+uint32_t mzt_studio_bridge_inspector_parts(const mzt_studio_bridge *b);
+bool mzt_studio_bridge_needs_recording(const mzt_studio_bridge *b);
+void mzt_studio_bridge_set_overlay_target(mzt_studio_bridge *b, const umber_target *target);
+void mzt_studio_bridge_set_glass_tier(mzt_studio_bridge *b, mzt_renderer *rnd, umber_glass tier, bool explicit_fallback);
+
+/* Layout calculation for app canvas vs docked/floating Studio panel. */
+void mzt_studio_bridge_compute_layout(mzt_studio_bridge *b, int win_w, int win_h, umber_studio_layout *out_layout);
+umber_rect mzt_studio_bridge_canvas_rect(const mzt_studio_bridge *b, int win_w, int win_h);
+
+/* Syncs Studio items, breadcrumbs, OKLCH layout boxes, and pin anchors from current UI + renderer state. */
+void mzt_studio_bridge_sync(mzt_studio_bridge *b, const mzt_ui *ui, const mzt_renderer *rnd, int win_w, int win_h);
+
+/* Drains queued Studio actions and applies them live to UI, renderer, and pop-out state.
+ * Returns true if any action mutated state or requested a redraw. */
+bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_renderer *rnd,
+                                     const umber_frame *last_frame, int win_w, int win_h);
+
+/* Handles SDL3 events for pop-out window, Studio panel, element picking, and spatial pins.
+ * Sets *out_consumed to true when the app should NOT process the event. Returns true if redraw needed. */
+bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_renderer *rnd,
+                                    const umber_frame *last_frame, const SDL_Event *ev,
+                                    int win_w, int win_h, SDL_Window *main_win, bool *out_consumed);
+
+/* Spatial pin helpers (JSON load/save, node-anchored drop, clean pre-overlay capture handoff). */
+bool mzt_studio_bridge_load_pins(mzt_studio_bridge *b, const char *path, char *err, size_t err_cap);
+bool mzt_studio_bridge_save_pins(mzt_studio_bridge *b, const char *path, char *err, size_t err_cap);
+const char *mzt_studio_bridge_pins_path(const mzt_studio_bridge *b);
+int mzt_studio_bridge_drop_pin_at(mzt_studio_bridge *b, const mzt_ui *ui, float cx, float cy, int cw, int ch);
+void mzt_studio_bridge_resolve_pins(mzt_studio_bridge *b, const mzt_ui *ui, int cw, int ch);
+bool mzt_studio_bridge_process_pending_shot(mzt_studio_bridge *b, const mzt_ui *ui,
+                                            mzt_renderer *rnd, const umber_frame *frame);
+
+/* Pop-out OS window redraw helper (no-op when pop-out is closed or hidden). */
+void mzt_studio_bridge_draw_popout(mzt_studio_bridge *b);
+
+/* Native Vulkan overlay callback body (draws marks -> Studio/Inspector -> open pin card). */
+void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
+                                       const umber_overlay_view *view, umber_overlay_sink *sink);
+
+/* CPU fallback overlay emission through umber_studio_canvas_ops. */
+bool mzt_studio_bridge_has_overlay(const mzt_studio_bridge *b);
+bool mzt_studio_bridge_emit_cpu_overlay(mzt_studio_bridge *b, const mzt_ui *ui, int vw, int vh,
+                                        umber_command **io_cmds, uint32_t *io_cmd_count, uint32_t *io_cmd_cap,
+                                        int32_t **io_clips, uint32_t *io_clip_count, uint32_t *io_clip_cap,
+                                        char **io_text, size_t *io_text_used, size_t *io_text_cap);
+
+/* Contract verification helper (widget kinds + 4 Muzaiten Studio tabs). */
+bool mzt_studio_bridge_verify_contract(const mzt_studio_bridge *b, char *err, size_t err_cap);
+
+/* Live smoke-test helpers: selects a gishur node and flashes cyan. */
+void mzt_studio_bridge_select_node(mzt_studio_bridge *b, const mzt_ui *ui, uint64_t node_id, bool flash);
+
+#endif
