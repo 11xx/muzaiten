@@ -124,6 +124,10 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
     for (const auto &a : status.actions)
         actions.append(QJsonObject{{QStringLiteral("id"), a.id}, {QStringLiteral("label"), a.label},
                                    {QStringLiteral("placement"), a.placement}, {QStringLiteral("input"), a.input}});
+    QJsonArray destinations;
+    for (const auto &d : status.destinations) {
+        destinations.append(QJsonObject{{QStringLiteral("id"), d.id}, {QStringLiteral("label"), d.label}});
+    }
     QJsonObject serviceItems;
     for (const auto &entry : status.serviceItems) {
         QJsonObject itemObj{{QStringLiteral("service"), entry.service}, {QStringLiteral("item"), entry.item}};
@@ -179,7 +183,8 @@ QJsonObject extensionStatusJson(const ExtensionStatus &status)
             {QStringLiteral("readiness"), readiness}, {QStringLiteral("connections"), connections},
             {QStringLiteral("compatibility"), status.compatibilityJson()},
             {QStringLiteral("state"), extensionStateName(status.state)}, {QStringLiteral("message"), status.message},
-            {QStringLiteral("actions"), actions}, {QStringLiteral("outbox_backlog"), status.outboxBacklog},
+            {QStringLiteral("actions"), actions}, {QStringLiteral("destinations"), destinations},
+            {QStringLiteral("outbox_backlog"), status.outboxBacklog},
             {QStringLiteral("oldest_unacked_ms"), status.oldestUnackedMs}, {QStringLiteral("last_error"), status.lastError},
             {QStringLiteral("diagnostic_count"), status.diagnosticCount}};
 }

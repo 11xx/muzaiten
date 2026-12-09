@@ -4,6 +4,7 @@
 #include "scrobble/ScrobbleDeliveryStore.h"
 
 #include "core/AsyncResult.h"
+#include "core/MusicSort.h"
 #include "core/Track.h"
 #include "core/Album.h"
 #include "core/Artist.h"
@@ -110,6 +111,13 @@ public:
         bool resolveSelectedRecordings = false;
         LocalCatalogue::BrowseGroupMode groupMode = LocalCatalogue::BrowseGroupMode::AlbumArtist;
         bool allArtists = false;
+        std::optional<int> sliceOffset = std::nullopt;
+        std::optional<int> sliceLimit = std::nullopt;
+        QString filter = {};
+        MusicSort::SortField sortField = MusicSort::SortField::Year;
+        bool sortDescending = false;
+        bool reverseGroups = false;
+        bool applySlice = false;
     };
 
     struct CatalogueRows {
@@ -117,6 +125,7 @@ public:
         QVector<Album> albums;
         QVector<Track> tracks;
         QVector<QString> albumRepresentativePaths;
+        int totalCount = -1;
     };
 
     void localCatalogue(QObject *context, Async::Revision revision, CatalogueQuery query,

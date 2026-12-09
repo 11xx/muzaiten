@@ -1383,7 +1383,7 @@ set_tests_properties(test_runtime_ipc_client PROPERTIES
 add_executable(test_runtime_ipc_v2 test_runtime_ipc_v2.cpp)
 add_dependencies(test_runtime_ipc_v2 muzaiten-runtime)
 target_include_directories(test_runtime_ipc_v2 PRIVATE ../src)
-target_link_libraries(test_runtime_ipc_v2 PRIVATE testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core Qt6::Core Qt6::Network Qt6::Sql Qt6::Test)
+target_link_libraries(test_runtime_ipc_v2 PRIVATE testlib::runtime testlib::domain testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core Qt6::Core Qt6::Network Qt6::Sql Qt6::Test PkgConfig::TAGLIB)
 target_compile_features(test_runtime_ipc_v2 PRIVATE cxx_std_26)
 target_compile_options(test_runtime_ipc_v2 PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>

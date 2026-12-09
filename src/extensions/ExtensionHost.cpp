@@ -5722,6 +5722,10 @@ void ExtensionHost::openCatalogueRoute(QUuid route, quint64 serial, QString exte
 {
     d->openCatalogueRoute(route, serial, std::move(extension), std::move(destination));
 }
+bool ExtensionHost::hasCatalogueRoute(QUuid route) const
+{
+    return d->catalogueRoutes.contains(route);
+}
 void ExtensionHost::queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query,
                                         const QString &accountPin)
 {

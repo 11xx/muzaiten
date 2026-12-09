@@ -42,11 +42,13 @@
 #include "search/SearchRecord.h"
 
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QPointer>
+#include <QScopeGuard>
 #include <QThread>
 #include <QTimer>
 
@@ -521,24 +523,74 @@ PlaylistItem playlistItemFromTrack(const Track &track)
     return item;
 }
 
-QJsonObject normalizeSnapshotEntry(const QJsonObject &snap, const QString &kind)
+qint64 parseSnapshotSavedAt(const QJsonObject &snap)
+{
+    qint64 savedAt = snap.value(QStringLiteral("savedAt")).toInteger(0);
+    if (savedAt <= 0) {
+        savedAt = static_cast<qint64>(snap.value(QStringLiteral("savedAt")).toDouble(0));
+    }
+    return savedAt;
+}
+
+QString compositeSnapshotKey(const QJsonObject &snap)
+{
+    return QStringLiteral("%1|%2|%3")
+        .arg(snap.value(QStringLiteral("id")).toString(),
+             QString::number(parseSnapshotSavedAt(snap)),
+             snap.value(QStringLiteral("name")).toString());
+}
+
+QString synthesizeSnapshotName(const QJsonObject &snap, const QString &kind, qint64 savedAt, int ordinal)
+{
+    const QString explicitName = snap.value(QStringLiteral("name")).toString().trimmed();
+    if (!explicitName.isEmpty()) return explicitName;
+
+    const QString ts = savedAt > 0
+        ? QDateTime::fromSecsSinceEpoch(savedAt).toString(QStringLiteral("yyyy-MM-dd HH:mm"))
+        : QString{};
+    const QString source = snap.value(QStringLiteral("source")).toString().trimmed();
+    if (kind == QLatin1String("radio") || kind == QLatin1String("radio_backlog") || source == QLatin1String("radio")) {
+        return ts.isEmpty() ? QStringLiteral("Radio session") : QStringLiteral("Radio session %1").arg(ts);
+    }
+    if (kind == QLatin1String("previous")) {
+        return ts.isEmpty() ? QStringLiteral("Previous queue") : QStringLiteral("Previous queue (%1)").arg(ts);
+    }
+    return ts.isEmpty()
+        ? QStringLiteral("Saved queue #%1").arg(std::max(1, ordinal))
+        : QStringLiteral("Saved queue (%1)").arg(ts);
+}
+
+QJsonObject normalizeSnapshotEntry(const QJsonObject &snap, const QString &kind, int ordinal = 1)
 {
     QString key = snap.value(QStringLiteral("key")).toString();
     const QString id = snap.value(QStringLiteral("id")).toString();
     if (key.isEmpty()) key = id;
+    const qint64 savedAt = parseSnapshotSavedAt(snap);
+    const int currentIndex = snap.contains(QStringLiteral("index"))
+        ? snap.value(QStringLiteral("index")).toInt(-1)
+        : snap.value(QStringLiteral("currentIndex")).toInt(-1);
     const QJsonArray tracks = snap.value(QStringLiteral("tracks")).toArray();
     return {
         {QStringLiteral("key"), key},
         {QStringLiteral("id"), id.isEmpty() ? key : id},
         {QStringLiteral("kind"), kind},
-        {QStringLiteral("name"), snap.value(QStringLiteral("name")).toString()},
+        {QStringLiteral("name"), synthesizeSnapshotName(snap, kind, savedAt, ordinal)},
         {QStringLiteral("source"), snap.value(QStringLiteral("source")).toString()},
         {QStringLiteral("source_kind"), snap.value(QStringLiteral("sourceKind")).toString()},
         {QStringLiteral("source_name"), snap.value(QStringLiteral("sourceName")).toString()},
-        {QStringLiteral("saved_at"), snap.value(QStringLiteral("savedAt")).toInteger(0)},
-        {QStringLiteral("current_index"), snap.value(QStringLiteral("currentIndex")).toInt(-1)},
+        {QStringLiteral("saved_at"), savedAt},
+        {QStringLiteral("current_index"), currentIndex},
         {QStringLiteral("track_count"), static_cast<int>(tracks.size())},
     };
+}
+
+bool isFatalCatalogueErrorCode(const QString &code)
+{
+    return code == QLatin1String("capability_denied")
+        || code == QLatin1String("extension_unavailable")
+        || code == QLatin1String("route_invalidated")
+        || code == QLatin1String("route-invalidated")
+        || code == QLatin1String("stale_connection");
 }
 
 } // namespace
@@ -784,6 +836,12 @@ void RuntimeIpcV2::wireSignals()
             publishDomainEvent(QStringLiteral("playlists"), {QStringLiteral("queue_snapshots")});
         });
         connect(m_core.m_queueSession, &QueueSession::playlistItemsChanged, this, &RuntimeIpcV2::notifyPlaylistsChanged);
+        connect(m_core.m_queueSession, &QueueSession::sourceChanged, this, [this] {
+            if (!m_core.m_inIpcCommand) {
+                ++m_core.m_ipcEffectWatermark;
+                m_core.publishIpcCoveringDelta(QStringLiteral("queue"), {QStringLiteral("queue_source")});
+            }
+        });
     }
     if (m_core.m_extensions != nullptr) {
         connect(m_core.m_extensions, &ExtensionHost::catalogueUpdated, this, &RuntimeIpcV2::onCatalogueUpdated);
@@ -843,6 +901,12 @@ void RuntimeIpcV2::wireSignals()
         publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("radio_loading")},
                            {{QStringLiteral("loading"), loading}});
     });
+    connect(&m_core, &AppCore::queueAutoplayChanged, this, [this](bool) {
+        if (!m_core.m_inIpcCommand) {
+            ++m_core.m_ipcEffectWatermark;
+            m_core.publishIpcCoveringDelta(QStringLiteral("queue"), {QStringLiteral("autoplay")});
+        }
+    });
     connect(&m_core, &AppCore::backfillStatusChanged, this, [this] {
         publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("backfill")});
     });
@@ -860,17 +924,17 @@ void RuntimeIpcV2::wireSignals()
 
 void RuntimeIpcV2::onCoreCatalogueBound()
 {
-    if (m_coreSignalsWired || !m_core.m_catalogueOwner) return;
-    m_coreSignalsWired = true;
-    m_core.m_catalogueOwner->observeCatalogueChanges(this, [this] { notifyLibraryChanged(); });
-    m_core.m_catalogueOwner->observePlaylistChanges(this, [this] { notifyPlaylistsChanged(); });
-    m_core.m_catalogueOwner->observeRatingChanges(this, [this] {
-        ++m_libraryRevision;
-        if (m_searchWorker != nullptr && !m_shuttingDown) {
-            QMetaObject::invokeMethod(m_searchWorker, &Search::SearchWorker::buildIndex, Qt::QueuedConnection);
-        }
-        publishDomainEvent(QStringLiteral("library"), {QStringLiteral("ratings")});
-    });
+    // DomainCoordinator holds a single observer slot per change category;
+    // RuntimeHost owns those slots and forwards Core notifications to AppCore.
+}
+
+void RuntimeIpcV2::notifyCoreRatingsChanged()
+{
+    ++m_libraryRevision;
+    if (m_searchWorker != nullptr && !m_shuttingDown) {
+        QMetaObject::invokeMethod(m_searchWorker, &Search::SearchWorker::buildIndex, Qt::QueuedConnection);
+    }
+    publishDomainEvent(QStringLiteral("library"), {QStringLiteral("ratings")});
 }
 
 void RuntimeIpcV2::beginShutdown(std::function<void()> done)
@@ -932,8 +996,8 @@ LibraryReader *RuntimeIpcV2::ensureLibraryReader()
     if (m_libraryReader != nullptr) return m_libraryReader;
     LibraryReader::Paths paths;
     paths.library = m_core.m_stores.library(false);
-    paths.playlists = m_core.m_stores.playlists(false);
-    paths.history = m_core.m_stores.history(false);
+    paths.playlists = m_core.m_selectedHistory ? StoreFile{} : m_core.m_stores.playlists(false);
+    paths.history = m_core.legacyHistoryFile();
     paths.features = m_core.featuresPath();
     paths.selectedHistory = m_core.m_selectedHistory;
     paths.delivery = m_core.m_deliveryPath;
@@ -1125,6 +1189,8 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("queue-play-next")) return handleQueuePlayNext(args, effectiveActor);
     if (command == QLatin1String("queue-deduplicate")) return handleQueueDeduplicate(effectiveActor);
     if (command == QLatin1String("queue-collapse-play-next")) return handleQueueCollapsePlayNext();
+    if (command == QLatin1String("queue-set-autoplay")) return handleQueueSetAutoplay(args);
+    if (command == QLatin1String("queue-set-live-mirror")) return handleQueueSetLiveMirror(args);
     if (command == QLatin1String("stop-after-set")) return handleStopAfterSet(args);
     if (command == QLatin1String("shuffle-percent")) return handleShufflePercent(args);
 
@@ -1140,6 +1206,7 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("playlist-play")) return handlePlaylistPlayOrEnqueue(args, /*play=*/true, effectiveActor);
     if (command == QLatin1String("playlist-enqueue")) return handlePlaylistPlayOrEnqueue(args, /*play=*/false, effectiveActor);
     if (command == QLatin1String("queue-snapshots-list")) return handleQueueSnapshotsList();
+    if (command == QLatin1String("queue-snapshot-tracks")) return handleQueueSnapshotTracks(args);
     if (command == QLatin1String("queue-snapshot-restore")) return handleQueueSnapshotRestore(args);
     if (command == QLatin1String("queue-snapshot-save-as")) return handleQueueSnapshotSaveAs(args);
     if (command == QLatin1String("queue-snapshots-remove")) return handleQueueSnapshotsRemove(args);
@@ -1252,14 +1319,15 @@ QJsonObject RuntimeIpcV2::handleLibraryArtists(const QJsonObject &args)
     };
 
     auto *reader = ensureLibraryReader();
-    const Async::Revision rev = ++m_readerRevision;
+    auto *ctx = new QObject(this);
     if (reader->readsLocalCatalogue()) {
         LibraryReader::CatalogueQuery query;
         query.page = LibraryReader::CatalogueQuery::Page::Artists;
         query.groupMode = mode;
         query.showPlaceholders = false;
-        reader->localCatalogue(this, rev, std::move(query),
-            [finish = std::move(finish), sharedReply](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+        reader->localCatalogue(ctx, 1, std::move(query),
+            [ctx, finish = std::move(finish), sharedReply](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+                ctx->deleteLater();
                 if (!res.ok() || !res.value) {
                     if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
                     return;
@@ -1269,7 +1337,7 @@ QJsonObject RuntimeIpcV2::handleLibraryArtists(const QJsonObject &args)
         return {};
     }
 
-    reader->read(this, rev,
+    reader->read(ctx, 1,
         [mode](LibraryReader::Stores &stores) -> QVector<Artist> {
             if (mode == BrowseGroupMode::AlbumArtist || mode == BrowseGroupMode::AlbumArtistCombined) {
                 return stores.library.albumArtists();
@@ -1306,7 +1374,8 @@ QJsonObject RuntimeIpcV2::handleLibraryArtists(const QJsonObject &args)
             }
             return out;
         },
-        [finish = std::move(finish), sharedReply](Async::Result<QVector<Artist>> res) mutable {
+        [ctx, finish = std::move(finish), sharedReply](Async::Result<QVector<Artist>> res) mutable {
+            ctx->deleteLater();
             if (!res.ok() || !res.value) {
                 if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
                 return;
@@ -1333,13 +1402,19 @@ QJsonObject RuntimeIpcV2::handleLibraryAlbums(const QJsonObject &args)
     const int offset = parseClampedInt(args, QStringLiteral("offset"), 0, 0, 10'000'000);
     const int limit = parseClampedInt(args, QStringLiteral("limit"), kDefaultListLimit, 0, kMaxListLimit);
 
+    MusicSort::SortField field = MusicSort::SortField::Year;
+    if (sortKey == QLatin1String("title")) field = MusicSort::SortField::Title;
+    else if (sortKey == QLatin1String("rating")) field = MusicSort::SortField::Rating;
+    else if (sortKey == QLatin1String("tracks")) field = MusicSort::SortField::TrackCount;
+    else if (sortKey == QLatin1String("added")) field = MusicSort::SortField::DateAdded;
+
     struct AlbumRow {
         Album album;
         QString representativePath;
     };
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto finish = [this, sharedReply, filter, sortKey, descending, reverseGroups, offset, limit](
+    auto finish = [this, sharedReply, filter, field, descending, reverseGroups, offset, limit](
                       QVector<AlbumRow> rows) mutable {
         if (!filter.isEmpty()) {
             QVector<AlbumRow> matched;
@@ -1354,11 +1429,6 @@ QJsonObject RuntimeIpcV2::handleLibraryAlbums(const QJsonObject &args)
             rows = std::move(matched);
         }
 
-        MusicSort::SortField field = MusicSort::SortField::Year;
-        if (sortKey == QLatin1String("title")) field = MusicSort::SortField::Title;
-        else if (sortKey == QLatin1String("rating")) field = MusicSort::SortField::Rating;
-        else if (sortKey == QLatin1String("tracks")) field = MusicSort::SortField::TrackCount;
-        else if (sortKey == QLatin1String("added")) field = MusicSort::SortField::DateAdded;
         const auto cmp = MusicSort::makeComparator<Album>(
             field, descending ? MusicSort::SortDirection::Descending : MusicSort::SortDirection::Ascending, reverseGroups);
         std::stable_sort(rows.begin(), rows.end(), [&cmp](const AlbumRow &a, const AlbumRow &b) {
@@ -1385,7 +1455,7 @@ QJsonObject RuntimeIpcV2::handleLibraryAlbums(const QJsonObject &args)
     };
 
     auto *reader = ensureLibraryReader();
-    const Async::Revision rev = ++m_readerRevision;
+    auto *ctx = new QObject(this);
     if (reader->readsLocalCatalogue()) {
         LibraryReader::CatalogueQuery query;
         query.page = LibraryReader::CatalogueQuery::Page::Albums;
@@ -1393,10 +1463,41 @@ QJsonObject RuntimeIpcV2::handleLibraryAlbums(const QJsonObject &args)
         query.groupMode = mode;
         query.showPlaceholders = false;
         query.allArtists = artist.isEmpty();
-        reader->localCatalogue(this, rev, std::move(query),
-            [finish = std::move(finish), sharedReply](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+        query.applySlice = true;
+        query.sliceOffset = offset;
+        query.sliceLimit = limit;
+        query.filter = filter;
+        query.sortField = field;
+        query.sortDescending = descending;
+        query.reverseGroups = reverseGroups;
+        reader->localCatalogue(ctx, 1, std::move(query),
+            [this, ctx, finish = std::move(finish), sharedReply, offset, limit](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+                ctx->deleteLater();
                 if (!res.ok() || !res.value) {
                     if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
+                    return;
+                }
+                if (res.value->totalCount >= 0) {
+                    const auto &albums = res.value->albums;
+                    const auto &repPaths = res.value->albumRepresentativePaths;
+                    const int total = res.value->totalCount;
+                    const int start = std::min(offset, total);
+                    const int end = start + static_cast<int>(albums.size());
+                    QJsonArray arr;
+                    for (qsizetype i = 0; i < albums.size(); ++i) {
+                        const QString rep = i < repPaths.size() ? repPaths.at(i) : QString{};
+                        arr.append(albumToJson(albums.at(i), rep));
+                    }
+                    if (*sharedReply) {
+                        (*sharedReply)({
+                            {QStringLiteral("revision"), static_cast<qint64>(m_libraryRevision)},
+                            {QStringLiteral("total_count"), total},
+                            {QStringLiteral("offset"), start},
+                            {QStringLiteral("limit"), limit},
+                            {QStringLiteral("has_more"), end < total},
+                            {QStringLiteral("albums"), arr},
+                        });
+                    }
                     return;
                 }
                 QVector<AlbumRow> rows;
@@ -1412,7 +1513,7 @@ QJsonObject RuntimeIpcV2::handleLibraryAlbums(const QJsonObject &args)
         return {};
     }
 
-    reader->read(this, rev,
+    reader->read(ctx, 1,
         [artist](LibraryReader::Stores &stores) -> QVector<AlbumRow> {
             QVector<AlbumRow> rows;
             if (!artist.isEmpty()) {
@@ -1436,7 +1537,8 @@ QJsonObject RuntimeIpcV2::handleLibraryAlbums(const QJsonObject &args)
             }
             return rows;
         },
-        [finish = std::move(finish), sharedReply](Async::Result<QVector<AlbumRow>> res) mutable {
+        [ctx, finish = std::move(finish), sharedReply](Async::Result<QVector<AlbumRow>> res) mutable {
+            ctx->deleteLater();
             if (!res.ok() || !res.value) {
                 if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
                 return;
@@ -1468,6 +1570,15 @@ QJsonObject RuntimeIpcV2::handleLibraryTracks(const QJsonObject &args)
     const int offset = parseClampedInt(args, QStringLiteral("offset"), 0, 0, 10'000'000);
     const int limit = parseClampedInt(args, QStringLiteral("limit"), kDefaultListLimit, 0, kMaxListLimit);
 
+    MusicSort::SortField field = MusicSort::SortField::TrackNumber;
+    if (sortKey == QLatin1String("title")) field = MusicSort::SortField::Title;
+    else if (sortKey == QLatin1String("album")) field = MusicSort::SortField::AlbumTitle;
+    else if (sortKey == QLatin1String("artist")) field = MusicSort::SortField::Artist;
+    else if (sortKey == QLatin1String("duration")) field = MusicSort::SortField::Duration;
+    else if (sortKey == QLatin1String("year")) field = MusicSort::SortField::Year;
+    else if (sortKey == QLatin1String("rating")) field = MusicSort::SortField::Rating;
+    else if (sortKey == QLatin1String("date")) field = MusicSort::SortField::DateAdded;
+
     struct TrackPage {
         QVector<Track> tracks;
         QSet<QString> neverRadio;
@@ -1475,7 +1586,7 @@ QJsonObject RuntimeIpcV2::handleLibraryTracks(const QJsonObject &args)
     };
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto finish = [this, sharedReply, filter, sortKey, descending, offset, limit](TrackPage page) mutable {
+    auto finish = [this, sharedReply, filter, field, descending, offset, limit](TrackPage page) mutable {
         auto &tracks = page.tracks;
         if (!filter.isEmpty()) {
             QVector<Track> matched;
@@ -1492,14 +1603,6 @@ QJsonObject RuntimeIpcV2::handleLibraryTracks(const QJsonObject &args)
             tracks = std::move(matched);
         }
 
-        MusicSort::SortField field = MusicSort::SortField::TrackNumber;
-        if (sortKey == QLatin1String("title")) field = MusicSort::SortField::Title;
-        else if (sortKey == QLatin1String("album")) field = MusicSort::SortField::AlbumTitle;
-        else if (sortKey == QLatin1String("artist")) field = MusicSort::SortField::Artist;
-        else if (sortKey == QLatin1String("duration")) field = MusicSort::SortField::Duration;
-        else if (sortKey == QLatin1String("year")) field = MusicSort::SortField::Year;
-        else if (sortKey == QLatin1String("rating")) field = MusicSort::SortField::Rating;
-        else if (sortKey == QLatin1String("date")) field = MusicSort::SortField::DateAdded;
         const auto cmp = MusicSort::makeComparator<Track>(
             field, descending ? MusicSort::SortDirection::Descending : MusicSort::SortDirection::Ascending, false);
         std::stable_sort(tracks.begin(), tracks.end(), cmp);
@@ -1529,7 +1632,7 @@ QJsonObject RuntimeIpcV2::handleLibraryTracks(const QJsonObject &args)
     };
 
     auto *reader = ensureLibraryReader();
-    const Async::Revision rev = ++m_readerRevision;
+    auto *reqCtx = new QObject(this);
     if (reader->readsLocalCatalogue()) {
         LibraryReader::CatalogueQuery query;
         query.page = LibraryReader::CatalogueQuery::Page::Tracks;
@@ -1538,10 +1641,39 @@ QJsonObject RuntimeIpcV2::handleLibraryTracks(const QJsonObject &args)
         query.groupMode = mode;
         query.showPlaceholders = false;
         query.allArtists = artist.isEmpty();
-        reader->localCatalogue(this, rev, std::move(query),
-            [finish = std::move(finish), sharedReply](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+        query.applySlice = true;
+        query.sliceOffset = offset;
+        query.sliceLimit = limit;
+        query.filter = filter;
+        query.sortField = field;
+        query.sortDescending = descending;
+        reader->localCatalogue(reqCtx, 1, std::move(query),
+            [this, reqCtx, finish = std::move(finish), sharedReply, offset, limit](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+                reqCtx->deleteLater();
                 if (!res.ok() || !res.value) {
                     if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
+                    return;
+                }
+                if (res.value->totalCount >= 0) {
+                    const int total = res.value->totalCount;
+                    const int start = std::min(offset, total);
+                    const int end = std::min(total, start + limit);
+                    TrackJsonContext jsonCtx;
+                    jsonCtx.radioPickPaths = &m_core.m_radioPickPaths;
+                    QJsonArray arr;
+                    for (const Track &t : res.value->tracks) {
+                        arr.append(trackToJson(t, -1, &jsonCtx));
+                    }
+                    if (*sharedReply) {
+                        (*sharedReply)({
+                            {QStringLiteral("revision"), static_cast<qint64>(m_libraryRevision)},
+                            {QStringLiteral("total_count"), total},
+                            {QStringLiteral("offset"), start},
+                            {QStringLiteral("limit"), limit},
+                            {QStringLiteral("has_more"), end < total},
+                            {QStringLiteral("tracks"), arr},
+                        });
+                    }
                     return;
                 }
                 TrackPage page;
@@ -1551,7 +1683,7 @@ QJsonObject RuntimeIpcV2::handleLibraryTracks(const QJsonObject &args)
         return {};
     }
 
-    reader->read(this, rev,
+    reader->read(reqCtx, 1,
         [artist, albums](LibraryReader::Stores &stores) -> TrackPage {
             TrackPage page;
             if (!artist.isEmpty()) {
@@ -1563,7 +1695,8 @@ QJsonObject RuntimeIpcV2::handleLibraryTracks(const QJsonObject &args)
             page.noLearn = stores.library.flaggedPaths(Database::TrackFlag::NoLearn);
             return page;
         },
-        [finish = std::move(finish), sharedReply](Async::Result<TrackPage> res) mutable {
+        [reqCtx, finish = std::move(finish), sharedReply](Async::Result<TrackPage> res) mutable {
+            reqCtx->deleteLater();
             if (!res.ok() || !res.value) {
                 if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Library read failed") : res.error.message));
                 return;
@@ -1673,10 +1806,11 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
     };
 
     auto *reader = ensureLibraryReader();
-    const Async::Revision rev = ++m_readerRevision;
+    auto *ctx = new QObject(this);
     if (reader->readsLocalCatalogue() && resolved.localFile) {
-        reader->localFileDetails(this, resolved,
-            [this, resolved, sendBundle = std::move(sendBundle)](Async::Result<LibraryReader::LocalFileDetails> res) mutable {
+        reader->localFileDetails(ctx, resolved,
+            [this, ctx, resolved, sendBundle = std::move(sendBundle)](Async::Result<LibraryReader::LocalFileDetails> res) mutable {
+                ctx->deleteLater();
                 DetailBundle bundle;
                 bundle.track = resolved;
                 if (res.ok() && res.value && *res.value) {
@@ -1691,7 +1825,7 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
         return {};
     }
 
-    reader->read(this, rev,
+    reader->read(ctx, 1,
         [resolved](LibraryReader::Stores &stores) -> DetailBundle {
             DetailBundle bundle;
             bundle.track = stores.library.trackForPath(resolved.path);
@@ -1706,7 +1840,8 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
             bundle.noLearn = stores.library.trackFlag(bundle.track.path, Database::TrackFlag::NoLearn);
             return bundle;
         },
-        [sendBundle = std::move(sendBundle), sharedReply](Async::Result<DetailBundle> res) mutable {
+        [ctx, sendBundle = std::move(sendBundle), sharedReply](Async::Result<DetailBundle> res) mutable {
+            ctx->deleteLater();
             if (!res.ok() || !res.value) {
                 if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Track details failed") : res.error.message));
                 return;
@@ -2352,6 +2487,36 @@ QJsonObject RuntimeIpcV2::handleQueueCollapsePlayNext()
     };
 }
 
+QJsonObject RuntimeIpcV2::handleQueueSetAutoplay(const QJsonObject &args)
+{
+    if (!args.value(QStringLiteral("enabled")).isBool()) {
+        return makeError(QStringLiteral("queue-set-autoplay needs boolean \"enabled\""),
+                         QStringLiteral("invalid-request"));
+    }
+    m_core.setQueueAutoplay(args.value(QStringLiteral("enabled")).toBool());
+    return {
+        {QStringLiteral("enabled"), m_core.queueAutoplay()},
+        {QStringLiteral("status"), m_core.ipcStatus()},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleQueueSetLiveMirror(const QJsonObject &args)
+{
+    if (m_core.m_queueSession == nullptr) {
+        return makeError(QStringLiteral("Queue session is unavailable"));
+    }
+    if (!args.value(QStringLiteral("enabled")).isBool()) {
+        return makeError(QStringLiteral("queue-set-live-mirror needs boolean \"enabled\""),
+                         QStringLiteral("invalid-request"));
+    }
+    const bool enabled = args.value(QStringLiteral("enabled")).toBool();
+    m_core.m_queueSession->setPlaylistSyncMode(enabled ? PlaylistSyncMode::LiveMirror : PlaylistSyncMode::Staged);
+    return {
+        {QStringLiteral("enabled"), m_core.m_queueSession->playlistSyncMode() == PlaylistSyncMode::LiveMirror},
+        {QStringLiteral("status"), m_core.ipcStatus()},
+    };
+}
+
 QJsonObject RuntimeIpcV2::handleStopAfterSet(const QJsonObject &args)
 {
     const QString kind = args.value(QStringLiteral("kind")).toString().trimmed().toLower();
@@ -2411,20 +2576,18 @@ QJsonObject RuntimeIpcV2::handlePlaylistsList()
             if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
+        auto *ctx = new QObject(this);
         ensureLibraryReader()->corePlaylists(
-            this, ++m_readerRevision, std::nullopt, /*includeItems=*/true,
-            [this, reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+            ctx, 1, std::nullopt, /*includeItems=*/false,
+            [this, ctx, reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+                ctx->deleteLater();
                 if (!res.ok() || !res.value) {
                     reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlists read failed") : res.error.message));
                     return;
                 }
                 QJsonArray arr;
                 for (const Playlist &pl : res.value->playlists) {
-                    qint64 totalMs = 0;
-                    for (const PlaylistItem &item : res.value->items.value(pl.id)) {
-                        totalMs += std::max<qint64>(0, item.durationMs);
-                    }
-                    arr.append(playlistSummaryToJson(pl, totalMs, /*isCore=*/true));
+                    arr.append(playlistSummaryToJson(pl, 0, /*isCore=*/true));
                 }
                 reply({
                     {QStringLiteral("revision"), static_cast<qint64>(m_playlistsRevision)},
@@ -2472,9 +2635,11 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         const std::optional<QString> targetCore = coreId.isEmpty() ? std::nullopt : std::optional<QString>(coreId);
+        auto *ctx = new QObject(this);
         ensureLibraryReader()->corePlaylists(
-            this, ++m_readerRevision, targetCore, /*includeItems=*/true,
-            [this, id, coreId, offset, limit, reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+            ctx, 1, targetCore, /*includeItems=*/true,
+            [this, ctx, id, coreId, offset, limit, reply = std::move(reply)](Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+                ctx->deleteLater();
                 if (!res.ok() || !res.value) {
                     reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlist read failed") : res.error.message));
                     return;
@@ -2634,9 +2799,11 @@ QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
         if (paths.isEmpty()) {
             submitCreate({});
         } else {
+            auto *ctx = new QObject(this);
             ensureLibraryReader()->localPlaylistCandidates(
-                this, ++m_readerRevision, paths,
-                [submitCreate = std::move(submitCreate)](Async::Result<QVector<Track>> res) mutable {
+                ctx, 1, paths,
+                [ctx, submitCreate = std::move(submitCreate)](Async::Result<QVector<Track>> res) mutable {
+                    ctx->deleteLater();
                     submitCreate(res.ok() && res.value ? *res.value : QVector<Track>{});
                 });
         }
@@ -2816,9 +2983,11 @@ QJsonObject RuntimeIpcV2::handlePlaylistAddItems(const QJsonObject &args)
             if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
+        auto *ctx = new QObject(this);
         ensureLibraryReader()->localPlaylistCandidates(
-            this, ++m_readerRevision, paths,
-            [this, coreId, reply = std::move(reply)](Async::Result<QVector<Track>> res) mutable {
+            ctx, 1, paths,
+            [this, ctx, coreId, reply = std::move(reply)](Async::Result<QVector<Track>> res) mutable {
+                ctx->deleteLater();
                 if (!res.ok() || !res.value || res.value->isEmpty()) {
                     reply(makeError(QStringLiteral("No valid library tracks found for supplied paths")));
                     return;
@@ -3042,10 +3211,12 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         const std::optional<QString> targetCore = coreId.isEmpty() ? std::nullopt : std::optional<QString>(coreId);
+        auto *ctx = new QObject(this);
         ensureLibraryReader()->corePlaylists(
-            this, ++m_readerRevision, targetCore, /*includeItems=*/true,
-            [id, coreId, applyTracks = std::move(applyTracks), reply = std::move(reply)](
+            ctx, 1, targetCore, /*includeItems=*/true,
+            [ctx, id, coreId, applyTracks = std::move(applyTracks), reply = std::move(reply)](
                 Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
+                ctx->deleteLater();
                 if (!res.ok() || !res.value) {
                     reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Playlist read failed") : res.error.message));
                     return;
@@ -3100,26 +3271,168 @@ QJsonObject RuntimeIpcV2::handleQueueSnapshotsList()
     QJsonArray backlogArr;
     QJsonArray radioArr;
     QJsonArray allArr;
+    QSet<QString> seenAutoIds;
+    int ordinal = 1;
+
+    const auto appendEntry = [&](const QJsonObject &snap, const QString &kind, QJsonArray &bucket, bool dedupeById) {
+        if (snap.isEmpty()) return;
+        const QString id = snap.value(QStringLiteral("id")).toString();
+        if (dedupeById && !id.isEmpty()) {
+            if (seenAutoIds.contains(id)) return;
+            seenAutoIds.insert(id);
+        }
+        const QJsonObject entry = normalizeSnapshotEntry(snap, kind, ordinal++);
+        bucket.append(entry);
+        allArr.append(entry);
+    };
+
     for (const auto &v : root.value(QStringLiteral("saved")).toArray()) {
-        const auto n = normalizeSnapshotEntry(v.toObject(), QStringLiteral("saved"));
-        savedArr.append(n);
-        allArr.append(n);
+        appendEntry(v.toObject(), QStringLiteral("saved"), savedArr, /*dedupeById=*/false);
+    }
+    const QJsonObject previous = root.value(QStringLiteral("previous")).toObject();
+    if (!previous.isEmpty()) {
+        const bool isRadio = previous.value(QStringLiteral("source")).toString().trimmed() == QLatin1String("radio");
+        appendEntry(previous, isRadio ? QStringLiteral("radio_backlog") : QStringLiteral("previous"),
+                    isRadio ? radioArr : backlogArr, /*dedupeById=*/true);
     }
     for (const auto &v : root.value(QStringLiteral("backlog")).toArray()) {
-        const auto n = normalizeSnapshotEntry(v.toObject(), QStringLiteral("backlog"));
-        backlogArr.append(n);
-        allArr.append(n);
+        const QJsonObject obj = v.toObject();
+        const bool isRadio = obj.value(QStringLiteral("source")).toString().trimmed() == QLatin1String("radio");
+        appendEntry(obj, isRadio ? QStringLiteral("radio_backlog") : QStringLiteral("backlog"),
+                    isRadio ? radioArr : backlogArr, /*dedupeById=*/true);
+    }
+    for (const auto &v : root.value(QStringLiteral("regular")).toArray()) {
+        appendEntry(v.toObject(), QStringLiteral("regular"), backlogArr, /*dedupeById=*/true);
     }
     for (const auto &v : root.value(QStringLiteral("radioBacklog")).toArray()) {
-        const auto n = normalizeSnapshotEntry(v.toObject(), QStringLiteral("radio_backlog"));
-        radioArr.append(n);
-        allArr.append(n);
+        appendEntry(v.toObject(), QStringLiteral("radio_backlog"), radioArr, /*dedupeById=*/true);
+    }
+    for (const auto &v : root.value(QStringLiteral("radio")).toArray()) {
+        appendEntry(v.toObject(), QStringLiteral("radio"), radioArr, /*dedupeById=*/true);
     }
     return {
         {QStringLiteral("saved"), savedArr},
         {QStringLiteral("backlog"), backlogArr},
         {QStringLiteral("radio_backlog"), radioArr},
         {QStringLiteral("snapshots"), allArr},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleQueueSnapshotTracks(const QJsonObject &args)
+{
+    if (m_core.m_queueSession == nullptr) {
+        return makeError(QStringLiteral("Queue session is unavailable"));
+    }
+    const QString key = args.value(QStringLiteral("key")).toString();
+    if (key.isEmpty()) {
+        return makeError(QStringLiteral("queue-snapshot-tracks requires \"key\""), QStringLiteral("invalid-request"));
+    }
+    const int offset = parseClampedInt(args, QStringLiteral("offset"), 0, 0, 10'000'000);
+    const int limit = parseClampedInt(args, QStringLiteral("limit"), 200, 0, 2000);
+
+    const QJsonObject root = m_core.m_queueSession->loadQueueSnapshotsRoot();
+    QJsonObject found;
+    QString foundKind;
+    int foundOrdinal = 1;
+    int ordinal = 1;
+
+    const auto matchesKey = [&key](const QJsonObject &snap) {
+        if (snap.isEmpty()) return false;
+        return snap.value(QStringLiteral("key")).toString() == key
+            || snap.value(QStringLiteral("id")).toString() == key
+            || compositeSnapshotKey(snap) == key;
+    };
+    const auto inspect = [&](const QJsonObject &snap, const QString &kind) -> bool {
+        if (snap.isEmpty()) return false;
+        const int curOrd = ordinal++;
+        if (matchesKey(snap)) {
+            found = snap;
+            foundKind = kind;
+            foundOrdinal = curOrd;
+            return true;
+        }
+        return false;
+    };
+
+    bool matched = false;
+    for (const auto &v : root.value(QStringLiteral("saved")).toArray()) {
+        if (inspect(v.toObject(), QStringLiteral("saved"))) { matched = true; break; }
+    }
+    if (!matched) {
+        const QJsonObject previous = root.value(QStringLiteral("previous")).toObject();
+        if (!previous.isEmpty()) {
+            const bool isRadio = previous.value(QStringLiteral("source")).toString().trimmed() == QLatin1String("radio");
+            matched = inspect(previous, isRadio ? QStringLiteral("radio_backlog") : QStringLiteral("previous"));
+        }
+    }
+    if (!matched) {
+        for (const auto &v : root.value(QStringLiteral("backlog")).toArray()) {
+            const QJsonObject obj = v.toObject();
+            const bool isRadio = obj.value(QStringLiteral("source")).toString().trimmed() == QLatin1String("radio");
+            if (inspect(obj, isRadio ? QStringLiteral("radio_backlog") : QStringLiteral("backlog"))) {
+                matched = true;
+                break;
+            }
+        }
+    }
+    if (!matched) {
+        for (const auto &v : root.value(QStringLiteral("regular")).toArray()) {
+            if (inspect(v.toObject(), QStringLiteral("regular"))) { matched = true; break; }
+        }
+    }
+    if (!matched) {
+        for (const auto &v : root.value(QStringLiteral("radioBacklog")).toArray()) {
+            if (inspect(v.toObject(), QStringLiteral("radio_backlog"))) { matched = true; break; }
+        }
+    }
+    if (!matched) {
+        for (const auto &v : root.value(QStringLiteral("radio")).toArray()) {
+            if (inspect(v.toObject(), QStringLiteral("radio"))) { matched = true; break; }
+        }
+    }
+    if (!matched) {
+        return makeError(QStringLiteral("Queue snapshot not found"), QStringLiteral("not-found"));
+    }
+
+    const QJsonObject normalized = normalizeSnapshotEntry(found, foundKind, foundOrdinal);
+    const QJsonArray rawTracks = found.value(QStringLiteral("tracks")).toArray();
+    const int total = static_cast<int>(rawTracks.size());
+    const int start = std::min(offset, total);
+    const int end = std::min(total, start + limit);
+
+    QVector<Track> tracks;
+    tracks.reserve(static_cast<qsizetype>(end - start));
+    bool hasExtensionTracks = false;
+    for (int i = start; i < end; ++i) {
+        const QJsonObject obj = rawTracks.at(i).toObject();
+        Track track = QueueSession::snapshotTrackFromJson(obj);
+        if (track.durationMs <= 0 && obj.value(QStringLiteral("durationMs")).isDouble()) {
+            track.durationMs = obj.value(QStringLiteral("durationMs")).toInteger(0);
+        }
+        if (track.hasServiceSource() || isExtensionMedia(track.path)) {
+            hasExtensionTracks = true;
+        }
+        tracks.push_back(std::move(track));
+    }
+    if (hasExtensionTracks) {
+        m_core.hydrateExtensionTracks(tracks);
+    }
+
+    QJsonArray tracksOut;
+    for (int i = 0; i < static_cast<int>(tracks.size()); ++i) {
+        tracksOut.append(serializeTrack(tracks.at(i), start + i));
+    }
+    return {
+        {QStringLiteral("key"), normalized.value(QStringLiteral("key")).toString()},
+        {QStringLiteral("name"), normalized.value(QStringLiteral("name")).toString()},
+        {QStringLiteral("kind"), normalized.value(QStringLiteral("kind")).toString()},
+        {QStringLiteral("saved_at"), normalized.value(QStringLiteral("saved_at"))},
+        {QStringLiteral("current_index"), normalized.value(QStringLiteral("current_index"))},
+        {QStringLiteral("total_count"), total},
+        {QStringLiteral("offset"), start},
+        {QStringLiteral("limit"), limit},
+        {QStringLiteral("has_more"), end < total},
+        {QStringLiteral("tracks"), tracksOut},
     };
 }
 
@@ -3369,10 +3682,11 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
     };
 
     auto *reader = ensureLibraryReader();
-    const Async::Revision rev = ++m_readerRevision;
+    auto *ctx = new QObject(this);
     if (reader->readsLocalCatalogue()) {
-        reader->localDirectory(this, rev, directory,
-            [finishLibrary = std::move(finishLibrary), sharedReply](Async::Result<LibraryReader::DirectoryRows> res) mutable {
+        reader->localDirectory(ctx, 1, directory,
+            [ctx, finishLibrary = std::move(finishLibrary), sharedReply](Async::Result<LibraryReader::DirectoryRows> res) mutable {
+                ctx->deleteLater();
                 if (!res.ok() || !res.value) {
                     if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Directory listing failed") : res.error.message));
                     return;
@@ -3382,7 +3696,7 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
         return {};
     }
 
-    reader->read(this, rev,
+    reader->read(ctx, 1,
         [directory](LibraryReader::Stores &stores) -> LibraryReader::DirectoryRows {
             LibraryReader::DirectoryRows rows;
             rows.directories = stores.library.localLibraryDirectories(directory);
@@ -3394,7 +3708,8 @@ QJsonObject RuntimeIpcV2::handleFilesList(const QJsonObject &args)
             }
             return rows;
         },
-        [finishLibrary = std::move(finishLibrary), sharedReply](Async::Result<LibraryReader::DirectoryRows> res) mutable {
+        [ctx, finishLibrary = std::move(finishLibrary), sharedReply](Async::Result<LibraryReader::DirectoryRows> res) mutable {
+            ctx->deleteLater();
             if (!res.ok() || !res.value) {
                 if (*sharedReply) (*sharedReply)(makeError(res.error.message.isEmpty() ? QStringLiteral("Directory listing failed") : res.error.message));
                 return;
@@ -3450,8 +3765,9 @@ QJsonObject RuntimeIpcV2::handleHistoryList(const QJsonObject &args)
     const bool hasFilter = !filter.isEmpty() || !destId.isEmpty();
     const int fetchLimit = hasFilter ? 10'000 : std::min(10'000, offset + limit);
 
+    auto *ctx = new QObject(this);
     ensureLibraryReader()->read(
-        this, ++m_readerRevision,
+        ctx, 1,
         [fetchLimit, filter, destId, offset, limit, hasFilter](LibraryReader::Stores &stores) -> HistoryResult {
             HistoryResult out;
             out.totalListens = stores.totalListens();
@@ -3479,7 +3795,8 @@ QJsonObject RuntimeIpcV2::handleHistoryList(const QJsonObject &args)
             for (int i = start; i < end; ++i) out.rows.push_back(filtered.at(i));
             return out;
         },
-        [this, offset, limit, reply = std::move(reply)](Async::Result<HistoryResult> res) mutable {
+        [this, ctx, offset, limit, reply = std::move(reply)](Async::Result<HistoryResult> res) mutable {
+            ctx->deleteLater();
             if (!res.ok() || !res.value) {
                 reply(makeError(res.error.message.isEmpty() ? QStringLiteral("History read failed") : res.error.message));
                 return;
@@ -3529,8 +3846,9 @@ QJsonObject RuntimeIpcV2::handleHistoryStats()
         int totalListens = 0;
         QJsonArray destArray;
     };
+    auto *ctx = new QObject(this);
     ensureLibraryReader()->read(
-        this, ++m_readerRevision,
+        ctx, 1,
         [destinations](LibraryReader::Stores &stores) -> StatsOut {
             StatsOut out;
             out.totalListens = stores.totalListens();
@@ -3544,7 +3862,8 @@ QJsonObject RuntimeIpcV2::handleHistoryStats()
             }
             return out;
         },
-        [reply = std::move(reply)](Async::Result<StatsOut> res) mutable {
+        [ctx, reply = std::move(reply)](Async::Result<StatsOut> res) mutable {
+            ctx->deleteLater();
             if (!res.ok() || !res.value) {
                 reply(makeError(res.error.message.isEmpty() ? QStringLiteral("History stats failed") : res.error.message));
                 return;
@@ -3569,8 +3888,9 @@ QJsonObject RuntimeIpcV2::handleScrobblersStatus()
     const ScrobbleDestinationSet destinations = m_core.scrobbleDestinations();
     const AppCore::BackfillStatus bf = m_core.backfillStatus();
 
+    auto *ctx = new QObject(this);
     ensureLibraryReader()->read(
-        this, ++m_readerRevision,
+        ctx, 1,
         [destinations](LibraryReader::Stores &stores) -> QJsonArray {
             QJsonArray arr;
             for (const ScrobbleDestination &d : destinations.items) {
@@ -3588,7 +3908,8 @@ QJsonObject RuntimeIpcV2::handleScrobblersStatus()
             }
             return arr;
         },
-        [offline, bf, reply = std::move(reply)](Async::Result<QJsonArray> res) mutable {
+        [ctx, offline, bf, reply = std::move(reply)](Async::Result<QJsonArray> res) mutable {
+            ctx->deleteLater();
             if (!res.ok() || !res.value) {
                 reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Scrobblers status failed") : res.error.message));
                 return;
@@ -3687,9 +4008,11 @@ QJsonObject RuntimeIpcV2::handleRateAlbum(const QJsonObject &args)
         q.page = LibraryReader::CatalogueQuery::Page::Albums;
         q.artist = albumArtist;
         q.showPlaceholders = false;
+        auto *ctx = new QObject(this);
         ensureLibraryReader()->localCatalogue(
-            this, ++m_readerRevision, std::move(q),
-            [albumTitle, submitRelease = std::move(submitRelease)](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+            ctx, 1, std::move(q),
+            [ctx, albumTitle, submitRelease = std::move(submitRelease)](Async::Result<LibraryReader::CatalogueRows> res) mutable {
+                ctx->deleteLater();
                 QString matchedRelease;
                 if (res.ok() && res.value) {
                     for (const Album &a : res.value->albums) {
@@ -3751,10 +4074,12 @@ QJsonObject RuntimeIpcV2::handleTrackFlagsGet(const QJsonObject &args)
         tracks.push_back(std::move(t));
     }
 
+    auto *ctx = new QObject(this);
     ensureLibraryReader()->trackFlags(
-        this, ++m_readerRevision, std::move(tracks),
-        [requestedPaths = std::move(requestedPaths), reply = std::move(reply)](
+        ctx, 1, std::move(tracks),
+        [ctx, requestedPaths = std::move(requestedPaths), reply = std::move(reply)](
             Async::Result<LibraryReader::TrackFlagBatch> res) mutable {
+            ctx->deleteLater();
             if (!res.ok() || !res.value) {
                 reply(makeError(res.error.message.isEmpty() ? QStringLiteral("Track flags lookup failed") : res.error.message));
                 return;
@@ -3841,6 +4166,7 @@ void RuntimeIpcV2::onClientDisconnected(quint64 clientId)
     }
     for (const QUuid &routeId : toClose) {
         m_catalogueRoutes.remove(routeId);
+        m_closedCatalogueErrors.remove(routeId);
         if (m_core.m_extensions != nullptr) {
             m_core.m_extensions->closeCatalogueRoute(routeId);
         }
@@ -3851,6 +4177,7 @@ void RuntimeIpcV2::closeAllCatalogueRoutes()
 {
     const auto routes = m_catalogueRoutes.keys();
     m_catalogueRoutes.clear();
+    m_closedCatalogueErrors.clear();
     if (m_core.m_extensions != nullptr) {
         for (const QUuid &routeId : routes) {
             m_core.m_extensions->closeCatalogueRoute(routeId);
@@ -3858,23 +4185,75 @@ void RuntimeIpcV2::closeAllCatalogueRoutes()
     }
 }
 
+QJsonObject RuntimeIpcV2::closedCatalogueRouteError(const QUuid &routeId)
+{
+    if (!routeId.isNull()) {
+        if (const auto errIt = m_closedCatalogueErrors.find(routeId); errIt != m_closedCatalogueErrors.end()) {
+            const Async::Error err = errIt.value();
+            m_closedCatalogueErrors.erase(errIt);
+            QJsonObject out = makeError(
+                err.message.isEmpty() ? QStringLiteral("Catalogue route closed") : err.message,
+                err.code.isEmpty() ? QStringLiteral("route_invalidated") : err.code);
+            out.insert(QStringLiteral("route_closed"), true);
+            return out;
+        }
+    }
+    QJsonObject out = makeError(QStringLiteral("Unknown catalogue route"), QStringLiteral("not-found"));
+    out.insert(QStringLiteral("route_closed"), true);
+    return out;
+}
+
 void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
 {
     auto it = m_catalogueRoutes.find(update.route);
     if (it == m_catalogueRoutes.end()) return;
-    CatalogueRouteState &route = it.value();
+
+    const auto evictRoute = [&](const QString &message, const QString &code) {
+        if (update.route == m_openingCatalogueRoute) {
+            Async::Error err;
+            err.message = message;
+            err.code = code;
+            m_openingCatalogueError = std::move(err);
+        }
+        auto pending = std::exchange(it.value().pending, {});
+        m_catalogueRoutes.erase(it);
+        if (m_core.m_extensions != nullptr && m_core.m_extensions->hasCatalogueRoute(update.route)) {
+            m_core.m_extensions->closeCatalogueRoute(update.route);
+        }
+        QJsonObject errObj = makeError(message, code);
+        errObj.insert(QStringLiteral("route_closed"), true);
+        if (!pending.isEmpty()) {
+            for (auto &p : pending) {
+                if (p.reply) p.reply(errObj);
+            }
+        } else if (update.route != m_openingCatalogueRoute) {
+            if (m_closedCatalogueErrors.size() >= 32) m_closedCatalogueErrors.clear();
+            Async::Error remembered;
+            remembered.message = message;
+            remembered.code = code;
+            m_closedCatalogueErrors.insert(update.route, std::move(remembered));
+        }
+    };
 
     if (update.serial == 0) {
-        route.lastSession.reset();
-        route.lastPageResult.reset();
-        route.lastDetailResult.reset();
-        route.cachedInitialUpdate.reset();
-        auto pending = std::exchange(route.pending, {});
-        for (auto &p : pending) {
-            if (p.reply) p.reply(makeError(QStringLiteral("Catalogue route invalidated"), QStringLiteral("route-invalidated")));
-        }
+        evictRoute(QStringLiteral("Catalogue route invalidated"), QStringLiteral("route_invalidated"));
         return;
     }
+
+    if (!update.reply.ok() || !update.reply.value) {
+        const QString msg = update.reply.error.message.isEmpty()
+            ? QStringLiteral("Catalogue query failed")
+            : update.reply.error.message;
+        const QString code = update.reply.error.code;
+        const bool hostDropped = (m_core.m_extensions == nullptr)
+            || !m_core.m_extensions->hasCatalogueRoute(update.route);
+        if (hostDropped || isFatalCatalogueErrorCode(code)) {
+            evictRoute(msg, code);
+            return;
+        }
+    }
+
+    CatalogueRouteState &route = it.value();
 
     if (update.reply.ok() && update.reply.value) {
         route.lastSession = update.reply.value->session;
@@ -3925,7 +4304,24 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueOpen(const QJsonObject &args)
     state.initialSerial = 1;
     m_catalogueRoutes.insert(routeId, std::move(state));
 
+    m_openingCatalogueRoute = routeId;
+    m_openingCatalogueError.reset();
+    const auto resetOpening = qScopeGuard([this] {
+        m_openingCatalogueRoute = {};
+        m_openingCatalogueError.reset();
+    });
     m_core.m_extensions->openCatalogueRoute(routeId, 1, extensionId, destination);
+    if (!m_core.m_extensions->hasCatalogueRoute(routeId) || !m_catalogueRoutes.contains(routeId)) {
+        m_catalogueRoutes.remove(routeId);
+        m_closedCatalogueErrors.remove(routeId);
+        const QString msg = (m_openingCatalogueError && !m_openingCatalogueError->message.isEmpty())
+            ? m_openingCatalogueError->message
+            : QStringLiteral("Catalogue route could not be opened");
+        const QString code = (m_openingCatalogueError && !m_openingCatalogueError->code.isEmpty())
+            ? m_openingCatalogueError->code
+            : QStringLiteral("extension_unavailable");
+        return makeError(msg, code);
+    }
     return {
         {QStringLiteral("route_id"), routeId.toString(QUuid::WithoutBraces)},
         {QStringLiteral("serial"), 1},
@@ -3940,7 +4336,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueBrowse(const QJsonObject &args
     const QUuid routeId = QUuid::fromString(args.value(QStringLiteral("route_id")).toString());
     auto it = m_catalogueRoutes.find(routeId);
     if (routeId.isNull() || it == m_catalogueRoutes.end()) {
-        return makeError(QStringLiteral("Unknown catalogue route"), QStringLiteral("not-found"));
+        return closedCatalogueRouteError(routeId);
     }
     CatalogueRouteState &route = it.value();
     const QString destination = args.contains(QStringLiteral("destination"))
@@ -3994,7 +4390,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueSearch(const QJsonObject &args
     const QUuid routeId = QUuid::fromString(args.value(QStringLiteral("route_id")).toString());
     auto it = m_catalogueRoutes.find(routeId);
     if (routeId.isNull() || it == m_catalogueRoutes.end()) {
-        return makeError(QStringLiteral("Unknown catalogue route"), QStringLiteral("not-found"));
+        return closedCatalogueRouteError(routeId);
     }
     const QString query = args.value(QStringLiteral("query")).toString();
     const QString cursorStr = args.value(QStringLiteral("cursor")).toString().trimmed();
@@ -4021,7 +4417,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDetail(const QJsonObject &args
     const QUuid routeId = QUuid::fromString(args.value(QStringLiteral("route_id")).toString());
     auto it = m_catalogueRoutes.find(routeId);
     if (routeId.isNull() || it == m_catalogueRoutes.end()) {
-        return makeError(QStringLiteral("Unknown catalogue route"), QStringLiteral("not-found"));
+        return closedCatalogueRouteError(routeId);
     }
     const QString service = args.value(QStringLiteral("service")).toString();
     const QString item = args.value(QStringLiteral("item")).toString();
@@ -4065,6 +4461,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueClose(const QJsonObject &args)
         m_core.m_extensions->closeCatalogueDetail(routeId);
     } else {
         m_catalogueRoutes.remove(routeId);
+        m_closedCatalogueErrors.remove(routeId);
         m_core.m_extensions->closeCatalogueRoute(routeId);
     }
     return {
@@ -4078,7 +4475,10 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueAction(const QJsonObject &args
 {
     const QUuid routeId = QUuid::fromString(args.value(QStringLiteral("route_id")).toString());
     auto it = m_catalogueRoutes.find(routeId);
-    if (routeId.isNull() || it == m_catalogueRoutes.end() || !it->lastSession) {
+    if (routeId.isNull() || it == m_catalogueRoutes.end()) {
+        return closedCatalogueRouteError(routeId);
+    }
+    if (!it->lastSession) {
         return makeError(QStringLiteral("Catalogue route has no active session"), QStringLiteral("not-found"));
     }
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -4113,7 +4513,10 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDirectAction(const QJsonObject
 {
     const QUuid routeId = QUuid::fromString(args.value(QStringLiteral("route_id")).toString());
     auto it = m_catalogueRoutes.find(routeId);
-    if (routeId.isNull() || it == m_catalogueRoutes.end() || !it->lastSession) {
+    if (routeId.isNull() || it == m_catalogueRoutes.end()) {
+        return closedCatalogueRouteError(routeId);
+    }
+    if (!it->lastSession) {
         return makeError(QStringLiteral("Catalogue route has no active session"), QStringLiteral("not-found"));
     }
     const QString action = args.value(QStringLiteral("action")).toString().trimmed();

@@ -163,6 +163,9 @@ public:
         std::function<void(muzaiten::domain::CoreResult<muzaiten::domain::PortableImportOutcome>)> reply);
     IpcServer           *ipc() const;
     void onCoreCatalogueBound();
+    void notifyCoreCatalogueChanged();
+    void notifyCoreRatingsChanged();
+    void notifyCorePlaylistsChanged();
     bool isHeadlessRuntime() const;
     void markStartupComplete() { m_startupComplete.store(true, std::memory_order_release); }
     void completeShutdownReplies(bool clean);

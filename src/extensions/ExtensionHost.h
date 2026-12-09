@@ -151,6 +151,7 @@ public:
                                      ExtensionCatalogue::ActionReply reply);
     void closeCatalogueDetail(QUuid route);
     void closeCatalogueRoute(QUuid route);
+    bool hasCatalogueRoute(QUuid route) const;
     ExtensionCatalogue::Cursor forkCatalogueCursor(QObject &newOwner, QUuid fromRoute, bool detail,
                                                    ExtensionCatalogue::Cursor cursor);
     ExtensionCatalogue::Cursor seedDetailContinuationCursor(QObject &newOwner,

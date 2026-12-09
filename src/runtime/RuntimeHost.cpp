@@ -1385,18 +1385,21 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
             if (pair) {
                 auto *owner = new DomainCoordinator(*pair, DomainOpen::ExistingPair, ready);
                 owner->setParent(&core);
-                owner->observeCatalogueChanges(&core, [receiver] {
+                owner->observeCatalogueChanges(&core, [&core, receiver] {
+                    core.notifyCoreCatalogueChanged();
                     if (receiver) QMetaObject::invokeMethod(receiver, [receiver] {
                         if (receiver) emit receiver->localCatalogueChanged();
                     }, Qt::QueuedConnection);
                 });
-                owner->observeRatingChanges(&core, [receiver] {
+                owner->observeRatingChanges(&core, [&core, receiver] {
+                    core.notifyCoreRatingsChanged();
                     if (receiver) QMetaObject::invokeMethod(receiver, [receiver] {
                         if (receiver) emit receiver->coreRatingsChanged();
                     }, Qt::QueuedConnection);
                 });
-                owner->observePlaylistChanges(&core, [receiver, session = core.queueSession()] {
+                owner->observePlaylistChanges(&core, [&core, receiver, session = core.queueSession()] {
                     if (session) session->bumpPlaylistRevision();
+                    else core.notifyCorePlaylistsChanged();
                     if (receiver) QMetaObject::invokeMethod(receiver, [receiver] {
                         if (receiver) emit receiver->playlistsChanged();
                     }, Qt::QueuedConnection);

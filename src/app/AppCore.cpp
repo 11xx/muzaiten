@@ -1500,6 +1500,27 @@ void AppCore::onCoreCatalogueBound()
     }
 }
 
+void AppCore::notifyCoreCatalogueChanged()
+{
+    if (m_runtimeIpcV2 != nullptr) {
+        m_runtimeIpcV2->notifyLibraryChanged();
+    }
+}
+
+void AppCore::notifyCoreRatingsChanged()
+{
+    if (m_runtimeIpcV2 != nullptr) {
+        m_runtimeIpcV2->notifyCoreRatingsChanged();
+    }
+}
+
+void AppCore::notifyCorePlaylistsChanged()
+{
+    if (m_runtimeIpcV2 != nullptr) {
+        m_runtimeIpcV2->notifyPlaylistsChanged();
+    }
+}
+
 QString AppCore::ipcStoreGeneration() const
 {
     if (m_selectedHistory) {
@@ -3600,6 +3621,7 @@ QJsonObject AppCore::ipcStatus() const
             {QStringLiteral("live_mirror"), m_queueSession->playlistSyncMode() == PlaylistSyncMode::LiveMirror},
         });
     }
+    status.insert(QStringLiteral("autoplay"), m_queueAutoplay);
     const QString artKey = m_runtimeIpcV2 != nullptr
         ? m_runtimeIpcV2->currentArtworkKey()
         : (m_player != nullptr ? RuntimeIpcV2::artworkKeyForTrack(m_player->currentTrack()) : QString{});

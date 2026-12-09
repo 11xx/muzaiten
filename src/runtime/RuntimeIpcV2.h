@@ -59,6 +59,7 @@ public:
                                         const QString &effectiveActor, quint64 effectiveCommandId);
 
     void notifyRatingChanged(const QString &path, int effectiveRating, const QString &recordingSubject = {});
+    void notifyCoreRatingsChanged();
     void notifyLibraryChanged();
     void notifyPlaylistsChanged();
 
@@ -145,6 +146,7 @@ private:
     void onCatalogueUpdated(const ExtensionCatalogue::Update &update);
     void onClientDisconnected(quint64 clientId);
     void closeAllCatalogueRoutes();
+    QJsonObject closedCatalogueRouteError(const QUuid &routeId);
 
     void publishDomainEvent(const QString &domain, const QStringList &changedKeys,
                             const QJsonObject &extra = {});
@@ -170,6 +172,8 @@ private:
     QJsonObject handleQueuePlayNext(const QJsonObject &args, const QString &effectiveActor);
     QJsonObject handleQueueDeduplicate(const QString &effectiveActor);
     QJsonObject handleQueueCollapsePlayNext();
+    QJsonObject handleQueueSetAutoplay(const QJsonObject &args);
+    QJsonObject handleQueueSetLiveMirror(const QJsonObject &args);
     QJsonObject handleStopAfterSet(const QJsonObject &args);
     QJsonObject handleShufflePercent(const QJsonObject &args);
 
@@ -183,6 +187,7 @@ private:
     QJsonObject handlePlaylistReorderItems(const QJsonObject &args);
     QJsonObject handlePlaylistPlayOrEnqueue(const QJsonObject &args, bool play, const QString &effectiveActor);
     QJsonObject handleQueueSnapshotsList();
+    QJsonObject handleQueueSnapshotTracks(const QJsonObject &args);
     QJsonObject handleQueueSnapshotRestore(const QJsonObject &args);
     QJsonObject handleQueueSnapshotSaveAs(const QJsonObject &args);
     QJsonObject handleQueueSnapshotsRemove(const QJsonObject &args);
@@ -221,12 +226,10 @@ private:
 
     AppCore &m_core;
     bool m_signalsWired = false;
-    bool m_coreSignalsWired = false;
     bool m_shuttingDown = false;
 
     // Headless LibraryReader (lazy).
     LibraryReader *m_libraryReader = nullptr;
-    Async::Revision m_readerRevision = 0;
     quint64 m_libraryRevision = 1;
     quint64 m_playlistsRevision = 1;
 
@@ -261,4 +264,7 @@ private:
 
     // Per-client open extension catalogue routes.
     QHash<QUuid, CatalogueRouteState> m_catalogueRoutes;
+    QUuid m_openingCatalogueRoute;
+    std::optional<Async::Error> m_openingCatalogueError;
+    QHash<QUuid, Async::Error> m_closedCatalogueErrors;
 };
