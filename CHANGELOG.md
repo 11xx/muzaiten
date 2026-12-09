@@ -197,14 +197,18 @@
 
 - Added the coexisting, Qt-free C11 `muzaiten-umber` desktop client target
   (`MUZAITEN_BUILD_UMBER=ON` by default, enforced Qt-free at configure time),
-  combining Umber GPU rendering (fast CPU startup with async Vulkan handoff),
-  Gishur layout, SDL3, and integrated `libumber_studio` (`F12` live Studio and
-  Inspector panel, `Ctrl+B` OKLCH layout boxes, and `F9` node-anchored spatial
-  pins). Supports strictly declarative 2-space-indented `.layout` files under
-  `$XDG_CONFIG_HOME/muzaiten/layouts/`, Mahaf-style `[section]` `.skin` themes
-  under `$XDG_CONFIG_HOME/muzaiten/skins/`, hash-aware Config-vs-State
-  separation (`$XDG_STATE_HOME/muzaiten/umber/{session.state,workspace.state}`
-  so hand-edited `.layout` files take precedence immediately while keeping
+  combining Umber GPU rendering (fast CPU startup with async Vulkan handoff and
+  CJK fallback typography), Gishur layout, SDL3, an optional `sd-bus`
+  StatusNotifierItem/DBusMenu system tray (close-to-tray when a tray host is
+  active, `--no-tray` opt-out, and clean shutdown of auto-spawned runtimes on
+  quit), and build-gated `libumber_studio` dev tools (`MUZAITEN_UMBER_DEV_TOOLS`,
+  enabling `F12` live Studio and Inspector panel, `Ctrl+B` OKLCH layout boxes,
+  and `F9` node-anchored spatial pins). Supports strictly declarative
+  2-space-indented `.layout` files under `$XDG_CONFIG_HOME/muzaiten/layouts/`,
+  Mahaf-style `[section]` `.skin` themes under
+  `$XDG_CONFIG_HOME/muzaiten/skins/`, hash-aware Config-vs-State separation
+  (`$XDG_STATE_HOME/muzaiten/umber/{session.state,workspace.state}` so
+  hand-edited `.layout` files take precedence immediately while keeping
   `$XDG_CONFIG_HOME/muzaiten/` untouched by ordinary GUI edits), extension-driven
   lossless JPEG XL (`libjxl`, distance `0`) and PNG capture (defaulting `F9`
   pin captures to lossless `.jxl`), automatic detached sibling `muzaiten-runtime`
@@ -216,18 +220,19 @@
 
 - Formalized the `muzaiten-runtime` IPC v2 surface (`protocol_version: 2`, 2 MiB
   default outbound/reply buffer caps, 11 advertised `v2_capabilities`, and 11
-  push-event `subscribe` domains) hosting headless `LibraryReader`, resident
-  `SearchWorker`, and headless `ArtworkCache` inside `AppCore`. Adds v2 RPC
-  families for Library browsing and scans, resident 98k+ Search (`search-query`
-  with UTF-8 byte highlight spans and `timing_us` telemetry), content-addressed
-  local (`$XDG_CACHE_HOME/muzaiten/artwork-files/`) and inline `base64` Artwork
-  resolution, Queue and transport extras (`queue-play-next`,
-  `queue-deduplicate`, `queue-collapse-play-next`, `stop-after-set`,
-  `shuffle-percent`), Playlists and auto-saved Queue Snapshots, Files
-  (`files-roots`, `files-list`, `files-import-directory`), History and
-  Scrobblers, Path/Album Ratings and Track Flags, Extensions Catalogue
-  navigation and actions, Radio status/control, and 60 fps `status.timebase`
-  playback interpolation.
+  push-event `subscribe` domains) hosting headless `LibraryReader` (zero-copy
+  sliced Core-generation browsing), resident `SearchWorker`, and headless
+  `ArtworkCache` inside `AppCore`. Adds v2 RPC families for Library browsing and
+  scans, resident 98k+ Search (`search-query` with UTF-8 byte highlight spans
+  and `timing_us` telemetry), content-addressed local
+  (`$XDG_CACHE_HOME/muzaiten/artwork-files/`) and inline `base64` Artwork
+  resolution, Queue and transport extras (`queue-play-next`, `queue-deduplicate`,
+  `queue-collapse-play-next`, `queue-set-autoplay`, `queue-set-live-mirror`,
+  `stop-after-set`, `shuffle-percent`), Playlists and auto-saved Queue Snapshots
+  (including `queue-snapshot-tracks`), Files (`files-roots`, `files-list`,
+  `files-import-directory`), History and Scrobblers, Path/Album Ratings and
+  Track Flags, Extensions Catalogue navigation and actions, Radio
+  status/control, and 60 fps `status.timebase` playback interpolation.
 
 - Added `RecoveryFolder` companion `ui-config/` snapshots and verified restore:
   each verified recovery checkpoint publishes a `manifest.json`

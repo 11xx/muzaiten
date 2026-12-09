@@ -9,12 +9,13 @@ Both desktop clients coexist in the same installation and operate on the same XD
 `muzaiten-umber` is enabled by default in CMake (`-DMUZAITEN_BUILD_UMBER=ON`) and checked at configure time to link zero Qt libraries. Building it requires:
 
 - `gishur`
-- `umber`, `libumber_studio`, `libumber_inspector`, and `libumber_autopsy`
+- `umber` (plus `libumber_studio`, `libumber_inspector`, and `libumber_autopsy` when `-DMUZAITEN_UMBER_DEV_TOOLS=ON`)
 - `sdl3`
 - `freetype2` and `harfbuzz`
 - `libpng`, `libjxl`, and `libjxl_threads`
+- Optional: `libsystemd` (`sd-bus` StatusNotifierItem + DBusMenu system tray) and `fontconfig` (CJK fallback font discovery alongside standard Noto Sans CJK paths)
 
-`make install` installs `muzaiten-umber` alongside `muzaiten`, `muzaiten-desktop`, and `muzaiten-runtime`. To omit it from a build, configure with `-DMUZAITEN_BUILD_UMBER=OFF`.
+`make install` installs `muzaiten-umber` alongside `muzaiten`, `muzaiten-desktop`, and `muzaiten-runtime`. Configure with `-DMUZAITEN_UMBER_DEV_TOOLS=OFF` for release packaging without Umber Studio, Inspector, or Spatial Pins, or `-DMUZAITEN_BUILD_UMBER=OFF` to omit `muzaiten-umber` entirely.
 
 ## Launching and runtime attachment
 
@@ -27,7 +28,14 @@ Both desktop clients coexist in the same installation and operate on the same XD
 5. `[paths]` entries in `<config>/muzaiten.conf`
 6. Standard XDG directories (`$XDG_DATA_HOME/muzaiten`, `$XDG_STATE_HOME/muzaiten`, `$XDG_CACHE_HOME/muzaiten`, `$XDG_CONFIG_HOME/muzaiten`)
 
-From the resolved state directory, `muzaiten-umber` computes the profile's `AF_UNIX` runtime socket (`$XDG_RUNTIME_DIR/muzaiten-<sha1[0..8]>.sock`). When no runtime is listening on that socket (and neither `--no-start-runtime` nor an explicit `--socket` path is set), `muzaiten-umber` automatically spawns a detached sibling `muzaiten-runtime` located next to its own executable (falling back to `PATH`), waits for readiness, and attaches. Closing `muzaiten-umber` detaches cleanly without stopping `muzaiten-runtime`.
+From the resolved state directory, `muzaiten-umber` computes the profile's `AF_UNIX` runtime socket (`$XDG_RUNTIME_DIR/muzaiten-<sha1[0..8]>.sock`). When no runtime is listening on that socket (and neither `--no-start-runtime` nor an explicit `--socket` path is set), `muzaiten-umber` automatically spawns a detached sibling `muzaiten-runtime` located next to its own executable (falling back to `PATH`), waits for readiness, and attaches.
+
+### System tray and shutdown lifecycle
+
+When built with `libsystemd` and a StatusNotifierHost is active on the session D-Bus (and `--no-tray` is not passed), `muzaiten-umber` registers an `org.kde.StatusNotifierItem` icon with a `com.canonical.dbusmenu` context menu (Show/Hide, Play/Pause, Next, Previous, Stop, Quit, and Detach UI when attached to a pre-existing runtime; wheel scroll over the icon adjusts volume):
+
+- **Closing the window** hides `muzaiten-umber` to the system tray while playback continues and the hidden client sleeps without redrawing; if no tray host is active or `--no-tray` is set, closing the window performs a clean quit instead.
+- **Quitting (`Ctrl+Q`, tray `Quit`, `SIGTERM`/`SIGINT`, or closing without a tray)** saves session state and cleanly shuts down `muzaiten-runtime` (`runtime-shutdown`) if `muzaiten-umber` auto-spawned it (or when explicitly choosing tray `Quit`). Choosing tray `Detach UI` when attached to an externally started runtime exits the UI while leaving that runtime running.
 
 ```sh
 # Launch against the default profile (auto-spawns muzaiten-runtime if needed)
@@ -52,6 +60,7 @@ muzaiten-umber --demo-fixture
 | `--data-dir`, `--state-dir`, `--cache-dir`, `--config-dir <dir>` | Override an individual profile directory |
 | `--dev-state` | Use `<cwd>/dev-state` as the combined profile root |
 | `--no-start-runtime` | Do not auto-spawn sibling `muzaiten-runtime` when no socket is listening |
+| `--no-tray` | Disable the StatusNotifierItem system tray icon (window close quits directly) |
 | `--demo-fixture` | Run offline against the built-in Classic demo dataset |
 | `--backend auto\|cpu\|vulkan` | Presentation backend (default: `auto`, fast CPU Frame 0 with async Vulkan handoff) |
 | `--wait-vulkan` | In `auto` mode, wait for Vulkan handoff before completing an offscreen capture |
@@ -228,18 +237,19 @@ scroll stop 0.30
 | `Ctrl+Shift+A` | Open or close Extensions / Auth sheet |
 | `Ctrl+Shift+T` | Toggle Light / Dark theme |
 | `Esc` | Close active popup, menu, or modal sheet |
-| `F12` | Toggle Umber Studio panel |
-| `F9` | Toggle node-anchored Spatial Pin mode |
+| `Ctrl+Q` | Clean quit (stops an auto-spawned runtime) |
+| `F12` | Toggle Umber Studio panel (when built with `MUZAITEN_UMBER_DEV_TOOLS=ON`) |
+| `F9` | Toggle Spatial Pins visibility and arming (when built with `MUZAITEN_UMBER_DEV_TOOLS=ON`) |
 | `Ctrl+B` | Toggle persistent OKLCH Gishur layout boxes (when Studio is open) |
 
 ## Umber Studio, Inspector, and Spatial Pins
 
-`muzaiten-umber` links `libumber_studio`, `libumber_inspector`, and `libumber_autopsy` directly so live layout inspection, theme tweaking, and visual bug reporting work inside the running client:
+When built with `-DMUZAITEN_UMBER_DEV_TOOLS=ON` (the default for local development builds; set `OFF` for release packaging), `muzaiten-umber` links `libumber_studio`, `libumber_inspector`, and `libumber_autopsy` directly so live layout inspection, theme tweaking, and visual bug reporting work inside the running client:
 
 - **Umber Studio (`F12` or `--studio`):** opens a docked, floating, or popped-out OS Studio window with four tabs (`Element`, `Theme`, `Layout`, `Inspector`, selectable via `--studio-tab`). Studio supports picking any Gishur element with breadcrumb trails, live color overrides with undo/compare, layout toggles, frame-size presets (`Full`, `1440x900`, `1280x800`, `1024x640`, `412x892`), and on-demand UMBF captures written to `$XDG_CACHE_HOME/muzaiten/umber/studio-capture-NNN.umbf`.
 - **Layout boxes (`Ctrl+B` or `--studio-boxes`):** renders persistent OKLCH color-coded Gishur layout boxes over the live workspace.
 - **Umber Inspector (`--inspector` or Studio's `Inspector` tab):** overlays draw boxes, lenses, GPU/CPU heatmaps, frame totals, and event counters over the rendered frame.
-- **Spatial Pins (`F9`):** arms node-anchored pin mode. Clicking any element drops a pin anchored to its Gishur node and opens an inline wrapped note card (`Enter` saves, `Shift+Enter` inserts a newline, `Ctrl+V` pastes clipboard text, `Esc` closes). Pins are saved to `$XDG_STATE_HOME/muzaiten/umber/pins.json` (or `--pins <path.json>`), and each pin captures a clean pre-overlay lossless image (`pin-NN.jxl`) paired with a self-contained UMBF archive (`pin-NN.umbf`) in the same directory.
+- **Spatial Pins (`F9`):** toggles pin visibility and arms node-anchored pin mode (pressing `F9` again hides all pin overlays and disarms). Clicking any element drops a pin anchored to its Gishur node and opens an inline wrapped note card (`Enter` saves, `Shift+Enter` inserts a newline, `Ctrl+V` pastes clipboard text, `Esc` closes) that captures keyboard and pointer input while open. Pins are saved to `$XDG_STATE_HOME/muzaiten/umber/pins.json` (or `--pins <path.json>`), and each pin captures a clean pre-overlay lossless image (`pin-NN.jxl`) paired with a self-contained UMBF archive (`pin-NN.umbf`) in the same directory.
 
 ## Lossless JXL and PNG capture
 
@@ -284,8 +294,8 @@ Clients subscribe to push deltas across 11 domains via `subscribe`:
 | Library | `library-artists`, `library-albums`, `library-tracks`, `library-track-details`, `library-roots-list`, `library-scan-start`, `library-scan-status`, `library-scan-cancel` |
 | Search | `search-query`, `search`, `search-status`, `search-rebuild` |
 | Artwork | `artwork-resolve`, `artwork-cache-status`, `artwork-cache-set-budget` |
-| Queue & transport extras | `queue-play-next`, `queue-deduplicate`, `queue-collapse-play-next`, `stop-after-set`, `shuffle-percent` (alongside v1 transport, `queue`, `queue-slice`, `repeat`, `shuffle`, `undo`/`redo`) |
-| Playlists & queue snapshots | `playlists-list`, `playlist-tracks`, `playlist-create`, `playlist-rename`, `playlist-delete`, `playlist-add-items`, `playlist-remove-items`, `playlist-reorder-items`, `playlist-play`, `playlist-enqueue`, `queue-snapshots-list`, `queue-snapshot-restore`, `queue-snapshot-save-as`, `queue-snapshots-remove` |
+| Queue & transport extras | `queue-play-next`, `queue-deduplicate`, `queue-collapse-play-next`, `queue-set-autoplay`, `queue-set-live-mirror`, `stop-after-set`, `shuffle-percent` (alongside v1 transport, `queue`, `queue-slice`, `repeat`, `shuffle`, `undo`/`redo`) |
+| Playlists & queue snapshots | `playlists-list`, `playlist-tracks`, `playlist-create`, `playlist-rename`, `playlist-delete`, `playlist-add-items`, `playlist-remove-items`, `playlist-reorder-items`, `playlist-play`, `playlist-enqueue`, `queue-snapshots-list`, `queue-snapshot-tracks`, `queue-snapshot-restore`, `queue-snapshot-save-as`, `queue-snapshots-remove` |
 | Files | `files-roots`, `files-list`, `files-import-directory` |
 | History & scrobblers | `history-list`, `history-stats`, `scrobblers-status`, `scrobblers-set-offline` |
 | Ratings & track flags | `rate-album`, `track-flags-get`, `track-flags-set` (alongside `rate` and track preferences) |

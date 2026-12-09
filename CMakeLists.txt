@@ -53,6 +53,7 @@ pkg_check_modules(TIFF IMPORTED_TARGET libtiff-4)
 find_package(GIF)
 
 option(MUZAITEN_BUILD_UMBER "Build the Qt-free Umber desktop client (muzaiten-umber)" ON)
+option(MUZAITEN_UMBER_DEV_TOOLS "Build Umber Studio, Inspector, and Spatial Pins dev tools" ON)
 if(MUZAITEN_BUILD_UMBER)
     if(DEFINED ENV{HOME} AND EXISTS "$ENV{HOME}/.local/lib/pkgconfig")
         if(DEFINED ENV{PKG_CONFIG_PATH} AND NOT "$ENV{PKG_CONFIG_PATH}" STREQUAL "")
@@ -66,16 +67,20 @@ if(MUZAITEN_BUILD_UMBER)
     pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
     pkg_check_modules(FREETYPE2 REQUIRED IMPORTED_TARGET freetype2)
     pkg_check_modules(HARFBUZZ REQUIRED IMPORTED_TARGET harfbuzz)
+    pkg_check_modules(SYSTEMD IMPORTED_TARGET libsystemd)
+    pkg_check_modules(FONTCONFIG IMPORTED_TARGET fontconfig)
     if(NOT JXL_FOUND)
         pkg_check_modules(JXL REQUIRED IMPORTED_TARGET libjxl)
     endif()
     pkg_check_modules(JXL_THREADS REQUIRED IMPORTED_TARGET libjxl_threads)
-    find_library(UMBER_STUDIO_LIB NAMES umber_studio
-        HINTS "${UMBER_LIBDIR}" "$ENV{HOME}/.local/lib" REQUIRED)
-    find_library(UMBER_INSPECTOR_LIB NAMES umber_inspector
-        HINTS "${UMBER_LIBDIR}" "$ENV{HOME}/.local/lib" REQUIRED)
-    find_library(UMBER_AUTOPSY_LIB NAMES umber_autopsy
-        HINTS "${UMBER_LIBDIR}" "$ENV{HOME}/.local/lib" REQUIRED)
+    if(MUZAITEN_UMBER_DEV_TOOLS)
+        find_library(UMBER_STUDIO_LIB NAMES umber_studio
+            HINTS "${UMBER_LIBDIR}" "$ENV{HOME}/.local/lib" REQUIRED)
+        find_library(UMBER_INSPECTOR_LIB NAMES umber_inspector
+            HINTS "${UMBER_LIBDIR}" "$ENV{HOME}/.local/lib" REQUIRED)
+        find_library(UMBER_AUTOPSY_LIB NAMES umber_autopsy
+            HINTS "${UMBER_LIBDIR}" "$ENV{HOME}/.local/lib" REQUIRED)
+    endif()
 endif()
 
 pkg_check_modules(TAGLIB REQUIRED IMPORTED_TARGET taglib)
@@ -253,7 +258,14 @@ if(MUZAITEN_BUILD_UMBER)
         "-C${CMAKE_C_COMPILER_ID}-${CMAKE_C_COMPILER_VERSION}"
         "-SDL3${SDL3_VERSION}"
         "-Umber${UMBER_VERSION}"
-        "-Gishur${GISHUR_VERSION}")
+        "-Gishur${GISHUR_VERSION}"
+        "-UmberDev${MUZAITEN_UMBER_DEV_TOOLS}")
+    if(SYSTEMD_FOUND)
+        string(APPEND MUZAITEN_TOOLCHAIN_ID "-Systemd${SYSTEMD_VERSION}")
+    endif()
+    if(FONTCONFIG_FOUND)
+        string(APPEND MUZAITEN_TOOLCHAIN_ID "-Fontconfig${FONTCONFIG_VERSION}")
+    endif()
 endif()
 set(MUZAITEN_TOOLCHAIN_MARKER "${CMAKE_BINARY_DIR}/toolchain-changed.stamp")
 if(DEFINED CACHE{MUZAITEN_TOOLCHAIN_CONFIGURED}
@@ -1634,6 +1646,7 @@ if(MUZAITEN_BUILD_UMBER)
         src/umber/mzt_skin.c
         src/umber/mzt_workspace_state.c
         src/umber/ipc.c
+        src/umber/tray.c
         src/umber/render_cpu.c
         src/umber/renderer.c
         src/umber/ui_theme.c
@@ -1643,9 +1656,11 @@ if(MUZAITEN_BUILD_UMBER)
         src/umber/ui_sheets.c
         src/umber/ui_input.c
         src/umber/ui_smoke.c
-        src/umber/studio_bridge.c
         src/umber/main.c
     )
+    if(MUZAITEN_UMBER_DEV_TOOLS)
+        target_sources(muzaiten-umber PRIVATE src/umber/studio_bridge.c)
+    endif()
     set_target_properties(muzaiten-umber PROPERTIES
         AUTOMOC OFF
         AUTOUIC OFF
@@ -1655,15 +1670,15 @@ if(MUZAITEN_BUILD_UMBER)
         C_EXTENSIONS OFF
     )
     target_include_directories(muzaiten-umber PRIVATE src/umber)
-    target_compile_definitions(muzaiten-umber PRIVATE _XOPEN_SOURCE=700)
+    target_compile_definitions(muzaiten-umber PRIVATE
+        _XOPEN_SOURCE=700
+        MUZAITEN_UMBER_DEV_TOOLS=$<BOOL:${MUZAITEN_UMBER_DEV_TOOLS}>
+    )
     target_compile_options(muzaiten-umber PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
     )
     target_link_libraries(muzaiten-umber PRIVATE
         muzaiten_p6
-        ${UMBER_STUDIO_LIB}
-        ${UMBER_INSPECTOR_LIB}
-        ${UMBER_AUTOPSY_LIB}
         PkgConfig::GISHUR
         PkgConfig::UMBER
         PkgConfig::FREETYPE2
@@ -1676,6 +1691,21 @@ if(MUZAITEN_BUILD_UMBER)
         m
         dl
     )
+    if(MUZAITEN_UMBER_DEV_TOOLS)
+        target_link_libraries(muzaiten-umber PRIVATE
+            ${UMBER_STUDIO_LIB}
+            ${UMBER_INSPECTOR_LIB}
+            ${UMBER_AUTOPSY_LIB}
+        )
+    endif()
+    if(SYSTEMD_FOUND)
+        target_link_libraries(muzaiten-umber PRIVATE PkgConfig::SYSTEMD)
+        target_compile_definitions(muzaiten-umber PRIVATE MUZAITEN_HAVE_SDBUS=1)
+    endif()
+    if(FONTCONFIG_FOUND)
+        target_link_libraries(muzaiten-umber PRIVATE PkgConfig::FONTCONFIG)
+        target_compile_definitions(muzaiten-umber PRIVATE MUZAITEN_HAVE_FONTCONFIG=1)
+    endif()
     muzaiten_require_qt_free(muzaiten-umber "")
 endif()
 

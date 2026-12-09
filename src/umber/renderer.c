@@ -1,15 +1,22 @@
 #include "renderer.h"
 #include "render_cpu.h"
 #include "studio_bridge.h"
+#if MUZAITEN_UMBER_DEV_TOOLS
 #include "ui.h"
+#endif
 
 #include <SDL3/SDL_vulkan.h>
+#if defined(MUZAITEN_HAVE_FONTCONFIG) && MUZAITEN_HAVE_FONTCONFIG
+#include <fontconfig/fontconfig.h>
+#endif
 #include <jxl/encode.h>
 #include <jxl/resizable_parallel_runner.h>
 #include <png.h>
 #include <pthread.h>
+#if MUZAITEN_UMBER_DEV_TOOLS
 #include <umber/autopsy.h>
 #include <umber/inspector.h>
+#endif
 #include <umber_vulkan.h>
 
 #include <errno.h>
@@ -65,8 +72,51 @@ static void resolve_cache_dir(const mzt_paths *paths, char *out, size_t cap) {
 }
 
 enum {
-    MZT_MAX_FACES = 12,
+    MZT_MAX_FACES = 24,
+    MZT_FALLBACK_CJK_FAMILY = 4,
+    MZT_STUDIO_UI_CJK_FAMILY = 5,
+    MZT_STUDIO_MONO_CJK_FAMILY = 6,
 };
+
+#if defined(MUZAITEN_HAVE_FONTCONFIG) && MUZAITEN_HAVE_FONTCONFIG
+static bool fc_match_cjk_font(bool bold, char out_path[PATH_MAX], long *out_index) {
+    out_path[0] = '\0';
+    *out_index = 0L;
+    FcConfig *cfg = FcInitLoadConfigAndFonts();
+    if (cfg == NULL) return false;
+
+    static const char *const langs[3] = {"ja", "zh-cn", "ko"};
+    bool found = false;
+    for (size_t li = 0U; li < 3U && !found; ++li) {
+        FcPattern *pat = FcPatternCreate();
+        if (pat == NULL) break;
+        FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)"sans-serif");
+        FcPatternAddString(pat, FC_LANG, (const FcChar8 *)langs[li]);
+        FcPatternAddInteger(pat, FC_WEIGHT, bold ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR);
+        FcConfigSubstitute(cfg, pat, FcMatchPattern);
+        FcDefaultSubstitute(pat);
+
+        FcResult res = FcResultNoMatch;
+        FcPattern *match = FcFontMatch(cfg, pat, &res);
+        if (match != NULL) {
+            FcChar8 *file = NULL;
+            int idx = 0;
+            if (FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch &&
+                file != NULL && file_exists((const char *)file)) {
+                (void)FcPatternGetInteger(match, FC_INDEX, 0, &idx);
+                snprintf(out_path, PATH_MAX, "%s", (const char *)file);
+                *out_index = (long)(idx >= 0 ? idx : 0);
+                found = true;
+            }
+            FcPatternDestroy(match);
+        }
+        FcPatternDestroy(pat);
+    }
+
+    FcConfigDestroy(cfg);
+    return found;
+}
+#endif
 
 static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX_FACES],
                          char paths_storage[MZT_MAX_FACES][PATH_MAX]) {
@@ -92,42 +142,88 @@ static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX
         "/usr/share/fonts/noto/NotoSansMono-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
     };
+    static const char *const cjk_reg[] = {
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJKjp-Regular.otf",
+        "/usr/share/fonts/OTF/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+    };
+    static const char *const cjk_bold[] = {
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJKjp-Bold.otf",
+        "/usr/share/fonts/OTF/NotoSansCJK-Bold.ttc",
+    };
 
     const char *sys_sr = first_existing(sans_reg, sizeof(sans_reg) / sizeof(*sans_reg));
     const char *p_sr = file_exists(font_override) ? font_override : sys_sr;
     const char *p_sb = first_existing(sans_bold, sizeof(sans_bold) / sizeof(*sans_bold));
     const char *p_mr = first_existing(mono_reg, sizeof(mono_reg) / sizeof(*mono_reg));
     const char *p_mb = first_existing(mono_bold, sizeof(mono_bold) / sizeof(*mono_bold));
+    const char *p_cr = first_existing(cjk_reg, sizeof(cjk_reg) / sizeof(*cjk_reg));
+    const char *p_cb = first_existing(cjk_bold, sizeof(cjk_bold) / sizeof(*cjk_bold));
+    long idx_cr = 0L;
+    long idx_cb = 0L;
+
+#if defined(MUZAITEN_HAVE_FONTCONFIG) && MUZAITEN_HAVE_FONTCONFIG
+    char fc_cr_buf[PATH_MAX] = "";
+    char fc_cb_buf[PATH_MAX] = "";
+    if (p_cr == NULL && fc_match_cjk_font(false, fc_cr_buf, &idx_cr)) {
+        p_cr = fc_cr_buf;
+    }
+    if (p_cb == NULL && fc_match_cjk_font(true, fc_cb_buf, &idx_cb)) {
+        p_cb = fc_cb_buf;
+    }
+#endif
+
     if (sys_sr == NULL) sys_sr = p_sr;
     if (p_sb == NULL) p_sb = p_sr;
     if (p_mr == NULL) p_mr = sys_sr;
     if (p_mb == NULL) p_mb = p_mr;
+    if (p_cb == NULL) {
+        p_cb = p_cr;
+        idx_cb = idx_cr;
+    }
 
-    /* Dedicated font group isolation:
-     * - Group 0: app sans (family 0) and app mono (family 1)
-     * - Group 1: Studio proportional UI (family MZT_STUDIO_UI_FAMILY)
-     * - Group 2: Studio tabular mono & inspector (family MZT_STUDIO_MONO_FAMILY) */
+    /* Dedicated font group isolation with higher-numbered CJK fallback families per group:
+     * - Group 0: app sans (family 0), app mono (family 1), app CJK fallback (family 4)
+     * - Group 1: Studio proportional UI (family 2), Studio UI CJK fallback (family 5)
+     * - Group 2: Studio tabular mono & inspector (family 3), Studio Mono CJK fallback (family 6) */
     const struct {
         const char *path;
+        long index;
         int family;
         int weight;
         int group;
-    } specs[8] = {
-        {p_sr,   0,                         400, 0},
-        {p_sb,   0,                         700, 0},
-        {p_mr,   1,                         400, 0},
-        {p_mb,   1,                         700, 0},
-        {sys_sr, (int)MZT_STUDIO_UI_FAMILY,   400, MZT_STUDIO_UI_GROUP},
-        {p_sb,   (int)MZT_STUDIO_UI_FAMILY,   700, MZT_STUDIO_UI_GROUP},
-        {p_mr,   (int)MZT_STUDIO_MONO_FAMILY, 400, MZT_STUDIO_MONO_GROUP},
-        {p_mb,   (int)MZT_STUDIO_MONO_FAMILY, 700, MZT_STUDIO_MONO_GROUP},
+    } specs[] = {
+        {p_sr,   0L,     0,                         400, 0},
+        {p_sb,   0L,     0,                         700, 0},
+        {p_mr,   0L,     1,                         400, 0},
+        {p_mb,   0L,     1,                         700, 0},
+        {p_cr,   idx_cr, MZT_FALLBACK_CJK_FAMILY,   400, 0},
+        {p_cb,   idx_cb, MZT_FALLBACK_CJK_FAMILY,   700, 0},
+#if MUZAITEN_UMBER_DEV_TOOLS
+        {sys_sr, 0L,     (int)MZT_STUDIO_UI_FAMILY,   400, MZT_STUDIO_UI_GROUP},
+        {p_sb,   0L,     (int)MZT_STUDIO_UI_FAMILY,   700, MZT_STUDIO_UI_GROUP},
+        {p_cr,   idx_cr, MZT_STUDIO_UI_CJK_FAMILY,    400, MZT_STUDIO_UI_GROUP},
+        {p_cb,   idx_cb, MZT_STUDIO_UI_CJK_FAMILY,    700, MZT_STUDIO_UI_GROUP},
+        {p_mr,   0L,     (int)MZT_STUDIO_MONO_FAMILY, 400, MZT_STUDIO_MONO_GROUP},
+        {p_mb,   0L,     (int)MZT_STUDIO_MONO_FAMILY, 700, MZT_STUDIO_MONO_GROUP},
+        {p_cr,   idx_cr, MZT_STUDIO_MONO_CJK_FAMILY,  400, MZT_STUDIO_MONO_GROUP},
+        {p_cb,   idx_cb, MZT_STUDIO_MONO_CJK_FAMILY,  700, MZT_STUDIO_MONO_GROUP},
+#endif
     };
+    const size_t spec_count = sizeof(specs) / sizeof(*specs);
     int count = 0;
-    for (int i = 0; i < 8 && count < MZT_MAX_FACES; ++i) {
+    for (size_t i = 0U; i < spec_count && count < MZT_MAX_FACES; ++i) {
         if (specs[i].path == NULL) continue;
         snprintf(paths_storage[count], PATH_MAX, "%s", specs[i].path);
         memset(&out_faces[count], 0, sizeof(out_faces[count]));
         out_faces[count].path = paths_storage[count];
+        out_faces[count].index = specs[i].index;
         out_faces[count].family = specs[i].family;
         out_faces[count].weight = specs[i].weight;
         out_faces[count].group = specs[i].group;
@@ -204,20 +300,24 @@ struct mzt_renderer {
     /* Native Umber Studio + Inspector + Pins overlay hooks */
     bool suppress_overlay;
     umber_glass glass_mode;
+#if MUZAITEN_UMBER_DEV_TOOLS
     const mzt_ui *hook_ui;
     mzt_studio_bridge *hook_studio;
     umber_record last_record;
+#endif
 
     char badge[96];
     char device_desc[256];
     mzt_render_timings timings;
 };
 
+#if MUZAITEN_UMBER_DEV_TOOLS
 static void mzt_combined_overlay(void *data, const umber_overlay_view *view, umber_overlay_sink *sink) {
     mzt_renderer *r = (mzt_renderer *)data;
     if (r == NULL || r->suppress_overlay || r->hook_studio == NULL) return;
     mzt_studio_bridge_draw_vk_overlay(r->hook_studio, r->hook_ui, view, sink);
 }
+#endif
 
 static void replay_images_to_vk(mzt_renderer *r) {
     if (r == NULL || !r->vk_active || r->vk_core == NULL) return;
@@ -254,11 +354,13 @@ bool mzt_renderer_set_image(mzt_renderer *r, uint32_t slot, int w, int h, const 
 static void attach_vk_overlay(mzt_renderer *r) {
     if (r == NULL || r->vk_core == NULL) return;
     umber_glass_mode(r->vk_core, r->glass_mode);
+#if MUZAITEN_UMBER_DEV_TOOLS
     if (r->hook_studio != NULL) {
         mzt_studio_bridge_set_overlay_target(r->hook_studio, r->vk_target);
     }
     mzt_renderer_sync_studio_recording(r);
     (void)umber_overlay(r->vk_core, mzt_combined_overlay, r);
+#endif
 }
 
 static bool ensure_rgba_buf(mzt_renderer *r, int w, int h) {
@@ -642,10 +744,12 @@ void mzt_renderer_destroy(mzt_renderer *r) {
     if (r->vk_async.backend != NULL) umber_backend_close(r->vk_async.backend);
     pthread_mutex_destroy(&r->vk_async.mu);
 
+#if MUZAITEN_UMBER_DEV_TOOLS
     if (r->vk_core != NULL) {
         (void)umber_overlay(r->vk_core, NULL, NULL);
         umber_forget_record(r->vk_core, &r->last_record);
     }
+#endif
     if (r->vk_target != NULL) umber_target_close(r->vk_target);
     if (r->vk_core != NULL) umber_close(r->vk_core);
     if (r->vk_backend != NULL) umber_backend_close(r->vk_backend);
@@ -693,13 +797,20 @@ static bool blit_rgba_to_sdl_window(SDL_Window *win, const uint8_t *rgba, int w,
 }
 
 void mzt_renderer_set_studio_hooks(mzt_renderer *r, const mzt_ui *ui, mzt_studio_bridge *studio) {
+#if MUZAITEN_UMBER_DEV_TOOLS
     if (r == NULL) return;
     r->hook_ui = ui;
     r->hook_studio = studio;
     if (r->vk_core != NULL) attach_vk_overlay(r);
+#else
+    (void)r;
+    (void)ui;
+    (void)studio;
+#endif
 }
 
 void mzt_renderer_sync_studio_recording(mzt_renderer *r) {
+#if MUZAITEN_UMBER_DEV_TOOLS
     if (r == NULL || r->vk_core == NULL) return;
     if (r->hook_studio != NULL && mzt_studio_bridge_needs_recording(r->hook_studio)) {
         umber_recording(r->vk_core,
@@ -708,12 +819,21 @@ void mzt_renderer_sync_studio_recording(mzt_renderer *r) {
     } else {
         umber_recording(r->vk_core, 0U);
     }
+#else
+    (void)r;
+#endif
 }
 
 void mzt_renderer_set_inspector_parts(mzt_renderer *r, uint32_t parts, umber_inspector_heat heat) {
+#if MUZAITEN_UMBER_DEV_TOOLS
     if (r == NULL || r->hook_studio == NULL) return;
     mzt_studio_bridge_set_inspector_parts(r->hook_studio, parts, heat);
     mzt_renderer_sync_studio_recording(r);
+#else
+    (void)r;
+    (void)parts;
+    (void)heat;
+#endif
 }
 
 void mzt_renderer_set_glass_mode(mzt_renderer *r, umber_glass mode) {
@@ -734,9 +854,12 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool captur
 
     if (r->vk_active && r->vk_core != NULL && r->vk_target != NULL) {
         bool need_readback = capture || (!r->vk_target_is_window && r->window != NULL);
+        umber_record *rec = NULL;
+#if MUZAITEN_UMBER_DEV_TOOLS
         bool want_rec = (!skip_overlay && r->hook_studio != NULL &&
                          mzt_studio_bridge_needs_recording(r->hook_studio));
-        umber_record *rec = want_rec ? &r->last_record : NULL;
+        rec = want_rec ? &r->last_record : NULL;
+#endif
         if (r->vk_target_is_window) {
             if (capture) umber_vulkan_capture_presented(r->vk_target);
             ok = umber_draw(r->vk_core, r->vk_target, frame, rec) != 0 &&
@@ -764,6 +887,7 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool captur
                 }
             }
         }
+#if MUZAITEN_UMBER_DEV_TOOLS
         if (ok && rec != NULL && r->hook_studio != NULL) {
             umber_diagnostics diag;
             memset(&diag, 0, sizeof(diag));
@@ -774,12 +898,14 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool captur
             umber_studio_update_diagnostics(mzt_studio_bridge_ctx(r->hook_studio), rec,
                                             has_diag ? &diag : NULL, ov_count);
         }
+#endif
         if (ok) r->timings.vk_frames++;
     } else if (r->cpu != NULL) {
         if (!ensure_rgba_buf(r, r->width, r->height)) {
             r->suppress_overlay = prev_sup;
             return false;
         }
+#if MUZAITEN_UMBER_DEV_TOOLS
         bool has_studio_ov = !skip_overlay && r->hook_studio != NULL &&
                              mzt_studio_bridge_has_overlay(r->hook_studio);
         if (has_studio_ov) {
@@ -818,6 +944,9 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool captur
         } else {
             ok = mzt_cpu_raster_draw(r->cpu, frame, r->rgba_buf, r->width, r->height);
         }
+#else
+        ok = mzt_cpu_raster_draw(r->cpu, frame, r->rgba_buf, r->width, r->height);
+#endif
         if (ok && r->window != NULL && !skip_overlay) {
             blit_rgba_to_sdl_window(r->window, r->rgba_buf, r->width, r->height);
         }
@@ -849,6 +978,7 @@ bool mzt_renderer_draw_clean(mzt_renderer *r, const umber_frame *frame, bool cap
 
 bool mzt_renderer_save_umbf(const mzt_renderer *r, const umber_frame *frame,
                             const mzt_ui *ui, const char *path, char *why, size_t why_size) {
+#if MUZAITEN_UMBER_DEV_TOOLS
     (void)ui;
     if (r == NULL || frame == NULL || path == NULL || path[0] == '\0') {
         if (why != NULL && why_size > 0U) snprintf(why, why_size, "invalid umbf arguments");
@@ -916,6 +1046,16 @@ bool mzt_renderer_save_umbf(const mzt_renderer *r, const umber_frame *frame,
     cap.frames = frame;
     cap.frame_count = 1U;
     return umber_capture_write(path, &cap, why, why_size) != 0;
+#else
+    (void)r;
+    (void)frame;
+    (void)ui;
+    (void)path;
+    if (why != NULL && why_size > 0U) {
+        snprintf(why, why_size, "UMBF capture disabled in this build");
+    }
+    return false;
+#endif
 }
 
 bool mzt_renderer_save_png(const mzt_renderer *r, const char *path, char *why, size_t why_size) {

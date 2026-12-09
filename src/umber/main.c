@@ -3,17 +3,29 @@
 #include "mzt_paths.h"
 #include "renderer.h"
 #include "studio_bridge.h"
+#include "tray.h"
 #include "ui.h"
 
 #include <SDL3/SDL.h>
+#if MUZAITEN_UMBER_DEV_TOOLS
 #include <umber/studio_sdl.h>
+#endif
 
 #include <math.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static volatile sig_atomic_t g_sig_quit = 0;
+
+static void handle_term_signal(int sig) {
+    (void)sig;
+    g_sig_quit = 1;
+}
 
 typedef struct cli_opts {
     const char *socket_path;
@@ -24,6 +36,7 @@ typedef struct cli_opts {
     const char *config_dir;
     bool dev_state;
     bool no_start_runtime;
+    bool no_tray;
     const char *offscreen_shot;
     const char *dump_umbf;
     const char *pins_path;
@@ -70,6 +83,7 @@ static void print_usage(const char *prog) {
             "  --config-dir <dir>                Override Muzaiten config directory\n"
             "  --dev-state                       Use <cwd>/dev-state profile root\n"
             "  --no-start-runtime                Do not auto-spawn sibling muzaiten-runtime\n"
+            "  --no-tray                         Disable StatusNotifierItem system tray icon\n"
             "  --demo-fixture                    Run with built-in offline Classic fixture\n"
             "  --backend auto|cpu|vulkan         Presentation backend (default: auto)\n"
             "  --size <WxH>                      Window/render size (default: 1280x800)\n"
@@ -89,6 +103,7 @@ static void print_usage(const char *prog) {
             "  --font <path>                     Override primary sans TrueType font\n"
             "  --capture, --offscreen-shot, --capture-png <path>\n"
             "                                    Render a frame offscreen, save lossless .jxl or .png, and exit\n"
+#if MUZAITEN_UMBER_DEV_TOOLS
             "  --dump-umbf <path.umbf>           Write self-contained Umber UMBF v4 capture and exit\n"
             "  --pins <path.json>                Load/save native node-anchored pin annotations\n"
             "  --open-pin <idx>                  Open pin card at index on startup\n"
@@ -96,12 +111,15 @@ static void print_usage(const char *prog) {
             "  --studio-tab <element|theme|layout|inspector>  Initial Studio tab\n"
             "  --studio-boxes                    Enable persistent OKLCH gishur layout boxes (Ctrl+B)\n"
             "  --inspector                       Enable integrated Umber Inspector layers via Studio\n"
+#endif
             "  --wait-vulkan                     In auto mode, wait for Vulkan handoff before final capture\n"
             "  --smoke-ipc, --smoke-runtime      Verify live IPC v2 attach, views, actions, undo, and capture\n"
             "  --smoke-sheets                    Verify P6b/P6c Settings & Auth sheets, flip, IPC, and wipe\n"
             "  --smoke-layout                    Verify .layout DSL, .skin, hash state, columns, zoom, and menus\n"
+#if MUZAITEN_UMBER_DEV_TOOLS
             "  --smoke-pins                      Verify studio_pins UAX #29 wrap, UMBF v4 readback, JSON & resize\n"
             "  --smoke-studio                    Verify libumber_studio contract, tabs, boxes, metrics & live tweaks\n"
+#endif
             "  --timing                          Emit detailed startup and frame timing metrics\n",
             prog);
 }
@@ -151,18 +169,41 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
             o->dev_state = true;
         } else if (strcmp(a, "--no-start-runtime") == 0) {
             o->no_start_runtime = true;
+        } else if (strcmp(a, "--no-tray") == 0) {
+            o->no_tray = true;
         } else if ((strcmp(a, "--capture") == 0 || strcmp(a, "--offscreen-shot") == 0 ||
                     strcmp(a, "--capture-png") == 0) && i + 1 < argc) {
             o->offscreen_shot = argv[++i];
         } else if (strcmp(a, "--dump-umbf") == 0 && i + 1 < argc) {
+#if MUZAITEN_UMBER_DEV_TOOLS
             o->dump_umbf = argv[++i];
+#else
+            fprintf(stderr, "%s requires a build with -DMUZAITEN_UMBER_DEV_TOOLS=ON\n", a);
+            return false;
+#endif
         } else if (strcmp(a, "--pins") == 0 && i + 1 < argc) {
+#if MUZAITEN_UMBER_DEV_TOOLS
             o->pins_path = argv[++i];
+#else
+            fprintf(stderr, "%s requires a build with -DMUZAITEN_UMBER_DEV_TOOLS=ON\n", a);
+            return false;
+#endif
         } else if (strcmp(a, "--open-pin") == 0 && i + 1 < argc) {
+#if MUZAITEN_UMBER_DEV_TOOLS
             o->open_pin = atoi(argv[++i]);
+#else
+            fprintf(stderr, "%s requires a build with -DMUZAITEN_UMBER_DEV_TOOLS=ON\n", a);
+            return false;
+#endif
         } else if (strcmp(a, "--studio") == 0) {
+#if MUZAITEN_UMBER_DEV_TOOLS
             o->studio = true;
+#else
+            fprintf(stderr, "%s requires a build with -DMUZAITEN_UMBER_DEV_TOOLS=ON\n", a);
+            return false;
+#endif
         } else if (strcmp(a, "--studio-tab") == 0 && i + 1 < argc) {
+#if MUZAITEN_UMBER_DEV_TOOLS
             const char *tab = argv[++i];
             if (strcmp(tab, "element") != 0 && strcmp(tab, "theme") != 0 &&
                 strcmp(tab, "layout") != 0 && strcmp(tab, "inspector") != 0) {
@@ -170,8 +211,17 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
                 return false;
             }
             o->studio_tab = tab;
+#else
+            fprintf(stderr, "%s requires a build with -DMUZAITEN_UMBER_DEV_TOOLS=ON\n", a);
+            return false;
+#endif
         } else if (strcmp(a, "--studio-boxes") == 0) {
+#if MUZAITEN_UMBER_DEV_TOOLS
             o->studio_boxes = true;
+#else
+            fprintf(stderr, "%s requires a build with -DMUZAITEN_UMBER_DEV_TOOLS=ON\n", a);
+            return false;
+#endif
         } else if (strcmp(a, "--font") == 0 && i + 1 < argc) {
             o->font_path = argv[++i];
         } else if (strcmp(a, "--layout") == 0 && i + 1 < argc) {
@@ -226,7 +276,12 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
         } else if (strcmp(a, "--sheet-demo-state") == 0) {
             o->sheet_demo_state = true;
         } else if (strcmp(a, "--inspector") == 0) {
+#if MUZAITEN_UMBER_DEV_TOOLS
             o->inspector = true;
+#else
+            fprintf(stderr, "%s requires a build with -DMUZAITEN_UMBER_DEV_TOOLS=ON\n", a);
+            return false;
+#endif
         } else if (strcmp(a, "--size") == 0 && i + 1 < argc) {
             const char *sz = argv[++i];
             if (!parse_size_arg(sz, &o->width, &o->height)) {
@@ -246,9 +301,19 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
         } else if (strcmp(a, "--smoke-layout") == 0) {
             o->smoke_layout = true;
         } else if (strcmp(a, "--smoke-pins") == 0) {
+#if MUZAITEN_UMBER_DEV_TOOLS
             o->smoke_pins = true;
+#else
+            fprintf(stderr, "%s requires a build with -DMUZAITEN_UMBER_DEV_TOOLS=ON\n", a);
+            return false;
+#endif
         } else if (strcmp(a, "--smoke-studio") == 0) {
+#if MUZAITEN_UMBER_DEV_TOOLS
             o->smoke_studio = true;
+#else
+            fprintf(stderr, "%s requires a build with -DMUZAITEN_UMBER_DEV_TOOLS=ON\n", a);
+            return false;
+#endif
         } else if (strcmp(a, "--timing") == 0) {
             o->timing = true;
         } else if (strcmp(a, "--wait-vulkan") == 0) {
@@ -545,6 +610,10 @@ int main(int argc, char **argv) {
     bool offscreen_only = (opts.offscreen_shot != NULL || opts.dump_umbf != NULL || any_smoke);
     char why[256] = "";
 
+    if (!offscreen_only) {
+        SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
+    }
+
     mzt_renderer *rnd = mzt_renderer_create(opts.backend, opts.width, opts.height,
                                             offscreen_only, opts.font_path, &paths,
                                             exec_start_ms, why, sizeof(why));
@@ -571,9 +640,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (opts.pins_path != NULL && opts.pins_path[0] != '\0' && !opts.smoke_pins) {
-        (void)mzt_studio_bridge_load_pins(studio, opts.pins_path, NULL, 0U);
+        if (mzt_studio_bridge_load_pins(studio, opts.pins_path, NULL, 0U)) {
+            mzt_studio_bridge_set_pins_visible(studio, true);
+        }
         if (opts.open_pin >= 0) {
-            (void)umber_studio_pins_set_open(mzt_studio_bridge_pins(studio), opts.open_pin);
+            (void)mzt_studio_bridge_open_pin(studio, opts.open_pin);
         }
     }
     if (opts.studio) {
@@ -707,6 +778,9 @@ int main(int argc, char **argv) {
             mzt_ui_post_draw_scrub(ui);
         }
         if (opts.timing) print_timings(rnd, opts.backend);
+        if (mzt_ipc_owns_runtime(ipc)) {
+            (void)mzt_ipc_shutdown_runtime(ipc, 4500);
+        }
         mzt_ipc_destroy(ipc);
         mzt_studio_bridge_destroy(studio);
         mzt_ui_destroy(ui);
@@ -803,6 +877,9 @@ int main(int argc, char **argv) {
             }
         }
         if (opts.timing) print_timings(rnd, opts.backend);
+        if (mzt_ipc_owns_runtime(ipc)) {
+            (void)mzt_ipc_shutdown_runtime(ipc, 4500);
+        }
         mzt_ipc_destroy(ipc);
         mzt_studio_bridge_destroy(studio);
         mzt_ui_destroy(ui);
@@ -811,29 +888,48 @@ int main(int argc, char **argv) {
     }
 
     /* Interactive desktop loop: present Frame 0 immediately, then kick off async Vulkan handoff. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_term_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+
     int win_w = opts.width;
     int win_h = opts.height;
     bool running = true;
+    bool window_visible = true;
+    bool stop_runtime_on_quit = false;
     bool dirty = true;
     uint64_t last_state_ver = UINT64_MAX;
     bool vk_kicked = false;
     double last_status_poll_ms = mzt_now_ms();
     double last_play_tick_ms = last_status_poll_ms;
     SDL_Window *win = mzt_renderer_window(rnd);
+    SDL_WindowID main_win_id = win != NULL ? SDL_GetWindowID(win) : 0U;
     umber_frame last_uf = {0};
+    mzt_tray *tray = mzt_tray_create(!opts.no_tray, true, mzt_ipc_owns_runtime(ipc));
 
     while (running) {
+        if (g_sig_quit) {
+            running = false;
+            stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);
+            break;
+        }
+
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_EVENT_QUIT) {
                 running = false;
+                stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);
                 break;
             }
-            if (ev.type == SDL_EVENT_MOUSE_MOTION &&
-                (umber_studio_dragging(mzt_studio_bridge_ctx(studio)) ||
-                 umber_studio_pins_dragging(mzt_studio_bridge_pins(studio)))) {
+#if MUZAITEN_UMBER_DEV_TOOLS
+            if (ev.type == SDL_EVENT_MOUSE_MOTION && mzt_studio_bridge_is_dragging(studio)) {
                 (void)umber_studio_sdl_coalesce_motion(&ev, 32);
             }
+#endif
 
             bool studio_consumed = false;
             if (mzt_studio_bridge_handle_event(studio, ui, rnd, &last_uf, &ev,
@@ -844,6 +940,31 @@ int main(int argc, char **argv) {
                 continue;
             }
 
+            if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+                win != NULL && ev.window.windowID == main_win_id) {
+                if (mzt_tray_is_available(tray)) {
+                    mzt_ui_save_session(ui, win_w, win_h);
+                    SDL_HideWindow(win);
+                    window_visible = false;
+                    const mzt_ipc_state *cst = mzt_ipc_get_state(ipc);
+                    mzt_tray_update(tray, false, cst->is_playing,
+                                    cst->current_artist, cst->current_title);
+                    continue;
+                }
+                running = false;
+                stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);
+                break;
+            }
+
+            if (ev.type == SDL_EVENT_KEY_DOWN &&
+                ev.key.key == SDLK_Q &&
+                (ev.key.mod & SDL_KMOD_CTRL) != 0 &&
+                (ev.key.mod & SDL_KMOD_ALT) == 0) {
+                running = false;
+                stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);
+                break;
+            }
+
             if (ev.type == SDL_EVENT_WINDOW_RESIZED || ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
                 if (win != NULL) {
                     SDL_GetWindowSizeInPixels(win, &win_w, &win_h);
@@ -852,7 +973,7 @@ int main(int argc, char **argv) {
                 }
             } else if (ev.type == SDL_EVENT_WINDOW_EXPOSED) {
                 dirty = true;
-            } else {
+            } else if (window_visible) {
                 SDL_Event app_ev = ev;
                 umber_studio_layout slay;
                 mzt_studio_bridge_compute_layout(studio, win_w, win_h, &slay);
@@ -873,6 +994,7 @@ int main(int argc, char **argv) {
                 }
             }
         }
+        if (!running) break;
 
         if (mzt_ipc_poll(ipc, 0)) {
             dirty = true;
@@ -887,6 +1009,110 @@ int main(int argc, char **argv) {
             mzt_renderer_mark_ipc_ready(rnd);
         }
 
+        if (tray != NULL) {
+            mzt_tray_update(tray, window_visible, st->is_playing,
+                            st->current_artist, st->current_title);
+            for (int iter = 0; iter < 32 && running; ++iter) {
+                int vol_delta = 0;
+                mzt_tray_action tact = mzt_tray_poll(tray, &vol_delta);
+                if (vol_delta != 0) {
+                    double nv = st->volume_percent + (double)vol_delta;
+                    if (nv < 0.0) nv = 0.0;
+                    if (nv > 100.0) nv = 100.0;
+                    (void)mzt_ipc_volume(ipc, nv);
+                }
+                if (tact == MZT_TRAY_ACT_NONE) {
+                    break;
+                }
+                switch (tact) {
+                case MZT_TRAY_ACT_SHOW_TOGGLE:
+                    if (win != NULL) {
+                        if (window_visible) {
+                            mzt_ui_save_session(ui, win_w, win_h);
+                            SDL_HideWindow(win);
+                            window_visible = false;
+                        } else {
+                            SDL_ShowWindow(win);
+                            SDL_RaiseWindow(win);
+                            window_visible = true;
+                            dirty = true;
+                        }
+                    }
+                    break;
+                case MZT_TRAY_ACT_SHOW:
+                    if (win != NULL) {
+                        if (!window_visible) {
+                            SDL_ShowWindow(win);
+                            window_visible = true;
+                        }
+                        SDL_RaiseWindow(win);
+                        dirty = true;
+                    }
+                    break;
+                case MZT_TRAY_ACT_HIDE:
+                    if (win != NULL && window_visible) {
+                        mzt_ui_save_session(ui, win_w, win_h);
+                        SDL_HideWindow(win);
+                        window_visible = false;
+                    }
+                    break;
+                case MZT_TRAY_ACT_PLAY_PAUSE:
+                    (void)mzt_ipc_play_pause(ipc);
+                    break;
+                case MZT_TRAY_ACT_NEXT:
+                    (void)mzt_ipc_next(ipc);
+                    break;
+                case MZT_TRAY_ACT_PREV:
+                    (void)mzt_ipc_prev(ipc);
+                    break;
+                case MZT_TRAY_ACT_STOP:
+                    (void)mzt_ipc_stop(ipc);
+                    break;
+                case MZT_TRAY_ACT_QUIT:
+                    running = false;
+                    stop_runtime_on_quit = true;
+                    break;
+                case MZT_TRAY_ACT_DETACH_QUIT:
+                    running = false;
+                    stop_runtime_on_quit = false;
+                    break;
+                case MZT_TRAY_ACT_NONE:
+                default:
+                    break;
+                }
+            }
+            if (running) {
+                mzt_tray_update(tray, window_visible, st->is_playing,
+                                st->current_artist, st->current_title);
+            }
+        }
+        if (!running) break;
+
+        if (!window_visible) {
+            struct pollfd pfds[2];
+            nfds_t nfds = 0U;
+            int ifd = mzt_ipc_fd(ipc);
+            int tfd = mzt_tray_fd(tray);
+            if (ifd >= 0) {
+                pfds[nfds].fd = ifd;
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                nfds++;
+            }
+            if (tfd >= 0) {
+                pfds[nfds].fd = tfd;
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                nfds++;
+            }
+            if (nfds > 0U) {
+                (void)poll(pfds, nfds, 100);
+            } else {
+                SDL_Delay(50);
+            }
+            continue;
+        }
+
         double now = mzt_now_ms();
         mzt_ui_sync_live_ipc(ui, ipc, now);
         if (mzt_ui_tick(ui, now)) {
@@ -899,15 +1125,7 @@ int main(int argc, char **argv) {
             dirty = true;
         }
         if (mzt_ui_take_pin_arm_request(ui)) {
-            umber_studio_pins *pins = mzt_studio_bridge_pins(studio);
-            if (pins != NULL) {
-                int next_armed = umber_studio_pins_armed(pins) ? 0 : 1;
-                umber_studio_pins_set_armed(pins, next_armed);
-                if (next_armed) {
-                    umber_studio_pins_set_banner(pins,
-                        "PIN MODE (F9 exit) - Click element to pin - Enter saves - Shift+Enter newline - Esc closes");
-                }
-            }
+            mzt_studio_bridge_toggle_pins(studio, win);
             dirty = true;
         }
 
@@ -928,7 +1146,7 @@ int main(int argc, char **argv) {
                 mzt_ipc_fetch_status(ipc);
             }
         }
-        if (umber_studio_flash_active(mzt_studio_bridge_ctx(studio), (uint64_t)now)) {
+        if (mzt_studio_bridge_flash_active(studio, (uint64_t)now)) {
             dirty = true;
         }
 
@@ -967,6 +1185,10 @@ int main(int argc, char **argv) {
 
     mzt_ui_save_session(ui, win_w, win_h);
     if (opts.timing) print_timings(rnd, opts.backend);
+    if (stop_runtime_on_quit) {
+        (void)mzt_ipc_shutdown_runtime(ipc, 4500);
+    }
+    mzt_tray_destroy(tray);
     mzt_ipc_destroy(ipc);
     mzt_studio_bridge_destroy(studio);
     mzt_ui_destroy(ui);

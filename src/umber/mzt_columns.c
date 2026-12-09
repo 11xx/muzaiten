@@ -423,10 +423,10 @@ bool mzt_columns_trade_resize(mzt_col_table *tbl, mzt_col_solved *solved,
 int mzt_columns_hit_handle(const float col_x[], const float col_w[], int count, float mx) {
     if (col_x == NULL || col_w == NULL || count <= 1) return -1;
     int best = -1;
-    float best_dist = (float)MZT_COL_HANDLE_GRIP_PX + 0.5f;
+    float best_dist = (float)MZT_COL_HANDLE_GRIP_PX;
     /* Last visible column has no handle (locked right edge). */
     for (int i = 0; i < count - 1; ++i) {
-        float edge = col_x[i] + col_w[i];
+        float edge = col_x[i] + col_w[i] + 3.0f;
         float d = fabsf(mx - edge);
         if (d <= best_dist) {
             best_dist = d;

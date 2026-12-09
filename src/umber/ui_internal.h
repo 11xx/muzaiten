@@ -21,6 +21,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef MUZAITEN_UMBER_DEV_TOOLS
+#define MUZAITEN_UMBER_DEV_TOOLS 1
+#endif
+
 enum {
     STYLE_HEADING = 1,
     STYLE_TITLE,
@@ -159,14 +163,12 @@ enum {
     ID_AS_LIST_AREA,
     ID_AS_VIEWPORT,
     ID_AS_SCROLLBAR,
-    ID_AS_ROW_BASE = 140, /* 140..199 */
 
     /* Center MainCenterFrame */
     ID_CENTER_PANE = 210,
     ID_ALBUM_PANE,
     ID_ALBUM_GRID,
-    ID_ALBUM_ROW_BASE = 220,     /* 220..239 */
-    ID_ALBUM_TILE_BASE = 250,    /* 250..299 */
+    ID_ALBUM_ROW_BASE = 220,     /* 220..239 (up to 16 album rows) */
     ID_EXPLORER_DRAWER = 300,    /* LibraryMusicExplorer inline tracklist drawer */
     ID_EXPLORER_HDR = 301,
     ID_EXPLORER_ROW_BASE = 302,  /* 302..309 (up to 8 visible drawer tracks) */
@@ -210,7 +212,6 @@ enum {
     ID_RS_QUEUE_HDR,
     ID_RS_QUEUE_LIST,
     ID_RS_AUTOPLAY,
-    ID_RS_QUEUE_ROW_BASE = 430, /* 430..479 */
     ID_RS_INFO_PANE = 490,
     ID_RS_INFO_ROW_BASE = 500,  /* 500..509 */
     ID_RS_ART_PANE = 520,
@@ -229,11 +230,10 @@ enum {
     ID_DIAG_RT_LINE2,
     ID_DIAG_RT_LINE3,
 
-    /* Extension Catalogue (YouTube Music) nodes */
+    /* Extension Catalogue nodes */
     ID_EXT_SUBHDR = 600,
     ID_EXT_BACK,
     ID_EXT_TITLE,
-    ID_EXT_PILL_BASE = 603, /* 603..605 (Home/Library/Playlists) */
     ID_EXT_SEARCH_BOX = 606,
     ID_EXT_SEARCH_BTN,
     ID_EXT_ACCT_BTN,
@@ -250,20 +250,21 @@ enum {
     ID_EXT_MIX_HDR = 640,
     ID_EXT_MIX_ROW_BASE = 641, /* 641..659 */
 
-    /* Playlists toolbar buttons (Play, New, Rename, Delete / Restore) */
-    ID_PL_BTN_BASE = 650, /* 650..653 */
-
     /* Scrobblers rows (8 columns per row, up to 4 rows) */
-    ID_SCROB_ROW_BASE = 660, /* 660 + r*10 + col */
+    ID_SCROB_ROW_BASE = 660, /* 660 + r*10 + col (660..699) */
+
+    /* Playlists toolbar buttons (Play, New, Rename, Delete / Restore) */
+    ID_PL_BTN_BASE = 700, /* 700..709 */
+
+    /* Extension retry & dynamic destination pills */
+    ID_EXT_RETRY_BTN = 710,
+    ID_EXT_PILL_BASE = 720, /* 720..735 (up to 16 dynamic destinations) */
 
     /* Bottom Status Bar (24px) */
     ID_STATUS_BAR = 590,
     ID_STATUS_LEFT,
     ID_STATUS_LAYOUT,
     ID_STATUS_BACKEND,
-
-    /* Dynamic virtualized table rows & cells: 1000 + slot*16 + col (0..15) */
-    ID_ROW_BASE = 1000,
 
     /* Modal Sheet nodes (solved in dedicated sheet_gctx) */
     ID_SH_ROOT = 5000,
@@ -359,23 +360,113 @@ enum {
     /* Popover overlay */
     ID_SH_POPOVER = 5200,
     ID_SH_POP_OPT_BASE = 5210,
+
+    /* Non-overlapping dynamic virtualized node ranges */
+    ID_AS_ROW_BASE = 10000,       /* 10000..11999 (artist/facet sidebar rows) */
+    ID_ALBUM_TILE_BASE = 12000,   /* 12000..13999 (album grid tiles) */
+    ID_RS_QUEUE_ROW_BASE = 14000, /* 14000..15999 (right-sidebar compact queue rows) */
+    ID_ROW_BASE = 20000,          /* 20000 + slot*16 + col (0..15) */
 };
 
 enum {
-    MAX_VISIBLE_ROWS = 48,
-    MAX_VISIBLE_FACETS = 48,
-    MAX_VISIBLE_ALBUMS = 36,
-    MAX_VISIBLE_RS_QUEUE = 28,
+    MAX_VISIBLE_ROWS = 160,
+    MAX_VISIBLE_FACETS = 160,
+    MAX_VISIBLE_ALBUMS = 128,
+    MAX_VISIBLE_RS_QUEUE = 96,
     MAX_ACTIVE_COLS = MZT_MAX_TABLE_COLS,
     MAX_FILES_ENTRIES = 128,
-    MAX_COMMANDS = 12288,
-    MAX_CLIPS = 256,
-    TEXT_ARENA_CAP = 196608,
+    MAX_COMMANDS = 24576,
+    MAX_CLIPS = 512,
+    TEXT_ARENA_CAP = 393216,
     TABLE_ROW_H = 20,
     SEARCH_CARD_H = 74,
     FACET_ROW_H = 18,
     RS_QUEUE_ROW_H = 18,
 };
+
+typedef enum mzt_menu_action {
+    MZT_ACT_NONE = 0,
+
+    /* Library */
+    MZT_ACT_LIB_SCAN,
+    MZT_ACT_LIB_STOP_SCAN,
+    MZT_ACT_LIB_FORCE_RESCAN,
+    MZT_ACT_LIB_GUESSED_META,
+    MZT_ACT_LIB_OPEN_DIR,
+    MZT_ACT_LIB_RATING_TAGS,
+
+    /* View */
+    MZT_ACT_VIEW_TAB_BAR,
+    MZT_ACT_VIEW_CUSTOMIZE_TABS,
+    MZT_ACT_VIEW_TRACK_INFO,
+    MZT_ACT_VIEW_TRACK_INFO_PANEL,
+    MZT_ACT_VIEW_ART_RES,
+    MZT_ACT_VIEW_ART_SEPARATE,
+    MZT_ACT_VIEW_ART_INLINE,
+    MZT_ACT_VIEW_SAVE_LAYOUT,
+    MZT_ACT_VIEW_SAVE_SKIN,
+    MZT_ACT_VIEW_RESET_LAYOUT,
+    MZT_ACT_VIEW_RESET_ALL,
+
+    /* Queue */
+    MZT_ACT_QUEUE_SHOW,
+    MZT_ACT_QUEUE_CLEAR_PLAY_NEXT,
+    MZT_ACT_QUEUE_DEDUPE,
+    MZT_ACT_QUEUE_CLEAR,
+    MZT_ACT_QUEUE_SAVE_AS,
+    MZT_ACT_QUEUE_RESTORE,
+
+    /* Playlists */
+    MZT_ACT_PL_SHOW,
+    MZT_ACT_PL_NEW,
+    MZT_ACT_PL_PLAY,
+    MZT_ACT_PL_PLAY_NEXT,
+    MZT_ACT_PL_ENQUEUE,
+    MZT_ACT_PL_RENAME,
+    MZT_ACT_PL_DELETE,
+
+    /* Playback */
+    MZT_ACT_PB_FIND_LIBRARY,
+    MZT_ACT_PB_PLAY_PAUSE,
+    MZT_ACT_PB_NEXT,
+    MZT_ACT_PB_PREV,
+    MZT_ACT_PB_STOP,
+    MZT_ACT_PB_STOP_AFTER_1,
+    MZT_ACT_PB_STOP_AFTER_15M,
+    MZT_ACT_PB_STOP_AFTER_30M,
+    MZT_ACT_PB_STOP_AFTER_60M,
+    MZT_ACT_PB_STOP_AFTER_CANCEL,
+
+    /* Radio */
+    MZT_ACT_RADIO_FROM_TRACK,
+    MZT_ACT_RADIO_ARTIST,
+    MZT_ACT_RADIO_REDISCOVERY,
+    MZT_ACT_RADIO_DEEPCUTS,
+    MZT_ACT_RADIO_STOP,
+    MZT_ACT_RADIO_ADVENTUROUS,
+
+    /* History */
+    MZT_ACT_HIST_LOG,
+    MZT_ACT_HIST_SCROBBLERS,
+    MZT_ACT_HIST_OFFLINE,
+
+    /* Extensions */
+    MZT_ACT_EXT_CATALOGUE,
+    MZT_ACT_EXT_MANAGE,
+    MZT_ACT_EXT_YTM_LIBRARY,
+    MZT_ACT_EXT_YTM_PLAYLISTS,
+
+    /* Settings */
+    MZT_ACT_SET_PREFS,
+    MZT_ACT_SET_THEME,
+    MZT_ACT_SET_COMPACT_MENU,
+    MZT_ACT_SET_STUDIO,
+    MZT_ACT_SET_PIN,
+
+    /* Help */
+    MZT_ACT_HELP_DIAG,
+    MZT_ACT_HELP_ABOUT,
+} mzt_menu_action;
 
 extern const p6_select_option MZT_REPEAT_OPTIONS[3];
 extern const char *const MZT_REPEAT_MODES[3];
@@ -389,7 +480,7 @@ typedef struct mzt_menu_entry {
     bool is_sep;
     bool is_check;
     bool has_submenu;
-    int action_id;
+    mzt_menu_action action_id;
 } mzt_menu_entry;
 
 typedef struct mzt_menu_def {
@@ -518,6 +609,8 @@ struct mzt_ui {
     char modal_add_pl_path[512];
     char modal_add_pl_title[192];
     mzt_popup_rect popup_menu_rect;
+    mzt_popup_rect popup_compact_picker_rect;
+    int compact_picker_hover;
     mzt_popup_rect popup_ext_rect;
     mzt_popup_rect popup_vol_rect;
     mzt_popup_rect popup_vol_slider_rect;
@@ -539,6 +632,7 @@ struct mzt_ui {
     int drag_col_handle;
     float drag_col_start_x;
     mzt_col_table drag_col_start_table;
+    mzt_col_solved drag_col_start_solved;
     mzt_col_solved last_solved_cols;
     float last_col_x[MAX_ACTIVE_COLS];
     float last_col_w[MAX_ACTIVE_COLS];
@@ -546,11 +640,15 @@ struct mzt_ui {
     int drag_col_reorder_vis;
     bool drag_col_reorder_active;
     float drag_col_reorder_start_x;
+    float drag_col_last_swap_x;
+    int drag_col_last_swap_dir;
 
     int drag_tab_view;
     bool drag_tab_active;
     float drag_tab_start_x;
     float drag_tab_start_y;
+    float drag_tab_last_swap_x;
+    int drag_tab_last_swap_dir;
     bool suppress_next_tab_click;
 
     /* SmoothScroller physics + OverlayScrollBar controllers */
@@ -599,7 +697,11 @@ struct mzt_ui {
     mzt_sidebar_tab live_lib_tab_sent;
     char live_lib_facet_sent[128];
     char live_lib_album_sent[128];
+    int live_lib_artist_req_off;
+    int live_lib_album_req_off;
+    int live_lib_track_req_off;
     bool live_radio_init_requested;
+    char last_details_path[512];
 
     bool live_search_dirty;
     double live_search_dirty_ms;
@@ -610,6 +712,7 @@ struct mzt_ui {
     uint64_t live_seen_playlists_rev;
     int64_t live_playlist_tracks_id_sent;
     char live_playlist_tracks_core_sent[128];
+    char live_snapshot_key_sent[128];
     int live_playlist_create_seq;
 
     bool live_files_roots_requested;
@@ -623,6 +726,7 @@ struct mzt_ui {
 
     bool live_ext_list_requested;
     uint64_t live_seen_ext_rev;
+    uint64_t live_ext_retry_rev;
     char live_ext_opened_id[96];
     int live_ext_subtab_sent;
 
@@ -783,9 +887,14 @@ int mzt_ui_current_row_height(const mzt_ui *ui);
 int mzt_ui_current_search_card_height(const mzt_ui *ui);
 
 bool mzt_right_sidebar_active(const mzt_layout_config *cfg, mzt_view view);
+void mzt_compute_center_split_heights(const mzt_layout_config *cfg, float avail_h,
+                                      float *out_alb_h, float *out_trk_h);
+void mzt_compute_right_split_heights(const mzt_layout_config *cfg, float avail_h, float out_h[3]);
+void mzt_ensure_queue_slice_coverage(mzt_ui *ui, mzt_ipc *ipc);
+bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action, mzt_ipc *ipc, SDL_Window *win);
 void mzt_build_active_columns(mzt_ui *ui);
 void mzt_solve_table_columns(mzt_ui *ui, float table_w, float out_w[MAX_ACTIVE_COLS]);
-void mzt_presolve_shell_metrics(mzt_ui *ui, float vw, float vh, mzt_shell_metrics *m);
+void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh, mzt_shell_metrics *m);
 const mzt_cat_track *mzt_resolve_active_track(const mzt_ui *ui, const mzt_ipc_state *ipc);
 
 /* Modal sheets frame builder (ui_sheets.c) */

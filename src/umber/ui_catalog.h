@@ -12,9 +12,9 @@
 #include <strings.h>
 
 enum {
-    MZT_CAT_MAX_TRACKS = 512,
-    MZT_CAT_MAX_FACETS = 256,
-    MZT_CAT_MAX_ALBUMS = 128,
+    MZT_CAT_MAX_TRACKS = 1024,
+    MZT_CAT_MAX_FACETS = 2048,
+    MZT_CAT_MAX_ALBUMS = 512,
 };
 
 typedef enum mzt_sidebar_tab {
@@ -324,8 +324,7 @@ static inline void cat_rebuild(mzt_catalog *cat, const mzt_ipc_state *ipc,
     cat->filtered_count = 0;
 
     /* Live IPC v2 path: populate directly from server library queries without synthetic metadata. */
-    if (ipc != NULL && ipc->conn == MZT_CONN_CONNECTED && ipc->protocol_version >= 2 &&
-        (ipc->lib_artists_loaded || ipc->lib_albums_loaded || ipc->lib_tracks_loaded)) {
+    if (ipc != NULL && ipc->conn == MZT_CONN_CONNECTED && ipc->protocol_version >= 2) {
         size_t nf = ipc->lib_artist_count;
         if (nf > (size_t)MZT_CAT_MAX_FACETS) nf = (size_t)MZT_CAT_MAX_FACETS;
         for (size_t i = 0U; i < nf; ++i) {

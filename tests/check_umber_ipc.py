@@ -172,20 +172,25 @@ def wait_for_runtime_ready(sock_path: Path, proc: subprocess.Popen, timeout: flo
 def run_demo_and_capture_checks(umber_bin: Path, root: Path, env: dict[str, str]) -> None:
     help_res = subprocess.run([str(umber_bin), "--help"], capture_output=True, text=True, env=env, timeout=10)
     assert help_res.returncode == 0, f"--help failed: {help_res.stderr}"
-    assert "\u2014" not in (help_res.stdout + help_res.stderr), "Stray em-dash found in --help output"
+    help_text = help_res.stdout + help_res.stderr
+    assert "\u2014" not in help_text, "Stray em-dash found in --help output"
+    has_dev_tools = "--smoke-pins" in help_text
 
     jxl_path = root / "umber-shot.jxl"
     png_path = root / "umber-shot.png"
 
+    smoke_cmd = [
+        str(umber_bin),
+        "--demo-fixture",
+        "--backend", "cpu",
+        "--smoke-layout",
+    ]
+    if has_dev_tools:
+        smoke_cmd.append("--smoke-pins")
+    smoke_cmd.extend(["--capture", str(jxl_path)])
+
     res_jxl = subprocess.run(
-        [
-            str(umber_bin),
-            "--demo-fixture",
-            "--backend", "cpu",
-            "--smoke-layout",
-            "--smoke-pins",
-            "--capture", str(jxl_path),
-        ],
+        smoke_cmd,
         capture_output=True,
         text=True,
         env=env,
@@ -209,9 +214,24 @@ def run_demo_and_capture_checks(umber_bin: Path, root: Path, env: dict[str, str]
         "ctrl_scroll_ok",
         "context_menu_ok",
         "zero_emdash_ok",
+        "menu_actions_ok",
+        "splitter_drag_ok",
+        "col_resize_1to1_ok",
+        "ghost_sb_cleared_ok",
+        "tall_viewport_ok",
+        "search_queue_isolated_ok",
+        "unrated_stars_ok",
     ):
         assert layout_data.get(req_key) is True, f"Expected {req_key}=true in LAYOUT_SMOKE_JSON: {layout_data}"
-    assert "PINS_SMOKE_JSON {\"ok\":true" in res_jxl.stdout, f"Missing PINS_SMOKE_JSON ok:\n{res_jxl.stdout}"
+    if has_dev_tools:
+        assert "PINS_SMOKE_JSON {\"ok\":true" in res_jxl.stdout, f"Missing PINS_SMOKE_JSON ok:\n{res_jxl.stdout}"
+        pins_line = next(
+            (ln for ln in res_jxl.stdout.splitlines() if ln.startswith("PINS_SMOKE_JSON ")),
+            "",
+        )
+        pins_data = json.loads(pins_line.split(" ", 1)[1])
+        assert pins_data.get("card_key_swallow_ok") is True, f"Expected card_key_swallow_ok: {pins_data}"
+        assert pins_data.get("f9_toggle_hide_ok") is True, f"Expected f9_toggle_hide_ok: {pins_data}"
     assert jxl_path.exists(), f"Missing JXL capture output: {jxl_path}"
     jxl_bytes = jxl_path.read_bytes()
     assert len(jxl_bytes) > 64 and is_valid_jxl(jxl_bytes), (

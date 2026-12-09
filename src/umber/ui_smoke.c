@@ -2,7 +2,9 @@
 #include "sha256.h"
 #include "studio_bridge.h"
 
+#if MUZAITEN_UMBER_DEV_TOOLS
 #include <umber/autopsy.h>
+#endif
 
 #include <math.h>
 #include <stdarg.h>
@@ -159,6 +161,29 @@ static void send_text_ev(mzt_ui *ui, mzt_ipc *ipc, const char *utf8) {
     memset(&ev, 0, sizeof(ev));
     ev.type = SDL_EVENT_TEXT_INPUT;
     ev.text.text = utf8;
+    (void)mzt_ui_handle_event(ui, &ev, ipc, NULL);
+}
+
+static void send_mouse_btn_ev(mzt_ui *ui, mzt_ipc *ipc, bool down, uint8_t button,
+                              float x, float y, uint8_t clicks) {
+    SDL_Event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+    ev.button.button = button;
+    ev.button.down = down;
+    ev.button.clicks = clicks;
+    ev.button.x = x;
+    ev.button.y = y;
+    (void)mzt_ui_handle_event(ui, &ev, ipc, NULL);
+}
+
+static void send_mouse_move_ev(mzt_ui *ui, mzt_ipc *ipc, float x, float y, SDL_MouseButtonFlags state) {
+    SDL_Event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_EVENT_MOUSE_MOTION;
+    ev.motion.x = x;
+    ev.motion.y = y;
+    ev.motion.state = state;
     (void)mzt_ui_handle_event(ui, &ev, ipc, NULL);
 }
 
@@ -400,11 +425,13 @@ static bool boxes_overlap(const gishur_box *a, const gishur_box *b) {
            (a->y + 0.5f < b->y + b->height) && (b->y + 0.5f < a->y + a->height);
 }
 
-static bool validate_frame_geometry(const gishur_frame *f, float vw, float vh, const char *label) {
-    if (f == NULL || f->boxes == NULL || f->node_count == 0U) {
+static bool validate_frame_geometry(const mzt_ui *ui, const gishur_frame *f,
+                                    float vw, float vh, const char *label) {
+    if (ui == NULL || f == NULL || f->boxes == NULL || f->node_count == 0U) {
         fprintf(stderr, "smoke-layout[%s]: empty gishur frame\n", label);
         return false;
     }
+    gishur_hit_config hcfg = mzt_ui_hit_config();
     for (uint32_t i = 0U; i < f->node_count; ++i) {
         const gishur_box *b = &f->boxes[i];
         if (!isfinite(b->x) || !isfinite(b->y) || !isfinite(b->width) || !isfinite(b->height)) {
@@ -412,13 +439,21 @@ static bool validate_frame_geometry(const gishur_frame *f, float vw, float vh, c
             return false;
         }
         if (b->width < -0.5f || b->height < -0.5f) {
-            fprintf(stderr, "smoke-layout[%s]: negative dimensions at node %u (%.1fx%.1f)\n", label, i, b->width, b->height);
+            fprintf(stderr, "smoke-layout[%s]: negative dimensions at node %u (%.1fx%.1f)\n",
+                    label, i, (double)b->width, (double)b->height);
             return false;
         }
-        if (b->x < -1.0f || b->y < -1.0f || b->x + b->width > vw + 1.5f || b->y + b->height > vh + 1.5f) {
-            fprintf(stderr, "smoke-layout[%s]: box out of bounds at node %u: (%.1f,%.1f %.1fx%.1f) vs %.0fx%.0f\n",
-                    label, i, b->x, b->y, b->width, b->height, vw, vh);
-            return false;
+        gishur_rect vr = {0};
+        if (ui->gctx != NULL &&
+            gishur_ctx_node_visible_rect(ui->gctx, gishur_node_idx_make(i), &hcfg, &vr)) {
+            if (vr.x < -1.0f || vr.y < -1.0f ||
+                vr.x + vr.width > vw + 1.5f || vr.y + vr.height > vh + 1.5f) {
+                fprintf(stderr,
+                        "smoke-layout[%s]: visible rect out of bounds at node %u: (%.1f,%.1f %.1fx%.1f) vs %.0fx%.0f\n",
+                        label, i, (double)vr.x, (double)vr.y, (double)vr.width, (double)vr.height,
+                        (double)vw, (double)vh);
+                return false;
+            }
         }
     }
     uint64_t hids[3] = {ID_ARTIST_SIDEBAR, ID_CENTER_PANE, ID_RIGHT_SIDEBAR};
@@ -449,6 +484,26 @@ static bool validate_frame_geometry(const gishur_frame *f, float vw, float vh, c
             }
         }
     }
+    uint64_t rsids[3] = {ID_RS_QUEUE_PANE, ID_RS_INFO_PANE, ID_RS_ART_PANE};
+    gishur_box rsboxes[3];
+    bool rsfound[3] = {false, false, false};
+    for (int i = 0; i < 3; ++i) {
+        rsfound[i] = mzt_find_box(f, rsids[i], &rsboxes[i]);
+    }
+    for (int i = 0; i < 3; ++i) {
+        for (int j = i + 1; j < 3; ++j) {
+            if (rsfound[i] && rsfound[j] && boxes_overlap(&rsboxes[i], &rsboxes[j])) {
+                fprintf(stderr, "smoke-layout[%s]: right sidebar panes overlap (%d vs %d)\n", label, i, j);
+                return false;
+            }
+        }
+    }
+    gishur_box alb_b = {0}, tbl_b = {0};
+    if (mzt_find_box(f, ID_ALBUM_PANE, &alb_b) && mzt_find_box(f, ID_TABLE_PANE, &tbl_b) &&
+        boxes_overlap(&alb_b, &tbl_b)) {
+        fprintf(stderr, "smoke-layout[%s]: center album and track panes overlap\n", label);
+        return false;
+    }
     return true;
 }
 
@@ -465,7 +520,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     for (int p = 0; p < 3; ++p) {
         mzt_ui_apply_preset(ui, presets[p], true);
         if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf) ||
-            !validate_frame_geometry(&ui->last_gframe, vw, vh, mzt_preset_name(presets[p]))) {
+            !validate_frame_geometry(ui, &ui->last_gframe, vw, vh, mzt_preset_name(presets[p]))) {
             return false;
         }
         gishur_box pb = {0}, body = {0}, as = {0}, rs = {0}, ag = {0};
@@ -513,7 +568,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     mzt_ui_set_theme(ui, MZT_THEME_DARK);
     ui->layout.show_status_bar = true;
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf) ||
-        !validate_frame_geometry(&ui->last_gframe, vw, vh, "dark-with-status")) {
+        !validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "dark-with-status")) {
         return false;
     }
     gishur_box chk = {0}, pb = {0}, body = {0};
@@ -529,7 +584,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     ui->layout.show_status_bar = false;
     ui->layout.player_bar_bottom = true;
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf) ||
-        !validate_frame_geometry(&ui->last_gframe, vw, vh, "toggles")) {
+        !validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "toggles")) {
         return false;
     }
     if (mzt_find_box(&ui->last_gframe, ID_MENU_STRIP, &chk) ||
@@ -551,7 +606,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         return false;
     }
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf) ||
-        !validate_frame_geometry(&ui->last_gframe, vw, vh, "tab-reorder")) {
+        !validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "tab-reorder")) {
         return false;
     }
     gishur_box b_lib = {0}, b_q = {0};
@@ -568,7 +623,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     ui->layout.col_album = false;
     ui->layout.col_rating = false;
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf) ||
-        !validate_frame_geometry(&ui->last_gframe, vw, vh, "col-toggles")) {
+        !validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "col-toggles")) {
         return false;
     }
     bool found_album = false, found_rating = false;
@@ -891,33 +946,350 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         }
     }
     if (inline_idx < 0 || sep_idx < 0 || !mzt_ui_invoke_ctx_action(ui, inline_idx, ipc, NULL) ||
-        ui->layout.tracks_art_mode != MZT_ART_INLINE) {
-        fprintf(stderr, "smoke-layout: toggling Art inline in Title via context menu failed\n");
+        ui->layout.tracks_art_mode != MZT_ART_BOTH) {
+        fprintf(stderr, "smoke-layout: toggling Art inline in Title from Separate did not reach Both (mode=%d)\n",
+                (int)ui->layout.tracks_art_mode);
         return false;
     }
-    /* Re-open and switch back to Separate Art column */
+    /* Re-open and disable Separate Art column -> Inline only */
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf) ||
         !mzt_ui_open_context_menu_at(ui, th_box.x + 24.0f, th_box.y + 10.0f, st) ||
         !mzt_ui_invoke_ctx_action(ui, sep_idx, ipc, NULL) ||
+        ui->layout.tracks_art_mode != MZT_ART_INLINE) {
+        fprintf(stderr, "smoke-layout: toggling Separate Art column from Both did not reach Inline (mode=%d)\n",
+                (int)ui->layout.tracks_art_mode);
+        return false;
+    }
+    /* Re-open and re-enable Separate -> Both, then toggle Inline off -> Separate */
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf) ||
+        !mzt_ui_open_context_menu_at(ui, th_box.x + 24.0f, th_box.y + 10.0f, st) ||
+        !mzt_ui_invoke_ctx_action(ui, sep_idx, ipc, NULL) ||
+        ui->layout.tracks_art_mode != MZT_ART_BOTH ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &uf) ||
+        !mzt_ui_open_context_menu_at(ui, th_box.x + 24.0f, th_box.y + 10.0f, st) ||
+        !mzt_ui_invoke_ctx_action(ui, inline_idx, ipc, NULL) ||
         ui->layout.tracks_art_mode != MZT_ART_SEPARATE) {
-        fprintf(stderr, "smoke-layout: toggling back to Separate Art column failed\n");
+        fprintf(stderr, "smoke-layout: completing 3-state artwork placement cycle failed (mode=%d)\n",
+                (int)ui->layout.tracks_art_mode);
         return false;
     }
 
-    /* 11. Verify zero em-dashes across all 10 top menus and entries */
+    /* 11. Verify zero em-dashes and valid unique enum actions across all 10 top menus */
     for (int mi = 0; mi < 10; ++mi) {
         if (strstr(MZT_MENU_ITEMS[mi], "\xE2\x80\x94") != NULL) {
             fprintf(stderr, "smoke-layout: forbidden em-dash in top menu '%s'\n", MZT_MENU_ITEMS[mi]);
             return false;
         }
         const mzt_menu_def *md = mzt_get_menu_def(mi);
-        if (md == NULL) continue;
+        if (md == NULL) {
+            fprintf(stderr, "smoke-layout: missing menu definition %d\n", mi);
+            return false;
+        }
         for (int ei = 0; ei < md->count; ++ei) {
-            if (md->entries[ei].label != NULL && strstr(md->entries[ei].label, "\xE2\x80\x94") != NULL) {
-                fprintf(stderr, "smoke-layout: forbidden em-dash in menu item '%s'\n", md->entries[ei].label);
+            const mzt_menu_entry *ent = &md->entries[ei];
+            if (ent->label != NULL && strstr(ent->label, "\xE2\x80\x94") != NULL) {
+                fprintf(stderr, "smoke-layout: forbidden em-dash in menu item '%s'\n", ent->label);
                 return false;
             }
+            if (!ent->is_sep) {
+                if (ent->action_id <= MZT_ACT_NONE || ent->action_id > MZT_ACT_HELP_ABOUT) {
+                    fprintf(stderr, "smoke-layout: menu %d entry %d ('%s') has invalid action_id %d\n",
+                            mi, ei, ent->label != NULL ? ent->label : "", (int)ent->action_id);
+                    return false;
+                }
+                for (int ej = ei + 1; ej < md->count; ++ej) {
+                    if (!md->entries[ej].is_sep && md->entries[ej].action_id == ent->action_id) {
+                        fprintf(stderr, "smoke-layout: duplicate action_id %d in menu %d\n",
+                                (int)ent->action_id, mi);
+                        return false;
+                    }
+                }
+            }
         }
+    }
+
+    /* 12. Verify enum-dispatched menu actions + compact menu picker button */
+    mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+    mzt_ui_set_theme(ui, MZT_THEME_LIGHT);
+    ui->menu_compact_menu = false;
+    ui->request_arm_pin = false;
+    if (!mzt_ui_execute_menu_action(ui, MZT_ACT_VIEW_ART_INLINE, ipc, NULL) ||
+        ui->layout.tracks_art_mode != MZT_ART_BOTH ||
+        !mzt_ui_execute_menu_action(ui, MZT_ACT_VIEW_ART_SEPARATE, ipc, NULL) ||
+        ui->layout.tracks_art_mode != MZT_ART_INLINE ||
+        !mzt_ui_execute_menu_action(ui, MZT_ACT_VIEW_ART_SEPARATE, ipc, NULL) ||
+        ui->layout.tracks_art_mode != MZT_ART_BOTH ||
+        !mzt_ui_execute_menu_action(ui, MZT_ACT_VIEW_ART_INLINE, ipc, NULL) ||
+        ui->layout.tracks_art_mode != MZT_ART_SEPARATE) {
+        fprintf(stderr, "smoke-layout: menu View artwork actions misaligned\n");
+        return false;
+    }
+    if (!mzt_ui_execute_menu_action(ui, MZT_ACT_SET_THEME, ipc, NULL) ||
+        ui->layout.theme != MZT_THEME_DARK ||
+        !mzt_ui_execute_menu_action(ui, MZT_ACT_SET_THEME, ipc, NULL) ||
+        ui->layout.theme != MZT_THEME_LIGHT) {
+        fprintf(stderr, "smoke-layout: menu Settings theme toggle misaligned\n");
+        return false;
+    }
+    if (!mzt_ui_execute_menu_action(ui, MZT_ACT_SET_COMPACT_MENU, ipc, NULL) ||
+        !ui->menu_compact_menu || ui->request_arm_pin) {
+        fprintf(stderr, "smoke-layout: menu Compact Menu toggle misaligned (compact=%d pin_arm=%d)\n",
+                ui->menu_compact_menu ? 1 : 0, ui->request_arm_pin ? 1 : 0);
+        return false;
+    }
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+    gishur_box compact_btn = {0};
+    if (!mzt_find_box(&ui->last_gframe, ID_MENU_ITEM_BASE, &compact_btn)) {
+        fprintf(stderr, "smoke-layout: missing compact Menu button\n");
+        return false;
+    }
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT,
+                      compact_btn.x + compact_btn.width * 0.5f,
+                      compact_btn.y + compact_btn.height * 0.5f, 1U);
+    if (!ui->compact_menu_open) {
+        fprintf(stderr, "smoke-layout: clicking compact Menu button did not open picker\n");
+        return false;
+    }
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf) ||
+        !ui->popup_compact_picker_rect.visible) {
+        fprintf(stderr, "smoke-layout: compact menu picker popup rect not emitted\n");
+        return false;
+    }
+    (void)mzt_ui_execute_menu_action(ui, MZT_ACT_SET_COMPACT_MENU, ipc, NULL);
+    if (ui->menu_compact_menu) {
+        fprintf(stderr, "smoke-layout: disabling compact menu failed\n");
+        return false;
+    }
+    if (!mzt_ui_execute_menu_action(ui, MZT_ACT_QUEUE_SHOW, ipc, NULL) || ui->view != MZT_VIEW_QUEUE ||
+        !mzt_ui_execute_menu_action(ui, MZT_ACT_HIST_SCROBBLERS, ipc, NULL) ||
+        ui->view != MZT_VIEW_HISTORY || ui->history_subtab != 1 ||
+        !mzt_ui_execute_menu_action(ui, MZT_ACT_PL_SHOW, ipc, NULL) || ui->view != MZT_VIEW_PLAYLISTS ||
+        !mzt_ui_execute_menu_action(ui, MZT_ACT_HELP_DIAG, ipc, NULL) || ui->view != MZT_VIEW_DIAGNOSTICS) {
+        fprintf(stderr, "smoke-layout: menu view navigation actions misaligned\n");
+        return false;
+    }
+
+    /* 13. Verify Right Sidebar Track Info splitter & Center V splitter change solved Gishur heights */
+    mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf) ||
+        !validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "splitter-before")) {
+        return false;
+    }
+    gishur_box rs_info_before = {0}, alb_before = {0};
+    if (!mzt_find_box(&ui->last_gframe, ID_RS_INFO_PANE, &rs_info_before) ||
+        !mzt_find_box(&ui->last_gframe, ID_ALBUM_PANE, &alb_before) ||
+        !ui->split_rects[MZT_SPLIT_RS_Q_INFO].visible ||
+        !ui->split_rects[MZT_SPLIT_CENTER_V].visible) {
+        fprintf(stderr, "smoke-layout: missing right info or center vertical splitter geometry\n");
+        return false;
+    }
+    {
+        float sx = ui->split_rects[MZT_SPLIT_RS_Q_INFO].x + ui->split_rects[MZT_SPLIT_RS_Q_INFO].w * 0.5f;
+        float sy = ui->split_rects[MZT_SPLIT_RS_Q_INFO].y + ui->split_rects[MZT_SPLIT_RS_Q_INFO].h * 0.5f;
+        send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, sx, sy, 1U);
+        send_mouse_move_ev(ui, ipc, sx, sy - 40.0f, SDL_BUTTON_LMASK);
+        send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, sx, sy - 40.0f, 1U);
+    }
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf) ||
+        !validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "splitter-rs-info")) {
+        return false;
+    }
+    gishur_box rs_info_after = {0};
+    if (!mzt_find_box(&ui->last_gframe, ID_RS_INFO_PANE, &rs_info_after) ||
+        rs_info_after.height < rs_info_before.height + 25.0f) {
+        fprintf(stderr, "smoke-layout: MZT_SPLIT_RS_Q_INFO drag did not resize ID_RS_INFO_PANE (%.1f -> %.1f)\n",
+                (double)rs_info_before.height, (double)rs_info_after.height);
+        return false;
+    }
+    {
+        float sx = ui->split_rects[MZT_SPLIT_CENTER_V].x + ui->split_rects[MZT_SPLIT_CENTER_V].w * 0.5f;
+        float sy = ui->split_rects[MZT_SPLIT_CENTER_V].y + ui->split_rects[MZT_SPLIT_CENTER_V].h * 0.5f;
+        send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, sx, sy, 1U);
+        send_mouse_move_ev(ui, ipc, sx, sy + 45.0f, SDL_BUTTON_LMASK);
+        send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, sx, sy + 45.0f, 1U);
+    }
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf) ||
+        !validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "splitter-center-v")) {
+        return false;
+    }
+    gishur_box alb_after = {0};
+    if (!mzt_find_box(&ui->last_gframe, ID_ALBUM_PANE, &alb_after) ||
+        alb_after.height < alb_before.height + 25.0f) {
+        fprintf(stderr, "smoke-layout: MZT_SPLIT_CENTER_V drag did not resize ID_ALBUM_PANE (%.1f -> %.1f)\n",
+                (double)alb_before.height, (double)alb_after.height);
+        return false;
+    }
+
+    /* 14. Verify column resize drag tracks pointer 1:1 across frame rebuilds (no runaway) */
+    mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+    ui->layout.show_right_sidebar = false;
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+    gishur_box q_th = {0};
+    int drag_ci = -1;
+    for (int ci = 0; ci + 1 < ui->active_col_count; ++ci) {
+        if (ui->active_cols[ci].col_kind == COL_KIND_TITLE) {
+            drag_ci = ci;
+            break;
+        }
+    }
+    if (drag_ci < 0 || !mzt_find_box(&ui->last_gframe, ID_TABLE_HEADER, &q_th)) {
+        fprintf(stderr, "smoke-layout: missing Title column for 1:1 resize drag test\n");
+        return false;
+    }
+    {
+        float w_before = ui->last_col_w[drag_ci];
+        float hx = ui->last_col_x[drag_ci] + ui->last_col_w[drag_ci] + 3.0f;
+        float hy = q_th.y + q_th.height * 0.5f;
+        send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, hx, hy, 1U);
+        if (ui->drag_col_handle != drag_ci) {
+            fprintf(stderr, "smoke-layout: column resize handle hit mismatch (got %d expected %d)\n",
+                    ui->drag_col_handle, drag_ci);
+            return false;
+        }
+        for (int step = 1; step <= 5; ++step) {
+            send_mouse_move_ev(ui, ipc, hx + (float)step * 6.0f, hy, SDL_BUTTON_LMASK);
+            if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+        }
+        send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, hx + 30.0f, hy, 1U);
+        if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+        float w_after = ui->last_col_w[drag_ci];
+        float delta = w_after - w_before;
+        if (fabsf(delta - 30.0f) > 6.0f) {
+            fprintf(stderr, "smoke-layout: column resize drag runaway/drift (before=%.1f after=%.1f delta=%.1f)\n",
+                    (double)w_before, (double)w_after, (double)delta);
+            return false;
+        }
+    }
+
+    /* 15. Verify view switch clears unused OverlayScrollBar hit rects (zero ghost hits) */
+    mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+    ui->layout.show_right_sidebar = false;
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+    if (ui->facet_sb.last_vp.w > 0.0f || ui->facet_sb.last_max_scroll > 0.0 ||
+        ui->album_sb.last_vp.w > 0.0f || ui->album_sb.last_max_scroll > 0.0 ||
+        ui->rs_queue_sb.last_vp.w > 0.0f || ui->rs_queue_sb.last_max_scroll > 0.0) {
+        fprintf(stderr, "smoke-layout: hidden OverlayScrollBar retained stale hit rect after view switch\n");
+        return false;
+    }
+
+    /* 16. Verify tall viewport (>48 rows/facets, zero cutoff), Search/Queue isolation, and unrated stars */
+    mzt_ipc_state *syn = (mzt_ipc_state *)calloc(1U, sizeof(mzt_ipc_state));
+    mzt_track *syn_q = (mzt_track *)calloc(100U, sizeof(mzt_track));
+    mzt_lib_artist *syn_ar = (mzt_lib_artist *)calloc(100U, sizeof(mzt_lib_artist));
+    mzt_lib_album *syn_al = (mzt_lib_album *)calloc(80U, sizeof(mzt_lib_album));
+    mzt_track *syn_lt = (mzt_track *)calloc(100U, sizeof(mzt_track));
+    if (syn == NULL || syn_q == NULL || syn_ar == NULL || syn_al == NULL || syn_lt == NULL) {
+        free(syn); free(syn_q); free(syn_ar); free(syn_al); free(syn_lt);
+        return false;
+    }
+    syn->conn = MZT_CONN_CONNECTED;
+    syn->protocol_version = 2;
+    syn->queue_items = syn_q;
+    syn->queue_count = 100U;
+    syn->queue_cap = 100U;
+    syn->queue_total = 100;
+    syn->queue_slice_offset = 0;
+    syn->lib_artists = syn_ar;
+    syn->lib_artists_loaded = true;
+    syn->lib_artist_count = 100U;
+    syn->lib_artist_cap = 100U;
+    syn->lib_artist_total = 100;
+    syn->lib_albums = syn_al;
+    syn->lib_albums_loaded = true;
+    syn->lib_album_count = 80U;
+    syn->lib_album_cap = 80U;
+    syn->lib_album_total = 80;
+    syn->lib_tracks = syn_lt;
+    syn->lib_tracks_loaded = true;
+    syn->lib_track_count = 100U;
+    syn->lib_track_cap = 100U;
+    syn->lib_track_total = 100;
+    for (int i = 0; i < 100; ++i) {
+        mzt_track *qi = &syn_q[i];
+        qi->index = i;
+        snprintf(qi->path, sizeof(qi->path), "/music/smoke_unrated_%03d.flac", i);
+        snprintf(qi->title, sizeof(qi->title), "Smoke Track %03d", i);
+        snprintf(qi->artist, sizeof(qi->artist), "Smoke Artist %03d", i);
+        snprintf(qi->album, sizeof(qi->album), "Smoke Album %03d", i % 80);
+        qi->duration_sec = 215.0;
+        qi->effective_rating = -1;
+
+        mzt_lib_artist *ar = &syn_ar[i];
+        ar->id = (int64_t)(i + 1);
+        snprintf(ar->selection_key, sizeof(ar->selection_key), "artist:%03d", i);
+        snprintf(ar->name, sizeof(ar->name), "Smoke Artist %03d", i);
+        ar->album_count = 1;
+
+        mzt_track *lt = &syn_lt[i];
+        lt->index = i;
+        snprintf(lt->path, sizeof(lt->path), "/music/smoke_unrated_%03d.flac", i);
+        snprintf(lt->title, sizeof(lt->title), "Smoke Track %03d", i);
+        snprintf(lt->artist, sizeof(lt->artist), "Smoke Artist %03d", i);
+        snprintf(lt->album, sizeof(lt->album), "Smoke Album %03d", i % 80);
+        lt->duration_sec = 215.0;
+        lt->effective_rating = -1;
+    }
+    for (int i = 0; i < 80; ++i) {
+        mzt_lib_album *al = &syn_al[i];
+        al->id = (int64_t)(i + 1);
+        snprintf(al->selection_key, sizeof(al->selection_key), "album:%03d", i);
+        snprintf(al->title, sizeof(al->title), "Smoke Album %03d", i);
+        snprintf(al->album_artist, sizeof(al->album_artist), "Smoke Artist %03d", i);
+        al->track_count = 1;
+        al->effective_rating = -1;
+        al->average_rating = -1;
+    }
+
+    mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+    ui->layout.show_right_sidebar = false;
+    ui->layout.tracks_row_height = 22;
+    ui->layout.artists_row_height = 20;
+    ui->queue_scroll_y = 0.0;
+    ui->facet_scroll_y = 0.0;
+    mzt_ui_set_search_query(ui, "zzznomatch");
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    bool tall_q_ok = mzt_ui_build_frame(ui, 1800, 1300, syn, rnd, &uf) &&
+                     validate_frame_geometry(ui, &ui->last_gframe, 1800.0f, 1300.0f, "tall-queue") &&
+                     ui->vis_row_count > 48;
+    int empty_star_cmds = 0;
+    for (uint32_t k = 0U; k < uf.count; ++k) {
+        const umber_command *cmd = &uf.commands[k];
+        if (cmd->kind == UMBER_IMAGE && cmd->ref == MZT_IMG_STAR_EMPTY &&
+            cmd->element >= (uint32_t)ID_ROW_BASE && cmd->element < (uint32_t)(ID_ROW_BASE + 16U)) {
+            empty_star_cmds++;
+        }
+    }
+    mzt_ui_set_search_query(ui, "");
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    bool tall_lib_ok = mzt_ui_build_frame(ui, 1800, 1300, syn, rnd, &uf) &&
+                       validate_frame_geometry(ui, &ui->last_gframe, 1800.0f, 1300.0f, "tall-library") &&
+                       ui->vis_facet_count > 48;
+    free(syn_lt);
+    free(syn_al);
+    free(syn_ar);
+    free(syn_q);
+    free(syn);
+    mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+    (void)mzt_ui_build_frame(ui, width, height, st, rnd, &uf);
+
+    if (!tall_q_ok) {
+        fprintf(stderr, "smoke-layout: tall queue check failed (vis_rows=%d with non-empty search query)\n",
+                ui->vis_row_count);
+        return false;
+    }
+    if (empty_star_cmds != 5) {
+        fprintf(stderr, "smoke-layout: unrated queue row 0 expected 5 empty star commands, got %d\n",
+                empty_star_cmds);
+        return false;
+    }
+    if (!tall_lib_ok) {
+        fprintf(stderr, "smoke-layout: tall library check failed (vis_facets=%d)\n", ui->vis_facet_count);
+        return false;
     }
 
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
@@ -926,7 +1298,9 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"json_roundtrip_ok\":true,\"dsl_roundtrip_ok\":true,\"dsl_invalid_refused_ok\":true,"
            "\"skin_parse_ok\":true,\"hash_state_ok\":true,\"column_trade_ok\":true,"
            "\"ctrl_scroll_ok\":true,\"context_menu_ok\":true,\"zero_emdash_ok\":true,"
-           "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
+           "\"menu_actions_ok\":true,\"splitter_drag_ok\":true,\"col_resize_1to1_ok\":true,"
+           "\"ghost_sb_cleared_ok\":true,\"tall_viewport_ok\":true,\"search_queue_isolated_ok\":true,"
+           "\"unrated_stars_ok\":true,\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
            save_path);
     fflush(stdout);
     return true;
@@ -935,6 +1309,12 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 bool mzt_ui_run_smoke_pins(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                            mzt_studio_bridge *studio, int width, int height,
                            const char *offscreen_shot, const char *dump_umbf) {
+#if !MUZAITEN_UMBER_DEV_TOOLS
+    (void)ui; (void)ipc; (void)rnd; (void)studio;
+    (void)width; (void)height; (void)offscreen_shot; (void)dump_umbf;
+    fprintf(stderr, "smoke-pins: dev tools disabled at build time\n");
+    return false;
+#else
     if (ui == NULL || ipc == NULL || rnd == NULL || studio == NULL) return false;
     umber_studio_pins *pins = mzt_studio_bridge_pins(studio);
     if (pins == NULL) return false;
@@ -944,6 +1324,7 @@ bool mzt_ui_run_smoke_pins(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     mzt_ui_set_theme(ui, MZT_THEME_LIGHT);
     mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
     mzt_studio_bridge_set_active(studio, false);
+    mzt_studio_bridge_set_pins_visible(studio, true);
 
     umber_frame uf = {0};
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) {
@@ -1032,6 +1413,25 @@ bool mzt_ui_run_smoke_pins(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         fprintf(stderr, "smoke-pins: Up/Down caret navigation failed (end=%d up=%d down=%d)\n",
                 row_end, row_up, row_down);
         return false;
+    }
+
+    /* Open pin card must swallow printable keydowns (Space, 1, R) so player shortcuts never fire. */
+    {
+        static const SDL_Keycode swallow_keys[3] = {SDLK_SPACE, SDLK_1, SDLK_R};
+        for (int ki = 0; ki < 3; ++ki) {
+            SDL_Event kev;
+            memset(&kev, 0, sizeof(kev));
+            kev.type = SDL_EVENT_KEY_DOWN;
+            kev.key.key = swallow_keys[ki];
+            kev.key.mod = SDL_KMOD_NONE;
+            bool consumed = false;
+            (void)mzt_studio_bridge_handle_event(studio, ui, rnd, &uf, &kev, width, height, NULL, &consumed);
+            if (!consumed || umber_studio_pins_open_index(pins) != i1) {
+                fprintf(stderr, "smoke-pins: open pin card did not swallow key index %d (consumed=%d open=%d)\n",
+                        ki, consumed ? 1 : 0, umber_studio_pins_open_index(pins));
+                return false;
+            }
+        }
     }
 
     /* Clean pre-overlay PNG + UMBF v4 capture & umber_capture_read verification. */
@@ -1151,19 +1551,44 @@ bool mzt_ui_run_smoke_pins(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         return false;
     }
 
+    /* Toggling F9 off must hide pin overlays cleanly. */
+    {
+        SDL_Event f9;
+        memset(&f9, 0, sizeof(f9));
+        f9.type = SDL_EVENT_KEY_DOWN;
+        f9.key.key = SDLK_F9;
+        f9.key.mod = SDL_KMOD_NONE;
+        bool consumed = false;
+        (void)mzt_studio_bridge_handle_event(studio, ui, rnd, &uf, &f9, 1440, 900, NULL, &consumed);
+        if (!consumed || mzt_studio_bridge_pins_visible(studio) || mzt_studio_bridge_has_overlay(studio)) {
+            fprintf(stderr, "smoke-pins: F9 toggle off did not hide pin overlays (consumed=%d vis=%d overlay=%d)\n",
+                    consumed ? 1 : 0, mzt_studio_bridge_pins_visible(studio) ? 1 : 0,
+                    mzt_studio_bridge_has_overlay(studio) ? 1 : 0);
+            return false;
+        }
+    }
+
     printf("PINS_SMOKE_JSON {\"ok\":true,\"pin_count\":2,\"pin1_node\":\"%s\",\"pin2_node\":\"%s\","
            "\"wrapped_lines\":%d,\"card_wrapped\":%d,\"grapheme_backspace_ok\":true,"
+           "\"card_key_swallow_ok\":true,\"f9_toggle_hide_ok\":true,"
            "\"compat_json_ok\":true,\"umbf_frames\":1,\"umbf_cmds\":%u,\"umbf_names\":%u,"
            "\"pin2_before\":[%.1f,%.1f],\"pin2_after\":[%.1f,%.1f],\"tracked_after_resize\":true}\n",
            n0_lbl, n1_lbl, wrapped_lines, cv.wrapped_count, umbf_cmds, umbf_names,
            (double)p1_x1, (double)p1_y1, (double)p1_x2, (double)p1_y2);
     fflush(stdout);
     return true;
+#endif
 }
 
 bool mzt_ui_run_smoke_studio(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                              mzt_studio_bridge *studio, int width, int height,
                              const char *offscreen_shot) {
+#if !MUZAITEN_UMBER_DEV_TOOLS
+    (void)ui; (void)ipc; (void)rnd; (void)studio;
+    (void)width; (void)height; (void)offscreen_shot;
+    fprintf(stderr, "smoke-studio: dev tools disabled at build time\n");
+    return false;
+#else
     if (ui == NULL || ipc == NULL || rnd == NULL || studio == NULL) return false;
     umber_studio_ctx *ctx = mzt_studio_bridge_ctx(studio);
     if (ctx == NULL) return false;
@@ -1292,4 +1717,5 @@ bool mzt_ui_run_smoke_studio(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            metrics_ok_tabs, (double)new_artist_w, mzt_theme_name(new_theme));
     fflush(stdout);
     return true;
+#endif
 }

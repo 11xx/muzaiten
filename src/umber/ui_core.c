@@ -35,109 +35,111 @@ const char *const MZT_MENU_ITEMS[10] = {
 /* ==================== Exact 10-Menu Top Bar Definitions (QT_CLASSIC_REFSPEC.md Section 3.1) ==================== */
 
 static const mzt_menu_entry MENU_LIBRARY_ITEMS[] = {
-    {"Scan enabled source directories", "F5", false, false, false, 105},
-    {"Stop scan", NULL, false, false, false, 112},
-    {"Force full rescan", NULL, false, false, false, 106},
-    {NULL, NULL, true, false, false, 0},
-    {"Show guessed metadata while scanning", NULL, false, true, false, 108},
-    {"Open library directory...", "Ctrl+O", false, false, false, 101},
-    {"Rating tags", NULL, false, false, false, 111},
+    {"Scan enabled source directories", "F5", false, false, false, MZT_ACT_LIB_SCAN},
+    {"Stop scan", NULL, false, false, false, MZT_ACT_LIB_STOP_SCAN},
+    {"Force full rescan", NULL, false, false, false, MZT_ACT_LIB_FORCE_RESCAN},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Show guessed metadata while scanning", NULL, false, true, false, MZT_ACT_LIB_GUESSED_META},
+    {"Open library directory...", "Ctrl+O", false, false, false, MZT_ACT_LIB_OPEN_DIR},
+    {"Rating tags", NULL, false, false, false, MZT_ACT_LIB_RATING_TAGS},
 };
 
 static const mzt_menu_entry MENU_VIEW_ITEMS[] = {
-    {"Show tab bar", NULL, false, true, false, 201},
-    {"Customize tabs...", NULL, false, false, false, 202},
-    {NULL, NULL, true, false, false, 0},
-    {"Show track information pane", NULL, false, true, false, 203},
-    {"Track information panel...", NULL, false, false, false, 204},
-    {"Album art resolution...", NULL, false, false, false, 205},
-    {NULL, NULL, true, false, false, 0},
-    {"Separate Art column", NULL, false, true, false, 212},
-    {"Art inline in Title", NULL, false, true, false, 213},
-    {NULL, NULL, true, false, false, 0},
-    {"Save layout to config...", NULL, false, false, false, 214},
-    {"Save skin to config...", NULL, false, false, false, 215},
-    {"Reset layout to base", NULL, false, false, false, 216},
-    {"Reset all view preferences", NULL, false, false, false, 211},
+    {"Show tab bar", NULL, false, true, false, MZT_ACT_VIEW_TAB_BAR},
+    {"Customize tabs...", NULL, false, false, false, MZT_ACT_VIEW_CUSTOMIZE_TABS},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Show track information pane", NULL, false, true, false, MZT_ACT_VIEW_TRACK_INFO},
+    {"Track information panel...", NULL, false, false, false, MZT_ACT_VIEW_TRACK_INFO_PANEL},
+    {"Album art resolution...", NULL, false, false, false, MZT_ACT_VIEW_ART_RES},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Separate Art column", NULL, false, true, false, MZT_ACT_VIEW_ART_SEPARATE},
+    {"Art inline in Title", NULL, false, true, false, MZT_ACT_VIEW_ART_INLINE},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Save layout to config...", NULL, false, false, false, MZT_ACT_VIEW_SAVE_LAYOUT},
+    {"Save skin to config...", NULL, false, false, false, MZT_ACT_VIEW_SAVE_SKIN},
+    {"Reset layout to base", NULL, false, false, false, MZT_ACT_VIEW_RESET_LAYOUT},
+    {"Reset all view preferences", NULL, false, false, false, MZT_ACT_VIEW_RESET_ALL},
 };
 
 static const mzt_menu_entry MENU_QUEUE_ITEMS[] = {
-    {"Show queue", "1", false, false, false, 301},
-    {NULL, NULL, true, false, false, 0},
-    {"Clear play-next priority", NULL, false, false, false, 302},
-    {"Remove duplicates", NULL, false, false, false, 308},
-    {"Clear queue", NULL, false, false, false, 303},
-    {NULL, NULL, true, false, false, 0},
-    {"Save current queue as...", "Ctrl+S", false, false, false, 304},
-    {"Restore saved queue...", NULL, false, false, false, 305},
+    {"Show queue", "1", false, false, false, MZT_ACT_QUEUE_SHOW},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Clear play-next priority", NULL, false, false, false, MZT_ACT_QUEUE_CLEAR_PLAY_NEXT},
+    {"Remove duplicates", NULL, false, false, false, MZT_ACT_QUEUE_DEDUPE},
+    {"Clear queue", NULL, false, false, false, MZT_ACT_QUEUE_CLEAR},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Save current queue as...", "Ctrl+S", false, false, false, MZT_ACT_QUEUE_SAVE_AS},
+    {"Restore saved queue...", NULL, false, false, false, MZT_ACT_QUEUE_RESTORE},
 };
 
 static const mzt_menu_entry MENU_PLAYLISTS_ITEMS[] = {
-    {"Show playlists", "3", false, false, false, 401},
-    {NULL, NULL, true, false, false, 0},
-    {"New playlist...", "Ctrl+N", false, false, false, 402},
-    {NULL, NULL, true, false, false, 0},
-    {"Play playlist", NULL, false, false, false, 404},
-    {"Play playlist next", NULL, false, false, false, 405},
-    {"Add playlist to queue", NULL, false, false, false, 406},
-    {NULL, NULL, true, false, false, 0},
-    {"Rename playlist", "F2", false, false, false, 409},
-    {"Delete playlist", "Del", false, false, false, 411},
+    {"Show playlists", "3", false, false, false, MZT_ACT_PL_SHOW},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"New playlist...", "Ctrl+N", false, false, false, MZT_ACT_PL_NEW},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Play playlist", NULL, false, false, false, MZT_ACT_PL_PLAY},
+    {"Play playlist next", NULL, false, false, false, MZT_ACT_PL_PLAY_NEXT},
+    {"Add playlist to queue", NULL, false, false, false, MZT_ACT_PL_ENQUEUE},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Rename playlist", "F2", false, false, false, MZT_ACT_PL_RENAME},
+    {"Delete playlist", "Del", false, false, false, MZT_ACT_PL_DELETE},
 };
 
 static const mzt_menu_entry MENU_PLAYBACK_ITEMS[] = {
-    {"Find current track in library", "O", false, false, false, 501},
-    {NULL, NULL, true, false, false, 0},
-    {"Play / Pause", "Space", false, false, false, 506},
-    {"Next", "]", false, false, false, 507},
-    {"Previous", "[", false, false, false, 508},
-    {"Stop", NULL, false, false, false, 509},
-    {NULL, NULL, true, false, false, 0},
-    {"Stop after: Current song", NULL, false, false, false, 510},
-    {"Stop after: 15 minutes", NULL, false, false, false, 511},
-    {"Stop after: 30 minutes", NULL, false, false, false, 512},
-    {"Stop after: 1 hour", NULL, false, false, false, 513},
-    {"Cancel Stop after", NULL, false, false, false, 514},
+    {"Find current track in library", "O", false, false, false, MZT_ACT_PB_FIND_LIBRARY},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Play / Pause", "Space", false, false, false, MZT_ACT_PB_PLAY_PAUSE},
+    {"Next", "]", false, false, false, MZT_ACT_PB_NEXT},
+    {"Previous", "[", false, false, false, MZT_ACT_PB_PREV},
+    {"Stop", NULL, false, false, false, MZT_ACT_PB_STOP},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Stop after: Current song", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_1},
+    {"Stop after: 15 minutes", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_15M},
+    {"Stop after: 30 minutes", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_30M},
+    {"Stop after: 1 hour", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_60M},
+    {"Cancel Stop after", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_CANCEL},
 };
 
 static const mzt_menu_entry MENU_RADIO_ITEMS[] = {
-    {"Start radio from current track", NULL, false, false, false, 601},
-    {"Start artist radio", NULL, false, false, false, 602},
-    {NULL, NULL, true, false, false, 0},
-    {"Play Rediscovery mix", NULL, false, false, false, 604},
-    {"Play Deep cuts mix", NULL, false, false, false, 605},
-    {NULL, NULL, true, false, false, 0},
-    {"Stop radio", NULL, false, false, false, 603},
-    {"Adventurous (this session)", NULL, false, true, false, 606},
+    {"Start radio from current track", NULL, false, false, false, MZT_ACT_RADIO_FROM_TRACK},
+    {"Start artist radio", NULL, false, false, false, MZT_ACT_RADIO_ARTIST},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Play Rediscovery mix", NULL, false, false, false, MZT_ACT_RADIO_REDISCOVERY},
+    {"Play Deep cuts mix", NULL, false, false, false, MZT_ACT_RADIO_DEEPCUTS},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Stop radio", NULL, false, false, false, MZT_ACT_RADIO_STOP},
+    {"Adventurous (this session)", NULL, false, true, false, MZT_ACT_RADIO_ADVENTUROUS},
 };
 
 static const mzt_menu_entry MENU_HISTORY_ITEMS[] = {
-    {"Listening history", "6", false, false, false, 701},
-    {"Scrobblers", NULL, false, false, false, 702},
-    {NULL, NULL, true, false, false, 0},
-    {"Offline mode (buffer listens locally)", NULL, false, true, false, 703},
+    {"Listening history", "6", false, false, false, MZT_ACT_HIST_LOG},
+    {"Scrobblers", NULL, false, false, false, MZT_ACT_HIST_SCROBBLERS},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Offline mode (buffer listens locally)", NULL, false, true, false, MZT_ACT_HIST_OFFLINE},
 };
 
 static const mzt_menu_entry MENU_EXTENSIONS_ITEMS[] = {
-    {"Extensions catalogue", "7", false, false, false, 802},
-    {"Manage extensions", "Ctrl+Shift+A", false, false, false, 801},
-    {NULL, NULL, true, false, false, 0},
-    {"YouTube Music: Library", NULL, false, false, false, 803},
-    {"YouTube Music: Playlists", NULL, false, false, false, 804},
+    {"Extensions catalogue", "7", false, false, false, MZT_ACT_EXT_CATALOGUE},
+    {"Manage extensions", "Ctrl+Shift+A", false, false, false, MZT_ACT_EXT_MANAGE},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"YouTube Music: Library", NULL, false, false, false, MZT_ACT_EXT_YTM_LIBRARY},
+    {"YouTube Music: Playlists", NULL, false, false, false, MZT_ACT_EXT_YTM_PLAYLISTS},
 };
 
 static const mzt_menu_entry MENU_SETTINGS_ITEMS[] = {
-    {"Preferences...", "Ctrl+,", false, false, false, 901},
-    {"Light / Dark theme", "Ctrl+Shift+T", false, false, false, 906},
-    {"Use compact menu", NULL, false, true, false, 904},
-    {NULL, NULL, true, false, false, 0},
-    {"Toggle Studio (F12)", "F12", false, false, false, 907},
-    {"Drop Annotation Pin (F9)", "F9", false, false, false, 908},
+    {"Preferences...", "Ctrl+,", false, false, false, MZT_ACT_SET_PREFS},
+    {"Light / Dark theme", "Ctrl+Shift+T", false, false, false, MZT_ACT_SET_THEME},
+    {"Use compact menu", NULL, false, true, false, MZT_ACT_SET_COMPACT_MENU},
+#if MUZAITEN_UMBER_DEV_TOOLS
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Toggle Studio (F12)", "F12", false, false, false, MZT_ACT_SET_STUDIO},
+    {"Drop Annotation Pin (F9)", "F9", false, false, false, MZT_ACT_SET_PIN},
+#endif
 };
 
 static const mzt_menu_entry MENU_HELP_ITEMS[] = {
-    {"Runtime Diagnostics...", NULL, false, false, false, 1001},
-    {"About muzaiten...", NULL, false, false, false, 1002},
+    {"Runtime Diagnostics...", NULL, false, false, false, MZT_ACT_HELP_DIAG},
+    {"About muzaiten...", NULL, false, false, false, MZT_ACT_HELP_ABOUT},
 };
 
 static const mzt_menu_def MZT_MENUS[10] = {
@@ -929,6 +931,7 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     ui->measure_core = measure_core;
     ui->selected_row = -1;
     ui->open_menu_idx = -1;
+    ui->compact_picker_hover = -1;
     ui->hover_col_handle = -1;
     ui->drag_col_handle = -1;
     ui->drag_col_reorder_vis = -1;
@@ -960,12 +963,12 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     mzt_workspace_compute_base_hash(NULL, MZT_PRESET_CLASSIC, ui->base_layout_sha256, NULL);
 
     gishur_limits lim = gishur_limits_default();
-    lim.max_nodes = 2560U;
-    lim.max_attachments = 128U;
+    lim.max_nodes = 8192U;
+    lim.max_attachments = 256U;
     lim.max_depth = 32U;
-    lim.max_evals = 65536U;
-    lim.max_text_calls = 2048U;
-    lim.max_cache_entries = 1024U;
+    lim.max_evals = 262144U;
+    lim.max_text_calls = 4096U;
+    lim.max_cache_entries = 2048U;
 
     size_t req = gishur_required_memory(&lim);
     size_t align = alignof(max_align_t);
@@ -1402,11 +1405,62 @@ int mzt_ui_current_search_card_height(const mzt_ui *ui) {
     return 58 + pad;
 }
 
+void mzt_ensure_queue_slice_coverage(mzt_ui *ui, mzt_ipc *ipc) {
+    if (ui == NULL || ipc == NULL) return;
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (st == NULL || st->conn != MZT_CONN_CONNECTED || !st->initial_queue_done || st->queue_total <= 0) {
+        return;
+    }
+    if (st->queue_total <= 512) {
+        (void)mzt_ipc_queue_window(ipc, 0, st->queue_total);
+        return;
+    }
+    if (ui->view == MZT_VIEW_QUEUE) {
+        int row_h = mzt_ui_current_row_height(ui);
+        float vp_h = ui->last_list_viewport_h > 40.0f ? ui->last_list_viewport_h : 600.0f;
+        int vis = (int)ceilf(vp_h / (float)row_h) + 2;
+        int first = (int)floor(ui->queue_scroll_y / (double)row_h);
+        (void)mzt_ipc_queue_window(ipc, first, vis);
+    } else if (mzt_right_sidebar_active(&ui->layout, ui->view) && ui->layout.show_right_queue) {
+        int rs_row_h = ui->layout.rs_queue_row_height >= 16 ? ui->layout.rs_queue_row_height : RS_QUEUE_ROW_H;
+        int vis = ui->vis_rs_row_count > 4 ? ui->vis_rs_row_count + 2 : 32;
+        int first = (int)floor(ui->rs_queue_scroll_y / (double)rs_row_h);
+        (void)mzt_ipc_queue_window(ipc, first, vis);
+    }
+}
+
+static const char *resolve_ext_dest_id(const mzt_ext_info *ext, int subtab) {
+    if (ext != NULL && ext->destination_count > 0) {
+        int idx = subtab;
+        if (idx < 0) idx = 0;
+        if (idx >= ext->destination_count) idx = 0;
+        if (ext->destinations[idx].id[0] != '\0') return ext->destinations[idx].id;
+    }
+    static const char *const fallback[3] = {"home", "library", "playlists"};
+    int idx = (subtab >= 0 && subtab < 3) ? subtab : 0;
+    return fallback[idx];
+}
+
 void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     if (ui == NULL || ipc == NULL) return;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     if (st == NULL || st->conn != MZT_CONN_CONNECTED || !st->hello_done || st->protocol_version < 2) {
         return;
+    }
+
+    if (st->queue_autoplay_known) {
+        ui->autoplay_enabled = st->queue_autoplay;
+    }
+    ui->queue_live_mirror = st->queue_live_mirror;
+
+    /* 0. Keep queue window covered for smooth glides, click-jumps, resizes, and restored scroll. */
+    mzt_ensure_queue_slice_coverage(ui, ipc);
+
+    /* 0b. Fetch full track details automatically whenever the active track path changes. */
+    if (st->current_path[0] != '\0' && strcmp(ui->last_details_path, st->current_path) != 0) {
+        if (mzt_ipc_fetch_track_details(ipc, st->current_path)) {
+            cat_copy(ui->last_details_path, sizeof(ui->last_details_path), st->current_path);
+        }
     }
 
     /* 1. Keep Library facets, albums, and tracks synchronized with runtime IPC v2. */
@@ -1446,19 +1500,67 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         ui->live_lib_init_requested = true;
         ui->live_seen_lib_rev = st->library_push_rev;
         ui->live_lib_tab_sent = ui->sidebar_tab;
+        ui->live_lib_artist_req_off = 0;
+        ui->live_lib_album_req_off = 0;
+        ui->live_lib_track_req_off = 0;
         cat_copy(ui->live_lib_facet_sent, sizeof(ui->live_lib_facet_sent), ui->selected_facet);
         cat_copy(ui->live_lib_album_sent, sizeof(ui->live_lib_album_sent), ui->selected_album);
-        (void)mzt_ipc_fetch_library_artists(ipc, gmode, "", "name", "asc", 0, 250);
-        (void)mzt_ipc_fetch_library_albums(ipc, gmode, facet_key, "", asort, adir, 0, 128);
-        (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, "", "album_track", "asc", 0, 500);
+        (void)mzt_ipc_fetch_library_artists(ipc, gmode, "", "name", "asc", 0, 500);
+        (void)mzt_ipc_fetch_library_albums(ipc, gmode, facet_key, "", asort, adir, 0, 256);
+        (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, "", "album_track", "asc", 0, 512);
     } else if (facet_changed) {
+        ui->live_lib_album_req_off = 0;
+        ui->live_lib_track_req_off = 0;
         cat_copy(ui->live_lib_facet_sent, sizeof(ui->live_lib_facet_sent), ui->selected_facet);
         cat_copy(ui->live_lib_album_sent, sizeof(ui->live_lib_album_sent), ui->selected_album);
-        (void)mzt_ipc_fetch_library_albums(ipc, gmode, facet_key, "", asort, adir, 0, 128);
-        (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, "", "album_track", "asc", 0, 500);
+        (void)mzt_ipc_fetch_library_albums(ipc, gmode, facet_key, "", asort, adir, 0, 256);
+        (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, "", "album_track", "asc", 0, 512);
     } else if (album_changed) {
+        ui->live_lib_track_req_off = 0;
         cat_copy(ui->live_lib_album_sent, sizeof(ui->live_lib_album_sent), ui->selected_album);
-        (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, "", "album_track", "asc", 0, 500);
+        (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, "", "album_track", "asc", 0, 512);
+    } else if (ui->view == MZT_VIEW_LIBRARY) {
+        /* Viewport pagination when user scrolls near the end of loaded artists, albums, or tracks. */
+        if (!st->lib_artists_loading && st->lib_artist_count > 0U &&
+            (int)st->lib_artist_count < st->lib_artist_total &&
+            (int)st->lib_artist_count < MZT_CAT_MAX_FACETS &&
+            ui->vis_facet_count > 0) {
+            int last_f = ui->vis_facet_indices[ui->vis_facet_count - 1];
+            int next_off = (int)st->lib_artist_count;
+            if (last_f >= next_off - 24 && ui->live_lib_artist_req_off != next_off) {
+                ui->live_lib_artist_req_off = next_off;
+                int lim = MZT_CAT_MAX_FACETS - next_off;
+                if (lim > 500) lim = 500;
+                (void)mzt_ipc_fetch_library_artists(ipc, gmode, "", "name", "asc", next_off, lim);
+            }
+        }
+        if (!st->lib_albums_loading && st->lib_album_count > 0U &&
+            (int)st->lib_album_count < st->lib_album_total &&
+            (int)st->lib_album_count < MZT_CAT_MAX_ALBUMS &&
+            ui->vis_album_count > 0) {
+            int last_a = ui->vis_album_indices[ui->vis_album_count - 1];
+            int next_off = (int)st->lib_album_count;
+            if (last_a >= next_off - 16 && ui->live_lib_album_req_off != next_off) {
+                ui->live_lib_album_req_off = next_off;
+                int lim = MZT_CAT_MAX_ALBUMS - next_off;
+                if (lim > 256) lim = 256;
+                (void)mzt_ipc_fetch_library_albums(ipc, gmode, facet_key, "", asort, adir, next_off, lim);
+            }
+        }
+        if (!st->lib_tracks_loading && st->lib_track_count > 0U &&
+            (int)st->lib_track_count < st->lib_track_total &&
+            (int)st->lib_track_count < MZT_CAT_MAX_TRACKS &&
+            ui->vis_row_count > 0) {
+            int last_t = ui->vis_rows[ui->vis_row_count - 1].global_index;
+            int next_off = (int)st->lib_track_count;
+            if (last_t >= next_off - 32 && ui->live_lib_track_req_off != next_off) {
+                ui->live_lib_track_req_off = next_off;
+                int lim = MZT_CAT_MAX_TRACKS - next_off;
+                if (lim > 512) lim = 512;
+                (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, "",
+                                                   "album_track", "asc", next_off, lim);
+            }
+        }
     }
 
     if (!ui->live_radio_init_requested) {
@@ -1479,20 +1581,22 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         }
     }
     int art_budget = 2;
-    int alb_n = ui->vis_album_count > 0 ? ui->vis_album_count
-              : (ui->catalog.album_count < 12 ? ui->catalog.album_count : 12);
-    for (int i = 0; i < alb_n && art_budget > 0; ++i) {
-        int aidx = ui->vis_album_count > 0 ? ui->vis_album_indices[i] : i;
-        if (aidx < 0 || aidx >= ui->catalog.album_count) continue;
-        const mzt_cat_album *al = &ui->catalog.albums[aidx];
-        const char *rk = al->artwork_token[0] != '\0' ? al->artwork_token
-                       : (al->representative_dir[0] != '\0' ? al->representative_dir : al->sample_path);
-        if (rk[0] == '\0') continue;
-        bool pend = false, res = false;
-        (void)mzt_ipc_artwork_lookup(st, rk, &pend, &res);
-        if (!pend && !res) {
-            if (mzt_ipc_artwork_resolve_local(ipc, rk, al->representative_dir, al->sample_path, art_res)) {
-                art_budget--;
+    if (ui->view == MZT_VIEW_LIBRARY) {
+        int alb_n = ui->vis_album_count > 0 ? ui->vis_album_count
+                  : (ui->catalog.album_count < 12 ? ui->catalog.album_count : 12);
+        for (int i = 0; i < alb_n && art_budget > 0; ++i) {
+            int aidx = ui->vis_album_count > 0 ? ui->vis_album_indices[i] : i;
+            if (aidx < 0 || aidx >= ui->catalog.album_count) continue;
+            const mzt_cat_album *al = &ui->catalog.albums[aidx];
+            const char *rk = al->artwork_token[0] != '\0' ? al->artwork_token
+                           : (al->representative_dir[0] != '\0' ? al->representative_dir : al->sample_path);
+            if (rk[0] == '\0') continue;
+            bool pend = false, res = false;
+            (void)mzt_ipc_artwork_lookup(st, rk, &pend, &res);
+            if (!pend && !res) {
+                if (mzt_ipc_artwork_resolve_local(ipc, rk, al->representative_dir, al->sample_path, art_res)) {
+                    art_budget--;
+                }
             }
         }
     }
@@ -1515,10 +1619,22 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         if (!ui->live_playlists_requested || ui->live_seen_playlists_rev != st->playlists_push_rev) {
             ui->live_playlists_requested = true;
             ui->live_seen_playlists_rev = st->playlists_push_rev;
+            ui->live_playlist_tracks_id_sent = -1;
+            ui->live_playlist_tracks_core_sent[0] = '\0';
+            ui->live_snapshot_key_sent[0] = '\0';
             (void)mzt_ipc_fetch_playlists(ipc);
         }
-        if (st->playlists_loaded && st->playlist_count > 0U &&
-            ui->selected_playlist >= 0 && (size_t)ui->selected_playlist < st->playlist_count) {
+        if (ui->selected_playlist >= 12) {
+            size_t si = (size_t)(ui->selected_playlist - 12);
+            if (st->snapshots_loaded && si < st->snapshot_count && st->snapshots[si].key[0] != '\0') {
+                if (strcmp(ui->live_snapshot_key_sent, st->snapshots[si].key) != 0) {
+                    cat_copy(ui->live_snapshot_key_sent, sizeof(ui->live_snapshot_key_sent),
+                             st->snapshots[si].key);
+                    (void)mzt_ipc_fetch_snapshot_tracks(ipc, st->snapshots[si].key, 0, 500);
+                }
+            }
+        } else if (st->playlists_loaded && st->playlist_count > 0U &&
+                   ui->selected_playlist >= 0 && (size_t)ui->selected_playlist < st->playlist_count) {
             const mzt_playlist_info *pl = &st->playlists[ui->selected_playlist];
             bool diff = (pl->id != ui->live_playlist_tracks_id_sent) ||
                         (strcmp(pl->core_id, ui->live_playlist_tracks_core_sent) != 0);
@@ -1574,28 +1690,61 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             ui->live_seen_ext_rev = st->extensions_push_rev;
             (void)mzt_ipc_fetch_extensions_list(ipc);
         }
-        if (st->extensions_loaded && !st->ext_route_open && !st->ext_loading &&
-            ui->live_ext_opened_id[0] == '\0' && st->extension_count > 0U) {
-            const mzt_ext_info *pick = NULL;
+        if (st->ext_route_closed_err && ui->live_ext_opened_id[0] != '\0') {
+            ui->live_ext_opened_id[0] = '\0';
+            ui->live_ext_retry_rev = st->extensions_push_rev;
+        }
+
+        const mzt_ext_info *pick = NULL;
+        for (size_t i = 0U; i < st->extension_count; ++i) {
+            if (st->ext_active_id[0] != '\0' && strcmp(st->extensions[i].id, st->ext_active_id) == 0) {
+                pick = &st->extensions[i];
+                break;
+            }
+        }
+        if (pick == NULL) {
             for (size_t i = 0U; i < st->extension_count; ++i) {
                 if (st->extensions[i].connected && st->extensions[i].has_catalogue) {
                     pick = &st->extensions[i];
                     break;
                 }
             }
-            if (pick != NULL) {
-                cat_copy(ui->live_ext_opened_id, sizeof(ui->live_ext_opened_id), pick->id);
-                static const char *const dsts[3] = {"home", "library", "playlists"};
-                const char *dst = dsts[ui->ext_subtab >= 0 && ui->ext_subtab < 3 ? ui->ext_subtab : 0];
-                ui->live_ext_subtab_sent = ui->ext_subtab;
-                (void)mzt_ipc_ext_catalogue_open(ipc, pick->id, dst);
-                (void)mzt_ipc_ext_accounts_list(ipc, pick->id);
-            }
+        }
+
+        bool can_open = (!st->ext_route_closed_err) || (st->extensions_push_rev != ui->live_ext_retry_rev);
+        if (st->extensions_loaded && !st->ext_route_open && !st->ext_loading &&
+            ui->live_ext_opened_id[0] == '\0' && pick != NULL && can_open) {
+            cat_copy(ui->live_ext_opened_id, sizeof(ui->live_ext_opened_id), pick->id);
+            ui->live_ext_retry_rev = st->extensions_push_rev;
+            const char *dst = resolve_ext_dest_id(pick, ui->ext_subtab);
+            ui->live_ext_subtab_sent = ui->ext_subtab;
+            (void)mzt_ipc_ext_catalogue_open(ipc, pick->id, dst);
+            (void)mzt_ipc_ext_accounts_list(ipc, pick->id);
         } else if (st->ext_route_open && ui->live_ext_subtab_sent != ui->ext_subtab) {
-            static const char *const dsts[3] = {"home", "library", "playlists"};
-            const char *dst = dsts[ui->ext_subtab >= 0 && ui->ext_subtab < 3 ? ui->ext_subtab : 0];
+            const char *dst = resolve_ext_dest_id(pick, ui->ext_subtab);
             ui->live_ext_subtab_sent = ui->ext_subtab;
             (void)mzt_ipc_ext_catalogue_browse(ipc, dst, NULL);
+        }
+
+        /* Bounded extension artwork resolution via artwork-resolve source=extension. */
+        if (st->ext_route_open && st->ext_active_id[0] != '\0' && st->ext_item_count > 0U) {
+            size_t lim = st->ext_item_count < 32U ? st->ext_item_count : 32U;
+            for (size_t i = 0U; i < lim && art_budget > 0; ++i) {
+                const mzt_ext_item *it = &st->ext_items[i];
+                if (it->artwork_ref[0] == '\0') continue;
+                char rk[384];
+                snprintf(rk, sizeof(rk), "ext:%s:%s", st->ext_active_id, it->artwork_ref);
+                bool pend = false, res = false;
+                (void)mzt_ipc_artwork_lookup(st, rk, &pend, &res);
+                if (!pend && !res) {
+                    if (mzt_ipc_artwork_resolve_extension(ipc, rk, st->ext_active_id,
+                                                          st->ext_connection_id,
+                                                          it->artwork_ref, it->artwork_sha256,
+                                                          art_res)) {
+                        art_budget--;
+                    }
+                }
+            }
         }
     }
 }
@@ -1604,6 +1753,8 @@ void mzt_close_all_popups(mzt_ui *ui) {
     if (ui == NULL) return;
     ui->open_menu_idx = -1;
     ui->compact_menu_open = false;
+    ui->compact_picker_hover = -1;
+    ui->popup_compact_picker_rect.visible = false;
     ui->ext_dropdown_open = false;
     ui->volume_popover_open = false;
     ui->heart_menu_open = false;
@@ -2221,7 +2372,122 @@ void mzt_solve_table_columns(mzt_ui *ui, float table_w, float out_w[MAX_ACTIVE_C
     }
 }
 
-void mzt_presolve_shell_metrics(mzt_ui *ui, float vw, float vh, mzt_shell_metrics *m) {
+void mzt_compute_center_split_heights(const mzt_layout_config *cfg, float avail_h,
+                                      float *out_alb_h, float *out_trk_h) {
+    float min0 = (cfg != NULL && cfg->center_split_mins[0] > 0.0f) ? cfg->center_split_mins[0] : 140.0f;
+    float min1 = (cfg != NULL && cfg->center_split_mins[1] > 0.0f) ? cfg->center_split_mins[1] : 140.0f;
+    float w0 = (cfg != NULL && cfg->center_split_sizes[0] > 0.0f) ? cfg->center_split_sizes[0] : 540.0f;
+    float w1 = (cfg != NULL && cfg->center_split_sizes[1] > 0.0f) ? cfg->center_split_sizes[1] : 430.0f;
+    if (avail_h < 2.0f) avail_h = 2.0f;
+
+    float h0 = 0.0f;
+    float h1 = 0.0f;
+    if (avail_h <= min0 + min1) {
+        h0 = floorf(avail_h * (min0 / (min0 + min1)) + 0.5f);
+        if (h0 < 1.0f) h0 = 1.0f;
+        if (h0 > avail_h - 1.0f) h0 = avail_h - 1.0f;
+        h1 = avail_h - h0;
+    } else {
+        float sum_w = w0 + w1;
+        h0 = floorf(avail_h * (w0 / sum_w) + 0.5f);
+        if (h0 < min0) h0 = min0;
+        if (h0 > avail_h - min1) h0 = avail_h - min1;
+        h1 = avail_h - h0;
+    }
+    if (out_alb_h != NULL) *out_alb_h = h0;
+    if (out_trk_h != NULL) *out_trk_h = h1;
+}
+
+void mzt_compute_right_split_heights(const mzt_layout_config *cfg, float avail_h, float out_h[3]) {
+    out_h[0] = 0.0f;
+    out_h[1] = 0.0f;
+    out_h[2] = 0.0f;
+    if (cfg == NULL) return;
+    if (avail_h < 1.0f) avail_h = 1.0f;
+
+    bool vis[3] = {
+        cfg->show_right_queue,
+        cfg->show_right_track_info,
+        cfg->show_right_album_art,
+    };
+    float mins[3] = {
+        cfg->right_split_mins[0] > 0.0f ? cfg->right_split_mins[0] : 60.0f,
+        cfg->right_split_mins[1] > 0.0f ? cfg->right_split_mins[1] : 48.0f,
+        cfg->right_split_mins[2] > 0.0f ? cfg->right_split_mins[2] : 120.0f,
+    };
+    float weights[3] = {
+        cfg->right_split_sizes[0] > 0.0f ? cfg->right_split_sizes[0] : 519.0f,
+        cfg->right_split_sizes[1] > 0.0f ? cfg->right_split_sizes[1] : 152.0f,
+        cfg->right_split_sizes[2] > 0.0f ? cfg->right_split_sizes[2] : 286.0f,
+    };
+
+    int nvis = 0;
+    int last_vis = -1;
+    float sum_min = 0.0f;
+    float sum_w = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        if (!vis[i]) continue;
+        nvis++;
+        last_vis = i;
+        sum_min += mins[i];
+        sum_w += weights[i];
+    }
+    if (nvis == 0) return;
+    if (nvis == 1) {
+        out_h[last_vis] = avail_h;
+        return;
+    }
+
+    if (avail_h <= sum_min) {
+        float used = 0.0f;
+        for (int i = 0; i < 3; ++i) {
+            if (!vis[i]) continue;
+            if (i == last_vis) {
+                out_h[i] = avail_h - used;
+            } else {
+                out_h[i] = floorf(avail_h * (mins[i] / sum_min) + 0.5f);
+                if (out_h[i] < 1.0f) out_h[i] = 1.0f;
+                used += out_h[i];
+            }
+        }
+        return;
+    }
+
+    float used = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        if (!vis[i]) continue;
+        float h = floorf(avail_h * (weights[i] / sum_w) + 0.5f);
+        if (h < mins[i]) h = mins[i];
+        out_h[i] = h;
+        used += h;
+    }
+
+    float diff = avail_h - used;
+    if (diff < 0.0f) {
+        float excess = -diff;
+        for (int pass = 0; pass < 3 && excess > 0.5f; ++pass) {
+            float slack_sum = 0.0f;
+            for (int i = 0; i < 3; ++i) {
+                if (vis[i] && out_h[i] > mins[i]) slack_sum += (out_h[i] - mins[i]);
+            }
+            if (slack_sum <= 0.5f) break;
+            for (int i = 0; i < 3 && excess > 0.5f; ++i) {
+                if (!vis[i] || out_h[i] <= mins[i]) continue;
+                float slack = out_h[i] - mins[i];
+                float take = floorf(excess * (slack / slack_sum) + 0.5f);
+                if (take < 1.0f) take = 1.0f;
+                if (take > slack) take = slack;
+                if (take > excess) take = excess;
+                out_h[i] -= take;
+                excess -= take;
+            }
+        }
+    } else if (diff > 0.0f) {
+        out_h[last_vis] += diff;
+    }
+}
+
+void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh, mzt_shell_metrics *m) {
     m->artist_list_h = 400.0f;
     m->album_w = 560.0f;
     m->album_h = 280.0f;
@@ -2231,6 +2497,12 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, float vw, float vh, mzt_shell_metric
 
     const mzt_layout_config *cfg = &ui->layout;
     float pb_h = (float)(cfg->player_bar_height >= 48 && cfg->player_bar_height <= 96 ? cfg->player_bar_height : 66);
+    float body_h = vh
+                 - (cfg->show_menu_bar ? 22.0f : 0.0f)
+                 - pb_h
+                 - (cfg->show_nav_bar ? 34.0f : 0.0f)
+                 - (cfg->show_status_bar ? 24.0f : 0.0f);
+    if (body_h < 120.0f) body_h = 120.0f;
     gishur_solve_config scfg = {
         .viewport_width = vw,
         .viewport_height = vh,
@@ -2309,21 +2581,20 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, float vw, float vh, mzt_shell_metric
             ap.height = gishur_size_grow(120.0f, 0.0f);
             mzt_push_node(ui->gctx, &ap);
         } else {
-            float w_alb = (float)(cfg->center_split_sizes[0] >= 140 ? cfg->center_split_sizes[0] : 540);
-            float w_trk = (float)(cfg->center_split_sizes[1] >= 140 ? cfg->center_split_sizes[1] : 430);
+            float h_alb = 0.0f;
+            float h_trk = body_h;
             if (cfg->show_album_grid) {
+                mzt_compute_center_split_heights(cfg, body_h, &h_alb, &h_trk);
                 gishur_decl ap = gishur_decl_default(gishur_id_make(ID_ALBUM_PANE), n_cp);
                 ap.width = gishur_size_grow(0.0f, 0.0f);
-                ap.height = gishur_size_grow((float)cfg->center_split_mins[0], 0.0f);
-                ap.height.weight = w_alb;
+                ap.height = gishur_size_fixed(h_alb);
                 mzt_push_node(ui->gctx, &ap);
             }
             gishur_decl tp = gishur_decl_default(gishur_id_make(ID_TABLE_PANE), n_cp);
             tp.axis = GISHUR_AXIS_VERTICAL;
             tp.cross_align = GISHUR_ALIGN_STRETCH;
             tp.width = gishur_size_grow(0.0f, 0.0f);
-            tp.height = gishur_size_grow((float)cfg->center_split_mins[1], 0.0f);
-            tp.height.weight = w_trk;
+            tp.height = cfg->show_album_grid ? gishur_size_fixed(h_trk) : gishur_size_grow(0.0f, 0.0f);
             gishur_node_idx n_tp = mzt_push_node(ui->gctx, &tp);
 
             gishur_decl th = gishur_decl_default(gishur_id_make(ID_TABLE_HEADER), n_tp);
@@ -2379,9 +2650,11 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, float vw, float vh, mzt_shell_metric
         lvp.height = gishur_size_grow(0.0f, 0.0f);
         mzt_push_node(ui->gctx, &lvp);
     } else {
+        bool live_playlists = (ipc != NULL && ipc->conn == MZT_CONN_CONNECTED && ipc->protocol_version >= 2);
         bool show_tb = (ui->view == MZT_VIEW_FILES) ||
                        (ui->view == MZT_VIEW_DIAGNOSTICS) ||
-                       (ui->view == MZT_VIEW_QUEUE && (ui->queue_synced_banner || ui->search_focused || ui->search_input[0] != '\0'));
+                       (ui->view == MZT_VIEW_PLAYLISTS && live_playlists) ||
+                       (ui->view == MZT_VIEW_QUEUE && ui->queue_synced_banner);
         if (show_tb) {
             gishur_decl tb = gishur_decl_default(gishur_id_make(ID_VIEW_TOOLBAR), n_cp);
             tb.width = gishur_size_grow(0.0f, 0.0f);
@@ -2414,17 +2687,15 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, float vw, float vh, mzt_shell_metric
         rs.height = gishur_size_grow(0.0f, 0.0f);
         gishur_node_idx n_rs = mzt_push_node(ui->gctx, &rs);
 
-        float rw_q = (float)(cfg->right_split_sizes[0] >= 60 ? cfg->right_split_sizes[0] : 519);
-        float rw_i = (float)(cfg->right_split_sizes[1] >= 48 ? cfg->right_split_sizes[1] : 152);
-        float rw_a = (float)(cfg->right_split_sizes[2] >= 120 ? cfg->right_split_sizes[2] : 286);
+        float rh[3] = {0.0f, 0.0f, 0.0f};
+        mzt_compute_right_split_heights(cfg, body_h, rh);
 
         if (cfg->show_right_queue) {
             gishur_decl rq = gishur_decl_default(gishur_id_make(ID_RS_QUEUE_PANE), n_rs);
             rq.axis = GISHUR_AXIS_VERTICAL;
             rq.cross_align = GISHUR_ALIGN_STRETCH;
             rq.width = gishur_size_grow(0.0f, 0.0f);
-            rq.height = gishur_size_grow(60.0f, 0.0f);
-            rq.height.weight = rw_q;
+            rq.height = gishur_size_fixed(rh[0]);
             gishur_node_idx n_rq = mzt_push_node(ui->gctx, &rq);
 
             gishur_decl rqh = gishur_decl_default(gishur_id_make(ID_RS_QUEUE_HDR), n_rq);
@@ -2445,15 +2716,13 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, float vw, float vh, mzt_shell_metric
         if (cfg->show_right_track_info) {
             gishur_decl ri = gishur_decl_default(gishur_id_make(ID_RS_INFO_PANE), n_rs);
             ri.width = gishur_size_grow(0.0f, 0.0f);
-            ri.height = gishur_size_grow(48.0f, 0.0f);
-            ri.height.weight = rw_i;
+            ri.height = gishur_size_fixed(rh[1]);
             mzt_push_node(ui->gctx, &ri);
         }
         if (cfg->show_right_album_art) {
             gishur_decl ra = gishur_decl_default(gishur_id_make(ID_RS_ART_PANE), n_rs);
             ra.width = gishur_size_grow(0.0f, 0.0f);
-            ra.height = gishur_size_grow(120.0f, 0.0f);
-            ra.height.weight = rw_a;
+            ra.height = gishur_size_fixed(rh[2]);
             mzt_push_node(ui->gctx, &ra);
         }
     }
@@ -2613,19 +2882,19 @@ size_t mzt_ui_node_label(uint64_t id, char *out, size_t cap) {
     if (id >= ID_NAV_TAB_BASE && id < ID_NAV_TAB_BASE + MZT_NAV_TAB_COUNT) {
         return (size_t)snprintf(out, cap, "nav.%s", mzt_view_name((mzt_view)(id - ID_NAV_TAB_BASE)));
     }
-    if (id >= ID_AS_ROW_BASE && id < ID_AS_ROW_BASE + 60U) {
+    if (id >= ID_AS_ROW_BASE && id < ID_AS_ROW_BASE + 2000U) {
         return (size_t)snprintf(out, cap, "artist.row[%llu]", (unsigned long long)(id - ID_AS_ROW_BASE));
     }
-    if (id >= ID_ALBUM_TILE_BASE && id < ID_ALBUM_TILE_BASE + 50U) {
+    if (id >= ID_ALBUM_TILE_BASE && id < ID_ALBUM_TILE_BASE + 2000U) {
         return (size_t)snprintf(out, cap, "album.tile[%llu]", (unsigned long long)(id - ID_ALBUM_TILE_BASE));
     }
     if (id >= ID_TH_BASE && id < ID_TH_BASE + 10U) {
         return (size_t)snprintf(out, cap, "table.col[%llu]", (unsigned long long)(id - ID_TH_BASE));
     }
-    if (id >= ID_RS_QUEUE_ROW_BASE && id < ID_RS_QUEUE_ROW_BASE + 50U) {
+    if (id >= ID_RS_QUEUE_ROW_BASE && id < ID_RS_QUEUE_ROW_BASE + 2000U) {
         return (size_t)snprintf(out, cap, "right.queue[%llu]", (unsigned long long)(id - ID_RS_QUEUE_ROW_BASE));
     }
-    if (id >= ID_ROW_BASE && id < ID_SH_ROOT) {
+    if (id >= ID_ROW_BASE && id < ID_ROW_BASE + (uint64_t)MAX_VISIBLE_ROWS * 16ULL) {
         uint64_t off = id - ID_ROW_BASE;
         uint64_t slot = off / 16ULL;
         uint64_t col = off % 16ULL;

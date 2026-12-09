@@ -1,5 +1,7 @@
 #include "studio_bridge.h"
 
+#if MUZAITEN_UMBER_DEV_TOOLS
+
 #include "layout_config.h"
 #include "ui_theme.h"
 
@@ -121,7 +123,9 @@ struct mzt_studio_bridge {
     /* Pins & capture persistence metadata */
     mzt_paths paths;
     char pins_json_path[PATH_MAX];
+    bool pins_visible;
     bool pins_dirty_save;
+    bool swallow_app_mouse_up;
 };
 
 static const umber_studio_tab MZT_STUDIO_TABS[4] = {
@@ -252,6 +256,39 @@ static void derive_pin_shot_paths(const mzt_studio_bridge *b, int number,
 
 /* ==================== Lifecycle ==================== */
 
+bool mzt_studio_bridge_is_enabled(void) {
+    return true;
+}
+
+static bool pins_effective_visible(const mzt_studio_bridge *b) {
+    if (b == NULL || b->pins == NULL) return false;
+    return b->pins_visible || b->active ||
+           umber_studio_pins_armed(b->pins) != 0 ||
+           umber_studio_pins_open_index(b->pins) >= 0;
+}
+
+static void open_pins_mode(mzt_studio_bridge *b) {
+    if (b == NULL || b->pins == NULL) return;
+    b->pins_visible = true;
+    umber_studio_pins_set_armed(b->pins, 1);
+    umber_studio_pins_set_banner(b->pins,
+        "PIN MODE (F9 exit) - Click element to pin - Enter saves - Shift+Enter newline - Esc closes");
+}
+
+static void close_pins_overlay(mzt_studio_bridge *b, SDL_Window *main_win) {
+    if (b == NULL) return;
+    b->pins_visible = false;
+    b->swallow_app_mouse_up = false;
+    if (b->pins != NULL) {
+        umber_studio_pins_set_armed(b->pins, 0);
+        (void)umber_studio_pins_set_open(b->pins, -1);
+        umber_studio_pins_focus_lost(b->pins);
+    }
+    umber_studio_sdl_apply_cursor(&b->cursors, UMBER_STUDIO_CURSOR_DEFAULT);
+    if (main_win != NULL) SDL_StopTextInput(main_win);
+    if (b->pins_dirty_save) (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
+}
+
 mzt_studio_bridge *mzt_studio_bridge_create(umber *measure_core, const mzt_paths *paths,
                                             const char *pins_json_path) {
     mzt_studio_bridge *b = (mzt_studio_bridge *)calloc(1U, sizeof(*b));
@@ -352,10 +389,71 @@ umber_studio_thumb *mzt_studio_bridge_thumb(mzt_studio_bridge *b) {
 void mzt_studio_bridge_set_active(mzt_studio_bridge *b, bool active) {
     if (b == NULL) return;
     b->active = active;
-    if (!active && b->popout_open) {
-        umber_studio_sdl_popout_close(&b->popout);
-        b->popout_open = false;
+    if (!active) {
+        if (b->popout_open) {
+            umber_studio_sdl_popout_close(&b->popout);
+            b->popout_open = false;
+        }
+        umber_studio_sdl_apply_cursor(&b->cursors, UMBER_STUDIO_CURSOR_DEFAULT);
+        if (!b->pins_visible && b->pins != NULL) {
+            umber_studio_pins_set_armed(b->pins, 0);
+            (void)umber_studio_pins_set_open(b->pins, -1);
+            umber_studio_pins_focus_lost(b->pins);
+            if (b->pins_dirty_save) (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
+        }
     }
+}
+
+void mzt_studio_bridge_set_pins_visible(mzt_studio_bridge *b, bool visible) {
+    if (b == NULL) return;
+    if (visible) {
+        b->pins_visible = true;
+    } else {
+        close_pins_overlay(b, NULL);
+    }
+}
+
+bool mzt_studio_bridge_pins_visible(const mzt_studio_bridge *b) {
+    return b != NULL && b->pins_visible;
+}
+
+void mzt_studio_bridge_arm_pin_mode(mzt_studio_bridge *b, bool armed) {
+    if (b == NULL || b->pins == NULL) return;
+    if (armed) {
+        open_pins_mode(b);
+    } else {
+        umber_studio_pins_set_armed(b->pins, 0);
+        umber_studio_sdl_apply_cursor(&b->cursors, UMBER_STUDIO_CURSOR_DEFAULT);
+    }
+}
+
+void mzt_studio_bridge_toggle_pins(mzt_studio_bridge *b, SDL_Window *main_win) {
+    if (b == NULL || b->pins == NULL) return;
+    if (b->pins_visible) {
+        close_pins_overlay(b, main_win);
+    } else {
+        open_pins_mode(b);
+    }
+}
+
+bool mzt_studio_bridge_open_pin(mzt_studio_bridge *b, int index) {
+    if (b == NULL || b->pins == NULL) return false;
+    int ok = umber_studio_pins_set_open(b->pins, index);
+    if (ok != 0 && index >= 0) {
+        b->pins_visible = true;
+    }
+    return ok != 0;
+}
+
+bool mzt_studio_bridge_is_dragging(const mzt_studio_bridge *b) {
+    if (b == NULL) return false;
+    return (b->studio != NULL && umber_studio_dragging(b->studio) != 0) ||
+           (b->pins != NULL && umber_studio_pins_dragging(b->pins) != 0);
+}
+
+bool mzt_studio_bridge_flash_active(const mzt_studio_bridge *b, uint64_t now_ms) {
+    if (b == NULL || b->studio == NULL) return false;
+    return umber_studio_flash_active(b->studio, now_ms) != 0;
 }
 
 bool mzt_studio_bridge_active(const mzt_studio_bridge *b) {
@@ -959,9 +1057,16 @@ void mzt_studio_bridge_sync(mzt_studio_bridge *b, const mzt_ui *ui, const mzt_re
         sync_layout_boxes(b, ui, win_w, win_h);
     }
 
-    int cw = (int)lroundf(lay.canvas_rect.w > 1.0f ? lay.canvas_rect.w : (float)win_w);
-    int ch = (int)lroundf(lay.canvas_rect.h > 1.0f ? lay.canvas_rect.h : (float)win_h);
-    mzt_studio_bridge_resolve_pins(b, ui, cw, ch);
+    if (b->pins != NULL &&
+        (umber_studio_pins_armed(b->pins) != 0 || umber_studio_pins_open_index(b->pins) >= 0)) {
+        b->pins_visible = true;
+    }
+
+    if (pins_effective_visible(b)) {
+        int cw = (int)lroundf(lay.canvas_rect.w > 1.0f ? lay.canvas_rect.w : (float)win_w);
+        int ch = (int)lroundf(lay.canvas_rect.h > 1.0f ? lay.canvas_rect.h : (float)win_h);
+        mzt_studio_bridge_resolve_pins(b, ui, cw, ch);
+    }
 }
 
 /* ==================== Action Queue Drain ==================== */
@@ -1380,6 +1485,7 @@ int mzt_studio_bridge_drop_pin_at(mzt_studio_bridge *b, const mzt_ui *ui, float 
                                              floorf(nb.x + u * nb.w + 0.5f),
                                              floorf(nb.y + v * nb.h + 0.5f),
                                              nb, vclip);
+        b->pins_visible = true;
         b->pins_dirty_save = true;
     }
     return idx;
@@ -1523,6 +1629,32 @@ static void paste_clipboard_to_pin(mzt_studio_bridge *b) {
     }
 }
 
+static bool dispatch_pin_pointer(mzt_studio_bridge *b, const mzt_ui *ui, int ptr_kind,
+                                 float mx, float my, float lx, float ly, int cw, int ch,
+                                 SDL_Window *main_win) {
+    int pin_idx = -1;
+    int pev = umber_studio_pins_pointer(b->pins, b->studio, ptr_kind, mx, my, &pin_idx);
+    if (pev == UMBER_STUDIO_PIN_EV_NONE) {
+        return false;
+    }
+    if (pev == UMBER_STUDIO_PIN_EV_DROP_REQUEST) {
+        int idx = mzt_studio_bridge_drop_pin_at(b, ui, lx, ly, cw, ch);
+        if (idx >= 0 && main_win != NULL) SDL_StartTextInput(main_win);
+    } else if (pev == UMBER_STUDIO_PIN_EV_REMOVED) {
+        if (main_win != NULL) SDL_StopTextInput(main_win);
+        (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
+    } else if (pev == UMBER_STUDIO_PIN_EV_MOVED && pin_idx >= 0) {
+        reanchor_moved_pin(b, ui, pin_idx, cw, ch);
+    } else if (pev == UMBER_STUDIO_PIN_EV_OPENED) {
+        b->pins_visible = true;
+        if (main_win != NULL) SDL_StartTextInput(main_win);
+    } else if (pev == UMBER_STUDIO_PIN_EV_CLOSED) {
+        if (main_win != NULL) SDL_StopTextInput(main_win);
+        if (b->pins_dirty_save) (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
+    }
+    return true;
+}
+
 bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_renderer *rnd,
                                     const umber_frame *last_frame, const SDL_Event *ev,
                                     int win_w, int win_h, SDL_Window *main_win, bool *out_consumed) {
@@ -1538,17 +1670,19 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
 
     /* 2. Window focus loss / mouse leave always clears drags cleanly without stealing event. */
     if (ev->type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        b->swallow_app_mouse_up = false;
         umber_studio_focus_lost(b->studio);
         umber_studio_pins_focus_lost(b->pins);
         return false;
     }
     if (ev->type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
+        b->swallow_app_mouse_up = false;
         (void)umber_studio_pointer(b->studio, 0, UMBER_STUDIO_PTR_LEAVE, 0.0f, 0.0f, 0.0f);
         (void)umber_studio_pins_pointer(b->pins, b->studio, UMBER_STUDIO_PTR_LEAVE, 0.0f, 0.0f, NULL);
         return false;
     }
 
-    /* 3. Global Studio & Pin mode hotkeys (F12 / Ctrl+F12 / F9). */
+    /* 3. Global Studio & Pin visibility toggle hotkeys (F12 / F9). */
     if (ev->type == SDL_EVENT_KEY_DOWN) {
         if (ev->key.key == SDLK_F12) {
             mzt_studio_bridge_set_active(b, !b->active);
@@ -1558,72 +1692,133 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
             return true;
         }
         if (ev->key.key == SDLK_F9) {
-            int next_armed = umber_studio_pins_armed(b->pins) ? 0 : 1;
-            umber_studio_pins_set_armed(b->pins, next_armed);
-            if (!next_armed) {
-                (void)umber_studio_pins_set_open(b->pins, -1);
-                if (main_win != NULL) SDL_StopTextInput(main_win);
-                if (b->pins_dirty_save) (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
-            } else {
-                umber_studio_pins_set_banner(b->pins,
-                    "PIN MODE (F9 exit) - Click element to pin - Enter saves - Shift+Enter newline - Esc closes");
-            }
+            mzt_studio_bridge_toggle_pins(b, main_win);
             if (out_consumed != NULL) *out_consumed = true;
             return true;
         }
+    } else if (ev->type == SDL_EVENT_KEY_UP) {
+        if (ev->key.key == SDLK_F12 || ev->key.key == SDLK_F9) {
+            if (out_consumed != NULL) *out_consumed = true;
+            return false;
+        }
     }
 
-    /* 4. Open Pin card keyboard / text / paste handling takes priority while card is open. */
-    if (umber_studio_pins_open_index(b->pins) >= 0) {
-        if (ev->type == SDL_EVENT_TEXT_INPUT && ev->text.text != NULL) {
-            if (umber_studio_pins_text_input(b->pins, ev->text.text) != UMBER_STUDIO_PIN_EV_NONE) {
+    bool pins_vis = pins_effective_visible(b);
+    bool pin_card_open = pins_vis && (umber_studio_pins_open_index(b->pins) >= 0);
+    bool pins_armed = pins_vis && (umber_studio_pins_armed(b->pins) != 0);
+
+    /* 4. Open Pin card keyboard / text / IME / paste swallow unconditionally. */
+    if (pin_card_open) {
+        if (ev->type == SDL_EVENT_TEXT_INPUT) {
+            if (ev->text.text != NULL &&
+                umber_studio_pins_text_input(b->pins, ev->text.text) != UMBER_STUDIO_PIN_EV_NONE) {
                 b->pins_dirty_save = true;
             }
             if (out_consumed != NULL) *out_consumed = true;
             return true;
         }
+        if (ev->type == SDL_EVENT_TEXT_EDITING) {
+            if (out_consumed != NULL) *out_consumed = true;
+            return false;
+        }
         if (ev->type == SDL_EVENT_KEY_DOWN) {
+            bool redraw = false;
             bool ctrl = (ev->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
             if (ctrl && ev->key.key == SDLK_V) {
                 paste_clipboard_to_pin(b);
-                if (out_consumed != NULL) *out_consumed = true;
-                return true;
-            }
-            int mods = sdl_mods_to_studio(ev->key.mod);
-            int k = umber_studio_sdl_map_key(ev->key.key, ev->key.mod);
-            if (k != UMBER_STUDIO_KEY_NONE) {
-                int pev = umber_studio_pins_key(b->pins, k, mods);
-                if (pev == UMBER_STUDIO_PIN_EV_SAVED) {
-                    (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
-                    (void)umber_studio_pins_set_open(b->pins, -1);
-                    if (main_win != NULL) SDL_StopTextInput(main_win);
-                } else if (pev == UMBER_STUDIO_PIN_EV_CLOSED) {
-                    if (b->pins_dirty_save) (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
-                    if (main_win != NULL) SDL_StopTextInput(main_win);
-                } else if (pev == UMBER_STUDIO_PIN_EV_CONSUMED) {
-                    b->pins_dirty_save = true;
+                redraw = true;
+            } else {
+                int mods = sdl_mods_to_studio(ev->key.mod);
+                int k = umber_studio_sdl_map_key(ev->key.key, ev->key.mod);
+                if (k != UMBER_STUDIO_KEY_NONE) {
+                    int pev = umber_studio_pins_key(b->pins, k, mods);
+                    if (pev == UMBER_STUDIO_PIN_EV_SAVED) {
+                        (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
+                        (void)umber_studio_pins_set_open(b->pins, -1);
+                        if (main_win != NULL) SDL_StopTextInput(main_win);
+                        redraw = true;
+                    } else if (pev == UMBER_STUDIO_PIN_EV_CLOSED) {
+                        if (b->pins_dirty_save) (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
+                        if (main_win != NULL) SDL_StopTextInput(main_win);
+                        redraw = true;
+                    } else if (pev == UMBER_STUDIO_PIN_EV_CONSUMED) {
+                        b->pins_dirty_save = true;
+                        redraw = true;
+                    }
                 }
-                if (out_consumed != NULL) *out_consumed = true;
-                return true;
             }
+            if (out_consumed != NULL) *out_consumed = true;
+            return redraw;
+        }
+        if (ev->type == SDL_EVENT_KEY_UP) {
+            if (out_consumed != NULL) *out_consumed = true;
+            return false;
         }
     }
 
-    /* 5. Studio keyboard / inline readout text input / help modal. */
+    /* 5. Armed pin placement mode: Escape cancels cleanly, all other keys swallowed. */
+    if (pins_armed) {
+        if (ev->type == SDL_EVENT_KEY_DOWN) {
+            if (out_consumed != NULL) *out_consumed = true;
+            if (ev->key.key == SDLK_ESCAPE) {
+                close_pins_overlay(b, main_win);
+                return true;
+            }
+            return false;
+        }
+        if (ev->type == SDL_EVENT_KEY_UP ||
+            ev->type == SDL_EVENT_TEXT_INPUT ||
+            ev->type == SDL_EVENT_TEXT_EDITING) {
+            if (out_consumed != NULL) *out_consumed = true;
+            return false;
+        }
+    }
+
+    /* 6. Studio keyboard / inline readout text input / help modal. */
     if (b->active) {
-        if (ev->type == SDL_EVENT_TEXT_INPUT && ev->text.text != NULL) {
-            if (umber_studio_text_focused(b->studio) ||
-                (strcmp(ev->text.text, "?") == 0 && !umber_studio_pins_armed(b->pins))) {
+        bool st_text = (umber_studio_text_focused(b->studio) != 0);
+        bool st_help = (umber_studio_help_open(b->studio) != 0);
+        if (ev->type == SDL_EVENT_TEXT_INPUT) {
+            if (st_text) {
+                bool redraw = false;
+                if (ev->text.text != NULL && umber_studio_text_input(b->studio, ev->text.text)) {
+                    (void)mzt_studio_bridge_apply_actions(b, ui, rnd, last_frame, win_w, win_h);
+                    redraw = true;
+                }
+                if (out_consumed != NULL) *out_consumed = true;
+                return redraw;
+            }
+            if (ev->text.text != NULL && strcmp(ev->text.text, "?") == 0 && !pins_armed) {
                 if (umber_studio_text_input(b->studio, ev->text.text)) {
                     (void)mzt_studio_bridge_apply_actions(b, ui, rnd, last_frame, win_w, win_h);
                     if (out_consumed != NULL) *out_consumed = true;
                     return true;
                 }
             }
+            if (st_help) {
+                if (out_consumed != NULL) *out_consumed = true;
+                return false;
+            }
+        }
+        if (ev->type == SDL_EVENT_TEXT_EDITING && (st_text || st_help)) {
+            if (out_consumed != NULL) *out_consumed = true;
+            return false;
         }
         if (ev->type == SDL_EVENT_KEY_DOWN) {
             int mods = sdl_mods_to_studio(ev->key.mod);
             int k = umber_studio_sdl_map_key(ev->key.key, ev->key.mod);
+            if (st_text || st_help) {
+                bool redraw = false;
+                if (k != UMBER_STUDIO_KEY_NONE && umber_studio_key(b->studio, k, mods)) {
+                    if (main_win != NULL && !umber_studio_text_focused(b->studio)) {
+                        SDL_StopTextInput(main_win);
+                    }
+                    (void)mzt_studio_bridge_apply_actions(b, ui, rnd, last_frame, win_w, win_h);
+                    redraw = true;
+                }
+                if (out_consumed != NULL) *out_consumed = true;
+                return redraw;
+            }
             if (k != UMBER_STUDIO_KEY_NONE) {
                 bool is_studio_shortcut =
                     (k == UMBER_STUDIO_KEY_HELP || k == UMBER_STUDIO_KEY_BOXES ||
@@ -1641,30 +1836,53 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
                 }
             }
         }
+        if (ev->type == SDL_EVENT_KEY_UP && (st_text || st_help)) {
+            if (out_consumed != NULL) *out_consumed = true;
+            return false;
+        }
     }
 
-    /* 6. Pointer events: Pins (open card / active drag / armed mode / badges) and Studio panel. */
+    /* 7. Pointer events: ALL buttons (left/right/middle), wheel, and motion. */
+    bool is_mouse_ev = false;
+    bool is_other_btn = false;
     int ptr_kind = 0;
     float mx = 0.0f, my = 0.0f, wheel_dy = 0.0f;
-    if (ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev->button.button == SDL_BUTTON_LEFT) {
-        ptr_kind = UMBER_STUDIO_PTR_DOWN;
+    if (ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+        is_mouse_ev = true;
         mx = ev->button.x;
         my = ev->button.y;
-    } else if (ev->type == SDL_EVENT_MOUSE_BUTTON_UP && ev->button.button == SDL_BUTTON_LEFT) {
-        ptr_kind = UMBER_STUDIO_PTR_UP;
+        if (ev->button.button == SDL_BUTTON_LEFT) {
+            ptr_kind = UMBER_STUDIO_PTR_DOWN;
+        } else {
+            is_other_btn = true;
+        }
+    } else if (ev->type == SDL_EVENT_MOUSE_BUTTON_UP) {
+        is_mouse_ev = true;
         mx = ev->button.x;
         my = ev->button.y;
+        if (ev->button.button == SDL_BUTTON_LEFT) {
+            if (b->swallow_app_mouse_up) {
+                b->swallow_app_mouse_up = false;
+                if (out_consumed != NULL) *out_consumed = true;
+                return false;
+            }
+            ptr_kind = UMBER_STUDIO_PTR_UP;
+        } else {
+            is_other_btn = true;
+        }
     } else if (ev->type == SDL_EVENT_MOUSE_MOTION) {
+        is_mouse_ev = true;
         ptr_kind = UMBER_STUDIO_PTR_MOVE;
         mx = ev->motion.x;
         my = ev->motion.y;
     } else if (ev->type == SDL_EVENT_MOUSE_WHEEL) {
+        is_mouse_ev = true;
         ptr_kind = UMBER_STUDIO_PTR_WHEEL;
         mx = ev->wheel.mouse_x;
         my = ev->wheel.mouse_y;
         wheel_dy = -ev->wheel.y;
     }
-    if (ptr_kind == 0) return false;
+    if (!is_mouse_ev) return false;
 
     umber_studio_layout lay;
     mzt_studio_bridge_compute_layout(b, win_w, win_h, &lay);
@@ -1674,47 +1892,100 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
     int cw = (int)lroundf(lay.canvas_rect.w > 1.0f ? lay.canvas_rect.w : (float)win_w);
     int ch = (int)lroundf(lay.canvas_rect.h > 1.0f ? lay.canvas_rect.h : (float)win_h);
 
-    /* Open pin card sits ABOVE Studio panel; pin marks/badges sit in canvas (or while dragging). */
-    bool pins_relevant = (umber_studio_pins_count(b->pins) > 0 || umber_studio_pins_armed(b->pins));
     bool over_open_card = false;
-    if (umber_studio_pins_open_index(b->pins) >= 0) {
+    if (pin_card_open) {
         umber_studio_pin_card_view cv;
         if (umber_studio_pins_card_view(b->pins, &cv) &&
             umber_rect_contains_pixel(cv.card_box, mx, my)) {
             over_open_card = true;
         }
     }
+    bool pin_dragging = pins_vis && (umber_studio_pins_dragging(b->pins) != 0);
+    bool in_studio_panel = (in_win_panel != 0 && target == UMBER_STUDIO_TARGET_PANEL);
 
-    if (pins_relevant && ptr_kind != UMBER_STUDIO_PTR_WHEEL &&
-        (umber_studio_pins_dragging(b->pins) || over_open_card || target != UMBER_STUDIO_TARGET_PANEL)) {
-        int pin_idx = -1;
-        int pev = umber_studio_pins_pointer(b->pins, b->studio, ptr_kind, mx, my, &pin_idx);
-        if (pev != UMBER_STUDIO_PIN_EV_NONE) {
-            if (pev == UMBER_STUDIO_PIN_EV_DROP_REQUEST) {
-                int idx = mzt_studio_bridge_drop_pin_at(b, ui, lx, ly, cw, ch);
-                if (idx >= 0 && main_win != NULL) SDL_StartTextInput(main_win);
-            } else if (pev == UMBER_STUDIO_PIN_EV_REMOVED) {
-                if (main_win != NULL) SDL_StopTextInput(main_win);
-                (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
-            } else if (pev == UMBER_STUDIO_PIN_EV_MOVED && pin_idx >= 0) {
-                reanchor_moved_pin(b, ui, pin_idx, cw, ch);
-            } else if (pev == UMBER_STUDIO_PIN_EV_OPENED) {
-                if (main_win != NULL) SDL_StartTextInput(main_win);
-            } else if (pev == UMBER_STUDIO_PIN_EV_CLOSED) {
+    /* 7a. Armed pin mode: swallow ALL mouse buttons, wheel, and motion outside Studio panel. */
+    if (pins_armed) {
+        if (!in_studio_panel || over_open_card || pin_dragging) {
+            bool redraw = false;
+            if (ptr_kind == UMBER_STUDIO_PTR_DOWN || ptr_kind == UMBER_STUDIO_PTR_UP ||
+                ptr_kind == UMBER_STUDIO_PTR_MOVE) {
+                redraw = dispatch_pin_pointer(b, ui, ptr_kind, mx, my, lx, ly, cw, ch, main_win);
+            }
+            umber_studio_sdl_apply_cursor(&b->cursors,
+                                          over_open_card ? UMBER_STUDIO_CURSOR_DEFAULT : UMBER_STUDIO_CURSOR_CROSSHAIR);
+            if (out_consumed != NULL) *out_consumed = true;
+            return redraw || (over_open_card && ptr_kind == UMBER_STUDIO_PTR_MOVE);
+        }
+    }
+
+    /* 7b. Open pin card (when visible and not armed): swallow wheel, non-left buttons,
+     * card interactions, and close cleanly on outside canvas click without leaking to app. */
+    if (pin_card_open) {
+        if (is_other_btn || ptr_kind == UMBER_STUDIO_PTR_WHEEL) {
+            if (out_consumed != NULL) *out_consumed = true;
+            return false;
+        }
+        if (over_open_card) {
+            bool redraw = false;
+            if (ptr_kind == UMBER_STUDIO_PTR_DOWN || ptr_kind == UMBER_STUDIO_PTR_UP ||
+                ptr_kind == UMBER_STUDIO_PTR_MOVE) {
+                redraw = dispatch_pin_pointer(b, ui, ptr_kind, mx, my, lx, ly, cw, ch, main_win);
+            }
+            if (out_consumed != NULL) *out_consumed = true;
+            return redraw || (ptr_kind == UMBER_STUDIO_PTR_MOVE);
+        }
+        if (!in_studio_panel || pin_dragging) {
+            if (ptr_kind == UMBER_STUDIO_PTR_DOWN || ptr_kind == UMBER_STUDIO_PTR_UP ||
+                ptr_kind == UMBER_STUDIO_PTR_MOVE) {
+                if (dispatch_pin_pointer(b, ui, ptr_kind, mx, my, lx, ly, cw, ch, main_win)) {
+                    if (out_consumed != NULL) *out_consumed = true;
+                    return true;
+                }
+            }
+            if (ptr_kind == UMBER_STUDIO_PTR_DOWN) {
+                (void)umber_studio_pins_set_open(b->pins, -1);
                 if (main_win != NULL) SDL_StopTextInput(main_win);
                 if (b->pins_dirty_save) (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
+                b->swallow_app_mouse_up = true;
+                if (out_consumed != NULL) *out_consumed = true;
+                return true;
+            }
+        }
+    }
+
+    /* 7c. Visible pin badges & active badge drag (gated on pins_vis). */
+    if (pins_vis && (pin_dragging || umber_studio_pins_count(b->pins) > 0)) {
+        if (pin_dragging) {
+            if (ptr_kind == UMBER_STUDIO_PTR_UP || ptr_kind == UMBER_STUDIO_PTR_MOVE) {
+                (void)dispatch_pin_pointer(b, ui, ptr_kind, mx, my, lx, ly, cw, ch, main_win);
             }
             if (out_consumed != NULL) *out_consumed = true;
             return true;
         }
+        if (!in_studio_panel) {
+            if (ptr_kind == UMBER_STUDIO_PTR_DOWN || ptr_kind == UMBER_STUDIO_PTR_UP ||
+                ptr_kind == UMBER_STUDIO_PTR_MOVE) {
+                if (dispatch_pin_pointer(b, ui, ptr_kind, mx, my, lx, ly, cw, ch, main_win)) {
+                    if (out_consumed != NULL) *out_consumed = true;
+                    return true;
+                }
+            } else if (is_other_btn && umber_studio_pins_hit_test(b->pins, mx, my) >= 0) {
+                if (out_consumed != NULL) *out_consumed = true;
+                return false;
+            }
+        }
     }
 
-    /* Studio panel pointer routing (and Help modal backdrop consumption). */
+    /* 7d. Studio panel pointer routing (all buttons + wheel inside panel/help/drag swallowed). */
     if (b->active) {
         bool route_to_studio = umber_studio_dragging(b->studio) ||
                                umber_studio_help_open(b->studio) ||
-                               (in_win_panel && target == UMBER_STUDIO_TARGET_PANEL);
+                               in_studio_panel;
         if (route_to_studio) {
+            if (is_other_btn) {
+                if (out_consumed != NULL) *out_consumed = true;
+                return false;
+            }
             int hit_redraw = umber_studio_pointer(b->studio, 0, ptr_kind, mx, my, wheel_dy);
             umber_studio_sdl_apply_cursor(&b->cursors, umber_studio_cursor_hint(b->studio));
             if (main_win != NULL) {
@@ -1726,9 +1997,13 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
             return hit_redraw != 0 || act_changed;
         }
 
+        if (target == UMBER_STUDIO_TARGET_WORKSPACE && ev->type != SDL_EVENT_MOUSE_MOTION) {
+            if (out_consumed != NULL) *out_consumed = true;
+            return false;
+        }
+
         /* Interactive element picking in the app canvas while Studio is open. */
-        if (ptr_kind == UMBER_STUDIO_PTR_DOWN && target == UMBER_STUDIO_TARGET_CANVAS &&
-            !umber_studio_pins_armed(b->pins)) {
+        if (ptr_kind == UMBER_STUDIO_PTR_DOWN && target == UMBER_STUDIO_TARGET_CANVAS && !pins_armed) {
             uint64_t nid = 0ULL;
             gishur_rect nr = {0};
             if (mzt_ui_hit_test_node(ui, lx, ly, &nid, &nr)) {
@@ -1864,10 +2139,11 @@ static umber_studio_canvas_ops make_vk_sink_ops(vk_canvas_sink *state) {
 
 bool mzt_studio_bridge_has_overlay(const mzt_studio_bridge *b) {
     if (b == NULL) return false;
-    return b->active ||
-           mzt_studio_bridge_inspector_parts(b) != 0U ||
-           umber_studio_pins_armed(b->pins) != 0 ||
-           umber_studio_pins_count(b->pins) > 0;
+    if (b->active || mzt_studio_bridge_inspector_parts(b) != 0U) return true;
+    if (!pins_effective_visible(b)) return false;
+    return umber_studio_pins_armed(b->pins) != 0 ||
+           umber_studio_pins_count(b->pins) > 0 ||
+           umber_studio_pins_open_index(b->pins) >= 0;
 }
 
 void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
@@ -1876,8 +2152,9 @@ void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
     if (b->overlay_target != NULL && view->target != b->overlay_target) return;
     if (!mzt_studio_bridge_has_overlay(b)) return;
 
+    bool pins_vis = pins_effective_visible(b);
     umber_rect canvas = mzt_studio_bridge_canvas_rect(b, view->width, view->height);
-    if (ui != NULL) {
+    if (ui != NULL && pins_vis) {
         int cw = (int)lroundf(canvas.w > 1.0f ? canvas.w : (float)view->width);
         int ch = (int)lroundf(canvas.h > 1.0f ? canvas.h : (float)view->height);
         mzt_studio_bridge_resolve_pins(b, ui, cw, ch);
@@ -1887,7 +2164,7 @@ void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
     umber_studio_canvas_ops ops = make_vk_sink_ops(&vk_state);
 
     /* Stage 1: Pin marks & edge tabs UNDER Studio panel. */
-    if (umber_studio_pins_count(b->pins) > 0) {
+    if (pins_vis && umber_studio_pins_count(b->pins) > 0) {
         umber_studio_pins_draw_marks(b->pins, b->studio, &ops, canvas, view->width, view->height, 1.0f);
     }
 
@@ -1904,7 +2181,7 @@ void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
     }
 
     /* Stage 3: Open pin note card (re-drawing open badge over shadow & under card) + armed banner OVER panel. */
-    if (umber_studio_pins_open_index(b->pins) >= 0 || umber_studio_pins_armed(b->pins)) {
+    if (pins_vis && (umber_studio_pins_open_index(b->pins) >= 0 || umber_studio_pins_armed(b->pins))) {
         umber_studio_pins_draw_card(b->pins, b->studio, &ops, canvas, view->width, view->height, 1.0f);
     }
 }
@@ -2076,8 +2353,9 @@ bool mzt_studio_bridge_emit_cpu_overlay(mzt_studio_bridge *b, const mzt_ui *ui, 
                                         char **io_text, size_t *io_text_used, size_t *io_text_cap) {
     if (b == NULL || !mzt_studio_bridge_has_overlay(b)) return false;
 
+    bool pins_vis = pins_effective_visible(b);
     umber_rect canvas = mzt_studio_bridge_canvas_rect(b, vw, vh);
-    if (ui != NULL) {
+    if (ui != NULL && pins_vis) {
         int cw = (int)lroundf(canvas.w > 1.0f ? canvas.w : (float)vw);
         int ch = (int)lroundf(canvas.h > 1.0f ? canvas.h : (float)vh);
         mzt_studio_bridge_resolve_pins(b, ui, cw, ch);
@@ -2108,13 +2386,13 @@ bool mzt_studio_bridge_emit_cpu_overlay(mzt_studio_bridge *b, const mzt_ui *ui, 
         .user = &cs,
     };
 
-    if (umber_studio_pins_count(b->pins) > 0) {
+    if (pins_vis && umber_studio_pins_count(b->pins) > 0) {
         umber_studio_pins_draw_marks(b->pins, b->studio, &ops, canvas, vw, vh, 1.0f);
     }
     if (b->active) {
         umber_studio_draw_canvas(b->studio, &ops, vw, vh, 1.0f, (uint64_t)mzt_now_ms());
     }
-    if (umber_studio_pins_open_index(b->pins) >= 0 || umber_studio_pins_armed(b->pins)) {
+    if (pins_vis && (umber_studio_pins_open_index(b->pins) >= 0 || umber_studio_pins_armed(b->pins))) {
         umber_studio_pins_draw_card(b->pins, b->studio, &ops, canvas, vw, vh, 1.0f);
     }
 
@@ -2140,3 +2418,9 @@ bool mzt_studio_bridge_verify_contract(const mzt_studio_bridge *b, char *err, si
     return umber_studio_verify_contract(b->studio, UMBER_STUDIO_W_COUNT, MZT_WIDGET_NAMES,
                                         4, MZT_TAB_IDS, err, err_cap) != 0;
 }
+
+#else /* !MUZAITEN_UMBER_DEV_TOOLS */
+
+typedef int mzt_studio_bridge_disabled_tu;
+
+#endif /* MUZAITEN_UMBER_DEV_TOOLS */

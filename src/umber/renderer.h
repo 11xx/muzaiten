@@ -5,9 +5,30 @@
 
 #include <SDL3/SDL.h>
 #include <umber.h>
-#include <umber/inspector.h>
 #include <stdbool.h>
 #include <stdint.h>
+
+#ifndef MUZAITEN_UMBER_DEV_TOOLS
+#define MUZAITEN_UMBER_DEV_TOOLS 1
+#endif
+
+#if MUZAITEN_UMBER_DEV_TOOLS
+#include <umber/inspector.h>
+#else
+typedef enum umber_inspector_part {
+    UMBER_INSPECT_BOXES = 1,
+    UMBER_INSPECT_HEAT = 2,
+    UMBER_INSPECT_LENSES = 4,
+    UMBER_INSPECT_TOTALS = 8,
+    UMBER_INSPECT_EVENTS = 16,
+    UMBER_INSPECT_ALL = 31,
+} umber_inspector_part;
+
+typedef enum umber_inspector_heat {
+    UMBER_HEAT_CPU = 0,
+    UMBER_HEAT_GPU = 1,
+} umber_inspector_heat;
+#endif
 
 typedef enum mzt_backend_pref {
     MZT_BACKEND_AUTO = 0,

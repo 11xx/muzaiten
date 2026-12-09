@@ -177,6 +177,11 @@ typedef struct mzt_scrobbler_dest {
     int sent;
 } mzt_scrobbler_dest;
 
+typedef struct mzt_ext_dest {
+    char id[64];
+    char label[64];
+} mzt_ext_dest;
+
 typedef struct mzt_ext_info {
     char id[96];
     char name[128];
@@ -186,6 +191,8 @@ typedef struct mzt_ext_info {
     char account_handle[96];
     bool connected;
     bool has_catalogue;
+    mzt_ext_dest destinations[16];
+    int destination_count;
 } mzt_ext_info;
 
 typedef struct mzt_ext_account {
@@ -307,6 +314,8 @@ typedef struct mzt_ipc_state {
     int64_t stop_after_remaining_ms;
     int stop_after_remaining_tracks;
     bool queue_live_mirror;
+    bool queue_autoplay;
+    bool queue_autoplay_known;
     char queue_source_name[128];
 
     /* Virtualized / sliced queue window */
@@ -322,18 +331,21 @@ typedef struct mzt_ipc_state {
     size_t lib_artist_cap;
     int lib_artist_total;
     bool lib_artists_loaded;
+    bool lib_artists_loading;
 
     mzt_lib_album *lib_albums;
     size_t lib_album_count;
     size_t lib_album_cap;
     int lib_album_total;
     bool lib_albums_loaded;
+    bool lib_albums_loading;
 
     mzt_track *lib_tracks;
     size_t lib_track_count;
     size_t lib_track_cap;
     int lib_track_total;
     bool lib_tracks_loaded;
+    bool lib_tracks_loading;
     uint64_t lib_revision;
     mzt_track_details track_details;
 
@@ -378,6 +390,12 @@ typedef struct mzt_ipc_state {
     int64_t loaded_playlist_id;
     char loaded_playlist_core_id[128];
 
+    mzt_track *snapshot_tracks;
+    size_t snapshot_track_count;
+    size_t snapshot_track_cap;
+    char loaded_snapshot_key[128];
+    bool snapshot_tracks_loaded;
+
     /* Live Files */
     char files_home_dir[PATH_MAX];
     char files_roots[16][PATH_MAX];
@@ -412,9 +430,11 @@ typedef struct mzt_ipc_state {
     bool extensions_loaded;
     char ext_active_id[96];
     char ext_route_id[96];
+    char ext_connection_id[128];
     char ext_destination[64];
     char ext_next_cursor[96];
     bool ext_route_open;
+    bool ext_route_closed_err;
     bool ext_loading;
     char ext_error[192];
     mzt_ext_account ext_accounts[16];
@@ -461,6 +481,9 @@ bool mzt_ipc_resolve_socket_paths(const char *explicit_socket, const mzt_paths *
  * up to timeout_ms until `ok && startup_complete`. */
 bool mzt_ipc_ensure_runtime(const mzt_paths *paths, const mzt_paths_cli *cli,
                             int timeout_ms, char *err, size_t err_cap);
+bool mzt_ipc_owns_runtime(const mzt_ipc *c);
+bool mzt_ipc_shutdown_runtime(mzt_ipc *c, int timeout_ms);
+int mzt_ipc_fd(const mzt_ipc *c);
 
 bool mzt_ipc_connect(mzt_ipc *c, const char *socket_path);
 void mzt_ipc_load_demo_fixture(mzt_ipc *c);
@@ -483,6 +506,7 @@ double mzt_ipc_interpolated_elapsed_sec(const mzt_ipc_state *st, double now_ms);
 /* Core v1/v2 fetch & playback dispatchers */
 bool mzt_ipc_fetch_status(mzt_ipc *c);
 bool mzt_ipc_fetch_queue(mzt_ipc *c, int offset, int limit, bool around_current);
+bool mzt_ipc_queue_window(mzt_ipc *c, int first_visible, int vis_count);
 bool mzt_ipc_fetch_diagnostics(mzt_ipc *c);
 bool mzt_ipc_search(mzt_ipc *c, const char *query, int limit);
 bool mzt_ipc_search_v2(mzt_ipc *c, const char *query, bool fuzzy, int offset, int limit);
@@ -508,6 +532,8 @@ bool mzt_ipc_queue_play_next_path(mzt_ipc *c, const char *path);
 bool mzt_ipc_queue_remove(mzt_ipc *c, const char *occurrence_id, int fallback_row);
 bool mzt_ipc_play_file(mzt_ipc *c, const char *path);
 bool mzt_ipc_stop_after_set(mzt_ipc *c, const char *kind, int value);
+bool mzt_ipc_set_autoplay(mzt_ipc *c, bool enabled);
+bool mzt_ipc_set_live_mirror(mzt_ipc *c, bool enabled);
 
 /* Library v2 */
 bool mzt_ipc_library_scan_start(mzt_ipc *c, bool force);
@@ -527,6 +553,9 @@ bool mzt_ipc_track_flags_set(mzt_ipc *c, const char *path, const char *flag, boo
 bool mzt_ipc_artwork_resolve_local(mzt_ipc *c, const char *req_key,
                                    const char *directory, const char *path, int size);
 bool mzt_ipc_artwork_resolve_current(mzt_ipc *c, int size);
+bool mzt_ipc_artwork_resolve_extension(mzt_ipc *c, const char *req_key,
+                                       const char *extension_id, const char *connection_id,
+                                       const char *artwork_ref, const char *sha256, int size);
 const char *mzt_ipc_artwork_lookup(const mzt_ipc_state *st, const char *req_key,
                                    bool *out_pending, bool *out_resolved);
 
@@ -540,6 +569,7 @@ bool mzt_ipc_playlist_add_item(mzt_ipc *c, int64_t id, const char *core_id, cons
 bool mzt_ipc_playlist_rename(mzt_ipc *c, int64_t id, const char *core_id, const char *new_name);
 bool mzt_ipc_playlist_delete(mzt_ipc *c, int64_t id, const char *core_id);
 bool mzt_ipc_snapshot_restore(mzt_ipc *c, const char *key, int play_index);
+bool mzt_ipc_fetch_snapshot_tracks(mzt_ipc *c, const char *key, int offset, int limit);
 bool mzt_ipc_snapshot_save_as(mzt_ipc *c, const char *name);
 bool mzt_ipc_snapshot_remove(mzt_ipc *c, const char *key);
 

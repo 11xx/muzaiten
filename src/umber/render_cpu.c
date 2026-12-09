@@ -15,7 +15,7 @@
 #endif
 
 enum {
-    CPU_MAX_FACES = 16,
+    CPU_MAX_FACES = 24,
     GLYPH_CACHE_SLOTS = 2048,
     CPU_MAX_IMAGES = 256,
 };
@@ -30,6 +30,7 @@ typedef struct cpu_face_entry {
     FT_Face ft_face;
     int family;
     int weight;
+    uint16_t group;
     int current_px;
     hb_font_t *hb_font;
 } cpu_face_entry;
@@ -502,32 +503,123 @@ static const glyph_entry *get_cached_glyph(mzt_cpu_raster *r, int face_idx, int 
     return e;
 }
 
-static void draw_text(mzt_cpu_raster *r, uint8_t *rgba, int w, int h,
-                      const umber_frame *frame, const umber_command *cmd) {
-    if (cmd->text == NULL || cmd->length == 0U || r->face_count <= 0) return;
-    int px = (int)lroundf(cmd->p[0]);
-    if (px < 6) px = 6;
-    if (px > 256) px = 256;
-    int weight = cmd->p[1] > 0.0f ? (int)lroundf(cmd->p[1]) : 400;
+static size_t decode_utf8_cp(const char *s, size_t avail, uint32_t *out_cp) {
+    if (avail == 0U) {
+        *out_cp = 0xFFFDu;
+        return 0U;
+    }
+    unsigned char b0 = (unsigned char)s[0];
+    if (b0 < 0x80U) {
+        *out_cp = (uint32_t)b0;
+        return 1U;
+    }
+    if ((b0 & 0xE0U) == 0xC0U && avail >= 2U) {
+        unsigned char b1 = (unsigned char)s[1];
+        if ((b1 & 0xC0U) == 0x80U) {
+            uint32_t cp = ((uint32_t)(b0 & 0x1FU) << 6) | (uint32_t)(b1 & 0x3FU);
+            if (cp >= 0x80U) {
+                *out_cp = cp;
+                return 2U;
+            }
+        }
+    } else if ((b0 & 0xF0U) == 0xE0U && avail >= 3U) {
+        unsigned char b1 = (unsigned char)s[1];
+        unsigned char b2 = (unsigned char)s[2];
+        if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U) {
+            uint32_t cp = ((uint32_t)(b0 & 0x0FU) << 12) |
+                          ((uint32_t)(b1 & 0x3FU) << 6) |
+                          (uint32_t)(b2 & 0x3FU);
+            if (cp >= 0x800U && (cp < 0xD800U || cp > 0xDFFFU)) {
+                *out_cp = cp;
+                return 3U;
+            }
+        }
+    } else if ((b0 & 0xF8U) == 0xF0U && avail >= 4U) {
+        unsigned char b1 = (unsigned char)s[1];
+        unsigned char b2 = (unsigned char)s[2];
+        unsigned char b3 = (unsigned char)s[3];
+        if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U && (b3 & 0xC0U) == 0x80U) {
+            uint32_t cp = ((uint32_t)(b0 & 0x07U) << 18) |
+                          ((uint32_t)(b1 & 0x3FU) << 12) |
+                          ((uint32_t)(b2 & 0x3FU) << 6) |
+                          (uint32_t)(b3 & 0x3FU);
+            if (cp >= 0x10000U && cp <= 0x10FFFFU) {
+                *out_cp = cp;
+                return 4U;
+            }
+        }
+    }
+    *out_cp = 0xFFFDu;
+    return 1U;
+}
 
-    int fidx = pick_face_idx(r, cmd->ref, weight);
-    if (fidx < 0) return;
-    cpu_face_entry *fe = &r->faces[fidx];
+static void ensure_face_px(cpu_face_entry *fe, int px) {
     if (fe->current_px != px) {
         FT_Set_Pixel_Sizes(fe->ft_face, 0U, (FT_UInt)px);
         hb_ft_font_changed(fe->hb_font);
         fe->current_px = px;
     }
+}
 
-    int x0 = (int)floorf(cmd->x);
-    int y0 = (int)floorf(cmd->y);
-    int x1 = (int)ceilf(cmd->x + cmd->w);
-    int y1 = (int)ceilf(cmd->y + cmd->h);
-    intersect_clip(frame, cmd->clip, w, h, &x0, &y0, &x1, &y1);
-    if (x0 >= x1 || y0 >= y1) return;
+static bool shared_script(hb_script_t script) {
+    return script == HB_SCRIPT_COMMON || script == HB_SCRIPT_INHERITED || script == HB_SCRIPT_UNKNOWN;
+}
+
+static bool same_shaping(hb_script_t a, hb_script_t b) {
+    bool alpha_a = (a == HB_SCRIPT_LATIN || a == HB_SCRIPT_GREEK || a == HB_SCRIPT_CYRILLIC);
+    bool alpha_b = (b == HB_SCRIPT_LATIN || b == HB_SCRIPT_GREEK || b == HB_SCRIPT_CYRILLIC);
+    return a == b || (alpha_a && alpha_b);
+}
+
+/* Resolves CP's face index: primary face first, then previous run's face, then the
+ * lowest higher-numbered family in the same font group (preferring closest weight). */
+static int resolve_cp_face_idx(const mzt_cpu_raster *r, int primary_idx, int prev_idx,
+                               int weight, uint32_t cp, bool inherited) {
+    const cpu_face_entry *primary = &r->faces[primary_idx];
+    if (inherited && prev_idx >= 0 &&
+        FT_Get_Char_Index(r->faces[prev_idx].ft_face, cp) != 0U) {
+        return prev_idx;
+    }
+    if (FT_Get_Char_Index(primary->ft_face, cp) != 0U) {
+        return primary_idx;
+    }
+    if (prev_idx >= 0 && prev_idx != primary_idx &&
+        FT_Get_Char_Index(r->faces[prev_idx].ft_face, cp) != 0U) {
+        return prev_idx;
+    }
+
+    int best = -1;
+    int best_fam = 0;
+    int best_wt_diff = 0;
+    for (int i = 0; i < r->face_count; ++i) {
+        const cpu_face_entry *cand = &r->faces[i];
+        if (cand->group != primary->group || cand->family <= primary->family) {
+            continue;
+        }
+        if (FT_Get_Char_Index(cand->ft_face, cp) == 0U) {
+            continue;
+        }
+        int wt_diff = abs(cand->weight - weight);
+        if (best < 0 || cand->family < best_fam ||
+            (cand->family == best_fam && wt_diff < best_wt_diff)) {
+            best = i;
+            best_fam = cand->family;
+            best_wt_diff = wt_diff;
+        }
+    }
+    return best >= 0 ? best : primary_idx;
+}
+
+static bool draw_text_run(mzt_cpu_raster *r, uint8_t *rgba, int w,
+                          int x0, int y0, int x1, int y1,
+                          int face_idx, int px, const char *run_text, size_t run_len,
+                          float baseline, const uint8_t c[4], float *io_pen_x) {
+    if (run_len == 0U) return true;
+    cpu_face_entry *fe = &r->faces[face_idx];
+    ensure_face_px(fe, px);
 
     hb_buffer_clear_contents(r->hb_buf);
-    hb_buffer_add_utf8(r->hb_buf, cmd->text, (int)cmd->length, 0U, (int)cmd->length);
+    hb_buffer_add_utf8(r->hb_buf, run_text, (int)run_len, 0U, (int)run_len);
     hb_buffer_guess_segment_properties(r->hb_buf);
     hb_shape(fe->hb_font, r->hb_buf, NULL, 0U);
 
@@ -535,25 +627,19 @@ static void draw_text(mzt_cpu_raster *r, uint8_t *rgba, int w, int h,
     hb_glyph_info_t *infos = hb_buffer_get_glyph_infos(r->hb_buf, &count);
     hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(r->hb_buf, &count);
 
-    float asc = (float)fe->ft_face->size->metrics.ascender / 64.0f;
-    float desc = (float)fe->ft_face->size->metrics.descender / 64.0f;
-    float line_h = asc - desc;
-    float baseline = floorf(cmd->y + (cmd->h - line_h) * 0.5f + asc);
-    float pen_x = floorf(cmd->x);
-
-    uint8_t c[4];
-    unpack_rgba(cmd->colour, c);
-    if (c[3] == 0U) return;
-
+    float pen_x = *io_pen_x;
     for (unsigned int i = 0U; i < count; ++i) {
         uint32_t gid = infos[i].codepoint;
         float gx = pen_x + (float)pos[i].x_offset / 64.0f;
         float gy = baseline - (float)pos[i].y_offset / 64.0f;
         pen_x += (float)pos[i].x_advance / 64.0f;
 
-        if (gx > (float)x1 + 16.0f) break;
+        if (gx > (float)x1 + 16.0f) {
+            *io_pen_x = pen_x;
+            return false;
+        }
 
-        const glyph_entry *ge = get_cached_glyph(r, fidx, px, gid);
+        const glyph_entry *ge = get_cached_glyph(r, face_idx, px, gid);
         if (ge == NULL || ge->bitmap == NULL || ge->width <= 0 || ge->height <= 0) continue;
 
         int dst_x = (int)floorf(gx) + ge->left;
@@ -575,6 +661,102 @@ static void draw_text(mzt_cpu_raster *r, uint8_t *rgba, int w, int h,
                 blend_pixel(dst, c[0], c[1], c[2], sa);
             }
         }
+    }
+
+    *io_pen_x = pen_x;
+    return pen_x <= (float)x1 + 16.0f;
+}
+
+static void draw_text(mzt_cpu_raster *r, uint8_t *rgba, int w, int h,
+                      const umber_frame *frame, const umber_command *cmd) {
+    if (cmd->text == NULL || cmd->length == 0U || r->face_count <= 0) return;
+
+    uint8_t c[4];
+    unpack_rgba(cmd->colour, c);
+    if (c[3] == 0U) return;
+
+    int px = (int)lroundf(cmd->p[0]);
+    if (px < 6) px = 6;
+    if (px > 256) px = 256;
+    int weight = cmd->p[1] > 0.0f ? (int)lroundf(cmd->p[1]) : 400;
+
+    int primary_idx = pick_face_idx(r, cmd->ref, weight);
+    if (primary_idx < 0) return;
+
+    int x0 = (int)floorf(cmd->x);
+    int y0 = (int)floorf(cmd->y);
+    int x1 = (int)ceilf(cmd->x + cmd->w);
+    int y1 = (int)ceilf(cmd->y + cmd->h);
+    intersect_clip(frame, cmd->clip, w, h, &x0, &y0, &x1, &y1);
+    if (x0 >= x1 || y0 >= y1) return;
+
+    cpu_face_entry *primary_fe = &r->faces[primary_idx];
+    ensure_face_px(primary_fe, px);
+
+    float asc = (float)primary_fe->ft_face->size->metrics.ascender / 64.0f;
+    float desc = (float)primary_fe->ft_face->size->metrics.descender / 64.0f;
+    float line_h = asc - desc;
+    float baseline = floorf(cmd->y + (cmd->h - line_h) * 0.5f + asc);
+    float pen_x = floorf(cmd->x);
+
+    hb_unicode_funcs_t *unicode = hb_unicode_funcs_get_default();
+    const char *text = cmd->text;
+    size_t total_len = (size_t)cmd->length;
+    size_t pos = 0U;
+
+    int run_fidx = -1;
+    hb_script_t run_script = HB_SCRIPT_INVALID;
+    size_t run_start = 0U;
+    size_t run_end = 0U;
+
+    while (pos < total_len) {
+        size_t cp_start = pos;
+        uint32_t cp = 0U;
+        size_t step = decode_utf8_cp(text + pos, total_len - pos, &cp);
+        if (step == 0U) break;
+        pos += step;
+
+        if (pos < total_len) {
+            uint32_t sel = 0U;
+            size_t sel_step = decode_utf8_cp(text + pos, total_len - pos, &sel);
+            if (sel == 0xFE0Fu || sel == 0xFE0Eu) {
+                pos += sel_step;
+            }
+        }
+
+        hb_script_t script = hb_unicode_script(unicode, cp);
+        int cp_fidx = resolve_cp_face_idx(r, primary_idx, run_fidx, weight, cp,
+                                          script == HB_SCRIPT_INHERITED);
+
+        bool joins = (run_fidx >= 0 && run_fidx == cp_fidx &&
+                      (shared_script(script) || run_script == HB_SCRIPT_INVALID ||
+                       same_shaping(run_script, script)));
+        if (joins) {
+            run_end = pos;
+            if (run_script == HB_SCRIPT_INVALID && !shared_script(script)) {
+                run_script = script;
+            }
+            continue;
+        }
+
+        if (run_fidx >= 0 && run_end > run_start) {
+            if (!draw_text_run(r, rgba, w, x0, y0, x1, y1, run_fidx, px,
+                               text + run_start, run_end - run_start,
+                               baseline, c, &pen_x)) {
+                return;
+            }
+        }
+
+        run_fidx = cp_fidx;
+        run_script = shared_script(script) ? HB_SCRIPT_INVALID : script;
+        run_start = cp_start;
+        run_end = pos;
+    }
+
+    if (run_fidx >= 0 && run_end > run_start) {
+        (void)draw_text_run(r, rgba, w, x0, y0, x1, y1, run_fidx, px,
+                            text + run_start, run_end - run_start,
+                            baseline, c, &pen_x);
     }
 }
 
@@ -611,6 +793,7 @@ mzt_cpu_raster *mzt_cpu_raster_create(const umber_face *faces, int face_count, c
         e->ft_face = f;
         e->family = faces[i].family;
         e->weight = faces[i].weight > 0 ? faces[i].weight : 400;
+        e->group = (uint16_t)(faces[i].group >= 0 ? faces[i].group : 0);
         e->current_px = 14;
         e->hb_font = hbf;
     }
