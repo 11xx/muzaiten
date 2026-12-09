@@ -509,10 +509,15 @@ private slots:
             rebasedSync = reply;
         });
 
-        // Drive enough mutations without acks to exceed IpcServer::ClientLimits::maxDeltaBacklog (64).
+        // Drive enough mutations without acks to exceed the server's configured max_delta_backlog.
+        const auto diag = waitCommand(writer, QStringLiteral("ipc-diagnostics"));
+        QVERIFY(diag && diag->value(QStringLiteral("ok")).toBool());
+        const int maxBacklog = diag->value(QStringLiteral("ipc")).toObject()
+            .value(QStringLiteral("limits")).toObject()
+            .value(QStringLiteral("max_delta_backlog")).toInt(64);
+        const int mutationBurst = std::max(45, maxBacklog);
         int completedWrites = 0;
-        constexpr int kMutationBurst = 45;
-        for (int i = 0; i < kMutationBurst; ++i) {
+        for (int i = 0; i < mutationBurst; ++i) {
             QVERIFY(writer.sendCommand(QStringLiteral("volume"),
                                        {{QStringLiteral("percent"), 20 + (i % 60)}},
                                        [&](const QJsonObject &r) {
@@ -521,7 +526,7 @@ private slots:
                                            }
                                        }));
         }
-        QTRY_COMPARE_WITH_TIMEOUT(completedWrites, kMutationBurst, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(completedWrites, mutationBurst, 15000);
 
         // Slow client must emit rebaseRequired AND automatically recover via sliced sync.
         QTRY_VERIFY_WITH_TIMEOUT(rebaseReqSpy.count() >= 1, 10000);

@@ -369,12 +369,7 @@ enum {
 };
 
 enum {
-    MAX_VISIBLE_ROWS = 160,
-    MAX_VISIBLE_FACETS = 160,
-    MAX_VISIBLE_ALBUMS = 128,
-    MAX_VISIBLE_RS_QUEUE = 96,
     MAX_ACTIVE_COLS = MZT_MAX_TABLE_COLS,
-    MAX_FILES_ENTRIES = 128,
     MAX_COMMANDS = 24576,
     MAX_CLIPS = 512,
     TEXT_ARENA_CAP = 393216,
@@ -499,9 +494,16 @@ typedef struct mzt_text_style {
 typedef struct mzt_visible_row_meta {
     int global_index;
     int catalog_index;
+    bool is_dir;
     char occurrence_id[128];
     char title[192];
     char path[512];
+    char parent_dir[512];
+    char artwork_key[384];
+    char ext_id[96];
+    char ext_connection_id[128];
+    char ext_artwork_ref[256];
+    char ext_artwork_sha256[96];
 } mzt_visible_row_meta;
 
 typedef struct mzt_active_col_spec {
@@ -583,8 +585,10 @@ struct mzt_ui {
     mzt_sidebar_tab sidebar_tab;
     bool library_music_explorer;
     char explorer_expanded_album[128];
+    char explorer_expanded_album_key[256];
     char selected_facet[128];
     char selected_album[128];
+    char selected_album_key[256];
     int selected_playlist;
     bool playlists_autosaved_collapsed;
     int selected_row;
@@ -674,8 +678,9 @@ struct mzt_ui {
     char files_current_path[PATH_MAX];
     char files_loaded_dir[PATH_MAX];
     bool files_loaded_freeroam;
-    mzt_file_entry files_entries[MAX_FILES_ENTRIES];
+    mzt_file_entry *files_entries;
     int files_entry_count;
+    int files_entry_cap;
 
     /* History & Scrobblers state */
     int history_subtab; /* 0=Listening history, 1=Scrobblers */
@@ -696,7 +701,7 @@ struct mzt_ui {
     uint64_t live_seen_lib_rev;
     mzt_sidebar_tab live_lib_tab_sent;
     char live_lib_facet_sent[128];
-    char live_lib_album_sent[128];
+    char live_lib_album_sent[256];
     int live_lib_artist_req_off;
     int live_lib_album_req_off;
     int live_lib_track_req_off;
@@ -731,7 +736,11 @@ struct mzt_ui {
     int live_ext_subtab_sent;
 
     char live_art_current_key_sent[96];
+    uint64_t live_art_current_gen_sent;
     bool live_art_current_requested;
+    bool live_art_current_damage_checked;
+    uint64_t live_seen_art_inval_rev;
+    uint64_t live_seen_ext_ready_gen;
 
     /* Scroll & pointer state */
     double queue_scroll_y;
@@ -746,6 +755,18 @@ struct mzt_ui {
 
     /* Library catalog derived from live IPC or preview fallback */
     mzt_catalog catalog;
+    const mzt_ipc_state *cat_cache_ipc;
+    uint64_t cat_cache_state_ver;
+    uint64_t cat_cache_rating_ver;
+    size_t cat_cache_artists;
+    size_t cat_cache_albums;
+    size_t cat_cache_tracks;
+    size_t cat_cache_queue;
+    mzt_sidebar_tab cat_cache_tab;
+    char cat_cache_facet[128];
+    char cat_cache_album[128];
+    char cat_cache_album_key[256];
+    bool cat_cache_valid;
 
     /* Settings & Auth Sheets (P6b + P6c) */
     mzt_sheet active_sheet;
@@ -770,17 +791,23 @@ struct mzt_ui {
     bool auth_submitted;
     bool text_arena_has_revealed_secret;
 
-    /* Hit-test metadata from last solved frame */
-    mzt_visible_row_meta vis_rows[MAX_VISIBLE_ROWS];
+    /* Hit-test metadata from last solved frame (dynamically grown, zero fixed cap) */
+    mzt_visible_row_meta *vis_rows;
     int vis_row_count;
-    int vis_facet_indices[MAX_VISIBLE_FACETS];
+    int vis_row_cap;
+    int *vis_facet_indices;
     int vis_facet_count;
-    int vis_album_indices[MAX_VISIBLE_ALBUMS];
+    int vis_facet_cap;
+    int *vis_album_indices;
     int vis_album_count;
-    mzt_visible_row_meta vis_rs_rows[MAX_VISIBLE_RS_QUEUE];
+    int vis_album_cap;
+    mzt_visible_row_meta *vis_rs_rows;
     int vis_rs_row_count;
+    int vis_rs_row_cap;
     mzt_visible_row_meta vis_drawer_rows[8];
     int vis_drawer_row_count;
+    int *tmp_filtered_indices;
+    int tmp_filtered_cap;
     mzt_active_col_spec active_cols[MAX_ACTIVE_COLS];
     int active_col_count;
     int rating_col_slot;
@@ -870,6 +897,30 @@ void mzt_ui_persist_workspace_runtime(mzt_ui *ui);
 void mzt_ui_sync_cursor(mzt_ui *ui, int cursor_kind);
 void mzt_refresh_files_entries(mzt_ui *ui);
 void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc);
+
+/* Dynamic viewport/table buffer capacity helpers (ui_core.c) */
+bool mzt_ui_ensure_vis_rows(mzt_ui *ui, int need);
+bool mzt_ui_ensure_vis_facets(mzt_ui *ui, int need);
+bool mzt_ui_ensure_vis_albums(mzt_ui *ui, int need);
+bool mzt_ui_ensure_vis_rs_rows(mzt_ui *ui, int need);
+bool mzt_ui_ensure_files_entries(mzt_ui *ui, int need);
+bool mzt_ui_ensure_tmp_filtered(mzt_ui *ui, int need);
+
+/* Canonical artwork lookup key shared between ui_build.c and ui_core.c */
+static inline void mzt_format_track_art_key(const char *artwork_key, const char *ext_id,
+                                            const char *ext_artwork_ref, const char *path,
+                                            char out[384]) {
+    if (artwork_key != NULL && artwork_key[0] != '\0') {
+        cat_copy(out, 384U, artwork_key);
+    } else if (ext_id != NULL && ext_id[0] != '\0' &&
+               ext_artwork_ref != NULL && ext_artwork_ref[0] != '\0') {
+        snprintf(out, 384U, "ext:%s:%s", ext_id, ext_artwork_ref);
+    } else if (path != NULL && path[0] != '\0') {
+        cat_copy(out, 384U, path);
+    } else {
+        out[0] = '\0';
+    }
+}
 
 /* Context menu helpers (ui_core.c / ui_input.c) */
 void mzt_ctx_menu_close(mzt_ui *ui);

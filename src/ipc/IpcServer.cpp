@@ -59,6 +59,7 @@ QByteArray computeCanonicalPayloadHash(const QString &command, const QJsonObject
 {
     QJsonObject stripped = args;
     static const QStringList envelopeKeys{
+        QStringLiteral("request_id"),
         QStringLiteral("actor_id"),
         QStringLiteral("client_id"),
         QStringLiteral("store_generation"),
@@ -223,7 +224,7 @@ void IpcServer::setHandler(Handler handler)
     m_handler = std::move(handler);
 }
 
-QByteArray IpcServer::encodeReply(QJsonObject payload) const
+QByteArray IpcServer::encodeReply(QJsonObject payload, bool hasRequestId, const QJsonValue &requestId) const
 {
     if (m_redactor != nullptr) {
         payload = m_redactor->redactJson(payload);
@@ -232,6 +233,9 @@ QByteArray IpcServer::encodeReply(QJsonObject payload) const
     payload.insert(QStringLiteral("ok"), error.isEmpty());
     if (!error.isEmpty()) {
         payload.insert(QStringLiteral("error"), error);
+    }
+    if (hasRequestId) {
+        payload.insert(QStringLiteral("request_id"), requestId);
     }
     return QJsonDocument(payload).toJson(QJsonDocument::Compact) + '\n';
 }
@@ -264,12 +268,20 @@ IpcServer::Reply IpcServer::deferReply(DisconnectHandler onDisconnect)
     if (onDisconnect) {
         order->disconnectHandlers.insert(m_handlerCall->request, std::move(onDisconnect));
     }
+    const bool isMultiplexed = m_handlerCall->context.hasRequestId;
+    const QJsonValue requestId = m_handlerCall->context.requestId;
+    const quint64 fifoSeq = m_handlerCall->fifoSeq;
     return [server = QPointer<IpcServer>(this), socket = QPointer<QLocalSocket>(m_handlerCall->socket),
-            request = m_handlerCall->request](const QJsonObject &payload) {
+            request = m_handlerCall->request, fifoSeq, isMultiplexed, requestId](const QJsonObject &payload) {
         if (server.isNull() || socket.isNull()) {
             return;
         }
-        server->answer(socket, request, server->encodeReply(payload));
+        const QByteArray encoded = server->encodeReply(payload, isMultiplexed, requestId);
+        if (isMultiplexed) {
+            server->answerMultiplexed(socket, request, encoded);
+        } else {
+            server->answer(socket, request, fifoSeq, encoded);
+        }
     };
 }
 
@@ -664,10 +676,30 @@ void IpcServer::evictSlowClient(QLocalSocket *socket, const QString &reason)
     }
 }
 
-void IpcServer::answer(QLocalSocket *socket, quint64 request, const QByteArray &reply)
+bool IpcServer::writeOutboundChunk(QLocalSocket *socket, const QByteArray &chunk)
+{
+    QPointer<QLocalSocket> guard(socket);
+    // Admit the next reply whenever the outbound socket buffer has no backlog
+    // that would push unread queued bytes over the cap; a single legitimate
+    // large reply on a healthy empty socket is allowed.
+    const qsizetype priorBytes = static_cast<qsizetype>(socket->bytesToWrite());
+    if (priorBytes > m_limits.maxOutboundBytes
+        || (priorBytes > 0 && priorBytes + chunk.size() > m_limits.maxOutboundBytes)) {
+        evictSlowClient(socket, QStringLiteral("outbound-buffer-exceeded"));
+        return false;
+    }
+    socket->write(chunk);
+    socket->flush();
+    if (guard.isNull() || !m_replyOrder.contains(socket)) {
+        return false;
+    }
+    return true;
+}
+
+void IpcServer::answerMultiplexed(QLocalSocket *socket, quint64 request, const QByteArray &reply)
 {
     auto order = m_replyOrder.find(socket);
-    if (order == m_replyOrder.end() || request < order->nextReply || order->ready.contains(request)) {
+    if (order == m_replyOrder.end() || !order->inFlightMultiplexed.remove(request)) {
         return;
     }
     if (order->deferredRequests.remove(request)) {
@@ -675,29 +707,34 @@ void IpcServer::answer(QLocalSocket *socket, quint64 request, const QByteArray &
     }
     order->disconnectHandlers.remove(request);
 
-    QPointer<QLocalSocket> guard(socket);
-    const auto writeHeadOfLine = [&](const QByteArray &chunk) -> bool {
-        // Admit the next head-of-line reply whenever the outbound socket buffer
-        // has no backlog that would push unread queued bytes over the cap; a
-        // single legitimate large reply on a healthy empty socket is allowed.
-        const qsizetype priorBytes = static_cast<qsizetype>(socket->bytesToWrite());
-        if (priorBytes > m_limits.maxOutboundBytes
-            || (priorBytes > 0 && priorBytes + chunk.size() > m_limits.maxOutboundBytes)) {
-            evictSlowClient(socket, QStringLiteral("outbound-buffer-exceeded"));
-            return false;
-        }
-        socket->write(chunk);
-        socket->flush();
-        if (guard.isNull() || !m_replyOrder.contains(socket)) {
-            return false;
-        }
-        return true;
-    };
+    if (!writeOutboundChunk(socket, reply)) {
+        return;
+    }
+    order = m_replyOrder.find(socket);
+    if (order == m_replyOrder.end()) {
+        return;
+    }
+    if (auto clientIt = m_clients.find(socket); clientIt != m_clients.end()) {
+        const qsizetype queuedAfter = static_cast<qsizetype>(socket->bytesToWrite()) + order->readyBytes;
+        clientIt->peakOutboundBytes = std::max(clientIt->peakOutboundBytes, queuedAfter);
+    }
+}
+
+void IpcServer::answer(QLocalSocket *socket, quint64 request, quint64 fifoSeq, const QByteArray &reply)
+{
+    auto order = m_replyOrder.find(socket);
+    if (order == m_replyOrder.end() || fifoSeq < order->nextReply || order->ready.contains(fifoSeq)) {
+        return;
+    }
+    if (order->deferredRequests.remove(request)) {
+        order->pendingDeferred = std::max(0, order->pendingDeferred - 1);
+    }
+    order->disconnectHandlers.remove(request);
 
     bool wrote = false;
-    if (request == order->nextReply) {
+    if (fifoSeq == order->nextReply) {
         ++order->nextReply;
-        if (!writeHeadOfLine(reply)) {
+        if (!writeOutboundChunk(socket, reply)) {
             return;
         }
         wrote = true;
@@ -712,7 +749,7 @@ void IpcServer::answer(QLocalSocket *socket, quint64 request, const QByteArray &
             evictSlowClient(socket, QStringLiteral("ready-reply-buffer-exceeded"));
             return;
         }
-        order->ready.insert(request, reply);
+        order->ready.insert(fifoSeq, reply);
         order->readyBytes += reply.size();
     }
 
@@ -721,7 +758,7 @@ void IpcServer::answer(QLocalSocket *socket, quint64 request, const QByteArray &
         order->readyBytes = std::max<qsizetype>(0, order->readyBytes - chunk.size());
         ++order->nextReply;
 
-        if (!writeHeadOfLine(chunk)) {
+        if (!writeOutboundChunk(socket, chunk)) {
             return;
         }
         wrote = true;
@@ -860,11 +897,21 @@ void IpcServer::onReadyRead(QLocalSocket *socket)
             return;  // the client went away or was evicted while the handler ran
         }
         if (call.deferralRefused) {
-            answer(socket, call.request,
-                   encodeReply(errorPayload(QStringLiteral("Too many pending deferred replies on this connection"),
-                                            QStringLiteral("client-backpressure"))));
+            const QByteArray backpressure = encodeReply(
+                errorPayload(QStringLiteral("Too many pending deferred replies on this connection"),
+                             QStringLiteral("client-backpressure")),
+                call.context.hasRequestId, call.context.requestId);
+            if (call.context.hasRequestId) {
+                answerMultiplexed(socket, call.request, backpressure);
+            } else {
+                answer(socket, call.request, call.fifoSeq, backpressure);
+            }
         } else if (!call.deferred) {
-            answer(socket, call.request, reply);
+            if (call.context.hasRequestId) {
+                answerMultiplexed(socket, call.request, reply);
+            } else {
+                answer(socket, call.request, call.fifoSeq, reply);
+            }
         }
     }
     if (!guard.isNull() && m_buffers.contains(socket) && m_buffers[socket].size() > m_limits.maxRequestBytes) {
@@ -875,18 +922,59 @@ void IpcServer::onReadyRead(QLocalSocket *socket)
 
 QByteArray IpcServer::replyFor(QLocalSocket *socket, const QByteArray &line)
 {
+    const auto assignOrderSlot = [this, socket]() {
+        if (m_handlerCall == nullptr || m_handlerCall->socket != socket) {
+            return;
+        }
+        auto orderIt = m_replyOrder.find(socket);
+        if (orderIt == m_replyOrder.end()) {
+            return;
+        }
+        if (m_handlerCall->context.hasRequestId) {
+            orderIt->inFlightMultiplexed.insert(m_handlerCall->request);
+        } else if (!m_handlerCall->hasFifoSeq) {
+            m_handlerCall->fifoSeq = orderIt->nextFifoSeq++;
+            m_handlerCall->hasFifoSeq = true;
+        }
+    };
+    const auto encodeCurrent = [this](QJsonObject payload) {
+        if (m_handlerCall != nullptr && m_handlerCall->context.hasRequestId) {
+            return encodeReply(std::move(payload), true, m_handlerCall->context.requestId);
+        }
+        return encodeReply(std::move(payload));
+    };
+
     QJsonParseError parseError;
     const QJsonDocument doc = QJsonDocument::fromJson(line, &parseError);
     if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
-        return encodeReply(errorPayload(QStringLiteral("invalid request: expected a JSON object per line")));
+        assignOrderSlot();
+        return encodeCurrent(errorPayload(QStringLiteral("invalid request: expected a JSON object per line")));
     }
     const QJsonObject request = doc.object();
+    if (m_handlerCall != nullptr && m_handlerCall->socket == socket && request.contains(QStringLiteral("request_id"))) {
+        const QJsonValue rawId = request.value(QStringLiteral("request_id"));
+        if (rawId.isDouble()) {
+            const qint64 intId = rawId.toInteger(0);
+            if (intId > 0) {
+                m_handlerCall->context.hasRequestId = true;
+                m_handlerCall->context.requestId = QJsonValue(intId);
+            }
+        } else if (rawId.isString()) {
+            const QString strId = rawId.toString();
+            if (!strId.isEmpty()) {
+                m_handlerCall->context.hasRequestId = true;
+                m_handlerCall->context.requestId = rawId;
+            }
+        }
+    }
+    assignOrderSlot();
+
     const QString command = request.value(QStringLiteral("command")).toString();
     if (command.isEmpty()) {
-        return encodeReply(errorPayload(QStringLiteral("missing \"command\"")));
+        return encodeCurrent(errorPayload(QStringLiteral("missing \"command\"")));
     }
     if (!m_handler) {
-        return encodeReply(errorPayload(QStringLiteral("server not ready")));
+        return encodeCurrent(errorPayload(QStringLiteral("server not ready")));
     }
 
     const QJsonObject args = request.value(QStringLiteral("args")).toObject();
@@ -936,7 +1024,7 @@ QByteArray IpcServer::replyFor(QLocalSocket *socket, const QByteArray &line)
                 : envelopeValue(request, args, QStringLiteral("tier")).toString();
             const auto parsedTier = muzaiten::parseAccessTier(tierText);
             if (!parsedTier.has_value()) {
-                return encodeReply(errorPayload(QStringLiteral("Unknown access tier"), QStringLiteral("invalid-tier")));
+                return encodeCurrent(errorPayload(QStringLiteral("Unknown access tier"), QStringLiteral("invalid-tier")));
             }
             std::optional<bool> interactiveOpt;
             if (hasEnvelopeKey(request, args, QStringLiteral("interactive"))) {
@@ -944,11 +1032,11 @@ QByteArray IpcServer::replyFor(QLocalSocket *socket, const QByteArray &line)
             }
             const auto requestedCaps = muzaiten::ipc::ClientCapabilities::forTier(*parsedTier, interactiveOpt);
             if (!ctx.capabilities.canNarrowTo(requestedCaps)) {
-                return encodeReply(errorPayload(QStringLiteral("Request cannot escalate beyond connection access tier"),
-                                                QStringLiteral("unauthorized-tier")));
+                return encodeCurrent(errorPayload(QStringLiteral("Request cannot escalate beyond connection access tier"),
+                                                  QStringLiteral("unauthorized-tier")));
             }
             ctx.capabilities = ctx.capabilities.narrowTo(requestedCaps);
         }
     }
-    return encodeReply(m_handler(command, args));
+    return encodeCurrent(m_handler(command, args));
 }

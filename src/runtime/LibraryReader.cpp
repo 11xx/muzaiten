@@ -651,11 +651,13 @@ bool trackMatchesFilter(const Track &track, const QString &filter)
 
 std::pair<int, int> computeSliceBounds(int total, const LibraryReader::CatalogueQuery &query) noexcept
 {
-    const int offset = std::max(0, query.sliceOffset.value_or(0));
-    const int limit = std::max(0, query.sliceLimit.value_or(total));
-    const int start = std::min(offset, total);
-    const int end = std::min(total, start + limit);
-    return {start, end};
+    const int offset = std::clamp(query.sliceOffset.value_or(0), 0, total);
+    const int limit = query.sliceLimit.value_or(0);
+    if (limit <= 0) {
+        return {offset, total};
+    }
+    const int remaining = total - offset;
+    return {offset, offset + std::min(remaining, limit)};
 }
 
 int effectivePackedTrackRating(const muzaiten::projections::CatalogueSnapshot &snap,

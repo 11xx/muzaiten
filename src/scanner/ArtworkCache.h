@@ -109,6 +109,8 @@ public:
     Q_INVOKABLE void reportStatus();
     // Returns retained database pages to the allocator.
     Q_INVOKABLE void releaseCacheMemory();
+    // Thread-safe. Clears persisted artwork blobs and resets cache ledger totals.
+    void clearCache();
     // Closes the worker connection and stops its event loop asynchronously.
     // The worker deletes itself after stopped; callers never join its thread.
     void beginShutdown();
@@ -244,6 +246,7 @@ public:
     Q_INVOKABLE void reportStatus();
     // Asks the worker to return retained pages to the allocator.
     Q_INVOKABLE void releaseCacheMemory();
+    void clearCache();
     void beginShutdown();
 signals:
     void stopped();

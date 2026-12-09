@@ -980,6 +980,14 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     m_scrobbleBackfillThread->start();
 
     m_ipc = new IpcServer(this);
+    {
+        IpcServer::ClientLimits limits = m_ipc->limits();
+        limits.maxOutboundBytes = 4 * 1024 * 1024;
+        limits.maxReadyReplyBytes = 4 * 1024 * 1024;
+        limits.maxPendingDeferredReplies = 128;
+        limits.maxDeltaBacklog = 256;
+        m_ipc->setLimits(limits);
+    }
     m_runtimeIpcV2 = new RuntimeIpcV2(*this, this);
 
     setupMprisWiring();
@@ -1721,6 +1729,7 @@ QJsonObject AppCore::ipcRuntimeInfo() const
     }
     return {
         {QStringLiteral("protocol_version"), RuntimeIpcV2::kProtocolVersion},
+        {QStringLiteral("multiplexed_requests"), true},
         {QStringLiteral("v2_capabilities"), RuntimeIpcV2::v2Capabilities()},
         {QStringLiteral("pid"), QCoreApplication::applicationPid()},
         {QStringLiteral("headless"), isHeadlessRuntime()},
@@ -2733,6 +2742,13 @@ void AppCore::setupMprisWiring()
         m_mpris->setDurationMs(track.durationMs);
         m_mpris->setPositionMs(0);
         updateMprisCapabilities();
+        if (m_runtimeIpcV2 != nullptr) {
+            const bool prevInTrackChange = std::exchange(m_inCurrentTrackChanged, true);
+            const auto restoreInTrackChange = qScopeGuard([this, prevInTrackChange] {
+                m_inCurrentTrackChanged = prevInTrackChange;
+            });
+            m_runtimeIpcV2->notifyCurrentTrackChanged(track);
+        }
         if (track.hasServiceSource() && !m_shutdownStarted && m_selectedHistory) {
             const auto core = muzaiten::domain::CoreStore::open(m_selectedHistory->corePath());
             ExtensionObservationMatch match;
@@ -2754,10 +2770,18 @@ void AppCore::setupMprisWiring()
             }
         }
     });
-    connect(m_player, &PlayerCore::currentTrackUpdated, this, publishMprisTrack);
+    connect(m_player, &PlayerCore::currentTrackUpdated, this, [this, publishMprisTrack](const Track &track) {
+        publishMprisTrack(track);
+        if (m_runtimeIpcV2 != nullptr) {
+            m_runtimeIpcV2->notifyCurrentTrackUpdated(track);
+        }
+    });
     connect(m_player, &PlayerCore::extensionTrackMetadataBackfilled, this, &AppCore::enrichExtensionTrackObservation);
     connect(m_player, &PlayerCore::playbackCleared, this, [this]() {
         m_mpris->setTrack({});
+        if (m_runtimeIpcV2 != nullptr) {
+            m_runtimeIpcV2->notifyCurrentTrackChanged(Track{});
+        }
         m_armedFingerprintUri.clear();
         m_armedFingerprintTrack.reset();
         if (m_playback) m_playback->setPlaybackFingerprintTarget({});
@@ -2800,6 +2824,9 @@ void AppCore::setupMprisWiring()
                 const QString supplierExt = m_player ? m_player->currentTrack().extensionAccountDisplayExtension : QString{};
                 const QString supplierAcct = m_player ? m_player->currentTrack().extensionAccountDisplayAccount : QString{};
                 m_listenTracker->updateDuration(dur, accountDuration, supplierExt, supplierAcct);
+            }
+            if (m_runtimeIpcV2 != nullptr) {
+                m_runtimeIpcV2->notifyDurationChanged(dur);
             }
         }
     });
@@ -3490,7 +3517,166 @@ void AppCore::resumeScrobblers(const Track &track, qint64 elapsedMs, bool playin
 QJsonObject AppCore::ipcStatus() const
 {
     QJsonObject status = QJsonDocument::fromJson(m_mpris->currentTrackJson(m_playback->state()).toUtf8()).object();
+    bool mprisTrackStale = false;
+    qint64 authoritativeDurationMs = 0;
     if (m_player != nullptr) {
+        const Track cur = m_player->currentTrack();
+        const QString curPath = TrackJson::publicPath(cur.path);
+        const bool isService = cur.hasServiceSource() || isExtensionMedia(curPath);
+        QString curTitle = cur.title.trimmed();
+        if (curTitle.isEmpty() && !curPath.isEmpty() && !isService) {
+            curTitle = cur.filename.trimmed().isEmpty() ? QFileInfo(curPath).fileName() : cur.filename.trimmed();
+        }
+        const QString curArtist = cur.artistName.trimmed().isEmpty()
+            ? cur.albumArtistName.trimmed()
+            : cur.artistName.trimmed();
+        const bool hasCurrentTrack = !curPath.isEmpty() || !curTitle.isEmpty() || !cur.queueOccurrenceId.isEmpty();
+
+        if (hasCurrentTrack) {
+            const QJsonObject mprisTrack = status.value(QStringLiteral("track")).toObject();
+            const QString mprisPath = status.value(QStringLiteral("file")).toObject().value(QStringLiteral("path")).toString();
+            const QString mprisTitle = mprisTrack.value(QStringLiteral("title")).toString();
+            const QString mprisOcc = status.value(QStringLiteral("portable")).toObject().value(QStringLiteral("occurrence_id")).toString();
+            mprisTrackStale = (!curPath.isEmpty() && curPath != mprisPath)
+                || (!curTitle.isEmpty() && curTitle != mprisTitle)
+                || (!cur.queueOccurrenceId.isEmpty() && cur.queueOccurrenceId != mprisOcc)
+                || (!curArtist.isEmpty() && curArtist != mprisTrack.value(QStringLiteral("artist")).toString())
+                || (!cur.albumTitle.trimmed().isEmpty()
+                    && cur.albumTitle.trimmed() != mprisTrack.value(QStringLiteral("album")).toString());
+
+            // During mid-transition signals and currentTrackChanged (before the
+            // backend opens the new URI), m_playback->duration() can still belong
+            // to the outgoing track; prefer the new track's known duration.
+            if ((mprisTrackStale || m_inCurrentTrackChanged) && cur.durationMs > 0) {
+                authoritativeDurationMs = cur.durationMs;
+            } else {
+                authoritativeDurationMs = (m_playback != nullptr && m_playback->duration() > 0)
+                    ? m_playback->duration()
+                    : cur.durationMs;
+            }
+            const double curDurationSec =
+                std::round(static_cast<double>(std::max<qint64>(0, authoritativeDurationMs)) / 10.0) / 100.0;
+            const QString curArtworkKey = RuntimeIpcV2::artworkKeyForTrack(cur);
+            const QString dateSource = !cur.date.trimmed().isEmpty() ? cur.date.trimmed() : cur.originalDate.trimmed();
+            const QString curYear = dateSource.size() >= 4 ? dateSource.left(4) : QString{};
+
+            QJsonObject trackObj = mprisTrackStale ? QJsonObject{} : mprisTrack;
+            const auto setNonEmpty = [](QJsonObject &obj, const QString &k, const QString &v) {
+                const QString trimmed = v.trimmed();
+                if (!trimmed.isEmpty()) obj.insert(k, trimmed);
+            };
+            if (mprisTrackStale) {
+                setNonEmpty(trackObj, QStringLiteral("title"), curTitle);
+                setNonEmpty(trackObj, QStringLiteral("artist"), curArtist);
+                setNonEmpty(trackObj, QStringLiteral("album_artist"), cur.albumArtistName);
+                setNonEmpty(trackObj, QStringLiteral("album"), cur.albumTitle);
+                setNonEmpty(trackObj, QStringLiteral("date"), cur.date);
+                setNonEmpty(trackObj, QStringLiteral("original_date"), cur.originalDate);
+                if (cur.trackNumber > 0) trackObj.insert(QStringLiteral("track_number"), cur.trackNumber);
+                if (cur.trackTotal > 0) trackObj.insert(QStringLiteral("track_total"), cur.trackTotal);
+                if (cur.discNumber > 0) trackObj.insert(QStringLiteral("disc_number"), cur.discNumber);
+                if (cur.discTotal > 0) trackObj.insert(QStringLiteral("disc_total"), cur.discTotal);
+            }
+            setNonEmpty(trackObj, QStringLiteral("year"), curYear);
+            setNonEmpty(trackObj, QStringLiteral("path"), curPath);
+            if (authoritativeDurationMs > 0) {
+                trackObj.insert(QStringLiteral("duration_ms"), authoritativeDurationMs);
+                trackObj.insert(QStringLiteral("duration_sec"), curDurationSec);
+            }
+            setNonEmpty(trackObj, QStringLiteral("occurrence_id"), cur.queueOccurrenceId);
+            setNonEmpty(trackObj, QStringLiteral("artwork_key"), curArtworkKey);
+            if (cur.effectiveRating0To100 >= 0) {
+                trackObj.insert(QStringLiteral("effective_rating"), cur.effectiveRating0To100);
+            }
+            QString extId;
+            if (const auto media = MediaRef::fromUri(cur.path)) {
+                extId = media->extensionId;
+            } else if (cur.extensionListing && !cur.extensionListing->ownerExtension.isEmpty()) {
+                extId = cur.extensionListing->ownerExtension;
+            }
+            setNonEmpty(trackObj, QStringLiteral("extension_id"), extId);
+            setNonEmpty(trackObj, QStringLiteral("extension_connection_id"), cur.extensionConnectionId);
+            setNonEmpty(trackObj, QStringLiteral("extension_artwork_ref"), cur.extensionArtworkRef);
+            setNonEmpty(trackObj, QStringLiteral("extension_artwork_sha256"), cur.extensionArtworkSha256);
+            setNonEmpty(trackObj, QStringLiteral("extension_album_key"), cur.extensionAlbumKey);
+            if (cur.extensionLikeStatus == QLatin1String("like")
+                || cur.extensionLikeStatus == QLatin1String("dislike")) {
+                trackObj.insert(QStringLiteral("preference"), cur.extensionLikeStatus);
+            }
+            status.insert(QStringLiteral("track"), trackObj);
+
+            if (mprisTrackStale) {
+                QJsonObject fileObj;
+                if (!curPath.isEmpty()) {
+                    fileObj.insert(QStringLiteral("path"), curPath);
+                    fileObj.insert(QStringLiteral("url"), isService ? curPath : QUrl::fromLocalFile(curPath).toString());
+                    if (!isService) {
+                        const QString parentDir = !cur.parentDir.isEmpty()
+                            ? cur.parentDir
+                            : QFileInfo(curPath).absolutePath();
+                        setNonEmpty(fileObj, QStringLiteral("parent_dir"), parentDir);
+                        setNonEmpty(fileObj, QStringLiteral("name"),
+                                    cur.filename.isEmpty() ? QFileInfo(curPath).fileName() : cur.filename);
+                    }
+                }
+                if (cur.fileSize > 0) fileObj.insert(QStringLiteral("size"), cur.fileSize);
+                if (cur.fileMtime > 0) fileObj.insert(QStringLiteral("mtime"), cur.fileMtime);
+                status.insert(QStringLiteral("file"), fileObj);
+
+                QJsonObject audioObj;
+                setNonEmpty(audioObj, QStringLiteral("codec"), cur.codec);
+                if (cur.sampleRateHz > 0) audioObj.insert(QStringLiteral("sample_rate_hz"), cur.sampleRateHz);
+                if (cur.bitrateKbps > 0) audioObj.insert(QStringLiteral("bitrate_kbps"), cur.bitrateKbps);
+                if (cur.channels > 0) audioObj.insert(QStringLiteral("channels"), cur.channels);
+                if (cur.bitDepth > 0) audioObj.insert(QStringLiteral("bit_depth"), cur.bitDepth);
+                status.insert(QStringLiteral("audio"), audioObj);
+
+                QJsonObject libObj = status.value(QStringLiteral("library")).toObject();
+                libObj.remove(QStringLiteral("rating"));
+                libObj.remove(QStringLiteral("rating_stars"));
+                libObj.remove(QStringLiteral("effective_rating"));
+                libObj.remove(QStringLiteral("effective_rating_stars"));
+                libObj.remove(QStringLiteral("play_count"));
+                if (cur.rating0To100 >= 0) {
+                    libObj.insert(QStringLiteral("rating"), cur.rating0To100);
+                    libObj.insert(QStringLiteral("rating_stars"), std::round((cur.rating0To100 / 20.0) * 100.0) / 100.0);
+                }
+                if (cur.effectiveRating0To100 >= 0) {
+                    libObj.insert(QStringLiteral("effective_rating"), cur.effectiveRating0To100);
+                    libObj.insert(QStringLiteral("effective_rating_stars"),
+                                  std::round((cur.effectiveRating0To100 / 20.0) * 100.0) / 100.0);
+                }
+                libObj.insert(QStringLiteral("has_user_rating"), cur.hasUserRating);
+                if (cur.playCount > 0) libObj.insert(QStringLiteral("play_count"), cur.playCount);
+                status.insert(QStringLiteral("library"), libObj);
+
+                const QJsonObject portable = TrackJson::portable(cur);
+                if (!portable.isEmpty()) {
+                    status.insert(QStringLiteral("portable"), portable);
+                } else {
+                    status.remove(QStringLiteral("portable"));
+                }
+
+                QJsonObject playbackObj = status.value(QStringLiteral("playback")).toObject();
+                playbackObj.insert(QStringLiteral("duration"), curDurationSec);
+                playbackObj.insert(QStringLiteral("can_seek"), authoritativeDurationMs > 0);
+                const qint64 elapsedMs = std::clamp<qint64>(
+                    m_playback != nullptr ? m_playback->position() : 0, 0, std::max<qint64>(0, authoritativeDurationMs));
+                const double elapsedSec = std::round(static_cast<double>(elapsedMs) / 10.0) / 100.0;
+                const double elapsedPct = curDurationSec > 0.0
+                    ? std::round((elapsedSec / curDurationSec) * 10000.0) / 100.0
+                    : 0.0;
+                playbackObj.insert(QStringLiteral("elapsed"), elapsedSec);
+                playbackObj.insert(QStringLiteral("elapsed_percent"), elapsedPct);
+                status.insert(QStringLiteral("playback"), playbackObj);
+            } else if (authoritativeDurationMs > 0) {
+                QJsonObject playbackObj = status.value(QStringLiteral("playback")).toObject();
+                playbackObj.insert(QStringLiteral("duration"), curDurationSec);
+                playbackObj.insert(QStringLiteral("can_seek"), true);
+                status.insert(QStringLiteral("playback"), playbackObj);
+            }
+        }
+
         const QString errorCode = m_player->playbackErrorCode();
         const QString errorMessage = m_player->playbackErrorMessage();
         if (!errorCode.isEmpty() || !errorMessage.isEmpty()) {
@@ -3557,9 +3743,11 @@ QJsonObject AppCore::ipcStatus() const
     }
     if (m_player != nullptr) {
         const auto tb = m_player->timebaseSnapshot();
-        const qint64 durationMs = (m_playback != nullptr && m_playback->duration() > 0)
-            ? m_playback->duration()
-            : m_player->currentTrack().durationMs;
+        const qint64 durationMs = ((mprisTrackStale || m_inCurrentTrackChanged) && authoritativeDurationMs > 0)
+            ? authoritativeDurationMs
+            : ((m_playback != nullptr && m_playback->duration() > 0)
+                   ? m_playback->duration()
+                   : m_player->currentTrack().durationMs);
         const qint64 positionMs = tb.monotonicAtMs > 0
             ? tb.positionMs
             : (m_playback != nullptr ? m_playback->position() : 0);
@@ -8134,6 +8322,7 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         const auto effectiveCaps = updated ? updated->capabilities : caps;
         QJsonObject out{
             {QStringLiteral("protocol_version"), RuntimeIpcV2::kProtocolVersion},
+            {QStringLiteral("multiplexed_requests"), true},
             {QStringLiteral("v2_capabilities"), RuntimeIpcV2::v2Capabilities()},
             {QStringLiteral("client_id"), updated ? updated->clientId : QString{}},
             {QStringLiteral("actor_id"), updated && !updated->actorId.isEmpty() ? updated->actorId : effectiveActor},

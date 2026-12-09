@@ -247,7 +247,8 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
     }
 
     if (command == QLatin1String("runtime-shutdown")
-        || command == QLatin1String("artwork-cache-set-budget")) {
+        || command == QLatin1String("artwork-cache-set-budget")
+        || command == QLatin1String("artwork-cache-clear")) {
         return CommandCategory::Administrative;
     }
 

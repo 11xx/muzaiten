@@ -1292,6 +1292,306 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         return false;
     }
 
+    /* 17. Verify dynamic mzt_catalog handles >2500 facets, >512 albums, >1024 tracks cleanly */
+    {
+        enum { BIG_FACETS = 2600, BIG_ALBUMS = 600, BIG_TRACKS = 1200 };
+        mzt_ipc_state *syn_big = (mzt_ipc_state *)calloc(1U, sizeof(mzt_ipc_state));
+        mzt_lib_artist *big_ar = (mzt_lib_artist *)calloc((size_t)BIG_FACETS, sizeof(mzt_lib_artist));
+        mzt_lib_album *big_al = (mzt_lib_album *)calloc((size_t)BIG_ALBUMS, sizeof(mzt_lib_album));
+        mzt_track *big_tr = (mzt_track *)calloc((size_t)BIG_TRACKS, sizeof(mzt_track));
+        if (syn_big == NULL || big_ar == NULL || big_al == NULL || big_tr == NULL) {
+            free(big_tr); free(big_al); free(big_ar); free(syn_big);
+            return false;
+        }
+        syn_big->conn = MZT_CONN_CONNECTED;
+        syn_big->protocol_version = 2;
+        syn_big->lib_artists = big_ar;
+        syn_big->lib_artists_loaded = true;
+        syn_big->lib_artist_count = (size_t)BIG_FACETS;
+        syn_big->lib_artist_cap = (size_t)BIG_FACETS;
+        syn_big->lib_artist_total = BIG_FACETS;
+        syn_big->lib_albums = big_al;
+        syn_big->lib_albums_loaded = true;
+        syn_big->lib_album_count = (size_t)BIG_ALBUMS;
+        syn_big->lib_album_cap = (size_t)BIG_ALBUMS;
+        syn_big->lib_album_total = BIG_ALBUMS;
+        syn_big->lib_tracks = big_tr;
+        syn_big->lib_tracks_loaded = true;
+        syn_big->lib_track_count = (size_t)BIG_TRACKS;
+        syn_big->lib_track_cap = (size_t)BIG_TRACKS;
+        syn_big->lib_track_total = BIG_TRACKS;
+        for (int i = 0; i < BIG_FACETS; ++i) {
+            big_ar[i].id = (int64_t)(i + 1);
+            snprintf(big_ar[i].selection_key, sizeof(big_ar[i].selection_key), "big_ar:%04d", i);
+            snprintf(big_ar[i].name, sizeof(big_ar[i].name), "Big Artist %04d", i);
+            big_ar[i].album_count = 1;
+        }
+        for (int i = 0; i < BIG_ALBUMS; ++i) {
+            big_al[i].id = (int64_t)(i + 1);
+            snprintf(big_al[i].selection_key, sizeof(big_al[i].selection_key), "big_al:%04d", i);
+            snprintf(big_al[i].title, sizeof(big_al[i].title), "Big Album %04d", i);
+            snprintf(big_al[i].album_artist, sizeof(big_al[i].album_artist), "Big Artist %04d", i);
+            big_al[i].track_count = 2;
+            big_al[i].effective_rating = -1;
+            big_al[i].average_rating = -1;
+        }
+        for (int i = 0; i < BIG_TRACKS; ++i) {
+            big_tr[i].index = i;
+            snprintf(big_tr[i].path, sizeof(big_tr[i].path), "/music/big/t_%04d.flac", i);
+            snprintf(big_tr[i].title, sizeof(big_tr[i].title), "Big Track %04d", i);
+            snprintf(big_tr[i].artist, sizeof(big_tr[i].artist), "Big Artist %04d", i % BIG_FACETS);
+            snprintf(big_tr[i].album, sizeof(big_tr[i].album), "Big Album %04d", i % BIG_ALBUMS);
+            big_tr[i].duration_sec = 180.0;
+            big_tr[i].effective_rating = -1;
+        }
+
+        mzt_catalog big_cat;
+        memset(&big_cat, 0, sizeof(big_cat));
+        cat_rebuild(&big_cat, syn_big, MZT_SIDEBAR_ARTISTS, "", "");
+        bool big_ok = (big_cat.facet_count == BIG_FACETS &&
+                       big_cat.album_count == BIG_ALBUMS &&
+                       big_cat.track_count == BIG_TRACKS &&
+                       big_cat.facets != NULL &&
+                       strcmp(big_cat.facets[BIG_FACETS - 1].label, "Big Artist 2599") == 0 &&
+                       big_cat.albums != NULL &&
+                       strcmp(big_cat.albums[BIG_ALBUMS - 1].album, "Big Album 0599") == 0 &&
+                       big_cat.tracks != NULL &&
+                       strcmp(big_cat.tracks[BIG_TRACKS - 1].title, "Big Track 1199") == 0);
+        int got_f = big_cat.facet_count;
+        int got_a = big_cat.album_count;
+        int got_t = big_cat.track_count;
+        mzt_catalog_free(&big_cat);
+        bool freed_ok = (big_cat.facets == NULL && big_cat.albums == NULL && big_cat.tracks == NULL);
+        free(big_tr);
+        free(big_al);
+        free(big_ar);
+        free(syn_big);
+        if (!big_ok || !freed_ok) {
+            fprintf(stderr, "smoke-layout: dynamic mzt_catalog check failed (f=%d a=%d t=%d freed=%d)\n",
+                    got_f, got_a, got_t, freed_ok ? 1 : 0);
+            return false;
+        }
+    }
+
+    /* 18. Verify duplicate album titles with distinct selection_key highlight ONLY the clicked card */
+    {
+        mzt_ipc_state *syn_dup = (mzt_ipc_state *)calloc(1U, sizeof(mzt_ipc_state));
+        mzt_lib_artist *dup_ar = (mzt_lib_artist *)calloc(1U, sizeof(mzt_lib_artist));
+        mzt_lib_album *dup_al = (mzt_lib_album *)calloc(2U, sizeof(mzt_lib_album));
+        mzt_track *dup_tr = (mzt_track *)calloc(2U, sizeof(mzt_track));
+        if (syn_dup == NULL || dup_ar == NULL || dup_al == NULL || dup_tr == NULL) {
+            free(dup_tr); free(dup_al); free(dup_ar); free(syn_dup);
+            return false;
+        }
+        syn_dup->conn = MZT_CONN_CONNECTED;
+        syn_dup->protocol_version = 2;
+        syn_dup->lib_artists = dup_ar;
+        syn_dup->lib_artists_loaded = true;
+        syn_dup->lib_artist_count = 1U;
+        syn_dup->lib_artist_cap = 1U;
+        syn_dup->lib_artist_total = 1;
+        syn_dup->lib_albums = dup_al;
+        syn_dup->lib_albums_loaded = true;
+        syn_dup->lib_album_count = 2U;
+        syn_dup->lib_album_cap = 2U;
+        syn_dup->lib_album_total = 2;
+        syn_dup->lib_tracks = dup_tr;
+        syn_dup->lib_tracks_loaded = true;
+        syn_dup->lib_track_count = 2U;
+        syn_dup->lib_track_cap = 2U;
+        syn_dup->lib_track_total = 2;
+
+        dup_ar[0].id = 1;
+        snprintf(dup_ar[0].selection_key, sizeof(dup_ar[0].selection_key), "ar:sapao");
+        snprintf(dup_ar[0].name, sizeof(dup_ar[0].name), "Sapao Artist");
+        dup_ar[0].album_count = 2;
+
+        dup_al[0].id = 101;
+        snprintf(dup_al[0].selection_key, sizeof(dup_al[0].selection_key), "sapao::ed1");
+        snprintf(dup_al[0].title, sizeof(dup_al[0].title), "Sapao Original");
+        snprintf(dup_al[0].album_artist, sizeof(dup_al[0].album_artist), "Sapao Artist");
+        snprintf(dup_al[0].date, sizeof(dup_al[0].date), "2001-01-01");
+        dup_al[0].track_count = 1;
+        dup_al[0].effective_rating = -1;
+        dup_al[0].average_rating = -1;
+
+        dup_al[1].id = 102;
+        snprintf(dup_al[1].selection_key, sizeof(dup_al[1].selection_key), "sapao::ed2");
+        snprintf(dup_al[1].title, sizeof(dup_al[1].title), "Sapao Original");
+        snprintf(dup_al[1].album_artist, sizeof(dup_al[1].album_artist), "Sapao Artist");
+        snprintf(dup_al[1].date, sizeof(dup_al[1].date), "2020-05-01");
+        dup_al[1].track_count = 1;
+        dup_al[1].effective_rating = -1;
+        dup_al[1].average_rating = -1;
+
+        for (int i = 0; i < 2; ++i) {
+            dup_tr[i].index = i;
+            snprintf(dup_tr[i].path, sizeof(dup_tr[i].path), "/music/sapao_%d.flac", i);
+            snprintf(dup_tr[i].title, sizeof(dup_tr[i].title), "Sapao Track %d", i + 1);
+            snprintf(dup_tr[i].artist, sizeof(dup_tr[i].artist), "Sapao Artist");
+            snprintf(dup_tr[i].album, sizeof(dup_tr[i].album), "Sapao Original");
+            dup_tr[i].duration_sec = 200.0;
+            dup_tr[i].effective_rating = -1;
+        }
+
+        mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+        mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+        ui->library_music_explorer = false;
+        ui->selected_facet[0] = '\0';
+        ui->selected_album[0] = '\0';
+        ui->selected_album_key[0] = '\0';
+        ui->album_scroll_y = 0.0;
+        ui->mouse_x = 0.0f;
+        ui->mouse_y = 0.0f;
+
+        bool dup_ok = mzt_ui_build_frame(ui, width, height, syn_dup, rnd, &uf);
+        gishur_box t0_box = {0}, t1_box = {0};
+        dup_ok = dup_ok &&
+                 mzt_find_box(&ui->last_gframe, (uint64_t)ID_ALBUM_TILE_BASE, &t0_box) &&
+                 mzt_find_box(&ui->last_gframe, (uint64_t)(ID_ALBUM_TILE_BASE + 1), &t1_box);
+        if (dup_ok) {
+            /* Click tile 1 upper area (above the 20px star strip) */
+            send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT,
+                              t1_box.x + t1_box.width * 0.5f, t1_box.y + t1_box.height * 0.4f, 1U);
+            send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT,
+                              t1_box.x + t1_box.width * 0.5f, t1_box.y + t1_box.height * 0.4f, 1U);
+            dup_ok = (strcmp(ui->selected_album, "Sapao Original") == 0 &&
+                      strcmp(ui->selected_album_key, "sapao::ed2") == 0 &&
+                      mzt_ui_build_frame(ui, width, height, syn_dup, rnd, &uf));
+        }
+        bool t0_hi = false, t1_hi = false;
+        if (dup_ok) {
+            uint32_t sel_col = ui->theme->album_card_selected;
+            for (uint32_t k = 0U; k < uf.count; ++k) {
+                const umber_command *cmd = &uf.commands[k];
+                if (cmd->kind == UMBER_FILL && cmd->colour == sel_col) {
+                    if (cmd->element == (uint32_t)ID_ALBUM_TILE_BASE) t0_hi = true;
+                    if (cmd->element == (uint32_t)(ID_ALBUM_TILE_BASE + 1)) t1_hi = true;
+                }
+            }
+            dup_ok = (!t0_hi && t1_hi);
+        }
+        if (dup_ok) {
+            /* Clicking tile 0 switches selection to sapao::ed1 instead of deselecting */
+            send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT,
+                              t0_box.x + t0_box.width * 0.5f, t0_box.y + t0_box.height * 0.4f, 1U);
+            send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT,
+                              t0_box.x + t0_box.width * 0.5f, t0_box.y + t0_box.height * 0.4f, 1U);
+            dup_ok = (strcmp(ui->selected_album_key, "sapao::ed1") == 0 &&
+                      mzt_ui_build_frame(ui, width, height, syn_dup, rnd, &uf));
+            bool t0_hi2 = false, t1_hi2 = false;
+            uint32_t sel_col = ui->theme->album_card_selected;
+            for (uint32_t k = 0U; k < uf.count; ++k) {
+                const umber_command *cmd = &uf.commands[k];
+                if (cmd->kind == UMBER_FILL && cmd->colour == sel_col) {
+                    if (cmd->element == (uint32_t)ID_ALBUM_TILE_BASE) t0_hi2 = true;
+                    if (cmd->element == (uint32_t)(ID_ALBUM_TILE_BASE + 1)) t1_hi2 = true;
+                }
+            }
+            dup_ok = dup_ok && (t0_hi2 && !t1_hi2);
+        }
+
+        ui->selected_album[0] = '\0';
+        ui->selected_album_key[0] = '\0';
+        free(dup_tr);
+        free(dup_al);
+        free(dup_ar);
+        free(syn_dup);
+        mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+        (void)mzt_ui_build_frame(ui, width, height, st, rnd, &uf);
+        if (!dup_ok) {
+            fprintf(stderr, "smoke-layout: duplicate album selection_key highlight check failed (t0=%d t1=%d)\n",
+                    t0_hi ? 1 : 0, t1_hi ? 1 : 0);
+            return false;
+        }
+    }
+
+    /* 19. Verify art_cache damage state machine + single re-check + artwork_updated invalidation + dynamic growth */
+    {
+        mzt_ipc *art_ipc = mzt_ipc_create();
+        if (art_ipc == NULL) return false;
+        const mzt_ipc_state *ast = mzt_ipc_get_state(art_ipc);
+
+        /* READY with readable file on disk (save_path exists from step 7) -> no recheck */
+        bool ok_r = mzt_ipc_artwork_apply_result(art_ipc, "k_ready_ok", "ck_ready_ok",
+                                                 "ready", true, save_path, 256, 256, 1000.0);
+        const mzt_art_entry *e_r = mzt_ipc_artwork_entry(ast, "k_ready_ok");
+        ok_r = ok_r && e_r != NULL && e_r->status == MZT_ART_READY &&
+               !mzt_ipc_artwork_needs_recheck(e_r, 10000.0, true);
+
+        /* READY with missing file on disk -> triggers ONE damage recheck only */
+        bool ok_rb = mzt_ipc_artwork_apply_result(art_ipc, "k_ready_broken", "ck_ready_broken",
+                                                  "ready", true, "/nonexistent/mzt_missing_art.png",
+                                                  256, 256, 1000.0);
+        const mzt_art_entry *e_rb = mzt_ipc_artwork_entry(ast, "k_ready_broken");
+        ok_rb = ok_rb && e_rb != NULL && e_rb->status == MZT_ART_READY &&
+                mzt_ipc_artwork_needs_recheck(e_rb, 1500.0, false);
+        mzt_ipc_artwork_mark_damage_checked(art_ipc, "k_ready_broken", 1500.0);
+        e_rb = mzt_ipc_artwork_entry(ast, "k_ready_broken");
+        ok_rb = ok_rb && e_rb != NULL && !mzt_ipc_artwork_needs_recheck(e_rb, 20000.0, true);
+
+        /* DEFINITIVE_MISS -> never rechecks (0% idle cost) */
+        bool ok_def = mzt_ipc_artwork_apply_result(art_ipc, "k_def", "ck_def",
+                                                   "definitive_missing", false, "", 0, 0, 1000.0);
+        const mzt_art_entry *e_def = mzt_ipc_artwork_entry(ast, "k_def");
+        ok_def = ok_def && e_def != NULL && e_def->status == MZT_ART_DEFINITIVE_MISS &&
+                 !mzt_ipc_artwork_needs_recheck(e_def, 60000.0, true);
+
+        /* TRANSIENT_MISS -> waits 5s (or ext_ready_changed), then allows exactly ONE damage recheck */
+        bool ok_tr = mzt_ipc_artwork_apply_result(art_ipc, "k_trans", "ck_trans",
+                                                  "transient_missing", false, "", 0, 0, 1000.0);
+        const mzt_art_entry *e_tr = mzt_ipc_artwork_entry(ast, "k_trans");
+        ok_tr = ok_tr && e_tr != NULL && e_tr->status == MZT_ART_TRANSIENT_MISS &&
+                !mzt_ipc_artwork_needs_recheck(e_tr, 2500.0, false) &&
+                mzt_ipc_artwork_needs_recheck(e_tr, 2500.0, true) &&
+                mzt_ipc_artwork_needs_recheck(e_tr, 6100.0, false);
+        mzt_ipc_artwork_mark_damage_checked(art_ipc, "k_trans", 6100.0);
+        ok_tr = ok_tr && mzt_ipc_artwork_apply_result(art_ipc, "k_trans", "ck_trans",
+                                                      "transient_missing", false, "", 0, 0, 6200.0);
+        e_tr = mzt_ipc_artwork_entry(ast, "k_trans");
+        ok_tr = ok_tr && e_tr != NULL && e_tr->damage_checked &&
+                !mzt_ipc_artwork_needs_recheck(e_tr, 60000.0, true);
+
+        /* artwork_updated push invalidation resets status & damage_checked, then update populates READY */
+        uint64_t rev0 = ast->artwork_invalidation_rev;
+        bool inv_matched = mzt_ipc_artwork_handle_update(art_ipc, "ck_trans", "", true);
+        e_tr = mzt_ipc_artwork_entry(ast, "k_trans");
+        bool ok_inv = inv_matched && ast->artwork_invalidation_rev == rev0 + 1ULL &&
+                      e_tr != NULL && e_tr->status == MZT_ART_NONE &&
+                      !e_tr->damage_checked && e_tr->path[0] == '\0';
+        bool upd_matched = mzt_ipc_artwork_handle_update(art_ipc, "ck_trans", save_path, false);
+        e_tr = mzt_ipc_artwork_entry(ast, "k_trans");
+        bool ok_upd = upd_matched && ast->artwork_invalidation_rev == rev0 + 2ULL &&
+                      e_tr != NULL && e_tr->status == MZT_ART_READY &&
+                      strcmp(e_tr->path, save_path) == 0 && !e_tr->damage_checked;
+
+        /* Dynamic open-addressed hash table grows beyond legacy 128 cap with zero eviction */
+        bool ok_grow = true;
+        for (int i = 0; i < 300; ++i) {
+            char kbuf[64], pbuf[128];
+            snprintf(kbuf, sizeof(kbuf), "dyn_art_key_%03d", i);
+            snprintf(pbuf, sizeof(pbuf), "/cache/art_%03d.png", i);
+            if (!mzt_ipc_artwork_apply_result(art_ipc, kbuf, kbuf, "ready", true, pbuf, 128, 128, 2000.0)) {
+                ok_grow = false;
+                break;
+            }
+        }
+        const mzt_art_entry *e0 = mzt_ipc_artwork_entry(ast, "dyn_art_key_000");
+        const mzt_art_entry *e299 = mzt_ipc_artwork_entry(ast, "dyn_art_key_299");
+        ok_grow = ok_grow && ast->art_cache_count >= 300U &&
+                  e0 != NULL && strcmp(e0->path, "/cache/art_000.png") == 0 &&
+                  e299 != NULL && strcmp(e299->path, "/cache/art_299.png") == 0;
+
+        mzt_ipc_destroy(art_ipc);
+        if (!ok_r || !ok_rb || !ok_def || !ok_tr || !ok_inv || !ok_upd || !ok_grow) {
+            fprintf(stderr,
+                    "smoke-layout: art_cache state machine check failed (r=%d rb=%d def=%d tr=%d inv=%d upd=%d grow=%d)\n",
+                    ok_r ? 1 : 0, ok_rb ? 1 : 0, ok_def ? 1 : 0, ok_tr ? 1 : 0,
+                    ok_inv ? 1 : 0, ok_upd ? 1 : 0, ok_grow ? 1 : 0);
+            return false;
+        }
+    }
+
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
            "\"themes_verified\":[\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
            "\"pane_toggles_ok\":true,\"tab_reorder_ok\":true,\"column_toggles_ok\":true,"
@@ -1300,7 +1600,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"ctrl_scroll_ok\":true,\"context_menu_ok\":true,\"zero_emdash_ok\":true,"
            "\"menu_actions_ok\":true,\"splitter_drag_ok\":true,\"col_resize_1to1_ok\":true,"
            "\"ghost_sb_cleared_ok\":true,\"tall_viewport_ok\":true,\"search_queue_isolated_ok\":true,"
-           "\"unrated_stars_ok\":true,\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
+           "\"unrated_stars_ok\":true,\"dynamic_catalog_ok\":true,\"dup_album_selection_key_ok\":true,"
+           "\"art_damage_state_machine_ok\":true,\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
            save_path);
     fflush(stdout);
     return true;
@@ -1323,6 +1624,12 @@ bool mzt_ui_run_smoke_pins(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
     mzt_ui_set_theme(ui, MZT_THEME_LIGHT);
     mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    ui->selected_facet[0] = '\0';
+    ui->selected_album[0] = '\0';
+    ui->selected_album_key[0] = '\0';
+    ui->explorer_expanded_album[0] = '\0';
+    ui->explorer_expanded_album_key[0] = '\0';
+    ui->cat_cache_valid = false;
     mzt_studio_bridge_set_active(studio, false);
     mzt_studio_bridge_set_pins_visible(studio, true);
 
@@ -1597,6 +1904,12 @@ bool mzt_ui_run_smoke_studio(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
     mzt_ui_set_theme(ui, MZT_THEME_LIGHT);
     mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    ui->selected_facet[0] = '\0';
+    ui->selected_album[0] = '\0';
+    ui->selected_album_key[0] = '\0';
+    ui->explorer_expanded_album[0] = '\0';
+    ui->explorer_expanded_album_key[0] = '\0';
+    ui->cat_cache_valid = false;
     mzt_studio_bridge_set_active(studio, true);
     mzt_renderer_sync_studio_recording(rnd);
 

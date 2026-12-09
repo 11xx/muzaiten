@@ -2,6 +2,7 @@
 
 #include "core/RuntimeIdentity.h"
 #include "core/Track.h"
+#include "extensions/ExtensionArtwork.h"
 #include "extensions/ExtensionCatalogue.h"
 #include "ipc/IpcServer.h"
 #include "runtime/ScanService.h"
@@ -62,6 +63,9 @@ public:
     void notifyCoreRatingsChanged();
     void notifyLibraryChanged();
     void notifyPlaylistsChanged();
+    void notifyCurrentTrackChanged(const Track &track);
+    void notifyCurrentTrackUpdated(const Track &track);
+    void notifyDurationChanged(qint64 durationMs);
 
     QString currentArtworkKey() const;
     QString currentArtworkPath() const;
@@ -81,7 +85,11 @@ private:
     };
 
     struct PendingArtworkRequest {
+        QString directory;
+        QString filePath;
+        QString negativeCacheKey;
         QString delivery;
+        bool forceCheck = false;
         bool isCurrentTrack = false;
         QString currentTrackIdentity;
         IpcServer::Reply reply;
@@ -92,7 +100,10 @@ private:
         QString connectionId;
         QString artworkRef;
         QString sha256;
+        ExtensionArtwork::Size size = ExtensionArtwork::Size::Header;
+        QString negativeCacheKey;
         QString delivery;
+        bool forceCheck = false;
         bool isCurrentTrack = false;
         QString currentTrackIdentity;
         IpcServer::Reply reply;
@@ -131,10 +142,17 @@ private:
     void flushPendingSearchRequests();
 
     QString artworkFilesDir() const;
-    QString materializeArtworkPng(const QString &cacheKey, const QByteArray &png) const;
+    QString materializeArtworkPng(const QString &cacheKey, const QByteArray &png,
+                                  bool forceReplace = false, bool *newlyMaterialized = nullptr) const;
     QJsonObject buildArtworkReply(bool hit, const QString &cacheKey, int width, int height,
                                   const QByteArray &png, const QString &delivery,
-                                  bool isCurrentTrack, const QString &currentTrackIdentity);
+                                  bool isCurrentTrack, const QString &currentTrackIdentity,
+                                  const QString &missStatus = QStringLiteral("definitive_missing"),
+                                  bool forceReplace = false, bool *newlyMaterializedOut = nullptr,
+                                  QString *materializedPathOut = nullptr);
+    void rememberLocalArtworkMiss(const QString &key);
+    void rememberExtensionArtworkMiss(const QString &key);
+    void publishArtworkUpdatedEvent(const QString &cacheKey, const QString &path, bool invalidated);
     void resolveExtensionArtworkViaHelper(PendingExtensionArtworkRequest req);
     void onArtworkPngReady(const QString &token, const QString &cacheKey, int width, int height,
                            const QByteArray &png, quint64 generation);
@@ -168,6 +186,7 @@ private:
     QJsonObject handleArtworkResolve(const QJsonObject &args);
     QJsonObject handleArtworkCacheStatus();
     QJsonObject handleArtworkCacheSetBudget(const QJsonObject &args);
+    QJsonObject handleArtworkCacheClear();
 
     QJsonObject handleQueuePlayNext(const QJsonObject &args, const QString &effectiveActor);
     QJsonObject handleQueueDeduplicate(const QString &effectiveActor);
@@ -254,13 +273,16 @@ private:
     QString m_currentArtworkTrackIdentity;
     QString m_currentArtworkKey;
     QString m_currentArtworkPath;
+    QSet<QString> m_localArtworkMisses;
+    QSet<QString> m_extensionArtworkMisses;
 
     // Last observed scan state for library-scan-status.
     std::optional<ScanProgress> m_lastScanProgress;
     std::optional<ScanOutcome> m_lastScanOutcome;
 
-    // Last published timebase for deduplicating playback deltas.
+    // Last published playback timebase/duration for deduplicating playback deltas.
     std::optional<muzaiten::TimebaseSnapshot> m_lastPublishedTimebase;
+    qint64 m_lastPublishedDurationMs = -1;
 
     // Per-client open extension catalogue routes.
     QHash<QUuid, CatalogueRouteState> m_catalogueRoutes;

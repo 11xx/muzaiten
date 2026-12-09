@@ -32,6 +32,10 @@ typedef struct mzt_track {
     char parent_dir[512];
     char occurrence_id[128];
     char artwork_key[96];
+    char ext_id[96];
+    char ext_connection_id[128];
+    char ext_artwork_ref[256];
+    char ext_artwork_sha256[96];
     char preference[16];
     double duration_sec;
     int sample_rate_hz;
@@ -91,10 +95,15 @@ typedef struct mzt_span {
 
 enum {
     MZT_MAX_FIELD_SPANS = 8,
-    MZT_ART_CACHE_CAP = 128,
-    MZT_MAX_EXT_SECTIONS = 8,
-    MZT_MAX_EXT_SEC_ROWS = 32,
 };
+
+typedef enum mzt_art_status {
+    MZT_ART_NONE = 0,
+    MZT_ART_PENDING,
+    MZT_ART_READY,
+    MZT_ART_DEFINITIVE_MISS,
+    MZT_ART_TRANSIENT_MISS,
+} mzt_art_status;
 
 typedef struct mzt_search_hit {
     mzt_track track;
@@ -110,15 +119,15 @@ typedef struct mzt_search_hit {
 } mzt_search_hit;
 
 typedef struct mzt_art_entry {
-    char req_key[384];
-    char resolved_key[96];
-    char png_path[PATH_MAX];
+    char key[384];
+    char resolved_key[128];
+    char path[PATH_MAX];
     int width;
     int height;
+    mzt_art_status status;
     bool occupied;
-    bool pending;
-    bool resolved;
-    bool hit;
+    bool damage_checked;
+    double last_check_ms;
     uint64_t stamp;
 } mzt_art_entry;
 
@@ -191,8 +200,9 @@ typedef struct mzt_ext_info {
     char account_handle[96];
     bool connected;
     bool has_catalogue;
-    mzt_ext_dest destinations[16];
+    mzt_ext_dest *destinations;
     int destination_count;
+    int destination_cap;
 } mzt_ext_info;
 
 typedef struct mzt_ext_account {
@@ -221,8 +231,9 @@ typedef struct mzt_ext_item {
 typedef struct mzt_ext_section {
     char title[128];
     bool is_list;
-    int row_indices[MZT_MAX_EXT_SEC_ROWS];
+    int *row_indices;
     int row_count;
+    int row_cap;
 } mzt_ext_section;
 
 typedef struct mzt_diag_client {
@@ -247,6 +258,7 @@ typedef struct mzt_ipc_state {
     int protocol_version;
     bool hello_done;
     bool subscribed;
+    bool multiplexed_requests;
     bool initial_status_done;
     bool initial_queue_done;
     bool server_sliced_queue;
@@ -261,9 +273,12 @@ typedef struct mzt_ipc_state {
     uint64_t library_push_rev;
     uint64_t search_push_rev;
     uint64_t artwork_push_rev;
+    uint64_t artwork_invalidation_rev;
+    char last_invalidated_art_path[PATH_MAX];
     uint64_t playlists_push_rev;
     uint64_t scrobble_push_rev;
     uint64_t extensions_push_rev;
+    uint64_t ext_ready_gen;
     uint64_t radio_push_rev;
 
     /* Playback status & smooth 60fps timebase */
@@ -292,6 +307,7 @@ typedef struct mzt_ipc_state {
     char current_album[192];
     char current_path[512];
     char current_date[32];
+    char current_year[16];
     char current_codec[32];
     int current_sample_rate_hz;
     int current_bitrate_kbps;
@@ -302,6 +318,7 @@ typedef struct mzt_ipc_state {
     char current_artwork_key[96];
     char current_artwork_path[PATH_MAX];
     int current_index;
+    uint64_t current_track_gen;
     int undo_depth;
     int redo_depth;
 
@@ -369,8 +386,10 @@ typedef struct mzt_ipc_state {
     bool search_fuzzy;
     bool search_pending;
 
-    /* Live Artwork resolution cache */
-    mzt_art_entry art_cache[MZT_ART_CACHE_CAP];
+    /* Live Artwork resolution cache (dynamically grown open-addressed hash table) */
+    mzt_art_entry *art_cache;
+    size_t art_cache_count;
+    size_t art_cache_cap;
     uint64_t art_clock;
 
     /* Live Playlists & Queue Snapshots */
@@ -398,8 +417,9 @@ typedef struct mzt_ipc_state {
 
     /* Live Files */
     char files_home_dir[PATH_MAX];
-    char files_roots[16][PATH_MAX];
+    char (*files_roots)[PATH_MAX];
     size_t files_root_count;
+    size_t files_root_cap;
     bool files_roots_loaded;
     char files_mode[16];
     char files_directory[PATH_MAX];
@@ -419,14 +439,16 @@ typedef struct mzt_ipc_state {
     int history_total_listens;
     bool history_loaded;
 
-    mzt_scrobbler_dest scrobblers[16];
+    mzt_scrobbler_dest *scrobblers;
     size_t scrobbler_count;
+    size_t scrobbler_cap;
     bool scrobblers_offline;
     bool scrobblers_loaded;
 
     /* Live Extensions Catalogue */
-    mzt_ext_info extensions[16];
+    mzt_ext_info *extensions;
     size_t extension_count;
+    size_t extension_cap;
     bool extensions_loaded;
     char ext_active_id[96];
     char ext_route_id[96];
@@ -437,14 +459,16 @@ typedef struct mzt_ipc_state {
     bool ext_route_closed_err;
     bool ext_loading;
     char ext_error[192];
-    mzt_ext_account ext_accounts[16];
+    mzt_ext_account *ext_accounts;
     size_t ext_account_count;
+    size_t ext_account_cap;
     mzt_ext_item *ext_items;
     size_t ext_item_count;
     size_t ext_item_cap;
     int ext_total_count;
-    mzt_ext_section ext_sections[MZT_MAX_EXT_SECTIONS];
+    mzt_ext_section *ext_sections;
     size_t ext_section_count;
+    size_t ext_section_cap;
     bool ext_in_detail;
     char ext_detail_title[192];
 
@@ -456,8 +480,9 @@ typedef struct mzt_ipc_state {
     uint64_t diag_rebase_transitions;
     uint64_t diag_dedup_entries;
     uint64_t diag_dedup_bytes;
-    mzt_diag_client diag_clients[32];
+    mzt_diag_client *diag_clients;
     size_t diag_client_count;
+    size_t diag_client_cap;
 
     /* Counters */
     uint64_t events_received;
@@ -552,12 +577,28 @@ bool mzt_ipc_track_flags_set(mzt_ipc *c, const char *path, const char *flag, boo
 /* Artwork v2 */
 bool mzt_ipc_artwork_resolve_local(mzt_ipc *c, const char *req_key,
                                    const char *directory, const char *path, int size);
+bool mzt_ipc_artwork_resolve_local_ex(mzt_ipc *c, const char *req_key,
+                                      const char *directory, const char *path,
+                                      int size, bool force_check);
 bool mzt_ipc_artwork_resolve_current(mzt_ipc *c, int size);
+bool mzt_ipc_artwork_resolve_current_ex(mzt_ipc *c, int size, bool force_check);
 bool mzt_ipc_artwork_resolve_extension(mzt_ipc *c, const char *req_key,
                                        const char *extension_id, const char *connection_id,
                                        const char *artwork_ref, const char *sha256, int size);
+bool mzt_ipc_artwork_resolve_extension_ex(mzt_ipc *c, const char *req_key,
+                                          const char *extension_id, const char *connection_id,
+                                          const char *artwork_ref, const char *sha256,
+                                          int size, bool force_check);
 const char *mzt_ipc_artwork_lookup(const mzt_ipc_state *st, const char *req_key,
                                    bool *out_pending, bool *out_resolved);
+const mzt_art_entry *mzt_ipc_artwork_entry(const mzt_ipc_state *st, const char *req_key);
+bool mzt_ipc_artwork_needs_recheck(const mzt_art_entry *e, double now_ms, bool extensions_ready_changed);
+bool mzt_ipc_artwork_apply_result(mzt_ipc *c, const char *req_key, const char *resolved_key,
+                                  const char *status_str, bool hit, const char *png_path,
+                                  int width, int height, double now_ms);
+bool mzt_ipc_artwork_handle_update(mzt_ipc *c, const char *cache_key, const char *path,
+                                   bool invalidated);
+void mzt_ipc_artwork_mark_damage_checked(mzt_ipc *c, const char *req_key, double now_ms);
 
 /* Playlists & Queue Snapshots v2 */
 bool mzt_ipc_fetch_playlists(mzt_ipc *c);

@@ -6,6 +6,7 @@
 #include <QByteArray>
 #include <QHash>
 #include <QJsonObject>
+#include <QJsonValue>
 #include <QObject>
 #include <QSet>
 #include <QString>
@@ -28,8 +29,11 @@ class QLocalSocket;
 // backlog cap with rebase transition or slow-client eviction).
 //
 // Requests look like {"command": "status", "args": {...}} — one per line — and
-// may carry envelope fields (actor_id, client_id, store_generation,
-// incarnation, command_id, not_after_ms, access_tier).
+// may carry envelope fields (request_id, actor_id, client_id, store_generation,
+// incarnation, command_id, not_after_ms, access_tier). Requests bearing a valid
+// top-level request_id are multiplexed: their replies echo request_id and flush
+// immediately on completion without head-of-line blocking behind other requests.
+// Requests without request_id preserve strict FIFO reply ordering.
 class IpcServer final : public QObject {
     Q_OBJECT
 
@@ -69,6 +73,8 @@ public:
         quint64 commandId = 0;
         std::optional<qint64> notAfterMs;
         QByteArray canonicalPayloadHash;
+        QJsonValue requestId;
+        bool hasRequestId = false;
     };
 
     struct ServerStats {
@@ -171,10 +177,12 @@ signals:
 private:
     struct ReplyOrder {
         quint64 nextRequest = 0;
+        quint64 nextFifoSeq = 0;
         quint64 nextReply = 0;
         qsizetype readyBytes = 0;
         int pendingDeferred = 0;
         QSet<quint64> deferredRequests;
+        QSet<quint64> inFlightMultiplexed;
         QHash<quint64, QByteArray> ready;
         QHash<quint64, DisconnectHandler> disconnectHandlers;
     };
@@ -201,6 +209,8 @@ private:
     struct HandlerCall {
         QLocalSocket *socket = nullptr;
         quint64 request = 0;
+        quint64 fifoSeq = 0;
+        bool hasFifoSeq = false;
         bool deferred = false;
         bool deferralRefused = false;
         RequestContext context;
@@ -210,10 +220,13 @@ private:
     void onReadyRead(QLocalSocket *socket);
     void onBytesWritten(QLocalSocket *socket);
     void onClientDisconnected(QLocalSocket *socket);
-    QByteArray encodeReply(QJsonObject payload) const;
+    QByteArray encodeReply(QJsonObject payload, bool hasRequestId = false,
+                           const QJsonValue &requestId = QJsonValue::Undefined) const;
     QByteArray encodeEvent(QJsonObject payload) const;
     QByteArray replyFor(QLocalSocket *socket, const QByteArray &line);
-    void answer(QLocalSocket *socket, quint64 request, const QByteArray &reply);
+    bool writeOutboundChunk(QLocalSocket *socket, const QByteArray &chunk);
+    void answer(QLocalSocket *socket, quint64 request, quint64 fifoSeq, const QByteArray &reply);
+    void answerMultiplexed(QLocalSocket *socket, quint64 request, const QByteArray &reply);
     void evictSlowClient(QLocalSocket *socket, const QString &reason);
     void tryFlushRebaseNotice(QLocalSocket *socket);
 

@@ -124,6 +124,7 @@ static void find_current_track_in_library(mzt_ui *ui, const mzt_ipc_state *st) {
         }
         if (st->current_album[0] != '\0') {
             cat_copy(ui->selected_album, sizeof(ui->selected_album), st->current_album);
+            ui->selected_album_key[0] = '\0';
         }
         return;
     }
@@ -131,6 +132,7 @@ static void find_current_track_in_library(mzt_ui *ui, const mzt_ipc_state *st) {
     if (act != NULL) {
         cat_copy(ui->selected_facet, sizeof(ui->selected_facet), act->artist);
         cat_copy(ui->selected_album, sizeof(ui->selected_album), act->album);
+        ui->selected_album_key[0] = '\0';
     }
 }
 
@@ -891,7 +893,7 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
     }
 
     /* 9. Main rows (Queue vs Track views) */
-    if (rhit >= ID_ROW_BASE && rhit < ID_ROW_BASE + (uint64_t)MAX_VISIBLE_ROWS * 16ULL) {
+    if (ui->vis_row_count > 0 && rhit >= ID_ROW_BASE && rhit < ID_ROW_BASE + (uint64_t)ui->vis_row_count * 16ULL) {
         int slot = (int)((rhit - ID_ROW_BASE) / 16ULL);
         const mzt_visible_row_meta *rm = (slot >= 0 && slot < ui->vis_row_count) ? &ui->vis_rows[slot] : NULL;
         if (ui->view == MZT_VIEW_QUEUE) {
@@ -983,6 +985,9 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
         else ui->sidebar_tab = MZT_SIDEBAR_ARTISTS;
         ui->selected_facet[0] = '\0';
         ui->selected_album[0] = '\0';
+        ui->selected_album_key[0] = '\0';
+        ui->explorer_expanded_album[0] = '\0';
+        ui->explorer_expanded_album_key[0] = '\0';
         ui->live_lib_init_requested = false;
         mzt_ui_persist_workspace_runtime(ui);
         return true;
@@ -2870,7 +2875,7 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                             break;
                         }
                     }
-                    if (sec_idx >= 0 && k < st->ext_sections[sec_idx].row_count) {
+                    if (sec_idx >= 0 && k >= 0 && k < st->ext_sections[sec_idx].row_count) {
                         int ridx = st->ext_sections[sec_idx].row_indices[k];
                         if (ridx >= 0 && (size_t)ridx < st->ext_item_count) {
                             invoke_ext_item(ipc, st, &st->ext_items[ridx]);
@@ -2892,7 +2897,7 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                             found++;
                         }
                     }
-                    if (sec_idx >= 0 && k < st->ext_sections[sec_idx].row_count) {
+                    if (sec_idx >= 0 && k >= 0 && k < st->ext_sections[sec_idx].row_count) {
                         int ridx = st->ext_sections[sec_idx].row_indices[k];
                         if (ridx >= 0 && (size_t)ridx < st->ext_item_count) {
                             invoke_ext_item(ipc, st, &st->ext_items[ridx]);
@@ -2911,7 +2916,7 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                             break;
                         }
                     }
-                    int ridx = (list_sec >= 0 && m < st->ext_sections[list_sec].row_count)
+                    int ridx = (list_sec >= 0 && m >= 0 && m < st->ext_sections[list_sec].row_count)
                         ? st->ext_sections[list_sec].row_indices[m] : m;
                     if (ridx >= 0 && (size_t)ridx < st->ext_item_count) {
                         invoke_ext_item(ipc, st, &st->ext_items[ridx]);
@@ -2979,6 +2984,9 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 else cat_copy(ui->selected_facet, sizeof(ui->selected_facet), lbl);
             }
             ui->selected_album[0] = '\0';
+            ui->selected_album_key[0] = '\0';
+            ui->explorer_expanded_album[0] = '\0';
+            ui->explorer_expanded_album_key[0] = '\0';
             ui->library_scroll_y = 0.0;
             ui->album_scroll_y = 0.0;
             return true;
@@ -3015,12 +3023,29 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                     }
                 }
                 const char *alb = al->album;
+                const char *akey = al->selection_key;
                 if (ui->library_music_explorer) {
-                    if (strcmp(ui->explorer_expanded_album, alb) == 0) ui->explorer_expanded_album[0] = '\0';
-                    else cat_copy(ui->explorer_expanded_album, sizeof(ui->explorer_expanded_album), alb);
+                    bool same = (akey[0] != '\0' && ui->explorer_expanded_album_key[0] != '\0')
+                        ? (strcmp(ui->explorer_expanded_album_key, akey) == 0)
+                        : (strcmp(ui->explorer_expanded_album, alb) == 0);
+                    if (same) {
+                        ui->explorer_expanded_album[0] = '\0';
+                        ui->explorer_expanded_album_key[0] = '\0';
+                    } else {
+                        cat_copy(ui->explorer_expanded_album, sizeof(ui->explorer_expanded_album), alb);
+                        cat_copy(ui->explorer_expanded_album_key, sizeof(ui->explorer_expanded_album_key), akey);
+                    }
                 } else {
-                    if (strcmp(ui->selected_album, alb) == 0) ui->selected_album[0] = '\0';
-                    else cat_copy(ui->selected_album, sizeof(ui->selected_album), alb);
+                    bool same = (akey[0] != '\0' && ui->selected_album_key[0] != '\0')
+                        ? (strcmp(ui->selected_album_key, akey) == 0)
+                        : (strcmp(ui->selected_album, alb) == 0);
+                    if (same) {
+                        ui->selected_album[0] = '\0';
+                        ui->selected_album_key[0] = '\0';
+                    } else {
+                        cat_copy(ui->selected_album, sizeof(ui->selected_album), alb);
+                        cat_copy(ui->selected_album_key, sizeof(ui->selected_album_key), akey);
+                    }
                     ui->library_scroll_y = 0.0;
                 }
             }
@@ -3051,7 +3076,7 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         }
 
         /* Main table / Search / Files rows (single click selects; double click plays or navigates) */
-        if (hit_id >= ID_ROW_BASE && hit_id < ID_ROW_BASE + (uint64_t)MAX_VISIBLE_ROWS * 16ULL) {
+        if (ui->vis_row_count > 0 && hit_id >= ID_ROW_BASE && hit_id < ID_ROW_BASE + (uint64_t)ui->vis_row_count * 16ULL) {
             uint64_t off = hit_id - ID_ROW_BASE;
             int slot = (int)(off / 16ULL);
             int col_off = (int)(off % 16ULL);

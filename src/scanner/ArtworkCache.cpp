@@ -720,6 +720,42 @@ void ArtworkCacheWorker::releaseCacheMemory()
     query.exec(QStringLiteral("PRAGMA shrink_memory"));
 }
 
+void ArtworkCacheWorker::clearCache()
+{
+    if (m_stopping.load()) return;
+    QMetaObject::invokeMethod(this, [this] {
+        if (m_stopping.load()) return;
+        m_pendingAdmissions.clear();
+        m_pendingAccess.clear();
+        if (m_persistent && m_db.isOpen()) {
+            QSqlError error;
+            if (beginWrite(&error)) {
+                bool ok = false;
+                {
+                    QSqlQuery q(m_db);
+                    ok = q.exec(QStringLiteral("DELETE FROM artwork_blobs"))
+                        && q.exec(QStringLiteral("DELETE FROM artwork_retention"));
+                    if (!ok) error = q.lastError();
+                }
+                if (ok && m_db.commit()) {
+                    m_rows = 0;
+                    m_payloadBytes = 0;
+                    m_sizes.clear();
+                    m_walDirty = true;
+                    scheduleMaintenance();
+                } else {
+                    if (!error.isValid()) error = m_db.lastError();
+                    m_db.rollback();
+                    writeFailed(error);
+                }
+            } else {
+                writeFailed(error);
+            }
+        }
+        emitUsageIfChanged();
+    }, Qt::QueuedConnection);
+}
+
 void ArtworkCacheWorker::requestArtwork(const QString &token, const QString &directory, const QString &filePath, int pixelSize,
                                   quint64 generation)
 {
@@ -1415,6 +1451,11 @@ void ArtworkCache::storeExtensionRenditionRgba(const ExtensionArtwork::CacheKey 
 void ArtworkCache::releaseCacheMemory()
 {
     if (m_worker && !m_stopping.load()) QMetaObject::invokeMethod(m_worker, &ArtworkCacheWorker::releaseCacheMemory, Qt::QueuedConnection);
+}
+
+void ArtworkCache::clearCache()
+{
+    if (m_worker && !m_stopping.load()) m_worker->clearCache();
 }
 
 void ArtworkCache::beginShutdown()

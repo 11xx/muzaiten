@@ -68,6 +68,7 @@ private slots:
     void rejectsOversizedCompleteRequest();
     void deferredReplyKeepsRequestOrder();
     void deferredReplyNotifiesOnClientDisconnect();
+    void multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo();
     void headOfLineLargeReplySucceedsWhileOutOfOrderAndBackloggedEvict();
     void refusedDeferReplyReturnsEmptyCallable();
     void profileLockCoordinatesWithRuntimeListener();
@@ -364,6 +365,156 @@ void IpcServerTest::deferredReplyNotifiesOnClientDisconnect()
         socket.disconnectFromServer();
         QTest::qWait(50);
         QCOMPARE(disconnects, 0);
+    }
+}
+
+void IpcServerTest::multiplexedRequestsBypassHeadOfLineBlockingAndPreserveFifo()
+{
+    QHash<QString, IpcServer::Reply> held;
+    int disconnects = 0;
+    m_server->setHandler([&](const QString &command, const QJsonObject &args) -> QJsonObject {
+        if (command == QLatin1String("hold")) {
+            const QString tag = args.value(QStringLiteral("tag")).toString();
+            auto r = m_server->deferReply([&disconnects]() { ++disconnects; });
+            if (!r) return {{QStringLiteral("error"), QStringLiteral("refused")}};
+            held.insert(tag, std::move(r));
+            return {};
+        }
+        if (command == QLatin1String("echo")) {
+            return {{QStringLiteral("echoed"), args}};
+        }
+        return {{QStringLiteral("error"), QStringLiteral("unknown command")}};
+    });
+
+    // 1. Multiplexed requests with integer and string request_id reply immediately
+    //    out-of-order while earlier deferred multiplexed requests remain pending.
+    {
+        QLocalSocket socket;
+        socket.connectToServer(m_path);
+        QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+
+        socket.write(
+            R"({"command":"hold","request_id":101,"args":{"tag":"m1"}})" "\n"
+            R"({"command":"echo","request_id":102,"args":{"n":2}})" "\n"
+            R"({"request_id":"err-3"})" "\n"
+            R"({"command":"hold","request_id":"req-4","args":{"tag":"m4"}})" "\n");
+        socket.flush();
+
+        QByteArray data;
+        QVERIFY(QTest::qWaitFor([&] {
+            data += socket.readAll();
+            return data.count('\n') >= 2 && held.contains(QStringLiteral("m1")) && held.contains(QStringLiteral("m4"));
+        }, 2000));
+
+        const QList<QByteArray> earlyLines = data.split('\n');
+        QCOMPARE(earlyLines.size(), 3); // 2 lines + trailing empty
+        const QJsonObject rep2 = QJsonDocument::fromJson(earlyLines[0]).object();
+        QVERIFY(rep2.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(rep2.value(QStringLiteral("request_id")).toInteger(), qint64{102});
+        QCOMPARE(rep2.value(QStringLiteral("echoed")).toObject().value(QStringLiteral("n")).toInt(), 2);
+
+        const QJsonObject rep3 = QJsonDocument::fromJson(earlyLines[1]).object();
+        QVERIFY(!rep3.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(rep3.value(QStringLiteral("request_id")).toString(), QStringLiteral("err-3"));
+
+        // Answer m4 BEFORE m1 -> m4 must arrive immediately without waiting for m1.
+        data.clear();
+        held.value(QStringLiteral("m4"))({{QStringLiteral("tag"), QStringLiteral("m4")}});
+        QVERIFY(QTest::qWaitFor([&] {
+            data += socket.readAll();
+            return data.count('\n') >= 1;
+        }, 2000));
+        const QJsonObject rep4 = QJsonDocument::fromJson(data.left(data.indexOf('\n'))).object();
+        QVERIFY(rep4.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(rep4.value(QStringLiteral("request_id")).toString(), QStringLiteral("req-4"));
+        QCOMPARE(rep4.value(QStringLiteral("tag")).toString(), QStringLiteral("m4"));
+
+        // Answer m1 twice -> second call must be ignored.
+        data.clear();
+        held.value(QStringLiteral("m1"))({{QStringLiteral("tag"), QStringLiteral("m1")}});
+        held.value(QStringLiteral("m1"))({{QStringLiteral("tag"), QStringLiteral("m1-dup")}});
+        QVERIFY(QTest::qWaitFor([&] {
+            data += socket.readAll();
+            return data.count('\n') >= 1;
+        }, 2000));
+        QTest::qWait(50);
+        data += socket.readAll();
+        QCOMPARE(data.count('\n'), 1);
+        const QJsonObject rep1 = QJsonDocument::fromJson(data.left(data.indexOf('\n'))).object();
+        QVERIFY(rep1.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(rep1.value(QStringLiteral("request_id")).toInteger(), qint64{101});
+        QCOMPARE(rep1.value(QStringLiteral("tag")).toString(), QStringLiteral("m1"));
+    }
+
+    // 2. Mixed FIFO + multiplexed on the same connection: multiplexed replies bypass
+    //    pending FIFO requests while later FIFO requests still obey strict FIFO order.
+    held.clear();
+    {
+        QLocalSocket socket;
+        socket.connectToServer(m_path);
+        QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+
+        socket.write(
+            R"({"command":"hold","args":{"tag":"f0"}})" "\n"
+            R"({"command":"echo","request_id":77,"args":{"mux":true}})" "\n"
+            R"({"command":"echo","args":{"fifo":1}})" "\n");
+        socket.flush();
+
+        QByteArray data;
+        QVERIFY(QTest::qWaitFor([&] {
+            data += socket.readAll();
+            return data.count('\n') >= 1 && held.contains(QStringLiteral("f0"));
+        }, 2000));
+        QTest::qWait(50);
+        data += socket.readAll();
+        QCOMPARE(data.count('\n'), 1); // Only mux reply 77 arrived; FIFO echo is still behind f0.
+        const QJsonObject muxRep = QJsonDocument::fromJson(data.left(data.indexOf('\n'))).object();
+        QVERIFY(muxRep.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(muxRep.value(QStringLiteral("request_id")).toInteger(), qint64{77});
+
+        data.clear();
+        held.value(QStringLiteral("f0"))({{QStringLiteral("tag"), QStringLiteral("f0")}});
+        QVERIFY(QTest::qWaitFor([&] {
+            data += socket.readAll();
+            return data.count('\n') >= 2;
+        }, 2000));
+        const QList<QByteArray> fifoLines = data.split('\n');
+        const QJsonObject f0Rep = QJsonDocument::fromJson(fifoLines[0]).object();
+        const QJsonObject f1Rep = QJsonDocument::fromJson(fifoLines[1]).object();
+        QVERIFY(!f0Rep.contains(QStringLiteral("request_id")));
+        QCOMPARE(f0Rep.value(QStringLiteral("tag")).toString(), QStringLiteral("f0"));
+        QVERIFY(!f1Rep.contains(QStringLiteral("request_id")));
+        QCOMPARE(f1Rep.value(QStringLiteral("echoed")).toObject().value(QStringLiteral("fifo")).toInt(), 1);
+    }
+
+    // 3. Multiplexed deferred backpressure echoes request_id and disconnect handlers still fire.
+    held.clear();
+    disconnects = 0;
+    IpcServer::ClientLimits tight;
+    tight.maxPendingDeferredReplies = 1;
+    m_server->setLimits(tight);
+    {
+        QLocalSocket socket;
+        socket.connectToServer(m_path);
+        QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }, 2000));
+
+        socket.write(
+            R"({"command":"hold","request_id":201,"args":{"tag":"bp1"}})" "\n"
+            R"({"command":"hold","request_id":202,"args":{"tag":"bp2"}})" "\n");
+        socket.flush();
+
+        QByteArray data;
+        QVERIFY(QTest::qWaitFor([&] {
+            data += socket.readAll();
+            return data.count('\n') >= 1;
+        }, 2000));
+        const QJsonObject bpRep = QJsonDocument::fromJson(data.left(data.indexOf('\n'))).object();
+        QVERIFY(!bpRep.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(bpRep.value(QStringLiteral("code")).toString(), QStringLiteral("client-backpressure"));
+        QCOMPARE(bpRep.value(QStringLiteral("request_id")).toInteger(), qint64{202});
+
+        socket.abort();
+        QVERIFY(QTest::qWaitFor([&] { return disconnects == 1; }, 2000));
     }
 }
 

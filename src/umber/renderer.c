@@ -252,7 +252,7 @@ typedef struct vk_async_state {
 } vk_async_state;
 
 enum {
-    MZT_RENDERER_MAX_IMAGES = 256,
+    MZT_RENDERER_MAX_IMAGES = 512,
 };
 
 typedef struct mzt_renderer_image {
@@ -995,12 +995,12 @@ bool mzt_renderer_save_umbf(const mzt_renderer *r, const umber_frame *frame,
         }
     }
 
-    /* Collect unique semantic element names for autopsy reports */
-    enum { MAX_CAP_NAMES = 256 };
-    umber_capture_name names[MAX_CAP_NAMES];
-    char name_bufs[MAX_CAP_NAMES][64];
+    /* Collect unique semantic element names for autopsy reports (dynamically grown, zero fixed cap). */
+    umber_capture_name *names = NULL;
+    char (*name_bufs)[64] = NULL;
     uint32_t name_count = 0U;
-    for (uint32_t i = 0U; i < frame->count && name_count < MAX_CAP_NAMES; ++i) {
+    uint32_t name_cap = 0U;
+    for (uint32_t i = 0U; i < frame->count; ++i) {
         uint32_t elem = frame->commands[i].element;
         if (elem == 0U) continue;
         bool seen = false;
@@ -1008,10 +1008,92 @@ bool mzt_renderer_save_umbf(const mzt_renderer *r, const umber_frame *frame,
             if (names[j].element == elem) { seen = true; break; }
         }
         if (seen) continue;
+        if (name_count >= name_cap) {
+            uint32_t ncap = name_cap == 0U ? 256U : name_cap * 2U;
+            umber_capture_name *nn = (umber_capture_name *)realloc(names, (size_t)ncap * sizeof(*nn));
+            char (*nb)[64] = (char (*)[64])realloc(name_bufs, (size_t)ncap * sizeof(*nb));
+            if (nn == NULL || nb == NULL) {
+                if (nn != NULL) names = nn;
+                if (nb != NULL) name_bufs = nb;
+                break;
+            }
+            names = nn;
+            name_bufs = nb;
+            name_cap = ncap;
+            for (uint32_t k = 0U; k < name_count; ++k) {
+                names[k].name = name_bufs[k];
+            }
+        }
         (void)mzt_ui_node_label((uint64_t)elem, name_bufs[name_count], sizeof(name_bufs[name_count]));
         names[name_count].element = elem;
         names[name_count].name = name_bufs[name_count];
         name_count++;
+    }
+
+    /* Filter capture faces to ONLY font groups referenced by frame->commands.
+     * Group 0 base sans/mono faces are always included; CJK fallback faces are included
+     * ONLY when text in that group actually contains CJK/Kana/Hangul codepoints. */
+    bool group_used[16];
+    bool group_has_cjk[16];
+    memset(group_used, 0, sizeof(group_used));
+    memset(group_has_cjk, 0, sizeof(group_has_cjk));
+    group_used[0] = true;
+    for (uint32_t i = 0U; i < frame->count; ++i) {
+        const umber_command *cmd = &frame->commands[i];
+        if (cmd->kind != UMBER_TEXT) continue;
+        int grp = 0;
+        for (int f = 0; f < r->face_count; ++f) {
+            if (r->faces[f].family == (int)cmd->ref) {
+                grp = r->faces[f].group;
+                break;
+            }
+        }
+        if (grp < 0 || grp >= 16) grp = 0;
+        group_used[grp] = true;
+        if (!group_has_cjk[grp] && cmd->text != NULL && cmd->length > 0U) {
+            uint32_t k = 0U;
+            while (k < cmd->length) {
+                unsigned char b0 = (unsigned char)cmd->text[k];
+                uint32_t cp = b0;
+                uint32_t adv = 1U;
+                if (b0 >= 0xF0U && k + 3U < cmd->length) {
+                    cp = ((uint32_t)(b0 & 0x07U) << 18) |
+                         ((uint32_t)((unsigned char)cmd->text[k + 1U] & 0x3FU) << 12) |
+                         ((uint32_t)((unsigned char)cmd->text[k + 2U] & 0x3FU) << 6) |
+                         (uint32_t)((unsigned char)cmd->text[k + 3U] & 0x3FU);
+                    adv = 4U;
+                } else if (b0 >= 0xE0U && k + 2U < cmd->length) {
+                    cp = ((uint32_t)(b0 & 0x0FU) << 12) |
+                         ((uint32_t)((unsigned char)cmd->text[k + 1U] & 0x3FU) << 6) |
+                         (uint32_t)((unsigned char)cmd->text[k + 2U] & 0x3FU);
+                    adv = 3U;
+                } else if (b0 >= 0xC0U && k + 1U < cmd->length) {
+                    cp = ((uint32_t)(b0 & 0x1FU) << 6) |
+                         (uint32_t)((unsigned char)cmd->text[k + 1U] & 0x3FU);
+                    adv = 2U;
+                }
+                if ((cp >= 0x1100U && cp <= 0x11FFU) || (cp >= 0x2E80U && cp <= 0xA4CFU) ||
+                    (cp >= 0xAC00U && cp <= 0xD7AFU) || (cp >= 0xF900U && cp <= 0xFAFFU) ||
+                    (cp >= 0xFE30U && cp <= 0xFE4FU) || (cp >= 0xFF00U && cp <= 0xFFEFU) ||
+                    (cp >= 0x20000U && cp <= 0x3FFFFU)) {
+                    group_has_cjk[grp] = true;
+                    break;
+                }
+                k += adv;
+            }
+        }
+    }
+
+    umber_face filtered_faces[MZT_MAX_FACES];
+    uint32_t filtered_face_count = 0U;
+    for (int f = 0; f < r->face_count && filtered_face_count < (uint32_t)MZT_MAX_FACES; ++f) {
+        int grp = r->faces[f].group;
+        if (grp < 0 || grp >= 16 || !group_used[grp]) continue;
+        bool is_cjk = (r->faces[f].family == MZT_FALLBACK_CJK_FAMILY ||
+                       r->faces[f].family == MZT_STUDIO_UI_CJK_FAMILY ||
+                       r->faces[f].family == MZT_STUDIO_MONO_CJK_FAMILY);
+        if (is_cjk && !group_has_cjk[grp]) continue;
+        filtered_faces[filtered_face_count++] = r->faces[f];
     }
 
     /* Collect referenced images so UMBF v4 captures replay self-contained with all icons/art */
@@ -1037,15 +1119,18 @@ bool mzt_renderer_save_umbf(const mzt_renderer *r, const umber_frame *frame,
     memset(&cap, 0, sizeof(cap));
     cap.width = r->width;
     cap.height = r->height;
-    cap.faces = r->faces;
-    cap.face_count = (uint32_t)r->face_count;
+    cap.faces = filtered_face_count > 0U ? filtered_faces : r->faces;
+    cap.face_count = filtered_face_count > 0U ? filtered_face_count : (uint32_t)r->face_count;
     cap.images = cap_image_count > 0U ? cap_images : NULL;
     cap.image_count = cap_image_count;
     cap.names = names;
     cap.name_count = name_count;
     cap.frames = frame;
     cap.frame_count = 1U;
-    return umber_capture_write(path, &cap, why, why_size) != 0;
+    bool ok = umber_capture_write(path, &cap, why, why_size) != 0;
+    free(names);
+    free(name_bufs);
+    return ok;
 #else
     (void)r;
     (void)frame;

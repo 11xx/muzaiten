@@ -7,7 +7,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Reserved UMBER_IMAGE slot indices (1..63 icons & fallbacks, 64..255 cover art LRU pool). */
+/* Reserved UMBER_IMAGE slot indices (1..63 icons & fallbacks, 64..510 cover art LRU pool, 511 Studio thumb). */
 typedef enum mzt_icon_slot {
     MZT_IMG_STAR_FULL = 1,
     MZT_IMG_STAR_HALF = 2,
@@ -64,13 +64,13 @@ typedef enum mzt_icon_slot {
     MZT_IMG_ALBUM_FALLBACK_LIGHT = 48,
     MZT_IMG_ALBUM_FALLBACK_DARK = 49,
 
-    /* Cover art LRU pool bounds */
+    /* Cover art LRU pool bounds (64..510; 511 reserved for MZT_STUDIO_THUMB_IMAGE_REF) */
     MZT_IMG_COVER_BASE = 64,
-    MZT_IMG_COVER_MAX = 255,
+    MZT_IMG_COVER_MAX = 510,
 } mzt_icon_slot;
 
 enum {
-    MZT_COVER_CACHE_SLOTS = 64,
+    MZT_COVER_CACHE_SLOTS = 384,
 };
 
 typedef struct mzt_cover_entry {
@@ -109,6 +109,10 @@ uint32_t mzt_icon_bank_resolve_cover(mzt_icon_bank *bank, mzt_renderer *r, const
 uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
                                         const char *png_path,
                                         uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
+
+/* Invalidates a cached runtime PNG entry (or all runtime PNG entries when png_path is NULL/empty)
+ * so refreshed artwork files reload cleanly on the next frame. */
+void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path);
 
 /* Maps a mzt_view to its NavigationBar UMBER_IMAGE icon slot. */
 uint32_t mzt_icon_slot_for_nav(mzt_view view);

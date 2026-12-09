@@ -220,7 +220,7 @@ def wait_for_socket(path: Path, host_proc: subprocess.Popen, timeout: float = 15
     raise TimeoutError(f"Timed out waiting for runtime IPC socket at {path}")
 
 
-def run_slow_reply_flood_child(sock_path: str) -> int:
+def run_slow_reply_flood_child(sock_path: str, count: int) -> int:
     """Child OS process that pipelines large `queue` requests and immediately
     SIGSTOPs itself without reading replies, saturating kernel + userspace
     outbound buffers to trigger bounded slow-client eviction."""
@@ -236,8 +236,8 @@ def run_slow_reply_flood_child(sock_path: str) -> int:
         if not chunk:
             return 2
         buf += chunk
-    # Pipeline 140 large `queue` requests in one write and freeze via SIGSTOP before reading!
-    burst = (json.dumps({"command": "queue"}) + "\n").encode("utf-8") * 140
+    # Pipeline enough large `queue` requests in one write to exceed max_outbound_bytes + kernel buffer.
+    burst = (json.dumps({"command": "queue"}) + "\n").encode("utf-8") * max(140, count)
     sock.sendall(burst)
     sys.stdout.write("FLOOD_SENT\n")
     sys.stdout.flush()
@@ -251,7 +251,8 @@ def main() -> int:
     if len(sys.argv) >= 2 and sys.argv[1] == "--slow-subscriber":
         return run_slow_subscriber_child(sys.argv[2], sys.argv[3])
     if len(sys.argv) >= 2 and sys.argv[1] == "--slow-reply-flood":
-        return run_slow_reply_flood_child(sys.argv[2])
+        flood_count = int(sys.argv[3]) if len(sys.argv) >= 4 else 140
+        return run_slow_reply_flood_child(sys.argv[2], flood_count)
 
     if len(sys.argv) < 2:
         sys.exit("Usage: check_ipc_multiclient.py <build-dir>")
@@ -396,11 +397,21 @@ def main() -> int:
                         time.sleep(0.01)
                     assert read_proc_state(slow_proc.pid) == "T", "slow subscriber did not enter stopped (T) state"
 
-                    # 2b. Spawn second real OS child that pipelines 40 large `queue` replies (~1.2 MiB)
-                    # and immediately SIGSTOPs itself to saturate the kernel AF_UNIX buffer + 256 KiB server cap!
+                    # Query server IPC limits so the SIGSTOP floods adapt to configured bounds.
+                    pre_diag = diag.request({"command": "diagnostic-status"})
+                    assert pre_diag.get("ok"), pre_diag
+                    pre_limits = pre_diag["ipc"]["limits"]
+                    limit_outbound = int(pre_limits["max_outbound_bytes"])
+                    limit_backlog = int(pre_limits["max_delta_backlog"])
+                    # Each `queue` reply in this 250-track fixture is ~45 KiB; send > 1.5x limit_outbound.
+                    flood_requests = max(140, (limit_outbound // 30000) + 64)
+                    delta_flood_count = max(220, limit_backlog + 32)
+
+                    # 2b. Spawn second real OS child that pipelines large `queue` replies
+                    # and immediately SIGSTOPs itself to saturate the kernel AF_UNIX buffer + server cap!
                     flood_proc = subprocess.Popen(
                         [sys.executable, "-IB", str(Path(__file__).resolve()),
-                         "--slow-reply-flood", str(runtime_sock)],
+                         "--slow-reply-flood", str(runtime_sock), str(flood_requests)],
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
@@ -414,10 +425,10 @@ def main() -> int:
                         time.sleep(0.01)
                     assert read_proc_state(flood_proc.pid) == "T", "slow reply flooder did not enter stopped (T) state"
 
-                    # 3. Flood 220 state updates past the server's per-client offering bound while
+                    # 3. Flood state updates past the server's per-client offering bound while
                     # measuring healthy client RTT and checking playback continues advancing!
                     healthy_rtts_ms: list[float] = []
-                    for i in range(220):
+                    for i in range(delta_flood_count):
                         t0 = time.perf_counter()
                         vol_rep = healthy.request({
                             "command": "volume",

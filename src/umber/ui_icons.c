@@ -1273,20 +1273,23 @@ uint32_t mzt_icon_bank_resolve_cover(mzt_icon_bank *bank, mzt_renderer *r, const
     const char *key = audio_path;
     (void)album_key;
 
-    /* Check LRU cache by audio directory or path */
+    /* Check LRU cache by audio directory or path (namespaced with "dir:" so it never collides with "png:") */
     char dir_key[384];
     const char *slash = strrchr(key, '/');
     if (slash != NULL && slash > key) {
         size_t dlen = (size_t)(slash - key);
-        if (dlen >= sizeof(dir_key)) dlen = sizeof(dir_key) - 1U;
-        memcpy(dir_key, key, dlen);
-        dir_key[dlen] = '\0';
+        if (dlen > sizeof(dir_key) - 5U) dlen = sizeof(dir_key) - 5U;
+        memcpy(dir_key, "dir:", 4U);
+        memcpy(dir_key + 4U, key, dlen);
+        dir_key[4U + dlen] = '\0';
     } else {
-        snprintf(dir_key, sizeof(dir_key), "%s", key);
+        snprintf(dir_key, sizeof(dir_key), "dir:%s", key);
     }
 
     bank->lru_clock++;
     int empty_idx = -1;
+    int miss_lru_idx = -1;
+    uint64_t miss_lru_min = UINT64_MAX;
     int lru_idx = 0;
     uint64_t lru_min = UINT64_MAX;
     for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
@@ -1305,13 +1308,35 @@ uint32_t mzt_icon_bank_resolve_cover(mzt_icon_bank *bank, mzt_renderer *r, const
             }
             return fallback;
         }
+        if (e->slot == 0U && e->last_used < miss_lru_min) {
+            miss_lru_min = e->last_used;
+            miss_lru_idx = i;
+        }
         if (e->last_used < lru_min) {
             lru_min = e->last_used;
             lru_idx = i;
         }
     }
 
-    int target = empty_idx >= 0 ? empty_idx : lru_idx;
+    char png_path[PATH_MAX];
+    if (!find_sidecar_png(audio_path, png_path)) {
+        /* Sidecar miss: never evict a real loaded cover texture slot; only record miss if a free/miss slot exists. */
+        int miss_target = empty_idx >= 0 ? empty_idx : miss_lru_idx;
+        if (miss_target >= 0) {
+            mzt_cover_entry *e = &bank->covers[miss_target];
+            memset(e, 0, sizeof(*e));
+            snprintf(e->key, sizeof(e->key), "%s", dir_key);
+            e->last_used = bank->lru_clock;
+            e->occupied = true;
+            e->slot = 0U;
+            e->avg_r = def_r;
+            e->avg_g = def_g;
+            e->avg_b = def_b;
+        }
+        return fallback;
+    }
+
+    int target = empty_idx >= 0 ? empty_idx : (miss_lru_idx >= 0 ? miss_lru_idx : lru_idx);
     mzt_cover_entry *e = &bank->covers[target];
     memset(e, 0, sizeof(*e));
     snprintf(e->key, sizeof(e->key), "%s", dir_key);
@@ -1321,25 +1346,42 @@ uint32_t mzt_icon_bank_resolve_cover(mzt_icon_bank *bank, mzt_renderer *r, const
     e->avg_g = def_g;
     e->avg_b = def_b;
 
-    char png_path[PATH_MAX];
-    if (find_sidecar_png(audio_path, png_path)) {
-        uint8_t *rgba = NULL;
-        int w = 0, h = 0;
-        if (load_png_downscaled(png_path, 160, &rgba, &w, &h, &e->avg_r, &e->avg_g, &e->avg_b)) {
-            uint32_t slot = (uint32_t)(MZT_IMG_COVER_BASE + target);
-            if (mzt_renderer_set_image(r, slot, w, h, rgba)) {
-                e->slot = slot;
-                if (out_r != NULL) *out_r = e->avg_r;
-                if (out_g != NULL) *out_g = e->avg_g;
-                if (out_b != NULL) *out_b = e->avg_b;
-            }
-            free(rgba);
-            if (e->slot != 0U) return e->slot;
+    uint8_t *rgba = NULL;
+    int w = 0, h = 0;
+    if (load_png_downscaled(png_path, 160, &rgba, &w, &h, &e->avg_r, &e->avg_g, &e->avg_b)) {
+        uint32_t slot = (uint32_t)(MZT_IMG_COVER_BASE + target);
+        if (mzt_renderer_set_image(r, slot, w, h, rgba)) {
+            e->slot = slot;
+            if (out_r != NULL) *out_r = e->avg_r;
+            if (out_g != NULL) *out_g = e->avg_g;
+            if (out_b != NULL) *out_b = e->avg_b;
         }
+        free(rgba);
+        if (e->slot != 0U) return e->slot;
     }
 
+    e->occupied = false;
     e->slot = 0U;
     return fallback;
+}
+
+void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path) {
+    if (bank == NULL) return;
+    if (png_path == NULL || png_path[0] == '\0') {
+        for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
+            if (bank->covers[i].occupied && strncmp(bank->covers[i].key, "png:", 4U) == 0) {
+                memset(&bank->covers[i], 0, sizeof(bank->covers[i]));
+            }
+        }
+        return;
+    }
+    char cache_key[384];
+    snprintf(cache_key, sizeof(cache_key), "png:%s", png_path);
+    for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
+        if (bank->covers[i].occupied && strcmp(bank->covers[i].key, cache_key) == 0) {
+            memset(&bank->covers[i], 0, sizeof(bank->covers[i]));
+        }
+    }
 }
 
 uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
@@ -1362,6 +1404,8 @@ uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, co
 
     bank->lru_clock++;
     int empty_idx = -1;
+    int miss_lru_idx = -1;
+    uint64_t miss_lru_min = UINT64_MAX;
     int lru_idx = 0;
     uint64_t lru_min = UINT64_MAX;
     for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
@@ -1380,38 +1424,46 @@ uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, co
             }
             return fallback;
         }
+        if (e->slot == 0U && e->last_used < miss_lru_min) {
+            miss_lru_min = e->last_used;
+            miss_lru_idx = i;
+        }
         if (e->last_used < lru_min) {
             lru_min = e->last_used;
             lru_idx = i;
         }
     }
 
-    int target = empty_idx >= 0 ? empty_idx : lru_idx;
+    uint8_t *rgba = NULL;
+    int w = 0, h = 0;
+    uint8_t ar = def_r, ag = def_g, ab = def_b;
+    if (!load_png_downscaled(png_path, 160, &rgba, &w, &h, &ar, &ag, &ab)) {
+        /* Never permanently cache a runtime PNG load failure: allow retry when file becomes ready. */
+        return fallback;
+    }
+
+    int target = empty_idx >= 0 ? empty_idx : (miss_lru_idx >= 0 ? miss_lru_idx : lru_idx);
     mzt_cover_entry *e = &bank->covers[target];
     memset(e, 0, sizeof(*e));
     snprintf(e->key, sizeof(e->key), "%s", cache_key);
     e->last_used = bank->lru_clock;
     e->occupied = true;
-    e->avg_r = def_r;
-    e->avg_g = def_g;
-    e->avg_b = def_b;
+    e->avg_r = ar;
+    e->avg_g = ag;
+    e->avg_b = ab;
 
-    uint8_t *rgba = NULL;
-    int w = 0, h = 0;
-    if (load_png_downscaled(png_path, 160, &rgba, &w, &h, &e->avg_r, &e->avg_g, &e->avg_b)) {
-        uint32_t slot = (uint32_t)(MZT_IMG_COVER_BASE + target);
-        if (mzt_renderer_set_image(r, slot, w, h, rgba)) {
-            e->slot = slot;
-            if (out_r != NULL) *out_r = e->avg_r;
-            if (out_g != NULL) *out_g = e->avg_g;
-            if (out_b != NULL) *out_b = e->avg_b;
-        }
-        free(rgba);
-        if (e->slot != 0U) return e->slot;
+    uint32_t slot = (uint32_t)(MZT_IMG_COVER_BASE + target);
+    if (mzt_renderer_set_image(r, slot, w, h, rgba)) {
+        e->slot = slot;
+        if (out_r != NULL) *out_r = e->avg_r;
+        if (out_g != NULL) *out_g = e->avg_g;
+        if (out_b != NULL) *out_b = e->avg_b;
+    } else {
+        e->occupied = false;
+        e->slot = 0U;
     }
-
-    e->slot = 0U;
-    return fallback;
+    free(rgba);
+    return e->slot != 0U ? e->slot : fallback;
 }
 
 uint32_t mzt_icon_slot_for_nav(mzt_view view) {

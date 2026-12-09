@@ -757,6 +757,72 @@ static int cmp_file_entry(const void *a, const void *b) {
     return strcasecmp(fa->name, fb->name);
 }
 
+bool mzt_ui_ensure_vis_rows(mzt_ui *ui, int need) {
+    if (ui == NULL || need <= ui->vis_row_cap) return true;
+    int ncap = ui->vis_row_cap == 0 ? 128 : ui->vis_row_cap * 2;
+    while (ncap < need) ncap *= 2;
+    mzt_visible_row_meta *nr = (mzt_visible_row_meta *)realloc(ui->vis_rows, (size_t)ncap * sizeof(*nr));
+    if (nr == NULL) return false;
+    ui->vis_rows = nr;
+    ui->vis_row_cap = ncap;
+    return true;
+}
+
+bool mzt_ui_ensure_vis_facets(mzt_ui *ui, int need) {
+    if (ui == NULL || need <= ui->vis_facet_cap) return true;
+    int ncap = ui->vis_facet_cap == 0 ? 128 : ui->vis_facet_cap * 2;
+    while (ncap < need) ncap *= 2;
+    int *nf = (int *)realloc(ui->vis_facet_indices, (size_t)ncap * sizeof(*nf));
+    if (nf == NULL) return false;
+    ui->vis_facet_indices = nf;
+    ui->vis_facet_cap = ncap;
+    return true;
+}
+
+bool mzt_ui_ensure_vis_albums(mzt_ui *ui, int need) {
+    if (ui == NULL || need <= ui->vis_album_cap) return true;
+    int ncap = ui->vis_album_cap == 0 ? 128 : ui->vis_album_cap * 2;
+    while (ncap < need) ncap *= 2;
+    int *na = (int *)realloc(ui->vis_album_indices, (size_t)ncap * sizeof(*na));
+    if (na == NULL) return false;
+    ui->vis_album_indices = na;
+    ui->vis_album_cap = ncap;
+    return true;
+}
+
+bool mzt_ui_ensure_vis_rs_rows(mzt_ui *ui, int need) {
+    if (ui == NULL || need <= ui->vis_rs_row_cap) return true;
+    int ncap = ui->vis_rs_row_cap == 0 ? 96 : ui->vis_rs_row_cap * 2;
+    while (ncap < need) ncap *= 2;
+    mzt_visible_row_meta *nr = (mzt_visible_row_meta *)realloc(ui->vis_rs_rows, (size_t)ncap * sizeof(*nr));
+    if (nr == NULL) return false;
+    ui->vis_rs_rows = nr;
+    ui->vis_rs_row_cap = ncap;
+    return true;
+}
+
+bool mzt_ui_ensure_files_entries(mzt_ui *ui, int need) {
+    if (ui == NULL || need <= ui->files_entry_cap) return true;
+    int ncap = ui->files_entry_cap == 0 ? 128 : ui->files_entry_cap * 2;
+    while (ncap < need) ncap *= 2;
+    mzt_file_entry *nf = (mzt_file_entry *)realloc(ui->files_entries, (size_t)ncap * sizeof(*nf));
+    if (nf == NULL) return false;
+    ui->files_entries = nf;
+    ui->files_entry_cap = ncap;
+    return true;
+}
+
+bool mzt_ui_ensure_tmp_filtered(mzt_ui *ui, int need) {
+    if (ui == NULL || need <= ui->tmp_filtered_cap) return true;
+    int ncap = ui->tmp_filtered_cap == 0 ? 256 : ui->tmp_filtered_cap * 2;
+    while (ncap < need) ncap *= 2;
+    int *ni = (int *)realloc(ui->tmp_filtered_indices, (size_t)ncap * sizeof(*ni));
+    if (ni == NULL) return false;
+    ui->tmp_filtered_indices = ni;
+    ui->tmp_filtered_cap = ncap;
+    return true;
+}
+
 void mzt_refresh_files_entries(mzt_ui *ui) {
     if (ui == NULL) return;
 
@@ -765,20 +831,23 @@ void mzt_refresh_files_entries(mzt_ui *ui) {
         ui->files_entry_count = 0;
         if (ui->files_current_path[0] == '\0' || strcmp(ui->files_current_path, "Library") == 0) {
             snprintf(ui->files_current_path, sizeof(ui->files_current_path), "Library");
-            mzt_file_entry *e = &ui->files_entries[ui->files_entry_count++];
-            memset(e, 0, sizeof(*e));
-            snprintf(e->name, sizeof(e->name), "music");
-            snprintf(e->full_path, sizeof(e->full_path), "Library/music");
-            e->is_dir = true;
+            if (mzt_ui_ensure_files_entries(ui, 1)) {
+                mzt_file_entry *e = &ui->files_entries[ui->files_entry_count++];
+                memset(e, 0, sizeof(*e));
+                snprintf(e->name, sizeof(e->name), "music");
+                snprintf(e->full_path, sizeof(e->full_path), "Library/music");
+                e->is_dir = true;
+            }
         } else if (strcmp(ui->files_current_path, "Library/music") == 0) {
             /* Show unique album directories from catalog */
-            for (int a = 0; a < ui->catalog.album_count && ui->files_entry_count < MAX_FILES_ENTRIES; ++a) {
+            for (int a = 0; a < ui->catalog.album_count; ++a) {
+                if (!mzt_ui_ensure_files_entries(ui, ui->files_entry_count + 1)) break;
                 mzt_file_entry ent;
                 memset(&ent, 0, sizeof(ent));
-                snprintf(ent.name, sizeof(ent.name), "%s - %s (%s)",
+                snprintf(ent.name, sizeof(ent.name), "%.80s - %.80s (%.15s)",
                          ui->catalog.albums[a].artist, ui->catalog.albums[a].album,
                          ui->catalog.albums[a].year);
-                snprintf(ent.full_path, sizeof(ent.full_path), "Library/music/%s", ui->catalog.albums[a].album);
+                snprintf(ent.full_path, sizeof(ent.full_path), "Library/music/%.240s", ui->catalog.albums[a].album);
                 cat_copy(ent.artist, sizeof(ent.artist), ui->catalog.albums[a].artist);
                 cat_copy(ent.album, sizeof(ent.album), ui->catalog.albums[a].album);
                 ent.rating = ui->catalog.albums[a].avg_rating;
@@ -789,12 +858,13 @@ void mzt_refresh_files_entries(mzt_ui *ui) {
             /* Inside a specific virtual album folder: show its tracks */
             const char *alb = strrchr(ui->files_current_path, '/');
             alb = (alb != NULL) ? alb + 1 : ui->files_current_path;
-            for (int i = 0; i < ui->catalog.track_count && ui->files_entry_count < MAX_FILES_ENTRIES; ++i) {
+            for (int i = 0; i < ui->catalog.track_count; ++i) {
                 const mzt_cat_track *tr = &ui->catalog.tracks[i];
                 if (strcmp(tr->album, alb) != 0) continue;
+                if (!mzt_ui_ensure_files_entries(ui, ui->files_entry_count + 1)) break;
                 mzt_file_entry ent;
                 memset(&ent, 0, sizeof(ent));
-                snprintf(ent.name, sizeof(ent.name), "%02d - %s.flac", tr->track_number, tr->title);
+                snprintf(ent.name, sizeof(ent.name), "%02d - %.170s.flac", tr->track_number, tr->title);
                 cat_copy(ent.full_path, sizeof(ent.full_path), tr->path);
                 cat_copy(ent.artist, sizeof(ent.artist), tr->artist);
                 cat_copy(ent.album, sizeof(ent.album), tr->album);
@@ -841,7 +911,7 @@ void mzt_refresh_files_entries(mzt_ui *ui) {
     DIR *dp = opendir(ui->files_current_path);
     if (dp != NULL) {
         struct dirent *de;
-        while ((de = readdir(dp)) != NULL && ui->files_entry_count < MAX_FILES_ENTRIES) {
+        while ((de = readdir(dp)) != NULL) {
             if (de->d_name[0] == '.') continue;
             char full[PATH_MAX];
             int n = snprintf(full, sizeof(full), "%s/%s",
@@ -854,6 +924,7 @@ void mzt_refresh_files_entries(mzt_ui *ui) {
             bool is_audio = !is_dir && path_is_audio_ext(de->d_name);
             if (!is_dir && !is_audio) continue;
 
+            if (!mzt_ui_ensure_files_entries(ui, ui->files_entry_count + 1)) break;
             mzt_file_entry *e = &ui->files_entries[ui->files_entry_count++];
             memset(e, 0, sizeof(*e));
             cat_copy(e->name, sizeof(e->name), de->d_name);
@@ -893,14 +964,18 @@ void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc) {
             cat_copy(ui->files_current_path, sizeof(ui->files_current_path), ipc->files_directory);
         }
         ui->files_entry_count = 0;
-        for (size_t i = 0U; i < ipc->files_dir_count && ui->files_entry_count < MAX_FILES_ENTRIES; ++i) {
+        size_t total = ipc->files_dir_count + ipc->files_track_count;
+        if (total > 0U && !mzt_ui_ensure_files_entries(ui, (int)total)) {
+            return;
+        }
+        for (size_t i = 0U; i < ipc->files_dir_count && ui->files_entry_count < ui->files_entry_cap; ++i) {
             mzt_file_entry *e = &ui->files_entries[ui->files_entry_count++];
             memset(e, 0, sizeof(*e));
             cat_copy(e->name, sizeof(e->name), ipc->files_dirs[i].name);
             cat_copy(e->full_path, sizeof(e->full_path), ipc->files_dirs[i].path);
             e->is_dir = true;
         }
-        for (size_t i = 0U; i < ipc->files_track_count && ui->files_entry_count < MAX_FILES_ENTRIES; ++i) {
+        for (size_t i = 0U; i < ipc->files_track_count && ui->files_entry_count < ui->files_entry_cap; ++i) {
             const mzt_track *tr = &ipc->files_tracks[i];
             mzt_file_entry *e = &ui->files_entries[ui->files_entry_count++];
             memset(e, 0, sizeof(*e));
@@ -1078,6 +1153,13 @@ void mzt_ui_destroy(mzt_ui *ui) {
     if (ui->cur_default != NULL) SDL_DestroyCursor(ui->cur_default);
     if (ui->cur_ew != NULL) SDL_DestroyCursor(ui->cur_ew);
     if (ui->cur_ns != NULL) SDL_DestroyCursor(ui->cur_ns);
+    mzt_catalog_free(&ui->catalog);
+    free(ui->files_entries);
+    free(ui->vis_rows);
+    free(ui->vis_facet_indices);
+    free(ui->vis_album_indices);
+    free(ui->vis_rs_rows);
+    free(ui->tmp_filtered_indices);
     p6_password_deinit(&ui->auth_password);
     p6_secure_zero(ui->auth_token_buf, sizeof(ui->auth_token_buf));
     p6_secure_zero(ui->text_arena, sizeof(ui->text_arena));
@@ -1204,8 +1286,10 @@ void mzt_ui_load_workspace_and_skin(mzt_ui *ui, const char *explicit_layout_path
         }
         ui->library_music_explorer = ss.library_explorer;
         cat_copy(ui->explorer_expanded_album, sizeof(ui->explorer_expanded_album), ss.explorer_expanded_album);
+        ui->explorer_expanded_album_key[0] = '\0';
         cat_copy(ui->selected_facet, sizeof(ui->selected_facet), ss.selected_facet);
         cat_copy(ui->selected_album, sizeof(ui->selected_album), ss.selected_album);
+        ui->selected_album_key[0] = '\0';
         ui->selected_playlist = ss.selected_playlist;
         ui->files_freeroam = ss.files_freeroam;
         if (ss.files_current_path[0] != '\0') {
@@ -1441,11 +1525,96 @@ static const char *resolve_ext_dest_id(const mzt_ext_info *ext, int subtab) {
     return fallback[idx];
 }
 
+static void sync_art_local_with_damage(mzt_ipc *ipc, const mzt_ipc_state *st, const char *rk,
+                                       const char *dir, const char *path, int art_res,
+                                       double now_ms, bool ext_ready_changed, int *art_budget) {
+    if (*art_budget <= 0 || rk == NULL || rk[0] == '\0') return;
+    if ((dir == NULL || dir[0] == '\0') && (path == NULL || path[0] == '\0')) return;
+    const mzt_art_entry *e = mzt_ipc_artwork_entry(st, rk);
+    if (e == NULL || e->status == MZT_ART_NONE) {
+        if (mzt_ipc_artwork_resolve_local_ex(ipc, rk, dir, path, art_res, false)) {
+            (*art_budget)--;
+        }
+        return;
+    }
+    if (mzt_ipc_artwork_needs_recheck(e, now_ms, ext_ready_changed)) {
+        if (mzt_ipc_artwork_resolve_local_ex(ipc, rk, dir, path, art_res, true)) {
+            (*art_budget)--;
+        }
+    }
+}
+
+static void sync_art_ext_with_damage(mzt_ipc *ipc, const mzt_ipc_state *st, const char *rk,
+                                     const char *ext_id, const char *conn_id,
+                                     const char *art_ref, const char *sha256, int art_res,
+                                     double now_ms, bool ext_ready_changed, int *art_budget) {
+    if (*art_budget <= 0 || rk == NULL || rk[0] == '\0' ||
+        ext_id == NULL || ext_id[0] == '\0' || art_ref == NULL || art_ref[0] == '\0') {
+        return;
+    }
+    const mzt_art_entry *e = mzt_ipc_artwork_entry(st, rk);
+    if (e == NULL || e->status == MZT_ART_NONE) {
+        if (mzt_ipc_artwork_resolve_extension_ex(ipc, rk, ext_id, conn_id, art_ref, sha256, art_res, false)) {
+            (*art_budget)--;
+        }
+        return;
+    }
+    if (mzt_ipc_artwork_needs_recheck(e, now_ms, ext_ready_changed)) {
+        if (mzt_ipc_artwork_resolve_extension_ex(ipc, rk, ext_id, conn_id, art_ref, sha256, art_res, true)) {
+            (*art_budget)--;
+        }
+    }
+}
+
+static void sync_art_visible_row(mzt_ipc *ipc, const mzt_ipc_state *st, const mzt_visible_row_meta *rm,
+                                 int art_res, double now_ms, bool ext_ready_changed, int *art_budget) {
+    if (*art_budget <= 0 || rm == NULL || rm->is_dir) return;
+    char rk[384];
+    mzt_format_track_art_key(rm->artwork_key, rm->ext_id, rm->ext_artwork_ref, rm->path, rk);
+    if (rk[0] == '\0') return;
+    if (rm->ext_id[0] != '\0' && rm->ext_artwork_ref[0] != '\0') {
+        sync_art_ext_with_damage(ipc, st, rk, rm->ext_id, rm->ext_connection_id,
+                                 rm->ext_artwork_ref, rm->ext_artwork_sha256,
+                                 art_res, now_ms, ext_ready_changed, art_budget);
+    } else if (rm->path[0] == '/') {
+        char pdir[512];
+        if (rm->parent_dir[0] != '\0') {
+            cat_copy(pdir, sizeof(pdir), rm->parent_dir);
+        } else {
+            const char *sl = strrchr(rm->path, '/');
+            if (sl != NULL && sl > rm->path) {
+                size_t dlen = (size_t)(sl - rm->path);
+                if (dlen >= sizeof(pdir)) dlen = sizeof(pdir) - 1U;
+                memcpy(pdir, rm->path, dlen);
+                pdir[dlen] = '\0';
+            } else {
+                pdir[0] = '\0';
+            }
+        }
+        sync_art_local_with_damage(ipc, st, rk, pdir, rm->path, art_res, now_ms, ext_ready_changed, art_budget);
+    }
+}
+
 void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     if (ui == NULL || ipc == NULL) return;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     if (st == NULL || st->conn != MZT_CONN_CONNECTED || !st->hello_done || st->protocol_version < 2) {
         return;
+    }
+
+    /* Drop stale GPU cover textures whenever an artwork_updated invalidation push arrives. */
+    if (ui->live_seen_art_inval_rev != st->artwork_invalidation_rev) {
+        if (st->artwork_invalidation_rev == ui->live_seen_art_inval_rev + 1ULL &&
+            st->last_invalidated_art_path[0] != '\0') {
+            mzt_icon_bank_invalidate_png(&ui->icon_bank, st->last_invalidated_art_path);
+        } else {
+            mzt_icon_bank_invalidate_png(&ui->icon_bank, NULL);
+        }
+        ui->live_seen_art_inval_rev = st->artwork_invalidation_rev;
+        if (st->current_artwork_path[0] == '\0') {
+            ui->live_art_current_requested = false;
+            ui->live_art_current_damage_checked = false;
+        }
     }
 
     if (st->queue_autoplay_known) {
@@ -1479,8 +1648,8 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             }
         }
     }
-    const char *album_key = ui->selected_album;
-    if (album_key[0] != '\0') {
+    const char *album_key = ui->selected_album_key[0] != '\0' ? ui->selected_album_key : ui->selected_album;
+    if (ui->selected_album_key[0] == '\0' && album_key[0] != '\0') {
         for (int i = 0; i < ui->catalog.album_count; ++i) {
             if (strcmp(ui->catalog.albums[i].album, ui->selected_album) == 0 &&
                 ui->catalog.albums[i].selection_key[0] != '\0') {
@@ -1494,7 +1663,9 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
                          ui->live_seen_lib_rev != st->library_push_rev ||
                          ui->live_lib_tab_sent != ui->sidebar_tab;
     bool facet_changed = strcmp(ui->live_lib_facet_sent, ui->selected_facet) != 0;
-    bool album_changed = strcmp(ui->live_lib_album_sent, ui->selected_album) != 0;
+    bool album_changed = strcmp(ui->live_lib_album_sent, album_key) != 0;
+    int album_init_limit = (facet_key[0] != '\0') ? 0 : 512;
+    int track_init_limit = (facet_key[0] != '\0' || album_key[0] != '\0') ? 0 : 512;
 
     if (need_lib_full) {
         ui->live_lib_init_requested = true;
@@ -1504,61 +1675,53 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         ui->live_lib_album_req_off = 0;
         ui->live_lib_track_req_off = 0;
         cat_copy(ui->live_lib_facet_sent, sizeof(ui->live_lib_facet_sent), ui->selected_facet);
-        cat_copy(ui->live_lib_album_sent, sizeof(ui->live_lib_album_sent), ui->selected_album);
-        (void)mzt_ipc_fetch_library_artists(ipc, gmode, "", "name", "asc", 0, 500);
-        (void)mzt_ipc_fetch_library_albums(ipc, gmode, facet_key, "", asort, adir, 0, 256);
-        (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, "", "album_track", "asc", 0, 512);
+        cat_copy(ui->live_lib_album_sent, sizeof(ui->live_lib_album_sent), album_key);
+        /* Instant full artist load (offset=0, limit=0 -> ALL artists in one shot; zero truncation). */
+        (void)mzt_ipc_fetch_library_artists(ipc, gmode, "", "name", "asc", 0, 0);
+        (void)mzt_ipc_fetch_library_albums(ipc, gmode, facet_key, "", asort, adir, 0, album_init_limit);
+        (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, "", "album_track", "asc", 0, track_init_limit);
     } else if (facet_changed) {
         ui->live_lib_album_req_off = 0;
         ui->live_lib_track_req_off = 0;
         cat_copy(ui->live_lib_facet_sent, sizeof(ui->live_lib_facet_sent), ui->selected_facet);
-        cat_copy(ui->live_lib_album_sent, sizeof(ui->live_lib_album_sent), ui->selected_album);
-        (void)mzt_ipc_fetch_library_albums(ipc, gmode, facet_key, "", asort, adir, 0, 256);
-        (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, "", "album_track", "asc", 0, 512);
+        cat_copy(ui->live_lib_album_sent, sizeof(ui->live_lib_album_sent), album_key);
+        (void)mzt_ipc_fetch_library_albums(ipc, gmode, facet_key, "", asort, adir, 0, album_init_limit);
+        (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, "", "album_track", "asc", 0, track_init_limit);
     } else if (album_changed) {
         ui->live_lib_track_req_off = 0;
-        cat_copy(ui->live_lib_album_sent, sizeof(ui->live_lib_album_sent), ui->selected_album);
-        (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, "", "album_track", "asc", 0, 512);
+        cat_copy(ui->live_lib_album_sent, sizeof(ui->live_lib_album_sent), album_key);
+        (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, "", "album_track", "asc", 0, track_init_limit);
     } else if (ui->view == MZT_VIEW_LIBRARY) {
-        /* Viewport pagination when user scrolls near the end of loaded artists, albums, or tracks. */
+        /* Uncapped continuation when scrolling through large All-Artists album/track lists (or legacy servers). */
         if (!st->lib_artists_loading && st->lib_artist_count > 0U &&
             (int)st->lib_artist_count < st->lib_artist_total &&
-            (int)st->lib_artist_count < MZT_CAT_MAX_FACETS &&
             ui->vis_facet_count > 0) {
             int last_f = ui->vis_facet_indices[ui->vis_facet_count - 1];
             int next_off = (int)st->lib_artist_count;
             if (last_f >= next_off - 24 && ui->live_lib_artist_req_off != next_off) {
                 ui->live_lib_artist_req_off = next_off;
-                int lim = MZT_CAT_MAX_FACETS - next_off;
-                if (lim > 500) lim = 500;
-                (void)mzt_ipc_fetch_library_artists(ipc, gmode, "", "name", "asc", next_off, lim);
+                (void)mzt_ipc_fetch_library_artists(ipc, gmode, "", "name", "asc", next_off, 0);
             }
         }
         if (!st->lib_albums_loading && st->lib_album_count > 0U &&
             (int)st->lib_album_count < st->lib_album_total &&
-            (int)st->lib_album_count < MZT_CAT_MAX_ALBUMS &&
             ui->vis_album_count > 0) {
             int last_a = ui->vis_album_indices[ui->vis_album_count - 1];
             int next_off = (int)st->lib_album_count;
-            if (last_a >= next_off - 16 && ui->live_lib_album_req_off != next_off) {
+            if (last_a >= next_off - 24 && ui->live_lib_album_req_off != next_off) {
                 ui->live_lib_album_req_off = next_off;
-                int lim = MZT_CAT_MAX_ALBUMS - next_off;
-                if (lim > 256) lim = 256;
-                (void)mzt_ipc_fetch_library_albums(ipc, gmode, facet_key, "", asort, adir, next_off, lim);
+                (void)mzt_ipc_fetch_library_albums(ipc, gmode, facet_key, "", asort, adir, next_off, 512);
             }
         }
         if (!st->lib_tracks_loading && st->lib_track_count > 0U &&
             (int)st->lib_track_count < st->lib_track_total &&
-            (int)st->lib_track_count < MZT_CAT_MAX_TRACKS &&
             ui->vis_row_count > 0) {
             int last_t = ui->vis_rows[ui->vis_row_count - 1].global_index;
             int next_off = (int)st->lib_track_count;
-            if (last_t >= next_off - 32 && ui->live_lib_track_req_off != next_off) {
+            if (last_t >= next_off - 48 && ui->live_lib_track_req_off != next_off) {
                 ui->live_lib_track_req_off = next_off;
-                int lim = MZT_CAT_MAX_TRACKS - next_off;
-                if (lim > 512) lim = 512;
                 (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, "",
-                                                   "album_track", "asc", next_off, lim);
+                                                   "album_track", "asc", next_off, 512);
             }
         }
     }
@@ -1568,37 +1731,70 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         (void)mzt_ipc_radio_status(ipc);
     }
 
-    /* 2. Bounded artwork resolution for active track and visible albums (at most 2/tick). */
-    if (st->current_artwork_path[0] == '\0' &&
-        (st->current_path[0] != '\0' || st->current_artwork_key[0] != '\0')) {
-        if (!ui->live_art_current_requested ||
-            strcmp(ui->live_art_current_key_sent, st->current_artwork_key) != 0) {
-            if (mzt_ipc_artwork_resolve_current(ipc, art_res)) {
+    /* 2. Full-viewport artwork resolution with damage / re-check state machine (budget=24/tick). */
+    bool ext_ready_changed = (ui->live_seen_ext_ready_gen != st->ext_ready_gen);
+    int art_budget = 24;
+
+    /* 2a. Active playing track artwork */
+    if (st->current_path[0] != '\0' || st->current_artwork_key[0] != '\0') {
+        bool cur_changed = !ui->live_art_current_requested ||
+                           ui->live_art_current_gen_sent != st->current_track_gen ||
+                           strcmp(ui->live_art_current_key_sent, st->current_artwork_key) != 0;
+        const char *ckey = st->current_artwork_key[0] != '\0' ? st->current_artwork_key : "__current__";
+        const mzt_art_entry *ce = mzt_ipc_artwork_entry(st, ckey);
+        if (st->current_artwork_path[0] != '\0') {
+            if (access(st->current_artwork_path, R_OK) != 0 && !ui->live_art_current_damage_checked && art_budget > 0) {
+                if (mzt_ipc_artwork_resolve_current_ex(ipc, art_res, true)) {
+                    ui->live_art_current_damage_checked = true;
+                    art_budget--;
+                }
+            }
+        } else if ((cur_changed || ce == NULL || ce->status == MZT_ART_NONE) && art_budget > 0) {
+            if (mzt_ipc_artwork_resolve_current_ex(ipc, art_res, false)) {
                 ui->live_art_current_requested = true;
+                ui->live_art_current_gen_sent = st->current_track_gen;
+                ui->live_art_current_damage_checked = false;
                 cat_copy(ui->live_art_current_key_sent, sizeof(ui->live_art_current_key_sent),
                          st->current_artwork_key);
+                art_budget--;
+            }
+        } else if (art_budget > 0) {
+            if (mzt_ipc_artwork_needs_recheck(ce, now_ms, ext_ready_changed)) {
+                if (mzt_ipc_artwork_resolve_current_ex(ipc, art_res, true)) {
+                    ui->live_art_current_damage_checked = true;
+                    art_budget--;
+                }
             }
         }
     }
-    int art_budget = 2;
-    if (ui->view == MZT_VIEW_LIBRARY) {
+
+    /* 2b. Library visible albums */
+    if (ui->view == MZT_VIEW_LIBRARY && art_budget > 0) {
         int alb_n = ui->vis_album_count > 0 ? ui->vis_album_count
-                  : (ui->catalog.album_count < 12 ? ui->catalog.album_count : 12);
+                  : (ui->catalog.album_count < 24 ? ui->catalog.album_count : 24);
         for (int i = 0; i < alb_n && art_budget > 0; ++i) {
             int aidx = ui->vis_album_count > 0 ? ui->vis_album_indices[i] : i;
             if (aidx < 0 || aidx >= ui->catalog.album_count) continue;
             const mzt_cat_album *al = &ui->catalog.albums[aidx];
             const char *rk = al->artwork_token[0] != '\0' ? al->artwork_token
                            : (al->representative_dir[0] != '\0' ? al->representative_dir : al->sample_path);
-            if (rk[0] == '\0') continue;
-            bool pend = false, res = false;
-            (void)mzt_ipc_artwork_lookup(st, rk, &pend, &res);
-            if (!pend && !res) {
-                if (mzt_ipc_artwork_resolve_local(ipc, rk, al->representative_dir, al->sample_path, art_res)) {
-                    art_budget--;
-                }
-            }
+            sync_art_local_with_damage(ipc, st, rk, al->representative_dir, al->sample_path,
+                                       art_res, now_ms, ext_ready_changed, &art_budget);
         }
+        for (int i = 0; i < ui->vis_drawer_row_count && art_budget > 0; ++i) {
+            sync_art_visible_row(ipc, st, &ui->vis_drawer_rows[i], art_res,
+                                 now_ms, ext_ready_changed, &art_budget);
+        }
+    }
+
+    /* 2c. Visible main-table rows across Library Tracks, Queue, Playlists, Search, Files, History */
+    for (int i = 0; i < ui->vis_row_count && art_budget > 0; ++i) {
+        sync_art_visible_row(ipc, st, &ui->vis_rows[i], art_res, now_ms, ext_ready_changed, &art_budget);
+    }
+
+    /* 2d. Visible Right Sidebar Queue rows */
+    for (int i = 0; i < ui->vis_rs_row_count && art_budget > 0; ++i) {
+        sync_art_visible_row(ipc, st, &ui->vis_rs_rows[i], art_res, now_ms, ext_ready_changed, &art_budget);
     }
 
     /* 3. Debounced live Search v2 (60 ms typing debounce, immediate for CLI --search-query). */
@@ -1726,26 +1922,22 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             (void)mzt_ipc_ext_catalogue_browse(ipc, dst, NULL);
         }
 
-        /* Bounded extension artwork resolution via artwork-resolve source=extension. */
+        /* Uncapped extension catalogue artwork resolution (no 32-item ceiling; paced by art_budget/MAX_ART_INFLIGHT). */
         if (st->ext_route_open && st->ext_active_id[0] != '\0' && st->ext_item_count > 0U) {
-            size_t lim = st->ext_item_count < 32U ? st->ext_item_count : 32U;
-            for (size_t i = 0U; i < lim && art_budget > 0; ++i) {
+            for (size_t i = 0U; i < st->ext_item_count && art_budget > 0; ++i) {
                 const mzt_ext_item *it = &st->ext_items[i];
                 if (it->artwork_ref[0] == '\0') continue;
                 char rk[384];
                 snprintf(rk, sizeof(rk), "ext:%s:%s", st->ext_active_id, it->artwork_ref);
-                bool pend = false, res = false;
-                (void)mzt_ipc_artwork_lookup(st, rk, &pend, &res);
-                if (!pend && !res) {
-                    if (mzt_ipc_artwork_resolve_extension(ipc, rk, st->ext_active_id,
-                                                          st->ext_connection_id,
-                                                          it->artwork_ref, it->artwork_sha256,
-                                                          art_res)) {
-                        art_budget--;
-                    }
-                }
+                sync_art_ext_with_damage(ipc, st, rk, st->ext_active_id, st->ext_connection_id,
+                                         it->artwork_ref, it->artwork_sha256,
+                                         art_res, now_ms, ext_ready_changed, &art_budget);
             }
         }
+    }
+
+    if (ext_ready_changed && art_budget > 0) {
+        ui->live_seen_ext_ready_gen = st->ext_ready_gen;
     }
 }
 
@@ -2894,7 +3086,7 @@ size_t mzt_ui_node_label(uint64_t id, char *out, size_t cap) {
     if (id >= ID_RS_QUEUE_ROW_BASE && id < ID_RS_QUEUE_ROW_BASE + 2000U) {
         return (size_t)snprintf(out, cap, "right.queue[%llu]", (unsigned long long)(id - ID_RS_QUEUE_ROW_BASE));
     }
-    if (id >= ID_ROW_BASE && id < ID_ROW_BASE + (uint64_t)MAX_VISIBLE_ROWS * 16ULL) {
+    if (id >= ID_ROW_BASE && id < ID_ROW_BASE + 1000ULL * 16ULL) {
         uint64_t off = id - ID_ROW_BASE;
         uint64_t slot = off / 16ULL;
         uint64_t col = off % 16ULL;

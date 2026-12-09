@@ -386,13 +386,15 @@ public:
     Async::RequestId playbackCoverRequest = 0;
     QUuid waitingPlaybackCover;
 
-    using TrackThumbCallback = std::function<void(QByteArray, int, std::optional<ExtensionArtwork::CacheKey>)>;
+    using TrackThumbCallback =
+        std::function<void(QByteArray, int, std::optional<ExtensionArtwork::CacheKey>, QString)>;
     struct PendingTrackThumb {
         QString key;
         QString extensionId;
         QString connectionId;
         QString artworkRef;
         QString sha256Hex;
+        ExtensionArtwork::Size size = ExtensionArtwork::Size::Header;
         qint64 deadlineMs = 0;
         QVector<TrackThumbCallback> callbacks;
     };
@@ -3484,7 +3486,9 @@ public:
         for (auto &job : pendingTrackThumbs) {
             if (job.extensionId == extensionId) {
                 for (auto &cb : job.callbacks) {
-                    if (cb) QTimer::singleShot(0, q, [cb = std::move(cb)]() mutable { cb({}, 0, {}); });
+                    if (cb) QTimer::singleShot(0, q, [cb = std::move(cb)]() mutable {
+                        cb({}, 0, {}, QStringLiteral("extension_unavailable"));
+                    });
                 }
             } else {
                 remaining.append(std::move(job));
@@ -3506,7 +3510,9 @@ public:
             if (!startingOrRunning) {
                 PendingTrackThumb job = pendingTrackThumbs.takeAt(idx);
                 for (auto &cb : job.callbacks) {
-                    if (cb) QTimer::singleShot(0, q, [cb = std::move(cb)]() mutable { cb({}, 0, {}); });
+                    if (cb) QTimer::singleShot(0, q, [cb = std::move(cb)]() mutable {
+                        cb({}, 0, {}, QStringLiteral("extension_unavailable"));
+                    });
                 }
                 continue;
             }
@@ -3518,7 +3524,9 @@ public:
             if (conn.id != pendingTrackThumbs.at(idx).connectionId) {
                 auto job = pendingTrackThumbs.takeAt(idx);
                 for (auto &cb : job.callbacks) {
-                    if (cb) QTimer::singleShot(0, q, [cb = std::move(cb)]() mutable { cb({}, 0, {}); });
+                    if (cb) QTimer::singleShot(0, q, [cb = std::move(cb)]() mutable {
+                        cb({}, 0, {}, QStringLiteral("stale_connection"));
+                    });
                 }
                 continue;
             }
@@ -3538,7 +3546,9 @@ public:
                 }
                 PendingTrackThumb job = pendingTrackThumbs.takeAt(idx);
                 for (auto &cb : job.callbacks) {
-                    if (cb) QTimer::singleShot(0, q, [cb = std::move(cb)]() mutable { cb({}, 0, {}); });
+                    if (cb) QTimer::singleShot(0, q, [cb = std::move(cb), admissionErr]() mutable {
+                        cb({}, 0, {}, admissionErr);
+                    });
                 }
                 continue;
             }
@@ -3556,13 +3566,15 @@ public:
             ExtensionCatalogue::Artwork descriptor{job.artworkRef, shaOpt, std::nullopt, std::nullopt, QUuid::createUuid()};
             activeTrackThumbCallbacks.insert(job.key, std::move(job.callbacks));
             const auto req = ++nextRequest;
-            constexpr int side = static_cast<int>(Size::Header);
+            const Size size = job.size;
+            const int side = static_cast<int>(size);
             const QString thumbKey = job.key;
-            fetchArtwork(req, *q, {}, session, descriptor, [this, thumbKey, session, descriptor](auto reply) mutable {
+            fetchArtwork(req, *q, {}, session, descriptor, [this, thumbKey, session, descriptor, size, side](auto reply) mutable {
                 auto callbacks = activeTrackThumbCallbacks.take(thumbKey);
                 QByteArray rgba;
                 int outSide = 0;
                 std::optional<ExtensionArtwork::CacheKey> admission;
+                QString errCode;
                 if (reply.ok() && reply.value && reply.value->image.rendition.size() == side * side * 4) {
                     rgba = std::move(reply.value->image.rendition);
                     outSide = side;
@@ -3574,12 +3586,16 @@ public:
                         emit q->trackThumbnailVerified(session.extension, descriptor.ref,
                                                        QString::fromLatin1(verified.sha256->toHex()));
                     }
-                    admission = ExtensionArtwork::cacheKey(session, verified, Size::Header);
+                    admission = ExtensionArtwork::cacheKey(session, verified, size);
+                } else if (!reply.ok()) {
+                    errCode = reply.error.code.isEmpty() ? QStringLiteral("fetch_failed") : reply.error.code;
+                } else {
+                    errCode = QStringLiteral("decode_failed");
                 }
                 for (auto &cb : callbacks) {
-                    if (cb) cb(rgba, outSide, admission);
+                    if (cb) cb(rgba, outSide, admission, errCode);
                 }
-            }, Size::Header);
+            }, size);
         }
     }
     void releaseArtworkSlot(QHash<Async::RequestId, ArtworkPending>::iterator it)
@@ -3897,7 +3913,9 @@ public:
                     if (pendingTrackThumbs.at(i).deadlineMs > 0 && nowMs >= pendingTrackThumbs.at(i).deadlineMs) {
                         PendingTrackThumb expired = pendingTrackThumbs.takeAt(i);
                         for (auto &cb : expired.callbacks) {
-                            if (cb) QTimer::singleShot(0, q, [cb = std::move(cb)]() mutable { cb({}, 0, {}); });
+                            if (cb) QTimer::singleShot(0, q, [cb = std::move(cb)]() mutable {
+                                cb({}, 0, {}, QStringLiteral("timeout"));
+                            });
                         }
                     }
                 }
@@ -5613,7 +5631,8 @@ Async::RequestId ExtensionHost::requestArtwork(QObject &owner, const ExtensionCa
     return d->requestArtwork(owner, session, artwork, std::move(done));
 }
 std::optional<ExtensionArtwork::CacheKey> ExtensionHost::trackThumbnailCacheKey(
-    const QString &extensionId, const QString &connectionId, const QString &artworkRef, const QString &sha256Hex) const
+    const QString &extensionId, const QString &connectionId, const QString &artworkRef, const QString &sha256Hex,
+    ExtensionArtwork::Size size) const
 {
     using namespace ExtensionArtwork;
     if (extensionId.isEmpty() || artworkRef.isEmpty() || sha256Hex.size() != 64 || d->shuttingDown) {
@@ -5632,29 +5651,54 @@ std::optional<ExtensionArtwork::CacheKey> ExtensionHost::trackThumbnailCacheKey(
     if (conn.id.isEmpty()) return std::nullopt;
     ExtensionCatalogue::Session session{extensionId, entry->approval.fingerprint, entry->generation, conn};
     ExtensionCatalogue::Artwork descriptor{artworkRef, digest, std::nullopt, std::nullopt, {}};
-    return ExtensionArtwork::cacheKey(session, descriptor, Size::Header);
+    return ExtensionArtwork::cacheKey(session, descriptor, size);
 }
 
 Async::RequestId ExtensionHost::requestTrackThumbnail(
     const QString &extensionId, const QString &connectionId, const QString &artworkRef,
     std::function<void(QByteArray, int, std::optional<ExtensionArtwork::CacheKey>)> done,
-    const QString &sha256Hex)
+    const QString &sha256Hex,
+    ExtensionArtwork::Size size)
+{
+    if (!done) return 0;
+    return requestTrackThumbnailDetailed(
+        extensionId, connectionId, artworkRef,
+        [done = std::move(done)](QByteArray rgba, int side, std::optional<ExtensionArtwork::CacheKey> key, QString) mutable {
+            done(std::move(rgba), side, std::move(key));
+        },
+        sha256Hex, size);
+}
+
+Async::RequestId ExtensionHost::requestTrackThumbnailDetailed(
+    const QString &extensionId, const QString &connectionId, const QString &artworkRef,
+    std::function<void(QByteArray, int, std::optional<ExtensionArtwork::CacheKey>, QString)> done,
+    const QString &sha256Hex,
+    ExtensionArtwork::Size size)
 {
     using namespace ExtensionArtwork;
-    if (!done || extensionId.isEmpty() || artworkRef.isEmpty() || d->shuttingDown) {
-        if (done) QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
+    const auto fail = [this, &done](QString code) -> Async::RequestId {
+        if (done) {
+            QTimer::singleShot(0, this, [done = std::move(done), code = std::move(code)]() mutable {
+                done({}, 0, {}, std::move(code));
+            });
+        }
         return 0;
+    };
+    if (!done) return 0;
+    if (extensionId.isEmpty() || artworkRef.isEmpty()) {
+        return fail(QStringLiteral("invalid_ref"));
+    }
+    if (d->shuttingDown) {
+        return fail(QStringLiteral("extension_unavailable"));
     }
     auto *entry = d->find(extensionId);
     if (!entry || !entry->enabled || entry->blocked || entry->removing
         || !entry->manifest.status.granted.contains(ExtensionArtwork::capability)) {
-        QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
-        return 0;
+        return fail(QStringLiteral("extension_unavailable"));
     }
     const auto current = serviceRouting()->connectionForAccountPin(extensionId, connectionId);
     if (!current) {
-        QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
-        return 0;
+        return fail(QStringLiteral("stale_connection"));
     }
     ExtensionConnectionRef conn;
     if (entry->binding && entry->process && entry->process->running()) {
@@ -5668,27 +5712,24 @@ Async::RequestId ExtensionHost::requestTrackThumbnail(
             });
         if (!admissionErr.isEmpty() && admissionErr != u"extension_unavailable"_s
             && !(admissionErr == u"unavailable"_s && !hasArtworkReadiness)) {
-            QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
-            return 0;
+            return fail(admissionErr);
         }
     } else {
         const auto *storedConn = d->currentConnection(*entry);
         const bool hasStoredConn = storedConn && storedConn->fingerprint == entry->manifest.fingerprint;
         if (!hasStoredConn || (!current->isEmpty() && storedConn->status.ref.id != *current)) {
-            QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
-            return 0;
+            return fail(QStringLiteral("extension_unavailable"));
         }
         if (!d->start(*entry, storedConn->status.ref)) {
-            QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
-            return 0;
+            return fail(QStringLiteral("extension_unavailable"));
         }
         conn = storedConn->status.ref;
     }
     if (!current->isEmpty() && conn.id != *current) {
-        QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
-        return 0;
+        return fail(QStringLiteral("stale_connection"));
     }
-    const QString key = extensionId + QLatin1Char('|') + conn.id + QLatin1Char('|') + artworkRef;
+    const QString key = extensionId + QLatin1Char('|') + conn.id + QLatin1Char('|')
+        + artworkRef + QLatin1Char('|') + QString::number(static_cast<int>(size));
     if (const auto activeIt = d->activeTrackThumbCallbacks.find(key); activeIt != d->activeTrackThumbCallbacks.end()) {
         activeIt.value().append(std::move(done));
         return ++d->nextRequest;
@@ -5701,8 +5742,7 @@ Async::RequestId ExtensionHost::requestTrackThumbnail(
         }
     }
     if (d->pendingTrackThumbs.size() >= 256) {
-        QTimer::singleShot(0, this, [done = std::move(done)]() mutable { done({}, 0, {}); });
-        return 0;
+        return fail(QStringLiteral("resource_busy"));
     }
     Impl::PendingTrackThumb job;
     job.key = key;
@@ -5710,6 +5750,7 @@ Async::RequestId ExtensionHost::requestTrackThumbnail(
     job.connectionId = conn.id;
     job.artworkRef = artworkRef;
     job.sha256Hex = sha256Hex;
+    job.size = size;
     job.deadlineMs = now() + 20000;
     job.callbacks.append(std::move(done));
     d->pendingTrackThumbs.append(std::move(job));

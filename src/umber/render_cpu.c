@@ -17,7 +17,7 @@
 enum {
     CPU_MAX_FACES = 24,
     GLYPH_CACHE_SLOTS = 2048,
-    CPU_MAX_IMAGES = 256,
+    CPU_MAX_IMAGES = 512,
 };
 
 typedef struct cpu_image_entry {

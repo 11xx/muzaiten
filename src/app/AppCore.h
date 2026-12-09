@@ -841,6 +841,7 @@ private:
     qsizetype         m_ipcDedupTotalBytes = 0;
     quint64           m_ipcEffectWatermark = 0;
     bool              m_inIpcCommand = false;
+    bool              m_inCurrentTrackChanged = false;
     quint64           m_ipcActiveCommandId = 0;
     QString           m_ipcActiveActorId;
     QString           m_ipcMintedPlayInstanceId;

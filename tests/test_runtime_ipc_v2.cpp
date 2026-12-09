@@ -151,6 +151,28 @@ public:
         m_socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
     }
 
+    void sendAsyncWithId(const QString &command, const QJsonValue &requestId, const QJsonObject &args = {})
+    {
+        QJsonObject req{
+            {QStringLiteral("command"), command},
+            {QStringLiteral("request_id"), requestId},
+        };
+        if (!args.isEmpty()) req.insert(QStringLiteral("args"), args);
+        m_socket.write(QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n');
+    }
+
+    QJsonObject requestWithId(const QString &command, const QJsonValue &requestId,
+                              const QJsonObject &args = {}, int timeoutMs = 8000)
+    {
+        sendAsyncWithId(command, requestId, args);
+        flush();
+        const auto replies = readReplies(1, timeoutMs);
+        return replies.isEmpty() ? QJsonObject{} : replies.front();
+    }
+
+    void clearEvents() { m_events.clear(); }
+    const QVector<QJsonObject> &events() const { return m_events; }
+
     void flush() { m_socket.flush(); }
 
     QVector<QJsonObject> readReplies(int expectedCount, int timeoutMs = 10000)
@@ -524,6 +546,7 @@ class RuntimeIpcV2Test final : public QObject {
 private slots:
     void fullV2SurfaceEndToEnd();
     void coreGenerationEndToEndAndPipelinedReads();
+    void multiplexedUncappedTrackAdvanceAndArtworkStatus();
     void extensionStatusJsonSerializesDestinations();
 };
 
@@ -545,6 +568,7 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
     });
     QVERIFY(hello.value(QStringLiteral("ok")).toBool());
     QCOMPARE(hello.value(QStringLiteral("protocol_version")).toInt(), 2);
+    QCOMPARE(hello.value(QStringLiteral("multiplexed_requests")).toBool(), true);
     const QJsonArray caps = hello.value(QStringLiteral("v2_capabilities")).toArray();
     QVERIFY(caps.contains(QStringLiteral("library")));
     QVERIFY(caps.contains(QStringLiteral("search")));
@@ -713,6 +737,8 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
     });
     QVERIFY2(artPathRep.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(artPathRep).toJson(QJsonDocument::Compact)));
     QVERIFY(artPathRep.value(QStringLiteral("hit")).toBool());
+    QCOMPARE(artPathRep.value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
+    QVERIFY(!artPathRep.value(QStringLiteral("cache_key")).toString().isEmpty());
     QCOMPARE(artPathRep.value(QStringLiteral("mime")).toString(), QStringLiteral("image/png"));
     const QString materializedPath = artPathRep.value(QStringLiteral("path")).toString();
     QVERIFY(QFileInfo::exists(materializedPath));
@@ -1128,6 +1154,27 @@ void RuntimeIpcV2Test::coreGenerationEndToEndAndPipelinedReads()
         QCOMPARE(pls.at(0).toObject().value(QStringLiteral("core_id")).toString(), plCoreId);
         QCOMPARE(pls.at(0).toObject().value(QStringLiteral("track_count")).toInt(), 2);
         QVERIFY(pls.at(0).toObject().value(QStringLiteral("is_core")).toBool());
+
+        // limit: 0 must return ALL rows cleanly on mappedBrowse too.
+        const QJsonObject allAlbums = client.request(QStringLiteral("library-albums"), {
+            {QStringLiteral("artist"), QString{}},
+            {QStringLiteral("offset"), 0},
+            {QStringLiteral("limit"), 0},
+        });
+        QVERIFY(allAlbums.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(allAlbums.value(QStringLiteral("total_count")).toInt(), 2);
+        QCOMPARE(allAlbums.value(QStringLiteral("albums")).toArray().size(), 2);
+        QCOMPARE(allAlbums.value(QStringLiteral("has_more")).toBool(), false);
+
+        const QJsonObject allTracks = client.request(QStringLiteral("library-tracks"), {
+            {QStringLiteral("artist"), QString{}},
+            {QStringLiteral("offset"), 0},
+            {QStringLiteral("limit"), 0},
+        });
+        QVERIFY(allTracks.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(allTracks.value(QStringLiteral("total_count")).toInt(), 4);
+        QCOMPARE(allTracks.value(QStringLiteral("tracks")).toArray().size(), 4);
+        QCOMPARE(allTracks.value(QStringLiteral("has_more")).toBool(), false);
     }
 
     // Concurrent pipelined v2 reads sent back-to-back without waiting between sends:
@@ -1252,6 +1299,325 @@ void RuntimeIpcV2Test::coreGenerationEndToEndAndPipelinedReads()
     QVERIFY(shutdownRep.value(QStringLiteral("ok")).toBool());
     QVERIFY(shutdownRep.value(QStringLiteral("clean")).toBool());
     client.close();
+}
+
+void RuntimeIpcV2Test::multiplexedUncappedTrackAdvanceAndArtworkStatus()
+{
+    RuntimeFixture fx;
+    QVERIFY2(fx.seed(), "Failed to seed isolated synthetic profile");
+    // Shorten track1 and track3 to 450 ms so natural advance and repeat-all wrap-around
+    // complete rapidly and deterministically on fakesink.
+    QVERIFY(writeSilentWav(fx.track1Path, 450));
+    QVERIFY(writeSilentWav(fx.track3Path, 450));
+    QVERIFY2(fx.start(), "Failed to start isolated muzaiten-runtime");
+
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    JsonIpcClient subscriber;
+    QVERIFY(subscriber.connectTo(fx.socketPath));
+
+    // 1. Handshake advertises multiplexed_requests and echoes request_id.
+    const QJsonObject hello = client.requestWithId(QStringLiteral("hello"), qint64{1}, {
+        {QStringLiteral("client_id"), QStringLiteral("v2-mux-client")},
+    });
+    QVERIFY(hello.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(hello.value(QStringLiteral("request_id")).toInteger(), qint64{1});
+    QCOMPARE(hello.value(QStringLiteral("multiplexed_requests")).toBool(), true);
+
+    const QJsonObject subRep = subscriber.requestWithId(QStringLiteral("subscribe"), QStringLiteral("sub-1"), {
+        {QStringLiteral("domains"), QJsonArray{
+            QStringLiteral("playback"), QStringLiteral("queue"), QStringLiteral("artwork"),
+        }},
+    });
+    QVERIFY(subRep.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(subRep.value(QStringLiteral("request_id")).toString(), QStringLiteral("sub-1"));
+
+    // 2. Multiplexed requests: fire deferred library-tracks + artwork-resolve ahead of
+    //    synchronous status + play-pause; verify every reply echoes its request_id and
+    //    synchronous commands are never head-of-line blocked.
+    {
+        client.sendAsyncWithId(QStringLiteral("library-tracks"), qint64{10}, {
+            {QStringLiteral("offset"), 0},
+            {QStringLiteral("limit"), 0},
+        });
+        client.sendAsyncWithId(QStringLiteral("artwork-resolve"), qint64{11}, {
+            {QStringLiteral("source"), QStringLiteral("local")},
+            {QStringLiteral("directory"), fx.album1Dir},
+            {QStringLiteral("size"), 256},
+        });
+        client.sendAsyncWithId(QStringLiteral("status"), qint64{12});
+        client.sendAsyncWithId(QStringLiteral("play-pause"), QStringLiteral("pp-13"));
+        client.flush();
+
+        const QVector<QJsonObject> replies = client.readReplies(4, 10000);
+        QCOMPARE(replies.size(), 4);
+        QHash<QString, QJsonObject> byId;
+        int statusPos = -1;
+        int tracksPos = -1;
+        for (int i = 0; i < replies.size(); ++i) {
+            const QJsonObject &r = replies.at(i);
+            QVERIFY2(r.value(QStringLiteral("ok")).toBool(),
+                     qPrintable(QJsonDocument(r).toJson(QJsonDocument::Compact)));
+            const QJsonValue idVal = r.value(QStringLiteral("request_id"));
+            const QString key = idVal.isString() ? idVal.toString() : QString::number(idVal.toInteger());
+            byId.insert(key, r);
+            if (key == QLatin1String("12")) statusPos = i;
+            if (key == QLatin1String("10")) tracksPos = i;
+        }
+        QVERIFY(byId.contains(QStringLiteral("10")));
+        QVERIFY(byId.contains(QStringLiteral("11")));
+        QVERIFY(byId.contains(QStringLiteral("12")));
+        QVERIFY(byId.contains(QStringLiteral("pp-13")));
+        QVERIFY2(statusPos >= 0 && tracksPos >= 0 && statusPos < tracksPos,
+                 "Expected synchronous status (id=12) to reply ahead of deferred library-tracks (id=10)");
+        // Uncapped library-tracks (limit: 0) returned all 3 seeded tracks.
+        QCOMPARE(byId.value(QStringLiteral("10")).value(QStringLiteral("total_count")).toInt(), 3);
+        QCOMPARE(byId.value(QStringLiteral("10")).value(QStringLiteral("tracks")).toArray().size(), 3);
+        QCOMPARE(byId.value(QStringLiteral("10")).value(QStringLiteral("has_more")).toBool(), false);
+        // Artwork resolve returned ready status + cache_key.
+        QCOMPARE(byId.value(QStringLiteral("11")).value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
+        QVERIFY(!byId.value(QStringLiteral("11")).value(QStringLiteral("cache_key")).toString().isEmpty());
+    }
+
+    // 3. Uncapped limit: 0 on library-artists, library-albums, library-tracks, files-list, history-list, search-query.
+    {
+        const QJsonObject allArtists = client.requestWithId(QStringLiteral("library-artists"), qint64{20}, {
+            {QStringLiteral("limit"), 0},
+        });
+        QVERIFY(allArtists.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(allArtists.value(QStringLiteral("total_count")).toInt(), 2);
+        QCOMPARE(allArtists.value(QStringLiteral("artists")).toArray().size(), 2);
+        QCOMPARE(allArtists.value(QStringLiteral("has_more")).toBool(), false);
+
+        const QJsonObject allAlbums = client.requestWithId(QStringLiteral("library-albums"), qint64{21}, {
+            {QStringLiteral("limit"), 0},
+        });
+        QVERIFY(allAlbums.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(allAlbums.value(QStringLiteral("total_count")).toInt(), 2);
+        QCOMPARE(allAlbums.value(QStringLiteral("albums")).toArray().size(), 2);
+        QCOMPARE(allAlbums.value(QStringLiteral("has_more")).toBool(), false);
+
+        const QJsonObject allFiles = client.requestWithId(QStringLiteral("files-list"), qint64{22}, {
+            {QStringLiteral("mode"), QStringLiteral("system")},
+            {QStringLiteral("directory"), fx.album1Dir},
+            {QStringLiteral("limit"), 0},
+        });
+        QVERIFY(allFiles.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(allFiles.value(QStringLiteral("tracks")).toArray().size(), 2);
+        QCOMPARE(allFiles.value(QStringLiteral("has_more")).toBool(), false);
+
+        const QJsonObject allHistory = client.requestWithId(QStringLiteral("history-list"), qint64{23}, {
+            {QStringLiteral("limit"), 0},
+        });
+        QVERIFY(allHistory.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(allHistory.value(QStringLiteral("rows")).toArray().size(),
+                 allHistory.value(QStringLiteral("total_listens")).toInt());
+        QCOMPARE(allHistory.value(QStringLiteral("has_more")).toBool(), false);
+
+        const QJsonObject allSearch = client.requestWithId(QStringLiteral("search-query"), qint64{24}, {
+            {QStringLiteral("query"), QStringLiteral("artist")},
+            {QStringLiteral("limit"), 0},
+        });
+        QVERIFY(allSearch.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(allSearch.value(QStringLiteral("results")).toArray().size(), 3);
+        QCOMPARE(allSearch.value(QStringLiteral("has_more")).toBool(), false);
+
+        const QJsonObject plCreate = client.requestWithId(QStringLiteral("playlist-create"), qint64{25}, {
+            {QStringLiteral("name"), QStringLiteral("Uncapped List")},
+            {QStringLiteral("paths"), QJsonArray{fx.track1Path, fx.track2Path, fx.track3Path}},
+        });
+        QVERIFY(plCreate.value(QStringLiteral("ok")).toBool());
+        const qint64 plId = plCreate.value(QStringLiteral("id")).toInteger();
+        const QJsonObject allPlTracks = client.requestWithId(QStringLiteral("playlist-tracks"), qint64{26}, {
+            {QStringLiteral("id"), plId},
+            {QStringLiteral("limit"), 0},
+        });
+        QVERIFY(allPlTracks.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(allPlTracks.value(QStringLiteral("total_count")).toInt(), 3);
+        QCOMPARE(allPlTracks.value(QStringLiteral("items")).toArray().size(), 3);
+        QCOMPARE(allPlTracks.value(QStringLiteral("has_more")).toBool(), false);
+
+        QVERIFY(client.requestWithId(QStringLiteral("queue-replace"), qint64{27}, {
+            {QStringLiteral("paths"), QJsonArray{fx.track1Path, fx.track2Path, fx.track3Path}},
+            {QStringLiteral("index"), 0},
+        }).value(QStringLiteral("ok")).toBool());
+        QVERIFY(client.requestWithId(QStringLiteral("queue-snapshot-save-as"), qint64{28}, {
+            {QStringLiteral("name"), QStringLiteral("Uncapped Snap")},
+        }).value(QStringLiteral("ok")).toBool());
+        const QJsonObject snapList = client.requestWithId(QStringLiteral("queue-snapshots-list"), qint64{29});
+        QVERIFY(snapList.value(QStringLiteral("ok")).toBool());
+        const QString snapKey = snapList.value(QStringLiteral("saved")).toArray().at(0).toObject()
+            .value(QStringLiteral("key")).toString();
+        QVERIFY(!snapKey.isEmpty());
+        const QJsonObject allSnapTracks = client.requestWithId(QStringLiteral("queue-snapshot-tracks"), QStringLiteral("snap-0"), {
+            {QStringLiteral("key"), snapKey},
+            {QStringLiteral("limit"), 0},
+        });
+        QVERIFY(allSnapTracks.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(allSnapTracks.value(QStringLiteral("total_count")).toInt(), 3);
+        QCOMPARE(allSnapTracks.value(QStringLiteral("tracks")).toArray().size(), 3);
+        QCOMPARE(allSnapTracks.value(QStringLiteral("has_more")).toBool(), false);
+    }
+
+    // 4. Pin #8: artwork-resolve status (ready, definitive_missing, transient_missing),
+    //    force_check: true, artwork domain events, and artwork-cache-clear.
+    {
+        subscriber.clearEvents();
+
+        // Existing directory without cover -> definitive_missing (and cached negatively).
+        const QJsonObject defMiss = client.requestWithId(QStringLiteral("artwork-resolve"), qint64{30}, {
+            {QStringLiteral("source"), QStringLiteral("local")},
+            {QStringLiteral("directory"), fx.album2Dir},
+            {QStringLiteral("size"), 200},
+        });
+        QVERIFY(defMiss.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(defMiss.value(QStringLiteral("hit")).toBool(), false);
+        QCOMPARE(defMiss.value(QStringLiteral("status")).toString(), QStringLiteral("definitive_missing"));
+
+        // Nonexistent directory -> transient_missing.
+        const QJsonObject transLocal = client.requestWithId(QStringLiteral("artwork-resolve"), qint64{31}, {
+            {QStringLiteral("source"), QStringLiteral("local")},
+            {QStringLiteral("directory"), fx.tempDir.filePath(QStringLiteral("does-not-exist-yet"))},
+            {QStringLiteral("size"), 200},
+        });
+        QVERIFY(transLocal.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(transLocal.value(QStringLiteral("hit")).toBool(), false);
+        QCOMPARE(transLocal.value(QStringLiteral("status")).toString(), QStringLiteral("transient_missing"));
+
+        // Unavailable extension -> transient_missing; missing ref -> definitive_missing.
+        const QJsonObject transExt = client.requestWithId(QStringLiteral("artwork-resolve"), qint64{32}, {
+            {QStringLiteral("source"), QStringLiteral("extension")},
+            {QStringLiteral("extension_id"), QStringLiteral("org.example.unavailable")},
+            {QStringLiteral("artwork_ref"), QStringLiteral("thumb-1")},
+            {QStringLiteral("size"), 256},
+        });
+        QVERIFY(transExt.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(transExt.value(QStringLiteral("hit")).toBool(), false);
+        QCOMPARE(transExt.value(QStringLiteral("status")).toString(), QStringLiteral("transient_missing"));
+
+        const QJsonObject defExt = client.requestWithId(QStringLiteral("artwork-resolve"), qint64{33}, {
+            {QStringLiteral("source"), QStringLiteral("extension")},
+            {QStringLiteral("extension_id"), QStringLiteral("org.example.unavailable")},
+            {QStringLiteral("artwork_ref"), QString{}},
+        });
+        QVERIFY(defExt.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(defExt.value(QStringLiteral("hit")).toBool(), false);
+        QCOMPARE(defExt.value(QStringLiteral("status")).toString(), QStringLiteral("definitive_missing"));
+
+        // Add cover.png to album2Dir: cached miss without force_check, then force_check: true discovers it!
+        QVERIFY(writeSolidPng(QDir(fx.album2Dir).filePath(QStringLiteral("cover.png")), 160, 160, 200, 60, 40));
+
+        const QJsonObject cachedMiss = client.requestWithId(QStringLiteral("artwork-resolve"), qint64{34}, {
+            {QStringLiteral("source"), QStringLiteral("local")},
+            {QStringLiteral("directory"), fx.album2Dir},
+            {QStringLiteral("size"), 200},
+            {QStringLiteral("force_check"), false},
+        });
+        QVERIFY(cachedMiss.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(cachedMiss.value(QStringLiteral("hit")).toBool(), false);
+        QCOMPARE(cachedMiss.value(QStringLiteral("status")).toString(), QStringLiteral("definitive_missing"));
+
+        const QJsonObject forcedHit = client.requestWithId(QStringLiteral("artwork-resolve"), qint64{35}, {
+            {QStringLiteral("source"), QStringLiteral("local")},
+            {QStringLiteral("directory"), fx.album2Dir},
+            {QStringLiteral("size"), 200},
+            {QStringLiteral("force_check"), true},
+        });
+        QVERIFY(forcedHit.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(forcedHit.value(QStringLiteral("hit")).toBool(), true);
+        QCOMPARE(forcedHit.value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
+        const QString forcedKey = forcedHit.value(QStringLiteral("cache_key")).toString();
+        const QString forcedPath = forcedHit.value(QStringLiteral("path")).toString();
+        QVERIFY(!forcedKey.isEmpty());
+        QVERIFY(QFileInfo::exists(forcedPath));
+
+        QVERIFY2(subscriber.waitForEvent([&](const QJsonObject &ev) {
+            return ev.value(QStringLiteral("domain")) == QLatin1String("artwork")
+                && ev.value(QStringLiteral("cache_key")).toString() == forcedKey
+                && ev.value(QStringLiteral("invalidated")).toBool(true) == false;
+        }, 5000), "Expected artwork_updated domain event on newly materialized cover");
+
+        subscriber.clearEvents();
+        const QJsonObject cleared = client.requestWithId(QStringLiteral("artwork-cache-clear"), qint64{36});
+        QVERIFY(cleared.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(cleared.value(QStringLiteral("cleared")).toBool(), true);
+        QVERIFY2(subscriber.waitForEvent([](const QJsonObject &ev) {
+            return ev.value(QStringLiteral("domain")) == QLatin1String("artwork")
+                && ev.value(QStringLiteral("invalidated")).toBool() == true;
+        }, 5000), "Expected artwork invalidation domain event on artwork-cache-clear");
+    }
+
+    // 5. Pin #6: Natural track advance & repeat-all wrap-around emit playback covering
+    //    deltas carrying the NEW track's title, path, duration, and artwork_key immediately.
+    {
+        QVERIFY(client.requestWithId(QStringLiteral("repeat"), qint64{40}, {
+            {QStringLiteral("mode"), QStringLiteral("all")},
+        }).value(QStringLiteral("ok")).toBool());
+
+        subscriber.clearEvents();
+        const QJsonObject repQueue = client.requestWithId(QStringLiteral("queue-replace"), qint64{41}, {
+            {QStringLiteral("paths"), QJsonArray{fx.track1Path, fx.track3Path}},
+            {QStringLiteral("index"), 0},
+        });
+        QVERIFY2(repQueue.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(repQueue).toJson(QJsonDocument::Compact)));
+        const QJsonObject repPlay = client.requestWithId(QStringLiteral("queue-jump"), qint64{42}, {
+            {QStringLiteral("index"), 0},
+        });
+        QVERIFY2(repPlay.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(repPlay).toJson(QJsonDocument::Compact)));
+        const QString artKey1 = repPlay.value(QStringLiteral("status")).toObject()
+            .value(QStringLiteral("artwork_key")).toString();
+        QVERIFY(!artKey1.isEmpty());
+
+        // Wait for natural track advance from track1 ("Café Sunrise") -> track3 ("Neon Drift").
+        QString artKey3;
+        QVERIFY2(subscriber.waitForEvent([&](const QJsonObject &ev) {
+            if (ev.value(QStringLiteral("domain")) != QLatin1String("playback")) return false;
+            const QJsonArray keys = ev.value(QStringLiteral("changed_keys")).toArray();
+            if (!keys.contains(QStringLiteral("current_track"))) return false;
+            const QJsonObject st = ev.value(QStringLiteral("status")).toObject();
+            const QJsonObject tr = st.value(QStringLiteral("track")).toObject();
+            const QJsonObject fi = st.value(QStringLiteral("file")).toObject();
+            const QString ak = st.value(QStringLiteral("artwork_key")).toString();
+            const qint64 durMs = st.value(QStringLiteral("timebase")).toObject()
+                .value(QStringLiteral("duration_ms")).toInteger(0);
+            if (tr.value(QStringLiteral("title")).toString() == QStringLiteral("Neon Drift")
+                && fi.value(QStringLiteral("path")).toString() == fx.track3Path
+                && durMs > 0
+                && !ak.isEmpty() && ak != artKey1) {
+                artKey3 = ak;
+                return true;
+            }
+            return false;
+        }, 8000), "Expected playback covering delta for natural advance to Track 2 (Neon Drift)");
+
+        // Wait for repeat-all wrap-around back from track3 ("Neon Drift") -> track1 ("Café Sunrise").
+        subscriber.clearEvents();
+        QVERIFY2(subscriber.waitForEvent([&](const QJsonObject &ev) {
+            if (ev.value(QStringLiteral("domain")) != QLatin1String("playback")) return false;
+            const QJsonArray keys = ev.value(QStringLiteral("changed_keys")).toArray();
+            if (!keys.contains(QStringLiteral("current_track"))) return false;
+            const QJsonObject st = ev.value(QStringLiteral("status")).toObject();
+            const QJsonObject tr = st.value(QStringLiteral("track")).toObject();
+            const QJsonObject fi = st.value(QStringLiteral("file")).toObject();
+            const QString ak = st.value(QStringLiteral("artwork_key")).toString();
+            const qint64 durMs = st.value(QStringLiteral("timebase")).toObject()
+                .value(QStringLiteral("duration_ms")).toInteger(0);
+            return tr.value(QStringLiteral("title")).toString() == QStringLiteral("Café Sunrise")
+                && fi.value(QStringLiteral("path")).toString() == fx.track1Path
+                && durMs > 0
+                && ak == artKey1 && ak != artKey3;
+        }, 8000), "Expected playback covering delta for repeat-all wrap-around back to Track 1 (Café Sunrise)");
+    }
+
+    const QJsonObject shutdownRep = client.requestWithId(QStringLiteral("runtime-shutdown"), qint64{99}, {
+        {QStringLiteral("wait"), true},
+    });
+    QVERIFY(shutdownRep.value(QStringLiteral("ok")).toBool());
+    QVERIFY(shutdownRep.value(QStringLiteral("clean")).toBool());
+    client.close();
+    subscriber.close();
 }
 
 void RuntimeIpcV2Test::extensionStatusJsonSerializesDestinations()

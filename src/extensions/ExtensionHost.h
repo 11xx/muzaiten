@@ -122,15 +122,24 @@ public:
     Async::RequestId requestArtwork(QObject &owner, const ExtensionCatalogue::Session &session,
                                     const ExtensionCatalogue::Artwork &artwork, ExtensionArtwork::Reply done);
     // Deterministic disk cache key for an extension track thumbnail when sha256 is known.
-    std::optional<ExtensionArtwork::CacheKey> trackThumbnailCacheKey(const QString &extensionId,
-                                                                     const QString &connectionId,
-                                                                     const QString &artworkRef,
-                                                                     const QString &sha256Hex) const;
+    std::optional<ExtensionArtwork::CacheKey> trackThumbnailCacheKey(
+        const QString &extensionId, const QString &connectionId,
+        const QString &artworkRef, const QString &sha256Hex,
+        ExtensionArtwork::Size size = ExtensionArtwork::Size::Header) const;
     // Lightweight sandboxed thumbnail fetch for queued/displayed extension tracks (returns RGBA8888 bytes, side px, and optional cache admission key).
-    Async::RequestId requestTrackThumbnail(const QString &extensionId, const QString &connectionId,
-                                           const QString &artworkRef,
-                                           std::function<void(QByteArray, int, std::optional<ExtensionArtwork::CacheKey>)> done,
-                                           const QString &sha256Hex = {});
+    Async::RequestId requestTrackThumbnail(
+        const QString &extensionId, const QString &connectionId,
+        const QString &artworkRef,
+        std::function<void(QByteArray, int, std::optional<ExtensionArtwork::CacheKey>)> done,
+        const QString &sha256Hex = {},
+        ExtensionArtwork::Size size = ExtensionArtwork::Size::Header);
+    // Size-aware thumbnail fetch that also reports the failure error code when empty.
+    Async::RequestId requestTrackThumbnailDetailed(
+        const QString &extensionId, const QString &connectionId,
+        const QString &artworkRef,
+        std::function<void(QByteArray, int, std::optional<ExtensionArtwork::CacheKey>, QString)> done,
+        const QString &sha256Hex = {},
+        ExtensionArtwork::Size size = ExtensionArtwork::Size::Header);
     void closeCatalogue(QObject &owner);
     void openCatalogueRoute(QUuid route, quint64 serial, QString extension, QString destination);
     void queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query,
