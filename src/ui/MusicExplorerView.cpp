@@ -5,6 +5,7 @@
 #include "core/HumanQuantity.h"
 #include "core/TrackDisplay.h"
 #include "scanner/ArtworkCache.h"
+#include "ui/ArtworkImageQt.h"
 #include "scanner/ArtworkSizing.h"
 #include "ui/AlbumArtFallback.h"
 #include "ui/OverlayScrollBar.h"
@@ -512,15 +513,16 @@ void MusicExplorerView::setArtworkCache(ArtworkCache *cache)
         m_inlineTrackTable->setArtworkCache(cache);
     }
     if (m_artworkCache != nullptr) {
-        connect(m_artworkCache, &ArtworkCache::artworkReady, this, [this](const QString &token, const QImage &image, quint64 generation) {
+        connect(m_artworkCache, &ArtworkCache::artworkReady, this, [this](const QString &token, const ArtworkImage &image, quint64 generation) {
             if (generation != quint64(m_artworkGeneration) || !token.startsWith(QStringLiteral("musicExplorer:"))) return;
             bool ok = false;
             const int row = token.mid(QStringLiteral("musicExplorer:").size()).toInt(&ok) - kAlbumBatchTokenBase;
             if (!ok || row < 0 || row >= m_albums.size()) return;
+            const QImage qimage = artworkImageToQImage(image);
             const QString title = m_albums.at(row).selectionKey();
-            recordArtworkImage(title, image);
+            recordArtworkImage(title, qimage);
             if (row < m_cards.size() && m_cards.at(row) != nullptr) {
-                m_cards.at(row)->setArtwork(image);
+                m_cards.at(row)->setArtwork(qimage);
             }
             if (row == m_expandedAlbumRow && m_expandedPanel != nullptr) {
                 refreshExpandedPanelBackdrop();

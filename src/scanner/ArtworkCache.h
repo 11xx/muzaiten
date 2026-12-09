@@ -1,7 +1,7 @@
 #pragma once
 
+#include <QByteArray>
 #include <QHash>
-#include <QImage>
 #include <QList>
 #include <QObject>
 #include <QPointer>
@@ -12,6 +12,7 @@
 
 #include <QtTypes>
 
+#include "scanner/ArtworkImage.h"
 #include "scanner/ArtworkSizing.h"
 
 #include <algorithm>
@@ -96,8 +97,14 @@ public:
     // Replies carry back token+generation.
     void requestArtwork(const QString &token, const QString &directory, const QString &filePath, int pixelSize,
                         quint64 generation);
+    // Thread-safe. Same resolution pipeline as requestArtwork, returning the
+    // encoded PNG bytes directly so cache hits avoid decoding and re-encoding.
+    void requestArtworkPng(const QString &token, const QString &directory, const QString &filePath, int pixelSize,
+                           quint64 generation);
     void lookupExtensionRendition(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key);
-    void storeExtensionRendition(const ExtensionArtwork::CacheKey &key, const QImage &image);
+    void lookupExtensionRenditionPng(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key);
+    void storeExtensionRendition(const ExtensionArtwork::CacheKey &key, const ArtworkImage &image);
+    void storeExtensionRenditionRgba(const ExtensionArtwork::CacheKey &key, int side, const QByteArray &rgba);
 
     Q_INVOKABLE void reportStatus();
     // Returns retained database pages to the allocator.
@@ -109,9 +116,12 @@ public:
 signals:
     void stopped();
     void cacheUnavailable(QString path, QString error);
-    void artworkReady(QString token, QImage image, quint64 generation);
+    void artworkReady(QString token, ArtworkImage image, quint64 generation);
     void artworkMissing(QString token, quint64 generation);
-    void extensionRenditionReady(QUuid route, quint64 token, QImage image);
+    void artworkPngReady(QString token, QString cacheKey, int width, int height, QByteArray png, quint64 generation);
+    void artworkPngMissing(QString token, quint64 generation);
+    void extensionRenditionReady(QUuid route, quint64 token, ArtworkImage image);
+    void extensionRenditionPngReady(QUuid route, quint64 token, QString cacheKey, int width, int height, QByteArray png);
     void usageChanged(ArtworkCacheUsage usage);
 
 private slots:
@@ -119,10 +129,19 @@ private slots:
     void shutdown();
     void handleRequest(const QString &token, const QString &directory, const QString &filePath, int pixelSize,
                        quint64 generation);
+    void handleRequestPng(const QString &token, const QString &directory, const QString &filePath, int pixelSize,
+                          quint64 generation);
 
 private:
-    QImage lookupBlob(const QString &cacheKey);
-    void storeBlob(const QString &cacheKey, int source, const QImage &image, const QByteArray &png);
+    struct CachedBlob {
+        int width = 0;
+        int height = 0;
+        QByteArray png;
+    };
+
+    std::optional<CachedBlob> lookupBlobPng(const QString &cacheKey);
+    ArtworkImage lookupBlob(const QString &cacheKey);
+    void storeBlob(const QString &cacheKey, int source, int width, int height, const QByteArray &png);
     // Deletes least recently used entries other than protectedKey, at most
     // maxVictims, until rows and bytes (the totals the caller is about to
     // commit) fit the limits. Returns false with *error on a database error;
@@ -194,7 +213,8 @@ private:
     struct PendingAdmission {
         QString key;
         int source = 0;
-        QImage image;
+        int width = 0;
+        int height = 0;
         QByteArray png;
     };
     QList<PendingAdmission> m_pendingAdmissions;
@@ -215,8 +235,12 @@ public:
     void requestUsage();
     void requestArtwork(const QString &token, const QString &directory, const QString &filePath,
                         int pixelSize, quint64 generation);
+    void requestArtworkPng(const QString &token, const QString &directory, const QString &filePath,
+                           int pixelSize, quint64 generation);
     void lookupExtensionRendition(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key);
-    void storeExtensionRendition(const ExtensionArtwork::CacheKey &key, const QImage &image);
+    void lookupExtensionRenditionPng(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key);
+    void storeExtensionRendition(const ExtensionArtwork::CacheKey &key, const ArtworkImage &image);
+    void storeExtensionRenditionRgba(const ExtensionArtwork::CacheKey &key, int side, const QByteArray &rgba);
     Q_INVOKABLE void reportStatus();
     // Asks the worker to return retained pages to the allocator.
     Q_INVOKABLE void releaseCacheMemory();
@@ -224,9 +248,12 @@ public:
 signals:
     void stopped();
     void cacheUnavailable(QString path, QString error);
-    void artworkReady(QString token, QImage image, quint64 generation);
+    void artworkReady(QString token, ArtworkImage image, quint64 generation);
     void artworkMissing(QString token, quint64 generation);
-    void extensionRenditionReady(QUuid route, quint64 token, QImage image);
+    void artworkPngReady(QString token, QString cacheKey, int width, int height, QByteArray png, quint64 generation);
+    void artworkPngMissing(QString token, quint64 generation);
+    void extensionRenditionReady(QUuid route, quint64 token, ArtworkImage image);
+    void extensionRenditionPngReady(QUuid route, quint64 token, QString cacheKey, int width, int height, QByteArray png);
     void usageChanged(ArtworkCacheUsage usage);
 private:
     void attach(ArtworkCacheWorker *worker);

@@ -6,6 +6,7 @@
 #include "core/Track.h"
 #include "core/TrackDisplay.h"
 #include "scanner/ArtworkCache.h"
+#include "ui/ArtworkImageQt.h"
 #include "ui/DenseTableDelegate.h"
 #include "ui/ExtensionCoverRegistry.h"
 #include "ui/HeaderLabelStyle.h"
@@ -950,7 +951,7 @@ QPixmap TrackTable::coverForRow(int row, const Track &track)
     return {};
 }
 
-void TrackTable::onArtworkReady(const QString &token, const QImage &image, quint64 generation)
+void TrackTable::onArtworkReady(const QString &token, const ArtworkImage &image, quint64 generation)
 {
     if (generation != m_artGeneration) return;
     m_pendingArtTokens.remove(token);
@@ -960,7 +961,7 @@ void TrackTable::onArtworkReady(const QString &token, const QImage &image, quint
         return;
     }
     if (m_localCoverCache.size() >= 600) m_localCoverCache.clear();
-    m_localCoverCache.insert(token, QPixmap::fromImage(image));
+    m_localCoverCache.insert(token, QPixmap::fromImage(artworkImageToQImage(image)));
     if (auto *trackModel = static_cast<TrackTableModel *>(model())) {
         trackModel->notifyCoverRows(rows);
     }

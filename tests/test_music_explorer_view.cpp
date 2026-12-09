@@ -1,5 +1,6 @@
 #include "ui/MusicExplorerView.h"
 #include "scanner/ArtworkCache.h"
+#include "ui/ArtworkImageQt.h"
 
 #include <QApplication>
 #include <QHeaderView>
@@ -643,14 +644,15 @@ void MusicExplorerViewTest::displayAlbumRatingsSortToolTipsAndPreserveExpansion(
     const quint64 oldGeneration = static_cast<quint64>(view.artworkGenerationForTests());
     QImage cover(32, 32, QImage::Format_RGB32);
     cover.fill(QColor(220, 40, 40));
-    emit cache.artworkReady(QStringLiteral("musicExplorer:10000"), cover, oldGeneration);
+    const ArtworkImage artworkCover = qImageToArtworkImage(cover);
+    emit cache.artworkReady(QStringLiteral("musicExplorer:10000"), artworkCover, oldGeneration);
     QVERIFY(!view.cardArtworkForTests(0).isNull());
 
     albums[0].representativeDir = QStringLiteral("/music/without-art");
     view.setAlbums(albums);
     QVERIFY(view.cardArtworkForTests(0).isNull());
     QVERIFY(static_cast<quint64>(view.artworkGenerationForTests()) > oldGeneration);
-    emit cache.artworkReady(QStringLiteral("musicExplorer:10000"), cover, oldGeneration);
+    emit cache.artworkReady(QStringLiteral("musicExplorer:10000"), artworkCover, oldGeneration);
     QVERIFY(view.cardArtworkForTests(0).isNull());
     view.setArtworkCache(nullptr);
 }

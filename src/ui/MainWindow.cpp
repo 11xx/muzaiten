@@ -40,6 +40,7 @@
 #include "mpd/MpdConfig.h"
 #include "mpris/MprisService.h"
 #include "scanner/ArtworkCache.h"
+#include "ui/ArtworkImageQt.h"
 #include "scanner/ArtworkSizing.h"
 #include "ui/ArtworkCacheDialog.h"
 #include "scanner/RatingTagSyncWorker.h"
@@ -861,7 +862,9 @@ void MainWindow::attachRuntime(LibraryReader *reader, LibraryWriter *writer,
             || cover.rgba.size() != side * side * 4) return;
         const auto image = QImage(reinterpret_cast<const uchar *>(cover.rgba.constData()), side, side,
                                   QImage::Format_RGBA8888).copy();
-        if (m_artworkCache && cover.admission) m_artworkCache->storeExtensionRendition(*cover.admission, image);
+        if (m_artworkCache && cover.admission) {
+            m_artworkCache->storeExtensionRenditionRgba(*cover.admission, side, cover.rgba);
+        }
         const Track cur = m_player->currentTrack();
         const auto routing = m_core->serviceRouting();
         const auto route = routing->routeTrack(cur);
@@ -870,7 +873,7 @@ void MainWindow::attachRuntime(LibraryReader *reader, LibraryWriter *writer,
             ExtensionCoverRegistry::instance().remember(cur.path, route.extensionId, cur.extensionArtworkRef,
                 QPixmap::fromImage(image), cur.extensionAlbumKey, cover.connectionId);
         }
-        onArtworkReady(QStringLiteral("current"), image, m_currentArtGeneration);
+        applyCurrentArtwork(image);
     });
     connect(m_artworkCache, &ArtworkCache::usageChanged, this, [this](const ArtworkCacheUsage &usage) {
         m_artworkUsage = usage;
@@ -1975,22 +1978,28 @@ void MainWindow::removeMissingTracks()
     });
 }
 
-void MainWindow::onArtworkReady(const QString &token, const QImage &image, quint64 generation)
+void MainWindow::applyCurrentArtwork(const QImage &image)
+{
+    if (image.isNull()) return;
+    m_rightSidebar->setAlbumArt(image);
+    m_playerBar->setAlbumArt(image);
+    const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    if (!cacheDir.isEmpty()) {
+        QDir().mkpath(cacheDir);
+        const QString coverPath = cacheDir + QStringLiteral("/now-playing-cover.png");
+        if (image.scaled(512, 512, Qt::KeepAspectRatio, Qt::SmoothTransformation).save(coverPath, "PNG")) {
+            const QUrl coverUrl = QUrl::fromLocalFile(coverPath);
+            m_core->post([coverUrl](AppCore &core) {
+                if (core.mpris()) core.mpris()->setArtworkUrl(coverUrl);
+            });
+        }
+    }
+}
+
+void MainWindow::onArtworkReady(const QString &token, const ArtworkImage &image, quint64 generation)
 {
     if (token == QStringLiteral("current") && generation == m_currentArtGeneration && !image.isNull()) {
-        m_rightSidebar->setAlbumArt(image);
-        m_playerBar->setAlbumArt(image);
-        const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
-        if (!cacheDir.isEmpty()) {
-            QDir().mkpath(cacheDir);
-            const QString coverPath = cacheDir + QStringLiteral("/now-playing-cover.png");
-            if (image.scaled(512, 512, Qt::KeepAspectRatio, Qt::SmoothTransformation).save(coverPath, "PNG")) {
-                const QUrl coverUrl = QUrl::fromLocalFile(coverPath);
-                m_core->post([coverUrl](AppCore &core) {
-                    if (core.mpris()) core.mpris()->setArtworkUrl(coverUrl);
-                });
-            }
-        }
+        applyCurrentArtwork(artworkImageToQImage(image));
     }
 }
 
@@ -5144,7 +5153,7 @@ void MainWindow::fetchExtensionTrackThumbnail(const Track &track, std::function<
                                            side, side, QImage::Format_RGBA8888).copy();
                         }
                         if (!image.isNull() && guard->m_artworkCache && admission) {
-                            guard->m_artworkCache->storeExtensionRendition(*admission, image);
+                            guard->m_artworkCache->storeExtensionRenditionRgba(*admission, side, rgba);
                         }
                         done(std::move(image));
                     }, Qt::QueuedConnection);
@@ -5156,7 +5165,7 @@ void MainWindow::fetchExtensionTrackThumbnail(const Track &track, std::function<
     requestExtensionTrackThumbnailFromHost(extId, connId, artRef, sha256, std::move(done));
 }
 
-void MainWindow::onExtensionThumbCacheReady(QUuid route, quint64 token, QImage cached)
+void MainWindow::onExtensionThumbCacheReady(QUuid route, quint64 token, ArtworkImage cached)
 {
     if (route != m_thumbCacheRoute) return;
     const auto it = m_pendingThumbLookups.find(token);
@@ -5165,7 +5174,7 @@ void MainWindow::onExtensionThumbCacheReady(QUuid route, quint64 token, QImage c
     m_pendingThumbLookups.erase(it);
     if (!pending.done) return;
     if (!cached.isNull()) {
-        pending.done(std::move(cached));
+        pending.done(artworkImageToQImage(cached));
         return;
     }
     requestExtensionTrackThumbnailFromHost(pending.extId, pending.connId, pending.artRef, pending.sha256,
@@ -5196,7 +5205,7 @@ void MainWindow::requestExtensionTrackThumbnailFromHost(const QString &extId, co
                                        side, side, QImage::Format_RGBA8888).copy();
                     }
                     if (!image.isNull() && guard->m_artworkCache && admission) {
-                        guard->m_artworkCache->storeExtensionRendition(*admission, image);
+                        guard->m_artworkCache->storeExtensionRenditionRgba(*admission, side, rgba);
                     }
                     done(std::move(image));
                 }, Qt::QueuedConnection);
@@ -8098,15 +8107,13 @@ void MainWindow::updateServiceAlbumArt()
         sendServiceAlbumArt(offer.handle, generation);
 }
 
-void MainWindow::sendServiceAlbumArt(QUuid handle, quint64 generation, QImage cached)
+void MainWindow::sendServiceAlbumArt(QUuid handle, quint64 generation, ArtworkImage cached)
 {
     const auto &offer = m_core->snapshot().playbackArtwork;
     if (handle != m_serviceArtHandle || handle != offer.handle || generation != m_currentArtGeneration) return;
     std::optional<ExtensionArtwork::CachedRendition> rendition;
     if (!cached.isNull() && offer.key) {
-        const auto image = std::move(cached).convertToFormat(QImage::Format_RGBA8888);
-        rendition.emplace(ExtensionArtwork::CachedRendition{*offer.key,
-            QByteArray(reinterpret_cast<const char *>(image.constBits()), image.sizeInBytes())});
+        rendition.emplace(ExtensionArtwork::CachedRendition{*offer.key, cached.toRgba8888()});
     }
     m_core->requestPlaybackArtwork(handle, std::move(rendition));
 }

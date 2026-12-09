@@ -4,6 +4,7 @@
 #include "core/MusicSort.h"
 #include "core/TrackDisplay.h"
 #include "scanner/ArtworkCache.h"
+#include "ui/ArtworkImageQt.h"
 #include "scanner/ArtworkSizing.h"
 #include "ui/AlbumArtFallback.h"
 #include "ui/AlbumGridDelegate.h"
@@ -1637,7 +1638,7 @@ void AlbumGrid::reloadArtwork()
     }
 }
 
-void AlbumGrid::onArtworkReady(const QString &token, const QImage &image, quint64 generation)
+void AlbumGrid::onArtworkReady(const QString &token, const ArtworkImage &image, quint64 generation)
 {
     if (image.isNull() || generation != static_cast<quint64>(m_artworkGeneration)) {
         return;
@@ -1654,9 +1655,10 @@ void AlbumGrid::onArtworkReady(const QString &token, const QImage &image, quint6
     m_requestedArtworkRows.remove(row);
     QStandardItem *item = itemModel->item(row);
     if (item != nullptr && item->data(ArtworkGenerationRole).toInt() == m_artworkGeneration) {
-        const QPixmap pixmap = QPixmap::fromImage(image);
+        const QImage qimage = artworkImageToQImage(image);
+        const QPixmap pixmap = QPixmap::fromImage(qimage);
         const qint64 bytes = std::max<qint64>(
-            static_cast<qint64>(image.sizeInBytes()),
+            static_cast<qint64>(qimage.sizeInBytes()),
             static_cast<qint64>(pixmap.width()) * pixmap.height() * 4);
         item->setIcon(QIcon(pixmap));
         if (const auto existing = m_residentArtwork.find(row); existing != m_residentArtwork.end()) {

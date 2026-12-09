@@ -12,6 +12,7 @@
 #include <list>
 
 class ArtworkCache;
+struct ArtworkImage;
 class QEvent;
 class QImage;
 class QMouseEvent;
@@ -133,7 +134,7 @@ private:
     void populateItemFromAlbum(class QStandardItem *item, const Album &album);
     void appendNextAlbumBatch();
     void loadNextAlbumArtwork();
-    void onArtworkReady(const QString &token, const QImage &image, quint64 generation);
+    void onArtworkReady(const QString &token, const ArtworkImage &image, quint64 generation);
     void onArtworkMissing(const QString &token, quint64 generation);
     void clearItemLoading(int row);
     struct ResidentArtwork {

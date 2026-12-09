@@ -4444,7 +4444,7 @@ void ExtensionCatalogueView::loadCovers()
     }
 }
 
-void ExtensionCatalogueView::sendCover(QUuid route, quint64 token, QImage cached)
+void ExtensionCatalogueView::sendCover(QUuid route, quint64 token, ArtworkImage cached)
 {
     using namespace ExtensionArtwork;
     const auto job = m_coverJobs.constFind(token);
@@ -4458,9 +4458,7 @@ void ExtensionCatalogueView::sendCover(QUuid route, quint64 token, QImage cached
     const auto &cover = surface.covers.at(job->index);
     RouteRequest request{m_route, cover.descriptor.handle, surface.serial, token, job->detail, cover.size, {}};
     if (!cached.isNull() && job->cacheKey) {
-        const auto image = std::move(cached).convertToFormat(QImage::Format_RGBA8888);
-        request.cached.emplace(CachedRendition{*job->cacheKey,
-            QByteArray(reinterpret_cast<const char *>(image.constBits()), image.sizeInBytes())});
+        request.cached.emplace(CachedRendition{*job->cacheKey, cached.toRgba8888()});
     }
     m_client->requestCatalogueArtwork(std::move(request));
 }
@@ -4497,7 +4495,7 @@ void ExtensionCatalogueView::acceptCover(ExtensionArtwork::RouteImage update)
     const int side = static_cast<int>(cover.size);
     if (update.rgba.size() != side * side * 4) return;
     auto image = QImage(reinterpret_cast<const uchar *>(update.rgba.constData()), side, side, QImage::Format_RGBA8888).copy();
-    if (m_cache && update.admission) m_cache->storeExtensionRendition(*update.admission, image);
+    if (m_cache && update.admission) m_cache->storeExtensionRenditionRgba(*update.admission, side, update.rgba);
     const QPixmap pm = QPixmap::fromImage(std::move(image));
     if (!completed.detail && !pm.isNull() && !cover.descriptor.handle.isNull()) {
         m_pageResolvedCovers.insert({cover.descriptor.handle, static_cast<int>(cover.size)}, pm);

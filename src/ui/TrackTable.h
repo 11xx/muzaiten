@@ -19,6 +19,7 @@
 #include "ui/TrackTableRowStyle.h"
 
 class ArtworkCache;
+struct ArtworkImage;
 class QEvent;
 class QMenu;
 class QMouseEvent;
@@ -120,7 +121,7 @@ private:
     void updateHoverFromCursor();
     std::shared_ptr<const ServiceRoutingTable> m_serviceRouting;
     QPixmap coverForRow(int row, const Track &track);
-    void onArtworkReady(const QString &token, const QImage &image, quint64 generation);
+    void onArtworkReady(const QString &token, const ArtworkImage &image, quint64 generation);
     void onArtworkMissing(const QString &token, quint64 generation);
     void onExtensionCoverStored(const QString &mediaPath, const QString &refKey, const QString &albumKey);
 

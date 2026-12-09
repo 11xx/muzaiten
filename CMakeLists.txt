@@ -44,6 +44,10 @@ find_package(Qt6 6.11 REQUIRED COMPONENTS Concurrent Core DBus Gui Multimedia Ne
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
 find_package(PkgConfig REQUIRED)
+pkg_check_modules(WEBP IMPORTED_TARGET libwebp)
+pkg_check_modules(JXL IMPORTED_TARGET libjxl)
+pkg_check_modules(TIFF IMPORTED_TARGET libtiff-4)
+find_package(GIF)
 
 pkg_check_modules(TAGLIB REQUIRED IMPORTED_TARGET taglib)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
@@ -197,6 +201,24 @@ string(CONCAT MUZAITEN_TOOLCHAIN_ID
     "-GLib${GSTREAMER_glib-2.0_VERSION}"
     "-GObject${GSTREAMER_gobject-2.0_VERSION}"
     "-Allocator${MUZAITEN_ACTIVE_ALLOCATOR}")
+if(PNG_VERSION_STRING)
+    string(APPEND MUZAITEN_TOOLCHAIN_ID "-PNG${PNG_VERSION_STRING}")
+endif()
+if(JPEG_VERSION)
+    string(APPEND MUZAITEN_TOOLCHAIN_ID "-JPEG${JPEG_VERSION}")
+endif()
+if(WEBP_FOUND)
+    string(APPEND MUZAITEN_TOOLCHAIN_ID "-WebP${WEBP_VERSION}")
+endif()
+if(JXL_FOUND)
+    string(APPEND MUZAITEN_TOOLCHAIN_ID "-JXL${JXL_VERSION}")
+endif()
+if(TIFF_FOUND)
+    string(APPEND MUZAITEN_TOOLCHAIN_ID "-TIFF${TIFF_VERSION}")
+endif()
+if(GIF_FOUND)
+    string(APPEND MUZAITEN_TOOLCHAIN_ID "-GIF${GIF_VERSION}")
+endif()
 set(MUZAITEN_TOOLCHAIN_MARKER "${CMAKE_BINARY_DIR}/toolchain-changed.stamp")
 if(DEFINED CACHE{MUZAITEN_TOOLCHAIN_CONFIGURED}
    AND NOT "$CACHE{MUZAITEN_TOOLCHAIN_CONFIGURED}" STREQUAL "${MUZAITEN_TOOLCHAIN_ID}")
@@ -298,6 +320,7 @@ set(MUZAITEN_SOURCES
     src/scanner/PathMetadataGuesser.cpp
     src/scanner/ScanPipeline.cpp
     src/scanner/ArtworkCache.cpp
+    src/scanner/ArtworkCodec.cpp
     src/scanner/LibraryScanner.cpp
     src/scanner/RatingTagSyncWorker.cpp
     src/scanner/TagRating.cpp
@@ -490,6 +513,8 @@ set(MUZAITEN_HEADERS
     src/reco/WeightLearner.h
     src/reco/WeightLearnerData.h
     src/scanner/ArtworkCache.h
+    src/scanner/ArtworkCodec.h
+    src/scanner/ArtworkImage.h
     src/scanner/ArtworkSizing.h
     src/scanner/DirectoryWalker.h
     src/scanner/LibraryScanner.h
@@ -564,6 +589,7 @@ set(MUZAITEN_HEADERS
     src/ui/PlaybackProfileDialog.h
     src/ui/PlaybackResumeDialog.h
     src/ui/ArtworkCacheDialog.h
+    src/ui/ArtworkImageQt.h
     src/ui/StopAfterDialog.h
     src/ui/PlayerBar.h
     src/ui/RadioCustomizationDialog.h
@@ -961,7 +987,10 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/extensions/ObservationLookup.cpp
 )
 
-set(MUZAITEN_ARTWORK_SOURCES src/scanner/ArtworkCache.cpp)
+set(MUZAITEN_ARTWORK_SOURCES
+    src/scanner/ArtworkCache.cpp
+    src/scanner/ArtworkCodec.cpp
+)
 set(MUZAITEN_APPLICATION_SOURCES
     src/app/DesktopControl.cpp
     src/app/DemoScreens.cpp
@@ -1219,24 +1248,6 @@ target_link_libraries(muzaiten_catalogue_search
     PRIVATE PkgConfig::GLIB
 )
 
-add_library(muzaiten_runtime STATIC ${MUZAITEN_RUNTIME_SOURCES})
-muzaiten_configure_library(muzaiten_runtime)
-qt_add_resources(muzaiten_runtime extension_release_worker PREFIX "/release"
-    BASE src/extensions FILES src/extensions/release_worker.py)
-target_link_libraries(muzaiten_runtime PUBLIC
-    muzaiten_core muzaiten_audio_fingerprint muzaiten_catalogue_search muzaiten_db muzaiten_features muzaiten_ipc muzaiten_mpd
-    muzaiten_mpris muzaiten_player muzaiten_playback muzaiten_playlist
-    muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
-    Qt6::Core Qt6::Concurrent Qt6::DBus Qt6::Network Qt6::Sql
-    PkgConfig::GSTREAMER PkgConfig::TAGLIB PkgConfig::ZSTD
-    PRIVATE muzaiten_version muzaiten_lastfm_credentials PkgConfig::SECRET PkgConfig::SODIUM
-            PNG::PNG JPEG::JPEG muzaiten_domain ${MUZAITEN_SQLITE_TARGET}
-)
-
-add_library(muzaiten_artwork STATIC ${MUZAITEN_ARTWORK_SOURCES})
-muzaiten_configure_library(muzaiten_artwork)
-target_link_libraries(muzaiten_artwork PUBLIC muzaiten_core Qt6::Core Qt6::Gui Qt6::Sql PRIVATE PkgConfig::TAGLIB)
-
 function(muzaiten_require_headless target visited)
     if(target IN_LIST visited)
         return()
@@ -1258,6 +1269,45 @@ function(muzaiten_require_headless target visited)
         endforeach()
     endforeach()
 endfunction()
+
+add_library(muzaiten_artwork STATIC ${MUZAITEN_ARTWORK_SOURCES})
+muzaiten_configure_library(muzaiten_artwork)
+target_link_libraries(muzaiten_artwork
+    PUBLIC muzaiten_core Qt6::Core Qt6::Sql
+    PRIVATE PkgConfig::TAGLIB PNG::PNG JPEG::JPEG
+)
+if(WEBP_FOUND)
+    target_link_libraries(muzaiten_artwork PRIVATE PkgConfig::WEBP)
+    target_compile_definitions(muzaiten_artwork PRIVATE MUZAITEN_HAVE_WEBP=1)
+endif()
+if(JXL_FOUND)
+    target_link_libraries(muzaiten_artwork PRIVATE PkgConfig::JXL)
+    target_compile_definitions(muzaiten_artwork PRIVATE MUZAITEN_HAVE_JXL=1)
+endif()
+if(TIFF_FOUND)
+    target_link_libraries(muzaiten_artwork PRIVATE PkgConfig::TIFF)
+    target_compile_definitions(muzaiten_artwork PRIVATE MUZAITEN_HAVE_TIFF=1)
+endif()
+if(GIF_FOUND)
+    target_link_libraries(muzaiten_artwork PRIVATE GIF::GIF)
+    target_compile_definitions(muzaiten_artwork PRIVATE MUZAITEN_HAVE_GIF=1)
+endif()
+muzaiten_require_headless(muzaiten_artwork "")
+
+add_library(muzaiten_runtime STATIC ${MUZAITEN_RUNTIME_SOURCES})
+muzaiten_configure_library(muzaiten_runtime)
+qt_add_resources(muzaiten_runtime extension_release_worker PREFIX "/release"
+    BASE src/extensions FILES src/extensions/release_worker.py)
+target_link_libraries(muzaiten_runtime PUBLIC
+    muzaiten_artwork
+    muzaiten_core muzaiten_audio_fingerprint muzaiten_catalogue_search muzaiten_db muzaiten_features muzaiten_ipc muzaiten_mpd
+    muzaiten_mpris muzaiten_player muzaiten_playback muzaiten_playlist
+    muzaiten_reco muzaiten_scanner muzaiten_scrobble muzaiten_search
+    Qt6::Core Qt6::Concurrent Qt6::DBus Qt6::Network Qt6::Sql
+    PkgConfig::GSTREAMER PkgConfig::TAGLIB PkgConfig::ZSTD
+    PRIVATE muzaiten_version muzaiten_lastfm_credentials PkgConfig::SECRET PkgConfig::SODIUM
+            PNG::PNG JPEG::JPEG muzaiten_domain ${MUZAITEN_SQLITE_TARGET}
+)
 muzaiten_require_headless(muzaiten_runtime "")
 
 add_library(muzaiten_ui_support STATIC ${MUZAITEN_UI_SUPPORT_SOURCES})

@@ -345,7 +345,7 @@ private:
     void setQueueAutoplay(bool enabled, bool fromUi);
     void maybeAutoplayQueueTopUp();
     void fetchExtensionTrackThumbnail(const Track &track, std::function<void(QImage)> done);
-    void onExtensionThumbCacheReady(QUuid route, quint64 token, QImage cached);
+    void onExtensionThumbCacheReady(QUuid route, quint64 token, ArtworkImage cached);
     void requestExtensionTrackThumbnailFromHost(const QString &extId, const QString &connId,
                                                 const QString &artRef, const QString &sha256,
                                                 std::function<void(QImage)> done);
@@ -420,7 +420,8 @@ private:
     void scheduleIncrementalRefresh();  // throttled browse/explorer refresh during ingest
     void flushIncrementalRefresh();     // force a refresh now and stop the throttle
     void removeMissingTracks();
-    void onArtworkReady(const QString &token, const QImage &image, quint64 generation);
+    void applyCurrentArtwork(const QImage &image);
+    void onArtworkReady(const QString &token, const ArtworkImage &image, quint64 generation);
     void onArtworkMissing(const QString &token, quint64 generation);
     StoreFile databasePath() const;
     void openPlaylistAddModal(qint64 playlistId);
@@ -445,7 +446,7 @@ private:
     // refresh of the same track.
     void updateCurrentAlbumArt(bool keepShown = false);
     void updateServiceAlbumArt();
-    void sendServiceAlbumArt(QUuid handle, quint64 generation, QImage cached = {});
+    void sendServiceAlbumArt(QUuid handle, quint64 generation, ArtworkImage cached = {});
     void applyTrackInfoPaneVisible(bool visible);
     void applyCompactMenu(bool compact);
     void rememberCurrentSourceSelection();

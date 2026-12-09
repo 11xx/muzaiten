@@ -43,7 +43,7 @@ QList<QSize> deliveredSizes(const QSignalSpy &ready, const QString &prefix)
 {
     QList<QSize> sizes;
     for (const QList<QVariant> &reply : ready) {
-        if (reply.at(0).toString().startsWith(prefix)) sizes.append(reply.at(1).value<QImage>().size());
+        if (reply.at(0).toString().startsWith(prefix)) sizes.append(reply.at(1).value<ArtworkImage>().size());
     }
     return sizes;
 }

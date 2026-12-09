@@ -2,6 +2,7 @@
 
 #include "core/Track.h"
 #include "extensions/ExtensionArtwork.h"
+#include "scanner/ArtworkImage.h"
 
 #include <QHash>
 #include <QPair>
@@ -168,7 +169,7 @@ private:
     void watchCovers(QWidget *widget);
     void queueCovers(bool deferred = false);
     void loadCovers();
-    void sendCover(QUuid route, quint64 token, QImage cached = {});
+    void sendCover(QUuid route, quint64 token, ArtworkImage cached = {});
     void acceptCover(ExtensionArtwork::RouteImage update);
     void addCover(const ExtensionCatalogue::Item &item, ExtensionArtwork::Size size, CoverTarget target, bool detail);
     void setCover(const CoverTarget &target, ExtensionArtwork::Size size, const QIcon &icon);

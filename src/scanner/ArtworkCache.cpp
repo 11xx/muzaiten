@@ -1,18 +1,19 @@
 #include "scanner/ArtworkCache.h"
 
 #include "extensions/ExtensionArtwork.h"
+#include "scanner/ArtworkCodec.h"
 #include "scanner/ArtworkSizing.h"
 
-#include <QBuffer>
+#include <QByteArrayView>
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QImageReader>
-#include <QPainter>
+#include <QMetaType>
 #include <QRegularExpression>
 #include <QSet>
+#include <QSize>
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QStorageInfo>
@@ -109,21 +110,6 @@ QStringList folderArtCandidates()
     };
 }
 
-const QSet<QString> &supportedImageExtensions()
-{
-    static const QSet<QString> extensions = {
-        QStringLiteral("jpg"),
-        QStringLiteral("jpeg"),
-        QStringLiteral("png"),
-        QStringLiteral("webp"),
-        QStringLiteral("bmp"),
-        QStringLiteral("gif"),
-        QStringLiteral("tif"),
-        QStringLiteral("tiff"),
-    };
-    return extensions;
-}
-
 QString normalizedArtName(QString text)
 {
     text = QFileInfo(text).completeBaseName().toLower();
@@ -138,7 +124,7 @@ QString normalizedArtName(QString text)
 
 bool isSupportedImageFile(const QFileInfo &info)
 {
-    return info.isFile() && info.isReadable() && supportedImageExtensions().contains(info.suffix().toLower());
+    return info.isFile() && info.isReadable() && ArtworkCodec::supportedImageExtensions().contains(info.suffix().toLower());
 }
 
 int artCandidateScore(const QFileInfo &info, const QString &albumHint)
@@ -243,65 +229,7 @@ QString cacheKeyFor(const QString &path, char kind, int artSize)
     return QString::fromLatin1(hash.result().toHex());
 }
 
-bool isOpaque(const QImage &image)
-{
-    if (!image.hasAlphaChannel()) return true;
-    const QImage argb = image.convertToFormat(QImage::Format_ARGB32);
-    for (int y = 0; y < argb.height(); ++y) {
-        const auto *row = reinterpret_cast<const QRgb *>(argb.constScanLine(y));
-        if (!std::all_of(row, row + argb.width(), [](QRgb pixel) { return qAlpha(pixel) == 255; })) return false;
-    }
-    return true;
-}
-
-QImage squareArt(const QImage &source, int artSize)
-{
-    if (source.isNull()) {
-        return {};
-    }
-    const QImage scaled = source.scaled(artSize, artSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    // A cover that fills the square opaquely is encoded without the alpha
-    // channel, which PNG would otherwise store for every pixel.
-    if (scaled.size() == QSize(artSize, artSize) && isOpaque(scaled)) {
-        return scaled.convertToFormat(QImage::Format_RGB32);
-    }
-    QImage square(artSize, artSize, QImage::Format_ARGB32);
-    square.fill(Qt::transparent);
-    QPainter painter(&square);
-    painter.drawImage((artSize - scaled.width()) / 2, (artSize - scaled.height()) / 2, scaled);
-    painter.end();
-    return square;
-}
-
-QByteArray toPng(const QImage &image)
-{
-    QByteArray bytes;
-    QBuffer buffer(&bytes);
-    buffer.open(QIODevice::WriteOnly);
-    image.save(&buffer, "PNG");
-    return bytes;
-}
-
-// Decode through QImageReader, pre-scaling so neither dimension exceeds maxDim.
-// size() reads only the header, so an oversized (decompression-bomb) image is
-// never fully decoded to native resolution just to be downscaled to the cached
-// art size moments later.
-QImage decodeBounded(QImageReader &reader, int maxDim)
-{
-    const QSize native = reader.size();
-    if (native.isValid() && (native.width() > maxDim || native.height() > maxDim)) {
-        reader.setScaledSize(native.scaled(maxDim, maxDim, Qt::KeepAspectRatio));
-    }
-    return reader.read();
-}
-
-QImage folderArtImage(const QString &path, int maxDim)
-{
-    QImageReader reader(path);
-    return decodeBounded(reader, maxDim);
-}
-
-QImage embeddedArt(const QString &filePath, int maxDim)
+ArtworkImage embeddedArt(const QString &filePath, int maxDim)
 {
     if (filePath.isEmpty()) {
         return {};
@@ -319,11 +247,7 @@ QImage embeddedArt(const QString &filePath, int maxDim)
     if (data.isEmpty()) {
         return {};
     }
-    QByteArray bytes(data.data(), static_cast<qsizetype>(data.size()));
-    QBuffer buffer(&bytes);
-    buffer.open(QIODevice::ReadOnly);
-    QImageReader reader(&buffer);
-    return decodeBounded(reader, maxDim);
+    return ArtworkCodec::decodeBytes(QByteArrayView(data.data(), static_cast<qsizetype>(data.size())), maxDim);
 }
 
 } // namespace
@@ -350,6 +274,8 @@ ArtworkCacheWorker::ArtworkCacheWorker(QString dbPath, ArtworkRetentionLimits li
 
 void ArtworkCacheWorker::start()
 {
+    qRegisterMetaType<ArtworkImage>("ArtworkImage");
+    qRegisterMetaType<ArtworkCacheUsage>("ArtworkCacheUsage");
     if (QObject *owner = parent()) {
         setParent(nullptr);
         connect(owner, &QObject::destroyed, this, &ArtworkCacheWorker::beginShutdown, Qt::DirectConnection);
@@ -803,6 +729,15 @@ void ArtworkCacheWorker::requestArtwork(const QString &token, const QString &dir
                               Q_ARG(QString, filePath), Q_ARG(int, pixelSize), Q_ARG(quint64, generation));
 }
 
+void ArtworkCacheWorker::requestArtworkPng(const QString &token, const QString &directory, const QString &filePath,
+                                           int pixelSize, quint64 generation)
+{
+    if (m_stopping.load()) return;
+    QMetaObject::invokeMethod(this, "handleRequestPng", Qt::QueuedConnection,
+                              Q_ARG(QString, token), Q_ARG(QString, directory),
+                              Q_ARG(QString, filePath), Q_ARG(int, pixelSize), Q_ARG(quint64, generation));
+}
+
 void ArtworkCacheWorker::handleRequest(const QString &token, const QString &directory, const QString &filePath, int pixelSize,
                                  quint64 generation)
 {
@@ -813,15 +748,15 @@ void ArtworkCacheWorker::handleRequest(const QString &token, const QString &dire
     const QString folder = folderArtPath(directory);
     if (!folder.isEmpty()) {
         const QString key = cacheKeyFor(folder, 'f', artSize);
-        QImage cached = lookupBlob(key);
+        ArtworkImage cached = lookupBlob(key);
         if (cached.isNull()) {
-            cached = squareArt(folderArtImage(folder, artSize), artSize);
+            cached = ArtworkCodec::squareArt(ArtworkCodec::decodeFile(folder, artSize), artSize);
             if (!cached.isNull()) {
-                storeBlob(key, kSourceFolder, cached, toPng(cached));
+                storeBlob(key, kSourceFolder, cached.width, cached.height, ArtworkCodec::encodePng(cached));
             }
         }
         if (!cached.isNull()) {
-            emit artworkReady(token, cached, generation);
+            emit artworkReady(token, std::move(cached), generation);
             return;
         }
     }
@@ -829,15 +764,15 @@ void ArtworkCacheWorker::handleRequest(const QString &token, const QString &dire
     // Embedded art fallback (lazy; only on navigation, never during scans).
     if (!filePath.isEmpty()) {
         const QString key = cacheKeyFor(filePath, 'e', artSize);
-        QImage cached = lookupBlob(key);
+        ArtworkImage cached = lookupBlob(key);
         if (cached.isNull()) {
-            cached = squareArt(embeddedArt(filePath, artSize), artSize);
+            cached = ArtworkCodec::squareArt(embeddedArt(filePath, artSize), artSize);
             if (!cached.isNull()) {
-                storeBlob(key, kSourceEmbedded, cached, toPng(cached));
+                storeBlob(key, kSourceEmbedded, cached.width, cached.height, ArtworkCodec::encodePng(cached));
             }
         }
         if (!cached.isNull()) {
-            emit artworkReady(token, cached, generation);
+            emit artworkReady(token, std::move(cached), generation);
             return;
         }
     }
@@ -845,15 +780,82 @@ void ArtworkCacheWorker::handleRequest(const QString &token, const QString &dire
     emit artworkMissing(token, generation);
 }
 
-QImage ArtworkCacheWorker::lookupBlob(const QString &cacheKey)
+void ArtworkCacheWorker::handleRequestPng(const QString &token, const QString &directory, const QString &filePath,
+                                          int pixelSize, quint64 generation)
 {
-    if (!m_persistent || !m_db.isOpen()) return {};
+    if (m_stopping.load()) return;
+    const int artSize = std::clamp(pixelSize, ArtworkSizing::kMinCoverSize, ArtworkSizing::kMaxCoverSize);
+
+    // Folder art first (preferred, shared across an album's tracks).
+    const QString folder = folderArtPath(directory);
+    if (!folder.isEmpty()) {
+        const QString key = cacheKeyFor(folder, 'f', artSize);
+        if (auto cached = lookupBlobPng(key)) {
+            if (m_persistent) {
+                m_pendingAccess.insert(key, ++m_access);
+                scheduleMaintenance();
+            }
+            emit artworkPngReady(token, key, cached->width, cached->height, std::move(cached->png), generation);
+            return;
+        }
+        const ArtworkImage rendered = ArtworkCodec::squareArt(ArtworkCodec::decodeFile(folder, artSize), artSize);
+        if (!rendered.isNull()) {
+            QByteArray png = ArtworkCodec::encodePng(rendered);
+            if (!png.isEmpty()) {
+                storeBlob(key, kSourceFolder, rendered.width, rendered.height, png);
+                emit artworkPngReady(token, key, rendered.width, rendered.height, std::move(png), generation);
+                return;
+            }
+        }
+    }
+
+    // Embedded art fallback (lazy; only on navigation, never during scans).
+    if (!filePath.isEmpty()) {
+        const QString key = cacheKeyFor(filePath, 'e', artSize);
+        if (auto cached = lookupBlobPng(key)) {
+            if (m_persistent) {
+                m_pendingAccess.insert(key, ++m_access);
+                scheduleMaintenance();
+            }
+            emit artworkPngReady(token, key, cached->width, cached->height, std::move(cached->png), generation);
+            return;
+        }
+        const ArtworkImage rendered = ArtworkCodec::squareArt(embeddedArt(filePath, artSize), artSize);
+        if (!rendered.isNull()) {
+            QByteArray png = ArtworkCodec::encodePng(rendered);
+            if (!png.isEmpty()) {
+                storeBlob(key, kSourceEmbedded, rendered.width, rendered.height, png);
+                emit artworkPngReady(token, key, rendered.width, rendered.height, std::move(png), generation);
+                return;
+            }
+        }
+    }
+
+    emit artworkPngMissing(token, generation);
+}
+
+std::optional<ArtworkCacheWorker::CachedBlob> ArtworkCacheWorker::lookupBlobPng(const QString &cacheKey)
+{
+    if (!m_persistent || !m_db.isOpen()) return std::nullopt;
     QSqlQuery query(m_db);
     query.prepare(QStringLiteral("SELECT data FROM artwork_blobs WHERE cache_key = ?"));
     query.addBindValue(cacheKey);
-    QImage image;
-    if (query.exec() && query.next()) image = QImage::fromData(query.value(0).toByteArray(), "PNG");
+    std::optional<CachedBlob> result;
+    if (query.exec() && query.next()) {
+        QByteArray data = query.value(0).toByteArray();
+        if (const auto dims = ArtworkCodec::decodePngSize(data)) {
+            result = CachedBlob{dims->width(), dims->height(), std::move(data)};
+        }
+    }
     query.finish();
+    return result;
+}
+
+ArtworkImage ArtworkCacheWorker::lookupBlob(const QString &cacheKey)
+{
+    const auto blob = lookupBlobPng(cacheKey);
+    if (!blob) return {};
+    ArtworkImage image = ArtworkCodec::decodePng(blob->png);
     if (!image.isNull() && m_persistent) {
         // Recency is written in one transaction per worker turn, not per hit.
         m_pendingAccess.insert(cacheKey, ++m_access);
@@ -864,7 +866,7 @@ QImage ArtworkCacheWorker::lookupBlob(const QString &cacheKey)
 
 void ArtworkCacheWorker::lookupExtensionRendition(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key)
 {
-    QImage image;
+    ArtworkImage image;
     if (m_persistent && privateCache(m_dbPath, m_cacheFileIdentity)) {
         const int side = static_cast<int>(key.size);
         const auto blob = extensionBlobKey(key);
@@ -877,11 +879,11 @@ void ArtworkCacheWorker::lookupExtensionRendition(QUuid route, quint64 token, co
         query.addBindValue(side);
         query.addBindValue(side * side * 5 + 1024);
         if (query.exec() && query.next()) {
-            QBuffer buffer;
-            buffer.setData(query.value(0).toByteArray());
-            buffer.open(QIODevice::ReadOnly);
-            QImageReader reader(&buffer, "PNG");
-            if (reader.size() == QSize(side, side)) image = reader.read();
+            const QByteArray data = query.value(0).toByteArray();
+            if (ArtworkCodec::decodePngSize(data) == QSize(side, side)) {
+                ArtworkImage decoded = ArtworkCodec::decodePng(data);
+                if (decoded.size() == QSize(side, side)) image = std::move(decoded);
+            }
         }
         if (!image.isNull()) {
             m_pendingAccess.insert(blob, ++m_access);
@@ -891,11 +893,56 @@ void ArtworkCacheWorker::lookupExtensionRendition(QUuid route, quint64 token, co
     emit extensionRenditionReady(route, token, std::move(image));
 }
 
-void ArtworkCacheWorker::storeExtensionRendition(const ExtensionArtwork::CacheKey &key, const QImage &image)
+void ArtworkCacheWorker::lookupExtensionRenditionPng(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key)
+{
+    QString cacheKey;
+    int width = 0;
+    int height = 0;
+    QByteArray png;
+    if (m_persistent && privateCache(m_dbPath, m_cacheFileIdentity)) {
+        const int side = static_cast<int>(key.size);
+        const auto blob = extensionBlobKey(key);
+        QSqlQuery query(m_db);
+        query.prepare(QStringLiteral("SELECT data FROM artwork_blobs WHERE cache_key=? AND source=? "
+                                     "AND width=? AND height=? AND length(data)<=?"));
+        query.addBindValue(blob);
+        query.addBindValue(kSourceExtension);
+        query.addBindValue(side);
+        query.addBindValue(side);
+        query.addBindValue(side * side * 5 + 1024);
+        if (query.exec() && query.next()) {
+            QByteArray data = query.value(0).toByteArray();
+            if (ArtworkCodec::decodePngSize(data) == QSize(side, side)) {
+                cacheKey = blob;
+                width = side;
+                height = side;
+                png = std::move(data);
+                m_pendingAccess.insert(blob, ++m_access);
+                scheduleMaintenance();
+            }
+        }
+    }
+    emit extensionRenditionPngReady(route, token, std::move(cacheKey), width, height, std::move(png));
+}
+
+void ArtworkCacheWorker::storeExtensionRendition(const ExtensionArtwork::CacheKey &key, const ArtworkImage &image)
 {
     const int side = static_cast<int>(key.size);
-    if (m_budgetKnown && image.size() == QSize(side, side) && canWrite() && privateCache(m_dbPath, m_cacheFileIdentity))
-        storeBlob(extensionBlobKey(key), kSourceExtension, image, toPng(image));
+    if (m_budgetKnown && !image.isNull() && image.size() == QSize(side, side)
+        && canWrite() && privateCache(m_dbPath, m_cacheFileIdentity)) {
+        storeBlob(extensionBlobKey(key), kSourceExtension, image.width, image.height,
+                  ArtworkCodec::encodePng(image));
+    }
+}
+
+void ArtworkCacheWorker::storeExtensionRenditionRgba(const ExtensionArtwork::CacheKey &key, int side,
+                                                     const QByteArray &rgba)
+{
+    if (side <= 0
+        || static_cast<quint64>(rgba.size()) != static_cast<quint64>(side) * static_cast<quint64>(side) * 4ULL) {
+        return;
+    }
+    storeExtensionRendition(key, ArtworkImage{side, side, ArtworkImage::Format::Rgba8888, rgba});
 }
 
 bool ArtworkCacheWorker::canWrite() const
@@ -944,7 +991,7 @@ void ArtworkCacheWorker::retryPendingAdmissions()
     const QList<PendingAdmission> pending = std::exchange(m_pendingAdmissions, {});
     for (const PendingAdmission &admission : pending) {
         if (!m_persistent || !m_db.isOpen()) break;
-        storeBlob(admission.key, admission.source, admission.image, admission.png);
+        storeBlob(admission.key, admission.source, admission.width, admission.height, admission.png);
     }
 }
 
@@ -1053,7 +1100,7 @@ void ArtworkCacheWorker::flushPendingAccess()
     m_walDirty = true;
 }
 
-void ArtworkCacheWorker::storeBlob(const QString &cacheKey, int source, const QImage &image, const QByteArray &png)
+void ArtworkCacheWorker::storeBlob(const QString &cacheKey, int source, int width, int height, const QByteArray &png)
 {
     if (!canWrite() || png.isEmpty() || png.size() > m_limits.payloadBytes) return;
     if (source == kSourceExtension && !privateCache(m_dbPath, m_cacheFileIdentity)) return;
@@ -1063,7 +1110,7 @@ void ArtworkCacheWorker::storeBlob(const QString &cacheKey, int source, const QI
         if (isBusy(error)) {
             m_pendingAdmissions.removeIf([&](const PendingAdmission &pending) { return pending.key == cacheKey; });
             if (m_pendingAdmissions.size() >= kMaxPendingAdmissions) m_pendingAdmissions.removeFirst();
-            m_pendingAdmissions.append({cacheKey, source, image, png});
+            m_pendingAdmissions.append({cacheKey, source, width, height, png});
         }
         writeFailed(error);
         return;
@@ -1105,8 +1152,8 @@ void ArtworkCacheWorker::storeBlob(const QString &cacheKey, int source, const QI
                 "height=excluded.height, data=excluded.data, updated_at=excluded.updated_at"));
             query.addBindValue(cacheKey);
             query.addBindValue(source);
-            query.addBindValue(image.width());
-            query.addBindValue(image.height());
+            query.addBindValue(width);
+            query.addBindValue(height);
             query.addBindValue(png);
             stored = query.exec();
             if (stored) {
@@ -1132,7 +1179,7 @@ void ArtworkCacheWorker::storeBlob(const QString &cacheKey, int source, const QI
     m_rows = rows - freedRows;
     m_payloadBytes = bytes - freedBytes;
     if (source != kSourceExtension) {
-        ArtworkSizing::SizeSample &admitted = m_sizes[image.width()];
+        ArtworkSizing::SizeSample &admitted = m_sizes[width];
         admitted.covers += replacing ? 0 : 1;
         admitted.bytes += png.size() - replacedBytes;
     }
@@ -1278,11 +1325,16 @@ ArtworkCache::ArtworkCache(QString dbPath, ArtworkRetentionLimits limits, QObjec
 
 void ArtworkCache::attach(ArtworkCacheWorker *worker)
 {
+    qRegisterMetaType<ArtworkImage>("ArtworkImage");
+    qRegisterMetaType<ArtworkCacheUsage>("ArtworkCacheUsage");
     m_worker = worker;
     connect(worker, &ArtworkCacheWorker::cacheUnavailable, this, &ArtworkCache::cacheUnavailable);
     connect(worker, &ArtworkCacheWorker::artworkReady, this, &ArtworkCache::artworkReady);
     connect(worker, &ArtworkCacheWorker::artworkMissing, this, &ArtworkCache::artworkMissing);
+    connect(worker, &ArtworkCacheWorker::artworkPngReady, this, &ArtworkCache::artworkPngReady);
+    connect(worker, &ArtworkCacheWorker::artworkPngMissing, this, &ArtworkCache::artworkPngMissing);
     connect(worker, &ArtworkCacheWorker::extensionRenditionReady, this, &ArtworkCache::extensionRenditionReady);
+    connect(worker, &ArtworkCacheWorker::extensionRenditionPngReady, this, &ArtworkCache::extensionRenditionPngReady);
     connect(worker, &ArtworkCacheWorker::usageChanged, this, &ArtworkCache::usageChanged);
     connect(worker, &ArtworkCacheWorker::stopped, this, [this] {
         m_worker = nullptr;
@@ -1311,6 +1363,12 @@ void ArtworkCache::requestArtwork(const QString &token, const QString &directory
     if (m_worker && !m_stopping.load()) m_worker->requestArtwork(token, directory, filePath, pixelSize, generation);
 }
 
+void ArtworkCache::requestArtworkPng(const QString &token, const QString &directory,
+                                     const QString &filePath, int pixelSize, quint64 generation)
+{
+    if (m_worker && !m_stopping.load()) m_worker->requestArtworkPng(token, directory, filePath, pixelSize, generation);
+}
+
 void ArtworkCache::reportStatus()
 {
     if (m_worker && !m_stopping.load()) QMetaObject::invokeMethod(m_worker, &ArtworkCacheWorker::reportStatus, Qt::QueuedConnection);
@@ -1327,11 +1385,30 @@ void ArtworkCache::lookupExtensionRendition(QUuid route, quint64 token, const Ex
     }, Qt::QueuedConnection);
 }
 
-void ArtworkCache::storeExtensionRendition(const ExtensionArtwork::CacheKey &key, const QImage &image)
+void ArtworkCache::lookupExtensionRenditionPng(QUuid route, quint64 token, const ExtensionArtwork::CacheKey &key)
+{
+    if (!m_worker || m_stopping.load()) {
+        emit extensionRenditionPngReady(route, token, {}, 0, 0, {});
+        return;
+    }
+    QMetaObject::invokeMethod(m_worker, [worker = m_worker.data(), route, token, key] {
+        worker->lookupExtensionRenditionPng(route, token, key);
+    }, Qt::QueuedConnection);
+}
+
+void ArtworkCache::storeExtensionRendition(const ExtensionArtwork::CacheKey &key, const ArtworkImage &image)
 {
     if (m_worker && !m_stopping.load())
         QMetaObject::invokeMethod(m_worker, [worker = m_worker.data(), key, image] {
             worker->storeExtensionRendition(key, image);
+        }, Qt::QueuedConnection);
+}
+
+void ArtworkCache::storeExtensionRenditionRgba(const ExtensionArtwork::CacheKey &key, int side, const QByteArray &rgba)
+{
+    if (m_worker && !m_stopping.load())
+        QMetaObject::invokeMethod(m_worker, [worker = m_worker.data(), key, side, rgba] {
+            worker->storeExtensionRenditionRgba(key, side, rgba);
         }, Qt::QueuedConnection);
 }
 
