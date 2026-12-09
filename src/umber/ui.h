@@ -49,9 +49,22 @@ bool mzt_ui_save_skin_to_config(mzt_ui *ui, char *err, size_t err_cap);
 bool mzt_ui_reset_layout_to_base(mzt_ui *ui, char *err, size_t err_cap);
 bool mzt_ui_load_skin_name(mzt_ui *ui, const char *name, char *err, size_t err_cap);
 
-/* Advances active SmoothScroller animations and expires transient notices.
+/* Advances active SmoothScroller animations, pumps async cover uploads, and expires notices.
  * Returns true if a redraw is needed (0% idle CPU when settled). */
 bool mzt_ui_tick(mzt_ui *ui, double now_ms);
+
+/* Returns true while any smooth scroll, drag interaction, or active animation requires display-rate pacing. */
+bool mzt_ui_is_animating(const mzt_ui *ui);
+
+/* Returns true if background cover decodes are queued, in flight, or ready for GPU upload. */
+bool mzt_ui_has_pending_async_work(mzt_ui *ui);
+
+/* Returns true when a text input has focus and a blinking caret. */
+bool mzt_ui_has_focused_text_input(const mzt_ui *ui);
+
+/* Applies a deterministic sub-pixel scroll offset for benchmarking across views. */
+void mzt_ui_bench_set_scroll(mzt_ui *ui, double main_y, double facet_y, double album_y,
+                             double rs_queue_y, double pl_sb_y, double ext_y);
 
 /* Consumes pending menu-bar requests to toggle Umber Studio or arm Pin drop. */
 bool mzt_ui_take_studio_toggle_request(mzt_ui *ui);

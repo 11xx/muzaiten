@@ -5416,6 +5416,222 @@ void mzt_ipc_load_demo_fixture(mzt_ipc *c) {
     s->state_version++;
 }
 
+void mzt_ipc_load_bench_fixture(mzt_ipc *c) {
+    if (c == NULL) return;
+    mzt_ipc_load_demo_fixture(c);
+    mzt_ipc_state *s = &c->st;
+
+    s->conn = MZT_CONN_CONNECTED;
+    s->protocol_version = 2;
+    copy_str(s->socket_path, sizeof(s->socket_path), "bench://fixture");
+
+    /* 2,500 artists */
+    const size_t n_artists = 2500U;
+    free(s->lib_artists);
+    s->lib_artists = (mzt_lib_artist *)calloc(n_artists, sizeof(*s->lib_artists));
+    s->lib_artist_cap = s->lib_artists != NULL ? n_artists : 0U;
+    s->lib_artist_count = s->lib_artist_cap;
+    s->lib_artist_total = (int)s->lib_artist_count;
+    for (size_t i = 0U; i < s->lib_artist_count; ++i) {
+        s->lib_artists[i].id = (int64_t)(i + 1U);
+        snprintf(s->lib_artists[i].name, sizeof(s->lib_artists[i].name), "Ensemble Artist %04zu", i + 1U);
+        snprintf(s->lib_artists[i].selection_key, sizeof(s->lib_artists[i].selection_key), "artist-%04zu", i + 1U);
+        snprintf(s->lib_artists[i].sort_name, sizeof(s->lib_artists[i].sort_name), "Ensemble Artist %04zu", i + 1U);
+        s->lib_artists[i].album_count = (int)(1U + (i % 7U));
+    }
+    s->lib_artists_loaded = true;
+
+    /* 600 albums */
+    const size_t n_albums = 600U;
+    free(s->lib_albums);
+    s->lib_albums = (mzt_lib_album *)calloc(n_albums, sizeof(*s->lib_albums));
+    s->lib_album_cap = s->lib_albums != NULL ? n_albums : 0U;
+    s->lib_album_count = s->lib_album_cap;
+    s->lib_album_total = (int)s->lib_album_count;
+    for (size_t i = 0U; i < s->lib_album_count; ++i) {
+        s->lib_albums[i].id = (int64_t)(i + 1U);
+        snprintf(s->lib_albums[i].title, sizeof(s->lib_albums[i].title), "Studio Recording Vol. %03zu", i + 1U);
+        snprintf(s->lib_albums[i].selection_key, sizeof(s->lib_albums[i].selection_key), "album-%03zu", i + 1U);
+        snprintf(s->lib_albums[i].album_artist, sizeof(s->lib_albums[i].album_artist),
+                 "Ensemble Artist %04zu", (i % n_artists) + 1U);
+        snprintf(s->lib_albums[i].date, sizeof(s->lib_albums[i].date), "%04u-%02u-15",
+                 (unsigned)(1960U + (i % 65U)), (unsigned)(1U + (i % 12U)));
+        snprintf(s->lib_albums[i].representative_path, sizeof(s->lib_albums[i].representative_path),
+                 "/bench/music/alb%03zu/01.flac", i + 1U);
+        s->lib_albums[i].track_count = 10;
+        s->lib_albums[i].effective_rating = (int)(20U + (i % 5U) * 20U);
+        s->lib_albums[i].average_rating = s->lib_albums[i].effective_rating;
+    }
+    s->lib_albums_loaded = true;
+
+    /* 1,500 tracks */
+    const size_t n_tracks = 1500U;
+    free(s->lib_tracks);
+    s->lib_tracks = (mzt_track *)calloc(n_tracks, sizeof(*s->lib_tracks));
+    s->lib_track_cap = s->lib_tracks != NULL ? n_tracks : 0U;
+    s->lib_track_count = s->lib_track_cap;
+    s->lib_track_total = (int)s->lib_track_count;
+    for (size_t i = 0U; i < s->lib_track_count; ++i) {
+        size_t alb = i % n_albums;
+        size_t art = alb % n_artists;
+        mzt_track *tr = &s->lib_tracks[i];
+        tr->index = (int)i;
+        tr->track_number = (int)((i % 12U) + 1U);
+        snprintf(tr->title, sizeof(tr->title), "Session Movement No. %04zu (Live Take)", i + 1U);
+        snprintf(tr->artist, sizeof(tr->artist), "Ensemble Artist %04zu", art + 1U);
+        snprintf(tr->album_artist, sizeof(tr->album_artist), "Ensemble Artist %04zu", art + 1U);
+        snprintf(tr->album, sizeof(tr->album), "Studio Recording Vol. %03zu", alb + 1U);
+        snprintf(tr->date, sizeof(tr->date), "%04u-%02u-15",
+                 (unsigned)(1960U + (alb % 65U)), (unsigned)(1U + (alb % 12U)));
+        snprintf(tr->path, sizeof(tr->path), "/bench/music/alb%03zu/%02u - movement.flac",
+                 alb + 1U, (unsigned)((i % 12U) + 1U));
+        snprintf(tr->occurrence_id, sizeof(tr->occurrence_id), "occ-bench-%04zu", i + 1U);
+        copy_str(tr->codec, sizeof(tr->codec), "FLAC");
+        tr->sample_rate_hz = 96000;
+        tr->bit_depth = 24;
+        tr->bitrate_kbps = 2850;
+        tr->duration_sec = 180.0 + (double)(i % 340U);
+        tr->effective_rating = (int)((i % 6U) * 20U);
+    }
+    s->lib_tracks_loaded = true;
+
+    /* 120 queue items */
+    const size_t n_queue = 120U;
+    free(s->queue_items);
+    s->queue_items = (mzt_track *)calloc(n_queue, sizeof(*s->queue_items));
+    s->queue_cap = s->queue_items != NULL ? n_queue : 0U;
+    s->queue_count = s->queue_cap;
+    s->queue_slice_offset = 0;
+    s->queue_total = (int)s->queue_count;
+    for (size_t i = 0U; i < s->queue_count && i < s->lib_track_count; ++i) {
+        s->queue_items[i] = s->lib_tracks[i];
+        s->queue_items[i].index = (int)i;
+    }
+    if (s->queue_count > 2U) {
+        copy_str(s->current_title, sizeof(s->current_title), s->queue_items[2].title);
+        copy_str(s->current_artist, sizeof(s->current_artist), s->queue_items[2].artist);
+        copy_str(s->current_album, sizeof(s->current_album), s->queue_items[2].album);
+        copy_str(s->current_path, sizeof(s->current_path), s->queue_items[2].path);
+        copy_str(s->current_occurrence_id, sizeof(s->current_occurrence_id), s->queue_items[2].occurrence_id);
+        s->current_index = 2;
+        s->duration_sec = s->queue_items[2].duration_sec;
+    }
+
+    /* 40 playlists + 120 playlist tracks */
+    const size_t n_playlists = 40U;
+    free(s->playlists);
+    s->playlists = (mzt_playlist_info *)calloc(n_playlists, sizeof(*s->playlists));
+    s->playlist_cap = s->playlists != NULL ? n_playlists : 0U;
+    s->playlist_count = s->playlist_cap;
+    for (size_t i = 0U; i < s->playlist_count; ++i) {
+        s->playlists[i].id = (int64_t)(i + 1U);
+        snprintf(s->playlists[i].core_id, sizeof(s->playlists[i].core_id), "pl-bench-%02zu", i + 1U);
+        snprintf(s->playlists[i].name, sizeof(s->playlists[i].name), "Curated Rotation %02zu", i + 1U);
+        s->playlists[i].track_count = 120;
+    }
+    s->playlists_loaded = true;
+    s->snapshots_loaded = true;
+
+    const size_t n_pl_tracks = 120U;
+    free(s->playlist_tracks);
+    s->playlist_tracks = (mzt_playlist_track *)calloc(n_pl_tracks, sizeof(*s->playlist_tracks));
+    s->playlist_track_cap = s->playlist_tracks != NULL ? n_pl_tracks : 0U;
+    s->playlist_track_count = s->playlist_track_cap;
+    for (size_t i = 0U; i < s->playlist_track_count && i < s->lib_track_count; ++i) {
+        s->playlist_tracks[i].item_id = (int64_t)(i + 1U);
+        s->playlist_tracks[i].ordinal = (int)i;
+        snprintf(s->playlist_tracks[i].occurrence_id, sizeof(s->playlist_tracks[i].occurrence_id),
+                 "pl-occ-%04zu", i + 1U);
+        s->playlist_tracks[i].track = s->lib_tracks[i];
+    }
+
+    /* 200 search hits with highlight spans */
+    clear_search_hits(s);
+    const size_t n_hits = 200U;
+    free(s->search_hits);
+    s->search_hits = (mzt_search_hit *)calloc(n_hits, sizeof(*s->search_hits));
+    s->search_hit_cap = s->search_hits != NULL ? n_hits : 0U;
+    s->search_hit_count = s->search_hit_cap;
+    for (size_t i = 0U; i < s->search_hit_count && i < s->lib_track_count; ++i) {
+        s->search_hits[i].track = s->lib_tracks[i];
+        s->search_hits[i].score = 1.0 - (double)i * 0.002;
+        s->search_hits[i].title_spans = (mzt_span *)calloc(1U, sizeof(mzt_span));
+        if (s->search_hits[i].title_spans != NULL) {
+            s->search_hits[i].title_spans[0] = (mzt_span){8U, 16U};
+            s->search_hits[i].title_span_count = 1;
+        }
+    }
+    copy_str(s->search_query, sizeof(s->search_query), "Movement");
+    s->search_indexed_tracks = 98000;
+    s->search_total_matches = (int)s->search_hit_count;
+    s->search_total_us = 1800;
+
+    /* Extensions catalogue: 1 browsable extension, 8 sections, 160 items */
+    free_extensions_array(s);
+    free(s->extensions);
+    s->extensions = NULL;
+    s->extension_count = 0U;
+    s->extension_cap = 0U;
+    free_ext_sections(s);
+    s->extensions = (mzt_ext_info *)calloc(1U, sizeof(*s->extensions));
+    if (s->extensions != NULL) {
+        s->extension_cap = 1U;
+        s->extension_count = 1U;
+        copy_str(s->extensions[0].id, sizeof(s->extensions[0].id), "ytmusic");
+        copy_str(s->extensions[0].name, sizeof(s->extensions[0].name), "YouTube Music");
+        copy_str(s->extensions[0].state, sizeof(s->extensions[0].state), "ready");
+        s->extensions[0].enabled = true;
+        s->extensions[0].connected = true;
+        s->extensions[0].has_catalogue = true;
+        s->extensions[0].destinations = (mzt_ext_dest *)calloc(3U, sizeof(mzt_ext_dest));
+        if (s->extensions[0].destinations != NULL) {
+            s->extensions[0].destination_cap = 3;
+            s->extensions[0].destination_count = 3;
+            copy_str(s->extensions[0].destinations[0].id, sizeof(s->extensions[0].destinations[0].id), "home");
+            copy_str(s->extensions[0].destinations[0].label, sizeof(s->extensions[0].destinations[0].label), "Home");
+            copy_str(s->extensions[0].destinations[1].id, sizeof(s->extensions[0].destinations[1].id), "explore");
+            copy_str(s->extensions[0].destinations[1].label, sizeof(s->extensions[0].destinations[1].label), "Explore");
+            copy_str(s->extensions[0].destinations[2].id, sizeof(s->extensions[0].destinations[2].id), "library");
+            copy_str(s->extensions[0].destinations[2].label, sizeof(s->extensions[0].destinations[2].label), "Library");
+        }
+    }
+    const size_t n_ext_items = 160U;
+    free(s->ext_items);
+    s->ext_items = (mzt_ext_item *)calloc(n_ext_items, sizeof(*s->ext_items));
+    s->ext_item_cap = s->ext_items != NULL ? n_ext_items : 0U;
+    s->ext_item_count = s->ext_item_cap;
+    for (size_t i = 0U; i < s->ext_item_count; ++i) {
+        snprintf(s->ext_items[i].title, sizeof(s->ext_items[i].title), "Catalogue Item %03zu", i + 1U);
+        snprintf(s->ext_items[i].artist, sizeof(s->ext_items[i].artist), "Streaming Artist %02zu", (i % 40U) + 1U);
+        snprintf(s->ext_items[i].released, sizeof(s->ext_items[i].released), "2025");
+        copy_str(s->ext_items[i].kind, sizeof(s->ext_items[i].kind), "album");
+        s->ext_items[i].duration_sec = 215.0 + (double)(i % 120U);
+        s->ext_items[i].row_index = (int)i;
+        s->ext_items[i].playable = true;
+    }
+    const size_t n_ext_secs = 8U;
+    s->ext_sections = (mzt_ext_section *)calloc(n_ext_secs, sizeof(*s->ext_sections));
+    s->ext_section_cap = s->ext_sections != NULL ? n_ext_secs : 0U;
+    s->ext_section_count = s->ext_section_cap;
+    for (size_t si = 0U; si < s->ext_section_count; ++si) {
+        snprintf(s->ext_sections[si].title, sizeof(s->ext_sections[si].title), "Shelf %zu", si + 1U);
+        s->ext_sections[si].is_list = (si % 2U == 1U);
+        s->ext_sections[si].row_indices = (int *)calloc(20U, sizeof(int));
+        if (s->ext_sections[si].row_indices != NULL) {
+            s->ext_sections[si].row_cap = 20;
+            s->ext_sections[si].row_count = 20;
+            for (int k = 0; k < 20; ++k) {
+                s->ext_sections[si].row_indices[k] = (int)(si * 20U + (size_t)k);
+            }
+        }
+    }
+    copy_str(s->ext_active_id, sizeof(s->ext_active_id), "ytmusic");
+    s->extensions_loaded = true;
+    s->ext_route_open = true;
+
+    s->state_version++;
+}
+
 bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
     if (c == NULL || c->fd < 0) return false;
     bool changed = false;

@@ -956,6 +956,7 @@ int mzt_ipc_fd(const mzt_ipc *c);
 
 bool mzt_ipc_connect(mzt_ipc *c, const char *socket_path);
 void mzt_ipc_load_demo_fixture(mzt_ipc *c);
+void mzt_ipc_load_bench_fixture(mzt_ipc *c);
 
 /* Non-blocking pump: sends queued bytes, reads & processes incoming JSON lines.
  * timeout_ms == 0 never blocks. Returns true if state changed. */

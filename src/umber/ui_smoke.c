@@ -425,6 +425,17 @@ static bool boxes_overlap(const gishur_box *a, const gishur_box *b) {
            (a->y + 0.5f < b->y + b->height) && (b->y + 0.5f < a->y + a->height);
 }
 
+static bool find_visible_rect(const mzt_ui *ui, const gishur_frame *f, uint64_t id, gishur_rect *out) {
+    if (ui == NULL || ui->gctx == NULL || f == NULL || f->ids == NULL || out == NULL) return false;
+    gishur_hit_config hcfg = mzt_ui_hit_config();
+    for (uint32_t i = 0U; i < f->node_count; ++i) {
+        if (f->ids[i].value == id) {
+            return gishur_ctx_node_visible_rect(ui->gctx, gishur_node_idx_make(i), &hcfg, out);
+        }
+    }
+    return false;
+}
+
 static bool validate_frame_geometry(const mzt_ui *ui, const gishur_frame *f,
                                     float vw, float vh, const char *label) {
     if (ui == NULL || f == NULL || f->boxes == NULL || f->node_count == 0U) {
@@ -1637,10 +1648,26 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                mzt_find_box(&ui->last_gframe, ID_LIST_VIEWPORT, &qvp) &&
                ui->vis_row_count > 0;
         for (int s = 0; q_ok && s < ui->vis_row_count; ++s) {
-            if (mzt_find_box(&ui->last_gframe, ID_ROW_BASE + (uint64_t)s * 16ULL, &qrow)) {
-                if (qrow.y < qvp.y - 0.5f || qrow.y + qrow.height > qvp.y + qvp.height + 0.5f ||
-                    qrow.y + qrow.height > vh + 0.5f) {
+            gishur_rect vr = {0};
+            if (find_visible_rect(ui, &ui->last_gframe, ID_ROW_BASE + (uint64_t)s * 16ULL, &vr)) {
+                if (vr.y < qvp.y - 0.5f || vr.y + vr.height > qvp.y + qvp.height + 0.5f ||
+                    vr.y + vr.height > vh + 0.5f) {
                     q_ok = false;
+                }
+            }
+        }
+        for (uint32_t k = 0U; q_ok && k < uf.count; ++k) {
+            const umber_command *cmd = &uf.commands[k];
+            if (cmd->element >= (uint32_t)ID_ROW_BASE &&
+                cmd->element < (uint32_t)(ID_ROW_BASE + 512U * 16U)) {
+                if (cmd->clip == 0U || cmd->clip > uf.clip_count) {
+                    q_ok = false;
+                    break;
+                }
+                const int32_t *cl = &uf.clips[(size_t)(cmd->clip - 1U) * 4U];
+                if ((float)cl[1] < qvp.y - 1.0f || (float)(cl[1] + cl[3]) > qvp.y + qvp.height + 1.0f) {
+                    q_ok = false;
+                    break;
                 }
             }
         }
@@ -1669,8 +1696,24 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                mzt_find_box(&ui->last_gframe, ID_LIST_VIEWPORT, &qvp) &&
                (qvp.y + qvp.height <= qf.y + 0.5f);
         for (int s = 0; q_ok && s < ui->vis_row_count; ++s) {
-            if (mzt_find_box(&ui->last_gframe, ID_ROW_BASE + (uint64_t)s * 16ULL, &qrow)) {
-                if (qrow.y + qrow.height > qf.y + 0.5f) q_ok = false;
+            gishur_rect vr = {0};
+            if (find_visible_rect(ui, &ui->last_gframe, ID_ROW_BASE + (uint64_t)s * 16ULL, &vr)) {
+                if (vr.y + vr.height > qf.y + 0.5f) q_ok = false;
+            }
+        }
+        for (uint32_t k = 0U; q_ok && k < uf.count; ++k) {
+            const umber_command *cmd = &uf.commands[k];
+            if (cmd->element >= (uint32_t)ID_ROW_BASE &&
+                cmd->element < (uint32_t)(ID_ROW_BASE + 512U * 16U)) {
+                if (cmd->clip == 0U || cmd->clip > uf.clip_count) {
+                    q_ok = false;
+                    break;
+                }
+                const int32_t *cl = &uf.clips[(size_t)(cmd->clip - 1U) * 4U];
+                if ((float)(cl[1] + cl[3]) > qf.y + 1.0f) {
+                    q_ok = false;
+                    break;
+                }
             }
         }
 
@@ -3057,6 +3100,180 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         }
     }
 
+    /* 28. Sub-pixel scrolling across Queue & Library viewports, mid-row click accuracy, presolve cache, and async cover decode */
+    {
+        bool sp_ok = true;
+        mzt_ipc *sp_ipc = mzt_ipc_create();
+        if (sp_ipc == NULL) {
+            sp_ok = false;
+        } else {
+            mzt_ipc_load_bench_fixture(sp_ipc);
+            const mzt_ipc_state *spst = mzt_ipc_get_state(sp_ipc);
+            mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+            mzt_close_all_popups(ui);
+            mzt_sel_clear(ui);
+
+            /* Queue fractional scroll: 3.5 rows -> row 0 starts at vp.y - 0.5*row_h, clipped at vp.y */
+            ui->layout.queue_row_height = 24;
+            ui->layout.tracks_row_height = 24;
+            ui->layout.show_right_sidebar = false;
+            mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+            ui->queue_scroll_y = 24.0 * 3.5;
+            mzt_smooth_cancel(&ui->list_smooth);
+
+            sp_ok = sp_ok &&
+                    mzt_ui_build_frame(ui, width, height, spst, rnd, &uf) &&
+                    validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "subpixel-queue");
+            gishur_box qvp = {0}, qr0 = {0}, qr2 = {0};
+            gishur_rect qr0_vis = {0};
+            sp_ok = sp_ok &&
+                    mzt_find_box(&ui->last_gframe, ID_LIST_VIEWPORT, &qvp) &&
+                    mzt_find_box(&ui->last_gframe, ID_ROW_BASE, &qr0) &&
+                    mzt_find_box(&ui->last_gframe, ID_ROW_BASE + 2ULL * 16ULL, &qr2) &&
+                    find_visible_rect(ui, &ui->last_gframe, ID_ROW_BASE, &qr0_vis) &&
+                    fabsf(qr0.y - (qvp.y - 12.0f)) <= 0.51f &&
+                    qr0_vis.y >= qvp.y - 0.5f &&
+                    qr0_vis.height <= 12.51f &&
+                    ui->vis_row_count > 3 &&
+                    ui->vis_rows[0].global_index == 3;
+            if (!sp_ok) {
+                fprintf(stderr, "smoke-layout: subpixel queue box check failed: qvp.y=%.2f qr0.y=%.2f vis=(%.2f,%.2f) row0=%d\n",
+                        (double)qvp.y, (double)qr0.y, (double)qr0_vis.y, (double)qr0_vis.height,
+                        ui->vis_row_count > 0 ? ui->vis_rows[0].global_index : -1);
+            }
+            if (sp_ok) {
+                /* Click visible bottom half of partially-scrolled top row (row index 3) */
+                send_mouse_btn_ev(ui, sp_ipc, true, SDL_BUTTON_LEFT,
+                                  qvp.x + 48.0f, qvp.y + 6.0f, 1U);
+                send_mouse_btn_ev(ui, sp_ipc, false, SDL_BUTTON_LEFT,
+                                  qvp.x + 48.0f, qvp.y + 6.0f, 1U);
+                sp_ok = (ui->selected_row == 3);
+                if (!sp_ok) fprintf(stderr, "smoke-layout: subpixel queue click row0 got %d expected 3\n", ui->selected_row);
+            }
+            if (sp_ok) {
+                /* Click middle of slot 2 (row index 5) */
+                send_mouse_btn_ev(ui, sp_ipc, true, SDL_BUTTON_LEFT,
+                                  qr2.x + 48.0f, qr2.y + qr2.height * 0.5f, 1U);
+                send_mouse_btn_ev(ui, sp_ipc, false, SDL_BUTTON_LEFT,
+                                  qr2.x + 48.0f, qr2.y + qr2.height * 0.5f, 1U);
+                sp_ok = (ui->selected_row == 5);
+                if (!sp_ok) fprintf(stderr, "smoke-layout: subpixel queue click row2 got %d expected 5\n", ui->selected_row);
+            }
+
+            /* Library fractional scroll across Track Table, Artist Sidebar, Album Grid, and Right Queue */
+            mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+            mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+            ui->layout.tracks_row_height = 24;
+            ui->layout.artists_row_height = 20;
+            ui->layout.rs_queue_row_height = 20;
+            mzt_ui_bench_set_scroll(ui, 24.0 * 3.5, 20.0 * 2.5, 37.5, 20.0 * 1.5, 0.0, 0.0);
+            sp_ok = sp_ok &&
+                    mzt_ui_build_frame(ui, width, height, spst, rnd, &uf) &&
+                    validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "subpixel-library");
+
+            gishur_box lvp = {0}, lr0 = {0}, lr2 = {0};
+            gishur_box avp = {0}, ar0 = {0};
+            gishur_box albvp = {0}, albt0 = {0};
+            gishur_box rsvp = {0}, rsr0 = {0};
+            bool lib_boxes_ok = sp_ok &&
+                    mzt_find_box(&ui->last_gframe, ID_LIST_VIEWPORT, &lvp) &&
+                    mzt_find_box(&ui->last_gframe, ID_ROW_BASE, &lr0) &&
+                    mzt_find_box(&ui->last_gframe, ID_ROW_BASE + 2ULL * 16ULL, &lr2) &&
+                    fabsf(lr0.y - (lvp.y - 12.0f)) <= 0.51f &&
+                    mzt_find_box(&ui->last_gframe, ID_AS_VIEWPORT, &avp) &&
+                    mzt_find_box(&ui->last_gframe, ID_AS_ROW_BASE, &ar0) &&
+                    fabsf(ar0.y - (avp.y - 10.0f)) <= 0.51f &&
+                    mzt_find_box(&ui->last_gframe, ID_ALBUM_GRID, &albvp) &&
+                    mzt_find_box(&ui->last_gframe, ID_ALBUM_TILE_BASE, &albt0) &&
+                    (albt0.y < albvp.y - 1.0f) &&
+                    mzt_find_box(&ui->last_gframe, ID_RS_QUEUE_LIST, &rsvp) &&
+                    mzt_find_box(&ui->last_gframe, ID_RS_QUEUE_ROW_BASE, &rsr0) &&
+                    fabsf(rsr0.y - (rsvp.y - 10.0f)) <= 0.51f;
+            if (sp_ok && !lib_boxes_ok) {
+                fprintf(stderr,
+                        "smoke-layout: subpixel library boxes failed: lvp=%.1f lr0=%.1f avp=%.1f ar0=%.1f albvp=%.1f albt0=%.1f rsvp=%.1f rsr0=%.1f\n",
+                        (double)lvp.y, (double)lr0.y, (double)avp.y, (double)ar0.y,
+                        (double)albvp.y, (double)albt0.y, (double)rsvp.y, (double)rsr0.y);
+            }
+            sp_ok = lib_boxes_ok;
+
+            if (sp_ok) {
+                int expect_idx = ui->vis_rows[2].global_index;
+                send_mouse_btn_ev(ui, sp_ipc, true, SDL_BUTTON_LEFT,
+                                  lr2.x + 48.0f, lr2.y + lr2.height * 0.5f, 1U);
+                send_mouse_btn_ev(ui, sp_ipc, false, SDL_BUTTON_LEFT,
+                                  lr2.x + 48.0f, lr2.y + lr2.height * 0.5f, 1U);
+                sp_ok = (ui->selected_row == expect_idx && expect_idx == 5);
+                if (!sp_ok) fprintf(stderr, "smoke-layout: subpixel library click got %d expected %d\n", ui->selected_row, expect_idx);
+            }
+
+            /* Scroll again and verify presolve shell cache remains valid across scrolled builds */
+            if (sp_ok) {
+                mzt_ui_bench_set_scroll(ui, 24.0 * 4.25, 20.0 * 3.25, 51.25, 20.0 * 2.25, 0.0, 0.0);
+                sp_ok = mzt_ui_build_frame(ui, width, height, spst, rnd, &uf) &&
+                        ui->presolve_cache.valid &&
+                        validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "subpixel-library-cached");
+            }
+
+            /* Verify async background PNG decode queue -> pump -> O(1) cache hit -> clean destroy */
+            if (sp_ok) {
+                char png_tmp[PATH_MAX + 32];
+                char save_err[128] = "";
+                int pn = snprintf(png_tmp, sizeof(png_tmp), "%s.async_cover.png", save_path);
+                bool png_ready = (pn > 0 && (size_t)pn < sizeof(png_tmp)) &&
+                                 mzt_renderer_draw(rnd, &uf, true, false) &&
+                                 mzt_renderer_save_png(rnd, png_tmp, save_err, sizeof(save_err));
+                mzt_ui_post_draw_scrub(ui);
+                if (!png_ready) {
+                    fprintf(stderr, "smoke-layout: async cover temp PNG write failed: %s\n", save_err);
+                    sp_ok = false;
+                } else {
+                    mzt_icon_bank ab;
+                    mzt_icon_bank_init(&ab);
+                    mzt_icon_bank_set_sync_decode(&ab, false);
+                    uint32_t fb = ui->theme->is_dark
+                        ? (uint32_t)MZT_IMG_ALBUM_FALLBACK_DARK
+                        : (uint32_t)MZT_IMG_ALBUM_FALLBACK_LIGHT;
+                    uint32_t first_slot = mzt_icon_bank_resolve_png_file(&ab, rnd, ui->theme,
+                                                                         png_tmp, NULL, NULL, NULL);
+                    bool queued_ok = (first_slot == fb) && mzt_icon_bank_has_pending(&ab);
+                    bool pumped = false;
+                    double deadline = mzt_now_ms() + 2000.0;
+                    while (queued_ok && mzt_now_ms() < deadline) {
+                        if (mzt_icon_bank_pump_decoded(&ab, rnd, 8)) {
+                            pumped = true;
+                            break;
+                        }
+                        SDL_Delay(2);
+                    }
+                    uint32_t loaded_slot = mzt_icon_bank_resolve_png_file(&ab, rnd, ui->theme,
+                                                                          png_tmp, NULL, NULL, NULL);
+                    bool async_ok = queued_ok && pumped &&
+                                    loaded_slot >= (uint32_t)MZT_IMG_COVER_BASE &&
+                                    loaded_slot != fb &&
+                                    !mzt_icon_bank_has_pending(&ab);
+                    mzt_icon_bank_destroy(&ab);
+                    (void)remove(png_tmp);
+                    if (!async_ok) {
+                        fprintf(stderr,
+                                "smoke-layout: async icon bank lifecycle failed (queued=%d pumped=%d slot=%u)\n",
+                                queued_ok ? 1 : 0, pumped ? 1 : 0, (unsigned)loaded_slot);
+                        sp_ok = false;
+                    }
+                }
+            }
+
+            mzt_ipc_destroy(sp_ipc);
+        }
+        mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+        mzt_ui_bench_set_scroll(ui, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        (void)mzt_ui_build_frame(ui, width, height, st, rnd, &uf);
+        if (!sp_ok) {
+            fprintf(stderr, "smoke-layout: subpixel_scroll_and_perf_ok failed\n");
+            return false;
+        }
+    }
+
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
            "\"themes_verified\":[\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
            "\"pane_toggles_ok\":true,\"tab_reorder_ok\":true,\"column_toggles_ok\":true,"
@@ -3073,6 +3290,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"text_prompt_modals_ok\":true,\"multiscript_thai_ok\":true,"
            "\"ext_lazy_stopped_ok\":true,\"ext_uncapped_scroll_ok\":true,\"ext_manager_vault_signin_ok\":true,"
            "\"real_scrobblers_ok\":true,\"qt_dialogs_parity_ok\":true,"
+           "\"subpixel_scroll_and_perf_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
            save_path);
     fflush(stdout);

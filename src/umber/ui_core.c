@@ -278,20 +278,160 @@ const char *mzt_arena_printf(mzt_ui *ui, const char *fmt, ...) {
     return ptr;
 }
 
-const char *mzt_arena_ellipsize(mzt_ui *ui, const char *src, float max_w, uint32_t style_id) {
-    if (src == NULL || src[0] == '\0') return "";
-    if (max_w <= 4.0f || ui->measure_core == NULL) return mzt_arena_printf(ui, "%s", src);
+static uint64_t ui_fnv1a64_bytes(const char *s, size_t len) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    const unsigned char *p = (const unsigned char *)s;
+    for (size_t i = 0U; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static void text_sample_fill(char dst[64], const char *str, size_t len) {
+    if (len <= 64U) {
+        if (len > 0U) memcpy(dst, str, len);
+    } else {
+        memcpy(dst, str, 48U);
+        memcpy(dst + 48U, str + (len - 16U), 16U);
+    }
+}
+
+static bool text_sample_match(const char sample[64], const char *str, size_t len) {
+    if (len <= 64U) {
+        return len == 0U || memcmp(sample, str, len) == 0;
+    }
+    return memcmp(sample, str, 48U) == 0 && memcmp(sample + 48U, str + (len - 16U), 16U) == 0;
+}
+
+static uint32_t float_to_u32_bits(float v) {
+    uint32_t bits = 0U;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+static void ensure_text_cache_core(mzt_ui *ui) {
+    if (ui->text_cache_core != ui->measure_core) {
+        memset(ui->text_measure_cache, 0, sizeof(ui->text_measure_cache));
+        memset(ui->text_ellipsize_cache, 0, sizeof(ui->text_ellipsize_cache));
+        ui->text_cache_core = ui->measure_core;
+    }
+}
+
+static float mzt_measure_text_w_exact(mzt_ui *ui, const char *str, size_t len, uint32_t style_id) {
+    if (ui == NULL || str == NULL || len == 0U) return 0.0f;
+    mzt_text_style st = mzt_style_info(style_id);
+    if (ui->measure_core == NULL) {
+        return (float)len * st.size * 0.56f;
+    }
+    ensure_text_cache_core(ui);
+    uint64_t h = ui_fnv1a64_bytes(str, len);
+    uint32_t sbits = float_to_u32_bits(st.size);
+    uint32_t idx = (uint32_t)((h ^ ((uint64_t)style_id * UINT64_C(0x9e3779b97f4a7c15)) ^
+                               ((uint64_t)sbits << 17)) & (uint64_t)MZT_TEXT_MEASURE_CACHE_MASK);
+    mzt_text_measure_entry *e = &ui->text_measure_cache[idx];
+    if (e->valid && e->hash == h && e->style_id == style_id &&
+        e->size_bits == sbits && e->len == (uint32_t)len &&
+        text_sample_match(e->sample, str, len)) {
+        return e->width;
+    }
+    umber_extent ext = umber_measure(ui->measure_core, str, (uint32_t)len,
+                                     st.size, st.weight, st.family, 0.0f, NULL, 0U);
+    e->hash = h;
+    e->style_id = style_id;
+    e->size_bits = sbits;
+    e->len = (uint32_t)len;
+    e->width = ext.width;
+    text_sample_fill(e->sample, str, len);
+    e->valid = true;
+    return ext.width;
+}
+
+static const char *mzt_arena_copy_bytes(mzt_ui *ui, const char *src, size_t len) {
+    if (ui == NULL || src == NULL || len == 0U) return "";
+    if (ui->text_used + len + 1U > TEXT_ARENA_CAP) {
+        if (ui->text_used + 2U >= TEXT_ARENA_CAP) return "";
+        len = TEXT_ARENA_CAP - ui->text_used - 1U;
+    }
+    char *dst = ui->text_arena + ui->text_used;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+    ui->text_used += len + 1U;
+    return dst;
+}
+
+static const char *mzt_arena_ellipsize_ex(mzt_ui *ui, const char *src, size_t slen,
+                                          float max_w, uint32_t style_id,
+                                          uint32_t *out_len, float *out_w) {
+    if (out_len != NULL) *out_len = 0U;
+    if (out_w != NULL) *out_w = 0.0f;
+    if (src == NULL || slen == 0U) return "";
+    if (max_w <= 4.0f || ui->measure_core == NULL) {
+        const char *cp = mzt_arena_copy_bytes(ui, src, slen);
+        if (out_len != NULL) *out_len = (uint32_t)strlen(cp);
+        if (out_w != NULL) *out_w = mzt_measure_text_w_exact(ui, src, slen, style_id);
+        return cp;
+    }
+    /* Fast path: when full string fits inside max_w, skip HarfBuzz ellipsize shaping completely. */
+    float raw_w = mzt_measure_text_w_exact(ui, src, slen, style_id);
+    if (raw_w <= max_w - 0.5f) {
+        const char *cp = mzt_arena_copy_bytes(ui, src, slen);
+        if (out_len != NULL) *out_len = (uint32_t)strlen(cp);
+        if (out_w != NULL) *out_w = raw_w;
+        return cp;
+    }
+
     size_t avail = TEXT_ARENA_CAP - ui->text_used;
     if (avail < 16U) return "";
+
     mzt_text_style st = mzt_style_info(style_id);
+    uint64_t h = ui_fnv1a64_bytes(src, slen);
+    uint32_t sbits = float_to_u32_bits(st.size);
+    int32_t max_w_px = (int32_t)floorf(max_w);
+    uint32_t eidx = (uint32_t)((h ^ ((uint64_t)style_id * UINT64_C(0x9e3779b97f4a7c15)) ^
+                                ((uint64_t)(uint32_t)max_w_px * UINT64_C(0xbf58476d1ce4e5b9)) ^
+                                ((uint64_t)sbits << 13)) & (uint64_t)MZT_TEXT_ELLIPSIZE_CACHE_MASK);
+    mzt_text_ellipsize_entry *ee = &ui->text_ellipsize_cache[eidx];
+    if (ee->valid && ee->hash == h && ee->style_id == style_id &&
+        ee->size_bits == sbits && ee->max_w_px == max_w_px &&
+        ee->src_len == (uint32_t)slen && text_sample_match(ee->sample, src, slen)) {
+        const char *cp = mzt_arena_copy_bytes(ui, ee->out_text, (size_t)ee->out_len);
+        if (out_len != NULL) *out_len = (uint32_t)strlen(cp);
+        if (out_w != NULL) *out_w = ee->out_width;
+        return cp;
+    }
+
     char *dst = ui->text_arena + ui->text_used;
-    if (umber_ellipsize(ui->measure_core, src, (uint32_t)strlen(src), st.size, st.weight, st.family,
-                        max_w, UMBER_ELLIPSIZE_END, dst, avail, NULL)) {
+    umber_extent ell_ext = {0};
+    if (umber_ellipsize(ui->measure_core, src, (uint32_t)slen, st.size, st.weight, st.family,
+                        max_w, UMBER_ELLIPSIZE_END, dst, avail, &ell_ext)) {
         size_t len = strlen(dst);
         ui->text_used += len + 1U;
+        if (len < sizeof(ee->out_text)) {
+            ee->hash = h;
+            ee->style_id = style_id;
+            ee->size_bits = sbits;
+            ee->max_w_px = max_w_px;
+            ee->src_len = (uint32_t)slen;
+            ee->out_len = (uint32_t)len;
+            ee->out_width = ell_ext.width;
+            text_sample_fill(ee->sample, src, slen);
+            memcpy(ee->out_text, dst, len + 1U);
+            ee->valid = true;
+        }
+        if (out_len != NULL) *out_len = (uint32_t)len;
+        if (out_w != NULL) *out_w = ell_ext.width;
         return dst;
     }
-    return mzt_arena_printf(ui, "%s", src);
+    const char *cp = mzt_arena_copy_bytes(ui, src, slen);
+    if (out_len != NULL) *out_len = (uint32_t)strlen(cp);
+    if (out_w != NULL) *out_w = raw_w;
+    return cp;
+}
+
+const char *mzt_arena_ellipsize(mzt_ui *ui, const char *src, float max_w, uint32_t style_id) {
+    if (src == NULL || src[0] == '\0') return "";
+    return mzt_arena_ellipsize_ex(ui, src, strlen(src), max_w, style_id, NULL, NULL);
 }
 
 void mzt_format_duration(double sec, char out[32]) {
@@ -480,19 +620,19 @@ void mzt_emit_text(mzt_ui *ui, uint32_t elem, const gishur_box *b,
     if (ui->cmd_count >= MAX_COMMANDS || b == NULL || str == NULL || str[0] == '\0') return;
     if (b->width <= 1.0f || b->height <= 1.0f) return;
     mzt_text_style st = mzt_style_info(style_id);
-    const char *fitted = mzt_arena_ellipsize(ui, str, b->width, style_id);
-    if (fitted == NULL || fitted[0] == '\0') return;
-    uint32_t len = (uint32_t)strlen(fitted);
+    uint32_t len = 0U;
+    float fitted_w = 0.0f;
+    const char *fitted = mzt_arena_ellipsize_ex(ui, str, strlen(str), b->width, style_id, &len, &fitted_w);
+    if (fitted == NULL || len == 0U) return;
 
     float tx = b->x;
     float tw_box = b->width;
     if ((center_x || right_x) && ui->measure_core != NULL) {
-        umber_extent ext = umber_measure(ui->measure_core, fitted, len, st.size, st.weight, st.family, 0.0f, NULL, 0U);
-        if (center_x && ext.width < b->width) {
-            tx = b->x + floorf((b->width - ext.width) * 0.5f);
+        if (center_x && fitted_w < b->width) {
+            tx = b->x + floorf((b->width - fitted_w) * 0.5f);
             tw_box = b->width - (tx - b->x) + 4.0f;
-        } else if (right_x && ext.width + 3.0f < b->width) {
-            tx = b->x + floorf(b->width - ext.width - 3.0f);
+        } else if (right_x && fitted_w + 3.0f < b->width) {
+            tx = b->x + floorf(b->width - fitted_w - 3.0f);
             tw_box = b->width - (tx - b->x) + 3.0f;
         }
     }
@@ -958,13 +1098,7 @@ void mzt_emit_stars_row(mzt_ui *ui, uint32_t elem, float x, float cy,
 
 float mzt_measure_text_w(mzt_ui *ui, const char *str, uint32_t style_id) {
     if (str == NULL || str[0] == '\0') return 0.0f;
-    mzt_text_style st = mzt_style_info(style_id);
-    if (ui->measure_core != NULL) {
-        umber_extent ext = umber_measure(ui->measure_core, str, (uint32_t)strlen(str),
-                                         st.size, st.weight, st.family, 0.0f, NULL, 0U);
-        return ceilf(ext.width);
-    }
-    return ceilf((float)strlen(str) * st.size * 0.56f);
+    return ceilf(mzt_measure_text_w_exact(ui, str, strlen(str), style_id));
 }
 
 p6_rect mzt_box_to_p6_rect(const gishur_box *b) {
@@ -987,6 +1121,53 @@ bool mzt_point_in_popup(float px, float py, const mzt_popup_rect *p) {
 }
 
 bool mzt_find_box(const gishur_frame *f, uint64_t id, gishur_box *out) {
+    return gishur_frame_find_box(f, gishur_id_make(id), NULL, out);
+}
+
+void mzt_box_lut_rebuild(mzt_ui *ui, const gishur_frame *f) {
+    if (ui == NULL || f == NULL || f->boxes == NULL || f->ids == NULL ||
+        f->node_count == 0U || f->node_count > (MZT_BOX_LUT_SIZE / 2U)) {
+        if (ui != NULL) ui->box_lut_valid = false;
+        return;
+    }
+    ui->box_lut_cur_gen++;
+    if (ui->box_lut_cur_gen == 0U) {
+        memset(ui->box_lut_gen, 0, sizeof(ui->box_lut_gen));
+        ui->box_lut_cur_gen = 1U;
+    }
+    uint32_t gen = ui->box_lut_cur_gen;
+    for (uint32_t i = 0U; i < f->node_count; ++i) {
+        uint64_t key = f->ids[i].value;
+        uint32_t slot = (uint32_t)(((key * UINT64_C(11400714819323198485)) >> 53) & (uint64_t)MZT_BOX_LUT_MASK);
+        while (ui->box_lut_gen[slot] == gen) {
+            if (ui->box_lut_keys[slot] == key) break;
+            slot = (slot + 1U) & MZT_BOX_LUT_MASK;
+        }
+        if (ui->box_lut_gen[slot] != gen) {
+            ui->box_lut_gen[slot] = gen;
+            ui->box_lut_keys[slot] = key;
+            ui->box_lut_idx[slot] = i;
+        }
+    }
+    ui->box_lut_boxes = f->boxes;
+    ui->box_lut_seq = f->sequence;
+    ui->box_lut_valid = true;
+}
+
+bool mzt_find_box_ui(const mzt_ui *ui, const gishur_frame *f, uint64_t id, gishur_box *out) {
+    if (f == NULL || f->boxes == NULL) return false;
+    if (ui != NULL && ui->box_lut_valid && ui->box_lut_boxes == f->boxes && ui->box_lut_seq == f->sequence) {
+        uint32_t gen = ui->box_lut_cur_gen;
+        uint32_t slot = (uint32_t)(((id * UINT64_C(11400714819323198485)) >> 53) & (uint64_t)MZT_BOX_LUT_MASK);
+        while (ui->box_lut_gen[slot] == gen) {
+            if (ui->box_lut_keys[slot] == id) {
+                if (out != NULL) *out = f->boxes[ui->box_lut_idx[slot]];
+                return true;
+            }
+            slot = (slot + 1U) & MZT_BOX_LUT_MASK;
+        }
+        return false;
+    }
     return gishur_frame_find_box(f, gishur_id_make(id), NULL, out);
 }
 
@@ -1675,6 +1856,8 @@ void mzt_ui_destroy(mzt_ui *ui) {
     p6_text_input_destroy(&ui->filter_albums_input);
     p6_text_input_destroy(&ui->filter_tracks_input);
     p6_text_input_destroy(&ui->modal_text_input);
+    mzt_icon_bank_destroy(&ui->icon_bank);
+    free(ui->tmp_flt_cache_query);
     free(ui->live_search_sent);
     free(ui->live_lib_artist_filter_sent);
     free(ui->live_lib_album_filter_sent);
@@ -1711,6 +1894,7 @@ void mzt_ui_attach_renderer(mzt_ui *ui, mzt_renderer *renderer) {
     if (ui == NULL) return;
     ui->renderer_mut = renderer;
     if (renderer != NULL) {
+        mzt_icon_bank_set_sync_decode(&ui->icon_bank, mzt_renderer_is_offscreen(renderer));
         mzt_icon_bank_sync(&ui->icon_bank, renderer, ui->theme);
     }
 }
@@ -1939,6 +2123,10 @@ bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
     }
     if (mzt_dialogs_tick(ui, now_ms)) dirty = true;
 
+    if (ui->renderer_mut != NULL && mzt_icon_bank_pump_decoded(&ui->icon_bank, ui->renderer_mut, 8)) {
+        dirty = true;
+    }
+
     if (ui->status_notice[0] != '\0' && ui->status_notice_until_ms > 0.0 && now_ms >= ui->status_notice_until_ms) {
         ui->status_notice[0] = '\0';
         ui->status_notice_until_ms = 0.0;
@@ -1956,6 +2144,52 @@ bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
         }
     }
     return dirty;
+}
+
+bool mzt_ui_is_animating(const mzt_ui *ui) {
+    if (ui == NULL) return false;
+    if (ui->list_smooth.active || ui->facet_smooth.active || ui->album_smooth.active ||
+        ui->rs_queue_smooth.active || ui->pl_sb_smooth.active || ui->ext_smooth.active ||
+        ui->dlg.smooth.active) {
+        return true;
+    }
+    if (ui->active_sheet == MZT_SHEET_AUTH &&
+        (ui->ext_mgr_list_smooth.active || ui->ext_mgr_detail_smooth.active)) {
+        return true;
+    }
+    if (ui->seek_dragging || ui->row_drag_active || ui->row_drag_armed ||
+        ui->drag_splitter != MZT_SPLIT_NONE || ui->drag_col_handle >= 0 ||
+        ui->drag_col_reorder_active || ui->drag_tab_active ||
+        ui->list_sb.dragging || ui->facet_sb.dragging || ui->album_sb.dragging ||
+        ui->rs_queue_sb.dragging || ui->pl_sb_sb.dragging || ui->ext_sb.dragging ||
+        ui->dlg.sb.dragging) {
+        return true;
+    }
+    return false;
+}
+
+bool mzt_ui_has_pending_async_work(mzt_ui *ui) {
+    if (ui == NULL) return false;
+    return mzt_icon_bank_has_pending(&ui->icon_bank);
+}
+
+bool mzt_ui_has_focused_text_input(const mzt_ui *ui) {
+    if (ui == NULL) return false;
+    /* Cast is safe because mzt_active_text_input only inspects focused flags. */
+    return mzt_active_text_input((mzt_ui *)ui, NULL, NULL) != NULL;
+}
+
+void mzt_ui_bench_set_scroll(mzt_ui *ui, double main_y, double facet_y, double album_y,
+                             double rs_queue_y, double pl_sb_y, double ext_y) {
+    if (ui == NULL) return;
+    if (ui->view == MZT_VIEW_QUEUE) ui->queue_scroll_y = main_y;
+    else if (ui->view == MZT_VIEW_SEARCH) ui->search_scroll_y = main_y;
+    else ui->library_scroll_y = main_y;
+    ui->facet_scroll_y = facet_y;
+    ui->album_scroll_y = album_y;
+    ui->rs_queue_scroll_y = rs_queue_y;
+    ui->playlist_sidebar_scroll_y = pl_sb_y;
+    ui->ext_scroll_y = ext_y;
 }
 
 bool mzt_ui_take_studio_toggle_request(mzt_ui *ui) {
@@ -3562,6 +3796,28 @@ void mzt_compute_right_split_heights(const mzt_layout_config *cfg, float avail_h
 }
 
 void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh, mzt_shell_metrics *m) {
+    const bool show_status = mzt_ipc_has_active_job(ipc);
+    const bool live_playlists = (ipc != NULL && ipc->conn == MZT_CONN_CONNECTED && ipc->protocol_version >= 2);
+    const bool dyn_q_more = (ipc != NULL && ipc->dynamic_queue_has_more);
+    const bool ext_in_detail = (ipc != NULL && ipc->ext_in_detail);
+
+    const mzt_presolve_cache *pc = &ui->presolve_cache;
+    if (pc->valid &&
+        pc->vw == vw && pc->vh == vh &&
+        pc->view == ui->view &&
+        pc->sheet == ui->active_sheet &&
+        pc->has_active_job == show_status &&
+        pc->live_playlists == live_playlists &&
+        pc->dynamic_queue_has_more == dyn_q_more &&
+        pc->queue_synced_banner == ui->queue_synced_banner &&
+        pc->library_music_explorer == ui->library_music_explorer &&
+        pc->history_subtab == ui->history_subtab &&
+        pc->ext_in_detail == ext_in_detail &&
+        memcmp(&pc->layout, &ui->layout, sizeof(ui->layout)) == 0) {
+        *m = pc->metrics;
+        return;
+    }
+
     m->artist_list_h = 400.0f;
     m->album_w = 560.0f;
     m->album_h = 280.0f;
@@ -3570,7 +3826,6 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
     m->rs_queue_h = 240.0f;
 
     const mzt_layout_config *cfg = &ui->layout;
-    bool show_status = mzt_ipc_has_active_job(ipc);
     float pb_h = (float)(cfg->player_bar_height >= 48 && cfg->player_bar_height <= 96 ? cfg->player_bar_height : 66);
     float body_h = vh
                  - (cfg->show_menu_bar ? 22.0f : 0.0f)
@@ -3774,7 +4029,6 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         lvp.height = gishur_size_grow(0.0f, 0.0f);
         mzt_push_node(ui->gctx, &lvp);
     } else {
-        bool live_playlists = (ipc != NULL && ipc->conn == MZT_CONN_CONNECTED && ipc->protocol_version >= 2);
         bool show_tb = (ui->view == MZT_VIEW_FILES) ||
                        (ui->view == MZT_VIEW_DIAGNOSTICS) ||
                        (ui->view == MZT_VIEW_PLAYLISTS && live_playlists) ||
@@ -3882,7 +4136,71 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         if (mzt_find_box(&tmp, ID_RS_QUEUE_LIST, &b) && b.height > 20.0f) {
             m->rs_queue_h = b.height;
         }
+        ui->presolve_cache.valid = true;
+        ui->presolve_cache.vw = vw;
+        ui->presolve_cache.vh = vh;
+        ui->presolve_cache.view = ui->view;
+        ui->presolve_cache.sheet = ui->active_sheet;
+        ui->presolve_cache.has_active_job = show_status;
+        ui->presolve_cache.live_playlists = live_playlists;
+        ui->presolve_cache.dynamic_queue_has_more = dyn_q_more;
+        ui->presolve_cache.queue_synced_banner = ui->queue_synced_banner;
+        ui->presolve_cache.library_music_explorer = ui->library_music_explorer;
+        ui->presolve_cache.history_subtab = ui->history_subtab;
+        ui->presolve_cache.ext_in_detail = ext_in_detail;
+        ui->presolve_cache.layout = ui->layout;
+        ui->presolve_cache.metrics = *m;
     }
+}
+
+const mzt_cat_track *mzt_resolve_active_track_cached(mzt_ui *ui, const mzt_ipc_state *ipc) {
+    if (ui == NULL) return NULL;
+    const char *cpath = (ipc != NULL) ? ipc->current_path : "";
+    const char *ctitle = (ipc != NULL) ? ipc->current_title : "";
+    if (ui->active_tr_cache_valid &&
+        ui->active_tr_cache_cat_gen == ui->catalog_build_gen &&
+        strcmp(ui->active_tr_cache_path, cpath) == 0 &&
+        strcmp(ui->active_tr_cache_title, ctitle) == 0) {
+        int idx = ui->active_tr_cache_index;
+        if (idx >= 0 && idx < ui->catalog.track_count) {
+            return &ui->catalog.tracks[idx];
+        }
+        if (ui->selected_row >= 0 && ui->selected_row < ui->catalog.track_count) {
+            return &ui->catalog.tracks[ui->selected_row];
+        }
+        if (ui->catalog.track_count > 2) return &ui->catalog.tracks[2];
+        if (ui->catalog.track_count > 0) return &ui->catalog.tracks[0];
+        return NULL;
+    }
+    int found = -1;
+    if (cpath[0] != '\0') {
+        for (int i = 0; i < ui->catalog.track_count; ++i) {
+            if (strcmp(ui->catalog.tracks[i].path, cpath) == 0) {
+                found = i;
+                break;
+            }
+        }
+    }
+    if (found < 0 && ctitle[0] != '\0') {
+        for (int i = 0; i < ui->catalog.track_count; ++i) {
+            if (strcmp(ui->catalog.tracks[i].title, ctitle) == 0) {
+                found = i;
+                break;
+            }
+        }
+    }
+    ui->active_tr_cache_valid = true;
+    ui->active_tr_cache_cat_gen = ui->catalog_build_gen;
+    cat_copy(ui->active_tr_cache_path, sizeof(ui->active_tr_cache_path), cpath);
+    cat_copy(ui->active_tr_cache_title, sizeof(ui->active_tr_cache_title), ctitle);
+    ui->active_tr_cache_index = found;
+    if (found >= 0) return &ui->catalog.tracks[found];
+    if (ui->selected_row >= 0 && ui->selected_row < ui->catalog.track_count) {
+        return &ui->catalog.tracks[ui->selected_row];
+    }
+    if (ui->catalog.track_count > 2) return &ui->catalog.tracks[2];
+    if (ui->catalog.track_count > 0) return &ui->catalog.tracks[0];
+    return NULL;
 }
 
 const mzt_cat_track *mzt_resolve_active_track(const mzt_ui *ui, const mzt_ipc_state *ipc) {
@@ -3938,7 +4256,7 @@ bool mzt_ui_find_node_box(const mzt_ui *ui, uint64_t id, gishur_box *out_box) {
         mzt_find_box(&ui->last_sheet_gframe, id, out_box)) {
         return true;
     }
-    if (ui->has_gframe && mzt_find_box(&ui->last_gframe, id, out_box)) {
+    if (ui->has_gframe && mzt_find_box_ui(ui, &ui->last_gframe, id, out_box)) {
         return true;
     }
     return false;

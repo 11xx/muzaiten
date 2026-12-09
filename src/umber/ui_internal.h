@@ -704,6 +704,55 @@ typedef struct mzt_file_entry {
     bool is_audio;
 } mzt_file_entry;
 
+enum {
+    MZT_TEXT_MEASURE_CACHE_SIZE = 2048,
+    MZT_TEXT_MEASURE_CACHE_MASK = MZT_TEXT_MEASURE_CACHE_SIZE - 1,
+    MZT_TEXT_ELLIPSIZE_CACHE_SIZE = 512,
+    MZT_TEXT_ELLIPSIZE_CACHE_MASK = MZT_TEXT_ELLIPSIZE_CACHE_SIZE - 1,
+    MZT_BOX_LUT_SIZE = 2048,
+    MZT_BOX_LUT_MASK = MZT_BOX_LUT_SIZE - 1,
+};
+
+typedef struct mzt_text_measure_entry {
+    uint64_t hash;
+    uint32_t style_id;
+    uint32_t size_bits;
+    uint32_t len;
+    float width;
+    char sample[64];
+    bool valid;
+} mzt_text_measure_entry;
+
+typedef struct mzt_text_ellipsize_entry {
+    uint64_t hash;
+    uint32_t style_id;
+    uint32_t size_bits;
+    int32_t max_w_px;
+    uint32_t src_len;
+    uint32_t out_len;
+    float out_width;
+    char sample[64];
+    char out_text[128];
+    bool valid;
+} mzt_text_ellipsize_entry;
+
+typedef struct mzt_presolve_cache {
+    bool valid;
+    float vw;
+    float vh;
+    mzt_view view;
+    mzt_sheet sheet;
+    bool has_active_job;
+    bool live_playlists;
+    bool dynamic_queue_has_more;
+    bool queue_synced_banner;
+    bool library_music_explorer;
+    int history_subtab;
+    bool ext_in_detail;
+    mzt_layout_config layout;
+    mzt_shell_metrics metrics;
+} mzt_presolve_cache;
+
 struct mzt_ui {
     umber *measure_core;
     mzt_renderer *renderer_mut;
@@ -1068,7 +1117,9 @@ struct mzt_ui {
 
     /* Library catalog derived from live IPC or preview fallback */
     mzt_catalog catalog;
+    uint64_t catalog_build_gen;
     const mzt_ipc_state *cat_cache_ipc;
+    mzt_conn_state cat_cache_conn;
     uint64_t cat_cache_state_ver;
     uint64_t cat_cache_rating_ver;
     size_t cat_cache_artists;
@@ -1077,6 +1128,8 @@ struct mzt_ui {
     size_t cat_cache_queue;
     mzt_sidebar_tab cat_cache_tab;
     char cat_cache_group_mode[32];
+    char cat_cache_albums_sort[24];
+    bool cat_cache_albums_sort_desc;
     char *cat_cache_artist_filter;
     char *cat_cache_album_filter;
     char *cat_cache_track_filter;
@@ -1084,6 +1137,35 @@ struct mzt_ui {
     char cat_cache_album[128];
     char cat_cache_album_key[256];
     bool cat_cache_valid;
+
+    /* Offline Search / Playlists filtered index cache */
+    bool tmp_flt_cache_valid;
+    mzt_view tmp_flt_cache_view;
+    uint64_t tmp_flt_cache_cat_gen;
+    int tmp_flt_cache_count;
+    bool tmp_flt_cache_is_snap;
+    int tmp_flt_cache_playlist;
+    char *tmp_flt_cache_query;
+
+    /* Active track resolution cache */
+    bool active_tr_cache_valid;
+    uint64_t active_tr_cache_cat_gen;
+    char active_tr_cache_path[512];
+    char active_tr_cache_title[256];
+    int active_tr_cache_index;
+
+    /* Presolved shell metrics cache, O(1) gishur box LUT, and text measurement/ellipsize caches */
+    mzt_presolve_cache presolve_cache;
+    uint64_t box_lut_keys[MZT_BOX_LUT_SIZE];
+    uint32_t box_lut_idx[MZT_BOX_LUT_SIZE];
+    uint32_t box_lut_gen[MZT_BOX_LUT_SIZE];
+    uint32_t box_lut_cur_gen;
+    const gishur_box *box_lut_boxes;
+    uint64_t box_lut_seq;
+    bool box_lut_valid;
+    umber *text_cache_core;
+    mzt_text_measure_entry text_measure_cache[MZT_TEXT_MEASURE_CACHE_SIZE];
+    mzt_text_ellipsize_entry text_ellipsize_cache[MZT_TEXT_ELLIPSIZE_CACHE_SIZE];
 
     /* Settings & Auth Sheets (P6b + P6c) */
     mzt_sheet active_sheet;
@@ -1303,6 +1385,9 @@ void mzt_build_active_columns(mzt_ui *ui);
 void mzt_solve_table_columns(mzt_ui *ui, float table_w, float out_w[MAX_ACTIVE_COLS]);
 void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh, mzt_shell_metrics *m);
 const mzt_cat_track *mzt_resolve_active_track(const mzt_ui *ui, const mzt_ipc_state *ipc);
+const mzt_cat_track *mzt_resolve_active_track_cached(mzt_ui *ui, const mzt_ipc_state *ipc);
+void mzt_box_lut_rebuild(mzt_ui *ui, const gishur_frame *f);
+bool mzt_find_box_ui(const mzt_ui *ui, const gishur_frame *f, uint64_t id, gishur_box *out);
 
 /* Text input geometry bridge & rendering helpers (ui_core.c) */
 typedef struct mzt_text_geom_ctx {

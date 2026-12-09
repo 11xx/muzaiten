@@ -4,7 +4,10 @@
 #include "renderer.h"
 #include "ui_theme.h"
 
+#include <limits.h>
+#include <pthread.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* Reserved UMBER_IMAGE slot indices (1..63 icons & fallbacks, 64..510 cover art LRU pool, 511 Studio thumb). */
@@ -71,6 +74,7 @@ typedef enum mzt_icon_slot {
 
 enum {
     MZT_COVER_CACHE_SLOTS = 384,
+    MZT_COVER_HASH_CAP = 1024,
 };
 
 typedef struct mzt_cover_entry {
@@ -83,15 +87,63 @@ typedef struct mzt_cover_entry {
     bool occupied;
 } mzt_cover_entry;
 
+typedef struct mzt_icon_decode_job {
+    char cache_key[384];
+    char path[PATH_MAX];
+    bool is_sidecar;
+    uint64_t generation;
+} mzt_icon_decode_job;
+
+typedef struct mzt_icon_decode_result {
+    char cache_key[384];
+    uint8_t *rgba;
+    int width;
+    int height;
+    uint8_t avg_r;
+    uint8_t avg_g;
+    uint8_t avg_b;
+    bool ok;
+    bool is_sidecar;
+    uint64_t generation;
+} mzt_icon_decode_result;
+
 typedef struct mzt_icon_bank {
     bool static_uploaded;
     bool theme_uploaded;
     mzt_theme_id uploaded_theme;
     uint64_t lru_clock;
     mzt_cover_entry covers[MZT_COVER_CACHE_SLOTS];
+    int16_t cover_hash[MZT_COVER_HASH_CAP];
+
+    /* Async background PNG decode worker (disabled when sync_decode == true) */
+    bool sync_decode;
+    bool sync_inited;
+    bool worker_started;
+    bool worker_stop;
+    uint64_t invalidation_gen;
+    pthread_t worker_thread;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    mzt_icon_decode_job *pending;
+    size_t pending_count;
+    size_t pending_cap;
+    char inflight_key[384];
+    bool has_inflight;
+    mzt_icon_decode_result *completed;
+    size_t completed_count;
+    size_t completed_cap;
 } mzt_icon_bank;
 
 void mzt_icon_bank_init(mzt_icon_bank *bank);
+void mzt_icon_bank_destroy(mzt_icon_bank *bank);
+void mzt_icon_bank_set_sync_decode(mzt_icon_bank *bank, bool sync_decode);
+
+/* Uploads up to max_uploads_per_frame completed background PNG decodes into R.
+ * Returns true if at least one cover texture landed and callers should redraw. */
+bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_uploads_per_frame);
+
+/* Returns true if async cover decodes are queued, in flight, or awaiting GPU upload. */
+bool mzt_icon_bank_has_pending(mzt_icon_bank *bank);
 
 /* Ensures all 2x supersampled UI icons & vinyl fallbacks are uploaded to R for TH.
  * Static white-mask icons upload once; theme-dependent multi-color icons regenerate on theme switch. */

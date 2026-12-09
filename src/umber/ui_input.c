@@ -4978,8 +4978,13 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             int aidx = ui->vis_album_indices[i];
             if (aidx >= 0 && aidx < ui->catalog.album_count) {
                 const mzt_cat_album *al = &ui->catalog.albums[aidx];
-                if (my >= hit_rect.y + hit_rect.height - 20.0f) {
-                    float star_x0 = floorf(hit_rect.x + (hit_rect.width - 78.0f) * 0.5f);
+                gishur_box tile_b = {0};
+                if (!mzt_find_box(&ui->last_gframe, hit_id, &tile_b)) {
+                    tile_b = (gishur_box){hit_rect.x, hit_rect.y, hit_rect.width, hit_rect.height,
+                                          gishur_attach_idx_invalid(), 0U};
+                }
+                if (my >= tile_b.y + tile_b.height - 20.0f) {
+                    float star_x0 = floorf(tile_b.x + (tile_b.width - 78.0f) * 0.5f);
                     int half_step = (int)floorf((mx - star_x0) / 8.0f) + 1;
                     if (half_step >= 1 && half_step <= 10) {
                         ui->catalog.albums[aidx].avg_rating = half_step * 10;
@@ -5084,7 +5089,9 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 }
                 if (ui->view == MZT_VIEW_LIBRARY) ui->lib_last_panel = 2;
                 if (ui->rating_col_slot >= 0 && col_off == ui->rating_col_slot + 1) {
-                    int half_step = (int)floorf((mx - (hit_rect.x + 6.0f)) / 9.0f) + 1;
+                    gishur_box cell_b = {0};
+                    float cell_x = mzt_find_box(&ui->last_gframe, hit_id, &cell_b) ? cell_b.x : hit_rect.x;
+                    int half_step = (int)floorf((mx - (cell_x + 6.0f)) / 9.0f) + 1;
                     if (half_step < 1) half_step = 1;
                     if (half_step > 10) half_step = 10;
                     cat_set_rating(&ui->catalog, ui->vis_rows[slot].title, half_step * 10);

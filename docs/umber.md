@@ -1,6 +1,6 @@
 # Umber desktop client (`muzaiten-umber`)
 
-`muzaiten-umber` is a Qt-free C11 desktop client for Muzaiten built on Umber (Vulkan GPU renderer with fast CPU startup and asynchronous Vulkan handoff), Gishur layout, and SDL3. It drives the headless `muzaiten-runtime` daemon strictly over the versioned IPC v2 socket protocol while sharing the same library, playlists, listening history, extensions, and profile resolution as the Qt desktop (`muzaiten-desktop`) and CLI (`muzaiten`).
+`muzaiten-umber` is a Qt-free C11 desktop client for Muzaiten built on Umber (direct Vulkan WSI swapchain presentation with 2 frames in flight, tear-free vblank pacing, and graceful offscreen/CPU fallback), Gishur layout, and SDL3. It drives the headless `muzaiten-runtime` daemon strictly over the versioned IPC v2 socket protocol while sharing the same library, playlists, listening history, extensions, and profile resolution as the Qt desktop (`muzaiten-desktop`) and CLI (`muzaiten`).
 
 Both desktop clients coexist in the same installation and operate on the same XDG profile.
 
@@ -75,8 +75,9 @@ muzaiten-umber --demo-fixture
 | `--no-start-runtime` | Do not auto-spawn sibling `muzaiten-runtime` when no socket is listening |
 | `--no-tray` | Disable the StatusNotifierItem system tray icon (window close quits directly) |
 | `--demo-fixture` | Run offline against the built-in Classic demo dataset |
-| `--backend auto\|cpu\|vulkan` | Presentation backend (default: `auto`, fast CPU Frame 0 with async Vulkan handoff) |
+| `--backend auto\|cpu\|vulkan` | Presentation backend (default: `auto`, direct Vulkan WSI swapchain on desktop displays with graceful fallback) |
 | `--wait-vulkan` | In `auto` mode, wait for Vulkan handoff before completing an offscreen capture |
+| `--bench-frames <N>` | Run `N` synthetic sub-pixel scroll frames across views and emit `BENCH_JSON` percentiles |
 | `--size <WxH>`, `--width <px>`, `--height <px>` | Window or offscreen render dimensions (default: `1280x800`) |
 | `--font <path>` | Override the primary sans TrueType font |
 | `--preset classic\|queue-focus\|compact` | Select a built-in workspace layout preset (default: `classic`) |
@@ -222,7 +223,8 @@ scroll stop 0.30
 - **Drag-to-reorder:** table column headers, navigation bar tabs, queue rows, and playlist tracks can be dragged to reorder.
 - **Table artwork presentation:** covers can be displayed in a dedicated `Art` column (`separate`, default), inline within the `Title` column (`inline`), or both (`both`), with four fit modes (`Fit inside cell`, `Fill cell (crop)`, `Fill width`, `Fill height`).
 - **Draggable splitters:** sidebar and view splitters drag smoothly while enforcing minimum pane floors (library left/center/right: `180`/`500`/`220 px`; album grid/track table: `140`/`140 px`; right sidebar queue/track info/album art: `60`/`48`/`120 px`; playlists list/items: `180`/`360 px`).
-- **Smooth scrolling and overlay scrollbars:** wheel scrolling uses finite-stop velocity smoothing (`192 px` base step, `0.30 s` stop) with immediate 1:1 passthrough for precision touchpads; floating zero-gutter overlay scrollbars rest as a 2 px hairline and expand to a 10 px handle on a 16 px edge hover zone.
+- **Smooth sub-pixel scrolling and overlay scrollbars:** all virtualized viewports (track tables, artist sidebar, album grid, right-sidebar queue, playlists sidebar, extensions catalogue, and dialogs) scroll at true sub-pixel precision clipped strictly to viewport bounds, paired with finite-stop velocity smoothing (`192 px` base step, `0.30 s` stop) and immediate 1:1 passthrough for precision touchpads; floating zero-gutter overlay scrollbars rest as a 2 px hairline and expand to a 10 px handle on a 16 px edge hover zone.
+- **High-refresh presentation and async artwork decode:** interactive windows present directly on a Vulkan WSI swapchain (`frames_in_flight = 2`, tear-free `FIFO` by default; `MUZAITEN_VK_VSYNC=0` requests low-latency `MAILBOX`) without per-frame GPU-to-CPU readbacks, coalescing mouse motion, wheel, and resize bursts while pacing active animations to the display's native refresh rate (`60-360 Hz`, overrideable via `MUZAITEN_TARGET_HZ`) and sleeping cleanly when idle. Cover PNG files decode on a background worker thread and upload in bounded per-frame batches so fast scrolling stays smooth.
 - **`Ctrl+Scroll` density zoom:** adjusts per-view row height, padding, or cover size within each surface's bounds:
   - Track table, queue, right-sidebar queue, playlists list/items, and listening history: `18–48 px`
   - Artist sidebar: `18–40 px`

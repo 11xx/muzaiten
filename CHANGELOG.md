@@ -110,6 +110,18 @@
 
 ### Performance
 
+- `muzaiten-umber` now presents interactive desktop windows directly on a Vulkan
+  WSI swapchain (`frames_in_flight = 2`, tear-free `FIFO` by default with
+  `MUZAITEN_VK_VSYNC=0` override and automatic CPU/offscreen fallback) without
+  per-frame GPU stalls or pixel readbacks, paces active animations to the
+  display's native refresh rate (`60-360 Hz`, overrideable via
+  `MUZAITEN_TARGET_HZ`) while coalescing pointer/wheel/resize bursts and
+  sleeping cleanly when idle, scrolls all virtualized viewports at true
+  sub-pixel precision, decodes cover PNG artwork on a background worker thread
+  with bounded per-frame GPU uploads, caches shell presolve metrics and text
+  measurements, and exposes `--bench-frames <N>` for repeatable frame-time
+  benchmarking.
+
 - Indexed chromaprint lookups filter by identity in SQL and avoid reading
   fingerprint payloads when checking whether a service listing is already
   indexed, keeping the first Play after boot responsive on populated profiles.

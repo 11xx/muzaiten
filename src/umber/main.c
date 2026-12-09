@@ -70,6 +70,7 @@ typedef struct cli_opts {
     bool smoke_studio;
     bool timing;
     bool wait_vulkan;
+    int bench_frames;
 } cli_opts;
 
 static void print_usage(const char *prog) {
@@ -120,7 +121,8 @@ static void print_usage(const char *prog) {
             "  --smoke-pins                      Verify studio_pins UAX #29 wrap, UMBF v4 readback, JSON & resize\n"
             "  --smoke-studio                    Verify libumber_studio contract, tabs, boxes, metrics & live tweaks\n"
 #endif
-            "  --timing                          Emit detailed startup and frame timing metrics\n",
+            "  --timing                          Emit detailed startup and frame timing metrics\n"
+            "  --bench-frames <N>                Run N synthetic sub-pixel scroll frames across views and print BENCH_JSON\n",
             prog);
 }
 
@@ -318,6 +320,12 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
             o->timing = true;
         } else if (strcmp(a, "--wait-vulkan") == 0) {
             o->wait_vulkan = true;
+        } else if (strcmp(a, "--bench-frames") == 0 && i + 1 < argc) {
+            o->bench_frames = atoi(argv[++i]);
+            if (o->bench_frames < 1) {
+                fprintf(stderr, "Invalid --bench-frames value (expected >= 1)\n");
+                return false;
+            }
         } else {
             fprintf(stderr, "Unknown argument: %s\n", a);
             print_usage(argv[0]);
@@ -345,6 +353,7 @@ static void print_timings(const mzt_renderer *r, mzt_backend_pref pref) {
     double vk_handoff = t->vk_handoff_ms > 0.0 ? (t->vk_handoff_ms - t->exec_start_ms) : -1.0;
 
     printf("TIMING_JSON {\"backend_pref\":\"%s\",\"active_badge\":\"%s\",\"vulkan_active\":%s,"
+           "\"wsi_direct\":%s,\"wsi_vsync\":%s,"
            "\"exec_to_sdl_ms\":%.3f,\"exec_to_renderer_ms\":%.3f,"
            "\"exec_to_first_frame_ms\":%.3f,\"exec_to_ipc_ready_ms\":%.3f,"
            "\"ipc_ready_to_first_meaningful_frame_ms\":%.3f,\"exec_to_first_meaningful_frame_ms\":%.3f,"
@@ -353,12 +362,264 @@ static void print_timings(const mzt_renderer *r, mzt_backend_pref pref) {
            pref_name,
            mzt_renderer_badge(r),
            mzt_renderer_is_vulkan_active(r) ? "true" : "false",
+           mzt_renderer_is_wsi_active(r) ? "true" : "false",
+           mzt_renderer_is_wsi_vsync(r) ? "true" : "false",
            sdl_ms, rnd_ms, ff_ms, ipc_ms, ipc_to_fmf_ms, fmf_exec_ms,
            vk_ready, vk_handoff, t->last_draw_ms,
            (unsigned long long)t->frames_presented,
            (unsigned long long)t->cpu_frames,
            (unsigned long long)t->vk_frames);
     fflush(stdout);
+}
+
+static int cmp_double_asc(const void *a, const void *b) {
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    if (da < db) return -1;
+    if (da > db) return 1;
+    return 0;
+}
+
+static double percentile_sorted(const double *sorted, int n, double pct) {
+    if (sorted == NULL || n <= 0) return 0.0;
+    if (n == 1) return sorted[0];
+    double rank = (pct / 100.0) * (double)(n - 1);
+    int lo = (int)floor(rank);
+    int hi = (int)ceil(rank);
+    if (lo < 0) lo = 0;
+    if (hi >= n) hi = n - 1;
+    double frac = rank - (double)lo;
+    return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+}
+
+typedef struct bench_view_stats {
+    const char *name;
+    mzt_view view;
+    double build_p50_ms;
+    double build_p95_ms;
+    double draw_p50_ms;
+    double draw_p95_ms;
+    double total_p50_ms;
+    double total_p95_ms;
+    double total_p99_ms;
+} bench_view_stats;
+
+static bool run_bench_frames(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd, const cli_opts *opts) {
+    if (ui == NULL || ipc == NULL || rnd == NULL || opts == NULL || opts->bench_frames < 1) {
+        return false;
+    }
+    if (opts->backend == MZT_BACKEND_AUTO && !mzt_renderer_is_vulkan_active(rnd)) {
+        mzt_renderer_start_async_vulkan(rnd);
+        (void)mzt_renderer_wait_handoff(rnd, 5000);
+    }
+
+    mzt_ipc_load_bench_fixture(ipc);
+    mzt_renderer_mark_ipc_ready(rnd);
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+
+    mzt_ui_apply_preset(ui, opts->has_preset ? opts->preset : MZT_PRESET_CLASSIC, false);
+    if (opts->has_theme) {
+        mzt_ui_set_theme(ui, opts->theme);
+    }
+
+    bench_view_stats views[5] = {
+        {.name = "library",    .view = MZT_VIEW_LIBRARY},
+        {.name = "queue",      .view = MZT_VIEW_QUEUE},
+        {.name = "playlists",  .view = MZT_VIEW_PLAYLISTS},
+        {.name = "search",     .view = MZT_VIEW_SEARCH},
+        {.name = "extensions", .view = MZT_VIEW_EXTENSIONS},
+    };
+
+    int n = opts->bench_frames;
+    double *build_ms = (double *)calloc((size_t)n, sizeof(double));
+    double *draw_ms = (double *)calloc((size_t)n, sizeof(double));
+    double *total_ms = (double *)calloc((size_t)n, sizeof(double));
+    if (build_ms == NULL || draw_ms == NULL || total_ms == NULL) {
+        free(total_ms);
+        free(draw_ms);
+        free(build_ms);
+        fprintf(stderr, "bench-frames: out of memory\n");
+        return false;
+    }
+
+    bool ok = true;
+    umber_frame uf = {0};
+    for (int vi = 0; vi < 5 && ok; ++vi) {
+        mzt_ui_set_view(ui, views[vi].view);
+        mzt_ui_set_search_query(ui, views[vi].view == MZT_VIEW_SEARCH ? "Movement" : "");
+        mzt_ui_bench_set_scroll(ui, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+        /* Warm up text/layout/pipeline caches before sampling steady-state sub-pixel scroll frames. */
+        for (int w = 0; w < 4; ++w) {
+            double ws = (double)w * 1.25;
+            mzt_ui_bench_set_scroll(ui, ws, ws * 0.5, ws, ws * 0.5, ws * 0.5, ws);
+            if (!mzt_ui_build_frame(ui, opts->width, opts->height, st, rnd, &uf) ||
+                !mzt_renderer_draw(rnd, &uf, false, true)) {
+                mzt_ui_post_draw_scrub(ui);
+                fprintf(stderr, "bench-frames: warmup failed on view '%s'\n", views[vi].name);
+                ok = false;
+                break;
+            }
+            mzt_ui_post_draw_scrub(ui);
+        }
+        mzt_renderer_finish(rnd);
+        if (!ok) break;
+
+        for (int f = 0; f < n; ++f) {
+            double s = (double)(f + 1) * 3.75;
+            mzt_ui_bench_set_scroll(ui, s, s * 0.65, s * 1.35, s * 0.50, s * 0.45, s * 1.85);
+            double t0 = mzt_now_ms();
+            if (!mzt_ui_build_frame(ui, opts->width, opts->height, st, rnd, &uf)) {
+                mzt_ui_post_draw_scrub(ui);
+                fprintf(stderr, "bench-frames: build failed on view '%s' frame %d\n", views[vi].name, f);
+                ok = false;
+                break;
+            }
+            double t1 = mzt_now_ms();
+            if (!mzt_renderer_draw(rnd, &uf, false, true)) {
+                mzt_ui_post_draw_scrub(ui);
+                fprintf(stderr, "bench-frames: draw failed on view '%s' frame %d\n", views[vi].name, f);
+                ok = false;
+                break;
+            }
+            double t2 = mzt_now_ms();
+            mzt_ui_post_draw_scrub(ui);
+
+            build_ms[f] = t1 - t0;
+            draw_ms[f] = t2 - t1;
+            total_ms[f] = t2 - t0;
+        }
+        mzt_renderer_finish(rnd);
+        if (!ok) break;
+
+        qsort(build_ms, (size_t)n, sizeof(double), cmp_double_asc);
+        qsort(draw_ms, (size_t)n, sizeof(double), cmp_double_asc);
+        qsort(total_ms, (size_t)n, sizeof(double), cmp_double_asc);
+
+        views[vi].build_p50_ms = percentile_sorted(build_ms, n, 50.0);
+        views[vi].build_p95_ms = percentile_sorted(build_ms, n, 95.0);
+        views[vi].draw_p50_ms = percentile_sorted(draw_ms, n, 50.0);
+        views[vi].draw_p95_ms = percentile_sorted(draw_ms, n, 95.0);
+        views[vi].total_p50_ms = percentile_sorted(total_ms, n, 50.0);
+        views[vi].total_p95_ms = percentile_sorted(total_ms, n, 95.0);
+        views[vi].total_p99_ms = percentile_sorted(total_ms, n, 99.0);
+    }
+
+    free(total_ms);
+    free(draw_ms);
+    free(build_ms);
+    if (!ok) return false;
+
+    const char *backend_str = mzt_renderer_is_vulkan_active(rnd) ? "vulkan" : "cpu";
+    printf("BENCH_JSON {\"backend\":\"%s\",\"frames\":%d,\"width\":%d,\"height\":%d,\"views\":{",
+           backend_str, n, opts->width, opts->height);
+    for (int vi = 0; vi < 5; ++vi) {
+        if (vi > 0) putchar(',');
+        printf("\"%s\":{\"build_p50_ms\":%.3f,\"build_p95_ms\":%.3f,"
+               "\"draw_p50_ms\":%.3f,\"draw_p95_ms\":%.3f,"
+               "\"total_p50_ms\":%.3f,\"total_p95_ms\":%.3f,\"total_p99_ms\":%.3f}",
+               views[vi].name,
+               views[vi].build_p50_ms, views[vi].build_p95_ms,
+               views[vi].draw_p50_ms, views[vi].draw_p95_ms,
+               views[vi].total_p50_ms, views[vi].total_p95_ms, views[vi].total_p99_ms);
+    }
+    printf("}}\n");
+    printf("WSI_INFO interactive_direct_wsi=enabled_for_auto_and_vulkan frames_in_flight=2 "
+           "default_present_mode=fifo_tear_free bench_mode=offscreen_no_readback active_backend=%s\n",
+           backend_str);
+    fflush(stdout);
+    return true;
+}
+
+static double query_display_refresh_hz(SDL_Window *win) {
+    const char *env_hz = getenv("MUZAITEN_TARGET_HZ");
+    if (env_hz != NULL && env_hz[0] != '\0') {
+        char *end = NULL;
+        double parsed = strtod(env_hz, &end);
+        if (end != env_hz && isfinite(parsed) && parsed > 0.0) {
+            if (parsed < 60.0) parsed = 60.0;
+            if (parsed > 360.0) parsed = 360.0;
+            return parsed;
+        }
+    }
+    double hz = 60.0;
+    if (win != NULL) {
+        SDL_DisplayID disp = SDL_GetDisplayForWindow(win);
+        if (disp != 0U) {
+            const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(disp);
+            if (mode != NULL && isfinite((double)mode->refresh_rate) && mode->refresh_rate > 0.0f) {
+                hz = (double)mode->refresh_rate;
+            }
+        }
+    }
+    if (hz < 60.0) hz = 60.0;
+    if (hz > 360.0) hz = 360.0;
+    return hz;
+}
+
+/* Drains queued SDL events while coalescing consecutive motion, wheel, and resize bursts
+ * without reordering intervening button or key events. */
+static bool poll_coalesced_event(SDL_Event *out, SDL_Event *pending, bool *has_pending) {
+    if (*has_pending) {
+        *out = *pending;
+        *has_pending = false;
+    } else if (!SDL_PollEvent(out)) {
+        return false;
+    }
+    if (out->type == SDL_EVENT_MOUSE_MOTION) {
+        SDL_Event next;
+        while (SDL_PollEvent(&next)) {
+            if (next.type == SDL_EVENT_MOUSE_MOTION &&
+                next.motion.windowID == out->motion.windowID &&
+                next.motion.which == out->motion.which &&
+                next.motion.state == out->motion.state) {
+                out->motion.x = next.motion.x;
+                out->motion.y = next.motion.y;
+                out->motion.xrel += next.motion.xrel;
+                out->motion.yrel += next.motion.yrel;
+                out->motion.timestamp = next.motion.timestamp;
+            } else {
+                *pending = next;
+                *has_pending = true;
+                break;
+            }
+        }
+    } else if (out->type == SDL_EVENT_MOUSE_WHEEL) {
+        SDL_Event next;
+        while (SDL_PollEvent(&next)) {
+            if (next.type == SDL_EVENT_MOUSE_WHEEL &&
+                next.wheel.windowID == out->wheel.windowID &&
+                next.wheel.which == out->wheel.which &&
+                next.wheel.direction == out->wheel.direction) {
+                out->wheel.x += next.wheel.x;
+                out->wheel.y += next.wheel.y;
+                out->wheel.integer_x += next.wheel.integer_x;
+                out->wheel.integer_y += next.wheel.integer_y;
+                out->wheel.mouse_x = next.wheel.mouse_x;
+                out->wheel.mouse_y = next.wheel.mouse_y;
+                out->wheel.timestamp = next.wheel.timestamp;
+            } else {
+                *pending = next;
+                *has_pending = true;
+                break;
+            }
+        }
+    } else if (out->type == SDL_EVENT_WINDOW_RESIZED ||
+               out->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+        SDL_Event next;
+        while (SDL_PollEvent(&next)) {
+            if ((next.type == SDL_EVENT_WINDOW_RESIZED ||
+                 next.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) &&
+                next.window.windowID == out->window.windowID) {
+                *out = next;
+            } else {
+                *pending = next;
+                *has_pending = true;
+                break;
+            }
+        }
+    }
+    return true;
 }
 
 static bool run_smoke_ipc(mzt_ipc *ipc, mzt_renderer *rnd, mzt_ui *ui, const cli_opts *opts) {
@@ -607,7 +868,8 @@ int main(int argc, char **argv) {
 
     bool any_smoke = (opts.smoke_ipc || opts.smoke_sheets || opts.smoke_layout ||
                       opts.smoke_pins || opts.smoke_studio);
-    bool offscreen_only = (opts.offscreen_shot != NULL || opts.dump_umbf != NULL || any_smoke);
+    bool offscreen_only = (opts.offscreen_shot != NULL || opts.dump_umbf != NULL ||
+                           opts.bench_frames > 0 || any_smoke);
     char why[256] = "";
 
     if (!offscreen_only) {
@@ -697,6 +959,16 @@ int main(int argc, char **argv) {
 
     bool offline_smoke_only = !opts.smoke_ipc &&
                               (opts.smoke_layout || opts.smoke_pins || opts.smoke_studio);
+
+    if (opts.bench_frames > 0) {
+        bool ok = run_bench_frames(ui, ipc, rnd, &opts);
+        if (opts.timing) print_timings(rnd, opts.backend);
+        mzt_ipc_destroy(ipc);
+        mzt_studio_bridge_destroy(studio);
+        mzt_ui_destroy(ui);
+        mzt_renderer_destroy(rnd);
+        return ok ? 0 : 1;
+    }
 
     if (opts.demo_fixture) {
         mzt_ipc_load_demo_fixture(ipc);
@@ -903,13 +1175,26 @@ int main(int argc, char **argv) {
     bool stop_runtime_on_quit = false;
     bool dirty = true;
     uint64_t last_state_ver = UINT64_MAX;
-    bool vk_kicked = false;
+    bool vk_kicked = mzt_renderer_is_vulkan_active(rnd);
     double last_status_poll_ms = mzt_now_ms();
     double last_play_tick_ms = last_status_poll_ms;
+    double last_caret_tick_ms = last_status_poll_ms;
     SDL_Window *win = mzt_renderer_window(rnd);
+    if (win != NULL) {
+        int pw = win_w;
+        int ph = win_h;
+        if (SDL_GetWindowSizeInPixels(win, &pw, &ph) && pw > 0 && ph > 0) {
+            win_w = pw;
+            win_h = ph;
+        }
+    }
     SDL_WindowID main_win_id = win != NULL ? SDL_GetWindowID(win) : 0U;
+    double refresh_hz = query_display_refresh_hz(win);
     umber_frame last_uf = {0};
     mzt_tray *tray = mzt_tray_create(!opts.no_tray, true, mzt_ipc_owns_runtime(ipc));
+    SDL_Event pending_ev;
+    memset(&pending_ev, 0, sizeof(pending_ev));
+    bool has_pending_ev = false;
 
     while (running) {
         if (g_sig_quit) {
@@ -918,8 +1203,9 @@ int main(int argc, char **argv) {
             break;
         }
 
+        bool pending_resize = false;
         SDL_Event ev;
-        while (SDL_PollEvent(&ev)) {
+        while (poll_coalesced_event(&ev, &pending_ev, &has_pending_ev)) {
             if (ev.type == SDL_EVENT_QUIT) {
                 running = false;
                 stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);
@@ -966,10 +1252,14 @@ int main(int argc, char **argv) {
             }
 
             if (ev.type == SDL_EVENT_WINDOW_RESIZED || ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
-                if (win != NULL) {
+                if (win != NULL && ev.window.windowID == main_win_id) {
                     SDL_GetWindowSizeInPixels(win, &win_w, &win_h);
-                    mzt_renderer_resize(rnd, win_w, win_h);
+                    pending_resize = true;
                     dirty = true;
+                }
+            } else if (ev.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || ev.type == SDL_EVENT_WINDOW_MOVED) {
+                if (win != NULL && ev.window.windowID == main_win_id) {
+                    refresh_hz = query_display_refresh_hz(win);
                 }
             } else if (ev.type == SDL_EVENT_WINDOW_EXPOSED) {
                 dirty = true;
@@ -995,6 +1285,13 @@ int main(int argc, char **argv) {
             }
         }
         if (!running) break;
+
+        if (pending_resize && win != NULL) {
+            SDL_GetWindowSizeInPixels(win, &win_w, &win_h);
+            mzt_renderer_resize(rnd, win_w, win_h);
+            refresh_hz = query_display_refresh_hz(win);
+            dirty = true;
+        }
 
         if (mzt_ipc_poll(ipc, 0)) {
             dirty = true;
@@ -1134,10 +1431,18 @@ int main(int argc, char **argv) {
             dirty = true;
         }
 
-        /* Smooth 60 fps PlayerBar interpolation when timebase is available; fallback poll only when absent. */
+        /* Dual-mode pacing:
+         * - Active mode (smooth scroll, drag, flash, or dirty input): run at full display refresh_hz.
+         * - Idle mode: advance seek bar at ~100 ms when playing and sleep cleanly for near-0% idle CPU. */
+        bool animating = mzt_ui_is_animating(ui) ||
+                         mzt_studio_bridge_is_dragging(studio) ||
+                         mzt_studio_bridge_flash_active(studio, (uint64_t)now);
+        if (animating) {
+            dirty = true;
+        }
         if (st->conn == MZT_CONN_CONNECTED && st->is_playing) {
             if (st->has_timebase) {
-                if ((now - last_play_tick_ms) >= 16.0) {
+                if (!dirty && (now - last_play_tick_ms) >= 100.0) {
                     last_play_tick_ms = now;
                     dirty = true;
                 }
@@ -1146,11 +1451,14 @@ int main(int argc, char **argv) {
                 mzt_ipc_fetch_status(ipc);
             }
         }
-        if (mzt_studio_bridge_flash_active(studio, (uint64_t)now)) {
+        bool caret_focused = mzt_ui_has_focused_text_input(ui);
+        if (!dirty && caret_focused && (now - last_caret_tick_ms) >= 250.0) {
+            last_caret_tick_ms = now;
             dirty = true;
         }
 
         if (dirty) {
+            double frame_start_ms = mzt_now_ms();
             umber_frame uf = {0};
             bool meaningful = (st->conn == MZT_CONN_DEMO || (st->initial_status_done && st->initial_queue_done));
             umber_studio_layout slay;
@@ -1177,9 +1485,46 @@ int main(int argc, char **argv) {
                     }
                 }
             }
+            double frame_end_ms = mzt_now_ms();
+            if (st->is_playing) last_play_tick_ms = frame_end_ms;
             dirty = false;
+
+            /* Active animation pacing when the backend is not vblank-paced by a WSI FIFO swapchain. */
+            bool still_anim = mzt_ui_is_animating(ui) ||
+                              mzt_studio_bridge_is_dragging(studio) ||
+                              mzt_studio_bridge_flash_active(studio, (uint64_t)frame_end_ms);
+            if (still_anim && !mzt_renderer_is_wsi_vsync(rnd)) {
+                double budget_ms = 1000.0 / refresh_hz;
+                double remain_ms = budget_ms - (frame_end_ms - frame_start_ms);
+                if (remain_ms >= 1.0) {
+                    (void)SDL_WaitEventTimeout(NULL, (Sint32)floor(remain_ms));
+                } else if (remain_ms > 0.15) {
+                    SDL_DelayNS((Uint64)(remain_ms * 1000000.0));
+                }
+            }
         } else {
-            SDL_WaitEventTimeout(NULL, 16);
+            int idle_wait_ms = 250;
+            if (mzt_ui_has_pending_async_work(ui)) {
+                idle_wait_ms = 8;
+            } else if (opts.backend == MZT_BACKEND_AUTO && !mzt_renderer_is_vulkan_active(rnd)) {
+                idle_wait_ms = 16;
+            } else {
+                if (st->conn == MZT_CONN_CONNECTED && st->is_playing) {
+                    double next_play_ms = 100.0 - (now - last_play_tick_ms);
+                    int pw = (int)ceil(next_play_ms);
+                    if (pw < 8) pw = 8;
+                    if (pw > 100) pw = 100;
+                    if (pw < idle_wait_ms) idle_wait_ms = pw;
+                }
+                if (caret_focused) {
+                    double next_caret_ms = 250.0 - (now - last_caret_tick_ms);
+                    int cw = (int)ceil(next_caret_ms);
+                    if (cw < 16) cw = 16;
+                    if (cw > 100) cw = 100;
+                    if (cw < idle_wait_ms) idle_wait_ms = cw;
+                }
+            }
+            (void)SDL_WaitEventTimeout(NULL, (Sint32)idle_wait_ms);
         }
     }
 

@@ -86,10 +86,12 @@ bool mzt_smooth_advance(mzt_smooth_scroller *sc, double *io_pos,
     sc->position = clamp_d(sc->position + delta, 0.0, max_scroll);
     if (sc->step_count == 0) {
         sc->active = false;
+        /* Snap cleanly to integer pixel only once glide has completely settled. */
+        sc->position = clamp_d(floor(sc->position + 0.5), 0.0, max_scroll);
     }
 
-    double next = clamp_d(floor(sc->position + 0.5), 0.0, max_scroll);
-    bool changed = (fabs(next - *io_pos) >= 0.5);
+    double next = clamp_d(sc->position, 0.0, max_scroll);
+    bool changed = (fabs(next - *io_pos) >= 1e-3);
     *io_pos = next;
     return changed || sc->active;
 }
@@ -107,8 +109,8 @@ bool mzt_smooth_apply_wheel(mzt_smooth_scroller *sc, double *io_pos,
     double live = clamp_d(*io_pos, 0.0, max_scroll);
     if (immediate) {
         mzt_smooth_cancel(sc);
-        double next = clamp_d(floor(live + delta_px + 0.5), 0.0, max_scroll);
-        if (fabs(next - live) < 0.5) return false;
+        double next = clamp_d(live + delta_px, 0.0, max_scroll);
+        if (fabs(next - live) < 1e-3) return false;
         sc->position = next;
         *io_pos = next;
         return true;
@@ -156,7 +158,11 @@ bool mzt_smooth_apply_wheel(mzt_smooth_scroller *sc, double *io_pos,
 bool mzt_smooth_tick(mzt_smooth_scroller *sc, double *io_pos,
                      double max_scroll, double now_ms) {
     if (sc == NULL || !sc->active || sc->step_count <= 0) return false;
-    double dt = clamp_d((now_ms - sc->last_tick_ms) / 1000.0, 0.002, 0.050);
+    double elapsed_sec = (now_ms - sc->last_tick_ms) / 1000.0;
+    if (elapsed_sec <= 0.0) {
+        return sc->active;
+    }
+    double dt = clamp_d(elapsed_sec, 0.0, 0.050);
     sc->last_tick_ms = now_ms;
     return mzt_smooth_advance(sc, io_pos, dt, max_scroll);
 }
@@ -237,7 +243,7 @@ bool mzt_overlay_sb_mouse_move(mzt_overlay_scrollbar *sb, mzt_smooth_scroller *s
             double next = clamp_d(
                 sb->drag_start_val + (delta * sb->last_max_scroll / (double)sb->drag_track),
                 0.0, sb->last_max_scroll);
-            *io_pos = floor(next + 0.5);
+            *io_pos = next;
             if (sc != NULL) {
                 mzt_smooth_cancel(sc);
                 sc->position = *io_pos;
