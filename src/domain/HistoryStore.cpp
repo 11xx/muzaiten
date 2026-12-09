@@ -818,6 +818,36 @@ CoreResult<std::vector<HistoryDisplayRow>> HistoryStore::recentListens(unsigned 
     });
 }
 
+CoreResult<void> HistoryStore::visitRecentListens(std::uint64_t offset, std::uint64_t limit,
+    const std::function<bool(HistoryDisplayRow &&)> &visit) const
+{
+    return storeResult([&] {
+        const auto &sql = connection().sql;
+        if (pragma(sql, "PRAGMA user_version") < timelineHistorySchemaVersion)
+            fail(CoreErrorCode::MigrationRequired, "Listening history requires a timeline upgrade");
+        constexpr auto maxInt64 = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        const RowId sqlLimit = limit > 0 ? RowId(static_cast<std::int64_t>(std::min(limit, maxInt64))) : RowId(-1);
+        const RowId sqlOffset = RowId(static_cast<std::int64_t>(std::min(offset, maxInt64)));
+        Query rows(sql, R"(SELECT l.public_id,r.body,s.body,l.locally_recorded
+            FROM history_timeline l INDEXED BY history_timeline_recent
+            CROSS JOIN history_record r ON r.rid=l.rid
+            LEFT JOIN history_runtime s ON l.locally_recorded=1 AND s.event_id=l.public_id AND s.kind='native-snapshot'
+            ORDER BY (l.utc_order<X'02') DESC,l.utc_order DESC,l.public_id DESC LIMIT ?1 OFFSET ?2)",
+            sqlLimit, sqlOffset);
+        while (rows.next()) {
+            const auto body = rows.bytes(1), snapshot = rows.bytes(2);
+            HistoryDisplayRow row{
+                {{std::string(rows.text(0)), "listen", Bytes(body.begin(), body.end()), {}},
+                 QByteArray(reinterpret_cast<const char *>(snapshot.data()), snapshot.size())},
+                rows.integer(3) != 0,
+            };
+            if (visit && !visit(std::move(row))) {
+                break;
+            }
+        }
+    });
+}
+
 CoreResult<std::uint64_t> HistoryStore::listenCount() const
 {
     return storeResult([&] {

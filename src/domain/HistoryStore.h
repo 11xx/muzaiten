@@ -198,6 +198,10 @@ public:
     CoreResult<std::vector<Holding>> lineages(std::string_view kind, unsigned limit) const;
     CoreResult<std::vector<NativeHistoryRow>> recentNativeListens(unsigned limit) const;
     CoreResult<std::vector<HistoryDisplayRow>> recentListens(unsigned limit) const;
+    // Streams listens in reverse chronological order starting at `offset`.
+    // `limit == 0` visits every remaining listen without a fixed page cap.
+    CoreResult<void> visitRecentListens(std::uint64_t offset, std::uint64_t limit,
+        const std::function<bool(HistoryDisplayRow &&)> &visit) const;
     CoreResult<std::uint64_t> listenCount() const;
     CoreResult<std::uint64_t> nativeListenCount() const;
     CoreResult<std::uint64_t> importedListenCount() const;

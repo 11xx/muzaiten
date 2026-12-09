@@ -510,6 +510,7 @@ private:
         bool hasMore = false;
     };
     QJsonObject ipcStatus() const;
+    QJsonObject ipcActiveJobsJson() const;
     QJsonObject ipcRuntimeInfo() const;
     QJsonObject ipcPromptJson() const;
     QJsonArray ipcQueueArray() const;
@@ -809,6 +810,16 @@ private:
     ScrobblePermit m_lastFmAuthPermit;
     ExtensionSecretBackend m_lastFmAuthBackend = ExtensionSecretBackend::Keyring;
     HistoryWriter *m_historyWriter = nullptr;
+    struct ActiveScanSnapshot {
+        bool hasProgress = false;
+        qint64 enumerated = 0;
+        qint64 total = 0;
+        qint64 processed = 0;
+        qint64 remaining = 0;
+        QString phase;
+        bool background = false;
+    };
+    ActiveScanSnapshot m_activeScanState;
     bool m_analysisRunning = false;
     bool m_shutdownStarted = false;
     PlaybackProfile m_activePlaybackProfile;

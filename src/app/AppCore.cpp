@@ -649,7 +649,16 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
         });
     }
     m_analysisService = new AnalysisService(m_stores.library(false), m_stores.settings(false), featuresPath(), this);
-    connect(m_scanService, &ScanService::busyChanged, this, [this](bool) { updateRecoveryBulkActivity(); });
+    connect(m_scanService, &ScanService::busyChanged, this, [this](bool busy) {
+        if (!busy) m_activeScanState = {};
+        updateRecoveryBulkActivity();
+    });
+    connect(m_scanService, &ScanService::progress, this, [this](const ScanProgress &value) {
+        m_activeScanState = {true, value.enumerated, value.total, value.processed, value.remaining, value.phase, value.background};
+    });
+    connect(m_scanService, &ScanService::finished, this, [this](const ScanOutcome &) {
+        m_activeScanState = {};
+    });
     connect(m_scanService, &ScanService::notice, this, &AppCore::notice);
     connect(m_importService, &ImportService::notice, this, &AppCore::notice);
     connect(m_ratingSyncService, &RatingSyncService::notice, this, &AppCore::notice);
@@ -3799,17 +3808,43 @@ QJsonObject AppCore::ipcStatus() const
         status.insert(QStringLiteral("can_undo"), m_player->canUndoQueueEdit());
         status.insert(QStringLiteral("can_redo"), m_player->canRedoQueueEdit());
     }
+    const bool dynHasMore = dynamicQueueHasMore();
+    const bool dynLoading = dynamicQueueLoading();
+    const bool dynGenerated = dynamicQueueIsGenerated();
+    QJsonObject queueObj{
+        {QStringLiteral("revision"), static_cast<qint64>(m_player != nullptr ? m_player->queueRevision() : 0)},
+        {QStringLiteral("count"), m_player != nullptr ? static_cast<int>(m_player->queue().size()) : 0},
+        {QStringLiteral("current_index"), m_player != nullptr ? m_player->queueIndex() : -1},
+        {QStringLiteral("play_next_insert_index"), m_player != nullptr ? m_player->playNextInsertIndex() : -1},
+        {QStringLiteral("can_undo"), m_player != nullptr && m_player->canUndoQueueEdit()},
+        {QStringLiteral("can_redo"), m_player != nullptr && m_player->canRedoQueueEdit()},
+        {QStringLiteral("autoplay"), m_queueAutoplay},
+        {QStringLiteral("dynamic_queue_has_more"), dynHasMore},
+        {QStringLiteral("dynamic_queue_loading"), dynLoading},
+        {QStringLiteral("dynamic_queue_generated"), dynGenerated},
+    };
     if (m_queueSession != nullptr) {
+        const bool liveMirror = m_queueSession->playlistSyncMode() == PlaylistSyncMode::LiveMirror;
         status.insert(QStringLiteral("queue_source"), QJsonObject{
             {QStringLiteral("id"), m_queueSession->queueId()},
             {QStringLiteral("kind"), m_queueSession->sourceKind()},
             {QStringLiteral("name"), m_queueSession->sourceName()},
             {QStringLiteral("playlist_id"), m_queueSession->sourcePlaylistId()},
             {QStringLiteral("core_id"), m_queueSession->sourcePlaylistCoreId()},
-            {QStringLiteral("live_mirror"), m_queueSession->playlistSyncMode() == PlaylistSyncMode::LiveMirror},
+            {QStringLiteral("live_mirror"), liveMirror},
         });
+        queueObj.insert(QStringLiteral("live_mirror"), liveMirror);
+        queueObj.insert(QStringLiteral("source_kind"), m_queueSession->sourceKind());
+        queueObj.insert(QStringLiteral("source_name"), m_queueSession->sourceName());
+        queueObj.insert(QStringLiteral("source_playlist_id"), m_queueSession->sourcePlaylistId());
+        queueObj.insert(QStringLiteral("source_playlist_core_id"), m_queueSession->sourcePlaylistCoreId());
     }
+    status.insert(QStringLiteral("queue"), queueObj);
     status.insert(QStringLiteral("autoplay"), m_queueAutoplay);
+    status.insert(QStringLiteral("dynamic_queue_has_more"), dynHasMore);
+    status.insert(QStringLiteral("dynamic_queue_loading"), dynLoading);
+    status.insert(QStringLiteral("dynamic_queue_generated"), dynGenerated);
+    status.insert(QStringLiteral("active_jobs"), ipcActiveJobsJson());
     const QString artKey = m_runtimeIpcV2 != nullptr
         ? m_runtimeIpcV2->currentArtworkKey()
         : (m_player != nullptr ? RuntimeIpcV2::artworkKeyForTrack(m_player->currentTrack()) : QString{});
@@ -3817,6 +3852,125 @@ QJsonObject AppCore::ipcStatus() const
     status.insert(QStringLiteral("artwork_key"), artKey);
     status.insert(QStringLiteral("artwork_path"), artPath);
     return muzaiten::SecretRedactor::global().redactJson(status);
+}
+
+QJsonObject AppCore::ipcActiveJobsJson() const
+{
+    // 1. Library scan / background metadata fill
+    const bool scanRunning = m_scanService != nullptr && m_scanService->running();
+    QString scanText;
+    double scanProgress = -1.0;
+    if (scanRunning) {
+        if (m_activeScanState.hasProgress) {
+            if (m_activeScanState.background) {
+                if (m_activeScanState.phase == QLatin1String("filling") && m_activeScanState.total > 0) {
+                    scanText = QStringLiteral("Filling metadata: %1 tracks remaining").arg(m_activeScanState.remaining);
+                    if (m_activeScanState.remaining <= 0) {
+                        scanProgress = 1.0;
+                    } else if (m_activeScanState.processed > 0) {
+                        const double denom = static_cast<double>(m_activeScanState.processed + m_activeScanState.remaining);
+                        scanProgress = std::clamp(static_cast<double>(m_activeScanState.processed) / denom, 0.0, 1.0);
+                    }
+                } else {
+                    scanText = QStringLiteral("Filling metadata...");
+                }
+            } else if (m_activeScanState.phase == QLatin1String("enumerating")) {
+                scanText = QStringLiteral("Scanning: enumerating files...");
+            } else if (m_activeScanState.total > 0) {
+                scanText = QStringLiteral("Scanning: %1 of %2 (%3 found)")
+                    .arg(m_activeScanState.processed)
+                    .arg(m_activeScanState.total)
+                    .arg(m_activeScanState.enumerated);
+                scanProgress = std::clamp(
+                    static_cast<double>(m_activeScanState.processed) / static_cast<double>(m_activeScanState.total),
+                    0.0, 1.0);
+            } else {
+                scanText = QStringLiteral("Scanning: %1 files found").arg(m_activeScanState.enumerated);
+            }
+        } else {
+            scanText = QStringLiteral("Scanning library...");
+        }
+    }
+
+    // 2. Scrobble backfill
+    const bool backfillRunning = m_backfillStatus.running;
+    QString backfillText;
+    double backfillProgress = -1.0;
+    if (backfillRunning) {
+        const bool isListenBrainz = m_backfillStatus.service == ListenHistoryStore::ListenBrainz;
+        const QString label = isListenBrainz ? QStringLiteral("ListenBrainz import") : QStringLiteral("Last.fm sync");
+        const int storedCount = m_backfillStatus.storedTotal > 0 ? m_backfillStatus.storedTotal : m_backfillStatus.inserted;
+        QString storedStr = QString::number(storedCount);
+        if (m_backfillStatus.totalListens > 0) {
+            storedStr += QStringLiteral(" of ~%1").arg(m_backfillStatus.totalListens);
+            const double numerator = static_cast<double>(storedCount > 0 ? storedCount : m_backfillStatus.processed);
+            backfillProgress = std::clamp(numerator / static_cast<double>(m_backfillStatus.totalListens), 0.0, 1.0);
+        }
+        backfillText = QStringLiteral("%1: %2 processed, %3 stored")
+            .arg(label)
+            .arg(m_backfillStatus.processed)
+            .arg(storedStr);
+    }
+
+    // 3. Audio / feature analysis and feature index maintenance
+    const bool serviceRunning = m_analysisService != nullptr && m_analysisService->running();
+    const bool indexMaint = featureIndexMaintenanceRunning();
+    const bool analysisRunning = m_analysisRunning || serviceRunning || indexMaint;
+    QString analysisText;
+    double analysisProgress = -1.0;
+    if (analysisRunning) {
+        if (serviceRunning) {
+            const AnalysisStatus st = m_analysisService->status();
+            const double completed = st.progress.value(QStringLiteral("completed")).toDouble(-1.0);
+            const double total = st.progress.value(QStringLiteral("total")).toDouble(-1.0);
+            if (total > 0.0 && completed >= 0.0) {
+                analysisProgress = std::clamp(completed / total, 0.0, 1.0);
+            }
+            const QString phase = st.phase.trimmed().toLower();
+            QString phaseText = QStringLiteral("Analyzing audio");
+            if (phase == QLatin1String("grouping")) {
+                phaseText = QStringLiteral("Grouping tracks");
+            } else if (phase == QLatin1String("scalar-features") || phase == QLatin1String("features")) {
+                phaseText = QStringLiteral("Writing audio features");
+            } else if (phase == QLatin1String("semantic-embeddings")) {
+                phaseText = QStringLiteral("Generating semantic embeddings");
+            } else if (phase == QLatin1String("semantic-neighbors")) {
+                phaseText = QStringLiteral("Building similarity neighbors");
+            } else if (phase == QLatin1String("model-download")) {
+                phaseText = QStringLiteral("Downloading semantic model");
+            } else if (phase == QLatin1String("model-convert")) {
+                phaseText = QStringLiteral("Preparing semantic model");
+            }
+            if (total > 0.0 && completed >= 0.0) {
+                if (phase == QLatin1String("model-download")) {
+                    analysisText = QStringLiteral("%1: %2%").arg(phaseText).arg(analysisProgress * 100.0, 0, 'f', 1);
+                } else {
+                    analysisText = QStringLiteral("%1: %2/%3")
+                        .arg(phaseText)
+                        .arg(static_cast<qint64>(std::llround(completed)))
+                        .arg(static_cast<qint64>(std::llround(total)));
+                }
+            } else {
+                analysisText = phaseText + QStringLiteral("...");
+            }
+        } else if (indexMaint) {
+            analysisText = QStringLiteral("Updating feature store indexes...");
+        } else {
+            analysisText = QStringLiteral("Analyzing audio features...");
+        }
+    }
+
+    return {
+        {QStringLiteral("scan_running"), scanRunning},
+        {QStringLiteral("scan_text"), scanText},
+        {QStringLiteral("scan_progress"), scanProgress},
+        {QStringLiteral("backfill_running"), backfillRunning},
+        {QStringLiteral("backfill_text"), backfillText},
+        {QStringLiteral("backfill_progress"), backfillProgress},
+        {QStringLiteral("analysis_running"), analysisRunning},
+        {QStringLiteral("analysis_text"), analysisText},
+        {QStringLiteral("analysis_progress"), analysisProgress},
+    };
 }
 
 QStringList AppCore::pathsForSongKeyOfTrack(const QString &trackPath) const

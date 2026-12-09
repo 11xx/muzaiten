@@ -248,6 +248,16 @@ typedef struct mzt_diag_client {
     uint64_t dropped_deltas;
 } mzt_diag_client;
 
+typedef struct mzt_diff_entry {
+    char kind[16];     /* "added", "removed", "reordered", "moved", "unchanged" */
+    char title[256];
+    char artist[192];
+    char album[192];
+    char path[512];
+    int old_index;     /* -1 when absent */
+    int new_index;     /* -1 when absent */
+} mzt_diff_entry;
+
 typedef struct mzt_ipc_state {
     mzt_conn_state conn;
     char socket_path[512];
@@ -333,7 +343,36 @@ typedef struct mzt_ipc_state {
     bool queue_live_mirror;
     bool queue_autoplay;
     bool queue_autoplay_known;
+    char queue_source_kind[32];
+    int64_t queue_source_playlist_id;
+    char queue_source_core_id[128];
     char queue_source_name[128];
+    bool dynamic_queue_has_more;
+    bool dynamic_queue_loading;
+    bool dynamic_queue_generated;
+
+    /* Active background jobs reported via status.active_jobs */
+    bool scan_running;
+    char scan_text[192];
+    double scan_progress;
+    bool backfill_running;
+    char backfill_text[192];
+    double backfill_progress;
+    bool analysis_running;
+    char analysis_text[192];
+    double analysis_progress;
+
+    /* Queue-vs-playlist diff (dynamically grown) */
+    mzt_diff_entry *diff_entries;
+    size_t diff_entry_count;
+    size_t diff_entry_cap;
+    int diff_added_count;
+    int diff_removed_count;
+    int diff_moved_count;
+    char diff_playlist_name[192];
+    char diff_summary[256];
+    bool diff_loaded;
+    bool diff_loading;
 
     /* Virtualized / sliced queue window */
     mzt_track *queue_items;
@@ -437,7 +476,10 @@ typedef struct mzt_ipc_state {
     size_t history_count;
     size_t history_cap;
     int history_total_listens;
+    bool history_has_more;
+    bool history_loading;
     bool history_loaded;
+    char history_stats_summary[256];
 
     mzt_scrobbler_dest *scrobblers;
     size_t scrobbler_count;
@@ -528,6 +570,12 @@ const mzt_ipc_state *mzt_ipc_get_state(const mzt_ipc *c);
 /* Smooth 60 fps elapsed playback position interpolated from status.timebase. */
 double mzt_ipc_interpolated_elapsed_sec(const mzt_ipc_state *st, double now_ms);
 
+static inline bool mzt_ipc_has_active_job(const mzt_ipc_state *st) {
+    if (st == NULL) return false;
+    return st->scan_running || st->backfill_running || st->analysis_running ||
+           st->radio_loading || st->dynamic_queue_loading;
+}
+
 /* Core v1/v2 fetch & playback dispatchers */
 bool mzt_ipc_fetch_status(mzt_ipc *c);
 bool mzt_ipc_fetch_queue(mzt_ipc *c, int offset, int limit, bool around_current);
@@ -552,12 +600,23 @@ bool mzt_ipc_queue_clear(mzt_ipc *c);
 bool mzt_ipc_queue_deduplicate(mzt_ipc *c);
 bool mzt_ipc_queue_collapse_play_next(mzt_ipc *c);
 bool mzt_ipc_queue_move(mzt_ipc *c, const char *occurrence_id, int fallback_row, int destination);
+bool mzt_ipc_queue_move_many(mzt_ipc *c, const char *const *occurrences, const int *rows,
+                             size_t count, int destination);
 bool mzt_ipc_queue_append_path(mzt_ipc *c, const char *path);
+bool mzt_ipc_queue_append_paths(mzt_ipc *c, const char *const *paths, size_t count);
 bool mzt_ipc_queue_play_next_path(mzt_ipc *c, const char *path);
+bool mzt_ipc_queue_play_next_paths(mzt_ipc *c, const char *const *paths, size_t count);
 bool mzt_ipc_queue_remove(mzt_ipc *c, const char *occurrence_id, int fallback_row);
+bool mzt_ipc_queue_remove_many(mzt_ipc *c, const char *const *occurrences, const int *rows, size_t count);
+bool mzt_ipc_queue_load_more(mzt_ipc *c);
+bool mzt_ipc_fetch_queue_playlist_diff(mzt_ipc *c);
+bool mzt_ipc_queue_playlist_sync(mzt_ipc *c, const char *direction);
 bool mzt_ipc_play_file(mzt_ipc *c, const char *path);
 bool mzt_ipc_stop_after_set(mzt_ipc *c, const char *kind, int value);
 bool mzt_ipc_set_autoplay(mzt_ipc *c, bool enabled);
+static inline bool mzt_ipc_queue_set_autoplay(mzt_ipc *c, bool enabled) {
+    return mzt_ipc_set_autoplay(c, enabled);
+}
 bool mzt_ipc_set_live_mirror(mzt_ipc *c, bool enabled);
 
 /* Library v2 */
@@ -606,11 +665,25 @@ bool mzt_ipc_fetch_playlist_tracks(mzt_ipc *c, int64_t id, const char *core_id, 
 bool mzt_ipc_playlist_play(mzt_ipc *c, int64_t id, const char *core_id, int start_index);
 bool mzt_ipc_playlist_enqueue(mzt_ipc *c, int64_t id, const char *core_id, bool play_next);
 bool mzt_ipc_playlist_create(mzt_ipc *c, const char *name, const char *comment);
+bool mzt_ipc_playlist_create_with_paths(mzt_ipc *c, const char *name, const char *comment,
+                                        const char *const *paths, size_t path_count);
 bool mzt_ipc_playlist_add_item(mzt_ipc *c, int64_t id, const char *core_id, const char *path);
+bool mzt_ipc_playlist_add_items(mzt_ipc *c, int64_t id, const char *core_id,
+                                const char *const *paths, size_t count);
+bool mzt_ipc_playlist_remove_items(mzt_ipc *c, int64_t id, const char *core_id,
+                                   const int64_t *item_ids, const char *const *occurrence_ids,
+                                   size_t count);
+bool mzt_ipc_playlist_reorder_items(mzt_ipc *c, int64_t id, const char *core_id,
+                                    const int64_t *item_ids, const char *const *occurrence_ids,
+                                    size_t count);
 bool mzt_ipc_playlist_rename(mzt_ipc *c, int64_t id, const char *core_id, const char *new_name);
 bool mzt_ipc_playlist_delete(mzt_ipc *c, int64_t id, const char *core_id);
 bool mzt_ipc_snapshot_restore(mzt_ipc *c, const char *key, int play_index);
 bool mzt_ipc_fetch_snapshot_tracks(mzt_ipc *c, const char *key, int offset, int limit);
+static inline bool mzt_ipc_fetch_queue_snapshot_tracks(mzt_ipc *c, const char *key,
+                                                       int offset, int limit) {
+    return mzt_ipc_fetch_snapshot_tracks(c, key, offset, limit);
+}
 bool mzt_ipc_snapshot_save_as(mzt_ipc *c, const char *name);
 bool mzt_ipc_snapshot_remove(mzt_ipc *c, const char *key);
 

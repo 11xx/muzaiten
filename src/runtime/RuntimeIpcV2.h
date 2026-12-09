@@ -193,6 +193,9 @@ private:
     QJsonObject handleQueueCollapsePlayNext();
     QJsonObject handleQueueSetAutoplay(const QJsonObject &args);
     QJsonObject handleQueueSetLiveMirror(const QJsonObject &args);
+    QJsonObject handleQueueLoadMore();
+    QJsonObject handleQueuePlaylistDiff(const QJsonObject &args);
+    QJsonObject handleQueuePlaylistSync(const QJsonObject &args, const QString &effectiveActor);
     QJsonObject handleStopAfterSet(const QJsonObject &args);
     QJsonObject handleShufflePercent(const QJsonObject &args);
 

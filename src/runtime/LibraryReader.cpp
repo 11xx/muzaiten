@@ -286,14 +286,17 @@ std::shared_ptr<const ServiceRoutingTable> LibraryReader::serviceRouting() const
     return m_impl->routing->snapshot();
 }
 
-QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int limit) const
+QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int limit, int offset) const
 {
-    if (!selectedHistory) return history.historyRows(limit);
+    const int safeOffset = std::max(0, offset);
+    if (!selectedHistory) {
+        const int effectiveLimit = limit > 0 ? limit : history.totalCount();
+        if (effectiveLimit <= 0) return {};
+        return history.historyRows(effectiveLimit, safeOffset);
+    }
     using namespace muzaiten;
     const auto snapshot = domain::HistoryStore::open(*selectedHistory);
     if (!snapshot) throw AsyncStoreRejection(Async::errorFromCore(snapshot.error(), QStringLiteral("listen_history")));
-    const auto entries = snapshot->recentListens(limit);
-    if (!entries) throw AsyncStoreRejection(Async::errorFromCore(entries.error(), QStringLiteral("listen_history")));
     QList<ListenHistoryStore::HistoryRow> rows;
     std::optional<LibraryReader::CoreCache::Handle> cachedCore;
     std::optional<domain::CoreStore> fallbackCore;
@@ -316,48 +319,53 @@ QList<ListenHistoryStore::HistoryRow> LibraryReader::Stores::historyRows(int lim
         }
         return nullptr;
     };
-    for (const auto &displayed : *entries) {
-        const auto &entry = displayed.entry;
-        const auto body = musicdata::decodeRecord(entry.listen.body);
-        const auto *at = musicdata::member(body, "at");
-        const auto *utc = musicdata::member(at, "utc");
-        ListenHistoryStore::HistoryRow row;
-        row.locallyRecorded = displayed.locallyRecorded;
-        row.timeKnown = utc != nullptr;
-        row.listenId = QString::fromStdString(*entry.listen.id);
-        if (const auto *positive = musicdata::get<std::uint64_t>(utc))
-            row.listenedAtSecs = static_cast<qint64>(*positive / 1000);
-        if (const auto *negative = musicdata::get<musicdata::Negative>(utc))
-            row.listenedAtSecs = -1 - static_cast<qint64>(negative->argument / 1000);
-        row.track = ListenHistoryStore::trackFromSnapshot(QJsonDocument::fromJson(entry.snapshot).object());
-        if (entry.snapshot.isEmpty()) {
-            const auto *display = musicdata::member(body, "display");
-            const auto text = [display](const char *name) {
-                const auto *value = musicdata::get<std::string>(musicdata::member(display, name));
-                return value ? QString::fromStdString(*value) : QString();
-            };
-            row.track.title = text("title");
-            row.track.artistName = text("artist");
-            row.track.albumTitle = text("album");
-            if (const auto *duration = musicdata::get<std::uint64_t>(musicdata::member(display, "duration_ms"));
-                    duration && *duration <= INT64_MAX)
-                row.track.durationMs = static_cast<qint64>(*duration);
-        }
-        if (row.track.title.isEmpty()) {
-            const auto id = musicdata::textMember(body, "recording");
-            if (!id.empty()) {
-                if (auto *core = resolveCore()) {
-                    const auto recording = core->find(id);
-                    if (recording && *recording)
-                        row.track.title = QString::fromStdString(std::string(musicdata::textMember(
-                            musicdata::decodeRecord((*recording)->body), "title")));
+    ScrobbleDeliveryStore *activeDelivery = delivery ? delivery : (ensureDelivery ? ensureDelivery() : nullptr);
+    const auto visited = snapshot->visitRecentListens(
+        static_cast<std::uint64_t>(safeOffset),
+        limit > 0 ? static_cast<std::uint64_t>(limit) : std::uint64_t{0},
+        [&](domain::HistoryDisplayRow &&displayed) -> bool {
+            const auto &entry = displayed.entry;
+            const auto body = musicdata::decodeRecord(entry.listen.body);
+            const auto *at = musicdata::member(body, "at");
+            const auto *utc = musicdata::member(at, "utc");
+            ListenHistoryStore::HistoryRow row;
+            row.locallyRecorded = displayed.locallyRecorded;
+            row.timeKnown = utc != nullptr;
+            row.listenId = QString::fromStdString(*entry.listen.id);
+            if (const auto *positive = musicdata::get<std::uint64_t>(utc))
+                row.listenedAtSecs = static_cast<qint64>(*positive / 1000);
+            if (const auto *negative = musicdata::get<musicdata::Negative>(utc))
+                row.listenedAtSecs = -1 - static_cast<qint64>(negative->argument / 1000);
+            row.track = ListenHistoryStore::trackFromSnapshot(QJsonDocument::fromJson(entry.snapshot).object());
+            if (entry.snapshot.isEmpty()) {
+                const auto *display = musicdata::member(body, "display");
+                const auto text = [display](const char *name) {
+                    const auto *value = musicdata::get<std::string>(musicdata::member(display, name));
+                    return value ? QString::fromStdString(*value) : QString();
+                };
+                row.track.title = text("title");
+                row.track.artistName = text("artist");
+                row.track.albumTitle = text("album");
+                if (const auto *duration = musicdata::get<std::uint64_t>(musicdata::member(display, "duration_ms"));
+                        duration && *duration <= INT64_MAX)
+                    row.track.durationMs = static_cast<qint64>(*duration);
+            }
+            if (row.track.title.isEmpty()) {
+                const auto id = musicdata::textMember(body, "recording");
+                if (!id.empty()) {
+                    if (auto *core = resolveCore()) {
+                        const auto recording = core->find(id);
+                        if (recording && *recording)
+                            row.track.title = QString::fromStdString(std::string(musicdata::textMember(
+                                musicdata::decodeRecord((*recording)->body), "title")));
+                    }
                 }
             }
-        }
-        ScrobbleDeliveryStore *activeDelivery = delivery ? delivery : (ensureDelivery ? ensureDelivery() : nullptr);
-        if (activeDelivery) row.deliveries = activeDelivery->deliveries(row.listenId);
-        rows.push_back(std::move(row));
-    }
+            if (activeDelivery) row.deliveries = activeDelivery->deliveries(row.listenId);
+            rows.push_back(std::move(row));
+            return true;
+        });
+    if (!visited) throw AsyncStoreRejection(Async::errorFromCore(visited.error(), QStringLiteral("listen_history")));
     return rows;
 }
 

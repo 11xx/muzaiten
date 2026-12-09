@@ -78,7 +78,25 @@ typedef enum mzt_modal_kind {
     MZT_MODAL_ART_RES,
     MZT_MODAL_ABOUT,
     MZT_MODAL_ADD_TO_PLAYLIST,
+    MZT_MODAL_QUEUE_DIFF,
+    MZT_MODAL_HISTORY_STATS,
 } mzt_modal_kind;
+
+typedef enum mzt_pl_sb_kind {
+    MZT_PL_SB_PLAYLIST = 0,
+    MZT_PL_SB_GROUP_HDR,
+    MZT_PL_SB_SNAPSHOT,
+    MZT_PL_SB_SPACER,
+} mzt_pl_sb_kind;
+
+typedef struct mzt_pl_sb_entry {
+    mzt_pl_sb_kind kind;
+    int index;       /* playlist index, snapshot index, or group index (0..2) */
+    int count;       /* track count or group member count */
+    char label[192];
+    char subtitle[64];
+    char key[128];
+} mzt_pl_sb_entry;
 
 enum {
     MZT_CTX_MAX_ITEMS = 32,
@@ -163,12 +181,24 @@ enum {
     ID_AS_LIST_AREA,
     ID_AS_VIEWPORT,
     ID_AS_SCROLLBAR,
+    ID_AS_HEADER,
+    ID_AS_GROUP_BTN,
+    ID_AS_FILTER_BOX,
+    ID_AS_FILTER_CLEAR,
 
     /* Center MainCenterFrame */
     ID_CENTER_PANE = 210,
     ID_ALBUM_PANE,
     ID_ALBUM_GRID,
+    ID_ALBUM_HEADER,
+    ID_ALBUM_FILTER_BOX,
+    ID_ALBUM_FILTER_CLEAR,
+    ID_ALBUM_SORT_BTN,
+    ID_ALBUM_SORT_DIR_BTN,
     ID_ALBUM_ROW_BASE = 220,     /* 220..239 (up to 16 album rows) */
+    ID_TRACK_FILTER_BAR = 240,
+    ID_TRACK_FILTER_BOX,
+    ID_TRACK_FILTER_CLEAR,
     ID_EXPLORER_DRAWER = 300,    /* LibraryMusicExplorer inline tracklist drawer */
     ID_EXPLORER_HDR = 301,
     ID_EXPLORER_ROW_BASE = 302,  /* 302..309 (up to 8 visible drawer tracks) */
@@ -250,15 +280,21 @@ enum {
     ID_EXT_MIX_HDR = 640,
     ID_EXT_MIX_ROW_BASE = 641, /* 641..659 */
 
-    /* Scrobblers rows (8 columns per row, up to 4 rows) */
-    ID_SCROB_ROW_BASE = 660, /* 660 + r*10 + col (660..699) */
-
     /* Playlists toolbar buttons (Play, New, Rename, Delete / Restore) */
     ID_PL_BTN_BASE = 700, /* 700..709 */
 
     /* Extension retry & dynamic destination pills */
     ID_EXT_RETRY_BTN = 710,
     ID_EXT_PILL_BASE = 720, /* 720..735 (up to 16 dynamic destinations) */
+
+    /* Files mode & root controls, floating overlays, and Playlists sidebar viewport */
+    ID_FILES_MODE_LIB = 740,
+    ID_FILES_MODE_SYS,
+    ID_FILES_ROOT_BTN,
+    ID_TOAST_BUBBLE = 750,
+    ID_SEEK_PREVIEW_PILL,
+    ID_PL_SB_VIEWPORT = 755,
+    ID_PL_SB_SCROLLBAR,
 
     /* Bottom Status Bar (24px) */
     ID_STATUS_BAR = 590,
@@ -365,7 +401,9 @@ enum {
     ID_AS_ROW_BASE = 10000,       /* 10000..11999 (artist/facet sidebar rows) */
     ID_ALBUM_TILE_BASE = 12000,   /* 12000..13999 (album grid tiles) */
     ID_RS_QUEUE_ROW_BASE = 14000, /* 14000..15999 (right-sidebar compact queue rows) */
+    ID_PL_SB_ROW_BASE = 16000,    /* 16000..17999 (playlists & saved-queues sidebar rows) */
     ID_ROW_BASE = 20000,          /* 20000 + slot*16 + col (0..15) */
+    ID_SCROB_ROW_BASE = 100000,   /* 100000 + r*10 + col (uncapped scrobbler rows) */
 };
 
 enum {
@@ -590,8 +628,57 @@ struct mzt_ui {
     char selected_album[128];
     char selected_album_key[256];
     int selected_playlist;
+    bool selected_is_snapshot;
+    char selected_snapshot_key[128];
     bool playlists_autosaved_collapsed;
+    bool saved_queue_group_open[3]; /* 0=Saved queues, 1=Auto-saved, 2=Radio sessions (all folded by default) */
+    mzt_pl_sb_entry *pl_sb_entries;
+    int pl_sb_count;
+    int pl_sb_cap;
+    int *vis_pl_sb_indices;
+    int vis_pl_sb_count;
+    int vis_pl_sb_cap;
+    double playlist_sidebar_scroll_y;
+    double last_playlist_sidebar_max_scroll;
+    mzt_smooth_scroller pl_sb_smooth;
+    mzt_overlay_scrollbar pl_sb_sb;
+
+    /* Uncapped multi-selection & focus state (selected_row mirrors focused_row) */
     int selected_row;
+    int *selected_rows;
+    int selected_row_count;
+    int selected_row_cap;
+    int selection_anchor_row;
+    int focused_row;
+    int last_table_total_rows;
+
+    /* Seek scrubbing & hover timestamp preview */
+    bool seek_dragging;
+    double seek_drag_ratio;
+    gishur_box last_seek_box;
+    bool has_last_seek_box;
+    bool seek_hover_active;
+    double seek_hover_ratio;
+    float seek_hover_x;
+
+    /* Row drag-to-reorder (Queue & Playlists) */
+    bool row_drag_armed;
+    bool row_drag_active;
+    mzt_view row_drag_view;
+    int row_drag_src_row;
+    float row_drag_start_x;
+    float row_drag_start_y;
+    int row_drag_drop_row;
+
+    /* Library inline panel filter bars (0=artists, 1=albums, 2=tracks) */
+    char lib_artist_filter[160];
+    char lib_album_filter[160];
+    char lib_track_filter[160];
+    int lib_active_filter_panel; /* -1=none, 0=artist, 1=album, 2=track */
+    int lib_last_panel;          /* last focused/hovered library panel for Ctrl+F */
+    bool lib_filter_dirty;
+    double lib_filter_dirty_ms;
+
     bool autoplay_enabled;
     int track_preference; /* 0=none, 1=liked, -1=disliked */
     bool queue_synced_banner;
@@ -604,6 +691,10 @@ struct mzt_ui {
     bool volume_popover_open;
     bool heart_menu_open;
     bool details_dialog_open;
+    bool group_by_dropdown_open;
+    bool album_sort_dropdown_open;
+    bool files_root_dropdown_open;
+    bool diff_modal_open;
     bool menu_show_guessed_meta;
     bool menu_compact_menu;
     bool menu_tray_icon;
@@ -612,6 +703,15 @@ struct mzt_ui {
     mzt_modal_kind active_modal;
     char modal_add_pl_path[512];
     char modal_add_pl_title[192];
+    char (*modal_add_pl_paths)[512];
+    int modal_add_pl_path_count;
+    int modal_add_pl_path_cap;
+    double add_pl_scroll_y;
+    double add_pl_max_scroll;
+    double diff_modal_scroll_y;
+    double diff_modal_max_scroll;
+    double files_root_scroll_y;
+    double files_root_max_scroll;
     mzt_popup_rect popup_menu_rect;
     mzt_popup_rect popup_compact_picker_rect;
     int compact_picker_hover;
@@ -623,6 +723,15 @@ struct mzt_ui {
     mzt_popup_rect popup_details_close_rect;
     mzt_popup_rect popup_modal_rect;
     mzt_popup_rect popup_modal_close_rect;
+    mzt_popup_rect popup_toast_rect;
+    mzt_popup_rect popup_group_by_rect;
+    mzt_popup_rect popup_album_sort_rect;
+    mzt_popup_rect popup_files_root_rect;
+    mzt_popup_rect popup_add_pl_list_rect;
+    mzt_popup_rect popup_add_pl_new_rect;
+    mzt_popup_rect popup_diff_list_rect;
+    mzt_popup_rect popup_diff_btn_update_rect;
+    mzt_popup_rect popup_diff_btn_reset_rect;
 
     /* Draggable splitters, column resize/reorder & tab drag-reorder state */
     mzt_splitter_id hover_splitter;
@@ -700,6 +809,12 @@ struct mzt_ui {
     bool live_lib_init_requested;
     uint64_t live_seen_lib_rev;
     mzt_sidebar_tab live_lib_tab_sent;
+    char live_lib_group_mode_sent[32];
+    char live_lib_album_sort_sent[24];
+    bool live_lib_album_sort_desc_sent;
+    char live_lib_artist_filter_sent[160];
+    char live_lib_album_filter_sent[160];
+    char live_lib_track_filter_sent[160];
     char live_lib_facet_sent[128];
     char live_lib_album_sent[256];
     int live_lib_artist_req_off;
@@ -728,6 +843,7 @@ struct mzt_ui {
     bool live_history_requested;
     uint64_t live_seen_scrobble_rev;
     int live_history_dest_sent;
+    int live_history_req_off;
 
     bool live_ext_list_requested;
     uint64_t live_seen_ext_rev;
@@ -763,6 +879,10 @@ struct mzt_ui {
     size_t cat_cache_tracks;
     size_t cat_cache_queue;
     mzt_sidebar_tab cat_cache_tab;
+    char cat_cache_group_mode[32];
+    char cat_cache_artist_filter[160];
+    char cat_cache_album_filter[160];
+    char cat_cache_track_filter[160];
     char cat_cache_facet[128];
     char cat_cache_album[128];
     char cat_cache_album_key[256];
@@ -898,6 +1018,24 @@ void mzt_ui_sync_cursor(mzt_ui *ui, int cursor_kind);
 void mzt_refresh_files_entries(mzt_ui *ui);
 void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc);
 
+/* Unified overlay hover guard: returns true while any menu, popover, dropdown, sheet, or modal is open. */
+static inline bool mzt_has_any_overlay(const mzt_ui *ui) {
+    if (ui == NULL) return false;
+    return ui->active_sheet != MZT_SHEET_NONE ||
+           ui->open_menu_idx >= 0 ||
+           ui->compact_menu_open ||
+           ui->ctx_menu.open ||
+           ui->active_modal != MZT_MODAL_NONE ||
+           ui->diff_modal_open ||
+           ui->ext_dropdown_open ||
+           ui->volume_popover_open ||
+           ui->heart_menu_open ||
+           ui->details_dialog_open ||
+           ui->group_by_dropdown_open ||
+           ui->album_sort_dropdown_open ||
+           ui->files_root_dropdown_open;
+}
+
 /* Dynamic viewport/table buffer capacity helpers (ui_core.c) */
 bool mzt_ui_ensure_vis_rows(mzt_ui *ui, int need);
 bool mzt_ui_ensure_vis_facets(mzt_ui *ui, int need);
@@ -905,6 +1043,23 @@ bool mzt_ui_ensure_vis_albums(mzt_ui *ui, int need);
 bool mzt_ui_ensure_vis_rs_rows(mzt_ui *ui, int need);
 bool mzt_ui_ensure_files_entries(mzt_ui *ui, int need);
 bool mzt_ui_ensure_tmp_filtered(mzt_ui *ui, int need);
+bool mzt_ui_ensure_pl_sb_entries(mzt_ui *ui, int need);
+bool mzt_ui_ensure_vis_pl_sb(mzt_ui *ui, int need);
+bool mzt_ui_set_add_pl_paths(mzt_ui *ui, const char *const *paths, int count);
+
+/* Uncapped multi-selection helpers (ui_core.c) */
+void mzt_sel_clear(mzt_ui *ui);
+bool mzt_sel_contains(const mzt_ui *ui, int row);
+bool mzt_sel_add(mzt_ui *ui, int row);
+void mzt_sel_toggle(mzt_ui *ui, int row);
+void mzt_sel_set_single(mzt_ui *ui, int row);
+void mzt_sel_set_range(mzt_ui *ui, int anchor, int target);
+void mzt_sel_select_all(mzt_ui *ui, int total_rows);
+
+/* Playlists sidebar snapshot grouping helper (0=Saved queues, 1=Auto-saved, 2=Radio sessions) */
+int mzt_snapshot_group_index(const char *kind);
+const char *mzt_group_mode_label(const char *group_mode);
+const char *mzt_album_sort_label(const char *sort_mode);
 
 /* Canonical artwork lookup key shared between ui_build.c and ui_core.c */
 static inline void mzt_format_track_art_key(const char *artwork_key, const char *ext_id,

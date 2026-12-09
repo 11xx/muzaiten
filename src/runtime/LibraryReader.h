@@ -60,7 +60,7 @@ public:
         QVector<Track> mpdTracksForArtist(const QString &artist, const QString &musicDirectory,
             const QStringList &albums) const;
 
-        QList<ListenHistoryStore::HistoryRow> historyRows(int limit) const;
+        QList<ListenHistoryStore::HistoryRow> historyRows(int limit, int offset = 0) const;
         int totalListens() const;
         int deliveryCount(const QString &destination, bool sent) const;
     };

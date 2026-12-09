@@ -103,9 +103,9 @@ typedef struct mzt_layout_config {
     bool library_explorer_mode;
     int artists_row_height;         /* 18..40, default 18 */
     bool artists_show_counts;       /* default true */
-    char artists_group_by[24];      /* album_artist|track_artist|genre|year|composer */
+    char artists_group_by[32];      /* album_artist|album_artist_combined|track_artist|genre|year|composer */
     int albums_art_size;            /* 96..260, default 176 */
-    char albums_sort[24];           /* year|title|rating|track_count|recent */
+    char albums_sort[24];           /* year|title|artist|rating|track_count|recent */
     bool albums_sort_desc;          /* default true */
     int tracks_row_height;          /* 18..48, default 20 */
     mzt_art_mode tracks_art_mode;   /* separate|inline|both */
