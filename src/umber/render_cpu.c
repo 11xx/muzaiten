@@ -15,7 +15,7 @@
 #endif
 
 enum {
-    CPU_MAX_FACES = 24,
+    CPU_MAX_FACES = 48,
     GLYPH_CACHE_SLOTS = 2048,
     CPU_MAX_IMAGES = 512,
 };
@@ -32,12 +32,14 @@ typedef struct cpu_face_entry {
     int weight;
     uint16_t group;
     int current_px;
+    float strike_scale;
     hb_font_t *hb_font;
 } cpu_face_entry;
 
 typedef struct glyph_entry {
     uint64_t key; /* packed: face_idx(8) | px(16) | glyph_id(32) */
     bool used;
+    bool is_color;
     int width;
     int height;
     int left;
@@ -460,6 +462,35 @@ static int pick_face_idx(const mzt_cpu_raster *r, uint32_t family, int weight) {
     return best;
 }
 
+static bool ensure_face_px(cpu_face_entry *fe, int px) {
+    if (fe == NULL || fe->ft_face == NULL) return false;
+    if (fe->current_px == px) return true;
+    if (FT_IS_SCALABLE(fe->ft_face)) {
+        if (FT_Set_Pixel_Sizes(fe->ft_face, 0U, (FT_UInt)px) != 0) return false;
+        fe->strike_scale = 1.0f;
+    } else if (fe->ft_face->num_fixed_sizes > 0 && fe->ft_face->available_sizes != NULL) {
+        int best = 0;
+        int best_diff = abs((int)fe->ft_face->available_sizes[0].height - px);
+        for (int si = 1; si < fe->ft_face->num_fixed_sizes; ++si) {
+            int diff = abs((int)fe->ft_face->available_sizes[si].height - px);
+            if (diff < best_diff) {
+                best_diff = diff;
+                best = si;
+            }
+        }
+        if (FT_Select_Size(fe->ft_face, best) != 0) return false;
+        float strike_h = fe->ft_face->size->metrics.y_ppem > 0
+            ? (float)fe->ft_face->size->metrics.y_ppem
+            : (float)fe->ft_face->available_sizes[best].height;
+        fe->strike_scale = (strike_h > 0.5f) ? ((float)px / strike_h) : 1.0f;
+    } else {
+        return false;
+    }
+    hb_ft_font_changed(fe->hb_font);
+    fe->current_px = px;
+    return true;
+}
+
 static const glyph_entry *get_cached_glyph(mzt_cpu_raster *r, int face_idx, int px, uint32_t gid) {
     uint64_t key = ((uint64_t)(uint32_t)face_idx << 48) | ((uint64_t)(uint32_t)px << 32) | (uint64_t)gid;
     uint32_t slot = (uint32_t)((key * 11400714819323198485ULL) >> 53) & (GLYPH_CACHE_SLOTS - 1U);
@@ -467,31 +498,93 @@ static const glyph_entry *get_cached_glyph(mzt_cpu_raster *r, int face_idx, int 
     if (e->used && e->key == key) return e;
 
     cpu_face_entry *fe = &r->faces[face_idx];
-    if (fe->current_px != px) {
-        FT_Set_Pixel_Sizes(fe->ft_face, 0U, (FT_UInt)px);
-        hb_ft_font_changed(fe->hb_font);
-        fe->current_px = px;
-    }
+    if (!ensure_face_px(fe, px)) return NULL;
 
-    if (FT_Load_Glyph(fe->ft_face, gid, FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT) != 0) {
+    FT_Int32 load_flags = FT_IS_SCALABLE(fe->ft_face)
+        ? (FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT)
+        : (FT_LOAD_COLOR | FT_LOAD_RENDER);
+    if (FT_Load_Glyph(fe->ft_face, gid, load_flags) != 0) {
         return NULL;
     }
 
     free(e->bitmap);
     e->bitmap = NULL;
+    e->is_color = false;
     FT_GlyphSlot g = fe->ft_face->glyph;
     int bw = (int)g->bitmap.width;
     int bh = (int)g->bitmap.rows;
+    int pitch = g->bitmap.pitch;
+    int abs_pitch = abs(pitch);
     if (bw > 0 && bh > 0 && g->bitmap.buffer != NULL) {
+        if (g->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA) {
+            float sc = fe->strike_scale > 0.0f ? fe->strike_scale : 1.0f;
+            int dw = (int)lroundf((float)bw * sc);
+            int dh = (int)lroundf((float)bh * sc);
+            if (dw < 1) dw = 1;
+            if (dh < 1) dh = 1;
+            e->bitmap = (uint8_t *)malloc((size_t)dw * (size_t)dh * 4U);
+            if (e->bitmap == NULL) {
+                e->used = false;
+                return NULL;
+            }
+            for (int dy = 0; dy < dh; ++dy) {
+                int sy = (int)floorf(((float)dy + 0.5f) * (float)bh / (float)dh);
+                if (sy < 0) sy = 0;
+                if (sy >= bh) sy = bh - 1;
+                int src_row = pitch >= 0 ? sy : (bh - 1 - sy);
+                const uint8_t *srow = g->bitmap.buffer + (size_t)src_row * (size_t)abs_pitch;
+                uint8_t *drow = e->bitmap + (size_t)dy * (size_t)dw * 4U;
+                for (int dx = 0; dx < dw; ++dx) {
+                    int sx = (int)floorf(((float)dx + 0.5f) * (float)bw / (float)dw);
+                    if (sx < 0) sx = 0;
+                    if (sx >= bw) sx = bw - 1;
+                    const uint8_t *sp = srow + (size_t)sx * 4U;
+                    uint8_t a = sp[3];
+                    uint8_t cr = sp[2], cg = sp[1], cb = sp[0];
+                    if (a > 0U && a < 255U) {
+                        uint32_t ur = ((uint32_t)cr * 255U + (uint32_t)a / 2U) / (uint32_t)a;
+                        uint32_t ug = ((uint32_t)cg * 255U + (uint32_t)a / 2U) / (uint32_t)a;
+                        uint32_t ub = ((uint32_t)cb * 255U + (uint32_t)a / 2U) / (uint32_t)a;
+                        cr = (uint8_t)(ur > 255U ? 255U : ur);
+                        cg = (uint8_t)(ug > 255U ? 255U : ug);
+                        cb = (uint8_t)(ub > 255U ? 255U : ub);
+                    }
+                    drow[(size_t)dx * 4U + 0U] = cr;
+                    drow[(size_t)dx * 4U + 1U] = cg;
+                    drow[(size_t)dx * 4U + 2U] = cb;
+                    drow[(size_t)dx * 4U + 3U] = a;
+                }
+            }
+            e->is_color = true;
+            e->width = dw;
+            e->height = dh;
+            e->left = (int)lroundf((float)g->bitmap_left * sc);
+            e->top = (int)lroundf((float)g->bitmap_top * sc);
+            e->key = key;
+            e->used = true;
+            return e;
+        }
         e->bitmap = (uint8_t *)malloc((size_t)bw * (size_t)bh);
         if (e->bitmap == NULL) {
             e->used = false;
             return NULL;
         }
-        for (int row = 0; row < bh; ++row) {
-            memcpy(e->bitmap + (size_t)row * (size_t)bw,
-                   g->bitmap.buffer + (size_t)row * (size_t)abs(g->bitmap.pitch),
-                   (size_t)bw);
+        if (g->bitmap.pixel_mode == FT_PIXEL_MODE_MONO) {
+            for (int row = 0; row < bh; ++row) {
+                int src_row = pitch >= 0 ? row : (bh - 1 - row);
+                const uint8_t *srow = g->bitmap.buffer + (size_t)src_row * (size_t)abs_pitch;
+                uint8_t *drow = e->bitmap + (size_t)row * (size_t)bw;
+                for (int col = 0; col < bw; ++col) {
+                    drow[col] = ((srow[col >> 3] >> (7 - (col & 7))) & 1U) ? 255U : 0U;
+                }
+            }
+        } else {
+            for (int row = 0; row < bh; ++row) {
+                int src_row = pitch >= 0 ? row : (bh - 1 - row);
+                memcpy(e->bitmap + (size_t)row * (size_t)bw,
+                       g->bitmap.buffer + (size_t)src_row * (size_t)abs_pitch,
+                       (size_t)bw);
+            }
         }
     }
     e->key = key;
@@ -553,14 +646,6 @@ static size_t decode_utf8_cp(const char *s, size_t avail, uint32_t *out_cp) {
     return 1U;
 }
 
-static void ensure_face_px(cpu_face_entry *fe, int px) {
-    if (fe->current_px != px) {
-        FT_Set_Pixel_Sizes(fe->ft_face, 0U, (FT_UInt)px);
-        hb_ft_font_changed(fe->hb_font);
-        fe->current_px = px;
-    }
-}
-
 static bool shared_script(hb_script_t script) {
     return script == HB_SCRIPT_COMMON || script == HB_SCRIPT_INHERITED || script == HB_SCRIPT_UNKNOWN;
 }
@@ -576,6 +661,9 @@ static bool same_shaping(hb_script_t a, hb_script_t b) {
 static int resolve_cp_face_idx(const mzt_cpu_raster *r, int primary_idx, int prev_idx,
                                int weight, uint32_t cp, bool inherited) {
     const cpu_face_entry *primary = &r->faces[primary_idx];
+    if ((cp == 0x200DU || cp == 0x200CU) && prev_idx >= 0) {
+        return prev_idx;
+    }
     if (inherited && prev_idx >= 0 &&
         FT_Get_Char_Index(r->faces[prev_idx].ft_face, cp) != 0U) {
         return prev_idx;
@@ -610,13 +698,120 @@ static int resolve_cp_face_idx(const mzt_cpu_raster *r, int primary_idx, int pre
     return best >= 0 ? best : primary_idx;
 }
 
+typedef struct cpu_run_iter {
+    const mzt_cpu_raster *r;
+    const char *text;
+    size_t total_len;
+    size_t pos;
+    int primary_idx;
+    int weight;
+    hb_unicode_funcs_t *unicode;
+    bool has_pending;
+    int pend_fidx;
+    hb_script_t pend_script;
+    size_t pend_start;
+    size_t pend_end;
+} cpu_run_iter;
+
+typedef struct cpu_text_run {
+    int face_idx;
+    size_t start;
+    size_t end;
+} cpu_text_run;
+
+static void cpu_run_iter_init(cpu_run_iter *it, const mzt_cpu_raster *r,
+                              const char *text, size_t total_len,
+                              int primary_idx, int weight) {
+    memset(it, 0, sizeof(*it));
+    it->r = r;
+    it->text = text;
+    it->total_len = total_len;
+    it->primary_idx = primary_idx;
+    it->weight = weight;
+    it->unicode = hb_unicode_funcs_get_default();
+    it->pend_fidx = -1;
+    it->pend_script = HB_SCRIPT_INVALID;
+}
+
+static bool cpu_run_iter_next(cpu_run_iter *it, cpu_text_run *out_run) {
+    int run_fidx = -1;
+    hb_script_t run_script = HB_SCRIPT_INVALID;
+    size_t run_start = 0U;
+    size_t run_end = 0U;
+
+    if (it->has_pending) {
+        run_fidx = it->pend_fidx;
+        run_script = it->pend_script;
+        run_start = it->pend_start;
+        run_end = it->pend_end;
+        it->has_pending = false;
+    }
+
+    while (it->pos < it->total_len) {
+        size_t cp_start = it->pos;
+        uint32_t cp = 0U;
+        size_t step = decode_utf8_cp(it->text + it->pos, it->total_len - it->pos, &cp);
+        if (step == 0U) break;
+        it->pos += step;
+
+        if (it->pos < it->total_len) {
+            uint32_t sel = 0U;
+            size_t sel_step = decode_utf8_cp(it->text + it->pos, it->total_len - it->pos, &sel);
+            if (sel == 0xFE0Fu || sel == 0xFE0Eu) {
+                it->pos += sel_step;
+            }
+        }
+
+        hb_script_t script = hb_unicode_script(it->unicode, cp);
+        int cp_fidx = resolve_cp_face_idx(it->r, it->primary_idx, run_fidx, it->weight, cp,
+                                          script == HB_SCRIPT_INHERITED);
+
+        bool joins = (run_fidx >= 0 && run_fidx == cp_fidx &&
+                      (shared_script(script) || run_script == HB_SCRIPT_INVALID ||
+                       same_shaping(run_script, script)));
+        if (joins) {
+            run_end = it->pos;
+            if (run_script == HB_SCRIPT_INVALID && !shared_script(script)) {
+                run_script = script;
+            }
+            continue;
+        }
+
+        if (run_fidx >= 0 && run_end > run_start) {
+            it->has_pending = true;
+            it->pend_fidx = cp_fidx;
+            it->pend_script = shared_script(script) ? HB_SCRIPT_INVALID : script;
+            it->pend_start = cp_start;
+            it->pend_end = it->pos;
+            out_run->face_idx = run_fidx;
+            out_run->start = run_start;
+            out_run->end = run_end;
+            return true;
+        }
+
+        run_fidx = cp_fidx;
+        run_script = shared_script(script) ? HB_SCRIPT_INVALID : script;
+        run_start = cp_start;
+        run_end = it->pos;
+    }
+
+    if (run_fidx >= 0 && run_end > run_start) {
+        out_run->face_idx = run_fidx;
+        out_run->start = run_start;
+        out_run->end = run_end;
+        return true;
+    }
+    return false;
+}
+
 static bool draw_text_run(mzt_cpu_raster *r, uint8_t *rgba, int w,
                           int x0, int y0, int x1, int y1,
                           int face_idx, int px, const char *run_text, size_t run_len,
                           float baseline, const uint8_t c[4], float *io_pen_x) {
     if (run_len == 0U) return true;
     cpu_face_entry *fe = &r->faces[face_idx];
-    ensure_face_px(fe, px);
+    if (!ensure_face_px(fe, px)) return true;
+    float sc = fe->strike_scale > 0.0f ? fe->strike_scale : 1.0f;
 
     hb_buffer_clear_contents(r->hb_buf);
     hb_buffer_add_utf8(r->hb_buf, run_text, (int)run_len, 0U, (int)run_len);
@@ -630,9 +825,9 @@ static bool draw_text_run(mzt_cpu_raster *r, uint8_t *rgba, int w,
     float pen_x = *io_pen_x;
     for (unsigned int i = 0U; i < count; ++i) {
         uint32_t gid = infos[i].codepoint;
-        float gx = pen_x + (float)pos[i].x_offset / 64.0f;
-        float gy = baseline - (float)pos[i].y_offset / 64.0f;
-        pen_x += (float)pos[i].x_advance / 64.0f;
+        float gx = pen_x + ((float)pos[i].x_offset / 64.0f) * sc;
+        float gy = baseline - ((float)pos[i].y_offset / 64.0f) * sc;
+        pen_x += ((float)pos[i].x_advance / 64.0f) * sc;
 
         if (gx > (float)x1 + 16.0f) {
             *io_pen_x = pen_x;
@@ -651,14 +846,30 @@ static bool draw_text_run(mzt_cpu_raster *r, uint8_t *rgba, int w,
         int ry1 = (dst_y + ge->height > y1) ? (y1 - dst_y) : ge->height;
         if (rx0 >= rx1 || ry0 >= ry1) continue;
 
-        for (int row = ry0; row < ry1; ++row) {
-            const uint8_t *src = ge->bitmap + (size_t)row * (size_t)ge->width + (size_t)rx0;
-            uint8_t *dst = rgba + ((size_t)(dst_y + row) * (size_t)w + (size_t)(dst_x + rx0)) * 4U;
-            for (int col = rx0; col < rx1; ++col, ++src, dst += 4) {
-                uint8_t cov = *src;
-                if (cov == 0U) continue;
-                uint32_t sa = (c[3] == 255U) ? (uint32_t)cov : (((uint32_t)c[3] * (uint32_t)cov + 127U) / 255U);
-                blend_pixel(dst, c[0], c[1], c[2], sa);
+        if (ge->is_color) {
+            for (int row = ry0; row < ry1; ++row) {
+                const uint8_t *src = ge->bitmap + ((size_t)row * (size_t)ge->width + (size_t)rx0) * 4U;
+                uint8_t *dst = rgba + ((size_t)(dst_y + row) * (size_t)w + (size_t)(dst_x + rx0)) * 4U;
+                for (int col = rx0; col < rx1; ++col, src += 4, dst += 4) {
+                    if (src[3] == 0U) continue;
+                    uint32_t sa = (c[3] == 255U)
+                        ? (uint32_t)src[3]
+                        : (((uint32_t)c[3] * (uint32_t)src[3] + 127U) / 255U);
+                    blend_pixel(dst, src[0], src[1], src[2], sa);
+                }
+            }
+        } else {
+            for (int row = ry0; row < ry1; ++row) {
+                const uint8_t *src = ge->bitmap + (size_t)row * (size_t)ge->width + (size_t)rx0;
+                uint8_t *dst = rgba + ((size_t)(dst_y + row) * (size_t)w + (size_t)(dst_x + rx0)) * 4U;
+                for (int col = rx0; col < rx1; ++col, ++src, dst += 4) {
+                    uint8_t cov = *src;
+                    if (cov == 0U) continue;
+                    uint32_t sa = (c[3] == 255U)
+                        ? (uint32_t)cov
+                        : (((uint32_t)c[3] * (uint32_t)cov + 127U) / 255U);
+                    blend_pixel(dst, c[0], c[1], c[2], sa);
+                }
             }
         }
     }
@@ -691,7 +902,7 @@ static void draw_text(mzt_cpu_raster *r, uint8_t *rgba, int w, int h,
     if (x0 >= x1 || y0 >= y1) return;
 
     cpu_face_entry *primary_fe = &r->faces[primary_idx];
-    ensure_face_px(primary_fe, px);
+    if (!ensure_face_px(primary_fe, px)) return;
 
     float asc = (float)primary_fe->ft_face->size->metrics.ascender / 64.0f;
     float desc = (float)primary_fe->ft_face->size->metrics.descender / 64.0f;
@@ -699,65 +910,339 @@ static void draw_text(mzt_cpu_raster *r, uint8_t *rgba, int w, int h,
     float baseline = floorf(cmd->y + (cmd->h - line_h) * 0.5f + asc);
     float pen_x = floorf(cmd->x);
 
-    hb_unicode_funcs_t *unicode = hb_unicode_funcs_get_default();
-    const char *text = cmd->text;
-    size_t total_len = (size_t)cmd->length;
-    size_t pos = 0U;
-
-    int run_fidx = -1;
-    hb_script_t run_script = HB_SCRIPT_INVALID;
-    size_t run_start = 0U;
-    size_t run_end = 0U;
-
-    while (pos < total_len) {
-        size_t cp_start = pos;
-        uint32_t cp = 0U;
-        size_t step = decode_utf8_cp(text + pos, total_len - pos, &cp);
-        if (step == 0U) break;
-        pos += step;
-
-        if (pos < total_len) {
-            uint32_t sel = 0U;
-            size_t sel_step = decode_utf8_cp(text + pos, total_len - pos, &sel);
-            if (sel == 0xFE0Fu || sel == 0xFE0Eu) {
-                pos += sel_step;
-            }
+    cpu_run_iter it;
+    cpu_run_iter_init(&it, r, cmd->text, (size_t)cmd->length, primary_idx, weight);
+    cpu_text_run run;
+    while (cpu_run_iter_next(&it, &run)) {
+        if (!draw_text_run(r, rgba, w, x0, y0, x1, y1, run.face_idx, px,
+                           cmd->text + run.start, run.end - run.start,
+                           baseline, c, &pen_x)) {
+            return;
         }
-
-        hb_script_t script = hb_unicode_script(unicode, cp);
-        int cp_fidx = resolve_cp_face_idx(r, primary_idx, run_fidx, weight, cp,
-                                          script == HB_SCRIPT_INHERITED);
-
-        bool joins = (run_fidx >= 0 && run_fidx == cp_fidx &&
-                      (shared_script(script) || run_script == HB_SCRIPT_INVALID ||
-                       same_shaping(run_script, script)));
-        if (joins) {
-            run_end = pos;
-            if (run_script == HB_SCRIPT_INVALID && !shared_script(script)) {
-                run_script = script;
-            }
-            continue;
-        }
-
-        if (run_fidx >= 0 && run_end > run_start) {
-            if (!draw_text_run(r, rgba, w, x0, y0, x1, y1, run_fidx, px,
-                               text + run_start, run_end - run_start,
-                               baseline, c, &pen_x)) {
-                return;
-            }
-        }
-
-        run_fidx = cp_fidx;
-        run_script = shared_script(script) ? HB_SCRIPT_INVALID : script;
-        run_start = cp_start;
-        run_end = pos;
     }
+}
 
-    if (run_fidx >= 0 && run_end > run_start) {
-        (void)draw_text_run(r, rgba, w, x0, y0, x1, y1, run_fidx, px,
-                            text + run_start, run_end - run_start,
-                            baseline, c, &pen_x);
+static int clamp_text_px(float size) {
+    int px = (int)lroundf(size);
+    if (px < 6) px = 6;
+    if (px > 256) px = 256;
+    return px;
+}
+
+static float primary_line_height(mzt_cpu_raster *r, int primary_idx, int px) {
+    cpu_face_entry *fe = &r->faces[primary_idx];
+    if (!ensure_face_px(fe, px)) return (float)px * 1.2f;
+    float asc = (float)fe->ft_face->size->metrics.ascender / 64.0f;
+    float desc = (float)fe->ft_face->size->metrics.descender / 64.0f;
+    float lh = asc - desc;
+    return lh > 1.0f ? lh : (float)px * 1.2f;
+}
+
+typedef struct cpu_cluster_span {
+    float vis_x0;
+    float vis_x1;
+    uint32_t byte_start;
+    uint32_t byte_end;
+    bool rtl;
+} cpu_cluster_span;
+
+typedef bool (*cpu_cluster_cb)(const cpu_cluster_span *cl, void *ud);
+
+/* Streams visual left-to-right shaped cluster spans across all multi-script runs. */
+static float cpu_walk_shaped_clusters(mzt_cpu_raster *r, const char *text, uint32_t length,
+                                      int px, int weight, int primary_idx,
+                                      cpu_cluster_cb cb, void *ud) {
+    float pen_x = 0.0f;
+    if (text == NULL || length == 0U) return 0.0f;
+
+    cpu_run_iter it;
+    cpu_run_iter_init(&it, r, text, (size_t)length, primary_idx, weight);
+    cpu_text_run run;
+    while (cpu_run_iter_next(&it, &run)) {
+        cpu_face_entry *fe = &r->faces[run.face_idx];
+        if (!ensure_face_px(fe, px)) continue;
+        float sc = fe->strike_scale > 0.0f ? fe->strike_scale : 1.0f;
+
+        hb_buffer_clear_contents(r->hb_buf);
+        hb_buffer_set_cluster_level(r->hb_buf, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_GRAPHEMES);
+        hb_buffer_add_utf8(r->hb_buf, text + run.start, (int)(run.end - run.start),
+                           0U, (int)(run.end - run.start));
+        hb_buffer_guess_segment_properties(r->hb_buf);
+        bool rtl = (hb_buffer_get_direction(r->hb_buf) == HB_DIRECTION_RTL);
+        hb_shape(fe->hb_font, r->hb_buf, NULL, 0U);
+
+        unsigned int count = 0U;
+        hb_glyph_info_t *infos = hb_buffer_get_glyph_infos(r->hb_buf, &count);
+        hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(r->hb_buf, &count);
+
+        unsigned int gi = 0U;
+        uint32_t prev_rtl_start = (uint32_t)run.end;
+        while (gi < count) {
+            uint32_t cl_off = infos[gi].cluster;
+            float cx0 = pen_x;
+            while (gi < count && infos[gi].cluster == cl_off) {
+                pen_x += ((float)pos[gi].x_advance / 64.0f) * sc;
+                gi++;
+            }
+            float cx1 = pen_x;
+            uint32_t b_start = (uint32_t)run.start + cl_off;
+            uint32_t b_end = (uint32_t)run.end;
+            if (!rtl) {
+                if (gi < count) {
+                    b_end = (uint32_t)run.start + infos[gi].cluster;
+                }
+            } else {
+                b_end = prev_rtl_start;
+                prev_rtl_start = b_start;
+            }
+            if (b_start > length) b_start = length;
+            if (b_end > length) b_end = length;
+            if (b_end < b_start) b_end = b_start;
+
+            cpu_cluster_span span = {
+                .vis_x0 = cx0,
+                .vis_x1 = cx1,
+                .byte_start = b_start,
+                .byte_end = b_end,
+                .rtl = rtl,
+            };
+            if (cb != NULL && !cb(&span, ud)) {
+                return pen_x;
+            }
+        }
     }
+    return pen_x;
+}
+
+typedef struct cpu_hit_ctx {
+    float target_x;
+    bool found;
+    bool has_any;
+    cpu_cluster_span last;
+    umber_text_hit_result res;
+} cpu_hit_ctx;
+
+static bool cpu_hit_cb(const cpu_cluster_span *cl, void *ud) {
+    cpu_hit_ctx *ctx = (cpu_hit_ctx *)ud;
+    if (!ctx->has_any) {
+        ctx->has_any = true;
+        if (ctx->target_x <= cl->vis_x0) {
+            ctx->res.byte_offset = cl->rtl ? cl->byte_end : cl->byte_start;
+            ctx->res.caret_x = cl->vis_x0;
+            ctx->res.trailing = cl->rtl;
+            ctx->found = true;
+            return false;
+        }
+    }
+    ctx->last = *cl;
+    if (ctx->target_x < cl->vis_x1) {
+        float mid = 0.5f * (cl->vis_x0 + cl->vis_x1);
+        if (!cl->rtl) {
+            if (ctx->target_x < mid) {
+                ctx->res.byte_offset = cl->byte_start;
+                ctx->res.caret_x = cl->vis_x0;
+                ctx->res.trailing = false;
+            } else {
+                ctx->res.byte_offset = cl->byte_end;
+                ctx->res.caret_x = cl->vis_x1;
+                ctx->res.trailing = true;
+            }
+        } else {
+            if (ctx->target_x < mid) {
+                ctx->res.byte_offset = cl->byte_end;
+                ctx->res.caret_x = cl->vis_x0;
+                ctx->res.trailing = true;
+            } else {
+                ctx->res.byte_offset = cl->byte_start;
+                ctx->res.caret_x = cl->vis_x1;
+                ctx->res.trailing = false;
+            }
+        }
+        ctx->found = true;
+        return false;
+    }
+    return true;
+}
+
+bool mzt_cpu_raster_text_hit(mzt_cpu_raster *r, const char *text, uint32_t length, float size,
+                             int weight, uint32_t family, float x, umber_text_hit_result *out) {
+    if (r == NULL || out == NULL || r->face_count <= 0) return false;
+    memset(out, 0, sizeof(*out));
+    if (text == NULL || length == 0U) {
+        out->byte_offset = 0U;
+        out->caret_x = 0.0f;
+        out->trailing = false;
+        return true;
+    }
+    int px = clamp_text_px(size);
+    int wt = weight > 0 ? weight : 400;
+    int primary_idx = pick_face_idx(r, family, wt);
+    if (primary_idx < 0) return false;
+
+    cpu_hit_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.target_x = x;
+    float total_w = cpu_walk_shaped_clusters(r, text, length, px, wt, primary_idx, cpu_hit_cb, &ctx);
+    if (ctx.found) {
+        *out = ctx.res;
+        return true;
+    }
+    if (ctx.has_any) {
+        out->byte_offset = ctx.last.rtl ? ctx.last.byte_start : ctx.last.byte_end;
+        out->caret_x = ctx.last.vis_x1;
+        out->trailing = !ctx.last.rtl;
+    } else {
+        out->byte_offset = length;
+        out->caret_x = total_w;
+        out->trailing = true;
+    }
+    return true;
+}
+
+typedef struct cpu_caret_ctx {
+    uint32_t byte_offset;
+    bool found;
+    float caret_x;
+} cpu_caret_ctx;
+
+static bool cpu_caret_cb(const cpu_cluster_span *cl, void *ud) {
+    cpu_caret_ctx *ctx = (cpu_caret_ctx *)ud;
+    if (ctx->byte_offset == cl->byte_start) {
+        ctx->caret_x = cl->rtl ? cl->vis_x1 : cl->vis_x0;
+        ctx->found = true;
+        return false;
+    }
+    if (ctx->byte_offset > cl->byte_start && ctx->byte_offset < cl->byte_end) {
+        float t = (float)(ctx->byte_offset - cl->byte_start) / (float)(cl->byte_end - cl->byte_start);
+        ctx->caret_x = cl->rtl
+            ? (cl->vis_x1 - t * (cl->vis_x1 - cl->vis_x0))
+            : (cl->vis_x0 + t * (cl->vis_x1 - cl->vis_x0));
+        ctx->found = true;
+        return false;
+    }
+    if (ctx->byte_offset == cl->byte_end) {
+        ctx->caret_x = cl->rtl ? cl->vis_x0 : cl->vis_x1;
+        ctx->found = true;
+    }
+    return true;
+}
+
+bool mzt_cpu_raster_text_caret(mzt_cpu_raster *r, const char *text, uint32_t length, float size,
+                               int weight, uint32_t family, uint32_t byte_offset,
+                               umber_text_caret_rect *out) {
+    if (r == NULL || out == NULL || r->face_count <= 0) return false;
+    int px = clamp_text_px(size);
+    int wt = weight > 0 ? weight : 400;
+    int primary_idx = pick_face_idx(r, family, wt);
+    if (primary_idx < 0) return false;
+    float lh = primary_line_height(r, primary_idx, px);
+    out->x = 0.0f;
+    out->y = 0.0f;
+    out->height = lh;
+    if (text == NULL || length == 0U) return true;
+    if (byte_offset > length) byte_offset = length;
+
+    cpu_caret_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.byte_offset = byte_offset;
+    float total_w = cpu_walk_shaped_clusters(r, text, length, px, wt, primary_idx, cpu_caret_cb, &ctx);
+    out->x = ctx.found ? ctx.caret_x : (byte_offset == 0U ? 0.0f : total_w);
+    return true;
+}
+
+typedef struct cpu_sel_ctx {
+    uint32_t start_byte;
+    uint32_t end_byte;
+    float line_h;
+    umber_text_sel_rect *out_rects;
+    uint32_t capacity;
+    uint32_t count;
+    bool open;
+    float cur_x0;
+    float cur_x1;
+} cpu_sel_ctx;
+
+static void cpu_sel_flush(cpu_sel_ctx *ctx) {
+    if (!ctx->open) return;
+    float w = ctx->cur_x1 - ctx->cur_x0;
+    if (w > 0.0f) {
+        if (ctx->out_rects != NULL && ctx->count < ctx->capacity) {
+            ctx->out_rects[ctx->count].x = ctx->cur_x0;
+            ctx->out_rects[ctx->count].y = 0.0f;
+            ctx->out_rects[ctx->count].width = w;
+            ctx->out_rects[ctx->count].height = ctx->line_h;
+        }
+        ctx->count++;
+    }
+    ctx->open = false;
+}
+
+static bool cpu_sel_cb(const cpu_cluster_span *cl, void *ud) {
+    cpu_sel_ctx *ctx = (cpu_sel_ctx *)ud;
+    if (cl->byte_end <= ctx->start_byte || cl->byte_start >= ctx->end_byte) {
+        return true;
+    }
+    uint32_t ov_s = cl->byte_start > ctx->start_byte ? cl->byte_start : ctx->start_byte;
+    uint32_t ov_e = cl->byte_end < ctx->end_byte ? cl->byte_end : ctx->end_byte;
+    if (ov_e <= ov_s) return true;
+
+    float rx0 = cl->vis_x0;
+    float rx1 = cl->vis_x1;
+    if (cl->byte_end > cl->byte_start && (ov_s > cl->byte_start || ov_e < cl->byte_end)) {
+        float span_b = (float)(cl->byte_end - cl->byte_start);
+        float t0 = (float)(ov_s - cl->byte_start) / span_b;
+        float t1 = (float)(ov_e - cl->byte_start) / span_b;
+        float w = cl->vis_x1 - cl->vis_x0;
+        if (!cl->rtl) {
+            rx0 = cl->vis_x0 + t0 * w;
+            rx1 = cl->vis_x0 + t1 * w;
+        } else {
+            rx0 = cl->vis_x1 - t1 * w;
+            rx1 = cl->vis_x1 - t0 * w;
+        }
+    }
+    if (rx1 <= rx0) return true;
+
+    if (ctx->open && fabsf(rx0 - ctx->cur_x1) < 0.75f) {
+        if (rx1 > ctx->cur_x1) ctx->cur_x1 = rx1;
+    } else {
+        cpu_sel_flush(ctx);
+        ctx->open = true;
+        ctx->cur_x0 = rx0;
+        ctx->cur_x1 = rx1;
+    }
+    return true;
+}
+
+uint32_t mzt_cpu_raster_text_selection_rects(mzt_cpu_raster *r, const char *text, uint32_t length,
+                                             float size, int weight, uint32_t family,
+                                             uint32_t start_byte, uint32_t end_byte,
+                                             umber_text_sel_rect *out_rects, uint32_t capacity) {
+    if (r == NULL || text == NULL || length == 0U || r->face_count <= 0) return 0U;
+    if (start_byte > end_byte) {
+        uint32_t tmp = start_byte;
+        start_byte = end_byte;
+        end_byte = tmp;
+    }
+    if (start_byte > length) start_byte = length;
+    if (end_byte > length) end_byte = length;
+    if (start_byte >= end_byte) return 0U;
+
+    int px = clamp_text_px(size);
+    int wt = weight > 0 ? weight : 400;
+    int primary_idx = pick_face_idx(r, family, wt);
+    if (primary_idx < 0) return 0U;
+
+    cpu_sel_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.start_byte = start_byte;
+    ctx.end_byte = end_byte;
+    ctx.line_h = primary_line_height(r, primary_idx, px);
+    ctx.out_rects = out_rects;
+    ctx.capacity = capacity;
+    (void)cpu_walk_shaped_clusters(r, text, length, px, wt, primary_idx, cpu_sel_cb, &ctx);
+    cpu_sel_flush(&ctx);
+    return ctx.count;
 }
 
 mzt_cpu_raster *mzt_cpu_raster_create(const umber_face *faces, int face_count, char *why, size_t why_size) {
@@ -783,19 +1268,26 @@ mzt_cpu_raster *mzt_cpu_raster_create(const umber_face *faces, int face_count, c
         if (faces[i].path == NULL) continue;
         FT_Face f = NULL;
         if (FT_New_Face(r->ft, faces[i].path, faces[i].index, &f) != 0) continue;
-        FT_Set_Pixel_Sizes(f, 0U, 14U);
         hb_font_t *hbf = hb_ft_font_create(f, NULL);
         if (hbf == NULL) {
             FT_Done_Face(f);
             continue;
         }
-        cpu_face_entry *e = &r->faces[r->face_count++];
+        cpu_face_entry *e = &r->faces[r->face_count];
+        memset(e, 0, sizeof(*e));
         e->ft_face = f;
         e->family = faces[i].family;
         e->weight = faces[i].weight > 0 ? faces[i].weight : 400;
         e->group = (uint16_t)(faces[i].group >= 0 ? faces[i].group : 0);
-        e->current_px = 14;
+        e->current_px = 0;
+        e->strike_scale = 1.0f;
         e->hb_font = hbf;
+        if (!ensure_face_px(e, 14)) {
+            hb_font_destroy(hbf);
+            FT_Done_Face(f);
+            continue;
+        }
+        r->face_count++;
     }
     return r;
 }

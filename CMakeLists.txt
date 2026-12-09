@@ -1614,6 +1614,7 @@ if(MUZAITEN_BUILD_UMBER)
         src/umber/p6/p6_utf8.c
         src/umber/p6/p6_password.c
         src/umber/p6/p6_forms.c
+        src/umber/p6/p6_text_input.c
     )
     set_target_properties(muzaiten_p6 PROPERTIES
         AUTOMOC OFF

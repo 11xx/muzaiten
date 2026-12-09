@@ -2046,6 +2046,304 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         }
     }
 
+    /* 25. Slice 3: Verify p6_text_input grapheme/word/mouse/undo/redo/scroll/IME with renderer geometry */
+    {
+        p6_text_input ti;
+        p6_text_input_init(&ti);
+        mzt_text_geom_ctx gctx;
+        p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
+        const float vp_w = 220.0f;
+        bool ti_ok = true;
+
+        p6_text_input_set_focused(&ti, true, 100ULL);
+        /* ASCII + Thai (กรุงเทพ, ผู้) + Emoji ZWJ (👨‍👩‍👧‍👦) */
+        static const char k_thai_bkk[] = "\xE0\xB8\x81\xE0\xB8\xA3\xE0\xB8\xB8\xE0\xB8\x87\xE0\xB9\x80\xE0\xB8\x97\xE0\xB8\x9E";
+        static const char k_thai_phu[] = "\xE0\xB8\x9C\xE0\xB8\xB9\xE0\xB9\x89";
+        static const char k_zwj_fam[] = "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7\xE2\x80\x8D\xF0\x9F\x91\xA6";
+        bool ch = false;
+        ti_ok = ti_ok && p6_text_input_insert_utf8(&ti, "abc ", 4U, 1000ULL, vp_w, &geom);
+        ti_ok = ti_ok && p6_text_input_insert_utf8(&ti, k_thai_bkk, strlen(k_thai_bkk), 2000ULL, vp_w, &geom);
+        ti_ok = ti_ok && p6_text_input_insert_utf8(&ti, " ", 1U, 3000ULL, vp_w, &geom);
+        ti_ok = ti_ok && p6_text_input_insert_utf8(&ti, k_thai_phu, strlen(k_thai_phu), 4000ULL, vp_w, &geom);
+        ti_ok = ti_ok && p6_text_input_insert_utf8(&ti, " ", 1U, 5000ULL, vp_w, &geom);
+        size_t len_before_emoji = ti.len;
+        ti_ok = ti_ok && p6_text_input_insert_utf8(&ti, k_zwj_fam, strlen(k_zwj_fam), 6000ULL, vp_w, &geom);
+        ti_ok = ti_ok && (ti.len == len_before_emoji + strlen(k_zwj_fam));
+
+        /* Single Left/Right across ZWJ emoji never splits the 25-byte cluster */
+        ti_ok = ti_ok && p6_text_input_handle_key(&ti, SDLK_LEFT, SDL_KMOD_NONE, 6100ULL, vp_w, &geom, &ch);
+        ti_ok = ti_ok && (ti.caret == len_before_emoji);
+        ti_ok = ti_ok && p6_text_input_handle_key(&ti, SDLK_RIGHT, SDL_KMOD_NONE, 6200ULL, vp_w, &geom, &ch);
+        ti_ok = ti_ok && (ti.caret == ti.len);
+
+        /* Single Backspace deletes whole 25-byte ZWJ emoji */
+        ti_ok = ti_ok && p6_text_input_handle_key(&ti, SDLK_BACKSPACE, SDL_KMOD_NONE, 6300ULL, vp_w, &geom, &ch) && ch;
+        ti_ok = ti_ok && (ti.len == len_before_emoji);
+
+        /* Backspace space, then single Left across Thai "ผู้" (9 bytes: consonant + vowel + tone mark) */
+        ti_ok = ti_ok && p6_text_input_handle_key(&ti, SDLK_BACKSPACE, SDL_KMOD_NONE, 7000ULL, vp_w, &geom, &ch) && ch;
+        size_t end_phu = ti.len;
+        ti_ok = ti_ok && p6_text_input_handle_key(&ti, SDLK_LEFT, SDL_KMOD_NONE, 7100ULL, vp_w, &geom, &ch);
+        ti_ok = ti_ok && (ti.caret + strlen(k_thai_phu) == end_phu);
+        /* Delete forward removes whole 9-byte Thai grapheme cluster */
+        ti_ok = ti_ok && p6_text_input_handle_key(&ti, SDLK_DELETE, SDL_KMOD_NONE, 7200ULL, vp_w, &geom, &ch) && ch;
+        ti_ok = ti_ok && (ti.len + strlen(k_thai_phu) == end_phu);
+
+        /* Undo restores deleted Thai grapheme, Redo re-deletes it */
+        ti_ok = ti_ok && p6_text_input_handle_key(&ti, SDLK_Z, SDL_KMOD_CTRL, 7300ULL, vp_w, &geom, &ch) && ch;
+        ti_ok = ti_ok && (ti.len == end_phu);
+        ti_ok = ti_ok && p6_text_input_handle_key(&ti, SDLK_Z, (SDL_Keymod)(SDL_KMOD_CTRL | SDL_KMOD_SHIFT),
+                                                  7400ULL, vp_w, &geom, &ch) && ch;
+        ti_ok = ti_ok && (ti.len + strlen(k_thai_phu) == end_phu);
+
+        /* Click-to-caret, drag-to-select, double-click word select, triple-click select-all, Ctrl/Shift nav */
+        ti_ok = ti_ok && p6_text_input_set_text(&ti, "Miles Davis Kind of Blue");
+        umber_text_caret_rect cr_word = {0};
+        ti_ok = ti_ok && geom.caret(geom.userdata, p6_text_input_text(&ti), (uint32_t)ti.len, 8U, &cr_word);
+        ti_ok = ti_ok && p6_text_input_mouse_down(&ti, cr_word.x, vp_w, false, 10000ULL, &geom);
+        size_t click1_pos = ti.caret;
+        ti_ok = ti_ok && (click1_pos > 0U && click1_pos < ti.len && !p6_text_input_has_selection(&ti));
+        ti_ok = ti_ok && p6_text_input_mouse_move(&ti, cr_word.x + 48.0f, vp_w, &geom);
+        ti_ok = ti_ok && p6_text_input_mouse_up(&ti);
+        ti_ok = ti_ok && (p6_text_input_has_selection(&ti) && ti.anchor == click1_pos && ti.caret > click1_pos);
+
+        /* Double-click selects "Davis" */
+        ti_ok = ti_ok && p6_text_input_mouse_down(&ti, cr_word.x, vp_w, false, 11000ULL, &geom);
+        ti_ok = ti_ok && p6_text_input_mouse_down(&ti, cr_word.x, vp_w, false, 11100ULL, &geom);
+        size_t ws = 0U, we = 0U;
+        p6_text_input_selection_range(&ti, &ws, &we);
+        ti_ok = ti_ok && (we > ws && (we - ws) == 5U && memcmp(p6_text_input_text(&ti) + ws, "Davis", 5U) == 0);
+        /* Triple-click selects all */
+        ti_ok = ti_ok && p6_text_input_mouse_down(&ti, cr_word.x, vp_w, false, 11200ULL, &geom);
+        p6_text_input_selection_range(&ti, &ws, &we);
+        ti_ok = ti_ok && (ws == 0U && we == ti.len);
+
+        /* Ctrl+Left / Ctrl+Right + Shift+Right */
+        ti_ok = ti_ok && p6_text_input_handle_key(&ti, SDLK_HOME, SDL_KMOD_NONE, 12000ULL, vp_w, &geom, &ch);
+        ti_ok = ti_ok && (ti.caret == 0U);
+        ti_ok = ti_ok && p6_text_input_handle_key(&ti, SDLK_RIGHT, SDL_KMOD_CTRL, 12100ULL, vp_w, &geom, &ch);
+        ti_ok = ti_ok && (ti.caret >= 5U && ti.caret <= 6U);
+        size_t after_word = ti.caret;
+        ti_ok = ti_ok && p6_text_input_handle_key(&ti, SDLK_LEFT, SDL_KMOD_CTRL, 12200ULL, vp_w, &geom, &ch);
+        ti_ok = ti_ok && (ti.caret == 0U && after_word > 0U);
+        ti_ok = ti_ok && p6_text_input_handle_key(&ti, SDLK_RIGHT, SDL_KMOD_SHIFT, 12300ULL, vp_w, &geom, &ch);
+        ti_ok = ti_ok && (ti.anchor == 0U && ti.caret == 1U);
+
+        /* Horizontal scroll on long (>120 char) string */
+        static const char k_long_str[] =
+            "The quick brown fox jumps over the lazy dog while listening to Miles Davis Kind of Blue "
+            "at 24-bit 96kHz lossless FLAC with zero fixed truncation caps in p6_text_input";
+        ti_ok = ti_ok && p6_text_input_set_text(&ti, k_long_str);
+        p6_text_input_ensure_caret_visible(&ti, vp_w, &geom);
+        float scroll_end = ti.scroll_x;
+        ti_ok = ti_ok && (ti.len > 120U && scroll_end > 20.0f);
+        ti_ok = ti_ok && p6_text_input_handle_key(&ti, SDLK_HOME, SDL_KMOD_NONE, 13000ULL, vp_w, &geom, &ch);
+        ti_ok = ti_ok && (ti.scroll_x == 0.0f);
+
+        /* IME preedit set / compose / clear */
+        ti_ok = ti_ok && p6_text_input_set_preedit(&ti, "\xE3\x81\x8B\xE3\x81\xAA", 2, 0, vp_w, &geom);
+        size_t clen = 0U, ps = 0U, pe = 0U, cb = 0U;
+        char *comp = p6_text_input_compose_alloc(&ti, &clen, &ps, &pe, &cb);
+        ti_ok = ti_ok && (comp != NULL && ti.preedit_len == 6U && pe - ps == 6U && cb == 6U && clen == ti.len + 6U);
+        free(comp);
+        (void)p6_text_input_set_preedit(&ti, "", 0, 0, vp_w, &geom);
+        ti_ok = ti_ok && (ti.preedit_len == 0U);
+
+        p6_text_input_destroy(&ti);
+        if (!ti_ok) {
+            fprintf(stderr, "smoke-layout: p6_text_input_ok failed\n");
+            return false;
+        }
+    }
+
+    /* 26. Slice 3: Verify Search p6_text_input, Fuzzy toggle chip, and uncapped dynamic span highlights */
+    {
+        mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+        mzt_ui_set_view(ui, MZT_VIEW_SEARCH);
+        mzt_ui_set_search_query(ui, "");
+        ui->live_search_fuzzy = false;
+        mzt_close_all_popups(ui);
+
+        bool sf_ok = mzt_ui_build_frame(ui, width, height, st, rnd, &uf) &&
+                     validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "search-slice3-init");
+        gishur_box sbox = {0}, fzbox = {0};
+        sf_ok = sf_ok &&
+                mzt_find_box(&ui->last_gframe, ID_SEARCH_BOX, &sbox) &&
+                mzt_find_box(&ui->last_gframe, ID_SEARCH_FUZZY_BTN, &fzbox);
+        if (sf_ok) {
+            send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, sbox.x + 16.0f, sbox.y + sbox.height * 0.5f, 1U);
+            send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, sbox.x + 16.0f, sbox.y + sbox.height * 0.5f, 1U);
+            send_text_ev(ui, ipc, "blue");
+            sf_ok = ui->search_input.focused && strcmp(p6_text_input_text(&ui->search_input), "blue") == 0;
+
+            /* Click Fuzzy toggle chip -> flips false -> true -> false */
+            send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, fzbox.x + fzbox.width * 0.5f, fzbox.y + fzbox.height * 0.5f, 1U);
+            send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, fzbox.x + fzbox.width * 0.5f, fzbox.y + fzbox.height * 0.5f, 1U);
+            bool flipped_on = ui->live_search_fuzzy;
+            send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, fzbox.x + fzbox.width * 0.5f, fzbox.y + fzbox.height * 0.5f, 1U);
+            send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, fzbox.x + fzbox.width * 0.5f, fzbox.y + fzbox.height * 0.5f, 1U);
+            sf_ok = sf_ok && flipped_on && !ui->live_search_fuzzy;
+        }
+
+        /* Build Search view with synthetic live v2 hit carrying 10 dynamic spans (> legacy 8-span cap) */
+        mzt_ipc_state *syn_s = (mzt_ipc_state *)calloc(1U, sizeof(mzt_ipc_state));
+        mzt_search_hit *hits = (mzt_search_hit *)calloc(1U, sizeof(mzt_search_hit));
+        mzt_span *tsp = (mzt_span *)calloc(10U, sizeof(mzt_span));
+        mzt_span *asp = (mzt_span *)calloc(1U, sizeof(mzt_span));
+        mzt_span *alsp = (mzt_span *)calloc(1U, sizeof(mzt_span));
+        if (syn_s != NULL && hits != NULL && tsp != NULL && asp != NULL && alsp != NULL) {
+            syn_s->conn = MZT_CONN_CONNECTED;
+            syn_s->protocol_version = 2;
+            syn_s->search_hits = hits;
+            syn_s->search_hit_count = 1U;
+            syn_s->search_hit_cap = 1U;
+            syn_s->search_total_matches = 1;
+            syn_s->search_indexed_tracks = 1000;
+            snprintf(hits[0].track.title, sizeof(hits[0].track.title),
+                     "a b a b a b a b a b a b a b a b a b a b");
+            snprintf(hits[0].track.artist, sizeof(hits[0].track.artist), "Miles Davis");
+            snprintf(hits[0].track.album, sizeof(hits[0].track.album), "Kind of Blue");
+            snprintf(hits[0].track.path, sizeof(hits[0].track.path), "/music/kind_of_blue.flac");
+            for (uint32_t si = 0U; si < 10U; ++si) {
+                tsp[si].start = si * 4U;
+                tsp[si].end = si * 4U + 1U;
+            }
+            asp[0] = (mzt_span){0U, 5U};
+            alsp[0] = (mzt_span){8U, 12U};
+            hits[0].title_spans = tsp;
+            hits[0].title_span_count = 10;
+            hits[0].artist_spans = asp;
+            hits[0].artist_span_count = 1;
+            hits[0].album_spans = alsp;
+            hits[0].album_span_count = 1;
+
+            sf_ok = sf_ok &&
+                    mzt_ui_build_frame(ui, width, height, syn_s, rnd, &uf) &&
+                    validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "search-slice3-spans");
+            int hi_fills = 0;
+            for (uint32_t k = 0U; sf_ok && k < uf.count; ++k) {
+                const umber_command *cmd = &uf.commands[k];
+                if (cmd->kind == UMBER_FILL && cmd->element == (uint32_t)ID_ROW_BASE &&
+                    (cmd->colour & 0x00FFFFFFU) == (MZT_RGBA(246, 211, 45, 0) & 0x00FFFFFFU)) {
+                    hi_fills++;
+                }
+            }
+            sf_ok = sf_ok && (hi_fills >= 12);
+        } else {
+            sf_ok = false;
+        }
+        free(alsp);
+        free(asp);
+        free(tsp);
+        free(hits);
+        free(syn_s);
+        mzt_ui_set_search_query(ui, "");
+        mzt_blur_all_text_inputs(ui);
+        if (!sf_ok) {
+            fprintf(stderr, "smoke-layout: search_fuzzy_spans_ok failed\n");
+            return false;
+        }
+    }
+
+    /* 27. Slice 3: Verify real MZT_MODAL_TEXT_PROMPT for New Playlist, Rename Playlist, and Save Queue As */
+    {
+        mzt_ipc *pm_ipc = mzt_ipc_create();
+        bool pm_ok = (pm_ipc != NULL);
+        if (pm_ok) {
+            mzt_ipc_load_demo_fixture(pm_ipc);
+            const mzt_ipc_state *pm_st = mzt_ipc_get_state(pm_ipc);
+            mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+            mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
+            mzt_close_all_popups(ui);
+
+            /* New Playlist modal */
+            pm_ok = mzt_ui_execute_menu_action(ui, MZT_ACT_PL_NEW, pm_ipc, NULL) &&
+                    ui->active_modal == MZT_MODAL_TEXT_PROMPT &&
+                    ui->modal_text_input.focused &&
+                    mzt_ui_build_frame(ui, width, height, pm_st, rnd, &uf) &&
+                    ui->popup_prompt_input_rect.visible;
+            send_text_ev(ui, pm_ipc, "Midnight Jazz");
+            send_key_ev(ui, pm_ipc, SDLK_RETURN, SDL_KMOD_NONE);
+            pm_ok = pm_ok &&
+                    ui->active_modal == MZT_MODAL_NONE &&
+                    pm_st->playlist_count == 1U &&
+                    strcmp(pm_st->playlists[0].name, "Midnight Jazz") == 0;
+
+            /* Rename Playlist modal (pre-populated & pre-selected) */
+            ui->selected_is_snapshot = false;
+            ui->selected_playlist = 0;
+            pm_ok = pm_ok &&
+                    mzt_ui_execute_menu_action(ui, MZT_ACT_PL_RENAME, pm_ipc, NULL) &&
+                    ui->active_modal == MZT_MODAL_TEXT_PROMPT &&
+                    strcmp(p6_text_input_text(&ui->modal_text_input), "Midnight Jazz") == 0 &&
+                    p6_text_input_has_selection(&ui->modal_text_input) &&
+                    mzt_ui_build_frame(ui, width, height, pm_st, rnd, &uf);
+            send_text_ev(ui, pm_ipc, "Late Night Jazz");
+            send_key_ev(ui, pm_ipc, SDLK_RETURN, SDL_KMOD_NONE);
+            pm_ok = pm_ok &&
+                    ui->active_modal == MZT_MODAL_NONE &&
+                    pm_st->playlist_count == 1U &&
+                    strcmp(pm_st->playlists[0].name, "Late Night Jazz") == 0;
+
+            /* Save Queue As modal */
+            pm_ok = pm_ok &&
+                    mzt_ui_execute_menu_action(ui, MZT_ACT_QUEUE_SAVE_AS, pm_ipc, NULL) &&
+                    ui->active_modal == MZT_MODAL_TEXT_PROMPT &&
+                    ui->modal_text_input.focused &&
+                    mzt_ui_build_frame(ui, width, height, pm_st, rnd, &uf);
+            send_text_ev(ui, pm_ipc, "Studio Session Mix");
+            send_key_ev(ui, pm_ipc, SDLK_RETURN, SDL_KMOD_NONE);
+            pm_ok = pm_ok &&
+                    ui->active_modal == MZT_MODAL_NONE &&
+                    pm_st->snapshot_count == 1U &&
+                    strcmp(pm_st->snapshots[0].name, "Studio Session Mix") == 0;
+
+            mzt_close_all_popups(ui);
+            mzt_ipc_destroy(pm_ipc);
+        }
+        if (!pm_ok) {
+            fprintf(stderr, "smoke-layout: text_prompt_modals_ok failed\n");
+            return false;
+        }
+    }
+
+    /* 28. Slice 3: Verify multi-script Thai text shaping, geometry, and rendering */
+    {
+        static const char k_thai_sample[] =
+            "BNK48 \xE0\xB8\x81\xE0\xB8\xA3\xE0\xB8\xB8\xE0\xB8\x87\xE0\xB9\x80\xE0\xB8\x97\xE0\xB8\x9E "
+            "\xE0\xB8\x9C\xE0\xB8\xB9\xE0\xB9\x89 \xE0\xB8\x81\xE0\xB9\x87";
+        uint32_t tlen = (uint32_t)strlen(k_thai_sample);
+        umber_extent ext = umber_measure(ui->measure_core, k_thai_sample, tlen, 14.0f, 400, 0U, 0.0f, NULL, 0U);
+        umber_text_caret_rect c0 = {0}, cmid = {0}, cend = {0};
+        umber_text_hit_result hit = {0};
+        umber_text_sel_rect srects[8];
+        bool thai_ok = (ext.width > 40.0f) &&
+                       mzt_renderer_text_caret(rnd, k_thai_sample, tlen, 14.0f, 400, 0U, 0U, &c0) &&
+                       mzt_renderer_text_caret(rnd, k_thai_sample, tlen, 14.0f, 400, 0U, 6U, &cmid) &&
+                       mzt_renderer_text_caret(rnd, k_thai_sample, tlen, 14.0f, 400, 0U, tlen, &cend) &&
+                       (c0.x == 0.0f && cmid.x > 0.0f && cend.x > cmid.x) &&
+                       mzt_renderer_text_hit(rnd, k_thai_sample, tlen, 14.0f, 400, 0U, cend.x * 0.5f, &hit) &&
+                       (hit.byte_offset > 0U && hit.byte_offset <= tlen) &&
+                       (mzt_renderer_text_selection_rects(rnd, k_thai_sample, tlen, 14.0f, 400, 0U,
+                                                          6U, 27U, srects, 8U) >= 1U) &&
+                       (srects[0].width > 10.0f);
+
+        mzt_ui_set_view(ui, MZT_VIEW_SEARCH);
+        mzt_ui_set_search_query(ui, k_thai_sample);
+        thai_ok = thai_ok &&
+                  mzt_ui_build_frame(ui, width, height, st, rnd, &uf) &&
+                  mzt_renderer_draw(rnd, &uf, false, true);
+        mzt_ui_post_draw_scrub(ui);
+        mzt_ui_set_search_query(ui, "");
+        mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+        (void)mzt_ui_build_frame(ui, width, height, st, rnd, &uf);
+        if (!thai_ok) {
+            fprintf(stderr, "smoke-layout: multiscript_thai_ok failed (ext_w=%.1f cend=%.1f)\n",
+                    (double)ext.width, (double)cend.x);
+            return false;
+        }
+    }
+
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
            "\"themes_verified\":[\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
            "\"pane_toggles_ok\":true,\"tab_reorder_ok\":true,\"column_toggles_ok\":true,"
@@ -2058,6 +2356,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"art_damage_state_machine_ok\":true,\"queue_footer_bounds_ok\":true,"
            "\"two_tier_status_ok\":true,\"playlists_uncapped_drawer_ok\":true,"
            "\"overlay_hover_guard_ok\":true,\"multiselect_nav_seek_groupby_ok\":true,"
+           "\"p6_text_input_ok\":true,\"search_fuzzy_spans_ok\":true,"
+           "\"text_prompt_modals_ok\":true,\"multiscript_thai_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
            save_path);
     fflush(stdout);

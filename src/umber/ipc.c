@@ -1317,30 +1317,64 @@ static void apply_queue_reply(mzt_ipc *c, const mzt_json *msg) {
     s->initial_queue_done = true;
 }
 
-static int parse_span_array(const mzt_json *arr, mzt_span *dst, int cap) {
+static void free_search_hit_spans(mzt_search_hit *hit) {
+    if (hit == NULL) return;
+    free(hit->title_spans);
+    free(hit->artist_spans);
+    free(hit->album_spans);
+    free(hit->path_spans);
+    hit->title_spans = NULL;
+    hit->title_span_count = 0;
+    hit->artist_spans = NULL;
+    hit->artist_span_count = 0;
+    hit->album_spans = NULL;
+    hit->album_span_count = 0;
+    hit->path_spans = NULL;
+    hit->path_span_count = 0;
+}
+
+static void clear_search_hits(mzt_ipc_state *s) {
+    if (s == NULL) return;
+    for (size_t i = 0U; i < s->search_hit_count; ++i) {
+        free_search_hit_spans(&s->search_hits[i]);
+    }
+    s->search_hit_count = 0U;
+    s->search_count = 0U;
+    s->search_has_more = false;
+}
+
+static int parse_span_array_alloc(const mzt_json *arr, mzt_span **out_spans) {
+    *out_spans = NULL;
     if (arr == NULL || arr->type != MZT_JSON_ARRAY) return 0;
     size_t n = mzt_json_len(arr);
+    if (n == 0U) return 0;
+    mzt_span *buf = (mzt_span *)malloc(n * sizeof(*buf));
+    if (buf == NULL) return 0;
     int out_n = 0;
-    for (size_t i = 0; i < n && out_n < cap; ++i) {
+    for (size_t i = 0U; i < n; ++i) {
         const mzt_json *pair = mzt_json_at(arr, i);
         if (pair == NULL || pair->type != MZT_JSON_ARRAY || mzt_json_len(pair) < 2U) continue;
         int64_t a = mzt_json_i64(mzt_json_at(pair, 0U), -1);
         int64_t b = mzt_json_i64(mzt_json_at(pair, 1U), -1);
-        if (a < 0 || b <= a || b > 65535) continue;
-        dst[out_n].start = (uint16_t)a;
-        dst[out_n].end = (uint16_t)b;
+        if (a < 0 || b <= a || b > (int64_t)UINT32_MAX) continue;
+        buf[out_n].start = (uint32_t)a;
+        buf[out_n].end = (uint32_t)b;
         out_n++;
     }
+    if (out_n == 0) {
+        free(buf);
+        return 0;
+    }
+    *out_spans = buf;
     return out_n;
 }
 
 static void apply_search_reply(mzt_ipc *c, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
     s->search_pending = false;
+    clear_search_hits(s);
     const mzt_json *results = mzt_json_get(msg, "results");
     if (results == NULL || results->type != MZT_JSON_ARRAY) {
-        s->search_count = 0U;
-        s->search_hit_count = 0U;
         return;
     }
     size_t count = mzt_json_len(results);
@@ -1357,7 +1391,7 @@ static void apply_search_reply(mzt_ipc *c, const mzt_json *msg) {
     }
 }
 
-static void apply_search_v2_reply(mzt_ipc *c, const mzt_json *msg) {
+static void apply_search_v2_reply(mzt_ipc *c, const pending_req *pr, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
     s->search_pending = false;
     s->search_query_id = mzt_json_u64(mzt_json_get(msg, "query_id"), s->search_query_id);
@@ -1375,51 +1409,67 @@ static void apply_search_v2_reply(mzt_ipc *c, const mzt_json *msg) {
         s->search_narrowing_hit = mzt_json_bool(mzt_json_get(timing, "narrowing_cache_hit"), false);
     }
 
+    bool append = (pr != NULL && pr->req_offset > 0);
     const mzt_json *results = mzt_json_get(msg, "results");
     if (results == NULL || results->type != MZT_JSON_ARRAY) {
-        s->search_hit_count = 0U;
-        s->search_count = 0U;
+        if (!append) clear_search_hits(s);
+        else s->search_has_more = false;
         return;
     }
 
     size_t count = mzt_json_len(results);
-    if (count > s->search_hit_cap) {
-        size_t ncap = count < 64U ? 64U : count;
+    size_t base = 0U;
+    if (append) {
+        if ((size_t)pr->req_offset != s->search_hit_count) {
+            return;
+        }
+        base = s->search_hit_count;
+    } else {
+        clear_search_hits(s);
+    }
+
+    size_t need = base + count;
+    if (need > s->search_hit_cap) {
+        size_t ncap = need < 64U ? 64U : need;
+        if (ncap < s->search_hit_cap * 2U) ncap = s->search_hit_cap * 2U;
         mzt_search_hit *nh = (mzt_search_hit *)realloc(s->search_hits, ncap * sizeof(*nh));
         if (nh == NULL) return;
         s->search_hits = nh;
         s->search_hit_cap = ncap;
     }
-    if (count > s->search_cap) {
-        size_t ncap = count < 64U ? 64U : count;
+    if (need > s->search_cap) {
+        size_t ncap = need < 64U ? 64U : need;
+        if (ncap < s->search_cap * 2U) ncap = s->search_cap * 2U;
         mzt_track *nt = (mzt_track *)realloc(s->search_items, ncap * sizeof(*nt));
         if (nt == NULL) return;
         s->search_items = nt;
         s->search_cap = ncap;
     }
 
-    s->search_hit_count = count;
-    s->search_count = count;
-    for (size_t i = 0; i < count; ++i) {
+    for (size_t i = 0U; i < count; ++i) {
         const mzt_json *item = mzt_json_at(results, i);
-        mzt_search_hit *hit = &s->search_hits[i];
+        mzt_search_hit *hit = &s->search_hits[base + i];
         memset(hit, 0, sizeof(*hit));
         hit->score = mzt_json_num(mzt_json_get(item, "score"), 0.0);
         const mzt_json *tr = mzt_json_get(item, "track");
-        parse_track_obj(tr != NULL ? tr : item, (int)i, &hit->track);
+        parse_track_obj(tr != NULL ? tr : item, (int)(base + i), &hit->track);
         const mzt_json *spans = mzt_json_get(item, "spans");
         if (spans != NULL && spans->type == MZT_JSON_OBJECT) {
-            hit->title_span_count = parse_span_array(mzt_json_get(spans, "title"),
-                                                     hit->title_spans, MZT_MAX_FIELD_SPANS);
-            hit->artist_span_count = parse_span_array(mzt_json_get(spans, "artist"),
-                                                      hit->artist_spans, MZT_MAX_FIELD_SPANS);
-            hit->album_span_count = parse_span_array(mzt_json_get(spans, "album"),
-                                                     hit->album_spans, MZT_MAX_FIELD_SPANS);
-            hit->path_span_count = parse_span_array(mzt_json_get(spans, "path"),
-                                                    hit->path_spans, MZT_MAX_FIELD_SPANS);
+            hit->title_span_count = parse_span_array_alloc(mzt_json_get(spans, "title"),
+                                                           &hit->title_spans);
+            hit->artist_span_count = parse_span_array_alloc(mzt_json_get(spans, "artist"),
+                                                            &hit->artist_spans);
+            hit->album_span_count = parse_span_array_alloc(mzt_json_get(spans, "album"),
+                                                           &hit->album_spans);
+            hit->path_span_count = parse_span_array_alloc(mzt_json_get(spans, "path"),
+                                                          &hit->path_spans);
         }
-        s->search_items[i] = hit->track;
+        s->search_items[base + i] = hit->track;
     }
+    s->search_hit_count = need;
+    s->search_count = need;
+    s->search_has_more = mzt_json_bool(mzt_json_get(msg, "has_more"),
+                                       (int)s->search_hit_count < s->search_total_matches);
 }
 
 static void apply_lib_artists_reply(mzt_ipc *c, const pending_req *pr, const mzt_json *msg) {
@@ -3075,7 +3125,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg) {
         apply_search_reply(c, msg);
         break;
     case REQ_SEARCH_V2:
-        apply_search_v2_reply(c, msg);
+        apply_search_v2_reply(c, &pr, msg);
         break;
     case REQ_DIAG:
         apply_diag_reply(c, msg);
@@ -3261,6 +3311,7 @@ void mzt_ipc_destroy(mzt_ipc *c) {
     free(c->st.lib_artists);
     free(c->st.lib_albums);
     free(c->st.lib_tracks);
+    clear_search_hits(&c->st);
     free(c->st.search_items);
     free(c->st.search_hits);
     free(c->st.art_cache);
@@ -3710,90 +3761,6 @@ static bool str_contains_icase(const char *hay, const char *needle) {
     return false;
 }
 
-bool mzt_ipc_search(mzt_ipc *c, const char *query, int limit) {
-    if (c == NULL || query == NULL) return false;
-    if (c->st.conn == MZT_CONN_CONNECTED && c->st.protocol_version >= 2) {
-        return mzt_ipc_search_v2(c, query, c->st.search_fuzzy, 0, limit);
-    }
-    copy_str(c->st.search_query, sizeof(c->st.search_query), query);
-    if (limit <= 0) limit = 100;
-    if (c->st.conn == MZT_CONN_DEMO) {
-        mzt_ipc_state *s = &c->st;
-        if (s->queue_count > s->search_cap) {
-            mzt_track *nt = (mzt_track *)realloc(s->search_items, s->queue_count * sizeof(*nt));
-            if (nt != NULL) {
-                s->search_items = nt;
-                s->search_cap = s->queue_count;
-            }
-        }
-        s->search_count = 0U;
-        for (size_t i = 0; i < s->queue_count && s->search_count < s->search_cap; ++i) {
-            const mzt_track *t = &s->queue_items[i];
-            if (str_contains_icase(t->title, query) ||
-                str_contains_icase(t->artist, query) ||
-                str_contains_icase(t->album, query)) {
-                s->search_items[s->search_count++] = *t;
-            }
-        }
-        s->search_pending = false;
-        s->state_version++;
-        return true;
-    }
-
-    const char *trim = query;
-    while (*trim == ' ' || *trim == '\t') trim++;
-    if (*trim == '\0') {
-        c->st.search_count = 0U;
-        c->st.search_hit_count = 0U;
-        c->st.search_total_matches = 0;
-        c->st.search_pending = false;
-        c->st.state_version++;
-        return true;
-    }
-
-    char q_quoted[768];
-    if (mzt_json_quote(trim, q_quoted, sizeof(q_quoted)) == 0U) return false;
-    char buf[1024];
-    snprintf(buf, sizeof(buf), "{\"command\":\"search\",\"args\":{\"query\":%s,\"limit\":%d}}",
-             q_quoted, limit);
-    c->st.search_pending = true;
-    c->st.state_version++;
-    return send_json_line(c, buf, REQ_SEARCH, 0, limit);
-}
-
-bool mzt_ipc_search_v2(mzt_ipc *c, const char *query, bool fuzzy, int offset, int limit) {
-    if (c == NULL || query == NULL) return false;
-    copy_str(c->st.search_query, sizeof(c->st.search_query), query);
-    c->st.search_fuzzy = fuzzy;
-    if (offset < 0) offset = 0;
-    if (limit <= 0) limit = 100;
-    if (c->st.conn == MZT_CONN_DEMO) {
-        return mzt_ipc_search(c, query, limit);
-    }
-
-    const char *trim = query;
-    while (*trim == ' ' || *trim == '\t') trim++;
-    if (*trim == '\0') {
-        c->st.search_hit_count = 0U;
-        c->st.search_count = 0U;
-        c->st.search_total_matches = 0;
-        c->st.search_pending = false;
-        c->st.state_version++;
-        return true;
-    }
-
-    char q_quoted[768];
-    if (mzt_json_quote(trim, q_quoted, sizeof(q_quoted)) == 0U) return false;
-    char buf[1200];
-    snprintf(buf, sizeof(buf),
-             "{\"command\":\"search-query\",\"args\":{\"query\":%s,\"fuzzy\":%s,"
-             "\"offset\":%d,\"limit\":%d,\"include_spans\":true}}",
-             q_quoted, fuzzy ? "true" : "false", offset, limit);
-    c->st.search_pending = true;
-    c->st.state_version++;
-    return send_json_line(c, buf, REQ_SEARCH_V2, offset, limit);
-}
-
 typedef struct mzt_jbuf {
     char *data;
     size_t len;
@@ -3855,6 +3822,99 @@ static bool jbuf_append_quoted(mzt_jbuf *jb, const char *s) {
     bool ok = (qn > 0U) && jbuf_append_raw(jb, q);
     free(q);
     if (!ok) jb->failed = true;
+    return ok;
+}
+
+bool mzt_ipc_search(mzt_ipc *c, const char *query, int limit) {
+    if (c == NULL || query == NULL) return false;
+    if (c->st.conn == MZT_CONN_CONNECTED && c->st.protocol_version >= 2) {
+        return mzt_ipc_search_v2(c, query, c->st.search_fuzzy, 0, limit);
+    }
+    copy_str(c->st.search_query, sizeof(c->st.search_query), query);
+    if (limit <= 0) limit = 100;
+    if (c->st.conn == MZT_CONN_DEMO) {
+        mzt_ipc_state *s = &c->st;
+        clear_search_hits(s);
+        if (s->queue_count > s->search_cap) {
+            mzt_track *nt = (mzt_track *)realloc(s->search_items, s->queue_count * sizeof(*nt));
+            if (nt != NULL) {
+                s->search_items = nt;
+                s->search_cap = s->queue_count;
+            }
+        }
+        s->search_count = 0U;
+        for (size_t i = 0; i < s->queue_count && s->search_count < s->search_cap; ++i) {
+            const mzt_track *t = &s->queue_items[i];
+            if (str_contains_icase(t->title, query) ||
+                str_contains_icase(t->artist, query) ||
+                str_contains_icase(t->album, query)) {
+                s->search_items[s->search_count++] = *t;
+            }
+        }
+        s->search_pending = false;
+        s->state_version++;
+        return true;
+    }
+
+    const char *trim = query;
+    while (*trim == ' ' || *trim == '\t') trim++;
+    if (*trim == '\0') {
+        clear_search_hits(&c->st);
+        c->st.search_total_matches = 0;
+        c->st.search_pending = false;
+        c->st.state_version++;
+        return true;
+    }
+
+    mzt_jbuf jb;
+    memset(&jb, 0, sizeof(jb));
+    jbuf_append_raw(&jb, "{\"command\":\"search\",\"args\":{\"query\":");
+    jbuf_append_quoted(&jb, trim);
+    jbuf_append_raw(&jb, ",\"limit\":");
+    jbuf_append_i64(&jb, (int64_t)limit);
+    jbuf_append_raw(&jb, "}}");
+    c->st.search_pending = true;
+    c->st.state_version++;
+    bool ok = !jb.failed && send_json_line(c, jb.data, REQ_SEARCH, 0, limit);
+    jbuf_free(&jb);
+    return ok;
+}
+
+bool mzt_ipc_search_v2(mzt_ipc *c, const char *query, bool fuzzy, int offset, int limit) {
+    if (c == NULL || query == NULL) return false;
+    copy_str(c->st.search_query, sizeof(c->st.search_query), query);
+    c->st.search_fuzzy = fuzzy;
+    if (offset < 0) offset = 0;
+    if (limit < 0) limit = 0;
+    if (c->st.conn == MZT_CONN_DEMO) {
+        return mzt_ipc_search(c, query, limit);
+    }
+
+    const char *trim = query;
+    while (*trim == ' ' || *trim == '\t') trim++;
+    if (*trim == '\0') {
+        clear_search_hits(&c->st);
+        c->st.search_total_matches = 0;
+        c->st.search_pending = false;
+        c->st.state_version++;
+        return true;
+    }
+
+    mzt_jbuf jb;
+    memset(&jb, 0, sizeof(jb));
+    jbuf_append_raw(&jb, "{\"command\":\"search-query\",\"args\":{\"query\":");
+    jbuf_append_quoted(&jb, trim);
+    jbuf_append_raw(&jb, ",\"fuzzy\":");
+    jbuf_append_raw(&jb, fuzzy ? "true" : "false");
+    jbuf_append_raw(&jb, ",\"offset\":");
+    jbuf_append_i64(&jb, (int64_t)offset);
+    jbuf_append_raw(&jb, ",\"limit\":");
+    jbuf_append_i64(&jb, (int64_t)limit);
+    jbuf_append_raw(&jb, ",\"include_spans\":true}}");
+    c->st.search_pending = true;
+    c->st.state_version++;
+    bool ok = !jb.failed && send_json_line(c, jb.data, REQ_SEARCH_V2, offset, limit);
+    jbuf_free(&jb);
     return ok;
 }
 
@@ -4347,79 +4407,91 @@ bool mzt_ipc_set_live_mirror(mzt_ipc *c, bool enabled) {
 bool mzt_ipc_fetch_library_artists(mzt_ipc *c, const char *group_mode, const char *filter,
                                    const char *sort, const char *dir, int offset, int limit) {
     if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
-    char qg[64], qf[512], qs[64], qd[32];
-    if (mzt_json_quote(group_mode != NULL && group_mode[0] != '\0' ? group_mode : "album_artist",
-                       qg, sizeof(qg)) == 0U) return false;
-    if (mzt_json_quote(filter != NULL ? filter : "", qf, sizeof(qf)) == 0U) return false;
-    if (mzt_json_quote(sort != NULL && sort[0] != '\0' ? sort : "name", qs, sizeof(qs)) == 0U) return false;
-    if (mzt_json_quote(dir != NULL && dir[0] != '\0' ? dir : "asc", qd, sizeof(qd)) == 0U) return false;
     if (offset < 0) offset = 0;
     if (limit < 0) limit = 0;
-    char buf[1024];
-    snprintf(buf, sizeof(buf),
-             "{\"command\":\"library-artists\",\"args\":{\"group_mode\":%s,\"filter\":%s,"
-             "\"sort\":%s,\"dir\":%s,\"offset\":%d,\"limit\":%d}}",
-             qg, qf, qs, qd, offset, limit);
-    if (!send_json_line(c, buf, REQ_LIB_ARTISTS, offset, limit)) return false;
-    c->st.lib_artists_loading = true;
-    return true;
+    mzt_jbuf jb;
+    memset(&jb, 0, sizeof(jb));
+    jbuf_append_raw(&jb, "{\"command\":\"library-artists\",\"args\":{\"group_mode\":");
+    jbuf_append_quoted(&jb, (group_mode != NULL && group_mode[0] != '\0') ? group_mode : "album_artist");
+    jbuf_append_raw(&jb, ",\"filter\":");
+    jbuf_append_quoted(&jb, filter != NULL ? filter : "");
+    jbuf_append_raw(&jb, ",\"sort\":");
+    jbuf_append_quoted(&jb, (sort != NULL && sort[0] != '\0') ? sort : "name");
+    jbuf_append_raw(&jb, ",\"dir\":");
+    jbuf_append_quoted(&jb, (dir != NULL && dir[0] != '\0') ? dir : "asc");
+    jbuf_append_raw(&jb, ",\"offset\":");
+    jbuf_append_i64(&jb, (int64_t)offset);
+    jbuf_append_raw(&jb, ",\"limit\":");
+    jbuf_append_i64(&jb, (int64_t)limit);
+    jbuf_append_raw(&jb, "}}");
+    bool ok = !jb.failed && send_json_line(c, jb.data, REQ_LIB_ARTISTS, offset, limit);
+    jbuf_free(&jb);
+    if (ok) c->st.lib_artists_loading = true;
+    return ok;
 }
 
 bool mzt_ipc_fetch_library_albums(mzt_ipc *c, const char *group_mode, const char *artist,
                                   const char *filter, const char *sort, const char *dir,
                                   int offset, int limit) {
     if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
-    char qg[64], qa[512], qf[512], qs[64], qd[32];
-    if (mzt_json_quote(group_mode != NULL && group_mode[0] != '\0' ? group_mode : "album_artist",
-                       qg, sizeof(qg)) == 0U) return false;
-    if (mzt_json_quote(artist != NULL ? artist : "", qa, sizeof(qa)) == 0U) return false;
-    if (mzt_json_quote(filter != NULL ? filter : "", qf, sizeof(qf)) == 0U) return false;
     const char *wire_sort = (sort != NULL && sort[0] != '\0') ? sort : "title";
     if (strcmp(wire_sort, "track_count") == 0) wire_sort = "tracks";
-    if (mzt_json_quote(wire_sort, qs, sizeof(qs)) == 0U) return false;
-    if (mzt_json_quote(dir != NULL && dir[0] != '\0' ? dir : "asc", qd, sizeof(qd)) == 0U) return false;
     if (offset < 0) offset = 0;
     if (limit < 0) limit = 0;
-    char buf[1600];
-    snprintf(buf, sizeof(buf),
-             "{\"command\":\"library-albums\",\"args\":{\"group_mode\":%s,\"artist\":%s,"
-             "\"filter\":%s,\"sort\":%s,\"dir\":%s,\"offset\":%d,\"limit\":%d}}",
-             qg, qa, qf, qs, qd, offset, limit);
-    if (!send_json_line(c, buf, REQ_LIB_ALBUMS, offset, limit)) return false;
-    c->st.lib_albums_loading = true;
-    return true;
+    mzt_jbuf jb;
+    memset(&jb, 0, sizeof(jb));
+    jbuf_append_raw(&jb, "{\"command\":\"library-albums\",\"args\":{\"group_mode\":");
+    jbuf_append_quoted(&jb, (group_mode != NULL && group_mode[0] != '\0') ? group_mode : "album_artist");
+    jbuf_append_raw(&jb, ",\"artist\":");
+    jbuf_append_quoted(&jb, artist != NULL ? artist : "");
+    jbuf_append_raw(&jb, ",\"filter\":");
+    jbuf_append_quoted(&jb, filter != NULL ? filter : "");
+    jbuf_append_raw(&jb, ",\"sort\":");
+    jbuf_append_quoted(&jb, wire_sort);
+    jbuf_append_raw(&jb, ",\"dir\":");
+    jbuf_append_quoted(&jb, (dir != NULL && dir[0] != '\0') ? dir : "asc");
+    jbuf_append_raw(&jb, ",\"offset\":");
+    jbuf_append_i64(&jb, (int64_t)offset);
+    jbuf_append_raw(&jb, ",\"limit\":");
+    jbuf_append_i64(&jb, (int64_t)limit);
+    jbuf_append_raw(&jb, "}}");
+    bool ok = !jb.failed && send_json_line(c, jb.data, REQ_LIB_ALBUMS, offset, limit);
+    jbuf_free(&jb);
+    if (ok) c->st.lib_albums_loading = true;
+    return ok;
 }
 
 bool mzt_ipc_fetch_library_tracks(mzt_ipc *c, const char *group_mode, const char *artist,
                                   const char *album, const char *filter, const char *sort,
                                   const char *dir, int offset, int limit) {
     if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
-    char qg[64], qa[512], qal[512], qf[512], qs[64], qd[32];
-    if (mzt_json_quote(group_mode != NULL && group_mode[0] != '\0' ? group_mode : "album_artist",
-                       qg, sizeof(qg)) == 0U) return false;
-    if (mzt_json_quote(artist != NULL ? artist : "", qa, sizeof(qa)) == 0U) return false;
-    if (mzt_json_quote(filter != NULL ? filter : "", qf, sizeof(qf)) == 0U) return false;
-    if (mzt_json_quote(sort != NULL && sort[0] != '\0' ? sort : "album_track", qs, sizeof(qs)) == 0U) return false;
-    if (mzt_json_quote(dir != NULL && dir[0] != '\0' ? dir : "asc", qd, sizeof(qd)) == 0U) return false;
     if (offset < 0) offset = 0;
     if (limit < 0) limit = 0;
-
-    char albums_json[560];
+    mzt_jbuf jb;
+    memset(&jb, 0, sizeof(jb));
+    jbuf_append_raw(&jb, "{\"command\":\"library-tracks\",\"args\":{\"group_mode\":");
+    jbuf_append_quoted(&jb, (group_mode != NULL && group_mode[0] != '\0') ? group_mode : "album_artist");
+    jbuf_append_raw(&jb, ",\"artist\":");
+    jbuf_append_quoted(&jb, artist != NULL ? artist : "");
+    jbuf_append_raw(&jb, ",\"albums\":[");
     if (album != NULL && album[0] != '\0') {
-        if (mzt_json_quote(album, qal, sizeof(qal)) == 0U) return false;
-        snprintf(albums_json, sizeof(albums_json), "[%s]", qal);
-    } else {
-        copy_str(albums_json, sizeof(albums_json), "[]");
+        jbuf_append_quoted(&jb, album);
     }
-
-    char buf[2400];
-    snprintf(buf, sizeof(buf),
-             "{\"command\":\"library-tracks\",\"args\":{\"group_mode\":%s,\"artist\":%s,"
-             "\"albums\":%s,\"filter\":%s,\"sort\":%s,\"dir\":%s,\"offset\":%d,\"limit\":%d}}",
-             qg, qa, albums_json, qf, qs, qd, offset, limit);
-    if (!send_json_line(c, buf, REQ_LIB_TRACKS, offset, limit)) return false;
-    c->st.lib_tracks_loading = true;
-    return true;
+    jbuf_append_raw(&jb, "],\"filter\":");
+    jbuf_append_quoted(&jb, filter != NULL ? filter : "");
+    jbuf_append_raw(&jb, ",\"sort\":");
+    jbuf_append_quoted(&jb, (sort != NULL && sort[0] != '\0') ? sort : "album_track");
+    jbuf_append_raw(&jb, ",\"dir\":");
+    jbuf_append_quoted(&jb, (dir != NULL && dir[0] != '\0') ? dir : "asc");
+    jbuf_append_raw(&jb, ",\"offset\":");
+    jbuf_append_i64(&jb, (int64_t)offset);
+    jbuf_append_raw(&jb, ",\"limit\":");
+    jbuf_append_i64(&jb, (int64_t)limit);
+    jbuf_append_raw(&jb, "}}");
+    bool ok = !jb.failed && send_json_line(c, jb.data, REQ_LIB_TRACKS, offset, limit);
+    jbuf_free(&jb);
+    if (ok) c->st.lib_tracks_loading = true;
+    return ok;
 }
 
 bool mzt_ipc_fetch_track_details(mzt_ipc *c, const char *path) {
@@ -4686,18 +4758,37 @@ bool mzt_ipc_playlist_create(mzt_ipc *c, const char *name, const char *comment) 
 }
 
 bool mzt_ipc_playlist_rename(mzt_ipc *c, int64_t id, const char *core_id, const char *new_name) {
-    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || new_name == NULL || new_name[0] == '\0') return false;
-    char qn[512];
-    if (mzt_json_quote(new_name, qn, sizeof(qn)) == 0U) return false;
-    char args[900];
-    if (core_id != NULL && core_id[0] != '\0') {
-        char qc[256];
-        if (mzt_json_quote(core_id, qc, sizeof(qc)) == 0U) return false;
-        snprintf(args, sizeof(args), "{\"core_id\":%s,\"name\":%s}", qc, qn);
-    } else {
-        snprintf(args, sizeof(args), "{\"id\":%lld,\"name\":%s}", (long long)id, qn);
+    if (c == NULL || new_name == NULL || new_name[0] == '\0') return false;
+    if (c->st.conn != MZT_CONN_CONNECTED) {
+        mzt_ipc_state *s = &c->st;
+        for (size_t i = 0U; i < s->playlist_count; ++i) {
+            bool match = (core_id != NULL && core_id[0] != '\0' && strcmp(s->playlists[i].core_id, core_id) == 0) ||
+                         (id > 0 && s->playlists[i].id == id);
+            if (match) {
+                copy_str(s->playlists[i].name, sizeof(s->playlists[i].name), new_name);
+                s->playlists_push_rev++;
+                s->state_version++;
+                return true;
+            }
+        }
+        return false;
     }
-    return send_simple_action(c, "playlist-rename", args, REQ_PLAYLIST_MUTATE);
+    mzt_jbuf jb;
+    memset(&jb, 0, sizeof(jb));
+    jbuf_append_raw(&jb, "{");
+    if (core_id != NULL && core_id[0] != '\0') {
+        jbuf_append_raw(&jb, "\"core_id\":");
+        jbuf_append_quoted(&jb, core_id);
+    } else {
+        jbuf_append_raw(&jb, "\"id\":");
+        jbuf_append_i64(&jb, id);
+    }
+    jbuf_append_raw(&jb, ",\"name\":");
+    jbuf_append_quoted(&jb, new_name);
+    jbuf_append_raw(&jb, "}");
+    bool ok = !jb.failed && send_dynamic_action(c, "playlist-rename", jb.data, REQ_PLAYLIST_MUTATE);
+    jbuf_free(&jb);
+    return ok;
 }
 
 bool mzt_ipc_playlist_delete(mzt_ipc *c, int64_t id, const char *core_id) {
@@ -4740,12 +4831,35 @@ bool mzt_ipc_fetch_snapshot_tracks(mzt_ipc *c, const char *key, int offset, int 
 }
 
 bool mzt_ipc_snapshot_save_as(mzt_ipc *c, const char *name) {
-    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || name == NULL || name[0] == '\0') return false;
-    char qn[512];
-    if (mzt_json_quote(name, qn, sizeof(qn)) == 0U) return false;
-    char args[600];
-    snprintf(args, sizeof(args), "{\"name\":%s}", qn);
-    return send_simple_action(c, "queue-snapshot-save-as", args, REQ_PLAYLIST_MUTATE);
+    if (c == NULL || name == NULL || name[0] == '\0') return false;
+    if (c->st.conn != MZT_CONN_CONNECTED) {
+        mzt_ipc_state *s = &c->st;
+        if (s->snapshot_count >= s->snapshot_cap) {
+            size_t ncap = s->snapshot_cap == 0U ? 16U : s->snapshot_cap * 2U;
+            mzt_snapshot_info *ns = (mzt_snapshot_info *)realloc(s->snapshots, ncap * sizeof(*ns));
+            if (ns == NULL) return false;
+            s->snapshots = ns;
+            s->snapshot_cap = ncap;
+        }
+        mzt_snapshot_info *sn = &s->snapshots[s->snapshot_count++];
+        memset(sn, 0, sizeof(*sn));
+        snprintf(sn->key, sizeof(sn->key), "demo_saved_%zu", s->snapshot_count);
+        copy_str(sn->kind, sizeof(sn->kind), "saved");
+        copy_str(sn->name, sizeof(sn->name), name);
+        sn->track_count = (int)s->queue_count;
+        s->snapshots_loaded = true;
+        s->playlists_push_rev++;
+        s->state_version++;
+        return true;
+    }
+    mzt_jbuf jb;
+    memset(&jb, 0, sizeof(jb));
+    jbuf_append_raw(&jb, "{\"name\":");
+    jbuf_append_quoted(&jb, name);
+    jbuf_append_raw(&jb, "}");
+    bool ok = !jb.failed && send_dynamic_action(c, "queue-snapshot-save-as", jb.data, REQ_PLAYLIST_MUTATE);
+    jbuf_free(&jb);
+    return ok;
 }
 
 bool mzt_ipc_snapshot_remove(mzt_ipc *c, const char *key) {
@@ -5383,24 +5497,21 @@ bool mzt_ipc_ext_catalogue_search(mzt_ipc *c, const char *query, const char *cur
         query == NULL || query[0] == '\0') {
         return false;
     }
-    char qr[256], qq[512], qc[256];
-    if (mzt_json_quote(c->st.ext_route_id, qr, sizeof(qr)) == 0U) return false;
-    if (mzt_json_quote(query, qq, sizeof(qq)) == 0U) return false;
-    c->st.ext_loading = true;
-
-    char buf[1200];
+    mzt_jbuf jb;
+    memset(&jb, 0, sizeof(jb));
+    jbuf_append_raw(&jb, "{\"command\":\"extension-catalogue-search\",\"args\":{\"route_id\":");
+    jbuf_append_quoted(&jb, c->st.ext_route_id);
+    jbuf_append_raw(&jb, ",\"query\":");
+    jbuf_append_quoted(&jb, query);
     if (cursor != NULL && cursor[0] != '\0') {
-        if (mzt_json_quote(cursor, qc, sizeof(qc)) == 0U) return false;
-        snprintf(buf, sizeof(buf),
-                 "{\"command\":\"extension-catalogue-search\",\"args\":{\"route_id\":%s,"
-                 "\"query\":%s,\"cursor\":%s}}",
-                 qr, qq, qc);
-    } else {
-        snprintf(buf, sizeof(buf),
-                 "{\"command\":\"extension-catalogue-search\",\"args\":{\"route_id\":%s,\"query\":%s}}",
-                 qr, qq);
+        jbuf_append_raw(&jb, ",\"cursor\":");
+        jbuf_append_quoted(&jb, cursor);
     }
-    return send_json_line(c, buf, REQ_EXT_CAT_BROWSE, 0, 0);
+    jbuf_append_raw(&jb, "}}");
+    c->st.ext_loading = true;
+    bool ok = !jb.failed && send_json_line(c, jb.data, REQ_EXT_CAT_BROWSE, 0, 0);
+    jbuf_free(&jb);
+    return ok;
 }
 
 bool mzt_ipc_ext_catalogue_detail(mzt_ipc *c, const char *service, const char *item_type,

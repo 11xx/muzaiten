@@ -14,6 +14,7 @@
 
 #include <gishur.h>
 #include "p6/p6_controls.h"
+#include "p6/p6_text_input.h"
 #include <umber.h>
 
 #include <limits.h>
@@ -80,7 +81,16 @@ typedef enum mzt_modal_kind {
     MZT_MODAL_ADD_TO_PLAYLIST,
     MZT_MODAL_QUEUE_DIFF,
     MZT_MODAL_HISTORY_STATS,
+    MZT_MODAL_TEXT_PROMPT,
 } mzt_modal_kind;
+
+typedef enum mzt_prompt_action {
+    MZT_PROMPT_NONE = 0,
+    MZT_PROMPT_NEW_PLAYLIST,
+    MZT_PROMPT_NEW_PLAYLIST_WITH_PATHS,
+    MZT_PROMPT_RENAME_PLAYLIST,
+    MZT_PROMPT_SAVE_QUEUE_AS,
+} mzt_prompt_action;
 
 typedef enum mzt_pl_sb_kind {
     MZT_PL_SB_PLAYLIST = 0,
@@ -212,6 +222,7 @@ enum {
     ID_BTN_QUEUE_DIFF,
     ID_CHK_LIVE_MIRROR,
     ID_BTN_ACTION_AUX,
+    ID_SEARCH_FUZZY_BTN = 318,
     ID_HIST_SUBTABS = 320,
     ID_HIST_TAB_LOG,
     ID_HIST_TAB_SCROB,
@@ -582,11 +593,12 @@ struct mzt_ui {
     bool theme_compare_base;
     mzt_icon_bank icon_bank;
 
-    /* Cached SDL system cursors for splitter & column resize feedback */
+    /* Cached SDL system cursors for splitter, column resize & text I-beam feedback */
     SDL_Cursor *cur_default;
     SDL_Cursor *cur_ew;
     SDL_Cursor *cur_ns;
-    int active_cursor_kind; /* 0=default, 1=ew, 2=ns */
+    SDL_Cursor *cur_text;
+    int active_cursor_kind; /* 0=default, 1=ew, 2=ns, 3=text */
 
     /* Caller-owned gishur arena */
     unsigned char *gishur_mem_raw;
@@ -671,9 +683,9 @@ struct mzt_ui {
     int row_drag_drop_row;
 
     /* Library inline panel filter bars (0=artists, 1=albums, 2=tracks) */
-    char lib_artist_filter[160];
-    char lib_album_filter[160];
-    char lib_track_filter[160];
+    p6_text_input filter_artists_input;
+    p6_text_input filter_albums_input;
+    p6_text_input filter_tracks_input;
     int lib_active_filter_panel; /* -1=none, 0=artist, 1=album, 2=track */
     int lib_last_panel;          /* last focused/hovered library panel for Ctrl+F */
     bool lib_filter_dirty;
@@ -732,6 +744,26 @@ struct mzt_ui {
     mzt_popup_rect popup_diff_list_rect;
     mzt_popup_rect popup_diff_btn_update_rect;
     mzt_popup_rect popup_diff_btn_reset_rect;
+
+    /* Reusable text-prompt modal state (New Playlist, Rename Playlist, Save Queue As) */
+    mzt_prompt_action prompt_action;
+    char prompt_title[96];
+    char prompt_label[160];
+    char prompt_placeholder[96];
+    char prompt_ok_label[48];
+    int64_t prompt_target_pl_id;
+    char prompt_target_pl_core_id[128];
+    p6_text_input modal_text_input;
+    mzt_popup_rect popup_prompt_input_rect;
+    mzt_popup_rect popup_prompt_ok_rect;
+    mzt_popup_rect popup_prompt_cancel_rect;
+
+    /* Cached inner text viewport rects for p6_text_input hit/drag/IME area sync */
+    gishur_box last_search_text_box;
+    gishur_box last_ext_search_text_box;
+    gishur_box last_filter_text_box[3];
+    gishur_box last_prompt_text_box;
+    uint64_t last_caret_blink_phase;
 
     /* Draggable splitters, column resize/reorder & tab drag-reorder state */
     mzt_splitter_id hover_splitter;
@@ -802,8 +834,7 @@ struct mzt_ui {
     int ext_subtab; /* 0=Home, 1=Library, 2=Playlists */
     bool ext_sec_collapsed[3];
     int ext_selected_card[2];
-    bool ext_search_focused;
-    char ext_search_input[256];
+    p6_text_input ext_search_input;
 
     /* Live IPC v2 view synchronization state */
     bool live_lib_init_requested;
@@ -812,9 +843,9 @@ struct mzt_ui {
     char live_lib_group_mode_sent[32];
     char live_lib_album_sort_sent[24];
     bool live_lib_album_sort_desc_sent;
-    char live_lib_artist_filter_sent[160];
-    char live_lib_album_filter_sent[160];
-    char live_lib_track_filter_sent[160];
+    char *live_lib_artist_filter_sent;
+    char *live_lib_album_filter_sent;
+    char *live_lib_track_filter_sent;
     char live_lib_facet_sent[128];
     char live_lib_album_sent[256];
     int live_lib_artist_req_off;
@@ -825,15 +856,16 @@ struct mzt_ui {
 
     bool live_search_dirty;
     double live_search_dirty_ms;
-    char live_search_sent[256];
+    char *live_search_sent;
     bool live_search_fuzzy;
+    bool live_search_fuzzy_sent;
+    int live_search_req_off;
 
     bool live_playlists_requested;
     uint64_t live_seen_playlists_rev;
     int64_t live_playlist_tracks_id_sent;
     char live_playlist_tracks_core_sent[128];
     char live_snapshot_key_sent[128];
-    int live_playlist_create_seq;
 
     bool live_files_roots_requested;
     bool live_files_list_requested;
@@ -865,8 +897,7 @@ struct mzt_ui {
     double facet_scroll_y;
     float mouse_x;
     float mouse_y;
-    bool search_focused;
-    char search_input[256];
+    p6_text_input search_input;
     double last_nonzero_volume;
 
     /* Library catalog derived from live IPC or preview fallback */
@@ -880,9 +911,9 @@ struct mzt_ui {
     size_t cat_cache_queue;
     mzt_sidebar_tab cat_cache_tab;
     char cat_cache_group_mode[32];
-    char cat_cache_artist_filter[160];
-    char cat_cache_album_filter[160];
-    char cat_cache_track_filter[160];
+    char *cat_cache_artist_filter;
+    char *cat_cache_album_filter;
+    char *cat_cache_track_filter;
     char cat_cache_facet[128];
     char cat_cache_album[128];
     char cat_cache_album_key[256];
@@ -1017,6 +1048,7 @@ void mzt_ui_persist_workspace_runtime(mzt_ui *ui);
 void mzt_ui_sync_cursor(mzt_ui *ui, int cursor_kind);
 void mzt_refresh_files_entries(mzt_ui *ui);
 void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc);
+const char *mzt_demo_playlist_name(int index);
 
 /* Unified overlay hover guard: returns true while any menu, popover, dropdown, sheet, or modal is open. */
 static inline bool mzt_has_any_overlay(const mzt_ui *ui) {
@@ -1102,6 +1134,22 @@ void mzt_build_active_columns(mzt_ui *ui);
 void mzt_solve_table_columns(mzt_ui *ui, float table_w, float out_w[MAX_ACTIVE_COLS]);
 void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh, mzt_shell_metrics *m);
 const mzt_cat_track *mzt_resolve_active_track(const mzt_ui *ui, const mzt_ipc_state *ipc);
+
+/* Text input geometry bridge & rendering helpers (ui_core.c) */
+typedef struct mzt_text_geom_ctx {
+    mzt_ui *ui;
+    mzt_text_style style;
+} mzt_text_geom_ctx;
+
+p6_text_geom mzt_make_text_geom(mzt_text_geom_ctx *ctx, mzt_ui *ui, uint32_t style_id);
+void mzt_emit_text_input(mzt_ui *ui, uint32_t elem, const gishur_box *box,
+                         p6_text_input *ti, const char *placeholder,
+                         uint32_t style_id, float pad_l, float pad_r,
+                         float radius, uint16_t outer_clip, gishur_box *out_text_box);
+p6_text_input *mzt_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_box *out_text_box);
+void mzt_blur_all_text_inputs(mzt_ui *ui);
+bool mzt_str_assign(char **dst, const char *src);
+const char *mzt_str_or_empty(const char *s);
 
 /* Modal sheets frame builder (ui_sheets.c) */
 void mzt_ui_build_sheet_overlay(mzt_ui *ui, float vw, float vh, umber_frame *out_frame);

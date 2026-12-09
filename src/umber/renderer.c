@@ -72,54 +72,117 @@ static void resolve_cache_dir(const mzt_paths *paths, char *out, size_t cap) {
 }
 
 enum {
-    MZT_MAX_FACES = 24,
+    MZT_MAX_FACES = 48,
     MZT_FALLBACK_CJK_FAMILY = 4,
     MZT_STUDIO_UI_CJK_FAMILY = 5,
     MZT_STUDIO_MONO_CJK_FAMILY = 6,
+    MZT_FALLBACK_THAI_FAMILY = 7,
+    MZT_FALLBACK_ARABIC_FAMILY = 8,
+    MZT_FALLBACK_DEVANAGARI_FAMILY = 9,
+    MZT_FALLBACK_HEBREW_FAMILY = 10,
+    MZT_FALLBACK_SYMBOLS_FAMILY = 11,
+    MZT_FALLBACK_SYMBOLS2_FAMILY = 12,
+    MZT_FALLBACK_EMOJI_FAMILY = 13,
+};
+
+enum {
+    MZT_SCRIPT_BASE = 0U,
+    MZT_SCRIPT_CJK = 1U << 0,
+    MZT_SCRIPT_THAI = 1U << 1,
+    MZT_SCRIPT_ARABIC = 1U << 2,
+    MZT_SCRIPT_DEVANAGARI = 1U << 3,
+    MZT_SCRIPT_HEBREW = 1U << 4,
+    MZT_SCRIPT_SYMBOLS = 1U << 5,
+    MZT_SCRIPT_EMOJI = 1U << 6,
 };
 
 #if defined(MUZAITEN_HAVE_FONTCONFIG) && MUZAITEN_HAVE_FONTCONFIG
-static bool fc_match_cjk_font(bool bold, char out_path[PATH_MAX], long *out_index) {
+static bool fc_match_script_font_cfg(FcConfig *cfg, const char *family_or_empty,
+                                     const char *lang_or_empty, bool bold,
+                                     char out_path[PATH_MAX], long *out_index) {
     out_path[0] = '\0';
     *out_index = 0L;
-    FcConfig *cfg = FcInitLoadConfigAndFonts();
     if (cfg == NULL) return false;
 
-    static const char *const langs[3] = {"ja", "zh-cn", "ko"};
-    bool found = false;
-    for (size_t li = 0U; li < 3U && !found; ++li) {
-        FcPattern *pat = FcPatternCreate();
-        if (pat == NULL) break;
-        FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)"sans-serif");
-        FcPatternAddString(pat, FC_LANG, (const FcChar8 *)langs[li]);
-        FcPatternAddInteger(pat, FC_WEIGHT, bold ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR);
-        FcConfigSubstitute(cfg, pat, FcMatchPattern);
-        FcDefaultSubstitute(pat);
-
-        FcResult res = FcResultNoMatch;
-        FcPattern *match = FcFontMatch(cfg, pat, &res);
-        if (match != NULL) {
-            FcChar8 *file = NULL;
-            int idx = 0;
-            if (FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch &&
-                file != NULL && file_exists((const char *)file)) {
-                (void)FcPatternGetInteger(match, FC_INDEX, 0, &idx);
-                snprintf(out_path, PATH_MAX, "%s", (const char *)file);
-                *out_index = (long)(idx >= 0 ? idx : 0);
-                found = true;
-            }
-            FcPatternDestroy(match);
-        }
-        FcPatternDestroy(pat);
+    FcPattern *pat = FcPatternCreate();
+    if (pat == NULL) return false;
+    if (family_or_empty != NULL && family_or_empty[0] != '\0') {
+        FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)family_or_empty);
     }
+    if (lang_or_empty != NULL && lang_or_empty[0] != '\0') {
+        FcPatternAddString(pat, FC_LANG, (const FcChar8 *)lang_or_empty);
+    }
+    FcPatternAddInteger(pat, FC_WEIGHT, bold ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR);
+    FcConfigSubstitute(cfg, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
 
-    FcConfigDestroy(cfg);
+    bool found = false;
+    FcResult res = FcResultNoMatch;
+    FcPattern *match = FcFontMatch(cfg, pat, &res);
+    if (match != NULL) {
+        FcChar8 *file = NULL;
+        int idx = 0;
+        if (FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch &&
+            file != NULL && file_exists((const char *)file)) {
+            (void)FcPatternGetInteger(match, FC_INDEX, 0, &idx);
+            snprintf(out_path, PATH_MAX, "%s", (const char *)file);
+            *out_index = (long)(idx >= 0 ? idx : 0);
+            found = true;
+        }
+        FcPatternDestroy(match);
+    }
+    FcPatternDestroy(pat);
     return found;
+}
+
+static bool fc_match_cjk_font_cfg(FcConfig *cfg, bool bold, char out_path[PATH_MAX], long *out_index) {
+    static const char *const langs[3] = {"ja", "zh-cn", "ko"};
+    for (size_t li = 0U; li < 3U; ++li) {
+        if (fc_match_script_font_cfg(cfg, "sans-serif", langs[li], bold, out_path, out_index)) {
+            return true;
+        }
+    }
+    return false;
 }
 #endif
 
+static void append_face_dedup(umber_face out_faces[MZT_MAX_FACES],
+                              char paths_storage[MZT_MAX_FACES][PATH_MAX],
+                              uint32_t out_script_masks[MZT_MAX_FACES],
+                              int *io_count, const char *path, long index,
+                              int family, int weight, int group, uint32_t script_bit) {
+    if (path == NULL || path[0] == '\0' || io_count == NULL) return;
+    int count = *io_count;
+    for (int i = 0; i < count; ++i) {
+        if (out_faces[i].group == group &&
+            out_faces[i].weight == weight &&
+            out_faces[i].index == index &&
+            strcmp(paths_storage[i], path) == 0) {
+            if (out_script_masks[i] != MZT_SCRIPT_BASE) {
+                if (script_bit == MZT_SCRIPT_BASE) {
+                    out_script_masks[i] = MZT_SCRIPT_BASE;
+                } else {
+                    out_script_masks[i] |= script_bit;
+                }
+            }
+            return;
+        }
+    }
+    if (count >= MZT_MAX_FACES) return;
+    snprintf(paths_storage[count], PATH_MAX, "%s", path);
+    memset(&out_faces[count], 0, sizeof(out_faces[count]));
+    out_faces[count].path = paths_storage[count];
+    out_faces[count].index = index;
+    out_faces[count].family = family;
+    out_faces[count].weight = weight;
+    out_faces[count].group = group;
+    out_script_masks[count] = script_bit;
+    *io_count = count + 1;
+}
+
 static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX_FACES],
-                         char paths_storage[MZT_MAX_FACES][PATH_MAX]) {
+                         char paths_storage[MZT_MAX_FACES][PATH_MAX],
+                         uint32_t out_script_masks[MZT_MAX_FACES]) {
     static const char *const sans_reg[] = {
         "/usr/share/fonts/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
@@ -157,6 +220,49 @@ static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX
         "/usr/share/fonts/noto-cjk/NotoSansCJKjp-Bold.otf",
         "/usr/share/fonts/OTF/NotoSansCJK-Bold.ttc",
     };
+    static const char *const thai_reg[] = {
+        "/usr/share/fonts/noto/NotoSansThai-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+    };
+    static const char *const thai_bold[] = {
+        "/usr/share/fonts/noto/NotoSansThai-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansThai-Bold.ttf",
+    };
+    static const char *const arabic_reg[] = {
+        "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    };
+    static const char *const arabic_bold[] = {
+        "/usr/share/fonts/noto/NotoSansArabic-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    };
+    static const char *const deva_reg[] = {
+        "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/gnu-free/FreeSans.otf",
+    };
+    static const char *const deva_bold[] = {
+        "/usr/share/fonts/noto/NotoSansDevanagari-Bold.ttf",
+        "/usr/share/fonts/gnu-free/FreeSansBold.otf",
+    };
+    static const char *const hebrew_reg[] = {
+        "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    };
+    static const char *const hebrew_bold[] = {
+        "/usr/share/fonts/noto/NotoSansHebrew-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    };
+    static const char *const sym1_reg[] = {
+        "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    };
+    static const char *const sym2_reg[] = {
+        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+    };
+    static const char *const emoji_reg[] = {
+        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+    };
 
     const char *sys_sr = first_existing(sans_reg, sizeof(sans_reg) / sizeof(*sans_reg));
     const char *p_sr = file_exists(font_override) ? font_override : sys_sr;
@@ -165,17 +271,62 @@ static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX
     const char *p_mb = first_existing(mono_bold, sizeof(mono_bold) / sizeof(*mono_bold));
     const char *p_cr = first_existing(cjk_reg, sizeof(cjk_reg) / sizeof(*cjk_reg));
     const char *p_cb = first_existing(cjk_bold, sizeof(cjk_bold) / sizeof(*cjk_bold));
-    long idx_cr = 0L;
-    long idx_cb = 0L;
+    const char *p_thr = first_existing(thai_reg, sizeof(thai_reg) / sizeof(*thai_reg));
+    const char *p_thb = first_existing(thai_bold, sizeof(thai_bold) / sizeof(*thai_bold));
+    const char *p_arr = first_existing(arabic_reg, sizeof(arabic_reg) / sizeof(*arabic_reg));
+    const char *p_arb = first_existing(arabic_bold, sizeof(arabic_bold) / sizeof(*arabic_bold));
+    const char *p_dvr = first_existing(deva_reg, sizeof(deva_reg) / sizeof(*deva_reg));
+    const char *p_dvb = first_existing(deva_bold, sizeof(deva_bold) / sizeof(*deva_bold));
+    const char *p_her = first_existing(hebrew_reg, sizeof(hebrew_reg) / sizeof(*hebrew_reg));
+    const char *p_heb = first_existing(hebrew_bold, sizeof(hebrew_bold) / sizeof(*hebrew_bold));
+    const char *p_s1r = first_existing(sym1_reg, sizeof(sym1_reg) / sizeof(*sym1_reg));
+    const char *p_s2r = first_existing(sym2_reg, sizeof(sym2_reg) / sizeof(*sym2_reg));
+    const char *p_emr = first_existing(emoji_reg, sizeof(emoji_reg) / sizeof(*emoji_reg));
+
+    long idx_cr = 0L, idx_cb = 0L;
+    long idx_thr = 0L, idx_thb = 0L;
+    long idx_arr = 0L, idx_arb = 0L;
+    long idx_dvr = 0L, idx_dvb = 0L;
+    long idx_her = 0L, idx_heb = 0L;
+    long idx_s1r = 0L, idx_s2r = 0L, idx_emr = 0L;
 
 #if defined(MUZAITEN_HAVE_FONTCONFIG) && MUZAITEN_HAVE_FONTCONFIG
-    char fc_cr_buf[PATH_MAX] = "";
-    char fc_cb_buf[PATH_MAX] = "";
-    if (p_cr == NULL && fc_match_cjk_font(false, fc_cr_buf, &idx_cr)) {
-        p_cr = fc_cr_buf;
-    }
-    if (p_cb == NULL && fc_match_cjk_font(true, fc_cb_buf, &idx_cb)) {
-        p_cb = fc_cb_buf;
+    char fc_cr_buf[PATH_MAX] = "", fc_cb_buf[PATH_MAX] = "";
+    char fc_thr_buf[PATH_MAX] = "", fc_thb_buf[PATH_MAX] = "";
+    char fc_arr_buf[PATH_MAX] = "", fc_arb_buf[PATH_MAX] = "";
+    char fc_dvr_buf[PATH_MAX] = "", fc_dvb_buf[PATH_MAX] = "";
+    char fc_her_buf[PATH_MAX] = "", fc_heb_buf[PATH_MAX] = "";
+    char fc_s1r_buf[PATH_MAX] = "", fc_s2r_buf[PATH_MAX] = "";
+    char fc_emr_buf[PATH_MAX] = "";
+    FcConfig *cfg = FcInitLoadConfigAndFonts();
+    if (cfg != NULL) {
+        if (p_cr == NULL && fc_match_cjk_font_cfg(cfg, false, fc_cr_buf, &idx_cr)) p_cr = fc_cr_buf;
+        if (p_cb == NULL && fc_match_cjk_font_cfg(cfg, true, fc_cb_buf, &idx_cb)) p_cb = fc_cb_buf;
+
+        if (fc_match_script_font_cfg(cfg, "sans-serif", "th", false, fc_thr_buf, &idx_thr)) p_thr = fc_thr_buf;
+        if (fc_match_script_font_cfg(cfg, "sans-serif", "th", true, fc_thb_buf, &idx_thb)) p_thb = fc_thb_buf;
+
+        if (fc_match_script_font_cfg(cfg, "sans-serif", "ar", false, fc_arr_buf, &idx_arr)) p_arr = fc_arr_buf;
+        if (fc_match_script_font_cfg(cfg, "sans-serif", "ar", true, fc_arb_buf, &idx_arb)) p_arb = fc_arb_buf;
+
+        if (fc_match_script_font_cfg(cfg, "sans-serif", "hi", false, fc_dvr_buf, &idx_dvr)) p_dvr = fc_dvr_buf;
+        if (fc_match_script_font_cfg(cfg, "sans-serif", "hi", true, fc_dvb_buf, &idx_dvb)) p_dvb = fc_dvb_buf;
+
+        if (fc_match_script_font_cfg(cfg, "sans-serif", "he", false, fc_her_buf, &idx_her)) p_her = fc_her_buf;
+        if (fc_match_script_font_cfg(cfg, "sans-serif", "he", true, fc_heb_buf, &idx_heb)) p_heb = fc_heb_buf;
+
+        if (fc_match_script_font_cfg(cfg, "Noto Sans Symbols", "", false, fc_s1r_buf, &idx_s1r)) {
+            p_s1r = fc_s1r_buf;
+        } else if (p_s1r == NULL && fc_match_script_font_cfg(cfg, "DejaVu Sans", "", false, fc_s1r_buf, &idx_s1r)) {
+            p_s1r = fc_s1r_buf;
+        }
+        if (fc_match_script_font_cfg(cfg, "Noto Sans Symbols 2", "", false, fc_s2r_buf, &idx_s2r)) {
+            p_s2r = fc_s2r_buf;
+        }
+        if (fc_match_script_font_cfg(cfg, "Noto Color Emoji", "", false, fc_emr_buf, &idx_emr)) {
+            p_emr = fc_emr_buf;
+        }
+        FcConfigDestroy(cfg);
     }
 #endif
 
@@ -183,51 +334,59 @@ static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX
     if (p_sb == NULL) p_sb = p_sr;
     if (p_mr == NULL) p_mr = sys_sr;
     if (p_mb == NULL) p_mb = p_mr;
-    if (p_cb == NULL) {
-        p_cb = p_cr;
-        idx_cb = idx_cr;
-    }
+    if (p_cb == NULL) { p_cb = p_cr; idx_cb = idx_cr; }
+    if (p_thb == NULL) { p_thb = p_thr; idx_thb = idx_thr; }
+    if (p_arb == NULL) { p_arb = p_arr; idx_arb = idx_arr; }
+    if (p_dvb == NULL) { p_dvb = p_dvr; idx_dvb = idx_dvr; }
+    if (p_heb == NULL) { p_heb = p_her; idx_heb = idx_her; }
 
-    /* Dedicated font group isolation with higher-numbered CJK fallback families per group:
-     * - Group 0: app sans (family 0), app mono (family 1), app CJK fallback (family 4)
-     * - Group 1: Studio proportional UI (family 2), Studio UI CJK fallback (family 5)
-     * - Group 2: Studio tabular mono & inspector (family 3), Studio Mono CJK fallback (family 6) */
+    /* Dedicated font group isolation with higher-numbered script fallback families per group:
+     * - Group 0: app sans (0), app mono (1), CJK (4), Thai (7), Arabic (8), Devanagari (9),
+     *            Hebrew (10), Symbols (11, 12), Emoji (13)
+     * - Group 1: Studio proportional UI (2), Studio UI CJK fallback (5)
+     * - Group 2: Studio tabular mono & inspector (3), Studio Mono CJK fallback (6) */
     const struct {
         const char *path;
         long index;
         int family;
         int weight;
         int group;
+        uint32_t script_bit;
     } specs[] = {
-        {p_sr,   0L,     0,                         400, 0},
-        {p_sb,   0L,     0,                         700, 0},
-        {p_mr,   0L,     1,                         400, 0},
-        {p_mb,   0L,     1,                         700, 0},
-        {p_cr,   idx_cr, MZT_FALLBACK_CJK_FAMILY,   400, 0},
-        {p_cb,   idx_cb, MZT_FALLBACK_CJK_FAMILY,   700, 0},
+        {p_sr,   0L,      0,                              400, 0, MZT_SCRIPT_BASE},
+        {p_sb,   0L,      0,                              700, 0, MZT_SCRIPT_BASE},
+        {p_mr,   0L,      1,                              400, 0, MZT_SCRIPT_BASE},
+        {p_mb,   0L,      1,                              700, 0, MZT_SCRIPT_BASE},
+        {p_cr,   idx_cr,  MZT_FALLBACK_CJK_FAMILY,        400, 0, MZT_SCRIPT_CJK},
+        {p_cb,   idx_cb,  MZT_FALLBACK_CJK_FAMILY,        700, 0, MZT_SCRIPT_CJK},
+        {p_thr,  idx_thr, MZT_FALLBACK_THAI_FAMILY,       400, 0, MZT_SCRIPT_THAI},
+        {p_thb,  idx_thb, MZT_FALLBACK_THAI_FAMILY,       700, 0, MZT_SCRIPT_THAI},
+        {p_arr,  idx_arr, MZT_FALLBACK_ARABIC_FAMILY,     400, 0, MZT_SCRIPT_ARABIC},
+        {p_arb,  idx_arb, MZT_FALLBACK_ARABIC_FAMILY,     700, 0, MZT_SCRIPT_ARABIC},
+        {p_dvr,  idx_dvr, MZT_FALLBACK_DEVANAGARI_FAMILY, 400, 0, MZT_SCRIPT_DEVANAGARI},
+        {p_dvb,  idx_dvb, MZT_FALLBACK_DEVANAGARI_FAMILY, 700, 0, MZT_SCRIPT_DEVANAGARI},
+        {p_her,  idx_her, MZT_FALLBACK_HEBREW_FAMILY,     400, 0, MZT_SCRIPT_HEBREW},
+        {p_heb,  idx_heb, MZT_FALLBACK_HEBREW_FAMILY,     700, 0, MZT_SCRIPT_HEBREW},
+        {p_s1r,  idx_s1r, MZT_FALLBACK_SYMBOLS_FAMILY,    400, 0, MZT_SCRIPT_SYMBOLS},
+        {p_s2r,  idx_s2r, MZT_FALLBACK_SYMBOLS2_FAMILY,   400, 0, MZT_SCRIPT_SYMBOLS},
+        {p_emr,  idx_emr, MZT_FALLBACK_EMOJI_FAMILY,      400, 0, MZT_SCRIPT_EMOJI},
 #if MUZAITEN_UMBER_DEV_TOOLS
-        {sys_sr, 0L,     (int)MZT_STUDIO_UI_FAMILY,   400, MZT_STUDIO_UI_GROUP},
-        {p_sb,   0L,     (int)MZT_STUDIO_UI_FAMILY,   700, MZT_STUDIO_UI_GROUP},
-        {p_cr,   idx_cr, MZT_STUDIO_UI_CJK_FAMILY,    400, MZT_STUDIO_UI_GROUP},
-        {p_cb,   idx_cb, MZT_STUDIO_UI_CJK_FAMILY,    700, MZT_STUDIO_UI_GROUP},
-        {p_mr,   0L,     (int)MZT_STUDIO_MONO_FAMILY, 400, MZT_STUDIO_MONO_GROUP},
-        {p_mb,   0L,     (int)MZT_STUDIO_MONO_FAMILY, 700, MZT_STUDIO_MONO_GROUP},
-        {p_cr,   idx_cr, MZT_STUDIO_MONO_CJK_FAMILY,  400, MZT_STUDIO_MONO_GROUP},
-        {p_cb,   idx_cb, MZT_STUDIO_MONO_CJK_FAMILY,  700, MZT_STUDIO_MONO_GROUP},
+        {sys_sr, 0L,      (int)MZT_STUDIO_UI_FAMILY,      400, MZT_STUDIO_UI_GROUP, MZT_SCRIPT_BASE},
+        {p_sb,   0L,      (int)MZT_STUDIO_UI_FAMILY,      700, MZT_STUDIO_UI_GROUP, MZT_SCRIPT_BASE},
+        {p_cr,   idx_cr,  MZT_STUDIO_UI_CJK_FAMILY,       400, MZT_STUDIO_UI_GROUP, MZT_SCRIPT_CJK},
+        {p_cb,   idx_cb,  MZT_STUDIO_UI_CJK_FAMILY,       700, MZT_STUDIO_UI_GROUP, MZT_SCRIPT_CJK},
+        {p_mr,   0L,      (int)MZT_STUDIO_MONO_FAMILY,    400, MZT_STUDIO_MONO_GROUP, MZT_SCRIPT_BASE},
+        {p_mb,   0L,      (int)MZT_STUDIO_MONO_FAMILY,    700, MZT_STUDIO_MONO_GROUP, MZT_SCRIPT_BASE},
+        {p_cr,   idx_cr,  MZT_STUDIO_MONO_CJK_FAMILY,     400, MZT_STUDIO_MONO_GROUP, MZT_SCRIPT_CJK},
+        {p_cb,   idx_cb,  MZT_STUDIO_MONO_CJK_FAMILY,     700, MZT_STUDIO_MONO_GROUP, MZT_SCRIPT_CJK},
 #endif
     };
     const size_t spec_count = sizeof(specs) / sizeof(*specs);
     int count = 0;
-    for (size_t i = 0U; i < spec_count && count < MZT_MAX_FACES; ++i) {
-        if (specs[i].path == NULL) continue;
-        snprintf(paths_storage[count], PATH_MAX, "%s", specs[i].path);
-        memset(&out_faces[count], 0, sizeof(out_faces[count]));
-        out_faces[count].path = paths_storage[count];
-        out_faces[count].index = specs[i].index;
-        out_faces[count].family = specs[i].family;
-        out_faces[count].weight = specs[i].weight;
-        out_faces[count].group = specs[i].group;
-        count++;
+    for (size_t i = 0U; i < spec_count; ++i) {
+        append_face_dedup(out_faces, paths_storage, out_script_masks, &count,
+                          specs[i].path, specs[i].index, specs[i].family,
+                          specs[i].weight, specs[i].group, specs[i].script_bit);
     }
     return count;
 }
@@ -272,6 +431,7 @@ struct mzt_renderer {
 
     char face_paths[MZT_MAX_FACES][PATH_MAX];
     umber_face faces[MZT_MAX_FACES];
+    uint32_t face_script_masks[MZT_MAX_FACES];
     int face_count;
     char cache_dir[PATH_MAX];
 
@@ -584,7 +744,7 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
     pthread_mutex_init(&r->vk_async.mu, NULL);
     resolve_cache_dir(paths, r->cache_dir, sizeof(r->cache_dir));
 
-    r->face_count = resolve_faces(font_override, r->faces, r->face_paths);
+    r->face_count = resolve_faces(font_override, r->faces, r->face_paths, r->face_script_masks);
     if (r->face_count == 0) {
         if (why != NULL && why_size > 0U) snprintf(why, why_size, "no sans/mono TrueType font found");
         mzt_renderer_destroy(r);
@@ -766,6 +926,57 @@ void mzt_renderer_destroy(mzt_renderer *r) {
 
 umber *mzt_renderer_measure_core(mzt_renderer *r) {
     return r != NULL ? r->measure_core : NULL;
+}
+
+bool mzt_renderer_text_hit(mzt_renderer *r, const char *text, uint32_t length, float size,
+                           int weight, uint32_t family, float x, umber_text_hit_result *out) {
+    if (r == NULL || out == NULL) return false;
+    if (r->vk_active && r->vk_core != NULL) {
+        return umber_text_hit(r->vk_core, text, length, size, weight, family, x, out);
+    }
+    if (r->cpu != NULL) {
+        return mzt_cpu_raster_text_hit(r->cpu, text, length, size, weight, family, x, out);
+    }
+    if (r->measure_core != NULL) {
+        return umber_text_hit(r->measure_core, text, length, size, weight, family, x, out);
+    }
+    return false;
+}
+
+bool mzt_renderer_text_caret(mzt_renderer *r, const char *text, uint32_t length, float size,
+                             int weight, uint32_t family, uint32_t byte_offset,
+                             umber_text_caret_rect *out) {
+    if (r == NULL || out == NULL) return false;
+    if (r->vk_active && r->vk_core != NULL) {
+        return umber_text_caret(r->vk_core, text, length, size, weight, family, byte_offset, out);
+    }
+    if (r->cpu != NULL) {
+        return mzt_cpu_raster_text_caret(r->cpu, text, length, size, weight, family, byte_offset, out);
+    }
+    if (r->measure_core != NULL) {
+        return umber_text_caret(r->measure_core, text, length, size, weight, family, byte_offset, out);
+    }
+    return false;
+}
+
+uint32_t mzt_renderer_text_selection_rects(mzt_renderer *r, const char *text, uint32_t length,
+                                           float size, int weight, uint32_t family,
+                                           uint32_t start_byte, uint32_t end_byte,
+                                           umber_text_sel_rect *out_rects, uint32_t capacity) {
+    if (r == NULL) return 0U;
+    if (r->vk_active && r->vk_core != NULL) {
+        return umber_text_selection_rects(r->vk_core, text, length, size, weight, family,
+                                          start_byte, end_byte, out_rects, capacity);
+    }
+    if (r->cpu != NULL) {
+        return mzt_cpu_raster_text_selection_rects(r->cpu, text, length, size, weight, family,
+                                                   start_byte, end_byte, out_rects, capacity);
+    }
+    if (r->measure_core != NULL) {
+        return umber_text_selection_rects(r->measure_core, text, length, size, weight, family,
+                                          start_byte, end_byte, out_rects, capacity);
+    }
+    return 0U;
 }
 
 SDL_Window *mzt_renderer_window(mzt_renderer *r) {
@@ -1030,13 +1241,13 @@ bool mzt_renderer_save_umbf(const mzt_renderer *r, const umber_frame *frame,
         name_count++;
     }
 
-    /* Filter capture faces to ONLY font groups referenced by frame->commands.
-     * Group 0 base sans/mono faces are always included; CJK fallback faces are included
-     * ONLY when text in that group actually contains CJK/Kana/Hangul codepoints. */
+    /* Filter capture faces to font groups and Unicode scripts referenced by frame->commands.
+     * Group 0 base sans/mono faces are always included; script fallback faces (CJK, Thai,
+     * Arabic, Devanagari, Hebrew, Symbols, Emoji) are embedded only when their script appears. */
     bool group_used[16];
-    bool group_has_cjk[16];
+    uint32_t group_scripts[16];
     memset(group_used, 0, sizeof(group_used));
-    memset(group_has_cjk, 0, sizeof(group_has_cjk));
+    memset(group_scripts, 0, sizeof(group_scripts));
     group_used[0] = true;
     for (uint32_t i = 0U; i < frame->count; ++i) {
         const umber_command *cmd = &frame->commands[i];
@@ -1050,7 +1261,7 @@ bool mzt_renderer_save_umbf(const mzt_renderer *r, const umber_frame *frame,
         }
         if (grp < 0 || grp >= 16) grp = 0;
         group_used[grp] = true;
-        if (!group_has_cjk[grp] && cmd->text != NULL && cmd->length > 0U) {
+        if (cmd->text != NULL && cmd->length > 0U) {
             uint32_t k = 0U;
             while (k < cmd->length) {
                 unsigned char b0 = (unsigned char)cmd->text[k];
@@ -1076,8 +1287,23 @@ bool mzt_renderer_save_umbf(const mzt_renderer *r, const umber_frame *frame,
                     (cp >= 0xAC00U && cp <= 0xD7AFU) || (cp >= 0xF900U && cp <= 0xFAFFU) ||
                     (cp >= 0xFE30U && cp <= 0xFE4FU) || (cp >= 0xFF00U && cp <= 0xFFEFU) ||
                     (cp >= 0x20000U && cp <= 0x3FFFFU)) {
-                    group_has_cjk[grp] = true;
-                    break;
+                    group_scripts[grp] |= MZT_SCRIPT_CJK;
+                } else if (cp >= 0x0E00U && cp <= 0x0E7FU) {
+                    group_scripts[grp] |= MZT_SCRIPT_THAI;
+                } else if ((cp >= 0x0600U && cp <= 0x06FFU) || (cp >= 0x0750U && cp <= 0x077FU) ||
+                           (cp >= 0x08A0U && cp <= 0x08FFU) || (cp >= 0xFB50U && cp <= 0xFDFFU) ||
+                           (cp >= 0xFE70U && cp <= 0xFEFFU)) {
+                    group_scripts[grp] |= MZT_SCRIPT_ARABIC;
+                } else if ((cp >= 0x0900U && cp <= 0x097FU) || (cp >= 0xA8E0U && cp <= 0xA8FFU)) {
+                    group_scripts[grp] |= MZT_SCRIPT_DEVANAGARI;
+                } else if ((cp >= 0x0590U && cp <= 0x05FFU) || (cp >= 0xFB1DU && cp <= 0xFB4FU)) {
+                    group_scripts[grp] |= MZT_SCRIPT_HEBREW;
+                } else if ((cp >= 0x1F000U && cp <= 0x1FFFFU) || cp == 0xFE0FU) {
+                    group_scripts[grp] |= MZT_SCRIPT_EMOJI;
+                } else if (cp >= 0x2600U && cp <= 0x27BFU) {
+                    group_scripts[grp] |= (MZT_SCRIPT_SYMBOLS | MZT_SCRIPT_EMOJI);
+                } else if (cp >= 0x2070U && cp <= 0x2BFFU) {
+                    group_scripts[grp] |= MZT_SCRIPT_SYMBOLS;
                 }
                 k += adv;
             }
@@ -1089,10 +1315,8 @@ bool mzt_renderer_save_umbf(const mzt_renderer *r, const umber_frame *frame,
     for (int f = 0; f < r->face_count && filtered_face_count < (uint32_t)MZT_MAX_FACES; ++f) {
         int grp = r->faces[f].group;
         if (grp < 0 || grp >= 16 || !group_used[grp]) continue;
-        bool is_cjk = (r->faces[f].family == MZT_FALLBACK_CJK_FAMILY ||
-                       r->faces[f].family == MZT_STUDIO_UI_CJK_FAMILY ||
-                       r->faces[f].family == MZT_STUDIO_MONO_CJK_FAMILY);
-        if (is_cjk && !group_has_cjk[grp]) continue;
+        uint32_t smask = r->face_script_masks[f];
+        if (smask != MZT_SCRIPT_BASE && (smask & group_scripts[grp]) == 0U) continue;
         filtered_faces[filtered_face_count++] = r->faces[f];
     }
 

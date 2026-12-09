@@ -75,6 +75,17 @@ bool mzt_renderer_wait_handoff(mzt_renderer *r, int timeout_ms);
 /* Returns the Umber core handle for text measurement/ellipsize (never NULL on valid renderer). */
 umber *mzt_renderer_measure_core(mzt_renderer *r);
 
+/* Single-line shaped text hit-test, caret rect, and selection highlight rects across CPU and Vulkan. */
+bool mzt_renderer_text_hit(mzt_renderer *r, const char *text, uint32_t length, float size,
+                           int weight, uint32_t family, float x, umber_text_hit_result *out);
+bool mzt_renderer_text_caret(mzt_renderer *r, const char *text, uint32_t length, float size,
+                             int weight, uint32_t family, uint32_t byte_offset,
+                             umber_text_caret_rect *out);
+uint32_t mzt_renderer_text_selection_rects(mzt_renderer *r, const char *text, uint32_t length,
+                                           float size, int weight, uint32_t family,
+                                           uint32_t start_byte, uint32_t end_byte,
+                                           umber_text_sel_rect *out_rects, uint32_t capacity);
+
 SDL_Window *mzt_renderer_window(mzt_renderer *r);
 void mzt_renderer_resize(mzt_renderer *r, int width, int height);
 

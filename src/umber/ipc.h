@@ -89,13 +89,9 @@ typedef struct mzt_track_details {
 } mzt_track_details;
 
 typedef struct mzt_span {
-    uint16_t start;
-    uint16_t end;
+    uint32_t start;
+    uint32_t end;
 } mzt_span;
-
-enum {
-    MZT_MAX_FIELD_SPANS = 8,
-};
 
 typedef enum mzt_art_status {
     MZT_ART_NONE = 0,
@@ -108,13 +104,13 @@ typedef enum mzt_art_status {
 typedef struct mzt_search_hit {
     mzt_track track;
     double score;
-    mzt_span title_spans[MZT_MAX_FIELD_SPANS];
+    mzt_span *title_spans;
     int title_span_count;
-    mzt_span artist_spans[MZT_MAX_FIELD_SPANS];
+    mzt_span *artist_spans;
     int artist_span_count;
-    mzt_span album_spans[MZT_MAX_FIELD_SPANS];
+    mzt_span *album_spans;
     int album_span_count;
-    mzt_span path_spans[MZT_MAX_FIELD_SPANS];
+    mzt_span *path_spans;
     int path_span_count;
 } mzt_search_hit;
 
@@ -423,6 +419,7 @@ typedef struct mzt_ipc_state {
     int64_t search_total_us;
     bool search_narrowing_hit;
     bool search_fuzzy;
+    bool search_has_more;
     bool search_pending;
 
     /* Live Artwork resolution cache (dynamically grown open-addressed hash table) */
