@@ -247,6 +247,7 @@ set(MUZAITEN_SOURCES
     src/app/DemoScreens.cpp
     src/app/MuzaitenApplication.cpp
     src/app/ShutdownSignalGuard.cpp
+    src/runtime/RuntimeIpcV2.cpp
     src/core/AsyncResult.cpp
     src/core/GenreTags.cpp
     src/core/HumanQuantity.cpp
@@ -459,6 +460,7 @@ set(MUZAITEN_HEADERS
     src/app/DemoScreens.h
     src/app/MuzaitenApplication.h
     src/app/ShutdownSignalGuard.h
+    src/runtime/RuntimeIpcV2.h
     src/core/Album.h
     src/core/Artist.h
     src/core/GenreTags.h
@@ -967,6 +969,7 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/runtime/RatingSyncService.cpp
     src/runtime/CoreRatingWorker.cpp
     src/runtime/RuntimeHost.cpp
+    src/runtime/RuntimeIpcV2.cpp
     src/runtime/ScanService.cpp
     src/runtime/SnapshotPublisher.cpp
     src/extensions/ExtensionAuth.cpp

@@ -1402,6 +1402,7 @@ void RuntimeHost::startWithCatalogue(const StoreGeneration &generation, const mu
                     }, Qt::QueuedConnection);
                 });
                 core.m_catalogueOwner = owner;
+                core.onCoreCatalogueBound();
                 core.queueSession()->bindCore(*owner);
                 QObject::connect(core.queueSession(), &QueueSession::snapshotsChanged, host, [receiver, state, session = core.queueSession()] {
                     if (state->stopping) return;

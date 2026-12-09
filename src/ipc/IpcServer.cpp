@@ -288,6 +288,11 @@ const IpcServer::RequestContext *IpcServer::currentRequest() const
     return m_handlerCall ? &m_handlerCall->context : nullptr;
 }
 
+quint64 IpcServer::currentIpcClientId() const
+{
+    return m_handlerCall ? m_handlerCall->context.connectionId : 0;
+}
+
 bool IpcServer::isRequesterConnected(const QObject *requester) const
 {
     const auto *socket = qobject_cast<const QLocalSocket *>(requester);
@@ -635,6 +640,7 @@ QJsonObject IpcServer::diagnosticsJson(quint64 currentRuntimeRevision) const
 void IpcServer::evictSlowClient(QLocalSocket *socket, const QString &reason)
 {
     const auto clientIt = m_clients.find(socket);
+    const quint64 connId = clientIt != m_clients.end() ? clientIt->connectionId : 0;
     const QString clientId = clientIt != m_clients.end() ? clientIt->clientId : QStringLiteral("unknown");
     ++m_stats.evictedSlowClients;
     m_stats.lastEvictedClientId = clientId;
@@ -652,6 +658,9 @@ void IpcServer::evictSlowClient(QLocalSocket *socket, const QString &reason)
         if (onDisconnect) {
             onDisconnect();
         }
+    }
+    if (connId != 0) {
+        emit clientDisconnected(connId);
     }
 }
 
@@ -773,7 +782,8 @@ void IpcServer::onNewConnection()
         m_buffers.insert(socket, {});
         m_replyOrder.insert(socket, {});
         ClientSession session;
-        session.clientId = QStringLiteral("conn-%1").arg(++m_nextConnId);
+        session.connectionId = ++m_nextConnId;
+        session.clientId = QStringLiteral("conn-%1").arg(session.connectionId);
         session.capabilities = m_defaultCapabilities;
         m_clients.insert(socket, std::move(session));
 
@@ -790,6 +800,8 @@ void IpcServer::onBytesWritten(QLocalSocket *socket)
 
 void IpcServer::onClientDisconnected(QLocalSocket *socket)
 {
+    const auto clientIt = m_clients.constFind(socket);
+    const quint64 connId = clientIt != m_clients.cend() ? clientIt->connectionId : 0;
     m_buffers.remove(socket);
     m_clients.remove(socket);
     const ReplyOrder dropped = m_replyOrder.take(socket);
@@ -798,6 +810,9 @@ void IpcServer::onClientDisconnected(QLocalSocket *socket)
         if (onDisconnect) {
             onDisconnect();
         }
+    }
+    if (connId != 0) {
+        emit clientDisconnected(connId);
     }
 }
 
@@ -831,6 +846,7 @@ void IpcServer::onReadyRead(QLocalSocket *socket)
         call.context.socket = socket;
         call.context.requestSeq = call.request;
         if (const auto clientIt = m_clients.constFind(socket); clientIt != m_clients.cend()) {
+            call.context.connectionId = clientIt->connectionId;
             call.context.clientId = clientIt->clientId;
             call.context.actorId = clientIt->actorId;
             call.context.capabilities = clientIt->capabilities;

@@ -43,6 +43,7 @@
 #include "ipc/IpcPolicy.h"
 #include "ipc/IpcServer.h"
 #include "ipc/IpcSocket.h"
+#include "runtime/RuntimeIpcV2.h"
 #include "core/PlaybackTiming.h"
 #include "mpris/MprisService.h"
 #include "core/TrackJson.h"
@@ -427,25 +428,9 @@ QSet<QString> stringSetFromJson(const QJsonValue &value)
     return strings;
 }
 
-QJsonObject trackJson(const Track &track, int index = -1)
+QJsonObject trackJson(const Track &track, int index = -1, const RuntimeIpcV2::TrackJsonContext *ctx = nullptr)
 {
-    const auto path = TrackJson::publicPath(track.path);
-    QJsonObject json{
-        {QStringLiteral("path"), path},
-        {QStringLiteral("title"), track.title.isEmpty() && !path.isEmpty() ? track.filename : track.title},
-        {QStringLiteral("artist"), track.artistName},
-        {QStringLiteral("album"), track.albumTitle},
-        {QStringLiteral("duration"), std::round(static_cast<double>(track.durationMs) / 10.0) / 100.0},
-    };
-    const auto portable = TrackJson::portable(track);
-    if (!portable.isEmpty()) json.insert(QStringLiteral("portable"), portable);
-    if (index >= 0) {
-        json.insert(QStringLiteral("index"), index);
-    }
-    if (track.effectiveRating0To100 >= 0) {
-        json.insert(QStringLiteral("rating"), track.effectiveRating0To100);
-    }
-    return json;
+    return RuntimeIpcV2::trackToJson(track, index, ctx);
 }
 
 QJsonArray reasonComponentsJson(const QList<TrackScorer::Component> &components)
@@ -995,6 +980,7 @@ AppCore::AppCore(StoreGeneration generation, PlaybackBackend *backend, QObject *
     m_scrobbleBackfillThread->start();
 
     m_ipc = new IpcServer(this);
+    m_runtimeIpcV2 = new RuntimeIpcV2(*this, this);
 
     setupMprisWiring();
     setupScrobbleWiring();
@@ -1201,6 +1187,10 @@ void AppCore::beginShutdown(std::function<void(bool)> done, std::chrono::millise
     ++drain->pending;
     connect(m_scanService, &ScanService::stopped, this, arrived, Qt::SingleShotConnection);
     m_scanService->shutdown();
+    if (m_runtimeIpcV2 != nullptr) {
+        ++drain->pending;
+        m_runtimeIpcV2->beginShutdown(arrived);
+    }
     ++drain->pending;
     connect(m_importService, &ImportService::stopped, this, arrived, Qt::SingleShotConnection);
     m_importService->shutdown();
@@ -1503,6 +1493,12 @@ ListenTracker *AppCore::listenTracker() const { return m_listenTracker; }
 PlayEventRecorder *AppCore::playEventRecorder() const { return m_playEventRecorder; }
 MprisService *AppCore::mpris() const { return m_mpris; }
 IpcServer *AppCore::ipc() const { return m_ipc; }
+void AppCore::onCoreCatalogueBound()
+{
+    if (m_runtimeIpcV2 != nullptr) {
+        m_runtimeIpcV2->onCoreCatalogueBound();
+    }
+}
 
 QString AppCore::ipcStoreGeneration() const
 {
@@ -1703,6 +1699,8 @@ QJsonObject AppCore::ipcRuntimeInfo() const
         version = QString::fromLatin1(muzaiten::buildVersion);
     }
     return {
+        {QStringLiteral("protocol_version"), RuntimeIpcV2::kProtocolVersion},
+        {QStringLiteral("v2_capabilities"), RuntimeIpcV2::v2Capabilities()},
         {QStringLiteral("pid"), QCoreApplication::applicationPid()},
         {QStringLiteral("headless"), isHeadlessRuntime()},
         {QStringLiteral("version"), version},
@@ -1720,8 +1718,9 @@ QJsonArray AppCore::ipcQueueArray() const
 {
     QJsonArray tracks;
     if (!m_player) return tracks;
+    const RuntimeIpcV2::TrackJsonContext ctx{&m_radioPickPaths};
     for (int i = 0; i < m_player->queue().size(); ++i) {
-        tracks.append(trackJson(m_player->queue().at(i), i));
+        tracks.append(trackJson(m_player->queue().at(i), i, &ctx));
     }
     return tracks;
 }
@@ -1773,8 +1772,9 @@ QJsonArray AppCore::ipcQueueSlice(const QJsonObject &args, bool defaultSliced, Q
         return tracks;
     }
     const auto &queue = m_player->queue();
+    const RuntimeIpcV2::TrackJsonContext ctx{&m_radioPickPaths};
     for (int i = offset; i < end; ++i) {
-        tracks.append(trackJson(queue.at(i), i));
+        tracks.append(trackJson(queue.at(i), i, &ctx));
     }
     return tracks;
 }
@@ -3076,6 +3076,9 @@ bool AppCore::setupIpcHandler()
     m_ipc->setHandler([this](const QString &command, const QJsonObject &args) {
         return handleIpcCommand(command, args);
     });
+    if (m_runtimeIpcV2 != nullptr) {
+        m_runtimeIpcV2->wireSignals();
+    }
     if (!m_ipcWired && m_player != nullptr) {
         m_ipcWired = true;
         connect(m_player, &PlayerCore::playInstanceChanged, this,
@@ -3531,6 +3534,78 @@ QJsonObject AppCore::ipcStatus() const
         }
         status.insert(QStringLiteral("output"), object);
     }
+    if (m_player != nullptr) {
+        const auto tb = m_player->timebaseSnapshot();
+        const qint64 durationMs = (m_playback != nullptr && m_playback->duration() > 0)
+            ? m_playback->duration()
+            : m_player->currentTrack().durationMs;
+        const qint64 positionMs = tb.monotonicAtMs > 0
+            ? tb.positionMs
+            : (m_playback != nullptr ? m_playback->position() : 0);
+        const qint64 monotonicMs = tb.monotonicAtMs > 0
+            ? tb.monotonicAtMs
+            : std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch()).count();
+        QString tbState = QStringLiteral("stopped");
+        if (m_playback != nullptr) {
+            switch (m_playback->state()) {
+            case PlaybackBackend::State::Playing:
+            case PlaybackBackend::State::Buffering:
+                tbState = QStringLiteral("playing");
+                break;
+            case PlaybackBackend::State::Paused:
+                tbState = QStringLiteral("paused");
+                break;
+            case PlaybackBackend::State::Stopped:
+            case PlaybackBackend::State::Error:
+                tbState = QStringLiteral("stopped");
+                break;
+            }
+        } else if (tb.state == muzaiten::PlayInstanceState::Audible) {
+            tbState = QStringLiteral("playing");
+        } else if (tb.state == muzaiten::PlayInstanceState::Paused) {
+            tbState = QStringLiteral("paused");
+        }
+        status.insert(QStringLiteral("timebase"), QJsonObject{
+            {QStringLiteral("position_ms"), positionMs},
+            {QStringLiteral("duration_ms"), durationMs},
+            {QStringLiteral("rate"), tb.rate},
+            {QStringLiteral("monotonic_at_ms"), monotonicMs},
+            {QStringLiteral("state"), tbState},
+        });
+        status.insert(QStringLiteral("play_next_insert_index"), m_player->playNextInsertIndex());
+
+        const auto sa = m_player->stopAfterStatus();
+        QString saKind = QStringLiteral("none");
+        if (sa.mode == PlayerCore::StopAfterMode::Deadline) saKind = QStringLiteral("minutes");
+        else if (sa.mode == PlayerCore::StopAfterMode::NaturalCompletions) saKind = QStringLiteral("completions");
+        status.insert(QStringLiteral("stop_after"), QJsonObject{
+            {QStringLiteral("active"), sa.mode != PlayerCore::StopAfterMode::None},
+            {QStringLiteral("kind"), saKind},
+            {QStringLiteral("remaining_ms"), sa.remainingMs},
+            {QStringLiteral("remaining_tracks"), sa.remainingCompletions},
+        });
+        status.insert(QStringLiteral("library_shuffle_percent"), m_player->libraryShufflePercent());
+        status.insert(QStringLiteral("radio_shuffle_percent"), m_player->radioShufflePercent());
+        status.insert(QStringLiteral("can_undo"), m_player->canUndoQueueEdit());
+        status.insert(QStringLiteral("can_redo"), m_player->canRedoQueueEdit());
+    }
+    if (m_queueSession != nullptr) {
+        status.insert(QStringLiteral("queue_source"), QJsonObject{
+            {QStringLiteral("id"), m_queueSession->queueId()},
+            {QStringLiteral("kind"), m_queueSession->sourceKind()},
+            {QStringLiteral("name"), m_queueSession->sourceName()},
+            {QStringLiteral("playlist_id"), m_queueSession->sourcePlaylistId()},
+            {QStringLiteral("core_id"), m_queueSession->sourcePlaylistCoreId()},
+            {QStringLiteral("live_mirror"), m_queueSession->playlistSyncMode() == PlaylistSyncMode::LiveMirror},
+        });
+    }
+    const QString artKey = m_runtimeIpcV2 != nullptr
+        ? m_runtimeIpcV2->currentArtworkKey()
+        : (m_player != nullptr ? RuntimeIpcV2::artworkKeyForTrack(m_player->currentTrack()) : QString{});
+    const QString artPath = m_runtimeIpcV2 != nullptr ? m_runtimeIpcV2->currentArtworkPath() : QString{};
+    status.insert(QStringLiteral("artwork_key"), artKey);
+    status.insert(QStringLiteral("artwork_path"), artPath);
     return muzaiten::SecretRedactor::global().redactJson(status);
 }
 
@@ -8036,6 +8111,8 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         const auto *updated = m_ipc ? m_ipc->currentRequest() : nullptr;
         const auto effectiveCaps = updated ? updated->capabilities : caps;
         QJsonObject out{
+            {QStringLiteral("protocol_version"), RuntimeIpcV2::kProtocolVersion},
+            {QStringLiteral("v2_capabilities"), RuntimeIpcV2::v2Capabilities()},
             {QStringLiteral("client_id"), updated ? updated->clientId : QString{}},
             {QStringLiteral("actor_id"), updated && !updated->actorId.isEmpty() ? updated->actorId : effectiveActor},
             {QStringLiteral("tier"), muzaiten::accessTierName(effectiveCaps.tier)},
@@ -8855,6 +8932,11 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         return status();
     }
     if (command == QLatin1String("search")) {
+        if (m_runtimeIpcV2 != nullptr) {
+            if (auto handled = m_runtimeIpcV2->dispatch(command, args, effectiveActor, effectiveCommandId)) {
+                return *handled;
+            }
+        }
         const QString text = args.value(QStringLiteral("query")).toString().trimmed();
         if (text.isEmpty()) {
             return error(QStringLiteral("search needs a non-empty \"query\""));
@@ -9027,8 +9109,20 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
         Track rated;
         QString recording;
         if (kind.isEmpty()) {
-            rated = m_player->currentTrack();
-            if (rated.path.isEmpty()) return error(QStringLiteral("No current track to annotate"));
+            const QString pathArg = args.value(QStringLiteral("path")).toString();
+            if (!pathArg.isEmpty()) {
+                const auto sources = radioSources();
+                rated = ipcPathTrack(sources, pathArg);
+                if (rated.path.isEmpty() && !m_selectedHistory && m_database != nullptr) {
+                    rated = m_database->trackForPath(QDir::cleanPath(pathArg));
+                }
+                if (rated.path.isEmpty()) {
+                    return error(QStringLiteral("Unknown track path to annotate"), QStringLiteral("not-found"));
+                }
+            } else {
+                rated = m_player->currentTrack();
+                if (rated.path.isEmpty()) return error(QStringLiteral("No current track to annotate"));
+            }
         } else if (kind == QLatin1String("recording") && !id.isEmpty() && id.size() <= 128) {
             recording = id;
         } else if (kind == QLatin1String("file") || kind == QLatin1String("occurrence")) {
@@ -9076,6 +9170,9 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
                           rating,
                           QStringLiteral("ipc"));
         m_player->updateTrackRating(rated.path, rating >= 0 ? rating : rated.rating0To100, rating >= 0);
+        if (m_runtimeIpcV2 != nullptr) {
+            m_runtimeIpcV2->notifyRatingChanged(rated.path, rating >= 0 ? rating : rated.rating0To100);
+        }
         return status();
     }
     if (command == QLatin1String("scrobble-backfill")) {
@@ -9240,6 +9337,11 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
     if (command == QLatin1String("stop-radio")) {
         stopRadio();
         return QJsonObject{{QStringLiteral("radio"), QStringLiteral("stopped")}};
+    }
+    if (m_runtimeIpcV2 != nullptr) {
+        if (auto handled = m_runtimeIpcV2->dispatch(command, args, effectiveActor, effectiveCommandId)) {
+            return *handled;
+        }
     }
     return error(QStringLiteral("unknown command \"%1\"").arg(command));
 }

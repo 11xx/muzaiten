@@ -12,9 +12,11 @@
 
 #include <QFileInfo>
 #include <QMutexLocker>
+#include <QPointer>
 #include <QScopeGuard>
 #include <QThread>
 #include <QUuid>
+#include <chrono>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -872,6 +874,34 @@ void SearchWorker::submitQuery(quint64 queryId, const QString &queryString, bool
     m_latestQueryId.store(queryId);
     QMetaObject::invokeMethod(this, [this, queryId, queryString, fuzzyMode]() {
         if (m_latestQueryId.load() == queryId) runQuery(queryId, queryString, fuzzyMode);
+    }, Qt::QueuedConnection);
+}
+
+void SearchWorker::submitDetailedQuery(quint64 queryId, const QString &queryString, bool fuzzyMode,
+                                       QObject *receiver, DetailedQueryCallback callback)
+{
+    QPointer<QObject> guard(receiver);
+    QMetaObject::invokeMethod(this, [this, queryId, queryString, fuzzyMode, guard,
+                                     callback = std::move(callback)]() mutable {
+        DetailedQueryResult out;
+        out.queryId = queryId;
+        out.indexedTracks = m_index.size();
+        const auto t0 = std::chrono::steady_clock::now();
+        const SearchQuery q = SearchQuery::parse(queryString);
+        const auto t1 = std::chrono::steady_clock::now();
+        out.parseUs = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+        if (!m_index.isEmpty()) {
+            out.results = m_narrowingCache.run(
+                m_index, q, fuzzyMode, m_excludes, m_exclusionVersion,
+                &out.totalMatches, {}, &out.hiddenMatches, &out.narrowingCacheHit);
+        }
+        const auto t2 = std::chrono::steady_clock::now();
+        out.matchUs = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();
+        if (!guard || !callback) return;
+        QMetaObject::invokeMethod(guard.data(), [guard, callback = std::move(callback),
+                                                 out = std::move(out)]() mutable {
+            if (guard && callback) callback(std::move(out));
+        }, Qt::QueuedConnection);
     }, Qt::QueuedConnection);
 }
 

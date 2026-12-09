@@ -32,12 +32,24 @@ namespace muzaiten::domain { class CorePath; class CoreStore; }
 
 namespace Search {
 
+struct DetailedQueryResult {
+    quint64 queryId = 0;
+    QVector<ScoredResult> results;
+    int totalMatches = 0;
+    int hiddenMatches = 0;
+    int indexedTracks = 0;
+    qint64 parseUs = 0;
+    qint64 matchUs = 0;
+    bool narrowingCacheHit = false;
+};
+
 class SearchWorker : public QObject {
     Q_OBJECT
 public:
     using CacheWriter = std::function<std::unique_ptr<IndexCache::PreparedWrite>(
         const QString &, const CacheSignature &, const QVector<SearchRecord> &,
         const std::function<bool()> &)>;
+    using DetailedQueryCallback = std::function<void(DetailedQueryResult)>;
     // The writer runs on the persistence thread and must honor cancellation.
     explicit SearchWorker(const StoreFile &dbPath, QObject *parent = nullptr, CacheWriter writer = {},
         std::shared_ptr<const muzaiten::domain::CorePath> core = {});
@@ -47,6 +59,10 @@ public:
     void setReadBudgets(SelectedSearchSource::Budgets budgets);
     SelectedSearchSource::Budgets readBudgets() const;
     void submitQuery(quint64 queryId, const QString &queryString, bool fuzzyMode);
+    // Runs one query to completion on the worker thread and posts the timed result
+    // back to receiver without being dropped by newer query submissions.
+    void submitDetailedQuery(quint64 queryId, const QString &queryString, bool fuzzyMode,
+                             QObject *receiver, DetailedQueryCallback callback);
 
 public slots:
     // Rebuild the index from the database. Opens a streaming cursor and pumps

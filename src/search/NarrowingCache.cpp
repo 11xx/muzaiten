@@ -7,11 +7,13 @@ QVector<ScoredResult> NarrowingCache::run(const SearchIndex &index,
                                            const ExclusionSet &excludes,
                                            quint64 exclusionVersion, int *totalMatches,
                                            const std::function<bool()> &cancelled,
-                                           int *hiddenMatches)
+                                           int *hiddenMatches,
+                                           bool *narrowingCacheHit)
 {
     const bool reuse = m_valid && m_fuzzyMode == fuzzyMode
         && m_generation == index.generation()
         && m_exclusionVersion == exclusionVersion && narrows(m_query, query);
+    if (narrowingCacheHit) *narrowingCacheHit = reuse;
     QVector<int> matches;
     auto results = index.match(query, fuzzyMode, excludes, totalMatches, &matches,
                                reuse ? &m_matchingIndices : nullptr, cancelled, hiddenMatches);

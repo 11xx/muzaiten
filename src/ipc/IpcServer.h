@@ -40,8 +40,8 @@ public:
 
     struct ClientLimits {
         qsizetype maxRequestBytes = 64 * 1024;
-        qsizetype maxOutboundBytes = 256 * 1024;
-        qsizetype maxReadyReplyBytes = 256 * 1024;
+        qsizetype maxOutboundBytes = 2 * 1024 * 1024;
+        qsizetype maxReadyReplyBytes = 2 * 1024 * 1024;
         int maxPendingDeferredReplies = 32;
         int maxDeltaBacklog = 64;
     };
@@ -57,6 +57,7 @@ public:
 
     struct RequestContext {
         QLocalSocket *socket = nullptr;
+        quint64 connectionId = 0;
         quint64 requestSeq = 0;
         QString clientId;
         QString actorId;
@@ -122,6 +123,7 @@ public:
     bool isCurrentCallDeferralRefused() const;
     QObject *requester() const;
     const RequestContext *currentRequest() const;
+    quint64 currentIpcClientId() const;
     // Returns whether `requester` (from requester()) is still an open, live
     // client connection able to receive a reply.
     bool isRequesterConnected(const QObject *requester) const;
@@ -163,6 +165,9 @@ public:
     QString serverPath() const;
     QString lastError() const;
 
+signals:
+    void clientDisconnected(quint64 clientId);
+
 private:
     struct ReplyOrder {
         quint64 nextRequest = 0;
@@ -175,6 +180,7 @@ private:
     };
 
     struct ClientSession {
+        quint64 connectionId = 0;
         QString clientId;
         QString actorId;
         muzaiten::ipc::ClientCapabilities capabilities;

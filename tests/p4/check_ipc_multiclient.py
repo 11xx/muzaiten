@@ -236,8 +236,8 @@ def run_slow_reply_flood_child(sock_path: str) -> int:
         if not chunk:
             return 2
         buf += chunk
-    # Pipeline 40 large `queue` requests in one write and freeze via SIGSTOP before reading!
-    burst = (json.dumps({"command": "queue"}) + "\n").encode("utf-8") * 40
+    # Pipeline 140 large `queue` requests in one write and freeze via SIGSTOP before reading!
+    burst = (json.dumps({"command": "queue"}) + "\n").encode("utf-8") * 140
     sock.sendall(burst)
     sys.stdout.write("FLOOD_SENT\n")
     sys.stdout.flush()
@@ -492,9 +492,10 @@ def main() -> int:
                     slow_proc = None
                     rss_after_kib = read_rss_kib(server_pid)
 
-                    # 4b. Large legitimate queue (>256 KiB reply at default production limits) must NOT evict healthy clients!
+                    # 4b. Large legitimate queue (>max_outbound reply at default production limits) must NOT evict healthy clients!
                     evicted_before_large = int(diag.request({"command": "diagnostic-status"})["ipc"]["evicted_slow_clients"])
-                    for batch_idx in range(20):
+                    batch_idx = 0
+                    while True:
                         batch_tracks = [
                             {
                                 "path": str(wav_b),
@@ -508,6 +509,14 @@ def main() -> int:
                             "command": "queue-append",
                             "args": {"tracks": batch_tracks},
                         })["ok"]
+                        batch_idx += 1
+                        if batch_idx >= 20 and batch_idx % 10 == 0:
+                            healthy.raw_lines.clear()
+                            probe_q = healthy.request({"command": "queue"}, timeout=10.0)
+                            assert probe_q.get("ok"), probe_q
+                            if len(healthy.raw_lines[-1]) > max_outbound:
+                                break
+                        assert batch_idx < 200, "Queue reply never exceeded max_outbound"
                     healthy.raw_lines.clear()
                     large_q = healthy.request({"command": "queue"}, timeout=10.0)
                     assert large_q.get("ok"), large_q

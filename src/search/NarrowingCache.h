@@ -11,7 +11,8 @@ public:
                               bool fuzzyMode, const ExclusionSet &excludes,
                               quint64 exclusionVersion, int *totalMatches,
                               const std::function<bool()> &cancelled = {},
-                              int *hiddenMatches = nullptr);
+                              int *hiddenMatches = nullptr,
+                              bool *narrowingCacheHit = nullptr);
 
 private:
     SearchQuery m_query;

@@ -1380,6 +1380,20 @@ set_tests_properties(test_runtime_ipc_client PROPERTIES
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=$<TARGET_FILE:muzaiten-runtime>;MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 
+add_executable(test_runtime_ipc_v2 test_runtime_ipc_v2.cpp)
+add_dependencies(test_runtime_ipc_v2 muzaiten-runtime)
+target_include_directories(test_runtime_ipc_v2 PRIVATE ../src)
+target_link_libraries(test_runtime_ipc_v2 PRIVATE testlib::ipc testlib::db testlib::scrobble testlib::artwork testlib::core Qt6::Core Qt6::Network Qt6::Sql Qt6::Test)
+target_compile_features(test_runtime_ipc_v2 PRIVATE cxx_std_26)
+target_compile_options(test_runtime_ipc_v2 PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
+)
+add_test(NAME test_runtime_ipc_v2 COMMAND test_runtime_ipc_v2)
+set_tests_properties(test_runtime_ipc_v2 PROPERTIES
+    TIMEOUT 120
+    ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=$<TARGET_FILE:muzaiten-runtime>;MUZAITEN_DEMO_SILENT_AUDIO=1"
+)
+
 add_executable(test_startup_stall_regression test_startup_stall_regression.cpp)
 add_dependencies(test_startup_stall_regression muzaiten-runtime)
 target_include_directories(test_startup_stall_regression PRIVATE ../src)

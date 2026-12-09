@@ -513,7 +513,8 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     // heap BrowseIndex.
     std::shared_ptr<const muzaiten::projections::CatalogueSnapshot> mappedBrowse;
     if (needsBrowse && !reindexRequested && !query.showPlaceholders
-        && query.groupMode == BrowseGroupMode::AlbumArtist) {
+        && query.groupMode == BrowseGroupMode::AlbumArtist
+        && !(query.allArtists && query.artist.isEmpty())) {
         const std::string expectedStamp = muzaiten::projections::buildCatalogueStamp(owned.library, path, core);
         if (!expectedStamp.empty()) {
             auto candidate = muzaiten::projections::CatalogueRegistry::openCached(
@@ -721,8 +722,17 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     }
     if (mappedBrowse) {
         const QByteArray artistKeyUtf8 = query.artist.toUtf8();
-        const auto artIdxOpt = mappedBrowse->findBrowseArtist(
+        auto artIdxOpt = mappedBrowse->findBrowseArtist(
             std::string_view(artistKeyUtf8.constData(), static_cast<std::size_t>(artistKeyUtf8.size())));
+        if (!artIdxOpt && !query.artist.isEmpty()) {
+            const auto allArtists = mappedBrowse->browseArtists();
+            for (std::size_t i = 0; i < allArtists.size(); ++i) {
+                if (mappedBrowse->qstring(allArtists[i].name) == query.artist) {
+                    artIdxOpt = static_cast<std::uint32_t>(i);
+                    break;
+                }
+            }
+        }
         if (!artIdxOpt) return result;
         const auto &packedArtist = mappedBrowse->browseArtists()[*artIdxOpt];
         const auto allArtistAlbums = mappedBrowse->browseArtistAlbums();
@@ -735,10 +745,13 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             QVector<BrowseAlbum> ownedAlbums;
             ownedAlbums.reserve(static_cast<qsizetype>(artistAlbums.size()));
             result.albums.reserve(static_cast<qsizetype>(artistAlbums.size()));
+            result.albumRepresentativePaths.reserve(static_cast<qsizetype>(artistAlbums.size()));
             for (const std::uint32_t albIdx : artistAlbums) {
                 if (cancelled()) return {};
                 ownedAlbums.push_back(muzaiten::projections::browseAlbumFromSnapshot(*mappedBrowse, albIdx));
                 result.albums.push_back(ownedAlbums.back().display);
+                result.albumRepresentativePaths.push_back(
+                    ownedAlbums.back().sources.isEmpty() ? QString{} : ownedAlbums.back().sources.front().path);
             }
             const auto install = requireRead(core.installation());
 
@@ -882,12 +895,19 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         } else {
             for (const auto &key : query.albums) {
                 const QByteArray keyUtf8 = key.toUtf8();
-                const auto albIdxOpt = mappedBrowse->findBrowseAlbum(
+                auto albIdxOpt = mappedBrowse->findBrowseAlbum(
                     std::string_view(keyUtf8.constData(), static_cast<std::size_t>(keyUtf8.size())));
-                if (!albIdxOpt) continue;
-                if (std::ranges::find(artistAlbums, *albIdxOpt) == artistAlbums.end()) continue;
-                const auto album = muzaiten::projections::browseAlbumFromSnapshot(*mappedBrowse, *albIdxOpt);
-                append(album, nullptr);
+                if (albIdxOpt && std::ranges::find(artistAlbums, *albIdxOpt) != artistAlbums.end()) {
+                    const auto album = muzaiten::projections::browseAlbumFromSnapshot(*mappedBrowse, *albIdxOpt);
+                    append(album, nullptr);
+                    continue;
+                }
+                for (const std::uint32_t albIdx : artistAlbums) {
+                    const auto album = muzaiten::projections::browseAlbumFromSnapshot(*mappedBrowse, albIdx);
+                    if (album.display.title == key) {
+                        append(album, nullptr);
+                    }
+                }
             }
         }
         if (!result.tracks.isEmpty()) {
@@ -902,34 +922,62 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         return result;
     }
 
-    const auto artist = owned.browse.artists.constFind(query.artist);
-    if (artist == owned.browse.artists.cend()) return result;
+    const bool allArtistsMode = query.allArtists && query.artist.isEmpty();
+    auto artist = allArtistsMode ? owned.browse.artists.cend() : owned.browse.artists.constFind(query.artist);
+    if (!allArtistsMode && artist == owned.browse.artists.cend() && !query.artist.isEmpty()) {
+        for (auto it = owned.browse.artists.cbegin(); it != owned.browse.artists.cend(); ++it) {
+            if (it->display.name == query.artist) {
+                artist = it;
+                break;
+            }
+        }
+    }
+    if (!allArtistsMode && artist == owned.browse.artists.cend()) return result;
     if (query.page == Page::Albums) {
         struct AlbumViewRef {
             const BrowseAlbum *album = nullptr;
             const QVector<qsizetype> *matching = nullptr;
         };
         QVector<AlbumViewRef> browseAlbums;
-        browseAlbums.reserve(artist->albums.size());
-        result.albums.reserve(artist->albums.size());
-        for (auto it = artist->albums.cbegin(); it != artist->albums.cend(); ++it) {
-            if (cancelled()) return {};
-            const auto albumIt = owned.browse.albums.constFind(it.key());
-            if (albumIt == owned.browse.albums.cend()) continue;
-            const auto *matching = it.value().isEmpty() ? nullptr : &it.value();
-            Album display = albumIt->display;
-            if (matching) {
-                QSet<QByteArray> slotsSeen;
-                slotsSeen.reserve(matching->size());
-                for (const qsizetype idx : *matching) {
-                    if (idx < 0 || idx >= albumIt->sources.size()) continue;
-                    const auto &source = albumIt->sources[idx];
-                    slotsSeen.insert(source.slot.isEmpty() ? source.file : source.slot);
-                }
-                display.trackCount = static_cast<int>(slotsSeen.size());
+        if (allArtistsMode) {
+            browseAlbums.reserve(owned.browse.albums.size());
+            result.albums.reserve(owned.browse.albums.size());
+            result.albumRepresentativePaths.reserve(owned.browse.albums.size());
+            for (auto albumIt = owned.browse.albums.cbegin(); albumIt != owned.browse.albums.cend(); ++albumIt) {
+                if (cancelled()) return {};
+                browseAlbums.push_back({&albumIt.value(), nullptr});
+                result.albums.push_back(albumIt->display);
+                result.albumRepresentativePaths.push_back(
+                    albumIt->sources.isEmpty() ? QString{} : albumIt->sources.front().path);
             }
-            browseAlbums.push_back({&albumIt.value(), matching});
-            result.albums.push_back(std::move(display));
+        } else {
+            browseAlbums.reserve(artist->albums.size());
+            result.albums.reserve(artist->albums.size());
+            result.albumRepresentativePaths.reserve(artist->albums.size());
+            for (auto it = artist->albums.cbegin(); it != artist->albums.cend(); ++it) {
+                if (cancelled()) return {};
+                const auto albumIt = owned.browse.albums.constFind(it.key());
+                if (albumIt == owned.browse.albums.cend()) continue;
+                const auto *matching = it.value().isEmpty() ? nullptr : &it.value();
+                Album display = albumIt->display;
+                QString repPath;
+                if (matching) {
+                    QSet<QByteArray> slotsSeen;
+                    slotsSeen.reserve(matching->size());
+                    for (const qsizetype idx : *matching) {
+                        if (idx < 0 || idx >= albumIt->sources.size()) continue;
+                        const auto &source = albumIt->sources[idx];
+                        if (repPath.isEmpty()) repPath = source.path;
+                        slotsSeen.insert(source.slot.isEmpty() ? source.file : source.slot);
+                    }
+                    display.trackCount = static_cast<int>(slotsSeen.size());
+                } else if (!albumIt->sources.isEmpty()) {
+                    repPath = albumIt->sources.front().path;
+                }
+                browseAlbums.push_back({&albumIt.value(), matching});
+                result.albums.push_back(std::move(display));
+                result.albumRepresentativePaths.push_back(std::move(repPath));
+            }
         }
         const auto install = requireRead(core.installation());
 
@@ -1082,7 +1130,20 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         }
         return result;
     }
-    if (query.albums.isEmpty()) {
+    if (allArtistsMode) {
+        if (query.albums.isEmpty()) {
+            for (auto it = owned.browse.albums.cbegin(); it != owned.browse.albums.cend(); ++it) {
+                append(it.value(), nullptr, nullptr);
+            }
+        } else {
+            const QSet<QString> wanted(query.albums.cbegin(), query.albums.cend());
+            for (auto it = owned.browse.albums.cbegin(); it != owned.browse.albums.cend(); ++it) {
+                if (wanted.contains(it.key()) || wanted.contains(it->display.title)) {
+                    append(it.value(), nullptr, nullptr);
+                }
+            }
+        }
+    } else if (query.albums.isEmpty()) {
         for (auto it = artist->albums.cbegin(); it != artist->albums.cend(); ++it) {
             const auto album = owned.browse.albums.constFind(it.key());
             if (album != owned.browse.albums.cend())
@@ -1091,10 +1152,17 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
     } else {
         for (const auto &key : query.albums) {
             const auto matchIt = artist->albums.constFind(key);
-            if (matchIt == artist->albums.cend()) continue;
-            const auto album = owned.browse.albums.constFind(key);
-            if (album != owned.browse.albums.cend())
-                append(*album, nullptr, matchIt.value().isEmpty() ? nullptr : &matchIt.value());
+            if (matchIt != artist->albums.cend()) {
+                const auto album = owned.browse.albums.constFind(key);
+                if (album != owned.browse.albums.cend())
+                    append(*album, nullptr, matchIt.value().isEmpty() ? nullptr : &matchIt.value());
+                continue;
+            }
+            for (auto it = artist->albums.cbegin(); it != artist->albums.cend(); ++it) {
+                const auto album = owned.browse.albums.constFind(it.key());
+                if (album != owned.browse.albums.cend() && album->display.title == key)
+                    append(*album, nullptr, it.value().isEmpty() ? nullptr : &it.value());
+            }
         }
     }
     if (!result.tracks.isEmpty()) {

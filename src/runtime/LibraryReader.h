@@ -109,12 +109,14 @@ public:
         bool showPlaceholders = true;
         bool resolveSelectedRecordings = false;
         LocalCatalogue::BrowseGroupMode groupMode = LocalCatalogue::BrowseGroupMode::AlbumArtist;
+        bool allArtists = false;
     };
 
     struct CatalogueRows {
         QVector<Artist> artists;
         QVector<Album> albums;
         QVector<Track> tracks;
+        QVector<QString> albumRepresentativePaths;
     };
 
     void localCatalogue(QObject *context, Async::Revision revision, CatalogueQuery query,

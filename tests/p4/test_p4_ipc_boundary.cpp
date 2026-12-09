@@ -1392,14 +1392,18 @@ private slots:
         QVERIFY(siblingClient.requestReply({{QStringLiteral("command"), QStringLiteral("ping")}}).value(QStringLiteral("pong")).toBool());
     }
 
-    // ---- Blocking #1 witness: >256 KiB queue/sync replies at default 256 KiB limits ----
+    // ---- Blocking #1 witness: >maxOutboundBytes queue/sync replies succeed on healthy clients ----
     void largeQueueDefaultLimitsAndSyncRecovery()
     {
-        // Keep exact default production limits (256 KiB outbound / 256 KiB ready-reply caps).
+        // Verify default production limits (2 MiB outbound / 2 MiB ready-reply caps),
+        // then apply a 256 KiB cap to exercise replies exceeding maxOutboundBytes.
         const IpcServer::ClientLimits defaults;
-        QCOMPARE(defaults.maxOutboundBytes, qsizetype{256 * 1024});
-        QCOMPARE(defaults.maxReadyReplyBytes, qsizetype{256 * 1024});
-        ipc().setLimits(defaults);
+        QCOMPARE(defaults.maxOutboundBytes, qsizetype{2 * 1024 * 1024});
+        QCOMPARE(defaults.maxReadyReplyBytes, qsizetype{2 * 1024 * 1024});
+        IpcServer::ClientLimits replyCapLimits = defaults;
+        replyCapLimits.maxOutboundBytes = 256 * 1024;
+        replyCapLimits.maxReadyReplyBytes = 256 * 1024;
+        ipc().setLimits(replyCapLimits);
 
         const QString sock = ipc().serverPath();
         const QString gen = QStringLiteral("gen-ipc-1");
@@ -1444,9 +1448,9 @@ private slots:
         }, nullptr, 5000);
         QVERIFY(queueRep.value(QStringLiteral("ok")).toBool());
         QCOMPARE(queueRep.value(QStringLiteral("tracks")).toArray().size(), kTotalRows);
-        QVERIFY2(healthy.allRawBytes().size() > defaults.maxOutboundBytes,
+        QVERIFY2(healthy.allRawBytes().size() > replyCapLimits.maxOutboundBytes,
                  qPrintable(QStringLiteral("Expected queue reply > %1 bytes, got %2")
-                                .arg(defaults.maxOutboundBytes).arg(healthy.allRawBytes().size())));
+                                .arg(replyCapLimits.maxOutboundBytes).arg(healthy.allRawBytes().size())));
         QCOMPARE(ipc().stats().evictedSlowClients, evictedBefore);
 
         // Drive subscribed client into rebase-required, then verify `sync` (>256 KiB) recovers cleanly!
@@ -1488,9 +1492,9 @@ private slots:
         QVERIFY(syncRep.value(QStringLiteral("rebased")).toBool());
         QCOMPARE(syncRep.value(QStringLiteral("rebase_required")).toBool(), false);
         QCOMPARE(syncRep.value(QStringLiteral("tracks")).toArray().size(), kTotalRows);
-        QVERIFY2(subClient.allRawBytes().size() > defaults.maxOutboundBytes,
+        QVERIFY2(subClient.allRawBytes().size() > replyCapLimits.maxOutboundBytes,
                  qPrintable(QStringLiteral("Expected sync reply > %1 bytes, got %2")
-                                .arg(defaults.maxOutboundBytes).arg(subClient.allRawBytes().size())));
+                                .arg(replyCapLimits.maxOutboundBytes).arg(subClient.allRawBytes().size())));
         QCOMPARE(ipc().stats().evictedSlowClients, evictedBefore);
 
         // Live delta flow resumes after large sync rebase!

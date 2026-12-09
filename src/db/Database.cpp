@@ -213,7 +213,9 @@ QString internString(QHash<QString, QString> &pool, const QString &value)
 constexpr char kTrackSelectColumns[] =
     "t.path, t.parent_dir, t.filename, t.title, t.artist_name, t.album_artist_name, t.album_title, "
     "t.track_number, t.disc_number, t.duration_ms, t.rating_0_100, utr.rating_0_100, t.date, "
-    "t.original_date, t.file_size, t.file_mtime, p.status, t.missing";
+    "t.original_date, t.file_size, t.file_mtime, p.status, t.missing, "
+    "t.codec, t.sample_rate_hz, t.bitrate_kbps, t.bit_depth, t.channels";
+constexpr int kTrackSelectColumnCount = 23;
 
 constexpr char kTrackSelectFrom[] =
     "FROM tracks t "
@@ -270,6 +272,11 @@ Track readTrackRow(const QSqlQuery &query)
     track.fileSize     = query.value(14).toLongLong();
     track.fileMtime    = query.value(15).toLongLong();
     track.missing      = query.value(17).toInt() != 0;
+    track.codec        = query.value(18).toString();
+    track.sampleRateHz = query.value(19).toInt();
+    track.bitrateKbps  = query.value(20).toInt();
+    track.bitDepth     = query.value(21).toInt();
+    track.channels     = query.value(22).toInt();
     return track;
 }
 
@@ -2318,7 +2325,7 @@ QVector<Track> Database::tracksWithPendingRatingWrites() const
     while (query.next()) {
         Track track = readTrackRow(query);
         track.hasUserRating = true;
-        track.effectiveRating0To100 = query.value(18).toInt();
+        track.effectiveRating0To100 = query.value(kTrackSelectColumnCount).toInt();
         tracks.push_back(track);
     }
     return tracks;

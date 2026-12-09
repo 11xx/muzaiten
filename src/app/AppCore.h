@@ -72,11 +72,13 @@ class QThread;
 class SettingsStore;
 class WalCheckpointer;
 class RecoveryFolder;
+class RuntimeIpcV2;
 
 // AppCore and its returned services are confined to the owning runtime thread.
 class AppCore final : public QObject {
     friend class LocalFileExplorerTest;
     friend class TestScrobbleBackfill;
+    friend class RuntimeIpcV2;
     Q_OBJECT
 
 public:
@@ -160,6 +162,7 @@ public:
     void importPortable(QObject *requester, muzaiten::domain::ImportPortable command,
         std::function<void(muzaiten::domain::CoreResult<muzaiten::domain::PortableImportOutcome>)> reply);
     IpcServer           *ipc() const;
+    void onCoreCatalogueBound();
     bool isHeadlessRuntime() const;
     void markStartupComplete() { m_startupComplete.store(true, std::memory_order_release); }
     void completeShutdownReplies(bool clean);
@@ -820,6 +823,7 @@ private:
     BackfillStatus    m_backfillStatus;
     MprisService     *m_mpris = nullptr;
     IpcServer        *m_ipc = nullptr;
+    RuntimeIpcV2     *m_runtimeIpcV2 = nullptr;
     QString           m_ipcStateDir;
     std::atomic<bool> m_startupComplete{false};
     QVector<std::function<void(const QJsonObject &)>> m_pendingShutdownReplies;

@@ -1,0 +1,264 @@
+#pragma once
+
+#include "core/RuntimeIdentity.h"
+#include "core/Track.h"
+#include "extensions/ExtensionCatalogue.h"
+#include "ipc/IpcServer.h"
+#include "runtime/ScanService.h"
+#include "scanner/ArtworkCache.h"
+#include "search/SearchWorker.h"
+
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QObject>
+#include <QSet>
+#include <QString>
+#include <QStringList>
+#include <QUuid>
+#include <QVector>
+
+#include <functional>
+#include <optional>
+
+class AppCore;
+class LibraryReader;
+class QThread;
+
+// Hosts the runtime IPC v2 command surface, resident headless subsystems
+// (LibraryReader, SearchWorker, ArtworkCache), and per-client extension
+// catalogue routes on the AppCore runtime thread.
+class RuntimeIpcV2 final : public QObject {
+    Q_OBJECT
+
+public:
+    struct TrackJsonContext {
+        const QSet<QString> *radioPickPaths = nullptr;
+        const QSet<QString> *neverRadioPaths = nullptr;
+        const QSet<QString> *noLearnPaths = nullptr;
+        const QHash<QString, QString> *preferences = nullptr;
+    };
+
+    explicit RuntimeIpcV2(AppCore &core, QObject *parent = nullptr);
+    ~RuntimeIpcV2() override;
+
+    static constexpr int kProtocolVersion = 2;
+    static QJsonArray v2Capabilities();
+    static QString artworkKeyForTrack(const Track &track);
+    static QString artworkTokenForAlbum(const QString &representativeDir, const QString &representativePath,
+                                        const QString &selectionKey);
+    static QJsonObject trackToJson(const Track &track, int index = -1, const TrackJsonContext *ctx = nullptr);
+
+    void wireSignals();
+    void onCoreCatalogueBound();
+    void beginShutdown(std::function<void()> done);
+
+    // Returns std::nullopt when `command` is not handled by the v2 surface.
+    // Returns an empty QJsonObject when the reply was deferred via IpcServer.
+    std::optional<QJsonObject> dispatch(const QString &command, const QJsonObject &args,
+                                        const QString &effectiveActor, quint64 effectiveCommandId);
+
+    void notifyRatingChanged(const QString &path, int effectiveRating, const QString &recordingSubject = {});
+    void notifyLibraryChanged();
+    void notifyPlaylistsChanged();
+
+    QString currentArtworkKey() const;
+    QString currentArtworkPath() const;
+
+private:
+    enum class SearchIndexState { Cold, Loading, Ready, Refreshing, Error };
+
+    struct PendingSearchRequest {
+        quint64 queryId = 0;
+        QString query;
+        bool fuzzy = false;
+        int offset = 0;
+        int limit = 100;
+        bool includeSpans = true;
+        bool legacyShape = false;
+        IpcServer::Reply reply;
+    };
+
+    struct PendingArtworkRequest {
+        QString delivery;
+        bool isCurrentTrack = false;
+        QString currentTrackIdentity;
+        IpcServer::Reply reply;
+    };
+
+    struct PendingExtensionArtworkRequest {
+        QString extensionId;
+        QString connectionId;
+        QString artworkRef;
+        QString sha256;
+        QString delivery;
+        bool isCurrentTrack = false;
+        QString currentTrackIdentity;
+        IpcServer::Reply reply;
+    };
+
+    struct CatalogueRouteState {
+        struct PendingQuery {
+            quint64 serial = 0;
+            bool isDetail = false;
+            IpcServer::Reply reply;
+        };
+
+        QUuid routeId;
+        quint64 clientId = 0;
+        QString extensionId;
+        QString destination;
+        quint64 nextSerial = 1;
+        quint64 initialSerial = 1;
+        bool initialConsumed = false;
+        std::optional<ExtensionCatalogue::Update> cachedInitialUpdate;
+        std::optional<ExtensionCatalogue::Session> lastSession;
+        quint64 lastPageSerial = 0;
+        quint64 lastDetailSerial = 0;
+        std::optional<ExtensionCatalogue::Result> lastPageResult;
+        std::optional<ExtensionCatalogue::Result> lastDetailResult;
+        QVector<PendingQuery> pending;
+    };
+
+    LibraryReader *ensureLibraryReader();
+    Search::SearchWorker *ensureSearchWorker();
+    ArtworkCache *ensureArtworkCache();
+
+    QString searchIndexStateName() const;
+    void dispatchOrQueueSearch(PendingSearchRequest req);
+    void executeSearchRequest(PendingSearchRequest req);
+    void flushPendingSearchRequests();
+
+    QString artworkFilesDir() const;
+    QString materializeArtworkPng(const QString &cacheKey, const QByteArray &png) const;
+    QJsonObject buildArtworkReply(bool hit, const QString &cacheKey, int width, int height,
+                                  const QByteArray &png, const QString &delivery,
+                                  bool isCurrentTrack, const QString &currentTrackIdentity);
+    void resolveExtensionArtworkViaHelper(PendingExtensionArtworkRequest req);
+    void onArtworkPngReady(const QString &token, const QString &cacheKey, int width, int height,
+                           const QByteArray &png, quint64 generation);
+    void onArtworkPngMissing(const QString &token, quint64 generation);
+    void onExtensionRenditionPngReady(QUuid route, quint64 token, const QString &cacheKey,
+                                      int width, int height, const QByteArray &png);
+    void onArtworkUsageChanged(const ArtworkCacheUsage &usage);
+
+    void onCatalogueUpdated(const ExtensionCatalogue::Update &update);
+    void onClientDisconnected(quint64 clientId);
+    void closeAllCatalogueRoutes();
+
+    void publishDomainEvent(const QString &domain, const QStringList &changedKeys,
+                            const QJsonObject &extra = {});
+
+    // Command family handlers.
+    QJsonObject handleLibraryArtists(const QJsonObject &args);
+    QJsonObject handleLibraryAlbums(const QJsonObject &args);
+    QJsonObject handleLibraryTracks(const QJsonObject &args);
+    QJsonObject handleLibraryTrackDetails(const QJsonObject &args);
+    QJsonObject handleLibraryRootsList();
+    QJsonObject handleLibraryScanStart(const QJsonObject &args);
+    QJsonObject handleLibraryScanStatus();
+    QJsonObject handleLibraryScanCancel();
+
+    QJsonObject handleSearchQuery(const QJsonObject &args, bool legacyShape);
+    QJsonObject handleSearchStatus();
+    QJsonObject handleSearchRebuild();
+
+    QJsonObject handleArtworkResolve(const QJsonObject &args);
+    QJsonObject handleArtworkCacheStatus();
+    QJsonObject handleArtworkCacheSetBudget(const QJsonObject &args);
+
+    QJsonObject handleQueuePlayNext(const QJsonObject &args, const QString &effectiveActor);
+    QJsonObject handleQueueDeduplicate(const QString &effectiveActor);
+    QJsonObject handleQueueCollapsePlayNext();
+    QJsonObject handleStopAfterSet(const QJsonObject &args);
+    QJsonObject handleShufflePercent(const QJsonObject &args);
+
+    QJsonObject handlePlaylistsList();
+    QJsonObject handlePlaylistTracks(const QJsonObject &args);
+    QJsonObject handlePlaylistCreate(const QJsonObject &args);
+    QJsonObject handlePlaylistRename(const QJsonObject &args);
+    QJsonObject handlePlaylistDelete(const QJsonObject &args);
+    QJsonObject handlePlaylistAddItems(const QJsonObject &args);
+    QJsonObject handlePlaylistRemoveItems(const QJsonObject &args);
+    QJsonObject handlePlaylistReorderItems(const QJsonObject &args);
+    QJsonObject handlePlaylistPlayOrEnqueue(const QJsonObject &args, bool play, const QString &effectiveActor);
+    QJsonObject handleQueueSnapshotsList();
+    QJsonObject handleQueueSnapshotRestore(const QJsonObject &args);
+    QJsonObject handleQueueSnapshotSaveAs(const QJsonObject &args);
+    QJsonObject handleQueueSnapshotsRemove(const QJsonObject &args);
+
+    QJsonObject handleFilesRoots();
+    QJsonObject handleFilesList(const QJsonObject &args);
+    QJsonObject handleFilesImportDirectory(const QJsonObject &args);
+
+    QJsonObject handleHistoryList(const QJsonObject &args);
+    QJsonObject handleHistoryStats();
+    QJsonObject handleScrobblersStatus();
+    QJsonObject handleScrobblersSetOffline(const QJsonObject &args);
+
+    QJsonObject handleRateAlbum(const QJsonObject &args);
+    QJsonObject handleTrackFlagsGet(const QJsonObject &args);
+    QJsonObject handleTrackFlagsSet(const QJsonObject &args);
+
+    QJsonObject handleExtensionCatalogueOpen(const QJsonObject &args);
+    QJsonObject handleExtensionCatalogueBrowse(const QJsonObject &args);
+    QJsonObject handleExtensionCatalogueSearch(const QJsonObject &args);
+    QJsonObject handleExtensionCatalogueDetail(const QJsonObject &args);
+    QJsonObject handleExtensionCatalogueClose(const QJsonObject &args);
+    QJsonObject handleExtensionCatalogueAction(const QJsonObject &args);
+    QJsonObject handleExtensionCatalogueDirectAction(const QJsonObject &args);
+    QJsonObject handleExtensionAccountsList(const QJsonObject &args);
+    QJsonObject handleExtensionAccountSwitch(const QJsonObject &args);
+
+    QJsonObject handleRadioStatus();
+    QJsonObject handleRadioToggle(const QJsonObject &args);
+    QJsonObject handleRadioRefresh(const QJsonObject &args);
+    QJsonObject handleRadioConfigSet(const QJsonObject &args);
+
+    QJsonObject radioStatusJson() const;
+    QJsonObject serializeTrack(const Track &track, int index = -1) const;
+    bool parseTracksOrPathsArg(const QJsonObject &args, QVector<Track> &out, QString &errOut) const;
+
+    AppCore &m_core;
+    bool m_signalsWired = false;
+    bool m_coreSignalsWired = false;
+    bool m_shuttingDown = false;
+
+    // Headless LibraryReader (lazy).
+    LibraryReader *m_libraryReader = nullptr;
+    Async::Revision m_readerRevision = 0;
+    quint64 m_libraryRevision = 1;
+    quint64 m_playlistsRevision = 1;
+
+    // Resident SearchWorker (lazy).
+    QThread *m_searchThread = nullptr;
+    Search::SearchWorker *m_searchWorker = nullptr;
+    SearchIndexState m_searchState = SearchIndexState::Cold;
+    int m_indexedTracks = 0;
+    QString m_searchLastError;
+    quint64 m_nextSearchQueryId = 1;
+    QVector<PendingSearchRequest> m_pendingSearchQueries;
+
+    // Headless ArtworkCache (lazy).
+    ArtworkCache *m_artworkCache = nullptr;
+    quint64 m_artworkGeneration = 1;
+    quint64 m_nextArtworkToken = 1;
+    QHash<QString, PendingArtworkRequest> m_pendingArtwork;
+    QHash<quint64, PendingExtensionArtworkRequest> m_pendingExtensionArtwork;
+    QUuid m_artworkRouteId = QUuid::createUuid();
+    std::optional<ArtworkCacheUsage> m_lastArtworkUsage;
+    QVector<IpcServer::Reply> m_pendingArtworkUsageReplies;
+    QString m_currentArtworkTrackIdentity;
+    QString m_currentArtworkKey;
+    QString m_currentArtworkPath;
+
+    // Last observed scan state for library-scan-status.
+    std::optional<ScanProgress> m_lastScanProgress;
+    std::optional<ScanOutcome> m_lastScanOutcome;
+
+    // Last published timebase for deduplicating playback deltas.
+    std::optional<muzaiten::TimebaseSnapshot> m_lastPublishedTimebase;
+
+    // Per-client open extension catalogue routes.
+    QHash<QUuid, CatalogueRouteState> m_catalogueRoutes;
+};
