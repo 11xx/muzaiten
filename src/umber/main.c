@@ -54,6 +54,7 @@ typedef struct cli_opts {
     const char *submode;
     const char *search_query;
     const char *open_popover;
+    const char *open_dialog;
     int open_menu;
     mzt_sheet initial_sheet;
     int width;
@@ -102,6 +103,7 @@ static void print_usage(const char *prog) {
             "  --search-query <text>             Initial search query text\n"
             "  --open-menu <0..9>                Open top menu dropdown by index\n"
             "  --open-popover <name>             Open floating popover (volume|heart|ext|details)\n"
+            "  --open-dialog <name>              Open modal dialog by name (playback-profile|stop-after|...)\n"
             "  --sheet, --open-sheet none|settings|auth  Initial modal sheet (default: none)\n"
             "  --sheet-demo-state                Populate deterministic sheet state for offscreen renders\n"
             "  --font <path>                     Override primary sans TrueType font\n"
@@ -277,6 +279,13 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
             o->open_menu = atoi(argv[++i]);
         } else if (strcmp(a, "--open-popover") == 0 && i + 1 < argc) {
             o->open_popover = argv[++i];
+        } else if (strcmp(a, "--open-dialog") == 0 && i + 1 < argc) {
+            const char *dn = argv[++i];
+            if (!mzt_ui_is_valid_dialog_name(dn)) {
+                fprintf(stderr, "Unknown --open-dialog: %s\n", dn);
+                return false;
+            }
+            o->open_dialog = dn;
         } else if ((strcmp(a, "--sheet") == 0 || strcmp(a, "--open-sheet") == 0) && i + 1 < argc) {
             const char *sh = argv[++i];
             if (strcmp(sh, "none") == 0) o->initial_sheet = MZT_SHEET_NONE;
@@ -1011,8 +1020,16 @@ int main(int argc, char **argv) {
             mzt_ui_apply_sheet_demo_state(ui, opts.initial_sheet, ipc);
             (void)mzt_ipc_drain(ipc, 1500);
         } else {
+            if (opts.initial_sheet == MZT_SHEET_AUTH && opts.demo_fixture) {
+                (void)mzt_ipc_fetch_extensions_status(ipc);
+                (void)mzt_ipc_ext_vault_status(ipc);
+            }
             mzt_ui_set_sheet(ui, opts.initial_sheet, mzt_renderer_window(rnd));
         }
+    }
+    if (opts.open_dialog != NULL && opts.open_dialog[0] != '\0') {
+        (void)mzt_ui_open_dialog_by_name(ui, opts.open_dialog, ipc, mzt_renderer_window(rnd));
+        if (!opts.demo_fixture) (void)mzt_ipc_drain(ipc, 1500);
     }
 
     if (any_smoke) {

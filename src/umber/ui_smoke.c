@@ -2897,34 +2897,70 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                                !buf_contains_bytes(ui->text_arena, ui->text_used, "\xE2\x80\x94");
             mzt_ui_post_draw_scrub(ui);
 
-            gishur_box b_vp = {0}, b_vu = {0}, b_pw = {0};
-            bool sh_nodes_ok = mzt_find_box(&ui->last_sheet_gframe, ID_SH_VAULT_PASS, &b_vp) &&
-                               mzt_find_box(&ui->last_sheet_gframe, ID_SH_VAULT_UNLOCK, &b_vu) &&
-                               mzt_find_box(&ui->last_sheet_gframe, ID_SH_PW_FIELD, &b_pw);
-            bool saw_toggle = false, saw_signin = false, saw_copy = false, saw_launch = false, saw_conn_rm = false;
+            gishur_box b_vc = {0}, b_vt = {0}, b_vu = {0}, b_pw = {0};
+            bool sh_nodes_ok = mzt_find_box(&ui->last_sheet_gframe, ID_SH_VAULT_COMBO, &b_vc) &&
+                               mzt_find_box(&ui->last_sheet_gframe, ID_SH_VAULT_TOGGLE, &b_vt);
+            bool saw_manage = false, saw_copy = false, saw_launch = false, saw_conn_rm = false;
+            gishur_box b_mgr = {0};
             for (int mi = 0; mi < ui->ext_mgr_hit_count; ++mi) {
-                if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_EXT_TOGGLE) saw_toggle = true;
-                if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_EXT_SIGNIN) saw_signin = true;
+                if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_MANAGE_BTN) {
+                    saw_manage = true;
+                    b_mgr = ui->ext_mgr_hits[mi].rect;
+                }
                 if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_SIGNIN_COPY) saw_copy = true;
                 if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_SIGNIN_LAUNCH) saw_launch = true;
                 if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_CONN_REMOVE) saw_conn_rm = true;
             }
 
-            /* Click Passphrase backend, type secret, click Unlock Vault -> vault unlocks & secret scrubbed */
+            /* Click Manage v -> verify Enable/Disable + Sign in menu items, then Esc dismisses menu only */
+            bool saw_toggle = false, saw_signin = false;
+            if (saw_manage) {
+                send_mouse_btn_ev(ui, mgr_ipc, true, SDL_BUTTON_LEFT, b_mgr.x + 8.0f, b_mgr.y + 8.0f, 1);
+                if (ui->ext_mgr_manage_open && mzt_ui_build_frame(ui, width, height, syn_mgr, rnd, &uf)) {
+                    for (int mi = 0; mi < ui->ext_mgr_hit_count; ++mi) {
+                        if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_MANAGE_ITEM) {
+                            if (ui->ext_mgr_hits[mi].aux_index == 0) saw_signin = true;
+                            if (ui->ext_mgr_hits[mi].aux_index == 2) saw_toggle = true;
+                        }
+                    }
+                    mzt_ui_post_draw_scrub(ui);
+                }
+                send_key_ev(ui, mgr_ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+                if (ui->ext_mgr_manage_open || ui->active_sheet != MZT_SHEET_AUTH) {
+                    saw_toggle = false;
+                }
+            }
+
+            /* Open Credential storage combo -> select Passphrase vault -> unlocks vault & scrubs secret */
             bool click_ok = false;
             if (sh_nodes_ok) {
-                send_mouse_btn_ev(ui, mgr_ipc, true, SDL_BUTTON_LEFT, b_vp.x + 8.0f, b_vp.y + 8.0f, 1);
-                send_mouse_btn_ev(ui, mgr_ipc, true, SDL_BUTTON_LEFT, b_pw.x + 8.0f, b_pw.y + 8.0f, 1);
-                send_text_ev(ui, mgr_ipc, "vault-secret-7788");
-                send_mouse_btn_ev(ui, mgr_ipc, true, SDL_BUTTON_LEFT, b_vu.x + 8.0f, b_vu.y + 8.0f, 1);
-                bool unlocked_scrubbed = mst->ext_vault.unlocked && mzt_backing_buffer_is_zeroed(ui);
+                send_mouse_btn_ev(ui, mgr_ipc, true, SDL_BUTTON_LEFT, b_vc.x + 8.0f, b_vc.y + 8.0f, 1);
+                if (ui->ext_mgr_storage_open && mzt_ui_build_frame(ui, width, height, syn_mgr, rnd, &uf)) {
+                    for (int mi = 0; mi < ui->ext_mgr_hit_count; ++mi) {
+                        if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_STORAGE_ITEM && ui->ext_mgr_hits[mi].aux_index == 2) {
+                            gishur_box sr = ui->ext_mgr_hits[mi].rect;
+                            send_mouse_btn_ev(ui, mgr_ipc, true, SDL_BUTTON_LEFT, sr.x + 8.0f, sr.y + 8.0f, 1);
+                            break;
+                        }
+                    }
+                    mzt_ui_post_draw_scrub(ui);
+                }
+                if (ui->ext_mgr_vault_expanded && mzt_ui_build_frame(ui, width, height, syn_mgr, rnd, &uf) &&
+                    mzt_find_box(&ui->last_sheet_gframe, ID_SH_VAULT_UNLOCK, &b_vu) &&
+                    mzt_find_box(&ui->last_sheet_gframe, ID_SH_PW_FIELD, &b_pw)) {
+                    mzt_ui_post_draw_scrub(ui);
+                    send_mouse_btn_ev(ui, mgr_ipc, true, SDL_BUTTON_LEFT, b_pw.x + 8.0f, b_pw.y + 8.0f, 1);
+                    send_text_ev(ui, mgr_ipc, "vault-secret-7788");
+                    send_mouse_btn_ev(ui, mgr_ipc, true, SDL_BUTTON_LEFT, b_vu.x + 8.0f, b_vu.y + 8.0f, 1);
+                    bool unlocked_scrubbed = mst->ext_vault.unlocked && mzt_backing_buffer_is_zeroed(ui);
 
-                /* Type another secret and press Esc -> sheet closes & backing buffer zeroed */
-                send_mouse_btn_ev(ui, mgr_ipc, true, SDL_BUTTON_LEFT, b_pw.x + 8.0f, b_pw.y + 8.0f, 1);
-                send_text_ev(ui, mgr_ipc, "close-secret-9900");
-                send_key_ev(ui, mgr_ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
-                bool closed_scrubbed = (ui->active_sheet == MZT_SHEET_NONE) && mzt_backing_buffer_is_zeroed(ui);
-                click_ok = unlocked_scrubbed && closed_scrubbed;
+                    /* Type another secret and press Esc -> sheet closes & backing buffer zeroed */
+                    send_mouse_btn_ev(ui, mgr_ipc, true, SDL_BUTTON_LEFT, b_pw.x + 8.0f, b_pw.y + 8.0f, 1);
+                    send_text_ev(ui, mgr_ipc, "close-secret-9900");
+                    send_key_ev(ui, mgr_ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+                    bool closed_scrubbed = (ui->active_sheet == MZT_SHEET_NONE) && mzt_backing_buffer_is_zeroed(ui);
+                    click_ok = unlocked_scrubbed && closed_scrubbed;
+                }
             }
 
             mgr_ok = demo_ipc_ok && sh_build_ok && sh_nodes_ok &&
@@ -3130,17 +3166,18 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         dialogs_ok = false; break;
                     }
                 } else if (d_id == MZT_DLG_STOP_AFTER) {
-                    /* Click 2nd mode ('Stop after current track') */
-                    int b_seen = 0;
+                    /* Open Condition combo dropdown and pick option 1 ('Current track') */
                     for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
-                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN) {
-                            if (b_seen == 1) {
-                                gishur_box r = ui->dlg.hits[hi].rect;
-                                send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, r.x + 8.0f, r.y + 8.0f, 1);
-                                break;
-                            }
-                            b_seen++;
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_COMBO) {
+                            gishur_box r = ui->dlg.hits[hi].rect;
+                            send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, r.x + 10.0f, r.y + 10.0f, 1);
+                            break;
                         }
+                    }
+                    if (ui->dlg.combo.open && mzt_ui_build_frame(ui, width, height, dst, rnd, &uf)) {
+                        gishur_box pr = ui->dlg.combo.rect;
+                        send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, pr.x + 12.0f, pr.y + 4.0f + 26.0f + 12.0f, 1);
+                        mzt_ui_post_draw_scrub(ui);
                     }
                     if (!dst->stop_after_active || strcasecmp(dst->stop_after_mode, "current") != 0) {
                         fprintf(stderr, "smoke-layout: Stop After mode select failed\n");
@@ -3149,36 +3186,40 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 } else if (d_id == MZT_DLG_PANEL_ORDER) {
                     int p0_before = ui->layout.panel_order[0];
                     int p1_before = ui->layout.panel_order[1];
-                    /* 3rd button on row 0 is 'Down' (Visible, Up, Down) */
-                    int b_seen = 0;
+                    /* First active body button is 'Move down' (Move up disabled at index 0) */
                     for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
-                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN) {
-                            if (b_seen == 2) {
-                                gishur_box r = ui->dlg.hits[hi].rect;
-                                send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, r.x + 8.0f, r.y + 8.0f, 1);
-                                break;
-                            }
-                            b_seen++;
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
+                            ui->dlg.hits[hi].rect.y < br.y + br.height) {
+                            gishur_box r = ui->dlg.hits[hi].rect;
+                            send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, r.x + 8.0f, r.y + 8.0f, 1);
+                            break;
                         }
                     }
                     if (ui->layout.panel_order[0] != p1_before || ui->layout.panel_order[1] != p0_before) {
                         fprintf(stderr, "smoke-layout: Panel Order swap failed\n");
                         dialogs_ok = false; break;
                     }
-                    /* Click footer Reset Panels (last button hit) */
-                    gishur_box rst = ui->dlg.hits[ui->dlg.hit_count - 1].rect;
-                    send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, rst.x + 8.0f, rst.y + 8.0f, 1);
+                    /* Click footer Reset button (left-aligned footer btn) */
+                    for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
+                            ui->dlg.hits[hi].rect.y >= br.y + br.height) {
+                            gishur_box rst = ui->dlg.hits[hi].rect;
+                            send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, rst.x + 8.0f, rst.y + 8.0f, 1);
+                            break;
+                        }
+                    }
                     if (ui->layout.panel_order[0] != 0 || ui->layout.panel_order[1] != 1) {
                         fprintf(stderr, "smoke-layout: Panel Order reset failed\n");
                         dialogs_ok = false; break;
                     }
                 } else if (d_id == MZT_DLG_COLUMN_OPTIONS) {
                     float w0_before = ui->layout.track_cols.cols[0].baseline_width;
-                    /* First 4 buttons are table tabs; row 0 buttons: Show(4), -(5), +(6) */
+                    /* Active body buttons: Move down (0), - (1), + (2) */
                     int b_seen = 0;
                     for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
-                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN) {
-                            if (b_seen == 6) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
+                            ui->dlg.hits[hi].rect.y < br.y + br.height) {
+                            if (b_seen == 2) {
                                 gishur_box r = ui->dlg.hits[hi].rect;
                                 send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, r.x + 8.0f, r.y + 8.0f, 1);
                                 break;
@@ -3190,12 +3231,22 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         fprintf(stderr, "smoke-layout: Column Options width adjust failed\n");
                         dialogs_ok = false; break;
                     }
-                    gishur_box rst = ui->dlg.hits[ui->dlg.hit_count - 1].rect;
-                    send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, rst.x + 8.0f, rst.y + 8.0f, 1);
-                } else if (d_id == MZT_DLG_KEYBINDINGS) {
-                    /* First 152px-wide button in Keybindings body is action 0's shortcut rebind button */
+                    /* Click footer Reset defaults button */
                     for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
-                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN && ui->dlg.hits[hi].rect.width > 140.0f) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
+                            ui->dlg.hits[hi].rect.y >= br.y + br.height) {
+                            gishur_box rst = ui->dlg.hits[hi].rect;
+                            send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, rst.x + 8.0f, rst.y + 8.0f, 1);
+                            break;
+                        }
+                    }
+                } else if (d_id == MZT_DLG_KEYBINDINGS) {
+                    /* Click contextual 'Add key' button (74px wide in chip bar at bottom of body) */
+                    for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
+                            ui->dlg.hits[hi].rect.y >= br.y + br.height - 40.0f &&
+                            ui->dlg.hits[hi].rect.y < br.y + br.height &&
+                            fabsf(ui->dlg.hits[hi].rect.width - 74.0f) < 1.0f) {
                             gishur_box r = ui->dlg.hits[hi].rect;
                             send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, r.x + 8.0f, r.y + 8.0f, 1);
                             break;

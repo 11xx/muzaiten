@@ -50,7 +50,22 @@ typedef enum mzt_dlg_hit_kind {
     MZT_DHIT_PW_INPUT,
     MZT_DHIT_STARS,
     MZT_DHIT_TAB,
+    MZT_DHIT_COMBO,
 } mzt_dlg_hit_kind;
+
+typedef struct mzt_dlg_combo_popup {
+    bool open;
+    int combo_id;
+    int action_id;
+    int action_aux;
+    gishur_box anchor;
+    gishur_box rect;
+    int selected_idx;
+    int hover_idx;
+    int count;
+    char labels[32][160];
+    int values[32];
+} mzt_dlg_combo_popup;
 
 typedef struct mzt_dlg_hit {
     mzt_dlg_hit_kind kind;
@@ -167,6 +182,41 @@ typedef struct mzt_dialog_state {
     SDL_Keycode kb_capture_k0;
     SDL_Keymod kb_capture_m0;
     int kb_conflict_idx;
+    bool kb_find_key_mode;
+
+    /* Shared native dropdown/combo popover state */
+    mzt_dlg_combo_popup combo;
+
+    /* Modal parity interactive states */
+    bool pb_info_tooltip_open;
+    gishur_box pb_info_btn_rect;
+    bool src_add_open;
+    int src_selected_idx;
+    int stop_after_mode_idx; /* 0=Off, 1=Current track, 2=N tracks, 3=Minutes, 4=Current album, 5=End of queue */
+    int stop_after_minutes;
+    bool stop_after_dirty;
+    int genre_tab; /* 0=Aliases, 1=Ignored radio genres, 2=Vocabulary */
+    bool genre_add_open;
+    int panel_selected_idx;
+    bool resume_save_pos;
+    bool resume_restore_startup;
+    int scrob_storage_idx; /* 0=System keyring, 1=Passphrase vault, 2=Session memory */
+    int ti_vert_idx; /* 0=Top, 1=Center, 2=Bottom */
+    int ti_sep_idx; /* 0=Middle dot, 1=Pipe, 2=Dash, 3=Space */
+    int ti_item_spacing;
+    int ti_selected_field;
+    int ti_selected_meta;
+    bool ti_meta_visible[4];
+    int ti_meta_when[4]; /* 0=Always, 1=If available, 2=Never */
+    int ti_field_opacity[6];
+    int ti_field_size[6];
+    int ckpt_selected_idx;
+    bool link_add_open;
+    int link_selected_idx;
+    bool pl_exact_only;
+    int taste_seed_idx;
+    int rank_selected_idx;
+    int sem_selected_idx;
 } mzt_dialog_state;
 
 void mzt_dialogs_init(mzt_ui *ui);
@@ -183,6 +233,7 @@ void mzt_dialogs_open_scrobble_creds(mzt_ui *ui, const mzt_scrobbler_dest *edit_
 void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win);
 
 const char *mzt_dialog_title(mzt_dialog_id id);
+bool mzt_dialog_from_name(const char *name, mzt_dialog_id *out);
 
 /* Frame emission (called from mzt_ui_build_frame over main workspace). */
 void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh);

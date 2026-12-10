@@ -4664,6 +4664,89 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
 
     if (ui->active_sheet == MZT_SHEET_AUTH) {
         const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+
+        /* Top-most popovers (Manage v / Credential storage combo) intercept clicks first */
+        if (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open) {
+            const mzt_ext_mgr_hit *ph = mzt_ext_mgr_hit_at(ui, mx, my);
+            if (ui->ext_mgr_manage_open) {
+                ui->ext_mgr_manage_open = false;
+                if (ph != NULL && ph->kind == MZT_MGR_HIT_MANAGE_ITEM && st != NULL &&
+                    ph->ext_index >= 0 && (size_t)ph->ext_index < st->extension_count) {
+                    const mzt_ext_info *ext = &st->extensions[ph->ext_index];
+                    switch (ph->aux_index) {
+                    case 0: { /* Sign in / Re-sign in */
+                        const char *cid = NULL;
+                        int64_t gen = 0;
+                        for (int ci = 0; ci < ext->connection_count; ++ci) {
+                            if (ext->connections[ci].connected && !ext->connections[ci].retired) {
+                                cid = ext->connections[ci].connection;
+                                gen = ext->connections[ci].generation;
+                                break;
+                            }
+                        }
+                        if (cid == NULL && ext->connection_count > 0) {
+                            cid = ext->connections[0].connection;
+                            gen = ext->connections[0].generation;
+                        }
+                        if (ipc != NULL) (void)mzt_ipc_ext_signin_begin(ipc, ext->id, cid, gen, NULL);
+                        snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Starting sign-in for %s...",
+                                 ext->name[0] ? ext->name : ext->id);
+                        ui->auth_notice_is_error = false;
+                        break;
+                    }
+                    case 1: /* Accounts & retired (N) */
+                        ui->ext_mgr_show_retired = !ui->ext_mgr_show_retired;
+                        ui->ext_mgr_detail_scroll_y = 0.0;
+                        mzt_smooth_cancel(&ui->ext_mgr_detail_smooth);
+                        break;
+                    case 2: /* Enable / Disable */
+                        if (ipc != NULL) (void)mzt_ipc_ext_set_enabled(ipc, ext->id, !ext->enabled, false);
+                        break;
+                    case 3: /* Check for updates */
+                        if (ipc != NULL) (void)mzt_ipc_ext_check_updates(ipc, ext->id);
+                        snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Checking for extension updates...");
+                        ui->auth_notice_is_error = false;
+                        break;
+                    case 4: /* Install from path or URL... */
+                        ui->ext_mgr_install_open = true;
+                        focus_auth_sheet_input(ui, 1, win);
+                        break;
+                    case 5: /* Remove connection / uninstall */
+                        if (ipc != NULL && ext->connection_count > 0) {
+                            const mzt_ext_conn *cn = &ext->connections[0];
+                            (void)mzt_ipc_ext_remove_connection(ipc, ext->id, cn->connection, cn->generation);
+                            snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Removed extension account connection.");
+                            ui->auth_notice_is_error = false;
+                        } else {
+                            snprintf(ui->auth_notice, sizeof(ui->auth_notice), "No active connections to remove.");
+                            ui->auth_notice_is_error = false;
+                        }
+                        break;
+                    default:
+                        break;
+                    }
+                }
+                return true;
+            }
+            if (ui->ext_mgr_storage_open) {
+                ui->ext_mgr_storage_open = false;
+                if (ph != NULL && ph->kind == MZT_MGR_HIT_STORAGE_ITEM) {
+                    static const char *const BKS[3] = {"keyring", "memory", "passphrase"};
+                    static const char *const BK_MSGS[3] = {
+                        "Selected OS Keyring credential storage.",
+                        "Selected session-only Memory storage.",
+                        "Selected Passphrase Vault credential storage.",
+                    };
+                    int idx = (ph->aux_index >= 0 && ph->aux_index < 3) ? ph->aux_index : 0;
+                    if (ipc != NULL) (void)mzt_ipc_ext_vault_select_backend(ipc, BKS[idx]);
+                    if (idx == 2) ui->ext_mgr_vault_expanded = true;
+                    snprintf(ui->auth_notice, sizeof(ui->auth_notice), "%s", BK_MSGS[idx]);
+                    ui->auth_notice_is_error = false;
+                }
+                return true;
+            }
+        }
+
         if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_CLOSE, &b) && mzt_point_in_box(mx, my, &b)) {
             mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win); return true;
         }
@@ -4671,13 +4754,7 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
             mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win); return true;
         }
 
-        /* Top bar: Check updates, Online release checks, Install input + button */
-        if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_EXT_CHECK_UPD, &b) && mzt_point_in_box(mx, my, &b)) {
-            if (ipc != NULL) (void)mzt_ipc_ext_check_updates(ipc, NULL);
-            snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Checking for extension updates...");
-            ui->auth_notice_is_error = false;
-            return true;
-        }
+        /* Progressive-disclosure inline Install bar + Online release checks */
         if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_EXT_ONLINE_CHK, &b) && mzt_point_in_box(mx, my, &b)) {
             bool next_on = !(st != NULL && st->ext_online_checks);
             if (ipc != NULL) (void)mzt_ipc_ext_set_online_checks(ipc, next_on);
@@ -4694,7 +4771,7 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
             }
             bool shift = (SDL_GetModState() & SDL_KMOD_SHIFT) != 0;
             mzt_text_geom_ctx gctx;
-            p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_CAPTION);
+            p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
             (void)p6_text_input_mouse_down(&ui->ext_install_input, mx - tb.x, tb.width, shift,
                                            (uint64_t)mzt_now_ms(), &geom);
             return true;
@@ -4708,9 +4785,28 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
             } else {
                 if (ipc != NULL) (void)mzt_ipc_ext_install(ipc, src);
                 (void)p6_text_input_clear(&ui->ext_install_input);
+                ui->ext_mgr_install_open = false;
                 snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Installing extension...");
                 ui->auth_notice_is_error = false;
             }
+            return true;
+        }
+        if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_EXT_INSTALL_CANCEL, &b) && mzt_point_in_box(mx, my, &b)) {
+            ui->ext_mgr_install_open = false;
+            (void)p6_text_input_clear(&ui->ext_install_input);
+            return true;
+        }
+
+        /* Credential storage combo trigger & Vault options expander */
+        if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_VAULT_COMBO, &b) && mzt_point_in_box(mx, my, &b)) {
+            ui->ext_mgr_storage_open = !ui->ext_mgr_storage_open;
+            ui->ext_mgr_manage_open = false;
+            return true;
+        }
+        if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_VAULT_TOGGLE, &b) && mzt_point_in_box(mx, my, &b)) {
+            ui->ext_mgr_vault_expanded = !ui->ext_mgr_vault_expanded;
+            ui->ext_mgr_manage_open = false;
+            ui->ext_mgr_storage_open = false;
             return true;
         }
 
@@ -4934,6 +5030,12 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
                 snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Sign-in cancelled.");
                 ui->auth_notice_is_error = false;
                 return true;
+            case MZT_MGR_HIT_MANAGE_BTN:
+                ui->ext_mgr_manage_open = !ui->ext_mgr_manage_open;
+                ui->ext_mgr_storage_open = false;
+                return true;
+            case MZT_MGR_HIT_MANAGE_ITEM:
+            case MZT_MGR_HIT_STORAGE_ITEM:
             case MZT_MGR_HIT_NONE:
             default:
                 break;
@@ -8275,7 +8377,15 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
 
         if (ui->active_sheet == MZT_SHEET_AUTH) {
             p6_key_event pev = sdl_to_p6_key_event(key, mod);
-            if (key == SDLK_ESCAPE) { mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win); return true; }
+            if (key == SDLK_ESCAPE) {
+                if (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open) {
+                    ui->ext_mgr_manage_open = false;
+                    ui->ext_mgr_storage_open = false;
+                    return true;
+                }
+                mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win);
+                return true;
+            }
             if (ui->ext_install_input.focused) {
                 if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
                     const char *src = p6_text_input_text(&ui->ext_install_input);

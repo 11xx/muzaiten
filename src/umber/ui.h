@@ -106,6 +106,8 @@ void mzt_ui_set_search_query(mzt_ui *ui, const char *query);
 void mzt_ui_set_submode(mzt_ui *ui, const char *submode);
 void mzt_ui_set_open_menu(mzt_ui *ui, int menu_idx);
 void mzt_ui_set_open_popover(mzt_ui *ui, const char *popover_name);
+bool mzt_ui_is_valid_dialog_name(const char *name);
+bool mzt_ui_open_dialog_by_name(mzt_ui *ui, const char *name, mzt_ipc *ipc, SDL_Window *win);
 
 /* Active Listening Sheet control (scrubs protected auth buffer when closing auth sheet). */
 void mzt_ui_set_sheet(mzt_ui *ui, mzt_sheet sheet, SDL_Window *win);

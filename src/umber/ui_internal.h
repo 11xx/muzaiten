@@ -291,6 +291,9 @@ typedef enum mzt_ext_mgr_hit_kind {
     MZT_MGR_HIT_SIGNIN_SUBMIT,
     MZT_MGR_HIT_SIGNIN_CANCEL,
     MZT_MGR_HIT_SIGNIN_INPUT,
+    MZT_MGR_HIT_MANAGE_BTN,
+    MZT_MGR_HIT_MANAGE_ITEM,
+    MZT_MGR_HIT_STORAGE_ITEM,
 } mzt_ext_mgr_hit_kind;
 
 typedef struct mzt_ext_mgr_hit {
@@ -597,10 +600,15 @@ enum {
     ID_SH_EXT_ONLINE_CHK,
     ID_SH_EXT_INSTALL_BOX,
     ID_SH_EXT_INSTALL_BTN,
+    ID_SH_EXT_INSTALL_CANCEL,
     ID_SH_EXT_LIST_VP,
     ID_SH_EXT_DETAIL_VP,
     ID_SH_EXT_STORAGE_SEP,
     ID_SH_EXT_STORAGE_LBL,
+    ID_SH_VAULT_COMBO,
+    ID_SH_VAULT_TOGGLE,
+    ID_SH_EXT_FOOTER_ROW,
+    ID_SH_EXT_POPUP,
     ID_SH_SIGNIN_PANEL,
     ID_SH_SIGNIN_INPUT,
     ID_SH_SIGNIN_LAUNCH,
@@ -1336,6 +1344,15 @@ struct mzt_ui {
     /* Extensions Manager sheet state (dynamically grown, zero fixed caps) */
     int ext_mgr_selected;
     bool ext_mgr_show_retired;
+    bool ext_mgr_vault_expanded;
+    bool ext_mgr_manage_open;
+    bool ext_mgr_storage_open;
+    bool ext_mgr_install_open;
+    gishur_box ext_mgr_manage_anchor;
+    gishur_box ext_mgr_manage_rect;
+    gishur_box ext_mgr_storage_anchor;
+    gishur_box ext_mgr_storage_rect;
+    int ext_mgr_popup_hover;
     bool system_dark;
     double ext_mgr_list_scroll_y;
     double ext_mgr_list_max_scroll;
@@ -1605,10 +1622,16 @@ gishur_node_idx mzt_push_text_node(gishur_ctx *ctx, uint64_t id, gishur_node_idx
                                    gishur_axis_sizing w, gishur_axis_sizing h);
 void mzt_emit_kv_button(mzt_ui *ui, uint32_t elem, const gishur_box *b,
                         const char *label, bool primary, bool active, bool hov, uint16_t clip);
+void mzt_emit_kv_button_ex(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                           const char *label, bool primary, bool active, bool enabled, bool hov, uint16_t clip);
 void mzt_emit_adwaita_switch(mzt_ui *ui, uint32_t elem, const gishur_box *b,
                              bool checked, bool focused, uint16_t clip);
 void mzt_emit_adwaita_checkbox_row(mzt_ui *ui, uint32_t elem, const gishur_box *b,
                                    const char *label, bool checked, bool hov, uint16_t clip);
+void mzt_emit_adwaita_checkbox_row_ex(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                                      const char *label, bool checked, bool enabled, bool hov, uint16_t clip);
+void mzt_emit_combo_box(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                        const char *label, bool open, bool enabled, bool hov, uint16_t clip);
 
 bool mzt_backing_buffer_is_zeroed(const mzt_ui *ui);
 void mzt_sync_text_input_mode(mzt_ui *ui, SDL_Window *win);

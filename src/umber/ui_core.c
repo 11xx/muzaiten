@@ -1523,18 +1523,31 @@ gishur_node_idx mzt_push_text_node(gishur_ctx *ctx, uint64_t id, gishur_node_idx
     return mzt_push_node(ctx, &d);
 }
 
-void mzt_emit_kv_button(mzt_ui *ui, uint32_t elem, const gishur_box *b,
-                        const char *label, bool primary, bool active, bool hov, uint16_t clip) {
+void mzt_emit_kv_button_ex(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                           const char *label, bool primary, bool active, bool enabled, bool hov, uint16_t clip) {
     const mzt_theme *th = ui->theme;
-    uint32_t bg = primary ? (hov ? th->accent_hover : th->accent)
-                          : (active ? th->accent : (hov ? th->btn_hover : th->btn_normal));
-    uint32_t bd = (primary || active) ? th->accent : th->btn_border;
-    uint32_t fg = (primary || active) ? th->text_on_accent : th->text_primary;
+    uint32_t bg, bd, fg;
+    if (!enabled) {
+        bg = th->is_dark ? th->window_base : MZT_RGBA(243, 242, 241, 255);
+        bd = th->border_subtle;
+        fg = th->text_muted;
+    } else {
+        bg = primary ? (hov ? th->accent_hover : th->accent)
+                     : (active ? th->accent : (hov ? th->btn_hover : th->btn_normal));
+        bd = (primary || active) ? th->accent : th->btn_border;
+        fg = (primary || active) ? th->text_on_accent : th->text_primary;
+    }
     float cr = mzt_ui_control_radius(ui);
     float br = fabsf(cr - 4.0f) > 0.05f ? cr : 5.0f;
     mzt_emit_fill(ui, elem, b, br, bg, clip);
     mzt_emit_border(ui, elem, b, br, 1.0f, bd, clip);
-    mzt_emit_text(ui, elem, b, label, (primary || active) ? STYLE_SMALL_BOLD : STYLE_SMALL, fg, true, false, clip);
+    mzt_emit_text(ui, elem, b, label, (enabled && (primary || active)) ? STYLE_SMALL_BOLD : STYLE_SMALL,
+                  fg, true, false, clip);
+}
+
+void mzt_emit_kv_button(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                        const char *label, bool primary, bool active, bool hov, uint16_t clip) {
+    mzt_emit_kv_button_ex(ui, elem, b, label, primary, active, true, hov, clip);
 }
 
 void mzt_emit_adwaita_switch(mzt_ui *ui, uint32_t elem, const gishur_box *b,
@@ -1554,23 +1567,53 @@ void mzt_emit_adwaita_switch(mzt_ui *ui, uint32_t elem, const gishur_box *b,
     }
 }
 
-void mzt_emit_adwaita_checkbox_row(mzt_ui *ui, uint32_t elem, const gishur_box *b,
-                                   const char *label, bool checked, bool hov, uint16_t clip) {
+void mzt_emit_adwaita_checkbox_row_ex(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                                      const char *label, bool checked, bool enabled, bool hov, uint16_t clip) {
     const mzt_theme *th = ui->theme;
-    if (hov) {
+    if (enabled && hov) {
         mzt_emit_fill(ui, elem, b, 4.0f, th->row_hover, clip);
     }
     float csz = 14.0f;
     float cx = b->x + 3.0f;
     float cy = floorf(b->y + (b->height - csz) * 0.5f);
-    mzt_emit_fill_xywh(ui, elem, cx, cy, csz, csz, 3.0f, checked ? th->accent : th->input_bg, clip);
-    mzt_emit_border_xywh(ui, elem, cx, cy, csz, csz, 3.0f, 1.0f, checked ? th->accent : th->btn_border, clip);
+    uint32_t box_bg = enabled ? (checked ? th->accent : th->input_bg)
+                              : (checked ? th->accent_inactive : th->window_base);
+    uint32_t box_bd = enabled ? (checked ? th->accent : th->btn_border) : th->border_subtle;
+    uint32_t chk_fg = enabled ? th->text_on_accent : th->text_muted;
+    uint32_t txt_fg = enabled ? th->text_primary : th->text_muted;
+    mzt_emit_fill_xywh(ui, elem, cx, cy, csz, csz, 3.0f, box_bg, clip);
+    mzt_emit_border_xywh(ui, elem, cx, cy, csz, csz, 3.0f, 1.0f, box_bd, clip);
     if (checked) {
         mzt_emit_image_xywh(ui, elem, MZT_IMG_CHECK, cx + 1.0f, cy + 1.0f, 12.0f, 12.0f,
-                            0.0f, th->text_on_accent, clip);
+                            0.0f, chk_fg, clip);
     }
     gishur_box tb = {cx + csz + 7.0f, b->y, b->width - (csz + 12.0f), b->height, gishur_attach_idx_invalid(), 0U};
-    mzt_emit_text(ui, elem, &tb, label, STYLE_SMALL, th->text_primary, false, false, clip);
+    mzt_emit_text(ui, elem, &tb, label, STYLE_SMALL, txt_fg, false, false, clip);
+}
+
+void mzt_emit_adwaita_checkbox_row(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                                   const char *label, bool checked, bool hov, uint16_t clip) {
+    mzt_emit_adwaita_checkbox_row_ex(ui, elem, b, label, checked, true, hov, clip);
+}
+
+void mzt_emit_combo_box(mzt_ui *ui, uint32_t elem, const gishur_box *b,
+                        const char *label, bool open, bool enabled, bool hov, uint16_t clip) {
+    const mzt_theme *th = ui->theme;
+    uint32_t bg = !enabled ? (th->is_dark ? th->window_base : MZT_RGBA(243, 242, 241, 255))
+                           : (open ? th->input_bg : (hov ? th->btn_hover : th->input_bg));
+    uint32_t bd = !enabled ? th->border_subtle : (open ? th->accent : th->btn_border);
+    uint32_t fg = enabled ? th->text_primary : th->text_muted;
+    uint32_t chev_fg = !enabled ? th->text_muted : (open ? th->accent : th->text_secondary);
+    float cr = mzt_ui_control_radius(ui);
+    float br = fabsf(cr - 4.0f) > 0.05f ? cr : 4.0f;
+    mzt_emit_fill(ui, elem, b, br, bg, clip);
+    mzt_emit_border(ui, elem, b, br, (enabled && open) ? 1.5f : 1.0f, bd, clip);
+    float lbl_w = b->width > 30.0f ? (b->width - 28.0f) : 4.0f;
+    gishur_box tb = {b->x + 8.0f, b->y, lbl_w, b->height, gishur_attach_idx_invalid(), 0U};
+    const char *disp = mzt_arena_ellipsize(ui, label != NULL ? label : "", lbl_w, STYLE_SMALL);
+    mzt_emit_text(ui, elem, &tb, disp, STYLE_SMALL, fg, false, false, clip);
+    gishur_box cb = {b->x + b->width - 20.0f, b->y, 16.0f, b->height, gishur_attach_idx_invalid(), 0U};
+    mzt_emit_text(ui, elem, &cb, open ? "^" : "v", STYLE_CAPTION, chev_fg, true, false, clip);
 }
 
 /* ==================== Files Explorer Traversal ==================== */
@@ -4984,10 +5027,19 @@ void mzt_ui_set_sheet(mzt_ui *ui, mzt_sheet sheet, SDL_Window *win) {
         ui->auth_notice[0] = '\0';
         ui->auth_notice_is_error = false;
         ui->ext_mgr_show_retired = false;
+        ui->ext_mgr_vault_expanded = false;
+        ui->ext_mgr_manage_open = false;
+        ui->ext_mgr_storage_open = false;
+        ui->ext_mgr_install_open = false;
+        ui->ext_mgr_popup_hover = -1;
         ui->live_ext_vault_requested = false;
         ui->live_ext_list_requested = false;
         mzt_sync_text_input_mode(ui, win);
     } else {
+        ui->ext_mgr_manage_open = false;
+        ui->ext_mgr_storage_open = false;
+        ui->ext_mgr_install_open = false;
+        ui->ext_mgr_vault_expanded = false;
         mzt_sync_text_input_mode(ui, win);
     }
 }
@@ -5065,7 +5117,12 @@ void mzt_ui_apply_sheet_demo_state(mzt_ui *ui, mzt_sheet sheet, mzt_ipc *ipc) {
         snprintf(ui->settings_status, sizeof(ui->settings_status),
                  "Connected · Declarative layout ready");
     } else if (sheet == MZT_SHEET_AUTH) {
+        if (ipc != NULL) {
+            (void)mzt_ipc_fetch_extensions_status(ipc);
+            (void)mzt_ipc_ext_vault_status(ipc);
+        }
         mzt_scrub_auth_sheet_secret(ui, true);
+        ui->ext_mgr_vault_expanded = true;
         static const char demo_tok[] = "demo-service-token-masked";
         (void)p6_password_insert_utf8(&ui->auth_password, demo_tok, sizeof(demo_tok) - 1U);
         p6_password_set_focused(&ui->auth_password, true);
@@ -5075,6 +5132,24 @@ void mzt_ui_apply_sheet_demo_state(mzt_ui *ui, mzt_sheet sheet, mzt_ipc *ipc) {
                  "Protected field: clipboard export disabled; wiped on close.");
         ui->auth_notice_is_error = false;
     }
+}
+
+bool mzt_ui_is_valid_dialog_name(const char *name) {
+    mzt_dialog_id id = MZT_DLG_NONE;
+    return mzt_dialog_from_name(name, &id);
+}
+
+bool mzt_ui_open_dialog_by_name(mzt_ui *ui, const char *name, mzt_ipc *ipc, SDL_Window *win) {
+    if (ui == NULL || name == NULL || name[0] == '\0') return false;
+    mzt_dialog_id id = MZT_DLG_NONE;
+    if (!mzt_dialog_from_name(name, &id)) return false;
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (id == MZT_DLG_TRACK_PROPERTIES && st != NULL && st->current_path[0] != '\0') {
+        mzt_dialogs_open_track_properties(ui, st->current_path, ipc, win);
+    } else {
+        mzt_dialogs_open(ui, id, ipc, win);
+    }
+    return true;
 }
 
 /* ==================== Active Columns & Shell Pre-Solve ==================== */

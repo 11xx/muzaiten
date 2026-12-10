@@ -8601,6 +8601,77 @@ bool mzt_ipc_radio_set_adventurous(mzt_ipc *c, bool adventurous) {
 bool mzt_ipc_fetch_extensions_status(mzt_ipc *c) {
     if (c == NULL) return false;
     if (c->st.conn == MZT_CONN_DEMO) {
+        if (c->st.extension_count == 0U) {
+            mzt_ext_info *exts = (mzt_ext_info *)calloc(2U, sizeof(*exts));
+            if (exts != NULL) {
+                /* 0: YouTube Music (Ready) */
+                copy_str(exts[0].id, sizeof(exts[0].id), "ytmusic");
+                copy_str(exts[0].name, sizeof(exts[0].name), "YouTube Music");
+                copy_str(exts[0].version, sizeof(exts[0].version), "1.4.2");
+                copy_str(exts[0].publisher, sizeof(exts[0].publisher), "Signed · Managed");
+                copy_str(exts[0].state, sizeof(exts[0].state), "ready");
+                copy_str(exts[0].account_label, sizeof(exts[0].account_label), "Studio Listener");
+                copy_str(exts[0].account_handle, sizeof(exts[0].account_handle), "@studio");
+                exts[0].enabled = true;
+                exts[0].connected = true;
+                exts[0].has_catalogue = true;
+                exts[0].can_invoke_actions = true;
+                exts[0].has_can_invoke_actions = true;
+                exts[0].sign_in_available = true;
+                exts[0].auto_update = true;
+                exts[0].auto_update_eligible = true;
+                exts[0].granted = (char (*)[64])calloc(2U, 64U);
+                if (exts[0].granted != NULL) {
+                    exts[0].granted_cap = 2;
+                    exts[0].granted_count = 2;
+                    copy_str(exts[0].granted[0], 64U, "catalogue.browse");
+                    copy_str(exts[0].granted[1], 64U, "stream.play");
+                }
+                exts[0].connections = (mzt_ext_conn *)calloc(1U, sizeof(mzt_ext_conn));
+                if (exts[0].connections != NULL) {
+                    exts[0].connection_cap = 1;
+                    exts[0].connection_count = 1;
+                    copy_str(exts[0].connections[0].connection, sizeof(exts[0].connections[0].connection), "conn-ytm-1");
+                    exts[0].connections[0].generation = 1;
+                    exts[0].connections[0].connected = true;
+                    copy_str(exts[0].connections[0].account_label, sizeof(exts[0].connections[0].account_label), "Studio Listener");
+                    copy_str(exts[0].connections[0].account_handle, sizeof(exts[0].connections[0].account_handle), "@studio");
+                }
+                exts[0].destinations = (mzt_ext_dest *)calloc(2U, sizeof(mzt_ext_dest));
+                if (exts[0].destinations != NULL) {
+                    exts[0].destination_cap = 2;
+                    exts[0].destination_count = 2;
+                    copy_str(exts[0].destinations[0].id, sizeof(exts[0].destinations[0].id), "home");
+                    copy_str(exts[0].destinations[0].label, sizeof(exts[0].destinations[0].label), "Home");
+                    copy_str(exts[0].destinations[1].id, sizeof(exts[0].destinations[1].id), "library");
+                    copy_str(exts[0].destinations[1].label, sizeof(exts[0].destinations[1].label), "Library");
+                }
+
+                /* 1: Subsonic / Navidrome (Needs sign-in) */
+                copy_str(exts[1].id, sizeof(exts[1].id), "subsonic");
+                copy_str(exts[1].name, sizeof(exts[1].name), "Subsonic / Navidrome");
+                copy_str(exts[1].version, sizeof(exts[1].version), "0.9.1");
+                copy_str(exts[1].publisher, sizeof(exts[1].publisher), "Signed · Managed");
+                copy_str(exts[1].state, sizeof(exts[1].state), "needs-sign-in");
+                exts[1].enabled = true;
+                exts[1].connected = false;
+                exts[1].has_catalogue = true;
+                exts[1].sign_in_available = true;
+                exts[1].auto_update = false;
+                exts[1].auto_update_eligible = true;
+                exts[1].granted = (char (*)[64])calloc(2U, 64U);
+                if (exts[1].granted != NULL) {
+                    exts[1].granted_cap = 2;
+                    exts[1].granted_count = 2;
+                    copy_str(exts[1].granted[0], 64U, "catalogue.browse");
+                    copy_str(exts[1].granted[1], 64U, "stream.play");
+                }
+
+                c->st.extensions = exts;
+                c->st.extension_count = 2U;
+                c->st.extension_cap = 2U;
+            }
+        }
         c->st.extensions_loaded = true;
         c->st.state_version++;
         return true;
