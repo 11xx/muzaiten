@@ -960,9 +960,17 @@ add_test(NAME test_features_status
 add_test(NAME test_features_indexes
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_features_indexes.py $<TARGET_FILE:muzaiten>
 )
+set(_cli_version_extra_args)
+if(MUZAITEN_BUILD_UMBER)
+    list(APPEND _cli_version_extra_args --with-umber)
+endif()
 add_test(NAME test_cli_version
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_cli_version.py
-            ${CMAKE_COMMAND} ${CMAKE_BINARY_DIR} "${MUZAITEN_VERSION}"
+            ${CMAKE_COMMAND} ${CMAKE_BINARY_DIR} "${MUZAITEN_VERSION}" ${_cli_version_extra_args}
+)
+add_test(NAME test_vendored_stack_integrity
+    COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_CURRENT_SOURCE_DIR}/test_vendored_stack_integrity.py
+            "${CMAKE_SOURCE_DIR}"
 )
 add_test(NAME test_front_command
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_front_command.py $<TARGET_FILE:muzaiten>

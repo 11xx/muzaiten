@@ -6,14 +6,15 @@ Both desktop clients coexist in the same installation and operate on the same XD
 
 ## Build and installation
 
-`muzaiten-umber` is enabled by default in CMake (`-DMUZAITEN_BUILD_UMBER=ON`) and checked at configure time to link zero Qt libraries. Building it requires:
+`muzaiten-umber` is enabled by default in CMake (`-DMUZAITEN_BUILD_UMBER=ON`) and checked at configure time to link zero Qt libraries. Its rendering and layout stack (`gishur`, `umber`, and `umber-shell`) is vendored unmodified under `third_party/` with pinned `SOURCE` provenance and `SHA256SUMS` manifests, so a clean source checkout builds standalone without external `gishur`, `umber`, or `umber-shell` installations. Building it requires only standard system packages:
 
-- `gishur`
-- `umber` (plus `libumber_studio`, `libumber_inspector`, and `libumber_autopsy` when `-DMUZAITEN_UMBER_DEV_TOOLS=ON`)
 - `sdl3`
 - `freetype2` and `harfbuzz`
-- `libpng`, `libjxl`, and `libjxl_threads`
-- Optional: `libsystemd` (`sd-bus` StatusNotifierItem + DBusMenu system tray) and `fontconfig` (multi-script fallback discovery covering CJK, Thai, Arabic, Devanagari, Hebrew, Symbols/Symbols2, and Color Emoji alongside standard Noto Sans paths)
+- `libpng`, `libjpeg`, `libjxl`, and `libjxl_threads`
+- Vulkan headers (`vulkan-headers`; `libvulkan.so.1` is loaded dynamically at run time via `dlopen`)
+- Optional: `libsystemd` (`sd-bus` StatusNotifierItem + DBusMenu system tray), `fontconfig` (multi-script fallback discovery covering CJK, Thai, Arabic, Devanagari, Hebrew, Symbols/Symbols2, and Color Emoji alongside standard Noto Sans paths), and `libwebp`
+
+To link against externally installed `gishur`, `umber`, and `umber-shell` libraries via `pkg-config` (including `~/.local/lib/pkgconfig`) during local engine development, pass `-DMUZAITEN_USE_SYSTEM_UMBER_STACK=ON`. To update a vendored snapshot from an upstream checkout, run `scripts/refresh-gishur`, `scripts/refresh-umber`, or `scripts/refresh-umber-shell`.
 
 `make install` installs `muzaiten-umber` alongside `muzaiten`, `muzaiten-desktop`, and `muzaiten-runtime`. Configure with `-DMUZAITEN_UMBER_DEV_TOOLS=ON` (default for local development builds) to include Umber Studio, Inspector, Autopsy, and Spatial Pins, `-DMUZAITEN_UMBER_DEV_TOOLS=OFF` for release packaging with zero dev-tools symbols linked, or `-DMUZAITEN_BUILD_UMBER=OFF` to omit `muzaiten-umber` entirely.
 
@@ -101,6 +102,7 @@ muzaiten-umber --demo-fixture
 | `--timing` | Print startup and frame timing JSON (`TIMING_JSON`) |
 | `--smoke-ipc`, `--smoke-runtime` | Run live IPC v2 handshake, query, mutation, undo, and capture verification |
 | `--smoke-sheets`, `--smoke-layout`, `--smoke-pins`, `--smoke-studio` | Run automated self-checks for modal sheets, layout persistence, spatial pins, or Studio |
+| `--version` | Print the build version and exit without touching state or IPC |
 
 ## Configuration vs. runtime state ownership
 

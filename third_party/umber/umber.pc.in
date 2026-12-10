@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: umber
+Description: C11 GPU renderer for Clay-style command lists (Vulkan and WebGPU)
+Version: @VERSION@
+Requires.private: freetype2 harfbuzz
+Libs: -L${libdir} -lumber
+Libs.private: -lm -pthread -ldl
+Cflags: -I${includedir}

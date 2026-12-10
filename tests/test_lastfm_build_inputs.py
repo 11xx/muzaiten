@@ -107,6 +107,7 @@ class LastFmBuildInputsTest(unittest.TestCase):
             "CMakeLists.txt",
             "cmake",
             "src",
+            "third_party",
             "tools",
             "resources",
             "tests",

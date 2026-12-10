@@ -22,6 +22,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef MUZAITEN_VERSION
+#define MUZAITEN_VERSION "0.0.0+unknown"
+#endif
+
 static volatile sig_atomic_t g_sig_quit = 0;
 
 static void handle_term_signal(int sig) {
@@ -128,7 +132,8 @@ static void print_usage(const char *prog) {
 #endif
             "  --timing                          Emit detailed startup and frame timing metrics\n"
             "  --verbose                         Emit structured startup, IPC, playback, and WSI diagnostics to stderr\n"
-            "  --bench-frames <N>                Run N synthetic sub-pixel scroll frames across views and print BENCH_JSON\n",
+            "  --bench-frames <N>                Run N synthetic sub-pixel scroll frames across views and print BENCH_JSON\n"
+            "  --version                         Print build version and exit\n",
             prog);
 }
 
@@ -167,6 +172,9 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
         const char *a = argv[i];
         if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
             print_usage(argv[0]);
+            exit(0);
+        } else if (strcmp(a, "--version") == 0) {
+            printf("muzaiten-umber %s\n", MUZAITEN_VERSION);
             exit(0);
         } else if ((strcmp(a, "--socket") == 0 || strcmp(a, "--runtime-socket") == 0) && i + 1 < argc) {
             o->socket_path = argv[++i];

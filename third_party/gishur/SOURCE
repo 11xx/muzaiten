@@ -1,0 +1,3 @@
+gishur 0.1.0, ref dc5a30adaa18dfc8854425005b3795bbd05f1cca, commit dc5a30adaa18dfc8854425005b3795bbd05f1cca, unmodified.
+SHA256SUMS covers every vendored file in third_party/gishur/.
+To take another revision, run scripts/refresh-gishur GISHUR_CHECKOUT REF.

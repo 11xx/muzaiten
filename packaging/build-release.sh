@@ -73,7 +73,7 @@ pkgdesc="Native music player for local libraries (local dev build for packaging 
 arch=('${arch}')
 url="https://github.com/11xx/muzaiten"
 license=('Unlicense' 'Unicode-3.0' 'OGDL-Taiwan-1.0' 'Apache-2.0')
-depends=('qt6-base' 'qt6-multimedia' 'taglib' 'chromaprint' 'gstreamer' 'gst-plugins-base-libs' 'glib2' 'libsecret' 'libsodium' 'zstd' 'libpng' 'libjpeg-turbo' 'python')
+depends=('qt6-base' 'qt6-multimedia' 'taglib' 'chromaprint' 'gstreamer' 'gst-plugins-base-libs' 'glib2' 'libsecret' 'libsodium' 'zstd' 'libpng' 'libjpeg-turbo' 'sdl3' 'libjxl' 'freetype2' 'harfbuzz' 'fontconfig' 'python')
 optdepends=('gst-plugins-good: extra audio decoders and sinks'
             'gst-plugin-pipewire: PipeWire audio output'
             'gst-plugins-bad: additional codecs and native DSF DSD playback'
@@ -161,6 +161,7 @@ cmake -S . -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
     -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,relro,-z,now" \
+    -DMUZAITEN_UMBER_DEV_TOOLS=OFF \
     -DBUILD_TESTING=OFF
 unset MUZAITEN_LASTFM_API_KEY MUZAITEN_LASTFM_SHARED_SECRET
 
@@ -181,7 +182,7 @@ trap 'rm -rf "$stage"' EXIT
 DESTDIR="$stage" cmake --install "$BUILD_DIR" --prefix "$PREFIX" >/dev/null
 # Strip every native executable. Besides reducing the archive, this avoids
 # publishing build-only symbol names; muzaiten-import is a Python script.
-for executable in muzaiten muzaiten-desktop muzaiten-runtime; do
+for executable in muzaiten muzaiten-desktop muzaiten-runtime muzaiten-umber; do
     strip --strip-unneeded "$stage/$PREFIX/bin/$executable"
 done
 

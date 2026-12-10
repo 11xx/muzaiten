@@ -163,8 +163,9 @@ group-write bits from the build directory.
 This produces, under `dist/`:
 
 - `muzaiten-<version>-<arch>.tar.zst` — a prefixed tree containing `muzaiten`,
-  `muzaiten-desktop`, and the lightweight `muzaiten-import`
-  helper, plus the desktop entry, icon, metainfo, and licenses/source notices; and
+  `muzaiten-desktop`, `muzaiten-runtime`, `muzaiten-umber`, and the lightweight
+  `muzaiten-import` helper, plus the desktop entry, icon, metainfo, and
+  licenses/source notices; and
 - `muzaiten-<version>-<arch>.tar.zst.sha256`.
 
 CMake installs `UNLICENSE`, the scoped Han `NOTICE`, and exact license copies
@@ -207,11 +208,10 @@ claim corpus compatibility or legal clearance.
 
 `tools/version.py` supplies the same PEP 440 version to CMake, native archives
 and the VCS package. Clean tagged releases use an unpadded UTC date such as
-`2026.9.11`, with `.1`, `.2`, etc. for additional releases on that date. The tag,
-binary version and release archive version match exactly. Both
-`muzaiten --version` and `muzaiten features --version` print that
-compiled-in version. Published historical tags and download URLs retain their
-original spelling.
+`2026.9.11`, with `.1`, `.2`, etc. for additional releases on that date. The tag, binary version and release archive version match exactly. `muzaiten
+--version`, `muzaiten features --version`, `muzaiten-runtime --version`, and
+`muzaiten-umber --version` all print that compiled-in version. Published
+historical tags and download URLs retain their original spelling.
 
 Untagged builds use the commit's UTC date and `a0.devN+g<sha>`. After a same-day
 release, they target the next release iteration: `2026.9.11.1a0.dev3+gabc1234`.

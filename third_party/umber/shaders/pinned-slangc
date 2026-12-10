@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Prints the path of the Slang compiler shaders/generate.sh compiles with: the release pinned below
+# by version and the SHA-256 of its x86_64 Linux archive. The committed SPIR-V and WGSL are what that
+# release writes, so another release, the system's included, is not used.
+#
+# It keeps the compiler in the directory UMBER_TOOLS names, by default
+# ${XDG_CACHE_HOME:-$HOME/.cache}/umber, as an entry named by the release and its digest:
+# slang-VERSION-linux-x86_64-DIGEST/, beside the archive it came from. Where the entry is missing,
+# the archive (SLANG_ARCHIVE, else the one kept there, else downloaded from the release on GitHub)
+# is checked against the digest and unpacked into a fresh directory beside UMBER_TOOLS, which is then
+# renamed into place whole.
+#
+# It removes and replaces nothing, anywhere: no command here deletes a path, every redirection is
+# no-clobber (set -C), a download is written to a new file only, and each rename is renameat2 with
+# RENAME_NOREPLACE, which neither replaces its target nor copies across filesystems. A run that stops
+# after making its staging directory names it, for a person to remove.
+set -Ceuo pipefail
+version=2026.22
+sha256=a877b75c6ec515f5d8bf66ea4bae4f0a5ba85050b9540c2046670285808347e6
+release=slang-$version-linux-x86_64
+name=$release-${sha256:0:12}
+
+case $(uname -sm) in
+  "Linux x86_64") ;;
+  *) echo "pinned-slangc: slang $version is pinned for Linux x86_64 alone, not $(uname -sm)" >&2; exit 1 ;;
+esac
+
+# A path holding a newline or another control character is refused, not carried through.
+given=${UMBER_TOOLS:-${XDG_CACHE_HOME:-$HOME/.cache}/umber}
+for path in "UMBER_TOOLS:$given" "TMPDIR:${TMPDIR:-}" "SLANG_ARCHIVE:${SLANG_ARCHIVE:-}"; do
+  if [[ $path == *[[:cntrl:]]* ]]; then
+    echo "pinned-slangc: ${path%%:*} holds a newline or another control character; name a path without one" >&2
+    exit 1
+  fi
+done
+# The directory spelled one way: absolute, its links followed, no . or .. and no trailing /; and
+# the same directory as the one given.
+tools=$(realpath -m -- "$given")
+if [[ $tools != /?* ]]; then
+  echo "pinned-slangc: UMBER_TOOLS must name a directory other than /, not $given" >&2
+  exit 1
+fi
+mkdir -p -- "$tools"
+if [[ $(stat -L -c %d:%i -- "$given" 2>/dev/null) != "$(stat -c %d:%i -- "$tools")" ]]; then
+  echo "pinned-slangc: UMBER_TOOLS, $given, is not the directory its canonical path $tools names" >&2
+  exit 1
+fi
+tree=$tools/$name
+kept=$tools/$name.tar.gz
+
+# Whether $1 is the pinned release unpacked whole: its stamp, written last before it was renamed
+# into place, names the digest.
+whole() { [[ -x $1/bin/slangc && $(cat "$1/.pinned-sha256" 2>/dev/null) == "$sha256" ]]; }
+
+# Renames $1 to $2 unless $2 exists, on one filesystem only.
+publish() {
+  python3 -I -c '
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.renameat2(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 1) != 0:
+    sys.exit(f"pinned-slangc: {sys.argv[1]} cannot be renamed to {sys.argv[2]}: {os.strerror(ctypes.get_errno())}")
+' "$1" "$2"
+}
+
+# Stops a run whose staging directory stands, naming it.
+stopped() {
+  echo "pinned-slangc: stopped; $staging was left beside $tools" >&2
+  echo "pinned-slangc: nothing else uses $staging, so a person may remove it" >&2
+  exit 1
+}
+
+if [[ ! -e $tree ]]; then
+  # staging is a fresh directory beside the directory, never in it, and becomes the entry
+  staging=$(realpath -e -- "$(mktemp -d "$tools.staging.XXXXXX")")
+  if [[ $(dirname -- "$staging") != "$(dirname -- "$tools")" || $staging/ == "$tools"/* ]]; then
+    echo "pinned-slangc: $staging is not beside $tools; name UMBER_TOOLS by a path of its own" >&2
+    stopped
+  fi
+  if [[ $(stat -c %d "$staging") != $(stat -c %d "$tools") ]]; then
+    echo "pinned-slangc: $tools is on another filesystem than the directory beside it, so an entry cannot be renamed into it whole" >&2
+    stopped
+  fi
+  archive=${SLANG_ARCHIVE:-$kept}
+  if [[ ! -e $archive && -z ${SLANG_ARCHIVE:-} ]]; then
+    url=https://github.com/shader-slang/slang/releases/download/v$version/$release.tar.gz
+    echo "downloading $url" >&2
+    archive=$staging/$release.tar.gz
+    python3 -I -c '
+import shutil, sys, urllib.request
+with urllib.request.urlopen(sys.argv[1]) as response, open(sys.argv[2], "xb") as out:
+    shutil.copyfileobj(response, out)
+' "$url" "$archive" || stopped
+  fi
+  digest=$(sha256sum <"$archive" | cut -d' ' -f1) || stopped
+  if [[ $digest != "$sha256" ]]; then
+    echo "$archive: sha256 $digest, but shaders/pinned-slangc pins slang $version at $sha256" >&2
+    [[ $archive == "$kept" ]] && echo "remove $kept and run again to download it anew" >&2
+    stopped
+  fi
+  if [[ $archive == "$staging/$release.tar.gz" ]]; then
+    publish "$archive" "$kept" || stopped
+    archive=$kept
+  fi
+  tar -xzkf "$archive" -C "$staging" || stopped
+  echo "$sha256" >"$staging/.pinned-sha256" || stopped
+  chmod -- "$(umask -S)" "$staging" || stopped
+  if ! publish "$staging" "$tree"; then
+    whole "$tree" || stopped
+    echo "pinned-slangc: another run put $tree in place first; $staging was left beside $tools, and a person may remove it" >&2
+  fi
+fi
+if ! whole "$tree"; then
+  echo "$tree is not slang $version unpacked whole from the pinned archive; remove it and run again" >&2
+  exit 1
+fi
+echo "$tree/bin/slangc"

@@ -55,33 +55,7 @@ find_package(GIF)
 option(MUZAITEN_BUILD_UMBER "Build the Qt-free Umber desktop client (muzaiten-umber)" ON)
 option(MUZAITEN_UMBER_DEV_TOOLS "Build Umber Studio, Inspector, and Spatial Pins dev tools" ON)
 if(MUZAITEN_BUILD_UMBER)
-    if(DEFINED ENV{HOME} AND EXISTS "$ENV{HOME}/.local/lib/pkgconfig")
-        if(DEFINED ENV{PKG_CONFIG_PATH} AND NOT "$ENV{PKG_CONFIG_PATH}" STREQUAL "")
-            set(ENV{PKG_CONFIG_PATH} "$ENV{HOME}/.local/lib/pkgconfig:$ENV{PKG_CONFIG_PATH}")
-        else()
-            set(ENV{PKG_CONFIG_PATH} "$ENV{HOME}/.local/lib/pkgconfig")
-        endif()
-    endif()
-    pkg_check_modules(GISHUR REQUIRED IMPORTED_TARGET gishur)
-    pkg_check_modules(UMBER REQUIRED IMPORTED_TARGET umber)
-    pkg_check_modules(UMBER_SHELL_HOST REQUIRED IMPORTED_TARGET umber-shell-host)
-    pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
-    pkg_check_modules(FREETYPE2 REQUIRED IMPORTED_TARGET freetype2)
-    pkg_check_modules(HARFBUZZ REQUIRED IMPORTED_TARGET harfbuzz)
-    pkg_check_modules(SYSTEMD IMPORTED_TARGET libsystemd)
-    pkg_check_modules(FONTCONFIG IMPORTED_TARGET fontconfig)
-    if(NOT JXL_FOUND)
-        pkg_check_modules(JXL REQUIRED IMPORTED_TARGET libjxl)
-    endif()
-    pkg_check_modules(JXL_THREADS REQUIRED IMPORTED_TARGET libjxl_threads)
-    if(MUZAITEN_UMBER_DEV_TOOLS)
-        find_library(UMBER_STUDIO_LIB NAMES umber_studio
-            HINTS "${UMBER_LIBDIR}" "$ENV{HOME}/.local/lib" REQUIRED)
-        find_library(UMBER_INSPECTOR_LIB NAMES umber_inspector
-            HINTS "${UMBER_LIBDIR}" "$ENV{HOME}/.local/lib" REQUIRED)
-        find_library(UMBER_AUTOPSY_LIB NAMES umber_autopsy
-            HINTS "${UMBER_LIBDIR}" "$ENV{HOME}/.local/lib" REQUIRED)
-    endif()
+    include(cmake/UmberStack.cmake)
 endif()
 
 pkg_check_modules(TAGLIB REQUIRED IMPORTED_TARGET taglib)
@@ -1632,8 +1606,8 @@ if(MUZAITEN_BUILD_UMBER)
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
     )
     target_link_libraries(muzaiten_p6 PUBLIC
-        PkgConfig::GISHUR
-        PkgConfig::UMBER
+        muzaiten::gishur
+        muzaiten::umber
         PkgConfig::SDL3
     )
 
@@ -1677,15 +1651,16 @@ if(MUZAITEN_BUILD_UMBER)
     target_compile_definitions(muzaiten-umber PRIVATE
         _XOPEN_SOURCE=700
         MUZAITEN_UMBER_DEV_TOOLS=$<BOOL:${MUZAITEN_UMBER_DEV_TOOLS}>
+        MUZAITEN_VERSION="${MUZAITEN_VERSION}"
     )
     target_compile_options(muzaiten-umber PRIVATE
         $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion>
     )
     target_link_libraries(muzaiten-umber PRIVATE
         muzaiten_p6
-        PkgConfig::GISHUR
-        PkgConfig::UMBER
-        PkgConfig::UMBER_SHELL_HOST
+        muzaiten::gishur
+        muzaiten::umber
+        muzaiten::umber_shell_host
         PkgConfig::FREETYPE2
         PkgConfig::HARFBUZZ
         PNG::PNG
@@ -1698,9 +1673,7 @@ if(MUZAITEN_BUILD_UMBER)
     )
     if(MUZAITEN_UMBER_DEV_TOOLS)
         target_link_libraries(muzaiten-umber PRIVATE
-            ${UMBER_STUDIO_LIB}
-            ${UMBER_INSPECTOR_LIB}
-            ${UMBER_AUTOPSY_LIB}
+            muzaiten::umber_dev_tools
         )
     endif()
     if(SYSTEMD_FOUND)

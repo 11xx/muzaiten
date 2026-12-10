@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# Prints the path of a pinned tool or source the web build and its harness use, fetching it first:
+#
+#   wasi-sdk   the C and C++ compiler for wasm32-wasi, with its libc and libc++ (bin/clang)
+#   freetype   FreeType's sources, the release the native build's text is held to
+#   harfbuzz   HarfBuzz's sources, likewise
+#   zlib       zlib's sources, which libpng inflates with
+#   libpng     libpng's sources, with which FreeType reads colour glyphs kept as PNG, as emoji faces keep them
+#   browser    Chrome for Testing's headless shell, which draws with WebGPU (chrome-headless-shell)
+#
+# Each is pinned below by version and the SHA-256 of its archive, and kept in the directory
+# UMBER_TOOLS names, by default ${XDG_CACHE_HOME:-$HOME/.cache}/umber, as an entry named by its
+# release and digest, beside the archive it came from. Where the entry is missing, the archive
+# (UMBER_ARCHIVE, else the one kept there, else downloaded) is checked against the digest and
+# unpacked into a fresh directory beside UMBER_TOOLS, which is then renamed into place whole.
+#
+# It removes and replaces nothing, anywhere: no command here deletes a path, every redirection is
+# no-clobber (set -C), a download is written to a new file only, unpacking writes into a fresh
+# directory and overwrites nothing, and each rename is renameat2 with RENAME_NOREPLACE, which
+# neither replaces its target nor copies across filesystems. A run that stops after making its
+# staging directory names it, for a person to remove.
+set -Ceuo pipefail
+
+what=${1:-}
+case $what in
+  wasi-sdk)
+    version=29.0
+    sha256=87d1d1a2879d139cdc624b968efad3d4a97b8078cdff95e63ac88ecafd1a0171
+    release=wasi-sdk-$version-x86_64-linux
+    archive_name=$release.tar.gz
+    url=https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${version%%.*}/$archive_name
+    inside=$release; marker=bin/clang ;;
+  freetype)
+    version=2.15.0
+    sha256=93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5
+    release=freetype-$version
+    archive_name=$release.tar.xz
+    url=https://download.savannah.gnu.org/releases/freetype/$archive_name
+    inside=$release; marker=include/ft2build.h ;;
+  harfbuzz)
+    version=15.1.0
+    sha256=0fc7c565443a5f4be7da65ac5ee5bd737d9b158dc908708b7689a0a5796b0c8d
+    release=harfbuzz-$version
+    archive_name=$release.tar.xz
+    url=https://github.com/harfbuzz/harfbuzz/releases/download/$version/$archive_name
+    inside=$release; marker=src/harfbuzz.cc ;;
+  zlib)
+    version=1.4
+    sha256=4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c
+    release=zlib-$version
+    archive_name=$release.tar.xz
+    url=https://github.com/madler/zlib/releases/download/v$version/$archive_name
+    inside=$release; marker=zlib.h ;;
+  libpng)
+    version=1.6.59
+    sha256=d80dd2a38a37f803cb9b6ac7b14bd6e74ddc3b654780a8380bdf93523fdb4389
+    release=libpng-$version
+    archive_name=$release.tar.xz
+    url=https://download.sourceforge.net/libpng/$archive_name
+    inside=$release; marker=png.h ;;
+  browser)
+    version=157.0.8103.78
+    sha256=f90329720fb61e5a76da9b6b509b6ad12a484c9c5df0359403e935177c6d153a
+    release=chrome-headless-shell-$version-linux64
+    archive_name=$release.zip
+    url=https://storage.googleapis.com/chrome-for-testing-public/$version/linux64/chrome-headless-shell-linux64.zip
+    inside=chrome-headless-shell-linux64; marker=chrome-headless-shell ;;
+  *)
+    echo "usage: pinned wasi-sdk|freetype|harfbuzz|zlib|libpng|browser" >&2
+    exit 2 ;;
+esac
+name=$release-${sha256:0:12}
+
+case $what:$(uname -sm) in
+  freetype:* | harfbuzz:* | zlib:* | libpng:* | *:"Linux x86_64") ;;
+  *) echo "pinned: $what $version is pinned for Linux x86_64 alone, not $(uname -sm)" >&2; exit 1 ;;
+esac
+
+# A path holding a newline or another control character is refused, not carried through.
+given=${UMBER_TOOLS:-${XDG_CACHE_HOME:-$HOME/.cache}/umber}
+for path in "UMBER_TOOLS:$given" "TMPDIR:${TMPDIR:-}" "UMBER_ARCHIVE:${UMBER_ARCHIVE:-}"; do
+  if [[ $path == *[[:cntrl:]]* ]]; then
+    echo "pinned: ${path%%:*} holds a newline or another control character; name a path without one" >&2
+    exit 1
+  fi
+done
+# The directory spelled one way: absolute, its links followed, no . or .. and no trailing /; and
+# the same directory as the one given.
+tools=$(realpath -m -- "$given")
+if [[ $tools != /?* ]]; then
+  echo "pinned: UMBER_TOOLS must name a directory other than /, not $given" >&2
+  exit 1
+fi
+mkdir -p -- "$tools"
+if [[ $(stat -L -c %d:%i -- "$given" 2>/dev/null) != "$(stat -c %d:%i -- "$tools")" ]]; then
+  echo "pinned: UMBER_TOOLS, $given, is not the directory its canonical path $tools names" >&2
+  exit 1
+fi
+tree=$tools/$name
+kept=$tools/$name.${archive_name#"$release".}
+
+# Whether $1 is the pinned release unpacked whole: its stamp, written last before it was renamed
+# into place, names the digest.
+whole() { [[ -e $1/$marker && $(cat "$1/.pinned-sha256" 2>/dev/null) == "$sha256" ]]; }
+
+# Renames $1 to $2 unless $2 exists, on one filesystem only.
+publish() {
+  python3 -I -c '
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.renameat2(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 1) != 0:
+    sys.exit(f"pinned: {sys.argv[1]} cannot be renamed to {sys.argv[2]}: {os.strerror(ctypes.get_errno())}")
+' "$1" "$2"
+}
+
+# Stops a run whose staging directory stands, naming it.
+stopped() {
+  echo "pinned: stopped; $staging was left beside $tools" >&2
+  echo "pinned: nothing else uses $staging, so a person may remove it" >&2
+  exit 1
+}
+
+if [[ ! -e $tree ]]; then
+  # staging is a fresh directory beside the directory, never in it, and becomes the entry
+  staging=$(realpath -e -- "$(mktemp -d "$tools.staging.XXXXXX")")
+  if [[ $(dirname -- "$staging") != "$(dirname -- "$tools")" || $staging/ == "$tools"/* ]]; then
+    echo "pinned: $staging is not beside $tools; name UMBER_TOOLS by a path of its own" >&2
+    stopped
+  fi
+  if [[ $(stat -c %d "$staging") != $(stat -c %d "$tools") ]]; then
+    echo "pinned: $tools is on another filesystem than the directory beside it, so an entry cannot be renamed into it whole" >&2
+    stopped
+  fi
+  archive=${UMBER_ARCHIVE:-$kept}
+  if [[ ! -e $archive && -z ${UMBER_ARCHIVE:-} ]]; then
+    echo "downloading $url" >&2
+    archive=$staging/$archive_name
+    python3 -I -c '
+import shutil, sys, urllib.request
+with urllib.request.urlopen(sys.argv[1]) as response, open(sys.argv[2], "xb") as out:
+    shutil.copyfileobj(response, out)
+' "$url" "$archive" || stopped
+  fi
+  digest=$(sha256sum <"$archive" | cut -d' ' -f1) || stopped
+  if [[ $digest != "$sha256" ]]; then
+    echo "$archive: sha256 $digest, but web/pinned pins $what $version at $sha256" >&2
+    [[ $archive == "$kept" ]] && echo "remove $kept and run again to download it anew" >&2
+    stopped
+  fi
+  if [[ $archive == "$staging/$archive_name" ]]; then
+    publish "$archive" "$kept" || stopped
+    archive=$kept
+  fi
+  # what the archive holds under its one top directory, $inside, goes into staging itself
+  case $archive_name in
+    *.zip)
+      python3 -I -c '
+import os, sys, zipfile
+top, into = sys.argv[2] + "/", sys.argv[3]
+with zipfile.ZipFile(sys.argv[1]) as z:
+    for info in z.infolist():
+        if info.filename == top:
+            continue
+        if not info.filename.startswith(top) or ".." in info.filename.split("/"):
+            sys.exit(f"pinned: {info.filename} lies outside {top}")
+        path = os.path.join(into, info.filename[len(top):])
+        if info.is_dir():
+            os.makedirs(path, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with z.open(info) as src, open(path, "xb") as out:
+            out.write(src.read())
+        mode = (info.external_attr >> 16) & 0o777
+        if mode:
+            os.chmod(path, mode)
+' "$archive" "$inside" "$staging" || stopped ;;
+    *) tar -xkf "$archive" -C "$staging" --strip-components=1 "$inside" || stopped ;;
+  esac
+  echo "$sha256" >"$staging/.pinned-sha256" || stopped
+  chmod -- "$(umask -S)" "$staging" || stopped
+  if ! publish "$staging" "$tree"; then
+    whole "$tree" || stopped
+    echo "pinned: another run put $tree in place first; $staging was left beside $tools, and a person may remove it" >&2
+  fi
+fi
+if ! whole "$tree"; then
+  echo "$tree is not $what $version unpacked whole from the pinned archive; remove it and run again" >&2
+  exit 1
+fi
+echo "$tree"

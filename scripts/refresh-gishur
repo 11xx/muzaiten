@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Refresh third_party/gishur from a pinned tag or commit in a gishur git checkout.
+set -euo pipefail
+if [[ $# != 2 ]]; then
+  echo "usage: $0 CHECKOUT REF" >&2
+  exit 2
+fi
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+source_checkout=$1
+ref=$2
+resolved=$(python3 -I -B - "$source_checkout" "$ref" <<'RESOLVE'
+import os
+import subprocess
+import sys
+
+checkout, ref = sys.argv[1], sys.argv[2]
+env = {**os.environ, "LC_ALL": "C"}
+env.pop("LANGUAGE", None)
+
+
+def git(*args):
+    return subprocess.run(
+        ["git", "-C", checkout, "-c", "core.warnAmbiguousRefs=true", *args],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+if not ref.startswith("refs/"):
+    matches = []
+    if ref == "HEAD" and git("rev-parse", "--verify", "--quiet", "HEAD").returncode == 0:
+        matches.append("HEAD")
+    for candidate in (
+        f"refs/{ref}",
+        f"refs/tags/{ref}",
+        f"refs/heads/{ref}",
+        f"refs/remotes/{ref}",
+        f"refs/remotes/{ref}/HEAD",
+    ):
+        if git("show-ref", "--verify", "--quiet", "--", candidate).returncode == 0:
+            matches.append(candidate)
+    if len(matches) > 1:
+        sys.exit(
+            f"ambiguous ref {ref!r} matches {', '.join(matches)}; "
+            "pass a fully qualified ref (e.g. refs/tags/... or refs/heads/...)"
+        )
+
+commit_run = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+if commit_run.returncode != 0:
+    sys.stderr.write(commit_run.stderr)
+    sys.exit(commit_run.returncode)
+if "is ambiguous" in commit_run.stderr:
+    sys.stderr.write(commit_run.stderr)
+    sys.exit(
+        f"ambiguous ref {ref!r}; "
+        "pass a fully qualified ref (e.g. refs/tags/... or refs/heads/...)"
+    )
+
+sym_run = git("rev-parse", "--verify", "--symbolic-full-name", "--end-of-options", ref)
+if sym_run.returncode != 0:
+    sys.stderr.write(sym_run.stderr)
+    sys.exit(sym_run.returncode)
+if "is ambiguous" in sym_run.stderr:
+    sys.stderr.write(sym_run.stderr)
+    sys.exit(
+        f"ambiguous ref {ref!r}; "
+        "pass a fully qualified ref (e.g. refs/tags/... or refs/heads/...)"
+    )
+
+print(f"{commit_run.stdout.strip()}\t{sym_run.stdout.strip()}")
+RESOLVE
+)
+IFS=$'\t' read -r commit full_ref <<< "$resolved"
+paths=(VERSION gishur_unity.c include src suhush)
+for opt in UNLICENSE LICENSE; do
+  if git -C "$source_checkout" cat-file -e "$commit:$opt" 2>/dev/null; then
+    paths+=("$opt")
+  fi
+done
+mkdir -p "$repo/third_party"
+staging=$(mktemp -d "$repo/third_party/.gishur.XXXXXXXX")
+trap 'rm -rf -- "$staging"' EXIT
+mkdir "$staging/copy"
+git -C "$source_checkout" archive "$commit" -- "${paths[@]}" \
+  | tar -xf - -C "$staging/copy"
+python3 -I -B - "$staging/copy" "$full_ref" "$commit" > "$staging/copy/SOURCE" <<'SOURCE'
+from pathlib import Path
+import re
+import sys
+
+root = Path(sys.argv[1])
+full_ref = sys.argv[2]
+commit = sys.argv[3]
+version = (root / "VERSION").read_text().strip()
+if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    sys.exit(f"gishur VERSION is not a 3-component version: {version!r}")
+tag = full_ref.removeprefix("refs/tags/") if full_ref.startswith("refs/tags/") else ""
+if tag.startswith("v") and tag[1:] != version:
+    sys.exit(f"tag {tag} disagrees with gishur VERSION {version}")
+source_ref = tag if tag == "v" + version else commit
+print(
+    f"gishur {version}, ref {source_ref}, commit {commit}, unmodified.\n"
+    f"SHA256SUMS covers every vendored file in third_party/gishur/.\n"
+    f"To take another revision, run scripts/refresh-gishur GISHUR_CHECKOUT REF."
+)
+SOURCE
+(
+  cd "$staging/copy"
+  find . -type f ! -path ./SHA256SUMS -print0 \
+    | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
+)
+if [[ -e "$repo/third_party/gishur" ]]; then
+  mv --exchange --no-copy -T -- "$staging/copy" "$repo/third_party/gishur"
+else
+  mv -T -- "$staging/copy" "$repo/third_party/gishur"
+fi

@@ -10,6 +10,10 @@ import unittest
 
 CMAKE, BUILD = sys.argv.pop(1), Path(sys.argv.pop(1)).resolve()
 EXPECTED_VERSION = sys.argv.pop(1)
+WITH_UMBER = False
+if len(sys.argv) > 1 and sys.argv[1] == "--with-umber":
+    sys.argv.pop(1)
+    WITH_UMBER = True
 
 
 class CliVersionTest(unittest.TestCase):
@@ -23,8 +27,11 @@ class CliVersionTest(unittest.TestCase):
                         "-P", str(BUILD / "cmake_install.cmake")], check=True, capture_output=True)
         (BUILD / "install_local_manifest.txt").unlink(missing_ok=True)
         cls.bin = prefix / "bin"
-        assert sorted(path.name for path in cls.bin.iterdir()) == [
+        expected_bins = [
             "muzaiten", "muzaiten-desktop", "muzaiten-import", "muzaiten-runtime"]
+        if WITH_UMBER:
+            expected_bins.append("muzaiten-umber")
+        assert sorted(path.name for path in cls.bin.iterdir()) == sorted(expected_bins)
 
     @classmethod
     def tearDownClass(cls):
@@ -84,6 +91,12 @@ class CliVersionTest(unittest.TestCase):
                          (0, f"muzaiten-runtime {version}\n", ""))
         self.assertEqual(self.accepted(), 0)
         self.assertEqual(self.entries(), before)
+        if WITH_UMBER:
+            umber = self.run_binary("muzaiten-umber", "--version")
+            self.assertEqual((umber.returncode, umber.stdout, umber.stderr),
+                             (0, f"muzaiten-umber {version}\n", ""))
+            self.assertEqual(self.accepted(), 0)
+            self.assertEqual(self.entries(), before)
 
     def test_ordinary_commands_are_unchanged(self):
         result = self.run_binary("muzaiten", "--help")
