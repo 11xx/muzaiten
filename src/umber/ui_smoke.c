@@ -1401,9 +1401,13 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     int empty_star_cmds = 0;
     for (uint32_t k = 0U; k < uf.count; ++k) {
         const umber_command *cmd = &uf.commands[k];
-        if (cmd->kind == UMBER_IMAGE && cmd->ref == MZT_IMG_STAR_EMPTY &&
+        if (cmd->kind == UMBER_IMAGE &&
             cmd->element >= (uint32_t)ID_ROW_BASE && cmd->element < (uint32_t)(ID_ROW_BASE + 16U)) {
-            empty_star_cmds++;
+            if (cmd->ref == MZT_IMG_STAR_EMPTY) {
+                empty_star_cmds++;
+            } else if (cmd->ref == MZT_IMG_STAR_STRIP_TABLE_BASE) {
+                empty_star_cmds += 5;
+            }
         }
     }
     mzt_ui_set_search_query(ui, "");

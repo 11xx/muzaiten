@@ -74,12 +74,25 @@ typedef enum mzt_icon_slot {
     /* Cover art LRU pool bounds (64..510; 511 reserved for MZT_STUDIO_THUMB_IMAGE_REF) */
     MZT_IMG_COVER_BASE = 64,
     MZT_IMG_COVER_MAX = 510,
+
+    /* Pre-composited 5-star rating strips (11 half-star states 0..10, theme-synced) */
+    MZT_IMG_STAR_STRIP_TABLE_BASE = 512, /* 512..522: step=18, sz=16 */
+    MZT_IMG_STAR_STRIP_MAX = 522,
 } mzt_icon_slot;
 
 enum {
     MZT_COVER_CACHE_SLOTS = 446,
     MZT_COVER_HASH_CAP = 1024,
+    MZT_SIDECAR_MISS_CAP = 1024,
+    MZT_SIDECAR_MISS_MASK = MZT_SIDECAR_MISS_CAP - 1,
 };
+
+typedef struct mzt_sidecar_miss_entry {
+    uint64_t hash;
+    uint32_t len;
+    char sample[64];
+    bool valid;
+} mzt_sidecar_miss_entry;
 
 typedef struct mzt_cover_entry {
     char key[384];
@@ -129,6 +142,7 @@ typedef struct mzt_icon_bank {
     uint64_t lru_clock;
     mzt_cover_entry covers[MZT_COVER_CACHE_SLOTS];
     int16_t cover_hash[MZT_COVER_HASH_CAP];
+    mzt_sidecar_miss_entry sidecar_misses[MZT_SIDECAR_MISS_CAP];
 
     /* Async background PNG decode worker (disabled when sync_decode == true) */
     bool sync_decode;

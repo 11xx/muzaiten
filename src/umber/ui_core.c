@@ -407,12 +407,76 @@ static void ensure_text_cache_core(mzt_ui *ui) {
         fabsf(ui->text_cache_sx - sx) > 0.0005f ||
         fabsf(ui->text_cache_sy - sy) > 0.0005f) {
         memset(ui->text_measure_cache, 0, sizeof(ui->text_measure_cache));
+        memset(ui->text_measure_rr, 0, sizeof(ui->text_measure_rr));
         memset(ui->text_ellipsize_cache, 0, sizeof(ui->text_ellipsize_cache));
+        memset(ui->text_ellipsize_rr, 0, sizeof(ui->text_ellipsize_rr));
         memset(ui->text_wrap_cache, 0, sizeof(ui->text_wrap_cache));
+        memset(ui->text_wrap_rr, 0, sizeof(ui->text_wrap_rr));
+        memset(ui->ascii_adv_cache, 0, sizeof(ui->ascii_adv_cache));
         ui->text_cache_core = ui->measure_core;
         ui->text_cache_sx = sx;
         ui->text_cache_sy = sy;
     }
+}
+
+static mzt_text_measure_entry *text_measure_cache_lookup(mzt_ui *ui, uint64_t h, uint32_t style_id,
+                                                         uint32_t sbits, const char *str, size_t len,
+                                                         uint32_t *out_set) {
+    uint32_t set = (uint32_t)((h ^ ((uint64_t)style_id * UINT64_C(0x9e3779b97f4a7c15)) ^
+                               ((uint64_t)sbits << 17)) & (uint64_t)MZT_TEXT_MEASURE_CACHE_SET_MASK);
+    if (out_set != NULL) *out_set = set;
+    mzt_text_measure_entry *base = &ui->text_measure_cache[set * MZT_TEXT_CACHE_WAYS];
+    for (uint32_t w = 0U; w < MZT_TEXT_CACHE_WAYS; ++w) {
+        mzt_text_measure_entry *e = &base[w];
+        if (e->valid && e->hash == h && e->style_id == style_id &&
+            e->size_bits == sbits && e->len == (uint32_t)len &&
+            text_sample_match(e->sample, str, len)) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+static void text_measure_cache_store(mzt_ui *ui, uint32_t set, uint64_t h, uint32_t style_id,
+                                     uint32_t sbits, const char *str, size_t len, float logical_w) {
+    mzt_text_measure_entry *base = &ui->text_measure_cache[set * MZT_TEXT_CACHE_WAYS];
+    uint32_t victim = (uint32_t)(ui->text_measure_rr[set] & (MZT_TEXT_CACHE_WAYS - 1U));
+    for (uint32_t w = 0U; w < MZT_TEXT_CACHE_WAYS; ++w) {
+        if (!base[w].valid) {
+            victim = w;
+            break;
+        }
+    }
+    ui->text_measure_rr[set] = (uint8_t)((victim + 1U) & (MZT_TEXT_CACHE_WAYS - 1U));
+    mzt_text_measure_entry *e = &base[victim];
+    e->hash = h;
+    e->style_id = style_id;
+    e->size_bits = sbits;
+    e->len = (uint32_t)len;
+    e->width = logical_w;
+    text_sample_fill(e->sample, str, len);
+    e->valid = true;
+}
+
+static const mzt_ascii_adv_table *ensure_ascii_adv_table(mzt_ui *ui, uint32_t style_id,
+                                                         mzt_text_style st, float phys_px,
+                                                         uint32_t sbits) {
+    if (ui == NULL || ui->measure_core == NULL || style_id >= MZT_ASCII_ADV_STYLE_CAP) return NULL;
+    mzt_ascii_adv_table *tbl = &ui->ascii_adv_cache[style_id];
+    if (tbl->valid && tbl->size_bits == sbits) return tbl;
+    static const char k_ell[4] = "\xe2\x80\xa6";
+    umber_extent ell = umber_measure(ui->measure_core, k_ell, 3U, phys_px, st.weight, st.family, 0.0f, NULL, 0U);
+    if (ell.width <= 0.0f) return NULL;
+    tbl->ellipsis_w = ell.width;
+    for (uint32_t i = 0U; i < 95U; ++i) {
+        char ch = (char)(32U + i);
+        umber_extent ce = umber_measure(ui->measure_core, &ch, 1U, phys_px, st.weight, st.family, 0.0f, NULL, 0U);
+        tbl->adv[i] = ce.width > 0.0f ? ce.width : 0.0f;
+    }
+    tbl->adv[95] = 0.0f;
+    tbl->size_bits = sbits;
+    tbl->valid = true;
+    return tbl;
 }
 
 static float mzt_measure_text_w_exact(mzt_ui *ui, const char *str, size_t len, uint32_t style_id) {
@@ -427,37 +491,35 @@ static float mzt_measure_text_w_exact(mzt_ui *ui, const char *str, size_t len, u
     float phys_px = ush_snap_font_px(st.size, sy);
     uint64_t h = ui_fnv1a64_bytes(str, len);
     uint32_t sbits = float_to_u32_bits(phys_px);
-    uint32_t idx = (uint32_t)((h ^ ((uint64_t)style_id * UINT64_C(0x9e3779b97f4a7c15)) ^
-                               ((uint64_t)sbits << 17)) & (uint64_t)MZT_TEXT_MEASURE_CACHE_MASK);
-    mzt_text_measure_entry *e = &ui->text_measure_cache[idx];
-    if (e->valid && e->hash == h && e->style_id == style_id &&
-        e->size_bits == sbits && e->len == (uint32_t)len &&
-        text_sample_match(e->sample, str, len)) {
+    uint32_t set = 0U;
+    mzt_text_measure_entry *e = text_measure_cache_lookup(ui, h, style_id, sbits, str, len, &set);
+    if (e != NULL) {
         return e->width;
     }
     umber_extent ext = umber_measure(ui->measure_core, str, (uint32_t)len,
                                      phys_px, st.weight, st.family, 0.0f, NULL, 0U);
     float logical_w = ext.width / sx;
-    e->hash = h;
-    e->style_id = style_id;
-    e->size_bits = sbits;
-    e->len = (uint32_t)len;
-    e->width = logical_w;
-    text_sample_fill(e->sample, str, len);
-    e->valid = true;
+    text_measure_cache_store(ui, set, h, style_id, sbits, str, len, logical_w);
     return logical_w;
 }
 
-static const char *mzt_arena_copy_bytes(mzt_ui *ui, const char *src, size_t len) {
-    if (ui == NULL || src == NULL || len == 0U) return "";
+static const char *mzt_arena_copy_bytes_len(mzt_ui *ui, const char *src, size_t len, uint32_t *out_len) {
+    if (ui == NULL || src == NULL || len == 0U) {
+        if (out_len != NULL) *out_len = 0U;
+        return "";
+    }
     if (ui->text_used + len + 1U > TEXT_ARENA_CAP) {
-        if (ui->text_used + 2U >= TEXT_ARENA_CAP) return "";
+        if (ui->text_used + 2U >= TEXT_ARENA_CAP) {
+            if (out_len != NULL) *out_len = 0U;
+            return "";
+        }
         len = TEXT_ARENA_CAP - ui->text_used - 1U;
     }
     char *dst = ui->text_arena + ui->text_used;
     memcpy(dst, src, len);
     dst[len] = '\0';
     ui->text_used += len + 1U;
+    if (out_len != NULL) *out_len = (uint32_t)len;
     return dst;
 }
 
@@ -468,8 +530,7 @@ static const char *mzt_arena_ellipsize_ex(mzt_ui *ui, const char *src, size_t sl
     if (out_w != NULL) *out_w = 0.0f;
     if (src == NULL || slen == 0U) return "";
     if (max_w <= 4.0f || ui->measure_core == NULL) {
-        const char *cp = mzt_arena_copy_bytes(ui, src, slen);
-        if (out_len != NULL) *out_len = (uint32_t)strlen(cp);
+        const char *cp = mzt_arena_copy_bytes_len(ui, src, slen, out_len);
         if (out_w != NULL) *out_w = mzt_measure_text_w_exact(ui, src, slen, style_id);
         return cp;
     }
@@ -481,56 +542,167 @@ static const char *mzt_arena_ellipsize_ex(mzt_ui *ui, const char *src, size_t sl
     float phys_px = ush_snap_font_px(st.size, sy);
     uint64_t h = ui_fnv1a64_bytes(src, slen);
     uint32_t sbits = float_to_u32_bits(phys_px);
-    int32_t max_w_px = (int32_t)floorf(max_w * sx);
+    float max_px = max_w * sx;
+    int32_t max_w_px = (int32_t)floorf(max_px);
 
-    /* 1. Check measure cache first (90%+ of visible strings fit without ellipsizing). */
-    uint32_t midx = (uint32_t)((h ^ ((uint64_t)style_id * UINT64_C(0x9e3779b97f4a7c15)) ^
-                                ((uint64_t)sbits << 17)) & (uint64_t)MZT_TEXT_MEASURE_CACHE_MASK);
-    mzt_text_measure_entry *me = &ui->text_measure_cache[midx];
-    bool measure_hit = (me->valid && me->hash == h && me->style_id == style_id &&
-                        me->size_bits == sbits && me->len == (uint32_t)slen &&
-                        text_sample_match(me->sample, src, slen));
-    if (measure_hit && me->width <= max_w - 0.5f) {
-        const char *cp = mzt_arena_copy_bytes(ui, src, slen);
-        if (out_len != NULL) *out_len = (uint32_t)strlen(cp);
+    /* 1. Check 4-way measure cache first (90%+ of visible strings fit without ellipsizing). */
+    uint32_t mset = 0U;
+    mzt_text_measure_entry *me = text_measure_cache_lookup(ui, h, style_id, sbits, src, slen, &mset);
+    if (me != NULL && me->width <= max_w) {
+        const char *cp = mzt_arena_copy_bytes_len(ui, src, slen, out_len);
         if (out_w != NULL) *out_w = me->width;
         return cp;
     }
 
-    /* 2. Check ellipsize cache (single shared hash for warm clipped strings). */
-    uint32_t eidx = (uint32_t)((h ^ ((uint64_t)style_id * UINT64_C(0x9e3779b97f4a7c15)) ^
+    /* 2. Check 4-way ellipsize cache for warm clipped strings. */
+    uint32_t eset = (uint32_t)((h ^ ((uint64_t)style_id * UINT64_C(0x9e3779b97f4a7c15)) ^
                                 ((uint64_t)(uint32_t)max_w_px * UINT64_C(0xbf58476d1ce4e5b9)) ^
-                                ((uint64_t)sbits << 13)) & (uint64_t)MZT_TEXT_ELLIPSIZE_CACHE_MASK);
-    mzt_text_ellipsize_entry *ee = &ui->text_ellipsize_cache[eidx];
-    if (ee->valid && ee->hash == h && ee->style_id == style_id &&
-        ee->size_bits == sbits && ee->max_w_px == max_w_px &&
-        ee->src_len == (uint32_t)slen && text_sample_match(ee->sample, src, slen)) {
-        const char *cp = mzt_arena_copy_bytes(ui, ee->out_text, (size_t)ee->out_len);
-        if (out_len != NULL) *out_len = (uint32_t)strlen(cp);
-        if (out_w != NULL) *out_w = ee->out_width;
-        return cp;
+                                ((uint64_t)sbits << 13)) & (uint64_t)MZT_TEXT_ELLIPSIZE_CACHE_SET_MASK);
+    mzt_text_ellipsize_entry *ebase = &ui->text_ellipsize_cache[eset * MZT_TEXT_CACHE_WAYS];
+    for (uint32_t w = 0U; w < MZT_TEXT_CACHE_WAYS; ++w) {
+        mzt_text_ellipsize_entry *ee = &ebase[w];
+        if (ee->valid && ee->hash == h && ee->style_id == style_id &&
+            ee->size_bits == sbits && ee->max_w_px == max_w_px &&
+            ee->src_len == (uint32_t)slen && text_sample_match(ee->sample, src, slen)) {
+            const char *cp = mzt_arena_copy_bytes_len(ui, ee->out_text, (size_t)ee->out_len, out_len);
+            if (out_w != NULL) *out_w = ee->out_width;
+            return cp;
+        }
     }
 
-    /* 3. Cold string: call umber_ellipsize once (it measures internally before bisecting). */
+    /* 3. Cold string: fast ASCII advance-guided single-shape path, falling back to umber_ellipsize. */
     size_t avail = TEXT_ARENA_CAP - ui->text_used;
     if (avail < 16U) return "";
     char *dst = ui->text_arena + ui->text_used;
+
+    bool all_ascii = (slen + 4U < avail);
+    for (size_t i = 0U; all_ascii && i < slen; ++i) {
+        unsigned char ch = (unsigned char)src[i];
+        if (ch < 32U || ch > 126U) all_ascii = false;
+    }
+
+    if (all_ascii) {
+        const mzt_ascii_adv_table *adv = ensure_ascii_adv_table(ui, style_id, st, phys_px, sbits);
+        if (adv != NULL && max_px >= adv->ellipsis_w) {
+            float est_px = 0.0f;
+            float budget_px = max_px - adv->ellipsis_w;
+            size_t est_cut = 0U;
+            bool cut_found = false;
+            for (size_t i = 0U; i < slen; ++i) {
+                float cw = adv->adv[(unsigned char)src[i] - 32U];
+                if (!cut_found) {
+                    if (est_px + cw <= budget_px) {
+                        est_cut = i + 1U;
+                    } else {
+                        cut_found = true;
+                    }
+                }
+                est_px += cw;
+            }
+
+            if (est_px <= max_px + 4.0f) {
+                umber_extent full_ext = umber_measure(ui->measure_core, src, (uint32_t)slen,
+                                                      phys_px, st.weight, st.family, 0.0f, NULL, 0U);
+                if (full_ext.width <= max_px) {
+                    float lw = full_ext.width / sx;
+                    text_measure_cache_store(ui, mset, h, style_id, sbits, src, slen, lw);
+                    const char *cp = mzt_arena_copy_bytes_len(ui, src, slen, out_len);
+                    if (out_w != NULL) *out_w = lw;
+                    return cp;
+                }
+            }
+
+            static const char k_ell[3] = {'\xe2', '\x80', '\xa6'};
+            size_t cut = est_cut < slen ? est_cut : (slen > 0U ? slen - 1U : 0U);
+            if (cut > 0U) memcpy(dst, src, cut);
+            memcpy(dst + cut, k_ell, 3U);
+            dst[cut + 3U] = '\0';
+            umber_extent ext = umber_measure(ui->measure_core, dst, (uint32_t)(cut + 3U),
+                                             phys_px, st.weight, st.family, 0.0f, NULL, 0U);
+            if (ext.width > max_px) {
+                while (cut > 0U && ext.width > max_px) {
+                    cut--;
+                    memcpy(dst + cut, k_ell, 3U);
+                    dst[cut + 3U] = '\0';
+                    ext = umber_measure(ui->measure_core, dst, (uint32_t)(cut + 3U),
+                                        phys_px, st.weight, st.family, 0.0f, NULL, 0U);
+                }
+            } else {
+                while (cut < slen) {
+                    float next_cw = adv->adv[(unsigned char)src[cut] - 32U];
+                    if (ext.width + next_cw * 0.65f > max_px) break;
+                    size_t ncut = cut + 1U;
+                    if (ncut == slen) {
+                        umber_extent full_ext = umber_measure(ui->measure_core, src, (uint32_t)slen,
+                                                              phys_px, st.weight, st.family, 0.0f, NULL, 0U);
+                        if (full_ext.width <= max_px) {
+                            float lw = full_ext.width / sx;
+                            text_measure_cache_store(ui, mset, h, style_id, sbits, src, slen, lw);
+                            const char *cp = mzt_arena_copy_bytes_len(ui, src, slen, out_len);
+                            if (out_w != NULL) *out_w = lw;
+                            return cp;
+                        }
+                        break;
+                    }
+                    dst[cut] = src[cut];
+                    memcpy(dst + ncut, k_ell, 3U);
+                    dst[ncut + 3U] = '\0';
+                    umber_extent next_ext = umber_measure(ui->measure_core, dst, (uint32_t)(ncut + 3U),
+                                                          phys_px, st.weight, st.family, 0.0f, NULL, 0U);
+                    if (next_ext.width <= max_px) {
+                        cut = ncut;
+                        ext = next_ext;
+                    } else {
+                        memcpy(dst + cut, k_ell, 3U);
+                        dst[cut + 3U] = '\0';
+                        break;
+                    }
+                }
+            }
+
+            size_t len = cut + 3U;
+            ui->text_used += len + 1U;
+            float ell_w = ext.width / sx;
+            if (len < sizeof(ebase[0].out_text)) {
+                uint32_t victim = (uint32_t)(ui->text_ellipsize_rr[eset] & (MZT_TEXT_CACHE_WAYS - 1U));
+                for (uint32_t w = 0U; w < MZT_TEXT_CACHE_WAYS; ++w) {
+                    if (!ebase[w].valid) { victim = w; break; }
+                }
+                ui->text_ellipsize_rr[eset] = (uint8_t)((victim + 1U) & (MZT_TEXT_CACHE_WAYS - 1U));
+                mzt_text_ellipsize_entry *ee = &ebase[victim];
+                ee->hash = h;
+                ee->style_id = style_id;
+                ee->size_bits = sbits;
+                ee->max_w_px = max_w_px;
+                ee->src_len = (uint32_t)slen;
+                ee->out_len = (uint32_t)len;
+                ee->out_width = ell_w;
+                text_sample_fill(ee->sample, src, slen);
+                memcpy(ee->out_text, dst, len + 1U);
+                ee->valid = true;
+            }
+            if (out_len != NULL) *out_len = (uint32_t)len;
+            if (out_w != NULL) *out_w = ell_w;
+            return dst;
+        }
+    }
+
     umber_extent ell_ext = {0};
     if (umber_ellipsize(ui->measure_core, src, (uint32_t)slen, phys_px, st.weight, st.family,
-                        max_w * sx, UMBER_ELLIPSIZE_END, dst, avail, &ell_ext)) {
+                        max_px, UMBER_ELLIPSIZE_END, dst, avail, &ell_ext)) {
         size_t len = strlen(dst);
         ui->text_used += len + 1U;
         float ell_w = ell_ext.width / sx;
         bool unchanged = (len == slen && memcmp(dst, src, slen) == 0);
         if (unchanged) {
-            me->hash = h;
-            me->style_id = style_id;
-            me->size_bits = sbits;
-            me->len = (uint32_t)slen;
-            me->width = ell_w;
-            text_sample_fill(me->sample, src, slen);
-            me->valid = true;
-        } else if (len < sizeof(ee->out_text)) {
+            text_measure_cache_store(ui, mset, h, style_id, sbits, src, slen, ell_w);
+        } else if (len < sizeof(ebase[0].out_text)) {
+            uint32_t victim = (uint32_t)(ui->text_ellipsize_rr[eset] & (MZT_TEXT_CACHE_WAYS - 1U));
+            for (uint32_t w = 0U; w < MZT_TEXT_CACHE_WAYS; ++w) {
+                if (!ebase[w].valid) { victim = w; break; }
+            }
+            ui->text_ellipsize_rr[eset] = (uint8_t)((victim + 1U) & (MZT_TEXT_CACHE_WAYS - 1U));
+            mzt_text_ellipsize_entry *ee = &ebase[victim];
             ee->hash = h;
             ee->style_id = style_id;
             ee->size_bits = sbits;
@@ -546,9 +718,8 @@ static const char *mzt_arena_ellipsize_ex(mzt_ui *ui, const char *src, size_t sl
         if (out_w != NULL) *out_w = ell_w;
         return dst;
     }
-    const char *cp = mzt_arena_copy_bytes(ui, src, slen);
-    if (out_len != NULL) *out_len = (uint32_t)strlen(cp);
-    if (out_w != NULL) *out_w = measure_hit ? me->width : mzt_measure_text_w_exact(ui, src, slen, style_id);
+    const char *cp = mzt_arena_copy_bytes_len(ui, src, slen, out_len);
+    if (out_w != NULL) *out_w = (me != NULL) ? me->width : mzt_measure_text_w_exact(ui, src, slen, style_id);
     return cp;
 }
 
@@ -716,9 +887,11 @@ void mzt_emit_image_xywh(mzt_ui *ui, uint32_t elem, uint32_t slot,
     float sx = ui_sx(ui);
     float sy = ui_sy(ui);
     float s = fminf(sx, sy);
-    bool is_ui_icon = (slot >= 1U && slot <= (uint32_t)MZT_IMG_ALERT &&
-                       slot != (uint32_t)MZT_IMG_ALBUM_FALLBACK_LIGHT &&
-                       slot != (uint32_t)MZT_IMG_ALBUM_FALLBACK_DARK);
+    bool is_ui_icon = ((slot >= 1U && slot <= (uint32_t)MZT_IMG_ALERT &&
+                        slot != (uint32_t)MZT_IMG_ALBUM_FALLBACK_LIGHT &&
+                        slot != (uint32_t)MZT_IMG_ALBUM_FALLBACK_DARK) ||
+                       (slot >= (uint32_t)MZT_IMG_STAR_STRIP_TABLE_BASE &&
+                        slot <= (uint32_t)MZT_IMG_STAR_STRIP_MAX));
     umber_command c;
     memset(&c, 0, sizeof(c));
     c.kind = UMBER_IMAGE;
@@ -1329,6 +1502,27 @@ void mzt_emit_stars_row(mzt_ui *ui, uint32_t elem, float x, float cy,
     float top_y = cy - star_draw_sz * 0.5f;
     float pad_x = (star_step > star_draw_sz) ? (star_step - star_draw_sz) * 0.5f : 0.0f;
 
+    /* Fast path: emit 1 pre-composited 5-star strip image instead of 5 separate star commands. */
+    if (!on_accent_sel && elem != (uint32_t)ID_PB_RATING_STRIP && ui->icon_bank.theme_uploaded) {
+        float sx_scale = ui_sx(ui);
+        float sy_scale = ui_sy(ui);
+        if (fabsf(sx_scale - sy_scale) < 0.01f &&
+            fabsf(star_step - 18.0f) < 0.01f && fabsf(star_draw_sz - 16.0f) < 0.01f) {
+            int hs = 0;
+            if (rating0to100 >= 10) {
+                hs = rating0to100 / 10;
+                if (hs > 10) hs = 10;
+            }
+            int step_px = mzt_icon_phys_px(star_step, sx_scale);
+            int sz_px = mzt_icon_phys_px(star_draw_sz, sx_scale);
+            float strip_w_logical = (float)(4 * step_px + sz_px) / sx_scale;
+            mzt_emit_image_xywh(ui, elem, (uint32_t)MZT_IMG_STAR_STRIP_TABLE_BASE + (uint32_t)hs,
+                                x + pad_x, top_y, strip_w_logical, star_draw_sz,
+                                0.0f, MZT_RGBA(255, 255, 255, 255), clip);
+            return;
+        }
+    }
+
     for (int s = 0; s < 5; ++s) {
         float sx = x + (float)s * star_step + pad_x;
         int full_thresh = (s + 1) * 20;
@@ -1369,25 +1563,25 @@ bool mzt_wrap_two_lines(mzt_ui *ui, const char *src, size_t slen, float max_w,
     uint32_t sbits = float_to_u32_bits(phys_px);
     int32_t max_w_px = (int32_t)floorf(max_w * sx);
 
-    uint32_t midx = (uint32_t)((h ^ ((uint64_t)style_id * UINT64_C(0x9e3779b97f4a7c15)) ^
-                                ((uint64_t)sbits << 17)) & (uint64_t)MZT_TEXT_MEASURE_CACHE_MASK);
-    mzt_text_measure_entry *me = &ui->text_measure_cache[midx];
-    if (me->valid && me->hash == h && me->style_id == style_id &&
-        me->size_bits == sbits && me->len == (uint32_t)slen &&
-        text_sample_match(me->sample, src, slen) && me->width <= max_w - 0.5f) {
+    uint32_t mset = 0U;
+    mzt_text_measure_entry *me = text_measure_cache_lookup(ui, h, style_id, sbits, src, slen, &mset);
+    if (me != NULL && me->width <= max_w) {
         return false;
     }
 
-    uint32_t widx = (uint32_t)((h ^ ((uint64_t)style_id * UINT64_C(0x9e3779b97f4a7c15)) ^
+    uint32_t wset = (uint32_t)((h ^ ((uint64_t)style_id * UINT64_C(0x9e3779b97f4a7c15)) ^
                                 ((uint64_t)(uint32_t)max_w_px * UINT64_C(0xbf58476d1ce4e5b9)) ^
-                                ((uint64_t)sbits << 11)) & (uint64_t)MZT_TEXT_WRAP_CACHE_MASK);
-    mzt_text_wrap_entry *we = &ui->text_wrap_cache[widx];
-    if (we->valid && we->hash == h && we->style_id == style_id &&
-        we->size_bits == sbits && we->max_w_px == max_w_px &&
-        we->src_len == (uint32_t)slen && text_sample_match(we->sample, src, slen)) {
-        if (out_l1_len != NULL) *out_l1_len = (size_t)we->l1_len;
-        if (out_l2_off != NULL) *out_l2_off = (size_t)we->l2_off;
-        return we->l2_off < we->src_len;
+                                ((uint64_t)sbits << 11)) & (uint64_t)MZT_TEXT_WRAP_CACHE_SET_MASK);
+    mzt_text_wrap_entry *wbase = &ui->text_wrap_cache[wset * MZT_TEXT_CACHE_WAYS];
+    for (uint32_t w = 0U; w < MZT_TEXT_CACHE_WAYS; ++w) {
+        mzt_text_wrap_entry *we = &wbase[w];
+        if (we->valid && we->hash == h && we->style_id == style_id &&
+            we->size_bits == sbits && we->max_w_px == max_w_px &&
+            we->src_len == (uint32_t)slen && text_sample_match(we->sample, src, slen)) {
+            if (out_l1_len != NULL) *out_l1_len = (size_t)we->l1_len;
+            if (out_l2_off != NULL) *out_l2_off = (size_t)we->l2_off;
+            return we->l2_off < we->src_len;
+        }
     }
 
     uint32_t brk = 0U;
@@ -1398,13 +1592,7 @@ bool mzt_wrap_two_lines(mzt_ui *ui, const char *src, size_t slen, float max_w,
     if (ext.breaks == 0U || brk == 0U || brk >= (uint32_t)slen) {
         float logical_w = ext.width / sx;
         if (logical_w <= max_w) {
-            me->hash = h;
-            me->style_id = style_id;
-            me->size_bits = sbits;
-            me->len = (uint32_t)slen;
-            me->width = logical_w;
-            text_sample_fill(me->sample, src, slen);
-            me->valid = true;
+            text_measure_cache_store(ui, mset, h, style_id, sbits, src, slen, logical_w);
         }
     } else {
         l1_len = brk;
@@ -1417,6 +1605,12 @@ bool mzt_wrap_two_lines(mzt_ui *ui, const char *src, size_t slen, float max_w,
         }
     }
 
+    uint32_t victim = (uint32_t)(ui->text_wrap_rr[wset] & (MZT_TEXT_CACHE_WAYS - 1U));
+    for (uint32_t w = 0U; w < MZT_TEXT_CACHE_WAYS; ++w) {
+        if (!wbase[w].valid) { victim = w; break; }
+    }
+    ui->text_wrap_rr[wset] = (uint8_t)((victim + 1U) & (MZT_TEXT_CACHE_WAYS - 1U));
+    mzt_text_wrap_entry *we = &wbase[victim];
     we->hash = h;
     we->style_id = style_id;
     we->size_bits = sbits;
@@ -5464,6 +5658,7 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
     }
 
     m->artist_list_h = 400.0f;
+    ui->gishur_scroll_cache.valid = false;
     m->album_w = 560.0f;
     m->album_h = 280.0f;
     m->table_w = 640.0f;

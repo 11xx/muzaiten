@@ -474,7 +474,7 @@ typedef struct vk_async_state {
 } vk_async_state;
 
 enum {
-    MZT_RENDERER_MAX_IMAGES = 512,
+    MZT_RENDERER_MAX_IMAGES = 544,
 };
 
 typedef struct mzt_renderer_image {
@@ -1411,7 +1411,10 @@ void mzt_renderer_destroy(mzt_renderer *r) {
 }
 
 umber *mzt_renderer_measure_core(mzt_renderer *r) {
-    return r != NULL ? r->measure_core : NULL;
+    if (r == NULL) return NULL;
+    if (r->host != NULL) return r->measure_core;
+    if (r->vk_active && r->vk_core != NULL) return r->vk_core;
+    return r->measure_core;
 }
 
 bool mzt_renderer_text_hit(mzt_renderer *r, const char *text, uint32_t length, float size,

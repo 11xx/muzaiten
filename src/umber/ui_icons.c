@@ -407,6 +407,109 @@ static void raster_star_half_colored(mzt_renderer *r, uint32_t slot, int sz, uin
     free(rgba);
 }
 
+static void raster_star_strips(mzt_renderer *r, uint32_t base_slot, int step_px, int sz,
+                               uint32_t fill_col, uint32_t empty_col) {
+    if (r == NULL || sz <= 0 || step_px < sz) return;
+    int strip_w = 4 * step_px + sz;
+    size_t tile_bytes = (size_t)sz * (size_t)sz * 4U;
+    uint8_t *t_full = (uint8_t *)calloc(1U, tile_bytes);
+    uint8_t *t_half = (uint8_t *)calloc(1U, tile_bytes);
+    uint8_t *t_empty = (uint8_t *)calloc(1U, tile_bytes);
+    uint8_t *strip = (uint8_t *)calloc((size_t)strip_w * (size_t)sz, 4U);
+    if (t_full == NULL || t_half == NULL || t_empty == NULL || strip == NULL) {
+        free(strip);
+        free(t_empty);
+        free(t_half);
+        free(t_full);
+        return;
+    }
+
+    float fc[4], ec[4];
+    unpack_u32(fill_col, fc);
+    unpack_u32(empty_col, ec);
+    uint8_t fr = f_to_u8(fc[0]), fg = f_to_u8(fc[1]), fb = f_to_u8(fc[2]);
+    uint8_t er = f_to_u8(ec[0]), eg = f_to_u8(ec[1]), eb = f_to_u8(ec[2]);
+
+    float vx[10], vy[10];
+    float half = (float)sz * 0.5f;
+    float outer_r = (float)sz * 0.485f;
+    make_star_verts(half, half, outer_r, vx, vy);
+    static const float off[2] = {0.25f, 0.75f};
+
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            float pr = 0.0f, pg = 0.0f, pb = 0.0f, pa = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float px = (float)x + off[sx];
+                    float py = (float)y + off[sy];
+                    float d = sd_polygon(px, py, vx, vy, 10);
+                    float c = clampf(0.5f - d, 0.0f, 1.0f);
+                    cov += c;
+                    if (c > 0.0f) {
+                        const float *sc = (px < half) ? fc : ec;
+                        float a = sc[3] * c;
+                        pr += sc[0] * a;
+                        pg += sc[1] * a;
+                        pb += sc[2] * a;
+                        pa += a;
+                    }
+                }
+            }
+            cov *= 0.25f;
+            pa *= 0.25f;
+            int idx = (y * sz + x) * 4;
+
+            uint8_t ca = f_to_u8(cov);
+            float qcov = (float)ca / 255.0f;
+
+            t_full[idx + 0] = fr;
+            t_full[idx + 1] = fg;
+            t_full[idx + 2] = fb;
+            t_full[idx + 3] = f_to_u8(qcov * fc[3]);
+
+            t_empty[idx + 0] = er;
+            t_empty[idx + 1] = eg;
+            t_empty[idx + 2] = eb;
+            t_empty[idx + 3] = f_to_u8(qcov * ec[3]);
+
+            if (pa > 1e-5f) {
+                t_half[idx + 0] = f_to_u8((pr * 0.25f) / pa);
+                t_half[idx + 1] = f_to_u8((pg * 0.25f) / pa);
+                t_half[idx + 2] = f_to_u8((pb * 0.25f) / pa);
+                t_half[idx + 3] = f_to_u8(pa);
+            } else {
+                const float *bc = ((float)x + 0.5f < half) ? fc : ec;
+                t_half[idx + 0] = f_to_u8(bc[0]);
+                t_half[idx + 1] = f_to_u8(bc[1]);
+                t_half[idx + 2] = f_to_u8(bc[2]);
+                t_half[idx + 3] = 0U;
+            }
+        }
+    }
+
+    for (int hs = 0; hs <= 10; ++hs) {
+        memset(strip, 0, (size_t)strip_w * (size_t)sz * 4U);
+        for (int s = 0; s < 5; ++s) {
+            const uint8_t *src = (hs >= (s + 1) * 2) ? t_full
+                               : ((hs >= s * 2 + 1) ? t_half : t_empty);
+            int x0 = s * step_px;
+            for (int y = 0; y < sz; ++y) {
+                memcpy(strip + ((size_t)y * (size_t)strip_w + (size_t)x0) * 4U,
+                       src + (size_t)y * (size_t)sz * 4U,
+                       (size_t)sz * 4U);
+            }
+        }
+        (void)mzt_renderer_set_image(r, base_slot + (uint32_t)hs, strip_w, sz, strip);
+    }
+
+    free(strip);
+    free(t_empty);
+    free(t_half);
+    free(t_full);
+}
+
 static void raster_heart(mzt_renderer *r, uint32_t slot, int sz, bool filled) {
     if (sz <= 0) return;
     float *buf = (float *)calloc((size_t)sz * (size_t)sz, sizeof(*buf));
@@ -1615,16 +1718,74 @@ static bool find_sidecar_png(const char *audio_path, char out_path[PATH_MAX]) {
     size_t dlen = (size_t)(slash - audio_path);
     if (dlen + 20U >= PATH_MAX) return false;
 
+    /* Check directory existence once before probing 6 candidate cover filenames. */
+    memcpy(out_path, audio_path, dlen);
+    out_path[dlen] = '\0';
+    if (access(out_path, X_OK) != 0) return false;
+
     static const char *const names[] = {
         "cover.png", "folder.png", "front.png", "album.png", "Cover.png", "Folder.png",
     };
     for (size_t i = 0U; i < sizeof(names) / sizeof(names[0]); ++i) {
-        int n = snprintf(out_path, PATH_MAX, "%.*s/%s", (int)dlen, audio_path, names[i]);
-        if (n > 0 && n < PATH_MAX && access(out_path, R_OK) == 0) {
+        size_t nlen = strlen(names[i]);
+        out_path[dlen] = '/';
+        memcpy(out_path + dlen + 1U, names[i], nlen + 1U);
+        if (access(out_path, R_OK) == 0) {
             return true;
         }
     }
     return false;
+}
+
+static uint64_t icon_fnv1a64_bytes(const char *s, size_t len) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    if (s == NULL) return h;
+    for (size_t i = 0U; i < len; ++i) {
+        h ^= (uint64_t)(unsigned char)s[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static bool sidecar_miss_sample_match(const char sample[64], const char *s, size_t len) {
+    if (len <= 64U) return len == 0U || memcmp(sample, s, len) == 0;
+    return memcmp(sample, s, 48U) == 0 && memcmp(sample + 48U, s + (len - 16U), 16U) == 0;
+}
+
+static void sidecar_miss_sample_fill(char sample[64], const char *s, size_t len) {
+    if (len <= 64U) {
+        if (len > 0U) memcpy(sample, s, len);
+    } else {
+        memcpy(sample, s, 48U);
+        memcpy(sample + 48U, s + (len - 16U), 16U);
+    }
+}
+
+static bool sidecar_miss_lookup(const mzt_icon_bank *bank, const char *dir, size_t dlen) {
+    if (bank == NULL || dir == NULL || dlen == 0U) return false;
+    uint64_t h = icon_fnv1a64_bytes(dir, dlen);
+    uint32_t base = (uint32_t)(h & (uint64_t)(MZT_SIDECAR_MISS_MASK & ~1U));
+    for (uint32_t w = 0U; w < 2U; ++w) {
+        const mzt_sidecar_miss_entry *e = &bank->sidecar_misses[base + w];
+        if (e->valid && e->hash == h && e->len == (uint32_t)dlen &&
+            sidecar_miss_sample_match(e->sample, dir, dlen)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void sidecar_miss_record(mzt_icon_bank *bank, const char *dir, size_t dlen) {
+    if (bank == NULL || dir == NULL || dlen == 0U) return;
+    uint64_t h = icon_fnv1a64_bytes(dir, dlen);
+    uint32_t base = (uint32_t)(h & (uint64_t)(MZT_SIDECAR_MISS_MASK & ~1U));
+    uint32_t w = !bank->sidecar_misses[base].valid ? 0U
+               : (!bank->sidecar_misses[base + 1U].valid ? 1U : (uint32_t)(bank->lru_clock & 1ULL));
+    mzt_sidecar_miss_entry *e = &bank->sidecar_misses[base + w];
+    e->hash = h;
+    e->len = (uint32_t)dlen;
+    sidecar_miss_sample_fill(e->sample, dir, dlen);
+    e->valid = true;
 }
 
 /* ==================== O(1) Cover Hash & Async Decode Worker ==================== */
@@ -2087,6 +2248,9 @@ void mzt_icon_bank_sync(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *t
 
     if (scale_changed || !bank->theme_uploaded || bank->uploaded_theme != th->id) {
         raster_star_half_colored(r, MZT_IMG_STAR_HALF, star_sz, th->star_filled, th->star_empty);
+        raster_star_strips(r, MZT_IMG_STAR_STRIP_TABLE_BASE,
+                           mzt_icon_phys_px(18.0f, scale), star_sz,
+                           th->star_filled, th->star_empty);
         raster_play_overlay(r, MZT_IMG_PLAY_OVERLAY, play_ov_sz, th->accent);
         bank->uploaded_theme = th->id;
         bank->theme_uploaded = true;
@@ -2112,13 +2276,20 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
 
     const char *key = audio_path;
     (void)album_key;
+    size_t key_len = strlen(key);
+    bool key_is_png = (key_len > 4U && strcmp(key + key_len - 4U, ".png") == 0);
+    const char *slash = strrchr(key, '/');
+    size_t dir_len = (slash != NULL && slash > key) ? (size_t)(slash - key) : key_len;
+    if (!key_is_png && slash != NULL && slash > key && sidecar_miss_lookup(bank, key, dir_len)) {
+        return fallback;
+    }
+
     int bucket = mzt_cover_bucket_px(target_phys_px);
 
     /* Check O(1) LRU cache by (bucket, audio directory/path). */
     char dir_key[384];
-    const char *slash = strrchr(key, '/');
     if (slash != NULL && slash > key) {
-        int dlen = (int)(slash - key);
+        int dlen = (int)dir_len;
         int pfx = snprintf(dir_key, sizeof(dir_key), "dir:%d:", bucket);
         if (pfx > 0 && (size_t)pfx < sizeof(dir_key)) {
             size_t avail = sizeof(dir_key) - (size_t)pfx - 1U;
@@ -2151,21 +2322,8 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
 
     char png_path[PATH_MAX];
     if (!find_sidecar_png(audio_path, png_path)) {
-        /* Sidecar miss: never evict a real loaded cover texture slot; only record miss if a free/miss slot exists. */
-        int miss_target = cover_pick_lru_slot(bank, false);
-        if (miss_target >= 0) {
-            bool replaced = bank->covers[miss_target].occupied;
-            mzt_cover_entry *e = &bank->covers[miss_target];
-            memset(e, 0, sizeof(*e));
-            snprintf(e->key, sizeof(e->key), "%s", dir_key);
-            e->last_used = bank->lru_clock;
-            e->occupied = true;
-            e->slot = 0U;
-            e->avg_r = def_r;
-            e->avg_g = def_g;
-            e->avg_b = def_b;
-            if (replaced) cover_hash_rebuild(bank);
-            else cover_hash_insert(bank, miss_target);
+        if (!key_is_png && slash != NULL && slash > key) {
+            sidecar_miss_record(bank, key, dir_len);
         }
         return fallback;
     }
@@ -2213,6 +2371,7 @@ uint32_t mzt_icon_bank_resolve_cover(mzt_icon_bank *bank, mzt_renderer *r, const
 
 void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path) {
     if (bank == NULL) return;
+    memset(bank->sidecar_misses, 0, sizeof(bank->sidecar_misses));
     bool all = (png_path == NULL || png_path[0] == '\0');
     const char *match_path = all ? NULL : png_path;
     bool need_hash_rebuild = false;

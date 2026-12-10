@@ -850,15 +850,27 @@ typedef struct mzt_file_entry {
 } mzt_file_entry;
 
 enum {
-    MZT_TEXT_MEASURE_CACHE_SIZE = 2048,
-    MZT_TEXT_MEASURE_CACHE_MASK = MZT_TEXT_MEASURE_CACHE_SIZE - 1,
-    MZT_TEXT_ELLIPSIZE_CACHE_SIZE = 2048,
-    MZT_TEXT_ELLIPSIZE_CACHE_MASK = MZT_TEXT_ELLIPSIZE_CACHE_SIZE - 1,
-    MZT_TEXT_WRAP_CACHE_SIZE = 512,
-    MZT_TEXT_WRAP_CACHE_MASK = MZT_TEXT_WRAP_CACHE_SIZE - 1,
+    MZT_TEXT_CACHE_WAYS = 4,
+    MZT_TEXT_MEASURE_CACHE_SETS = 1024,
+    MZT_TEXT_MEASURE_CACHE_SET_MASK = MZT_TEXT_MEASURE_CACHE_SETS - 1,
+    MZT_TEXT_MEASURE_CACHE_SIZE = MZT_TEXT_MEASURE_CACHE_SETS * MZT_TEXT_CACHE_WAYS,
+    MZT_TEXT_ELLIPSIZE_CACHE_SETS = 1024,
+    MZT_TEXT_ELLIPSIZE_CACHE_SET_MASK = MZT_TEXT_ELLIPSIZE_CACHE_SETS - 1,
+    MZT_TEXT_ELLIPSIZE_CACHE_SIZE = MZT_TEXT_ELLIPSIZE_CACHE_SETS * MZT_TEXT_CACHE_WAYS,
+    MZT_TEXT_WRAP_CACHE_SETS = 256,
+    MZT_TEXT_WRAP_CACHE_SET_MASK = MZT_TEXT_WRAP_CACHE_SETS - 1,
+    MZT_TEXT_WRAP_CACHE_SIZE = MZT_TEXT_WRAP_CACHE_SETS * MZT_TEXT_CACHE_WAYS,
+    MZT_ASCII_ADV_STYLE_CAP = 16,
     MZT_BOX_LUT_SIZE = 2048,
     MZT_BOX_LUT_MASK = MZT_BOX_LUT_SIZE - 1,
 };
+
+typedef struct mzt_ascii_adv_table {
+    uint32_t size_bits;
+    float ellipsis_w;
+    float adv[96]; /* printable ASCII 0x20..0x7E advances in physical pixels */
+    bool valid;
+} mzt_ascii_adv_table;
 
 typedef struct mzt_text_measure_entry {
     uint64_t hash;
@@ -894,6 +906,40 @@ typedef struct mzt_text_wrap_entry {
     char sample[64];
     bool valid;
 } mzt_text_wrap_entry;
+
+typedef struct mzt_gishur_scroll_cache {
+    bool valid;
+    float vw;
+    float vh;
+    float scale_x;
+    float scale_y;
+    float menu_h;
+    float nav_h;
+    float pb_h;
+    mzt_view view;
+    uint32_t flags;
+    int psb_target;
+    int active_col_count;
+    float col_w[MAX_ACTIVE_COLS];
+    int row_h;
+    uint32_t vis_count;
+    int facet_vis;
+    int facet_row_h;
+    int album_vis_count;
+    int album_cols;
+    int album_rows_max;
+    float tile_w;
+    float tile_h;
+    int expanded_row;
+    int drawer_track_count;
+    float drawer_h;
+    int rs_q_vis;
+    int rs_q_row_h;
+    uint32_t node_count;
+    char active_ext_name[128];
+    char attn_lbl[160];
+    mzt_layout_config layout;
+} mzt_gishur_scroll_cache;
 
 typedef struct mzt_presolve_cache {
     bool valid;
@@ -938,6 +984,7 @@ struct mzt_ui {
     gishur_frame last_gframe;
     bool has_gframe;
     uint64_t env_rev;
+    mzt_gishur_scroll_cache gishur_scroll_cache;
 
     /* Dedicated gishur arena for Modal Sheets + GISHUR_ATTACH_POPOVER */
     unsigned char *sheet_gishur_mem_raw;
@@ -1498,8 +1545,12 @@ struct mzt_ui {
     float text_cache_sx;
     float text_cache_sy;
     mzt_text_measure_entry text_measure_cache[MZT_TEXT_MEASURE_CACHE_SIZE];
+    uint8_t text_measure_rr[MZT_TEXT_MEASURE_CACHE_SETS];
     mzt_text_ellipsize_entry text_ellipsize_cache[MZT_TEXT_ELLIPSIZE_CACHE_SIZE];
+    uint8_t text_ellipsize_rr[MZT_TEXT_ELLIPSIZE_CACHE_SETS];
     mzt_text_wrap_entry text_wrap_cache[MZT_TEXT_WRAP_CACHE_SIZE];
+    uint8_t text_wrap_rr[MZT_TEXT_WRAP_CACHE_SETS];
+    mzt_ascii_adv_table ascii_adv_cache[MZT_ASCII_ADV_STYLE_CAP];
 
     /* Settings & Auth Sheets (P6b + P6c) */
     mzt_sheet active_sheet;

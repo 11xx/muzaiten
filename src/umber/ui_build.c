@@ -3406,6 +3406,35 @@ static bool mzt_ext_hits_push_clipped(mzt_ui *ui, mzt_ext_hit_kind kind, const g
     return mzt_ext_hits_push(ui, kind, &clipped, index, aux);
 }
 
+static void mzt_sort_list_cmds_by_layer(mzt_ui *ui, uint32_t start) {
+    if (ui == NULL || ui->cmd_count <= start + 1U) return;
+    uint32_t n = ui->cmd_count - start;
+    if (n > 2048U) return;
+    umber_command tmp[2048];
+    uint32_t counts[4] = {0U, 0U, 0U, 0U};
+    umber_command *base = ui->cmds + start;
+    for (uint32_t i = 0U; i < n; ++i) {
+        uint16_t k = base[i].kind;
+        uint32_t b = (k == UMBER_FILL) ? 0U
+                   : ((k == UMBER_IMAGE) ? 1U
+                      : ((k == UMBER_BORDER) ? 2U : 3U));
+        counts[b]++;
+    }
+    uint32_t off[4];
+    off[0] = 0U;
+    off[1] = counts[0];
+    off[2] = off[1] + counts[1];
+    off[3] = off[2] + counts[2];
+    for (uint32_t i = 0U; i < n; ++i) {
+        uint16_t k = base[i].kind;
+        uint32_t b = (k == UMBER_FILL) ? 0U
+                   : ((k == UMBER_IMAGE) ? 1U
+                      : ((k == UMBER_BORDER) ? 2U : 3U));
+        tmp[off[b]++] = base[i];
+    }
+    memcpy(base, tmp, (size_t)n * sizeof(*base));
+}
+
 /* ==================== Main Frame Builder ==================== */
 
 bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
@@ -3457,6 +3486,8 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
     mzt_refresh_active_theme(ui);
 
     if (ui->renderer_mut != NULL) {
+        umber *mc = mzt_renderer_measure_core(ui->renderer_mut);
+        if (mc != NULL) ui->measure_core = mc;
         mzt_icon_bank_sync(&ui->icon_bank, ui->renderer_mut, ui->theme);
     }
 
@@ -3842,7 +3873,113 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
     if (body_h < 120.0f) body_h = 120.0f;
 
     const mzt_ext_info *active_ext = live_ext ? mzt_pick_browsable_ext(ipc) : NULL;
+    const char *active_ext_name_cur = (active_ext != NULL && active_ext->name[0] != '\0')
+        ? active_ext->name : "YouTube Music";
+    char nav_attn_lbl_cur[160] = "";
+    if (cfg->show_nav_bar) {
+        (void)mzt_find_attention_extension(ipc, nav_attn_lbl_cur, sizeof(nav_attn_lbl_cur));
+    }
 
+    bool can_scroll_reposition = (ui->view == MZT_VIEW_LIBRARY ||
+                                  ui->view == MZT_VIEW_QUEUE ||
+                                  ui->view == MZT_VIEW_SEARCH);
+    uint32_t gsc_flags = 0U;
+    if (ui->menu_compact_menu) gsc_flags |= (1U << 0);
+    if (show_status_bar) gsc_flags |= (1U << 1);
+    if (ui->psb_open) gsc_flags |= (1U << 2);
+    if (ui->library_music_explorer) gsc_flags |= (1U << 3);
+    if (ui->queue_synced_banner) gsc_flags |= (1U << 4);
+    if (ipc->dynamic_queue_has_more) gsc_flags |= (1U << 5);
+    if (ipc->radio_tuner_active && !ipc->radio_tuner_dismissed) gsc_flags |= (1U << 6);
+    if (search_q[0] != '\0') gsc_flags |= (1U << 7);
+    if (player_bar_shows_mini_art(ui)) gsc_flags |= (1U << 8);
+    if (mzt_ui_is_personal_provider_active(ipc)) gsc_flags |= (1U << 9);
+    if (ui->track_preference < 0) gsc_flags |= (1U << 10);
+    if (ipc->stop_after_active) gsc_flags |= (1U << 11);
+    if (ui->shuffle_select.selected_index == 3U || ipc->radio_active) gsc_flags |= (1U << 12);
+
+    float cur_menu_h = mzt_ui_menu_height(ui);
+    float cur_nav_h = mzt_ui_nav_height(ui);
+    float cur_pb_h = mzt_ui_player_height(ui);
+
+    const mzt_gishur_scroll_cache *gsc = &ui->gishur_scroll_cache;
+    bool gishur_scroll_hit = can_scroll_reposition &&
+                             ui->has_gframe &&
+                             gsc->valid &&
+                             gsc->vw == vw &&
+                             gsc->vh == vh &&
+                             gsc->scale_x == ui->scale_x &&
+                             gsc->scale_y == ui->scale_y &&
+                             gsc->menu_h == cur_menu_h &&
+                             gsc->nav_h == cur_nav_h &&
+                             gsc->pb_h == cur_pb_h &&
+                             gsc->view == ui->view &&
+                             gsc->flags == gsc_flags &&
+                             gsc->psb_target == (int)ui->psb_target &&
+                             gsc->active_col_count == ui->active_col_count &&
+                             memcmp(gsc->col_w, col_w, (size_t)ui->active_col_count * sizeof(float)) == 0 &&
+                             gsc->row_h == row_h &&
+                             gsc->vis_count == vis_count &&
+                             gsc->facet_vis == facet_vis &&
+                             gsc->facet_row_h == facet_row_h &&
+                             gsc->album_vis_count == album_vis_count &&
+                             gsc->album_cols == album_cols &&
+                             gsc->album_rows_max == album_rows_max &&
+                             gsc->tile_w == tile_w &&
+                             gsc->tile_h == tile_h &&
+                             gsc->expanded_row == expanded_row &&
+                             gsc->drawer_track_count == drawer_track_count &&
+                             gsc->drawer_h == drawer_h &&
+                             gsc->rs_q_vis == rs_q_vis &&
+                             gsc->rs_q_row_h == rs_q_row_h &&
+                             strcmp(gsc->active_ext_name, active_ext_name_cur) == 0 &&
+                             strcmp(gsc->attn_lbl, nav_attn_lbl_cur) == 0 &&
+                             memcmp(&gsc->layout, cfg, sizeof(*cfg)) == 0;
+
+    gishur_frame gf = {0};
+    bool did_fast_reposition = false;
+    if (gishur_scroll_hit) {
+        gishur_scroll_update sup[4];
+        uint32_t sup_n = 0U;
+        if (ui->view == MZT_VIEW_LIBRARY && cfg->show_artist_sidebar) {
+            sup[sup_n++] = (gishur_scroll_update){.id = gishur_id_make(ID_AS_VIEWPORT), .offset_x = 0.0f, .offset_y = facet_frac_y};
+        }
+        if (ui->view == MZT_VIEW_LIBRARY && (cfg->show_album_grid || ui->library_music_explorer)) {
+            sup[sup_n++] = (gishur_scroll_update){.id = gishur_id_make(ID_ALBUM_GRID), .offset_x = 0.0f, .offset_y = album_frac_y};
+        }
+        if (ui->view != MZT_VIEW_LIBRARY || (!ui->library_music_explorer && cfg->show_tracks_pane)) {
+            sup[sup_n++] = (gishur_scroll_update){.id = gishur_id_make(ID_LIST_VIEWPORT), .offset_x = 0.0f, .offset_y = list_frac_y};
+        }
+        if (mzt_right_sidebar_active(cfg, ui->view) && cfg->show_right_queue) {
+            sup[sup_n++] = (gishur_scroll_update){.id = gishur_id_make(ID_RS_QUEUE_LIST), .offset_x = 0.0f, .offset_y = rs_q_frac_y};
+        }
+        if (gishur_reposition_scrolls(ui->gctx, sup, sup_n, &gf) == GISHUR_OK &&
+            gf.node_count == gsc->node_count) {
+            if (ui->view == MZT_VIEW_LIBRARY && cfg->show_artist_sidebar &&
+                facet_vis > 0 && mzt_ui_ensure_vis_facets(ui, facet_vis)) {
+                for (int i = 0; i < facet_vis; ++i) {
+                    ui->vis_facet_indices[ui->vis_facet_count++] = facet_first + i;
+                }
+            }
+            if (ui->view == MZT_VIEW_LIBRARY && (cfg->show_album_grid || ui->library_music_explorer) &&
+                album_vis_count > 0 && mzt_ui_ensure_vis_albums(ui, album_vis_count)) {
+                for (int i = 0; i < album_vis_count; ++i) {
+                    ui->vis_album_indices[ui->vis_album_count++] = album_start_idx + i;
+                }
+            }
+            ui->last_gframe = gf;
+            ui->has_gframe = true;
+            if (ui->box_lut_valid) {
+                ui->box_lut_boxes = gf.boxes;
+                ui->box_lut_seq = gf.sequence;
+            } else {
+                mzt_box_lut_rebuild(ui, &gf);
+            }
+            did_fast_reposition = true;
+        }
+    }
+
+    if (!did_fast_reposition) {
     ui->env_rev++;
     gishur_solve_config gcfg = {
         .viewport_width = vw,
@@ -4727,7 +4864,6 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
         mzt_push_node(ui->gctx, &sbk);
     }
 
-    gishur_frame gf = {0};
     if (gishur_frame_commit(ui->gctx, &gf) != GISHUR_OK) {
         gishur_frame_abort(ui->gctx);
         return false;
@@ -4735,6 +4871,43 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
     ui->last_gframe = gf;
     ui->has_gframe = true;
     mzt_box_lut_rebuild(ui, &gf);
+    if (can_scroll_reposition) {
+        mzt_gishur_scroll_cache *sc = &ui->gishur_scroll_cache;
+        sc->valid = true;
+        sc->vw = vw;
+        sc->vh = vh;
+        sc->scale_x = ui->scale_x;
+        sc->scale_y = ui->scale_y;
+        sc->menu_h = cur_menu_h;
+        sc->nav_h = cur_nav_h;
+        sc->pb_h = cur_pb_h;
+        sc->view = ui->view;
+        sc->flags = gsc_flags;
+        sc->psb_target = (int)ui->psb_target;
+        sc->active_col_count = ui->active_col_count;
+        memcpy(sc->col_w, col_w, (size_t)ui->active_col_count * sizeof(float));
+        sc->row_h = row_h;
+        sc->vis_count = vis_count;
+        sc->facet_vis = facet_vis;
+        sc->facet_row_h = facet_row_h;
+        sc->album_vis_count = album_vis_count;
+        sc->album_cols = album_cols;
+        sc->album_rows_max = album_rows_max;
+        sc->tile_w = tile_w;
+        sc->tile_h = tile_h;
+        sc->expanded_row = expanded_row;
+        sc->drawer_track_count = drawer_track_count;
+        sc->drawer_h = drawer_h;
+        sc->rs_q_vis = rs_q_vis;
+        sc->rs_q_row_h = rs_q_row_h;
+        sc->node_count = gf.node_count;
+        cat_copy(sc->active_ext_name, sizeof(sc->active_ext_name), active_ext_name_cur);
+        cat_copy(sc->attn_lbl, sizeof(sc->attn_lbl), nav_attn_lbl_cur);
+        sc->layout = *cfg;
+    } else {
+        ui->gishur_scroll_cache.valid = false;
+    }
+    } /* end if (!did_fast_reposition) */
 
     /* ==================== Umber Command Emission Pass ==================== */
     gishur_box b = {0};
@@ -4874,6 +5047,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
         bool has_as_vp = mzt_find_box_ui(ui, &gf, ID_AS_VIEWPORT, &as_vp);
         if (has_as_vp) as_clip = mzt_push_clip(ui, &as_vp);
         bool mouse_in_as = allow_hover && has_as_vp && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &as_vp);
+        uint32_t as_cmd_start = ui->cmd_count;
         for (int i = 0; i < ui->vis_facet_count; ++i) {
             int fidx = ui->vis_facet_indices[i];
             const mzt_cat_facet *fc = &ui->catalog.facets[fidx];
@@ -4900,6 +5074,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
             mzt_emit_text(ui, (uint32_t)fid, &nb, fc->label, is_sel ? STYLE_SMALL_BOLD : STYLE_SMALL,
                           is_sel ? th->text_on_accent : th->text_primary, false, false, as_clip);
         }
+        mzt_sort_list_cmds_by_layer(ui, as_cmd_start);
         if (has_as_vp) {
             emit_overlay_scrollbar(ui, &ui->facet_sb, &as_vp, ui->facet_scroll_y,
                                    ui->last_facet_max_scroll, (double)as_vp.height, ID_AS_SCROLLBAR);
@@ -4966,7 +5141,9 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
             bool hov = mouse_in_pl && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
             uint32_t rbg = sel ? th->accent
                          : (hov ? th->row_hover : ((eidx % 2 == 1) ? th->row_alt : th->surface_content));
-            mzt_emit_fill_xywh(ui, (uint32_t)nid, b.x, b.y, b.width - 1.0f, b.height, 0.0f, rbg, pl_clip);
+            if (rbg != th->surface_content) {
+                mzt_emit_fill_xywh(ui, (uint32_t)nid, b.x, b.y, b.width - 1.0f, b.height, 0.0f, rbg, pl_clip);
+            }
 
             float indent = is_snap ? 16.0f : 8.0f;
             const char *cstr = mzt_arena_printf(ui, "%d", ent->count);
@@ -5136,9 +5313,9 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                     const mzt_cat_track *tr = &ui->catalog.tracks[tidx];
                     if (mzt_ui_ensure_vis_drawer_rows(ui, ui->vis_drawer_row_count + 1)) {
                         mzt_visible_row_meta *rm = &ui->vis_drawer_rows[ui->vis_drawer_row_count++];
-                        memset(rm, 0, sizeof(*rm));
                         rm->global_index = tr->queue_index;
                         rm->catalog_index = tidx;
+                        rm->is_dir = false;
                         cat_copy(rm->occurrence_id, sizeof(rm->occurrence_id), tr->occurrence_id);
                         cat_copy(rm->title, sizeof(rm->title), tr->title);
                         cat_copy(rm->path, sizeof(rm->path), tr->path);
@@ -6838,6 +7015,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
             }
         }
 
+        uint32_t table_cmd_start = ui->cmd_count;
         for (uint32_t slot = 0U; slot < vis_count; ++slot) {
             uint64_t gidx = sl_win.first_item + (uint64_t)slot;
             uint64_t rid = (uint64_t)ID_ROW_BASE + (uint64_t)slot * 16ULL;
@@ -6926,7 +7104,6 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
 
             if (mzt_ui_ensure_vis_rows(ui, ui->vis_row_count + 1)) {
                 mzt_visible_row_meta *rm = &ui->vis_rows[ui->vis_row_count++];
-                memset(rm, 0, sizeof(*rm));
                 rm->global_index = (ui->view == MZT_VIEW_QUEUE && live_tr != NULL && live_tr->index >= 0)
                     ? live_tr->index : (int)gidx;
                 rm->catalog_index = cat_idx;
@@ -6954,7 +7131,9 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                        : (is_cur ? th->row_playing
                           : (row_hov ? th->row_hover
                              : ((gidx % 2ULL == 1ULL) ? th->row_alt : th->surface_content))));
-                mzt_emit_fill(ui, (uint32_t)rid, &b, full_accent_sel ? 3.0f : 0.0f, row_bg, list_clip);
+                if (full_accent_sel || row_bg != th->surface_content) {
+                    mzt_emit_fill(ui, (uint32_t)rid, &b, full_accent_sel ? 3.0f : 0.0f, row_bg, list_clip);
+                }
                 if (is_cur && !full_accent_sel) {
                     mzt_emit_fill_xywh(ui, (uint32_t)rid, b.x, b.y, 3.0f, b.height, 0.0f, th->accent, list_clip);
                 }
@@ -7071,6 +7250,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                 }
             }
         }
+        mzt_sort_list_cmds_by_layer(ui, table_cmd_start);
 
         if (has_table_vp && ui->row_drag_active && ui->row_drag_view == ui->view &&
             (ui->view == MZT_VIEW_QUEUE || (ui->view == MZT_VIEW_PLAYLISTS && !ui->selected_is_snapshot)) &&
@@ -7174,6 +7354,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                 rq_clip = mzt_push_clip(ui, &cb);
             }
             bool mouse_in_rq = allow_hover && has_rq_vp && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rq_vp);
+            uint32_t rq_cmd_start = ui->cmd_count;
             for (int i = 0; i < rs_q_vis; ++i) {
                 int qi = rs_q_first + i;
                 uint64_t rrid = (uint64_t)(ID_RS_QUEUE_ROW_BASE + i);
@@ -7224,9 +7405,9 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                 mzt_format_track_art_key(raw_ak, eid, eref, path, artk);
                 if (mzt_ui_ensure_vis_rs_rows(ui, ui->vis_rs_row_count + 1)) {
                     mzt_visible_row_meta *rm = &ui->vis_rs_rows[ui->vis_rs_row_count++];
-                    memset(rm, 0, sizeof(*rm));
                     rm->global_index = gidx;
                     rm->catalog_index = qi;
+                    rm->is_dir = false;
                     cat_copy(rm->occurrence_id, sizeof(rm->occurrence_id), occ);
                     cat_copy(rm->title, sizeof(rm->title), title);
                     cat_copy(rm->path, sizeof(rm->path), path);
@@ -7251,7 +7432,9 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                 bool hov = mouse_in_rq && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
                 uint32_t rbg = is_cur ? th->row_playing
                              : (hov ? th->row_hover : ((qi % 2 == 1) ? th->row_alt : th->surface_content));
-                mzt_emit_fill_xywh(ui, (uint32_t)rrid, b.x + 1.0f, b.y, b.width - 1.0f, b.height, 0.0f, rbg, rq_clip);
+                if (rbg != th->surface_content) {
+                    mzt_emit_fill_xywh(ui, (uint32_t)rrid, b.x + 1.0f, b.y, b.width - 1.0f, b.height, 0.0f, rbg, rq_clip);
+                }
                 if (is_cur) {
                     mzt_emit_fill_xywh(ui, (uint32_t)rrid, b.x + 1.0f, b.y, 2.5f, b.height, 0.0f, th->accent, rq_clip);
                 }
@@ -7282,6 +7465,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                 mzt_emit_text(ui, (uint32_t)rrid, &tb, title, is_cur ? STYLE_SMALL_BOLD : STYLE_SMALL,
                               th->text_primary, false, false, rq_clip);
             }
+            mzt_sort_list_cmds_by_layer(ui, rq_cmd_start);
             if (has_rq_vp) {
                 emit_overlay_scrollbar(ui, &ui->rs_queue_sb, &rq_vp, ui->rs_queue_scroll_y,
                                        ui->last_rs_queue_max_scroll, (double)rq_vp.height, ID_RS_QUEUE_LIST);
@@ -7497,20 +7681,16 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                 if (may_overflow || hov) {
                     full_w = mzt_measure_text_w(ui, raw_line, st_id);
                 }
-                if (may_overflow && full_w > b.width + 1.0f) {
-                    if (cfg->ti_overflow_scroll) {
-                        row_clip = mzt_push_clip_intersect(ui, &b, ri_clip);
-                        float excess = full_w - b.width + 8.0f;
-                        double period_ms = 4000.0 + (double)excess * 35.0;
-                        double phase = fmod((double)SDL_GetTicks(), period_ms) / period_ms;
-                        double u = phase < 0.5 ? (phase * 2.0) : ((1.0 - phase) * 2.0);
-                        draw_b.x = b.x - floorf((float)(u * (double)excess));
-                        draw_b.width = full_w + 16.0f;
-                        draw_center = false;
-                        draw_right = false;
-                    } else {
-                        draw_txt = mzt_arena_ellipsize(ui, raw_line, b.width, st_id);
-                    }
+                if (may_overflow && full_w > b.width + 1.0f && cfg->ti_overflow_scroll) {
+                    row_clip = mzt_push_clip_intersect(ui, &b, ri_clip);
+                    float excess = full_w - b.width + 8.0f;
+                    double period_ms = 4000.0 + (double)excess * 35.0;
+                    double phase = fmod((double)SDL_GetTicks(), period_ms) / period_ms;
+                    double u = phase < 0.5 ? (phase * 2.0) : ((1.0 - phase) * 2.0);
+                    draw_b.x = b.x - floorf((float)(u * (double)excess));
+                    draw_b.width = full_w + 16.0f;
+                    draw_center = false;
+                    draw_right = false;
                 }
                 mzt_emit_text(ui, (uint32_t)(ID_RS_INFO_ROW_BASE + fid), &draw_b, draw_txt,
                               st_id, col, draw_center, draw_right, row_clip);
