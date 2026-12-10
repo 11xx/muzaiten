@@ -6685,6 +6685,89 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
         });
 }
 
+namespace {
+void assignExtensionIdentity(Track &track, const muzaiten::domain::CoreStore *core,
+                             const std::string &recording, const std::string &listing)
+{
+    using muzaiten::domain::AliasRelation;
+    LocalCatalogueIdentity identity;
+    identity.recording = QString::fromStdString(recording);
+    identity.observedRecording = identity.recording;
+    identity.canonicalRecording = identity.recording;
+    if (core) {
+        const auto canonical = core->canonical(AliasRelation::SameAs, recording);
+        if (canonical && !canonical->canonical.empty())
+            identity.canonicalRecording = QString::fromStdString(canonical->canonical);
+    }
+    track.localCatalogue = std::move(identity);
+    if (!listing.empty()) track.extensionListingId = QString::fromStdString(listing);
+}
+}
+
+std::expected<AppCore::ExtensionAdmission, QString> AppCore::prepareExtensionAdmission(Track track)
+{
+    using namespace muzaiten::domain;
+    if (m_shutdownStarted || !m_selectedHistory || !m_catalogueOwner)
+        return std::unexpected(QStringLiteral("Core extension track admission is unavailable"));
+
+    const auto routing = serviceRouting();
+    std::optional<MediaRef> ref;
+    ServiceRouteResult route;
+    if (track.hasServiceSource()) {
+        route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
+        if (route.status == ServiceRouteResult::Status::Routed) ref = MediaRef::fromUri(route.uri);
+    }
+    if (!ref) ref = MediaRef::fromUri(track.path);
+    if (!ref) return std::unexpected(QStringLiteral("Track is not a valid extension media item"));
+    track.path = ref->toUri();
+
+    const auto core = CoreStore::open(m_selectedHistory->corePath());
+    if (!core) return std::unexpected(QStringLiteral("Core store is unavailable"));
+    const auto match = resolveExtensionObservation(*core, *routing, track);
+    if (match.collisionRefused) return std::unexpected(QStringLiteral("observation_identity_collision"));
+
+    auto owner = extensionTrackOwnerKey(track, routing.get(), &route);
+    if (match.found()) {
+        using enum ExtensionCatalogue::ObservationScope;
+        if (match.scope == Public) {
+            owner = ExtensionTrackOwnerKey{track.path, Public, ref->extensionId, {}};
+        } else if (!owner || owner->isPublic()) {
+            Track accountTrack = track;
+            accountTrack.extensionListing.reset();
+            if (accountTrack.extensionConnectionId.isEmpty() && !match.account.isEmpty()
+                && match.account != QLatin1String("media")
+                && match.account != ExtensionCatalogue::extensionOwnerAccountToken) {
+                accountTrack.extensionConnectionId = match.account;
+            }
+            owner = extensionTrackOwnerKey(accountTrack, routing.get());
+        }
+        assignExtensionIdentity(track, &*core, match.recordingId, match.listingId);
+        return ExtensionAdmission{std::move(track), std::move(owner), {}};
+    }
+    if (track.localCatalogue && !track.localCatalogue->recording.isEmpty()) {
+        const auto recording = track.localCatalogue->recording.toStdString();
+        if (const auto held = core->find(recording); held && *held) {
+            assignExtensionIdentity(track, &*core, recording, track.extensionListingId.toStdString());
+            return ExtensionAdmission{std::move(track), std::move(owner), {}};
+        }
+    }
+    if (!m_extensions) return std::unexpected(QStringLiteral("Extension host is unavailable"));
+    auto prepared = m_extensions->prepareExtensionTrackObservation(track);
+    if (!prepared) return std::unexpected(prepared.error());
+    if (const auto *selection = prepared->selection()) {
+        const auto scope = selection->effectiveScope();
+        owner = ExtensionTrackOwnerKey{track.path, scope, ref->extensionId,
+            scope == ExtensionCatalogue::ObservationScope::Public ? QString{} : selection->subjectIdentity().account};
+    }
+    return ExtensionAdmission{std::move(track), std::move(owner), std::move(*prepared)};
+}
+
+void AppCore::patchAdmittedExtensionTrack(const ExtensionAdmission &admission)
+{
+    if (m_player && admission.owner && admission.owner->valid() && admission.track.localCatalogue)
+        m_player->patchExtensionIdentity(*admission.owner, *admission.track.localCatalogue, admission.track.extensionListingId);
+}
+
 void AppCore::admitExtensionTracks(QObject *requester, QVector<Track> tracks, LocalFileAdmissionReply reply,
     std::function<bool()> cancelled)
 {
@@ -6759,127 +6842,27 @@ void AppCore::admitExtensionTracks(QObject *requester, QVector<Track> tracks, Lo
                 return;
             }
             const qsizetype idx = state->next++;
-            Track track = state->tracks.at(idx);
-            state->items[idx].path = track.path;
-            const auto routing = serviceRouting();
-            std::optional<MediaRef> ref;
-            ServiceRouteResult route;
-            if (track.hasServiceSource()) {
-                route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
-                if (route.status == ServiceRouteResult::Status::Routed) ref = MediaRef::fromUri(route.uri);
-            }
-            if (!ref) ref = MediaRef::fromUri(track.path);
-            if (!ref) {
-                state->items[idx].error = QStringLiteral("Track is not a valid extension media item");
-                continue;
-            }
-            const QString routedPath = ref->toUri();
-            if (track.path != routedPath) track.path = routedPath;
-
-            const auto applyPatchedIdentity = [&](const CoreStore &core, const std::string &recordingId,
-                                                  const std::string &listingId,
-                                                  const std::optional<ExtensionTrackOwnerKey> &ownerKey) {
-                LocalCatalogueIdentity identity;
-                identity.recording = QString::fromStdString(recordingId);
-                identity.observedRecording = identity.recording;
-                if (const auto canon = core.canonical(AliasRelation::SameAs, recordingId); canon && !canon->canonical.empty())
-                    identity.canonicalRecording = QString::fromStdString(canon->canonical);
-                else
-                    identity.canonicalRecording = identity.recording;
-                track.localCatalogue = identity;
-                if (!listingId.empty())
-                    track.extensionListingId = QString::fromStdString(listingId);
-                if (m_player && ownerKey && ownerKey->valid())
-                    m_player->patchExtensionIdentity(*ownerKey, *track.localCatalogue, track.extensionListingId);
-                state->items[idx].track = track;
-            };
-
-            const auto ownerKeyForMatch = [&](const ExtensionObservationMatch &match) -> std::optional<ExtensionTrackOwnerKey> {
-                if (match.scope == ExtensionCatalogue::ObservationScope::Public) {
-                    return ExtensionTrackOwnerKey{routedPath, ExtensionCatalogue::ObservationScope::Public, ref->extensionId, {}};
-                }
-                if (const auto key = extensionTrackOwnerKey(track, routing.get(), &route); key && !key->isPublic()) {
-                    return key;
-                }
-                Track acctTrack = track;
-                acctTrack.extensionListing.reset();
-                if (acctTrack.extensionConnectionId.isEmpty() && !match.account.isEmpty()
-                    && match.account != QLatin1String("media")
-                    && match.account != ExtensionCatalogue::extensionOwnerAccountToken) {
-                    acctTrack.extensionConnectionId = match.account;
-                }
-                return extensionTrackOwnerKey(acctTrack, routing.get());
-            };
-
-            bool collisionRefused = false;
-            const auto attachExisting = [&](const CoreStore &core) -> bool {
-                const auto match = resolveExtensionObservation(core, *routing, track);
-                if (match.collisionRefused) {
-                    collisionRefused = true;
-                    return false;
-                }
-                if (match.found()) {
-                    applyPatchedIdentity(core, match.recordingId, match.listingId, ownerKeyForMatch(match));
-                    return true;
-                }
-                if (track.localCatalogue && !track.localCatalogue->recording.isEmpty()) {
-                    const std::string heldRec = track.localCatalogue->recording.toStdString();
-                    if (const auto held = core.find(heldRec); held && *held) {
-                        applyPatchedIdentity(core, heldRec, track.extensionListingId.toStdString(),
-                                             extensionTrackOwnerKey(track, routing.get(), &route));
-                        return true;
-                    }
-                }
-                return false;
-            };
-
-            const auto core = CoreStore::open(m_selectedHistory->corePath());
-            if (!core) {
-                state->items[idx].error = QStringLiteral("Core store is unavailable");
-                continue;
-            }
+            state->items[idx].path = state->tracks.at(idx).path;
+            auto prepared = prepareExtensionAdmission(state->tracks.at(idx));
             if (isCancelled()) {
                 finish({{}, QStringLiteral("Cancelled")});
                 return;
             }
-            if (attachExisting(*core)) {
-                continue;
-            }
-            if (collisionRefused) {
-                state->items[idx].error = QStringLiteral("observation_identity_collision");
-                continue;
-            }
-            if (!m_extensions) {
-                state->items[idx].error = QStringLiteral("Extension host is unavailable");
-                continue;
-            }
-
-            auto prepared = m_extensions->prepareExtensionTrackObservation(track);
             if (!prepared) {
                 state->items[idx].error = prepared.error();
                 continue;
             }
-            std::optional<ExtensionTrackOwnerKey> patchOwnerKey;
-            if (const auto *sel = prepared->selection()) {
-                const auto scope = sel->effectiveScope();
-                patchOwnerKey = ExtensionTrackOwnerKey{
-                    routedPath,
-                    scope,
-                    ref->extensionId,
-                    scope == ExtensionCatalogue::ObservationScope::Public ? QString{} : sel->subjectIdentity().account,
-                };
-            } else {
-                patchOwnerKey = extensionTrackOwnerKey(track, routing.get(), &route);
-            }
-            if (isCancelled()) {
-                finish({{}, QStringLiteral("Cancelled")});
-                return;
+            if (!prepared->command) {
+                patchAdmittedExtensionTrack(*prepared);
+                state->items[idx].track = std::move(prepared->track);
+                continue;
             }
             auto liveStep = weakStep.lock();
-            const auto sent = m_catalogueOwner->submit(this, CoreCommand{
-                QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
-                std::move(*prepared), {}},
-                [this, state, liveStep, finish, idx, track, patchOwnerKey](CoreResult<CoreCommandOutcome> outcome) mutable {
+            CoreCommand command{QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString(),
+                std::move(*prepared->command), {}};
+            prepared->command.reset();
+            const auto sent = m_catalogueOwner->submit(this, std::move(command),
+                [this, state, liveStep, finish, idx, prepared = std::move(*prepared)](CoreResult<CoreCommandOutcome> outcome) mutable {
                     if (state->cancelWatcher) {
                         QObject::disconnect(state->cancelWatcher);
                         state->cancelWatcher = {};
@@ -6895,21 +6878,9 @@ void AppCore::admitExtensionTracks(QObject *requester, QVector<Track> tracks, Lo
                         state->items[idx].error = QStringLiteral("Extension recording was not returned after admission");
                     } else if (const auto admittedCore = CoreStore::open(m_selectedHistory->corePath())) {
                         const auto &obs = *outcome->observation;
-                        LocalCatalogueIdentity identity;
-                        identity.recording = QString::fromStdString(obs.subject);
-                        identity.observedRecording = identity.recording;
-                        if (const auto canon = admittedCore->canonical(AliasRelation::SameAs, obs.subject);
-                            canon && !canon->canonical.empty()) {
-                            identity.canonicalRecording = QString::fromStdString(canon->canonical);
-                        } else {
-                            identity.canonicalRecording = identity.recording;
-                        }
-                        track.localCatalogue = identity;
-                        if (!obs.listing.empty())
-                            track.extensionListingId = QString::fromStdString(obs.listing);
-                        if (m_player && patchOwnerKey && patchOwnerKey->valid())
-                            m_player->patchExtensionIdentity(*patchOwnerKey, *track.localCatalogue, track.extensionListingId);
-                        state->items[idx].track = std::move(track);
+                        assignExtensionIdentity(prepared.track, &*admittedCore, obs.subject, obs.listing);
+                        patchAdmittedExtensionTrack(prepared);
+                        state->items[idx].track = std::move(prepared.track);
                     } else {
                         state->items[idx].error = QStringLiteral("Core store is unavailable");
                     }
@@ -8535,11 +8506,13 @@ void AppCore::requestMoreDynamicQueueTracks()
 }
 
 void AppCore::editPortableAnnotation(const Track &track, QString recording, const QString &preference,
-    int rating, AnnotationReply reply, std::function<bool()> stillCurrent)
+    int rating, AnnotationReply reply, std::optional<muzaiten::QueueRevision::Fence> queueRevision)
 {
+    using namespace muzaiten::domain;
     const auto reject = [reply](const QString &why) { reply({{QStringLiteral("error"), why}}); };
     if (!m_catalogueOwner || !m_selectedHistory) return reject(QStringLiteral("Core annotations are unavailable"));
-    if (stillCurrent && !stillCurrent()) return reject(QStringLiteral("Queue revision is stale or invalid"));
+    const auto stillCurrent = [queueRevision] { return !queueRevision || queueRevision->stillCurrent(); };
+    if (!stillCurrent()) return reject(QStringLiteral("Queue revision is stale or invalid"));
     if (preference.isEmpty() && recording.isEmpty() && track.localFile && !track.localFile->adHoc) {
         m_ratingSyncService->applyIsolatedRating(track, rating, [this, reply, reject, track](RatingEditAck result) {
             if (!result.error.isEmpty()) return reject(result.error);
@@ -8551,69 +8524,74 @@ void AppCore::editPortableAnnotation(const Track &track, QString recording, cons
             if (!track.extensionConnectionId.isEmpty())
                 receipt.insert(QStringLiteral("extension_connection_id"), track.extensionConnectionId);
             reply({{QStringLiteral("status"), ipcStatus()}, {QStringLiteral("ratingEdit"), receipt}});
-        }, QStringLiteral("ipc"), std::move(stillCurrent));
+        }, QStringLiteral("ipc"), stillCurrent);
         return;
     }
 
-    if (recording.isEmpty() && track.localCatalogue) recording = track.localCatalogue->recording;
+    const bool isRating = preference.isEmpty();
+    const auto finish = [this, reply, reject, isRating, rating, preference]
+        (const Track &target, const QString &subject, const std::optional<ExtensionTrackOwnerKey> &owner,
+         QString id, QString error) {
+        if (!error.isEmpty()) return reject(error);
+        if (!isRating) {
+            propagatePreferenceToExtension(target, subject, preference, /*playbackCheckOnly=*/false);
+        } else {
+            if (m_player != nullptr && !target.path.isEmpty()) {
+                m_player->updateTrackRating(target.path, rating, rating >= 0, /*useFileFallback=*/false, subject, owner);
+            }
+            if (m_runtimeIpcV2 != nullptr) {
+                m_runtimeIpcV2->notifyRatingChanged(target.path, rating, subject, target.extensionConnectionId);
+            }
+        }
+        const auto value = isRating ? (rating < 0 ? QJsonValue(QJsonValue::Null) : QJsonValue(rating))
+            : (preference == QLatin1String("clear") ? QJsonValue(QJsonValue::Null) : QJsonValue(preference));
+        QJsonObject receipt{{QStringLiteral("id"), id},
+            {isRating ? QStringLiteral("recording") : QStringLiteral("subject"), subject},
+            {QStringLiteral("value"), value}};
+        if (!target.path.isEmpty()) receipt.insert(QStringLiteral("path"), TrackJson::publicPath(target.path));
+        if (!target.extensionConnectionId.isEmpty())
+            receipt.insert(QStringLiteral("extension_connection_id"), target.extensionConnectionId);
+        reply({{QStringLiteral("status"), ipcStatus()},
+            {isRating ? QStringLiteral("ratingEdit") : QStringLiteral("preferenceEdit"), receipt}});
+    };
+
+    Track target = track;
+    if (recording.isEmpty() && target.localCatalogue) recording = target.localCatalogue->recording;
     if (!recording.startsWith(QLatin1String("recording_"))
-        && (track.hasServiceSource() || MediaRef::fromUri(track.path).has_value())) {
-        auto cancelCheck = [stillCurrent] { return stillCurrent && !stillCurrent(); };
-        admitExtensionTracks(this, {track},
-            [this, reply, reject, preference, rating, stillCurrent = std::move(stillCurrent)]
-            (LocalFileAdmissionResult admitted) mutable {
-                if (stillCurrent && !stillCurrent()) {
-                    return reject(QStringLiteral("Queue revision is stale or invalid"));
-                }
-                if (!admitted.error.isEmpty()) return reject(admitted.error);
-                if (admitted.items.isEmpty() || !admitted.items.front().track) {
-                    const QString itemErr = (!admitted.items.isEmpty() && !admitted.items.front().error.isEmpty())
-                        ? admitted.items.front().error
-                        : QStringLiteral("Extension track could not be admitted to Core");
-                    return reject(itemErr);
-                }
-                const Track admittedTrack = *admitted.items.front().track;
-                const QString admittedRec = admittedTrack.localCatalogue
-                    ? admittedTrack.localCatalogue->recording
-                    : QString{};
-                if (!admittedRec.startsWith(QLatin1String("recording_"))) {
-                    return reject(QStringLiteral("Select an accepted Core recording"));
-                }
-                editPortableAnnotation(admittedTrack, admittedRec, preference, rating, std::move(reply), std::move(stillCurrent));
-            }, std::move(cancelCheck));
-        return;
+        && (target.hasServiceSource() || MediaRef::fromUri(target.path).has_value())) {
+        auto prepared = prepareExtensionAdmission(std::move(target));
+        if (!stillCurrent()) return reject(QStringLiteral("Queue revision is stale or invalid"));
+        if (!prepared) return reject(prepared.error());
+        if (prepared->command) {
+            auto command = std::move(*prepared->command);
+            prepared->command.reset();
+            const auto owner = prepared->owner;
+            m_ratingSyncService->admitAndEditPersonalAnnotation(std::move(command), preference, rating,
+                owner, std::move(queueRevision), [this, finish, reject, prepared = std::move(*prepared)]
+                (QString id, CoreResult<CoreCommandOutcome> result) mutable {
+                    if (!result) return reject(QString::fromStdString(result.error().detail));
+                    Q_ASSERT(result->observation);
+                    const auto &obs = *result->observation;
+                    const auto core = CoreStore::open(m_selectedHistory->corePath());
+                    assignExtensionIdentity(prepared.track, core ? &*core : nullptr, obs.subject, obs.listing);
+                    patchAdmittedExtensionTrack(prepared);
+                    finish(prepared.track, prepared.track.localCatalogue->recording, prepared.owner, std::move(id), {});
+                });
+            return;
+        }
+        patchAdmittedExtensionTrack(*prepared);
+        target = std::move(prepared->track);
+        recording = target.localCatalogue->recording;
     }
     if (!recording.startsWith(QLatin1String("recording_")))
         return reject(QStringLiteral("Select an accepted Core recording"));
-    const bool isRating = preference.isEmpty();
-    const auto ownerKey = track.hasServiceSource()
-        ? extensionTrackOwnerKey(track, serviceRouting().get())
+    const auto ownerKey = target.hasServiceSource()
+        ? extensionTrackOwnerKey(target, serviceRouting().get())
         : std::nullopt;
     m_ratingSyncService->editPersonalAnnotation(recording, preference, rating, {},
-        [this, reply, reject, track, recording, isRating, rating, preference, ownerKey](QString id, QString error) {
-            if (!error.isEmpty()) return reject(error);
-            if (!isRating) {
-                propagatePreferenceToExtension(track, recording, preference, /*playbackCheckOnly=*/false);
-            } else {
-                if (m_player != nullptr && !track.path.isEmpty()) {
-                    m_player->updateTrackRating(track.path, rating, rating >= 0, /*useFileFallback=*/false,
-                                                recording, ownerKey);
-                }
-                if (m_runtimeIpcV2 != nullptr) {
-                    m_runtimeIpcV2->notifyRatingChanged(track.path, rating, recording, track.extensionConnectionId);
-                }
-            }
-            const auto value = isRating ? (rating < 0 ? QJsonValue(QJsonValue::Null) : QJsonValue(rating))
-                : (preference == QLatin1String("clear") ? QJsonValue(QJsonValue::Null) : QJsonValue(preference));
-            QJsonObject receipt{{QStringLiteral("id"), id},
-                {isRating ? QStringLiteral("recording") : QStringLiteral("subject"), recording},
-                {QStringLiteral("value"), value}};
-            if (!track.path.isEmpty()) receipt.insert(QStringLiteral("path"), TrackJson::publicPath(track.path));
-            if (!track.extensionConnectionId.isEmpty())
-                receipt.insert(QStringLiteral("extension_connection_id"), track.extensionConnectionId);
-            reply({{QStringLiteral("status"), ipcStatus()},
-                {isRating ? QStringLiteral("ratingEdit") : QStringLiteral("preferenceEdit"), receipt}});
-        }, ownerKey);
+        [finish, target, recording, ownerKey](QString id, QString error) {
+            finish(target, recording, ownerKey, std::move(id), std::move(error));
+        }, ownerKey, std::move(queueRevision));
 }
 
 QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject &args)
@@ -9810,11 +9788,11 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             auto reply = m_ipc->deferReply();
             if (!reply) return error(QStringLiteral("Deferred IPC reply is unavailable"));
             const auto revision = args.value(QStringLiteral("revision")).toInteger(-1);
-            std::function<bool()> stillCurrent;
-            if (revision >= 0)
-                stillCurrent = [this, revision] { return m_player->queueRevision() == static_cast<quint64>(revision); };
+            const auto queueRevision = revision >= 0
+                ? std::optional(m_player->queueRevisionFence(static_cast<quint64>(revision)))
+                : std::nullopt;
             editPortableAnnotation(rated, recording, prefer ? preference : QString(), rating,
-                [reply = std::move(reply)](QJsonObject outcome) { if (reply) reply(outcome); }, std::move(stillCurrent));
+                [reply = std::move(reply)](QJsonObject outcome) { if (reply) reply(outcome); }, queueRevision);
             return {};
         }
         const auto oldRating = m_database->trackRatingSnapshot(rated.path);

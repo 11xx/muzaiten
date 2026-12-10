@@ -964,7 +964,8 @@ SourceIndexWriter::~SourceIndexWriter()
 }
 
 void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change, bool catalogueChanged,
-    const std::function<bool()> &cancelled, const std::function<void()> &beforeCommit)
+    const std::function<bool()> &cancelled, const std::function<void()> &beforeCommit,
+    const QueueRevision::Fence *queueRevision)
 {
     using Data = SourceIndex::Data;
     AffectedRecordings affected(db, cancelled);
@@ -1051,7 +1052,12 @@ void SourceIndexWriter::commit(Transaction &tx, const CatalogueCommit &change, b
     if (catalogueChanged) db.exec("UPDATE ops_catalogue_revision SET revision=revision+1 WHERE singleton=1");
     if (beforeCommit) beforeCommit();
     checkCancelled(cancelled);
-    tx.commit();
+    {
+        const auto lock = queueRevision ? queueRevision->lockIfCurrent() : std::nullopt;
+        if (queueRevision && !lock)
+            fail(CoreErrorCode::StaleRevision, "Queue revision is stale or invalid");
+        tx.commit();
+    }
     if (candidate) {
         replacement.front() = output->exchange(std::move(candidate));
         retired.splice(retired.end(), replacement);

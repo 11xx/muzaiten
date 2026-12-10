@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app/StoreFile.h"
+#include "domain/DomainCommands.h"
 #include "domain/RatingIntents.h"
 #include "extensions/ServiceRouting.h"
 
@@ -62,11 +63,17 @@ public:
                              quint64 editToken = 0);
     void editPersonalAnnotation(QString subject, const QString &preference, int rating,
         std::optional<std::vector<std::string>> expectedHeads, std::function<void(QString, QString)> reply,
-        std::optional<ExtensionTrackOwnerKey> ownerKey = std::nullopt);
+        std::optional<ExtensionTrackOwnerKey> ownerKey = std::nullopt,
+        std::optional<muzaiten::QueueRevision::Fence> queueRevision = {});
     void editPersonalAnnotation(QString subject, const QString &preference, int rating,
         std::optional<std::vector<std::string>> expectedHeads,
         std::function<void(QString, std::vector<std::string>, QString)> reply,
         quint64 editToken = 0, std::optional<ExtensionTrackOwnerKey> ownerKey = std::nullopt);
+    using ObservationAnnotationReply = std::function<void(QString, muzaiten::domain::CoreResult<muzaiten::domain::CoreCommandOutcome>)>;
+    void admitAndEditPersonalAnnotation(muzaiten::domain::AdmitObservation admission,
+        const QString &preference, int rating, std::optional<ExtensionTrackOwnerKey> ownerKey,
+        std::optional<muzaiten::QueueRevision::Fence> queueRevision,
+        ObservationAnnotationReply reply);
     struct PendingFlushEdit {
         Track track;
         QString rawSubject;
@@ -150,7 +157,9 @@ private:
                                         std::function<void(QString, std::vector<std::string>, QString)> reply,
                                         bool allowDuringShutdown, bool *busyOut = nullptr,
                                         quint64 editToken = 0,
-                                        std::optional<ExtensionTrackOwnerKey> ownerKey = std::nullopt);
+                                        std::optional<ExtensionTrackOwnerKey> ownerKey = std::nullopt,
+                                        std::optional<muzaiten::QueueRevision::Fence> queueRevision = {});
+    void projectPersonalRating(const QString &subject, int rating, const std::optional<ExtensionTrackOwnerKey> &ownerKey);
     void pumpFlushQueue();
     void maybeEmitStopped();
     const bool m_isolated;

@@ -89,6 +89,9 @@ target_compile_features(test_extension_catalogue PRIVATE cxx_std_26)
 add_test(NAME test_extension_catalogue COMMAND test_extension_catalogue)
 set_tests_properties(test_extension_catalogue PROPERTIES
     TIMEOUT 90 ENVIRONMENT "MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+add_test(NAME test_fenced_extension_annotation COMMAND test_extension_catalogue fencedExtensionAnnotation)
+set_tests_properties(test_fenced_extension_annotation PROPERTIES
+    TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 add_test(NAME test_s0_liked_songs_finite COMMAND test_extension_catalogue likedSongsFiniteCollectionAndTotalCount)
 set_tests_properties(test_s0_liked_songs_finite PROPERTIES
     TIMEOUT 30 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;MUZAITEN_CATALOGUE_FIXTURES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures")

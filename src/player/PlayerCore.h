@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/QueueRevision.h"
+
 #include "core/RuntimeIdentity.h"
 #include "core/Track.h"
 #include "player/MediaResolver.h"
@@ -150,7 +152,11 @@ public:
     QString playbackErrorCode() const;
     QString playbackErrorMessage() const;
     bool isSourceBreakerOpen(const QString &extensionId, const QString &connectionId = {}) const;
-    quint64 queueRevision() const { return m_queueRevision; }
+    quint64 queueRevision() const { return m_queueRevision->current(); }
+    muzaiten::QueueRevision::Fence queueRevisionFence(quint64 expected) const
+    {
+        return {m_queueRevision, expected};
+    }
     QString currentPlaybackSessionId() const;
     std::optional<PlaybackReportScope> admittedReportScope(const Track &track) const;
     bool usesExtensionForPlayback(const QString &id) const;
@@ -754,7 +760,7 @@ private:
     quint64 m_handoffGeneration = 0;
     bool m_handoffRefused = false;
     // Counts structural queue changes (queueChanged / queueReset).
-    quint64 m_queueRevision = 1;
+    const std::shared_ptr<muzaiten::QueueRevision> m_queueRevision = std::make_shared<muzaiten::QueueRevision>();
     // Counts full queue replacements (resetQueue).
     quint64 m_queueResetGeneration = 0;
     // Increments when shuffle cycle state is reset (not on unrelated tail edits).

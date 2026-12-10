@@ -63,6 +63,14 @@ leaves the prior frontier and creates no receipt.
   play. The recording and any source witnesses must be held in Core for a
   new listen.
 
+A portable personal annotation can admit its extension recording and listing
+in the same Core transaction. The checked observation supplies the recording
+and the installation supplies the listener. The live queue revision captured
+with the occurrence is checked at transaction entry and serialized with
+commit. A revision advance before commit rolls back the observation,
+annotation, receipt and source projection. An advance after commit leaves
+the committed edit intact.
+
 The frontier, new facts and local command receipt commit in one store
 transaction. A caller that loses acknowledgement can resubmit. Destroying
 a requester drops its callback and leaves accepted work queued. Explicit

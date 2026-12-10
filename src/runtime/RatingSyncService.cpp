@@ -47,6 +47,19 @@ bool flushEditEquivalent(const muzaiten::domain::PersonalView &view, const Ratin
         || (view.active.state == PersonalState::Unobserved && item.track.rating0To100 < 0);
 }
 
+std::optional<muzaiten::domain::AnnotationValue> personalAnnotationValue(const QString &preference, int rating)
+{
+    using namespace muzaiten::domain;
+    if (preference.isEmpty()) {
+        if (rating < -1 || rating > 100) return std::nullopt;
+        return RatingEdit{rating < 0 ? std::nullopt : std::optional(static_cast<unsigned>(rating))};
+    }
+    if (preference == QLatin1String("like")) return PreferenceEdit{Preference::Like};
+    if (preference == QLatin1String("dislike")) return PreferenceEdit{Preference::Dislike};
+    if (preference == QLatin1String("clear")) return PreferenceEdit{};
+    return std::nullopt;
+}
+
 } // namespace
 
 RatingSyncService::RatingSyncService(StoreFile databasePath, Database &database, PlayerCore &player, QObject *parent, bool isolated)
@@ -439,12 +452,12 @@ void RatingSyncService::applyIsolatedRatingInternal(const Track &track, int rati
 
 void RatingSyncService::editPersonalAnnotation(QString subject, const QString &preference, int rating,
     std::optional<std::vector<std::string>> expectedHeads, std::function<void(QString, QString)> reply,
-    std::optional<ExtensionTrackOwnerKey> ownerKey)
+    std::optional<ExtensionTrackOwnerKey> ownerKey, std::optional<muzaiten::QueueRevision::Fence> queueRevision)
 {
-    editPersonalAnnotation(std::move(subject), preference, rating, std::move(expectedHeads),
+    editPersonalAnnotationInternal(std::move(subject), preference, rating, std::move(expectedHeads),
         [reply = std::move(reply)](QString id, std::vector<std::string>, QString error) {
             reply(std::move(id), std::move(error));
-        }, 0, std::move(ownerKey));
+        }, /*allowDuringShutdown=*/false, nullptr, 0, std::move(ownerKey), std::move(queueRevision));
 }
 
 void RatingSyncService::editPersonalAnnotation(QString subject, const QString &preference, int rating,
@@ -460,7 +473,7 @@ void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QS
     std::optional<std::vector<std::string>> expectedHeads,
     std::function<void(QString, std::vector<std::string>, QString)> reply,
     bool allowDuringShutdown, bool *busyOut, quint64 editToken,
-    std::optional<ExtensionTrackOwnerKey> ownerKey)
+    std::optional<ExtensionTrackOwnerKey> ownerKey, std::optional<muzaiten::QueueRevision::Fence> queueRevision)
 {
     using namespace muzaiten::domain;
     if (busyOut) *busyOut = false;
@@ -481,22 +494,13 @@ void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QS
     if (!installation || !held || !*held
         || ((*held)->kind != "recording" && !(isRating && (*held)->kind == "release")))
         return reject(QStringLiteral("Unknown Core annotation subject"));
-    if (isRating ? (rating < -1 || rating > 100)
-                 : (preference != QLatin1String("like") && preference != QLatin1String("dislike")
-                     && preference != QLatin1String("clear")))
-        return reject(QStringLiteral("Invalid personal annotation"));
+    const auto value = personalAnnotationValue(preference, rating);
+    if (!value) return reject(QStringLiteral("Invalid personal annotation"));
     const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
-    const auto at = QDateTime::currentMSecsSinceEpoch();
-    EditAnnotation edit{installation->listener, subject.toStdString(), at, RatingEdit{
-        rating < 0 ? std::nullopt : std::optional(static_cast<unsigned>(rating))}, std::move(expectedHeads)};
-    if (!isRating) {
-        PreferenceEdit value;
-        if (preference == QLatin1String("like")) value.preference = Preference::Like;
-        if (preference == QLatin1String("dislike")) value.preference = Preference::Dislike;
-        edit.value = value;
-    }
+    EditAnnotation edit{installation->listener, subject.toStdString(), QDateTime::currentMSecsSinceEpoch(),
+        *value, std::move(expectedHeads)};
     ++m_activeCoreCommits;
-    const auto result = m_coreOwner->submit(this, CoreCommand{id, std::move(edit), {}},
+    const auto result = m_coreOwner->submit(this, CoreCommand{id, std::move(edit), {}, std::move(queueRevision)},
         [this, reply, reject, id, editToken, isPreference, allowDuringShutdown, isRating, subject, rating,
          ownerKey = std::move(ownerKey)](CoreResult<CoreCommandOutcome> saved) {
             Q_ASSERT(m_activeCoreCommits > 0);
@@ -505,23 +509,7 @@ void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QS
                 const QString detail = QString::fromStdString(saved.error().detail);
                 reject(detail);
             } else {
-                if (isRating) {
-                    QSet<QString> matchingPaths;
-                    const auto matches = [&](const Track &track) {
-                        return track.localCatalogue && (track.localCatalogue->recording == subject
-                            || track.localCatalogue->canonicalRecording == subject
-                            || track.localCatalogue->observedRecording == subject);
-                    };
-                    for (const Track &queued : m_player.queue()) {
-                        if (matches(queued)) matchingPaths.insert(queued.path);
-                    }
-                    if (matches(m_player.currentTrack())) matchingPaths.insert(m_player.currentTrack().path);
-                    if (ownerKey && ownerKey->valid()) matchingPaths.insert(ownerKey->uri);
-                    for (const QString &path : matchingPaths) {
-                        m_player.updateTrackRating(path, rating, rating >= 0, /*useFileFallback=*/false,
-                                                   subject, ownerKey);
-                    }
-                }
+                if (isRating) projectPersonalRating(subject, rating, ownerKey);
                 recordTrackedEditOutcome(editToken, {}, isPreference, {}, allowDuringShutdown);
                 reply(QString::fromStdString(id), std::move(saved->revisions), {});
             }
@@ -538,6 +526,60 @@ void RatingSyncService::editPersonalAnnotationInternal(QString subject, const QS
         }
         reject(QString::fromStdString(result.error().detail));
         if (!busyOut) maybeEmitStopped();
+    }
+}
+
+void RatingSyncService::projectPersonalRating(const QString &subject, int rating,
+    const std::optional<ExtensionTrackOwnerKey> &ownerKey)
+{
+    QSet<QString> matchingPaths;
+    const auto matches = [&](const Track &track) {
+        return track.localCatalogue && (track.localCatalogue->recording == subject
+            || track.localCatalogue->canonicalRecording == subject
+            || track.localCatalogue->observedRecording == subject);
+    };
+    for (const Track &queued : m_player.queue()) {
+        if (matches(queued)) matchingPaths.insert(queued.path);
+    }
+    if (matches(m_player.currentTrack())) matchingPaths.insert(m_player.currentTrack().path);
+    if (ownerKey && ownerKey->valid()) matchingPaths.insert(ownerKey->uri);
+    for (const QString &path : matchingPaths) {
+        m_player.updateTrackRating(path, rating, rating >= 0, /*useFileFallback=*/false,
+                                   subject, ownerKey);
+    }
+}
+
+void RatingSyncService::admitAndEditPersonalAnnotation(muzaiten::domain::AdmitObservation admission,
+    const QString &preference, int rating, std::optional<ExtensionTrackOwnerKey> ownerKey,
+    std::optional<muzaiten::QueueRevision::Fence> queueRevision,
+    ObservationAnnotationReply reply)
+{
+    using namespace muzaiten::domain;
+    if (!m_coreOwner || m_stopping)
+        return reply({}, std::unexpected(CoreError{CoreErrorCode::Unopened, "Core annotations are unavailable"}));
+    const auto value = personalAnnotationValue(preference, rating);
+    if (!value)
+        return reply({}, std::unexpected(CoreError{CoreErrorCode::Rejected, "Invalid personal annotation"}));
+
+    const auto id = muzaiten::musicdata::TypeId::mint("edit").format();
+    AdmitObservationAnnotation edit{std::move(admission), QDateTime::currentMSecsSinceEpoch(), *value};
+    ++m_activeCoreCommits;
+    const auto sent = m_coreOwner->submit(this, CoreCommand{id, std::move(edit), {}, std::move(queueRevision)},
+        [this, reply, id, ownerKey = std::move(ownerKey), isRating = preference.isEmpty(), rating]
+        (CoreResult<CoreCommandOutcome> saved) {
+            Q_ASSERT(m_activeCoreCommits > 0);
+            --m_activeCoreCommits;
+            if (saved && isRating && saved->observation)
+                projectPersonalRating(QString::fromStdString(saved->observation->subject), rating, ownerKey);
+            reply(QString::fromStdString(id), std::move(saved));
+            pumpFlushQueue();
+            maybeEmitStopped();
+        });
+    if (!sent) {
+        Q_ASSERT(m_activeCoreCommits > 0);
+        --m_activeCoreCommits;
+        reply({}, std::unexpected(sent.error()));
+        maybeEmitStopped();
     }
 }
 

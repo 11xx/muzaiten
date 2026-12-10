@@ -364,7 +364,7 @@ enum class HashedAct : std::uint8_t { Observation = 1, FileScan = 2, FilePlaceme
     LocalRating = 12, RatingIntent = 13, RatingDifference = 14, RatingSplit = 15, Playlist = 16, Queue = 17, RadioAnnotation = 18, ProposeListingLink = 19,
     FileRootCapture = 20, RootFilePlacements = 21, RootRereadPlacements = 22, ReconcileLegacyIdentities = 23, AdHocFile = 24,
     FileChromaprint = 25, AudioMatch = 26, ResolveAudioMatch = 27, AuthorityResolution = 28, AcoustIdCandidates = 29,
-    ArtworkObservation = 30, ListingChromaprint = 31 };
+    ArtworkObservation = 30, ListingChromaprint = 31, ObservationAnnotation = 32 };
 
 class CommandFingerprint {
 public:
@@ -3507,7 +3507,8 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *edit = localEdit ? &*localEdit : std::get_if<EditAnnotation>(&command.body);
     const auto *batch = std::get_if<AdmitCatalogue>(&command.body);
     const auto *trust = std::get_if<SetOriginTrust>(&command.body);
-    const auto *observation = std::get_if<AdmitObservation>(&command.body);
+    const auto *observationEdit = std::get_if<AdmitObservationAnnotation>(&command.body);
+    const auto *observation = observationEdit ? &observationEdit->observation : std::get_if<AdmitObservation>(&command.body);
     const auto *scan = std::get_if<BeginFileScan>(&command.body);
     const auto *placements = std::get_if<UpdateFilePlacements>(&command.body);
     const auto *capture = std::get_if<CompleteFileCapture>(&command.body);
@@ -3525,7 +3526,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     const auto *acoustIdCand = std::get_if<AdmitAcoustIdCandidates>(&command.body);
     const auto *artworkObs = std::get_if<AdmitArtworkObservation>(&command.body);
     const auto *listingFp = std::get_if<AdmitListingChromaprint>(&command.body);
-    const std::string_view kind = edit ? "annotation" : trust ? "trust" : "catalogue";
+    const std::string_view kind = (edit || observationEdit) ? "annotation" : trust ? "trust" : "catalogue";
 
     auto act = object();
     Bytes body;
@@ -3626,6 +3627,21 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     } else if (observation) {
         if (!observation->selection()) fail(CoreErrorCode::Rejected, "Missing checked catalogue observation");
         body = fingerprint(*observation->selection());
+        if (observationEdit) {
+            checkIdentity(command.id, "edit");
+            if (observation->selection()->subjectIdentity().recordKind != RecordKind::Recording)
+                fail(CoreErrorCode::Rejected, "Select an accepted Core recording");
+            const auto installation = readInstallation(db);
+            const EditAnnotation pending{installation.listener, {}, observationEdit->at, observationEdit->value};
+            if (const auto *rating = std::get_if<RatingEdit>(&pending.value); rating && rating->score.value_or(0) > 100)
+                fail(CoreErrorCode::Rejected, "Invalid personal annotation");
+            act = annotationAct(pending, installation.writerOrigin);
+            const auto bytes = encodeRecord(act);
+            CommandFingerprint hash;
+            hash.add(QByteArrayView(reinterpret_cast<const char *>(body.data()), static_cast<qsizetype>(body.size())));
+            hash.add(QByteArrayView(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size())));
+            body = hash.result(HashedAct::ObservationAnnotation);
+        }
     } else if (scan) {
         CommandFingerprint root;
         root.add(QByteArrayView(scan->absoluteRoot));
@@ -3761,7 +3777,7 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         Query prior(db, "SELECT kind,body,accepted_frontier,result FROM ops_command WHERE client_id=?1", command.id);
         if (prior.next()) {
             if (prior.text(0) != kind || !std::ranges::equal(prior.bytes(1), body))
-                fail(CoreErrorCode::Rejected, edit ? "WRITE-EDIT-REUSED" : "CORE-COMMAND-ID-REUSED");
+                fail(CoreErrorCode::Rejected, (edit || observationEdit) ? "WRITE-EDIT-REUSED" : "CORE-COMMAND-ID-REUSED");
             auto outcome = previousOutcome(prior);
             if (bool(outcome.bindings) != bool(bindings) || bool(outcome.fileCapture) != bool(capture) || bool(outcome.observation) != bool(observation) || bool(outcome.fileScan) != bool(scan)
                 || bool(outcome.linkProposal) != bool(proposeLink) || bool(outcome.adHocFile) != bool(adHoc)
@@ -3770,8 +3786,12 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
                 || bool(outcome.authorityResolution) != bool(authorityRes)
                 || outcome.filePlacements.size() != (placements ? placements->files.size() : 0))
                 fail(CoreErrorCode::Storage, "Core receipt result does not match the command");
-            if (edit && !local) {
-                const auto current = editGroup(db, *edit, budget);
+            if ((edit && !local) || observationEdit) {
+                const auto replayedEdit = observationEdit
+                    ? EditAnnotation{readInstallation(db).listener, outcome.observation->subject,
+                        observationEdit->at, observationEdit->value}
+                    : *edit;
+                const auto current = editGroup(db, replayedEdit, budget);
                 requireReachable(reachesReceipt(db, current, outcome.revisions, budget));
                 // Locally minted act fields are immutable. Only additional held
                 // revisions can make the original edit incoherent.
@@ -3794,10 +3814,13 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
     }
 
     Transaction tx(db);
+    if (command.queueRevision && !command.queueRevision->stillCurrent())
+        fail(CoreErrorCode::StaleRevision, "Queue revision is stale or invalid");
     if (command.expectedFrontier && *command.expectedFrontier != readInstallation(db).frontier)
         fail(CoreErrorCode::StaleRevision, "Core frontier does not match the command");
     CoreCommandOutcome outcome;
     CatalogueCommit commit{};
+    bool observationChanged = false;
     if (radio) {
         commit = writeRadioAnnotations(db, *radio, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
@@ -3838,7 +3861,25 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         commit = acceptBatch(db, *batch, cancelled);
         outcome = {commit.frontier, commit.changed, false, {}};
     } else if (observation) {
+        if (observationEdit) requireReachable(!identityRow(db, command.id));
         outcome = admitObservation(db, *observation->selection(), cancelled, commit);
+        observationChanged = commit.changed;
+        if (observationEdit) {
+            const auto installation = readInstallation(db);
+            const EditAnnotation accepted{installation.listener, outcome.observation->subject,
+                observationEdit->at, observationEdit->value};
+            checkIdentity(accepted.subject, "recording");
+            const auto targets = editGroup(db, accepted, budget);
+            CatalogueCommit annotation;
+            auto edited = mintEdit(db, command.id, accepted, std::move(act), targets, cancelled, annotation);
+            commit.frontier = annotation.frontier;
+            commit.changed |= annotation.changed;
+            commit.invalidation.annotations = std::move(annotation.invalidation.annotations);
+            std::ranges::move(annotation.invalidation.holdings, std::back_inserter(commit.invalidation.holdings));
+            outcome.acceptedFrontier = edited.acceptedFrontier;
+            outcome.changed = commit.changed;
+            outcome.revisions = std::move(edited.revisions);
+        }
     } else if (scan) {
         outcome = {readInstallation(db).frontier, true, false, {}};
         outcome.fileScan = beginFileScan(db, *scan);
@@ -3899,9 +3940,9 @@ CoreCommandOutcome executeCoreCommand(const Database &db, const CoreCommand &com
         if (placements)
             for (const auto &file : commit.changedLocalFiles) queueBindingFile(db, file);
     }
-    outcome.catalogueChanged = capture || defer || commit.changedFileRoot
+    outcome.catalogueChanged = observationChanged || capture || defer || commit.changedFileRoot
         || ((placements || bindings) && outcome.changed)
-        || ((radio || split || (batch && !ratingContextOnly) || trust || observation || proposeLink || reconcile
+        || ((radio || split || (batch && !ratingContextOnly) || trust || proposeLink || reconcile
             || audioMatch || resolveMatch || authorityRes || acoustIdCand || artworkObs || listingFp) && commit.changed);
     const auto result = encodeOutcome(outcome);
     write(db, "INSERT INTO ops_command VALUES(?1,?2,?3,?4,?5)", command.id, kind, ByteView(body),

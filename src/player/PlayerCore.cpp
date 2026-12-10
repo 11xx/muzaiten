@@ -2967,7 +2967,7 @@ void PlayerCore::appendAndPlay(const Track &track, const QString &actorId)
         pushActorUndoOp(actorId, std::move(op));
         recordQueueHistory(actorId, QStringLiteral("append"), touchedIds);
     }
-    ++m_queueRevision;
+    m_queueRevision->advance();
     emit queueChanged();
     playAt(static_cast<int>(m_queue.size() - 1), true, false, /*explicitJump=*/true);
 }
@@ -3019,7 +3019,7 @@ void PlayerCore::playTracksNext(const QVector<Track> &tracks, const QString &act
             pushActorUndoOp(actorId, std::move(op));
             recordQueueHistory(actorId, QStringLiteral("play-next"), ids);
         }
-        ++m_queueRevision;
+        m_queueRevision->advance();
         if (m_queueIndex < 0 && start < m_queue.size()) {
             // Show the new rows, then start playback (playAt prepares next).
             emit queueChanged();
@@ -3070,7 +3070,7 @@ void PlayerCore::playTracksNext(const QVector<Track> &tracks, const QString &act
     }
     cancelRouteWaitIfRowMovedOrRemoved();
     remapShuffleStateByOccurrence(oldOrder);
-    ++m_queueRevision;
+    m_queueRevision->advance();
     prepareNext();
     emit queueChanged();
 }
@@ -3121,7 +3121,7 @@ void PlayerCore::appendTracks(const QVector<Track> &tracks, const QString &actor
         pushActorUndoOp(actorId, std::move(op));
         recordQueueHistory(actorId, QStringLiteral("append"), ids);
     }
-    ++m_queueRevision;
+    m_queueRevision->advance();
     prepareNext();
     emit queueChanged();
 }
@@ -3142,7 +3142,7 @@ void PlayerCore::restoreEnqueuedTracks(const QVector<std::pair<qsizetype, Track>
     }
     cancelRouteWaitIfRowMovedOrRemoved();
     remapShuffleStateByOccurrence(oldOrder);
-    ++m_queueRevision;
+    m_queueRevision->advance();
     prepareNext();
     emit queueChanged();
 }
@@ -3170,7 +3170,7 @@ void PlayerCore::injectTracks(const QVector<Track> &tracks)
     }
     cancelPendingInjectedServiceStart();
     collapsePlayNextIfStale();
-    ++m_queueRevision;
+    m_queueRevision->advance();
     prepareNext();
     emit queueChanged();
 }
@@ -3240,7 +3240,7 @@ void PlayerCore::insertTracksAt(int destinationRow, const QVector<Track> &tracks
     }
     cancelRouteWaitIfRowMovedOrRemoved();
     remapShuffleStateByOccurrence(oldOrder);
-    ++m_queueRevision;
+    m_queueRevision->advance();
     prepareNext();
     emit queueChanged();
     emit playNextRangeChanged();
@@ -3394,7 +3394,7 @@ void PlayerCore::moveRows(const QVector<int> &rows, int destinationRow, const QS
     cancelPendingInjectedServiceStart();
     cancelRouteWaitIfRowMovedOrRemoved();
     remapShuffleStateByOccurrence(oldOrder);
-    ++m_queueRevision;
+    m_queueRevision->advance();
     prepareNext();
     emit queueChanged();
 }
@@ -3514,7 +3514,7 @@ void PlayerCore::removeRows(const QVector<int> &rows, const QString &actorId)
     cancelPendingInjectedServiceStart();
     cancelRouteWaitIfRowMovedOrRemoved();
     remapShuffleStateByOccurrence(oldOrder);
-    ++m_queueRevision;
+    m_queueRevision->advance();
     prepareNext();
     emit queueChanged();
     if (m_queueIndex >= 0 && m_queueIndex < m_queue.size()) {
@@ -3603,7 +3603,7 @@ void PlayerCore::clearKeepingCurrent(const QString &actorId)
     m_routeWait.reset();
     cancelPendingInjectedServiceStart();
     resetShuffleState();
-    ++m_queueRevision;
+    m_queueRevision->advance();
     prepareNext();
     emit queueChanged();
     if (m_currentTrack.queueOccurrenceId != current.queueOccurrenceId) {
@@ -3661,7 +3661,7 @@ void PlayerCore::clearAll(const QString &actorId)
         }
     }
     resetShuffleState();
-    ++m_queueRevision;
+    m_queueRevision->advance();
     prepareNext();
     emit queueChanged();
     transitionPlayInstanceState(muzaiten::PlayInstanceState::Ended);
@@ -4016,7 +4016,7 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const QString &actorId, QueueUnd
         m_routeWait.reset();
         cancelPendingInjectedServiceStart();
         remapShuffleStateByOccurrence(oldOrder);
-        ++m_queueRevision;
+        m_queueRevision->advance();
         prepareNext();
         emit queueChanged();
         emit playNextRangeChanged();
@@ -4100,7 +4100,7 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const QString &actorId, QueueUnd
         m_routeWait.reset();
         cancelPendingInjectedServiceStart();
         remapShuffleStateByOccurrence(oldOrder);
-        ++m_queueRevision;
+        m_queueRevision->advance();
         prepareNext();
         emit queueChanged();
         emit playNextRangeChanged();
@@ -4215,7 +4215,7 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const QString &actorId, QueueUnd
         m_routeWait.reset();
         cancelPendingInjectedServiceStart();
         remapShuffleStateByOccurrence(oldOrder);
-        ++m_queueRevision;
+        m_queueRevision->advance();
         prepareNext();
         emit queueChanged();
         emit playNextRangeChanged();
@@ -4344,7 +4344,7 @@ PlayerCore::UndoOutcome PlayerCore::applyUndoOp(const QString &actorId, QueueUnd
     m_routeWait.reset();
     cancelPendingInjectedServiceStart();
     remapShuffleStateByOccurrence(oldOrder);
-    ++m_queueRevision;
+    m_queueRevision->advance();
     prepareNext();
     emit queueChanged();
     emit playNextRangeChanged();
@@ -4994,7 +4994,7 @@ void PlayerCore::resetQueue(const QVector<Track> &tracks, int index, int playNex
     if (!stagedRowPreserved || m_pendingStagedStartPath != m_currentTrack.path) {
         m_pendingStagedStartPath.clear();
     }
-    ++m_queueRevision;
+    m_queueRevision->advance();
     if (!preserveActive) {
         ++m_queueResetGeneration;
         m_activePlaybackDetachedByReset = true;
@@ -5753,7 +5753,7 @@ void PlayerCore::commitInjectedLocalTrack(const Track &track, const QString &pla
         pushHistory(m_queueIndex);
         m_shuffleForward.clear();
     }
-    ++m_queueRevision;
+    m_queueRevision->advance();
     emit queueChanged();
 
     m_pendingStagedStartPath.clear();
@@ -5789,7 +5789,7 @@ bool PlayerCore::isPendingInjectedServiceCurrent(quint64 generation, const QStri
     if (generation != m_startGeneration
         || pending.startGeneration != generation
         || pending.occurrence.queueOccurrenceId != occurrenceId
-        || pending.queueRevision != m_queueRevision) {
+        || pending.queueRevision != queueRevision()) {
         return false;
     }
     if (pending.radioPick && pending.providerRevision != m_providerRevision) {
@@ -5853,7 +5853,7 @@ PlayerCore::InjectedAdmission PlayerCore::startInjectedExtensionTrack(
     pending.recordHistory = recordHistory;
     pending.providerRevision = m_providerRevision;
     pending.startGeneration = m_startGeneration;
-    pending.queueRevision = m_queueRevision;
+    pending.queueRevision = queueRevision();
     pending.excludePaths = m_transientExcludePaths;
     pending.excludePaths.insert(occurrence.path);
     m_pendingInjectedServiceStart = pending;
@@ -6167,7 +6167,7 @@ PlayerCore::InjectedAdmission PlayerCore::commitInjectedServiceTrack(
         pushHistory(m_queueIndex);
         m_shuffleForward.clear();
     }
-    ++m_queueRevision;
+    m_queueRevision->advance();
     emit queueChanged();
 
     m_pendingStagedStartPath.clear();

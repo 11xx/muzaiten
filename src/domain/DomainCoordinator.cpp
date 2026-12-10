@@ -196,7 +196,8 @@ std::size_t boundedBytes(const CoreCommand &command)
         // Include per-record dispatch storage and charge empty batches a slot.
         return 1 + bytes + batch->records.size() * sizeof(CatalogueItem);
     }
-    if (std::holds_alternative<AdmitObservation>(command.body))
+    if (std::holds_alternative<AdmitObservation>(command.body)
+        || std::holds_alternative<AdmitObservationAnnotation>(command.body))
         // The checked helper result is capped at 2 MiB before selection.
         return 2 * 1024 * 1024;
     if (const auto *root = std::get_if<BeginFileScan>(&command.body)) {
@@ -894,7 +895,8 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
     // ahead of an accepted interactive command.
     auto invalidated = std::make_shared<bool>(false);
     auto unpublished = projectEnqueue ? std::make_shared<CoreCommandOutcome>() : nullptr;
-    const bool affectsBindings = std::holds_alternative<AdmitCatalogue>(command.body)
+    const auto *observationEdit = std::get_if<AdmitObservationAnnotation>(&command.body);
+    const bool affectsBindings = observationEdit || std::holds_alternative<AdmitCatalogue>(command.body)
         || std::holds_alternative<SetOriginTrust>(command.body) || std::holds_alternative<AdmitObservation>(command.body)
         || std::holds_alternative<SplitRatingBinding>(command.body) || std::holds_alternative<ProposeListingLink>(command.body)
         || std::holds_alternative<ReconcileLegacyIdentities>(command.body)
@@ -905,6 +907,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
         || std::holds_alternative<AdmitArtworkObservation>(command.body)
         || std::holds_alternative<AdmitListingChromaprint>(command.body);
     const bool affectsRatings = std::holds_alternative<EditLocalRating>(command.body)
+        || (observationEdit && std::holds_alternative<RatingEdit>(observationEdit->value))
         || (std::holds_alternative<EditAnnotation>(command.body)
             && std::holds_alternative<RatingEdit>(std::get<EditAnnotation>(command.body).value));
     const QPointer interest(requester ? requester : this);
@@ -919,7 +922,7 @@ CoreResult<DomainRequest> DomainCoordinator::submit(QObject *requester, CoreComm
                 queueObserver(result->queueSnapshotsChanged);
             if (life && result->playlistChanged && playlistReceiver && playlistObserver) playlistObserver();
             if (life && !refreshedSnapshots && (result->catalogueChanged || (affectsRatings && result->changed)))
-                notifySavedQueueInvalidation(affectsRatings && !result->catalogueChanged);
+                notifySavedQueueInvalidation(affectsRatings);
         }
         if (life && projectEnqueue)
             projectEnqueue(result ? &*result : (unpublished->committedQueueKey.empty() ? nullptr : unpublished.get()));

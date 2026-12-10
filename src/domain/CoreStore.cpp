@@ -4922,6 +4922,17 @@ CoreCommandOutcome executeCoreCommand(const Database &, const CoreCommand &, con
     const LegacyReconciliationContext * = nullptr);
 }
 
+namespace {
+std::atomic<std::shared_ptr<const ObservationAnnotationCommitHook>> observationAnnotationCommitHook;
+}
+
+ObservationAnnotationCommitHook setObservationAnnotationCommitHookForTesting(ObservationAnnotationCommitHook hook)
+{
+    const auto previous = observationAnnotationCommitHook.exchange(
+        hook ? std::make_shared<const ObservationAnnotationCommitHook>(std::move(hook)) : nullptr);
+    return previous ? *previous : ObservationAnnotationCommitHook{};
+}
+
 CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
     const std::function<bool()> &cancelled, bool &invalidated, CoreCommandOutcome *unpublishedEnqueue)
 {
@@ -4932,6 +4943,9 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
         std::optional<detail::LegacyReconciliationContext> reconcileContext;
         StorePaths::LibraryRootsLock rootsLock;
         std::function<void()> beforeCommit;
+        if (std::holds_alternative<AdmitObservationAnnotation>(command.body)) {
+            if (auto hook = observationAnnotationCommitHook.load()) beforeCommit = *hook;
+        }
         if (capture) beforeCommit = [&] { verifyFileRead(db->sql, *capture, true); };
         if (const auto *adHoc = std::get_if<AdmitAdHocLocalFile>(&command.body))
             beforeCommit = [&] { detail::verifyAdHocDiskWitness(adHoc->nativePath, adHoc->witness, true); };
@@ -4962,7 +4976,8 @@ CoreResult<CoreCommandOutcome> CoreStore::execute(const CoreCommand &command,
                     StorePaths::LibraryRootsLock &lock;
                     ~ReleaseRootsLock() { lock.unlock(); }
                 } release{rootsLock};
-                db->sources.commit(tx, commit, catalogueChanged, cancelled, beforeCommit);
+                db->sources.commit(tx, commit, catalogueChanged, cancelled, beforeCommit,
+                    command.queueRevision ? &*command.queueRevision : nullptr);
             },
             reconcileContext ? &*reconcileContext : nullptr);
         auto published = storeResult([&] { PairProtocol::publish(*this); });

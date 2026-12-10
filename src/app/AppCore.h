@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstddef>
 #include <deque>
+#include <expected>
 #include <list>
 #include <memory>
 #include <optional>
@@ -491,9 +492,16 @@ private:
     QVector<Track> portableTracks(const QString &kind, const QString &id) const;
     Track ipcPathTrack(const RadioSources &sources, const QString &path) const;
     QString queuePrecondition(const QJsonObject &args) const;
+    struct ExtensionAdmission {
+        Track track;
+        std::optional<ExtensionTrackOwnerKey> owner;
+        std::optional<muzaiten::domain::AdmitObservation> command;
+    };
+    std::expected<ExtensionAdmission, QString> prepareExtensionAdmission(Track track);
+    void patchAdmittedExtensionTrack(const ExtensionAdmission &admission);
     using AnnotationReply = std::function<void(QJsonObject)>;
     void editPortableAnnotation(const Track &track, QString recording, const QString &preference,
-                                int rating, AnnotationReply reply, std::function<bool()> stillCurrent = {});
+                                int rating, AnnotationReply reply, std::optional<muzaiten::QueueRevision::Fence> queueRevision = {});
     QJsonObject handlePortableIpc(const QString &command, const QJsonObject &args);
     std::shared_ptr<QTemporaryDir> m_portableTransfer;
     std::weak_ptr<QTemporaryDir> m_portableActive;

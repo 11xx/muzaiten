@@ -10687,6 +10687,198 @@ for raw in sys.stdin:
         QVERIFY(player.queue().at(3).hasUserRating);
     }
 
+    void fencedExtensionAnnotation_data()
+    {
+        QTest::addColumn<bool>("staleBeforeCommit");
+        QTest::addColumn<bool>("removeAfterCommit");
+        QTest::addColumn<bool>("preference");
+        QTest::newRow("stale-before-commit") << true << false << false;
+        QTest::newRow("valid-rating") << false << false << false;
+        QTest::newRow("valid-preference") << false << false << true;
+        QTest::newRow("removed-after-commit") << false << true << false;
+    }
+
+    void fencedExtensionAnnotation()
+    {
+        QFETCH(bool, staleBeforeCommit);
+        QFETCH(bool, removeAfterCommit);
+        QFETCH(bool, preference);
+
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(root.path()));
+        const auto extension = u"example.annotation.atomic"_s;
+        QVERIFY(writeAccountRoutingHelper(root, extension, root.filePath(u"data/extensions"_s),
+            root.filePath(u"resolves.jsonl"_s), true));
+
+        const auto generation = domain::GenerationId::mint();
+        const auto profile = StoreGeneration::select().profile();
+        const auto corePath = domain::CorePath::checked(profile, generation);
+        const auto historyPath = domain::HistoryPath::checked(profile, generation);
+        QVERIFY(corePath && historyPath);
+        {
+            std::optional<domain::CoreResult<void>> ready;
+            domain::DomainCoordinator seed(*historyPath, domain::DomainOpen::InitializePair,
+                [&](auto result) { ready = std::move(result); });
+            QVERIFY(QTest::qWaitFor([&] { return ready.has_value(); }) && *ready);
+            bool closed = false;
+            seed.close([&] { closed = true; });
+            QVERIFY(QTest::qWaitFor([&] { return closed; }));
+        }
+
+        RuntimeFixture runtime;
+        QVERIFY2(runtime.start({}, 10000, &generation), qPrintable(runtime.startupError()));
+        auto &app = runtime.core();
+        auto &host = *app.extensionHost();
+        auto &player = *app.player();
+        QVERIFY(QTest::qWaitFor([&] {
+            return host.handleIpc(u"extensions-status"_s, {}).value(u"storage_ready"_s).toBool();
+        }));
+        QVERIFY2(host.setEnabled(extension, true), qPrintable(host.lastError()));
+        QVERIFY(host.handleIpc(u"extensions-connect"_s, {{u"id"_s, extension}}).value(u"ok"_s).toBool());
+        QVERIFY(QTest::qWaitFor([&] { return !host.activeConnectionId(extension).isEmpty(); }));
+
+        Track track;
+        track.path = MediaRef{extension, u"FreshAnnotation01"_s}.toUri();
+        track.title = u"Fresh annotation"_s;
+        track.extensionConnectionId = host.activeConnectionId(extension);
+        player.resetQueue({track});
+        const auto revision = player.queueRevision();
+        const auto occurrence = player.queue().front().queueOccurrenceId;
+        QVERIFY(!occurrence.isEmpty());
+        QVERIFY(!player.queue().front().localCatalogue);
+
+        const auto heldCounts = [&] {
+            return querySqlStr(corePath->filePath(), uR"(
+                SELECT (SELECT count(*) FROM record) || ',' ||
+                       (SELECT count(*) FROM ops_observation_identity) || ',' ||
+                       (SELECT count(*) FROM ops_command WHERE kind='annotation') || ',' ||
+                       (SELECT count(*) FROM ops_source_group) || ',' ||
+                       (SELECT revision FROM ops_catalogue_revision)
+            )"_s);
+        };
+        const auto before = heldCounts();
+        QVERIFY(!before.isEmpty());
+
+        struct CommitBarrier {
+            std::binary_semaphore staged{0}, resume{0};
+        };
+        const auto barrier = std::make_shared<CommitBarrier>();
+        bool released = false;
+        const auto previousHook = domain::setObservationAnnotationCommitHookForTesting(staleBeforeCommit
+            ? domain::ObservationAnnotationCommitHook([barrier] {
+                barrier->staged.release();
+                barrier->resume.acquire();
+              })
+            : domain::ObservationAnnotationCommitHook{});
+        const QScopeGuard restoreHook([&] {
+            if (!released && staleBeforeCommit) barrier->resume.release();
+            domain::setObservationAnnotationCommitHookForTesting(previousHook);
+        });
+
+        bool removedAtProjection = false;
+        std::optional<unsigned> ratingAtProjection;
+        QObject projectionWitness;
+        if (removeAfterCommit) {
+            QObject::connect(&player, &PlayerCore::queueChanged, &projectionWitness, [&] {
+                if (removedAtProjection || player.queue().isEmpty()) return;
+                const auto &queued = player.queue().front();
+                if (!queued.localCatalogue) return;
+                if (const auto core = domain::CoreStore::open(*corePath); core) {
+                    const auto installation = core->installation();
+                    const std::array subjects{queued.localCatalogue->recording.toStdString()};
+                    if (installation) {
+                        const auto ratings = core->activeRatings(installation->listener, subjects);
+                        if (ratings && ratings->size() == 1) ratingAtProjection = ratings->front().score;
+                    }
+                }
+                removedAtProjection = true;
+                player.resetQueue({});
+            });
+        }
+
+        QVERIFY(app.ipc() && !app.ipc()->serverPath().isEmpty());
+        QLocalSocket socket;
+        socket.connectToServer(app.ipc()->serverPath());
+        QVERIFY(QTest::qWaitFor([&] { return socket.state() == QLocalSocket::ConnectedState; }));
+        QJsonObject args{{u"occurrence"_s, occurrence}, {u"revision"_s, static_cast<qint64>(revision)}};
+        if (preference) args.insert(u"preference"_s, u"like"_s);
+        else args.insert(u"rating"_s, 71);
+        const QJsonObject request{{u"command"_s, preference ? u"prefer"_s : u"rate"_s}, {u"args"_s, args}};
+        const auto line = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';
+        QCOMPARE(socket.write(line), line.size());
+        socket.flush();
+
+        if (staleBeforeCommit) {
+            QVERIFY(QTest::qWaitFor([&] { return barrier->staged.try_acquire(); }));
+            QCOMPARE(heldCounts(), before);
+            player.resetQueue({});
+            QVERIFY(player.queueRevision() > revision);
+            released = true;
+            barrier->resume.release();
+        }
+
+        QByteArray buffer;
+        QVERIFY(QTest::qWaitFor([&] {
+            buffer += socket.readAll();
+            return buffer.contains('\n');
+        }));
+        const auto reply = QJsonDocument::fromJson(buffer.left(buffer.indexOf('\n'))).object();
+        socket.disconnectFromServer();
+
+        const auto core = domain::CoreStore::open(*corePath);
+        QVERIFY(core);
+        const auto observation = resolveExtensionObservation(*core, *app.serviceRouting(), track);
+        if (staleBeforeCommit) {
+            QVERIFY(!reply.value(u"ok"_s).toBool());
+            QCOMPARE(reply.value(u"error"_s).toString(), u"Queue revision is stale or invalid"_s);
+            QVERIFY(!observation.found());
+            QCOMPARE(heldCounts(), before);
+            QVERIFY(player.queue().isEmpty());
+            return;
+        }
+
+        QVERIFY2(reply.value(u"ok"_s).toBool(), buffer.constData());
+        const auto receipt = reply.value(preference ? u"preferenceEdit"_s : u"ratingEdit"_s).toObject();
+        QVERIFY(receipt.value(u"id"_s).toString().startsWith(u"edit_"_s));
+        QVERIFY(observation.found());
+        const auto recording = core->find(observation.recordingId);
+        const auto listing = core->find(observation.listingId);
+        QVERIFY(recording && *recording && listing && *listing);
+        QCOMPARE(receipt.value(preference ? u"subject"_s : u"recording"_s).toString(),
+            QString::fromStdString(observation.recordingId));
+        QCOMPARE(querySqlStr(corePath->filePath(), u"SELECT count(*) FROM ops_source_group"_s), u"1"_s);
+        const auto installation = core->installation();
+        QVERIFY(installation);
+        if (preference) {
+            const auto view = core->preferenceView(installation->listener, observation.recordingId);
+            QVERIFY(view && view->value == domain::Preference::Like);
+            QCOMPARE(receipt.value(u"value"_s).toString(), u"like"_s);
+        } else {
+            const std::array subjects{observation.recordingId};
+            const auto ratings = core->activeRatings(installation->listener, subjects);
+            QVERIFY(ratings && ratings->size() == 1 && ratings->front().score == 71u);
+            QCOMPARE(receipt.value(u"value"_s).toInt(), 71);
+        }
+        if (removeAfterCommit) {
+            QVERIFY(removedAtProjection);
+            QCOMPARE(ratingAtProjection, std::optional(71u));
+            QVERIFY(player.queueRevision() > revision && player.queue().isEmpty());
+        } else {
+            QCOMPARE(player.queueRevision(), revision);
+            QCOMPARE(player.queue().size(), 1);
+            const auto &queued = player.queue().front();
+            QCOMPARE(queued.queueOccurrenceId, occurrence);
+            QVERIFY(queued.localCatalogue);
+            QCOMPARE(queued.localCatalogue->recording, QString::fromStdString(observation.recordingId));
+            QCOMPARE(queued.extensionListingId, QString::fromStdString(observation.listingId));
+            if (!preference) {
+                QVERIFY(queued.hasUserRating);
+                QCOMPARE(queued.effectiveRating0To100, 71);
+            }
+        }
+    }
+
     void unpinnedConnectedAndConnectionlessAdmissionMatchPlayerOwner()
     {
         QTemporaryDir stateRoot;

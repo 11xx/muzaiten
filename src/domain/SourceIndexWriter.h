@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/QueueRevision.h"
 #include "domain/SourceIndex.h"
 
 #include <QString>
@@ -33,7 +34,7 @@ public:
     void publish(std::shared_ptr<PublishedSources> published, const std::function<bool()> &cancelled,
         const QString &cachePath = {}, const QString &dbPath = {});
     void commit(Transaction &tx, const CatalogueCommit &change, bool catalogueChanged, const std::function<bool()> &cancelled,
-        const std::function<void()> &beforeCommit = {});
+        const std::function<void()> &beforeCommit = {}, const QueueRevision::Fence *queueRevision = nullptr);
 
 private:
     const Database &db;

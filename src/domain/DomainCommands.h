@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/QueueRevision.h"
 #include "core/ScanRoot.h"
 #include "domain/HistoryStore.h"
 #include "domain/binding/FileContentProof.h"
@@ -47,11 +48,18 @@ struct SetOriginTrust {
 
 struct RatingEdit { std::optional<unsigned> score; };
 struct PreferenceEdit { std::optional<Preference> preference; };
+using AnnotationValue = std::variant<RatingEdit, PreferenceEdit>;
+
+struct AdmitObservationAnnotation {
+    AdmitObservation observation;
+    std::int64_t at;
+    AnnotationValue value;
+};
 
 struct EditAnnotation {
     std::string listener, subject;
     std::int64_t at;
-    std::variant<RatingEdit, PreferenceEdit> value;
+    AnnotationValue value;
     std::optional<std::vector<std::string>> expectedHeads = {};
 };
 
@@ -403,12 +411,13 @@ struct CoreCommand {
     // For an annotation this is also the portable edit TypeID. Other
     // commands use an independent, opaque client ID.
     std::string id;
-    std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation,
+    std::variant<AdmitCatalogue, SetOriginTrust, EditAnnotation, AdmitObservation, AdmitObservationAnnotation,
         BeginFileScan, UpdateFilePlacements, CompleteFileCapture, DeferFileCapture, FinishFileScan, ApplyFileBindings, StageFileBindingRestore,
         EditLocalRating, ChangeRatingIntent, ResolveRatingDifference, SplitRatingBinding, PlaylistCommand, QueueCommand, EditRadioAnnotations,
         ProposeListingLink, ReconcileLegacyIdentities, AdmitAdHocLocalFile, AdmitFileChromaprint, AdmitAudioMatch, ResolveAudioMatch,
         AdmitAuthorityResolution, AdmitAcoustIdCandidates, AdmitArtworkObservation, AdmitListingChromaprint> body;
     std::optional<std::uint64_t> expectedFrontier;
+    std::optional<QueueRevision::Fence> queueRevision = {};
 };
 
 struct LinkProposalOutcome {

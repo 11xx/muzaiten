@@ -353,6 +353,8 @@ using LegacyIdentityCommitHook = std::function<void(LegacyIdentityCommitStage)>;
 LegacyIdentityCommitHook setLegacyIdentityCommitHookForTesting(LegacyIdentityCommitHook hook);
 using AdHocFileCommitHook = std::function<void()>;
 AdHocFileCommitHook setAdHocFileCommitHookForTesting(AdHocFileCommitHook hook);
+using ObservationAnnotationCommitHook = std::function<void()>;
+ObservationAnnotationCommitHook setObservationAnnotationCommitHookForTesting(ObservationAnnotationCommitHook hook);
 
 // Thread-confined connection. A ReadSnapshot pins one committed SQLite read
 // transaction for its lifetime. A ReusableRead handle stays outside any SQLite
