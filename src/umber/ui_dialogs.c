@@ -4930,8 +4930,7 @@ bool mzt_dialogs_handle_mouse_up(mzt_ui *ui) {
         handled = true;
     }
     for (int i = 0; i < 3; ++i) {
-        if (ui->dlg.inputs[i].dragging) {
-            (void)p6_text_input_mouse_up(&ui->dlg.inputs[i]);
+        if (p6_text_input_mouse_up(&ui->dlg.inputs[i])) {
             handled = true;
         }
     }

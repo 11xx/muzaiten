@@ -1,232 +1,181 @@
-#include "p6_controls.h"
+#include "p6_shell.h"
+#include "p6_utf8.h"
 
 #include <string.h>
 
-#include "p6_utf8.h"
-
-static void password_selection_bytes(const p6_password_field *field, size_t *out_start, size_t *out_end) {
-    if (field->anchor_byte <= field->caret_byte) {
-        *out_start = field->anchor_byte;
-        *out_end = field->caret_byte;
-    } else {
-        *out_start = field->caret_byte;
-        *out_end = field->anchor_byte;
-    }
+static ush_password shell_password(const p6_password_field *field) {
+    return (ush_password){
+        .backing_buf = field->backing_buf,
+        .backing_cap = field->backing_cap,
+        .byte_len = field->byte_len,
+        .caret_byte = field->caret_byte,
+        .anchor_byte = field->anchor_byte,
+        .focused = field->focused,
+        .reveal = field->reveal,
+    };
 }
 
-static bool password_delete_range(p6_password_field *field, size_t start, size_t end) {
-    if (end <= start || end > field->byte_len) {
-        return false;
-    }
-    size_t old_len = field->byte_len;
-    size_t removed = end - start;
-    size_t tail = old_len - end;
-    if (tail > 0U) {
-        memmove(field->backing_buf + start, field->backing_buf + end, tail);
-    }
-    size_t new_len = old_len - removed;
-    p6_secure_zero(field->backing_buf + new_len, removed);
-    field->byte_len = new_len;
-    field->caret_byte = start;
-    field->anchor_byte = start;
-    return true;
+static void sync_password(p6_password_field *field, const ush_password *control) {
+    field->backing_buf = control->backing_buf;
+    field->backing_cap = control->backing_cap;
+    field->byte_len = control->byte_len;
+    field->caret_byte = control->caret_byte;
+    field->anchor_byte = control->anchor_byte;
+    field->focused = control->focused;
+    field->reveal = control->reveal;
 }
 
 p6_status p6_password_init(p6_password_field *field, uint64_t id, const char *label, uint32_t label_len,
                            char *backing_buf, size_t backing_cap) {
-    if (field == NULL || backing_buf == NULL || backing_cap == 0U || (label == NULL && label_len > 0U)) {
+    if (field == NULL || (label == NULL && label_len > 0U)) {
         return P6_ERR_INVALID_ARG;
     }
-    p6_secure_zero(backing_buf, backing_cap);
-    *field = (p6_password_field){
-        .id = id,
-        .label = label,
-        .label_len = label_len,
-        .backing_buf = backing_buf,
-        .backing_cap = backing_cap,
-        .byte_len = 0U,
-        .caret_byte = 0U,
-        .anchor_byte = 0U,
-        .focused = false,
-        .reveal = false,
-    };
-    return P6_OK;
-}
-
-void p6_password_clear(p6_password_field *field) {
-    if (field == NULL) {
-        return;
+    ush_password control;
+    ush_status status = ush_password_init(&control, backing_buf, backing_cap);
+    if (status == USH_OK) {
+        *field = (p6_password_field){.id = id, .label = label, .label_len = label_len};
+        sync_password(field, &control);
     }
-    p6_secure_zero(field->backing_buf, field->backing_cap);
-    field->byte_len = 0U;
-    field->caret_byte = 0U;
-    field->anchor_byte = 0U;
+    return p6_shell_status(status);
 }
 
 void p6_password_deinit(p6_password_field *field) {
-    if (field == NULL) {
-        return;
+    if (field != NULL) {
+        ush_password control = shell_password(field);
+        ush_password_deinit(&control);
+        ush_secure_zero(field, sizeof *field);
     }
-    p6_secure_zero(field->backing_buf, field->backing_cap);
-    p6_secure_zero(field, sizeof *field);
+}
+
+void p6_password_clear(p6_password_field *field) {
+    if (field != NULL) {
+        ush_password control = shell_password(field);
+        ush_password_clear(&control);
+        sync_password(field, &control);
+    }
 }
 
 void p6_password_set_focused(p6_password_field *field, bool focused) {
     if (field != NULL) {
-        field->focused = focused;
+        ush_password control = shell_password(field);
+        ush_password_set_focused(&control, focused);
+        sync_password(field, &control);
     }
 }
 
 void p6_password_set_reveal(p6_password_field *field, bool reveal) {
     if (field != NULL) {
-        field->reveal = reveal;
+        ush_password control = shell_password(field);
+        ush_password_set_reveal(&control, reveal);
+        sync_password(field, &control);
     }
 }
 
 p6_status p6_password_insert_utf8(p6_password_field *field, const char *utf8, size_t len) {
-    if (field == NULL || field->backing_buf == NULL) {
+    if (field == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    p6_status valid = p6_utf8_validate_single_line(utf8, len);
-    if (valid != P6_OK) {
-        return valid;
-    }
-    size_t sel_start = 0U;
-    size_t sel_end = 0U;
-    password_selection_bytes(field, &sel_start, &sel_end);
-    size_t sel_len = sel_end - sel_start;
-    size_t kept = field->byte_len - sel_len;
-    if (len > field->backing_cap || kept > field->backing_cap - len) {
-        return P6_ERR_NO_CAPACITY;
-    }
-
-    size_t old_len = field->byte_len;
-    size_t tail = old_len - sel_end;
-    size_t new_len = kept + len;
-    if (tail > 0U && sel_start + len != sel_end) {
-        memmove(field->backing_buf + sel_start + len, field->backing_buf + sel_end, tail);
-    }
-    if (len > 0U) {
-        memcpy(field->backing_buf + sel_start, utf8, len);
-    }
-    if (new_len < old_len) {
-        p6_secure_zero(field->backing_buf + new_len, old_len - new_len);
-    }
-    field->byte_len = new_len;
-    field->caret_byte = sel_start + len;
-    field->anchor_byte = field->caret_byte;
-    return P6_OK;
+    ush_password control = shell_password(field);
+    ush_status status = ush_password_insert_utf8(&control, utf8, len);
+    sync_password(field, &control);
+    return p6_shell_status(status);
 }
 
 p6_status p6_password_backspace(p6_password_field *field) {
-    if (field == NULL || field->backing_buf == NULL) {
+    if (field == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    size_t sel_start = 0U;
-    size_t sel_end = 0U;
-    password_selection_bytes(field, &sel_start, &sel_end);
-    if (sel_end > sel_start) {
-        (void)password_delete_range(field, sel_start, sel_end);
-        return P6_OK;
-    }
-    if (field->caret_byte == 0U) {
-        return P6_OK;
-    }
-    size_t prev = p6_utf8_prev_grapheme(field->backing_buf, field->byte_len, field->caret_byte);
-    (void)password_delete_range(field, prev, field->caret_byte);
-    return P6_OK;
+    ush_password control = shell_password(field);
+    ush_status status = ush_password_backspace(&control);
+    sync_password(field, &control);
+    return p6_shell_status(status);
 }
 
 p6_status p6_password_delete(p6_password_field *field) {
-    if (field == NULL || field->backing_buf == NULL) {
+    if (field == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    size_t sel_start = 0U;
-    size_t sel_end = 0U;
-    password_selection_bytes(field, &sel_start, &sel_end);
-    if (sel_end > sel_start) {
-        (void)password_delete_range(field, sel_start, sel_end);
-        return P6_OK;
-    }
-    if (field->caret_byte >= field->byte_len) {
-        return P6_OK;
-    }
-    size_t next = p6_utf8_next_grapheme(field->backing_buf, field->byte_len, field->caret_byte);
-    (void)password_delete_range(field, field->caret_byte, next);
-    return P6_OK;
+    ush_password control = shell_password(field);
+    ush_status status = ush_password_delete(&control);
+    sync_password(field, &control);
+    return p6_shell_status(status);
 }
 
 p6_status p6_password_move_left(p6_password_field *field, bool extend_selection) {
-    if (field == NULL || field->backing_buf == NULL) {
+    if (field == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    size_t sel_start = 0U;
-    size_t sel_end = 0U;
-    password_selection_bytes(field, &sel_start, &sel_end);
-    if (!extend_selection && sel_end > sel_start) {
-        field->caret_byte = sel_start;
-        field->anchor_byte = sel_start;
-        return P6_OK;
-    }
-    if (field->caret_byte > 0U) {
-        field->caret_byte = p6_utf8_prev_grapheme(field->backing_buf, field->byte_len, field->caret_byte);
-    }
-    if (!extend_selection) {
-        field->anchor_byte = field->caret_byte;
-    }
-    return P6_OK;
+    ush_password control = shell_password(field);
+    ush_status status = ush_password_move_left(&control, extend_selection);
+    sync_password(field, &control);
+    return p6_shell_status(status);
 }
 
 p6_status p6_password_move_right(p6_password_field *field, bool extend_selection) {
-    if (field == NULL || field->backing_buf == NULL) {
+    if (field == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    size_t sel_start = 0U;
-    size_t sel_end = 0U;
-    password_selection_bytes(field, &sel_start, &sel_end);
-    if (!extend_selection && sel_end > sel_start) {
-        field->caret_byte = sel_end;
-        field->anchor_byte = sel_end;
-        return P6_OK;
-    }
-    if (field->caret_byte < field->byte_len) {
-        field->caret_byte = p6_utf8_next_grapheme(field->backing_buf, field->byte_len, field->caret_byte);
-    }
-    if (!extend_selection) {
-        field->anchor_byte = field->caret_byte;
-    }
-    return P6_OK;
+    ush_password control = shell_password(field);
+    ush_status status = ush_password_move_right(&control, extend_selection);
+    sync_password(field, &control);
+    return p6_shell_status(status);
 }
 
 p6_status p6_password_move_home(p6_password_field *field, bool extend_selection) {
-    if (field == NULL || field->backing_buf == NULL) {
+    if (field == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    field->caret_byte = 0U;
-    if (!extend_selection) {
-        field->anchor_byte = 0U;
-    }
-    return P6_OK;
+    ush_password control = shell_password(field);
+    ush_status status = ush_password_move_home(&control, extend_selection);
+    sync_password(field, &control);
+    return p6_shell_status(status);
 }
 
 p6_status p6_password_move_end(p6_password_field *field, bool extend_selection) {
-    if (field == NULL || field->backing_buf == NULL) {
+    if (field == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    field->caret_byte = field->byte_len;
-    if (!extend_selection) {
-        field->anchor_byte = field->byte_len;
-    }
-    return P6_OK;
+    ush_password control = shell_password(field);
+    ush_status status = ush_password_move_end(&control, extend_selection);
+    sync_password(field, &control);
+    return p6_shell_status(status);
 }
 
 p6_status p6_password_select_all(p6_password_field *field) {
-    if (field == NULL || field->backing_buf == NULL) {
+    if (field == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    field->anchor_byte = 0U;
-    field->caret_byte = field->byte_len;
-    return P6_OK;
+    ush_password control = shell_password(field);
+    ush_status status = ush_password_select_all(&control);
+    sync_password(field, &control);
+    return p6_shell_status(status);
+}
+
+p6_status p6_password_cut(p6_password_field *field, char *out_buf, size_t cap, size_t *out_len) {
+    (void)out_buf;
+    (void)cap;
+    (void)out_len;
+    if (field == NULL) {
+        return P6_ERR_INVALID_ARG;
+    }
+    ush_password control = shell_password(field);
+    ush_status status = ush_password_cut(&control);
+    sync_password(field, &control);
+    return p6_shell_status(status);
+}
+
+p6_status p6_password_handle_key(p6_password_field *field, p6_key_event event, char *out_clipboard,
+                                 size_t clipboard_cap, size_t *out_clipboard_len) {
+    (void)out_clipboard;
+    (void)clipboard_cap;
+    (void)out_clipboard_len;
+    if (field == NULL) {
+        return P6_ERR_INVALID_ARG;
+    }
+    ush_password control = shell_password(field);
+    ush_status status = ush_password_handle_key(&control, p6_shell_key(event));
+    sync_password(field, &control);
+    return p6_shell_status(status);
 }
 
 p6_status p6_password_copy(const p6_password_field *field, char *out_buf, size_t cap, size_t *out_len) {
@@ -236,121 +185,64 @@ p6_status p6_password_copy(const p6_password_field *field, char *out_buf, size_t
     if (field == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    return P6_ERR_PROTECTED;
-}
-
-p6_status p6_password_cut(p6_password_field *field, char *out_buf, size_t cap, size_t *out_len) {
-    (void)out_buf;
-    (void)cap;
-    (void)out_len;
-    if (field == NULL || field->backing_buf == NULL) {
-        return P6_ERR_INVALID_ARG;
-    }
-    size_t sel_start = 0U;
-    size_t sel_end = 0U;
-    password_selection_bytes(field, &sel_start, &sel_end);
-    if (sel_end > sel_start) {
-        (void)password_delete_range(field, sel_start, sel_end);
-    }
-    return P6_ERR_PROTECTED;
-}
-
-p6_status p6_password_handle_key(p6_password_field *field, p6_key_event event, char *out_clipboard,
-                                 size_t clipboard_cap, size_t *out_clipboard_len) {
-    if (field == NULL) {
-        return P6_ERR_INVALID_ARG;
-    }
-    bool ctrl = (event.mods & P6_MOD_CTRL) != 0U;
-    bool shift = (event.mods & P6_MOD_SHIFT) != 0U;
-
-    if (ctrl) {
-        if (event.key == P6_KEY_C) {
-            return p6_password_copy(field, out_clipboard, clipboard_cap, out_clipboard_len);
-        }
-        if (event.key == P6_KEY_X) {
-            return p6_password_cut(field, out_clipboard, clipboard_cap, out_clipboard_len);
-        }
-        if (event.key == P6_KEY_A) {
-            return p6_password_select_all(field);
-        }
-        return P6_OK;
-    }
-
-    switch (event.key) {
-    case P6_KEY_BACKSPACE:
-        return p6_password_backspace(field);
-    case P6_KEY_DELETE:
-        return p6_password_delete(field);
-    case P6_KEY_LEFT:
-        return p6_password_move_left(field, shift);
-    case P6_KEY_RIGHT:
-        return p6_password_move_right(field, shift);
-    case P6_KEY_HOME:
-        return p6_password_move_home(field, shift);
-    case P6_KEY_END:
-        return p6_password_move_end(field, shift);
-    default:
-        return P6_OK;
-    }
+    ush_password control = shell_password(field);
+    return p6_shell_status(ush_password_copy(&control));
 }
 
 uint32_t p6_password_grapheme_count(const p6_password_field *field) {
-    if (field == NULL || field->backing_buf == NULL) {
+    if (field == NULL) {
         return 0U;
     }
-    return p6_utf8_count_graphemes(field->backing_buf, field->byte_len);
+    ush_password control = shell_password(field);
+    return ush_password_grapheme_count(&control);
 }
 
 p6_status p6_password_format_masked(const p6_password_field *field, char *out_buf, size_t cap, size_t *out_len) {
-    if (field == NULL || out_buf == NULL || cap == 0U) {
+    if (field == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    static const char bullet[3] = {'\xE2', '\x80', '\xA2'};
-    uint32_t count = p6_password_grapheme_count(field);
-    size_t needed = (size_t)count * sizeof bullet;
-    if (needed + 1U > cap) {
-        return P6_ERR_NO_CAPACITY;
-    }
-    for (uint32_t i = 0U; i < count; i++) {
-        memcpy(out_buf + (size_t)i * sizeof bullet, bullet, sizeof bullet);
-    }
-    out_buf[needed] = '\0';
-    if (out_len != NULL) {
-        *out_len = needed;
-    }
-    return P6_OK;
+    ush_password control = shell_password(field);
+    return p6_shell_status(ush_password_format_masked(&control, out_buf, cap, out_len));
 }
 
 p6_status p6_password_snapshot_read(const p6_password_field *field, p6_password_snapshot *out_snap) {
     if (field == NULL || out_snap == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    p6_password_snapshot snap = {0};
-    snap.id = field->id;
-    snap.role = "password";
-    snap.is_protected = true;
-    snap.focused = field->focused;
-    snap.revealed = field->reveal;
-
-    uint32_t count = p6_password_grapheme_count(field);
-    size_t sel_start_b = 0U;
-    size_t sel_end_b = 0U;
-    password_selection_bytes(field, &sel_start_b, &sel_end_b);
-
-    snap.masked_length = count;
-    snap.caret_index = p6_utf8_grapheme_index_at(field->backing_buf, field->byte_len, field->caret_byte);
-    snap.sel_start = p6_utf8_grapheme_index_at(field->backing_buf, field->byte_len, sel_start_b);
-    snap.sel_end = p6_utf8_grapheme_index_at(field->backing_buf, field->byte_len, sel_end_b);
-
-    static const char bullet[3] = {'\xE2', '\x80', '\xA2'};
-    uint32_t max_bullets = (uint32_t)((sizeof snap.masked_text - 1U) / sizeof bullet);
-    uint32_t emit = count < max_bullets ? count : max_bullets;
-    for (uint32_t i = 0U; i < emit; i++) {
-        memcpy(snap.masked_text + (size_t)i * sizeof bullet, bullet, sizeof bullet);
+    ush_password control = shell_password(field);
+    ush_password_snapshot snapshot;
+    ush_status status = ush_password_snapshot_read(&control, &snapshot);
+    if (status != USH_OK) {
+        return p6_shell_status(status);
     }
-    snap.masked_text_len = emit * (uint32_t)sizeof bullet;
-    snap.masked_text[snap.masked_text_len] = '\0';
 
+    p6_password_snapshot snap = {
+        .id = field->id,
+        .role = "password",
+        .is_protected = snapshot.is_protected,
+        .focused = snapshot.focused,
+        .revealed = snapshot.revealed,
+        .masked_length = snapshot.masked_length,
+        .caret_index = snapshot.caret_index,
+        .sel_start = snapshot.sel_start,
+        .sel_end = snapshot.sel_end,
+    };
+
+    /* The snapshot has room for at most 127 UTF-8 bullets. */
+    const size_t max_bullets = (sizeof snap.masked_text - 1U) / (sizeof "•" - 1U);
+    if (snapshot.masked_length > max_bullets) {
+        size_t end = 0U;
+        for (size_t i = 0U; i < max_bullets; i++) {
+            end = umber_grapheme_next(control.backing_buf, control.byte_len, end);
+        }
+        control.byte_len = end;
+    }
+    size_t masked_len = 0U;
+    status = ush_password_format_masked(&control, snap.masked_text, sizeof snap.masked_text, &masked_len);
+    if (status != USH_OK) {
+        return p6_shell_status(status);
+    }
+    snap.masked_text_len = (uint32_t)masked_len;
     *out_snap = snap;
     return P6_OK;
 }

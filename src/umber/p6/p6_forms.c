@@ -1,69 +1,80 @@
-#include "p6_controls.h"
-
-#include <errno.h>
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
+#include "p6_shell.h"
 #include "p6_utf8.h"
 
+#include <string.h>
+
+static ush_toggle shell_toggle(const p6_toggle *toggle) {
+    return (ush_toggle){
+        .id = toggle->id,
+        .label = {toggle->label, toggle->label_len},
+        .checked = toggle->checked,
+        .focused = toggle->focused,
+    };
+}
+
+static void sync_toggle(p6_toggle *toggle, const ush_toggle *control) {
+    *toggle = (p6_toggle){control->id, control->label.data, (uint32_t)control->label.len,
+                          control->checked, control->focused};
+}
+
 p6_status p6_toggle_init(p6_toggle *toggle, uint64_t id, const char *label, uint32_t label_len, bool initial_checked) {
-    if (toggle == NULL || (label == NULL && label_len > 0U)) {
+    if (toggle == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    *toggle = (p6_toggle){
-        .id = id,
-        .label = label,
-        .label_len = label_len,
-        .checked = initial_checked,
-        .focused = false,
-    };
-    return P6_OK;
+    ush_toggle control;
+    ush_status status = ush_toggle_init(&control, id, (ush_text_view){label, label_len}, initial_checked);
+    if (status == USH_OK) {
+        sync_toggle(toggle, &control);
+    }
+    return p6_shell_status(status);
 }
 
 void p6_toggle_set_focused(p6_toggle *toggle, bool focused) {
-    if (toggle != NULL) {
-        toggle->focused = focused;
+    if (toggle == NULL) {
+        return;
     }
+    ush_toggle control = shell_toggle(toggle);
+    ush_toggle_set_focused(&control, focused);
+    sync_toggle(toggle, &control);
 }
 
 void p6_toggle_set_checked(p6_toggle *toggle, bool checked) {
-    if (toggle != NULL) {
-        toggle->checked = checked;
+    if (toggle == NULL) {
+        return;
     }
+    ush_toggle control = shell_toggle(toggle);
+    ush_toggle_set_checked(&control, checked);
+    sync_toggle(toggle, &control);
 }
 
 bool p6_toggle_activate(p6_toggle *toggle) {
     if (toggle == NULL) {
         return false;
     }
-    toggle->checked = !toggle->checked;
-    return true;
+    ush_toggle control = shell_toggle(toggle);
+    bool handled = ush_toggle_activate(&control);
+    sync_toggle(toggle, &control);
+    return handled;
 }
 
 bool p6_toggle_handle_key(p6_toggle *toggle, p6_key_event event) {
-    if (toggle == NULL || !toggle->focused) {
+    if (toggle == NULL) {
         return false;
     }
-    if ((event.mods & (P6_MOD_CTRL | P6_MOD_ALT | P6_MOD_SUPER)) != 0U) {
-        return false;
-    }
-    if (event.key == P6_KEY_SPACE || event.key == P6_KEY_ENTER) {
-        return p6_toggle_activate(toggle);
-    }
-    return false;
+    ush_toggle control = shell_toggle(toggle);
+    bool handled = ush_toggle_handle_key(&control, p6_shell_key(event));
+    sync_toggle(toggle, &control);
+    return handled;
 }
 
 bool p6_toggle_handle_pointer(p6_toggle *toggle, p6_rect hit_rect, float px, float py, bool pressed) {
-    if (toggle == NULL || !pressed) {
+    if (toggle == NULL) {
         return false;
     }
-    if (!p6_rect_contains(hit_rect, px, py)) {
-        return false;
-    }
-    toggle->focused = true;
-    return p6_toggle_activate(toggle);
+    ush_toggle control = shell_toggle(toggle);
+    bool handled = ush_toggle_handle_pointer(&control, p6_shell_rect(hit_rect), px, py, pressed);
+    sync_toggle(toggle, &control);
+    return handled;
 }
 
 p6_status p6_toggle_snapshot_read(const p6_toggle *toggle, p6_toggle_snapshot *out_snap) {
@@ -102,136 +113,97 @@ p6_status p6_toggle_snapshot_format(const p6_toggle_snapshot *snap, char *out_bu
     return p6_json_finish(&w, out_len);
 }
 
+static ush_select shell_select(const p6_select *select) {
+    /* Input operations use option indices. The host owns the option labels. */
+    return (ush_select){
+        .id = select->id,
+        .label = {select->label, select->label_len},
+        .option_count = select->option_count,
+        .selected_index = select->selected_index,
+        .highlighted_index = select->highlighted_index,
+        .expanded = select->expanded,
+        .focused = select->focused,
+        .popover_flipped = select->popover_flipped,
+    };
+}
+
+static void sync_select(p6_select *select, const ush_select *control) {
+    select->selected_index = (uint32_t)control->selected_index;
+    select->highlighted_index = (uint32_t)control->highlighted_index;
+    select->expanded = control->expanded;
+    select->focused = control->focused;
+    select->popover_flipped = control->popover_flipped;
+}
+
 p6_status p6_select_init(p6_select *select, uint64_t id, const char *label, uint32_t label_len,
                          const p6_select_option *options, uint32_t option_count, uint32_t initial_index) {
-    if (select == NULL || options == NULL || option_count == 0U || option_count > P6_SELECT_MAX_OPTIONS ||
-        initial_index >= option_count || (label == NULL && label_len > 0U)) {
+    if (select == NULL || options == NULL || option_count > P6_SELECT_MAX_OPTIONS) {
         return P6_ERR_INVALID_ARG;
     }
+    ush_text_view labels[P6_SELECT_MAX_OPTIONS];
     for (uint32_t i = 0U; i < option_count; i++) {
-        if (options[i].label == NULL && options[i].label_len > 0U) {
-            return P6_ERR_INVALID_ARG;
-        }
+        labels[i] = (ush_text_view){options[i].label, options[i].label_len};
     }
-    *select = (p6_select){
-        .id = id,
-        .label = label,
-        .label_len = label_len,
-        .options = options,
-        .option_count = option_count,
-        .selected_index = initial_index,
-        .highlighted_index = initial_index,
-        .expanded = false,
-        .focused = false,
-        .popover_flipped = false,
-    };
-    return P6_OK;
+    ush_select control;
+    ush_status status = ush_select_init(&control, id, (ush_text_view){label, label_len},
+                                        labels, option_count, initial_index);
+    if (status == USH_OK) {
+        *select = (p6_select){.id = id, .label = label, .label_len = label_len,
+                              .options = options, .option_count = option_count};
+        sync_select(select, &control);
+    }
+    return p6_shell_status(status);
 }
 
 void p6_select_set_focused(p6_select *select, bool focused) {
-    if (select != NULL) {
-        select->focused = focused;
+    if (select == NULL) {
+        return;
     }
+    ush_select control = shell_select(select);
+    ush_select_set_focused(&control, focused);
+    sync_select(select, &control);
 }
 
 void p6_select_set_expanded(p6_select *select, bool expanded) {
     if (select == NULL) {
         return;
     }
-    select->expanded = expanded;
-    if (expanded) {
-        select->highlighted_index = select->selected_index;
-    }
+    ush_select control = shell_select(select);
+    ush_select_set_expanded(&control, expanded);
+    sync_select(select, &control);
 }
 
 bool p6_select_handle_key(p6_select *select, p6_key_event event) {
-    if (select == NULL || select->option_count == 0U) {
+    if (select == NULL) {
         return false;
     }
-    if ((event.mods & (P6_MOD_CTRL | P6_MOD_ALT | P6_MOD_SUPER)) != 0U) {
-        return false;
-    }
-    if (!select->expanded) {
-        if (!select->focused) {
-            return false;
-        }
-        if (event.key == P6_KEY_ENTER || event.key == P6_KEY_SPACE || event.key == P6_KEY_DOWN ||
-            event.key == P6_KEY_UP) {
-            select->expanded = true;
-            select->highlighted_index = select->selected_index;
-            return true;
-        }
-        return false;
-    }
-
-    switch (event.key) {
-    case P6_KEY_DOWN:
-        if (select->highlighted_index + 1U < select->option_count) {
-            select->highlighted_index++;
-        }
-        return true;
-    case P6_KEY_UP:
-        if (select->highlighted_index > 0U) {
-            select->highlighted_index--;
-        }
-        return true;
-    case P6_KEY_HOME:
-        select->highlighted_index = 0U;
-        return true;
-    case P6_KEY_END:
-        select->highlighted_index = select->option_count - 1U;
-        return true;
-    case P6_KEY_ENTER:
-    case P6_KEY_SPACE:
-        select->selected_index = select->highlighted_index;
-        select->expanded = false;
-        return true;
-    case P6_KEY_ESCAPE:
-        select->highlighted_index = select->selected_index;
-        select->expanded = false;
-        return true;
-    default:
-        return false;
-    }
+    ush_select control = shell_select(select);
+    bool handled = ush_select_handle_key(&control, p6_shell_key(event));
+    sync_select(select, &control);
+    return handled;
 }
 
 bool p6_select_handle_pointer(p6_select *select, p6_rect trigger_rect, p6_rect popover_rect,
                               const p6_rect *option_rects, uint32_t option_rect_count, float px, float py,
                               bool pressed) {
-    if (select == NULL || !pressed || select->option_count == 0U) {
+    if (select == NULL) {
         return false;
     }
-    if (!select->expanded) {
-        if (p6_rect_contains(trigger_rect, px, py)) {
-            select->focused = true;
-            select->expanded = true;
-            select->highlighted_index = select->selected_index;
-            return true;
-        }
-        return false;
+    ush_select control = shell_select(select);
+    ush_rect rects[P6_SELECT_MAX_OPTIONS];
+    uint32_t count = option_rect_count < select->option_count ? option_rect_count : select->option_count;
+    if (count > P6_SELECT_MAX_OPTIONS) {
+        count = P6_SELECT_MAX_OPTIONS;
     }
-
-    uint32_t check_count = option_rect_count < select->option_count ? option_rect_count : select->option_count;
     if (option_rects != NULL) {
-        for (uint32_t i = 0U; i < check_count; i++) {
-            if (p6_rect_contains(option_rects[i], px, py)) {
-                select->selected_index = i;
-                select->highlighted_index = i;
-                select->expanded = false;
-                return true;
-            }
+        for (uint32_t i = 0U; i < count; i++) {
+            rects[i] = p6_shell_rect(option_rects[i]);
         }
     }
-    if (p6_rect_contains(trigger_rect, px, py)) {
-        select->expanded = false;
-        return true;
-    }
-    if (!p6_rect_contains(popover_rect, px, py)) {
-        select->highlighted_index = select->selected_index;
-        select->expanded = false;
-        return true;
-    }
-    return false;
+    bool handled = ush_select_handle_pointer(&control, p6_shell_rect(trigger_rect), p6_shell_rect(popover_rect),
+                                             option_rects != NULL ? rects : NULL, count, px, py, pressed);
+    sync_select(select, &control);
+    return handled;
 }
 
 p6_status p6_select_snapshot_read(const p6_select *select, p6_select_snapshot *out_snap) {
@@ -284,336 +256,183 @@ p6_status p6_select_snapshot_format(const p6_select_snapshot *snap, char *out_bu
     return p6_json_finish(&w, out_len);
 }
 
-static double numeric_canonicalize(const p6_numeric *num, double v) {
-    if (num->is_integer) {
-        v = floor(v + 0.5);
-    }
-    if (fabs(v) < 1e-12) {
-        v = 0.0;
-    }
-    return v;
+static ush_numeric shell_numeric(const p6_numeric *numeric) {
+    ush_numeric control = {
+        .id = numeric->id,
+        .label = {numeric->label, numeric->label_len},
+        .value = numeric->value,
+        .min_value = numeric->min_value,
+        .max_value = numeric->max_value,
+        .step = numeric->step,
+        .fine_step = numeric->fine_step,
+        .coarse_step = numeric->coarse_step,
+        .precision = numeric->precision,
+        .is_integer = numeric->is_integer,
+        .focused = numeric->focused,
+        .editing = numeric->editing,
+        .clamped = numeric->clamped,
+        .parse_error = numeric->parse_error,
+        .text_len = numeric->text_len,
+        .clamp_note_len = numeric->clamp_note_len,
+    };
+    memcpy(control.text, numeric->text, sizeof control.text);
+    memcpy(control.clamp_note, numeric->clamp_note, sizeof control.clamp_note);
+    return control;
 }
 
-static void numeric_format_scalar(const p6_numeric *num, double v, char *buf, size_t cap) {
-    v = numeric_canonicalize(num, v);
-    if (num->is_integer) {
-        (void)snprintf(buf, cap, "%.0f", v);
-    } else {
-        int prec = num->precision > 6U ? 6 : (int)num->precision;
-        (void)snprintf(buf, cap, "%.*f", prec, v);
-    }
-}
-
-static void numeric_sync_text(p6_numeric *num) {
-    numeric_format_scalar(num, num->value, num->text, sizeof num->text);
-    num->text_len = (uint32_t)strlen(num->text);
-    num->editing = false;
-}
-
-static void numeric_set_note(p6_numeric *num, const char *note) {
-    int n = snprintf(num->clamp_note, sizeof num->clamp_note, "%s", note);
-    if (n < 0) {
-        num->clamp_note[0] = '\0';
-        num->clamp_note_len = 0U;
-        return;
-    }
-    size_t len = (size_t)n;
-    if (len >= sizeof num->clamp_note) {
-        len = sizeof num->clamp_note - 1U;
-    }
-    num->clamp_note_len = (uint32_t)len;
-}
-
-static void numeric_clear_note(p6_numeric *num) {
-    num->clamped = false;
-    num->parse_error = false;
-    num->clamp_note[0] = '\0';
-    num->clamp_note_len = 0U;
-}
-
-static void numeric_apply_clamped(p6_numeric *num, double requested) {
-    char req_s[32];
-    char min_s[32];
-    char max_s[32];
-    char note[P6_NUMERIC_NOTE_CAP];
-
-    double clean = numeric_canonicalize(num, requested);
-    if (clean < num->min_value) {
-        numeric_format_scalar(num, clean, req_s, sizeof req_s);
-        numeric_format_scalar(num, num->min_value, min_s, sizeof min_s);
-        numeric_format_scalar(num, num->max_value, max_s, sizeof max_s);
-        num->value = numeric_canonicalize(num, num->min_value);
-        num->clamped = true;
-        num->parse_error = false;
-        int n = snprintf(note, sizeof note, "Clamped %s to minimum %s (range %s to %s)", req_s, min_s, min_s, max_s);
-        if (n > 0) {
-            numeric_set_note(num, note);
-        }
-        numeric_sync_text(num);
-        return;
-    }
-    if (clean > num->max_value) {
-        numeric_format_scalar(num, clean, req_s, sizeof req_s);
-        numeric_format_scalar(num, num->min_value, min_s, sizeof min_s);
-        numeric_format_scalar(num, num->max_value, max_s, sizeof max_s);
-        num->value = numeric_canonicalize(num, num->max_value);
-        num->clamped = true;
-        num->parse_error = false;
-        int n = snprintf(note, sizeof note, "Clamped %s to maximum %s (range %s to %s)", req_s, max_s, min_s, max_s);
-        if (n > 0) {
-            numeric_set_note(num, note);
-        }
-        numeric_sync_text(num);
-        return;
-    }
-
-    num->value = clean;
-    numeric_clear_note(num);
-    numeric_sync_text(num);
+static void sync_numeric(p6_numeric *numeric, const ush_numeric *control) {
+    numeric->id = control->id;
+    numeric->label = control->label.data;
+    numeric->label_len = (uint32_t)control->label.len;
+    numeric->value = control->value;
+    numeric->min_value = control->min_value;
+    numeric->max_value = control->max_value;
+    numeric->step = control->step;
+    numeric->fine_step = control->fine_step;
+    numeric->coarse_step = control->coarse_step;
+    numeric->precision = control->precision;
+    numeric->is_integer = control->is_integer;
+    numeric->focused = control->focused;
+    numeric->editing = control->editing;
+    numeric->clamped = control->clamped;
+    numeric->parse_error = control->parse_error;
+    numeric->text_len = control->text_len;
+    numeric->clamp_note_len = control->clamp_note_len;
+    memcpy(numeric->text, control->text, sizeof numeric->text);
+    memcpy(numeric->clamp_note, control->clamp_note, sizeof numeric->clamp_note);
 }
 
 p6_status p6_numeric_init(p6_numeric *numeric, const p6_numeric_config *config) {
-    if (numeric == NULL || config == NULL || (config->label == NULL && config->label_len > 0U)) {
+    if (numeric == NULL || config == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    if (!isfinite(config->min_value) || !isfinite(config->max_value) || !isfinite(config->initial_value) ||
-        !isfinite(config->step) || config->min_value > config->max_value || config->step <= 0.0) {
-        return P6_ERR_INVALID_ARG;
-    }
-    double fine = config->fine_step > 0.0 && isfinite(config->fine_step) ? config->fine_step : config->step * 0.1;
-    double coarse =
-        config->coarse_step > 0.0 && isfinite(config->coarse_step) ? config->coarse_step : config->step * 10.0;
-    if (config->is_integer && fine < 1.0) {
-        fine = 1.0;
-    }
-
-    *numeric = (p6_numeric){
+    ush_numeric_config shell_config = {
         .id = config->id,
-        .label = config->label,
-        .label_len = config->label_len,
-        .value = config->min_value,
+        .label = {config->label, config->label_len},
+        .initial_value = config->initial_value,
         .min_value = config->min_value,
         .max_value = config->max_value,
         .step = config->step,
-        .fine_step = fine,
-        .coarse_step = coarse,
-        .precision = config->is_integer ? 0U : (config->precision > 6U ? 6U : config->precision),
+        .fine_step = config->fine_step,
+        .coarse_step = config->coarse_step,
+        .precision = config->precision,
         .is_integer = config->is_integer,
-        .focused = false,
-        .editing = false,
-        .clamped = false,
-        .parse_error = false,
     };
-    numeric_apply_clamped(numeric, config->initial_value);
-    return P6_OK;
+    ush_numeric control;
+    ush_status status = ush_numeric_init(&control, &shell_config);
+    if (status == USH_OK) {
+        sync_numeric(numeric, &control);
+    }
+    return p6_shell_status(status);
 }
 
 void p6_numeric_set_focused(p6_numeric *numeric, bool focused) {
-    if (numeric != NULL) {
-        numeric->focused = focused;
+    if (numeric == NULL) {
+        return;
     }
+    ush_numeric control = shell_numeric(numeric);
+    ush_numeric_set_focused(&control, focused);
+    sync_numeric(numeric, &control);
 }
 
 p6_status p6_numeric_set_value(p6_numeric *numeric, double requested) {
-    if (numeric == NULL || !isfinite(requested)) {
+    if (numeric == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    numeric_apply_clamped(numeric, requested);
-    return P6_OK;
+    ush_numeric control = shell_numeric(numeric);
+    ush_status status = ush_numeric_set_value(&control, requested);
+    sync_numeric(numeric, &control);
+    return p6_shell_status(status);
 }
 
 p6_status p6_numeric_step(p6_numeric *numeric, int delta_steps, p6_step_mode mode) {
     if (numeric == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    if (numeric->editing) {
-        (void)p6_numeric_commit(numeric);
-    }
-    double delta = numeric->step;
+    ush_numeric control = shell_numeric(numeric);
+    ush_step_mode shell_mode = USH_STEP_NORMAL;
     if (mode == P6_STEP_FINE) {
-        delta = numeric->fine_step;
+        shell_mode = USH_STEP_FINE;
     } else if (mode == P6_STEP_COARSE) {
-        delta = numeric->coarse_step;
+        shell_mode = USH_STEP_COARSE;
     }
-    double target = numeric->value + (double)delta_steps * delta;
-    if (!isfinite(target)) {
-        return P6_ERR_OUT_OF_RANGE;
-    }
-    numeric_apply_clamped(numeric, target);
-    return P6_OK;
+    ush_status status = ush_numeric_step(&control, delta_steps, shell_mode);
+    sync_numeric(numeric, &control);
+    return status == USH_ERR_OVERFLOW ? P6_ERR_OUT_OF_RANGE : p6_shell_status(status);
 }
 
 p6_status p6_numeric_set_text(p6_numeric *numeric, const char *utf8, size_t len) {
-    if (numeric == NULL || (utf8 == NULL && len > 0U)) {
+    if (numeric == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    p6_status valid = p6_utf8_validate_single_line(utf8, len);
-    if (valid != P6_OK) {
-        return valid;
-    }
-    if (len >= sizeof numeric->text) {
-        return P6_ERR_NO_CAPACITY;
-    }
-    if (len > 0U) {
-        memcpy(numeric->text, utf8, len);
-    }
-    numeric->text[len] = '\0';
-    numeric->text_len = (uint32_t)len;
-    numeric->editing = true;
-    return P6_OK;
+    ush_numeric control = shell_numeric(numeric);
+    ush_status status = ush_numeric_set_text(&control, utf8, len);
+    sync_numeric(numeric, &control);
+    return p6_shell_status(status);
 }
 
 p6_status p6_numeric_insert_utf8(p6_numeric *numeric, const char *utf8, size_t len) {
-    if (numeric == NULL || (utf8 == NULL && len > 0U)) {
+    if (numeric == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    p6_status valid = p6_utf8_validate_single_line(utf8, len);
-    if (valid != P6_OK) {
-        return valid;
-    }
-    if (len >= sizeof numeric->text || (size_t)numeric->text_len >= sizeof numeric->text - len) {
-        return P6_ERR_NO_CAPACITY;
-    }
-    if (len > 0U) {
-        memcpy(numeric->text + numeric->text_len, utf8, len);
-    }
-    numeric->text_len += (uint32_t)len;
-    numeric->text[numeric->text_len] = '\0';
-    numeric->editing = true;
-    return P6_OK;
+    ush_numeric control = shell_numeric(numeric);
+    ush_status status = ush_numeric_insert_utf8(&control, utf8, len);
+    sync_numeric(numeric, &control);
+    return p6_shell_status(status);
 }
 
 p6_status p6_numeric_backspace(p6_numeric *numeric) {
     if (numeric == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    if (numeric->text_len == 0U) {
-        numeric->editing = true;
-        return P6_OK;
-    }
-    size_t prev = p6_utf8_prev_grapheme(numeric->text, numeric->text_len, numeric->text_len);
-    numeric->text_len = (uint32_t)prev;
-    numeric->text[numeric->text_len] = '\0';
-    numeric->editing = true;
-    return P6_OK;
-}
-
-static bool parse_numeric_text(const p6_numeric *num, double *out_val) {
-    const char *start = num->text;
-    const char *end = num->text + num->text_len;
-    while (start < end && (*start == ' ' || *start == '\t')) {
-        start++;
-    }
-    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) {
-        end--;
-    }
-    size_t trimmed_len = (size_t)(end - start);
-    if (trimmed_len == 0U || trimmed_len >= P6_NUMERIC_TEXT_CAP) {
-        return false;
-    }
-
-    char copy[P6_NUMERIC_TEXT_CAP];
-    memcpy(copy, start, trimmed_len);
-    copy[trimmed_len] = '\0';
-
-    errno = 0;
-    char *parse_end = NULL;
-    if (num->is_integer) {
-        long long parsed = strtoll(copy, &parse_end, 10);
-        if (parse_end != copy + trimmed_len || errno == ERANGE) {
-            return false;
-        }
-        *out_val = (double)parsed;
-        return true;
-    }
-
-    double parsed = strtod(copy, &parse_end);
-    if (parse_end != copy + trimmed_len || errno == ERANGE || !isfinite(parsed)) {
-        return false;
-    }
-    *out_val = parsed;
-    return true;
+    ush_numeric control = shell_numeric(numeric);
+    ush_status status = ush_numeric_backspace(&control);
+    sync_numeric(numeric, &control);
+    return p6_shell_status(status);
 }
 
 p6_status p6_numeric_commit(p6_numeric *numeric) {
     if (numeric == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    double parsed = 0.0;
-    if (!parse_numeric_text(numeric, &parsed)) {
-        char val_s[32];
-        char note[P6_NUMERIC_NOTE_CAP];
-        numeric_format_scalar(numeric, numeric->value, val_s, sizeof val_s);
-        numeric->clamped = false;
-        numeric->parse_error = true;
-        (void)snprintf(note, sizeof note, "Invalid %s input; restored %s", numeric->is_integer ? "integer" : "number",
-                       val_s);
-        numeric_set_note(numeric, note);
-        numeric_sync_text(numeric);
-        return P6_ERR_PARSE;
-    }
-    numeric_apply_clamped(numeric, parsed);
-    return P6_OK;
+    ush_numeric control = shell_numeric(numeric);
+    ush_status status = ush_numeric_commit(&control);
+    sync_numeric(numeric, &control);
+    return status == USH_ERR_SYNTAX ? P6_ERR_PARSE : p6_shell_status(status);
 }
 
 void p6_numeric_cancel_edit(p6_numeric *numeric) {
     if (numeric == NULL) {
         return;
     }
-    numeric_sync_text(numeric);
+    ush_numeric control = shell_numeric(numeric);
+    ush_numeric_cancel_edit(&control);
+    sync_numeric(numeric, &control);
 }
 
 p6_status p6_numeric_handle_key(p6_numeric *numeric, p6_key_event event) {
     if (numeric == NULL) {
         return P6_ERR_INVALID_ARG;
     }
-    p6_step_mode mode = P6_STEP_NORMAL;
-    if ((event.mods & P6_MOD_SHIFT) != 0U) {
-        mode = P6_STEP_COARSE;
-    } else if ((event.mods & P6_MOD_ALT) != 0U) {
-        mode = P6_STEP_FINE;
+    ush_numeric control = shell_numeric(numeric);
+    ush_status status = ush_numeric_handle_key(&control, p6_shell_key(event));
+    sync_numeric(numeric, &control);
+    if (status == USH_ERR_SYNTAX) {
+        return P6_ERR_PARSE;
     }
-
-    switch (event.key) {
-    case P6_KEY_UP:
-    case P6_KEY_PLUS:
-        return p6_numeric_step(numeric, 1, mode);
-    case P6_KEY_DOWN:
-    case P6_KEY_MINUS:
-        return p6_numeric_step(numeric, -1, mode);
-    case P6_KEY_ENTER:
-        return p6_numeric_commit(numeric);
-    case P6_KEY_ESCAPE:
-        p6_numeric_cancel_edit(numeric);
-        return P6_OK;
-    case P6_KEY_BACKSPACE:
-        return p6_numeric_backspace(numeric);
-    default:
-        return P6_OK;
-    }
+    return status == USH_ERR_OVERFLOW ? P6_ERR_OUT_OF_RANGE : p6_shell_status(status);
 }
 
 bool p6_numeric_handle_pointer(p6_numeric *numeric, p6_rect field_rect, p6_rect dec_rect, p6_rect inc_rect, float px,
                                float py, bool pressed) {
-    if (numeric == NULL || !pressed) {
+    if (numeric == NULL) {
         return false;
     }
-    if (p6_rect_contains(dec_rect, px, py)) {
-        numeric->focused = true;
-        (void)p6_numeric_step(numeric, -1, P6_STEP_NORMAL);
-        return true;
-    }
-    if (p6_rect_contains(inc_rect, px, py)) {
-        numeric->focused = true;
-        (void)p6_numeric_step(numeric, 1, P6_STEP_NORMAL);
-        return true;
-    }
-    if (p6_rect_contains(field_rect, px, py)) {
-        numeric->focused = true;
-        numeric->editing = true;
-        return true;
-    }
-    return false;
+    ush_numeric control = shell_numeric(numeric);
+    bool handled = ush_numeric_handle_pointer(&control, p6_shell_rect(field_rect), p6_shell_rect(dec_rect),
+                                              p6_shell_rect(inc_rect), px, py, pressed);
+    sync_numeric(numeric, &control);
+    return handled;
 }
 
 p6_status p6_numeric_snapshot_read(const p6_numeric *numeric, p6_numeric_snapshot *out_snap) {

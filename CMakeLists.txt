@@ -1608,6 +1608,7 @@ if(MUZAITEN_BUILD_UMBER)
     target_link_libraries(muzaiten_p6 PUBLIC
         muzaiten::gishur
         muzaiten::umber
+        muzaiten::umber_shell_host
         PkgConfig::SDL3
     )
 

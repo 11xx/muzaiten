@@ -6305,12 +6305,13 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             uint32_t ti_style = STYLE_SMALL;
             gishur_box ti_tb = {0};
             p6_text_input *active_ti = mzt_active_text_input(ui, &ti_style, &ti_tb);
-            if (active_ti != NULL && active_ti->dragging && ti_tb.width > 1.0f) {
+            if (active_ti != NULL && ti_tb.width > 1.0f) {
                 mzt_text_geom_ctx gctx;
                 p6_text_geom geom = mzt_make_text_geom(&gctx, ui, ti_style);
-                (void)p6_text_input_mouse_move(active_ti, mx - ti_tb.x, ti_tb.width, &geom);
-                mzt_ui_sync_cursor(ui, 3);
-                return true;
+                if (p6_text_input_mouse_move(active_ti, mx - ti_tb.x, ti_tb.width, &geom)) {
+                    mzt_ui_sync_cursor(ui, 3);
+                    return true;
+                }
             }
         }
 

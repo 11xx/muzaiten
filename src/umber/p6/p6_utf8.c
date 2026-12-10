@@ -1,24 +1,13 @@
 #include "p6_utf8.h"
 
-#include <umber.h>
+#include <umber-shell/controls.h>
 
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
-static void secure_zero_impl(void *ptr, size_t len) {
-    volatile unsigned char *p = (volatile unsigned char *)ptr;
-    for (size_t i = 0U; i < len; i++) {
-        p[i] = 0U;
-    }
-}
-
 void p6_secure_zero(void *ptr, size_t len) {
-    if (ptr == NULL || len == 0U) {
-        return;
-    }
-    void (*volatile wipe)(void *, size_t) = secure_zero_impl;
-    wipe(ptr, len);
+    ush_secure_zero(ptr, len);
 }
 
 const char *p6_status_name(p6_status status) {
@@ -56,54 +45,17 @@ bool p6_utf8_decode_next(const char *s, size_t len, size_t offset, uint32_t *out
     if (s == NULL || offset >= len) {
         return false;
     }
-    const unsigned char *u = (const unsigned char *)s;
-    unsigned char b0 = u[offset];
-
-    if (b0 < 0x80U) {
-        *out_cp = (uint32_t)b0;
-        *out_next = offset + 1U;
-        return true;
+    const char *cursor = s + offset;
+    size_t remaining = len - offset;
+    uint32_t cp = SDL_StepUTF8(&cursor, &remaining);
+    size_t consumed = len - offset - remaining;
+    if (cp == SDL_INVALID_UNICODE_CODEPOINT && consumed == 1U) {
+        return false;
     }
-    if ((b0 & 0xE0U) == 0xC0U) {
-        if (offset + 2U > len || (u[offset + 1U] & 0xC0U) != 0x80U) {
-            return false;
-        }
-        uint32_t cp = ((uint32_t)(b0 & 0x1FU) << 6U) | (uint32_t)(u[offset + 1U] & 0x3FU);
-        if (cp < 0x80U) {
-            return false;
-        }
-        *out_cp = cp;
-        *out_next = offset + 2U;
-        return true;
-    }
-    if ((b0 & 0xF0U) == 0xE0U) {
-        if (offset + 3U > len || (u[offset + 1U] & 0xC0U) != 0x80U || (u[offset + 2U] & 0xC0U) != 0x80U) {
-            return false;
-        }
-        uint32_t cp = ((uint32_t)(b0 & 0x0FU) << 12U) | ((uint32_t)(u[offset + 1U] & 0x3FU) << 6U) |
-                      (uint32_t)(u[offset + 2U] & 0x3FU);
-        if (cp < 0x800U || (cp >= 0xD800U && cp <= 0xDFFFU)) {
-            return false;
-        }
-        *out_cp = cp;
-        *out_next = offset + 3U;
-        return true;
-    }
-    if ((b0 & 0xF8U) == 0xF0U) {
-        if (offset + 4U > len || (u[offset + 1U] & 0xC0U) != 0x80U || (u[offset + 2U] & 0xC0U) != 0x80U ||
-            (u[offset + 3U] & 0xC0U) != 0x80U) {
-            return false;
-        }
-        uint32_t cp = ((uint32_t)(b0 & 0x07U) << 18U) | ((uint32_t)(u[offset + 1U] & 0x3FU) << 12U) |
-                      ((uint32_t)(u[offset + 2U] & 0x3FU) << 6U) | (uint32_t)(u[offset + 3U] & 0x3FU);
-        if (cp < 0x10000U || cp > 0x10FFFFU) {
-            return false;
-        }
-        *out_cp = cp;
-        *out_next = offset + 4U;
-        return true;
-    }
-    return false;
+    /* SDL leaves the cursor on NUL, which is a scalar in a bounded slice. */
+    *out_cp = cp;
+    *out_next = offset + (cp == 0U ? 1U : consumed);
+    return true;
 }
 
 p6_status p6_utf8_validate_single_line(const char *s, size_t len) {
@@ -144,20 +96,7 @@ size_t p6_utf8_prev_grapheme(const char *s, size_t len, size_t byte_offset) {
 }
 
 uint32_t p6_utf8_count_graphemes(const char *s, size_t len) {
-    if (s == NULL || len == 0U) {
-        return 0U;
-    }
-    uint32_t count = 0U;
-    size_t pos = 0U;
-    while (pos < len) {
-        size_t next = p6_utf8_next_grapheme(s, len, pos);
-        if (next <= pos) {
-            break;
-        }
-        pos = next;
-        count++;
-    }
-    return count;
+    return p6_utf8_grapheme_index_at(s, len, len);
 }
 
 uint32_t p6_utf8_grapheme_index_at(const char *s, size_t len, size_t byte_offset) {

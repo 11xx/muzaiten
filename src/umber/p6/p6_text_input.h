@@ -14,7 +14,7 @@
 #endif
 #include <stddef.h>
 #include <stdint.h>
-#include <umber.h>
+#include <umber-shell/controls.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,44 +31,17 @@ typedef struct p6_text_geom {
     void *userdata;
 } p6_text_geom;
 
-typedef struct p6_text_undo_entry {
-    char *text;
-    size_t len;
-    size_t caret;
-    size_t anchor;
-} p6_text_undo_entry;
-
 typedef struct p6_text_input {
-    char *text;
+    ush_text_input *control;
+
+    /* Render and event callers observe these fields after each operation. */
     size_t len;
-    size_t cap;
     size_t caret;
     size_t anchor;
     float scroll_x;
     bool focused;
-    bool dragging;
-
-    uint64_t last_click_ms;
-    float last_click_x;
-    int click_count;
-
-    char *preedit;
     size_t preedit_len;
-    size_t preedit_cap;
-    int preedit_cursor;   /* Unicode codepoint index within preedit */
-    int preedit_sel_len;  /* Unicode codepoint selection length within preedit */
-
     uint64_t caret_reset_ms;
-    uint64_t last_edit_ms;
-    size_t last_edit_caret;
-    uint8_t last_edit_kind;
-
-    p6_text_undo_entry *undo_stack;
-    size_t undo_count;
-    size_t undo_cap;
-    p6_text_undo_entry *redo_stack;
-    size_t redo_count;
-    size_t redo_cap;
 } p6_text_input;
 
 void p6_text_input_init(p6_text_input *ti);

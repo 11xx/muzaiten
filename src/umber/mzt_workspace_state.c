@@ -1,9 +1,8 @@
 #include "mzt_workspace_state.h"
 #include "mzt_layout_dsl.h"
-#include "sha256.h"
 
-#include <ctype.h>
-#include <errno.h>
+#include <umber-shell/plat.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,7 +27,7 @@ void mzt_workspace_compute_base_hash(const char *base_path, mzt_preset fallback_
     out_sha256[0] = '\0';
 
     if (base_path != NULL && base_path[0] != '\0' && access(base_path, R_OK) == 0 &&
-        mzt_sha256_file_hex(base_path, out_sha256)) {
+        ush_sha256_file_hex(base_path, out_sha256) == USH_OK) {
         if (out_from_disk != NULL) *out_from_disk = true;
         return;
     }
@@ -37,7 +36,7 @@ void mzt_workspace_compute_base_hash(const char *base_path, mzt_preset fallback_
     mzt_layout_apply_preset(&def_cfg, fallback_preset);
     char buf[8192];
     size_t len = mzt_layout_dsl_format(&def_cfg, buf, sizeof(buf));
-    mzt_sha256_hex((const uint8_t *)buf, len, out_sha256);
+    ush_sha256_hex((const unsigned char *)buf, len, out_sha256);
 }
 
 static bool read_whole_file(const char *path, char **out_buf, size_t *out_len) {
@@ -188,6 +187,7 @@ bool mzt_workspace_save_runtime(const mzt_paths *paths, const char *base_layout_
         return false;
     }
 
+    /* The workspace loader expects the base-layout header and DSL body. */
     char full[12288];
     int n = snprintf(full, sizeof(full),
                      "# Muzaiten runtime workspace state (auto-managed under state dir)\n"
@@ -201,7 +201,11 @@ bool mzt_workspace_save_runtime(const mzt_paths *paths, const char *base_layout_
         if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "workspace state format overflow");
         return false;
     }
-    return mzt_atomic_write_file(ws_path, full, (size_t)n, err, err_cap);
+    ush_status status = ush_file_write_atomic(ws_path, full, (size_t)n);
+    if (status != USH_OK && err != NULL && err_cap > 0U) {
+        snprintf(err, err_cap, "workspace state write failed (%s)", ush_status_name(status));
+    }
+    return status == USH_OK;
 }
 
 bool mzt_workspace_save_to_config(const mzt_paths *paths, const char *config_layout_path,
@@ -225,7 +229,7 @@ bool mzt_workspace_save_to_config(const mzt_paths *paths, const char *config_lay
     }
 
     char sha[65] = "";
-    if (!mzt_sha256_file_hex(dst, sha)) {
+    if (ush_sha256_file_hex(dst, sha) != USH_OK) {
         if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "failed hashing saved layout");
         return false;
     }
@@ -339,5 +343,5 @@ bool mzt_session_save(const mzt_paths *paths, const mzt_session_state *st) {
                      st->search_scroll_y,
                      st->facet_scroll_y);
     if (n <= 0 || (size_t)n >= sizeof(buf)) return false;
-    return mzt_atomic_write_file(spath, buf, (size_t)n, NULL, 0U);
+    return ush_file_write_atomic(spath, buf, (size_t)n) == USH_OK;
 }
