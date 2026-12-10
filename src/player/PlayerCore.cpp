@@ -3086,10 +3086,12 @@ void PlayerCore::appendTracks(const QVector<Track> &tracks, const QString &actor
         return;
     }
     cancelPendingInjectedServiceStart();
-    // Tail appends cannot change an already-prepared in-queue successor.
-    const bool mayChangeSuccessor = m_preparedOccurrenceId.isEmpty() || m_queueIndex < 0;
-    if (mayChangeSuccessor) {
+    // Keep an armed in-queue successor across a tail append, and publish
+    // a successor already claimed by the pipeline before editing the queue.
+    if (m_preparedOccurrenceId.isEmpty() || m_queueIndex < 0) {
         m_backend->stabilizeGaplessHandoff();
+    } else {
+        m_backend->commitClaimedServiceHandoff();
     }
     emit aboutToAddTracks(accepted);
     const QString prevAnchor = m_queue.isEmpty() ? QString{} : m_queue.last().queueOccurrenceId;

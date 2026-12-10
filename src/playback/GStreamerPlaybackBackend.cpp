@@ -1327,6 +1327,13 @@ bool GStreamerPlaybackBackend::armServiceHandoff(quint64 generation, quint64 att
     return true;
 }
 
+void GStreamerPlaybackBackend::commitClaimedServiceHandoff()
+{
+    assertRuntimeEntry();
+    if (m_serviceHandoff && m_callbacks->boundary.load() != m_serviceHandoff->generation)
+        commitServiceHandoff(m_serviceHandoff);
+}
+
 void GStreamerPlaybackBackend::withdrawServiceHandoff()
 {
     const auto handoff = m_serviceHandoff;
@@ -3775,6 +3782,13 @@ void GStreamerPlaybackBackend::pollPosition()
 {
     if (m_playbin == nullptr || m_softPaused || m_nativePositionRestore || m_pendingSeekMs > 0) {
         return;
+    }
+
+    if (m_callbacks) {
+        const auto route = m_callbacks->route.load();
+        // A queue edit can publish the claimed successor while the sink drains
+        // the outgoing stream. Hold position until the successor reaches the sink.
+        if (route && route->session == m_hostSession && !route->atSink.load()) return;
     }
 
     // Between about-to-finish and the audible switch the pipeline can already

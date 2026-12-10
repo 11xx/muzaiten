@@ -336,7 +336,9 @@ on stderr and exit 2. The
 report's `phase` distinguishes preflight from initialization failure.
 A store-generation refusal uses the `selection` phase. Quitting while the
 selected stores are opening preserves the saved queue, playback position and
-pending extension reports for the next launch.
+pending extension reports for the next launch. Playback saves preserve the
+record and its timestamp when the queue index, track, position and transport
+state match the saved values.
 
 Migrations commit atomically per store; a failed migration rolls back its logical
 changes. No store is reset, replaced or redirected automatically. Newer required

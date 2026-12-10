@@ -116,12 +116,15 @@ void PlaybackStateKeeper::save(bool force)
                                  : stateName(m_backend.state());
     const QString track = m_resume ? m_resume->path : m_player.currentTrack().path;
     if (!force && std::llabs(position - m_lastPosition) < 5000 && name == m_lastState && track == m_lastTrack) return;
-    const QJsonObject root{{QStringLiteral("queueIndex"), m_resume ? m_resume->index : m_player.queueIndex()},
-                           {QStringLiteral("trackPath"), track},
-                           {QStringLiteral("positionMs"), QString::number(position)},
-                           {QStringLiteral("state"), name},
-                           {QStringLiteral("savedAt"), QDateTime::currentSecsSinceEpoch()}};
+    QJsonObject root{{QStringLiteral("queueIndex"), m_resume ? m_resume->index : m_player.queueIndex()},
+                     {QStringLiteral("trackPath"), track},
+                     {QStringLiteral("positionMs"), QString::number(position)},
+                     {QStringLiteral("state"), name}};
     m_queue.scheduleQueueStateSave(true);
+    auto saved = QJsonDocument::fromJson(m_state.setting(QStringLiteral("playback.state")).toUtf8()).object();
+    saved.remove(QStringLiteral("savedAt"));
+    if (saved == root) return;
+    root.insert(QStringLiteral("savedAt"), QDateTime::currentSecsSinceEpoch());
     if (!m_state.setSetting(QStringLiteral("playback.state"), QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)))) {
         emit failed(m_state.lastError());
         return;

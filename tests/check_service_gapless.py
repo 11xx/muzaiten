@@ -12,6 +12,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import threading
+import time
 import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -134,7 +135,11 @@ def claimed_handoff(env, root, state):
     appended.write_bytes(wav(2, 3300))
     try:
         ctl(env, "enqueue", str(appended))
-        assert ctl(env, "status")["portable"]["occurrence_id"] == admitted["occurrence_id"]
+        # Leave time for a backend position poll while the successor is held.
+        time.sleep(0.25)
+        status = ctl(env, "status")
+        assert status["portable"]["occurrence_id"] == admitted["occurrence_id"]
+        assert status["playback"]["elapsed"] == 0, status["playback"]
         assert not any(r["stage"] == "gapless-handoff"
                        for p in ctl(env, "playback-timing")["plays"] for r in p["rows"])
     finally:

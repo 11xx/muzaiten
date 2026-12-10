@@ -2728,19 +2728,23 @@ void AppCore::setupMprisWiring()
     connect(m_player, &PlayerCore::radioShufflePercentChanged, this, [this](int percent) {
         m_state->setSetting(QStringLiteral("playback.radioShufflePercent"), QString::number(percent));
     });
-    const auto publishMprisTrack = [this](const Track &track) {
+    const auto publishMprisTrack = [this](const Track &track, const muzaiten::domain::CoreStore *core = nullptr) {
         using namespace muzaiten::domain;
+        std::optional<CoreStore> reader;
+        if (!core && m_selectedHistory && track.localFile) {
+            if (auto opened = CoreStore::open(m_selectedHistory->corePath())) {
+                reader.emplace(std::move(*opened));
+                core = &*reader;
+            }
+        }
         MetadataBlob::FullMetadata metadata;
-        if (m_selectedHistory && track.localFile) {
-            const auto core = CoreStore::open(m_selectedHistory->corePath());
-            if (core) {
-                const auto capture = core->currentFileCapture(track.localFile->id.toStdString());
-                if (capture && *capture && (*capture)->version == track.localFile->placementVersion) {
-                    const auto &archive = (*capture)->archive;
-                    const auto bytes = QByteArray::fromRawData(reinterpret_cast<const char *>(archive.data()), archive.size());
-                    auto tags = MetadataBlob::decodeChecked(bytes, (*capture)->archiveSize, 256 * 1024);
-                    if (tags) metadata = std::move(*tags);
-                }
+        if (core && track.localFile) {
+            const auto capture = core->currentFileCapture(track.localFile->id.toStdString());
+            if (capture && *capture && (*capture)->version == track.localFile->placementVersion) {
+                const auto &archive = (*capture)->archive;
+                const auto bytes = QByteArray::fromRawData(reinterpret_cast<const char *>(archive.data()), archive.size());
+                auto tags = MetadataBlob::decodeChecked(bytes, (*capture)->archiveSize, 256 * 1024);
+                if (tags) metadata = std::move(*tags);
             }
         }
         m_mpris->setTrack(track, std::move(metadata));
@@ -2825,7 +2829,7 @@ void AppCore::setupMprisWiring()
             }
         }
 
-        publishMprisTrack(effectiveTrack);
+        publishMprisTrack(effectiveTrack, core ? &*core : nullptr);
         m_mpris->setDurationMs(effectiveTrack.durationMs);
         m_mpris->setPositionMs(0);
         updateMprisCapabilities();

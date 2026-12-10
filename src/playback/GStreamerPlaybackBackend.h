@@ -45,6 +45,7 @@ public:
     void loadPaused(const QUrl &url) override;
     bool canArmServiceHandoff() const override;
     bool armServiceHandoff(quint64 generation, quint64 attempt) override;
+    void commitClaimedServiceHandoff() override;
     void withdrawServiceHandoff() override;
     void prepareNext(const QUrl &url) override;
     void setSourceIdentity(const QString &stableMediaUri, const QUrl &resolvedUrl) override;

@@ -1649,9 +1649,9 @@ QString RuntimeIpcV2::artworkKeyForTrack(const Track &track)
         return {};
     }
     const QString path = TrackJson::publicPath(track.path);
-    const QString dir = !track.parentDir.isEmpty()
-        ? track.parentDir
-        : (!path.isEmpty() ? QFileInfo(path).absolutePath() : QString{});
+    if (path.isEmpty()) return {};
+    const QString parentDir = TrackJson::publicPath(track.parentDir);
+    const QString dir = !parentDir.isEmpty() ? parentDir : QFileInfo(path).absolutePath();
     if (!dir.isEmpty()) {
         return QStringLiteral("local:") + hashHexShort(dir);
     }
@@ -1682,10 +1682,9 @@ QJsonObject RuntimeIpcV2::trackToJson(const Track &track, int index, const Track
     }
 
     QString parentDir;
-    if (!isService) {
-        parentDir = !track.parentDir.isEmpty()
-            ? track.parentDir
-            : (!path.isEmpty() ? QFileInfo(path).absolutePath() : QString{});
+    if (!path.isEmpty() && !isService) {
+        parentDir = TrackJson::publicPath(track.parentDir);
+        if (parentDir.isEmpty()) parentDir = QFileInfo(path).absolutePath();
     }
 
     QJsonValue preference = QJsonValue::Null;

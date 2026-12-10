@@ -116,6 +116,8 @@ public:
     }
     virtual bool canArmServiceHandoff() const { return false; }
     virtual bool armServiceHandoff(quint64, quint64) { return false; }
+    // Publish an already claimed successor while retaining any unclaimed arm.
+    virtual void commitClaimedServiceHandoff() {}
     // A claimed handoff publishes preparedTrackStarted synchronously before a mutation.
     virtual void withdrawServiceHandoff() {}
     virtual void prepareServiceOpening(const QUrl &, const ServiceStreamInfo &info, bool)

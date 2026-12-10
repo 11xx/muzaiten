@@ -522,7 +522,12 @@ FileState diskFile(const fs::path &file)
     }
 }
 
-int verifyInstallation(const Database &db, const GenerationId &generation,
+struct VerifiedInstallation {
+    int version;
+    CoreInstallation metadata;
+};
+
+VerifiedInstallation verifyInstallation(const Database &db, const GenerationId &generation,
     const std::optional<struct stat> &fileInfo = std::nullopt, bool allowSchemaCache = false)
 {
     if (pragma(db, "PRAGMA application_id") != applicationId)
@@ -543,7 +548,7 @@ int verifyInstallation(const Database &db, const GenerationId &generation,
     }
     const bool cached = allowSchemaCache && cacheKey && isSchemaVerifiedCached(*cacheKey);
     if (!cached) verifyCoreSchemaObjects(db, version);
-    const auto meta = readInstallation(db);
+    auto meta = readInstallation(db);
     const auto validLocalId = [](std::string_view value, std::string_view prefix, bool minted) {
         try {
             const auto id = TypeId::parse(value);
@@ -561,7 +566,7 @@ int verifyInstallation(const Database &db, const GenerationId &generation,
         WHERE i.public_id=?1 AND t.basis='own-origin')", meta.writerOrigin);
     if (!basis.next()) fail(CoreErrorCode::UnknownSchema, "Missing local writer basis");
     if (cacheKey && !cached) markSchemaVerified(std::move(*cacheKey));
-    return static_cast<int>(version);
+    return {static_cast<int>(version), std::move(meta)};
 }
 
 void installAssertions(const Database &db)
@@ -578,7 +583,7 @@ void installCatalogueRevision(const Database &db)
 void upgrade(const Database &db, const GenerationId &generation, const std::function<bool()> &cancelled)
 {
     Transaction tx(db);
-    const auto version = verifyInstallation(db, generation);
+    const auto version = verifyInstallation(db, generation).version;
     bool sourceInputsMigrated = false;
     if (version == catalogueSchemaVersion) installAssertions(db);
     if (version < viewSchemaVersion) installViewIndexes(db);
@@ -761,7 +766,7 @@ void initialize(const Database &db, const GenerationId &generation)
         const auto origin = TypeId::mint("origin").format();
         initializeCoreSchema(db, generation.text(), listener, origin);
     } else {
-        const auto version = verifyInstallation(db, generation);
+        const auto version = verifyInstallation(db, generation).version;
         if (version != schemaVersion)
             fail(CoreErrorCode::UnknownSchema, "Core seed has an incompatible schema");
     }
@@ -859,6 +864,8 @@ struct CoreStore::Connection {
     bool writable;
     bool witnessAdvanced = false;
     int version = schemaVersion;
+    // A pinned read transaction observes one installation row for its lifetime.
+    std::optional<CoreInstallation> snapshotInstallation;
     std::function<bool()> readCancelled;
     unsigned readStepsLeft = 0;
     AppPaths::Profile profile;
@@ -968,7 +975,7 @@ CoreResult<CoreStore::ReadSnapshotScope> CoreStore::beginSnapshot(const CorePath
         if (version < catalogueSchemaVersion || version > schemaVersion)
             fail(CoreErrorCode::UnknownSchema, "Unsupported Core schema");
         if (version != db->version)
-            db->version = verifyInstallation(db->sql, path.generation, info, true);
+            db->version = verifyInstallation(db->sql, path.generation, info, true).version;
         return scope;
     });
 }
@@ -1036,16 +1043,18 @@ CoreResult<CoreStore> CoreStore::open(const CorePath &path, CoreOpen mode,
             }
         } else {
             sql.exec("BEGIN");
-            connection->version = verifyInstallation(sql, path.generation, statInfo, !writable);
+            auto verified = verifyInstallation(sql, path.generation, statInfo, !writable);
+            connection->version = verified.version;
             if (connection->version < static_cast<int>(state))
                 fail(CoreErrorCode::UnknownSchema, "Core WAL predates its checkpointed schema");
             if (writable && connection->version < schemaVersion) {
                 if (connection->version >= pairSchemaVersion)
-                    checkWitness(sql, readInstallation(sql).writerOrigin);
+                    checkWitness(sql, verified.metadata.writerOrigin);
                 else if (privateFileExists(path.file.native() + ".accepted"))
                     fail(CoreErrorCode::RecoveryRequired, "Core schema predates its acknowledged write witness");
             }
             if (writable || reusable) sql.exec("COMMIT");
+            else connection->snapshotInstallation.emplace(std::move(verified.metadata));
         }
         if (reusable) {
             if (!statInfo) fail(CoreErrorCode::Unopened, "Core has not been initialized");
@@ -1080,6 +1089,7 @@ CoreResult<CoreInstallation> CoreStore::installation() const
 {
     return storeResult([&] {
         if (!db) fail(CoreErrorCode::Unopened, "Core is unopened");
+        if (db->snapshotInstallation) return *db->snapshotInstallation;
         return readInstallation(db->sql);
     });
 }

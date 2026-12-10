@@ -7,6 +7,13 @@
 - Umber populates the Library track table on startup, including single-frame
   captures with a restored selection. Right Sidebar Track Info follows live
   playback when no separate track is selected.
+- Queue inspection withholds private media locators from path and directory
+  fields. Closing after startup preserves the saved playback record when its
+  occurrence, position and state match. Restoring a saved queue reuses the
+  verified Core snapshot metadata.
+- Appending to the queue publishes a service successor already claimed by the
+  pipeline while retaining any armed successor that has yet to be claimed.
+
 - Managed extension upgrades for already-enabled extensions now run an isolated
   pre-activation self-check (when declared by `activation_check`) and Stage 2
   handshake probation with automatic rollback for both automatic and manual
