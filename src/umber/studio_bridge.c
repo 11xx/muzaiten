@@ -5,6 +5,7 @@
 #include "layout_config.h"
 #include "ui_theme.h"
 
+#include <umber-shell/host.h>
 #include <umber/studio_sdl.h>
 
 #include <errno.h>
@@ -109,6 +110,8 @@ struct mzt_studio_bridge {
     umber_studio_layout layout;
     int last_win_w;
     int last_win_h;
+    float scale_x;
+    float scale_y;
 
     /* Undo / compare / bypass state */
     bool has_baseline;
@@ -338,6 +341,8 @@ mzt_studio_bridge *mzt_studio_bridge_create(umber *measure_core, const mzt_paths
     b->tree_stamp = 1ULL;
     b->last_win_w = 1280;
     b->last_win_h = 800;
+    b->scale_x = 1.0f;
+    b->scale_y = 1.0f;
 
     if (paths != NULL) {
         b->paths = *paths;
@@ -1014,6 +1019,13 @@ void mzt_studio_bridge_sync(mzt_studio_bridge *b, const mzt_ui *ui, const mzt_re
         b->has_baseline = true;
     }
 
+    float sx = 1.0f, sy = 1.0f;
+    if (rnd != NULL) {
+        mzt_renderer_scale(rnd, &sx, &sy);
+    }
+    b->scale_x = sx;
+    b->scale_y = sy;
+
     umber_studio_layout lay;
     mzt_studio_bridge_compute_layout(b, win_w, win_h, &lay);
 
@@ -1039,8 +1051,8 @@ void mzt_studio_bridge_sync(mzt_studio_bridge *b, const mzt_ui *ui, const mzt_re
                            elem_label,
                            b->diagnostic);
     umber_studio_set_toggles(b->studio, b->boxes_on ? 1 : 0, b->help_open ? 1 : 0);
-    umber_studio_set_clock_and_density(b->studio, (uint64_t)mzt_now_ms(), 1.0f);
-    umber_studio_set_surface_scale(b->studio, 0, 1.0f, 1.0f);
+    umber_studio_set_clock_and_density(b->studio, (uint64_t)mzt_now_ms(), sy);
+    umber_studio_set_surface_scale(b->studio, 0, sx, sy);
 
     if (b->active) {
         int tidx = tab_index_from_id(b->active_tab);
@@ -2095,15 +2107,16 @@ static void vk_sink_text_impl(void *user, float x, float y, float h, float size,
     if (utf8 == NULL || len == 0U || size <= 0.0f) return;
     const char *kept = umber_overlay_text(s->sink, utf8, len);
     if (kept == NULL) return;
+    float snapped = ush_snap_font_px(size, 1.0f);
     float w = is_mono
-        ? (float)count_utf8_codepoints(utf8, len) * umber_studio_mono_advance(s->st, (int)lroundf(size), weight)
-        : umber_studio_measure_ui(s->st, (int)lroundf(size), weight, utf8, (int)len);
+        ? (float)count_utf8_codepoints(utf8, len) * umber_studio_mono_advance(s->st, (int)lroundf(snapped), weight)
+        : umber_studio_measure_ui(s->st, (int)lroundf(snapped), weight, utf8, (int)len);
     umber_command *c = vk_sink_cmd(s, UMBER_TEXT, x, y, ceilf(w) + 4.0f, h, 0.0f, rgba);
     if (c == NULL) return;
     c->text = kept;
     c->length = len;
     c->ref = is_mono ? MZT_STUDIO_MONO_FAMILY : MZT_STUDIO_UI_FAMILY;
-    c->p[0] = size;
+    c->p[0] = snapped;
     c->p[1] = (float)weight;
     c->p[2] = is_mono ? 1.0f : 0.0f;
 }
@@ -2153,10 +2166,14 @@ void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
     if (!mzt_studio_bridge_has_overlay(b)) return;
 
     bool pins_vis = pins_effective_visible(b);
-    umber_rect canvas = mzt_studio_bridge_canvas_rect(b, view->width, view->height);
+    float sx = b->scale_x > 0.0f ? b->scale_x : 1.0f;
+    float d = b->scale_y > 0.0f ? b->scale_y : 1.0f;
+    int log_w = b->last_win_w > 0 ? b->last_win_w : (int)lroundf((float)view->width / sx);
+    int log_h = b->last_win_h > 0 ? b->last_win_h : (int)lroundf((float)view->height / d);
+    umber_rect canvas = mzt_studio_bridge_canvas_rect(b, log_w, log_h);
     if (ui != NULL && pins_vis) {
-        int cw = (int)lroundf(canvas.w > 1.0f ? canvas.w : (float)view->width);
-        int ch = (int)lroundf(canvas.h > 1.0f ? canvas.h : (float)view->height);
+        int cw = (int)lroundf(canvas.w > 1.0f ? canvas.w : (float)log_w);
+        int ch = (int)lroundf(canvas.h > 1.0f ? canvas.h : (float)log_h);
         mzt_studio_bridge_resolve_pins(b, ui, cw, ch);
     }
 
@@ -2165,24 +2182,24 @@ void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
 
     /* Stage 1: Pin marks & edge tabs UNDER Studio panel. */
     if (pins_vis && umber_studio_pins_count(b->pins) > 0) {
-        umber_studio_pins_draw_marks(b->pins, b->studio, &ops, canvas, view->width, view->height, 1.0f);
+        umber_studio_pins_draw_marks(b->pins, b->studio, &ops, canvas, view->width, view->height, d);
     }
 
     /* Stage 2: Studio workspace + embedded Inspector (or standalone Inspector if Studio closed). */
-    umber_studio_set_clock_and_density(b->studio, (uint64_t)mzt_now_ms(), 1.0f);
+    umber_studio_set_clock_and_density(b->studio, (uint64_t)mzt_now_ms(), d);
     if (b->active) {
         umber_studio_draw_overlay(b->studio, view, sink);
     } else if (mzt_studio_bridge_inspector_parts(b) != 0U) {
         umber_inspector *ins = umber_studio_inspector_get(b->studio);
         if (ins != NULL) {
-            umber_inspector_style(ins, MZT_STUDIO_INSPECTOR_FAMILY, 1.0f);
+            umber_inspector_style(ins, MZT_STUDIO_INSPECTOR_FAMILY, d);
             umber_inspector_draw(ins, view, sink);
         }
     }
 
     /* Stage 3: Open pin note card (re-drawing open badge over shadow & under card) + armed banner OVER panel. */
     if (pins_vis && (umber_studio_pins_open_index(b->pins) >= 0 || umber_studio_pins_armed(b->pins))) {
-        umber_studio_pins_draw_card(b->pins, b->studio, &ops, canvas, view->width, view->height, 1.0f);
+        umber_studio_pins_draw_card(b->pins, b->studio, &ops, canvas, view->width, view->height, d);
     }
 }
 
@@ -2315,15 +2332,16 @@ static void cpu_sink_text_impl(void *user, float x, float y, float h, float size
     (*s->text)[off + (size_t)len] = '\0';
     *s->text_used += (size_t)len + 1U;
 
+    float snapped = ush_snap_font_px(size, 1.0f);
     float w = is_mono
-        ? (float)count_utf8_codepoints(utf8, len) * umber_studio_mono_advance(s->st, (int)lroundf(size), weight)
-        : umber_studio_measure_ui(s->st, (int)lroundf(size), weight, utf8, (int)len);
+        ? (float)count_utf8_codepoints(utf8, len) * umber_studio_mono_advance(s->st, (int)lroundf(snapped), weight)
+        : umber_studio_measure_ui(s->st, (int)lroundf(snapped), weight, utf8, (int)len);
     uint32_t cmd_idx = *s->cmd_count;
     umber_command *c = cpu_sink_alloc_cmd(s, UMBER_TEXT, x, y, ceilf(w) + 4.0f, h, 0.0f, rgba);
     if (c == NULL) return;
     c->length = len;
     c->ref = is_mono ? MZT_STUDIO_MONO_FAMILY : MZT_STUDIO_UI_FAMILY;
-    c->p[0] = size;
+    c->p[0] = snapped;
     c->p[1] = (float)weight;
     c->p[2] = is_mono ? 1.0f : 0.0f;
 
@@ -2354,10 +2372,14 @@ bool mzt_studio_bridge_emit_cpu_overlay(mzt_studio_bridge *b, const mzt_ui *ui, 
     if (b == NULL || !mzt_studio_bridge_has_overlay(b)) return false;
 
     bool pins_vis = pins_effective_visible(b);
-    umber_rect canvas = mzt_studio_bridge_canvas_rect(b, vw, vh);
+    float sx = b->scale_x > 0.0f ? b->scale_x : 1.0f;
+    float d = b->scale_y > 0.0f ? b->scale_y : 1.0f;
+    int log_w = b->last_win_w > 0 ? b->last_win_w : (int)lroundf((float)vw / sx);
+    int log_h = b->last_win_h > 0 ? b->last_win_h : (int)lroundf((float)vh / d);
+    umber_rect canvas = mzt_studio_bridge_canvas_rect(b, log_w, log_h);
     if (ui != NULL && pins_vis) {
-        int cw = (int)lroundf(canvas.w > 1.0f ? canvas.w : (float)vw);
-        int ch = (int)lroundf(canvas.h > 1.0f ? canvas.h : (float)vh);
+        int cw = (int)lroundf(canvas.w > 1.0f ? canvas.w : (float)log_w);
+        int ch = (int)lroundf(canvas.h > 1.0f ? canvas.h : (float)log_h);
         mzt_studio_bridge_resolve_pins(b, ui, cw, ch);
     }
 
@@ -2387,13 +2409,13 @@ bool mzt_studio_bridge_emit_cpu_overlay(mzt_studio_bridge *b, const mzt_ui *ui, 
     };
 
     if (pins_vis && umber_studio_pins_count(b->pins) > 0) {
-        umber_studio_pins_draw_marks(b->pins, b->studio, &ops, canvas, vw, vh, 1.0f);
+        umber_studio_pins_draw_marks(b->pins, b->studio, &ops, canvas, vw, vh, d);
     }
     if (b->active) {
-        umber_studio_draw_canvas(b->studio, &ops, vw, vh, 1.0f, (uint64_t)mzt_now_ms());
+        umber_studio_draw_canvas(b->studio, &ops, vw, vh, d, (uint64_t)mzt_now_ms());
     }
     if (pins_vis && (umber_studio_pins_open_index(b->pins) >= 0 || umber_studio_pins_armed(b->pins))) {
-        umber_studio_pins_draw_card(b->pins, b->studio, &ops, canvas, vw, vh, 1.0f);
+        umber_studio_pins_draw_card(b->pins, b->studio, &ops, canvas, vw, vh, d);
     }
 
     /* Resolve final text pointers after all text buffer reallocs have settled. */

@@ -3274,6 +3274,133 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         }
     }
 
+    /* 34. Verify integer font sizes, calibrated text optics, HiDPI scaling (1.5x/2.0x), and error toast persistence */
+    {
+        bool sharp_ok = true;
+        /* Every semantic style must have an exact integer base font size (zero fractional .5f). */
+        for (uint32_t sid = (uint32_t)STYLE_HEADING; sid <= (uint32_t)STYLE_MONOGRAM_LG; ++sid) {
+            mzt_text_style si = mzt_style_info(sid);
+            if (si.size <= 0.0f || fabsf(si.size - floorf(si.size)) > 0.001f) {
+                fprintf(stderr, "smoke-layout: fractional base font size %.3f for style %u\n",
+                        (double)si.size, sid);
+                sharp_ok = false;
+                break;
+            }
+        }
+        /* Default calibrated text optics (when not overridden by env) must match Umber's (1.6, 0.35). */
+        umber_text_optics opt = mzt_renderer_text_optics(rnd);
+        if (getenv("MUZAITEN_TEXT_GAMMA") == NULL && fabsf(opt.gamma - 1.6f) > 0.02f) {
+            fprintf(stderr, "smoke-layout: unexpected default text gamma %.3f\n", (double)opt.gamma);
+            sharp_ok = false;
+        }
+        if (getenv("MUZAITEN_TEXT_CONTRAST") == NULL && fabsf(opt.contrast - 0.35f) > 0.02f) {
+            fprintf(stderr, "smoke-layout: unexpected default text contrast %.3f\n", (double)opt.contrast);
+            sharp_ok = false;
+        }
+        /* Verify ush_snap_font_px produces whole device pixels and HiDPI scaling works cleanly at 1.5x & 2.0x. */
+        const float test_scales[3] = {1.0f, 1.5f, 2.0f};
+        for (int si = 0; si < 3 && sharp_ok; ++si) {
+            float sc = test_scales[si];
+            mzt_renderer_set_test_scale(rnd, sc, sc);
+            int lw = 0, lh = 0, pw = 0, ph = 0;
+            mzt_renderer_size(rnd, &lw, &lh, &pw, &ph);
+            if (pw != (int)lroundf((float)lw * sc) || ph != (int)lroundf((float)lh * sc)) {
+                fprintf(stderr, "smoke-layout: HiDPI size mismatch at %.1fx (%dx%d -> %dx%d)\n",
+                        (double)sc, lw, lh, pw, ph);
+                sharp_ok = false;
+                break;
+            }
+            if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) {
+                fprintf(stderr, "smoke-layout: HiDPI frame build failed at %.1fx\n", (double)sc);
+                sharp_ok = false;
+                break;
+            }
+            float max_cmd_x = 0.0f;
+            int text_cmds = 0;
+            for (uint32_t k = 0U; k < uf.count; ++k) {
+                const umber_command *cmd = &uf.commands[k];
+                if (cmd->x + cmd->w > max_cmd_x) max_cmd_x = cmd->x + cmd->w;
+                if (cmd->kind == UMBER_TEXT) {
+                    text_cmds++;
+                    if (cmd->p[0] <= 0.0f || fabsf(cmd->p[0] - floorf(cmd->p[0])) > 0.001f) {
+                        fprintf(stderr, "smoke-layout: fractional UMBER_TEXT size %.3f at %.1fx\n",
+                                (double)cmd->p[0], (double)sc);
+                        sharp_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (sharp_ok && (text_cmds == 0 || max_cmd_x < (float)pw * 0.9f)) {
+                fprintf(stderr, "smoke-layout: HiDPI geometry did not scale at %.1fx (max_x=%.1f pw=%d)\n",
+                        (double)sc, (double)max_cmd_x, pw);
+                sharp_ok = false;
+            }
+            gishur_box play_b = {0};
+            if (sharp_ok && mzt_find_box(&ui->last_gframe, ID_BTN_PLAY, &play_b)) {
+                uint64_t hit_id = 0ULL;
+                gishur_rect hit_r = {0};
+                float cx = play_b.x + play_b.width * 0.5f;
+                float cy = play_b.y + play_b.height * 0.5f;
+                if (!mzt_ui_hit_test_node(ui, cx, cy, &hit_id, &hit_r) ||
+                    hit_id != (uint64_t)ID_BTN_PLAY ||
+                    fabsf(hit_r.x - play_b.x) > 1.5f || fabsf(hit_r.y - play_b.y) > 1.5f) {
+                    fprintf(stderr, "smoke-layout: HiDPI hit-test mismatch at %.1fx (hit=%llu)\n",
+                            (double)sc, (unsigned long long)hit_id);
+                    sharp_ok = false;
+                }
+            }
+            if (sharp_ok && !mzt_renderer_draw(rnd, &uf, false, false)) {
+                fprintf(stderr, "smoke-layout: HiDPI draw failed at %.1fx\n", (double)sc);
+                sharp_ok = false;
+            }
+            mzt_ui_post_draw_scrub(ui);
+        }
+        mzt_renderer_set_test_scale(rnd, 1.0f, 1.0f);
+        if (!sharp_ok) return false;
+
+        /* Persistent error toast: pushed IPC error must render in crimson error style and survive subsequent updates. */
+        mzt_ipc *err_ipc = mzt_ipc_create();
+        if (err_ipc == NULL) return false;
+        mzt_ipc_load_demo_fixture(err_ipc);
+        ui->seen_ipc_notice_seq = 0ULL;
+        mzt_ui_set_notice(ui, "");
+        mzt_ipc_push_notice(err_ipc, "extension-catalogue-action", "Stream token expired",
+                            "auth_expired", true, false, 7000);
+        const mzt_ipc_state *est = mzt_ipc_get_state(err_ipc);
+        bool err_ok = (est->notice_seq == 1ULL) && est->notice_is_error &&
+                      mzt_ui_build_frame(ui, width, height, est, rnd, &uf) &&
+                      ui->status_notice_is_error &&
+                      strcmp(ui->status_notice, "Stream token expired") == 0 &&
+                      ui->popup_toast_rect.visible;
+        bool has_err_border = false;
+        for (uint32_t k = 0U; err_ok && k < uf.count; ++k) {
+            if (uf.commands[k].element == (uint32_t)ID_TOAST_BUBBLE &&
+                uf.commands[k].kind == UMBER_BORDER &&
+                uf.commands[k].colour == ui->theme->err_red) {
+                has_err_border = true;
+                break;
+            }
+        }
+        err_ok = err_ok && has_err_border;
+        /* Unrelated successful action must NOT wipe the persistent error toast. */
+        (void)mzt_ipc_volume(err_ipc, 62.0);
+        err_ok = err_ok &&
+                 est->notice_seq == 1ULL && est->notice_is_error &&
+                 mzt_ui_build_frame(ui, width, height, est, rnd, &uf) &&
+                 ui->status_notice_is_error &&
+                 strcmp(ui->status_notice, "Stream token expired") == 0 &&
+                 ui->popup_toast_rect.visible;
+        mzt_ui_set_notice(ui, "");
+        ui->seen_ipc_notice_seq = st->notice_seq;
+        mzt_ipc_destroy(err_ipc);
+        (void)mzt_ui_build_frame(ui, width, height, st, rnd, &uf);
+        if (!err_ok) {
+            fprintf(stderr, "smoke-layout: error_toast_persist_ok failed (border=%d)\n",
+                    has_err_border ? 1 : 0);
+            return false;
+        }
+    }
+
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
            "\"themes_verified\":[\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
            "\"pane_toggles_ok\":true,\"tab_reorder_ok\":true,\"column_toggles_ok\":true,"
@@ -3291,6 +3418,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"ext_lazy_stopped_ok\":true,\"ext_uncapped_scroll_ok\":true,\"ext_manager_vault_signin_ok\":true,"
            "\"real_scrobblers_ok\":true,\"qt_dialogs_parity_ok\":true,"
            "\"subpixel_scroll_and_perf_ok\":true,"
+           "\"text_sharpness_hidpi_ok\":true,\"error_toast_persist_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
            save_path);
     fflush(stdout);

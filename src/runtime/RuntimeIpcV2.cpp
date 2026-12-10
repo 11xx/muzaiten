@@ -17,6 +17,7 @@
 #include "core/QueuePlaylistDiff.h"
 #include "core/Rating.h"
 #include "core/ScanRoot.h"
+#include "core/SecretRedactor.h"
 #include "core/TrackJson.h"
 #include "db/Database.h"
 #include "db/PlaylistDatabase.h"
@@ -116,6 +117,66 @@ QJsonObject makeError(const QString &message, const QString &code = {})
     QJsonObject out{{QStringLiteral("error"), message}};
     if (!code.isEmpty()) out.insert(QStringLiteral("code"), code);
     return out;
+}
+
+QString inferNoticeSeverity(const QString &message)
+{
+    const QString lower = message.toLower();
+    static const QStringList kErrorTerms{
+        QStringLiteral("failed"),       QStringLiteral("fail"),        QStringLiteral("error"),
+        QStringLiteral("unable"),       QStringLiteral("could not"),   QStringLiteral("cannot"),
+        QStringLiteral("can't"),        QStringLiteral("expired"),     QStringLiteral("unavailable"),
+        QStringLiteral("stalled"),      QStringLiteral("refused"),     QStringLiteral("denied"),
+        QStringLiteral("rejected"),     QStringLiteral("corrupt"),     QStringLiteral("damaged"),
+        QStringLiteral("missing"),      QStringLiteral("timed out"),   QStringLiteral("timeout"),
+        QStringLiteral("unreachable"),  QStringLiteral("broken"),      QStringLiteral("invalid"),
+        QStringLiteral("unauthorized"), QStringLiteral("forbidden"),
+    };
+    for (const QString &term : kErrorTerms) {
+        if (lower.contains(term)) return QStringLiteral("error");
+    }
+    static const QStringList kWarningTerms{
+        QStringLiteral("warning"),   QStringLiteral("warn"),     QStringLiteral("retry"),
+        QStringLiteral("retrying"),  QStringLiteral("slow"),     QStringLiteral("degraded"),
+        QStringLiteral("fallback"),  QStringLiteral("offline"),  QStringLiteral("rate limit"),
+        QStringLiteral("rate-limit"),
+    };
+    for (const QString &term : kWarningTerms) {
+        if (lower.contains(term)) return QStringLiteral("warning");
+    }
+    return QStringLiteral("info");
+}
+
+bool isPlaybackNoticeMessage(const QString &message)
+{
+    const QString lower = message.toLower();
+    static const QStringList kPlaybackTerms{
+        QStringLiteral("play"),     QStringLiteral("audio"),    QStringLiteral("stream"),
+        QStringLiteral("decoder"),  QStringLiteral("output"),   QStringLiteral("device"),
+        QStringLiteral("alsa"),     QStringLiteral("pipewire"), QStringLiteral("pulse"),
+        QStringLiteral("stall"),    QStringLiteral("buffer"),   QStringLiteral("track"),
+        QStringLiteral("mpv"),      QStringLiteral("ffmpeg"),   QStringLiteral("gstreamer"),
+        QStringLiteral("tidal"),    QStringLiteral("qobuz"),    QStringLiteral("bandcamp"),
+        QStringLiteral("subsonic"),
+    };
+    for (const QString &term : kPlaybackTerms) {
+        if (lower.contains(term)) return true;
+    }
+    return false;
+}
+
+QString playInstanceStateName(muzaiten::PlayInstanceState state)
+{
+    using S = muzaiten::PlayInstanceState;
+    switch (state) {
+    case S::None: return QStringLiteral("none");
+    case S::Pending: return QStringLiteral("pending");
+    case S::Audible: return QStringLiteral("audible");
+    case S::Paused: return QStringLiteral("paused");
+    case S::Ended: return QStringLiteral("ended");
+    case S::Refused: return QStringLiteral("refused");
+    }
+    return QStringLiteral("none");
 }
 
 QString cleanDirPath(const QString &raw)
@@ -1845,7 +1906,96 @@ void RuntimeIpcV2::wireSignals()
                         m_core.publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("timebase")});
                     }
                 });
+
+        auto publishPlaybackError = [this](const QString &playInstanceId, const QString &stateName,
+                                           const QString &code, const QString &rawMessage) {
+            QString redacted = muzaiten::SecretRedactor::global().redactString(rawMessage).trimmed();
+            if (redacted.isEmpty()) {
+                redacted = !code.isEmpty() ? code : QStringLiteral("Playback failed");
+            }
+            if (!playInstanceId.isEmpty() && playInstanceId == m_lastPublishedFailedInstanceId
+                && redacted == m_lastPublishedFailedMessage) {
+                return;
+            }
+            m_lastPublishedFailedInstanceId = playInstanceId;
+            m_lastPublishedFailedMessage = redacted;
+            const quint64 noticeId = ++m_nextNoticeId;
+            QJsonObject payload{
+                {QStringLiteral("event"), QStringLiteral("playback_error")},
+                {QStringLiteral("notice_id"), static_cast<qint64>(noticeId)},
+                {QStringLiteral("play_instance_id"), playInstanceId},
+                {QStringLiteral("state"), stateName},
+                {QStringLiteral("severity"), QStringLiteral("error")},
+                {QStringLiteral("message"), redacted},
+                {QStringLiteral("timeout_ms"), 7500},
+            };
+            if (!code.isEmpty()) payload.insert(QStringLiteral("code"), code);
+            publishDomainEvent(QStringLiteral("playback"),
+                               {QStringLiteral("play_instance"), QStringLiteral("playback_error")}, payload);
+            publishDomainEvent(QStringLiteral("notices"),
+                               {QStringLiteral("notice"), QStringLiteral("playback_error")}, payload);
+        };
+
+        connect(m_core.m_player, &PlayerCore::playInstanceFailed, this,
+                [publishPlaybackError](const muzaiten::PlayInstanceId &playInstanceId,
+                                       const QString &errorCode, const QString &errorMessage) {
+                    publishPlaybackError(playInstanceId, QStringLiteral("refused"), errorCode, errorMessage);
+                });
+        connect(m_core.m_player, &PlayerCore::playInstanceChanged, this,
+                [this, publishPlaybackError](const muzaiten::PlayInstanceId &playInstanceId,
+                                             muzaiten::PlayInstanceState state,
+                                             const QString &occurrenceId) {
+                    Q_UNUSED(occurrenceId);
+                    if (state == muzaiten::PlayInstanceState::Pending
+                        || state == muzaiten::PlayInstanceState::Audible) {
+                        if (playInstanceId != m_lastPublishedFailedInstanceId) {
+                            m_lastPublishedFailedInstanceId.clear();
+                            m_lastPublishedFailedMessage.clear();
+                        }
+                        return;
+                    }
+                    if (state == muzaiten::PlayInstanceState::Refused && m_core.m_player != nullptr) {
+                        const QString errMsg = m_core.m_player->playbackErrorMessage();
+                        const QString errCode = m_core.m_player->playbackErrorCode();
+                        if (!errMsg.isEmpty() || !errCode.isEmpty()) {
+                            publishPlaybackError(playInstanceId, playInstanceStateName(state), errCode, errMsg);
+                        }
+                    }
+                });
+        connect(m_core.m_player, &PlayerCore::playbackStallChanged, this,
+                [this, publishPlaybackError] {
+                    if (m_core.m_player == nullptr) return;
+                    const QString reason = m_core.m_player->playbackStallReason().trimmed();
+                    if (reason.isEmpty()) {
+                        m_lastPublishedStallReason.clear();
+                        return;
+                    }
+                    if (reason == m_lastPublishedStallReason) return;
+                    m_lastPublishedStallReason = reason;
+                    publishPlaybackError(m_core.m_player->playInstanceId(), QStringLiteral("stalled"),
+                                         QStringLiteral("playback_stalled"), reason);
+                });
     }
+    connect(&m_core, &AppCore::notice, this, [this](QString message, int timeoutMs) {
+        const QString redacted = muzaiten::SecretRedactor::global().redactString(std::move(message)).trimmed();
+        if (redacted.isEmpty()) return;
+        const QString severity = inferNoticeSeverity(redacted);
+        const int effectiveTimeoutMs = timeoutMs > 0
+            ? timeoutMs
+            : (severity == QLatin1String("error") ? 7000 : 4000);
+        const quint64 noticeId = ++m_nextNoticeId;
+        const QJsonObject payload{
+            {QStringLiteral("event"), QStringLiteral("notice")},
+            {QStringLiteral("notice_id"), static_cast<qint64>(noticeId)},
+            {QStringLiteral("message"), redacted},
+            {QStringLiteral("timeout_ms"), effectiveTimeoutMs},
+            {QStringLiteral("severity"), severity},
+        };
+        publishDomainEvent(QStringLiteral("notices"), {QStringLiteral("notice")}, payload);
+        if (isPlaybackNoticeMessage(redacted)) {
+            publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("notice")}, payload);
+        }
+    });
     connect(&m_core, &AppCore::radioLoadingChanged, this, [this](bool loading) {
         publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("radio_loading")},
                            {{QStringLiteral("loading"), loading}});

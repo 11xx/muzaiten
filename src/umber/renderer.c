@@ -1,5 +1,4 @@
 #include "renderer.h"
-#include "render_cpu.h"
 #include "studio_bridge.h"
 #if MUZAITEN_UMBER_DEV_TOOLS
 #include "ui.h"
@@ -13,14 +12,19 @@
 #include <jxl/resizable_parallel_runner.h>
 #include <png.h>
 #include <pthread.h>
+#include <umber-shell/host.h>
 #if MUZAITEN_UMBER_DEV_TOOLS
 #include <umber/autopsy.h>
 #include <umber/inspector.h>
 #endif
+#include <umber/cpu.h>
+#include <umber/gate.h>
 #include <umber_vulkan.h>
 
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +37,65 @@ double mzt_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+void mzt_format_wall_ts(char out[24]) {
+    if (out == NULL) return;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        snprintf(out, 24U, "00:00:00.000");
+        return;
+    }
+    struct tm tmv;
+    if (localtime_r(&ts.tv_sec, &tmv) == NULL) {
+        snprintf(out, 24U, "00:00:00.000");
+        return;
+    }
+    snprintf(out, 24U, "%02d:%02d:%02d.%03ld",
+             tmv.tm_hour, tmv.tm_min, tmv.tm_sec, ts.tv_nsec / 1000000L);
+}
+
+static umber_text_optics resolve_text_optics(void) {
+    umber_text_optics opt = umber_text_optics_default();
+    const char *g_env = getenv("MUZAITEN_TEXT_GAMMA");
+    if (g_env != NULL && g_env[0] != '\0') {
+        char *end = NULL;
+        float v = strtof(g_env, &end);
+        if (end != g_env && isfinite(v)) {
+            opt.gamma = v;
+        }
+    }
+    const char *c_env = getenv("MUZAITEN_TEXT_CONTRAST");
+    if (c_env != NULL && c_env[0] != '\0') {
+        char *end = NULL;
+        float v = strtof(c_env, &end);
+        if (end != c_env && isfinite(v)) {
+            opt.contrast = v;
+        }
+    }
+    return opt;
+}
+
+static ush_present_mode resolve_present_mode(void) {
+    const char *pm = getenv("MUZAITEN_VK_PRESENT_MODE");
+    if (pm != NULL && pm[0] != '\0') {
+        if (strcasecmp(pm, "mailbox") == 0) return USH_PRESENT_MAILBOX;
+        if (strcasecmp(pm, "fifo") == 0) return USH_PRESENT_FIFO;
+    }
+    const char *vsync = getenv("MUZAITEN_VK_VSYNC");
+    if (vsync != NULL && strcmp(vsync, "0") == 0) {
+        return USH_PRESENT_MAILBOX;
+    }
+    return USH_PRESENT_FIFO;
+}
+
+static const char *glass_mode_label(int mode) {
+    switch (mode) {
+    case UMBER_GLASS_FULL:     return "full";
+    case UMBER_GLASS_REDUCED:  return "reduced";
+    case UMBER_GLASS_FALLBACK: return "fallback";
+    default:                   return "unknown";
+    }
 }
 
 static bool file_exists(const char *path) {
@@ -423,11 +486,42 @@ typedef struct mzt_renderer_image {
 struct mzt_renderer {
     mzt_backend_pref pref;
     bool offscreen_only;
-    int width;
-    int height;
+    bool verbose;
+    bool owns_sdl_video;
+
+    /* Logical window dimensions (layout space) and physical target dimensions (device pixels). */
+    int logical_w;
+    int logical_h;
+    int pixel_w;
+    int pixel_h;
+    float scale_x;
+    float scale_y;
+
+    /* Interactive umber-shell host (owns SDL3 HighDPI window, render thread, governor, visibility). */
+    ush_host *host;
+    ush_present_mode present_mode;
+    umber_text_optics text_optics;
 
     SDL_Window *window;
     bool window_is_vulkan_wsi;
+    bool hidden_by_app;
+
+    /* Direct visibility / busy-retry state used when r->host == NULL (offscreen or fallback). */
+    bool direct_occluded;
+    bool direct_hidden;
+    bool direct_minimized;
+    bool direct_last_presented;
+    bool direct_last_busy;
+    bool direct_pending_retry;
+
+    /* Stats tracking for verbose busy-skip, recovery, and governor tier diagnostics. */
+    uint64_t last_seen_busy_skips;
+    uint64_t last_seen_presented;
+    bool in_busy_streak;
+    int last_logged_glass_mode;
+    umber_gate_governor direct_governor;
+    bool direct_governor_init;
+    bool explicit_glass_override;
 
     char face_paths[MZT_MAX_FACES][PATH_MAX];
     umber_face faces[MZT_MAX_FACES];
@@ -435,11 +529,11 @@ struct mzt_renderer {
     int face_count;
     char cache_dir[PATH_MAX];
 
-    /* Measurement-only Umber core (always fast, ~1 ms open) */
+    /* Measurement-only Umber core (borrowed from host when host != NULL). */
     umber *measure_core;
 
-    /* Fast CPU rasterizer */
-    mzt_cpu_raster *cpu;
+    /* CPU rasterizer from libumber_cpu (borrowed from host when host != NULL). */
+    umber_cpu *cpu;
     uint8_t *rgba_buf;
     size_t rgba_cap;
     int captured_width;
@@ -448,7 +542,7 @@ struct mzt_renderer {
     /* Shared straight-RGBA image slot mirror (replayed on async Vulkan handoff & embedded in UMBF) */
     mzt_renderer_image images[MZT_RENDERER_MAX_IMAGES + 1];
 
-    /* Active Vulkan backend + core + target */
+    /* Active Vulkan backend + core + target (vk_core borrowed from host when host != NULL). */
     umber_backend *vk_backend;
     umber *vk_core;
     umber_target *vk_target;
@@ -456,7 +550,7 @@ struct mzt_renderer {
     bool vk_target_is_window;
     bool vk_vsync;
 
-    /* Background async Vulkan init for MZT_BACKEND_AUTO */
+    /* Background async Vulkan init for MZT_BACKEND_AUTO offscreen */
     pthread_t vk_thread;
     vk_async_state vk_async;
 
@@ -473,6 +567,159 @@ struct mzt_renderer {
     char device_desc[256];
     mzt_render_timings timings;
 };
+
+static void rnd_vlog(const mzt_renderer *r, const char *fmt, ...) {
+    if (r == NULL || !r->verbose) return;
+    char ts[24];
+    mzt_format_wall_ts(ts);
+    fprintf(stderr, "[%s] muzaiten-umber: renderer: ", ts);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+static void refresh_window_metrics(mzt_renderer *r) {
+    if (r == NULL) return;
+    if (r->host != NULL) {
+        int lw = 0, lh = 0, pw = 0, ph = 0;
+        float sx = 1.0f, sy = 1.0f;
+        ush_host_size(r->host, &lw, &lh, &pw, &ph);
+        ush_host_scale(r->host, &sx, &sy);
+        if (lw > 0 && lh > 0) {
+            r->logical_w = lw;
+            r->logical_h = lh;
+        }
+        if (pw > 0 && ph > 0) {
+            r->pixel_w = pw;
+            r->pixel_h = ph;
+        }
+        r->scale_x = (isfinite(sx) && sx > 0.0f) ? sx : 1.0f;
+        r->scale_y = (isfinite(sy) && sy > 0.0f) ? sy : 1.0f;
+        return;
+    }
+    if (r->window != NULL) {
+        int lw = 0, lh = 0, pw = 0, ph = 0;
+        bool has_l = SDL_GetWindowSize(r->window, &lw, &lh) && lw > 0 && lh > 0;
+        bool has_p = SDL_GetWindowSizeInPixels(r->window, &pw, &ph) && pw > 0 && ph > 0;
+        float dens = SDL_GetWindowPixelDensity(r->window);
+        if (!isfinite(dens) || dens <= 0.0f) dens = 1.0f;
+        if (has_l) {
+            r->logical_w = lw;
+            r->logical_h = lh;
+        }
+        if (has_p) {
+            r->pixel_w = pw;
+            r->pixel_h = ph;
+        } else {
+            r->pixel_w = (int)lroundf((float)r->logical_w * dens);
+            r->pixel_h = (int)lroundf((float)r->logical_h * dens);
+            if (r->pixel_w < 1) r->pixel_w = 1;
+            if (r->pixel_h < 1) r->pixel_h = 1;
+        }
+        r->scale_x = (r->logical_w > 0 && r->pixel_w > 0)
+            ? (float)r->pixel_w / (float)r->logical_w : dens;
+        r->scale_y = (r->logical_h > 0 && r->pixel_h > 0)
+            ? (float)r->pixel_h / (float)r->logical_h : dens;
+    }
+}
+
+void mzt_renderer_set_verbose(mzt_renderer *r, bool verbose) {
+    if (r != NULL) r->verbose = verbose;
+}
+
+void mzt_renderer_size(const mzt_renderer *r, int *out_logical_w, int *out_logical_h,
+                       int *out_pixel_w, int *out_pixel_h) {
+    if (r == NULL) {
+        if (out_logical_w != NULL) *out_logical_w = 0;
+        if (out_logical_h != NULL) *out_logical_h = 0;
+        if (out_pixel_w != NULL) *out_pixel_w = 0;
+        if (out_pixel_h != NULL) *out_pixel_h = 0;
+        return;
+    }
+    if (r->host != NULL) {
+        int lw = 0, lh = 0, pw = 0, ph = 0;
+        ush_host_size(r->host, &lw, &lh, &pw, &ph);
+        if (out_logical_w != NULL) *out_logical_w = lw > 0 ? lw : r->logical_w;
+        if (out_logical_h != NULL) *out_logical_h = lh > 0 ? lh : r->logical_h;
+        if (out_pixel_w != NULL) *out_pixel_w = pw > 0 ? pw : r->pixel_w;
+        if (out_pixel_h != NULL) *out_pixel_h = ph > 0 ? ph : r->pixel_h;
+        return;
+    }
+    if (out_logical_w != NULL) *out_logical_w = r->logical_w;
+    if (out_logical_h != NULL) *out_logical_h = r->logical_h;
+    if (out_pixel_w != NULL) *out_pixel_w = r->pixel_w;
+    if (out_pixel_h != NULL) *out_pixel_h = r->pixel_h;
+}
+
+void mzt_renderer_scale(const mzt_renderer *r, float *out_scale_x, float *out_scale_y) {
+    if (r == NULL) {
+        if (out_scale_x != NULL) *out_scale_x = 1.0f;
+        if (out_scale_y != NULL) *out_scale_y = 1.0f;
+        return;
+    }
+    if (r->host != NULL) {
+        float sx = 1.0f, sy = 1.0f;
+        ush_host_scale(r->host, &sx, &sy);
+        if (out_scale_x != NULL) *out_scale_x = (isfinite(sx) && sx > 0.0f) ? sx : 1.0f;
+        if (out_scale_y != NULL) *out_scale_y = (isfinite(sy) && sy > 0.0f) ? sy : 1.0f;
+        return;
+    }
+    if (out_scale_x != NULL) *out_scale_x = (isfinite(r->scale_x) && r->scale_x > 0.0f) ? r->scale_x : 1.0f;
+    if (out_scale_y != NULL) *out_scale_y = (isfinite(r->scale_y) && r->scale_y > 0.0f) ? r->scale_y : 1.0f;
+}
+
+double mzt_renderer_refresh_hz(const mzt_renderer *r) {
+    const char *env_hz = getenv("MUZAITEN_TARGET_HZ");
+    if (env_hz != NULL && env_hz[0] != '\0') {
+        char *end = NULL;
+        double parsed = strtod(env_hz, &end);
+        if (end != env_hz && isfinite(parsed) && parsed > 0.0) {
+            if (parsed < 60.0) parsed = 60.0;
+            if (parsed > 360.0) parsed = 360.0;
+            return parsed;
+        }
+    }
+    double hz = 60.0;
+    if (r != NULL && r->host != NULL) {
+        double h = ush_host_refresh_hz(r->host);
+        if (isfinite(h) && h > 0.0) hz = h;
+    } else if (r != NULL && r->window != NULL) {
+        SDL_DisplayID disp = SDL_GetDisplayForWindow(r->window);
+        if (disp != 0U) {
+            const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(disp);
+            if (mode != NULL && isfinite((double)mode->refresh_rate) && mode->refresh_rate > 0.0f) {
+                hz = (double)mode->refresh_rate;
+            }
+        }
+    }
+    if (hz < 60.0) hz = 60.0;
+    if (hz > 360.0) hz = 360.0;
+    return hz;
+}
+
+umber_text_optics mzt_renderer_text_optics(const mzt_renderer *r) {
+    if (r == NULL) return umber_text_optics_default();
+    if (r->host == NULL && r->vk_active && r->vk_core != NULL) {
+        return umber_text_optics_get(r->vk_core);
+    }
+    if (r->host == NULL && r->cpu != NULL) {
+        return umber_cpu_text_optics_get(r->cpu);
+    }
+    return r->text_optics;
+}
+
+int mzt_renderer_face_count(const mzt_renderer *r) {
+    return r != NULL ? r->face_count : 0;
+}
+
+const char *mzt_renderer_present_mode_name(const mzt_renderer *r) {
+    if (r == NULL) return "offscreen";
+    if (!r->vk_target_is_window) return r->offscreen_only ? "offscreen" : "surface";
+    return r->present_mode == USH_PRESENT_MAILBOX ? "mailbox" : "fifo";
+}
 
 #if MUZAITEN_UMBER_DEV_TOOLS
 static void mzt_combined_overlay(void *data, const umber_overlay_view *view, umber_overlay_sink *sink) {
@@ -505,21 +752,30 @@ bool mzt_renderer_set_image(mzt_renderer *r, uint32_t slot, int w, int h, const 
     r->images[slot].height = h;
 
     bool ok = true;
-    if (r->cpu != NULL) {
-        ok = mzt_cpu_raster_set_image(r->cpu, slot, w, h, copy) && ok;
-    }
-    if (r->vk_active && r->vk_core != NULL) {
-        ok = (umber_image(r->vk_core, slot, w, h, copy) != 0) && ok;
+    if (r->host != NULL) {
+        ok = (ush_host_set_image(r->host, slot, w, h, copy) == USH_OK);
+    } else {
+        if (r->cpu != NULL) {
+            ok = umber_cpu_set_image(r->cpu, slot, w, h, copy) && ok;
+        }
+        if (r->vk_active && r->vk_core != NULL) {
+            ok = (umber_image(r->vk_core, slot, w, h, copy) != 0) && ok;
+        }
     }
     return ok;
 }
 
 static void attach_vk_overlay(mzt_renderer *r) {
     if (r == NULL || r->vk_core == NULL) return;
-    umber_glass_mode(r->vk_core, r->glass_mode);
+    if (r->host != NULL) {
+        (void)ush_host_wait_idle(r->host);
+    }
+    if (r->explicit_glass_override) {
+        umber_glass_mode(r->vk_core, r->glass_mode);
+    }
 #if MUZAITEN_UMBER_DEV_TOOLS
     if (r->hook_studio != NULL) {
-        mzt_studio_bridge_set_overlay_target(r->hook_studio, r->vk_target);
+        mzt_studio_bridge_set_overlay_target(r->hook_studio, r->host != NULL ? NULL : r->vk_target);
     }
     mzt_renderer_sync_studio_recording(r);
     (void)umber_overlay(r->vk_core, mzt_combined_overlay, r);
@@ -662,16 +918,13 @@ static bool init_vulkan_sync(mzt_renderer *r, bool try_window_wsi, char *why, si
     if (try_window_wsi && !r->offscreen_only) {
         const char *drv = SDL_GetCurrentVideoDriver();
         if (drv != NULL && strcmp(drv, "offscreen") != 0 && strcmp(drv, "dummy") != 0) {
-            r->window = SDL_CreateWindow("Muzaiten", r->width, r->height,
-                                         SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+            r->window = SDL_CreateWindow("Muzaiten", r->logical_w, r->logical_h,
+                                         SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE |
+                                         SDL_WINDOW_HIGH_PIXEL_DENSITY);
             if (r->window != NULL) {
                 ext = SDL_Vulkan_GetInstanceExtensions(&ext_count);
                 if (ext != NULL && ext_count > 0U) {
-                    int pw = 0, ph = 0;
-                    if (SDL_GetWindowSizeInPixels(r->window, &pw, &ph) && pw > 0 && ph > 0) {
-                        r->width = pw;
-                        r->height = ph;
-                    }
+                    refresh_window_metrics(r);
                     opts.instance_extensions = ext;
                     opts.instance_extension_count = ext_count;
                     opts.get_instance_proc_addr = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
@@ -712,30 +965,17 @@ static bool init_vulkan_sync(mzt_renderer *r, bool try_window_wsi, char *why, si
         }
         return false;
     }
+    umber_set_text_optics(r->vk_core, r->text_optics);
 
     if (use_wsi && r->window != NULL) {
         VkSurfaceKHR surf = sdl_make_surface(r->window, umber_vulkan_instance(r->vk_backend));
         if (surf != VK_NULL_HANDLE) {
-            /* Umber selects VK_PRESENT_MODE_FIFO_KHR when vsync=true (strictly tear-free and
-             * compositor-synced at the active display refresh rate, including 240 Hz), whereas
-             * vsync=false prefers MAILBOX but falls back to tearing IMMEDIATE when MAILBOX is
-             * absent. Paired with frames_in_flight=2, FIFO pipelines CPU recording and GPU
-             * scanout without blocking on umber_finish or risking screen tearing. */
-            bool use_vsync = true;
-            const char *vsync_env = getenv("MUZAITEN_VK_VSYNC");
-            if (vsync_env != NULL && strcmp(vsync_env, "0") == 0) {
-                use_vsync = false;
-            }
-            int pw = r->width;
-            int ph = r->height;
-            if (SDL_GetWindowSizeInPixels(r->window, &pw, &ph) && pw > 0 && ph > 0) {
-                r->width = pw;
-                r->height = ph;
-            }
+            bool use_vsync = (r->present_mode == USH_PRESENT_FIFO);
+            refresh_window_metrics(r);
             umber_window_options wopts;
             memset(&wopts, 0, sizeof(wopts));
-            wopts.width = r->width;
-            wopts.height = r->height;
+            wopts.width = r->pixel_w;
+            wopts.height = r->pixel_h;
             wopts.vsync = use_vsync;
             wopts.make_surface = sdl_make_surface;
             wopts.surface_context = r->window;
@@ -755,7 +995,7 @@ static bool init_vulkan_sync(mzt_renderer *r, bool try_window_wsi, char *why, si
     }
 
     if (r->vk_target == NULL) {
-        r->vk_target = umber_offscreen_target(r->vk_backend, r->width, r->height, why, why_size);
+        r->vk_target = umber_offscreen_target(r->vk_backend, r->pixel_w, r->pixel_h, why, why_size);
         r->vk_target_is_window = false;
         r->vk_vsync = false;
         if (r->vk_target == NULL) {
@@ -766,7 +1006,12 @@ static bool init_vulkan_sync(mzt_renderer *r, bool try_window_wsi, char *why, si
             return false;
         }
         if (!r->offscreen_only && r->window == NULL) {
-            r->window = SDL_CreateWindow("Muzaiten", r->width, r->height, SDL_WINDOW_RESIZABLE);
+            r->window = SDL_CreateWindow("Muzaiten", r->logical_w, r->logical_h,
+                                         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+            refresh_window_metrics(r);
+            if (r->vk_target != NULL) {
+                (void)umber_target_resize(r->vk_target, r->pixel_w, r->pixel_h);
+            }
         }
     }
 
@@ -796,8 +1041,18 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
     }
     r->pref = pref;
     r->offscreen_only = offscreen_only;
-    r->width = width > 0 ? width : 1280;
-    r->height = height > 0 ? height : 760;
+    r->logical_w = width > 0 ? width : 1280;
+    r->logical_h = height > 0 ? height : 760;
+    r->pixel_w = r->logical_w;
+    r->pixel_h = r->logical_h;
+    r->scale_x = 1.0f;
+    r->scale_y = 1.0f;
+    r->present_mode = resolve_present_mode();
+    r->text_optics = resolve_text_optics();
+    r->last_logged_glass_mode = (int)UMBER_GLASS_FULL;
+    umber_gate_governor_config gcfg = umber_gate_governor_default_config();
+    umber_gate_governor_init(&r->direct_governor, &gcfg);
+    r->direct_governor_init = true;
     r->timings.exec_start_ms = exec_start_ms;
     pthread_mutex_init(&r->vk_async.mu, NULL);
     resolve_cache_dir(paths, r->cache_dir, sizeof(r->cache_dir));
@@ -809,13 +1064,70 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
         return NULL;
     }
 
-    /* SDL initialization: in pure offscreen-shot CPU/Vulkan mode we still init SDL video if needed. */
-    if (!SDL_Init(SDL_INIT_VIDEO)) {
+    /* Interactive desktop window: adopt umber-shell-host (SDL3 HighDPI window, non-blocking
+     * render thread, visibility/occlusion cancellation, busy-frame retry, and frame governor). */
+    if (!offscreen_only) {
+        ush_host_config hcfg = ush_host_config_default();
+        hcfg.title = "Muzaiten";
+        hcfg.width = r->logical_w;
+        hcfg.height = r->logical_h;
+        hcfg.backend = (pref == MZT_BACKEND_VULKAN) ? USH_BACKEND_VULKAN
+                     : (pref == MZT_BACKEND_CPU ? USH_BACKEND_CPU : USH_BACKEND_AUTO);
+        hcfg.present_mode = r->present_mode;
+        hcfg.offscreen = false;
+        hcfg.resizable = true;
+        hcfg.use_render_thread = true;
+        hcfg.enable_governor = true;
+        hcfg.frame_budget_ns = UINT64_C(1000000);
+        hcfg.faces = r->faces;
+        hcfg.face_count = (size_t)r->face_count;
+        hcfg.text_optics = r->text_optics;
+
+        ush_status hs = ush_host_open(&hcfg, &r->host);
+        if (hs == USH_OK && r->host != NULL) {
+            r->timings.sdl_ready_ms = mzt_now_ms();
+            r->window = ush_host_window(r->host);
+            r->measure_core = ush_host_measure_core(r->host);
+            r->vk_core = ush_host_vk_core(r->host);
+            r->cpu = ush_host_cpu(r->host);
+            refresh_window_metrics(r);
+
+            ush_host_stats st;
+            memset(&st, 0, sizeof(st));
+            ush_host_stats_get(r->host, &st);
+            r->vk_active = st.vulkan_active;
+            r->vk_target_is_window = st.wsi_direct;
+            r->window_is_vulkan_wsi = st.wsi_direct;
+            r->vk_vsync = (st.wsi_direct && r->present_mode == USH_PRESENT_FIFO);
+            r->last_logged_glass_mode = st.active_glass_mode;
+
+            if (r->vk_active) {
+                r->timings.vk_ready_ms = mzt_now_ms();
+                snprintf(r->badge, sizeof(r->badge), st.wsi_direct ? "VK · WSI" : "VK");
+                snprintf(r->device_desc, sizeof(r->device_desc),
+                         "Vulkan (%s, render-thread, governor)",
+                         r->present_mode == USH_PRESENT_MAILBOX ? "mailbox" : "fifo");
+                attach_vk_overlay(r);
+            } else {
+                snprintf(r->badge, sizeof(r->badge), "CPU");
+                snprintf(r->device_desc, sizeof(r->device_desc),
+                         "CPU software Umber rasterizer (umber-shell-host)");
+            }
+            r->timings.renderer_ready_ms = mzt_now_ms();
+            return r;
+        }
+        /* If explicit Vulkan failed inside ush_host, fall through to direct path for detailed why. */
+    }
+
+    /* SDL initialization for offscreen / fallback path. */
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
         if (!offscreen_only) {
             if (why != NULL && why_size > 0U) snprintf(why, why_size, "SDL_Init(VIDEO): %s", SDL_GetError());
             mzt_renderer_destroy(r);
             return NULL;
         }
+    } else {
+        r->owns_sdl_video = true;
     }
     r->timings.sdl_ready_ms = mzt_now_ms();
 
@@ -837,25 +1149,26 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
         }
         attach_vk_overlay(r);
     } else if (pref == MZT_BACKEND_AUTO && can_wsi) {
-        /* Interactive desktop window: present directly through a Vulkan WSI swapchain to avoid
-         * per-frame GPU readback and CPU surface blits, falling back to CPU only if Vulkan init fails. */
         char vk_why[256] = "";
         if (init_vulkan_sync(r, true, vk_why, sizeof(vk_why))) {
             attach_vk_overlay(r);
         } else {
-            r->cpu = mzt_cpu_raster_create(r->faces, r->face_count, why, why_size);
+            r->cpu = umber_cpu_open(r->faces, r->face_count, why, why_size);
             if (r->cpu == NULL) {
                 mzt_renderer_destroy(r);
                 return NULL;
             }
-            if (!ensure_rgba_buf(r, r->width, r->height)) {
-                if (why != NULL && why_size > 0U) snprintf(why, why_size, "RGBA buffer allocation failed");
+            umber_cpu_set_text_optics(r->cpu, r->text_optics);
+            r->window = SDL_CreateWindow("Muzaiten", r->logical_w, r->logical_h,
+                                         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+            if (r->window == NULL) {
+                if (why != NULL && why_size > 0U) snprintf(why, why_size, "SDL_CreateWindow: %s", SDL_GetError());
                 mzt_renderer_destroy(r);
                 return NULL;
             }
-            r->window = SDL_CreateWindow("Muzaiten", r->width, r->height, SDL_WINDOW_RESIZABLE);
-            if (r->window == NULL) {
-                if (why != NULL && why_size > 0U) snprintf(why, why_size, "SDL_CreateWindow: %s", SDL_GetError());
+            refresh_window_metrics(r);
+            if (!ensure_rgba_buf(r, r->pixel_w, r->pixel_h)) {
+                if (why != NULL && why_size > 0U) snprintf(why, why_size, "RGBA buffer allocation failed");
                 mzt_renderer_destroy(r);
                 return NULL;
             }
@@ -864,23 +1177,26 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
         }
     } else {
         /* Explicit CPU backend or offscreen/headless AUTO bootstrap. */
-        if (!ensure_rgba_buf(r, r->width, r->height)) {
-            if (why != NULL && why_size > 0U) snprintf(why, why_size, "RGBA buffer allocation failed");
-            mzt_renderer_destroy(r);
-            return NULL;
-        }
-        r->cpu = mzt_cpu_raster_create(r->faces, r->face_count, why, why_size);
+        r->cpu = umber_cpu_open(r->faces, r->face_count, why, why_size);
         if (r->cpu == NULL) {
             mzt_renderer_destroy(r);
             return NULL;
         }
+        umber_cpu_set_text_optics(r->cpu, r->text_optics);
         if (!offscreen_only) {
-            r->window = SDL_CreateWindow("Muzaiten", r->width, r->height, SDL_WINDOW_RESIZABLE);
+            r->window = SDL_CreateWindow("Muzaiten", r->logical_w, r->logical_h,
+                                         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
             if (r->window == NULL) {
                 if (why != NULL && why_size > 0U) snprintf(why, why_size, "SDL_CreateWindow: %s", SDL_GetError());
                 mzt_renderer_destroy(r);
                 return NULL;
             }
+            refresh_window_metrics(r);
+        }
+        if (!ensure_rgba_buf(r, r->pixel_w, r->pixel_h)) {
+            if (why != NULL && why_size > 0U) snprintf(why, why_size, "RGBA buffer allocation failed");
+            mzt_renderer_destroy(r);
+            return NULL;
         }
         if (pref == MZT_BACKEND_AUTO) {
             snprintf(r->badge, sizeof(r->badge), "CPU (fast-start)");
@@ -896,7 +1212,7 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
 }
 
 void mzt_renderer_start_async_vulkan(mzt_renderer *r) {
-    if (r == NULL || r->pref != MZT_BACKEND_AUTO || r->vk_active) return;
+    if (r == NULL || r->host != NULL || r->pref != MZT_BACKEND_AUTO || r->vk_active) return;
     pthread_mutex_lock(&r->vk_async.mu);
     if (r->vk_async.started) {
         pthread_mutex_unlock(&r->vk_async.mu);
@@ -905,8 +1221,8 @@ void mzt_renderer_start_async_vulkan(mzt_renderer *r) {
     r->vk_async.started = true;
     r->vk_async.done = false;
     r->vk_async.ok = false;
-    r->vk_async.width = r->width;
-    r->vk_async.height = r->height;
+    r->vk_async.width = r->pixel_w;
+    r->vk_async.height = r->pixel_h;
     r->vk_async.face_count = r->face_count;
     for (int i = 0; i < r->face_count; ++i) {
         r->vk_async.faces[i] = r->faces[i];
@@ -922,7 +1238,7 @@ void mzt_renderer_start_async_vulkan(mzt_renderer *r) {
 }
 
 bool mzt_renderer_poll_handoff(mzt_renderer *r) {
-    if (r == NULL || r->pref != MZT_BACKEND_AUTO || r->vk_active) return false;
+    if (r == NULL || r->host != NULL || r->pref != MZT_BACKEND_AUTO || r->vk_active) return false;
     pthread_mutex_lock(&r->vk_async.mu);
     bool ready = r->vk_async.started && r->vk_async.done;
     pthread_mutex_unlock(&r->vk_async.mu);
@@ -942,6 +1258,7 @@ bool mzt_renderer_poll_handoff(mzt_renderer *r) {
         r->vk_async.target = NULL;
         r->vk_target_is_window = false;
         r->vk_active = true;
+        umber_set_text_optics(r->vk_core, r->text_optics);
         r->timings.vk_ready_ms = r->vk_async.ready_ms;
         r->timings.vk_handoff_ms = mzt_now_ms();
         snprintf(r->device_desc, sizeof(r->device_desc), "%s", r->vk_async.desc);
@@ -949,7 +1266,7 @@ bool mzt_renderer_poll_handoff(mzt_renderer *r) {
         extract_short_device(r->device_desc, short_dev, sizeof(short_dev));
         snprintf(r->badge, sizeof(r->badge), "Auto -> VK · %s", short_dev);
         if (r->vk_target != NULL) {
-            umber_target_resize(r->vk_target, r->width, r->height);
+            umber_target_resize(r->vk_target, r->pixel_w, r->pixel_h);
         }
         replay_images_to_vk(r);
         attach_vk_overlay(r);
@@ -962,7 +1279,7 @@ bool mzt_renderer_poll_handoff(mzt_renderer *r) {
 }
 
 bool mzt_renderer_wait_handoff(mzt_renderer *r, int timeout_ms) {
-    if (r == NULL || r->pref != MZT_BACKEND_AUTO) return r != NULL && r->vk_active;
+    if (r == NULL || r->host != NULL || r->pref != MZT_BACKEND_AUTO) return r != NULL && r->vk_active;
     if (!r->vk_active) mzt_renderer_start_async_vulkan(r);
     double deadline = mzt_now_ms() + (double)timeout_ms;
     while (!r->vk_active && mzt_now_ms() < deadline) {
@@ -991,23 +1308,40 @@ void mzt_renderer_destroy(mzt_renderer *r) {
     if (r->vk_async.backend != NULL) umber_backend_close(r->vk_async.backend);
     pthread_mutex_destroy(&r->vk_async.mu);
 
+    if (r->host != NULL) {
+        (void)ush_host_wait_idle(r->host);
 #if MUZAITEN_UMBER_DEV_TOOLS
-    if (r->vk_core != NULL) {
-        (void)umber_overlay(r->vk_core, NULL, NULL);
-        umber_forget_record(r->vk_core, &r->last_record);
-    }
+        if (r->vk_core != NULL) {
+            (void)umber_overlay(r->vk_core, NULL, NULL);
+            umber_forget_record(r->vk_core, &r->last_record);
+        }
 #endif
-    if (r->vk_target != NULL) umber_target_close(r->vk_target);
-    if (r->vk_core != NULL) umber_close(r->vk_core);
-    if (r->vk_backend != NULL) umber_backend_close(r->vk_backend);
-    if (r->measure_core != NULL) umber_close(r->measure_core);
-    if (r->cpu != NULL) mzt_cpu_raster_destroy(r->cpu);
+        ush_host_close(r->host);
+        r->host = NULL;
+        r->window = NULL;
+        r->measure_core = NULL;
+        r->vk_core = NULL;
+        r->cpu = NULL;
+    } else {
+#if MUZAITEN_UMBER_DEV_TOOLS
+        if (r->vk_core != NULL) {
+            (void)umber_overlay(r->vk_core, NULL, NULL);
+            umber_forget_record(r->vk_core, &r->last_record);
+        }
+#endif
+        if (r->vk_target != NULL) umber_target_close(r->vk_target);
+        if (r->vk_core != NULL) umber_close(r->vk_core);
+        if (r->vk_backend != NULL) umber_backend_close(r->vk_backend);
+        if (r->measure_core != NULL) umber_close(r->measure_core);
+        if (r->cpu != NULL) umber_cpu_close(r->cpu);
+        if (r->window != NULL) SDL_DestroyWindow(r->window);
+        if (r->owns_sdl_video) SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    }
+
     for (uint32_t s = 1U; s <= (uint32_t)MZT_RENDERER_MAX_IMAGES; ++s) {
         free(r->images[s].rgba);
     }
     free(r->rgba_buf);
-    if (r->window != NULL) SDL_DestroyWindow(r->window);
-    SDL_Quit();
     free(r);
 }
 
@@ -1018,11 +1352,16 @@ umber *mzt_renderer_measure_core(mzt_renderer *r) {
 bool mzt_renderer_text_hit(mzt_renderer *r, const char *text, uint32_t length, float size,
                            int weight, uint32_t family, float x, umber_text_hit_result *out) {
     if (r == NULL || out == NULL) return false;
+    if (r->host != NULL) {
+        /* Safe main-thread text geometry via measure_core while render thread owns vk_core/cpu. */
+        return r->measure_core != NULL &&
+               umber_text_hit(r->measure_core, text, length, size, weight, family, x, out);
+    }
     if (r->vk_active && r->vk_core != NULL) {
         return umber_text_hit(r->vk_core, text, length, size, weight, family, x, out);
     }
     if (r->cpu != NULL) {
-        return mzt_cpu_raster_text_hit(r->cpu, text, length, size, weight, family, x, out);
+        return umber_cpu_text_hit(r->cpu, text, length, size, weight, family, x, out);
     }
     if (r->measure_core != NULL) {
         return umber_text_hit(r->measure_core, text, length, size, weight, family, x, out);
@@ -1034,11 +1373,15 @@ bool mzt_renderer_text_caret(mzt_renderer *r, const char *text, uint32_t length,
                              int weight, uint32_t family, uint32_t byte_offset,
                              umber_text_caret_rect *out) {
     if (r == NULL || out == NULL) return false;
+    if (r->host != NULL) {
+        return r->measure_core != NULL &&
+               umber_text_caret(r->measure_core, text, length, size, weight, family, byte_offset, out);
+    }
     if (r->vk_active && r->vk_core != NULL) {
         return umber_text_caret(r->vk_core, text, length, size, weight, family, byte_offset, out);
     }
     if (r->cpu != NULL) {
-        return mzt_cpu_raster_text_caret(r->cpu, text, length, size, weight, family, byte_offset, out);
+        return umber_cpu_text_caret(r->cpu, text, length, size, weight, family, byte_offset, out);
     }
     if (r->measure_core != NULL) {
         return umber_text_caret(r->measure_core, text, length, size, weight, family, byte_offset, out);
@@ -1051,13 +1394,19 @@ uint32_t mzt_renderer_text_selection_rects(mzt_renderer *r, const char *text, ui
                                            uint32_t start_byte, uint32_t end_byte,
                                            umber_text_sel_rect *out_rects, uint32_t capacity) {
     if (r == NULL) return 0U;
+    if (r->host != NULL) {
+        return r->measure_core != NULL
+            ? umber_text_selection_rects(r->measure_core, text, length, size, weight, family,
+                                         start_byte, end_byte, out_rects, capacity)
+            : 0U;
+    }
     if (r->vk_active && r->vk_core != NULL) {
         return umber_text_selection_rects(r->vk_core, text, length, size, weight, family,
                                           start_byte, end_byte, out_rects, capacity);
     }
     if (r->cpu != NULL) {
-        return mzt_cpu_raster_text_selection_rects(r->cpu, text, length, size, weight, family,
-                                                   start_byte, end_byte, out_rects, capacity);
+        return umber_cpu_text_selection_rects(r->cpu, text, length, size, weight, family,
+                                              start_byte, end_byte, out_rects, capacity);
     }
     if (r->measure_core != NULL) {
         return umber_text_selection_rects(r->measure_core, text, length, size, weight, family,
@@ -1072,14 +1421,249 @@ SDL_Window *mzt_renderer_window(mzt_renderer *r) {
 
 void mzt_renderer_resize(mzt_renderer *r, int width, int height) {
     if (r == NULL || width <= 0 || height <= 0) return;
-    if (r->width == width && r->height == height) return;
-    r->width = width;
-    r->height = height;
+    if (r->host != NULL) {
+        (void)ush_host_resize(r->host, width, height);
+        refresh_window_metrics(r);
+        return;
+    }
+    if (r->window != NULL) {
+        refresh_window_metrics(r);
+    } else {
+        r->logical_w = width;
+        r->logical_h = height;
+        r->pixel_w = (int)lroundf((float)width * r->scale_x);
+        r->pixel_h = (int)lroundf((float)height * r->scale_y);
+        if (r->pixel_w < 1) r->pixel_w = 1;
+        if (r->pixel_h < 1) r->pixel_h = 1;
+    }
     if (!r->vk_target_is_window) {
-        (void)ensure_rgba_buf(r, width, height);
+        (void)ensure_rgba_buf(r, r->pixel_w, r->pixel_h);
     }
     if (r->vk_target != NULL) {
-        (void)umber_target_resize(r->vk_target, width, height);
+        (void)umber_target_resize(r->vk_target, r->pixel_w, r->pixel_h);
+    }
+}
+
+void mzt_renderer_set_test_scale(mzt_renderer *r, float sx, float sy) {
+    if (r == NULL || r->host != NULL) return;
+    r->scale_x = (isfinite(sx) && sx > 0.0f) ? sx : 1.0f;
+    r->scale_y = (isfinite(sy) && sy > 0.0f) ? sy : 1.0f;
+    r->pixel_w = (int)lroundf((float)r->logical_w * r->scale_x);
+    r->pixel_h = (int)lroundf((float)r->logical_h * r->scale_y);
+    if (r->pixel_w < 1) r->pixel_w = 1;
+    if (r->pixel_h < 1) r->pixel_h = 1;
+    if (!r->vk_target_is_window) {
+        (void)ensure_rgba_buf(r, r->pixel_w, r->pixel_h);
+    }
+    if (r->vk_target != NULL) {
+        (void)umber_target_resize(r->vk_target, r->pixel_w, r->pixel_h);
+    }
+}
+
+void mzt_renderer_set_hidden(mzt_renderer *r, bool hidden) {
+    if (r == NULL) return;
+    r->hidden_by_app = hidden;
+    if (r->host != NULL && r->window != NULL) {
+        SDL_Event synth;
+        memset(&synth, 0, sizeof(synth));
+        synth.type = hidden ? SDL_EVENT_WINDOW_HIDDEN : SDL_EVENT_WINDOW_SHOWN;
+        synth.window.windowID = SDL_GetWindowID(r->window);
+        bool ignored = false;
+        (void)ush_host_observe_window_event(r->host, &synth, &ignored);
+    } else {
+        r->direct_hidden = hidden;
+        if (hidden) r->direct_pending_retry = false;
+    }
+    rnd_vlog(r, "window %s", hidden ? "hidden (tray)" : "shown (tray)");
+}
+
+bool mzt_renderer_observe_window_event(mzt_renderer *r, const SDL_Event *ev, bool *out_needs_redraw) {
+    if (out_needs_redraw != NULL) *out_needs_redraw = false;
+    if (r == NULL || ev == NULL || r->window == NULL) return false;
+    SDL_WindowID wid = SDL_GetWindowID(r->window);
+    if (ev->type < SDL_EVENT_WINDOW_FIRST || ev->type > SDL_EVENT_WINDOW_LAST ||
+        ev->window.windowID != wid) {
+        return false;
+    }
+
+    bool needs_redraw = false;
+    bool handled = false;
+    if (r->host != NULL) {
+        handled = ush_host_observe_window_event(r->host, ev, &needs_redraw);
+        if (ev->type == SDL_EVENT_WINDOW_RESIZED ||
+            ev->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+            ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+            refresh_window_metrics(r);
+            needs_redraw = true;
+            handled = true;
+            rnd_vlog(r, "metrics update: logical=%dx%d pixel=%dx%d scale=%.3fx%.3f",
+                     r->logical_w, r->logical_h, r->pixel_w, r->pixel_h,
+                     (double)r->scale_x, (double)r->scale_y);
+        } else if (ev->type == SDL_EVENT_WINDOW_OCCLUDED ||
+                   ev->type == SDL_EVENT_WINDOW_HIDDEN ||
+                   ev->type == SDL_EVENT_WINDOW_MINIMIZED) {
+            rnd_vlog(r, "window paused (ev=0x%x drawable=%d)",
+                     (unsigned)ev->type, ush_host_is_drawable(r->host) ? 1 : 0);
+        } else if (ev->type == SDL_EVENT_WINDOW_SHOWN ||
+                   ev->type == SDL_EVENT_WINDOW_RESTORED ||
+                   ev->type == SDL_EVENT_WINDOW_EXPOSED ||
+                   ev->type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+            needs_redraw = true;
+            handled = true;
+            rnd_vlog(r, "window resumed/focus-return (ev=0x%x drawable=%d)",
+                     (unsigned)ev->type, ush_host_is_drawable(r->host) ? 1 : 0);
+        } else if (ev->type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+            handled = true;
+            rnd_vlog(r, "window focus lost");
+        }
+    } else {
+        switch (ev->type) {
+        case SDL_EVENT_WINDOW_OCCLUDED:
+            r->direct_occluded = true;
+            r->direct_pending_retry = false;
+            handled = true;
+            rnd_vlog(r, "window occluded: pausing draws");
+            break;
+        case SDL_EVENT_WINDOW_HIDDEN:
+            r->direct_hidden = true;
+            r->direct_pending_retry = false;
+            handled = true;
+            rnd_vlog(r, "window hidden: pausing draws");
+            break;
+        case SDL_EVENT_WINDOW_MINIMIZED:
+            r->direct_minimized = true;
+            r->direct_pending_retry = false;
+            handled = true;
+            rnd_vlog(r, "window minimized: pausing draws");
+            break;
+        case SDL_EVENT_WINDOW_SHOWN:
+            r->direct_hidden = false;
+            r->direct_occluded = false;
+            needs_redraw = true;
+            handled = true;
+            rnd_vlog(r, "window shown: forcing redraw");
+            break;
+        case SDL_EVENT_WINDOW_RESTORED:
+            r->direct_minimized = false;
+            r->direct_occluded = false;
+            r->direct_hidden = false;
+            needs_redraw = true;
+            handled = true;
+            rnd_vlog(r, "window restored: forcing redraw");
+            break;
+        case SDL_EVENT_WINDOW_EXPOSED:
+            r->direct_occluded = false;
+            needs_redraw = true;
+            handled = true;
+            rnd_vlog(r, "window exposed: forcing redraw");
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            r->direct_occluded = false;
+            needs_redraw = true;
+            handled = true;
+            rnd_vlog(r, "window focus gained: forcing redraw");
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            handled = true;
+            rnd_vlog(r, "window focus lost");
+            break;
+        case SDL_EVENT_WINDOW_RESIZED:
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+            refresh_window_metrics(r);
+            if (!r->vk_target_is_window) {
+                (void)ensure_rgba_buf(r, r->pixel_w, r->pixel_h);
+            }
+            if (r->vk_target != NULL) {
+                (void)umber_target_resize(r->vk_target, r->pixel_w, r->pixel_h);
+            }
+            needs_redraw = true;
+            handled = true;
+            rnd_vlog(r, "metrics update: logical=%dx%d pixel=%dx%d scale=%.3fx%.3f",
+                     r->logical_w, r->logical_h, r->pixel_w, r->pixel_h,
+                     (double)r->scale_x, (double)r->scale_y);
+            break;
+        default:
+            break;
+        }
+    }
+
+    if (out_needs_redraw != NULL) *out_needs_redraw = needs_redraw;
+    return handled;
+}
+
+bool mzt_renderer_is_drawable(const mzt_renderer *r) {
+    if (r == NULL) return false;
+    if (r->offscreen_only) return true;
+    if (r->hidden_by_app) return false;
+    if (r->host != NULL) {
+        return ush_host_is_drawable(r->host);
+    }
+    if (r->direct_occluded || r->direct_hidden || r->direct_minimized) return false;
+    if (r->window != NULL) {
+        SDL_WindowFlags f = SDL_GetWindowFlags(r->window);
+        if ((f & (SDL_WINDOW_OCCLUDED | SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0U) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool mzt_renderer_has_pending_retry(const mzt_renderer *r) {
+    if (r == NULL) return false;
+    if (r->host != NULL) {
+        return ush_host_has_pending_retry(r->host);
+    }
+    return r->direct_pending_retry;
+}
+
+bool mzt_renderer_last_was_busy(const mzt_renderer *r) {
+    if (r == NULL) return false;
+    if (r->host != NULL) {
+        ush_host_stats st;
+        memset(&st, 0, sizeof(st));
+        ush_host_stats_get(r->host, &st);
+        return st.last_busy;
+    }
+    return r->direct_last_busy;
+}
+
+bool mzt_renderer_uses_render_thread(const mzt_renderer *r) {
+    return r != NULL && r->host != NULL;
+}
+
+void mzt_renderer_poll_stats(mzt_renderer *r) {
+    if (r == NULL || r->host == NULL) return;
+    ush_host_stats st;
+    memset(&st, 0, sizeof(st));
+    ush_host_stats_get(r->host, &st);
+
+    if (st.busy_skips > r->last_seen_busy_skips) {
+        uint64_t delta = st.busy_skips - r->last_seen_busy_skips;
+        r->last_seen_busy_skips = st.busy_skips;
+        r->in_busy_streak = true;
+        rnd_vlog(r, "WSI busy-skip (+%llu, total=%llu, pending_retry=%d)",
+                 (unsigned long long)delta, (unsigned long long)st.busy_skips,
+                 ush_host_has_pending_retry(r->host) ? 1 : 0);
+    }
+    if (r->in_busy_streak && st.presented_frames > r->last_seen_presented) {
+        r->in_busy_streak = false;
+        rnd_vlog(r, "WSI busy-skip recovered (presented=%llu)",
+                 (unsigned long long)st.presented_frames);
+    }
+    r->last_seen_presented = st.presented_frames;
+    if (st.active_glass_mode != r->last_logged_glass_mode) {
+        rnd_vlog(r, "governor glass tier transition: %s -> %s (last_gpu=%.3fms overruns=%llu)",
+                 glass_mode_label(r->last_logged_glass_mode),
+                 glass_mode_label(st.active_glass_mode),
+                 (double)st.last_gpu_ns / 1e6,
+                 (unsigned long long)st.budget_overruns);
+        r->last_logged_glass_mode = st.active_glass_mode;
+    }
+    if (st.vulkan_active) {
+        r->timings.vk_frames = st.presented_frames;
+    } else {
+        r->timings.cpu_frames = st.presented_frames;
     }
 }
 
@@ -1113,6 +1697,9 @@ void mzt_renderer_set_studio_hooks(mzt_renderer *r, const mzt_ui *ui, mzt_studio
 void mzt_renderer_sync_studio_recording(mzt_renderer *r) {
 #if MUZAITEN_UMBER_DEV_TOOLS
     if (r == NULL || r->vk_core == NULL) return;
+    if (r->host != NULL) {
+        (void)ush_host_wait_idle(r->host);
+    }
     if (r->hook_studio != NULL && mzt_studio_bridge_needs_recording(r->hook_studio)) {
         umber_recording(r->vk_core,
                         UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES | UMBER_RECORD_LENSES |
@@ -1140,7 +1727,9 @@ void mzt_renderer_set_inspector_parts(mzt_renderer *r, uint32_t parts, umber_ins
 void mzt_renderer_set_glass_mode(mzt_renderer *r, umber_glass mode) {
     if (r == NULL) return;
     r->glass_mode = mode;
+    r->explicit_glass_override = true;
     if (r->vk_core != NULL) {
+        if (r->host != NULL) (void)ush_host_wait_idle(r->host);
         umber_glass_mode(r->vk_core, mode);
     }
 }
@@ -1153,7 +1742,76 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool captur
     bool prev_sup = r->suppress_overlay;
     r->suppress_overlay = skip_overlay;
 
-    if (r->vk_active && r->vk_core != NULL && r->vk_target != NULL) {
+    if (r->host != NULL) {
+#if MUZAITEN_UMBER_DEV_TOOLS
+        bool has_studio_ov = !skip_overlay && r->hook_studio != NULL &&
+                             mzt_studio_bridge_has_overlay(r->hook_studio);
+#else
+        bool has_studio_ov = false;
+#endif
+        if (capture) {
+            (void)ush_host_wait_idle(r->host);
+            uint8_t *cap_rgba = NULL;
+            int cw = 0, ch = 0;
+            ok = (ush_host_capture_rgba(r->host, frame, &cap_rgba, &cw, &ch) == USH_OK) &&
+                 cap_rgba != NULL && cw > 0 && ch > 0 && ensure_rgba_buf(r, cw, ch);
+            if (ok) {
+                memcpy(r->rgba_buf, cap_rgba, (size_t)cw * (size_t)ch * 4U);
+                r->captured_width = cw;
+                r->captured_height = ch;
+            }
+            free(cap_rgba);
+        } else if (!mzt_renderer_is_drawable(r)) {
+            r->suppress_overlay = prev_sup;
+            return true;
+        } else if (has_studio_ov && !r->vk_active) {
+#if MUZAITEN_UMBER_DEV_TOOLS
+            uint32_t cap_cmds = frame->count + 1024U;
+            uint32_t clip_cap = frame->clip_count + 64U;
+            size_t tcap = 65536U;
+            umber_command *tmp_cmds = (umber_command *)malloc((size_t)cap_cmds * sizeof(*tmp_cmds));
+            int32_t *tmp_clips = (int32_t *)malloc((size_t)clip_cap * 4U * sizeof(int32_t));
+            char *tmp_txt = (char *)malloc(tcap);
+            if (tmp_cmds != NULL && tmp_clips != NULL && tmp_txt != NULL) {
+                if (frame->count > 0U && frame->commands != NULL) {
+                    memcpy(tmp_cmds, frame->commands, (size_t)frame->count * sizeof(*tmp_cmds));
+                }
+                if (frame->clip_count > 0U && frame->clips != NULL) {
+                    memcpy(tmp_clips, frame->clips, (size_t)frame->clip_count * 4U * sizeof(int32_t));
+                }
+                uint32_t cnt = frame->count;
+                uint32_t ccnt = frame->clip_count;
+                size_t tused = 0U;
+                (void)mzt_studio_bridge_emit_cpu_overlay(r->hook_studio, r->hook_ui,
+                                                         r->pixel_w, r->pixel_h,
+                                                         &tmp_cmds, &cnt, &cap_cmds,
+                                                         &tmp_clips, &ccnt, &clip_cap,
+                                                         &tmp_txt, &tused, &tcap);
+                umber_frame ov_frame = *frame;
+                ov_frame.commands = tmp_cmds;
+                ov_frame.count = cnt;
+                ov_frame.clips = tmp_clips;
+                ov_frame.clip_count = ccnt;
+                ok = (ush_host_submit_frame(r->host, &ov_frame) == USH_OK);
+            } else {
+                ok = (ush_host_submit_frame(r->host, frame) == USH_OK);
+            }
+            free(tmp_txt);
+            free(tmp_clips);
+            free(tmp_cmds);
+#endif
+        } else {
+            if (has_studio_ov) {
+                /* Synchronize when dev-tools overlay callback reads UI/Studio state on worker. */
+                (void)ush_host_wait_idle(r->host);
+            }
+            ok = (ush_host_submit_frame(r->host, frame) == USH_OK);
+            if (has_studio_ov) {
+                (void)ush_host_wait_idle(r->host);
+            }
+        }
+        mzt_renderer_poll_stats(r);
+    } else if (r->vk_active && r->vk_core != NULL && r->vk_target != NULL) {
         bool need_readback = capture || (!r->vk_target_is_window && r->window != NULL);
         umber_record *rec = NULL;
 #if MUZAITEN_UMBER_DEV_TOOLS
@@ -1184,9 +1842,26 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool captur
                     }
                 }
             } else {
-                /* Direct GPU WSI presentation: submit directly without stalling on umber_finish,
-                 * reading back pixels, unpremultiplying, or blitting through an SDL window surface. */
                 ok = umber_draw(r->vk_core, r->vk_target, frame, rec) != 0;
+            }
+            int presented = umber_vulkan_window_presented(r->vk_target);
+            int busy = umber_vulkan_window_busy(r->vk_target);
+            r->direct_last_presented = (presented != 0);
+            r->direct_last_busy = (busy != 0);
+            if (busy != 0) {
+                r->direct_pending_retry = true;
+                r->in_busy_streak = true;
+                r->last_seen_busy_skips++;
+                rnd_vlog(r, "direct WSI busy-skip (total=%llu)",
+                         (unsigned long long)r->last_seen_busy_skips);
+            } else if (presented != 0) {
+                if (r->in_busy_streak) {
+                    r->in_busy_streak = false;
+                    rnd_vlog(r, "direct WSI busy-skip recovered");
+                }
+                r->direct_pending_retry = false;
+            } else if (ok) {
+                r->direct_pending_retry = true;
             }
         } else {
             if (need_readback) umber_target_capture(r->vk_target);
@@ -1194,17 +1869,30 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool captur
             if (ok && (need_readback || rec != NULL)) {
                 ok = umber_finish(r->vk_core, rec) != 0;
             }
-            if (ok && need_readback && ensure_rgba_buf(r, r->width, r->height)) {
+            if (ok && need_readback && ensure_rgba_buf(r, r->pixel_w, r->pixel_h)) {
                 if (!umber_target_read(r->vk_target, r->rgba_buf, r->rgba_cap)) {
                     ok = false;
                 } else {
-                    unpremultiply_rgba(r->rgba_buf, r->width, r->height);
-                    r->captured_width = r->width;
-                    r->captured_height = r->height;
+                    unpremultiply_rgba(r->rgba_buf, r->pixel_w, r->pixel_h);
+                    r->captured_width = r->pixel_w;
+                    r->captured_height = r->pixel_h;
                     if (r->window != NULL && !r->window_is_vulkan_wsi) {
-                        blit_rgba_to_sdl_window(r->window, r->rgba_buf, r->width, r->height);
+                        blit_rgba_to_sdl_window(r->window, r->rgba_buf, r->pixel_w, r->pixel_h);
                     }
                 }
+            }
+        }
+        if (ok && rec != NULL && r->direct_governor_init && !r->explicit_glass_override &&
+            (rec->flags & UMBER_RECORD_GPU_TIMED) != 0U) {
+            umber_glass next_mode = umber_gate_governor_observe(&r->direct_governor, rec->gpu_ns, rec->lenses);
+            if ((int)next_mode != r->last_logged_glass_mode) {
+                rnd_vlog(r, "governor glass tier transition: %s -> %s (gpu=%.3fms)",
+                         glass_mode_label(r->last_logged_glass_mode),
+                         glass_mode_label((int)next_mode),
+                         (double)rec->gpu_ns / 1e6);
+                r->last_logged_glass_mode = (int)next_mode;
+                r->glass_mode = next_mode;
+                umber_glass_mode(r->vk_core, next_mode);
             }
         }
 #if MUZAITEN_UMBER_DEV_TOOLS
@@ -1219,9 +1907,11 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool captur
                                             has_diag ? &diag : NULL, ov_count);
         }
 #endif
-        if (ok) r->timings.vk_frames++;
+        if (ok && (!r->vk_target_is_window || r->direct_last_presented)) {
+            r->timings.vk_frames++;
+        }
     } else if (r->cpu != NULL) {
-        if (!ensure_rgba_buf(r, r->width, r->height)) {
+        if (!ensure_rgba_buf(r, r->pixel_w, r->pixel_h)) {
             r->suppress_overlay = prev_sup;
             return false;
         }
@@ -1245,7 +1935,8 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool captur
                 uint32_t cnt = frame->count;
                 uint32_t ccnt = frame->clip_count;
                 size_t tused = 0U;
-                (void)mzt_studio_bridge_emit_cpu_overlay(r->hook_studio, r->hook_ui, r->width, r->height,
+                (void)mzt_studio_bridge_emit_cpu_overlay(r->hook_studio, r->hook_ui,
+                                                         r->pixel_w, r->pixel_h,
                                                          &tmp_cmds, &cnt, &cap_cmds,
                                                          &tmp_clips, &ccnt, &clip_cap,
                                                          &tmp_txt, &tused, &tcap);
@@ -1254,31 +1945,33 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool captur
                 ov_frame.count = cnt;
                 ov_frame.clips = tmp_clips;
                 ov_frame.clip_count = ccnt;
-                ok = mzt_cpu_raster_draw(r->cpu, &ov_frame, r->rgba_buf, r->width, r->height);
+                ok = umber_cpu_draw(r->cpu, &ov_frame, r->rgba_buf, r->pixel_w, r->pixel_h);
             } else {
-                ok = mzt_cpu_raster_draw(r->cpu, frame, r->rgba_buf, r->width, r->height);
+                ok = umber_cpu_draw(r->cpu, frame, r->rgba_buf, r->pixel_w, r->pixel_h);
             }
             free(tmp_txt);
             free(tmp_clips);
             free(tmp_cmds);
         } else {
-            ok = mzt_cpu_raster_draw(r->cpu, frame, r->rgba_buf, r->width, r->height);
+            ok = umber_cpu_draw(r->cpu, frame, r->rgba_buf, r->pixel_w, r->pixel_h);
         }
 #else
-        ok = mzt_cpu_raster_draw(r->cpu, frame, r->rgba_buf, r->width, r->height);
+        ok = umber_cpu_draw(r->cpu, frame, r->rgba_buf, r->pixel_w, r->pixel_h);
 #endif
         if (ok) {
-            r->captured_width = r->width;
-            r->captured_height = r->height;
+            r->captured_width = r->pixel_w;
+            r->captured_height = r->pixel_h;
             if (r->window != NULL && !skip_overlay) {
-                blit_rgba_to_sdl_window(r->window, r->rgba_buf, r->width, r->height);
+                blit_rgba_to_sdl_window(r->window, r->rgba_buf, r->pixel_w, r->pixel_h);
             }
             r->timings.cpu_frames++;
         }
     }
 
     r->suppress_overlay = prev_sup;
-    if (ok && !skip_overlay) {
+    bool counted = ok && !skip_overlay &&
+                   (r->host != NULL || !r->vk_target_is_window || r->direct_last_presented);
+    if (counted) {
         double now = mzt_now_ms();
         r->timings.last_draw_ms = now - t0;
         r->timings.frames_presented++;
@@ -1454,8 +2147,8 @@ bool mzt_renderer_save_umbf(const mzt_renderer *r, const umber_frame *frame,
 
     umber_capture cap;
     memset(&cap, 0, sizeof(cap));
-    cap.width = r->width;
-    cap.height = r->height;
+    cap.width = r->pixel_w;
+    cap.height = r->pixel_h;
     cap.faces = filtered_face_count > 0U ? filtered_faces : r->faces;
     cap.face_count = filtered_face_count > 0U ? filtered_face_count : (uint32_t)r->face_count;
     cap.images = cap_image_count > 0U ? cap_images : NULL;
@@ -1524,8 +2217,8 @@ bool mzt_renderer_save_png(const mzt_renderer *r, const char *path, char *why, s
         return false;
     }
 
-    int save_w = r->captured_width > 0 ? r->captured_width : r->width;
-    int save_h = r->captured_height > 0 ? r->captured_height : r->height;
+    int save_w = r->captured_width > 0 ? r->captured_width : r->pixel_w;
+    int save_h = r->captured_height > 0 ? r->captured_height : r->pixel_h;
     png_init_io(png, fp);
     png_set_IHDR(png, info, (png_uint_32)save_w, (png_uint_32)save_h,
                  8, PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE,
@@ -1552,7 +2245,7 @@ bool mzt_renderer_save_png(const mzt_renderer *r, const char *path, char *why, s
 
 bool mzt_renderer_save_jxl(const mzt_renderer *r, const char *path, char *why, size_t why_size) {
     if (r == NULL || path == NULL || path[0] == '\0' || r->rgba_buf == NULL ||
-        r->width <= 0 || r->height <= 0) {
+        r->pixel_w <= 0 || r->pixel_h <= 0) {
         if (why != NULL && why_size > 0U) snprintf(why, why_size, "no captured pixels");
         return false;
     }
@@ -1580,8 +2273,8 @@ bool mzt_renderer_save_jxl(const mzt_renderer *r, const char *path, char *why, s
         return false;
     }
 
-    int save_w = r->captured_width > 0 ? r->captured_width : r->width;
-    int save_h = r->captured_height > 0 ? r->captured_height : r->height;
+    int save_w = r->captured_width > 0 ? r->captured_width : r->pixel_w;
+    int save_h = r->captured_height > 0 ? r->captured_height : r->pixel_h;
     bool ok = false;
     FILE *fp = NULL;
     uint32_t threads = JxlResizableParallelRunnerSuggestThreads((uint64_t)save_w, (uint64_t)save_h);
@@ -1726,7 +2419,12 @@ bool mzt_renderer_is_offscreen(const mzt_renderer *r) {
 }
 
 void mzt_renderer_finish(mzt_renderer *r) {
-    if (r != NULL && r->vk_active && r->vk_core != NULL) {
+    if (r == NULL) return;
+    if (r->host != NULL) {
+        (void)ush_host_wait_idle(r->host);
+        return;
+    }
+    if (r->vk_active && r->vk_core != NULL) {
         (void)umber_finish(r->vk_core, NULL);
     }
 }

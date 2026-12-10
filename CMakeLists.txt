@@ -64,6 +64,7 @@ if(MUZAITEN_BUILD_UMBER)
     endif()
     pkg_check_modules(GISHUR REQUIRED IMPORTED_TARGET gishur)
     pkg_check_modules(UMBER REQUIRED IMPORTED_TARGET umber)
+    pkg_check_modules(UMBER_SHELL_HOST REQUIRED IMPORTED_TARGET umber-shell-host)
     pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
     pkg_check_modules(FREETYPE2 REQUIRED IMPORTED_TARGET freetype2)
     pkg_check_modules(HARFBUZZ REQUIRED IMPORTED_TARGET harfbuzz)
@@ -258,6 +259,7 @@ if(MUZAITEN_BUILD_UMBER)
         "-C${CMAKE_C_COMPILER_ID}-${CMAKE_C_COMPILER_VERSION}"
         "-SDL3${SDL3_VERSION}"
         "-Umber${UMBER_VERSION}"
+        "-UmberShellHost${UMBER_SHELL_HOST_VERSION}"
         "-Gishur${GISHUR_VERSION}"
         "-UmberDev${MUZAITEN_UMBER_DEV_TOOLS}")
     if(SYSTEMD_FOUND)
@@ -1648,7 +1650,6 @@ if(MUZAITEN_BUILD_UMBER)
         src/umber/mzt_workspace_state.c
         src/umber/ipc.c
         src/umber/tray.c
-        src/umber/render_cpu.c
         src/umber/renderer.c
         src/umber/ui_theme.c
         src/umber/ui_icons.c
@@ -1683,6 +1684,7 @@ if(MUZAITEN_BUILD_UMBER)
         muzaiten_p6
         PkgConfig::GISHUR
         PkgConfig::UMBER
+        PkgConfig::UMBER_SHELL_HOST
         PkgConfig::FREETYPE2
         PkgConfig::HARFBUZZ
         PNG::PNG

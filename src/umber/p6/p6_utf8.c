@@ -1,5 +1,7 @@
 #include "p6_utf8.h"
 
+#include <umber.h>
+
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -126,93 +128,11 @@ p6_status p6_utf8_validate_single_line(const char *s, size_t len) {
     return P6_OK;
 }
 
-static bool is_extend_cp(uint32_t cp) {
-    if ((cp >= 0x0300U && cp <= 0x036FU) || (cp >= 0x1AB0U && cp <= 0x1AFFU) || (cp >= 0x1DC0U && cp <= 0x1DFFU) ||
-        (cp >= 0x20D0U && cp <= 0x20FFU) || (cp >= 0xFE20U && cp <= 0xFE2FU)) {
-        return true;
-    }
-    if (cp == 0x200CU || (cp >= 0x3099U && cp <= 0x309AU) || (cp >= 0xFE00U && cp <= 0xFE0FU) ||
-        (cp >= 0xE0100U && cp <= 0xE01EFU)) {
-        return true;
-    }
-    if ((cp >= 0x1F3FBU && cp <= 0x1F3FFU) || (cp >= 0xE0020U && cp <= 0xE007FU)) {
-        return true;
-    }
-    return false;
-}
-
-static bool is_regional_indicator(uint32_t cp) {
-    return cp >= 0x1F1E6U && cp <= 0x1F1FFU;
-}
-
-static bool hangul_joins(uint32_t prev, uint32_t next) {
-    bool prev_l = prev >= 0x1100U && prev <= 0x115FU;
-    bool prev_v = prev >= 0x1160U && prev <= 0x11A7U;
-    bool prev_t = prev >= 0x11A8U && prev <= 0x11FFU;
-    bool prev_s = prev >= 0xAC00U && prev <= 0xD7A3U;
-    bool prev_lv = prev_s && ((prev - 0xAC00U) % 28U == 0U);
-    bool prev_lvt = prev_s && !prev_lv;
-
-    bool next_l = next >= 0x1100U && next <= 0x115FU;
-    bool next_v = next >= 0x1160U && next <= 0x11A7U;
-    bool next_t = next >= 0x11A8U && next <= 0x11FFU;
-    bool next_s = next >= 0xAC00U && next <= 0xD7A3U;
-
-    if (prev_l && (next_l || next_v || next_s)) {
-        return true;
-    }
-    if ((prev_lv || prev_v) && (next_v || next_t)) {
-        return true;
-    }
-    return (prev_lvt || prev_t) && next_t;
-}
-
 size_t p6_utf8_next_grapheme(const char *s, size_t len, size_t byte_offset) {
     if (s == NULL || byte_offset >= len) {
         return len;
     }
-    uint32_t cp = 0U;
-    size_t pos = 0U;
-    if (!p6_utf8_decode_next(s, len, byte_offset, &cp, &pos)) {
-        return byte_offset + 1U;
-    }
-
-    if (is_regional_indicator(cp)) {
-        uint32_t next_cp = 0U;
-        size_t next_pos = 0U;
-        if (pos < len && p6_utf8_decode_next(s, len, pos, &next_cp, &next_pos) && is_regional_indicator(next_cp)) {
-            pos = next_pos;
-            cp = next_cp;
-        }
-    }
-
-    bool after_zwj = false;
-    while (pos < len) {
-        uint32_t next_cp = 0U;
-        size_t next_pos = 0U;
-        if (!p6_utf8_decode_next(s, len, pos, &next_cp, &next_pos)) {
-            break;
-        }
-        if (after_zwj) {
-            after_zwj = false;
-            pos = next_pos;
-            cp = next_cp;
-            continue;
-        }
-        if (next_cp == 0x200DU) {
-            after_zwj = true;
-            pos = next_pos;
-            cp = next_cp;
-            continue;
-        }
-        if (is_extend_cp(next_cp) || hangul_joins(cp, next_cp)) {
-            pos = next_pos;
-            cp = next_cp;
-            continue;
-        }
-        break;
-    }
-    return pos;
+    return umber_grapheme_next(s, len, byte_offset);
 }
 
 size_t p6_utf8_prev_grapheme(const char *s, size_t len, size_t byte_offset) {
@@ -220,17 +140,7 @@ size_t p6_utf8_prev_grapheme(const char *s, size_t len, size_t byte_offset) {
         return 0U;
     }
     size_t target = byte_offset > len ? len : byte_offset;
-    size_t cur = 0U;
-    size_t prev = 0U;
-    while (cur < target) {
-        prev = cur;
-        size_t next = p6_utf8_next_grapheme(s, len, cur);
-        if (next <= cur) {
-            break;
-        }
-        cur = next;
-    }
-    return prev;
+    return umber_grapheme_prev(s, len, target);
 }
 
 uint32_t p6_utf8_count_graphemes(const char *s, size_t len) {

@@ -589,6 +589,14 @@ typedef struct mzt_ipc_state {
     char last_error[256];
     char last_event[256];
 
+    /* Persistent notice/error queue (preserved across subsequent unrelated ok:true replies) */
+    uint64_t notice_seq;
+    char notice_text[256];
+    bool notice_is_error;
+    bool notice_is_warning;
+    int notice_timeout_ms;
+    uint64_t last_runtime_notice_id;
+
     /* Handshake & versioning */
     int protocol_version;
     bool hello_done;
@@ -938,6 +946,10 @@ typedef struct mzt_ipc mzt_ipc;
 
 mzt_ipc *mzt_ipc_create(void);
 void mzt_ipc_destroy(mzt_ipc *c);
+void mzt_ipc_set_verbose(mzt_ipc *c, bool verbose);
+bool mzt_ipc_is_verbose(const mzt_ipc *c);
+void mzt_ipc_push_notice(mzt_ipc *c, const char *source, const char *message,
+                         const char *code, bool is_error, bool is_warning, int timeout_ms);
 
 /* Resolves the Muzaiten runtime AF_UNIX socket path via explicit socket or mzt_paths. */
 bool mzt_ipc_resolve_socket(const char *explicit_socket, const char *explicit_state_root,

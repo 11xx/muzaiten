@@ -1178,10 +1178,14 @@ static void emit_status_notice_toast(mzt_ui *ui, const mzt_ipc_state *ipc, float
     ui->popup_toast_rect.visible = false;
     if (ui->status_notice[0] == '\0') return;
     const mzt_theme *th = ui->theme;
-    float tw = mzt_measure_text_w(ui, ui->status_notice, STYLE_SMALL) + 28.0f;
+    bool is_err = ui->status_notice_is_error;
+    bool is_warn = !is_err && ui->status_notice_is_warning;
+    uint32_t text_style = is_err ? STYLE_SMALL_BOLD : STYLE_SMALL;
+    float dot_pad = (is_err || is_warn) ? 18.0f : 0.0f;
+    float tw = mzt_measure_text_w(ui, ui->status_notice, text_style) + 28.0f + dot_pad;
     if (tw < 140.0f) tw = 140.0f;
     if (tw > vw - 28.0f) tw = vw - 28.0f;
-    float th_h = 28.0f;
+    float th_h = 30.0f;
     float bx = 14.0f;
     float footer_clearance = 0.0f;
     if (ui->view == MZT_VIEW_HISTORY) {
@@ -1193,10 +1197,22 @@ static void emit_status_notice_toast(mzt_ui *ui, const mzt_ipc_state *ipc, float
     float by = vh - th_h - bottom_pad;
     gishur_box nb = {bx, by, tw, th_h, gishur_attach_idx_invalid(), 0U};
     ui->popup_toast_rect = (mzt_popup_rect){bx, by, tw, th_h, true};
+    uint32_t bg_col = is_err ? th->err_bg : th->popup_bg;
+    uint32_t border_col = is_err ? th->err_red : (is_warn ? th->status_warn : th->accent);
+    uint32_t fg_col = is_err ? th->err_text : th->text_primary;
+    float bw = (is_err || is_warn) ? 1.5f : 1.0f;
     mzt_emit_shadow(ui, ID_TOAST_BUBBLE, &nb, 7.0f, 12.0f, 3.0f, th->shadow_soft, 0U);
-    mzt_emit_fill(ui, ID_TOAST_BUBBLE, &nb, 7.0f, th->popup_bg, 0U);
-    mzt_emit_border(ui, ID_TOAST_BUBBLE, &nb, 7.0f, 1.0f, th->accent, 0U);
-    mzt_emit_text(ui, ID_TOAST_BUBBLE, &nb, ui->status_notice, STYLE_SMALL, th->text_primary, true, false, 0U);
+    mzt_emit_fill(ui, ID_TOAST_BUBBLE, &nb, 7.0f, bg_col, 0U);
+    mzt_emit_border(ui, ID_TOAST_BUBBLE, &nb, 7.0f, bw, border_col, 0U);
+    if (is_err || is_warn) {
+        float dot_sz = 8.0f;
+        float dot_y = by + floorf((th_h - dot_sz) * 0.5f);
+        mzt_emit_fill_xywh(ui, ID_TOAST_BUBBLE, bx + 11.0f, dot_y, dot_sz, dot_sz, 4.0f, border_col, 0U);
+        gishur_box tb = {bx + 26.0f, by, tw - 36.0f, th_h, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, ID_TOAST_BUBBLE, &tb, ui->status_notice, text_style, fg_col, false, false, 0U);
+    } else {
+        mzt_emit_text(ui, ID_TOAST_BUBBLE, &nb, ui->status_notice, text_style, fg_col, true, false, 0U);
+    }
 }
 
 static void emit_seek_preview_pill(mzt_ui *ui, const mzt_ipc_state *ipc, const mzt_cat_track *active_tr,
@@ -2026,6 +2042,12 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                         const mzt_renderer *renderer,
                         umber_frame *out_frame) {
     if (ui == NULL || ipc == NULL || out_frame == NULL) return false;
+    float sx = 1.0f, sy = 1.0f;
+    if (renderer != NULL) {
+        mzt_renderer_scale(renderer, &sx, &sy);
+    }
+    ui->scale_x = (isfinite(sx) && sx > 0.0f) ? sx : 1.0f;
+    ui->scale_y = (isfinite(sy) && sy > 0.0f) ? sy : 1.0f;
     float vw = (float)(width > 320 ? width : 320);
     float vh = (float)(height > 240 ? height : 240);
 
@@ -2440,7 +2462,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
         .viewport_height = vh,
         .env_rev = gishur_rev_make(ui->env_rev),
         .mode_flags = GISHUR_MODE_CORE | GISHUR_MODE_TRACKS | GISHUR_MODE_SLIVER,
-        .text_host = {.measure = mzt_gishur_umber_measure, .user_data = ui->measure_core},
+        .text_host = {.measure = mzt_gishur_umber_measure, .user_data = ui},
     };
     if (gishur_frame_begin(ui->gctx, &gcfg) != GISHUR_OK) return false;
 

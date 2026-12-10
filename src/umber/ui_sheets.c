@@ -69,7 +69,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             .viewport_height = vh,
             .env_rev = gishur_rev_make(ui->sheet_env_rev),
             .mode_flags = GISHUR_MODE_CORE | GISHUR_MODE_POPOVER,
-            .text_host = {.measure = mzt_gishur_umber_measure, .user_data = ui->measure_core},
+            .text_host = {.measure = mzt_gishur_umber_measure, .user_data = ui},
         };
         if (gishur_frame_begin(ui->sheet_gctx, &scfg) != GISHUR_OK) {
             ui->has_sheet_gframe = false;
@@ -1284,14 +1284,19 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             uint16_t pw_clip = mzt_push_clip(ui, &cbox);
             gishur_box inner = {b.x + 12.0f, b.y, b.width - 92.0f, b.height, gishur_attach_idx_invalid(), 0U};
             mzt_text_style pst = mzt_style_info(STYLE_BODY);
+            float sx = (isfinite(ui->scale_x) && ui->scale_x > 0.0f) ? ui->scale_x : 1.0f;
+            float sy = (isfinite(ui->scale_y) && ui->scale_y > 0.0f) ? ui->scale_y : 1.0f;
+            float phys_px = ush_snap_font_px(pst.size, sy);
 
             if (sel_end_bytes > sel_start_bytes && sel_end_bytes <= render_len && ui->measure_core != NULL) {
                 umber_extent e0 = sel_start_bytes > 0U
-                    ? umber_measure(ui->measure_core, render_dst, sel_start_bytes, pst.size, pst.weight, pst.family, 0.0f, NULL, 0U)
+                    ? umber_measure(ui->measure_core, render_dst, sel_start_bytes, phys_px, pst.weight, pst.family, 0.0f, NULL, 0U)
                     : (umber_extent){0};
-                umber_extent e1 = umber_measure(ui->measure_core, render_dst, sel_end_bytes, pst.size, pst.weight, pst.family, 0.0f, NULL, 0U);
-                mzt_emit_fill_xywh(ui, ID_SH_PW_FIELD, inner.x + e0.width, b.y + 7.0f,
-                                   fmaxf(4.0f, e1.width - e0.width), b.height - 14.0f,
+                umber_extent e1 = umber_measure(ui->measure_core, render_dst, sel_end_bytes, phys_px, pst.weight, pst.family, 0.0f, NULL, 0U);
+                float x0_l = e0.width / sx;
+                float x1_l = e1.width / sx;
+                mzt_emit_fill_xywh(ui, ID_SH_PW_FIELD, inner.x + x0_l, b.y + 7.0f,
+                                   fmaxf(4.0f, x1_l - x0_l), b.height - 14.0f,
                                    3.0f, MZT_RGBA(53, 132, 228, 128), pw_clip);
             }
 
@@ -1305,8 +1310,8 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             if (pw->focused && caret_bytes <= render_len) {
                 float cx = 0.0f;
                 if (caret_bytes > 0U && ui->measure_core != NULL) {
-                    umber_extent ce = umber_measure(ui->measure_core, render_dst, caret_bytes, pst.size, pst.weight, pst.family, 0.0f, NULL, 0U);
-                    cx = ce.width;
+                    umber_extent ce = umber_measure(ui->measure_core, render_dst, caret_bytes, phys_px, pst.weight, pst.family, 0.0f, NULL, 0U);
+                    cx = ce.width / sx;
                 }
                 mzt_emit_fill_xywh(ui, ID_SH_PW_FIELD, inner.x + cx, b.y + 8.0f, 1.5f, b.height - 16.0f,
                                    0.75f, th->accent, pw_clip);

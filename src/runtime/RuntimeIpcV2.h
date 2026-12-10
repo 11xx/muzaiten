@@ -381,4 +381,10 @@ private:
     // Semantic label for the active stop-after mode ("off", "current", "count",
     // "album", "end", "minutes").
     QString m_stopAfterModeLabel = QStringLiteral("off");
+
+    // Monotonic notice sequence and playback-failure deduplication state.
+    quint64 m_nextNoticeId = 0;
+    QString m_lastPublishedStallReason;
+    QString m_lastPublishedFailedInstanceId;
+    QString m_lastPublishedFailedMessage;
 };

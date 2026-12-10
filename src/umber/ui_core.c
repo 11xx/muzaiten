@@ -187,21 +187,29 @@ const mzt_menu_def *mzt_get_menu_def(int menu_idx) {
 
 /* ==================== Text Styles & Measurement ==================== */
 
+static inline float ui_sx(const mzt_ui *ui) {
+    return (ui != NULL && ui->scale_x > 0.0f) ? ui->scale_x : 1.0f;
+}
+
+static inline float ui_sy(const mzt_ui *ui) {
+    return (ui != NULL && ui->scale_y > 0.0f) ? ui->scale_y : 1.0f;
+}
+
 mzt_text_style mzt_style_info(uint32_t style_id) {
     switch (style_id) {
-    case STYLE_HEADING:     return (mzt_text_style){14.5f, 700, 0U};
-    case STYLE_TITLE:       return (mzt_text_style){13.0f, 700, 0U};
-    case STYLE_BODY:        return (mzt_text_style){12.0f, 400, 0U};
-    case STYLE_BODY_BOLD:   return (mzt_text_style){12.0f, 700, 0U};
-    case STYLE_SMALL:       return (mzt_text_style){11.5f, 400, 0U};
-    case STYLE_SMALL_BOLD:  return (mzt_text_style){11.5f, 700, 0U};
+    case STYLE_HEADING:     return (mzt_text_style){15.0f, 700, 0U};
+    case STYLE_TITLE:       return (mzt_text_style){14.0f, 700, 0U};
+    case STYLE_BODY:        return (mzt_text_style){13.0f, 400, 0U};
+    case STYLE_BODY_BOLD:   return (mzt_text_style){13.0f, 700, 0U};
+    case STYLE_SMALL:       return (mzt_text_style){12.0f, 400, 0U};
+    case STYLE_SMALL_BOLD:  return (mzt_text_style){12.0f, 700, 0U};
     case STYLE_MONO:        return (mzt_text_style){11.0f, 400, 1U};
     case STYLE_MONO_BOLD:   return (mzt_text_style){11.0f, 700, 1U};
-    case STYLE_CAPTION:     return (mzt_text_style){10.5f, 400, 0U};
+    case STYLE_CAPTION:     return (mzt_text_style){11.0f, 400, 0U};
     case STYLE_METRIC_VAL:  return (mzt_text_style){20.0f, 700, 1U};
     case STYLE_MONOGRAM:    return (mzt_text_style){18.0f, 700, 0U};
     case STYLE_MONOGRAM_LG: return (mzt_text_style){32.0f, 700, 0U};
-    default:                return (mzt_text_style){12.0f, 400, 0U};
+    default:                return (mzt_text_style){13.0f, 400, 0U};
     }
 }
 
@@ -209,13 +217,20 @@ gishur_status mzt_gishur_umber_measure(void *user_data, gishur_id node_id,
                                        const gishur_text_spec *text,
                                        const gishur_text_constraint *constraint,
                                        gishur_paragraph_result *out_result) {
-    umber *core = (umber *)user_data;
+    const mzt_ui *ui = (const mzt_ui *)user_data;
+    umber *core = ui != NULL ? ui->measure_core : NULL;
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
     mzt_text_style st = mzt_style_info(text->style_id);
+    float phys_px = ush_snap_font_px(st.size, sy);
     float wrap = (constraint != NULL && constraint->max_width > 0.0f) ? constraint->max_width : 0.0f;
+    float wrap_phys = wrap > 0.0f ? (wrap * sx) : 0.0f;
 
     umber_extent ext = {0};
     if (core != NULL && text->utf8 != NULL && text->len > 0U) {
-        ext = umber_measure(core, text->utf8, text->len, st.size, st.weight, st.family, wrap, NULL, 0U);
+        ext = umber_measure(core, text->utf8, text->len, phys_px, st.weight, st.family, wrap_phys, NULL, 0U);
+        ext.width /= sx;
+        ext.line /= sy;
     } else {
         ext.width = (float)text->len * (st.size * 0.56f);
         ext.line = st.size * 1.35f;
@@ -256,6 +271,15 @@ gishur_hit_config mzt_ui_hit_config(void) {
     gishur_hit_config cfg = gishur_hit_config_default();
     cfg.scale_x = 1.0f;
     cfg.scale_y = 1.0f;
+    cfg.snap = gishur_snap_with_umber;
+    cfg.snap_user_data = NULL;
+    return cfg;
+}
+
+gishur_hit_config mzt_ui_hit_config_for(const mzt_ui *ui) {
+    gishur_hit_config cfg = gishur_hit_config_default();
+    cfg.scale_x = ui_sx(ui);
+    cfg.scale_y = ui_sy(ui);
     cfg.snap = gishur_snap_with_umber;
     cfg.snap_user_data = NULL;
     return cfg;
@@ -311,10 +335,16 @@ static uint32_t float_to_u32_bits(float v) {
 }
 
 static void ensure_text_cache_core(mzt_ui *ui) {
-    if (ui->text_cache_core != ui->measure_core) {
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
+    if (ui->text_cache_core != ui->measure_core ||
+        fabsf(ui->text_cache_sx - sx) > 0.0005f ||
+        fabsf(ui->text_cache_sy - sy) > 0.0005f) {
         memset(ui->text_measure_cache, 0, sizeof(ui->text_measure_cache));
         memset(ui->text_ellipsize_cache, 0, sizeof(ui->text_ellipsize_cache));
         ui->text_cache_core = ui->measure_core;
+        ui->text_cache_sx = sx;
+        ui->text_cache_sy = sy;
     }
 }
 
@@ -325,8 +355,11 @@ static float mzt_measure_text_w_exact(mzt_ui *ui, const char *str, size_t len, u
         return (float)len * st.size * 0.56f;
     }
     ensure_text_cache_core(ui);
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
+    float phys_px = ush_snap_font_px(st.size, sy);
     uint64_t h = ui_fnv1a64_bytes(str, len);
-    uint32_t sbits = float_to_u32_bits(st.size);
+    uint32_t sbits = float_to_u32_bits(phys_px);
     uint32_t idx = (uint32_t)((h ^ ((uint64_t)style_id * UINT64_C(0x9e3779b97f4a7c15)) ^
                                ((uint64_t)sbits << 17)) & (uint64_t)MZT_TEXT_MEASURE_CACHE_MASK);
     mzt_text_measure_entry *e = &ui->text_measure_cache[idx];
@@ -336,15 +369,16 @@ static float mzt_measure_text_w_exact(mzt_ui *ui, const char *str, size_t len, u
         return e->width;
     }
     umber_extent ext = umber_measure(ui->measure_core, str, (uint32_t)len,
-                                     st.size, st.weight, st.family, 0.0f, NULL, 0U);
+                                     phys_px, st.weight, st.family, 0.0f, NULL, 0U);
+    float logical_w = ext.width / sx;
     e->hash = h;
     e->style_id = style_id;
     e->size_bits = sbits;
     e->len = (uint32_t)len;
-    e->width = ext.width;
+    e->width = logical_w;
     text_sample_fill(e->sample, str, len);
     e->valid = true;
-    return ext.width;
+    return logical_w;
 }
 
 static const char *mzt_arena_copy_bytes(mzt_ui *ui, const char *src, size_t len) {
@@ -372,22 +406,31 @@ static const char *mzt_arena_ellipsize_ex(mzt_ui *ui, const char *src, size_t sl
         if (out_w != NULL) *out_w = mzt_measure_text_w_exact(ui, src, slen, style_id);
         return cp;
     }
-    /* Fast path: when full string fits inside max_w, skip HarfBuzz ellipsize shaping completely. */
-    float raw_w = mzt_measure_text_w_exact(ui, src, slen, style_id);
-    if (raw_w <= max_w - 0.5f) {
+
+    ensure_text_cache_core(ui);
+    mzt_text_style st = mzt_style_info(style_id);
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
+    float phys_px = ush_snap_font_px(st.size, sy);
+    uint64_t h = ui_fnv1a64_bytes(src, slen);
+    uint32_t sbits = float_to_u32_bits(phys_px);
+    int32_t max_w_px = (int32_t)floorf(max_w * sx);
+
+    /* 1. Check measure cache first (90%+ of visible strings fit without ellipsizing). */
+    uint32_t midx = (uint32_t)((h ^ ((uint64_t)style_id * UINT64_C(0x9e3779b97f4a7c15)) ^
+                                ((uint64_t)sbits << 17)) & (uint64_t)MZT_TEXT_MEASURE_CACHE_MASK);
+    mzt_text_measure_entry *me = &ui->text_measure_cache[midx];
+    bool measure_hit = (me->valid && me->hash == h && me->style_id == style_id &&
+                        me->size_bits == sbits && me->len == (uint32_t)slen &&
+                        text_sample_match(me->sample, src, slen));
+    if (measure_hit && me->width <= max_w - 0.5f) {
         const char *cp = mzt_arena_copy_bytes(ui, src, slen);
         if (out_len != NULL) *out_len = (uint32_t)strlen(cp);
-        if (out_w != NULL) *out_w = raw_w;
+        if (out_w != NULL) *out_w = me->width;
         return cp;
     }
 
-    size_t avail = TEXT_ARENA_CAP - ui->text_used;
-    if (avail < 16U) return "";
-
-    mzt_text_style st = mzt_style_info(style_id);
-    uint64_t h = ui_fnv1a64_bytes(src, slen);
-    uint32_t sbits = float_to_u32_bits(st.size);
-    int32_t max_w_px = (int32_t)floorf(max_w);
+    /* 2. Check ellipsize cache (single shared hash for warm clipped strings). */
     uint32_t eidx = (uint32_t)((h ^ ((uint64_t)style_id * UINT64_C(0x9e3779b97f4a7c15)) ^
                                 ((uint64_t)(uint32_t)max_w_px * UINT64_C(0xbf58476d1ce4e5b9)) ^
                                 ((uint64_t)sbits << 13)) & (uint64_t)MZT_TEXT_ELLIPSIZE_CACHE_MASK);
@@ -401,31 +444,44 @@ static const char *mzt_arena_ellipsize_ex(mzt_ui *ui, const char *src, size_t sl
         return cp;
     }
 
+    /* 3. Cold string: call umber_ellipsize once (it measures internally before bisecting). */
+    size_t avail = TEXT_ARENA_CAP - ui->text_used;
+    if (avail < 16U) return "";
     char *dst = ui->text_arena + ui->text_used;
     umber_extent ell_ext = {0};
-    if (umber_ellipsize(ui->measure_core, src, (uint32_t)slen, st.size, st.weight, st.family,
-                        max_w, UMBER_ELLIPSIZE_END, dst, avail, &ell_ext)) {
+    if (umber_ellipsize(ui->measure_core, src, (uint32_t)slen, phys_px, st.weight, st.family,
+                        max_w * sx, UMBER_ELLIPSIZE_END, dst, avail, &ell_ext)) {
         size_t len = strlen(dst);
         ui->text_used += len + 1U;
-        if (len < sizeof(ee->out_text)) {
+        float ell_w = ell_ext.width / sx;
+        bool unchanged = (len == slen && memcmp(dst, src, slen) == 0);
+        if (unchanged) {
+            me->hash = h;
+            me->style_id = style_id;
+            me->size_bits = sbits;
+            me->len = (uint32_t)slen;
+            me->width = ell_w;
+            text_sample_fill(me->sample, src, slen);
+            me->valid = true;
+        } else if (len < sizeof(ee->out_text)) {
             ee->hash = h;
             ee->style_id = style_id;
             ee->size_bits = sbits;
             ee->max_w_px = max_w_px;
             ee->src_len = (uint32_t)slen;
             ee->out_len = (uint32_t)len;
-            ee->out_width = ell_ext.width;
+            ee->out_width = ell_w;
             text_sample_fill(ee->sample, src, slen);
             memcpy(ee->out_text, dst, len + 1U);
             ee->valid = true;
         }
         if (out_len != NULL) *out_len = (uint32_t)len;
-        if (out_w != NULL) *out_w = ell_ext.width;
+        if (out_w != NULL) *out_w = ell_w;
         return dst;
     }
     const char *cp = mzt_arena_copy_bytes(ui, src, slen);
     if (out_len != NULL) *out_len = (uint32_t)strlen(cp);
-    if (out_w != NULL) *out_w = raw_w;
+    if (out_w != NULL) *out_w = measure_hit ? me->width : mzt_measure_text_w_exact(ui, src, slen, style_id);
     return cp;
 }
 
@@ -468,13 +524,12 @@ void mzt_format_bytes(uint64_t bytes, char out[24]) {
 uint16_t mzt_push_clip(mzt_ui *ui, const gishur_box *b) {
     if (ui->clip_count >= MAX_CLIPS || b == NULL) return 0U;
     uint32_t idx = ui->clip_count++;
-    umber_snap_clip(b->x, b->y, b->width, b->height, 1.0f, 1.0f, &ui->clips[idx * 4U]);
+    umber_snap_clip(b->x, b->y, b->width, b->height, ui_sx(ui), ui_sy(ui), &ui->clips[idx * 4U]);
     return (uint16_t)(idx + 1U);
 }
 
-void mzt_emit_fill_xywh(void *ctx, uint32_t elem, float x, float y, float w, float h,
-                        float r, uint32_t col, uint16_t clip) {
-    mzt_ui *ui = (mzt_ui *)ctx;
+static void emit_fill_phys(mzt_ui *ui, uint32_t elem, float x, float y, float w, float h,
+                           float r_phys, uint32_t col, uint16_t clip) {
     if (ui->cmd_count >= MAX_COMMANDS || w <= 0.0f || h <= 0.0f) return;
     umber_command c;
     memset(&c, 0, sizeof(c));
@@ -482,39 +537,61 @@ void mzt_emit_fill_xywh(void *ctx, uint32_t elem, float x, float y, float w, flo
     c.clip = clip;
     c.element = elem;
     c.x = x; c.y = y; c.w = w; c.h = h;
-    c.radii[0] = c.radii[1] = c.radii[2] = c.radii[3] = r;
+    c.radii[0] = c.radii[1] = c.radii[2] = c.radii[3] = r_phys;
     c.colour = col;
     ui->cmds[ui->cmd_count++] = c;
 }
 
-void mzt_emit_border_xywh(void *ctx, uint32_t elem, float x, float y, float w, float h,
-                          float r, float bw, uint32_t col, uint16_t clip) {
-    mzt_ui *ui = (mzt_ui *)ctx;
-    if (ui->cmd_count >= MAX_COMMANDS || w <= 0.0f || h <= 0.0f || bw <= 0.0f) return;
+static void emit_border_phys(mzt_ui *ui, uint32_t elem, float x, float y, float w, float h,
+                             float r_phys, float bw_phys, uint32_t col, uint16_t clip) {
+    if (ui->cmd_count >= MAX_COMMANDS || w <= 0.0f || h <= 0.0f || bw_phys <= 0.0f) return;
     umber_command c;
     memset(&c, 0, sizeof(c));
     c.kind = UMBER_BORDER;
     c.clip = clip;
     c.element = elem;
     c.x = x; c.y = y; c.w = w; c.h = h;
-    c.radii[0] = c.radii[1] = c.radii[2] = c.radii[3] = r;
+    c.radii[0] = c.radii[1] = c.radii[2] = c.radii[3] = r_phys;
     c.colour = col;
-    c.p[0] = bw;
+    c.p[0] = bw_phys;
     c.p[2] = UMBER_BORDER_FLAT;
     ui->cmds[ui->cmd_count++] = c;
+}
+
+void mzt_emit_fill_xywh(void *ctx, uint32_t elem, float x, float y, float w, float h,
+                        float r, uint32_t col, uint16_t clip) {
+    mzt_ui *ui = (mzt_ui *)ctx;
+    if (w <= 0.0f || h <= 0.0f) return;
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
+    float s = fminf(sx, sy);
+    emit_fill_phys(ui, elem, x * sx, y * sy, w * sx, h * sy, r * s, col, clip);
+}
+
+void mzt_emit_border_xywh(void *ctx, uint32_t elem, float x, float y, float w, float h,
+                          float r, float bw, uint32_t col, uint16_t clip) {
+    mzt_ui *ui = (mzt_ui *)ctx;
+    if (w <= 0.0f || h <= 0.0f || bw <= 0.0f) return;
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
+    float s = fminf(sx, sy);
+    emit_border_phys(ui, elem, x * sx, y * sy, w * sx, h * sy, r * s, bw * s, col, clip);
 }
 
 void mzt_emit_grad_xywh(void *ctx, uint32_t elem, float x, float y, float w, float h,
                         float r, uint32_t c0, uint32_t c1, float deg, uint16_t clip) {
     mzt_ui *ui = (mzt_ui *)ctx;
     if (ui->cmd_count >= MAX_COMMANDS || w <= 0.0f || h <= 0.0f) return;
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
+    float s = fminf(sx, sy);
     umber_command c;
     memset(&c, 0, sizeof(c));
     c.kind = UMBER_GRADIENT;
     c.clip = clip;
     c.element = elem;
-    c.x = x; c.y = y; c.w = w; c.h = h;
-    c.radii[0] = c.radii[1] = c.radii[2] = c.radii[3] = r;
+    c.x = x * sx; c.y = y * sy; c.w = w * sx; c.h = h * sy;
+    c.radii[0] = c.radii[1] = c.radii[2] = c.radii[3] = r * s;
     c.colour = c0;
     c.colour2 = c1;
     c.p[0] = deg;
@@ -525,14 +602,17 @@ void mzt_emit_arc_xywh(void *ctx, uint32_t elem, float x, float y, float w, floa
                        float bw, float start_turn, float sweep_turn, uint32_t col, uint16_t clip) {
     mzt_ui *ui = (mzt_ui *)ctx;
     if (ui->cmd_count >= MAX_COMMANDS || w <= 0.0f || h <= 0.0f || bw <= 0.0f) return;
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
+    float s = fminf(sx, sy);
     umber_command c;
     memset(&c, 0, sizeof(c));
     c.kind = UMBER_ARC;
     c.clip = clip;
     c.element = elem;
-    c.x = x; c.y = y; c.w = w; c.h = h;
+    c.x = x * sx; c.y = y * sy; c.w = w * sx; c.h = h * sy;
     c.colour = col;
-    c.p[0] = bw;
+    c.p[0] = bw * s;
     c.p[1] = start_turn;
     c.p[2] = sweep_turn;
     ui->cmds[ui->cmd_count++] = c;
@@ -542,16 +622,21 @@ void mzt_emit_image_xywh(mzt_ui *ui, uint32_t elem, uint32_t slot,
                          float x, float y, float w, float h,
                          float r, uint32_t tint, uint16_t clip) {
     if (ui->cmd_count >= MAX_COMMANDS || slot == 0U || w <= 0.0f || h <= 0.0f) return;
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
+    float s = fminf(sx, sy);
+    umber_rect sr = umber_snap_rect(x, y, w, h, sx, sy);
+    if (sr.w <= 0.0f || sr.h <= 0.0f) return;
     umber_command c;
     memset(&c, 0, sizeof(c));
     c.kind = UMBER_IMAGE;
     c.clip = clip;
     c.element = elem;
-    c.x = floorf(x + 0.5f);
-    c.y = floorf(y + 0.5f);
-    c.w = floorf(w + 0.5f);
-    c.h = floorf(h + 0.5f);
-    c.radii[0] = c.radii[1] = c.radii[2] = c.radii[3] = r;
+    c.x = sr.x;
+    c.y = sr.y;
+    c.w = sr.w;
+    c.h = sr.h;
+    c.radii[0] = c.radii[1] = c.radii[2] = c.radii[3] = r * s;
     c.colour = tint;
     c.ref = slot;
     ui->cmds[ui->cmd_count++] = c;
@@ -559,23 +644,32 @@ void mzt_emit_image_xywh(mzt_ui *ui, uint32_t elem, uint32_t slot,
 
 void mzt_emit_fill(mzt_ui *ui, uint32_t elem, const gishur_box *b, float r, uint32_t col, uint16_t clip) {
     if (b == NULL) return;
-    umber_rect sr = umber_snap_rect(b->x, b->y, b->width, b->height, 1.0f, 1.0f);
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
+    float s = fminf(sx, sy);
+    umber_rect sr = umber_snap_rect(b->x, b->y, b->width, b->height, sx, sy);
     if (sr.w <= 0.0f || sr.h <= 0.0f) return;
-    mzt_emit_fill_xywh(ui, elem, sr.x, sr.y, sr.w, sr.h, r, col, clip);
+    emit_fill_phys(ui, elem, sr.x, sr.y, sr.w, sr.h, r * s, col, clip);
 }
 
 void mzt_emit_border(mzt_ui *ui, uint32_t elem, const gishur_box *b, float r,
                      float width, uint32_t col, uint16_t clip) {
     if (b == NULL) return;
-    umber_rect sr = umber_snap_rect(b->x, b->y, b->width, b->height, 1.0f, 1.0f);
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
+    float s = fminf(sx, sy);
+    umber_rect sr = umber_snap_rect(b->x, b->y, b->width, b->height, sx, sy);
     if (sr.w <= 0.0f || sr.h <= 0.0f) return;
-    mzt_emit_border_xywh(ui, elem, sr.x, sr.y, sr.w, sr.h, r, width, col, clip);
+    emit_border_phys(ui, elem, sr.x, sr.y, sr.w, sr.h, r * s, width * s, col, clip);
 }
 
 void mzt_emit_shadow(mzt_ui *ui, uint32_t elem, const gishur_box *b, float r,
                      float blur, float dy, uint32_t col, uint16_t clip) {
     if (ui->cmd_count >= MAX_COMMANDS || b == NULL || b->width <= 0.0f || b->height <= 0.0f) return;
-    umber_rect sr = umber_snap_rect(b->x, b->y + dy, b->width, b->height, 1.0f, 1.0f);
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
+    float s = fminf(sx, sy);
+    umber_rect sr = umber_snap_rect(b->x, b->y + dy, b->width, b->height, sx, sy);
     if (sr.w <= 0.0f || sr.h <= 0.0f) return;
     umber_command c;
     memset(&c, 0, sizeof(c));
@@ -583,9 +677,9 @@ void mzt_emit_shadow(mzt_ui *ui, uint32_t elem, const gishur_box *b, float r,
     c.clip = clip;
     c.element = elem;
     c.x = sr.x; c.y = sr.y; c.w = sr.w; c.h = sr.h;
-    c.radii[0] = c.radii[1] = c.radii[2] = c.radii[3] = r;
+    c.radii[0] = c.radii[1] = c.radii[2] = c.radii[3] = r * s;
     c.colour = col;
-    c.p[0] = blur;
+    c.p[0] = blur * s;
     ui->cmds[ui->cmd_count++] = c;
 }
 
@@ -594,18 +688,20 @@ void mzt_emit_text_raw(mzt_ui *ui, uint32_t elem, const gishur_box *b,
                        uint16_t clip) {
     if (ui->cmd_count >= MAX_COMMANDS || b == NULL || str == NULL || len == 0U) return;
     if (b->width <= 1.0f || b->height <= 1.0f) return;
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
     mzt_text_style st = mzt_style_info(style_id);
     umber_command c;
     memset(&c, 0, sizeof(c));
     c.kind = UMBER_TEXT;
     c.clip = clip;
     c.element = elem;
-    c.x = floorf(b->x + 0.5f);
-    c.y = floorf(b->y + 0.5f);
-    c.w = b->width;
-    c.h = b->height;
+    c.x = umber_snap_edge(b->x, sx);
+    c.y = umber_snap_edge(b->y, sy);
+    c.w = b->width * sx;
+    c.h = b->height * sy;
     c.colour = col;
-    c.p[0] = st.size;
+    c.p[0] = ush_snap_font_px(st.size, sy);
     c.p[1] = (float)st.weight;
     c.p[2] = 0.0f;
     c.ref = st.family;
@@ -619,6 +715,8 @@ void mzt_emit_text(mzt_ui *ui, uint32_t elem, const gishur_box *b,
                    bool center_x, bool right_x, uint16_t clip) {
     if (ui->cmd_count >= MAX_COMMANDS || b == NULL || str == NULL || str[0] == '\0') return;
     if (b->width <= 1.0f || b->height <= 1.0f) return;
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
     mzt_text_style st = mzt_style_info(style_id);
     uint32_t len = 0U;
     float fitted_w = 0.0f;
@@ -642,12 +740,12 @@ void mzt_emit_text(mzt_ui *ui, uint32_t elem, const gishur_box *b,
     c.kind = UMBER_TEXT;
     c.clip = clip;
     c.element = elem;
-    c.x = floorf(tx + 0.5f);
-    c.y = floorf(b->y + 0.5f);
-    c.w = tw_box;
-    c.h = b->height;
+    c.x = umber_snap_edge(tx, sx);
+    c.y = umber_snap_edge(b->y, sy);
+    c.w = tw_box * sx;
+    c.h = b->height * sy;
     c.colour = col;
-    c.p[0] = st.size;
+    c.p[0] = ush_snap_font_px(st.size, sy);
     c.p[1] = (float)st.weight;
     c.p[2] = 0.0f;
     c.ref = st.family;
@@ -676,32 +774,46 @@ static bool text_geom_hit_cb(void *userdata, const char *text, uint32_t length, 
                              umber_text_hit_result *out) {
     const mzt_text_geom_ctx *ctx = (const mzt_text_geom_ctx *)userdata;
     if (ctx == NULL || ctx->ui == NULL || out == NULL) return false;
+    float sx = ui_sx(ctx->ui);
+    float sy = ui_sy(ctx->ui);
+    float phys_px = ush_snap_font_px(ctx->style.size, sy);
+    bool ok = false;
     if (ctx->ui->renderer_mut != NULL) {
-        return mzt_renderer_text_hit(ctx->ui->renderer_mut, text, length,
-                                     ctx->style.size, ctx->style.weight, ctx->style.family, x, out);
+        ok = mzt_renderer_text_hit(ctx->ui->renderer_mut, text, length,
+                                   phys_px, ctx->style.weight, ctx->style.family, x * sx, out);
+    } else if (ctx->ui->measure_core != NULL) {
+        ok = umber_text_hit(ctx->ui->measure_core, text, length,
+                            phys_px, ctx->style.weight, ctx->style.family, x * sx, out);
     }
-    if (ctx->ui->measure_core != NULL) {
-        return umber_text_hit(ctx->ui->measure_core, text, length,
-                              ctx->style.size, ctx->style.weight, ctx->style.family, x, out);
+    if (ok) {
+        out->caret_x /= sx;
     }
-    return false;
+    return ok;
 }
 
 static bool text_geom_caret_cb(void *userdata, const char *text, uint32_t length, uint32_t byte_offset,
                                umber_text_caret_rect *out) {
     const mzt_text_geom_ctx *ctx = (const mzt_text_geom_ctx *)userdata;
     if (ctx == NULL || ctx->ui == NULL || out == NULL) return false;
+    float sx = ui_sx(ctx->ui);
+    float sy = ui_sy(ctx->ui);
+    float phys_px = ush_snap_font_px(ctx->style.size, sy);
+    bool ok = false;
     if (ctx->ui->renderer_mut != NULL) {
-        return mzt_renderer_text_caret(ctx->ui->renderer_mut, text, length,
-                                       ctx->style.size, ctx->style.weight, ctx->style.family,
-                                       byte_offset, out);
+        ok = mzt_renderer_text_caret(ctx->ui->renderer_mut, text, length,
+                                     phys_px, ctx->style.weight, ctx->style.family,
+                                     byte_offset, out);
+    } else if (ctx->ui->measure_core != NULL) {
+        ok = umber_text_caret(ctx->ui->measure_core, text, length,
+                              phys_px, ctx->style.weight, ctx->style.family,
+                              byte_offset, out);
     }
-    if (ctx->ui->measure_core != NULL) {
-        return umber_text_caret(ctx->ui->measure_core, text, length,
-                                ctx->style.size, ctx->style.weight, ctx->style.family,
-                                byte_offset, out);
+    if (ok) {
+        out->x /= sx;
+        out->y /= sy;
+        out->height /= sy;
     }
-    return false;
+    return ok;
 }
 
 static uint32_t text_geom_sel_cb(void *userdata, const char *text, uint32_t length,
@@ -709,17 +821,29 @@ static uint32_t text_geom_sel_cb(void *userdata, const char *text, uint32_t leng
                                  umber_text_sel_rect *out_rects, uint32_t capacity) {
     const mzt_text_geom_ctx *ctx = (const mzt_text_geom_ctx *)userdata;
     if (ctx == NULL || ctx->ui == NULL) return 0U;
+    float sx = ui_sx(ctx->ui);
+    float sy = ui_sy(ctx->ui);
+    float phys_px = ush_snap_font_px(ctx->style.size, sy);
+    uint32_t n = 0U;
     if (ctx->ui->renderer_mut != NULL) {
-        return mzt_renderer_text_selection_rects(ctx->ui->renderer_mut, text, length,
-                                                 ctx->style.size, ctx->style.weight, ctx->style.family,
-                                                 start_byte, end_byte, out_rects, capacity);
+        n = mzt_renderer_text_selection_rects(ctx->ui->renderer_mut, text, length,
+                                              phys_px, ctx->style.weight, ctx->style.family,
+                                              start_byte, end_byte, out_rects, capacity);
+    } else if (ctx->ui->measure_core != NULL) {
+        n = umber_text_selection_rects(ctx->ui->measure_core, text, length,
+                                       phys_px, ctx->style.weight, ctx->style.family,
+                                       start_byte, end_byte, out_rects, capacity);
     }
-    if (ctx->ui->measure_core != NULL) {
-        return umber_text_selection_rects(ctx->ui->measure_core, text, length,
-                                          ctx->style.size, ctx->style.weight, ctx->style.family,
-                                          start_byte, end_byte, out_rects, capacity);
+    if (out_rects != NULL) {
+        uint32_t lim = n < capacity ? n : capacity;
+        for (uint32_t i = 0U; i < lim; ++i) {
+            out_rects[i].x /= sx;
+            out_rects[i].width /= sx;
+            out_rects[i].y /= sy;
+            out_rects[i].height /= sy;
+        }
     }
-    return 0U;
+    return n;
 }
 
 p6_text_geom mzt_make_text_geom(mzt_text_geom_ctx *ctx, mzt_ui *ui, uint32_t style_id) {
@@ -806,16 +930,19 @@ static uint32_t emit_sel_rects_for_range(mzt_ui *ui, const char *str, uint32_t s
                                          umber_text_sel_rect **out_heap,
                                          umber_text_sel_rect stack_rects[16]) {
     *out_heap = NULL;
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
+    float phys_px = ush_snap_font_px(st->size, sy);
     uint32_t n = 0U;
     if (ui->renderer_mut != NULL) {
         n = mzt_renderer_text_selection_rects(ui->renderer_mut, str, slen,
-                                              st->size, st->weight, st->family,
+                                              phys_px, st->weight, st->family,
                                               s_byte, e_byte, stack_rects, 16U);
         if (n > 16U) {
             umber_text_sel_rect *hp = (umber_text_sel_rect *)malloc((size_t)n * sizeof(*hp));
             if (hp != NULL) {
                 n = mzt_renderer_text_selection_rects(ui->renderer_mut, str, slen,
-                                                      st->size, st->weight, st->family,
+                                                      phys_px, st->weight, st->family,
                                                       s_byte, e_byte, hp, n);
                 *out_heap = hp;
             } else {
@@ -824,19 +951,26 @@ static uint32_t emit_sel_rects_for_range(mzt_ui *ui, const char *str, uint32_t s
         }
     } else if (ui->measure_core != NULL) {
         n = umber_text_selection_rects(ui->measure_core, str, slen,
-                                       st->size, st->weight, st->family,
+                                       phys_px, st->weight, st->family,
                                        s_byte, e_byte, stack_rects, 16U);
         if (n > 16U) {
             umber_text_sel_rect *hp = (umber_text_sel_rect *)malloc((size_t)n * sizeof(*hp));
             if (hp != NULL) {
                 n = umber_text_selection_rects(ui->measure_core, str, slen,
-                                               st->size, st->weight, st->family,
+                                               phys_px, st->weight, st->family,
                                                s_byte, e_byte, hp, n);
                 *out_heap = hp;
             } else {
                 n = 16U;
             }
         }
+    }
+    umber_text_sel_rect *dst = (*out_heap != NULL) ? *out_heap : stack_rects;
+    for (uint32_t i = 0U; i < n; ++i) {
+        dst[i].x /= sx;
+        dst[i].width /= sx;
+        dst[i].y /= sy;
+        dst[i].height /= sy;
     }
     return n;
 }
@@ -1683,6 +1817,10 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     mzt_ui *ui = (mzt_ui *)calloc(1U, sizeof(*ui));
     if (ui == NULL) return NULL;
     ui->measure_core = measure_core;
+    ui->scale_x = 1.0f;
+    ui->scale_y = 1.0f;
+    ui->text_cache_sx = 1.0f;
+    ui->text_cache_sy = 1.0f;
     ui->selected_row = -1;
     ui->focused_row = -1;
     ui->selection_anchor_row = -1;
@@ -1919,15 +2057,34 @@ static const char *effective_group_mode(const mzt_ui *ui) {
     }
 }
 
-void mzt_ui_set_notice(mzt_ui *ui, const char *msg) {
+void mzt_ui_set_notice_ex(mzt_ui *ui, const char *msg, bool is_error, bool is_warning, int timeout_ms) {
     if (ui == NULL) return;
     if (msg == NULL || msg[0] == '\0') {
         ui->status_notice[0] = '\0';
         ui->status_notice_until_ms = 0.0;
+        ui->status_notice_is_error = false;
+        ui->status_notice_is_warning = false;
         return;
     }
     snprintf(ui->status_notice, sizeof(ui->status_notice), "%s", msg);
-    ui->status_notice_until_ms = mzt_now_ms() + 3500.0;
+    ui->status_notice_is_error = is_error;
+    ui->status_notice_is_warning = (!is_error && is_warning);
+    int eff_ms = timeout_ms;
+    if (is_error) {
+        if (eff_ms < 6500) eff_ms = 7500;
+        if (eff_ms > 15000) eff_ms = 15000;
+    } else if (is_warning) {
+        if (eff_ms < 4500) eff_ms = 5500;
+        if (eff_ms > 12000) eff_ms = 12000;
+    } else {
+        if (eff_ms <= 0) eff_ms = 3500;
+        if (eff_ms > 10000) eff_ms = 10000;
+    }
+    ui->status_notice_until_ms = mzt_now_ms() + (double)eff_ms;
+}
+
+void mzt_ui_set_notice(mzt_ui *ui, const char *msg) {
+    mzt_ui_set_notice_ex(ui, msg, false, false, 3500);
 }
 
 void mzt_ui_persist_workspace_runtime(mzt_ui *ui) {
@@ -2130,6 +2287,8 @@ bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
     if (ui->status_notice[0] != '\0' && ui->status_notice_until_ms > 0.0 && now_ms >= ui->status_notice_until_ms) {
         ui->status_notice[0] = '\0';
         ui->status_notice_until_ms = 0.0;
+        ui->status_notice_is_error = false;
+        ui->status_notice_is_warning = false;
         dirty = true;
     }
 
@@ -3201,11 +3360,13 @@ void mzt_ui_set_theme_compare_base(mzt_ui *ui, bool compare_base) {
 void mzt_ui_offset_frame(mzt_ui *ui, umber_frame *frame, float dx, float dy) {
     if (ui == NULL || frame == NULL) return;
     if (fabsf(dx) < 0.01f && fabsf(dy) < 0.01f) return;
-    int32_t idx = (int32_t)lroundf(dx);
-    int32_t idy = (int32_t)lroundf(dy);
+    float pdx = umber_snap_edge(dx, ui_sx(ui));
+    float pdy = umber_snap_edge(dy, ui_sy(ui));
+    int32_t idx = (int32_t)lroundf(pdx);
+    int32_t idy = (int32_t)lroundf(pdy);
     for (uint32_t i = 0U; i < ui->cmd_count; ++i) {
-        ui->cmds[i].x += dx;
-        ui->cmds[i].y += dy;
+        ui->cmds[i].x += pdx;
+        ui->cmds[i].y += pdy;
     }
     for (uint32_t i = 0U; i < ui->clip_count; ++i) {
         ui->clips[i * 4U + 0U] += idx;
@@ -3453,6 +3614,13 @@ void mzt_sync_ipc_to_settings(mzt_ui *ui, const mzt_ipc_state *ipc) {
             ui->shuffle_select.highlighted_index = idx;
         }
         snprintf(ui->last_synced_shuffle, sizeof(ui->last_synced_shuffle), "%s", ipc->shuffle_mode);
+    }
+    if (ipc->notice_seq != ui->seen_ipc_notice_seq) {
+        ui->seen_ipc_notice_seq = ipc->notice_seq;
+        if (ipc->notice_text[0] != '\0') {
+            mzt_ui_set_notice_ex(ui, ipc->notice_text, ipc->notice_is_error,
+                                 ipc->notice_is_warning, ipc->notice_timeout_ms);
+        }
     }
     if (first) {
         ui->initial_ipc_synced = true;
@@ -3838,7 +4006,7 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         .viewport_height = vh,
         .env_rev = gishur_rev_make(ui->env_rev),
         .mode_flags = GISHUR_MODE_CORE | GISHUR_MODE_TRACKS | GISHUR_MODE_SLIVER,
-        .text_host = {.measure = mzt_gishur_umber_measure, .user_data = ui->measure_core},
+        .text_host = {.measure = mzt_gishur_umber_measure, .user_data = ui},
     };
     if (gishur_frame_begin(ui->gctx, &scfg) != GISHUR_OK) return;
 
@@ -4231,20 +4399,32 @@ const mzt_cat_track *mzt_resolve_active_track(const mzt_ui *ui, const mzt_ipc_st
 bool mzt_ui_hit_test_node(const mzt_ui *ui, float px, float py,
                           uint64_t *out_id, gishur_rect *out_rect) {
     if (ui == NULL) return false;
-    gishur_hit_config hcfg = mzt_ui_hit_config();
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
+    gishur_hit_config hcfg = mzt_ui_hit_config_for(ui);
     gishur_hit_result hr = {0};
     float dpx = 0.0f, dpy = 0.0f;
-    umber_logical_to_pixel(px, py, 1.0f, 1.0f, &dpx, &dpy);
+    umber_logical_to_pixel(px, py, sx, sy, &dpx, &dpy);
 
     if (ui->active_sheet != MZT_SHEET_NONE && ui->has_sheet_gframe &&
         gishur_ctx_hit_test(ui->sheet_gctx, dpx, dpy, &hcfg, &hr)) {
         if (out_id != NULL) *out_id = hr.id.value;
-        if (out_rect != NULL) *out_rect = hr.visible_rect;
+        if (out_rect != NULL) {
+            out_rect->x = hr.visible_rect.x / sx;
+            out_rect->y = hr.visible_rect.y / sy;
+            out_rect->width = hr.visible_rect.width / sx;
+            out_rect->height = hr.visible_rect.height / sy;
+        }
         return true;
     }
     if (ui->has_gframe && gishur_ctx_hit_test(ui->gctx, dpx, dpy, &hcfg, &hr)) {
         if (out_id != NULL) *out_id = hr.id.value;
-        if (out_rect != NULL) *out_rect = hr.visible_rect;
+        if (out_rect != NULL) {
+            out_rect->x = hr.visible_rect.x / sx;
+            out_rect->y = hr.visible_rect.y / sy;
+            out_rect->width = hr.visible_rect.width / sx;
+            out_rect->height = hr.visible_rect.height / sy;
+        }
         return true;
     }
     return false;

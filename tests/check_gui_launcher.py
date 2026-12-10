@@ -286,6 +286,15 @@ class GuiLauncherTest(unittest.TestCase):
         self.assertIn("--ui qt", res.stderr)
         self.assertFalse(self.record.exists())
 
+    def test_umber_verbose_flag_forwarded(self) -> None:
+        state_root = str(self.root / "profile-verbose")
+        res = self.run_cli("gui", "--ui", "umber", "--state-root", state_root, "--verbose")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = self.read_launch()
+        self.assertEqual(data["target"], "umber")
+        self.assertEqual(data["exe"], "muzaiten-umber")
+        self.assertEqual(data["args"], ["--state-root", state_root, "--verbose"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

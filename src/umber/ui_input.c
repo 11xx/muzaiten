@@ -2635,6 +2635,8 @@ static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, mzt_ipc
     if (ui->popup_toast_rect.visible && mzt_point_in_popup(mx, my, &ui->popup_toast_rect)) {
         ui->status_notice[0] = '\0';
         ui->status_notice_until_ms = 0.0;
+        ui->status_notice_is_error = false;
+        ui->status_notice_is_warning = false;
         ui->popup_toast_rect.visible = false;
         return true;
     }

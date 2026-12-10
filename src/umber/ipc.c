@@ -8,6 +8,7 @@
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -114,6 +115,8 @@ typedef struct pending_req {
     int64_t aux_id;
     char aux_key[384];
     char aux_str[128];
+    char cmd_name[48];
+    double sent_ms;
 } pending_req;
 
 enum {
@@ -169,6 +172,7 @@ struct mzt_ipc {
 
     pid_t spawned_runtime_pid;
     bool shutdown_reply_done;
+    bool verbose;
 
     /* Demo mode local undo stack snapshot (single-level toggle for offline smoke). */
     int demo_undo_index;
@@ -182,6 +186,61 @@ static double ipc_now_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+static void ipc_format_wall_ts(char *buf, size_t cap) {
+    if (buf == NULL || cap == 0U) return;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        snprintf(buf, cap, "00:00:00.000");
+        return;
+    }
+    struct tm tmv;
+    if (localtime_r(&ts.tv_sec, &tmv) == NULL) {
+        snprintf(buf, cap, "00:00:00.000");
+        return;
+    }
+    long ms = ts.tv_nsec / 1000000L;
+    snprintf(buf, cap, "%02d:%02d:%02d.%03ld", tmv.tm_hour, tmv.tm_min, tmv.tm_sec, ms);
+}
+
+static void ipc_vlog(const mzt_ipc *c, const char *fmt, ...) {
+    if (c == NULL || !c->verbose || fmt == NULL) return;
+    char ts[24];
+    ipc_format_wall_ts(ts, sizeof(ts));
+    fprintf(stderr, "[%s] ipc: ", ts);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+static void extract_cmd_name(const char *line, char *out, size_t out_cap) {
+    if (out == NULL || out_cap == 0U) return;
+    out[0] = '\0';
+    if (line == NULL) return;
+    const char *p = strstr(line, "\"command\"");
+    if (p == NULL) return;
+    p += 9;
+    while (*p == ' ' || *p == '\t' || *p == ':') p++;
+    if (*p != '"') return;
+    p++;
+    size_t i = 0U;
+    while (*p != '\0' && *p != '"' && i + 1U < out_cap) {
+        if (*p == '\\' && p[1] != '\0') p++;
+        out[i++] = *p++;
+    }
+    out[i] = '\0';
+}
+
+void mzt_ipc_set_verbose(mzt_ipc *c, bool verbose) {
+    if (c != NULL) c->verbose = verbose;
+}
+
+bool mzt_ipc_is_verbose(const mzt_ipc *c) {
+    return c != NULL && c->verbose;
 }
 
 static void copy_str(char *dst, size_t cap, const char *src) {
@@ -536,7 +595,8 @@ bool mzt_ipc_shutdown_runtime(mzt_ipc *c, int timeout_ms) {
 }
 
 static bool push_pending_full(mzt_ipc *c, uint64_t req_id, req_kind kind, int offset, int limit,
-                              int64_t aux_id, const char *aux_key, const char *aux_str) {
+                              int64_t aux_id, const char *aux_key, const char *aux_str,
+                              const char *cmd_name) {
     if (c->pending_count >= c->pending_cap) {
         size_t ncap = c->pending_cap == 0U ? 64U : c->pending_cap * 2U;
         pending_req *np = (pending_req *)realloc(c->pending, ncap * sizeof(*np));
@@ -553,7 +613,36 @@ static bool push_pending_full(mzt_ipc *c, uint64_t req_id, req_kind kind, int of
     pr->aux_id = aux_id;
     copy_str(pr->aux_key, sizeof(pr->aux_key), aux_key);
     copy_str(pr->aux_str, sizeof(pr->aux_str), aux_str);
+    copy_str(pr->cmd_name, sizeof(pr->cmd_name), cmd_name);
+    pr->sent_ms = ipc_now_ms();
     return true;
+}
+
+void mzt_ipc_push_notice(mzt_ipc *c, const char *source, const char *message,
+                         const char *code, bool is_error, bool is_warning, int timeout_ms) {
+    if (c == NULL || message == NULL || message[0] == '\0') return;
+    const char *src = (source != NULL && source[0] != '\0') ? source : "runtime";
+    if (is_error) {
+        if (code != NULL && code[0] != '\0') {
+            fprintf(stderr, "muzaiten-umber: error [%s]: %s (%s)\n", src, message, code);
+        } else {
+            fprintf(stderr, "muzaiten-umber: error [%s]: %s\n", src, message);
+        }
+        fflush(stderr);
+    } else if (c->verbose) {
+        ipc_vlog(c, "notice [%s] (%s): %s", src, is_warning ? "warning" : "info", message);
+    }
+    mzt_ipc_state *s = &c->st;
+    copy_str(s->notice_text, sizeof(s->notice_text), message);
+    s->notice_is_error = is_error;
+    s->notice_is_warning = !is_error && is_warning;
+    if (timeout_ms > 0) {
+        s->notice_timeout_ms = timeout_ms;
+    } else {
+        s->notice_timeout_ms = is_error ? 7000 : (is_warning ? 5500 : 4000);
+    }
+    s->notice_seq++;
+    s->state_version++;
 }
 
 static bool take_pending_by_id(mzt_ipc *c, uint64_t req_id, pending_req *out) {
@@ -709,8 +798,14 @@ static bool send_json_line_now(mzt_ipc *c, const char *line, req_kind kind, int 
         c->tx_buf = nb;
         c->tx_cap = ncap;
     }
-    if (!push_pending_full(c, req_id, kind, req_offset, req_limit, aux_id, aux_key, aux_str)) {
+    char cmd_name[48];
+    extract_cmd_name(line, cmd_name, sizeof(cmd_name));
+    if (!push_pending_full(c, req_id, kind, req_offset, req_limit, aux_id, aux_key, aux_str, cmd_name)) {
         return false;
+    }
+    if (c->verbose && kind != REQ_ACK) {
+        ipc_vlog(c, "send req=%llu cmd=%s", (unsigned long long)req_id,
+                 cmd_name[0] != '\0' ? cmd_name : "unknown");
     }
     if (inject_id) {
         size_t prefix_len = (size_t)((open_brace + 1) - line);
@@ -1004,6 +1099,12 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
         return;
     }
     mzt_ipc_state *s = &c->st;
+    char prev_pb_state[32];
+    char prev_pi_id[128];
+    char prev_pi_state[32];
+    copy_str(prev_pb_state, sizeof(prev_pb_state), s->playback_state);
+    copy_str(prev_pi_id, sizeof(prev_pi_id), s->play_instance_id);
+    copy_str(prev_pi_state, sizeof(prev_pi_state), s->play_instance_state);
 
     const mzt_json *cf_arr = envelope_msg != NULL ? mzt_json_get(envelope_msg, "changed_fields") : NULL;
     if (cf_arr == NULL && status_obj != NULL) cf_arr = mzt_json_get(status_obj, "changed_fields");
@@ -1188,6 +1289,16 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
         }
     }
     parse_dynamic_queue_fields(s, status_obj);
+    if (c->verbose &&
+        (strcmp(prev_pb_state, s->playback_state) != 0 ||
+         strcmp(prev_pi_id, s->play_instance_id) != 0 ||
+         strcmp(prev_pi_state, s->play_instance_state) != 0)) {
+        ipc_vlog(c, "playback: state=%s play_instance=%s(%s) track=\"%s\"",
+                 s->playback_state[0] != '\0' ? s->playback_state : "Stopped",
+                 s->play_instance_id[0] != '\0' ? s->play_instance_id : "-",
+                 s->play_instance_state[0] != '\0' ? s->play_instance_state : "none",
+                 s->current_title[0] != '\0' ? s->current_title : "");
+    }
     parse_dynamic_queue_fields(s, envelope_msg);
     parse_active_jobs_fields(s, status_obj);
     parse_active_jobs_fields(s, envelope_msg);
@@ -2034,6 +2145,12 @@ static void apply_artwork_reply(mzt_ipc *c, const pending_req *pr, const mzt_jso
 
     if (pr->aux_key[0] != '\0') {
         (void)mzt_ipc_artwork_apply_result(c, pr->aux_key, rkey, st_str, hit, rpath, rw, rh, now);
+    }
+    if (c->verbose) {
+        ipc_vlog(c, "artwork: key=%s status=%s hit=%d (%dx%d)",
+                 pr->aux_key[0] != '\0' ? pr->aux_key : (rkey[0] != '\0' ? rkey : "current"),
+                 st_str[0] != '\0' ? st_str : (hit ? "ready" : "miss"),
+                 hit ? 1 : 0, rw, rh);
     }
 }
 
@@ -4338,6 +4455,38 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg) {
                 }
             }
 
+            const char *ev_name = mzt_json_str(mzt_json_get(msg, "event"), "");
+            if (strcmp(domain, "notices") == 0 ||
+                (strcmp(domain, "playback") == 0 &&
+                 (strcmp(ev_name, "notice") == 0 || strcmp(ev_name, "playback_error") == 0))) {
+                uint64_t nid = mzt_json_u64(mzt_json_get(msg, "notice_id"), 0ULL);
+                bool duplicate = (nid != 0ULL && nid <= s->last_runtime_notice_id);
+                if (nid > s->last_runtime_notice_id) {
+                    s->last_runtime_notice_id = nid;
+                }
+                if (!duplicate) {
+                    const char *nmsg = mzt_json_str(mzt_json_get(msg, "message"), "");
+                    const char *nsev = mzt_json_str(mzt_json_get(msg, "severity"), "info");
+                    const char *ncode = mzt_json_str(mzt_json_get(msg, "code"), "");
+                    const char *pstate = mzt_json_str(mzt_json_get(msg, "state"), "");
+                    int ntimeout = (int)mzt_json_i64(mzt_json_get(msg, "timeout_ms"), 0);
+                    bool is_err = (strcasecmp(nsev, "error") == 0 ||
+                                   strcmp(ev_name, "playback_error") == 0 ||
+                                   strcasecmp(pstate, "refused") == 0 ||
+                                   strcasecmp(pstate, "failed") == 0 ||
+                                   strcasecmp(pstate, "stalled") == 0);
+                    bool is_warn = (!is_err && strcasecmp(nsev, "warning") == 0);
+                    const char *nsrc = (strcmp(ev_name, "playback_error") == 0) ? "playback" : domain;
+                    if (nmsg[0] != '\0') {
+                        mzt_ipc_push_notice(c, nsrc, nmsg, ncode, is_err, is_warn, ntimeout);
+                    }
+                }
+            }
+
+            if (c->verbose) {
+                ipc_vlog(c, "delta domain=%s wm=%llu qrev=%llu",
+                         domain, (unsigned long long)s->effect_watermark, (unsigned long long)s->queue_revision);
+            }
             snprintf(s->last_event, sizeof(s->last_event), "delta:%s wm=%llu qrev=%llu",
                      domain, (unsigned long long)s->effect_watermark, (unsigned long long)s->queue_revision);
             send_ack_if_needed(c, s->effect_watermark);
@@ -4359,6 +4508,18 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg) {
             const char *stage = mzt_json_str(mzt_json_get(msg, "stage"), "event");
             uint64_t wm = mzt_json_u64(mzt_json_get(msg, "effect_watermark"), s->effect_watermark);
             if (wm > s->effect_watermark) s->effect_watermark = wm;
+            if (c->verbose) {
+                ipc_vlog(c, "milestone stage=%s wm=%llu", stage, (unsigned long long)wm);
+            }
+            if (strcmp(stage, "failed") == 0) {
+                const char *mmsg = mzt_json_str(mzt_json_get(msg, "message"), NULL);
+                if (mmsg == NULL || mmsg[0] == '\0') mmsg = mzt_json_str(mzt_json_get(msg, "error"), NULL);
+                if (mmsg == NULL || mmsg[0] == '\0') mmsg = mzt_json_str(mzt_json_get(msg, "detail"), NULL);
+                const char *mcode = mzt_json_str(mzt_json_get(msg, "code"), "");
+                if (mmsg != NULL && mmsg[0] != '\0') {
+                    mzt_ipc_push_notice(c, "milestone", mmsg, mcode, true, false, 7000);
+                }
+            }
             snprintf(s->last_event, sizeof(s->last_event), "milestone:%s wm=%llu",
                      stage, (unsigned long long)wm);
             send_ack_if_needed(c, wm);
@@ -4389,6 +4550,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg) {
     }
 
     bool ok = mzt_json_bool(j_ok, false);
+    double reply_dur_ms = pr.sent_ms > 0.0 ? (ipc_now_ms() - pr.sent_ms) : 0.0;
+    const char *cmd_label = pr.cmd_name[0] != '\0' ? pr.cmd_name : "ipc";
     if (pr.kind == REQ_QUEUE) {
         c->queue_slice_inflight = false;
     }
@@ -4398,6 +4561,12 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg) {
     if (!ok) {
         const char *err = mzt_json_str(mzt_json_get(msg, "error"), "IPC request rejected");
         const char *code = mzt_json_str(mzt_json_get(msg, "code"), "");
+        if (c->verbose) {
+            ipc_vlog(c, "reply err req=%llu cmd=%s code=%s (%.2f ms): %s",
+                     (unsigned long long)req_id, cmd_label, code[0] != '\0' ? code : "-",
+                     reply_dur_ms, err);
+        }
+        mzt_ipc_push_notice(c, cmd_label, err, code, true, false, 7000);
         if (pr.kind == REQ_LIB_ARTISTS) {
             s->lib_artists_loading = false;
             s->lib_artists_loaded = true;
@@ -4517,6 +4686,10 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg) {
     }
 
     s->last_error[0] = '\0';
+    if (c->verbose && pr.kind != REQ_ACK) {
+        ipc_vlog(c, "reply ok req=%llu cmd=%s (%.2f ms)",
+                 (unsigned long long)req_id, cmd_label, reply_dur_ms);
+    }
 
     if (mzt_json_get(msg, "effect_watermark") != NULL) {
         uint64_t wm = mzt_json_u64(mzt_json_get(msg, "effect_watermark"), s->effect_watermark);
@@ -5143,14 +5316,14 @@ bool mzt_ipc_connect(mzt_ipc *c, const char *socket_path) {
     c->tx_len = 0U;
     c->tx_off = 0U;
 
-    /* Handshake + v2 11-domain subscription + initial snapshot (pipelined over AF_UNIX). */
+    /* Handshake + v2 12-domain subscription + initial snapshot (pipelined over AF_UNIX). */
     send_json_line(c,
         "{\"command\":\"hello\",\"args\":{\"client_id\":\"" MZT_CLIENT_ID
         "\",\"actor_id\":\"" MZT_CLIENT_ID "\",\"access_tier\":\"admin\"}}",
         REQ_HELLO, 0, 0);
     send_json_line(c,
         "{\"command\":\"subscribe\",\"args\":{\"domains\":["
-        "\"queue\",\"playback\",\"milestones\",\"prompts\","
+        "\"queue\",\"playback\",\"milestones\",\"prompts\",\"notices\","
         "\"library\",\"search\",\"artwork\",\"playlists\","
         "\"scrobble\",\"extensions\",\"radio\"]}}",
         REQ_SUBSCRIBE, 0, 0);

@@ -56,12 +56,14 @@ typedef struct mzt_ui mzt_ui;
 typedef struct mzt_studio_bridge mzt_studio_bridge;
 
 double mzt_now_ms(void);
+void mzt_format_wall_ts(char out[24]);
 
 mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
                                   bool offscreen_only, const char *font_override,
                                   const mzt_paths *paths,
                                   double exec_start_ms, char *why, size_t why_size);
 void mzt_renderer_destroy(mzt_renderer *r);
+void mzt_renderer_set_verbose(mzt_renderer *r, bool verbose);
 
 /* Starts async Vulkan initialization in MZT_BACKEND_AUTO after frame 0 is presented. */
 void mzt_renderer_start_async_vulkan(mzt_renderer *r);
@@ -88,6 +90,21 @@ uint32_t mzt_renderer_text_selection_rects(mzt_renderer *r, const char *text, ui
 
 SDL_Window *mzt_renderer_window(mzt_renderer *r);
 void mzt_renderer_resize(mzt_renderer *r, int width, int height);
+void mzt_renderer_size(const mzt_renderer *r, int *out_logical_w, int *out_logical_h,
+                       int *out_pixel_w, int *out_pixel_h);
+void mzt_renderer_scale(const mzt_renderer *r, float *out_scale_x, float *out_scale_y);
+double mzt_renderer_refresh_hz(const mzt_renderer *r);
+void mzt_renderer_set_test_scale(mzt_renderer *r, float sx, float sy);
+bool mzt_renderer_observe_window_event(mzt_renderer *r, const SDL_Event *ev, bool *out_needs_redraw);
+bool mzt_renderer_is_drawable(const mzt_renderer *r);
+bool mzt_renderer_has_pending_retry(const mzt_renderer *r);
+bool mzt_renderer_last_was_busy(const mzt_renderer *r);
+bool mzt_renderer_uses_render_thread(const mzt_renderer *r);
+void mzt_renderer_set_hidden(mzt_renderer *r, bool hidden);
+void mzt_renderer_poll_stats(mzt_renderer *r);
+umber_text_optics mzt_renderer_text_optics(const mzt_renderer *r);
+int mzt_renderer_face_count(const mzt_renderer *r);
+const char *mzt_renderer_present_mode_name(const mzt_renderer *r);
 
 /* Presents FRAME to window (if windowed) and/or captures RGBA into internal buffer if capture==true. */
 bool mzt_renderer_draw(mzt_renderer *r, const umber_frame *frame, bool capture, bool is_meaningful);

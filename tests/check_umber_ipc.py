@@ -68,6 +68,7 @@ class UnixJsonClient:
         self.sock.settimeout(timeout)
         self.sock.connect(path)
         self.buf = b""
+        self.events: list[dict] = []
 
     def close(self) -> None:
         try:
@@ -98,6 +99,36 @@ class UnixJsonClient:
             msg = json.loads(raw.decode("utf-8"))
             if "ok" in msg:
                 return msg
+            self.events.append(msg)
+
+    def read_event(self, predicate, timeout: float = 5.0) -> dict | None:
+        for i, ev in enumerate(self.events):
+            if predicate(ev):
+                return self.events.pop(i)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            self.sock.settimeout(min(0.25, rem))
+            try:
+                while b"\n" not in self.buf:
+                    chunk = self.sock.recv(65536)
+                    if not chunk:
+                        return None
+                    self.buf += chunk
+            except socket.timeout:
+                continue
+            while b"\n" in self.buf:
+                nl = self.buf.index(b"\n")
+                raw = self.buf[:nl]
+                self.buf = self.buf[nl + 1:]
+                msg = json.loads(raw.decode("utf-8"))
+                if predicate(msg):
+                    return msg
+                if "ok" not in msg:
+                    self.events.append(msg)
+        return None
 
 
 def check_qt_free_elf(umber_bin: Path) -> None:
@@ -183,6 +214,7 @@ def run_demo_and_capture_checks(umber_bin: Path, root: Path, env: dict[str, str]
         str(umber_bin),
         "--demo-fixture",
         "--backend", "cpu",
+        "--verbose",
         "--smoke-layout",
     ]
     if has_dev_tools:
@@ -221,8 +253,16 @@ def run_demo_and_capture_checks(umber_bin: Path, root: Path, env: dict[str, str]
         "tall_viewport_ok",
         "search_queue_isolated_ok",
         "unrated_stars_ok",
+        "text_sharpness_hidpi_ok",
+        "error_toast_persist_ok",
     ):
         assert layout_data.get(req_key) is True, f"Expected {req_key}=true in LAYOUT_SMOKE_JSON: {layout_data}"
+    assert "startup:" in res_jxl.stderr and "optics=(gamma=1.60,contrast=0.35)" in res_jxl.stderr, (
+        f"Expected --verbose startup diagnostics on stderr:\n{res_jxl.stderr}"
+    )
+    assert "muzaiten-umber: error [extension-catalogue-action]: Stream token expired (auth_expired)" in res_jxl.stderr, (
+        f"Expected stderr error diagnostic from error toast check:\n{res_jxl.stderr}"
+    )
     if has_dev_tools:
         assert "PINS_SMOKE_JSON {\"ok\":true" in res_jxl.stdout, f"Missing PINS_SMOKE_JSON ok:\n{res_jxl.stdout}"
         pins_line = next(
@@ -310,6 +350,7 @@ def run_live_ipc_v2_check(umber_bin: Path, runtime_bin: Path, root: Path, env: d
                 str(umber_bin),
                 "--backend", "cpu",
                 "--no-start-runtime",
+                "--verbose",
                 "--smoke-ipc",
                 "--capture", str(live_jxl),
             ],
@@ -325,7 +366,34 @@ def run_live_ipc_v2_check(umber_bin: Path, runtime_bin: Path, root: Path, env: d
         assert "proto=2" in res.stdout, f"Expected proto=2 in SMOKE_IPC_OK:\n{res.stdout}"
         assert "lib_tracks=2" in res.stdout, f"Expected lib_tracks=2 in SMOKE_IPC_OK:\n{res.stdout}"
         assert "art_hit=1" in res.stdout, f"Expected art_hit=1 in SMOKE_IPC_OK:\n{res.stdout}"
+        assert "startup:" in res.stderr and "ipc: send req=" in res.stderr and "ipc: reply ok req=" in res.stderr, (
+            f"Expected --verbose startup & IPC diagnostics on stderr:\n{res.stderr}"
+        )
+        assert "muzaiten-umber: error [play-file]:" in res.stderr, (
+            f"Expected stderr error diagnostic for failed play-file IPC reply:\n{res.stderr}"
+        )
         assert live_jxl.exists() and is_valid_jxl(live_jxl.read_bytes()), "Invalid live JXL capture"
+
+        # Verify runtime IPC v2 propagates playback failure / notice events on the "notices" domain.
+        corrupt_wav = root / "corrupt-probe.wav"
+        corrupt_wav.write_bytes(b"NOT_A_VALID_WAV_STREAM_PAYLOAD")
+        with UnixJsonClient(str(sock_path)) as sub_cli:
+            rep = sub_cli.request({"command": "hello", "args": {
+                "client_id": "witness-notices", "actor_id": "witness-notices", "access_tier": "admin"
+            }})
+            assert rep.get("ok"), f"notice witness hello failed: {rep}"
+            rep = sub_cli.request({"command": "subscribe", "args": {
+                "domains": ["notices", "playback"]
+            }})
+            assert rep.get("ok"), f"notice witness subscribe failed: {rep}"
+            _ = sub_cli.request({"command": "play-file", "args": {"path": str(corrupt_wav)}})
+            notice_ev = sub_cli.read_event(
+                lambda ev: ev.get("domain") == "notices" and ev.get("severity") == "error",
+                timeout=6.0,
+            )
+            assert notice_ev is not None and notice_ev.get("message"), (
+                f"Expected runtime error event on 'notices' domain after corrupt play-file; saw events={sub_cli.events}"
+            )
 
         # Clean shutdown via admin IPC.
         try:

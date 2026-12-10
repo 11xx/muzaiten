@@ -16,6 +16,7 @@
 #include <gishur.h>
 #include "p6/p6_controls.h"
 #include "p6/p6_text_input.h"
+#include <umber-shell/host.h>
 #include <umber.h>
 
 #include <limits.h>
@@ -756,6 +757,8 @@ typedef struct mzt_presolve_cache {
 struct mzt_ui {
     umber *measure_core;
     mzt_renderer *renderer_mut;
+    float scale_x;
+    float scale_y;
     mzt_skin skin;
     mzt_theme active_theme;
     const mzt_theme *theme;
@@ -793,9 +796,12 @@ struct mzt_ui {
     bool layout_path_explicit;
     bool workspace_dirty_runtime;
 
-    /* Non-intrusive transient status notice */
-    char status_notice[160];
+    /* Non-intrusive transient status / error notice */
+    char status_notice[256];
     double status_notice_until_ms;
+    bool status_notice_is_error;
+    bool status_notice_is_warning;
+    uint64_t seen_ipc_notice_seq;
 
     /* Pending cross-bridge requests from menu bar */
     bool request_toggle_studio;
@@ -1164,6 +1170,8 @@ struct mzt_ui {
     uint64_t box_lut_seq;
     bool box_lut_valid;
     umber *text_cache_core;
+    float text_cache_sx;
+    float text_cache_sy;
     mzt_text_measure_entry text_measure_cache[MZT_TEXT_MEASURE_CACHE_SIZE];
     mzt_text_ellipsize_entry text_ellipsize_cache[MZT_TEXT_ELLIPSIZE_CACHE_SIZE];
 
@@ -1229,6 +1237,7 @@ gishur_status mzt_gishur_umber_measure(void *user_data, gishur_id node_id,
                                        const gishur_text_constraint *constraint,
                                        gishur_paragraph_result *out_result);
 gishur_hit_config mzt_ui_hit_config(void);
+gishur_hit_config mzt_ui_hit_config_for(const mzt_ui *ui);
 const char *mzt_arena_printf(mzt_ui *ui, const char *fmt, ...);
 const char *mzt_arena_ellipsize(mzt_ui *ui, const char *src, float max_w, uint32_t style_id);
 void mzt_format_duration(double sec, char out[32]);
@@ -1292,6 +1301,7 @@ void mzt_sync_ipc_to_settings(mzt_ui *ui, const mzt_ipc_state *ipc);
 void mzt_refresh_active_theme(mzt_ui *ui);
 void mzt_close_all_popups(mzt_ui *ui);
 void mzt_ui_set_notice(mzt_ui *ui, const char *msg);
+void mzt_ui_set_notice_ex(mzt_ui *ui, const char *msg, bool is_error, bool is_warning, int timeout_ms);
 void mzt_ui_persist_workspace_runtime(mzt_ui *ui);
 void mzt_ui_sync_cursor(mzt_ui *ui, int cursor_kind);
 void mzt_refresh_files_entries(mzt_ui *ui);
