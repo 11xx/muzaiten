@@ -975,6 +975,7 @@ int main(int argc, char **argv) {
                 mzt_ipc_wait_ready(ipc, 3000)) {
                 mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
                 (void)mzt_ipc_drain(ipc, 2000);
+                mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
                 mzt_renderer_mark_ipc_ready(rnd);
                 connected = true;
             }
