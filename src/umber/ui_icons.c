@@ -1761,13 +1761,13 @@ static void sidecar_miss_sample_fill(char sample[64], const char *s, size_t len)
     }
 }
 
-static bool sidecar_miss_lookup(const mzt_icon_bank *bank, const char *dir, size_t dlen) {
+static bool sidecar_miss_lookup(const mzt_icon_bank *bank, int bucket, const char *dir, size_t dlen) {
     if (bank == NULL || dir == NULL || dlen == 0U) return false;
-    uint64_t h = icon_fnv1a64_bytes(dir, dlen);
+    uint64_t h = icon_fnv1a64_bytes(dir, dlen) ^ ((uint64_t)(uint32_t)bucket * UINT64_C(0x9e3779b97f4a7c15));
     uint32_t base = (uint32_t)(h & (uint64_t)(MZT_SIDECAR_MISS_MASK & ~1U));
     for (uint32_t w = 0U; w < 2U; ++w) {
         const mzt_sidecar_miss_entry *e = &bank->sidecar_misses[base + w];
-        if (e->valid && e->hash == h && e->len == (uint32_t)dlen &&
+        if (e->valid && e->hash == h && e->bucket == bucket && e->len == (uint32_t)dlen &&
             sidecar_miss_sample_match(e->sample, dir, dlen)) {
             return true;
         }
@@ -1775,17 +1775,31 @@ static bool sidecar_miss_lookup(const mzt_icon_bank *bank, const char *dir, size
     return false;
 }
 
-static void sidecar_miss_record(mzt_icon_bank *bank, const char *dir, size_t dlen) {
+static void sidecar_miss_record(mzt_icon_bank *bank, int bucket, const char *dir, size_t dlen) {
     if (bank == NULL || dir == NULL || dlen == 0U) return;
-    uint64_t h = icon_fnv1a64_bytes(dir, dlen);
+    uint64_t h = icon_fnv1a64_bytes(dir, dlen) ^ ((uint64_t)(uint32_t)bucket * UINT64_C(0x9e3779b97f4a7c15));
     uint32_t base = (uint32_t)(h & (uint64_t)(MZT_SIDECAR_MISS_MASK & ~1U));
     uint32_t w = !bank->sidecar_misses[base].valid ? 0U
                : (!bank->sidecar_misses[base + 1U].valid ? 1U : (uint32_t)(bank->lru_clock & 1ULL));
     mzt_sidecar_miss_entry *e = &bank->sidecar_misses[base + w];
     e->hash = h;
+    e->bucket = bucket;
     e->len = (uint32_t)dlen;
     sidecar_miss_sample_fill(e->sample, dir, dlen);
     e->valid = true;
+}
+
+static void sidecar_miss_clear(mzt_icon_bank *bank, int bucket, const char *dir, size_t dlen) {
+    if (bank == NULL || dir == NULL || dlen == 0U) return;
+    uint64_t h = icon_fnv1a64_bytes(dir, dlen) ^ ((uint64_t)(uint32_t)bucket * UINT64_C(0x9e3779b97f4a7c15));
+    uint32_t base = (uint32_t)(h & (uint64_t)(MZT_SIDECAR_MISS_MASK & ~1U));
+    for (uint32_t w = 0U; w < 2U; ++w) {
+        mzt_sidecar_miss_entry *e = &bank->sidecar_misses[base + w];
+        if (e->valid && e->hash == h && e->bucket == bucket && e->len == (uint32_t)dlen &&
+            sidecar_miss_sample_match(e->sample, dir, dlen)) {
+            e->valid = false;
+        }
+    }
 }
 
 /* ==================== O(1) Cover Hash & Async Decode Worker ==================== */
@@ -2246,13 +2260,19 @@ void mzt_icon_bank_sync(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *t
         bank->uploaded_scale_key = scale_key;
     }
 
-    if (scale_changed || !bank->theme_uploaded || bank->uploaded_theme != th->id) {
+    if (scale_changed || !bank->theme_uploaded || bank->uploaded_theme != th->id ||
+        bank->uploaded_star_filled != th->star_filled ||
+        bank->uploaded_star_empty != th->star_empty ||
+        bank->uploaded_accent != th->accent) {
         raster_star_half_colored(r, MZT_IMG_STAR_HALF, star_sz, th->star_filled, th->star_empty);
         raster_star_strips(r, MZT_IMG_STAR_STRIP_TABLE_BASE,
                            mzt_icon_phys_px(18.0f, scale), star_sz,
                            th->star_filled, th->star_empty);
         raster_play_overlay(r, MZT_IMG_PLAY_OVERLAY, play_ov_sz, th->accent);
         bank->uploaded_theme = th->id;
+        bank->uploaded_star_filled = th->star_filled;
+        bank->uploaded_star_empty = th->star_empty;
+        bank->uploaded_accent = th->accent;
         bank->theme_uploaded = true;
     }
 }
@@ -2280,13 +2300,10 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
     bool key_is_png = (key_len > 4U && strcmp(key + key_len - 4U, ".png") == 0);
     const char *slash = strrchr(key, '/');
     size_t dir_len = (slash != NULL && slash > key) ? (size_t)(slash - key) : key_len;
-    if (!key_is_png && slash != NULL && slash > key && sidecar_miss_lookup(bank, key, dir_len)) {
-        return fallback;
-    }
 
     int bucket = mzt_cover_bucket_px(target_phys_px);
 
-    /* Check O(1) LRU cache by (bucket, audio directory/path). */
+    /* Check O(1) LRU cache by (bucket, audio directory/path) FIRST so positive entries always win. */
     char dir_key[384];
     if (slash != NULL && slash > key) {
         int dlen = (int)dir_len;
@@ -2315,6 +2332,10 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
         return fallback;
     }
 
+    if (!key_is_png && slash != NULL && slash > key && sidecar_miss_lookup(bank, bucket, key, dir_len)) {
+        return fallback;
+    }
+
     if (!bank->sync_decode) {
         icon_bank_enqueue_async(bank, dir_key, audio_path, bucket, true);
         return fallback;
@@ -2323,7 +2344,7 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
     char png_path[PATH_MAX];
     if (!find_sidecar_png(audio_path, png_path)) {
         if (!key_is_png && slash != NULL && slash > key) {
-            sidecar_miss_record(bank, key, dir_len);
+            sidecar_miss_record(bank, bucket, key, dir_len);
         }
         return fallback;
     }
@@ -2351,6 +2372,9 @@ uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r,
         }
         free(rgba);
         if (e->slot != 0U) {
+            if (slash != NULL && slash > key) {
+                sidecar_miss_clear(bank, bucket, key, dir_len);
+            }
             if (replaced) cover_hash_rebuild(bank);
             else cover_hash_insert(bank, target);
             return e->slot;

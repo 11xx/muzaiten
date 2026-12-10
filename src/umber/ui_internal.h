@@ -909,6 +909,9 @@ typedef struct mzt_text_wrap_entry {
 
 typedef struct mzt_gishur_scroll_cache {
     bool valid;
+    uint64_t skin_rev;
+    float small_px;
+    float small_bold_px;
     float vw;
     float vh;
     float scale_x;
@@ -943,6 +946,7 @@ typedef struct mzt_gishur_scroll_cache {
 
 typedef struct mzt_presolve_cache {
     bool valid;
+    uint64_t skin_rev;
     float vw;
     float vh;
     mzt_view view;
@@ -964,6 +968,7 @@ struct mzt_ui {
     float scale_x;
     float scale_y;
     mzt_skin skin;
+    uint64_t skin_rev;
     mzt_theme active_theme;
     const mzt_theme *theme;
     bool theme_ov_enabled[MZT_TCOL_COUNT];

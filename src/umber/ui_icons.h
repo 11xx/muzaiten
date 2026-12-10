@@ -89,6 +89,7 @@ enum {
 
 typedef struct mzt_sidecar_miss_entry {
     uint64_t hash;
+    int bucket;
     uint32_t len;
     char sample[64];
     bool valid;
@@ -138,6 +139,9 @@ typedef struct mzt_icon_bank {
     bool static_uploaded;
     bool theme_uploaded;
     mzt_theme_id uploaded_theme;
+    uint32_t uploaded_star_filled;
+    uint32_t uploaded_star_empty;
+    uint32_t uploaded_accent;
     int uploaded_scale_key;
     uint64_t lru_clock;
     mzt_cover_entry covers[MZT_COVER_CACHE_SLOTS];

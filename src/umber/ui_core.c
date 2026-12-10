@@ -587,29 +587,24 @@ static const char *mzt_arena_ellipsize_ex(mzt_ui *ui, const char *src, size_t sl
             float est_px = 0.0f;
             float budget_px = max_px - adv->ellipsis_w;
             size_t est_cut = 0U;
-            bool cut_found = false;
             for (size_t i = 0U; i < slen; ++i) {
                 float cw = adv->adv[(unsigned char)src[i] - 32U];
-                if (!cut_found) {
-                    if (est_px + cw <= budget_px) {
-                        est_cut = i + 1U;
-                    } else {
-                        cut_found = true;
-                    }
+                if (est_px + cw <= budget_px) {
+                    est_cut = i + 1U;
+                    est_px += cw;
+                } else {
+                    break;
                 }
-                est_px += cw;
             }
 
-            if (est_px <= max_px + 4.0f) {
-                umber_extent full_ext = umber_measure(ui->measure_core, src, (uint32_t)slen,
-                                                      phys_px, st.weight, st.family, 0.0f, NULL, 0U);
-                if (full_ext.width <= max_px) {
-                    float lw = full_ext.width / sx;
-                    text_measure_cache_store(ui, mset, h, style_id, sbits, src, slen, lw);
-                    const char *cp = mzt_arena_copy_bytes_len(ui, src, slen, out_len);
-                    if (out_w != NULL) *out_w = lw;
-                    return cp;
-                }
+            umber_extent full_ext = umber_measure(ui->measure_core, src, (uint32_t)slen,
+                                                  phys_px, st.weight, st.family, 0.0f, NULL, 0U);
+            float full_lw = full_ext.width / sx;
+            text_measure_cache_store(ui, mset, h, style_id, sbits, src, slen, full_lw);
+            if (full_ext.width <= max_px) {
+                const char *cp = mzt_arena_copy_bytes_len(ui, src, slen, out_len);
+                if (out_w != NULL) *out_w = full_lw;
+                return cp;
             }
 
             static const char k_ell[3] = {'\xe2', '\x80', '\xa6'};
@@ -628,22 +623,10 @@ static const char *mzt_arena_ellipsize_ex(mzt_ui *ui, const char *src, size_t sl
                                         phys_px, st.weight, st.family, 0.0f, NULL, 0U);
                 }
             } else {
-                while (cut < slen) {
+                while (cut + 1U < slen) {
                     float next_cw = adv->adv[(unsigned char)src[cut] - 32U];
-                    if (ext.width + next_cw * 0.65f > max_px) break;
+                    if (ext.width + next_cw * 0.50f > max_px) break;
                     size_t ncut = cut + 1U;
-                    if (ncut == slen) {
-                        umber_extent full_ext = umber_measure(ui->measure_core, src, (uint32_t)slen,
-                                                              phys_px, st.weight, st.family, 0.0f, NULL, 0U);
-                        if (full_ext.width <= max_px) {
-                            float lw = full_ext.width / sx;
-                            text_measure_cache_store(ui, mset, h, style_id, sbits, src, slen, lw);
-                            const char *cp = mzt_arena_copy_bytes_len(ui, src, slen, out_len);
-                            if (out_w != NULL) *out_w = lw;
-                            return cp;
-                        }
-                        break;
-                    }
                     dst[cut] = src[cut];
                     memcpy(dst + ncut, k_ell, 3U);
                     dst[ncut + 3U] = '\0';
@@ -4869,6 +4852,9 @@ void mzt_refresh_active_theme(mzt_ui *ui) {
     ui->facet_smooth.friction = fr;    ui->facet_smooth.stop_sec = st;
     ui->album_smooth.friction = fr;    ui->album_smooth.stop_sec = st;
     ui->rs_queue_smooth.friction = fr; ui->rs_queue_smooth.stop_sec = st;
+    ui->skin_rev++;
+    ui->presolve_cache.valid = false;
+    ui->gishur_scroll_cache.valid = false;
 }
 
 void mzt_ui_apply_preset(mzt_ui *ui, mzt_preset preset, bool update_view) {
@@ -5642,6 +5628,7 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
     const mzt_presolve_cache *pc = &ui->presolve_cache;
     if (!ui->psb_open && !tuner_visible && !files_hints &&
         pc->valid &&
+        pc->skin_rev == ui->skin_rev &&
         pc->vw == vw && pc->vh == vh &&
         pc->view == ui->view &&
         pc->sheet == ui->active_sheet &&
@@ -5995,6 +5982,7 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             m->rs_queue_h = b.height;
         }
         ui->presolve_cache.valid = true;
+        ui->presolve_cache.skin_rev = ui->skin_rev;
         ui->presolve_cache.vw = vw;
         ui->presolve_cache.vh = vh;
         ui->presolve_cache.view = ui->view;

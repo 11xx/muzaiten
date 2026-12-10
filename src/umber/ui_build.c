@@ -3901,11 +3901,16 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
     float cur_menu_h = mzt_ui_menu_height(ui);
     float cur_nav_h = mzt_ui_nav_height(ui);
     float cur_pb_h = mzt_ui_player_height(ui);
+    float cur_small_px = mzt_style_info_for(ui, STYLE_SMALL).size;
+    float cur_small_bold_px = mzt_style_info_for(ui, STYLE_SMALL_BOLD).size;
 
     const mzt_gishur_scroll_cache *gsc = &ui->gishur_scroll_cache;
     bool gishur_scroll_hit = can_scroll_reposition &&
                              ui->has_gframe &&
                              gsc->valid &&
+                             gsc->skin_rev == ui->skin_rev &&
+                             gsc->small_px == cur_small_px &&
+                             gsc->small_bold_px == cur_small_bold_px &&
                              gsc->vw == vw &&
                              gsc->vh == vh &&
                              gsc->scale_x == ui->scale_x &&
@@ -4874,6 +4879,9 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
     if (can_scroll_reposition) {
         mzt_gishur_scroll_cache *sc = &ui->gishur_scroll_cache;
         sc->valid = true;
+        sc->skin_rev = ui->skin_rev;
+        sc->small_px = cur_small_px;
+        sc->small_bold_px = cur_small_bold_px;
         sc->vw = vw;
         sc->vh = vh;
         sc->scale_x = ui->scale_x;
