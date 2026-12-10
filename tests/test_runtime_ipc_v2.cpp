@@ -3280,16 +3280,21 @@ void RuntimeIpcV2Test::slice5DialogsAndScrobblers()
             }
         }
         QVERIFY(extraRootId > 0);
-        const QJsonObject rootsUpdated = admin.request(QStringLiteral("library-roots-add"), {
+        // Partial single-flag updates must preserve the untouched flag cleanly
+        const QJsonObject rootsScanOff = admin.request(QStringLiteral("library-roots-add"), {
             {QStringLiteral("id"), extraRootId},
-            {QStringLiteral("path"), extraRoot},
             {QStringLiteral("scan_enabled"), false},
+        });
+        QVERIFY2(rootsScanOff.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(rootsScanOff).toJson(QJsonDocument::Compact)));
+        const QJsonObject rootsLibOff = admin.request(QStringLiteral("library-roots-add"), {
+            {QStringLiteral("id"), extraRootId},
             {QStringLiteral("library_enabled"), false},
         });
-        QVERIFY2(rootsUpdated.value(QStringLiteral("ok")).toBool(),
-                 qPrintable(QJsonDocument(rootsUpdated).toJson(QJsonDocument::Compact)));
+        QVERIFY2(rootsLibOff.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(rootsLibOff).toJson(QJsonDocument::Compact)));
         bool sawUpdatedFlags = false;
-        for (const QJsonValue &rv : rootsUpdated.value(QStringLiteral("roots")).toArray()) {
+        for (const QJsonValue &rv : rootsLibOff.value(QStringLiteral("roots")).toArray()) {
             const QJsonObject ro = rv.toObject();
             if (ro.value(QStringLiteral("id")).toInt(0) == extraRootId) {
                 QCOMPARE(ro.value(QStringLiteral("scan_enabled")).toBool(true), false);
@@ -3298,6 +3303,33 @@ void RuntimeIpcV2Test::slice5DialogsAndScrobblers()
             }
         }
         QVERIFY(sawUpdatedFlags);
+
+        // Scan Enabled with zero scan-enabled roots must report started=false truthfully
+        int origRootId = 0;
+        for (const QJsonValue &rv : rootsLibOff.value(QStringLiteral("roots")).toArray()) {
+            const QJsonObject ro = rv.toObject();
+            if (ro.value(QStringLiteral("id")).toInt(0) != extraRootId) {
+                origRootId = ro.value(QStringLiteral("id")).toInt(0);
+            }
+        }
+        if (origRootId > 0) {
+            QVERIFY(admin.request(QStringLiteral("library-roots-add"), {
+                {QStringLiteral("id"), origRootId},
+                {QStringLiteral("scan_enabled"), false},
+            }).value(QStringLiteral("ok")).toBool());
+            const QJsonObject noEnabledScan = admin.request(QStringLiteral("library-scan-start"), {
+                {QStringLiteral("force"), false},
+            });
+            QVERIFY2(noEnabledScan.value(QStringLiteral("ok")).toBool(),
+                     qPrintable(QJsonDocument(noEnabledScan).toJson(QJsonDocument::Compact)));
+            QCOMPARE(noEnabledScan.value(QStringLiteral("started")).toBool(true), false);
+            QVERIFY(noEnabledScan.value(QStringLiteral("message")).toString().contains(
+                QStringLiteral("No scan-enabled"), Qt::CaseInsensitive));
+            QVERIFY(admin.request(QStringLiteral("library-roots-add"), {
+                {QStringLiteral("id"), origRootId},
+                {QStringLiteral("scan_enabled"), true},
+            }).value(QStringLiteral("ok")).toBool());
+        }
 
         // Scoped single-root scan request reports the targeted root cleanly
         const QJsonObject scanSel = admin.request(QStringLiteral("library-scan-start"), {
@@ -3317,6 +3349,18 @@ void RuntimeIpcV2Test::slice5DialogsAndScrobblers()
         QVERIFY2(rootsRemoved.value(QStringLiteral("ok")).toBool(),
                  qPrintable(QJsonDocument(rootsRemoved).toJson(QJsonDocument::Compact)));
         QCOMPARE(rootsRemoved.value(QStringLiteral("roots")).toArray().size(), 1);
+
+        // Stale ID-bearing update after removal must fail not-found and MUST NOT recreate the root
+        const QJsonObject staleUpdate = admin.request(QStringLiteral("library-roots-add"), {
+            {QStringLiteral("id"), extraRootId},
+            {QStringLiteral("path"), extraRoot},
+            {QStringLiteral("scan_enabled"), true},
+        });
+        QCOMPARE(staleUpdate.value(QStringLiteral("ok")).toBool(true), false);
+        QCOMPARE(staleUpdate.value(QStringLiteral("code")).toString(), QStringLiteral("not-found"));
+        const QJsonObject rootsAfterStale = admin.request(QStringLiteral("library-roots-list"));
+        QVERIFY(rootsAfterStale.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(rootsAfterStale.value(QStringLiteral("roots")).toArray().size(), 1);
 
         const QJsonObject linkList0 = admin.request(QStringLiteral("library-link-roots-list"));
         QVERIFY(linkList0.value(QStringLiteral("ok")).toBool());

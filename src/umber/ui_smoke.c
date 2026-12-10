@@ -3405,6 +3405,20 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     fprintf(stderr, "smoke-layout: r5(1) empty Extensions missing Install button\n");
                     r5_ok = false;
                 } else {
+                    /* Also verify compact 640x440 empty state exposes Install... */
+                    (void)mzt_ui_build_frame(ui, 640, 440, empty_ext, rnd, &uf);
+                    bool found_ins_compact = false;
+                    for (int mi = 0; mi < ui->ext_mgr_hit_count; ++mi) {
+                        if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_INSTALL_OPEN) {
+                            found_ins_compact = true;
+                            break;
+                        }
+                    }
+                    if (!found_ins_compact) {
+                        fprintf(stderr, "smoke-layout: r5(1) empty Extensions missing Install button at 640x440\n");
+                        r5_ok = false;
+                    }
+                    (void)mzt_ui_build_frame(ui, width, height, empty_ext, rnd, &uf);
                     send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, b_ins.x + 8.0f, b_ins.y + 8.0f, 1);
                     if (!ui->ext_mgr_install_open || !ui->ext_install_input.focused) {
                         fprintf(stderr, "smoke-layout: r5(1) empty Install click did not open/focus installer\n");
@@ -3562,19 +3576,25 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 bool dry_fuzzy_ok = rst->playlist_import.has_result && rst->playlist_import.dry_run &&
                                     !rst->playlist_import.exact_only && rst->playlist_import.imported_count == 2 &&
                                     rst->playlists_push_rev == rev0;
-                /* Toggle Exact only and click Match again */
+                /* Toggle Exact only -> must immediately invalidate stale fuzzy preview! */
                 send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, b_exact.x + 8.0f, b_exact.y + 8.0f, 1);
+                bool stale_cleared_ok = !rst->playlist_import.has_result;
                 send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, b_match.x + 8.0f, b_match.y + 8.0f, 1);
                 bool dry_exact_ok = rst->playlist_import.dry_run && rst->playlist_import.exact_only &&
                                     rst->playlist_import.imported_count == 1 && rst->playlists_push_rev == rev0;
-                /* Click Add -> non-dry-run import */
+                /* Editing input text must also clear stale preview */
+                send_text_ev(ui, r5_ipc, "x");
+                bool edit_cleared_ok = !rst->playlist_import.has_result;
+                /* Restore path and re-run Add -> non-dry-run import */
+                send_key_ev(ui, r5_ipc, SDLK_BACKSPACE, SDL_KMOD_NONE);
                 send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, b_add.x + 8.0f, b_add.y + 8.0f, 1);
                 bool add_ok = !rst->playlist_import.dry_run && rst->playlist_import.exact_only &&
                               rst->playlists_push_rev == rev0 + 1ULL;
                 mzt_dialogs_close(ui, NULL);
-                if (!dry_fuzzy_ok || !dry_exact_ok || !add_ok) {
-                    fprintf(stderr, "smoke-layout: r5(8) Playlist Match/Add failed (fuzzy=%d exact=%d add=%d)\n",
-                            dry_fuzzy_ok ? 1 : 0, dry_exact_ok ? 1 : 0, add_ok ? 1 : 0);
+                if (!dry_fuzzy_ok || !stale_cleared_ok || !dry_exact_ok || !edit_cleared_ok || !add_ok) {
+                    fprintf(stderr, "smoke-layout: r5(8) Playlist Match/Add failed (fuzzy=%d stale=%d exact=%d edit=%d add=%d)\n",
+                            dry_fuzzy_ok ? 1 : 0, stale_cleared_ok ? 1 : 0, dry_exact_ok ? 1 : 0,
+                            edit_cleared_ok ? 1 : 0, add_ok ? 1 : 0);
                     r5_ok = false;
                 }
             }

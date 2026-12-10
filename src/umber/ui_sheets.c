@@ -1072,6 +1072,23 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                     mzt_emit_kv_button(ui, ID_SH_EXT_LIST_VP, &bi, "Install...", true, false,
                                        !popup_blocks_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bi), lbclip);
                     ext_mgr_push_clipped(ui, MZT_MGR_HIT_INSTALL_OPEN, &bi, &list_body, 0, 0);
+                } else if (!two_col_mgr && list_body.height >= 24.0f) {
+                    float btn_w = 96.0f;
+                    float btn_h = list_body.height >= 28.0f ? 24.0f : (list_body.height - 4.0f);
+                    float btn_y = list_body.y + floorf((list_body.height - btn_h) * 0.5f);
+                    gishur_box em = {list_body.x + 10.0f, list_body.y,
+                                     list_body.width - btn_w - 24.0f, list_body.height,
+                                     gishur_attach_idx_invalid(), 0U};
+                    if (em.width > 40.0f) {
+                        mzt_emit_text(ui, ID_SH_EXT_LIST_VP, &em,
+                                      mzt_arena_ellipsize(ui, "No extensions installed.", em.width, STYLE_SMALL),
+                                      STYLE_SMALL, th->text_muted, false, false, lbclip);
+                    }
+                    gishur_box bi = {list_body.x + list_body.width - btn_w - 8.0f, btn_y,
+                                     btn_w, btn_h, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_kv_button(ui, ID_SH_EXT_LIST_VP, &bi, "Install...", true, false,
+                                       !popup_blocks_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bi), lbclip);
+                    ext_mgr_push_clipped(ui, MZT_MGR_HIT_INSTALL_OPEN, &bi, &list_body, 0, 0);
                 } else {
                     mzt_emit_text(ui, ID_SH_EXT_LIST_VP, &list_body, "No extensions installed.",
                                   STYLE_SMALL, th->text_muted, true, false, lbclip);
@@ -1661,9 +1678,42 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             for (int ci = 0; ci < sel->connection_count && n_items < 10; ++ci) {
                 const mzt_ext_conn *cn = &sel->connections[ci];
                 if (cn->retired) continue;
-                const char *clbl = cn->account_label[0] ? cn->account_label
-                                 : (cn->account_handle[0] ? cn->account_handle : cn->connection);
-                items[n_items] = mzt_arena_printf(ui, "Remove connection: %s", clbl);
+                char base_lbl[192];
+                if (cn->account_label[0] && cn->account_handle[0] &&
+                    strcmp(cn->account_label, cn->account_handle) != 0) {
+                    snprintf(base_lbl, sizeof(base_lbl), "%s (%s)", cn->account_label, cn->account_handle);
+                } else if (cn->account_label[0]) {
+                    snprintf(base_lbl, sizeof(base_lbl), "%s", cn->account_label);
+                } else if (cn->account_handle[0]) {
+                    snprintf(base_lbl, sizeof(base_lbl), "%s", cn->account_handle);
+                } else {
+                    snprintf(base_lbl, sizeof(base_lbl), "%s", cn->connection);
+                }
+                bool dup_base = false;
+                for (int oj = 0; oj < sel->connection_count; ++oj) {
+                    if (oj == ci || sel->connections[oj].retired) continue;
+                    const mzt_ext_conn *on = &sel->connections[oj];
+                    char obase[192];
+                    if (on->account_label[0] && on->account_handle[0] &&
+                        strcmp(on->account_label, on->account_handle) != 0) {
+                        snprintf(obase, sizeof(obase), "%s (%s)", on->account_label, on->account_handle);
+                    } else if (on->account_label[0]) {
+                        snprintf(obase, sizeof(obase), "%s", on->account_label);
+                    } else if (on->account_handle[0]) {
+                        snprintf(obase, sizeof(obase), "%s", on->account_handle);
+                    } else {
+                        snprintf(obase, sizeof(obase), "%s", on->connection);
+                    }
+                    if (strcmp(base_lbl, obase) == 0) {
+                        dup_base = true;
+                        break;
+                    }
+                }
+                if (dup_base && cn->connection[0]) {
+                    items[n_items] = mzt_arena_printf(ui, "Remove connection: %s [%s]", base_lbl, cn->connection);
+                } else {
+                    items[n_items] = mzt_arena_printf(ui, "Remove connection: %s", base_lbl);
+                }
                 item_codes[n_items] = 100 + ci;
                 item_danger[n_items] = true;
                 n_items++;

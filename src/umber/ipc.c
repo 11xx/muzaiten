@@ -5274,8 +5274,14 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             copy_str(s->legacy_adoption.message, sizeof(s->legacy_adoption.message), err);
         }
         if (pr.kind == REQ_PLAYLIST_IMPORT) {
+            if ((uint64_t)pr.aux_id != s->playlist_import_gen) {
+                return true;
+            }
             s->playlist_import.has_result = true;
             s->playlist_import.ok = false;
+            s->playlist_import.has_query = (pr.aux_key[0] != '\0');
+            copy_str(s->playlist_import.query_path, sizeof(s->playlist_import.query_path), pr.aux_key);
+            copy_str(s->playlist_import.query_name, sizeof(s->playlist_import.query_name), pr.aux_str);
             copy_str(s->playlist_import.message, sizeof(s->playlist_import.message), err);
         }
         if (pr.kind == REQ_UI_LEGACY_SETTINGS_EXPORT) {
@@ -5696,16 +5702,20 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         s->dialog_notice_is_error = false;
         s->dialog_notice_rev++;
         break;
-    case REQ_LIB_SCAN_START:
+    case REQ_LIB_SCAN_START: {
+        bool started = mzt_json_bool(mzt_json_get(msg, "started"), true);
         if (mzt_json_get(msg, "running") != NULL) {
             s->scan_running = mzt_json_bool(mzt_json_get(msg, "running"), s->scan_running);
         }
         copy_str(s->dialog_notice, sizeof(s->dialog_notice),
                  mzt_json_str(mzt_json_get(msg, "message"),
-                              pr.aux_str[0] != '\0' ? pr.aux_str : "Library scan started."));
-        s->dialog_notice_is_error = false;
+                              started
+                                  ? (pr.aux_str[0] != '\0' ? pr.aux_str : "Library scan started.")
+                                  : "No scan-enabled source directories."));
+        s->dialog_notice_is_error = !started;
         s->dialog_notice_rev++;
         break;
+    }
     case REQ_AUDIO_PROFILE_STATUS:
         apply_audio_profile_reply(c, msg);
         break;
@@ -5838,7 +5848,13 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         s->dialog_notice_is_error = false;
         break;
     case REQ_PLAYLIST_IMPORT:
+        if ((uint64_t)pr.aux_id != s->playlist_import_gen) {
+            break;
+        }
         apply_playlist_import_reply(c, msg);
+        s->playlist_import.has_query = (pr.aux_key[0] != '\0');
+        copy_str(s->playlist_import.query_path, sizeof(s->playlist_import.query_path), pr.aux_key);
+        copy_str(s->playlist_import.query_name, sizeof(s->playlist_import.query_name), pr.aux_str);
         break;
     case REQ_PLAYBACK_RESUME_STATUS:
         apply_playback_resume_reply(c, msg);
@@ -10135,16 +10151,26 @@ bool mzt_ipc_library_roots_add(mzt_ipc *c, const char *path) {
 }
 
 bool mzt_ipc_library_roots_update(mzt_ipc *c, int64_t id, const char *path,
-                                  bool scan_enabled, bool library_enabled) {
+                                  int scan_enabled, int library_enabled) {
     if (c == NULL || (id <= 0 && (path == NULL || path[0] == '\0'))) return false;
+    if (scan_enabled < 0 && library_enabled < 0) return false;
     if (c->st.conn == MZT_CONN_DEMO) {
+        bool found = false;
         for (size_t i = 0U; i < c->st.lib_root_count; ++i) {
             if ((id > 0 && c->st.lib_roots[i].id == id) ||
-                (path != NULL && path[0] != '\0' && strcmp(c->st.lib_roots[i].path, path) == 0)) {
-                c->st.lib_roots[i].scan_enabled = scan_enabled;
-                c->st.lib_roots[i].library_enabled = library_enabled;
+                (id <= 0 && path != NULL && path[0] != '\0' && strcmp(c->st.lib_roots[i].path, path) == 0)) {
+                if (scan_enabled >= 0) c->st.lib_roots[i].scan_enabled = (scan_enabled != 0);
+                if (library_enabled >= 0) c->st.lib_roots[i].library_enabled = (library_enabled != 0);
+                found = true;
                 break;
             }
+        }
+        if (!found) {
+            copy_str(c->st.dialog_notice, sizeof(c->st.dialog_notice), "Source directory not found.");
+            c->st.dialog_notice_is_error = true;
+            c->st.dialog_notice_rev++;
+            c->st.state_version++;
+            return false;
         }
         copy_str(c->st.dialog_notice, sizeof(c->st.dialog_notice), "Source directory settings updated.");
         c->st.dialog_notice_is_error = false;
@@ -10161,18 +10187,22 @@ bool mzt_ipc_library_roots_update(mzt_ipc *c, int64_t id, const char *path,
         jbuf_append_raw(&jb, "\"id\":");
         jbuf_append_i64(&jb, id);
         need_comma = true;
-    }
-    if (path != NULL && path[0] != '\0') {
-        if (need_comma) jbuf_append_raw(&jb, ",");
+    } else if (path != NULL && path[0] != '\0') {
         jbuf_append_raw(&jb, "\"path\":");
         jbuf_append_quoted(&jb, path);
         need_comma = true;
     }
-    if (need_comma) jbuf_append_raw(&jb, ",");
-    jbuf_append_raw(&jb, "\"scan_enabled\":");
-    jbuf_append_raw(&jb, scan_enabled ? "true" : "false");
-    jbuf_append_raw(&jb, ",\"library_enabled\":");
-    jbuf_append_raw(&jb, library_enabled ? "true" : "false");
+    if (scan_enabled >= 0) {
+        if (need_comma) jbuf_append_raw(&jb, ",");
+        jbuf_append_raw(&jb, "\"scan_enabled\":");
+        jbuf_append_raw(&jb, scan_enabled ? "true" : "false");
+        need_comma = true;
+    }
+    if (library_enabled >= 0) {
+        if (need_comma) jbuf_append_raw(&jb, ",");
+        jbuf_append_raw(&jb, "\"library_enabled\":");
+        jbuf_append_raw(&jb, library_enabled ? "true" : "false");
+    }
     jbuf_append_raw(&jb, "}}");
     bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_LIB_ROOTS_MUTATE, 0, 0, 0, NULL,
                                                 "Source directory settings updated.");
@@ -11126,13 +11156,17 @@ bool mzt_ipc_library_link_roots_apply(mzt_ipc *c, const char *old_prefix, const 
 
 void mzt_ipc_playlist_import_clear(mzt_ipc *c) {
     if (c == NULL) return;
+    c->st.playlist_import_gen++;
     c->st.playlist_import.has_result = false;
     c->st.playlist_import.ok = false;
     c->st.playlist_import.dry_run = false;
     c->st.playlist_import.exact_only = false;
+    c->st.playlist_import.has_query = false;
     c->st.playlist_import.total_entries = 0;
     c->st.playlist_import.imported_count = 0;
     c->st.playlist_import.unmatched_count = 0;
+    c->st.playlist_import.query_path[0] = '\0';
+    c->st.playlist_import.query_name[0] = '\0';
     c->st.playlist_import.playlist_name[0] = '\0';
     c->st.playlist_import.message[0] = '\0';
     c->st.playlist_import.entry_count = 0U;
@@ -11141,12 +11175,17 @@ void mzt_ipc_playlist_import_clear(mzt_ipc *c) {
 bool mzt_ipc_playlist_import_file_ex(mzt_ipc *c, const char *path, const char *name,
                                      bool exact_only, bool dry_run) {
     if (c == NULL || path == NULL || path[0] == '\0') return false;
+    c->st.playlist_import_gen++;
+    uint64_t gen = c->st.playlist_import_gen;
     if (c->st.conn == MZT_CONN_DEMO) {
         mzt_playlist_import_result *r = &c->st.playlist_import;
         r->has_result = true;
         r->ok = true;
         r->dry_run = dry_run;
         r->exact_only = exact_only;
+        r->has_query = true;
+        copy_str(r->query_path, sizeof(r->query_path), path);
+        copy_str(r->query_name, sizeof(r->query_name), name != NULL ? name : "");
         r->total_entries = 3;
         r->imported_count = exact_only ? 1 : 2;
         r->unmatched_count = exact_only ? 2 : 1;
@@ -11154,11 +11193,11 @@ bool mzt_ipc_playlist_import_file_ex(mzt_ipc *c, const char *path, const char *n
                  (name != NULL && name[0] != '\0') ? name : "Imported Playlist");
         if (dry_run) {
             snprintf(r->message, sizeof(r->message),
-                     "Matched %d of %d tracks for \"%s\" (%d unmatched). Press Add to create playlist.",
+                     "Matched %d of %d tracks for \"%.120s\" (%d unmatched). Press Add to create playlist.",
                      r->imported_count, r->total_entries, r->playlist_name, r->unmatched_count);
         } else {
             snprintf(r->message, sizeof(r->message),
-                     "Imported %d of %d tracks into \"%s\" (%d unmatched).",
+                     "Imported %d of %d tracks into \"%.120s\" (%d unmatched).",
                      r->imported_count, r->total_entries, r->playlist_name, r->unmatched_count);
             c->st.playlists_push_rev++;
         }
@@ -11204,7 +11243,9 @@ bool mzt_ipc_playlist_import_file_ex(mzt_ipc *c, const char *path, const char *n
     jbuf_append_raw(&jb, ",\"dry_run\":");
     jbuf_append_raw(&jb, dry_run ? "true" : "false");
     jbuf_append_raw(&jb, "}}");
-    bool ok = !jb.failed && send_json_line(c, jb.data, REQ_PLAYLIST_IMPORT, 0, 0);
+    bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_PLAYLIST_IMPORT, 0, 0,
+                                                (int64_t)gen, path,
+                                                name != NULL ? name : "");
     jbuf_free(&jb);
     return ok;
 }

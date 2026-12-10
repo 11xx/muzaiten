@@ -4724,18 +4724,26 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
                             int ci = ph->aux_index - 100;
                             if (ci >= 0 && ci < ext->connection_count) {
                                 const mzt_ext_conn *cn = &ext->connections[ci];
-                                const char *clbl = cn->account_label[0] ? cn->account_label
-                                                 : (cn->account_handle[0] ? cn->account_handle : cn->connection);
-                                char clbl_copy[128];
-                                snprintf(clbl_copy, sizeof(clbl_copy), "%s", clbl);
+                                char clbl_copy[192];
+                                if (cn->account_label[0] && cn->account_handle[0] &&
+                                    strcmp(cn->account_label, cn->account_handle) != 0) {
+                                    snprintf(clbl_copy, sizeof(clbl_copy), "%s (%s)",
+                                             cn->account_label, cn->account_handle);
+                                } else if (cn->account_label[0]) {
+                                    snprintf(clbl_copy, sizeof(clbl_copy), "%s", cn->account_label);
+                                } else if (cn->account_handle[0]) {
+                                    snprintf(clbl_copy, sizeof(clbl_copy), "%s", cn->account_handle);
+                                } else {
+                                    snprintf(clbl_copy, sizeof(clbl_copy), "%s", cn->connection);
+                                }
                                 ui->ext_mgr_notice_seen_rev = st->ext_manager_notice_rev;
                                 if (mzt_ipc_ext_remove_connection(ipc, ext->id, cn->connection, cn->generation)) {
                                     snprintf(ui->auth_notice, sizeof(ui->auth_notice),
-                                             "Removing connection %s...", clbl_copy);
+                                             "Removing connection %.150s...", clbl_copy);
                                     ui->auth_notice_is_error = false;
                                 } else {
                                     snprintf(ui->auth_notice, sizeof(ui->auth_notice),
-                                             "Could not request removal of %s.", clbl_copy);
+                                             "Could not request removal of %.150s.", clbl_copy);
                                     ui->auth_notice_is_error = true;
                                 }
                             }
@@ -8286,7 +8294,11 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             return false;
         }
         if (ui->dlg.active != MZT_DLG_NONE) {
-            return mzt_dialogs_handle_text_input(ui, ev->text.text, add);
+            bool handled = mzt_dialogs_handle_text_input(ui, ev->text.text, add);
+            if (handled && ui->dlg.active == MZT_DLG_PLAYLIST_IMPORT && ipc != NULL) {
+                mzt_ipc_playlist_import_clear(ipc);
+            }
+            return handled;
         }
         uint32_t ti_style = STYLE_SMALL;
         gishur_box ti_tb = {0};

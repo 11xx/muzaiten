@@ -3757,14 +3757,18 @@ QJsonObject RuntimeIpcV2::handleLibraryRootsAdd(const QJsonObject &args)
     const QVector<ScanRoot> precheck = m_core.m_database->scanRoots();
     bool matchesExisting = false;
     for (const ScanRoot &r : precheck) {
-        if ((targetId > 0 && r.id == targetId)
-            || (!cleaned.isEmpty() && cleanDirPath(r.path) == cleaned)) {
+        if (targetId > 0) {
+            if (r.id == targetId) {
+                matchesExisting = true;
+                break;
+            }
+        } else if (!cleaned.isEmpty() && cleanDirPath(r.path) == cleaned) {
             matchesExisting = true;
             break;
         }
     }
     if (!matchesExisting) {
-        if (cleaned.isEmpty()) {
+        if (targetId > 0 || cleaned.isEmpty()) {
             return makeError(QStringLiteral("Source directory not found"), QStringLiteral("not-found"));
         }
         const QFileInfo info(cleaned);
@@ -3793,14 +3797,27 @@ QJsonObject RuntimeIpcV2::handleLibraryRootsAdd(const QJsonObject &args)
         ScanRoot target;
         bool found = false;
         for (const ScanRoot &r : existing) {
-            if ((targetId > 0 && r.id == targetId)
-                || (!cleaned.isEmpty() && cleanDirPath(r.path) == cleaned)) {
+            if (targetId > 0) {
+                if (r.id == targetId) {
+                    target = r;
+                    found = true;
+                    break;
+                }
+            } else if (!cleaned.isEmpty() && cleanDirPath(r.path) == cleaned) {
                 target = r;
                 found = true;
                 break;
             }
         }
         if (!found) {
+            if (targetId > 0) {
+                m_core.endLibraryRootsUpdate(std::nullopt);
+                if (*sharedReply) {
+                    (*sharedReply)(makeError(QStringLiteral("Source directory not found"),
+                                             QStringLiteral("not-found")));
+                }
+                return;
+            }
             target.name = !explicitName.isEmpty()
                 ? explicitName
                 : (QFileInfo(cleaned).fileName().isEmpty() ? cleaned : QFileInfo(cleaned).fileName());
@@ -4052,23 +4069,60 @@ QJsonObject RuntimeIpcV2::handleLibraryScanStart(const QJsonObject &args)
     const QString root = args.value(QStringLiteral("root")).toString().trimmed();
     const int rootId = args.value(QStringLiteral("root_id")).toInt(0);
     const bool force = args.value(QStringLiteral("force")).toBool(false);
+    if (m_core.m_scanService->running() || m_core.m_scanService->scanning()) {
+        return {
+            {QStringLiteral("started"), false},
+            {QStringLiteral("running"), m_core.m_scanService->running()},
+            {QStringLiteral("scanning"), m_core.m_scanService->scanning()},
+            {QStringLiteral("root"), root.isEmpty() ? QString{} : QDir::cleanPath(root)},
+            {QStringLiteral("root_id"), rootId},
+            {QStringLiteral("message"), QStringLiteral("A scan is already running.")},
+        };
+    }
     QString cleanRoot;
+    bool hasEnabledRoots = true;
     if (!root.isEmpty()) {
         cleanRoot = QDir::cleanPath(root);
         m_core.m_scanService->startScan(cleanRoot, rootId);
     } else {
-        m_core.m_scanService->scanEnabledSourceDirectories(force);
+        if (m_core.m_database != nullptr) {
+            hasEnabledRoots = false;
+            const QVector<ScanRoot> roots = m_core.m_database->scanRoots();
+            for (const ScanRoot &r : roots) {
+                if (r.scanEnabled) {
+                    hasEnabledRoots = true;
+                    break;
+                }
+            }
+        }
+        if (hasEnabledRoots) {
+            m_core.m_scanService->scanEnabledSourceDirectories(force);
+        }
+    }
+    const bool running = m_core.m_scanService->running();
+    const bool scanning = m_core.m_scanService->scanning();
+    const bool started = !cleanRoot.isEmpty()
+        ? (running || scanning)
+        : (hasEnabledRoots && (running || scanning));
+    QString msg;
+    if (!cleanRoot.isEmpty()) {
+        msg = started
+            ? QStringLiteral("Started scan of %1.").arg(cleanRoot)
+            : QStringLiteral("Could not start scan of %1.").arg(cleanRoot);
+    } else if (!hasEnabledRoots) {
+        msg = QStringLiteral("No scan-enabled source directories.");
+    } else if (!started) {
+        msg = QStringLiteral("No scan started for enabled source directories.");
+    } else {
+        msg = QStringLiteral("Started scan of enabled source directories.");
     }
     return {
-        {QStringLiteral("started"), true},
-        {QStringLiteral("running"), m_core.m_scanService->running()},
-        {QStringLiteral("scanning"), m_core.m_scanService->scanning()},
+        {QStringLiteral("started"), started},
+        {QStringLiteral("running"), running},
+        {QStringLiteral("scanning"), scanning},
         {QStringLiteral("root"), cleanRoot},
         {QStringLiteral("root_id"), rootId},
-        {QStringLiteral("message"),
-         !cleanRoot.isEmpty()
-             ? QStringLiteral("Started scan of %1.").arg(cleanRoot)
-             : QStringLiteral("Started scan of enabled source directories.")},
+        {QStringLiteral("message"), msg},
     };
 }
 

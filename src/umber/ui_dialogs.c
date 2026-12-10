@@ -2916,7 +2916,14 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         }
         elem++;
 
-        if (ipc != NULL && ipc->playlist_import.has_result) {
+        const char *cur_path = p6_text_input_text(&d->inputs[0]);
+        const char *cur_name = p6_text_input_text(&d->inputs[1]);
+        bool result_fresh = (ipc != NULL && ipc->playlist_import.has_result &&
+                             ipc->playlist_import.exact_only == d->pl_exact_only &&
+                             (!ipc->playlist_import.has_query ||
+                              (strcmp(ipc->playlist_import.query_path, cur_path) == 0 &&
+                               strcmp(ipc->playlist_import.query_name, cur_name) == 0)));
+        if (result_fresh) {
             const mzt_playlist_import_result *ir = &ipc->playlist_import;
             float sum_h = 24.0f;
             float rows_top = y + hdr_th;
@@ -2952,8 +2959,11 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                           STYLE_CAPTION, ir->ok ? (ir->dry_run ? th->text_primary : th->ok_text) : th->err_text,
                           false, false, tclip);
         } else {
+            const char *hint = (ipc != NULL && ipc->playlist_import.has_result)
+                ? "Inputs changed. Click Match to preview with current settings, or Add to create."
+                : "Enter a playlist path and click Match to preview, or Add to create.";
             gishur_box emp = {bx + 10.0f, y + hdr_th + 12.0f, bw - 20.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem++, &emp, "Enter a playlist path and click Match to preview, or Add to create.",
+            mzt_emit_text(ui, elem++, &emp, hint,
                           STYLE_SMALL, th->text_muted, false, false, tclip);
         }
         break;
@@ -3746,10 +3756,10 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         d->src_selected_idx = h->index;
         if (ipc != NULL && st != NULL && h->index >= 0 && (size_t)h->index < st->lib_root_count) {
             const mzt_library_root *r = &st->lib_roots[h->index];
-            bool next_scan = (h->action_id == DACT_SRC_TOGGLE_SCAN) ? !r->scan_enabled : r->scan_enabled;
-            bool next_lib = (h->action_id == DACT_SRC_TOGGLE_LIB) ? !r->library_enabled : r->library_enabled;
+            int scan_arg = (h->action_id == DACT_SRC_TOGGLE_SCAN) ? (!r->scan_enabled ? 1 : 0) : -1;
+            int lib_arg = (h->action_id == DACT_SRC_TOGGLE_LIB) ? (!r->library_enabled ? 1 : 0) : -1;
             d->notice_seen_rev = st->dialog_notice_rev;
-            if (mzt_ipc_library_roots_update(ipc, r->id, r->path, next_scan, next_lib)) {
+            if (mzt_ipc_library_roots_update(ipc, r->id, r->path, scan_arg, lib_arg)) {
                 cat_copy(d->notice, sizeof(d->notice), "Updating source directory settings...");
                 d->notice_is_error = false;
             } else {
@@ -4423,6 +4433,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     /* 16. Import Playlist */
     case DACT_PL_EXACT_TOGGLE:
         d->pl_exact_only = !d->pl_exact_only;
+        if (ipc != NULL) mzt_ipc_playlist_import_clear(ipc);
         return true;
     case DACT_PL_MATCH:
     case DACT_PL_IMPORT_RUN: {
@@ -5165,6 +5176,9 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         float vw_in = d->input_boxes[i].width > 1.0f ? d->input_boxes[i].width : 320.0f;
         bool changed = false;
         (void)p6_text_input_handle_key(&d->inputs[i], key, mod, (uint64_t)dlg_now_ms(), vw_in, &geom, &changed);
+        if (changed && d->active == MZT_DLG_PLAYLIST_IMPORT && ipc != NULL) {
+            mzt_ipc_playlist_import_clear(ipc);
+        }
         mzt_sync_text_input_mode(ui, win);
         return true;
     }

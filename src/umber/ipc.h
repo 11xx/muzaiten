@@ -430,9 +430,12 @@ typedef struct mzt_playlist_import_result {
     bool ok;
     bool dry_run;
     bool exact_only;
+    bool has_query;
     int total_entries;
     int imported_count;
     int unmatched_count;
+    char query_path[512];
+    char query_name[192];
     char playlist_name[192];
     char message[256];
     mzt_playlist_import_entry *entries;
@@ -957,6 +960,7 @@ typedef struct mzt_ipc_state {
     char link_roots_notice[256];
 
     mzt_playlist_import_result playlist_import;
+    uint64_t playlist_import_gen;
     mzt_playback_resume playback_resume;
 
     char dialog_notice[256];
@@ -1245,8 +1249,10 @@ bool mzt_ipc_scrobbler_backfill_reset(mzt_ipc *c, const char *service);
  * Semantic Search, Checkpoints/Recovery, Legacy Adoption, Link Roots, Playlist Import, Resume) */
 bool mzt_ipc_library_roots_list(mzt_ipc *c);
 bool mzt_ipc_library_roots_add(mzt_ipc *c, const char *path);
+/* Update flags on an existing source directory. Pass -1 for scan_enabled or
+ * library_enabled to leave that flag omitted from the IPC request. */
 bool mzt_ipc_library_roots_update(mzt_ipc *c, int64_t id, const char *path,
-                                  bool scan_enabled, bool library_enabled);
+                                  int scan_enabled, int library_enabled);
 bool mzt_ipc_library_roots_remove(mzt_ipc *c, int64_t id, const char *path);
 bool mzt_ipc_audio_profile_status(mzt_ipc *c);
 bool mzt_ipc_audio_profile_set(mzt_ipc *c, const char *device_id, bool exclusive_mode,
