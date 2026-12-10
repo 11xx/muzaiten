@@ -1003,6 +1003,10 @@ int main(int argc, char **argv) {
                                               UMBER_INSPECT_BOXES | UMBER_INSPECT_LENSES | UMBER_INSPECT_TOTALS,
                                               UMBER_HEAT_GPU);
     }
+    if (opts.has_glass_mode) {
+        mzt_studio_bridge_set_glass_tier(studio, rnd, opts.glass_mode,
+                                         opts.glass_mode == UMBER_GLASS_FALLBACK);
+    }
     mzt_renderer_set_studio_hooks(rnd, ui, studio);
 
     /* Apply hash-aware declarative .layout, .skin, and workspace/session state */
@@ -1716,10 +1720,12 @@ int main(int argc, char **argv) {
                 dirty = false;
             }
 
-            /* Active animation pacing when the backend is not vblank-paced by a WSI FIFO swapchain. */
+            /* Active animation pacing when submission does not block on synchronous vblank
+             * (CPU, mailbox, or non-blocking render-thread FIFO submission). */
             bool still_anim = mzt_ui_is_animating(ui) ||
                               mzt_studio_bridge_is_animating(studio, (uint64_t)frame_end_ms);
-            if (!dirty && still_anim && !mzt_renderer_is_wsi_vsync(rnd)) {
+            if (!dirty && still_anim &&
+                (!mzt_renderer_is_wsi_vsync(rnd) || mzt_renderer_uses_render_thread(rnd))) {
                 double budget_ms = 1000.0 / refresh_hz;
                 double remain_ms = budget_ms - (frame_end_ms - frame_start_ms);
                 if (remain_ms >= 1.0) {

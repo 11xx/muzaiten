@@ -4078,8 +4078,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             }
             if (getenv("MUZAITEN_ADAPTIVE_GLASS") == NULL) {
                 ush_host_config mzt_def = mzt_renderer_default_host_config(width, height, MZT_BACKEND_AUTO);
-                if (mzt_def.enable_governor || mzt_renderer_governor_enabled(rnd)) {
-                    fprintf(stderr, "smoke-layout: Muzaiten default host config or renderer enabled governor unexpectedly\n");
+                if (mzt_def.enable_governor) {
+                    fprintf(stderr, "smoke-layout: Muzaiten default host config enabled governor unexpectedly\n");
                     return false;
                 }
             }

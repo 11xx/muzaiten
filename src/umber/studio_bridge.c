@@ -2107,9 +2107,6 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
             } else if (act.item == H_INSP_GOVERNOR) {
                 bool on = parse_bool_val(act.val);
                 if (rnd != NULL) {
-                    if (on && b->glass_tier == UMBER_GLASS_FULL && !b->glass_explicit_fallback) {
-                        mzt_renderer_clear_glass_override(rnd);
-                    }
                     mzt_renderer_set_governor_enabled(rnd, on);
                 }
             } else if (act.item == H_INSP_HEAT_METRIC) {

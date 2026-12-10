@@ -539,6 +539,10 @@ struct mzt_renderer {
     bool direct_governor_init;
     bool governor_enabled;
     bool explicit_glass_override;
+    umber_record direct_gov_records[2];
+    bool direct_gov_pending[2];
+    uint32_t direct_gov_lenses[2];
+    int direct_gov_next;
 
     char face_paths[MZT_MAX_FACES][PATH_MAX];
     umber_face faces[MZT_MAX_FACES];
@@ -1484,6 +1488,37 @@ bool mzt_renderer_wait_handoff(mzt_renderer *r, int timeout_ms) {
     return r->vk_active;
 }
 
+static void direct_gov_forget_pending(mzt_renderer *r) {
+    if (r == NULL) return;
+    for (int i = 0; i < 2; ++i) {
+        if (r->direct_gov_pending[i]) {
+            if (r->vk_core != NULL) {
+                umber_forget_record(r->vk_core, &r->direct_gov_records[i]);
+            }
+            r->direct_gov_pending[i] = false;
+        }
+    }
+    r->direct_gov_next = 0;
+}
+
+static void direct_gov_observe(mzt_renderer *r, const umber_record *rec, uint32_t lenses) {
+    if (r == NULL || rec == NULL || r->vk_core == NULL ||
+        !r->governor_enabled || !r->direct_governor_init || r->explicit_glass_override ||
+        (rec->flags & UMBER_RECORD_GPU_TIMED) == 0U || rec->gpu_ns == 0U) {
+        return;
+    }
+    umber_glass next_mode = umber_gate_governor_observe(&r->direct_governor, rec->gpu_ns, lenses);
+    if ((int)next_mode != r->last_logged_glass_mode) {
+        rnd_vlog(r, "governor glass tier transition: %s -> %s (gpu=%.3fms)",
+                 glass_mode_label(r->last_logged_glass_mode),
+                 glass_mode_label((int)next_mode),
+                 (double)rec->gpu_ns / 1e6);
+        r->last_logged_glass_mode = (int)next_mode;
+        r->glass_mode = next_mode;
+        umber_glass_mode(r->vk_core, next_mode);
+    }
+}
+
 void mzt_renderer_destroy(mzt_renderer *r) {
     if (r == NULL) return;
 
@@ -1522,6 +1557,7 @@ void mzt_renderer_destroy(mzt_renderer *r) {
             umber_forget_record(r->vk_core, &r->last_record);
         }
 #endif
+        direct_gov_forget_pending(r);
         if (r->vk_target != NULL) umber_target_close(r->vk_target);
         if (r->vk_core != NULL) umber_close(r->vk_core);
         if (r->vk_backend != NULL) umber_backend_close(r->vk_backend);
@@ -1952,9 +1988,12 @@ void mzt_renderer_set_glass_mode(mzt_renderer *r, umber_glass mode) {
     if (r->host != NULL) {
         ush_host_set_glass_mode(r->host, mode);
         r->last_logged_glass_mode = (int)mode;
-    } else if (r->vk_core != NULL) {
-        umber_glass_mode(r->vk_core, mode);
-        r->last_logged_glass_mode = (int)mode;
+    } else {
+        direct_gov_forget_pending(r);
+        if (r->vk_core != NULL) {
+            umber_glass_mode(r->vk_core, mode);
+            r->last_logged_glass_mode = (int)mode;
+        }
     }
 }
 
@@ -1966,6 +2005,7 @@ void mzt_renderer_clear_glass_override(mzt_renderer *r) {
         ush_host_clear_glass_override(r->host);
         r->last_logged_glass_mode = (int)UMBER_GLASS_FULL;
     } else {
+        direct_gov_forget_pending(r);
         umber_gate_governor_config gcfg = umber_gate_governor_default_config();
         umber_gate_governor_init(&r->direct_governor, &gcfg);
         r->direct_governor_init = true;
@@ -1988,6 +2028,7 @@ void mzt_renderer_set_governor_enabled(mzt_renderer *r, bool enabled) {
                      ush_host_governor_enabled(r->host) ? "on" : "off");
         }
     } else {
+        direct_gov_forget_pending(r);
         umber_gate_governor_config gcfg = umber_gate_governor_default_config();
         umber_gate_governor_init(&r->direct_governor, &gcfg);
         r->direct_governor_init = true;
@@ -2095,21 +2136,36 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
         mzt_renderer_poll_stats(r);
     } else if (r->vk_active && r->vk_core != NULL && r->vk_target != NULL) {
         bool need_readback = capture || (!r->vk_target_is_window && r->window != NULL);
+        bool want_gov = (r->governor_enabled && r->direct_governor_init && !r->explicit_glass_override);
         umber_record *rec = NULL;
+        const umber_record *studio_rec = NULL;
+        bool want_rec = false;
 #if MUZAITEN_UMBER_DEV_TOOLS
-        bool want_rec = (!skip_overlay && r->hook_studio != NULL &&
-                         mzt_studio_bridge_needs_recording(r->hook_studio));
+        want_rec = (!skip_overlay && r->hook_studio != NULL &&
+                    mzt_studio_bridge_needs_recording(r->hook_studio));
         rec = want_rec ? &r->last_record : NULL;
+        studio_rec = rec;
 #endif
         if (r->vk_target_is_window) {
             if (capture) {
+                direct_gov_forget_pending(r);
+                umber_record *draw_rec = rec != NULL ? rec : (want_gov ? &r->direct_gov_records[0] : NULL);
+                if (draw_rec != NULL) memset(draw_rec, 0, sizeof(*draw_rec));
                 int cap_fmt = umber_vulkan_capture_presented(r->vk_target);
                 if (cap_fmt == 0) {
                     umber_target_capture(r->vk_target);
                 }
-                ok = umber_draw(r->vk_core, r->vk_target, frame, rec) != 0 &&
-                     umber_finish(r->vk_core, rec) != 0;
+                ok = umber_draw(r->vk_core, r->vk_target, frame, draw_rec) != 0;
                 if (ok) {
+                    ok = umber_finish(r->vk_core, draw_rec) != 0;
+                }
+                if (!ok && draw_rec != NULL) {
+                    umber_forget_record(r->vk_core, draw_rec);
+                }
+                if (ok) {
+                    if (want_gov && draw_rec != NULL) {
+                        direct_gov_observe(r, draw_rec, draw_rec->lenses);
+                    }
                     int cw = 0, ch = 0;
                     if (umber_target_captured(r->vk_target, &cw, &ch) &&
                         cw > 0 && ch > 0 && ensure_rgba_buf(r, cw, ch) &&
@@ -2124,7 +2180,34 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
                     }
                 }
             } else {
-                ok = umber_draw(r->vk_core, r->vk_target, frame, rec) != 0;
+                umber_record *draw_rec = rec;
+                int gov_slot = -1;
+                if (want_gov) {
+                    gov_slot = r->direct_gov_next & 1;
+                    if (r->direct_gov_pending[gov_slot]) {
+                        if (umber_finish(r->vk_core, &r->direct_gov_records[gov_slot]) != 0) {
+                            direct_gov_observe(r, &r->direct_gov_records[gov_slot],
+                                               r->direct_gov_lenses[gov_slot]);
+                        }
+                        r->direct_gov_pending[gov_slot] = false;
+                    }
+                    draw_rec = &r->direct_gov_records[gov_slot];
+                    studio_rec = want_rec ? draw_rec : NULL;
+                }
+                if (draw_rec != NULL) memset(draw_rec, 0, sizeof(*draw_rec));
+                ok = umber_draw(r->vk_core, r->vk_target, frame, draw_rec) != 0;
+                if (gov_slot >= 0) {
+                    int pres_now = umber_vulkan_window_presented(r->vk_target);
+                    if (ok && pres_now != 0) {
+                        r->direct_gov_pending[gov_slot] = true;
+                        r->direct_gov_lenses[gov_slot] = draw_rec->lenses;
+                        r->direct_gov_next = (gov_slot + 1) & 1;
+                    } else {
+                        umber_forget_record(r->vk_core, draw_rec);
+                    }
+                } else if (!ok && draw_rec != NULL) {
+                    umber_forget_record(r->vk_core, draw_rec);
+                }
             }
             int presented = umber_vulkan_window_presented(r->vk_target);
             int busy = umber_vulkan_window_busy(r->vk_target);
@@ -2146,10 +2229,18 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
                 r->direct_pending_retry = true;
             }
         } else {
+            umber_record *draw_rec = rec != NULL ? rec : (want_gov ? &r->direct_gov_records[0] : NULL);
+            if (draw_rec != NULL) memset(draw_rec, 0, sizeof(*draw_rec));
             if (need_readback) umber_target_capture(r->vk_target);
-            ok = umber_draw(r->vk_core, r->vk_target, frame, rec) != 0;
-            if (ok && (need_readback || rec != NULL)) {
-                ok = umber_finish(r->vk_core, rec) != 0;
+            ok = umber_draw(r->vk_core, r->vk_target, frame, draw_rec) != 0;
+            if (ok && (need_readback || draw_rec != NULL)) {
+                ok = umber_finish(r->vk_core, draw_rec) != 0;
+            }
+            if (!ok && draw_rec != NULL) {
+                umber_forget_record(r->vk_core, draw_rec);
+            }
+            if (ok && want_gov && draw_rec != NULL) {
+                direct_gov_observe(r, draw_rec, draw_rec->lenses);
             }
             if (ok && need_readback && ensure_rgba_buf(r, r->pixel_w, r->pixel_h)) {
                 if (!umber_target_read(r->vk_target, r->rgba_buf, r->rgba_cap)) {
@@ -2164,31 +2255,20 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
                 }
             }
         }
-        if (ok && rec != NULL && r->governor_enabled && r->direct_governor_init && !r->explicit_glass_override &&
-            (rec->flags & UMBER_RECORD_GPU_TIMED) != 0U) {
-            umber_glass next_mode = umber_gate_governor_observe(&r->direct_governor, rec->gpu_ns, rec->lenses);
-            if ((int)next_mode != r->last_logged_glass_mode) {
-                rnd_vlog(r, "governor glass tier transition: %s -> %s (gpu=%.3fms)",
-                         glass_mode_label(r->last_logged_glass_mode),
-                         glass_mode_label((int)next_mode),
-                         (double)rec->gpu_ns / 1e6);
-                r->last_logged_glass_mode = (int)next_mode;
-                r->glass_mode = next_mode;
-                umber_glass_mode(r->vk_core, next_mode);
-            }
-        }
 #if MUZAITEN_UMBER_DEV_TOOLS
-        if (ok && rec != NULL && r->hook_studio != NULL) {
+        if (ok && studio_rec != NULL && r->hook_studio != NULL) {
             umber_diagnostics diag;
             memset(&diag, 0, sizeof(diag));
-            int has_diag = umber_frame_diagnostics(r->vk_core, rec, &diag);
+            int has_diag = umber_frame_diagnostics(r->vk_core, studio_rec, &diag);
             const uint32_t *ov_ids = NULL;
             uint32_t ov_count = 0U;
-            (void)umber_overflow_elements(r->vk_core, rec, &ov_ids, &ov_count);
-            umber_studio_update_diagnostics(mzt_studio_bridge_ctx(r->hook_studio), rec,
+            (void)umber_overflow_elements(r->vk_core, studio_rec, &ov_ids, &ov_count);
+            umber_studio_update_diagnostics(mzt_studio_bridge_ctx(r->hook_studio), studio_rec,
                                             has_diag ? &diag : NULL, ov_count);
         }
 #endif
+        (void)studio_rec;
+        (void)want_rec;
         if (ok && (!r->vk_target_is_window || r->direct_last_presented)) {
             r->timings.vk_frames++;
         }
@@ -2713,6 +2793,14 @@ void mzt_renderer_finish(mzt_renderer *r) {
         return;
     }
     if (r->vk_active && r->vk_core != NULL) {
+        for (int i = 0; i < 2; ++i) {
+            if (r->direct_gov_pending[i]) {
+                if (umber_finish(r->vk_core, &r->direct_gov_records[i]) != 0) {
+                    direct_gov_observe(r, &r->direct_gov_records[i], r->direct_gov_lenses[i]);
+                }
+                r->direct_gov_pending[i] = false;
+            }
+        }
         (void)umber_finish(r->vk_core, NULL);
     }
 }
