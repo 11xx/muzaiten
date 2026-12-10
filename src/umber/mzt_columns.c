@@ -28,6 +28,7 @@ bool mzt_col_kind_from_key(const char *key, mzt_col_kind *out_kind,
         float min_w;
     } defs[] = {
         {"track",     MZT_CK_TRACK,     "Track",     true,  36.0f},
+        {"position",  MZT_CK_TRACK,     "#",         true,  28.0f},
         {"cover",     MZT_CK_COVER,     "Art",       false, 28.0f},
         {"art",       MZT_CK_COVER,     "Art",       false, 28.0f},
         {"title",     MZT_CK_TITLE,     "Title",     false, 120.0f},
@@ -100,6 +101,56 @@ void mzt_col_table_init_tracks(mzt_col_table *tbl) {
     };
     tbl->drop_order_count = 9;
     for (int i = 0; i < 9; ++i) {
+        ccopy(tbl->drop_order[i], sizeof(tbl->drop_order[i]), drop_keys[i]);
+    }
+}
+
+void mzt_col_table_init_ext_tracks(mzt_col_table *tbl) {
+    if (tbl == NULL) return;
+    memset(tbl, 0, sizeof(*tbl));
+
+    static const struct {
+        mzt_col_kind kind;
+        const char *key;
+        const char *label;
+        float w;
+        float min_w;
+        mzt_col_priority prio;
+        bool absorber;
+        bool visible;
+        bool right_align;
+    } defaults[8] = {
+        {MZT_CK_TRACK,    "position", "#",        40.0f,  28.0f, MZT_COL_HIDE_EARLY, false, true,  true},
+        {MZT_CK_COVER,    "cover",    "Art",      44.0f,  20.0f, MZT_COL_NORMAL,     false, true,  false},
+        {MZT_CK_TITLE,    "title",    "Title",   320.0f, 140.0f, MZT_COL_KEEP,       true,  true,  false},
+        {MZT_CK_ARTIST,   "artist",   "Artist",  200.0f,  90.0f, MZT_COL_NORMAL,     false, true,  false},
+        {MZT_CK_ALBUM,    "album",    "Album",   180.0f,  80.0f, MZT_COL_HIDE_EARLY, false, true,  false},
+        {MZT_CK_DATE,     "date",     "Date",     96.0f,  60.0f, MZT_COL_HIDE_EARLY, false, true,  false},
+        {MZT_CK_RATING,   "rating",   "Rating",   96.0f,  56.0f, MZT_COL_HIDE_EARLY, false, true,  false},
+        {MZT_CK_DURATION, "duration", "Duration", 64.0f,  44.0f, MZT_COL_NORMAL,     false, true,  true},
+    };
+
+    tbl->count = 8;
+    for (int i = 0; i < 8; ++i) {
+        mzt_col_spec *c = &tbl->cols[i];
+        c->kind = defaults[i].kind;
+        ccopy(c->key, sizeof(c->key), defaults[i].key);
+        ccopy(c->label, sizeof(c->label), defaults[i].label);
+        c->baseline_width = defaults[i].w;
+        c->min_width = defaults[i].min_w;
+        c->priority = defaults[i].prio;
+        c->absorber = defaults[i].absorber;
+        c->visible = defaults[i].visible;
+        c->right_align = defaults[i].right_align;
+        c->inline_art = false;
+    }
+
+    /* Qt CatalogueTrackTable drop order: date, album, rating, position, duration, cover, artist, title. */
+    static const char *const drop_keys[8] = {
+        "date", "album", "rating", "position", "duration", "cover", "artist", "title"
+    };
+    tbl->drop_order_count = 8;
+    for (int i = 0; i < 8; ++i) {
         ccopy(tbl->drop_order[i], sizeof(tbl->drop_order[i]), drop_keys[i]);
     }
 }

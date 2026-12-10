@@ -5123,7 +5123,8 @@ void MainWindow::fetchExtensionTrackThumbnail(const Track &track, std::function<
     if (sha256.size() == 64 && m_artworkCache) {
         const QPointer<MainWindow> guard(this);
         m_core->post([guard, extId, connId, artRef, sha256, done = std::move(done)](AppCore &core) mutable {
-            const auto key = core.extensionHost()->trackThumbnailCacheKey(extId, connId, artRef, sha256);
+            const auto key = core.extensionHost()->trackThumbnailCacheKey(
+                extId, connId, artRef, sha256, ExtensionArtwork::playbackSize);
             if (!guard) return;
             if (key) {
                 QMetaObject::invokeMethod(guard, [guard, extId, connId, artRef, sha256, key = *key,
@@ -5157,7 +5158,7 @@ void MainWindow::fetchExtensionTrackThumbnail(const Track &track, std::function<
                         }
                         done(std::move(image));
                     }, Qt::QueuedConnection);
-                }, sha256);
+                }, sha256, ExtensionArtwork::playbackSize);
         });
         return;
     }
@@ -5209,7 +5210,7 @@ void MainWindow::requestExtensionTrackThumbnailFromHost(const QString &extId, co
                     }
                     done(std::move(image));
                 }, Qt::QueuedConnection);
-            }, sha256);
+            }, sha256, ExtensionArtwork::playbackSize);
     });
 }
 

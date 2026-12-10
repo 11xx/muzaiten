@@ -75,6 +75,9 @@ typedef struct mzt_col_solved {
 /* Initializes canonical default Library TrackTable columns. */
 void mzt_col_table_init_tracks(mzt_col_table *tbl);
 
+/* Initializes Qt-HEAD 8-column responsive CatalogueTrackTable columns. */
+void mzt_col_table_init_ext_tracks(mzt_col_table *tbl);
+
 /* Looks up a column index by key (e.g. "title", "cover", "rating") or kind. */
 int mzt_col_table_find_key(const mzt_col_table *tbl, const char *key);
 int mzt_col_table_find_kind(const mzt_col_table *tbl, mzt_col_kind kind);

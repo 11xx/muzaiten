@@ -767,6 +767,7 @@ private slots:
     void slice2ParityCore();
     void extensionStatusJsonSerializesDestinations();
     void extensionVaultPolicyAndSignIn();
+    void uncachedExtensionArtworkResolve();
     void slice5DialogsAndScrobblers();
 };
 
@@ -3593,6 +3594,286 @@ void RuntimeIpcV2Test::slice5DialogsAndScrobblers()
     QVERIFY(shutdownRep.value(QStringLiteral("clean")).toBool());
     admin.close();
     subscriber.close();
+}
+
+void RuntimeIpcV2Test::uncachedExtensionArtworkResolve()
+{
+    RuntimeFixture fx;
+    QVERIFY2(fx.seed(), "Failed to seed isolated synthetic profile");
+
+    const QString extId = QStringLiteral("fixture.ipc.artwork");
+    const QDir manifestDir(QDir(fx.stateRoot).filePath(QStringLiteral("data/extensions")));
+    QVERIFY(QDir().mkpath(manifestDir.path()));
+    const QString helperPath = QDir(fx.tempDir.path()).filePath(QStringLiteral("ipc_artwork_helper.py"));
+    const QString fetchLogPath = QDir(fx.tempDir.path()).filePath(QStringLiteral("resource_fetch.log"));
+    {
+        QFile py(helperPath);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QString script = QStringLiteral(R"PY(#!/usr/bin/python3
+import hashlib, json, os, pathlib, struct, sys, zlib
+
+LOG_PATH = pathlib.Path(%1)
+
+def make_png(w, h, r, g, b):
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    rows = b"".join(b"\x00" + bytes([r, g, b, 255]) * w for _ in range(h))
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+def send(kind, **body):
+    print(json.dumps(dict(v=1, type=kind, **body)), flush=True)
+
+context = {}
+next_id = 0
+pending = {}
+staged = {}
+
+def req(tag, method, params):
+    global next_id
+    next_id += 1
+    pending[next_id] = tag
+    send("request", id=next_id, method=method, params=params, deadline_ms=4000)
+
+def reply(rid, **result):
+    send("reply", id=rid, result=result)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind = msg["type"]
+    method = msg.get("method")
+    if kind == "hello":
+        send("hello", protocol_version=1,
+             extension={"id": "fixture.ipc.artwork", "version": "1.0.0"},
+             capabilities=msg["granted"])
+        req("connect", "connections.open", {"account": "acct-art", "name": "Artwork Fixture"})
+    elif kind == "reply":
+        tag = pending.pop(msg["id"], None)
+        data = msg.get("result", {})
+        if tag == "connect" and "connection" in data:
+            context = {"connection": data["connection"], "generation": data["generation"]}
+            for cap in ("catalogue", "resource.fetch"):
+                send("notify", name="status", data=dict(context, capability=cap, state="ready"))
+    elif kind == "request":
+        params = msg.get("params") or {}
+        if method == "catalogue.page":
+            items = [
+                {
+                    "ref": {"service": "artsvc", "item": "recording", "key": "trk-cat-1"},
+                    "subject_kind": "recording",
+                    "scope": "public",
+                    "artwork": {"ref": "art-cat-1", "w": 64, "h": 64},
+                    "fields": {"title": "Catalogue Track One", "duration_ms": 180000},
+                    "listing": {"service": "artsvc", "item": "recording", "key": "trk-cat-1",
+                                "scope": "public", "playable": True},
+                },
+                {
+                    "ref": {"service": "artsvc", "item": "recording", "key": "trk-thumb-2"},
+                    "subject_kind": "recording",
+                    "scope": "public",
+                    "artwork": {"ref": "art-thumb-2", "w": 64, "h": 64},
+                    "fields": {"title": "Uncached Thumb Track", "duration_ms": 210000},
+                    "listing": {"service": "artsvc", "item": "recording", "key": "trk-thumb-2",
+                                "scope": "public", "playable": True},
+                },
+            ]
+            reply(msg["id"], **context, items=items, next=None, total_count=2)
+        elif method == "resource.fetch":
+            ticket = params.get("ticket", "")
+            ref = params.get("ref", "")
+            cache_dir = pathlib.Path(os.environ["MUZAITEN_EXTENSION_CACHE_DIR"])
+            rel = f"staged/{ticket}.png"
+            full = cache_dir / rel
+            full.parent.mkdir(parents=True, exist_ok=True)
+            color = (40, 140, 220) if ref == "art-cat-1" else (210, 90, 50)
+            png = make_png(64, 64, *color)
+            full.write_bytes(png)
+            staged[ticket] = full
+            with LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(f"fetch:{ref}\n")
+            reply(msg["id"], **context, ticket=ticket, path=rel, mime="image/png",
+                  size=len(png), sha256=hashlib.sha256(png).hexdigest())
+        elif method == "resource.consumed":
+            ticket = params.get("ticket", "")
+            p = staged.pop(ticket, None)
+            if p is not None:
+                p.unlink(missing_ok=True)
+            with LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(f"consumed:{ticket}\n")
+            reply(msg["id"], **context, ticket=ticket, released=True)
+        elif method == "shutdown":
+            reply(msg["id"])
+            break
+        else:
+            send("reply", id=msg["id"], error=dict(context, code="unsupported"))
+)PY").arg(QString::fromUtf8(QJsonDocument(QJsonArray{fetchLogPath}).toJson(QJsonDocument::Compact)).mid(1).chopped(1));
+        const QByteArray bytes = script.toUtf8();
+        QCOMPARE(py.write(bytes), bytes.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(helperPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    }
+    {
+        const QJsonObject manifest{
+            {QStringLiteral("manifest_version"), 1},
+            {QStringLiteral("id"), extId},
+            {QStringLiteral("name"), QStringLiteral("Fixture IPC Artwork")},
+            {QStringLiteral("version"), QStringLiteral("1.0.0")},
+            {QStringLiteral("executable"), helperPath},
+            {QStringLiteral("protocol_versions"), QJsonArray{1}},
+            {QStringLiteral("capabilities"), QJsonArray{
+                QStringLiteral("connections"),
+                QStringLiteral("catalogue"),
+                QStringLiteral("resource.fetch"),
+            }},
+            {QStringLiteral("services"), QJsonArray{QStringLiteral("artsvc")}},
+            {QStringLiteral("service_items"), QJsonObject{
+                {QStringLiteral("recording"), QJsonObject{
+                    {QStringLiteral("service"), QStringLiteral("artsvc")},
+                    {QStringLiteral("item"), QStringLiteral("recording")},
+                    {QStringLiteral("playable"), true},
+                }},
+            }},
+            {QStringLiteral("destinations"), QJsonArray{QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("home")},
+                {QStringLiteral("label"), QStringLiteral("Home")},
+            }}},
+        };
+        QFile mf(manifestDir.filePath(extId + QStringLiteral(".extension.json")));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(manifest).toJson();
+        QCOMPARE(mf.write(bytes), bytes.size());
+    }
+
+    QVERIFY2(fx.start(), "Failed to start isolated muzaiten-runtime");
+
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(admin.request(QStringLiteral("hello"), {
+        {QStringLiteral("client_id"), QStringLiteral("art-admin")},
+        {QStringLiteral("access_tier"), QStringLiteral("admin")},
+    }).value(QStringLiteral("ok")).toBool());
+
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(QStringLiteral("extensions-status")).value(QStringLiteral("storage_ready")).toBool();
+    }, 10000));
+    const QJsonObject enRep = admin.request(QStringLiteral("extensions-enable"), {
+        {QStringLiteral("id"), extId},
+    });
+    QVERIFY2(enRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(enRep).toJson(QJsonDocument::Compact)));
+    QVERIFY2(admin.request(QStringLiteral("extensions-connect"), {
+        {QStringLiteral("id"), extId},
+    }).value(QStringLiteral("ok")).toBool(), "extensions-connect failed");
+
+    QVERIFY2(QTest::qWaitFor([&] {
+        const QJsonObject st = admin.request(QStringLiteral("extensions-status"), {{QStringLiteral("id"), extId}});
+        const QJsonArray exts = st.value(QStringLiteral("extensions")).toArray();
+        if (exts.isEmpty()) return false;
+        const QJsonObject e = exts.first().toObject();
+        return e.value(QStringLiteral("state")).toString() == QLatin1String("ready");
+    }, 10000), "Fixture artwork extension did not reach ready state");
+
+    const QJsonObject openRep = admin.request(QStringLiteral("extension-catalogue-open"), {
+        {QStringLiteral("extension_id"), extId},
+        {QStringLiteral("destination"), QStringLiteral("home")},
+    });
+    QVERIFY2(openRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(openRep).toJson(QJsonDocument::Compact)));
+    const QString routeId = openRep.value(QStringLiteral("route_id")).toString();
+    QVERIFY(!routeId.isEmpty());
+
+    const QJsonObject browseRep = admin.request(QStringLiteral("extension-catalogue-browse"), {
+        {QStringLiteral("route_id"), routeId},
+        {QStringLiteral("destination"), QStringLiteral("home")},
+    });
+    QVERIFY2(browseRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(browseRep).toJson(QJsonDocument::Compact)));
+    const QString connId = browseRep.value(QStringLiteral("session")).toObject()
+        .value(QStringLiteral("connection_id")).toString();
+    QVERIFY(!connId.isEmpty());
+    const QJsonArray items = browseRep.value(QStringLiteral("items")).toArray();
+    QCOMPARE(items.size(), 2);
+    const QJsonObject art0 = items.at(0).toObject().value(QStringLiteral("artwork")).toObject();
+    const QString artHandle0 = art0.value(QStringLiteral("handle")).toString();
+    const QString artRef0 = art0.value(QStringLiteral("ref")).toString();
+    QVERIFY(!artHandle0.isEmpty());
+    QCOMPARE(artRef0, QStringLiteral("art-cat-1"));
+
+    // 1. Catalogue artwork path (route_id + artwork_handle): size 160 -> Header (96x96).
+    const QJsonObject catHeaderRep = admin.request(QStringLiteral("artwork-resolve"), {
+        {QStringLiteral("source"), QStringLiteral("extension")},
+        {QStringLiteral("route_id"), routeId},
+        {QStringLiteral("artwork_handle"), artHandle0},
+        {QStringLiteral("size"), 160},
+        {QStringLiteral("delivery"), QStringLiteral("path")},
+    }, 10000);
+    QVERIFY2(catHeaderRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(catHeaderRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(catHeaderRep.value(QStringLiteral("hit")).toBool(), true);
+    QCOMPARE(catHeaderRep.value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
+    QCOMPARE(catHeaderRep.value(QStringLiteral("width")).toInt(), 96);
+    QCOMPARE(catHeaderRep.value(QStringLiteral("height")).toInt(), 96);
+    const QString headerPngPath = catHeaderRep.value(QStringLiteral("path")).toString();
+    QVERIFY(QFileInfo::exists(headerPngPath));
+    {
+        QFile f(headerPngPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.read(8), QByteArray("\x89PNG\r\n\x1a\n", 8));
+    }
+
+    // 2. Catalogue artwork path at size 512 -> Detail (192x192).
+    const QJsonObject catDetailRep = admin.request(QStringLiteral("artwork-resolve"), {
+        {QStringLiteral("source"), QStringLiteral("extension")},
+        {QStringLiteral("route_id"), routeId},
+        {QStringLiteral("artwork_handle"), artHandle0},
+        {QStringLiteral("size"), 512},
+        {QStringLiteral("delivery"), QStringLiteral("path")},
+    }, 10000);
+    QVERIFY2(catDetailRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(catDetailRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(catDetailRep.value(QStringLiteral("hit")).toBool(), true);
+    QCOMPARE(catDetailRep.value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
+    QCOMPARE(catDetailRep.value(QStringLiteral("width")).toInt(), 192);
+    QCOMPARE(catDetailRep.value(QStringLiteral("height")).toInt(), 192);
+    QVERIFY(QFileInfo::exists(catDetailRep.value(QStringLiteral("path")).toString()));
+
+    // 3. Uncached track thumbnail path (NO route_id / artwork_handle): goes through
+    //    ExtensionHost::requestTrackThumbnailDetailed -> pumpPendingTrackThumbnails ->
+    //    ArtworkKind::TrackThumbnail -> helper resource.fetch (size 48 -> Row 32x32).
+    const QJsonObject thumbRep = admin.request(QStringLiteral("artwork-resolve"), {
+        {QStringLiteral("source"), QStringLiteral("extension")},
+        {QStringLiteral("extension_id"), extId},
+        {QStringLiteral("connection_id"), connId},
+        {QStringLiteral("artwork_ref"), QStringLiteral("art-thumb-2")},
+        {QStringLiteral("size"), 48},
+        {QStringLiteral("delivery"), QStringLiteral("path")},
+    }, 10000);
+    QVERIFY2(thumbRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(thumbRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(thumbRep.value(QStringLiteral("hit")).toBool(), true);
+    QCOMPARE(thumbRep.value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
+    QCOMPARE(thumbRep.value(QStringLiteral("width")).toInt(), 32);
+    QCOMPARE(thumbRep.value(QStringLiteral("height")).toInt(), 32);
+    const QString thumbPngPath = thumbRep.value(QStringLiteral("path")).toString();
+    QVERIFY(QFileInfo::exists(thumbPngPath));
+    {
+        QFile f(thumbPngPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.read(8), QByteArray("\x89PNG\r\n\x1a\n", 8));
+    }
+
+    // 4. Verify the helper actually received resource.fetch and resource.consumed for BOTH refs.
+    QFile logFile(fetchLogPath);
+    QVERIFY(logFile.open(QIODevice::ReadOnly));
+    const QString logText = QString::fromUtf8(logFile.readAll());
+    QVERIFY2(logText.contains(QStringLiteral("fetch:art-cat-1")), qPrintable(logText));
+    QVERIFY2(logText.contains(QStringLiteral("fetch:art-thumb-2")), qPrintable(logText));
+    QVERIFY2(logText.contains(QStringLiteral("consumed:")), qPrintable(logText));
+
+    const QJsonObject shutdownRep = admin.request(QStringLiteral("runtime-shutdown"), {{QStringLiteral("wait"), true}});
+    QVERIFY(shutdownRep.value(QStringLiteral("ok")).toBool());
+    QVERIFY(shutdownRep.value(QStringLiteral("clean")).toBool());
+    admin.close();
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)

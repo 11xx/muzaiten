@@ -103,6 +103,10 @@ private:
         QString connectionId;
         QString artworkRef;
         QString sha256;
+        QUuid routeId;
+        QUuid artworkHandle;
+        quint64 catalogueSerial = 0;
+        bool catalogueDetail = false;
         ExtensionArtwork::Size size = ExtensionArtwork::Size::Header;
         QString negativeCacheKey;
         QString delivery;
@@ -162,6 +166,10 @@ private:
     void rememberLocalArtworkMiss(const QString &key);
     void rememberExtensionArtworkMiss(const QString &key);
     void publishArtworkUpdatedEvent(const QString &cacheKey, const QString &path, bool invalidated);
+    void resolveExtensionArtworkViaCatalogueOrHelper(PendingExtensionArtworkRequest req);
+    void pumpQueuedCatalogueArtwork();
+    void onCatalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
+    void failCatalogueArtworkForRoute(const QUuid &routeId);
     void resolveExtensionArtworkViaHelper(PendingExtensionArtworkRequest req);
     void onArtworkPngReady(const QString &token, const QString &cacheKey, int width, int height,
                            const QByteArray &png, quint64 generation);
@@ -347,6 +355,8 @@ private:
     quint64 m_nextArtworkToken = 1;
     QHash<QString, PendingArtworkRequest> m_pendingArtwork;
     QHash<quint64, PendingExtensionArtworkRequest> m_pendingExtensionArtwork;
+    QHash<quint64, PendingExtensionArtworkRequest> m_activeCatalogueArtwork;
+    QVector<PendingExtensionArtworkRequest> m_queuedCatalogueArtwork;
     QUuid m_artworkRouteId = QUuid::createUuid();
     std::optional<ArtworkCacheUsage> m_lastArtworkUsage;
     QVector<IpcServer::Reply> m_pendingArtworkUsageReplies;

@@ -461,7 +461,7 @@ std::pair<int, int> computeCollectionSlice(int total, int offset, int limit) noe
 ExtensionArtwork::Size extensionArtworkSizeForPixels(int requestedPx) noexcept
 {
     if (requestedPx <= 48) return ExtensionArtwork::Size::Row;
-    if (requestedPx <= 128) return ExtensionArtwork::Size::Header;
+    if (requestedPx <= 160) return ExtensionArtwork::Size::Header;
     return ExtensionArtwork::Size::Detail;
 }
 
@@ -1852,6 +1852,7 @@ void RuntimeIpcV2::wireSignals()
     }
     if (m_core.m_extensions != nullptr) {
         connect(m_core.m_extensions, &ExtensionHost::catalogueUpdated, this, &RuntimeIpcV2::onCatalogueUpdated);
+        connect(m_core.m_extensions, &ExtensionHost::catalogueArtworkUpdated, this, &RuntimeIpcV2::onCatalogueArtworkUpdated);
         connect(m_core.m_extensions, &ExtensionHost::extensionsChanged, this, [this] {
             publishDomainEvent(QStringLiteral("extensions"), {QStringLiteral("extensions")});
         });
@@ -2097,6 +2098,8 @@ void RuntimeIpcV2::beginShutdown(std::function<void()> done)
     m_pendingSearchQueries.clear();
     m_pendingArtwork.clear();
     m_pendingExtensionArtwork.clear();
+    m_activeCatalogueArtwork.clear();
+    m_queuedCatalogueArtwork.clear();
     m_pendingArtworkUsageReplies.clear();
 
     struct Drain {
@@ -3962,6 +3965,89 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
     }
 
     if (source == QLatin1String("extension")) {
+        const QUuid routeId = QUuid::fromString(args.value(QStringLiteral("route_id")).toString());
+        const QUuid artworkHandle = QUuid::fromString(args.value(QStringLiteral("artwork_handle")).toString());
+        const bool hasExplicitDetail = args.contains(QStringLiteral("detail"));
+        const bool explicitDetail = args.value(QStringLiteral("detail")).toBool(false);
+        const quint64 explicitSerial = args.contains(QStringLiteral("serial"))
+            ? static_cast<quint64>(std::max<qint64>(0, args.value(QStringLiteral("serial")).toInteger(0)))
+            : 0;
+
+        QUuid matchedRouteId;
+        QUuid matchedHandle;
+        quint64 matchedSerial = 0;
+        bool matchedDetail = false;
+        std::optional<ExtensionArtwork::CacheKey> routeCacheKey;
+
+        if (!routeId.isNull() && !artworkHandle.isNull()) {
+            const auto routeIt = m_catalogueRoutes.constFind(routeId);
+            if (routeIt != m_catalogueRoutes.cend()) {
+                const auto searchResult = [&](const ExtensionCatalogue::Result &res, bool detailSide)
+                    -> const ExtensionCatalogue::Artwork * {
+                    if (detailSide) {
+                        if (const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&res.content);
+                            rootItem && rootItem->artwork && rootItem->artwork->handle == artworkHandle) {
+                            return &*rootItem->artwork;
+                        }
+                        for (const auto &it : res.detailItems) {
+                            if (it.artwork && it.artwork->handle == artworkHandle) return &*it.artwork;
+                        }
+                    } else if (const auto *page = std::get_if<ExtensionCatalogue::Page>(&res.content)) {
+                        for (const auto &it : page->items) {
+                            if (it.artwork && it.artwork->handle == artworkHandle) return &*it.artwork;
+                        }
+                    }
+                    return nullptr;
+                };
+                const ExtensionCatalogue::Artwork *found = nullptr;
+                if (hasExplicitDetail) {
+                    if (explicitDetail && routeIt->lastDetailResult) {
+                        found = searchResult(*routeIt->lastDetailResult, true);
+                        if (found) {
+                            matchedDetail = true;
+                            matchedSerial = explicitSerial > 0 ? explicitSerial : routeIt->lastDetailSerial;
+                        }
+                    } else if (!explicitDetail && routeIt->lastPageResult) {
+                        found = searchResult(*routeIt->lastPageResult, false);
+                        if (found) {
+                            matchedDetail = false;
+                            matchedSerial = explicitSerial > 0 ? explicitSerial : routeIt->lastPageSerial;
+                        }
+                    }
+                } else {
+                    if (routeIt->lastDetailResult) {
+                        found = searchResult(*routeIt->lastDetailResult, true);
+                        if (found) {
+                            matchedDetail = true;
+                            matchedSerial = explicitSerial > 0 ? explicitSerial : routeIt->lastDetailSerial;
+                        }
+                    }
+                    if (!found && routeIt->lastPageResult) {
+                        found = searchResult(*routeIt->lastPageResult, false);
+                        if (found) {
+                            matchedDetail = false;
+                            matchedSerial = explicitSerial > 0 ? explicitSerial : routeIt->lastPageSerial;
+                        }
+                    }
+                }
+                if (found && matchedSerial > 0) {
+                    matchedRouteId = routeId;
+                    matchedHandle = artworkHandle;
+                    if (extensionId.isEmpty()) extensionId = routeIt->extensionId;
+                    if (connectionId.isEmpty() && routeIt->lastSession) {
+                        connectionId = routeIt->lastSession->connection.id;
+                    }
+                    if (artworkRef.isEmpty()) artworkRef = found->ref;
+                    if (sha256.isEmpty() && found->sha256) {
+                        sha256 = QString::fromLatin1(found->sha256->toHex());
+                    }
+                    if (routeIt->lastSession) {
+                        routeCacheKey = ExtensionArtwork::cacheKey(*routeIt->lastSession, *found, extSize);
+                    }
+                }
+            }
+        }
+
         if (extensionId.isEmpty() || artworkRef.isEmpty()) {
             return buildArtworkReply(false, {}, 0, 0, {}, delivery, false, {}, QStringLiteral("definitive_missing"));
         }
@@ -3980,19 +4066,25 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         PendingExtensionArtworkRequest req{
-            extensionId, connectionId, artworkRef, sha256, extSize, negKey,
+            extensionId, connectionId, artworkRef, sha256,
+            matchedRouteId, matchedHandle, matchedSerial, matchedDetail,
+            extSize, negKey,
             delivery, forceCheck, isCurrentTrack, currentIdentity, std::move(reply),
         };
         if (!forceCheck) {
-            if (const auto key = m_core.m_extensions->trackThumbnailCacheKey(
-                    extensionId, connectionId, artworkRef, sha256, extSize)) {
+            std::optional<ExtensionArtwork::CacheKey> cacheKey = routeCacheKey;
+            if (!cacheKey) {
+                cacheKey = m_core.m_extensions->trackThumbnailCacheKey(
+                    extensionId, connectionId, artworkRef, sha256, extSize);
+            }
+            if (cacheKey) {
                 const quint64 token = m_nextArtworkToken++;
                 m_pendingExtensionArtwork.insert(token, std::move(req));
-                ensureArtworkCache()->lookupExtensionRenditionPng(m_artworkRouteId, token, *key);
+                ensureArtworkCache()->lookupExtensionRenditionPng(m_artworkRouteId, token, *cacheKey);
                 return {};
             }
         }
-        resolveExtensionArtworkViaHelper(std::move(req));
+        resolveExtensionArtworkViaCatalogueOrHelper(std::move(req));
         return {};
     }
 
@@ -4076,7 +4168,138 @@ void RuntimeIpcV2::onExtensionRenditionPngReady(QUuid route, quint64 token, cons
         }
         return;
     }
+    resolveExtensionArtworkViaCatalogueOrHelper(std::move(req));
+}
+
+void RuntimeIpcV2::resolveExtensionArtworkViaCatalogueOrHelper(PendingExtensionArtworkRequest req)
+{
+    if (!m_shuttingDown && m_core.m_extensions != nullptr
+        && !req.routeId.isNull() && !req.artworkHandle.isNull()
+        && req.catalogueSerial > 0
+        && m_catalogueRoutes.contains(req.routeId)
+        && m_core.m_extensions->hasCatalogueRoute(req.routeId)) {
+        m_queuedCatalogueArtwork.push_back(std::move(req));
+        pumpQueuedCatalogueArtwork();
+        return;
+    }
     resolveExtensionArtworkViaHelper(std::move(req));
+}
+
+void RuntimeIpcV2::pumpQueuedCatalogueArtwork()
+{
+    if (m_shuttingDown || m_core.m_extensions == nullptr) return;
+    while (!m_queuedCatalogueArtwork.isEmpty()
+           && m_activeCatalogueArtwork.size() < ExtensionArtwork::maxPending) {
+        PendingExtensionArtworkRequest req = std::move(m_queuedCatalogueArtwork.front());
+        m_queuedCatalogueArtwork.removeFirst();
+        if (req.routeId.isNull() || req.artworkHandle.isNull()
+            || !m_catalogueRoutes.contains(req.routeId)
+            || !m_core.m_extensions->hasCatalogueRoute(req.routeId)) {
+            req.routeId = {};
+            req.artworkHandle = {};
+            resolveExtensionArtworkViaHelper(std::move(req));
+            continue;
+        }
+        const quint64 token = m_nextArtworkToken++;
+        ExtensionArtwork::RouteRequest routeReq{
+            req.routeId,
+            req.artworkHandle,
+            req.catalogueSerial,
+            token,
+            req.catalogueDetail,
+            req.size,
+            std::nullopt,
+        };
+        m_activeCatalogueArtwork.insert(token, std::move(req));
+        m_core.m_extensions->requestCatalogueArtwork(std::move(routeReq));
+    }
+}
+
+void RuntimeIpcV2::failCatalogueArtworkForRoute(const QUuid &routeId)
+{
+    if (routeId.isNull()) return;
+    QVector<PendingExtensionArtworkRequest> remaining;
+    remaining.reserve(m_queuedCatalogueArtwork.size());
+    for (auto &req : m_queuedCatalogueArtwork) {
+        if (req.routeId == routeId) {
+            if (req.reply) {
+                req.reply(buildArtworkReply(false, {}, 0, 0, {}, req.delivery, false, {},
+                                            QStringLiteral("transient_missing")));
+            }
+        } else {
+            remaining.push_back(std::move(req));
+        }
+    }
+    m_queuedCatalogueArtwork = std::move(remaining);
+
+    for (auto it = m_activeCatalogueArtwork.begin(); it != m_activeCatalogueArtwork.end(); ) {
+        if (it.value().routeId == routeId) {
+            auto req = std::move(it.value());
+            it = m_activeCatalogueArtwork.erase(it);
+            if (req.reply) {
+                req.reply(buildArtworkReply(false, {}, 0, 0, {}, req.delivery, false, {},
+                                            QStringLiteral("transient_missing")));
+            }
+        } else {
+            ++it;
+        }
+    }
+    if (!m_queuedCatalogueArtwork.isEmpty()) {
+        QTimer::singleShot(0, this, &RuntimeIpcV2::pumpQueuedCatalogueArtwork);
+    }
+}
+
+void RuntimeIpcV2::onCatalogueArtworkUpdated(ExtensionArtwork::RouteImage update)
+{
+    if (update.token == 0) {
+        failCatalogueArtworkForRoute(update.route);
+        return;
+    }
+    auto it = m_activeCatalogueArtwork.find(update.token);
+    if (it == m_activeCatalogueArtwork.end()) return;
+    auto req = std::move(it.value());
+    m_activeCatalogueArtwork.erase(it);
+    if (!m_queuedCatalogueArtwork.isEmpty()) {
+        QTimer::singleShot(0, this, &RuntimeIpcV2::pumpQueuedCatalogueArtwork);
+    }
+    if (m_shuttingDown || !req.reply) return;
+
+    const int side = static_cast<int>(req.size);
+    if (update.rgba.isEmpty() || update.rgba.size() != side * side * 4) {
+        req.routeId = {};
+        req.artworkHandle = {};
+        resolveExtensionArtworkViaHelper(std::move(req));
+        return;
+    }
+
+    const QByteArray png = ArtworkCodec::encodePng(
+        ArtworkImage{side, side, ArtworkImage::Format::Rgba8888, update.rgba});
+    if (png.isEmpty()) {
+        req.reply(buildArtworkReply(false, {}, 0, 0, {}, req.delivery, false, {},
+                                    QStringLiteral("transient_missing")));
+        return;
+    }
+    m_extensionArtworkMisses.remove(req.negativeCacheKey);
+    if (update.admission) {
+        ensureArtworkCache()->storeExtensionRenditionRgba(*update.admission, side, update.rgba);
+    }
+    const QString key = update.admission
+        ? (QStringLiteral("extension_1_") + update.admission->digest)
+        : (QStringLiteral("ext_") + hashHexShort(
+               req.extensionId + QLatin1Char('|') + req.connectionId + QLatin1Char('|')
+               + req.artworkRef + QLatin1Char('|') + req.sha256 + QLatin1Char('|')
+               + QString::number(side)));
+    bool newlyMaterialized = false;
+    QString materializedPath;
+    const QJsonObject payload = buildArtworkReply(
+        true, key, side, side, png, req.delivery,
+        req.isCurrentTrack, req.currentTrackIdentity,
+        QStringLiteral("definitive_missing"), req.forceCheck,
+        &newlyMaterialized, &materializedPath);
+    req.reply(payload);
+    if (!payload.contains(QStringLiteral("error"))) {
+        publishArtworkUpdatedEvent(key, materializedPath, /*invalidated=*/false);
+    }
 }
 
 void RuntimeIpcV2::resolveExtensionArtworkViaHelper(PendingExtensionArtworkRequest req)
@@ -8372,6 +8595,7 @@ void RuntimeIpcV2::onClientDisconnected(quint64 clientId)
         if (it.value().clientId == clientId) toClose.push_back(it.key());
     }
     for (const QUuid &routeId : toClose) {
+        failCatalogueArtworkForRoute(routeId);
         m_catalogueRoutes.remove(routeId);
         m_closedCatalogueErrors.remove(routeId);
         if (m_core.m_extensions != nullptr) {
@@ -8383,6 +8607,9 @@ void RuntimeIpcV2::onClientDisconnected(quint64 clientId)
 void RuntimeIpcV2::closeAllCatalogueRoutes()
 {
     const auto routes = m_catalogueRoutes.keys();
+    for (const QUuid &routeId : routes) {
+        failCatalogueArtworkForRoute(routeId);
+    }
     m_catalogueRoutes.clear();
     m_closedCatalogueErrors.clear();
     if (m_core.m_extensions != nullptr) {
@@ -8690,6 +8917,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueClose(const QJsonObject &args)
         }
         m_core.m_extensions->closeCatalogueDetail(routeId);
     } else {
+        failCatalogueArtworkForRoute(routeId);
         m_catalogueRoutes.remove(routeId);
         m_closedCatalogueErrors.remove(routeId);
         m_core.m_extensions->closeCatalogueRoute(routeId);

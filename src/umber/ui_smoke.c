@@ -6,11 +6,16 @@
 #include <umber/autopsy.h>
 #endif
 
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 typedef struct snap_buf {
     char *dst;
@@ -185,6 +190,127 @@ static void send_mouse_move_ev(mzt_ui *ui, mzt_ipc *ipc, float x, float y, SDL_M
     ev.motion.y = y;
     ev.motion.state = state;
     (void)mzt_ui_handle_event(ui, &ev, ipc, NULL);
+}
+
+static void send_wheel_ev(mzt_ui *ui, mzt_ipc *ipc, float x, float y, float wx, float wy) {
+    SDL_Event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_EVENT_MOUSE_WHEEL;
+    ev.wheel.mouse_x = x;
+    ev.wheel.mouse_y = y;
+    ev.wheel.x = wx;
+    ev.wheel.y = wy;
+    (void)mzt_ui_handle_event(ui, &ev, ipc, NULL);
+}
+
+static size_t smoke_peer_drain(int fd, mzt_ipc *ipc, char *out, size_t cap) {
+    size_t len = 0U;
+    if (out != NULL && cap > 0U) out[0] = '\0';
+    for (int iter = 0; iter < 8; ++iter) {
+        if (ipc != NULL) (void)mzt_ipc_poll(ipc, 0);
+        char tmp[4096];
+        ssize_t n = read(fd, tmp, sizeof(tmp));
+        if (n > 0) {
+            if (out != NULL && cap > 1U && len + 1U < cap) {
+                size_t avail = cap - 1U - len;
+                size_t cp = (size_t)n < avail ? (size_t)n : avail;
+                memcpy(out + len, tmp, cp);
+                len += cp;
+                out[len] = '\0';
+            }
+        } else {
+            if (len > 0U || iter >= 1) break;
+            if (ipc != NULL) (void)mzt_ipc_poll(ipc, 0);
+        }
+    }
+    return len;
+}
+
+static size_t smoke_peer_drain_and_ack(int fd, mzt_ipc *ipc, char *out, size_t cap) {
+    size_t total_len = 0U;
+    if (out != NULL && cap > 0U) out[0] = '\0';
+    for (int round = 0; round < 16; ++round) {
+        char chunk[4096];
+        size_t len = smoke_peer_drain(fd, ipc, chunk, sizeof(chunk));
+        if (len == 0U) break;
+        if (out != NULL && cap > 1U && total_len + 1U < cap) {
+            size_t avail = cap - 1U - total_len;
+            size_t cp = len < avail ? len : avail;
+            memcpy(out + total_len, chunk, cp);
+            total_len += cp;
+            out[total_len] = '\0';
+        }
+        int lines = 0;
+        for (size_t i = 0U; i < len; ++i) {
+            if (chunk[i] == '\n') lines++;
+        }
+        for (int i = 0; i < lines; ++i) {
+            static const char ack[] = "{\"ok\":true}\n";
+            (void)write(fd, ack, sizeof(ack) - 1U);
+        }
+        if (ipc != NULL && lines > 0) {
+            for (int i = 0; i < 6; ++i) {
+                if (!mzt_ipc_poll(ipc, 0)) break;
+            }
+        }
+    }
+    return total_len;
+}
+
+static bool smoke_peer_send_and_poll(int fd, mzt_ipc *ipc, const char *json_line) {
+    if (fd < 0 || json_line == NULL) return false;
+    size_t n = strlen(json_line);
+    size_t off = 0U;
+    while (off < n) {
+        ssize_t w = write(fd, json_line + off, n - off);
+        if (w <= 0) return false;
+        off += (size_t)w;
+    }
+    if (n == 0U || json_line[n - 1U] != '\n') {
+        if (write(fd, "\n", 1U) != 1) return false;
+    }
+    if (ipc != NULL) {
+        for (int i = 0; i < 6; ++i) {
+            if (!mzt_ipc_poll(ipc, i == 0 ? 1 : 0)) break;
+        }
+    }
+    return true;
+}
+
+static bool smoke_frame_has_text(const umber_frame *uf,
+                                 uint32_t elem_filter, const char *needle) {
+    if (uf == NULL || needle == NULL) return false;
+    size_t nlen = strlen(needle);
+    for (uint32_t k = 0U; k < uf->count; ++k) {
+        const umber_command *c = &uf->commands[k];
+        if (c->kind != UMBER_TEXT || c->text == NULL || c->length < nlen) continue;
+        if (elem_filter != 0U && c->element != elem_filter) continue;
+        const char *s = c->text;
+        for (size_t i = 0U; i + nlen <= (size_t)c->length; ++i) {
+            if (memcmp(s + i, needle, nlen) == 0) return true;
+        }
+    }
+    return false;
+}
+
+static int smoke_frame_count_text(const umber_frame *uf,
+                                  uint32_t elem_filter, const char *needle) {
+    int count = 0;
+    if (uf == NULL || needle == NULL) return 0;
+    size_t nlen = strlen(needle);
+    for (uint32_t k = 0U; k < uf->count; ++k) {
+        const umber_command *c = &uf->commands[k];
+        if (c->kind != UMBER_TEXT || c->text == NULL || c->length < nlen) continue;
+        if (elem_filter != 0U && c->element != elem_filter) continue;
+        const char *s = c->text;
+        for (size_t i = 0U; i + nlen <= (size_t)c->length; ++i) {
+            if (memcmp(s + i, needle, nlen) == 0) {
+                count++;
+                break;
+            }
+        }
+    }
+    return count;
 }
 
 bool mzt_ui_run_smoke_sheets(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd, int width, int height) {
@@ -3401,6 +3527,617 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         }
     }
 
+    /* 35. Slice B: Extensions artwork handles, Pin #1 multi-select, Pin #6 deliverable playability & card play overlay,
+     *     Pin #3 detail hero primary+overflow & detail-root action dispatch, single non-duplicated breadcrumb,
+     *     unified 1-row Hub Header & customization persistence, horizontal carousels, and 8-column CatalogueTrackTable */
+    {
+        bool sb_ok = true;
+        char sock_path[108];
+        snprintf(sock_path, sizeof(sock_path), "/tmp/mzt-smoke-sb-%ld.sock", (long)getpid());
+        (void)unlink(sock_path);
+        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        int pfd = -1;
+        mzt_ipc *sb_ipc = NULL;
+        char wire_buf[16384];
+
+        if (lfd < 0) {
+            fprintf(stderr, "smoke-layout: slice-b socket failed\n");
+            sb_ok = false;
+        } else {
+            struct sockaddr_un addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sun_family = AF_UNIX;
+            cat_copy(addr.sun_path, sizeof(addr.sun_path), sock_path);
+            if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 2) != 0) {
+                fprintf(stderr, "smoke-layout: slice-b bind/listen failed (%d)\n", errno);
+                sb_ok = false;
+            } else {
+                (void)fcntl(lfd, F_SETFL, O_NONBLOCK);
+                sb_ipc = mzt_ipc_create();
+                if (sb_ipc == NULL || !mzt_ipc_connect(sb_ipc, sock_path)) {
+                    fprintf(stderr, "smoke-layout: slice-b connect failed\n");
+                    sb_ok = false;
+                } else {
+                    for (int tries = 0; tries < 20 && pfd < 0; ++tries) {
+                        pfd = accept(lfd, NULL, NULL);
+                        if (pfd < 0) SDL_Delay(2);
+                    }
+                    if (pfd < 0) {
+                        fprintf(stderr, "smoke-layout: slice-b accept failed\n");
+                        sb_ok = false;
+                    } else {
+                        (void)fcntl(pfd, F_SETFL, O_NONBLOCK);
+                    }
+                }
+            }
+        }
+
+        if (sb_ok) {
+            /* Drain hello/subscribe/status/queue/diagnostics and reply in FIFO order */
+            (void)smoke_peer_drain(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+            (void)smoke_peer_send_and_poll(pfd, sb_ipc,
+                "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":false,\"store_generation\":\"sb1\",\"incarnation\":1}");
+            (void)smoke_peer_send_and_poll(pfd, sb_ipc, "{\"ok\":true,\"subscribed\":true}");
+            (void)smoke_peer_send_and_poll(pfd, sb_ipc,
+                "{\"ok\":true,\"state\":\"Playing\",\"volume\":70,\"current_path\":\"muzaiten-ext:mock-ext/trk-1\"}");
+            (void)smoke_peer_send_and_poll(pfd, sb_ipc, "{\"ok\":true,\"items\":[],\"total\":0}");
+            (void)smoke_peer_send_and_poll(pfd, sb_ipc, "{\"ok\":true}");
+
+            /* Request extensions list + open catalogue route and feed REAL runtime JSON */
+            (void)mzt_ipc_fetch_extensions_list(sb_ipc);
+            (void)smoke_peer_drain(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+            (void)smoke_peer_send_and_poll(pfd, sb_ipc,
+                "{\"ok\":true,\"extensions\":[{\"id\":\"mock-ext\",\"name\":\"Mock Stream\",\"version\":\"1.0\","
+                "\"state\":\"running\",\"enabled\":true,\"connected\":true,\"has_catalogue\":true,"
+                "\"can_invoke_actions\":true,"
+                "\"destinations\":["
+                "{\"id\":\"home\",\"label\":\"Home\",\"kind\":\"home\",\"searchable\":true},"
+                "{\"id\":\"mixes\",\"label\":\"Mixes\",\"kind\":\"feed\",\"searchable\":false},"
+                "{\"id\":\"explore\",\"label\":\"Explore\",\"kind\":\"feed\",\"searchable\":false},"
+                "{\"id\":\"library\",\"label\":\"Library\",\"kind\":\"library\",\"searchable\":false},"
+                "{\"id\":\"playlists\",\"label\":\"Playlists\",\"kind\":\"playlists\",\"searchable\":false},"
+                "{\"id\":\"liked\",\"label\":\"Liked Songs\",\"kind\":\"liked\",\"searchable\":false},"
+                "{\"id\":\"history\",\"label\":\"History\",\"kind\":\"history\",\"searchable\":false}],"
+                "\"actions\":["
+                "{\"id\":\"play-collection\",\"label\":\"Play collection\",\"placement\":\"catalogue\",\"catalogue\":{}},"
+                "{\"id\":\"play-collection-next\",\"label\":\"Play next\",\"placement\":\"catalogue\",\"catalogue\":{}},"
+                "{\"id\":\"enqueue-collection\",\"label\":\"Add to queue\",\"placement\":\"catalogue\",\"catalogue\":{}},"
+                "{\"id\":\"start-radio\",\"label\":\"Start radio\",\"placement\":\"catalogue\",\"catalogue\":{}},"
+                "{\"id\":\"sync-now\",\"label\":\"Sync catalogue\",\"placement\":\"extensions-menu\"}"
+                "]}]}");
+
+            (void)mzt_ipc_ext_catalogue_open(sb_ipc, "mock-ext", "home");
+            (void)smoke_peer_drain(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+            (void)smoke_peer_send_and_poll(pfd, sb_ipc,
+                "{\"ok\":true,\"route_id\":\"route-sliceb-1\",\"extension_id\":\"mock-ext\","
+                "\"destination\":\"home\",\"connection_id\":\"conn-1\"}");
+            (void)smoke_peer_drain(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+
+            /* Build a 2-section browse page with 10 cards in shelf 0 + 6 cards in shelf 1:
+             * item 0: playable="unknown", deliverable=true (Pin #6!) + artwork.handle="hdl-0"
+             * item 1: kind="playlist", playable="unknown", deliverable=false, title="mus.7" (playable collection!)
+             * item 2: kind="artist", playable="unplayable", deliverable=false (NOT playable!)
+             * items 3..15: playable tracks/albums */
+            char page_json[12288];
+            snap_buf pj = {page_json, sizeof(page_json), 0U};
+            sb_append_raw(&pj, "{\"ok\":true,\"route_id\":\"route-sliceb-1\",\"serial\":10,\"destination\":\"home\","
+                               "\"session\":{\"connection_id\":\"conn-1\"},\"items\":[");
+            for (int i = 0; i < 16; ++i) {
+                const char *kind = (i == 1) ? "playlist" : (i == 2 ? "artist" : "track");
+                const char *playable_str = (i == 0 || i == 1) ? "unknown" : (i == 2 ? "unplayable" : "playable");
+                const char *deliv_str = (i == 0 || i >= 3) ? "true" : "false";
+                const char *title = (i == 1) ? "mus.7" : NULL;
+                char tbuf[48];
+                if (title == NULL) { snprintf(tbuf, sizeof(tbuf), "Item %d", i); title = tbuf; }
+                sb_append_fmt(&pj,
+                    "%s{\"kind\":\"%s\",\"title\":\"%s\",\"artist\":\"Studio Artist\","
+                    "\"playable\":\"%s\",\"deliverable\":%s,"
+                    "\"source\":{\"service\":\"mock\",\"item\":\"%s\",\"key\":\"k-%d\"},"
+                    "\"delivering_key\":\"dk-%d\","
+                    "\"artwork\":{\"ref\":\"art-%d\",\"handle\":\"hdl-%d\"}}",
+                    i == 0 ? "" : ",", kind, title, playable_str, deliv_str, kind, i, i, i, i);
+            }
+            sb_append_raw(&pj, "],\"presentation\":{\"components\":["
+                               "{\"kind\":\"grid\",\"title\":\"Listen again\",\"rows\":[0,1,2,3,4,5,6,7,8,9]},"
+                               "{\"kind\":\"grid\",\"title\":\"Quick picks\",\"rows\":[10,11,12,13,14,15]}"
+                               "]}}");
+            (void)smoke_peer_send_and_poll(pfd, sb_ipc, page_json);
+
+            const mzt_ipc_state *sbst = mzt_ipc_get_state(sb_ipc);
+            /* Verify Pin #6 JSON parsing: item 0 playable=="unknown" + deliverable==true => playable==true & artwork_handle=="hdl-0" */
+            bool parse_ok = (sbst->conn == MZT_CONN_CONNECTED) &&
+                            sbst->ext_route_open &&
+                            strcmp(sbst->ext_route_id, "route-sliceb-1") == 0 &&
+                            sbst->ext_item_count == 16U &&
+                            sbst->ext_items[0].deliverable &&
+                            sbst->ext_items[0].playable &&
+                            strcmp(sbst->ext_items[0].artwork_handle, "hdl-0") == 0 &&
+                            !sbst->ext_items[1].deliverable && !sbst->ext_items[1].playable &&
+                            !sbst->ext_items[2].deliverable && !sbst->ext_items[2].playable;
+            if (!parse_ok) {
+                fprintf(stderr, "smoke-layout: slice-b parse_ext_item deliverable/artwork_handle failed\n");
+                sb_ok = false;
+            }
+
+            if (sb_ok) {
+                mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+                mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+                mzt_close_all_popups(ui);
+                mzt_ext_nav_clear(ui);
+                mzt_ext_sel_clear(ui);
+                ui->ext_scroll_y = 0.0;
+                mzt_smooth_cancel(&ui->ext_smooth);
+                ui->ext_subtab = 0;
+                cat_copy(ui->ext_active_dest, sizeof(ui->ext_active_dest), "home");
+                cat_copy(ui->live_ext_opened_id, sizeof(ui->live_ext_opened_id), "mock-ext");
+                cat_copy(ui->live_ext_dest_sent, sizeof(ui->live_ext_dest_sent), "home");
+                ui->live_ext_subtab_sent = 0;
+                ui->live_ext_list_requested = true;
+                mzt_ext_sec_set_scroll_x(ui, 0, 0.0, 0.0);
+
+                sb_ok = mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf) &&
+                        validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "slice-b-browse");
+
+                /* 35a. Unified 1-row Hub Header check */
+                gishur_box b_sh = {0}, b_bk = {0}, b_ti = {0}, b_db = {0}, b_sb = {0}, b_sbtn = {0}, b_ac = {0}, b_mo = {0};
+                bool hdr_ok = mzt_find_box(&ui->last_gframe, ID_EXT_SUBHDR, &b_sh) &&
+                              mzt_find_box(&ui->last_gframe, ID_EXT_BACK, &b_bk) &&
+                              mzt_find_box(&ui->last_gframe, ID_EXT_TITLE, &b_ti) &&
+                              mzt_find_box(&ui->last_gframe, ID_EXT_DEST_BAR, &b_db) &&
+                              mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BOX, &b_sb) &&
+                              mzt_find_box(&ui->last_gframe, ID_EXT_SEARCH_BTN, &b_sbtn) &&
+                              mzt_find_box(&ui->last_gframe, ID_EXT_ACCT_BTN, &b_ac) &&
+                              mzt_find_box(&ui->last_gframe, ID_EXT_MORE_BTN, &b_mo) &&
+                              b_sh.height <= 42.0f &&
+                              fabsf(b_bk.y - b_mo.y) <= 4.0f &&
+                              fabsf(b_db.y - b_sb.y) <= 4.0f &&
+                              !smoke_frame_has_text(&uf, 0U, "\xE2\x80\x94");
+                if (!hdr_ok) {
+                    fprintf(stderr, "smoke-layout: slice-b unified 1-row hub header failed (h=%.1f)\n", (double)b_sh.height);
+                    sb_ok = false;
+                }
+
+                /* 35b. Hub overflow menu + Customize tabs/shelves persistence round-trip */
+                if (sb_ok) {
+                    send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT,
+                                      b_mo.x + b_mo.width * 0.5f, b_mo.y + b_mo.height * 0.5f, 1U);
+                    bool hub_menu_ok = ui->ctx_menu.open && ui->ctx_menu.count >= 4;
+                    bool has_cust_tabs = false, has_cust_shelves = false, has_manage = false;
+                    for (int ci = 0; ci < ui->ctx_menu.count; ++ci) {
+                        if (strcmp(ui->ctx_menu.items[ci].label, "Customize extension tabs...") == 0) has_cust_tabs = true;
+                        if (strcmp(ui->ctx_menu.items[ci].label, "Customize page shelves...") == 0) has_cust_shelves = true;
+                        if (strcmp(ui->ctx_menu.items[ci].label, "Manage extensions...") == 0) has_manage = true;
+                    }
+                    mzt_ctx_menu_close(ui);
+                    /* Hide "mixes" tab & shelf "quick picks", save, clear ONLY in-memory counts (simulating restart), reload, and verify */
+                    mzt_ext_dest_set_hidden(ui, "mock-ext", "mixes", true);
+                    mzt_ext_shelf_set_hidden(ui, "mock-ext", "home", "quick picks", true);
+                    mzt_ext_prefs_save(ui);
+                    for (int pi = 0; pi < ui->ext_tab_pref_count; ++pi) ui->ext_tab_prefs[pi].hidden_count = 0;
+                    for (int pi = 0; pi < ui->ext_shelf_pref_count; ++pi) ui->ext_shelf_prefs[pi].hidden_count = 0;
+                    mzt_ext_prefs_load(ui);
+                    bool prefs_ok = mzt_ext_dest_is_hidden(ui, "mock-ext", "mixes") &&
+                                    mzt_ext_shelf_is_hidden(ui, "mock-ext", "home", "quick picks");
+                    /* Restore defaults for subsequent tests */
+                    mzt_ext_dest_reset(ui, "mock-ext");
+                    mzt_ext_shelves_show_all(ui, "mock-ext", "home");
+                    mzt_ext_prefs_save(ui);
+                    if (!hub_menu_ok || !has_cust_tabs || !has_cust_shelves || !has_manage || !prefs_ok) {
+                        fprintf(stderr, "smoke-layout: slice-b hub menu/prefs failed (m=%d t=%d s=%d mg=%d p=%d)\n",
+                                hub_menu_ok, has_cust_tabs, has_cust_shelves, has_manage, prefs_ok);
+                        sb_ok = false;
+                    }
+                }
+
+                /* 35c. Pin #6 card play overlay hit target (ONLY on playable item 0 & playable collection 1, NOT artist 2!) */
+                if (sb_ok) {
+                    (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
+                    gishur_box play0 = {0}, play1 = {0}, card0 = {0}, card1 = {0}, card2 = {0}, card4 = {0};
+                    bool has_p0 = false, has_p1 = false, has_p2 = false;
+                    bool has_c0 = false, has_c1 = false, has_c2 = false, has_c4 = false;
+                    for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
+                        const mzt_ext_hit *h = &ui->ext_hits[hi];
+                        if (h->kind == MZT_EXT_HIT_CARD_PLAY) {
+                            if (h->index == 0) { has_p0 = true; play0 = h->rect; }
+                            if (h->index == 1) { has_p1 = true; play1 = h->rect; }
+                            if (h->index == 2) { has_p2 = true; }
+                        } else if (h->kind == MZT_EXT_HIT_CARD) {
+                            if (h->index == 0) { has_c0 = true; card0 = h->rect; }
+                            if (h->index == 1) { has_c1 = true; card1 = h->rect; }
+                            if (h->index == 2) { has_c2 = true; card2 = h->rect; }
+                            if (h->index == 4) { has_c4 = true; card4 = h->rect; }
+                        }
+                    }
+                    bool overlay_ok = has_p0 && has_p1 && !has_p2 && has_c0 && has_c1 && has_c2 && has_c4;
+                    if (!overlay_ok) {
+                        fprintf(stderr, "smoke-layout: slice-b card play overlay presence failed (p0=%d p1=%d p2=%d)\n",
+                                has_p0, has_p1, has_p2);
+                        sb_ok = false;
+                    }
+
+                    /* Click play overlay on item 0 -> sends play_now, does NOT navigate into detail */
+                    if (sb_ok) {
+                        (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                        send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT,
+                                          play0.x + play0.width * 0.5f, play0.y + play0.height * 0.5f, 1U);
+                        (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                        bool qp0_ok = (strstr(wire_buf, "\"extension-catalogue-direct-action\"") != NULL) &&
+                                      (strstr(wire_buf, "\"action\":\"play_now\"") != NULL) &&
+                                      (strstr(wire_buf, "\"extension-catalogue-detail\"") == NULL) &&
+                                      (ui->ext_nav_count == 0);
+                        /* Click play overlay on collection item 1 -> sends play-collection, does NOT open detail */
+                        send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT,
+                                          play1.x + play1.width * 0.5f, play1.y + play1.height * 0.5f, 1U);
+                        (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                        bool qp1_ok = (strstr(wire_buf, "\"extension-catalogue-direct-action\"") != NULL) &&
+                                      (strstr(wire_buf, "\"action\":\"play-collection\"") != NULL) &&
+                                      (ui->ext_nav_count == 0);
+                        if (!qp0_ok || !qp1_ok) {
+                            fprintf(stderr, "smoke-layout: slice-b card play overlay click failed (qp0=%d qp1=%d wire=%s)\n",
+                                    qp0_ok, qp1_ok, wire_buf);
+                            sb_ok = false;
+                        }
+                    }
+
+                    /* 35d. Pin #1 Multi-select: single click selects without auto-play; Shift/Ctrl/Ctrl+Shift/Ctrl+A/Right-click */
+                    if (sb_ok) {
+                        SDL_Keymod prev_mod = SDL_GetModState();
+                        mzt_ext_sel_clear(ui);
+                        (void)smoke_peer_drain(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                        /* Single click on card 0 (upper-left away from play overlay) -> selects ONLY, zero IPC play/detail! */
+                        SDL_SetModState(SDL_KMOD_NONE);
+                        send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT, card0.x + 12.0f, card0.y + 12.0f, 1U);
+                        (void)smoke_peer_drain(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                        bool sel_single_ok = (mzt_ext_sel_count(ui) == 1U) && mzt_ext_sel_contains(ui, 0) &&
+                                             (ui->ext_nav_count == 0) && (wire_buf[0] == '\0');
+                        /* Shift-click card 2 -> range {0,1,2} */
+                        SDL_SetModState(SDL_KMOD_LSHIFT);
+                        send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT, card2.x + 12.0f, card2.y + 12.0f, 1U);
+                        bool sel_shift_ok = (mzt_ext_sel_count(ui) == 3U) &&
+                                            mzt_ext_sel_contains(ui, 0) && mzt_ext_sel_contains(ui, 1) && mzt_ext_sel_contains(ui, 2);
+                        /* Ctrl-click card 1 -> toggles off 1 => {0,2} */
+                        SDL_SetModState(SDL_KMOD_LCTRL);
+                        send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT, card1.x + 12.0f, card1.y + 12.0f, 1U);
+                        bool sel_ctrl_ok = (mzt_ext_sel_count(ui) == 2U) &&
+                                           mzt_ext_sel_contains(ui, 0) && !mzt_ext_sel_contains(ui, 1) && mzt_ext_sel_contains(ui, 2);
+                        /* Ctrl+Shift-click card 4 -> unions range {1..4} or {2..4} with existing {0,2} */
+                        SDL_SetModState((SDL_Keymod)(SDL_KMOD_LCTRL | SDL_KMOD_LSHIFT));
+                        send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT, card4.x + 12.0f, card4.y + 12.0f, 1U);
+                        bool sel_cs_ok = (mzt_ext_sel_count(ui) >= 4U) &&
+                                         mzt_ext_sel_contains(ui, 0) && mzt_ext_sel_contains(ui, 2) && mzt_ext_sel_contains(ui, 4);
+                        SDL_SetModState(SDL_KMOD_NONE);
+                        /* Right-click inside selected card 2 preserves multi-selection & dispatches multi-row enqueue! */
+                        bool rclick_ok = mzt_ui_open_context_menu_at(ui, card2.x + 12.0f, card2.y + 12.0f, sbst) &&
+                                         (mzt_ext_sel_count(ui) >= 4U);
+                        int enq_idx = -1;
+                        for (int ci = 0; rclick_ok && ci < ui->ctx_menu.count; ++ci) {
+                            if (strcmp(ui->ctx_menu.items[ci].label, "Add to Queue") == 0) { enq_idx = ci; break; }
+                        }
+                        bool multi_enq_ok = false;
+                        if (rclick_ok && enq_idx >= 0) {
+                            (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                            (void)mzt_ui_invoke_ctx_action(ui, enq_idx, sb_ipc, NULL);
+                            (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                            multi_enq_ok = (strstr(wire_buf, "\"action\":\"enqueue\"") != NULL) &&
+                                           (strstr(wire_buf, "\"rows\":[0,") != NULL);
+                        }
+                        mzt_ctx_menu_close(ui);
+                        /* Ctrl+A selects all 10 items in section 0 */
+                        send_key_ev(ui, sb_ipc, SDLK_A, SDL_KMOD_LCTRL);
+                        bool ctrl_a_ok = (mzt_ext_sel_count(ui) == 10U);
+                        /* Keyboard Down / Shift+Down */
+                        mzt_ext_sel_set_single(ui, 0, 16U);
+                        send_key_ev(ui, sb_ipc, SDLK_DOWN, SDL_KMOD_NONE);
+                        bool kb_down_ok = (mzt_ext_sel_count(ui) == 1U && mzt_ext_sel_focus(ui) == 1);
+                        send_key_ev(ui, sb_ipc, SDLK_DOWN, SDL_KMOD_LSHIFT);
+                        bool kb_sdown_ok = (mzt_ext_sel_count(ui) == 2U && mzt_ext_sel_contains(ui, 1) && mzt_ext_sel_contains(ui, 2));
+                        SDL_SetModState(prev_mod);
+
+                        if (!sel_single_ok || !sel_shift_ok || !sel_ctrl_ok || !sel_cs_ok ||
+                            !rclick_ok || !multi_enq_ok || !ctrl_a_ok || !kb_down_ok || !kb_sdown_ok) {
+                            fprintf(stderr, "smoke-layout: slice-b multi-select failed (s1=%d sh=%d ct=%d cs=%d rc=%d mq=%d ca=%d dn=%d sdn=%d)\n",
+                                    sel_single_ok, sel_shift_ok, sel_ctrl_ok, sel_cs_ok,
+                                    rclick_ok, multi_enq_ok, ctrl_a_ok, kb_down_ok, kb_sdown_ok);
+                            sb_ok = false;
+                        }
+                    }
+
+                    /* 35e. Horizontal carousel scroll on multi-section grid shelf (wheel.x, Shift+wheel.y, and > button) */
+                    if (sb_ok) {
+                        bool car_ok = (ui->ext_carousel_count >= 1) && (mzt_ext_sec_get_max_scroll_x(ui, 0) > 40.0);
+                        gishur_box cz = ui->ext_carousel_count > 0 ? ui->ext_carousels[0].rect : card0;
+                        SDL_Keymod prev_mod = SDL_GetModState();
+                        SDL_SetModState(SDL_KMOD_NONE);
+                        send_wheel_ev(ui, sb_ipc, cz.x + 40.0f, cz.y + 40.0f, 2.0f, 0.0f);
+                        double sx1 = mzt_ext_sec_get_scroll_x(ui, 0);
+                        SDL_SetModState(SDL_KMOD_LSHIFT);
+                        send_wheel_ev(ui, sb_ipc, cz.x + 40.0f, cz.y + 40.0f, 0.0f, -2.0f);
+                        double sx2 = mzt_ext_sec_get_scroll_x(ui, 0);
+                        SDL_SetModState(prev_mod);
+                        /* Hover carousel so > button renders, then click MZT_EXT_HIT_CAROUSEL_NEXT */
+                        ui->mouse_x = cz.x + 60.0f;
+                        ui->mouse_y = cz.y + 40.0f;
+                        (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
+                        gishur_box nxt_b = {0};
+                        bool has_nxt = false;
+                        for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
+                            if (ui->ext_hits[hi].kind == MZT_EXT_HIT_CAROUSEL_NEXT && ui->ext_hits[hi].index == 0) {
+                                has_nxt = true; nxt_b = ui->ext_hits[hi].rect; break;
+                            }
+                        }
+                        if (has_nxt) {
+                            send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT,
+                                              nxt_b.x + nxt_b.width * 0.5f, nxt_b.y + nxt_b.height * 0.5f, 1U);
+                        }
+                        double sx3 = mzt_ext_sec_get_scroll_x(ui, 0);
+                        if (!car_ok || !(sx1 > 10.0) || !(sx2 > sx1) || !has_nxt || !(sx3 > sx2)) {
+                            fprintf(stderr, "smoke-layout: slice-b carousel scroll failed (ok=%d sx=%.1f/%.1f/%.1f nxt=%d)\n",
+                                    car_ok, sx1, sx2, sx3, has_nxt);
+                            sb_ok = false;
+                        }
+                    }
+
+                    /* 35f. Visible-only extension artwork scheduler passes route_id + artwork_handle + size=160 */
+                    if (sb_ok) {
+                        (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                        mzt_ui_sync_live_ipc(ui, sb_ipc, mzt_now_ms());
+                        (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                        bool art_ok = (strstr(wire_buf, "\"command\":\"artwork-resolve\"") != NULL) &&
+                                      (strstr(wire_buf, "\"route_id\":\"route-sliceb-1\"") != NULL) &&
+                                      (strstr(wire_buf, "\"artwork_handle\":\"hdl-") != NULL) &&
+                                      (strstr(wire_buf, "\"size\":160") != NULL);
+                        if (!art_ok) {
+                            fprintf(stderr, "smoke-layout: slice-b visible artwork resolve wire check failed (%s)\n", wire_buf);
+                            sb_ok = false;
+                        }
+                    }
+                }
+            }
+
+            /* 35g. Detail View: duplicate breadcrumb fix, Pin #3 hero primary+overflow & detail-root action dispatch,
+             *      Qt fast-path play, collapsible hero, 8-column sortable CatalogueTrackTable, star rating, dynamic wording */
+            if (sb_ok) {
+                mzt_ext_nav_clear(ui);
+                mzt_ext_nav_entry ne;
+                memset(&ne, 0, sizeof(ne));
+                ne.is_detail = true;
+                cat_copy(ne.service, sizeof(ne.service), "mock");
+                cat_copy(ne.item_type, sizeof(ne.item_type), "playlist");
+                cat_copy(ne.key, sizeof(ne.key), "root-mus7");
+                cat_copy(ne.kind, sizeof(ne.kind), "playlist");
+                cat_copy(ne.title, sizeof(ne.title), "mus.7");
+                /* Push identical entry twice -> must deduplicate to count == 1! */
+                (void)mzt_ext_nav_push(ui, &ne);
+                (void)mzt_ext_nav_push(ui, &ne);
+                bool dedup_nav_ok = (ui->ext_nav_count == 1);
+
+                (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                (void)mzt_ipc_ext_catalogue_detail(sb_ipc, "mock", "playlist", "root-mus7", "playlist");
+                (void)smoke_peer_drain(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                if (strstr(wire_buf, "\"extension-catalogue-detail\"") == NULL) {
+                    fprintf(stderr, "smoke-layout: slice-b detail wire missing detail cmd: '%s'\n", wire_buf);
+                }
+
+                char det_json[12288];
+                snap_buf dj = {det_json, sizeof(det_json), 0U};
+                sb_append_raw(&dj,
+                    "{\"ok\":true,\"route_id\":\"route-sliceb-1\",\"serial\":20,\"detail_dynamic\":true,"
+                    "\"has_more\":true,\"next_cursor\":\"cur-2\",\"total_count\":12,"
+                    "\"session\":{\"connection_id\":\"conn-1\"},"
+                    "\"item\":{\"kind\":\"playlist\",\"title\":\"mus.7\",\"artist\":\"Creator\","
+                    "\"released\":\"2026-01-15\",\"playable\":\"unknown\",\"deliverable\":false,"
+                    "\"source\":{\"service\":\"mock\",\"item\":\"playlist\",\"key\":\"root-mus7\"},"
+                    "\"release\":{\"title\":\"Orig Album\",\"ref\":{\"service\":\"mock\",\"item\":\"album\",\"key\":\"alb-99\"}},"
+                    "\"credits\":[{\"name\":\"Creator\",\"artist\":{\"service\":\"mock\",\"item\":\"artist\",\"key\":\"art-99\"}}],"
+                    "\"artwork\":{\"ref\":\"art-root\",\"handle\":\"hdl-root\"}},"
+                    "\"items\":[");
+                for (int i = 0; i < 12; ++i) {
+                    sb_append_fmt(&dj,
+                        "%s{\"kind\":\"track\",\"title\":\"Track %02d\",\"artist\":\"Band %c\",\"album\":\"LP %d\","
+                        "\"released\":\"2025-0%d-10\",\"duration_ms\":%d,\"track_number\":%d,\"effective_rating\":%d,"
+                        "\"playable\":\"playable\",\"deliverable\":true,"
+                        "\"source\":{\"service\":\"mock\",\"item\":\"track\",\"key\":\"trk-%d\"},"
+                        "\"delivering_key\":\"trk-%d\","
+                        "\"artwork\":{\"ref\":\"art-t%d\",\"handle\":\"hdl-t%d\"}}",
+                        i == 0 ? "" : ",", i + 1, 'A' + (i % 4), (i % 3) + 1, (i % 9) + 1,
+                        180000 + i * 7000, i + 1, (i == 0 ? 80 : 0), i, i, i, i);
+                }
+                sb_append_raw(&dj,
+                    "],\"presentation\":{\"components\":["
+                    "{\"kind\":\"text\",\"text\":\"Curated ambient and jazz electronics\"},"
+                    "{\"kind\":\"action\",\"text\":\"Play now\",\"action\":\"invoke\",\"target\":\"play-collection\",\"action_index\":0,\"action_row\":0},"
+                    "{\"kind\":\"action\",\"text\":\"Enqueue all\",\"action\":\"invoke\",\"target\":\"enqueue-collection\",\"action_index\":1,\"action_row\":0},"
+                    "{\"kind\":\"action\",\"text\":\"Global action\",\"action\":\"invoke\",\"target\":\"refresh-mix\",\"action_index\":2,\"action_row\":-1}"
+                    "]}}");
+                (void)smoke_peer_send_and_poll(pfd, sb_ipc, det_json);
+
+                ui->ext_scroll_y = 0.0;
+                mzt_smooth_cancel(&ui->ext_smooth);
+                ui->ext_sort_col = MZT_CK_TRACK;
+                ui->ext_sort_desc = false;
+                sb_ok = sb_ok && dedup_nav_ok &&
+                        mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf) &&
+                        validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "slice-b-detail");
+
+                /* Breadcrumb mus.7 must appear EXACTLY ONCE (never Home > mus.7 > mus.7) */
+                int mus7_crumbs = smoke_frame_count_text(&uf, ID_EXT_BREADCRUMBS, "mus.7");
+                /* Hero must emit ONLY 1 primary button + 1 overflow (...) button, NOT 3 flat buttons */
+                int comp_hits = 0, ov_hits = 0, col_hdr_hits = 0;
+                gishur_box primary_b = {0}, ov_b = {0}, title_col_b = {0}, rate0_b = {0};
+                bool has_title_col = false, has_rate0 = false;
+                for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
+                    const mzt_ext_hit *h = &ui->ext_hits[hi];
+                    if (h->kind == MZT_EXT_HIT_COMP_ACTION) { comp_hits++; primary_b = h->rect; }
+                    else if (h->kind == MZT_EXT_HIT_DETAIL_OVERFLOW) { ov_hits++; ov_b = h->rect; }
+                    else if (h->kind == MZT_EXT_HIT_LIST_COL_HDR) {
+                        col_hdr_hits++;
+                        if (h->aux == (int)MZT_CK_TITLE) { has_title_col = true; title_col_b = h->rect; }
+                    } else if (h->kind == MZT_EXT_HIT_LIST_RATING && !has_rate0 && h->index == 0) {
+                        has_rate0 = true; rate0_b = h->rect;
+                    }
+                }
+                bool hero_layout_ok = (mus7_crumbs == 1) && (comp_hits == 1) && (ov_hits == 1) &&
+                                      (ui->ext_track_cols.count == 8) && (col_hdr_hits >= 7) &&
+                                      has_title_col && has_rate0 &&
+                                      smoke_frame_has_text(&uf, 0U, "Curated ambient") &&
+                                      !smoke_frame_has_text(&uf, 0U, "\xE2\x80\x94");
+                if (!hero_layout_ok) {
+                    fprintf(stderr, "smoke-layout: slice-b detail hero/8col failed (in_det=%d has_root=%d items=%zu secs=%zu acts=%zu load=%d err='%s' crumbs=%d comp=%d ov=%d cols=%d/%d title=%d rate=%d)\n",
+                            sbst->ext_in_detail, sbst->ext_has_detail_root, sbst->ext_item_count,
+                            sbst->ext_section_count, sbst->ext_action_count, sbst->ext_loading, sbst->ext_error,
+                            mus7_crumbs, comp_hits, ov_hits, ui->ext_track_cols.count, col_hdr_hits, has_title_col, has_rate0);
+                    sb_ok = false;
+                }
+
+                /* Pin #3a: Clicking primary Play now triggers Qt fast-path direct-action play_now with rows + continuation */
+                if (sb_ok) {
+                    (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                    send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT,
+                                      primary_b.x + primary_b.width * 0.5f, primary_b.y + primary_b.height * 0.5f, 1U);
+                    (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                    bool fast_ok = (strstr(wire_buf, "\"extension-catalogue-direct-action\"") != NULL) &&
+                                   (strstr(wire_buf, "\"action\":\"play_now\"") != NULL) &&
+                                   (strstr(wire_buf, "\"detail\":true") != NULL) &&
+                                   (strstr(wire_buf, "\"with_continuation\":true") != NULL) &&
+                                   (strstr(wire_buf, "\"rows\":[0,1,") != NULL);
+                    if (!fast_ok) {
+                        fprintf(stderr, "smoke-layout: slice-b Qt fast-path play failed (%s)\n", wire_buf);
+                        sb_ok = false;
+                    }
+                }
+
+                /* Pin #3b: Overflow menu has renamed "Add to queue", "Global action", "Go to album", "Go to artist", "Refresh";
+                 * invoking action_row>=0 sends detail_root ("root-mus7"), NOT "trk-0"; action_row<0 sends empty "" subject! */
+                if (sb_ok) {
+                    send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT,
+                                      ov_b.x + ov_b.width * 0.5f, ov_b.y + ov_b.height * 0.5f, 1U);
+                    int idx_add_q = -1, idx_global = -1;
+                    bool has_go_alb = false, has_go_art = false, has_refresh = false;
+                    for (int ci = 0; ci < ui->ctx_menu.count; ++ci) {
+                        if (strcmp(ui->ctx_menu.items[ci].label, "Add to queue") == 0) idx_add_q = ci;
+                        if (strcmp(ui->ctx_menu.items[ci].label, "Global action") == 0) idx_global = ci;
+                        if (strcmp(ui->ctx_menu.items[ci].label, "Go to album") == 0) has_go_alb = true;
+                        if (strcmp(ui->ctx_menu.items[ci].label, "Go to artist") == 0) has_go_art = true;
+                        if (strcmp(ui->ctx_menu.items[ci].label, "Refresh") == 0) has_refresh = true;
+                    }
+                    bool ov_items_ok = ui->ctx_menu.open && idx_add_q >= 0 && idx_global >= 0 &&
+                                       has_go_alb && has_go_art && has_refresh;
+                    bool root_subj_ok = false, empty_subj_ok = false;
+                    if (ov_items_ok) {
+                        (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                        (void)mzt_ui_invoke_ctx_action(ui, idx_add_q, sb_ipc, NULL);
+                        (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                        root_subj_ok = (strstr(wire_buf, "\"extension-catalogue-action\"") != NULL) &&
+                                       (strstr(wire_buf, "\"key\":\"root-mus7\"") != NULL) &&
+                                       (strstr(wire_buf, "\"key\":\"trk-0\"") == NULL);
+                        /* Re-open overflow and invoke action_row == -1 -> empty subject "" */
+                        send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT,
+                                          ov_b.x + ov_b.width * 0.5f, ov_b.y + ov_b.height * 0.5f, 1U);
+                        (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                        (void)mzt_ui_invoke_ctx_action(ui, idx_global, sb_ipc, NULL);
+                        (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                        empty_subj_ok = (strstr(wire_buf, "\"extension-catalogue-action\"") != NULL) &&
+                                        (strstr(wire_buf, "\"service\":\"\",\"item\":\"\",\"key\":\"\"") != NULL);
+                    }
+                    mzt_ctx_menu_close(ui);
+                    if (!ov_items_ok || !root_subj_ok || !empty_subj_ok) {
+                        fprintf(stderr, "smoke-layout: slice-b detail overflow/subject failed (ov=%d root=%d empty=%d wire=%s)\n",
+                                ov_items_ok, root_subj_ok, empty_subj_ok, wire_buf);
+                        sb_ok = false;
+                    }
+                }
+
+                /* Detail hero artwork requests size=512 & hdl-root */
+                if (sb_ok) {
+                    (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                    mzt_ui_sync_live_ipc(ui, sb_ipc, mzt_now_ms());
+                    (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                    bool hero_art_ok = (strstr(wire_buf, "\"artwork_handle\":\"hdl-root\"") != NULL) &&
+                                       (strstr(wire_buf, "\"size\":512") != NULL);
+                    if (!hero_art_ok) {
+                        fprintf(stderr, "smoke-layout: slice-b detail hero 512px artwork failed (%s)\n", wire_buf);
+                        sb_ok = false;
+                    }
+                }
+
+                /* Column sort toggle + inline star rating + collapsible hero & dynamic "Get more tracks" wording */
+                if (sb_ok) {
+                    send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT,
+                                      title_col_b.x + 8.0f, title_col_b.y + 8.0f, 1U);
+                    bool sort1_ok = (ui->ext_sort_col == (int)MZT_CK_TITLE && !ui->ext_sort_desc);
+                    send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT,
+                                      title_col_b.x + 8.0f, title_col_b.y + 8.0f, 1U);
+                    bool sort2_ok = (ui->ext_sort_col == (int)MZT_CK_TITLE && ui->ext_sort_desc);
+                    /* Click star rating cell at 5 stars -> updates rating and sends rate-track */
+                    (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                    send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT,
+                                      rate0_b.x + 59.0f, rate0_b.y + rate0_b.height * 0.5f, 1U);
+                    (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                    bool rate_ok = (sbst->ext_items[0].rating == 100) &&
+                                   (strstr(wire_buf, "\"command\":\"rate\"") != NULL) &&
+                                   (strstr(wire_buf, "muzaiten-ext:mock-ext/trk-0") != NULL);
+                    /* Scroll detail down so collapsible hero collapses & footer "Get more tracks" becomes visible */
+                    ui->ext_scroll_y = ui->last_ext_max_scroll;
+                    (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
+                    bool dyn_word_ok = smoke_frame_has_text(&uf, 0U, "Get more tracks");
+                    /* Sticky table header must still have col hdr hits after hero collapses */
+                    int sticky_cols = 0;
+                    for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
+                        if (ui->ext_hits[hi].kind == MZT_EXT_HIT_LIST_COL_HDR) sticky_cols++;
+                    }
+                    bool sticky_ok = (sticky_cols >= 7);
+                    /* Finite list (detail_dynamic == false) emits "Load more tracks" instead of "Get more tracks" */
+                    (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                    (void)mzt_ipc_ext_catalogue_detail(sb_ipc, "mock", "playlist", "root-mus7", "playlist");
+                    (void)smoke_peer_drain(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                    (void)smoke_peer_send_and_poll(pfd, sb_ipc,
+                        "{\"ok\":true,\"route_id\":\"route-sliceb-1\",\"serial\":21,\"detail_dynamic\":false,"
+                        "\"has_more\":true,\"next_cursor\":\"cur-3\",\"total_count\":12,"
+                        "\"item\":{\"kind\":\"album\",\"title\":\"Finite LP\",\"playable\":\"unknown\",\"deliverable\":false,"
+                        "\"source\":{\"service\":\"mock\",\"item\":\"album\",\"key\":\"alb-fin\"}},"
+                        "\"items\":[{\"kind\":\"track\",\"title\":\"T1\",\"playable\":\"playable\",\"deliverable\":true,"
+                        "\"source\":{\"service\":\"mock\",\"item\":\"track\",\"key\":\"t1\"}}]}");
+                    ui->ext_scroll_y = 0.0;
+                    (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
+                    bool fin_word_ok = smoke_frame_has_text(&uf, 0U, "Load more tracks") &&
+                                       !smoke_frame_has_text(&uf, 0U, "Get more tracks");
+                    /* Single-section grid page renders as wrapped vertical grid (ext_carousel_count == 0) */
+                    (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                    (void)mzt_ipc_ext_catalogue_browse(sb_ipc, "playlists", NULL);
+                    (void)smoke_peer_drain(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                    (void)smoke_peer_send_and_poll(pfd, sb_ipc,
+                        "{\"ok\":true,\"route_id\":\"route-sliceb-1\",\"serial\":22,\"destination\":\"playlists\","
+                        "\"items\":[{\"kind\":\"playlist\",\"title\":\"P1\",\"playable\":\"unknown\",\"deliverable\":false,"
+                        "\"source\":{\"service\":\"mock\",\"item\":\"playlist\",\"key\":\"p1\"}},"
+                        "{\"kind\":\"playlist\",\"title\":\"P2\",\"playable\":\"unknown\",\"deliverable\":false,"
+                        "\"source\":{\"service\":\"mock\",\"item\":\"playlist\",\"key\":\"p2\"}}],"
+                        "\"presentation\":{\"components\":[{\"kind\":\"grid\",\"title\":\"Your playlists\",\"rows\":[0,1]}]}}");
+                    ui->ext_scroll_y = 0.0;
+                    (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
+                    bool single_grid_ok = (ui->ext_carousel_count == 0);
+                    if (!sort1_ok || !sort2_ok || !rate_ok || !dyn_word_ok || !sticky_ok || !fin_word_ok || !single_grid_ok) {
+                        fprintf(stderr, "smoke-layout: slice-b table sort/rating/dynamic failed (s1=%d s2=%d r=%d dyn=%d st=%d fin=%d sg=%d)\n",
+                                sort1_ok, sort2_ok, rate_ok, dyn_word_ok, sticky_ok, fin_word_ok, single_grid_ok);
+                        sb_ok = false;
+                    }
+                }
+            }
+        }
+
+        if (sb_ipc != NULL) mzt_ipc_destroy(sb_ipc);
+        if (pfd >= 0) close(pfd);
+        if (lfd >= 0) close(lfd);
+        (void)unlink(sock_path);
+        mzt_ext_nav_clear(ui);
+        mzt_ext_sel_clear(ui);
+        mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+        (void)mzt_ui_build_frame(ui, width, height, st, rnd, &uf);
+        if (!sb_ok) {
+            fprintf(stderr, "smoke-layout: ext_slice_b_pins_qt_head_ok failed\n");
+            return false;
+        }
+    }
+
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
            "\"themes_verified\":[\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
            "\"pane_toggles_ok\":true,\"tab_reorder_ok\":true,\"column_toggles_ok\":true,"
@@ -3419,6 +4156,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"real_scrobblers_ok\":true,\"qt_dialogs_parity_ok\":true,"
            "\"subpixel_scroll_and_perf_ok\":true,"
            "\"text_sharpness_hidpi_ok\":true,\"error_toast_persist_ok\":true,"
+           "\"ext_slice_b_pins_qt_head_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
            save_path);
     fflush(stdout);

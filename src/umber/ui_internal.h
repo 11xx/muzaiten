@@ -16,6 +16,7 @@
 #include <gishur.h>
 #include "p6/p6_controls.h"
 #include "p6/p6_text_input.h"
+#include <umber-shell/controls.h>
 #include <umber-shell/host.h>
 #include <umber.h>
 
@@ -84,6 +85,8 @@ typedef enum mzt_modal_kind {
     MZT_MODAL_QUEUE_DIFF,
     MZT_MODAL_HISTORY_STATS,
     MZT_MODAL_TEXT_PROMPT,
+    MZT_MODAL_EXT_CUSTOMIZE_TABS,
+    MZT_MODAL_EXT_CUSTOMIZE_SHELVES,
 } mzt_modal_kind;
 
 typedef enum mzt_prompt_action {
@@ -147,19 +150,59 @@ typedef enum mzt_ext_hit_kind {
     MZT_EXT_HIT_BREADCRUMB,
     MZT_EXT_HIT_SEC_HDR,
     MZT_EXT_HIT_CARD,
+    MZT_EXT_HIT_CARD_PLAY,
     MZT_EXT_HIT_LIST_HDR,
+    MZT_EXT_HIT_LIST_COL_HDR,
     MZT_EXT_HIT_LIST_ROW,
+    MZT_EXT_HIT_LIST_RATING,
     MZT_EXT_HIT_COMP_ACTION,
+    MZT_EXT_HIT_DETAIL_OVERFLOW,
+    MZT_EXT_HIT_CAROUSEL_PREV,
+    MZT_EXT_HIT_CAROUSEL_NEXT,
     MZT_EXT_HIT_SEC_LOAD_MORE,
     MZT_EXT_HIT_PAGE_LOAD_MORE,
+    MZT_EXT_HIT_EMPTY_RESTORE_SHELVES,
 } mzt_ext_hit_kind;
 
 typedef struct mzt_ext_hit {
     mzt_ext_hit_kind kind;
     gishur_box rect;
     int index;      /* dest idx, breadcrumb idx (-1=root), section idx, item idx, or action idx */
-    int aux;        /* section idx for cards/rows, or sub-index */
+    int aux;        /* section idx for cards/rows, col kind for col hdr, or sub-index */
 } mzt_ext_hit;
+
+typedef struct mzt_ext_vis_art {
+    int item_index; /* -1 for detail root, >= 0 for ext_items[item_index] */
+    int size_px;    /* 48 (row), 160 (card), 512 (detail hero) */
+    bool is_detail;
+} mzt_ext_vis_art;
+
+typedef struct mzt_ext_carousel_zone {
+    int sec_idx;
+    gishur_box rect;
+} mzt_ext_carousel_zone;
+
+typedef struct mzt_ext_tab_pref {
+    char ext_id[96];
+    char (*order)[64];
+    int order_count;
+    int order_cap;
+    char (*hidden)[64];
+    int hidden_count;
+    int hidden_cap;
+} mzt_ext_tab_pref;
+
+typedef struct mzt_ext_shelf_pref {
+    char page_key[160]; /* "<ext_id>:<destination>" */
+    char (*hidden)[128];
+    int hidden_count;
+    int hidden_cap;
+} mzt_ext_shelf_pref;
+
+typedef struct mzt_ext_discovered_shelf {
+    char key[128];
+    char title[128];
+} mzt_ext_discovered_shelf;
 
 typedef struct mzt_ext_drop_item {
     bool is_sep;
@@ -1024,7 +1067,41 @@ struct mzt_ui {
     char ext_active_dest[64];
     bool *ext_sec_collapsed;
     int ext_sec_collapsed_cap;
-    int ext_selected_item;
+    double *ext_sec_scroll_x;
+    double *ext_sec_max_scroll_x;
+    int ext_sec_scroll_cap;
+    mzt_ext_carousel_zone *ext_carousels;
+    int ext_carousel_count;
+    int ext_carousel_cap;
+    ush_selection *ext_sel;
+    int ext_sel_anchor;
+    int ext_sel_focus;
+    int ext_sel_section;
+    int *ext_vis_order;
+    float *ext_vis_order_y;
+    float *ext_vis_order_h;
+    int ext_vis_order_count;
+    int ext_vis_order_cap;
+    mzt_col_table ext_track_cols;
+    int ext_sort_col;
+    bool ext_sort_desc;
+    mzt_ext_vis_art *ext_vis_art;
+    int ext_vis_art_count;
+    int ext_vis_art_cap;
+    mzt_ext_tab_pref *ext_tab_prefs;
+    int ext_tab_pref_count;
+    int ext_tab_pref_cap;
+    mzt_ext_shelf_pref *ext_shelf_prefs;
+    int ext_shelf_pref_count;
+    int ext_shelf_pref_cap;
+    mzt_ext_discovered_shelf *ext_disc_shelves;
+    int ext_disc_shelf_count;
+    int ext_disc_shelf_cap;
+    int ext_dest_overflow_ids[64];
+    int ext_dest_overflow_count;
+    char ext_auto_paginated_cursor[96];
+    float ext_last_hero_full_h;
+    float ext_last_vp_h;
     p6_text_input ext_search_input;
     double ext_scroll_y;
     double last_ext_max_scroll;
@@ -1418,13 +1495,51 @@ const char *mzt_str_or_empty(const char *s);
 /* Dynamic Extensions catalogue & manager helpers (ui_core.c) */
 const mzt_ext_info *mzt_pick_browsable_ext(const mzt_ipc_state *st);
 int mzt_ext_find_dest_index(const mzt_ext_info *ext, const char *dest_id);
+bool mzt_ext_has_catalogue_action(const mzt_ext_info *ext, const char *action_id);
 bool mzt_ext_item_is_browsable(const mzt_ext_item *it);
+bool mzt_ext_item_is_playable_collection(const mzt_ext_item *it);
+bool mzt_ext_item_is_track_like(const mzt_ext_item *it);
+void mzt_ext_format_media_uri(const char *ext_id, const char *delivering_key, char *out, size_t cap);
+void mzt_ext_format_art_key(const char *ext_id, const char *art_ref, int size_px, char out[384]);
 void mzt_ext_nav_clear(mzt_ui *ui);
 bool mzt_ext_nav_push(mzt_ui *ui, const mzt_ext_nav_entry *entry);
 bool mzt_ext_nav_pop(mzt_ui *ui, mzt_ext_nav_entry *out_top);
 void mzt_ext_nav_truncate(mzt_ui *ui, int new_count);
 bool mzt_ext_sec_is_collapsed(const mzt_ui *ui, int sec_idx);
 void mzt_ext_sec_toggle_collapsed(mzt_ui *ui, int sec_idx);
+double mzt_ext_sec_get_scroll_x(const mzt_ui *ui, int sec_idx);
+double mzt_ext_sec_get_max_scroll_x(const mzt_ui *ui, int sec_idx);
+void mzt_ext_sec_set_scroll_x(mzt_ui *ui, int sec_idx, double scroll_x, double max_scroll_x);
+void mzt_ext_carousels_clear(mzt_ui *ui);
+bool mzt_ext_carousels_push(mzt_ui *ui, int sec_idx, const gishur_box *rect);
+int mzt_ext_carousel_at(const mzt_ui *ui, float mx, float my);
+void mzt_ext_vis_art_clear(mzt_ui *ui);
+bool mzt_ext_vis_art_push(mzt_ui *ui, int item_index, int size_px, bool is_detail);
+void mzt_ext_vis_order_clear(mzt_ui *ui);
+bool mzt_ext_vis_order_push(mzt_ui *ui, int item_index, float content_y, float item_h);
+void mzt_ext_sel_clear(mzt_ui *ui);
+bool mzt_ext_sel_contains(const mzt_ui *ui, int row);
+size_t mzt_ext_sel_count(const mzt_ui *ui);
+int mzt_ext_sel_focus(const mzt_ui *ui);
+int mzt_ext_sel_anchor(const mzt_ui *ui);
+void mzt_ext_sel_set_single(mzt_ui *ui, int row, size_t total_items);
+void mzt_ext_sel_click(mzt_ui *ui, int row, size_t total_items, bool shift, bool ctrl);
+void mzt_ext_sel_range_visual(mzt_ui *ui, int anchor_row, int target_row, size_t total_items, bool additive);
+void mzt_ext_sel_select_rows(mzt_ui *ui, const int *rows, size_t count, size_t total_items);
+size_t mzt_ext_sel_copy_rows(const mzt_ui *ui, int *out_rows, size_t cap);
+void mzt_ext_disc_shelves_clear(mzt_ui *ui);
+bool mzt_ext_disc_shelves_push(mzt_ui *ui, const char *key, const char *title);
+void mzt_ext_normalize_shelf_key(const char *heading, int fallback_idx, char *out, size_t cap);
+bool mzt_ext_shelf_is_hidden(const mzt_ui *ui, const char *ext_id, const char *dest_id, const char *shelf_key);
+void mzt_ext_shelf_set_hidden(mzt_ui *ui, const char *ext_id, const char *dest_id, const char *shelf_key, bool hidden);
+void mzt_ext_shelves_show_all(mzt_ui *ui, const char *ext_id, const char *dest_id);
+bool mzt_ext_dest_is_hidden(const mzt_ui *ui, const char *ext_id, const char *dest_id);
+void mzt_ext_dest_set_hidden(mzt_ui *ui, const char *ext_id, const char *dest_id, bool hidden);
+int mzt_ext_build_ordered_dests(const mzt_ui *ui, const mzt_ext_info *ext, int *out_indices, int cap, bool include_hidden);
+void mzt_ext_dest_move(mzt_ui *ui, const mzt_ext_info *ext, const char *dest_id, int delta);
+void mzt_ext_dest_reset(mzt_ui *ui, const char *ext_id);
+void mzt_ext_prefs_load(mzt_ui *ui);
+void mzt_ext_prefs_save(const mzt_ui *ui);
 void mzt_ext_hits_clear(mzt_ui *ui);
 bool mzt_ext_hits_push(mzt_ui *ui, mzt_ext_hit_kind kind, const gishur_box *rect, int index, int aux);
 const mzt_ext_hit *mzt_ext_hit_at(const mzt_ui *ui, float mx, float my);

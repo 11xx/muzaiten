@@ -385,9 +385,19 @@ public:
     ExtensionArtwork::PlaybackOffer playbackOffer;
     Async::RequestId playbackCoverRequest = 0;
     QUuid waitingPlaybackCover;
+    bool playbackCoverOfferFresh = false;
+    QByteArray playbackCoverRgba;
+    std::optional<QByteArray> playbackCoverSha256;
+    QString playbackCoverFailureCode;
 
     using TrackThumbCallback =
         std::function<void(QByteArray, int, std::optional<ExtensionArtwork::CacheKey>, QString)>;
+    struct PlaybackThumbWaiter {
+        ExtensionArtwork::Size size = ExtensionArtwork::Size::Row;
+        QString sha256Hex;
+        QVector<TrackThumbCallback> callbacks;
+    };
+    QVector<PlaybackThumbWaiter> playbackCoverThumbWaiters;
     struct PendingTrackThumb {
         QString key;
         QString extensionId;
@@ -401,9 +411,11 @@ public:
     QVector<PendingTrackThumb> pendingTrackThumbs;
     QHash<QString, QVector<TrackThumbCallback>> activeTrackThumbCallbacks;
 
+    enum class ArtworkKind { Catalogue, Playback, TrackThumbnail };
     struct ArtworkPending {
         QObject *key;
         QPointer<QObject> owner;
+        ArtworkKind kind = ArtworkKind::Catalogue;
         // Playback jobs carry their authority in the descriptor's live offer handle.
         std::optional<quint64> navigation;
         ExtensionCatalogue::Session session;
@@ -3384,18 +3396,147 @@ public:
             {}};
         return PlaybackArtwork{std::move(session), std::move(descriptor), source->queueOccurrenceId};
     }
+    static QByteArray scaleRgbaSquare(const QByteArray &src, int srcSide, int dstSide)
+    {
+        if (srcSide <= 0 || dstSide <= 0 || src.size() != srcSide * srcSide * 4) return {};
+        if (dstSide == srcSide) return src;
+        QByteArray out(dstSide * dstSide * 4, Qt::Uninitialized);
+        const auto *sp = reinterpret_cast<const unsigned char *>(src.constData());
+        auto *dp = reinterpret_cast<unsigned char *>(out.data());
+        for (int dy = 0; dy < dstSide; ++dy) {
+            const int sy0 = (dy * srcSide) / dstSide;
+            const int sy1 = std::max(sy0 + 1, ((dy + 1) * srcSide) / dstSide);
+            for (int dx = 0; dx < dstSide; ++dx) {
+                const int sx0 = (dx * srcSide) / dstSide;
+                const int sx1 = std::max(sx0 + 1, ((dx + 1) * srcSide) / dstSide);
+                quint64 r = 0, g = 0, b = 0, a = 0, cnt = 0;
+                for (int sy = sy0; sy < sy1 && sy < srcSide; ++sy) {
+                    const int rowOff = sy * srcSide * 4;
+                    for (int sx = sx0; sx < sx1 && sx < srcSide; ++sx) {
+                        const int off = rowOff + sx * 4;
+                        r += sp[off + 0];
+                        g += sp[off + 1];
+                        b += sp[off + 2];
+                        a += sp[off + 3];
+                        ++cnt;
+                    }
+                }
+                const int doff = (dy * dstSide + dx) * 4;
+                if (cnt > 0) {
+                    dp[doff + 0] = static_cast<unsigned char>((r + cnt / 2) / cnt);
+                    dp[doff + 1] = static_cast<unsigned char>((g + cnt / 2) / cnt);
+                    dp[doff + 2] = static_cast<unsigned char>((b + cnt / 2) / cnt);
+                    dp[doff + 3] = static_cast<unsigned char>((a + cnt / 2) / cnt);
+                } else {
+                    dp[doff + 0] = dp[doff + 1] = dp[doff + 2] = dp[doff + 3] = 0;
+                }
+            }
+        }
+        return out;
+    }
+    bool matchesPlaybackCover(const QString &extId, const QString &connId, const QString &artRef) const
+    {
+        return playbackCover
+            && playbackCover->session.extension == extId
+            && playbackCover->session.connection.id == connId
+            && playbackCover->descriptor.ref == artRef;
+    }
+    void deliverSinglePlaybackThumb(const PlaybackArtwork &cover, ExtensionArtwork::Size size,
+                                    const QString &sha256Hex, QVector<TrackThumbCallback> callbacks)
+    {
+        constexpr int srcSide = static_cast<int>(ExtensionArtwork::playbackSize);
+        const int dstSide = static_cast<int>(size);
+        QByteArray scaled = scaleRgbaSquare(playbackCoverRgba, srcSide, dstSide);
+        std::optional<ExtensionArtwork::CacheKey> admission;
+        if (scaled.size() == dstSide * dstSide * 4) {
+            ExtensionCatalogue::Artwork verified = cover.descriptor;
+            if (!verified.sha256 && playbackCoverSha256 && playbackCoverSha256->size() == 32) {
+                verified.sha256 = playbackCoverSha256;
+            }
+            if (!verified.sha256 && sha256Hex.size() == 64) {
+                const QByteArray decoded = QByteArray::fromHex(sha256Hex.toLatin1());
+                if (decoded.size() == 32) verified.sha256 = decoded;
+            }
+            admission = ExtensionArtwork::cacheKey(cover.session, verified, size);
+        }
+        for (auto &cb : callbacks) {
+            if (cb) {
+                QTimer::singleShot(0, q, [cb = std::move(cb), scaled, dstSide, admission]() mutable {
+                    cb(scaled, scaled.isEmpty() ? 0 : dstSide, admission,
+                       scaled.isEmpty() ? QStringLiteral("decode_failed") : QString{});
+                });
+            }
+        }
+    }
+    void deliverPlaybackThumbWaiters(const PlaybackArtwork &cover)
+    {
+        if (playbackCoverThumbWaiters.isEmpty()) return;
+        auto waiters = std::exchange(playbackCoverThumbWaiters, {});
+        for (auto &w : waiters) {
+            deliverSinglePlaybackThumb(cover, w.size, w.sha256Hex, std::move(w.callbacks));
+        }
+    }
+    void failPlaybackThumbWaiters(const QString &code)
+    {
+        if (playbackCoverThumbWaiters.isEmpty()) return;
+        auto waiters = std::exchange(playbackCoverThumbWaiters, {});
+        for (auto &w : waiters) {
+            for (auto &cb : w.callbacks) {
+                if (cb) {
+                    QTimer::singleShot(0, q, [cb = std::move(cb), code]() mutable {
+                        cb({}, 0, {}, code);
+                    });
+                }
+            }
+        }
+    }
     void refreshPlaybackArtwork()
     {
         auto checked = checkedPlaybackArtwork();
         if (checked == playbackCover) return;
         const bool hadWaitingCover = !waitingPlaybackCover.isNull();
         waitingPlaybackCover = {};
+        playbackCoverOfferFresh = false;
+        playbackCoverRgba.clear();
+        playbackCoverSha256.reset();
+        playbackCoverFailureCode.clear();
+        failPlaybackThumbWaiters(u"canceled"_s);
         playbackCover = std::move(checked);
         playbackOffer = playbackCover
             ? ExtensionArtwork::PlaybackOffer{QUuid::createUuid(), ExtensionArtwork::cacheKey(
                 playbackCover->session, playbackCover->descriptor, ExtensionArtwork::playbackSize)}
             : ExtensionArtwork::PlaybackOffer{};
         if (const auto pending = std::exchange(playbackCoverRequest, 0)) abandonArtwork(pending, u"canceled"_s);
+        if (playbackCover) {
+            playbackCoverOfferFresh = true;
+            const QUuid offerHandle = playbackOffer.handle;
+            QTimer::singleShot(50, q, [this, offerHandle] {
+                if (shuttingDown || playbackOffer.handle != offerHandle || !playbackCoverOfferFresh) return;
+                playbackCoverOfferFresh = false;
+                if (playbackCover && playbackCoverRequest == 0 && waitingPlaybackCover.isNull()
+                    && playbackCoverRgba.isEmpty() && !playbackCoverThumbWaiters.isEmpty()) {
+                    auto waiters = std::exchange(playbackCoverThumbWaiters, {});
+                    const qint64 deadlineMs = QDateTime::currentMSecsSinceEpoch() + 15000;
+                    for (auto &w : waiters) {
+                        const QString k = playbackCover->session.extension + QLatin1Char('|')
+                            + playbackCover->session.connection.id + QLatin1Char('|')
+                            + playbackCover->descriptor.ref + QLatin1Char('|')
+                            + QString::number(static_cast<int>(w.size));
+                        PendingTrackThumb job;
+                        job.key = k;
+                        job.extensionId = playbackCover->session.extension;
+                        job.connectionId = playbackCover->session.connection.id;
+                        job.artworkRef = playbackCover->descriptor.ref;
+                        job.sha256Hex = std::move(w.sha256Hex);
+                        job.size = w.size;
+                        job.deadlineMs = deadlineMs;
+                        job.callbacks = std::move(w.callbacks);
+                        pendingTrackThumbs.append(std::move(job));
+                    }
+                    pumpPendingTrackThumbnails();
+                }
+            });
+        }
         emit q->playbackArtworkChanged();
         if (hadWaitingCover && !pendingTrackThumbs.isEmpty()) {
             QTimer::singleShot(0, q, [this] { pumpPendingTrackThumbnails(); });
@@ -3408,6 +3549,7 @@ public:
     void requestPlaybackArtwork(QUuid handle, std::optional<ExtensionArtwork::CachedRendition> cached)
     {
         using namespace ExtensionArtwork;
+        playbackCoverOfferFresh = false;
         if (!ownsPlaybackArtwork(handle) || playbackCoverRequest) {
             if (waitingPlaybackCover.isNull() && !pendingTrackThumbs.isEmpty()) {
                 QTimer::singleShot(0, q, [this] { pumpPendingTrackThumbnails(); });
@@ -3418,6 +3560,9 @@ public:
         const auto key = playbackOffer.key;
         constexpr int side = static_cast<int>(playbackSize);
         if (key && cached && cached->key == *key && cached->rgba.size() == side * side * 4) {
+            playbackCoverRgba = cached->rgba;
+            playbackCoverSha256 = playbackCover->descriptor.sha256;
+            deliverPlaybackThumbWaiters(*playbackCover);
             emit q->playbackArtworkReady({handle, std::move(cached->rgba), {},
                                           playbackCover->session.extension, playbackCover->session.connection.id});
             if (!pendingTrackThumbs.isEmpty()) {
@@ -3425,16 +3570,43 @@ public:
             }
             return;
         }
+        const auto cover = *playbackCover;
+        const QString thumbKey = cover.session.extension + QLatin1Char('|')
+            + cover.session.connection.id + QLatin1Char('|')
+            + cover.descriptor.ref + QLatin1Char('|')
+            + QString::number(static_cast<int>(playbackSize));
+        if (auto activeIt = activeTrackThumbCallbacks.find(thumbKey); activeIt != activeTrackThumbCallbacks.end()) {
+            const auto reqId = ++nextRequest;
+            playbackCoverRequest = reqId;
+            activeIt.value().append([this, reqId, handle, key, cover](QByteArray rgba, int outSide,
+                                                                      std::optional<ExtensionArtwork::CacheKey> admission,
+                                                                      QString errCode) {
+                if (playbackCoverRequest == reqId) playbackCoverRequest = 0;
+                if (!ownsPlaybackArtwork(handle)) return;
+                if (outSide == side && rgba.size() == side * side * 4) {
+                    playbackCoverRgba = rgba;
+                    playbackCoverSha256 = cover.descriptor.sha256;
+                    playbackCoverFailureCode.clear();
+                    deliverPlaybackThumbWaiters(cover);
+                    emit q->playbackArtworkReady({handle, std::move(rgba), admission ? admission : key,
+                                                  cover.session.extension, cover.session.connection.id});
+                } else {
+                    const QString code = errCode.isEmpty() ? QStringLiteral("fetch_failed") : errCode;
+                    playbackCoverFailureCode = code;
+                    failPlaybackThumbWaiters(code);
+                }
+            });
+            return;
+        }
         if (artwork.size() >= ExtensionArtwork::maxPending) {
             waitingPlaybackCover = handle;
             return;
         }
-        const auto cover = *playbackCover;
         auto descriptor = cover.descriptor;
         descriptor.handle = handle;
         const auto request = ++nextRequest;
         playbackCoverRequest = request;
-        fetchArtwork(request, *q, {}, cover.session, descriptor, [this, handle, key, cover](auto reply) {
+        fetchArtwork(request, *q, ArtworkKind::Playback, {}, cover.session, descriptor, [this, handle, key, cover](auto reply) {
             if (reply.request == playbackCoverRequest) playbackCoverRequest = 0;
             if (reply.ok() && reply.value && ownsPlaybackArtwork(handle)) {
                 std::optional<ExtensionArtwork::CacheKey> admission = key;
@@ -3449,8 +3621,16 @@ public:
                     emit q->trackThumbnailVerified(cover.session.extension, cover.descriptor.ref,
                                                    QString::fromLatin1(verified.sha256->toHex()));
                 }
+                playbackCoverRgba = reply.value->image.rendition;
+                playbackCoverSha256 = verified.sha256;
+                playbackCoverFailureCode.clear();
+                deliverPlaybackThumbWaiters(cover);
                 emit q->playbackArtworkReady({handle, std::move(reply.value->image.rendition), admission,
                                               cover.session.extension, cover.session.connection.id});
+            } else if (ownsPlaybackArtwork(handle)) {
+                const QString code = reply.error.code.isEmpty() ? QStringLiteral("fetch_failed") : reply.error.code;
+                playbackCoverFailureCode = code;
+                failPlaybackThumbWaiters(code);
             }
         }, playbackSize);
     }
@@ -3553,6 +3733,26 @@ public:
                 continue;
             }
             PendingTrackThumb job = pendingTrackThumbs.takeAt(idx);
+            if (static_cast<int>(job.size) <= static_cast<int>(ExtensionArtwork::playbackSize)
+                && matchesPlaybackCover(extId, conn.id, job.artworkRef)) {
+                if (!playbackCoverRgba.isEmpty()) {
+                    deliverSinglePlaybackThumb(*playbackCover, job.size, job.sha256Hex, std::move(job.callbacks));
+                    continue;
+                }
+                if (!playbackCoverFailureCode.isEmpty()) {
+                    const QString code = playbackCoverFailureCode;
+                    for (auto &cb : job.callbacks) {
+                        if (cb) QTimer::singleShot(0, q, [cb = std::move(cb), code]() mutable {
+                            cb({}, 0, {}, code);
+                        });
+                    }
+                    continue;
+                }
+                if (playbackCoverRequest != 0 || !waitingPlaybackCover.isNull() || playbackCoverOfferFresh) {
+                    playbackCoverThumbWaiters.append({job.size, std::move(job.sha256Hex), std::move(job.callbacks)});
+                    continue;
+                }
+            }
             if (activeTrackThumbCallbacks.contains(job.key)) {
                 auto &waiters = activeTrackThumbCallbacks[job.key];
                 for (auto &cb : job.callbacks) waiters.append(std::move(cb));
@@ -3569,7 +3769,7 @@ public:
             const Size size = job.size;
             const int side = static_cast<int>(size);
             const QString thumbKey = job.key;
-            fetchArtwork(req, *q, {}, session, descriptor, [this, thumbKey, session, descriptor, size, side](auto reply) mutable {
+            fetchArtwork(req, *q, ArtworkKind::TrackThumbnail, {}, session, descriptor, [this, thumbKey, session, descriptor, size, side](auto reply) mutable {
                 auto callbacks = activeTrackThumbCallbacks.take(thumbKey);
                 QByteArray rgba;
                 int outSide = 0;
@@ -3630,12 +3830,24 @@ public:
     QString artworkAdmission(const ArtworkPending &pending)
     {
         if (!pending.owner) return u"stale_navigation"_s;
-        if (pending.navigation) {
+        switch (pending.kind) {
+        case ArtworkKind::Catalogue: {
+            if (!pending.navigation) return u"stale_navigation"_s;
             const auto current = catalogue.constFind(pending.key);
             if (current == catalogue.cend() || current->generation != *pending.navigation)
                 return u"stale_navigation"_s;
-        } else if (!ownsPlaybackArtwork(pending.descriptor.handle)) {
-            return u"stale_connection"_s;
+            break;
+        }
+        case ArtworkKind::Playback:
+            if (!ownsPlaybackArtwork(pending.descriptor.handle))
+                return u"stale_connection"_s;
+            break;
+        case ArtworkKind::TrackThumbnail: {
+            auto *entry = find(pending.session.extension);
+            if (!entry || !entry->binding || *entry->binding != pending.session.connection)
+                return u"stale_connection"_s;
+            break;
+        }
         }
         if (pending.permit->deadline.hasExpired()) return u"timeout"_s;
         return artworkSessionAdmission(pending.session);
@@ -3736,10 +3948,10 @@ public:
         if (current == catalogue.cend() || current->session != session || descriptor.handle.isNull()
             || !current->artwork.contains(descriptor))
             return reject(u"stale_navigation"_s);
-        fetchArtwork(request, owner, current->generation, session, descriptor, std::move(done), rendition);
+        fetchArtwork(request, owner, ArtworkKind::Catalogue, current->generation, session, descriptor, std::move(done), rendition);
         return request;
     }
-    void fetchArtwork(Async::RequestId request, QObject &owner, std::optional<quint64> navigation,
+    void fetchArtwork(Async::RequestId request, QObject &owner, ArtworkKind kind, std::optional<quint64> navigation,
                       const ExtensionCatalogue::Session &session, const ExtensionCatalogue::Artwork &descriptor,
                       ExtensionArtwork::Reply done, std::optional<ExtensionArtwork::Size> rendition)
     {
@@ -3751,7 +3963,7 @@ public:
         timer->setSingleShot(true);
         timer->setTimerType(Qt::PreciseTimer);
         QObject::connect(timer, &QTimer::timeout, q, [this, request] { abandonArtwork(request, u"timeout"_s); });
-        auto pending = artwork.insert(request, {&owner, &owner, navigation, session, descriptor,
+        auto pending = artwork.insert(request, {&owner, &owner, kind, navigation, session, descriptor,
             QUuid::createUuid().toString(QUuid::WithoutBraces), std::move(done),
             std::make_shared<ExtensionArtwork::Permit>(), {}, {}, timer, false, rendition, {}});
         timer->start(ExtensionArtwork::deadlineMs);
@@ -5731,6 +5943,20 @@ Async::RequestId ExtensionHost::requestTrackThumbnailDetailed(
     if (!current->isEmpty() && conn.id != *current) {
         return fail(QStringLiteral("stale_connection"));
     }
+    if (static_cast<int>(size) <= static_cast<int>(ExtensionArtwork::playbackSize)
+        && d->matchesPlaybackCover(extensionId, conn.id, artworkRef)) {
+        if (!d->playbackCoverRgba.isEmpty()) {
+            d->deliverSinglePlaybackThumb(*d->playbackCover, size, sha256Hex, {std::move(done)});
+            return ++d->nextRequest;
+        }
+        if (!d->playbackCoverFailureCode.isEmpty()) {
+            return fail(d->playbackCoverFailureCode);
+        }
+        if (d->playbackCoverRequest != 0 || !d->waitingPlaybackCover.isNull() || d->playbackCoverOfferFresh) {
+            d->playbackCoverThumbWaiters.append({size, sha256Hex, {std::move(done)}});
+            return ++d->nextRequest;
+        }
+    }
     const QString key = extensionId + QLatin1Char('|') + conn.id + QLatin1Char('|')
         + artworkRef + QLatin1Char('|') + QString::number(static_cast<int>(size));
     if (const auto activeIt = d->activeTrackThumbCallbacks.find(key); activeIt != d->activeTrackThumbCallbacks.end()) {
@@ -6512,6 +6738,11 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
 
     d->refreshPlaybackArtwork();
     d->waitingPlaybackCover = {};
+    d->playbackCoverOfferFresh = false;
+    d->playbackCoverRgba.clear();
+    d->playbackCoverSha256.reset();
+    d->playbackCoverFailureCode.clear();
+    d->failPlaybackThumbWaiters(u"canceled"_s);
     if (const auto pending = std::exchange(d->playbackCoverRequest, 0)) d->abandonArtwork(pending, u"canceled"_s);
     d->abandonNavigationArtwork(this, u"canceled"_s);
     for (auto &[id, entry] : d->entries) d->clearLibraryCursors(entry);

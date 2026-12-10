@@ -1,4 +1,5 @@
 #include "ui_internal.h"
+#include "json.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -1975,7 +1976,13 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
                            ui->auth_token_buf, sizeof(ui->auth_token_buf));
     (void)p6_toggle_init(&ui->auth_reveal_toggle, ID_SH_REVEAL_SW, "Reveal Token", 12U, false);
 
-    ui->ext_selected_item = -1;
+    (void)ush_selection_open(&ui->ext_sel);
+    ui->ext_sel_anchor = -1;
+    ui->ext_sel_focus = -1;
+    ui->ext_sel_section = -1;
+    mzt_col_table_init_ext_tracks(&ui->ext_track_cols);
+    ui->ext_sort_col = MZT_CK_TRACK;
+    ui->ext_sort_desc = false;
     ui->last_synced_volume = -1.0;
     return ui;
 }
@@ -2015,6 +2022,24 @@ void mzt_ui_destroy(mzt_ui *ui) {
     free(ui->vis_rs_rows);
     free(ui->tmp_filtered_indices);
     free(ui->ext_sec_collapsed);
+    free(ui->ext_sec_scroll_x);
+    free(ui->ext_sec_max_scroll_x);
+    free(ui->ext_carousels);
+    ush_selection_close(ui->ext_sel);
+    free(ui->ext_vis_order);
+    free(ui->ext_vis_order_y);
+    free(ui->ext_vis_order_h);
+    free(ui->ext_vis_art);
+    for (int i = 0; i < ui->ext_tab_pref_count; ++i) {
+        free(ui->ext_tab_prefs[i].order);
+        free(ui->ext_tab_prefs[i].hidden);
+    }
+    free(ui->ext_tab_prefs);
+    for (int i = 0; i < ui->ext_shelf_pref_count; ++i) {
+        free(ui->ext_shelf_prefs[i].hidden);
+    }
+    free(ui->ext_shelf_prefs);
+    free(ui->ext_disc_shelves);
     free(ui->ext_nav_stack);
     free(ui->ext_hits);
     free(ui->ext_drop_items);
@@ -2044,6 +2069,7 @@ void mzt_ui_set_paths(mzt_ui *ui, const mzt_paths *paths) {
         mzt_paths_layout_file(&ui->paths, ui->layout_path, sizeof(ui->layout_path));
     }
     mzt_dialogs_load_keybindings(ui);
+    mzt_ext_prefs_load(ui);
 }
 
 static const char *effective_group_mode(const mzt_ui *ui) {
@@ -2495,6 +2521,16 @@ int mzt_ext_find_dest_index(const mzt_ext_info *ext, const char *dest_id) {
     return -1;
 }
 
+bool mzt_ext_has_catalogue_action(const mzt_ext_info *ext, const char *action_id) {
+    if (ext == NULL || action_id == NULL || action_id[0] == '\0') return false;
+    for (int i = 0; i < ext->action_count; ++i) {
+        if (strcmp(ext->actions[i].id, action_id) == 0 && ext->actions[i].has_catalogue) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool mzt_ext_item_is_browsable(const mzt_ext_item *it) {
     if (it == NULL || it->key[0] == '\0') return false;
     return strcasecmp(it->kind, "release") == 0 ||
@@ -2508,6 +2544,58 @@ bool mzt_ext_item_is_browsable(const mzt_ext_item *it) {
            (!it->playable && strcasecmp(it->kind, "track") != 0 && strcasecmp(it->kind, "recording") != 0);
 }
 
+bool mzt_ext_item_is_playable_collection(const mzt_ext_item *it) {
+    if (it == NULL) return false;
+    return strcasecmp(it->kind, "playlist") == 0 ||
+           strcasecmp(it->kind, "release") == 0 ||
+           strcasecmp(it->kind, "release_group") == 0 ||
+           strcasecmp(it->kind, "album") == 0;
+}
+
+bool mzt_ext_item_is_track_like(const mzt_ext_item *it) {
+    if (it == NULL) return false;
+    return strcasecmp(it->kind, "track") == 0 || strcasecmp(it->kind, "recording") == 0;
+}
+
+void mzt_ext_format_media_uri(const char *ext_id, const char *delivering_key, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) return;
+    out[0] = '\0';
+    if (ext_id == NULL || ext_id[0] == '\0' || delivering_key == NULL || delivering_key[0] == '\0') return;
+    int n = snprintf(out, cap, "muzaiten-ext:%s/", ext_id);
+    if (n <= 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return;
+    }
+    size_t pos = (size_t)n;
+    static const char hex[] = "0123456789ABCDEF";
+    for (const unsigned char *p = (const unsigned char *)delivering_key; *p != '\0'; ++p) {
+        unsigned char c = *p;
+        bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~';
+        if (unreserved) {
+            if (pos + 1U >= cap) break;
+            out[pos++] = (char)c;
+        } else {
+            if (pos + 3U >= cap) break;
+            out[pos++] = '%';
+            out[pos++] = hex[(c >> 4U) & 0x0FU];
+            out[pos++] = hex[c & 0x0FU];
+        }
+    }
+    out[pos] = '\0';
+}
+
+void mzt_ext_format_art_key(const char *ext_id, const char *art_ref, int size_px, char out[384]) {
+    if (out == NULL) return;
+    out[0] = '\0';
+    if (ext_id == NULL || ext_id[0] == '\0' || art_ref == NULL || art_ref[0] == '\0') return;
+    if (size_px > 0) {
+        snprintf(out, 384U, "ext:%s:%s@%d", ext_id, art_ref, size_px);
+    } else {
+        snprintf(out, 384U, "ext:%s:%s", ext_id, art_ref);
+    }
+}
+
 void mzt_ext_nav_clear(mzt_ui *ui) {
     if (ui == NULL) return;
     ui->ext_nav_count = 0;
@@ -2515,6 +2603,17 @@ void mzt_ext_nav_clear(mzt_ui *ui) {
 
 bool mzt_ext_nav_push(mzt_ui *ui, const mzt_ext_nav_entry *entry) {
     if (ui == NULL || entry == NULL) return false;
+    if (ui->ext_nav_count > 0) {
+        const mzt_ext_nav_entry *top = &ui->ext_nav_stack[ui->ext_nav_count - 1];
+        if (top->is_detail == entry->is_detail &&
+            strcmp(top->service, entry->service) == 0 &&
+            strcmp(top->item_type, entry->item_type) == 0 &&
+            strcmp(top->key, entry->key) == 0 &&
+            strcasecmp(top->kind, entry->kind) == 0 &&
+            strcmp(top->title, entry->title) == 0) {
+            return true;
+        }
+    }
     if (ui->ext_nav_count >= ui->ext_nav_cap) {
         int ncap = ui->ext_nav_cap == 0 ? 8 : ui->ext_nav_cap * 2;
         mzt_ext_nav_entry *arr = (mzt_ext_nav_entry *)realloc(ui->ext_nav_stack, (size_t)ncap * sizeof(*arr));
@@ -2561,6 +2660,739 @@ void mzt_ext_sec_toggle_collapsed(mzt_ui *ui, int sec_idx) {
         ui->ext_sec_collapsed_cap = ncap;
     }
     ui->ext_sec_collapsed[sec_idx] = !ui->ext_sec_collapsed[sec_idx];
+}
+
+double mzt_ext_sec_get_scroll_x(const mzt_ui *ui, int sec_idx) {
+    if (ui == NULL || sec_idx < 0 || sec_idx >= ui->ext_sec_scroll_cap || ui->ext_sec_scroll_x == NULL) {
+        return 0.0;
+    }
+    return ui->ext_sec_scroll_x[sec_idx];
+}
+
+double mzt_ext_sec_get_max_scroll_x(const mzt_ui *ui, int sec_idx) {
+    if (ui == NULL || sec_idx < 0 || sec_idx >= ui->ext_sec_scroll_cap || ui->ext_sec_max_scroll_x == NULL) {
+        return 0.0;
+    }
+    return ui->ext_sec_max_scroll_x[sec_idx];
+}
+
+void mzt_ext_sec_set_scroll_x(mzt_ui *ui, int sec_idx, double scroll_x, double max_scroll_x) {
+    if (ui == NULL || sec_idx < 0) return;
+    if (sec_idx >= ui->ext_sec_scroll_cap) {
+        int ncap = ui->ext_sec_scroll_cap == 0 ? 16 : ui->ext_sec_scroll_cap;
+        while (ncap <= sec_idx) ncap *= 2;
+        double *sx = (double *)realloc(ui->ext_sec_scroll_x, (size_t)ncap * sizeof(*sx));
+        double *mx = (double *)realloc(ui->ext_sec_max_scroll_x, (size_t)ncap * sizeof(*mx));
+        if (sx == NULL || mx == NULL) {
+            if (sx != NULL) ui->ext_sec_scroll_x = sx;
+            if (mx != NULL) ui->ext_sec_max_scroll_x = mx;
+            return;
+        }
+        for (int i = ui->ext_sec_scroll_cap; i < ncap; ++i) {
+            sx[i] = 0.0;
+            mx[i] = 0.0;
+        }
+        ui->ext_sec_scroll_x = sx;
+        ui->ext_sec_max_scroll_x = mx;
+        ui->ext_sec_scroll_cap = ncap;
+    }
+    if (max_scroll_x < 0.0) max_scroll_x = 0.0;
+    if (scroll_x < 0.0) scroll_x = 0.0;
+    if (scroll_x > max_scroll_x) scroll_x = max_scroll_x;
+    ui->ext_sec_scroll_x[sec_idx] = scroll_x;
+    ui->ext_sec_max_scroll_x[sec_idx] = max_scroll_x;
+}
+
+void mzt_ext_carousels_clear(mzt_ui *ui) {
+    if (ui == NULL) return;
+    ui->ext_carousel_count = 0;
+}
+
+bool mzt_ext_carousels_push(mzt_ui *ui, int sec_idx, const gishur_box *rect) {
+    if (ui == NULL || rect == NULL) return false;
+    if (ui->ext_carousel_count >= ui->ext_carousel_cap) {
+        int ncap = ui->ext_carousel_cap == 0 ? 8 : ui->ext_carousel_cap * 2;
+        mzt_ext_carousel_zone *arr = (mzt_ext_carousel_zone *)realloc(ui->ext_carousels, (size_t)ncap * sizeof(*arr));
+        if (arr == NULL) return false;
+        ui->ext_carousels = arr;
+        ui->ext_carousel_cap = ncap;
+    }
+    ui->ext_carousels[ui->ext_carousel_count++] = (mzt_ext_carousel_zone){
+        .sec_idx = sec_idx,
+        .rect = *rect,
+    };
+    return true;
+}
+
+int mzt_ext_carousel_at(const mzt_ui *ui, float mx, float my) {
+    if (ui == NULL || ui->ext_carousels == NULL) return -1;
+    for (int i = ui->ext_carousel_count - 1; i >= 0; --i) {
+        if (mzt_point_in_box(mx, my, &ui->ext_carousels[i].rect)) {
+            return ui->ext_carousels[i].sec_idx;
+        }
+    }
+    return -1;
+}
+
+void mzt_ext_vis_art_clear(mzt_ui *ui) {
+    if (ui == NULL) return;
+    ui->ext_vis_art_count = 0;
+}
+
+bool mzt_ext_vis_art_push(mzt_ui *ui, int item_index, int size_px, bool is_detail) {
+    if (ui == NULL) return false;
+    for (int i = 0; i < ui->ext_vis_art_count; ++i) {
+        if (ui->ext_vis_art[i].item_index == item_index &&
+            ui->ext_vis_art[i].size_px == size_px &&
+            ui->ext_vis_art[i].is_detail == is_detail) {
+            return true;
+        }
+    }
+    if (ui->ext_vis_art_count >= ui->ext_vis_art_cap) {
+        int ncap = ui->ext_vis_art_cap == 0 ? 32 : ui->ext_vis_art_cap * 2;
+        mzt_ext_vis_art *arr = (mzt_ext_vis_art *)realloc(ui->ext_vis_art, (size_t)ncap * sizeof(*arr));
+        if (arr == NULL) return false;
+        ui->ext_vis_art = arr;
+        ui->ext_vis_art_cap = ncap;
+    }
+    ui->ext_vis_art[ui->ext_vis_art_count++] = (mzt_ext_vis_art){
+        .item_index = item_index,
+        .size_px = size_px,
+        .is_detail = is_detail,
+    };
+    return true;
+}
+
+void mzt_ext_vis_order_clear(mzt_ui *ui) {
+    if (ui == NULL) return;
+    ui->ext_vis_order_count = 0;
+}
+
+bool mzt_ext_vis_order_push(mzt_ui *ui, int item_index, float content_y, float item_h) {
+    if (ui == NULL || item_index < 0) return false;
+    if (ui->ext_vis_order_count >= ui->ext_vis_order_cap) {
+        int ncap = ui->ext_vis_order_cap == 0 ? 64 : ui->ext_vis_order_cap * 2;
+        int *oi = (int *)realloc(ui->ext_vis_order, (size_t)ncap * sizeof(*oi));
+        float *oy = (float *)realloc(ui->ext_vis_order_y, (size_t)ncap * sizeof(*oy));
+        float *oh = (float *)realloc(ui->ext_vis_order_h, (size_t)ncap * sizeof(*oh));
+        if (oi == NULL || oy == NULL || oh == NULL) {
+            if (oi != NULL) ui->ext_vis_order = oi;
+            if (oy != NULL) ui->ext_vis_order_y = oy;
+            if (oh != NULL) ui->ext_vis_order_h = oh;
+            return false;
+        }
+        ui->ext_vis_order = oi;
+        ui->ext_vis_order_y = oy;
+        ui->ext_vis_order_h = oh;
+        ui->ext_vis_order_cap = ncap;
+    }
+    int idx = ui->ext_vis_order_count++;
+    ui->ext_vis_order[idx] = item_index;
+    ui->ext_vis_order_y[idx] = content_y;
+    ui->ext_vis_order_h[idx] = item_h;
+    return true;
+}
+
+void mzt_ext_sel_clear(mzt_ui *ui) {
+    if (ui == NULL) return;
+    if (ui->ext_sel != NULL) ush_selection_clear(ui->ext_sel);
+    ui->ext_sel_anchor = -1;
+    ui->ext_sel_focus = -1;
+}
+
+bool mzt_ext_sel_contains(const mzt_ui *ui, int row) {
+    if (ui == NULL || ui->ext_sel == NULL || row < 0) return false;
+    return ush_selection_contains(ui->ext_sel, (size_t)row);
+}
+
+size_t mzt_ext_sel_count(const mzt_ui *ui) {
+    if (ui == NULL || ui->ext_sel == NULL) return 0U;
+    return ush_selection_count(ui->ext_sel);
+}
+
+int mzt_ext_sel_focus(const mzt_ui *ui) {
+    if (ui == NULL) return -1;
+    if (ui->ext_sel_focus >= 0) return ui->ext_sel_focus;
+    size_t f = 0U;
+    if (ui->ext_sel != NULL && ush_selection_focus(ui->ext_sel, &f)) return (int)f;
+    return -1;
+}
+
+int mzt_ext_sel_anchor(const mzt_ui *ui) {
+    if (ui == NULL) return -1;
+    if (ui->ext_sel_anchor >= 0) return ui->ext_sel_anchor;
+    size_t a = 0U;
+    if (ui->ext_sel != NULL && ush_selection_anchor(ui->ext_sel, &a)) return (int)a;
+    return -1;
+}
+
+void mzt_ext_sel_set_single(mzt_ui *ui, int row, size_t total_items) {
+    if (ui == NULL || ui->ext_sel == NULL) return;
+    if (row < 0) {
+        mzt_ext_sel_clear(ui);
+        return;
+    }
+    size_t cap = total_items > (size_t)row ? total_items : (size_t)row + 1U;
+    (void)ush_selection_click(ui->ext_sel, (size_t)row, cap, USH_MOD_NONE);
+    ui->ext_sel_anchor = row;
+    ui->ext_sel_focus = row;
+}
+
+void mzt_ext_sel_range_visual(mzt_ui *ui, int anchor_row, int target_row, size_t total_items, bool additive) {
+    if (ui == NULL || ui->ext_sel == NULL || target_row < 0) return;
+    if (anchor_row < 0) anchor_row = target_row;
+    size_t cap = total_items;
+    if ((size_t)anchor_row >= cap) cap = (size_t)anchor_row + 1U;
+    if ((size_t)target_row >= cap) cap = (size_t)target_row + 1U;
+
+    size_t *saved = NULL;
+    size_t saved_n = 0U;
+    if (additive) {
+        const size_t *cur = ush_selection_indices(ui->ext_sel, &saved_n);
+        if (cur != NULL && saved_n > 0U) {
+            saved = (size_t *)malloc(saved_n * sizeof(*saved));
+            if (saved != NULL) memcpy(saved, cur, saved_n * sizeof(*saved));
+            else saved_n = 0U;
+        }
+    }
+
+    int pos_a = -1, pos_b = -1;
+    for (int i = 0; i < ui->ext_vis_order_count; ++i) {
+        if (ui->ext_vis_order[i] == anchor_row && pos_a < 0) pos_a = i;
+        if (ui->ext_vis_order[i] == target_row && pos_b < 0) pos_b = i;
+    }
+
+    ush_selection_clear(ui->ext_sel);
+    if (saved != NULL) {
+        for (size_t i = 0U; i < saved_n; ++i) {
+            size_t need = saved[i] >= cap ? saved[i] + 1U : cap;
+            if (!ush_selection_contains(ui->ext_sel, saved[i])) {
+                (void)ush_selection_click(ui->ext_sel, saved[i], need, USH_MOD_CTRL);
+            }
+        }
+        free(saved);
+    }
+
+    if (pos_a >= 0 && pos_b >= 0) {
+        int lo = pos_a < pos_b ? pos_a : pos_b;
+        int hi = pos_a < pos_b ? pos_b : pos_a;
+        for (int p = lo; p <= hi; ++p) {
+            int r = ui->ext_vis_order[p];
+            if (r < 0) continue;
+            size_t need = (size_t)r >= cap ? (size_t)r + 1U : cap;
+            if (!ush_selection_contains(ui->ext_sel, (size_t)r)) {
+                (void)ush_selection_click(ui->ext_sel, (size_t)r, need, USH_MOD_CTRL);
+            }
+        }
+    } else {
+        int lo = anchor_row < target_row ? anchor_row : target_row;
+        int hi = anchor_row < target_row ? target_row : anchor_row;
+        for (int r = lo; r <= hi; ++r) {
+            size_t need = (size_t)r >= cap ? (size_t)r + 1U : cap;
+            if (!ush_selection_contains(ui->ext_sel, (size_t)r)) {
+                (void)ush_selection_click(ui->ext_sel, (size_t)r, need, USH_MOD_CTRL);
+            }
+        }
+    }
+    ui->ext_sel_anchor = anchor_row;
+    ui->ext_sel_focus = target_row;
+}
+
+void mzt_ext_sel_click(mzt_ui *ui, int row, size_t total_items, bool shift, bool ctrl) {
+    if (ui == NULL || ui->ext_sel == NULL || row < 0) return;
+    size_t cap = total_items > (size_t)row ? total_items : (size_t)row + 1U;
+    if (shift) {
+        int anchor = mzt_ext_sel_anchor(ui);
+        if (anchor < 0) anchor = row;
+        mzt_ext_sel_range_visual(ui, anchor, row, cap, ctrl);
+    } else if (ctrl) {
+        (void)ush_selection_click(ui->ext_sel, (size_t)row, cap, USH_MOD_CTRL);
+        ui->ext_sel_anchor = row;
+        ui->ext_sel_focus = row;
+    } else {
+        mzt_ext_sel_set_single(ui, row, cap);
+    }
+}
+
+void mzt_ext_sel_select_rows(mzt_ui *ui, const int *rows, size_t count, size_t total_items) {
+    if (ui == NULL || ui->ext_sel == NULL) return;
+    ush_selection_clear(ui->ext_sel);
+    if (rows == NULL || count == 0U) {
+        ui->ext_sel_anchor = -1;
+        ui->ext_sel_focus = -1;
+        return;
+    }
+    size_t cap = total_items;
+    for (size_t i = 0U; i < count; ++i) {
+        if (rows[i] >= 0 && (size_t)rows[i] >= cap) cap = (size_t)rows[i] + 1U;
+    }
+    int first = -1, last = -1;
+    for (size_t i = 0U; i < count; ++i) {
+        if (rows[i] < 0) continue;
+        if (first < 0) first = rows[i];
+        last = rows[i];
+        if (!ush_selection_contains(ui->ext_sel, (size_t)rows[i])) {
+            (void)ush_selection_click(ui->ext_sel, (size_t)rows[i], cap, USH_MOD_CTRL);
+        }
+    }
+    ui->ext_sel_anchor = first;
+    ui->ext_sel_focus = last;
+}
+
+size_t mzt_ext_sel_copy_rows(const mzt_ui *ui, int *out_rows, size_t cap) {
+    if (ui == NULL || ui->ext_sel == NULL) return 0U;
+    size_t n = 0U;
+    const size_t *idx = ush_selection_indices(ui->ext_sel, &n);
+    if (idx == NULL || n == 0U) return 0U;
+    if (out_rows == NULL || cap == 0U) return n;
+    size_t w = 0U;
+    for (size_t i = 0U; i < n && w < cap; ++i) {
+        out_rows[w++] = (int)idx[i];
+    }
+    return w;
+}
+
+void mzt_ext_disc_shelves_clear(mzt_ui *ui) {
+    if (ui == NULL) return;
+    ui->ext_disc_shelf_count = 0;
+}
+
+bool mzt_ext_disc_shelves_push(mzt_ui *ui, const char *key, const char *title) {
+    if (ui == NULL || key == NULL || key[0] == '\0') return false;
+    for (int i = 0; i < ui->ext_disc_shelf_count; ++i) {
+        if (strcmp(ui->ext_disc_shelves[i].key, key) == 0) return true;
+    }
+    if (ui->ext_disc_shelf_count >= ui->ext_disc_shelf_cap) {
+        int ncap = ui->ext_disc_shelf_cap == 0 ? 16 : ui->ext_disc_shelf_cap * 2;
+        mzt_ext_discovered_shelf *arr = (mzt_ext_discovered_shelf *)realloc(
+            ui->ext_disc_shelves, (size_t)ncap * sizeof(*arr));
+        if (arr == NULL) return false;
+        ui->ext_disc_shelves = arr;
+        ui->ext_disc_shelf_cap = ncap;
+    }
+    mzt_ext_discovered_shelf *d = &ui->ext_disc_shelves[ui->ext_disc_shelf_count++];
+    cat_copy(d->key, sizeof(d->key), key);
+    cat_copy(d->title, sizeof(d->title), (title != NULL && title[0] != '\0') ? title : key);
+    return true;
+}
+
+void mzt_ext_normalize_shelf_key(const char *heading, int fallback_idx, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) return;
+    if (heading != NULL) {
+        const char *s = heading;
+        while (*s != '\0' && isspace((unsigned char)*s)) s++;
+        size_t len = strlen(s);
+        while (len > 0U && isspace((unsigned char)s[len - 1U])) len--;
+        if (len > 0U) {
+            if (len >= cap) len = cap - 1U;
+            for (size_t i = 0U; i < len; ++i) {
+                out[i] = (char)tolower((unsigned char)s[i]);
+            }
+            out[len] = '\0';
+            return;
+        }
+    }
+    snprintf(out, cap, "section-%d", fallback_idx);
+}
+
+static mzt_ext_shelf_pref *ext_find_shelf_pref(mzt_ui *ui, const char *page_key, bool create) {
+    if (ui == NULL || page_key == NULL || page_key[0] == '\0') return NULL;
+    for (int i = 0; i < ui->ext_shelf_pref_count; ++i) {
+        if (strcmp(ui->ext_shelf_prefs[i].page_key, page_key) == 0) return &ui->ext_shelf_prefs[i];
+    }
+    if (!create) return NULL;
+    if (ui->ext_shelf_pref_count >= ui->ext_shelf_pref_cap) {
+        int ncap = ui->ext_shelf_pref_cap == 0 ? 8 : ui->ext_shelf_pref_cap * 2;
+        mzt_ext_shelf_pref *arr = (mzt_ext_shelf_pref *)realloc(ui->ext_shelf_prefs, (size_t)ncap * sizeof(*arr));
+        if (arr == NULL) return NULL;
+        ui->ext_shelf_prefs = arr;
+        ui->ext_shelf_pref_cap = ncap;
+    }
+    mzt_ext_shelf_pref *p = &ui->ext_shelf_prefs[ui->ext_shelf_pref_count++];
+    memset(p, 0, sizeof(*p));
+    cat_copy(p->page_key, sizeof(p->page_key), page_key);
+    return p;
+}
+
+static mzt_ext_tab_pref *ext_find_tab_pref(mzt_ui *ui, const char *ext_id, bool create) {
+    if (ui == NULL || ext_id == NULL || ext_id[0] == '\0') return NULL;
+    for (int i = 0; i < ui->ext_tab_pref_count; ++i) {
+        if (strcmp(ui->ext_tab_prefs[i].ext_id, ext_id) == 0) return &ui->ext_tab_prefs[i];
+    }
+    if (!create) return NULL;
+    if (ui->ext_tab_pref_count >= ui->ext_tab_pref_cap) {
+        int ncap = ui->ext_tab_pref_cap == 0 ? 8 : ui->ext_tab_pref_cap * 2;
+        mzt_ext_tab_pref *arr = (mzt_ext_tab_pref *)realloc(ui->ext_tab_prefs, (size_t)ncap * sizeof(*arr));
+        if (arr == NULL) return NULL;
+        ui->ext_tab_prefs = arr;
+        ui->ext_tab_pref_cap = ncap;
+    }
+    mzt_ext_tab_pref *p = &ui->ext_tab_prefs[ui->ext_tab_pref_count++];
+    memset(p, 0, sizeof(*p));
+    cat_copy(p->ext_id, sizeof(p->ext_id), ext_id);
+    return p;
+}
+
+static void ext_format_page_key(const char *ext_id, const char *dest_id, char out[160]) {
+    const char *e = (ext_id != NULL && ext_id[0] != '\0') ? ext_id : "demo";
+    const char *d = (dest_id != NULL && dest_id[0] != '\0') ? dest_id : "home";
+    snprintf(out, 160U, "%s:%s", e, d);
+}
+
+bool mzt_ext_shelf_is_hidden(const mzt_ui *ui, const char *ext_id, const char *dest_id, const char *shelf_key) {
+    if (ui == NULL || shelf_key == NULL || shelf_key[0] == '\0') return false;
+    char pkey[160];
+    ext_format_page_key(ext_id, dest_id, pkey);
+    for (int i = 0; i < ui->ext_shelf_pref_count; ++i) {
+        if (strcmp(ui->ext_shelf_prefs[i].page_key, pkey) != 0) continue;
+        for (int j = 0; j < ui->ext_shelf_prefs[i].hidden_count; ++j) {
+            if (strcmp(ui->ext_shelf_prefs[i].hidden[j], shelf_key) == 0) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+void mzt_ext_shelf_set_hidden(mzt_ui *ui, const char *ext_id, const char *dest_id, const char *shelf_key, bool hidden) {
+    if (ui == NULL || shelf_key == NULL || shelf_key[0] == '\0') return;
+    char pkey[160];
+    ext_format_page_key(ext_id, dest_id, pkey);
+    mzt_ext_shelf_pref *p = ext_find_shelf_pref(ui, pkey, hidden);
+    if (p == NULL) return;
+    int found = -1;
+    for (int i = 0; i < p->hidden_count; ++i) {
+        if (strcmp(p->hidden[i], shelf_key) == 0) { found = i; break; }
+    }
+    if (hidden) {
+        if (found < 0) {
+            if (p->hidden_count >= p->hidden_cap) {
+                int ncap = p->hidden_cap == 0 ? 8 : p->hidden_cap * 2;
+                char (*arr)[128] = (char (*)[128])realloc(p->hidden, (size_t)ncap * sizeof(*arr));
+                if (arr == NULL) return;
+                p->hidden = arr;
+                p->hidden_cap = ncap;
+            }
+            cat_copy(p->hidden[p->hidden_count++], 128U, shelf_key);
+        }
+    } else if (found >= 0) {
+        for (int i = found; i + 1 < p->hidden_count; ++i) {
+            memcpy(p->hidden[i], p->hidden[i + 1], 128U);
+        }
+        p->hidden_count--;
+    }
+    mzt_ext_prefs_save(ui);
+}
+
+void mzt_ext_shelves_show_all(mzt_ui *ui, const char *ext_id, const char *dest_id) {
+    if (ui == NULL) return;
+    char pkey[160];
+    ext_format_page_key(ext_id, dest_id, pkey);
+    mzt_ext_shelf_pref *p = ext_find_shelf_pref(ui, pkey, false);
+    if (p != NULL) {
+        p->hidden_count = 0;
+        mzt_ext_prefs_save(ui);
+    }
+}
+
+bool mzt_ext_dest_is_hidden(const mzt_ui *ui, const char *ext_id, const char *dest_id) {
+    if (ui == NULL || dest_id == NULL || dest_id[0] == '\0') return false;
+    const char *eid = (ext_id != NULL && ext_id[0] != '\0') ? ext_id : "demo";
+    for (int i = 0; i < ui->ext_tab_pref_count; ++i) {
+        if (strcmp(ui->ext_tab_prefs[i].ext_id, eid) != 0) continue;
+        for (int j = 0; j < ui->ext_tab_prefs[i].hidden_count; ++j) {
+            if (strcasecmp(ui->ext_tab_prefs[i].hidden[j], dest_id) == 0) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+void mzt_ext_dest_set_hidden(mzt_ui *ui, const char *ext_id, const char *dest_id, bool hidden) {
+    if (ui == NULL || dest_id == NULL || dest_id[0] == '\0') return;
+    const char *eid = (ext_id != NULL && ext_id[0] != '\0') ? ext_id : "demo";
+    mzt_ext_tab_pref *p = ext_find_tab_pref(ui, eid, hidden);
+    if (p == NULL) return;
+    int found = -1;
+    for (int i = 0; i < p->hidden_count; ++i) {
+        if (strcasecmp(p->hidden[i], dest_id) == 0) { found = i; break; }
+    }
+    if (hidden) {
+        if (found < 0) {
+            if (p->hidden_count >= p->hidden_cap) {
+                int ncap = p->hidden_cap == 0 ? 8 : p->hidden_cap * 2;
+                char (*arr)[64] = (char (*)[64])realloc(p->hidden, (size_t)ncap * sizeof(*arr));
+                if (arr == NULL) return;
+                p->hidden = arr;
+                p->hidden_cap = ncap;
+            }
+            cat_copy(p->hidden[p->hidden_count++], 64U, dest_id);
+        }
+    } else if (found >= 0) {
+        for (int i = found; i + 1 < p->hidden_count; ++i) {
+            memcpy(p->hidden[i], p->hidden[i + 1], 64U);
+        }
+        p->hidden_count--;
+    }
+    mzt_ext_prefs_save(ui);
+}
+
+static const char *demo_dest_id_at(int i) {
+    static const char *const ids[7] = {
+        "home", "mixes", "explore", "library", "playlists", "liked", "history"
+    };
+    return (i >= 0 && i < 7) ? ids[i] : "";
+}
+
+int mzt_ext_build_ordered_dests(const mzt_ui *ui, const mzt_ext_info *ext, int *out_indices, int cap, bool include_hidden) {
+    if (out_indices == NULL || cap <= 0) return 0;
+    int total = (ext != NULL && ext->destination_count > 0) ? ext->destination_count : 7;
+    const char *eid = (ext != NULL && ext->id[0] != '\0') ? ext->id : "demo";
+
+    const mzt_ext_tab_pref *pref = NULL;
+    if (ui != NULL) {
+        for (int i = 0; i < ui->ext_tab_pref_count; ++i) {
+            if (strcmp(ui->ext_tab_prefs[i].ext_id, eid) == 0) { pref = &ui->ext_tab_prefs[i]; break; }
+        }
+    }
+
+    int raw[64];
+    int raw_n = 0;
+    bool used[64];
+    memset(used, 0, sizeof(used));
+    int lim = total < 64 ? total : 64;
+
+    if (pref != NULL) {
+        for (int oi = 0; oi < pref->order_count; ++oi) {
+            for (int di = 0; di < lim; ++di) {
+                if (used[di]) continue;
+                const char *did = (ext != NULL && ext->destination_count > 0) ? ext->destinations[di].id : demo_dest_id_at(di);
+                if (strcasecmp(pref->order[oi], did) == 0) {
+                    used[di] = true;
+                    raw[raw_n++] = di;
+                    break;
+                }
+            }
+        }
+    }
+    for (int di = 0; di < lim; ++di) {
+        if (!used[di]) raw[raw_n++] = di;
+    }
+
+    int out_n = 0;
+    for (int i = 0; i < raw_n && out_n < cap; ++i) {
+        int di = raw[i];
+        const char *did = (ext != NULL && ext->destination_count > 0) ? ext->destinations[di].id : demo_dest_id_at(di);
+        if (!include_hidden && mzt_ext_dest_is_hidden(ui, eid, did)) continue;
+        out_indices[out_n++] = di;
+    }
+    if (!include_hidden && out_n == 0) {
+        /* Keep at least all tabs visible if user hid everything. */
+        for (int i = 0; i < raw_n && out_n < cap; ++i) out_indices[out_n++] = raw[i];
+    }
+    return out_n;
+}
+
+void mzt_ext_dest_move(mzt_ui *ui, const mzt_ext_info *ext, const char *dest_id, int delta) {
+    if (ui == NULL || dest_id == NULL || dest_id[0] == '\0' || delta == 0) return;
+    const char *eid = (ext != NULL && ext->id[0] != '\0') ? ext->id : "demo";
+    int ord[64];
+    int n = mzt_ext_build_ordered_dests(ui, ext, ord, 64, true);
+    int pos = -1;
+    for (int i = 0; i < n; ++i) {
+        const char *did = (ext != NULL && ext->destination_count > 0) ? ext->destinations[ord[i]].id : demo_dest_id_at(ord[i]);
+        if (strcasecmp(did, dest_id) == 0) { pos = i; break; }
+    }
+    int target = pos + delta;
+    if (pos < 0 || target < 0 || target >= n) return;
+    int tmp = ord[pos];
+    ord[pos] = ord[target];
+    ord[target] = tmp;
+
+    mzt_ext_tab_pref *p = ext_find_tab_pref(ui, eid, true);
+    if (p == NULL) return;
+    if (n > p->order_cap) {
+        char (*arr)[64] = (char (*)[64])realloc(p->order, (size_t)n * sizeof(*arr));
+        if (arr == NULL) return;
+        p->order = arr;
+        p->order_cap = n;
+    }
+    p->order_count = n;
+    for (int i = 0; i < n; ++i) {
+        const char *did = (ext != NULL && ext->destination_count > 0) ? ext->destinations[ord[i]].id : demo_dest_id_at(ord[i]);
+        cat_copy(p->order[i], 64U, did);
+    }
+    mzt_ext_prefs_save(ui);
+}
+
+void mzt_ext_dest_reset(mzt_ui *ui, const char *ext_id) {
+    if (ui == NULL) return;
+    const char *eid = (ext_id != NULL && ext_id[0] != '\0') ? ext_id : "demo";
+    mzt_ext_tab_pref *p = ext_find_tab_pref(ui, eid, false);
+    if (p != NULL) {
+        p->order_count = 0;
+        p->hidden_count = 0;
+        mzt_ext_prefs_save(ui);
+    }
+}
+
+static void ext_prefs_file_path(const mzt_ui *ui, char out[PATH_MAX]) {
+    out[0] = '\0';
+    if (ui == NULL || ui->paths.state_dir[0] == '\0') return;
+    char sdir[PATH_MAX];
+    mzt_paths_state_dir_umber(&ui->paths, sdir, sizeof(sdir));
+    if (sdir[0] == '\0') return;
+    int nw = snprintf(out, PATH_MAX, "%s/extensions_prefs.json", sdir);
+    if (nw < 0 || (size_t)nw >= PATH_MAX) out[0] = '\0';
+}
+
+void mzt_ext_prefs_load(mzt_ui *ui) {
+    if (ui == NULL) return;
+    char path[PATH_MAX];
+    ext_prefs_file_path(ui, path);
+    if (path[0] == '\0') return;
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) return;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return; }
+    long sz = ftell(fp);
+    if (sz <= 0 || sz > 262144L) { fclose(fp); return; }
+    rewind(fp);
+    char *buf = (char *)malloc((size_t)sz + 1U);
+    if (buf == NULL) { fclose(fp); return; }
+    size_t rd = fread(buf, 1U, (size_t)sz, fp);
+    fclose(fp);
+    buf[rd] = '\0';
+
+    mzt_json *root = mzt_json_parse(buf, rd);
+    free(buf);
+    if (root == NULL || root->type != MZT_JSON_OBJECT) {
+        mzt_json_free(root);
+        return;
+    }
+
+    const mzt_json *tabs = mzt_json_get(root, "tabs");
+    if (tabs != NULL && tabs->type == MZT_JSON_OBJECT) {
+        for (size_t i = 0U; i < tabs->u.obj.len; ++i) {
+            const char *eid = tabs->u.obj.entries[i].key;
+            const mzt_json *entry = tabs->u.obj.entries[i].val;
+            if (eid == NULL || entry == NULL || entry->type != MZT_JSON_OBJECT) continue;
+            mzt_ext_tab_pref *p = ext_find_tab_pref(ui, eid, true);
+            if (p == NULL) continue;
+            const mzt_json *ord = mzt_json_get(entry, "order");
+            if (ord != NULL && ord->type == MZT_JSON_ARRAY) {
+                size_t n = mzt_json_len(ord);
+                if (n > 0U) {
+                    char (*arr)[64] = (char (*)[64])realloc(p->order, n * sizeof(*arr));
+                    if (arr != NULL) {
+                        p->order = arr;
+                        p->order_cap = (int)n;
+                        p->order_count = 0;
+                        for (size_t k = 0U; k < n; ++k) {
+                            const char *s = mzt_json_str(mzt_json_at(ord, k), "");
+                            if (s[0] != '\0') cat_copy(p->order[p->order_count++], 64U, s);
+                        }
+                    }
+                }
+            }
+            const mzt_json *hid = mzt_json_get(entry, "hidden");
+            if (hid != NULL && hid->type == MZT_JSON_ARRAY) {
+                size_t n = mzt_json_len(hid);
+                if (n > 0U) {
+                    char (*arr)[64] = (char (*)[64])realloc(p->hidden, n * sizeof(*arr));
+                    if (arr != NULL) {
+                        p->hidden = arr;
+                        p->hidden_cap = (int)n;
+                        p->hidden_count = 0;
+                        for (size_t k = 0U; k < n; ++k) {
+                            const char *s = mzt_json_str(mzt_json_at(hid, k), "");
+                            if (s[0] != '\0') cat_copy(p->hidden[p->hidden_count++], 64U, s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const mzt_json *shelves = mzt_json_get(root, "hidden_shelves");
+    if (shelves != NULL && shelves->type == MZT_JSON_OBJECT) {
+        for (size_t i = 0U; i < shelves->u.obj.len; ++i) {
+            const char *pkey = shelves->u.obj.entries[i].key;
+            const mzt_json *arrj = shelves->u.obj.entries[i].val;
+            if (pkey == NULL || arrj == NULL || arrj->type != MZT_JSON_ARRAY) continue;
+            size_t n = mzt_json_len(arrj);
+            if (n == 0U) continue;
+            mzt_ext_shelf_pref *p = ext_find_shelf_pref(ui, pkey, true);
+            if (p == NULL) continue;
+            char (*arr)[128] = (char (*)[128])realloc(p->hidden, n * sizeof(*arr));
+            if (arr != NULL) {
+                p->hidden = arr;
+                p->hidden_cap = (int)n;
+                p->hidden_count = 0;
+                for (size_t k = 0U; k < n; ++k) {
+                    const char *s = mzt_json_str(mzt_json_at(arrj, k), "");
+                    if (s[0] != '\0') cat_copy(p->hidden[p->hidden_count++], 128U, s);
+                }
+            }
+        }
+    }
+    mzt_json_free(root);
+}
+
+void mzt_ext_prefs_save(const mzt_ui *ui) {
+    if (ui == NULL || ui->paths.state_dir[0] == '\0') return;
+    char sdir[PATH_MAX];
+    mzt_paths_state_dir_umber(&ui->paths, sdir, sizeof(sdir));
+    if (sdir[0] == '\0') return;
+    if (!mzt_paths_mkdir_p(sdir, 0700)) return;
+    char path[PATH_MAX], tmp[PATH_MAX];
+    int n1 = snprintf(path, sizeof(path), "%s/extensions_prefs.json", sdir);
+    int n2 = snprintf(tmp, sizeof(tmp), "%s/extensions_prefs.json.tmp", sdir);
+    if (n1 < 0 || (size_t)n1 >= sizeof(path) || n2 < 0 || (size_t)n2 >= sizeof(tmp)) return;
+    FILE *fp = fopen(tmp, "wb");
+    if (fp == NULL) return;
+
+    char qbuf[512];
+    fputs("{\"tabs\":{", fp);
+    bool first_tab = true;
+    for (int i = 0; i < ui->ext_tab_pref_count; ++i) {
+        const mzt_ext_tab_pref *p = &ui->ext_tab_prefs[i];
+        if (p->order_count == 0 && p->hidden_count == 0) continue;
+        if (mzt_json_quote(p->ext_id, qbuf, sizeof(qbuf)) == 0U) continue;
+        fprintf(fp, "%s%s:{\"order\":[", first_tab ? "" : ",", qbuf);
+        first_tab = false;
+        for (int k = 0; k < p->order_count; ++k) {
+            if (mzt_json_quote(p->order[k], qbuf, sizeof(qbuf)) > 0U) {
+                fprintf(fp, "%s%s", k == 0 ? "" : ",", qbuf);
+            }
+        }
+        fputs("],\"hidden\":[", fp);
+        for (int k = 0; k < p->hidden_count; ++k) {
+            if (mzt_json_quote(p->hidden[k], qbuf, sizeof(qbuf)) > 0U) {
+                fprintf(fp, "%s%s", k == 0 ? "" : ",", qbuf);
+            }
+        }
+        fputs("]}", fp);
+    }
+    fputs("},\"hidden_shelves\":{", fp);
+    bool first_sh = true;
+    for (int i = 0; i < ui->ext_shelf_pref_count; ++i) {
+        const mzt_ext_shelf_pref *p = &ui->ext_shelf_prefs[i];
+        if (p->hidden_count == 0) continue;
+        if (mzt_json_quote(p->page_key, qbuf, sizeof(qbuf)) == 0U) continue;
+        fprintf(fp, "%s%s:[", first_sh ? "" : ",", qbuf);
+        first_sh = false;
+        for (int k = 0; k < p->hidden_count; ++k) {
+            if (mzt_json_quote(p->hidden[k], qbuf, sizeof(qbuf)) > 0U) {
+                fprintf(fp, "%s%s", k == 0 ? "" : ",", qbuf);
+            }
+        }
+        fputs("]", fp);
+    }
+    fputs("}}\n", fp);
+    if (fclose(fp) == 0) {
+        (void)rename(tmp, path);
+    } else {
+        (void)unlink(tmp);
+    }
 }
 
 void mzt_ext_hits_clear(mzt_ui *ui) {
@@ -2678,26 +3510,41 @@ static void sync_art_local_with_damage(mzt_ipc *ipc, const mzt_ipc_state *st, co
     }
 }
 
-static void sync_art_ext_with_damage(mzt_ipc *ipc, const mzt_ipc_state *st, const char *rk,
-                                     const char *ext_id, const char *conn_id,
-                                     const char *art_ref, const char *sha256, int art_res,
-                                     double now_ms, bool ext_ready_changed, int *art_budget) {
+static void sync_art_ext_cat_with_damage(mzt_ipc *ipc, const mzt_ipc_state *st, const char *rk,
+                                         const char *ext_id, const char *conn_id,
+                                         const char *art_ref, const char *sha256,
+                                         const char *route_id, const char *art_handle,
+                                         bool is_detail, uint64_t serial, int art_res,
+                                         double now_ms, bool ext_ready_changed, int *art_budget) {
     if (*art_budget <= 0 || rk == NULL || rk[0] == '\0' ||
         ext_id == NULL || ext_id[0] == '\0' || art_ref == NULL || art_ref[0] == '\0') {
         return;
     }
     const mzt_art_entry *e = mzt_ipc_artwork_entry(st, rk);
     if (e == NULL || e->status == MZT_ART_NONE) {
-        if (mzt_ipc_artwork_resolve_extension_ex(ipc, rk, ext_id, conn_id, art_ref, sha256, art_res, false)) {
+        if (mzt_ipc_artwork_resolve_extension_cat(ipc, rk, ext_id, conn_id, art_ref, sha256,
+                                                  route_id, art_handle, is_detail, serial,
+                                                  art_res, false)) {
             (*art_budget)--;
         }
         return;
     }
     if (mzt_ipc_artwork_needs_recheck(e, now_ms, ext_ready_changed)) {
-        if (mzt_ipc_artwork_resolve_extension_ex(ipc, rk, ext_id, conn_id, art_ref, sha256, art_res, true)) {
+        if (mzt_ipc_artwork_resolve_extension_cat(ipc, rk, ext_id, conn_id, art_ref, sha256,
+                                                  route_id, art_handle, is_detail, serial,
+                                                  art_res, true)) {
             (*art_budget)--;
         }
     }
+}
+
+static void sync_art_ext_with_damage(mzt_ipc *ipc, const mzt_ipc_state *st, const char *rk,
+                                     const char *ext_id, const char *conn_id,
+                                     const char *art_ref, const char *sha256, int art_res,
+                                     double now_ms, bool ext_ready_changed, int *art_budget) {
+    sync_art_ext_cat_with_damage(ipc, st, rk, ext_id, conn_id, art_ref, sha256,
+                                 NULL, NULL, false, 0ULL, art_res,
+                                 now_ms, ext_ready_changed, art_budget);
 }
 
 static void sync_art_visible_row(mzt_ipc *ipc, const mzt_ipc_state *st, const mzt_visible_row_meta *rm,
@@ -3150,24 +3997,48 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             }
         }
 
-        /* Uncapped extension catalogue artwork resolution (paced by art_budget/MAX_ART_INFLIGHT). */
+        /* Visible-first extension catalogue artwork resolution (detail hero 512, visible cards 160, visible rows 48). */
         if (st->ext_route_open && st->ext_active_id[0] != '\0') {
             if (st->ext_in_detail && st->ext_has_detail_root &&
                 st->ext_detail_root.artwork_ref[0] != '\0' && art_budget > 0) {
                 char rk[384];
-                snprintf(rk, sizeof(rk), "ext:%s:%s", st->ext_active_id, st->ext_detail_root.artwork_ref);
-                sync_art_ext_with_damage(ipc, st, rk, st->ext_active_id, st->ext_connection_id,
-                                         st->ext_detail_root.artwork_ref, st->ext_detail_root.artwork_sha256,
-                                         art_res, now_ms, ext_ready_changed, &art_budget);
+                mzt_ext_format_art_key(st->ext_active_id, st->ext_detail_root.artwork_ref, 512, rk);
+                sync_art_ext_cat_with_damage(ipc, st, rk, st->ext_active_id, st->ext_connection_id,
+                                             st->ext_detail_root.artwork_ref, st->ext_detail_root.artwork_sha256,
+                                             st->ext_route_id, st->ext_detail_root.artwork_handle,
+                                             true, st->ext_detail_serial, 512,
+                                             now_ms, ext_ready_changed, &art_budget);
             }
-            for (size_t i = 0U; i < st->ext_item_count && art_budget > 0; ++i) {
-                const mzt_ext_item *it = &st->ext_items[i];
+            for (int vi = 0; vi < ui->ext_vis_art_count && art_budget > 0; ++vi) {
+                const mzt_ext_vis_art *va = &ui->ext_vis_art[vi];
+                if (va->item_index < 0) continue;
+                if ((size_t)va->item_index >= st->ext_item_count) continue;
+                const mzt_ext_item *it = &st->ext_items[va->item_index];
                 if (it->artwork_ref[0] == '\0') continue;
+                int sz = va->size_px > 0 ? va->size_px : 160;
                 char rk[384];
-                snprintf(rk, sizeof(rk), "ext:%s:%s", st->ext_active_id, it->artwork_ref);
-                sync_art_ext_with_damage(ipc, st, rk, st->ext_active_id, st->ext_connection_id,
-                                         it->artwork_ref, it->artwork_sha256,
-                                         art_res, now_ms, ext_ready_changed, &art_budget);
+                mzt_ext_format_art_key(st->ext_active_id, it->artwork_ref, sz, rk);
+                uint64_t ser = va->is_detail ? st->ext_detail_serial : st->ext_page_serial;
+                sync_art_ext_cat_with_damage(ipc, st, rk, st->ext_active_id, st->ext_connection_id,
+                                             it->artwork_ref, it->artwork_sha256,
+                                             st->ext_route_id, it->artwork_handle,
+                                             va->is_detail, ser, sz,
+                                             now_ms, ext_ready_changed, &art_budget);
+            }
+            /* Near-bottom auto-pagination for finite collections with known total count (never dynamic feeds). */
+            if (st->ext_in_detail && !st->ext_detail_dynamic && !st->ext_detail_load_failed &&
+                !st->ext_loading && st->ext_has_more && st->ext_next_cursor[0] != '\0' &&
+                st->ext_total_count > 0 && (int)st->ext_item_count < st->ext_total_count &&
+                ui->last_ext_max_scroll > 0.0 && ui->ext_scroll_y >= ui->last_ext_max_scroll - 200.0 &&
+                strcmp(ui->ext_auto_paginated_cursor, st->ext_next_cursor) != 0) {
+                cat_copy(ui->ext_auto_paginated_cursor, sizeof(ui->ext_auto_paginated_cursor), st->ext_next_cursor);
+                if (st->ext_detail_root.key[0] != '\0') {
+                    (void)mzt_ipc_ext_catalogue_detail_ex(ipc, st->ext_detail_root.service,
+                                                          st->ext_detail_root.item_type,
+                                                          st->ext_detail_root.key,
+                                                          st->ext_detail_root.kind,
+                                                          st->ext_next_cursor);
+                }
             }
         }
     }
@@ -4179,18 +5050,8 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
     } else if (ui->view == MZT_VIEW_EXTENSIONS) {
         gishur_decl sh = gishur_decl_default(gishur_id_make(ID_EXT_SUBHDR), n_cp);
         sh.width = gishur_size_grow(0.0f, 0.0f);
-        sh.height = gishur_size_fixed(38.0f);
+        sh.height = gishur_size_fixed(40.0f);
         mzt_push_node(ui->gctx, &sh);
-
-        gishur_decl db = gishur_decl_default(gishur_id_make(ID_EXT_DEST_BAR), n_cp);
-        db.width = gishur_size_grow(0.0f, 0.0f);
-        db.height = gishur_size_fixed(30.0f);
-        mzt_push_node(ui->gctx, &db);
-
-        gishur_decl tel = gishur_decl_default(gishur_id_make(ID_EXT_TELEMETRY), n_cp);
-        tel.width = gishur_size_grow(0.0f, 0.0f);
-        tel.height = gishur_size_fixed(26.0f);
-        mzt_push_node(ui->gctx, &tel);
 
         gishur_decl lvp = gishur_decl_default(gishur_id_make(ID_LIST_VIEWPORT), n_cp);
         lvp.width = gishur_size_grow(0.0f, 0.0f);

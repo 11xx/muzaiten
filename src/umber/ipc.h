@@ -437,6 +437,7 @@ typedef struct mzt_ext_action_def {
     char id[64];
     char label[128];
     char placement[32];
+    bool has_catalogue;
 } mzt_ext_action_def;
 
 typedef struct mzt_ext_info {
@@ -491,11 +492,24 @@ typedef struct mzt_ext_item {
     char service[64];
     char item_type[64];
     char key[192];
+    char delivering_key[192];
     char artwork_ref[256];
     char artwork_sha256[96];
+    char artwork_handle[64];
+    char release_service[48];
+    char release_item[48];
+    char release_key[128];
+    char release_title[160];
+    char artist_service[48];
+    char artist_item[48];
+    char artist_key[128];
+    char artist_name[128];
     double duration_sec;
+    int track_number;
+    int rating;
     int row_index;
     uint64_t item_serial;
+    bool deliverable;
     bool playable;
 } mzt_ext_item;
 
@@ -920,9 +934,14 @@ typedef struct mzt_ipc_state {
     size_t ext_action_cap;
     bool ext_in_detail;
     bool ext_has_detail_root;
+    bool ext_detail_dynamic;
+    bool ext_detail_has_shelves;
+    bool ext_detail_load_failed;
     mzt_ext_item ext_detail_root;
     char ext_detail_title[192];
     char ext_detail_subtitle[256];
+    char ext_detail_header_sub[192];
+    char ext_detail_bio[512];
 
     /* Diagnostics */
     int diag_connected_clients;
@@ -1063,6 +1082,12 @@ bool mzt_ipc_artwork_resolve_extension_ex(mzt_ipc *c, const char *req_key,
                                           const char *extension_id, const char *connection_id,
                                           const char *artwork_ref, const char *sha256,
                                           int size, bool force_check);
+bool mzt_ipc_artwork_resolve_extension_cat(mzt_ipc *c, const char *req_key,
+                                           const char *extension_id, const char *connection_id,
+                                           const char *artwork_ref, const char *sha256,
+                                           const char *route_id, const char *artwork_handle,
+                                           bool detail, uint64_t serial,
+                                           int size, bool force_check);
 const char *mzt_ipc_artwork_lookup(const mzt_ipc_state *st, const char *req_key,
                                    bool *out_pending, bool *out_resolved);
 const mzt_art_entry *mzt_ipc_artwork_entry(const mzt_ipc_state *st, const char *req_key);
@@ -1199,6 +1224,11 @@ bool mzt_ipc_ext_catalogue_action(mzt_ipc *c, bool detail, uint64_t serial, int 
 bool mzt_ipc_ext_catalogue_direct_action(mzt_ipc *c, const char *action, int row_index, bool detail);
 bool mzt_ipc_ext_catalogue_direct_action_item(mzt_ipc *c, const char *action,
                                               const mzt_ext_item *it, bool detail);
+bool mzt_ipc_ext_catalogue_direct_action_rows(mzt_ipc *c, const char *action,
+                                              const int *rows, size_t row_count, bool detail,
+                                              int start_index, bool with_continuation);
+bool mzt_ipc_ext_catalogue_direct_action_root(mzt_ipc *c, const char *action);
+void mzt_ipc_ext_item_set_rating(mzt_ipc *c, int item_idx, int rating0to100);
 bool mzt_ipc_ext_accounts_list(mzt_ipc *c, const char *extension_id);
 bool mzt_ipc_ext_account_switch(mzt_ipc *c, const char *extension_id, const char *account_id,
                                 const char *label, const char *handle);
