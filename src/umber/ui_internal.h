@@ -1688,6 +1688,7 @@ void mzt_ctx_menu_add_check(mzt_ui *ui, const char *label, bool checked,
                             int action_id, int arg_int, const char *arg_str);
 void mzt_ctx_menu_add_header(mzt_ui *ui, const char *label);
 void mzt_ctx_menu_add_sep(mzt_ui *ui);
+void mzt_ctx_menu_update_hover(mzt_ui *ui, float mx, float my);
 bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window *win);
 bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st);
 bool mzt_ui_is_col_table_responsive_view(mzt_view v);

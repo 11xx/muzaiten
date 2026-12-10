@@ -1056,9 +1056,21 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
     });
     QVERIFY(plRename.value(QStringLiteral("ok")).toBool());
 
-    const QJsonObject plDelete = client.request(QStringLiteral("playlist-delete"), {{QStringLiteral("id"), plId}});
-    QVERIFY(plDelete.value(QStringLiteral("ok")).toBool());
+    // Pin #9: spontaneous queue reports queue_is_playlist_sourced == false in status and queue.
+    {
+        const QJsonObject stSpont = client.request(QStringLiteral("status"));
+        QVERIFY(stSpont.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(stSpont.value(QStringLiteral("queue_is_playlist_sourced")).toBool(true), false);
+        QCOMPARE(stSpont.value(QStringLiteral("queue")).toObject()
+                     .value(QStringLiteral("queue_is_playlist_sourced")).toBool(true), false);
+        QCOMPARE(stSpont.value(QStringLiteral("queue_source")).toObject()
+                     .value(QStringLiteral("queue_is_playlist_sourced")).toBool(true), false);
+        const QJsonObject qSpont = client.request(QStringLiteral("queue"));
+        QVERIFY(qSpont.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(qSpont.value(QStringLiteral("queue_is_playlist_sourced")).toBool(true), false);
+    }
 
+    // Save the spontaneous queue before playing the named playlist so we can restore it below.
     const QJsonObject snapSave = client.request(QStringLiteral("queue-snapshot-save-as"), {
         {QStringLiteral("name"), QStringLiteral("Saved Queue 1")},
     });
@@ -1070,6 +1082,25 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
     const QString savedSnapKey = savedSnaps.at(0).toObject().value(QStringLiteral("key")).toString();
     QVERIFY(!savedSnapKey.isEmpty());
 
+    // Pin #9: named-playlist queue reports queue_is_playlist_sourced == true in status and queue.
+    {
+        const QJsonObject plPlay = client.request(QStringLiteral("playlist-play"), {
+            {QStringLiteral("id"), plId},
+        });
+        QVERIFY(plPlay.value(QStringLiteral("ok")).toBool());
+        const QJsonObject stPl = client.request(QStringLiteral("status"));
+        QVERIFY(stPl.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(stPl.value(QStringLiteral("queue_is_playlist_sourced")).toBool(false), true);
+        QCOMPARE(stPl.value(QStringLiteral("queue")).toObject()
+                     .value(QStringLiteral("queue_is_playlist_sourced")).toBool(false), true);
+        QCOMPARE(stPl.value(QStringLiteral("queue_source")).toObject()
+                     .value(QStringLiteral("queue_is_playlist_sourced")).toBool(false), true);
+        const QJsonObject qPl = client.request(QStringLiteral("queue"));
+        QVERIFY(qPl.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(qPl.value(QStringLiteral("queue_is_playlist_sourced")).toBool(false), true);
+    }
+
+    // Inspect saved snapshot tracks before restoring it.
     const QJsonObject snapTracks = client.request(QStringLiteral("queue-snapshot-tracks"), {
         {QStringLiteral("key"), savedSnapKey},
         {QStringLiteral("offset"), 0},
@@ -1080,6 +1111,27 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
     QVERIFY(snapTracks.value(QStringLiteral("total_count")).toInt() >= 2);
     QCOMPARE(snapTracks.value(QStringLiteral("tracks")).toArray().size(),
              snapTracks.value(QStringLiteral("total_count")).toInt());
+
+    // Pin #9: restoring a Saved Queue clears playlist backing -> queue_is_playlist_sourced == false.
+    {
+        const QJsonObject snapRestore = client.request(QStringLiteral("queue-snapshot-restore"), {
+            {QStringLiteral("key"), savedSnapKey},
+        });
+        QVERIFY(snapRestore.value(QStringLiteral("ok")).toBool());
+        const QJsonObject stSaved = client.request(QStringLiteral("status"));
+        QVERIFY(stSaved.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(stSaved.value(QStringLiteral("queue_is_playlist_sourced")).toBool(true), false);
+        QCOMPARE(stSaved.value(QStringLiteral("queue")).toObject()
+                     .value(QStringLiteral("queue_is_playlist_sourced")).toBool(true), false);
+        QCOMPARE(stSaved.value(QStringLiteral("queue_source")).toObject()
+                     .value(QStringLiteral("queue_is_playlist_sourced")).toBool(true), false);
+        const QJsonObject qSaved = client.request(QStringLiteral("queue"));
+        QVERIFY(qSaved.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(qSaved.value(QStringLiteral("queue_is_playlist_sourced")).toBool(true), false);
+    }
+
+    const QJsonObject plDelete = client.request(QStringLiteral("playlist-delete"), {{QStringLiteral("id"), plId}});
+    QVERIFY(plDelete.value(QStringLiteral("ok")).toBool());
 
     // Queue autoplay and live-mirror toggles
     const QJsonObject autoplayOn = client.request(QStringLiteral("queue-set-autoplay"), {
@@ -3803,12 +3855,12 @@ for line in sys.stdin:
     QVERIFY(!artHandle0.isEmpty());
     QCOMPARE(artRef0, QStringLiteral("art-cat-1"));
 
-    // 1. Catalogue artwork path (route_id + artwork_handle): size 160 -> Header (96x96).
+    // 1. Catalogue artwork path (route_id + artwork_handle): size 96 -> Header (96x96).
     const QJsonObject catHeaderRep = admin.request(QStringLiteral("artwork-resolve"), {
         {QStringLiteral("source"), QStringLiteral("extension")},
         {QStringLiteral("route_id"), routeId},
         {QStringLiteral("artwork_handle"), artHandle0},
-        {QStringLiteral("size"), 160},
+        {QStringLiteral("size"), 96},
         {QStringLiteral("delivery"), QStringLiteral("path")},
     }, 10000);
     QVERIFY2(catHeaderRep.value(QStringLiteral("ok")).toBool(),
@@ -3825,7 +3877,21 @@ for line in sys.stdin:
         QCOMPARE(f.read(8), QByteArray("\x89PNG\r\n\x1a\n", 8));
     }
 
-    // 2. Catalogue artwork path at size 512 -> Detail (192x192).
+    // 2. Catalogue artwork path at size 160 & 512 -> Detail (192x192) so 160px+ cards never upscale 96px Header.
+    const QJsonObject catCardRep = admin.request(QStringLiteral("artwork-resolve"), {
+        {QStringLiteral("source"), QStringLiteral("extension")},
+        {QStringLiteral("route_id"), routeId},
+        {QStringLiteral("artwork_handle"), artHandle0},
+        {QStringLiteral("size"), 160},
+        {QStringLiteral("delivery"), QStringLiteral("path")},
+    }, 10000);
+    QVERIFY2(catCardRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(catCardRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(catCardRep.value(QStringLiteral("hit")).toBool(), true);
+    QCOMPARE(catCardRep.value(QStringLiteral("status")).toString(), QStringLiteral("ready"));
+    QCOMPARE(catCardRep.value(QStringLiteral("width")).toInt(), 192);
+    QCOMPARE(catCardRep.value(QStringLiteral("height")).toInt(), 192);
+
     const QJsonObject catDetailRep = admin.request(QStringLiteral("artwork-resolve"), {
         {QStringLiteral("source"), QStringLiteral("extension")},
         {QStringLiteral("route_id"), routeId},

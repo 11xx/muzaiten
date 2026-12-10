@@ -20,17 +20,20 @@ static void emit_cover_art_live(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t e
     uint32_t fallback = th->is_dark
         ? (uint32_t)MZT_IMG_ALBUM_FALLBACK_DARK
         : (uint32_t)MZT_IMG_ALBUM_FALLBACK_LIGHT;
+    float sx = (ui->scale_x > 0.0f) ? ui->scale_x : 1.0f;
+    float sy = (ui->scale_y > 0.0f) ? ui->scale_y : 1.0f;
+    int phys_px = (int)lroundf(fmaxf(b->width * sx, b->height * sy));
     uint32_t slot = 0U;
     if (png != NULL && png[0] != '\0') {
-        slot = mzt_icon_bank_resolve_png_file(&ui->icon_bank, ui->renderer_mut, th,
-                                              png, out_r, out_g, out_b);
+        slot = mzt_icon_bank_resolve_png_file_sized(&ui->icon_bank, ui->renderer_mut, th,
+                                                    png, phys_px, out_r, out_g, out_b);
         if (slot == fallback && audio_path != NULL && audio_path[0] != '\0') {
-            slot = mzt_icon_bank_resolve_cover(&ui->icon_bank, ui->renderer_mut, th,
-                                               audio_path, art_key, out_r, out_g, out_b);
+            slot = mzt_icon_bank_resolve_cover_sized(&ui->icon_bank, ui->renderer_mut, th,
+                                                     audio_path, art_key, phys_px, out_r, out_g, out_b);
         }
     } else {
-        slot = mzt_icon_bank_resolve_cover(&ui->icon_bank, ui->renderer_mut, th,
-                                           audio_path, art_key, out_r, out_g, out_b);
+        slot = mzt_icon_bank_resolve_cover_sized(&ui->icon_bank, ui->renderer_mut, th,
+                                                 audio_path, art_key, phys_px, out_r, out_g, out_b);
     }
     mzt_emit_image_xywh(ui, elem, slot, b->x, b->y, b->width, b->height,
                         radius, MZT_RGBA(255, 255, 255, 255), clip);
@@ -291,7 +294,11 @@ static void emit_ext_track_table_row(mzt_ui *ui, const mzt_ipc_state *ipc, const
             gishur_box thb = {floorf(cb.x + (cb.width - tsz) * 0.5f),
                               floorf(cb.y + (cb.height - tsz) * 0.5f),
                               tsz, tsz, gishur_attach_idx_invalid(), 0U};
-            emit_ext_cover_art(ui, ipc, ID_LIST_VIEWPORT, &thb, ridx, it, 48, is_detail, 2.0f, clip);
+            float esx = (ui->scale_x > 0.0f) ? ui->scale_x : 1.0f;
+            float esy = (ui->scale_y > 0.0f) ? ui->scale_y : 1.0f;
+            int row_phys = (int)ceilf(fmaxf(thb.width * esx, thb.height * esy));
+            int row_req = (row_phys <= 48) ? 48 : (row_phys <= 96 ? 96 : 192);
+            emit_ext_cover_art(ui, ipc, ID_LIST_VIEWPORT, &thb, ridx, it, row_req, is_detail, 2.0f, clip);
             break;
         }
         case MZT_CK_TITLE:
@@ -321,7 +328,7 @@ static void emit_ext_track_table_row(mzt_ui *ui, const mzt_ipc_state *ipc, const
                 rval = hstep * 10;
             }
             mzt_emit_stars_row(ui, ID_LIST_VIEWPORT, cb.x + 4.0f, cb.y + cb.height * 0.5f,
-                               rval, 11.0f, 9.5f, sel, rhov || rval > 0, clip);
+                               rval, 11.0f, 10.5f, sel, rhov || rval > 0, clip);
             (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_LIST_RATING, &cb, vp, ridx, sec_idx);
             break;
         }
@@ -1307,7 +1314,7 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
             }
         }
         mzt_emit_stars_row(ui, ID_PB_RATING_STRIP, b.x + 5.0f, b.y + b.height * 0.5f,
-                           disp_rating, 18.0f, 14.0f, false, true, 0U);
+                           disp_rating, 18.0f, 16.0f, false, true, 0U);
     }
 
     if (mzt_find_box_ui(ui, gf, ID_PB_FAV_BTN, &b)) {
@@ -2129,8 +2136,7 @@ static void emit_context_menu(mzt_ui *ui, float vw, float vh) {
             continue;
         }
         gishur_box ib = {px + 4.0f, cy, max_w - 8.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        bool mh = !it->disabled && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ib);
-        bool hov = mh || (!it->disabled && ui->ctx_menu.hover_idx == i);
+        bool hov = !it->disabled && (ui->ctx_menu.hover_idx == i);
         if (hov) {
             mzt_emit_fill(ui, ID_ROOT, &ib, 4.0f, th->accent, 0U);
         }
@@ -3378,14 +3384,11 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
     if (ui->view == MZT_VIEW_FILES) {
         mzt_refresh_files_entries_live(ui, ipc);
     }
-    if (ui->view == MZT_VIEW_QUEUE && ipc->conn == MZT_CONN_DEMO && !ui->queue_synced_banner) {
-        ui->queue_synced_banner = true;
-    }
+    ui->queue_synced_banner = ipc->queue_is_playlist_sourced;
     if (ipc->conn == MZT_CONN_CONNECTED) {
         ui->scrobbler_offline_mode = ipc->scrobblers_offline;
         ui->queue_live_mirror = ipc->queue_live_mirror;
         if (ipc->queue_autoplay_known) ui->autoplay_enabled = ipc->queue_autoplay;
-        if (ipc->queue_source_name[0] != '\0') ui->queue_synced_banner = true;
     }
     if (ipc->scrobblers_loaded) {
         ui->scrobbler_offline_mode = ipc->scrobblers_offline;
@@ -4912,10 +4915,10 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
 
             float star_y = cov.y + cov.height + 55.0f;
             float star_x0 = alb_align_left ? (b.x + 6.0f)
-                          : (alb_align_right ? (b.x + b.width - 84.0f)
-                                             : floorf(b.x + (b.width - 78.0f) * 0.5f));
+                          : (alb_align_right ? (b.x + b.width - 86.0f)
+                                             : floorf(b.x + (b.width - 80.0f) * 0.5f));
             mzt_emit_stars_row(ui, (uint32_t)tid, star_x0, star_y,
-                               al->avg_rating, 16.0f, 13.0f, false, true, aclip);
+                               al->avg_rating, 16.0f, 15.0f, false, true, aclip);
         }
 
         /* LibraryMusicExplorer uncapped inline tracklist drawer using responsive active_cols + viewport culling */
@@ -5007,7 +5010,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                                 2.0f, false, aclip, NULL, NULL, NULL);
                         } else if (ck == COL_KIND_RATING) {
                             mzt_emit_stars_row(ui, drid, cx + 4.0f, rb.y + rb.height * 0.5f,
-                                               tr->rating, 18.0f, 14.0f, false, true, aclip);
+                                               tr->rating, 18.0f, 16.0f, false, true, aclip);
                         } else {
                             const char *txt = "";
                             uint32_t st_id = STYLE_SMALL;
@@ -6017,8 +6020,12 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                             float cs = cb.width - 12.0f;
                                             if (cs < 60.0f) cs = 60.0f;
                                             gishur_box cov = {cb.x + 6.0f, cb.y + 6.0f, cs, cs, gishur_attach_idx_invalid(), 0U};
+                                            float csx = (ui->scale_x > 0.0f) ? ui->scale_x : 1.0f;
+                                            float csy = (ui->scale_y > 0.0f) ? ui->scale_y : 1.0f;
+                                            int card_phys = (int)ceilf(fmaxf(cov.width * csx, cov.height * csy));
+                                            int card_req = (card_phys <= 96) ? 96 : (card_phys <= 192 ? 192 : (card_phys <= 256 ? 256 : 512));
                                             emit_ext_cover_art(ui, ipc, ID_LIST_VIEWPORT, &cov, ridx, it,
-                                                               160, ipc->ext_in_detail, 4.0f, car_clip);
+                                                               card_req, ipc->ext_in_detail, 4.0f, car_clip);
                                             (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD, &cb, &cclip_rect, ridx, (int)si);
 
                                             bool card_playable = it->playable ||
@@ -6108,8 +6115,12 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                         float cs = cb.width - 12.0f;
                                         if (cs < 60.0f) cs = 60.0f;
                                         gishur_box cov = {cb.x + 6.0f, cb.y + 6.0f, cs, cs, gishur_attach_idx_invalid(), 0U};
+                                        float csx = (ui->scale_x > 0.0f) ? ui->scale_x : 1.0f;
+                                        float csy = (ui->scale_y > 0.0f) ? ui->scale_y : 1.0f;
+                                        int card_phys = (int)ceilf(fmaxf(cov.width * csx, cov.height * csy));
+                                        int card_req = (card_phys <= 96) ? 96 : (card_phys <= 192 ? 192 : (card_phys <= 256 ? 256 : 512));
                                         emit_ext_cover_art(ui, ipc, ID_LIST_VIEWPORT, &cov, ridx, it,
-                                                           160, ipc->ext_in_detail, 4.0f, eclip);
+                                                           card_req, ipc->ext_in_detail, 4.0f, eclip);
                                         (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_CARD, &cb, &vp, ridx, (int)si);
 
                                         bool card_playable = it->playable ||
@@ -6784,7 +6795,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                     bool show_unrated = !(fe != NULL && fe->is_dir);
                     mzt_emit_stars_row(ui, (uint32_t)(rid + 1ULL + (uint64_t)c),
                                        b.x + 6.0f, b.y + b.height * 0.5f,
-                                       t_rating, 18.0f, 14.0f, full_accent_sel, show_unrated, list_clip);
+                                       t_rating, 18.0f, 16.0f, full_accent_sel, show_unrated, list_clip);
                 } else if (ck == COL_KIND_TITLE && ui->view == MZT_VIEW_FILES && fe != NULL) {
                     uint32_t ico = fe->is_dir ? MZT_IMG_FOLDER_FILLED : (fe->is_audio ? MZT_IMG_MUSIC_NOTE : MZT_IMG_DOCUMENT);
                     uint32_t ic = full_accent_sel ? th->text_on_accent

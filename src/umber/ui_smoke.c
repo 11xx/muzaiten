@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -3888,7 +3889,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         }
                     }
 
-                    /* 35f. Visible-only extension artwork scheduler passes route_id + artwork_handle + size=160 */
+                    /* 35f. Visible-only extension artwork scheduler passes route_id + artwork_handle + size>=card_px (192) */
                     if (sb_ok) {
                         (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
                         mzt_ui_sync_live_ipc(ui, sb_ipc, mzt_now_ms());
@@ -3896,7 +3897,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         bool art_ok = (strstr(wire_buf, "\"command\":\"artwork-resolve\"") != NULL) &&
                                       (strstr(wire_buf, "\"route_id\":\"route-sliceb-1\"") != NULL) &&
                                       (strstr(wire_buf, "\"artwork_handle\":\"hdl-") != NULL) &&
-                                      (strstr(wire_buf, "\"size\":160") != NULL);
+                                      (strstr(wire_buf, "\"size\":192") != NULL);
                         if (!art_ok) {
                             fprintf(stderr, "smoke-layout: slice-b visible artwork resolve wire check failed (%s)\n", wire_buf);
                             sb_ok = false;
@@ -4621,6 +4622,274 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         }
     }
 
+    /* 37. Round-4 Batch 3 (Pins #5, #6, #7, #8, #9) */
+    {
+        /* Pin #5: nav.queue identical bar thickness, peak alpha (255), symmetric gaps & 1:1 whole-pixel rects at 1.0x/1.5x/2.0x */
+        static const float scales[3] = {1.0f, 1.5f, 2.0f};
+        mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+        for (int si = 0; si < 3; ++si) {
+            float sc = scales[si];
+            mzt_renderer_set_test_scale(rnd, sc, sc);
+            if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) {
+                mzt_renderer_set_test_scale(rnd, 1.0f, 1.0f);
+                fprintf(stderr, "smoke-layout: pin5 build failed at scale %.2f\n", (double)sc);
+                return false;
+            }
+            int tw = 0, th_px = 0;
+            const uint8_t *rgba = NULL;
+            int expect_sz = mzt_icon_phys_px(14.0f, sc);
+            if (!mzt_renderer_get_image(rnd, MZT_IMG_NAV_QUEUE, &tw, &th_px, &rgba) ||
+                tw != expect_sz || th_px != expect_sz || rgba == NULL) {
+                mzt_renderer_set_test_scale(rnd, 1.0f, 1.0f);
+                fprintf(stderr, "smoke-layout: pin5 nav.queue tex size mismatch at scale %.2f (got %dx%d, want %d)\n",
+                        (double)sc, tw, th_px, expect_sz);
+                return false;
+            }
+            /* Scan interior bar column x = tw / 3 to verify 3 identical horizontal bar bands */
+            int probe_x = tw / 3;
+            int b_start[8] = {0}, b_end[8] = {0}, b_peak[8] = {0};
+            int b_count = 0;
+            bool in_band = false;
+            for (int y = 0; y < th_px; ++y) {
+                int a = (int)rgba[(y * tw + probe_x) * 4 + 3];
+                if (a > 0) {
+                    if (!in_band) {
+                        in_band = true;
+                        if (b_count < 8) {
+                            b_start[b_count] = y;
+                            b_peak[b_count] = a;
+                        }
+                    } else if (b_count < 8 && a > b_peak[b_count]) {
+                        b_peak[b_count] = a;
+                    }
+                    if (b_count < 8) b_end[b_count] = y + 1;
+                } else if (in_band) {
+                    in_band = false;
+                    b_count++;
+                }
+            }
+            if (in_band) b_count++;
+            int h0 = (b_count == 3) ? (b_end[0] - b_start[0]) : 0;
+            int h1 = (b_count == 3) ? (b_end[1] - b_start[1]) : 0;
+            int h2 = (b_count == 3) ? (b_end[2] - b_start[2]) : 0;
+            int g01 = (b_count == 3) ? (b_start[1] - b_end[0]) : -1;
+            int g12 = (b_count == 3) ? (b_start[2] - b_end[1]) : -1;
+            if (b_count != 3 || h0 < 1 || h0 != h1 || h1 != h2 ||
+                b_peak[0] != 255 || b_peak[1] != 255 || b_peak[2] != 255 ||
+                g01 < 1 || g01 != g12) {
+                mzt_renderer_set_test_scale(rnd, 1.0f, 1.0f);
+                fprintf(stderr, "smoke-layout: pin5 nav.queue uneven bars at scale %.2f "
+                        "(bands=%d h=%d/%d/%d peak=%d/%d/%d gaps=%d/%d)\n",
+                        (double)sc, b_count, h0, h1, h2, b_peak[0], b_peak[1], b_peak[2], g01, g12);
+                return false;
+            }
+            /* Verify emitted UMBER_IMAGE rect for nav.queue is whole-pixel snapped and 1:1 with texture */
+            bool found_cmd = false;
+            for (uint32_t k = 0U; k < uf.count; ++k) {
+                const umber_command *cmd = &uf.commands[k];
+                if (cmd->kind == UMBER_IMAGE && cmd->ref == (uint32_t)MZT_IMG_NAV_QUEUE) {
+                    found_cmd = true;
+                    if (fabsf(cmd->x - floorf(cmd->x)) > 1e-4f ||
+                        fabsf(cmd->y - floorf(cmd->y)) > 1e-4f ||
+                        fabsf(cmd->w - (float)tw) > 1e-4f ||
+                        fabsf(cmd->h - (float)th_px) > 1e-4f) {
+                        mzt_renderer_set_test_scale(rnd, 1.0f, 1.0f);
+                        fprintf(stderr, "smoke-layout: pin5 nav.queue draw rect not 1:1 snapped at scale %.2f "
+                                "(rect=%.2f,%.2f %.2fx%.2f tex=%dx%d)\n",
+                                (double)sc, (double)cmd->x, (double)cmd->y,
+                                (double)cmd->w, (double)cmd->h, tw, th_px);
+                        return false;
+                    }
+                    break;
+                }
+            }
+            if (!found_cmd) {
+                mzt_renderer_set_test_scale(rnd, 1.0f, 1.0f);
+                fprintf(stderr, "smoke-layout: pin5 nav.queue draw command missing at scale %.2f\n", (double)sc);
+                return false;
+            }
+        }
+        mzt_renderer_set_test_scale(rnd, 1.0f, 1.0f);
+
+        /* Pin #6: enlarged 16px star glyphs inside the exact same stable 90px strip width */
+        if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) {
+            fprintf(stderr, "smoke-layout: pin6 build failed\n");
+            return false;
+        }
+        float pb_star_x[5] = {0};
+        int pb_star_n = 0;
+        for (uint32_t k = 0U; k < uf.count; ++k) {
+            const umber_command *cmd = &uf.commands[k];
+            if (cmd->kind == UMBER_IMAGE && cmd->element == (uint32_t)ID_PB_RATING_STRIP &&
+                (cmd->ref == MZT_IMG_STAR_FULL || cmd->ref == MZT_IMG_STAR_HALF ||
+                 cmd->ref == MZT_IMG_STAR_HALF_SEL || cmd->ref == MZT_IMG_STAR_EMPTY)) {
+                if (fabsf(cmd->w - 16.0f) > 0.5f || fabsf(cmd->h - 16.0f) > 0.5f) {
+                    fprintf(stderr, "smoke-layout: pin6 playerbar star expected 16x16, got %.1fx%.1f\n",
+                            (double)cmd->w, (double)cmd->h);
+                    return false;
+                }
+                if (pb_star_n < 5) pb_star_x[pb_star_n++] = cmd->x;
+            }
+        }
+        if (pb_star_n != 5 || fabsf((pb_star_x[4] - pb_star_x[0]) - 72.0f) > 0.5f) {
+            fprintf(stderr, "smoke-layout: pin6 playerbar star strip geometry failed (n=%d span=%.1f)\n",
+                    pb_star_n, pb_star_n == 5 ? (double)(pb_star_x[4] - pb_star_x[0]) : -1.0);
+            return false;
+        }
+
+        /* Pin #7: context menu hover stays stable across separators/headers/padding, clears outside rect */
+        mzt_ctx_menu_begin(ui, 120.0f, 120.0f);
+        mzt_ctx_menu_add_item(ui, "Play", "Enter", 1, 0, NULL);
+        mzt_ctx_menu_add_sep(ui);
+        mzt_ctx_menu_add_item(ui, "Remove", "Del", 2, 0, NULL);
+        mzt_ctx_menu_add_header(ui, "Section");
+        mzt_ctx_menu_add_item(ui, "Clear queue", "c", 3, 0, NULL);
+        if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf) || !ui->ctx_menu.rect.visible) {
+            fprintf(stderr, "smoke-layout: pin7 ctx menu did not populate rect\n");
+            return false;
+        }
+        float mx_in = ui->ctx_menu.rect.x + ui->ctx_menu.rect.w * 0.5f;
+        float ry0 = ui->ctx_menu.rect.y + 4.0f + 12.0f;           /* item 0 */
+        float rsep = ui->ctx_menu.rect.y + 4.0f + 24.0f + 4.0f;   /* separator */
+        float ry2 = ui->ctx_menu.rect.y + 4.0f + 24.0f + 9.0f + 12.0f; /* item 2 */
+        float rhdr = ui->ctx_menu.rect.y + 4.0f + 24.0f + 9.0f + 24.0f + 10.0f; /* header */
+
+        SDL_Event mev;
+        memset(&mev, 0, sizeof(mev));
+        mev.type = SDL_EVENT_MOUSE_MOTION;
+        mev.motion.x = mx_in; mev.motion.y = ry0;
+        (void)mzt_ui_handle_event(ui, &mev, ipc, NULL);
+        int h_item0 = ui->ctx_menu.hover_idx;
+
+        mev.motion.x = mx_in; mev.motion.y = rsep;
+        (void)mzt_ui_handle_event(ui, &mev, ipc, NULL);
+        int h_on_sep = ui->ctx_menu.hover_idx;
+
+        mev.motion.x = ui->ctx_menu.rect.x + 1.0f; mev.motion.y = ui->ctx_menu.rect.y + 1.0f;
+        (void)mzt_ui_handle_event(ui, &mev, ipc, NULL);
+        int h_on_pad = ui->ctx_menu.hover_idx;
+
+        mev.motion.x = mx_in; mev.motion.y = ry2;
+        (void)mzt_ui_handle_event(ui, &mev, ipc, NULL);
+        int h_item2 = ui->ctx_menu.hover_idx;
+
+        mev.motion.x = mx_in; mev.motion.y = rhdr;
+        (void)mzt_ui_handle_event(ui, &mev, ipc, NULL);
+        int h_on_hdr = ui->ctx_menu.hover_idx;
+
+        SDL_Event kev;
+        memset(&kev, 0, sizeof(kev));
+        kev.type = SDL_EVENT_KEY_DOWN;
+        kev.key.key = SDLK_DOWN;
+        (void)mzt_ui_handle_event(ui, &kev, ipc, NULL);
+        int h_key_dn = ui->ctx_menu.hover_idx;
+
+        kev.key.key = SDLK_UP;
+        (void)mzt_ui_handle_event(ui, &kev, ipc, NULL);
+        int h_key_up1 = ui->ctx_menu.hover_idx;
+        (void)mzt_ui_handle_event(ui, &kev, ipc, NULL);
+        int h_key_up2 = ui->ctx_menu.hover_idx;
+
+        mev.motion.x = ui->ctx_menu.rect.x - 12.0f; mev.motion.y = ui->ctx_menu.rect.y - 12.0f;
+        (void)mzt_ui_handle_event(ui, &mev, ipc, NULL);
+        int h_outside = ui->ctx_menu.hover_idx;
+        mzt_ctx_menu_close(ui);
+
+        if (h_item0 != 0 || h_on_sep != 0 || h_on_pad != 0 ||
+            h_item2 != 2 || h_on_hdr != 2 ||
+            h_key_dn != 4 || h_key_up1 != 2 || h_key_up2 != 0 ||
+            h_outside != -1) {
+            fprintf(stderr, "smoke-layout: pin7 ctx menu hover failed "
+                    "(item0=%d sep=%d pad=%d item2=%d hdr=%d dn=%d up1=%d up2=%d out=%d)\n",
+                    h_item0, h_on_sep, h_on_pad, h_item2, h_on_hdr,
+                    h_key_dn, h_key_up1, h_key_up2, h_outside);
+            return false;
+        }
+
+        /* Pin #8: in-memory area-downsampled thumbnail tier vs full-res tier without touching disk file */
+        {
+            char pin8_png[PATH_MAX + 32];
+            char err8[128] = "";
+            int n8 = snprintf(pin8_png, sizeof(pin8_png), "%s.pin8_art.png", save_path);
+            bool saved8 = (n8 > 0 && (size_t)n8 < sizeof(pin8_png)) &&
+                          mzt_renderer_draw(rnd, &uf, true, false) &&
+                          mzt_renderer_save_png(rnd, pin8_png, err8, sizeof(err8));
+            if (!saved8) {
+                fprintf(stderr, "smoke-layout: pin8 failed to write temp PNG (%s)\n", err8);
+                return false;
+            }
+            struct stat st_before, st_after;
+            bool stat_ok = (stat(pin8_png, &st_before) == 0);
+            mzt_icon_bank tb8;
+            mzt_icon_bank_init(&tb8);
+            mzt_icon_bank_set_sync_decode(&tb8, true);
+            uint32_t thumb_slot = mzt_icon_bank_resolve_png_file_sized(&tb8, rnd, ui->theme, pin8_png, 26, NULL, NULL, NULL);
+            uint32_t card_slot  = mzt_icon_bank_resolve_png_file_sized(&tb8, rnd, ui->theme, pin8_png, 200, NULL, NULL, NULL);
+            int tw8 = 0, th8 = 0, cw8 = 0, ch8 = 0;
+            bool got_t = mzt_renderer_get_image(rnd, thumb_slot, &tw8, &th8, NULL);
+            bool got_c = mzt_renderer_get_image(rnd, card_slot, &cw8, &ch8, NULL);
+            bool stat_after_ok = (stat(pin8_png, &st_after) == 0);
+            mzt_icon_bank_destroy(&tb8);
+            (void)remove(pin8_png);
+            if (!stat_ok || !stat_after_ok || st_before.st_size != st_after.st_size ||
+                !got_t || !got_c || thumb_slot == card_slot ||
+                tw8 > 32 || th8 > 32 || (tw8 != 32 && th8 != 32) ||
+                (cw8 != 256 && ch8 != 256)) {
+                fprintf(stderr, "smoke-layout: pin8 area-downsampled tiers failed "
+                        "(slots=%u/%u thumb=%dx%d card=%dx%d sz=%lld/%lld)\n",
+                        thumb_slot, card_slot, tw8, th8, cw8, ch8,
+                        (long long)st_before.st_size, (long long)st_after.st_size);
+                return false;
+            }
+        }
+
+        /* Pin #9: Queue Review Diff... / Live Mirror banner gated strictly on queue_is_playlist_sourced */
+        {
+            mzt_ipc_state *qsyn = (mzt_ipc_state *)calloc(1U, sizeof(*qsyn));
+            if (qsyn == NULL) return false;
+            *qsyn = *st;
+            qsyn->conn = MZT_CONN_CONNECTED;
+            snprintf(qsyn->queue_source_name, sizeof(qsyn->queue_source_name), "%s", "Session Mix");
+            snprintf(qsyn->queue_source_kind, sizeof(qsyn->queue_source_kind), "%s", "queue");
+            qsyn->queue_is_playlist_sourced = false;
+
+            mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+            (void)mzt_ui_build_frame(ui, width, height, qsyn, rnd, &uf);
+            gishur_box tmp_b = {0};
+            bool saved_has_diff = mzt_find_box(&ui->last_gframe, ID_BTN_QUEUE_DIFF, &tmp_b);
+            bool saved_has_mirror = mzt_find_box(&ui->last_gframe, ID_CHK_LIVE_MIRROR, &tmp_b);
+
+            snprintf(qsyn->queue_source_name, sizeof(qsyn->queue_source_name), "%s", "Favorites");
+            snprintf(qsyn->queue_source_kind, sizeof(qsyn->queue_source_kind), "%s", "playlist");
+            qsyn->queue_is_playlist_sourced = true;
+            (void)mzt_ui_build_frame(ui, width, height, qsyn, rnd, &uf);
+            bool pl_has_diff = mzt_find_box(&ui->last_gframe, ID_BTN_QUEUE_DIFF, &tmp_b);
+            bool pl_has_mirror = mzt_find_box(&ui->last_gframe, ID_CHK_LIVE_MIRROR, &tmp_b);
+
+            qsyn->queue_source_name[0] = '\0';
+            snprintf(qsyn->queue_source_kind, sizeof(qsyn->queue_source_kind), "%s", "queue");
+            qsyn->queue_is_playlist_sourced = false;
+            (void)mzt_ui_build_frame(ui, width, height, qsyn, rnd, &uf);
+            bool spont_has_diff = mzt_find_box(&ui->last_gframe, ID_BTN_QUEUE_DIFF, &tmp_b);
+            bool spont_has_mirror = mzt_find_box(&ui->last_gframe, ID_CHK_LIVE_MIRROR, &tmp_b);
+            free(qsyn);
+
+            if (saved_has_diff || saved_has_mirror ||
+                !pl_has_diff || !pl_has_mirror ||
+                spont_has_diff || spont_has_mirror) {
+                fprintf(stderr, "smoke-layout: pin9 queue banner gating failed "
+                        "(saved=%d/%d pl=%d/%d spont=%d/%d)\n",
+                        saved_has_diff, saved_has_mirror,
+                        pl_has_diff, pl_has_mirror,
+                        spont_has_diff, spont_has_mirror);
+                return false;
+            }
+        }
+
+        mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+        (void)mzt_ui_build_frame(ui, width, height, st, rnd, &uf);
+    }
+
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
            "\"themes_verified\":[\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
            "\"pane_toggles_ok\":true,\"tab_reorder_ok\":true,\"column_toggles_ok\":true,"
@@ -4641,6 +4910,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"text_sharpness_hidpi_ok\":true,\"error_toast_persist_ok\":true,"
            "\"ext_slice_b_pins_qt_head_ok\":true,"
            "\"slice_c_qt_head_parity_ok\":true,"
+           "\"r4_pins_5_to_9_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
            save_path);
     fflush(stdout);

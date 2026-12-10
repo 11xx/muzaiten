@@ -112,8 +112,12 @@ bool mzt_renderer_draw(mzt_renderer *r, const umber_frame *frame, bool capture, 
 /* Captures a clean pre-overlay frame (skipping pin/inspector overlays) into internal RGBA buffer. */
 bool mzt_renderer_draw_clean(mzt_renderer *r, const umber_frame *frame, bool capture);
 
-/* Uploads straight-RGBA8 image to slot (1..256) on CPU & Vulkan (replayed on async handoff + UMBF). */
+/* Uploads straight-RGBA8 image to slot (1..512) on CPU & Vulkan (replayed on async handoff + UMBF). */
 bool mzt_renderer_set_image(mzt_renderer *r, uint32_t slot, int w, int h, const uint8_t *rgba);
+
+/* Read-only inspection of the RGBA8 image currently stored in slot (1..512). */
+bool mzt_renderer_get_image(const mzt_renderer *r, uint32_t slot,
+                            int *out_w, int *out_h, const uint8_t **out_rgba);
 
 /* Attaches live UI & Umber Studio bridge for native overlay rendering (Studio + Inspector + Pins). */
 void mzt_renderer_set_studio_hooks(mzt_renderer *r, const mzt_ui *ui, mzt_studio_bridge *studio);

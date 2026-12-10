@@ -77,7 +77,7 @@ typedef enum mzt_icon_slot {
 } mzt_icon_slot;
 
 enum {
-    MZT_COVER_CACHE_SLOTS = 384,
+    MZT_COVER_CACHE_SLOTS = 446,
     MZT_COVER_HASH_CAP = 1024,
 };
 
@@ -94,6 +94,7 @@ typedef struct mzt_cover_entry {
 typedef struct mzt_icon_decode_job {
     char cache_key[384];
     char path[PATH_MAX];
+    int max_dim;
     bool is_sidecar;
     uint64_t generation;
 } mzt_icon_decode_job;
@@ -115,6 +116,7 @@ typedef struct mzt_icon_bank {
     bool static_uploaded;
     bool theme_uploaded;
     mzt_theme_id uploaded_theme;
+    int uploaded_scale_key;
     uint64_t lru_clock;
     mzt_cover_entry covers[MZT_COVER_CACHE_SLOTS];
     int16_t cover_hash[MZT_COVER_HASH_CAP];
@@ -149,19 +151,39 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
 /* Returns true if async cover decodes are queued, in flight, or awaiting GPU upload. */
 bool mzt_icon_bank_has_pending(mzt_icon_bank *bank);
 
-/* Ensures all 2x supersampled UI icons & vinyl fallbacks are uploaded to R for TH.
- * Static white-mask icons upload once; theme-dependent multi-color icons regenerate on theme switch. */
+/* Ensures all DPI-scaled crisp UI icons & vinyl fallbacks are uploaded to R for TH.
+ * Static white-mask icons upload once per DPI scale; theme-dependent multi-color icons regenerate on theme/DPI switch. */
 void mzt_icon_bank_sync(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th);
 
+/* Exact rounded physical pixel extent for a logical UI icon dimension at DPI_SCALE. */
+int mzt_icon_phys_px(float logical_px, float dpi_scale);
+
+/* Bucketed cover-art texture resolution for a physical draw extent (in-memory area downsampling). */
+int mzt_cover_bucket_px(int phys_px);
+
+/* Rasterizes the nav.queue 3-bar icon alpha mask (SZ x SZ bytes) with integer bar thickness and symmetric spacing. */
+void mzt_icon_raster_nav_queue_alpha(int sz, uint8_t *out_alpha);
+
 /* Resolves a track's sidecar cover PNG (cover.png / folder.png / front.png / album.png beside audio_path)
- * into an LRU UMBER_IMAGE slot (160x160 max). Returns the image slot, or the active theme's vinyl
- * fallback slot if no sidecar cover image exists. Optionally outputs cover average RGB tint. */
+ * into an LRU UMBER_IMAGE slot area-downsampled in memory for TARGET_PHYS_PX (<=0 uses default full tier).
+ * Never modifies files on disk. */
+uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
+                                           const char *audio_path, const char *album_key,
+                                           int target_phys_px,
+                                           uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
+
+/* Resolves a track's sidecar cover PNG using default full-res tier. */
 uint32_t mzt_icon_bank_resolve_cover(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
                                      const char *audio_path, const char *album_key,
                                      uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
 
-/* Loads a runtime-resolved local PNG artwork path directly into an LRU UMBER_IMAGE slot
- * (160x160 max). Returns the slot or the active theme's vinyl fallback slot on error. */
+/* Loads a runtime-resolved local PNG artwork path into an LRU UMBER_IMAGE slot area-downsampled
+ * in memory for TARGET_PHYS_PX (<=0 uses default full tier). Never modifies files on disk. */
+uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
+                                              const char *png_path, int target_phys_px,
+                                              uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
+
+/* Loads a runtime-resolved local PNG artwork path using default full-res tier. */
 uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
                                         const char *png_path,
                                         uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);

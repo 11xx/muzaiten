@@ -510,6 +510,7 @@ private:
         bool hasMore = false;
     };
     QJsonObject ipcStatus() const;
+    bool queueIsPlaylistSourced() const;
     QJsonObject ipcActiveJobsJson() const;
     QJsonObject ipcRuntimeInfo() const;
     QJsonObject ipcPromptJson() const;

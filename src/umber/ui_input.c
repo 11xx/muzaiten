@@ -6253,6 +6253,13 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         }
         mzt_ui_sync_cursor(ui, want_cursor);
 
+        /* Context menu hover tracking: preserve previously hovered actionable item across
+         * dividers/headers/padding while inside ctx_menu.rect; clear only when leaving rect. */
+        if (ui->ctx_menu.open && ui->ctx_menu.rect.visible) {
+            mzt_ctx_menu_update_hover(ui, mx, my);
+            return true;
+        }
+
         /* Hover-across menu switching while a top menu dropdown or compact picker is open */
         if (ui->active_sheet == MZT_SHEET_NONE && ui->compact_menu_open &&
             ui->popup_compact_picker_rect.visible &&
@@ -7504,7 +7511,10 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 }
                 if (my >= tile_b.y + tile_b.height - 20.0f) {
                     bool is_left = (strcasecmp(ui->layout.albums_text_align, "left") == 0);
-                    float star_x0 = is_left ? (tile_b.x + 8.0f) : floorf(tile_b.x + (tile_b.width - 78.0f) * 0.5f);
+                    bool is_right = (strcasecmp(ui->layout.albums_text_align, "right") == 0);
+                    float star_x0 = is_left ? (tile_b.x + 6.0f)
+                                  : (is_right ? (tile_b.x + tile_b.width - 86.0f)
+                                              : floorf(tile_b.x + (tile_b.width - 80.0f) * 0.5f));
                     int half_step = (int)floorf((mx - star_x0) / 8.0f) + 1;
                     if (half_step >= 1 && half_step <= 10) {
                         ui->catalog.albums[aidx].avg_rating = half_step * 10;

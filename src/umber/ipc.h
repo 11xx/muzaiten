@@ -702,6 +702,7 @@ typedef struct mzt_ipc_state {
     int64_t stop_after_remaining_ms;
     int stop_after_remaining_tracks;
     bool queue_live_mirror;
+    bool queue_is_playlist_sourced;
     bool queue_autoplay;
     bool queue_autoplay_known;
     char queue_source_kind[32];

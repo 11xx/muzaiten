@@ -627,17 +627,27 @@ void mzt_emit_image_xywh(mzt_ui *ui, uint32_t elem, uint32_t slot,
     float sx = ui_sx(ui);
     float sy = ui_sy(ui);
     float s = fminf(sx, sy);
-    umber_rect sr = umber_snap_rect(x, y, w, h, sx, sy);
-    if (sr.w <= 0.0f || sr.h <= 0.0f) return;
+    bool is_ui_icon = (slot >= 1U && slot <= (uint32_t)MZT_IMG_ALERT &&
+                       slot != (uint32_t)MZT_IMG_ALBUM_FALLBACK_LIGHT &&
+                       slot != (uint32_t)MZT_IMG_ALBUM_FALLBACK_DARK);
     umber_command c;
     memset(&c, 0, sizeof(c));
     c.kind = UMBER_IMAGE;
     c.clip = clip;
     c.element = elem;
-    c.x = sr.x;
-    c.y = sr.y;
-    c.w = sr.w;
-    c.h = sr.h;
+    if (is_ui_icon) {
+        c.x = umber_snap_edge(x, sx);
+        c.y = umber_snap_edge(y, sy);
+        c.w = (float)mzt_icon_phys_px(w, sx);
+        c.h = (float)mzt_icon_phys_px(h, sy);
+    } else {
+        umber_rect sr = umber_snap_rect(x, y, w, h, sx, sy);
+        if (sr.w <= 0.0f || sr.h <= 0.0f) return;
+        c.x = sr.x;
+        c.y = sr.y;
+        c.w = sr.w;
+        c.h = sr.h;
+    }
     c.radii[0] = c.radii[1] = c.radii[2] = c.radii[3] = r * s;
     c.colour = tint;
     c.ref = slot;
@@ -1216,7 +1226,9 @@ void mzt_emit_span_highlighted_text(mzt_ui *ui, uint32_t elem, const gishur_box 
     mzt_emit_text_raw(ui, elem, b, fitted, flen, style_normal, col_normal, clip);
 }
 
-/* Crisp 5-star row rendered via 2x supersampled UMBER_IMAGE textures (0..100 in 10-pt half-star steps). */
+/* Crisp 5-star row rendered via DPI-exact UMBER_IMAGE textures (0..100 in 10-pt half-star steps).
+ * Centers each star inside its star_step slot so total 5-star strip width stays exactly 5 * star_step
+ * and every star midpoint aligns 1:1 with its half-star hit boundary. */
 void mzt_emit_stars_row(mzt_ui *ui, uint32_t elem, float x, float cy,
                         int rating0to100, float star_step, float star_draw_sz,
                         bool on_accent_sel, bool show_when_unrated, uint16_t clip) {
@@ -1226,9 +1238,10 @@ void mzt_emit_stars_row(mzt_ui *ui, uint32_t elem, float x, float cy,
     uint32_t empty_col = on_accent_sel ? MZT_RGBA(255, 255, 255, 96) : th->star_empty;
     uint32_t half_slot = on_accent_sel ? MZT_IMG_STAR_HALF_SEL : MZT_IMG_STAR_HALF;
     float top_y = cy - star_draw_sz * 0.5f;
+    float pad_x = (star_step > star_draw_sz) ? (star_step - star_draw_sz) * 0.5f : 0.0f;
 
     for (int s = 0; s < 5; ++s) {
-        float sx = x + (float)s * star_step;
+        float sx = x + (float)s * star_step + pad_x;
         int full_thresh = (s + 1) * 20;
         int half_thresh = s * 20 + 10;
         if (rating0to100 >= full_thresh) {
@@ -2633,6 +2646,38 @@ void mzt_ctx_menu_add_sep(mzt_ui *ui) {
     it->is_sep = true;
 }
 
+void mzt_ctx_menu_update_hover(mzt_ui *ui, float mx, float my) {
+    if (ui == NULL || !ui->ctx_menu.open || !ui->ctx_menu.rect.visible) return;
+    if (!mzt_point_in_popup(mx, my, &ui->ctx_menu.rect)) {
+        ui->ctx_menu.hover_idx = -1;
+        return;
+    }
+    float px = ui->ctx_menu.rect.x;
+    float max_w = ui->ctx_menu.rect.w;
+    float cy = ui->ctx_menu.rect.y + 4.0f;
+    for (int i = 0; i < ui->ctx_menu.count; ++i) {
+        const mzt_ctx_item *it = &ui->ctx_menu.items[i];
+        if (it->is_sep) {
+            cy += 9.0f;
+            continue;
+        }
+        if (it->is_header) {
+            cy += 20.0f;
+            continue;
+        }
+        gishur_box ib = {px + 4.0f, cy, max_w - 8.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+        if (mzt_point_in_box(mx, my, &ib)) {
+            if (!it->disabled) {
+                ui->ctx_menu.hover_idx = i;
+            }
+            return;
+        }
+        cy += 24.0f;
+    }
+    /* Pointer remains inside ctx_menu.rect (divider, header, or interior padding):
+     * preserve the previously hovered actionable item. */
+}
+
 bool mzt_ui_is_col_table_responsive_view(mzt_view v) {
     return v == MZT_VIEW_LIBRARY;
 }
@@ -3784,6 +3829,7 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         ui->autoplay_enabled = st->queue_autoplay;
     }
     ui->queue_live_mirror = st->queue_live_mirror;
+    ui->queue_synced_banner = st->queue_is_playlist_sourced;
 
     /* 0a. One-time non-destructive Qt state.sqlite keybindings/view migration into keybindings.dsl. */
     if (!ui->demo_mode && !ui->kb_legacy_export_checked && ui->keybinds_path[0] != '\0') {
@@ -4242,7 +4288,7 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
                 if ((size_t)va->item_index >= st->ext_item_count) continue;
                 const mzt_ext_item *it = &st->ext_items[va->item_index];
                 if (it->artwork_ref[0] == '\0') continue;
-                int sz = va->size_px > 0 ? va->size_px : 160;
+                int sz = va->size_px > 0 ? va->size_px : 192;
                 char rk[384];
                 mzt_ext_format_art_key(st->ext_active_id, it->artwork_ref, sz, rk);
                 uint64_t ser = va->is_detail ? st->ext_detail_serial : st->ext_page_serial;

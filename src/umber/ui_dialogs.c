@@ -1070,7 +1070,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             gishur_box rl = {bx, y, 110.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, elem, &rl, "User Rating", STYLE_SMALL_BOLD, th->text_secondary, false, false, bclip);
             gishur_box sb = {bx + 118.0f, y, 120.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_stars_row(ui, elem, sb.x + 4.0f, sb.y + 12.0f, cur_r, 22.0f, 16.0f, false, true, bclip);
+            mzt_emit_stars_row(ui, elem, sb.x + 4.0f, sb.y + 12.0f, cur_r, 22.0f, 19.0f, false, true, bclip);
             (void)dlg_hits_push_clipped(d, MZT_DHIT_STARS, &sb, DACT_PROPS_STAR_RATE, 0, 0);
             gishur_box clb = {bx + 250.0f, y, 92.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
             dlg_emit_btn(ui, elem++, &clb, "Clear Rating", false, false, bclip, DACT_PROPS_STAR_CLEAR, 0, 0, true);

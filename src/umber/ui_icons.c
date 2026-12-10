@@ -1,6 +1,7 @@
 #include "ui_icons.h"
 
 #include <png.h>
+#include <umber-shell/media.h>
 
 #include <limits.h>
 #include <math.h>
@@ -227,59 +228,157 @@ static void upload_white_mask(mzt_renderer *r, uint32_t slot, int sz, const floa
     free(rgba);
 }
 
-/* ==================== Individual 2x Supersampled Icon Rasterizers ==================== */
+/* ==================== Exact DPI Physical Pixel & Bar Helpers ==================== */
+
+int mzt_icon_phys_px(float logical_px, float dpi_scale) {
+    if (!isfinite(logical_px) || logical_px <= 0.0f) return 1;
+    float s = (isfinite(dpi_scale) && dpi_scale > 0.0f) ? dpi_scale : 1.0f;
+    int px = (int)floorf(logical_px * s + 0.5f);
+    return px < 1 ? 1 : px;
+}
+
+int mzt_cover_bucket_px(int phys_px) {
+    if (phys_px <= 0) return 256;
+    if (phys_px <= 24) return 24;
+    if (phys_px <= 32) return 32;
+    if (phys_px <= 48) return 48;
+    if (phys_px <= 64) return 64;
+    if (phys_px <= 96) return 96;
+    if (phys_px <= 192) return 192;
+    if (phys_px <= 256) return 256;
+    return 512;
+}
+
+/* Axis-aligned horizontal capsule covering exact integer pixel rows [y_row, y_row + bar_h). */
+static inline float sd_hbar_phys(float px, float py, float x0, float x1, int y_row, int bar_h) {
+    float hy = (float)bar_h * 0.5f;
+    float cy = (float)y_row + hy;
+    float ax = x0 + hy;
+    float bx = x1 - hy;
+    if (bx < ax) {
+        ax = bx = (x0 + x1) * 0.5f;
+    }
+    return sd_segment(px, py, ax, cy, bx, cy) - hy;
+}
+
+/* Axis-aligned vertical capsule covering exact integer pixel cols [x_col, x_col + bar_w). */
+static inline float sd_vbar_phys(float px, float py, int x_col, int bar_w, float y0, float y1) {
+    float hx = (float)bar_w * 0.5f;
+    float cx = (float)x_col + hx;
+    float ay = y0 + hx;
+    float by = y1 - hx;
+    if (by < ay) {
+        ay = by = (y0 + y1) * 0.5f;
+    }
+    return sd_segment(px, py, cx, ay, cx, by) - hx;
+}
+
+/* ==================== Individual DPI-Exact Icon Rasterizers ==================== */
 
 /* Helper: analytical SDF to coverage in [0, 1] for a shape rasterized at DPR = sz / logical. */
 static inline float sdf_cov(float d_logical, float dpr) {
     return clampf(0.5f - d_logical * dpr, 0.0f, 1.0f);
 }
 
-static void raster_star_mask(mzt_renderer *r, uint32_t slot) {
-    enum { SZ = 32 };
-    float buf[SZ * SZ];
+static void upload_white_mask_u8(mzt_renderer *r, uint32_t slot, int w, int h, const uint8_t *alpha) {
+    uint8_t *rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4U);
+    if (rgba == NULL) return;
+    int n = w * h;
+    for (int i = 0; i < n; ++i) {
+        rgba[i * 4 + 0] = 255U;
+        rgba[i * 4 + 1] = 255U;
+        rgba[i * 4 + 2] = 255U;
+        rgba[i * 4 + 3] = alpha[i];
+    }
+    (void)mzt_renderer_set_image(r, slot, w, h, rgba);
+    free(rgba);
+}
+
+void mzt_icon_raster_nav_queue_alpha(int sz, uint8_t *out_alpha) {
+    if (sz <= 0 || out_alpha == NULL) return;
+    int bar_h = (int)floorf((float)sz * (1.45f / 16.0f) + 0.5f);
+    if (bar_h < 1) bar_h = 1;
+    int pitch = (int)floorf((float)sz * (4.2f / 16.0f) + 0.5f);
+    if (pitch < bar_h + 1) pitch = bar_h + 1;
+    while (2 * pitch + bar_h > sz && pitch > bar_h + 1) {
+        pitch--;
+    }
+    int total_span = 2 * pitch + bar_h;
+    int y0 = (sz - total_span) / 2;
+    if (y0 < 0) y0 = 0;
+    int y1 = y0 + pitch;
+    int y2 = y0 + 2 * pitch;
+
+    int pad_x = (int)floorf((float)sz * (1.6f / 16.0f) + 0.5f);
+    if (pad_x < 1 && sz >= 8) pad_x = 1;
+    float x_left = (float)pad_x;
+    float x_right = (float)(sz - pad_x);
+    float x_short = (float)floorf((float)sz * (10.2f / 16.0f) + 0.5f);
+    if (x_short <= x_left + (float)bar_h) x_short = x_right;
+
+    for (int y = 0; y < sz; ++y) {
+        float py = (float)y + 0.5f;
+        for (int x = 0; x < sz; ++x) {
+            float px = (float)x + 0.5f;
+            float d = minf(sd_hbar_phys(px, py, x_left, x_right, y0, bar_h),
+                      minf(sd_hbar_phys(px, py, x_left, x_right, y1, bar_h),
+                           sd_hbar_phys(px, py, x_left, x_short, y2, bar_h)));
+            out_alpha[y * sz + x] = f_to_u8(clampf(0.5f - d, 0.0f, 1.0f));
+        }
+    }
+}
+
+static void raster_star_mask(mzt_renderer *r, uint32_t slot, int sz) {
+    if (sz <= 0) return;
+    float *buf = (float *)calloc((size_t)sz * (size_t)sz, sizeof(*buf));
+    if (buf == NULL) return;
     float vx[10], vy[10];
-    make_star_verts(8.0f, 8.0f, 7.0f, vx, vy);
-    /* 2x2 subpixel supersampling on top of 2x DPR = 4x effective AA! */
+    float half = (float)sz * 0.5f;
+    float outer_r = (float)sz * 0.485f;
+    make_star_verts(half, half, outer_r, vx, vy);
     static const float off[2] = {0.25f, 0.75f};
-    for (int y = 0; y < SZ; ++y) {
-        for (int x = 0; x < SZ; ++x) {
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
             float cov = 0.0f;
             for (int sy = 0; sy < 2; ++sy) {
                 for (int sx = 0; sx < 2; ++sx) {
-                    float lx = ((float)x + off[sx]) * 0.5f;
-                    float ly = ((float)y + off[sy]) * 0.5f;
-                    float d = sd_polygon(lx, ly, vx, vy, 10);
-                    cov += sdf_cov(d, 2.0f);
+                    float px = (float)x + off[sx];
+                    float py = (float)y + off[sy];
+                    float d = sd_polygon(px, py, vx, vy, 10);
+                    cov += clampf(0.5f - d, 0.0f, 1.0f);
                 }
             }
-            buf[y * SZ + x] = cov * 0.25f;
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, slot, SZ, buf);
+    upload_white_mask(r, slot, sz, buf);
+    free(buf);
 }
 
-static void raster_star_half_colored(mzt_renderer *r, uint32_t slot, uint32_t fill_col, uint32_t empty_col) {
-    enum { SZ = 32 };
-    uint8_t rgba[SZ * SZ * 4];
+static void raster_star_half_colored(mzt_renderer *r, uint32_t slot, int sz, uint32_t fill_col, uint32_t empty_col) {
+    if (sz <= 0) return;
+    uint8_t *rgba = (uint8_t *)calloc((size_t)sz * (size_t)sz, 4U);
+    if (rgba == NULL) return;
     float fc[4], ec[4];
     unpack_u32(fill_col, fc);
     unpack_u32(empty_col, ec);
     float vx[10], vy[10];
-    make_star_verts(8.0f, 8.0f, 7.0f, vx, vy);
+    float half = (float)sz * 0.5f;
+    float outer_r = (float)sz * 0.485f;
+    make_star_verts(half, half, outer_r, vx, vy);
     static const float off[2] = {0.25f, 0.75f};
 
-    for (int y = 0; y < SZ; ++y) {
-        for (int x = 0; x < SZ; ++x) {
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
             float pr = 0.0f, pg = 0.0f, pb = 0.0f, pa = 0.0f;
             for (int sy = 0; sy < 2; ++sy) {
                 for (int sx = 0; sx < 2; ++sx) {
-                    float lx = ((float)x + off[sx]) * 0.5f;
-                    float ly = ((float)y + off[sy]) * 0.5f;
-                    float d = sd_polygon(lx, ly, vx, vy, 10);
-                    float c = sdf_cov(d, 2.0f);
+                    float px = (float)x + off[sx];
+                    float py = (float)y + off[sy];
+                    float d = sd_polygon(px, py, vx, vy, 10);
+                    float c = clampf(0.5f - d, 0.0f, 1.0f);
                     if (c <= 0.0f) continue;
-                    /* Clean vertical split at center x = 8.0: NO stray right-half outline! */
-                    const float *sc = (lx < 8.0f) ? fc : ec;
+                    const float *sc = (px < half) ? fc : ec;
                     float a = sc[3] * c;
                     pr += sc[0] * a;
                     pg += sc[1] * a;
@@ -288,15 +387,14 @@ static void raster_star_half_colored(mzt_renderer *r, uint32_t slot, uint32_t fi
                 }
             }
             pa *= 0.25f;
-            int idx = (y * SZ + x) * 4;
+            int idx = (y * sz + x) * 4;
             if (pa > 1e-5f) {
                 rgba[idx + 0] = f_to_u8((pr * 0.25f) / pa);
                 rgba[idx + 1] = f_to_u8((pg * 0.25f) / pa);
                 rgba[idx + 2] = f_to_u8((pb * 0.25f) / pa);
                 rgba[idx + 3] = f_to_u8(pa);
             } else {
-                /* Bleed side color into transparent margin so bilinear filtering has zero dark fringe */
-                const float *bc = (x < SZ / 2) ? fc : ec;
+                const float *bc = ((float)x + 0.5f < half) ? fc : ec;
                 rgba[idx + 0] = f_to_u8(bc[0]);
                 rgba[idx + 1] = f_to_u8(bc[1]);
                 rgba[idx + 2] = f_to_u8(bc[2]);
@@ -304,237 +402,376 @@ static void raster_star_half_colored(mzt_renderer *r, uint32_t slot, uint32_t fi
             }
         }
     }
-    (void)mzt_renderer_set_image(r, slot, SZ, SZ, rgba);
+    (void)mzt_renderer_set_image(r, slot, sz, sz, rgba);
+    free(rgba);
 }
 
-static void raster_heart(mzt_renderer *r, uint32_t slot, bool filled) {
-    enum { SZ = 36 };
-    float buf[SZ * SZ];
-    float dpr = 2.0f; /* 18x18 logical */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float d = sd_heart(lx, ly, 9.0f, 9.2f, 11.4f);
-            float dist = filled ? d : (fabsf(d) - 0.68f);
-            buf[y * SZ + x] = sdf_cov(dist, dpr);
-        }
-    }
-    upload_white_mask(r, slot, SZ, buf);
-}
-
-static void raster_dislike(mzt_renderer *r, uint32_t slot) {
-    enum { SZ = 36 };
-    float buf[SZ * SZ];
-    float dpr = 2.0f;
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float ring = fabsf(sd_circle(lx, ly, 9.0f, 9.0f, 6.2f)) - 0.68f;
-            float slash = sd_segment(lx, ly, 4.7f, 13.3f, 13.3f, 4.7f) - 0.68f;
-            buf[y * SZ + x] = sdf_cov(minf(ring, slash), dpr);
-        }
-    }
-    upload_white_mask(r, slot, SZ, buf);
-}
-
-static void raster_chevron(mzt_renderer *r, uint32_t slot, int dir) {
-    /* dir: 0=down, 1=right, 2=up_arrow */
-    enum { SZ = 28 };
-    float buf[SZ * SZ];
-    float dpr = 2.0f; /* 14x14 logical */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float d = 1e6f;
-            if (dir == 0) { /* v */
-                d = minf(sd_segment(lx, ly, 3.2f, 5.2f, 7.0f, 9.0f),
-                         sd_segment(lx, ly, 7.0f, 9.0f, 10.8f, 5.2f)) - 0.72f;
-            } else if (dir == 1) { /* > */
-                d = minf(sd_segment(lx, ly, 5.2f, 3.2f, 9.0f, 7.0f),
-                         sd_segment(lx, ly, 9.0f, 7.0f, 5.2f, 10.8f)) - 0.72f;
-            } else { /* ^ (go-up) */
-                d = minf(sd_segment(lx, ly, 3.2f, 9.0f, 7.0f, 5.0f),
-                         sd_segment(lx, ly, 7.0f, 5.0f, 10.8f, 9.0f)) - 0.78f;
+static void raster_heart(mzt_renderer *r, uint32_t slot, int sz, bool filled) {
+    if (sz <= 0) return;
+    float *buf = (float *)calloc((size_t)sz * (size_t)sz, sizeof(*buf));
+    if (buf == NULL) return;
+    float dpr = (float)sz / 18.0f;
+    static const float off[2] = {0.25f, 0.75f};
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float d = sd_heart(lx, ly, 9.0f, 9.2f, 11.4f);
+                    float dist = filled ? d : (fabsf(d) - 0.68f);
+                    cov += sdf_cov(dist, dpr);
+                }
             }
-            buf[y * SZ + x] = sdf_cov(d, dpr);
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, slot, SZ, buf);
+    upload_white_mask(r, slot, sz, buf);
+    free(buf);
 }
 
-static void raster_check(mzt_renderer *r, uint32_t slot) {
-    enum { SZ = 28 };
-    float buf[SZ * SZ];
-    float dpr = 2.0f; /* 14x14 logical */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float d = minf(sd_segment(lx, ly, 2.8f, 7.4f, 5.8f, 10.4f),
-                           sd_segment(lx, ly, 5.8f, 10.4f, 11.4f, 3.8f)) - 0.92f;
-            buf[y * SZ + x] = sdf_cov(d, dpr);
+static void raster_dislike(mzt_renderer *r, uint32_t slot, int sz) {
+    if (sz <= 0) return;
+    float *buf = (float *)calloc((size_t)sz * (size_t)sz, sizeof(*buf));
+    if (buf == NULL) return;
+    float dpr = (float)sz / 18.0f;
+    static const float off[2] = {0.25f, 0.75f};
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float ring = fabsf(sd_circle(lx, ly, 9.0f, 9.0f, 6.2f)) - 0.68f;
+                    float slash = sd_segment(lx, ly, 4.7f, 13.3f, 13.3f, 4.7f) - 0.68f;
+                    cov += sdf_cov(minf(ring, slash), dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, slot, SZ, buf);
+    upload_white_mask(r, slot, sz, buf);
+    free(buf);
 }
 
-static void raster_clear_x(mzt_renderer *r, uint32_t slot) {
-    /* Filled circle with clean cutout X (matching Search inline clear icon in 04-search-results.png) */
-    enum { SZ = 32 };
-    float buf[SZ * SZ];
-    float dpr = 2.0f; /* 16x16 logical */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            /* Backspace/tag shape: rounded rectangle on right + left arrow tip, or clean badge circle */
-            float circ = sd_circle(lx, ly, 8.0f, 8.0f, 6.2f);
-            float x1 = sd_segment(lx, ly, 5.5f, 5.5f, 10.5f, 10.5f) - 0.85f;
-            float x2 = sd_segment(lx, ly, 10.5f, 5.5f, 5.5f, 10.5f) - 0.85f;
-            float cutout = minf(x1, x2);
-            /* CSG subtract: max(circ, -cutout) */
-            float d = maxf(circ, -cutout);
-            buf[y * SZ + x] = sdf_cov(d, dpr);
+static void raster_chevron(mzt_renderer *r, uint32_t slot, int sz, int dir) {
+    /* dir: 0=down, 1=right, 2=up_arrow */
+    if (sz <= 0) return;
+    float *buf = (float *)calloc((size_t)sz * (size_t)sz, sizeof(*buf));
+    if (buf == NULL) return;
+    float dpr = (float)sz / 14.0f;
+    static const float off[2] = {0.25f, 0.75f};
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float d = 1e6f;
+                    if (dir == 0) {
+                        d = minf(sd_segment(lx, ly, 3.2f, 5.2f, 7.0f, 9.0f),
+                                 sd_segment(lx, ly, 7.0f, 9.0f, 10.8f, 5.2f)) - 0.72f;
+                    } else if (dir == 1) {
+                        d = minf(sd_segment(lx, ly, 5.2f, 3.2f, 9.0f, 7.0f),
+                                 sd_segment(lx, ly, 9.0f, 7.0f, 5.2f, 10.8f)) - 0.72f;
+                    } else {
+                        d = minf(sd_segment(lx, ly, 3.2f, 9.0f, 7.0f, 5.0f),
+                                 sd_segment(lx, ly, 7.0f, 5.0f, 10.8f, 9.0f)) - 0.78f;
+                    }
+                    cov += sdf_cov(d, dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, slot, SZ, buf);
+    upload_white_mask(r, slot, sz, buf);
+    free(buf);
 }
 
-static void raster_tri_disclosure(mzt_renderer *r, uint32_t slot, bool down) {
-    enum { SZ = 24 };
-    float buf[SZ * SZ];
-    float dpr = 2.0f; /* 12x12 logical */
+static void raster_check(mzt_renderer *r, uint32_t slot, int sz) {
+    if (sz <= 0) return;
+    float *buf = (float *)calloc((size_t)sz * (size_t)sz, sizeof(*buf));
+    if (buf == NULL) return;
+    float dpr = (float)sz / 14.0f;
+    static const float off[2] = {0.25f, 0.75f};
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float d = minf(sd_segment(lx, ly, 2.8f, 7.4f, 5.8f, 10.4f),
+                                   sd_segment(lx, ly, 5.8f, 10.4f, 11.4f, 3.8f)) - 0.92f;
+                    cov += sdf_cov(d, dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
+        }
+    }
+    upload_white_mask(r, slot, sz, buf);
+    free(buf);
+}
+
+static void raster_clear_x(mzt_renderer *r, uint32_t slot, int sz) {
+    if (sz <= 0) return;
+    float *buf = (float *)calloc((size_t)sz * (size_t)sz, sizeof(*buf));
+    if (buf == NULL) return;
+    float dpr = (float)sz / 16.0f;
+    static const float off[2] = {0.25f, 0.75f};
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float circ = sd_circle(lx, ly, 8.0f, 8.0f, 6.2f);
+                    float x1 = sd_segment(lx, ly, 5.5f, 5.5f, 10.5f, 10.5f) - 0.85f;
+                    float x2 = sd_segment(lx, ly, 10.5f, 5.5f, 5.5f, 10.5f) - 0.85f;
+                    float cutout = minf(x1, x2);
+                    float d = maxf(circ, -cutout);
+                    cov += sdf_cov(d, dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
+        }
+    }
+    upload_white_mask(r, slot, sz, buf);
+    free(buf);
+}
+
+static void raster_tri_disclosure(mzt_renderer *r, uint32_t slot, int sz, bool down) {
+    if (sz <= 0) return;
+    float *buf = (float *)calloc((size_t)sz * (size_t)sz, sizeof(*buf));
+    if (buf == NULL) return;
+    float dpr = (float)sz / 12.0f;
     float vx[3], vy[3];
     if (down) {
-        vx[0] = 2.8f; vy[0] = 4.2f;
-        vx[1] = 9.2f; vy[1] = 4.2f;
-        vx[2] = 6.0f; vy[2] = 8.4f;
+        vx[0] = 2.6f; vy[0] = 4.0f;
+        vx[1] = 9.4f; vy[1] = 4.0f;
+        vx[2] = 6.0f; vy[2] = 8.5f;
     } else {
-        vx[0] = 4.2f; vy[0] = 2.8f;
-        vx[1] = 8.4f; vy[1] = 6.0f;
-        vx[2] = 4.2f; vy[2] = 9.2f;
+        vx[0] = 4.0f; vy[0] = 2.6f;
+        vx[1] = 8.5f; vy[1] = 6.0f;
+        vx[2] = 4.0f; vy[2] = 9.4f;
     }
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            buf[y * SZ + x] = sdf_cov(sd_polygon(lx, ly, vx, vy, 3), dpr);
+    static const float off[2] = {0.25f, 0.75f};
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    cov += sdf_cov(sd_polygon(lx, ly, vx, vy, 3), dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, slot, SZ, buf);
+    upload_white_mask(r, slot, sz, buf);
+    free(buf);
 }
 
-/* Exact 16x16 @ 2x DPR (32x32 px) NavigationBar icons from NavigationBar.cpp (1.35 px stroke). */
-static void raster_nav_icons(mzt_renderer *r) {
-    enum { SZ = 32 };
-    float buf[SZ * SZ];
-    const float dpr = 2.0f;
+/* DPI-exact NavigationBar icons (drawn at 14x14 logical -> sz = mzt_icon_phys_px(14, scale)).
+ * Axis-aligned multi-bar & grid icons snap stroke thickness and spacing to exact integer physical pixels. */
+static void raster_nav_icons(mzt_renderer *r, int sz) {
+    if (sz <= 0) return;
+    float *buf = (float *)calloc((size_t)sz * (size_t)sz, sizeof(*buf));
+    uint8_t *alpha = (uint8_t *)calloc((size_t)sz * (size_t)sz, 1U);
+    if (buf == NULL || alpha == NULL) {
+        free(buf);
+        free(alpha);
+        return;
+    }
+    const float dpr = (float)sz / 16.0f;
     const float hr = 1.35f * 0.5f;
+    static const float off[2] = {0.25f, 0.75f};
 
-    /* 1. Queue: 3 horizontal lines, bottom shorter */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float d = minf(sd_segment(lx, ly, 2.2f, 3.8f, 13.8f, 3.8f),
-                      minf(sd_segment(lx, ly, 2.2f, 8.0f, 13.8f, 8.0f),
-                           sd_segment(lx, ly, 2.2f, 12.2f, 9.5f, 12.2f))) - hr;
-            buf[y * SZ + x] = sdf_cov(d, dpr);
-        }
-    }
-    upload_white_mask(r, MZT_IMG_NAV_QUEUE, SZ, buf);
+    /* 1. Queue: 3 horizontal bars with identical integer thickness and symmetric integer row spacing */
+    mzt_icon_raster_nav_queue_alpha(sz, alpha);
+    upload_white_mask_u8(r, MZT_IMG_NAV_QUEUE, sz, sz, alpha);
 
-    /* 2. Library: 2x2 grid of 4.6x4.6 rounded squares (r = 1.0) */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float d1 = fabsf(sd_rrect(lx, ly, 2.2f, 2.5f, 4.6f, 4.6f, 1.0f)) - hr;
-            float d2 = fabsf(sd_rrect(lx, ly, 9.2f, 2.5f, 4.6f, 4.6f, 1.0f)) - hr;
-            float d3 = fabsf(sd_rrect(lx, ly, 2.2f, 9.2f, 4.6f, 4.6f, 1.0f)) - hr;
-            float d4 = fabsf(sd_rrect(lx, ly, 9.2f, 9.2f, 4.6f, 4.6f, 1.0f)) - hr;
-            buf[y * SZ + x] = sdf_cov(minf(minf(d1, d2), minf(d3, d4)), dpr);
-        }
-    }
-    upload_white_mask(r, MZT_IMG_NAV_LIBRARY, SZ, buf);
-
-    /* 3. Playlists: 3 short bars + eighth note */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float d = minf(sd_segment(lx, ly, 2.2f, 4.0f, 9.0f, 4.0f),
-                      minf(sd_segment(lx, ly, 2.2f, 7.8f, 9.0f, 7.8f),
-                      minf(sd_segment(lx, ly, 2.2f, 11.6f, 6.5f, 11.6f),
-                      minf(sd_segment(lx, ly, 11.6f, 3.8f, 11.6f, 11.2f),
-                           sd_segment(lx, ly, 11.6f, 3.8f, 14.2f, 4.8f))))) - hr;
-            float head = sd_ellipse_approx(lx, ly, 10.3f, 11.6f, 1.85f, 1.55f);
-            buf[y * SZ + x] = sdf_cov(minf(d, head), dpr);
-        }
-    }
-    upload_white_mask(r, MZT_IMG_NAV_PLAYLISTS, SZ, buf);
-
-    /* 4. Search: magnifying glass circle (7,7) r=4.2 + handle (10.2,10.2)-(13.8,13.8) */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float c = fabsf(sd_circle(lx, ly, 7.0f, 7.0f, 4.2f)) - hr;
-            float h = sd_segment(lx, ly, 10.2f, 10.2f, 13.8f, 13.8f) - hr;
-            buf[y * SZ + x] = sdf_cov(minf(c, h), dpr);
-        }
-    }
-    upload_white_mask(r, MZT_IMG_NAV_SEARCH, SZ, buf);
-
-    /* 5. Files: folder outline with top-left tab */
-    static const float fx[6] = {2.0f, 6.2f, 7.5f, 14.0f, 14.0f, 2.0f};
-    static const float fy[6] = {4.2f, 4.2f, 5.8f, 5.8f, 12.6f, 12.6f};
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float d = 1e6f;
-            for (int i = 0; i < 6; ++i) {
-                int j = (i + 1) % 6;
-                d = minf(d, sd_segment(lx, ly, fx[i], fy[i], fx[j], fy[j]));
+    /* 2. Library: 2x2 grid of rounded squares with symmetric integer coordinates & stroke width */
+    {
+        int sw = (int)floorf((float)sz * (1.35f / 16.0f) + 0.5f);
+        if (sw < 1) sw = 1;
+        int margin = (int)floorf((float)sz * (1.5f / 16.0f) + 0.5f);
+        if (margin < 1 && sz >= 10) margin = 1;
+        int gap = (int)floorf((float)sz * (1.8f / 16.0f) + 0.5f);
+        if (gap < 1) gap = 1;
+        int cell = (sz - 2 * margin - gap) / 2;
+        if (cell < sw * 2 + 1) cell = sw * 2 + 1;
+        int used = 2 * cell + gap;
+        int m0 = (sz - used) / 2;
+        if (m0 < 0) m0 = 0;
+        int m1 = m0 + cell + gap;
+        float r_out = fminf((float)cell * 0.25f, maxf(1.0f, (float)sw * 0.85f));
+        float r_in = maxf(0.0f, r_out - (float)sw);
+        for (int y = 0; y < sz; ++y) {
+            float py = (float)y + 0.5f;
+            for (int x = 0; x < sz; ++x) {
+                float px = (float)x + 0.5f;
+                float best = 1e6f;
+                int xs[2] = {m0, m1};
+                int ys[2] = {m0, m1};
+                for (int gy = 0; gy < 2; ++gy) {
+                    for (int gx = 0; gx < 2; ++gx) {
+                        float outer = sd_rrect(px, py, (float)xs[gx], (float)ys[gy],
+                                               (float)cell, (float)cell, r_out);
+                        float inner = sd_rrect(px, py, (float)(xs[gx] + sw), (float)(ys[gy] + sw),
+                                               (float)(cell - 2 * sw), (float)(cell - 2 * sw), r_in);
+                        float ring = maxf(outer, -inner);
+                        if (ring < best) best = ring;
+                    }
+                }
+                buf[y * sz + x] = clampf(0.5f - best, 0.0f, 1.0f);
             }
-            buf[y * SZ + x] = sdf_cov(d - hr, dpr);
+        }
+        upload_white_mask(r, MZT_IMG_NAV_LIBRARY, sz, buf);
+    }
+
+    /* 3. Playlists: 3 integer-snapped horizontal bars + integer-snapped eighth note stem & crisp head */
+    {
+        int bar_h = (int)floorf((float)sz * (1.45f / 16.0f) + 0.5f);
+        if (bar_h < 1) bar_h = 1;
+        int pitch = (int)floorf((float)sz * (3.9f / 16.0f) + 0.5f);
+        if (pitch < bar_h + 1) pitch = bar_h + 1;
+        while (2 * pitch + bar_h > sz && pitch > bar_h + 1) pitch--;
+        int y0 = (sz - (2 * pitch + bar_h)) / 2;
+        if (y0 < 0) y0 = 0;
+        int y1 = y0 + pitch;
+        int y2 = y0 + 2 * pitch;
+        int pad_x = (int)floorf((float)sz * (1.6f / 16.0f) + 0.5f);
+        if (pad_x < 1 && sz >= 8) pad_x = 1;
+        float bx0 = (float)pad_x;
+        float bx1 = floorf((float)sz * (9.0f / 16.0f) + 0.5f);
+        float bx2 = floorf((float)sz * (6.6f / 16.0f) + 0.5f);
+        int stem_x = (int)floorf((float)sz * (11.2f / 16.0f) + 0.5f);
+        float stem_y0 = (float)y0;
+        float stem_y1 = (float)(y2 + bar_h);
+        float flag_x0 = (float)stem_x + (float)bar_h * 0.5f;
+        float flag_y0 = stem_y0 + (float)bar_h * 0.5f;
+        float flag_x1 = (float)(sz - pad_x);
+        float flag_y1 = flag_y0 + (float)sz * (1.2f / 16.0f);
+        float head_cx = (float)stem_x - (float)sz * (0.9f / 16.0f);
+        float head_cy = stem_y1 - (float)sz * (0.2f / 16.0f);
+        float head_rx = maxf(1.2f, (float)sz * (1.85f / 16.0f));
+        float head_ry = maxf(1.0f, (float)sz * (1.50f / 16.0f));
+
+        for (int y = 0; y < sz; ++y) {
+            float py = (float)y + 0.5f;
+            for (int x = 0; x < sz; ++x) {
+                float px = (float)x + 0.5f;
+                float bars = minf(sd_hbar_phys(px, py, bx0, bx1, y0, bar_h),
+                             minf(sd_hbar_phys(px, py, bx0, bx1, y1, bar_h),
+                                  sd_hbar_phys(px, py, bx0, bx2, y2, bar_h)));
+                float stem = sd_vbar_phys(px, py, stem_x, bar_h, stem_y0, stem_y1);
+                float flag = sd_segment(px, py, flag_x0, flag_y0, flag_x1, flag_y1) - (float)bar_h * 0.5f;
+                float head = sd_ellipse_approx(px, py, head_cx, head_cy, head_rx, head_ry);
+                float d = minf(minf(bars, stem), minf(flag, head));
+                buf[y * sz + x] = clampf(0.5f - d, 0.0f, 1.0f);
+            }
+        }
+        upload_white_mask(r, MZT_IMG_NAV_PLAYLISTS, sz, buf);
+    }
+
+    /* 4. Search: magnifying glass circle + handle (2x2 supersampled at exact physical size) */
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float c = fabsf(sd_circle(lx, ly, 7.0f, 7.0f, 4.2f)) - hr;
+                    float h = sd_segment(lx, ly, 10.2f, 10.2f, 13.8f, 13.8f) - hr;
+                    cov += sdf_cov(minf(c, h), dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, MZT_IMG_NAV_FILES, SZ, buf);
+    upload_white_mask(r, MZT_IMG_NAV_SEARCH, sz, buf);
 
-    /* 6. History: 300-deg clock arc + 2 hands */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float arc = sd_arc_ccw(lx, ly, 8.0f, 8.0f, 5.4f, 30.0f, 300.0f) - hr;
-            float h1 = sd_segment(lx, ly, 8.0f, 5.0f, 8.0f, 8.2f) - hr;
-            float h2 = sd_segment(lx, ly, 8.0f, 8.2f, 10.4f, 9.6f) - hr;
-            buf[y * SZ + x] = sdf_cov(minf(arc, minf(h1, h2)), dpr);
+    /* 5. Files: folder outline with integer-snapped top/bottom/side strokes */
+    {
+        int sw = (int)floorf((float)sz * (1.35f / 16.0f) + 0.5f);
+        if (sw < 1) sw = 1;
+        int xl = (int)floorf((float)sz * (1.8f / 16.0f) + 0.5f);
+        int xr = sz - xl - sw;
+        int yt = (int)floorf((float)sz * (3.6f / 16.0f) + 0.5f);
+        int ym = (int)floorf((float)sz * (5.4f / 16.0f) + 0.5f);
+        if (ym <= yt) ym = yt + sw;
+        int yb = (int)floorf((float)sz * (12.4f / 16.0f) + 0.5f) - sw;
+        if (yb < ym + sw + 2) yb = sz - xl - sw;
+        float tab_x1 = floorf((float)sz * (6.2f / 16.0f) + 0.5f);
+        float tab_x2 = floorf((float)sz * (7.8f / 16.0f) + 0.5f);
+        float hs = (float)sw * 0.5f;
+        for (int y = 0; y < sz; ++y) {
+            float py = (float)y + 0.5f;
+            for (int x = 0; x < sz; ++x) {
+                float px = (float)x + 0.5f;
+                float d = sd_hbar_phys(px, py, (float)xl, tab_x1 + hs, yt, sw);
+                d = minf(d, sd_segment(px, py, tab_x1, (float)yt + hs, tab_x2, (float)ym + hs) - hs);
+                d = minf(d, sd_hbar_phys(px, py, tab_x2 - hs, (float)(xr + sw), ym, sw));
+                d = minf(d, sd_vbar_phys(px, py, xr, sw, (float)ym, (float)(yb + sw)));
+                d = minf(d, sd_hbar_phys(px, py, (float)xl, (float)(xr + sw), yb, sw));
+                d = minf(d, sd_vbar_phys(px, py, xl, sw, (float)yt, (float)(yb + sw)));
+                buf[y * sz + x] = clampf(0.5f - d, 0.0f, 1.0f);
+            }
+        }
+        upload_white_mask(r, MZT_IMG_NAV_FILES, sz, buf);
+    }
+
+    /* 6. History: 300-deg clock arc + 2 hands (2x2 supersampled) */
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float arc = sd_arc_ccw(lx, ly, 8.0f, 8.0f, 5.4f, 30.0f, 300.0f) - hr;
+                    float h1 = sd_segment(lx, ly, 8.0f, 5.0f, 8.0f, 8.2f) - hr;
+                    float h2 = sd_segment(lx, ly, 8.0f, 8.2f, 10.4f, 9.6f) - hr;
+                    cov += sdf_cov(minf(arc, minf(h1, h2)), dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, MZT_IMG_NAV_HISTORY, SZ, buf);
+    upload_white_mask(r, MZT_IMG_NAV_HISTORY, sz, buf);
 
-    /* 7. Extension: circle (8,8) r=5.6 + filled right-pointing play triangle */
+    /* 7. Extension: circle + filled right-pointing play triangle (2x2 supersampled) */
     static const float tx[3] = {6.6f, 11.2f, 6.6f};
     static const float ty[3] = {5.4f, 8.0f, 10.6f};
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float c = fabsf(sd_circle(lx, ly, 8.0f, 8.0f, 5.6f)) - hr;
-            float tri = sd_polygon(lx, ly, tx, ty, 3);
-            buf[y * SZ + x] = sdf_cov(minf(c, tri), dpr);
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float c = fabsf(sd_circle(lx, ly, 8.0f, 8.0f, 5.6f)) - hr;
+                    float tri = sd_polygon(lx, ly, tx, ty, 3);
+                    cov += sdf_cov(minf(c, tri), dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, MZT_IMG_NAV_EXTENSION, SZ, buf);
+    upload_white_mask(r, MZT_IMG_NAV_EXTENSION, sz, buf);
+
+    free(alpha);
+    free(buf);
 }
 
-/* Crisp 24x24 @ 2x DPR (48x48 px) transport & mode icons matching Qt PlayerBar.cpp. */
+/* Crisp DPI-exact transport & mode icons (drawn at 20x20 logical -> sz = mzt_icon_phys_px(20, scale)). */
 static float sd_headphones_vinyl_raw(float lx, float ly) {
     /* Exact geometry from drawHeadphonesVinylGlyph() in PlayerBar.cpp (24x24 space) */
     float band = sd_arc_ccw(lx, ly, 12.0f, 13.5f, 9.6f, 20.0f, 140.0f) - 1.2f;
@@ -556,56 +793,79 @@ static float sd_headphones_vinyl_raw(float lx, float ly) {
     return minf(phones, minf(disc, dot));
 }
 
-static void raster_transport_and_mode_icons(mzt_renderer *r) {
-    enum { SZ = 48 };
-    float buf[SZ * SZ];
-    const float dpr = 2.0f; /* 24x24 logical */
+static void raster_transport_and_mode_icons(mzt_renderer *r, int sz) {
+    if (sz <= 0) return;
+    float *buf = (float *)calloc((size_t)sz * (size_t)sz, sizeof(*buf));
+    if (buf == NULL) return;
+    const float dpr = (float)sz / 24.0f;
+    static const float off[2] = {0.25f, 0.75f};
 
     /* Play: crisp solid right-pointing triangle */
     {
         static const float px[3] = {7.0f, 18.5f, 7.0f};
         static const float py[3] = {5.0f, 12.0f, 19.0f};
-        for (int y = 0; y < SZ; ++y) {
-            float ly = ((float)y + 0.5f) / dpr;
-            for (int x = 0; x < SZ; ++x) {
-                float lx = ((float)x + 0.5f) / dpr;
-                buf[y * SZ + x] = sdf_cov(sd_polygon(lx, ly, px, py, 3), dpr);
+        for (int y = 0; y < sz; ++y) {
+            for (int x = 0; x < sz; ++x) {
+                float cov = 0.0f;
+                for (int sy = 0; sy < 2; ++sy) {
+                    for (int sx = 0; sx < 2; ++sx) {
+                        float lx = ((float)x + off[sx]) / dpr;
+                        float ly = ((float)y + off[sy]) / dpr;
+                        cov += sdf_cov(sd_polygon(lx, ly, px, py, 3), dpr);
+                    }
+                }
+                buf[y * sz + x] = cov * 0.25f;
             }
         }
-        upload_white_mask(r, MZT_IMG_PLAY, SZ, buf);
+        upload_white_mask(r, MZT_IMG_PLAY, sz, buf);
     }
 
-    /* Pause: two crisp vertical bars */
+    /* Pause: two crisp symmetric integer-snapped vertical bars */
     {
-        for (int y = 0; y < SZ; ++y) {
-            float ly = ((float)y + 0.5f) / dpr;
-            for (int x = 0; x < SZ; ++x) {
-                float lx = ((float)x + 0.5f) / dpr;
-                float d = minf(sd_rrect(lx, ly, 6.2f, 5.2f, 3.8f, 13.6f, 0.8f),
-                               sd_rrect(lx, ly, 14.0f, 5.2f, 3.8f, 13.6f, 0.8f));
-                buf[y * SZ + x] = sdf_cov(d, dpr);
+        int bw = (int)floorf((float)sz * (3.8f / 24.0f) + 0.5f);
+        if (bw < 2) bw = 2;
+        int gap = (int)floorf((float)sz * (4.0f / 24.0f) + 0.5f);
+        if (gap < 2) gap = 2;
+        int x0 = (sz - (2 * bw + gap)) / 2;
+        int x1 = x0 + bw + gap;
+        int bh = (int)floorf((float)sz * (13.6f / 24.0f) + 0.5f);
+        int y0 = (sz - bh) / 2;
+        float rad = maxf(0.6f, (float)sz * (0.7f / 24.0f));
+        for (int y = 0; y < sz; ++y) {
+            float py = (float)y + 0.5f;
+            for (int x = 0; x < sz; ++x) {
+                float px = (float)x + 0.5f;
+                float d = minf(sd_rrect(px, py, (float)x0, (float)y0, (float)bw, (float)bh, rad),
+                               sd_rrect(px, py, (float)x1, (float)y0, (float)bw, (float)bh, rad));
+                buf[y * sz + x] = clampf(0.5f - d, 0.0f, 1.0f);
             }
         }
-        upload_white_mask(r, MZT_IMG_PAUSE, SZ, buf);
+        upload_white_mask(r, MZT_IMG_PAUSE, sz, buf);
     }
 
-    /* Previous: vertical bar + two crisp left-pointing triangles (matching Qt Adwaita media-skip-backward) */
+    /* Previous: vertical bar + two crisp left-pointing triangles */
     {
         static const float t1x[3] = {12.5f, 6.6f, 12.5f};
         static const float t1y[3] = {6.2f, 12.0f, 17.8f};
         static const float t2x[3] = {18.6f, 12.5f, 18.6f};
         static const float t2y[3] = {6.2f, 12.0f, 17.8f};
-        for (int y = 0; y < SZ; ++y) {
-            float ly = ((float)y + 0.5f) / dpr;
-            for (int x = 0; x < SZ; ++x) {
-                float lx = ((float)x + 0.5f) / dpr;
-                float bar = sd_rrect(lx, ly, 4.4f, 6.2f, 2.2f, 11.6f, 0.4f);
-                float d = minf(bar, minf(sd_polygon(lx, ly, t1x, t1y, 3),
-                                         sd_polygon(lx, ly, t2x, t2y, 3)));
-                buf[y * SZ + x] = sdf_cov(d, dpr);
+        for (int y = 0; y < sz; ++y) {
+            for (int x = 0; x < sz; ++x) {
+                float cov = 0.0f;
+                for (int sy = 0; sy < 2; ++sy) {
+                    for (int sx = 0; sx < 2; ++sx) {
+                        float lx = ((float)x + off[sx]) / dpr;
+                        float ly = ((float)y + off[sy]) / dpr;
+                        float bar = sd_rrect(lx, ly, 4.4f, 6.2f, 2.2f, 11.6f, 0.4f);
+                        float d = minf(bar, minf(sd_polygon(lx, ly, t1x, t1y, 3),
+                                                 sd_polygon(lx, ly, t2x, t2y, 3)));
+                        cov += sdf_cov(d, dpr);
+                    }
+                }
+                buf[y * sz + x] = cov * 0.25f;
             }
         }
-        upload_white_mask(r, MZT_IMG_PREV, SZ, buf);
+        upload_white_mask(r, MZT_IMG_PREV, sz, buf);
     }
 
     /* Next: two crisp right-pointing triangles + vertical bar */
@@ -614,380 +874,497 @@ static void raster_transport_and_mode_icons(mzt_renderer *r) {
         static const float t1y[3] = {6.2f, 12.0f, 17.8f};
         static const float t2x[3] = {11.5f, 17.4f, 11.5f};
         static const float t2y[3] = {6.2f, 12.0f, 17.8f};
-        for (int y = 0; y < SZ; ++y) {
-            float ly = ((float)y + 0.5f) / dpr;
-            for (int x = 0; x < SZ; ++x) {
-                float lx = ((float)x + 0.5f) / dpr;
-                float bar = sd_rrect(lx, ly, 17.4f, 6.2f, 2.2f, 11.6f, 0.4f);
-                float d = minf(bar, minf(sd_polygon(lx, ly, t1x, t1y, 3),
-                                         sd_polygon(lx, ly, t2x, t2y, 3)));
-                buf[y * SZ + x] = sdf_cov(d, dpr);
+        for (int y = 0; y < sz; ++y) {
+            for (int x = 0; x < sz; ++x) {
+                float cov = 0.0f;
+                for (int sy = 0; sy < 2; ++sy) {
+                    for (int sx = 0; sx < 2; ++sx) {
+                        float lx = ((float)x + off[sx]) / dpr;
+                        float ly = ((float)y + off[sy]) / dpr;
+                        float bar = sd_rrect(lx, ly, 17.4f, 6.2f, 2.2f, 11.6f, 0.4f);
+                        float d = minf(bar, minf(sd_polygon(lx, ly, t1x, t1y, 3),
+                                                 sd_polygon(lx, ly, t2x, t2y, 3)));
+                        cov += sdf_cov(d, dpr);
+                    }
+                }
+                buf[y * sz + x] = cov * 0.25f;
             }
         }
-        upload_white_mask(r, MZT_IMG_NEXT, SZ, buf);
+        upload_white_mask(r, MZT_IMG_NEXT, sz, buf);
     }
 
     /* Volume levels: 0=mute (X), 1=low (1 wave), 2=med (2 waves), 3=high (3 waves) */
     static const float spkx[6] = {4.0f, 7.6f, 12.2f, 12.2f, 7.6f, 4.0f};
     static const float spky[6] = {9.0f, 9.0f, 5.0f, 19.0f, 15.0f, 15.0f};
     for (int lvl = 0; lvl < 4; ++lvl) {
-        for (int y = 0; y < SZ; ++y) {
-            float ly = ((float)y + 0.5f) / dpr;
-            for (int x = 0; x < SZ; ++x) {
-                float lx = ((float)x + 0.5f) / dpr;
-                float d = sd_polygon(lx, ly, spkx, spky, 6);
-                if (lvl == 0) {
-                    float x1 = sd_segment(lx, ly, 14.8f, 9.2f, 20.2f, 14.8f) - 0.85f;
-                    float x2 = sd_segment(lx, ly, 20.2f, 9.2f, 14.8f, 14.8f) - 0.85f;
-                    d = minf(d, minf(x1, x2));
-                } else {
-                    if (lvl >= 1) d = minf(d, sd_arc_ccw(lx, ly, 11.8f, 12.0f, 3.2f, -45.0f, 90.0f) - 0.78f);
-                    if (lvl >= 2) d = minf(d, sd_arc_ccw(lx, ly, 11.8f, 12.0f, 5.8f, -48.0f, 96.0f) - 0.78f);
-                    if (lvl >= 3) d = minf(d, sd_arc_ccw(lx, ly, 11.8f, 12.0f, 8.4f, -50.0f, 100.0f) - 0.78f);
+        for (int y = 0; y < sz; ++y) {
+            for (int x = 0; x < sz; ++x) {
+                float cov = 0.0f;
+                for (int sy = 0; sy < 2; ++sy) {
+                    for (int sx = 0; sx < 2; ++sx) {
+                        float lx = ((float)x + off[sx]) / dpr;
+                        float ly = ((float)y + off[sy]) / dpr;
+                        float d = sd_polygon(lx, ly, spkx, spky, 6);
+                        if (lvl == 0) {
+                            float x1 = sd_segment(lx, ly, 14.8f, 9.2f, 20.2f, 14.8f) - 0.85f;
+                            float x2 = sd_segment(lx, ly, 20.2f, 9.2f, 14.8f, 14.8f) - 0.85f;
+                            d = minf(d, minf(x1, x2));
+                        } else {
+                            if (lvl >= 1) d = minf(d, sd_arc_ccw(lx, ly, 11.8f, 12.0f, 3.2f, -45.0f, 90.0f) - 0.78f);
+                            if (lvl >= 2) d = minf(d, sd_arc_ccw(lx, ly, 11.8f, 12.0f, 5.8f, -48.0f, 96.0f) - 0.78f);
+                            if (lvl >= 3) d = minf(d, sd_arc_ccw(lx, ly, 11.8f, 12.0f, 8.4f, -50.0f, 100.0f) - 0.78f);
+                        }
+                        cov += sdf_cov(d, dpr);
+                    }
                 }
-                buf[y * SZ + x] = sdf_cov(d, dpr);
+                buf[y * sz + x] = cov * 0.25f;
             }
         }
-        upload_white_mask(r, (uint32_t)(MZT_IMG_VOL_MUTE + lvl), SZ, buf);
+        upload_white_mask(r, (uint32_t)(MZT_IMG_VOL_MUTE + lvl), sz, buf);
     }
 
-    /* Repeat & Repeat-One (exact path from repeatIcon() in PlayerBar.cpp) */
+    /* Repeat & Repeat-One */
     for (int is_one = 0; is_one < 2; ++is_one) {
-        for (int y = 0; y < SZ; ++y) {
-            float ly = ((float)y + 0.5f) / dpr;
-            for (int x = 0; x < SZ; ++x) {
-                float lx = ((float)x + 0.5f) / dpr;
-                float d = sd_segment(lx, ly, 15.0f, 5.0f, 8.0f, 5.0f);
-                d = minf(d, sd_quad_bezier(lx, ly, 8.0f, 5.0f, 4.0f, 5.0f, 4.0f, 9.0f));
-                d = minf(d, sd_segment(lx, ly, 4.0f, 9.0f, 4.0f, 15.0f));
-                d = minf(d, sd_quad_bezier(lx, ly, 4.0f, 15.0f, 4.0f, 19.0f, 8.0f, 19.0f));
-                d = minf(d, sd_segment(lx, ly, 8.0f, 19.0f, 16.0f, 19.0f));
-                d = minf(d, sd_quad_bezier(lx, ly, 16.0f, 19.0f, 20.0f, 19.0f, 20.0f, 15.0f));
-                d = minf(d, sd_segment(lx, ly, 20.0f, 15.0f, 20.0f, 12.0f));
-                d = minf(d, sd_segment(lx, ly, 15.0f, 5.0f, 11.5f, 2.5f));
-                d = minf(d, sd_segment(lx, ly, 15.0f, 5.0f, 11.5f, 7.5f));
-                d -= 0.90f;
-                if (is_one) {
-                    /* Bold centered "1" */
-                    float one_s = sd_segment(lx, ly, 12.2f, 9.2f, 12.2f, 15.6f) - 0.85f;
-                    float one_t = sd_segment(lx, ly, 10.4f, 10.6f, 12.2f, 9.2f) - 0.72f;
-                    float one_b = sd_segment(lx, ly, 10.4f, 15.6f, 14.0f, 15.6f) - 0.72f;
-                    d = minf(d, minf(one_s, minf(one_t, one_b)));
+        for (int y = 0; y < sz; ++y) {
+            for (int x = 0; x < sz; ++x) {
+                float cov = 0.0f;
+                for (int sy = 0; sy < 2; ++sy) {
+                    for (int sx = 0; sx < 2; ++sx) {
+                        float lx = ((float)x + off[sx]) / dpr;
+                        float ly = ((float)y + off[sy]) / dpr;
+                        float d = sd_segment(lx, ly, 15.0f, 5.0f, 8.0f, 5.0f);
+                        d = minf(d, sd_quad_bezier(lx, ly, 8.0f, 5.0f, 4.0f, 5.0f, 4.0f, 9.0f));
+                        d = minf(d, sd_segment(lx, ly, 4.0f, 9.0f, 4.0f, 15.0f));
+                        d = minf(d, sd_quad_bezier(lx, ly, 4.0f, 15.0f, 4.0f, 19.0f, 8.0f, 19.0f));
+                        d = minf(d, sd_segment(lx, ly, 8.0f, 19.0f, 16.0f, 19.0f));
+                        d = minf(d, sd_quad_bezier(lx, ly, 16.0f, 19.0f, 20.0f, 19.0f, 20.0f, 15.0f));
+                        d = minf(d, sd_segment(lx, ly, 20.0f, 15.0f, 20.0f, 12.0f));
+                        d = minf(d, sd_segment(lx, ly, 15.0f, 5.0f, 11.5f, 2.5f));
+                        d = minf(d, sd_segment(lx, ly, 15.0f, 5.0f, 11.5f, 7.5f));
+                        d -= 0.90f;
+                        if (is_one) {
+                            float one_s = sd_segment(lx, ly, 12.2f, 9.2f, 12.2f, 15.6f) - 0.85f;
+                            float one_t = sd_segment(lx, ly, 10.4f, 10.6f, 12.2f, 9.2f) - 0.72f;
+                            float one_b = sd_segment(lx, ly, 10.4f, 15.6f, 14.0f, 15.6f) - 0.72f;
+                            d = minf(d, minf(one_s, minf(one_t, one_b)));
+                        }
+                        cov += sdf_cov(d, dpr);
+                    }
                 }
-                buf[y * SZ + x] = sdf_cov(d, dpr);
+                buf[y * sz + x] = cov * 0.25f;
             }
         }
-        upload_white_mask(r, is_one ? MZT_IMG_REPEAT_ONE : MZT_IMG_REPEAT, SZ, buf);
+        upload_white_mask(r, is_one ? MZT_IMG_REPEAT_ONE : MZT_IMG_REPEAT, sz, buf);
     }
 
-    /* Shuffle & Shuffle Library (exact cubic Beziers from shuffleIcon() in PlayerBar.cpp) */
+    /* Shuffle & Shuffle Library */
     for (int is_lib = 0; is_lib < 2; ++is_lib) {
-        for (int y = 0; y < SZ; ++y) {
-            float ly = ((float)y + 0.5f) / dpr;
-            for (int x = 0; x < SZ; ++x) {
-                float lx = ((float)x + 0.5f) / dpr;
-                float d = sd_segment(lx, ly, 4.0f, 7.0f, 9.0f, 7.0f);
-                d = minf(d, sd_cubic_bezier(lx, ly, 9.0f, 7.0f, 13.0f, 7.0f, 14.0f, 17.0f, 19.0f, 17.0f));
-                d = minf(d, sd_segment(lx, ly, 16.0f, 14.0f, 20.0f, 17.0f));
-                d = minf(d, sd_segment(lx, ly, 16.0f, 20.0f, 20.0f, 17.0f));
+        for (int y = 0; y < sz; ++y) {
+            for (int x = 0; x < sz; ++x) {
+                float cov = 0.0f;
+                for (int sy = 0; sy < 2; ++sy) {
+                    for (int sx = 0; sx < 2; ++sx) {
+                        float lx = ((float)x + off[sx]) / dpr;
+                        float ly = ((float)y + off[sy]) / dpr;
+                        float d = sd_segment(lx, ly, 4.0f, 7.0f, 9.0f, 7.0f);
+                        d = minf(d, sd_cubic_bezier(lx, ly, 9.0f, 7.0f, 13.0f, 7.0f, 14.0f, 17.0f, 19.0f, 17.0f));
+                        d = minf(d, sd_segment(lx, ly, 16.0f, 14.0f, 20.0f, 17.0f));
+                        d = minf(d, sd_segment(lx, ly, 16.0f, 20.0f, 20.0f, 17.0f));
 
-                d = minf(d, sd_segment(lx, ly, 4.0f, 17.0f, 9.0f, 17.0f));
-                d = minf(d, sd_cubic_bezier(lx, ly, 9.0f, 17.0f, 13.0f, 17.0f, 14.0f, 7.0f, 19.0f, 7.0f));
-                d = minf(d, sd_segment(lx, ly, 16.0f, 4.0f, 20.0f, 7.0f));
-                d = minf(d, sd_segment(lx, ly, 16.0f, 10.0f, 20.0f, 7.0f));
-                d -= 0.90f;
+                        d = minf(d, sd_segment(lx, ly, 4.0f, 17.0f, 9.0f, 17.0f));
+                        d = minf(d, sd_cubic_bezier(lx, ly, 9.0f, 17.0f, 13.0f, 17.0f, 14.0f, 7.0f, 19.0f, 7.0f));
+                        d = minf(d, sd_segment(lx, ly, 16.0f, 4.0f, 20.0f, 7.0f));
+                        d = minf(d, sd_segment(lx, ly, 16.0f, 10.0f, 20.0f, 7.0f));
+                        d -= 0.90f;
 
-                if (is_lib) {
-                    float p1 = sd_segment(lx, ly, 21.0f, 1.5f, 21.0f, 6.5f) - 0.80f;
-                    float p2 = sd_segment(lx, ly, 18.5f, 4.0f, 23.5f, 4.0f) - 0.80f;
-                    d = minf(d, minf(p1, p2));
+                        if (is_lib) {
+                            float p1 = sd_segment(lx, ly, 21.0f, 1.5f, 21.0f, 6.5f) - 0.80f;
+                            float p2 = sd_segment(lx, ly, 18.5f, 4.0f, 23.5f, 4.0f) - 0.80f;
+                            d = minf(d, minf(p1, p2));
+                        }
+                        cov += sdf_cov(d, dpr);
+                    }
                 }
-                buf[y * SZ + x] = sdf_cov(d, dpr);
+                buf[y * sz + x] = cov * 0.25f;
             }
         }
-        upload_white_mask(r, is_lib ? MZT_IMG_SHUFFLE_LIB : MZT_IMG_SHUFFLE, SZ, buf);
+        upload_white_mask(r, is_lib ? MZT_IMG_SHUFFLE_LIB : MZT_IMG_SHUFFLE, sz, buf);
     }
 
-    /* Shuffle Radio (exact headphones-over-vinyl + lower-right crossing arrows from PlayerBar.cpp) */
+    /* Shuffle Radio */
     {
-        for (int y = 0; y < SZ; ++y) {
-            float ly = ((float)y + 0.5f) / dpr;
-            for (int x = 0; x < SZ; ++x) {
-                float lx = ((float)x + 0.5f) / dpr;
-                float hx = (lx + 0.1f) / 0.66f;
-                float hy = (ly + 0.2f) / 0.66f;
-                float rad = sd_headphones_vinyl_raw(hx, hy) * 0.66f;
+        for (int y = 0; y < sz; ++y) {
+            for (int x = 0; x < sz; ++x) {
+                float cov = 0.0f;
+                for (int sy = 0; sy < 2; ++sy) {
+                    for (int sx = 0; sx < 2; ++sx) {
+                        float lx = ((float)x + off[sx]) / dpr;
+                        float ly = ((float)y + off[sy]) / dpr;
+                        float hx = (lx + 0.1f) / 0.66f;
+                        float hy = (ly + 0.2f) / 0.66f;
+                        float rad = sd_headphones_vinyl_raw(hx, hy) * 0.66f;
 
-                float a = sd_segment(lx, ly, 7.7f, 14.3f, 10.4f, 14.3f);
-                a = minf(a, sd_cubic_bezier(lx, ly, 10.4f, 14.3f, 13.4f, 14.3f, 14.4f, 20.3f, 17.4f, 20.3f));
-                a = minf(a, sd_segment(lx, ly, 17.4f, 20.3f, 22.0f, 20.3f));
-                a = minf(a, sd_segment(lx, ly, 20.1f, 18.5f, 22.0f, 20.3f));
-                a = minf(a, sd_segment(lx, ly, 22.0f, 20.3f, 20.1f, 22.1f));
+                        float a = sd_segment(lx, ly, 7.7f, 14.3f, 10.4f, 14.3f);
+                        a = minf(a, sd_cubic_bezier(lx, ly, 10.4f, 14.3f, 13.4f, 14.3f, 14.4f, 20.3f, 17.4f, 20.3f));
+                        a = minf(a, sd_segment(lx, ly, 17.4f, 20.3f, 22.0f, 20.3f));
+                        a = minf(a, sd_segment(lx, ly, 20.1f, 18.5f, 22.0f, 20.3f));
+                        a = minf(a, sd_segment(lx, ly, 22.0f, 20.3f, 20.1f, 22.1f));
 
-                a = minf(a, sd_segment(lx, ly, 7.7f, 20.3f, 10.4f, 20.3f));
-                a = minf(a, sd_cubic_bezier(lx, ly, 10.4f, 20.3f, 13.4f, 20.3f, 14.4f, 14.3f, 17.4f, 14.3f));
-                a = minf(a, sd_segment(lx, ly, 17.4f, 14.3f, 22.0f, 14.3f));
-                a = minf(a, sd_segment(lx, ly, 20.1f, 12.5f, 22.0f, 14.3f));
-                a = minf(a, sd_segment(lx, ly, 22.0f, 14.3f, 20.1f, 16.1f));
+                        a = minf(a, sd_segment(lx, ly, 7.7f, 20.3f, 10.4f, 20.3f));
+                        a = minf(a, sd_cubic_bezier(lx, ly, 10.4f, 20.3f, 13.4f, 20.3f, 14.4f, 14.3f, 17.4f, 14.3f));
+                        a = minf(a, sd_segment(lx, ly, 17.4f, 14.3f, 22.0f, 14.3f));
+                        a = minf(a, sd_segment(lx, ly, 20.1f, 12.5f, 22.0f, 14.3f));
+                        a = minf(a, sd_segment(lx, ly, 22.0f, 14.3f, 20.1f, 16.1f));
 
-                float halo = a - 1.7f;
-                rad = maxf(rad, -halo);
-                float d = minf(rad, a - 0.90f);
-                buf[y * SZ + x] = sdf_cov(d, dpr);
+                        float halo = a - 1.7f;
+                        rad = maxf(rad, -halo);
+                        float d = minf(rad, a - 0.90f);
+                        cov += sdf_cov(d, dpr);
+                    }
+                }
+                buf[y * sz + x] = cov * 0.25f;
             }
         }
-        upload_white_mask(r, MZT_IMG_SHUFFLE_RADIO, SZ, buf);
+        upload_white_mask(r, MZT_IMG_SHUFFLE_RADIO, sz, buf);
     }
 
     /* Radio active indicator */
     {
-        for (int y = 0; y < SZ; ++y) {
-            float ly = ((float)y + 0.5f) / dpr;
-            for (int x = 0; x < SZ; ++x) {
-                float lx = ((float)x + 0.5f) / dpr;
-                buf[y * SZ + x] = sdf_cov(sd_headphones_vinyl_raw(lx, ly), dpr);
+        for (int y = 0; y < sz; ++y) {
+            for (int x = 0; x < sz; ++x) {
+                float cov = 0.0f;
+                for (int sy = 0; sy < 2; ++sy) {
+                    for (int sx = 0; sx < 2; ++sx) {
+                        float lx = ((float)x + off[sx]) / dpr;
+                        float ly = ((float)y + off[sy]) / dpr;
+                        cov += sdf_cov(sd_headphones_vinyl_raw(lx, ly), dpr);
+                    }
+                }
+                buf[y * sz + x] = cov * 0.25f;
             }
         }
-        upload_white_mask(r, MZT_IMG_RADIO, SZ, buf);
+        upload_white_mask(r, MZT_IMG_RADIO, sz, buf);
     }
+
+    free(buf);
 }
 
-/* Crisp 32x32 (16x16 @ 2x DPR) view icons for Search 4-line cards, Files, Scrobblers. */
-static void raster_view_icons(mzt_renderer *r) {
-    enum { SZ = 32 };
-    float buf[SZ * SZ];
-    const float dpr = 2.0f;
+/* Crisp DPI-exact view icons (drawn at ~13-16px logical -> sz = mzt_icon_phys_px(16, scale)). */
+static void raster_view_icons(mzt_renderer *r, int sz) {
+    if (sz <= 0) return;
+    float *buf = (float *)calloc((size_t)sz * (size_t)sz, sizeof(*buf));
+    if (buf == NULL) return;
+    const float dpr = (float)sz / 16.0f;
     const float hr = 0.62f;
+    static const float off[2] = {0.25f, 0.75f};
 
-    /* Music note (beamed double-eighth outline matching 04-search-results.png) */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float s1 = sd_segment(lx, ly, 6.2f, 11.4f, 6.2f, 3.6f) - hr;
-            float s2 = sd_segment(lx, ly, 12.6f, 10.2f, 12.6f, 2.4f) - hr;
-            float bm = sd_segment(lx, ly, 6.2f, 3.6f, 12.6f, 2.4f) - 0.85f;
-            float h1 = fabsf(sd_ellipse_approx(lx, ly, 4.4f, 11.8f, 1.85f, 1.45f)) - hr;
-            float h2 = fabsf(sd_ellipse_approx(lx, ly, 10.8f, 10.6f, 1.85f, 1.45f)) - hr;
-            float d = minf(minf(s1, s2), minf(bm, minf(h1, h2)));
-            buf[y * SZ + x] = sdf_cov(d, dpr);
+    /* Music note */
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float s1 = sd_segment(lx, ly, 6.2f, 11.4f, 6.2f, 3.6f) - hr;
+                    float s2 = sd_segment(lx, ly, 12.6f, 10.2f, 12.6f, 2.4f) - hr;
+                    float bm = sd_segment(lx, ly, 6.2f, 3.6f, 12.6f, 2.4f) - 0.85f;
+                    float h1 = fabsf(sd_ellipse_approx(lx, ly, 4.4f, 11.8f, 1.85f, 1.45f)) - hr;
+                    float h2 = fabsf(sd_ellipse_approx(lx, ly, 10.8f, 10.6f, 1.85f, 1.45f)) - hr;
+                    float d = minf(minf(s1, s2), minf(bm, minf(h1, h2)));
+                    cov += sdf_cov(d, dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, MZT_IMG_MUSIC_NOTE, SZ, buf);
+    upload_white_mask(r, MZT_IMG_MUSIC_NOTE, sz, buf);
 
-    /* Person (outline head + shoulders matching 04-search-results.png) */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float head = fabsf(sd_circle(lx, ly, 8.0f, 5.2f, 2.6f)) - hr;
-            float sh = sd_arc_ccw(lx, ly, 8.0f, 14.0f, 5.2f, 18.0f, 144.0f) - hr;
-            float base = sd_segment(lx, ly, 3.1f, 12.5f, 12.9f, 12.5f) - hr;
-            buf[y * SZ + x] = sdf_cov(minf(head, minf(sh, base)), dpr);
+    /* Person */
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float head = fabsf(sd_circle(lx, ly, 8.0f, 5.2f, 2.6f)) - hr;
+                    float sh = sd_arc_ccw(lx, ly, 8.0f, 14.0f, 5.2f, 18.0f, 144.0f) - hr;
+                    float base = sd_segment(lx, ly, 3.1f, 12.5f, 12.9f, 12.5f) - hr;
+                    cov += sdf_cov(minf(head, minf(sh, base)), dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, MZT_IMG_PERSON, SZ, buf);
+    upload_white_mask(r, MZT_IMG_PERSON, sz, buf);
 
-    /* Optical disc (outer ring + inner spindle ring matching 04-search-results.png) */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float outer = fabsf(sd_circle(lx, ly, 8.0f, 8.0f, 5.8f)) - hr;
-            float inner = fabsf(sd_circle(lx, ly, 8.0f, 8.0f, 2.0f)) - hr;
-            float dot = sd_circle(lx, ly, 8.0f, 8.0f, 0.7f);
-            buf[y * SZ + x] = sdf_cov(minf(outer, minf(inner, dot)), dpr);
+    /* Optical disc */
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float outer = fabsf(sd_circle(lx, ly, 8.0f, 8.0f, 5.8f)) - hr;
+                    float inner = fabsf(sd_circle(lx, ly, 8.0f, 8.0f, 2.0f)) - hr;
+                    float dot = sd_circle(lx, ly, 8.0f, 8.0f, 0.7f);
+                    cov += sdf_cov(minf(outer, minf(inner, dot)), dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, MZT_IMG_DISC, SZ, buf);
+    upload_white_mask(r, MZT_IMG_DISC, sz, buf);
 
-    /* Folder outline (Search line 3) */
+    /* Folder outline */
     static const float fx[6] = {2.0f, 6.2f, 7.5f, 14.0f, 14.0f, 2.0f};
     static const float fy[6] = {4.0f, 4.0f, 5.6f, 5.6f, 12.6f, 12.6f};
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float d = 1e6f;
-            for (int i = 0; i < 6; ++i) {
-                int j = (i + 1) % 6;
-                d = minf(d, sd_segment(lx, ly, fx[i], fy[i], fx[j], fy[j]));
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float d = 1e6f;
+                    for (int i = 0; i < 6; ++i) {
+                        int j = (i + 1) % 6;
+                        d = minf(d, sd_segment(lx, ly, fx[i], fy[i], fx[j], fy[j]));
+                    }
+                    cov += sdf_cov(d - hr, dpr);
+                }
             }
-            buf[y * SZ + x] = sdf_cov(d - hr, dpr);
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, MZT_IMG_FOLDER_OUTLINE, SZ, buf);
+    upload_white_mask(r, MZT_IMG_FOLDER_OUTLINE, sz, buf);
 
-    /* Filled Adwaita folder silhouette (Files view rows) */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float tab = sd_rrect(lx, ly, 1.8f, 3.0f, 5.8f, 3.6f, 1.0f);
-            float body = sd_rrect(lx, ly, 1.8f, 5.0f, 12.4f, 8.2f, 1.4f);
-            buf[y * SZ + x] = sdf_cov(minf(tab, body), dpr);
+    /* Filled folder silhouette */
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float tab = sd_rrect(lx, ly, 1.8f, 3.0f, 5.8f, 3.6f, 1.0f);
+                    float body = sd_rrect(lx, ly, 1.8f, 5.0f, 12.4f, 8.2f, 1.4f);
+                    cov += sdf_cov(minf(tab, body), dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, MZT_IMG_FOLDER_FILLED, SZ, buf);
+    upload_white_mask(r, MZT_IMG_FOLDER_FILLED, sz, buf);
 
     /* Document outline */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float d = sd_segment(lx, ly, 3.6f, 2.2f, 9.6f, 2.2f);
-            d = minf(d, sd_segment(lx, ly, 9.6f, 2.2f, 12.4f, 5.0f));
-            d = minf(d, sd_segment(lx, ly, 12.4f, 5.0f, 12.4f, 13.8f));
-            d = minf(d, sd_segment(lx, ly, 12.4f, 13.8f, 3.6f, 13.8f));
-            d = minf(d, sd_segment(lx, ly, 3.6f, 13.8f, 3.6f, 2.2f));
-            d = minf(d, sd_segment(lx, ly, 9.4f, 2.4f, 9.4f, 5.2f));
-            d = minf(d, sd_segment(lx, ly, 9.4f, 5.2f, 12.2f, 5.2f));
-            buf[y * SZ + x] = sdf_cov(d - hr, dpr);
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float d = sd_segment(lx, ly, 3.6f, 2.2f, 9.6f, 2.2f);
+                    d = minf(d, sd_segment(lx, ly, 9.6f, 2.2f, 12.4f, 5.0f));
+                    d = minf(d, sd_segment(lx, ly, 12.4f, 5.0f, 12.4f, 13.8f));
+                    d = minf(d, sd_segment(lx, ly, 12.4f, 13.8f, 3.6f, 13.8f));
+                    d = minf(d, sd_segment(lx, ly, 3.6f, 13.8f, 3.6f, 2.2f));
+                    d = minf(d, sd_segment(lx, ly, 9.4f, 2.4f, 9.4f, 5.2f));
+                    d = minf(d, sd_segment(lx, ly, 9.4f, 5.2f, 12.2f, 5.2f));
+                    cov += sdf_cov(d - hr, dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, MZT_IMG_DOCUMENT, SZ, buf);
+    upload_white_mask(r, MZT_IMG_DOCUMENT, sz, buf);
 
     /* Trash can outline */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float lid = sd_segment(lx, ly, 2.6f, 4.4f, 13.4f, 4.4f);
-            float hdl = fabsf(sd_rrect(lx, ly, 6.2f, 2.2f, 3.6f, 2.2f, 0.7f));
-            float bin = minf(sd_segment(lx, ly, 4.0f, 4.4f, 4.8f, 13.6f),
-                        minf(sd_segment(lx, ly, 4.8f, 13.6f, 11.2f, 13.6f),
-                             sd_segment(lx, ly, 11.2f, 13.6f, 12.0f, 4.4f)));
-            float r1 = sd_segment(lx, ly, 6.8f, 6.8f, 6.8f, 11.4f);
-            float r2 = sd_segment(lx, ly, 9.2f, 6.8f, 9.2f, 11.4f);
-            float d = minf(minf(lid, hdl), minf(bin, minf(r1, r2))) - hr;
-            buf[y * SZ + x] = sdf_cov(d, dpr);
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float lid = sd_segment(lx, ly, 2.6f, 4.4f, 13.4f, 4.4f);
+                    float hdl = fabsf(sd_rrect(lx, ly, 6.2f, 2.2f, 3.6f, 2.2f, 0.7f));
+                    float bin = minf(sd_segment(lx, ly, 4.0f, 4.4f, 4.8f, 13.6f),
+                                minf(sd_segment(lx, ly, 4.8f, 13.6f, 11.2f, 13.6f),
+                                     sd_segment(lx, ly, 11.2f, 13.6f, 12.0f, 4.4f)));
+                    float r1 = sd_segment(lx, ly, 6.8f, 6.8f, 6.8f, 11.4f);
+                    float r2 = sd_segment(lx, ly, 9.2f, 6.8f, 9.2f, 11.4f);
+                    float d = minf(minf(lid, hdl), minf(bin, minf(r1, r2))) - hr;
+                    cov += sdf_cov(d, dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, MZT_IMG_TRASH, SZ, buf);
+    upload_white_mask(r, MZT_IMG_TRASH, sz, buf);
 
-    /* Filter / Group funnel icon (Library Artists floating corner button) */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float top = sd_segment(lx, ly, 2.4f, 3.2f, 13.6f, 3.2f);
-            float l_side = sd_segment(lx, ly, 2.4f, 3.2f, 6.8f, 8.2f);
-            float r_side = sd_segment(lx, ly, 13.6f, 3.2f, 9.2f, 8.2f);
-            float l_stem = sd_segment(lx, ly, 6.8f, 8.2f, 6.8f, 13.0f);
-            float r_stem = sd_segment(lx, ly, 9.2f, 8.2f, 9.2f, 11.6f);
-            float bot = sd_segment(lx, ly, 6.8f, 13.0f, 9.2f, 11.6f);
-            float d = minf(minf(top, minf(l_side, r_side)), minf(l_stem, minf(r_stem, bot))) - hr;
-            buf[y * SZ + x] = sdf_cov(d, dpr);
+    /* Filter / Group funnel icon */
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float top = sd_segment(lx, ly, 2.4f, 3.2f, 13.6f, 3.2f);
+                    float l_side = sd_segment(lx, ly, 2.4f, 3.2f, 6.8f, 8.2f);
+                    float r_side = sd_segment(lx, ly, 13.6f, 3.2f, 9.2f, 8.2f);
+                    float l_stem = sd_segment(lx, ly, 6.8f, 8.2f, 6.8f, 13.0f);
+                    float r_stem = sd_segment(lx, ly, 9.2f, 8.2f, 9.2f, 11.6f);
+                    float bot = sd_segment(lx, ly, 6.8f, 13.0f, 9.2f, 11.6f);
+                    float d = minf(minf(top, minf(l_side, r_side)), minf(l_stem, minf(r_stem, bot))) - hr;
+                    cov += sdf_cov(d, dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, MZT_IMG_FILTER, SZ, buf);
+    upload_white_mask(r, MZT_IMG_FILTER, sz, buf);
 
-    /* Sort arrows icon (Library Albums floating corner button) */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float l_line = sd_segment(lx, ly, 5.2f, 3.2f, 5.2f, 12.8f);
-            float l_h1 = sd_segment(lx, ly, 5.2f, 3.2f, 2.8f, 5.6f);
-            float l_h2 = sd_segment(lx, ly, 5.2f, 3.2f, 7.6f, 5.6f);
-            float r_line = sd_segment(lx, ly, 10.8f, 3.2f, 10.8f, 12.8f);
-            float r_h1 = sd_segment(lx, ly, 10.8f, 12.8f, 8.4f, 10.4f);
-            float r_h2 = sd_segment(lx, ly, 10.8f, 12.8f, 13.2f, 10.4f);
-            float d = minf(minf(l_line, minf(l_h1, l_h2)), minf(r_line, minf(r_h1, r_h2))) - hr;
-            buf[y * SZ + x] = sdf_cov(d, dpr);
+    /* Sort arrows icon */
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float l_line = sd_segment(lx, ly, 5.2f, 3.2f, 5.2f, 12.8f);
+                    float l_h1 = sd_segment(lx, ly, 5.2f, 3.2f, 2.8f, 5.6f);
+                    float l_h2 = sd_segment(lx, ly, 5.2f, 3.2f, 7.6f, 5.6f);
+                    float r_line = sd_segment(lx, ly, 10.8f, 3.2f, 10.8f, 12.8f);
+                    float r_h1 = sd_segment(lx, ly, 10.8f, 12.8f, 8.4f, 10.4f);
+                    float r_h2 = sd_segment(lx, ly, 10.8f, 12.8f, 13.2f, 10.4f);
+                    float d = minf(minf(l_line, minf(l_h1, l_h2)), minf(r_line, minf(r_h1, r_h2))) - hr;
+                    cov += sdf_cov(d, dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, MZT_IMG_SORT, SZ, buf);
+    upload_white_mask(r, MZT_IMG_SORT, sz, buf);
 
-    /* Columns icon (Library Tracks floating corner button) */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float box = fabsf(sd_rrect(lx, ly, 2.2f, 3.0f, 11.6f, 10.0f, 1.4f));
-            float c1 = sd_segment(lx, ly, 6.0f, 3.0f, 6.0f, 13.0f);
-            float c2 = sd_segment(lx, ly, 10.0f, 3.0f, 10.0f, 13.0f);
-            float hdr = sd_segment(lx, ly, 2.2f, 6.0f, 13.8f, 6.0f);
-            float d = minf(minf(box, hdr), minf(c1, c2)) - hr;
-            buf[y * SZ + x] = sdf_cov(d, dpr);
+    /* Columns icon: integer-snapped outer frame + header line + 2 vertical dividers */
+    {
+        int sw = (int)floorf((float)sz * (1.25f / 16.0f) + 0.5f);
+        if (sw < 1) sw = 1;
+        int xl = (int)floorf((float)sz * (2.0f / 16.0f) + 0.5f);
+        int xr = sz - xl - sw;
+        int yt = (int)floorf((float)sz * (2.8f / 16.0f) + 0.5f);
+        int yb = sz - yt - sw;
+        int yh = yt + (yb - yt) / 3;
+        int xc1 = xl + (xr - xl) / 3;
+        int xc2 = xl + (2 * (xr - xl)) / 3;
+        for (int y = 0; y < sz; ++y) {
+            float py = (float)y + 0.5f;
+            for (int x = 0; x < sz; ++x) {
+                float px = (float)x + 0.5f;
+                float d = sd_hbar_phys(px, py, (float)xl, (float)(xr + sw), yt, sw);
+                d = minf(d, sd_hbar_phys(px, py, (float)xl, (float)(xr + sw), yh, sw));
+                d = minf(d, sd_hbar_phys(px, py, (float)xl, (float)(xr + sw), yb, sw));
+                d = minf(d, sd_vbar_phys(px, py, xl, sw, (float)yt, (float)(yb + sw)));
+                d = minf(d, sd_vbar_phys(px, py, xc1, sw, (float)yt, (float)(yb + sw)));
+                d = minf(d, sd_vbar_phys(px, py, xc2, sw, (float)yt, (float)(yb + sw)));
+                d = minf(d, sd_vbar_phys(px, py, xr, sw, (float)yt, (float)(yb + sw)));
+                buf[y * sz + x] = clampf(0.5f - d, 0.0f, 1.0f);
+            }
         }
+        upload_white_mask(r, MZT_IMG_COLUMNS, sz, buf);
     }
-    upload_white_mask(r, MZT_IMG_COLUMNS, SZ, buf);
 
-    /* Alert / attention triangle icon (NavigationBar extension attention pill) */
-    for (int y = 0; y < SZ; ++y) {
-        float ly = ((float)y + 0.5f) / dpr;
-        for (int x = 0; x < SZ; ++x) {
-            float lx = ((float)x + 0.5f) / dpr;
-            float s1 = sd_segment(lx, ly, 8.0f, 2.4f, 14.0f, 13.2f);
-            float s2 = sd_segment(lx, ly, 14.0f, 13.2f, 2.0f, 13.2f);
-            float s3 = sd_segment(lx, ly, 2.0f, 13.2f, 8.0f, 2.4f);
-            float bang = sd_segment(lx, ly, 8.0f, 6.0f, 8.0f, 9.6f);
-            float dot = sd_circle(lx, ly, 8.0f, 11.4f, 0.72f);
-            float d = minf(minf(minf(s1, s2), minf(s3, bang)) - hr, dot);
-            buf[y * SZ + x] = sdf_cov(d, dpr);
+    /* Alert / attention triangle icon */
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float s1 = sd_segment(lx, ly, 8.0f, 2.4f, 14.0f, 13.2f);
+                    float s2 = sd_segment(lx, ly, 14.0f, 13.2f, 2.0f, 13.2f);
+                    float s3 = sd_segment(lx, ly, 2.0f, 13.2f, 8.0f, 2.4f);
+                    float bang = sd_segment(lx, ly, 8.0f, 6.0f, 8.0f, 9.6f);
+                    float dot = sd_circle(lx, ly, 8.0f, 11.4f, 0.72f);
+                    float d = minf(minf(minf(s1, s2), minf(s3, bang)) - hr, dot);
+                    cov += sdf_cov(d, dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
         }
     }
-    upload_white_mask(r, MZT_IMG_ALERT, SZ, buf);
+    upload_white_mask(r, MZT_IMG_ALERT, sz, buf);
+
+    free(buf);
 }
 
-/* Circular Adwaita blue play overlay with subtle drop shadow & white play triangle (07-extensions-ytm.png). */
-static void raster_play_overlay(mzt_renderer *r, uint32_t slot, uint32_t accent_col) {
-    enum { SZ = 64 };
-    uint8_t rgba[SZ * SZ * 4];
+/* Circular Adwaita blue play overlay with subtle drop shadow & white play triangle (32x32 logical). */
+static void raster_play_overlay(mzt_renderer *r, uint32_t slot, int sz, uint32_t accent_col) {
+    if (sz <= 0) return;
+    uint8_t *rgba = (uint8_t *)calloc((size_t)sz * (size_t)sz, 4U);
+    if (rgba == NULL) return;
     float ac[4];
     unpack_u32(accent_col, ac);
+    float s = (float)sz / 64.0f;
+    float inv_s = 1.0f / s;
     static const float tx[3] = {26.0f, 43.0f, 26.0f};
     static const float ty[3] = {20.5f, 31.0f, 41.5f};
 
-    for (int y = 0; y < SZ; ++y) {
-        float py = (float)y + 0.5f;
-        for (int x = 0; x < SZ; ++x) {
-            float px = (float)x + 0.5f;
+    for (int y = 0; y < sz; ++y) {
+        float py = ((float)y + 0.5f) * inv_s;
+        for (int x = 0; x < sz; ++x) {
+            float px = ((float)x + 0.5f) * inv_s;
             float pix[4] = {ac[0], ac[1], ac[2], 0.0f};
-            /* Soft shadow underneath */
             float sd_sh = sd_circle(px, py, 32.0f, 33.5f, 24.5f);
             float sh_a = 0.28f * clampf(1.0f - maxf(sd_sh, 0.0f) / 6.5f, 0.0f, 1.0f);
             if (sh_a > 0.0f) over_straight(pix, 0.0f, 0.0f, 0.0f, sh_a);
-            /* Accent circle */
             float dc = sd_circle(px, py, 32.0f, 31.0f, 24.0f);
-            float cc = clampf(0.5f - dc, 0.0f, 1.0f);
+            float cc = clampf(0.5f - dc * s, 0.0f, 1.0f);
             if (cc > 0.0f) over_straight(pix, ac[0], ac[1], ac[2], cc);
-            /* Crisp white triangle */
             float dt = sd_polygon(px, py, tx, ty, 3);
-            float tc = clampf(0.5f - dt, 0.0f, 1.0f);
+            float tc = clampf(0.5f - dt * s, 0.0f, 1.0f);
             if (tc > 0.0f) over_straight(pix, 1.0f, 1.0f, 1.0f, tc);
 
-            int idx = (y * SZ + x) * 4;
+            int idx = (y * sz + x) * 4;
             rgba[idx + 0] = f_to_u8(pix[0]);
             rgba[idx + 1] = f_to_u8(pix[1]);
             rgba[idx + 2] = f_to_u8(pix[2]);
             rgba[idx + 3] = f_to_u8(pix[3]);
         }
     }
-    (void)mzt_renderer_set_image(r, slot, SZ, SZ, rgba);
+    (void)mzt_renderer_set_image(r, slot, sz, sz, rgba);
+    free(rgba);
 }
 
-/* Crisp upward triangular pointer mask for MusicExplorer inline drawer (32x16 -> drawn at 16x8 or 24x12). */
-static void raster_pointer_up(mzt_renderer *r, uint32_t slot) {
-    enum { W = 32, H = 16 };
-    uint8_t rgba[W * H * 4];
-    static const float vx[3] = {2.0f, 16.0f, 30.0f};
-    static const float vy[3] = {16.0f, 1.5f, 16.0f};
-    for (int y = 0; y < H; ++y) {
+/* Crisp upward triangular pointer mask for MusicExplorer inline drawer (24x12 logical). */
+static void raster_pointer_up(mzt_renderer *r, uint32_t slot, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    uint8_t *rgba = (uint8_t *)calloc((size_t)w * (size_t)h, 4U);
+    if (rgba == NULL) return;
+    float vx[3] = {(float)w * (2.0f / 32.0f), (float)w * 0.5f, (float)w * (30.0f / 32.0f)};
+    float vy[3] = {(float)h, (float)h * (1.5f / 16.0f), (float)h};
+    for (int y = 0; y < h; ++y) {
         float py = (float)y + 0.5f;
-        for (int x = 0; x < W; ++x) {
+        for (int x = 0; x < w; ++x) {
             float px = (float)x + 0.5f;
             float d = sd_polygon(px, py, vx, vy, 3);
             float cov = clampf(0.5f - d, 0.0f, 1.0f);
-            int idx = (y * W + x) * 4;
+            int idx = (y * w + x) * 4;
             rgba[idx + 0] = 255U;
             rgba[idx + 1] = 255U;
             rgba[idx + 2] = 255U;
             rgba[idx + 3] = f_to_u8(cov);
         }
     }
-    (void)mzt_renderer_set_image(r, slot, W, H, rgba);
+    (void)mzt_renderer_set_image(r, slot, w, h, rgba);
+    free(rgba);
 }
 
 /* Faithful analytical-SDF rasterization of resources/album-fallback-light.svg & album-fallback-dark.svg!
@@ -1182,13 +1559,11 @@ static bool load_png_downscaled(const char *path, int max_dim,
     uint8_t *src_rgba = NULL;
     int sw_i = 0, sh_i = 0;
     if (!decode_png_rgba_raw(path, &src_rgba, &sw_i, &sh_i)) return false;
-    png_uint_32 sw = (png_uint_32)sw_i;
-    png_uint_32 sh = (png_uint_32)sh_i;
 
     int dw = sw_i;
     int dh = sh_i;
     uint8_t *dst_rgba = NULL;
-    if (dw > max_dim || dh > max_dim) {
+    if (max_dim > 0 && (dw > max_dim || dh > max_dim)) {
         if (dw >= dh) {
             dh = (int)lroundf((float)dh * (float)max_dim / (float)dw);
             dw = max_dim;
@@ -1203,49 +1578,23 @@ static bool load_png_downscaled(const char *path, int max_dim,
             free(src_rgba);
             return false;
         }
-        /* Clean box/bilinear downscale */
-        float sx_step = (float)sw / (float)dw;
-        float sy_step = (float)sh / (float)dh;
-        for (int y = 0; y < dh; ++y) {
-            int y0 = (int)floorf((float)y * sy_step);
-            int y1 = (int)ceilf((float)(y + 1) * sy_step);
-            if (y1 <= y0) y1 = y0 + 1;
-            if (y1 > (int)sh) y1 = (int)sh;
-            for (int x = 0; x < dw; ++x) {
-                int x0 = (int)floorf((float)x * sx_step);
-                int x1 = (int)ceilf((float)(x + 1) * sx_step);
-                if (x1 <= x0) x1 = x0 + 1;
-                if (x1 > (int)sw) x1 = (int)sw;
-                uint64_t sr = 0U, sg = 0U, sb = 0U, sa = 0U, cnt = 0U;
-                for (int sy = y0; sy < y1; ++sy) {
-                    const uint8_t *p = src_rgba + ((size_t)sy * (size_t)sw + (size_t)x0) * 4U;
-                    for (int sx = x0; sx < x1; ++sx, p += 4) {
-                        sr += p[0]; sg += p[1]; sb += p[2]; sa += p[3];
-                        cnt++;
-                    }
-                }
-                uint8_t *dp = dst_rgba + ((size_t)y * (size_t)dw + (size_t)x) * 4U;
-                dp[0] = (uint8_t)(sr / cnt);
-                dp[1] = (uint8_t)(sg / cnt);
-                dp[2] = (uint8_t)(sb / cnt);
-                dp[3] = (uint8_t)(sa / cnt);
-            }
+        /* Exact integer pixel-area overlap downsampler (in-memory only; never modifies files on disk). */
+        if (ush_image_resample_rgba(src_rgba, (uint32_t)sw_i, (uint32_t)sh_i,
+                                    (uint32_t)dw, (uint32_t)dh, dst_rgba) != USH_OK) {
+            free(dst_rgba);
+            free(src_rgba);
+            return false;
         }
         free(src_rgba);
     } else {
         dst_rgba = src_rgba;
     }
 
-    uint64_t sum_r = 0U, sum_g = 0U, sum_b = 0U;
-    size_t n = (size_t)dw * (size_t)dh;
-    for (size_t i = 0U; i < n; ++i) {
-        sum_r += dst_rgba[i * 4U + 0U];
-        sum_g += dst_rgba[i * 4U + 1U];
-        sum_b += dst_rgba[i * 4U + 2U];
-    }
-    if (avg_r != NULL) *avg_r = (uint8_t)(sum_r / n);
-    if (avg_g != NULL) *avg_g = (uint8_t)(sum_g / n);
-    if (avg_b != NULL) *avg_b = (uint8_t)(sum_b / n);
+    uint8_t ar = 96U, ag = 124U, ab = 158U;
+    ush_image_average_rgb(dst_rgba, (uint32_t)dw, (uint32_t)dh, &ar, &ag, &ab);
+    if (avg_r != NULL) *avg_r = ar;
+    if (avg_g != NULL) *avg_g = ag;
+    if (avg_b != NULL) *avg_b = ab;
 
     *out_rgba = dst_rgba;
     *out_w = dw;
@@ -1386,13 +1735,14 @@ static void *icon_decode_worker(void *arg) {
         int w = 0, h = 0;
         uint8_t ar = 96U, ag = 124U, ab = 158U;
         bool ok = false;
+        int target_dim = job.max_dim > 0 ? job.max_dim : 256;
         if (job.is_sidecar) {
             char sidecar_path[PATH_MAX];
             if (find_sidecar_png(job.path, sidecar_path)) {
-                ok = load_png_downscaled(sidecar_path, 160, &rgba, &w, &h, &ar, &ag, &ab);
+                ok = load_png_downscaled(sidecar_path, target_dim, &rgba, &w, &h, &ar, &ag, &ab);
             }
         } else {
-            ok = load_png_downscaled(job.path, 160, &rgba, &w, &h, &ar, &ag, &ab);
+            ok = load_png_downscaled(job.path, target_dim, &rgba, &w, &h, &ar, &ag, &ab);
         }
 
         pthread_mutex_lock(&bank->mu);
@@ -1433,7 +1783,7 @@ static void *icon_decode_worker(void *arg) {
 }
 
 static void icon_bank_enqueue_async(mzt_icon_bank *bank, const char *cache_key,
-                                    const char *path, bool is_sidecar) {
+                                    const char *path, int max_dim, bool is_sidecar) {
     if (bank == NULL || !bank->sync_inited || cache_key == NULL || path == NULL) return;
     pthread_mutex_lock(&bank->mu);
     if (bank->worker_stop) {
@@ -1480,6 +1830,7 @@ static void icon_bank_enqueue_async(mzt_icon_bank *bank, const char *cache_key,
     memset(j, 0, sizeof(*j));
     snprintf(j->cache_key, sizeof(j->cache_key), "%s", cache_key);
     snprintf(j->path, sizeof(j->path), "%s", path);
+    j->max_dim = max_dim > 0 ? max_dim : 256;
     j->is_sidecar = is_sidecar;
     j->generation = bank->invalidation_gen;
     pthread_cond_signal(&bank->cv);
@@ -1626,44 +1977,81 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
     return uploaded_any;
 }
 
+static bool png_cache_key_matches(const char *cache_key, const char *png_path) {
+    if (cache_key == NULL || strncmp(cache_key, "png:", 4U) != 0) return false;
+    if (png_path == NULL || png_path[0] == '\0') return true;
+    const char *p = cache_key + 4U;
+    if (strcmp(p, png_path) == 0) return true;
+    const char *d = p;
+    while (*d >= '0' && *d <= '9') ++d;
+    if (d > p && *d == ':') {
+        return strcmp(d + 1, png_path) == 0;
+    }
+    return false;
+}
+
 void mzt_icon_bank_sync(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th) {
     if (bank == NULL || r == NULL || th == NULL) return;
 
-    if (!bank->static_uploaded) {
-        raster_star_mask(r, MZT_IMG_STAR_FULL);
-        raster_star_mask(r, MZT_IMG_STAR_EMPTY);
-        raster_star_half_colored(r, MZT_IMG_STAR_HALF_SEL,
+    float sx = 1.0f, sy = 1.0f;
+    mzt_renderer_scale(r, &sx, &sy);
+    float scale = fmaxf(sx, sy);
+    if (!isfinite(scale) || scale < 0.5f) scale = 1.0f;
+    if (scale > 4.0f) scale = 4.0f;
+    int scale_key = (int)floorf(scale * 64.0f + 0.5f);
+
+    bool scale_changed = (!bank->static_uploaded || bank->uploaded_scale_key != scale_key);
+    int star_sz = mzt_icon_phys_px(16.0f, scale);
+    int play_ov_sz = mzt_icon_phys_px(32.0f, scale);
+
+    if (scale_changed) {
+        int heart_sz = mzt_icon_phys_px(18.0f, scale);
+        int chev_sz = mzt_icon_phys_px(12.0f, scale);
+        int nav_sz = mzt_icon_phys_px(14.0f, scale);
+        int trans_sz = mzt_icon_phys_px(20.0f, scale);
+        int view_sz = mzt_icon_phys_px(16.0f, scale);
+        int tri_sz = mzt_icon_phys_px(10.0f, scale);
+        int ptr_w = mzt_icon_phys_px(24.0f, scale);
+        int ptr_h = mzt_icon_phys_px(12.0f, scale);
+
+        raster_star_mask(r, MZT_IMG_STAR_FULL, star_sz);
+        raster_star_mask(r, MZT_IMG_STAR_EMPTY, star_sz);
+        raster_star_half_colored(r, MZT_IMG_STAR_HALF_SEL, star_sz,
                                  MZT_RGBA(255, 255, 255, 255), MZT_RGBA(255, 255, 255, 96));
-        raster_heart(r, MZT_IMG_HEART_OUTLINE, false);
-        raster_heart(r, MZT_IMG_HEART_FILLED, true);
-        raster_dislike(r, MZT_IMG_DISLIKE);
-        raster_chevron(r, MZT_IMG_CHEVRON_DOWN, 0);
-        raster_chevron(r, MZT_IMG_CHEVRON_RIGHT, 1);
-        raster_chevron(r, MZT_IMG_UP_ARROW, 2);
-        raster_check(r, MZT_IMG_CHECK);
-        raster_clear_x(r, MZT_IMG_CLEAR_X);
-        raster_nav_icons(r);
-        raster_transport_and_mode_icons(r);
-        raster_view_icons(r);
-        raster_play_overlay(r, MZT_IMG_PLAY_OVERLAY, th->accent);
-        raster_tri_disclosure(r, MZT_IMG_TRI_DOWN, true);
-        raster_tri_disclosure(r, MZT_IMG_TRI_RIGHT, false);
-        raster_pointer_up(r, MZT_IMG_POINTER_UP);
-        raster_album_fallback(r, MZT_IMG_ALBUM_FALLBACK_LIGHT, false);
-        raster_album_fallback(r, MZT_IMG_ALBUM_FALLBACK_DARK, true);
+        raster_heart(r, MZT_IMG_HEART_OUTLINE, heart_sz, false);
+        raster_heart(r, MZT_IMG_HEART_FILLED, heart_sz, true);
+        raster_dislike(r, MZT_IMG_DISLIKE, heart_sz);
+        raster_chevron(r, MZT_IMG_CHEVRON_DOWN, chev_sz, 0);
+        raster_chevron(r, MZT_IMG_CHEVRON_RIGHT, chev_sz, 1);
+        raster_chevron(r, MZT_IMG_UP_ARROW, chev_sz, 2);
+        raster_check(r, MZT_IMG_CHECK, chev_sz);
+        raster_clear_x(r, MZT_IMG_CLEAR_X, chev_sz);
+        raster_nav_icons(r, nav_sz);
+        raster_transport_and_mode_icons(r, trans_sz);
+        raster_view_icons(r, view_sz);
+        raster_tri_disclosure(r, MZT_IMG_TRI_DOWN, tri_sz, true);
+        raster_tri_disclosure(r, MZT_IMG_TRI_RIGHT, tri_sz, false);
+        raster_pointer_up(r, MZT_IMG_POINTER_UP, ptr_w, ptr_h);
+        if (!bank->static_uploaded) {
+            raster_album_fallback(r, MZT_IMG_ALBUM_FALLBACK_LIGHT, false);
+            raster_album_fallback(r, MZT_IMG_ALBUM_FALLBACK_DARK, true);
+        }
         bank->static_uploaded = true;
+        bank->uploaded_scale_key = scale_key;
     }
 
-    if (!bank->theme_uploaded || bank->uploaded_theme != th->id) {
-        raster_star_half_colored(r, MZT_IMG_STAR_HALF, th->star_filled, th->star_empty);
+    if (scale_changed || !bank->theme_uploaded || bank->uploaded_theme != th->id) {
+        raster_star_half_colored(r, MZT_IMG_STAR_HALF, star_sz, th->star_filled, th->star_empty);
+        raster_play_overlay(r, MZT_IMG_PLAY_OVERLAY, play_ov_sz, th->accent);
         bank->uploaded_theme = th->id;
         bank->theme_uploaded = true;
     }
 }
 
-uint32_t mzt_icon_bank_resolve_cover(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
-                                     const char *audio_path, const char *album_key,
-                                     uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
+uint32_t mzt_icon_bank_resolve_cover_sized(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
+                                           const char *audio_path, const char *album_key,
+                                           int target_phys_px,
+                                           uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
     uint32_t fallback = (th != NULL && th->is_dark)
         ? (uint32_t)MZT_IMG_ALBUM_FALLBACK_DARK
         : (uint32_t)MZT_IMG_ALBUM_FALLBACK_LIGHT;
@@ -1679,18 +2067,22 @@ uint32_t mzt_icon_bank_resolve_cover(mzt_icon_bank *bank, mzt_renderer *r, const
 
     const char *key = audio_path;
     (void)album_key;
+    int bucket = mzt_cover_bucket_px(target_phys_px);
 
-    /* Check O(1) LRU cache by audio directory or path (namespaced with "dir:" so it never collides with "png:") */
+    /* Check O(1) LRU cache by (bucket, audio directory/path). */
     char dir_key[384];
     const char *slash = strrchr(key, '/');
     if (slash != NULL && slash > key) {
-        size_t dlen = (size_t)(slash - key);
-        if (dlen > sizeof(dir_key) - 5U) dlen = sizeof(dir_key) - 5U;
-        memcpy(dir_key, "dir:", 4U);
-        memcpy(dir_key + 4U, key, dlen);
-        dir_key[4U + dlen] = '\0';
+        int dlen = (int)(slash - key);
+        int pfx = snprintf(dir_key, sizeof(dir_key), "dir:%d:", bucket);
+        if (pfx > 0 && (size_t)pfx < sizeof(dir_key)) {
+            size_t avail = sizeof(dir_key) - (size_t)pfx - 1U;
+            size_t copy_len = (size_t)dlen < avail ? (size_t)dlen : avail;
+            memcpy(dir_key + pfx, key, copy_len);
+            dir_key[(size_t)pfx + copy_len] = '\0';
+        }
     } else {
-        snprintf(dir_key, sizeof(dir_key), "dir:%s", key);
+        snprintf(dir_key, sizeof(dir_key), "dir:%d:%s", bucket, key);
     }
 
     bank->lru_clock++;
@@ -1708,7 +2100,7 @@ uint32_t mzt_icon_bank_resolve_cover(mzt_icon_bank *bank, mzt_renderer *r, const
     }
 
     if (!bank->sync_decode) {
-        icon_bank_enqueue_async(bank, dir_key, audio_path, true);
+        icon_bank_enqueue_async(bank, dir_key, audio_path, bucket, true);
         return fallback;
     }
 
@@ -1746,7 +2138,7 @@ uint32_t mzt_icon_bank_resolve_cover(mzt_icon_bank *bank, mzt_renderer *r, const
 
     uint8_t *rgba = NULL;
     int w = 0, h = 0;
-    if (load_png_downscaled(png_path, 160, &rgba, &w, &h, &e->avg_r, &e->avg_g, &e->avg_b)) {
+    if (load_png_downscaled(png_path, bucket, &rgba, &w, &h, &e->avg_r, &e->avg_g, &e->avg_b)) {
         uint32_t slot = (uint32_t)(MZT_IMG_COVER_BASE + target);
         if (mzt_renderer_set_image(r, slot, w, h, rgba)) {
             e->slot = slot;
@@ -1768,24 +2160,19 @@ uint32_t mzt_icon_bank_resolve_cover(mzt_icon_bank *bank, mzt_renderer *r, const
     return fallback;
 }
 
+uint32_t mzt_icon_bank_resolve_cover(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
+                                     const char *audio_path, const char *album_key,
+                                     uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
+    return mzt_icon_bank_resolve_cover_sized(bank, r, th, audio_path, album_key, 0, out_r, out_g, out_b);
+}
+
 void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path) {
     if (bank == NULL) return;
     bool all = (png_path == NULL || png_path[0] == '\0');
-    char cache_key[384] = "";
-    if (!all) {
-        snprintf(cache_key, sizeof(cache_key), "png:%s", png_path);
-    }
-    if (all) {
-        for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
-            if (bank->covers[i].occupied && strncmp(bank->covers[i].key, "png:", 4U) == 0) {
-                memset(&bank->covers[i], 0, sizeof(bank->covers[i]));
-            }
-        }
-    } else {
-        for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
-            if (bank->covers[i].occupied && strcmp(bank->covers[i].key, cache_key) == 0) {
-                memset(&bank->covers[i], 0, sizeof(bank->covers[i]));
-            }
+    const char *match_path = all ? NULL : png_path;
+    for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
+        if (bank->covers[i].occupied && png_cache_key_matches(bank->covers[i].key, match_path)) {
+            memset(&bank->covers[i], 0, sizeof(bank->covers[i]));
         }
     }
     cover_hash_rebuild(bank);
@@ -1795,8 +2182,7 @@ void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path) {
         bank->invalidation_gen++;
         size_t pw = 0U;
         for (size_t i = 0U; i < bank->pending_count; ++i) {
-            bool drop = all ? (strncmp(bank->pending[i].cache_key, "png:", 4U) == 0)
-                            : (strcmp(bank->pending[i].cache_key, cache_key) == 0);
+            bool drop = png_cache_key_matches(bank->pending[i].cache_key, match_path);
             if (!drop) {
                 bank->pending[i].generation = bank->invalidation_gen;
                 bank->pending[pw++] = bank->pending[i];
@@ -1806,8 +2192,7 @@ void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path) {
 
         size_t cw = 0U;
         for (size_t i = 0U; i < bank->completed_count; ++i) {
-            bool drop = all ? (strncmp(bank->completed[i].cache_key, "png:", 4U) == 0)
-                            : (strcmp(bank->completed[i].cache_key, cache_key) == 0);
+            bool drop = png_cache_key_matches(bank->completed[i].cache_key, match_path);
             if (drop) {
                 free(bank->completed[i].rgba);
             } else {
@@ -1820,9 +2205,9 @@ void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path) {
     }
 }
 
-uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
-                                        const char *png_path,
-                                        uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
+uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
+                                              const char *png_path, int target_phys_px,
+                                              uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
     uint32_t fallback = (th != NULL && th->is_dark)
         ? (uint32_t)MZT_IMG_ALBUM_FALLBACK_DARK
         : (uint32_t)MZT_IMG_ALBUM_FALLBACK_LIGHT;
@@ -1835,8 +2220,9 @@ uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, co
         return fallback;
     }
 
+    int bucket = mzt_cover_bucket_px(target_phys_px);
     char cache_key[384];
-    snprintf(cache_key, sizeof(cache_key), "png:%s", png_path);
+    snprintf(cache_key, sizeof(cache_key), "png:%d:%s", bucket, png_path);
 
     bank->lru_clock++;
     int found = cover_hash_find(bank, cache_key);
@@ -1853,14 +2239,14 @@ uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, co
     }
 
     if (!bank->sync_decode) {
-        icon_bank_enqueue_async(bank, cache_key, png_path, false);
+        icon_bank_enqueue_async(bank, cache_key, png_path, bucket, false);
         return fallback;
     }
 
     uint8_t *rgba = NULL;
     int w = 0, h = 0;
     uint8_t ar = def_r, ag = def_g, ab = def_b;
-    if (!load_png_downscaled(png_path, 160, &rgba, &w, &h, &ar, &ag, &ab)) {
+    if (!load_png_downscaled(png_path, bucket, &rgba, &w, &h, &ar, &ag, &ab)) {
         /* Never permanently cache a runtime PNG load failure: allow retry when file becomes ready. */
         return fallback;
     }
@@ -1890,6 +2276,12 @@ uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, co
     if (replaced || !e->occupied) cover_hash_rebuild(bank);
     else cover_hash_insert(bank, target);
     return e->slot != 0U ? e->slot : fallback;
+}
+
+uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
+                                        const char *png_path,
+                                        uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
+    return mzt_icon_bank_resolve_png_file_sized(bank, r, th, png_path, 0, out_r, out_g, out_b);
 }
 
 uint32_t mzt_icon_slot_for_nav(mzt_view view) {

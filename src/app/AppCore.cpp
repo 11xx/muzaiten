@@ -3823,6 +3823,7 @@ QJsonObject AppCore::ipcStatus() const
         {QStringLiteral("dynamic_queue_loading"), dynLoading},
         {QStringLiteral("dynamic_queue_generated"), dynGenerated},
     };
+    const bool playlistSourced = queueIsPlaylistSourced();
     if (m_queueSession != nullptr) {
         const bool liveMirror = m_queueSession->playlistSyncMode() == PlaylistSyncMode::LiveMirror;
         status.insert(QStringLiteral("queue_source"), QJsonObject{
@@ -3832,6 +3833,7 @@ QJsonObject AppCore::ipcStatus() const
             {QStringLiteral("playlist_id"), m_queueSession->sourcePlaylistId()},
             {QStringLiteral("core_id"), m_queueSession->sourcePlaylistCoreId()},
             {QStringLiteral("live_mirror"), liveMirror},
+            {QStringLiteral("queue_is_playlist_sourced"), playlistSourced},
         });
         queueObj.insert(QStringLiteral("live_mirror"), liveMirror);
         queueObj.insert(QStringLiteral("source_kind"), m_queueSession->sourceKind());
@@ -3839,6 +3841,8 @@ QJsonObject AppCore::ipcStatus() const
         queueObj.insert(QStringLiteral("source_playlist_id"), m_queueSession->sourcePlaylistId());
         queueObj.insert(QStringLiteral("source_playlist_core_id"), m_queueSession->sourcePlaylistCoreId());
     }
+    queueObj.insert(QStringLiteral("queue_is_playlist_sourced"), playlistSourced);
+    status.insert(QStringLiteral("queue_is_playlist_sourced"), playlistSourced);
     status.insert(QStringLiteral("queue"), queueObj);
     status.insert(QStringLiteral("autoplay"), m_queueAutoplay);
     status.insert(QStringLiteral("dynamic_queue_has_more"), dynHasMore);
@@ -3852,6 +3856,16 @@ QJsonObject AppCore::ipcStatus() const
     status.insert(QStringLiteral("artwork_key"), artKey);
     status.insert(QStringLiteral("artwork_path"), artPath);
     return muzaiten::SecretRedactor::global().redactJson(status);
+}
+
+bool AppCore::queueIsPlaylistSourced() const
+{
+    if (m_queueSession == nullptr) {
+        return false;
+    }
+    return m_queueSession->sourceKind() == QStringLiteral("playlist")
+        && (m_selectedHistory ? !m_queueSession->sourcePlaylistCoreId().isEmpty()
+                              : m_queueSession->sourcePlaylistId() > 0);
 }
 
 QJsonObject AppCore::ipcActiveJobsJson() const
@@ -8817,6 +8831,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             {QStringLiteral("offset"), slice.offset},
             {QStringLiteral("sliced"), slice.sliced},
             {QStringLiteral("has_more"), slice.hasMore},
+            {QStringLiteral("queue_is_playlist_sourced"), queueIsPlaylistSourced()},
             {QStringLiteral("tracks"), tracks},
         };
         if (slice.sliced) {
@@ -9296,6 +9311,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             {QStringLiteral("offset"), slice.offset},
             {QStringLiteral("sliced"), slice.sliced},
             {QStringLiteral("has_more"), slice.hasMore},
+            {QStringLiteral("queue_is_playlist_sourced"), queueIsPlaylistSourced()},
             {QStringLiteral("tracks"), tracks},
         };
         if (slice.sliced) {

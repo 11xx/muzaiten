@@ -765,6 +765,17 @@ bool mzt_renderer_set_image(mzt_renderer *r, uint32_t slot, int w, int h, const 
     return ok;
 }
 
+bool mzt_renderer_get_image(const mzt_renderer *r, uint32_t slot,
+                            int *out_w, int *out_h, const uint8_t **out_rgba) {
+    if (r == NULL || slot < 1U || slot > (uint32_t)MZT_RENDERER_MAX_IMAGES) return false;
+    const mzt_renderer_image *img = &r->images[slot];
+    if (img->rgba == NULL || img->width <= 0 || img->height <= 0) return false;
+    if (out_w != NULL) *out_w = img->width;
+    if (out_h != NULL) *out_h = img->height;
+    if (out_rgba != NULL) *out_rgba = img->rgba;
+    return true;
+}
+
 static void attach_vk_overlay(mzt_renderer *r) {
     if (r == NULL || r->vk_core == NULL) return;
     if (r->host != NULL) {

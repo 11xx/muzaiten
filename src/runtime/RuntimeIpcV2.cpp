@@ -466,7 +466,7 @@ std::pair<int, int> computeCollectionSlice(int total, int offset, int limit) noe
 ExtensionArtwork::Size extensionArtworkSizeForPixels(int requestedPx) noexcept
 {
     if (requestedPx <= 48) return ExtensionArtwork::Size::Row;
-    if (requestedPx <= 160) return ExtensionArtwork::Size::Header;
+    if (requestedPx <= 128) return ExtensionArtwork::Size::Header;
     return ExtensionArtwork::Size::Detail;
 }
 

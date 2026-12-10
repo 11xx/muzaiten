@@ -1273,6 +1273,8 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
     }
 
     const mzt_json *qs = mzt_json_get(status_obj, "queue_source");
+    const mzt_json *q_obj = mzt_json_get(status_obj, "queue");
+    bool has_explicit_qps = false;
     if (qs != NULL && qs->type == MZT_JSON_OBJECT) {
         s->queue_live_mirror = mzt_json_bool(mzt_json_get(qs, "live_mirror"), false);
         copy_str(s->queue_source_name, sizeof(s->queue_source_name),
@@ -1286,10 +1288,26 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
         }
         const char *qcid = mzt_json_str(mzt_json_get(qs, "core_id"), NULL);
         if (qcid != NULL) copy_str(s->queue_source_core_id, sizeof(s->queue_source_core_id), qcid);
+        if (mzt_json_get(qs, "queue_is_playlist_sourced") != NULL) {
+            s->queue_is_playlist_sourced = mzt_json_bool(mzt_json_get(qs, "queue_is_playlist_sourced"), false);
+            has_explicit_qps = true;
+        }
         if (mzt_json_get(qs, "autoplay") != NULL) {
             s->queue_autoplay = mzt_json_bool(mzt_json_get(qs, "autoplay"), s->queue_autoplay);
             s->queue_autoplay_known = true;
         }
+    }
+    if (mzt_json_get(status_obj, "queue_is_playlist_sourced") != NULL) {
+        s->queue_is_playlist_sourced = mzt_json_bool(mzt_json_get(status_obj, "queue_is_playlist_sourced"), false);
+        has_explicit_qps = true;
+    } else if (!has_explicit_qps && q_obj != NULL && q_obj->type == MZT_JSON_OBJECT &&
+               mzt_json_get(q_obj, "queue_is_playlist_sourced") != NULL) {
+        s->queue_is_playlist_sourced = mzt_json_bool(mzt_json_get(q_obj, "queue_is_playlist_sourced"), false);
+        has_explicit_qps = true;
+    }
+    if (!has_explicit_qps && qs != NULL && qs->type == MZT_JSON_OBJECT) {
+        s->queue_is_playlist_sourced = (strcmp(s->queue_source_kind, "playlist") == 0 &&
+            (s->queue_source_core_id[0] != '\0' || s->queue_source_playlist_id > 0));
     }
     parse_dynamic_queue_fields(s, status_obj);
     if (c->verbose &&
@@ -1453,6 +1471,9 @@ double mzt_ipc_interpolated_elapsed_sec(const mzt_ipc_state *st, double now_ms) 
 static void apply_queue_reply(mzt_ipc *c, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
     parse_dynamic_queue_fields(s, msg);
+    if (mzt_json_get(msg, "queue_is_playlist_sourced") != NULL) {
+        s->queue_is_playlist_sourced = mzt_json_bool(mzt_json_get(msg, "queue_is_playlist_sourced"), false);
+    }
     const mzt_json *tracks = mzt_json_get(msg, "tracks");
     if (tracks == NULL || tracks->type != MZT_JSON_ARRAY) return;
 
