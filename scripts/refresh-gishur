@@ -107,6 +107,12 @@ print(
 SOURCE
 (
   cd "$staging/copy"
+  bad_entries=$(find . ! -path . \( -type l -o \( ! -type f ! -type d \) -o -path './SHA256SUMS' \))
+  if [[ -n "$bad_entries" ]]; then
+    echo "error: refusing to vendor symlinks, special files, or upstream SHA256SUMS:" >&2
+    printf '%s\n' "$bad_entries" >&2
+    exit 1
+  fi
   find . -type f ! -path ./SHA256SUMS -print0 \
     | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
 )
