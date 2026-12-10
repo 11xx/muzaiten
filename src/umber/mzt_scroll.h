@@ -2,25 +2,22 @@
 #define MUZAITEN_MZT_SCROLL_H
 
 #include <stdbool.h>
-#include <stdint.h>
+#include <umber-shell/controls.h>
 
+/* Commit the oldest pending remainder when a wheel burst fills this buffer. */
 enum {
     MZT_SCROLL_MAX_STEPS = 32,
 };
 
 /* Exact Qt SmoothScroller physics constants. */
-#define MZT_SCROLL_WHEEL_STEP_PX    192.0
-#define MZT_SCROLL_FRICTION_PER_SEC 10.0
-#define MZT_SCROLL_STOP_SEC         0.30
-#define MZT_SCROLL_INITIAL_NUDGE    0.008
-#define MZT_SCROLL_MIN_STEP_PX      0.25
+#define MZT_SCROLL_WHEEL_STEP_PX    USH_SCROLL_WHEEL_STEP_PX
+#define MZT_SCROLL_FRICTION_PER_SEC USH_SCROLL_FRICTION_PER_SEC
+#define MZT_SCROLL_STOP_SEC         USH_SCROLL_STOP_SEC
 
 /* Exact Qt OverlayScrollBar geometry constants. */
-#define MZT_OVERLAY_SB_GHOST_ZONE   16.0f
-#define MZT_OVERLAY_SB_HANDLE_W     10.0f
-#define MZT_OVERLAY_SB_IDLE_W       2.0f
-#define MZT_OVERLAY_SB_HANDLE_RAD   4.0f
-#define MZT_OVERLAY_SB_MIN_LEN      28.0f
+#define MZT_OVERLAY_SB_HANDLE_W     USH_OVERLAY_SB_HANDLE_W
+#define MZT_OVERLAY_SB_IDLE_W       USH_OVERLAY_SB_IDLE_W
+#define MZT_OVERLAY_SB_HANDLE_RAD   USH_OVERLAY_SB_HANDLE_RAD
 
 typedef struct mzt_scroll_step {
     double elapsed_sec;
@@ -45,21 +42,14 @@ typedef struct mzt_sb_rect {
 typedef struct mzt_overlay_scrollbar {
     bool hovered;
     bool dragging;
-    float drag_start_x;
-    float drag_start_y;
-    double drag_start_val;
-    float drag_track;
+    ush_overlay_scrollbar interaction;
     mzt_sb_rect last_vp;
     double last_max_scroll;
     double last_page_h;
 } mzt_overlay_scrollbar;
 
-/* Exact Qt glide curve progress in [0, 1] for elapsed_sec in [0, stop_sec]. */
-double mzt_smooth_step_progress(double friction_per_sec, double stop_sec, double elapsed_sec);
-
 void mzt_smooth_init(mzt_smooth_scroller *sc);
 void mzt_smooth_cancel(mzt_smooth_scroller *sc);
-double mzt_smooth_pending_distance(const mzt_smooth_scroller *sc);
 
 /* Feeds a wheel delta (positive = down, negative = up). When immediate is true
  * (precision touchpad pixel delta), cancels active steps and applies 1:1.
@@ -69,9 +59,7 @@ bool mzt_smooth_apply_wheel(mzt_smooth_scroller *sc, double *io_pos,
                             double delta_px, bool immediate,
                             double max_scroll, double now_ms);
 
-/* Advances active glide by dt_sec (deterministic for tests) or from now_ms. */
-bool mzt_smooth_advance(mzt_smooth_scroller *sc, double *io_pos,
-                        double dt_sec, double max_scroll);
+/* Advances active glide from now_ms. */
 bool mzt_smooth_tick(mzt_smooth_scroller *sc, double *io_pos,
                      double max_scroll, double now_ms);
 

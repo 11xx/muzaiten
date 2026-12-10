@@ -1,5 +1,7 @@
 #include "mzt_columns.h"
 
+#include <umber-shell/controls.h>
+
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -387,33 +389,38 @@ bool mzt_col_table_equals(const mzt_col_table *a, const mzt_col_table *b) {
     return true;
 }
 
-bool mzt_col_table_swap(mzt_col_table *tbl, int idx_a, int idx_b) {
-    if (tbl == NULL || idx_a < 0 || idx_b < 0 || idx_a >= tbl->count || idx_b >= tbl->count || idx_a == idx_b) {
-        return false;
+/* Keep the workspace's copyable column records, including artwork metadata. */
+static bool reorder_columns(mzt_col_table *tbl, int from, int to, bool move) {
+    if (tbl == NULL || from < 0 || to < 0 || from >= tbl->count || to >= tbl->count || from == to) return false;
+    ush_table_columns *columns = NULL;
+    if (ush_table_columns_open(&columns) != USH_OK) return false;
+    bool ok = true;
+    for (int i = 0; ok && i < tbl->count; ++i) {
+        char ordinal[] = {(char)('A' + i), '\0'};
+        ok = ush_table_columns_add(columns, &(ush_table_col_spec){.key = ordinal}) == USH_OK;
     }
-    mzt_col_spec tmp = tbl->cols[idx_a];
-    tbl->cols[idx_a] = tbl->cols[idx_b];
-    tbl->cols[idx_b] = tmp;
-    return true;
+    if (ok) {
+        ok = (move ? ush_table_columns_move(columns, (size_t)from, (size_t)to)
+                   : ush_table_columns_swap(columns, (size_t)from, (size_t)to)) == USH_OK;
+    }
+    if (ok) {
+        mzt_col_table original = *tbl;
+        for (int i = 0; i < tbl->count; ++i) {
+            ush_table_col_spec spec;
+            (void)ush_table_columns_get(columns, (size_t)i, &spec);
+            tbl->cols[i] = original.cols[spec.key[0] - 'A'];
+        }
+    }
+    ush_table_columns_close(columns);
+    return ok;
+}
+
+bool mzt_col_table_swap(mzt_col_table *tbl, int idx_a, int idx_b) {
+    return reorder_columns(tbl, idx_a, idx_b, false);
 }
 
 bool mzt_col_table_move(mzt_col_table *tbl, int from_idx, int to_idx) {
-    if (tbl == NULL || from_idx < 0 || to_idx < 0 ||
-        from_idx >= tbl->count || to_idx >= tbl->count || from_idx == to_idx) {
-        return false;
-    }
-    mzt_col_spec moved = tbl->cols[from_idx];
-    if (from_idx < to_idx) {
-        for (int i = from_idx; i < to_idx; ++i) {
-            tbl->cols[i] = tbl->cols[i + 1];
-        }
-    } else {
-        for (int i = from_idx; i > to_idx; --i) {
-            tbl->cols[i] = tbl->cols[i - 1];
-        }
-    }
-    tbl->cols[to_idx] = moved;
-    return true;
+    return reorder_columns(tbl, from_idx, to_idx, true);
 }
 
 static float col_min(const mzt_col_spec *c) {
@@ -458,24 +465,97 @@ static bool int_array_contains(const int arr[], int count, int val) {
     return false;
 }
 
+/* Bound integer conversion and keep sums of the small table exact as floats. */
+static bool pixel_width(float width) {
+    return width >= 0.0f && width <= 65536.0f && floorf(width) == width;
+}
+
+static bool column_visible(const mzt_col_spec *c, mzt_art_mode art_mode) {
+    return c->kind == MZT_CK_TITLE ||
+           (c->visible && (c->kind != MZT_CK_COVER || art_mode != MZT_ART_INLINE));
+}
+
+static bool solve_pixel_columns(const mzt_col_table *tbl, mzt_art_mode art_mode,
+                                float available, float gap, mzt_col_solved *out) {
+    if (!pixel_width(available) || !pixel_width(gap)) return false;
+    static const gishur_track_priority priorities[] = {
+        GISHUR_TRACK_KEEP, GISHUR_TRACK_NORMAL, GISHUR_TRACK_HIDE_EARLY,
+    };
+    ush_table_col_spec specs[MZT_MAX_TABLE_COLS];
+    int visible = 0;
+    int absorbers = 0;
+    bool has_keep = false;
+    for (int i = 0; i < tbl->count; ++i) {
+        const mzt_col_spec *c = &tbl->cols[i];
+        bool shown = column_visible(c, art_mode);
+        float min = col_min(c);
+        float base = col_base(c);
+        if (!pixel_width(min) || !pixel_width(base) || (unsigned)c->priority >= 3U) return false;
+        visible += shown;
+        absorbers += shown && c->absorber;
+        has_keep |= shown && c->priority == MZT_COL_KEEP;
+        specs[i] = (ush_table_col_spec){
+            .key = c->key, .label = c->label, .preferred_width = base + gap, .min_width = min + gap,
+            .priority = priorities[c->priority], .absorber = c->absorber, .visible = shown,
+            .drop_rank = (uint32_t)(MZT_MAX_TABLE_COLS + tbl->count - 1 - i),
+        };
+    }
+    if (!has_keep || absorbers > 1 || available - gap * (float)(visible - 1) < 60.0f) return false;
+
+    for (int rank = 0; rank < tbl->drop_order_count; ++rank) {
+        int i = mzt_col_table_find_key(tbl, tbl->drop_order[rank]);
+        if (i >= 0 && specs[i].drop_rank >= MZT_MAX_TABLE_COLS) specs[i].drop_rank = (uint32_t)rank;
+    }
+
+    ush_table_columns *columns = NULL;
+    if (ush_table_columns_open(&columns) != USH_OK) return false;
+    bool ok = true;
+    for (int i = 0; ok && i < tbl->count; ++i) {
+        ok = ush_table_columns_add(columns, &specs[i]) == USH_OK;
+    }
+    bool needs_hscroll;
+    /* Charge each shown column one gap, offset by a gap in the budget. A drop
+     * then returns its own gap in the same solve. */
+    if (ok) ok = ush_table_columns_solve(columns, available + gap, 0.0f, &needs_hscroll) == USH_OK;
+    if (ok) {
+        size_t count;
+        const ush_table_col_layout *layout = ush_table_columns_solved(columns, &count);
+        float min = 0.0f;
+        float base_after_absorber = 0.0f;
+        for (size_t i = 0; i < count; ++i) {
+            const ush_table_col_spec *spec = &specs[layout[i].col_index];
+            min += spec->min_width;
+            base_after_absorber += spec->absorber ? spec->min_width : spec->preferred_width;
+        }
+        /* The shared solver assigns proportional shrink remainders by drop
+         * rank. Workspace tables assign them in reverse display order. */
+        if (available + gap > min && available + gap < base_after_absorber) {
+            ok = false;
+        } else {
+            out->count = (int)count;
+            out->needs_hscroll = needs_hscroll;
+            for (size_t i = 0; i < count; ++i) {
+                out->col_indices[i] = (int)layout[i].col_index;
+                out->widths[i] = layout[i].width - gap;
+            }
+        }
+    }
+    ush_table_columns_close(columns);
+    return ok;
+}
+
 void mzt_columns_solve(const mzt_col_table *tbl, mzt_art_mode art_mode,
                        float available_width, float gap, mzt_col_solved *out) {
     if (out == NULL) return;
     memset(out, 0, sizeof(*out));
-    if (tbl == NULL || tbl->count <= 0) return;
+    if (tbl == NULL || tbl->count <= 0 || tbl->count > MZT_MAX_TABLE_COLS) return;
+    if (solve_pixel_columns(tbl, art_mode, available_width, gap, out)) return;
 
     int vis[MZT_MAX_TABLE_COLS];
     int vis_count = 0;
     for (int i = 0; i < tbl->count && vis_count < MZT_MAX_TABLE_COLS; ++i) {
         const mzt_col_spec *c = &tbl->cols[i];
-        bool want = c->visible;
-        if (c->kind == MZT_CK_COVER) {
-            if (art_mode == MZT_ART_INLINE) want = false;
-        }
-        if (c->kind == MZT_CK_TITLE) {
-            want = true; /* Title always stays visible */
-        }
-        if (want) {
+        if (column_visible(c, art_mode)) {
             vis[vis_count++] = i;
         }
     }
@@ -619,6 +699,38 @@ void mzt_columns_solve(const mzt_col_table *tbl, mzt_art_mode art_mode,
     }
 }
 
+static bool add_fixed_column(ush_table_columns *columns, float width, const char *key) {
+    return ush_table_columns_add(columns, &(ush_table_col_spec){
+        .key = key, .preferred_width = width, .min_width = width,
+        .priority = GISHUR_TRACK_KEEP, .visible = true,
+    }) == USH_OK;
+}
+
+static bool resize_pixel_pair(float left, float right, float left_min, float right_min,
+                              float delta, float *out_left, float *out_right) {
+    if (!pixel_width(left) || !pixel_width(right) || !pixel_width(left_min) || !pixel_width(right_min) ||
+        left < left_min || right < right_min || !isfinite(delta)) return false;
+    ush_table_columns *columns = NULL;
+    if (ush_table_columns_open(&columns) != USH_OK) return false;
+    bool ok = ush_table_columns_add(columns, &(ush_table_col_spec){
+        .key = "left", .preferred_width = left, .min_width = left_min,
+        .priority = GISHUR_TRACK_KEEP, .visible = true,
+    }) == USH_OK && ush_table_columns_add(columns, &(ush_table_col_spec){
+        .key = "right", .preferred_width = right, .min_width = right_min,
+        .priority = GISHUR_TRACK_KEEP, .visible = true,
+    }) == USH_OK && ush_table_columns_solve(columns, left + right, 0.0f, NULL) == USH_OK;
+    /* Round the requested edge in workspace coordinates before the pair trade. */
+    float requested = floorf((left + delta) + 0.5f);
+    if (ok) ok = ush_table_columns_resize_pair(columns, 0, requested - left, NULL) == USH_OK;
+    if (ok) {
+        const ush_table_col_layout *layout = ush_table_columns_solved(columns, NULL);
+        *out_left = layout[0].width;
+        *out_right = layout[1].width;
+    }
+    ush_table_columns_close(columns);
+    return ok;
+}
+
 bool mzt_columns_trade_resize(mzt_col_table *tbl, mzt_col_solved *solved,
                               int vis_pos, float delta_px) {
     if (tbl == NULL || solved == NULL) return false;
@@ -636,20 +748,24 @@ bool mzt_columns_trade_resize(mzt_col_table *tbl, mzt_col_solved *solved,
     float left_min = col_min(&tbl->cols[left_idx]);
     float right_min = col_min(&tbl->cols[right_idx]);
 
-    float max_left = pair_total - right_min;
-    if (max_left < left_min) max_left = left_min;
+    float new_left, new_right;
+    if (!resize_pixel_pair(left_old, right_old, left_min, right_min, delta_px, &new_left, &new_right)) {
+        float max_left = pair_total - right_min;
+        if (max_left < left_min) max_left = left_min;
 
-    float new_left = left_old + delta_px;
-    if (new_left < left_min) new_left = left_min;
-    if (new_left > max_left) new_left = max_left;
-    new_left = floorf(new_left + 0.5f);
-    if (new_left < left_min) new_left = left_min;
-    if (new_left > max_left) new_left = max_left;
+        new_left = left_old + delta_px;
+        if (new_left < left_min) new_left = left_min;
+        if (new_left > max_left) new_left = max_left;
+        new_left = floorf(new_left + 0.5f);
+        if (new_left < left_min) new_left = left_min;
+        if (new_left > max_left) new_left = max_left;
 
-    float new_right = pair_total - new_left;
-    if (new_right < right_min) {
-        new_right = right_min;
-        new_left = pair_total - new_right;
+        new_right = pair_total - new_left;
+        if (new_right < right_min) {
+            new_right = right_min;
+            new_left = pair_total - new_right;
+        }
+
     }
 
     bool changed = (fabsf(new_left - left_old) > 0.1f || fabsf(new_right - right_old) > 0.1f);
@@ -662,9 +778,32 @@ bool mzt_columns_trade_resize(mzt_col_table *tbl, mzt_col_solved *solved,
     return changed;
 }
 
+static bool hit_pixel_grip(const float col_x[], const float col_w[], int count, float mx, int *out) {
+    if (!pixel_width(col_x[0]) || !isfinite(mx) || fabsf(mx) > 65536.0f) return false;
+    float next_x = col_x[0];
+    for (int i = 0; i < count; ++i) {
+        if (col_x[i] != next_x || !pixel_width(col_w[i]) || col_w[i] < 1.0f) return false;
+        next_x += col_w[i] + 6.0f;
+    }
+    ush_table_columns *columns = NULL;
+    if (ush_table_columns_open(&columns) != USH_OK) return false;
+    bool ok = true;
+    for (int i = 0; ok && i < count; ++i) {
+        ok = add_fixed_column(columns, col_w[i], "column");
+    }
+    if (ok) ok = ush_table_columns_solve(columns, next_x - col_x[0] - 6.0f, 6.0f, NULL) == USH_OK;
+    if (ok) {
+        size_t hit;
+        *out = ush_table_columns_hit_grip(columns, MZT_COL_HANDLE_GRIP_PX, mx - col_x[0], &hit) ? (int)hit : -1;
+    }
+    ush_table_columns_close(columns);
+    return ok;
+}
+
 int mzt_columns_hit_handle(const float col_x[], const float col_w[], int count, float mx) {
     if (col_x == NULL || col_w == NULL || count <= 1) return -1;
     int best = -1;
+    if (hit_pixel_grip(col_x, col_w, count, mx, &best)) return best;
     float best_dist = (float)MZT_COL_HANDLE_GRIP_PX;
     /* Last visible column has no handle (locked right edge). */
     for (int i = 0; i < count - 1; ++i) {

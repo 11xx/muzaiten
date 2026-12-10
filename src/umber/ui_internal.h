@@ -1056,6 +1056,7 @@ struct mzt_ui {
 
     /* Uncapped multi-selection & focus state (selected_row mirrors focused_row) */
     int selected_row;
+    ush_selection *row_selection;
     int *selected_rows;
     int selected_row_count;
     int selected_row_cap;

@@ -3,6 +3,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <limits.h>
 #include <math.h>
 #include <stdalign.h>
 #include <stdarg.h>
@@ -1912,6 +1913,7 @@ bool mzt_ui_set_add_pl_paths(mzt_ui *ui, const char *const *paths, int count) {
 
 void mzt_sel_clear(mzt_ui *ui) {
     if (ui == NULL) return;
+    ush_selection_clear(ui->row_selection);
     ui->selected_row_count = 0;
     ui->selected_row = -1;
     ui->focused_row = -1;
@@ -1920,84 +1922,95 @@ void mzt_sel_clear(mzt_ui *ui) {
 
 bool mzt_sel_contains(const mzt_ui *ui, int row) {
     if (ui == NULL || row < 0) return false;
-    for (int i = 0; i < ui->selected_row_count; ++i) {
-        if (ui->selected_rows[i] == row) return true;
+    return ui->selected_row_count == 0 ? ui->selected_row == row
+                                      : ush_selection_contains(ui->row_selection, (size_t)row);
+}
+
+/* Batch actions consume selection order, including swap-removal on Ctrl-click. */
+static bool reserve_selection_order(mzt_ui *ui, int count) {
+    if (count <= ui->selected_row_cap) return true;
+    int cap = ui->selected_row_cap == 0 ? 32 : ui->selected_row_cap;
+    while (cap < count) {
+        if (cap > INT_MAX / 2) {
+            cap = count;
+            break;
+        }
+        cap *= 2;
     }
-    return (ui->selected_row_count == 0 && ui->selected_row == row);
+    int *rows = realloc(ui->selected_rows, (size_t)cap * sizeof(*rows));
+    if (rows == NULL) return false;
+    ui->selected_rows = rows;
+    ui->selected_row_cap = cap;
+    return true;
+}
+
+static ush_status click_row(mzt_ui *ui, int row, uint32_t mods) {
+    return ush_selection_click(ui->row_selection, (size_t)row, (size_t)INT_MAX + 1U, mods);
 }
 
 bool mzt_sel_add(mzt_ui *ui, int row) {
     if (ui == NULL || row < 0) return false;
-    for (int i = 0; i < ui->selected_row_count; ++i) {
-        if (ui->selected_rows[i] == row) return true;
-    }
-    if (ui->selected_row_count >= ui->selected_row_cap) {
-        int ncap = ui->selected_row_cap == 0 ? 32 : ui->selected_row_cap * 2;
-        int *nr = (int *)realloc(ui->selected_rows, (size_t)ncap * sizeof(*nr));
-        if (nr == NULL) return false;
-        ui->selected_rows = nr;
-        ui->selected_row_cap = ncap;
-    }
+    if (ush_selection_contains(ui->row_selection, (size_t)row)) return true;
+    if (!reserve_selection_order(ui, ui->selected_row_count + 1) ||
+        click_row(ui, row, USH_MOD_CTRL) != USH_OK) return false;
     ui->selected_rows[ui->selected_row_count++] = row;
     return true;
 }
 
 void mzt_sel_toggle(mzt_ui *ui, int row) {
     if (ui == NULL || row < 0) return;
-    if (ui->selected_row_count == 0 && ui->selected_row >= 0) {
-        (void)mzt_sel_add(ui, ui->selected_row);
-    }
-    for (int i = 0; i < ui->selected_row_count; ++i) {
-        if (ui->selected_rows[i] == row) {
-            ui->selected_rows[i] = ui->selected_rows[ui->selected_row_count - 1];
-            ui->selected_row_count--;
-            ui->focused_row = row;
-            ui->selected_row = (ui->selected_row_count > 0) ? ui->selected_rows[ui->selected_row_count - 1] : -1;
-            return;
+    if (ui->selected_row_count == 0 && ui->selected_row >= 0 && !mzt_sel_add(ui, ui->selected_row)) return;
+    if (ush_selection_contains(ui->row_selection, (size_t)row)) {
+        if (click_row(ui, row, USH_MOD_CTRL) != USH_OK) return;
+        for (int i = 0; i < ui->selected_row_count; ++i) {
+            if (ui->selected_rows[i] == row) {
+                ui->selected_rows[i] = ui->selected_rows[--ui->selected_row_count];
+                break;
+            }
         }
+        ui->selected_row = ui->selected_row_count > 0 ? ui->selected_rows[ui->selected_row_count - 1] : -1;
+    } else {
+        if (!mzt_sel_add(ui, row)) return;
+        ui->selected_row = row;
+        if (ui->selection_anchor_row < 0) ui->selection_anchor_row = row;
     }
-    (void)mzt_sel_add(ui, row);
     ui->focused_row = row;
-    ui->selected_row = row;
-    if (ui->selection_anchor_row < 0) ui->selection_anchor_row = row;
+}
+
+static void commit_selection(mzt_ui *ui, int anchor, int target) {
+    size_t count;
+    const size_t *rows = ush_selection_indices(ui->row_selection, &count);
+    for (size_t i = 0; i < count; ++i) ui->selected_rows[i] = (int)rows[i];
+    ui->selected_row_count = (int)count;
+    ui->selection_anchor_row = anchor;
+    ui->focused_row = target;
+    ui->selected_row = target;
 }
 
 void mzt_sel_set_single(mzt_ui *ui, int row) {
     if (ui == NULL) return;
-    ui->selected_row_count = 0;
     if (row < 0) {
-        ui->selected_row = -1;
-        ui->focused_row = -1;
-        ui->selection_anchor_row = -1;
+        mzt_sel_clear(ui);
         return;
     }
-    (void)mzt_sel_add(ui, row);
-    ui->selected_row = row;
-    ui->focused_row = row;
-    ui->selection_anchor_row = row;
+    if (reserve_selection_order(ui, 1) && click_row(ui, row, USH_MOD_NONE) == USH_OK) {
+        commit_selection(ui, row, row);
+    }
 }
 
 void mzt_sel_set_range(mzt_ui *ui, int anchor, int target) {
     if (ui == NULL || target < 0) return;
     if (anchor < 0) anchor = target;
-    int lo = anchor < target ? anchor : target;
-    int hi = anchor > target ? anchor : target;
-    int count = hi - lo + 1;
-    if (count > ui->selected_row_cap) {
-        int ncap = ui->selected_row_cap == 0 ? 64 : ui->selected_row_cap * 2;
-        while (ncap < count) ncap *= 2;
-        int *nr = (int *)realloc(ui->selected_rows, (size_t)ncap * sizeof(*nr));
-        if (nr == NULL) return;
-        ui->selected_rows = nr;
-        ui->selected_row_cap = ncap;
+    size_t count = (size_t)(anchor >= target ? anchor - target : target - anchor) + 1U;
+    if (count > INT_MAX || !reserve_selection_order(ui, (int)count)) return;
+
+    /* A pair of Ctrl clicks seeds the supplied anchor while preserving membership. */
+    size_t current;
+    if (!ush_selection_anchor(ui->row_selection, &current) || current != (size_t)anchor) {
+        if (click_row(ui, anchor, USH_MOD_CTRL) != USH_OK) return;
+        (void)click_row(ui, anchor, USH_MOD_CTRL);
     }
-    ui->selected_row_count = 0;
-    for (int r = lo; r <= hi; ++r) {
-        ui->selected_rows[ui->selected_row_count++] = r;
-    }
-    ui->selection_anchor_row = anchor;
-    ui->focused_row = target;
-    ui->selected_row = target;
+    if (click_row(ui, target, USH_MOD_SHIFT) == USH_OK) commit_selection(ui, anchor, target);
 }
 
 void mzt_sel_select_all(mzt_ui *ui, int total_rows) {
@@ -2005,7 +2018,10 @@ void mzt_sel_select_all(mzt_ui *ui, int total_rows) {
         mzt_sel_clear(ui);
         return;
     }
-    mzt_sel_set_range(ui, 0, total_rows - 1);
+    if (reserve_selection_order(ui, total_rows) &&
+        ush_selection_select_all(ui->row_selection, (size_t)total_rows) == USH_OK) {
+        commit_selection(ui, 0, total_rows - 1);
+    }
 }
 
 int mzt_snapshot_group_index(const char *kind) {
@@ -2286,6 +2302,10 @@ void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc) {
 mzt_ui *mzt_ui_create(umber *measure_core) {
     mzt_ui *ui = (mzt_ui *)calloc(1U, sizeof(*ui));
     if (ui == NULL) return NULL;
+    if (ush_selection_open(&ui->row_selection) != USH_OK) {
+        free(ui);
+        return NULL;
+    }
     ui->measure_core = measure_core;
     ui->scale_x = 1.0f;
     ui->scale_y = 1.0f;
@@ -2505,6 +2525,7 @@ void mzt_ui_destroy(mzt_ui *ui) {
     mzt_catalog_free(&ui->catalog);
     free(ui->files_entries);
     free(ui->selected_rows);
+    ush_selection_close(ui->row_selection);
     free(ui->pl_sb_entries);
     free(ui->vis_pl_sb_indices);
     free(ui->modal_add_pl_paths);
