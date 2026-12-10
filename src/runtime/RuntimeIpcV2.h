@@ -62,7 +62,8 @@ public:
     std::optional<QJsonObject> dispatch(const QString &command, const QJsonObject &args,
                                         const QString &effectiveActor, quint64 effectiveCommandId);
 
-    void notifyRatingChanged(const QString &path, int effectiveRating, const QString &recordingSubject = {});
+    void notifyRatingChanged(const QString &path, int effectiveRating, const QString &recordingSubject = {},
+                             const QString &extensionConnectionId = {});
     void notifyCoreRatingsChanged();
     void notifyLibraryChanged();
     void notifyPlaylistsChanged();
@@ -72,7 +73,8 @@ public:
 
     QString currentArtworkKey() const;
     QString currentArtworkPath() const;
-    std::optional<Track> findCachedExtensionTrack(const QString &uri) const;
+    std::optional<Track> findCachedExtensionTrack(const QString &uri, const QString &connectionId = {}) const;
+    QVector<Track> findCachedExtensionTracks(const QString &uri, const QString &connectionId = {}) const;
 
 private:
     enum class SearchIndexState { Cold, Loading, Ready, Refreshing, Error };

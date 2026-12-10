@@ -195,7 +195,7 @@ void mzt_dialogs_blur_inputs(mzt_ui *ui);
 
 /* Input handlers when ui->dlg.active != MZT_DLG_NONE. */
 bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ipc, SDL_Window *win);
-bool mzt_dialogs_handle_mouse_move(mzt_ui *ui, float mx, float my);
+bool mzt_dialogs_handle_mouse_move(mzt_ui *ui, float mx, float my, bool lmb_held);
 bool mzt_dialogs_handle_mouse_up(mzt_ui *ui);
 bool mzt_dialogs_handle_wheel(mzt_ui *ui, float mx, float my, float wheel_y, bool is_precise);
 bool mzt_dialogs_handle_text_input(mzt_ui *ui, const char *utf8, size_t len);

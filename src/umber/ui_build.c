@@ -5915,7 +5915,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                 total_h += 26.0f + (float)sec->row_count * ext_row_h + 6.0f;
                             } else if (multi_section) {
                                 /* Single-row horizontal carousel */
-                                total_h += card_h + 16.0f;
+                                total_h += card_h + 22.0f;
                             } else {
                                 int nrows = (sec->row_count + grid_cols - 1) / grid_cols;
                                 total_h += (float)nrows * (card_h + 10.0f) + 6.0f;
@@ -6124,7 +6124,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                 mzt_ext_sec_set_scroll_x(ui, (int)si, car_sx, max_sx);
                                 car_sx = mzt_ext_sec_get_scroll_x(ui, (int)si);
 
-                                gishur_box car_box = {content_x, cy, content_w, card_h + 12.0f,
+                                gishur_box car_box = {content_x, cy, content_w, card_h + 18.0f,
                                                       gishur_attach_idx_invalid(), 0U};
                                 float content_y = (cy - vp.y) + (float)ui->ext_scroll_y;
                                 for (int k = 0; k < sec->row_count; ++k) {
@@ -6134,7 +6134,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                     }
                                 }
 
-                                if (cy + card_h + 12.0f >= vis_top && cy <= vis_bot) {
+                                if (cy + card_h + 18.0f >= vis_top && cy <= vis_bot) {
                                     (void)mzt_ext_carousels_push(ui, (int)si, &car_box);
                                     gishur_box cclip_rect = {
                                         car_box.x > vp.x ? car_box.x : vp.x,
@@ -6236,7 +6236,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                         }
                                     }
                                 }
-                                cy += card_h + 16.0f;
+                                cy += card_h + 22.0f;
                             } else {
                                 /* Single-Section Wrapped Card Grid */
                                 int nrows = (sec->row_count + grid_cols - 1) / grid_cols;
@@ -6368,7 +6368,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                             if (s == 1) {
                                 total_h += 26.0f + (float)sec_counts[s] * ext_row_h + 6.0f;
                             } else if (multi_demo) {
-                                total_h += card_h + 16.0f;
+                                total_h += card_h + 22.0f;
                             } else {
                                 int nrows = (sec_counts[s] + grid_cols - 1) / grid_cols;
                                 total_h += (float)nrows * (card_h + 10.0f) + 6.0f;
@@ -6445,13 +6445,13 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                 mzt_ext_sec_set_scroll_x(ui, s, car_sx, max_sx);
                                 car_sx = mzt_ext_sec_get_scroll_x(ui, s);
 
-                                gishur_box car_box = {content_x, cy, content_w, card_h + 12.0f,
+                                gishur_box car_box = {content_x, cy, content_w, card_h + 18.0f,
                                                       gishur_attach_idx_invalid(), 0U};
                                 float content_y = (cy - vp.y) + (float)ui->ext_scroll_y;
                                 for (int k = 0; k < sec_counts[s]; ++k) {
                                     (void)mzt_ext_vis_order_push(ui, s * 100 + k, content_y, card_h);
                                 }
-                                if (cy + card_h + 12.0f >= vis_top && cy <= vis_bot) {
+                                if (cy + card_h + 18.0f >= vis_top && cy <= vis_bot) {
                                     (void)mzt_ext_carousels_push(ui, s, &car_box);
                                     uint16_t car_clip = mzt_push_clip(ui, &car_box);
                                     bool car_hov = mouse_in_ext_vp && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &car_box);
@@ -6512,7 +6512,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                         }
                                     }
                                 }
-                                cy += card_h + 16.0f;
+                                cy += card_h + 22.0f;
                             } else {
                                 int nrows = (sec_counts[s] + grid_cols - 1) / grid_cols;
                                 float row_pitch = card_h + 10.0f;

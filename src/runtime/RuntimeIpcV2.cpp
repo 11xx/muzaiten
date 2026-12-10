@@ -2329,7 +2329,8 @@ void RuntimeIpcV2::notifyPlaylistsChanged()
     });
 }
 
-void RuntimeIpcV2::notifyRatingChanged(const QString &path, int effectiveRating, const QString &recordingSubject)
+void RuntimeIpcV2::notifyRatingChanged(const QString &path, int effectiveRating, const QString &recordingSubject,
+                                       const QString &extensionConnectionId)
 {
     ++m_libraryRevision;
     if (m_searchWorker != nullptr && !m_shuttingDown) {
@@ -2337,60 +2338,74 @@ void RuntimeIpcV2::notifyRatingChanged(const QString &path, int effectiveRating,
             w->updateTrackRating(path, effectiveRating, recordingSubject, /*persistCache=*/true);
         }, Qt::QueuedConnection);
     }
-    publishDomainEvent(QStringLiteral("library"), {QStringLiteral("rating")}, {
+    QJsonObject payload{
         {QStringLiteral("path"), TrackJson::publicPath(path)},
         {QStringLiteral("effective_rating"),
          effectiveRating < 0 ? QJsonValue(QJsonValue::Null) : QJsonValue(effectiveRating)},
-    });
+    };
+    if (!extensionConnectionId.isEmpty()) {
+        payload.insert(QStringLiteral("extension_connection_id"), extensionConnectionId);
+    }
+    publishDomainEvent(QStringLiteral("library"), {QStringLiteral("rating")}, payload);
 }
 
-std::optional<Track> RuntimeIpcV2::findCachedExtensionTrack(const QString &uri) const
+QVector<Track> RuntimeIpcV2::findCachedExtensionTracks(const QString &uri, const QString &connectionId) const
 {
+    QVector<Track> matches;
     const auto targetRef = MediaRef::fromUri(uri);
-    if (!targetRef) return std::nullopt;
+    if (!targetRef) return matches;
     const auto routing = m_core.serviceRouting();
 
     const auto matchItem = [&](const ExtensionCatalogue::Session &session,
-                               const ExtensionCatalogue::Item &item) -> std::optional<Track> {
+                               const ExtensionCatalogue::Item &item) {
+        if (!connectionId.isEmpty() && session.connection.id != connectionId) return;
         auto projected = ExtensionCatalogue::projectTrackFromItem(
             session.extension, session.connection.id, routing.get(), item, /*requireDeliverable=*/false);
-        if (!projected) return std::nullopt;
+        if (!projected) return;
+        if (!connectionId.isEmpty() && projected->extensionConnectionId != connectionId) return;
         bool matched = (projected->path == uri);
         if (!matched) {
             if (const auto projRef = MediaRef::fromUri(projected->path)) {
                 matched = (projRef->extensionId == targetRef->extensionId && projRef->item == targetRef->item);
             }
         }
-        if (!matched) return std::nullopt;
+        if (!matched) return;
         QVector<Track> batch{std::move(*projected)};
         m_core.hydrateExtensionTracks(batch);
-        return batch.front();
+        matches.push_back(std::move(batch.front()));
     };
 
-    const auto matchResult = [&](const ExtensionCatalogue::Result &res) -> std::optional<Track> {
+    const auto matchResult = [&](const ExtensionCatalogue::Result &res) {
+        if (!connectionId.isEmpty() && res.session.connection.id != connectionId) return;
         if (const auto *page = std::get_if<ExtensionCatalogue::Page>(&res.content)) {
             for (const auto &it : page->items) {
-                if (auto found = matchItem(res.session, it)) return found;
+                matchItem(res.session, it);
             }
         } else if (const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&res.content)) {
-            if (auto found = matchItem(res.session, *rootItem)) return found;
+            matchItem(res.session, *rootItem);
             for (const auto &it : res.detailItems) {
-                if (auto found = matchItem(res.session, it)) return found;
+                matchItem(res.session, it);
             }
         }
-        return std::nullopt;
     };
 
     for (auto it = m_catalogueRoutes.cbegin(); it != m_catalogueRoutes.cend(); ++it) {
         const CatalogueRouteState &route = it.value();
         if (route.lastDetailResult) {
-            if (auto found = matchResult(*route.lastDetailResult)) return found;
+            matchResult(*route.lastDetailResult);
         }
         if (route.lastPageResult) {
-            if (auto found = matchResult(*route.lastPageResult)) return found;
+            matchResult(*route.lastPageResult);
         }
     }
-    return std::nullopt;
+    return matches;
+}
+
+std::optional<Track> RuntimeIpcV2::findCachedExtensionTrack(const QString &uri, const QString &connectionId) const
+{
+    auto matches = findCachedExtensionTracks(uri, connectionId);
+    if (matches.isEmpty()) return std::nullopt;
+    return std::move(matches.front());
 }
 
 QJsonObject RuntimeIpcV2::serializeCatalogueResult(const QUuid &routeId, quint64 serial,

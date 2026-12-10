@@ -308,6 +308,7 @@ typedef struct mzt_ctx_menu {
     int hover_idx;
     mzt_ctx_item items[MZT_CTX_MAX_ITEMS];
     char target_path[512];
+    char target_conn_id[128];
     char target_title[192];
     char target_artist[192];
     char target_album[192];
@@ -1673,6 +1674,7 @@ void mzt_hist_dest_clear(mzt_ui *ui);
 void mzt_psb_open(mzt_ui *ui, mzt_psb_target target, SDL_Window *win);
 void mzt_psb_close(mzt_ui *ui, SDL_Window *win);
 void mzt_psb_recompute_matches(mzt_ui *ui, const mzt_ipc_state *ipc);
+void mzt_ui_cancel_modal_sb_drags(mzt_ui *ui);
 void mzt_psb_step_match(mzt_ui *ui, const mzt_ipc_state *ipc, int delta);
 bool mzt_ui_is_personal_provider_active(const mzt_ipc_state *ipc);
 const mzt_ext_info *mzt_find_attention_extension(const mzt_ipc_state *ipc, char *out_label, size_t cap);

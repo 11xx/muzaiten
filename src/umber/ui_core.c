@@ -4010,8 +4010,13 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         } else {
             for (uint64_t rev = ui->live_seen_art_inval_rev + 1ULL;
                  rev <= st->artwork_invalidation_rev; ++rev) {
-                const char *p = st->art_inval_ring[rev % 64ULL];
-                mzt_icon_bank_invalidate_png(&ui->icon_bank, p[0] != '\0' ? p : NULL);
+                uint64_t slot = rev % 64ULL;
+                const char *p = st->art_inval_ring[slot];
+                if (st->art_inval_is_global[slot]) {
+                    mzt_icon_bank_invalidate_png(&ui->icon_bank, NULL);
+                } else if (p[0] != '\0') {
+                    mzt_icon_bank_invalidate_png(&ui->icon_bank, p);
+                }
             }
         }
         ui->live_seen_art_inval_rev = st->artwork_invalidation_rev;
@@ -4541,10 +4546,26 @@ void mzt_close_all_popups(mzt_ui *ui) {
         ui->prompt_action = MZT_PROMPT_NONE;
     }
     ui->active_modal = MZT_MODAL_NONE;
+    mzt_ui_cancel_modal_sb_drags(ui);
     if (ui->dlg.active != MZT_DLG_NONE) {
         mzt_dialogs_close(ui, NULL);
     }
     mzt_ctx_menu_close(ui);
+}
+
+void mzt_ui_cancel_modal_sb_drags(mzt_ui *ui) {
+    if (ui == NULL) return;
+    mzt_overlay_scrollbar *sbs[5] = {
+        &ui->add_pl_sb,
+        &ui->diff_modal_sb,
+        &ui->dlg.sb,
+        &ui->ext_mgr_list_sb,
+        &ui->ext_mgr_detail_sb,
+    };
+    for (size_t i = 0U; i < 5U; ++i) {
+        sbs[i]->dragging = false;
+        sbs[i]->hovered = false;
+    }
 }
 
 static uint32_t theme_slot_read(const mzt_theme *th, mzt_theme_color_slot slot) {
@@ -4937,6 +4958,7 @@ void mzt_scrub_auth_sheet_secret(mzt_ui *ui, bool clear_notice) {
 void mzt_ui_set_sheet(mzt_ui *ui, mzt_sheet sheet, SDL_Window *win) {
     if (ui == NULL) return;
     if (sheet != MZT_SHEET_NONE) mzt_close_all_popups(ui);
+    if (ui->active_sheet != sheet) mzt_ui_cancel_modal_sb_drags(ui);
     if (ui->active_sheet == MZT_SHEET_AUTH && sheet != MZT_SHEET_AUTH) {
         mzt_scrub_auth_sheet_secret(ui, true);
     }

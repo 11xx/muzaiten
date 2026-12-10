@@ -261,6 +261,7 @@ struct RuntimeFixture {
     QString track4Path;
     QString unsupportedPath;
     QString coreGeneration;
+    std::optional<muzaiten::domain::CorePath> corePath;
     QString socketPath;
     QByteArray prevRuntimeDir;
     bool hasPrevRuntimeDir = false;
@@ -442,6 +443,7 @@ struct RuntimeFixture {
         const auto pair = HistoryPath::checked(profile, gen);
         if (!pair) return false;
         coreGeneration = QString::fromStdString(gen.text());
+        corePath = pair->corePath();
 
         std::optional<CoreResult<void>> opened;
         QEventLoop loop;
@@ -652,6 +654,7 @@ struct RuntimeFixture {
         const auto pair = HistoryPath::checked(profile, gen);
         if (!pair) return false;
         coreGeneration = QString::fromStdString(gen.text());
+        corePath = pair->corePath();
 
         std::optional<CoreResult<void>> opened;
         QEventLoop loop;
@@ -4472,6 +4475,115 @@ void RuntimeIpcV2Test::coreExtensionAndTrackSwitchRatings()
 {
     RuntimeFixture fx;
     QVERIFY2(fx.seedCore(), "Failed to seed isolated Core generation profile");
+
+    // Register a tiny account-scoped fixture extension so we can verify cached-catalogue ratings
+    // and multi-account connection scoping end-to-end in Core mode.
+    const QString acctExtId = QStringLiteral("fixture.ipc.corerate");
+    const QDir manifestDir(QDir(fx.stateRoot).filePath(QStringLiteral("data/extensions")));
+    QVERIFY(QDir().mkpath(manifestDir.path()));
+    const QString helperPath = QDir(fx.tempDir.path()).filePath(QStringLiteral("ipc_core_rate_helper.py"));
+    {
+        QFile py(helperPath);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray script = R"PY(#!/usr/bin/python3
+import json, sys
+
+def send(kind, **body):
+    print(json.dumps(dict(v=1, type=kind, **body)), flush=True)
+
+context = {}
+next_id = 0
+pending = {}
+
+def req(tag, method, params):
+    global next_id
+    next_id += 1
+    pending[next_id] = tag
+    send("request", id=next_id, method=method, params=params, deadline_ms=4000)
+
+def reply(rid, **result):
+    send("reply", id=rid, result=result)
+
+ITEMS = [
+    {
+        "ref": {"service": "crsvc", "item": "recording", "key": "cat-only-1"},
+        "subject_kind": "recording",
+        "scope": "account",
+        "fields": {"title": "Catalogue Only Song", "duration_ms": 175000},
+        "credits": [{"name": "Cat Artist", "artist": {"service": "crsvc", "item": "artist", "key": "art-1"}}],
+        "listing": {"service": "crsvc", "item": "recording", "key": "cat-only-1", "scope": "account", "playable": True},
+    },
+    {
+        "ref": {"service": "crsvc", "item": "recording", "key": "shared-multi-acct"},
+        "subject_kind": "recording",
+        "scope": "account",
+        "fields": {"title": "Shared Track Beta", "duration_ms": 180000},
+        "credits": [{"name": "Dual Account Band", "artist": {"service": "crsvc", "item": "artist", "key": "art-2"}}],
+        "listing": {"service": "crsvc", "item": "recording", "key": "shared-multi-acct", "scope": "account", "playable": True},
+    },
+]
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind = msg["type"]
+    method = msg.get("method")
+    if kind == "hello":
+        send("hello", protocol_version=1,
+             extension={"id": "fixture.ipc.corerate", "version": "1.0.0"},
+             capabilities=msg["granted"])
+        req("connect", "connections.open", {"account": "acct-beta", "name": "Beta Account"})
+    elif kind == "reply":
+        tag = pending.pop(msg["id"], None)
+        data = msg.get("result", {})
+        if tag == "connect" and "connection" in data:
+            context = {"connection": data["connection"], "generation": data["generation"]}
+            for cap in ("catalogue", "media.resolve"):
+                send("notify", name="status", data=dict(context, capability=cap, state="ready"))
+    elif kind == "request":
+        if method == "catalogue.page":
+            reply(msg["id"], **context, items=ITEMS, next=None, total_count=len(ITEMS))
+        elif method == "shutdown":
+            reply(msg["id"])
+            break
+        else:
+            send("reply", id=msg["id"], error=dict(context, code="unsupported"))
+)PY";
+        QCOMPARE(py.write(script), script.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(helperPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    }
+    {
+        const QJsonObject manifest{
+            {QStringLiteral("manifest_version"), 1},
+            {QStringLiteral("id"), acctExtId},
+            {QStringLiteral("name"), QStringLiteral("Fixture Core Rate")},
+            {QStringLiteral("version"), QStringLiteral("1.0.0")},
+            {QStringLiteral("executable"), helperPath},
+            {QStringLiteral("protocol_versions"), QJsonArray{1}},
+            {QStringLiteral("capabilities"), QJsonArray{
+                QStringLiteral("connections"),
+                QStringLiteral("catalogue"),
+                QStringLiteral("media.resolve"),
+            }},
+            {QStringLiteral("services"), QJsonArray{QStringLiteral("crsvc")}},
+            {QStringLiteral("service_items"), QJsonObject{
+                {QStringLiteral("recording"), QJsonObject{
+                    {QStringLiteral("service"), QStringLiteral("crsvc")},
+                    {QStringLiteral("item"), QStringLiteral("recording")},
+                    {QStringLiteral("playable"), true},
+                }},
+            }},
+            {QStringLiteral("destinations"), QJsonArray{QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("home")},
+                {QStringLiteral("label"), QStringLiteral("Home")},
+            }}},
+        };
+        QFile mf(manifestDir.filePath(acctExtId + QStringLiteral(".extension.json")));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(manifest).toJson();
+        QCOMPARE(mf.write(bytes), bytes.size());
+    }
+
     QVERIFY2(fx.start(), "Failed to start isolated Core muzaiten-runtime");
 
     JsonIpcClient admin;
@@ -4525,6 +4637,7 @@ void RuntimeIpcV2Test::coreExtensionAndTrackSwitchRatings()
     QVERIFY2(rateExtRep.value(QStringLiteral("ok")).toBool(),
              qPrintable(QJsonDocument(rateExtRep).toJson(QJsonDocument::Compact)));
     QCOMPARE(rateExtRep.value(QStringLiteral("ratingEdit")).toObject().value(QStringLiteral("value")).toInt(), 80);
+    QCOMPARE(rateExtRep.value(QStringLiteral("ratingEdit")).toObject().value(QStringLiteral("path")).toString(), extUri);
 
     // Must emit a "library" domain event with changed_keys containing "rating", path, and effective_rating == 80.
     QVERIFY2(subscriber.waitForEvent([&](const QJsonObject &ev) {
@@ -4642,6 +4755,175 @@ void RuntimeIpcV2Test::coreExtensionAndTrackSwitchRatings()
     QVERIFY(qAfterExtClear.value(QStringLiteral("ok")).toBool());
     QCOMPARE(qAfterExtClear.value(QStringLiteral("tracks")).toArray().at(2).toObject()
                  .value(QStringLiteral("effective_rating")).toInt(-1), -1);
+
+    // 4. Unknown unheld extension URI MUST fail with not-found and MUST NOT create a Core listing/recording.
+    QVERIFY(fx.corePath.has_value());
+    const auto readCatalogueRev = [&]() -> std::int64_t {
+        const auto core = muzaiten::domain::CoreStore::open(*fx.corePath);
+        if (!core) return -2;
+        const auto rev = core->localCatalogueRevision();
+        return rev ? rev->revision : -2;
+    };
+    const std::int64_t revBeforeUnknown = readCatalogueRev();
+    QVERIFY(revBeforeUnknown >= 0);
+    const QJsonObject unknownExtRep = admin.request(QStringLiteral("rate"), {
+        {QStringLiteral("path"), QStringLiteral("muzaiten-ext:mock.stream/unheld-ghost-999")},
+        {QStringLiteral("rating"), 70},
+    });
+    QCOMPARE(unknownExtRep.value(QStringLiteral("ok")).toBool(), false);
+    QCOMPARE(unknownExtRep.value(QStringLiteral("code")).toString(), QStringLiteral("not-found"));
+    QCOMPARE(readCatalogueRev(), revBeforeUnknown);
+
+    // 5. Real account-scoped cached catalogue rating + multi-account ambiguity rejection & connection scoping.
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(QStringLiteral("extensions-status")).value(QStringLiteral("storage_ready")).toBool();
+    }, 10000));
+    QVERIFY(admin.request(QStringLiteral("extensions-enable"), {{QStringLiteral("id"), acctExtId}})
+                .value(QStringLiteral("ok")).toBool());
+    QVERIFY(admin.request(QStringLiteral("extensions-connect"), {{QStringLiteral("id"), acctExtId}})
+                .value(QStringLiteral("ok")).toBool());
+    QVERIFY2(QTest::qWaitFor([&] {
+        const QJsonObject st = admin.request(QStringLiteral("extensions-status"), {{QStringLiteral("id"), acctExtId}});
+        const QJsonArray exts = st.value(QStringLiteral("extensions")).toArray();
+        return !exts.isEmpty() && exts.first().toObject().value(QStringLiteral("state")).toString() == QLatin1String("ready");
+    }, 10000), "Fixture core-rate extension did not reach ready state");
+
+    const QJsonObject openRep = admin.request(QStringLiteral("extension-catalogue-open"), {
+        {QStringLiteral("extension_id"), acctExtId},
+        {QStringLiteral("destination"), QStringLiteral("home")},
+    });
+    QVERIFY2(openRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(openRep).toJson(QJsonDocument::Compact)));
+    const QString routeId = openRep.value(QStringLiteral("route_id")).toString();
+    QVERIFY(!routeId.isEmpty());
+    const QJsonObject browseRep = admin.request(QStringLiteral("extension-catalogue-browse"), {
+        {QStringLiteral("route_id"), routeId},
+        {QStringLiteral("destination"), QStringLiteral("home")},
+    });
+    QVERIFY2(browseRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(browseRep).toJson(QJsonDocument::Compact)));
+    const QString betaConnId = browseRep.value(QStringLiteral("session")).toObject()
+        .value(QStringLiteral("connection_id")).toString();
+    QVERIFY(!betaConnId.isEmpty());
+
+    // 5a. Rating a track held ONLY in the cached catalogue route (not in the queue) MUST succeed.
+    const QString catOnlyUri = QStringLiteral("muzaiten-ext:%1/cat-only-1").arg(acctExtId);
+    const QJsonObject catRateRep = admin.request(QStringLiteral("rate"), {
+        {QStringLiteral("path"), catOnlyUri},
+        {QStringLiteral("extension_connection_id"), betaConnId},
+        {QStringLiteral("rating"), 70},
+    });
+    QVERIFY2(catRateRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(catRateRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(catRateRep.value(QStringLiteral("ratingEdit")).toObject().value(QStringLiteral("path")).toString(),
+             catOnlyUri);
+    QCOMPARE(catRateRep.value(QStringLiteral("ratingEdit")).toObject().value(QStringLiteral("extension_connection_id")).toString(),
+             betaConnId);
+
+    // 5b. Same extension URI across two accounts (stale/other account in queue + betaConnId in queue & catalogue):
+    //     omit extension_connection_id -> rejected as ambiguous; specify betaConnId -> commits ONLY to betaConnId.
+    const QString sharedExtUri = QStringLiteral("muzaiten-ext:%1/shared-multi-acct").arg(acctExtId);
+    QVERIFY(admin.request(QStringLiteral("queue-append"), {
+        {QStringLiteral("tracks"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("path"), sharedExtUri},
+                {QStringLiteral("title"), QStringLiteral("Shared Track Alpha")},
+                {QStringLiteral("artist"), QStringLiteral("Dual Account Band")},
+                {QStringLiteral("duration_ms"), 180000},
+                {QStringLiteral("extension_connection_id"), QStringLiteral("conn-alpha")},
+            },
+            QJsonObject{
+                {QStringLiteral("path"), sharedExtUri},
+                {QStringLiteral("title"), QStringLiteral("Shared Track Beta")},
+                {QStringLiteral("artist"), QStringLiteral("Dual Account Band")},
+                {QStringLiteral("duration_ms"), 180000},
+                {QStringLiteral("extension_connection_id"), betaConnId},
+            },
+        }},
+    }).value(QStringLiteral("ok")).toBool());
+
+    const std::int64_t revBeforeAmbiguous = readCatalogueRev();
+    const QJsonObject ambigRep = admin.request(QStringLiteral("rate"), {
+        {QStringLiteral("path"), sharedExtUri},
+        {QStringLiteral("rating"), 90},
+    });
+    QCOMPARE(ambigRep.value(QStringLiteral("ok")).toBool(), false);
+    QCOMPARE(ambigRep.value(QStringLiteral("code")).toString(), QStringLiteral("ambiguous"));
+    QVERIFY(ambigRep.value(QStringLiteral("error")).toString().contains(QStringLiteral("extension_connection_id")));
+    QCOMPARE(readCatalogueRev(), revBeforeAmbiguous);
+
+    // Non-matching connection id -> not-found, no write.
+    const QJsonObject wrongConnRep = admin.request(QStringLiteral("rate"), {
+        {QStringLiteral("path"), sharedExtUri},
+        {QStringLiteral("extension_connection_id"), QStringLiteral("conn-nonexistent")},
+        {QStringLiteral("rating"), 90},
+    });
+    QCOMPARE(wrongConnRep.value(QStringLiteral("ok")).toBool(), false);
+    QCOMPARE(wrongConnRep.value(QStringLiteral("code")).toString(), QStringLiteral("not-found"));
+    QCOMPARE(readCatalogueRev(), revBeforeAmbiguous);
+
+    // Scoped to conn-alpha (inactive account) -> MUST NOT commit to betaConnId!
+    const QJsonObject staleAcctRep = admin.request(QStringLiteral("rate"), {
+        {QStringLiteral("path"), sharedExtUri},
+        {QStringLiteral("extension_connection_id"), QStringLiteral("conn-alpha")},
+        {QStringLiteral("rating"), 90},
+    });
+    QCOMPARE(staleAcctRep.value(QStringLiteral("ok")).toBool(), false);
+    QCOMPARE(readCatalogueRev(), revBeforeAmbiguous);
+
+    // Scoped to betaConnId -> commits ONLY to betaConnId; conn-alpha queue row stays unrated (-1).
+    subscriber.clearEvents();
+    const QJsonObject scopedBetaRep = admin.request(QStringLiteral("rate"), {
+        {QStringLiteral("path"), sharedExtUri},
+        {QStringLiteral("extension_connection_id"), betaConnId},
+        {QStringLiteral("rating"), 90},
+    });
+    QVERIFY2(scopedBetaRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(scopedBetaRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(scopedBetaRep.value(QStringLiteral("ratingEdit")).toObject().value(QStringLiteral("path")).toString(),
+             sharedExtUri);
+    QCOMPARE(scopedBetaRep.value(QStringLiteral("ratingEdit")).toObject().value(QStringLiteral("extension_connection_id")).toString(),
+             betaConnId);
+    QVERIFY2(subscriber.waitForEvent([&](const QJsonObject &ev) {
+        return ev.value(QStringLiteral("domain")).toString() == QLatin1String("library")
+            && ev.value(QStringLiteral("path")).toString() == sharedExtUri
+            && ev.value(QStringLiteral("extension_connection_id")).toString() == betaConnId
+            && ev.value(QStringLiteral("effective_rating")).toInt(-1) == 90;
+    }, 5000), "Did not receive connection-scoped library rating delta for betaConnId");
+
+    const QJsonObject qAfterScoped = admin.request(QStringLiteral("queue"));
+    QVERIFY(qAfterScoped.value(QStringLiteral("ok")).toBool());
+    const QJsonArray qScopedTracks = qAfterScoped.value(QStringLiteral("tracks")).toArray();
+    QCOMPARE(qScopedTracks.size(), 5);
+    QCOMPARE(qScopedTracks.at(3).toObject().value(QStringLiteral("extension_connection_id")).toString(),
+             QStringLiteral("conn-alpha"));
+    QCOMPARE(qScopedTracks.at(3).toObject().value(QStringLiteral("effective_rating")).toInt(-1), -1);
+    QCOMPARE(qScopedTracks.at(4).toObject().value(QStringLiteral("extension_connection_id")).toString(),
+             betaConnId);
+    QCOMPARE(qScopedTracks.at(4).toObject().value(QStringLiteral("effective_rating")).toInt(-1), 90);
+
+    // 6. Stale-revision rate on an unadmitted extension track rejects cleanly without admitting to Core.
+    const QString staleExtUri = QStringLiteral("muzaiten-ext:mock.stream/unadmitted-stale-rev");
+    QVERIFY(admin.request(QStringLiteral("queue-append"), {
+        {QStringLiteral("tracks"), QJsonArray{QJsonObject{
+            {QStringLiteral("path"), staleExtUri},
+            {QStringLiteral("title"), QStringLiteral("Stale Revision Track")},
+            {QStringLiteral("artist"), QStringLiteral("Fresh Artist")},
+            {QStringLiteral("duration_ms"), 195000},
+        }}},
+    }).value(QStringLiteral("ok")).toBool());
+    const qint64 liveRev = admin.request(QStringLiteral("queue")).value(QStringLiteral("revision")).toInteger(-1);
+    QVERIFY(liveRev > 0);
+    const std::int64_t revBeforeStale = readCatalogueRev();
+    QVERIFY(revBeforeStale > revBeforeAmbiguous);
+    const QJsonObject staleRateRep = admin.request(QStringLiteral("rate"), {
+        {QStringLiteral("path"), staleExtUri},
+        {QStringLiteral("rating"), 60},
+        {QStringLiteral("revision"), liveRev - 1},
+    });
+    QCOMPARE(staleRateRep.value(QStringLiteral("ok")).toBool(), false);
+    QVERIFY(staleRateRep.value(QStringLiteral("error")).toString().contains(QStringLiteral("stale")));
+    QCOMPARE(readCatalogueRev(), revBeforeStale);
 
     const QJsonObject shutdownRep = admin.request(QStringLiteral("runtime-shutdown"), {{QStringLiteral("wait"), true}});
     QVERIFY(shutdownRep.value(QStringLiteral("ok")).toBool());

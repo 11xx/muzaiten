@@ -3951,7 +3951,30 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                                         break;
                                     }
                                 }
-                                /* Hover into bottom 16px ghost zone -> expands to 10px pill */
+                                /* Bottom pixel of a carousel card MUST select the card and NOT trigger scrollbar */
+                                gishur_box bot_card = {0};
+                                int bot_card_idx = -1;
+                                for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
+                                    if (ui->ext_hits[hi].kind == MZT_EXT_HIT_CARD && ui->ext_hits[hi].aux == 0) {
+                                        bot_card = ui->ext_hits[hi].rect;
+                                        bot_card_idx = ui->ext_hits[hi].index;
+                                        break;
+                                    }
+                                }
+                                bool bot_card_ok = false;
+                                if (bot_card_idx >= 0) {
+                                    mzt_ext_sel_clear(ui);
+                                    float bcx = bot_card.x + bot_card.width * 0.5f;
+                                    float bcy = bot_card.y + bot_card.height - 1.0f;
+                                    send_mouse_move_ev(ui, sb_ipc, bcx, bcy, 0U);
+                                    bool not_hov_at_card_bot = !csb->hovered;
+                                    send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT, bcx, bcy, 1U);
+                                    bool not_drag_at_card_bot = !csb->dragging;
+                                    send_mouse_btn_ev(ui, sb_ipc, false, SDL_BUTTON_LEFT, bcx, bcy, 1U);
+                                    bot_card_ok = not_hov_at_card_bot && not_drag_at_card_bot &&
+                                                  mzt_ext_sel_contains(ui, bot_card_idx);
+                                }
+                                /* Hover into bottom 16px ghost zone (strictly below card bottom + 2px) -> expands to 10px pill */
                                 float gz_x = exp_hr.x + exp_hr.w * 0.5f;
                                 float gz_y = csb->last_vp.y + csb->last_vp.h - 4.0f;
                                 send_mouse_move_ev(ui, sb_ipc, gz_x, gz_y, 0U);
@@ -3980,11 +4003,11 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                                 bool drag_moved = (drag_dx < 0.0f)
                                     ? (sx_after < sx_before - 20.0)
                                     : (sx_after > sx_before + 20.0);
-                                if (!rest_ok || !found_rest_2px || !hov_ok || !found_hov_10px ||
+                                if (!rest_ok || !found_rest_2px || !bot_card_ok || !hov_ok || !found_hov_10px ||
                                     !drag_started || !drag_ended || !drag_moved) {
                                     fprintf(stderr,
-                                            "smoke-layout: carousel overlay scrollbar failed (rest=%d/%d hov=%d/%d drag=%d/%d sx=%.1f->%.1f)\n",
-                                            rest_ok, found_rest_2px, hov_ok, found_hov_10px,
+                                            "smoke-layout: carousel overlay scrollbar failed (rest=%d/%d cardbot=%d hov=%d/%d drag=%d/%d sx=%.1f->%.1f)\n",
+                                            rest_ok, found_rest_2px, bot_card_ok, hov_ok, found_hov_10px,
                                             drag_started, drag_ended, sx_before, sx_after);
                                     sb_ok = false;
                                 }
@@ -5390,6 +5413,241 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     all_80 ? 1 : 0, ev_ok ? 1 : 0, null_ok ? 1 : 0);
             return false;
         }
+    }
+
+    /* 39. Verify R5 review repairs:
+     *   (a) Rejected extension rating rollback + overlapping clicks baseline + authoritative ratingEdit.path mismatch
+     *       + connection-scoped mirroring (Findings 1, 3, 4)
+     *   (b) Pathless bytes-only artwork update does NOT trigger global PNG cache invalidation (Finding 7)
+     *   (c) Escape cancels modal scrollbar drag and dismissed modals ignore subsequent motion (Finding 9) */
+    {
+        bool r5_ok = true;
+
+        /* (a) AF_UNIX loopback IPC check for REQ_RATE rollback, overlapping edits, path mismatch & conn scoping */
+        char rsock[108];
+        snprintf(rsock, sizeof(rsock), "/tmp/mzt-smoke-r5-%ld.sock", (long)getpid());
+        (void)unlink(rsock);
+        int rlfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        int rpfd = -1;
+        mzt_ipc *r5_ipc = NULL;
+        char rwire[8192];
+        if (rlfd >= 0) {
+            struct sockaddr_un addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sun_family = AF_UNIX;
+            cat_copy(addr.sun_path, sizeof(addr.sun_path), rsock);
+            if (bind(rlfd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(rlfd, 2) == 0) {
+                (void)fcntl(rlfd, F_SETFL, O_NONBLOCK);
+                r5_ipc = mzt_ipc_create();
+                if (r5_ipc != NULL && mzt_ipc_connect(r5_ipc, rsock)) {
+                    for (int tries = 0; tries < 20 && rpfd < 0; ++tries) {
+                        rpfd = accept(rlfd, NULL, NULL);
+                        if (rpfd < 0) SDL_Delay(2);
+                    }
+                    if (rpfd >= 0) (void)fcntl(rpfd, F_SETFL, O_NONBLOCK);
+                }
+            }
+        }
+        if (r5_ipc == NULL || rpfd < 0) {
+            fprintf(stderr, "smoke-layout: r5 loopback socket setup failed\n");
+            r5_ok = false;
+        } else {
+            (void)smoke_peer_drain(rpfd, r5_ipc, rwire, sizeof(rwire));
+            (void)smoke_peer_send_and_poll(rpfd, r5_ipc,
+                "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":false,\"store_generation\":\"r5\",\"incarnation\":1}");
+            (void)smoke_peer_send_and_poll(rpfd, r5_ipc, "{\"ok\":true,\"subscribed\":true}");
+            (void)smoke_peer_send_and_poll(rpfd, r5_ipc,
+                "{\"ok\":true,\"playback_status\":\"Playing\",\"track\":{\"title\":\"Song A\",\"path\":\"/music/a.flac\",\"effective_rating\":20}}");
+            (void)smoke_peer_send_and_poll(rpfd, r5_ipc, "{\"ok\":true,\"items\":[],\"total\":0}");
+            (void)smoke_peer_send_and_poll(rpfd, r5_ipc, "{\"ok\":true}");
+
+            mzt_ipc_state *rs = (mzt_ipc_state *)mzt_ipc_get_state(r5_ipc);
+            const char *ext_uri = "muzaiten-ext:ext.demo/trk-9";
+            snprintf(rs->ext_active_id, sizeof(rs->ext_active_id), "ext.demo");
+            snprintf(rs->ext_connection_id, sizeof(rs->ext_connection_id), "conn-a");
+            rs->ext_items = (mzt_ext_item *)calloc(1U, sizeof(mzt_ext_item));
+            rs->ext_item_count = 1U; rs->ext_item_cap = 1U;
+            snprintf(rs->ext_items[0].delivering_key, sizeof(rs->ext_items[0].delivering_key), "trk-9");
+            rs->ext_items[0].rating = 40;
+
+            rs->queue_items = (mzt_track *)calloc(4U, sizeof(mzt_track));
+            rs->queue_count = 4U; rs->queue_cap = 4U;
+            snprintf(rs->queue_items[0].path, sizeof(rs->queue_items[0].path), "%s", ext_uri);
+            snprintf(rs->queue_items[0].ext_connection_id, sizeof(rs->queue_items[0].ext_connection_id), "conn-a");
+            rs->queue_items[0].effective_rating = 40;
+            snprintf(rs->queue_items[1].path, sizeof(rs->queue_items[1].path), "%s", ext_uri);
+            snprintf(rs->queue_items[1].ext_connection_id, sizeof(rs->queue_items[1].ext_connection_id), "conn-b");
+            rs->queue_items[1].effective_rating = -1;
+            snprintf(rs->queue_items[2].path, sizeof(rs->queue_items[2].path), "/music/a.flac");
+            rs->queue_items[2].effective_rating = 20;
+            snprintf(rs->queue_items[3].path, sizeof(rs->queue_items[3].path), "/music/b.flac");
+            rs->queue_items[3].effective_rating = -1;
+
+            /* Overlapping clicks on conn-a (40 -> 80 -> 100): first fails (stays 100), second fails (restores 40!),
+             * and conn-b queue row MUST remain untouched (-1). */
+            (void)smoke_peer_drain(rpfd, r5_ipc, rwire, sizeof(rwire));
+            bool sent1 = mzt_ipc_rate_track_ex(r5_ipc, ext_uri, "conn-a", 80, false);
+            bool opt1_ok = sent1 && rs->ext_items[0].rating == 80 &&
+                           rs->queue_items[0].effective_rating == 80 &&
+                           rs->queue_items[1].effective_rating == -1;
+            bool sent2 = mzt_ipc_rate_track_ex(r5_ipc, ext_uri, "conn-a", 100, false);
+            bool opt2_ok = sent2 && rs->ext_items[0].rating == 100 &&
+                           rs->queue_items[0].effective_rating == 100 &&
+                           rs->queue_items[1].effective_rating == -1;
+            (void)smoke_peer_drain(rpfd, r5_ipc, rwire, sizeof(rwire));
+            bool wire_conn_ok = (strstr(rwire, "\"extension_connection_id\":\"conn-a\"") != NULL);
+            /* Fail req #1 -> newer req #2 is still in flight, so UI stays at 100 */
+            (void)smoke_peer_send_and_poll(rpfd, r5_ipc, "{\"ok\":false,\"error\":\"rejected 1\"}");
+            bool err1_keep_ok = (rs->ext_items[0].rating == 100 && rs->queue_items[0].effective_rating == 100);
+            /* Fail req #2 -> no more pending edits -> restores original baseline 40 (NOT 80!) */
+            (void)smoke_peer_send_and_poll(rpfd, r5_ipc, "{\"ok\":false,\"error\":\"rejected 2\"}");
+            bool err2_rb_ok = (rs->ext_items[0].rating == 40 && rs->queue_items[0].effective_rating == 40 &&
+                               rs->queue_items[1].effective_rating == -1);
+            /* Drain status + queue refreshes queued on final error (and restore our test queue items) */
+            (void)smoke_peer_drain(rpfd, r5_ipc, rwire, sizeof(rwire));
+            (void)smoke_peer_send_and_poll(rpfd, r5_ipc,
+                "{\"ok\":true,\"playback_status\":\"Playing\",\"track\":{\"title\":\"Song A\",\"path\":\"/music/a.flac\",\"effective_rating\":20}}");
+            (void)smoke_peer_drain(rpfd, r5_ipc, rwire, sizeof(rwire));
+            (void)smoke_peer_send_and_poll(rpfd, r5_ipc,
+                "{\"ok\":true,\"items\":["
+                "{\"path\":\"muzaiten-ext:ext.demo/trk-9\",\"extension_connection_id\":\"conn-a\",\"effective_rating\":40},"
+                "{\"path\":\"muzaiten-ext:ext.demo/trk-9\",\"extension_connection_id\":\"conn-b\",\"effective_rating\":null},"
+                "{\"path\":\"/music/a.flac\",\"effective_rating\":20},"
+                "{\"path\":\"/music/b.flac\",\"effective_rating\":null}"
+                "],\"total\":4}");
+
+            /* Authoritative ratingEdit.path mismatch rollback: send NULL path while client thinks current is a.flac (20),
+             * server actually rated b.flac to 90 -> a.flac restores 20, b.flac becomes 90! */
+            bool sent3 = mzt_ipc_rate_track_ex(r5_ipc, NULL, NULL, 90, false);
+            bool opt3_ok = sent3 && rs->current_rating == 90 && rs->queue_items[2].effective_rating == 90;
+            (void)smoke_peer_drain(rpfd, r5_ipc, rwire, sizeof(rwire));
+            (void)smoke_peer_send_and_poll(rpfd, r5_ipc,
+                "{\"ok\":true,\"status\":{\"playback_status\":\"Playing\",\"track\":{\"title\":\"Song B\",\"path\":\"/music/b.flac\",\"effective_rating\":90}},"
+                "\"ratingEdit\":{\"id\":\"e1\",\"recording\":\"recording_1\",\"path\":\"/music/b.flac\",\"value\":90}}");
+            bool mismatch_ok = (strcmp(rs->current_path, "/music/b.flac") == 0) &&
+                               (rs->current_rating == 90) &&
+                               (rs->queue_items[2].effective_rating == 20) &&
+                               (rs->queue_items[3].effective_rating == 90);
+
+            /* (b) Pathless bytes-only artwork update MUST NOT trigger global PNG cache invalidation */
+            char png_r5[PATH_MAX + 32];
+            char png_err[128] = "";
+            int r5pn = snprintf(png_r5, sizeof(png_r5), "%s.r5_art.png", save_path);
+            bool png_ok = (r5pn > 0 && (size_t)r5pn < sizeof(png_r5)) &&
+                          mzt_renderer_draw(rnd, &uf, true, false) &&
+                          mzt_renderer_save_png(rnd, png_r5, png_err, sizeof(png_err));
+            mzt_ui_post_draw_scrub(ui);
+            bool art_bytes_ok = false;
+            if (png_ok) {
+                mzt_icon_bank_set_sync_decode(&ui->icon_bank, false);
+                (void)mzt_icon_bank_resolve_png_file(&ui->icon_bank, rnd, ui->theme, png_r5, NULL, NULL, NULL);
+                double dl = mzt_now_ms() + 2000.0;
+                while (mzt_now_ms() < dl) {
+                    if (mzt_icon_bank_pump_decoded(&ui->icon_bank, rnd, 8)) break;
+                    SDL_Delay(2);
+                }
+                uint32_t loaded = mzt_icon_bank_resolve_png_file(&ui->icon_bank, rnd, ui->theme, png_r5, NULL, NULL, NULL);
+                ui->live_seen_art_inval_rev = rs->artwork_invalidation_rev;
+                /* Unrelated bytes-only artwork update (empty path, invalidated=false) */
+                (void)mzt_ipc_artwork_handle_update(r5_ipc, "unrelated-bytes-key", "", false);
+                uint64_t slot_b = rs->artwork_invalidation_rev % 64ULL;
+                bool non_global_flag = !rs->art_inval_is_global[slot_b] && rs->art_inval_ring[slot_b][0] == '\0';
+                mzt_ui_sync_live_ipc(ui, r5_ipc, mzt_now_ms());
+                uint32_t after_bytes = mzt_icon_bank_resolve_png_file(&ui->icon_bank, rnd, ui->theme, png_r5, NULL, NULL, NULL);
+                bool no_refresh_on_bytes = (after_bytes == loaded) && !mzt_icon_bank_has_pending(&ui->icon_bank);
+                /* True global invalidation (empty key, invalidated=true) DOES mark stale & queue re-decode */
+                (void)mzt_ipc_artwork_handle_update(r5_ipc, "", "", true);
+                uint64_t slot_g = rs->artwork_invalidation_rev % 64ULL;
+                bool global_flag = rs->art_inval_is_global[slot_g];
+                mzt_ui_sync_live_ipc(ui, r5_ipc, mzt_now_ms());
+                (void)mzt_icon_bank_resolve_png_file(&ui->icon_bank, rnd, ui->theme, png_r5, NULL, NULL, NULL);
+                bool global_refreshes = mzt_icon_bank_has_pending(&ui->icon_bank);
+                dl = mzt_now_ms() + 1000.0;
+                while (mzt_icon_bank_has_pending(&ui->icon_bank) && mzt_now_ms() < dl) {
+                    (void)mzt_icon_bank_pump_decoded(&ui->icon_bank, rnd, 8);
+                    SDL_Delay(2);
+                }
+                (void)remove(png_r5);
+                art_bytes_ok = (loaded >= (uint32_t)MZT_IMG_COVER_BASE) && non_global_flag &&
+                               no_refresh_on_bytes && global_flag && global_refreshes;
+            }
+
+            if (!opt1_ok || !opt2_ok || !wire_conn_ok || !err1_keep_ok || !err2_rb_ok ||
+                !opt3_ok || !mismatch_ok || !art_bytes_ok) {
+                fprintf(stderr,
+                        "smoke-layout: r5 rating/art checks failed (opt1=%d opt2=%d wconn=%d e1=%d e2=%d opt3=%d mis=%d art=%d)\n",
+                        opt1_ok, opt2_ok, wire_conn_ok, err1_keep_ok, err2_rb_ok,
+                        opt3_ok, mismatch_ok, art_bytes_ok);
+                r5_ok = false;
+            }
+        }
+        if (rpfd >= 0) close(rpfd);
+        if (rlfd >= 0) close(rlfd);
+        if (r5_ipc != NULL) mzt_ipc_destroy(r5_ipc);
+        (void)unlink(rsock);
+
+        /* (c) Escape cancels modal scrollbar drag & dismissed modals / released LMB ignore motion */
+        {
+            mzt_ipc *m_ipc = mzt_ipc_create();
+            mzt_ipc_state *ms = m_ipc != NULL ? (mzt_ipc_state *)mzt_ipc_get_state(m_ipc) : NULL;
+            if (m_ipc == NULL || ms == NULL) {
+                r5_ok = false;
+            } else {
+                ms->playlists_loaded = true;
+                ms->playlists = (mzt_playlist_info *)calloc(24U, sizeof(mzt_playlist_info));
+                ms->playlist_count = 24U;
+                ms->playlist_cap = 24U;
+                for (size_t i = 0U; i < 24U; ++i) {
+                    ms->playlists[i].id = (int64_t)(i + 1U);
+                    snprintf(ms->playlists[i].name, sizeof(ms->playlists[i].name), "Playlist %zu", i + 1U);
+                }
+                ui->active_modal = MZT_MODAL_ADD_TO_PLAYLIST;
+                ui->add_pl_scroll_y = 0.0;
+                (void)mzt_ui_build_frame(ui, width, height, ms, rnd, &uf);
+                mzt_sb_rect hr = {0};
+                bool has_hr = mzt_overlay_sb_handle_rect(ui->add_pl_sb.last_vp, ui->add_pl_scroll_y,
+                                                         ui->add_pl_sb.last_max_scroll,
+                                                         ui->add_pl_sb.last_page_h, &hr);
+                float hx = hr.x + hr.w * 0.5f;
+                float hy = hr.y + hr.h * 0.5f;
+                send_mouse_btn_ev(ui, m_ipc, true, SDL_BUTTON_LEFT, hx, hy, 1U);
+                bool started = has_hr && ui->add_pl_sb.dragging;
+                /* Escape closes modal AND cancels scrollbar drag */
+                send_key_ev(ui, m_ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+                bool esc_cancelled = (ui->active_modal == MZT_MODAL_NONE) && !ui->add_pl_sb.dragging;
+                double sy_after_esc = ui->add_pl_scroll_y;
+                send_mouse_move_ev(ui, m_ipc, hx, hy + 80.0f, SDL_BUTTON_LMASK);
+                bool no_scroll_after_esc = (fabs(ui->add_pl_scroll_y - sy_after_esc) < 0.01);
+
+                /* Even if a stale dragging bit is set while modal is closed, motion clears it without scrolling */
+                ui->diff_modal_scroll_y = 0.0;
+                ui->diff_modal_sb.last_max_scroll = 200.0;
+                ui->diff_modal_sb.last_vp = ui->add_pl_sb.last_vp;
+                ui->diff_modal_sb.last_page_h = 120.0;
+                ui->diff_modal_sb.dragging = true;
+                send_mouse_move_ev(ui, m_ipc, hx, hy + 90.0f, SDL_BUTTON_LMASK);
+                bool stale_cleared = !ui->diff_modal_sb.dragging && (fabs(ui->diff_modal_scroll_y) < 0.01);
+
+                /* Motion with LMB released cancels an active modal drag without scrolling */
+                ui->active_modal = MZT_MODAL_ADD_TO_PLAYLIST;
+                ui->add_pl_scroll_y = 0.0;
+                (void)mzt_ui_build_frame(ui, width, height, ms, rnd, &uf);
+                send_mouse_btn_ev(ui, m_ipc, true, SDL_BUTTON_LEFT, hx, hy, 1U);
+                bool started2 = ui->add_pl_sb.dragging;
+                send_mouse_move_ev(ui, m_ipc, hx, hy + 80.0f, 0U);
+                bool lmb_gate_ok = started2 && !ui->add_pl_sb.dragging && (fabs(ui->add_pl_scroll_y) < 0.01);
+                mzt_close_all_popups(ui);
+                mzt_ipc_destroy(m_ipc);
+
+                if (!started || !esc_cancelled || !no_scroll_after_esc || !stale_cleared || !lmb_gate_ok) {
+                    fprintf(stderr,
+                            "smoke-layout: modal sb drag cancel failed (st=%d esc=%d noscr=%d stale=%d lmb=%d)\n",
+                            started, esc_cancelled, no_scroll_after_esc, stale_cleared, lmb_gate_ok);
+                    r5_ok = false;
+                }
+            }
+        }
+        if (!r5_ok) return false;
     }
 
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"

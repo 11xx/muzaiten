@@ -666,6 +666,7 @@ typedef struct mzt_ipc_state {
     uint64_t artwork_invalidation_rev;
     char last_invalidated_art_path[PATH_MAX];
     char art_inval_ring[64][PATH_MAX];
+    bool art_inval_is_global[64];
     uint64_t playlists_push_rev;
     uint64_t scrobble_push_rev;
     uint64_t extensions_push_rev;
@@ -706,6 +707,7 @@ typedef struct mzt_ipc_state {
     int current_rating; /* -1 = unset, 0..100 */
     char current_preference[16];
     char current_ext_id[96];
+    char current_ext_connection_id[128];
     bool current_is_personal;
     char current_occurrence_id[128];
     char current_artwork_key[96];
@@ -1274,10 +1276,16 @@ bool mzt_ipc_playback_resume_apply(mzt_ipc *c, const char *action);
 
 /* Ratings, Preference & Radio v2 */
 bool mzt_ipc_rate_track(mzt_ipc *c, const char *path, int rating0to100, bool clear);
+bool mzt_ipc_rate_track_ex(mzt_ipc *c, const char *path, const char *conn_id,
+                           int rating0to100, bool clear);
 void mzt_ipc_apply_track_rating(mzt_ipc *c, const char *path, const char *ext_id,
                                 const char *item_id, int rating0to100);
+void mzt_ipc_apply_track_rating_ex(mzt_ipc *c, const char *path, const char *ext_id,
+                                   const char *item_id, const char *conn_id, int rating0to100);
 bool mzt_ipc_ingest_json_line(mzt_ipc *c, const char *json_line);
 bool mzt_ipc_prefer_track(mzt_ipc *c, const char *path, const char *preference);
+bool mzt_ipc_prefer_track_ex(mzt_ipc *c, const char *path, const char *conn_id,
+                             const char *preference);
 bool mzt_ipc_rate_album(mzt_ipc *c, const char *album_artist, const char *album_title,
                         int rating0to100, bool clear);
 bool mzt_ipc_radio_status(mzt_ipc *c);

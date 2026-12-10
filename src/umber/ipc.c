@@ -943,9 +943,53 @@ static bool parse_ext_media_uri(const char *path, char *out_ext_id, size_t ext_c
     return true;
 }
 
+static bool conn_id_matches(const char *row_conn_id, const char *target_conn_id) {
+    if (target_conn_id == NULL || target_conn_id[0] == '\0') return true;
+    if (row_conn_id == NULL || row_conn_id[0] == '\0') return true;
+    return strcmp(row_conn_id, target_conn_id) == 0;
+}
+
+static bool same_rate_target(const char *path_a, const char *conn_a,
+                             const char *path_b, const char *conn_b) {
+    const char *pa = path_a != NULL ? path_a : "";
+    const char *pb = path_b != NULL ? path_b : "";
+    const char *ca = conn_a != NULL ? conn_a : "";
+    const char *cb = conn_b != NULL ? conn_b : "";
+    return strcmp(pa, pb) == 0 && strcmp(ca, cb) == 0;
+}
+
+static bool find_pending_rate_baseline(const mzt_ipc *c, const char *path,
+                                       const char *conn_id, int *out_prev) {
+    if (c == NULL) return false;
+    for (size_t i = 0U; i < c->pending_count; ++i) {
+        const pending_req *p = &c->pending[i];
+        if (p->kind == REQ_RATE && same_rate_target(p->aux_key, p->aux_str, path, conn_id)) {
+            if (out_prev != NULL) *out_prev = (int)p->aux_id;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool has_pending_rate_for_target(const mzt_ipc *c, const char *path, const char *conn_id) {
+    return find_pending_rate_baseline(c, path, conn_id, NULL);
+}
+
+static void update_pending_rate_baselines(mzt_ipc *c, const char *path, const char *conn_id, int confirmed_val) {
+    if (c == NULL) return;
+    for (size_t i = 0U; i < c->pending_count; ++i) {
+        pending_req *p = &c->pending[i];
+        if (p->kind == REQ_RATE && same_rate_target(p->aux_key, p->aux_str, path, conn_id)) {
+            p->aux_id = (int64_t)confirmed_val;
+        }
+    }
+}
+
 static bool track_matches_rating_target(const mzt_track *tr, const char *match_path,
-                                        const char *ext_id, const char *item_id) {
+                                        const char *ext_id, const char *item_id,
+                                        const char *conn_id) {
     if (tr == NULL) return false;
+    if (!conn_id_matches(tr->ext_connection_id, conn_id)) return false;
     if (match_path != NULL && match_path[0] != '\0' && tr->path[0] != '\0' &&
         strcmp(tr->path, match_path) == 0) {
         return true;
@@ -964,7 +1008,7 @@ static bool track_matches_rating_target(const mzt_track *tr, const char *match_p
 
 static void apply_track_rating_everywhere(mzt_ipc_state *s, const char *path,
                                           const char *ext_id, const char *item_id,
-                                          int rating0to100) {
+                                          const char *conn_id, int rating0to100) {
     if (s == NULL) return;
     int eff = (rating0to100 >= 0 && rating0to100 <= 100) ? rating0to100 : -1;
     bool has_user = (eff >= 0);
@@ -983,75 +1027,79 @@ static void apply_track_rating_everywhere(mzt_ipc_state *s, const char *path,
         }
     }
 
-    if (path == NULL || path[0] == '\0' ||
-        (s->current_path[0] != '\0' && match_path != NULL && strcmp(s->current_path, match_path) == 0)) {
-        s->current_rating = eff;
-    } else if (item_id != NULL && item_id[0] != '\0' && s->current_path[0] != '\0') {
-        char ce[96], ci[256];
-        if (parse_ext_media_uri(s->current_path, ce, sizeof(ce), ci, sizeof(ci)) &&
-            (ext_id == NULL || ext_id[0] == '\0' || strcmp(ce, ext_id) == 0) &&
-            strcmp(ci, item_id) == 0) {
+    if (conn_id_matches(s->current_ext_connection_id, conn_id)) {
+        if (path == NULL || path[0] == '\0' ||
+            (s->current_path[0] != '\0' && match_path != NULL && strcmp(s->current_path, match_path) == 0)) {
             s->current_rating = eff;
+        } else if (item_id != NULL && item_id[0] != '\0' && s->current_path[0] != '\0') {
+            char ce[96], ci[256];
+            if (parse_ext_media_uri(s->current_path, ce, sizeof(ce), ci, sizeof(ci)) &&
+                (ext_id == NULL || ext_id[0] == '\0' || strcmp(ce, ext_id) == 0) &&
+                strcmp(ci, item_id) == 0) {
+                s->current_rating = eff;
+            }
         }
     }
 
     for (size_t i = 0U; i < s->queue_count; ++i) {
-        if (track_matches_rating_target(&s->queue_items[i], match_path, ext_id, item_id)) {
+        if (track_matches_rating_target(&s->queue_items[i], match_path, ext_id, item_id, conn_id)) {
             s->queue_items[i].effective_rating = eff;
             s->queue_items[i].has_user_rating = has_user;
         }
     }
     for (size_t i = 0U; i < s->lib_track_count; ++i) {
-        if (track_matches_rating_target(&s->lib_tracks[i], match_path, ext_id, item_id)) {
+        if (track_matches_rating_target(&s->lib_tracks[i], match_path, ext_id, item_id, conn_id)) {
             s->lib_tracks[i].effective_rating = eff;
             s->lib_tracks[i].has_user_rating = has_user;
         }
     }
     for (size_t i = 0U; i < s->playlist_track_count; ++i) {
-        if (track_matches_rating_target(&s->playlist_tracks[i].track, match_path, ext_id, item_id)) {
+        if (track_matches_rating_target(&s->playlist_tracks[i].track, match_path, ext_id, item_id, conn_id)) {
             s->playlist_tracks[i].track.effective_rating = eff;
             s->playlist_tracks[i].track.has_user_rating = has_user;
         }
     }
     for (size_t i = 0U; i < s->snapshot_track_count; ++i) {
-        if (track_matches_rating_target(&s->snapshot_tracks[i], match_path, ext_id, item_id)) {
+        if (track_matches_rating_target(&s->snapshot_tracks[i], match_path, ext_id, item_id, conn_id)) {
             s->snapshot_tracks[i].effective_rating = eff;
             s->snapshot_tracks[i].has_user_rating = has_user;
         }
     }
     for (size_t i = 0U; i < s->search_count; ++i) {
-        if (track_matches_rating_target(&s->search_items[i], match_path, ext_id, item_id)) {
+        if (track_matches_rating_target(&s->search_items[i], match_path, ext_id, item_id, conn_id)) {
             s->search_items[i].effective_rating = eff;
             s->search_items[i].has_user_rating = has_user;
         }
     }
     for (size_t i = 0U; i < s->search_hit_count; ++i) {
-        if (track_matches_rating_target(&s->search_hits[i].track, match_path, ext_id, item_id)) {
+        if (track_matches_rating_target(&s->search_hits[i].track, match_path, ext_id, item_id, conn_id)) {
             s->search_hits[i].track.effective_rating = eff;
             s->search_hits[i].track.has_user_rating = has_user;
         }
     }
     for (size_t i = 0U; i < s->files_track_count; ++i) {
-        if (track_matches_rating_target(&s->files_tracks[i], match_path, ext_id, item_id)) {
+        if (track_matches_rating_target(&s->files_tracks[i], match_path, ext_id, item_id, conn_id)) {
             s->files_tracks[i].effective_rating = eff;
             s->files_tracks[i].has_user_rating = has_user;
         }
     }
     for (size_t i = 0U; i < s->history_count; ++i) {
-        if (track_matches_rating_target(&s->history_rows[i].track, match_path, ext_id, item_id)) {
+        if (track_matches_rating_target(&s->history_rows[i].track, match_path, ext_id, item_id, conn_id)) {
             s->history_rows[i].track.effective_rating = eff;
             s->history_rows[i].track.has_user_rating = has_user;
         }
     }
     if (s->track_details.loaded &&
+        conn_id_matches(s->track_details.track.ext_connection_id, conn_id) &&
         ((match_path != NULL && match_path[0] != '\0' && strcmp(s->track_details.path, match_path) == 0) ||
-         track_matches_rating_target(&s->track_details.track, match_path, ext_id, item_id))) {
+         track_matches_rating_target(&s->track_details.track, match_path, ext_id, item_id, conn_id))) {
         s->track_details.effective_rating = eff;
         s->track_details.has_user_rating = has_user;
         s->track_details.track.effective_rating = eff;
         s->track_details.track.has_user_rating = has_user;
     }
     if (item_id != NULL && item_id[0] != '\0' &&
+        conn_id_matches(s->ext_connection_id, conn_id) &&
         (ext_id == NULL || ext_id[0] == '\0' || s->ext_active_id[0] == '\0' ||
          strcmp(s->ext_active_id, ext_id) == 0)) {
         for (size_t i = 0U; i < s->ext_item_count; ++i) {
@@ -1072,11 +1120,12 @@ static void apply_track_rating_everywhere(mzt_ipc_state *s, const char *path,
     s->state_version++;
 }
 
-static int lookup_cached_track_rating(const mzt_ipc_state *s, const char *path) {
+static int lookup_cached_track_rating(const mzt_ipc_state *s, const char *path, const char *conn_id) {
     if (s == NULL) return -1;
     const char *match_path = (path != NULL && path[0] != '\0') ? path : s->current_path;
-    if (path == NULL || path[0] == '\0' ||
-        (s->current_path[0] != '\0' && match_path != NULL && strcmp(s->current_path, match_path) == 0)) {
+    if (conn_id_matches(s->current_ext_connection_id, conn_id) &&
+        (path == NULL || path[0] == '\0' ||
+         (s->current_path[0] != '\0' && match_path != NULL && strcmp(s->current_path, match_path) == 0))) {
         return s->current_rating;
     }
     char pe[96], pi[256];
@@ -1087,36 +1136,46 @@ static int lookup_cached_track_rating(const mzt_ipc_state *s, const char *path) 
         item_id = pi;
     }
     for (size_t i = 0U; i < s->queue_count; ++i) {
-        if (track_matches_rating_target(&s->queue_items[i], match_path, ext_id, item_id)) {
+        if (track_matches_rating_target(&s->queue_items[i], match_path, ext_id, item_id, conn_id)) {
             return s->queue_items[i].effective_rating;
         }
     }
     for (size_t i = 0U; i < s->lib_track_count; ++i) {
-        if (track_matches_rating_target(&s->lib_tracks[i], match_path, ext_id, item_id)) {
+        if (track_matches_rating_target(&s->lib_tracks[i], match_path, ext_id, item_id, conn_id)) {
             return s->lib_tracks[i].effective_rating;
         }
     }
     for (size_t i = 0U; i < s->playlist_track_count; ++i) {
-        if (track_matches_rating_target(&s->playlist_tracks[i].track, match_path, ext_id, item_id)) {
+        if (track_matches_rating_target(&s->playlist_tracks[i].track, match_path, ext_id, item_id, conn_id)) {
             return s->playlist_tracks[i].track.effective_rating;
         }
     }
     for (size_t i = 0U; i < s->search_hit_count; ++i) {
-        if (track_matches_rating_target(&s->search_hits[i].track, match_path, ext_id, item_id)) {
+        if (track_matches_rating_target(&s->search_hits[i].track, match_path, ext_id, item_id, conn_id)) {
             return s->search_hits[i].track.effective_rating;
         }
     }
     for (size_t i = 0U; i < s->history_count; ++i) {
-        if (track_matches_rating_target(&s->history_rows[i].track, match_path, ext_id, item_id)) {
+        if (track_matches_rating_target(&s->history_rows[i].track, match_path, ext_id, item_id, conn_id)) {
             return s->history_rows[i].track.effective_rating;
         }
     }
-    if (item_id != NULL && item_id[0] != '\0') {
+    if (item_id != NULL && item_id[0] != '\0' &&
+        conn_id_matches(s->ext_connection_id, conn_id) &&
+        (ext_id == NULL || ext_id[0] == '\0' || s->ext_active_id[0] == '\0' ||
+         strcmp(s->ext_active_id, ext_id) == 0)) {
         for (size_t i = 0U; i < s->ext_item_count; ++i) {
             const mzt_ext_item *it = &s->ext_items[i];
             if ((it->delivering_key[0] != '\0' && strcmp(it->delivering_key, item_id) == 0) ||
                 (it->key[0] != '\0' && strcmp(it->key, item_id) == 0)) {
                 return it->rating;
+            }
+        }
+        if (s->ext_has_detail_root) {
+            const mzt_ext_item *rt = &s->ext_detail_root;
+            if ((rt->delivering_key[0] != '\0' && strcmp(rt->delivering_key, item_id) == 0) ||
+                (rt->key[0] != '\0' && strcmp(rt->key, item_id) == 0)) {
+                return rt->rating;
             }
         }
     }
@@ -1632,6 +1691,10 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
         if (eid == NULL || eid[0] == '\0') eid = mzt_json_str(mzt_json_get(tr, "extension_id"), NULL);
         if (eid != NULL) copy_str(s->current_ext_id, sizeof(s->current_ext_id), eid);
         else if (track_changed) s->current_ext_id[0] = '\0';
+
+        const char *ecid = mzt_json_str(mzt_json_get(tr, "extension_connection_id"), NULL);
+        if (ecid != NULL) copy_str(s->current_ext_connection_id, sizeof(s->current_ext_connection_id), ecid);
+        else if (track_changed) s->current_ext_connection_id[0] = '\0';
 
         const mzt_json *j_pers = mzt_json_get(tr, "personal");
         if (j_pers == NULL) j_pers = mzt_json_get(tr, "is_personal");
@@ -2297,7 +2360,11 @@ bool mzt_ipc_artwork_handle_update(mzt_ipc *c, const char *cache_key, const char
         s->current_artwork_path[0] = '\0';
         s->last_invalidated_art_path[0] = '\0';
         s->artwork_invalidation_rev++;
-        s->art_inval_ring[s->artwork_invalidation_rev % 64ULL][0] = '\0';
+        {
+            uint64_t slot = s->artwork_invalidation_rev % 64ULL;
+            s->art_inval_ring[slot][0] = '\0';
+            s->art_inval_is_global[slot] = true;
+        }
         s->artwork_push_rev++;
         s->state_version++;
         return matched_any;
@@ -2370,8 +2437,11 @@ bool mzt_ipc_artwork_handle_update(mzt_ipc *c, const char *cache_key, const char
 
     copy_str(s->last_invalidated_art_path, sizeof(s->last_invalidated_art_path), inval_path);
     s->artwork_invalidation_rev++;
-    copy_str(s->art_inval_ring[s->artwork_invalidation_rev % 64ULL],
-             sizeof(s->art_inval_ring[0]), inval_path);
+    {
+        uint64_t slot = s->artwork_invalidation_rev % 64ULL;
+        copy_str(s->art_inval_ring[slot], sizeof(s->art_inval_ring[0]), inval_path);
+        s->art_inval_is_global[slot] = false;
+    }
     s->artwork_push_rev++;
     s->state_version++;
     return matched_any;
@@ -4845,7 +4915,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                     const char *rpath = mzt_json_str(mzt_json_get(msg, "path"), NULL);
                     if (rpath != NULL && rpath[0] != '\0' && mzt_json_get(msg, "effective_rating") != NULL) {
                         int rval = parse_optional_rating(msg, "effective_rating");
-                        apply_track_rating_everywhere(s, rpath, NULL, NULL, rval);
+                        const char *rconn = mzt_json_str(mzt_json_get(msg, "extension_connection_id"), NULL);
+                        apply_track_rating_everywhere(s, rpath, NULL, NULL, rconn, rval);
                     }
                 }
             } else if (strcmp(domain, "search") == 0) {
@@ -5028,14 +5099,17 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             s->diff_loading = false;
             s->diff_loaded = true;
         } else if (pr.kind == REQ_RATE) {
-            if (pr.aux_key[0] != '\0' || pr.aux_id >= -1) {
-                apply_track_rating_everywhere(s, pr.aux_key[0] != '\0' ? pr.aux_key : NULL,
-                                              NULL, NULL, (int)pr.aux_id);
-            }
-            if (c->st.conn == MZT_CONN_CONNECTED) {
-                (void)mzt_ipc_fetch_status(c);
-                c->queue_refresh_needed = true;
-                s->library_push_rev++;
+            const char *t_path = pr.aux_key[0] != '\0' ? pr.aux_key : NULL;
+            const char *t_conn = pr.aux_str[0] != '\0' ? pr.aux_str : NULL;
+            if (!has_pending_rate_for_target(c, pr.aux_key, pr.aux_str)) {
+                if (pr.aux_key[0] != '\0' || pr.aux_id >= -1) {
+                    apply_track_rating_everywhere(s, t_path, NULL, NULL, t_conn, (int)pr.aux_id);
+                }
+                if (c->st.conn == MZT_CONN_CONNECTED) {
+                    (void)mzt_ipc_fetch_status(c);
+                    c->queue_refresh_needed = true;
+                    s->library_push_rev++;
+                }
             }
         } else if (pr.kind == REQ_TRACK_DETAILS) {
             mzt_track_details *d = &s->track_details;
@@ -5248,8 +5322,32 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         const mzt_json *re = mzt_json_get(msg, "ratingEdit");
         if (re != NULL && re->type == MZT_JSON_OBJECT && mzt_json_get(re, "value") != NULL) {
             int val = parse_optional_rating(re, "value");
-            apply_track_rating_everywhere(s, pr.aux_key[0] != '\0' ? pr.aux_key : NULL,
-                                          NULL, NULL, val);
+            const char *auth_path = mzt_json_str(mzt_json_get(re, "path"), NULL);
+            const char *auth_conn = mzt_json_str(mzt_json_get(re, "extension_connection_id"), NULL);
+            bool target_mismatch = false;
+            if (auth_path != NULL && auth_path[0] != '\0' && pr.aux_key[0] != '\0' &&
+                strcmp(auth_path, pr.aux_key) != 0) {
+                target_mismatch = true;
+            } else if (auth_conn != NULL && auth_conn[0] != '\0' && pr.aux_str[0] != '\0' &&
+                       strcmp(auth_conn, pr.aux_str) != 0) {
+                target_mismatch = true;
+            }
+            if (target_mismatch && !has_pending_rate_for_target(c, pr.aux_key, pr.aux_str)) {
+                apply_track_rating_everywhere(s, pr.aux_key[0] != '\0' ? pr.aux_key : NULL,
+                                              NULL, NULL,
+                                              pr.aux_str[0] != '\0' ? pr.aux_str : NULL,
+                                              (int)pr.aux_id);
+            }
+            const char *eff_path = (auth_path != NULL && auth_path[0] != '\0')
+                ? auth_path
+                : (pr.aux_key[0] != '\0' ? pr.aux_key : NULL);
+            const char *eff_conn = (auth_conn != NULL && auth_conn[0] != '\0')
+                ? auth_conn
+                : (target_mismatch ? NULL : (pr.aux_str[0] != '\0' ? pr.aux_str : NULL));
+            update_pending_rate_baselines(c, eff_path, eff_conn, val);
+            if (!has_pending_rate_for_target(c, eff_path, eff_conn)) {
+                apply_track_rating_everywhere(s, eff_path, NULL, NULL, eff_conn, val);
+            }
         }
         break;
     }
@@ -7882,10 +7980,15 @@ bool mzt_ipc_scrobblers_set_offline(mzt_ipc *c, bool offline) {
     return send_simple_action(c, "scrobblers-set-offline", args, REQ_SCROBBLERS_STATUS);
 }
 
+void mzt_ipc_apply_track_rating_ex(mzt_ipc *c, const char *path, const char *ext_id,
+                                   const char *item_id, const char *conn_id, int rating0to100) {
+    if (c == NULL) return;
+    apply_track_rating_everywhere(&c->st, path, ext_id, item_id, conn_id, rating0to100);
+}
+
 void mzt_ipc_apply_track_rating(mzt_ipc *c, const char *path, const char *ext_id,
                                 const char *item_id, int rating0to100) {
-    if (c == NULL) return;
-    apply_track_rating_everywhere(&c->st, path, ext_id, item_id, rating0to100);
+    mzt_ipc_apply_track_rating_ex(c, path, ext_id, item_id, NULL, rating0to100);
 }
 
 bool mzt_ipc_ingest_json_line(mzt_ipc *c, const char *json_line) {
@@ -7898,61 +8001,108 @@ bool mzt_ipc_ingest_json_line(mzt_ipc *c, const char *json_line) {
     return ok;
 }
 
-bool mzt_ipc_rate_track(mzt_ipc *c, const char *path, int rating0to100, bool clear) {
+bool mzt_ipc_rate_track_ex(mzt_ipc *c, const char *path, const char *conn_id,
+                           int rating0to100, bool clear) {
     if (c == NULL) return false;
     if (rating0to100 < 0) rating0to100 = 0;
     if (rating0to100 > 100) rating0to100 = 100;
     const char *target_path = (path != NULL && path[0] != '\0') ? path : c->st.current_path;
-    int prev_rating = lookup_cached_track_rating(&c->st, target_path);
-    apply_track_rating_everywhere(&c->st, target_path, NULL, NULL, clear ? -1 : rating0to100);
+    const char *target_conn = (conn_id != NULL && conn_id[0] != '\0')
+        ? conn_id
+        : ((path == NULL || path[0] == '\0') ? c->st.current_ext_connection_id : "");
+    int prev_rating = -1;
+    if (!find_pending_rate_baseline(c, target_path, target_conn, &prev_rating)) {
+        prev_rating = lookup_cached_track_rating(&c->st, target_path, target_conn);
+    }
+    apply_track_rating_everywhere(&c->st, target_path, NULL, NULL,
+                                  target_conn[0] != '\0' ? target_conn : NULL,
+                                  clear ? -1 : rating0to100);
     if (c->st.conn != MZT_CONN_CONNECTED) return true;
 
-    char args[1200];
-    if (path != NULL && path[0] != '\0') {
-        char qp[1024];
-        if (mzt_json_quote(path, qp, sizeof(qp)) == 0U) return false;
-        if (clear) {
-            snprintf(args, sizeof(args), "{\"path\":%s,\"clear\":true}", qp);
-        } else {
-            snprintf(args, sizeof(args), "{\"path\":%s,\"rating\":%d}", qp, rating0to100);
-        }
-    } else if (clear) {
-        copy_str(args, sizeof(args), "{\"clear\":true}");
-    } else {
-        snprintf(args, sizeof(args), "{\"rating\":%d}", rating0to100);
-    }
     uint64_t cid = ++c->next_command_id;
-    char buf[2048];
-    int n = snprintf(buf, sizeof(buf),
-                     "{\"command\":\"rate\",\"actor_id\":\"" MZT_CLIENT_ID
-                     "\",\"command_id\":%llu,\"args\":%s}",
-                     (unsigned long long)cid, args);
-    if (n < 0 || (size_t)n >= sizeof(buf)) {
-        return send_dynamic_action(c, "rate", args, REQ_RATE);
+    mzt_jbuf jb;
+    memset(&jb, 0, sizeof(jb));
+    char hdr[160];
+    snprintf(hdr, sizeof(hdr),
+             "{\"command\":\"rate\",\"actor_id\":\"" MZT_CLIENT_ID
+             "\",\"command_id\":%llu,\"args\":{",
+             (unsigned long long)cid);
+    jbuf_append_raw(&jb, hdr);
+    bool first = true;
+    if (path != NULL && path[0] != '\0') {
+        jbuf_append_raw(&jb, "\"path\":");
+        jbuf_append_quoted(&jb, path);
+        first = false;
     }
-    return send_json_line_full(c, buf, REQ_RATE, 0, 0, (int64_t)prev_rating, target_path, NULL);
+    if (conn_id != NULL && conn_id[0] != '\0') {
+        if (!first) jbuf_append_raw(&jb, ",");
+        jbuf_append_raw(&jb, "\"extension_connection_id\":");
+        jbuf_append_quoted(&jb, conn_id);
+        first = false;
+    }
+    if (!first) jbuf_append_raw(&jb, ",");
+    if (clear) {
+        jbuf_append_raw(&jb, "\"clear\":true}}");
+    } else {
+        char rbuf[48];
+        snprintf(rbuf, sizeof(rbuf), "\"rating\":%d}}", rating0to100);
+        jbuf_append_raw(&jb, rbuf);
+    }
+    if (jb.failed || jb.data == NULL) {
+        jbuf_free(&jb);
+        return false;
+    }
+    bool ok = send_json_line_full(c, jb.data, REQ_RATE, 0, 0, (int64_t)prev_rating,
+                                  target_path, target_conn[0] != '\0' ? target_conn : NULL);
+    jbuf_free(&jb);
+    return ok;
 }
 
-bool mzt_ipc_prefer_track(mzt_ipc *c, const char *path, const char *preference) {
+bool mzt_ipc_rate_track(mzt_ipc *c, const char *path, int rating0to100, bool clear) {
+    return mzt_ipc_rate_track_ex(c, path, NULL, rating0to100, clear);
+}
+
+bool mzt_ipc_prefer_track_ex(mzt_ipc *c, const char *path, const char *conn_id,
+                             const char *preference) {
     if (c == NULL || preference == NULL || preference[0] == '\0') return false;
-    if (path == NULL || path[0] == '\0' || strcmp(path, c->st.current_path) == 0) {
+    if (conn_id_matches(c->st.current_ext_connection_id, conn_id) &&
+        (path == NULL || path[0] == '\0' || strcmp(path, c->st.current_path) == 0)) {
         copy_str(c->st.current_preference, sizeof(c->st.current_preference),
                  strcmp(preference, "clear") == 0 ? "" : preference);
         c->st.state_version++;
     }
     if (c->st.conn != MZT_CONN_CONNECTED) return true;
 
-    char qpref[64];
-    if (mzt_json_quote(preference, qpref, sizeof(qpref)) == 0U) return false;
-    char args[1200];
+    mzt_jbuf jb;
+    memset(&jb, 0, sizeof(jb));
+    jbuf_append_raw(&jb, "{");
+    bool first = true;
     if (path != NULL && path[0] != '\0') {
-        char qp[1024];
-        if (mzt_json_quote(path, qp, sizeof(qp)) == 0U) return false;
-        snprintf(args, sizeof(args), "{\"path\":%s,\"preference\":%s}", qp, qpref);
-    } else {
-        snprintf(args, sizeof(args), "{\"preference\":%s}", qpref);
+        jbuf_append_raw(&jb, "\"path\":");
+        jbuf_append_quoted(&jb, path);
+        first = false;
     }
-    return send_simple_action(c, "prefer", args, REQ_ACTION);
+    if (conn_id != NULL && conn_id[0] != '\0') {
+        if (!first) jbuf_append_raw(&jb, ",");
+        jbuf_append_raw(&jb, "\"extension_connection_id\":");
+        jbuf_append_quoted(&jb, conn_id);
+        first = false;
+    }
+    if (!first) jbuf_append_raw(&jb, ",");
+    jbuf_append_raw(&jb, "\"preference\":");
+    jbuf_append_quoted(&jb, preference);
+    jbuf_append_raw(&jb, "}");
+    if (jb.failed || jb.data == NULL) {
+        jbuf_free(&jb);
+        return false;
+    }
+    bool ok = send_dynamic_action(c, "prefer", jb.data, REQ_ACTION);
+    jbuf_free(&jb);
+    return ok;
+}
+
+bool mzt_ipc_prefer_track(mzt_ipc *c, const char *path, const char *preference) {
+    return mzt_ipc_prefer_track_ex(c, path, NULL, preference);
 }
 
 bool mzt_ipc_rate_album(mzt_ipc *c, const char *album_artist, const char *album_title,

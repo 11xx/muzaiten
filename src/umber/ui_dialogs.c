@@ -509,6 +509,7 @@ void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     ui->dlg.notice_is_error = false;
     dlg_hits_clear(&ui->dlg);
     mzt_smooth_cancel(&ui->dlg.smooth);
+    mzt_ui_cancel_modal_sb_drags(ui);
     mzt_sync_text_input_mode(ui, win);
 }
 
@@ -2586,8 +2587,16 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         if (half_steps < 1) half_steps = 1;
         if (half_steps > 10) half_steps = 10;
         int rating = half_steps * 10;
-        const char *tp = d->props_path[0] ? d->props_path : (st != NULL ? st->current_path : NULL);
-        if (ipc != NULL) (void)mzt_ipc_rate_track(ipc, tp, rating, false);
+        const char *tp = d->props_path[0] ? d->props_path : (st != NULL && st->current_path[0] ? st->current_path : NULL);
+        const char *cid = NULL;
+        if (st != NULL) {
+            if (st->track_details.loaded && st->track_details.track.ext_connection_id[0] != '\0') {
+                cid = st->track_details.track.ext_connection_id;
+            } else if (tp != NULL && strcmp(tp, st->current_path) == 0 && st->current_ext_connection_id[0] != '\0') {
+                cid = st->current_ext_connection_id;
+            }
+        }
+        if (ipc != NULL) (void)mzt_ipc_rate_track_ex(ipc, tp, cid, rating, false);
         if (st != NULL && st->track_details.loaded && st->track_details.track.title[0] != '\0') {
             cat_set_rating(&ui->catalog, st->track_details.track.title, rating);
         }
@@ -2595,8 +2604,16 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     }
     case DACT_PROPS_STAR_CLEAR: {
-        const char *tp = d->props_path[0] ? d->props_path : (st != NULL ? st->current_path : NULL);
-        if (ipc != NULL) (void)mzt_ipc_rate_track(ipc, tp, 0, true);
+        const char *tp = d->props_path[0] ? d->props_path : (st != NULL && st->current_path[0] ? st->current_path : NULL);
+        const char *cid = NULL;
+        if (st != NULL) {
+            if (st->track_details.loaded && st->track_details.track.ext_connection_id[0] != '\0') {
+                cid = st->track_details.track.ext_connection_id;
+            } else if (tp != NULL && strcmp(tp, st->current_path) == 0 && st->current_ext_connection_id[0] != '\0') {
+                cid = st->current_ext_connection_id;
+            }
+        }
+        if (ipc != NULL) (void)mzt_ipc_rate_track_ex(ipc, tp, cid, 0, true);
         if (ipc != NULL && tp != NULL && tp[0] != '\0') (void)mzt_ipc_fetch_track_details(ipc, tp);
         return true;
     }
@@ -2604,11 +2621,19 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_PROPS_FLAG_NEVER_RADIO:
     case DACT_PROPS_FLAG_FAVORITE:
     case DACT_PROPS_FLAG_NO_LEARN: {
-        const char *tp = d->props_path[0] ? d->props_path : (st != NULL ? st->current_path : NULL);
+        const char *tp = d->props_path[0] ? d->props_path : (st != NULL && st->current_path[0] ? st->current_path : NULL);
+        const char *cid = NULL;
+        if (st != NULL) {
+            if (st->track_details.loaded && st->track_details.track.ext_connection_id[0] != '\0') {
+                cid = st->track_details.track.ext_connection_id;
+            } else if (tp != NULL && strcmp(tp, st->current_path) == 0 && st->current_ext_connection_id[0] != '\0') {
+                cid = st->current_ext_connection_id;
+            }
+        }
         if (ipc != NULL && tp != NULL && tp[0] != '\0') {
             if (h->action_id == DACT_PROPS_FLAG_FAVORITE) {
                 bool cur = st != NULL && st->track_details.favorite;
-                (void)mzt_ipc_prefer_track(ipc, tp, !cur ? "like" : "clear");
+                (void)mzt_ipc_prefer_track_ex(ipc, tp, cid, !cur ? "like" : "clear");
                 (void)mzt_ipc_track_flags_set(ipc, tp, "favorite", !cur);
                 (void)mzt_ipc_fetch_track_details(ipc, tp);
             } else {
@@ -3252,13 +3277,18 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
     return true;
 }
 
-bool mzt_dialogs_handle_mouse_move(mzt_ui *ui, float mx, float my) {
+bool mzt_dialogs_handle_mouse_move(mzt_ui *ui, float mx, float my, bool lmb_held) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return false;
     mzt_dialog_state *d = &ui->dlg;
     bool redraw = false;
     if (d->sb.dragging) {
-        (void)mzt_overlay_sb_mouse_move(&d->sb, &d->smooth, &d->scroll_y, mx, my, true, &redraw);
-        return true;
+        if (!lmb_held) {
+            d->sb.dragging = false;
+            d->sb.hovered = false;
+        } else {
+            (void)mzt_overlay_sb_mouse_move(&d->sb, &d->smooth, &d->scroll_y, mx, my, true, &redraw);
+            return true;
+        }
     }
     if (d->max_scroll > 0.5) {
         (void)mzt_overlay_sb_mouse_move(&d->sb, &d->smooth, &d->scroll_y, mx, my, false, &redraw);
