@@ -4,6 +4,7 @@
 #include "ipc.h"
 #include "layout_config.h"
 #include "mzt_paths.h"
+#include "mzt_skin.h"
 #include "renderer.h"
 
 #include <SDL3/SDL.h>
@@ -89,6 +90,9 @@ void mzt_ui_set_system_dark(mzt_ui *ui, bool is_dark);
 bool mzt_ui_effective_is_dark(const mzt_ui *ui);
 uint32_t mzt_ui_get_theme_color(const mzt_ui *ui, mzt_theme_color_slot slot);
 uint32_t mzt_ui_get_base_theme_color(const mzt_ui *ui, mzt_theme_color_slot slot);
+uint32_t mzt_ui_get_theme_color_for_mode(const mzt_ui *ui, mzt_theme_color_slot slot, bool is_dark);
+const mzt_skin *mzt_ui_get_skin(const mzt_ui *ui);
+void mzt_ui_set_skin(mzt_ui *ui, const mzt_skin *skin);
 void mzt_ui_set_theme_color_override(mzt_ui *ui, mzt_theme_color_slot slot, bool enabled, uint32_t rgba);
 bool mzt_ui_has_theme_color_override(const mzt_ui *ui, mzt_theme_color_slot slot);
 void mzt_ui_clear_theme_overrides(mzt_ui *ui);

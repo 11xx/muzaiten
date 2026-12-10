@@ -1488,8 +1488,7 @@ int main(int argc, char **argv) {
          * - Active mode (smooth scroll, drag, flash, or dirty input): run at full display refresh_hz.
          * - Idle mode: advance seek bar at ~100 ms when playing and sleep cleanly for near-0% idle CPU. */
         bool animating = mzt_ui_is_animating(ui) ||
-                         mzt_studio_bridge_is_dragging(studio) ||
-                         mzt_studio_bridge_flash_active(studio, (uint64_t)now);
+                         mzt_studio_bridge_is_animating(studio, (uint64_t)now);
         if (animating) {
             dirty = true;
         }
@@ -1527,6 +1526,7 @@ int main(int argc, char **argv) {
                     mzt_studio_bridge_sync(studio, ui, rnd, win_w, win_h);
                 }
                 (void)mzt_studio_bridge_process_pending_shot(studio, ui, rnd, &uf);
+                (void)mzt_studio_bridge_update_thumb(studio, ui, rnd, &uf, win_w, win_h);
                 mzt_renderer_draw(rnd, &uf, false, meaningful);
                 draw_busy = mzt_renderer_last_was_busy(rnd);
                 mzt_studio_bridge_draw_popout(studio);
@@ -1553,8 +1553,7 @@ int main(int argc, char **argv) {
 
             /* Active animation pacing when the backend is not vblank-paced by a WSI FIFO swapchain. */
             bool still_anim = mzt_ui_is_animating(ui) ||
-                              mzt_studio_bridge_is_dragging(studio) ||
-                              mzt_studio_bridge_flash_active(studio, (uint64_t)frame_end_ms);
+                              mzt_studio_bridge_is_animating(studio, (uint64_t)frame_end_ms);
             if (!dirty && still_anim && !mzt_renderer_is_wsi_vsync(rnd)) {
                 double budget_ms = 1000.0 / refresh_hz;
                 double remain_ms = budget_ms - (frame_end_ms - frame_start_ms);

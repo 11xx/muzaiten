@@ -46,9 +46,15 @@ umber_studio_pins *mzt_studio_bridge_pins(mzt_studio_bridge *b);
 umber_studio_isolate *mzt_studio_bridge_isolate(mzt_studio_bridge *b);
 umber_studio_thumb *mzt_studio_bridge_thumb(mzt_studio_bridge *b);
 
-/* Studio workspace & inspector controls. */
+/* Studio workspace, pop-out, compact, isolate & inspector controls. */
 void mzt_studio_bridge_set_active(mzt_studio_bridge *b, bool active);
 bool mzt_studio_bridge_active(const mzt_studio_bridge *b);
+bool mzt_studio_bridge_popout_open(const mzt_studio_bridge *b);
+uint64_t mzt_studio_bridge_popout_presented_frames(const mzt_studio_bridge *b);
+bool mzt_studio_bridge_compact(const mzt_studio_bridge *b);
+void mzt_studio_bridge_set_compact(mzt_studio_bridge *b, bool compact);
+bool mzt_studio_bridge_isolate_active(const mzt_studio_bridge *b);
+const char *mzt_studio_bridge_isolate_kind(const mzt_studio_bridge *b);
 void mzt_studio_bridge_set_tab(mzt_studio_bridge *b, const char *tab_id);
 const char *mzt_studio_bridge_tab(const mzt_studio_bridge *b);
 void mzt_studio_bridge_set_boxes(mzt_studio_bridge *b, bool on);
@@ -68,6 +74,7 @@ void mzt_studio_bridge_toggle_pins(mzt_studio_bridge *b, SDL_Window *main_win);
 bool mzt_studio_bridge_open_pin(mzt_studio_bridge *b, int index);
 bool mzt_studio_bridge_is_dragging(const mzt_studio_bridge *b);
 bool mzt_studio_bridge_flash_active(const mzt_studio_bridge *b, uint64_t now_ms);
+bool mzt_studio_bridge_is_animating(const mzt_studio_bridge *b, uint64_t now_ms);
 
 /* Layout calculation for app canvas vs docked/floating Studio panel. */
 void mzt_studio_bridge_compute_layout(mzt_studio_bridge *b, int win_w, int win_h, umber_studio_layout *out_layout);
@@ -96,6 +103,10 @@ void mzt_studio_bridge_resolve_pins(mzt_studio_bridge *b, const mzt_ui *ui, int 
 bool mzt_studio_bridge_process_pending_shot(mzt_studio_bridge *b, const mzt_ui *ui,
                                             mzt_renderer *rnd, const umber_frame *frame);
 
+/* Updates the live 72x48 cropped thumbnail (slot 511) only when Studio is active and crop changed. */
+bool mzt_studio_bridge_update_thumb(mzt_studio_bridge *b, const mzt_ui *ui, mzt_renderer *rnd,
+                                    const umber_frame *frame, int win_w, int win_h);
+
 /* Pop-out OS window redraw helper (no-op when pop-out is closed or hidden). */
 void mzt_studio_bridge_draw_popout(mzt_studio_bridge *b);
 
@@ -112,6 +123,18 @@ bool mzt_studio_bridge_emit_cpu_overlay(mzt_studio_bridge *b, const mzt_ui *ui, 
 
 /* Contract verification helper (widget kinds + 4 Muzaiten Studio tabs). */
 bool mzt_studio_bridge_verify_contract(const mzt_studio_bridge *b, char *err, size_t err_cap);
+
+/* Theme tab descriptor audit helper (dual light/dark swatches, system theme, skin tokens). */
+typedef struct mzt_studio_theme_audit {
+    int dual_swatch_count;
+    bool has_system_mode;
+    bool system_has_follow_os_label;
+    int skin_token_count;
+    int total_items;
+} mzt_studio_theme_audit;
+
+bool mzt_studio_bridge_audit_theme(const mzt_studio_bridge *b, const mzt_ui *ui,
+                                   mzt_studio_theme_audit *out);
 
 /* Live smoke-test helpers: selects a gishur node and flashes cyan. */
 void mzt_studio_bridge_select_node(mzt_studio_bridge *b, const mzt_ui *ui, uint64_t node_id, bool flash);
@@ -178,6 +201,36 @@ static inline void mzt_studio_bridge_set_active(mzt_studio_bridge *b, bool activ
 static inline bool mzt_studio_bridge_active(const mzt_studio_bridge *b) {
     (void)b;
     return false;
+}
+
+static inline bool mzt_studio_bridge_popout_open(const mzt_studio_bridge *b) {
+    (void)b;
+    return false;
+}
+
+static inline uint64_t mzt_studio_bridge_popout_presented_frames(const mzt_studio_bridge *b) {
+    (void)b;
+    return 0U;
+}
+
+static inline bool mzt_studio_bridge_compact(const mzt_studio_bridge *b) {
+    (void)b;
+    return false;
+}
+
+static inline void mzt_studio_bridge_set_compact(mzt_studio_bridge *b, bool compact) {
+    (void)b;
+    (void)compact;
+}
+
+static inline bool mzt_studio_bridge_isolate_active(const mzt_studio_bridge *b) {
+    (void)b;
+    return false;
+}
+
+static inline const char *mzt_studio_bridge_isolate_kind(const mzt_studio_bridge *b) {
+    (void)b;
+    return "";
 }
 
 static inline void mzt_studio_bridge_set_tab(mzt_studio_bridge *b, const char *tab_id) {
@@ -268,6 +321,12 @@ static inline bool mzt_studio_bridge_is_dragging(const mzt_studio_bridge *b) {
 }
 
 static inline bool mzt_studio_bridge_flash_active(const mzt_studio_bridge *b, uint64_t now_ms) {
+    (void)b;
+    (void)now_ms;
+    return false;
+}
+
+static inline bool mzt_studio_bridge_is_animating(const mzt_studio_bridge *b, uint64_t now_ms) {
     (void)b;
     (void)now_ms;
     return false;
@@ -374,6 +433,18 @@ static inline bool mzt_studio_bridge_process_pending_shot(mzt_studio_bridge *b, 
     return false;
 }
 
+static inline bool mzt_studio_bridge_update_thumb(mzt_studio_bridge *b, const mzt_ui *ui,
+                                                  mzt_renderer *rnd, const umber_frame *frame,
+                                                  int win_w, int win_h) {
+    (void)b;
+    (void)ui;
+    (void)rnd;
+    (void)frame;
+    (void)win_w;
+    (void)win_h;
+    return false;
+}
+
 static inline void mzt_studio_bridge_draw_popout(mzt_studio_bridge *b) {
     (void)b;
 }
@@ -417,6 +488,22 @@ static inline bool mzt_studio_bridge_emit_cpu_overlay(mzt_studio_bridge *b, cons
 static inline bool mzt_studio_bridge_verify_contract(const mzt_studio_bridge *b, char *err, size_t err_cap) {
     (void)b;
     if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "Umber Studio disabled in this build");
+    return false;
+}
+
+typedef struct mzt_studio_theme_audit {
+    int dual_swatch_count;
+    bool has_system_mode;
+    bool system_has_follow_os_label;
+    int skin_token_count;
+    int total_items;
+} mzt_studio_theme_audit;
+
+static inline bool mzt_studio_bridge_audit_theme(const mzt_studio_bridge *b, const mzt_ui *ui,
+                                                 mzt_studio_theme_audit *out) {
+    (void)b;
+    (void)ui;
+    if (out != NULL) memset(out, 0, sizeof(*out));
     return false;
 }
 

@@ -5655,12 +5655,184 @@ bool mzt_ui_run_smoke_studio(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         fprintf(stderr, "smoke-studio: Undo did not clear accent override\n");
         return false;
     }
+
+    /* 5. Dual light/dark resolved swatches & "system" (Follow OS) theme mode. */
+    mzt_studio_theme_audit taudit;
+    memset(&taudit, 0, sizeof(taudit));
+    if (!mzt_studio_bridge_audit_theme(studio, ui, &taudit) ||
+        taudit.dual_swatch_count < 5 ||
+        !taudit.has_system_mode ||
+        !taudit.system_has_follow_os_label ||
+        taudit.skin_token_count < 7) {
+        fprintf(stderr, "smoke-studio: theme audit failed (dual=%d sys=%d follow_os=%d skin_tokens=%d)\n",
+                taudit.dual_swatch_count, taudit.has_system_mode ? 1 : 0,
+                taudit.system_has_follow_os_label ? 1 : 0, taudit.skin_token_count);
+        return false;
+    }
+    umber_studio_push_action(ctx, UMBER_STUDIO_ACT_SET_VALUE, 201ULL, "", "", "", "system", 0);
+    if (!mzt_studio_bridge_apply_actions(studio, ui, rnd, &uf, width, height) ||
+        mzt_ui_get_theme(ui) != MZT_THEME_SYSTEM) {
+        fprintf(stderr, "smoke-studio: setting theme mode to 'system' failed (theme=%d)\n",
+                (int)mzt_ui_get_theme(ui));
+        return false;
+    }
+
+    /* 6. Skin token edit -> undo -> reset round-trip (H_SKIN_CONTROL_R=210, H_SKIN_MENU_H=214). */
+    float orig_ctrl_r = mzt_ui_get_skin(ui)->radius.control_r;
+    float orig_menu_h = mzt_ui_get_skin(ui)->geometry.menu_height;
+    umber_studio_push_action(ctx, UMBER_STUDIO_ACT_SET_VALUE, 210ULL, "", "", "", "9.5", 0);
+    umber_studio_push_action(ctx, UMBER_STUDIO_ACT_SET_VALUE, 214ULL, "", "", "", "28", 0);
+    if (!mzt_studio_bridge_apply_actions(studio, ui, rnd, &uf, width, height)) {
+        fprintf(stderr, "smoke-studio: skin token edits did not apply\n");
+        return false;
+    }
+    float edit_ctrl_r = mzt_ui_get_skin(ui)->radius.control_r;
+    float edit_menu_h = mzt_ui_get_skin(ui)->geometry.menu_height;
+    if (fabsf(edit_ctrl_r - 9.5f) > 0.05f || fabsf(edit_menu_h - 28.0f) > 0.05f) {
+        fprintf(stderr, "smoke-studio: skin token mismatch (ctrl_r=%.2f menu_h=%.2f)\n",
+                (double)edit_ctrl_r, (double)edit_menu_h);
+        return false;
+    }
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf) ||
+        !mzt_renderer_draw(rnd, &uf, false, true)) {
+        fprintf(stderr, "smoke-studio: draw after skin token edit failed\n");
+        return false;
+    }
+    /* Undo reverses menu_height back to orig_menu_h while keeping control_r at 9.5. */
+    umber_studio_push_action(ctx, UMBER_STUDIO_ACT_UNDO, 0ULL, "", "", "", "", 0);
+    (void)mzt_studio_bridge_apply_actions(studio, ui, rnd, &uf, width, height);
+    if (fabsf(mzt_ui_get_skin(ui)->geometry.menu_height - orig_menu_h) > 0.05f ||
+        fabsf(mzt_ui_get_skin(ui)->radius.control_r - 9.5f) > 0.05f) {
+        fprintf(stderr, "smoke-studio: skin token undo failed (ctrl_r=%.2f menu_h=%.2f)\n",
+                (double)mzt_ui_get_skin(ui)->radius.control_r,
+                (double)mzt_ui_get_skin(ui)->geometry.menu_height);
+        return false;
+    }
+    /* Reset item on H_SKIN_CONTROL_R restores default control_r. */
+    umber_studio_push_action(ctx, UMBER_STUDIO_ACT_RESET_ITEM, 210ULL, "", "", "", "", 0);
+    (void)mzt_studio_bridge_apply_actions(studio, ui, rnd, &uf, width, height);
+    if (fabsf(mzt_ui_get_skin(ui)->radius.control_r - orig_ctrl_r) > 0.05f) {
+        fprintf(stderr, "smoke-studio: skin token reset failed (ctrl_r=%.2f expected=%.2f)\n",
+                (double)mzt_ui_get_skin(ui)->radius.control_r, (double)orig_ctrl_r);
+        return false;
+    }
+
+    /* 7. Live 72x48 cropped thumbnail upload to slot 511. */
+    mzt_studio_bridge_select_node(studio, ui, ID_BTN_PLAY, false);
+    mzt_studio_bridge_sync(studio, ui, rnd, width, height);
+    if (!mzt_studio_bridge_update_thumb(studio, ui, rnd, &uf, width, height)) {
+        fprintf(stderr, "smoke-studio: live 72x48 thumbnail update failed\n");
+        return false;
+    }
+    int thumb_w = 0, thumb_h = 0;
+    const uint8_t *thumb_rgba = NULL;
+    if (!mzt_renderer_get_image(rnd, MZT_STUDIO_THUMB_IMAGE_REF, &thumb_w, &thumb_h, &thumb_rgba) ||
+        thumb_w != 72 || thumb_h != 48 || thumb_rgba == NULL) {
+        fprintf(stderr, "smoke-studio: thumbnail slot 511 invalid (%dx%d ptr=%d)\n",
+                thumb_w, thumb_h, thumb_rgba != NULL ? 1 : 0);
+        return false;
+    }
+
+    /* 8. Isolate workbench: open -> backdrop cycle -> zoom -> pan -> kind -> draw -> close. */
+    umber_studio_push_action(ctx, UMBER_STUDIO_ACT_ISOLATE_TOGGLE, 0ULL, "", "", "", "", 1);
+    (void)mzt_studio_bridge_apply_actions(studio, ui, rnd, &uf, width, height);
+    if (!mzt_studio_bridge_isolate_active(studio)) {
+        fprintf(stderr, "smoke-studio: isolate workbench failed to open\n");
+        return false;
+    }
+    umber_studio_isolate *iso = mzt_studio_bridge_isolate(studio);
+    int iso_bd_before = umber_studio_isolate_backdrop(iso);
+    umber_studio_push_action(ctx, UMBER_STUDIO_ACT_ISOLATE_BACKDROP, 0ULL, "", "", "", "", 1);
+    umber_studio_push_action(ctx, UMBER_STUDIO_ACT_ISOLATE_ZOOM, 0ULL, "", "", "", "", 2);
+    umber_studio_push_action(ctx, UMBER_STUDIO_ACT_ISOLATE_PAN, 0ULL, "", "", "", "18,-12", 0);
+    umber_studio_push_action(ctx, UMBER_STUDIO_ACT_ISOLATE_KIND, 0ULL, "", "", "", "player-bar", 0);
+    (void)mzt_studio_bridge_apply_actions(studio, ui, rnd, &uf, width, height);
+    int iso_bd_after = umber_studio_isolate_backdrop(iso);
+    int iso_zoom_after = umber_studio_isolate_zoom(iso);
+    if (iso_bd_after == iso_bd_before || iso_zoom_after != 2 ||
+        strcmp(mzt_studio_bridge_isolate_kind(studio), "player-bar") != 0) {
+        fprintf(stderr, "smoke-studio: isolate state update failed (bd=%d->%d zoom=%d kind=%s)\n",
+                iso_bd_before, iso_bd_after, iso_zoom_after, mzt_studio_bridge_isolate_kind(studio));
+        return false;
+    }
+    mzt_studio_bridge_sync(studio, ui, rnd, width, height);
+    if (!mzt_renderer_draw(rnd, &uf, false, true)) {
+        fprintf(stderr, "smoke-studio: draw with isolate workbench active failed\n");
+        return false;
+    }
+    umber_studio_push_action(ctx, UMBER_STUDIO_ACT_ISOLATE_TOGGLE, 0ULL, "", "", "", "", 0);
+    (void)mzt_studio_bridge_apply_actions(studio, ui, rnd, &uf, width, height);
+    if (mzt_studio_bridge_isolate_active(studio)) {
+        fprintf(stderr, "smoke-studio: isolate workbench failed to close\n");
+        return false;
+    }
+
+    /* 9. Compact mode toggle (UMBER_STUDIO_ACT_TOGGLE_COMPACT). */
+    umber_studio_push_action(ctx, UMBER_STUDIO_ACT_TOGGLE_COMPACT, 0ULL, "", "", "", "", 1);
+    (void)mzt_studio_bridge_apply_actions(studio, ui, rnd, &uf, width, height);
+    if (!mzt_studio_bridge_compact(studio)) {
+        fprintf(stderr, "smoke-studio: compact mode failed to enable\n");
+        return false;
+    }
+    mzt_studio_bridge_sync(studio, ui, rnd, width, height);
+    if (!mzt_renderer_draw(rnd, &uf, false, true)) {
+        fprintf(stderr, "smoke-studio: draw in compact mode failed\n");
+        return false;
+    }
+    umber_studio_push_action(ctx, UMBER_STUDIO_ACT_TOGGLE_COMPACT, 0ULL, "", "", "", "", 0);
+    (void)mzt_studio_bridge_apply_actions(studio, ui, rnd, &uf, width, height);
+    if (mzt_studio_bridge_compact(studio)) {
+        fprintf(stderr, "smoke-studio: compact mode failed to disable\n");
+        return false;
+    }
+
+    /* 10. Offscreen ush_studio_window pop-out: open -> draw -> presented_frames >= 1 -> resize -> close. */
+    umber_studio_push_action(ctx, UMBER_STUDIO_ACT_TOGGLE_POPOUT, 0ULL, "", "", "", "", 1);
+    (void)mzt_studio_bridge_apply_actions(studio, ui, rnd, &uf, width, height);
+    if (!mzt_studio_bridge_popout_open(studio)) {
+        fprintf(stderr, "smoke-studio: ush_studio_window pop-out failed to open\n");
+        return false;
+    }
+    mzt_studio_bridge_draw_popout(studio);
+    uint64_t pop_frames_1 = mzt_studio_bridge_popout_presented_frames(studio);
+    if (pop_frames_1 < 1U) {
+        fprintf(stderr, "smoke-studio: ush_studio_window pop-out presented_frames=%llu (< 1)\n",
+                (unsigned long long)pop_frames_1);
+        return false;
+    }
+    SDL_Event resize_ev;
+    memset(&resize_ev, 0, sizeof(resize_ev));
+    resize_ev.type = SDL_EVENT_WINDOW_RESIZED;
+    resize_ev.window.windowID = 0U;
+    resize_ev.window.data1 = 480;
+    resize_ev.window.data2 = 900;
+    bool consumed = false;
+    (void)mzt_studio_bridge_handle_event(studio, ui, rnd, &uf, &resize_ev, width, height, NULL, &consumed);
+    uint64_t pop_frames_2 = mzt_studio_bridge_popout_presented_frames(studio);
+    if (!consumed || pop_frames_2 <= pop_frames_1) {
+        fprintf(stderr, "smoke-studio: pop-out resize event did not re-present (consumed=%d frames=%llu->%llu)\n",
+                consumed ? 1 : 0, (unsigned long long)pop_frames_1, (unsigned long long)pop_frames_2);
+        return false;
+    }
+    umber_studio_push_action(ctx, UMBER_STUDIO_ACT_TOGGLE_POPOUT, 0ULL, "", "", "", "", 0);
+    (void)mzt_studio_bridge_apply_actions(studio, ui, rnd, &uf, width, height);
+    if (mzt_studio_bridge_popout_open(studio)) {
+        fprintf(stderr, "smoke-studio: ush_studio_window pop-out failed to close\n");
+        return false;
+    }
+
     mzt_ui_post_draw_scrub(ui);
 
     printf("STUDIO_SMOKE_JSON {\"ok\":true,\"contract_ok\":true,\"framing_ok\":true,"
            "\"tabs_verified\":%d,\"oklch_boxes_ok\":true,\"card_metrics_ok\":true,"
-           "\"live_artist_w\":%.1f,\"live_theme\":\"%s\",\"undo_ok\":true}\n",
-           metrics_ok_tabs, (double)new_artist_w, mzt_theme_name(new_theme));
+           "\"live_artist_w\":%.1f,\"live_theme\":\"%s\",\"undo_ok\":true,"
+           "\"dual_swatches\":%d,\"system_theme_ok\":true,\"skin_tokens\":%d,"
+           "\"skin_roundtrip_ok\":true,\"thumb_ok\":true,\"thumb_size\":[%d,%d],"
+           "\"isolate_ok\":true,\"compact_ok\":true,"
+           "\"popout_ok\":true,\"popout_presented_frames\":%llu}\n",
+           metrics_ok_tabs, (double)new_artist_w, mzt_theme_name(new_theme),
+           taudit.dual_swatch_count, taudit.skin_token_count,
+           thumb_w, thumb_h, (unsigned long long)pop_frames_2);
     fflush(stdout);
     return true;
 #endif

@@ -1127,8 +1127,7 @@ static void record_and_emit_splitters(mzt_ui *ui, const gishur_frame *gf) {
 }
 
 static void push_player_bar_nodes(mzt_ui *ui, const mzt_ipc_state *ipc, gishur_node_idx n_root) {
-    float pb_h = (float)(ui->layout.player_bar_height >= 48 && ui->layout.player_bar_height <= 96
-                         ? ui->layout.player_bar_height : 66);
+    float pb_h = mzt_ui_player_height(ui);
     float cov_sz = (ui->layout.player_cover_size >= 32.0f && ui->layout.player_cover_size <= 80.0f
                     ? ui->layout.player_cover_size : 50.0f);
     if (cov_sz > pb_h - 6.0f) cov_sz = pb_h - 6.0f;
@@ -3820,13 +3819,14 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
     root.height = gishur_size_fixed(vh);
     gishur_node_idx n_root = mzt_push_node(ui->gctx, &root);
 
-    /* 1. Top Menu Bar (22 px, exact 10 menus or compact hamburger mode) */
+    /* 1. Top Menu Bar (skin menu_height, default 22 px, exact 10 menus or compact hamburger mode) */
     if (cfg->show_menu_bar) {
+        float menu_h = mzt_ui_menu_height(ui);
         gishur_decl ms = gishur_decl_default(gishur_id_make(ID_MENU_STRIP), n_root);
         ms.axis = GISHUR_AXIS_HORIZONTAL;
         ms.cross_align = GISHUR_ALIGN_CENTER;
         ms.width = gishur_size_grow(0.0f, 0.0f);
-        ms.height = gishur_size_fixed(22.0f);
+        ms.height = gishur_size_fixed(menu_h);
         ms.padding = gishur_edges_xy(4.0f, 0.0f);
         ms.gap = 0.0f;
         gishur_node_idx n_ms = mzt_push_node(ui->gctx, &ms);
@@ -3834,14 +3834,14 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
         if (ui->menu_compact_menu) {
             gishur_decl mi = gishur_decl_default(gishur_id_make(ID_MENU_ITEM_BASE), n_ms);
             mi.width = gishur_size_fixed(64.0f);
-            mi.height = gishur_size_fixed(22.0f);
+            mi.height = gishur_size_fixed(menu_h);
             mzt_push_node(ui->gctx, &mi);
         } else {
             for (int i = 0; i < 10; ++i) {
                 float mw = mzt_measure_text_w(ui, MZT_MENU_ITEMS[i], STYLE_SMALL) + 18.0f;
                 gishur_decl mi = gishur_decl_default(gishur_id_make((uint64_t)(ID_MENU_ITEM_BASE + i)), n_ms);
                 mi.width = gishur_size_fixed(mw);
-                mi.height = gishur_size_fixed(22.0f);
+                mi.height = gishur_size_fixed(menu_h);
                 mzt_push_node(ui->gctx, &mi);
             }
         }
@@ -3852,13 +3852,14 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
         push_player_bar_nodes(ui, ipc, n_root);
     }
 
-    /* 3. NavigationBar (34 px, 30 px tab pills, 16 px divider before YouTube Music v) */
+    /* 3. NavigationBar (skin nav_height, default 34 px, 30 px tab pills, 16 px divider before YouTube Music v) */
     if (cfg->show_nav_bar) {
+        float nav_h = mzt_ui_nav_height(ui);
         gishur_decl nb = gishur_decl_default(gishur_id_make(ID_NAV_BAR), n_root);
         nb.axis = GISHUR_AXIS_HORIZONTAL;
         nb.cross_align = GISHUR_ALIGN_CENTER;
         nb.width = gishur_size_grow(0.0f, 0.0f);
-        nb.height = gishur_size_fixed(34.0f);
+        nb.height = gishur_size_fixed(nav_h);
         nb.padding = gishur_edges_xy(10.0f, 2.0f);
         nb.gap = 2.0f;
         gishur_node_idx n_nb = mzt_push_node(ui->gctx, &nb);
@@ -4982,13 +4983,14 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                 ? (aidx == expanded_album_idx)
                 : (alb_match || is_marked || (!has_alb_sel && i == 0));
             bool hov = mouse_in_alb && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
+            float card_r = mzt_ui_card_radius(ui);
             if (is_sel) {
-                mzt_emit_fill(ui, (uint32_t)tid, &b, 6.0f, th->album_card_selected, aclip);
+                mzt_emit_fill(ui, (uint32_t)tid, &b, card_r, th->album_card_selected, aclip);
                 if (is_marked) {
-                    mzt_emit_border(ui, (uint32_t)tid, &b, 6.0f, 1.5f, th->accent, aclip);
+                    mzt_emit_border(ui, (uint32_t)tid, &b, card_r, 1.5f, th->accent, aclip);
                 }
             } else if (hov) {
-                mzt_emit_fill(ui, (uint32_t)tid, &b, 6.0f, th->row_hover, aclip);
+                mzt_emit_fill(ui, (uint32_t)tid, &b, card_r, th->row_hover, aclip);
             }
 
             uint8_t ar = 96U, ag = 124U, ab = 158U;

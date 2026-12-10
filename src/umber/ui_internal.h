@@ -1536,6 +1536,12 @@ struct mzt_ui {
 
 /* Core helpers (ui_core.c) */
 mzt_text_style mzt_style_info(uint32_t style_id);
+mzt_text_style mzt_style_info_for(const mzt_ui *ui, uint32_t style_id);
+float mzt_ui_menu_height(const mzt_ui *ui);
+float mzt_ui_nav_height(const mzt_ui *ui);
+float mzt_ui_player_height(const mzt_ui *ui);
+float mzt_ui_control_radius(const mzt_ui *ui);
+float mzt_ui_card_radius(const mzt_ui *ui);
 gishur_status mzt_gishur_umber_measure(void *user_data, gishur_id node_id,
                                        const gishur_text_spec *text,
                                        const gishur_text_constraint *constraint,

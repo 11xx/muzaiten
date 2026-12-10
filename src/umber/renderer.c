@@ -715,6 +715,60 @@ int mzt_renderer_face_count(const mzt_renderer *r) {
     return r != NULL ? r->face_count : 0;
 }
 
+const umber_face *mzt_renderer_faces(const mzt_renderer *r, size_t *out_count) {
+    if (out_count != NULL) {
+        *out_count = (r != NULL && r->face_count > 0) ? (size_t)r->face_count : 0U;
+    }
+    return (r != NULL && r->face_count > 0) ? r->faces : NULL;
+}
+
+struct ush_host *mzt_renderer_host(mzt_renderer *r) {
+    return r != NULL ? r->host : NULL;
+}
+
+umber_backend *mzt_renderer_vk_backend(mzt_renderer *r) {
+    if (r == NULL) return NULL;
+    if (r->host != NULL) return ush_host_vk_backend(r->host);
+    return r->vk_active ? r->vk_backend : NULL;
+}
+
+umber *mzt_renderer_vk_core(mzt_renderer *r) {
+    if (r == NULL) return NULL;
+    if (r->host != NULL) return ush_host_vk_core(r->host);
+    return r->vk_active ? r->vk_core : NULL;
+}
+
+struct umber_cpu *mzt_renderer_cpu(mzt_renderer *r) {
+    if (r == NULL) return NULL;
+    if (r->host != NULL) return ush_host_cpu(r->host);
+    return r->cpu;
+}
+
+bool mzt_renderer_captured_rgba(const mzt_renderer *r, const uint8_t **out_rgba, int *out_w, int *out_h) {
+    if (r == NULL || r->rgba_buf == NULL || r->captured_width <= 0 || r->captured_height <= 0) {
+        if (out_rgba != NULL) *out_rgba = NULL;
+        if (out_w != NULL) *out_w = 0;
+        if (out_h != NULL) *out_h = 0;
+        return false;
+    }
+    if (out_rgba != NULL) *out_rgba = r->rgba_buf;
+    if (out_w != NULL) *out_w = r->captured_width;
+    if (out_h != NULL) *out_h = r->captured_height;
+    return true;
+}
+
+bool mzt_renderer_last_record(const mzt_renderer *r, umber_record *out_rec) {
+#if MUZAITEN_UMBER_DEV_TOOLS
+    if (r == NULL || out_rec == NULL || r->last_record.draws == 0U) return false;
+    *out_rec = r->last_record;
+    return true;
+#else
+    (void)r;
+    (void)out_rec;
+    return false;
+#endif
+}
+
 const char *mzt_renderer_present_mode_name(const mzt_renderer *r) {
     if (r == NULL) return "offscreen";
     if (!r->vk_target_is_window) return r->offscreen_only ? "offscreen" : "surface";

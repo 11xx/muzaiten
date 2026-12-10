@@ -102,8 +102,18 @@ bool mzt_renderer_last_was_busy(const mzt_renderer *r);
 bool mzt_renderer_uses_render_thread(const mzt_renderer *r);
 void mzt_renderer_set_hidden(mzt_renderer *r, bool hidden);
 void mzt_renderer_poll_stats(mzt_renderer *r);
+struct ush_host;
+struct umber_cpu;
+
 umber_text_optics mzt_renderer_text_optics(const mzt_renderer *r);
 int mzt_renderer_face_count(const mzt_renderer *r);
+const umber_face *mzt_renderer_faces(const mzt_renderer *r, size_t *out_count);
+struct ush_host *mzt_renderer_host(mzt_renderer *r);
+umber_backend *mzt_renderer_vk_backend(mzt_renderer *r);
+umber *mzt_renderer_vk_core(mzt_renderer *r);
+struct umber_cpu *mzt_renderer_cpu(mzt_renderer *r);
+bool mzt_renderer_captured_rgba(const mzt_renderer *r, const uint8_t **out_rgba, int *out_w, int *out_h);
+bool mzt_renderer_last_record(const mzt_renderer *r, umber_record *out_rec);
 const char *mzt_renderer_present_mode_name(const mzt_renderer *r);
 
 /* Presents FRAME to window (if windowed) and/or captures RGBA into internal buffer if capture==true. */

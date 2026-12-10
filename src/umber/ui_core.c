@@ -225,6 +225,60 @@ mzt_text_style mzt_style_info(uint32_t style_id) {
     }
 }
 
+mzt_text_style mzt_style_info_for(const mzt_ui *ui, uint32_t style_id) {
+    mzt_text_style st = mzt_style_info(style_id);
+    if (ui == NULL) return st;
+    if ((style_id == STYLE_BODY || style_id == STYLE_BODY_BOLD) &&
+        ui->skin.type.body_size >= 8.0f && ui->skin.type.body_size <= 24.0f &&
+        fabsf(ui->skin.type.body_size - 12.0f) > 0.01f) {
+        st.size += (ui->skin.type.body_size - 12.0f);
+        if (st.size < 8.0f) st.size = 8.0f;
+    } else if ((style_id == STYLE_SMALL || style_id == STYLE_SMALL_BOLD) &&
+               ui->skin.type.small_size >= 8.0f && ui->skin.type.small_size <= 24.0f &&
+               fabsf(ui->skin.type.small_size - 11.5f) > 0.01f) {
+        st.size += (ui->skin.type.small_size - 11.5f);
+        if (st.size < 8.0f) st.size = 8.0f;
+    }
+    return st;
+}
+
+float mzt_ui_menu_height(const mzt_ui *ui) {
+    float h = (ui != NULL && ui->skin.geometry.menu_height >= 18.0f && ui->skin.geometry.menu_height <= 36.0f)
+        ? ui->skin.geometry.menu_height : 22.0f;
+    return h;
+}
+
+float mzt_ui_nav_height(const mzt_ui *ui) {
+    float h = (ui != NULL && ui->skin.geometry.nav_height >= 24.0f && ui->skin.geometry.nav_height <= 48.0f)
+        ? ui->skin.geometry.nav_height : 34.0f;
+    return h;
+}
+
+float mzt_ui_player_height(const mzt_ui *ui) {
+    if (ui != NULL && ui->skin.geometry.player_height >= 48.0f && ui->skin.geometry.player_height <= 96.0f &&
+        fabsf(ui->skin.geometry.player_height - 62.0f) > 0.5f) {
+        return ui->skin.geometry.player_height;
+    }
+    if (ui != NULL && ui->layout.player_bar_height >= 48 && ui->layout.player_bar_height <= 96) {
+        return (float)ui->layout.player_bar_height;
+    }
+    return 66.0f;
+}
+
+float mzt_ui_control_radius(const mzt_ui *ui) {
+    if (ui != NULL && ui->skin.radius.control_r >= 0.0f && ui->skin.radius.control_r <= 12.0f) {
+        return ui->skin.radius.control_r;
+    }
+    return 4.0f;
+}
+
+float mzt_ui_card_radius(const mzt_ui *ui) {
+    if (ui != NULL && ui->skin.radius.card_r >= 0.0f && ui->skin.radius.card_r <= 16.0f) {
+        return ui->skin.radius.card_r;
+    }
+    return 6.0f;
+}
+
 gishur_status mzt_gishur_umber_measure(void *user_data, gishur_id node_id,
                                        const gishur_text_spec *text,
                                        const gishur_text_constraint *constraint,
@@ -233,7 +287,7 @@ gishur_status mzt_gishur_umber_measure(void *user_data, gishur_id node_id,
     umber *core = ui != NULL ? ui->measure_core : NULL;
     float sx = ui_sx(ui);
     float sy = ui_sy(ui);
-    mzt_text_style st = mzt_style_info(text->style_id);
+    mzt_text_style st = mzt_style_info_for(ui, text->style_id);
     float phys_px = ush_snap_font_px(st.size, sy);
     float wrap = (constraint != NULL && constraint->max_width > 0.0f) ? constraint->max_width : 0.0f;
     float wrap_phys = wrap > 0.0f ? (wrap * sx) : 0.0f;
@@ -363,7 +417,7 @@ static void ensure_text_cache_core(mzt_ui *ui) {
 
 static float mzt_measure_text_w_exact(mzt_ui *ui, const char *str, size_t len, uint32_t style_id) {
     if (ui == NULL || str == NULL || len == 0U) return 0.0f;
-    mzt_text_style st = mzt_style_info(style_id);
+    mzt_text_style st = mzt_style_info_for(ui, style_id);
     if (ui->measure_core == NULL) {
         return (float)len * st.size * 0.56f;
     }
@@ -421,7 +475,7 @@ static const char *mzt_arena_ellipsize_ex(mzt_ui *ui, const char *src, size_t sl
     }
 
     ensure_text_cache_core(ui);
-    mzt_text_style st = mzt_style_info(style_id);
+    mzt_text_style st = mzt_style_info_for(ui, style_id);
     float sx = ui_sx(ui);
     float sy = ui_sy(ui);
     float phys_px = ush_snap_font_px(st.size, sy);
@@ -737,7 +791,7 @@ void mzt_emit_text_raw(mzt_ui *ui, uint32_t elem, const gishur_box *b,
     if (b->width <= 1.0f || b->height <= 1.0f) return;
     float sx = ui_sx(ui);
     float sy = ui_sy(ui);
-    mzt_text_style st = mzt_style_info(style_id);
+    mzt_text_style st = mzt_style_info_for(ui, style_id);
     umber_command c;
     memset(&c, 0, sizeof(c));
     c.kind = UMBER_TEXT;
@@ -764,7 +818,7 @@ void mzt_emit_text(mzt_ui *ui, uint32_t elem, const gishur_box *b,
     if (b->width <= 1.0f || b->height <= 1.0f) return;
     float sx = ui_sx(ui);
     float sy = ui_sy(ui);
-    mzt_text_style st = mzt_style_info(style_id);
+    mzt_text_style st = mzt_style_info_for(ui, style_id);
     uint32_t len = 0U;
     float fitted_w = 0.0f;
     const char *fitted = mzt_arena_ellipsize_ex(ui, str, strlen(str), b->width, style_id, &len, &fitted_w);
@@ -895,7 +949,7 @@ static uint32_t text_geom_sel_cb(void *userdata, const char *text, uint32_t leng
 
 p6_text_geom mzt_make_text_geom(mzt_text_geom_ctx *ctx, mzt_ui *ui, uint32_t style_id) {
     ctx->ui = ui;
-    ctx->style = mzt_style_info(style_id);
+    ctx->style = mzt_style_info_for(ui, style_id);
     return (p6_text_geom){
         .hit = text_geom_hit_cb,
         .caret = text_geom_caret_cb,
@@ -1041,7 +1095,7 @@ void mzt_emit_text_input(mzt_ui *ui, uint32_t elem, const gishur_box *box,
                          float radius, uint16_t outer_clip, gishur_box *out_text_box) {
     if (ui == NULL || box == NULL || ti == NULL) return;
     const mzt_theme *th = ui->theme;
-    mzt_text_style st = mzt_style_info(style_id);
+    mzt_text_style st = mzt_style_info_for(ui, style_id);
 
     mzt_emit_fill(ui, elem, box, radius, th->input_bg, outer_clip);
     mzt_emit_border(ui, elem, box, radius, ti->focused ? 1.5f : 1.0f,
@@ -1226,7 +1280,7 @@ void mzt_emit_span_highlighted_text(mzt_ui *ui, uint32_t elem, const gishur_box 
     const char *fitted = mzt_arena_ellipsize(ui, str, b->width, style_normal);
     if (fitted == NULL || fitted[0] == '\0') return;
     uint32_t flen = (uint32_t)strlen(fitted);
-    mzt_text_style st = mzt_style_info(style_normal);
+    mzt_text_style st = mzt_style_info_for(ui, style_normal);
     const mzt_theme *th = ui->theme;
     uint32_t hi_bg = th->is_dark ? MZT_RGBA(246, 211, 45, 76) : MZT_RGBA(246, 211, 45, 118);
 
@@ -1307,7 +1361,7 @@ bool mzt_wrap_two_lines(mzt_ui *ui, const char *src, size_t slen, float max_w,
     }
 
     ensure_text_cache_core(ui);
-    mzt_text_style st = mzt_style_info(style_id);
+    mzt_text_style st = mzt_style_info_for(ui, style_id);
     float sx = ui_sx(ui);
     float sy = ui_sy(ui);
     float phys_px = ush_snap_font_px(st.size, sy);
@@ -1476,8 +1530,10 @@ void mzt_emit_kv_button(mzt_ui *ui, uint32_t elem, const gishur_box *b,
                           : (active ? th->accent : (hov ? th->btn_hover : th->btn_normal));
     uint32_t bd = (primary || active) ? th->accent : th->btn_border;
     uint32_t fg = (primary || active) ? th->text_on_accent : th->text_primary;
-    mzt_emit_fill(ui, elem, b, 5.0f, bg, clip);
-    mzt_emit_border(ui, elem, b, 5.0f, 1.0f, bd, clip);
+    float cr = mzt_ui_control_radius(ui);
+    float br = fabsf(cr - 4.0f) > 0.05f ? cr : 5.0f;
+    mzt_emit_fill(ui, elem, b, br, bg, clip);
+    mzt_emit_border(ui, elem, b, br, 1.0f, bd, clip);
     mzt_emit_text(ui, elem, b, label, (primary || active) ? STYLE_SMALL_BOLD : STYLE_SMALL, fg, true, false, clip);
 }
 
@@ -4610,6 +4666,31 @@ uint32_t mzt_ui_get_base_theme_color(const mzt_ui *ui, mzt_theme_color_slot slot
     return theme_slot_read(base, slot);
 }
 
+uint32_t mzt_ui_get_theme_color_for_mode(const mzt_ui *ui, mzt_theme_color_slot slot, bool is_dark) {
+    if (ui == NULL || (int)slot < 0 || slot >= MZT_TCOL_COUNT) return 0U;
+    if (!ui->theme_compare_base && ui->theme_ov_enabled[slot] &&
+        mzt_ui_effective_is_dark(ui) == is_dark) {
+        return ui->theme_ov_rgba[slot];
+    }
+    const mzt_theme *th = is_dark ? &ui->skin.dark : &ui->skin.light;
+    return theme_slot_read(th, slot);
+}
+
+const mzt_skin *mzt_ui_get_skin(const mzt_ui *ui) {
+    return ui != NULL ? &ui->skin : NULL;
+}
+
+void mzt_ui_set_skin(mzt_ui *ui, const mzt_skin *skin) {
+    if (ui == NULL || skin == NULL) return;
+    ui->skin = *skin;
+    ui->presolve_cache.valid = false;
+    ui->text_cache_core = NULL;
+    mzt_refresh_active_theme(ui);
+    if (ui->renderer_mut != NULL) {
+        mzt_icon_bank_sync(&ui->icon_bank, ui->renderer_mut, ui->theme);
+    }
+}
+
 uint32_t mzt_ui_get_theme_color(const mzt_ui *ui, mzt_theme_color_slot slot) {
     if (ui == NULL || (int)slot < 0 || slot >= MZT_TCOL_COUNT) return 0U;
     if (!ui->theme_compare_base && ui->theme_ov_enabled[slot]) {
@@ -5262,11 +5343,13 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
     m->rs_queue_h = 240.0f;
 
     const mzt_layout_config *cfg = &ui->layout;
-    float pb_h = (float)(cfg->player_bar_height >= 48 && cfg->player_bar_height <= 96 ? cfg->player_bar_height : 66);
+    float menu_h = mzt_ui_menu_height(ui);
+    float nav_h = mzt_ui_nav_height(ui);
+    float pb_h = mzt_ui_player_height(ui);
     float body_h = vh
-                 - (cfg->show_menu_bar ? 22.0f : 0.0f)
+                 - (cfg->show_menu_bar ? menu_h : 0.0f)
                  - pb_h
-                 - (cfg->show_nav_bar ? 34.0f : 0.0f)
+                 - (cfg->show_nav_bar ? nav_h : 0.0f)
                  - (show_status ? 24.0f : 0.0f);
     if (body_h < 120.0f) body_h = 120.0f;
     gishur_solve_config scfg = {
@@ -5288,7 +5371,7 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
     if (cfg->show_menu_bar) {
         gishur_decl mb = gishur_decl_default(gishur_id_make(ID_MENU_STRIP), n_root);
         mb.width = gishur_size_grow(0.0f, 0.0f);
-        mb.height = gishur_size_fixed(22.0f);
+        mb.height = gishur_size_fixed(menu_h);
         mzt_push_node(ui->gctx, &mb);
     }
     if (!cfg->player_bar_bottom) {
@@ -5300,7 +5383,7 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
     if (cfg->show_nav_bar) {
         gishur_decl nb = gishur_decl_default(gishur_id_make(ID_NAV_BAR), n_root);
         nb.width = gishur_size_grow(0.0f, 0.0f);
-        nb.height = gishur_size_fixed(34.0f);
+        nb.height = gishur_size_fixed(nav_h);
         mzt_push_node(ui->gctx, &nb);
     }
 
