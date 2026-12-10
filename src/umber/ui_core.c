@@ -977,7 +977,7 @@ void mzt_blur_all_text_inputs(mzt_ui *ui) {
 p6_text_input *mzt_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_box *out_text_box) {
     if (ui == NULL) return NULL;
     if (ui->active_sheet == MZT_SHEET_AUTH) {
-        if (ui->ext_install_input.focused) {
+        if (ui->ext_mgr_install_open && ui->ext_install_input.focused) {
             if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
             if (out_text_box != NULL) *out_text_box = ui->last_ext_install_text_box;
             return &ui->ext_install_input;
@@ -2685,7 +2685,7 @@ bool mzt_ui_is_animating(const mzt_ui *ui) {
         ui->rs_queue_sb.dragging || ui->pl_sb_sb.dragging || ui->ext_sb.dragging ||
         ui->add_pl_sb.dragging || ui->diff_modal_sb.dragging ||
         ui->ext_mgr_list_sb.dragging || ui->ext_mgr_detail_sb.dragging ||
-        ui->dlg.sb.dragging) {
+        ui->dlg.sb.dragging || ui->dlg.combo.sb.dragging) {
         return true;
     }
     for (int i = 0; i < ui->ext_sec_scroll_cap; ++i) {
@@ -4599,14 +4599,15 @@ void mzt_close_all_popups(mzt_ui *ui) {
 
 void mzt_ui_cancel_modal_sb_drags(mzt_ui *ui) {
     if (ui == NULL) return;
-    mzt_overlay_scrollbar *sbs[5] = {
+    mzt_overlay_scrollbar *sbs[6] = {
         &ui->add_pl_sb,
         &ui->diff_modal_sb,
         &ui->dlg.sb,
+        &ui->dlg.combo.sb,
         &ui->ext_mgr_list_sb,
         &ui->ext_mgr_detail_sb,
     };
-    for (size_t i = 0U; i < 5U; ++i) {
+    for (size_t i = 0U; i < 6U; ++i) {
         sbs[i]->dragging = false;
         sbs[i]->hovered = false;
     }
@@ -5031,6 +5032,8 @@ void mzt_ui_set_sheet(mzt_ui *ui, mzt_sheet sheet, SDL_Window *win) {
         ui->ext_mgr_manage_open = false;
         ui->ext_mgr_storage_open = false;
         ui->ext_mgr_install_open = false;
+        p6_text_input_set_focused(&ui->ext_install_input, false, 0ULL);
+        p6_text_input_reset(&ui->ext_install_input);
         ui->ext_mgr_popup_hover = -1;
         ui->live_ext_vault_requested = false;
         ui->live_ext_list_requested = false;
@@ -5039,6 +5042,8 @@ void mzt_ui_set_sheet(mzt_ui *ui, mzt_sheet sheet, SDL_Window *win) {
         ui->ext_mgr_manage_open = false;
         ui->ext_mgr_storage_open = false;
         ui->ext_mgr_install_open = false;
+        p6_text_input_set_focused(&ui->ext_install_input, false, 0ULL);
+        p6_text_input_reset(&ui->ext_install_input);
         ui->ext_mgr_vault_expanded = false;
         mzt_sync_text_input_mode(ui, win);
     }

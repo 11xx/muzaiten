@@ -1235,6 +1235,14 @@ static void focus_auth_sheet_input(mzt_ui *ui, int which, SDL_Window *win) {
     mzt_sync_text_input_mode(ui, win);
 }
 
+static void dismiss_ext_installer(mzt_ui *ui, SDL_Window *win) {
+    if (ui == NULL) return;
+    ui->ext_mgr_install_open = false;
+    p6_text_input_set_focused(&ui->ext_install_input, false, 0ULL);
+    p6_text_input_reset(&ui->ext_install_input);
+    mzt_sync_text_input_mode(ui, win);
+}
+
 static void cycle_repeat(mzt_ui *ui, mzt_ipc *ipc, bool reset_off) {
     uint32_t next = reset_off ? 0U : ((ui->repeat_select.selected_index + 1U) % 3U);
     ui->repeat_select.selected_index = next;
@@ -4711,18 +4719,27 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
                         ui->ext_mgr_install_open = true;
                         focus_auth_sheet_input(ui, 1, win);
                         break;
-                    case 5: /* Remove connection / uninstall */
-                        if (ipc != NULL && ext->connection_count > 0) {
-                            const mzt_ext_conn *cn = &ext->connections[0];
-                            (void)mzt_ipc_ext_remove_connection(ipc, ext->id, cn->connection, cn->generation);
-                            snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Removed extension account connection.");
-                            ui->auth_notice_is_error = false;
-                        } else {
-                            snprintf(ui->auth_notice, sizeof(ui->auth_notice), "No active connections to remove.");
-                            ui->auth_notice_is_error = false;
-                        }
-                        break;
                     default:
+                        if (ph->aux_index >= 100 && ipc != NULL) {
+                            int ci = ph->aux_index - 100;
+                            if (ci >= 0 && ci < ext->connection_count) {
+                                const mzt_ext_conn *cn = &ext->connections[ci];
+                                const char *clbl = cn->account_label[0] ? cn->account_label
+                                                 : (cn->account_handle[0] ? cn->account_handle : cn->connection);
+                                char clbl_copy[128];
+                                snprintf(clbl_copy, sizeof(clbl_copy), "%s", clbl);
+                                ui->ext_mgr_notice_seen_rev = st->ext_manager_notice_rev;
+                                if (mzt_ipc_ext_remove_connection(ipc, ext->id, cn->connection, cn->generation)) {
+                                    snprintf(ui->auth_notice, sizeof(ui->auth_notice),
+                                             "Removing connection %s...", clbl_copy);
+                                    ui->auth_notice_is_error = false;
+                                } else {
+                                    snprintf(ui->auth_notice, sizeof(ui->auth_notice),
+                                             "Could not request removal of %s.", clbl_copy);
+                                    ui->auth_notice_is_error = true;
+                                }
+                            }
+                        }
                         break;
                     }
                 }
@@ -4783,17 +4800,16 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
                 ui->auth_notice_is_error = true;
                 focus_auth_sheet_input(ui, 1, win);
             } else {
+                if (st != NULL) ui->ext_mgr_notice_seen_rev = st->ext_manager_notice_rev;
                 if (ipc != NULL) (void)mzt_ipc_ext_install(ipc, src);
-                (void)p6_text_input_clear(&ui->ext_install_input);
-                ui->ext_mgr_install_open = false;
+                dismiss_ext_installer(ui, win);
                 snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Installing extension...");
                 ui->auth_notice_is_error = false;
             }
             return true;
         }
         if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_EXT_INSTALL_CANCEL, &b) && mzt_point_in_box(mx, my, &b)) {
-            ui->ext_mgr_install_open = false;
-            (void)p6_text_input_clear(&ui->ext_install_input);
+            dismiss_ext_installer(ui, win);
             return true;
         }
 
@@ -4804,9 +4820,18 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
             return true;
         }
         if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_VAULT_TOGGLE, &b) && mzt_point_in_box(mx, my, &b)) {
-            ui->ext_mgr_vault_expanded = !ui->ext_mgr_vault_expanded;
             ui->ext_mgr_manage_open = false;
             ui->ext_mgr_storage_open = false;
+            if (ui->ext_mgr_vault_expanded) {
+                ui->ext_mgr_vault_expanded = false;
+                mzt_scrub_auth_sheet_secret(ui, false);
+                p6_password_set_focused(&ui->auth_password, false);
+                p6_toggle_set_focused(&ui->auth_reveal_toggle, false);
+                mzt_sync_text_input_mode(ui, win);
+            } else {
+                ui->ext_mgr_vault_expanded = true;
+                focus_auth_sheet_input(ui, 0, win);
+            }
             return true;
         }
 
@@ -4948,7 +4973,20 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
             case MZT_MGR_HIT_CONN_REMOVE:
                 if (ipc != NULL && ext != NULL && mh->aux_index >= 0 && mh->aux_index < ext->connection_count) {
                     const mzt_ext_conn *cn = &ext->connections[mh->aux_index];
-                    (void)mzt_ipc_ext_remove_connection(ipc, ext->id, cn->connection, cn->generation);
+                    const char *clbl = cn->account_label[0] ? cn->account_label
+                                     : (cn->account_handle[0] ? cn->account_handle : cn->connection);
+                    char clbl_copy[128];
+                    snprintf(clbl_copy, sizeof(clbl_copy), "%s", clbl);
+                    if (st != NULL) ui->ext_mgr_notice_seen_rev = st->ext_manager_notice_rev;
+                    if (mzt_ipc_ext_remove_connection(ipc, ext->id, cn->connection, cn->generation)) {
+                        snprintf(ui->auth_notice, sizeof(ui->auth_notice),
+                                 "Removing connection %s...", clbl_copy);
+                        ui->auth_notice_is_error = false;
+                    } else {
+                        snprintf(ui->auth_notice, sizeof(ui->auth_notice),
+                                 "Could not request removal of %s.", clbl_copy);
+                        ui->auth_notice_is_error = true;
+                    }
                 }
                 return true;
             case MZT_MGR_HIT_TOGGLE_RETIRED:
@@ -5033,6 +5071,12 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
             case MZT_MGR_HIT_MANAGE_BTN:
                 ui->ext_mgr_manage_open = !ui->ext_mgr_manage_open;
                 ui->ext_mgr_storage_open = false;
+                return true;
+            case MZT_MGR_HIT_INSTALL_OPEN:
+                ui->ext_mgr_install_open = true;
+                ui->ext_mgr_manage_open = false;
+                ui->ext_mgr_storage_open = false;
+                focus_auth_sheet_input(ui, 1, win);
                 return true;
             case MZT_MGR_HIT_MANAGE_ITEM:
             case MZT_MGR_HIT_STORAGE_ITEM:
@@ -8203,6 +8247,7 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         size_t add = strlen(ev->text.text);
         if (ui->active_sheet == MZT_SHEET_AUTH) {
             if (ui->auth_password.focused) {
+                ui->ext_mgr_vault_expanded = true;
                 p6_status ps = p6_password_insert_utf8(&ui->auth_password, ev->text.text, add);
                 if (ps == P6_ERR_NO_CAPACITY) {
                     snprintf(ui->auth_notice, sizeof(ui->auth_notice),
@@ -8211,7 +8256,7 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 }
                 return true;
             }
-            if (ui->ext_install_input.focused) {
+            if (ui->ext_mgr_install_open && ui->ext_install_input.focused) {
                 mzt_text_geom_ctx gctx;
                 p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_CAPTION);
                 float vw_in = ui->last_ext_install_text_box.width > 1.0f ? ui->last_ext_install_text_box.width : 200.0f;
@@ -8386,12 +8431,13 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win);
                 return true;
             }
-            if (ui->ext_install_input.focused) {
+            if (ui->ext_mgr_install_open && ui->ext_install_input.focused) {
                 if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
                     const char *src = p6_text_input_text(&ui->ext_install_input);
                     if (src[0] != '\0') {
+                        if (st != NULL) ui->ext_mgr_notice_seen_rev = st->ext_manager_notice_rev;
                         (void)mzt_ipc_ext_install(ipc, src);
-                        (void)p6_text_input_clear(&ui->ext_install_input);
+                        dismiss_ext_installer(ui, win);
                         snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Installing extension...");
                         ui->auth_notice_is_error = false;
                     }
@@ -8428,12 +8474,16 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 }
             }
             if (key == SDLK_TAB) {
-                bool next_pw = !ui->auth_password.focused;
-                p6_text_input_set_focused(&ui->ext_install_input, false, 0ULL);
-                p6_text_input_set_focused(&ui->ext_signin_text_input, false, 0ULL);
-                p6_password_set_focused(&ui->auth_password, next_pw);
-                p6_toggle_set_focused(&ui->auth_reveal_toggle, !next_pw);
-                mzt_sync_text_input_mode(ui, win);
+                bool secret_signin = (st != NULL && st->ext_signin.active &&
+                                      st->ext_signin.can_answer && st->ext_signin.prompt_secret);
+                if (ui->ext_mgr_vault_expanded || secret_signin) {
+                    bool next_pw = !ui->auth_password.focused;
+                    p6_text_input_set_focused(&ui->ext_install_input, false, 0ULL);
+                    p6_text_input_set_focused(&ui->ext_signin_text_input, false, 0ULL);
+                    p6_password_set_focused(&ui->auth_password, next_pw);
+                    p6_toggle_set_focused(&ui->auth_reveal_toggle, !next_pw);
+                    mzt_sync_text_input_mode(ui, win);
+                }
                 return true;
             }
             if (ui->auth_reveal_toggle.focused && p6_toggle_handle_key(&ui->auth_reveal_toggle, pev)) {

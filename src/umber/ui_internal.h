@@ -294,6 +294,7 @@ typedef enum mzt_ext_mgr_hit_kind {
     MZT_MGR_HIT_MANAGE_BTN,
     MZT_MGR_HIT_MANAGE_ITEM,
     MZT_MGR_HIT_STORAGE_ITEM,
+    MZT_MGR_HIT_INSTALL_OPEN,
 } mzt_ext_mgr_hit_kind;
 
 typedef struct mzt_ext_mgr_hit {
@@ -1348,6 +1349,7 @@ struct mzt_ui {
     bool ext_mgr_manage_open;
     bool ext_mgr_storage_open;
     bool ext_mgr_install_open;
+    uint64_t ext_mgr_notice_seen_rev;
     gishur_box ext_mgr_manage_anchor;
     gishur_box ext_mgr_manage_rect;
     gishur_box ext_mgr_storage_anchor;

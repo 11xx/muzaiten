@@ -2912,8 +2912,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_CONN_REMOVE) saw_conn_rm = true;
             }
 
-            /* Click Manage v -> verify Enable/Disable + Sign in menu items, then Esc dismisses menu only */
-            bool saw_toggle = false, saw_signin = false;
+            /* Click Manage v -> verify Enable/Disable + Sign in + named active-connection Remove items, then Esc dismisses menu only */
+            bool saw_toggle = false, saw_signin = false, saw_named_rm = false;
             if (saw_manage) {
                 send_mouse_btn_ev(ui, mgr_ipc, true, SDL_BUTTON_LEFT, b_mgr.x + 8.0f, b_mgr.y + 8.0f, 1);
                 if (ui->ext_mgr_manage_open && mzt_ui_build_frame(ui, width, height, syn_mgr, rnd, &uf)) {
@@ -2921,7 +2921,11 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_MANAGE_ITEM) {
                             if (ui->ext_mgr_hits[mi].aux_index == 0) saw_signin = true;
                             if (ui->ext_mgr_hits[mi].aux_index == 2) saw_toggle = true;
+                            if (ui->ext_mgr_hits[mi].aux_index >= 100) saw_named_rm = true;
                         }
+                    }
+                    if (!buf_contains_bytes(ui->text_arena, ui->text_used, "Remove connection: Studio Account")) {
+                        saw_named_rm = false;
                     }
                     mzt_ui_post_draw_scrub(ui);
                 }
@@ -2964,7 +2968,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             }
 
             mgr_ok = demo_ipc_ok && sh_build_ok && sh_nodes_ok &&
-                     saw_toggle && saw_signin && saw_copy && saw_launch && saw_conn_rm && click_ok;
+                     saw_toggle && saw_signin && saw_named_rm && saw_copy && saw_launch && saw_conn_rm && click_ok;
         }
         mzt_ui_set_sheet(ui, MZT_SHEET_NONE, NULL);
         mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
@@ -3166,7 +3170,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         dialogs_ok = false; break;
                     }
                 } else if (d_id == MZT_DLG_STOP_AFTER) {
-                    /* Open Condition combo dropdown and pick option 1 ('Current track') */
+                    /* Picking Condition must NOT arm before OK; Cancel discards; OK commits including Minutes */
                     for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
                         if (ui->dlg.hits[hi].kind == MZT_DHIT_COMBO) {
                             gishur_box r = ui->dlg.hits[hi].rect;
@@ -3176,17 +3180,57 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     }
                     if (ui->dlg.combo.open && mzt_ui_build_frame(ui, width, height, dst, rnd, &uf)) {
                         gishur_box pr = ui->dlg.combo.rect;
-                        send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, pr.x + 12.0f, pr.y + 4.0f + 26.0f + 12.0f, 1);
+                        /* Option 3 = Minutes */
+                        send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, pr.x + 12.0f, pr.y + 4.0f + 3.0f * 26.0f + 12.0f, 1);
                         mzt_ui_post_draw_scrub(ui);
                     }
-                    if (!dst->stop_after_active || strcasecmp(dst->stop_after_mode, "current") != 0) {
-                        fprintf(stderr, "smoke-layout: Stop After mode select failed\n");
+                    if (dst->stop_after_active || ui->dlg.stop_after_mode_idx != 3) {
+                        fprintf(stderr, "smoke-layout: Stop After mode pick committed before OK (active=%d idx=%d)\n",
+                                dst->stop_after_active ? 1 : 0, ui->dlg.stop_after_mode_idx);
                         dialogs_ok = false; break;
                     }
+                    /* Cancel via Esc must leave stop-after unarmed */
+                    send_key_ev(ui, dlg_ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+                    if (dst->stop_after_active) {
+                        fprintf(stderr, "smoke-layout: Stop After Cancel left player armed\n");
+                        dialogs_ok = false; break;
+                    }
+                    /* Reopen, pick Minutes, press OK -> commits minutes mode with positive remaining_ms */
+                    mzt_dialogs_open(ui, MZT_DLG_STOP_AFTER, dlg_ipc, NULL);
+                    (void)mzt_ui_build_frame(ui, width, height, dst, rnd, &uf);
+                    for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_COMBO) {
+                            gishur_box r = ui->dlg.hits[hi].rect;
+                            send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, r.x + 10.0f, r.y + 10.0f, 1);
+                            break;
+                        }
+                    }
+                    if (ui->dlg.combo.open && mzt_ui_build_frame(ui, width, height, dst, rnd, &uf)) {
+                        gishur_box pr = ui->dlg.combo.rect;
+                        send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, pr.x + 12.0f, pr.y + 4.0f + 3.0f * 26.0f + 12.0f, 1);
+                        mzt_ui_post_draw_scrub(ui);
+                    }
+                    (void)mzt_ui_build_frame(ui, width, height, dst, rnd, &uf);
+                    for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN && ui->dlg.hits[hi].rect.y >= br.y + br.height) {
+                            gishur_box okb = ui->dlg.hits[hi].rect;
+                            send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, okb.x + 8.0f, okb.y + 8.0f, 1);
+                            break;
+                        }
+                    }
+                    if (!dst->stop_after_active || strcasecmp(dst->stop_after_mode, "minutes") != 0 ||
+                        dst->stop_after_remaining_ms <= 0) {
+                        fprintf(stderr, "smoke-layout: Stop After Minutes OK failed (active=%d mode=%s ms=%lld)\n",
+                                dst->stop_after_active ? 1 : 0, dst->stop_after_mode, (long long)dst->stop_after_remaining_ms);
+                        dialogs_ok = false; break;
+                    }
+                    /* Reopen for generic Esc close check at loop tail */
+                    mzt_dialogs_open(ui, MZT_DLG_STOP_AFTER, dlg_ipc, NULL);
+                    (void)mzt_ui_build_frame(ui, width, height, dst, rnd, &uf);
                 } else if (d_id == MZT_DLG_PANEL_ORDER) {
                     int p0_before = ui->layout.panel_order[0];
                     int p1_before = ui->layout.panel_order[1];
-                    /* First active body button is 'Move down' (Move up disabled at index 0) */
+                    /* Move down mutates ONLY draft; ui->layout must stay untouched until OK */
                     for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
                         if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
                             ui->dlg.hits[hi].rect.y < br.y + br.height) {
@@ -3195,11 +3239,47 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                             break;
                         }
                     }
-                    if (ui->layout.panel_order[0] != p1_before || ui->layout.panel_order[1] != p0_before) {
-                        fprintf(stderr, "smoke-layout: Panel Order swap failed\n");
+                    if (ui->dlg.panel_order_draft[0] != p1_before || ui->dlg.panel_order_draft[1] != p0_before ||
+                        ui->layout.panel_order[0] != p0_before || ui->layout.panel_order[1] != p1_before) {
+                        fprintf(stderr, "smoke-layout: Panel Order draft isolation failed\n");
                         dialogs_ok = false; break;
                     }
-                    /* Click footer Reset button (left-aligned footer btn) */
+                    /* Cancel discards draft */
+                    send_key_ev(ui, dlg_ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+                    if (ui->layout.panel_order[0] != p0_before || ui->layout.panel_order[1] != p1_before) {
+                        fprintf(stderr, "smoke-layout: Panel Order Cancel mutated layout\n");
+                        dialogs_ok = false; break;
+                    }
+                    /* Reopen, swap, and press OK -> commits to ui->layout */
+                    mzt_dialogs_open(ui, MZT_DLG_PANEL_ORDER, dlg_ipc, NULL);
+                    (void)mzt_ui_build_frame(ui, width, height, dst, rnd, &uf);
+                    for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
+                            ui->dlg.hits[hi].rect.y < br.y + br.height) {
+                            gishur_box r = ui->dlg.hits[hi].rect;
+                            send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, r.x + 8.0f, r.y + 8.0f, 1);
+                            break;
+                        }
+                    }
+                    /* Click rightmost footer button (OK) */
+                    gishur_box okb = {0};
+                    float max_x = -1.0f;
+                    for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
+                            ui->dlg.hits[hi].rect.y >= br.y + br.height &&
+                            ui->dlg.hits[hi].rect.x > max_x) {
+                            max_x = ui->dlg.hits[hi].rect.x;
+                            okb = ui->dlg.hits[hi].rect;
+                        }
+                    }
+                    send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, okb.x + 8.0f, okb.y + 8.0f, 1);
+                    if (ui->layout.panel_order[0] != p1_before || ui->layout.panel_order[1] != p0_before) {
+                        fprintf(stderr, "smoke-layout: Panel Order OK commit failed\n");
+                        dialogs_ok = false; break;
+                    }
+                    /* Reopen, Reset + OK to restore default order, then reopen for loop-tail Esc */
+                    mzt_dialogs_open(ui, MZT_DLG_PANEL_ORDER, dlg_ipc, NULL);
+                    (void)mzt_ui_build_frame(ui, width, height, dst, rnd, &uf);
                     for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
                         if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
                             ui->dlg.hits[hi].rect.y >= br.y + br.height) {
@@ -3208,10 +3288,13 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                             break;
                         }
                     }
+                    send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, okb.x + 8.0f, okb.y + 8.0f, 1);
                     if (ui->layout.panel_order[0] != 0 || ui->layout.panel_order[1] != 1) {
-                        fprintf(stderr, "smoke-layout: Panel Order reset failed\n");
+                        fprintf(stderr, "smoke-layout: Panel Order reset+OK failed\n");
                         dialogs_ok = false; break;
                     }
+                    mzt_dialogs_open(ui, MZT_DLG_PANEL_ORDER, dlg_ipc, NULL);
+                    (void)mzt_ui_build_frame(ui, width, height, dst, rnd, &uf);
                 } else if (d_id == MZT_DLG_COLUMN_OPTIONS) {
                     float w0_before = ui->layout.track_cols.cols[0].baseline_width;
                     /* Active body buttons: Move down (0), - (1), + (2) */
@@ -3285,6 +3368,368 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         (void)mzt_ui_build_frame(ui, width, height, st, rnd, &uf);
         if (!dialogs_ok) {
             fprintf(stderr, "smoke-layout: qt_dialogs_parity_ok failed\n");
+            return false;
+        }
+    }
+
+    /* 27b. R5 modal repair regression suite (all 12 review findings) */
+    {
+        bool r5_ok = true;
+        mzt_ipc *r5_ipc = mzt_ipc_create();
+        if (r5_ipc == NULL) {
+            r5_ok = false;
+        } else {
+            mzt_ipc_load_demo_fixture(r5_ipc);
+            const mzt_ipc_state *rst = mzt_ipc_get_state(r5_ipc);
+
+            /* (1) Empty Extensions manager exposes Install... and opens + focuses installer */
+            mzt_ipc_state *empty_ext = (mzt_ipc_state *)calloc(1U, sizeof(*empty_ext));
+            if (empty_ext == NULL) {
+                r5_ok = false;
+            } else {
+                *empty_ext = *rst;
+                empty_ext->extension_count = 0U;
+                empty_ext->extensions = NULL;
+                mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, NULL);
+                (void)mzt_ui_build_frame(ui, width, height, empty_ext, rnd, &uf);
+                gishur_box b_ins = {0};
+                bool found_ins = false;
+                for (int mi = 0; mi < ui->ext_mgr_hit_count; ++mi) {
+                    if (ui->ext_mgr_hits[mi].kind == MZT_MGR_HIT_INSTALL_OPEN) {
+                        b_ins = ui->ext_mgr_hits[mi].rect;
+                        found_ins = true;
+                        break;
+                    }
+                }
+                if (!found_ins) {
+                    fprintf(stderr, "smoke-layout: r5(1) empty Extensions missing Install button\n");
+                    r5_ok = false;
+                } else {
+                    send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, b_ins.x + 8.0f, b_ins.y + 8.0f, 1);
+                    if (!ui->ext_mgr_install_open || !ui->ext_install_input.focused) {
+                        fprintf(stderr, "smoke-layout: r5(1) empty Install click did not open/focus installer\n");
+                        r5_ok = false;
+                    }
+                }
+
+                /* (4) Hidden extension installer Cancel blurs, wipes undo stack, blocks Ctrl+Z + Enter */
+                if (r5_ok) {
+                    send_text_ev(ui, r5_ipc, "/tmp/demo-ext.tar.gz");
+                    (void)mzt_ui_build_frame(ui, width, height, empty_ext, rnd, &uf);
+                    gishur_box b_can = {0};
+                    if (!mzt_find_box(&ui->last_sheet_gframe, ID_SH_EXT_INSTALL_CANCEL, &b_can)) {
+                        fprintf(stderr, "smoke-layout: r5(4) missing installer Cancel button\n");
+                        r5_ok = false;
+                    } else {
+                        send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, b_can.x + 8.0f, b_can.y + 8.0f, 1);
+                        if (ui->ext_mgr_install_open || ui->ext_install_input.focused || ui->ext_install_input.len != 0U) {
+                            fprintf(stderr, "smoke-layout: r5(4) Cancel left installer open/focused/non-empty\n");
+                            r5_ok = false;
+                        }
+                        send_key_ev(ui, r5_ipc, SDLK_Z, SDL_KMOD_CTRL);
+                        send_key_ev(ui, r5_ipc, SDLK_RETURN, SDL_KMOD_NONE);
+                        if (ui->ext_install_input.len != 0U || strstr(ui->auth_notice, "Installing") != NULL) {
+                            fprintf(stderr, "smoke-layout: r5(4) Ctrl+Z + Enter resurrected hidden installer\n");
+                            r5_ok = false;
+                        }
+                    }
+                }
+
+                /* (3) Vault options collapse scrubs passphrase, resets reveal, blurs focus, hides cleartext */
+                if (r5_ok) {
+                    gishur_box b_vt = {0}, b_pw = {0}, b_rv = {0};
+                    (void)mzt_ui_build_frame(ui, width, height, empty_ext, rnd, &uf);
+                    if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_VAULT_TOGGLE, &b_vt)) {
+                        send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, b_vt.x + 8.0f, b_vt.y + 8.0f, 1);
+                    }
+                    (void)mzt_ui_build_frame(ui, width, height, empty_ext, rnd, &uf);
+                    if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_PW_FIELD, &b_pw) &&
+                        mzt_find_box(&ui->last_sheet_gframe, ID_SH_REVEAL_SW, &b_rv) &&
+                        mzt_find_box(&ui->last_sheet_gframe, ID_SH_VAULT_TOGGLE, &b_vt)) {
+                        send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, b_pw.x + 8.0f, b_pw.y + 8.0f, 1);
+                        send_text_ev(ui, r5_ipc, "vault-collapse-canary-42");
+                        send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, b_rv.x + 8.0f, b_rv.y + 8.0f, 1);
+                        (void)mzt_ui_build_frame(ui, width, height, empty_ext, rnd, &uf);
+                        mzt_ui_post_draw_scrub(ui);
+                        /* Collapse Vault options ^ */
+                        send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, b_vt.x + 8.0f, b_vt.y + 8.0f, 1);
+                        (void)mzt_ui_build_frame(ui, width, height, empty_ext, rnd, &uf);
+                        gishur_box b_pw_after = {0};
+                        bool still_shown = mzt_find_box(&ui->last_sheet_gframe, ID_SH_PW_FIELD, &b_pw_after);
+                        bool leaked = buf_contains_bytes(ui->text_arena, ui->text_used, "vault-collapse-canary-42");
+                        mzt_ui_post_draw_scrub(ui);
+                        if (ui->ext_mgr_vault_expanded || ui->auth_password.reveal || ui->auth_password.focused ||
+                            !mzt_backing_buffer_is_zeroed(ui) || still_shown || leaked) {
+                            fprintf(stderr, "smoke-layout: r5(3) Vault collapse failed (exp=%d rev=%d foc=%d zero=%d shown=%d leak=%d)\n",
+                                    ui->ext_mgr_vault_expanded ? 1 : 0, ui->auth_password.reveal ? 1 : 0,
+                                    ui->auth_password.focused ? 1 : 0, mzt_backing_buffer_is_zeroed(ui) ? 1 : 0,
+                                    still_shown ? 1 : 0, leaked ? 1 : 0);
+                            r5_ok = false;
+                        }
+                    } else {
+                        fprintf(stderr, "smoke-layout: r5(3) Vault options failed to expand\n");
+                        r5_ok = false;
+                    }
+                }
+                mzt_ui_set_sheet(ui, MZT_SHEET_NONE, NULL);
+                free(empty_ext);
+            }
+
+            /* (5) Long combo list (32 shared endpoints at 1280x600) clamps, scrolls on wheel/keys, and clicks scrolled row */
+            if (r5_ok) {
+                mzt_ipc_state *syn_pb = (mzt_ipc_state *)calloc(1U, sizeof(*syn_pb));
+                mzt_audio_device *devs = (mzt_audio_device *)calloc(36U, sizeof(*devs));
+                if (syn_pb == NULL || devs == NULL) {
+                    r5_ok = false;
+                } else {
+                    *syn_pb = *rst;
+                    syn_pb->audio_profile.loaded = true;
+                    syn_pb->audio_profile.exclusive_mode = false;
+                    syn_pb->audio_profile.devices = devs;
+                    syn_pb->audio_profile.device_count = 36U;
+                    for (size_t di = 0U; di < 36U; ++di) {
+                        snprintf(devs[di].id, sizeof(devs[di].id), di == 0U ? "default" : "ep-%02zu", di);
+                        snprintf(devs[di].name, sizeof(devs[di].name), di == 0U ? "System default" : "USB DAC Endpoint %02zu", di);
+                        devs[di].is_default = (di == 0U);
+                        devs[di].is_direct = false;
+                    }
+                    mzt_dialogs_open(ui, MZT_DLG_PLAYBACK_PROFILE, r5_ipc, NULL);
+                    (void)mzt_ui_build_frame(ui, 1280.0f, 600.0f, syn_pb, rnd, &uf);
+                    /* Second combo in Playback Profile is Output (shared endpoint) */
+                    int cseen = 0;
+                    gishur_box c_ep = {0};
+                    for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_COMBO) {
+                            if (cseen == 1) { c_ep = ui->dlg.hits[hi].rect; break; }
+                            cseen++;
+                        }
+                    }
+                    /* Open combo using syn_pb? dlg_open_combo reads ipc state; test with synthetic combo directly via ipc */
+                    mzt_ipc_state *mut_st = (mzt_ipc_state *)rst;
+                    mzt_audio_device *orig_devs = mut_st->audio_profile.devices;
+                    size_t orig_cnt = mut_st->audio_profile.device_count;
+                    mut_st->audio_profile.devices = devs;
+                    mut_st->audio_profile.device_count = 36U;
+                    send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, c_ep.x + 10.0f, c_ep.y + 10.0f, 1);
+                    (void)mzt_ui_build_frame(ui, 1280.0f, 600.0f, syn_pb, rnd, &uf);
+                    gishur_box pr = ui->dlg.combo.rect;
+                    bool bounded = ui->dlg.combo.open && ui->dlg.combo.count == 36 &&
+                                   pr.y >= 7.5f && (pr.y + pr.height) <= 592.5f &&
+                                   ui->dlg.combo.max_scroll > 100.0;
+                    /* Wheel scroll down inside popup */
+                    double sc0 = ui->dlg.combo.scroll_y;
+                    send_wheel_ev(ui, r5_ipc, pr.x + 20.0f, pr.y + 20.0f, 0.0f, -4.0f);
+                    bool wheel_moved = ui->dlg.combo.scroll_y > sc0 + 1.0;
+                    /* Keyboard End scrolls to bottom row */
+                    send_key_ev(ui, r5_ipc, SDLK_END, SDL_KMOD_NONE);
+                    bool end_scrolled = (ui->dlg.combo.hover_idx == 35) &&
+                                        (ui->dlg.combo.scroll_y >= ui->dlg.combo.max_scroll - 1.0);
+                    /* Click bottom visible row -> picks scrolled endpoint (NOT row 0..N!) */
+                    send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, pr.x + 20.0f, pr.y + pr.height - 14.0f, 1);
+                    bool picked_bottom = !ui->dlg.combo.open && strcmp(ui->dlg.audio_shared_endpoint, "ep-35") == 0;
+                    mut_st->audio_profile.devices = orig_devs;
+                    mut_st->audio_profile.device_count = orig_cnt;
+                    mzt_dialogs_close(ui, NULL);
+                    if (!bounded || !wheel_moved || !end_scrolled || !picked_bottom) {
+                        fprintf(stderr, "smoke-layout: r5(5) combo scroll failed (bnd=%d whl=%d end=%d pick=%d ep='%s')\n",
+                                bounded ? 1 : 0, wheel_moved ? 1 : 0, end_scrolled ? 1 : 0,
+                                picked_bottom ? 1 : 0, ui->dlg.audio_shared_endpoint);
+                        r5_ok = false;
+                    }
+                }
+                free(devs);
+                free(syn_pb);
+            }
+
+            /* (8) Playlist Import Match is dry-run and honors Exact only; Add writes playlist */
+            if (r5_ok) {
+                mzt_dialogs_open(ui, MZT_DLG_PLAYLIST_IMPORT, r5_ipc, NULL);
+                (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
+                uint64_t rev0 = rst->playlists_push_rev;
+                send_text_ev(ui, r5_ipc, "/music/test.m3u8");
+                /* Click Match button (body btn) */
+                gishur_box b_match = {0}, b_exact = {0}, b_add = {0};
+                for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                    if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN && ui->dlg.hits[hi].rect.y < ui->dlg.body_rect.y + ui->dlg.body_rect.height) {
+                        b_match = ui->dlg.hits[hi].rect;
+                    } else if (ui->dlg.hits[hi].kind == MZT_DHIT_TOGGLE) {
+                        b_exact = ui->dlg.hits[hi].rect;
+                    } else if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN && ui->dlg.hits[hi].rect.y >= ui->dlg.body_rect.y + ui->dlg.body_rect.height) {
+                        b_add = ui->dlg.hits[hi].rect;
+                    }
+                }
+                send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, b_match.x + 8.0f, b_match.y + 8.0f, 1);
+                bool dry_fuzzy_ok = rst->playlist_import.has_result && rst->playlist_import.dry_run &&
+                                    !rst->playlist_import.exact_only && rst->playlist_import.imported_count == 2 &&
+                                    rst->playlists_push_rev == rev0;
+                /* Toggle Exact only and click Match again */
+                send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, b_exact.x + 8.0f, b_exact.y + 8.0f, 1);
+                send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, b_match.x + 8.0f, b_match.y + 8.0f, 1);
+                bool dry_exact_ok = rst->playlist_import.dry_run && rst->playlist_import.exact_only &&
+                                    rst->playlist_import.imported_count == 1 && rst->playlists_push_rev == rev0;
+                /* Click Add -> non-dry-run import */
+                send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, b_add.x + 8.0f, b_add.y + 8.0f, 1);
+                bool add_ok = !rst->playlist_import.dry_run && rst->playlist_import.exact_only &&
+                              rst->playlists_push_rev == rev0 + 1ULL;
+                mzt_dialogs_close(ui, NULL);
+                if (!dry_fuzzy_ok || !dry_exact_ok || !add_ok) {
+                    fprintf(stderr, "smoke-layout: r5(8) Playlist Match/Add failed (fuzzy=%d exact=%d add=%d)\n",
+                            dry_fuzzy_ok ? 1 : 0, dry_exact_ok ? 1 : 0, add_ok ? 1 : 0);
+                    r5_ok = false;
+                }
+            }
+
+            /* (9) Playback Resume Cancel discards; OK persists save_position & restore_state */
+            if (r5_ok) {
+                mzt_dialogs_open(ui, MZT_DLG_PLAYBACK_RESUME, r5_ipc, NULL);
+                (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
+                bool sp0 = rst->playback_resume.save_position;
+                bool rs0 = rst->playback_resume.restore_state;
+                /* Toggle both checkboxes */
+                int t_cnt = 0;
+                for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                    if (ui->dlg.hits[hi].kind == MZT_DHIT_TOGGLE) {
+                        gishur_box tr = ui->dlg.hits[hi].rect;
+                        send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, tr.x + 8.0f, tr.y + 8.0f, 1);
+                        t_cnt++;
+                    }
+                }
+                /* Cancel discards */
+                send_key_ev(ui, r5_ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+                bool can_ok = (t_cnt == 2) && rst->playback_resume.save_position == sp0 && rst->playback_resume.restore_state == rs0;
+                /* Reopen, toggle both, click OK (rightmost footer btn) */
+                mzt_dialogs_open(ui, MZT_DLG_PLAYBACK_RESUME, r5_ipc, NULL);
+                (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
+                gishur_box okb = {0};
+                float max_x = -1.0f;
+                for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                    if (ui->dlg.hits[hi].kind == MZT_DHIT_TOGGLE) {
+                        gishur_box tr = ui->dlg.hits[hi].rect;
+                        send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, tr.x + 8.0f, tr.y + 8.0f, 1);
+                    } else if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
+                               ui->dlg.hits[hi].rect.y >= ui->dlg.body_rect.y + ui->dlg.body_rect.height &&
+                               ui->dlg.hits[hi].rect.x > max_x) {
+                        max_x = ui->dlg.hits[hi].rect.x;
+                        okb = ui->dlg.hits[hi].rect;
+                    }
+                }
+                send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, okb.x + 8.0f, okb.y + 8.0f, 1);
+                bool ok_saved = (rst->playback_resume.save_position == !sp0) && (rst->playback_resume.restore_state == !rs0);
+                if (!can_ok || !ok_saved) {
+                    fprintf(stderr, "smoke-layout: r5(9) Playback Resume persist failed (can=%d ok=%d)\n",
+                            can_ok ? 1 : 0, ok_saved ? 1 : 0);
+                    r5_ok = false;
+                }
+            }
+
+            /* (10) Source Directories toggles mutate real root flags & Scan Selected scopes to selected root */
+            if (r5_ok) {
+                mzt_dialogs_open(ui, MZT_DLG_SOURCE_DIRS, r5_ipc, NULL);
+                (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
+                if (rst->lib_root_count > 0U) {
+                    bool sc0 = rst->lib_roots[0].scan_enabled;
+                    bool lb0 = rst->lib_roots[0].library_enabled;
+                    int t_idx = 0;
+                    for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_TOGGLE) {
+                            gishur_box tr = ui->dlg.hits[hi].rect;
+                            send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, tr.x + 8.0f, tr.y + 8.0f, 1);
+                            t_idx++;
+                            if (t_idx == 2) break;
+                        }
+                    }
+                    bool flags_ok = (rst->lib_roots[0].scan_enabled == !sc0) &&
+                                    (rst->lib_roots[0].library_enabled == !lb0);
+                    /* Footer buttons: Add(0), Remove(1), Scan Selected(2) */
+                    int fb = 0;
+                    for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
+                            ui->dlg.hits[hi].rect.y >= ui->dlg.body_rect.y + ui->dlg.body_rect.height) {
+                            if (fb == 2) {
+                                gishur_box sb = ui->dlg.hits[hi].rect;
+                                send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, sb.x + 8.0f, sb.y + 8.0f, 1);
+                                break;
+                            }
+                            fb++;
+                        }
+                    }
+                    bool scan_scoped = rst->scan_running && strstr(rst->scan_text, rst->lib_roots[0].path) != NULL;
+                    if (!flags_ok || !scan_scoped) {
+                        fprintf(stderr, "smoke-layout: r5(10) Source Dirs failed (flags=%d scoped=%d txt='%s')\n",
+                                flags_ok ? 1 : 0, scan_scoped ? 1 : 0, rst->scan_text);
+                        r5_ok = false;
+                    }
+                }
+                mzt_dialogs_close(ui, NULL);
+            }
+
+            /* (11 & 12) Track Info Cancel discards; OK commits, round-trips through DSL, and changes playback display */
+            if (r5_ok) {
+                mzt_layout_config snap_before = ui->layout;
+                mzt_dialogs_open(ui, MZT_DLG_TRACK_INFO_CFG, r5_ipc, NULL);
+                (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
+                /* Modify draft via separator combo & line spacing + toggle Title off, then Cancel -> layout unchanged */
+                ui->dlg.ti_line_spacing_draft = 7;
+                ui->dlg.ti_vert_idx = 2; /* bottom */
+                ui->dlg.ti_sep_idx = 1;  /* pipe */
+                ui->dlg.ti_item_spacing = 3;
+                ui->dlg.ti_meta_visible[3] = true;
+                ui->dlg.ti_meta_when[3] = 0;
+                send_key_ev(ui, r5_ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+                bool ti_can_ok = mzt_layout_equals(&ui->layout, &snap_before);
+
+                /* Reopen, modify draft, press OK -> layout updated, DSL round-trips, and Right Sidebar renders pipe sep + bitrate */
+                mzt_dialogs_open(ui, MZT_DLG_TRACK_INFO_CFG, r5_ipc, NULL);
+                (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
+                ui->dlg.ti_line_spacing_draft = 6;
+                ui->dlg.ti_vert_idx = 1; /* center */
+                ui->dlg.ti_sep_idx = 1;  /* pipe */
+                ui->dlg.ti_item_spacing = 2;
+                ui->dlg.ti_meta_visible[3] = true;
+                ui->dlg.ti_meta_when[3] = 0;
+                gishur_box okb = {0};
+                float max_x = -1.0f;
+                for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                    if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN &&
+                        ui->dlg.hits[hi].rect.y >= ui->dlg.body_rect.y + ui->dlg.body_rect.height &&
+                        ui->dlg.hits[hi].rect.x > max_x) {
+                        max_x = ui->dlg.hits[hi].rect.x;
+                        okb = ui->dlg.hits[hi].rect;
+                    }
+                }
+                send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, okb.x + 8.0f, okb.y + 8.0f, 1);
+                bool ti_applied = (ui->layout.ti_line_spacing == 6) &&
+                                  (strcasecmp(ui->layout.ti_vert_align, "center") == 0) &&
+                                  (strchr(ui->layout.ti_separator, '|') != NULL) &&
+                                  (ui->layout.ti_item_spacing == 2) &&
+                                  ui->layout.ti_meta_visible[3];
+                char dsl_buf[16384];
+                size_t dsl_n = mzt_layout_dsl_format(&ui->layout, dsl_buf, sizeof(dsl_buf));
+                mzt_layout_config parsed_cfg;
+                char perr[128] = "";
+                bool dsl_rt = (dsl_n > 0U) &&
+                              mzt_layout_dsl_parse(&parsed_cfg, dsl_buf, dsl_n, "r5-test.layout", perr, sizeof(perr)) &&
+                              mzt_layout_equals(&ui->layout, &parsed_cfg);
+                /* Render main view and confirm pipe-separated bitrate appears in Right Sidebar Track Info */
+                mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+                (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
+                bool rendered_meta = buf_contains_bytes(ui->text_arena, ui->text_used, "  |  960 kbps");
+                mzt_ui_post_draw_scrub(ui);
+                if (!ti_can_ok || !ti_applied || !dsl_rt || !rendered_meta) {
+                    fprintf(stderr, "smoke-layout: r5(11/12) Track Info failed (can=%d app=%d dsl=%d(%s) rnd=%d)\n",
+                            ti_can_ok ? 1 : 0, ti_applied ? 1 : 0, dsl_rt ? 1 : 0, perr, rendered_meta ? 1 : 0);
+                    r5_ok = false;
+                }
+                mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+            }
+            mzt_ipc_destroy(r5_ipc);
+        }
+        mzt_ui_set_sheet(ui, MZT_SHEET_NONE, NULL);
+        mzt_dialogs_close(ui, NULL);
+        mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+        (void)mzt_ui_build_frame(ui, width, height, st, rnd, &uf);
+        if (!r5_ok) {
+            fprintf(stderr, "smoke-layout: r5_modal_repairs_ok failed\n");
             return false;
         }
     }

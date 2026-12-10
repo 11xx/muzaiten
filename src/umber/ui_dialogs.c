@@ -147,6 +147,7 @@ enum {
 
     /* 16. Import Playlist */
     DACT_PL_EXACT_TOGGLE,
+    DACT_PL_MATCH,
     DACT_PL_IMPORT_RUN,
 
     /* 17. Panel Order */
@@ -199,6 +200,10 @@ enum {
     DACT_TI_FIELD_TOGGLE,
     DACT_TI_FIELD_UP,
     DACT_TI_FIELD_DOWN,
+    DACT_TI_OPACITY_DEC,
+    DACT_TI_OPACITY_INC,
+    DACT_TI_SIZE_DEC,
+    DACT_TI_SIZE_INC,
     DACT_TI_META_SELECT,
     DACT_TI_META_TOGGLE,
     DACT_TI_META_WHEN_SEL,
@@ -274,6 +279,7 @@ static const char *const PANEL_NAMES[4] = {"Artists", "Albums", "Tracks", "Queue
 static const char *const COL_DROP_LABELS[3] = {"Keep", "Normal", "Hide early"};
 static const char *const TI_ALIGN_KEYS[3] = {"left", "center", "right"};
 static const char *const TI_ALIGN_LABELS[3] = {"Left", "Center", "Right"};
+static const char *const TI_VERT_KEYS[3] = {"top", "center", "bottom"};
 static const char *const TI_VERT_LABELS[3] = {"Top", "Center", "Bottom"};
 static const char *const TI_OVERFLOW_LABELS[2] = {"Truncate", "Scroll"};
 static const char *const TI_SEP_LABELS[4] = {"Middle dot", "Pipe", "Dash", "Space"};
@@ -688,6 +694,15 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
             }
         }
         if (st->stop_after_tracks > 0) d->stop_after_count = st->stop_after_tracks;
+        if (st->stop_after_minutes > 0) d->stop_after_minutes = st->stop_after_minutes;
+        else if (st->stop_after_remaining_ms > 0) {
+            int mins = (int)((st->stop_after_remaining_ms + 59999LL) / 60000LL);
+            if (mins > 0) d->stop_after_minutes = mins;
+        }
+    }
+    if (d->active == MZT_DLG_PLAYBACK_RESUME && st->playback_resume.loaded && !d->resume_draft_dirty) {
+        d->resume_save_pos = st->playback_resume.save_position;
+        d->resume_restore_startup = st->playback_resume.restore_state;
     }
     if (d->active == MZT_DLG_ARTWORK_CACHE && st->artwork_cache.loaded && !d->art_budget_dirty) {
         int64_t b = st->artwork_cache.user_budget_bytes > 0 ? st->artwork_cache.user_budget_bytes
@@ -745,6 +760,7 @@ void mzt_dialogs_open(mzt_ui *ui, mzt_dialog_id id, mzt_ipc *ipc, SDL_Window *wi
     d->rebinding_idx = -1;
     d->audio_draft_dirty = false;
     d->stop_after_dirty = false;
+    d->resume_draft_dirty = false;
     d->art_budget_dirty = false;
     d->radio_draft_dirty = false;
     d->ranking_draft_dirty = false;
@@ -761,9 +777,10 @@ void mzt_dialogs_open(mzt_ui *ui, mzt_dialog_id id, mzt_ipc *ipc, SDL_Window *wi
     d->ckpt_selected_idx = 0;
     mzt_smooth_cancel(&d->smooth);
     dlg_hits_clear(d);
-    for (int i = 0; i < 3; ++i) (void)p6_text_input_clear(&d->inputs[i]);
+    for (int i = 0; i < 3; ++i) p6_text_input_reset(&d->inputs[i]);
 
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    d->notice_seen_rev = (st != NULL) ? st->dialog_notice_rev : 0ULL;
 
     switch (id) {
     case MZT_DLG_SOURCE_DIRS:
@@ -839,14 +856,48 @@ void mzt_dialogs_open(mzt_ui *ui, mzt_dialog_id id, mzt_ipc *ipc, SDL_Window *wi
     case MZT_DLG_TRACK_INFO_CFG:
         d->ti_selected_field = 0;
         d->ti_selected_meta = 0;
+        cat_copy(d->ti_align_draft, sizeof(d->ti_align_draft),
+                 ui->layout.ti_align[0] ? ui->layout.ti_align : "left");
+        d->ti_line_spacing_draft = ui->layout.ti_line_spacing;
+        d->ti_overflow_scroll_draft = ui->layout.ti_overflow_scroll;
+        d->ti_vert_idx = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (strcasecmp(ui->layout.ti_vert_align, TI_VERT_KEYS[i]) == 0) d->ti_vert_idx = i;
+        }
+        d->ti_sep_idx = 0;
+        if (strchr(ui->layout.ti_separator, '|') != NULL) d->ti_sep_idx = 1;
+        else if (strchr(ui->layout.ti_separator, '-') != NULL) d->ti_sep_idx = 2;
+        else if (strcmp(ui->layout.ti_separator, "  ") == 0 || strcmp(ui->layout.ti_separator, " ") == 0) d->ti_sep_idx = 3;
+        d->ti_item_spacing = ui->layout.ti_item_spacing;
+        for (int i = 0; i < 6; ++i) {
+            d->ti_field_order_draft[i] = ui->layout.ti_field_order[i];
+            d->ti_field_visible_draft[i] = ui->layout.ti_field_visible[i];
+            d->ti_field_opacity[i] = ui->layout.ti_field_opacity[i];
+            d->ti_field_size[i] = ui->layout.ti_field_size[i];
+        }
+        for (int i = 0; i < 4; ++i) {
+            d->ti_meta_visible[i] = ui->layout.ti_meta_visible[i];
+            d->ti_meta_when[i] = ui->layout.ti_meta_when[i];
+        }
         break;
     case MZT_DLG_PLAYLIST_IMPORT:
+        if (ipc != NULL) mzt_ipc_playlist_import_clear(ipc);
         dlg_focus_input(ui, 0, win);
         break;
     case MZT_DLG_PANEL_ORDER:
+        for (int i = 0; i < 4; ++i) d->panel_order_draft[i] = ui->layout.panel_order[i];
+        d->panel_vis_draft[0] = ui->layout.show_artist_sidebar;
+        d->panel_vis_draft[1] = ui->layout.show_album_grid;
+        d->panel_vis_draft[2] = ui->layout.show_tracks_pane;
+        d->panel_vis_draft[3] = ui->layout.show_right_sidebar;
+        break;
     case MZT_DLG_COLUMN_OPTIONS:
         break;
     case MZT_DLG_PLAYBACK_RESUME:
+        if (st != NULL && st->playback_resume.loaded) {
+            d->resume_save_pos = st->playback_resume.save_position;
+            d->resume_restore_startup = st->playback_resume.restore_state;
+        }
         if (ipc != NULL) (void)mzt_ipc_playback_resume_status(ipc);
         break;
     case MZT_DLG_SCROBBLE_CREDS:
@@ -1092,40 +1143,121 @@ static void dlg_emit_wrapped_2lines(mzt_ui *ui, uint32_t elem, float x, float y,
     }
 }
 
+static void dlg_combo_ensure_visible(mzt_dlg_combo_popup *c, int idx) {
+    if (c == NULL || c->count <= 0) return;
+    if (idx < 0) idx = 0;
+    if (idx >= c->count) idx = c->count - 1;
+    double inner_h = (double)c->rect.height - 8.0;
+    if (inner_h <= 1.0 || c->max_scroll <= 0.5) {
+        c->scroll_y = 0.0;
+        return;
+    }
+    double row_top = (double)idx * 26.0;
+    double row_bot = row_top + 26.0;
+    if (row_top < c->scroll_y) {
+        c->scroll_y = row_top;
+    } else if (row_bot > c->scroll_y + inner_h) {
+        c->scroll_y = row_bot - inner_h;
+    }
+    if (c->scroll_y < 0.0) c->scroll_y = 0.0;
+    if (c->scroll_y > c->max_scroll) c->scroll_y = c->max_scroll;
+}
+
 static void dlg_emit_combo_popup(mzt_ui *ui, float vw, float vh) {
     mzt_dialog_state *d = &ui->dlg;
     if (!d->combo.open || d->combo.count <= 0) return;
     const mzt_theme *th = ui->theme;
-    float row_h = 26.0f;
+    const float row_h = 26.0f;
+    const float pad_y = 4.0f;
+    const float margin = 8.0f;
+
     float pop_w = d->combo.anchor.width;
     if (pop_w < 132.0f) pop_w = 132.0f;
     for (int i = 0; i < d->combo.count; ++i) {
-        float lw = mzt_measure_text_w(ui, d->combo.labels[i], STYLE_SMALL) + 32.0f;
+        float lw = mzt_measure_text_w(ui, d->combo.labels[i], STYLE_SMALL) + 38.0f;
         if (lw > pop_w) pop_w = lw;
     }
-    if (pop_w > vw - 24.0f) pop_w = vw - 24.0f;
-    float pop_h = (float)d->combo.count * row_h + 8.0f;
-    if (pop_h > vh - 24.0f) pop_h = vh - 24.0f;
+    if (pop_w > vw - 2.0f * margin) pop_w = vw - 2.0f * margin;
+
+    float content_h = (float)d->combo.count * row_h;
+    float desired_h = content_h + pad_y * 2.0f;
+    float max_vp_h = vh - 2.0f * margin;
+    if (max_vp_h < row_h + pad_y * 2.0f) max_vp_h = row_h + pad_y * 2.0f;
+
+    float below_y = d->combo.anchor.y + d->combo.anchor.height + 3.0f;
+    float avail_below = (vh - margin) - below_y;
+    float avail_above = (d->combo.anchor.y - 3.0f) - margin;
+
+    float pop_h = desired_h;
+    float py = below_y;
+    if (desired_h <= avail_below) {
+        pop_h = desired_h;
+        py = below_y;
+    } else if (desired_h <= avail_above) {
+        pop_h = desired_h;
+        py = d->combo.anchor.y - pop_h - 3.0f;
+    } else if (avail_above > avail_below && avail_above >= 110.0f) {
+        pop_h = fminf(desired_h, avail_above);
+        py = d->combo.anchor.y - pop_h - 3.0f;
+    } else if (avail_below >= 110.0f) {
+        pop_h = fminf(desired_h, avail_below);
+        py = below_y;
+    } else {
+        pop_h = fminf(desired_h, max_vp_h);
+        py = margin;
+    }
+    if (py < margin) py = margin;
+    if (py + pop_h > vh - margin) {
+        if (pop_h > vh - 2.0f * margin) {
+            pop_h = vh - 2.0f * margin;
+            py = margin;
+        } else {
+            py = (vh - margin) - pop_h;
+        }
+    }
 
     float px = d->combo.anchor.x;
-    float py = d->combo.anchor.y + d->combo.anchor.height + 3.0f;
-    if (py + pop_h > vh - 8.0f && d->combo.anchor.y - pop_h - 3.0f >= 8.0f) {
-        py = d->combo.anchor.y - pop_h - 3.0f;
-    }
-    if (px + pop_w > vw - 8.0f) px = vw - pop_w - 8.0f;
-    if (px < 8.0f) px = 8.0f;
-    if (py < 8.0f) py = 8.0f;
+    if (px + pop_w > vw - margin) px = vw - pop_w - margin;
+    if (px < margin) px = margin;
 
+    float inner_h = pop_h - pad_y * 2.0f;
+    if (inner_h < row_h) inner_h = row_h;
+    double max_sc = (double)content_h > (double)inner_h + 0.5 ? ((double)content_h - (double)inner_h) : 0.0;
     d->combo.rect = (gishur_box){px, py, pop_w, pop_h, gishur_attach_idx_invalid(), 0U};
+    d->combo.max_scroll = max_sc;
+
+    if (d->combo.needs_initial_scroll) {
+        d->combo.needs_initial_scroll = false;
+        if (max_sc > 0.5) {
+            double target = (double)d->combo.selected_idx * (double)row_h - (double)inner_h * 0.4;
+            if (target < 0.0) target = 0.0;
+            if (target > max_sc) target = max_sc;
+            d->combo.scroll_y = target;
+        } else {
+            d->combo.scroll_y = 0.0;
+        }
+    }
+    if (d->combo.scroll_y < 0.0) d->combo.scroll_y = 0.0;
+    if (d->combo.scroll_y > max_sc) d->combo.scroll_y = max_sc;
+
     mzt_emit_shadow(ui, ID_DLG_COMBO_POPUP, &d->combo.rect, 5.0f, 14.0f, 4.0f, th->shadow_soft, 0U);
     mzt_emit_fill(ui, ID_DLG_COMBO_POPUP, &d->combo.rect, 5.0f, th->popup_bg, 0U);
     mzt_emit_border(ui, ID_DLG_COMBO_POPUP, &d->combo.rect, 5.0f, 1.0f, th->accent, 0U);
 
-    uint16_t pclip = mzt_push_clip(ui, &d->combo.rect);
+    gishur_box list_vp = {px + 1.0f, py + pad_y, pop_w - 2.0f, inner_h, gishur_attach_idx_invalid(), 0U};
+    uint16_t pclip = mzt_push_clip(ui, &list_vp);
+    float sb_reserve = (max_sc > 0.5) ? 10.0f : 0.0f;
+    float row_w = pop_w - 8.0f - sb_reserve;
+    if (row_w < 40.0f) row_w = 40.0f;
+
     for (int i = 0; i < d->combo.count; ++i) {
-        gishur_box rb = {px + 4.0f, py + 4.0f + (float)i * row_h, pop_w - 8.0f, row_h,
-                         gishur_attach_idx_invalid(), 0U};
-        bool hov = (d->combo.hover_idx == i) || mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rb);
+        float ry = py + pad_y + (float)i * row_h - (float)d->combo.scroll_y;
+        if (ry + row_h < list_vp.y - 1.0f) continue;
+        if (ry > list_vp.y + list_vp.height + 1.0f) break;
+        gishur_box rb = {px + 4.0f, ry, row_w, row_h, gishur_attach_idx_invalid(), 0U};
+        bool ptr_in = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &list_vp) &&
+                      mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rb);
+        bool hov = (d->combo.hover_idx == i) || ptr_in;
         bool sel = (d->combo.selected_idx == i);
         if (hov) {
             mzt_emit_fill(ui, ID_DLG_COMBO_POPUP, &rb, 4.0f, th->accent, pclip);
@@ -1136,10 +1268,15 @@ static void dlg_emit_combo_popup(mzt_ui *ui, float vw, float vh) {
             mzt_emit_fill_xywh(ui, ID_DLG_COMBO_POPUP, rb.x + 7.0f, floorf(rb.y + (row_h - 5.0f) * 0.5f),
                                5.0f, 5.0f, 2.5f, hov ? th->text_on_accent : th->accent, pclip);
         }
-        gishur_box tb = {rb.x + 18.0f, rb.y, rb.width - 24.0f, rb.height, gishur_attach_idx_invalid(), 0U};
+        gishur_box tb = {rb.x + 18.0f, rb.y, rb.width - 22.0f, rb.height, gishur_attach_idx_invalid(), 0U};
         mzt_emit_text(ui, ID_DLG_COMBO_POPUP, &tb, mzt_arena_ellipsize(ui, d->combo.labels[i], tb.width, STYLE_SMALL),
                       sel ? STYLE_SMALL_BOLD : STYLE_SMALL,
                       hov ? th->text_on_accent : th->text_primary, false, false, pclip);
+    }
+
+    if (max_sc > 0.5) {
+        mzt_emit_overlay_scrollbar_ex(ui, &d->combo.sb, &list_vp, d->combo.scroll_y,
+                                      max_sc, (double)list_vp.height, ID_DLG_COMBO_POPUP, pclip, true);
     }
 }
 
@@ -1219,7 +1356,14 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     mzt_dialog_state *d = &ui->dlg;
     const mzt_theme *th = ui->theme;
     dlg_hits_clear(d);
-    if (ipc != NULL) dlg_sync_drafts_from_ipc(d, ipc);
+    if (ipc != NULL) {
+        if (ipc->dialog_notice_rev != d->notice_seen_rev) {
+            d->notice_seen_rev = ipc->dialog_notice_rev;
+            d->notice[0] = '\0';
+            d->notice_is_error = false;
+        }
+        dlg_sync_drafts_from_ipc(d, ipc);
+    }
 
     /* Scrim backdrop */
     gishur_box scrim = {0.0f, 0.0f, vw, vh, gishur_attach_idx_invalid(), 0U};
@@ -1281,8 +1425,13 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             STYLE_SMALL, th->text_secondary, 17.0f, bclip, &used_h);
         y += used_h + 8.0f;
 
+        const char *src_notice = d->notice[0] != '\0' ? d->notice
+            : ((ipc != NULL && ipc->dialog_notice[0] != '\0') ? ipc->dialog_notice : "");
+        bool src_err = d->notice[0] != '\0' ? d->notice_is_error
+            : (ipc != NULL && ipc->dialog_notice_is_error);
         float add_h = d->src_add_open ? 36.0f : 0.0f;
-        float tbl_h = (by + bh) - y - add_h - (ipc != NULL && ipc->scan_running ? 22.0f : 0.0f);
+        float stat_h = (ipc != NULL && ipc->scan_running) ? 22.0f : (src_notice[0] != '\0' ? 22.0f : 0.0f);
+        float tbl_h = (by + bh) - y - add_h - stat_h;
         if (tbl_h < 120.0f) tbl_h = 120.0f;
         gishur_box tbox = {bx, y, bw, tbl_h, gishur_attach_idx_invalid(), 0U};
         mzt_emit_fill(ui, elem, &tbox, 4.0f, th->surface_content, bclip);
@@ -1371,6 +1520,11 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             gishur_box sb = {bx, y, bw, 20.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, elem++, &sb, ipc->scan_text[0] ? ipc->scan_text : "Scanning library...",
                           STYLE_SMALL_BOLD, th->accent, false, false, bclip);
+            y += 22.0f;
+        } else if (src_notice[0] != '\0') {
+            gishur_box sb = {bx, y, bw, 20.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem++, &sb, mzt_arena_ellipsize(ui, src_notice, bw, STYLE_CAPTION),
+                          STYLE_CAPTION, src_err ? th->err_text : th->text_secondary, false, false, bclip);
             y += 22.0f;
         }
         break;
@@ -2559,7 +2713,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         static const char *const TI_FIELD_LABELS[6] = {"Title", "Artist", "Album", "Year", "Format", "File"};
         int align_idx = 0;
         for (int i = 0; i < 3; ++i) {
-            if (strcasecmp(ui->layout.ti_align, TI_ALIGN_KEYS[i]) == 0) align_idx = i;
+            if (strcasecmp(d->ti_align_draft, TI_ALIGN_KEYS[i]) == 0) align_idx = i;
         }
 
         /* Top compact controls bar: Alignment | Line spacing | Vertical | Overflow */
@@ -2575,7 +2729,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         mzt_emit_text(ui, elem++, &l_sp, "Line spacing", STYLE_CAPTION, th->text_primary, false, false, bclip);
         tx += 74.0f;
         gishur_box s_sp = {tx, y, 92.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_compact_stepper(ui, elem++, &s_sp, mzt_arena_printf(ui, "%d px", ui->layout.ti_line_spacing),
+        dlg_emit_compact_stepper(ui, elem++, &s_sp, mzt_arena_printf(ui, "%d px", d->ti_line_spacing_draft),
                                  true, bclip, DACT_TI_SPACING_DEC, DACT_TI_SPACING_INC, 0, true);
         tx += 98.0f;
 
@@ -2592,7 +2746,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         float ov_w = (bx + bw) - tx;
         if (ov_w < 68.0f) ov_w = 68.0f;
         gishur_box c_ov = {tx, y, ov_w, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_combo(ui, elem++, &c_ov, DCOMBO_TI_OVERFLOW, TI_OVERFLOW_LABELS[ui->layout.ti_overflow_scroll ? 1 : 0],
+        dlg_emit_combo(ui, elem++, &c_ov, DCOMBO_TI_OVERFLOW, TI_OVERFLOW_LABELS[d->ti_overflow_scroll_draft ? 1 : 0],
                        true, bclip, DACT_TI_OVERFLOW_SEL, 0, true);
         y += 34.0f;
 
@@ -2617,11 +2771,12 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         mzt_emit_text(ui, elem, &fh2, "Opacity", STYLE_CAPTION, th->text_primary, true, false, t1c);
         mzt_emit_text(ui, elem++, &fh3, "Size", STYLE_CAPTION, th->text_primary, true, false, t1c);
 
+        if (d->ti_selected_field < 0 || d->ti_selected_field > 5) d->ti_selected_field = 0;
         float ry = y + hdr_th;
         for (int pos = 0; pos < 6; ++pos) {
-            int fid = ui->layout.ti_field_order[pos];
+            int fid = d->ti_field_order_draft[pos];
             if (fid < 0 || fid > 5) fid = pos;
-            bool vis = ui->layout.ti_field_visible[fid];
+            bool vis = d->ti_field_visible_draft[fid];
             bool sel = (d->ti_selected_field == pos);
             float rh = 21.0f;
             gishur_box rb = {bx + 1.0f, ry, bw - 2.0f, rh, gishur_attach_idx_invalid(), 0U};
@@ -2638,15 +2793,29 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             gishur_box sl = {bx + w_sh + w_fld + w_op + 6.0f, ry, w_sz - 12.0f, rh, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, elem, &fl, TI_FIELD_LABELS[fid], sel ? STYLE_SMALL_BOLD : STYLE_SMALL, vis ? th->text_primary : th->text_muted, false, false, t1c);
             mzt_emit_text(ui, elem, &ol, mzt_arena_printf(ui, "%d%%", d->ti_field_opacity[fid]), STYLE_SMALL, th->text_secondary, true, false, t1c);
-            mzt_emit_text(ui, elem++, &sl, mzt_arena_printf(ui, "%d", d->ti_field_size[fid]), STYLE_SMALL, th->text_secondary, true, false, t1c);
+            mzt_emit_text(ui, elem++, &sl, mzt_arena_printf(ui, "%+d", d->ti_field_size[fid]), STYLE_SMALL, th->text_secondary, true, false, t1c);
             ry += rh;
         }
         y += t1_h + 6.0f;
 
-        gishur_box b_fu = {bx, y, 66.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        gishur_box b_fd = {bx + 72.0f, y, 66.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &b_fu, "Up", false, false, bclip, DACT_TI_FIELD_UP, d->ti_selected_field, 0, true);
-        dlg_emit_btn(ui, elem++, &b_fd, "Down", false, false, bclip, DACT_TI_FIELD_DOWN, d->ti_selected_field, 0, true);
+        int sel_fid = d->ti_field_order_draft[d->ti_selected_field];
+        if (sel_fid < 0 || sel_fid > 5) sel_fid = d->ti_selected_field;
+        gishur_box b_fu = {bx, y, 60.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+        gishur_box b_fd = {bx + 66.0f, y, 60.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+        dlg_emit_btn_ex(ui, elem++, &b_fu, "Up", false, false, d->ti_selected_field > 0, bclip, DACT_TI_FIELD_UP, d->ti_selected_field, 0, true);
+        dlg_emit_btn_ex(ui, elem++, &b_fd, "Down", false, false, d->ti_selected_field < 5, bclip, DACT_TI_FIELD_DOWN, d->ti_selected_field, 0, true);
+
+        float rx_ed = bx + 144.0f;
+        gishur_box lop = {rx_ed, y, 48.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, elem++, &lop, "Opacity", STYLE_CAPTION, th->text_primary, false, false, bclip);
+        gishur_box sop = {rx_ed + 52.0f, y, 92.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+        dlg_emit_compact_stepper(ui, elem++, &sop, mzt_arena_printf(ui, "%d%%", d->ti_field_opacity[sel_fid]),
+                                 true, bclip, DACT_TI_OPACITY_DEC, DACT_TI_OPACITY_INC, sel_fid, true);
+        gishur_box lsz = {rx_ed + 156.0f, y, 32.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, elem++, &lsz, "Size", STYLE_CAPTION, th->text_primary, false, false, bclip);
+        gishur_box ssz = {rx_ed + 190.0f, y, 82.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+        dlg_emit_compact_stepper(ui, elem++, &ssz, mzt_arena_printf(ui, "%+d", d->ti_field_size[sel_fid]),
+                                 true, bclip, DACT_TI_SIZE_DEC, DACT_TI_SIZE_INC, sel_fid, true);
         y += 32.0f;
 
         /* Table 2: Show | Metadata | When */
@@ -2715,7 +2884,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         gishur_box in0 = {bx, y, bw - 82.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
         dlg_emit_input_field(ui, elem++, &in0, 0, "/path/to/playlist.m3u8", bclip);
         gishur_box bld = {bx + bw - 76.0f, y, 76.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &bld, "Match", false, false, bclip, DACT_PL_IMPORT_RUN, 0, 0, true);
+        dlg_emit_btn(ui, elem++, &bld, "Match", false, false, bclip, DACT_PL_MATCH, 0, 0, true);
         y += 32.0f;
 
         gishur_box in1 = {bx, y, bw - 118.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
@@ -2749,14 +2918,43 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
 
         if (ipc != NULL && ipc->playlist_import.has_result) {
             const mzt_playlist_import_result *ir = &ipc->playlist_import;
-            gishur_box r1 = {bx + 10.0f, y + hdr_th + 10.0f, bw - 20.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
-            gishur_box r2 = {bx + 10.0f, y + hdr_th + 32.0f, bw - 20.0f, 18.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem, &r1, ir->message, STYLE_SMALL_BOLD, ir->ok ? th->ok_text : th->err_text, false, false, tclip);
-            mzt_emit_text(ui, elem++, &r2, mzt_arena_printf(ui, "Imported: %d | Unmatched: %d", ir->imported_count, ir->unmatched_count),
-                          STYLE_SMALL, th->text_secondary, false, false, tclip);
+            float sum_h = 24.0f;
+            float rows_top = y + hdr_th;
+            float rows_bot = y + tbl_h - sum_h;
+            float ry = rows_top;
+            if (ir->entry_count > 0U) {
+                for (size_t ei = 0U; ei < ir->entry_count && ry + 20.0f <= rows_bot; ++ei) {
+                    const mzt_playlist_import_entry *en = &ir->entries[ei];
+                    float rh = 22.0f;
+                    gishur_box rb = {bx + 1.0f, ry, bw - 2.0f, rh, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_fill(ui, elem, &rb, 0.0f, (ei % 2U == 1U) ? th->row_alt : th->surface_content, tclip);
+                    mzt_emit_fill_xywh(ui, elem, bx, ry + rh - 1.0f, bw, 1.0f, 0.0f, th->border_subtle, tclip);
+                    uint32_t st_col = (strcasecmp(en->status, "matched") == 0) ? th->ok_text
+                                    : ((strcasecmp(en->status, "approx") == 0) ? th->accent : th->text_muted);
+                    gishur_box b0 = {xs[0] + 6.0f, ry, ws[0] - 10.0f, rh, gishur_attach_idx_invalid(), 0U};
+                    gishur_box b1 = {xs[1] + 6.0f, ry, ws[1] - 10.0f, rh, gishur_attach_idx_invalid(), 0U};
+                    gishur_box b2 = {xs[2] + 6.0f, ry, ws[2] - 10.0f, rh, gishur_attach_idx_invalid(), 0U};
+                    gishur_box b3 = {xs[3] + 6.0f, ry, ws[3] - 10.0f, rh, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_text(ui, elem, &b0, en->status, STYLE_CAPTION, st_col, false, false, tclip);
+                    mzt_emit_text(ui, elem, &b1, mzt_arena_ellipsize(ui, en->title, b1.width, STYLE_SMALL),
+                                  STYLE_SMALL, th->text_primary, false, false, tclip);
+                    mzt_emit_text(ui, elem, &b2, mzt_arena_ellipsize(ui, en->artist, b2.width, STYLE_SMALL),
+                                  STYLE_SMALL, th->text_secondary, false, false, tclip);
+                    mzt_emit_text(ui, elem++, &b3, mzt_arena_ellipsize(ui, en->resolved[0] ? en->resolved : "-", b3.width, STYLE_SMALL),
+                                  STYLE_SMALL, en->resolved[0] ? th->text_primary : th->text_muted, false, false, tclip);
+                    ry += rh;
+                }
+            }
+            mzt_emit_fill_xywh(ui, elem, bx + 1.0f, rows_bot, bw - 2.0f, sum_h - 1.0f, 0.0f, th->table_header_bg, tclip);
+            mzt_emit_fill_xywh(ui, elem, bx, rows_bot, bw, 1.0f, 0.0f, th->hairline_dark, tclip);
+            gishur_box sb = {bx + 8.0f, rows_bot, bw - 16.0f, sum_h, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem++, &sb, mzt_arena_ellipsize(ui, ir->message, sb.width, STYLE_CAPTION),
+                          STYLE_CAPTION, ir->ok ? (ir->dry_run ? th->text_primary : th->ok_text) : th->err_text,
+                          false, false, tclip);
         } else {
             gishur_box emp = {bx + 10.0f, y + hdr_th + 12.0f, bw - 20.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem++, &emp, "Enter a playlist path and click Match or Add.", STYLE_SMALL, th->text_muted, false, false, tclip);
+            mzt_emit_text(ui, elem++, &emp, "Enter a playlist path and click Match to preview, or Add to create.",
+                          STYLE_SMALL, th->text_muted, false, false, tclip);
         }
         break;
     }
@@ -2778,13 +2976,9 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
 
         if (d->panel_selected_idx < 0 || d->panel_selected_idx > 3) d->panel_selected_idx = 0;
         for (int pos = 0; pos < 4; ++pos) {
-            int pid = ui->layout.panel_order[pos];
+            int pid = d->panel_order_draft[pos];
             if (pid < 0 || pid > 3) pid = pos;
-            bool vis = true;
-            if (pid == 0) vis = ui->layout.show_artist_sidebar;
-            else if (pid == 1) vis = ui->layout.show_album_grid;
-            else if (pid == 2) vis = ui->layout.show_tracks_pane;
-            else if (pid == 3) vis = ui->layout.show_right_sidebar;
+            bool vis = d->panel_vis_draft[pid];
 
             bool sel = (d->panel_selected_idx == pos);
             float ry = y + 4.0f + (float)pos * 30.0f;
@@ -3113,7 +3307,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                         ipc != NULL && ipc->lib_root_count > 0U, 0U, DACT_SRC_REMOVE, d->src_selected_idx, 0, false);
         lx += 82.0f;
         gishur_box bsc1 = {lx, fy, 108.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &bsc1, "Scan Selected", false, false, 0U, DACT_SRC_SCAN, 0, 0, false);
+        dlg_emit_btn_ex(ui, elem++, &bsc1, "Scan Selected", false, false,
+                        ipc != NULL && ipc->lib_root_count > 0U, 0U, DACT_SRC_SCAN, 0, 0, false);
         lx += 114.0f;
         if (ipc != NULL && ipc->scan_running) {
             gishur_box bsc2 = {lx, fy, 104.0f, fh, gishur_attach_idx_invalid(), 0U};
@@ -3122,13 +3317,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             gishur_box bsc2 = {lx, fy, 108.0f, fh, gishur_attach_idx_invalid(), 0U};
             dlg_emit_btn(ui, elem++, &bsc2, "Scan Enabled", false, false, 0U, DACT_SRC_FORCE_RESCAN, 0, 0, false);
         }
-        gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
-        rx -= 84.0f;
-        gishur_box bok = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_kv_button(ui, elem++, &bok, "OK", true, false,
-                           !ui->dlg.combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bok), 0U);
-        (void)dlg_hits_push(&ui->dlg, MZT_DHIT_CLOSE, &bok, DACT_NONE, 0, 0);
+        gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
+        dlg_emit_close_btn(ui, elem++, &bcls, "Close");
         break;
     }
     case MZT_DLG_GENRE_CURATION: {
@@ -3222,13 +3412,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     case MZT_DLG_LINK_ROOTS: {
         gishur_box badd = {lx, fy, 68.0f, fh, gishur_attach_idx_invalid(), 0U};
         dlg_emit_btn(ui, elem++, &badd, "Add", false, d->link_add_open, 0U, DACT_LINK_ADD_TOGGLE, 0, 0, false);
-        gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
-        rx -= 84.0f;
-        gishur_box bok = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_kv_button(ui, elem++, &bok, "OK", true, false,
-                           !ui->dlg.combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bok), 0U);
-        (void)dlg_hits_push(&ui->dlg, MZT_DHIT_CLOSE, &bok, DACT_NONE, 0, 0);
+        gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
+        dlg_emit_close_btn(ui, elem++, &bcls, "Close");
         break;
     }
     case MZT_DLG_PLAYLIST_IMPORT: {
@@ -3299,12 +3484,14 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
         return;
     }
     memset(&d->combo, 0, sizeof(d->combo));
+    mzt_smooth_init(&d->combo.smooth);
     d->combo.combo_id = h->index;
     d->combo.action_id = h->action_id;
     d->combo.action_aux = h->aux;
     d->combo.anchor = h->rect;
     d->combo.hover_idx = -1;
     d->combo.selected_idx = 0;
+    d->combo.needs_initial_scroll = true;
 
     switch (h->index) {
     case DCOMBO_PB_TRANSPORT:
@@ -3319,7 +3506,7 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
         const mzt_audio_profile *ap = st != NULL ? &st->audio_profile : NULL;
         int n = 0;
         if (ap != NULL) {
-            for (size_t i = 0U; i < ap->device_count && n < 32; ++i) {
+            for (size_t i = 0U; i < ap->device_count && n < MZT_DLG_COMBO_MAX; ++i) {
                 if (ap->devices[i].is_direct) continue;
                 bool is_sys = ap->devices[i].is_default || strcmp(ap->devices[i].id, "default") == 0;
                 cat_copy(d->combo.labels[n], sizeof(d->combo.labels[n]), is_sys ? "System managed" : ap->devices[i].name);
@@ -3342,7 +3529,7 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
         const mzt_audio_profile *ap = st != NULL ? &st->audio_profile : NULL;
         int n = 0;
         if (ap != NULL) {
-            for (size_t i = 0U; i < ap->device_count && n < 32; ++i) {
+            for (size_t i = 0U; i < ap->device_count && n < MZT_DLG_COMBO_MAX; ++i) {
                 if (!ap->devices[i].is_direct) continue;
                 if (ap->devices[i].hw_path[0] != '\0') {
                     snprintf(d->combo.labels[n], sizeof(d->combo.labels[n]), "%s (%s)%s",
@@ -3401,7 +3588,7 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
         for (int i = 0; i < 3; ++i) {
             cat_copy(d->combo.labels[i], sizeof(d->combo.labels[i]), TI_ALIGN_LABELS[i]);
             d->combo.values[i] = i;
-            if (strcasecmp(ui->layout.ti_align, TI_ALIGN_KEYS[i]) == 0) d->combo.selected_idx = i;
+            if (strcasecmp(d->ti_align_draft, TI_ALIGN_KEYS[i]) == 0) d->combo.selected_idx = i;
         }
         break;
     case DCOMBO_TI_VERT:
@@ -3418,7 +3605,7 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
             cat_copy(d->combo.labels[i], sizeof(d->combo.labels[i]), TI_OVERFLOW_LABELS[i]);
             d->combo.values[i] = i;
         }
-        d->combo.selected_idx = ui->layout.ti_overflow_scroll ? 1 : 0;
+        d->combo.selected_idx = d->ti_overflow_scroll_draft ? 1 : 0;
         break;
     case DCOMBO_TI_SEP:
         d->combo.count = 4;
@@ -3555,14 +3742,21 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         d->src_selected_idx = h->index;
         return true;
     case DACT_SRC_TOGGLE_SCAN:
-        d->src_selected_idx = h->index;
-        cat_copy(d->notice, sizeof(d->notice), "Updated scan toggle for directory.");
-        d->notice_is_error = false;
-        return true;
     case DACT_SRC_TOGGLE_LIB:
         d->src_selected_idx = h->index;
-        cat_copy(d->notice, sizeof(d->notice), "Updated library toggle for directory.");
-        d->notice_is_error = false;
+        if (ipc != NULL && st != NULL && h->index >= 0 && (size_t)h->index < st->lib_root_count) {
+            const mzt_library_root *r = &st->lib_roots[h->index];
+            bool next_scan = (h->action_id == DACT_SRC_TOGGLE_SCAN) ? !r->scan_enabled : r->scan_enabled;
+            bool next_lib = (h->action_id == DACT_SRC_TOGGLE_LIB) ? !r->library_enabled : r->library_enabled;
+            d->notice_seen_rev = st->dialog_notice_rev;
+            if (mzt_ipc_library_roots_update(ipc, r->id, r->path, next_scan, next_lib)) {
+                cat_copy(d->notice, sizeof(d->notice), "Updating source directory settings...");
+                d->notice_is_error = false;
+            } else {
+                cat_copy(d->notice, sizeof(d->notice), "Could not update source directory settings.");
+                d->notice_is_error = true;
+            }
+        }
         return true;
     case DACT_SRC_TOGGLE_ADD:
         d->src_add_open = !d->src_add_open;
@@ -3572,28 +3766,61 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_SRC_ADD: {
         const char *p = p6_text_input_text(&d->inputs[0]);
         if (p[0] != '\0' && ipc != NULL) {
-            (void)mzt_ipc_library_roots_add(ipc, p);
-            (void)p6_text_input_clear(&d->inputs[0]);
-            d->src_add_open = false;
-            cat_copy(d->notice, sizeof(d->notice), "Added source directory.");
-            d->notice_is_error = false;
+            if (st != NULL) d->notice_seen_rev = st->dialog_notice_rev;
+            if (mzt_ipc_library_roots_add(ipc, p)) {
+                p6_text_input_reset(&d->inputs[0]);
+                d->src_add_open = false;
+                cat_copy(d->notice, sizeof(d->notice), "Adding source directory...");
+                d->notice_is_error = false;
+            } else {
+                cat_copy(d->notice, sizeof(d->notice), "Could not send add source directory request.");
+                d->notice_is_error = true;
+            }
         }
         return true;
     }
     case DACT_SRC_REMOVE:
         if (ipc != NULL && st != NULL && h->index >= 0 && (size_t)h->index < st->lib_root_count) {
-            (void)mzt_ipc_library_roots_remove(ipc, st->lib_roots[h->index].id, st->lib_roots[h->index].path);
+            d->notice_seen_rev = st->dialog_notice_rev;
+            if (mzt_ipc_library_roots_remove(ipc, st->lib_roots[h->index].id, st->lib_roots[h->index].path)) {
+                cat_copy(d->notice, sizeof(d->notice), "Removing source directory...");
+                d->notice_is_error = false;
+            } else {
+                cat_copy(d->notice, sizeof(d->notice), "Could not send remove request.");
+                d->notice_is_error = true;
+            }
         }
         return true;
     case DACT_SRC_SCAN:
-        if (ipc != NULL) (void)mzt_ipc_library_scan_start(ipc, false);
-        cat_copy(d->notice, sizeof(d->notice), "Library scan started.");
-        d->notice_is_error = false;
+        if (ipc == NULL || st == NULL || st->lib_root_count == 0U ||
+            d->src_selected_idx < 0 || (size_t)d->src_selected_idx >= st->lib_root_count) {
+            cat_copy(d->notice, sizeof(d->notice), "Select a source directory first.");
+            d->notice_is_error = true;
+            return true;
+        }
+        {
+            const mzt_library_root *r = &st->lib_roots[d->src_selected_idx];
+            d->notice_seen_rev = st->dialog_notice_rev;
+            if (mzt_ipc_library_scan_start_root(ipc, r->path, r->id, false)) {
+                snprintf(d->notice, sizeof(d->notice), "Starting scan of %.200s...", r->name[0] ? r->name : r->path);
+                d->notice_is_error = false;
+            } else {
+                cat_copy(d->notice, sizeof(d->notice), "Could not start scan for selected directory.");
+                d->notice_is_error = true;
+            }
+        }
         return true;
     case DACT_SRC_FORCE_RESCAN:
-        if (ipc != NULL) (void)mzt_ipc_library_scan_start(ipc, true);
-        cat_copy(d->notice, sizeof(d->notice), "Scan of enabled directories started.");
-        d->notice_is_error = false;
+        if (ipc != NULL) {
+            if (st != NULL) d->notice_seen_rev = st->dialog_notice_rev;
+            if (mzt_ipc_library_scan_start_root(ipc, NULL, 0, false)) {
+                cat_copy(d->notice, sizeof(d->notice), "Starting scan of enabled directories...");
+                d->notice_is_error = false;
+            } else {
+                cat_copy(d->notice, sizeof(d->notice), "Could not start library scan.");
+                d->notice_is_error = true;
+            }
+        }
         return true;
     case DACT_SRC_CANCEL_SCAN:
         if (ipc != NULL) (void)mzt_ipc_library_scan_cancel(ipc);
@@ -3771,10 +3998,6 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         if (h->index >= 0 && h->index < 6) {
             d->stop_after_mode_idx = h->index;
             d->stop_after_dirty = true;
-            if (ipc != NULL) {
-                int val = (h->index == 3) ? d->stop_after_minutes : d->stop_after_count;
-                (void)mzt_ipc_stop_after_set_mode(ipc, STOP_COND_MODES[h->index], val);
-            }
         }
         return true;
     case DACT_STOP_VAL_DEC:
@@ -3799,7 +4022,11 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         if (ipc != NULL) {
             int midx = (d->stop_after_mode_idx >= 0 && d->stop_after_mode_idx < 6) ? d->stop_after_mode_idx : 0;
             int val = (midx == 3) ? d->stop_after_minutes : d->stop_after_count;
-            (void)mzt_ipc_stop_after_set_mode(ipc, STOP_COND_MODES[midx], val);
+            if (!mzt_ipc_stop_after_set_mode(ipc, STOP_COND_MODES[midx], val)) {
+                cat_copy(d->notice, sizeof(d->notice), "Failed to send Stop After update.");
+                d->notice_is_error = true;
+                return true;
+            }
         }
         mzt_dialogs_close(ui, win);
         return true;
@@ -4197,11 +4424,20 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_PL_EXACT_TOGGLE:
         d->pl_exact_only = !d->pl_exact_only;
         return true;
+    case DACT_PL_MATCH:
     case DACT_PL_IMPORT_RUN: {
         const char *p = p6_text_input_text(&d->inputs[0]);
         const char *nm = p6_text_input_text(&d->inputs[1]);
+        bool dry_run = (h->action_id == DACT_PL_MATCH);
         if (p[0] != '\0' && ipc != NULL) {
-            (void)mzt_ipc_playlist_import_file(ipc, p, nm);
+            if (!mzt_ipc_playlist_import_file_ex(ipc, p, nm, d->pl_exact_only, dry_run)) {
+                cat_copy(d->notice, sizeof(d->notice),
+                         dry_run ? "Could not preview playlist matches." : "Could not import playlist.");
+                d->notice_is_error = true;
+            } else {
+                d->notice[0] = '\0';
+                d->notice_is_error = false;
+            }
         } else {
             cat_copy(d->notice, sizeof(d->notice), "Enter a playlist file path to import.");
             d->notice_is_error = true;
@@ -4209,45 +4445,44 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     }
 
-    /* 17. Panel Order */
+    /* 17. Panel Order (staged in draft; persisted only on OK) */
     case DACT_PANEL_SELECT:
         d->panel_selected_idx = h->index;
         return true;
     case DACT_PANEL_UP:
         if (h->index > 0 && h->index < 4) {
-            int tmp = ui->layout.panel_order[h->index - 1];
-            ui->layout.panel_order[h->index - 1] = ui->layout.panel_order[h->index];
-            ui->layout.panel_order[h->index] = tmp;
+            int tmp = d->panel_order_draft[h->index - 1];
+            d->panel_order_draft[h->index - 1] = d->panel_order_draft[h->index];
+            d->panel_order_draft[h->index] = tmp;
             d->panel_selected_idx = h->index - 1;
-            mzt_ui_persist_workspace_runtime(ui);
         }
         return true;
     case DACT_PANEL_DOWN:
         if (h->index >= 0 && h->index < 3) {
-            int tmp = ui->layout.panel_order[h->index + 1];
-            ui->layout.panel_order[h->index + 1] = ui->layout.panel_order[h->index];
-            ui->layout.panel_order[h->index] = tmp;
+            int tmp = d->panel_order_draft[h->index + 1];
+            d->panel_order_draft[h->index + 1] = d->panel_order_draft[h->index];
+            d->panel_order_draft[h->index] = tmp;
             d->panel_selected_idx = h->index + 1;
-            mzt_ui_persist_workspace_runtime(ui);
         }
         return true;
     case DACT_PANEL_TOGGLE:
-        if (h->index == 0) ui->layout.show_artist_sidebar = !ui->layout.show_artist_sidebar;
-        else if (h->index == 1) ui->layout.show_album_grid = !ui->layout.show_album_grid;
-        else if (h->index == 2) ui->layout.show_tracks_pane = !ui->layout.show_tracks_pane;
-        else if (h->index == 3) ui->layout.show_right_sidebar = !ui->layout.show_right_sidebar;
-        mzt_ui_persist_workspace_runtime(ui);
+        if (h->index >= 0 && h->index < 4) {
+            d->panel_vis_draft[h->index] = !d->panel_vis_draft[h->index];
+        }
         return true;
     case DACT_PANEL_RESET:
-        for (int i = 0; i < 4; ++i) ui->layout.panel_order[i] = i;
-        ui->layout.show_artist_sidebar = true;
-        ui->layout.show_album_grid = true;
-        ui->layout.show_tracks_pane = true;
-        ui->layout.show_right_sidebar = true;
+        for (int i = 0; i < 4; ++i) {
+            d->panel_order_draft[i] = i;
+            d->panel_vis_draft[i] = true;
+        }
         d->panel_selected_idx = 0;
-        mzt_ui_persist_workspace_runtime(ui);
         return true;
     case DACT_PANEL_OK:
+        for (int i = 0; i < 4; ++i) ui->layout.panel_order[i] = d->panel_order_draft[i];
+        ui->layout.show_artist_sidebar = d->panel_vis_draft[0];
+        ui->layout.show_album_grid = d->panel_vis_draft[1];
+        ui->layout.show_tracks_pane = d->panel_vis_draft[2];
+        ui->layout.show_right_sidebar = d->panel_vis_draft[3];
         mzt_ui_persist_workspace_runtime(ui);
         mzt_dialogs_close(ui, win);
         return true;
@@ -4326,15 +4561,25 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     /* 19. Playback Resume */
     case DACT_RESUME_TOGGLE_SAVE:
         d->resume_save_pos = !d->resume_save_pos;
+        d->resume_draft_dirty = true;
         return true;
     case DACT_RESUME_TOGGLE_START:
         d->resume_restore_startup = !d->resume_restore_startup;
+        d->resume_draft_dirty = true;
         return true;
     case DACT_RESUME_APPLY:
         if (ipc != NULL) (void)mzt_ipc_playback_resume_apply(ipc, "resume");
         mzt_dialogs_close(ui, win);
         return true;
     case DACT_RESUME_OK:
+        if (ipc != NULL) {
+            if (!mzt_ipc_playback_resume_set_settings(ipc, d->resume_save_pos, d->resume_restore_startup)) {
+                cat_copy(d->notice, sizeof(d->notice), "Failed to save playback resume settings.");
+                d->notice_is_error = true;
+                return true;
+            }
+            d->resume_draft_dirty = false;
+        }
         mzt_dialogs_close(ui, win);
         return true;
     case DACT_RESUME_DISMISS:
@@ -4402,53 +4647,68 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         dlg_submit_scrobble_creds(ui, ipc, win);
         return true;
 
-    /* 21. Track Info Settings */
+    /* 21. Track Info Settings (staged in draft; committed & persisted only on OK) */
     case DACT_TI_ALIGN:
         if (h->index >= 0 && h->index < 3) {
-            cat_copy(ui->layout.ti_align, sizeof(ui->layout.ti_align), TI_ALIGN_KEYS[h->index]);
-            mzt_ui_persist_workspace_runtime(ui);
+            cat_copy(d->ti_align_draft, sizeof(d->ti_align_draft), TI_ALIGN_KEYS[h->index]);
         }
         return true;
     case DACT_TI_SPACING_DEC:
-        if (ui->layout.ti_line_spacing > 0) ui->layout.ti_line_spacing--;
-        mzt_ui_persist_workspace_runtime(ui);
+        if (d->ti_line_spacing_draft > 0) d->ti_line_spacing_draft--;
         return true;
     case DACT_TI_SPACING_INC:
-        if (ui->layout.ti_line_spacing < 12) ui->layout.ti_line_spacing++;
-        mzt_ui_persist_workspace_runtime(ui);
+        if (d->ti_line_spacing_draft < 12) d->ti_line_spacing_draft++;
         return true;
     case DACT_TI_VERT_SEL:
         d->ti_vert_idx = h->index % 3;
         return true;
     case DACT_TI_OVERFLOW_SEL:
-        ui->layout.ti_overflow_scroll = (h->index != 0);
-        mzt_ui_persist_workspace_runtime(ui);
+        d->ti_overflow_scroll_draft = (h->index != 0);
         return true;
     case DACT_TI_FIELD_SELECT:
         d->ti_selected_field = h->index;
         return true;
     case DACT_TI_FIELD_TOGGLE:
         if (h->index >= 0 && h->index < 6) {
-            ui->layout.ti_field_visible[h->index] = !ui->layout.ti_field_visible[h->index];
-            mzt_ui_persist_workspace_runtime(ui);
+            d->ti_field_visible_draft[h->index] = !d->ti_field_visible_draft[h->index];
         }
         return true;
     case DACT_TI_FIELD_UP:
         if (h->index > 0 && h->index < 6) {
-            int tmp = ui->layout.ti_field_order[h->index - 1];
-            ui->layout.ti_field_order[h->index - 1] = ui->layout.ti_field_order[h->index];
-            ui->layout.ti_field_order[h->index] = tmp;
+            int tmp = d->ti_field_order_draft[h->index - 1];
+            d->ti_field_order_draft[h->index - 1] = d->ti_field_order_draft[h->index];
+            d->ti_field_order_draft[h->index] = tmp;
             d->ti_selected_field = h->index - 1;
-            mzt_ui_persist_workspace_runtime(ui);
         }
         return true;
     case DACT_TI_FIELD_DOWN:
         if (h->index >= 0 && h->index < 5) {
-            int tmp = ui->layout.ti_field_order[h->index + 1];
-            ui->layout.ti_field_order[h->index + 1] = ui->layout.ti_field_order[h->index];
-            ui->layout.ti_field_order[h->index] = tmp;
+            int tmp = d->ti_field_order_draft[h->index + 1];
+            d->ti_field_order_draft[h->index + 1] = d->ti_field_order_draft[h->index];
+            d->ti_field_order_draft[h->index] = tmp;
             d->ti_selected_field = h->index + 1;
-            mzt_ui_persist_workspace_runtime(ui);
+        }
+        return true;
+    case DACT_TI_OPACITY_DEC:
+        if (h->index >= 0 && h->index < 6) {
+            d->ti_field_opacity[h->index] -= 5;
+            if (d->ti_field_opacity[h->index] < 10) d->ti_field_opacity[h->index] = 10;
+        }
+        return true;
+    case DACT_TI_OPACITY_INC:
+        if (h->index >= 0 && h->index < 6) {
+            d->ti_field_opacity[h->index] += 5;
+            if (d->ti_field_opacity[h->index] > 100) d->ti_field_opacity[h->index] = 100;
+        }
+        return true;
+    case DACT_TI_SIZE_DEC:
+        if (h->index >= 0 && h->index < 6 && d->ti_field_size[h->index] > -4) {
+            d->ti_field_size[h->index]--;
+        }
+        return true;
+    case DACT_TI_SIZE_INC:
+        if (h->index >= 0 && h->index < 6 && d->ti_field_size[h->index] < 6) {
+            d->ti_field_size[h->index]++;
         }
         return true;
     case DACT_TI_META_SELECT:
@@ -4462,8 +4722,6 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     case DACT_TI_SEP_SEL:
         d->ti_sep_idx = h->index % 4;
-        cat_copy(ui->layout.ti_separator, sizeof(ui->layout.ti_separator), TI_SEP_CHARS[d->ti_sep_idx]);
-        mzt_ui_persist_workspace_runtime(ui);
         return true;
     case DACT_TI_ITEM_SP_DEC:
         if (d->ti_item_spacing > 0) d->ti_item_spacing--;
@@ -4471,24 +4729,44 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_TI_ITEM_SP_INC:
         if (d->ti_item_spacing < 12) d->ti_item_spacing++;
         return true;
-    case DACT_TI_RESET:
-        cat_copy(ui->layout.ti_align, sizeof(ui->layout.ti_align), "left");
-        ui->layout.ti_line_spacing = 2;
-        ui->layout.ti_overflow_scroll = false;
+    case DACT_TI_RESET: {
+        static const int DEF_TI_OP[6] = {90, 55, 55, 42, 42, 36};
+        static const int DEF_TI_SZ[6] = {1, 0, 0, 0, 0, -1};
+        cat_copy(d->ti_align_draft, sizeof(d->ti_align_draft), "left");
+        d->ti_line_spacing_draft = 2;
+        d->ti_overflow_scroll_draft = false;
         d->ti_vert_idx = 0;
         d->ti_sep_idx = 0;
         d->ti_item_spacing = 1;
         for (int i = 0; i < 6; ++i) {
-            ui->layout.ti_field_order[i] = i;
-            ui->layout.ti_field_visible[i] = true;
+            d->ti_field_order_draft[i] = i;
+            d->ti_field_visible_draft[i] = true;
+            d->ti_field_opacity[i] = DEF_TI_OP[i];
+            d->ti_field_size[i] = DEF_TI_SZ[i];
         }
         for (int i = 0; i < 4; ++i) {
             d->ti_meta_visible[i] = (i < 3);
             d->ti_meta_when[i] = 0;
         }
-        mzt_ui_persist_workspace_runtime(ui);
         return true;
+    }
     case DACT_TI_OK:
+        cat_copy(ui->layout.ti_align, sizeof(ui->layout.ti_align), d->ti_align_draft);
+        cat_copy(ui->layout.ti_vert_align, sizeof(ui->layout.ti_vert_align), TI_VERT_KEYS[d->ti_vert_idx % 3]);
+        ui->layout.ti_line_spacing = d->ti_line_spacing_draft;
+        ui->layout.ti_overflow_scroll = d->ti_overflow_scroll_draft;
+        cat_copy(ui->layout.ti_separator, sizeof(ui->layout.ti_separator), TI_SEP_CHARS[d->ti_sep_idx % 4]);
+        ui->layout.ti_item_spacing = d->ti_item_spacing;
+        for (int i = 0; i < 6; ++i) {
+            ui->layout.ti_field_order[i] = d->ti_field_order_draft[i];
+            ui->layout.ti_field_visible[i] = d->ti_field_visible_draft[i];
+            ui->layout.ti_field_opacity[i] = d->ti_field_opacity[i];
+            ui->layout.ti_field_size[i] = d->ti_field_size[i];
+        }
+        for (int i = 0; i < 4; ++i) {
+            ui->layout.ti_meta_visible[i] = d->ti_meta_visible[i];
+            ui->layout.ti_meta_when[i] = d->ti_meta_when[i];
+        }
         mzt_ui_persist_workspace_runtime(ui);
         mzt_dialogs_close(ui, win);
         return true;
@@ -4505,22 +4783,33 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
 
     /* Open combo popover intercepts ALL clicks while open */
     if (d->combo.open) {
+        if (d->combo.max_scroll > 0.5 &&
+            mzt_overlay_sb_mouse_down(&d->combo.sb, &d->combo.smooth, &d->combo.scroll_y, mx, my)) {
+            return true;
+        }
         if (mzt_point_in_box(mx, my, &d->combo.rect)) {
-            int row = (int)floorf((my - (d->combo.rect.y + 4.0f)) / 26.0f);
-            if (row >= 0 && row < d->combo.count) {
-                mzt_dlg_hit pick = {
-                    .kind = MZT_DHIT_COMBO,
-                    .rect = d->combo.rect,
-                    .action_id = d->combo.action_id,
-                    .index = d->combo.values[row],
-                    .aux = d->combo.action_aux,
-                };
-                d->combo.open = false;
-                (void)dlg_execute_action(ui, &pick, mx, ipc, win);
-                return true;
+            float top_y = d->combo.rect.y + 4.0f;
+            float bot_y = d->combo.rect.y + d->combo.rect.height - 4.0f;
+            if (my >= top_y && my < bot_y) {
+                int row = (int)floorf((my - top_y + (float)d->combo.scroll_y) / 26.0f);
+                if (row >= 0 && row < d->combo.count) {
+                    mzt_dlg_hit pick = {
+                        .kind = MZT_DHIT_COMBO,
+                        .rect = d->combo.rect,
+                        .action_id = d->combo.action_id,
+                        .index = d->combo.values[row],
+                        .aux = d->combo.action_aux,
+                    };
+                    d->combo.open = false;
+                    d->combo.sb.dragging = false;
+                    (void)dlg_execute_action(ui, &pick, mx, ipc, win);
+                    return true;
+                }
             }
+            return true;
         }
         d->combo.open = false;
+        d->combo.sb.dragging = false;
         return true;
     }
 
@@ -4576,14 +4865,31 @@ bool mzt_dialogs_handle_mouse_move(mzt_ui *ui, float mx, float my, bool lmb_held
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return false;
     mzt_dialog_state *d = &ui->dlg;
     if (d->combo.open) {
-        if (mzt_point_in_box(mx, my, &d->combo.rect)) {
-            int row = (int)floorf((my - (d->combo.rect.y + 4.0f)) / 26.0f);
-            if (row >= 0 && row < d->combo.count && row != d->combo.hover_idx) {
-                d->combo.hover_idx = row;
+        bool c_redraw = false;
+        if (d->combo.sb.dragging) {
+            if (!lmb_held) {
+                d->combo.sb.dragging = false;
+                d->combo.sb.hovered = false;
+            } else {
+                (void)mzt_overlay_sb_mouse_move(&d->combo.sb, &d->combo.smooth, &d->combo.scroll_y, mx, my, true, &c_redraw);
                 return true;
             }
         }
-        return false;
+        if (d->combo.max_scroll > 0.5) {
+            (void)mzt_overlay_sb_mouse_move(&d->combo.sb, &d->combo.smooth, &d->combo.scroll_y, mx, my, false, &c_redraw);
+        }
+        if (mzt_point_in_box(mx, my, &d->combo.rect)) {
+            float top_y = d->combo.rect.y + 4.0f;
+            float bot_y = d->combo.rect.y + d->combo.rect.height - 4.0f;
+            if (my >= top_y && my < bot_y) {
+                int row = (int)floorf((my - top_y + (float)d->combo.scroll_y) / 26.0f);
+                if (row >= 0 && row < d->combo.count && row != d->combo.hover_idx) {
+                    d->combo.hover_idx = row;
+                    c_redraw = true;
+                }
+            }
+        }
+        return c_redraw;
     }
     bool redraw = false;
     if (d->sb.dragging) {
@@ -4604,6 +4910,10 @@ bool mzt_dialogs_handle_mouse_move(mzt_ui *ui, float mx, float my, bool lmb_held
 bool mzt_dialogs_handle_mouse_up(mzt_ui *ui) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return false;
     bool handled = false;
+    if (ui->dlg.combo.sb.dragging) {
+        (void)mzt_overlay_sb_mouse_up(&ui->dlg.combo.sb);
+        handled = true;
+    }
     if (ui->dlg.sb.dragging) {
         (void)mzt_overlay_sb_mouse_up(&ui->dlg.sb);
         handled = true;
@@ -4620,7 +4930,21 @@ bool mzt_dialogs_handle_mouse_up(mzt_ui *ui) {
 bool mzt_dialogs_handle_wheel(mzt_ui *ui, float mx, float my, float wheel_y, bool is_precise) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return false;
     mzt_dialog_state *d = &ui->dlg;
-    if (d->combo.open) return true;
+    if (d->combo.open) {
+        if (mzt_point_in_box(mx, my, &d->combo.rect) && d->combo.max_scroll > 0.5) {
+            double step_px = is_precise ? (-(double)wheel_y * 32.0) : (-(double)wheel_y * MZT_SCROLL_WHEEL_STEP_PX);
+            d->combo.scroll_y += step_px;
+            if (d->combo.scroll_y < 0.0) d->combo.scroll_y = 0.0;
+            if (d->combo.scroll_y > d->combo.max_scroll) d->combo.scroll_y = d->combo.max_scroll;
+            float top_y = d->combo.rect.y + 4.0f;
+            float bot_y = d->combo.rect.y + d->combo.rect.height - 4.0f;
+            if (my >= top_y && my < bot_y) {
+                int row = (int)floorf((my - top_y + (float)d->combo.scroll_y) / 26.0f);
+                if (row >= 0 && row < d->combo.count) d->combo.hover_idx = row;
+            }
+        }
+        return true;
+    }
     if (!mzt_point_in_box(mx, my, &d->card_rect)) return true;
     if (d->max_scroll <= 0.5) return true;
     double step_px = is_precise ? (-(double)wheel_y * 32.0) : (-(double)wheel_y * MZT_SCROLL_WHEEL_STEP_PX);
@@ -4666,14 +4990,37 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
     if (d->combo.open) {
         if (key == SDLK_ESCAPE) {
             d->combo.open = false;
+            d->combo.sb.dragging = false;
             return true;
         }
         if (key == SDLK_UP && d->combo.count > 0) {
             d->combo.hover_idx = (d->combo.hover_idx > 0) ? (d->combo.hover_idx - 1) : (d->combo.count - 1);
+            dlg_combo_ensure_visible(&d->combo, d->combo.hover_idx);
             return true;
         }
         if (key == SDLK_DOWN && d->combo.count > 0) {
             d->combo.hover_idx = (d->combo.hover_idx + 1) % d->combo.count;
+            dlg_combo_ensure_visible(&d->combo, d->combo.hover_idx);
+            return true;
+        }
+        if (key == SDLK_HOME && d->combo.count > 0) {
+            d->combo.hover_idx = 0;
+            dlg_combo_ensure_visible(&d->combo, d->combo.hover_idx);
+            return true;
+        }
+        if (key == SDLK_END && d->combo.count > 0) {
+            d->combo.hover_idx = d->combo.count - 1;
+            dlg_combo_ensure_visible(&d->combo, d->combo.hover_idx);
+            return true;
+        }
+        if ((key == SDLK_PAGEUP || key == SDLK_PAGEDOWN) && d->combo.count > 0) {
+            int page = (int)floorf((d->combo.rect.height - 8.0f) / 26.0f);
+            if (page < 1) page = 1;
+            int next = d->combo.hover_idx + (key == SDLK_PAGEDOWN ? page : -page);
+            if (next < 0) next = 0;
+            if (next >= d->combo.count) next = d->combo.count - 1;
+            d->combo.hover_idx = next;
+            dlg_combo_ensure_visible(&d->combo, d->combo.hover_idx);
             return true;
         }
         if ((key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_SPACE) &&
@@ -4686,6 +5033,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
                 .aux = d->combo.action_aux,
             };
             d->combo.open = false;
+            d->combo.sb.dragging = false;
             (void)dlg_execute_action(ui, &pick, 0.0f, ipc, win);
             return true;
         }
@@ -4769,14 +5117,24 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
             } else if (d->active == MZT_DLG_SOURCE_DIRS) {
                 const char *p = p6_text_input_text(&d->inputs[0]);
                 if (p[0] != '\0' && ipc != NULL) {
-                    (void)mzt_ipc_library_roots_add(ipc, p);
-                    (void)p6_text_input_clear(&d->inputs[0]);
-                    d->src_add_open = false;
+                    const mzt_ipc_state *st_cur = mzt_ipc_get_state(ipc);
+                    if (st_cur != NULL) d->notice_seen_rev = st_cur->dialog_notice_rev;
+                    if (mzt_ipc_library_roots_add(ipc, p)) {
+                        p6_text_input_reset(&d->inputs[0]);
+                        d->src_add_open = false;
+                        cat_copy(d->notice, sizeof(d->notice), "Adding source directory...");
+                        d->notice_is_error = false;
+                    } else {
+                        cat_copy(d->notice, sizeof(d->notice), "Could not send add source directory request.");
+                        d->notice_is_error = true;
+                    }
                 }
             } else if (d->active == MZT_DLG_PLAYLIST_IMPORT) {
                 const char *p = p6_text_input_text(&d->inputs[0]);
                 const char *nm = p6_text_input_text(&d->inputs[1]);
-                if (p[0] != '\0' && ipc != NULL) (void)mzt_ipc_playlist_import_file(ipc, p, nm);
+                if (p[0] != '\0' && ipc != NULL) {
+                    (void)mzt_ipc_playlist_import_file_ex(ipc, p, nm, d->pl_exact_only, true);
+                }
             } else if (d->active == MZT_DLG_SCROBBLE_CREDS) {
                 dlg_submit_scrobble_creds(ui, ipc, win);
             } else if (d->active == MZT_DLG_CHECKPOINT_RESTORE) {

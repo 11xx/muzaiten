@@ -3748,15 +3748,30 @@ QJsonObject RuntimeIpcV2::handleLibraryRootsAdd(const QJsonObject &args)
     if (m_core.m_database == nullptr) {
         return makeError(QStringLiteral("Library database is unavailable"), QStringLiteral("unavailable"));
     }
+    const int targetId = args.value(QStringLiteral("id")).toInt(0);
     const QString cleaned = cleanDirPath(args.value(QStringLiteral("path")).toString());
-    if (cleaned.isEmpty()) {
+    if (cleaned.isEmpty() && targetId <= 0) {
         return makeError(QStringLiteral("library-roots-add requires a non-empty \"path\""),
                          QStringLiteral("invalid-request"));
     }
-    const QFileInfo info(cleaned);
-    if (!info.exists() || !info.isDir()) {
-        return makeError(QStringLiteral("Directory does not exist: %1").arg(cleaned),
-                         QStringLiteral("not-found"));
+    const QVector<ScanRoot> precheck = m_core.m_database->scanRoots();
+    bool matchesExisting = false;
+    for (const ScanRoot &r : precheck) {
+        if ((targetId > 0 && r.id == targetId)
+            || (!cleaned.isEmpty() && cleanDirPath(r.path) == cleaned)) {
+            matchesExisting = true;
+            break;
+        }
+    }
+    if (!matchesExisting) {
+        if (cleaned.isEmpty()) {
+            return makeError(QStringLiteral("Source directory not found"), QStringLiteral("not-found"));
+        }
+        const QFileInfo info(cleaned);
+        if (!info.exists() || !info.isDir()) {
+            return makeError(QStringLiteral("Directory does not exist: %1").arg(cleaned),
+                             QStringLiteral("not-found"));
+        }
     }
 
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
@@ -3772,13 +3787,14 @@ QJsonObject RuntimeIpcV2::handleLibraryRootsAdd(const QJsonObject &args)
     const bool libraryEnabled = args.value(QStringLiteral("library_enabled")).toBool(true);
 
     auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    m_core.beginLibraryRootsUpdate([this, cleaned, explicitName, hasScanEnabled, hasLibraryEnabled,
+    m_core.beginLibraryRootsUpdate([this, targetId, cleaned, explicitName, hasScanEnabled, hasLibraryEnabled,
                                     scanEnabled, libraryEnabled, sharedReply]() mutable {
         const QVector<ScanRoot> existing = m_core.m_database->scanRoots();
         ScanRoot target;
         bool found = false;
         for (const ScanRoot &r : existing) {
-            if (cleanDirPath(r.path) == cleaned) {
+            if ((targetId > 0 && r.id == targetId)
+                || (!cleaned.isEmpty() && cleanDirPath(r.path) == cleaned)) {
                 target = r;
                 found = true;
                 break;
@@ -4036,8 +4052,10 @@ QJsonObject RuntimeIpcV2::handleLibraryScanStart(const QJsonObject &args)
     const QString root = args.value(QStringLiteral("root")).toString().trimmed();
     const int rootId = args.value(QStringLiteral("root_id")).toInt(0);
     const bool force = args.value(QStringLiteral("force")).toBool(false);
+    QString cleanRoot;
     if (!root.isEmpty()) {
-        m_core.m_scanService->startScan(QDir::cleanPath(root), rootId);
+        cleanRoot = QDir::cleanPath(root);
+        m_core.m_scanService->startScan(cleanRoot, rootId);
     } else {
         m_core.m_scanService->scanEnabledSourceDirectories(force);
     }
@@ -4045,6 +4063,12 @@ QJsonObject RuntimeIpcV2::handleLibraryScanStart(const QJsonObject &args)
         {QStringLiteral("started"), true},
         {QStringLiteral("running"), m_core.m_scanService->running()},
         {QStringLiteral("scanning"), m_core.m_scanService->scanning()},
+        {QStringLiteral("root"), cleanRoot},
+        {QStringLiteral("root_id"), rootId},
+        {QStringLiteral("message"),
+         !cleanRoot.isEmpty()
+             ? QStringLiteral("Started scan of %1.").arg(cleanRoot)
+             : QStringLiteral("Started scan of enabled source directories.")},
     };
 }
 
@@ -6363,9 +6387,17 @@ QJsonObject RuntimeIpcV2::handlePlaybackResumeApply(const QJsonObject &args)
     }
 
     const QString action = args.value(QStringLiteral("action")).toString().trimmed().toLower();
-    if (action != QLatin1String("resume") && action != QLatin1String("dismiss")) {
-        return makeError(QStringLiteral("playback-resume-apply requires \"action\" of resume or dismiss"),
+    if (action != QLatin1String("resume") && action != QLatin1String("dismiss") && action != QLatin1String("settings")) {
+        return makeError(QStringLiteral("playback-resume-apply requires \"action\" of resume, dismiss, or settings"),
                          QStringLiteral("invalid-request"));
+    }
+
+    if (action == QLatin1String("settings")) {
+        publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("resume")});
+        QJsonObject out = handlePlaybackResumeStatus();
+        out.insert(QStringLiteral("action"), QStringLiteral("settings"));
+        out.insert(QStringLiteral("message"), QStringLiteral("Playback resume settings saved."));
+        return out;
     }
 
     if (action == QLatin1String("dismiss")) {
@@ -7183,6 +7215,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
     const QString filePath = fi.absoluteFilePath();
     const QString explicitName = args.value(QStringLiteral("name")).toString().trimmed();
     const bool exactOnly = args.value(QStringLiteral("exact_only")).toBool(false);
+    const bool dryRun = args.value(QStringLiteral("dry_run")).toBool(false);
 
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
     if (!reply) {
@@ -7190,12 +7223,19 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
         return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
     }
 
+    struct ImportPreviewRow {
+        QString status;
+        QString title;
+        QString artist;
+        QString resolved;
+    };
     struct ImportWorkResult {
         QString error;
         QString playlistName;
         QString comment;
         QVector<PlaylistItem> matchedItems;
         QStringList matchedPaths;
+        QVector<ImportPreviewRow> previewRows;
         int totalEntries = 0;
         int importedCount = 0;
         int unmatchedCount = 0;
@@ -7295,8 +7335,20 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
                     }
                 }
 
+                ImportPreviewRow prow;
+                prow.title = !entry.title.isEmpty() ? entry.title : QFileInfo(entry.directPath).completeBaseName();
+                prow.artist = entry.artist;
                 if (outcome.decision == PlaylistMatcher::Decision::Matched
                     || outcome.decision == PlaylistMatcher::Decision::Approximate) {
+                    prow.status = outcome.decision == PlaylistMatcher::Decision::Matched
+                        ? QStringLiteral("matched")
+                        : QStringLiteral("approx");
+                    if (prow.title.isEmpty()) prow.title = outcome.best.title;
+                    if (prow.artist.isEmpty()) prow.artist = outcome.best.artistName;
+                    prow.resolved = !outcome.best.artistName.isEmpty()
+                        ? QStringLiteral("%1 - %2").arg(outcome.best.artistName, outcome.best.title)
+                        : (!outcome.best.title.isEmpty() ? outcome.best.title : outcome.best.path);
+
                     PlaylistItem item;
                     item.trackPath = outcome.best.path;
                     item.titleSnapshot = outcome.best.title;
@@ -7312,12 +7364,16 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
                     out.matchedPaths.push_back(outcome.best.path);
                     ++out.importedCount;
                 } else {
+                    prow.status = outcome.decision == PlaylistMatcher::Decision::MultiMatch
+                        ? QStringLiteral("multi")
+                        : QStringLiteral("pending");
                     ++out.unmatchedCount;
                 }
+                out.previewRows.push_back(std::move(prow));
             }
             return out;
         },
-        [this, ctx, sharedReply](Async::Result<ImportWorkResult> res) mutable {
+        [this, ctx, sharedReply, dryRun, exactOnly](Async::Result<ImportWorkResult> res) mutable {
             ctx->deleteLater();
             if (!*sharedReply) return;
             if (!res.ok() || !res.value) {
@@ -7331,6 +7387,36 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
                 return;
             }
 
+            QJsonArray entriesArr;
+            for (const ImportPreviewRow &row : work.previewRows) {
+                entriesArr.append(QJsonObject{
+                    {QStringLiteral("status"), row.status},
+                    {QStringLiteral("title"), row.title},
+                    {QStringLiteral("artist"), row.artist},
+                    {QStringLiteral("resolved"), row.resolved},
+                });
+            }
+
+            if (dryRun) {
+                const QString previewMsg = QStringLiteral("Matched %1 of %2 tracks for \"%3\" (%4 unmatched). Press Add to create playlist.")
+                    .arg(work.importedCount)
+                    .arg(work.totalEntries)
+                    .arg(work.playlistName)
+                    .arg(work.unmatchedCount);
+                (*sharedReply)({
+                    {QStringLiteral("dry_run"), true},
+                    {QStringLiteral("exact_only"), exactOnly},
+                    {QStringLiteral("name"), work.playlistName},
+                    {QStringLiteral("matched_count"), work.importedCount},
+                    {QStringLiteral("imported_count"), work.importedCount},
+                    {QStringLiteral("unmatched_count"), work.unmatchedCount},
+                    {QStringLiteral("total_entries"), work.totalEntries},
+                    {QStringLiteral("entries"), entriesArr},
+                    {QStringLiteral("message"), previewMsg},
+                });
+                return;
+            }
+
             const QString summaryMsg = QStringLiteral("Imported %1 of %2 tracks into \"%3\" (%4 unmatched).")
                 .arg(work.importedCount)
                 .arg(work.totalEntries)
@@ -7338,7 +7424,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
                 .arg(work.unmatchedCount);
 
             if (m_core.m_selectedHistory && m_core.m_catalogueOwner) {
-                auto submitCore = [this, work, summaryMsg, sharedReply](const QVector<Track> &tracks) mutable {
+                auto submitCore = [this, work, summaryMsg, entriesArr, exactOnly, sharedReply](const QVector<Track> &tracks) mutable {
                     using namespace muzaiten::domain;
                     CreatePlaylist cmd;
                     cmd.name = work.playlistName.toStdString();
@@ -7349,7 +7435,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
                     const auto cmdId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
                     const auto sent = m_core.m_catalogueOwner->submit(
                         this, CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
-                        [this, work, summaryMsg, sharedReply](CoreResult<CoreCommandOutcome> out) mutable {
+                        [this, work, summaryMsg, entriesArr, exactOnly, sharedReply](CoreResult<CoreCommandOutcome> out) mutable {
                             if (!*sharedReply) return;
                             if (!out) {
                                 (*sharedReply)(makeError(QString::fromStdString(out.error().detail)));
@@ -7357,13 +7443,17 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
                             }
                             notifyPlaylistsChanged();
                             (*sharedReply)({
+                                {QStringLiteral("dry_run"), false},
+                                {QStringLiteral("exact_only"), exactOnly},
                                 {QStringLiteral("playlist_id"), 0},
                                 {QStringLiteral("core_id"), QString::fromStdString(out->playlistId.value_or(""))},
                                 {QStringLiteral("is_core"), true},
                                 {QStringLiteral("name"), work.playlistName},
+                                {QStringLiteral("matched_count"), work.importedCount},
                                 {QStringLiteral("imported_count"), static_cast<int>(out->occurrenceIds.size())},
                                 {QStringLiteral("unmatched_count"), work.unmatchedCount},
                                 {QStringLiteral("total_entries"), work.totalEntries},
+                                {QStringLiteral("entries"), entriesArr},
                                 {QStringLiteral("message"), summaryMsg},
                             });
                         });
@@ -7423,12 +7513,16 @@ QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
             }
             notifyPlaylistsChanged();
             (*sharedReply)({
+                {QStringLiteral("dry_run"), false},
+                {QStringLiteral("exact_only"), exactOnly},
                 {QStringLiteral("playlist_id"), playlistId},
                 {QStringLiteral("is_core"), false},
                 {QStringLiteral("name"), work.playlistName},
+                {QStringLiteral("matched_count"), work.importedCount},
                 {QStringLiteral("imported_count"), work.importedCount},
                 {QStringLiteral("unmatched_count"), work.unmatchedCount},
                 {QStringLiteral("total_entries"), work.totalEntries},
+                {QStringLiteral("entries"), entriesArr},
                 {QStringLiteral("message"), summaryMsg},
             });
         });

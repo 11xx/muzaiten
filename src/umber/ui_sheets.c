@@ -452,13 +452,15 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                 mzt_push_node(ui->sheet_gctx, &bsav);
             }
         } else {
+            if (ipc != NULL && ipc->ext_manager_notice_rev != ui->ext_mgr_notice_seen_rev) {
+                ui->ext_mgr_notice_seen_rev = ipc->ext_manager_notice_rev;
+                ui->auth_notice[0] = '\0';
+                ui->auth_notice_is_error = false;
+            }
             bool has_signin = (ipc != NULL && (ipc->ext_signin.active || ipc->ext_signin.stage[0] != '\0'));
             bool secret_signin = (ipc != NULL && ipc->ext_signin.active &&
                                   ipc->ext_signin.can_answer && ipc->ext_signin.prompt_secret);
-            bool vault_open = ui->ext_mgr_vault_expanded ||
-                              ui->auth_password.byte_len > 0U ||
-                              ui->auth_password.reveal ||
-                              secret_signin;
+            bool vault_open = ui->ext_mgr_vault_expanded || secret_signin;
             bool has_notice = (ui->auth_notice[0] != '\0' || (ipc != NULL && ipc->ext_manager_notice[0] != '\0'));
 
             /* Progressive-disclosure inline Install bar (opened via Manage -> Install from path or URL...) */
@@ -1060,8 +1062,20 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             if (ext_n == 0U) {
                 ui->ext_mgr_list_max_scroll = 0.0;
                 ui->ext_mgr_list_scroll_y = 0.0;
-                mzt_emit_text(ui, ID_SH_EXT_LIST_VP, &list_body, "No extensions installed.",
-                              STYLE_SMALL, th->text_muted, true, false, lbclip);
+                if (!two_col_mgr && list_body.height >= 50.0f) {
+                    gishur_box em = {list_body.x + 8.0f, list_body.y + 8.0f, list_body.width - 16.0f, 18.0f,
+                                     gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_text(ui, ID_SH_EXT_LIST_VP, &em, "No extensions installed.",
+                                  STYLE_SMALL, th->text_muted, true, false, lbclip);
+                    gishur_box bi = {list_body.x + floorf((list_body.width - 104.0f) * 0.5f), list_body.y + 30.0f,
+                                     104.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_kv_button(ui, ID_SH_EXT_LIST_VP, &bi, "Install...", true, false,
+                                       !popup_blocks_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bi), lbclip);
+                    ext_mgr_push_clipped(ui, MZT_MGR_HIT_INSTALL_OPEN, &bi, &list_body, 0, 0);
+                } else {
+                    mzt_emit_text(ui, ID_SH_EXT_LIST_VP, &list_body, "No extensions installed.",
+                                  STYLE_SMALL, th->text_muted, true, false, lbclip);
+                }
             } else {
                 float row_h = 32.0f;
                 float total_h = (float)ext_n * row_h + 4.0f;
@@ -1119,9 +1133,20 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             if (ext_n == 0U) {
                 ui->ext_mgr_detail_max_scroll = 0.0;
                 ui->ext_mgr_detail_scroll_y = 0.0;
-                mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &b,
-                              "Select an extension to view status, account, and capabilities.",
-                              STYLE_CAPTION, th->text_muted, true, false, dclip);
+                float cy = b.y + floorf(b.height * 0.34f);
+                gishur_box et = {b.x + 16.0f, cy, b.width - 32.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &et, "No extensions installed",
+                              STYLE_SMALL_BOLD, th->text_primary, true, false, dclip);
+                gishur_box es = {b.x + 16.0f, cy + 24.0f, b.width - 32.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &es,
+                              "Install an extension from a local archive path or release URL.",
+                              STYLE_CAPTION, th->text_secondary, true, false, dclip);
+                float bw_ins = 112.0f;
+                gishur_box bins = {b.x + floorf((b.width - bw_ins) * 0.5f), cy + 54.0f, bw_ins, 28.0f,
+                                   gishur_attach_idx_invalid(), 0U};
+                mzt_emit_kv_button(ui, ID_SH_EXT_DETAIL_VP, &bins, "Install...", true, ui->ext_mgr_install_open,
+                                   !popup_blocks_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bins), dclip);
+                ext_mgr_push_clipped(ui, MZT_MGR_HIT_INSTALL_OPEN, &bins, &b, 0, 0);
             } else {
                 const mzt_ext_info *sel = &ipc->extensions[ui->ext_mgr_selected];
                 int active_conns = 0;
@@ -1608,21 +1633,50 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                 if (sel->connections[ci].retired) retired_conns++;
                 else active_conns++;
             }
-            const char *items[6];
-            items[0] = active_conns > 0 ? "Re-sign in..." : "Sign in...";
-            items[1] = retired_conns > 0
+            const char *items[10];
+            int item_codes[10];
+            bool item_danger[10];
+            int n_items = 0;
+
+            items[n_items] = active_conns > 0 ? "Re-sign in..." : "Sign in...";
+            item_codes[n_items] = 0; item_danger[n_items] = false; n_items++;
+
+            items[n_items] = retired_conns > 0
                 ? (ui->ext_mgr_show_retired
                     ? mzt_arena_printf(ui, "Hide retired accounts (%d)", retired_conns)
                     : mzt_arena_printf(ui, "Accounts & retired (%d)", retired_conns))
                 : mzt_arena_printf(ui, "Accounts & retired (%d)", sel->connection_count);
-            items[2] = sel->enabled ? "Disable" : "Enable";
-            items[3] = "Check for updates";
-            items[4] = "Install from path or URL...";
-            items[5] = "Remove";
+            item_codes[n_items] = 1; item_danger[n_items] = false; n_items++;
 
-            float pw_pop = 216.0f;
+            items[n_items] = sel->enabled ? "Disable" : "Enable";
+            item_codes[n_items] = 2; item_danger[n_items] = false; n_items++;
+
+            items[n_items] = "Check for updates";
+            item_codes[n_items] = 3; item_danger[n_items] = false; n_items++;
+
+            items[n_items] = "Install from path or URL...";
+            item_codes[n_items] = 4; item_danger[n_items] = false; n_items++;
+
+            /* Emit explicit named per-account removal actions only for active connections */
+            for (int ci = 0; ci < sel->connection_count && n_items < 10; ++ci) {
+                const mzt_ext_conn *cn = &sel->connections[ci];
+                if (cn->retired) continue;
+                const char *clbl = cn->account_label[0] ? cn->account_label
+                                 : (cn->account_handle[0] ? cn->account_handle : cn->connection);
+                items[n_items] = mzt_arena_printf(ui, "Remove connection: %s", clbl);
+                item_codes[n_items] = 100 + ci;
+                item_danger[n_items] = true;
+                n_items++;
+            }
+
+            float pw_pop = 224.0f;
+            for (int mi = 0; mi < n_items; ++mi) {
+                float lw = mzt_measure_text_w(ui, items[mi], STYLE_SMALL) + 28.0f;
+                if (lw > pw_pop) pw_pop = lw;
+            }
+            if (pw_pop > vw - 16.0f) pw_pop = vw - 16.0f;
             float row_h = 26.0f;
-            float ph_pop = 6.0f * row_h + 10.0f;
+            float ph_pop = (float)n_items * row_h + 10.0f;
             float px = ui->ext_mgr_manage_anchor.x;
             float py = ui->ext_mgr_manage_anchor.y + ui->ext_mgr_manage_anchor.height + 4.0f;
             if (py + ph_pop > vh - 8.0f) py = ui->ext_mgr_manage_anchor.y - ph_pop - 4.0f;
@@ -1634,15 +1688,16 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             mzt_emit_shadow(ui, ID_SH_EXT_POPUP, &pr, 6.0f, 14.0f, 4.0f, th->shadow_soft, 0U);
             mzt_emit_fill(ui, ID_SH_EXT_POPUP, &pr, 6.0f, th->popup_bg, 0U);
             mzt_emit_border(ui, ID_SH_EXT_POPUP, &pr, 6.0f, 1.0f, th->btn_border, 0U);
-            for (int mi = 0; mi < 6; ++mi) {
+            for (int mi = 0; mi < n_items; ++mi) {
                 gishur_box rb = {px + 5.0f, py + 5.0f + (float)mi * row_h, pw_pop - 10.0f, row_h,
                                  gishur_attach_idx_invalid(), 0U};
                 bool hov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rb);
                 if (hov) mzt_emit_fill(ui, ID_SH_EXT_POPUP, &rb, 4.0f, th->accent, 0U);
                 gishur_box rtb = {rb.x + 8.0f, rb.y, rb.width - 16.0f, rb.height, gishur_attach_idx_invalid(), 0U};
-                uint32_t fg = hov ? th->text_on_accent : (mi == 5 ? th->err_text : th->text_primary);
-                mzt_emit_text(ui, ID_SH_EXT_POPUP, &rtb, items[mi], STYLE_SMALL, fg, false, false, 0U);
-                (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_MANAGE_ITEM, &rb, ui->ext_mgr_selected, mi);
+                uint32_t fg = hov ? th->text_on_accent : (item_danger[mi] ? th->err_text : th->text_primary);
+                mzt_emit_text(ui, ID_SH_EXT_POPUP, &rtb, mzt_arena_ellipsize(ui, items[mi], rtb.width, STYLE_SMALL),
+                              STYLE_SMALL, fg, false, false, 0U);
+                (void)mzt_ext_mgr_hits_push(ui, MZT_MGR_HIT_MANAGE_ITEM, &rb, ui->ext_mgr_selected, item_codes[mi]);
             }
         }
 

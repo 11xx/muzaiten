@@ -148,12 +148,22 @@ void mzt_layout_apply_preset(mzt_layout_config *cfg, mzt_preset preset) {
     cfg->album_art_resolution = 512;
 
     snprintf(cfg->ti_align, sizeof(cfg->ti_align), "left");
+    snprintf(cfg->ti_vert_align, sizeof(cfg->ti_vert_align), "top");
     cfg->ti_line_spacing = 2;
     cfg->ti_overflow_scroll = false;
     snprintf(cfg->ti_separator, sizeof(cfg->ti_separator), " · ");
+    cfg->ti_item_spacing = 1;
+    static const int DEF_TI_OPACITY[6] = {90, 55, 55, 42, 42, 36};
+    static const int DEF_TI_SIZE[6] = {1, 0, 0, 0, 0, -1};
     for (int i = 0; i < 6; ++i) {
         cfg->ti_field_order[i] = i;
         cfg->ti_field_visible[i] = true;
+        cfg->ti_field_opacity[i] = DEF_TI_OPACITY[i];
+        cfg->ti_field_size[i] = DEF_TI_SIZE[i];
+    }
+    for (int i = 0; i < 4; ++i) {
+        cfg->ti_meta_visible[i] = (i < 3);
+        cfg->ti_meta_when[i] = 0;
     }
 
     mzt_col_table_init_tracks(&cfg->track_cols);
@@ -254,6 +264,7 @@ bool mzt_layout_equals(const mzt_layout_config *a, const mzt_layout_config *b) {
         a->show_nav_bar != b->show_nav_bar ||
         a->show_artist_sidebar != b->show_artist_sidebar ||
         a->show_album_grid != b->show_album_grid ||
+        a->show_tracks_pane != b->show_tracks_pane ||
         a->show_right_sidebar != b->show_right_sidebar ||
         a->show_right_queue != b->show_right_queue ||
         a->show_right_track_info != b->show_right_track_info ||
@@ -321,6 +332,31 @@ bool mzt_layout_equals(const mzt_layout_config *a, const mzt_layout_config *b) {
         a->ext_list_row_height != b->ext_list_row_height ||
         a->album_art_resolution != b->album_art_resolution) {
         return false;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (a->panel_order[i] != b->panel_order[i]) return false;
+    }
+    if (strcasecmp(a->ti_align, b->ti_align) != 0 ||
+        strcasecmp(a->ti_vert_align, b->ti_vert_align) != 0 ||
+        a->ti_line_spacing != b->ti_line_spacing ||
+        a->ti_overflow_scroll != b->ti_overflow_scroll ||
+        strcmp(a->ti_separator, b->ti_separator) != 0 ||
+        a->ti_item_spacing != b->ti_item_spacing) {
+        return false;
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (a->ti_field_order[i] != b->ti_field_order[i] ||
+            a->ti_field_visible[i] != b->ti_field_visible[i] ||
+            a->ti_field_opacity[i] != b->ti_field_opacity[i] ||
+            a->ti_field_size[i] != b->ti_field_size[i]) {
+            return false;
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (a->ti_meta_visible[i] != b->ti_meta_visible[i] ||
+            a->ti_meta_when[i] != b->ti_meta_when[i]) {
+            return false;
+        }
     }
     if (!mzt_col_table_equals(&a->track_cols, &b->track_cols) ||
         !mzt_col_table_equals(&a->queue_cols, &b->queue_cols) ||

@@ -3271,6 +3271,46 @@ void RuntimeIpcV2Test::slice5DialogsAndScrobblers()
                  qPrintable(QJsonDocument(rootsAdded).toJson(QJsonDocument::Compact)));
         QCOMPARE(rootsAdded.value(QStringLiteral("roots")).toArray().size(), 2);
 
+        // Update scan_enabled and library_enabled flags on the existing root
+        int extraRootId = 0;
+        for (const QJsonValue &rv : rootsAdded.value(QStringLiteral("roots")).toArray()) {
+            const QJsonObject ro = rv.toObject();
+            if (ro.value(QStringLiteral("path")).toString() == extraRoot) {
+                extraRootId = ro.value(QStringLiteral("id")).toInt(0);
+            }
+        }
+        QVERIFY(extraRootId > 0);
+        const QJsonObject rootsUpdated = admin.request(QStringLiteral("library-roots-add"), {
+            {QStringLiteral("id"), extraRootId},
+            {QStringLiteral("path"), extraRoot},
+            {QStringLiteral("scan_enabled"), false},
+            {QStringLiteral("library_enabled"), false},
+        });
+        QVERIFY2(rootsUpdated.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(rootsUpdated).toJson(QJsonDocument::Compact)));
+        bool sawUpdatedFlags = false;
+        for (const QJsonValue &rv : rootsUpdated.value(QStringLiteral("roots")).toArray()) {
+            const QJsonObject ro = rv.toObject();
+            if (ro.value(QStringLiteral("id")).toInt(0) == extraRootId) {
+                QCOMPARE(ro.value(QStringLiteral("scan_enabled")).toBool(true), false);
+                QCOMPARE(ro.value(QStringLiteral("library_enabled")).toBool(true), false);
+                sawUpdatedFlags = true;
+            }
+        }
+        QVERIFY(sawUpdatedFlags);
+
+        // Scoped single-root scan request reports the targeted root cleanly
+        const QJsonObject scanSel = admin.request(QStringLiteral("library-scan-start"), {
+            {QStringLiteral("root"), extraRoot},
+            {QStringLiteral("root_id"), extraRootId},
+            {QStringLiteral("force"), false},
+        });
+        QVERIFY2(scanSel.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(scanSel).toJson(QJsonDocument::Compact)));
+        QCOMPARE(scanSel.value(QStringLiteral("root")).toString(), extraRoot);
+        QCOMPARE(scanSel.value(QStringLiteral("root_id")).toInt(), extraRootId);
+        (void)admin.request(QStringLiteral("library-scan-cancel"));
+
         const QJsonObject rootsRemoved = admin.request(QStringLiteral("library-roots-remove"), {
             {QStringLiteral("path"), extraRoot},
         });
@@ -3358,6 +3398,33 @@ void RuntimeIpcV2Test::slice5DialogsAndScrobblers()
         QVERIFY(resume0.contains(QStringLiteral("position_sec")));
         QVERIFY(resume0.contains(QStringLiteral("duration_sec")));
         QVERIFY(resume0.contains(QStringLiteral("saved_at")));
+        QCOMPARE(resume0.value(QStringLiteral("save_position")).toBool(), true);
+        QCOMPARE(resume0.value(QStringLiteral("restore_state")).toBool(), true);
+
+        const QJsonObject resumeSaveOff = admin.request(QStringLiteral("playback-resume-apply"), {
+            {QStringLiteral("action"), QStringLiteral("settings")},
+            {QStringLiteral("save_position"), false},
+            {QStringLiteral("restore_state"), false},
+        });
+        QVERIFY2(resumeSaveOff.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(resumeSaveOff).toJson(QJsonDocument::Compact)));
+        QCOMPARE(resumeSaveOff.value(QStringLiteral("action")).toString(), QStringLiteral("settings"));
+        QCOMPARE(resumeSaveOff.value(QStringLiteral("save_position")).toBool(true), false);
+        QCOMPARE(resumeSaveOff.value(QStringLiteral("restore_state")).toBool(true), false);
+
+        const QJsonObject resumeAfter = admin.request(QStringLiteral("playback-resume-status"));
+        QVERIFY(resumeAfter.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(resumeAfter.value(QStringLiteral("save_position")).toBool(true), false);
+        QCOMPARE(resumeAfter.value(QStringLiteral("restore_state")).toBool(true), false);
+
+        const QJsonObject resumeRestore = admin.request(QStringLiteral("playback-resume-apply"), {
+            {QStringLiteral("action"), QStringLiteral("settings")},
+            {QStringLiteral("save_position"), true},
+            {QStringLiteral("restore_state"), true},
+        });
+        QVERIFY(resumeRestore.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(resumeRestore.value(QStringLiteral("save_position")).toBool(), true);
+        QCOMPARE(resumeRestore.value(QStringLiteral("restore_state")).toBool(), true);
 
         const QJsonObject resumeDismiss = admin.request(QStringLiteral("playback-resume-apply"), {
             {QStringLiteral("action"), QStringLiteral("dismiss")},
@@ -3423,6 +3490,17 @@ void RuntimeIpcV2Test::slice5DialogsAndScrobblers()
         QVERIFY(saStatus.value(QStringLiteral("ok")).toBool());
         QCOMPARE(saStatus.value(QStringLiteral("mode")).toString(), QStringLiteral("count"));
         QCOMPARE(saStatus.value(QStringLiteral("remaining")).toInt(), 4);
+
+        const QJsonObject saMinutes = admin.request(QStringLiteral("stop-after-set"), {
+            {QStringLiteral("mode"), QStringLiteral("minutes")},
+            {QStringLiteral("minutes"), 15},
+        });
+        QVERIFY2(saMinutes.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(saMinutes).toJson(QJsonDocument::Compact)));
+        QCOMPARE(saMinutes.value(QStringLiteral("mode")).toString(), QStringLiteral("minutes"));
+        QCOMPARE(saMinutes.value(QStringLiteral("active")).toBool(), true);
+        QVERIFY(saMinutes.value(QStringLiteral("remaining")).toInt() >= 14);
+        QVERIFY(saMinutes.value(QStringLiteral("remaining_ms")).toInteger() > 0);
 
         const QJsonObject saOff = admin.request(QStringLiteral("stop-after-set"), {
             {QStringLiteral("mode"), QStringLiteral("off")},
@@ -3646,16 +3724,73 @@ void RuntimeIpcV2Test::slice5DialogsAndScrobblers()
             QCOMPARE(f.write(body), body.size());
         }
 
+        // Dry-run preview + exact_only behavior must not mutate playlists
+        const QString fuzzyM3uPath = QDir(fx.tempDir.path()).filePath(QStringLiteral("fuzzy_import.m3u8"));
+        {
+            QFile f(fuzzyM3uPath);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+            const QByteArray body = QStringLiteral(
+                "#EXTM3U\n"
+                "#EXTINF:2,Artist Alpha - Café Sunrise\n"
+                "/missing/exact-only-meta-match.flac\n"
+                "#EXTINF:3,Artist Beta Neon Drift\n"
+                "/missing/fuzzy-match-entry.flac\n"
+                "#EXTINF:180,Unknown Artist - Missing Song\n"
+                "/nonexistent/missing-track-9999.flac\n")
+                .toUtf8();
+            QCOMPARE(f.write(body), body.size());
+        }
+        const qsizetype playlistsBefore = admin.request(QStringLiteral("playlists-list"))
+            .value(QStringLiteral("playlists")).toArray().size();
+
+        const QJsonObject dryFuzzy = admin.request(QStringLiteral("playlist-import-file"), {
+            {QStringLiteral("path"), fuzzyM3uPath},
+            {QStringLiteral("name"), QStringLiteral("Dry Fuzzy")},
+            {QStringLiteral("dry_run"), true},
+            {QStringLiteral("exact_only"), false},
+        });
+        QVERIFY2(dryFuzzy.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(dryFuzzy).toJson(QJsonDocument::Compact)));
+        QCOMPARE(dryFuzzy.value(QStringLiteral("dry_run")).toBool(), true);
+        QCOMPARE(dryFuzzy.value(QStringLiteral("exact_only")).toBool(), false);
+        QCOMPARE(dryFuzzy.value(QStringLiteral("entries")).toArray().size(), 3);
+        const int dryFuzzyMatched = dryFuzzy.value(QStringLiteral("matched_count")).toInt();
+        QVERIFY(dryFuzzyMatched >= 1);
+
+        const QJsonObject dryExact = admin.request(QStringLiteral("playlist-import-file"), {
+            {QStringLiteral("path"), fuzzyM3uPath},
+            {QStringLiteral("name"), QStringLiteral("Dry Exact")},
+            {QStringLiteral("dry_run"), true},
+            {QStringLiteral("exact_only"), true},
+        });
+        QVERIFY2(dryExact.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(dryExact).toJson(QJsonDocument::Compact)));
+        QCOMPARE(dryExact.value(QStringLiteral("dry_run")).toBool(), true);
+        QCOMPARE(dryExact.value(QStringLiteral("exact_only")).toBool(), true);
+        QCOMPARE(dryExact.value(QStringLiteral("matched_count")).toInt(), 1);
+        QCOMPARE(dryExact.value(QStringLiteral("unmatched_count")).toInt(), 2);
+        QVERIFY(dryExact.value(QStringLiteral("matched_count")).toInt() <= dryFuzzyMatched);
+
+        // Neither dry_run call may write any playlist
+        const qsizetype playlistsAfterDry = admin.request(QStringLiteral("playlists-list"))
+            .value(QStringLiteral("playlists")).toArray().size();
+        QCOMPARE(playlistsAfterDry, playlistsBefore);
+
         subscriber.clearEvents();
         const QJsonObject impRep = admin.request(QStringLiteral("playlist-import-file"), {
             {QStringLiteral("path"), m3uPath},
             {QStringLiteral("name"), QStringLiteral("Imported Mix")},
+            {QStringLiteral("dry_run"), false},
+            {QStringLiteral("exact_only"), true},
         });
         QVERIFY2(impRep.value(QStringLiteral("ok")).toBool(),
                  qPrintable(QJsonDocument(impRep).toJson(QJsonDocument::Compact)));
+        QCOMPARE(impRep.value(QStringLiteral("dry_run")).toBool(), false);
+        QCOMPARE(impRep.value(QStringLiteral("exact_only")).toBool(), true);
         QCOMPARE(impRep.value(QStringLiteral("name")).toString(), QStringLiteral("Imported Mix"));
         QCOMPARE(impRep.value(QStringLiteral("imported_count")).toInt(), 2);
         QCOMPARE(impRep.value(QStringLiteral("unmatched_count")).toInt(), 1);
+        QCOMPARE(impRep.value(QStringLiteral("entries")).toArray().size(), 3);
         const qint64 plId = impRep.value(QStringLiteral("playlist_id")).toInteger();
         QVERIFY(plId > 0);
         assertNoEmDash(impRep);

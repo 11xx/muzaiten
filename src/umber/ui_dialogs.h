@@ -53,6 +53,10 @@ typedef enum mzt_dlg_hit_kind {
     MZT_DHIT_COMBO,
 } mzt_dlg_hit_kind;
 
+enum {
+    MZT_DLG_COMBO_MAX = 64,
+};
+
 typedef struct mzt_dlg_combo_popup {
     bool open;
     int combo_id;
@@ -63,8 +67,13 @@ typedef struct mzt_dlg_combo_popup {
     int selected_idx;
     int hover_idx;
     int count;
-    char labels[32][160];
-    int values[32];
+    double scroll_y;
+    double max_scroll;
+    mzt_overlay_scrollbar sb;
+    mzt_smooth_scroller smooth;
+    bool needs_initial_scroll;
+    char labels[MZT_DLG_COMBO_MAX][160];
+    int values[MZT_DLG_COMBO_MAX];
 } mzt_dlg_combo_popup;
 
 typedef struct mzt_dlg_hit {
@@ -115,6 +124,7 @@ typedef struct mzt_dialog_state {
     /* Transient status message inside active dialog */
     char notice[256];
     bool notice_is_error;
+    uint64_t notice_seen_rev;
 
     /* Per-dialog draft & selection state */
     char props_path[512];
@@ -198,9 +208,17 @@ typedef struct mzt_dialog_state {
     int genre_tab; /* 0=Aliases, 1=Ignored radio genres, 2=Vocabulary */
     bool genre_add_open;
     int panel_selected_idx;
+    int panel_order_draft[4];
+    bool panel_vis_draft[4]; /* 0=artists, 1=albums, 2=tracks, 3=right_sidebar */
     bool resume_save_pos;
     bool resume_restore_startup;
+    bool resume_draft_dirty;
     int scrob_storage_idx; /* 0=System keyring, 1=Passphrase vault, 2=Session memory */
+    char ti_align_draft[16];
+    int ti_line_spacing_draft;
+    bool ti_overflow_scroll_draft;
+    int ti_field_order_draft[6];
+    bool ti_field_visible_draft[6];
     int ti_vert_idx; /* 0=Top, 1=Center, 2=Bottom */
     int ti_sep_idx; /* 0=Middle dot, 1=Pipe, 2=Dash, 3=Space */
     int ti_item_spacing;

@@ -268,6 +268,21 @@ bool p6_text_input_clear(p6_text_input *ti) {
     return true;
 }
 
+void p6_text_input_reset(p6_text_input *ti) {
+    if (ti == NULL) return;
+    p6_text_input_clear_preedit(ti);
+    if (ti->text != NULL) ti->text[0] = '\0';
+    ti->len = 0U;
+    ti->caret = 0U;
+    ti->anchor = 0U;
+    ti->scroll_x = 0.0f;
+    ti->dragging = false;
+    ti->last_edit_kind = EDIT_KIND_OTHER;
+    ti->last_edit_caret = 0U;
+    free_undo_stack(&ti->undo_stack, &ti->undo_count, &ti->undo_cap);
+    free_undo_stack(&ti->redo_stack, &ti->redo_count, &ti->redo_cap);
+}
+
 void p6_text_input_select_all(p6_text_input *ti) {
     if (ti == NULL) return;
     ti->anchor = 0U;

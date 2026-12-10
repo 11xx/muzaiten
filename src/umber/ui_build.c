@@ -4656,19 +4656,33 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
         if (cfg->show_right_track_info) {
             gishur_decl ri = gishur_decl_default(gishur_id_make(ID_RS_INFO_PANE), n_rs);
             ri.axis = GISHUR_AXIS_VERTICAL;
+            ri.main_align = (strcasecmp(cfg->ti_vert_align, "center") == 0) ? GISHUR_ALIGN_CENTER
+                          : ((strcasecmp(cfg->ti_vert_align, "bottom") == 0) ? GISHUR_ALIGN_END : GISHUR_ALIGN_START);
             ri.cross_align = GISHUR_ALIGN_STRETCH;
             ri.width = gishur_size_grow(0.0f, 0.0f);
             ri.height = gishur_size_fixed(rh[1]);
             ri.padding = gishur_edges_xy(8.0f, 6.0f);
-            ri.gap = 2.0f;
+            int lsp = cfg->ti_line_spacing;
+            if (lsp < 0) lsp = 0;
+            if (lsp > 12) lsp = 12;
+            ri.gap = (float)lsp;
             ri.flags |= GISHUR_DECL_CLIP | GISHUR_DECL_MIN_ZERO_Y;
             gishur_node_idx n_ri = mzt_push_node(ui->gctx, &ri);
 
-            for (int i = 0; i < 6; ++i) {
-                gishur_decl ir = gishur_decl_default(gishur_id_make((uint64_t)(ID_RS_INFO_ROW_BASE + i)), n_ri);
+            int vis_slot = 0;
+            for (int pos = 0; pos < 6; ++pos) {
+                int fid = cfg->ti_field_order[pos];
+                if (fid < 0 || fid > 5) fid = pos;
+                if (!cfg->ti_field_visible[fid]) continue;
+                int fsz = cfg->ti_field_size[fid];
+                float ti_row_h = (fid == 0 ? 17.0f : 14.0f) + (float)fsz * 1.5f;
+                if (ti_row_h < 12.0f) ti_row_h = 12.0f;
+                if (ti_row_h > 28.0f) ti_row_h = 28.0f;
+                gishur_decl ir = gishur_decl_default(gishur_id_make((uint64_t)(ID_RS_INFO_ROW_BASE + vis_slot)), n_ri);
                 ir.width = gishur_size_grow(0.0f, 0.0f);
-                ir.height = gishur_size_fixed(i == 0 ? 17.0f : 14.0f);
+                ir.height = gishur_size_fixed(ti_row_h);
                 mzt_push_node(ui->gctx, &ir);
+                vis_slot++;
             }
         }
 
@@ -7300,28 +7314,73 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
             mzt_emit_fill_xywh(ui, ID_RS_INFO_PANE, b.x + 1.0f, b.y, b.width - 1.0f, 1.0f, 0.0f, th->hairline_dark, 0U);
             uint16_t ri_clip = mzt_push_clip(ui, &b);
 
-            /* Opacity ramp (90%, 55%, 55%, 42%, 42%, 36%) with clipped overflow */
+            /* Build per-field RGBA from configured opacity (10..100%) */
             uint8_t br = th->is_dark ? 235U : 36U;
-            uint32_t ramp[6] = {
-                MZT_RGBA(br, br, br, 230),
-                MZT_RGBA(br, br, br, 150),
-                MZT_RGBA(br, br, br, 150),
-                MZT_RGBA(br, br, br, 118),
-                MZT_RGBA(br, br, br, 118),
-                MZT_RGBA(br, br, br, 102),
-            };
+            uint32_t ramp[6];
+            static const int DEF_OP[6] = {90, 55, 55, 42, 42, 36};
+            for (int fi = 0; fi < 6; ++fi) {
+                int op = cfg->ti_field_opacity[fi];
+                if (op < 10 || op > 100) op = DEF_OP[fi];
+                int a = (op * 255 + 50) / 100;
+                if (a < 25) a = 25;
+                if (a > 255) a = 255;
+                ramp[fi] = MZT_RGBA(br, br, br, (uint8_t)a);
+            }
+
+            /* Format configured metadata separator with item spacing */
+            char sep_str[40];
+            {
+                const char *core_sep = "·";
+                bool is_space_sep = false;
+                if (strchr(cfg->ti_separator, '|') != NULL) core_sep = "|";
+                else if (strchr(cfg->ti_separator, '-') != NULL) core_sep = "-";
+                else if (strcmp(cfg->ti_separator, "  ") == 0 || strcmp(cfg->ti_separator, " ") == 0 ||
+                         cfg->ti_separator[0] == '\0') {
+                    is_space_sep = true;
+                }
+                int sp = cfg->ti_item_spacing;
+                if (sp < 0) sp = 0;
+                if (sp > 12) sp = 12;
+                size_t sp_pos = 0U;
+                if (is_space_sep) {
+                    int nsp = sp + 1;
+                    if (nsp > 16) nsp = 16;
+                    for (int k = 0; k < nsp && sp_pos + 1U < sizeof(sep_str); ++k) sep_str[sp_pos++] = ' ';
+                } else {
+                    for (int k = 0; k < sp && sp_pos + 6U < sizeof(sep_str); ++k) sep_str[sp_pos++] = ' ';
+                    size_t cl = strlen(core_sep);
+                    if (sp_pos + cl + 1U < sizeof(sep_str)) {
+                        memcpy(sep_str + sp_pos, core_sep, cl);
+                        sp_pos += cl;
+                    }
+                    for (int k = 0; k < sp && sp_pos + 1U < sizeof(sep_str); ++k) sep_str[sp_pos++] = ' ';
+                }
+                sep_str[sp_pos] = '\0';
+            }
+
             const char *info_lines[6] = {"", "", "", "", "", ""};
+            char meta_fmt_tok[96] = "";
+            char meta_dur_tok[32] = "";
+            char meta_sz_tok[32] = "";
+            char meta_br_tok[32] = "";
+
             if (ipc->conn == MZT_CONN_DEMO) {
-                char d_s[32];
-                mzt_format_duration(active_tr != NULL ? active_tr->duration_sec : 0.0, d_s);
-                const char *tech = mzt_arena_printf(ui, "%s · %s · %s", d_s,
-                                                    (active_tr != NULL && active_tr->file_size[0]) ? active_tr->file_size : "28.4 MB",
-                                                    (active_tr != NULL && active_tr->format[0]) ? active_tr->format : "FLAC");
+                if (active_tr != NULL && active_tr->duration_sec > 0.01) {
+                    mzt_format_duration(active_tr->duration_sec, meta_dur_tok);
+                }
+                if (active_tr != NULL && active_tr->file_size[0] != '\0') {
+                    snprintf(meta_sz_tok, sizeof(meta_sz_tok), "%s", active_tr->file_size);
+                } else {
+                    snprintf(meta_sz_tok, sizeof(meta_sz_tok), "28.4 MB");
+                }
+                snprintf(meta_fmt_tok, sizeof(meta_fmt_tok), "%s",
+                         (active_tr != NULL && active_tr->format[0]) ? active_tr->format : "FLAC");
+                snprintf(meta_br_tok, sizeof(meta_br_tok), "960 kbps");
+
                 info_lines[0] = active_tr != NULL ? active_tr->title : "No track";
                 info_lines[1] = active_tr != NULL ? active_tr->artist : "-";
                 info_lines[2] = active_tr != NULL ? active_tr->album : "-";
                 info_lines[3] = active_tr != NULL ? (active_tr->release_date[0] ? active_tr->release_date : active_tr->year) : "-";
-                info_lines[4] = tech;
                 info_lines[5] = (active_tr != NULL && active_tr->path[0]) ? active_tr->path : "Local Library";
             } else {
                 const mzt_track_details *td = (ipc->track_details.loaded &&
@@ -7350,47 +7409,53 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                           : (td != NULL ? td->track.bitrate_kbps : 0);
                 int64_t li_sz = (td != NULL && td->file_size > 0) ? td->file_size : 0;
 
-                char tech_buf[160] = "";
-                size_t tpos = 0U;
-                if (li_dur > 0.01) {
-                    char ds[32];
-                    mzt_format_duration(li_dur, ds);
-                    int w = snprintf(tech_buf + tpos, sizeof(tech_buf) - tpos, "%s", ds);
-                    if (w > 0) tpos += (size_t)w;
+                if (li_dur > 0.01) mzt_format_duration(li_dur, meta_dur_tok);
+                if (li_sz > 0) mzt_format_bytes((uint64_t)li_sz, meta_sz_tok);
+                if (li_br > 0) snprintf(meta_br_tok, sizeof(meta_br_tok), "%d kbps", li_br);
+                size_t fpos = 0U;
+                if (li_codec[0] != '\0') {
+                    int w = snprintf(meta_fmt_tok + fpos, sizeof(meta_fmt_tok) - fpos, "%s", li_codec);
+                    if (w > 0) fpos += (size_t)w;
                 }
-                if (li_sz > 0 && tpos + 8U < sizeof(tech_buf)) {
-                    char szb[24];
-                    mzt_format_bytes((uint64_t)li_sz, szb);
-                    int w = snprintf(tech_buf + tpos, sizeof(tech_buf) - tpos, "%s%s", tpos > 0U ? " · " : "", szb);
-                    if (w > 0) tpos += (size_t)w;
+                if (li_sr > 0 && fpos + 16U < sizeof(meta_fmt_tok)) {
+                    int w = snprintf(meta_fmt_tok + fpos, sizeof(meta_fmt_tok) - fpos, "%s%.1f kHz",
+                                     fpos > 0U ? " " : "", (double)li_sr / 1000.0);
+                    if (w > 0) fpos += (size_t)w;
                 }
-                if (li_codec[0] != '\0' && tpos + 8U < sizeof(tech_buf)) {
-                    int w = snprintf(tech_buf + tpos, sizeof(tech_buf) - tpos, "%s%s", tpos > 0U ? " · " : "", li_codec);
-                    if (w > 0) tpos += (size_t)w;
-                }
-                if (li_sr > 0 && tpos + 16U < sizeof(tech_buf)) {
-                    int w = snprintf(tech_buf + tpos, sizeof(tech_buf) - tpos, "%s%.1f kHz",
-                                     tpos > 0U ? " · " : "", (double)li_sr / 1000.0);
-                    if (w > 0) tpos += (size_t)w;
-                }
-                if (li_bd > 0 && tpos + 12U < sizeof(tech_buf)) {
-                    int w = snprintf(tech_buf + tpos, sizeof(tech_buf) - tpos, "%s%d-bit",
-                                     tpos > 0U ? " · " : "", li_bd);
-                    if (w > 0) tpos += (size_t)w;
-                }
-                if (li_br > 0 && tpos + 16U < sizeof(tech_buf)) {
-                    int w = snprintf(tech_buf + tpos, sizeof(tech_buf) - tpos, "%s%d kbps",
-                                     tpos > 0U ? " · " : "", li_br);
-                    if (w > 0) tpos += (size_t)w;
+                if (li_bd > 0 && fpos + 12U < sizeof(meta_fmt_tok)) {
+                    int w = snprintf(meta_fmt_tok + fpos, sizeof(meta_fmt_tok) - fpos, "%s%d-bit",
+                                     fpos > 0U ? " " : "", li_bd);
+                    if (w > 0) fpos += (size_t)w;
                 }
 
                 info_lines[0] = li_title;
                 info_lines[1] = li_artist;
                 info_lines[2] = li_album;
                 info_lines[3] = li_date;
-                info_lines[4] = tech_buf[0] ? mzt_arena_printf(ui, "%s", tech_buf) : "";
                 info_lines[5] = li_path;
             }
+
+            /* Assemble metadata line according to ti_meta_visible[4], ti_meta_when[4], ti_separator, ti_item_spacing */
+            {
+                const char *toks[4] = {meta_fmt_tok, meta_dur_tok, meta_sz_tok, meta_br_tok};
+                char tech_buf[224] = "";
+                size_t tpos = 0U;
+                for (int mi = 0; mi < 4; ++mi) {
+                    if (!cfg->ti_meta_visible[mi]) continue;
+                    int when = cfg->ti_meta_when[mi]; /* 0=Always, 1=If available, 2=Never */
+                    if (when == 2) continue;
+                    const char *val = toks[mi];
+                    if (val[0] == '\0') {
+                        if (when == 1) continue;
+                        val = "-";
+                    }
+                    int w = snprintf(tech_buf + tpos, sizeof(tech_buf) - tpos, "%s%s",
+                                     tpos > 0U ? sep_str : "", val);
+                    if (w > 0 && tpos + (size_t)w < sizeof(tech_buf)) tpos += (size_t)w;
+                }
+                info_lines[4] = tech_buf[0] ? mzt_arena_printf(ui, "%s", tech_buf) : "";
+            }
+
             bool ti_center = (strcasecmp(cfg->ti_align, "center") == 0);
             bool ti_right = (strcasecmp(cfg->ti_align, "right") == 0);
             ui->rs_info_hover_field = -1;
@@ -7401,8 +7466,19 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                 if (!cfg->ti_field_visible[fid]) continue;
                 if (!mzt_find_box_ui(ui, &gf, (uint64_t)(ID_RS_INFO_ROW_BASE + vis_slot), &b)) break;
                 vis_slot++;
-                uint32_t st_id = (fid == 0) ? STYLE_BODY_BOLD : (fid == 5 ? STYLE_CAPTION : STYLE_SMALL);
-                bool is_link = (fid == 1 || fid == 2 || fid == 5) && info_lines[fid][0] != '\0' && strcmp(info_lines[fid], "-") != 0;
+                int fsz = cfg->ti_field_size[fid];
+                uint32_t st_id;
+                if (fid == 0) {
+                    st_id = (fsz >= 2) ? STYLE_HEADING : ((fsz <= -1) ? STYLE_SMALL_BOLD : STYLE_BODY_BOLD);
+                } else if (fsz >= 1) {
+                    st_id = STYLE_BODY;
+                } else if (fsz <= -1 || fid == 5) {
+                    st_id = STYLE_CAPTION;
+                } else {
+                    st_id = STYLE_SMALL;
+                }
+                const char *raw_line = info_lines[fid];
+                bool is_link = (fid == 1 || fid == 2 || fid == 5) && raw_line[0] != '\0' && strcmp(raw_line, "-") != 0;
                 bool hov = is_link && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
                 if (is_link) {
                     ui->rs_info_link_boxes[fid] = b;
@@ -7410,11 +7486,36 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                     if (hov) ui->rs_info_hover_field = fid;
                 }
                 uint32_t col = hov ? th->accent : ramp[fid];
-                mzt_emit_text(ui, (uint32_t)(ID_RS_INFO_ROW_BASE + fid), &b, info_lines[fid],
-                              st_id, col, ti_center, ti_right, ri_clip);
+                size_t raw_len = strlen(raw_line);
+                bool may_overflow = (raw_len > 0U && ((float)raw_len * 8.5f > b.width));
+                float full_w = 0.0f;
+                const char *draw_txt = raw_line;
+                gishur_box draw_b = b;
+                bool draw_center = ti_center;
+                bool draw_right = ti_right;
+                uint16_t row_clip = ri_clip;
+                if (may_overflow || hov) {
+                    full_w = mzt_measure_text_w(ui, raw_line, st_id);
+                }
+                if (may_overflow && full_w > b.width + 1.0f) {
+                    if (cfg->ti_overflow_scroll) {
+                        row_clip = mzt_push_clip_intersect(ui, &b, ri_clip);
+                        float excess = full_w - b.width + 8.0f;
+                        double period_ms = 4000.0 + (double)excess * 35.0;
+                        double phase = fmod((double)SDL_GetTicks(), period_ms) / period_ms;
+                        double u = phase < 0.5 ? (phase * 2.0) : ((1.0 - phase) * 2.0);
+                        draw_b.x = b.x - floorf((float)(u * (double)excess));
+                        draw_b.width = full_w + 16.0f;
+                        draw_center = false;
+                        draw_right = false;
+                    } else {
+                        draw_txt = mzt_arena_ellipsize(ui, raw_line, b.width, st_id);
+                    }
+                }
+                mzt_emit_text(ui, (uint32_t)(ID_RS_INFO_ROW_BASE + fid), &draw_b, draw_txt,
+                              st_id, col, draw_center, draw_right, row_clip);
                 if (hov) {
-                    float tw = mzt_measure_text_w(ui, info_lines[fid], st_id);
-                    if (tw > b.width) tw = b.width;
+                    float tw = full_w > b.width ? b.width : full_w;
                     float ux = ti_center ? (b.x + (b.width - tw) * 0.5f) : (ti_right ? (b.x + b.width - tw) : b.x);
                     mzt_emit_fill_xywh(ui, (uint32_t)(ID_RS_INFO_ROW_BASE + fid), ux, b.y + b.height - 1.0f,
                                        tw, 1.0f, 0.0f, th->accent, ri_clip);

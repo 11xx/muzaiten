@@ -108,6 +108,42 @@ static int parse_csv_floats(const char *s, float *out, int max_n) {
     return count;
 }
 
+static int parse_csv_ints(const char *s, int *out, int max_n) {
+    if (s == NULL || out == NULL || max_n <= 0) return 0;
+    int count = 0;
+    const char *p = s;
+    while (*p != '\0' && count < max_n) {
+        const char *comma = strchr(p, ',');
+        char tok[32];
+        size_t len = comma != NULL ? (size_t)(comma - p) : strlen(p);
+        if (len == 0U || len >= sizeof(tok)) return -1;
+        memcpy(tok, p, len);
+        tok[len] = '\0';
+        int v = 0;
+        if (!parse_int_tok(tok, &v)) return -1;
+        out[count++] = v;
+        if (comma == NULL) break;
+        p = comma + 1;
+    }
+    return count;
+}
+
+static const char *ti_sep_to_tok(const char *sep) {
+    if (sep == NULL) return "dot";
+    if (strchr(sep, '|') != NULL) return "pipe";
+    if (strchr(sep, '-') != NULL) return "dash";
+    if (strcmp(sep, "  ") == 0 || strcmp(sep, " ") == 0 || sep[0] == '\0') return "space";
+    return "dot";
+}
+
+static const char *ti_sep_from_tok(const char *tok) {
+    if (tok == NULL) return " · ";
+    if (strcasecmp(tok, "pipe") == 0) return " | ";
+    if (strcasecmp(tok, "dash") == 0) return " - ";
+    if (strcasecmp(tok, "space") == 0) return "  ";
+    return " · ";
+}
+
 static int clamp_i(int v, int lo, int hi) {
     if (v < lo) return lo;
     if (v > hi) return hi;
@@ -524,6 +560,19 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                         set_err(err, err_cap, source_name, line_no, "invalid library mode '%s'", v);
                         return false;
                     }
+                } else if (tv == MZT_VIEW_LIBRARY && strcmp(k, "panel-order") == 0) {
+                    int vals[4];
+                    if (parse_csv_ints(v, vals, 4) == 4) {
+                        bool seen_p[4] = {false, false, false, false};
+                        bool valid = true;
+                        for (int pi = 0; pi < 4; ++pi) {
+                            if (vals[pi] < 0 || vals[pi] > 3 || seen_p[vals[pi]]) { valid = false; break; }
+                            seen_p[vals[pi]] = true;
+                        }
+                        if (valid) {
+                            for (int pi = 0; pi < 4; ++pi) out.panel_order[pi] = vals[pi];
+                        }
+                    }
                 } else if (tv == MZT_VIEW_QUEUE && strcmp(k, "row-height") == 0) {
                     int rh = 20;
                     if (parse_int_tok(v, &rh)) out.queue_row_height = clamp_i(rh, 18, 48);
@@ -677,6 +726,8 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                                 set_err(err, err_cap, source_name, line_no, "invalid art-fit '%s'", eq + 1);
                                 return false;
                             }
+                        } else if (strcmp(toks[t], "visible") == 0) {
+                            (void)parse_bool_tok(eq + 1, &out.show_tracks_pane);
                         }
                     }
                     this_ctx = CTX_PANEL_TRACKS;
@@ -702,6 +753,64 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                                 out.right_split_sizes[0] = vals[0];
                                 out.right_split_sizes[1] = vals[1];
                                 out.right_split_sizes[2] = vals[2];
+                            }
+                        } else if (strcmp(toks[t], "ti-align") == 0) {
+                            if (strcasecmp(eq + 1, "left") == 0 || strcasecmp(eq + 1, "center") == 0 ||
+                                strcasecmp(eq + 1, "right") == 0) {
+                                ccopy(out.ti_align, sizeof(out.ti_align), eq + 1);
+                            }
+                        } else if (strcmp(toks[t], "ti-vert") == 0) {
+                            if (strcasecmp(eq + 1, "top") == 0 || strcasecmp(eq + 1, "center") == 0 ||
+                                strcasecmp(eq + 1, "bottom") == 0) {
+                                ccopy(out.ti_vert_align, sizeof(out.ti_vert_align), eq + 1);
+                            }
+                        } else if (strcmp(toks[t], "ti-line-spacing") == 0) {
+                            int sp = 2;
+                            if (parse_int_tok(eq + 1, &sp)) out.ti_line_spacing = clamp_i(sp, 0, 12);
+                        } else if (strcmp(toks[t], "ti-overflow") == 0) {
+                            out.ti_overflow_scroll = (strcasecmp(eq + 1, "scroll") == 0);
+                        } else if (strcmp(toks[t], "ti-sep") == 0) {
+                            ccopy(out.ti_separator, sizeof(out.ti_separator), ti_sep_from_tok(eq + 1));
+                        } else if (strcmp(toks[t], "ti-item-spacing") == 0) {
+                            int isp = 1;
+                            if (parse_int_tok(eq + 1, &isp)) out.ti_item_spacing = clamp_i(isp, 0, 12);
+                        } else if (strcmp(toks[t], "ti-order") == 0) {
+                            int vals[6];
+                            if (parse_csv_ints(eq + 1, vals, 6) == 6) {
+                                bool seen_f[6] = {false};
+                                bool valid = true;
+                                for (int fi = 0; fi < 6; ++fi) {
+                                    if (vals[fi] < 0 || vals[fi] > 5 || seen_f[vals[fi]]) { valid = false; break; }
+                                    seen_f[vals[fi]] = true;
+                                }
+                                if (valid) {
+                                    for (int fi = 0; fi < 6; ++fi) out.ti_field_order[fi] = vals[fi];
+                                }
+                            }
+                        } else if (strcmp(toks[t], "ti-visible") == 0) {
+                            int vals[6];
+                            if (parse_csv_ints(eq + 1, vals, 6) == 6) {
+                                for (int fi = 0; fi < 6; ++fi) out.ti_field_visible[fi] = (vals[fi] != 0);
+                            }
+                        } else if (strcmp(toks[t], "ti-opacity") == 0) {
+                            int vals[6];
+                            if (parse_csv_ints(eq + 1, vals, 6) == 6) {
+                                for (int fi = 0; fi < 6; ++fi) out.ti_field_opacity[fi] = clamp_i(vals[fi], 10, 100);
+                            }
+                        } else if (strcmp(toks[t], "ti-size") == 0) {
+                            int vals[6];
+                            if (parse_csv_ints(eq + 1, vals, 6) == 6) {
+                                for (int fi = 0; fi < 6; ++fi) out.ti_field_size[fi] = clamp_i(vals[fi], -4, 6);
+                            }
+                        } else if (strcmp(toks[t], "ti-meta-visible") == 0) {
+                            int vals[4];
+                            if (parse_csv_ints(eq + 1, vals, 4) == 4) {
+                                for (int mi = 0; mi < 4; ++mi) out.ti_meta_visible[mi] = (vals[mi] != 0);
+                            }
+                        } else if (strcmp(toks[t], "ti-meta-when") == 0) {
+                            int vals[4];
+                            if (parse_csv_ints(eq + 1, vals, 4) == 4) {
+                                for (int mi = 0; mi < 4; ++mi) out.ti_meta_when[mi] = clamp_i(vals[mi], 0, 2);
                             }
                         }
                     }
@@ -900,8 +1009,9 @@ size_t mzt_layout_dsl_format(const mzt_layout_config *cfg, char *out, size_t cap
             db_printf(&b, "    tab queue icon=%s visible=%s row-height=%d\n",
                       icon, vis, cfg->queue_row_height);
         } else if (tv == MZT_VIEW_LIBRARY) {
-            db_printf(&b, "    tab library icon=%s visible=%s mode=%s\n",
-                      icon, vis, cfg->library_explorer_mode ? "explorer" : "panels");
+            db_printf(&b, "    tab library icon=%s visible=%s mode=%s panel-order=%d,%d,%d,%d\n",
+                      icon, vis, cfg->library_explorer_mode ? "explorer" : "panels",
+                      cfg->panel_order[0], cfg->panel_order[1], cfg->panel_order[2], cfg->panel_order[3]);
             db_printf(&b, "      split horizontal sizes=%d,%d,%d mins=%d,%d,%d\n",
                       (int)lroundf(cfg->artist_sidebar_width),
                       (int)lroundf(cfg->lib_split_sizes[1]),
@@ -926,10 +1036,11 @@ size_t mzt_layout_dsl_format(const mzt_layout_config *cfg, char *out, size_t cap
                       yesno(cfg->albums_reverse_groups),
                       cfg->albums_text_align[0] ? cfg->albums_text_align : "center",
                       yesno(cfg->show_album_grid));
-            db_printf(&b, "          panel tracks row-height=%d art-mode=%s art-fit=%s\n",
+            db_printf(&b, "          panel tracks row-height=%d art-mode=%s art-fit=%s visible=%s\n",
                       cfg->tracks_row_height,
                       mzt_art_mode_name(cfg->tracks_art_mode),
-                      mzt_art_fit_name(cfg->tracks_art_fit));
+                      mzt_art_fit_name(cfg->tracks_art_fit),
+                      yesno(cfg->show_tracks_pane));
             db_printf(&b, "            columns\n");
             for (int c = 0; c < cfg->track_cols.count; ++c) {
                 const mzt_col_spec *cs = &cfg->track_cols.cols[c];
@@ -946,7 +1057,7 @@ size_t mzt_layout_dsl_format(const mzt_layout_config *cfg, char *out, size_t cap
                 }
                 db_printf(&b, " visible=%s\n", yesno(cs->visible));
             }
-            db_printf(&b, "        panel right-sidebar show-track-info=%s show-queue=%s show-art=%s visible=%s queue-row-height=%d split=%d,%d,%d\n",
+            db_printf(&b, "        panel right-sidebar show-track-info=%s show-queue=%s show-art=%s visible=%s queue-row-height=%d split=%d,%d,%d ti-align=%s ti-vert=%s ti-line-spacing=%d ti-overflow=%s ti-sep=%s ti-item-spacing=%d ti-order=%d,%d,%d,%d,%d,%d ti-visible=%d,%d,%d,%d,%d,%d ti-opacity=%d,%d,%d,%d,%d,%d ti-size=%d,%d,%d,%d,%d,%d ti-meta-visible=%d,%d,%d,%d ti-meta-when=%d,%d,%d,%d\n",
                       yesno(cfg->show_right_track_info),
                       yesno(cfg->show_right_queue),
                       yesno(cfg->show_right_album_art),
@@ -954,7 +1065,25 @@ size_t mzt_layout_dsl_format(const mzt_layout_config *cfg, char *out, size_t cap
                       cfg->rs_queue_row_height,
                       (int)lroundf(cfg->right_split_sizes[0]),
                       (int)lroundf(cfg->right_split_sizes[1]),
-                      (int)lroundf(cfg->right_split_sizes[2]));
+                      (int)lroundf(cfg->right_split_sizes[2]),
+                      cfg->ti_align[0] ? cfg->ti_align : "left",
+                      cfg->ti_vert_align[0] ? cfg->ti_vert_align : "top",
+                      cfg->ti_line_spacing,
+                      cfg->ti_overflow_scroll ? "scroll" : "truncate",
+                      ti_sep_to_tok(cfg->ti_separator),
+                      cfg->ti_item_spacing,
+                      cfg->ti_field_order[0], cfg->ti_field_order[1], cfg->ti_field_order[2],
+                      cfg->ti_field_order[3], cfg->ti_field_order[4], cfg->ti_field_order[5],
+                      cfg->ti_field_visible[0] ? 1 : 0, cfg->ti_field_visible[1] ? 1 : 0,
+                      cfg->ti_field_visible[2] ? 1 : 0, cfg->ti_field_visible[3] ? 1 : 0,
+                      cfg->ti_field_visible[4] ? 1 : 0, cfg->ti_field_visible[5] ? 1 : 0,
+                      cfg->ti_field_opacity[0], cfg->ti_field_opacity[1], cfg->ti_field_opacity[2],
+                      cfg->ti_field_opacity[3], cfg->ti_field_opacity[4], cfg->ti_field_opacity[5],
+                      cfg->ti_field_size[0], cfg->ti_field_size[1], cfg->ti_field_size[2],
+                      cfg->ti_field_size[3], cfg->ti_field_size[4], cfg->ti_field_size[5],
+                      cfg->ti_meta_visible[0] ? 1 : 0, cfg->ti_meta_visible[1] ? 1 : 0,
+                      cfg->ti_meta_visible[2] ? 1 : 0, cfg->ti_meta_visible[3] ? 1 : 0,
+                      cfg->ti_meta_when[0], cfg->ti_meta_when[1], cfg->ti_meta_when[2], cfg->ti_meta_when[3]);
         } else if (tv == MZT_VIEW_PLAYLISTS) {
             db_printf(&b, "    tab playlists icon=%s visible=%s split=%d,%d list-row-height=%d row-height=%d\n",
                       icon, vis,

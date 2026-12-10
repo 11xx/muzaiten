@@ -418,18 +418,33 @@ typedef struct mzt_link_root {
     int affected_tracks;
 } mzt_link_root;
 
+typedef struct mzt_playlist_import_entry {
+    char status[16];
+    char title[192];
+    char artist[160];
+    char resolved[256];
+} mzt_playlist_import_entry;
+
 typedef struct mzt_playlist_import_result {
     bool has_result;
     bool ok;
+    bool dry_run;
+    bool exact_only;
+    int total_entries;
     int imported_count;
     int unmatched_count;
     char playlist_name[192];
     char message[256];
+    mzt_playlist_import_entry *entries;
+    size_t entry_count;
+    size_t entry_cap;
 } mzt_playlist_import_result;
 
 typedef struct mzt_playback_resume {
     bool loaded;
     bool available;
+    bool save_position;
+    bool restore_state;
     char title[256];
     char artist[192];
     char album[192];
@@ -902,8 +917,9 @@ typedef struct mzt_ipc_state {
     bool lib_roots_loaded;
 
     mzt_audio_profile audio_profile;
-    char stop_after_mode[32]; /* "off", "current_track", "after_n", "current_album", "end_of_queue" */
+    char stop_after_mode[32]; /* "off", "current", "count", "minutes", "album", "end" */
     int stop_after_tracks;
+    int stop_after_minutes;
     bool stop_after_loaded;
 
     mzt_artwork_cache_info artwork_cache;
@@ -945,6 +961,7 @@ typedef struct mzt_ipc_state {
 
     char dialog_notice[256];
     bool dialog_notice_is_error;
+    uint64_t dialog_notice_rev;
 
     /* Live Extensions Catalogue & Manager */
     mzt_ext_info *extensions;
@@ -957,6 +974,7 @@ typedef struct mzt_ipc_state {
     bool ext_release_busy;
     char ext_manager_notice[256];
     bool ext_manager_notice_is_error;
+    uint64_t ext_manager_notice_rev;
     mzt_ext_vault_state ext_vault;
     mzt_ext_signin_state ext_signin;
 
@@ -1110,6 +1128,7 @@ bool mzt_ipc_set_live_mirror(mzt_ipc *c, bool enabled);
 
 /* Library v2 */
 bool mzt_ipc_library_scan_start(mzt_ipc *c, bool force);
+bool mzt_ipc_library_scan_start_root(mzt_ipc *c, const char *root_path, int64_t root_id, bool force);
 bool mzt_ipc_library_scan_cancel(mzt_ipc *c);
 bool mzt_ipc_fetch_library_artists(mzt_ipc *c, const char *group_mode, const char *filter,
                                    const char *sort, const char *dir, int offset, int limit);
@@ -1226,6 +1245,8 @@ bool mzt_ipc_scrobbler_backfill_reset(mzt_ipc *c, const char *service);
  * Semantic Search, Checkpoints/Recovery, Legacy Adoption, Link Roots, Playlist Import, Resume) */
 bool mzt_ipc_library_roots_list(mzt_ipc *c);
 bool mzt_ipc_library_roots_add(mzt_ipc *c, const char *path);
+bool mzt_ipc_library_roots_update(mzt_ipc *c, int64_t id, const char *path,
+                                  bool scan_enabled, bool library_enabled);
 bool mzt_ipc_library_roots_remove(mzt_ipc *c, int64_t id, const char *path);
 bool mzt_ipc_audio_profile_status(mzt_ipc *c);
 bool mzt_ipc_audio_profile_set(mzt_ipc *c, const char *device_id, bool exclusive_mode,
@@ -1272,8 +1293,12 @@ bool mzt_ipc_legacy_adoption_run(mzt_ipc *c, bool adopt_ratings, bool adopt_play
 bool mzt_ipc_library_link_roots_list(mzt_ipc *c);
 bool mzt_ipc_library_link_roots_apply(mzt_ipc *c, const char *old_prefix, const char *new_prefix);
 bool mzt_ipc_playlist_import_file(mzt_ipc *c, const char *path, const char *name);
+bool mzt_ipc_playlist_import_file_ex(mzt_ipc *c, const char *path, const char *name,
+                                     bool exact_only, bool dry_run);
+void mzt_ipc_playlist_import_clear(mzt_ipc *c);
 bool mzt_ipc_playback_resume_status(mzt_ipc *c);
 bool mzt_ipc_playback_resume_apply(mzt_ipc *c, const char *action);
+bool mzt_ipc_playback_resume_set_settings(mzt_ipc *c, bool save_position, bool restore_state);
 
 /* Ratings, Preference & Radio v2 */
 bool mzt_ipc_rate_track(mzt_ipc *c, const char *path, int rating0to100, bool clear);

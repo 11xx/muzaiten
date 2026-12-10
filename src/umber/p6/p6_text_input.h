@@ -77,6 +77,7 @@ void p6_text_input_destroy(p6_text_input *ti);
 const char *p6_text_input_text(const p6_text_input *ti);
 bool p6_text_input_set_text(p6_text_input *ti, const char *utf8);
 bool p6_text_input_clear(p6_text_input *ti);
+void p6_text_input_reset(p6_text_input *ti);
 void p6_text_input_select_all(p6_text_input *ti);
 bool p6_text_input_has_selection(const p6_text_input *ti);
 void p6_text_input_selection_range(const p6_text_input *ti, size_t *out_start, size_t *out_end);
