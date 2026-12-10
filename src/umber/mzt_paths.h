@@ -23,6 +23,8 @@ typedef struct mzt_paths {
     char cache_dir[PATH_MAX];
     char config_dir[PATH_MAX];
     char runtime_socket[PATH_MAX];
+    bool state_dir_overridden;
+    bool config_dir_overridden;
 } mzt_paths;
 
 /* Resolves data, state, cache, config, and runtime AF_UNIX socket paths using
@@ -39,6 +41,7 @@ bool mzt_paths_mkdir_p(const char *path, mode_t mode);
 /* Sub-paths owned by the Umber desktop client under resolved XDG/profile dirs. */
 void mzt_paths_vk_cache_dir(const mzt_paths *p, char *out, size_t cap);
 void mzt_paths_layout_file(const mzt_paths *p, char *out, size_t cap);
+void mzt_paths_keybindings_file(const mzt_paths *p, char *out, size_t cap);
 void mzt_paths_named_layout_file(const mzt_paths *p, const char *name, char *out, size_t cap);
 void mzt_paths_skin_file(const mzt_paths *p, const char *name, char *out, size_t cap);
 void mzt_paths_state_dir_umber(const mzt_paths *p, char *out, size_t cap);

@@ -2,6 +2,7 @@
 #define MUZAITEN_UI_INTERNAL_H
 
 #include "mzt_columns.h"
+#include "mzt_keybinds.h"
 #include "mzt_layout_dsl.h"
 #include "mzt_paths.h"
 #include "mzt_scroll.h"
@@ -87,7 +88,58 @@ typedef enum mzt_modal_kind {
     MZT_MODAL_TEXT_PROMPT,
     MZT_MODAL_EXT_CUSTOMIZE_TABS,
     MZT_MODAL_EXT_CUSTOMIZE_SHELVES,
+    MZT_MODAL_SCROBBLING,
+    MZT_MODAL_CONFIRM_FORGET,
 } mzt_modal_kind;
+
+typedef enum mzt_psb_target {
+    MZT_PSB_NONE = 0,
+    MZT_PSB_LIB_ARTISTS,
+    MZT_PSB_LIB_ALBUMS,
+    MZT_PSB_LIB_TRACKS,
+    MZT_PSB_LIB_QUEUE,
+    MZT_PSB_QUEUE,
+    MZT_PSB_PLAYLISTS,
+    MZT_PSB_FILES,
+} mzt_psb_target;
+
+typedef enum mzt_hist_hit_kind {
+    MZT_HHIT_NONE = 0,
+    MZT_HHIT_TAB_LOG,
+    MZT_HHIT_TAB_SCROB,
+    MZT_HHIT_DEST_BTN,
+    MZT_HHIT_ROW,
+    MZT_HHIT_BTN_SCROBBLE_SEL,
+    MZT_HHIT_BTN_FORGET,
+    MZT_HHIT_BTN_RETRY,
+    MZT_HHIT_BTN_CLEAR_BACKLOG,
+    MZT_HHIT_BTN_REFRESH,
+    MZT_HHIT_SCROB_TOGGLE,
+    MZT_HHIT_SCROB_NAME,
+    MZT_HHIT_SCROB_URL,
+    MZT_HHIT_SCROB_TEST,
+    MZT_HHIT_SCROB_CREDS,
+    MZT_HHIT_SCROB_REMOVE,
+    MZT_HHIT_SCROB_ADD,
+    MZT_HHIT_SCROB_OFFLINE,
+    MZT_HHIT_SCROB_LASTFM_API,
+    MZT_HHIT_BF_SVC,
+    MZT_HHIT_BF_START,
+    MZT_HHIT_BF_CANCEL,
+    MZT_HHIT_BF_RESET,
+} mzt_hist_hit_kind;
+
+typedef struct mzt_hist_hit {
+    mzt_hist_hit_kind kind;
+    gishur_box rect;
+    int index;
+    int aux;
+} mzt_hist_hit;
+
+typedef struct mzt_dir_mem_entry {
+    char dir[PATH_MAX];
+    char selected_path[PATH_MAX];
+} mzt_dir_mem_entry;
 
 typedef enum mzt_prompt_action {
     MZT_PROMPT_NONE = 0,
@@ -114,7 +166,7 @@ typedef struct mzt_pl_sb_entry {
 } mzt_pl_sb_entry;
 
 enum {
-    MZT_CTX_MAX_ITEMS = 32,
+    MZT_CTX_MAX_ITEMS = 48,
 };
 
 typedef struct mzt_ctx_item {
@@ -289,12 +341,14 @@ enum {
     ID_BTN_REPEAT,
     ID_BTN_VOL_ICON,
     ID_BTN_RADIO_IND,
+    ID_PB_STOP_AFTER,
 
     /* NavigationBar (34px) */
     ID_NAV_BAR = 80,
     ID_NAV_TAB_BASE = 90, /* 90..96 (7 tabs) */
     ID_NAV_EXT_DIV = 99,
     ID_NAV_SPACER = 100,
+    ID_NAV_EXT_ATTENTION = 101,
 
     /* Main Workspace Body */
     ID_BODY = 110,
@@ -308,6 +362,7 @@ enum {
     ID_AS_GROUP_BTN,
     ID_AS_FILTER_BOX,
     ID_AS_FILTER_CLEAR,
+    ID_AS_CORNER_BTN,
 
     /* Center MainCenterFrame */
     ID_CENTER_PANE = 210,
@@ -318,13 +373,24 @@ enum {
     ID_ALBUM_FILTER_CLEAR,
     ID_ALBUM_SORT_BTN,
     ID_ALBUM_SORT_DIR_BTN,
+    ID_ALBUM_CORNER_BTN,
     ID_ALBUM_ROW_BASE = 220,     /* 220..239 (up to 16 album rows) */
     ID_TRACK_FILTER_BAR = 240,
     ID_TRACK_FILTER_BOX,
     ID_TRACK_FILTER_CLEAR,
+    ID_TRACK_CORNER_BTN,
+    ID_PANEL_SEARCH_BAR = 245,
+    ID_PANEL_SEARCH_BOX,
+    ID_PANEL_SEARCH_PREV,
+    ID_PANEL_SEARCH_NEXT,
+    ID_PANEL_SEARCH_CLOSE,
+    ID_QUEUE_RADIO_TUNER = 252,
+    ID_RS_QUEUE_LOAD_MORE = 253,
+    ID_FILES_HINT_BAR = 254,
+    ID_FILES_HINT_CLOSE = 255,
     ID_EXPLORER_DRAWER = 300,    /* LibraryMusicExplorer inline tracklist drawer */
     ID_EXPLORER_HDR = 301,
-    ID_EXPLORER_ROW_BASE = 302,  /* 302..309 (up to 8 visible drawer tracks) */
+    ID_EXPLORER_ROW_BASE = 302,  /* 302..309 (legacy id anchor; uncapped drawer rows emit dynamically) */
 
     /* Toolbar / Sub-header bars for Queue / Search / Files / History / Extensions */
     ID_VIEW_TOOLBAR = 310,
@@ -839,6 +905,14 @@ struct mzt_ui {
     bool layout_path_explicit;
     bool workspace_dirty_runtime;
 
+    /* Declarative keybindings.dsl state & one-time legacy state.sqlite migration */
+    mzt_keybinds kb;
+    char keybinds_path[PATH_MAX];
+    bool demo_mode;
+    bool kb_migrated_from_legacy;
+    bool kb_legacy_export_checked;
+    mzt_lib_panel_id lib_focus_panel;
+
     /* Non-intrusive transient status / error notice */
     char status_notice[256];
     double status_notice_until_ms;
@@ -902,14 +976,91 @@ struct mzt_ui {
     float row_drag_start_y;
     int row_drag_drop_row;
 
-    /* Library inline panel filter bars (0=artists, 1=albums, 2=tracks) */
+    /* Library inline panel filter state (driven by bottom PanelSearchBar) */
     p6_text_input filter_artists_input;
     p6_text_input filter_albums_input;
     p6_text_input filter_tracks_input;
     int lib_active_filter_panel; /* -1=none, 0=artist, 1=album, 2=track */
-    int lib_last_panel;          /* last focused/hovered library panel for Ctrl+F */
+    int lib_last_panel;          /* last focused/hovered library panel */
     bool lib_filter_dirty;
     double lib_filter_dirty_ms;
+
+    /* On-demand bottom PanelSearchBar state (Library, Queue, Playlists, Files) */
+    bool psb_open;
+    mzt_psb_target psb_target;
+    bool psb_fuzzy;
+    p6_text_input psb_input;
+    gishur_box last_psb_bar_box;
+    gishur_box last_psb_text_box;
+    gishur_box last_psb_prev_box;
+    gishur_box last_psb_next_box;
+    gishur_box last_psb_close_box;
+    int *psb_matches;
+    int psb_match_count;
+    int psb_match_cap;
+    int psb_match_cursor;
+    int psb_total_rows;
+    char psb_last_query[256];
+    uint64_t psb_last_gen;
+
+    /* Library floating corner button rects & pane bounds */
+    gishur_box last_as_pane_box;
+    gishur_box last_album_pane_box;
+    gishur_box last_track_pane_box;
+    gishur_box last_as_corner_box;
+    gishur_box last_album_corner_box;
+    gishur_box last_track_corner_box;
+    bool track_cols_popover_open;
+    mzt_popup_rect popup_track_cols_rect;
+    bool hist_dest_popover_open;
+    mzt_popup_rect popup_hist_dest_rect;
+
+    /* AlbumGrid multi-select/marking & TrackTable sorting */
+    char (*album_marked_keys)[256];
+    int album_marked_count;
+    int album_marked_cap;
+    int album_cursor_idx;
+    int album_shift_anchor;
+    bool album_marks_from_mouse;
+    int track_sort_col; /* -1 = natural album/track order, else COL_KIND_* */
+    bool track_sort_desc;
+
+    /* Shared track clipboard (Cut/Copy/Paste across Queue & Playlists) */
+    char (*track_clipboard)[512];
+    int track_clipboard_count;
+    int track_clipboard_cap;
+
+    /* QueueScreen Extension Radio Tuner bar hit boxes */
+    gishur_box last_tuner_bar_box;
+    gishur_box last_tuner_load_more_box;
+    gishur_box last_tuner_close_box;
+    gishur_box *tuner_chip_boxes;
+    int tuner_chip_box_count;
+    int tuner_chip_box_cap;
+
+    /* RightSidebar TrackInfoPanel clickable link boxes & sidebar Queue Load More */
+    gishur_box rs_info_link_boxes[6];
+    bool rs_info_link_valid[6];
+    int rs_info_hover_field;
+    gishur_box last_rs_load_more_box;
+
+    /* PlayerBar StopAfter indicator & NavigationBar extension attention badge */
+    gishur_box last_pb_stop_after_box;
+    gishur_box last_nav_ext_attn_box;
+    char nav_ext_attn_id[96];
+
+    /* Playlists sidebar multi-select */
+    int *pl_sb_sel_rows;
+    int pl_sb_sel_count;
+    int pl_sb_sel_cap;
+    int pl_sb_sel_anchor;
+    int pl_sb_focus_row;
+
+    /* Files per-directory selection memory & hint bar close hit box */
+    mzt_dir_mem_entry *files_dir_mem;
+    int files_dir_mem_count;
+    int files_dir_mem_cap;
+    gishur_box last_files_hint_close_box;
 
     bool autoplay_enabled;
     int track_preference; /* 0=none, 1=liked, -1=disliked */
@@ -1051,13 +1202,30 @@ struct mzt_ui {
     int files_entry_count;
     int files_entry_cap;
 
-    /* History & Scrobblers state */
+    /* History & Scrobblers state (shared by in-window view & native in-window modal) */
     int history_subtab; /* 0=Listening history, 1=Scrobblers */
     int history_dest_filter; /* 0=All, 1..N=configured scrobbler destinations */
+    bool hist_dest_filter_active;
+    char (*hist_dest_selected)[96];
+    int hist_dest_selected_count;
+    int hist_dest_selected_cap;
     bool scrobbler_offline_mode;
     double scrobbler_scroll_y;
     double last_scrobbler_max_scroll;
     int scrobbler_backfill_svc_idx; /* 0=listenbrainz, 1=lastfm */
+    int scrob_inline_row;   /* -1 when not inline-editing a custom scrobbler row */
+    int scrob_inline_field; /* 0=name, 1=url */
+    p6_text_input scrob_inline_input;
+    gishur_box last_scrob_inline_box;
+    mzt_hist_hit *hist_hits;
+    int hist_hit_count;
+    int hist_hit_cap;
+    gishur_box last_hist_scroll_box;
+    char forget_target_path[512];
+    char forget_target_artist[192];
+    char forget_target_title[192];
+    mzt_popup_rect popup_confirm_ok_rect;
+    mzt_popup_rect popup_confirm_cancel_rect;
 
     /* Modular Qt-parity dialog engine state */
     mzt_dialog_state dlg;
@@ -1140,6 +1308,9 @@ struct mzt_ui {
     char live_lib_group_mode_sent[32];
     char live_lib_album_sort_sent[24];
     bool live_lib_album_sort_desc_sent;
+    bool live_lib_album_rev_groups_sent;
+    char live_lib_track_sort_sent[24];
+    bool live_lib_track_sort_desc_sent;
     char *live_lib_artist_filter_sent;
     char *live_lib_album_filter_sent;
     char *live_lib_track_filter_sent;
@@ -1213,6 +1384,9 @@ struct mzt_ui {
     char cat_cache_group_mode[32];
     char cat_cache_albums_sort[24];
     bool cat_cache_albums_sort_desc;
+    bool cat_cache_albums_rev_groups;
+    int cat_cache_track_sort_col;
+    bool cat_cache_track_sort_desc;
     char *cat_cache_artist_filter;
     char *cat_cache_album_filter;
     char *cat_cache_track_filter;
@@ -1288,8 +1462,11 @@ struct mzt_ui {
     mzt_visible_row_meta *vis_rs_rows;
     int vis_rs_row_count;
     int vis_rs_row_cap;
-    mzt_visible_row_meta vis_drawer_rows[8];
+    mzt_visible_row_meta *vis_drawer_rows;
+    int vis_drawer_row_cap;
     int vis_drawer_row_count;
+    int *tmp_drawer_indices;
+    int tmp_drawer_cap;
     int *tmp_filtered_indices;
     int tmp_filtered_cap;
     mzt_active_col_spec active_cols[MAX_ACTIVE_COLS];
@@ -1403,8 +1580,46 @@ static inline bool mzt_has_any_overlay(const mzt_ui *ui) {
            ui->details_dialog_open ||
            ui->group_by_dropdown_open ||
            ui->album_sort_dropdown_open ||
+           ui->track_cols_popover_open ||
+           ui->hist_dest_popover_open ||
            ui->files_root_dropdown_open;
 }
+
+/* Slice C dynamic capacity & helper declarations (ui_core.c / ui_build.c / ui_input.c) */
+bool mzt_ui_ensure_vis_drawer_rows(mzt_ui *ui, int need);
+bool mzt_ui_ensure_tmp_drawer(mzt_ui *ui, int need);
+void mzt_hist_hits_clear(mzt_ui *ui);
+bool mzt_hist_hits_push(mzt_ui *ui, mzt_hist_hit_kind kind, const gishur_box *rect, int index, int aux);
+const mzt_hist_hit *mzt_hist_hit_at(const mzt_ui *ui, float mx, float my);
+bool mzt_album_is_marked(const mzt_ui *ui, const char *key);
+void mzt_album_mark_clear(mzt_ui *ui);
+bool mzt_album_mark_add(mzt_ui *ui, const char *key);
+void mzt_album_mark_remove(mzt_ui *ui, const char *key);
+void mzt_album_mark_toggle(mzt_ui *ui, const char *key);
+void mzt_album_mark_all(mzt_ui *ui);
+void mzt_clipboard_set_paths(mzt_ui *ui, const char *const *paths, int count);
+void mzt_files_dir_mem_save(mzt_ui *ui, const char *dir, const char *selected_path);
+const char *mzt_files_dir_mem_lookup(const mzt_ui *ui, const char *dir);
+void mzt_pl_sb_sel_clear(mzt_ui *ui);
+bool mzt_pl_sb_sel_contains(const mzt_ui *ui, int row);
+void mzt_pl_sb_sel_click(mzt_ui *ui, int row, bool shift, bool ctrl);
+bool mzt_hist_dest_is_selected(const mzt_ui *ui, const char *dest_id);
+void mzt_hist_dest_toggle(mzt_ui *ui, const char *dest_id);
+void mzt_hist_dest_clear(mzt_ui *ui);
+void mzt_psb_open(mzt_ui *ui, mzt_psb_target target, SDL_Window *win);
+void mzt_psb_close(mzt_ui *ui, SDL_Window *win);
+void mzt_psb_recompute_matches(mzt_ui *ui, const mzt_ipc_state *ipc);
+void mzt_psb_step_match(mzt_ui *ui, const mzt_ipc_state *ipc, int delta);
+bool mzt_ui_is_personal_provider_active(const mzt_ipc_state *ipc);
+const mzt_ext_info *mzt_find_attention_extension(const mzt_ipc_state *ipc, char *out_label, size_t cap);
+void mzt_ui_save_keybinds(mzt_ui *ui);
+void mzt_ui_apply_legacy_view_prefs(mzt_ui *ui, const mzt_legacy_view_prefs *prefs);
+bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ipc_state *st,
+                               mzt_ipc *ipc, SDL_Window *win);
+void mzt_ui_commit_scrob_inline(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win);
+void mzt_ui_cancel_scrob_inline(mzt_ui *ui, SDL_Window *win);
+void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishur_box *panel_box,
+                               bool is_modal, uint16_t outer_clip);
 
 /* Dynamic viewport/table buffer capacity helpers (ui_core.c) */
 bool mzt_ui_ensure_vis_rows(mzt_ui *ui, int need);

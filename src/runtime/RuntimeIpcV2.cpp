@@ -2455,8 +2455,12 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     // History & Scrobblers
     if (command == QLatin1String("history-list")) return handleHistoryList(args);
     if (command == QLatin1String("history-stats")) return handleHistoryStats();
+    if (command == QLatin1String("history-scrobble-selected")) return handleHistoryScrobbleSelected(args);
+    if (command == QLatin1String("history-forget-behavior")) return handleHistoryForgetBehavior(args);
     if (command == QLatin1String("scrobblers-status")) return handleScrobblersStatus();
     if (command == QLatin1String("scrobblers-set-offline")) return handleScrobblersSetOffline(args);
+    if (command == QLatin1String("scrobbler-retry-pending")) return handleScrobblerRetryPending(args);
+    if (command == QLatin1String("scrobbler-clear-backlog")) return handleScrobblerClearBacklog(args);
     if (command == QLatin1String("scrobbler-set-enabled")) return handleScrobblerSetEnabled(args);
     if (command == QLatin1String("scrobbler-add")) return handleScrobblerAdd(args);
     if (command == QLatin1String("scrobbler-remove")) return handleScrobblerRemove(args);
@@ -2523,6 +2527,7 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("recovery-folder-set")) return handleRecoveryFolderSet(args);
     if (command == QLatin1String("legacy-adoption-status")) return handleLegacyAdoptionStatus();
     if (command == QLatin1String("legacy-adoption-run")) return handleLegacyAdoptionRun(args);
+    if (command == QLatin1String("ui-legacy-settings-export")) return handleUiLegacySettingsExport();
 
     return std::nullopt;
 }
@@ -7404,6 +7409,161 @@ QJsonObject RuntimeIpcV2::handleHistoryStats()
     return {};
 }
 
+QJsonObject RuntimeIpcV2::handleHistoryScrobbleSelected(const QJsonObject &args)
+{
+    QStringList destIds;
+    if (args.value(QStringLiteral("destination_ids")).isArray()) {
+        for (const QJsonValue &v : args.value(QStringLiteral("destination_ids")).toArray()) {
+            const QString id = v.toString().trimmed();
+            if (!id.isEmpty() && !destIds.contains(id)) destIds.push_back(id);
+        }
+    } else if (!args.value(QStringLiteral("destination_id")).toString().trimmed().isEmpty()) {
+        destIds.push_back(args.value(QStringLiteral("destination_id")).toString().trimmed());
+    }
+    if (destIds.isEmpty()) {
+        return makeError(QStringLiteral("Select at least one scrobble destination"), QStringLiteral("invalid-request"));
+    }
+
+    QList<qint64> rowIds;
+    if (args.value(QStringLiteral("ids")).isArray()) {
+        for (const QJsonValue &v : args.value(QStringLiteral("ids")).toArray()) {
+            const qint64 id = v.toInteger(-1);
+            if (id > 0) rowIds.push_back(id);
+        }
+    }
+    QStringList listenIds;
+    if (args.value(QStringLiteral("listen_ids")).isArray()) {
+        for (const QJsonValue &v : args.value(QStringLiteral("listen_ids")).toArray()) {
+            const QString lid = v.toString().trimmed();
+            if (!lid.isEmpty()) listenIds.push_back(lid);
+        }
+    }
+    if (rowIds.isEmpty() && listenIds.isEmpty()) {
+        return makeError(QStringLiteral("No history listens selected"), QStringLiteral("invalid-request"));
+    }
+
+    int marked = 0;
+    if (m_core.m_delivery != nullptr && !listenIds.isEmpty()) {
+        const QString path = args.value(QStringLiteral("path")).toString();
+        const QString title = args.value(QStringLiteral("title")).toString();
+        const QString artist = args.value(QStringLiteral("artist")).toString();
+        const QString album = args.value(QStringLiteral("album")).toString();
+        const qint64 listenedAt = args.value(QStringLiteral("listened_at_secs")).toInteger(0);
+        Track t;
+        t.path = path;
+        t.title = title;
+        t.artistName = artist;
+        t.albumTitle = album;
+        for (const QString &lid : listenIds) {
+            const int added = m_core.m_delivery->owe({lid, listenedAt, t}, destIds);
+            if (added > 0) marked += added;
+        }
+    } else if (m_core.m_listenHistory != nullptr && !rowIds.isEmpty()) {
+        QHash<QString, QList<qint64>> byDest;
+        for (const QString &d : destIds) byDest.insert(d, rowIds);
+        const int res = m_core.m_listenHistory->markOwed(byDest);
+        if (res < 0) {
+            return makeError(m_core.m_listenHistory->lastError().isEmpty()
+                ? QStringLiteral("Failed to queue selected listens")
+                : m_core.m_listenHistory->lastError());
+        }
+        marked = res;
+    }
+
+    m_core.reconfigureScrobblers();
+    publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("backlog")}, {
+        {QStringLiteral("marked"), marked},
+    });
+    return {
+        {QStringLiteral("marked"), marked},
+        {QStringLiteral("destinations"), QJsonArray::fromStringList(destIds)},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleHistoryForgetBehavior(const QJsonObject &args)
+{
+    const QString path = args.value(QStringLiteral("path")).toString().trimmed();
+    if (path.isEmpty()) {
+        return makeError(QStringLiteral("history-forget-behavior requires \"path\""), QStringLiteral("invalid-request"));
+    }
+    const bool includeImported = args.value(QStringLiteral("include_imported")).toBool(false);
+    const int affected = m_core.forgetTrackBehaviorForSong(path, includeImported);
+    publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("history")}, {
+        {QStringLiteral("path"), path},
+        {QStringLiteral("affected"), affected},
+    });
+    return {
+        {QStringLiteral("path"), path},
+        {QStringLiteral("include_imported"), includeImported},
+        {QStringLiteral("affected"), affected},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleScrobblerRetryPending(const QJsonObject &args)
+{
+    QStringList destIds;
+    if (args.value(QStringLiteral("destination_ids")).isArray()) {
+        for (const QJsonValue &v : args.value(QStringLiteral("destination_ids")).toArray()) {
+            const QString id = v.toString().trimmed();
+            if (!id.isEmpty() && !destIds.contains(id)) destIds.push_back(id);
+        }
+    } else if (!args.value(QStringLiteral("id")).toString().trimmed().isEmpty()) {
+        destIds.push_back(args.value(QStringLiteral("id")).toString().trimmed());
+    }
+    m_core.reconfigureScrobblers();
+    publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("retry")}, {
+        {QStringLiteral("destinations"), QJsonArray::fromStringList(destIds)},
+    });
+    return {
+        {QStringLiteral("retried"), true},
+        {QStringLiteral("destinations"), QJsonArray::fromStringList(destIds)},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleScrobblerClearBacklog(const QJsonObject &args)
+{
+    QStringList destIds;
+    if (args.value(QStringLiteral("destination_ids")).isArray()) {
+        for (const QJsonValue &v : args.value(QStringLiteral("destination_ids")).toArray()) {
+            const QString id = v.toString().trimmed();
+            if (!id.isEmpty() && !destIds.contains(id)) destIds.push_back(id);
+        }
+    } else if (!args.value(QStringLiteral("id")).toString().trimmed().isEmpty()) {
+        destIds.push_back(args.value(QStringLiteral("id")).toString().trimmed());
+    }
+    if (destIds.isEmpty()) {
+        return makeError(QStringLiteral("scrobbler-clear-backlog requires at least one destination id"),
+                         QStringLiteral("invalid-request"));
+    }
+    int cleared = 0;
+    if (m_core.m_delivery != nullptr) {
+        for (const QString &id : destIds) {
+            const int n = m_core.m_delivery->clearPending(id);
+            if (n < 0) {
+                return makeError(m_core.m_delivery->lastError().isEmpty()
+                    ? QStringLiteral("Failed to clear pending scrobbles")
+                    : m_core.m_delivery->lastError());
+            }
+            cleared += n;
+        }
+    } else if (m_core.m_listenHistory != nullptr) {
+        const int n = m_core.m_listenHistory->clearPending(destIds);
+        if (n < 0) {
+            return makeError(m_core.m_listenHistory->lastError().isEmpty()
+                ? QStringLiteral("Failed to clear pending scrobbles")
+                : m_core.m_listenHistory->lastError());
+        }
+        cleared = n;
+    }
+    publishDomainEvent(QStringLiteral("scrobble"), {QStringLiteral("backlog")}, {
+        {QStringLiteral("cleared"), cleared},
+    });
+    return {
+        {QStringLiteral("cleared"), cleared},
+        {QStringLiteral("destinations"), QJsonArray::fromStringList(destIds)},
+    };
+}
+
 QJsonObject RuntimeIpcV2::backfillStatusJson() const
 {
     const AppCore::BackfillStatus bf = m_core.backfillStatus();
@@ -11406,5 +11566,60 @@ QJsonObject RuntimeIpcV2::handleLegacyAdoptionRun(const QJsonObject &args)
         {QStringLiteral("adopt_playlists"), adoptPlaylists},
         {QStringLiteral("message"),
          QStringLiteral("Legacy adoption must run before opening the legacy stores. Restart with Core store adoption enabled.")},
+    };
+}
+
+QJsonObject RuntimeIpcV2::handleUiLegacySettingsExport()
+{
+    static const QStringList kExportKeys{
+        // Keybindings & focus order
+        QStringLiteral("fileExplorer.keyBindingProfile"),
+        QStringLiteral("fileExplorer.keyBindingOverrides"),
+        QStringLiteral("fileExplorer.showKeyHints"),
+        QStringLiteral("mainPanel.keyBindingProfile"),
+        QStringLiteral("mainPanel.keyBindingOverrides"),
+        QStringLiteral("mainPanel.focusOrder"),
+        QStringLiteral("mainPanel.activePanel"),
+        QStringLiteral("mainPanel.scrollPadding"),
+        QStringLiteral("queueScreen.keyBindingProfile"),
+        QStringLiteral("queueScreen.keyBindingOverrides"),
+        QStringLiteral("navigation.keyBindingOverrides"),
+        // View & explorer preferences
+        QStringLiteral("artistSidebar.view"),
+        QStringLiteral("albumGrid.view"),
+        QStringLiteral("trackTable.view"),
+        QStringLiteral("rightSidebar.view"),
+        QStringLiteral("queueScreen.view"),
+        QStringLiteral("playlistView.view"),
+        QStringLiteral("playerBar.view"),
+        QStringLiteral("mainWindow.view"),
+        QStringLiteral("fileExplorer.startDirectory"),
+        QStringLiteral("fileExplorer.sortField"),
+        QStringLiteral("fileExplorer.sortDescending"),
+        QStringLiteral("fileExplorer.sortReverseGroups"),
+        QStringLiteral("fileExplorer.rowHeight"),
+        QStringLiteral("fileExplorer.showUnsupported"),
+        QStringLiteral("listeningHistory.rowHeight"),
+        QStringLiteral("ui.showTabBar"),
+        QStringLiteral("ui.tabBarConfig"),
+        QStringLiteral("tray.alwaysVisible"),
+        QStringLiteral("queue.autoplay"),
+        QStringLiteral("artwork.size"),
+    };
+
+    QJsonObject settings;
+    if (m_core.m_state != nullptr) {
+        for (const QString &key : kExportKeys) {
+            const QString val = m_core.m_state->setting(key);
+            if (!val.isEmpty()) {
+                settings.insert(key, val);
+            }
+        }
+    }
+
+    return {
+        {QStringLiteral("read_only"), true},
+        {QStringLiteral("key_count"), static_cast<int>(settings.size())},
+        {QStringLiteral("settings"), settings},
     };
 }

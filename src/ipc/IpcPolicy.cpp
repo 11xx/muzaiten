@@ -184,6 +184,7 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("semantic-search-query"),
         QStringLiteral("checkpoints-list"),
         QStringLiteral("legacy-adoption-status"),
+        QStringLiteral("ui-legacy-settings-export"),
         QStringLiteral("prompt-status"),
     };
     if (semanticReads.contains(command)) {
@@ -240,6 +241,10 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("queue-snapshots-remove"),
         QStringLiteral("files-import-directory"),
         QStringLiteral("scrobblers-set-offline"),
+        QStringLiteral("history-scrobble-selected"),
+        QStringLiteral("history-forget-behavior"),
+        QStringLiteral("scrobbler-retry-pending"),
+        QStringLiteral("scrobbler-clear-backlog"),
         QStringLiteral("rate"),
         QStringLiteral("prefer"),
         QStringLiteral("rate-album"),

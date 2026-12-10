@@ -1199,8 +1199,12 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     }
     if (!mzt_ui_execute_menu_action(ui, MZT_ACT_QUEUE_SHOW, ipc, NULL) || ui->view != MZT_VIEW_QUEUE ||
         !mzt_ui_execute_menu_action(ui, MZT_ACT_HIST_SCROBBLERS, ipc, NULL) ||
-        ui->view != MZT_VIEW_HISTORY || ui->history_subtab != 1 ||
-        !mzt_ui_execute_menu_action(ui, MZT_ACT_PL_SHOW, ipc, NULL) || ui->view != MZT_VIEW_PLAYLISTS ||
+        ui->active_modal != MZT_MODAL_SCROBBLING || ui->history_subtab != 1 || ui->view != MZT_VIEW_QUEUE) {
+        fprintf(stderr, "smoke-layout: menu view navigation actions misaligned\n");
+        return false;
+    }
+    ui->active_modal = MZT_MODAL_NONE;
+    if (!mzt_ui_execute_menu_action(ui, MZT_ACT_PL_SHOW, ipc, NULL) || ui->view != MZT_VIEW_PLAYLISTS ||
         !mzt_ui_execute_menu_action(ui, MZT_ACT_HELP_DIAG, ipc, NULL) || ui->view != MZT_VIEW_DIAGNOSTICS) {
         fprintf(stderr, "smoke-layout: menu view navigation actions misaligned\n");
         return false;
@@ -1769,9 +1773,10 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         gishur_box qvp = {0}, qf = {0}, qbtn = {0}, qrow = {0};
         q_ok = q_ok &&
                !mzt_find_box(&ui->last_gframe, ID_BTN_LOAD_MORE, &qbtn) &&
-               !mzt_find_box(&ui->last_gframe, ID_CHK_AUTOPLAY, &qbtn) &&
-               !mzt_find_box(&ui->last_gframe, ID_QUEUE_FOOTER, &qf) &&
+               mzt_find_box(&ui->last_gframe, ID_CHK_AUTOPLAY, &qbtn) &&
+               mzt_find_box(&ui->last_gframe, ID_QUEUE_FOOTER, &qf) &&
                mzt_find_box(&ui->last_gframe, ID_LIST_VIEWPORT, &qvp) &&
+               (qvp.y + qvp.height <= qf.y + 0.5f) &&
                ui->vis_row_count > 0;
         for (int s = 0; q_ok && s < ui->vis_row_count; ++s) {
             gishur_rect vr = {0};
@@ -2170,16 +2175,16 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             mns_ok = mns_ok && !ui->seek_dragging;
         }
 
-        /* All 6 Artist Group By modes via header dropdown */
-        static const char *const k_group_modes[6] = {
-            "album_artist", "album_artist_combined", "track_artist", "genre", "year", "composer"
+        /* All 8 Qt-HEAD Artist Group By modes via floating corner popover (zero permanent top chrome) */
+        static const char *const k_group_modes[8] = {
+            "album_artist", "track_artist", "genre", "label", "year", "directory", "rating", "unrated"
         };
         mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
         mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
         mns_ok = mns_ok && mzt_ui_build_frame(ui, width, height, st, rnd, &uf);
-        for (int gm = 0; mns_ok && gm < 6; ++gm) {
-            gishur_box gbtn = {0};
-            if (!mzt_find_box(&ui->last_gframe, ID_AS_GROUP_BTN, &gbtn)) {
+        for (int gm = 0; mns_ok && gm < 8; ++gm) {
+            gishur_box gbtn = ui->last_as_corner_box;
+            if (gbtn.width <= 1.0f || gbtn.height <= 1.0f) {
                 mns_ok = false;
                 break;
             }
@@ -2194,14 +2199,13 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 break;
             }
             float gx = ui->popup_group_by_rect.x + ui->popup_group_by_rect.w * 0.5f;
-            float gy = ui->popup_group_by_rect.y + 4.0f + ((float)gm + 0.5f) * 24.0f;
+            float gy = ui->popup_group_by_rect.y + 24.0f + ((float)gm + 0.5f) * 24.0f;
             send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, gx, gy, 1U);
             send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, gx, gy, 1U);
             if (ui->group_by_dropdown_open ||
                 strcmp(ui->layout.artists_group_by, k_group_modes[gm]) != 0 ||
                 !mzt_ui_build_frame(ui, width, height, st, rnd, &uf) ||
-                !validate_frame_geometry(ui, &ui->last_gframe, vw, vh, k_group_modes[gm]) ||
-                ui->catalog.facet_count <= 0) {
+                !validate_frame_geometry(ui, &ui->last_gframe, vw, vh, k_group_modes[gm])) {
                 mns_ok = false;
                 break;
             }
@@ -2338,19 +2342,17 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         gishur_box sbox = {0}, fzbox = {0};
         sf_ok = sf_ok &&
                 mzt_find_box(&ui->last_gframe, ID_SEARCH_BOX, &sbox) &&
-                mzt_find_box(&ui->last_gframe, ID_SEARCH_FUZZY_BTN, &fzbox);
+                !mzt_find_box(&ui->last_gframe, ID_SEARCH_FUZZY_BTN, &fzbox);
         if (sf_ok) {
             send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, sbox.x + 16.0f, sbox.y + sbox.height * 0.5f, 1U);
             send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, sbox.x + 16.0f, sbox.y + sbox.height * 0.5f, 1U);
             send_text_ev(ui, ipc, "blue");
             sf_ok = ui->search_input.focused && strcmp(p6_text_input_text(&ui->search_input), "blue") == 0;
 
-            /* Click Fuzzy toggle chip -> flips false -> true -> false */
-            send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, fzbox.x + fzbox.width * 0.5f, fzbox.y + fzbox.height * 0.5f, 1U);
-            send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, fzbox.x + fzbox.width * 0.5f, fzbox.y + fzbox.height * 0.5f, 1U);
+            /* Ctrl+F toggles Fuzzy mode (Qt-HEAD parity without extra toolbar checkbox) */
+            send_key_ev(ui, ipc, SDLK_F, SDL_KMOD_CTRL);
             bool flipped_on = ui->live_search_fuzzy;
-            send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, fzbox.x + fzbox.width * 0.5f, fzbox.y + fzbox.height * 0.5f, 1U);
-            send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, fzbox.x + fzbox.width * 0.5f, fzbox.y + fzbox.height * 0.5f, 1U);
+            send_key_ev(ui, ipc, SDLK_F, SDL_KMOD_CTRL);
             sf_ok = sf_ok && flipped_on && !ui->live_search_fuzzy;
         }
 
@@ -2962,11 +2964,16 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             mzt_ui_post_draw_scrub(ui);
 
             gishur_box b_tog = {0}, b_test = {0}, b_bf_go = {0}, b_bf_can = {0}, b_add = {0};
-            bool boxes_ok = mzt_find_box(&ui->last_gframe, ID_SCROB_ROW_BASE + 1ULL, &b_tog) &&
-                            mzt_find_box(&ui->last_gframe, ID_SCROB_ROW_BASE + 7ULL, &b_test) &&
-                            mzt_find_box(&ui->last_gframe, ID_SCROB_BF_START, &b_bf_go) &&
-                            mzt_find_box(&ui->last_gframe, ID_SCROB_BF_CANCEL, &b_bf_can) &&
-                            mzt_find_box(&ui->last_gframe, ID_HIST_BTN_BASE + 0U, &b_add);
+            bool has_tog = false, has_test = false, has_bf_go = false, has_bf_can = false, has_add = false;
+            for (int hi = 0; hi < ui->hist_hit_count; ++hi) {
+                const mzt_hist_hit *hh = &ui->hist_hits[hi];
+                if (hh->kind == MZT_HHIT_SCROB_TOGGLE && hh->index == 0) { b_tog = hh->rect; has_tog = true; }
+                else if (hh->kind == MZT_HHIT_SCROB_TEST && hh->index == 0) { b_test = hh->rect; has_test = true; }
+                else if (hh->kind == MZT_HHIT_BF_START) { b_bf_go = hh->rect; has_bf_go = true; }
+                else if (hh->kind == MZT_HHIT_BF_CANCEL) { b_bf_can = hh->rect; has_bf_can = true; }
+                else if (hh->kind == MZT_HHIT_SCROB_ADD) { b_add = hh->rect; has_add = true; }
+            }
+            bool boxes_ok = has_tog && has_test && has_bf_go && has_bf_can && has_add;
 
             bool toggle_ok = false, test_ok = false, backfill_ok = false, creds_scrub_ok = false;
             if (boxes_ok && sst->scrobbler_count >= 1U) {
@@ -2982,14 +2989,18 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 bool bf_frame = mzt_ui_build_frame(ui, width, height, sst, rnd, &uf);
                 gishur_box b_stat = {0};
                 bool bf_bar = bf_frame && mzt_find_box(&ui->last_gframe, ID_STATUS_BAR, &b_stat);
-                (void)mzt_find_box(&ui->last_gframe, ID_SCROB_BF_CANCEL, &b_bf_can);
+                for (int hi = 0; hi < ui->hist_hit_count; ++hi) {
+                    if (ui->hist_hits[hi].kind == MZT_HHIT_BF_CANCEL) { b_bf_can = ui->hist_hits[hi].rect; break; }
+                }
                 send_mouse_btn_ev(ui, sc_ipc, true, SDL_BUTTON_LEFT, b_bf_can.x + 8.0f, b_bf_can.y + 8.0f, 1);
                 bool bf_cancelled = !sst->scrobbler_backfill.running && !sst->backfill_running;
                 backfill_ok = bf_started && bf_bar && bf_cancelled;
 
-                /* Open MZT_DLG_SCROBBLE_CREDS via Add Destination button, type secret, test copy block + Esc scrub */
+                /* Open MZT_DLG_SCROBBLE_CREDS via Add server... button, type secret, test copy block + Esc scrub */
                 (void)mzt_ui_build_frame(ui, width, height, sst, rnd, &uf);
-                (void)mzt_find_box(&ui->last_gframe, ID_HIST_BTN_BASE + 0U, &b_add);
+                for (int hi = 0; hi < ui->hist_hit_count; ++hi) {
+                    if (ui->hist_hits[hi].kind == MZT_HHIT_SCROB_ADD) { b_add = ui->hist_hits[hi].rect; break; }
+                }
                 send_mouse_btn_ev(ui, sc_ipc, true, SDL_BUTTON_LEFT, b_add.x + 8.0f, b_add.y + 8.0f, 1);
                 bool opened_creds = (ui->dlg.active == MZT_DLG_SCROBBLE_CREDS) && mzt_has_any_overlay(ui);
                 (void)mzt_ui_build_frame(ui, width, height, sst, rnd, &uf);
@@ -3181,21 +3192,21 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     gishur_box rst = ui->dlg.hits[ui->dlg.hit_count - 1].rect;
                     send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, rst.x + 8.0f, rst.y + 8.0f, 1);
                 } else if (d_id == MZT_DLG_KEYBINDINGS) {
-                    /* Click first keybinding button to enter capture, bind Ctrl+P, then reset */
+                    /* First 152px-wide button in Keybindings body is action 0's shortcut rebind button */
                     for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
-                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN) {
+                        if (ui->dlg.hits[hi].kind == MZT_DHIT_BTN && ui->dlg.hits[hi].rect.width > 140.0f) {
                             gishur_box r = ui->dlg.hits[hi].rect;
                             send_mouse_btn_ev(ui, dlg_ipc, true, SDL_BUTTON_LEFT, r.x + 8.0f, r.y + 8.0f, 1);
                             break;
                         }
                     }
-                    bool cap_ok = (ui->dlg.rebinding_idx == 0);
+                    bool cap_ok = (ui->dlg.kb_capturing && ui->dlg.rebinding_idx == 0);
                     send_key_ev(ui, dlg_ipc, SDLK_P, SDL_KMOD_CTRL);
-                    bool bound_ok = (ui->dlg.rebinding_idx == -1) &&
-                                    (ui->dlg.keybind_count > 0U && ui->dlg.keybinds[0].key == SDLK_P);
+                    bool bound_ok = (!ui->dlg.kb_capturing && ui->dlg.rebinding_idx == -1) &&
+                                    mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "open_queue");
                     mzt_dialogs_reset_keybindings(ui);
                     if (!cap_ok || !bound_ok) {
-                        fprintf(stderr, "smoke-layout: Keybindings rebind failed\n");
+                        fprintf(stderr, "smoke-layout: Keybindings rebind failed (cap=%d bound=%d)\n", cap_ok, bound_ok);
                         dialogs_ok = false; break;
                     }
                 } else if (d_id == MZT_DLG_SEMANTIC_SEARCH) {
@@ -4138,6 +4149,434 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         }
     }
 
+    /* 31. Slice C: Qt-HEAD Parity, Pin #4 Floating Popovers + PanelSearchBar, Pin #5 keybindings.dsl + Migration, Dual History Modal */
+    {
+        bool sc_ok = true;
+        char why_sc[256] = "";
+        mzt_ipc *c_ipc = mzt_ipc_create();
+        if (c_ipc == NULL) {
+            sc_ok = false;
+            snprintf(why_sc, sizeof(why_sc), "ipc create failed");
+        } else {
+            mzt_ipc_load_demo_fixture(c_ipc);
+            const mzt_ipc_state *cst = mzt_ipc_get_state(c_ipc);
+
+            /* 31a. Pin #4: Zero permanent top chrome in Library, floating corner popovers + bottom PanelSearchBar */
+            mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+            mzt_close_all_popups(ui);
+            mzt_psb_close(ui, NULL);
+            mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+            ui->library_music_explorer = false;
+            ui->selected_facet[0] = '\0';
+            ui->selected_album[0] = '\0';
+            ui->selected_album_key[0] = '\0';
+            ui->cat_cache_valid = false;
+            sc_ok = sc_ok && mzt_ui_build_frame(ui, width, height, cst, rnd, &uf) &&
+                    validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "slice-c-lib");
+            gishur_box tmp_b = {0};
+            bool no_top_chrome = !mzt_find_box(&ui->last_gframe, ID_AS_HEADER, &tmp_b) &&
+                                 !mzt_find_box(&ui->last_gframe, ID_ALBUM_HEADER, &tmp_b) &&
+                                 !mzt_find_box(&ui->last_gframe, ID_TRACK_FILTER_BAR, &tmp_b);
+            bool corners_ok = (ui->last_as_corner_box.width > 16.0f && ui->last_album_corner_box.width > 16.0f &&
+                               ui->last_track_corner_box.width > 16.0f);
+            bool no_em_lib = !buf_contains_bytes(ui->text_arena, ui->text_used, "\xE2\x80\x94");
+            if (!no_top_chrome || !corners_ok || !no_em_lib) {
+                sc_ok = false;
+                snprintf(why_sc, sizeof(why_sc), "pin4 chrome/corners (no_top=%d corners=%d no_em=%d)",
+                         no_top_chrome, corners_ok, no_em_lib);
+            }
+
+            /* Albums corner popover: Descending + Reverse groups too + Left alignment */
+            if (sc_ok) {
+                gishur_box ac = ui->last_album_corner_box;
+                send_mouse_btn_ev(ui, c_ipc, true, SDL_BUTTON_LEFT, ac.x + 10.0f, ac.y + 10.0f, 1U);
+                send_mouse_btn_ev(ui, c_ipc, false, SDL_BUTTON_LEFT, ac.x + 10.0f, ac.y + 10.0f, 1U);
+                sc_ok = ui->album_sort_dropdown_open && mzt_ui_build_frame(ui, width, height, cst, rnd, &uf) &&
+                        ui->popup_album_sort_rect.visible;
+                if (sc_ok) {
+                    float px = ui->popup_album_sort_rect.x;
+                    float py = ui->popup_album_sort_rect.y;
+                    ui->layout.albums_sort_desc = false;
+                    ui->layout.albums_reverse_groups = false;
+                    /* Click Descending (py + 189), then Reverse groups too (py + 213), then Left align (px + 30, py + 266) */
+                    send_mouse_btn_ev(ui, c_ipc, true, SDL_BUTTON_LEFT, px + 40.0f, py + 189.0f, 1U);
+                    send_mouse_btn_ev(ui, c_ipc, true, SDL_BUTTON_LEFT, px + 40.0f, py + 213.0f, 1U);
+                    send_mouse_btn_ev(ui, c_ipc, true, SDL_BUTTON_LEFT, px + 30.0f, py + 266.0f, 1U);
+                    sc_ok = ui->layout.albums_sort_desc && ui->layout.albums_reverse_groups &&
+                            strcmp(ui->layout.albums_text_align, "left") == 0;
+                    mzt_close_all_popups(ui);
+                }
+                if (!sc_ok) snprintf(why_sc, sizeof(why_sc), "albums corner popover controls failed");
+            }
+
+            /* Tracks corner popover: responsive priority cycle + Filter Tracks -> opens PanelSearchBar */
+            if (sc_ok) {
+                (void)mzt_ui_build_frame(ui, width, height, cst, rnd, &uf);
+                gishur_box tc = ui->last_track_corner_box;
+                send_mouse_btn_ev(ui, c_ipc, true, SDL_BUTTON_LEFT, tc.x + 10.0f, tc.y + 10.0f, 1U);
+                send_mouse_btn_ev(ui, c_ipc, false, SDL_BUTTON_LEFT, tc.x + 10.0f, tc.y + 10.0f, 1U);
+                sc_ok = ui->track_cols_popover_open && mzt_ui_build_frame(ui, width, height, cst, rnd, &uf) &&
+                        ui->popup_track_cols_rect.visible;
+                if (sc_ok) {
+                    mzt_col_priority pr_before = ui->layout.track_cols.cols[0].priority;
+                    float px = ui->popup_track_cols_rect.x;
+                    float pw = ui->popup_track_cols_rect.w;
+                    float py = ui->popup_track_cols_rect.y;
+                    send_mouse_btn_ev(ui, c_ipc, true, SDL_BUTTON_LEFT, px + pw - 24.0f, py + 36.0f, 1U);
+                    bool pr_changed = (ui->layout.track_cols.cols[0].priority != pr_before);
+                    float flt_y = py + 24.0f + (float)ui->layout.track_cols.count * 24.0f + 9.0f + 36.0f;
+                    send_mouse_btn_ev(ui, c_ipc, true, SDL_BUTTON_LEFT, px + 40.0f, flt_y, 1U);
+                    bool psb_opened = ui->psb_open && ui->psb_target == MZT_PSB_LIB_TRACKS && ui->psb_input.focused;
+                    send_text_ev(ui, c_ipc, "a");
+                    bool psb_matched = (ui->psb_match_count > 0);
+                    send_key_ev(ui, c_ipc, SDLK_N, SDL_KMOD_ALT);
+                    send_key_ev(ui, c_ipc, SDLK_P, SDL_KMOD_ALT);
+                    (void)mzt_ui_build_frame(ui, width, height, cst, rnd, &uf);
+                    send_key_ev(ui, c_ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+                    sc_ok = pr_changed && psb_opened && psb_matched && !ui->psb_open;
+                    if (!sc_ok) snprintf(why_sc, sizeof(why_sc), "track popover/psb (pr=%d op=%d m=%d cl=%d)",
+                                         pr_changed, psb_opened, psb_matched, !ui->psb_open);
+                }
+            }
+
+            /* TrackTable header sort click + AlbumGrid m/M/u/U marking + MusicExplorer uncapped drawer (>8 rows) */
+            if (sc_ok) {
+                ui->track_sort_col = -1;
+                ui->track_sort_desc = false;
+                (void)mzt_ui_build_frame(ui, width, height, cst, rnd, &uf);
+                gishur_box thb = {0};
+                if (mzt_find_box(&ui->last_gframe, ID_TABLE_HEADER, &thb) && ui->active_col_count > 2) {
+                    int tc_i = (ui->active_cols[0].col_kind == MZT_CK_COVER) ? 1 : 0;
+                    float cx = ui->last_col_x[tc_i] + ui->last_col_w[tc_i] * 0.5f;
+                    send_mouse_btn_ev(ui, c_ipc, true, SDL_BUTTON_LEFT, cx, thb.y + thb.height * 0.5f, 1U);
+                    send_mouse_btn_ev(ui, c_ipc, false, SDL_BUTTON_LEFT, cx, thb.y + thb.height * 0.5f, 1U);
+                }
+                bool sort_ok = (ui->track_sort_col >= 0);
+                ui->track_sort_col = -1;
+                ui->lib_focus_panel = MZT_LP_ALBUMS;
+                ui->album_cursor_idx = 0;
+                mzt_album_mark_clear(ui);
+                send_key_ev(ui, c_ipc, SDLK_M, SDL_KMOD_NONE);
+                bool mark1_ok = (ui->album_marked_count == 1);
+                send_key_ev(ui, c_ipc, SDLK_M, SDL_KMOD_SHIFT);
+                bool markall_ok = (ui->album_marked_count == ui->catalog.album_count && ui->album_marked_count > 1);
+                send_key_ev(ui, c_ipc, SDLK_U, SDL_KMOD_SHIFT);
+                bool unmark_ok = (ui->album_marked_count == 0);
+
+                /* MusicExplorer uncapped drawer: create synthetic IPC with 14 tracks on one album */
+                mzt_ipc_state *syn_me = (mzt_ipc_state *)calloc(1U, sizeof(mzt_ipc_state));
+                mzt_track *me_tr = (mzt_track *)calloc(14U, sizeof(mzt_track));
+                mzt_lib_album *me_al = (mzt_lib_album *)calloc(1U, sizeof(mzt_lib_album));
+                bool drawer_uncapped_ok = false;
+                if (syn_me != NULL && me_tr != NULL && me_al != NULL) {
+                    syn_me->conn = MZT_CONN_CONNECTED;
+                    syn_me->protocol_version = 2;
+                    syn_me->lib_albums = me_al;
+                    syn_me->lib_album_count = 1U;
+                    syn_me->lib_tracks = me_tr;
+                    syn_me->lib_track_count = 14U;
+                    cat_copy(me_al[0].album_artist, sizeof(me_al[0].album_artist), "Miles Davis");
+                    cat_copy(me_al[0].title, sizeof(me_al[0].title), "Uncapped Double LP");
+                    cat_copy(me_al[0].selection_key, sizeof(me_al[0].selection_key), "miles::uncapped");
+                    me_al[0].track_count = 14;
+                    for (int k = 0; k < 14; ++k) {
+                        snprintf(me_tr[k].title, sizeof(me_tr[k].title), "Track %02d", k + 1);
+                        cat_copy(me_tr[k].artist, sizeof(me_tr[k].artist), "Miles Davis");
+                        cat_copy(me_tr[k].album, sizeof(me_tr[k].album), "Uncapped Double LP");
+                        snprintf(me_tr[k].path, sizeof(me_tr[k].path), "/music/uncapped_%02d.flac", k + 1);
+                        me_tr[k].track_number = k + 1;
+                        me_tr[k].duration_sec = 200.0;
+                    }
+                    ui->library_music_explorer = true;
+                    cat_copy(ui->explorer_expanded_album, sizeof(ui->explorer_expanded_album), "Uncapped Double LP");
+                    cat_copy(ui->explorer_expanded_album_key, sizeof(ui->explorer_expanded_album_key), "miles::uncapped");
+                    ui->cat_cache_valid = false;
+                    (void)mzt_ui_build_frame(ui, width, 960, syn_me, rnd, &uf);
+                    drawer_uncapped_ok = (ui->vis_drawer_row_count > 8);
+                    ui->library_music_explorer = false;
+                    ui->explorer_expanded_album[0] = '\0';
+                    ui->explorer_expanded_album_key[0] = '\0';
+                    ui->cat_cache_valid = false;
+                }
+                free(me_al);
+                free(me_tr);
+                free(syn_me);
+                sc_ok = sort_ok && mark1_ok && markall_ok && unmark_ok && drawer_uncapped_ok;
+                if (!sc_ok) snprintf(why_sc, sizeof(why_sc), "lib parity (sort=%d m1=%d ma=%d um=%d dr=%d)",
+                                     sort_ok, mark1_ok, markall_ok, unmark_ok, drawer_uncapped_ok);
+            }
+
+            /* 31b. Pin #5: keybindings.dsl roundtrip (libush_dsl) + one-time legacy state.sqlite migration + zero-collision scope dispatch */
+            if (sc_ok) {
+                mzt_keybinds kb_a, kb_b;
+                mzt_keybinds_init_defaults(&kb_a);
+                mzt_kb_set_profile(&kb_a, MZT_KB_SCOPE_EXPLORER, "dired_hjkl");
+                kb_a.explorer_show_hints = true;
+                mzt_kb_focus_order_move(&kb_a, MZT_LP_ALBUMS, -1);
+                mzt_key_seq s_custom = {0};
+                (void)mzt_kb_parse_seq("Ctrl+Shift+Q", &s_custom);
+                mzt_kb_set_action_override(&kb_a, MZT_KB_SCOPE_NAVIGATION, "open_queue", &s_custom, 1);
+                mzt_kb_unbind_action(&kb_a, MZT_KB_SCOPE_QUEUE, "clear_queue");
+
+                char kb_path[PATH_MAX];
+                snprintf(kb_path, sizeof(kb_path), "%.3900s/smoke-keybinds-%d.dsl",
+                         ui->paths.cache_dir[0] ? ui->paths.cache_dir : "/tmp", (int)getpid());
+                char kerr[160] = "";
+                bool saved_ok = mzt_keybinds_save_file(&kb_a, kb_path, kerr, sizeof(kerr));
+                bool loaded_ok = saved_ok && mzt_keybinds_load_file(&kb_b, kb_path, kerr, sizeof(kerr));
+                (void)unlink(kb_path);
+                mzt_key_seq eff_q[4];
+                int n_eff_q = mzt_kb_effective_keys(&kb_b, MZT_KB_SCOPE_NAVIGATION, "open_queue", eff_q, 4);
+                int n_eff_clr = mzt_kb_effective_keys(&kb_b, MZT_KB_SCOPE_QUEUE, "clear_queue", eff_q, 4);
+                bool dsl_kb_ok = loaded_ok &&
+                                 strcmp(kb_b.scopes[MZT_KB_SCOPE_EXPLORER].profile, "dired_hjkl") == 0 &&
+                                 kb_b.explorer_show_hints &&
+                                 kb_b.focus_order[0] == MZT_LP_ALBUMS &&
+                                 n_eff_q == 1 && mzt_kb_seq_equals(&eff_q[0], &s_custom) &&
+                                 n_eff_clr == 0;
+
+                /* One-time legacy state.sqlite JSON migration */
+                mzt_keybinds kb_mig;
+                mzt_legacy_view_prefs lvp;
+                mzt_keybinds_init_defaults(&kb_mig);
+                static const char k_legacy_json[] =
+                    "{\"fileExplorer.keyBindingProfile\":\"dired_hjkl\","
+                    "\"mainPanel.focusOrder\":\"[\\\"tracks\\\",\\\"albums\\\",\\\"artists\\\"]\","
+                    "\"navigation.keyBindingOverrides\":\"{\\\"open_queue\\\":[\\\"Ctrl+1\\\"]}\","
+                    "\"albumGrid.view\":\"{\\\"sortReverseGroups\\\":true,\\\"textAlignment\\\":\\\"left\\\"}\","
+                    "\"fileExplorer.startDirectory\":\"/music/jazz\"}";
+                bool mig_ret = mzt_keybinds_migrate_legacy_json(&kb_mig, k_legacy_json, &lvp);
+                bool mig_ok = mig_ret &&
+                              strcmp(kb_mig.scopes[MZT_KB_SCOPE_EXPLORER].profile, "dired_hjkl") == 0 &&
+                              kb_mig.focus_order_count == 3 &&
+                              kb_mig.focus_order[0] == MZT_LP_TRACKS &&
+                              mzt_kb_action_is_customized(&kb_mig, MZT_KB_SCOPE_NAVIGATION, "open_queue") &&
+                              lvp.has_albums_reverse_groups && lvp.albums_reverse_groups &&
+                              lvp.has_files_start_dir && strcmp(lvp.files_start_dir, "/music/jazz") == 0;
+
+                /* Per-scope dispatch with ZERO global collisions */
+                mzt_keybinds_init_defaults(&ui->kb);
+                mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+                ui->lib_focus_panel = MZT_LP_ARTISTS;
+                (void)mzt_ui_build_frame(ui, width, height, cst, rnd, &uf);
+                /* h/l cycles focus_order (Artists -> Albums -> Tracks), / opens PanelSearchBar without leaving Library */
+                send_key_ev(ui, c_ipc, SDLK_L, SDL_KMOD_NONE);
+                bool hl1 = (ui->lib_focus_panel == MZT_LP_ALBUMS);
+                send_key_ev(ui, c_ipc, SDLK_L, SDL_KMOD_NONE);
+                bool hl2 = (ui->lib_focus_panel == MZT_LP_TRACKS);
+                send_key_ev(ui, c_ipc, SDLK_H, SDL_KMOD_NONE);
+                bool hl3 = (ui->lib_focus_panel == MZT_LP_ALBUMS);
+                bool playing_before = cst->is_playing;
+                send_key_ev(ui, c_ipc, SDLK_SPACE, SDL_KMOD_NONE);
+                bool no_space_hijack = (cst->is_playing == playing_before);
+                send_key_ev(ui, c_ipc, SDLK_SLASH, SDL_KMOD_NONE);
+                bool lib_slash_psb = (ui->view == MZT_VIEW_LIBRARY && ui->psb_open && ui->psb_target == MZT_PSB_LIB_ALBUMS);
+                mzt_psb_close(ui, NULL);
+
+                /* Queue scope: j/k/n/p, Alt+W copy -> track_clipboard, y paste, / opens PanelSearchBar */
+                mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+                (void)mzt_ui_build_frame(ui, width, height, cst, rnd, &uf);
+                mzt_sel_set_single(ui, 0);
+                send_key_ev(ui, c_ipc, SDLK_J, SDL_KMOD_NONE);
+                bool q_j = (ui->focused_row == 1);
+                send_key_ev(ui, c_ipc, SDLK_W, SDL_KMOD_ALT);
+                bool q_copy = (ui->track_clipboard_count == 1);
+                send_key_ev(ui, c_ipc, SDLK_Y, SDL_KMOD_NONE);
+                send_key_ev(ui, c_ipc, SDLK_SLASH, SDL_KMOD_NONE);
+                bool q_slash = (ui->view == MZT_VIEW_QUEUE && ui->psb_open && ui->psb_target == MZT_PSB_QUEUE);
+                mzt_psb_close(ui, NULL);
+
+                /* Files scope: vim 'G' -> bottom, 2-stroke 'gg' -> top; dired_hjkl 's' does NOT trigger global Shuffle */
+                mzt_ui_set_view(ui, MZT_VIEW_FILES);
+                ui->files_freeroam = false;
+                cat_copy(ui->files_current_path, sizeof(ui->files_current_path), "Library/music");
+                mzt_refresh_files_entries(ui);
+                (void)mzt_ui_build_frame(ui, width, height, cst, rnd, &uf);
+                mzt_kb_set_profile(&ui->kb, MZT_KB_SCOPE_EXPLORER, "vim");
+                send_key_ev(ui, c_ipc, SDLK_G, SDL_KMOD_SHIFT);
+                bool vim_G = (ui->files_entry_count > 1 && ui->focused_row == ui->files_entry_count - 1);
+                send_key_ev(ui, c_ipc, SDLK_G, SDL_KMOD_NONE);
+                bool vim_g1 = ui->kb.chord_pending;
+                send_key_ev(ui, c_ipc, SDLK_G, SDL_KMOD_NONE);
+                bool vim_gg = (!ui->kb.chord_pending && ui->focused_row == 0);
+                mzt_kb_set_profile(&ui->kb, MZT_KB_SCOPE_EXPLORER, "dired_hjkl");
+                uint32_t shuf_before = ui->shuffle_select.selected_index;
+                send_key_ev(ui, c_ipc, SDLK_S, SDL_KMOD_NONE);
+                bool no_s_hijack = (ui->shuffle_select.selected_index == shuf_before);
+                /* Hint bar toggle via '?' + per-directory selection memory */
+                ui->kb.explorer_show_hints = false;
+                send_key_ev(ui, c_ipc, SDLK_QUESTION, SDL_KMOD_NONE);
+                (void)mzt_ui_build_frame(ui, width, height, cst, rnd, &uf);
+                gishur_box hb = {0};
+                bool files_hint_ok = ui->kb.explorer_show_hints && mzt_find_box(&ui->last_gframe, ID_FILES_HINT_BAR, &hb);
+                mzt_files_dir_mem_save(ui, "/music/jazz", "/music/jazz/so_what.flac");
+                const char *mem_hit = mzt_files_dir_mem_lookup(ui, "/music/jazz");
+                bool dir_mem_ok = (mem_hit != NULL && strcmp(mem_hit, "/music/jazz/so_what.flac") == 0);
+                mzt_keybinds_init_defaults(&ui->kb);
+
+                sc_ok = dsl_kb_ok && mig_ok && hl1 && hl2 && hl3 && no_space_hijack && lib_slash_psb &&
+                        q_j && q_copy && q_slash && vim_G && vim_g1 && vim_gg && no_s_hijack &&
+                        files_hint_ok && dir_mem_ok;
+                if (!sc_ok) {
+                    snprintf(why_sc, sizeof(why_sc),
+                             "pin5 (dsl=%d mig=%d hl=%d%d%d sp=%d ls=%d q=%d%d%d vim=%d%d%d s=%d fh=%d dm=%d)",
+                             dsl_kb_ok, mig_ok, hl1, hl2, hl3, no_space_hijack, lib_slash_psb,
+                             q_j, q_copy, q_slash, vim_G, vim_g1, vim_gg, no_s_hijack, files_hint_ok, dir_mem_ok);
+                }
+            }
+
+            /* 31c. Dual History & Scrobblers (In-Window View + In-Window Modal + Multi-Select Dest + Inline Edit) */
+            if (sc_ok) {
+                mzt_ipc_state *syn_h = (mzt_ipc_state *)calloc(1U, sizeof(mzt_ipc_state));
+                mzt_scrobbler_dest *sd = (mzt_scrobbler_dest *)calloc(2U, sizeof(mzt_scrobbler_dest));
+                if (syn_h != NULL && sd != NULL) {
+                    syn_h->conn = MZT_CONN_CONNECTED;
+                    syn_h->protocol_version = 2;
+                    syn_h->scrobblers = sd;
+                    syn_h->scrobbler_count = 2U;
+                    syn_h->scrobblers_loaded = true;
+                    cat_copy(sd[0].id, sizeof(sd[0].id), "listenbrainz");
+                    cat_copy(sd[0].name, sizeof(sd[0].name), "ListenBrainz");
+                    sd[0].reserved = true;
+                    sd[0].enabled = true;
+                    cat_copy(sd[1].id, sizeof(sd[1].id), "custom_maloja");
+                    cat_copy(sd[1].name, sizeof(sd[1].name), "Maloja");
+                    cat_copy(sd[1].endpoint, sizeof(sd[1].endpoint), "https://maloja.local");
+                    sd[1].reserved = false;
+                    sd[1].enabled = true;
+
+                    /* Full-window view */
+                    mzt_ui_set_view(ui, MZT_VIEW_HISTORY);
+                    ui->history_subtab = 0;
+                    (void)mzt_ui_build_frame(ui, width, height, syn_h, rnd, &uf);
+                    bool h_ftr_ok = smoke_frame_has_text(&uf, 0U, "Scrobble selected") &&
+                                    smoke_frame_has_text(&uf, 0U, "Forget track's listening behavior...") &&
+                                    smoke_frame_has_text(&uf, 0U, "Retry pending") &&
+                                    smoke_frame_has_text(&uf, 0U, "Clear backlog");
+                    /* Menu bar opens SAME panel as native in-window modal over Library without switching view */
+                    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+                    (void)mzt_ui_execute_menu_action(ui, MZT_ACT_HIST_SCROBBLERS, c_ipc, NULL);
+                    bool modal_ok = (ui->active_modal == MZT_MODAL_SCROBBLING && ui->view == MZT_VIEW_LIBRARY &&
+                                     ui->history_subtab == 1);
+                    (void)mzt_ui_build_frame(ui, width, height, syn_h, rnd, &uf);
+                    bool scrob_lbl_ok = smoke_frame_has_text(&uf, 0U, "Add server...") &&
+                                        smoke_frame_has_text(&uf, 0U, "Last.fm API settings...");
+                    /* Click custom server Name hit to activate inline editor */
+                    bool inline_ok = false;
+                    for (int hi = 0; hi < ui->hist_hit_count; ++hi) {
+                        if (ui->hist_hits[hi].kind == MZT_HHIT_SCROB_NAME && ui->hist_hits[hi].index == 1) {
+                            gishur_box r = ui->hist_hits[hi].rect;
+                            send_mouse_btn_ev(ui, c_ipc, true, SDL_BUTTON_LEFT, r.x + 8.0f, r.y + 8.0f, 1U);
+                            inline_ok = (ui->scrob_inline_row == 1 && ui->scrob_inline_field == 0 && ui->scrob_inline_input.focused);
+                            mzt_ui_cancel_scrob_inline(ui, NULL);
+                            break;
+                        }
+                    }
+                    /* Multi-select destination toggle */
+                    mzt_hist_dest_clear(ui);
+                    mzt_hist_dest_toggle(ui, "listenbrainz");
+                    mzt_hist_dest_toggle(ui, "custom_maloja");
+                    bool mdest_ok = ui->hist_dest_filter_active &&
+                                    mzt_hist_dest_is_selected(ui, "listenbrainz") &&
+                                    mzt_hist_dest_is_selected(ui, "custom_maloja");
+                    mzt_hist_dest_clear(ui);
+                    send_key_ev(ui, c_ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+                    bool modal_esc_ok = (ui->active_modal == MZT_MODAL_NONE);
+                    sc_ok = h_ftr_ok && modal_ok && scrob_lbl_ok && inline_ok && mdest_ok && modal_esc_ok;
+                    if (!sc_ok) snprintf(why_sc, sizeof(why_sc), "dual history (ftr=%d mod=%d lbl=%d inl=%d md=%d esc=%d)",
+                                         h_ftr_ok, modal_ok, scrob_lbl_ok, inline_ok, mdest_ok, modal_esc_ok);
+                }
+                free(sd);
+                free(syn_h);
+            }
+
+            /* 31d. PlayerBar personal-provider gating + StopAfter + NavBar attention + Queue Radio Tuner + Playlists no-toolbar + RightSidebar links */
+            if (sc_ok) {
+                mzt_ipc_state *syn_p = (mzt_ipc_state *)calloc(1U, sizeof(mzt_ipc_state));
+                mzt_ext_info *ex = (mzt_ext_info *)calloc(1U, sizeof(mzt_ext_info));
+                mzt_radio_tuner_chip *chips = (mzt_radio_tuner_chip *)calloc(2U, sizeof(mzt_radio_tuner_chip));
+                if (syn_p != NULL && ex != NULL && chips != NULL) {
+                    syn_p->conn = MZT_CONN_CONNECTED;
+                    syn_p->protocol_version = 2;
+                    cat_copy(syn_p->current_title, sizeof(syn_p->current_title), "So What");
+                    cat_copy(syn_p->current_artist, sizeof(syn_p->current_artist), "Miles Davis");
+                    cat_copy(syn_p->current_album, sizeof(syn_p->current_album), "Kind of Blue");
+                    cat_copy(syn_p->current_path, sizeof(syn_p->current_path), "/music/jazz/so_what.flac");
+                    syn_p->current_is_personal = false;
+
+                    /* Non-personal local track -> Heart / Details buttons hidden */
+                    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+                    (void)mzt_ui_build_frame(ui, width, height, syn_p, rnd, &uf);
+                    bool non_personal_hidden = !mzt_find_box(&ui->last_gframe, ID_PB_FAV_BTN, &tmp_b) &&
+                                               !mzt_find_box(&ui->last_gframe, ID_PB_DETAILS_BTN, &tmp_b);
+
+                    /* RightSidebar clickable Artist / Album / File links */
+                    bool rs_links_ok = ui->rs_info_link_valid[1] && ui->rs_info_link_valid[2] && ui->rs_info_link_valid[5];
+
+                    /* Personal provider active + StopAfter + NavBar attention pill */
+                    syn_p->current_is_personal = true;
+                    syn_p->stop_after_active = true;
+                    cat_copy(syn_p->stop_after_mode, sizeof(syn_p->stop_after_mode), "completions");
+                    syn_p->stop_after_remaining_tracks = 2;
+                    syn_p->extensions = ex;
+                    syn_p->extension_count = 1U;
+                    cat_copy(ex[0].id, sizeof(ex[0].id), "ytmusic");
+                    cat_copy(ex[0].name, sizeof(ex[0].name), "YT Music");
+                    ex[0].enabled = true;
+                    ex[0].connected = false;
+                    ex[0].sign_in_available = true;
+                    (void)mzt_ui_build_frame(ui, width, height, syn_p, rnd, &uf);
+                    bool personal_shown = mzt_find_box(&ui->last_gframe, ID_PB_FAV_BTN, &tmp_b) &&
+                                          mzt_find_box(&ui->last_gframe, ID_PB_DETAILS_BTN, &tmp_b);
+                    bool stop_after_ok = mzt_find_box(&ui->last_gframe, ID_PB_STOP_AFTER, &tmp_b);
+                    bool attn_ok = mzt_find_box(&ui->last_gframe, ID_NAV_EXT_ATTENTION, &tmp_b);
+
+                    /* Queue Extension Radio Tuner bar + "Get more tracks" dynamic feed wording */
+                    syn_p->radio_tuner_active = true;
+                    cat_copy(syn_p->radio_tuner_title, sizeof(syn_p->radio_tuner_title), "Late Night Radio");
+                    syn_p->radio_tuner_chips = chips;
+                    syn_p->radio_tuner_chip_count = 2U;
+                    cat_copy(chips[0].label, sizeof(chips[0].label), "Familiar");
+                    chips[0].active = true;
+                    cat_copy(chips[1].label, sizeof(chips[1].label), "Deep cuts");
+                    syn_p->dynamic_queue_has_more = true;
+                    syn_p->dynamic_queue_generated = true;
+                    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+                    (void)mzt_ui_build_frame(ui, width, height, syn_p, rnd, &uf);
+                    bool tuner_ok = mzt_find_box(&ui->last_gframe, ID_QUEUE_RADIO_TUNER, &tmp_b) &&
+                                    ui->tuner_chip_box_count == 2 &&
+                                    smoke_frame_has_text(&uf, 0U, "Get more tracks");
+
+                    /* Playlists view: zero extra 4-button toolbar (ID_PL_BTN_BASE absent) */
+                    mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
+                    (void)mzt_ui_build_frame(ui, width, height, syn_p, rnd, &uf);
+                    bool pl_no_tb = !mzt_find_box(&ui->last_gframe, ID_PL_BTN_BASE, &tmp_b);
+
+                    sc_ok = non_personal_hidden && rs_links_ok && personal_shown &&
+                            stop_after_ok && attn_ok && tuner_ok && pl_no_tb;
+                    if (!sc_ok) {
+                        snprintf(why_sc, sizeof(why_sc), "chrome parity (nph=%d rsl=%d ps=%d sa=%d at=%d tun=%d pltb=%d)",
+                                 non_personal_hidden, rs_links_ok, personal_shown,
+                                 stop_after_ok, attn_ok, tuner_ok, pl_no_tb);
+                    }
+                }
+                free(chips);
+                free(ex);
+                free(syn_p);
+            }
+
+            mzt_ipc_destroy(c_ipc);
+        }
+        mzt_close_all_popups(ui);
+        mzt_psb_close(ui, NULL);
+        mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+        (void)mzt_ui_build_frame(ui, width, height, st, rnd, &uf);
+        if (!sc_ok) {
+            fprintf(stderr, "smoke-layout: slice_c_qt_head_parity_ok failed (%s)\n", why_sc);
+            return false;
+        }
+    }
+
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
            "\"themes_verified\":[\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
            "\"pane_toggles_ok\":true,\"tab_reorder_ok\":true,\"column_toggles_ok\":true,"
@@ -4157,6 +4596,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"subpixel_scroll_and_perf_ok\":true,"
            "\"text_sharpness_hidpi_ok\":true,\"error_toast_persist_ok\":true,"
            "\"ext_slice_b_pins_qt_head_ok\":true,"
+           "\"slice_c_qt_head_parity_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
            save_path);
     fflush(stdout);

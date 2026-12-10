@@ -25,6 +25,7 @@ typedef struct mzt_cat_track {
     char album[128];
     char album_artist[128];
     char composer[96];
+    char label[64];
     char genre[48];
     char year[16];
     char release_date[16]; /* YYYY-MM-DD */
@@ -437,6 +438,26 @@ static inline void cat_infer_composer(const char *artist, const char *title, cha
     cat_copy(out, 96U, comp);
 }
 
+static inline void cat_infer_label(const char *album, char out[64]) {
+    const char *lb = "Independent";
+    if (album != NULL) {
+        if (strstr(album, "Kind of Blue") != NULL || strstr(album, "Time Out") != NULL ||
+            strstr(album, "Head Hunters") != NULL || strstr(album, "Mingus Ah Um") != NULL) {
+            lb = "Columbia";
+        } else if (strstr(album, "Giant Steps") != NULL) {
+            lb = "Atlantic";
+        } else if (strstr(album, "Somethin") != NULL || strstr(album, "Maiden Voyage") != NULL ||
+                   strstr(album, "Moanin") != NULL || strstr(album, "Speak No Evil") != NULL) {
+            lb = "Blue Note";
+        } else if (strstr(album, "Waltz for Debby") != NULL) {
+            lb = "Riverside";
+        } else if (strstr(album, "Abstract Truth") != NULL || strstr(album, "Duke") != NULL) {
+            lb = "Impulse!";
+        }
+    }
+    cat_copy(out, 64U, lb);
+}
+
 static inline int cat_cmp_album_artist_asc(const void *a, const void *b) {
     const mzt_cat_album *aa = (const mzt_cat_album *)a;
     const mzt_cat_album *ab = (const mzt_cat_album *)b;
@@ -453,21 +474,60 @@ static inline int cat_cmp_album_artist_desc(const void *a, const void *b) {
     return strcasecmp(aa->album, ab->album);
 }
 
-static inline void cat_sort_albums_by(mzt_catalog *cat, const char *sort_mode, bool desc) {
+static inline int cat_cmp_album_year_desc_rev(const void *a, const void *b) {
+    const mzt_cat_album *aa = (const mzt_cat_album *)a;
+    const mzt_cat_album *ab = (const mzt_cat_album *)b;
+    int ar = strcasecmp(ab->artist, aa->artist);
+    if (ar != 0) return ar;
+    int yr = strcmp(ab->release_date, aa->release_date);
+    if (yr != 0) return yr;
+    return strcasecmp(ab->album, aa->album);
+}
+
+static inline int cat_cmp_album_artist_desc_rev(const void *a, const void *b) {
+    const mzt_cat_album *aa = (const mzt_cat_album *)a;
+    const mzt_cat_album *ab = (const mzt_cat_album *)b;
+    int ar = strcasecmp(ab->artist, aa->artist);
+    if (ar != 0) return ar;
+    return strcasecmp(ab->album, aa->album);
+}
+
+static inline int cat_cmp_album_rating_desc_rev(const void *a, const void *b) {
+    const mzt_cat_album *aa = (const mzt_cat_album *)a;
+    const mzt_cat_album *ab = (const mzt_cat_album *)b;
+    if (ab->avg_rating != aa->avg_rating) return ab->avg_rating - aa->avg_rating;
+    return strcasecmp(ab->album, aa->album);
+}
+
+static inline void cat_sort_albums_ex(mzt_catalog *cat, const char *sort_mode,
+                                      bool desc, bool reverse_groups) {
     if (cat == NULL || cat->album_count <= 1) return;
-    int (*cmp)(const void *, const void *) = desc ? cat_cmp_album_year_desc : cat_cmp_album_year_asc;
+    bool rev = desc && reverse_groups;
+    int (*cmp)(const void *, const void *) = desc
+        ? (rev ? cat_cmp_album_year_desc_rev : cat_cmp_album_year_desc)
+        : cat_cmp_album_year_asc;
     if (sort_mode != NULL) {
         if (strcmp(sort_mode, "title") == 0) {
             cmp = desc ? cat_cmp_album_title_desc : cat_cmp_album_title_asc;
         } else if (strcmp(sort_mode, "artist") == 0) {
-            cmp = desc ? cat_cmp_album_artist_desc : cat_cmp_album_artist_asc;
+            cmp = desc ? (rev ? cat_cmp_album_artist_desc_rev : cat_cmp_album_artist_desc)
+                       : cat_cmp_album_artist_asc;
         } else if (strcmp(sort_mode, "rating") == 0) {
-            cmp = desc ? cat_cmp_album_rating_desc : cat_cmp_album_rating_asc;
-        } else if (strcmp(sort_mode, "track_count") == 0 || strcmp(sort_mode, "tracks") == 0) {
+            cmp = desc ? (rev ? cat_cmp_album_rating_desc_rev : cat_cmp_album_rating_desc)
+                       : cat_cmp_album_rating_asc;
+        } else if (strcmp(sort_mode, "track_count") == 0 || strcmp(sort_mode, "tracks") == 0 ||
+                   strcmp(sort_mode, "plays") == 0) {
             cmp = desc ? cat_cmp_album_tracks_desc : cat_cmp_album_tracks_asc;
+        } else if (strcmp(sort_mode, "added") == 0 || strcmp(sort_mode, "recent") == 0) {
+            cmp = desc ? (rev ? cat_cmp_album_year_desc_rev : cat_cmp_album_year_desc)
+                       : cat_cmp_album_year_asc;
         }
     }
     qsort(cat->albums, (size_t)cat->album_count, sizeof(cat->albums[0]), cmp);
+}
+
+static inline void cat_sort_albums_by(mzt_catalog *cat, const char *sort_mode, bool desc) {
+    cat_sort_albums_ex(cat, sort_mode, desc, false);
 }
 
 static inline void cat_extract_year(const char *date_str, char year_out[16]) {
@@ -487,10 +547,26 @@ static inline const char *cat_track_facet_val(const mzt_cat_track *tr, const cha
         strcmp(group_mode, "album_artist_combined") == 0) {
         return tr->album_artist[0] != '\0' ? tr->album_artist : tr->artist;
     }
-    if (strcmp(group_mode, "track_artist") == 0) return tr->artist;
+    if (strcmp(group_mode, "track_artist") == 0 || strcmp(group_mode, "artist") == 0) return tr->artist;
     if (strcmp(group_mode, "genre") == 0) return tr->genre;
+    if (strcmp(group_mode, "label") == 0) return tr->label[0] != '\0' ? tr->label : "Independent";
     if (strcmp(group_mode, "year") == 0) return tr->year;
     if (strcmp(group_mode, "composer") == 0) return tr->composer[0] != '\0' ? tr->composer : tr->artist;
+    if (strcmp(group_mode, "directory") == 0) {
+        if (tr->parent_dir[0] != '\0') return tr->parent_dir;
+        return "/music";
+    }
+    if (strcmp(group_mode, "rating") == 0) {
+        if (tr->rating >= 95) return "5.0 stars";
+        if (tr->rating >= 85) return "4.5 stars";
+        if (tr->rating >= 75) return "4.0 stars";
+        if (tr->rating >= 55) return "3.0 stars";
+        if (tr->rating > 0) return "1-2 stars";
+        return "Unrated";
+    }
+    if (strcmp(group_mode, "unrated") == 0) {
+        return tr->rating > 0 ? "Rated" : "Unrated";
+    }
     return tr->album_artist[0] != '\0' ? tr->album_artist : tr->artist;
 }
 
@@ -660,6 +736,16 @@ static inline void cat_rebuild_ex(mzt_catalog *cat, const mzt_ipc_state *ipc,
                                dst->genre, dst->year, dst->release_date, dst->format,
                                dst->codec_summary, dst->file_size, dst->source, &def_r, &def_tn);
                 cat_infer_composer(dst->artist, dst->title, dst->composer);
+                cat_infer_label(dst->album, dst->label);
+                if (dst->parent_dir[0] == '\0' && dst->path[0] != '\0') {
+                    const char *sl = strrchr(dst->path, '/');
+                    if (sl != NULL && sl > dst->path) {
+                        size_t dlen = (size_t)(sl - dst->path);
+                        if (dlen >= sizeof(dst->parent_dir)) dlen = sizeof(dst->parent_dir) - 1U;
+                        memcpy(dst->parent_dir, dst->path, dlen);
+                        dst->parent_dir[dlen] = '\0';
+                    }
+                }
                 dst->track_number = def_tn;
                 dst->rating = cat_lookup_rating(cat, dst->title, def_r);
             }
@@ -710,6 +796,8 @@ static inline void cat_rebuild_ex(mzt_catalog *cat, const mzt_ipc_state *ipc,
                                dst->genre, dst->year, dst->release_date, dst->format,
                                dst->codec_summary, dst->file_size, dst->source, &def_r, &def_tn);
                 cat_infer_composer(dst->artist, dst->title, dst->composer);
+                cat_infer_label(dst->album, dst->label);
+                snprintf(dst->parent_dir, sizeof(dst->parent_dir), "/music/jazz/%s", fallback_lib[i].album);
                 dst->track_number = def_tn;
                 dst->rating = cat_lookup_rating(cat, dst->title, def_r);
             }
@@ -875,6 +963,38 @@ static inline void cat_rebuild_ex(mzt_catalog *cat, const mzt_ipc_state *ipc,
     }
 
     cat_mark_duplicate_albums(cat);
+}
+
+static inline void cat_sort_filtered_tracks(mzt_catalog *cat, int col_kind, bool desc) {
+    if (cat == NULL || cat->filtered_count <= 1 || col_kind < 0) return;
+    int n = cat->filtered_count;
+    for (int gap = n / 2; gap > 0; gap /= 2) {
+        for (int i = gap; i < n; ++i) {
+            int tmp = cat->filtered_indices[i];
+            const mzt_cat_track *tt = &cat->tracks[tmp];
+            int j = i;
+            while (j >= gap) {
+                const mzt_cat_track *tj = &cat->tracks[cat->filtered_indices[j - gap]];
+                int c = 0;
+                switch (col_kind) {
+                case 0: c = tj->track_number - tt->track_number; break;
+                case 2: c = strcasecmp(tj->title, tt->title); break;
+                case 3: c = strcasecmp(tj->artist, tt->artist); break;
+                case 4: c = strcasecmp(tj->album, tt->album); break;
+                case 5: c = (tj->duration_sec > tt->duration_sec) ? 1 : (tj->duration_sec < tt->duration_sec ? -1 : 0); break;
+                case 6:
+                case 7: c = strcmp(tj->release_date, tt->release_date); break;
+                case 8: c = tj->rating - tt->rating; break;
+                default: c = 0; break;
+                }
+                if (desc) c = -c;
+                if (c <= 0) break;
+                cat->filtered_indices[j] = cat->filtered_indices[j - gap];
+                j -= gap;
+            }
+            cat->filtered_indices[j] = tmp;
+        }
+    }
 }
 
 static inline void cat_rebuild(mzt_catalog *cat, const mzt_ipc_state *ipc,

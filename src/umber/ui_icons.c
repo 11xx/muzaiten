@@ -864,6 +864,71 @@ static void raster_view_icons(mzt_renderer *r) {
         }
     }
     upload_white_mask(r, MZT_IMG_TRASH, SZ, buf);
+
+    /* Filter / Group funnel icon (Library Artists floating corner button) */
+    for (int y = 0; y < SZ; ++y) {
+        float ly = ((float)y + 0.5f) / dpr;
+        for (int x = 0; x < SZ; ++x) {
+            float lx = ((float)x + 0.5f) / dpr;
+            float top = sd_segment(lx, ly, 2.4f, 3.2f, 13.6f, 3.2f);
+            float l_side = sd_segment(lx, ly, 2.4f, 3.2f, 6.8f, 8.2f);
+            float r_side = sd_segment(lx, ly, 13.6f, 3.2f, 9.2f, 8.2f);
+            float l_stem = sd_segment(lx, ly, 6.8f, 8.2f, 6.8f, 13.0f);
+            float r_stem = sd_segment(lx, ly, 9.2f, 8.2f, 9.2f, 11.6f);
+            float bot = sd_segment(lx, ly, 6.8f, 13.0f, 9.2f, 11.6f);
+            float d = minf(minf(top, minf(l_side, r_side)), minf(l_stem, minf(r_stem, bot))) - hr;
+            buf[y * SZ + x] = sdf_cov(d, dpr);
+        }
+    }
+    upload_white_mask(r, MZT_IMG_FILTER, SZ, buf);
+
+    /* Sort arrows icon (Library Albums floating corner button) */
+    for (int y = 0; y < SZ; ++y) {
+        float ly = ((float)y + 0.5f) / dpr;
+        for (int x = 0; x < SZ; ++x) {
+            float lx = ((float)x + 0.5f) / dpr;
+            float l_line = sd_segment(lx, ly, 5.2f, 3.2f, 5.2f, 12.8f);
+            float l_h1 = sd_segment(lx, ly, 5.2f, 3.2f, 2.8f, 5.6f);
+            float l_h2 = sd_segment(lx, ly, 5.2f, 3.2f, 7.6f, 5.6f);
+            float r_line = sd_segment(lx, ly, 10.8f, 3.2f, 10.8f, 12.8f);
+            float r_h1 = sd_segment(lx, ly, 10.8f, 12.8f, 8.4f, 10.4f);
+            float r_h2 = sd_segment(lx, ly, 10.8f, 12.8f, 13.2f, 10.4f);
+            float d = minf(minf(l_line, minf(l_h1, l_h2)), minf(r_line, minf(r_h1, r_h2))) - hr;
+            buf[y * SZ + x] = sdf_cov(d, dpr);
+        }
+    }
+    upload_white_mask(r, MZT_IMG_SORT, SZ, buf);
+
+    /* Columns icon (Library Tracks floating corner button) */
+    for (int y = 0; y < SZ; ++y) {
+        float ly = ((float)y + 0.5f) / dpr;
+        for (int x = 0; x < SZ; ++x) {
+            float lx = ((float)x + 0.5f) / dpr;
+            float box = fabsf(sd_rrect(lx, ly, 2.2f, 3.0f, 11.6f, 10.0f, 1.4f));
+            float c1 = sd_segment(lx, ly, 6.0f, 3.0f, 6.0f, 13.0f);
+            float c2 = sd_segment(lx, ly, 10.0f, 3.0f, 10.0f, 13.0f);
+            float hdr = sd_segment(lx, ly, 2.2f, 6.0f, 13.8f, 6.0f);
+            float d = minf(minf(box, hdr), minf(c1, c2)) - hr;
+            buf[y * SZ + x] = sdf_cov(d, dpr);
+        }
+    }
+    upload_white_mask(r, MZT_IMG_COLUMNS, SZ, buf);
+
+    /* Alert / attention triangle icon (NavigationBar extension attention pill) */
+    for (int y = 0; y < SZ; ++y) {
+        float ly = ((float)y + 0.5f) / dpr;
+        for (int x = 0; x < SZ; ++x) {
+            float lx = ((float)x + 0.5f) / dpr;
+            float s1 = sd_segment(lx, ly, 8.0f, 2.4f, 14.0f, 13.2f);
+            float s2 = sd_segment(lx, ly, 14.0f, 13.2f, 2.0f, 13.2f);
+            float s3 = sd_segment(lx, ly, 2.0f, 13.2f, 8.0f, 2.4f);
+            float bang = sd_segment(lx, ly, 8.0f, 6.0f, 8.0f, 9.6f);
+            float dot = sd_circle(lx, ly, 8.0f, 11.4f, 0.72f);
+            float d = minf(minf(minf(s1, s2), minf(s3, bang)) - hr, dot);
+            buf[y * SZ + x] = sdf_cov(d, dpr);
+        }
+    }
+    upload_white_mask(r, MZT_IMG_ALERT, SZ, buf);
 }
 
 /* Circular Adwaita blue play overlay with subtle drop shadow & white play triangle (07-extensions-ytm.png). */

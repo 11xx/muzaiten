@@ -62,10 +62,14 @@ typedef enum mzt_icon_slot {
     MZT_IMG_TRI_DOWN = 42,
     MZT_IMG_TRI_RIGHT = 43,
     MZT_IMG_POINTER_UP = 44,
+    MZT_IMG_FILTER = 45,
+    MZT_IMG_SORT = 46,
+    MZT_IMG_COLUMNS = 47,
 
     /* Vinyl-peeking-from-sleeve album fallback artwork */
     MZT_IMG_ALBUM_FALLBACK_LIGHT = 48,
     MZT_IMG_ALBUM_FALLBACK_DARK = 49,
+    MZT_IMG_ALERT = 50,
 
     /* Cover art LRU pool bounds (64..510; 511 reserved for MZT_STUDIO_THUMB_IMAGE_REF) */
     MZT_IMG_COVER_BASE = 64,

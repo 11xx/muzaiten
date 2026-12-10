@@ -126,6 +126,8 @@ void mzt_layout_apply_preset(mzt_layout_config *cfg, mzt_preset preset) {
     cfg->albums_art_size = 176;
     snprintf(cfg->albums_sort, sizeof(cfg->albums_sort), "year");
     cfg->albums_sort_desc = true;
+    cfg->albums_reverse_groups = false;
+    snprintf(cfg->albums_text_align, sizeof(cfg->albums_text_align), "center");
     cfg->tracks_row_height = 20;
     cfg->tracks_art_mode = MZT_ART_SEPARATE;
     cfg->tracks_art_fit = MZT_ART_FIT;
@@ -136,10 +138,23 @@ void mzt_layout_apply_preset(mzt_layout_config *cfg, mzt_preset preset) {
     cfg->search_row_pad = 16;
     cfg->files_system_mode = false;
     cfg->files_row_height = 18;
+    snprintf(cfg->files_sort_field, sizeof(cfg->files_sort_field), "name");
+    cfg->files_sort_desc = false;
+    cfg->files_sort_reverse_groups = false;
+    cfg->files_start_dir[0] = '\0';
     cfg->history_row_height = 18;
     cfg->ext_grid_cover = 152;
     cfg->ext_list_row_height = 48;
     cfg->album_art_resolution = 512;
+
+    snprintf(cfg->ti_align, sizeof(cfg->ti_align), "left");
+    cfg->ti_line_spacing = 2;
+    cfg->ti_overflow_scroll = false;
+    snprintf(cfg->ti_separator, sizeof(cfg->ti_separator), " · ");
+    for (int i = 0; i < 6; ++i) {
+        cfg->ti_field_order[i] = i;
+        cfg->ti_field_visible[i] = true;
+    }
 
     mzt_col_table_init_tracks(&cfg->track_cols);
     mzt_layout_sync_cols_from_table(cfg);
@@ -282,6 +297,8 @@ bool mzt_layout_equals(const mzt_layout_config *a, const mzt_layout_config *b) {
         a->albums_art_size != b->albums_art_size ||
         strcmp(a->albums_sort, b->albums_sort) != 0 ||
         a->albums_sort_desc != b->albums_sort_desc ||
+        a->albums_reverse_groups != b->albums_reverse_groups ||
+        strcmp(a->albums_text_align, b->albums_text_align) != 0 ||
         a->tracks_row_height != b->tracks_row_height ||
         a->tracks_art_mode != b->tracks_art_mode ||
         a->tracks_art_fit != b->tracks_art_fit ||
@@ -292,6 +309,9 @@ bool mzt_layout_equals(const mzt_layout_config *a, const mzt_layout_config *b) {
         a->search_row_pad != b->search_row_pad ||
         a->files_system_mode != b->files_system_mode ||
         a->files_row_height != b->files_row_height ||
+        strcmp(a->files_sort_field, b->files_sort_field) != 0 ||
+        a->files_sort_desc != b->files_sort_desc ||
+        a->files_sort_reverse_groups != b->files_sort_reverse_groups ||
         a->history_row_height != b->history_row_height ||
         a->ext_grid_cover != b->ext_grid_cover ||
         a->ext_list_row_height != b->ext_list_row_height ||

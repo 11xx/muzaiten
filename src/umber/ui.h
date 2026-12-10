@@ -39,6 +39,9 @@ void mzt_ui_attach_renderer(mzt_ui *ui, mzt_renderer *renderer);
 /* Applies resolved AppPaths-compatible profile directories to UI state & default layout path. */
 void mzt_ui_set_paths(mzt_ui *ui, const mzt_paths *paths);
 
+/* Marks UI as running in offline/demo fixture mode (never writes to user ~/.config). */
+void mzt_ui_set_demo_mode(mzt_ui *ui, bool demo_mode);
+
 /* Loads base .layout, hash-aware workspace.state, user .skin overlay, and session.state. */
 void mzt_ui_load_workspace_and_skin(mzt_ui *ui, const char *explicit_layout_path,
                                     bool has_preset_override, mzt_preset preset_override,

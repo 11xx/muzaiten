@@ -251,8 +251,12 @@ private:
 
     QJsonObject handleHistoryList(const QJsonObject &args);
     QJsonObject handleHistoryStats();
+    QJsonObject handleHistoryScrobbleSelected(const QJsonObject &args);
+    QJsonObject handleHistoryForgetBehavior(const QJsonObject &args);
     QJsonObject handleScrobblersStatus();
     QJsonObject handleScrobblersSetOffline(const QJsonObject &args);
+    QJsonObject handleScrobblerRetryPending(const QJsonObject &args);
+    QJsonObject handleScrobblerClearBacklog(const QJsonObject &args);
     QJsonObject handleScrobblerSetEnabled(const QJsonObject &args);
     QJsonObject handleScrobblerAdd(const QJsonObject &args);
     QJsonObject handleScrobblerRemove(const QJsonObject &args);
@@ -314,6 +318,7 @@ private:
     QJsonObject handleRecoveryFolderSet(const QJsonObject &args);
     QJsonObject handleLegacyAdoptionStatus();
     QJsonObject handleLegacyAdoptionRun(const QJsonObject &args);
+    QJsonObject handleUiLegacySettingsExport();
 
     QJsonObject radioStatusJson() const;
     QJsonObject backfillStatusJson() const;

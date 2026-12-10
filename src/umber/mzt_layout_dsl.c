@@ -552,6 +552,12 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                 } else if (tv == MZT_VIEW_FILES && strcmp(k, "row-height") == 0) {
                     int rh = 18;
                     if (parse_int_tok(v, &rh)) out.files_row_height = clamp_i(rh, 16, 40);
+                } else if (tv == MZT_VIEW_FILES && strcmp(k, "sort") == 0) {
+                    ccopy(out.files_sort_field, sizeof(out.files_sort_field), v);
+                } else if (tv == MZT_VIEW_FILES && strcmp(k, "desc") == 0) {
+                    (void)parse_bool_tok(v, &out.files_sort_desc);
+                } else if (tv == MZT_VIEW_FILES && strcmp(k, "reverse-groups") == 0) {
+                    (void)parse_bool_tok(v, &out.files_sort_reverse_groups);
                 } else if (tv == MZT_VIEW_HISTORY && strcmp(k, "row-height") == 0) {
                     int rh = 18;
                     if (parse_int_tok(v, &rh)) out.history_row_height = clamp_i(rh, 18, 48);
@@ -643,6 +649,10 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                             ccopy(out.albums_sort, sizeof(out.albums_sort), eq + 1);
                         } else if (strcmp(toks[t], "desc") == 0) {
                             (void)parse_bool_tok(eq + 1, &out.albums_sort_desc);
+                        } else if (strcmp(toks[t], "reverse-groups") == 0) {
+                            (void)parse_bool_tok(eq + 1, &out.albums_reverse_groups);
+                        } else if (strcmp(toks[t], "align") == 0) {
+                            ccopy(out.albums_text_align, sizeof(out.albums_text_align), eq + 1);
                         } else if (strcmp(toks[t], "visible") == 0) {
                             (void)parse_bool_tok(eq + 1, &out.show_album_grid);
                         }
@@ -909,10 +919,12 @@ size_t mzt_layout_dsl_format(const mzt_layout_config *cfg, char *out, size_t cap
                       (int)lroundf(cfg->center_split_sizes[1]),
                       (int)lroundf(cfg->center_split_mins[0]),
                       (int)lroundf(cfg->center_split_mins[1]));
-            db_printf(&b, "          panel albums art-size=%d sort=%s desc=%s visible=%s\n",
+            db_printf(&b, "          panel albums art-size=%d sort=%s desc=%s reverse-groups=%s align=%s visible=%s\n",
                       cfg->albums_art_size,
                       cfg->albums_sort[0] ? cfg->albums_sort : "year",
                       yesno(cfg->albums_sort_desc),
+                      yesno(cfg->albums_reverse_groups),
+                      cfg->albums_text_align[0] ? cfg->albums_text_align : "center",
                       yesno(cfg->show_album_grid));
             db_printf(&b, "          panel tracks row-height=%d art-mode=%s art-fit=%s\n",
                       cfg->tracks_row_height,
@@ -954,8 +966,11 @@ size_t mzt_layout_dsl_format(const mzt_layout_config *cfg, char *out, size_t cap
             db_printf(&b, "    tab search icon=%s visible=%s row-pad=%d\n",
                       icon, vis, cfg->search_row_pad);
         } else if (tv == MZT_VIEW_FILES) {
-            db_printf(&b, "    tab files icon=%s visible=%s mode=%s row-height=%d\n",
-                      icon, vis, cfg->files_system_mode ? "system" : "library", cfg->files_row_height);
+            db_printf(&b, "    tab files icon=%s visible=%s mode=%s row-height=%d sort=%s desc=%s reverse-groups=%s\n",
+                      icon, vis, cfg->files_system_mode ? "system" : "library", cfg->files_row_height,
+                      cfg->files_sort_field[0] ? cfg->files_sort_field : "name",
+                      yesno(cfg->files_sort_desc),
+                      yesno(cfg->files_sort_reverse_groups));
         } else if (tv == MZT_VIEW_HISTORY) {
             db_printf(&b, "    tab history icon=%s visible=%s row-height=%d\n",
                       icon, vis, cfg->history_row_height);

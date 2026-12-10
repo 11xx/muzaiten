@@ -1646,6 +1646,7 @@ if(MUZAITEN_BUILD_UMBER)
         src/umber/mzt_scroll.c
         src/umber/layout_config.c
         src/umber/mzt_layout_dsl.c
+        src/umber/mzt_keybinds.c
         src/umber/mzt_skin.c
         src/umber/mzt_workspace_state.c
         src/umber/ipc.c

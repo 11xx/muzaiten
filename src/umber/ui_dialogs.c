@@ -108,7 +108,15 @@ enum {
     DACT_LINK_APPLY,
 
     /* 15. Keybindings */
+    DACT_KB_TAB,
+    DACT_KB_PROFILE,
+    DACT_KB_SHOW_HINTS,
+    DACT_KB_FOCUS_TOGGLE,
+    DACT_KB_FOCUS_UP,
+    DACT_KB_FOCUS_DOWN,
     DACT_KB_REBIND,
+    DACT_KB_UNBIND,
+    DACT_KB_RESET_ACTION,
     DACT_KB_RESET_ALL,
 
     /* 16. Import Playlist */
@@ -141,6 +149,16 @@ enum {
     DACT_SCROB_REVEAL,
     DACT_SCROB_LASTFM_AUTH,
     DACT_SCROB_SUBMIT,
+
+    /* 21. Configure Track Information */
+    DACT_TI_ALIGN,
+    DACT_TI_SPACING_DEC,
+    DACT_TI_SPACING_INC,
+    DACT_TI_OVERFLOW,
+    DACT_TI_FIELD_TOGGLE,
+    DACT_TI_FIELD_UP,
+    DACT_TI_FIELD_DOWN,
+    DACT_TI_RESET,
 };
 
 /* Synthetic element IDs for dialog draw commands. */
@@ -316,58 +334,28 @@ void mzt_dialogs_format_shortcut(SDL_Keycode key, SDL_Keymod mod, char *out, siz
 }
 
 void mzt_dialogs_load_keybindings(mzt_ui *ui) {
-    if (ui == NULL) return;
-    char dir[PATH_MAX];
-    char path[PATH_MAX + 32];
-    mzt_paths_state_dir_umber(&ui->paths, dir, sizeof(dir));
-    if (dir[0] == '\0') return;
-    snprintf(path, sizeof(path), "%s/keybindings.cfg", dir);
-    FILE *fp = fopen(path, "r");
-    if (fp == NULL) return;
-    char line[256];
-    while (fgets(line, sizeof(line), fp) != NULL) {
-        char act[48] = "";
-        unsigned long k = 0UL;
-        unsigned long m = 0UL;
-        if (sscanf(line, "%47s %lu %lu", act, &k, &m) == 3) {
-            for (size_t i = 0U; i < ui->dlg.keybind_count; ++i) {
-                if (strcmp(ui->dlg.keybinds[i].action_id, act) == 0) {
-                    ui->dlg.keybinds[i].key = (SDL_Keycode)k;
-                    ui->dlg.keybinds[i].mod = normalize_kb_mod((SDL_Keymod)m);
-                    break;
-                }
-            }
-        }
+    if (ui == NULL || ui->demo_mode) return;
+    if (ui->keybinds_path[0] == '\0') {
+        mzt_paths_keybindings_file(&ui->paths, ui->keybinds_path, sizeof(ui->keybinds_path));
     }
-    fclose(fp);
+    if (ui->keybinds_path[0] == '\0') return;
+    char err[256] = "";
+    (void)mzt_keybinds_load_file(&ui->kb, ui->keybinds_path, err, sizeof(err));
 }
 
 void mzt_dialogs_save_keybindings(const mzt_ui *ui) {
-    if (ui == NULL) return;
-    char dir[PATH_MAX];
-    char path[PATH_MAX + 32];
-    mzt_paths_state_dir_umber(&ui->paths, dir, sizeof(dir));
-    if (dir[0] == '\0') return;
-    (void)mzt_paths_mkdir_p(dir, 0700);
-    snprintf(path, sizeof(path), "%s/keybindings.cfg", dir);
-    FILE *fp = fopen(path, "w");
-    if (fp == NULL) return;
-    for (size_t i = 0U; i < ui->dlg.keybind_count; ++i) {
-        fprintf(fp, "%s %lu %lu\n",
-                ui->dlg.keybinds[i].action_id,
-                (unsigned long)ui->dlg.keybinds[i].key,
-                (unsigned long)normalize_kb_mod(ui->dlg.keybinds[i].mod));
-    }
-    fclose(fp);
+    if (ui == NULL || ui->demo_mode) return;
+    if (ui->keybinds_path[0] == '\0') return;
+    char err[256] = "";
+    (void)mzt_keybinds_save_file(&ui->kb, ui->keybinds_path, err, sizeof(err));
 }
 
 void mzt_dialogs_reset_keybindings(mzt_ui *ui) {
     if (ui == NULL) return;
-    for (size_t i = 0U; i < ui->dlg.keybind_count; ++i) {
-        ui->dlg.keybinds[i].key = ui->dlg.keybinds[i].default_key;
-        ui->dlg.keybinds[i].mod = ui->dlg.keybinds[i].default_mod;
-    }
+    mzt_keybinds_init_defaults(&ui->kb);
+    dlg_populate_default_keybindings(&ui->dlg);
     ui->dlg.rebinding_idx = -1;
+    ui->dlg.kb_capturing = false;
     mzt_dialogs_save_keybindings(ui);
 }
 
@@ -488,6 +476,7 @@ const char *mzt_dialog_title(mzt_dialog_id id) {
     case MZT_DLG_COLUMN_OPTIONS:     return "Responsive Column Options";
     case MZT_DLG_PLAYBACK_RESUME:    return "Playback Resume";
     case MZT_DLG_SCROBBLE_CREDS:     return "Scrobbler Destination & Credentials";
+    case MZT_DLG_TRACK_INFO_CFG:     return "Configure Track Information";
     default:                         return "";
     }
 }
@@ -498,6 +487,8 @@ void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     mzt_dialogs_blur_inputs(ui);
     ui->dlg.active = MZT_DLG_NONE;
     ui->dlg.rebinding_idx = -1;
+    ui->dlg.kb_capturing = false;
+    ui->dlg.kb_capture_chord_first = false;
     ui->dlg.scroll_y = 0.0;
     ui->dlg.max_scroll = 0.0;
     ui->dlg.notice[0] = '\0';
@@ -650,6 +641,11 @@ void mzt_dialogs_open(mzt_ui *ui, mzt_dialog_id id, mzt_ipc *ipc, SDL_Window *wi
         dlg_focus_input(ui, 0, win);
         break;
     case MZT_DLG_KEYBINDINGS:
+        d->kb_capturing = false;
+        d->kb_capture_chord_first = false;
+        d->rebinding_idx = -1;
+        break;
+    case MZT_DLG_TRACK_INFO_CFG:
         break;
     case MZT_DLG_PLAYLIST_IMPORT:
         dlg_focus_input(ui, 0, win);
@@ -1543,27 +1539,185 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
 
     case MZT_DLG_KEYBINDINGS: {
-        gishur_box tip = {bx, y, bw, 20.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &tip,
-                      d->rebinding_idx >= 0 ? "Press the new shortcut key combination now (Esc to cancel)..."
-                                            : "Click any shortcut button to rebind.",
-                      STYLE_SMALL, d->rebinding_idx >= 0 ? th->accent : th->text_secondary, false, false, bclip);
+        static const char *const KB_TABS[7] = {
+            "Navigation", "Queue", "Library", "File explorer", "Search", "Playlists", "Global"
+        };
+        float tab_x = bx;
+        float tab_w = (bw - 24.0f) / 7.0f;
+        for (int t = 0; t < 7; ++t) {
+            gishur_box tb = {tab_x, y, tab_w, 26.0f, gishur_attach_idx_invalid(), 0U};
+            dlg_emit_btn(ui, elem++, &tb, KB_TABS[t], d->kb_tab == t, d->kb_tab == t, bclip,
+                         DACT_KB_TAB, t, 0, true);
+            tab_x += tab_w + 4.0f;
+        }
+        y += 34.0f;
+
+        if (d->kb_tab >= 0 && d->kb_tab < MZT_KB_SCOPE_COUNT) {
+            mzt_kb_scope sc = (mzt_kb_scope)d->kb_tab;
+
+            /* Profile selector row */
+            const char *pnames[8];
+            const char *plabels[8];
+            int pcnt = mzt_kb_scope_profiles(sc, pnames, plabels, 8);
+            if (pcnt > 0) {
+                gishur_box plbl = {bx, y + 3.0f, 70.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, elem++, &plbl, "Profile:", STYLE_SMALL_BOLD, th->text_secondary, false, false, bclip);
+                float px = bx + 74.0f;
+                for (int p = 0; p < pcnt; ++p) {
+                    bool act = (strcmp(ui->kb.scopes[sc].profile, pnames[p]) == 0);
+                    float pw = 112.0f;
+                    gishur_box pb = {px, y, pw, 26.0f, gishur_attach_idx_invalid(), 0U};
+                    dlg_emit_btn(ui, elem++, &pb, plabels[p], act, act, bclip, DACT_KB_PROFILE, (int)sc, p, true);
+                    px += pw + 6.0f;
+                }
+                y += 32.0f;
+            }
+
+            if (sc == MZT_KB_SCOPE_EXPLORER) {
+                dlg_emit_switch_row(ui, elem++, bx, y, bw, "Show key hints below the file explorer",
+                                    ui->kb.explorer_show_hints, bclip, DACT_KB_SHOW_HINTS, 0);
+                y += 34.0f;
+            } else if (sc == MZT_KB_SCOPE_LIBRARY) {
+                dlg_emit_section_hdr(ui, elem++, bx, y, bw, "Panel Focus Order (h / l)", bclip);
+                y += 24.0f;
+                for (int pid = 0; pid < MZT_LP_COUNT; ++pid) {
+                    mzt_lib_panel_id lp = (mzt_lib_panel_id)pid;
+                    bool inc = mzt_kb_focus_order_contains(&ui->kb, lp);
+                    int ord_pos = -1;
+                    for (int k = 0; k < ui->kb.focus_order_count; ++k) {
+                        if (ui->kb.focus_order[k] == lp) { ord_pos = k; break; }
+                    }
+                    gishur_box fb = {bx, y, bw, 28.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_fill(ui, elem, &fb, 4.0f, (pid % 2 == 1) ? th->row_alt : th->window_base, bclip);
+                    gishur_box fl = {bx + 8.0f, y + 3.0f, bw - 230.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                    const char *ftxt = ord_pos >= 0
+                        ? mzt_arena_printf(ui, "%d. %s", ord_pos + 1, mzt_lib_panel_label(lp))
+                        : mzt_arena_printf(ui, "-  %s (skipped)", mzt_lib_panel_label(lp));
+                    mzt_emit_text(ui, elem, &fl, ftxt, STYLE_SMALL, inc ? th->text_primary : th->text_muted, false, false, bclip);
+                    gishur_box bt = {bx + bw - 208.0f, y + 2.0f, 76.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+                    gishur_box bu = {bx + bw - 126.0f, y + 2.0f, 58.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+                    gishur_box bd = {bx + bw - 62.0f, y + 2.0f, 58.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+                    dlg_emit_btn(ui, elem, &bt, inc ? "Included" : "Skipped", inc, inc, bclip, DACT_KB_FOCUS_TOGGLE, pid, 0, true);
+                    dlg_emit_btn(ui, elem, &bu, "Up", false, false, bclip, DACT_KB_FOCUS_UP, pid, 0, true);
+                    dlg_emit_btn(ui, elem++, &bd, "Down", false, false, bclip, DACT_KB_FOCUS_DOWN, pid, 0, true);
+                    y += 30.0f;
+                }
+                y += 8.0f;
+            }
+
+            gishur_box tip = {bx, y, bw, 20.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem++, &tip,
+                          d->kb_capturing ? "Press the new key combination now (Esc cancels)..."
+                                          : "Click a shortcut to rebind. Saved to keybindings.dsl.",
+                          STYLE_CAPTION, d->kb_capturing ? th->accent : th->text_secondary, false, false, bclip);
+            y += 24.0f;
+
+            int acnt = 0;
+            const mzt_kb_action_def *defs = mzt_kb_scope_actions(sc, &acnt);
+            const char *last_grp = "";
+            for (int i = 0; i < acnt; ++i) {
+                if (defs[i].group != NULL && strcmp(defs[i].group, last_grp) != 0) {
+                    last_grp = defs[i].group;
+                    dlg_emit_section_hdr(ui, elem++, bx, y, bw, last_grp, bclip);
+                    y += 22.0f;
+                }
+                bool capturing = (d->kb_capturing && d->rebinding_idx == i);
+                bool custom = mzt_kb_action_is_customized(&ui->kb, sc, defs[i].id);
+                gishur_box rb = {bx, y, bw, 28.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_fill(ui, elem, &rb, 4.0f, capturing ? th->row_selected : ((i % 2 == 1) ? th->row_alt : th->window_base), bclip);
+                gishur_box lb = {bx + 8.0f, y + 3.0f, bw - 280.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, elem, &lb, defs[i].label, custom ? STYLE_SMALL_BOLD : STYLE_SMALL,
+                              capturing ? th->text_on_accent : th->text_primary, false, false, bclip);
+                char sc_txt[128];
+                if (capturing) cat_copy(sc_txt, sizeof(sc_txt), "Press key...");
+                else mzt_kb_format_action_keys(&ui->kb, sc, defs[i].id, sc_txt, sizeof(sc_txt));
+                gishur_box b_key = {bx + bw - 264.0f, y + 2.0f, 152.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+                gishur_box b_clr = {bx + bw - 106.0f, y + 2.0f, 48.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+                gishur_box b_rst = {bx + bw - 54.0f, y + 2.0f, 50.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+                dlg_emit_btn(ui, elem, &b_key, sc_txt, capturing, capturing, bclip, DACT_KB_REBIND, i, 0, true);
+                dlg_emit_btn(ui, elem, &b_clr, "Clear", false, false, bclip, DACT_KB_UNBIND, i, 0, true);
+                dlg_emit_btn(ui, elem++, &b_rst, "Reset", false, custom, bclip, DACT_KB_RESET_ACTION, i, 0, true);
+                y += 30.0f;
+            }
+        } else {
+            /* Read-only reference tables: Search (4), Playlists (5), Global (6) */
+            int rcnt = 0;
+            const mzt_kb_ref_row *rows = NULL;
+            if (d->kb_tab == 4) rows = mzt_kb_search_reference(&rcnt);
+            else if (d->kb_tab == 5) rows = mzt_kb_playlists_reference(&rcnt);
+            else rows = mzt_kb_global_reference(&rcnt);
+
+            gishur_box note = {bx, y, bw, 20.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem++, &note, "Read-only keyboard reference.", STYLE_CAPTION, th->text_muted, false, false, bclip);
+            y += 24.0f;
+            for (int i = 0; i < rcnt; ++i) {
+                if (rows[i].key == NULL || rows[i].key[0] == '\0') {
+                    dlg_emit_section_hdr(ui, elem++, bx, y, bw, rows[i].desc, bclip);
+                    y += 24.0f;
+                } else {
+                    gishur_box rb = {bx, y, bw, 26.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_fill(ui, elem, &rb, 3.0f, (i % 2 == 1) ? th->row_alt : th->window_base, bclip);
+                    gishur_box kb = {bx + 8.0f, y + 2.0f, 170.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                    gishur_box db = {bx + 186.0f, y + 2.0f, bw - 194.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_text(ui, elem, &kb, rows[i].key, STYLE_MONO_BOLD, th->accent, false, false, bclip);
+                    mzt_emit_text(ui, elem++, &db, rows[i].desc, STYLE_SMALL, th->text_primary, false, false, bclip);
+                    y += 28.0f;
+                }
+            }
+        }
+        break;
+    }
+
+    case MZT_DLG_TRACK_INFO_CFG: {
+        static const char *const ALIGNS[3] = {"left", "center", "right"};
+        static const char *const ALIGN_LABELS[3] = {"Left", "Center", "Right"};
+        static const char *const TI_FIELD_LABELS[6] = {"Title", "Artist", "Album", "Year", "Format", "File"};
+
+        dlg_emit_section_hdr(ui, elem++, bx, y, bw, "Layout & Overflow", bclip);
         y += 26.0f;
-        for (size_t i = 0U; i < d->keybind_count; ++i) {
-            const mzt_keybinding *kb = &d->keybinds[i];
-            bool capturing = (d->rebinding_idx == (int)i);
-            gishur_box rb = {bx, y, bw, 30.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_fill(ui, elem, &rb, 4.0f, capturing ? th->row_selected : ((i % 2U == 1U) ? th->row_alt : th->window_base), bclip);
-            gishur_box cb = {bx + 8.0f, y + 2.0f, 84.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-            gishur_box lb = {bx + 96.0f, y + 2.0f, bw - 260.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem, &cb, kb->category, STYLE_CAPTION, th->text_muted, false, false, bclip);
-            mzt_emit_text(ui, elem, &lb, kb->label, STYLE_SMALL, th->text_primary, false, false, bclip);
-            char sc[64];
-            if (capturing) cat_copy(sc, sizeof(sc), "Press keys...");
-            else mzt_dialogs_format_shortcut(kb->key, kb->mod, sc, sizeof(sc));
-            gishur_box bb = {bx + bw - 156.0f, y + 2.0f, 148.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_btn(ui, elem++, &bb, sc, capturing, capturing, bclip, DACT_KB_REBIND, (int)i, 0, true);
-            y += 34.0f;
+        gishur_box albl = {bx, y + 4.0f, 110.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, elem++, &albl, "Text alignment:", STYLE_SMALL, th->text_secondary, false, false, bclip);
+        float ax = bx + 120.0f;
+        for (int i = 0; i < 3; ++i) {
+            bool act = (strcasecmp(ui->layout.ti_align, ALIGNS[i]) == 0);
+            gishur_box ab = {ax, y, 86.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+            dlg_emit_btn(ui, elem++, &ab, ALIGN_LABELS[i], act, act, bclip, DACT_TI_ALIGN, i, 0, true);
+            ax += 92.0f;
+        }
+        y += 34.0f;
+
+        gishur_box slbl = {bx, y + 4.0f, 160.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, elem++, &slbl,
+                      mzt_arena_printf(ui, "Line spacing: %d px", ui->layout.ti_line_spacing),
+                      STYLE_SMALL, th->text_primary, false, false, bclip);
+        gishur_box sdec = {bx + 180.0f, y, 36.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        gishur_box sinc = {bx + 222.0f, y, 36.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        dlg_emit_btn(ui, elem, &sdec, "-", false, false, bclip, DACT_TI_SPACING_DEC, 0, 0, true);
+        dlg_emit_btn(ui, elem++, &sinc, "+", false, false, bclip, DACT_TI_SPACING_INC, 0, 0, true);
+        y += 34.0f;
+
+        dlg_emit_switch_row(ui, elem++, bx, y, bw, "Scroll long lines instead of truncating",
+                            ui->layout.ti_overflow_scroll, bclip, DACT_TI_OVERFLOW, 0);
+        y += 36.0f;
+
+        dlg_emit_section_hdr(ui, elem++, bx, y, bw, "Visible Fields & Order", bclip);
+        y += 26.0f;
+        for (int pos = 0; pos < 6; ++pos) {
+            int fid = ui->layout.ti_field_order[pos];
+            if (fid < 0 || fid > 5) fid = pos;
+            bool vis = ui->layout.ti_field_visible[fid];
+            gishur_box rb = {bx, y, bw, 32.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_fill(ui, elem, &rb, 4.0f, (pos % 2 == 1) ? th->row_alt : th->window_base, bclip);
+            gishur_box lb = {bx + 10.0f, y + 4.0f, bw - 220.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem, &lb, mzt_arena_printf(ui, "%d. %s", pos + 1, TI_FIELD_LABELS[fid]),
+                          STYLE_SMALL_BOLD, vis ? th->text_primary : th->text_muted, false, false, bclip);
+            gishur_box bv = {bx + bw - 208.0f, y + 3.0f, 76.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+            gishur_box bu = {bx + bw - 126.0f, y + 3.0f, 58.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+            gishur_box bd = {bx + bw - 62.0f, y + 3.0f, 58.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+            dlg_emit_btn(ui, elem, &bv, vis ? "Shown" : "Hidden", vis, vis, bclip, DACT_TI_FIELD_TOGGLE, fid, 0, true);
+            dlg_emit_btn(ui, elem, &bu, "Up", false, false, bclip, DACT_TI_FIELD_UP, pos, 0, true);
+            dlg_emit_btn(ui, elem++, &bd, "Down", false, false, bclip, DACT_TI_FIELD_DOWN, pos, 0, true);
+            y += 36.0f;
         }
         break;
     }
@@ -1883,8 +2037,13 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
     case MZT_DLG_KEYBINDINGS: {
+        gishur_box b1 = {rx - 134.0f, fy, 134.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
+        dlg_emit_btn(ui, elem++, &b1, "Reset Scope", false, false, 0U, DACT_KB_RESET_ALL, 0, 0, false);
+        break;
+    }
+    case MZT_DLG_TRACK_INFO_CFG: {
         gishur_box b1 = {rx - 126.0f, fy, 126.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &b1, "Reset Defaults", false, false, 0U, DACT_KB_RESET_ALL, 0, 0, false);
+        dlg_emit_btn(ui, elem++, &b1, "Reset Defaults", false, false, 0U, DACT_TI_RESET, 0, 0, false);
         break;
     }
     case MZT_DLG_PLAYLIST_IMPORT: {
@@ -2384,12 +2543,150 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     }
 
     /* 15. Keybindings */
+    case DACT_KB_TAB:
+        d->kb_tab = h->index;
+        d->kb_capturing = false;
+        d->rebinding_idx = -1;
+        d->scroll_y = 0.0;
+        mzt_smooth_cancel(&d->smooth);
+        return true;
+    case DACT_KB_PROFILE:
+        if (h->index >= 0 && h->index < MZT_KB_SCOPE_COUNT) {
+            const char *pnames[8];
+            const char *plabels[8];
+            int pcnt = mzt_kb_scope_profiles((mzt_kb_scope)h->index, pnames, plabels, 8);
+            if (h->aux >= 0 && h->aux < pcnt) {
+                mzt_kb_set_profile(&ui->kb, (mzt_kb_scope)h->index, pnames[h->aux]);
+                mzt_ui_save_keybinds(ui);
+                snprintf(d->notice, sizeof(d->notice), "Switched %s profile to %s.",
+                         mzt_kb_scope_label((mzt_kb_scope)h->index), plabels[h->aux]);
+                d->notice_is_error = false;
+            }
+        }
+        return true;
+    case DACT_KB_SHOW_HINTS:
+        ui->kb.explorer_show_hints = !ui->kb.explorer_show_hints;
+        mzt_ui_save_keybinds(ui);
+        return true;
+    case DACT_KB_FOCUS_TOGGLE:
+        if (h->index >= 0 && h->index < MZT_LP_COUNT) {
+            mzt_kb_focus_order_toggle(&ui->kb, (mzt_lib_panel_id)h->index);
+            mzt_ui_save_keybinds(ui);
+        }
+        return true;
+    case DACT_KB_FOCUS_UP:
+        if (h->index >= 0 && h->index < MZT_LP_COUNT) {
+            mzt_kb_focus_order_move(&ui->kb, (mzt_lib_panel_id)h->index, -1);
+            mzt_ui_save_keybinds(ui);
+        }
+        return true;
+    case DACT_KB_FOCUS_DOWN:
+        if (h->index >= 0 && h->index < MZT_LP_COUNT) {
+            mzt_kb_focus_order_move(&ui->kb, (mzt_lib_panel_id)h->index, 1);
+            mzt_ui_save_keybinds(ui);
+        }
+        return true;
     case DACT_KB_REBIND:
-        d->rebinding_idx = (d->rebinding_idx == h->index) ? -1 : h->index;
+        if (d->kb_capturing && d->rebinding_idx == h->index) {
+            d->kb_capturing = false;
+            d->rebinding_idx = -1;
+        } else {
+            d->kb_capturing = true;
+            d->rebinding_idx = h->index;
+            d->kb_capture_chord_first = false;
+        }
+        return true;
+    case DACT_KB_UNBIND:
+        if (d->kb_tab >= 0 && d->kb_tab < MZT_KB_SCOPE_COUNT) {
+            int acnt = 0;
+            const mzt_kb_action_def *defs = mzt_kb_scope_actions((mzt_kb_scope)d->kb_tab, &acnt);
+            if (h->index >= 0 && h->index < acnt) {
+                mzt_kb_unbind_action(&ui->kb, (mzt_kb_scope)d->kb_tab, defs[h->index].id);
+                mzt_ui_save_keybinds(ui);
+                cat_copy(d->notice, sizeof(d->notice), "Action unbound in keybindings.dsl.");
+                d->notice_is_error = false;
+            }
+        }
+        return true;
+    case DACT_KB_RESET_ACTION:
+        if (d->kb_tab >= 0 && d->kb_tab < MZT_KB_SCOPE_COUNT) {
+            int acnt = 0;
+            const mzt_kb_action_def *defs = mzt_kb_scope_actions((mzt_kb_scope)d->kb_tab, &acnt);
+            if (h->index >= 0 && h->index < acnt) {
+                mzt_kb_clear_action_override(&ui->kb, (mzt_kb_scope)d->kb_tab, defs[h->index].id);
+                mzt_ui_save_keybinds(ui);
+                cat_copy(d->notice, sizeof(d->notice), "Action restored to profile default.");
+                d->notice_is_error = false;
+            }
+        }
         return true;
     case DACT_KB_RESET_ALL:
-        mzt_dialogs_reset_keybindings(ui);
-        cat_copy(d->notice, sizeof(d->notice), "Keybindings reset to defaults.");
+        if (d->kb_tab >= 0 && d->kb_tab < MZT_KB_SCOPE_COUNT) {
+            mzt_keybinds_reset_scope(&ui->kb, (mzt_kb_scope)d->kb_tab);
+            if (d->kb_tab == MZT_KB_SCOPE_LIBRARY) mzt_keybinds_reset_focus_order(&ui->kb);
+            mzt_ui_save_keybinds(ui);
+            cat_copy(d->notice, sizeof(d->notice), "Scope keybindings reset to defaults.");
+            d->notice_is_error = false;
+        } else {
+            mzt_dialogs_reset_keybindings(ui);
+            cat_copy(d->notice, sizeof(d->notice), "All keybindings reset to defaults.");
+            d->notice_is_error = false;
+        }
+        return true;
+
+    /* 21. Configure Track Information */
+    case DACT_TI_ALIGN: {
+        static const char *const ALIGNS[3] = {"left", "center", "right"};
+        if (h->index >= 0 && h->index < 3) {
+            cat_copy(ui->layout.ti_align, sizeof(ui->layout.ti_align), ALIGNS[h->index]);
+            mzt_ui_persist_workspace_runtime(ui);
+        }
+        return true;
+    }
+    case DACT_TI_SPACING_DEC:
+        if (ui->layout.ti_line_spacing > 0) ui->layout.ti_line_spacing--;
+        mzt_ui_persist_workspace_runtime(ui);
+        return true;
+    case DACT_TI_SPACING_INC:
+        if (ui->layout.ti_line_spacing < 12) ui->layout.ti_line_spacing++;
+        mzt_ui_persist_workspace_runtime(ui);
+        return true;
+    case DACT_TI_OVERFLOW:
+        ui->layout.ti_overflow_scroll = !ui->layout.ti_overflow_scroll;
+        mzt_ui_persist_workspace_runtime(ui);
+        return true;
+    case DACT_TI_FIELD_TOGGLE:
+        if (h->index >= 0 && h->index < 6) {
+            ui->layout.ti_field_visible[h->index] = !ui->layout.ti_field_visible[h->index];
+            mzt_ui_persist_workspace_runtime(ui);
+        }
+        return true;
+    case DACT_TI_FIELD_UP:
+        if (h->index > 0 && h->index < 6) {
+            int tmp = ui->layout.ti_field_order[h->index - 1];
+            ui->layout.ti_field_order[h->index - 1] = ui->layout.ti_field_order[h->index];
+            ui->layout.ti_field_order[h->index] = tmp;
+            mzt_ui_persist_workspace_runtime(ui);
+        }
+        return true;
+    case DACT_TI_FIELD_DOWN:
+        if (h->index >= 0 && h->index < 5) {
+            int tmp = ui->layout.ti_field_order[h->index + 1];
+            ui->layout.ti_field_order[h->index + 1] = ui->layout.ti_field_order[h->index];
+            ui->layout.ti_field_order[h->index] = tmp;
+            mzt_ui_persist_workspace_runtime(ui);
+        }
+        return true;
+    case DACT_TI_RESET:
+        cat_copy(ui->layout.ti_align, sizeof(ui->layout.ti_align), "left");
+        ui->layout.ti_line_spacing = 2;
+        ui->layout.ti_overflow_scroll = false;
+        for (int i = 0; i < 6; ++i) {
+            ui->layout.ti_field_order[i] = i;
+            ui->layout.ti_field_visible[i] = true;
+        }
+        mzt_ui_persist_workspace_runtime(ui);
+        cat_copy(d->notice, sizeof(d->notice), "Track information layout reset.");
         d->notice_is_error = false;
         return true;
 
@@ -2669,20 +2966,32 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return false;
     mzt_dialog_state *d = &ui->dlg;
 
-    /* Keybinding capture mode */
-    if (d->active == MZT_DLG_KEYBINDINGS && d->rebinding_idx >= 0 &&
-        (size_t)d->rebinding_idx < d->keybind_count) {
+    /* Scoped DSL keybinding capture mode */
+    if (d->active == MZT_DLG_KEYBINDINGS && d->kb_capturing &&
+        d->kb_tab >= 0 && d->kb_tab < MZT_KB_SCOPE_COUNT) {
         if (key == SDLK_ESCAPE) {
+            d->kb_capturing = false;
             d->rebinding_idx = -1;
             return true;
         }
         if (is_modifier_only_key(key)) return true;
-        d->keybinds[d->rebinding_idx].key = key;
-        d->keybinds[d->rebinding_idx].mod = normalize_kb_mod(mod);
+        int acnt = 0;
+        const mzt_kb_action_def *defs = mzt_kb_scope_actions((mzt_kb_scope)d->kb_tab, &acnt);
+        if (d->rebinding_idx >= 0 && d->rebinding_idx < acnt) {
+            mzt_key_seq seq;
+            memset(&seq, 0, sizeof(seq));
+            seq.count = 1U;
+            seq.key[0] = key;
+            seq.mod[0] = mzt_kb_norm_mod(key, mod);
+            mzt_kb_set_action_override(&ui->kb, (mzt_kb_scope)d->kb_tab, defs[d->rebinding_idx].id, &seq, 1);
+            mzt_ui_save_keybinds(ui);
+            char fmt[64];
+            mzt_kb_format_seq(&seq, fmt, sizeof(fmt));
+            snprintf(d->notice, sizeof(d->notice), "Bound %s to %s in keybindings.dsl.", defs[d->rebinding_idx].label, fmt);
+            d->notice_is_error = false;
+        }
+        d->kb_capturing = false;
         d->rebinding_idx = -1;
-        mzt_dialogs_save_keybindings(ui);
-        cat_copy(d->notice, sizeof(d->notice), "Keybinding saved.");
-        d->notice_is_error = false;
         return true;
     }
 

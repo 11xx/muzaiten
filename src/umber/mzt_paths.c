@@ -257,16 +257,16 @@ bool mzt_paths_resolve(const mzt_paths_cli *cli, mzt_paths *out) {
     (void)resolve_xdg_default("XDG_CONFIG_HOME", "/.config", def_config, sizeof(def_config));
 
     /* Tier 1..4 overrides. */
-    (void)resolve_override(cli != NULL ? cli->config_dir : NULL, "MUZAITEN_CONFIG_DIR",
-                           out->root, "config", out->config_dir, sizeof(out->config_dir));
+    out->config_dir_overridden = resolve_override(cli != NULL ? cli->config_dir : NULL, "MUZAITEN_CONFIG_DIR",
+                                                  out->root, "config", out->config_dir, sizeof(out->config_dir));
     if (out->config_dir[0] == '\0') {
         copy_str(out->config_dir, sizeof(out->config_dir), def_config);
     }
 
     (void)resolve_override(cli != NULL ? cli->data_dir : NULL, "MUZAITEN_DATA_DIR",
                            out->root, "data", out->data_dir, sizeof(out->data_dir));
-    (void)resolve_override(cli != NULL ? cli->state_dir : NULL, "MUZAITEN_STATE_DIR",
-                           out->root, "state", out->state_dir, sizeof(out->state_dir));
+    out->state_dir_overridden = resolve_override(cli != NULL ? cli->state_dir : NULL, "MUZAITEN_STATE_DIR",
+                                                 out->root, "state", out->state_dir, sizeof(out->state_dir));
     (void)resolve_override(cli != NULL ? cli->cache_dir : NULL, "MUZAITEN_CACHE_DIR",
                            out->root, "cache", out->cache_dir, sizeof(out->cache_dir));
 
@@ -339,6 +339,29 @@ void mzt_paths_vk_cache_dir(const mzt_paths *p, char *out, size_t cap) {
 
 void mzt_paths_layout_file(const mzt_paths *p, char *out, size_t cap) {
     mzt_paths_named_layout_file(p, "classic", out, cap);
+}
+
+void mzt_paths_keybindings_file(const mzt_paths *p, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) return;
+    if (p != NULL) {
+        if ((p->config_dir_overridden || p->root[0] != '\0') && p->config_dir[0] != '\0') {
+            (void)join_path(p->config_dir, "keybindings.dsl", out, cap);
+            return;
+        }
+        if (p->state_dir_overridden && p->state_dir[0] != '\0') {
+            (void)join_path(p->state_dir, "umber/keybindings.dsl", out, cap);
+            return;
+        }
+        if (p->config_dir[0] != '\0') {
+            (void)join_path(p->config_dir, "keybindings.dsl", out, cap);
+            return;
+        }
+        if (p->state_dir[0] != '\0') {
+            (void)join_path(p->state_dir, "umber/keybindings.dsl", out, cap);
+            return;
+        }
+    }
+    copy_str(out, cap, "keybindings.dsl");
 }
 
 void mzt_paths_named_layout_file(const mzt_paths *p, const char *name, char *out, size_t cap) {

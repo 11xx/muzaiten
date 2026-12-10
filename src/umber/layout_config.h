@@ -107,8 +107,10 @@ typedef struct mzt_layout_config {
     bool artists_show_counts;       /* default true */
     char artists_group_by[32];      /* album_artist|album_artist_combined|track_artist|genre|year|composer */
     int albums_art_size;            /* 96..260, default 176 */
-    char albums_sort[24];           /* year|title|artist|rating|track_count|recent */
+    char albums_sort[24];           /* artist|year|title|added|rating|plays|track_count|recent */
     bool albums_sort_desc;          /* default true */
+    bool albums_reverse_groups;     /* default false; enabled when descending */
+    char albums_text_align[16];     /* left|center|right, default center */
     int tracks_row_height;          /* 18..48, default 20 */
     mzt_art_mode tracks_art_mode;   /* separate|inline|both */
     mzt_art_fit tracks_art_fit;     /* fit|fill-cell|fill-width|fill-height */
@@ -119,10 +121,22 @@ typedef struct mzt_layout_config {
     int search_row_pad;             /* 6..40, default 16 */
     bool files_system_mode;         /* library vs system */
     int files_row_height;           /* 16..40, default 18 */
+    char files_sort_field[24];      /* name|size|date|artist|album|rating */
+    bool files_sort_desc;
+    bool files_sort_reverse_groups;
+    char files_start_dir[512];
     int history_row_height;         /* 18..48, default 18 */
     int ext_grid_cover;             /* 72..240, default 152 */
     int ext_list_row_height;        /* 18..64, default 48 */
     int album_art_resolution;       /* 128..4096 step 64, default 512 */
+
+    /* RightSidebar TrackInfoPanel configuration */
+    char ti_align[16];              /* left|center|right, default left */
+    int ti_line_spacing;            /* 0..12, default 2 */
+    bool ti_overflow_scroll;        /* false=truncate, true=scroll */
+    char ti_separator[16];          /* default " · " */
+    int ti_field_order[6];          /* 0=Title, 1=Artist, 2=Album, 3=Year, 4=Format, 5=File */
+    bool ti_field_visible[6];
 
     /* Responsive column table definition */
     mzt_col_table track_cols;

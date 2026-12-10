@@ -36,6 +36,7 @@ typedef enum mzt_dialog_id {
     MZT_DLG_COLUMN_OPTIONS,     /* 18. Responsive Column Options */
     MZT_DLG_PLAYBACK_RESUME,    /* 19. Playback Resume */
     MZT_DLG_SCROBBLE_CREDS,     /* 20. Scrobbler Credentials / Add Destination */
+    MZT_DLG_TRACK_INFO_CFG,     /* 21. Configure Track Information */
     MZT_DLG_COUNT
 } mzt_dialog_id;
 
@@ -145,6 +146,16 @@ typedef struct mzt_dialog_state {
     size_t keybind_count;
     size_t keybind_cap;
     int rebinding_idx; /* -1 when not capturing */
+
+    /* Scoped DSL keybindings dialog state (7 tabs matching Qt KeybindingsDialog) */
+    int kb_tab; /* 0=Navigation, 1=Queue, 2=Library, 3=Explorer, 4=Search, 5=Playlists, 6=Global */
+    int kb_selected_action;
+    bool kb_capturing;
+    bool kb_capture_add;
+    bool kb_capture_chord_first;
+    SDL_Keycode kb_capture_k0;
+    SDL_Keymod kb_capture_m0;
+    int kb_conflict_idx;
 } mzt_dialog_state;
 
 void mzt_dialogs_init(mzt_ui *ui);

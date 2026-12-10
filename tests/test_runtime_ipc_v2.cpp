@@ -2,6 +2,7 @@
 #include "core/MetadataBlob.h"
 #include "core/Track.h"
 #include "db/Database.h"
+#include "db/SettingsStore.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
 #include "extensions/ExtensionTypes.h"
@@ -769,6 +770,7 @@ private slots:
     void extensionVaultPolicyAndSignIn();
     void uncachedExtensionArtworkResolve();
     void slice5DialogsAndScrobblers();
+    void uiLegacySettingsExportReadOnly();
 };
 
 void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
@@ -3874,6 +3876,99 @@ for line in sys.stdin:
     QVERIFY(shutdownRep.value(QStringLiteral("ok")).toBool());
     QVERIFY(shutdownRep.value(QStringLiteral("clean")).toBool());
     admin.close();
+}
+
+void RuntimeIpcV2Test::uiLegacySettingsExportReadOnly()
+{
+    RuntimeFixture fx;
+    QVERIFY2(fx.seed(), "Failed to seed isolated synthetic profile");
+
+    const QString stateDbPath = QDir(fx.stateDir).filePath(QStringLiteral("state.sqlite"));
+    {
+        SettingsStore state(stateDbPath);
+        QVERIFY2(state.isOpen(), "Failed to open isolated state.sqlite for seeding");
+        QVERIFY(state.setSetting(QStringLiteral("fileExplorer.keyBindingProfile"), QStringLiteral("dired_hjkl")));
+        QVERIFY(state.setSetting(QStringLiteral("fileExplorer.keyBindingOverrides"),
+                                 QStringLiteral("{\"move_down\":[\"J\",\"N\"]}")));
+        QVERIFY(state.setSetting(QStringLiteral("fileExplorer.showKeyHints"), QStringLiteral("true")));
+        QVERIFY(state.setSetting(QStringLiteral("fileExplorer.startDirectory"), fx.mediaDir));
+        QVERIFY(state.setSetting(QStringLiteral("mainPanel.keyBindingProfile"), QStringLiteral("dired_hjkl")));
+        QVERIFY(state.setSetting(QStringLiteral("mainPanel.keyBindingOverrides"),
+                                 QStringLiteral("{\"focus_queue\":[\"Q\"]}")));
+        QVERIFY(state.setSetting(QStringLiteral("mainPanel.focusOrder"),
+                                 QStringLiteral("[\"artists\",\"albums\",\"tracks\",\"queue\"]")));
+        QVERIFY(state.setSetting(QStringLiteral("queueScreen.keyBindingProfile"), QStringLiteral("dired_hjkl")));
+        QVERIFY(state.setSetting(QStringLiteral("queueScreen.keyBindingOverrides"),
+                                 QStringLiteral("{\"remove_selected\":[\"D\",\"Del\"]}")));
+        QVERIFY(state.setSetting(QStringLiteral("navigation.keyBindingOverrides"),
+                                 QStringLiteral("{\"open_history\":[\"6\"]}")));
+        QVERIFY(state.setSetting(QStringLiteral("artistSidebar.view"),
+                                 QStringLiteral("{\"groupBy\":\"genre\",\"showAlbumCount\":false,\"rowHeight\":22}")));
+        QVERIFY(state.setSetting(QStringLiteral("albumGrid.view"),
+                                 QStringLiteral("{\"sortField\":\"title\",\"sortDescending\":false,\"sortReverseGroups\":false,\"textAlignment\":\"left\"}")));
+    }
+
+    QVERIFY2(fx.start(), "Failed to start isolated muzaiten-runtime");
+
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    QVERIFY(client.request(QStringLiteral("hello"), {
+        {QStringLiteral("client_id"), QStringLiteral("legacy-export-test")},
+        {QStringLiteral("access_tier"), QStringLiteral("semantic")},
+    }).value(QStringLiteral("ok")).toBool());
+
+    const QJsonObject rep = client.request(QStringLiteral("ui-legacy-settings-export"));
+    QVERIFY2(rep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(rep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(rep.value(QStringLiteral("read_only")).toBool(), true);
+    QVERIFY(rep.value(QStringLiteral("key_count")).toInt() >= 12);
+
+    const QJsonObject settings = rep.value(QStringLiteral("settings")).toObject();
+    QCOMPARE(settings.value(QStringLiteral("fileExplorer.keyBindingProfile")).toString(), QStringLiteral("dired_hjkl"));
+    QCOMPARE(settings.value(QStringLiteral("fileExplorer.keyBindingOverrides")).toString(),
+             QStringLiteral("{\"move_down\":[\"J\",\"N\"]}"));
+    QCOMPARE(settings.value(QStringLiteral("fileExplorer.showKeyHints")).toString(), QStringLiteral("true"));
+    QCOMPARE(settings.value(QStringLiteral("fileExplorer.startDirectory")).toString(), fx.mediaDir);
+    QCOMPARE(settings.value(QStringLiteral("mainPanel.keyBindingProfile")).toString(), QStringLiteral("dired_hjkl"));
+    QCOMPARE(settings.value(QStringLiteral("mainPanel.keyBindingOverrides")).toString(),
+             QStringLiteral("{\"focus_queue\":[\"Q\"]}"));
+    QCOMPARE(settings.value(QStringLiteral("mainPanel.focusOrder")).toString(),
+             QStringLiteral("[\"artists\",\"albums\",\"tracks\",\"queue\"]"));
+    QCOMPARE(settings.value(QStringLiteral("queueScreen.keyBindingProfile")).toString(), QStringLiteral("dired_hjkl"));
+    QCOMPARE(settings.value(QStringLiteral("queueScreen.keyBindingOverrides")).toString(),
+             QStringLiteral("{\"remove_selected\":[\"D\",\"Del\"]}"));
+    QCOMPARE(settings.value(QStringLiteral("navigation.keyBindingOverrides")).toString(),
+             QStringLiteral("{\"open_history\":[\"6\"]}"));
+    QCOMPARE(settings.value(QStringLiteral("artistSidebar.view")).toString(),
+             QStringLiteral("{\"groupBy\":\"genre\",\"showAlbumCount\":false,\"rowHeight\":22}"));
+    QCOMPARE(settings.value(QStringLiteral("albumGrid.view")).toString(),
+             QStringLiteral("{\"sortField\":\"title\",\"sortDescending\":false,\"sortReverseGroups\":false,\"textAlignment\":\"left\"}"));
+
+    // Calling a second time returns identical read-only results and leaves state.sqlite values intact.
+    const QJsonObject rep2 = client.request(QStringLiteral("ui-legacy-settings-export"));
+    QVERIFY(rep2.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(rep2.value(QStringLiteral("settings")).toObject(), settings);
+
+    client.close();
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(admin.request(QStringLiteral("hello"), {
+        {QStringLiteral("client_id"), QStringLiteral("legacy-export-admin")},
+        {QStringLiteral("access_tier"), QStringLiteral("admin")},
+    }).value(QStringLiteral("ok")).toBool());
+    const QJsonObject shutdownRep = admin.request(QStringLiteral("runtime-shutdown"), {{QStringLiteral("wait"), true}});
+    QVERIFY(shutdownRep.value(QStringLiteral("ok")).toBool());
+    QVERIFY(shutdownRep.value(QStringLiteral("clean")).toBool());
+    admin.close();
+
+    // Verify state.sqlite retains every seeded key untouched after export & clean runtime shutdown.
+    SettingsStore verifyState(stateDbPath);
+    QVERIFY(verifyState.isOpen());
+    QCOMPARE(verifyState.setting(QStringLiteral("fileExplorer.keyBindingProfile")), QStringLiteral("dired_hjkl"));
+    QCOMPARE(verifyState.setting(QStringLiteral("mainPanel.focusOrder")),
+             QStringLiteral("[\"artists\",\"albums\",\"tracks\",\"queue\"]"));
+    QCOMPARE(verifyState.setting(QStringLiteral("navigation.keyBindingOverrides")),
+             QStringLiteral("{\"open_history\":[\"6\"]}"));
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)

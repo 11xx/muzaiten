@@ -867,6 +867,9 @@ int main(int argc, char **argv) {
         mzt_renderer_destroy(rnd);
         return 1;
     }
+    bool early_offline_only = opts.demo_fixture || opts.bench_frames > 0 ||
+                              (!opts.smoke_ipc && (opts.smoke_layout || opts.smoke_pins || opts.smoke_studio));
+    mzt_ui_set_demo_mode(ui, early_offline_only);
     mzt_ui_set_paths(ui, &paths);
     mzt_ui_attach_renderer(ui, rnd);
 

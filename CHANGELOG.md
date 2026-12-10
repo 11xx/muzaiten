@@ -218,6 +218,42 @@
 
 ### Added
 
+- Added `muzaiten-umber` Library chrome refinement, declarative `keybindings.dsl`,
+  dual History/Scrobblers presentation, and Qt desktop view parity:
+  - Library panes omit permanent top filter/header strips in favor of compact
+    floating top-right icon buttons and collision-aware popovers (Artists 8
+    group modes, Albums 6 sort keys / `Reverse groups too` / alignment, Tracks
+    columns & responsive priority) paired with an on-demand bottom `/` or
+    `Ctrl+S` `PanelSearchBar` across Library, Queue, Playlists, and Files,
+    clickable TrackTable sort headers, AlbumGrid marking (`m`/`M`/`u`/`U`,
+    `Shift`/`Ctrl`) and inline star ratings, and an uncapped culled Music
+    Explorer drawer grid.
+  - Declarative `keybindings.dsl` (`libush_dsl`) under
+    `$XDG_CONFIG_HOME/muzaiten/keybindings.dsl` (or
+    `<state_dir>/umber/keybindings.dsl` under isolated `--state-dir` profiles)
+    with one-time read-only migration from `state.sqlite` via the new
+    `ui-legacy-settings-export` runtime IPC v2 command, collision-free per-scope
+    key dispatch across `navigation`, `queue`, `library` (honoring
+    `focus-order`), and `explorer` (`vim` with `gg`/`G`, `dired`, `dired_hjkl`),
+    and a 7-tab `Settings > Keybindings...` dialog.
+  - Shared tabbed `Listening History` and `Scrobblers` UI accessible both as the
+    in-window `History` view and as an in-window Umber modal from the Menu bar,
+    with sticky multi-select `Destination` filtering, footer actions (`Scrobble
+    selected`, `Forget track's listening behavior...`, `Retry pending`, `Clear
+    backlog`, `Refresh`) backed by new IPC v2 commands, and inline-editable
+    Scrobbler Name/URL fields.
+  - Queue Extension Radio Tuner bar, `"Get more tracks"` dynamic-feed controls,
+    bottom `Autoplay` bar, track clipboard (`Cut`, `Copy`, `Paste`), and full
+    context menu; RightSidebar clickable Artist/Album/File links with `Copy`,
+    `Configure track information...`, and sidebar Queue `Load more`/`Get more`;
+    PlayerBar personal-provider gating for Heart/Dislike/Details, clickable
+    `StopAfterIndicator`, Radio right-click menu, and NavigationBar extension
+    attention badge; Playlists sidebar multi-select without extra toolbar; Files
+    `[Mode title] [Up] [Path]` toolbar, bottom keybind hint bar, per-directory
+    selection memory, and expanded context menu; Search `Ctrl+F` fuzzy toggle
+    with status/hidden-matches labels, `Ctrl+S` semantic toggle, and
+    `Tab`/`Ctrl+Space` marks.
+
 - Expanded `muzaiten-umber` and `muzaiten-runtime` IPC v2 with request-ID
   multiplexing (`request_id` / `multiplexed_requests`, up to 32 concurrent
   artwork requests without head-of-line blocking), uncapped `limit: 0` list

@@ -440,14 +440,20 @@ The Qt-free [`muzaiten-umber`](umber.md) desktop client shares Muzaiten's
 interaction vocabulary (two-column neighbor resizing, responsive column hiding,
 drag-to-reorder columns and tabs, separate or inline album artwork with four fit
 modes, `Ctrl+scroll` density zoom, smooth scrolling, floating overlay
-scrollbars, context menus, and the 10-menu top bar) and adds integrated Umber
-Studio inspection shortcuts:
+scrollbars, context menus, and the 10-menu top bar). Library panes use compact
+floating top-right corner icon popovers (grouping, sorting, alignment, and
+columns) paired with an on-demand bottom `/` panel search bar across Library,
+Queue, Playlists, and Files. Per-scope keybindings (`[navigation]`, `[queue]`,
+`[library]`, `[explorer]`), presets (`dired_hjkl`, `vim`, `dired`), and Library
+`focus-order` are stored in declarative `keybindings.dsl` (migrated once
+read-only from `state.sqlite` on first launch) and edited in
+`Settings > Keybindings...`. Integrated Umber Studio inspection shortcuts:
 
-- `F12` — toggle the live Umber Studio panel (`Element`, `Theme`, `Layout`, and
+- `F12`: toggle the live Umber Studio panel (`Element`, `Theme`, `Layout`, and
   `Inspector` tabs)
-- `F9` — toggle node-anchored Spatial Pin mode (click any element to attach a
+- `F9`: toggle node-anchored Spatial Pin mode (click any element to attach a
   note and capture a lossless `.jxl` + `.umbf` pair)
-- `Ctrl+B` — toggle persistent OKLCH layout bounding boxes while Studio is open
+- `Ctrl+B`: toggle persistent OKLCH layout bounding boxes while Studio is open
 
 See [Umber desktop client](umber.md) for the complete `muzaiten-umber` shortcut
-table, `.layout` and `.skin` customization, and CLI options.
+table, `.layout`, `.skin`, and `keybindings.dsl` customization, and CLI options.

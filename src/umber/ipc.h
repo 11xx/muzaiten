@@ -587,6 +587,12 @@ typedef struct mzt_diag_client {
     uint64_t dropped_deltas;
 } mzt_diag_client;
 
+typedef struct mzt_radio_tuner_chip {
+    char id[64];
+    char label[96];
+    bool active;
+} mzt_radio_tuner_chip;
+
 typedef struct mzt_diff_entry {
     char kind[16];     /* "added", "removed", "reordered", "moved", "unchanged" */
     char title[256];
@@ -671,6 +677,8 @@ typedef struct mzt_ipc_state {
     int current_bit_depth;
     int current_rating; /* -1 = unset, 0..100 */
     char current_preference[16];
+    char current_ext_id[96];
+    bool current_is_personal;
     char current_occurrence_id[128];
     char current_artwork_key[96];
     char current_artwork_path[PATH_MAX];
@@ -697,6 +705,20 @@ typedef struct mzt_ipc_state {
     bool dynamic_queue_has_more;
     bool dynamic_queue_loading;
     bool dynamic_queue_generated;
+
+    /* Extension Radio Tuner bar state (QueueScreen) */
+    bool radio_tuner_active;
+    bool radio_tuner_dismissed;
+    bool radio_tuner_has_more;
+    char radio_tuner_title[128];
+    mzt_radio_tuner_chip *radio_tuner_chips;
+    size_t radio_tuner_chip_count;
+    size_t radio_tuner_chip_cap;
+
+    /* One-time read-only Qt state.sqlite settings snapshot */
+    char *legacy_settings_json;
+    bool legacy_settings_loaded;
+    bool legacy_settings_requested;
 
     /* Active background jobs reported via status.active_jobs */
     bool scan_running;
@@ -764,6 +786,7 @@ typedef struct mzt_ipc_state {
     char search_index_state[32];
     int search_indexed_tracks;
     int search_total_matches;
+    int search_hidden_count;
     int64_t search_parse_us;
     int64_t search_match_us;
     int64_t search_spans_us;
@@ -1038,6 +1061,7 @@ bool mzt_ipc_queue_move_many(mzt_ipc *c, const char *const *occurrences, const i
                              size_t count, int destination);
 bool mzt_ipc_queue_append_path(mzt_ipc *c, const char *path);
 bool mzt_ipc_queue_append_paths(mzt_ipc *c, const char *const *paths, size_t count);
+bool mzt_ipc_queue_insert_paths(mzt_ipc *c, const char *const *paths, size_t count, int destination);
 bool mzt_ipc_queue_play_next_path(mzt_ipc *c, const char *path);
 bool mzt_ipc_queue_play_next_paths(mzt_ipc *c, const char *const *paths, size_t count);
 bool mzt_ipc_queue_remove(mzt_ipc *c, const char *occurrence_id, int fallback_row);
@@ -1061,6 +1085,9 @@ bool mzt_ipc_fetch_library_artists(mzt_ipc *c, const char *group_mode, const cha
 bool mzt_ipc_fetch_library_albums(mzt_ipc *c, const char *group_mode, const char *artist,
                                   const char *filter, const char *sort, const char *dir,
                                   int offset, int limit);
+bool mzt_ipc_fetch_library_albums_ex(mzt_ipc *c, const char *group_mode, const char *artist,
+                                     const char *filter, const char *sort, const char *dir,
+                                     bool reverse_groups, int offset, int limit);
 bool mzt_ipc_fetch_library_tracks(mzt_ipc *c, const char *group_mode, const char *artist,
                                   const char *album, const char *filter, const char *sort,
                                   const char *dir, int offset, int limit);
@@ -1142,6 +1169,18 @@ bool mzt_ipc_scrobbler_add(mzt_ipc *c, const char *kind, const char *name,
                            const char *endpoint, const char *username, const char *token);
 bool mzt_ipc_scrobbler_credentials_set(mzt_ipc *c, const char *id, const char *username,
                                        const char *endpoint, const char *token);
+bool mzt_ipc_scrobbler_credentials_set_ex(mzt_ipc *c, const char *id, const char *name,
+                                          const char *username, const char *endpoint, const char *token);
+bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const int64_t *ids, size_t count);
+bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const char *path, const char *artist, const char *title);
+bool mzt_ipc_scrobbler_retry_pending(mzt_ipc *c);
+bool mzt_ipc_scrobbler_clear_backlog(mzt_ipc *c);
+bool mzt_ipc_fetch_ui_legacy_settings(mzt_ipc *c);
+bool mzt_ipc_radio_tuner_toggle_chip(mzt_ipc *c, int chip_idx);
+bool mzt_ipc_radio_tuner_dismiss(mzt_ipc *c);
+bool mzt_ipc_radio_tuner_load_more(mzt_ipc *c);
+bool mzt_ipc_start_extension_radio(mzt_ipc *c, const char *path);
+bool mzt_ipc_search_rebuild_index(mzt_ipc *c);
 bool mzt_ipc_scrobbler_remove(mzt_ipc *c, const char *id);
 bool mzt_ipc_scrobbler_test(mzt_ipc *c, const char *id);
 bool mzt_ipc_scrobbler_lastfm_auth_begin(mzt_ipc *c);
