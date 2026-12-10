@@ -817,8 +817,10 @@ typedef struct mzt_file_entry {
 enum {
     MZT_TEXT_MEASURE_CACHE_SIZE = 2048,
     MZT_TEXT_MEASURE_CACHE_MASK = MZT_TEXT_MEASURE_CACHE_SIZE - 1,
-    MZT_TEXT_ELLIPSIZE_CACHE_SIZE = 512,
+    MZT_TEXT_ELLIPSIZE_CACHE_SIZE = 2048,
     MZT_TEXT_ELLIPSIZE_CACHE_MASK = MZT_TEXT_ELLIPSIZE_CACHE_SIZE - 1,
+    MZT_TEXT_WRAP_CACHE_SIZE = 512,
+    MZT_TEXT_WRAP_CACHE_MASK = MZT_TEXT_WRAP_CACHE_SIZE - 1,
     MZT_BOX_LUT_SIZE = 2048,
     MZT_BOX_LUT_MASK = MZT_BOX_LUT_SIZE - 1,
 };
@@ -845,6 +847,18 @@ typedef struct mzt_text_ellipsize_entry {
     char out_text[128];
     bool valid;
 } mzt_text_ellipsize_entry;
+
+typedef struct mzt_text_wrap_entry {
+    uint64_t hash;
+    uint32_t style_id;
+    uint32_t size_bits;
+    int32_t max_w_px;
+    uint32_t src_len;
+    uint32_t l1_len;
+    uint32_t l2_off;
+    char sample[64];
+    bool valid;
+} mzt_text_wrap_entry;
 
 typedef struct mzt_presolve_cache {
     bool valid;
@@ -1425,6 +1439,7 @@ struct mzt_ui {
     float text_cache_sy;
     mzt_text_measure_entry text_measure_cache[MZT_TEXT_MEASURE_CACHE_SIZE];
     mzt_text_ellipsize_entry text_ellipsize_cache[MZT_TEXT_ELLIPSIZE_CACHE_SIZE];
+    mzt_text_wrap_entry text_wrap_cache[MZT_TEXT_WRAP_CACHE_SIZE];
 
     /* Settings & Auth Sheets (P6b + P6c) */
     mzt_sheet active_sheet;
@@ -1530,6 +1545,8 @@ void mzt_emit_stars_row(mzt_ui *ui, uint32_t elem, float x, float cy,
                         int rating0to100, float star_step, float star_draw_sz,
                         bool on_accent_sel, bool show_when_unrated, uint16_t clip);
 float mzt_measure_text_w(mzt_ui *ui, const char *str, uint32_t style_id);
+bool mzt_wrap_two_lines(mzt_ui *ui, const char *src, size_t slen, float max_w,
+                        uint32_t style_id, size_t *out_l1_len, size_t *out_l2_off);
 p6_rect mzt_box_to_p6_rect(const gishur_box *b);
 bool mzt_point_in_box(float px, float py, const gishur_box *b);
 bool mzt_point_in_popup(float px, float py, const mzt_popup_rect *p);

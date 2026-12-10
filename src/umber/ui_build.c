@@ -342,33 +342,16 @@ static void emit_aligned_two_line(mzt_ui *ui, uint32_t elem, float x, float y, f
                                   const char *text, uint32_t style_id, uint32_t col,
                                   bool center_x, bool right_x, uint16_t clip) {
     if (text == NULL || text[0] == '\0' || w <= 8.0f) return;
-    float tw = mzt_measure_text_w(ui, text, style_id);
-    gishur_box l1 = {x, y, w, 14.0f, gishur_attach_idx_invalid(), 0U};
-    if (tw <= w) {
-        mzt_emit_text(ui, elem, &l1, text, style_id, col, center_x, right_x, clip);
-        return;
-    }
-    /* Split cleanly near word boundary that fits line 1 */
     size_t len = strlen(text);
-    size_t best_split = 0U;
-    char tmp[192];
-    for (size_t i = 1U; i < len && i < sizeof(tmp) - 1U; ++i) {
-        if (text[i] == ' ') {
-            memcpy(tmp, text, i);
-            tmp[i] = '\0';
-            if (mzt_measure_text_w(ui, tmp, style_id) <= w) {
-                best_split = i;
-            } else {
-                break;
-            }
-        }
-    }
-    if (best_split == 0U) {
+    size_t l1_len = len;
+    size_t l2_off = len;
+    gishur_box l1 = {x, y, w, 14.0f, gishur_attach_idx_invalid(), 0U};
+    if (!mzt_wrap_two_lines(ui, text, len, w, style_id, &l1_len, &l2_off)) {
         mzt_emit_text(ui, elem, &l1, text, style_id, col, center_x, right_x, clip);
         return;
     }
-    const char *s1 = mzt_arena_printf(ui, "%.*s", (int)best_split, text);
-    const char *s2 = text + best_split + 1U;
+    const char *s1 = mzt_arena_printf(ui, "%.*s", (int)l1_len, text);
+    const char *s2 = text + l2_off;
     mzt_emit_text(ui, elem, &l1, s1, style_id, col, center_x, right_x, clip);
     gishur_box l2 = {x, y + 14.0f, w, 14.0f, gishur_attach_idx_invalid(), 0U};
     mzt_emit_text(ui, elem, &l2, s2, style_id, col, center_x, right_x, clip);

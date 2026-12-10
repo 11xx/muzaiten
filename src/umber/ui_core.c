@@ -343,6 +343,7 @@ static void ensure_text_cache_core(mzt_ui *ui) {
         fabsf(ui->text_cache_sy - sy) > 0.0005f) {
         memset(ui->text_measure_cache, 0, sizeof(ui->text_measure_cache));
         memset(ui->text_ellipsize_cache, 0, sizeof(ui->text_ellipsize_cache));
+        memset(ui->text_wrap_cache, 0, sizeof(ui->text_wrap_cache));
         ui->text_cache_core = ui->measure_core;
         ui->text_cache_sx = sx;
         ui->text_cache_sy = sy;
@@ -1247,6 +1248,86 @@ void mzt_emit_stars_row(mzt_ui *ui, uint32_t elem, float x, float cy,
 float mzt_measure_text_w(mzt_ui *ui, const char *str, uint32_t style_id) {
     if (str == NULL || str[0] == '\0') return 0.0f;
     return ceilf(mzt_measure_text_w_exact(ui, str, strlen(str), style_id));
+}
+
+bool mzt_wrap_two_lines(mzt_ui *ui, const char *src, size_t slen, float max_w,
+                        uint32_t style_id, size_t *out_l1_len, size_t *out_l2_off) {
+    if (out_l1_len != NULL) *out_l1_len = slen;
+    if (out_l2_off != NULL) *out_l2_off = slen;
+    if (ui == NULL || src == NULL || slen == 0U || max_w <= 8.0f || ui->measure_core == NULL) {
+        return false;
+    }
+
+    ensure_text_cache_core(ui);
+    mzt_text_style st = mzt_style_info(style_id);
+    float sx = ui_sx(ui);
+    float sy = ui_sy(ui);
+    float phys_px = ush_snap_font_px(st.size, sy);
+    uint64_t h = ui_fnv1a64_bytes(src, slen);
+    uint32_t sbits = float_to_u32_bits(phys_px);
+    int32_t max_w_px = (int32_t)floorf(max_w * sx);
+
+    uint32_t midx = (uint32_t)((h ^ ((uint64_t)style_id * UINT64_C(0x9e3779b97f4a7c15)) ^
+                                ((uint64_t)sbits << 17)) & (uint64_t)MZT_TEXT_MEASURE_CACHE_MASK);
+    mzt_text_measure_entry *me = &ui->text_measure_cache[midx];
+    if (me->valid && me->hash == h && me->style_id == style_id &&
+        me->size_bits == sbits && me->len == (uint32_t)slen &&
+        text_sample_match(me->sample, src, slen) && me->width <= max_w - 0.5f) {
+        return false;
+    }
+
+    uint32_t widx = (uint32_t)((h ^ ((uint64_t)style_id * UINT64_C(0x9e3779b97f4a7c15)) ^
+                                ((uint64_t)(uint32_t)max_w_px * UINT64_C(0xbf58476d1ce4e5b9)) ^
+                                ((uint64_t)sbits << 11)) & (uint64_t)MZT_TEXT_WRAP_CACHE_MASK);
+    mzt_text_wrap_entry *we = &ui->text_wrap_cache[widx];
+    if (we->valid && we->hash == h && we->style_id == style_id &&
+        we->size_bits == sbits && we->max_w_px == max_w_px &&
+        we->src_len == (uint32_t)slen && text_sample_match(we->sample, src, slen)) {
+        if (out_l1_len != NULL) *out_l1_len = (size_t)we->l1_len;
+        if (out_l2_off != NULL) *out_l2_off = (size_t)we->l2_off;
+        return we->l2_off < we->src_len;
+    }
+
+    uint32_t brk = 0U;
+    umber_extent ext = umber_measure(ui->measure_core, src, (uint32_t)slen,
+                                     phys_px, st.weight, st.family, max_w * sx, &brk, 1U);
+    uint32_t l1_len = (uint32_t)slen;
+    uint32_t l2_off = (uint32_t)slen;
+    if (ext.breaks == 0U || brk == 0U || brk >= (uint32_t)slen) {
+        float logical_w = ext.width / sx;
+        if (logical_w <= max_w) {
+            me->hash = h;
+            me->style_id = style_id;
+            me->size_bits = sbits;
+            me->len = (uint32_t)slen;
+            me->width = logical_w;
+            text_sample_fill(me->sample, src, slen);
+            me->valid = true;
+        }
+    } else {
+        l1_len = brk;
+        while (l1_len > 0U && src[l1_len - 1U] == ' ') l1_len--;
+        l2_off = brk;
+        while (l2_off < (uint32_t)slen && src[l2_off] == ' ') l2_off++;
+        if (l1_len == 0U || l2_off >= (uint32_t)slen) {
+            l1_len = (uint32_t)slen;
+            l2_off = (uint32_t)slen;
+        }
+    }
+
+    we->hash = h;
+    we->style_id = style_id;
+    we->size_bits = sbits;
+    we->max_w_px = max_w_px;
+    we->src_len = (uint32_t)slen;
+    we->l1_len = l1_len;
+    we->l2_off = l2_off;
+    text_sample_fill(we->sample, src, slen);
+    we->valid = true;
+
+    if (out_l1_len != NULL) *out_l1_len = (size_t)l1_len;
+    if (out_l2_off != NULL) *out_l2_off = (size_t)l2_off;
+    return l2_off < (uint32_t)slen;
 }
 
 p6_rect mzt_box_to_p6_rect(const gishur_box *b) {
