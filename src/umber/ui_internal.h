@@ -947,6 +947,10 @@ typedef struct mzt_gishur_scroll_cache {
 typedef struct mzt_presolve_cache {
     bool valid;
     uint64_t skin_rev;
+    float menu_h;
+    float nav_h;
+    float pb_h;
+    float small_px;
     float vw;
     float vh;
     mzt_view view;

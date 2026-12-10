@@ -2663,6 +2663,9 @@ bool mzt_ui_load_skin_name(mzt_ui *ui, const char *name, char *err, size_t err_c
         loaded = mzt_skin_load_file(&ui->skin, spath, err, err_cap);
     }
     mzt_refresh_active_theme(ui);
+    ui->skin_rev++;
+    ui->presolve_cache.valid = false;
+    ui->gishur_scroll_cache.valid = false;
     if (ui->renderer_mut != NULL) {
         mzt_icon_bank_sync(&ui->icon_bank, ui->renderer_mut, ui->theme);
     }
@@ -4852,9 +4855,6 @@ void mzt_refresh_active_theme(mzt_ui *ui) {
     ui->facet_smooth.friction = fr;    ui->facet_smooth.stop_sec = st;
     ui->album_smooth.friction = fr;    ui->album_smooth.stop_sec = st;
     ui->rs_queue_smooth.friction = fr; ui->rs_queue_smooth.stop_sec = st;
-    ui->skin_rev++;
-    ui->presolve_cache.valid = false;
-    ui->gishur_scroll_cache.valid = false;
 }
 
 void mzt_ui_apply_preset(mzt_ui *ui, mzt_preset preset, bool update_view) {
@@ -5625,10 +5625,19 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                                 ipc->radio_tuner_active && !ipc->radio_tuner_dismissed);
     const bool files_hints = (ui->view == MZT_VIEW_FILES && ui->kb.explorer_show_hints);
 
+    const float cur_menu_h = mzt_ui_menu_height(ui);
+    const float cur_nav_h = mzt_ui_nav_height(ui);
+    const float cur_pb_h = mzt_ui_player_height(ui);
+    const float cur_small_px = mzt_style_info_for(ui, STYLE_SMALL).size;
+
     const mzt_presolve_cache *pc = &ui->presolve_cache;
     if (!ui->psb_open && !tuner_visible && !files_hints &&
         pc->valid &&
         pc->skin_rev == ui->skin_rev &&
+        pc->menu_h == cur_menu_h &&
+        pc->nav_h == cur_nav_h &&
+        pc->pb_h == cur_pb_h &&
+        pc->small_px == cur_small_px &&
         pc->vw == vw && pc->vh == vh &&
         pc->view == ui->view &&
         pc->sheet == ui->active_sheet &&
@@ -5983,6 +5992,10 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         }
         ui->presolve_cache.valid = true;
         ui->presolve_cache.skin_rev = ui->skin_rev;
+        ui->presolve_cache.menu_h = cur_menu_h;
+        ui->presolve_cache.nav_h = cur_nav_h;
+        ui->presolve_cache.pb_h = cur_pb_h;
+        ui->presolve_cache.small_px = cur_small_px;
         ui->presolve_cache.vw = vw;
         ui->presolve_cache.vh = vh;
         ui->presolve_cache.view = ui->view;
