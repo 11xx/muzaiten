@@ -1132,8 +1132,10 @@ struct mzt_ui {
     int modal_add_pl_path_cap;
     double add_pl_scroll_y;
     double add_pl_max_scroll;
+    mzt_overlay_scrollbar add_pl_sb;
     double diff_modal_scroll_y;
     double diff_modal_max_scroll;
+    mzt_overlay_scrollbar diff_modal_sb;
     double files_root_scroll_y;
     double files_root_max_scroll;
     mzt_popup_rect popup_menu_rect;
@@ -1279,6 +1281,7 @@ struct mzt_ui {
     int ext_sec_collapsed_cap;
     double *ext_sec_scroll_x;
     double *ext_sec_max_scroll_x;
+    mzt_overlay_scrollbar *ext_sec_sb;
     int ext_sec_scroll_cap;
     mzt_ext_carousel_zone *ext_carousels;
     int ext_carousel_count;
@@ -1336,9 +1339,11 @@ struct mzt_ui {
     double ext_mgr_list_scroll_y;
     double ext_mgr_list_max_scroll;
     mzt_smooth_scroller ext_mgr_list_smooth;
+    mzt_overlay_scrollbar ext_mgr_list_sb;
     double ext_mgr_detail_scroll_y;
     double ext_mgr_detail_max_scroll;
     mzt_smooth_scroller ext_mgr_detail_smooth;
+    mzt_overlay_scrollbar ext_mgr_detail_sb;
     p6_text_input ext_install_input;
     gishur_box last_ext_install_text_box;
     p6_text_input ext_signin_text_input;
@@ -1789,6 +1794,15 @@ void mzt_ext_sec_toggle_collapsed(mzt_ui *ui, int sec_idx);
 double mzt_ext_sec_get_scroll_x(const mzt_ui *ui, int sec_idx);
 double mzt_ext_sec_get_max_scroll_x(const mzt_ui *ui, int sec_idx);
 void mzt_ext_sec_set_scroll_x(mzt_ui *ui, int sec_idx, double scroll_x, double max_scroll_x);
+mzt_overlay_scrollbar *mzt_ext_sec_get_sb(mzt_ui *ui, int sec_idx);
+void mzt_emit_overlay_scrollbar_ex(mzt_ui *ui, mzt_overlay_scrollbar *sb,
+                                   const gishur_box *vp, double scroll_y,
+                                   double max_scroll, double page_h,
+                                   uint32_t elem_id, uint16_t clip_idx, bool allow_hover);
+void mzt_emit_overlay_scrollbar_h_ex(mzt_ui *ui, mzt_overlay_scrollbar *sb,
+                                     const gishur_box *vp, double scroll_x,
+                                     double max_scroll, double page_w,
+                                     uint32_t elem_id, uint16_t clip_idx, bool allow_hover);
 void mzt_ext_carousels_clear(mzt_ui *ui);
 bool mzt_ext_carousels_push(mzt_ui *ui, int sec_idx, const gishur_box *rect);
 int mzt_ext_carousel_at(const mzt_ui *ui, float mx, float my);

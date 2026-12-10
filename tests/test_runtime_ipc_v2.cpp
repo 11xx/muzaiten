@@ -773,6 +773,7 @@ private slots:
     void uiLegacySettingsExportReadOnly();
     void multiPageExtensionDetailDirectActions();
     void typedTrackDetailsAndErrors();
+    void coreExtensionAndTrackSwitchRatings();
 };
 
 void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
@@ -4465,6 +4466,188 @@ void RuntimeIpcV2Test::typedTrackDetailsAndErrors()
     const QJsonObject shutdownRep = admin.request(QStringLiteral("runtime-shutdown"), {{QStringLiteral("wait"), true}});
     QVERIFY(shutdownRep.value(QStringLiteral("ok")).toBool());
     QVERIFY(shutdownRep.value(QStringLiteral("clean")).toBool());
+}
+
+void RuntimeIpcV2Test::coreExtensionAndTrackSwitchRatings()
+{
+    RuntimeFixture fx;
+    QVERIFY2(fx.seedCore(), "Failed to seed isolated Core generation profile");
+    QVERIFY2(fx.start(), "Failed to start isolated Core muzaiten-runtime");
+
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(admin.request(QStringLiteral("hello"), {
+        {QStringLiteral("client_id"), QStringLiteral("core-rating-test")},
+        {QStringLiteral("access_tier"), QStringLiteral("admin")},
+    }).value(QStringLiteral("ok")).toBool());
+
+    JsonIpcClient subscriber;
+    QVERIFY(subscriber.connectTo(fx.socketPath));
+    QVERIFY(subscriber.request(QStringLiteral("hello"), {
+        {QStringLiteral("client_id"), QStringLiteral("core-rating-sub")},
+        {QStringLiteral("access_tier"), QStringLiteral("admin")},
+    }).value(QStringLiteral("ok")).toBool());
+    QVERIFY(subscriber.request(QStringLiteral("subscribe"), {
+        {QStringLiteral("domains"), QJsonArray{QStringLiteral("playback"), QStringLiteral("queue"), QStringLiteral("library")}},
+    }).value(QStringLiteral("subscribed")).toBool());
+
+    // Scan local WAV tracks into Core so local tracks have accepted Core recordings.
+    QVERIFY(admin.request(QStringLiteral("library-scan-start")).value(QStringLiteral("ok")).toBool());
+    QVERIFY2(QTest::qWaitFor([&] {
+        const QJsonObject st = admin.request(QStringLiteral("library-scan-status"));
+        return st.value(QStringLiteral("ok")).toBool()
+            && !st.value(QStringLiteral("running")).toBool()
+            && st.value(QStringLiteral("last_outcome")).isObject();
+    }, 15000), "Core library scan did not finish in time");
+
+    // Populate queue with local track1, local track2, and an extension track.
+    const QString extUri = QStringLiteral("muzaiten-ext:mock.stream/ext-core-rate-1");
+    QVERIFY(admin.request(QStringLiteral("queue-clear")).value(QStringLiteral("ok")).toBool());
+    QVERIFY(admin.request(QStringLiteral("queue-append"), {
+        {QStringLiteral("paths"), QJsonArray{fx.track1Path, fx.track2Path}},
+    }).value(QStringLiteral("ok")).toBool());
+    QVERIFY(admin.request(QStringLiteral("queue-append"), {
+        {QStringLiteral("tracks"), QJsonArray{QJsonObject{
+            {QStringLiteral("path"), extUri},
+            {QStringLiteral("title"), QStringLiteral("Core Stream Song")},
+            {QStringLiteral("artist"), QStringLiteral("Stream Quartet")},
+            {QStringLiteral("album"), QStringLiteral("Orbit")},
+            {QStringLiteral("duration_ms"), 210000},
+        }}},
+    }).value(QStringLiteral("ok")).toBool());
+
+    // 1. Rating an extension track in Core mode must succeed (auto-admit to Core, no "Select an accepted Core recording").
+    subscriber.clearEvents();
+    const QJsonObject rateExtRep = admin.request(QStringLiteral("rate"), {
+        {QStringLiteral("path"), extUri},
+        {QStringLiteral("rating"), 80},
+    });
+    QVERIFY2(rateExtRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(rateExtRep).toJson(QJsonDocument::Compact)));
+    QCOMPARE(rateExtRep.value(QStringLiteral("ratingEdit")).toObject().value(QStringLiteral("value")).toInt(), 80);
+
+    // Must emit a "library" domain event with changed_keys containing "rating", path, and effective_rating == 80.
+    QVERIFY2(subscriber.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(QStringLiteral("domain")).toString() != QLatin1String("library")) return false;
+        const QJsonArray ck = ev.value(QStringLiteral("changed_keys")).toArray();
+        bool hasRatingKey = false;
+        for (const auto &v : ck) {
+            if (v.toString() == QLatin1String("rating")) hasRatingKey = true;
+        }
+        return hasRatingKey
+            && ev.value(QStringLiteral("path")).toString() == extUri
+            && ev.value(QStringLiteral("effective_rating")).toInt(-1) == 80;
+    }, 5000), "Did not receive library rating delta for rated extension track");
+
+    // Verify queue reflects the updated extension track rating.
+    const QJsonObject qAfterExt = admin.request(QStringLiteral("queue"));
+    QVERIFY(qAfterExt.value(QStringLiteral("ok")).toBool());
+    const QJsonArray qTracks1 = qAfterExt.value(QStringLiteral("tracks")).toArray();
+    QCOMPARE(qTracks1.size(), 3);
+    QCOMPARE(qTracks1.at(2).toObject().value(QStringLiteral("effective_rating")).toInt(-1), 80);
+
+    // 2. Rate local track1 to 80; verify queue, library-tracks, and library rating event all update.
+    subscriber.clearEvents();
+    const QJsonObject rateLocRep = admin.request(QStringLiteral("rate"), {
+        {QStringLiteral("path"), fx.track1Path},
+        {QStringLiteral("rating"), 80},
+    });
+    QVERIFY2(rateLocRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(rateLocRep).toJson(QJsonDocument::Compact)));
+    QVERIFY2(subscriber.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(QStringLiteral("domain")).toString() != QLatin1String("library")) return false;
+        const QJsonArray ck = ev.value(QStringLiteral("changed_keys")).toArray();
+        bool hasRatingKey = false;
+        for (const auto &v : ck) {
+            if (v.toString() == QLatin1String("rating")) hasRatingKey = true;
+        }
+        return hasRatingKey
+            && ev.value(QStringLiteral("path")).toString() == fx.track1Path
+            && ev.value(QStringLiteral("effective_rating")).toInt(-1) == 80;
+    }, 5000), "Did not receive library rating delta for rated local track");
+
+    const QJsonObject qAfterLoc = admin.request(QStringLiteral("queue"));
+    QCOMPARE(qAfterLoc.value(QStringLiteral("tracks")).toArray().at(0).toObject()
+                 .value(QStringLiteral("effective_rating")).toInt(-1), 80);
+    const QJsonObject libTracks = admin.request(QStringLiteral("library-tracks"), {
+        {QStringLiteral("offset"), 0},
+        {QStringLiteral("limit"), 20},
+    });
+    QVERIFY(libTracks.value(QStringLiteral("ok")).toBool());
+    bool foundRatedLibTrack = false;
+    for (const auto &v : libTracks.value(QStringLiteral("tracks")).toArray()) {
+        const QJsonObject tr = v.toObject();
+        if (tr.value(QStringLiteral("path")).toString() == fx.track1Path) {
+            QCOMPARE(tr.value(QStringLiteral("effective_rating")).toInt(-1), 80);
+            foundRatedLibTrack = true;
+        }
+    }
+    QVERIFY(foundRatedLibTrack);
+
+    // 3. Switching tracks updates status.track.effective_rating accurately (80 -> null -> 80).
+    QVERIFY(admin.request(QStringLiteral("queue-jump"), {{QStringLiteral("index"), 0}}).value(QStringLiteral("ok")).toBool());
+    const QJsonObject st0 = admin.request(QStringLiteral("status"));
+    QVERIFY(st0.value(QStringLiteral("ok")).toBool());
+    const QJsonObject tr0 = st0.value(QStringLiteral("track")).toObject();
+    QVERIFY(tr0.contains(QStringLiteral("effective_rating")));
+    QCOMPARE(tr0.value(QStringLiteral("effective_rating")).toInt(-1), 80);
+
+    // Switch to unrated track2 -> effective_rating MUST be explicitly present and JSON null.
+    QVERIFY(admin.request(QStringLiteral("queue-jump"), {{QStringLiteral("index"), 1}}).value(QStringLiteral("ok")).toBool());
+    const QJsonObject st1 = admin.request(QStringLiteral("status"));
+    QVERIFY(st1.value(QStringLiteral("ok")).toBool());
+    const QJsonObject tr1 = st1.value(QStringLiteral("track")).toObject();
+    QVERIFY(tr1.contains(QStringLiteral("effective_rating")));
+    QVERIFY2(tr1.value(QStringLiteral("effective_rating")).isNull(),
+             qPrintable(QJsonDocument(tr1).toJson(QJsonDocument::Compact)));
+
+    // Switch back to rated track1 -> effective_rating == 80 again.
+    QVERIFY(admin.request(QStringLiteral("queue-jump"), {{QStringLiteral("index"), 0}}).value(QStringLiteral("ok")).toBool());
+    const QJsonObject st2 = admin.request(QStringLiteral("status"));
+    QVERIFY(st2.value(QStringLiteral("ok")).toBool());
+    const QJsonObject tr2 = st2.value(QStringLiteral("track")).toObject();
+    QCOMPARE(tr2.value(QStringLiteral("effective_rating")).toInt(-1), 80);
+
+    // Clear rating on currently playing local track -> status.track.effective_rating becomes null.
+    subscriber.clearEvents();
+    const QJsonObject clearLocRep = admin.request(QStringLiteral("rate"), {
+        {QStringLiteral("clear"), true},
+    });
+    QVERIFY2(clearLocRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(clearLocRep).toJson(QJsonDocument::Compact)));
+    QVERIFY(clearLocRep.value(QStringLiteral("status")).toObject().value(QStringLiteral("track")).toObject()
+                .value(QStringLiteral("effective_rating")).isNull());
+    QVERIFY2(subscriber.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(QStringLiteral("domain")).toString() != QLatin1String("library")) return false;
+        return ev.value(QStringLiteral("path")).toString() == fx.track1Path
+            && ev.contains(QStringLiteral("effective_rating"))
+            && ev.value(QStringLiteral("effective_rating")).isNull();
+    }, 5000), "Did not receive library rating clear delta for local track");
+
+    // Clear rating on extension track by path -> emits library event with effective_rating: null and clears queue rating.
+    subscriber.clearEvents();
+    const QJsonObject clearExtRep = admin.request(QStringLiteral("rate"), {
+        {QStringLiteral("path"), extUri},
+        {QStringLiteral("clear"), true},
+    });
+    QVERIFY2(clearExtRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(clearExtRep).toJson(QJsonDocument::Compact)));
+    QVERIFY2(subscriber.waitForEvent([&](const QJsonObject &ev) {
+        if (ev.value(QStringLiteral("domain")).toString() != QLatin1String("library")) return false;
+        return ev.value(QStringLiteral("path")).toString() == extUri
+            && ev.contains(QStringLiteral("effective_rating"))
+            && ev.value(QStringLiteral("effective_rating")).isNull();
+    }, 5000), "Did not receive library rating clear delta with null effective_rating");
+    const QJsonObject qAfterExtClear = admin.request(QStringLiteral("queue"));
+    QVERIFY(qAfterExtClear.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(qAfterExtClear.value(QStringLiteral("tracks")).toArray().at(2).toObject()
+                 .value(QStringLiteral("effective_rating")).toInt(-1), -1);
+
+    const QJsonObject shutdownRep = admin.request(QStringLiteral("runtime-shutdown"), {{QStringLiteral("wait"), true}});
+    QVERIFY(shutdownRep.value(QStringLiteral("ok")).toBool());
+    QVERIFY(shutdownRep.value(QStringLiteral("clean")).toBool());
+    admin.close();
+    subscriber.close();
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)

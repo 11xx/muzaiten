@@ -72,6 +72,7 @@ public:
 
     QString currentArtworkKey() const;
     QString currentArtworkPath() const;
+    std::optional<Track> findCachedExtensionTrack(const QString &uri) const;
 
 private:
     enum class SearchIndexState { Cold, Loading, Ready, Refreshing, Error };
@@ -180,6 +181,8 @@ private:
     void onArtworkUsageChanged(const ArtworkCacheUsage &usage);
 
     void onCatalogueUpdated(const ExtensionCatalogue::Update &update);
+    QJsonObject serializeCatalogueResult(const QUuid &routeId, quint64 serial,
+                                         const ExtensionCatalogue::Result &res) const;
     void onClientDisconnected(quint64 clientId);
     void closeAllCatalogueRoutes();
     void cancelClientSignIns(quint64 clientId);

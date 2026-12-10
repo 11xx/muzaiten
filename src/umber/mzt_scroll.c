@@ -266,3 +266,99 @@ bool mzt_overlay_sb_mouse_up(mzt_overlay_scrollbar *sb) {
     sb->dragging = false;
     return true;
 }
+
+bool mzt_overlay_sb_h_handle_rect(mzt_sb_rect vp, double scroll_x,
+                                  double max_scroll, double page_w,
+                                  mzt_sb_rect *out_handle) {
+    if (out_handle == NULL || max_scroll <= 0.5 || vp.w <= 4.0f || vp.h <= 4.0f) {
+        return false;
+    }
+    double page = page_w > 1.0 ? page_w : (double)vp.w;
+    double full = max_scroll + page;
+    float len = (float)((double)vp.w * (page / full));
+    if (len < MZT_OVERLAY_SB_MIN_LEN) len = MZT_OVERLAY_SB_MIN_LEN;
+    if (len > vp.w) len = vp.w;
+    float track = vp.w - len;
+    double frac = clamp_d(scroll_x / max_scroll, 0.0, 1.0);
+    float off = track > 0.0f ? (float)(frac * (double)track) : 0.0f;
+
+    out_handle->x = vp.x + off;
+    out_handle->y = vp.y + vp.h - MZT_OVERLAY_SB_HANDLE_W;
+    out_handle->w = len;
+    out_handle->h = MZT_OVERLAY_SB_HANDLE_W;
+    return true;
+}
+
+bool mzt_overlay_sb_h_in_ghost_zone(mzt_sb_rect vp, double max_scroll, float mx, float my) {
+    if (max_scroll <= 0.5 || vp.w <= 1.0f || vp.h <= 1.0f) return false;
+    return mx >= vp.x &&
+           mx <= (vp.x + vp.w) &&
+           my >= (vp.y + vp.h - MZT_OVERLAY_SB_GHOST_ZONE) &&
+           my <= (vp.y + vp.h);
+}
+
+bool mzt_overlay_sb_h_mouse_down(mzt_overlay_scrollbar *sb, mzt_smooth_scroller *sc,
+                                 double *io_pos, float mx, float my) {
+    if (sb == NULL || io_pos == NULL || sb->last_max_scroll <= 0.5) return false;
+    if (!mzt_overlay_sb_h_in_ghost_zone(sb->last_vp, sb->last_max_scroll, mx, my)) {
+        return false;
+    }
+    mzt_sb_rect hr;
+    if (!mzt_overlay_sb_h_handle_rect(sb->last_vp, *io_pos, sb->last_max_scroll, sb->last_page_h, &hr)) {
+        return false;
+    }
+    bool on_thumb = (mx >= hr.x && mx <= hr.x + hr.w);
+    if (!on_thumb) {
+        float track = sb->last_vp.w - hr.w;
+        if (track > 0.5f) {
+            double frac = clamp_d((double)(mx - sb->last_vp.x - hr.w * 0.5f) / (double)track, 0.0, 1.0);
+            if (sc != NULL) mzt_smooth_cancel(sc);
+            *io_pos = floor(frac * sb->last_max_scroll + 0.5);
+            if (sc != NULL) sc->position = *io_pos;
+        }
+    }
+    if (sc != NULL) mzt_smooth_cancel(sc);
+    sb->hovered = true;
+    sb->dragging = true;
+    sb->drag_start_x = mx;
+    sb->drag_start_val = *io_pos;
+    sb->drag_track = sb->last_vp.w - hr.w;
+    return true;
+}
+
+bool mzt_overlay_sb_h_mouse_move(mzt_overlay_scrollbar *sb, mzt_smooth_scroller *sc,
+                                 double *io_pos, float mx, float my, bool left_held,
+                                 bool *out_redraw) {
+    if (sb == NULL || io_pos == NULL) return false;
+    if (sb->dragging) {
+        if (!left_held) {
+            sb->dragging = false;
+            if (out_redraw != NULL) *out_redraw = true;
+            return false;
+        }
+        if (sb->drag_track > 0.5f && sb->last_max_scroll > 0.5) {
+            double delta = (double)(mx - sb->drag_start_x);
+            double next = clamp_d(
+                sb->drag_start_val + (delta * sb->last_max_scroll / (double)sb->drag_track),
+                0.0, sb->last_max_scroll);
+            *io_pos = next;
+            if (sc != NULL) {
+                mzt_smooth_cancel(sc);
+                sc->position = *io_pos;
+            }
+        }
+        if (out_redraw != NULL) *out_redraw = true;
+        return true;
+    }
+
+    bool in_zone = mzt_overlay_sb_h_in_ghost_zone(sb->last_vp, sb->last_max_scroll, mx, my);
+    if (in_zone != sb->hovered) {
+        sb->hovered = in_zone;
+        if (out_redraw != NULL) *out_redraw = true;
+    }
+    return false;
+}
+
+bool mzt_overlay_sb_h_mouse_up(mzt_overlay_scrollbar *sb) {
+    return mzt_overlay_sb_mouse_up(sb);
+}

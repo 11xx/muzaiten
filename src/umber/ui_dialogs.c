@@ -2191,26 +2191,14 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
 
-    /* Update scroll bounds & emit overlay scrollbar when overflowing */
+    /* Update scroll bounds & emit unified hover-expanding overlay scrollbar when overflowing */
     double content_h = (double)(y - start_y);
     d->max_scroll = content_h > (double)bh ? (content_h - (double)bh + 8.0) : 0.0;
     if (d->scroll_y > d->max_scroll) d->scroll_y = d->max_scroll;
     if (d->scroll_y < 0.0) d->scroll_y = 0.0;
-    if (d->max_scroll > 0.5) {
-        mzt_sb_rect vp = {d->body_rect.x, d->body_rect.y, d->body_rect.width, d->body_rect.height};
-        d->sb.last_vp = vp;
-        d->sb.last_max_scroll = d->max_scroll;
-        d->sb.last_page_h = (double)d->body_rect.height;
-        mzt_sb_rect handle = {0};
-        if (mzt_overlay_sb_handle_rect(vp, d->scroll_y, d->max_scroll, (double)d->body_rect.height, &handle)) {
-            float rw = (d->sb.hovered || d->sb.dragging) ? handle.w : 4.0f;
-            float rx_sb = handle.x + (handle.w - rw);
-            mzt_emit_fill_xywh(ui, ID_DLG_BODY, rx_sb, handle.y, rw, handle.h, rw * 0.5f,
-                               (d->sb.hovered || d->sb.dragging) ? th->accent : th->text_muted, 0U);
-        }
-    } else {
-        d->sb.last_max_scroll = 0.0;
-    }
+    mzt_emit_overlay_scrollbar_ex(ui, &d->sb, &d->body_rect, d->scroll_y,
+                                  d->max_scroll, (double)d->body_rect.height,
+                                  ID_DLG_BODY, 0U, true);
 
     /* Footer bar */
     mzt_emit_fill(ui, ID_DLG_FOOTER, &ftr_box, 8.0f, th->window_base, 0U);
@@ -3267,12 +3255,15 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
 bool mzt_dialogs_handle_mouse_move(mzt_ui *ui, float mx, float my) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return false;
     mzt_dialog_state *d = &ui->dlg;
+    bool redraw = false;
     if (d->sb.dragging) {
-        bool redraw = false;
         (void)mzt_overlay_sb_mouse_move(&d->sb, &d->smooth, &d->scroll_y, mx, my, true, &redraw);
         return true;
     }
-    return false;
+    if (d->max_scroll > 0.5) {
+        (void)mzt_overlay_sb_mouse_move(&d->sb, &d->smooth, &d->scroll_y, mx, my, false, &redraw);
+    }
+    return redraw;
 }
 
 bool mzt_dialogs_handle_mouse_up(mzt_ui *ui) {

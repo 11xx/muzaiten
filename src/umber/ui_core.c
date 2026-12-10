@@ -2296,6 +2296,7 @@ void mzt_ui_destroy(mzt_ui *ui) {
     free(ui->ext_sec_collapsed);
     free(ui->ext_sec_scroll_x);
     free(ui->ext_sec_max_scroll_x);
+    free(ui->ext_sec_sb);
     free(ui->ext_carousels);
     free(ui->ext_hdr_zones);
     ush_selection_close(ui->ext_sel);
@@ -2639,8 +2640,15 @@ bool mzt_ui_is_animating(const mzt_ui *ui) {
         ui->drag_col_reorder_active || ui->drag_tab_active ||
         ui->list_sb.dragging || ui->facet_sb.dragging || ui->album_sb.dragging ||
         ui->rs_queue_sb.dragging || ui->pl_sb_sb.dragging || ui->ext_sb.dragging ||
+        ui->add_pl_sb.dragging || ui->diff_modal_sb.dragging ||
+        ui->ext_mgr_list_sb.dragging || ui->ext_mgr_detail_sb.dragging ||
         ui->dlg.sb.dragging) {
         return true;
+    }
+    for (int i = 0; i < ui->ext_sec_scroll_cap; ++i) {
+        if (ui->ext_sec_sb != NULL && ui->ext_sec_sb[i].dragging) {
+            return true;
+        }
     }
     return false;
 }
@@ -3081,17 +3089,22 @@ void mzt_ext_sec_set_scroll_x(mzt_ui *ui, int sec_idx, double scroll_x, double m
         while (ncap <= sec_idx) ncap *= 2;
         double *sx = (double *)realloc(ui->ext_sec_scroll_x, (size_t)ncap * sizeof(*sx));
         double *mx = (double *)realloc(ui->ext_sec_max_scroll_x, (size_t)ncap * sizeof(*mx));
-        if (sx == NULL || mx == NULL) {
+        mzt_overlay_scrollbar *sbs = (mzt_overlay_scrollbar *)realloc(
+            ui->ext_sec_sb, (size_t)ncap * sizeof(*sbs));
+        if (sx == NULL || mx == NULL || sbs == NULL) {
             if (sx != NULL) ui->ext_sec_scroll_x = sx;
             if (mx != NULL) ui->ext_sec_max_scroll_x = mx;
+            if (sbs != NULL) ui->ext_sec_sb = sbs;
             return;
         }
         for (int i = ui->ext_sec_scroll_cap; i < ncap; ++i) {
             sx[i] = 0.0;
             mx[i] = 0.0;
+            memset(&sbs[i], 0, sizeof(sbs[i]));
         }
         ui->ext_sec_scroll_x = sx;
         ui->ext_sec_max_scroll_x = mx;
+        ui->ext_sec_sb = sbs;
         ui->ext_sec_scroll_cap = ncap;
     }
     if (max_scroll_x < 0.0) max_scroll_x = 0.0;
@@ -3099,6 +3112,13 @@ void mzt_ext_sec_set_scroll_x(mzt_ui *ui, int sec_idx, double scroll_x, double m
     if (scroll_x > max_scroll_x) scroll_x = max_scroll_x;
     ui->ext_sec_scroll_x[sec_idx] = scroll_x;
     ui->ext_sec_max_scroll_x[sec_idx] = max_scroll_x;
+}
+
+mzt_overlay_scrollbar *mzt_ext_sec_get_sb(mzt_ui *ui, int sec_idx) {
+    if (ui == NULL || sec_idx < 0 || sec_idx >= ui->ext_sec_scroll_cap || ui->ext_sec_sb == NULL) {
+        return NULL;
+    }
+    return &ui->ext_sec_sb[sec_idx];
 }
 
 void mzt_ext_carousels_clear(mzt_ui *ui) {
@@ -3981,13 +4001,18 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         return;
     }
 
-    /* Drop stale GPU cover textures whenever an artwork_updated invalidation push arrives. */
+    /* Mark stale GPU cover textures whenever artwork_updated invalidation pushes arrive,
+     * draining every queued path from the bounded ring so bursts never wipe the cache. */
     if (ui->live_seen_art_inval_rev != st->artwork_invalidation_rev) {
-        if (st->artwork_invalidation_rev == ui->live_seen_art_inval_rev + 1ULL &&
-            st->last_invalidated_art_path[0] != '\0') {
-            mzt_icon_bank_invalidate_png(&ui->icon_bank, st->last_invalidated_art_path);
-        } else {
+        uint64_t delta = st->artwork_invalidation_rev - ui->live_seen_art_inval_rev;
+        if (delta > 64ULL) {
             mzt_icon_bank_invalidate_png(&ui->icon_bank, NULL);
+        } else {
+            for (uint64_t rev = ui->live_seen_art_inval_rev + 1ULL;
+                 rev <= st->artwork_invalidation_rev; ++rev) {
+                const char *p = st->art_inval_ring[rev % 64ULL];
+                mzt_icon_bank_invalidate_png(&ui->icon_bank, p[0] != '\0' ? p : NULL);
+            }
         }
         ui->live_seen_art_inval_rev = st->artwork_invalidation_rev;
         if (st->current_artwork_path[0] == '\0') {

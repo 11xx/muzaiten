@@ -701,7 +701,9 @@ static inline void cat_rebuild_ex(mzt_catalog *cat, const mzt_ipc_state *ipc,
                 cat_copy(dt->preference, sizeof(dt->preference), st->preference);
                 dt->duration_sec = st->duration_sec;
                 int base_r = st->effective_rating >= 0 ? st->effective_rating : 0;
-                dt->rating = cat_lookup_rating(cat, dt->title, base_r);
+                dt->rating = (ipc->conn == MZT_CONN_CONNECTED)
+                    ? base_r
+                    : cat_lookup_rating(cat, dt->title, base_r);
                 cat->filtered_indices[cat->filtered_count++] = idx;
             }
             free(qh);
@@ -747,7 +749,9 @@ static inline void cat_rebuild_ex(mzt_catalog *cat, const mzt_ipc_state *ipc,
                     }
                 }
                 dst->track_number = def_tn;
-                dst->rating = cat_lookup_rating(cat, dst->title, def_r);
+                dst->rating = (ipc->conn == MZT_CONN_CONNECTED)
+                    ? (src->effective_rating >= 0 ? src->effective_rating : 0)
+                    : cat_lookup_rating(cat, dst->title, def_r);
             }
         }
     } else if (ipc == NULL || ipc->conn == MZT_CONN_DEMO) {

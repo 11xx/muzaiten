@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifndef M_PI
@@ -1709,6 +1710,28 @@ static int cover_pick_lru_slot(const mzt_icon_bank *bank, bool allow_evict_loade
     return allow_evict_loaded ? lru_idx : -1;
 }
 
+static bool stat_png_file(const char *path, int64_t *out_mtime_sec,
+                          int64_t *out_mtime_nsec, int64_t *out_size) {
+    if (path == NULL || path[0] == '\0') return false;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if (out_mtime_sec != NULL) *out_mtime_sec = (int64_t)st.st_mtim.tv_sec;
+    if (out_mtime_nsec != NULL) *out_mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+    if (out_size != NULL) *out_size = (int64_t)st.st_size;
+    return true;
+}
+
+static const char *png_path_from_cache_key(const char *cache_key) {
+    if (cache_key == NULL || strncmp(cache_key, "png:", 4U) != 0) return NULL;
+    const char *p = cache_key + 4U;
+    const char *d = p;
+    while (*d >= '0' && *d <= '9') ++d;
+    if (d > p && *d == ':') {
+        p = d + 1;
+    }
+    return p[0] != '\0' ? p : NULL;
+}
+
 static void *icon_decode_worker(void *arg) {
     mzt_icon_bank *bank = (mzt_icon_bank *)arg;
     for (;;) {
@@ -1734,14 +1757,18 @@ static void *icon_decode_worker(void *arg) {
         uint8_t *rgba = NULL;
         int w = 0, h = 0;
         uint8_t ar = 96U, ag = 124U, ab = 158U;
+        int64_t fms = 0, fmn = 0, fsz = 0;
+        bool has_stat = false;
         bool ok = false;
         int target_dim = job.max_dim > 0 ? job.max_dim : 256;
         if (job.is_sidecar) {
             char sidecar_path[PATH_MAX];
             if (find_sidecar_png(job.path, sidecar_path)) {
+                has_stat = stat_png_file(sidecar_path, &fms, &fmn, &fsz);
                 ok = load_png_downscaled(sidecar_path, target_dim, &rgba, &w, &h, &ar, &ag, &ab);
             }
         } else {
+            has_stat = stat_png_file(job.path, &fms, &fmn, &fsz);
             ok = load_png_downscaled(job.path, target_dim, &rgba, &w, &h, &ar, &ag, &ab);
         }
 
@@ -1770,6 +1797,10 @@ static void *icon_decode_worker(void *arg) {
                 res->avg_r = ar;
                 res->avg_g = ag;
                 res->avg_b = ab;
+                res->file_mtime_sec = fms;
+                res->file_mtime_nsec = fmn;
+                res->file_size = fsz;
+                res->has_file_stat = has_stat;
                 res->ok = ok;
                 res->is_sidecar = job.is_sidecar;
                 res->generation = job.generation;
@@ -1928,14 +1959,20 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
             if (target >= 0) {
                 bool replaced = (existing < 0 && bank->covers[target].occupied);
                 mzt_cover_entry *e = &bank->covers[target];
+                uint32_t prev_slot = (existing >= 0) ? e->slot : 0U;
                 memset(e, 0, sizeof(*e));
                 snprintf(e->key, sizeof(e->key), "%s", res.cache_key);
                 e->last_used = bank->lru_clock;
                 e->occupied = true;
+                e->stale = false;
                 e->avg_r = res.avg_r;
                 e->avg_g = res.avg_g;
                 e->avg_b = res.avg_b;
-                uint32_t slot = (uint32_t)(MZT_IMG_COVER_BASE + target);
+                e->file_mtime_sec = res.file_mtime_sec;
+                e->file_mtime_nsec = res.file_mtime_nsec;
+                e->file_size = res.file_size;
+                e->has_file_stat = res.has_file_stat;
+                uint32_t slot = prev_slot != 0U ? prev_slot : (uint32_t)(MZT_IMG_COVER_BASE + target);
                 if (mzt_renderer_set_image(r, slot, res.width, res.height, res.rgba)) {
                     e->slot = slot;
                     uploaded_any = true;
@@ -1970,6 +2007,14 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
                     e->avg_b = 158U;
                     if (replaced) cover_hash_rebuild(bank);
                     else cover_hash_insert(bank, miss_target);
+                }
+            } else {
+                /* Stale runtime PNG disappeared or failed decode: drop cached slot so UI shows fallback. */
+                int existing = cover_hash_find(bank, res.cache_key);
+                if (existing >= 0 && bank->covers[existing].stale) {
+                    memset(&bank->covers[existing], 0, sizeof(bank->covers[existing]));
+                    cover_hash_rebuild(bank);
+                    uploaded_any = true;
                 }
             }
         }
@@ -2170,21 +2215,59 @@ void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path) {
     if (bank == NULL) return;
     bool all = (png_path == NULL || png_path[0] == '\0');
     const char *match_path = all ? NULL : png_path;
-    for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
-        if (bank->covers[i].occupied && png_cache_key_matches(bank->covers[i].key, match_path)) {
-            memset(&bank->covers[i], 0, sizeof(bank->covers[i]));
-        }
-    }
-    cover_hash_rebuild(bank);
+    bool need_hash_rebuild = false;
+    bool need_worker_scrub = false;
 
-    if (bank->sync_inited) {
+    if (!all) {
+        int64_t fms = 0, fmn = 0, fsz = 0;
+        bool have_stat = stat_png_file(png_path, &fms, &fmn, &fsz);
+        bool matched_cached = false;
+        for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
+            mzt_cover_entry *e = &bank->covers[i];
+            if (!e->occupied || !png_cache_key_matches(e->key, match_path)) continue;
+            matched_cached = true;
+            if (have_stat && e->slot != 0U && e->has_file_stat &&
+                e->file_mtime_sec == fms && e->file_mtime_nsec == fmn && e->file_size == fsz) {
+                continue;
+            }
+            /* Keep existing GPU slot visible while a background re-decode refreshes it. */
+            e->stale = true;
+            need_worker_scrub = true;
+        }
+        if (!matched_cached) {
+            need_worker_scrub = true;
+        }
+    } else {
+        for (int i = 0; i < MZT_COVER_CACHE_SLOTS; ++i) {
+            mzt_cover_entry *e = &bank->covers[i];
+            if (!e->occupied || !png_cache_key_matches(e->key, NULL)) continue;
+            const char *ep = png_path_from_cache_key(e->key);
+            int64_t fms = 0, fmn = 0, fsz = 0;
+            if (!stat_png_file(ep, &fms, &fmn, &fsz)) {
+                memset(e, 0, sizeof(*e));
+                need_hash_rebuild = true;
+            } else {
+                e->stale = true;
+            }
+        }
+        need_worker_scrub = true;
+    }
+
+    if (need_hash_rebuild) {
+        cover_hash_rebuild(bank);
+    }
+
+    if (bank->sync_inited && need_worker_scrub) {
         pthread_mutex_lock(&bank->mu);
-        bank->invalidation_gen++;
+        bool bump_gen = all || (bank->has_inflight && png_cache_key_matches(bank->inflight_key, match_path));
+        if (bump_gen) {
+            bank->invalidation_gen++;
+        }
         size_t pw = 0U;
         for (size_t i = 0U; i < bank->pending_count; ++i) {
             bool drop = png_cache_key_matches(bank->pending[i].cache_key, match_path);
             if (!drop) {
-                bank->pending[i].generation = bank->invalidation_gen;
+                if (bump_gen) bank->pending[i].generation = bank->invalidation_gen;
                 bank->pending[pw++] = bank->pending[i];
             }
         }
@@ -2196,7 +2279,7 @@ void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path) {
             if (drop) {
                 free(bank->completed[i].rgba);
             } else {
-                bank->completed[i].generation = bank->invalidation_gen;
+                if (bump_gen) bank->completed[i].generation = bank->invalidation_gen;
                 bank->completed[cw++] = bank->completed[i];
             }
         }
@@ -2229,6 +2312,46 @@ uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer 
     if (found >= 0) {
         mzt_cover_entry *e = &bank->covers[found];
         e->last_used = bank->lru_clock;
+        if (e->stale) {
+            if (!bank->sync_decode) {
+                icon_bank_enqueue_async(bank, cache_key, png_path, bucket, false);
+                if (e->slot != 0U) {
+                    if (out_r != NULL) *out_r = e->avg_r;
+                    if (out_g != NULL) *out_g = e->avg_g;
+                    if (out_b != NULL) *out_b = e->avg_b;
+                    return e->slot;
+                }
+                return fallback;
+            }
+            int64_t fms = 0, fmn = 0, fsz = 0;
+            bool has_stat = stat_png_file(png_path, &fms, &fmn, &fsz);
+            uint8_t *rgba = NULL;
+            int w = 0, h = 0;
+            uint8_t ar = def_r, ag = def_g, ab = def_b;
+            if (load_png_downscaled(png_path, bucket, &rgba, &w, &h, &ar, &ag, &ab)) {
+                uint32_t slot = e->slot != 0U ? e->slot : (uint32_t)(MZT_IMG_COVER_BASE + found);
+                if (mzt_renderer_set_image(r, slot, w, h, rgba)) {
+                    e->slot = slot;
+                    e->avg_r = ar;
+                    e->avg_g = ag;
+                    e->avg_b = ab;
+                    e->file_mtime_sec = fms;
+                    e->file_mtime_nsec = fmn;
+                    e->file_size = fsz;
+                    e->has_file_stat = has_stat;
+                    e->stale = false;
+                    if (out_r != NULL) *out_r = e->avg_r;
+                    if (out_g != NULL) *out_g = e->avg_g;
+                    if (out_b != NULL) *out_b = e->avg_b;
+                    free(rgba);
+                    return e->slot;
+                }
+                free(rgba);
+            }
+            memset(e, 0, sizeof(*e));
+            cover_hash_rebuild(bank);
+            return fallback;
+        }
         if (e->slot != 0U) {
             if (out_r != NULL) *out_r = e->avg_r;
             if (out_g != NULL) *out_g = e->avg_g;
@@ -2243,6 +2366,8 @@ uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer 
         return fallback;
     }
 
+    int64_t fms = 0, fmn = 0, fsz = 0;
+    bool has_stat = stat_png_file(png_path, &fms, &fmn, &fsz);
     uint8_t *rgba = NULL;
     int w = 0, h = 0;
     uint8_t ar = def_r, ag = def_g, ab = def_b;
@@ -2258,9 +2383,14 @@ uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer 
     snprintf(e->key, sizeof(e->key), "%s", cache_key);
     e->last_used = bank->lru_clock;
     e->occupied = true;
+    e->stale = false;
     e->avg_r = ar;
     e->avg_g = ag;
     e->avg_b = ab;
+    e->file_mtime_sec = fms;
+    e->file_mtime_nsec = fmn;
+    e->file_size = fsz;
+    e->has_file_stat = has_stat;
 
     uint32_t slot = (uint32_t)(MZT_IMG_COVER_BASE + target);
     if (mzt_renderer_set_image(r, slot, w, h, rgba)) {

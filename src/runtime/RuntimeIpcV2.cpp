@@ -29,6 +29,7 @@
 #include "domain/DomainCoordinator.h"
 #include "extensions/ExtensionArtwork.h"
 #include "extensions/ExtensionAuth.h"
+#include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionSecrets.h"
 #include "features/FeatureStore.h"
@@ -2338,8 +2339,134 @@ void RuntimeIpcV2::notifyRatingChanged(const QString &path, int effectiveRating,
     }
     publishDomainEvent(QStringLiteral("library"), {QStringLiteral("rating")}, {
         {QStringLiteral("path"), TrackJson::publicPath(path)},
-        {QStringLiteral("effective_rating"), effectiveRating},
+        {QStringLiteral("effective_rating"),
+         effectiveRating < 0 ? QJsonValue(QJsonValue::Null) : QJsonValue(effectiveRating)},
     });
+}
+
+std::optional<Track> RuntimeIpcV2::findCachedExtensionTrack(const QString &uri) const
+{
+    const auto targetRef = MediaRef::fromUri(uri);
+    if (!targetRef) return std::nullopt;
+    const auto routing = m_core.serviceRouting();
+
+    const auto matchItem = [&](const ExtensionCatalogue::Session &session,
+                               const ExtensionCatalogue::Item &item) -> std::optional<Track> {
+        auto projected = ExtensionCatalogue::projectTrackFromItem(
+            session.extension, session.connection.id, routing.get(), item, /*requireDeliverable=*/false);
+        if (!projected) return std::nullopt;
+        bool matched = (projected->path == uri);
+        if (!matched) {
+            if (const auto projRef = MediaRef::fromUri(projected->path)) {
+                matched = (projRef->extensionId == targetRef->extensionId && projRef->item == targetRef->item);
+            }
+        }
+        if (!matched) return std::nullopt;
+        QVector<Track> batch{std::move(*projected)};
+        m_core.hydrateExtensionTracks(batch);
+        return batch.front();
+    };
+
+    const auto matchResult = [&](const ExtensionCatalogue::Result &res) -> std::optional<Track> {
+        if (const auto *page = std::get_if<ExtensionCatalogue::Page>(&res.content)) {
+            for (const auto &it : page->items) {
+                if (auto found = matchItem(res.session, it)) return found;
+            }
+        } else if (const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&res.content)) {
+            if (auto found = matchItem(res.session, *rootItem)) return found;
+            for (const auto &it : res.detailItems) {
+                if (auto found = matchItem(res.session, it)) return found;
+            }
+        }
+        return std::nullopt;
+    };
+
+    for (auto it = m_catalogueRoutes.cbegin(); it != m_catalogueRoutes.cend(); ++it) {
+        const CatalogueRouteState &route = it.value();
+        if (route.lastDetailResult) {
+            if (auto found = matchResult(*route.lastDetailResult)) return found;
+        }
+        if (route.lastPageResult) {
+            if (auto found = matchResult(*route.lastPageResult)) return found;
+        }
+    }
+    return std::nullopt;
+}
+
+QJsonObject RuntimeIpcV2::serializeCatalogueResult(const QUuid &routeId, quint64 serial,
+                                                   const ExtensionCatalogue::Result &res) const
+{
+    QJsonObject out = catalogueResultToJson(routeId, serial, res);
+    if (!m_core.m_selectedHistory) return out;
+    const auto routing = m_core.serviceRouting();
+    const QString &extId = res.session.extension;
+    const QString &connId = res.session.connection.id;
+
+    if (const auto *page = std::get_if<ExtensionCatalogue::Page>(&res.content)) {
+        QVector<Track> projected;
+        QVector<int> itemIndices;
+        projected.reserve(page->items.size());
+        itemIndices.reserve(page->items.size());
+        for (int i = 0; i < page->items.size(); ++i) {
+            if (auto t = ExtensionCatalogue::projectTrackFromItem(extId, connId, routing.get(), page->items.at(i), false)) {
+                projected.push_back(std::move(*t));
+                itemIndices.push_back(i);
+            }
+        }
+        if (!projected.isEmpty()) {
+            m_core.hydrateExtensionTracks(projected);
+            QJsonArray items = out.value(QStringLiteral("items")).toArray();
+            bool itemsChanged = false;
+            for (int k = 0; k < projected.size(); ++k) {
+                const int eff = projected.at(k).effectiveRating0To100;
+                const int idx = itemIndices.at(k);
+                if (eff >= 0 && idx >= 0 && idx < items.size()) {
+                    QJsonObject obj = items.at(idx).toObject();
+                    obj.insert(QStringLiteral("effective_rating"), eff);
+                    items.replace(idx, obj);
+                    itemsChanged = true;
+                }
+            }
+            if (itemsChanged) out.insert(QStringLiteral("items"), items);
+        }
+    } else if (const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&res.content)) {
+        QVector<Track> projected;
+        QVector<int> itemIndices;
+        projected.reserve(res.detailItems.size() + 1);
+        itemIndices.reserve(res.detailItems.size() + 1);
+        if (auto rt = ExtensionCatalogue::projectTrackFromItem(extId, connId, routing.get(), *rootItem, false)) {
+            projected.push_back(std::move(*rt));
+            itemIndices.push_back(-1);
+        }
+        for (int i = 0; i < res.detailItems.size(); ++i) {
+            if (auto t = ExtensionCatalogue::projectTrackFromItem(extId, connId, routing.get(), res.detailItems.at(i), false)) {
+                projected.push_back(std::move(*t));
+                itemIndices.push_back(i);
+            }
+        }
+        if (!projected.isEmpty()) {
+            m_core.hydrateExtensionTracks(projected);
+            QJsonArray items = out.value(QStringLiteral("items")).toArray();
+            bool itemsChanged = false;
+            for (int k = 0; k < projected.size(); ++k) {
+                const int eff = projected.at(k).effectiveRating0To100;
+                if (eff < 0) continue;
+                const int idx = itemIndices.at(k);
+                if (idx < 0) {
+                    QJsonObject obj = out.value(QStringLiteral("item")).toObject();
+                    obj.insert(QStringLiteral("effective_rating"), eff);
+                    out.insert(QStringLiteral("item"), obj);
+                } else if (idx < items.size()) {
+                    QJsonObject obj = items.at(idx).toObject();
+                    obj.insert(QStringLiteral("effective_rating"), eff);
+                    items.replace(idx, obj);
+                    itemsChanged = true;
+                }
+            }
+            if (itemsChanged) out.insert(QStringLiteral("items"), items);
+        }
+    }
+    return out;
 }
 
 QString RuntimeIpcV2::currentArtworkKey() const
@@ -9405,7 +9532,7 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
         auto pending = activeRoute.pending.takeAt(i);
         if (!pending.reply) return;
         if (update.reply.ok() && update.reply.value) {
-            pending.reply(catalogueResultToJson(update.route, update.serial, *update.reply.value));
+            pending.reply(serializeCatalogueResult(update.route, update.serial, *update.reply.value));
         } else {
             pending.reply(makeError(
                 update.reply.error.message.isEmpty() ? QStringLiteral("Catalogue query failed") : update.reply.error.message,
@@ -9485,7 +9612,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueBrowse(const QJsonObject &args
         if (route.cachedInitialUpdate) {
             const auto update = std::exchange(route.cachedInitialUpdate, std::nullopt);
             if (update->reply.ok() && update->reply.value) {
-                return catalogueResultToJson(update->route, update->serial, *update->reply.value);
+                return serializeCatalogueResult(update->route, update->serial, *update->reply.value);
             }
             return makeError(
                 update->reply.error.message.isEmpty() ? QStringLiteral("Catalogue browse failed") : update->reply.error.message,

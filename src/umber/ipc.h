@@ -665,6 +665,7 @@ typedef struct mzt_ipc_state {
     uint64_t artwork_push_rev;
     uint64_t artwork_invalidation_rev;
     char last_invalidated_art_path[PATH_MAX];
+    char art_inval_ring[64][PATH_MAX];
     uint64_t playlists_push_rev;
     uint64_t scrobble_push_rev;
     uint64_t extensions_push_rev;
@@ -1273,6 +1274,9 @@ bool mzt_ipc_playback_resume_apply(mzt_ipc *c, const char *action);
 
 /* Ratings, Preference & Radio v2 */
 bool mzt_ipc_rate_track(mzt_ipc *c, const char *path, int rating0to100, bool clear);
+void mzt_ipc_apply_track_rating(mzt_ipc *c, const char *path, const char *ext_id,
+                                const char *item_id, int rating0to100);
+bool mzt_ipc_ingest_json_line(mzt_ipc *c, const char *json_line);
 bool mzt_ipc_prefer_track(mzt_ipc *c, const char *path, const char *preference);
 bool mzt_ipc_rate_album(mzt_ipc *c, const char *album_artist, const char *album_title,
                         int rating0to100, bool clear);

@@ -1068,6 +1068,10 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                     mzt_emit_text(ui, ID_SH_EXT_LIST_VP, &stbox, st_lbl, STYLE_CAPTION,
                                   ext_state_badge_fg(th, st_lbl), true, false, lbclip);
                 }
+                mzt_emit_overlay_scrollbar_ex(ui, &ui->ext_mgr_list_sb, &list_body,
+                                              ui->ext_mgr_list_scroll_y, max_sc,
+                                              (double)list_body.height,
+                                              ID_SH_EXT_LIST_VP, lbclip, true);
             }
         }
 
@@ -1228,6 +1232,10 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                         }
                     }
                 }
+                mzt_emit_overlay_scrollbar_ex(ui, &ui->ext_mgr_detail_sb, &b,
+                                              ui->ext_mgr_detail_scroll_y, dmax,
+                                              (double)b.height,
+                                              ID_SH_EXT_DETAIL_VP, dclip, true);
             }
         }
 

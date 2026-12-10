@@ -2747,29 +2747,98 @@ void AppCore::setupMprisWiring()
     };
     connect(m_player, &PlayerCore::currentTrackChanged, this,
             [this, publishMprisTrack, lastObservedAttempt = quint64{0}](const Track &track, bool) mutable {
-        publishMprisTrack(track);
-        m_mpris->setDurationMs(track.durationMs);
+        Track effectiveTrack = track;
+        std::optional<muzaiten::domain::CoreStore> core;
+        ExtensionObservationMatch extMatch;
+        const bool prevInTrackChange = std::exchange(m_inCurrentTrackChanged, true);
+        const auto restoreInTrackChange = qScopeGuard([this, prevInTrackChange] {
+            m_inCurrentTrackChanged = prevInTrackChange;
+        });
+
+        if (m_selectedHistory && !m_shutdownStarted && !track.path.isEmpty()) {
+            if (auto opened = muzaiten::domain::CoreStore::open(m_selectedHistory->corePath())) {
+                core.emplace(std::move(*opened));
+            }
+            if (core) {
+                const auto routing = serviceRouting();
+                std::string subject;
+                if (track.hasServiceSource()) {
+                    extMatch = resolveExtensionObservation(*core, *routing, track);
+                }
+                if (track.localCatalogue && !track.localCatalogue->canonicalRecording.isEmpty()) {
+                    subject = track.localCatalogue->canonicalRecording.toStdString();
+                } else if (track.localCatalogue && !track.localCatalogue->recording.isEmpty()) {
+                    const std::string raw = track.localCatalogue->recording.toStdString();
+                    if (const auto grp = core->canonical(muzaiten::domain::AliasRelation::SameAs, raw);
+                        grp && !grp->canonical.empty()) {
+                        subject = grp->canonical;
+                    } else {
+                        subject = raw;
+                    }
+                } else if (extMatch.found()) {
+                    if (const auto grp = core->canonical(muzaiten::domain::AliasRelation::SameAs, extMatch.recordingId);
+                        grp && !grp->canonical.empty()) {
+                        subject = grp->canonical;
+                    } else {
+                        subject = extMatch.recordingId;
+                    }
+                } else if (!track.hasServiceSource()) {
+                    const auto native = QFile::encodeName(track.path).toStdString();
+                    if (const auto sel = core->ratingSelection(native); sel && *sel && !(*sel)->recording.empty()) {
+                        if (const auto grp = core->canonical(muzaiten::domain::AliasRelation::SameAs, (*sel)->recording);
+                            grp && !grp->canonical.empty()) {
+                            subject = grp->canonical;
+                        } else {
+                            subject = (*sel)->recording;
+                        }
+                    }
+                }
+
+                if (!subject.empty()) {
+                    if (const auto install = core->installation(); install && !install->listener.empty()) {
+                        const std::array subjects{subject};
+                        if (const auto ratings = core->activeRatings(install->listener, subjects);
+                            ratings && !ratings->empty()) {
+                            const auto &r = ratings->front();
+                            if (r.state == muzaiten::domain::PersonalState::Unobserved) {
+                                effectiveTrack.hasUserRating = false;
+                                effectiveTrack.effectiveRating0To100 = effectiveTrack.rating0To100;
+                            } else {
+                                LocalCatalogue::applyActiveRating(effectiveTrack, r);
+                            }
+                            if (effectiveTrack.effectiveRating0To100 != track.effectiveRating0To100
+                                || effectiveTrack.hasUserRating != track.hasUserRating) {
+                                const auto ownerKey = track.hasServiceSource()
+                                    ? extensionTrackOwnerKey(track, routing.get())
+                                    : std::nullopt;
+                                m_player->updateTrackRating(
+                                    track.path,
+                                    effectiveTrack.effectiveRating0To100,
+                                    effectiveTrack.hasUserRating,
+                                    /*useFileFallback=*/!effectiveTrack.hasUserRating,
+                                    QString::fromStdString(subject),
+                                    ownerKey);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        publishMprisTrack(effectiveTrack);
+        m_mpris->setDurationMs(effectiveTrack.durationMs);
         m_mpris->setPositionMs(0);
         updateMprisCapabilities();
         if (m_runtimeIpcV2 != nullptr) {
-            const bool prevInTrackChange = std::exchange(m_inCurrentTrackChanged, true);
-            const auto restoreInTrackChange = qScopeGuard([this, prevInTrackChange] {
-                m_inCurrentTrackChanged = prevInTrackChange;
-            });
-            m_runtimeIpcV2->notifyCurrentTrackChanged(track);
+            m_runtimeIpcV2->notifyCurrentTrackChanged(effectiveTrack);
         }
         if (track.hasServiceSource() && !m_shutdownStarted && m_selectedHistory) {
-            const auto core = muzaiten::domain::CoreStore::open(m_selectedHistory->corePath());
-            ExtensionObservationMatch match;
-            if (core) {
-                match = resolveExtensionObservation(*core, *serviceRouting(), track);
-            }
             const auto *corePtr = core ? &*core : nullptr;
-            armPlaybackFingerprintIfNeeded(track, corePtr, match.listingId);
-            syncExtensionPreferenceOnPlayback(track, corePtr, match.recordingId);
+            armPlaybackFingerprintIfNeeded(effectiveTrack, corePtr, extMatch.listingId);
+            syncExtensionPreferenceOnPlayback(effectiveTrack, corePtr, extMatch.recordingId);
         } else {
-            armPlaybackFingerprintIfNeeded(track);
-            syncExtensionPreferenceOnPlayback(track);
+            armPlaybackFingerprintIfNeeded(effectiveTrack);
+            syncExtensionPreferenceOnPlayback(effectiveTrack);
         }
         if (track.hasServiceSource()) {
             const auto attempt = m_player->activeSource().timingAttempt;
@@ -2780,6 +2849,7 @@ void AppCore::setupMprisWiring()
         }
     });
     connect(m_player, &PlayerCore::currentTrackUpdated, this, [this, publishMprisTrack](const Track &track) {
+        if (m_inCurrentTrackChanged) return;
         publishMprisTrack(track);
         if (m_runtimeIpcV2 != nullptr) {
             m_runtimeIpcV2->notifyCurrentTrackUpdated(track);
@@ -3594,9 +3664,10 @@ QJsonObject AppCore::ipcStatus() const
             }
             setNonEmpty(trackObj, QStringLiteral("occurrence_id"), cur.queueOccurrenceId);
             setNonEmpty(trackObj, QStringLiteral("artwork_key"), curArtworkKey);
-            if (cur.effectiveRating0To100 >= 0) {
-                trackObj.insert(QStringLiteral("effective_rating"), cur.effectiveRating0To100);
-            }
+            trackObj.insert(QStringLiteral("effective_rating"),
+                            cur.effectiveRating0To100 >= 0
+                                ? QJsonValue(cur.effectiveRating0To100)
+                                : QJsonValue(QJsonValue::Null));
             QString extId;
             if (const auto media = MediaRef::fromUri(cur.path)) {
                 extId = media->extensionId;
@@ -8417,6 +8488,32 @@ void AppCore::editPortableAnnotation(const Track &track, QString recording, cons
     }
 
     if (recording.isEmpty() && track.localCatalogue) recording = track.localCatalogue->recording;
+    if (!recording.startsWith(QLatin1String("recording_"))
+        && (track.hasServiceSource() || MediaRef::fromUri(track.path).has_value())) {
+        admitExtensionTracks(this, {track},
+            [this, reply, reject, preference, rating, stillCurrent = std::move(stillCurrent)]
+            (LocalFileAdmissionResult admitted) mutable {
+                if (stillCurrent && !stillCurrent()) {
+                    return reject(QStringLiteral("Queue revision is stale or invalid"));
+                }
+                if (!admitted.error.isEmpty()) return reject(admitted.error);
+                if (admitted.items.isEmpty() || !admitted.items.front().track) {
+                    const QString itemErr = (!admitted.items.isEmpty() && !admitted.items.front().error.isEmpty())
+                        ? admitted.items.front().error
+                        : QStringLiteral("Extension track could not be admitted to Core");
+                    return reject(itemErr);
+                }
+                const Track admittedTrack = *admitted.items.front().track;
+                const QString admittedRec = admittedTrack.localCatalogue
+                    ? admittedTrack.localCatalogue->recording
+                    : QString{};
+                if (!admittedRec.startsWith(QLatin1String("recording_"))) {
+                    return reject(QStringLiteral("Select an accepted Core recording"));
+                }
+                editPortableAnnotation(admittedTrack, admittedRec, preference, rating, std::move(reply), std::move(stillCurrent));
+            });
+        return;
+    }
     if (!recording.startsWith(QLatin1String("recording_")))
         return reject(QStringLiteral("Select an accepted Core recording"));
     const bool isRating = preference.isEmpty();
@@ -8424,10 +8521,18 @@ void AppCore::editPortableAnnotation(const Track &track, QString recording, cons
         ? extensionTrackOwnerKey(track, serviceRouting().get())
         : std::nullopt;
     m_ratingSyncService->editPersonalAnnotation(recording, preference, rating, {},
-        [this, reply, reject, track, recording, isRating, rating, preference](QString id, QString error) {
+        [this, reply, reject, track, recording, isRating, rating, preference, ownerKey](QString id, QString error) {
             if (!error.isEmpty()) return reject(error);
             if (!isRating) {
                 propagatePreferenceToExtension(track, recording, preference, /*playbackCheckOnly=*/false);
+            } else {
+                if (m_player != nullptr && !track.path.isEmpty()) {
+                    m_player->updateTrackRating(track.path, rating, rating >= 0, /*useFileFallback=*/false,
+                                                recording, ownerKey);
+                }
+                if (m_runtimeIpcV2 != nullptr) {
+                    m_runtimeIpcV2->notifyRatingChanged(track.path, rating, recording);
+                }
             }
             const auto value = isRating ? (rating < 0 ? QJsonValue(QJsonValue::Null) : QJsonValue(rating))
                 : (preference == QLatin1String("clear") ? QJsonValue(QJsonValue::Null) : QJsonValue(preference));
@@ -9523,11 +9628,41 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             if (!pathArg.isEmpty()) {
                 const auto sources = radioSources();
                 rated = ipcPathTrack(sources, pathArg);
+                if (rated.path.isEmpty() && m_player != nullptr) {
+                    const Track cur = m_player->currentTrack();
+                    if (cur.path == pathArg) {
+                        rated = cur;
+                    } else {
+                        for (const Track &queued : m_player->queue()) {
+                            if (queued.path == pathArg) {
+                                rated = queued;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (rated.path.isEmpty() && m_runtimeIpcV2 != nullptr) {
+                    if (auto extTrack = m_runtimeIpcV2->findCachedExtensionTrack(pathArg)) {
+                        rated = std::move(*extTrack);
+                    }
+                }
+                if (rated.path.isEmpty() && isExtensionMedia(pathArg) && MediaRef::fromUri(pathArg).has_value()) {
+                    Track extFallback;
+                    extFallback.path = pathArg;
+                    QVector<Track> batch{std::move(extFallback)};
+                    hydrateExtensionTracks(batch);
+                    rated = std::move(batch.front());
+                }
                 if (rated.path.isEmpty() && !m_selectedHistory && m_database != nullptr) {
                     rated = m_database->trackForPath(QDir::cleanPath(pathArg));
                 }
                 if (rated.path.isEmpty()) {
                     return error(QStringLiteral("Unknown track path to annotate"), QStringLiteral("not-found"));
+                }
+                if (rated.hasServiceSource() && !rated.localCatalogue) {
+                    QVector<Track> batch{std::move(rated)};
+                    hydrateExtensionTracks(batch);
+                    rated = std::move(batch.front());
                 }
             } else {
                 rated = m_player->currentTrack();

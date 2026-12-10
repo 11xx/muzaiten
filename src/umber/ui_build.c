@@ -1028,9 +1028,10 @@ static void emit_cover_art_fit(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t el
                         radius, false, use_clip, NULL, NULL, NULL);
 }
 
-static void emit_overlay_scrollbar(mzt_ui *ui, mzt_overlay_scrollbar *sb,
+void mzt_emit_overlay_scrollbar_ex(mzt_ui *ui, mzt_overlay_scrollbar *sb,
                                    const gishur_box *vp, double scroll_y,
-                                   double max_scroll, double page_h, uint32_t elem_id) {
+                                   double max_scroll, double page_h,
+                                   uint32_t elem_id, uint16_t clip_idx, bool allow_hover) {
     if (ui == NULL || sb == NULL || vp == NULL) return;
     mzt_sb_rect vr = {vp->x, vp->y, vp->width, vp->height};
     sb->last_vp = vr;
@@ -1040,8 +1041,7 @@ static void emit_overlay_scrollbar(mzt_ui *ui, mzt_overlay_scrollbar *sb,
         sb->hovered = false;
         return;
     }
-    bool active = !mzt_has_any_overlay(ui);
-    if (active && !sb->dragging) {
+    if (allow_hover && !sb->dragging) {
         sb->hovered = mzt_overlay_sb_in_ghost_zone(vr, sb->last_max_scroll, ui->mouse_x, ui->mouse_y);
     } else if (!sb->dragging) {
         sb->hovered = false;
@@ -1058,7 +1058,47 @@ static void emit_overlay_scrollbar(mzt_ui *ui, mzt_overlay_scrollbar *sb,
                  : (sb->hovered ? thp->scroll_hover
                     : (thp->is_dark ? MZT_RGBA(255, 255, 255, 58) : MZT_RGBA(0, 0, 0, 52)));
     float rad = expanded ? MZT_OVERLAY_SB_HANDLE_RAD : 1.0f;
-    mzt_emit_fill_xywh(ui, elem_id, tx, hr.y, tw, hr.h, rad, col, 0U);
+    mzt_emit_fill_xywh(ui, elem_id, tx, hr.y, tw, hr.h, rad, col, clip_idx);
+}
+
+void mzt_emit_overlay_scrollbar_h_ex(mzt_ui *ui, mzt_overlay_scrollbar *sb,
+                                     const gishur_box *vp, double scroll_x,
+                                     double max_scroll, double page_w,
+                                     uint32_t elem_id, uint16_t clip_idx, bool allow_hover) {
+    if (ui == NULL || sb == NULL || vp == NULL) return;
+    mzt_sb_rect vr = {vp->x, vp->y, vp->width, vp->height};
+    sb->last_vp = vr;
+    sb->last_max_scroll = max_scroll > 0.0 ? max_scroll : 0.0;
+    sb->last_page_h = page_w > 0.0 ? page_w : (double)vp->width;
+    if (sb->last_max_scroll <= 0.5) {
+        sb->hovered = false;
+        return;
+    }
+    if (allow_hover && !sb->dragging) {
+        sb->hovered = mzt_overlay_sb_h_in_ghost_zone(vr, sb->last_max_scroll, ui->mouse_x, ui->mouse_y);
+    } else if (!sb->dragging) {
+        sb->hovered = false;
+    }
+    bool expanded = sb->hovered || sb->dragging;
+    mzt_sb_rect hr = {0};
+    if (!mzt_overlay_sb_h_handle_rect(vr, scroll_x, sb->last_max_scroll, sb->last_page_h, &hr)) {
+        return;
+    }
+    float th_h = expanded ? hr.h : MZT_OVERLAY_SB_IDLE_W;
+    float ty = expanded ? hr.y : (vr.y + vr.h - th_h - 2.0f);
+    const mzt_theme *thp = ui->theme;
+    uint32_t col = sb->dragging ? thp->accent
+                 : (sb->hovered ? thp->scroll_hover
+                    : (thp->is_dark ? MZT_RGBA(255, 255, 255, 58) : MZT_RGBA(0, 0, 0, 52)));
+    float rad = expanded ? MZT_OVERLAY_SB_HANDLE_RAD : 1.0f;
+    mzt_emit_fill_xywh(ui, elem_id, hr.x, ty, hr.w, th_h, rad, col, clip_idx);
+}
+
+static void emit_overlay_scrollbar(mzt_ui *ui, mzt_overlay_scrollbar *sb,
+                                   const gishur_box *vp, double scroll_y,
+                                   double max_scroll, double page_h, uint32_t elem_id) {
+    mzt_emit_overlay_scrollbar_ex(ui, sb, vp, scroll_y, max_scroll, page_h,
+                                  elem_id, 0U, !mzt_has_any_overlay(ui));
 }
 
 static void record_and_emit_splitters(mzt_ui *ui, const gishur_frame *gf) {
@@ -1353,12 +1393,13 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
         }
     }
 
-    int cur_rating = (ipc->conn == MZT_CONN_CONNECTED && ipc->current_rating >= 0)
-        ? ipc->current_rating
-        : (active_tr != NULL ? active_tr->rating : (ipc->conn == MZT_CONN_CONNECTED ? 0 : 90));
-    if (ipc->conn == MZT_CONN_CONNECTED && ipc->current_preference[0] != '\0') {
+    int cur_rating = (ipc->conn == MZT_CONN_CONNECTED)
+        ? (ipc->current_rating >= 0 ? ipc->current_rating : 0)
+        : (active_tr != NULL ? active_tr->rating : 90);
+    if (ipc->conn == MZT_CONN_CONNECTED) {
         if (strcasecmp(ipc->current_preference, "like") == 0) ui->track_preference = 1;
         else if (strcasecmp(ipc->current_preference, "dislike") == 0) ui->track_preference = -1;
+        else ui->track_preference = 0;
     }
     if (mzt_find_box_ui(ui, gf, ID_PB_RATING_STRIP, &b)) {
         int disp_rating = cur_rating;
@@ -1944,13 +1985,8 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
                 mzt_emit_text(ui, ID_ROOT, &cb, mzt_arena_printf(ui, "%d", cnt), STYLE_CAPTION,
                               hov ? th->text_on_accent : th->text_muted, false, true, lclip);
             }
-            if (max_sc > 0.5) {
-                float th_h = (float)((double)list_h * ((double)list_h / ((double)n * (double)row_pitch)));
-                if (th_h < 22.0f) th_h = 22.0f;
-                float ty = list_b.y + (float)((ui->add_pl_scroll_y / max_sc) * (double)(list_h - th_h));
-                mzt_emit_fill_xywh(ui, ID_ROOT, list_b.x + list_b.width - 7.0f, ty + 2.0f,
-                                   4.0f, th_h - 4.0f, 2.0f, th->scroll_hover, lclip);
-            }
+            mzt_emit_overlay_scrollbar_ex(ui, &ui->add_pl_sb, &list_b, ui->add_pl_scroll_y,
+                                          max_sc, (double)list_h, ID_ROOT, lclip, true);
         }
 
         gishur_box cbtn = {mx + mw - 86.0f, my + mh - 40.0f, 70.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
@@ -2036,13 +2072,8 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
                 gishur_box pb = {rb.x + rb.width - 66.0f, rb.y, 60.0f, rb.height, gishur_attach_idx_invalid(), 0U};
                 mzt_emit_text(ui, ID_ROOT, &pb, pos_s, STYLE_CAPTION, th->text_muted, false, true, dclip);
             }
-            if (max_sc > 0.5) {
-                float th_h = (float)((double)list_h * ((double)list_h / ((double)en_cnt * (double)row_h_d)));
-                if (th_h < 22.0f) th_h = 22.0f;
-                float ty = list_b.y + (float)((ui->diff_modal_scroll_y / max_sc) * (double)(list_h - th_h));
-                mzt_emit_fill_xywh(ui, ID_ROOT, list_b.x + list_b.width - 7.0f, ty + 2.0f,
-                                   4.0f, th_h - 4.0f, 2.0f, th->scroll_hover, dclip);
-            }
+            mzt_emit_overlay_scrollbar_ex(ui, &ui->diff_modal_sb, &list_b, ui->diff_modal_scroll_y,
+                                          max_sc, (double)list_h, ID_ROOT, dclip, true);
         }
 
         float by_btn = my + mh - 42.0f;
@@ -3404,13 +3435,23 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
     ui->vis_drawer_row_count = 0;
     ui->text_arena_has_revealed_secret = false;
     {
-        mzt_overlay_scrollbar *all_sbs[5] = {
-            &ui->list_sb, &ui->facet_sb, &ui->album_sb, &ui->rs_queue_sb, &ui->pl_sb_sb
+        mzt_overlay_scrollbar *all_sbs[10] = {
+            &ui->list_sb, &ui->facet_sb, &ui->album_sb, &ui->rs_queue_sb, &ui->pl_sb_sb,
+            &ui->ext_sb, &ui->add_pl_sb, &ui->diff_modal_sb, &ui->ext_mgr_list_sb, &ui->ext_mgr_detail_sb
         };
-        for (int sbi = 0; sbi < 5; ++sbi) {
-            all_sbs[sbi]->last_vp = (mzt_sb_rect){0};
-            all_sbs[sbi]->last_max_scroll = 0.0;
-            if (!all_sbs[sbi]->dragging) all_sbs[sbi]->hovered = false;
+        for (int sbi = 0; sbi < 10; ++sbi) {
+            if (!all_sbs[sbi]->dragging) {
+                all_sbs[sbi]->last_vp = (mzt_sb_rect){0};
+                all_sbs[sbi]->last_max_scroll = 0.0;
+                all_sbs[sbi]->hovered = false;
+            }
+        }
+        for (int ci = 0; ci < ui->ext_sec_scroll_cap; ++ci) {
+            if (ui->ext_sec_sb != NULL && !ui->ext_sec_sb[ci].dragging) {
+                ui->ext_sec_sb[ci].last_vp = (mzt_sb_rect){0};
+                ui->ext_sec_sb[ci].last_max_scroll = 0.0;
+                ui->ext_sec_sb[ci].hovered = false;
+            }
         }
     }
     mzt_refresh_active_theme(ui);
@@ -5874,7 +5915,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                 total_h += 26.0f + (float)sec->row_count * ext_row_h + 6.0f;
                             } else if (multi_section) {
                                 /* Single-row horizontal carousel */
-                                total_h += card_h + 14.0f;
+                                total_h += card_h + 16.0f;
                             } else {
                                 int nrows = (sec->row_count + grid_cols - 1) / grid_cols;
                                 total_h += (float)nrows * (card_h + 10.0f) + 6.0f;
@@ -6083,7 +6124,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                 mzt_ext_sec_set_scroll_x(ui, (int)si, car_sx, max_sx);
                                 car_sx = mzt_ext_sec_get_scroll_x(ui, (int)si);
 
-                                gishur_box car_box = {content_x, cy, content_w, card_h + 8.0f,
+                                gishur_box car_box = {content_x, cy, content_w, card_h + 12.0f,
                                                       gishur_attach_idx_invalid(), 0U};
                                 float content_y = (cy - vp.y) + (float)ui->ext_scroll_y;
                                 for (int k = 0; k < sec->row_count; ++k) {
@@ -6093,7 +6134,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                     }
                                 }
 
-                                if (cy + card_h + 8.0f >= vis_top && cy <= vis_bot) {
+                                if (cy + card_h + 12.0f >= vis_top && cy <= vis_bot) {
                                     (void)mzt_ext_carousels_push(ui, (int)si, &car_box);
                                     gishur_box cclip_rect = {
                                         car_box.x > vp.x ? car_box.x : vp.x,
@@ -6160,14 +6201,15 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                                           STYLE_CAPTION, th->text_muted, false, false, car_clip);
                                         }
 
-                                        /* Subtle horizontal progress bar & hover < > buttons */
+                                        /* Unified hover-expanding horizontal overlay scrollbar & hover < > buttons */
                                         if (max_sx > 1.0) {
-                                            float track_y = cy + card_h + 3.0f;
-                                            float ratio = content_w / total_w;
-                                            float thumb_w = fmaxf(28.0f, content_w * ratio);
-                                            float thumb_x = content_x + (float)(car_sx / max_sx) * (content_w - thumb_w);
-                                            mzt_emit_fill_xywh(ui, ID_LIST_VIEWPORT, thumb_x, track_y, thumb_w, 3.0f,
-                                                               1.5f, car_hov ? th->text_muted : th->border_subtle, car_clip);
+                                            mzt_overlay_scrollbar *csb = mzt_ext_sec_get_sb(ui, (int)si);
+                                            if (csb != NULL) {
+                                                mzt_emit_overlay_scrollbar_h_ex(
+                                                    ui, csb, &car_box, car_sx, max_sx, (double)content_w,
+                                                    ID_LIST_VIEWPORT, car_clip,
+                                                    !mzt_has_any_overlay(ui) && mouse_in_ext_vp);
+                                            }
 
                                             if (car_hov && car_sx > 1.0) {
                                                 gishur_box lbtn = {content_x + 4.0f, floorf(cy + card_h * 0.35f),
@@ -6194,7 +6236,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                         }
                                     }
                                 }
-                                cy += card_h + 14.0f;
+                                cy += card_h + 16.0f;
                             } else {
                                 /* Single-Section Wrapped Card Grid */
                                 int nrows = (sec->row_count + grid_cols - 1) / grid_cols;
@@ -6326,7 +6368,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                             if (s == 1) {
                                 total_h += 26.0f + (float)sec_counts[s] * ext_row_h + 6.0f;
                             } else if (multi_demo) {
-                                total_h += card_h + 14.0f;
+                                total_h += card_h + 16.0f;
                             } else {
                                 int nrows = (sec_counts[s] + grid_cols - 1) / grid_cols;
                                 total_h += (float)nrows * (card_h + 10.0f) + 6.0f;
@@ -6403,13 +6445,13 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                 mzt_ext_sec_set_scroll_x(ui, s, car_sx, max_sx);
                                 car_sx = mzt_ext_sec_get_scroll_x(ui, s);
 
-                                gishur_box car_box = {content_x, cy, content_w, card_h + 8.0f,
+                                gishur_box car_box = {content_x, cy, content_w, card_h + 12.0f,
                                                       gishur_attach_idx_invalid(), 0U};
                                 float content_y = (cy - vp.y) + (float)ui->ext_scroll_y;
                                 for (int k = 0; k < sec_counts[s]; ++k) {
                                     (void)mzt_ext_vis_order_push(ui, s * 100 + k, content_y, card_h);
                                 }
-                                if (cy + card_h + 8.0f >= vis_top && cy <= vis_bot) {
+                                if (cy + card_h + 12.0f >= vis_top && cy <= vis_bot) {
                                     (void)mzt_ext_carousels_push(ui, s, &car_box);
                                     uint16_t car_clip = mzt_push_clip(ui, &car_box);
                                     bool car_hov = mouse_in_ext_vp && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &car_box);
@@ -6447,12 +6489,13 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                         mzt_emit_text(ui, ID_LIST_VIEWPORT, &t2, csub, STYLE_CAPTION, th->text_muted, false, false, car_clip);
                                     }
                                     if (max_sx > 1.0) {
-                                        float track_y = cy + card_h + 3.0f;
-                                        float ratio = content_w / total_w;
-                                        float thumb_w = fmaxf(28.0f, content_w * ratio);
-                                        float thumb_x = content_x + (float)(car_sx / max_sx) * (content_w - thumb_w);
-                                        mzt_emit_fill_xywh(ui, ID_LIST_VIEWPORT, thumb_x, track_y, thumb_w, 3.0f,
-                                                           1.5f, car_hov ? th->text_muted : th->border_subtle, car_clip);
+                                        mzt_overlay_scrollbar *csb = mzt_ext_sec_get_sb(ui, s);
+                                        if (csb != NULL) {
+                                            mzt_emit_overlay_scrollbar_h_ex(
+                                                ui, csb, &car_box, car_sx, max_sx, (double)content_w,
+                                                ID_LIST_VIEWPORT, car_clip,
+                                                !mzt_has_any_overlay(ui) && mouse_in_ext_vp);
+                                        }
                                         if (car_hov && car_sx > 1.0) {
                                             gishur_box lbtn = {content_x + 4.0f, floorf(cy + card_h * 0.35f),
                                                                28.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
@@ -6469,7 +6512,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                         }
                                     }
                                 }
-                                cy += card_h + 14.0f;
+                                cy += card_h + 16.0f;
                             } else {
                                 int nrows = (sec_counts[s] + grid_cols - 1) / grid_cols;
                                 float row_pitch = card_h + 10.0f;
@@ -6846,7 +6889,10 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
             const char *t_occ = live_tr != NULL ? live_tr->occurrence_id : (ctr != NULL ? ctr->occurrence_id : "");
             double t_dur = fe != NULL ? fe->duration_sec : (live_tr != NULL ? live_tr->duration_sec : (ctr != NULL ? ctr->duration_sec : 0.0));
             int t_rating = fe != NULL ? fe->rating
-                         : (live_tr != NULL ? (live_tr->effective_rating > 0 ? live_tr->effective_rating : cat_lookup_rating(&ui->catalog, t_title, 0))
+                         : (live_tr != NULL
+                            ? ((ipc->conn == MZT_CONN_CONNECTED)
+                               ? (live_tr->effective_rating >= 0 ? live_tr->effective_rating : 0)
+                               : (live_tr->effective_rating > 0 ? live_tr->effective_rating : cat_lookup_rating(&ui->catalog, t_title, 0)))
                             : (ctr != NULL ? ctr->rating : cat_lookup_rating(&ui->catalog, t_title, 0)));
             int t_num = (live_tr != NULL && live_tr->track_number > 0) ? live_tr->track_number
                       : (ctr != NULL ? ctr->track_number : (int)(gidx + 1ULL));

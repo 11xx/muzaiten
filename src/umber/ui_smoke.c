@@ -3390,12 +3390,49 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                                     loaded_slot >= (uint32_t)MZT_IMG_COVER_BASE &&
                                     loaded_slot != fb &&
                                     !mzt_icon_bank_has_pending(&ab);
-                    mzt_icon_bank_destroy(&ab);
+                    /* Unchanged stat on specific invalidation must NOT mark stale or queue re-decode. */
+                    mzt_icon_bank_invalidate_png(&ab, png_tmp);
+                    uint32_t same_stat_slot = mzt_icon_bank_resolve_png_file(&ab, rnd, ui->theme,
+                                                                             png_tmp, NULL, NULL, NULL);
+                    bool no_churn_ok = (same_stat_slot == loaded_slot) && !mzt_icon_bank_has_pending(&ab);
+                    /* Full invalidation while file still exists keeps rendering loaded_slot (zero flicker!)
+                     * while async re-decode refreshes it in place. */
+                    mzt_icon_bank_invalidate_png(&ab, NULL);
+                    uint32_t stale_slot = mzt_icon_bank_resolve_png_file(&ab, rnd, ui->theme,
+                                                                         png_tmp, NULL, NULL, NULL);
+                    bool no_flicker_ok = (stale_slot == loaded_slot) && mzt_icon_bank_has_pending(&ab);
+                    bool repumped = false;
+                    deadline = mzt_now_ms() + 2000.0;
+                    while (no_flicker_ok && mzt_now_ms() < deadline) {
+                        if (mzt_icon_bank_pump_decoded(&ab, rnd, 8)) {
+                            repumped = true;
+                            break;
+                        }
+                        SDL_Delay(2);
+                    }
+                    uint32_t swapped_slot = mzt_icon_bank_resolve_png_file(&ab, rnd, ui->theme,
+                                                                           png_tmp, NULL, NULL, NULL);
+                    no_flicker_ok = no_flicker_ok && repumped && (swapped_slot == loaded_slot);
+                    /* Deleting the file + invalidating keeps old texture until failed decode pumps, then falls back. */
                     (void)remove(png_tmp);
-                    if (!async_ok) {
+                    mzt_icon_bank_invalidate_png(&ab, png_tmp);
+                    uint32_t deleted_mid_slot = mzt_icon_bank_resolve_png_file(&ab, rnd, ui->theme,
+                                                                               png_tmp, NULL, NULL, NULL);
+                    bool del_ok = (deleted_mid_slot == loaded_slot) && mzt_icon_bank_has_pending(&ab);
+                    deadline = mzt_now_ms() + 2000.0;
+                    while (del_ok && mzt_now_ms() < deadline) {
+                        if (mzt_icon_bank_pump_decoded(&ab, rnd, 8)) break;
+                        SDL_Delay(2);
+                    }
+                    uint32_t deleted_after_slot = mzt_icon_bank_resolve_png_file(&ab, rnd, ui->theme,
+                                                                                 png_tmp, NULL, NULL, NULL);
+                    del_ok = del_ok && (deleted_after_slot == fb);
+                    mzt_icon_bank_destroy(&ab);
+                    if (!async_ok || !no_churn_ok || !no_flicker_ok || !del_ok) {
                         fprintf(stderr,
-                                "smoke-layout: async icon bank lifecycle failed (queued=%d pumped=%d slot=%u)\n",
-                                queued_ok ? 1 : 0, pumped ? 1 : 0, (unsigned)loaded_slot);
+                                "smoke-layout: async icon bank lifecycle failed (async=%d nochurn=%d noflicker=%d del=%d slot=%u)\n",
+                                async_ok ? 1 : 0, no_churn_ok ? 1 : 0, no_flicker_ok ? 1 : 0,
+                                del_ok ? 1 : 0, (unsigned)loaded_slot);
                         sp_ok = false;
                     }
                 }
@@ -3886,6 +3923,75 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                             fprintf(stderr, "smoke-layout: slice-b carousel scroll failed (ok=%d sx=%.1f/%.1f/%.1f nxt=%d)\n",
                                     car_ok, sx1, sx2, sx3, has_nxt);
                             sb_ok = false;
+                        }
+
+                        /* 35e-2. Unified horizontal carousel overlay scrollbar: 2px resting -> 10px hover + 1:1 mouse drag */
+                        if (sb_ok) {
+                            mzt_overlay_scrollbar *csb = mzt_ext_sec_get_sb(ui, 0);
+                            bool hsb_ok = (csb != NULL && csb->last_max_scroll > 40.0);
+                            if (hsb_ok) {
+                                /* Resting state: move pointer outside bottom 16px ghost zone, rebuild, check 2px height */
+                                ui->mouse_x = cz.x + 20.0f;
+                                ui->mouse_y = cz.y + 10.0f;
+                                (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
+                                bool rest_ok = !csb->hovered && !csb->dragging;
+                                bool found_rest_2px = false;
+                                mzt_sb_rect exp_hr = {0};
+                                (void)mzt_overlay_sb_h_handle_rect(csb->last_vp, mzt_ext_sec_get_scroll_x(ui, 0),
+                                                                   csb->last_max_scroll, csb->last_page_h, &exp_hr);
+                                float sx_sc = ui->scale_x > 0.0f ? ui->scale_x : 1.0f;
+                                float sy_sc = ui->scale_y > 0.0f ? ui->scale_y : 1.0f;
+                                for (size_t ci = 0U; ci < ui->cmd_count; ++ci) {
+                                    const umber_command *c = &ui->cmds[ci];
+                                    if (c->kind == UMBER_FILL &&
+                                        fabsf(c->x / sx_sc - exp_hr.x) < 1.5f &&
+                                        fabsf(c->w / sx_sc - exp_hr.w) < 1.5f &&
+                                        fabsf(c->h / sy_sc - MZT_OVERLAY_SB_IDLE_W) < 0.5f) {
+                                        found_rest_2px = true;
+                                        break;
+                                    }
+                                }
+                                /* Hover into bottom 16px ghost zone -> expands to 10px pill */
+                                float gz_x = exp_hr.x + exp_hr.w * 0.5f;
+                                float gz_y = csb->last_vp.y + csb->last_vp.h - 4.0f;
+                                send_mouse_move_ev(ui, sb_ipc, gz_x, gz_y, 0U);
+                                (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
+                                bool hov_ok = csb->hovered;
+                                bool found_hov_10px = false;
+                                for (size_t ci = 0U; ci < ui->cmd_count; ++ci) {
+                                    const umber_command *c = &ui->cmds[ci];
+                                    if (c->kind == UMBER_FILL &&
+                                        fabsf(c->x / sx_sc - exp_hr.x) < 1.5f &&
+                                        fabsf(c->w / sx_sc - exp_hr.w) < 1.5f &&
+                                        fabsf(c->h / sy_sc - MZT_OVERLAY_SB_HANDLE_W) < 0.5f) {
+                                        found_hov_10px = true;
+                                        break;
+                                    }
+                                }
+                                /* 1:1 mouse thumb drag to the left (and back right) -> scroll_x tracks proportionally */
+                                double sx_before = mzt_ext_sec_get_scroll_x(ui, 0);
+                                float drag_dx = (sx_before > csb->last_max_scroll * 0.5) ? -48.0f : 48.0f;
+                                send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT, gz_x, gz_y, 1U);
+                                bool drag_started = csb->dragging;
+                                send_mouse_move_ev(ui, sb_ipc, gz_x + drag_dx, gz_y, SDL_BUTTON_LMASK);
+                                double sx_after = mzt_ext_sec_get_scroll_x(ui, 0);
+                                send_mouse_btn_ev(ui, sb_ipc, false, SDL_BUTTON_LEFT, gz_x + drag_dx, gz_y, 1U);
+                                bool drag_ended = !csb->dragging;
+                                bool drag_moved = (drag_dx < 0.0f)
+                                    ? (sx_after < sx_before - 20.0)
+                                    : (sx_after > sx_before + 20.0);
+                                if (!rest_ok || !found_rest_2px || !hov_ok || !found_hov_10px ||
+                                    !drag_started || !drag_ended || !drag_moved) {
+                                    fprintf(stderr,
+                                            "smoke-layout: carousel overlay scrollbar failed (rest=%d/%d hov=%d/%d drag=%d/%d sx=%.1f->%.1f)\n",
+                                            rest_ok, found_rest_2px, hov_ok, found_hov_10px,
+                                            drag_started, drag_ended, sx_before, sx_after);
+                                    sb_ok = false;
+                                }
+                            } else {
+                                fprintf(stderr, "smoke-layout: carousel overlay scrollbar missing\n");
+                                sb_ok = false;
+                            }
                         }
                     }
 
@@ -5210,6 +5316,80 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
         mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
         (void)mzt_ui_build_frame(ui, width, height, st, rnd, &uf);
+    }
+
+    /* 38. Verify apply_track_rating_everywhere across all collections + status effective_rating: null clears PlayerBar */
+    {
+        mzt_ipc *r_ipc = mzt_ipc_create();
+        if (r_ipc == NULL) return false;
+        mzt_ipc_state *rs = (mzt_ipc_state *)mzt_ipc_get_state(r_ipc);
+        rs->conn = MZT_CONN_CONNECTED;
+        const char *ext_uri = "muzaiten-ext:ext.demo/item-77";
+        snprintf(rs->current_path, sizeof(rs->current_path), "%s", ext_uri);
+        rs->current_rating = -1;
+        snprintf(rs->ext_active_id, sizeof(rs->ext_active_id), "ext.demo");
+
+        rs->queue_items = (mzt_track *)calloc(1U, sizeof(mzt_track));
+        rs->queue_count = 1U; rs->queue_cap = 1U;
+        snprintf(rs->queue_items[0].path, sizeof(rs->queue_items[0].path), "%s", ext_uri);
+        rs->queue_items[0].effective_rating = -1;
+
+        rs->lib_tracks = (mzt_track *)calloc(1U, sizeof(mzt_track));
+        rs->lib_track_count = 1U; rs->lib_track_cap = 1U;
+        snprintf(rs->lib_tracks[0].path, sizeof(rs->lib_tracks[0].path), "%s", ext_uri);
+        rs->lib_tracks[0].effective_rating = -1;
+
+        rs->playlist_tracks = (mzt_playlist_track *)calloc(1U, sizeof(mzt_playlist_track));
+        rs->playlist_track_count = 1U; rs->playlist_track_cap = 1U;
+        snprintf(rs->playlist_tracks[0].track.path, sizeof(rs->playlist_tracks[0].track.path), "%s", ext_uri);
+        rs->playlist_tracks[0].track.effective_rating = -1;
+
+        rs->search_hits = (mzt_search_hit *)calloc(1U, sizeof(mzt_search_hit));
+        rs->search_hit_count = 1U; rs->search_hit_cap = 1U;
+        snprintf(rs->search_hits[0].track.path, sizeof(rs->search_hits[0].track.path), "%s", ext_uri);
+        rs->search_hits[0].track.effective_rating = -1;
+
+        rs->history_rows = (mzt_history_row *)calloc(1U, sizeof(mzt_history_row));
+        rs->history_count = 1U; rs->history_cap = 1U;
+        snprintf(rs->history_rows[0].track.path, sizeof(rs->history_rows[0].track.path), "%s", ext_uri);
+        rs->history_rows[0].track.effective_rating = -1;
+
+        rs->ext_items = (mzt_ext_item *)calloc(1U, sizeof(mzt_ext_item));
+        rs->ext_item_count = 1U; rs->ext_item_cap = 1U;
+        snprintf(rs->ext_items[0].delivering_key, sizeof(rs->ext_items[0].delivering_key), "item-77");
+        rs->ext_items[0].rating = -1;
+
+        mzt_ipc_apply_track_rating(r_ipc, ext_uri, NULL, NULL, 80);
+        bool all_80 = (rs->current_rating == 80) &&
+                      (rs->queue_items[0].effective_rating == 80 && rs->queue_items[0].has_user_rating) &&
+                      (rs->lib_tracks[0].effective_rating == 80 && rs->lib_tracks[0].has_user_rating) &&
+                      (rs->playlist_tracks[0].track.effective_rating == 80) &&
+                      (rs->search_hits[0].track.effective_rating == 80) &&
+                      (rs->history_rows[0].track.effective_rating == 80) &&
+                      (rs->ext_items[0].rating == 80);
+
+        /* Library domain delta updates every cached view to 60 */
+        const char *lib_ev = "{\"type\":\"delta\",\"domain\":\"library\",\"changed_keys\":[\"rating\"],"
+                             "\"path\":\"muzaiten-ext:ext.demo/item-77\",\"effective_rating\":60}";
+        bool ev_ok = mzt_ipc_ingest_json_line(r_ipc, lib_ev) &&
+                     rs->current_rating == 60 &&
+                     rs->queue_items[0].effective_rating == 60 &&
+                     rs->lib_tracks[0].effective_rating == 60 &&
+                     rs->ext_items[0].rating == 60;
+
+        /* Status delta with effective_rating: null clears current_rating to -1 even without track_changed */
+        const char *st_ev = "{\"type\":\"delta\",\"domain\":\"playback\",\"status\":{"
+                            "\"playback_status\":\"Playing\",\"track\":{"
+                            "\"title\":\"Stream\",\"path\":\"muzaiten-ext:ext.demo/item-77\","
+                            "\"effective_rating\":null}}}";
+        bool null_ok = mzt_ipc_ingest_json_line(r_ipc, st_ev) && (rs->current_rating == -1);
+
+        mzt_ipc_destroy(r_ipc);
+        if (!all_80 || !ev_ok || !null_ok) {
+            fprintf(stderr, "smoke-layout: rating sync / null clear check failed (all80=%d ev=%d null=%d)\n",
+                    all_80 ? 1 : 0, ev_ok ? 1 : 0, null_ok ? 1 : 0);
+            return false;
+        }
     }
 
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"

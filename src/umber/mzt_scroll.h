@@ -45,6 +45,7 @@ typedef struct mzt_sb_rect {
 typedef struct mzt_overlay_scrollbar {
     bool hovered;
     bool dragging;
+    float drag_start_x;
     float drag_start_y;
     double drag_start_val;
     float drag_track;
@@ -88,5 +89,17 @@ bool mzt_overlay_sb_mouse_move(mzt_overlay_scrollbar *sb, mzt_smooth_scroller *s
                                double *io_pos, float mx, float my, bool left_held,
                                bool *out_redraw);
 bool mzt_overlay_sb_mouse_up(mzt_overlay_scrollbar *sb);
+
+/* Horizontal OverlayScrollBar geometry and interaction helpers (identical metrics/behavior). */
+bool mzt_overlay_sb_h_handle_rect(mzt_sb_rect vp, double scroll_x,
+                                  double max_scroll, double page_w,
+                                  mzt_sb_rect *out_handle);
+bool mzt_overlay_sb_h_in_ghost_zone(mzt_sb_rect vp, double max_scroll, float mx, float my);
+bool mzt_overlay_sb_h_mouse_down(mzt_overlay_scrollbar *sb, mzt_smooth_scroller *sc,
+                                 double *io_pos, float mx, float my);
+bool mzt_overlay_sb_h_mouse_move(mzt_overlay_scrollbar *sb, mzt_smooth_scroller *sc,
+                                 double *io_pos, float mx, float my, bool left_held,
+                                 bool *out_redraw);
+bool mzt_overlay_sb_h_mouse_up(mzt_overlay_scrollbar *sb);
 
 #endif

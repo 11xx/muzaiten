@@ -88,6 +88,11 @@ typedef struct mzt_cover_entry {
     uint8_t avg_g;
     uint8_t avg_b;
     uint64_t last_used;
+    int64_t file_mtime_sec;
+    int64_t file_mtime_nsec;
+    int64_t file_size;
+    bool has_file_stat;
+    bool stale;
     bool occupied;
 } mzt_cover_entry;
 
@@ -107,6 +112,10 @@ typedef struct mzt_icon_decode_result {
     uint8_t avg_r;
     uint8_t avg_g;
     uint8_t avg_b;
+    int64_t file_mtime_sec;
+    int64_t file_mtime_nsec;
+    int64_t file_size;
+    bool has_file_stat;
     bool ok;
     bool is_sidecar;
     uint64_t generation;
