@@ -80,6 +80,11 @@ typedef struct mzt_tag_kv {
 
 typedef struct mzt_track_details {
     bool loaded;
+    char origin[32];
+    char provider[128];
+    char service[64];
+    char error_code[64];
+    char error_message[256];
     char path[512];
     mzt_track track;
     char composer[192];
@@ -612,6 +617,7 @@ typedef struct mzt_ipc_state {
     /* Persistent notice/error queue (preserved across subsequent unrelated ok:true replies) */
     uint64_t notice_seq;
     char notice_text[256];
+    char notice_code[64];
     bool notice_is_error;
     bool notice_is_warning;
     int notice_timeout_ms;

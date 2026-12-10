@@ -1070,7 +1070,9 @@ static bool ext_play_loaded_tracks_from(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_
     size_t count = 0U;
     int start_idx = 0;
     bool found_start = false;
-    if (ui->ext_vis_order_count > 0 && st->ext_in_detail && !st->ext_detail_has_shelves) {
+    if (ui->ext_vis_order_count > 0 &&
+        ((st->ext_in_detail && !st->ext_detail_has_shelves) ||
+         (!st->ext_in_detail && strcasecmp(st->ext_destination, "liked") == 0))) {
         for (int i = 0; i < ui->ext_vis_order_count; ++i) {
             int ri = ui->ext_vis_order[i];
             if (ri < 0 || (size_t)ri >= st->ext_item_count) continue;

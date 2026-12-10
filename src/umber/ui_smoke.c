@@ -4015,6 +4015,50 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         fprintf(stderr, "smoke-layout: slice-b Qt fast-path play failed (%s)\n", wire_buf);
                         sb_ok = false;
                     }
+                    /* Multi-page detail continuation: page 2 items must preserve offset row_index & update serial */
+                    (void)mzt_ipc_ext_catalogue_detail_ex(sb_ipc, "mock", "playlist", "root-mus7", "playlist", "cur-2");
+                    (void)smoke_peer_drain(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                    (void)smoke_peer_send_and_poll(pfd, sb_ipc,
+                        "{\"ok\":true,\"route_id\":\"route-sliceb-1\",\"serial\":25,\"detail_dynamic\":true,"
+                        "\"has_more\":true,\"next_cursor\":\"cur-3\",\"total_count\":20,"
+                        "\"items\":["
+                        "{\"kind\":\"track\",\"title\":\"Track 13\",\"artist\":\"Band A\",\"playable\":\"playable\",\"deliverable\":true,"
+                        "\"source\":{\"service\":\"mock\",\"item\":\"track\",\"key\":\"trk-12\"}},"
+                        "{\"kind\":\"track\",\"title\":\"Track 14\",\"artist\":\"Band B\",\"playable\":\"playable\",\"deliverable\":true,"
+                        "\"source\":{\"service\":\"mock\",\"item\":\"track\",\"key\":\"trk-13\"}}]}");
+                    bool page2_ok = (sbst->ext_item_count == 14U) &&
+                                    (sbst->ext_detail_serial == 25ULL) &&
+                                    (sbst->ext_items[0].row_index == 0) &&
+                                    (sbst->ext_items[0].item_serial == 25ULL) &&
+                                    (sbst->ext_items[12].row_index == 12) &&
+                                    (sbst->ext_items[13].row_index == 13) &&
+                                    (sbst->ext_action_count > 0U && sbst->ext_actions[0].serial == 25ULL) &&
+                                    (sbst->ext_section_count == 1U) &&
+                                    (sbst->ext_sections[0].row_count == 14);
+                    if (!page2_ok) {
+                        fprintf(stderr, "smoke-layout: slice-b page-2 detail pagination alignment failed "
+                                "(items=%zu ser=%llu r0=%d s0=%llu r12=%d r13=%d secs=%zu sec_rows=%d)\n",
+                                sbst->ext_item_count, (unsigned long long)sbst->ext_detail_serial,
+                                sbst->ext_items[0].row_index, (unsigned long long)sbst->ext_items[0].item_serial,
+                                sbst->ext_item_count > 12U ? sbst->ext_items[12].row_index : -1,
+                                sbst->ext_item_count > 13U ? sbst->ext_items[13].row_index : -1,
+                                sbst->ext_section_count,
+                                sbst->ext_section_count > 0U ? sbst->ext_sections[0].row_count : -1);
+                        sb_ok = false;
+                    }
+                    if (sb_ok) {
+                        (void)mzt_ui_build_frame(ui, width, height, sbst, rnd, &uf);
+                        (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                        send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT,
+                                          primary_b.x + primary_b.width * 0.5f, primary_b.y + primary_b.height * 0.5f, 1U);
+                        (void)smoke_peer_drain_and_ack(pfd, sb_ipc, wire_buf, sizeof(wire_buf));
+                        bool page2_play_ok = (strstr(wire_buf, "\"serial\":25") != NULL) &&
+                                             (strstr(wire_buf, ",12,13]") != NULL);
+                        if (!page2_play_ok) {
+                            fprintf(stderr, "smoke-layout: slice-b page-2 play wire failed (%s)\n", wire_buf);
+                            sb_ok = false;
+                        }
+                    }
                 }
 
                 /* Pin #3b: Overflow menu has renamed "Add to queue", "Global action", "Go to album", "Go to artist", "Refresh";

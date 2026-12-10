@@ -372,6 +372,7 @@ public:
         std::optional<quint64> processGeneration;
         quint64 openingSerial = 0;
         quint64 pageSerial = 0, detailSerial = 0;
+        quint64 pendingPageSerial = 0, pendingDetailSerial = 0;
         std::optional<Checked> page, detail;
     };
     struct PlaybackArtwork {
@@ -3251,8 +3252,13 @@ public:
             && !std::get<Browse>(query).cursor.isNull()
             && std::get<Browse>(query).destination == u"liked"_s;
         if (!detail) closeCatalogueDetail(route);
-        (detail ? route.detailSerial : route.pageSerial) = serial;
-        if (!detailContinuation && !browseAppend) (detail ? route.detail : route.page).reset();
+        const bool appendInPlace = (detailContinuation && route.detail.has_value())
+            || (browseAppend && route.page.has_value());
+        (detail ? route.pendingDetailSerial : route.pendingPageSerial) = serial;
+        if (!appendInPlace) {
+            (detail ? route.detailSerial : route.pageSerial) = serial;
+            (detail ? route.detail : route.page).reset();
+        }
         if (const auto *browse = std::get_if<Browse>(&query); browse && browse->destination != route.destination) {
             abandonCatalogue(&route.pageOwner, u"stale_navigation"_s);
             emit q->catalogueUpdated({key, serial, catalogueFailure(0, u"invalid_catalogue_request"_s)});
@@ -3262,7 +3268,8 @@ public:
                          route.session->connection, std::move(query), [this, key, serial, detail, detailContinuation, browseAppend](auto reply) {
             const auto active = catalogueRoutes.value(key);
             if (active && reply.ok() && active->session == reply.value->session
-                && (detail ? active->detailSerial : active->pageSerial) == serial) {
+                && (detail ? active->pendingDetailSerial : active->pendingPageSerial) == serial) {
+                (detail ? active->detailSerial : active->pageSerial) = serial;
                 if (detail && detailContinuation && active->detail) {
                     active->detail->request = reply.request;
                     for (const auto &child : reply.value->detailItems) {
@@ -3291,6 +3298,7 @@ public:
     void closeCatalogueDetail(CatalogueRoute &route)
     {
         route.detailSerial = 0;
+        route.pendingDetailSerial = 0;
         route.detail.reset();
         abandonCatalogue(&route.detailOwner, u"canceled"_s);
     }

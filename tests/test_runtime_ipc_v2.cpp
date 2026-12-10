@@ -771,6 +771,8 @@ private slots:
     void uncachedExtensionArtworkResolve();
     void slice5DialogsAndScrobblers();
     void uiLegacySettingsExportReadOnly();
+    void multiPageExtensionDetailDirectActions();
+    void typedTrackDetailsAndErrors();
 };
 
 void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
@@ -3969,6 +3971,412 @@ void RuntimeIpcV2Test::uiLegacySettingsExportReadOnly()
              QStringLiteral("[\"artists\",\"albums\",\"tracks\",\"queue\"]"));
     QCOMPARE(verifyState.setting(QStringLiteral("navigation.keyBindingOverrides")),
              QStringLiteral("{\"open_history\":[\"6\"]}"));
+}
+
+void RuntimeIpcV2Test::multiPageExtensionDetailDirectActions()
+{
+    RuntimeFixture fx;
+    QVERIFY2(fx.seed(), "Failed to seed isolated synthetic profile");
+
+    const QString extId = QStringLiteral("fixture.ipc.detailpage");
+    const QDir manifestDir(QDir(fx.stateRoot).filePath(QStringLiteral("data/extensions")));
+    QVERIFY(QDir().mkpath(manifestDir.path()));
+    const QString helperPath = QDir(fx.tempDir.path()).filePath(QStringLiteral("ipc_detail_page_helper.py"));
+    {
+        QFile py(helperPath);
+        QVERIFY(py.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray script = R"PY(#!/usr/bin/python3
+import json, sys
+
+def send(kind, **body):
+    print(json.dumps(dict(v=1, type=kind, **body)), flush=True)
+
+context = {}
+next_id = 0
+pending = {}
+
+def req(tag, method, params):
+    global next_id
+    next_id += 1
+    pending[next_id] = tag
+    send("request", id=next_id, method=method, params=params, deadline_ms=4000)
+
+def reply(rid, **result):
+    send("reply", id=rid, result=result)
+
+def make_track(key, title, artist, dur_ms):
+    return {
+        "ref": {"service": "musvc", "item": "recording", "key": key},
+        "subject_kind": "recording",
+        "scope": "public",
+        "fields": {"title": title, "duration_ms": dur_ms},
+        "credits": [{"name": artist, "artist": {"service": "musvc", "item": "artist", "key": f"art-{key}"}}],
+        "listing": {"service": "musvc", "item": "recording", "key": key, "scope": "public", "playable": True},
+    }
+
+ROOT_ITEM = {
+    "ref": {"service": "musvc", "item": "playlist", "key": "pl-mus7"},
+    "subject_kind": "playlist",
+    "scope": "public",
+    "fields": {"title": "mus.7"},
+}
+
+PAGE1_TRACKS = [
+    make_track("trk-p1-0", "Page 1 Track A", "Artist One", 181000),
+    make_track("trk-p1-1", "Page 1 Track B", "Artist One", 192000),
+    make_track("trk-p1-2", "Page 1 Track C", "Artist One", 203000),
+]
+
+PAGE2_TRACKS = [
+    make_track("trk-p2-0", "Page 2 Track D", "Artist Two", 214000),
+    make_track("trk-p2-1", "Page 2 Track E", "Artist Two", 225000),
+    make_track("trk-p2-2", "Page 2 Track F", "Artist Two", 236000),
+]
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind = msg["type"]
+    method = msg.get("method")
+    if kind == "hello":
+        send("hello", protocol_version=1,
+             extension={"id": "fixture.ipc.detailpage", "version": "1.0.0"},
+             capabilities=msg["granted"])
+        req("connect", "connections.open", {"account": "acct-detail", "name": "Detail Page Fixture"})
+    elif kind == "reply":
+        tag = pending.pop(msg["id"], None)
+        data = msg.get("result", {})
+        if tag == "connect" and "connection" in data:
+            context = {"connection": data["connection"], "generation": data["generation"]}
+            for cap in ("catalogue", "media.resolve"):
+                send("notify", name="status", data=dict(context, capability=cap, state="ready"))
+    elif kind == "request":
+        params = msg.get("params") or {}
+        if method == "catalogue.page":
+            reply(msg["id"], **context, items=[ROOT_ITEM], next=None, total_count=1)
+        elif method == "catalogue.detail":
+            cursor = params.get("cursor")
+            if not cursor:
+                reply(msg["id"], **context, item=ROOT_ITEM, items=PAGE1_TRACKS, next="detail-page-2", total_count=6)
+            elif cursor == "detail-page-2":
+                reply(msg["id"], **context, item=ROOT_ITEM, items=PAGE2_TRACKS, next=None, total_count=6)
+            else:
+                send("reply", id=msg["id"], error=dict(context, code="stale_cursor"))
+        elif method == "shutdown":
+            reply(msg["id"])
+            break
+        else:
+            send("reply", id=msg["id"], error=dict(context, code="unsupported"))
+)PY";
+        QCOMPARE(py.write(script), script.size());
+        py.close();
+        QVERIFY(QFile::setPermissions(helperPath, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+    }
+    {
+        const QJsonObject manifest{
+            {QStringLiteral("manifest_version"), 1},
+            {QStringLiteral("id"), extId},
+            {QStringLiteral("name"), QStringLiteral("Fixture Multi-Page Detail")},
+            {QStringLiteral("version"), QStringLiteral("1.0.0")},
+            {QStringLiteral("executable"), helperPath},
+            {QStringLiteral("protocol_versions"), QJsonArray{1}},
+            {QStringLiteral("capabilities"), QJsonArray{
+                QStringLiteral("connections"),
+                QStringLiteral("catalogue"),
+                QStringLiteral("media.resolve"),
+            }},
+            {QStringLiteral("services"), QJsonArray{QStringLiteral("musvc")}},
+            {QStringLiteral("service_items"), QJsonObject{
+                {QStringLiteral("playlist"), QJsonObject{
+                    {QStringLiteral("service"), QStringLiteral("musvc")},
+                    {QStringLiteral("item"), QStringLiteral("playlist")},
+                }},
+                {QStringLiteral("recording"), QJsonObject{
+                    {QStringLiteral("service"), QStringLiteral("musvc")},
+                    {QStringLiteral("item"), QStringLiteral("recording")},
+                    {QStringLiteral("playable"), true},
+                }},
+            }},
+            {QStringLiteral("destinations"), QJsonArray{QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("home")},
+                {QStringLiteral("label"), QStringLiteral("Home")},
+            }}},
+        };
+        QFile mf(manifestDir.filePath(extId + QStringLiteral(".extension.json")));
+        QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray bytes = QJsonDocument(manifest).toJson();
+        QCOMPARE(mf.write(bytes), bytes.size());
+    }
+
+    QVERIFY2(fx.start(), "Failed to start isolated muzaiten-runtime");
+
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(admin.request(QStringLiteral("hello"), {
+        {QStringLiteral("client_id"), QStringLiteral("detail-page-admin")},
+        {QStringLiteral("access_tier"), QStringLiteral("admin")},
+    }).value(QStringLiteral("ok")).toBool());
+
+    QVERIFY(QTest::qWaitFor([&] {
+        return admin.request(QStringLiteral("extensions-status")).value(QStringLiteral("storage_ready")).toBool();
+    }, 10000));
+    QVERIFY2(admin.request(QStringLiteral("extensions-enable"), {{QStringLiteral("id"), extId}})
+                 .value(QStringLiteral("ok")).toBool(), "extensions-enable failed");
+    QVERIFY2(admin.request(QStringLiteral("extensions-connect"), {{QStringLiteral("id"), extId}})
+                 .value(QStringLiteral("ok")).toBool(), "extensions-connect failed");
+    QVERIFY2(QTest::qWaitFor([&] {
+        const QJsonObject st = admin.request(QStringLiteral("extensions-status"), {{QStringLiteral("id"), extId}});
+        const QJsonArray exts = st.value(QStringLiteral("extensions")).toArray();
+        return !exts.isEmpty() && exts.first().toObject().value(QStringLiteral("state")).toString() == QLatin1String("ready");
+    }, 10000), "Fixture detail-page extension did not reach ready state");
+
+    const QJsonObject openRep = admin.request(QStringLiteral("extension-catalogue-open"), {
+        {QStringLiteral("extension_id"), extId},
+        {QStringLiteral("destination"), QStringLiteral("home")},
+    });
+    QVERIFY2(openRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(openRep).toJson(QJsonDocument::Compact)));
+    const QString routeId = openRep.value(QStringLiteral("route_id")).toString();
+    QVERIFY(!routeId.isEmpty());
+
+    const QJsonObject browseRep = admin.request(QStringLiteral("extension-catalogue-browse"), {
+        {QStringLiteral("route_id"), routeId},
+        {QStringLiteral("destination"), QStringLiteral("home")},
+    });
+    QVERIFY2(browseRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(browseRep).toJson(QJsonDocument::Compact)));
+
+    // Load detail page 1 (rows 0..2).
+    const QJsonObject detPage1 = admin.request(QStringLiteral("extension-catalogue-detail"), {
+        {QStringLiteral("route_id"), routeId},
+        {QStringLiteral("service"), QStringLiteral("musvc")},
+        {QStringLiteral("item"), QStringLiteral("playlist")},
+        {QStringLiteral("key"), QStringLiteral("pl-mus7")},
+        {QStringLiteral("kind"), QStringLiteral("playlist")},
+    });
+    QVERIFY2(detPage1.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(detPage1).toJson(QJsonDocument::Compact)));
+    QCOMPARE(detPage1.value(QStringLiteral("items")).toArray().size(), 3);
+    const QString nextCursor = detPage1.value(QStringLiteral("next_cursor")).toString();
+    QVERIFY(!nextCursor.isEmpty());
+    const qint64 serial1 = detPage1.value(QStringLiteral("serial")).toInteger(0);
+    QVERIFY(serial1 > 0);
+
+    // Load detail page 2 via cursor (rows 3..5).
+    const QJsonObject detPage2 = admin.request(QStringLiteral("extension-catalogue-detail"), {
+        {QStringLiteral("route_id"), routeId},
+        {QStringLiteral("service"), QStringLiteral("musvc")},
+        {QStringLiteral("item"), QStringLiteral("playlist")},
+        {QStringLiteral("key"), QStringLiteral("pl-mus7")},
+        {QStringLiteral("kind"), QStringLiteral("playlist")},
+        {QStringLiteral("cursor"), nextCursor},
+    });
+    QVERIFY2(detPage2.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(detPage2).toJson(QJsonDocument::Compact)));
+    QCOMPARE(detPage2.value(QStringLiteral("items")).toArray().size(), 3);
+    const qint64 serial2 = detPage2.value(QStringLiteral("serial")).toInteger(0);
+    QVERIFY(serial2 > serial1);
+
+    // 1. play_now on row 0 (from page 1) after page 2 has loaded.
+    const QJsonObject playRow0 = admin.request(QStringLiteral("extension-catalogue-direct-action"), {
+        {QStringLiteral("route_id"), routeId},
+        {QStringLiteral("action"), QStringLiteral("play_now")},
+        {QStringLiteral("detail"), true},
+        {QStringLiteral("serial"), serial2},
+        {QStringLiteral("rows"), QJsonArray{0}},
+        {QStringLiteral("start_index"), 0},
+    });
+    QVERIFY2(playRow0.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(playRow0).toJson(QJsonDocument::Compact)));
+    const QJsonObject qAfter0 = admin.request(QStringLiteral("queue"));
+    QVERIFY(qAfter0.value(QStringLiteral("ok")).toBool());
+    const QJsonArray qItems0 = qAfter0.value(QStringLiteral("tracks")).toArray();
+    QCOMPARE(qItems0.size(), 1);
+    QCOMPARE(qItems0.at(0).toObject().value(QStringLiteral("path")).toString(),
+             QStringLiteral("muzaiten-ext:%1/trk-p1-0").arg(extId));
+
+    // 2. play_now on row 4 (from page 2).
+    const QJsonObject playRow4 = admin.request(QStringLiteral("extension-catalogue-direct-action"), {
+        {QStringLiteral("route_id"), routeId},
+        {QStringLiteral("action"), QStringLiteral("play_now")},
+        {QStringLiteral("detail"), true},
+        {QStringLiteral("serial"), serial2},
+        {QStringLiteral("rows"), QJsonArray{4}},
+        {QStringLiteral("start_index"), 0},
+    });
+    QVERIFY2(playRow4.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(playRow4).toJson(QJsonDocument::Compact)));
+    const QJsonObject qAfter4 = admin.request(QStringLiteral("queue"));
+    QVERIFY(qAfter4.value(QStringLiteral("ok")).toBool());
+    const QJsonArray qItems4 = qAfter4.value(QStringLiteral("tracks")).toArray();
+    QCOMPARE(qItems4.size(), 1);
+    QCOMPARE(qItems4.at(0).toObject().value(QStringLiteral("path")).toString(),
+             QStringLiteral("muzaiten-ext:%1/trk-p2-1").arg(extId));
+
+    // 3. play_now on multi-row selection spanning both page 1 and page 2 (including out-of-order / sorted rows).
+    const QJsonObject playSpan = admin.request(QStringLiteral("extension-catalogue-direct-action"), {
+        {QStringLiteral("route_id"), routeId},
+        {QStringLiteral("action"), QStringLiteral("play_now")},
+        {QStringLiteral("detail"), true},
+        {QStringLiteral("serial"), serial2},
+        {QStringLiteral("rows"), QJsonArray{5, 1, 3, 0}},
+        {QStringLiteral("start_index"), 2},
+    });
+    QVERIFY2(playSpan.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(playSpan).toJson(QJsonDocument::Compact)));
+    const QJsonObject qAfterSpan = admin.request(QStringLiteral("queue"));
+    QVERIFY(qAfterSpan.value(QStringLiteral("ok")).toBool());
+    const QJsonArray qItemsSpan = qAfterSpan.value(QStringLiteral("tracks")).toArray();
+    QCOMPARE(qItemsSpan.size(), 4);
+    QCOMPARE(qItemsSpan.at(0).toObject().value(QStringLiteral("path")).toString(),
+             QStringLiteral("muzaiten-ext:%1/trk-p2-2").arg(extId));
+    QCOMPARE(qItemsSpan.at(1).toObject().value(QStringLiteral("path")).toString(),
+             QStringLiteral("muzaiten-ext:%1/trk-p1-1").arg(extId));
+    QCOMPARE(qItemsSpan.at(2).toObject().value(QStringLiteral("path")).toString(),
+             QStringLiteral("muzaiten-ext:%1/trk-p2-0").arg(extId));
+    QCOMPARE(qItemsSpan.at(3).toObject().value(QStringLiteral("path")).toString(),
+             QStringLiteral("muzaiten-ext:%1/trk-p1-0").arg(extId));
+    QCOMPARE(qAfterSpan.value(QStringLiteral("index")).toInt(), 2);
+
+    // Verify extension track details resolve cleanly from active queue without SQLite hit.
+    const QJsonObject extDet = admin.request(QStringLiteral("library-track-details"), {
+        {QStringLiteral("path"), QStringLiteral("muzaiten-ext:%1/trk-p2-0").arg(extId)},
+    });
+    QVERIFY2(extDet.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(extDet).toJson(QJsonDocument::Compact)));
+    QCOMPARE(extDet.value(QStringLiteral("origin")).toString(), QStringLiteral("extension"));
+    QCOMPARE(extDet.value(QStringLiteral("title")).toString(), QStringLiteral("Page 2 Track D"));
+    QCOMPARE(extDet.value(QStringLiteral("extension")).toObject().value(QStringLiteral("provider")).toString(),
+             QStringLiteral("Fixture Multi-Page Detail"));
+
+    const QJsonObject shutdownRep = admin.request(QStringLiteral("runtime-shutdown"), {{QStringLiteral("wait"), true}});
+    QVERIFY(shutdownRep.value(QStringLiteral("ok")).toBool());
+    QVERIFY(shutdownRep.value(QStringLiteral("clean")).toBool());
+}
+
+void RuntimeIpcV2Test::typedTrackDetailsAndErrors()
+{
+    RuntimeFixture fx;
+    QVERIFY2(fx.seed(), "Failed to seed isolated synthetic profile");
+    QVERIFY2(fx.start(), "Failed to start isolated muzaiten-runtime");
+
+    JsonIpcClient admin;
+    QVERIFY(admin.connectTo(fx.socketPath));
+    QVERIFY(admin.request(QStringLiteral("hello"), {
+        {QStringLiteral("client_id"), QStringLiteral("typed-details-test")},
+        {QStringLiteral("access_tier"), QStringLiteral("admin")},
+    }).value(QStringLiteral("ok")).toBool());
+
+    // 1. Indexed library track -> ok: true, origin == "library".
+    const QJsonObject libDet = admin.request(QStringLiteral("library-track-details"), {
+        {QStringLiteral("path"), fx.track1Path},
+    });
+    QVERIFY2(libDet.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(libDet).toJson(QJsonDocument::Compact)));
+    QCOMPARE(libDet.value(QStringLiteral("found")).toBool(), true);
+    QCOMPARE(libDet.value(QStringLiteral("origin")).toString(), QStringLiteral("library"));
+    QCOMPARE(libDet.value(QStringLiteral("audio")).toObject().value(QStringLiteral("sample_rate_hz")).toInt(), 44100);
+    QVERIFY(libDet.value(QStringLiteral("genres")).toArray().contains(QStringLiteral("Ambient")));
+
+    // Create a separate directory outside library scan roots for ad-hoc & OS-error checks.
+    QTemporaryDir externalDir;
+    QVERIFY(externalDir.isValid());
+
+    // 2. Ad-hoc readable local WAV file outside scan roots -> ok: true, origin == "adhoc_local".
+    const QString adhocWav = QDir(externalDir.path()).filePath(QStringLiteral("outside_sample.wav"));
+    QVERIFY(writeSilentWav(adhocWav, 1500));
+    const qint64 expectedWavSize = QFileInfo(adhocWav).size();
+    QVERIFY(expectedWavSize > 44);
+
+    const QJsonObject adhocDet = admin.request(QStringLiteral("library-track-details"), {
+        {QStringLiteral("path"), adhocWav},
+    });
+    QVERIFY2(adhocDet.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(adhocDet).toJson(QJsonDocument::Compact)));
+    QCOMPARE(adhocDet.value(QStringLiteral("found")).toBool(), true);
+    QCOMPARE(adhocDet.value(QStringLiteral("origin")).toString(), QStringLiteral("adhoc_local"));
+    QCOMPARE(adhocDet.value(QStringLiteral("file_size")).toInteger(), expectedWavSize);
+    QCOMPARE(adhocDet.value(QStringLiteral("codec")).toString(), QStringLiteral("wav"));
+    QVERIFY(adhocDet.value(QStringLiteral("duration_ms")).toInteger() >= 1400);
+    QCOMPARE(adhocDet.value(QStringLiteral("audio")).toObject().value(QStringLiteral("sample_rate_hz")).toInt(), 8000);
+    QCOMPARE(adhocDet.value(QStringLiteral("audio")).toObject().value(QStringLiteral("channels")).toInt(), 1);
+    QCOMPARE(adhocDet.value(QStringLiteral("audio")).toObject().value(QStringLiteral("bit_depth")).toInt(), 16);
+
+    // 3a. Missing local file -> ok: false, code == "file_missing".
+    const QString missingPath = QDir(externalDir.path()).filePath(QStringLiteral("vanished_track.flac"));
+    const QJsonObject missingDet = admin.request(QStringLiteral("library-track-details"), {
+        {QStringLiteral("path"), missingPath},
+    });
+    QCOMPARE(missingDet.value(QStringLiteral("ok")).toBool(), false);
+    QCOMPARE(missingDet.value(QStringLiteral("code")).toString(), QStringLiteral("file_missing"));
+    QVERIFY(missingDet.value(QStringLiteral("error")).toString().contains(QStringLiteral("vanished_track.flac")));
+
+    // 3b. Unreadable local file (chmod 000) -> ok: false, code == "permission_denied" (restored in cleanup).
+    const QString lockedPath = QDir(externalDir.path()).filePath(QStringLiteral("locked_track.wav"));
+    QVERIFY(writeSilentWav(lockedPath, 500));
+    const QByteArray lockedNative = QFile::encodeName(lockedPath);
+    QCOMPARE(::chmod(lockedNative.constData(), 0000), 0);
+    const auto restorePerms = qScopeGuard([lockedNative] {
+        ::chmod(lockedNative.constData(), 0600);
+    });
+    const QJsonObject lockedDet = admin.request(QStringLiteral("library-track-details"), {
+        {QStringLiteral("path"), lockedPath},
+    });
+    QCOMPARE(lockedDet.value(QStringLiteral("ok")).toBool(), false);
+    QCOMPARE(lockedDet.value(QStringLiteral("code")).toString(), QStringLiteral("permission_denied"));
+    QVERIFY(lockedDet.value(QStringLiteral("error")).toString().contains(QStringLiteral("locked_track.wav")));
+
+    // 3c. Corrupt / non-audio local file -> ok: false, code == "unreadable_audio".
+    const QString corruptPath = QDir(externalDir.path()).filePath(QStringLiteral("corrupt_audio.wav"));
+    {
+        QFile cf(corruptPath);
+        QVERIFY(cf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(cf.write("not valid audio bytes"), qint64{21});
+    }
+    const QJsonObject corruptDet = admin.request(QStringLiteral("library-track-details"), {
+        {QStringLiteral("path"), corruptPath},
+    });
+    QCOMPARE(corruptDet.value(QStringLiteral("ok")).toBool(), false);
+    QCOMPARE(corruptDet.value(QStringLiteral("code")).toString(), QStringLiteral("unreadable_audio"));
+    QVERIFY(corruptDet.value(QStringLiteral("error")).toString().contains(QStringLiteral("Cannot read audio metadata")));
+
+    // 4. Extension track in active queue -> ok: true, origin == "extension".
+    const QString extUri = QStringLiteral("muzaiten-ext:mock.stream/ext-track-42");
+    const QJsonObject appRep = admin.request(QStringLiteral("queue-append"), {
+        {QStringLiteral("tracks"), QJsonArray{QJsonObject{
+            {QStringLiteral("path"), extUri},
+            {QStringLiteral("title"), QStringLiteral("Cloud Nocturne")},
+            {QStringLiteral("artist"), QStringLiteral("Sky Ensemble")},
+            {QStringLiteral("album"), QStringLiteral("Stratosphere")},
+            {QStringLiteral("duration_ms"), 245000},
+        }}},
+    });
+    QVERIFY2(appRep.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(appRep).toJson(QJsonDocument::Compact)));
+
+    const QJsonObject extDet = admin.request(QStringLiteral("library-track-details"), {
+        {QStringLiteral("path"), extUri},
+    });
+    QVERIFY2(extDet.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QJsonDocument(extDet).toJson(QJsonDocument::Compact)));
+    QCOMPARE(extDet.value(QStringLiteral("found")).toBool(), true);
+    QCOMPARE(extDet.value(QStringLiteral("origin")).toString(), QStringLiteral("extension"));
+    QCOMPARE(extDet.value(QStringLiteral("title")).toString(), QStringLiteral("Cloud Nocturne"));
+    QCOMPARE(extDet.value(QStringLiteral("artist")).toString(), QStringLiteral("Sky Ensemble"));
+    QCOMPARE(extDet.value(QStringLiteral("album")).toString(), QStringLiteral("Stratosphere"));
+    QCOMPARE(extDet.value(QStringLiteral("duration_ms")).toInteger(), qint64{245000});
+    QCOMPARE(extDet.value(QStringLiteral("extension")).toObject().value(QStringLiteral("extension_id")).toString(),
+             QStringLiteral("mock.stream"));
+
+    // Extension URI absent from active queue -> ok: false, code == "track_unavailable".
+    const QJsonObject missingExtDet = admin.request(QStringLiteral("library-track-details"), {
+        {QStringLiteral("path"), QStringLiteral("muzaiten-ext:mock.stream/does-not-exist")},
+    });
+    QCOMPARE(missingExtDet.value(QStringLiteral("ok")).toBool(), false);
+    QCOMPARE(missingExtDet.value(QStringLiteral("code")).toString(), QStringLiteral("track_unavailable"));
+
+    const QJsonObject shutdownRep = admin.request(QStringLiteral("runtime-shutdown"), {{QStringLiteral("wait"), true}});
+    QVERIFY(shutdownRep.value(QStringLiteral("ok")).toBool());
+    QVERIFY(shutdownRep.value(QStringLiteral("clean")).toBool());
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)

@@ -60,6 +60,7 @@
 #include "scanner/ArtworkCodec.h"
 #include "scanner/ArtworkSizing.h"
 #include "scanner/LibraryScanner.h"
+#include "scanner/TagReader.h"
 #include "scrobble/LastFmScrobbler.h"
 #include "scrobble/ListenBrainzHub.h"
 #include "scrobble/ListenBrainzUrl.h"
@@ -93,14 +94,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <utility>
 
 #ifdef Q_OS_UNIX
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -3032,42 +3037,19 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
                          QStringLiteral("invalid-request"));
     }
 
-    Track resolved;
-    if (!recordingArg.isEmpty()) {
-        const auto tracks = m_core.portableTracks(QStringLiteral("recording"), recordingArg);
-        if (!tracks.isEmpty()) resolved = tracks.front();
-    } else if (!fileArg.isEmpty()) {
-        const auto tracks = m_core.portableTracks(QStringLiteral("file"), fileArg);
-        if (!tracks.isEmpty()) resolved = tracks.front();
-    } else {
-        const auto sources = m_core.radioSources();
-        resolved = m_core.ipcPathTrack(sources, pathArg);
-        if (resolved.path.isEmpty() && m_core.m_database != nullptr) {
-            resolved = m_core.m_database->trackForPath(QDir::cleanPath(pathArg));
-        }
-    }
-    if (resolved.path.isEmpty()) {
-        return makeError(QStringLiteral("Track not found"), QStringLiteral("not-found"));
-    }
-
-    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
-    if (!reply) {
-        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
-        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
-    }
-
     struct DetailBundle {
         Track track;
         MetadataBlob::FullMetadata fullMeta;
         QStringList genres;
+        QString origin = QStringLiteral("library");
+        QJsonObject extensionInfo;
         bool neverRadio = false;
         bool noLearn = false;
         int listenCount = 0;
         qint64 lastPlayedSecs = 0;
     };
 
-    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-    auto sendBundle = [this, sharedReply](DetailBundle bundle) mutable {
+    const auto buildBundleJson = [this](const DetailBundle &bundle) -> QJsonObject {
         QSet<QString> neverSet;
         QSet<QString> noLearnSet;
         if (bundle.neverRadio) neverSet.insert(bundle.track.path);
@@ -3097,7 +3079,7 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
         const double durationSec = static_cast<double>(bundle.track.durationMs) / 1000.0;
         const QString publicPath = TrackJson::publicPath(bundle.track.path);
         const QString titleDisplay = bundle.track.title.isEmpty() && !publicPath.isEmpty()
-            ? bundle.track.filename
+            ? (!bundle.track.filename.isEmpty() ? bundle.track.filename : QFileInfo(publicPath).completeBaseName())
             : bundle.track.title;
 
         QJsonObject trackObj = trackToJson(bundle.track, -1, &ctx);
@@ -3112,62 +3094,394 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
         trackObj.insert(QStringLiteral("date_added"), bundle.track.fileMtime);
         trackObj.insert(QStringLiteral("last_played"), bundle.lastPlayedSecs);
 
-        if (*sharedReply) {
-            (*sharedReply)({
-                {QStringLiteral("found"), true},
-                {QStringLiteral("title"), titleDisplay},
-                {QStringLiteral("artist"), bundle.track.artistName},
-                {QStringLiteral("album"), bundle.track.albumTitle},
-                {QStringLiteral("album_artist"), bundle.track.albumArtistName},
-                {QStringLiteral("composer"), composer},
-                {QStringLiteral("genre"), genreJoined},
-                {QStringLiteral("date"), bundle.track.date},
-                {QStringLiteral("year"), yearVal},
-                {QStringLiteral("track_number"), bundle.track.trackNumber},
-                {QStringLiteral("disc_number"), bundle.track.discNumber},
-                {QStringLiteral("comment"), comment},
-                {QStringLiteral("path"), publicPath},
-                {QStringLiteral("file_size"), bundle.track.fileSize},
+        QJsonObject out{
+            {QStringLiteral("found"), true},
+            {QStringLiteral("origin"), bundle.origin},
+            {QStringLiteral("title"), titleDisplay},
+            {QStringLiteral("artist"), bundle.track.artistName},
+            {QStringLiteral("album"), bundle.track.albumTitle},
+            {QStringLiteral("album_artist"), bundle.track.albumArtistName},
+            {QStringLiteral("composer"), composer},
+            {QStringLiteral("genre"), genreJoined},
+            {QStringLiteral("date"), bundle.track.date},
+            {QStringLiteral("year"), yearVal},
+            {QStringLiteral("track_number"), bundle.track.trackNumber},
+            {QStringLiteral("disc_number"), bundle.track.discNumber},
+            {QStringLiteral("comment"), comment},
+            {QStringLiteral("path"), publicPath},
+            {QStringLiteral("file_size"), bundle.track.fileSize},
+            {QStringLiteral("codec"), codec},
+            {QStringLiteral("bitrate_kbps"), bitrate},
+            {QStringLiteral("sample_rate_hz"), sampleRate},
+            {QStringLiteral("bit_depth"), bitDepth},
+            {QStringLiteral("channels"), channels},
+            {QStringLiteral("duration_sec"), durationSec},
+            {QStringLiteral("duration_ms"), bundle.track.durationMs},
+            {QStringLiteral("play_count"), playCount},
+            {QStringLiteral("date_added"), bundle.track.fileMtime},
+            {QStringLiteral("last_played"), bundle.lastPlayedSecs},
+            {QStringLiteral("track"), trackObj},
+            {QStringLiteral("audio"), QJsonObject{
                 {QStringLiteral("codec"), codec},
-                {QStringLiteral("bitrate_kbps"), bitrate},
                 {QStringLiteral("sample_rate_hz"), sampleRate},
+                {QStringLiteral("bitrate_kbps"), bitrate},
                 {QStringLiteral("bit_depth"), bitDepth},
                 {QStringLiteral("channels"), channels},
-                {QStringLiteral("duration_sec"), durationSec},
                 {QStringLiteral("duration_ms"), bundle.track.durationMs},
-                {QStringLiteral("play_count"), playCount},
-                {QStringLiteral("date_added"), bundle.track.fileMtime},
-                {QStringLiteral("last_played"), bundle.lastPlayedSecs},
-                {QStringLiteral("track"), trackObj},
-                {QStringLiteral("audio"), QJsonObject{
-                    {QStringLiteral("codec"), codec},
-                    {QStringLiteral("sample_rate_hz"), sampleRate},
-                    {QStringLiteral("bitrate_kbps"), bitrate},
-                    {QStringLiteral("bit_depth"), bitDepth},
-                    {QStringLiteral("channels"), channels},
-                    {QStringLiteral("duration_ms"), bundle.track.durationMs},
-                    {QStringLiteral("duration_sec"), durationSec},
-                    {QStringLiteral("file_size"), bundle.track.fileSize},
-                    {QStringLiteral("file_mtime"), bundle.track.fileMtime},
-                }},
-                {QStringLiteral("metadata"), QJsonObject{
-                    {QStringLiteral("tags"), tagsObj},
-                }},
-                {QStringLiteral("genres"), QJsonArray::fromStringList(bundle.genres)},
-                {QStringLiteral("rating"), QJsonObject{
-                    {QStringLiteral("file_rating"), bundle.track.rating0To100},
-                    {QStringLiteral("effective_rating"), bundle.track.effectiveRating0To100},
-                    {QStringLiteral("has_user_rating"), bundle.track.hasUserRating},
-                    {QStringLiteral("user_rating"),
-                     (bundle.track.hasUserRating && bundle.track.effectiveRating0To100 >= 0)
-                         ? bundle.track.effectiveRating0To100 : Rating::unset},
-                }},
-                {QStringLiteral("preference"), trackObj.value(QStringLiteral("preference"))},
-                {QStringLiteral("flags"), QJsonObject{
-                    {QStringLiteral("never_radio"), bundle.neverRadio},
-                    {QStringLiteral("no_learn"), bundle.noLearn},
-                }},
-            });
+                {QStringLiteral("duration_sec"), durationSec},
+                {QStringLiteral("file_size"), bundle.track.fileSize},
+                {QStringLiteral("file_mtime"), bundle.track.fileMtime},
+            }},
+            {QStringLiteral("metadata"), QJsonObject{
+                {QStringLiteral("tags"), tagsObj},
+            }},
+            {QStringLiteral("genres"), QJsonArray::fromStringList(bundle.genres)},
+            {QStringLiteral("rating"), QJsonObject{
+                {QStringLiteral("file_rating"), bundle.track.rating0To100},
+                {QStringLiteral("effective_rating"), bundle.track.effectiveRating0To100},
+                {QStringLiteral("has_user_rating"), bundle.track.hasUserRating},
+                {QStringLiteral("user_rating"),
+                 (bundle.track.hasUserRating && bundle.track.effectiveRating0To100 >= 0)
+                     ? bundle.track.effectiveRating0To100 : Rating::unset},
+            }},
+            {QStringLiteral("preference"), trackObj.value(QStringLiteral("preference"))},
+            {QStringLiteral("flags"), QJsonObject{
+                {QStringLiteral("never_radio"), bundle.neverRadio},
+                {QStringLiteral("no_learn"), bundle.noLearn},
+            }},
+        };
+        if (!bundle.extensionInfo.isEmpty()) {
+            out.insert(QStringLiteral("extension"), bundle.extensionInfo);
+        }
+        return out;
+    };
+
+    const auto findQueueTrack = [this](const QString &needle) -> std::optional<Track> {
+        if (needle.isEmpty() || m_core.m_player == nullptr) return std::nullopt;
+        const bool needleExt = isExtensionMedia(needle);
+        const QString cleanedNeedle = needleExt ? needle : QDir::cleanPath(needle);
+        const QString absNeedle = needleExt ? needle : QFileInfo(needle).absoluteFilePath();
+        const auto matches = [&](const Track &t) {
+            if (t.path.isEmpty()) return false;
+            if (t.path == needle) return true;
+            if (!needleExt && !isExtensionMedia(t.path)) {
+                const QString tc = QDir::cleanPath(t.path);
+                return tc == cleanedNeedle || tc == absNeedle;
+            }
+            return false;
+        };
+        const Track cur = m_core.m_player->currentTrack();
+        if (matches(cur)) return cur;
+        for (const Track &t : m_core.m_player->queue()) {
+            if (matches(t)) return t;
+        }
+        return std::nullopt;
+    };
+
+    const auto buildExtensionReply = [this, &buildBundleJson](const Track &extTrack) -> QJsonObject {
+        DetailBundle bundle;
+        bundle.origin = QStringLiteral("extension");
+        bundle.track = extTrack;
+        QString extId;
+        if (const auto media = MediaRef::fromUri(extTrack.path)) {
+            extId = media->extensionId;
+        } else if (extTrack.extensionListing && !extTrack.extensionListing->ownerExtension.isEmpty()) {
+            extId = extTrack.extensionListing->ownerExtension;
+        }
+        QString service;
+        if (extTrack.extensionListing && !extTrack.extensionListing->service.isEmpty()) {
+            service = extTrack.extensionListing->service;
+        } else {
+            service = extId;
+        }
+        QString provider;
+        if (m_core.m_extensions != nullptr && !extId.isEmpty()) {
+            for (const auto &st : m_core.m_extensions->extensions()) {
+                if (st.id == extId) {
+                    provider = st.name;
+                    break;
+                }
+            }
+        }
+        if (provider.isEmpty()) {
+            provider = !extTrack.sourceAttribution.isEmpty() ? extTrack.sourceAttribution : extId;
+        }
+        QJsonObject extInfo{
+            {QStringLiteral("extension_id"), extId},
+            {QStringLiteral("provider"), provider},
+            {QStringLiteral("service"), service},
+        };
+        if (!extTrack.extensionConnectionId.isEmpty()) {
+            extInfo.insert(QStringLiteral("connection_id"), extTrack.extensionConnectionId);
+        }
+        if (!extTrack.extensionListingId.isEmpty()) {
+            extInfo.insert(QStringLiteral("listing_id"), extTrack.extensionListingId);
+        }
+        if (!extTrack.sourceAttribution.isEmpty()) {
+            extInfo.insert(QStringLiteral("source_attribution"), extTrack.sourceAttribution);
+        }
+        if (!extTrack.isrc.isEmpty()) {
+            extInfo.insert(QStringLiteral("isrc"), extTrack.isrc);
+        }
+        bundle.extensionInfo = std::move(extInfo);
+        bundle.neverRadio = m_core.trackFlag(bundle.track.path, QStringLiteral("never_radio"));
+        bundle.noLearn = m_core.trackFlag(bundle.track.path, QStringLiteral("no_learn"));
+        if (m_core.m_listenHistory != nullptr) {
+            const auto aff = m_core.m_listenHistory->trackAffinities().value(bundle.track.path);
+            bundle.listenCount = std::max(aff.listenCount, aff.playEvents);
+            bundle.lastPlayedSecs = aff.lastPlayedAtSecs;
+        }
+        return buildBundleJson(bundle);
+    };
+
+    Track resolved;
+    bool fromLibrary = false;
+    if (!recordingArg.isEmpty()) {
+        const auto tracks = m_core.portableTracks(QStringLiteral("recording"), recordingArg);
+        if (!tracks.isEmpty()) {
+            resolved = tracks.front();
+            fromLibrary = true;
+        } else {
+            return makeError(QStringLiteral("Track not found"), QStringLiteral("not-found"));
+        }
+    } else if (!fileArg.isEmpty()) {
+        const auto tracks = m_core.portableTracks(QStringLiteral("file"), fileArg);
+        if (!tracks.isEmpty()) {
+            resolved = tracks.front();
+            fromLibrary = true;
+        } else {
+            return makeError(QStringLiteral("Track not found"), QStringLiteral("not-found"));
+        }
+    } else {
+        if (isExtensionMedia(pathArg)) {
+            if (const auto queued = findQueueTrack(pathArg)) {
+                return buildExtensionReply(*queued);
+            }
+            QJsonObject errObj = makeError(
+                QStringLiteral("Extension track is unavailable: %1").arg(pathArg),
+                QStringLiteral("track_unavailable"));
+            errObj.insert(QStringLiteral("path"), pathArg);
+            return errObj;
+        }
+
+        const auto queued = findQueueTrack(pathArg);
+        if (queued && (isExtensionMedia(queued->path) || queued->hasServiceSource())) {
+            return buildExtensionReply(*queued);
+        }
+
+        const auto sources = m_core.radioSources();
+        const QString cleanedPath = QDir::cleanPath(pathArg);
+        const QString absPath = QFileInfo(pathArg).absoluteFilePath();
+        resolved = sources.trackForPath(absPath);
+        if (resolved.path.isEmpty() && cleanedPath != absPath) {
+            resolved = sources.trackForPath(cleanedPath);
+        }
+        if (resolved.path.isEmpty() && m_core.m_database != nullptr) {
+            resolved = m_core.m_database->trackForPath(absPath);
+            if (resolved.path.isEmpty() && cleanedPath != absPath) {
+                resolved = m_core.m_database->trackForPath(cleanedPath);
+            }
+        }
+        if (!resolved.path.isEmpty()) {
+            fromLibrary = true;
+        } else {
+            // Ad-hoc local file probe outside library scan roots.
+            const QString probePath = absPath.isEmpty() ? cleanedPath : absPath;
+            const QFileInfo probeInfo(probePath);
+            const QString displayName = probeInfo.fileName().isEmpty() ? probePath : probeInfo.fileName();
+            const QString publicProbe = TrackJson::publicPath(probePath);
+#ifdef Q_OS_UNIX
+            const QByteArray nativePath = QFile::encodeName(probePath);
+            struct stat st {};
+            if (::stat(nativePath.constData(), &st) != 0) {
+                const int err = errno;
+                if (err == ENOENT || err == ENOTDIR) {
+                    QJsonObject errObj = makeError(
+                        QStringLiteral("Local file not found on disk: %1").arg(displayName),
+                        QStringLiteral("file_missing"));
+                    errObj.insert(QStringLiteral("path"), publicProbe);
+                    errObj.insert(QStringLiteral("os_error"), QString::fromLocal8Bit(std::strerror(err)));
+                    return errObj;
+                }
+                if (err == EACCES || err == EPERM) {
+                    QJsonObject errObj = makeError(
+                        QStringLiteral("Cannot read local file (permission denied): %1").arg(displayName),
+                        QStringLiteral("permission_denied"));
+                    errObj.insert(QStringLiteral("path"), publicProbe);
+                    errObj.insert(QStringLiteral("os_error"), QString::fromLocal8Bit(std::strerror(err)));
+                    return errObj;
+                }
+                QJsonObject errObj = makeError(
+                    QStringLiteral("Cannot read audio metadata: %1").arg(QString::fromLocal8Bit(std::strerror(err))),
+                    QStringLiteral("unreadable_audio"));
+                errObj.insert(QStringLiteral("path"), publicProbe);
+                errObj.insert(QStringLiteral("os_error"), QString::fromLocal8Bit(std::strerror(err)));
+                return errObj;
+            }
+            if (S_ISDIR(st.st_mode)) {
+                QJsonObject errObj = makeError(
+                    QStringLiteral("Cannot read audio metadata: path is a directory (%1)").arg(displayName),
+                    QStringLiteral("unreadable_audio"));
+                errObj.insert(QStringLiteral("path"), publicProbe);
+                return errObj;
+            }
+            const bool rootNoReadBits = (::geteuid() == 0)
+                && ((st.st_mode & (S_IRUSR | S_IRGRP | S_IROTH)) == 0);
+            if (rootNoReadBits || ::access(nativePath.constData(), R_OK) != 0) {
+                const int err = rootNoReadBits ? EACCES : errno;
+                if (err == EACCES || err == EPERM) {
+                    QJsonObject errObj = makeError(
+                        QStringLiteral("Cannot read local file (permission denied): %1").arg(displayName),
+                        QStringLiteral("permission_denied"));
+                    errObj.insert(QStringLiteral("path"), publicProbe);
+                    errObj.insert(QStringLiteral("os_error"), QString::fromLocal8Bit(std::strerror(err)));
+                    return errObj;
+                }
+                QJsonObject errObj = makeError(
+                    QStringLiteral("Cannot read audio metadata: %1").arg(QString::fromLocal8Bit(std::strerror(err))),
+                    QStringLiteral("unreadable_audio"));
+                errObj.insert(QStringLiteral("path"), publicProbe);
+                errObj.insert(QStringLiteral("os_error"), QString::fromLocal8Bit(std::strerror(err)));
+                return errObj;
+            }
+            const int probeFd = ::open(nativePath.constData(), O_RDONLY | O_CLOEXEC);
+            if (probeFd < 0) {
+                const int err = errno;
+                if (err == EACCES || err == EPERM) {
+                    QJsonObject errObj = makeError(
+                        QStringLiteral("Cannot read local file (permission denied): %1").arg(displayName),
+                        QStringLiteral("permission_denied"));
+                    errObj.insert(QStringLiteral("path"), publicProbe);
+                    errObj.insert(QStringLiteral("os_error"), QString::fromLocal8Bit(std::strerror(err)));
+                    return errObj;
+                }
+                if (err == ENOENT || err == ENOTDIR) {
+                    QJsonObject errObj = makeError(
+                        QStringLiteral("Local file not found on disk: %1").arg(displayName),
+                        QStringLiteral("file_missing"));
+                    errObj.insert(QStringLiteral("path"), publicProbe);
+                    errObj.insert(QStringLiteral("os_error"), QString::fromLocal8Bit(std::strerror(err)));
+                    return errObj;
+                }
+                QJsonObject errObj = makeError(
+                    QStringLiteral("Cannot read audio metadata: %1").arg(QString::fromLocal8Bit(std::strerror(err))),
+                    QStringLiteral("unreadable_audio"));
+                errObj.insert(QStringLiteral("path"), publicProbe);
+                errObj.insert(QStringLiteral("os_error"), QString::fromLocal8Bit(std::strerror(err)));
+                return errObj;
+            }
+            ::close(probeFd);
+            const qint64 probedSize = static_cast<qint64>(st.st_size);
+#else
+            if (!probeInfo.exists()) {
+                QJsonObject errObj = makeError(
+                    QStringLiteral("Local file not found on disk: %1").arg(displayName),
+                    QStringLiteral("file_missing"));
+                errObj.insert(QStringLiteral("path"), publicProbe);
+                return errObj;
+            }
+            if (probeInfo.isDir()) {
+                QJsonObject errObj = makeError(
+                    QStringLiteral("Cannot read audio metadata: path is a directory (%1)").arg(displayName),
+                    QStringLiteral("unreadable_audio"));
+                errObj.insert(QStringLiteral("path"), publicProbe);
+                return errObj;
+            }
+            if (!probeInfo.isReadable()) {
+                QJsonObject errObj = makeError(
+                    QStringLiteral("Cannot read local file (permission denied): %1").arg(displayName),
+                    QStringLiteral("permission_denied"));
+                errObj.insert(QStringLiteral("path"), publicProbe);
+                return errObj;
+            }
+            const qint64 probedSize = probeInfo.size();
+#endif
+            auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+            if (!reply) {
+                if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+                return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+            }
+            auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+            auto *ctx = new QObject(this);
+            struct AdhocOutcome {
+                DetailBundle bundle;
+                QString scanError;
+            };
+            ensureLibraryReader()->read(ctx, 1,
+                [probePath, probedSize, queued](LibraryReader::Stores &stores) -> AdhocOutcome {
+                    AdhocOutcome outcome;
+                    TagReader tagReader;
+                    MetadataBlob::FullMetadata fullMeta;
+                    Track probed = tagReader.read(probePath, &fullMeta);
+                    if (!probed.scanError.isEmpty()) {
+                        outcome.scanError = probed.scanError;
+                        return outcome;
+                    }
+                    if (probed.fileSize <= 0 && probedSize > 0) probed.fileSize = probedSize;
+                    if (queued) {
+                        if (probed.title.isEmpty()) probed.title = queued->title;
+                        if (probed.artistName.isEmpty()) probed.artistName = queued->artistName;
+                        if (probed.albumTitle.isEmpty()) probed.albumTitle = queued->albumTitle;
+                        if (probed.albumArtistName.isEmpty()) probed.albumArtistName = queued->albumArtistName;
+                        if (probed.date.isEmpty()) probed.date = queued->date;
+                        if (probed.durationMs <= 0 && queued->durationMs > 0) probed.durationMs = queued->durationMs;
+                        if (probed.effectiveRating0To100 < 0 && queued->effectiveRating0To100 >= 0) {
+                            probed.effectiveRating0To100 = queued->effectiveRating0To100;
+                            probed.hasUserRating = queued->hasUserRating;
+                        }
+                    }
+                    outcome.bundle.origin = QStringLiteral("adhoc_local");
+                    outcome.bundle.track = std::move(probed);
+                    outcome.bundle.fullMeta = std::move(fullMeta);
+                    outcome.bundle.genres = GenreTags::fromMetadata(outcome.bundle.fullMeta);
+                    if (outcome.bundle.genres.isEmpty()) {
+                        outcome.bundle.genres = outcome.bundle.fullMeta.tags.value(QStringLiteral("GENRE"));
+                    }
+                    outcome.bundle.neverRadio = stores.library.trackFlag(
+                        outcome.bundle.track.path, Database::TrackFlag::NeverRadio);
+                    outcome.bundle.noLearn = stores.library.trackFlag(
+                        outcome.bundle.track.path, Database::TrackFlag::NoLearn);
+                    const auto aff = stores.history.trackAffinities().value(outcome.bundle.track.path);
+                    outcome.bundle.listenCount = std::max(aff.listenCount, aff.playEvents);
+                    outcome.bundle.lastPlayedSecs = aff.lastPlayedAtSecs;
+                    return outcome;
+                },
+                [ctx, sharedReply, buildBundleJson, publicProbe](Async::Result<AdhocOutcome> res) mutable {
+                    ctx->deleteLater();
+                    if (!*sharedReply) return;
+                    if (!res.ok() || !res.value) {
+                        (*sharedReply)(makeError(
+                            res.error.message.isEmpty() ? QStringLiteral("Track details failed") : res.error.message));
+                        return;
+                    }
+                    if (!res.value->scanError.isEmpty()) {
+                        QJsonObject errObj = makeError(
+                            QStringLiteral("Cannot read audio metadata: %1").arg(res.value->scanError),
+                            QStringLiteral("unreadable_audio"));
+                        errObj.insert(QStringLiteral("path"), publicProbe);
+                        (*sharedReply)(std::move(errObj));
+                        return;
+                    }
+                    (*sharedReply)(buildBundleJson(res.value->bundle));
+                });
+            return {};
+        }
+    }
+
+    if (fromLibrary && (isExtensionMedia(resolved.path) || resolved.hasServiceSource())) {
+        return buildExtensionReply(resolved);
+    }
+
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    auto sendBundle = [sharedReply, buildBundleJson](DetailBundle bundle) mutable {
+        if (*sharedReply) {
+            (*sharedReply)(buildBundleJson(bundle));
         }
     };
 
@@ -3178,6 +3492,7 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
             [this, ctx, resolved, sendBundle = std::move(sendBundle)](Async::Result<LibraryReader::LocalFileDetails> res) mutable {
                 ctx->deleteLater();
                 DetailBundle bundle;
+                bundle.origin = QStringLiteral("library");
                 bundle.track = resolved;
                 if (res.ok() && res.value && *res.value) {
                     bundle.track = (*res.value)->first;
@@ -3199,6 +3514,7 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
     reader->read(ctx, 1,
         [resolved](LibraryReader::Stores &stores) -> DetailBundle {
             DetailBundle bundle;
+            bundle.origin = QStringLiteral("library");
             bundle.track = stores.library.trackForPath(resolved.path);
             if (bundle.track.path.isEmpty()) bundle.track = resolved;
             stores.library.enrichTrackForStatus(bundle.track);
@@ -8849,14 +9165,53 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
 
     CatalogueRouteState &route = it.value();
 
+    bool isAppend = false;
+    for (const auto &p : route.pending) {
+        if (p.serial == update.serial) {
+            isAppend = p.isAppend;
+            break;
+        }
+    }
+
     if (update.reply.ok() && update.reply.value) {
         route.lastSession = update.reply.value->session;
         if (std::holds_alternative<ExtensionCatalogue::Page>(update.reply.value->content)) {
             route.lastPageSerial = update.serial;
-            route.lastPageResult = *update.reply.value;
+            route.lastDetailResult.reset();
+            route.lastDetailSerial = 0;
+            if (isAppend && route.lastPageResult) {
+                auto *existing = std::get_if<ExtensionCatalogue::Page>(&route.lastPageResult->content);
+                const auto *incoming = std::get_if<ExtensionCatalogue::Page>(&update.reply.value->content);
+                if (existing != nullptr && incoming != nullptr) {
+                    for (const auto &row : incoming->items) {
+                        if (existing->items.size() < 5000) existing->items.append(row);
+                    }
+                    existing->next = incoming->next;
+                    if (incoming->totalCount) existing->totalCount = incoming->totalCount;
+                    route.lastPageResult->session = update.reply.value->session;
+                } else {
+                    route.lastPageResult = *update.reply.value;
+                }
+            } else {
+                route.lastPageResult = *update.reply.value;
+            }
         } else {
             route.lastDetailSerial = update.serial;
-            route.lastDetailResult = *update.reply.value;
+            if (isAppend && route.lastDetailResult) {
+                for (const auto &child : update.reply.value->detailItems) {
+                    if (route.lastDetailResult->detailItems.size() < 5000) {
+                        route.lastDetailResult->detailItems.append(child);
+                    }
+                }
+                route.lastDetailResult->session = update.reply.value->session;
+                route.lastDetailResult->detailNext = update.reply.value->detailNext;
+                if (update.reply.value->detailDynamic) route.lastDetailResult->detailDynamic = true;
+                if (update.reply.value->detailTotalCount) {
+                    route.lastDetailResult->detailTotalCount = update.reply.value->detailTotalCount;
+                }
+            } else {
+                route.lastDetailResult = *update.reply.value;
+            }
         }
         if (!route.queuedBeforeSession.isEmpty() && m_core.m_extensions != nullptr) {
             auto queued = std::exchange(route.queuedBeforeSession, {});
@@ -8967,7 +9322,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueBrowse(const QJsonObject &args
             if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
-        route.pending.push_back({route.initialSerial, /*isDetail=*/false, std::move(reply)});
+        route.pending.push_back({route.initialSerial, /*isDetail=*/false, /*isAppend=*/false, std::move(reply)});
         return {};
     }
 
@@ -8979,10 +9334,15 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueBrowse(const QJsonObject &args
     route.initialConsumed = true;
     route.cachedInitialUpdate.reset();
     const quint64 serial = ++route.nextSerial;
-    route.pending.push_back({serial, /*isDetail=*/false, std::move(reply)});
+    const bool isAppend = !cursor.isNull() && destination == QLatin1String("liked");
+    route.pending.push_back({serial, /*isDetail=*/false, isAppend, std::move(reply)});
     if (destination != route.destination && cursor.isNull()) {
         route.destination = destination;
         route.lastSession.reset();
+        route.lastPageResult.reset();
+        route.lastPageSerial = 0;
+        route.lastDetailResult.reset();
+        route.lastDetailSerial = 0;
         route.queuedBeforeSession.clear();
         m_core.m_extensions->openCatalogueRoute(routeId, serial, route.extensionId, destination);
     } else if (!route.lastSession) {
@@ -9015,7 +9375,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueSearch(const QJsonObject &args
     route.initialConsumed = true;
     route.cachedInitialUpdate.reset();
     const quint64 serial = ++route.nextSerial;
-    route.pending.push_back({serial, /*isDetail=*/false, std::move(reply)});
+    route.pending.push_back({serial, /*isDetail=*/false, /*isAppend=*/false, std::move(reply)});
     if (!route.lastSession) {
         route.queuedBeforeSession.push_back({serial, ExtensionCatalogue::Search{query, cursor}, accountPin});
     } else {
@@ -9052,7 +9412,8 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDetail(const QJsonObject &args
     }
     CatalogueRouteState &route = it.value();
     const quint64 serial = ++route.nextSerial;
-    route.pending.push_back({serial, /*isDetail=*/true, std::move(reply)});
+    const bool isAppend = !cursor.isNull();
+    route.pending.push_back({serial, /*isDetail=*/true, isAppend, std::move(reply)});
     ExtensionCatalogue::Detail detailQuery{{service, item, key}, *kind, cursor, limit};
     if (!route.lastSession) {
         route.queuedBeforeSession.push_back({serial, std::move(detailQuery), accountPin});

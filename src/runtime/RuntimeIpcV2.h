@@ -120,6 +120,7 @@ private:
         struct PendingQuery {
             quint64 serial = 0;
             bool isDetail = false;
+            bool isAppend = false;
             IpcServer::Reply reply;
         };
         struct DeferredQuery {
