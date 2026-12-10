@@ -42,6 +42,7 @@ enum {
 
 enum { FRONT, BACKGROUND };
 enum { RECOVERED_DEVICES, RECOVERED_MEMORY, RECOVERED_SURFACES, RECOVERED_CPU };
+enum present_wait_mode { PRESENT_WAIT_OFF = 0, PRESENT_WAIT_V1 = 1, PRESENT_WAIT_V2 = 2 };
 
 static const uint64_t DEFAULT_ACQUIRE_TIMEOUT_NS = UINT64_C(100000000); /* 100 ms default WSI draw bound */
 static const uint64_t TEARDOWN_FENCE_TIMEOUT_NS = UINT64_C(1000000000); /* 1 s teardown/retirement fence bound */
@@ -242,6 +243,8 @@ typedef struct image {
     uint32_t memory_type;
     int w;
     int h;
+    int active_w;
+    int active_h;
     VkFormat format;
 } image;
 
@@ -358,10 +361,13 @@ typedef struct target {
     bool transparent;
     bool swap_readable;
     bool swap_direct;
+    bool swap_used;
     bool alpha_offered;
     bool surface_lost;
     bool stale;
-    bool last_busy;
+    enum present_wait_mode present_wait_mode;
+    uint64_t present_id_next;
+    uint64_t last_present_id;
     uint64_t acquire_timeout_ns;
     uint32_t made;
     VkSurfaceKHR (*make_surface)(void *context, VkInstance instance);
@@ -512,6 +518,8 @@ struct vk {
     VkRenderPass load_pass;
     VkRenderPass lens_pass;
     image dummy;
+    buffer lens_extents;
+    VkDeviceSize lens_extents_stride;
     VkPhysicalDevice physical;
     VkPhysicalDeviceMemoryProperties memory_types;
     float period;
@@ -521,10 +529,16 @@ struct vk {
     bool own_queue;
     bool presents;
     bool present_fences;
+    bool present_wait_v1;
+    bool present_wait_v2;
+    enum present_wait_mode present_wait_mode;
     PFN_vkReleaseSwapchainImagesKHR release_images;
+    PFN_vkWaitForPresentKHR wait_for_present;
+    PFN_vkWaitForPresent2KHR wait_for_present2;
     bool lost;
     bool device_lost;
     presented *presented;
+    presented presented_inline[4];
     uint32_t presented_count;
     uint32_t presented_capacity;
     uint64_t memory;
@@ -591,8 +605,11 @@ struct vk {
     uint32_t max_render_h;
     VkDeviceSize max_buffer_size;
     VkDeviceSize max_storage_range;
+    VkDeviceSize min_ubo_align;
     bool validation;
     bool surfaces;
+    bool surface_caps2_ext;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR get_surface_capabilities2;
     uint32_t surface_maintenance;
     char *cache_dir;
     bool cache_disabled;
@@ -1200,6 +1217,8 @@ static bool make_image_with_memory(vk *v, image *im, int w, int h, VkFormat form
     }
     im->w = w;
     im->h = h;
+    im->active_w = w;
+    im->active_h = h;
     im->format = format;
     im->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
@@ -1781,7 +1800,7 @@ static void drop_all_presentation(vk *v) {
     v->presented_count = 0;
 }
 
-static presented *let_presentation_go(vk *v, presented *at) {
+static presented *let_presentation_go(vk *v, presented *at, bool allow_inline_fallback) {
     presented *g = at;
     if (v->presented_count == v->presented_capacity) {
         uint32_t needed = 0;
@@ -1790,12 +1809,24 @@ static presented *let_presentation_go(vk *v, presented *at) {
         if (umber_base_add_u32(v->presented_count, 1u, &needed) &&
             umber_base_grow_cap_u32(v->presented_capacity, needed, 8u, UINT32_MAX, &capacity) &&
             umber_base_mul_size((size_t)capacity, sizeof *v->presented, &bytes)) {
-            presented *grown = realloc(v->presented, bytes);
+            presented *grown = NULL;
+            if (v->presented == v->presented_inline) {
+                grown = malloc(bytes);
+                if (grown != NULL) {
+                    memcpy(grown, v->presented_inline, (size_t)v->presented_count * sizeof *grown);
+                }
+            } else {
+                grown = realloc(v->presented, bytes);
+            }
             if (grown != NULL) {
                 v->presented = grown;
                 v->presented_capacity = capacity;
             }
         }
+    }
+    if (v->presented_count == v->presented_capacity && allow_inline_fallback && v->presented == NULL) {
+        v->presented = v->presented_inline;
+        v->presented_capacity = (uint32_t)(sizeof v->presented_inline / sizeof *v->presented_inline);
     }
     if (v->presented_count < v->presented_capacity) {
         g = &v->presented[v->presented_count++];
@@ -1803,6 +1834,37 @@ static presented *let_presentation_go(vk *v, presented *at) {
     memset(g, 0, sizeof *g);
     g->serial = v->lanes[FRONT].submitted;
     return g;
+}
+
+static void reclaim_presentation(vk *v, bool idle);
+
+static bool has_deferred_idle_presentation(const vk *v) {
+    for (uint32_t i = 0; i < v->presented_count; i++) {
+        if (v->presented[i].needs_idle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void reclaim_idle_presentation(vk *v) {
+    if (v->abandoned_device) {
+        return;
+    }
+    VkResult idle = vkDeviceWaitIdle(v->device);
+    if (idle == VK_ERROR_DEVICE_LOST) {
+        mark_device_lost(v);
+    }
+    if (idle != VK_SUCCESS && !v->device_lost) {
+        v->abandoned_device = true;
+        v->unrecoverable = true;
+        v->lost = true;
+        if (v->error[0] == '\0') {
+            snprintf(v->error, sizeof v->error, "active GPU work could not be confirmed idle");
+        }
+        return;
+    }
+    reclaim_presentation(v, true);
 }
 
 static void let_presentation_now(vk *v, presented *g) {
@@ -1837,11 +1899,16 @@ static void let_presentation_now(vk *v, presented *g) {
     }
     transfer_surface_if_referenced(v, g);
     drop_presentation(v, g);
+    if (v->presented_count > 0) {
+        reclaim_presentation(v, true);
+    }
 }
 
 static void retire_presentation_surface(vk *v, target *t, VkSwapchainKHR swapchain, VkSurfaceKHR surface, bool defer) {
+    bool unused_swap = surface == VK_NULL_HANDLE && !t->swap_used;
+    bool allow_inline = defer && surface == VK_NULL_HANDLE && !v->abandoned_device;
     presented spare = {0};
-    presented *g = defer ? let_presentation_go(v, &spare) : &spare;
+    presented *g = unused_swap ? &spare : defer ? let_presentation_go(v, &spare, allow_inline) : &spare;
     g->swapchain = swapchain;
     g->surface = surface;
     g->parent_surface = surface != VK_NULL_HANDLE ? surface : t->surface;
@@ -1866,13 +1933,12 @@ static void retire_presentation_surface(vk *v, target *t, VkSwapchainKHR swapcha
     }
     t->swap_count = 0;
     t->swap_direct = false;
-    if (g == &spare) {
+    t->swap_used = false;
+    if (unused_swap) {
+        drop_presentation(v, g);
+    } else if (g == &spare) {
         let_presentation_now(v, g);
     }
-}
-
-static void retire_presentation(vk *v, target *t, VkSwapchainKHR swapchain) {
-    retire_presentation_surface(v, t, swapchain, VK_NULL_HANDLE, v->present_fences);
 }
 
 static void reclaim_presentation(vk *v, bool idle) {
@@ -1923,7 +1989,7 @@ static VkFence present_fence(vk *v, target *t, uint32_t swap) {
     }
     if (*f != VK_NULL_HANDLE) {
         presented spare = {0};
-        presented *g = let_presentation_go(v, &spare);
+        presented *g = let_presentation_go(v, &spare, false);
         g->fences[g->fence_count++] = *f;
         *f = VK_NULL_HANDLE;
         if (g == &spare) {
@@ -2201,9 +2267,60 @@ static VkExtent2D swapchain_extent(const target *t, const VkSurfaceCapabilitiesK
     return extent;
 }
 
-/* Rebuilds T's swapchain without waiting; returns true with *EMPTY set when the surface has no area. */
-static bool make_swapchain(vk *v, target *t, bool *empty) {
+static const char *present_wait_name(enum present_wait_mode mode) {
+    return mode == PRESENT_WAIT_V2 ? "wait2" : mode == PRESENT_WAIT_V1 ? "wait1" : "off";
+}
+
+static void reset_present_wait_state(target *t) {
+    t->present_wait_mode = PRESENT_WAIT_OFF;
+    t->present_id_next = 1;
+    t->last_present_id = 0;
+}
+
+static enum present_wait_mode surface_present_wait_mode(vk *v, target *t, VkSwapchainCreateFlagsKHR *flags) {
+    if (v->present_wait_v2 && v->get_surface_capabilities2 != NULL && v->wait_for_present2 != NULL) {
+        VkSurfaceCapabilitiesPresentWait2KHR wait2 = {VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR};
+        VkSurfaceCapabilitiesPresentId2KHR id2 = {VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR,
+                                                  .pNext = &wait2};
+        VkSurfaceCapabilities2KHR caps2 = {VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, .pNext = &id2};
+        VkPhysicalDeviceSurfaceInfo2KHR info2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
+                                                 .surface = t->surface};
+        if (v->get_surface_capabilities2(v->physical, &info2, &caps2) == VK_SUCCESS && id2.presentId2Supported &&
+            wait2.presentWait2Supported) {
+            *flags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+            return PRESENT_WAIT_V2;
+        }
+    }
+    if (v->present_wait_v1 && v->wait_for_present != NULL) {
+        return PRESENT_WAIT_V1;
+    }
+    return PRESENT_WAIT_OFF;
+}
+
+static void describe_target_swapchain(target *t, const char *offered, VkPresentModeKHR mode,
+                                      VkCompositeAlphaFlagBitsKHR alpha, VkExtent2D extent, VkFormat format) {
+    snprintf(t->described, sizeof t->described,
+             "offered=%s present=%s alpha=%s swapchain=%ux%u format=%d images=%u made=%u present_wait=%s", offered,
+             mode == VK_PRESENT_MODE_FIFO_KHR      ? "fifo"
+             : mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox"
+                                                   : "immediate",
+             alpha == VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR ? "premultiplied"
+             : alpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR       ? "opaque"
+                                                                : "inherit",
+             extent.width, extent.height, format, t->swap_count, t->made, present_wait_name(t->present_wait_mode));
+}
+
+static bool target_is_stale(const target *t, const umber_plan *plan) {
+    return plan != NULL && !plan->replay && t->base.stale_check != NULL && t->base.stale_check(t->base.stale_ctx);
+}
+
+/* Rebuilds T's swapchain; returns true with *EMPTY set when the surface has no area, and sets *STALE when
+   the frame went stale during swapchain creation (deferring retirement so a stale drop never idles the device). */
+static bool make_swapchain(vk *v, target *t, const umber_plan *plan, bool *empty, bool *stale) {
     *empty = false;
+    if (stale != NULL) {
+        *stale = false;
+    }
     if (v->abandoned_device || v->unrecoverable) {
         return false;
     }
@@ -2244,9 +2361,12 @@ static bool make_swapchain(vk *v, target *t, bool *empty) {
         transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     }
 #endif
+    VkSwapchainCreateFlagsKHR swap_flags = 0;
+    enum present_wait_mode swap_wait_mode = surface_present_wait_mode(v, t, &swap_flags);
     VkSwapchainKHR old = t->swapchain;
     VkSwapchainCreateInfoKHR info = {
         VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        .flags = swap_flags,
         .surface = t->surface,
         .minImageCount = count,
         .imageFormat = chosen.format,
@@ -2263,9 +2383,11 @@ static bool make_swapchain(vk *v, target *t, bool *empty) {
         .oldSwapchain = old,
     };
     VkResult made = vkCreateSwapchainKHR(v->device, &info, NULL, &t->swapchain);
+    bool became_stale = stale != NULL && target_is_stale(t, plan);
     if (old != VK_NULL_HANDLE || t->swap_count > 0) {
-        retire_presentation(v, t, old);
+        retire_presentation_surface(v, t, old, VK_NULL_HANDLE, v->present_fences || became_stale);
     }
+    reset_present_wait_state(t);
     if (v->abandoned_device || v->unrecoverable) {
         return false;
     }
@@ -2283,17 +2405,13 @@ static bool make_swapchain(vk *v, target *t, bool *empty) {
     if (!make_swap_resources(v, t, chosen.format, extent, can_direct)) {
         return false;
     }
+    t->present_wait_mode = swap_wait_mode;
     t->stale = false;
     t->made++;
-    snprintf(t->described, sizeof t->described,
-             "offered=%s present=%s alpha=%s swapchain=%ux%u format=%d images=%u made=%u", offered,
-             mode == VK_PRESENT_MODE_FIFO_KHR      ? "fifo"
-             : mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox"
-                                                   : "immediate",
-             alpha == VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR ? "premultiplied"
-             : alpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR       ? "opaque"
-                                                                : "inherit",
-             extent.width, extent.height, chosen.format, t->swap_count, t->made);
+    describe_target_swapchain(t, offered, mode, alpha, extent, chosen.format);
+    if (stale != NULL) {
+        *stale = became_stale;
+    }
     return true;
 }
 
@@ -2737,6 +2855,7 @@ static bool select_physical_device(vk *v, const device_candidate *cand, VkPhysic
     const VkPhysicalDeviceLimits *lim = &props->limits;
     v->max_image_side = lim->maxImageDimension2D;
     v->max_storage_range = lim->maxStorageBufferRange;
+    v->min_ubo_align = lim->minUniformBufferOffsetAlignment;
     device_render_limits(lim, &v->max_render_w, &v->max_render_h);
     v->base.no_lenses = (v->device_is_cpu && !v->cpu_lenses) || v->max_render_w == 0 || v->max_render_h == 0;
     v->base.max_render_width = v->max_render_w;
@@ -2762,6 +2881,10 @@ enum device_extension {
     SYNC2,
     RENDERPASS2,
     DEPTH_RESOLVE,
+    PRESENT_ID,
+    PRESENT_WAIT,
+    PRESENT_ID2,
+    PRESENT_WAIT2,
     DEVICE_EXTENSIONS
 };
 
@@ -2778,6 +2901,10 @@ static const char *const extension_names[DEVICE_EXTENSIONS] = {
     [SYNC2] = VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
     [RENDERPASS2] = VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME,
     [DEPTH_RESOLVE] = VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME,
+    [PRESENT_ID] = VK_KHR_PRESENT_ID_EXTENSION_NAME,
+    [PRESENT_WAIT] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME,
+    [PRESENT_ID2] = VK_KHR_PRESENT_ID_2_EXTENSION_NAME,
+    [PRESENT_WAIT2] = VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME,
 };
 
 typedef struct device_features {
@@ -2788,6 +2915,10 @@ typedef struct device_features {
     VkPhysicalDeviceDynamicRenderingFeatures dynamic;
     VkPhysicalDeviceSynchronization2Features sync;
     VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR maintenance;
+    VkPhysicalDevicePresentIdFeaturesKHR present_id;
+    VkPhysicalDevicePresentWaitFeaturesKHR present_wait;
+    VkPhysicalDevicePresentId2FeaturesKHR present_id2;
+    VkPhysicalDevicePresentWait2FeaturesKHR present_wait2;
     uint32_t extensions;
 } device_features;
 
@@ -2823,6 +2954,39 @@ static void query_buffer_limit(vk *v, uint32_t mask) {
     }
 }
 
+static void probe_present_wait_features(const vk *v, device_features *f, uint32_t mask, void **features) {
+    f->present_id2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR;
+    f->present_wait2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR;
+    f->present_id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
+    f->present_wait.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR;
+    bool offer_w2 = v->presents && v->get_surface_capabilities2 != NULL && (mask & (1u << PRESENT_ID2)) &&
+                    (mask & (1u << PRESENT_WAIT2));
+    bool offer_w1 = v->presents && (mask & (1u << PRESENT_ID)) && (mask & (1u << PRESENT_WAIT));
+    chain(features, &f->present_id2, offer_w2);
+    chain(features, &f->present_wait2, offer_w2);
+    chain(features, &f->present_id, offer_w1);
+    chain(features, &f->present_wait, offer_w1);
+}
+
+static void finish_present_wait_features(vk *v, device_features *f, uint32_t mask, void **features,
+                                         bool enable[DEVICE_EXTENSIONS]) {
+    bool can_w2 = v->presents && v->get_surface_capabilities2 != NULL && (mask & (1u << PRESENT_ID2)) &&
+                  (mask & (1u << PRESENT_WAIT2)) && f->present_id2.presentId2 && f->present_wait2.presentWait2;
+    bool can_w1 = v->presents && (mask & (1u << PRESENT_ID)) && (mask & (1u << PRESENT_WAIT)) &&
+                  f->present_id.presentId && f->present_wait.presentWait;
+    v->present_wait_v2 = can_w2;
+    v->present_wait_v1 = can_w1;
+    v->present_wait_mode = can_w2 ? PRESENT_WAIT_V2 : can_w1 ? PRESENT_WAIT_V1 : PRESENT_WAIT_OFF;
+    chain(features, &f->present_id2, can_w2);
+    chain(features, &f->present_wait2, can_w2);
+    chain(features, &f->present_id, can_w1);
+    chain(features, &f->present_wait, can_w1);
+    enable[PRESENT_ID2] = can_w2;
+    enable[PRESENT_WAIT2] = can_w2;
+    enable[PRESENT_ID] = can_w1;
+    enable[PRESENT_WAIT] = can_w1;
+}
+
 static bool query_features(vk *v, device_features *f, void **features) {
     uint32_t mask = offered(v, v->physical, extension_names, DEVICE_EXTENSIONS);
     if (v->error[0]) {
@@ -2849,6 +3013,7 @@ static bool query_features(vk *v, device_features *f, void **features) {
     chain(features, &f->dynamic, core13 || dynamic_ext);
     chain(features, &f->sync, core13 || (mask & (1u << SYNC2)));
     chain(features, &f->maintenance, v->presents && maintenance_mask);
+    probe_present_wait_features(v, f, mask, features);
     VkPhysicalDeviceFeatures2 available = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = *features};
     vkGetPhysicalDeviceFeatures2(v->physical, &available);
     v->dual_src_blend = available.features.dualSrcBlend == VK_TRUE;
@@ -2898,6 +3063,7 @@ static bool query_features(vk *v, device_features *f, void **features) {
         [DEPTH_RESOLVE] = !core12 && f->dynamic.dynamicRendering,
     };
     enable[maintenance] = v->present_fences;
+    finish_present_wait_features(v, f, mask, features, enable);
     for (int n = 0; n < DEVICE_EXTENSIONS; n++) {
         if (enable[n]) {
             f->extensions |= mask & (1u << n);
@@ -2951,6 +3117,21 @@ static bool device_dispatch(vk *v, const device_features *f) {
         v->release_images = (PFN_vkReleaseSwapchainImagesKHR)device_entry(
             v, f->extensions & (1u << MAINTENANCE_KHR) ? "vkReleaseSwapchainImagesKHR" : "vkReleaseSwapchainImagesEXT");
     }
+    if (v->present_wait_v2) {
+        v->wait_for_present2 = (PFN_vkWaitForPresent2KHR)device_entry(v, "vkWaitForPresent2KHR");
+        if (v->wait_for_present2 == NULL) {
+            v->present_wait_v2 = false;
+        }
+    }
+    if (v->present_wait_v1) {
+        v->wait_for_present = (PFN_vkWaitForPresentKHR)device_entry(v, "vkWaitForPresentKHR");
+        if (v->wait_for_present == NULL) {
+            v->present_wait_v1 = false;
+        }
+    }
+    v->present_wait_mode = v->present_wait_v2   ? PRESENT_WAIT_V2
+                           : v->present_wait_v1 ? PRESENT_WAIT_V1
+                                                : PRESENT_WAIT_OFF;
     return true;
 }
 
@@ -3145,31 +3326,33 @@ static bool create_device_layouts(vk *v) {
         return fail_error(v, "sampler");
     }
     uint32_t texture_count = v->base.no_lenses ? LENS_SLOTS : TEXTURES;
-    VkDescriptorSetLayoutBinding bindings[3] = {
+    VkDescriptorSetLayoutBinding bindings[4] = {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, texture_count, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+        {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
     };
     if (!v->bindless) {
         bindings[1] =
             (VkDescriptorSetLayoutBinding){1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &v->sampler};
     }
-    VkDescriptorBindingFlags binding_flags[3] = {
+    VkDescriptorBindingFlags binding_flags[4] = {
         0,
         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
             VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT,
         0,
+        0,
     };
     VkDescriptorSetLayoutBindingFlagsCreateInfo flags = {
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-        .bindingCount = 3,
+        .bindingCount = 4,
         .pBindingFlags = binding_flags,
     };
     VkDescriptorSetLayoutCreateInfo li = {
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .pNext = v->bindless ? &flags : NULL,
         .flags = v->bindless ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0,
-        .bindingCount = 3,
+        .bindingCount = 4,
         .pBindings = bindings,
     };
     if (!check(v, vkCreateDescriptorSetLayout(v->device, &li, NULL, &v->set_layout), "set layout")) {
@@ -3178,7 +3361,7 @@ static bool create_device_layouts(vk *v) {
     VkDescriptorPoolSize sizes[3] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * SLOTS},
         {bindings[1].descriptorType, SLOTS * bindings[1].descriptorCount},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, SLOTS},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * SLOTS},
     };
     VkDescriptorPoolCreateInfo pi = {
         VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -3247,7 +3430,32 @@ static bool initialize_dummy(vk *v) {
     return true;
 }
 
+enum { LENS_EXTENTS_COUNT = 2 * UMBER_MAX_LENSES };
+
+static bool init_lens_extents(vk *v) {
+    VkDeviceSize ext_bytes = (VkDeviceSize)LENS_EXTENTS_COUNT * 4u * sizeof(float);
+    VkDeviceSize align = v->min_ubo_align > 0 ? v->min_ubo_align : 256u;
+    v->lens_extents_stride = ((ext_bytes + align - 1u) / align) * align;
+    if (!make_buffer(v, &v->lens_extents, v->lens_extents_stride * SLOTS, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
+        return fail_error(v, "lens extents");
+    }
+    for (int s = 0; s < SLOTS; s++) {
+        float *dst = (float *)((uint8_t *)v->lens_extents.mapped + (size_t)s * (size_t)v->lens_extents_stride);
+        for (uint32_t i = 0; i < LENS_EXTENTS_COUNT; i++) {
+            dst[i * 4u + 0u] = 0.0f;
+            dst[i * 4u + 1u] = 0.0f;
+            dst[i * 4u + 2u] = 1.0f;
+            dst[i * 4u + 3u] = 1.0f;
+        }
+    }
+    return true;
+}
+
 static bool create_frame_slots(vk *v) {
+    if (!init_lens_extents(v)) {
+        return false;
+    }
+    VkDeviceSize ext_bytes = (VkDeviceSize)LENS_EXTENTS_COUNT * 4u * sizeof(float);
     for (int s = 0; s < SLOTS; s++) {
         if (s >= v->frames && s < RING) {
             continue;
@@ -3289,6 +3497,16 @@ static bool create_frame_slots(vk *v) {
         if (!check(v, vkAllocateDescriptorSets(v->device, &dai, &r->set), "sets")) {
             return fail_error(v, "sets");
         }
+        VkDescriptorBufferInfo ei = {v->lens_extents.buffer, (VkDeviceSize)s * v->lens_extents_stride, ext_bytes};
+        VkWriteDescriptorSet ew = {
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = r->set,
+            .dstBinding = 3,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .pBufferInfo = &ei,
+        };
+        vkUpdateDescriptorSets(v->device, 1, &ew, 0, NULL);
         dai.pSetLayouts = &v->material_layout;
         if (!check(v, vkAllocateDescriptorSets(v->device, &dai, &r->material_set), "material sets")) {
             return fail_error(v, "material sets");
@@ -3398,13 +3616,15 @@ static void describe(vk *v) {
     } else {
         snprintf(drv, sizeof drv, "0x%08x", props.driverVersion);
     }
-    snprintf(v->described, sizeof v->described,
-             "device=%.160s driver=%s frames_in_flight=%d background=%s present_fences=%s validation=%s "
-             "pipeline_cache=%s rendering=%s sync=%s textures=%s lens_descriptors=%s glass_blend=%s",
-             props.deviceName, drv, v->frames, v->own_queue ? "own" : "shared", v->present_fences ? "on" : "off",
-             v->validation ? "on" : "off", FOUND[v->cache_found], v->begin_rendering ? "dynamic" : "renderpass",
-             v->submit2 ? "sync2" : "legacy", v->bindless ? "bindless" : "paged", v->push_descriptor ? "push" : "sets",
-             v->dual_src_blend ? "dual" : "punch_add");
+    snprintf(
+        v->described, sizeof v->described,
+        "device=%.160s driver=%s frames_in_flight=%d background=%s present_fences=%s present_wait=%s validation=%s "
+        "pipeline_cache=%s rendering=%s sync=%s textures=%s lens_descriptors=%s glass_blend=%s",
+        props.deviceName, drv, v->frames, v->own_queue ? "own" : "shared", v->present_fences ? "on" : "off",
+        present_wait_name(v->present_wait_mode), v->validation ? "on" : "off", FOUND[v->cache_found],
+        v->begin_rendering ? "dynamic" : "renderpass", v->submit2 ? "sync2" : "legacy",
+        v->bindless ? "bindless" : "paged", v->push_descriptor ? "push" : "sets",
+        v->dual_src_blend ? "dual" : "punch_add");
 }
 
 static bool device_teardown_idle(vk *v, VkResult *idle_out);
@@ -3472,6 +3692,16 @@ static const char **instance_extension_list(vk *v, const umber_vulkan_options *o
     return extensions;
 }
 
+static void append_unique_ext(const char **extensions, uint32_t *extension_count, const char *name) {
+    uint32_t i = 0;
+    while (i < *extension_count && strcmp(extensions[i], name) != 0) {
+        i++;
+    }
+    if (i == *extension_count) {
+        extensions[(*extension_count)++] = name;
+    }
+}
+
 static bool create_vk_instance(vk *v, const umber_vulkan_options *o) {
     PFN_vkEnumerateInstanceVersion version = (PFN_vkEnumerateInstanceVersion)entry(NULL, "vkEnumerateInstanceVersion");
     uint32_t api = VK_API_VERSION_1_0;
@@ -3496,20 +3726,19 @@ static bool create_vk_instance(vk *v, const umber_vulkan_options *o) {
     if (extensions == NULL) {
         return false;
     }
-    if ((mask & 4) && (mask & 3)) {
-        for (uint32_t n = 0; n < 3; n++) {
-            if (!(mask & (1u << n))) {
-                continue;
+    if (mask & 4) {
+        append_unique_ext(extensions, &extension_count, names[2]);
+        v->surface_caps2_ext = true;
+        if (mask & 3) {
+            if (mask & 1) {
+                append_unique_ext(extensions, &extension_count, names[0]);
             }
-            uint32_t i = 0;
-            while (i < extension_count && strcmp(extensions[i], names[n]) != 0) {
-                i++;
+            if (mask & 2) {
+                append_unique_ext(extensions, &extension_count, names[1]);
             }
-            if (i == extension_count) {
-                extensions[extension_count++] = names[n];
-            }
+            v->surface_maintenance =
+                ((mask & 1) ? 1u << MAINTENANCE_KHR : 0) | ((mask & 2) ? 1u << MAINTENANCE_EXT : 0);
         }
-        v->surface_maintenance = ((mask & 1) ? 1u << MAINTENANCE_KHR : 0) | ((mask & 2) ? 1u << MAINTENANCE_EXT : 0);
     }
     if (o->validation) {
         extensions[extension_count++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
@@ -3553,6 +3782,10 @@ static bool create_vk_instance(vk *v, const umber_vulkan_options *o) {
     }
     if (!load_instance(v->instance, o->instance_extension_count > 0, v->error, sizeof v->error)) {
         return fail_error(v, "entry points");
+    }
+    if (v->surface_caps2_ext) {
+        v->get_surface_capabilities2 = (PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR)entry(
+            v->instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
     }
     if (o->validation) {
         PFN_vkCreateDebugUtilsMessengerEXT make =
@@ -3713,6 +3946,7 @@ static void release_target(vk *v, target *t) {
     t->swapchain = VK_NULL_HANDLE;
     t->swap_count = 0;
     t->swap_direct = false;
+    reset_present_wait_state(t);
     bool keepable = t->captured && t->kept.instances != NULL;
     t->captured = keepable;
     t->redraw = keepable;
@@ -4129,10 +4363,12 @@ static bool remake_surface(vk *v, target *t) {
     if ((idle == VK_SUCCESS || v->device_lost) && slots_settled && !v->abandoned_device) {
         retire_presentation_surface(v, t, t->swapchain, t->surface, v->present_fences);
         t->swapchain = VK_NULL_HANDLE;
+        reset_present_wait_state(t);
         reclaim_presentation(v, true);
     } else {
         retire_presentation_surface(v, t, t->swapchain, t->surface, true);
         t->swapchain = VK_NULL_HANDLE;
+        reset_present_wait_state(t);
     }
     if (v->abandoned_device) {
         t->surface = VK_NULL_HANDLE;
@@ -4203,6 +4439,7 @@ static void op_close_target(umber_target *base) {
         retire_presentation_surface(v, t, t->swapchain, t->surface, v->present_fences);
         t->swapchain = VK_NULL_HANDLE;
         t->surface = VK_NULL_HANDLE;
+        reset_present_wait_state(t);
         reclaim_presentation(v, true);
         if (!v->abandoned_device) {
             free_buffer(v, &t->readback);
@@ -4216,6 +4453,7 @@ static void op_close_target(umber_target *base) {
         retire_presentation_surface(v, t, t->swapchain, t->surface, true);
         t->swapchain = VK_NULL_HANDLE;
         t->surface = VK_NULL_HANDLE;
+        reset_present_wait_state(t);
         retire(v, &t->scratch);
         retire_both(v, &t->image, &t->readback);
     }
@@ -4273,7 +4511,7 @@ umber_target *umber_window_target(umber_backend *b, VkSurfaceKHR surface, const 
     t->transparent = o->transparent;
     t->acquire_timeout_ns = o->acquire_timeout_ns != 0 ? o->acquire_timeout_ns : DEFAULT_ACQUIRE_TIMEOUT_NS;
     bool empty = false;
-    if (!make_swapchain(v, t, &empty)) {
+    if (!make_swapchain(v, t, NULL, &empty, NULL)) {
         snprintf(why, why_size, "the swapchain: %s", v->error);
         op_close_target(&t->base);
         return NULL;
@@ -4519,50 +4757,149 @@ static uint32_t lens_base(int s) {
     return LENS_SLOTS + (uint32_t)(s < RING ? s : 0) * (2u * UMBER_MAX_LENSES);
 }
 
-static bool fit_lens_pair(vk *v, int s, image *low, image *other, uint32_t tex_slot, int w, int h, bool copy_only) {
+/* Power-of-two buckets make UV scale/clamp exact across bucket sizes so slots never flicker by 1 LSB. */
+static int lens_pair_bucket_side(int n, uint32_t limit) {
+    int b = 64;
+    while (b < n && b <= INT_MAX / 2) {
+        b *= 2;
+    }
+    if (limit != 0 && (uint32_t)b > limit) {
+        b = (int)limit;
+    }
+    return b < n ? n : b;
+}
+
+static void lens_uv_bounds(int active_w, int active_h, int alloc_w, int alloc_h, float out[4]) {
+    float aw = (float)alloc_w;
+    float ah = (float)alloc_h;
+    float u_lo = 0.5f / aw;
+    float v_lo = 0.5f / ah;
+    float u_hi = ((float)active_w - 0.5f) / aw;
+    float v_hi = ((float)active_h - 0.5f) / ah;
+    if (active_w < alloc_w && (alloc_w & (alloc_w - 1)) != 0) {
+        u_hi = nextafterf(u_hi, 0.0f);
+    }
+    if (active_h < alloc_h && (alloc_h & (alloc_h - 1)) != 0) {
+        v_hi = nextafterf(v_hi, 0.0f);
+    }
+    if (u_lo > u_hi) {
+        u_lo = u_hi;
+    }
+    if (v_lo > v_hi) {
+        v_lo = v_hi;
+    }
+    out[0] = u_lo;
+    out[1] = v_lo;
+    out[2] = u_hi;
+    out[3] = v_hi;
+}
+
+static void set_lens_extent(vk *v, int s, uint32_t idx, const image *im) {
+    if (v->lens_extents.mapped == NULL || idx >= LENS_EXTENTS_COUNT) {
+        return;
+    }
+    float bounds[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    if (im != NULL && im->image != VK_NULL_HANDLE && im->w > 0 && im->h > 0 && im->active_w > 0 && im->active_h > 0) {
+        lens_uv_bounds(im->active_w, im->active_h, im->w, im->h, bounds);
+    }
+    float *dst = (float *)((uint8_t *)v->lens_extents.mapped + (size_t)s * (size_t)v->lens_extents_stride) + idx * 4u;
+    if (memcmp(dst, bounds, sizeof bounds) != 0) {
+        memcpy(dst, bounds, sizeof bounds);
+    }
+}
+
+static bool is_bucket_side(int side, int max_side) {
+    return side == max_side || (side >= 64 && (side & (side - 1)) == 0);
+}
+
+static bool lens_pair_can_reuse(const image *low, int w, int h, int want_w, int want_h, int max_w, int max_h,
+                                bool bucketed, bool allow_hysteresis) {
+    if (low->image == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (!bucketed) {
+        return low->w == w && low->h == h;
+    }
+    if (!allow_hysteresis) {
+        return low->w == want_w && low->h == want_h;
+    }
+    return want_w <= low->w && want_h <= low->h && low->w <= 2 * want_w && low->h <= 2 * want_h &&
+           is_bucket_side(low->w, max_w) && is_bucket_side(low->h, max_h);
+}
+
+static bool fit_lens_pair(vk *v, int s, image *low, image *other, uint32_t tex_slot, int w, int h, bool copy_only,
+                          bool bucketed, bool allow_hysteresis) {
     VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (low->image != VK_NULL_HANDLE && low->w == w && low->h == h) {
+    int want_w = bucketed ? lens_pair_bucket_side(w, v->max_render_w) : w;
+    int want_h = bucketed ? lens_pair_bucket_side(h, v->max_render_h) : h;
+    bool can_reuse =
+        lens_pair_can_reuse(low, w, h, want_w, want_h, v->max_render_w, v->max_render_h, bucketed, allow_hysteresis);
+    if (can_reuse) {
+        low->active_w = w;
+        low->active_h = h;
         if (copy_only) {
             free_image(v, other);
             return true;
         }
-        if (other->image != VK_NULL_HANDLE && other->w == w && other->h == h) {
+        if (other->image != VK_NULL_HANDLE && other->w == low->w && other->h == low->h) {
+            other->active_w = w;
+            other->active_h = h;
             return true;
         }
         free_image(v, other);
         int outer = v->fitting;
         v->fitting = s;
-        bool made = make_image(v, other, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage);
+        bool made = make_image(v, other, low->w, low->h, VK_FORMAT_R16G16B16A16_SFLOAT, usage);
         v->fitting = outer;
+        if (made) {
+            other->active_w = w;
+            other->active_h = h;
+        }
         return made;
     }
-    if (!render_target_fits(v, w, h)) {
+    if (!render_target_fits(v, want_w, want_h)) {
         return false;
     }
-    free_image(v, low);
+    if (low->image != VK_NULL_HANDLE) {
+        write_texture(v, tex_slot, &v->textures[UMBER_ATLAS], s);
+        free_image(v, low);
+    }
     free_image(v, other);
     int outer = v->fitting;
     v->fitting = s;
-    bool made = make_image(v, low, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage) &&
-                (copy_only || make_image(v, other, w, h, VK_FORMAT_R16G16B16A16_SFLOAT, usage));
+    bool made = make_image(v, low, want_w, want_h, VK_FORMAT_R16G16B16A16_SFLOAT, usage) &&
+                (copy_only || make_image(v, other, want_w, want_h, VK_FORMAT_R16G16B16A16_SFLOAT, usage));
     v->fitting = outer;
     if (!made) {
+        free_image(v, low);
         return false;
+    }
+    low->active_w = w;
+    low->active_h = h;
+    if (!copy_only) {
+        other->active_w = w;
+        other->active_h = h;
     }
     write_texture(v, tex_slot, low, s);
     return true;
 }
 
-static bool fit_lens(vk *v, int s, const umber_take *t) {
+static bool fit_lens(vk *v, int s, const umber_take *t, bool bucketed, bool allow_hysteresis) {
     slot *r = &v->slots[s];
     uint32_t l = t->lens;
     VkImage old_low = r->low[l].image;
+    int old_low_w = r->low[l].active_w;
+    int old_low_h = r->low[l].active_h;
     VkImage old_rim = r->rim_low[l].image;
+    int old_rim_w = r->rim_low[l].active_w;
+    int old_rim_h = r->rim_low[l].active_h;
     if (!fit_lens_pair(v, s, &r->low[l], &r->other[l], lens_base(s) + l, t->region[2] / t->factor,
-                       t->region[3] / t->factor, t->copy_only)) {
+                       t->region[3] / t->factor, t->copy_only, bucketed, allow_hysteresis)) {
         r->lens_cache[l].valid = false;
+        set_lens_extent(v, s, l, NULL);
         return false;
     }
+    set_lens_extent(v, s, l, &r->low[l]);
     uint32_t rim_slot = lens_base(s) + UMBER_MAX_LENSES + l;
     bool ok = true;
     if (!t->has_rim) {
@@ -4571,14 +4908,236 @@ static bool fit_lens(vk *v, int s, const umber_take *t) {
             free_image(v, &r->rim_low[l]);
         }
         free_image(v, &r->rim_other[l]);
+        set_lens_extent(v, s, UMBER_MAX_LENSES + l, NULL);
     } else {
         ok = fit_lens_pair(v, s, &r->rim_low[l], &r->rim_other[l], rim_slot, t->rim_region[2] / t->rim_factor,
-                           t->rim_region[3] / t->rim_factor, false);
+                           t->rim_region[3] / t->rim_factor, false, bucketed, allow_hysteresis);
+        set_lens_extent(v, s, UMBER_MAX_LENSES + l, ok ? &r->rim_low[l] : NULL);
     }
-    if (!ok || r->low[l].image != old_low || r->rim_low[l].image != old_rim) {
+    if (!ok || r->low[l].image != old_low || r->low[l].active_w != old_low_w || r->low[l].active_h != old_low_h ||
+        r->rim_low[l].image != old_rim || r->rim_low[l].active_w != old_rim_w || r->rim_low[l].active_h != old_rim_h) {
         r->lens_cache[l].valid = false;
     }
     return ok;
+}
+
+enum { LENS_BUCKET_BUDGET = 128 << 20 };
+
+static uint64_t lens_pair_bytes(int w, int h, bool copy_only) {
+    if (w <= 0 || h <= 0) {
+        return 0;
+    }
+    return (uint64_t)(uint32_t)w * (uint64_t)(uint32_t)h * (copy_only ? UINT64_C(8) : UINT64_C(16));
+}
+
+static uint64_t lens_image_bytes(const image *im) {
+    if (im->image == VK_NULL_HANDLE || im->w <= 0 || im->h <= 0) {
+        return 0;
+    }
+    return (uint64_t)(uint32_t)im->w * (uint64_t)(uint32_t)im->h * UINT64_C(8);
+}
+
+static uint64_t saturating_add_u64(uint64_t a, uint64_t b) {
+    return b > UINT64_MAX - a ? UINT64_MAX : a + b;
+}
+
+static uint64_t plan_bucketed_lens_bytes(const vk *v, int s, const umber_plan *plan, bool allow_hysteresis,
+                                         bool used[UMBER_MAX_LENSES]) {
+    const slot *r = &v->slots[s];
+    if (used != NULL) {
+        memset(used, 0, sizeof(bool) * UMBER_MAX_LENSES);
+    }
+    uint64_t total = 0;
+    for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
+        if (o->kind != UMBER_OP_TAKE) {
+            continue;
+        }
+        const umber_take *t = &o->take;
+        uint32_t l = t->lens;
+        if (used != NULL && l < UMBER_MAX_LENSES) {
+            used[l] = true;
+        }
+        int w = t->region[2] / t->factor;
+        int h = t->region[3] / t->factor;
+        int want_w = lens_pair_bucket_side(w, v->max_render_w);
+        int want_h = lens_pair_bucket_side(h, v->max_render_h);
+        int eff_w = want_w;
+        int eff_h = want_h;
+        if (l < UMBER_MAX_LENSES && lens_pair_can_reuse(&r->low[l], w, h, want_w, want_h, v->max_render_w,
+                                                        v->max_render_h, true, allow_hysteresis)) {
+            eff_w = r->low[l].w;
+            eff_h = r->low[l].h;
+        }
+        total = saturating_add_u64(total, lens_pair_bytes(eff_w, eff_h, t->copy_only));
+        if (t->has_rim) {
+            int rw = t->rim_region[2] / t->rim_factor;
+            int rh = t->rim_region[3] / t->rim_factor;
+            int rwant_w = lens_pair_bucket_side(rw, v->max_render_w);
+            int rwant_h = lens_pair_bucket_side(rh, v->max_render_h);
+            int reff_w = rwant_w;
+            int reff_h = rwant_h;
+            if (l < UMBER_MAX_LENSES && lens_pair_can_reuse(&r->rim_low[l], rw, rh, rwant_w, rwant_h, v->max_render_w,
+                                                            v->max_render_h, true, allow_hysteresis)) {
+                reff_w = r->rim_low[l].w;
+                reff_h = r->rim_low[l].h;
+            }
+            total = saturating_add_u64(total, lens_pair_bytes(reff_w, reff_h, false));
+        }
+    }
+    return total;
+}
+
+static uint64_t slot_unused_lens_bytes(const vk *v, int s, const bool used[UMBER_MAX_LENSES]) {
+    const slot *r = &v->slots[s];
+    uint64_t total = 0;
+    for (uint32_t l = 0; l < UMBER_MAX_LENSES; l++) {
+        if (used[l]) {
+            continue;
+        }
+        total = saturating_add_u64(total, lens_image_bytes(&r->low[l]));
+        total = saturating_add_u64(total, lens_image_bytes(&r->other[l]));
+        total = saturating_add_u64(total, lens_image_bytes(&r->rim_low[l]));
+        total = saturating_add_u64(total, lens_image_bytes(&r->rim_other[l]));
+    }
+    return total;
+}
+
+static void clear_slot_lens_at(vk *v, int s, uint32_t l) {
+    slot *r = &v->slots[s];
+    uint32_t base = lens_base(s);
+    if (r->low[l].image != VK_NULL_HANDLE) {
+        write_texture(v, base + l, &v->textures[UMBER_ATLAS], s);
+        free_image(v, &r->low[l]);
+    }
+    free_image(v, &r->other[l]);
+    if (r->rim_low[l].image != VK_NULL_HANDLE) {
+        write_texture(v, base + UMBER_MAX_LENSES + l, &v->textures[UMBER_ATLAS], s);
+        free_image(v, &r->rim_low[l]);
+    }
+    free_image(v, &r->rim_other[l]);
+    r->lens_cache[l].valid = false;
+    set_lens_extent(v, s, l, NULL);
+    set_lens_extent(v, s, UMBER_MAX_LENSES + l, NULL);
+}
+
+static void clear_slot_lens_pairs(vk *v, int s) {
+    for (uint32_t l = 0; l < UMBER_MAX_LENSES; l++) {
+        clear_slot_lens_at(v, s, l);
+    }
+}
+
+static void free_unused_slot_lens_pairs(vk *v, int s, const bool used[UMBER_MAX_LENSES]) {
+    for (uint32_t l = 0; l < UMBER_MAX_LENSES; l++) {
+        if (!used[l]) {
+            clear_slot_lens_at(v, s, l);
+        }
+    }
+}
+
+static void free_mismatched_slot_lens_pairs(vk *v, int s, const umber_plan *plan, bool bucketed) {
+    slot *r = &v->slots[s];
+    uint32_t base = lens_base(s);
+    for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
+        if (o->kind != UMBER_OP_TAKE) {
+            continue;
+        }
+        const umber_take *t = &o->take;
+        uint32_t l = t->lens;
+        if (l >= UMBER_MAX_LENSES) {
+            continue;
+        }
+        int w = t->region[2] / t->factor;
+        int h = t->region[3] / t->factor;
+        int want_w = bucketed ? lens_pair_bucket_side(w, v->max_render_w) : w;
+        int want_h = bucketed ? lens_pair_bucket_side(h, v->max_render_h) : h;
+        if (r->low[l].image != VK_NULL_HANDLE &&
+            !lens_pair_can_reuse(&r->low[l], w, h, want_w, want_h, v->max_render_w, v->max_render_h, bucketed, false)) {
+            write_texture(v, base + l, &v->textures[UMBER_ATLAS], s);
+            free_image(v, &r->low[l]);
+            free_image(v, &r->other[l]);
+            r->lens_cache[l].valid = false;
+            set_lens_extent(v, s, l, NULL);
+        } else if (t->copy_only) {
+            free_image(v, &r->other[l]);
+        }
+        if (!t->has_rim) {
+            if (r->rim_low[l].image != VK_NULL_HANDLE) {
+                write_texture(v, base + UMBER_MAX_LENSES + l, &v->textures[UMBER_ATLAS], s);
+                free_image(v, &r->rim_low[l]);
+            }
+            free_image(v, &r->rim_other[l]);
+            set_lens_extent(v, s, UMBER_MAX_LENSES + l, NULL);
+        } else {
+            int rw = t->rim_region[2] / t->rim_factor;
+            int rh = t->rim_region[3] / t->rim_factor;
+            int rwant_w = bucketed ? lens_pair_bucket_side(rw, v->max_render_w) : rw;
+            int rwant_h = bucketed ? lens_pair_bucket_side(rh, v->max_render_h) : rh;
+            if (r->rim_low[l].image != VK_NULL_HANDLE &&
+                !lens_pair_can_reuse(&r->rim_low[l], rw, rh, rwant_w, rwant_h, v->max_render_w, v->max_render_h,
+                                     bucketed, false)) {
+                write_texture(v, base + UMBER_MAX_LENSES + l, &v->textures[UMBER_ATLAS], s);
+                free_image(v, &r->rim_low[l]);
+                free_image(v, &r->rim_other[l]);
+                r->lens_cache[l].valid = false;
+                set_lens_extent(v, s, UMBER_MAX_LENSES + l, NULL);
+            }
+        }
+    }
+}
+
+static bool slot_has_lens_pairs(const vk *v, int s) {
+    const slot *r = &v->slots[s];
+    for (uint32_t l = 0; l < UMBER_MAX_LENSES; l++) {
+        if (r->low[l].image != VK_NULL_HANDLE || r->other[l].image != VK_NULL_HANDLE ||
+            r->rim_low[l].image != VK_NULL_HANDLE || r->rim_other[l].image != VK_NULL_HANDLE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool fit_plan_lenses_pass(vk *v, int s, const umber_plan *plan, bool bucketed, bool allow_hysteresis) {
+    for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
+        if (o->kind == UMBER_OP_TAKE && !fit_lens(v, s, &o->take, bucketed, allow_hysteresis)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool fit_plan_lenses(vk *v, int s, const umber_plan *plan) {
+    bool used[UMBER_MAX_LENSES] = {0};
+    uint64_t retained_used = plan_bucketed_lens_bytes(v, s, plan, true, used);
+    uint64_t unused_live = slot_unused_lens_bytes(v, s, used);
+    if (retained_used > (uint64_t)LENS_BUCKET_BUDGET || unused_live > (uint64_t)LENS_BUCKET_BUDGET - retained_used) {
+        free_unused_slot_lens_pairs(v, s, used);
+    }
+    bool try_bucketed = true;
+    bool allow_hysteresis = true;
+    if (retained_used > (uint64_t)LENS_BUCKET_BUDGET) {
+        uint64_t fresh_used = plan_bucketed_lens_bytes(v, s, plan, false, NULL);
+        allow_hysteresis = false;
+        try_bucketed = fresh_used <= (uint64_t)LENS_BUCKET_BUDGET;
+    }
+    bool had_pairs = slot_has_lens_pairs(v, s);
+    if (!allow_hysteresis) {
+        free_mismatched_slot_lens_pairs(v, s, plan, try_bucketed);
+    }
+    if (fit_plan_lenses_pass(v, s, plan, try_bucketed, allow_hysteresis)) {
+        return true;
+    }
+    if ((!try_bucketed && !had_pairs) || !v->starved || v->lost || v->device_lost || v->abandoned_device ||
+        v->unrecoverable) {
+        return false;
+    }
+    v->starved = false;
+    v->error[0] = '\0';
+    clear_slot_lens_pairs(v, s);
+    if (!fit_plan_lenses_pass(v, s, plan, false, false)) {
+        return false;
+    }
+    v->recovered[RECOVERED_MEMORY]++;
+    return true;
 }
 
 typedef struct down_slice {
@@ -4607,7 +5166,7 @@ static bool take_down_direct(vk *v, const image *src, int src_w, int src_h, slot
         aliased ? 1.0f : (float)f,
         linear_light ? 1.0f : 0.0f,
     };
-    return lens_pass_draw(v, r, v->down, src, low, low->w, low->h, down);
+    return lens_pass_draw(v, r, v->down, src, low, low->active_w, low->active_h, down);
 }
 
 static bool run_down_h_strip(vk *v, const image *src, int src_w, int src_h, slot *r, const down_slice *slices,
@@ -4643,8 +5202,8 @@ static bool run_down_h_strip(vk *v, const image *src, int src_w, int src_h, slot
     float H = (float)src_h;
     for (uint32_t k = s0; k < s1; k++) {
         const down_slice *sl = &slices[k];
-        VkViewport vp = {(float)sl->x_off, 0.0f, (float)sl->low->w, (float)sl->mid_h, 0.0f, 1.0f};
-        VkRect2D sc = {{sl->x_off, 0}, {(uint32_t)sl->low->w, (uint32_t)sl->mid_h}};
+        VkViewport vp = {(float)sl->x_off, 0.0f, (float)sl->low->active_w, (float)sl->mid_h, 0.0f, 1.0f};
+        VkRect2D sc = {{sl->x_off, 0}, {(uint32_t)sl->low->active_w, (uint32_t)sl->mid_h}};
         vkCmdSetViewport(r->cmd, 0, 1, &vp);
         vkCmdSetScissor(r->cmd, 0, 1, &sc);
         float down_h[8] = {
@@ -4680,14 +5239,14 @@ static bool run_down_v_strip(vk *v, slot *r, const down_slice *slices, uint32_t 
         float down_v[8] = {
             (float)sl->x_off / mw,
             (float)((int64_t)sl->region[1] - (int64_t)sl->py_lo) / mh,
-            (float)(sl->x_off + sl->low->w) / mw,
+            (float)(sl->x_off + sl->low->active_w) / mw,
             (float)((int64_t)sl->region[1] + (int64_t)sl->region[3] - (int64_t)sl->py_lo) / mh,
             0.0f,
             1.0f / mh,
             (float)sl->factor,
             (float)sl->mid_h,
         };
-        if (!lens_pass_draw(v, r, v->down, mid, sl->low, sl->low->w, sl->low->h, down_v)) {
+        if (!lens_pass_draw(v, r, v->down, mid, sl->low, sl->low->active_w, sl->low->active_h, down_v)) {
             return false;
         }
     }
@@ -4704,7 +5263,7 @@ static bool run_sep_down_slices(vk *v, const image *src, int src_w, int src_h, s
         uint32_t end = pos;
         while (end < sc) {
             int need_x = end > pos ? x_off + 1 : x_off;
-            int lw = slices[end].low->w;
+            int lw = slices[end].low->active_w;
             if (end > pos && need_x + lw > r->down_mid.w) {
                 break;
             }
@@ -4826,30 +5385,30 @@ static bool take_wave_blur_axis(vk *v, slot *r, const umber_plan *plan, uint32_t
         if (!t->copy_only) {
             image *src = vertical ? &r->other[t->lens] : &r->low[t->lens];
             image *dst = vertical ? &r->low[t->lens] : &r->other[t->lens];
-            float c[8] = {0,
-                          0,
-                          1,
-                          1,
-                          vertical ? 0.0f : 1.0f / (float)dst->w,
-                          vertical ? 1.0f / (float)dst->h : 0.0f,
+            float c[8] = {0.0f,
+                          0.0f,
+                          (float)dst->active_w / (float)dst->w,
+                          (float)dst->active_h / (float)dst->h,
+                          vertical ? 0.0f : 1.0f / (float)src->w,
+                          vertical ? 1.0f / (float)src->h : 0.0f,
                           t->sigma,
                           t->radius};
-            if (!lens_pass_draw(v, r, v->blur, src, dst, dst->w, dst->h, c)) {
+            if (!lens_pass_draw(v, r, v->blur, src, dst, dst->active_w, dst->active_h, c)) {
                 return false;
             }
         }
         if (t->has_rim) {
             image *src = vertical ? &r->rim_other[t->lens] : &r->rim_low[t->lens];
             image *dst = vertical ? &r->rim_low[t->lens] : &r->rim_other[t->lens];
-            float c[8] = {0,
-                          0,
-                          1,
-                          1,
-                          vertical ? 0.0f : 1.0f / (float)dst->w,
-                          vertical ? 1.0f / (float)dst->h : 0.0f,
+            float c[8] = {0.0f,
+                          0.0f,
+                          (float)dst->active_w / (float)dst->w,
+                          (float)dst->active_h / (float)dst->h,
+                          vertical ? 0.0f : 1.0f / (float)src->w,
+                          vertical ? 1.0f / (float)src->h : 0.0f,
                           t->rim_sigma,
                           t->rim_radius};
-            if (!lens_pass_draw(v, r, v->blur, src, dst, dst->w, dst->h, c)) {
+            if (!lens_pass_draw(v, r, v->blur, src, dst, dst->active_w, dst->active_h, c)) {
                 return false;
             }
         }
@@ -6251,22 +6810,35 @@ static bool replay_target_matches(const target *t, const umber_plan *plan) {
 }
 
 static int acquire(vk *v, target *t, slot *r, const umber_plan *plan, uint64_t budget_ns, uint64_t start_ns,
-                   uint32_t *swap, bool *skip, bool *busy, bool *mismatch) {
+                   uint32_t *swap, bool *skip, bool *busy, bool *stale, bool *mismatch) {
     *skip = false;
     *busy = false;
+    *stale = false;
     *mismatch = false;
     if (v->abandoned_device || v->unrecoverable) {
         return 0;
     }
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (t->stale || t->swapchain == VK_NULL_HANDLE) {
+        if (target_is_stale(t, plan)) {
+            *skip = true;
+            *stale = true;
+            return 1;
+        }
+        if (t->stale || t->swapchain == VK_NULL_HANDLE ||
+            (t->present_wait_mode != PRESENT_WAIT_OFF && t->present_id_next == 0)) {
             bool empty = false;
-            if (!make_swapchain(v, t, &empty)) {
+            bool became_stale = false;
+            if (!make_swapchain(v, t, plan, &empty, &became_stale)) {
                 return 0;
             }
             if (empty) {
                 t->stale = true;
                 *skip = true;
+                return 1;
+            }
+            if (became_stale || target_is_stale(t, plan)) {
+                *skip = true;
+                *stale = true;
                 return 1;
             }
         }
@@ -6279,14 +6851,27 @@ static int acquire(vk *v, target *t, slot *r, const umber_plan *plan, uint64_t b
             t->capture_presented = false;
             return lose_capture(v, t, "the swapchain's format or readability changed");
         }
+        if (!v->present_fences && has_deferred_idle_presentation(v)) {
+            reclaim_idle_presentation(v);
+            if (v->abandoned_device || v->unrecoverable) {
+                return 0;
+            }
+            if (target_is_stale(t, plan)) {
+                *skip = true;
+                *stale = true;
+                return 1;
+            }
+        }
         uint64_t timeout_ns = remaining_budget(budget_ns, start_ns);
         VkResult a = vkAcquireNextImageKHR(v->device, t->swapchain, timeout_ns, r->acquired, r->acquire_fence, swap);
         if (a == VK_SUCCESS) {
             r->acquire_pending = true;
+            t->swap_used = true;
             return 1;
         }
         if (a == VK_SUBOPTIMAL_KHR) {
             r->acquire_pending = true;
+            t->swap_used = true;
 #ifndef __ANDROID__
             /* platform: Android returns VK_SUBOPTIMAL_KHR on every rotated frame under identity preTransform. */
             t->stale = true;
@@ -7394,10 +7979,8 @@ static bool prepare_frame_uploads(vk *v, slot *r, int s, const umber_plan *plan,
             }
         }
     }
-    for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
-        if (o->kind == UMBER_OP_TAKE && !fit_lens(v, s, &o->take)) {
-            return false;
-        }
+    if (!fit_plan_lenses(v, s, plan)) {
+        return false;
     }
     *ibytes_out = inst_uploaded;
     *abytes_out = abytes;
@@ -8718,9 +9301,29 @@ static int present_frame(vk *v, lane *l, target *t, uint32_t swap) {
         .swapchainCount = 1,
         .pFences = &fence,
     };
+    const void *pnext = v->present_fences ? (const void *)&fenced : NULL;
+    uint64_t present_id = 0;
+    VkPresentId2KHR pid2 = {
+        VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR,
+        .pNext = pnext,
+        .swapchainCount = 1,
+        .pPresentIds = &present_id,
+    };
+    VkPresentIdKHR pid1 = {
+        VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
+        .pNext = pnext,
+        .swapchainCount = 1,
+        .pPresentIds = &present_id,
+    };
+    if ((t->present_wait_mode == PRESENT_WAIT_V2 || t->present_wait_mode == PRESENT_WAIT_V1) &&
+        t->present_id_next != 0) {
+        present_id = t->present_id_next;
+        t->present_id_next = present_id == UINT64_MAX ? 0 : present_id + 1;
+        pnext = t->present_wait_mode == PRESENT_WAIT_V2 ? (const void *)&pid2 : (const void *)&pid1;
+    }
     VkPresentInfoKHR pi = {
         VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .pNext = v->present_fences ? &fenced : NULL,
+        .pNext = pnext,
         .waitSemaphoreCount = 1,
         .pWaitSemaphores = &t->rendered[swap],
         .swapchainCount = 1,
@@ -8736,6 +9339,12 @@ static int present_frame(vk *v, lane *l, target *t, uint32_t swap) {
         return UMBER_FRAME_PRESENT_OUT_OF_DATE;
     }
     if (p == VK_SUBOPTIMAL_KHR) {
+        if (present_id != 0) {
+            t->last_present_id = present_id;
+            if (t->present_id_next == 0) {
+                t->stale = true;
+            }
+        }
 #ifndef __ANDROID__
         /* platform: Android returns VK_SUBOPTIMAL_KHR on every rotated frame under identity preTransform. */
         t->stale = true;
@@ -8743,6 +9352,12 @@ static int present_frame(vk *v, lane *l, target *t, uint32_t swap) {
         return UMBER_FRAME_DRAWN;
     }
     if (p == VK_SUCCESS) {
+        if (present_id != 0) {
+            t->last_present_id = present_id;
+            if (t->present_id_next == 0) {
+                t->stale = true;
+            }
+        }
         return UMBER_FRAME_DRAWN;
     }
     surface_check(v, t, p, "vkQueuePresentKHR");
@@ -8805,10 +9420,24 @@ static bool prepare_frame_slot(vk *v, target *t, lane *l, const umber_plan *plan
     return true;
 }
 
+static void record_frame_cpu_spans(vk *v, umber_record *rec, uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3,
+                                   uint64_t t4, uint64_t acquire_ns, uint64_t slot_wait_ns, bool window) {
+    uint64_t present_ns = acquire_ns + (window ? (now_ns() - t4) : 0);
+    uint64_t prep_total = t1 - t0;
+    uint64_t prep_ns = prep_total > slot_wait_ns ? prep_total - slot_wait_ns : 0;
+    uint64_t upload_body = t2 - t1;
+    rec->cpu_ns[UMBER_SPAN_UPLOAD] = prep_ns + (upload_body > acquire_ns ? upload_body - acquire_ns : 0);
+    rec->cpu_ns[UMBER_SPAN_RECORD] = t3 - t2;
+    rec->cpu_ns[UMBER_SPAN_SUBMIT] = t4 - t3;
+    rec->cpu_ns[UMBER_SPAN_PRESENT] = present_ns;
+    rec->cpu_ns[UMBER_SPAN_WAIT] += slot_wait_ns;
+    v->base.last_slot_wait_ns = slot_wait_ns;
+}
+
 static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *rec) {
     lane *l = &v->lanes[t->lane];
     bool back = t->lane == BACKGROUND, passes = (plan->recording & UMBER_RECORD_PASSES) != 0;
-    bool window = t->surface != VK_NULL_HANDLE, skip = false, busy = false;
+    bool window = t->surface != VK_NULL_HANDLE, skip = false, busy = false, stale = false;
     uint64_t budget_ns = window ? t->acquire_timeout_ns : UINT64_MAX;
     uint64_t wait_start_ns = budget_ns != UINT64_MAX ? now_ns() : 0;
     uint64_t t0 = now_ns();
@@ -8821,6 +9450,11 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
             return UMBER_FRAME_BUSY;
         }
         return 0;
+    }
+    if (target_is_stale(t, plan)) {
+        rec->cpu_ns[UMBER_SPAN_WAIT] += slot_wait_ns;
+        v->base.last_slot_wait_ns = slot_wait_ns;
+        return UMBER_FRAME_STALE;
     }
     slot *r = &v->slots[s];
     uint64_t t1 = now_ns();
@@ -8835,7 +9469,7 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
     uint64_t ta0 = 0, ta1 = 0;
     if (window) {
         ta0 = now_ns();
-        if (!acquire(v, t, r, plan, budget_ns, wait_start_ns, &swap, &skip, &busy, &mismatch)) {
+        if (!acquire(v, t, r, plan, budget_ns, wait_start_ns, &swap, &skip, &busy, &stale, &mismatch)) {
             return 0;
         }
         ta1 = now_ns();
@@ -8845,7 +9479,7 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
         rec->cpu_ns[UMBER_SPAN_PRESENT] = acquire_ns;
         rec->cpu_ns[UMBER_SPAN_WAIT] += slot_wait_ns;
         v->base.last_slot_wait_ns = slot_wait_ns;
-        return busy ? UMBER_FRAME_BUSY : UMBER_FRAME_SKIPPED;
+        return busy ? UMBER_FRAME_BUSY : stale ? UMBER_FRAME_STALE : UMBER_FRAME_SKIPPED;
     }
     if (mismatch || (plan->replay && !replay_target_matches(t, plan))) {
         return UMBER_FRAME_REPLAN;
@@ -8891,16 +9525,7 @@ static int frame_once(vk *v, target *t, const umber_plan *plan, umber_record *re
     if (drawn == 0) {
         return 0;
     }
-    uint64_t present_ns = acquire_ns + (window ? (now_ns() - t4) : 0);
-    uint64_t prep_total = t1 - t0;
-    uint64_t prep_ns = prep_total > slot_wait_ns ? prep_total - slot_wait_ns : 0;
-    uint64_t upload_body = t2 - t1;
-    rec->cpu_ns[UMBER_SPAN_UPLOAD] = prep_ns + (upload_body > acquire_ns ? upload_body - acquire_ns : 0);
-    rec->cpu_ns[UMBER_SPAN_RECORD] = t3 - t2;
-    rec->cpu_ns[UMBER_SPAN_SUBMIT] = t4 - t3;
-    rec->cpu_ns[UMBER_SPAN_PRESENT] = present_ns;
-    rec->cpu_ns[UMBER_SPAN_WAIT] += slot_wait_ns;
-    v->base.last_slot_wait_ns = slot_wait_ns;
+    record_frame_cpu_spans(v, rec, t0, t1, t2, t3, t4, acquire_ns, slot_wait_ns, window);
     return drawn;
 }
 
@@ -8908,7 +9533,7 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     vk *v = (vk *)b;
     target *t = (target *)base;
     entered(v);
-    t->last_busy = false;
+    t->base.last_busy = false;
     unsigned char before[offsetof(umber_record, passes)];
     memcpy(before, rec, sizeof before);
     const umber_plan *active_plan = plan;
@@ -8966,7 +9591,7 @@ static int op_frame(umber_backend *b, umber_target *base, const umber_plan *plan
     rec->recovered_memory = v->recovered[RECOVERED_MEMORY];
     rec->recovered_surfaces = v->recovered[RECOVERED_SURFACES];
     rec->recovered_cpu = v->recovered[RECOVERED_CPU];
-    t->last_busy = drawn == UMBER_FRAME_BUSY;
+    t->base.last_busy = drawn == UMBER_FRAME_BUSY;
     return drawn;
 }
 
@@ -9286,6 +9911,51 @@ static int op_ready(umber_target *base) {
     return 0;
 }
 
+static int op_wait_presents(umber_target *base, uint32_t max_in_flight, uint64_t timeout_ns) {
+    target *t = (target *)base;
+    vk *v = t->v;
+    entered(v);
+    if (v->unrecoverable || v->abandoned_device || v->device_lost || t->surface_lost) {
+        return -1;
+    }
+    if (t->surface == VK_NULL_HANDLE) {
+        return 1;
+    }
+    if (t->swapchain == VK_NULL_HANDLE || t->present_wait_mode == PRESENT_WAIT_OFF ||
+        t->last_present_id <= (uint64_t)max_in_flight) {
+        return 1;
+    }
+    uint64_t target_id = t->last_present_id - (uint64_t)max_in_flight;
+    VkResult r = VK_SUCCESS;
+    const char *what = NULL;
+    if (t->present_wait_mode == PRESENT_WAIT_V2 && v->wait_for_present2 != NULL) {
+        VkPresentWait2InfoKHR info = {
+            VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR,
+            .presentId = target_id,
+            .timeout = timeout_ns,
+        };
+        what = "vkWaitForPresent2KHR";
+        r = v->wait_for_present2(v->device, t->swapchain, &info);
+    } else if (t->present_wait_mode == PRESENT_WAIT_V1 && v->wait_for_present != NULL) {
+        what = "vkWaitForPresentKHR";
+        r = v->wait_for_present(v->device, t->swapchain, target_id, timeout_ns);
+    } else {
+        return 1;
+    }
+    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+        return 1;
+    }
+    if (r == VK_TIMEOUT) {
+        return 0;
+    }
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+        t->stale = true;
+        return 1;
+    }
+    surface_check(v, t, r, what);
+    return -1;
+}
+
 static int op_done(umber_target *base) {
     target *t = (target *)base;
     if (t->last < 0 || !t->captured) {
@@ -9344,7 +10014,7 @@ int umber_vulkan_window_presented(const umber_target *base) {
 
 int umber_vulkan_window_busy(const umber_target *base) {
     const target *t = (const target *)base;
-    return t->surface != VK_NULL_HANDLE && t->last_busy;
+    return t->surface != VK_NULL_HANDLE && base->last_busy;
 }
 
 int umber_vulkan_capture_presented(umber_target *base) {
@@ -9633,12 +10303,12 @@ static int op_prepare(umber_backend *b, const umber_plan *plan) {
             }
         }
         int mid_w = 0, mid_h = 0;
-        for (const umber_op *o = plan->ops; prep_lenses && o < plan->ops + plan->op_count; o++) {
-            if (o->kind == UMBER_OP_TAKE) {
-                if (!fit_lens(v, s, &o->take)) {
-                    return 0;
-                }
-                if ((take_uses_separable(&o->take) || rim_uses_separable(&o->take)) &&
+        if (prep_lenses) {
+            if (!fit_plan_lenses(v, s, plan)) {
+                return 0;
+            }
+            for (const umber_op *o = plan->ops; o < plan->ops + plan->op_count; o++) {
+                if (o->kind == UMBER_OP_TAKE && (take_uses_separable(&o->take) || rim_uses_separable(&o->take)) &&
                     v->slots[0].down_mid.image != VK_NULL_HANDLE) {
                     mid_w = v->slots[0].down_mid.w;
                     mid_h = v->slots[0].down_mid.h;
@@ -9804,6 +10474,7 @@ static void destroy_device_objects(vk *v) {
         free_buffer(v, &v->retired[i].buf);
     }
     free_image(v, &v->dummy);
+    free_buffer(v, &v->lens_extents);
     drop_all_presentation(v);
     for (int i = 0; i <= UMBER_IMAGES; i++) {
         free_image(v, &v->textures[i]);
@@ -9881,7 +10552,9 @@ static void reset_device_state(vk *v) {
     free(v->pages);
     free(v->pending);
     free(v->retired);
-    free(v->presented);
+    if (v->presented != v->presented_inline) {
+        free(v->presented);
+    }
     v->pages = NULL;
     v->page_count = 0;
     v->pending = NULL;
@@ -9933,6 +10606,8 @@ static void reset_device_state(vk *v) {
     v->barrier2 = NULL;
     v->reset_queries = NULL;
     v->release_images = NULL;
+    v->wait_for_present = NULL;
+    v->wait_for_present2 = NULL;
     v->push_descriptor = NULL;
     v->api = 0;
     v->bindless = false;
@@ -9945,9 +10620,15 @@ static void reset_device_state(vk *v) {
     v->max_render_h = 0;
     v->max_buffer_size = 0;
     v->max_storage_range = 0;
+    v->min_ubo_align = 0;
+    v->lens_extents = (buffer){0};
+    v->lens_extents_stride = 0;
     v->own_queue = false;
     v->presents = false;
     v->present_fences = false;
+    v->present_wait_v1 = false;
+    v->present_wait_v2 = false;
+    v->present_wait_mode = PRESENT_WAIT_OFF;
     v->memory = 0;
     v->last = -1;
     v->lost = false;
@@ -10010,6 +10691,7 @@ static const umber_backend_ops OPS = {
     .apart = op_apart,
     .lost = op_lost,
     .ready = op_ready,
+    .wait_presents = op_wait_presents,
     .finish = op_finish,
     .finished = op_finished,
     .prepare = op_prepare,

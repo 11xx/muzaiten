@@ -893,6 +893,13 @@ static const char *op_error(umber_backend *b) {
     return ((wg *)b)->error;
 }
 
+static int op_wait_presents(umber_target *base, uint32_t max_in_flight, uint64_t timeout_ns) {
+    (void)base;
+    (void)max_in_flight;
+    (void)timeout_ns;
+    return 1;
+}
+
 static void op_destroy(umber_backend *b) {
     wg *w = (wg *)b;
     wg_destroy();
@@ -917,6 +924,7 @@ static const umber_backend_ops OPS = {
     .apart = op_apart,
     .lost = op_lost,
     .ready = op_ready,
+    .wait_presents = op_wait_presents,
     .finish = op_finish,
     .finished = op_finished,
     .prepare = op_prepare,

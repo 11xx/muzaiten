@@ -3437,19 +3437,31 @@ static void mzt_sort_list_cmds_by_layer(mzt_ui *ui, uint32_t start) {
 
 /* ==================== Main Frame Builder ==================== */
 
+void mzt_ui_set_scale(mzt_ui *ui, float scale_x, float scale_y) {
+    if (ui == NULL) return;
+    ui->scale_x = (isfinite(scale_x) && scale_x > 0.0f) ? scale_x : 1.0f;
+    ui->scale_y = (isfinite(scale_y) && scale_y > 0.0f) ? scale_y : 1.0f;
+}
+
 bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                         const mzt_ipc_state *ipc,
                         const mzt_renderer *renderer,
                         umber_frame *out_frame) {
+    return mzt_ui_build_frame_viewport(ui, (float)width, (float)height, ipc, renderer, out_frame);
+}
+
+bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
+                                 const mzt_ipc_state *ipc,
+                                 const mzt_renderer *renderer,
+                                 umber_frame *out_frame) {
     if (ui == NULL || ipc == NULL || out_frame == NULL) return false;
-    float sx = 1.0f, sy = 1.0f;
     if (renderer != NULL) {
-        mzt_renderer_scale(renderer, &sx, &sy);
+        ush_geometry_snapshot snap = mzt_renderer_geometry(renderer);
+        float ts = (isfinite(snap.text_scale) && snap.text_scale > 0.0f) ? snap.text_scale : 1.0f;
+        mzt_ui_set_scale(ui, ts, ts);
     }
-    ui->scale_x = (isfinite(sx) && sx > 0.0f) ? sx : 1.0f;
-    ui->scale_y = (isfinite(sy) && sy > 0.0f) ? sy : 1.0f;
-    float vw = (float)(width > 320 ? width : 320);
-    float vh = (float)(height > 240 ? height : 240);
+    float vw = (isfinite(width) && width > 320.0f) ? width : 320.0f;
+    float vh = (isfinite(height) && height > 240.0f) ? height : 240.0f;
 
     ui->last_vw = vw;
     ui->last_vh = vh;

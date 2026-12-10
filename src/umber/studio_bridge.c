@@ -62,6 +62,7 @@ enum {
     H_INSP_LENSES = 407,
     H_INSP_TOTALS = 408,
     H_INSP_EVENTS = 409,
+    H_INSP_GOVERNOR = 410,
 };
 
 enum {
@@ -1320,8 +1321,9 @@ static void sync_tab_inspector(mzt_studio_bridge *b, const mzt_renderer *rnd) {
 
     const char *glass_str = (b->glass_tier == UMBER_GLASS_FALLBACK) ? "fallback"
                           : (b->glass_tier == UMBER_GLASS_REDUCED ? "reduced" : "full");
+    bool gov_on = rnd != NULL && mzt_renderer_governor_enabled(rnd);
 
-    umber_studio_item_desc items[9];
+    umber_studio_item_desc items[10];
     memset(items, 0, sizeof(items));
 
     items[0].handle = H_INSP_CAPTURE;
@@ -1340,31 +1342,39 @@ static void sync_tab_inspector(mzt_studio_bridge *b, const mzt_renderer *rnd) {
     items[1].subtitle = "Umber backdrop refraction / blur tier";
     items[1].group = "Renderer";
     items[1].value = glass_str;
-    items[1].summary = "Controls umber_glass_mode() and Studio live-glass bypass telemetry.";
+    items[1].summary = "Controls ush_host_set_glass_mode() and Studio live-glass bypass telemetry.";
     items[1].widget_kind = UMBER_STUDIO_W_CHOICE;
     items[1].choice_count = 3;
     items[1].choice_values = GLASS_VALS;
     items[1].choice_labels = GLASS_LABELS;
     items[1].choice_active = glass_active;
 
-    items[2].handle = H_INSP_HEAT_METRIC;
-    items[2].label = "Heat Metric";
-    items[2].subtitle = "Element heatmap attribution domain";
-    items[2].group = "Inspector";
-    items[2].value = hm == UMBER_HEAT_GPU ? "gpu" : "cpu";
-    items[2].summary = "Switches umber_inspector heatmap between per-element CPU and GPU timings.";
-    items[2].widget_kind = UMBER_STUDIO_W_CHOICE;
-    items[2].choice_count = 2;
-    items[2].choice_values = HEAT_VALS;
-    items[2].choice_labels = HEAT_LABELS;
-    items[2].choice_active = heat_active;
+    items[2].handle = H_INSP_GOVERNOR;
+    items[2].label = "Adaptive Glass Governor";
+    items[2].subtitle = "Opt-in frame-timing glass tier demotion (off by default)";
+    items[2].group = "Renderer";
+    items[2].value = gov_on ? "true" : "false";
+    items[2].summary = "Enables or disables adaptive frame-budget glass tier scaling via ush_host_set_governor_enabled().";
+    items[2].widget_kind = UMBER_STUDIO_W_TOGGLE;
 
-    items[3].handle = H_INSP_OKLCH_BOXES;
-    items[3].label = "OKLCH Layout Boxes";
-    items[3].subtitle = "Persistent 72-hue graph-colored gishur boxes (Ctrl+B)";
-    items[3].group = "Overlays";
-    items[3].value = b->boxes_on ? "true" : "false";
-    items[3].widget_kind = UMBER_STUDIO_W_TOGGLE;
+    items[3].handle = H_INSP_HEAT_METRIC;
+    items[3].label = "Heat Metric";
+    items[3].subtitle = "Element heatmap attribution domain";
+    items[3].group = "Inspector";
+    items[3].value = hm == UMBER_HEAT_GPU ? "gpu" : "cpu";
+    items[3].summary = "Switches umber_inspector heatmap between per-element CPU and GPU timings.";
+    items[3].widget_kind = UMBER_STUDIO_W_CHOICE;
+    items[3].choice_count = 2;
+    items[3].choice_values = HEAT_VALS;
+    items[3].choice_labels = HEAT_LABELS;
+    items[3].choice_active = heat_active;
+
+    items[4].handle = H_INSP_OKLCH_BOXES;
+    items[4].label = "OKLCH Layout Boxes";
+    items[4].subtitle = "Persistent 72-hue graph-colored gishur boxes (Ctrl+B)";
+    items[4].group = "Overlays";
+    items[4].value = b->boxes_on ? "true" : "false";
+    items[4].widget_kind = UMBER_STUDIO_W_TOGGLE;
 
     const struct {
         uint64_t handle;
@@ -1379,7 +1389,7 @@ static void sync_tab_inspector(mzt_studio_bridge *b, const mzt_renderer *rnd) {
         {H_INSP_EVENTS, "Inspector: Events", "Recovery & overflow indicators",  UMBER_INSPECT_EVENTS},
     };
     for (int i = 0; i < 5; ++i) {
-        int idx = 4 + i;
+        int idx = 5 + i;
         items[idx].handle = layers[i].handle;
         items[idx].label = layers[i].label;
         items[idx].subtitle = layers[i].subtitle;
@@ -1388,7 +1398,7 @@ static void sync_tab_inspector(mzt_studio_bridge *b, const mzt_renderer *rnd) {
         items[idx].widget_kind = UMBER_STUDIO_W_TOGGLE;
     }
 
-    (void)umber_studio_set_items(b->studio, items, 9);
+    (void)umber_studio_set_items(b->studio, items, 10);
 
     const mzt_render_timings *tm = rnd != NULL ? mzt_renderer_timings(rnd) : NULL;
     const char *keys[5] = {"backend", "frames", "last_draw", "glass_tier", "status"};
@@ -1400,7 +1410,8 @@ static void sync_tab_inspector(mzt_studio_bridge *b, const mzt_renderer *rnd) {
              tm != NULL ? (unsigned long long)tm->vk_frames : 0ULL,
              tm != NULL ? (unsigned long long)tm->cpu_frames : 0ULL);
     snprintf(vals_buf[2], sizeof(vals_buf[2]), "%.2f ms", tm != NULL ? tm->last_draw_ms : 0.0);
-    snprintf(vals_buf[3], sizeof(vals_buf[3]), "%s%s", glass_str,
+    snprintf(vals_buf[3], sizeof(vals_buf[3]), "%s (governor=%s)%s", glass_str,
+             gov_on ? "on" : "off",
              umber_studio_live_glass_bypassed(b->studio) ? " [live-bypass]" : "");
     snprintf(vals_buf[4], sizeof(vals_buf[4]), "%s",
              b->diagnostic[0] != '\0' ? b->diagnostic : "ready");
@@ -1416,12 +1427,15 @@ void mzt_studio_bridge_sync(mzt_studio_bridge *b, const mzt_ui *ui, const mzt_re
         b->has_baseline = true;
     }
 
-    float sx = 1.0f, sy = 1.0f;
+    float ts = 1.0f;
     if (rnd != NULL) {
-        mzt_renderer_scale(rnd, &sx, &sy);
+        ush_geometry_snapshot gsnap = mzt_renderer_geometry(rnd);
+        if (isfinite(gsnap.text_scale) && gsnap.text_scale > 0.0f) {
+            ts = gsnap.text_scale;
+        }
     }
-    b->scale_x = sx;
-    b->scale_y = sy;
+    b->scale_x = ts;
+    b->scale_y = ts;
 
     umber_studio_layout lay;
     mzt_studio_bridge_compute_layout(b, win_w, win_h, &lay);
@@ -1448,8 +1462,8 @@ void mzt_studio_bridge_sync(mzt_studio_bridge *b, const mzt_ui *ui, const mzt_re
                            elem_label,
                            b->diagnostic);
     umber_studio_set_toggles(b->studio, b->boxes_on ? 1 : 0, b->help_open ? 1 : 0);
-    umber_studio_set_clock_and_density(b->studio, (uint64_t)mzt_now_ms(), sy);
-    umber_studio_set_surface_scale(b->studio, 0, sx, sy);
+    umber_studio_set_clock_and_density(b->studio, (uint64_t)mzt_now_ms(), ts);
+    umber_studio_set_surface_scale(b->studio, 0, ts, ts);
 
     if (b->active) {
         int tidx = tab_index_from_id(b->active_tab);
@@ -1885,6 +1899,19 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                 push_undo(b, ui);
                 mzt_ui_set_theme(ui, MZT_THEME_LIGHT);
                 b->dirty_count++;
+            } else if (act.item == H_INSP_GLASS) {
+                b->glass_tier = UMBER_GLASS_FULL;
+                b->glass_explicit_fallback = false;
+                if (b->studio != NULL) {
+                    umber_studio_set_glass_tier(b->studio, UMBER_GLASS_FULL, 0);
+                }
+                if (rnd != NULL) {
+                    mzt_renderer_clear_glass_override(rnd);
+                }
+            } else if (act.item == H_INSP_GOVERNOR) {
+                if (rnd != NULL) {
+                    mzt_renderer_set_governor_enabled(rnd, false);
+                }
             }
             break;
         }
@@ -2077,6 +2104,14 @@ bool mzt_studio_bridge_apply_actions(mzt_studio_bridge *b, mzt_ui *ui, mzt_rende
                 if (strcmp(act.val, "reduced") == 0) tier = UMBER_GLASS_REDUCED;
                 else if (strcmp(act.val, "fallback") == 0) { tier = UMBER_GLASS_FALLBACK; fb = true; }
                 mzt_studio_bridge_set_glass_tier(b, rnd, tier, fb);
+            } else if (act.item == H_INSP_GOVERNOR) {
+                bool on = parse_bool_val(act.val);
+                if (rnd != NULL) {
+                    if (on && b->glass_tier == UMBER_GLASS_FULL && !b->glass_explicit_fallback) {
+                        mzt_renderer_clear_glass_override(rnd);
+                    }
+                    mzt_renderer_set_governor_enabled(rnd, on);
+                }
             } else if (act.item == H_INSP_HEAT_METRIC) {
                 b->inspector_heat = strcmp(act.val, "gpu") == 0 ? UMBER_HEAT_GPU : UMBER_HEAT_CPU;
                 umber_studio_inspector_show(b->studio, b->inspector_parts, b->inspector_heat);
@@ -2506,12 +2541,20 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
                 }
             }
             SDL_Window *pop_sdl = ush_studio_window_sdl(b->popout);
+            ush_window_metrics pm;
+            memset(&pm, 0, sizeof(pm));
+            ush_studio_window_metrics(b->popout, &pm);
+            float pop_vx = (pm.logical_w > 0 && isfinite(pm.viewport_w) && pm.viewport_w > 0.0f)
+                ? (pm.viewport_w / (float)pm.logical_w) : 1.0f;
+            float pop_vy = (pm.logical_h > 0 && isfinite(pm.viewport_h) && pm.viewport_h > 0.0f)
+                ? (pm.viewport_h / (float)pm.logical_h) : 1.0f;
             bool pop_redraw = false;
             bool main_redraw = false;
             if (ev->type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
                 pop_redraw = (umber_studio_pointer(b->studio, 1, UMBER_STUDIO_PTR_LEAVE, 0.0f, 0.0f, 0.0f) != 0);
             } else if (ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev->button.button == SDL_BUTTON_LEFT) {
-                (void)umber_studio_pointer(b->studio, 1, UMBER_STUDIO_PTR_DOWN, ev->button.x, ev->button.y, 0.0f);
+                (void)umber_studio_pointer(b->studio, 1, UMBER_STUDIO_PTR_DOWN,
+                                           ev->button.x * pop_vx, ev->button.y * pop_vy, 0.0f);
                 umber_studio_sdl_apply_cursor(&b->cursors, umber_studio_cursor_hint(b->studio));
                 if (pop_sdl != NULL) {
                     if (umber_studio_text_focused(b->studio)) SDL_StartTextInput(pop_sdl);
@@ -2519,18 +2562,20 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
                 }
                 pop_redraw = true;
             } else if (ev->type == SDL_EVENT_MOUSE_BUTTON_UP && ev->button.button == SDL_BUTTON_LEFT) {
-                (void)umber_studio_pointer(b->studio, 1, UMBER_STUDIO_PTR_UP, ev->button.x, ev->button.y, 0.0f);
+                (void)umber_studio_pointer(b->studio, 1, UMBER_STUDIO_PTR_UP,
+                                           ev->button.x * pop_vx, ev->button.y * pop_vy, 0.0f);
                 umber_studio_sdl_apply_cursor(&b->cursors, umber_studio_cursor_hint(b->studio));
                 pop_redraw = true;
             } else if (ev->type == SDL_EVENT_MOUSE_MOTION) {
-                if (umber_studio_pointer(b->studio, 1, UMBER_STUDIO_PTR_MOVE, ev->motion.x, ev->motion.y, 0.0f) &&
+                if (umber_studio_pointer(b->studio, 1, UMBER_STUDIO_PTR_MOVE,
+                                         ev->motion.x * pop_vx, ev->motion.y * pop_vy, 0.0f) &&
                     !umber_studio_value_gesture(b->studio)) {
                     pop_redraw = true;
                 }
                 umber_studio_sdl_apply_cursor(&b->cursors, umber_studio_cursor_hint(b->studio));
             } else if (ev->type == SDL_EVENT_MOUSE_WHEEL) {
                 if (umber_studio_pointer(b->studio, 1, UMBER_STUDIO_PTR_WHEEL,
-                                         ev->wheel.mouse_x, ev->wheel.mouse_y, -ev->wheel.y)) {
+                                         ev->wheel.mouse_x * pop_vx, ev->wheel.mouse_y * pop_vy, -ev->wheel.y)) {
                     pop_redraw = true;
                 }
             } else if (ev->type == SDL_EVENT_TEXT_INPUT && ev->text.text != NULL) {
@@ -3580,10 +3625,11 @@ void mzt_studio_bridge_draw_popout(mzt_studio_bridge *b) {
     ush_studio_window_metrics(b->popout, &m);
     if (m.pixel_w <= 0 || m.pixel_h <= 0) return;
 
-    float sx = (isfinite(m.scale_x) && m.scale_x > 0.0f) ? m.scale_x : 1.0f;
-    float sy = (isfinite(m.scale_y) && m.scale_y > 0.0f) ? m.scale_y : 1.0f;
-    float d = (isfinite(m.density) && m.density > 0.0f) ? m.density : sy;
-    umber_studio_set_surface_scale(b->studio, 1, sx, sy);
+    float ts = (isfinite(m.text_scale) && m.text_scale > 0.0f) ? m.text_scale
+             : ((isfinite(m.density) && m.density > 0.0f) ? m.density : 1.0f);
+    float vw = (isfinite(m.viewport_w) && m.viewport_w > 0.0f) ? m.viewport_w : ((float)m.pixel_w / ts);
+    float vh = (isfinite(m.viewport_h) && m.viewport_h > 0.0f) ? m.viewport_h : ((float)m.pixel_h / ts);
+    umber_studio_set_surface_scale(b->studio, 1, ts, ts);
 
     uint32_t cmd_count = 0U;
     uint32_t clip_count = 0U;
@@ -3614,8 +3660,8 @@ void mzt_studio_bridge_draw_popout(mzt_studio_bridge *b) {
     };
 
     umber_studio_draw_panel(b->studio, &ops,
-                            (umber_rect){0.0f, 0.0f, (float)m.pixel_w, (float)m.pixel_h},
-                            d, 1);
+                            (umber_rect){0.0f, 0.0f, vw * ts, vh * ts},
+                            ts, 1);
 
     if (!cs.oom && b->pop_text != NULL && b->pop_cmds != NULL) {
         for (uint32_t i = 0U; i < cs.txt_fixup_count; ++i) {

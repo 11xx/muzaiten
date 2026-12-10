@@ -450,6 +450,30 @@ float umber_snap_edge(float logical, float scale) {
     return res == 0.0f ? 0.0f : res;
 }
 
+float umber_snap_text_scale(float raw_density, float max_logical_extent, float previous_scale) {
+    bool prev_valid = isfinite(previous_scale) && previous_scale > 0.0f;
+    if (!isfinite(raw_density) || raw_density <= 0.0f) {
+        return prev_valid ? previous_scale : 1.0f;
+    }
+    if (!isfinite(max_logical_extent) || max_logical_extent <= 120.0f) {
+        return prev_valid ? previous_scale : raw_density;
+    }
+    double scaled = (double)raw_density * 120.0;
+    if (!isfinite(scaled)) {
+        return raw_density;
+    }
+    double step = round(scaled);
+    if (step < 1.0) {
+        step = 1.0;
+    }
+    double snapped = step / 120.0;
+    double tol = 0.5 / (double)max_logical_extent + 1e-5;
+    if (fabs((double)raw_density - snapped) <= tol) {
+        return (float)snapped;
+    }
+    return raw_density;
+}
+
 umber_rect umber_snap_rect(float x, float y, float w, float h, float scale_x, float scale_y) {
     umber_rect empty = {0.0f, 0.0f, 0.0f, 0.0f};
     if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || !isfinite(scale_x) || !isfinite(scale_y) ||
@@ -655,6 +679,18 @@ int umber_target_done(umber_target *t) {
 }
 int umber_target_ready(umber_target *t) {
     return t->backend->ops->ready(t);
+}
+int umber_target_wait_presents(umber_target *t, uint32_t max_in_flight, uint64_t timeout_ns) {
+    if (t == NULL || t->backend == NULL || t->backend->ops == NULL || t->backend->ops->wait_presents == NULL) {
+        return 1;
+    }
+    return t->backend->ops->wait_presents(t, max_in_flight, timeout_ns);
+}
+void umber_target_set_stale_check(umber_target *t, umber_stale_check check, void *ctx) {
+    if (t != NULL) {
+        t->stale_check = check;
+        t->stale_ctx = ctx;
+    }
 }
 int umber_background_apart(umber_backend *backend) {
     return backend->ops->apart(backend);
@@ -5596,6 +5632,16 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
             return 0;
         }
     }
+    if (!preparing && target->stale_check != NULL && target->stale_check(target->stale_ctx)) {
+        r->flags |= UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE;
+        if (!background) {
+            g->last = r;
+            g->last_visible_frame = r->frame;
+            g->last_visible_valid = true;
+        }
+        r->memory_allocated = g->backend->ops->memory(g->backend);
+        return UMBER_FRAME_STALE;
+    }
     int tw = 0, th = 0;
     if (target->backend->ops->size != NULL) {
         target->backend->ops->size(target, &tw, &th);
@@ -5614,10 +5660,12 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
     if (!drawn) {
         return 0;
     }
-    if (drawn == UMBER_FRAME_SKIPPED || drawn == UMBER_FRAME_BUSY) {
+    if (drawn == UMBER_FRAME_SKIPPED || drawn == UMBER_FRAME_BUSY || drawn == UMBER_FRAME_STALE) {
         r->flags |= UMBER_RECORD_SKIPPED;
         if (drawn == UMBER_FRAME_BUSY) {
             r->flags |= UMBER_RECORD_BUSY;
+        } else if (drawn == UMBER_FRAME_STALE) {
+            r->flags |= UMBER_RECORD_STALE;
         }
     }
     r->cpu_ns[UMBER_SPAN_WAIT] += overlay_state.waited_ns;
@@ -5661,6 +5709,7 @@ static int draw(umber *g, umber_target *target, const umber_frame *frame, umber_
 int umber_draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *record) {
     int drawn = draw(g, target, frame, record != NULL ? record : &g->scratch[target->background != 0], false);
     target->last_drawn = drawn == UMBER_FRAME_DRAWN;
+    target->last_busy = drawn == UMBER_FRAME_BUSY;
     return drawn != 0;
 }
 

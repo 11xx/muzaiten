@@ -248,6 +248,7 @@ typedef enum umber_record_flag {
     UMBER_RECORD_VIEWPORT_PIXELS = 8, /* viewport_kind_pixels matches submitted viewport extent */
     UMBER_RECORD_VIEWPORT_EXTENT = 16, /* viewport_width and viewport_height hold verified submitted extent */
     UMBER_RECORD_BUSY = 32, /* backend skipped drawing because window acquire or frame slot timed out */
+    UMBER_RECORD_STALE = 64, /* backend skipped drawing because target stale check fired pre-acquire */
 } umber_record_flag;
 
 typedef struct umber_pass_time {
@@ -402,6 +403,13 @@ int umber_target_captured(const umber_target *target, int *w, int *h);
 int umber_target_done(umber_target *target);
 /* Returns non-zero without blocking if TARGET's lane has a free frame slot now. */
 int umber_target_ready(umber_target *target);
+/* Waits until at most MAX_IN_FLIGHT presents remain unpresented on TARGET, bounded by TIMEOUT_NS.
+ * Returns 1 when satisfied (or when unsupported / non-window target), 0 on timeout, -1 on error. */
+int umber_target_wait_presents(umber_target *target, uint32_t max_in_flight, uint64_t timeout_ns);
+typedef bool (*umber_stale_check)(void *ctx);
+/* Registers an optional pre-acquire stale-frame callback on TARGET (NULL clears it).
+ * Returning true before swapchain acquire skips the frame cleanly without acquiring or stalling. */
+void umber_target_set_stale_check(umber_target *target, umber_stale_check check, void *ctx);
 /* Copies TARGET's captured premultiplied RGBA pixels into RGBA; returns 0 on failure. */
 int umber_target_read(umber_target *target, uint8_t *rgba, size_t capacity);
 /* Closes TARGET; window targets block for pending presents. Safe on NULL. */
@@ -565,6 +573,10 @@ typedef struct umber_rect {
 /* Snaps one logical edge at positive finite SCALE to ceilf(logical * scale - 0.5f).
  * Returns 0.0f on non-finite inputs, SCALE <= 0, or overflow, normalising -0.0f to +0.0f. */
 float umber_snap_edge(float logical, float scale);
+
+/* Snaps a pixel-density ratio to the nearest 1/120 Wayland fractional-scale lattice point when
+ * within integer-buffer rounding error at MAX_LOGICAL_EXTENT > 120; preserves off-lattice scales. */
+float umber_snap_text_scale(float raw_density, float max_logical_extent, float previous_scale);
 
 /* Snaps [x, x + w) x [y, y + h) independently per edge at positive finite (SCALE_X, SCALE_Y).
  * Returns {0, 0, 0, 0} on non-finite inputs, non-positive sizes/scales, overflow, or empty result. */

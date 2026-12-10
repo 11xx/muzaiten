@@ -192,6 +192,13 @@ even at exact half-integers. `umber_snap_rect` snaps all four edges independentl
 interval `[rect.x, rect.x + rect.w) x [rect.y, rect.y + rect.h)` so hit-testing agrees with sharp
 pixel-snapped fills, clips, and borders to 0 px.
 
+For typography at fractional display scales, `umber_snap_text_scale(raw_density, max_logical_extent, previous_scale)`
+recovers the exact `1/120` Wayland fractional-scale lattice point whenever `max_logical_extent > 120`
+and `raw_density` lies within integer-buffer rounding error (`0.5 / max_logical_extent + 1e-5`) of a
+lattice point, preventing per-pixel font-strike oscillation during interactive resize. Sub-120 extents
+hold a valid `previous_scale`, invalid densities fall back to `previous_scale` or `1.0f`, and genuinely
+off-lattice scales are returned unchanged.
+
 ## Measuring
 
 `umber_measure(umber, text, length, size, weight, family, wrap, breaks, capacity)` gives a text's
@@ -596,7 +603,13 @@ its surface during the draw: `umber_target_captured` gives it, and `umber_target
 frame only into a buffer that holds it. `umber_target_read` waits for the kept frame;
 `umber_target_done` says, waiting for nothing, whether it has finished, and `umber_target_ready`
 whether a frame drawn into a target now would start without waiting for an earlier frame of its
-lane. Closing an offscreen target waits for nothing: its memory goes once the frames drawn so far
+lane. `umber_target_wait_presents(target, max_in_flight, timeout_ns)` bounds in-flight window
+presents using `VK_KHR_present_wait2` (or `VK_KHR_present_wait` when unavailable), returning `1` when
+satisfied or unsupported, `0` on timeout, and `-1` on unrecoverable error; `umber_vulkan_describe`
+reports `present_wait=wait2|wait1|off`. `umber_target_set_stale_check(target, check, ctx)` registers
+an optional pre-acquire callback that skips stale frames cleanly before swapchain acquire (setting
+`UMBER_RECORD_SKIPPED | UMBER_RECORD_STALE` without acquiring a swapchain image or idling the device).
+Closing an offscreen target waits for nothing: its memory goes once the frames drawn so far
 have finished. A window's target waits for its presents and the device as it closes, as its swapchain must.
 
 Images have explicit lifetimes: `umber_image` makes or replaces one, `umber_image_drop` lets it
@@ -679,8 +692,9 @@ passed to a visible `umber_draw` stays tracked for `umber_finish(umber, NULL)` (
 for deferred timestamps or repeated failure checks) until `umber_forget_record(umber, record)`
 detaches it or a subsequent visible `umber_draw` replaces it. It always holds CPU spans (intake, batching, upload, recording, submit, presenting), the
 frame's whole GPU time (`UMBER_RECORD_GPU_TIMED` in `flags` when backend timestamps arrived,
-`UMBER_RECORD_SKIPPED` when the backend skipped drawing, and `UMBER_RECORD_BUSY` when that skip
-came from a bounded window acquire or slot wait timing out) and counts (instances, draws, pipeline and
+`UMBER_RECORD_SKIPPED` when the backend skipped drawing, `UMBER_RECORD_BUSY` when that skip
+came from a bounded window acquire or slot wait timing out, and `UMBER_RECORD_STALE` when a target
+stale check fired before acquire) and counts (instances, draws, pipeline and
 descriptor binds, pass breaks, lenses drawn and drawn as their fallbacks, bytes uploaded by kind,
 atlas hits, misses and evictions, runs shaped and kept, glyphs drawn, texts whose last pixel lies
 past their box's right edge by more than half a pixel, texts measured since the frame before with

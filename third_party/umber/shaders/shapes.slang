@@ -103,6 +103,17 @@ static const uint COMPACT_GLYPH_EXACT = 2u;
 static const uint COMPACT_IS_RECT = 4u;
 
 [[vk::binding(2, 0)]] StructuredBuffer<CompactInstance> compact_instances;
+
+// Active UV clamp bounds (u_lo, v_lo, u_hi, v_hi) for capacity-bucketed lens backdrops (0..63 main, 64..127 rim).
+struct LensExtents {
+    float4 bounds[2 * MAX_LENSES];
+};
+[[vk::binding(3, 0)]] ConstantBuffer<LensExtents> lens_extents;
+
+float2 clamp_lens_uv(uint lens_idx, float2 uv) {
+    float4 b = lens_extents.bounds[min(lens_idx, 2u * MAX_LENSES - 1u)];
+    return clamp(uv * (b.xy + b.zw), b.xy, b.zw);
+}
 #endif
 
 struct Out {
@@ -422,10 +433,13 @@ float4 lens_composite(Instance i, float2 p) {
     }
 #ifdef UMBER_VK_PAGED
     // Paged Vulkan binds the lens's blurred backdrop directly at binding 0 of set 1.
-    float3 c = page_0.SampleLevel(linear_sampler, (q - region.xy) / region.zw, 0.0).rgb;
+    float3 c = page_0.SampleLevel(linear_sampler, clamp_lens_uv(i.meta.y, (q - region.xy) / region.zw), 0.0).rgb;
     if (dot(smear, smear) > 0.0) {
         for (int s = 1; s < 8; s++) {
-            c += page_0.SampleLevel(linear_sampler, (q + smear * (float(s) / 7.0) - region.xy) / region.zw, 0.0).rgb;
+            c += page_0.SampleLevel(linear_sampler,
+                                    clamp_lens_uv(i.meta.y, (q + smear * (float(s) / 7.0) - region.xy) / region.zw),
+                                    0.0)
+                     .rgb;
         }
         c /= 8.0;
     }
@@ -440,10 +454,11 @@ float4 lens_composite(Instance i, float2 p) {
     }
 #else
     uint t = i.meta.y + frame.lens_base;
-    float3 c = sample_texture(t, (q - region.xy) / region.zw).rgb;
+    float3 c = sample_texture(t, clamp_lens_uv(i.meta.y, (q - region.xy) / region.zw)).rgb;
     if (dot(smear, smear) > 0.0) {
         for (int s = 1; s < 8; s++) {
-            c += sample_texture(t, (q + smear * (float(s) / 7.0) - region.xy) / region.zw).rgb;
+            c += sample_texture(t, clamp_lens_uv(i.meta.y, (q + smear * (float(s) / 7.0) - region.xy) / region.zw))
+                     .rgb;
         }
         c /= 8.0;
     }
@@ -2312,10 +2327,12 @@ float4 material_glow_main(Out input) : SV_Target {
 float4 sample_material_backdrop(Instance i, float2 q, float2 smear) {
     float4 region = i.p1;
 #ifdef UMBER_VK_PAGED
-    float4 c = page_0.SampleLevel(linear_sampler, (q - region.xy) / region.zw, 0.0);
+    float4 c = page_0.SampleLevel(linear_sampler, clamp_lens_uv(i.meta.y, (q - region.xy) / region.zw), 0.0);
     if (dot(smear, smear) > 0.0) {
         for (int s = 1; s < 8; s++) {
-            c += page_0.SampleLevel(linear_sampler, (q + smear * (float(s) / 7.0) - region.xy) / region.zw, 0.0);
+            c += page_0.SampleLevel(linear_sampler,
+                                    clamp_lens_uv(i.meta.y, (q + smear * (float(s) / 7.0) - region.xy) / region.zw),
+                                    0.0);
         }
         c /= 8.0;
     }
@@ -2330,10 +2347,10 @@ float4 sample_material_backdrop(Instance i, float2 q, float2 smear) {
     }
 #else
     uint t = i.meta.y + frame.lens_base;
-    float4 c = sample_texture(t, (q - region.xy) / region.zw);
+    float4 c = sample_texture(t, clamp_lens_uv(i.meta.y, (q - region.xy) / region.zw));
     if (dot(smear, smear) > 0.0) {
         for (int s = 1; s < 8; s++) {
-            c += sample_texture(t, (q + smear * (float(s) / 7.0) - region.xy) / region.zw);
+            c += sample_texture(t, clamp_lens_uv(i.meta.y, (q + smear * (float(s) / 7.0) - region.xy) / region.zw));
         }
         c /= 8.0;
     }
@@ -2345,10 +2362,13 @@ float4 sample_material_backdrop(Instance i, float2 q, float2 smear) {
 float4 sample_material_rim_backdrop(Instance i, float2 q, float2 smear) {
     float4 region = i.c1;
 #ifdef UMBER_VK_PAGED
-    float4 c = page_1.SampleLevel(linear_sampler, (q - region.xy) / region.zw, 0.0);
+    float4 c =
+        page_1.SampleLevel(linear_sampler, clamp_lens_uv(i.meta.y + MAX_LENSES, (q - region.xy) / region.zw), 0.0);
     if (dot(smear, smear) > 0.0) {
         for (int s = 1; s < 8; s++) {
-            c += page_1.SampleLevel(linear_sampler, (q + smear * (float(s) / 7.0) - region.xy) / region.zw, 0.0);
+            c += page_1.SampleLevel(
+                linear_sampler,
+                clamp_lens_uv(i.meta.y + MAX_LENSES, (q + smear * (float(s) / 7.0) - region.xy) / region.zw), 0.0);
         }
         c /= 8.0;
     }
@@ -2363,10 +2383,11 @@ float4 sample_material_rim_backdrop(Instance i, float2 q, float2 smear) {
     }
 #else
     uint t = i.meta.y + frame.lens_base + MAX_LENSES;
-    float4 c = sample_texture(t, (q - region.xy) / region.zw);
+    float4 c = sample_texture(t, clamp_lens_uv(i.meta.y + MAX_LENSES, (q - region.xy) / region.zw));
     if (dot(smear, smear) > 0.0) {
         for (int s = 1; s < 8; s++) {
-            c += sample_texture(t, (q + smear * (float(s) / 7.0) - region.xy) / region.zw);
+            c += sample_texture(
+                t, clamp_lens_uv(i.meta.y + MAX_LENSES, (q + smear * (float(s) / 7.0) - region.xy) / region.zw));
         }
         c /= 8.0;
     }

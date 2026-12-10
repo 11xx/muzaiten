@@ -116,12 +116,21 @@ mzt_sheet mzt_ui_get_sheet(const mzt_ui *ui);
 /* Configures deterministic sheet visual state for offscreen screenshot captures. */
 void mzt_ui_apply_sheet_demo_state(mzt_ui *ui, mzt_sheet sheet, mzt_ipc *ipc);
 
+/* Sets logical-to-device UI scale (1/120-lattice isotropic text_scale from ush_geometry_snapshot). */
+void mzt_ui_set_scale(mzt_ui *ui, float scale_x, float scale_y);
+
 /* Solves ALL geometry via gishur and emits the Umber command list into out_frame.
  * Returned pointers inside out_frame remain valid until the next mzt_ui_build_frame or destroy. */
 bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                         const mzt_ipc_state *ipc_state,
                         const mzt_renderer *renderer,
                         umber_frame *out_frame);
+
+/* Viewport-precision variant accepting unified isotropic float viewport_w/h (pixel / text_scale). */
+bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
+                                 const mzt_ipc_state *ipc_state,
+                                 const mzt_renderer *renderer,
+                                 umber_frame *out_frame);
 
 /* Offsets all emitted commands and clips in FRAME by (dx, dy) for framed Studio canvases. */
 void mzt_ui_offset_frame(mzt_ui *ui, umber_frame *frame, float dx, float dy);

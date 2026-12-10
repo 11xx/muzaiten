@@ -89,6 +89,13 @@ static ush_present_mode resolve_present_mode(void) {
     return USH_PRESENT_FIFO;
 }
 
+static bool resolve_governor_enabled(void) {
+    const char *env = getenv("MUZAITEN_ADAPTIVE_GLASS");
+    if (env == NULL || env[0] == '\0') return false;
+    return strcmp(env, "1") == 0 || strcasecmp(env, "on") == 0 ||
+           strcasecmp(env, "true") == 0 || strcasecmp(env, "yes") == 0;
+}
+
 static const char *glass_mode_label(int mode) {
     switch (mode) {
     case UMBER_GLASS_FULL:     return "full";
@@ -489,18 +496,25 @@ struct mzt_renderer {
     bool verbose;
     bool owns_sdl_video;
 
-    /* Logical window dimensions (layout space) and physical target dimensions (device pixels). */
+    /* Logical window dimensions, physical target dimensions, and 1/120-lattice isotropic viewport. */
     int logical_w;
     int logical_h;
     int pixel_w;
     int pixel_h;
     float scale_x;
     float scale_y;
+    float text_scale;
+    float viewport_w;
+    float viewport_h;
+    uint64_t geometry_gen;
+    bool text_scale_reset_pending;
 
     /* Interactive umber-shell host (owns SDL3 HighDPI window, render thread, governor, visibility). */
     ush_host *host;
     ush_present_mode present_mode;
     umber_text_optics text_optics;
+    mzt_renderer_wake_fn wake_fn;
+    void *wake_user_data;
 
     SDL_Window *window;
     bool window_is_vulkan_wsi;
@@ -514,13 +528,16 @@ struct mzt_renderer {
     bool direct_last_busy;
     bool direct_pending_retry;
 
-    /* Stats tracking for verbose busy-skip, recovery, and governor tier diagnostics. */
+    /* Stats tracking for verbose busy-skip, recovery, stale drops, pacing, and governor diagnostics. */
     uint64_t last_seen_busy_skips;
     uint64_t last_seen_presented;
+    uint64_t last_seen_stale_drops;
+    uint64_t last_seen_present_wait_timeouts;
     bool in_busy_streak;
     int last_logged_glass_mode;
     umber_gate_governor direct_governor;
     bool direct_governor_init;
+    bool governor_enabled;
     bool explicit_glass_override;
 
     char face_paths[MZT_MAX_FACES][PATH_MAX];
@@ -581,26 +598,68 @@ static void rnd_vlog(const mzt_renderer *r, const char *fmt, ...) {
     fflush(stderr);
 }
 
-static void refresh_window_metrics(mzt_renderer *r) {
+static void update_direct_text_scale_and_viewport(mzt_renderer *r, float fallback_density,
+                                                  bool reset_previous, bool has_measured_axis) {
+    if (r == NULL) return;
+    bool valid_axis = has_measured_axis && r->logical_w > 0 && r->logical_h > 0 &&
+                      r->pixel_w > 0 && r->pixel_h > 0;
+    if (!valid_axis) {
+        if (reset_previous) {
+            r->text_scale_reset_pending = true;
+        }
+        float ts = (isfinite(r->text_scale) && r->text_scale > 0.0f)
+                   ? r->text_scale
+                   : ((isfinite(fallback_density) && fallback_density > 0.0f) ? fallback_density : 1.0f);
+        r->text_scale = ts;
+        r->viewport_w = r->pixel_w > 0 ? (float)r->pixel_w / ts : (float)r->logical_w;
+        r->viewport_h = r->pixel_h > 0 ? (float)r->pixel_h / ts : (float)r->logical_h;
+        return;
+    }
+    float max_logical = 0.0f;
+    float raw_density = 1.0f;
+    if (r->logical_w >= r->logical_h) {
+        max_logical = (float)r->logical_w;
+        raw_density = (float)r->pixel_w / (float)r->logical_w;
+    } else {
+        max_logical = (float)r->logical_h;
+        raw_density = (float)r->pixel_h / (float)r->logical_h;
+    }
+    bool do_reset = reset_previous || r->text_scale_reset_pending;
+    r->text_scale_reset_pending = false;
+    float prev_scale = do_reset ? 0.0f : r->text_scale;
+    float ts = ush_snap_text_scale(raw_density, max_logical, prev_scale);
+    if (!isfinite(ts) || ts <= 0.0f) ts = 1.0f;
+    r->text_scale = ts;
+    r->viewport_w = (float)r->pixel_w / ts;
+    r->viewport_h = (float)r->pixel_h / ts;
+}
+
+static void refresh_window_metrics_opts(mzt_renderer *r, bool reset_text_scale) {
     if (r == NULL) return;
     if (r->host != NULL) {
-        int lw = 0, lh = 0, pw = 0, ph = 0;
-        float sx = 1.0f, sy = 1.0f;
-        ush_host_size(r->host, &lw, &lh, &pw, &ph);
-        ush_host_scale(r->host, &sx, &sy);
-        if (lw > 0 && lh > 0) {
-            r->logical_w = lw;
-            r->logical_h = lh;
+        ush_geometry_snapshot snap = ush_host_geometry(r->host);
+        if (snap.logical_w > 0 && snap.logical_h > 0) {
+            r->logical_w = snap.logical_w;
+            r->logical_h = snap.logical_h;
         }
-        if (pw > 0 && ph > 0) {
-            r->pixel_w = pw;
-            r->pixel_h = ph;
+        if (snap.pixel_w > 0 && snap.pixel_h > 0) {
+            r->pixel_w = snap.pixel_w;
+            r->pixel_h = snap.pixel_h;
         }
-        r->scale_x = (isfinite(sx) && sx > 0.0f) ? sx : 1.0f;
-        r->scale_y = (isfinite(sy) && sy > 0.0f) ? sy : 1.0f;
+        r->scale_x = (isfinite(snap.scale_x) && snap.scale_x > 0.0f) ? snap.scale_x : 1.0f;
+        r->scale_y = (isfinite(snap.scale_y) && snap.scale_y > 0.0f) ? snap.scale_y : 1.0f;
+        r->text_scale = (isfinite(snap.text_scale) && snap.text_scale > 0.0f) ? snap.text_scale : 1.0f;
+        r->viewport_w = (isfinite(snap.viewport_w) && snap.viewport_w > 0.0f)
+            ? snap.viewport_w : (r->pixel_w > 0 ? (float)r->pixel_w / r->text_scale : (float)r->logical_w);
+        r->viewport_h = (isfinite(snap.viewport_h) && snap.viewport_h > 0.0f)
+            ? snap.viewport_h : (r->pixel_h > 0 ? (float)r->pixel_h / r->text_scale : (float)r->logical_h);
+        r->geometry_gen = snap.geometry_gen;
         return;
     }
     if (r->window != NULL) {
+        int prev_lw = r->logical_w, prev_lh = r->logical_h;
+        int prev_pw = r->pixel_w, prev_ph = r->pixel_h;
+        float prev_ts = r->text_scale;
         int lw = 0, lh = 0, pw = 0, ph = 0;
         bool has_l = SDL_GetWindowSize(r->window, &lw, &lh) && lw > 0 && lh > 0;
         bool has_p = SDL_GetWindowSizeInPixels(r->window, &pw, &ph) && pw > 0 && ph > 0;
@@ -623,7 +682,16 @@ static void refresh_window_metrics(mzt_renderer *r) {
             ? (float)r->pixel_w / (float)r->logical_w : dens;
         r->scale_y = (r->logical_h > 0 && r->pixel_h > 0)
             ? (float)r->pixel_h / (float)r->logical_h : dens;
+        update_direct_text_scale_and_viewport(r, dens, reset_text_scale, has_l && has_p);
+        if (reset_text_scale || r->logical_w != prev_lw || r->logical_h != prev_lh ||
+            r->pixel_w != prev_pw || r->pixel_h != prev_ph || r->text_scale != prev_ts) {
+            r->geometry_gen++;
+        }
     }
+}
+
+static void refresh_window_metrics(mzt_renderer *r) {
+    refresh_window_metrics_opts(r, false);
 }
 
 void mzt_renderer_set_verbose(mzt_renderer *r, bool verbose) {
@@ -654,21 +722,77 @@ void mzt_renderer_size(const mzt_renderer *r, int *out_logical_w, int *out_logic
     if (out_pixel_h != NULL) *out_pixel_h = r->pixel_h;
 }
 
-void mzt_renderer_scale(const mzt_renderer *r, float *out_scale_x, float *out_scale_y) {
+ush_geometry_snapshot mzt_renderer_geometry(const mzt_renderer *r) {
     if (r == NULL) {
-        if (out_scale_x != NULL) *out_scale_x = 1.0f;
-        if (out_scale_y != NULL) *out_scale_y = 1.0f;
-        return;
+        return (ush_geometry_snapshot){
+            .scale_x = 1.0f,
+            .scale_y = 1.0f,
+            .text_scale = 1.0f,
+        };
     }
     if (r->host != NULL) {
-        float sx = 1.0f, sy = 1.0f;
-        ush_host_scale(r->host, &sx, &sy);
-        if (out_scale_x != NULL) *out_scale_x = (isfinite(sx) && sx > 0.0f) ? sx : 1.0f;
-        if (out_scale_y != NULL) *out_scale_y = (isfinite(sy) && sy > 0.0f) ? sy : 1.0f;
-        return;
+        return ush_host_geometry(r->host);
     }
-    if (out_scale_x != NULL) *out_scale_x = (isfinite(r->scale_x) && r->scale_x > 0.0f) ? r->scale_x : 1.0f;
-    if (out_scale_y != NULL) *out_scale_y = (isfinite(r->scale_y) && r->scale_y > 0.0f) ? r->scale_y : 1.0f;
+    float ts = (isfinite(r->text_scale) && r->text_scale > 0.0f) ? r->text_scale : 1.0f;
+    float vw = (isfinite(r->viewport_w) && r->viewport_w > 0.0f)
+        ? r->viewport_w : (r->pixel_w > 0 ? (float)r->pixel_w / ts : (float)r->logical_w);
+    float vh = (isfinite(r->viewport_h) && r->viewport_h > 0.0f)
+        ? r->viewport_h : (r->pixel_h > 0 ? (float)r->pixel_h / ts : (float)r->logical_h);
+    return (ush_geometry_snapshot){
+        .logical_w = r->logical_w,
+        .logical_h = r->logical_h,
+        .pixel_w = r->pixel_w,
+        .pixel_h = r->pixel_h,
+        .scale_x = (isfinite(r->scale_x) && r->scale_x > 0.0f) ? r->scale_x : 1.0f,
+        .scale_y = (isfinite(r->scale_y) && r->scale_y > 0.0f) ? r->scale_y : 1.0f,
+        .geometry_gen = r->geometry_gen,
+        .text_scale = ts,
+        .viewport_w = vw,
+        .viewport_h = vh,
+    };
+}
+
+void mzt_renderer_scale(const mzt_renderer *r, float *out_scale_x, float *out_scale_y) {
+    ush_geometry_snapshot snap = mzt_renderer_geometry(r);
+    float ts = (isfinite(snap.text_scale) && snap.text_scale > 0.0f) ? snap.text_scale : 1.0f;
+    if (out_scale_x != NULL) *out_scale_x = ts;
+    if (out_scale_y != NULL) *out_scale_y = ts;
+}
+
+void mzt_renderer_set_wake_callback(mzt_renderer *r, mzt_renderer_wake_fn fn, void *user_data) {
+    if (r == NULL) return;
+    r->wake_fn = fn;
+    r->wake_user_data = user_data;
+    if (r->host != NULL) {
+        ush_host_set_wake_callback(r->host, fn, user_data);
+    }
+}
+
+bool mzt_renderer_host_stats(const mzt_renderer *r, ush_host_stats *out_stats) {
+    if (out_stats != NULL) memset(out_stats, 0, sizeof(*out_stats));
+    if (r == NULL || out_stats == NULL || r->host == NULL) return false;
+    ush_host_stats_get(r->host, out_stats);
+    return true;
+}
+
+ush_host_config mzt_renderer_default_host_config(int width, int height, mzt_backend_pref pref) {
+    ush_host_config hcfg = ush_host_config_default();
+    hcfg.title = "Muzaiten";
+    hcfg.width = width > 0 ? width : 1280;
+    hcfg.height = height > 0 ? height : 760;
+    hcfg.backend = (pref == MZT_BACKEND_VULKAN) ? USH_BACKEND_VULKAN
+                 : (pref == MZT_BACKEND_CPU ? USH_BACKEND_CPU : USH_BACKEND_AUTO);
+    hcfg.present_mode = resolve_present_mode();
+    hcfg.offscreen = false;
+    hcfg.resizable = true;
+    hcfg.use_render_thread = true;
+    /* Preserve ush_host_config_default().enable_governor == false unless explicitly opted in. */
+    if (resolve_governor_enabled()) {
+        hcfg.enable_governor = true;
+    }
+    hcfg.frame_budget_ns = UINT64_C(1000000);
+    hcfg.text_optics = resolve_text_optics();
+    return hcfg;
 }
 
 double mzt_renderer_refresh_hz(const mzt_renderer *r) {
@@ -836,7 +960,11 @@ static void attach_vk_overlay(mzt_renderer *r) {
         (void)ush_host_wait_idle(r->host);
     }
     if (r->explicit_glass_override) {
-        umber_glass_mode(r->vk_core, r->glass_mode);
+        if (r->host != NULL) {
+            ush_host_set_glass_mode(r->host, r->glass_mode);
+        } else {
+            umber_glass_mode(r->vk_core, r->glass_mode);
+        }
     }
 #if MUZAITEN_UMBER_DEV_TOOLS
     if (r->hook_studio != NULL) {
@@ -1112,8 +1240,13 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
     r->pixel_h = r->logical_h;
     r->scale_x = 1.0f;
     r->scale_y = 1.0f;
+    r->text_scale = 1.0f;
+    r->viewport_w = (float)r->logical_w;
+    r->viewport_h = (float)r->logical_h;
+    r->geometry_gen = UINT64_C(1);
     r->present_mode = resolve_present_mode();
     r->text_optics = resolve_text_optics();
+    r->governor_enabled = resolve_governor_enabled();
     r->last_logged_glass_mode = (int)UMBER_GLASS_FULL;
     umber_gate_governor_config gcfg = umber_gate_governor_default_config();
     umber_gate_governor_init(&r->direct_governor, &gcfg);
@@ -1130,20 +1263,11 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
     }
 
     /* Interactive desktop window: adopt umber-shell-host (SDL3 HighDPI window, non-blocking
-     * render thread, visibility/occlusion cancellation, busy-frame retry, and frame governor). */
+     * render thread, visibility/occlusion cancellation, busy-frame retry, and opt-in governor). */
     if (!offscreen_only) {
-        ush_host_config hcfg = ush_host_config_default();
-        hcfg.title = "Muzaiten";
-        hcfg.width = r->logical_w;
-        hcfg.height = r->logical_h;
-        hcfg.backend = (pref == MZT_BACKEND_VULKAN) ? USH_BACKEND_VULKAN
-                     : (pref == MZT_BACKEND_CPU ? USH_BACKEND_CPU : USH_BACKEND_AUTO);
+        ush_host_config hcfg = mzt_renderer_default_host_config(r->logical_w, r->logical_h, pref);
         hcfg.present_mode = r->present_mode;
-        hcfg.offscreen = false;
-        hcfg.resizable = true;
-        hcfg.use_render_thread = true;
-        hcfg.enable_governor = true;
-        hcfg.frame_budget_ns = UINT64_C(1000000);
+        hcfg.enable_governor = r->governor_enabled;
         hcfg.faces = r->faces;
         hcfg.face_count = (size_t)r->face_count;
         hcfg.text_optics = r->text_optics;
@@ -1170,8 +1294,9 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
                 r->timings.vk_ready_ms = mzt_now_ms();
                 snprintf(r->badge, sizeof(r->badge), st.wsi_direct ? "VK · WSI" : "VK");
                 snprintf(r->device_desc, sizeof(r->device_desc),
-                         "Vulkan (%s, render-thread, governor)",
-                         r->present_mode == USH_PRESENT_MAILBOX ? "mailbox" : "fifo");
+                         "Vulkan (%s, render-thread, governor=%s)",
+                         r->present_mode == USH_PRESENT_MAILBOX ? "mailbox" : "fifo",
+                         ush_host_governor_enabled(r->host) ? "on" : "off");
                 attach_vk_overlay(r);
             } else {
                 snprintf(r->badge, sizeof(r->badge), "CPU");
@@ -1374,6 +1499,9 @@ void mzt_renderer_destroy(mzt_renderer *r) {
     pthread_mutex_destroy(&r->vk_async.mu);
 
     if (r->host != NULL) {
+        ush_host_set_wake_callback(r->host, NULL, NULL);
+        r->wake_fn = NULL;
+        r->wake_user_data = NULL;
         (void)ush_host_wait_idle(r->host);
 #if MUZAITEN_UMBER_DEV_TOOLS
         if (r->vk_core != NULL) {
@@ -1499,10 +1627,14 @@ void mzt_renderer_resize(mzt_renderer *r, int width, int height) {
     } else {
         r->logical_w = width;
         r->logical_h = height;
-        r->pixel_w = (int)lroundf((float)width * r->scale_x);
-        r->pixel_h = (int)lroundf((float)height * r->scale_y);
+        float raw_sx = (isfinite(r->scale_x) && r->scale_x > 0.0f) ? r->scale_x : 1.0f;
+        float raw_sy = (isfinite(r->scale_y) && r->scale_y > 0.0f) ? r->scale_y : 1.0f;
+        r->pixel_w = (int)lroundf((float)width * raw_sx);
+        r->pixel_h = (int)lroundf((float)height * raw_sy);
         if (r->pixel_w < 1) r->pixel_w = 1;
         if (r->pixel_h < 1) r->pixel_h = 1;
+        update_direct_text_scale_and_viewport(r, raw_sx, false, true);
+        r->geometry_gen++;
     }
     if (!r->vk_target_is_window) {
         (void)ensure_rgba_buf(r, r->pixel_w, r->pixel_h);
@@ -1520,6 +1652,8 @@ void mzt_renderer_set_test_scale(mzt_renderer *r, float sx, float sy) {
     r->pixel_h = (int)lroundf((float)r->logical_h * r->scale_y);
     if (r->pixel_w < 1) r->pixel_w = 1;
     if (r->pixel_h < 1) r->pixel_h = 1;
+    update_direct_text_scale_and_viewport(r, r->scale_x, true, true);
+    r->geometry_gen++;
     if (!r->vk_target_is_window) {
         (void)ensure_rgba_buf(r, r->pixel_w, r->pixel_h);
     }
@@ -1564,9 +1698,11 @@ bool mzt_renderer_observe_window_event(mzt_renderer *r, const SDL_Event *ev, boo
             refresh_window_metrics(r);
             needs_redraw = true;
             handled = true;
-            rnd_vlog(r, "metrics update: logical=%dx%d pixel=%dx%d scale=%.3fx%.3f",
+            rnd_vlog(r, "metrics update: logical=%dx%d pixel=%dx%d scale=%.3fx%.3f text_scale=%.4f viewport=%.1fx%.1f gen=%llu",
                      r->logical_w, r->logical_h, r->pixel_w, r->pixel_h,
-                     (double)r->scale_x, (double)r->scale_y);
+                     (double)r->scale_x, (double)r->scale_y, (double)r->text_scale,
+                     (double)r->viewport_w, (double)r->viewport_h,
+                     (unsigned long long)r->geometry_gen);
         } else if (ev->type == SDL_EVENT_WINDOW_OCCLUDED ||
                    ev->type == SDL_EVENT_WINDOW_HIDDEN ||
                    ev->type == SDL_EVENT_WINDOW_MINIMIZED) {
@@ -1638,7 +1774,7 @@ bool mzt_renderer_observe_window_event(mzt_renderer *r, const SDL_Event *ev, boo
         case SDL_EVENT_WINDOW_RESIZED:
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
         case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
-            refresh_window_metrics(r);
+            refresh_window_metrics_opts(r, ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED);
             if (!r->vk_target_is_window) {
                 (void)ensure_rgba_buf(r, r->pixel_w, r->pixel_h);
             }
@@ -1647,9 +1783,11 @@ bool mzt_renderer_observe_window_event(mzt_renderer *r, const SDL_Event *ev, boo
             }
             needs_redraw = true;
             handled = true;
-            rnd_vlog(r, "metrics update: logical=%dx%d pixel=%dx%d scale=%.3fx%.3f",
+            rnd_vlog(r, "metrics update: logical=%dx%d pixel=%dx%d scale=%.3fx%.3f text_scale=%.4f viewport=%.1fx%.1f gen=%llu",
                      r->logical_w, r->logical_h, r->pixel_w, r->pixel_h,
-                     (double)r->scale_x, (double)r->scale_y);
+                     (double)r->scale_x, (double)r->scale_y, (double)r->text_scale,
+                     (double)r->viewport_w, (double)r->viewport_h,
+                     (unsigned long long)r->geometry_gen);
             break;
         default:
             break;
@@ -1720,6 +1858,21 @@ void mzt_renderer_poll_stats(mzt_renderer *r) {
                  (unsigned long long)st.presented_frames);
     }
     r->last_seen_presented = st.presented_frames;
+    if (st.stale_frame_drops > r->last_seen_stale_drops) {
+        uint64_t sdelta = st.stale_frame_drops - r->last_seen_stale_drops;
+        r->last_seen_stale_drops = st.stale_frame_drops;
+        rnd_vlog(r, "pre-acquire stale-frame drops (+%llu, total=%llu, geom_gen=%llu)",
+                 (unsigned long long)sdelta, (unsigned long long)st.stale_frame_drops,
+                 (unsigned long long)st.geometry_gen);
+    }
+    if (st.present_wait_timeouts > r->last_seen_present_wait_timeouts) {
+        uint64_t tdelta = st.present_wait_timeouts - r->last_seen_present_wait_timeouts;
+        r->last_seen_present_wait_timeouts = st.present_wait_timeouts;
+        rnd_vlog(r, "present_wait2 timeout (+%llu, timeouts=%llu/%llu)",
+                 (unsigned long long)tdelta,
+                 (unsigned long long)st.present_wait_timeouts,
+                 (unsigned long long)st.present_wait_calls);
+    }
     if (st.active_glass_mode != r->last_logged_glass_mode) {
         rnd_vlog(r, "governor glass tier transition: %s -> %s (last_gpu=%.3fms overruns=%llu)",
                  glass_mode_label(r->last_logged_glass_mode),
@@ -1796,13 +1949,66 @@ void mzt_renderer_set_glass_mode(mzt_renderer *r, umber_glass mode) {
     if (r == NULL) return;
     r->glass_mode = mode;
     r->explicit_glass_override = true;
-    if (r->vk_core != NULL) {
-        if (r->host != NULL) (void)ush_host_wait_idle(r->host);
+    if (r->host != NULL) {
+        ush_host_set_glass_mode(r->host, mode);
+        r->last_logged_glass_mode = (int)mode;
+    } else if (r->vk_core != NULL) {
         umber_glass_mode(r->vk_core, mode);
+        r->last_logged_glass_mode = (int)mode;
     }
 }
 
-static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool capture,
+void mzt_renderer_clear_glass_override(mzt_renderer *r) {
+    if (r == NULL) return;
+    r->explicit_glass_override = false;
+    r->glass_mode = UMBER_GLASS_FULL;
+    if (r->host != NULL) {
+        ush_host_clear_glass_override(r->host);
+        r->last_logged_glass_mode = (int)UMBER_GLASS_FULL;
+    } else {
+        umber_gate_governor_config gcfg = umber_gate_governor_default_config();
+        umber_gate_governor_init(&r->direct_governor, &gcfg);
+        r->direct_governor_init = true;
+        if (r->vk_core != NULL) {
+            umber_glass_mode(r->vk_core, UMBER_GLASS_FULL);
+        }
+        r->last_logged_glass_mode = (int)UMBER_GLASS_FULL;
+    }
+}
+
+void mzt_renderer_set_governor_enabled(mzt_renderer *r, bool enabled) {
+    if (r == NULL) return;
+    r->governor_enabled = enabled;
+    if (r->host != NULL) {
+        ush_host_set_governor_enabled(r->host, enabled);
+        if (r->vk_active) {
+            snprintf(r->device_desc, sizeof(r->device_desc),
+                     "Vulkan (%s, render-thread, governor=%s)",
+                     r->present_mode == USH_PRESENT_MAILBOX ? "mailbox" : "fifo",
+                     ush_host_governor_enabled(r->host) ? "on" : "off");
+        }
+    } else {
+        umber_gate_governor_config gcfg = umber_gate_governor_default_config();
+        umber_gate_governor_init(&r->direct_governor, &gcfg);
+        r->direct_governor_init = true;
+        if (!enabled && !r->explicit_glass_override) {
+            r->glass_mode = UMBER_GLASS_FULL;
+            r->last_logged_glass_mode = (int)UMBER_GLASS_FULL;
+            if (r->vk_core != NULL) {
+                umber_glass_mode(r->vk_core, UMBER_GLASS_FULL);
+            }
+        }
+    }
+}
+
+bool mzt_renderer_governor_enabled(const mzt_renderer *r) {
+    if (r == NULL) return false;
+    if (r->host != NULL) return ush_host_governor_enabled(r->host);
+    return r->governor_enabled;
+}
+
+static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
+                          const ush_geometry_snapshot *geom, bool capture,
                           bool is_meaningful, bool skip_overlay) {
     if (r == NULL || frame == NULL) return false;
     double t0 = mzt_now_ms();
@@ -1811,6 +2017,12 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool captur
     r->suppress_overlay = skip_overlay;
 
     if (r->host != NULL) {
+        ush_geometry_snapshot local_geom;
+        const ush_geometry_snapshot *submit_geom = geom;
+        if (submit_geom == NULL) {
+            local_geom = ush_host_geometry(r->host);
+            submit_geom = &local_geom;
+        }
 #if MUZAITEN_UMBER_DEV_TOOLS
         bool has_studio_ov = !skip_overlay && r->hook_studio != NULL &&
                              mzt_studio_bridge_has_overlay(r->hook_studio);
@@ -1850,8 +2062,10 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool captur
                 uint32_t cnt = frame->count;
                 uint32_t ccnt = frame->clip_count;
                 size_t tused = 0U;
+                int ov_pw = submit_geom->pixel_w > 0 ? submit_geom->pixel_w : r->pixel_w;
+                int ov_ph = submit_geom->pixel_h > 0 ? submit_geom->pixel_h : r->pixel_h;
                 (void)mzt_studio_bridge_emit_cpu_overlay(r->hook_studio, r->hook_ui,
-                                                         r->pixel_w, r->pixel_h,
+                                                         ov_pw, ov_ph,
                                                          &tmp_cmds, &cnt, &cap_cmds,
                                                          &tmp_clips, &ccnt, &clip_cap,
                                                          &tmp_txt, &tused, &tcap);
@@ -1860,9 +2074,9 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool captur
                 ov_frame.count = cnt;
                 ov_frame.clips = tmp_clips;
                 ov_frame.clip_count = ccnt;
-                ok = (ush_host_submit_frame(r->host, &ov_frame) == USH_OK);
+                ok = (ush_host_submit_frame_for_geometry(r->host, &ov_frame, submit_geom) == USH_OK);
             } else {
-                ok = (ush_host_submit_frame(r->host, frame) == USH_OK);
+                ok = (ush_host_submit_frame_for_geometry(r->host, frame, submit_geom) == USH_OK);
             }
             free(tmp_txt);
             free(tmp_clips);
@@ -1873,7 +2087,7 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool captur
                 /* Synchronize when dev-tools overlay callback reads UI/Studio state on worker. */
                 (void)ush_host_wait_idle(r->host);
             }
-            ok = (ush_host_submit_frame(r->host, frame) == USH_OK);
+            ok = (ush_host_submit_frame_for_geometry(r->host, frame, submit_geom) == USH_OK);
             if (has_studio_ov) {
                 (void)ush_host_wait_idle(r->host);
             }
@@ -1950,7 +2164,7 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool captur
                 }
             }
         }
-        if (ok && rec != NULL && r->direct_governor_init && !r->explicit_glass_override &&
+        if (ok && rec != NULL && r->governor_enabled && r->direct_governor_init && !r->explicit_glass_override &&
             (rec->flags & UMBER_RECORD_GPU_TIMED) != 0U) {
             umber_glass next_mode = umber_gate_governor_observe(&r->direct_governor, rec->gpu_ns, rec->lenses);
             if ((int)next_mode != r->last_logged_glass_mode) {
@@ -2054,11 +2268,17 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame, bool captur
 }
 
 bool mzt_renderer_draw(mzt_renderer *r, const umber_frame *frame, bool capture, bool is_meaningful) {
-    return draw_internal(r, frame, capture, is_meaningful, false);
+    return draw_internal(r, frame, NULL, capture, is_meaningful, false);
+}
+
+bool mzt_renderer_draw_for_geometry(mzt_renderer *r, const umber_frame *frame,
+                                    const ush_geometry_snapshot *geom,
+                                    bool capture, bool is_meaningful) {
+    return draw_internal(r, frame, geom, capture, is_meaningful, false);
 }
 
 bool mzt_renderer_draw_clean(mzt_renderer *r, const umber_frame *frame, bool capture) {
-    return draw_internal(r, frame, capture, false, true);
+    return draw_internal(r, frame, NULL, capture, false, true);
 }
 
 bool mzt_renderer_save_umbf(const mzt_renderer *r, const umber_frame *frame,

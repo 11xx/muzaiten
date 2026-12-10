@@ -121,14 +121,10 @@ float4 down_main(Out input) : SV_Target {
 
 [shader("fragment")]
 float4 blur_main(Out input) : SV_Target {
-#ifdef UMBER_WGSL
     float2 half_step = 0.5 * abs(pass.texel);
     float2 uv_lo = pass.uv.xy + half_step;
     float2 uv_hi = pass.uv.zw - half_step;
     float4 c0 = source.SampleLevel(clamp(input.uv, uv_lo, uv_hi), 0.0);
-#else
-    float4 c0 = source.SampleLevel(input.uv, 0.0);
-#endif
     float4 diff = float4(0.0);
     float total = 1.0;
     int r = int(pass.radius + 0.5);
@@ -146,15 +142,9 @@ float4 blur_main(Out input) : SV_Target {
         d *= step2;
         float ab = a + b;
         float at = float(i) + b / ab;
-#ifdef UMBER_WGSL
         float2 u0 = clamp(input.uv + pass.texel * at, uv_lo, uv_hi);
         float2 u1 = clamp(input.uv - pass.texel * at, uv_lo, uv_hi);
         diff += (source.SampleLevel(u0, 0.0) + source.SampleLevel(u1, 0.0) - 2.0 * c0) * ab;
-#else
-        diff += (source.SampleLevel(input.uv + pass.texel * at, 0.0) +
-                 source.SampleLevel(input.uv - pass.texel * at, 0.0) - 2.0 * c0) *
-                ab;
-#endif
         total += 2.0 * ab;
     }
     return c0 + diff / total;

@@ -180,9 +180,12 @@ check-install:
 	  '  int32_t clip[4] = {0}; float px = 0.0f, py = 0.0f;' \
 	  '  umber_snap_clip(10.5f, 0.5f, 75.0f, 10.0f, 1.0f, 1.0f, clip);' \
 	  '  umber_logical_to_pixel(10.0f, 20.0f, 1.5f, 2.0f, &px, &py);' \
-	  '  if (umber_snap_edge(85.5f, 1.0f) != 85.0f || r.x != 10.0f || clip[2] != 75 || px != 15.0f || py != 40.0f ||' \
+	  '  if (umber_snap_edge(85.5f, 1.0f) != 85.0f || umber_snap_text_scale(1001.0f / 801.0f, 801.0f, 0.0f) != 1.25f ||' \
+	  '      r.x != 10.0f || clip[2] != 75 || px != 15.0f || py != 40.0f ||' \
+	  '      umber_target_wait_presents(NULL, 1, 0) != 1 ||' \
 	  '      !umber_rect_contains_pixel(r, 10.0f, 0.0f) || umber_rect_contains_pixel(r, 85.0f, 0.0f) ||' \
 	  '      umber_grapheme_next("ab", 2, 0) != 1 || umber_word_next("ab cd", 5, 0) != 2) return 7;' \
+	  '  umber_target_set_stale_check(NULL, NULL, NULL);' \
 	  '  umber_ref_material mat = umber_ref_default_material();' \
 	  '  if (mat.ior < 1.0f) return 6;' \
 	  '  umber_gate_layout gl = umber_gate_layout_for(&mat, 8.0f, 0.0f, 0.0f);' \

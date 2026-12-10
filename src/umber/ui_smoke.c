@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,18 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+typedef struct smoke_wake_state {
+    _Atomic uint32_t calls;
+    _Atomic uint64_t last_gen;
+} smoke_wake_state;
+
+static void smoke_wake_cb(void *user_data, uint64_t geometry_gen) {
+    smoke_wake_state *st = (smoke_wake_state *)user_data;
+    if (st == NULL) return;
+    atomic_store_explicit(&st->last_gen, geometry_gen, memory_order_release);
+    atomic_fetch_add_explicit(&st->calls, 1U, memory_order_acq_rel);
+}
 
 typedef struct snap_buf {
     char *dst;
@@ -4052,6 +4065,173 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         }
         mzt_renderer_set_test_scale(rnd, 1.0f, 1.0f);
         if (!sharp_ok) return false;
+
+        /* S1-S4 regression assertions:
+         * 1. Adaptive glass governor off by default (ush_host_config_default + Muzaiten host config + live renderer).
+         * 2. 1/120-lattice stable text scaling across 800 -> 801 -> 802 at 125% fractional DPI.
+         * 3. Geometry snapshot submission + stale-frame drop + wake callback registration & clean teardown. */
+        {
+            ush_host_config raw_def = ush_host_config_default();
+            if (raw_def.enable_governor) {
+                fprintf(stderr, "smoke-layout: ush_host_config_default().enable_governor must be false\n");
+                return false;
+            }
+            if (getenv("MUZAITEN_ADAPTIVE_GLASS") == NULL) {
+                ush_host_config mzt_def = mzt_renderer_default_host_config(width, height, MZT_BACKEND_AUTO);
+                if (mzt_def.enable_governor || mzt_renderer_governor_enabled(rnd)) {
+                    fprintf(stderr, "smoke-layout: Muzaiten default host config or renderer enabled governor unexpectedly\n");
+                    return false;
+                }
+            }
+            bool orig_gov = mzt_renderer_governor_enabled(rnd);
+            mzt_renderer_set_governor_enabled(rnd, true);
+            if (!mzt_renderer_governor_enabled(rnd)) {
+                fprintf(stderr, "smoke-layout: mzt_renderer_set_governor_enabled(true) did not take effect\n");
+                return false;
+            }
+            mzt_renderer_set_glass_mode(rnd, UMBER_GLASS_REDUCED);
+            mzt_renderer_clear_glass_override(rnd);
+            mzt_renderer_set_governor_enabled(rnd, orig_gov);
+            if (mzt_renderer_governor_enabled(rnd) != orig_gov) {
+                fprintf(stderr, "smoke-layout: mzt_renderer_set_governor_enabled restore failed\n");
+                return false;
+            }
+
+            /* S2: 1/120-lattice stability across 800 -> 801 -> 802 at 125% scale. */
+            const float u800 = umber_snap_text_scale(1000.0f / 800.0f, 800.0f, 0.0f);
+            const float u801 = umber_snap_text_scale(1001.0f / 801.0f, 801.0f, u800);
+            const float u802 = umber_snap_text_scale(1003.0f / 802.0f, 802.0f, u801);
+            const float h800 = ush_snap_text_scale(1000.0f / 800.0f, 800.0f, 0.0f);
+            const float h801 = ush_snap_text_scale(1001.0f / 801.0f, 801.0f, h800);
+            const float h802 = ush_snap_text_scale(1003.0f / 802.0f, 802.0f, h801);
+            if (u800 != 1.25f || u801 != 1.25f || u802 != 1.25f ||
+                h800 != 1.25f || h801 != 1.25f || h802 != 1.25f) {
+                fprintf(stderr, "smoke-layout: 1/120-lattice text_scale drift (u=%.6f,%.6f,%.6f h=%.6f,%.6f,%.6f)\n",
+                        (double)u800, (double)u801, (double)u802,
+                        (double)h800, (double)h801, (double)h802);
+                return false;
+            }
+
+            const int frac_widths[3] = {800, 801, 802};
+            const int frac_pixels[3] = {1000, 1001, 1003};
+            float label_widths[3] = {0.0f, 0.0f, 0.0f};
+            mzt_renderer_resize(rnd, 800, 600);
+            mzt_renderer_set_test_scale(rnd, 1.25f, 1.25f);
+            uint64_t prev_gen = 0U;
+            for (int fi = 0; fi < 3; ++fi) {
+                if (fi > 0) {
+                    mzt_renderer_resize(rnd, frac_widths[fi], 600);
+                }
+                ush_geometry_snapshot g = mzt_renderer_geometry(rnd);
+                if (g.text_scale != 1.25f || g.pixel_w != frac_pixels[fi] ||
+                    fabsf(g.viewport_w - ((float)frac_pixels[fi] / 1.25f)) > 0.001f ||
+                    g.geometry_gen <= prev_gen) {
+                    fprintf(stderr, "smoke-layout: S2 geometry snapshot mismatch at w=%d (ts=%.6f pw=%d vw=%.3f gen=%llu)\n",
+                            frac_widths[fi], (double)g.text_scale, g.pixel_w, (double)g.viewport_w,
+                            (unsigned long long)g.geometry_gen);
+                    mzt_renderer_resize(rnd, width, height);
+                    mzt_renderer_set_test_scale(rnd, 1.0f, 1.0f);
+                    return false;
+                }
+                prev_gen = g.geometry_gen;
+                mzt_ui_set_scale(ui, g.text_scale, g.text_scale);
+                label_widths[fi] = mzt_measure_text_w(ui, "Smooth Resize!", STYLE_TITLE);
+            }
+            if (!(label_widths[0] > 0.0f) ||
+                label_widths[0] != label_widths[1] ||
+                label_widths[1] != label_widths[2]) {
+                fprintf(stderr, "smoke-layout: 14-unit label width jittered at 125%% (%.4f vs %.4f vs %.4f)\n",
+                        (double)label_widths[0], (double)label_widths[1], (double)label_widths[2]);
+                mzt_renderer_resize(rnd, width, height);
+                mzt_renderer_set_test_scale(rnd, 1.0f, 1.0f);
+                return false;
+            }
+            mzt_renderer_resize(rnd, width, height);
+            mzt_renderer_set_test_scale(rnd, 1.0f, 1.0f);
+            mzt_ui_set_scale(ui, 1.0f, 1.0f);
+
+            /* S3+S4: renderer geometry-snapshot submit + wake callback registration/teardown. */
+            smoke_wake_state rnd_wake;
+            atomic_init(&rnd_wake.calls, 0U);
+            atomic_init(&rnd_wake.last_gen, UINT64_C(0));
+            mzt_renderer_set_wake_callback(rnd, smoke_wake_cb, &rnd_wake);
+            ush_geometry_snapshot cur_g = mzt_renderer_geometry(rnd);
+            if (!mzt_ui_build_frame_viewport(ui, cur_g.viewport_w, cur_g.viewport_h, st, rnd, &uf) ||
+                !mzt_renderer_draw_for_geometry(rnd, &uf, &cur_g, false, false)) {
+                mzt_ui_post_draw_scrub(ui);
+                mzt_renderer_set_wake_callback(rnd, NULL, NULL);
+                fprintf(stderr, "smoke-layout: mzt_renderer_draw_for_geometry failed\n");
+                return false;
+            }
+            mzt_ui_post_draw_scrub(ui);
+            mzt_renderer_set_wake_callback(rnd, NULL, NULL);
+
+            /* Offscreen ush_host render-thread stale-frame drop & wake callback verification. */
+            size_t face_count = 0U;
+            const umber_face *faces = mzt_renderer_faces(rnd, &face_count);
+            ush_host_config ocfg = ush_host_config_default();
+            ocfg.width = 800;
+            ocfg.height = 600;
+            ocfg.backend = USH_BACKEND_CPU;
+            ocfg.offscreen = true;
+            ocfg.use_render_thread = true;
+            ocfg.faces = faces;
+            ocfg.face_count = face_count;
+            ush_host *ohost = NULL;
+            if (ush_host_open(&ocfg, &ohost) != USH_OK || ohost == NULL) {
+                fprintf(stderr, "smoke-layout: offscreen ush_host_open failed\n");
+                return false;
+            }
+            if (ush_host_governor_enabled(ohost)) {
+                ush_host_close(ohost);
+                fprintf(stderr, "smoke-layout: offscreen ush_host enabled governor by default\n");
+                return false;
+            }
+            smoke_wake_state host_wake;
+            atomic_init(&host_wake.calls, 0U);
+            atomic_init(&host_wake.last_gen, UINT64_C(0));
+            ush_host_set_wake_callback(ohost, smoke_wake_cb, &host_wake);
+            ush_geometry_snapshot stale_snap = ush_host_geometry(ohost);
+            if (!ush_host_note_geometry_change(ohost, 801, 600, 1001, 750)) {
+                ush_host_set_wake_callback(ohost, NULL, NULL);
+                ush_host_close(ohost);
+                fprintf(stderr, "smoke-layout: ush_host_note_geometry_change returned false\n");
+                return false;
+            }
+            ush_geometry_snapshot fresh_snap = ush_host_geometry(ohost);
+            if (fresh_snap.text_scale != 1.25f ||
+                fabsf(fresh_snap.viewport_w - (1001.0f / 1.25f)) > 0.001f ||
+                fresh_snap.geometry_gen <= stale_snap.geometry_gen) {
+                ush_host_set_wake_callback(ohost, NULL, NULL);
+                ush_host_close(ohost);
+                fprintf(stderr, "smoke-layout: ush_host fresh geometry mismatch (ts=%.4f vw=%.3f gen=%llu)\n",
+                        (double)fresh_snap.text_scale, (double)fresh_snap.viewport_w,
+                        (unsigned long long)fresh_snap.geometry_gen);
+                return false;
+            }
+            umber_frame empty_f = {0};
+            empty_f.clear = MZT_RGBA(24, 24, 28, 255);
+            if (ush_host_submit_frame_for_geometry(ohost, &empty_f, &stale_snap) != USH_OK ||
+                ush_host_wait_idle(ohost) != USH_OK) {
+                ush_host_set_wake_callback(ohost, NULL, NULL);
+                ush_host_close(ohost);
+                fprintf(stderr, "smoke-layout: ush_host stale submit/wait failed\n");
+                return false;
+            }
+            ush_host_stats hst;
+            memset(&hst, 0, sizeof(hst));
+            ush_host_stats_get(ohost, &hst);
+            uint32_t wcalls = atomic_load_explicit(&host_wake.calls, memory_order_acquire);
+            uint64_t wgen = atomic_load_explicit(&host_wake.last_gen, memory_order_acquire);
+            ush_host_set_wake_callback(ohost, NULL, NULL);
+            ush_host_close(ohost);
+            if (hst.stale_frame_drops < UINT64_C(1) || wcalls < 1U || wgen != fresh_snap.geometry_gen) {
+                fprintf(stderr, "smoke-layout: stale-frame wake assertion failed (drops=%llu calls=%u wgen=%llu fresh=%llu)\n",
+                        (unsigned long long)hst.stale_frame_drops, wcalls,
+                        (unsigned long long)wgen, (unsigned long long)fresh_snap.geometry_gen);
+                return false;
+            }
+        }
 
         /* Persistent error toast: pushed IPC error must render in crimson error style and survive subsequent updates. */
         mzt_ipc *err_ipc = mzt_ipc_create();

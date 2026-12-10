@@ -4,6 +4,7 @@
 #include "mzt_paths.h"
 
 #include <SDL3/SDL.h>
+#include <umber-shell/host.h>
 #include <umber.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -88,11 +89,15 @@ uint32_t mzt_renderer_text_selection_rects(mzt_renderer *r, const char *text, ui
                                            uint32_t start_byte, uint32_t end_byte,
                                            umber_text_sel_rect *out_rects, uint32_t capacity);
 
+typedef void (*mzt_renderer_wake_fn)(void *user_data, uint64_t geometry_gen);
+
 SDL_Window *mzt_renderer_window(mzt_renderer *r);
 void mzt_renderer_resize(mzt_renderer *r, int width, int height);
 void mzt_renderer_size(const mzt_renderer *r, int *out_logical_w, int *out_logical_h,
                        int *out_pixel_w, int *out_pixel_h);
 void mzt_renderer_scale(const mzt_renderer *r, float *out_scale_x, float *out_scale_y);
+ush_geometry_snapshot mzt_renderer_geometry(const mzt_renderer *r);
+void mzt_renderer_set_wake_callback(mzt_renderer *r, mzt_renderer_wake_fn fn, void *user_data);
 double mzt_renderer_refresh_hz(const mzt_renderer *r);
 void mzt_renderer_set_test_scale(mzt_renderer *r, float sx, float sy);
 bool mzt_renderer_observe_window_event(mzt_renderer *r, const SDL_Event *ev, bool *out_needs_redraw);
@@ -102,6 +107,8 @@ bool mzt_renderer_last_was_busy(const mzt_renderer *r);
 bool mzt_renderer_uses_render_thread(const mzt_renderer *r);
 void mzt_renderer_set_hidden(mzt_renderer *r, bool hidden);
 void mzt_renderer_poll_stats(mzt_renderer *r);
+bool mzt_renderer_host_stats(const mzt_renderer *r, ush_host_stats *out_stats);
+ush_host_config mzt_renderer_default_host_config(int width, int height, mzt_backend_pref pref);
 struct ush_host;
 struct umber_cpu;
 
@@ -119,6 +126,11 @@ const char *mzt_renderer_present_mode_name(const mzt_renderer *r);
 /* Presents FRAME to window (if windowed) and/or captures RGBA into internal buffer if capture==true. */
 bool mzt_renderer_draw(mzt_renderer *r, const umber_frame *frame, bool capture, bool is_meaningful);
 
+/* Presents FRAME bound to a pre-captured geometry snapshot (enables pre-acquire stale-frame drop). */
+bool mzt_renderer_draw_for_geometry(mzt_renderer *r, const umber_frame *frame,
+                                    const ush_geometry_snapshot *geom,
+                                    bool capture, bool is_meaningful);
+
 /* Captures a clean pre-overlay frame (skipping pin/inspector overlays) into internal RGBA buffer. */
 bool mzt_renderer_draw_clean(mzt_renderer *r, const umber_frame *frame, bool capture);
 
@@ -134,6 +146,9 @@ void mzt_renderer_set_studio_hooks(mzt_renderer *r, const mzt_ui *ui, mzt_studio
 void mzt_renderer_sync_studio_recording(mzt_renderer *r);
 void mzt_renderer_set_inspector_parts(mzt_renderer *r, uint32_t parts, umber_inspector_heat heat);
 void mzt_renderer_set_glass_mode(mzt_renderer *r, umber_glass mode);
+void mzt_renderer_clear_glass_override(mzt_renderer *r);
+void mzt_renderer_set_governor_enabled(mzt_renderer *r, bool enabled);
+bool mzt_renderer_governor_enabled(const mzt_renderer *r);
 
 /* Writes the most recently captured straight-RGBA frame to a PNG file via libpng. */
 bool mzt_renderer_save_png(const mzt_renderer *r, const char *path, char *why, size_t why_size);

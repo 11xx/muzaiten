@@ -16,6 +16,7 @@
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -31,6 +32,53 @@ static volatile sig_atomic_t g_sig_quit = 0;
 static void handle_term_signal(int sig) {
     (void)sig;
     g_sig_quit = 1;
+}
+
+typedef struct mzt_wake_ctx {
+    Uint32 event_type;
+    _Atomic bool queued;
+} mzt_wake_ctx;
+
+static void handle_renderer_wake(void *user_data, uint64_t geometry_gen) {
+    mzt_wake_ctx *ctx = (mzt_wake_ctx *)user_data;
+    if (ctx == NULL || ctx->event_type == 0U || ctx->event_type == (Uint32)-1) return;
+    if (atomic_exchange_explicit(&ctx->queued, true, memory_order_acq_rel)) return;
+    SDL_Event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = ctx->event_type;
+    ev.user.code = (Sint32)(geometry_gen & UINT64_C(0x7fffffff));
+    if (!SDL_PushEvent(&ev)) {
+        atomic_store_explicit(&ctx->queued, false, memory_order_release);
+    }
+}
+
+static void map_main_window_pointer_event(SDL_Event *ev, SDL_WindowID main_win_id,
+                                          const ush_geometry_snapshot *snap) {
+    if (ev == NULL || snap == NULL || snap->logical_w <= 0 || snap->logical_h <= 0 ||
+        !isfinite(snap->viewport_w) || snap->viewport_w <= 0.0f ||
+        !isfinite(snap->viewport_h) || snap->viewport_h <= 0.0f) {
+        return;
+    }
+    float rx = snap->viewport_w / (float)snap->logical_w;
+    float ry = snap->viewport_h / (float)snap->logical_h;
+    if (fabsf(rx - 1.0f) < 1e-6f && fabsf(ry - 1.0f) < 1e-6f) {
+        return;
+    }
+    if ((ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev->type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+        (main_win_id == 0U || ev->button.windowID == main_win_id)) {
+        ev->button.x *= rx;
+        ev->button.y *= ry;
+    } else if (ev->type == SDL_EVENT_MOUSE_MOTION &&
+               (main_win_id == 0U || ev->motion.windowID == main_win_id)) {
+        ev->motion.x *= rx;
+        ev->motion.y *= ry;
+        ev->motion.xrel *= rx;
+        ev->motion.yrel *= ry;
+    } else if (ev->type == SDL_EVENT_MOUSE_WHEEL &&
+               (main_win_id == 0U || ev->wheel.windowID == main_win_id)) {
+        ev->wheel.mouse_x *= rx;
+        ev->wheel.mouse_y *= ry;
+    }
 }
 
 typedef struct cli_opts {
@@ -78,6 +126,9 @@ typedef struct cli_opts {
     bool timing;
     bool verbose;
     bool wait_vulkan;
+    bool adaptive_glass;
+    bool has_glass_mode;
+    umber_glass glass_mode;
     int bench_frames;
 } cli_opts;
 
@@ -95,6 +146,8 @@ static void print_usage(const char *prog) {
             "  --no-tray                         Disable StatusNotifierItem system tray icon\n"
             "  --demo-fixture                    Run with built-in offline Classic fixture\n"
             "  --backend auto|cpu|vulkan         Presentation backend (default: auto)\n"
+            "  --adaptive-glass                  Opt in to adaptive frame-budget glass governor (default: off)\n"
+            "  --glass-mode full|reduced|fallback  Override glass quality tier explicitly\n"
             "  --size <WxH>                      Window/render size (default: 1280x800)\n"
             "  --width <px>                      Window/render width (default: 1280)\n"
             "  --height <px>                     Window/render height (default: 800)\n"
@@ -272,6 +325,18 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
                 fprintf(stderr, "Unknown --backend: %s (expected auto|cpu|vulkan)\n", b);
                 return false;
             }
+        } else if (strcmp(a, "--adaptive-glass") == 0) {
+            o->adaptive_glass = true;
+        } else if (strcmp(a, "--glass-mode") == 0 && i + 1 < argc) {
+            const char *gm = argv[++i];
+            if (strcmp(gm, "full") == 0) o->glass_mode = UMBER_GLASS_FULL;
+            else if (strcmp(gm, "reduced") == 0) o->glass_mode = UMBER_GLASS_REDUCED;
+            else if (strcmp(gm, "fallback") == 0) o->glass_mode = UMBER_GLASS_FALLBACK;
+            else {
+                fprintf(stderr, "Unknown --glass-mode: %s (expected full|reduced|fallback)\n", gm);
+                return false;
+            }
+            o->has_glass_mode = true;
         } else if (strcmp(a, "--view") == 0 && i + 1 < argc) {
             const char *v = argv[++i];
             if (!mzt_view_from_name(v, &o->initial_view)) {
@@ -554,9 +619,20 @@ static bool run_bench_frames(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd, const 
                views[vi].total_p50_ms, views[vi].total_p95_ms, views[vi].total_p99_ms);
     }
     printf("}}\n");
+    ush_geometry_snapshot g = mzt_renderer_geometry(rnd);
+    ush_host_stats hst;
+    memset(&hst, 0, sizeof(hst));
+    (void)mzt_renderer_host_stats(rnd, &hst);
     printf("WSI_INFO interactive_direct_wsi=enabled_for_auto_and_vulkan frames_in_flight=2 "
-           "default_present_mode=fifo_tear_free bench_mode=offscreen_no_readback active_backend=%s\n",
-           backend_str);
+           "default_present_mode=fifo_tear_free bench_mode=offscreen_no_readback active_backend=%s "
+           "text_scale=%.4f governor=%s present_wait_calls=%llu present_wait_timeouts=%llu "
+           "stale_frame_drops=%llu\n",
+           backend_str,
+           (double)g.text_scale,
+           mzt_renderer_governor_enabled(rnd) ? "on" : "off",
+           (unsigned long long)hst.present_wait_calls,
+           (unsigned long long)hst.present_wait_timeouts,
+           (unsigned long long)hst.stale_frame_drops);
     fflush(stdout);
     return true;
 }
@@ -566,10 +642,7 @@ static void print_startup_verbose(const mzt_renderer *rnd, const mzt_ipc *ipc,
     if (!opts->verbose || rnd == NULL) return;
     char ts[24];
     mzt_format_wall_ts(ts);
-    int lw = 0, lh = 0, pw = 0, ph = 0;
-    mzt_renderer_size(rnd, &lw, &lh, &pw, &ph);
-    float sx = 1.0f, sy = 1.0f;
-    mzt_renderer_scale(rnd, &sx, &sy);
+    ush_geometry_snapshot g = mzt_renderer_geometry(rnd);
     umber_text_optics opt = mzt_renderer_text_optics(rnd);
     const char *pref = (opts->backend == MZT_BACKEND_AUTO) ? "auto"
                      : (opts->backend == MZT_BACKEND_CPU ? "cpu" : "vulkan");
@@ -579,14 +652,17 @@ static void print_startup_verbose(const mzt_renderer *rnd, const mzt_ipc *ipc,
         : (st != NULL && st->socket_path[0] != '\0' ? st->socket_path : "demo-fixture");
     fprintf(stderr,
             "[%s] startup: pref=%s backend=%s wsi=%s present_mode=%s logical=%dx%d physical=%dx%d "
-            "scale=%.3fx%.3f faces=%d optics=(gamma=%.2f,contrast=%.2f) socket=%s\n",
+            "scale=%.3fx%.3f text_scale=%.4f viewport=%.1fx%.1f governor=%s "
+            "faces=%d optics=(gamma=%.2f,contrast=%.2f) socket=%s\n",
             ts,
             pref,
             mzt_renderer_badge(rnd),
             mzt_renderer_is_wsi_active(rnd) ? "direct" : "offscreen",
             mzt_renderer_present_mode_name(rnd),
-            lw, lh, pw, ph,
-            (double)sx, (double)sy,
+            g.logical_w, g.logical_h, g.pixel_w, g.pixel_h,
+            (double)g.scale_x, (double)g.scale_y,
+            (double)g.text_scale, (double)g.viewport_w, (double)g.viewport_h,
+            mzt_renderer_governor_enabled(rnd) ? "on" : "off",
             mzt_renderer_face_count(rnd),
             (double)opt.gamma, (double)opt.contrast,
             sock);
@@ -878,6 +954,12 @@ int main(int argc, char **argv) {
         return 1;
     }
     mzt_renderer_set_verbose(rnd, opts.verbose);
+    if (opts.adaptive_glass) {
+        mzt_renderer_set_governor_enabled(rnd, true);
+    }
+    if (opts.has_glass_mode) {
+        mzt_renderer_set_glass_mode(rnd, opts.glass_mode);
+    }
 
     mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
     if (ui == NULL) {
@@ -1206,11 +1288,11 @@ int main(int argc, char **argv) {
     (void)sigaction(SIGINT, &sa, NULL);
     (void)sigaction(SIGTERM, &sa, NULL);
 
-    int win_w = opts.width;
-    int win_h = opts.height;
-    int px_w = opts.width;
-    int px_h = opts.height;
-    mzt_renderer_size(rnd, &win_w, &win_h, &px_w, &px_h);
+    ush_geometry_snapshot cur_geom = mzt_renderer_geometry(rnd);
+    int win_w = cur_geom.logical_w > 0 ? cur_geom.logical_w : opts.width;
+    int win_h = cur_geom.logical_h > 0 ? cur_geom.logical_h : opts.height;
+    int vp_wi = cur_geom.viewport_w > 0.0f ? (int)lroundf(cur_geom.viewport_w) : win_w;
+    int vp_hi = cur_geom.viewport_h > 0.0f ? (int)lroundf(cur_geom.viewport_h) : win_h;
     bool running = true;
     bool window_visible = true;
     bool prev_drawable = mzt_renderer_is_drawable(rnd);
@@ -1229,6 +1311,13 @@ int main(int argc, char **argv) {
     ush_event_queue ev_q;
     memset(&ev_q, 0, sizeof(ev_q));
 
+    mzt_wake_ctx wake_ctx;
+    wake_ctx.event_type = SDL_RegisterEvents(1);
+    atomic_init(&wake_ctx.queued, false);
+    if (wake_ctx.event_type != 0U && wake_ctx.event_type != (Uint32)-1) {
+        mzt_renderer_set_wake_callback(rnd, handle_renderer_wake, &wake_ctx);
+    }
+
     while (running) {
         if (g_sig_quit) {
             running = false;
@@ -1243,6 +1332,19 @@ int main(int argc, char **argv) {
                 stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);
                 break;
             }
+            if (wake_ctx.event_type != 0U && wake_ctx.event_type != (Uint32)-1 &&
+                ev.type == wake_ctx.event_type) {
+                atomic_store_explicit(&wake_ctx.queued, false, memory_order_release);
+                cur_geom = mzt_renderer_geometry(rnd);
+                if (cur_geom.logical_w > 0 && cur_geom.logical_h > 0) {
+                    win_w = cur_geom.logical_w;
+                    win_h = cur_geom.logical_h;
+                }
+                vp_wi = cur_geom.viewport_w > 0.0f ? (int)lroundf(cur_geom.viewport_w) : win_w;
+                vp_hi = cur_geom.viewport_h > 0.0f ? (int)lroundf(cur_geom.viewport_h) : win_h;
+                dirty = true;
+                continue;
+            }
 
             /* Observe window visibility, occlusion, scale, and resize transitions before UI routing. */
             bool obs_redraw = false;
@@ -1251,7 +1353,13 @@ int main(int argc, char **argv) {
                 dirty = true;
             }
             if (obs_handled) {
-                mzt_renderer_size(rnd, &win_w, &win_h, &px_w, &px_h);
+                cur_geom = mzt_renderer_geometry(rnd);
+                if (cur_geom.logical_w > 0 && cur_geom.logical_h > 0) {
+                    win_w = cur_geom.logical_w;
+                    win_h = cur_geom.logical_h;
+                }
+                vp_wi = cur_geom.viewport_w > 0.0f ? (int)lroundf(cur_geom.viewport_w) : win_w;
+                vp_hi = cur_geom.viewport_h > 0.0f ? (int)lroundf(cur_geom.viewport_h) : win_h;
                 refresh_hz = mzt_renderer_refresh_hz(rnd);
             }
 
@@ -1261,9 +1369,12 @@ int main(int argc, char **argv) {
             }
 #endif
 
+            /* Map main-window SDL logical pointer coordinates into unified isotropic viewport space. */
+            map_main_window_pointer_event(&ev, main_win_id, &cur_geom);
+
             bool studio_consumed = false;
             if (mzt_studio_bridge_handle_event(studio, ui, rnd, &last_uf, &ev,
-                                               win_w, win_h, win, &studio_consumed)) {
+                                               vp_wi, vp_hi, win, &studio_consumed)) {
                 dirty = true;
             }
             if (studio_consumed) {
@@ -1300,13 +1411,25 @@ int main(int argc, char **argv) {
                 ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
                 ev.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
                 if (win != NULL && ev.window.windowID == main_win_id) {
-                    mzt_renderer_size(rnd, &win_w, &win_h, &px_w, &px_h);
+                    cur_geom = mzt_renderer_geometry(rnd);
+                    if (cur_geom.logical_w > 0 && cur_geom.logical_h > 0) {
+                        win_w = cur_geom.logical_w;
+                        win_h = cur_geom.logical_h;
+                    }
+                    vp_wi = cur_geom.viewport_w > 0.0f ? (int)lroundf(cur_geom.viewport_w) : win_w;
+                    vp_hi = cur_geom.viewport_h > 0.0f ? (int)lroundf(cur_geom.viewport_h) : win_h;
                     refresh_hz = mzt_renderer_refresh_hz(rnd);
                     dirty = true;
                 }
             } else if (ev.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || ev.type == SDL_EVENT_WINDOW_MOVED) {
                 if (win != NULL && ev.window.windowID == main_win_id) {
-                    mzt_renderer_size(rnd, &win_w, &win_h, &px_w, &px_h);
+                    cur_geom = mzt_renderer_geometry(rnd);
+                    if (cur_geom.logical_w > 0 && cur_geom.logical_h > 0) {
+                        win_w = cur_geom.logical_w;
+                        win_h = cur_geom.logical_h;
+                    }
+                    vp_wi = cur_geom.viewport_w > 0.0f ? (int)lroundf(cur_geom.viewport_w) : win_w;
+                    vp_hi = cur_geom.viewport_h > 0.0f ? (int)lroundf(cur_geom.viewport_h) : win_h;
                     refresh_hz = mzt_renderer_refresh_hz(rnd);
                 }
             } else if (ev.type == SDL_EVENT_WINDOW_EXPOSED ||
@@ -1321,7 +1444,7 @@ int main(int argc, char **argv) {
             } else if (window_visible) {
                 SDL_Event app_ev = ev;
                 umber_studio_layout slay;
-                mzt_studio_bridge_compute_layout(studio, win_w, win_h, &slay);
+                mzt_studio_bridge_compute_layout(studio, vp_wi, vp_hi, &slay);
                 if (slay.is_framed) {
                     if (app_ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || app_ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
                         app_ev.button.x -= slay.canvas_rect.x;
@@ -1496,7 +1619,7 @@ int main(int argc, char **argv) {
         if (mzt_ui_take_studio_toggle_request(ui)) {
             mzt_studio_bridge_set_active(studio, !mzt_studio_bridge_active(studio));
             mzt_renderer_sync_studio_recording(rnd);
-            mzt_studio_bridge_sync(studio, ui, rnd, win_w, win_h);
+            mzt_studio_bridge_sync(studio, ui, rnd, vp_wi, vp_hi);
             dirty = true;
         }
         if (mzt_ui_take_pin_arm_request(ui)) {
@@ -1538,21 +1661,38 @@ int main(int argc, char **argv) {
             double frame_start_ms = mzt_now_ms();
             umber_frame uf = {0};
             bool meaningful = (st->conn == MZT_CONN_DEMO || (st->initial_status_done && st->initial_queue_done));
+            ush_geometry_snapshot snap = mzt_renderer_geometry(rnd);
+            cur_geom = snap;
+            if (snap.logical_w > 0 && snap.logical_h > 0) {
+                win_w = snap.logical_w;
+                win_h = snap.logical_h;
+            }
+            float ts = (isfinite(snap.text_scale) && snap.text_scale > 0.0f) ? snap.text_scale : 1.0f;
+            float vp_w = (isfinite(snap.viewport_w) && snap.viewport_w > 0.0f) ? snap.viewport_w : (float)win_w;
+            float vp_h = (isfinite(snap.viewport_h) && snap.viewport_h > 0.0f) ? snap.viewport_h : (float)win_h;
+            vp_wi = (int)lroundf(vp_w);
+            vp_hi = (int)lroundf(vp_h);
+            mzt_ui_set_scale(ui, ts, ts);
+
             umber_studio_layout slay;
-            mzt_studio_bridge_compute_layout(studio, win_w, win_h, &slay);
-            int app_w = (int)lroundf(slay.canvas_rect.w > 1.0f ? slay.canvas_rect.w : (float)win_w);
-            int app_h = (int)lroundf(slay.canvas_rect.h > 1.0f ? slay.canvas_rect.h : (float)win_h);
+            mzt_studio_bridge_compute_layout(studio, vp_wi, vp_hi, &slay);
+            float app_w = slay.is_framed
+                ? (slay.canvas_rect.w > 1.0f ? slay.canvas_rect.w : vp_w)
+                : vp_w;
+            float app_h = slay.is_framed
+                ? (slay.canvas_rect.h > 1.0f ? slay.canvas_rect.h : vp_h)
+                : vp_h;
             bool draw_busy = false;
-            if (mzt_ui_build_frame(ui, app_w, app_h, st, rnd, &uf)) {
+            if (mzt_ui_build_frame_viewport(ui, app_w, app_h, st, rnd, &uf)) {
                 if (slay.is_framed) {
                     mzt_ui_offset_frame(ui, &uf, slay.canvas_rect.x, slay.canvas_rect.y);
                 }
                 if (mzt_studio_bridge_has_overlay(studio)) {
-                    mzt_studio_bridge_sync(studio, ui, rnd, win_w, win_h);
+                    mzt_studio_bridge_sync(studio, ui, rnd, vp_wi, vp_hi);
                 }
                 (void)mzt_studio_bridge_process_pending_shot(studio, ui, rnd, &uf);
-                (void)mzt_studio_bridge_update_thumb(studio, ui, rnd, &uf, win_w, win_h);
-                mzt_renderer_draw(rnd, &uf, false, meaningful);
+                (void)mzt_studio_bridge_update_thumb(studio, ui, rnd, &uf, vp_wi, vp_hi);
+                mzt_renderer_draw_for_geometry(rnd, &uf, &snap, false, meaningful);
                 draw_busy = mzt_renderer_last_was_busy(rnd);
                 mzt_studio_bridge_draw_popout(studio);
                 last_uf = uf;
@@ -1616,6 +1756,29 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Retire wake callback synchronously before leaving wake_ctx scope or destroying host. */
+    mzt_renderer_set_wake_callback(rnd, NULL, NULL);
+    if (opts.verbose) {
+        ush_host_stats hst;
+        if (mzt_renderer_host_stats(rnd, &hst)) {
+            char ts_buf[24];
+            mzt_format_wall_ts(ts_buf);
+            ush_geometry_snapshot fg = mzt_renderer_geometry(rnd);
+            fprintf(stderr,
+                    "[%s] shutdown: presented=%llu busy_skips=%llu stale_drops=%llu "
+                    "present_wait_calls=%llu present_wait_timeouts=%llu "
+                    "text_scale=%.4f governor=%s\n",
+                    ts_buf,
+                    (unsigned long long)hst.presented_frames,
+                    (unsigned long long)hst.busy_skips,
+                    (unsigned long long)hst.stale_frame_drops,
+                    (unsigned long long)hst.present_wait_calls,
+                    (unsigned long long)hst.present_wait_timeouts,
+                    (double)fg.text_scale,
+                    mzt_renderer_governor_enabled(rnd) ? "on" : "off");
+            fflush(stderr);
+        }
+    }
     mzt_ui_save_session(ui, win_w, win_h);
     if (opts.timing) print_timings(rnd, opts.backend);
     if (stop_runtime_on_quit) {
