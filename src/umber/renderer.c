@@ -2204,6 +2204,7 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
                         r->direct_gov_next = (gov_slot + 1) & 1;
                     } else {
                         umber_forget_record(r->vk_core, draw_rec);
+                        studio_rec = NULL;
                     }
                 } else if (!ok && draw_rec != NULL) {
                     umber_forget_record(r->vk_core, draw_rec);
@@ -2257,6 +2258,10 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
         }
 #if MUZAITEN_UMBER_DEV_TOOLS
         if (ok && studio_rec != NULL && r->hook_studio != NULL) {
+            if (studio_rec != &r->last_record && studio_rec->draws > 0U) {
+                umber_forget_record(r->vk_core, &r->last_record);
+                r->last_record = *studio_rec;
+            }
             umber_diagnostics diag;
             memset(&diag, 0, sizeof(diag));
             int has_diag = umber_frame_diagnostics(r->vk_core, studio_rec, &diag);
