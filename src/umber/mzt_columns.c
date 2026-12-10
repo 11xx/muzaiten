@@ -105,6 +105,197 @@ void mzt_col_table_init_tracks(mzt_col_table *tbl) {
     }
 }
 
+void mzt_col_table_init_queue(mzt_col_table *tbl) {
+    if (tbl == NULL) return;
+    memset(tbl, 0, sizeof(*tbl));
+
+    static const struct {
+        mzt_col_kind kind;
+        const char *key;
+        const char *label;
+        float w;
+        float min_w;
+        mzt_col_priority prio;
+        bool absorber;
+        bool visible;
+        bool right_align;
+    } defaults[8] = {
+        {MZT_CK_COVER,    "cover",    "Art",      36.0f,  28.0f, MZT_COL_NORMAL,     false, true, false},
+        {MZT_CK_ARTIST,   "artist",   "Artist",  210.0f,  84.0f, MZT_COL_NORMAL,     false, true, false},
+        {MZT_CK_TITLE,    "title",    "Title",   360.0f, 120.0f, MZT_COL_KEEP,       true,  true, false},
+        {MZT_CK_ALBUM,    "album",    "Album",   220.0f,  84.0f, MZT_COL_NORMAL,     false, true, false},
+        {MZT_CK_DURATION, "duration", "Duration", 64.0f,  52.0f, MZT_COL_HIDE_EARLY, false, true, true},
+        {MZT_CK_YEAR,     "year",     "Year",     54.0f,  44.0f, MZT_COL_HIDE_EARLY, false, true, true},
+        {MZT_CK_TRACK,    "position", "#",        40.0f,  28.0f, MZT_COL_HIDE_EARLY, false, true, true},
+        {MZT_CK_RATING,   "rating",   "Rating",  104.0f,  92.0f, MZT_COL_HIDE_EARLY, false, true, false},
+    };
+
+    tbl->count = 8;
+    for (int i = 0; i < 8; ++i) {
+        mzt_col_spec *c = &tbl->cols[i];
+        c->kind = defaults[i].kind;
+        ccopy(c->key, sizeof(c->key), defaults[i].key);
+        ccopy(c->label, sizeof(c->label), defaults[i].label);
+        c->baseline_width = defaults[i].w;
+        c->min_width = defaults[i].min_w;
+        c->priority = defaults[i].prio;
+        c->absorber = defaults[i].absorber;
+        c->visible = defaults[i].visible;
+        c->right_align = defaults[i].right_align;
+        c->inline_art = false;
+    }
+
+    static const char *const drop_keys[8] = {
+        "year", "position", "rating", "duration", "album", "artist", "cover", "title"
+    };
+    tbl->drop_order_count = 8;
+    for (int i = 0; i < 8; ++i) {
+        ccopy(tbl->drop_order[i], sizeof(tbl->drop_order[i]), drop_keys[i]);
+    }
+}
+
+void mzt_col_table_init_playlists(mzt_col_table *tbl) {
+    if (tbl == NULL) return;
+    memset(tbl, 0, sizeof(*tbl));
+
+    static const struct {
+        mzt_col_kind kind;
+        const char *key;
+        const char *label;
+        float w;
+        float min_w;
+        mzt_col_priority prio;
+        bool absorber;
+        bool visible;
+        bool right_align;
+    } defaults[7] = {
+        {MZT_CK_TRACK,    "position", "#",       40.0f,  28.0f, MZT_COL_HIDE_EARLY, false, true, true},
+        {MZT_CK_COVER,    "cover",    "Art",     36.0f,  28.0f, MZT_COL_NORMAL,     false, true, false},
+        {MZT_CK_TITLE,    "title",    "Title",  340.0f, 120.0f, MZT_COL_KEEP,       true,  true, false},
+        {MZT_CK_ALBUM,    "album",    "Album",  200.0f,  84.0f, MZT_COL_NORMAL,     false, true, false},
+        {MZT_CK_ARTIST,   "artist",   "Artist", 180.0f,  84.0f, MZT_COL_NORMAL,     false, true, false},
+        {MZT_CK_DURATION, "duration", "Length",  64.0f,  52.0f, MZT_COL_HIDE_EARLY, false, true, true},
+        {MZT_CK_RATING,   "rating",   "Rating", 104.0f,  92.0f, MZT_COL_HIDE_EARLY, false, true, false},
+    };
+
+    tbl->count = 7;
+    for (int i = 0; i < 7; ++i) {
+        mzt_col_spec *c = &tbl->cols[i];
+        c->kind = defaults[i].kind;
+        ccopy(c->key, sizeof(c->key), defaults[i].key);
+        ccopy(c->label, sizeof(c->label), defaults[i].label);
+        c->baseline_width = defaults[i].w;
+        c->min_width = defaults[i].min_w;
+        c->priority = defaults[i].prio;
+        c->absorber = defaults[i].absorber;
+        c->visible = defaults[i].visible;
+        c->right_align = defaults[i].right_align;
+        c->inline_art = false;
+    }
+
+    static const char *const drop_keys[7] = {
+        "position", "rating", "duration", "album", "artist", "cover", "title"
+    };
+    tbl->drop_order_count = 7;
+    for (int i = 0; i < 7; ++i) {
+        ccopy(tbl->drop_order[i], sizeof(tbl->drop_order[i]), drop_keys[i]);
+    }
+}
+
+void mzt_col_table_init_files(mzt_col_table *tbl) {
+    if (tbl == NULL) return;
+    memset(tbl, 0, sizeof(*tbl));
+
+    static const struct {
+        mzt_col_kind kind;
+        const char *key;
+        const char *label;
+        float w;
+        float min_w;
+        mzt_col_priority prio;
+        bool absorber;
+        bool visible;
+        bool right_align;
+    } defaults[6] = {
+        {MZT_CK_TITLE,    "title",    "Name",    360.0f, 120.0f, MZT_COL_KEEP,       true,  true, false},
+        {MZT_CK_ARTIST,   "artist",   "Artist",  190.0f,  84.0f, MZT_COL_NORMAL,     false, true, false},
+        {MZT_CK_ALBUM,    "album",    "Album",   190.0f,  84.0f, MZT_COL_NORMAL,     false, true, false},
+        {MZT_CK_DURATION, "duration", "Duration", 64.0f,  52.0f, MZT_COL_HIDE_EARLY, false, true, true},
+        {MZT_CK_RATING,   "rating",   "Rating",  104.0f,  92.0f, MZT_COL_HIDE_EARLY, false, true, false},
+        {MZT_CK_SIZE,     "size",     "Size",     74.0f,  60.0f, MZT_COL_HIDE_EARLY, false, true, true},
+    };
+
+    tbl->count = 6;
+    for (int i = 0; i < 6; ++i) {
+        mzt_col_spec *c = &tbl->cols[i];
+        c->kind = defaults[i].kind;
+        ccopy(c->key, sizeof(c->key), defaults[i].key);
+        ccopy(c->label, sizeof(c->label), defaults[i].label);
+        c->baseline_width = defaults[i].w;
+        c->min_width = defaults[i].min_w;
+        c->priority = defaults[i].prio;
+        c->absorber = defaults[i].absorber;
+        c->visible = defaults[i].visible;
+        c->right_align = defaults[i].right_align;
+        c->inline_art = false;
+    }
+
+    static const char *const drop_keys[6] = {
+        "size", "rating", "duration", "album", "artist", "title"
+    };
+    tbl->drop_order_count = 6;
+    for (int i = 0; i < 6; ++i) {
+        ccopy(tbl->drop_order[i], sizeof(tbl->drop_order[i]), drop_keys[i]);
+    }
+}
+
+void mzt_col_table_init_history(mzt_col_table *tbl) {
+    if (tbl == NULL) return;
+    memset(tbl, 0, sizeof(*tbl));
+
+    static const struct {
+        mzt_col_kind kind;
+        const char *key;
+        const char *label;
+        float w;
+        float min_w;
+        mzt_col_priority prio;
+        bool absorber;
+        bool visible;
+        bool right_align;
+    } defaults[6] = {
+        {MZT_CK_LISTENED,  "listened",  "Listened", 128.0f, 100.0f, MZT_COL_NORMAL,     false, true, false},
+        {MZT_CK_TITLE,     "title",     "Title",    320.0f, 120.0f, MZT_COL_KEEP,       true,  true, false},
+        {MZT_CK_ARTIST,    "artist",    "Artist",   220.0f,  84.0f, MZT_COL_NORMAL,     false, true, false},
+        {MZT_CK_ALBUM,     "album",     "Album",    220.0f,  84.0f, MZT_COL_NORMAL,     false, true, false},
+        {MZT_CK_DURATION,  "duration",  "Length",    62.0f,  52.0f, MZT_COL_HIDE_EARLY, false, true, true},
+        {MZT_CK_SCROBBLED, "scrobbled", "Status",   104.0f,  76.0f, MZT_COL_HIDE_EARLY, false, true, false},
+    };
+
+    tbl->count = 6;
+    for (int i = 0; i < 6; ++i) {
+        mzt_col_spec *c = &tbl->cols[i];
+        c->kind = defaults[i].kind;
+        ccopy(c->key, sizeof(c->key), defaults[i].key);
+        ccopy(c->label, sizeof(c->label), defaults[i].label);
+        c->baseline_width = defaults[i].w;
+        c->min_width = defaults[i].min_w;
+        c->priority = defaults[i].prio;
+        c->absorber = defaults[i].absorber;
+        c->visible = defaults[i].visible;
+        c->right_align = defaults[i].right_align;
+        c->inline_art = false;
+    }
+
+    static const char *const drop_keys[6] = {
+        "scrobbled", "duration", "album", "artist", "listened", "title"
+    };
+    tbl->drop_order_count = 6;
+    for (int i = 0; i < 6; ++i) {
+        ccopy(tbl->drop_order[i], sizeof(tbl->drop_order[i]), drop_keys[i]);
+    }
+}
+
 void mzt_col_table_init_ext_tracks(mzt_col_table *tbl) {
     if (tbl == NULL) return;
     memset(tbl, 0, sizeof(*tbl));

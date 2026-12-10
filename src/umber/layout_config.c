@@ -157,6 +157,10 @@ void mzt_layout_apply_preset(mzt_layout_config *cfg, mzt_preset preset) {
     }
 
     mzt_col_table_init_tracks(&cfg->track_cols);
+    mzt_col_table_init_queue(&cfg->queue_cols);
+    mzt_col_table_init_playlists(&cfg->playlist_cols);
+    mzt_col_table_init_history(&cfg->history_cols);
+    mzt_col_table_init_files(&cfg->files_cols);
     mzt_layout_sync_cols_from_table(cfg);
 
     switch (preset) {
@@ -318,7 +322,11 @@ bool mzt_layout_equals(const mzt_layout_config *a, const mzt_layout_config *b) {
         a->album_art_resolution != b->album_art_resolution) {
         return false;
     }
-    if (!mzt_col_table_equals(&a->track_cols, &b->track_cols)) {
+    if (!mzt_col_table_equals(&a->track_cols, &b->track_cols) ||
+        !mzt_col_table_equals(&a->queue_cols, &b->queue_cols) ||
+        !mzt_col_table_equals(&a->playlist_cols, &b->playlist_cols) ||
+        !mzt_col_table_equals(&a->history_cols, &b->history_cols) ||
+        !mzt_col_table_equals(&a->files_cols, &b->files_cols)) {
         return false;
     }
     return true;
@@ -358,11 +366,19 @@ bool mzt_preset_from_name(const char *name, mzt_preset *out) {
 }
 
 const char *mzt_theme_name(mzt_theme_id theme) {
-    return theme == MZT_THEME_DARK ? "dark" : "light";
+    switch (theme) {
+    case MZT_THEME_DARK:   return "dark";
+    case MZT_THEME_SYSTEM: return "system";
+    default:               return "light";
+    }
 }
 
 const char *mzt_theme_label(mzt_theme_id theme) {
-    return theme == MZT_THEME_DARK ? "Dark" : "Light";
+    switch (theme) {
+    case MZT_THEME_DARK:   return "Dark";
+    case MZT_THEME_SYSTEM: return "System";
+    default:               return "Light";
+    }
 }
 
 bool mzt_theme_from_name(const char *name, mzt_theme_id *out) {
@@ -373,6 +389,11 @@ bool mzt_theme_from_name(const char *name, mzt_theme_id *out) {
     }
     if (strcasecmp(name, "dark") == 0 || strcasecmp(name, "adwaita-dark") == 0) {
         *out = MZT_THEME_DARK;
+        return true;
+    }
+    if (strcasecmp(name, "system") == 0 || strcasecmp(name, "auto") == 0 ||
+        strcasecmp(name, "follow") == 0) {
+        *out = MZT_THEME_SYSTEM;
         return true;
     }
     return false;
@@ -448,6 +469,7 @@ size_t mzt_layout_format_json(const mzt_layout_config *cfg, char *out, size_t ca
         "  \"version\": %d,\n"
         "  \"preset\": \"%s\",\n"
         "  \"theme\": \"%s\",\n"
+        "  \"skin\": \"%s\",\n"
         "  \"default_view\": \"%s\",\n"
         "  \"show_menu_bar\": %s,\n"
         "  \"show_nav_bar\": %s,\n"
@@ -476,6 +498,7 @@ size_t mzt_layout_format_json(const mzt_layout_config *cfg, char *out, size_t ca
         cfg->version,
         mzt_preset_name(cfg->preset),
         mzt_theme_name(cfg->theme),
+        cfg->skin_name[0] ? cfg->skin_name : "classic",
         mzt_view_name(cfg->default_view),
         bstr(cfg->show_menu_bar),
         bstr(cfg->show_nav_bar),
@@ -529,6 +552,11 @@ bool mzt_layout_parse_json(mzt_layout_config *cfg, const char *json_str, size_t 
     mzt_theme_id parsed_theme;
     if (th != NULL && mzt_theme_from_name(th, &parsed_theme)) {
         cfg->theme = parsed_theme;
+    }
+
+    const char *sk = mzt_json_str(mzt_json_get(root, "skin"), NULL);
+    if (sk != NULL && sk[0] != '\0') {
+        snprintf(cfg->skin_name, sizeof(cfg->skin_name), "%s", sk);
     }
 
     const char *dv = mzt_json_str(mzt_json_get(root, "default_view"), NULL);

@@ -15,6 +15,7 @@ typedef enum mzt_preset {
 typedef enum mzt_theme_id {
     MZT_THEME_LIGHT = 0,
     MZT_THEME_DARK,
+    MZT_THEME_SYSTEM,
 } mzt_theme_id;
 
 typedef enum mzt_view {
@@ -138,8 +139,12 @@ typedef struct mzt_layout_config {
     int ti_field_order[6];          /* 0=Title, 1=Artist, 2=Album, 3=Year, 4=Format, 5=File */
     bool ti_field_visible[6];
 
-    /* Responsive column table definition */
+    /* Responsive column table definitions per track-table view */
     mzt_col_table track_cols;
+    mzt_col_table queue_cols;
+    mzt_col_table playlist_cols;
+    mzt_col_table history_cols;
+    mzt_col_table files_cols;
 
     /* Legacy column visibility flags kept synced with track_cols */
     bool col_index;

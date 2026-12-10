@@ -2431,6 +2431,8 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     // Output / Playback Profile & Playback Resume
     if (command == QLatin1String("audio-profile-status")) return handleAudioProfileStatus();
     if (command == QLatin1String("audio-profile-set")) return handleAudioProfileSet(args);
+    if (command == QLatin1String("audio-device-takeover")) return handleAudioDeviceTakeover(args);
+    if (command == QLatin1String("audio-device-release")) return handleAudioDeviceRelease(args);
     if (command == QLatin1String("playback-resume-status")) return handlePlaybackResumeStatus();
     if (command == QLatin1String("playback-resume-apply")) return handlePlaybackResumeApply(args);
 
@@ -5701,11 +5703,55 @@ QJsonObject RuntimeIpcV2::audioProfileJson(const QVector<AudioDeviceControl::Dev
 
     const OutputStatus outStatus = m_core.m_playback != nullptr ? m_core.m_playback->outputStatus() : OutputStatus{};
     const auto dsdCap = m_core.m_playback != nullptr ? m_core.m_playback->dsdSupport() : PlaybackBackend::DsdSupport{};
+    const bool endpointsSupported = m_core.m_playback != nullptr && m_core.m_playback->supportsSharedEndpoint();
+    const bool canReleaseDevice = m_core.m_output != nullptr && m_core.m_output->canReleaseOutputDevice();
+
+    const auto namedEndpoint = [](const QString &label, const QString &name) {
+        return label.isEmpty() ? name : label;
+    };
+    QStringList statusLines;
+    if (outStatus.route == OutputStatus::Route::Direct) {
+        statusLines << QStringLiteral("Playing directly to an ALSA device.");
+    } else {
+        QString tr = QStringLiteral("Using %1").arg(outStatus.transport.isEmpty()
+                                                        ? QStringLiteral("no transport")
+                                                        : outStatus.transport);
+        if (!outStatus.transportNote.isEmpty()) {
+            tr += QStringLiteral(" (%1)").arg(outStatus.transportNote);
+        }
+        statusLines << tr + QLatin1Char('.');
+        const QString preferred = namedEndpoint(outStatus.preferredLabel, outStatus.preferredEndpoint);
+        switch (outStatus.route) {
+        case OutputStatus::Route::Waiting:
+            statusLines << QStringLiteral("Waiting for %1 to return.").arg(preferred);
+            break;
+        case OutputStatus::Route::Fallback:
+            statusLines << QStringLiteral("%1 is missing; playing through the system output.").arg(preferred);
+            break;
+        case OutputStatus::Route::Unsupported:
+            statusLines << QStringLiteral("This transport cannot choose an output; the system decides.");
+            break;
+        default:
+            break;
+        }
+        if (!outStatus.currentEndpoint.isEmpty()) {
+            statusLines << QStringLiteral("Now playing to %1.").arg(namedEndpoint(outStatus.currentLabel, outStatus.currentEndpoint));
+        }
+    }
 
     return {
         {QStringLiteral("backend"), profile.backend},
         {QStringLiteral("mode"), profile.mode},
         {QStringLiteral("sink"), profile.sink},
+        {QStringLiteral("shared_sink"), sharedSink},
+        {QStringLiteral("shared_endpoint"), profile.sharedEndpoint},
+        {QStringLiteral("shared_endpoint_label"), profile.sharedEndpointLabel},
+        {QStringLiteral("shared_software_volume"), profile.sharedSoftwareVolume},
+        {QStringLiteral("shared_allow_resample"), profile.sharedAllowResample},
+        {QStringLiteral("shared_release_sink_on_pause"), profile.sharedReleaseSinkOnPause},
+        {QStringLiteral("device"), profile.device},
+        {QStringLiteral("device_id"), profile.deviceId},
+        {QStringLiteral("device_label"), profile.deviceLabel},
         {QStringLiteral("devices"), devicesArr},
         {QStringLiteral("active_device"), activeDevice},
         {QStringLiteral("exclusive"), exclusive},
@@ -5724,7 +5770,17 @@ QJsonObject RuntimeIpcV2::audioProfileJson(const QVector<AudioDeviceControl::Dev
         {QStringLiteral("auto_release_exclusive"), profile.autoReleaseExclusiveDevice},
         {QStringLiteral("auto_release_timeout_sec"), profile.autoReleaseTimeoutSec},
         {QStringLiteral("shared_endpoint_fallback"), profile.sharedEndpointFallback},
+        {QStringLiteral("endpoints_supported"), endpointsSupported},
+        {QStringLiteral("tooling_available"), AudioDeviceControl::toolingAvailable()},
+        {QStringLiteral("can_release_output_device"), canReleaseDevice},
         {QStringLiteral("route"), outputRouteName(outStatus.route)},
+        {QStringLiteral("output_transport"), outStatus.transport},
+        {QStringLiteral("output_transport_note"), outStatus.transportNote},
+        {QStringLiteral("output_preferred_endpoint"), outStatus.preferredEndpoint},
+        {QStringLiteral("output_preferred_label"), outStatus.preferredLabel},
+        {QStringLiteral("output_current_endpoint"), outStatus.currentEndpoint},
+        {QStringLiteral("output_current_label"), outStatus.currentLabel},
+        {QStringLiteral("output_status_text"), statusLines.join(QLatin1Char(' '))},
         {QStringLiteral("dsd_native_supported"), dsdCap.nativePassthrough},
         {QStringLiteral("dsd_pcm_supported"), dsdCap.pcmDecode},
     };
@@ -5772,30 +5828,38 @@ QJsonObject RuntimeIpcV2::handleAudioProfileSet(const QJsonObject &args)
         }
     }
 
-    if (args.contains(QStringLiteral("sink"))) {
-        const QString sink = args.value(QStringLiteral("sink")).toString().trimmed().toLower();
+    if (args.contains(QStringLiteral("shared_sink")) || args.contains(QStringLiteral("sink"))) {
+        const QString sink = (args.contains(QStringLiteral("shared_sink"))
+            ? args.value(QStringLiteral("shared_sink"))
+            : args.value(QStringLiteral("sink"))).toString().trimmed().toLower();
         if (!sink.isEmpty()) {
             profile.sharedSink = sink;
             if (!exclusive) profile.sink = sink;
         }
     }
-    if (args.contains(QStringLiteral("software_volume"))) {
-        const bool swVol = args.value(QStringLiteral("software_volume")).toBool(true);
+    if (args.contains(QStringLiteral("shared_software_volume")) || args.contains(QStringLiteral("software_volume"))) {
+        const bool swVol = (args.contains(QStringLiteral("shared_software_volume"))
+            ? args.value(QStringLiteral("shared_software_volume"))
+            : args.value(QStringLiteral("software_volume"))).toBool(true);
         profile.sharedSoftwareVolume = swVol;
         if (!exclusive) profile.softwareVolume = swVol;
     }
-    if (args.contains(QStringLiteral("allow_resample"))) {
-        const bool allowRes = args.value(QStringLiteral("allow_resample")).toBool(false);
+    if (args.contains(QStringLiteral("shared_allow_resample")) || args.contains(QStringLiteral("allow_resample"))) {
+        const bool allowRes = (args.contains(QStringLiteral("shared_allow_resample"))
+            ? args.value(QStringLiteral("shared_allow_resample"))
+            : args.value(QStringLiteral("allow_resample"))).toBool(false);
         profile.sharedAllowResample = allowRes;
         if (!exclusive) profile.allowResample = allowRes;
     }
-    if (args.contains(QStringLiteral("release_sink_on_pause"))) {
-        const bool rel = args.value(QStringLiteral("release_sink_on_pause")).toBool(true);
+    if (args.contains(QStringLiteral("shared_release_sink_on_pause")) || args.contains(QStringLiteral("release_sink_on_pause"))) {
+        const bool rel = (args.contains(QStringLiteral("shared_release_sink_on_pause"))
+            ? args.value(QStringLiteral("shared_release_sink_on_pause"))
+            : args.value(QStringLiteral("release_sink_on_pause"))).toBool(true);
         profile.sharedReleaseSinkOnPause = rel;
         if (!exclusive) profile.releaseSinkOnPause = rel;
     }
     if (args.contains(QStringLiteral("read_ahead_mb"))) {
-        profile.readAheadMb = std::clamp(args.value(QStringLiteral("read_ahead_mb")).toInt(profile.readAheadMb), 0, 512);
+        profile.readAheadMb = std::clamp(args.value(QStringLiteral("read_ahead_mb")).toInt(profile.readAheadMb), 0, 1024);
     }
     if (args.contains(QStringLiteral("stream_buffer_mb"))) {
         profile.streamBufferMb = std::clamp(args.value(QStringLiteral("stream_buffer_mb")).toInt(profile.streamBufferMb), 4, 512);
@@ -5804,10 +5868,29 @@ QJsonObject RuntimeIpcV2::handleAudioProfileSet(const QJsonObject &args)
         profile.autoReleaseExclusiveDevice = args.value(QStringLiteral("auto_release_exclusive")).toBool(false);
     }
     if (args.contains(QStringLiteral("auto_release_timeout_sec"))) {
-        profile.autoReleaseTimeoutSec = std::clamp(args.value(QStringLiteral("auto_release_timeout_sec")).toInt(15), 1, 3600);
+        profile.autoReleaseTimeoutSec = std::clamp(args.value(QStringLiteral("auto_release_timeout_sec")).toInt(15), 1, 600);
     }
     if (args.contains(QStringLiteral("shared_endpoint_fallback"))) {
         profile.sharedEndpointFallback = args.value(QStringLiteral("shared_endpoint_fallback")).toBool(false);
+    }
+    if (args.contains(QStringLiteral("shared_endpoint"))) {
+        const QString ep = args.value(QStringLiteral("shared_endpoint")).toString().trimmed();
+        if (ep.isEmpty() || ep == QLatin1String("default")) {
+            profile.sharedEndpoint.clear();
+            profile.sharedEndpointLabel.clear();
+        } else {
+            profile.sharedEndpoint = ep;
+            profile.sharedEndpointLabel = ep;
+            if (m_core.m_playback != nullptr) {
+                const QString qsink = profile.sharedSink.isEmpty() ? QStringLiteral("auto") : profile.sharedSink;
+                for (const OutputEndpoint &oep : m_core.m_playback->sharedEndpoints(qsink)) {
+                    if (oep.name == ep && !oep.label.isEmpty()) {
+                        profile.sharedEndpointLabel = oep.label;
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     if (args.contains(QStringLiteral("resample_rate"))) {
@@ -5887,33 +5970,39 @@ QJsonObject RuntimeIpcV2::handleAudioProfileSet(const QJsonObject &args)
         : (args.contains(QStringLiteral("active_device"))
                ? args.value(QStringLiteral("active_device")).toString().trimmed()
                : QString{});
+    const QString requestedDirectDevice = args.contains(QStringLiteral("direct_device"))
+        ? args.value(QStringLiteral("direct_device")).toString().trimmed()
+        : QString{};
 
-    auto applyAndRespond = [this, profile, exclusive, requestedDevice](
+    auto applyAndRespond = [this, profile, exclusive, requestedDevice, requestedDirectDevice](
                                const QVector<AudioDeviceControl::DeviceState> &directDevices) mutable -> QJsonObject {
+        const QString directTarget = !requestedDirectDevice.isEmpty()
+            ? requestedDirectDevice
+            : (exclusive ? requestedDevice : QString{});
+        if (!directTarget.isEmpty() && directTarget != QLatin1String("default")) {
+            bool matched = false;
+            for (const AudioDeviceControl::DeviceState &dev : directDevices) {
+                if ((!dev.stableId.isEmpty() && dev.stableId == directTarget)
+                    || dev.hwPath == directTarget) {
+                    profile.deviceId = dev.stableId;
+                    profile.device = dev.hwPath;
+                    profile.deviceLabel = dev.description;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                profile.device = directTarget;
+                profile.deviceId = directTarget.startsWith(QLatin1String("hw:")) ? QString{} : directTarget;
+                profile.deviceLabel = directTarget;
+            }
+        }
         if (exclusive) {
             profile.mode = QStringLiteral("bit-perfect");
             profile.sink = QStringLiteral("alsa");
             profile.softwareVolume = false;
             profile.allowResample = false;
             profile.releaseSinkOnPause = true;
-            if (!requestedDevice.isEmpty() && requestedDevice != QLatin1String("default")) {
-                bool matched = false;
-                for (const AudioDeviceControl::DeviceState &dev : directDevices) {
-                    if ((!dev.stableId.isEmpty() && dev.stableId == requestedDevice)
-                        || dev.hwPath == requestedDevice) {
-                        profile.deviceId = dev.stableId;
-                        profile.device = dev.hwPath;
-                        profile.deviceLabel = dev.description;
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched) {
-                    profile.device = requestedDevice;
-                    profile.deviceId = requestedDevice.startsWith(QLatin1String("hw:")) ? QString{} : requestedDevice;
-                    profile.deviceLabel = requestedDevice;
-                }
-            }
         } else {
             profile = profile.toSharedMode();
             if (requestedDevice == QLatin1String("default")) {
@@ -5960,6 +6049,91 @@ QJsonObject RuntimeIpcV2::handleAudioProfileSet(const QJsonObject &args)
             const QJsonObject out = applyAndRespond(AudioDeviceControl::enumerate(snap));
             if (*sharedReply) (*sharedReply)(out);
         });
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleAudioDeviceTakeover(const QJsonObject &args)
+{
+    const QString target = args.value(QStringLiteral("device")).toString().trimmed();
+    if (target.isEmpty()) {
+        return makeError(QStringLiteral("audio-device-takeover requires a \"device\" id or hw path"),
+                         QStringLiteral("invalid-request"));
+    }
+    if (!AudioDeviceControl::toolingAvailable()) {
+        return makeError(QStringLiteral("PipeWire device takeover tooling is unavailable."),
+                         QStringLiteral("unavailable"));
+    }
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Audio device takeover cannot run synchronously."),
+                         QStringLiteral("busy"));
+    }
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    auto *ctx = new QObject(this);
+    AudioDeviceControl::readSnapshot(ctx, [this, ctx, sharedReply, target](const AudioDeviceControl::Snapshot &snap) mutable {
+        ctx->deleteLater();
+        const auto dev = AudioDeviceControl::findSelected(snap, target, target);
+        if (!dev) {
+            if (*sharedReply) (*sharedReply)(makeError(QStringLiteral("The selected audio device is unavailable."), QStringLiteral("not-found")));
+            return;
+        }
+        QString err;
+        if (!AudioDeviceControl::takeOver(*dev, &err)) {
+            if (*sharedReply) (*sharedReply)(makeError(err.isEmpty() ? QStringLiteral("Could not take over audio device.") : err, QStringLiteral("device-error")));
+            return;
+        }
+        publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("audio_profile")});
+        auto *ctx2 = new QObject(this);
+        AudioDeviceControl::readSnapshot(ctx2, [this, ctx2, sharedReply](const AudioDeviceControl::Snapshot &snap2) mutable {
+            ctx2->deleteLater();
+            if (*sharedReply) (*sharedReply)(audioProfileJson(AudioDeviceControl::enumerate(snap2)));
+        });
+    });
+    return {};
+}
+
+QJsonObject RuntimeIpcV2::handleAudioDeviceRelease(const QJsonObject &args)
+{
+    const QString target = args.value(QStringLiteral("device")).toString().trimmed();
+    if (target.isEmpty()) {
+        if (m_core.m_output != nullptr) {
+            m_core.m_output->releaseHeldOutputDevice();
+        }
+        publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("audio_profile")});
+        return handleAudioProfileStatus();
+    }
+    if (!AudioDeviceControl::toolingAvailable()) {
+        return makeError(QStringLiteral("PipeWire device release tooling is unavailable."),
+                         QStringLiteral("unavailable"));
+    }
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Audio device release cannot run synchronously."),
+                         QStringLiteral("busy"));
+    }
+    auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
+    auto *ctx = new QObject(this);
+    AudioDeviceControl::readSnapshot(ctx, [this, ctx, sharedReply, target](const AudioDeviceControl::Snapshot &snap) mutable {
+        ctx->deleteLater();
+        const auto dev = AudioDeviceControl::findSelected(snap, target, target);
+        if (!dev) {
+            if (*sharedReply) (*sharedReply)(makeError(QStringLiteral("The selected audio device is unavailable."), QStringLiteral("not-found")));
+            return;
+        }
+        QString err;
+        if (!AudioDeviceControl::release(*dev, -1, &err)) {
+            if (*sharedReply) (*sharedReply)(makeError(err.isEmpty() ? QStringLiteral("Could not release audio device.") : err, QStringLiteral("device-error")));
+            return;
+        }
+        publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("audio_profile")});
+        auto *ctx2 = new QObject(this);
+        AudioDeviceControl::readSnapshot(ctx2, [this, ctx2, sharedReply](const AudioDeviceControl::Snapshot &snap2) mutable {
+            ctx2->deleteLater();
+            if (*sharedReply) (*sharedReply)(audioProfileJson(AudioDeviceControl::enumerate(snap2)));
+        });
+    });
     return {};
 }
 

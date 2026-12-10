@@ -51,6 +51,7 @@ bool mzt_ui_save_layout_to_config(mzt_ui *ui, char *err, size_t err_cap);
 bool mzt_ui_save_skin_to_config(mzt_ui *ui, char *err, size_t err_cap);
 bool mzt_ui_reset_layout_to_base(mzt_ui *ui, char *err, size_t err_cap);
 bool mzt_ui_load_skin_name(mzt_ui *ui, const char *name, char *err, size_t err_cap);
+size_t mzt_ui_list_skins(const mzt_ui *ui, char (*out_names)[64], size_t max_names);
 
 /* Advances active SmoothScroller animations, pumps async cover uploads, and expires notices.
  * Returns true if a redraw is needed (0% idle CPU when settled). */
@@ -84,6 +85,8 @@ void mzt_ui_set_layout_path(mzt_ui *ui, const char *path);
 const char *mzt_ui_get_layout_path(const mzt_ui *ui);
 void mzt_ui_set_theme(mzt_ui *ui, mzt_theme_id theme);
 mzt_theme_id mzt_ui_get_theme(const mzt_ui *ui);
+void mzt_ui_set_system_dark(mzt_ui *ui, bool is_dark);
+bool mzt_ui_effective_is_dark(const mzt_ui *ui);
 uint32_t mzt_ui_get_theme_color(const mzt_ui *ui, mzt_theme_color_slot slot);
 uint32_t mzt_ui_get_base_theme_color(const mzt_ui *ui, mzt_theme_color_slot slot);
 void mzt_ui_set_theme_color_override(mzt_ui *ui, mzt_theme_color_slot slot, bool enabled, uint32_t rgba);

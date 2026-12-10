@@ -19,6 +19,21 @@ enum {
     DACT_SRC_CANCEL_SCAN,
 
     /* 2. Playback Profile */
+    DACT_AUDIO_MODE_SHARED,
+    DACT_AUDIO_MODE_BITPERFECT,
+    DACT_AUDIO_SINK_SEL,
+    DACT_AUDIO_SHARED_EP_SEL,
+    DACT_AUDIO_SHARED_FALLBACK,
+    DACT_AUDIO_SW_VOL,
+    DACT_AUDIO_ALLOW_RESAMPLE,
+    DACT_AUDIO_RELEASE_ON_PAUSE,
+    DACT_AUDIO_DIRECT_DEV_SEL,
+    DACT_AUDIO_DIRECT_TAKEOVER,
+    DACT_AUDIO_AUTO_RELEASE,
+    DACT_AUDIO_AUTO_REL_DEC,
+    DACT_AUDIO_AUTO_REL_INC,
+    DACT_AUDIO_READAHEAD_DEC,
+    DACT_AUDIO_READAHEAD_INC,
     DACT_AUDIO_DEV_SEL,
     DACT_AUDIO_EXCLUSIVE,
     DACT_AUDIO_GAPLESS,
@@ -173,7 +188,6 @@ enum {
 };
 
 static const char *const RG_MODES[3] = {"off", "track", "album"};
-static const char *const RG_LABELS[3] = {"Off", "Track", "Album"};
 static const int RESAMPLE_RATES[6] = {0, 44100, 48000, 88200, 96000, 192000};
 static const char *const ANCHOR_MODES[4] = {"seed", "artist", "taste", "queue"};
 static const char *const ANCHOR_LABELS[4] = {"Seed Track", "Artist", "Taste Profile", "Queue Context"};
@@ -498,20 +512,52 @@ void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     mzt_sync_text_input_mode(ui, win);
 }
 
+static const char *const SHARED_SINK_KEYS[4] = {"auto", "pipewire", "pulse", "alsa"};
+static const char *const SHARED_SINK_LABELS[4] = {"Auto", "PipeWire", "PulseAudio", "ALSA"};
+
 static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *st) {
     if (d == NULL || st == NULL) return;
     if (d->active == MZT_DLG_PLAYBACK_PROFILE && st->audio_profile.loaded && !d->audio_draft_dirty) {
-        cat_copy(d->audio_device_id, sizeof(d->audio_device_id), st->audio_profile.device_id);
-        d->audio_exclusive = st->audio_profile.exclusive_mode;
-        d->audio_gapless = st->audio_profile.gapless;
+        const mzt_audio_profile *ap = &st->audio_profile;
+        cat_copy(d->audio_device_id, sizeof(d->audio_device_id), ap->device_id);
+        d->audio_exclusive = ap->exclusive_mode;
+        d->audio_shared_sink_idx = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (strcasecmp(ap->shared_sink, SHARED_SINK_KEYS[i]) == 0) {
+                d->audio_shared_sink_idx = i;
+                break;
+            }
+        }
+        cat_copy(d->audio_shared_endpoint, sizeof(d->audio_shared_endpoint), ap->shared_endpoint);
+        d->audio_shared_fallback = ap->shared_endpoint_fallback;
+        d->audio_software_volume = ap->shared_software_volume;
+        d->audio_allow_resample = ap->shared_allow_resample;
+        d->audio_release_on_pause = ap->shared_release_sink_on_pause;
+        if (ap->direct_device_id[0] != '\0') {
+            cat_copy(d->audio_direct_device, sizeof(d->audio_direct_device), ap->direct_device_id);
+        } else if (ap->direct_device[0] != '\0') {
+            cat_copy(d->audio_direct_device, sizeof(d->audio_direct_device), ap->direct_device);
+        } else {
+            d->audio_direct_device[0] = '\0';
+            for (size_t i = 0U; i < ap->device_count; ++i) {
+                if (ap->devices[i].is_direct) {
+                    cat_copy(d->audio_direct_device, sizeof(d->audio_direct_device), ap->devices[i].id);
+                    break;
+                }
+            }
+        }
+        d->audio_auto_release = ap->auto_release_exclusive;
+        d->audio_auto_release_sec = ap->auto_release_timeout_sec >= 1 ? ap->auto_release_timeout_sec : 15;
+        d->audio_read_ahead_mb = ap->read_ahead_mb >= 0 ? ap->read_ahead_mb : 0;
+        d->audio_gapless = ap->gapless;
         d->audio_rg_idx = 0;
         for (int i = 0; i < 3; ++i) {
-            if (strcasecmp(st->audio_profile.replaygain_mode, RG_MODES[i]) == 0) d->audio_rg_idx = i;
+            if (strcasecmp(ap->replaygain_mode, RG_MODES[i]) == 0) d->audio_rg_idx = i;
         }
-        d->audio_preamp_db = st->audio_profile.preamp_db;
-        d->audio_buffer_ms = st->audio_profile.buffer_ms > 0 ? st->audio_profile.buffer_ms : 200;
-        d->audio_crossfade_ms = st->audio_profile.crossfade_ms >= 0 ? st->audio_profile.crossfade_ms : 0;
-        d->audio_resample_rate = st->audio_profile.resample_rate >= 0 ? st->audio_profile.resample_rate : 0;
+        d->audio_preamp_db = ap->preamp_db;
+        d->audio_buffer_ms = ap->buffer_ms > 0 ? ap->buffer_ms : 200;
+        d->audio_crossfade_ms = ap->crossfade_ms >= 0 ? ap->crossfade_ms : 0;
+        d->audio_resample_rate = ap->resample_rate >= 0 ? ap->resample_rate : 0;
     }
     if (d->active == MZT_DLG_ARTWORK_CACHE && st->artwork_cache.loaded && !d->art_budget_dirty) {
         int64_t b = st->artwork_cache.user_budget_bytes > 0 ? st->artwork_cache.user_budget_bytes
@@ -858,6 +904,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         want_w = 540.0f; want_h = 390.0f; break;
     case MZT_DLG_SCROBBLE_CREDS:
         want_w = 560.0f; want_h = 430.0f; break;
+    case MZT_DLG_PLAYBACK_PROFILE:
+        want_w = 780.0f; want_h = 520.0f; break;
     case MZT_DLG_TRACK_PROPERTIES:
     case MZT_DLG_TASTE_PROFILE:
     case MZT_DLG_GENRE_CURATION:
@@ -956,66 +1004,291 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
 
     case MZT_DLG_PLAYBACK_PROFILE: {
-        dlg_emit_section_hdr(ui, elem++, bx, y, bw, "Output Device", bclip);
-        y += 26.0f;
-        if (ipc == NULL || ipc->audio_profile.device_count == 0U) {
-            gishur_box emp = {bx, y, bw, 22.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem++, &emp, "Using system default audio output.",
-                          STYLE_SMALL, th->text_muted, false, false, bclip);
-            y += 26.0f;
-        } else {
-            for (size_t i = 0U; i < ipc->audio_profile.device_count; ++i) {
-                const mzt_audio_device *dev = &ipc->audio_profile.devices[i];
-                bool sel = (strcmp(d->audio_device_id, dev->id) == 0) ||
-                           (d->audio_device_id[0] == '\0' && (dev->active || dev->is_default));
-                gishur_box rb = {bx, y, bw, 28.0f, gishur_attach_idx_invalid(), 0U};
-                bool hov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rb);
-                mzt_emit_fill(ui, elem, &rb, 4.0f, sel ? th->row_selected : (hov ? th->row_hover : th->window_base), bclip);
-                if (sel) mzt_emit_border(ui, elem, &rb, 4.0f, 1.0f, th->accent, bclip);
-                const char *dlbl = dev->backend[0]
-                    ? mzt_arena_printf(ui, "%s%s [%s]", sel ? "* " : "  ", dev->name, dev->backend)
-                    : mzt_arena_printf(ui, "%s%s", sel ? "* " : "  ", dev->name);
-                gishur_box tb = {bx + 8.0f, y, bw - 16.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_text(ui, elem++, &tb, dlbl, sel ? STYLE_SMALL_BOLD : STYLE_SMALL, th->text_primary, false, false, bclip);
-                (void)dlg_hits_push_clipped(d, MZT_DHIT_BTN, &rb, DACT_AUDIO_DEV_SEL, (int)i, 0);
-                y += 32.0f;
+        const mzt_audio_profile *ap = (ipc != NULL) ? &ipc->audio_profile : NULL;
+        bool bp_active = d->audio_exclusive;
+        bool sh_active = !bp_active;
+        bool side_by_side = (bw >= 560.0f);
+        float gap = 12.0f;
+        float col_w = side_by_side ? floorf((bw - gap) * 0.5f) : bw;
+        float sx0 = bx;
+        float px0 = side_by_side ? (bx + col_w + gap) : bx;
+
+        /* Count shared endpoints & direct devices */
+        int shared_indices[32];
+        int shared_cnt = 0;
+        int direct_indices[32];
+        int direct_cnt = 0;
+        if (ap != NULL) {
+            for (size_t i = 0U; i < ap->device_count; ++i) {
+                if (ap->devices[i].is_direct) {
+                    if (direct_cnt < 32) direct_indices[direct_cnt++] = (int)i;
+                } else {
+                    if (shared_cnt < 32) shared_indices[shared_cnt++] = (int)i;
+                }
             }
         }
-        y += 8.0f;
-        dlg_emit_section_hdr(ui, elem++, bx, y, bw, "Playback Engine & DSP", bclip);
-        y += 26.0f;
-        dlg_emit_switch_row(ui, elem++, bx, y, bw, "Exclusive output mode (bypass mixer)", d->audio_exclusive, bclip, DACT_AUDIO_EXCLUSIVE, 0);
-        y += 30.0f;
-        dlg_emit_switch_row(ui, elem++, bx, y, bw, "Gapless playback", d->audio_gapless, bclip, DACT_AUDIO_GAPLESS, 0);
-        y += 32.0f;
+        int show_sh = shared_cnt > 0 ? (shared_cnt > 5 ? 5 : shared_cnt) : 1;
+        int show_dir = direct_cnt > 0 ? (direct_cnt > 5 ? 5 : direct_cnt) : 1;
+        float sh_card_h = 34.0f + 22.0f + 28.0f + 22.0f + (float)show_sh * 26.0f + 8.0f + 4.0f * 26.0f + 12.0f;
+        float bp_card_h = 34.0f + 22.0f + (float)show_dir * 26.0f + 10.0f + 48.0f + 34.0f + 12.0f;
+        float cards_h = side_by_side ? (sh_card_h > bp_card_h ? sh_card_h : bp_card_h) : sh_card_h;
+
+        /* --- Left Card: Shared (mutually exclusive checkable mode card) --- */
         {
-            gishur_box lb = {bx, y, bw - 168.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-            gishur_box cb = {bx + bw - 160.0f, y, 160.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem, &lb, "ReplayGain mode", STYLE_SMALL, th->text_primary, false, false, bclip);
-            dlg_emit_btn(ui, elem++, &cb, RG_LABELS[d->audio_rg_idx % 3], false, d->audio_rg_idx > 0, bclip, DACT_AUDIO_RG_CYCLE, 0, 0, true);
-            y += 32.0f;
+            gishur_box card = {sx0, y, col_w, cards_h, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_fill(ui, elem, &card, 6.0f, th->window_base, bclip);
+            mzt_emit_border(ui, elem++, &card, 6.0f, sh_active ? 1.5f : 1.0f,
+                            sh_active ? th->accent : th->border_subtle, bclip);
+
+            float cy_l = y + 8.0f;
+            float ix = sx0 + 10.0f;
+            float iw = col_w - 20.0f;
+            gishur_box hdr_chk = {ix, cy_l, iw, 24.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_adwaita_checkbox_row(ui, elem++, &hdr_chk, "Shared", sh_active,
+                                          mzt_point_in_box(ui->mouse_x, ui->mouse_y, &hdr_chk), bclip);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &hdr_chk, DACT_AUDIO_MODE_SHARED, 0, 0);
+            cy_l += 28.0f;
+            mzt_emit_fill_xywh(ui, elem++, sx0 + 8.0f, cy_l, col_w - 16.0f, 1.0f, 0.0f, th->hairline_dark, bclip);
+            cy_l += 8.0f;
+
+            uint32_t lbl_col = sh_active ? th->text_primary : th->text_muted;
+            gishur_box tlbl = {ix, cy_l, iw, 16.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem++, &tlbl, "Transport", STYLE_CAPTION,
+                          sh_active ? th->text_secondary : th->text_muted, false, false, bclip);
+            cy_l += 18.0f;
+
+            float sb_gap = 4.0f;
+            float sb_w = floorf((iw - sb_gap * 3.0f) / 4.0f);
+            for (int si = 0; si < 4; ++si) {
+                gishur_box sb = {ix + (float)si * (sb_w + sb_gap), cy_l, sb_w, 24.0f,
+                                 gishur_attach_idx_invalid(), 0U};
+                bool ssel = (d->audio_shared_sink_idx == si);
+                dlg_emit_btn(ui, elem++, &sb, SHARED_SINK_LABELS[si], false, ssel && sh_active,
+                             bclip, DACT_AUDIO_SINK_SEL, si, 0, true);
+            }
+            cy_l += 30.0f;
+
+            bool transport_routes = (ap == NULL || ap->endpoints_supported) && (d->audio_shared_sink_idx != 3);
+            gishur_box olbl = {ix, cy_l, iw, 16.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem++, &olbl, transport_routes ? "Output" : "Output (system managed for ALSA)",
+                          STYLE_CAPTION, sh_active ? th->text_secondary : th->text_muted, false, false, bclip);
+            cy_l += 18.0f;
+
+            if (shared_cnt == 0) {
+                gishur_box rb = {ix, cy_l, iw, 24.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_fill(ui, elem, &rb, 4.0f, sh_active ? th->row_selected : th->surface_content, bclip);
+                if (sh_active) mzt_emit_border(ui, elem, &rb, 4.0f, 1.0f, th->accent, bclip);
+                gishur_box tb = {ix + 8.0f, cy_l, iw - 16.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, elem++, &tb, "System managed", STYLE_SMALL_BOLD, lbl_col, false, false, bclip);
+                cy_l += 26.0f;
+            } else {
+                for (int si = 0; si < show_sh; ++si) {
+                    const mzt_audio_device *dev = &ap->devices[shared_indices[si]];
+                    bool is_sys = dev->is_default || strcmp(dev->id, "default") == 0;
+                    bool sel = is_sys
+                        ? (d->audio_shared_endpoint[0] == '\0' || strcmp(d->audio_shared_endpoint, "default") == 0)
+                        : (strcmp(d->audio_shared_endpoint, dev->id) == 0);
+                    gishur_box rb = {ix, cy_l, iw, 24.0f, gishur_attach_idx_invalid(), 0U};
+                    bool hov = sh_active && transport_routes && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rb);
+                    uint32_t rbg = (sel && sh_active) ? th->row_selected : (hov ? th->row_hover : th->surface_content);
+                    mzt_emit_fill(ui, elem, &rb, 4.0f, rbg, bclip);
+                    if (sel && sh_active) mzt_emit_border(ui, elem, &rb, 4.0f, 1.0f, th->accent, bclip);
+                    const char *dlbl = is_sys ? "System managed" : dev->name;
+                    gishur_box tb = {ix + 8.0f, cy_l, iw - 16.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_text(ui, elem++, &tb, dlbl, (sel && sh_active) ? STYLE_SMALL_BOLD : STYLE_SMALL,
+                                  (sh_active && transport_routes) ? th->text_primary : th->text_muted,
+                                  false, false, bclip);
+                    if (transport_routes) {
+                        (void)dlg_hits_push_clipped(d, MZT_DHIT_BTN, &rb, DACT_AUDIO_SHARED_EP_SEL, shared_indices[si], 0);
+                    }
+                    cy_l += 26.0f;
+                }
+            }
+            cy_l += 6.0f;
+
+            bool has_named_ep = transport_routes && d->audio_shared_endpoint[0] != '\0' &&
+                                strcmp(d->audio_shared_endpoint, "default") != 0;
+            const struct {
+                const char *lbl;
+                bool val;
+                int act;
+                bool enabled;
+            } sh_chks[4] = {
+                {"Play through the system output while it is missing", d->audio_shared_fallback, DACT_AUDIO_SHARED_FALLBACK, sh_active && has_named_ep},
+                {"App controls volume", d->audio_software_volume, DACT_AUDIO_SW_VOL, sh_active},
+                {"Allow resampling", d->audio_allow_resample, DACT_AUDIO_ALLOW_RESAMPLE, sh_active},
+                {"Release output device on pause", d->audio_release_on_pause, DACT_AUDIO_RELEASE_ON_PAUSE, sh_active},
+            };
+            for (int ci = 0; ci < 4; ++ci) {
+                gishur_box cb = {ix, cy_l, iw, 24.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_adwaita_checkbox_row(ui, elem++, &cb, sh_chks[ci].lbl, sh_chks[ci].val,
+                                              sh_chks[ci].enabled && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cb), bclip);
+                if (sh_chks[ci].enabled) {
+                    (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &cb, sh_chks[ci].act, 0, 0);
+                }
+                cy_l += 26.0f;
+            }
         }
-        dlg_emit_stepper_row(ui, elem++, bx, y, bw, "Preamp (dB)",
-                             mzt_arena_printf(ui, "%+.1f dB", d->audio_preamp_db), bclip,
-                             DACT_AUDIO_PREAMP_DEC, DACT_AUDIO_PREAMP_INC, 0);
-        y += 32.0f;
-        dlg_emit_stepper_row(ui, elem++, bx, y, bw, "Audio buffer (ms)",
-                             mzt_arena_printf(ui, "%d ms", d->audio_buffer_ms), bclip,
-                             DACT_AUDIO_BUF_DEC, DACT_AUDIO_BUF_INC, 0);
-        y += 32.0f;
-        dlg_emit_stepper_row(ui, elem++, bx, y, bw, "Crossfade duration (ms)",
-                             mzt_arena_printf(ui, "%d ms", d->audio_crossfade_ms), bclip,
-                             DACT_AUDIO_XFADE_DEC, DACT_AUDIO_XFADE_INC, 0);
-        y += 32.0f;
+
+        if (!side_by_side) {
+            y += cards_h + 10.0f;
+            cards_h = bp_card_h;
+        }
+
+        /* --- Right Card: Bit-perfect (mutually exclusive checkable mode card) --- */
         {
-            gishur_box lb = {bx, y, bw - 168.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-            gishur_box cb = {bx + bw - 160.0f, y, 160.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-            const char *rlbl = d->audio_resample_rate > 0
-                ? mzt_arena_printf(ui, "%d Hz", d->audio_resample_rate) : "Native (Off)";
-            mzt_emit_text(ui, elem, &lb, "Resample target rate", STYLE_SMALL, th->text_primary, false, false, bclip);
-            dlg_emit_btn(ui, elem++, &cb, rlbl, false, d->audio_resample_rate > 0, bclip, DACT_AUDIO_RESAMPLE_CYCLE, 0, 0, true);
-            y += 32.0f;
+            gishur_box card = {px0, y, col_w, cards_h, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_fill(ui, elem, &card, 6.0f, th->window_base, bclip);
+            mzt_emit_border(ui, elem++, &card, 6.0f, bp_active ? 1.5f : 1.0f,
+                            bp_active ? th->accent : th->border_subtle, bclip);
+
+            float cy_r = y + 8.0f;
+            float ix = px0 + 10.0f;
+            float iw = col_w - 20.0f;
+            gishur_box hdr_chk = {ix, cy_r, iw, 24.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_adwaita_checkbox_row(ui, elem++, &hdr_chk, "Bit-perfect", bp_active,
+                                          mzt_point_in_box(ui->mouse_x, ui->mouse_y, &hdr_chk), bclip);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &hdr_chk, DACT_AUDIO_MODE_BITPERFECT, 0, 0);
+            cy_r += 28.0f;
+            mzt_emit_fill_xywh(ui, elem++, px0 + 8.0f, cy_r, col_w - 16.0f, 1.0f, 0.0f, th->hairline_dark, bclip);
+            cy_r += 8.0f;
+
+            gishur_box dlbl = {ix, cy_r, iw, 16.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem++, &dlbl, "Device (ALSA direct / hw:N)", STYLE_CAPTION,
+                          bp_active ? th->text_secondary : th->text_muted, false, false, bclip);
+            cy_r += 18.0f;
+
+            const mzt_audio_device *sel_direct = NULL;
+            if (direct_cnt == 0) {
+                gishur_box emp = {ix, cy_r, iw, 24.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, elem++, &emp, "No direct ALSA devices detected.", STYLE_SMALL,
+                              th->text_muted, false, false, bclip);
+                cy_r += 26.0f;
+            } else {
+                for (int di = 0; di < show_dir; ++di) {
+                    const mzt_audio_device *dev = &ap->devices[direct_indices[di]];
+                    bool sel = (d->audio_direct_device[0] != '\0' &&
+                                (strcmp(d->audio_direct_device, dev->id) == 0 ||
+                                 (dev->hw_path[0] != '\0' && strcmp(d->audio_direct_device, dev->hw_path) == 0))) ||
+                               (d->audio_direct_device[0] == '\0' && di == 0);
+                    if (sel) sel_direct = dev;
+                    gishur_box rb = {ix, cy_r, iw, 24.0f, gishur_attach_idx_invalid(), 0U};
+                    bool hov = bp_active && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rb);
+                    uint32_t rbg = (sel && bp_active) ? th->row_selected : (hov ? th->row_hover : th->surface_content);
+                    mzt_emit_fill(ui, elem, &rb, 4.0f, rbg, bclip);
+                    if (sel && bp_active) mzt_emit_border(ui, elem, &rb, 4.0f, 1.0f, th->accent, bclip);
+                    const char *dtext = NULL;
+                    if (dev->hw_path[0] != '\0') {
+                        dtext = dev->held_by_pipewire
+                            ? mzt_arena_printf(ui, "%s (%s) (busy)", dev->name, dev->hw_path)
+                            : mzt_arena_printf(ui, "%s (%s)", dev->name, dev->hw_path);
+                    } else {
+                        dtext = dev->held_by_pipewire
+                            ? mzt_arena_printf(ui, "%s (busy)", dev->name)
+                            : dev->name;
+                    }
+                    uint32_t dcol = !bp_active ? th->text_muted : (dev->held_by_pipewire ? th->err_text : th->text_primary);
+                    gishur_box tb = {ix + 8.0f, cy_r, iw - 16.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_text(ui, elem++, &tb, dtext, (sel && bp_active) ? STYLE_SMALL_BOLD : STYLE_SMALL,
+                                  dcol, false, false, bclip);
+                    (void)dlg_hits_push_clipped(d, MZT_DHIT_BTN, &rb, DACT_AUDIO_DIRECT_DEV_SEL, direct_indices[di], 0);
+                    cy_r += 26.0f;
+                }
+            }
+            cy_r += 8.0f;
+
+            /* Live device status + one-click Take over / Release button */
+            {
+                const char *st_txt = "PipeWire does not manage this device.";
+                uint32_t st_col = th->text_muted;
+                bool show_act = false;
+                bool act_enabled = false;
+                const char *act_lbl = "Take over";
+                if (sel_direct != NULL && (ap == NULL || ap->tooling_available)) {
+                    show_act = true;
+                    if (sel_direct->held_by_pipewire) {
+                        st_txt = "Busy: PipeWire holds this device; take over for direct output.";
+                        st_col = bp_active ? th->err_text : th->text_muted;
+                        act_lbl = "Take over";
+                        act_enabled = bp_active;
+                    } else {
+                        st_txt = "Free for direct (bit-perfect) playback.";
+                        st_col = bp_active ? th->ok_text : th->text_muted;
+                        act_lbl = "Release";
+                        act_enabled = true; /* Release stays clickable even in Shared mode */
+                    }
+                }
+                float btn_w = show_act ? 84.0f : 0.0f;
+                gishur_box sb = {ix, cy_r, iw - (show_act ? (btn_w + 8.0f) : 0.0f), 36.0f,
+                                 gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, elem++, &sb, st_txt, STYLE_CAPTION, st_col, false, false, bclip);
+                if (show_act) {
+                    gishur_box ab = {ix + iw - btn_w, cy_r + 4.0f, btn_w, 26.0f, gishur_attach_idx_invalid(), 0U};
+                    if (act_enabled) {
+                        dlg_emit_btn(ui, elem++, &ab, act_lbl, sel_direct->held_by_pipewire && bp_active,
+                                     false, bclip, DACT_AUDIO_DIRECT_TAKEOVER, sel_direct->held_by_pipewire ? 1 : 0, 0, true);
+                    } else {
+                        mzt_emit_fill(ui, elem, &ab, 4.0f, th->surface_content, bclip);
+                        mzt_emit_border(ui, elem, &ab, 4.0f, 1.0f, th->border_subtle, bclip);
+                        mzt_emit_text(ui, elem++, &ab, act_lbl, STYLE_SMALL, th->text_muted, true, false, bclip);
+                    }
+                }
+                cy_r += 44.0f;
+            }
+
+            /* Auto-release exclusive device after [N s] */
+            {
+                float step_w = 108.0f;
+                gishur_box cb = {ix, cy_r, iw - step_w - 6.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_adwaita_checkbox_row(ui, elem++, &cb, "Auto-release after", d->audio_auto_release,
+                                              bp_active && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cb), bclip);
+                if (bp_active) {
+                    (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &cb, DACT_AUDIO_AUTO_RELEASE, 0, 0);
+                }
+                float sx = ix + iw - step_w;
+                gishur_box bm = {sx, cy_r, 24.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+                gishur_box bv = {sx + 26.0f, cy_r, 56.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+                gishur_box bp = {sx + 84.0f, cy_r, 24.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+                bool step_en = bp_active && d->audio_auto_release;
+                if (step_en) {
+                    dlg_emit_btn(ui, elem, &bm, "-", false, false, bclip, DACT_AUDIO_AUTO_REL_DEC, 0, 0, true);
+                    dlg_emit_btn(ui, elem, &bp, "+", false, false, bclip, DACT_AUDIO_AUTO_REL_INC, 0, 0, true);
+                } else {
+                    mzt_emit_fill(ui, elem, &bm, 4.0f, th->surface_content, bclip);
+                    mzt_emit_border(ui, elem, &bm, 4.0f, 1.0f, th->border_subtle, bclip);
+                    mzt_emit_text(ui, elem, &bm, "-", STYLE_SMALL, th->text_muted, true, false, bclip);
+                    mzt_emit_fill(ui, elem, &bp, 4.0f, th->surface_content, bclip);
+                    mzt_emit_border(ui, elem, &bp, 4.0f, 1.0f, th->border_subtle, bclip);
+                    mzt_emit_text(ui, elem, &bp, "+", STYLE_SMALL, th->text_muted, true, false, bclip);
+                }
+                mzt_emit_fill(ui, elem, &bv, 4.0f, th->input_bg, bclip);
+                mzt_emit_border(ui, elem, &bv, 4.0f, 1.0f, th->border_subtle, bclip);
+                mzt_emit_text(ui, elem++, &bv, mzt_arena_printf(ui, "%d s", d->audio_auto_release_sec),
+                              STYLE_MONO, step_en ? th->text_primary : th->text_muted, true, false, bclip);
+                cy_r += 32.0f;
+            }
         }
+
+        y += cards_h + 10.0f;
+
+        /* Live current output status line across both modes */
+        {
+            const char *live_st = (ap != NULL && ap->output_status_text[0] != '\0')
+                ? ap->output_status_text
+                : (bp_active ? "Playing directly to an ALSA device."
+                             : "Using system audio output.");
+            gishur_box osb = {bx, y, bw, 22.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem++, &osb, live_st, STYLE_CAPTION, th->text_secondary, false, false, bclip);
+            y += 26.0f;
+        }
+
+        /* Cross-mode Disk read-ahead (Off / 16..1024 MB, step 16) */
+        const char *ra_lbl = d->audio_read_ahead_mb <= 0
+            ? "Off"
+            : mzt_arena_printf(ui, "%d MB", d->audio_read_ahead_mb);
+        dlg_emit_stepper_row(ui, elem++, bx, y, bw, "Disk read-ahead (OS page cache)",
+                             ra_lbl, bclip, DACT_AUDIO_READAHEAD_DEC, DACT_AUDIO_READAHEAD_INC, 0);
+        y += 32.0f;
         break;
     }
 
@@ -1972,8 +2245,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
     case MZT_DLG_PLAYBACK_PROFILE: {
-        gishur_box b1 = {rx - 116.0f, fy, 116.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &b1, "Apply Profile", true, false, 0U, DACT_AUDIO_APPLY, 0, 0, false);
+        gishur_box b1 = {rx - 90.0f, fy, 90.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
+        dlg_emit_btn(ui, elem++, &b1, "Apply", true, false, 0U, DACT_AUDIO_APPLY, 0, 0, false);
         break;
     }
     case MZT_DLG_ARTWORK_CACHE: {
@@ -2155,6 +2428,92 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
 
     /* 2. Playback Profile */
+    case DACT_AUDIO_MODE_SHARED:
+        d->audio_exclusive = false;
+        d->audio_draft_dirty = true;
+        return true;
+    case DACT_AUDIO_MODE_BITPERFECT:
+        d->audio_exclusive = true;
+        d->audio_draft_dirty = true;
+        return true;
+    case DACT_AUDIO_SINK_SEL:
+        if (h->index >= 0 && h->index < 4) {
+            d->audio_shared_sink_idx = h->index;
+            d->audio_exclusive = false;
+            d->audio_draft_dirty = true;
+        }
+        return true;
+    case DACT_AUDIO_SHARED_EP_SEL:
+        if (st != NULL && h->index >= 0 && (size_t)h->index < st->audio_profile.device_count) {
+            const mzt_audio_device *dev = &st->audio_profile.devices[h->index];
+            if (dev->is_default || strcmp(dev->id, "default") == 0) {
+                d->audio_shared_endpoint[0] = '\0';
+            } else {
+                cat_copy(d->audio_shared_endpoint, sizeof(d->audio_shared_endpoint), dev->id);
+            }
+            d->audio_exclusive = false;
+            d->audio_draft_dirty = true;
+        }
+        return true;
+    case DACT_AUDIO_SHARED_FALLBACK:
+        d->audio_shared_fallback = !d->audio_shared_fallback;
+        d->audio_draft_dirty = true;
+        return true;
+    case DACT_AUDIO_SW_VOL:
+        d->audio_software_volume = !d->audio_software_volume;
+        d->audio_draft_dirty = true;
+        return true;
+    case DACT_AUDIO_ALLOW_RESAMPLE:
+        d->audio_allow_resample = !d->audio_allow_resample;
+        d->audio_draft_dirty = true;
+        return true;
+    case DACT_AUDIO_RELEASE_ON_PAUSE:
+        d->audio_release_on_pause = !d->audio_release_on_pause;
+        d->audio_draft_dirty = true;
+        return true;
+    case DACT_AUDIO_DIRECT_DEV_SEL:
+        if (st != NULL && h->index >= 0 && (size_t)h->index < st->audio_profile.device_count) {
+            cat_copy(d->audio_direct_device, sizeof(d->audio_direct_device), st->audio_profile.devices[h->index].id);
+            d->audio_exclusive = true;
+            d->audio_draft_dirty = true;
+        }
+        return true;
+    case DACT_AUDIO_DIRECT_TAKEOVER:
+        if (ipc != NULL && d->audio_direct_device[0] != '\0') {
+            if (h->index != 0) {
+                (void)mzt_ipc_audio_device_takeover(ipc, d->audio_direct_device);
+                cat_copy(d->notice, sizeof(d->notice), "Requesting device takeover from PipeWire...");
+            } else {
+                (void)mzt_ipc_audio_device_release(ipc, d->audio_direct_device);
+                cat_copy(d->notice, sizeof(d->notice), "Releasing device back to PipeWire...");
+            }
+            d->notice_is_error = false;
+        }
+        return true;
+    case DACT_AUDIO_AUTO_RELEASE:
+        d->audio_auto_release = !d->audio_auto_release;
+        d->audio_draft_dirty = true;
+        return true;
+    case DACT_AUDIO_AUTO_REL_DEC:
+        d->audio_auto_release_sec -= (d->audio_auto_release_sec > 10 ? 5 : 1);
+        if (d->audio_auto_release_sec < 1) d->audio_auto_release_sec = 1;
+        d->audio_draft_dirty = true;
+        return true;
+    case DACT_AUDIO_AUTO_REL_INC:
+        d->audio_auto_release_sec += (d->audio_auto_release_sec >= 10 ? 5 : 1);
+        if (d->audio_auto_release_sec > 600) d->audio_auto_release_sec = 600;
+        d->audio_draft_dirty = true;
+        return true;
+    case DACT_AUDIO_READAHEAD_DEC:
+        d->audio_read_ahead_mb -= 16;
+        if (d->audio_read_ahead_mb < 0) d->audio_read_ahead_mb = 0;
+        d->audio_draft_dirty = true;
+        return true;
+    case DACT_AUDIO_READAHEAD_INC:
+        d->audio_read_ahead_mb += 16;
+        if (d->audio_read_ahead_mb > 1024) d->audio_read_ahead_mb = 1024;
+        d->audio_draft_dirty = true;
+        return true;
     case DACT_AUDIO_DEV_SEL:
         if (st != NULL && h->index >= 0 && (size_t)h->index < st->audio_profile.device_count) {
             cat_copy(d->audio_device_id, sizeof(d->audio_device_id), st->audio_profile.devices[h->index].id);
@@ -2214,9 +2573,18 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     }
     case DACT_AUDIO_APPLY:
         if (ipc != NULL) {
-            (void)mzt_ipc_audio_profile_set(ipc, d->audio_device_id, d->audio_exclusive, d->audio_gapless,
-                                            RG_MODES[d->audio_rg_idx % 3], d->audio_preamp_db,
-                                            d->audio_buffer_ms, d->audio_crossfade_ms, d->audio_resample_rate);
+            (void)mzt_ipc_audio_profile_set_full(
+                ipc, d->audio_exclusive,
+                SHARED_SINK_KEYS[d->audio_shared_sink_idx % 4],
+                d->audio_shared_endpoint,
+                d->audio_shared_fallback,
+                d->audio_software_volume,
+                d->audio_allow_resample,
+                d->audio_release_on_pause,
+                d->audio_direct_device,
+                d->audio_auto_release,
+                d->audio_auto_release_sec,
+                d->audio_read_ahead_mb);
             d->audio_draft_dirty = false;
             cat_copy(d->notice, sizeof(d->notice), "Playback profile applied.");
             d->notice_is_error = false;

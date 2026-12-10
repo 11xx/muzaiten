@@ -107,6 +107,16 @@ typedef struct mzt_dialog_state {
     bool audio_draft_dirty;
     char audio_device_id[128];
     bool audio_exclusive;
+    int audio_shared_sink_idx; /* 0=auto, 1=pipewire, 2=pulse, 3=alsa */
+    char audio_shared_endpoint[128];
+    bool audio_shared_fallback;
+    bool audio_software_volume;
+    bool audio_allow_resample;
+    bool audio_release_on_pause;
+    char audio_direct_device[128];
+    bool audio_auto_release;
+    int audio_auto_release_sec;
+    int audio_read_ahead_mb;
     bool audio_gapless;
     int audio_rg_idx; /* 0=off, 1=track, 2=album */
     double audio_preamp_db;

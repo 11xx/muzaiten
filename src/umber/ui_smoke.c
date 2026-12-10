@@ -4886,12 +4886,334 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             }
         }
 
+        /* Round-4 Batch 4 + Pin #10:
+         * 1) Interactive 1:1 column drag-resizing on ALL track tables (Library, Queue, Playlists, History, Files, Extensions)
+         * 2) MZT_THEME_SYSTEM toggles cleanly between light and dark via mzt_ui_set_system_dark() + skin discovery
+         * 3) Extensions Manager modal hides retired connections by default with zero overlap & reveals on toggle
+         * 4) Playback Output & Profile modal renders Shared and Bit-perfect mode sections cleanly without overlap
+         */
+        {
+            /* 1) Per-view column drag-resize 1:1 across Library, Queue, Playlists, History, Files */
+            static const mzt_view col_views[5] = {
+                MZT_VIEW_LIBRARY, MZT_VIEW_QUEUE, MZT_VIEW_PLAYLISTS, MZT_VIEW_HISTORY, MZT_VIEW_FILES
+            };
+            static const char *col_view_names[5] = {
+                "library", "queue", "playlists", "history", "files"
+            };
+            for (int vi = 0; vi < 5; ++vi) {
+                mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+                ui->layout.show_right_sidebar = false;
+                ui->history_subtab = 0;
+                mzt_ui_set_view(ui, col_views[vi]);
+                if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+
+                gishur_box thb = {0};
+                bool has_hdr = (col_views[vi] == MZT_VIEW_HISTORY)
+                    ? (ui->last_hist_hdr_box.width > 10.0f && ui->last_hist_hdr_box.height > 4.0f)
+                    : mzt_find_box(&ui->last_gframe, ID_TABLE_HEADER, &thb);
+                if (col_views[vi] == MZT_VIEW_HISTORY) thb = ui->last_hist_hdr_box;
+
+                mzt_col_table *vtbl = mzt_ui_col_table_for_view(ui, col_views[vi]);
+                int dci = -1;
+                if (has_hdr && vtbl != NULL) {
+                    for (int ci = 0; ci + 1 < ui->last_solved_cols.count; ++ci) {
+                        int ca = ui->last_solved_cols.col_indices[ci];
+                        int cb = ui->last_solved_cols.col_indices[ci + 1];
+                        if (ca >= 0 && ca < vtbl->count && cb >= 0 && cb < vtbl->count &&
+                            ui->last_col_w[ci] >= vtbl->cols[ca].min_width + 28.0f &&
+                            ui->last_col_w[ci + 1] >= vtbl->cols[cb].min_width + 28.0f) {
+                            dci = ci;
+                            break;
+                        }
+                    }
+                }
+                if (!has_hdr || dci < 0) {
+                    fprintf(stderr, "smoke-layout: pin10 view '%s' missing resizable header/cols (has_hdr=%d solved=%d)\n",
+                            col_view_names[vi], (int)has_hdr, ui->last_solved_cols.count);
+                    return false;
+                }
+                float wb = ui->last_col_w[dci];
+                float hx = ui->last_col_x[dci] + ui->last_col_w[dci] + 3.0f;
+                float hy = thb.y + thb.height * 0.5f;
+                send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, hx, hy, 1U);
+                if (ui->drag_col_handle != dci || ui->drag_col_is_ext) {
+                    fprintf(stderr, "smoke-layout: pin10 view '%s' handle hit mismatch (got %d ext=%d expected %d)\n",
+                            col_view_names[vi], ui->drag_col_handle, (int)ui->drag_col_is_ext, dci);
+                    return false;
+                }
+                for (int step = 1; step <= 4; ++step) {
+                    send_mouse_move_ev(ui, ipc, hx + (float)step * 6.0f, hy, SDL_BUTTON_LMASK);
+                    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+                }
+                send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, hx + 24.0f, hy, 1U);
+                if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+                float wa = ui->last_col_w[dci];
+                if (fabsf((wa - wb) - 24.0f) > 8.0f) {
+                    fprintf(stderr, "smoke-layout: pin10 view '%s' col drag delta mismatch (%.1f -> %.1f, delta=%.1f)\n",
+                            col_view_names[vi], (double)wb, (double)wa, (double)(wa - wb));
+                    return false;
+                }
+            }
+
+            /* Extensions track table 1:1 column drag-resize */
+            {
+                mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+                ui->layout.show_right_sidebar = false;
+                mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+                ui->ext_subtab = 5; /* Liked Songs track table in demo fixture */
+                snprintf(ui->ext_active_dest, sizeof(ui->ext_active_dest), "%s", "liked");
+                ui->ext_nav_count = 0;
+                if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+                if (ui->ext_hdr_zone_count <= 0) {
+                    fprintf(stderr, "smoke-layout: pin10 extensions table did not register any header drag zones\n");
+                    return false;
+                }
+                const mzt_ext_hdr_zone *ez = &ui->ext_hdr_zones[0];
+                int dci = -1;
+                for (int ci = 0; ci + 1 < ez->solved.count; ++ci) {
+                    int ea = ez->solved.col_indices[ci];
+                    int eb = ez->solved.col_indices[ci + 1];
+                    if (ea >= 0 && ea < ui->ext_track_cols.count &&
+                        eb >= 0 && eb < ui->ext_track_cols.count &&
+                        ez->col_w[ci] >= ui->ext_track_cols.cols[ea].min_width + 28.0f &&
+                        ez->col_w[ci + 1] >= ui->ext_track_cols.cols[eb].min_width + 28.0f) {
+                        dci = ci;
+                        break;
+                    }
+                }
+                if (dci < 0) {
+                    fprintf(stderr, "smoke-layout: pin10 extensions header zone has no resizable adjacent pair\n");
+                    return false;
+                }
+                float wb = ez->col_w[dci];
+                float hx = ez->col_x[dci] + ez->col_w[dci] + 3.0f;
+                float hy = ez->rect.y + ez->rect.height * 0.5f;
+                send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, hx, hy, 1U);
+                if (ui->drag_col_handle != dci || !ui->drag_col_is_ext) {
+                    fprintf(stderr, "smoke-layout: pin10 extensions handle hit mismatch (got %d ext=%d expected %d)\n",
+                            ui->drag_col_handle, (int)ui->drag_col_is_ext, dci);
+                    return false;
+                }
+                for (int step = 1; step <= 4; ++step) {
+                    send_mouse_move_ev(ui, ipc, hx + (float)step * 6.0f, hy, SDL_BUTTON_LMASK);
+                    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+                }
+                send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, hx + 24.0f, hy, 1U);
+                if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) return false;
+                float wa = ui->ext_hdr_zone_count > 0 ? ui->ext_hdr_zones[0].col_w[dci] : 0.0f;
+                if (fabsf((wa - wb) - 24.0f) > 8.0f) {
+                    fprintf(stderr, "smoke-layout: pin10 extensions col drag delta mismatch (%.1f -> %.1f, delta=%.1f)\n",
+                            (double)wb, (double)wa, (double)(wa - wb));
+                    return false;
+                }
+            }
+
+            /* 2) Pin #3: MZT_THEME_SYSTEM follows mzt_ui_set_system_dark() + skin list available */
+            {
+                mzt_ui_set_theme(ui, MZT_THEME_SYSTEM);
+                mzt_ui_set_system_dark(ui, false);
+                bool sys_light_ok = (ui->layout.theme == MZT_THEME_SYSTEM) &&
+                                    !mzt_ui_effective_is_dark(ui) &&
+                                    ui->theme != NULL && !ui->theme->is_dark;
+                uint32_t light_bg = ui->theme != NULL ? ui->theme->window_base : 0U;
+
+                mzt_ui_set_system_dark(ui, true);
+                bool sys_dark_ok = (ui->layout.theme == MZT_THEME_SYSTEM) &&
+                                   mzt_ui_effective_is_dark(ui) &&
+                                   ui->theme != NULL && ui->theme->is_dark &&
+                                   ui->theme->window_base != light_bg;
+
+                mzt_ui_set_system_dark(ui, false);
+                bool sys_back_ok = (ui->layout.theme == MZT_THEME_SYSTEM) &&
+                                   !mzt_ui_effective_is_dark(ui) &&
+                                   ui->theme != NULL && !ui->theme->is_dark &&
+                                   ui->theme->window_base == light_bg;
+
+                char skin_names[8][64];
+                size_t skin_cnt = mzt_ui_list_skins(ui, skin_names, 8U);
+                bool skin_ok = (skin_cnt >= 1U && strcmp(skin_names[0], "classic") == 0);
+                mzt_ui_set_theme(ui, MZT_THEME_LIGHT);
+                if (!sys_light_ok || !sys_dark_ok || !sys_back_ok || !skin_ok) {
+                    fprintf(stderr, "smoke-layout: pin3 system theme/skin failed (light=%d dark=%d back=%d skin=%d cnt=%zu)\n",
+                            (int)sys_light_ok, (int)sys_dark_ok, (int)sys_back_ok, (int)skin_ok, skin_cnt);
+                    return false;
+                }
+            }
+
+            /* 3) Pin #1: Extensions Manager hides retired connections by default with zero overlap */
+            {
+                mzt_ipc_state *rsyn = (mzt_ipc_state *)calloc(1U, sizeof(*rsyn));
+                mzt_ext_info *rexts = (mzt_ext_info *)calloc(1U, sizeof(*rexts));
+                mzt_ext_conn *rconns = (mzt_ext_conn *)calloc(3U, sizeof(*rconns));
+                if (rsyn == NULL || rexts == NULL || rconns == NULL) {
+                    free(rsyn); free(rexts); free(rconns);
+                    return false;
+                }
+                *rsyn = *st;
+                rsyn->conn = MZT_CONN_CONNECTED;
+                rsyn->protocol_version = 2;
+                rsyn->extensions_loaded = true;
+                rsyn->extensions = rexts;
+                rsyn->extension_count = 1U;
+                snprintf(rexts[0].id, sizeof(rexts[0].id), "%s", "ytmusic");
+                snprintf(rexts[0].name, sizeof(rexts[0].name), "%s", "YouTube Music");
+                snprintf(rexts[0].version, sizeof(rexts[0].version), "%s", "0.2.3");
+                snprintf(rexts[0].state, sizeof(rexts[0].state), "%s", "ready");
+                rexts[0].enabled = true;
+                rexts[0].can_invoke_actions = true;
+                rexts[0].has_can_invoke_actions = true;
+                rexts[0].has_catalogue = true;
+
+                snprintf(rconns[0].connection, sizeof(rconns[0].connection), "%s", "conn-active-1");
+                snprintf(rconns[0].account_label, sizeof(rconns[0].account_label), "%s", "Primary Account");
+                rconns[0].generation = 1;
+                rconns[0].connected = true;
+                rconns[0].retired = false;
+
+                snprintf(rconns[1].connection, sizeof(rconns[1].connection), "%s", "conn-retired-1");
+                snprintf(rconns[1].account_label, sizeof(rconns[1].account_label), "%s", "Retired Legacy Account Alpha");
+                rconns[1].generation = 1;
+                rconns[1].connected = false;
+                rconns[1].retired = true;
+
+                snprintf(rconns[2].connection, sizeof(rconns[2].connection), "%s", "conn-retired-2");
+                snprintf(rconns[2].account_label, sizeof(rconns[2].account_label), "%s", "Retired Legacy Account Beta");
+                rconns[2].generation = 1;
+                rconns[2].connected = false;
+                rconns[2].retired = true;
+
+                rexts[0].connections = rconns;
+                rexts[0].connection_count = 3U;
+                rexts[0].connection_cap = 3U;
+
+                /* Unrelated catalogue error must not leak into Extensions Manager vault notice */
+                snprintf(rsyn->ext_error, sizeof(rsyn->ext_error), "%s", "Selected items are stale or unavailable.");
+                rsyn->ext_manager_notice[0] = '\0';
+
+                mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+                mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, NULL);
+                ui->ext_mgr_selected = 0;
+                bool b1 = mzt_ui_build_frame(ui, width, height, rsyn, rnd, &uf) &&
+                          mzt_renderer_draw(rnd, &uf, false, true);
+                bool has_trust = buf_contains_bytes(ui->text_arena, ui->text_used,
+                                                    "Extensions run locally with your user permissions and are not sandboxed.");
+                bool has_active = buf_contains_bytes(ui->text_arena, ui->text_used, "Primary Account");
+                bool hides_retired = !buf_contains_bytes(ui->text_arena, ui->text_used, "Retired Legacy Account Alpha") &&
+                                     buf_contains_bytes(ui->text_arena, ui->text_used, "Show retired (2)");
+                gishur_box b_vn = {0};
+                bool no_stale_leak = !buf_contains_bytes(ui->text_arena, ui->text_used, "Selected items are stale or unavailable.") &&
+                                     !mzt_find_box(&ui->last_sheet_gframe, ID_SH_AUTH_NOTICE, &b_vn);
+                bool no_em1 = !buf_contains_bytes(ui->text_arena, ui->text_used, "\xE2\x80\x94");
+                mzt_ui_post_draw_scrub(ui);
+
+                gishur_box b_det = {0}, b_sep = {0}, b_vrow = {0};
+                bool no_overlap = mzt_find_box(&ui->last_sheet_gframe, ID_SH_EXT_DETAIL_VP, &b_det) &&
+                                  mzt_find_box(&ui->last_sheet_gframe, ID_SH_EXT_STORAGE_SEP, &b_sep) &&
+                                  mzt_find_box(&ui->last_sheet_gframe, ID_SH_VAULT_ROW, &b_vrow) &&
+                                  (b_det.y + b_det.height <= b_sep.y + 1.0f) &&
+                                  (b_sep.y + b_sep.height <= b_vrow.y + 40.0f);
+
+                /* Find and click MZT_MGR_HIT_TOGGLE_RETIRED */
+                bool toggle_found = false;
+                for (int hi = 0; hi < ui->ext_mgr_hit_count; ++hi) {
+                    if (ui->ext_mgr_hits[hi].kind == MZT_MGR_HIT_TOGGLE_RETIRED) {
+                        gishur_box tr = ui->ext_mgr_hits[hi].rect;
+                        send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, tr.x + 8.0f, tr.y + 8.0f, 1U);
+                        toggle_found = true;
+                        break;
+                    }
+                }
+                bool b2 = toggle_found && ui->ext_mgr_show_retired &&
+                          mzt_ui_build_frame(ui, width, height, rsyn, rnd, &uf);
+                bool shows_retired = b2 &&
+                                     buf_contains_bytes(ui->text_arena, ui->text_used, "Retired Legacy Account Alpha") &&
+                                     buf_contains_bytes(ui->text_arena, ui->text_used, "Hide retired (2)");
+                mzt_ui_post_draw_scrub(ui);
+                mzt_ui_set_sheet(ui, MZT_SHEET_NONE, NULL);
+                free(rconns);
+                free(rexts);
+                free(rsyn);
+
+                if (!b1 || !has_trust || !has_active || !hides_retired || !no_stale_leak ||
+                    !no_em1 || !no_overlap || !shows_retired) {
+                    fprintf(stderr, "smoke-layout: pin1 extensions manager failed "
+                            "(b1=%d trust=%d act=%d hide=%d noleak=%d noem=%d novlp=%d show=%d)\n",
+                            (int)b1, (int)has_trust, (int)has_active, (int)hides_retired,
+                            (int)no_stale_leak, (int)no_em1, (int)no_overlap, (int)shows_retired);
+                    return false;
+                }
+            }
+
+            /* 4) Pin #2: Playback Output & Profile renders Shared + Bit-perfect cards cleanly */
+            {
+                mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+                mzt_dialogs_open(ui, MZT_DLG_PLAYBACK_PROFILE, ipc, NULL);
+                bool bpb = mzt_ui_build_frame(ui, width, height, st, rnd, &uf) &&
+                           mzt_renderer_draw(rnd, &uf, false, true);
+                bool has_shared = buf_contains_bytes(ui->text_arena, ui->text_used, "Shared");
+                bool has_bp = buf_contains_bytes(ui->text_arena, ui->text_used, "Bit-perfect");
+                bool has_ra = buf_contains_bytes(ui->text_arena, ui->text_used, "Disk read-ahead");
+                bool no_em2 = !buf_contains_bytes(ui->text_arena, ui->text_used, "\xE2\x80\x94");
+                mzt_ui_post_draw_scrub(ui);
+
+                /* Check no two interactive hits overlap inside the Playback Profile dialog */
+                bool pb_no_overlap = (ui->dlg.hit_count >= 6);
+                for (int i = 0; i < ui->dlg.hit_count && pb_no_overlap; ++i) {
+                    for (int j = i + 1; j < ui->dlg.hit_count; ++j) {
+                        gishur_box a = ui->dlg.hits[i].rect;
+                        gishur_box b = ui->dlg.hits[j].rect;
+                        float ix0 = a.x > b.x ? a.x : b.x;
+                        float iy0 = a.y > b.y ? a.y : b.y;
+                        float ix1 = (a.x + a.width) < (b.x + b.width) ? (a.x + a.width) : (b.x + b.width);
+                        float iy1 = (a.y + a.height) < (b.y + b.height) ? (a.y + a.height) : (b.y + b.height);
+                        if (ix1 - ix0 > 1.0f && iy1 - iy0 > 1.0f) {
+                            pb_no_overlap = false;
+                            break;
+                        }
+                    }
+                }
+                /* Verify side-by-side Shared and Bit-perfect mode card checkboxes and toggle mode */
+                gishur_box sh_hit = {0}, bp_hit = {0};
+                bool found_sh_hit = false, found_bp_hit = false;
+                float mid_x = ui->dlg.body_rect.x + ui->dlg.body_rect.width * 0.5f;
+                for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
+                    if (ui->dlg.hits[hi].kind == MZT_DHIT_TOGGLE) {
+                        gishur_box hr = ui->dlg.hits[hi].rect;
+                        if (hr.x < mid_x && (!found_sh_hit || hr.y < sh_hit.y)) {
+                            sh_hit = hr;
+                            found_sh_hit = true;
+                        } else if (hr.x >= mid_x && (!found_bp_hit || hr.y < bp_hit.y)) {
+                            bp_hit = hr;
+                            found_bp_hit = true;
+                        }
+                    }
+                }
+                int saved_hits = ui->dlg.hit_count;
+                bool mode_switch_ok = false;
+                if (found_sh_hit && found_bp_hit && fabsf(sh_hit.y - bp_hit.y) <= 2.0f) {
+                    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, bp_hit.x + 8.0f, bp_hit.y + 8.0f, 1U);
+                    bool to_bp = ui->dlg.audio_exclusive;
+                    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, sh_hit.x + 8.0f, sh_hit.y + 8.0f, 1U);
+                    bool back_sh = !ui->dlg.audio_exclusive;
+                    mode_switch_ok = to_bp && back_sh;
+                }
+                mzt_dialogs_close(ui, NULL);
+                if (!bpb || !has_shared || !has_bp || !has_ra || !no_em2 || !pb_no_overlap || !mode_switch_ok) {
+                    fprintf(stderr, "smoke-layout: pin2 playback profile failed "
+                            "(bpb=%d sh=%d bp=%d ra=%d noem=%d novlp=%d sw=%d hits=%d)\n",
+                            (int)bpb, (int)has_shared, (int)has_bp, (int)has_ra,
+                            (int)no_em2, (int)pb_no_overlap, (int)mode_switch_ok, saved_hits);
+                    return false;
+                }
+            }
+        }
+
         mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
         (void)mzt_ui_build_frame(ui, width, height, st, rnd, &uf);
     }
 
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
-           "\"themes_verified\":[\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
+           "\"themes_verified\":[\"system\",\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
            "\"pane_toggles_ok\":true,\"tab_reorder_ok\":true,\"column_toggles_ok\":true,"
            "\"json_roundtrip_ok\":true,\"dsl_roundtrip_ok\":true,\"dsl_invalid_refused_ok\":true,"
            "\"skin_parse_ok\":true,\"hash_state_ok\":true,\"column_trade_ok\":true,"
@@ -4911,6 +5233,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"ext_slice_b_pins_qt_head_ok\":true,"
            "\"slice_c_qt_head_parity_ok\":true,"
            "\"r4_pins_5_to_9_ok\":true,"
+           "\"r4_pins_1_to_4_10_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
            save_path);
     fflush(stdout);

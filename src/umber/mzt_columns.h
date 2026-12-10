@@ -75,6 +75,12 @@ typedef struct mzt_col_solved {
 /* Initializes canonical default Library TrackTable columns. */
 void mzt_col_table_init_tracks(mzt_col_table *tbl);
 
+/* Initializes per-view default column tables for Queue, Playlists, Files, and History. */
+void mzt_col_table_init_queue(mzt_col_table *tbl);
+void mzt_col_table_init_playlists(mzt_col_table *tbl);
+void mzt_col_table_init_files(mzt_col_table *tbl);
+void mzt_col_table_init_history(mzt_col_table *tbl);
+
 /* Initializes Qt-HEAD 8-column responsive CatalogueTrackTable columns. */
 void mzt_col_table_init_ext_tracks(mzt_col_table *tbl);
 

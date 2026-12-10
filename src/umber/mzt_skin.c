@@ -2,7 +2,9 @@
 #include "mzt_layout_dsl.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -528,4 +530,49 @@ bool mzt_skin_save_file(const mzt_skin *skin, const char *path, char *err, size_
         return false;
     }
     return mzt_atomic_write_file(path, buf, len, err, err_cap);
+}
+
+static int cmp_skin_name_ci(const void *a, const void *b) {
+    return strcasecmp((const char *)a, (const char *)b);
+}
+
+size_t mzt_skin_list_available(const char *config_dir, char (*out_names)[64], size_t max_names) {
+    if (out_names == NULL || max_names == 0U) return 0U;
+    size_t count = 0U;
+    snprintf(out_names[count++], 64U, "classic");
+    if (config_dir == NULL || config_dir[0] == '\0' || count >= max_names) return count;
+
+    char dir_path[PATH_MAX];
+    snprintf(dir_path, sizeof(dir_path), "%s/skins", config_dir);
+    DIR *dp = opendir(dir_path);
+    if (dp == NULL) return count;
+
+    struct dirent *de = NULL;
+    while ((de = readdir(dp)) != NULL && count < max_names) {
+        const char *fn = de->d_name;
+        if (fn[0] == '.') continue;
+        size_t flen = strlen(fn);
+        if (flen <= 5U || strcasecmp(fn + flen - 5U, ".skin") != 0) continue;
+        size_t stem_len = flen - 5U;
+        if (stem_len == 0U || stem_len >= 64U) continue;
+        char stem[64];
+        memcpy(stem, fn, stem_len);
+        stem[stem_len] = '\0';
+        bool dup = false;
+        for (size_t i = 0U; i < count; ++i) {
+            if (strcasecmp(out_names[i], stem) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            snprintf(out_names[count++], 64U, "%s", stem);
+        }
+    }
+    closedir(dp);
+
+    if (count > 2U) {
+        qsort(out_names + 1U, count - 1U, sizeof(out_names[0]), cmp_skin_name_ci);
+    }
+    return count;
 }

@@ -75,4 +75,7 @@ bool mzt_skin_save_file(const mzt_skin *skin, const char *path, char *err, size_
 /* Parses #RRGGBB or #RRGGBBAA into MZT_RGBA(r,g,b,a). */
 bool mzt_skin_parse_hex(const char *s, uint32_t *out_rgba);
 
+/* Discovers built-in "classic" plus .skin files under <config_dir>/skins (sorted, deduplicated). */
+size_t mzt_skin_list_available(const char *config_dir, char (*out_names)[64], size_t max_names);
+
 #endif

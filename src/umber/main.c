@@ -8,6 +8,7 @@
 
 #include <SDL3/SDL.h>
 #include <umber-shell/host.h>
+#include <umber-shell/plat.h>
 #if MUZAITEN_UMBER_DEV_TOOLS
 #include <umber/studio_sdl.h>
 #endif
@@ -93,7 +94,7 @@ static void print_usage(const char *prog) {
             "  --width <px>                      Window/render width (default: 1280)\n"
             "  --height <px>                     Window/render height (default: 800)\n"
             "  --preset classic|queue-focus|compact  Declarative layout preset (default: classic)\n"
-            "  --theme light|dark                Color theme (default: light, Qt Adwaita Classic)\n"
+            "  --theme system|light|dark         Color theme (default: light, Qt Adwaita Classic)\n"
             "  --layout <path>                   Load/save declarative .layout DSL file\n"
             "  --view library|queue|playlists|search|files|history|extensions|diagnostics\n"
             "                                    Initial workspace view (default: preset view)\n"
@@ -248,7 +249,7 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
         } else if (strcmp(a, "--theme") == 0 && i + 1 < argc) {
             const char *t = argv[++i];
             if (!mzt_theme_from_name(t, &o->theme)) {
-                fprintf(stderr, "Unknown --theme: %s (expected light|dark)\n", t);
+                fprintf(stderr, "Unknown --theme: %s (expected system|light|dark)\n", t);
                 return false;
             }
             o->has_theme = true;
@@ -909,6 +910,21 @@ int main(int argc, char **argv) {
     mzt_ui_load_workspace_and_skin(ui, opts.layout_path, opts.has_preset, opts.preset,
                                    !opts.has_view && !any_smoke);
 
+    ush_portal *portal = NULL;
+    {
+        ush_portal_config pcfg;
+        memset(&pcfg, 0, sizeof(pcfg));
+        pcfg.disable_dbus = opts.demo_fixture || offscreen_only;
+        if (ush_portal_open_with_config(&pcfg, &portal) == USH_OK && portal != NULL) {
+            ush_portal_appearance app;
+            memset(&app, 0, sizeof(app));
+            if (ush_portal_appearance_get(portal, &app) &&
+                app.color_scheme != USH_COLOR_SCHEME_UNKNOWN) {
+                mzt_ui_set_system_dark(ui, app.color_scheme == USH_COLOR_SCHEME_DARK);
+            }
+        }
+    }
+
     if (opts.has_theme) {
         mzt_ui_set_theme(ui, opts.theme);
     }
@@ -931,6 +947,7 @@ int main(int argc, char **argv) {
     mzt_ipc *ipc = mzt_ipc_create();
     if (ipc == NULL) {
         fprintf(stderr, "muzaiten-umber: IPC client alloc failed\n");
+        if (portal != NULL) ush_portal_close(portal);
         mzt_studio_bridge_destroy(studio);
         mzt_ui_destroy(ui);
         mzt_renderer_destroy(rnd);
@@ -944,6 +961,7 @@ int main(int argc, char **argv) {
     if (opts.bench_frames > 0) {
         bool ok = run_bench_frames(ui, ipc, rnd, &opts);
         if (opts.timing) print_timings(rnd, opts.backend);
+        if (portal != NULL) ush_portal_close(portal);
         mzt_ipc_destroy(ipc);
         mzt_studio_bridge_destroy(studio);
         mzt_ui_destroy(ui);
@@ -1040,6 +1058,7 @@ int main(int argc, char **argv) {
         if (mzt_ipc_owns_runtime(ipc)) {
             (void)mzt_ipc_shutdown_runtime(ipc, 4500);
         }
+        if (portal != NULL) ush_portal_close(portal);
         mzt_ipc_destroy(ipc);
         mzt_studio_bridge_destroy(studio);
         mzt_ui_destroy(ui);
@@ -1059,6 +1078,7 @@ int main(int argc, char **argv) {
         if (!mzt_ui_build_frame(ui, app_w, app_h, st, rnd, &uf)) {
             mzt_ui_post_draw_scrub(ui);
             fprintf(stderr, "muzaiten-umber: offscreen frame build failed\n");
+            if (portal != NULL) ush_portal_close(portal);
             mzt_ipc_destroy(ipc);
             mzt_studio_bridge_destroy(studio);
             mzt_ui_destroy(ui);
@@ -1080,6 +1100,7 @@ int main(int argc, char **argv) {
         if (!mzt_renderer_draw(rnd, &uf, opts.offscreen_shot != NULL && !opts.wait_vulkan, meaningful)) {
             mzt_ui_post_draw_scrub(ui);
             fprintf(stderr, "muzaiten-umber: offscreen draw failed\n");
+            if (portal != NULL) ush_portal_close(portal);
             mzt_ipc_destroy(ipc);
             mzt_studio_bridge_destroy(studio);
             mzt_ui_destroy(ui);
@@ -1093,6 +1114,7 @@ int main(int argc, char **argv) {
             if (!mzt_ui_build_frame(ui, app_w, app_h, st, rnd, &uf)) {
                 mzt_ui_post_draw_scrub(ui);
                 fprintf(stderr, "muzaiten-umber: post-handoff offscreen build failed\n");
+                if (portal != NULL) ush_portal_close(portal);
                 mzt_ipc_destroy(ipc);
                 mzt_studio_bridge_destroy(studio);
                 mzt_ui_destroy(ui);
@@ -1106,6 +1128,7 @@ int main(int argc, char **argv) {
             if (!mzt_renderer_draw(rnd, &uf, opts.offscreen_shot != NULL, meaningful)) {
                 mzt_ui_post_draw_scrub(ui);
                 fprintf(stderr, "muzaiten-umber: post-handoff offscreen draw failed\n");
+                if (portal != NULL) ush_portal_close(portal);
                 mzt_ipc_destroy(ipc);
                 mzt_studio_bridge_destroy(studio);
                 mzt_ui_destroy(ui);
@@ -1117,6 +1140,7 @@ int main(int argc, char **argv) {
             if (!mzt_renderer_save_umbf(rnd, &uf, ui, opts.dump_umbf, why, sizeof(why))) {
                 mzt_ui_post_draw_scrub(ui);
                 fprintf(stderr, "muzaiten-umber: failed writing %s: %s\n", opts.dump_umbf, why);
+                if (portal != NULL) ush_portal_close(portal);
                 mzt_ipc_destroy(ipc);
                 mzt_studio_bridge_destroy(studio);
                 mzt_ui_destroy(ui);
@@ -1128,6 +1152,7 @@ int main(int argc, char **argv) {
         if (opts.offscreen_shot != NULL) {
             if (!mzt_renderer_save_image(rnd, opts.offscreen_shot, why, sizeof(why))) {
                 fprintf(stderr, "muzaiten-umber: failed writing %s: %s\n", opts.offscreen_shot, why);
+                if (portal != NULL) ush_portal_close(portal);
                 mzt_ipc_destroy(ipc);
                 mzt_studio_bridge_destroy(studio);
                 mzt_ui_destroy(ui);
@@ -1139,6 +1164,7 @@ int main(int argc, char **argv) {
         if (mzt_ipc_owns_runtime(ipc)) {
             (void)mzt_ipc_shutdown_runtime(ipc, 4500);
         }
+        if (portal != NULL) ush_portal_close(portal);
         mzt_ipc_destroy(ipc);
         mzt_studio_bridge_destroy(studio);
         mzt_ui_destroy(ui);
@@ -1292,6 +1318,18 @@ int main(int argc, char **argv) {
 
         if (mzt_ipc_poll(ipc, 0)) {
             dirty = true;
+        }
+        if (portal != NULL) {
+            ush_portal_appearance app;
+            memset(&app, 0, sizeof(app));
+            if (ush_portal_poll_appearance(portal, &app) &&
+                app.color_scheme != USH_COLOR_SCHEME_UNKNOWN) {
+                bool prev_eff = mzt_ui_effective_is_dark(ui);
+                mzt_ui_set_system_dark(ui, app.color_scheme == USH_COLOR_SCHEME_DARK);
+                if (mzt_ui_effective_is_dark(ui) != prev_eff) {
+                    dirty = true;
+                }
+            }
         }
         if (mzt_renderer_poll_handoff(rnd)) {
             dirty = true;
@@ -1559,6 +1597,7 @@ int main(int argc, char **argv) {
     if (stop_runtime_on_quit) {
         (void)mzt_ipc_shutdown_runtime(ipc, 4500);
     }
+    if (portal != NULL) ush_portal_close(portal);
     mzt_tray_destroy(tray);
     mzt_ipc_destroy(ipc);
     mzt_studio_bridge_destroy(studio);

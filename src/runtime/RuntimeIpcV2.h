@@ -227,6 +227,8 @@ private:
 
     QJsonObject handleAudioProfileStatus();
     QJsonObject handleAudioProfileSet(const QJsonObject &args);
+    QJsonObject handleAudioDeviceTakeover(const QJsonObject &args);
+    QJsonObject handleAudioDeviceRelease(const QJsonObject &args);
     QJsonObject handlePlaybackResumeStatus();
     QJsonObject handlePlaybackResumeApply(const QJsonObject &args);
 

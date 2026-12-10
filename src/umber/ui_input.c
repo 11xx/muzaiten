@@ -1671,18 +1671,26 @@ static void commit_splitter_drag(mzt_ui *ui) {
 
 static void open_table_header_ctx_menu(mzt_ui *ui, float mx, float my) {
     mzt_ctx_menu_begin(ui, mx, my);
+    mzt_col_table *ctbl = mzt_ui_col_table_for_view(ui, ui->view);
+    if (ctbl == NULL) ctbl = &ui->layout.track_cols;
     /* If right-clicked over a specific column header, offer responsive priority directly. */
     int hit_col_kind = -1;
     for (int c = 0; c < ui->active_col_count; ++c) {
         if (mx >= ui->last_col_x[c] && mx <= ui->last_col_x[c] + ui->last_col_w[c]) {
-            hit_col_kind = ui->active_cols[c].col_kind;
+            if (c < ui->last_solved_cols.count &&
+                ui->last_solved_cols.col_indices[c] >= 0 &&
+                ui->last_solved_cols.col_indices[c] < ctbl->count) {
+                hit_col_kind = (int)ctbl->cols[ui->last_solved_cols.col_indices[c]].kind;
+            } else {
+                hit_col_kind = ui->active_cols[c].col_kind;
+            }
             break;
         }
     }
     if (hit_col_kind >= 0) {
-        int ti = mzt_col_table_find_kind(&ui->layout.track_cols, (mzt_col_kind)hit_col_kind);
+        int ti = mzt_col_table_find_kind(ctbl, (mzt_col_kind)hit_col_kind);
         if (ti >= 0) {
-            const mzt_col_spec *cs = &ui->layout.track_cols.cols[ti];
+            const mzt_col_spec *cs = &ctbl->cols[ti];
             char hdr[64];
             snprintf(hdr, sizeof(hdr), "Responsive priority (%s)", cs->label[0] ? cs->label : cs->key);
             mzt_ctx_menu_add_header(ui, hdr);
@@ -1696,24 +1704,10 @@ static void open_table_header_ctx_menu(mzt_ui *ui, float mx, float my) {
         }
     }
     mzt_ctx_menu_add_header(ui, "Visible columns");
-    static const struct {
-        mzt_col_kind kind;
-        const char *label;
-    } col_defs[9] = {
-        {MZT_CK_TRACK,    "Track"},
-        {MZT_CK_COVER,    "Art"},
-        {MZT_CK_TITLE,    "Title"},
-        {MZT_CK_ALBUM,    "Album"},
-        {MZT_CK_ARTIST,   "Artist"},
-        {MZT_CK_DURATION, "Duration"},
-        {MZT_CK_YEAR,     "Year"},
-        {MZT_CK_DATE,     "Date"},
-        {MZT_CK_RATING,   "Rating"},
-    };
-    for (int i = 0; i < 9; ++i) {
-        int ti = mzt_col_table_find_kind(&ui->layout.track_cols, col_defs[i].kind);
-        bool vis = (ti >= 0) ? ui->layout.track_cols.cols[ti].visible : true;
-        mzt_ctx_menu_add_check(ui, col_defs[i].label, vis, CTX_COL_TOGGLE, (int)col_defs[i].kind, NULL);
+    for (int i = 0; i < ctbl->count; ++i) {
+        const mzt_col_spec *cs = &ctbl->cols[i];
+        mzt_ctx_menu_add_check(ui, cs->label[0] ? cs->label : cs->key, cs->visible,
+                               CTX_COL_TOGGLE, (int)cs->kind, NULL);
     }
     mzt_ctx_menu_add_sep(ui);
     mzt_ctx_menu_add_header(ui, "Artwork placement");
@@ -2295,9 +2289,11 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
     uint64_t rhit = 0ULL;
     (void)mzt_ui_hit_test_node(ui, mx, my, &rhit, NULL);
 
-    /* 1. Table Headers (TrackTable, QueueTable, Playlists items, Extensions catalogue) */
+    /* 1. Table Headers (TrackTable, QueueTable, Playlists, Files, History, Extensions catalogue) */
     if (rhit == ID_TABLE_HEADER || (rhit >= ID_TH_BASE && rhit < ID_TH_BASE + 12U) ||
-        rhit == ID_EXPLORER_HDR || rhit == ID_EXT_MIX_HDR) {
+        rhit == ID_EXPLORER_HDR || rhit == ID_EXT_MIX_HDR ||
+        (ui->view == MZT_VIEW_HISTORY && ui->history_subtab == 0 &&
+         mzt_point_in_box(mx, my, &ui->last_hist_hdr_box))) {
         open_table_header_ctx_menu(ui, mx, my);
         return true;
     }
@@ -2462,10 +2458,12 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
 
     switch ((mzt_ctx_action)it.action_id) {
     case CTX_COL_TOGGLE: {
-        int ti = mzt_col_table_find_kind(&ui->layout.track_cols, (mzt_col_kind)it.arg_int);
+        mzt_col_table *ctbl = mzt_ui_col_table_for_view(ui, ui->view);
+        if (ctbl == NULL) ctbl = &ui->layout.track_cols;
+        int ti = mzt_col_table_find_kind(ctbl, (mzt_col_kind)it.arg_int);
         if (ti >= 0) {
-            ui->layout.track_cols.cols[ti].visible = !ui->layout.track_cols.cols[ti].visible;
-            mzt_layout_sync_cols_from_table(&ui->layout);
+            ctbl->cols[ti].visible = !ctbl->cols[ti].visible;
+            if (ctbl == &ui->layout.track_cols) mzt_layout_sync_cols_from_table(&ui->layout);
             mzt_ui_persist_workspace_runtime(ui);
         }
         return true;
@@ -2473,9 +2471,11 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
     case CTX_COL_PRIORITY: {
         int ck = it.arg_int / 4;
         int pr = it.arg_int % 4;
-        int ti = mzt_col_table_find_kind(&ui->layout.track_cols, (mzt_col_kind)ck);
+        mzt_col_table *ctbl = mzt_ui_col_table_for_view(ui, ui->view);
+        if (ctbl == NULL) ctbl = &ui->layout.track_cols;
+        int ti = mzt_col_table_find_kind(ctbl, (mzt_col_kind)ck);
         if (ti >= 0 && pr >= MZT_COL_KEEP && pr <= MZT_COL_HIDE_EARLY) {
-            ui->layout.track_cols.cols[ti].priority = (mzt_col_priority)pr;
+            ctbl->cols[ti].priority = (mzt_col_priority)pr;
             mzt_ui_persist_workspace_runtime(ui);
         }
         return true;
@@ -2494,10 +2494,9 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
         mzt_ui_persist_workspace_runtime(ui);
         return true;
     case CTX_COL_RESET:
-        mzt_col_table_init_tracks(&ui->layout.track_cols);
+        mzt_ui_reset_col_table_for_view(ui, ui->view);
         ui->layout.tracks_art_mode = MZT_ART_SEPARATE;
         ui->layout.tracks_art_fit = MZT_ART_FIT;
-        mzt_layout_sync_cols_from_table(&ui->layout);
         mzt_ui_persist_workspace_runtime(ui);
         mzt_ui_set_notice(ui, "Reset table columns to defaults");
         return true;
@@ -3354,6 +3353,14 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
     case MZT_ACT_VIEW_ART_RES:
         ui->active_modal = MZT_MODAL_ART_RES;
         break;
+    case MZT_ACT_VIEW_ARTWORK_CACHE:
+        mzt_dialogs_open(ui, MZT_DLG_ARTWORK_CACHE, ipc, win);
+        break;
+    case MZT_ACT_VIEW_RESET_PANEL_ORDER:
+        for (int i = 0; i < 4; ++i) ui->layout.panel_order[i] = i;
+        mzt_ui_persist_workspace_runtime(ui);
+        mzt_ui_set_notice(ui, "Reset panel order to default");
+        break;
     case MZT_ACT_VIEW_ART_SEPARATE:
         toggle_tracks_art_separate(ui);
         return true;
@@ -3487,6 +3494,10 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
     case MZT_ACT_PB_PROFILE:
         mzt_dialogs_open(ui, MZT_DLG_PLAYBACK_PROFILE, ipc, win);
         break;
+    case MZT_ACT_PB_RELEASE_DEVICE:
+        if (ipc != NULL) (void)mzt_ipc_audio_device_release(ipc, NULL);
+        mzt_ui_set_notice(ui, "Released output device");
+        break;
     case MZT_ACT_PB_STOP_AFTER_DLG:
         mzt_dialogs_open(ui, MZT_DLG_STOP_AFTER, ipc, win);
         break;
@@ -3548,6 +3559,9 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
     case MZT_ACT_RADIO_RANKING:
         mzt_dialogs_open(ui, MZT_DLG_RANKING, ipc, win);
         break;
+    case MZT_ACT_RADIO_GENRE_CURATION:
+        mzt_dialogs_open(ui, MZT_DLG_GENRE_CURATION, ipc, win);
+        break;
 
     /* History & Scrobblers (Menu bar opens the same tabbed UI as an in-window modal overlay) */
     case MZT_ACT_HIST_LOG:
@@ -3590,6 +3604,7 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         ext_select_destination(ui, ipc, st, NULL, 0, "home");
         break;
     case MZT_ACT_EXT_MANAGE:
+        mzt_ipc_clear_ext_manager_notice(ipc);
         mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, win);
         break;
     case MZT_ACT_EXT_YTM_LIBRARY:
@@ -3609,10 +3624,34 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
     case MZT_ACT_SET_ARTWORK_CACHE:
         mzt_dialogs_open(ui, MZT_DLG_ARTWORK_CACHE, ipc, win);
         break;
+    case MZT_ACT_SET_SEARCH_RANKING:
+        mzt_dialogs_open(ui, MZT_DLG_RANKING, ipc, win);
+        break;
+    case MZT_ACT_SET_CHECKPOINTS:
+        mzt_dialogs_open(ui, MZT_DLG_CHECKPOINT_RESTORE, ipc, win);
+        break;
+    case MZT_ACT_SET_LEGACY_ADOPTION:
+        mzt_dialogs_open(ui, MZT_DLG_LEGACY_ADOPTION, ipc, win);
+        break;
     case MZT_ACT_SET_THEME:
-        mzt_ui_set_theme(ui, ui->layout.theme == MZT_THEME_LIGHT ? MZT_THEME_DARK : MZT_THEME_LIGHT);
+        mzt_ui_set_theme(ui, mzt_ui_effective_is_dark(ui) ? MZT_THEME_LIGHT : MZT_THEME_DARK);
         mzt_ui_persist_workspace_runtime(ui);
         return true;
+    case MZT_ACT_SET_THEME_SYSTEM:
+        mzt_ui_set_theme(ui, MZT_THEME_SYSTEM);
+        mzt_ui_persist_workspace_runtime(ui);
+        return true;
+    case MZT_ACT_SET_THEME_LIGHT:
+        mzt_ui_set_theme(ui, MZT_THEME_LIGHT);
+        mzt_ui_persist_workspace_runtime(ui);
+        return true;
+    case MZT_ACT_SET_THEME_DARK:
+        mzt_ui_set_theme(ui, MZT_THEME_DARK);
+        mzt_ui_persist_workspace_runtime(ui);
+        return true;
+    case MZT_ACT_SET_SKIN:
+        ui->active_modal = MZT_MODAL_SKIN_PICKER;
+        break;
     case MZT_ACT_SET_COMPACT_MENU:
         ui->menu_compact_menu = !ui->menu_compact_menu;
         ui->compact_menu_open = false;
@@ -3722,6 +3761,30 @@ static bool handle_modal_click(mzt_ui *ui, float mx, float my, mzt_ipc *ipc, SDL
     float bx = ui->popup_modal_rect.x;
     float by = ui->popup_modal_rect.y;
     float bw = ui->popup_modal_rect.w;
+
+    if (ui->active_modal == MZT_MODAL_SKIN_PICKER) {
+        char skins[32][64];
+        size_t sn = mzt_ui_list_skins(ui, skins, 32U);
+        int rows_vis = (int)(sn < 10U ? sn : 10U);
+        float rx = bx + 16.0f;
+        float rw = bw - 32.0f;
+        float ry = by + 60.0f;
+        for (int i = 0; i < rows_vis; ++i) {
+            gishur_box row = {rx, ry, rw, 30.0f, gishur_attach_idx_invalid(), 0U};
+            if (mzt_point_in_box(mx, my, &row)) {
+                char serr[160] = "";
+                (void)mzt_ui_load_skin_name(ui, skins[i], serr, sizeof(serr));
+                mzt_ui_persist_workspace_runtime(ui);
+                mzt_ui_set_notice(ui, serr[0] ? serr :
+                                      mzt_arena_printf(ui, "Switched skin to %s",
+                                                       strcasecmp(skins[i], "classic") == 0 ? "Classic" : skins[i]));
+                ui->active_modal = MZT_MODAL_NONE;
+                return true;
+            }
+            ry += 34.0f;
+        }
+        return true;
+    }
 
     if (ui->active_modal == MZT_MODAL_CUSTOMIZE_TABS) {
         float ry = by + 48.0f;
@@ -4457,6 +4520,12 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
             return true;
         }
 
+        if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_THEME_SYSTEM, &b) && mzt_point_in_box(mx, my, &b)) {
+            mzt_ui_set_theme(ui, MZT_THEME_SYSTEM);
+            mzt_ui_persist_workspace_runtime(ui);
+            snprintf(ui->settings_status, sizeof(ui->settings_status), "Switched theme to System (Follow OS).");
+            return true;
+        }
         if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_THEME_LIGHT, &b) && mzt_point_in_box(mx, my, &b)) {
             mzt_ui_set_theme(ui, MZT_THEME_LIGHT);
             mzt_ui_persist_workspace_runtime(ui);
@@ -4467,6 +4536,11 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
             mzt_ui_set_theme(ui, MZT_THEME_DARK);
             mzt_ui_persist_workspace_runtime(ui);
             snprintf(ui->settings_status, sizeof(ui->settings_status), "Switched theme to Dark.");
+            return true;
+        }
+        if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_SKIN_BTN, &b) && mzt_point_in_box(mx, my, &b)) {
+            mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win);
+            ui->active_modal = MZT_MODAL_SKIN_PICKER;
             return true;
         }
         if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_PRESET_CLASSIC, &b) && mzt_point_in_box(mx, my, &b)) {
@@ -4735,6 +4809,11 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
                     const mzt_ext_conn *cn = &ext->connections[mh->aux_index];
                     (void)mzt_ipc_ext_remove_connection(ipc, ext->id, cn->connection, cn->generation);
                 }
+                return true;
+            case MZT_MGR_HIT_TOGGLE_RETIRED:
+                ui->ext_mgr_show_retired = !ui->ext_mgr_show_retired;
+                ui->ext_mgr_detail_scroll_y = 0.0;
+                mzt_smooth_cancel(&ui->ext_mgr_detail_smooth);
                 return true;
             case MZT_MGR_HIT_SIGNIN_CHOICE:
                 ui->ext_signin_selected_choice = mh->aux_index;
@@ -6113,10 +6192,15 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
 
         /* 3. Active NeighborColumnResizer trade drag (1:1 from drag-start solved snapshot) */
         if (ui->drag_col_handle >= 0) {
-            ui->layout.track_cols = ui->drag_col_start_table;
-            mzt_col_solved tmp_solved = ui->drag_col_start_solved;
-            (void)mzt_columns_trade_resize(&ui->layout.track_cols, &tmp_solved,
-                                           ui->drag_col_handle, mx - ui->drag_col_start_x);
+            mzt_col_table *ctbl = ui->drag_col_is_ext
+                ? &ui->ext_track_cols
+                : mzt_ui_col_table_for_view(ui, ui->view);
+            if (ctbl != NULL) {
+                *ctbl = ui->drag_col_start_table;
+                mzt_col_solved tmp_solved = ui->drag_col_start_solved;
+                (void)mzt_columns_trade_resize(ctbl, &tmp_solved,
+                                               ui->drag_col_handle, mx - ui->drag_col_start_x);
+            }
             mzt_ui_sync_cursor(ui, 1);
             return true;
         }
@@ -6125,16 +6209,25 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         if (ui->drag_col_reorder_vis >= 0) {
             if (!ui->drag_col_reorder_active && fabsf(mx - ui->drag_col_reorder_start_x) > 8.0f) {
                 ui->drag_col_reorder_active = true;
+                if (ui->drag_col_reorder_is_ext) {
+                    /* Revert the speculative click-to-sort toggle once a real reorder drag starts. */
+                    ui->ext_sort_col = ui->ext_sort_prev_col;
+                    ui->ext_sort_desc = ui->ext_sort_prev_desc;
+                }
             }
             if (ui->drag_col_reorder_active) {
+                mzt_col_table *ctbl = ui->drag_col_reorder_is_ext
+                    ? &ui->ext_track_cols
+                    : mzt_ui_col_table_for_view(ui, ui->view);
+                int vis_cnt = ui->drag_col_reorder_is_ext ? ui->last_solved_cols.count : ui->active_col_count;
                 int idx = ui->drag_col_reorder_vis;
                 bool allow_left = (ui->drag_col_last_swap_dir != 1) || (mx <= ui->drag_col_last_swap_x - 14.0f);
                 bool allow_right = (ui->drag_col_last_swap_dir != -1) || (mx >= ui->drag_col_last_swap_x + 14.0f);
-                if (idx > 0 && allow_left &&
+                if (ctbl != NULL && idx > 0 && allow_left &&
                     mx < ui->last_col_x[idx - 1] + ui->last_col_w[idx - 1] * 0.35f) {
                     int ta = ui->last_solved_cols.col_indices[idx];
                     int tb = ui->last_solved_cols.col_indices[idx - 1];
-                    if (mzt_col_table_swap(&ui->layout.track_cols, ta, tb)) {
+                    if (mzt_col_table_swap(ctbl, ta, tb)) {
                         ui->last_solved_cols.col_indices[idx] = tb;
                         ui->last_solved_cols.col_indices[idx - 1] = ta;
                         float wa = ui->last_col_w[idx];
@@ -6146,11 +6239,11 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                         ui->drag_col_last_swap_x = mx;
                         ui->drag_col_last_swap_dir = -1;
                     }
-                } else if (idx + 1 < ui->active_col_count && allow_right &&
+                } else if (ctbl != NULL && idx + 1 < vis_cnt && allow_right &&
                            mx > ui->last_col_x[idx + 1] + ui->last_col_w[idx + 1] * 0.65f) {
                     int ta = ui->last_solved_cols.col_indices[idx];
                     int tb = ui->last_solved_cols.col_indices[idx + 1];
-                    if (mzt_col_table_swap(&ui->layout.track_cols, ta, tb)) {
+                    if (mzt_col_table_swap(ctbl, ta, tb)) {
                         ui->last_solved_cols.col_indices[idx] = tb;
                         ui->last_solved_cols.col_indices[idx + 1] = ta;
                         float wa = ui->last_col_w[idx];
@@ -6230,9 +6323,28 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             if (hs != MZT_SPLIT_NONE) {
                 ui->hover_splitter = hs;
                 want_cursor = splitter_is_horizontal_bar(hs) ? 2 : 1;
+            } else if (ui->view == MZT_VIEW_EXTENSIONS) {
+                for (int zi = 0; zi < ui->ext_hdr_zone_count; ++zi) {
+                    const mzt_ext_hdr_zone *hz = &ui->ext_hdr_zones[zi];
+                    if (mzt_point_in_box(mx, my, &hz->rect)) {
+                        int hh = mzt_columns_hit_handle(hz->col_x, hz->col_w, hz->solved.count, mx);
+                        if (hh >= 0) {
+                            ui->hover_col_handle = hh;
+                            want_cursor = 1;
+                        }
+                        break;
+                    }
+                }
             } else if (mzt_ui_is_col_table_responsive_view(ui->view)) {
                 gishur_box thb = {0};
-                if (mzt_find_box(&ui->last_gframe, ID_TABLE_HEADER, &thb) && mzt_point_in_box(mx, my, &thb)) {
+                bool in_hdr = false;
+                if (ui->view == MZT_VIEW_HISTORY && ui->history_subtab == 0) {
+                    thb = ui->last_hist_hdr_box;
+                    in_hdr = mzt_point_in_box(mx, my, &thb);
+                } else if (mzt_find_box(&ui->last_gframe, ID_TABLE_HEADER, &thb)) {
+                    in_hdr = mzt_point_in_box(mx, my, &thb);
+                }
+                if (in_hdr) {
                     int hh = mzt_columns_hit_handle(ui->last_col_x, ui->last_col_w,
                                                     ui->active_col_count, mx);
                     if (hh >= 0) {
@@ -6391,6 +6503,7 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         }
         if (ui->drag_col_handle >= 0) {
             ui->drag_col_handle = -1;
+            ui->drag_col_is_ext = false;
             mzt_ui_sync_cursor(ui, 0);
             mzt_ui_persist_workspace_runtime(ui);
             handled = true;
@@ -6398,11 +6511,15 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         if (ui->drag_col_reorder_vis >= 0) {
             int clicked_vis = ui->drag_col_reorder_vis;
             bool moved = ui->drag_col_reorder_active;
+            bool was_ext = ui->drag_col_reorder_is_ext;
             ui->drag_col_reorder_vis = -1;
+            ui->drag_col_reorder_is_ext = false;
             ui->drag_col_reorder_active = false;
             ui->drag_col_last_swap_dir = 0;
             if (moved) {
                 mzt_ui_persist_workspace_runtime(ui);
+            } else if (was_ext) {
+                /* Extensions header click-to-sort already applied on mouse-down. */
             } else if (ui->view == MZT_VIEW_LIBRARY && clicked_vis >= 0 && clicked_vis < ui->active_col_count) {
                 /* Click without drag on TrackTable header toggles column sorting (skipping Art column). */
                 int ck = ui->active_cols[clicked_vis].col_kind;
@@ -6700,15 +6817,70 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             }
         }
 
-        /* Check Table Header handle resize or column reorder */
-        if (mzt_ui_is_col_table_responsive_view(ui->view)) {
+        /* Check Table Header handle resize or column reorder (ALL track tables including Extensions & History) */
+        if (ui->view == MZT_VIEW_EXTENSIONS) {
+            for (int zi = 0; zi < ui->ext_hdr_zone_count; ++zi) {
+                const mzt_ext_hdr_zone *hz = &ui->ext_hdr_zones[zi];
+                if (!mzt_point_in_box(mx, my, &hz->rect)) continue;
+                int hh = mzt_columns_hit_handle(hz->col_x, hz->col_w, hz->solved.count, mx);
+                if (hh >= 0) {
+                    ui->drag_col_handle = hh;
+                    ui->drag_col_is_ext = true;
+                    ui->drag_col_start_x = mx;
+                    ui->drag_col_start_table = ui->ext_track_cols;
+                    ui->drag_col_start_solved = hz->solved;
+                    mzt_ui_sync_cursor(ui, 1);
+                    return true;
+                }
+                for (int c = 0; c < hz->solved.count; ++c) {
+                    if (mx >= hz->col_x[c] && mx <= hz->col_x[c] + hz->col_w[c]) {
+                        ui->ext_sort_prev_col = ui->ext_sort_col;
+                        ui->ext_sort_prev_desc = ui->ext_sort_desc;
+                        int tidx = hz->solved.col_indices[c];
+                        if (tidx >= 0 && tidx < ui->ext_track_cols.count) {
+                            int ck = (int)ui->ext_track_cols.cols[tidx].kind;
+                            if (ck != MZT_CK_COVER) {
+                                if (ui->ext_sort_col == ck) {
+                                    if (!ui->ext_sort_desc) ui->ext_sort_desc = true;
+                                    else { ui->ext_sort_col = -1; ui->ext_sort_desc = false; }
+                                } else {
+                                    ui->ext_sort_col = ck;
+                                    ui->ext_sort_desc = false;
+                                }
+                            }
+                        }
+                        ui->drag_col_reorder_vis = c;
+                        ui->drag_col_reorder_is_ext = true;
+                        ui->drag_col_reorder_start_x = mx;
+                        ui->drag_col_reorder_active = false;
+                        ui->drag_col_last_swap_dir = 0;
+                        ui->last_solved_cols = hz->solved;
+                        for (int k = 0; k < hz->solved.count && k < MAX_ACTIVE_COLS; ++k) {
+                            ui->last_col_x[k] = hz->col_x[k];
+                            ui->last_col_w[k] = hz->col_w[k];
+                        }
+                        return true;
+                    }
+                }
+                break;
+            }
+        } else if (mzt_ui_is_col_table_responsive_view(ui->view)) {
             gishur_box thb = {0};
-            if (mzt_find_box(&ui->last_gframe, ID_TABLE_HEADER, &thb) && mzt_point_in_box(mx, my, &thb)) {
+            bool in_hdr = false;
+            if (ui->view == MZT_VIEW_HISTORY && ui->history_subtab == 0) {
+                thb = ui->last_hist_hdr_box;
+                in_hdr = mzt_point_in_box(mx, my, &thb);
+            } else if (mzt_find_box(&ui->last_gframe, ID_TABLE_HEADER, &thb)) {
+                in_hdr = mzt_point_in_box(mx, my, &thb);
+            }
+            mzt_col_table *ctbl = mzt_ui_col_table_for_view(ui, ui->view);
+            if (in_hdr && ctbl != NULL) {
                 int hh = mzt_columns_hit_handle(ui->last_col_x, ui->last_col_w, ui->active_col_count, mx);
                 if (hh >= 0) {
                     ui->drag_col_handle = hh;
+                    ui->drag_col_is_ext = false;
                     ui->drag_col_start_x = mx;
-                    ui->drag_col_start_table = ui->layout.track_cols;
+                    ui->drag_col_start_table = *ctbl;
                     ui->drag_col_start_solved = ui->last_solved_cols;
                     mzt_ui_sync_cursor(ui, 1);
                     return true;
@@ -6716,6 +6888,7 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 for (int c = 0; c < ui->active_col_count; ++c) {
                     if (mx >= ui->last_col_x[c] && mx <= ui->last_col_x[c] + ui->last_col_w[c]) {
                         ui->drag_col_reorder_vis = c;
+                        ui->drag_col_reorder_is_ext = false;
                         ui->drag_col_reorder_start_x = mx;
                         ui->drag_col_reorder_active = false;
                         ui->drag_col_last_swap_dir = 0;
@@ -7816,11 +7989,12 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             return true;
         }
         if (ctrl && shift && key == SDLK_A) {
+            if (ui->active_sheet != MZT_SHEET_AUTH) mzt_ipc_clear_ext_manager_notice(ipc);
             mzt_ui_set_sheet(ui, ui->active_sheet == MZT_SHEET_AUTH ? MZT_SHEET_NONE : MZT_SHEET_AUTH, win);
             return true;
         }
         if (ctrl && shift && key == SDLK_T) {
-            mzt_ui_set_theme(ui, ui->layout.theme == MZT_THEME_LIGHT ? MZT_THEME_DARK : MZT_THEME_LIGHT);
+            mzt_ui_set_theme(ui, mzt_ui_effective_is_dark(ui) ? MZT_THEME_LIGHT : MZT_THEME_DARK);
             mzt_ui_persist_workspace_runtime(ui);
             return true;
         }

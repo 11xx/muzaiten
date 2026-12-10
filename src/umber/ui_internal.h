@@ -90,6 +90,7 @@ typedef enum mzt_modal_kind {
     MZT_MODAL_EXT_CUSTOMIZE_SHELVES,
     MZT_MODAL_SCROBBLING,
     MZT_MODAL_CONFIRM_FORGET,
+    MZT_MODAL_SKIN_PICKER,
 } mzt_modal_kind;
 
 typedef enum mzt_psb_target {
@@ -234,6 +235,14 @@ typedef struct mzt_ext_carousel_zone {
     gishur_box rect;
 } mzt_ext_carousel_zone;
 
+typedef struct mzt_ext_hdr_zone {
+    gishur_box rect;
+    float content_x;
+    mzt_col_solved solved;
+    float col_x[MZT_MAX_TABLE_COLS];
+    float col_w[MZT_MAX_TABLE_COLS];
+} mzt_ext_hdr_zone;
+
 typedef struct mzt_ext_tab_pref {
     char ext_id[96];
     char (*order)[64];
@@ -275,6 +284,7 @@ typedef enum mzt_ext_mgr_hit_kind {
     MZT_MGR_HIT_EXT_CONNECT,
     MZT_MGR_HIT_EXT_OPEN,
     MZT_MGR_HIT_CONN_REMOVE,
+    MZT_MGR_HIT_TOGGLE_RETIRED,
     MZT_MGR_HIT_SIGNIN_CHOICE,
     MZT_MGR_HIT_SIGNIN_COPY,
     MZT_MGR_HIT_SIGNIN_LAUNCH,
@@ -556,8 +566,10 @@ enum {
     ID_SH_PRESET_COMPACT,
 
     ID_SH_THEME_ROW,
+    ID_SH_THEME_SYSTEM,
     ID_SH_THEME_LIGHT,
     ID_SH_THEME_DARK,
+    ID_SH_SKIN_BTN,
 
     ID_SH_TOG_MENU,
     ID_SH_TOG_NAV,
@@ -586,6 +598,8 @@ enum {
     ID_SH_EXT_INSTALL_BTN,
     ID_SH_EXT_LIST_VP,
     ID_SH_EXT_DETAIL_VP,
+    ID_SH_EXT_STORAGE_SEP,
+    ID_SH_EXT_STORAGE_LBL,
     ID_SH_SIGNIN_PANEL,
     ID_SH_SIGNIN_INPUT,
     ID_SH_SIGNIN_LAUNCH,
@@ -666,6 +680,8 @@ typedef enum mzt_menu_action {
     MZT_ACT_VIEW_TRACK_INFO,
     MZT_ACT_VIEW_TRACK_INFO_PANEL,
     MZT_ACT_VIEW_ART_RES,
+    MZT_ACT_VIEW_ARTWORK_CACHE,
+    MZT_ACT_VIEW_RESET_PANEL_ORDER,
     MZT_ACT_VIEW_ART_SEPARATE,
     MZT_ACT_VIEW_ART_INLINE,
     MZT_ACT_VIEW_SAVE_LAYOUT,
@@ -698,6 +714,7 @@ typedef enum mzt_menu_action {
     MZT_ACT_PB_PREV,
     MZT_ACT_PB_STOP,
     MZT_ACT_PB_PROFILE,
+    MZT_ACT_PB_RELEASE_DEVICE,
     MZT_ACT_PB_STOP_AFTER_DLG,
     MZT_ACT_PB_RESUME,
     MZT_ACT_PB_STOP_AFTER_1,
@@ -716,6 +733,7 @@ typedef enum mzt_menu_action {
     MZT_ACT_RADIO_CUSTOMIZE,
     MZT_ACT_RADIO_TASTE_PROFILE,
     MZT_ACT_RADIO_RANKING,
+    MZT_ACT_RADIO_GENRE_CURATION,
 
     /* History & Scrobblers */
     MZT_ACT_HIST_LOG,
@@ -734,7 +752,14 @@ typedef enum mzt_menu_action {
     MZT_ACT_SET_PREFS,
     MZT_ACT_SET_KEYBINDINGS,
     MZT_ACT_SET_ARTWORK_CACHE,
+    MZT_ACT_SET_SEARCH_RANKING,
+    MZT_ACT_SET_CHECKPOINTS,
+    MZT_ACT_SET_LEGACY_ADOPTION,
     MZT_ACT_SET_THEME,
+    MZT_ACT_SET_THEME_SYSTEM,
+    MZT_ACT_SET_THEME_LIGHT,
+    MZT_ACT_SET_THEME_DARK,
+    MZT_ACT_SET_SKIN,
     MZT_ACT_SET_COMPACT_MENU,
     MZT_ACT_SET_STUDIO,
     MZT_ACT_SET_PIN,
@@ -1168,14 +1193,17 @@ struct mzt_ui {
 
     int hover_col_handle;
     int drag_col_handle;
+    bool drag_col_is_ext;
     float drag_col_start_x;
     mzt_col_table drag_col_start_table;
     mzt_col_solved drag_col_start_solved;
     mzt_col_solved last_solved_cols;
     float last_col_x[MAX_ACTIVE_COLS];
     float last_col_w[MAX_ACTIVE_COLS];
+    gishur_box last_hist_hdr_box;
 
     int drag_col_reorder_vis;
+    bool drag_col_reorder_is_ext;
     bool drag_col_reorder_active;
     float drag_col_reorder_start_x;
     float drag_col_last_swap_x;
@@ -1255,6 +1283,9 @@ struct mzt_ui {
     mzt_ext_carousel_zone *ext_carousels;
     int ext_carousel_count;
     int ext_carousel_cap;
+    mzt_ext_hdr_zone *ext_hdr_zones;
+    int ext_hdr_zone_count;
+    int ext_hdr_zone_cap;
     ush_selection *ext_sel;
     int ext_sel_anchor;
     int ext_sel_focus;
@@ -1267,6 +1298,8 @@ struct mzt_ui {
     mzt_col_table ext_track_cols;
     int ext_sort_col;
     bool ext_sort_desc;
+    int ext_sort_prev_col;
+    bool ext_sort_prev_desc;
     mzt_ext_vis_art *ext_vis_art;
     int ext_vis_art_count;
     int ext_vis_art_cap;
@@ -1298,6 +1331,8 @@ struct mzt_ui {
 
     /* Extensions Manager sheet state (dynamically grown, zero fixed caps) */
     int ext_mgr_selected;
+    bool ext_mgr_show_retired;
+    bool system_dark;
     double ext_mgr_list_scroll_y;
     double ext_mgr_list_max_scroll;
     mzt_smooth_scroller ext_mgr_list_smooth;
@@ -1512,6 +1547,7 @@ const char *mzt_arena_ellipsize(mzt_ui *ui, const char *src, float max_w, uint32
 void mzt_format_duration(double sec, char out[32]);
 void mzt_format_bytes(uint64_t bytes, char out[24]);
 uint16_t mzt_push_clip(mzt_ui *ui, const gishur_box *b);
+uint16_t mzt_push_clip_intersect(mzt_ui *ui, const gishur_box *b, uint16_t parent_clip);
 void mzt_emit_fill_xywh(void *ctx, uint32_t elem, float x, float y, float w, float h,
                         float r, uint32_t col, uint16_t clip);
 void mzt_emit_border_xywh(void *ctx, uint32_t elem, float x, float y, float w, float h,
@@ -1692,6 +1728,10 @@ void mzt_ctx_menu_update_hover(mzt_ui *ui, float mx, float my);
 bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window *win);
 bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st);
 bool mzt_ui_is_col_table_responsive_view(mzt_view v);
+mzt_col_table *mzt_ui_col_table_for_view(mzt_ui *ui, mzt_view v);
+void mzt_ui_reset_col_table_for_view(mzt_ui *ui, mzt_view v);
+void mzt_ext_hdr_zones_clear(mzt_ui *ui);
+bool mzt_ext_hdr_zones_push(mzt_ui *ui, const mzt_ext_hdr_zone *z);
 int mzt_ui_current_row_height(const mzt_ui *ui);
 int mzt_ui_current_search_card_height(const mzt_ui *ui);
 

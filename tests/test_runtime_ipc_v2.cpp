@@ -3309,6 +3309,15 @@ void RuntimeIpcV2Test::slice5DialogsAndScrobblers()
 
         const QJsonObject audioSet = admin.request(QStringLiteral("audio-profile-set"), {
             {QStringLiteral("exclusive"), false},
+            {QStringLiteral("shared_sink"), QStringLiteral("pipewire")},
+            {QStringLiteral("shared_endpoint"), QStringLiteral("default")},
+            {QStringLiteral("shared_endpoint_fallback"), true},
+            {QStringLiteral("shared_software_volume"), false},
+            {QStringLiteral("shared_allow_resample"), true},
+            {QStringLiteral("shared_release_sink_on_pause"), false},
+            {QStringLiteral("read_ahead_mb"), 768},
+            {QStringLiteral("auto_release_exclusive"), true},
+            {QStringLiteral("auto_release_timeout_sec"), 45},
             {QStringLiteral("resample_rate"), 48000},
             {QStringLiteral("buffer_ms"), 350},
             {QStringLiteral("replaygain_mode"), QStringLiteral("album")},
@@ -3319,12 +3328,25 @@ void RuntimeIpcV2Test::slice5DialogsAndScrobblers()
         });
         QVERIFY2(audioSet.value(QStringLiteral("ok")).toBool(),
                  qPrintable(QJsonDocument(audioSet).toJson(QJsonDocument::Compact)));
+        QCOMPARE(audioSet.value(QStringLiteral("shared_sink")).toString(), QStringLiteral("pipewire"));
+        QCOMPARE(audioSet.value(QStringLiteral("shared_endpoint_fallback")).toBool(), true);
+        QCOMPARE(audioSet.value(QStringLiteral("shared_software_volume")).toBool(), false);
+        QCOMPARE(audioSet.value(QStringLiteral("shared_allow_resample")).toBool(), true);
+        QCOMPARE(audioSet.value(QStringLiteral("shared_release_sink_on_pause")).toBool(), false);
+        QCOMPARE(audioSet.value(QStringLiteral("read_ahead_mb")).toInt(), 768);
+        QCOMPARE(audioSet.value(QStringLiteral("auto_release_exclusive")).toBool(), true);
+        QCOMPARE(audioSet.value(QStringLiteral("auto_release_timeout_sec")).toInt(), 45);
+        QVERIFY(audioSet.contains(QStringLiteral("output_status_text")));
         QCOMPARE(audioSet.value(QStringLiteral("resample_rate")).toInt(), 48000);
         QCOMPARE(audioSet.value(QStringLiteral("buffer_ms")).toInt(), 350);
         QCOMPARE(audioSet.value(QStringLiteral("replaygain_mode")).toString(), QStringLiteral("album"));
         QCOMPARE(audioSet.value(QStringLiteral("crossfade_ms")).toInt(), 1200);
         QCOMPARE(audioSet.value(QStringLiteral("gapless")).toBool(), true);
         QCOMPARE(audioSet.value(QStringLiteral("dsd_mode")).toString(), QStringLiteral("dop"));
+
+        const QJsonObject audioRel = admin.request(QStringLiteral("audio-device-release"));
+        QVERIFY2(audioRel.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QJsonDocument(audioRel).toJson(QJsonDocument::Compact)));
 
         const QJsonObject resume0 = admin.request(QStringLiteral("playback-resume-status"));
         QVERIFY(resume0.value(QStringLiteral("ok")).toBool());

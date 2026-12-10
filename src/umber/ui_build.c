@@ -220,12 +220,26 @@ static void emit_ext_track_table_header(mzt_ui *ui, const gishur_box *vp, float 
     mzt_emit_fill_xywh(ui, ID_LIST_VIEWPORT, mhb.x, mhb.y + mhb.height - 1.0f, mhb.width, 1.0f,
                        0.0f, th->hairline_dark, clip);
     (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_LIST_HDR, &mhb, vp, sec_idx, 0);
+
+    mzt_ext_hdr_zone hz;
+    memset(&hz, 0, sizeof(hz));
+    hz.rect = mhb;
+    hz.content_x = content_x;
+    hz.solved = *solved;
     for (int c = 0; c < solved->count; ++c) {
         const mzt_col_spec *cs = &tbl->cols[solved->col_indices[c]];
         gishur_box cb = {content_x + rel_xs[c], mhb.y, solved->widths[c], mhb.height,
                          gishur_attach_idx_invalid(), 0U};
+        hz.col_x[c] = cb.x;
+        hz.col_w[c] = cb.width;
+        bool dragging_col = ui->drag_col_reorder_is_ext && (ui->drag_col_reorder_vis == c && ui->drag_col_reorder_active);
         bool chov = (cs->kind != MZT_CK_COVER) && mouse_in_vp && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cb);
-        if (chov) mzt_emit_fill(ui, ID_LIST_VIEWPORT, &cb, 3.0f, th->row_hover, clip);
+        if (dragging_col) {
+            mzt_emit_fill(ui, ID_LIST_VIEWPORT, &cb, 3.0f, th->tab_active_bg, clip);
+            mzt_emit_border(ui, ID_LIST_VIEWPORT, &cb, 3.0f, 1.0f, th->accent, clip);
+        } else if (chov) {
+            mzt_emit_fill(ui, ID_LIST_VIEWPORT, &cb, 3.0f, th->row_hover, clip);
+        }
         bool is_sorted = (cs->kind != MZT_CK_COVER && ui->ext_sort_col == (int)cs->kind);
         const char *hdr_lbl = cs->label;
         if (is_sorted) {
@@ -233,11 +247,22 @@ static void emit_ext_track_table_header(mzt_ui *ui, const gishur_box *vp, float 
         }
         mzt_emit_text(ui, ID_LIST_VIEWPORT, &cb, hdr_lbl,
                       is_sorted ? STYLE_SMALL_BOLD : STYLE_CAPTION,
-                      is_sorted ? th->accent : th->text_secondary,
+                      (dragging_col || is_sorted) ? th->accent : th->text_secondary,
                       cs->kind == MZT_CK_COVER, cs->right_align, clip);
+        if (c + 1 < solved->count) {
+            bool h_act = (ui->drag_col_is_ext && ui->drag_col_handle == c) ||
+                         (mouse_in_vp && ui->hover_col_handle == c && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &mhb));
+            mzt_emit_fill_xywh(ui, ID_LIST_VIEWPORT,
+                               cb.x + cb.width + (h_act ? 2.0f : 3.0f), mhb.y + 3.0f,
+                               h_act ? 2.0f : 1.0f, mhb.height - 6.0f, 0.0f,
+                               h_act ? th->accent : th->hairline_dark, clip);
+        }
         if (cs->kind != MZT_CK_COVER) {
             (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_LIST_COL_HDR, &cb, vp, sec_idx, (int)cs->kind);
         }
+    }
+    if (vp != NULL && mhb.y + mhb.height > vp->y && mhb.y < vp->y + vp->height) {
+        (void)mzt_ext_hdr_zones_push(ui, &hz);
     }
 }
 
@@ -568,33 +593,60 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
         mzt_emit_text(ui, ID_TOOLBAR_SUMMARY, &sb, hsum, STYLE_SMALL, th->text_secondary, false, false, outer_clip);
         y += 36.0f;
 
-        /* Table Header (22 px) */
+        /* Table Header (22 px, resizable/reorderable via ui->layout.history_cols) */
         gishur_box thb = {px, y, pw, 22.0f, gishur_attach_idx_invalid(), 0U};
+        ui->last_hist_hdr_box = thb;
         mzt_emit_fill(ui, ID_TABLE_HEADER, &thb, 0.0f, th->table_header_bg, outer_clip);
-        float c_listened = 122.0f, c_dur = 58.0f, c_stat = 98.0f;
-        float rem_w = pw - 16.0f - c_listened - c_dur - c_stat - 30.0f;
-        if (rem_w < 180.0f) rem_w = 180.0f;
-        float c_title = floorf(rem_w * 0.40f);
-        float c_artist = floorf(rem_w * 0.30f);
-        float c_album = rem_w - c_title - c_artist;
-        float cx[6] = {
-            px + 8.0f,
-            px + 8.0f + c_listened + 6.0f,
-            px + 8.0f + c_listened + c_title + 12.0f,
-            px + 8.0f + c_listened + c_title + c_artist + 18.0f,
-            px + 8.0f + c_listened + c_title + c_artist + c_album + 24.0f,
-            px + 8.0f + c_listened + c_title + c_artist + c_album + c_dur + 30.0f,
-        };
-        float cw[6] = {c_listened, c_title, c_artist, c_album, c_dur, c_stat};
-        static const char *const hdrs[6] = {"Listened", "Title", "Artist", "Album", "Length", "Status"};
-        for (int c = 0; c < 6; ++c) {
+        mzt_emit_fill_xywh(ui, ID_TABLE_HEADER, thb.x, thb.y + thb.height - 1.0f, thb.width, 1.0f,
+                           0.0f, th->hairline_dark, outer_clip);
+
+        mzt_col_table *htbl = mzt_ui_col_table_for_view(ui, MZT_VIEW_HISTORY);
+        mzt_col_solved hsolved = {0};
+        float havail = pw - 16.0f;
+        if (havail < 220.0f) havail = 220.0f;
+        mzt_columns_solve(htbl, MZT_ART_SEPARATE, havail, 6.0f, &hsolved);
+        if (!is_modal) {
+            ui->last_solved_cols = hsolved;
+            ui->active_col_count = hsolved.count;
+        }
+        float cx[MZT_MAX_TABLE_COLS] = {0};
+        float cw[MZT_MAX_TABLE_COLS] = {0};
+        float hcur_x = px + 8.0f;
+        for (int c = 0; c < hsolved.count; ++c) {
+            const mzt_col_spec *cs = &htbl->cols[hsolved.col_indices[c]];
+            cx[c] = hcur_x;
+            cw[c] = hsolved.widths[c];
+            if (!is_modal && c < MAX_ACTIVE_COLS) {
+                ui->last_col_x[c] = cx[c];
+                ui->last_col_w[c] = cw[c];
+            }
             gishur_box cb = {cx[c], y, cw[c], 22.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, ID_TABLE_HEADER, &cb, hdrs[c], STYLE_CAPTION, th->text_secondary, false, c == 4, outer_clip);
+            bool dragging_col = !is_modal && !ui->drag_col_reorder_is_ext &&
+                                (ui->drag_col_reorder_vis == c && ui->drag_col_reorder_active);
+            if (dragging_col) {
+                mzt_emit_fill(ui, ID_TABLE_HEADER, &cb, 3.0f, th->tab_active_bg, outer_clip);
+                mzt_emit_border(ui, ID_TABLE_HEADER, &cb, 3.0f, 1.0f, th->accent, outer_clip);
+            }
+            mzt_emit_text(ui, ID_TABLE_HEADER, &cb, cs->label, STYLE_CAPTION,
+                          dragging_col ? th->accent : th->text_secondary, false, cs->right_align, outer_clip);
+            if (c + 1 < hsolved.count) {
+                bool h_act = !is_modal && !ui->drag_col_is_ext &&
+                             (ui->drag_col_handle == c || (allow_hover && ui->hover_col_handle == c));
+                mzt_emit_fill_xywh(ui, ID_TABLE_HEADER, cx[c] + cw[c] + (h_act ? 2.0f : 3.0f),
+                                   y + 3.0f, h_act ? 2.0f : 1.0f, 16.0f, 0.0f,
+                                   h_act ? th->accent : th->hairline_dark, outer_clip);
+            }
+            hcur_x += cw[c] + 6.0f;
         }
         y += 22.0f;
 
-        /* Virtualized rows viewport */
+        /* Virtualized rows viewport (strictly below thb.y + thb.height) */
         gishur_box vp = {px, y, pw, content_bottom - y, gishur_attach_idx_invalid(), 0U};
+        if (vp.y < thb.y + thb.height) {
+            float d = (thb.y + thb.height) - vp.y;
+            vp.y += d;
+            vp.height = vp.height > d ? (vp.height - d) : 0.0f;
+        }
         ui->last_hist_scroll_box = vp;
         mzt_emit_fill(ui, ID_LIST_VIEWPORT, &vp, 0.0f, th->surface_content, outer_clip);
         uint16_t rclip = mzt_push_clip(ui, &vp);
@@ -663,18 +715,23 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
             if (t_dur > 0.01) mzt_format_duration(t_dur, ds);
             uint32_t fg_p = th->text_primary;
             uint32_t fg_s = is_sel ? th->text_on_sel_secondary : th->text_secondary;
-            gishur_box c0 = {cx[0], ry, cw[0], (float)rh, gishur_attach_idx_invalid(), 0U};
-            gishur_box c1 = {cx[1], ry, cw[1], (float)rh, gishur_attach_idx_invalid(), 0U};
-            gishur_box c2 = {cx[2], ry, cw[2], (float)rh, gishur_attach_idx_invalid(), 0U};
-            gishur_box c3 = {cx[3], ry, cw[3], (float)rh, gishur_attach_idx_invalid(), 0U};
-            gishur_box c4 = {cx[4], ry, cw[4], (float)rh, gishur_attach_idx_invalid(), 0U};
-            gishur_box c5 = {cx[5], ry, cw[5], (float)rh, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, ID_LIST_VIEWPORT, &c0, t_time, STYLE_MONO, fg_s, false, false, rclip);
-            mzt_emit_text(ui, ID_LIST_VIEWPORT, &c1, t_title, STYLE_SMALL, fg_p, false, false, rclip);
-            mzt_emit_text(ui, ID_LIST_VIEWPORT, &c2, t_artist, STYLE_SMALL, fg_s, false, false, rclip);
-            mzt_emit_text(ui, ID_LIST_VIEWPORT, &c3, t_album, STYLE_SMALL, fg_s, false, false, rclip);
-            mzt_emit_text(ui, ID_LIST_VIEWPORT, &c4, ds, STYLE_MONO, fg_s, false, true, rclip);
-            mzt_emit_text(ui, ID_LIST_VIEWPORT, &c5, t_stat, STYLE_CAPTION, stat_col, false, false, rclip);
+            for (int c = 0; c < hsolved.count; ++c) {
+                const mzt_col_spec *cs = &htbl->cols[hsolved.col_indices[c]];
+                gishur_box cell = {cx[c], ry, cw[c], (float)rh, gishur_attach_idx_invalid(), 0U};
+                const char *txt = "";
+                uint32_t st_id = STYLE_SMALL;
+                uint32_t col = fg_s;
+                switch (cs->kind) {
+                case MZT_CK_LISTENED:  txt = t_time;   st_id = STYLE_MONO;    col = fg_s; break;
+                case MZT_CK_TITLE:     txt = t_title;  st_id = STYLE_SMALL;   col = fg_p; break;
+                case MZT_CK_ARTIST:    txt = t_artist; st_id = STYLE_SMALL;   col = fg_s; break;
+                case MZT_CK_ALBUM:     txt = t_album;  st_id = STYLE_SMALL;   col = fg_s; break;
+                case MZT_CK_DURATION:  txt = ds;       st_id = STYLE_MONO;    col = fg_s; break;
+                case MZT_CK_SCROBBLED: txt = t_stat;   st_id = STYLE_CAPTION; col = stat_col; break;
+                default: break;
+                }
+                mzt_emit_text(ui, ID_LIST_VIEWPORT, &cell, txt, st_id, col, false, cs->right_align, rclip);
+            }
             ry += (float)rh;
         }
         emit_overlay_scrollbar(ui, &ui->list_sb, &vp, ui->library_scroll_y, max_sc, (double)vp.height, ID_SCROLLBAR_THUMB);
@@ -943,7 +1000,7 @@ static void emit_cover_art_fit(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t el
         dst.y = floorf(cell->y + (ch - s) * 0.5f);
         dst.width = s;
         dst.height = s;
-        use_clip = mzt_push_clip(ui, cell);
+        use_clip = mzt_push_clip_intersect(ui, cell, parent_clip);
         break;
     }
     case MZT_ART_FILL_WIDTH: {
@@ -952,7 +1009,7 @@ static void emit_cover_art_fit(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t el
         dst.y = floorf(cell->y + (ch - s) * 0.5f);
         dst.width = s;
         dst.height = s;
-        use_clip = mzt_push_clip(ui, cell);
+        use_clip = mzt_push_clip_intersect(ui, cell, parent_clip);
         break;
     }
     case MZT_ART_FILL_HEIGHT: {
@@ -961,7 +1018,7 @@ static void emit_cover_art_fit(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t el
         dst.y = cell->y;
         dst.width = s;
         dst.height = s;
-        use_clip = mzt_push_clip(ui, cell);
+        use_clip = mzt_push_clip_intersect(ui, cell, parent_clip);
         break;
     }
     default:
@@ -1538,6 +1595,12 @@ static bool menu_entry_checked(const mzt_ui *ui, mzt_menu_action action_id) {
     case MZT_ACT_HIST_OFFLINE:
         return ui->scrobbler_offline_mode;
     case MZT_ACT_SET_THEME:
+        return mzt_ui_effective_is_dark(ui);
+    case MZT_ACT_SET_THEME_SYSTEM:
+        return ui->layout.theme == MZT_THEME_SYSTEM;
+    case MZT_ACT_SET_THEME_LIGHT:
+        return ui->layout.theme == MZT_THEME_LIGHT;
+    case MZT_ACT_SET_THEME_DARK:
         return ui->layout.theme == MZT_THEME_DARK;
     case MZT_ACT_SET_COMPACT_MENU:
         return ui->menu_compact_menu;
@@ -1600,6 +1663,49 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
         gishur_box cbtn = {mx + mw - 86.0f, my + mh - 40.0f, 70.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
         ui->popup_modal_close_rect = (mzt_popup_rect){cbtn.x, cbtn.y, cbtn.width, cbtn.height, true};
         mzt_emit_kv_button(ui, ID_NAV_BAR, &cbtn, "Close", true, false,
+                           mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cbtn), 0U);
+    } else if (ui->active_modal == MZT_MODAL_SKIN_PICKER) {
+        char skins[32][64];
+        size_t sn = mzt_ui_list_skins(ui, skins, 32U);
+        int rows_vis = (int)(sn < 10U ? sn : 10U);
+        if (rows_vis < 1) rows_vis = 1;
+        float mw = 360.0f;
+        float mh = 128.0f + (float)rows_vis * 34.0f;
+        if (mh > vh - 40.0f) mh = vh - 40.0f;
+        float mx = floorf((vw - mw) * 0.5f);
+        float my = floorf((vh - mh) * 0.5f);
+        gishur_box mb = {mx, my, mw, mh, gishur_attach_idx_invalid(), 0U};
+        ui->popup_modal_rect = (mzt_popup_rect){mx, my, mw, mh, true};
+
+        mzt_emit_shadow(ui, ID_MENU_STRIP, &mb, 8.0f, 20.0f, 6.0f, th->shadow_soft, 0U);
+        mzt_emit_fill(ui, ID_MENU_STRIP, &mb, 8.0f, th->popup_bg, 0U);
+        mzt_emit_border(ui, ID_MENU_STRIP, &mb, 8.0f, 1.0f, th->border_subtle, 0U);
+
+        gishur_box hdr = {mx + 18.0f, my + 14.0f, mw - 36.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, ID_MENU_STRIP, &hdr, "Select Skin", STYLE_TITLE, th->text_primary, false, false, 0U);
+        gishur_box sub = {mx + 18.0f, my + 36.0f, mw - 36.0f, 16.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, ID_MENU_STRIP, &sub, "Skins load from <config>/skins/*.skin (colors, type, radii, motion)",
+                      STYLE_CAPTION, th->text_secondary, false, false, 0U);
+
+        const char *active_sk = ui->layout.skin_name[0] ? ui->layout.skin_name : "classic";
+        float ry = my + 60.0f;
+        for (int i = 0; i < rows_vis; ++i) {
+            bool sel = (strcasecmp(active_sk, skins[i]) == 0);
+            gishur_box row = {mx + 16.0f, ry, mw - 32.0f, 30.0f, gishur_attach_idx_invalid(), 0U};
+            bool hov = mzt_point_in_box(ui->mouse_x, ui->mouse_y, &row);
+            mzt_emit_fill(ui, ID_MENU_STRIP, &row, 5.0f,
+                          sel ? th->row_selected : (hov ? th->row_hover : th->surface_content), 0U);
+            if (sel) mzt_emit_border(ui, ID_MENU_STRIP, &row, 5.0f, 1.0f, th->accent, 0U);
+            const char *disp = (strcasecmp(skins[i], "classic") == 0) ? "Classic (built-in)" : skins[i];
+            gishur_box lb = {row.x + 12.0f, row.y, row.width - 24.0f, row.height, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, ID_MENU_STRIP, &lb, disp, sel ? STYLE_SMALL_BOLD : STYLE_SMALL,
+                          th->text_primary, false, false, 0U);
+            ry += 34.0f;
+        }
+
+        gishur_box cbtn = {mx + mw - 86.0f, my + mh - 40.0f, 70.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        ui->popup_modal_close_rect = (mzt_popup_rect){cbtn.x, cbtn.y, cbtn.width, cbtn.height, true};
+        mzt_emit_kv_button(ui, ID_MENU_STRIP, &cbtn, "Close", true, false,
                            mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cbtn), 0U);
     } else if (ui->active_modal == MZT_MODAL_EXT_CUSTOMIZE_TABS) {
         const mzt_ext_info *aext = mzt_pick_browsable_ext(ipc);
@@ -5235,6 +5341,7 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
     } else if (ui->view == MZT_VIEW_EXTENSIONS) {
         mzt_ext_hits_clear(ui);
         mzt_ext_carousels_clear(ui);
+        mzt_ext_hdr_zones_clear(ui);
         mzt_ext_vis_art_clear(ui);
         mzt_ext_vis_order_clear(ui);
         mzt_ext_disc_shelves_clear(ui);
@@ -6598,14 +6705,19 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
         }
 
         /* Table Header (22 px, clickable sort indicators on TrackTable, column handle + drag highlights) */
-        if (mzt_find_box_ui(ui, &gf, ID_TABLE_HEADER, &b)) {
-            mzt_emit_fill(ui, ID_TABLE_HEADER, &b, 0.0f, th->table_header_bg, 0U);
+        gishur_box hdr_box_saved = {0};
+        bool has_hdr_box = mzt_find_box_ui(ui, &gf, ID_TABLE_HEADER, &hdr_box_saved);
+        if (has_hdr_box) {
+            mzt_emit_fill(ui, ID_TABLE_HEADER, &hdr_box_saved, 0.0f, th->table_header_bg, 0U);
+            mzt_emit_fill_xywh(ui, ID_TABLE_HEADER, hdr_box_saved.x,
+                               hdr_box_saved.y + hdr_box_saved.height - 1.0f,
+                               hdr_box_saved.width, 1.0f, 0.0f, th->hairline_dark, 0U);
         }
         for (int c = 0; c < ui->active_col_count; ++c) {
             if (!mzt_find_box_ui(ui, &gf, (uint64_t)(ID_TH_BASE + c), &b)) continue;
             ui->last_col_x[c] = b.x;
             ui->last_col_w[c] = b.width;
-            bool dragging_col = (ui->drag_col_reorder_vis == c && ui->drag_col_reorder_active);
+            bool dragging_col = !ui->drag_col_reorder_is_ext && (ui->drag_col_reorder_vis == c && ui->drag_col_reorder_active);
             bool sorted_col = (ui->view == MZT_VIEW_LIBRARY &&
                                ui->track_sort_col >= 0 &&
                                ui->active_cols[c].col_kind == ui->track_sort_col);
@@ -6626,7 +6738,8 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                                     b.x + b.width - 13.0f, b.y + 4.0f, 10.0f, 10.0f, 0.0f, th->text_muted, 0U);
             }
             if (c + 1 < ui->active_col_count) {
-                bool h_act = (ui->drag_col_handle == c || (allow_hover && ui->hover_col_handle == c));
+                bool h_act = !ui->drag_col_is_ext &&
+                             (ui->drag_col_handle == c || (allow_hover && ui->hover_col_handle == c));
                 mzt_emit_fill_xywh(ui, (uint32_t)(ID_TH_BASE + c),
                                    b.x + b.width + (h_act ? 2.0f : 3.0f), b.y + 2.0f,
                                    h_act ? 2.0f : 1.0f, b.height - 4.0f, 0.0f,
@@ -6641,6 +6754,15 @@ bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
             mzt_emit_fill(ui, ID_LIST_ROW_AREA, &b, 0.0f, th->surface_content, 0U);
         }
         if (mzt_find_box_ui(ui, &gf, ID_LIST_VIEWPORT, &table_vp)) {
+            /* Strictly clip track rows below the table header bottom edge so partially scrolled rows never bleed upward. */
+            if (has_hdr_box) {
+                float min_y = hdr_box_saved.y + hdr_box_saved.height;
+                if (table_vp.y < min_y) {
+                    float dy = min_y - table_vp.y;
+                    table_vp.y = min_y;
+                    table_vp.height = table_vp.height > dy ? (table_vp.height - dy) : 0.0f;
+                }
+            }
             list_clip = mzt_push_clip(ui, &table_vp);
             has_table_vp = true;
             if (vis_count == 0U) {

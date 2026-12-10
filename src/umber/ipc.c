@@ -80,6 +80,7 @@ typedef enum req_kind {
     REQ_LIB_ROOTS_MUTATE,
     REQ_AUDIO_PROFILE_STATUS,
     REQ_AUDIO_PROFILE_SET,
+    REQ_AUDIO_DEVICE_MUTATE,
     REQ_TRACK_FLAGS_GET,
     REQ_STOP_AFTER_STATUS,
     REQ_ARTWORK_CACHE_STATUS,
@@ -2918,6 +2919,47 @@ static void apply_audio_profile_reply(mzt_ipc *c, const mzt_json *msg) {
     }
     p->exclusive_mode = mzt_json_bool(mzt_json_get(src, "exclusive"),
                                       mzt_json_bool(mzt_json_get(src, "exclusive_mode"), p->exclusive_mode));
+    const char *ssink = mzt_json_str(mzt_json_get(src, "shared_sink"), NULL);
+    if (ssink == NULL || ssink[0] == '\0') ssink = mzt_json_str(mzt_json_get(src, "sink"), "auto");
+    copy_str(p->shared_sink, sizeof(p->shared_sink), ssink);
+    if (mzt_json_get(src, "shared_endpoint") != NULL) {
+        copy_str(p->shared_endpoint, sizeof(p->shared_endpoint),
+                 mzt_json_str(mzt_json_get(src, "shared_endpoint"), ""));
+    }
+    if (mzt_json_get(src, "shared_endpoint_label") != NULL) {
+        copy_str(p->shared_endpoint_label, sizeof(p->shared_endpoint_label),
+                 mzt_json_str(mzt_json_get(src, "shared_endpoint_label"), ""));
+    }
+    p->shared_endpoint_fallback = mzt_json_bool(mzt_json_get(src, "shared_endpoint_fallback"),
+                                                p->shared_endpoint_fallback);
+    p->shared_software_volume = mzt_json_bool(mzt_json_get(src, "shared_software_volume"),
+                                              mzt_json_bool(mzt_json_get(src, "software_volume"), true));
+    p->shared_allow_resample = mzt_json_bool(mzt_json_get(src, "shared_allow_resample"),
+                                             mzt_json_bool(mzt_json_get(src, "allow_resample"), false));
+    p->shared_release_sink_on_pause = mzt_json_bool(mzt_json_get(src, "shared_release_sink_on_pause"),
+                                                    mzt_json_bool(mzt_json_get(src, "release_sink_on_pause"), false));
+    if (mzt_json_get(src, "device") != NULL) {
+        copy_str(p->direct_device, sizeof(p->direct_device), mzt_json_str(mzt_json_get(src, "device"), ""));
+    }
+    if (mzt_json_get(src, "device_id") != NULL) {
+        copy_str(p->direct_device_id, sizeof(p->direct_device_id), mzt_json_str(mzt_json_get(src, "device_id"), ""));
+    }
+    if (mzt_json_get(src, "device_label") != NULL) {
+        copy_str(p->direct_device_label, sizeof(p->direct_device_label),
+                 mzt_json_str(mzt_json_get(src, "device_label"), ""));
+    }
+    p->read_ahead_mb = (int)mzt_json_i64(mzt_json_get(src, "read_ahead_mb"), p->read_ahead_mb);
+    p->auto_release_exclusive = mzt_json_bool(mzt_json_get(src, "auto_release_exclusive"),
+                                              p->auto_release_exclusive);
+    p->auto_release_timeout_sec = (int)mzt_json_i64(mzt_json_get(src, "auto_release_timeout_sec"),
+                                                    p->auto_release_timeout_sec > 0 ? p->auto_release_timeout_sec : 15);
+    p->endpoints_supported = mzt_json_bool(mzt_json_get(src, "endpoints_supported"), true);
+    p->tooling_available = mzt_json_bool(mzt_json_get(src, "tooling_available"), false);
+    p->can_release_output_device = mzt_json_bool(mzt_json_get(src, "can_release_output_device"), false);
+    const char *ost = mzt_json_str(mzt_json_get(src, "output_status_text"), NULL);
+    if (ost != NULL) {
+        copy_str(p->output_status_text, sizeof(p->output_status_text), ost);
+    }
     p->gapless = mzt_json_bool(mzt_json_get(src, "gapless"), true);
     const char *rg = mzt_json_str(mzt_json_get(src, "replaygain_mode"), NULL);
     if (rg == NULL || rg[0] == '\0') rg = mzt_json_str(mzt_json_get(src, "replaygain"), "off");
@@ -2948,10 +2990,14 @@ static void apply_audio_profile_reply(mzt_ipc *c, const mzt_json *msg) {
             mzt_audio_device *ad = &p->devices[p->device_count++];
             memset(ad, 0, sizeof(*ad));
             copy_str(ad->id, sizeof(ad->id), mzt_json_str(mzt_json_get(dv, "id"), ""));
+            copy_str(ad->hw_path, sizeof(ad->hw_path), mzt_json_str(mzt_json_get(dv, "hw_path"), ""));
             copy_str(ad->name, sizeof(ad->name), mzt_json_str(mzt_json_get(dv, "name"), ad->id));
+            copy_str(ad->description, sizeof(ad->description), mzt_json_str(mzt_json_get(dv, "description"), ""));
             const char *bk = mzt_json_str(mzt_json_get(dv, "backend"), NULL);
             if (bk == NULL || bk[0] == '\0') bk = mzt_json_str(mzt_json_get(dv, "kind"), "");
             copy_str(ad->backend, sizeof(ad->backend), bk);
+            ad->is_direct = (strcasecmp(bk, "direct") == 0 || strcasecmp(bk, "alsa") == 0 || ad->hw_path[0] != '\0');
+            ad->held_by_pipewire = mzt_json_bool(mzt_json_get(dv, "held_by_pipewire"), false);
             ad->is_default = mzt_json_bool(mzt_json_get(dv, "default"),
                                            mzt_json_bool(mzt_json_get(dv, "is_default"),
                                                          strcmp(ad->id, "default") == 0));
@@ -4788,11 +4834,17 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             s->state_version++;
             return true;
         }
+        if (pr.kind == REQ_EXT_CAT_ACTION) {
+            copy_str(s->ext_error, sizeof(s->ext_error), err);
+            mzt_ipc_push_notice(c, "extensions", err, code, true, false, 0);
+            s->state_version++;
+            return true;
+        }
         if (pr.kind == REQ_EXT_MANAGER_MUTATE || pr.kind == REQ_EXT_ACCOUNT_SWITCH ||
             pr.kind == REQ_EXT_VAULT_STATUS || pr.kind == REQ_EXT_VAULT_MUTATE ||
             pr.kind == REQ_EXT_SIGNIN_BEGIN || pr.kind == REQ_EXT_SIGNIN_VIEW ||
             pr.kind == REQ_EXT_SIGNIN_ANSWER || pr.kind == REQ_EXT_SIGNIN_LAUNCH ||
-            pr.kind == REQ_EXT_SIGNIN_CANCEL || pr.kind == REQ_EXT_CAT_ACTION) {
+            pr.kind == REQ_EXT_SIGNIN_CANCEL) {
             s->ext_release_busy = false;
             if (pr.kind == REQ_EXT_VAULT_MUTATE) s->ext_vault.opening = false;
             if (pr.kind == REQ_EXT_SIGNIN_BEGIN || pr.kind == REQ_EXT_SIGNIN_CANCEL) {
@@ -5225,6 +5277,13 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         apply_audio_profile_reply(c, msg);
         copy_str(s->dialog_notice, sizeof(s->dialog_notice),
                  mzt_json_str(mzt_json_get(msg, "message"), "Playback profile applied."));
+        s->dialog_notice_is_error = false;
+        break;
+    case REQ_AUDIO_DEVICE_MUTATE:
+        apply_audio_profile_reply(c, msg);
+        copy_str(s->dialog_notice, sizeof(s->dialog_notice),
+                 mzt_json_str(mzt_json_get(msg, "message"),
+                              pr.aux_str[0] != '\0' ? pr.aux_str : "Audio device updated."));
         s->dialog_notice_is_error = false;
         break;
     case REQ_TRACK_FLAGS_GET:
@@ -5726,7 +5785,25 @@ void mzt_ipc_load_demo_fixture(mzt_ipc *c) {
     copy_str(s->artwork_cache.cache_dir, sizeof(s->artwork_cache.cache_dir), "/var/cache/muzaiten/artwork");
 
     s->audio_profile.loaded = true;
-    copy_str(s->audio_profile.device_id, sizeof(s->audio_profile.device_id), "pipewire-default");
+    copy_str(s->audio_profile.device_id, sizeof(s->audio_profile.device_id), "default");
+    copy_str(s->audio_profile.shared_sink, sizeof(s->audio_profile.shared_sink), "auto");
+    s->audio_profile.shared_endpoint[0] = '\0';
+    s->audio_profile.shared_endpoint_label[0] = '\0';
+    s->audio_profile.shared_endpoint_fallback = false;
+    s->audio_profile.shared_software_volume = true;
+    s->audio_profile.shared_allow_resample = false;
+    s->audio_profile.shared_release_sink_on_pause = false;
+    copy_str(s->audio_profile.direct_device, sizeof(s->audio_profile.direct_device), "hw:0");
+    copy_str(s->audio_profile.direct_device_id, sizeof(s->audio_profile.direct_device_id), "alsa-usb-dac");
+    copy_str(s->audio_profile.direct_device_label, sizeof(s->audio_profile.direct_device_label), "FiiO K5 Pro");
+    s->audio_profile.read_ahead_mb = 64;
+    s->audio_profile.auto_release_exclusive = false;
+    s->audio_profile.auto_release_timeout_sec = 15;
+    s->audio_profile.endpoints_supported = true;
+    s->audio_profile.tooling_available = true;
+    s->audio_profile.can_release_output_device = false;
+    copy_str(s->audio_profile.output_status_text, sizeof(s->audio_profile.output_status_text),
+             "Using PipeWire. Now playing to System managed.");
     s->audio_profile.exclusive_mode = false;
     s->audio_profile.gapless = true;
     copy_str(s->audio_profile.replaygain_mode, sizeof(s->audio_profile.replaygain_mode), "album");
@@ -5734,24 +5811,33 @@ void mzt_ipc_load_demo_fixture(mzt_ipc *c) {
     s->audio_profile.buffer_ms = 200;
     s->audio_profile.crossfade_ms = 0;
     s->audio_profile.resample_rate = 0;
-    if (s->audio_profile.device_cap < 2U) {
+    if (s->audio_profile.device_cap < 4U) {
         mzt_audio_device *nd = (mzt_audio_device *)realloc(s->audio_profile.devices, 4U * sizeof(*nd));
         if (nd != NULL) {
             s->audio_profile.devices = nd;
             s->audio_profile.device_cap = 4U;
         }
     }
-    if (s->audio_profile.devices != NULL && s->audio_profile.device_cap >= 2U) {
-        memset(s->audio_profile.devices, 0, 2U * sizeof(s->audio_profile.devices[0]));
-        s->audio_profile.device_count = 2U;
-        copy_str(s->audio_profile.devices[0].id, sizeof(s->audio_profile.devices[0].id), "pipewire-default");
-        copy_str(s->audio_profile.devices[0].name, sizeof(s->audio_profile.devices[0].name), "System Default (PipeWire)");
-        copy_str(s->audio_profile.devices[0].backend, sizeof(s->audio_profile.devices[0].backend), "pipewire");
+    if (s->audio_profile.devices != NULL && s->audio_profile.device_cap >= 4U) {
+        memset(s->audio_profile.devices, 0, 4U * sizeof(s->audio_profile.devices[0]));
+        s->audio_profile.device_count = 3U;
+        copy_str(s->audio_profile.devices[0].id, sizeof(s->audio_profile.devices[0].id), "default");
+        copy_str(s->audio_profile.devices[0].name, sizeof(s->audio_profile.devices[0].name), "System managed");
+        copy_str(s->audio_profile.devices[0].backend, sizeof(s->audio_profile.devices[0].backend), "shared");
         s->audio_profile.devices[0].is_default = true;
+        s->audio_profile.devices[0].is_direct = false;
         s->audio_profile.devices[0].active = true;
-        copy_str(s->audio_profile.devices[1].id, sizeof(s->audio_profile.devices[1].id), "alsa-usb-dac");
-        copy_str(s->audio_profile.devices[1].name, sizeof(s->audio_profile.devices[1].name), "USB Audio DAC (ALSA)");
-        copy_str(s->audio_profile.devices[1].backend, sizeof(s->audio_profile.devices[1].backend), "alsa");
+        copy_str(s->audio_profile.devices[1].id, sizeof(s->audio_profile.devices[1].id), "fiio-shared");
+        copy_str(s->audio_profile.devices[1].name, sizeof(s->audio_profile.devices[1].name), "FiiO K5 Pro");
+        copy_str(s->audio_profile.devices[1].backend, sizeof(s->audio_profile.devices[1].backend), "shared");
+        s->audio_profile.devices[1].is_direct = false;
+        copy_str(s->audio_profile.devices[2].id, sizeof(s->audio_profile.devices[2].id), "alsa-usb-dac");
+        copy_str(s->audio_profile.devices[2].hw_path, sizeof(s->audio_profile.devices[2].hw_path), "hw:0");
+        copy_str(s->audio_profile.devices[2].name, sizeof(s->audio_profile.devices[2].name), "FiiO K5 Pro");
+        copy_str(s->audio_profile.devices[2].description, sizeof(s->audio_profile.devices[2].description), "hw:0 (held by PipeWire)");
+        copy_str(s->audio_profile.devices[2].backend, sizeof(s->audio_profile.devices[2].backend), "direct");
+        s->audio_profile.devices[2].is_direct = true;
+        s->audio_profile.devices[2].held_by_pipewire = true;
     }
 
     s->radio_cfg.loaded = true;
@@ -9488,6 +9574,156 @@ bool mzt_ipc_audio_profile_set(mzt_ipc *c, const char *device_id, bool exclusive
                                                 "Playback profile applied.");
     jbuf_free(&jb);
     return ok;
+}
+
+bool mzt_ipc_audio_profile_set_full(mzt_ipc *c, bool bit_perfect,
+                                    const char *shared_sink, const char *shared_endpoint,
+                                    bool shared_endpoint_fallback, bool shared_software_volume,
+                                    bool shared_allow_resample, bool shared_release_sink_on_pause,
+                                    const char *direct_device,
+                                    bool auto_release_exclusive, int auto_release_timeout_sec,
+                                    int read_ahead_mb) {
+    if (c == NULL) return false;
+    mzt_audio_profile *p = &c->st.audio_profile;
+    p->exclusive_mode = bit_perfect;
+    copy_str(p->shared_sink, sizeof(p->shared_sink),
+             (shared_sink != NULL && shared_sink[0] != '\0') ? shared_sink : "auto");
+    copy_str(p->shared_endpoint, sizeof(p->shared_endpoint),
+             (shared_endpoint != NULL && strcmp(shared_endpoint, "default") != 0) ? shared_endpoint : "");
+    p->shared_endpoint_fallback = shared_endpoint_fallback;
+    p->shared_software_volume = shared_software_volume;
+    p->shared_allow_resample = shared_allow_resample;
+    p->shared_release_sink_on_pause = shared_release_sink_on_pause;
+    if (direct_device != NULL && direct_device[0] != '\0') {
+        copy_str(p->direct_device_id, sizeof(p->direct_device_id), direct_device);
+        copy_str(p->direct_device, sizeof(p->direct_device), direct_device);
+    }
+    p->auto_release_exclusive = auto_release_exclusive;
+    p->auto_release_timeout_sec = auto_release_timeout_sec < 1 ? 1 : (auto_release_timeout_sec > 600 ? 600 : auto_release_timeout_sec);
+    p->read_ahead_mb = read_ahead_mb < 0 ? 0 : (read_ahead_mb > 1024 ? 1024 : read_ahead_mb);
+    const char *active_dev = bit_perfect
+        ? (direct_device != NULL ? direct_device : "")
+        : (p->shared_endpoint[0] != '\0' ? p->shared_endpoint : "default");
+    copy_str(p->device_id, sizeof(p->device_id), active_dev);
+    if (bit_perfect) {
+        copy_str(p->output_status_text, sizeof(p->output_status_text), "Playing directly to an ALSA device.");
+    } else {
+        snprintf(p->output_status_text, sizeof(p->output_status_text),
+                 "Using %s. Now playing to %s.",
+                 p->shared_sink[0] ? p->shared_sink : "auto",
+                 p->shared_endpoint[0] ? p->shared_endpoint : "System managed");
+    }
+    for (size_t i = 0U; i < p->device_count; ++i) {
+        p->devices[i].active = (active_dev[0] != '\0' && strcmp(p->devices[i].id, active_dev) == 0);
+    }
+    c->st.state_version++;
+    if (c->st.conn != MZT_CONN_CONNECTED) {
+        copy_str(c->st.dialog_notice, sizeof(c->st.dialog_notice), "Playback profile applied.");
+        c->st.dialog_notice_is_error = false;
+        return true;
+    }
+
+    mzt_jbuf jb;
+    memset(&jb, 0, sizeof(jb));
+    jbuf_append_raw(&jb, "{\"command\":\"audio-profile-set\",\"args\":{\"mode\":");
+    jbuf_append_quoted(&jb, bit_perfect ? "bit-perfect" : "shared");
+    jbuf_append_raw(&jb, ",\"exclusive\":");
+    jbuf_append_raw(&jb, bit_perfect ? "true" : "false");
+    jbuf_append_raw(&jb, ",\"shared_sink\":");
+    jbuf_append_quoted(&jb, p->shared_sink);
+    jbuf_append_raw(&jb, ",\"shared_endpoint\":");
+    jbuf_append_quoted(&jb, p->shared_endpoint[0] ? p->shared_endpoint : "default");
+    jbuf_append_raw(&jb, ",\"shared_endpoint_fallback\":");
+    jbuf_append_raw(&jb, shared_endpoint_fallback ? "true" : "false");
+    jbuf_append_raw(&jb, ",\"shared_software_volume\":");
+    jbuf_append_raw(&jb, shared_software_volume ? "true" : "false");
+    jbuf_append_raw(&jb, ",\"shared_allow_resample\":");
+    jbuf_append_raw(&jb, shared_allow_resample ? "true" : "false");
+    jbuf_append_raw(&jb, ",\"shared_release_sink_on_pause\":");
+    jbuf_append_raw(&jb, shared_release_sink_on_pause ? "true" : "false");
+    jbuf_append_raw(&jb, ",\"direct_device\":");
+    jbuf_append_quoted(&jb, direct_device != NULL ? direct_device : "");
+    jbuf_append_raw(&jb, ",\"device\":");
+    jbuf_append_quoted(&jb, active_dev);
+    jbuf_append_raw(&jb, ",\"auto_release_exclusive\":");
+    jbuf_append_raw(&jb, auto_release_exclusive ? "true" : "false");
+    jbuf_append_raw(&jb, ",\"auto_release_timeout_sec\":");
+    jbuf_append_i64(&jb, (int64_t)p->auto_release_timeout_sec);
+    jbuf_append_raw(&jb, ",\"read_ahead_mb\":");
+    jbuf_append_i64(&jb, (int64_t)p->read_ahead_mb);
+    jbuf_append_raw(&jb, "}}");
+    bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_AUDIO_PROFILE_SET, 0, 0, 0, NULL,
+                                                "Playback profile applied.");
+    jbuf_free(&jb);
+    return ok;
+}
+
+bool mzt_ipc_audio_device_takeover(mzt_ipc *c, const char *device_id) {
+    if (c == NULL || device_id == NULL || device_id[0] == '\0') return false;
+    if (c->st.conn != MZT_CONN_CONNECTED) {
+        for (size_t i = 0U; i < c->st.audio_profile.device_count; ++i) {
+            if (strcmp(c->st.audio_profile.devices[i].id, device_id) == 0 ||
+                strcmp(c->st.audio_profile.devices[i].hw_path, device_id) == 0) {
+                c->st.audio_profile.devices[i].held_by_pipewire = false;
+                break;
+            }
+        }
+        c->st.audio_profile.can_release_output_device = true;
+        copy_str(c->st.dialog_notice, sizeof(c->st.dialog_notice), "Device ready for direct playback.");
+        c->st.dialog_notice_is_error = false;
+        c->st.state_version++;
+        return true;
+    }
+    mzt_jbuf jb;
+    memset(&jb, 0, sizeof(jb));
+    jbuf_append_raw(&jb, "{\"command\":\"audio-device-takeover\",\"args\":{\"device\":");
+    jbuf_append_quoted(&jb, device_id);
+    jbuf_append_raw(&jb, "}}");
+    bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_AUDIO_DEVICE_MUTATE, 0, 0, 0, NULL,
+                                                "Device taken over for direct playback.");
+    jbuf_free(&jb);
+    return ok;
+}
+
+bool mzt_ipc_audio_device_release(mzt_ipc *c, const char *device_id) {
+    if (c == NULL) return false;
+    if (c->st.conn != MZT_CONN_CONNECTED) {
+        for (size_t i = 0U; i < c->st.audio_profile.device_count; ++i) {
+            if (device_id == NULL || device_id[0] == '\0' ||
+                strcmp(c->st.audio_profile.devices[i].id, device_id) == 0 ||
+                strcmp(c->st.audio_profile.devices[i].hw_path, device_id) == 0) {
+                if (c->st.audio_profile.devices[i].is_direct) {
+                    c->st.audio_profile.devices[i].held_by_pipewire = true;
+                }
+            }
+        }
+        if (device_id == NULL || device_id[0] == '\0') {
+            c->st.audio_profile.exclusive_mode = false;
+            c->st.audio_profile.can_release_output_device = false;
+        }
+        copy_str(c->st.dialog_notice, sizeof(c->st.dialog_notice), "Device released back to PipeWire.");
+        c->st.dialog_notice_is_error = false;
+        c->st.state_version++;
+        return true;
+    }
+    mzt_jbuf jb;
+    memset(&jb, 0, sizeof(jb));
+    jbuf_append_raw(&jb, "{\"command\":\"audio-device-release\",\"args\":{");
+    if (device_id != NULL && device_id[0] != '\0') {
+        jbuf_append_raw(&jb, "\"device\":");
+        jbuf_append_quoted(&jb, device_id);
+    }
+    jbuf_append_raw(&jb, "}}");
+    bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_AUDIO_DEVICE_MUTATE, 0, 0, 0, NULL,
+                                                "Device released back to PipeWire.");
+    jbuf_free(&jb);
+    return ok;
+}
+
+void mzt_ipc_clear_ext_manager_notice(mzt_ipc *c) {
+    if (c == NULL) return;
+    c->st.ext_manager_notice[0] = '\0';
+    c->st.ext_manager_notice_is_error = false;
 }
 
 bool mzt_ipc_track_flags_get(mzt_ipc *c, const char *path) {

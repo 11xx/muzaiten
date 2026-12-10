@@ -723,9 +723,10 @@ static void sync_tab_theme(mzt_studio_bridge *b, const mzt_ui *ui) {
     umber_studio_set_scope(b->studio, "", "", 0, 0, NULL, NULL, NULL);
     umber_studio_set_box_attrs(b->studio, 0, NULL, NULL);
 
-    static const char *const THEME_VALS[2] = {"light", "dark"};
-    static const char *const THEME_LABELS[2] = {"Light", "Dark"};
-    int theme_active[2] = {
+    static const char *const THEME_VALS[3] = {"system", "light", "dark"};
+    static const char *const THEME_LABELS[3] = {"System", "Light", "Dark"};
+    int theme_active[3] = {
+        mzt_ui_get_theme(ui) == MZT_THEME_SYSTEM ? 1 : 0,
         mzt_ui_get_theme(ui) == MZT_THEME_LIGHT ? 1 : 0,
         mzt_ui_get_theme(ui) == MZT_THEME_DARK ? 1 : 0,
     };
@@ -748,7 +749,7 @@ static void sync_tab_theme(mzt_studio_bridge *b, const mzt_ui *ui) {
     items[0].value = mzt_theme_name(mzt_ui_get_theme(ui));
     items[0].summary = "Switches Muzaiten Classic between exact sampled Adwaita Light and Dark themes.";
     items[0].widget_kind = UMBER_STUDIO_W_CHOICE;
-    items[0].choice_count = 2;
+    items[0].choice_count = 3;
     items[0].choice_values = THEME_VALS;
     items[0].choice_labels = THEME_LABELS;
     items[0].choice_active = theme_active;

@@ -230,15 +230,36 @@ typedef struct mzt_library_root {
 
 typedef struct mzt_audio_device {
     char id[128];
+    char hw_path[64];
     char name[192];
+    char description[192];
     char backend[64];
     bool is_default;
+    bool is_direct;
+    bool held_by_pipewire;
     bool active;
 } mzt_audio_device;
 
 typedef struct mzt_audio_profile {
     bool loaded;
     char device_id[128];
+    char shared_sink[32];              /* "auto", "pipewire", "pulse", "alsa" */
+    char shared_endpoint[128];
+    char shared_endpoint_label[192];
+    bool shared_endpoint_fallback;
+    bool shared_software_volume;
+    bool shared_allow_resample;
+    bool shared_release_sink_on_pause;
+    char direct_device[64];            /* e.g. "hw:0" */
+    char direct_device_id[128];
+    char direct_device_label[192];
+    int read_ahead_mb;                 /* 0..1024 step 16 */
+    bool auto_release_exclusive;
+    int auto_release_timeout_sec;      /* 1..600 */
+    bool endpoints_supported;
+    bool tooling_available;
+    bool can_release_output_device;
+    char output_status_text[256];
     bool exclusive_mode;
     bool gapless;
     char replaygain_mode[24]; /* "off", "track", "album" */
@@ -1206,6 +1227,16 @@ bool mzt_ipc_audio_profile_status(mzt_ipc *c);
 bool mzt_ipc_audio_profile_set(mzt_ipc *c, const char *device_id, bool exclusive_mode,
                                bool gapless, const char *replaygain_mode, double preamp_db,
                                int buffer_ms, int crossfade_ms, int resample_rate);
+bool mzt_ipc_audio_profile_set_full(mzt_ipc *c, bool bit_perfect,
+                                    const char *shared_sink, const char *shared_endpoint,
+                                    bool shared_endpoint_fallback, bool shared_software_volume,
+                                    bool shared_allow_resample, bool shared_release_sink_on_pause,
+                                    const char *direct_device,
+                                    bool auto_release_exclusive, int auto_release_timeout_sec,
+                                    int read_ahead_mb);
+bool mzt_ipc_audio_device_takeover(mzt_ipc *c, const char *device_id);
+bool mzt_ipc_audio_device_release(mzt_ipc *c, const char *device_id);
+void mzt_ipc_clear_ext_manager_notice(mzt_ipc *c);
 bool mzt_ipc_track_flags_get(mzt_ipc *c, const char *path);
 bool mzt_ipc_stop_after_status(mzt_ipc *c);
 bool mzt_ipc_stop_after_set_mode(mzt_ipc *c, const char *mode, int count);

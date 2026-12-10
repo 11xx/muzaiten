@@ -291,6 +291,8 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         || command == QLatin1String("library-roots-remove")
         || command == QLatin1String("library-link-roots-apply")
         || command == QLatin1String("audio-profile-set")
+        || command == QLatin1String("audio-device-takeover")
+        || command == QLatin1String("audio-device-release")
         || command == QLatin1String("analysis-start")
         || command == QLatin1String("analysis-cancel")
         || command == QLatin1String("checkpoint-restore")
