@@ -140,10 +140,10 @@ Optional for DSD: `gst-plugins-bad` + `gst-libav`.
 Optional: `libpipewire-0.3`, so the native PipeWire transport can follow mixer
 moves (without it, Auto uses the PulseAudio transport).
 For the coexisting Qt-free `muzaiten-umber` desktop client (enabled by default;
-pass `-DMUZAITEN_BUILD_UMBER=OFF` to omit): `gishur`, `umber` (with
-`libumber_studio`, `libumber_inspector`, and `libumber_autopsy`), `sdl3`,
-`freetype2`, `harfbuzz`, `libjxl`, and `libjxl_threads` — see
-[docs/umber.md](docs/umber.md).
+pass `-DMUZAITEN_BUILD_UMBER=OFF` to omit): `gishur`, `umber`, and `umber-shell`
+are vendored under `third_party/` and require system `vulkan-headers`, `sdl3`,
+`freetype2`, `harfbuzz`, `libjxl`, and `libjxl_threads` (optional `fontconfig`
+and `libsystemd`) — see [docs/umber.md](docs/umber.md).
 
 ```sh
 make build        # configure + compile (wraps CMake/Ninja)

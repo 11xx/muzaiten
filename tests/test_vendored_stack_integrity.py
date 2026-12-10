@@ -1,5 +1,6 @@
 """Verify provenance and SHA-256 integrity of vendored third_party Umber stack."""
 import hashlib
+import os
 from pathlib import Path
 import re
 import sys
@@ -51,18 +52,38 @@ class VendoredStackIntegrityTest(unittest.TestCase):
                     self.assertIsNotNone(match, f"Malformed SHA256SUMS line {lineno} in {sums_path}: {line!r}")
                     digest, rel = match.group(1), match.group(2)
                     self.assertNotIn(rel, recorded, f"Duplicate SHA256SUMS entry {rel} in {sums_path}")
-                    target = (comp_dir / rel).resolve()
+                    raw_target = comp_dir / rel
+                    self.assertFalse(raw_target.is_symlink(), f"Symlink not allowed in vendored tree: {raw_target}")
+                    target = raw_target.resolve()
                     self.assertTrue(target.is_relative_to(comp_dir.resolve()), f"Escaping path {rel}")
                     self.assertTrue(target.is_file(), f"Missing vendored file listed in SHA256SUMS: {target}")
                     actual = sha256_file(target)
                     self.assertEqual(actual, digest, f"Checksum drift in {comp_dir / rel}")
                     recorded[rel] = digest
 
-                on_disk = {
-                    p.relative_to(comp_dir).as_posix()
-                    for p in comp_dir.rglob("*")
-                    if p.is_file() and p.name != "SHA256SUMS"
-                }
+                on_disk = set()
+                for dirpath, dirnames, filenames in os.walk(comp_dir, followlinks=False):
+                    base = Path(dirpath)
+                    for dname in dirnames:
+                        dpath = base / dname
+                        self.assertFalse(
+                            dpath.is_symlink(),
+                            f"Untracked directory symlink in vendored tree: {dpath}",
+                        )
+                    for fname in filenames:
+                        fpath = base / fname
+                        self.assertFalse(
+                            fpath.is_symlink(),
+                            f"Untracked file symlink in vendored tree: {fpath}",
+                        )
+                        rel = fpath.relative_to(comp_dir).as_posix()
+                        if rel == "SHA256SUMS":
+                            continue
+                        self.assertTrue(
+                            fpath.is_file(),
+                            f"Non-regular entry in vendored tree: {fpath}",
+                        )
+                        on_disk.add(rel)
                 self.assertEqual(
                     on_disk,
                     set(recorded.keys()),
