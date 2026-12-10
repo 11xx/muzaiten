@@ -1,6 +1,8 @@
 #include "mzt_skin.h"
 #include "mzt_layout_dsl.h"
 
+#include <umber-shell/dsl.h>
+
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -59,28 +61,13 @@ static void set_skin_err(char *err, size_t cap, const char *src_name, int line_n
     snprintf(err, cap, "%s:%d: %s", sn, line_no, body);
 }
 
-static int hex_val(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
+static bool skin_color(ush_text_view text, uint32_t *rgba) {
+    return (text.len == 7U || text.len == 9U) && text.data[0] == '#' &&
+           ush_dsl_parse_color(text, rgba, NULL);
 }
 
 bool mzt_skin_parse_hex(const char *s, uint32_t *out_rgba) {
-    if (s == NULL || out_rgba == NULL || s[0] != '#') return false;
-    size_t n = strlen(s + 1);
-    if (n != 6U && n != 8U) return false;
-    int d[8];
-    for (size_t i = 0U; i < n; ++i) {
-        d[i] = hex_val(s[1 + i]);
-        if (d[i] < 0) return false;
-    }
-    uint32_t r = (uint32_t)((d[0] << 4) | d[1]);
-    uint32_t g = (uint32_t)((d[2] << 4) | d[3]);
-    uint32_t b = (uint32_t)((d[4] << 4) | d[5]);
-    uint32_t a = (n == 8U) ? (uint32_t)((d[6] << 4) | d[7]) : 255U;
-    *out_rgba = MZT_RGBA(r, g, b, a);
-    return true;
+    return s != NULL && out_rgba != NULL && skin_color(ush_text_view_make(s, strlen(s)), out_rgba);
 }
 
 static void fmt_hex(uint32_t rgba, char out[10]) {
@@ -244,8 +231,11 @@ bool mzt_skin_parse(mzt_skin *skin, const char *src, size_t len,
     skin_sec sec = SEC_NONE;
     size_t pos = 0U;
     int line_no = 0;
+    ush_dsl_doc *doc = NULL;
 
     while (pos < len) {
+        ush_dsl_doc_close(doc);
+        doc = NULL;
         line_no++;
         size_t start = pos;
         while (pos < len && src[pos] != '\n') pos++;
@@ -260,14 +250,10 @@ bool mzt_skin_parse(mzt_skin *skin, const char *src, size_t len,
         size_t cend = end;
         for (size_t k = start + 1U; k < end; ++k) {
             if (src[k] == '#' && isspace((unsigned char)src[k - 1U])) {
-                /* Check if followed by 6 or 8 hex digits -> hex color, not comment! */
-                size_t rem = end - (k + 1U);
-                size_t hrun = 0U;
-                while (k + 1U + hrun < end && hex_val(src[k + 1U + hrun]) >= 0) hrun++;
-                bool next_space_or_end = (k + 1U + hrun == end || isspace((unsigned char)src[k + 1U + hrun]));
-                if ((hrun == 6U || hrun == 8U) && next_space_or_end && rem >= 6U) {
-                    continue;
-                }
+                size_t color_end = k + 1U;
+                while (color_end < end && !isspace((unsigned char)src[color_end])) color_end++;
+                uint32_t ignored;
+                if (skin_color(ush_text_view_make(src + k, color_end - k), &ignored)) continue;
                 cend = k;
                 break;
             }
@@ -278,7 +264,7 @@ bool mzt_skin_parse(mzt_skin *skin, const char *src, size_t len,
         size_t clen = cend - start;
         if (clen >= 512U) {
             set_skin_err(err, err_cap, source_name, line_no, "line too long");
-            return false;
+            goto fail;
         }
         char buf[512];
         memcpy(buf, src + start, clen);
@@ -288,16 +274,39 @@ bool mzt_skin_parse(mzt_skin *skin, const char *src, size_t len,
         if (strchr(buf, '=') != NULL) {
             set_skin_err(err, err_cap, source_name, line_no,
                          "skin format uses whitespace-separated 'key prop val', not '='");
-            return false;
+            goto fail;
         }
 
-        if (buf[0] == '[') {
+        bool header = buf[0] == '[';
+        size_t parse_len = strlen(buf);
+        if (header) {
             if (buf[clen - 1U] != ']') {
                 set_skin_err(err, err_cap, source_name, line_no, "unterminated section header");
-                return false;
+                goto fail;
             }
-            buf[clen - 1U] = '\0';
-            const char *sname = buf + 1;
+            if (parse_len < clen - 1U) buf[parse_len++] = ']';
+        } else {
+            /* Skin records accept all whitespace separators. */
+            for (size_t i = 0U; i < parse_len; i++) {
+                if (isspace((unsigned char)buf[i])) buf[i] = ' ';
+            }
+        }
+
+        ush_dsl_parse_opts opts = ush_dsl_opts_skin();
+        ush_dsl_error dsl_err = {0};
+        if (ush_dsl_parse(buf, parse_len, &opts, &doc, &dsl_err) != USH_OK) {
+            set_skin_err(err, err_cap, source_name, line_no, "%s",
+                         dsl_err.message[0] ? dsl_err.message : "could not parse skin directive");
+            goto fail;
+        }
+        if (header) {
+            const ush_dsl_section *section = ush_dsl_section_at(doc, 0U);
+            const char *sname = section->name;
+            if (strlen(sname) + 2U != parse_len) {
+                set_skin_err(err, err_cap, source_name, line_no, "unknown skin section '%.*s'",
+                             (int)parse_len, buf);
+                goto fail;
+            }
             if (strcasecmp(sname, "light") == 0) sec = SEC_LIGHT;
             else if (strcasecmp(sname, "dark") == 0) sec = SEC_DARK;
             else if (strcasecmp(sname, "geometry") == 0) sec = SEC_GEOMETRY;
@@ -308,56 +317,52 @@ bool mzt_skin_parse(mzt_skin *skin, const char *src, size_t len,
             else if (strcasecmp(sname, "motion") == 0) sec = SEC_MOTION;
             else {
                 set_skin_err(err, err_cap, source_name, line_no, "unknown skin section '[%s]'", sname);
-                return false;
+                goto fail;
             }
             continue;
         }
 
         if (sec == SEC_NONE) {
             set_skin_err(err, err_cap, source_name, line_no, "token outside any [section]");
-            return false;
+            goto fail;
         }
 
-        char *toks[4] = {NULL, NULL, NULL, NULL};
-        int ntok = 0;
-        char *p = buf;
-        while (*p != '\0') {
-            while (*p != '\0' && isspace((unsigned char)*p)) p++;
-            if (*p == '\0') break;
-            if (ntok >= 4) {
-                set_skin_err(err, err_cap, source_name, line_no, "expected 3 tokens: key prop val");
-                return false;
-            }
-            toks[ntok++] = p;
-            while (*p != '\0' && !isspace((unsigned char)*p)) p++;
-            if (*p != '\0') *p++ = '\0';
-        }
-        if (ntok != 3) {
+        const ush_dsl_entry *entry = ush_dsl_entry_at(doc, 0U);
+        size_t count = entry != NULL ? entry->token_count : 0U;
+        if (count != 3U) {
             set_skin_err(err, err_cap, source_name, line_no,
-                         "expected 'key prop val' (got %d tokens)", ntok);
-            return false;
+                         "expected 'key prop val' (got %zu tokens)", count);
+            goto fail;
+        }
+        const ush_dsl_token *tokens = entry->tokens;
+        if (tokens[0].kind == USH_DSL_VAL_STRING || tokens[1].kind == USH_DSL_VAL_STRING ||
+            tokens[2].kind == USH_DSL_VAL_STRING) {
+            set_skin_err(err, err_cap, source_name, line_no, "quoted skin tokens are forbidden");
+            goto fail;
         }
 
-        const char *k = toks[0];
-        const char *pr = toks[1];
-        const char *v = toks[2];
+        const char *k = tokens[0].text;
+        const char *pr = tokens[1].text;
+        const char *v = tokens[2].text;
 
         if (sec == SEC_LIGHT || sec == SEC_DARK) {
-            uint32_t rgba = 0U;
-            if (!mzt_skin_parse_hex(v, &rgba)) {
+            if (tokens[2].kind != USH_DSL_VAL_COLOR || v[0] != '#' ||
+                (tokens[2].len != 7U && tokens[2].len != 9U)) {
                 set_skin_err(err, err_cap, source_name, line_no, "invalid hex color '%s'", v);
-                return false;
+                goto fail;
             }
             mzt_theme *th = (sec == SEC_LIGHT) ? &out.light : &out.dark;
-            if (!apply_theme_token(th, k, pr, rgba)) {
+            if (!apply_theme_token(th, k, pr, tokens[2].rgba)) {
                 set_skin_err(err, err_cap, source_name, line_no, "unknown theme token '%s %s'", k, pr);
-                return false;
+                goto fail;
             }
         } else {
             float fv = 0.0f;
-            if (!parse_f(v, &fv)) {
+            if (tokens[2].kind == USH_DSL_VAL_NUMBER && tokens[2].unit == USH_DSL_UNIT_NONE) {
+                fv = (float)tokens[2].number;
+            } else if (!parse_f(v, &fv)) {
                 set_skin_err(err, err_cap, source_name, line_no, "invalid numeric value '%s'", v);
-                return false;
+                goto fail;
             }
             if (sec == SEC_GEOMETRY) {
                 if (strcasecmp(k, "menu") == 0 && strcasecmp(pr, "height") == 0) out.geometry.menu_height = fv;
@@ -367,7 +372,7 @@ bool mzt_skin_parse(mzt_skin *skin, const char *src, size_t len,
                 else if (strcasecmp(k, "splitter") == 0 && strcasecmp(pr, "grip") == 0) out.geometry.splitter_grip = fv;
                 else {
                     set_skin_err(err, err_cap, source_name, line_no, "unknown [geometry] token '%s %s'", k, pr);
-                    return false;
+                    goto fail;
                 }
             } else if (sec == SEC_TYPE) {
                 if (strcasecmp(k, "body") == 0 && strcasecmp(pr, "size") == 0) out.type.body_size = fv;
@@ -376,7 +381,7 @@ bool mzt_skin_parse(mzt_skin *skin, const char *src, size_t len,
                 else if (strcasecmp(k, "caption") == 0 && strcasecmp(pr, "size") == 0) out.type.caption_size = fv;
                 else {
                     set_skin_err(err, err_cap, source_name, line_no, "unknown [type] token '%s %s'", k, pr);
-                    return false;
+                    goto fail;
                 }
             } else if (sec == SEC_RADIUS) {
                 if (strcasecmp(k, "control") == 0 && strcasecmp(pr, "r") == 0) out.radius.control_r = fv;
@@ -384,21 +389,21 @@ bool mzt_skin_parse(mzt_skin *skin, const char *src, size_t len,
                 else if (strcasecmp(k, "sheet") == 0 && strcasecmp(pr, "r") == 0) out.radius.sheet_r = fv;
                 else {
                     set_skin_err(err, err_cap, source_name, line_no, "unknown [radius] token '%s %s'", k, pr);
-                    return false;
+                    goto fail;
                 }
             } else if (sec == SEC_BORDER) {
                 if (strcasecmp(k, "hairline") == 0 && strcasecmp(pr, "w") == 0) out.border.hairline_w = fv;
                 else if (strcasecmp(k, "focus") == 0 && strcasecmp(pr, "w") == 0) out.border.focus_w = fv;
                 else {
                     set_skin_err(err, err_cap, source_name, line_no, "unknown [border] token '%s %s'", k, pr);
-                    return false;
+                    goto fail;
                 }
             } else if (sec == SEC_SHADOW) {
                 if (strcasecmp(k, "popup") == 0 && strcasecmp(pr, "blur") == 0) out.shadow.popup_blur = fv;
                 else if (strcasecmp(k, "sheet") == 0 && strcasecmp(pr, "blur") == 0) out.shadow.sheet_blur = fv;
                 else {
                     set_skin_err(err, err_cap, source_name, line_no, "unknown [shadow] token '%s %s'", k, pr);
-                    return false;
+                    goto fail;
                 }
             } else if (sec == SEC_MOTION) {
                 if (strcasecmp(k, "scroll") == 0 && strcasecmp(pr, "friction") == 0 && fv > 0.1f) {
@@ -407,14 +412,19 @@ bool mzt_skin_parse(mzt_skin *skin, const char *src, size_t len,
                     out.motion.scroll_stop_sec = (double)fv;
                 } else {
                     set_skin_err(err, err_cap, source_name, line_no, "unknown [motion] token '%s %s'", k, pr);
-                    return false;
+                    goto fail;
                 }
             }
         }
     }
 
+    ush_dsl_doc_close(doc);
     *skin = out;
     return true;
+
+fail:
+    ush_dsl_doc_close(doc);
+    return false;
 }
 
 static void emit_theme_sec(skin_buf *b, const char *sec_name, const mzt_theme *th) {

@@ -1,6 +1,8 @@
 #include "mzt_layout_dsl.h"
 #include "mzt_paths.h"
 
+#include <umber-shell/dsl.h>
+
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -58,16 +60,7 @@ static const char *yesno(bool v) {
 }
 
 static bool parse_bool_tok(const char *s, bool *out) {
-    if (s == NULL || out == NULL) return false;
-    if (strcasecmp(s, "yes") == 0 || strcasecmp(s, "true") == 0 || strcmp(s, "1") == 0) {
-        *out = true;
-        return true;
-    }
-    if (strcasecmp(s, "no") == 0 || strcasecmp(s, "false") == 0 || strcmp(s, "0") == 0) {
-        *out = false;
-        return true;
-    }
-    return false;
+    return s != NULL && ush_dsl_parse_bool(ush_text_view_make(s, strlen(s)), out);
 }
 
 static bool parse_int_tok(const char *s, int *out) {
@@ -81,9 +74,16 @@ static bool parse_int_tok(const char *s, int *out) {
 
 static bool parse_float_tok(const char *s, float *out) {
     if (s == NULL || s[0] == '\0' || out == NULL) return false;
-    char *end = NULL;
-    double v = strtod(s, &end);
-    if (end == s || *end != '\0' || !isfinite(v)) return false;
+    double v = 0.0;
+    ush_dsl_unit unit;
+    if (ush_dsl_parse_number(ush_text_view_make(s, strlen(s)), &v, &unit)) {
+        if (unit != USH_DSL_UNIT_NONE) return false;
+    } else {
+        /* Preserve finite strtod inputs such as hex floats and underflow. */
+        char *end = NULL;
+        v = strtod(s, &end);
+        if (end == s || *end != '\0' || !isfinite(v)) return false;
+    }
     *out = (float)v;
     return true;
 }
@@ -175,20 +175,31 @@ static bool contains_forbidden_syntax(const char *s, size_t len) {
     return false;
 }
 
-static int split_tokens(char *line, char *toks[], int max_toks) {
-    int count = 0;
-    char *p = line;
-    while (*p != '\0') {
-        while (*p == ' ') p++;
-        if (*p == '\0') break;
-        if (count >= max_toks) return -1;
-        toks[count++] = p;
-        while (*p != '\0' && *p != ' ') p++;
-        if (*p == ' ') {
-            *p = '\0';
-            p++;
+static int layout_tokens(char *line, char *tokens[], size_t cap) {
+    char lex[1024];
+    size_t len = strlen(line);
+    /* Only ASCII spaces delimit layout words. Quotes are literal bytes. */
+    for (size_t i = 0U; i < len; i++) {
+        unsigned char c = (unsigned char)line[i];
+        lex[i] = (c == '"' || (c != ' ' && isspace(c))) ? '_' : (char)c;
+    }
+
+    const ush_dsl_parse_opts opts = {0};
+    ush_dsl_doc *doc = NULL;
+    if (ush_dsl_parse(lex, len, &opts, &doc, NULL) != USH_OK) return -1;
+    const ush_dsl_entry *entry = ush_dsl_entry_at(doc, 0U);
+    int count = -1;
+    if (entry != NULL && entry->token_count <= cap) {
+        count = (int)entry->token_count;
+        char *word = line;
+        for (int i = 0; i < count; i++) {
+            word += strspn(word, " ");
+            tokens[i] = word;
+            word += entry->tokens[i].len;
+            if (*word != '\0') *word++ = '\0';
         }
     }
+    ush_dsl_doc_close(doc);
     return count;
 }
 
@@ -314,7 +325,7 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
         line_buf[clen] = '\0';
 
         char *toks[32];
-        int ntok = split_tokens(line_buf, toks, 32);
+        int ntok = layout_tokens(line_buf, toks, sizeof(toks) / sizeof(toks[0]));
         if (ntok <= 0) {
             set_err(err, err_cap, source_name, line_no, "too many tokens on line");
             return false;
