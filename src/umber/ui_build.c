@@ -7587,31 +7587,38 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 info_lines[3] = active_tr != NULL ? (active_tr->release_date[0] ? active_tr->release_date : active_tr->year) : "-";
                 info_lines[5] = (active_tr != NULL && active_tr->path[0]) ? active_tr->path : "Local Library";
             } else {
+                const mzt_track *selected = mzt_sidebar_selected_track(ui, ipc);
                 const mzt_track_details *td = (ipc->track_details.loaded &&
                                                ipc->current_path[0] != '\0' &&
                                                strcmp(ipc->track_details.path, ipc->current_path) == 0)
                     ? &ipc->track_details : NULL;
-                const char *li_title = ipc->current_title[0] ? ipc->current_title
-                                     : (td != NULL && td->track.title[0] ? td->track.title : "No track playing");
-                const char *li_artist = ipc->current_artist[0] ? ipc->current_artist
-                                      : (td != NULL && td->track.artist[0] ? td->track.artist : "");
-                const char *li_album = ipc->current_album[0] ? ipc->current_album
-                                     : (td != NULL && td->track.album[0] ? td->track.album : "");
-                const char *li_date = ipc->current_date[0] ? ipc->current_date
-                                    : (td != NULL && td->track.date[0] ? td->track.date : "");
-                const char *li_path = ipc->current_path[0] ? ipc->current_path
-                                    : (td != NULL && td->path[0] ? td->path : "");
-                double li_dur = ipc->duration_sec > 0.01 ? ipc->duration_sec
-                              : (td != NULL ? td->track.duration_sec : 0.0);
-                const char *li_codec = ipc->current_codec[0] ? ipc->current_codec
-                                     : (td != NULL && td->track.codec[0] ? td->track.codec : "");
-                int li_sr = ipc->current_sample_rate_hz > 0 ? ipc->current_sample_rate_hz
-                          : (td != NULL ? td->track.sample_rate_hz : 0);
-                int li_bd = ipc->current_bit_depth > 0 ? ipc->current_bit_depth
-                          : (td != NULL ? td->track.bit_depth : 0);
-                int li_br = ipc->current_bitrate_kbps > 0 ? ipc->current_bitrate_kbps
-                          : (td != NULL ? td->track.bitrate_kbps : 0);
-                int64_t li_sz = (td != NULL && td->file_size > 0) ? td->file_size : 0;
+                const mzt_track *track = selected != NULL ? selected : (td != NULL ? &td->track : NULL);
+                bool live = selected == NULL;
+                const mzt_cat_track *current = (live && active_tr != NULL && ipc->current_path[0] != '\0' &&
+                                               strcmp(active_tr->path, ipc->current_path) == 0)
+                    ? active_tr : NULL;
+
+                info_lines[0] = live && ipc->current_title[0] ? ipc->current_title
+                    : (track != NULL && track->title[0] ? track->title
+                    : (current != NULL ? current->title : (live ? "No track playing" : "Untitled Track")));
+                info_lines[1] = live && ipc->current_artist[0] ? ipc->current_artist
+                    : (track != NULL ? track->artist : "");
+                info_lines[2] = live && ipc->current_album[0] ? ipc->current_album
+                    : (track != NULL ? track->album : "");
+                info_lines[3] = live && ipc->current_date[0] ? ipc->current_date
+                    : (track != NULL ? track->date : "");
+                info_lines[5] = live ? ipc->current_path : selected->path;
+                double li_dur = live && ipc->duration_sec > 0.01 ? ipc->duration_sec
+                    : (track != NULL ? track->duration_sec : 0.0);
+                const char *li_codec = live && ipc->current_codec[0] ? ipc->current_codec
+                    : (track != NULL ? track->codec : "");
+                int li_sr = live && ipc->current_sample_rate_hz > 0 ? ipc->current_sample_rate_hz
+                    : (track != NULL ? track->sample_rate_hz : 0);
+                int li_bd = live && ipc->current_bit_depth > 0 ? ipc->current_bit_depth
+                    : (track != NULL ? track->bit_depth : 0);
+                int li_br = live && ipc->current_bitrate_kbps > 0 ? ipc->current_bitrate_kbps
+                    : (track != NULL ? track->bitrate_kbps : 0);
+                int64_t li_sz = live ? (td != NULL ? td->file_size : 0) : selected->file_size;
 
                 if (li_dur > 0.01) mzt_format_duration(li_dur, meta_dur_tok);
                 if (li_sz > 0) mzt_format_bytes((uint64_t)li_sz, meta_sz_tok);
@@ -7631,12 +7638,6 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                      fpos > 0U ? " " : "", li_bd);
                     if (w > 0) fpos += (size_t)w;
                 }
-
-                info_lines[0] = li_title;
-                info_lines[1] = li_artist;
-                info_lines[2] = li_album;
-                info_lines[3] = li_date;
-                info_lines[5] = li_path;
             }
 
             /* Assemble metadata line according to ti_meta_visible[4], ti_meta_when[4], ti_separator, ti_item_spacing */

@@ -4278,14 +4278,6 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     /* 0. Keep queue window covered for smooth glides, click-jumps, resizes, and restored scroll. */
     mzt_ensure_queue_slice_coverage(ui, ipc);
 
-    /* 0b. Fetch full track details automatically whenever the active track path changes. */
-    if (st->current_path[0] != '\0' && strcmp(ui->last_details_path, st->current_path) != 0) {
-        const char *cc = st->current_ext_connection_id[0] != '\0' ? st->current_ext_connection_id : NULL;
-        if (mzt_ipc_fetch_track_details_ex(ipc, st->current_path, cc)) {
-            cat_copy(ui->last_details_path, sizeof(ui->last_details_path), st->current_path);
-        }
-    }
-
     /* 1. Keep Library facets, albums, and tracks synchronized with runtime IPC v2. */
     const char *gmode = effective_group_mode(ui);
     const char *asort = ui->layout.albums_sort[0] ? ui->layout.albums_sort : "year";
@@ -4294,20 +4286,23 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     if (art_res > 512) art_res = 512; /* bounded thumbnail request size */
     const char *facet_key = ui->selected_facet;
     if (facet_key[0] != '\0') {
-        for (int i = 0; i < ui->catalog.facet_count; ++i) {
-            if (strcmp(ui->catalog.facets[i].label, ui->selected_facet) == 0 &&
-                ui->catalog.facets[i].selection_key[0] != '\0') {
-                facet_key = ui->catalog.facets[i].selection_key;
+        for (size_t i = 0; i < st->lib_artist_count; ++i) {
+            if (strcmp(st->lib_artists[i].name, ui->selected_facet) == 0 &&
+                st->lib_artists[i].selection_key[0] != '\0') {
+                facet_key = st->lib_artists[i].selection_key;
                 break;
             }
         }
     }
     const char *album_key = ui->selected_album_key[0] != '\0' ? ui->selected_album_key : ui->selected_album;
     if (ui->selected_album_key[0] == '\0' && album_key[0] != '\0') {
-        for (int i = 0; i < ui->catalog.album_count; ++i) {
-            if (strcmp(ui->catalog.albums[i].album, ui->selected_album) == 0 &&
-                ui->catalog.albums[i].selection_key[0] != '\0') {
-                album_key = ui->catalog.albums[i].selection_key;
+        for (size_t i = 0; i < st->lib_album_count; ++i) {
+            const mzt_lib_album *album = &st->lib_albums[i];
+            if (strcmp(album->title, ui->selected_album) == 0 &&
+                (ui->selected_facet[0] == '\0' || strcmp(gmode, "album_artist") != 0 ||
+                 strcmp(album->album_artist, ui->selected_facet) == 0) &&
+                album->selection_key[0] != '\0') {
+                album_key = album->selection_key;
                 break;
             }
         }
@@ -4344,7 +4339,7 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
                          ui->live_seen_lib_rev != st->library_push_rev ||
                          ui->live_lib_tab_sent != ui->sidebar_tab ||
                          group_changed;
-    bool facet_changed = strcmp(ui->live_lib_facet_sent, ui->selected_facet) != 0;
+    bool facet_changed = strcmp(ui->live_lib_facet_sent, facet_key) != 0;
     bool album_changed = strcmp(ui->live_lib_album_sent, album_key) != 0;
     int album_init_limit = (facet_key[0] != '\0') ? 0 : 512;
     int track_init_limit = (facet_key[0] != '\0' || album_key[0] != '\0') ? 0 : 512;
@@ -4365,12 +4360,13 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         ui->live_lib_artist_req_off = 0;
         ui->live_lib_album_req_off = 0;
         ui->live_lib_track_req_off = 0;
-        cat_copy(ui->live_lib_facet_sent, sizeof(ui->live_lib_facet_sent), ui->selected_facet);
+        cat_copy(ui->live_lib_facet_sent, sizeof(ui->live_lib_facet_sent), facet_key);
         cat_copy(ui->live_lib_album_sent, sizeof(ui->live_lib_album_sent), album_key);
+        /* Populate the initial table before the artist and album lists. */
+        (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, trk_flt, tsort, tdir, 0, track_init_limit);
         (void)mzt_ipc_fetch_library_artists(ipc, gmode, art_flt, "name", "asc", 0, 0);
         (void)mzt_ipc_fetch_library_albums_ex(ipc, gmode, facet_key, alb_flt, asort, adir,
                                               ui->layout.albums_reverse_groups, 0, album_init_limit);
-        (void)mzt_ipc_fetch_library_tracks(ipc, gmode, facet_key, album_key, trk_flt, tsort, tdir, 0, track_init_limit);
     } else if (art_flt_changed) {
         ui->live_lib_artist_req_off = 0;
         (void)mzt_str_assign(&ui->live_lib_artist_filter_sent, art_flt);
@@ -4378,7 +4374,7 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     } else if (facet_changed) {
         ui->live_lib_album_req_off = 0;
         ui->live_lib_track_req_off = 0;
-        cat_copy(ui->live_lib_facet_sent, sizeof(ui->live_lib_facet_sent), ui->selected_facet);
+        cat_copy(ui->live_lib_facet_sent, sizeof(ui->live_lib_facet_sent), facet_key);
         cat_copy(ui->live_lib_album_sent, sizeof(ui->live_lib_album_sent), album_key);
         cat_copy(ui->live_lib_album_sort_sent, sizeof(ui->live_lib_album_sort_sent), asort);
         ui->live_lib_album_sort_desc_sent = ui->layout.albums_sort_desc;
@@ -4443,6 +4439,14 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     if (!ui->live_radio_init_requested) {
         ui->live_radio_init_requested = true;
         (void)mzt_ipc_radio_status(ipc);
+    }
+
+    /* Fetch full track details whenever the active track path changes. */
+    if (st->current_path[0] != '\0' && strcmp(ui->last_details_path, st->current_path) != 0) {
+        const char *cc = st->current_ext_connection_id[0] != '\0' ? st->current_ext_connection_id : NULL;
+        if (mzt_ipc_fetch_track_details_ex(ipc, st->current_path, cc)) {
+            cat_copy(ui->last_details_path, sizeof(ui->last_details_path), st->current_path);
+        }
     }
 
     /* 2. Full-viewport artwork resolution with damage / re-check state machine (budget=24/tick). */
@@ -6010,6 +6014,22 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         ui->presolve_cache.layout = ui->layout;
         ui->presolve_cache.metrics = *m;
     }
+}
+
+const mzt_track *mzt_sidebar_selected_track(const mzt_ui *ui, const mzt_ipc_state *st) {
+    if (st == NULL || st->conn != MZT_CONN_CONNECTED || ui->selected_row < 0) return NULL;
+    const mzt_track *track = NULL;
+    if (ui->view == MZT_VIEW_LIBRARY && st->protocol_version >= 2 && !ui->library_music_explorer &&
+        !st->lib_tracks_loading && ui->selected_row < ui->catalog.filtered_count) {
+        int idx = ui->catalog.filtered_indices[ui->selected_row];
+        if (idx >= 0 && (size_t)idx < st->lib_track_count) track = &st->lib_tracks[idx];
+    } else if (ui->view == MZT_VIEW_QUEUE) {
+        track = mzt_ipc_queue_item_at(st, ui->selected_row);
+    }
+    if (track == NULL || track->path[0] == '\0') return NULL;
+    if (strcmp(track->path, st->current_path) == 0 &&
+        strcmp(track->ext_connection_id, st->current_ext_connection_id) == 0) return NULL;
+    return track;
 }
 
 const mzt_cat_track *mzt_resolve_active_track_cached(mzt_ui *ui, const mzt_ipc_state *ipc) {

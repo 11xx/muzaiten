@@ -2026,19 +2026,15 @@ static void open_playerbar_radio_ctx_menu(mzt_ui *ui, float mx, float my) {
 
 static void open_rs_info_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st) {
     mzt_ctx_menu_begin(ui, mx, my);
+    const mzt_track *selected = mzt_sidebar_selected_track(ui, st);
     const mzt_cat_track *act = mzt_resolve_active_track(ui, st);
-    const char *copy_txt = "";
-    if (st != NULL && st->current_title[0] != '\0') {
-        if (st->current_artist[0] != '\0') {
-            snprintf(ui->ctx_menu.target_title, sizeof(ui->ctx_menu.target_title), "%.90s - %.90s",
-                     st->current_artist, st->current_title);
-            copy_txt = ui->ctx_menu.target_title;
-        } else {
-            copy_txt = st->current_title;
-        }
-    } else if (act != NULL) {
-        snprintf(ui->ctx_menu.target_title, sizeof(ui->ctx_menu.target_title), "%.90s - %.90s",
-                 act->artist, act->title);
+    const char *title = selected != NULL ? selected->title
+        : (st != NULL && st->current_title[0] ? st->current_title : (act != NULL ? act->title : ""));
+    const char *artist = selected != NULL ? selected->artist
+        : (st != NULL && st->current_artist[0] ? st->current_artist : (act != NULL ? act->artist : ""));
+    const char *copy_txt = title;
+    if (artist[0] != '\0') {
+        snprintf(ui->ctx_menu.target_title, sizeof(ui->ctx_menu.target_title), "%.90s - %.90s", artist, title);
         copy_txt = ui->ctx_menu.target_title;
     }
     mzt_ctx_menu_add_item(ui, "Copy", NULL, CTX_RS_INFO_COPY, 0, copy_txt);
@@ -7075,24 +7071,25 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             return true;
         }
         if (mzt_right_sidebar_active(&ui->layout, ui->view) && ui->layout.show_right_track_info) {
+            const mzt_track *selected = mzt_sidebar_selected_track(ui, st);
             const mzt_cat_track *act = mzt_resolve_active_track(ui, st);
             if (ui->rs_info_link_valid[1] && mzt_point_in_box(mx, my, &ui->rs_info_link_boxes[1])) {
-                const char *art = (st != NULL && st->current_artist[0]) ? st->current_artist
-                                : (act != NULL ? act->artist : "");
+                const char *art = selected != NULL ? selected->artist
+                    : (st != NULL && st->current_artist[0] ? st->current_artist : (act != NULL ? act->artist : ""));
                 if (art[0] != '\0') navigate_to_artist(ui, art);
                 return true;
             }
             if (ui->rs_info_link_valid[2] && mzt_point_in_box(mx, my, &ui->rs_info_link_boxes[2])) {
-                const char *art = (st != NULL && st->current_artist[0]) ? st->current_artist
-                                : (act != NULL ? act->artist : "");
-                const char *alb = (st != NULL && st->current_album[0]) ? st->current_album
-                                : (act != NULL ? act->album : "");
+                const char *art = selected != NULL ? selected->artist
+                    : (st != NULL && st->current_artist[0] ? st->current_artist : (act != NULL ? act->artist : ""));
+                const char *alb = selected != NULL ? selected->album
+                    : (st != NULL && st->current_album[0] ? st->current_album : (act != NULL ? act->album : ""));
                 if (alb[0] != '\0') navigate_to_album(ui, art, alb);
                 return true;
             }
             if (ui->rs_info_link_valid[5] && mzt_point_in_box(mx, my, &ui->rs_info_link_boxes[5])) {
-                const char *fp = (st != NULL && st->current_path[0]) ? st->current_path
-                               : (act != NULL ? act->path : "");
+                const char *fp = selected != NULL ? selected->path
+                    : (st != NULL && st->current_path[0] ? st->current_path : (act != NULL ? act->path : ""));
                 if (fp[0] != '\0') open_containing_dir(ui, st, fp);
                 return true;
             }

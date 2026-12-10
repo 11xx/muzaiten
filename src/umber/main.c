@@ -1095,8 +1095,14 @@ int main(int argc, char **argv) {
             if (mzt_ipc_get_state(ipc)->conn == MZT_CONN_CONNECTED &&
                 mzt_ipc_wait_ready(ipc, 3000)) {
                 mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
-                (void)mzt_ipc_drain(ipc, 2000);
+                bool capture_library = (opts.offscreen_shot != NULL || opts.dump_umbf != NULL) &&
+                                       mzt_ui_get_view(ui) == MZT_VIEW_LIBRARY;
+                (void)mzt_ipc_drain(ipc, capture_library ? 5000 : 2000);
                 mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+                if (capture_library && mzt_ipc_get_state(ipc)->lib_tracks_loading) {
+                    /* Restored selections can resolve to catalogue keys after the first replies. */
+                    (void)mzt_ipc_drain(ipc, 2000);
+                }
                 mzt_renderer_mark_ipc_ready(rnd);
                 connected = true;
             }

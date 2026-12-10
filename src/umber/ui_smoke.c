@@ -5378,14 +5378,40 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     cat_copy(syn_p->current_path, sizeof(syn_p->current_path), "/music/jazz/so_what.flac");
                     syn_p->current_is_personal = false;
 
-                    /* Non-personal local track -> Heart / Details buttons hidden */
+                    /* Frame zero: the unfiltered library page and now-playing metadata are independent. */
+                    mzt_track first_track = {0};
+                    cat_copy(first_track.title, sizeof(first_track.title), "First Library Row");
+                    cat_copy(first_track.path, sizeof(first_track.path), "/music/first.flac");
+                    syn_p->lib_tracks = &first_track;
+                    syn_p->lib_track_count = 1U;
+                    syn_p->lib_tracks_loaded = true;
                     mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
-                    (void)mzt_ui_build_frame(ui, width, height, syn_p, rnd, &uf);
+                    mzt_sel_clear(ui);
+                    ui->selected_facet[0] = '\0';
+                    ui->selected_album[0] = '\0';
+                    ui->selected_album_key[0] = '\0';
+                    ui->library_music_explorer = false;
+                    bool first_frame = mzt_ui_build_frame(ui, width, height, syn_p, rnd, &uf);
+                    bool library_loaded = first_frame && ui->vis_row_count == 1 &&
+                                          smoke_frame_has_text(&uf, 0U, first_track.title);
+                    bool live_info = first_frame &&
+                                     smoke_frame_has_text(&uf, ID_PB_TITLE, "So What") &&
+                                     smoke_frame_has_text(&uf, ID_RS_INFO_ROW_BASE, "So What") &&
+                                     smoke_frame_has_text(&uf, ID_RS_INFO_ROW_BASE + 1U, "Miles Davis") &&
+                                     smoke_frame_has_text(&uf, ID_RS_INFO_ROW_BASE + 2U, "Kind of Blue");
                     bool non_personal_hidden = !mzt_find_box(&ui->last_gframe, ID_PB_FAV_BTN, &tmp_b) &&
                                                !mzt_find_box(&ui->last_gframe, ID_PB_DETAILS_BTN, &tmp_b);
 
                     /* RightSidebar clickable Artist / Album / File links */
                     bool rs_links_ok = ui->rs_info_link_valid[1] && ui->rs_info_link_valid[2] && ui->rs_info_link_valid[5];
+
+                    mzt_sel_set_single(ui, 0);
+                    bool selected_info = mzt_ui_build_frame(ui, width, height, syn_p, rnd, &uf) &&
+                                         smoke_frame_has_text(&uf, ID_RS_INFO_ROW_BASE, first_track.title) &&
+                                         smoke_frame_has_text(&uf, ID_PB_TITLE, "So What");
+                    mzt_sel_clear(ui);
+                    live_info = live_info && mzt_ui_build_frame(ui, width, height, syn_p, rnd, &uf) &&
+                                smoke_frame_has_text(&uf, ID_RS_INFO_ROW_BASE, "So What");
 
                     /* Personal provider active + StopAfter + NavBar attention pill */
                     syn_p->current_is_personal = true;
@@ -5426,11 +5452,12 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     (void)mzt_ui_build_frame(ui, width, height, syn_p, rnd, &uf);
                     bool pl_no_tb = !mzt_find_box(&ui->last_gframe, ID_PL_BTN_BASE, &tmp_b);
 
-                    sc_ok = non_personal_hidden && rs_links_ok && personal_shown &&
+                    sc_ok = library_loaded && live_info && selected_info &&
+                            non_personal_hidden && rs_links_ok && personal_shown &&
                             stop_after_ok && attn_ok && tuner_ok && pl_no_tb;
                     if (!sc_ok) {
-                        snprintf(why_sc, sizeof(why_sc), "chrome parity (nph=%d rsl=%d ps=%d sa=%d at=%d tun=%d pltb=%d)",
-                                 non_personal_hidden, rs_links_ok, personal_shown,
+                        snprintf(why_sc, sizeof(why_sc), "chrome parity (library=%d live=%d selected=%d nph=%d rsl=%d ps=%d sa=%d at=%d tun=%d pltb=%d)",
+                                 library_loaded, live_info, selected_info, non_personal_hidden, rs_links_ok, personal_shown,
                                  stop_after_ok, attn_ok, tuner_ok, pl_no_tb);
                     }
                 }
@@ -6370,6 +6397,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"text_sharpness_hidpi_ok\":true,\"error_toast_persist_ok\":true,"
            "\"ext_slice_b_pins_qt_head_ok\":true,"
            "\"slice_c_qt_head_parity_ok\":true,"
+           "\"live_sidebar_track_info_ok\":true,\"initial_library_tracks_ok\":true,"
            "\"r4_pins_5_to_9_ok\":true,"
            "\"r4_pins_1_to_4_10_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",

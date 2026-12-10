@@ -4,6 +4,9 @@
 
 ### Reliability
 
+- Umber populates the Library track table on startup, including single-frame
+  captures with a restored selection. Right Sidebar Track Info follows live
+  playback when no separate track is selected.
 - Managed extension upgrades for already-enabled extensions now run an isolated
   pre-activation self-check (when declared by `activation_check`) and Stage 2
   handshake probation with automatic rollback for both automatic and manual

@@ -7,6 +7,8 @@
 #include "domain/HistoryStore.h"
 #include "extensions/ExtensionTypes.h"
 #include "ipc/IpcSocket.h"
+#include "musicdata/Cbor.h"
+#include "musicdata/TypeId.h"
 #include "projections/CatalogueCompiler.h"
 #include "scanner/ArtworkCodec.h"
 #include "scanner/ArtworkImage.h"
@@ -245,10 +247,54 @@ private:
     QVector<QJsonObject> m_events;
 };
 
+bool writeSelectedCoreFixture(const AppPaths::Profile &profile,
+                              const muzaiten::domain::DomainIdentity &identity)
+{
+    using namespace muzaiten::domain;
+    using namespace muzaiten::musicdata;
+    const auto writePrivate = [](const QString &path, const Value &record) {
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly, QFile::ReadOwner | QFile::WriteOwner))
+            return false;
+        const auto bytes = encodeRecord(record);
+        return file.write(reinterpret_cast<const char *>(bytes.data()), static_cast<qint64>(bytes.size()))
+            == static_cast<qint64>(bytes.size());
+    };
+
+    const std::string operation = "ipc-v2-fixture";
+    Value::Array source;
+    source.push_back(Value{GenerationId::mint().text()});
+    source.push_back(Value{TypeId::mint("origin").format()});
+    source.push_back(Value{TypeId::mint("origin").format()});
+    Value::Array installed;
+    installed.push_back(Value{identity.installation});
+    installed.push_back(Value{identity.coreOrigin});
+    installed.push_back(Value{identity.historyOrigin});
+
+    Value::Map receipt;
+    receipt.emplace_back(Value{std::string("version")}, Value{std::uint64_t{1}});
+    receipt.emplace_back(Value{std::string("operation")}, Value{operation});
+    receipt.emplace_back(Value{std::string("listener")}, Value{identity.localListener});
+    receipt.emplace_back(Value{std::string("source")}, Value{std::move(source)});
+    receipt.emplace_back(Value{std::string("installed")}, Value{std::move(installed)});
+    receipt.emplace_back(Value{std::string("generation")}, Value{TypeId::mint("generation").format()});
+    receipt.emplace_back(Value{std::string("digest")}, Value{Bytes(32, 0)});
+
+    Value::Map selected;
+    selected.emplace_back(Value{std::string("version")}, Value{std::uint64_t{1}});
+    selected.emplace_back(Value{std::string("operation")}, Value{operation});
+    selected.emplace_back(Value{std::string("generation")}, Value{identity.installation});
+    return writePrivate(QDir(profile.root).filePath(QStringLiteral("checkpoint-restore.cbor")), Value{std::move(receipt)})
+        && writePrivate(QDir(profile.data).filePath(QStringLiteral("generations/selected.cbor")), Value{std::move(selected)});
+}
+
 struct RuntimeFixture {
     QTemporaryDir tempDir;
+    // Keep the socket path short even when the synthetic profile lives under a long TMPDIR.
+    QTemporaryDir endpointDir{QDir(qEnvironmentVariable("XDG_RUNTIME_DIR", QDir::tempPath()))
+                                   .filePath(QStringLiteral("v2XXXXXX"))};
     QString homeDir;
-    QString runDir;
+    QString runDir = endpointDir.path();
     QString stateRoot;
     QString dataDir;
     QString stateDir;
@@ -272,7 +318,6 @@ struct RuntimeFixture {
         if (!tempDir.isValid()) return false;
         const QDir root(tempDir.path());
         homeDir = root.filePath(QStringLiteral("home"));
-        runDir = root.filePath(QStringLiteral("run"));
         stateRoot = root.filePath(QStringLiteral("profile"));
         dataDir = QDir(stateRoot).filePath(QStringLiteral("data"));
         stateDir = QDir(stateRoot).filePath(QStringLiteral("state"));
@@ -375,13 +420,12 @@ struct RuntimeFixture {
         return true;
     }
 
-    bool seedCore()
+    bool seedCore(bool publishSelection = false)
     {
         using namespace muzaiten::domain;
         if (!tempDir.isValid()) return false;
         const QDir root(tempDir.path());
         homeDir = root.filePath(QStringLiteral("home"));
-        runDir = root.filePath(QStringLiteral("run"));
         stateRoot = root.filePath(QStringLiteral("profile"));
         dataDir = QDir(stateRoot).filePath(QStringLiteral("data"));
         stateDir = QDir(stateRoot).filePath(QStringLiteral("state"));
@@ -457,6 +501,7 @@ struct RuntimeFixture {
         }
         if (!opened.has_value() || !opened->has_value()) return false;
 
+        const auto identity = coord.identity();
         bool closed = false;
         coord.close([&] {
             closed = true;
@@ -466,7 +511,7 @@ struct RuntimeFixture {
             QTimer::singleShot(5000, &loop, &QEventLoop::quit);
             loop.exec();
         }
-        return closed;
+        return closed && (!publishSelection || (identity && writeSelectedCoreFixture(profile, *identity)));
     }
 
     bool seedSlice2Legacy()
@@ -474,7 +519,6 @@ struct RuntimeFixture {
         if (!tempDir.isValid()) return false;
         const QDir root(tempDir.path());
         homeDir = root.filePath(QStringLiteral("home"));
-        runDir = root.filePath(QStringLiteral("run"));
         stateRoot = root.filePath(QStringLiteral("profile"));
         dataDir = QDir(stateRoot).filePath(QStringLiteral("data"));
         stateDir = QDir(stateRoot).filePath(QStringLiteral("state"));
@@ -588,7 +632,6 @@ struct RuntimeFixture {
         if (!tempDir.isValid()) return false;
         const QDir root(tempDir.path());
         homeDir = root.filePath(QStringLiteral("home"));
-        runDir = root.filePath(QStringLiteral("run"));
         stateRoot = root.filePath(QStringLiteral("profile"));
         dataDir = QDir(stateRoot).filePath(QStringLiteral("data"));
         stateDir = QDir(stateRoot).filePath(QStringLiteral("state"));
@@ -680,7 +723,7 @@ struct RuntimeFixture {
         return closed;
     }
 
-    bool start()
+    bool start(bool useSelectedGeneration = false)
     {
         const QString binary = runtimeBinaryPath();
         if (binary.isEmpty()) return false;
@@ -707,7 +750,8 @@ struct RuntimeFixture {
         env.insert(QStringLiteral("XDG_CONFIG_HOME"), root.filePath(QStringLiteral("xdg-config")));
         env.insert(QStringLiteral("MUZAITEN_STATE_ROOT"), stateRoot);
         if (!coreGeneration.isEmpty()) {
-            env.insert(QStringLiteral("MUZAITEN_STORE_GENERATION"), coreGeneration);
+            env.insert(QStringLiteral("MUZAITEN_STORE_GENERATION"),
+                       useSelectedGeneration ? QStringLiteral("selected") : coreGeneration);
         }
         env.insert(QStringLiteral("MUZAITEN_DEMO_SILENT_AUDIO"), QStringLiteral("1"));
         env.insert(QStringLiteral("MUZAITEN_AUDIO_SINK"), QStringLiteral("fakesink"));
@@ -766,6 +810,7 @@ class RuntimeIpcV2Test final : public QObject {
 private slots:
     void fullV2SurfaceEndToEnd();
     void coreGenerationEndToEndAndPipelinedReads();
+    void selectedCoreGenerationLibraryAndPlayback();
     void multiplexedUncappedTrackAdvanceAndArtworkStatus();
     void slice2ParityLegacy();
     void slice2ParityCore();
@@ -1291,6 +1336,69 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
     QVERIFY(shutdownRep.value(QStringLiteral("clean")).toBool());
     client.close();
     subscriber.close();
+}
+
+void RuntimeIpcV2Test::selectedCoreGenerationLibraryAndPlayback()
+{
+    RuntimeFixture fx;
+    QVERIFY2(fx.seedCore(true), "Failed to publish isolated Core selection");
+    QVERIFY2(fx.start(true), qPrintable(QString::fromUtf8(fx.process.readAllStandardError())));
+
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    const QJsonObject hello = client.requestWithId(QStringLiteral("hello"), QStringLiteral("selected-core"));
+    QVERIFY(hello.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(hello.value(QStringLiteral("protocol_version")).toInt(), 2);
+    QCOMPARE(hello.value(QStringLiteral("generation")).toString(), fx.coreGeneration);
+
+    QVERIFY(client.request(QStringLiteral("library-scan-start")).value(QStringLiteral("ok")).toBool());
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto status = client.request(QStringLiteral("library-scan-status"));
+        return status.value(QStringLiteral("ok")).toBool()
+            && !status.value(QStringLiteral("running")).toBool()
+            && status.value(QStringLiteral("last_outcome")).isObject();
+    }, 15000));
+
+    const auto tracks = client.requestWithId(QStringLiteral("library-tracks"), QStringLiteral("core-tracks"), {
+        {QStringLiteral("store_generation"), fx.coreGeneration},
+        {QStringLiteral("artist"), QStringLiteral("Artist Alpha")},
+        {QStringLiteral("albums"), QJsonArray{QStringLiteral("Album One")}},
+    });
+    QVERIFY2(tracks.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(tracks).toJson()));
+    QCOMPARE(tracks.value(QStringLiteral("request_id")).toString(), QStringLiteral("core-tracks"));
+    const auto rows = tracks.value(QStringLiteral("tracks")).toArray();
+    QCOMPARE(rows.size(), 2);
+    QCOMPARE(rows.at(0).toObject().value(QStringLiteral("path")).toString(), fx.track1Path);
+    QCOMPARE(rows.at(0).toObject().value(QStringLiteral("title")).toString(), QStringLiteral("Aurora"));
+
+    QVERIFY(client.request(QStringLiteral("subscribe"), {
+        {QStringLiteral("domains"), QJsonArray{QStringLiteral("playback")}},
+    }).value(QStringLiteral("subscribed")).toBool());
+    QVERIFY(client.request(QStringLiteral("queue-replace"), {
+        {QStringLiteral("paths"), QJsonArray{fx.track1Path, fx.track2Path}},
+        {QStringLiteral("index"), 0},
+        {QStringLiteral("play"), false},
+    }).value(QStringLiteral("ok")).toBool());
+    client.clearEvents();
+    QVERIFY(client.request(QStringLiteral("queue-jump"), {
+        {QStringLiteral("index"), 1},
+    }).value(QStringLiteral("ok")).toBool());
+    QVERIFY(client.waitForEvent([&](const QJsonObject &ev) {
+        const auto status = ev.value(QStringLiteral("status")).toObject();
+        return ev.value(QStringLiteral("domain")) == QLatin1String("playback")
+            && status.value(QStringLiteral("file")).toObject().value(QStringLiteral("path")).toString() == fx.track2Path
+            && status.value(QStringLiteral("track")).toObject().value(QStringLiteral("title")) == QLatin1String("Borealis");
+    }));
+    const auto status = client.requestWithId(QStringLiteral("status"), QStringLiteral("core-playback"), {
+        {QStringLiteral("store_generation"), fx.coreGeneration},
+    });
+    QVERIFY(status.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(status.value(QStringLiteral("request_id")).toString(), QStringLiteral("core-playback"));
+    QCOMPARE(status.value(QStringLiteral("file")).toObject().value(QStringLiteral("path")).toString(), fx.track2Path);
+    QCOMPARE(status.value(QStringLiteral("track")).toObject().value(QStringLiteral("title")).toString(),
+             QStringLiteral("Borealis"));
+    QCOMPARE(status.value(QStringLiteral("timebase")).toObject().value(QStringLiteral("duration_ms")).toInteger(),
+             qint64{1800});
 }
 
 void RuntimeIpcV2Test::coreGenerationEndToEndAndPipelinedReads()
@@ -4332,6 +4440,9 @@ for line in sys.stdin:
                 reply(msg["id"], **context, item=ROOT_ITEM, items=PAGE2_TRACKS, next=None, total_count=6)
             else:
                 send("reply", id=msg["id"], error=dict(context, code="stale_cursor"))
+        elif method == "media.resolve":
+            # Keep playback pending while the client inspects the queue selection.
+            continue
         elif method == "shutdown":
             reply(msg["id"])
             break
@@ -4518,6 +4629,40 @@ for line in sys.stdin:
     QCOMPARE(extDet.value(QStringLiteral("title")).toString(), QStringLiteral("Page 2 Track D"));
     QCOMPARE(extDet.value(QStringLiteral("extension")).toObject().value(QStringLiteral("provider")).toString(),
              QStringLiteral("Fixture Multi-Page Detail"));
+
+    JsonIpcClient transient;
+    QVERIFY(transient.connectTo(fx.socketPath));
+    const auto transientHello = transient.request(QStringLiteral("hello"), {
+        {QStringLiteral("client_id"), QStringLiteral("catalogue-transient")},
+    });
+    QCOMPARE(transientHello.value(QStringLiteral("protocol_version")).toInt(), 2);
+    const auto transientOpen = transient.request(QStringLiteral("extension-catalogue-open"), {
+        {QStringLiteral("extension_id"), extId},
+        {QStringLiteral("destination"), QStringLiteral("home")},
+    });
+    QVERIFY2(transientOpen.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(transientOpen).toJson()));
+    const QString transientRoute = transientOpen.value(QStringLiteral("route_id")).toString();
+    QVERIFY(!transientRoute.isEmpty() && transientRoute != routeId);
+    const QJsonObject transientArgs{{QStringLiteral("route_id"), transientRoute}};
+    const auto transientPage = transient.request(QStringLiteral("extension-catalogue-browse"), transientArgs);
+    QVERIFY(transientPage.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(transientPage.value(QStringLiteral("items")).toArray().size(), 1);
+    transient.close();
+
+    QVERIFY2(QTest::qWaitFor([&] {
+        const auto stale = admin.request(QStringLiteral("extension-catalogue-browse"), transientArgs);
+        return !stale.value(QStringLiteral("ok")).toBool()
+            && stale.value(QStringLiteral("route_closed")).toBool()
+            && stale.value(QStringLiteral("code")) == QLatin1String("not-found");
+    }), "Disconnected client retained its catalogue route");
+
+    const QJsonObject adminRoute{{QStringLiteral("route_id"), routeId}};
+    const auto livePage = admin.request(QStringLiteral("extension-catalogue-browse"), adminRoute);
+    QVERIFY(livePage.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(livePage.value(QStringLiteral("items")).toArray().size(), 1);
+    QVERIFY(admin.request(QStringLiteral("extension-catalogue-close"), adminRoute).value(QStringLiteral("ok")).toBool());
+    QVERIFY(admin.request(QStringLiteral("extension-catalogue-browse"), adminRoute)
+                .value(QStringLiteral("route_closed")).toBool());
 
     const QJsonObject shutdownRep = admin.request(QStringLiteral("runtime-shutdown"), {{QStringLiteral("wait"), true}});
     QVERIFY(shutdownRep.value(QStringLiteral("ok")).toBool());

@@ -211,6 +211,10 @@ scroll stop 0.30
 
 ## Interaction and desktop controls
 
+The Library track table starts with the first page from the runtime and applies
+any restored artist or album selection. Right Sidebar Track Info follows playback
+when there is no separate track selection in the Library or Queue table.
+
 `muzaiten-umber` implements the desktop interaction vocabulary of Muzaiten:
 
 - **Top menu bar:** 10 top-level menus (`Library`, `View`, `Queue`, `Playlists`, `Playback`, `Radio`, `History`, `Extensions`, `Settings`, `Help`).
