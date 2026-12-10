@@ -1123,6 +1123,7 @@ bool mzt_ipc_fetch_library_tracks(mzt_ipc *c, const char *group_mode, const char
                                   const char *album, const char *filter, const char *sort,
                                   const char *dir, int offset, int limit);
 bool mzt_ipc_fetch_track_details(mzt_ipc *c, const char *path);
+bool mzt_ipc_fetch_track_details_ex(mzt_ipc *c, const char *path, const char *conn_id);
 bool mzt_ipc_track_flags_set(mzt_ipc *c, const char *path, const char *flag, bool on);
 
 /* Artwork v2 */

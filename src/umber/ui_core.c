@@ -4057,7 +4057,8 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
 
     /* 0b. Fetch full track details automatically whenever the active track path changes. */
     if (st->current_path[0] != '\0' && strcmp(ui->last_details_path, st->current_path) != 0) {
-        if (mzt_ipc_fetch_track_details(ipc, st->current_path)) {
+        const char *cc = st->current_ext_connection_id[0] != '\0' ? st->current_ext_connection_id : NULL;
+        if (mzt_ipc_fetch_track_details_ex(ipc, st->current_path, cc)) {
             cat_copy(ui->last_details_path, sizeof(ui->last_details_path), st->current_path);
         }
     }

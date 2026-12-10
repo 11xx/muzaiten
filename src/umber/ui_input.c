@@ -2712,9 +2712,12 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
             mzt_ui_set_notice(ui, "Copied path to clipboard");
         }
         return true;
-    case CTX_TRACK_PROPERTIES:
-        mzt_dialogs_open_track_properties(ui, t_path[0] ? t_path : (st != NULL ? st->current_path : NULL), ipc, win);
+    case CTX_TRACK_PROPERTIES: {
+        const char *pp = t_path[0] ? t_path : (st != NULL ? st->current_path : NULL);
+        const char *pc = t_conn[0] ? t_conn : (t_path[0] == '\0' && st != NULL && st->current_ext_connection_id[0] ? st->current_ext_connection_id : NULL);
+        mzt_dialogs_open_track_properties_ex(ui, pp, pc, ipc, win);
         return true;
+    }
     case CTX_SEARCH_RANKING:
         mzt_dialogs_open(ui, MZT_DLG_RANKING, ipc, win);
         return true;

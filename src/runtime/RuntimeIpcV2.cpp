@@ -2351,9 +2351,10 @@ void RuntimeIpcV2::notifyRatingChanged(const QString &path, int effectiveRating,
 
 QVector<Track> RuntimeIpcV2::findCachedExtensionTracks(const QString &uri, const QString &connectionId) const
 {
-    QVector<Track> matches;
+    QVector<Track> exactMatches;
+    QVector<Track> publicMatches;
     const auto targetRef = MediaRef::fromUri(uri);
-    if (!targetRef) return matches;
+    if (!targetRef) return exactMatches;
     const auto routing = m_core.serviceRouting();
 
     const auto matchItem = [&](const ExtensionCatalogue::Session &session,
@@ -2362,7 +2363,8 @@ QVector<Track> RuntimeIpcV2::findCachedExtensionTracks(const QString &uri, const
         auto projected = ExtensionCatalogue::projectTrackFromItem(
             session.extension, session.connection.id, routing.get(), item, /*requireDeliverable=*/false);
         if (!projected) return;
-        if (!connectionId.isEmpty() && projected->extensionConnectionId != connectionId) return;
+        const bool isPublicOnRoute = !connectionId.isEmpty() && projected->extensionConnectionId.isEmpty();
+        if (!connectionId.isEmpty() && !isPublicOnRoute && projected->extensionConnectionId != connectionId) return;
         bool matched = (projected->path == uri);
         if (!matched) {
             if (const auto projRef = MediaRef::fromUri(projected->path)) {
@@ -2372,7 +2374,11 @@ QVector<Track> RuntimeIpcV2::findCachedExtensionTracks(const QString &uri, const
         if (!matched) return;
         QVector<Track> batch{std::move(*projected)};
         m_core.hydrateExtensionTracks(batch);
-        matches.push_back(std::move(batch.front()));
+        if (isPublicOnRoute) {
+            publicMatches.push_back(std::move(batch.front()));
+        } else {
+            exactMatches.push_back(std::move(batch.front()));
+        }
     };
 
     const auto matchResult = [&](const ExtensionCatalogue::Result &res) {
@@ -2398,7 +2404,7 @@ QVector<Track> RuntimeIpcV2::findCachedExtensionTracks(const QString &uri, const
             matchResult(*route.lastPageResult);
         }
     }
-    return matches;
+    return !exactMatches.isEmpty() ? exactMatches : publicMatches;
 }
 
 std::optional<Track> RuntimeIpcV2::findCachedExtensionTrack(const QString &uri, const QString &connectionId) const
@@ -3174,6 +3180,7 @@ QJsonObject RuntimeIpcV2::handleLibraryTracks(const QJsonObject &args)
 QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
 {
     const QString pathArg = args.value(QStringLiteral("path")).toString();
+    const QString connArg = args.value(QStringLiteral("extension_connection_id")).toString().trimmed();
     const QString recordingArg = args.value(QStringLiteral("recording")).toString();
     const QString fileArg = args.value(QStringLiteral("file")).toString();
     if (pathArg.isEmpty() && recordingArg.isEmpty() && fileArg.isEmpty()) {
@@ -3300,13 +3307,14 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
         return out;
     };
 
-    const auto findQueueTrack = [this](const QString &needle) -> std::optional<Track> {
+    const auto findQueueTrack = [this, &connArg](const QString &needle) -> std::optional<Track> {
         if (needle.isEmpty() || m_core.m_player == nullptr) return std::nullopt;
         const bool needleExt = isExtensionMedia(needle);
         const QString cleanedNeedle = needleExt ? needle : QDir::cleanPath(needle);
         const QString absNeedle = needleExt ? needle : QFileInfo(needle).absoluteFilePath();
         const auto matches = [&](const Track &t) {
             if (t.path.isEmpty()) return false;
+            if (!connArg.isEmpty() && t.extensionConnectionId != connArg) return false;
             if (t.path == needle) return true;
             if (!needleExt && !isExtensionMedia(t.path)) {
                 const QString tc = QDir::cleanPath(t.path);

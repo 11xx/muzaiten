@@ -633,9 +633,10 @@ void mzt_dialogs_open(mzt_ui *ui, mzt_dialog_id id, mzt_ipc *ipc, SDL_Window *wi
     case MZT_DLG_TRACK_PROPERTIES:
         if (d->props_path[0] == '\0' && st != NULL && st->current_path[0] != '\0') {
             cat_copy(d->props_path, sizeof(d->props_path), st->current_path);
+            cat_copy(d->props_conn_id, sizeof(d->props_conn_id), st->current_ext_connection_id);
         }
         if (ipc != NULL && d->props_path[0] != '\0') {
-            (void)mzt_ipc_fetch_track_details(ipc, d->props_path);
+            (void)mzt_ipc_fetch_track_details_ex(ipc, d->props_path, d->props_conn_id[0] ? d->props_conn_id : NULL);
             (void)mzt_ipc_track_flags_get(ipc, d->props_path);
         }
         break;
@@ -719,13 +720,22 @@ void mzt_dialogs_open(mzt_ui *ui, mzt_dialog_id id, mzt_ipc *ipc, SDL_Window *wi
     mzt_sync_text_input_mode(ui, win);
 }
 
-void mzt_dialogs_open_track_properties(mzt_ui *ui, const char *path, mzt_ipc *ipc, SDL_Window *win) {
+void mzt_dialogs_open_track_properties_ex(mzt_ui *ui, const char *path, const char *conn_id,
+                                          mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL) return;
     ui->dlg.props_path[0] = '\0';
+    ui->dlg.props_conn_id[0] = '\0';
     if (path != NULL && path[0] != '\0') {
         cat_copy(ui->dlg.props_path, sizeof(ui->dlg.props_path), path);
     }
+    if (conn_id != NULL && conn_id[0] != '\0') {
+        cat_copy(ui->dlg.props_conn_id, sizeof(ui->dlg.props_conn_id), conn_id);
+    }
     mzt_dialogs_open(ui, MZT_DLG_TRACK_PROPERTIES, ipc, win);
+}
+
+void mzt_dialogs_open_track_properties(mzt_ui *ui, const char *path, mzt_ipc *ipc, SDL_Window *win) {
+    mzt_dialogs_open_track_properties_ex(ui, path, NULL, ipc, win);
 }
 
 void mzt_dialogs_open_scrobble_creds(mzt_ui *ui, const mzt_scrobbler_dest *edit_dest,
@@ -2588,8 +2598,8 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         if (half_steps > 10) half_steps = 10;
         int rating = half_steps * 10;
         const char *tp = d->props_path[0] ? d->props_path : (st != NULL && st->current_path[0] ? st->current_path : NULL);
-        const char *cid = NULL;
-        if (st != NULL) {
+        const char *cid = d->props_conn_id[0] ? d->props_conn_id : NULL;
+        if (cid == NULL && st != NULL) {
             if (st->track_details.loaded && st->track_details.track.ext_connection_id[0] != '\0') {
                 cid = st->track_details.track.ext_connection_id;
             } else if (tp != NULL && strcmp(tp, st->current_path) == 0 && st->current_ext_connection_id[0] != '\0') {
@@ -2600,13 +2610,13 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         if (st != NULL && st->track_details.loaded && st->track_details.track.title[0] != '\0') {
             cat_set_rating(&ui->catalog, st->track_details.track.title, rating);
         }
-        if (ipc != NULL && tp != NULL && tp[0] != '\0') (void)mzt_ipc_fetch_track_details(ipc, tp);
+        if (ipc != NULL && tp != NULL && tp[0] != '\0') (void)mzt_ipc_fetch_track_details_ex(ipc, tp, cid);
         return true;
     }
     case DACT_PROPS_STAR_CLEAR: {
         const char *tp = d->props_path[0] ? d->props_path : (st != NULL && st->current_path[0] ? st->current_path : NULL);
-        const char *cid = NULL;
-        if (st != NULL) {
+        const char *cid = d->props_conn_id[0] ? d->props_conn_id : NULL;
+        if (cid == NULL && st != NULL) {
             if (st->track_details.loaded && st->track_details.track.ext_connection_id[0] != '\0') {
                 cid = st->track_details.track.ext_connection_id;
             } else if (tp != NULL && strcmp(tp, st->current_path) == 0 && st->current_ext_connection_id[0] != '\0') {
@@ -2614,7 +2624,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
             }
         }
         if (ipc != NULL) (void)mzt_ipc_rate_track_ex(ipc, tp, cid, 0, true);
-        if (ipc != NULL && tp != NULL && tp[0] != '\0') (void)mzt_ipc_fetch_track_details(ipc, tp);
+        if (ipc != NULL && tp != NULL && tp[0] != '\0') (void)mzt_ipc_fetch_track_details_ex(ipc, tp, cid);
         return true;
     }
     case DACT_PROPS_FLAG_SKIP:
@@ -2622,8 +2632,8 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     case DACT_PROPS_FLAG_FAVORITE:
     case DACT_PROPS_FLAG_NO_LEARN: {
         const char *tp = d->props_path[0] ? d->props_path : (st != NULL && st->current_path[0] ? st->current_path : NULL);
-        const char *cid = NULL;
-        if (st != NULL) {
+        const char *cid = d->props_conn_id[0] ? d->props_conn_id : NULL;
+        if (cid == NULL && st != NULL) {
             if (st->track_details.loaded && st->track_details.track.ext_connection_id[0] != '\0') {
                 cid = st->track_details.track.ext_connection_id;
             } else if (tp != NULL && strcmp(tp, st->current_path) == 0 && st->current_ext_connection_id[0] != '\0') {
@@ -2635,7 +2645,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
                 bool cur = st != NULL && st->track_details.favorite;
                 (void)mzt_ipc_prefer_track_ex(ipc, tp, cid, !cur ? "like" : "clear");
                 (void)mzt_ipc_track_flags_set(ipc, tp, "favorite", !cur);
-                (void)mzt_ipc_fetch_track_details(ipc, tp);
+                (void)mzt_ipc_fetch_track_details_ex(ipc, tp, cid);
             } else {
                 const char *fname = "skip";
                 bool cur = false;

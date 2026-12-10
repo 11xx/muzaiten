@@ -9703,21 +9703,32 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
                         return ra && rb && ra->extensionId == rb->extensionId && ra->item == rb->item;
                     };
                     QVector<Track> candidates;
-                    const auto consider = [&](const Track &cand) {
+                    QVector<Track> publicRouteCandidates;
+                    const auto consider = [&](const Track &cand, bool allowPublicOnRoute) {
                         if (cand.path.isEmpty() || !sameExtensionUri(cand.path, pathArg)) return;
-                        if (!connArg.isEmpty() && cand.extensionConnectionId != connArg) return;
+                        if (!connArg.isEmpty()) {
+                            if (cand.extensionConnectionId == connArg) {
+                                candidates.push_back(cand);
+                            } else if (allowPublicOnRoute && cand.extensionConnectionId.isEmpty()) {
+                                publicRouteCandidates.push_back(cand);
+                            }
+                            return;
+                        }
                         candidates.push_back(cand);
                     };
                     if (m_player != nullptr) {
-                        consider(m_player->currentTrack());
+                        consider(m_player->currentTrack(), false);
                         for (const Track &queued : m_player->queue()) {
-                            consider(queued);
+                            consider(queued, false);
                         }
                     }
                     if (m_runtimeIpcV2 != nullptr) {
                         for (const Track &cached : m_runtimeIpcV2->findCachedExtensionTracks(pathArg, connArg)) {
-                            consider(cached);
+                            consider(cached, true);
                         }
+                    }
+                    if (candidates.isEmpty() && !publicRouteCandidates.isEmpty()) {
+                        candidates = std::move(publicRouteCandidates);
                     }
                     if (candidates.isEmpty()) {
                         return error(QStringLiteral("Unknown track path to annotate"), QStringLiteral("not-found"));
