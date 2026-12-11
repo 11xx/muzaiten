@@ -95,9 +95,7 @@ bool mzt_col_table_equals(const mzt_col_table *a, const mzt_col_table *b);
 bool mzt_col_table_swap(mzt_col_table *tbl, int idx_a, int idx_b);
 bool mzt_col_table_move(mzt_col_table *tbl, int from_idx, int to_idx);
 
-/* ResponsiveColumnLayout solver: drops HideEarly then Normal in drop order when
- * baseline_total - shrinkable_absorber > available_width, allocates surplus to
- * absorber, and shrinks absorber before shrinking remaining columns proportionally. */
+/* Solves the table in display order for the given art mode and viewport. */
 void mzt_columns_solve(const mzt_col_table *tbl, mzt_art_mode art_mode,
                        float available_width, float gap, mzt_col_solved *out);
 
@@ -107,8 +105,7 @@ void mzt_columns_solve(const mzt_col_table *tbl, mzt_art_mode art_mode,
 bool mzt_columns_trade_resize(mzt_col_table *tbl, mzt_col_solved *solved,
                               int vis_pos, float delta_px);
 
-/* Hit-tests a 6 px grip around visible column right edges (excluding the last
- * visible column whose right edge is locked). Returns vis_pos or -1. */
+/* Hit-tests within 6 px of a visible column divider. Returns vis_pos or -1. */
 int mzt_columns_hit_handle(const float col_x[], const float col_w[], int count, float mx);
 
 /* Enum string conversions for DSL and state persistence. */

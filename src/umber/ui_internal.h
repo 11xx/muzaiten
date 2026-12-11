@@ -1413,6 +1413,8 @@ struct mzt_ui {
     gishur_box ext_mgr_storage_rect;
     int ext_mgr_popup_hover;
     bool system_dark;
+    bool system_reduced_motion;
+    bool system_reduced_transparency;
     double ext_mgr_list_scroll_y;
     double ext_mgr_list_max_scroll;
     mzt_smooth_scroller ext_mgr_list_smooth;

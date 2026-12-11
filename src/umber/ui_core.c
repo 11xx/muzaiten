@@ -2382,10 +2382,7 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     size_t req = gishur_required_memory(&lim);
     size_t align = alignof(max_align_t);
     ui->gishur_mem_raw = (unsigned char *)malloc(req + align);
-    if (ui->gishur_mem_raw == NULL) {
-        free(ui);
-        return NULL;
-    }
+    if (ui->gishur_mem_raw == NULL) goto fail;
     uintptr_t addr = (uintptr_t)ui->gishur_mem_raw;
     size_t off = (align - (addr % align)) % align;
     gishur_mem_desc mem = {
@@ -2394,11 +2391,7 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
         .alignment = align,
         .kind = GISHUR_STORAGE_ALLOCATED,
     };
-    if (gishur_init(mem, &lim, &ui->gctx) != GISHUR_OK) {
-        free(ui->gishur_mem_raw);
-        free(ui);
-        return NULL;
-    }
+    if (gishur_init(mem, &lim, &ui->gctx) != GISHUR_OK) goto fail;
 
     gishur_limits slim = gishur_limits_default();
     slim.max_nodes = 512U;
@@ -2410,11 +2403,7 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
 
     size_t sreq = gishur_required_memory(&slim);
     ui->sheet_gishur_mem_raw = (unsigned char *)malloc(sreq + align);
-    if (ui->sheet_gishur_mem_raw == NULL) {
-        free(ui->gishur_mem_raw);
-        free(ui);
-        return NULL;
-    }
+    if (ui->sheet_gishur_mem_raw == NULL) goto fail;
     uintptr_t saddr = (uintptr_t)ui->sheet_gishur_mem_raw;
     size_t soff = (align - (saddr % align)) % align;
     gishur_mem_desc smem = {
@@ -2423,12 +2412,7 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
         .alignment = align,
         .kind = GISHUR_STORAGE_ALLOCATED,
     };
-    if (gishur_init(smem, &slim, &ui->sheet_gctx) != GISHUR_OK) {
-        free(ui->sheet_gishur_mem_raw);
-        free(ui->gishur_mem_raw);
-        free(ui);
-        return NULL;
-    }
+    if (gishur_init(smem, &slim, &ui->sheet_gctx) != GISHUR_OK) goto fail;
 
     ui->sheet_env_rev = 1U;
     ui->active_sheet = MZT_SHEET_NONE;
@@ -2485,10 +2469,22 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     ui->ext_sort_desc = false;
     ui->last_synced_volume = -1.0;
     return ui;
+
+fail:
+    mzt_ui_destroy(ui);
+    return NULL;
 }
 
 void mzt_ui_destroy(mzt_ui *ui) {
     if (ui == NULL) return;
+    mzt_smooth_deinit(&ui->list_smooth);
+    mzt_smooth_deinit(&ui->facet_smooth);
+    mzt_smooth_deinit(&ui->album_smooth);
+    mzt_smooth_deinit(&ui->rs_queue_smooth);
+    mzt_smooth_deinit(&ui->pl_sb_smooth);
+    mzt_smooth_deinit(&ui->ext_smooth);
+    mzt_smooth_deinit(&ui->ext_mgr_list_smooth);
+    mzt_smooth_deinit(&ui->ext_mgr_detail_smooth);
     if (ui->cur_default != NULL) SDL_DestroyCursor(ui->cur_default);
     if (ui->cur_ew != NULL) SDL_DestroyCursor(ui->cur_ew);
     if (ui->cur_ns != NULL) SDL_DestroyCursor(ui->cur_ns);
@@ -2870,13 +2866,14 @@ bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
 
 bool mzt_ui_is_animating(const mzt_ui *ui) {
     if (ui == NULL) return false;
-    if (ui->list_smooth.active || ui->facet_smooth.active || ui->album_smooth.active ||
-        ui->rs_queue_smooth.active || ui->pl_sb_smooth.active || ui->ext_smooth.active ||
-        ui->dlg.smooth.active) {
+    if (ush_scroll_is_active(ui->list_smooth.core) || ush_scroll_is_active(ui->facet_smooth.core) ||
+        ush_scroll_is_active(ui->album_smooth.core) || ush_scroll_is_active(ui->rs_queue_smooth.core) ||
+        ush_scroll_is_active(ui->pl_sb_smooth.core) || ush_scroll_is_active(ui->ext_smooth.core) ||
+        ush_scroll_is_active(ui->dlg.smooth.core)) {
         return true;
     }
     if (ui->active_sheet == MZT_SHEET_AUTH &&
-        (ui->ext_mgr_list_smooth.active || ui->ext_mgr_detail_smooth.active)) {
+        (ush_scroll_is_active(ui->ext_mgr_list_smooth.core) || ush_scroll_is_active(ui->ext_mgr_detail_smooth.core))) {
         return true;
     }
     if (ui->seek_dragging || ui->row_drag_active || ui->row_drag_armed ||
@@ -4874,12 +4871,12 @@ void mzt_refresh_active_theme(mzt_ui *ui) {
     ui->theme = &ui->active_theme;
 
     /* Propagate skin motion parameters to smooth scrollers. */
-    double fr = ui->skin.motion.scroll_friction > 0.1 ? ui->skin.motion.scroll_friction : MZT_SCROLL_FRICTION_PER_SEC;
-    double st = ui->skin.motion.scroll_stop_sec > 0.01 ? ui->skin.motion.scroll_stop_sec : MZT_SCROLL_STOP_SEC;
-    ui->list_smooth.friction = fr;     ui->list_smooth.stop_sec = st;
-    ui->facet_smooth.friction = fr;    ui->facet_smooth.stop_sec = st;
-    ui->album_smooth.friction = fr;    ui->album_smooth.stop_sec = st;
-    ui->rs_queue_smooth.friction = fr; ui->rs_queue_smooth.stop_sec = st;
+    double fr = ui->skin.motion.scroll_friction > 0.1 ? ui->skin.motion.scroll_friction : USH_SCROLL_FRICTION_PER_SEC;
+    double st = ui->skin.motion.scroll_stop_sec > 0.01 ? ui->skin.motion.scroll_stop_sec : USH_SCROLL_STOP_SEC;
+    ush_scroll_set_physics(ui->list_smooth.core, fr, st);
+    ush_scroll_set_physics(ui->facet_smooth.core, fr, st);
+    ush_scroll_set_physics(ui->album_smooth.core, fr, st);
+    ush_scroll_set_physics(ui->rs_queue_smooth.core, fr, st);
 }
 
 void mzt_ui_apply_preset(mzt_ui *ui, mzt_preset preset, bool update_view) {
@@ -4952,6 +4949,15 @@ void mzt_ui_set_system_dark(mzt_ui *ui, bool is_dark) {
         if (ui->renderer_mut != NULL) {
             mzt_icon_bank_sync(&ui->icon_bank, ui->renderer_mut, ui->theme);
         }
+    }
+}
+
+void mzt_ui_set_portal_appearance(mzt_ui *ui, const ush_portal_appearance *appearance) {
+    if (ui == NULL || appearance == NULL || !appearance->initial_read_done) return;
+    ui->system_reduced_motion = appearance->has_reduced_motion && appearance->reduced_motion;
+    ui->system_reduced_transparency = appearance->has_reduced_transparency && appearance->reduced_transparency;
+    if (appearance->color_scheme != USH_COLOR_SCHEME_UNKNOWN) {
+        mzt_ui_set_system_dark(ui, appearance->color_scheme == USH_COLOR_SCHEME_DARK);
     }
 }
 

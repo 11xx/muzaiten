@@ -1024,10 +1024,8 @@ int main(int argc, char **argv) {
         pcfg.disable_dbus = opts.demo_fixture || offscreen_only;
         if (ush_portal_open_with_config(&pcfg, &portal) == USH_OK && portal != NULL) {
             ush_portal_appearance app;
-            memset(&app, 0, sizeof(app));
-            if (ush_portal_appearance_get(portal, &app) &&
-                app.color_scheme != USH_COLOR_SCHEME_UNKNOWN) {
-                mzt_ui_set_system_dark(ui, app.color_scheme == USH_COLOR_SCHEME_DARK);
+            if (ush_portal_appearance_get(portal, &app)) {
+                mzt_ui_set_portal_appearance(ui, &app);
             }
         }
     }
@@ -1503,11 +1501,9 @@ int main(int argc, char **argv) {
         }
         if (portal != NULL) {
             ush_portal_appearance app;
-            memset(&app, 0, sizeof(app));
-            if (ush_portal_poll_appearance(portal, &app) &&
-                app.color_scheme != USH_COLOR_SCHEME_UNKNOWN) {
+            if (ush_portal_poll_appearance(portal, &app)) {
                 bool prev_eff = mzt_ui_effective_is_dark(ui);
-                mzt_ui_set_system_dark(ui, app.color_scheme == USH_COLOR_SCHEME_DARK);
+                mzt_ui_set_portal_appearance(ui, &app);
                 if (mzt_ui_effective_is_dark(ui) != prev_eff) {
                     dirty = true;
                 }

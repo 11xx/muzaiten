@@ -1,5 +1,7 @@
 #include "mzt_columns.h"
 
+#include <umber-shell/controls.h>
+
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -416,266 +418,93 @@ bool mzt_col_table_move(mzt_col_table *tbl, int from_idx, int to_idx) {
     return true;
 }
 
-static float col_min(const mzt_col_spec *c) {
-    return c->min_width >= 16.0f ? c->min_width : 16.0f;
-}
+enum { MZT_COL_ROLE_COVER = 1U };
 
-static float col_base(const mzt_col_spec *c) {
-    float mn = col_min(c);
-    return c->baseline_width >= mn ? c->baseline_width : mn;
-}
-
-static bool fits_without_hiding(const mzt_col_table *tbl, const int vis[], int vis_count,
-                                float avail_no_gaps) {
-    if (vis_count <= 0) return true;
-    float base_total = 0.0f;
-    float shrink_abs = 0.0f;
-    float min_total = 0.0f;
-    bool all_keep = true;
-
-    for (int i = 0; i < vis_count; ++i) {
-        const mzt_col_spec *c = &tbl->cols[vis[i]];
-        float b = col_base(c);
-        float m = col_min(c);
-        base_total += b;
-        min_total += m;
-        if (c->absorber) shrink_abs += (b - m);
-        if (c->priority != MZT_COL_KEEP) all_keep = false;
+static gishur_track_priority column_priority(mzt_col_priority priority) {
+    switch (priority) {
+    case MZT_COL_KEEP: return GISHUR_TRACK_KEEP;
+    case MZT_COL_HIDE_EARLY: return GISHUR_TRACK_HIDE_EARLY;
+    case MZT_COL_NORMAL: return GISHUR_TRACK_NORMAL;
     }
-    if (base_total - shrink_abs <= avail_no_gaps + 0.5f) {
-        return true;
-    }
-    if (!all_keep) {
-        return false;
-    }
-    return min_total <= avail_no_gaps + 0.5f;
-}
-
-static bool int_array_contains(const int arr[], int count, int val) {
-    for (int i = 0; i < count; ++i) {
-        if (arr[i] == val) return true;
-    }
-    return false;
+    return GISHUR_TRACK_NORMAL;
 }
 
 void mzt_columns_solve(const mzt_col_table *tbl, mzt_art_mode art_mode,
                        float available_width, float gap, mzt_col_solved *out) {
     if (out == NULL) return;
-    memset(out, 0, sizeof(*out));
-    if (tbl == NULL || tbl->count <= 0) return;
+    *out = (mzt_col_solved){0};
+    if (tbl == NULL || tbl->count <= 0 || tbl->count > MZT_MAX_TABLE_COLS) return;
 
-    int vis[MZT_MAX_TABLE_COLS];
-    int vis_count = 0;
-    for (int i = 0; i < tbl->count && vis_count < MZT_MAX_TABLE_COLS; ++i) {
-        const mzt_col_spec *c = &tbl->cols[i];
-        bool want = c->visible;
-        if (c->kind == MZT_CK_COVER) {
-            if (art_mode == MZT_ART_INLINE) want = false;
-        }
-        if (c->kind == MZT_CK_TITLE) {
-            want = true; /* Title always stays visible */
-        }
-        if (want) {
-            vis[vis_count++] = i;
-        }
+    ush_table_col_item items[MZT_MAX_TABLE_COLS];
+    for (int i = 0; i < tbl->count; ++i) {
+        const mzt_col_spec *col = &tbl->cols[i];
+        items[i] = (ush_table_col_item){
+            .preferred_width = fmaxf(0.0f, col->baseline_width),
+            .min_width = fmaxf(0.0f, col->min_width),
+            .priority = column_priority(col->priority),
+            .drop_rank = UINT32_MAX,
+            .role_mask = col->kind == MZT_CK_COVER ? MZT_COL_ROLE_COVER : 0U,
+            .absorber = col->absorber,
+            .visible = col->visible,
+            .mandatory = col->kind == MZT_CK_TITLE,
+        };
     }
-    if (vis_count == 0) return;
-
-    /* Build ordered droppable list: HideEarly first in drop_order, then Normal in drop_order. */
-    int droppable[MZT_MAX_TABLE_COLS * 2];
-    int drop_count = 0;
-    static const mzt_col_priority prio_phases[2] = {MZT_COL_HIDE_EARLY, MZT_COL_NORMAL};
-    for (int ph = 0; ph < 2; ++ph) {
-        mzt_col_priority target_prio = prio_phases[ph];
-        for (int d = 0; d < tbl->drop_order_count; ++d) {
-            int idx = mzt_col_table_find_key(tbl, tbl->drop_order[d]);
-            if (idx >= 0 && tbl->cols[idx].priority == target_prio &&
-                int_array_contains(vis, vis_count, idx) &&
-                !int_array_contains(droppable, drop_count, idx)) {
-                droppable[drop_count++] = idx;
-            }
-        }
-        for (int i = vis_count - 1; i >= 0; --i) {
-            int idx = vis[i];
-            if (tbl->cols[idx].priority == target_prio &&
-                !int_array_contains(droppable, drop_count, idx)) {
-                droppable[drop_count++] = idx;
-            }
+    for (int rank = 0; rank < tbl->drop_order_count; ++rank) {
+        int index = mzt_col_table_find_key(tbl, tbl->drop_order[rank]);
+        if (index >= 0 && items[index].drop_rank == UINT32_MAX) {
+            items[index].drop_rank = (uint32_t)rank;
         }
     }
 
-    float avail = available_width;
-    if (avail <= 0.0f) {
-        avail = 0.0f;
-        for (int i = 0; i < vis_count; ++i) {
-            avail += col_base(&tbl->cols[vis[i]]);
-        }
-        if (vis_count > 1) avail += gap * (float)(vis_count - 1);
-    }
-
-    while (vis_count > 1) {
-        float gaps_total = gap * (float)(vis_count - 1);
-        float avail_net = avail - gaps_total;
-        if (avail_net < 60.0f) avail_net = 60.0f;
-        if (fits_without_hiding(tbl, vis, vis_count, avail_net)) {
-            break;
-        }
-        int drop_idx = -1;
-        for (int d = 0; d < drop_count; ++d) {
-            if (int_array_contains(vis, vis_count, droppable[d])) {
-                drop_idx = droppable[d];
-                break;
-            }
-        }
-        if (drop_idx < 0) break;
-        int w = 0;
-        for (int i = 0; i < vis_count; ++i) {
-            if (vis[i] != drop_idx) vis[w++] = vis[i];
-        }
-        vis_count = w;
-    }
-
-    /* Compute widths matching Qt ResponsiveColumnLayout::computeWidths. */
-    float gaps_total = vis_count > 1 ? gap * (float)(vis_count - 1) : 0.0f;
-    float avail_net = avail - gaps_total;
-    if (avail_net < 1.0f) avail_net = 1.0f;
-
-    float base_total = 0.0f;
-    float min_total = 0.0f;
-    int abs_pos = -1;
-    for (int i = 0; i < vis_count; ++i) {
-        const mzt_col_spec *c = &tbl->cols[vis[i]];
-        base_total += col_base(c);
-        min_total += col_min(c);
-        if (c->absorber) abs_pos = i;
-    }
-
-    out->count = vis_count;
-    out->needs_hscroll = (min_total > avail_net + 0.5f);
-    for (int i = 0; i < vis_count; ++i) {
-        out->col_indices[i] = vis[i];
-        out->widths[i] = col_base(&tbl->cols[vis[i]]);
-    }
-
-    float target = avail_net > min_total ? avail_net : min_total;
-    if (base_total <= target) {
-        float extra = target - base_total;
-        if (abs_pos >= 0) {
-            out->widths[abs_pos] += extra;
-        } else if (vis_count > 0) {
-            out->widths[vis_count - 1] += extra;
-        }
-    } else {
-        float cur_total = base_total;
-        if (abs_pos >= 0) {
-            float abs_min = col_min(&tbl->cols[vis[abs_pos]]);
-            float shrink = cur_total - target;
-            float max_shrink = out->widths[abs_pos] - abs_min;
-            if (shrink > max_shrink) shrink = max_shrink;
-            if (shrink > 0.0f) {
-                out->widths[abs_pos] -= shrink;
-                cur_total -= shrink;
-            }
-        }
-        if (cur_total > target + 0.01f) {
-            float excess = cur_total - target;
-            float total_shrinkable = 0.0f;
-            for (int i = 0; i < vis_count; ++i) {
-                float s = out->widths[i] - col_min(&tbl->cols[vis[i]]);
-                if (s > 0.0f) total_shrinkable += s;
-            }
-            if (total_shrinkable <= 0.01f || excess >= total_shrinkable) {
-                for (int i = 0; i < vis_count; ++i) {
-                    out->widths[i] = col_min(&tbl->cols[vis[i]]);
-                }
-            } else {
-                float rem = excess;
-                for (int i = 0; i < vis_count && rem > 0.0f; ++i) {
-                    float s = out->widths[i] - col_min(&tbl->cols[vis[i]]);
-                    if (s <= 0.0f) continue;
-                    float cut = floorf((excess * s) / total_shrinkable);
-                    if (cut > s) cut = s;
-                    if (cut > rem) cut = rem;
-                    out->widths[i] -= cut;
-                    rem -= cut;
-                }
-                for (int pass = 0; pass < 2 && rem >= 1.0f; ++pass) {
-                    for (int i = vis_count - 1; i >= 0 && rem >= 1.0f; --i) {
-                        float mn = col_min(&tbl->cols[vis[i]]);
-                        if (out->widths[i] - 1.0f >= mn) {
-                            out->widths[i] -= 1.0f;
-                            rem -= 1.0f;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for (int i = 0; i < vis_count; ++i) {
-        out->widths[i] = floorf(out->widths[i] + 0.5f);
-        float mn = col_min(&tbl->cols[vis[i]]);
-        if (out->widths[i] < mn) out->widths[i] = mn;
+    ush_table_solve_policy policy = ush_table_solve_policy_default();
+    if (art_mode == MZT_ART_INLINE) policy.suppress_roles = MZT_COL_ROLE_COVER;
+    ush_table_col_layout layouts[MZT_MAX_TABLE_COLS];
+    size_t count = 0U;
+    if (ush_table_columns_solve_values(items, (size_t)tbl->count, fmaxf(0.0f, available_width),
+                                       gap, &policy, layouts, MZT_MAX_TABLE_COLS, &count,
+                                       &out->needs_hscroll) != USH_OK) return;
+    out->count = (int)count;
+    for (size_t i = 0U; i < count; ++i) {
+        out->col_indices[i] = (int)layouts[i].col_index;
+        out->widths[i] = layouts[i].width;
     }
 }
 
 bool mzt_columns_trade_resize(mzt_col_table *tbl, mzt_col_solved *solved,
                               int vis_pos, float delta_px) {
-    if (tbl == NULL || solved == NULL) return false;
-    /* Right edge of the last visible column is locked (no neighbor to trade with). */
-    if (vis_pos < 0 || vis_pos + 1 >= solved->count) return false;
-    int left_idx = solved->col_indices[vis_pos];
-    int right_idx = solved->col_indices[vis_pos + 1];
-    if (left_idx < 0 || left_idx >= tbl->count || right_idx < 0 || right_idx >= tbl->count) {
+    if (tbl == NULL || solved == NULL || solved->count > MZT_MAX_TABLE_COLS ||
+        solved->count < 2 || vis_pos < 0 || vis_pos >= solved->count - 1) return false;
+    int left = solved->col_indices[vis_pos];
+    int right = solved->col_indices[vis_pos + 1];
+    if (left < 0 || left >= tbl->count || right < 0 || right >= tbl->count || left == right) {
         return false;
     }
 
-    float left_old = solved->widths[vis_pos];
-    float right_old = solved->widths[vis_pos + 1];
-    float pair_total = left_old + right_old;
-    float left_min = col_min(&tbl->cols[left_idx]);
-    float right_min = col_min(&tbl->cols[right_idx]);
-
-    float max_left = pair_total - right_min;
-    if (max_left < left_min) max_left = left_min;
-
-    float new_left = left_old + delta_px;
-    if (new_left < left_min) new_left = left_min;
-    if (new_left > max_left) new_left = max_left;
-    new_left = floorf(new_left + 0.5f);
-    if (new_left < left_min) new_left = left_min;
-    if (new_left > max_left) new_left = max_left;
-
-    float new_right = pair_total - new_left;
-    if (new_right < right_min) {
-        new_right = right_min;
-        new_left = pair_total - new_right;
-    }
-
-    bool changed = (fabsf(new_left - left_old) > 0.1f || fabsf(new_right - right_old) > 0.1f);
-    solved->widths[vis_pos] = new_left;
-    solved->widths[vis_pos + 1] = new_right;
-
-    /* Persist both neighbors' baselines so ResponsiveColumnLayout preserves the trade. */
-    tbl->cols[left_idx].baseline_width = new_left;
-    tbl->cols[right_idx].baseline_width = new_right;
+    ush_table_col_item items[2] = {
+        {.min_width = tbl->cols[left].min_width},
+        {.min_width = tbl->cols[right].min_width},
+    };
+    ush_table_col_layout layouts[2] = {
+        {.col_index = 0U, .width = solved->widths[vis_pos]},
+        {.col_index = 1U, .width = solved->widths[vis_pos + 1]},
+    };
+    bool changed;
+    if (ush_table_columns_trade_pair_values(items, 2U, layouts, 2U, 0U,
+                                            delta_px, NULL, &changed) != USH_OK) return false;
+    solved->widths[vis_pos] = tbl->cols[left].baseline_width = items[0].preferred_width;
+    solved->widths[vis_pos + 1] = tbl->cols[right].baseline_width = items[1].preferred_width;
     return changed;
 }
 
 int mzt_columns_hit_handle(const float col_x[], const float col_w[], int count, float mx) {
-    if (col_x == NULL || col_w == NULL || count <= 1) return -1;
-    int best = -1;
-    float best_dist = (float)MZT_COL_HANDLE_GRIP_PX;
-    /* Last visible column has no handle (locked right edge). */
-    for (int i = 0; i < count - 1; ++i) {
-        float edge = col_x[i] + col_w[i] + 3.0f;
-        float d = fabsf(mx - edge);
-        if (d <= best_dist) {
-            best_dist = d;
-            best = i;
-        }
+    if (col_x == NULL || col_w == NULL || count <= 1 || count > MZT_MAX_TABLE_COLS) return -1;
+    ush_table_col_layout layouts[MZT_MAX_TABLE_COLS];
+    for (int i = 0; i < count; ++i) {
+        layouts[i] = (ush_table_col_layout){.x = col_x[i], .width = col_w[i]};
     }
-    return best;
+    size_t pos;
+    return ush_table_columns_hit_grip_layouts(layouts, (size_t)count, 6.0f, MZT_COL_HANDLE_GRIP_PX, mx, &pos)
+        ? (int)pos : -1;
 }
 
 const char *mzt_col_priority_name(mzt_col_priority prio) {

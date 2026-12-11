@@ -4,35 +4,15 @@
 #include <stdbool.h>
 #include <umber-shell/controls.h>
 
-/* Commit the oldest pending remainder when a wheel burst fills this buffer. */
-enum {
-    MZT_SCROLL_MAX_STEPS = 32,
-};
-
-/* Exact Qt SmoothScroller physics constants. */
 #define MZT_SCROLL_WHEEL_STEP_PX    USH_SCROLL_WHEEL_STEP_PX
-#define MZT_SCROLL_FRICTION_PER_SEC USH_SCROLL_FRICTION_PER_SEC
-#define MZT_SCROLL_STOP_SEC         USH_SCROLL_STOP_SEC
 
 /* Exact Qt OverlayScrollBar geometry constants. */
 #define MZT_OVERLAY_SB_HANDLE_W     USH_OVERLAY_SB_HANDLE_W
 #define MZT_OVERLAY_SB_IDLE_W       USH_OVERLAY_SB_IDLE_W
 #define MZT_OVERLAY_SB_HANDLE_RAD   USH_OVERLAY_SB_HANDLE_RAD
 
-typedef struct mzt_scroll_step {
-    double elapsed_sec;
-    double distance;
-    double gone;
-} mzt_scroll_step;
-
 typedef struct mzt_smooth_scroller {
-    mzt_scroll_step steps[MZT_SCROLL_MAX_STEPS];
-    int step_count;
-    double position;
-    double last_tick_ms;
-    double friction;
-    double stop_sec;
-    bool active;
+    ush_scroll *core;
 } mzt_smooth_scroller;
 
 typedef struct mzt_sb_rect {
@@ -49,6 +29,7 @@ typedef struct mzt_overlay_scrollbar {
 } mzt_overlay_scrollbar;
 
 void mzt_smooth_init(mzt_smooth_scroller *sc);
+void mzt_smooth_deinit(mzt_smooth_scroller *sc);
 void mzt_smooth_cancel(mzt_smooth_scroller *sc);
 
 /* Feeds a wheel delta (positive = down, negative = up). When immediate is true

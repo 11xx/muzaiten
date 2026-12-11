@@ -1652,7 +1652,6 @@ if(MUZAITEN_BUILD_UMBER)
     target_compile_definitions(muzaiten-umber PRIVATE
         _XOPEN_SOURCE=700
         MUZAITEN_UMBER_DEV_TOOLS=$<BOOL:${MUZAITEN_UMBER_DEV_TOOLS}>
-        MUZAITEN_TEST_VENDORED_UMBER_HOST=$<NOT:$<BOOL:${MUZAITEN_USE_SYSTEM_UMBER_STACK}>>
         MUZAITEN_VERSION="${MUZAITEN_VERSION}"
     )
     target_compile_options(muzaiten-umber PRIVATE

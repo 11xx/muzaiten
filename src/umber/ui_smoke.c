@@ -2,9 +2,7 @@
 #include "sha256.h"
 #include "studio_bridge.h"
 
-#if MUZAITEN_TEST_VENDORED_UMBER_HOST
-#include "../../third_party/umber-shell/src/host/ush_host_internal.h"
-#endif
+#include <umber-shell/host_testing.h>
 
 #if MUZAITEN_UMBER_DEV_TOOLS
 #include <umber/autopsy.h>
@@ -34,17 +32,6 @@ static void smoke_wake_cb(void *user_data, uint32_t flags, uint64_t geometry_gen
     atomic_store_explicit(&st->last_gen, geometry_gen, memory_order_release);
     atomic_fetch_or_explicit(&st->flags, flags, memory_order_acq_rel);
 }
-
-#if MUZAITEN_TEST_VENDORED_UMBER_HOST
-static void smoke_skip_frame(void *user_data, ush_host *host, const umber_frame *frame, uint64_t gen,
-                             ush_draw_outcome *out) {
-    (void)user_data;
-    (void)host;
-    (void)frame;
-    (void)gen;
-    *out = (ush_draw_outcome){.ok = true, .skipped = true, .out_of_date = true};
-}
-#endif
 
 static bool smoke_coalesced_wait(void) {
     Uint32 marker = SDL_RegisterEvents(1);
@@ -98,8 +85,7 @@ static bool smoke_host_resume(ush_host *host, mzt_ui *ui, const umber_frame *fra
         fprintf(stderr, "smoke-layout: same-size expose did not resume the host\n");
         return false;
     }
-#if MUZAITEN_TEST_VENDORED_UMBER_HOST
-    ush_host_set_draw_exec_hook(host, smoke_skip_frame, NULL);
+    ush_host_test_skip_next_frame(host);
     bool retry = ush_host_submit_frame_for_geometry(host, frame, &geom) == USH_OK &&
                  ush_host_wait_idle_timeout(host, timeout_ns) == USH_OK &&
                  ush_host_take_redraw_needed(host) && !ush_host_take_redraw_needed(host) &&
@@ -108,8 +94,6 @@ static bool smoke_host_resume(ush_host *host, mzt_ui *ui, const umber_frame *fra
         fprintf(stderr, "smoke-layout: transient resume skips did not request redraw\n");
         return false;
     }
-    ush_host_set_draw_exec_hook(host, NULL, NULL);
-#endif
     if (ush_host_submit_frame_for_geometry(host, frame, &geom) != USH_OK ||
         ush_host_wait_idle_timeout(host, timeout_ns) != USH_OK || ush_host_take_redraw_needed(host)) {
         fprintf(stderr, "smoke-layout: resumed host could not settle a frame\n");
@@ -1184,9 +1168,11 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     for (int f = 1; f <= 30; ++f) {
         (void)mzt_smooth_tick(&sm_test, &sc_pos, 1000.0, 1000.0 + (double)f * 16.0);
     }
-    if (sm_test.active || sc_pos < 100.0 || sc_pos > 220.0) {
+    bool glide_active = ush_scroll_is_active(sm_test.core);
+    mzt_smooth_deinit(&sm_test);
+    if (glide_active || sc_pos != MZT_SCROLL_WHEEL_STEP_PX) {
         fprintf(stderr, "smoke-layout: SmoothScroller glide check failed (active=%d pos=%.1f)\n",
-                sm_test.active ? 1 : 0, sc_pos);
+                glide_active ? 1 : 0, sc_pos);
         return false;
     }
 
@@ -5875,7 +5861,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
         /* Round-4 Batch 4 + Pin #10:
          * 1) Interactive 1:1 column drag-resizing on ALL track tables (Library, Queue, Playlists, History, Files, Extensions)
-         * 2) MZT_THEME_SYSTEM toggles cleanly between light and dark via mzt_ui_set_system_dark() + skin discovery
+         * 2) Portal appearance drives system theme and accessibility preferences
          * 3) Extensions Manager modal hides retired connections by default with zero overlap & reveals on toggle
          * 4) Playback Output & Profile modal renders Shared and Bit-perfect mode sections cleanly without overlap
          */
@@ -5995,34 +5981,46 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 }
             }
 
-            /* 2) Pin #3: MZT_THEME_SYSTEM follows mzt_ui_set_system_dark() + skin list available */
+            /* 2) Pin #3: system theme follows portal appearance and lists skins. */
             {
                 mzt_ui_set_theme(ui, MZT_THEME_SYSTEM);
-                mzt_ui_set_system_dark(ui, false);
+                ush_portal_appearance app = {.initial_read_done = true, .color_scheme = USH_COLOR_SCHEME_LIGHT};
+                mzt_ui_set_portal_appearance(ui, &app);
                 bool sys_light_ok = (ui->layout.theme == MZT_THEME_SYSTEM) &&
                                     !mzt_ui_effective_is_dark(ui) &&
                                     ui->theme != NULL && !ui->theme->is_dark;
                 uint32_t light_bg = ui->theme != NULL ? ui->theme->window_base : 0U;
 
-                mzt_ui_set_system_dark(ui, true);
+                app.color_scheme = USH_COLOR_SCHEME_DARK;
+                mzt_ui_set_portal_appearance(ui, &app);
                 bool sys_dark_ok = (ui->layout.theme == MZT_THEME_SYSTEM) &&
                                    mzt_ui_effective_is_dark(ui) &&
                                    ui->theme != NULL && ui->theme->is_dark &&
                                    ui->theme->window_base != light_bg;
 
-                mzt_ui_set_system_dark(ui, false);
+                app.color_scheme = USH_COLOR_SCHEME_UNKNOWN;
+                app.has_reduced_motion = app.reduced_motion = true;
+                app.has_reduced_transparency = app.reduced_transparency = true;
+                mzt_ui_set_portal_appearance(ui, &app);
+                bool sys_preferences_ok = mzt_ui_effective_is_dark(ui) &&
+                                          ui->system_reduced_motion && ui->system_reduced_transparency;
+
+                app = (ush_portal_appearance){.initial_read_done = true, .color_scheme = USH_COLOR_SCHEME_LIGHT};
+                mzt_ui_set_portal_appearance(ui, &app);
                 bool sys_back_ok = (ui->layout.theme == MZT_THEME_SYSTEM) &&
                                    !mzt_ui_effective_is_dark(ui) &&
                                    ui->theme != NULL && !ui->theme->is_dark &&
-                                   ui->theme->window_base == light_bg;
+                                   ui->theme->window_base == light_bg &&
+                                   !ui->system_reduced_motion && !ui->system_reduced_transparency;
 
                 char skin_names[8][64];
                 size_t skin_cnt = mzt_ui_list_skins(ui, skin_names, 8U);
                 bool skin_ok = (skin_cnt >= 1U && strcmp(skin_names[0], "classic") == 0);
                 mzt_ui_set_theme(ui, MZT_THEME_LIGHT);
-                if (!sys_light_ok || !sys_dark_ok || !sys_back_ok || !skin_ok) {
-                    fprintf(stderr, "smoke-layout: pin3 system theme/skin failed (light=%d dark=%d back=%d skin=%d cnt=%zu)\n",
-                            (int)sys_light_ok, (int)sys_dark_ok, (int)sys_back_ok, (int)skin_ok, skin_cnt);
+                if (!sys_light_ok || !sys_dark_ok || !sys_preferences_ok || !sys_back_ok || !skin_ok) {
+                    fprintf(stderr, "smoke-layout: pin3 system theme/skin failed (light=%d dark=%d prefs=%d back=%d skin=%d cnt=%zu)\n",
+                            (int)sys_light_ok, (int)sys_dark_ok, (int)sys_preferences_ok,
+                            (int)sys_back_ok, (int)skin_ok, skin_cnt);
                     return false;
                 }
             }
@@ -6539,16 +6537,6 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 }
 
 #if MUZAITEN_UMBER_DEV_TOOLS
-#if MUZAITEN_TEST_VENDORED_UMBER_HOST
-static void smoke_pin_late_draw(void *user, ush_host *host, const umber_frame *frame,
-                                uint64_t geometry_gen, ush_draw_outcome *out) {
-    (void)user;
-    ush_host_set_draw_exec_hook(host, NULL, NULL);
-    SDL_Delay(30);
-    ush_host_draw_frame_exec(host, frame, geometry_gen, out);
-}
-#endif
-
 static bool smoke_pin_click(mzt_ui *ui, const mzt_ipc_state *st, mzt_renderer *rnd,
                             mzt_studio_bridge *studio, umber_frame *uf,
                             int width, int height, gishur_box target, const char *note) {
@@ -6593,25 +6581,32 @@ static bool smoke_pin_click(mzt_ui *ui, const mzt_ipc_state *st, mzt_renderer *r
         umber_studio_pins_pending_shot(pins) >= 0) goto done;
 
     ush_host *host = mzt_renderer_host(rnd);
-    uint64_t presented_before = 0;
+    ush_host_stats before = {0};
     if (host != NULL) {
+        step = "transient skip";
         if (ush_host_wait_idle(host) != USH_OK) goto done;
-        ush_host_stats stats = {0};
-        ush_host_stats_get(host, &stats);
-        presented_before = stats.presented_frames;
-#if MUZAITEN_TEST_VENDORED_UMBER_HOST
-        /* Let the submitter return before the worker starts the annotated draw. */
-        if (mzt_renderer_is_vulkan_active(rnd)) {
-            ush_host_set_draw_exec_hook(host, smoke_pin_late_draw, NULL);
-        }
-#endif
+        (void)ush_host_take_redraw_needed(host);
+        ush_host_stats_get(host, &before);
+        ush_host_test_skip_next_frame(host);
+        if (!mzt_renderer_draw_for_geometry(rnd, uf, &geom, false, true) ||
+            ush_host_wait_idle(host) != USH_OK || !ush_host_take_redraw_needed(host)) goto done;
+        ush_host_stats skipped = {0};
+        ush_host_stats_get(host, &skipped);
+        if (skipped.presented_frames != before.presented_frames ||
+            skipped.transient_skips <= before.transient_skips ||
+            umber_studio_pins_open_index(pins) != 0 || !SDL_TextInputActive(win)) goto done;
+
+        step = "retry draw";
+        if (!mzt_renderer_begin_frame(rnd, &geom) ||
+            !mzt_ui_build_frame(ui, width, height, st, rnd, uf)) goto done;
+        mzt_studio_bridge_sync(studio, ui, rnd, width, height);
     }
     if (!mzt_renderer_draw_for_geometry(rnd, uf, &geom, false, true)) goto done;
     if (host != NULL) {
         if (ush_host_wait_idle(host) != USH_OK) goto done;
         ush_host_stats stats = {0};
         ush_host_stats_get(host, &stats);
-        if (stats.presented_frames <= presented_before) goto done;
+        if (stats.presented_frames <= before.presented_frames || ush_host_take_redraw_needed(host)) goto done;
     }
     umber_studio_pin_card_view card = {0};
     if (!umber_studio_pins_card_view(pins, &card) || !card.caret_visible) goto done;
@@ -7243,32 +7238,32 @@ bool mzt_ui_run_smoke_studio(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         return false;
     }
 
-#if MUZAITEN_TEST_VENDORED_UMBER_HOST
-    if (mzt_renderer_is_vulkan_active(rnd)) {
+    {
         ush_studio_window_config cfg = ush_studio_window_config_default();
         cfg.offscreen = true;
         cfg.width = 48;
         cfg.height = 48;
         cfg.vk_core = mzt_renderer_vk_core(rnd);
         cfg.vk_backend = mzt_renderer_vk_backend(rnd);
+        cfg.faces = mzt_renderer_faces(rnd, &cfg.face_count);
         ush_studio_window *pop = NULL;
         if (ush_studio_window_open(&cfg, &pop) != USH_OK) return false;
         ush_window_metrics metrics;
         umber_frame empty = {.clear = 0xff221100U};
-        ush_studio_window_set_wsi_direct_for_test(pop, true);
-        bool retry_ok = ush_studio_window_is_vulkan(pop) && ush_studio_window_begin_frame(pop, &metrics) &&
-                        metrics.pixel_w == cfg.width && ush_studio_window_present(pop, &empty) == USH_ERR_BUSY &&
+        ush_studio_window_test_skip_next_frame(pop);
+        bool retry_ok = ush_studio_window_is_vulkan(pop) == mzt_renderer_is_vulkan_active(rnd) &&
+                        ush_studio_window_begin_frame(pop, &metrics) && metrics.pixel_w == cfg.width &&
+                        ush_studio_window_present(pop, &empty) == USH_ERR_BUSY &&
+                        ush_studio_window_presented_frames(pop) == 0U &&
                         ush_studio_window_take_retry_needed(pop) && !ush_studio_window_take_retry_needed(pop);
-        ush_studio_window_set_wsi_direct_for_test(pop, false);
         retry_ok = retry_ok && ush_studio_window_present(pop, &empty) == USH_OK &&
                    ush_studio_window_presented_frames(pop) == 1U && !ush_studio_window_take_retry_needed(pop);
         ush_studio_window_close(pop);
         if (!retry_ok) {
-            fprintf(stderr, "smoke-studio: Vulkan pop-out retry did not recover\n");
+            fprintf(stderr, "smoke-studio: pop-out retry did not recover\n");
             return false;
         }
     }
-#endif
 
     mzt_ui_post_draw_scrub(ui);
 

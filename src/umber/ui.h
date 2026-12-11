@@ -9,6 +9,7 @@
 
 #include <SDL3/SDL.h>
 #include <gishur.h>
+#include <umber-shell/plat.h>
 #include <umber.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -87,6 +88,7 @@ const char *mzt_ui_get_layout_path(const mzt_ui *ui);
 void mzt_ui_set_theme(mzt_ui *ui, mzt_theme_id theme);
 mzt_theme_id mzt_ui_get_theme(const mzt_ui *ui);
 void mzt_ui_set_system_dark(mzt_ui *ui, bool is_dark);
+void mzt_ui_set_portal_appearance(mzt_ui *ui, const ush_portal_appearance *appearance);
 bool mzt_ui_effective_is_dark(const mzt_ui *ui);
 uint32_t mzt_ui_get_theme_color(const mzt_ui *ui, mzt_theme_color_slot slot);
 uint32_t mzt_ui_get_base_theme_color(const mzt_ui *ui, mzt_theme_color_slot slot);

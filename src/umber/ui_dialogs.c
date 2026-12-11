@@ -532,6 +532,7 @@ bool mzt_dialogs_secret_is_zeroed(const mzt_ui *ui) {
 
 void mzt_dialogs_destroy(mzt_ui *ui) {
     if (ui == NULL) return;
+    mzt_smooth_deinit(&ui->dlg.smooth);
     mzt_dialogs_scrub_secret(ui);
     p6_password_deinit(&ui->dlg.scrob_token_pw);
     for (int i = 0; i < 3; ++i) p6_text_input_destroy(&ui->dlg.inputs[i]);
@@ -3494,7 +3495,6 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
         return;
     }
     memset(&d->combo, 0, sizeof(d->combo));
-    mzt_smooth_init(&d->combo.smooth);
     d->combo.combo_id = h->index;
     d->combo.action_id = h->action_id;
     d->combo.action_aux = h->aux;
@@ -4795,7 +4795,7 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
     /* Open combo popover intercepts ALL clicks while open */
     if (d->combo.open) {
         if (d->combo.max_scroll > 0.5 &&
-            mzt_overlay_sb_mouse_down(&d->combo.sb, &d->combo.smooth, &d->combo.scroll_y, mx, my)) {
+            mzt_overlay_sb_mouse_down(&d->combo.sb, NULL, &d->combo.scroll_y, mx, my)) {
             return true;
         }
         if (mzt_point_in_box(mx, my, &d->combo.rect)) {
@@ -4882,12 +4882,12 @@ bool mzt_dialogs_handle_mouse_move(mzt_ui *ui, float mx, float my, bool lmb_held
                 d->combo.sb.dragging = false;
                 d->combo.sb.hovered = false;
             } else {
-                (void)mzt_overlay_sb_mouse_move(&d->combo.sb, &d->combo.smooth, &d->combo.scroll_y, mx, my, true, &c_redraw);
+                (void)mzt_overlay_sb_mouse_move(&d->combo.sb, NULL, &d->combo.scroll_y, mx, my, true, &c_redraw);
                 return true;
             }
         }
         if (d->combo.max_scroll > 0.5) {
-            (void)mzt_overlay_sb_mouse_move(&d->combo.sb, &d->combo.smooth, &d->combo.scroll_y, mx, my, false, &c_redraw);
+            (void)mzt_overlay_sb_mouse_move(&d->combo.sb, NULL, &d->combo.scroll_y, mx, my, false, &c_redraw);
         }
         if (mzt_point_in_box(mx, my, &d->combo.rect)) {
             float top_y = d->combo.rect.y + 4.0f;

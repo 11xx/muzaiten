@@ -70,7 +70,6 @@ typedef struct mzt_dlg_combo_popup {
     double scroll_y;
     double max_scroll;
     mzt_overlay_scrollbar sb;
-    mzt_smooth_scroller smooth;
     bool needs_initial_scroll;
     char labels[MZT_DLG_COMBO_MAX][160];
     int values[MZT_DLG_COMBO_MAX];

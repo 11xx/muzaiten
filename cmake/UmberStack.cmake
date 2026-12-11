@@ -283,6 +283,11 @@ else()
         "${_ush_dir}/src/controls/ush_selection.c"
         "${_ush_dir}/src/controls/ush_table_columns.c"
         "${_ush_dir}/src/controls/ush_forms.c"
+        "${_ush_dir}/src/controls/ush_marquee.c"
+        "${_ush_dir}/src/controls/ush_overlay.c"
+        "${_ush_dir}/src/controls/ush_tooltip.c"
+        "${_ush_dir}/src/controls/ush_toast.c"
+        "${_ush_dir}/src/controls/ush_focus.c"
     )
     muzaiten_configure_vendored_c_target(muzaiten_vendored_ush_controls)
     target_include_directories(muzaiten_vendored_ush_controls
@@ -315,6 +320,7 @@ else()
     )
     target_link_libraries(muzaiten_vendored_ush_plat PUBLIC
         muzaiten_vendored_umber
+        PkgConfig::FREETYPE2
         m
         pthread
         ${CMAKE_DL_LIBS}
