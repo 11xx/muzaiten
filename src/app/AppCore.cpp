@@ -1987,6 +1987,8 @@ QString AppCore::scrobbleApplicationSetting(const QString &key) const
 
 QPair<QString, QString> AppCore::resolvedLastFmCredentials() const
 {
+    if (qgetenv("MUZAITEN_TEST_DISABLE_LASTFM_CREDENTIALS") == "1") return {};
+
     QString key = scrobbleApplicationSetting(QStringLiteral("lastfm.apiKey")).trimmed();
     if (key.isEmpty()) key = QString::fromLocal8Bit(qgetenv("LASTFM_API_KEY")).trimmed();
     if (key.isEmpty()) key = QString::fromStdString(LastFmCredentials::defaultApiKey()).trimmed();

@@ -288,6 +288,26 @@ bool writeSelectedCoreFixture(const AppPaths::Profile &profile,
         && writePrivate(QDir(profile.data).filePath(QStringLiteral("generations/selected.cbor")), Value{std::move(selected)});
 }
 
+bool waitForExtensionCatalogueReady(JsonIpcClient &client, const QString &extensionId)
+{
+    return QTest::qWaitFor([&] {
+        const QJsonObject status = client.request(QStringLiteral("extensions-status"),
+                                                  {{QStringLiteral("id"), extensionId}});
+        const QJsonArray extensions = status.value(QStringLiteral("extensions")).toArray();
+        if (extensions.isEmpty()) return false;
+        const QJsonArray readiness = extensions.first().toObject().value(QStringLiteral("readiness")).toArray();
+        for (const QJsonValue &value : readiness) {
+            const QJsonObject row = value.toObject();
+            if (row.value(QStringLiteral("capability")).toString() == QLatin1String("catalogue")
+                && row.value(QStringLiteral("state")).toString() == QLatin1String("ready")
+                && !row.value(QStringLiteral("connection")).toString().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }, 10000);
+}
+
 struct RuntimeFixture {
     QTemporaryDir tempDir;
     // Keep the socket path short even when the synthetic profile lives under a long TMPDIR.
@@ -737,7 +757,7 @@ struct RuntimeFixture {
         const QStringList keys = env.keys();
         for (const QString &k : keys) {
             if (k.startsWith(QLatin1String("MUZAITEN_")) || k.startsWith(QLatin1String("XDG_"))
-                || k == QLatin1String("HOME")) {
+                || k.startsWith(QLatin1String("LASTFM_")) || k == QLatin1String("HOME")) {
                 env.remove(k);
             }
         }
@@ -755,6 +775,7 @@ struct RuntimeFixture {
         }
         env.insert(QStringLiteral("MUZAITEN_DEMO_SILENT_AUDIO"), QStringLiteral("1"));
         env.insert(QStringLiteral("MUZAITEN_AUDIO_SINK"), QStringLiteral("fakesink"));
+        env.insert(QStringLiteral("MUZAITEN_TEST_DISABLE_LASTFM_CREDENTIALS"), QStringLiteral("1"));
         env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
         env.insert(QStringLiteral("GIO_USE_VFS"), QStringLiteral("local"));
 
@@ -4134,13 +4155,8 @@ for line in sys.stdin:
         {QStringLiteral("id"), extId},
     }).value(QStringLiteral("ok")).toBool(), "extensions-connect failed");
 
-    QVERIFY2(QTest::qWaitFor([&] {
-        const QJsonObject st = admin.request(QStringLiteral("extensions-status"), {{QStringLiteral("id"), extId}});
-        const QJsonArray exts = st.value(QStringLiteral("extensions")).toArray();
-        if (exts.isEmpty()) return false;
-        const QJsonObject e = exts.first().toObject();
-        return e.value(QStringLiteral("state")).toString() == QLatin1String("ready");
-    }, 10000), "Fixture artwork extension did not reach ready state");
+    QVERIFY2(waitForExtensionCatalogueReady(admin, extId),
+             "Fixture artwork catalogue did not become ready for its connection");
 
     const QJsonObject openRep = admin.request(QStringLiteral("extension-catalogue-open"), {
         {QStringLiteral("extension_id"), extId},
@@ -4505,11 +4521,8 @@ for line in sys.stdin:
                  .value(QStringLiteral("ok")).toBool(), "extensions-enable failed");
     QVERIFY2(admin.request(QStringLiteral("extensions-connect"), {{QStringLiteral("id"), extId}})
                  .value(QStringLiteral("ok")).toBool(), "extensions-connect failed");
-    QVERIFY2(QTest::qWaitFor([&] {
-        const QJsonObject st = admin.request(QStringLiteral("extensions-status"), {{QStringLiteral("id"), extId}});
-        const QJsonArray exts = st.value(QStringLiteral("extensions")).toArray();
-        return !exts.isEmpty() && exts.first().toObject().value(QStringLiteral("state")).toString() == QLatin1String("ready");
-    }, 10000), "Fixture detail-page extension did not reach ready state");
+    QVERIFY2(waitForExtensionCatalogueReady(admin, extId),
+             "Fixture detail-page catalogue did not become ready for its connection");
 
     const QJsonObject openRep = admin.request(QStringLiteral("extension-catalogue-open"), {
         {QStringLiteral("extension_id"), extId},
@@ -5106,11 +5119,8 @@ for line in sys.stdin:
                 .value(QStringLiteral("ok")).toBool());
     QVERIFY(admin.request(QStringLiteral("extensions-connect"), {{QStringLiteral("id"), acctExtId}})
                 .value(QStringLiteral("ok")).toBool());
-    QVERIFY2(QTest::qWaitFor([&] {
-        const QJsonObject st = admin.request(QStringLiteral("extensions-status"), {{QStringLiteral("id"), acctExtId}});
-        const QJsonArray exts = st.value(QStringLiteral("extensions")).toArray();
-        return !exts.isEmpty() && exts.first().toObject().value(QStringLiteral("state")).toString() == QLatin1String("ready");
-    }, 10000), "Fixture core-rate extension did not reach ready state");
+    QVERIFY2(waitForExtensionCatalogueReady(admin, acctExtId),
+             "Fixture core-rate catalogue did not become ready for its connection");
 
     const QJsonObject openRep = admin.request(QStringLiteral("extension-catalogue-open"), {
         {QStringLiteral("extension_id"), acctExtId},
