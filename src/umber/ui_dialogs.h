@@ -69,6 +69,7 @@ typedef struct mzt_dlg_combo_popup {
     int count;
     double scroll_y;
     double max_scroll;
+    mzt_smooth_scroller smooth;
     mzt_overlay_scrollbar sb;
     bool needs_initial_scroll;
     char labels[MZT_DLG_COMBO_MAX][160];
@@ -266,7 +267,8 @@ void mzt_dialogs_blur_inputs(mzt_ui *ui);
 bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ipc, SDL_Window *win);
 bool mzt_dialogs_handle_mouse_move(mzt_ui *ui, float mx, float my, bool lmb_held);
 bool mzt_dialogs_handle_mouse_up(mzt_ui *ui);
-bool mzt_dialogs_handle_wheel(mzt_ui *ui, float mx, float my, float wheel_y, bool is_precise);
+bool mzt_dialogs_handle_wheel(mzt_ui *ui, float mx, float my, double delta_px,
+                              bool immediate, double now_ms);
 bool mzt_dialogs_handle_text_input(mzt_ui *ui, const char *utf8, size_t len);
 bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc *ipc, SDL_Window *win);
 

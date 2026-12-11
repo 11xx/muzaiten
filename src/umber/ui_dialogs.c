@@ -500,6 +500,7 @@ void mzt_dialogs_init(mzt_ui *ui) {
         d->ti_field_size[i] = 0;
     }
     mzt_smooth_init(&d->smooth);
+    mzt_smooth_init(&d->combo.smooth);
     for (int i = 0; i < 3; ++i) p6_text_input_init(&d->inputs[i]);
     (void)p6_password_init(&d->scrob_token_pw, ID_DLG_ITEM_BASE + 900U,
                            "API Token / Secret", 18U,
@@ -533,6 +534,7 @@ bool mzt_dialogs_secret_is_zeroed(const mzt_ui *ui) {
 void mzt_dialogs_destroy(mzt_ui *ui) {
     if (ui == NULL) return;
     mzt_smooth_deinit(&ui->dlg.smooth);
+    mzt_smooth_deinit(&ui->dlg.combo.smooth);
     mzt_dialogs_scrub_secret(ui);
     p6_password_deinit(&ui->dlg.scrob_token_pw);
     for (int i = 0; i < 3; ++i) p6_text_input_destroy(&ui->dlg.inputs[i]);
@@ -637,6 +639,7 @@ void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     ui->dlg.props_ipc = NULL;
     ui->dlg.props_path[0] = '\0';
     ui->dlg.active = MZT_DLG_NONE;
+    mzt_smooth_cancel(&ui->dlg.combo.smooth);
     ui->dlg.combo.open = false;
     ui->dlg.pb_info_tooltip_open = false;
     ui->dlg.rebinding_idx = -1;
@@ -756,6 +759,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
 
     mzt_dialog_state *d = &ui->dlg;
     d->active = id;
+    mzt_smooth_cancel(&d->combo.smooth);
     d->combo.open = false;
     d->pb_info_tooltip_open = false;
     d->scroll_y = 0.0;
@@ -951,9 +955,23 @@ void mzt_dialogs_open_scrobble_creds(mzt_ui *ui, const mzt_scrobbler_dest *edit_
     }
 }
 
+static void dlg_combo_track_pointer(mzt_dlg_combo_popup *combo, float mx, float my) {
+    if (!mzt_point_in_box(mx, my, &combo->rect)) return;
+    float y = my - combo->rect.y - 4.0f;
+    if (y < 0.0f || y >= combo->rect.height - 8.0f) return;
+    int row = (int)floor((y + combo->scroll_y) / 26.0);
+    if (row >= 0 && row < combo->count) combo->hover_idx = row;
+}
+
 bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return false;
-    return mzt_smooth_tick(&ui->dlg.smooth, &ui->dlg.scroll_y, ui->dlg.max_scroll, now_ms);
+    mzt_dialog_state *d = &ui->dlg;
+    if (d->combo.open) {
+        if (!mzt_smooth_tick(&d->combo.smooth, &d->combo.scroll_y, d->combo.max_scroll, now_ms)) return false;
+        dlg_combo_track_pointer(&d->combo, ui->mouse_x, ui->mouse_y);
+        return true;
+    }
+    return mzt_smooth_tick(&d->smooth, &d->scroll_y, d->max_scroll, now_ms);
 }
 
 p6_text_input *mzt_dialogs_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_box *out_text_box) {
@@ -1140,6 +1158,7 @@ static void dlg_emit_wrapped_2lines(mzt_ui *ui, uint32_t elem, float x, float y,
 
 static void dlg_combo_ensure_visible(mzt_dlg_combo_popup *c, int idx) {
     if (c == NULL || c->count <= 0) return;
+    mzt_smooth_cancel(&c->smooth);
     if (idx < 0) idx = 0;
     if (idx >= c->count) idx = c->count - 1;
     double inner_h = (double)c->rect.height - 8.0;
@@ -1219,6 +1238,7 @@ static void dlg_emit_combo_popup(mzt_ui *ui, float vw, float vh) {
     if (inner_h < row_h) inner_h = row_h;
     double max_sc = (double)content_h > (double)inner_h + 0.5 ? ((double)content_h - (double)inner_h) : 0.0;
     d->combo.rect = (gishur_box){px, py, pop_w, pop_h, gishur_attach_idx_invalid(), 0U};
+    if (max_sc != d->combo.max_scroll) mzt_smooth_cancel(&d->combo.smooth);
     d->combo.max_scroll = max_sc;
 
     if (d->combo.needs_initial_scroll) {
@@ -3500,10 +3520,13 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
 static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state *st) {
     mzt_dialog_state *d = &ui->dlg;
     if (d->combo.open && d->combo.combo_id == h->index) {
+        mzt_smooth_cancel(&d->combo.smooth);
         d->combo.open = false;
         return;
     }
-    memset(&d->combo, 0, sizeof(d->combo));
+    mzt_smooth_cancel(&d->smooth);
+    mzt_smooth_cancel(&d->combo.smooth);
+    d->combo = (mzt_dlg_combo_popup){.smooth = d->combo.smooth};
     d->combo.combo_id = h->index;
     d->combo.action_id = h->action_id;
     d->combo.action_aux = h->aux;
@@ -4781,7 +4804,7 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
     /* Open combo popover intercepts ALL clicks while open */
     if (d->combo.open) {
         if (d->combo.max_scroll > 0.5 &&
-            mzt_overlay_sb_mouse_down(&d->combo.sb, NULL, &d->combo.scroll_y, mx, my)) {
+            mzt_overlay_sb_mouse_down(&d->combo.sb, &d->combo.smooth, &d->combo.scroll_y, mx, my)) {
             return true;
         }
         if (mzt_point_in_box(mx, my, &d->combo.rect)) {
@@ -4797,6 +4820,7 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
                         .index = d->combo.values[row],
                         .aux = d->combo.action_aux,
                     };
+                    mzt_smooth_cancel(&d->combo.smooth);
                     d->combo.open = false;
                     d->combo.sb.dragging = false;
                     (void)dlg_execute_action(ui, &pick, mx, ipc, win);
@@ -4805,6 +4829,7 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
             }
             return true;
         }
+        mzt_smooth_cancel(&d->combo.smooth);
         d->combo.open = false;
         d->combo.sb.dragging = false;
         return true;
@@ -4868,12 +4893,12 @@ bool mzt_dialogs_handle_mouse_move(mzt_ui *ui, float mx, float my, bool lmb_held
                 d->combo.sb.dragging = false;
                 d->combo.sb.hovered = false;
             } else {
-                (void)mzt_overlay_sb_mouse_move(&d->combo.sb, NULL, &d->combo.scroll_y, mx, my, true, &c_redraw);
+                (void)mzt_overlay_sb_mouse_move(&d->combo.sb, &d->combo.smooth, &d->combo.scroll_y, mx, my, true, &c_redraw);
                 return true;
             }
         }
         if (d->combo.max_scroll > 0.5) {
-            (void)mzt_overlay_sb_mouse_move(&d->combo.sb, NULL, &d->combo.scroll_y, mx, my, false, &c_redraw);
+            (void)mzt_overlay_sb_mouse_move(&d->combo.sb, &d->combo.smooth, &d->combo.scroll_y, mx, my, false, &c_redraw);
         }
         if (mzt_point_in_box(mx, my, &d->combo.rect)) {
             float top_y = d->combo.rect.y + 4.0f;
@@ -4923,28 +4948,21 @@ bool mzt_dialogs_handle_mouse_up(mzt_ui *ui) {
     return handled;
 }
 
-bool mzt_dialogs_handle_wheel(mzt_ui *ui, float mx, float my, float wheel_y, bool is_precise) {
+bool mzt_dialogs_handle_wheel(mzt_ui *ui, float mx, float my, double delta_px,
+                              bool immediate, double now_ms) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return false;
     mzt_dialog_state *d = &ui->dlg;
     if (d->combo.open) {
-        if (mzt_point_in_box(mx, my, &d->combo.rect) && d->combo.max_scroll > 0.5) {
-            double step_px = is_precise ? (-(double)wheel_y * 32.0) : (-(double)wheel_y * MZT_SCROLL_WHEEL_STEP_PX);
-            d->combo.scroll_y += step_px;
-            if (d->combo.scroll_y < 0.0) d->combo.scroll_y = 0.0;
-            if (d->combo.scroll_y > d->combo.max_scroll) d->combo.scroll_y = d->combo.max_scroll;
-            float top_y = d->combo.rect.y + 4.0f;
-            float bot_y = d->combo.rect.y + d->combo.rect.height - 4.0f;
-            if (my >= top_y && my < bot_y) {
-                int row = (int)floorf((my - top_y + (float)d->combo.scroll_y) / 26.0f);
-                if (row >= 0 && row < d->combo.count) d->combo.hover_idx = row;
-            }
+        if (mzt_point_in_box(mx, my, &d->combo.rect) && !d->combo.sb.dragging) {
+            (void)mzt_smooth_apply_wheel(&d->combo.smooth, &d->combo.scroll_y,
+                                         delta_px, immediate, d->combo.max_scroll, now_ms);
+            dlg_combo_track_pointer(&d->combo, mx, my);
         }
         return true;
     }
-    if (!mzt_point_in_box(mx, my, &d->card_rect)) return true;
-    if (d->max_scroll <= 0.5) return true;
-    double step_px = is_precise ? (-(double)wheel_y * 32.0) : (-(double)wheel_y * MZT_SCROLL_WHEEL_STEP_PX);
-    (void)mzt_smooth_apply_wheel(&d->smooth, &d->scroll_y, step_px, is_precise, d->max_scroll, dlg_now_ms());
+    if (mzt_point_in_box(mx, my, &d->card_rect) && !d->sb.dragging) {
+        (void)mzt_smooth_apply_wheel(&d->smooth, &d->scroll_y, delta_px, immediate, d->max_scroll, now_ms);
+    }
     return true;
 }
 
@@ -4985,6 +5003,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
     /* Combo popover keyboard navigation */
     if (d->combo.open) {
         if (key == SDLK_ESCAPE) {
+            mzt_smooth_cancel(&d->combo.smooth);
             d->combo.open = false;
             d->combo.sb.dragging = false;
             return true;
@@ -5028,6 +5047,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
                 .index = d->combo.values[d->combo.hover_idx],
                 .aux = d->combo.action_aux,
             };
+            mzt_smooth_cancel(&d->combo.smooth);
             d->combo.open = false;
             d->combo.sb.dragging = false;
             (void)dlg_execute_action(ui, &pick, 0.0f, ipc, win);

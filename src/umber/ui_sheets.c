@@ -1060,6 +1060,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             uint16_t lbclip = mzt_push_clip(ui, &list_body);
 
             if (ext_n == 0U) {
+                mzt_smooth_cancel(&ui->ext_mgr_list_smooth);
                 ui->ext_mgr_list_max_scroll = 0.0;
                 ui->ext_mgr_list_scroll_y = 0.0;
                 if (!two_col_mgr && list_body.height >= 50.0f) {
@@ -1148,6 +1149,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             uint16_t dclip = mzt_push_clip(ui, &b);
 
             if (ext_n == 0U) {
+                mzt_smooth_cancel(&ui->ext_mgr_detail_smooth);
                 ui->ext_mgr_detail_max_scroll = 0.0;
                 ui->ext_mgr_detail_scroll_y = 0.0;
                 float cy = b.y + floorf(b.height * 0.34f);

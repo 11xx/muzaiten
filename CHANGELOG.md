@@ -8,6 +8,12 @@
   drag-to-reorder with edge scrolling, keyboard navigation and removal,
   and track Properties.
 
+### Changed
+
+- Umber uses a smooth 144 px wheel step across scrollable views, dialogs,
+  pickers, menus, and horizontal Extensions shelves. Precision trackpad
+  scrolling and system reduced-motion behavior apply across these surfaces.
+
 ### Reliability
 
 - Umber loads listening history when its workspace or popover opens. Destination

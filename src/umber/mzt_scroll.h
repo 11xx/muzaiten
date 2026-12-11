@@ -4,8 +4,6 @@
 #include <stdbool.h>
 #include <umber-shell/controls.h>
 
-#define MZT_SCROLL_WHEEL_STEP_PX    USH_SCROLL_WHEEL_STEP_PX
-
 /* Exact Qt OverlayScrollBar geometry constants. */
 #define MZT_OVERLAY_SB_HANDLE_W     USH_OVERLAY_SB_HANDLE_W
 #define MZT_OVERLAY_SB_IDLE_W       USH_OVERLAY_SB_IDLE_W
@@ -27,6 +25,8 @@ typedef struct mzt_overlay_scrollbar {
     double last_max_scroll;
     double last_page_h;
 } mzt_overlay_scrollbar;
+
+double mzt_wheel_delta_px(float wheel, bool is_precise);
 
 void mzt_smooth_init(mzt_smooth_scroller *sc);
 void mzt_smooth_deinit(mzt_smooth_scroller *sc);

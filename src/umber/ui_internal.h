@@ -230,6 +230,35 @@ typedef struct mzt_ext_vis_art {
     bool is_detail;
 } mzt_ext_vis_art;
 
+typedef enum mzt_popup_scroll_id {
+    MZT_POPUP_SCROLL_CONTEXT,
+    MZT_POPUP_SCROLL_HISTORY_DEST,
+    MZT_POPUP_SCROLL_MENU,
+    MZT_POPUP_SCROLL_COMPACT_MENU,
+    MZT_POPUP_SCROLL_EXTENSIONS,
+    MZT_POPUP_SCROLL_EXT_ACCOUNT,
+    MZT_POPUP_SCROLL_EXT_DEST,
+    MZT_POPUP_SCROLL_GROUP_BY,
+    MZT_POPUP_SCROLL_ALBUM_SORT,
+    MZT_POPUP_SCROLL_TRACK_COLUMNS,
+    MZT_POPUP_SCROLL_MODAL_LIST,
+    MZT_POPUP_SCROLL_COUNT
+} mzt_popup_scroll_id;
+
+typedef struct mzt_popup_scroll {
+    mzt_smooth_scroller smooth;
+    double y;
+    double max;
+    int owner;
+} mzt_popup_scroll;
+
+typedef struct mzt_ext_carousel_scroll {
+    double x;
+    double max;
+    mzt_overlay_scrollbar sb;
+    mzt_smooth_scroller smooth;
+} mzt_ext_carousel_scroll;
+
 typedef struct mzt_ext_carousel_zone {
     int sec_idx;
     gishur_box rect;
@@ -1215,12 +1244,17 @@ struct mzt_ui {
     char (*modal_add_pl_paths)[512];
     int modal_add_pl_path_count;
     int modal_add_pl_path_cap;
+    mzt_smooth_scroller add_pl_smooth;
+    mzt_popup_scroll popup_scroll[MZT_POPUP_SCROLL_COUNT];
+    mzt_popup_rect popup_modal_scroll_rect;
     double add_pl_scroll_y;
     double add_pl_max_scroll;
     mzt_overlay_scrollbar add_pl_sb;
+    mzt_smooth_scroller diff_modal_smooth;
     double diff_modal_scroll_y;
     double diff_modal_max_scroll;
     mzt_overlay_scrollbar diff_modal_sb;
+    mzt_smooth_scroller files_root_smooth;
     double files_root_scroll_y;
     double files_root_max_scroll;
     mzt_popup_rect popup_menu_rect;
@@ -1378,9 +1412,7 @@ struct mzt_ui {
     char ext_active_dest[65];
     bool *ext_sec_collapsed;
     int ext_sec_collapsed_cap;
-    double *ext_sec_scroll_x;
-    double *ext_sec_max_scroll_x;
-    mzt_overlay_scrollbar *ext_sec_sb;
+    mzt_ext_carousel_scroll *ext_sec_scroll;
     int ext_sec_scroll_cap;
     mzt_ext_carousel_zone *ext_carousels;
     int ext_carousel_count;
@@ -1943,6 +1975,10 @@ void mzt_emit_overlay_scrollbar_h_ex(mzt_ui *ui, mzt_overlay_scrollbar *sb,
                                      const gishur_box *vp, double scroll_x,
                                      double max_scroll, double page_w,
                                      uint32_t elem_id, uint16_t clip_idx, bool allow_hover);
+void mzt_popup_scroll_reset(mzt_ui *ui, mzt_popup_scroll_id id);
+const mzt_popup_rect *mzt_popup_scroll_viewport(const mzt_ui *ui, mzt_popup_scroll_id id);
+void mzt_ext_carousel_scroll_by(mzt_ui *ui, int sec_idx, double delta_px, bool immediate, double now_ms);
+void mzt_ext_cancel_carousel_scrolls(mzt_ui *ui);
 void mzt_ext_carousels_clear(mzt_ui *ui);
 bool mzt_ext_carousels_push(mzt_ui *ui, int sec_idx, const gishur_box *rect);
 int mzt_ext_carousel_at(const mzt_ui *ui, float mx, float my);

@@ -1706,9 +1706,139 @@ done:
     return ok;
 }
 
+static void smoke_drain_scroll(mzt_ui *ui, double now_ms) {
+    for (int i = 1; i <= 30; ++i) (void)mzt_ui_tick(ui, now_ms + (double)i * 16.0);
+}
+
+static bool smoke_scroll_curve(mzt_ui *ui, const double *position, double now_ms, double target) {
+    double nudge = *position;
+    if (!mzt_ui_is_animating(ui) || !(nudge > 0.0 && nudge < target)) return false;
+    (void)mzt_ui_tick(ui, now_ms + 20.0);
+    double first = *position;
+    (void)mzt_ui_tick(ui, now_ms + 40.0);
+    double second = *position;
+    smoke_drain_scroll(ui, now_ms + 40.0);
+    return first > nudge && second > first && second < target &&
+           first - nudge > second - first && *position == target && !mzt_ui_is_animating(ui);
+}
+
+static bool smoke_wheel_surfaces(mzt_renderer *rnd, mzt_ipc *ipc) {
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    if (ui == NULL) return false;
+    const gishur_box box = {10.0f, 10.0f, 220.0f, 200.0f, gishur_attach_idx_invalid(), 0U};
+    const mzt_popup_rect rect = {10.0f, 10.0f, 220.0f, 200.0f, true};
+    const char *const names[] = {"Properties", "Add to Playlist", "Queue Diff", "dialog combo", "carousel"};
+    SDL_Keymod previous_mod = SDL_GetModState();
+    SDL_SetModState(SDL_KMOD_NONE);
+    bool ok = true;
+    for (size_t i = 0U; i < sizeof(names) / sizeof(names[0]); ++i) {
+        mzt_close_all_popups(ui);
+        mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+        double *position;
+        double *limit;
+        if (i == 0U || i == 3U) {
+            mzt_dialogs_open(ui, MZT_DLG_TRACK_PROPERTIES, NULL, NULL);
+            ui->dlg.card_rect = box;
+            if (i == 3U) {
+                ui->dlg.combo.open = true;
+                ui->dlg.combo.rect = box;
+                position = &ui->dlg.combo.scroll_y;
+                limit = &ui->dlg.combo.max_scroll;
+            } else {
+                position = &ui->dlg.scroll_y;
+                limit = &ui->dlg.max_scroll;
+            }
+        } else if (i == 1U) {
+            ui->active_modal = MZT_MODAL_ADD_TO_PLAYLIST;
+            ui->popup_add_pl_list_rect = rect;
+            position = &ui->add_pl_scroll_y;
+            limit = &ui->add_pl_max_scroll;
+        } else if (i == 2U) {
+            ui->active_modal = MZT_MODAL_QUEUE_DIFF;
+            ui->popup_diff_list_rect = rect;
+            position = &ui->diff_modal_scroll_y;
+            limit = &ui->diff_modal_max_scroll;
+        } else {
+            mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+            mzt_ext_sec_set_scroll_x(ui, 0, 0.0, 600.0);
+            if (ui->ext_sec_scroll == NULL || !mzt_ext_carousels_push(ui, 0, &box)) {
+                ok = false;
+                break;
+            }
+            position = &ui->ext_sec_scroll[0].x;
+            limit = &ui->ext_sec_scroll[0].max;
+        }
+        *position = 0.0;
+        *limit = 600.0;
+        bool horizontal = i == 4U;
+        send_wheel_ev(ui, ipc, 30.0f, 30.0f, horizontal ? 1.0f : 0.0f, horizontal ? 0.0f : -1.0f);
+        bool one_notch = smoke_scroll_curve(ui, position, mzt_now_ms(), 144.0);
+        *position = 0.0;
+        *limit = 73.0;
+        send_wheel_ev(ui, ipc, 30.0f, 30.0f, horizontal ? 1.0f : 0.0f, horizontal ? 0.0f : -1.0f);
+        bool upper_bound = smoke_scroll_curve(ui, position, mzt_now_ms(), 73.0);
+        send_wheel_ev(ui, ipc, 30.0f, 30.0f, horizontal ? -1.0f : 0.0f, horizontal ? 0.0f : 1.0f);
+        smoke_drain_scroll(ui, mzt_now_ms());
+        bool lower_bound = *position == 0.0 && !mzt_ui_is_animating(ui);
+
+        *limit = 600.0;
+        send_wheel_ev(ui, ipc, 30.0f, 30.0f, horizontal ? 1.0f : 0.0f, horizontal ? 0.0f : -1.0f);
+        double before_precise = *position;
+        send_wheel_ev(ui, ipc, 30.0f, 30.0f, horizontal ? 0.5f : 0.0f, horizontal ? 0.0f : -0.5f);
+        bool precise = fabs(*position - before_precise - 16.0) < 1e-6 && !mzt_ui_is_animating(ui);
+
+        send_wheel_ev(ui, ipc, 30.0f, 30.0f, horizontal ? 1.0f : 0.0f, horizontal ? 0.0f : -1.0f);
+        ush_portal_appearance appearance = {
+            .initial_read_done = true, .has_reduced_motion = true, .reduced_motion = true,
+        };
+        mzt_ui_set_portal_appearance(ui, &appearance);
+        bool stopped = !mzt_ui_is_animating(ui);
+        *position = 0.0;
+        send_wheel_ev(ui, ipc, 30.0f, 30.0f, horizontal ? 1.0f : 0.0f, horizontal ? 0.0f : -1.0f);
+        bool reduced = *position == 144.0 && !mzt_ui_is_animating(ui);
+        appearance.reduced_motion = false;
+        mzt_ui_set_portal_appearance(ui, &appearance);
+        send_wheel_ev(ui, ipc, 30.0f, 30.0f, horizontal ? 1.0f : 0.0f, horizontal ? 0.0f : -1.0f);
+        bool active_before_close = mzt_ui_is_animating(ui);
+        if (horizontal) mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+        else mzt_close_all_popups(ui);
+        bool cancelled = active_before_close && !mzt_ui_is_animating(ui);
+        if (!one_notch || !upper_bound || !lower_bound || !precise || !stopped || !reduced || !cancelled) {
+            fprintf(stderr, "smoke-layout: wheel %s failed (144=%d upper=%d lower=%d precise=%d stop=%d reduced=%d close=%d)\n",
+                    names[i], one_notch, upper_bound, lower_bound, precise, stopped, reduced, cancelled);
+            ok = false;
+        }
+    }
+    mzt_ctx_menu_begin(ui, 100.0f, 150.0f);
+    for (int i = 0; i < 32; ++i) mzt_ctx_menu_add_item(ui, "Menu action", NULL, 0, i, NULL);
+    umber_frame frame = {0};
+    if (mzt_ui_build_frame(ui, 640, 360, mzt_ipc_get_state(ipc), rnd, &frame)) {
+        const mzt_popup_rect *menu_rect = &ui->ctx_menu.rect;
+        const mzt_popup_scroll *scroll = &ui->popup_scroll[MZT_POPUP_SCROLL_CONTEXT];
+        send_wheel_ev(ui, ipc, menu_rect->x + 10.0f, menu_rect->y + 30.0f, 0.0f, -1.0f);
+        bool scrolls = smoke_scroll_curve(ui, &scroll->y, mzt_now_ms(), 144.0);
+        bool hits_scrolled_row = ui->ctx_menu.hover_idx == 7;
+        ui->ctx_menu.hover_idx = -1;
+        send_key_ev(ui, ipc, SDLK_UP, SDL_KMOD_NONE);
+        bool keyboard_visible = ui->ctx_menu.hover_idx == 31 && scroll->y >= scroll->max - 4.0;
+        if (!scrolls || !hits_scrolled_row || !keyboard_visible) {
+            fprintf(stderr, "smoke-layout: overflowing context menu failed (glide=%d hit=%d key=%d)\n",
+                    scrolls, hits_scrolled_row, keyboard_visible);
+            ok = false;
+        }
+    } else {
+        ok = false;
+    }
+    SDL_SetModState(previous_mod);
+    mzt_ui_destroy(ui);
+    if (ok) printf("smoke-layout: wheel surfaces 6/6, 144 px glide, clamps, precision and reduced motion OK\n");
+    return ok;
+}
+
 bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                              int width, int height, const char *layout_roundtrip_path) {
     if (ui == NULL || ipc == NULL || rnd == NULL) return false;
+    if (!smoke_wheel_surfaces(rnd, ipc)) return false;
     if (!smoke_ipc_instance_ids()) {
         fprintf(stderr, "smoke-layout: IPC instance identity or command sequence failed\n");
         return false;
@@ -2118,13 +2248,13 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     mzt_smooth_scroller sm_test;
     mzt_smooth_init(&sm_test);
     double sc_pos = 0.0;
-    (void)mzt_smooth_apply_wheel(&sm_test, &sc_pos, MZT_SCROLL_WHEEL_STEP_PX, false, 1000.0, 1000.0);
+    (void)mzt_smooth_apply_wheel(&sm_test, &sc_pos, USH_SCROLL_CALM_WHEEL_STEP_PX, false, 1000.0, 1000.0);
     for (int f = 1; f <= 30; ++f) {
         (void)mzt_smooth_tick(&sm_test, &sc_pos, 1000.0, 1000.0 + (double)f * 16.0);
     }
     bool glide_active = ush_scroll_is_active(sm_test.core);
     mzt_smooth_deinit(&sm_test);
-    if (glide_active || sc_pos != MZT_SCROLL_WHEEL_STEP_PX) {
+    if (glide_active || sc_pos != USH_SCROLL_CALM_WHEEL_STEP_PX) {
         fprintf(stderr, "smoke-layout: SmoothScroller glide check failed (active=%d pos=%.1f)\n",
                 glide_active ? 1 : 0, sc_pos);
         return false;
@@ -5685,14 +5815,18 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
                     /* 35e. Horizontal carousel scroll on multi-section grid shelf (wheel.x, Shift+wheel.y, and > button) */
                     if (sb_ok) {
-                        bool car_ok = (ui->ext_carousel_count >= 1) && (mzt_ext_sec_get_max_scroll_x(ui, 0) > 40.0);
+                        bool car_ok = (ui->ext_carousel_count >= 1) && (mzt_ext_sec_get_max_scroll_x(ui, 0) > 144.0);
                         gishur_box cz = ui->ext_carousel_count > 0 ? ui->ext_carousels[0].rect : card0;
                         SDL_Keymod prev_mod = SDL_GetModState();
                         SDL_SetModState(SDL_KMOD_NONE);
-                        send_wheel_ev(ui, sb_ipc, cz.x + 40.0f, cz.y + 40.0f, 2.0f, 0.0f);
+                        send_wheel_ev(ui, sb_ipc, cz.x + 40.0f, cz.y + 40.0f, 1.0f, 0.0f);
+                        bool wheel_glides = mzt_ui_is_animating(ui);
+                        smoke_drain_scroll(ui, mzt_now_ms());
                         double sx1 = mzt_ext_sec_get_scroll_x(ui, 0);
                         SDL_SetModState(SDL_KMOD_LSHIFT);
-                        send_wheel_ev(ui, sb_ipc, cz.x + 40.0f, cz.y + 40.0f, 0.0f, -2.0f);
+                        send_wheel_ev(ui, sb_ipc, cz.x + 40.0f, cz.y + 40.0f, 0.0f, -1.0f);
+                        bool shift_glides = mzt_ui_is_animating(ui);
+                        smoke_drain_scroll(ui, mzt_now_ms());
                         double sx2 = mzt_ext_sec_get_scroll_x(ui, 0);
                         SDL_SetModState(prev_mod);
                         /* Hover carousel so > button renders, then click MZT_EXT_HIT_CAROUSEL_NEXT */
@@ -5710,8 +5844,9 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                             send_mouse_btn_ev(ui, sb_ipc, true, SDL_BUTTON_LEFT,
                                               nxt_b.x + nxt_b.width * 0.5f, nxt_b.y + nxt_b.height * 0.5f, 1U);
                         }
+                        smoke_drain_scroll(ui, mzt_now_ms());
                         double sx3 = mzt_ext_sec_get_scroll_x(ui, 0);
-                        if (!car_ok || !(sx1 > 10.0) || !(sx2 > sx1) || !has_nxt || !(sx3 > sx2)) {
+                        if (!car_ok || !wheel_glides || !shift_glides || sx1 != 144.0 || !(sx2 > sx1) || !has_nxt || !(sx3 > sx2)) {
                             fprintf(stderr, "smoke-layout: slice-b carousel scroll failed (ok=%d sx=%.1f/%.1f/%.1f nxt=%d)\n",
                                     car_ok, sx1, sx2, sx3, has_nxt);
                             sb_ok = false;
@@ -7495,7 +7630,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"pane_toggles_ok\":true,\"tab_reorder_ok\":true,\"column_toggles_ok\":true,"
            "\"json_roundtrip_ok\":true,\"dsl_roundtrip_ok\":true,\"dsl_invalid_refused_ok\":true,"
            "\"skin_parse_ok\":true,\"hash_state_ok\":true,\"column_trade_ok\":true,"
-           "\"ctrl_scroll_ok\":true,\"context_menu_ok\":true,\"zero_emdash_ok\":true,\"right_sidebar_queue_ok\":true,"
+           "\"ctrl_scroll_ok\":true,\"calm_scroll_ok\":true,\"context_menu_ok\":true,\"zero_emdash_ok\":true,\"right_sidebar_queue_ok\":true,"
            "\"menu_actions_ok\":true,\"splitter_drag_ok\":true,\"col_resize_1to1_ok\":true,"
            "\"ghost_sb_cleared_ok\":true,\"tall_viewport_ok\":true,\"search_queue_isolated_ok\":true,"
            "\"unrated_stars_ok\":true,\"dynamic_catalog_ok\":true,\"dup_album_selection_key_ok\":true,"

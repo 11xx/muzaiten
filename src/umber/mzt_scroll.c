@@ -1,5 +1,9 @@
 #include "mzt_scroll.h"
 
+double mzt_wheel_delta_px(float wheel, bool is_precise) {
+    return (double)wheel * (is_precise ? 32.0 : USH_SCROLL_CALM_WHEEL_STEP_PX);
+}
+
 void mzt_smooth_init(mzt_smooth_scroller *sc) {
     if (sc == NULL) return;
     sc->core = NULL;
