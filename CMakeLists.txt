@@ -423,6 +423,7 @@ set(MUZAITEN_SOURCES
     src/ui/ViewStatePersistence.cpp
     src/ui/QueueSnapshotStore.cpp
     src/ui/MusicExplorerView.cpp
+    src/playlist/PlaylistExport.cpp
     src/playlist/PlaylistImport.cpp
     src/playlist/PlaylistImportWorker.cpp
     src/playlist/PlaylistParseWorker.cpp
@@ -766,6 +767,7 @@ set(MUZAITEN_SCROBBLE_SOURCES
 
 set(MUZAITEN_PLAYLIST_SOURCES
     src/playlist/PlaylistDropImportWorker.cpp
+    src/playlist/PlaylistExport.cpp
     src/playlist/PlaylistImport.cpp
     src/playlist/PlaylistImportWorker.cpp
     src/playlist/PlaylistParseWorker.cpp

@@ -2196,6 +2196,7 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
             }
             const auto roots = includeItems ? configuredLocalRoots(owned.library, {}) : std::nullopt;
             const auto installation = includeItems ? std::optional(requireRead(core.installation(), QStringLiteral("core_playlists"))) : std::nullopt;
+            if (installation) snapshot->frontier = installation->frontier;
             LegacySource::PlaybackWitnesses bridge(*path);
             const bool hasLegacyWitnesses = includeItems && bridge.hasWitnesses();
             DirectoryBudget budget{limits.playlistMemoryBytes, QStringLiteral("core_playlists"),
@@ -2260,6 +2261,7 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                             }
                         }
                     }
+                    QString reviewStatus;
                     if (!editorMetadata.empty()) {
                         const auto evidence = decodeRecord(editorMetadata);
                         const auto *value = member(evidence, "value");
@@ -2270,6 +2272,16 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                             if (member(*value, "modified_at")) item.modifiedAt = number(*value, "modified_at");
                             if (const auto *cleared = get<bool>(member(*value, "candidates_cleared")); cleared && *cleared)
                                 item.candidatePaths.clear();
+                            if (const auto *paths = get<Value::Array>(member(*value, "candidates"))) {
+                                item.candidatePaths.clear();
+                                for (const auto &candidate : *paths) {
+                                    if (const auto *locator = get<std::string>(&candidate)) {
+                                        budget.accept(sizeof(QString) + locator->size() * sizeof(QChar));
+                                        item.candidatePaths.append(QString::fromStdString(*locator));
+                                    }
+                                }
+                            }
+                            reviewStatus = text(*value, "review_status");
                             if (const auto t = text(*value, "supplied_title"); !t.isEmpty())
                                 item.extensionSuppliedDisplay.title = t;
                             if (const auto a = text(*value, "supplied_artist"); !a.isEmpty())
@@ -2294,7 +2306,10 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     item.coreBody = QByteArray(reinterpret_cast<const char *>(bytes.data()), bytes.size());
                     const auto status = textMember(body, "status");
                     item.status = status == "unresolved" ? PlaylistItemStatus::Pending : PlaylistItemStatus::Missing;
-                    if (status == "unresolved" && !item.candidatePaths.isEmpty())
+                    if (status == "resolved" && reviewStatus == QLatin1String("approximate"))
+                        item.status = PlaylistItemStatus::Approximate;
+                    if (status == "unresolved" && (reviewStatus == QLatin1String("multi_match")
+                        || (reviewStatus.isEmpty() && !item.candidatePaths.isEmpty())))
                         item.status = PlaylistItemStatus::MultiMatch;
                     const qsizetype itemIndex = items.size();
                     if (status == "resolved") {
@@ -2498,7 +2513,8 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     identity.observedRecording = item.recordingId;
                     identity.canonicalRecording = canonicalId.isEmpty() ? item.recordingId : canonicalId;
                     slot.track.localCatalogue = identity;
-                    item.status = PlaylistItemStatus::Matched;
+                    if (item.status != PlaylistItemStatus::Approximate)
+                        item.status = PlaylistItemStatus::Matched;
                     item.localCatalogue = std::move(identity);
                     item.trackPath = route.uri;
                     item.routeIssue = {};
@@ -2524,7 +2540,8 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                     item.fileRating0To100 = slot.track.rating0To100;
                     item.effectiveRating0To100 = slot.track.effectiveRating0To100;
                     if (slot.track.localFile) {
-                        item.status = PlaylistItemStatus::Matched;
+                        if (item.status != PlaylistItemStatus::Approximate)
+                            item.status = PlaylistItemStatus::Matched;
                         slot.track.localCatalogue->canonicalRecording = canonicalId;
                         item.localFile = slot.track.localFile;
                         item.localCatalogue = slot.track.localCatalogue;
@@ -2539,7 +2556,7 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                                 item.routeIssue = failureFromRoute(routed->route);
                             }
                         }
-                        if (item.status != PlaylistItemStatus::Matched) {
+                        if (item.trackPath.isEmpty()) {
                             item.trackPath.clear();
                             LocalCatalogueIdentity identity;
                             identity.recording = item.recordingId;
@@ -2586,7 +2603,7 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                                 }
                             }
                         }
-                        if (item.status != PlaylistItemStatus::Matched) {
+                        if (item.trackPath.isEmpty()) {
                             item.trackPath.clear();
                             LocalCatalogueIdentity identity;
                             identity.recording = item.recordingId;
@@ -2599,6 +2616,9 @@ void LibraryReader::corePlaylists(QObject *context, Async::Revision revision, st
                         identity.canonicalRecording = canonicalId;
                         item.localCatalogue = std::move(identity);
                     }
+                    if (item.status == PlaylistItemStatus::Approximate && item.trackPath.isEmpty()
+                        && item.routeIssue.kind == ListingRouteFailure::Kind::None)
+                        item.status = PlaylistItemStatus::Missing;
                 }
             }
         }, [snapshot, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {

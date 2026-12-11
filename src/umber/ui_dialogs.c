@@ -164,6 +164,16 @@ enum {
     DACT_PL_EXACT_TOGGLE,
     DACT_PL_MATCH,
     DACT_PL_IMPORT_RUN,
+    DACT_PL_SOURCE,
+    DACT_PL_CANDIDATE,
+    DACT_PL_NO_MATCH,
+    DACT_PL_SELECT_TRACK,
+    DACT_PL_CHOOSE_TRACK,
+    DACT_PL_CLEAR_TRACK,
+    DACT_PL_FORMAT,
+    DACT_PL_SHARING,
+    DACT_PL_OPERATION,
+    DACT_PL_PICK_MATCH,
 
     /* 17. Panel Order */
     DACT_PANEL_SELECT,
@@ -621,6 +631,8 @@ void mzt_dialogs_destroy(mzt_ui *ui) {
         p6_password_deinit(dlg_password_field(&ui->dlg, slot));
     }
     for (int i = 0; i < 3; ++i) p6_text_input_destroy(&ui->dlg.inputs[i]);
+    free(ui->dlg.pl_text.data);
+    free(ui->dlg.pl_candidates);
     free(ui->dlg.hits);
     ui->dlg.hits = NULL;
     ui->dlg.hit_count = 0;
@@ -671,6 +683,8 @@ const char *mzt_dialog_title(mzt_dialog_id id) {
     case MZT_DLG_LINK_ROOTS:         return "Link Library Roots";
     case MZT_DLG_KEYBINDINGS:        return "Keybindings";
     case MZT_DLG_PLAYLIST_IMPORT:    return "Import Playlist";
+    case MZT_DLG_PLAYLIST_ADD:       return "Add Song";
+    case MZT_DLG_PLAYLIST_ACTION:    return "Import Portable Data";
     case MZT_DLG_PANEL_ORDER:        return "Panel Order";
     case MZT_DLG_COLUMN_OPTIONS:     return "Responsive Column Options";
     case MZT_DLG_PLAYBACK_RESUME:    return "Playback Resume";
@@ -702,6 +716,7 @@ bool mzt_dialog_from_name(const char *name, mzt_dialog_id *out) {
         {"checkpoint-restore", "checkpoint_restore",        MZT_DLG_CHECKPOINT_RESTORE},
         {"legacy-adoption",    "legacy_adoption",           MZT_DLG_LEGACY_ADOPTION},
         {"playlist-import",    "playlist_import",           MZT_DLG_PLAYLIST_IMPORT},
+        {"playlist-add",       "playlist_add",              MZT_DLG_PLAYLIST_ADD},
         {"semantic-search",    "semantic_search",           MZT_DLG_SEMANTIC_SEARCH},
         {"audio-analysis",     "audio_analysis_status",     MZT_DLG_AUDIO_ANALYSIS},
     };
@@ -852,6 +867,27 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     mzt_dialog_state *d = &ui->dlg;
     ui->picker_epoch++;
     d->active = id;
+    free(d->pl_text.data);
+    d->pl_text = (mzt_playlist_text){0};
+    free(d->pl_candidates);
+    d->pl_candidates = NULL;
+    d->pl_candidate_count = 0U;
+    d->pl_target = (mzt_playlist_info){0};
+    d->pl_item_id = 0;
+    d->pl_occurrence[0] = '\0';
+    d->pl_recording[0] = '\0';
+    d->pl_context[0] = '\0';
+    d->pl_last_added[0] = '\0';
+    d->pl_edit_match = false;
+    d->pl_source = MZT_PLAYLIST_SOURCE_FILE;
+    d->pl_action = MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE;
+    d->pl_format = 0;
+    d->pl_sharing = true;
+    d->pl_first = 0;
+    d->pl_last_first = 0;
+    d->pl_selection = 0;
+    d->pl_rows = 0;
+    d->pl_list = (gishur_box){0};
     mzt_smooth_cancel(&d->combo.smooth);
     d->combo.open = false;
     d->pb_info_tooltip_open = false;
@@ -986,6 +1022,10 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
             d->ti_meta_when[i] = ui->layout.ti_meta_when[i];
         }
         break;
+    case MZT_DLG_PLAYLIST_ADD:
+    case MZT_DLG_PLAYLIST_ACTION:
+        dlg_focus_input(ui, 0, win);
+        break;
     case MZT_DLG_PLAYLIST_IMPORT:
         if (ipc != NULL) mzt_ipc_playlist_import_clear(ipc);
         dlg_focus_input(ui, 0, win);
@@ -1028,6 +1068,283 @@ void mzt_dialogs_open(mzt_ui *ui, mzt_dialog_id id, mzt_ipc *ipc, SDL_Window *wi
     bool active = id == MZT_DLG_TRACK_PROPERTIES && mzt_ipc_has_active_track(st);
     dialogs_open(ui, id, active ? st->current_path : NULL,
                  active ? st->current_ext_connection_id : NULL, ipc, win);
+}
+
+static void dlg_playlist_error(mzt_dialog_state *d, const char *message) {
+    cat_copy(d->notice, sizeof(d->notice), message);
+    d->notice_is_error = true;
+}
+
+static void dlg_playlist_target(mzt_dialog_state *d, const mzt_playlist_info *playlist,
+                               const mzt_playlist_track *item) {
+    if (playlist != NULL) d->pl_target = *playlist;
+    if (item != NULL) {
+        d->pl_item_id = item->item_id;
+        cat_copy(d->pl_occurrence, sizeof(d->pl_occurrence), item->occurrence_id);
+        cat_copy(d->pl_recording, sizeof(d->pl_recording), item->recording_id);
+    }
+}
+
+void mzt_dialogs_open_playlist_add(mzt_ui *ui, const mzt_playlist_info *playlist, const mzt_playlist_track *track,
+                                   mzt_ipc *ipc, SDL_Window *win) {
+    if (ui == NULL || playlist == NULL || ipc == NULL) return;
+    mzt_dialogs_open(ui, MZT_DLG_PLAYLIST_ADD, ipc, win);
+    mzt_dialog_state *d = &ui->dlg;
+    dlg_playlist_target(d, playlist, track);
+    d->pl_edit_match = track != NULL;
+    if (track != NULL) {
+        if (track->source_text[0] != '\0')
+            snprintf(d->pl_context, sizeof(d->pl_context), "Imported as: %s", track->source_text);
+        else snprintf(d->pl_context, sizeof(d->pl_context), "Editing: %s", track->track.title);
+        if (track->candidate_count > 0U) {
+            d->pl_candidates = malloc(track->candidate_count * sizeof(*d->pl_candidates));
+            if (d->pl_candidates != NULL) {
+                d->pl_candidate_count = track->candidate_count;
+                memcpy(d->pl_candidates, track->candidates, d->pl_candidate_count * sizeof(*d->pl_candidates));
+            }
+        }
+    }
+    (void)mzt_ipc_playlist_search(ipc, "");
+    d->pl_notice_seen = mzt_ipc_get_state(ipc)->playlist_notice_rev;
+}
+
+void mzt_dialogs_open_playlist_action(mzt_ui *ui, mzt_playlist_dialog_action action, const mzt_playlist_info *playlist,
+                                      const mzt_playlist_track *track, const char *path, mzt_ipc *ipc, SDL_Window *win) {
+    if (ui == NULL || ipc == NULL) return;
+    if ((action == MZT_PLAYLIST_DIALOG_EXPORT || action == MZT_PLAYLIST_DIALOG_EDIT_COMMENT) && playlist == NULL) return;
+    if (action == MZT_PLAYLIST_DIALOG_MATCHES && (track == NULL || track->recording_id[0] == '\0')) return;
+    mzt_dialogs_open(ui, MZT_DLG_PLAYLIST_ACTION, ipc, win);
+    mzt_dialog_state *d = &ui->dlg;
+    d->pl_action = action;
+    dlg_playlist_target(d, playlist, track);
+    d->pl_notice_seen = mzt_ipc_get_state(ipc)->playlist_notice_rev;
+    if (action == MZT_PLAYLIST_DIALOG_EDIT_COMMENT) {
+        (void)p6_text_input_set_text(&d->inputs[0], track == NULL ? playlist->comment : track->comment);
+    } else if (action == MZT_PLAYLIST_DIALOG_MATCHES) {
+        mzt_dialogs_blur_inputs(ui);
+        mzt_sync_text_input_mode(ui, win);
+        if (!mzt_ipc_portable_matches(ipc, d->pl_recording))
+            dlg_playlist_error(d, "Recording matches require an available Core connection.");
+    } else if (path != NULL) {
+        (void)p6_text_input_set_text(&d->inputs[0], path);
+    }
+}
+
+static const char *dlg_playlist_text(const mzt_dialog_state *d) {
+    return d->pl_text.data != NULL ? d->pl_text.data : "";
+}
+
+static bool dlg_playlist_import(mzt_ui *ui, mzt_ipc *ipc, bool preview) {
+    mzt_dialog_state *d = &ui->dlg;
+    const char *value = d->pl_source == MZT_PLAYLIST_SOURCE_TEXT
+        ? dlg_playlist_text(d) : p6_text_input_text(&d->inputs[0]);
+    const char *name = p6_text_input_text(&d->inputs[1]);
+    const mzt_ipc_state *state = mzt_ipc_get_state(ipc);
+    if (!preview && state != NULL && state->playlist_import.has_result &&
+        state->playlist_import.ok && !state->playlist_import.dry_run) return true;
+    if (value[0] == '\0') {
+        dlg_playlist_error(d, "Enter a playlist source.");
+        return true;
+    }
+    if (!mzt_ipc_playlist_import_source(ipc, d->pl_source, value, name, d->pl_exact_only, preview)) {
+        dlg_playlist_error(d, preview ? "Could not preview playlist matches." : "Could not import the playlist.");
+    } else {
+        d->notice[0] = '\0';
+        if (preview) d->pl_first = 0;
+    }
+    return true;
+}
+
+bool mzt_dialogs_handle_drop(mzt_ui *ui, const SDL_Event *event, mzt_ipc *ipc, SDL_Window *win) {
+    if (ui == NULL || event == NULL || event->type != SDL_EVENT_DROP_FILE || event->drop.data == NULL) return false;
+    const char *path = event->drop.data;
+    const char *ext = strrchr(path, '.');
+    if (ext == NULL) return false;
+    if (strcasecmp(ext, ".mzt") == 0 || strcasecmp(ext, ".mhm") == 0 || strcasecmp(ext, ".mlb") == 0) {
+        mzt_dialogs_open_playlist_action(ui, MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE, NULL, NULL, path, ipc, win);
+        return true;
+    }
+    static const char *const formats[] = {".m3u", ".m3u8", ".pls", ".xspf", ".csv", ".txt", ".jsonl"};
+    for (size_t i = 0U; i < SDL_arraysize(formats); ++i) {
+        if (strcasecmp(ext, formats[i]) != 0) continue;
+        mzt_dialogs_open(ui, MZT_DLG_PLAYLIST_IMPORT, ipc, win);
+        (void)p6_text_input_set_text(&ui->dlg.inputs[0], path);
+        return dlg_playlist_import(ui, ipc, true);
+    }
+    return false;
+}
+
+void mzt_dialogs_playlist_query_changed(mzt_ui *ui, mzt_ipc *ipc) {
+    if (ui == NULL || ipc == NULL) return;
+    mzt_dialog_state *d = &ui->dlg;
+    d->pl_first = 0;
+    d->notice[0] = '\0';
+    if (d->active == MZT_DLG_PLAYLIST_IMPORT) mzt_ipc_playlist_import_clear(ipc);
+    else if (d->active == MZT_DLG_PLAYLIST_ADD) {
+        d->pl_selection = 0;
+        d->pl_notice_seen = mzt_ipc_get_state(ipc)->playlist_notice_rev;
+        (void)mzt_ipc_playlist_search(ipc, p6_text_input_text(&d->inputs[0]));
+    }
+}
+
+static const char *dlg_playlist_format(const mzt_dialog_state *d) {
+    static const char *const formats[] = {"m3u8", "csv", "mzt"};
+    return formats[d->pl_format];
+}
+
+static bool dlg_playlist_operation(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
+    mzt_dialog_state *d = &ui->dlg;
+    const char *text = p6_text_input_text(&d->inputs[0]);
+    const mzt_playlist_info *target = &d->pl_target;
+    const mzt_ipc_state *state = mzt_ipc_get_state(ipc);
+    bool ok = false;
+    switch (d->pl_action) {
+    case MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE:
+        ok = mzt_ipc_portable_import(ipc, text, dlg_playlist_text(d));
+        break;
+    case MZT_PLAYLIST_DIALOG_EXPORT:
+        if (d->pl_format == 2 && !target->core_id[0]) {
+            dlg_playlist_error(d, "Portable playlist export requires a Core playlist.");
+            return true;
+        }
+        ok = d->pl_format == 2 ? mzt_ipc_portable_export(ipc, text, "mzt", target->core_id, d->pl_sharing)
+                              : mzt_ipc_playlist_export(ipc, target->id, target->core_id, text, dlg_playlist_format(d));
+        break;
+    case MZT_PLAYLIST_DIALOG_EXPORT_HISTORY:
+        ok = mzt_ipc_portable_export(ipc, text, "mhm", p6_text_input_text(&d->inputs[1]), d->pl_sharing);
+        break;
+    case MZT_PLAYLIST_DIALOG_EXPORT_LIBRARY:
+        ok = mzt_ipc_portable_export(ipc, text, "mlb", "", d->pl_sharing);
+        break;
+    case MZT_PLAYLIST_DIALOG_EDIT_COMMENT:
+        ok = mzt_ipc_playlist_edit_comment(ipc, target->id, target->core_id, d->pl_item_id, d->pl_occurrence, text);
+        if (ok) mzt_dialogs_close(ui, win);
+        break;
+    case MZT_PLAYLIST_DIALOG_MATCHES:
+        if (state != NULL && strcmp(state->portable_match_recording, d->pl_recording) == 0
+            && d->pl_selection >= 0 && (size_t)d->pl_selection < state->portable_match_count)
+            ok = mzt_ipc_portable_match(ipc, d->pl_recording, &state->portable_matches[d->pl_selection]);
+        break;
+    }
+    if (!ok) dlg_playlist_error(d, d->pl_action == MZT_PLAYLIST_DIALOG_MATCHES
+        ? "Select an available recording match." : "Check the destination or source and runtime connection.");
+    else d->notice[0] = '\0';
+    return true;
+}
+
+static bool dlg_playlist_choose(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, bool clear) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_ipc_state *state = mzt_ipc_get_state(ipc);
+    if (state == NULL || (state->conn != MZT_CONN_CONNECTED && state->conn != MZT_CONN_DEMO)) return true;
+    const char *path = NULL;
+    const size_t index = d->pl_selection >= 0 ? (size_t)d->pl_selection : SIZE_MAX;
+    if (!clear) {
+        if (index < d->pl_candidate_count) path = d->pl_candidates[index].path;
+        else if (index - d->pl_candidate_count < state->playlist_search_count)
+            path = state->playlist_search_items[index - d->pl_candidate_count].path;
+        if (path == NULL || path[0] == '\0') return true;
+    }
+    const mzt_playlist_info *target = &d->pl_target;
+    if (d->pl_edit_match) {
+        if (mzt_ipc_playlist_edit_match(ipc, target->id, target->core_id, d->pl_item_id, d->pl_occurrence, path))
+            mzt_dialogs_close(ui, win);
+        else dlg_playlist_error(d, "Could not update this playlist match.");
+    } else if (path != NULL) {
+        if (mzt_ipc_playlist_add_item(ipc, target->id, target->core_id, path)) {
+            cat_copy(d->pl_last_added, sizeof(d->pl_last_added), path);
+            (void)p6_text_input_set_text(&d->inputs[0], "");
+            mzt_dialogs_playlist_query_changed(ui, ipc);
+            dlg_focus_input(ui, 0, win);
+        } else dlg_playlist_error(d, "Could not add this track.");
+    }
+    return true;
+}
+
+static bool dlg_playlist_multiline_focused(const mzt_dialog_state *d) {
+    return (d->active == MZT_DLG_PLAYLIST_IMPORT && d->pl_source == MZT_PLAYLIST_SOURCE_TEXT && d->inputs[0].focused)
+        || (d->active == MZT_DLG_PLAYLIST_ACTION && d->pl_action == MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE
+            && d->inputs[1].focused);
+}
+
+static bool dlg_playlist_multiline_edit(mzt_dialog_state *d, size_t start, size_t end, const char *text, size_t length) {
+    mzt_playlist_text *area = &d->pl_text;
+    if (area->select_all) { start = 0U; end = area->length; }
+    const size_t retained = area->length - (end - start);
+    if (length > 1024U * 1024U - retained) {
+        dlg_playlist_error(d, "Pasted text is too large.");
+        return false;
+    }
+    const size_t next_len = retained + length;
+    char *next = malloc(next_len + 1U);
+    if (next == NULL) return false;
+    const char *old = dlg_playlist_text(d);
+    memcpy(next, old, start);
+    memcpy(next + start, text, length);
+    memcpy(next + start + length, old + end, area->length - end);
+    next[next_len] = '\0';
+    free(area->data);
+    *area = (mzt_playlist_text){next, next_len, start + length, false};
+    return true;
+}
+
+static size_t utf8_playlist_previous(const char *text, size_t pos) {
+    if (pos > 0U) {
+        --pos;
+        while (pos > 0U && ((unsigned char)text[pos] & 0xc0U) == 0x80U) --pos;
+    }
+    return pos;
+}
+
+static size_t utf8_playlist_next(const char *text, size_t pos, size_t length) {
+    if (pos < length) {
+        ++pos;
+        while (pos < length && ((unsigned char)text[pos] & 0xc0U) == 0x80U) ++pos;
+    }
+    return pos;
+}
+
+static bool dlg_playlist_multiline_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc *ipc) {
+    mzt_dialog_state *d = &ui->dlg;
+    mzt_playlist_text *text = &d->pl_text;
+    const char *data = dlg_playlist_text(d);
+    const bool control = (mod & SDL_KMOD_CTRL) != 0;
+    const size_t pos = text->caret;
+    bool changed = false;
+    if (control && key == SDLK_A) text->select_all = true;
+    else if (control && (key == SDLK_C || key == SDLK_X)) {
+        if (text->select_all && SDL_SetClipboardText(data) && key == SDLK_X)
+            changed = dlg_playlist_multiline_edit(d, 0U, text->length, "", 0U);
+    } else if (control && key == SDLK_V) {
+        char *clipboard = SDL_GetClipboardText();
+        if (clipboard != NULL) changed = dlg_playlist_multiline_edit(d, pos, pos, clipboard, strlen(clipboard));
+        SDL_free(clipboard);
+    } else if (key == SDLK_BACKSPACE) {
+        changed = dlg_playlist_multiline_edit(d, utf8_playlist_previous(data, pos), pos, "", 0U);
+    } else if (key == SDLK_DELETE) {
+        changed = dlg_playlist_multiline_edit(d, pos, utf8_playlist_next(data, pos, text->length), "", 0U);
+    } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+        if (control && d->active == MZT_DLG_PLAYLIST_IMPORT) return dlg_playlist_import(ui, ipc, true);
+        changed = dlg_playlist_multiline_edit(d, pos, pos, "\n", 1U);
+    } else if (key == SDLK_LEFT || key == SDLK_RIGHT) {
+        text->caret = key == SDLK_LEFT ? utf8_playlist_previous(data, pos)
+                                      : utf8_playlist_next(data, pos, text->length);
+        text->select_all = false;
+    } else if (key == SDLK_HOME || key == SDLK_END || key == SDLK_UP || key == SDLK_DOWN) {
+        size_t start = pos, end = pos;
+        while (start > 0U && data[start - 1U] != '\n') --start;
+        while (end < text->length && data[end] != '\n') ++end;
+        if (key == SDLK_HOME) text->caret = control ? 0U : start;
+        else if (key == SDLK_END) text->caret = control ? text->length : end;
+        else if (key == SDLK_DOWN && end < text->length) text->caret = end + 1U;
+        else if (key == SDLK_UP && start > 0U) {
+            --start;
+            while (start > 0U && data[start - 1U] != '\n') --start;
+            text->caret = start;
+        }
+        text->select_all = false;
+    }
+    if (changed) mzt_dialogs_playlist_query_changed(ui, ipc);
+    return true;
 }
 
 void mzt_dialogs_open_track_properties_ex(mzt_ui *ui, const char *path, const char *conn_id,
@@ -1483,7 +1800,13 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
     case MZT_DLG_LEGACY_ADOPTION:
         w = 520.0f; h = 264.0f; break;
     case MZT_DLG_PLAYLIST_IMPORT:
-        w = 620.0f; h = 436.0f; break;
+        w = 744.0f; h = 464.0f; break;
+    case MZT_DLG_PLAYLIST_ADD:
+        w = 656.0f; h = 436.0f; break;
+    case MZT_DLG_PLAYLIST_ACTION:
+        w = 636.0f;
+        h = d->pl_action == MZT_PLAYLIST_DIALOG_MATCHES ? 376.0f : 320.0f;
+        break;
     case MZT_DLG_SEMANTIC_SEARCH:
         w = 760.0f; h = 456.0f; break;
     case MZT_DLG_AUDIO_ANALYSIS:
@@ -1496,6 +1819,298 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
 }
 
 /* ==================== Dialog Frame Builder (All 21 Dialogs) ==================== */
+
+static gishur_box playlist_box(float x, float y, float w, float h) {
+    return (gishur_box){x, y, w, h, gishur_attach_idx_invalid(), 0U};
+}
+
+static void dlg_emit_playlist_line(mzt_ui *ui, uint32_t elem, const gishur_box *rect, const char *text,
+                                   uint32_t color, uint16_t clip) {
+    mzt_emit_text(ui, elem, rect, mzt_arena_ellipsize(ui, text, rect->width, STYLE_SMALL),
+                  STYLE_SMALL, color, false, false, clip);
+}
+
+static void dlg_emit_playlist_multiline(mzt_ui *ui, uint32_t elem, gishur_box box, int slot,
+                                        const char *placeholder, uint16_t clip) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_theme *th = ui->theme;
+    const mzt_playlist_text *area = &d->pl_text;
+    const bool focus = d->inputs[slot].focused;
+    mzt_emit_fill(ui, elem, &box, 4.0f, th->input_bg, clip);
+    mzt_emit_border(ui, elem, &box, 4.0f, focus ? 1.5f : 1.0f, focus ? th->accent : th->btn_border, clip);
+    d->input_boxes[slot] = box;
+    (void)dlg_hits_push_clipped(d, MZT_DHIT_TEXT_INPUT, &box, DACT_NONE, slot, 0);
+    const uint16_t area_clip = mzt_push_clip_intersect(ui, &box, clip);
+    const char *text = dlg_playlist_text(d);
+    size_t caret_line = area->caret;
+    while (caret_line > 0U && text[caret_line - 1U] != '\n') --caret_line;
+    size_t start = caret_line;
+    for (int lines = 0; start > 0U && lines < 3; ++lines) {
+        --start;
+        while (start > 0U && text[start - 1U] != '\n') --start;
+    }
+    float y = box.y + 4.0f;
+    if (area->length == 0U) {
+        const gishur_box line = playlist_box(box.x + 8.0f, y, box.width - 16.0f, 18.0f);
+        dlg_emit_playlist_line(ui, elem, &line, placeholder, th->text_muted, area_clip);
+    }
+    for (; y + 17.0f <= box.y + box.height && start <= area->length; y += 18.0f) {
+        const size_t length = strcspn(text + start, "\n");
+        const gishur_box line = playlist_box(box.x + 8.0f, y, box.width - 16.0f, 18.0f);
+        if (area->select_all && focus) mzt_emit_fill(ui, elem, &line, 0.0f, th->row_selected, area_clip);
+        if (length > 0U)
+            dlg_emit_playlist_line(ui, elem, &line, mzt_arena_printf(ui, "%.*s", (int)length, text + start),
+                                   th->text_primary, area_clip);
+        if (focus && !area->select_all && start == caret_line) {
+            const char *prefix = mzt_arena_printf(ui, "%.*s", (int)(area->caret - start), text + start);
+            const float cx = line.x + fminf(mzt_measure_text_w(ui, prefix, STYLE_SMALL), line.width - 2.0f);
+            mzt_emit_fill_xywh(ui, elem, cx, line.y + 2.0f, 1.5f, 14.0f, 0.0f, th->accent, area_clip);
+        }
+        start += length + 1U;
+    }
+}
+
+static uint16_t dlg_emit_playlist_list(mzt_ui *ui, uint32_t elem, gishur_box box, int count,
+                                       uint16_t clip) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_theme *th = ui->theme;
+    d->pl_list = box;
+    d->pl_rows = count;
+    d->pl_visible = (int)floorf(box.height / 26.0f);
+    if (d->pl_visible < 1) d->pl_visible = 1;
+    d->pl_last_first = count > d->pl_visible ? count - d->pl_visible : 0;
+    if (d->pl_selection >= count) d->pl_selection = count > 0 ? count - 1 : 0;
+    if (d->pl_first > d->pl_last_first) d->pl_first = d->pl_last_first;
+    mzt_emit_fill(ui, elem, &box, 4.0f, th->surface_content, clip);
+    mzt_emit_border(ui, elem, &box, 4.0f, 1.0f, th->btn_border, clip);
+    if (d->pl_last_first > 0 && count > 0) {
+        const float top = box.y + box.height * ((float)d->pl_first / (float)count);
+        const float height = box.height * ((float)d->pl_visible / (float)count);
+        mzt_emit_fill_xywh(ui, elem, box.x + box.width - 4.0f, top, 3.0f, height, 1.5f, th->text_muted, clip);
+    }
+    return mzt_push_clip_intersect(ui, &box, clip);
+}
+
+static bool dlg_playlist_is_added(const mzt_dialog_state *d, const mzt_ipc_state *ipc, const char *path) {
+    if (path[0] == '\0') return false;
+    if (strcmp(d->pl_last_added, path) == 0) return true;
+    const bool same = d->pl_target.core_id[0] != '\0'
+        ? strcmp(d->pl_target.core_id, ipc->loaded_playlist_core_id) == 0
+        : d->pl_target.id == ipc->loaded_playlist_id;
+    if (!same) return false;
+    for (size_t i = 0U; i < ipc->playlist_track_count; ++i)
+        if (strcmp(ipc->playlist_tracks[i].track.path, path) == 0) return true;
+    return false;
+}
+
+static const char *dlg_playlist_action_title(mzt_playlist_dialog_action action, bool item) {
+    switch (action) {
+    case MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE: return "Import Portable Data";
+    case MZT_PLAYLIST_DIALOG_EXPORT: return "Export Playlist";
+    case MZT_PLAYLIST_DIALOG_EXPORT_HISTORY: return "Export Listener History";
+    case MZT_PLAYLIST_DIALOG_EXPORT_LIBRARY: return "Export Library Bundle";
+    case MZT_PLAYLIST_DIALOG_EDIT_COMMENT: return item ? "Edit Track Comment" : "Edit Playlist Comment";
+    case MZT_PLAYLIST_DIALOG_MATCHES: return "Recording Matches";
+    }
+    return "Playlist Actions";
+}
+
+static uint32_t dlg_emit_playlist_import(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem,
+                                         float x, float y, float width, float bottom, uint16_t clip) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_theme *th = ui->theme;
+    static const char *const modes[] = {"File path", "Paste tracklist", "URL"};
+    const float mode_w = fminf(116.0f, (width - 12.0f) / 3.0f);
+    for (int i = 0; i < 3; ++i) {
+        const gishur_box mode = playlist_box(x + (mode_w + 5.0f) * (float)i, y, mode_w, 26.0f);
+        dlg_emit_btn(ui, elem++, &mode, modes[i], false, d->pl_source == (mzt_playlist_source)i,
+                     clip, DACT_PL_SOURCE, i, 0, true);
+    }
+    y += 32.0f;
+    const bool paste = d->pl_source == MZT_PLAYLIST_SOURCE_TEXT;
+    const bool file_mode = d->pl_source == MZT_PLAYLIST_SOURCE_FILE;
+    const gishur_box input = playlist_box(x, y, width - (file_mode ? 168.0f : 84.0f), paste ? 80.0f : 26.0f);
+    if (paste) dlg_emit_playlist_multiline(ui, elem++, input, 0, "Paste or enter one track per line", clip);
+    else dlg_emit_input_field(ui, elem++, &input, 0, file_mode
+        ? "/path/to/playlist.m3u8" : "YouTube or YouTube Music playlist URL", clip);
+    if (file_mode) {
+        const gishur_box browse = playlist_box(x + width - 162.0f, y, 78.0f, 26.0f);
+        dlg_emit_btn(ui, elem++, &browse, "Browse...", false, false, clip,
+                     DACT_PICK_PATH, 0, MZT_PICKER_PLAYLIST, true);
+    }
+    const gishur_box preview = playlist_box(x + width - 78.0f, y, 78.0f, 26.0f);
+    const mzt_playlist_import_result *result = ipc != NULL ? &ipc->playlist_import : NULL;
+    dlg_emit_btn(ui, elem++, &preview, "Match", false, false, clip, DACT_PL_MATCH, 0, 0, true);
+    y += input.height + 6.0f;
+    const gishur_box name = playlist_box(x, y, width - 120.0f, 26.0f);
+    dlg_emit_input_field(ui, elem++, &name, 1, "Playlist name (optional)", clip);
+    const gishur_box exact = playlist_box(x + width - 110.0f, y + 2.0f, 108.0f, 22.0f);
+    mzt_emit_adwaita_checkbox_row(ui, elem++, &exact, "Exact only", d->pl_exact_only,
+                                  mzt_point_in_box(ui->mouse_x, ui->mouse_y, &exact), clip);
+    (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &exact, DACT_PL_EXACT_TOGGLE, 0, 0);
+    y += 34.0f;
+
+    const char *message = "Match to preview. Import keeps all entries.";
+    if (result != NULL && result->pending) message = d->pl_source == MZT_PLAYLIST_SOURCE_URL ? "Requesting playlist..." : "Working...";
+    else if (result != NULL && result->has_result) message = result->message;
+    const uint32_t message_color = result != NULL && result->has_result && !result->ok ? th->err_text : th->text_secondary;
+    const gishur_box summary = playlist_box(x + 4.0f, y, width - 8.0f, 22.0f);
+    dlg_emit_playlist_line(ui, elem++, &summary, message, message_color, clip);
+    y += 23.0f;
+    const int count = result != NULL && result->ok && result->dry_run ? (int)result->entry_count : 0;
+    const gishur_box list = playlist_box(x, y, width, fmaxf(26.0f, bottom - y));
+    const uint16_t row_clip = dlg_emit_playlist_list(ui, elem++, list, count, clip);
+    const float state_w = fminf(128.0f, width * 0.29f);
+    const float source_w = (width - state_w - 86.0f) * 0.53f;
+    for (int i = d->pl_first; i < count && i < d->pl_first + d->pl_visible; ++i) {
+        const mzt_playlist_import_entry *row = &result->entries[i];
+        const float ry = y + 26.0f * (float)(i - d->pl_first);
+        if (i % 2 != 0) mzt_emit_fill_xywh(ui, elem, x + 1.0f, ry, width - 5.0f, 26.0f, 0.0f, th->row_alt, row_clip);
+        uint32_t color = th->text_muted;
+        const char *status = "Pending";
+        if (row->choice > 0 || (row->choice == 0 && strcmp(row->status, "matched") == 0)) {
+            status = "Matched";
+            color = th->ok_text;
+        } else if (row->choice == 0 && (strcmp(row->status, "approximate") == 0 || strcmp(row->status, "approx") == 0)) {
+            status = mzt_arena_printf(ui, "Approx. %d%%", row->score);
+            color = th->accent;
+        } else if (row->choice == 0 && (strcmp(row->status, "multi_match") == 0 || strcmp(row->status, "multi") == 0)) {
+            status = "Multiple matches";
+            color = th->is_dark ? MZT_RGBA(236, 198, 76, 255) : MZT_RGBA(154, 116, 12, 255);
+        }
+        const gishur_box status_box = playlist_box(x + 6.0f, ry, state_w - 9.0f, 26.0f);
+        const gishur_box original = playlist_box(x + state_w, ry, source_w - 4.0f, 26.0f);
+        const char *source = row->artist[0] != '\0' ? mzt_arena_printf(ui, "%s / %s", row->artist, row->title) : row->title;
+        dlg_emit_playlist_line(ui, elem, &status_box, status, color, row_clip);
+        dlg_emit_playlist_line(ui, elem, &original, source, th->text_primary, row_clip);
+        const gishur_box choice = playlist_box(x + state_w + source_w, ry + 2.0f, width - state_w - source_w - 86.0f, 22.0f);
+        const char *chosen = row->choice > 0 ? row->candidates[row->choice - 1].label
+            : row->choice == -1 ? "No match" : row->resolved[0] != '\0' ? row->resolved
+            : row->candidate_count > 0U ? "Cycle candidates" : "Unresolved";
+        if (row->candidate_count > 0U)
+            dlg_emit_btn(ui, elem, &choice, mzt_arena_ellipsize(ui, chosen, choice.width - 12.0f, STYLE_SMALL),
+                         false, row->choice > 0, row_clip, DACT_PL_CANDIDATE, i, 0, true);
+        else dlg_emit_playlist_line(ui, elem, &choice, chosen, th->text_secondary, row_clip);
+        const gishur_box clear = playlist_box(x + width - 82.0f, ry + 2.0f, 76.0f, 22.0f);
+        dlg_emit_btn(ui, elem++, &clear, row->choice == -1 ? "Keep" : "No match", false, row->choice == -1,
+                     row_clip, DACT_PL_NO_MATCH, i, 0, true);
+    }
+    return elem;
+}
+
+static uint32_t dlg_emit_playlist_add(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem,
+                                      float x, float y, float width, float bottom, uint16_t clip) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_theme *th = ui->theme;
+    if (d->pl_context[0] || d->pl_target.name[0]) {
+        const gishur_box context = playlist_box(x, y, width, 24.0f);
+        dlg_emit_playlist_line(ui, elem++, &context, d->pl_context[0] ? d->pl_context : d->pl_target.name,
+                               th->text_secondary, clip);
+        y += 26.0f;
+    }
+    const gishur_box query = playlist_box(x, y, width, 28.0f);
+    dlg_emit_input_field(ui, elem++, &query, 0, "Search by title, artist, or album", clip);
+    y += 34.0f;
+    if (ipc == NULL) return elem;
+    const size_t total = d->pl_candidate_count + ipc->playlist_search_count;
+    if (total == 0U && (ipc->playlist_search_pending || d->inputs[0].len > 0U)) {
+        const gishur_box hint = playlist_box(x + 6.0f, y, width - 12.0f, 24.0f);
+        dlg_emit_playlist_line(ui, elem++, &hint, ipc->playlist_search_pending ? "Searching..." : "No tracks found",
+                               th->text_secondary, clip);
+        y += 26.0f;
+    }
+    const gishur_box list = playlist_box(x, y, width, fmaxf(26.0f, bottom - y));
+    const uint16_t row_clip = dlg_emit_playlist_list(ui, elem++, list, (int)total, clip);
+    for (int row = d->pl_first; row < (int)total && row < d->pl_first + d->pl_visible; ++row) {
+        const bool pinned = (size_t)row < d->pl_candidate_count;
+        const mzt_track *track = pinned ? NULL : &ipc->playlist_search_items[(size_t)row - d->pl_candidate_count];
+        const mzt_playlist_candidate *candidate = pinned ? &d->pl_candidates[row] : NULL;
+        const char *path = pinned ? candidate->path : track->path;
+        const char *label = pinned ? candidate->label
+            : mzt_arena_printf(ui, "%s / %s%s%s", track->title, track->artist,
+                               track->album[0] ? " / " : "", track->album);
+        const gishur_box pick = playlist_box(x + 1.0f, y + 26.0f * (float)(row - d->pl_first), width - 6.0f, 26.0f);
+        bool added = dlg_playlist_is_added(d, ipc, path);
+        if (row == d->pl_selection || row % 2 != 0)
+            mzt_emit_fill(ui, elem, &pick, 0.0f, row == d->pl_selection ? th->row_selected : th->row_alt, row_clip);
+        const gishur_box marker = playlist_box(pick.x + 6.0f, pick.y, 76.0f, 26.0f);
+        const gishur_box song = playlist_box(pick.x + 88.0f, pick.y, pick.width - 94.0f, 26.0f);
+        dlg_emit_playlist_line(ui, elem, &marker, pinned ? "Candidate" : added ? "Added" : "",
+                               added ? th->ok_text : th->text_secondary, row_clip);
+        dlg_emit_playlist_line(ui, elem++, &song, label, added ? th->ok_text : th->text_primary, row_clip);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &pick, DACT_PL_SELECT_TRACK, row, 0);
+    }
+    return elem;
+}
+
+static uint32_t dlg_emit_playlist_action(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem,
+                                         float x, float y, float width, float bottom, uint16_t clip) {
+    mzt_dialog_state *d = &ui->dlg;
+    const mzt_theme *th = ui->theme;
+    if (d->pl_action == MZT_PLAYLIST_DIALOG_MATCHES) {
+        const gishur_box info = playlist_box(x, y, width, 24.0f);
+        const int count = ipc != NULL && strcmp(ipc->portable_match_recording, d->pl_recording) == 0
+            ? (int)ipc->portable_match_count : 0;
+        const char *label = count > 0 ? "Select a recording identity action" :
+            ipc != NULL && ipc->portable_pending ? "Checking for recording matches..." : "No qualified recording matches";
+        dlg_emit_playlist_line(ui, elem++, &info, label, th->text_secondary, clip);
+        y += 27.0f;
+        const uint16_t row_clip = dlg_emit_playlist_list(ui, elem++, playlist_box(x, y, width, fmaxf(26.0f, bottom - y)),
+                                                        count, clip);
+        for (int row = d->pl_first; row < count && row < d->pl_first + d->pl_visible; ++row) {
+            const mzt_portable_match *match = &ipc->portable_matches[row];
+            const char *line = mzt_arena_printf(ui, "%s %s (%s)", match->withdraw ? "Withdraw" : "Accept",
+                match->other, match->label[0] ? match->label : match->basis);
+            const gishur_box pick = playlist_box(x + 1.0f, y + 26.0f * (float)(row - d->pl_first), width - 6.0f, 26.0f);
+            if (row == d->pl_selection) mzt_emit_fill(ui, elem, &pick, 0.0f, th->row_selected, row_clip);
+            const gishur_box text = playlist_box(pick.x + 8.0f, pick.y, pick.width - 16.0f, 26.0f);
+            dlg_emit_playlist_line(ui, elem++, &text, line, th->text_primary, row_clip);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &pick, DACT_PL_PICK_MATCH, row, 0);
+        }
+        return elem;
+    }
+    const char *placeholder = "Destination path";
+    switch (d->pl_action) {
+    case MZT_PLAYLIST_DIALOG_EDIT_COMMENT: placeholder = "Comment"; break;
+    case MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE: placeholder = "/path/to/data.mzt, .mhm, or .mlb"; break;
+    case MZT_PLAYLIST_DIALOG_EXPORT_HISTORY: placeholder = "/path/to/listener.mhm"; break;
+    case MZT_PLAYLIST_DIALOG_EXPORT_LIBRARY: placeholder = "/path/to/library.mlb"; break;
+    default: break;
+    }
+    if (d->pl_action == MZT_PLAYLIST_DIALOG_EXPORT) {
+        static const char *const formats[] = {"M3U8", "CSV", "Portable .mzt"};
+        const int formats_count = d->pl_target.core_id[0] ? 3 : 2;
+        for (int i = 0; i < formats_count; ++i) {
+            const gishur_box format = playlist_box(x + 103.0f * (float)i, y, 98.0f, 26.0f);
+            dlg_emit_btn(ui, elem++, &format, formats[i], false, d->pl_format == i, clip, DACT_PL_FORMAT, i, 0, true);
+        }
+        y += 34.0f;
+        placeholder = d->pl_format == 0 ? "/path/to/playlist.m3u8" : d->pl_format == 1 ? "/path/to/playlist.csv" : "/path/to/playlist.mzt";
+    }
+    const gishur_box path = playlist_box(x, y, width, 28.0f);
+    dlg_emit_input_field(ui, elem++, &path, 0, placeholder, clip);
+    y += 36.0f;
+    if (d->pl_action == MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE) {
+        const char *input_path = p6_text_input_text(&d->inputs[0]);
+        const char *ext = strrchr(input_path, '.');
+        if (ext != NULL && strcasecmp(ext, ".mlb") == 0) {
+            const gishur_box ancestors = playlist_box(x, y, width, 80.0f);
+            dlg_emit_playlist_multiline(ui, elem++, ancestors, 1, "Preceding bundle segments, one path per line, oldest first (optional)", clip);
+        }
+    } else if (d->pl_action == MZT_PLAYLIST_DIALOG_EXPORT_HISTORY) {
+        const gishur_box listener = playlist_box(x, y, width, 28.0f);
+        dlg_emit_input_field(ui, elem++, &listener, 1, "Listener ID (optional, defaults to your listener)", clip);
+        y += 36.0f;
+    }
+    if ((d->pl_action == MZT_PLAYLIST_DIALOG_EXPORT && d->pl_format == 2)
+        || d->pl_action == MZT_PLAYLIST_DIALOG_EXPORT_HISTORY || d->pl_action == MZT_PLAYLIST_DIALOG_EXPORT_LIBRARY) {
+        const gishur_box check = playlist_box(x, y, width, 24.0f);
+        mzt_emit_adwaita_checkbox_row(ui, elem++, &check, "Sharing copy (omit private data)", d->pl_sharing,
+                                      mzt_point_in_box(ui->mouse_x, ui->mouse_y, &check), clip);
+        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &check, DACT_PL_SHARING, 0, 0);
+    }
+    return elem;
+}
 
 void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return;
@@ -1541,7 +2156,11 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     mzt_emit_fill(ui, ID_DLG_HDR, &hdr_box, 8.0f, th->window_base, 0U);
     mzt_emit_fill_xywh(ui, ID_DLG_HDR, cx, cy + hdr_h - 1.0f, cw, 1.0f, 0.0f, th->hairline_dark, 0U);
     gishur_box title_box = {cx + 16.0f, cy + 6.0f, cw - 32.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-    mzt_emit_text(ui, ID_DLG_HDR, &title_box, mzt_dialog_title(d->active),
+    const char *dialog_title = d->active == MZT_DLG_PLAYLIST_ADD && d->pl_edit_match ? "Edit Match"
+        : d->active == MZT_DLG_PLAYLIST_ACTION
+            ? dlg_playlist_action_title(d->pl_action, d->pl_item_id > 0 || d->pl_occurrence[0])
+            : mzt_dialog_title(d->active);
+    mzt_emit_text(ui, ID_DLG_HDR, &title_box, dialog_title,
                   STYLE_HEADING, th->text_primary, false, false, 0U);
 
     /* Scrollable clipped body */
@@ -3164,105 +3783,18 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
 
-    case MZT_DLG_PLAYLIST_IMPORT: {
+    case MZT_DLG_PLAYLIST_IMPORT:
         allow_body_scroll = false;
-        float ih = 0.0f;
-        dlg_emit_wrapped_2lines(
-            ui, elem++, bx, y, bw,
-            "Enter a playlist file path (.m3u, .m3u8, .pls, .xspf) and optional name. Nothing is written until you press Add.",
-            STYLE_SMALL, th->text_secondary, 17.0f, bclip, &ih);
-        y += ih + 8.0f;
-
-        gishur_box in0 = {bx, y, bw - 168.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_input_field(ui, elem++, &in0, 0, "/path/to/playlist.m3u8", bclip);
-        gishur_box browse = {bx + bw - 162.0f, y, 80.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &browse, "Browse...", false, false, bclip,
-                     DACT_PICK_PATH, 0, MZT_PICKER_PLAYLIST, true);
-        gishur_box bld = {bx + bw - 76.0f, y, 76.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &bld, "Match", false, false, bclip, DACT_PL_MATCH, 0, 0, true);
-        y += 32.0f;
-
-        gishur_box in1 = {bx, y, bw - 118.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_input_field(ui, elem++, &in1, 1, "Playlist name (optional, defaults to filename)", bclip);
-        gishur_box ex_chk = {bx + bw - 110.0f, y + 2.0f, 110.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_adwaita_checkbox_row(ui, elem++, &ex_chk, "Exact only", d->pl_exact_only,
-                                      !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ex_chk), bclip);
-        (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &ex_chk, DACT_PL_EXACT_TOGGLE, 0, 0);
-        y += 34.0f;
-
-        float tbl_h = (by + bh) - y;
-        if (tbl_h < 120.0f) tbl_h = 120.0f;
-        gishur_box tbox = {bx, y, bw, tbl_h, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_fill(ui, elem, &tbox, 4.0f, th->surface_content, bclip);
-        mzt_emit_border(ui, elem++, &tbox, 4.0f, 1.0f, th->btn_border, bclip);
-        uint16_t tclip = mzt_push_clip_intersect(ui, &tbox, bclip);
-
-        float hdr_th = 24.0f;
-        float c0 = 84.0f, c1 = 150.0f, c2 = 130.0f, c3 = bw - c0 - c1 - c2;
-        float xs[4] = {bx, bx + c0, bx + c0 + c1, bx + c0 + c1 + c2};
-        float ws[4] = {c0, c1, c2, c3};
-        static const char *const PCOLS[4] = {"Status", "Title", "Artist", "Resolved to"};
-        mzt_emit_fill_xywh(ui, elem, bx, y, bw, hdr_th, 0.0f, th->table_header_bg, tclip);
-        mzt_emit_fill_xywh(ui, elem, bx, y + hdr_th - 1.0f, bw, 1.0f, 0.0f, th->hairline_dark, tclip);
-        for (int ci = 0; ci < 4; ++ci) {
-            if (ci > 0) mzt_emit_fill_xywh(ui, elem, xs[ci], y + 3.0f, 1.0f, hdr_th - 6.0f, 0.0f, th->hairline_dark, tclip);
-            gishur_box hb = {xs[ci] + 6.0f, y, ws[ci] - 12.0f, hdr_th, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem, &hb, PCOLS[ci], STYLE_CAPTION, th->text_primary, true, false, tclip);
-        }
-        elem++;
-
-        const char *cur_path = p6_text_input_text(&d->inputs[0]);
-        const char *cur_name = p6_text_input_text(&d->inputs[1]);
-        bool result_fresh = (ipc != NULL && ipc->playlist_import.has_result &&
-                             ipc->playlist_import.exact_only == d->pl_exact_only &&
-                             (!ipc->playlist_import.has_query ||
-                              (strcmp(ipc->playlist_import.query_path, cur_path) == 0 &&
-                               strcmp(ipc->playlist_import.query_name, cur_name) == 0)));
-        if (result_fresh) {
-            const mzt_playlist_import_result *ir = &ipc->playlist_import;
-            float sum_h = 24.0f;
-            float rows_top = y + hdr_th;
-            float rows_bot = y + tbl_h - sum_h;
-            float ry = rows_top;
-            if (ir->entry_count > 0U) {
-                for (size_t ei = 0U; ei < ir->entry_count && ry + 20.0f <= rows_bot; ++ei) {
-                    const mzt_playlist_import_entry *en = &ir->entries[ei];
-                    float rh = 22.0f;
-                    gishur_box rb = {bx + 1.0f, ry, bw - 2.0f, rh, gishur_attach_idx_invalid(), 0U};
-                    mzt_emit_fill(ui, elem, &rb, 0.0f, (ei % 2U == 1U) ? th->row_alt : th->surface_content, tclip);
-                    mzt_emit_fill_xywh(ui, elem, bx, ry + rh - 1.0f, bw, 1.0f, 0.0f, th->border_subtle, tclip);
-                    uint32_t st_col = (strcasecmp(en->status, "matched") == 0) ? th->ok_text
-                                    : ((strcasecmp(en->status, "approx") == 0) ? th->accent : th->text_muted);
-                    gishur_box b0 = {xs[0] + 6.0f, ry, ws[0] - 10.0f, rh, gishur_attach_idx_invalid(), 0U};
-                    gishur_box b1 = {xs[1] + 6.0f, ry, ws[1] - 10.0f, rh, gishur_attach_idx_invalid(), 0U};
-                    gishur_box b2 = {xs[2] + 6.0f, ry, ws[2] - 10.0f, rh, gishur_attach_idx_invalid(), 0U};
-                    gishur_box b3 = {xs[3] + 6.0f, ry, ws[3] - 10.0f, rh, gishur_attach_idx_invalid(), 0U};
-                    mzt_emit_text(ui, elem, &b0, en->status, STYLE_CAPTION, st_col, false, false, tclip);
-                    mzt_emit_text(ui, elem, &b1, mzt_arena_ellipsize(ui, en->title, b1.width, STYLE_SMALL),
-                                  STYLE_SMALL, th->text_primary, false, false, tclip);
-                    mzt_emit_text(ui, elem, &b2, mzt_arena_ellipsize(ui, en->artist, b2.width, STYLE_SMALL),
-                                  STYLE_SMALL, th->text_secondary, false, false, tclip);
-                    mzt_emit_text(ui, elem++, &b3, mzt_arena_ellipsize(ui, en->resolved[0] ? en->resolved : "-", b3.width, STYLE_SMALL),
-                                  STYLE_SMALL, en->resolved[0] ? th->text_primary : th->text_muted, false, false, tclip);
-                    ry += rh;
-                }
-            }
-            mzt_emit_fill_xywh(ui, elem, bx + 1.0f, rows_bot, bw - 2.0f, sum_h - 1.0f, 0.0f, th->table_header_bg, tclip);
-            mzt_emit_fill_xywh(ui, elem, bx, rows_bot, bw, 1.0f, 0.0f, th->hairline_dark, tclip);
-            gishur_box sb = {bx + 8.0f, rows_bot, bw - 16.0f, sum_h, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem++, &sb, mzt_arena_ellipsize(ui, ir->message, sb.width, STYLE_CAPTION),
-                          STYLE_CAPTION, ir->ok ? (ir->dry_run ? th->text_primary : th->ok_text) : th->err_text,
-                          false, false, tclip);
-        } else {
-            const char *hint = (ipc != NULL && ipc->playlist_import.has_result)
-                ? "Inputs changed. Click Match to preview with current settings, or Add to create."
-                : "Enter a playlist path and click Match to preview, or Add to create.";
-            gishur_box emp = {bx + 10.0f, y + hdr_th + 12.0f, bw - 20.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem++, &emp, hint,
-                          STYLE_SMALL, th->text_muted, false, false, tclip);
-        }
+        elem = dlg_emit_playlist_import(ui, ipc, elem, bx, y, bw, by + bh, bclip);
         break;
-    }
+    case MZT_DLG_PLAYLIST_ADD:
+        allow_body_scroll = false;
+        elem = dlg_emit_playlist_add(ui, ipc, elem, bx, y, bw, by + bh, bclip);
+        break;
+    case MZT_DLG_PLAYLIST_ACTION:
+        allow_body_scroll = false;
+        elem = dlg_emit_playlist_action(ui, ipc, elem, bx, y, bw, by + bh, bclip);
+        break;
 
     case MZT_DLG_PANEL_ORDER: {
         allow_body_scroll = false;
@@ -3797,7 +4329,34 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
         rx -= 84.0f;
         gishur_box badd = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &badd, "Add", true, false, 0U, DACT_PL_IMPORT_RUN, 0, 0, false);
+        const bool enabled = ipc == NULL || (!ipc->playlist_import.pending &&
+            (!ipc->playlist_import.has_result || !ipc->playlist_import.ok || ipc->playlist_import.dry_run));
+        dlg_emit_btn_ex(ui, elem++, &badd, "Add", true, false, enabled, 0U, DACT_PL_IMPORT_RUN, 0, 0, false);
+        break;
+    }
+    case MZT_DLG_PLAYLIST_ADD:
+    case MZT_DLG_PLAYLIST_ACTION: {
+        const gishur_box close = playlist_box(rx - 74.0f, fy, 74.0f, fh);
+        dlg_emit_close_btn(ui, elem++, &close, "Close");
+        rx -= 82.0f;
+        const bool picker = d->active == MZT_DLG_PLAYLIST_ADD;
+        const bool matches = !picker && d->pl_action == MZT_PLAYLIST_DIALOG_MATCHES;
+        const gishur_box apply = playlist_box(rx - 106.0f, fy, 106.0f, fh);
+        const char *verb = picker ? (d->pl_edit_match ? "Replace" : "Add")
+            : matches ? (ipc != NULL && d->pl_rows > 0 && ipc->portable_matches[d->pl_selection].withdraw
+                ? "Withdraw" : "Accept")
+            : d->pl_action == MZT_PLAYLIST_DIALOG_EDIT_COMMENT ? "Save"
+            : d->pl_action == MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE ? "Import" : "Export";
+        const bool busy = ipc != NULL && !picker && ipc->portable_pending;
+        if (!(matches && d->pl_rows == 0) && !busy) {
+            dlg_emit_btn(ui, elem++, &apply, verb, true, false, 0U,
+                         picker ? DACT_PL_CHOOSE_TRACK : DACT_PL_OPERATION, 0, 0, false);
+            rx -= 114.0f;
+        }
+        if (picker && d->pl_edit_match) {
+            const gishur_box clear = playlist_box(lx, fy, 190.0f, fh);
+            dlg_emit_btn(ui, elem++, &clear, "Clear match (mark pending)", false, false, 0U, DACT_PL_CLEAR_TRACK, 0, 0, false);
+        }
         break;
     }
     case MZT_DLG_TRACK_PROPERTIES:
@@ -3812,8 +4371,14 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     /* Transient status notice in footer (centered/left if space permits and no overlap) */
     const char *f_notice = d->notice[0] != '\0' ? d->notice
         : ((ipc != NULL && ipc->dialog_notice[0] != '\0') ? ipc->dialog_notice : "");
+    const bool playlist_dialog = d->active == MZT_DLG_PLAYLIST_ADD || d->active == MZT_DLG_PLAYLIST_ACTION;
+    if (playlist_dialog && !d->notice[0] && ipc != NULL) {
+        f_notice = ipc->playlist_notice_rev != d->pl_notice_seen ? ipc->playlist_notice
+            : ipc->portable_pending && d->active == MZT_DLG_PLAYLIST_ACTION ? "Working..." : "";
+    }
     bool f_err = d->notice[0] != '\0' ? d->notice_is_error
         : (ipc != NULL && ipc->dialog_notice_is_error);
+    if (playlist_dialog && !d->notice[0] && ipc != NULL) f_err = ipc->playlist_notice_error;
     if (f_notice[0] != '\0' && d->active != MZT_DLG_SOURCE_DIRS && d->active != MZT_DLG_GENRE_CURATION &&
         d->active != MZT_DLG_SEMANTIC_SEARCH && d->active != MZT_DLG_KEYBINDINGS) {
         float n_x = (d->active == MZT_DLG_PLAYBACK_PROFILE || d->active == MZT_DLG_TRACK_PROPERTIES ||
@@ -4928,28 +5493,38 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     /* 16. Import Playlist */
     case DACT_PL_EXACT_TOGGLE:
         d->pl_exact_only = !d->pl_exact_only;
-        if (ipc != NULL) mzt_ipc_playlist_import_clear(ipc);
+        mzt_dialogs_playlist_query_changed(ui, ipc);
         return true;
-    case DACT_PL_MATCH:
-    case DACT_PL_IMPORT_RUN: {
-        const char *p = p6_text_input_text(&d->inputs[0]);
-        const char *nm = p6_text_input_text(&d->inputs[1]);
-        bool dry_run = (h->action_id == DACT_PL_MATCH);
-        if (p[0] != '\0' && ipc != NULL) {
-            if (!mzt_ipc_playlist_import_file_ex(ipc, p, nm, d->pl_exact_only, dry_run)) {
-                cat_copy(d->notice, sizeof(d->notice),
-                         dry_run ? "Could not preview playlist matches." : "Could not import playlist.");
-                d->notice_is_error = true;
-            } else {
-                d->notice[0] = '\0';
-                d->notice_is_error = false;
-            }
-        } else {
-            cat_copy(d->notice, sizeof(d->notice), "Enter a playlist file path to import.");
-            d->notice_is_error = true;
+    case DACT_PL_SOURCE:
+        if (d->pl_source != (mzt_playlist_source)h->index) {
+            d->pl_source = (mzt_playlist_source)h->index;
+            (void)p6_text_input_set_text(&d->inputs[0], "");
+            mzt_dialogs_playlist_query_changed(ui, ipc);
+            dlg_focus_input(ui, 0, win);
         }
         return true;
-    }
+    case DACT_PL_MATCH:
+    case DACT_PL_IMPORT_RUN:
+        return dlg_playlist_import(ui, ipc, h->action_id == DACT_PL_MATCH);
+    case DACT_PL_CANDIDATE:
+    case DACT_PL_NO_MATCH:
+        (void)mzt_ipc_playlist_import_choice(ipc, (size_t)h->index, h->action_id == DACT_PL_NO_MATCH);
+        return true;
+    case DACT_PL_SELECT_TRACK:
+    case DACT_PL_PICK_MATCH:
+        d->pl_selection = h->index;
+        return true;
+    case DACT_PL_CHOOSE_TRACK:
+    case DACT_PL_CLEAR_TRACK:
+        return dlg_playlist_choose(ui, ipc, win, h->action_id == DACT_PL_CLEAR_TRACK);
+    case DACT_PL_FORMAT:
+        d->pl_format = h->index;
+        return true;
+    case DACT_PL_SHARING:
+        d->pl_sharing = !d->pl_sharing;
+        return true;
+    case DACT_PL_OPERATION:
+        return dlg_playlist_operation(ui, ipc, win);
 
     /* 17. Panel Order (staged in draft; persisted only on OK) */
     case DACT_PANEL_SELECT:
@@ -5463,6 +6038,12 @@ bool mzt_dialogs_handle_wheel(mzt_ui *ui, float mx, float my, double delta_px,
         }
         return true;
     }
+    if (d->pl_last_first > 0 && mzt_point_in_box(mx, my, &d->pl_list)) {
+        const int step = (int)ceil(fabs(delta_px) / 26.0);
+        const int next = d->pl_first + (delta_px < 0.0 ? -step : step);
+        d->pl_first = next < 0 ? 0 : next > d->pl_last_first ? d->pl_last_first : next;
+        return true;
+    }
     if (mzt_point_in_box(mx, my, &d->card_rect) && !d->sb.dragging) {
         (void)mzt_smooth_apply_wheel(&d->smooth, &d->scroll_y, delta_px, immediate, d->max_scroll, now_ms);
     }
@@ -5473,6 +6054,10 @@ bool mzt_dialogs_handle_text_input(mzt_ui *ui, const char *utf8, size_t len) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE || utf8 == NULL || len == 0U) return false;
     mzt_dialog_state *d = &ui->dlg;
     if (d->combo.open) return true;
+    if (dlg_playlist_multiline_focused(d)) {
+        const size_t caret = d->pl_text.caret;
+        return dlg_playlist_multiline_edit(d, caret, caret, utf8, len);
+    }
     p6_password_field *pw = dlg_password_field(d, dlg_password_focused(d));
     if (d->active == MZT_DLG_SCROBBLE_CREDS && pw != NULL) {
         p6_status ps = p6_password_insert_utf8(pw, utf8, len);
@@ -5630,6 +6215,23 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         return true;
     }
 
+    if (dlg_playlist_multiline_focused(d) && key != SDLK_TAB)
+        return dlg_playlist_multiline_key(ui, key, mod, ipc);
+    if ((d->active == MZT_DLG_PLAYLIST_ADD ||
+         (d->active == MZT_DLG_PLAYLIST_ACTION && d->pl_action == MZT_PLAYLIST_DIALOG_MATCHES))
+        && (key == SDLK_UP || key == SDLK_DOWN || key == SDLK_PAGEUP || key == SDLK_PAGEDOWN)) {
+        const int step = (key == SDLK_PAGEUP || key == SDLK_PAGEDOWN) ? d->pl_visible : 1;
+        const int next = d->pl_selection + ((key == SDLK_UP || key == SDLK_PAGEUP) ? -step : step);
+        d->pl_selection = next < 0 || d->pl_rows == 0 ? 0 : next >= d->pl_rows ? d->pl_rows - 1 : next;
+        if (d->pl_selection < d->pl_first) d->pl_first = d->pl_selection;
+        if (d->pl_selection >= d->pl_first + d->pl_visible) d->pl_first = d->pl_selection - d->pl_visible + 1;
+        return true;
+    }
+    if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+        if (d->active == MZT_DLG_PLAYLIST_ADD) return dlg_playlist_choose(ui, ipc, win, false);
+        if (d->active == MZT_DLG_PLAYLIST_ACTION) return dlg_playlist_operation(ui, ipc, win);
+    }
+
     /* Active plain p6_text_input keyboard handling */
     for (int i = 0; i < 3; ++i) {
         if (!d->inputs[i].focused) continue;
@@ -5653,11 +6255,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
                     }
                 }
             } else if (d->active == MZT_DLG_PLAYLIST_IMPORT) {
-                const char *p = p6_text_input_text(&d->inputs[0]);
-                const char *nm = p6_text_input_text(&d->inputs[1]);
-                if (p[0] != '\0' && ipc != NULL) {
-                    (void)mzt_ipc_playlist_import_file_ex(ipc, p, nm, d->pl_exact_only, true);
-                }
+                return dlg_playlist_import(ui, ipc, true);
             } else if (d->active == MZT_DLG_SCROBBLE_CREDS) {
                 dlg_submit_scrobble_creds(ui, ipc, win);
             } else if (d->active == MZT_DLG_CHECKPOINT_RESTORE && d->inputs[0].focused) {
@@ -5679,7 +6277,9 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
                 else if (i == 2 && (dlg_scrobble_is_lastfm(d) || !d->scrob_edit_mode)) dlg_focus_input(ui, 1, win);
                 else dlg_focus_input(ui, dlg_scrobble_is_lastfm(d) ? SCROB_API_SECRET : SCROB_TOKEN, win);
             } else if (d->active == MZT_DLG_LINK_ROOTS || d->active == MZT_DLG_PLAYLIST_IMPORT ||
-                       d->active == MZT_DLG_GENRE_CURATION) {
+                       d->active == MZT_DLG_GENRE_CURATION ||
+                       (d->active == MZT_DLG_PLAYLIST_ACTION && (d->pl_action == MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE
+                        || d->pl_action == MZT_PLAYLIST_DIALOG_EXPORT_HISTORY))) {
                 dlg_focus_input(ui, (i + 1) % 2, win);
             }
             return true;
@@ -5690,9 +6290,8 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         bool changed = false;
         (void)p6_text_input_handle_key(&d->inputs[i], key, mod, (uint64_t)dlg_now_ms(), vw_in, &geom, &changed);
         if (changed && d->active == MZT_DLG_RANKING && i == 0) d->ranking_draft_dirty = true;
-        if (changed && d->active == MZT_DLG_PLAYLIST_IMPORT && ipc != NULL) {
-            mzt_ipc_playlist_import_clear(ipc);
-        }
+        if (changed && (d->active == MZT_DLG_PLAYLIST_IMPORT || d->active == MZT_DLG_PLAYLIST_ADD))
+            mzt_dialogs_playlist_query_changed(ui, ipc);
         mzt_sync_text_input_mode(ui, win);
         return true;
     }

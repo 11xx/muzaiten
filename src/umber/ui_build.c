@@ -7762,6 +7762,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             /* Saved / imported playlist match-state styling (matches Qt PlaylistView roles). */
             int pl_match_kind = 0; /* 0=matched/normal, 1=approx, 2=multi, 3=pending, 4=missing */
             const char *pl_status_tag = NULL;
+            const bool pl_route_blocked = pl_row != NULL && pl_row->route_kind[0] != '\0';
             if (pl_row != NULL && pl_row->status[0] != '\0') {
                 if (strcasecmp(pl_row->status, "approximate") == 0) {
                     pl_match_kind = 1;
@@ -7825,6 +7826,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             const char *disp_title = (pl_status_tag != NULL)
                 ? mzt_arena_printf(ui, "%s %s", t_title, pl_status_tag)
                 : t_title;
+            if (pl_route_blocked) disp_title = mzt_arena_printf(ui, "⊘ %s", disp_title);
             disp_title = queue_indicator_title(ui, ipc, queue_track, disp_title);
             int priority = queue_priority(ipc, queue_track, ui->view == MZT_VIEW_QUEUE);
 
@@ -7845,6 +7847,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     fg_pri = queue_track->missing ? th->err_text : th->text_muted;
                     fg_sec = fg_pri;
                     fg_mut = fg_pri;
+                } else if (pl_route_blocked) {
+                    fg_pri = fg_sec = fg_mut = th->text_muted;
                 }
 
                 if (ck == COL_KIND_ART) {

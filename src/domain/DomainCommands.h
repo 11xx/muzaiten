@@ -185,6 +185,8 @@ struct PlaylistOccurrencePrivateMetadata {
     std::optional<std::int64_t> addedAt = {};
     std::optional<std::int64_t> modifiedAt = {};
     bool clearCandidates = false;
+    std::optional<std::vector<std::string>> candidatePaths = {};
+    std::optional<std::string> reviewStatus = {};
     bool clearExtensionOrigin = false;
     std::optional<std::string> extensionId = {};
     std::optional<std::string> service = {};
@@ -224,6 +226,10 @@ struct UpdatePlaylistOccurrence {
     std::string playlist, occurrence;
     PlaylistOccurrenceInput value;
 };
+struct UpdatePlaylistOccurrences {
+    std::string playlist;
+    std::vector<UpdatePlaylistOccurrence> updates;
+};
 struct RemovePlaylistOccurrences {
     std::string playlist;
     std::vector<std::string> occurrences;
@@ -239,7 +245,7 @@ struct RestorePlaylistOccurrences {
 
 struct PlaylistCommand {
     std::variant<CreatePlaylist, UpdatePlaylist, AppendPlaylistOccurrences, UpdatePlaylistOccurrence,
-        RemovePlaylistOccurrences, ReorderPlaylistOccurrences, RestorePlaylistOccurrences> body;
+        RemovePlaylistOccurrences, ReorderPlaylistOccurrences, RestorePlaylistOccurrences, UpdatePlaylistOccurrences> body;
 };
 
 struct QueueOccurrenceInput {

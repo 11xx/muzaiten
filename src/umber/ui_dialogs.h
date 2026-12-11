@@ -37,6 +37,8 @@ typedef enum mzt_dialog_id {
     MZT_DLG_PLAYBACK_RESUME,    /* 19. Playback Resume */
     MZT_DLG_SCROBBLE_CREDS,     /* 20. Scrobbler Credentials / Add Destination */
     MZT_DLG_TRACK_INFO_CFG,     /* 21. Configure Track Information */
+    MZT_DLG_PLAYLIST_ADD,
+    MZT_DLG_PLAYLIST_ACTION,
     MZT_DLG_COUNT
 } mzt_dialog_id;
 
@@ -93,6 +95,22 @@ typedef struct mzt_keybinding {
     SDL_Keycode default_key;
     SDL_Keymod default_mod;
 } mzt_keybinding;
+
+typedef enum mzt_playlist_dialog_action {
+    MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE,
+    MZT_PLAYLIST_DIALOG_EXPORT,
+    MZT_PLAYLIST_DIALOG_EXPORT_HISTORY,
+    MZT_PLAYLIST_DIALOG_EXPORT_LIBRARY,
+    MZT_PLAYLIST_DIALOG_EDIT_COMMENT,
+    MZT_PLAYLIST_DIALOG_MATCHES,
+} mzt_playlist_dialog_action;
+
+typedef struct mzt_playlist_text {
+    char *data;
+    size_t length;
+    size_t caret;
+    bool select_all;
+} mzt_playlist_text;
 
 typedef struct mzt_dialog_state {
     mzt_dialog_id active;
@@ -249,6 +267,20 @@ typedef struct mzt_dialog_state {
     bool link_add_open;
     int link_selected_idx;
     bool pl_exact_only;
+    mzt_playlist_source pl_source;
+    mzt_playlist_dialog_action pl_action;
+    mzt_playlist_text pl_text;
+    mzt_playlist_candidate *pl_candidates;
+    size_t pl_candidate_count;
+    mzt_playlist_info pl_target;
+    int64_t pl_item_id;
+    char pl_occurrence[128], pl_recording[128];
+    char pl_context[640];
+    char pl_last_added[PATH_MAX];
+    int pl_selection, pl_first, pl_last_first, pl_visible, pl_rows, pl_format;
+    gishur_box pl_list;
+    bool pl_edit_match, pl_sharing;
+    uint64_t pl_notice_seen;
     int rank_selected_idx;
     int sem_selected_idx;
 } mzt_dialog_state;
@@ -264,6 +296,12 @@ void mzt_dialogs_open_track_properties_ex(mzt_ui *ui, const char *path, const ch
 void mzt_dialogs_open_scrobble_creds(mzt_ui *ui, const mzt_scrobbler_dest *edit_dest,
                                      mzt_ipc *ipc, SDL_Window *win);
 void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win);
+void mzt_dialogs_open_playlist_add(mzt_ui *ui, const mzt_playlist_info *playlist, const mzt_playlist_track *track,
+                                   mzt_ipc *ipc, SDL_Window *win);
+void mzt_dialogs_open_playlist_action(mzt_ui *ui, mzt_playlist_dialog_action action, const mzt_playlist_info *playlist,
+                                      const mzt_playlist_track *track, const char *path, mzt_ipc *ipc, SDL_Window *win);
+void mzt_dialogs_playlist_query_changed(mzt_ui *ui, mzt_ipc *ipc);
+bool mzt_dialogs_handle_drop(mzt_ui *ui, const SDL_Event *event, mzt_ipc *ipc, SDL_Window *win);
 
 const char *mzt_dialog_title(mzt_dialog_id id);
 bool mzt_dialog_from_name(const char *name, mzt_dialog_id *out);

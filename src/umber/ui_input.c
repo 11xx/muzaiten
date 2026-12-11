@@ -62,6 +62,11 @@ typedef enum mzt_ctx_action {
     CTX_Q_GO_TO_ALBUM,
     CTX_Q_GO_TO_ARTIST,
     CTX_Q_EXT_RADIO,
+    CTX_PL_WORKFLOW,
+    CTX_PL_EDIT_MATCH,
+    CTX_PL_EDIT_COMMENT,
+    CTX_PL_INSPECT_MATCHES,
+    CTX_PL_MOVE,
     CTX_Q_MOVE_TOP,
     CTX_Q_MOVE_BOTTOM,
     CTX_Q_MOVE_AFTER_PLAYING,
@@ -459,6 +464,23 @@ static bool remove_selected_queue_rows(mzt_ui *ui, mzt_ipc *ipc,
         mzt_ui_set_notice(ui, n > 1U ? "Removed selected tracks from queue" : "Removed track from queue");
     }
     return ok;
+}
+
+static const mzt_playlist_info *active_playlist(const mzt_ui *ui, const mzt_ipc_state *st) {
+    if (st == NULL || ui->selected_is_snapshot || ui->selected_playlist < 0 ||
+        (size_t)ui->selected_playlist >= st->playlist_count) return NULL;
+    return &st->playlists[ui->selected_playlist];
+}
+
+static const mzt_playlist_track *active_playlist_track(const mzt_ui *ui, const mzt_ipc_state *st, int row) {
+    const mzt_playlist_info *playlist = active_playlist(ui, st);
+    if (playlist == NULL || row < 0 || (size_t)row >= st->playlist_track_count) return NULL;
+    if (st->conn == MZT_CONN_CONNECTED) {
+        const bool same = playlist->core_id[0] ? strcmp(playlist->core_id, st->loaded_playlist_core_id) == 0
+                                             : playlist->id == st->loaded_playlist_id;
+        if (!same) return NULL;
+    }
+    return &st->playlist_tracks[row];
 }
 
 static bool remove_selected_playlist_rows(mzt_ui *ui, mzt_ipc *ipc, int fallback_row) {
@@ -2244,6 +2266,10 @@ void mzt_ctx_sync_track_flags(mzt_ui *ui, const mzt_ipc_state *st) {
     }
 }
 
+static void playlist_workflow_item(mzt_ui *ui, const char *label, const char *key, mzt_menu_action action) {
+    mzt_ctx_menu_add_item(ui, label, key, CTX_PL_WORKFLOW, (int)action, NULL);
+}
+
 static void open_track_ctx_menu(mzt_ui *ui, float mx, float my,
                                 const mzt_visible_row_meta *rm, const mzt_ipc_state *st) {
     mzt_ctx_menu_begin(ui, mx, my);
@@ -2273,6 +2299,23 @@ static void open_track_ctx_menu(mzt_ui *ui, float mx, float my,
     mzt_ctx_menu_add_item(ui, lbl_aq, "Space", CTX_TRACK_ADD_QUEUE, 0, NULL);
     mzt_ctx_menu_add_item(ui, lbl_ap, "a", CTX_TRACK_ADD_PLAYLIST, 0, NULL);
     if (ui->view == MZT_VIEW_PLAYLISTS && !ui->selected_is_snapshot) {
+        const mzt_playlist_track *item = rm != NULL ? active_playlist_track(ui, st, rm->global_index) : NULL;
+        if (item != NULL) {
+            ui->ctx_menu.target_playlist_item_id = item->item_id;
+            cat_copy(ui->ctx_menu.target_occ, sizeof(ui->ctx_menu.target_occ), item->occurrence_id);
+            mzt_ctx_menu_add_item(ui, "Edit match...", "e", CTX_PL_EDIT_MATCH, 0, NULL);
+            mzt_ctx_menu_add_item(ui, "Edit comment...", "c", CTX_PL_EDIT_COMMENT, 0, NULL);
+            if (item->recording_id[0])
+                mzt_ctx_menu_add_item(ui, "Inspect recording matches...", NULL, CTX_PL_INSPECT_MATCHES, 0, NULL);
+            mzt_ctx_menu_add_item(ui, "Move up", NULL, CTX_PL_MOVE, -1, NULL);
+            mzt_ctx_menu_add_item(ui, "Move down", NULL, CTX_PL_MOVE, 1, NULL);
+            mzt_ctx_menu_add_item(ui, "Move to top", NULL, CTX_PL_MOVE, -2, NULL);
+            mzt_ctx_menu_add_item(ui, "Move to bottom", NULL, CTX_PL_MOVE, 2, NULL);
+        }
+        playlist_workflow_item(ui, "Remove missing tracks from playlist", NULL, MZT_ACT_PL_REMOVE_MISSING);
+        playlist_workflow_item(ui, "Remove duplicates", "Ctrl+U", MZT_ACT_PL_DEDUPE);
+        playlist_workflow_item(ui, "Undo", "Ctrl+Z", MZT_ACT_PL_UNDO);
+        playlist_workflow_item(ui, "Redo", "Ctrl+Shift+Z", MZT_ACT_PL_REDO);
         mzt_ctx_menu_add_item(ui, sel_n > 1 ? "Remove selected from Playlist" : "Remove from Playlist",
                               "Del", CTX_TRACK_REMOVE_FROM_PL, 0, NULL);
     }
@@ -2428,6 +2471,17 @@ static void open_playlist_ctx_menu(mzt_ui *ui, float mx, float my, bool is_snap,
         mzt_ctx_menu_add_item(ui, "Play", NULL, CTX_PL_PLAY, pl_idx, NULL);
         mzt_ctx_menu_add_item(ui, "Play Next", NULL, CTX_PL_PLAY_NEXT, pl_idx, NULL);
         mzt_ctx_menu_add_item(ui, "Add to Queue", NULL, CTX_PL_ADD_QUEUE, pl_idx, NULL);
+        mzt_ctx_menu_add_sep(ui);
+        playlist_workflow_item(ui, "Add song...", NULL, MZT_ACT_PL_ADD_SONG);
+        playlist_workflow_item(ui, "Import playlist...", NULL, MZT_ACT_PL_IMPORT);
+        playlist_workflow_item(ui, "Import portable data...", NULL, MZT_ACT_PL_IMPORT_PORTABLE);
+        playlist_workflow_item(ui, "Export playlist...", NULL, MZT_ACT_PL_EXPORT);
+        playlist_workflow_item(ui, "Export listener history (.mhm)...", NULL, MZT_ACT_PL_EXPORT_HISTORY);
+        playlist_workflow_item(ui, "Export library bundle (.mlb)...", NULL, MZT_ACT_PL_EXPORT_LIBRARY);
+        playlist_workflow_item(ui, "Edit playlist comment...", NULL, MZT_ACT_PL_COMMENT);
+        playlist_workflow_item(ui, "Resolve multi-matches (best guess)", NULL, MZT_ACT_PL_RESOLVE_MULTI);
+        playlist_workflow_item(ui, "Remove missing tracks", NULL, MZT_ACT_PL_REMOVE_MISSING);
+        playlist_workflow_item(ui, "Remove duplicates", "Ctrl+U", MZT_ACT_PL_DEDUPE);
         mzt_ctx_menu_add_sep(ui);
         mzt_ctx_menu_add_item(ui, "New Playlist...", NULL, CTX_PL_NEW, pl_idx, NULL);
         mzt_ctx_menu_add_item(ui, "Rename", "F2", CTX_PL_RENAME, pl_idx, NULL);
@@ -2968,6 +3022,7 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
     cat_copy(t_album, sizeof(t_album), ui->ctx_menu.target_album);
     int t_row = ui->ctx_menu.target_row;
     int t_pl = ui->ctx_menu.target_playlist_idx;
+    int64_t t_item = ui->ctx_menu.target_playlist_item_id;
 
     mzt_ctx_menu_close(ui);
 
@@ -3331,6 +3386,27 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
                                "Save", "", false, 0, NULL, win);
         return true;
 
+    case CTX_PL_WORKFLOW:
+        return mzt_ui_execute_menu_action(ui, (mzt_menu_action)it.arg_int, ipc, win);
+    case CTX_PL_EDIT_MATCH:
+    case CTX_PL_EDIT_COMMENT:
+    case CTX_PL_INSPECT_MATCHES:
+    case CTX_PL_MOVE: {
+        const mzt_playlist_info *playlist = active_playlist(ui, st);
+        const mzt_playlist_track *item = active_playlist_track(ui, st, t_row);
+        if (item == NULL || item->item_id != t_item || strcmp(item->occurrence_id, t_occ) != 0) return true;
+        if (it.action_id == CTX_PL_EDIT_MATCH) mzt_dialogs_open_playlist_add(ui, playlist, item, ipc, win);
+        else if (it.action_id == CTX_PL_EDIT_COMMENT)
+            mzt_dialogs_open_playlist_action(ui, MZT_PLAYLIST_DIALOG_EDIT_COMMENT, playlist, item, NULL, ipc, win);
+        else if (it.action_id == CTX_PL_INSPECT_MATCHES)
+            mzt_dialogs_open_playlist_action(ui, MZT_PLAYLIST_DIALOG_MATCHES, playlist, item, NULL, ipc, win);
+        else {
+            const int destination = it.arg_int == -2 ? 0 : it.arg_int == 2 ? (int)st->playlist_track_count
+                                  : it.arg_int < 0 ? t_row - 1 : t_row + 2;
+            (void)commit_playlist_row_reorder(ui, ipc, t_row, destination);
+        }
+        return true;
+    }
     case CTX_PL_PLAY:
         if (ipc != NULL && st != NULL && t_pl >= 0 && (size_t)t_pl < st->playlist_count) {
             mzt_ipc_playlist_play(ipc, st->playlists[t_pl].id, st->playlists[t_pl].core_id, -1);
@@ -3965,6 +4041,44 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
     case MZT_ACT_PL_IMPORT:
         mzt_dialogs_open(ui, MZT_DLG_PLAYLIST_IMPORT, ipc, win);
         break;
+    case MZT_ACT_PL_IMPORT_PORTABLE:
+    case MZT_ACT_PL_EXPORT_HISTORY:
+    case MZT_ACT_PL_EXPORT_LIBRARY:
+        mzt_dialogs_open_playlist_action(ui,
+            action_id == MZT_ACT_PL_IMPORT_PORTABLE ? MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE
+            : action_id == MZT_ACT_PL_EXPORT_HISTORY ? MZT_PLAYLIST_DIALOG_EXPORT_HISTORY
+            : MZT_PLAYLIST_DIALOG_EXPORT_LIBRARY, NULL, NULL, NULL, ipc, win);
+        break;
+    case MZT_ACT_PL_ADD_SONG:
+    case MZT_ACT_PL_EXPORT:
+    case MZT_ACT_PL_COMMENT:
+    case MZT_ACT_PL_RESOLVE_MULTI:
+    case MZT_ACT_PL_REMOVE_MISSING:
+    case MZT_ACT_PL_DEDUPE:
+    case MZT_ACT_PL_UNDO:
+    case MZT_ACT_PL_REDO: {
+        const mzt_playlist_info *playlist = active_playlist(ui, st);
+        if (playlist == NULL || ipc == NULL) {
+            mzt_ui_set_notice(ui, action_id == MZT_ACT_PL_UNDO ? "Playlist undo is unavailable"
+                : action_id == MZT_ACT_PL_REDO ? "Playlist redo is unavailable" : "Select a playlist first");
+            break;
+        }
+        if (action_id == MZT_ACT_PL_ADD_SONG) {
+            mzt_dialogs_open_playlist_add(ui, playlist, NULL, ipc, win);
+        } else if (action_id == MZT_ACT_PL_EXPORT || action_id == MZT_ACT_PL_COMMENT) {
+            mzt_dialogs_open_playlist_action(ui, action_id == MZT_ACT_PL_EXPORT ? MZT_PLAYLIST_DIALOG_EXPORT
+                : MZT_PLAYLIST_DIALOG_EDIT_COMMENT, playlist, NULL, NULL, ipc, win);
+        } else {
+            const int64_t id = playlist->id;
+            const char *core_id = playlist->core_id;
+            bool sent = action_id == MZT_ACT_PL_RESOLVE_MULTI ? mzt_ipc_playlist_resolve_multi(ipc, id, core_id)
+                : action_id == MZT_ACT_PL_REMOVE_MISSING ? mzt_ipc_playlist_remove_missing(ipc, id, core_id)
+                : action_id == MZT_ACT_PL_DEDUPE ? mzt_ipc_playlist_remove_duplicates(ipc, id, core_id)
+                : mzt_ipc_playlist_history(ipc, id, core_id, action_id == MZT_ACT_PL_REDO);
+            if (!sent) mzt_ui_set_notice(ui, "Could not send the playlist action");
+        }
+        break;
+    }
     case MZT_ACT_PL_PLAY:
         if (ipc != NULL && st != NULL && !ui->selected_is_snapshot &&
             ui->selected_playlist >= 0 && (size_t)ui->selected_playlist < st->playlist_count) {
@@ -6776,6 +6890,19 @@ static bool dispatch_playlists_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
     int cur = (ui->focused_row >= 0) ? ui->focused_row : ui->selected_row;
     const char *cur_path = (cur >= 0) ? resolve_row_path(ui, st, cur) : NULL;
 
+    if (!alt && ctrl && key == SDLK_Z)
+        return mzt_ui_execute_menu_action(ui, shift ? MZT_ACT_PL_REDO : MZT_ACT_PL_UNDO, ipc, win);
+    if (!alt && ctrl && !shift && key == SDLK_U)
+        return mzt_ui_execute_menu_action(ui, MZT_ACT_PL_DEDUPE, ipc, win);
+    if (!alt && !ctrl && !shift && (key == SDLK_E || key == SDLK_C)) {
+        const mzt_playlist_track *item = active_playlist_track(ui, st, cur);
+        const mzt_playlist_info *playlist = active_playlist(ui, st);
+        if (item == NULL) return false;
+        if (key == SDLK_E) mzt_dialogs_open_playlist_add(ui, playlist, item, ipc, win);
+        else mzt_dialogs_open_playlist_action(ui, MZT_PLAYLIST_DIALOG_EDIT_COMMENT, playlist, item, NULL, ipc, win);
+        return true;
+    }
+
     if ((!ctrl && !alt && key == SDLK_SLASH) || (ctrl && !shift && key == SDLK_S)) {
         mzt_psb_open(ui, MZT_PSB_PLAYLISTS, win);
         return true;
@@ -8880,9 +9007,8 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         }
         if (ui->dlg.active != MZT_DLG_NONE) {
             bool handled = mzt_dialogs_handle_text_input(ui, ev->text.text, add);
-            if (handled && ui->dlg.active == MZT_DLG_PLAYLIST_IMPORT && ipc != NULL) {
-                mzt_ipc_playlist_import_clear(ipc);
-            }
+            if (handled && (ui->dlg.active == MZT_DLG_PLAYLIST_IMPORT || ui->dlg.active == MZT_DLG_PLAYLIST_ADD))
+                mzt_dialogs_playlist_query_changed(ui, ipc);
             return handled;
         }
         uint32_t ti_style = STYLE_SMALL;
@@ -9485,10 +9611,8 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 else mzt_ipc_queue_undo(ipc);
                 return true;
             }
-            if (ui->view == MZT_VIEW_PLAYLISTS) {
-                mzt_ui_set_notice(ui, shift ? "Playlist redo is unavailable" : "Playlist undo is unavailable");
-                return true;
-            }
+            if (ui->view == MZT_VIEW_PLAYLISTS)
+                return mzt_ui_execute_menu_action(ui, shift ? MZT_ACT_PL_REDO : MZT_ACT_PL_UNDO, ipc, win);
         }
         if (ctrl && key == SDLK_F) {
             mzt_psb_target pt = panel_search_target_for_view(ui);

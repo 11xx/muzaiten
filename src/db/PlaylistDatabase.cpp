@@ -496,7 +496,7 @@ QVector<qint64> PlaylistDatabase::appendItems(qint64 playlistId, const QVector<P
     return ids;
 }
 
-QVector<PlaylistItem> PlaylistDatabase::appendItemsWithRows(qint64 playlistId, const QVector<PlaylistItem> &items)
+QVector<PlaylistItem> PlaylistDatabase::appendItemsWithRows(qint64 playlistId, const QVector<PlaylistItem> &items, bool restoreIds)
 {
     MUZAITEN_ASSERT_NOT_GUI("PlaylistDatabase::appendItemsWithRows");
     if (items.isEmpty()) return {};
@@ -515,8 +515,8 @@ QVector<PlaylistItem> PlaylistDatabase::appendItemsWithRows(qint64 playlistId, c
     SqlUtil::Query query(m_db);
     if (!query.prepare(QStringLiteral(
         "INSERT INTO playlist_items(playlist_id, ordinal, track_path, title_snapshot, "
-        "artist_snapshot, album_snapshot, duration_ms, added_at, modified_at, comment, query, status, candidates, external_id, source_text) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"))) {
+        "artist_snapshot, album_snapshot, duration_ms, added_at, modified_at, comment, query, status, candidates, external_id, source_text, id) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"))) {
         m_lastError = query.lastError().text();
         return {};
     }
@@ -543,6 +543,7 @@ QVector<PlaylistItem> PlaylistDatabase::appendItemsWithRows(qint64 playlistId, c
         query.bindValue(12, candidatesToJson(item.candidatePaths));
         query.bindValue(13, item.externalId);
         query.bindValue(14, item.sourceText);
+        query.bindValue(15, restoreIds ? QVariant(item.id) : QVariant{});
         if (!query.exec()) { m_lastError = query.lastError().text(); return {}; }
         item.id = query.lastInsertId().toLongLong();
         rows.push_back(std::move(item));

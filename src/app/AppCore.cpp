@@ -9287,7 +9287,8 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
     }
 
     if (command == QLatin1String("portable-prepare") || command == QLatin1String("portable-import")
-        || command == QLatin1String("portable-export") || command == QLatin1String("portable-match"))
+        || command == QLatin1String("portable-export") || command == QLatin1String("portable-match")
+        || command == QLatin1String("portable-matches"))
         return handlePortableIpc(command, args);
     if (command == QLatin1String("genre-settings-edit")) {
         using namespace muzaiten::domain;

@@ -159,6 +159,29 @@ playlist)" variants for queueing something transient without touching the
 playlist. Right-click the queue and choose `Detach queue from playlist` to
 break the link; saved queues are managed from the same view as playlists.
 
+## Imported playlists in Umber
+
+Open **Playlists > Import playlist...** and choose **File path**, **Paste
+tracklist**, or **URL**. The URL mode uses `yt-dlp` for YouTube and YouTube
+Music playlists. Dropping an M3U, M3U8, PLS, XSPF, CSV, TXT, or JSONL file
+opens the import preview. Use **Match** to review candidates and confidence,
+then cycle a row's candidates or choose **No match**. **Add** saves the
+playlist in input order, including unresolved rows.
+
+Use **Add song...** to search and append library tracks. On a playlist row,
+press `e` to replace or clear the match. The picker shows the original import
+text and any saved candidates. Press `c` to edit a track comment. Use
+`Ctrl+U` to remove duplicates and `Ctrl+Z` or `Ctrl+Shift+Z` to undo or redo a
+playlist edit. A row marked ⊘ needs a playback route before it can play.
+
+**Export playlist...** writes M3U8 or CSV. In a Core library, the Playlists
+menu also exports portable playlists (.mzt), listener history (.mhm), and
+library bundles (.mlb). Sharing copies omit private data by default.
+Choose **Import portable data...** or drop a portable file. For an incremental
+library bundle, enter the paths to its preceding segments in order, oldest
+first. To review qualified identity links in a Core playlist, right-click a
+track and choose **Inspect recording matches...**.
+
 ## Saved queues
 
 Saved queues sit at the bottom of the playlist list in three foldable

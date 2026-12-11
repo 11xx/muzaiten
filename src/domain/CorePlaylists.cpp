@@ -329,6 +329,10 @@ Bytes playlistFingerprint(const PlaylistCommand &command, std::optional<std::uin
             if (input.privateMetadata->modifiedAt)
                 setMember(meta, "modified_at", number(static_cast<std::size_t>(std::max<std::int64_t>(0, *input.privateMetadata->modifiedAt))));
             if (input.privateMetadata->clearCandidates) setMember(meta, "clear_candidates", Value{true});
+            if (input.privateMetadata->candidatePaths)
+                setMember(meta, "candidates", orderArray(*input.privateMetadata->candidatePaths));
+            if (input.privateMetadata->reviewStatus)
+                setMember(meta, "review_status", stringValue(*input.privateMetadata->reviewStatus));
             if (input.privateMetadata->clearExtensionOrigin) setMember(meta, "clear_extension_origin", Value{true});
             if (input.privateMetadata->extensionId) setMember(meta, "extension", stringValue(*input.privateMetadata->extensionId));
             if (input.privateMetadata->service) setMember(meta, "service", stringValue(*input.privateMetadata->service));
@@ -374,6 +378,17 @@ Bytes playlistFingerprint(const PlaylistCommand &command, std::optional<std::uin
         } else if constexpr (std::is_same_v<T, UpdatePlaylistOccurrence>) {
             setMember(value, "occurrence", stringValue(edit.occurrence));
             setMember(value, "value", encodeInput(edit.value));
+        } else if constexpr (std::is_same_v<T, UpdatePlaylistOccurrences>) {
+            if (edit.updates.size() > CatalogueBatch::maxRecords)
+                fail(CoreErrorCode::ResourceRefused, "Too many playlist updates");
+            Value::Array inputs;
+            for (const auto &update : edit.updates) {
+                auto input = object();
+                setMember(input, "occurrence", stringValue(update.occurrence));
+                setMember(input, "value", encodeInput(update.value));
+                inputs.push_back(std::move(input));
+            }
+            setMember(value, "updates", Value{std::move(inputs)});
         } else if constexpr (std::is_same_v<T, RemovePlaylistOccurrences>) {
             setMember(value, "occurrences", orderArray(edit.occurrences));
         }
@@ -3972,6 +3987,7 @@ void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurre
         const auto &meta = *input.privateMetadata;
         const bool hasPatch = meta.query.has_value() || meta.externalId.has_value()
             || meta.addedAt.has_value() || meta.modifiedAt.has_value() || meta.clearCandidates
+            || meta.candidatePaths.has_value() || meta.reviewStatus.has_value()
             || meta.clearExtensionOrigin || meta.extensionId.has_value()
             || meta.service.has_value() || meta.serviceKey.has_value() || meta.mediaUri.has_value()
             || meta.suppliedTitle.has_value() || meta.suppliedArtist.has_value()
@@ -3996,8 +4012,16 @@ void savePlaylistOccurrenceSidecars(const Database &db, std::string_view occurre
                 setMember(payload, "added_at", Value{static_cast<std::uint64_t>(std::max<std::int64_t>(0, *meta.addedAt))});
             if (meta.modifiedAt)
                 setMember(payload, "modified_at", Value{static_cast<std::uint64_t>(std::max<std::int64_t>(0, *meta.modifiedAt))});
-            if (meta.clearCandidates)
+            if (meta.clearCandidates) {
+                eraseMember(payload, "candidates");
                 setMember(payload, "candidates_cleared", Value{true});
+            }
+            if (meta.candidatePaths) {
+                eraseMember(payload, "candidates_cleared");
+                setMember(payload, "candidates", orderArray(*meta.candidatePaths));
+            }
+            if (meta.reviewStatus)
+                setMember(payload, "review_status", stringValue(*meta.reviewStatus));
             if (meta.clearExtensionOrigin) {
                 eraseMember(payload, "extension");
                 eraseMember(payload, "service");
@@ -4109,6 +4133,13 @@ CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &comm
                 || !std::ranges::includes(all, distinct))
                 fail(CoreErrorCode::Rejected, "Invalid playlist occurrence order");
         };
+        const auto updateOccurrence = [&](const UpdatePlaylistOccurrence &edit) {
+            if (std::ranges::find(order, edit.occurrence) == order.end())
+                fail(CoreErrorCode::Rejected, "Playlist occurrence is unavailable");
+            const auto occRid = *identityRow(db, edit.occurrence);
+            saveOccurrence(db, row, occRid, checkedOccurrence(edit.value, edit.occurrence));
+            savePlaylistOccurrenceSidecars(db, edit.occurrence, occRid, edit.value, cancelled);
+        };
         std::visit(Visit{
             [](const CreatePlaylist &) {},
             [&](const UpdatePlaylist &edit) {
@@ -4125,12 +4156,15 @@ CoreCommandOutcome writePlaylist(const Database &db, const PlaylistCommand &comm
                 all.insert(outcome.occurrenceIds.begin(), outcome.occurrenceIds.end());
                 order.insert(order.end(), outcome.occurrenceIds.begin(), outcome.occurrenceIds.end());
             },
-            [&](const UpdatePlaylistOccurrence &edit) {
-                if (std::ranges::find(order, edit.occurrence) == order.end())
-                    fail(CoreErrorCode::Rejected, "Playlist occurrence is unavailable");
-                const auto occRid = *identityRow(db, edit.occurrence);
-                saveOccurrence(db, row, occRid, checkedOccurrence(edit.value, edit.occurrence));
-                savePlaylistOccurrenceSidecars(db, edit.occurrence, occRid, edit.value, cancelled);
+            updateOccurrence,
+            [&](const UpdatePlaylistOccurrences &edit) {
+                std::set<std::string> seen;
+                for (const auto &update : edit.updates) {
+                    if (cancelled && cancelled()) fail(CoreErrorCode::Cancelled, "Playlist command cancelled");
+                    if (update.playlist != edit.playlist || !seen.insert(update.occurrence).second)
+                        fail(CoreErrorCode::Rejected, "Invalid playlist occurrence update");
+                    updateOccurrence(update);
+                }
             },
             [&](const RemovePlaylistOccurrences &edit) {
                 const std::set<std::string> removed(edit.occurrences.begin(), edit.occurrences.end());

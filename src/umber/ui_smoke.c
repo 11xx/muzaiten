@@ -2875,6 +2875,206 @@ done:
     return ok;
 }
 
+static bool smoke_s3c_playlist_resolution_portable(mzt_renderer *rnd, int width, int height) {
+    int sockets[2] = {-1, -1};
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    umber_frame frame;
+    char wire[16384];
+    char mock_preview[8192];
+    char stage_root[] = "/tmp/umber-transfer.XXXXXX";
+    char source_path[PATH_MAX] = "";
+    char stage_path[PATH_MAX] = "";
+    char staged_file[PATH_MAX] = "";
+    const char *step = "handshake";
+    bool ok = false;
+    if (ui == NULL || ipc == NULL || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sockets) != 0 ||
+        !mzt_ipc_attach_smoke_socket(ipc, sockets[0])) goto done;
+    sockets[0] = -1;
+    const int peer = sockets[1];
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_ui_set_demo_mode(ui, true);
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    if (!smoke_peer_send_and_poll(peer, ipc,
+        "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true,\"generation\":\"fixture-gen\"}")) goto done;
+    (void)smoke_peer_drain_and_ack(peer, ipc, NULL, 0);
+
+    step = "file drop and scrollable import preview";
+    const SDL_Event playlist_drop = {.drop = {.type = SDL_EVENT_DROP_FILE, .data = "/fixtures/import.m3u8"}};
+    if (!mzt_dialogs_handle_drop(ui, &playlist_drop, ipc, NULL) || ui->dlg.active != MZT_DLG_PLAYLIST_IMPORT ||
+        strcmp(p6_text_input_text(&ui->dlg.inputs[0]), playlist_drop.drop.data) != 0) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"path\":\"/fixtures/import.m3u8\"") || !strstr(wire, "\"dry_run\":true")) goto done;
+    int length = snprintf(mock_preview, sizeof(mock_preview),
+        "\"ok\":true,\"dry_run\":true,\"preview_token\":\"fixture-preview\",\"entries\":["
+        "{\"status\":\"approximate\",\"score\":72,\"title\":\"Original track\",\"artist\":\"Source Artist\","
+        "\"resolved\":\"Best Guess\",\"candidates\":[{\"path\":\"/candidate.wav\",\"label\":\"Candidate recording\"}]}");
+    for (int i = 1; i < 20 && length > 0 && (size_t)length < sizeof(mock_preview); ++i)
+        length += snprintf(mock_preview + length, sizeof(mock_preview) - (size_t)length,
+                           ",{\"status\":\"pending\",\"title\":\"Unresolved %d\"}", i);
+    if (length <= 0 || (size_t)length + 2U > sizeof(mock_preview)) goto done;
+    mock_preview[length++] = ']';
+    mock_preview[length] = '\0';
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "playlist-import-file"), mock_preview)
+        || !mzt_ui_build_frame(ui, width, height, st, rnd, &frame)
+        || !smoke_frame_has_text(&frame, 0U, "72%") || !smoke_click_label(ui, ipc, &frame, "Best Guess")
+        || st->playlist_import.entries[0].choice != 1) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+    send_wheel_ev(ui, ipc, ui->dlg.pl_list.x + 20.0f, ui->dlg.pl_list.y + 10.0f, 0.0f, -3.0f);
+    if (ui->dlg.pl_first <= 0 || !mzt_ui_build_frame(ui, width, height, st, rnd, &frame)
+        || !smoke_click_label(ui, ipc, &frame, "No match")
+        || st->playlist_import.entries[ui->dlg.pl_first].choice != -1
+        || !smoke_click_label(ui, ipc, &frame, "Add")) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"preview_token\":\"fixture-preview\"") ||
+        !strstr(wire, "\"index\":0,\"action\":\"select\",\"path\":\"/candidate.wav\"") ||
+        !strstr(wire, "\"action\":\"clear\"")) goto done;
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "playlist-import-file"), "\"ok\":true,\"imported_count\":20")) goto done;
+
+    step = "paste and URL import";
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || !smoke_click_label(ui, ipc, &frame, "Paste tracklist")) goto done;
+    send_text_ev(ui, ipc, "Source - One");
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    send_text_ev(ui, ipc, "Source - Two");
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_CTRL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"text\":\"Source - One\\nSource - Two\"") ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "playlist-import-file"), "\"ok\":true,\"dry_run\":true")) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || !smoke_click_label(ui, ipc, &frame, "URL")) goto done;
+    send_text_ev(ui, ipc, "https://music.youtube.com/playlist?list=PLfixture");
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"url\":\"https://music.youtube.com/playlist?list=PLfixture\"") ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "playlist-import-file"), "\"ok\":true,\"dry_run\":true")) goto done;
+    mzt_dialogs_close(ui, NULL);
+
+    step = "playlist provenance and route-blocked row";
+    mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
+    if (!mzt_ipc_fetch_playlists(ipc)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "playlists-list"),
+        "\"ok\":true,\"playlists\":[{\"id\":79,\"core_id\":\"playlist_fixture\",\"is_core\":true,\"name\":\"Review\",\"item_count\":2}]")) goto done;
+    ui->selected_playlist = 0;
+    ui->selected_is_snapshot = false;
+    if (!mzt_ipc_fetch_playlist_tracks(ipc, 79, "playlist_fixture", 0, 0)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "playlist-tracks"),
+        "\"ok\":true,\"items\":[{\"item_id\":17,\"ordinal\":0,\"occurrence_id\":\"occurrence_a\",\"status\":\"multi_match\","
+        "\"source_text\":\"Source - One\",\"comment\":\"Review note\",\"recording_id\":\"recording_fixture\","
+        "\"route_issue\":{\"kind\":\"no_provider\",\"message\":\"Provider unavailable\"},"
+        "\"candidates\":[{\"path\":\"/candidate.wav\",\"label\":\"Saved candidate\"}],"
+        "\"track\":{\"title\":\"Source One\"}},{\"item_id\":18,\"ordinal\":1,\"occurrence_id\":\"occurrence_b\","
+        "\"status\":\"matched\",\"track\":{\"path\":\"/library.wav\",\"title\":\"Library result\"}}]")) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || !smoke_frame_has_text(&frame, 0U, "⊘") ||
+        !smoke_frame_has_text(&frame, 0U, "[multi]")) goto done;
+
+    step = "Edit Match, Edit Comment, and playlist shortcuts";
+    mzt_sel_set_single(ui, 0);
+    send_key_ev(ui, ipc, SDLK_E, SDL_KMOD_NONE);
+    if (ui->dlg.active != MZT_DLG_PLAYLIST_ADD || !ui->dlg.pl_edit_match ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0U, "Imported as: Source - One") ||
+        !smoke_frame_has_text(&frame, 0U, "Saved candidate")) goto done;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"command\":\"playlist-edit-match\"") || !strstr(wire, "\"path\":\"/candidate.wav\"")) goto done;
+    send_key_ev(ui, ipc, SDLK_C, SDL_KMOD_NONE);
+    if (ui->dlg.active != MZT_DLG_PLAYLIST_ACTION ||
+        strcmp(p6_text_input_text(&ui->dlg.inputs[0]), "Review note") != 0) goto done;
+    (void)p6_text_input_set_text(&ui->dlg.inputs[0], "New note");
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_U, SDL_KMOD_CTRL);
+    send_key_ev(ui, ipc, SDLK_Z, SDL_KMOD_CTRL);
+    send_key_ev(ui, ipc, SDLK_Z, SDL_KMOD_CTRL | SDL_KMOD_SHIFT);
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"command\":\"playlist-edit-comment\"") ||
+        !strstr(wire, "\"command\":\"playlist-remove-duplicates\"") ||
+        !strstr(wire, "\"command\":\"playlist-undo\"") ||
+        !strstr(wire, "\"command\":\"playlist-redo\"") || strstr(wire, "\"command\":\"queue-undo\"")) goto done;
+
+    step = "live Add Song search and append";
+    if (!mzt_ui_execute_menu_action(ui, MZT_ACT_PL_ADD_SONG, ipc, NULL) || ui->dlg.active != MZT_DLG_PLAYLIST_ADD) goto done;
+    send_text_ev(ui, ipc, "Library");
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"query\":\"Library\"") || !smoke_reply(peer, ipc, smoke_command_id(wire, "search-query"),
+        "\"ok\":true,\"results\":[{\"track\":{\"path\":\"/library.wav\",\"title\":\"Library result\"}}]")) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || !smoke_frame_has_text(&frame, 0U, "Added")) goto done;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"command\":\"playlist-add-items\"") || ui->dlg.inputs[0].len != 0U) goto done;
+    mzt_dialogs_close(ui, NULL);
+
+    step = "portable drop and staged import";
+    if (mkdtemp(stage_root) == NULL) goto done;
+    snprintf(source_path, sizeof(source_path), "%s/source.mzt", stage_root);
+    snprintf(stage_path, sizeof(stage_path), "%s/stage", stage_root);
+    snprintf(staged_file, sizeof(staged_file), "%s/stage/0", stage_root);
+    if (mkdir(stage_path, 0700) != 0) goto done;
+    FILE *source = fopen(source_path, "w");
+    if (source == NULL) goto done;
+    (void)fputs("portable fixture\n", source);
+    if (fclose(source) != 0) goto done;
+    const SDL_Event data_drop = {.drop = {.type = SDL_EVENT_DROP_FILE, .data = source_path}};
+    if (!mzt_dialogs_handle_drop(ui, &data_drop, ipc, NULL) || ui->dlg.active != MZT_DLG_PLAYLIST_ACTION ||
+        ui->dlg.pl_action != MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE ||
+        strcmp(p6_text_input_text(&ui->dlg.inputs[0]), source_path) != 0) goto done;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"ancestors\":0") || !strstr(wire, "\"store_generation\":\"fixture-gen\"")) goto done;
+    snprintf(mock_preview, sizeof(mock_preview), "\"ok\":true,\"stage\":\"%s\",\"operation\":\"operation_fixture\"", stage_path);
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "portable-prepare"), mock_preview)) goto done;
+    for (int i = 0; i < 60; ++i) {
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        if (strstr(wire, "\"command\":\"portable-import\"")) break;
+        SDL_Delay(2);
+    }
+    if (!strstr(wire, "\"operation\":\"operation_fixture\"") || access(staged_file, R_OK) != 0 ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "portable-import"), "\"ok\":true,\"playlists\":1")) goto done;
+    mzt_dialogs_close(ui, NULL);
+
+    step = "portable library export";
+    if (!mzt_ui_execute_menu_action(ui, MZT_ACT_PL_EXPORT_LIBRARY, ipc, NULL)) goto done;
+    (void)p6_text_input_set_text(&ui->dlg.inputs[0], "/fixture/export.mlb");
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"format\":\"mlb\"") ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "portable-export"), "\"ok\":true,\"written\":true")) goto done;
+    mzt_dialogs_close(ui, NULL);
+
+    static const char options[] =
+        "\"ok\":true,\"matches\":[{\"other\":\"recording_match\",\"basis\":\"verified\",\"withdraw\":false},"
+        "{\"other\":\"recording_old\",\"basis\":\"prior\",\"withdraw\":true}]";
+    for (int action = 0; action < 2; ++action) {
+        step = action == 0 ? "inspect and accept portable match" : "inspect and withdraw portable match";
+        mzt_dialogs_open_playlist_action(ui, MZT_PLAYLIST_DIALOG_MATCHES,
+            &st->playlists[0], &st->playlist_tracks[0], NULL, ipc, NULL);
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        if (!smoke_reply(peer, ipc, smoke_command_id(wire, "portable-matches"), options) ||
+            !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || !smoke_frame_has_text(&frame, 0U, "recording_match")) goto done;
+        if (action != 0) send_key_ev(ui, ipc, SDLK_DOWN, SDL_KMOD_NONE);
+        send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        if (!strstr(wire, action == 0 ? "\"withdraw\":false" : "\"withdraw\":true") ||
+            !strstr(wire, action == 0 ? "\"other\":\"recording_match\"" : "\"other\":\"recording_old\"") ||
+            !smoke_reply(peer, ipc, smoke_command_id(wire, "portable-match"), "\"ok\":true,\"revision\":\"link_fixture\"")) goto done;
+        mzt_dialogs_close(ui, NULL);
+    }
+    ok = true;
+
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: Series 3C failed (%s)\n", step);
+    if (sockets[0] >= 0) close(sockets[0]);
+    if (sockets[1] >= 0) close(sockets[1]);
+    mzt_dialogs_close(ui, NULL);
+    mzt_ipc_destroy(ipc);
+    mzt_ui_destroy(ui);
+    if (staged_file[0]) (void)unlink(staged_file);
+    if (stage_path[0]) (void)rmdir(stage_path);
+    if (source_path[0]) (void)unlink(source_path);
+    (void)rmdir(stage_root);
+    return ok;
+}
+
 bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                              int width, int height, const char *layout_roundtrip_path) {
     if (ui == NULL || ipc == NULL || rnd == NULL) return false;
@@ -8702,6 +8902,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_drawer_track_identity(rnd, width, height)) return false;
     if (!smoke_s3b_fixes_dialogs_ipc(rnd, width, height)) return false;
     if (!smoke_s3d_indicators_pickers_tooltips(rnd)) return false;
+    if (!smoke_s3c_playlist_resolution_portable(rnd, width, height)) return false;
 
     if (!smoke_s3a_persistence(&ui->paths, ipc, rnd)) return false;
 
@@ -8729,7 +8930,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"track_entity_links_ok\":true,\"track_detail_owners_ok\":true,\"live_sidebar_track_info_ok\":true,\"initial_library_tracks_ok\":true,"
            "\"history_hydration_and_vault_sync_ok\":true,"
            "\"overlay_containment_ok\":true,\"browse_history_ok\":true,\"drawer_track_identity_ok\":true,"
-           "\"s3b_fixes_dialogs_ipc_ok\":true,"
+           "\"s3b_fixes_dialogs_ipc_ok\":true,\"s3c_playlist_resolution_portable_ok\":true,"
            "\"s3d_indicators_pickers_tooltips_ok\":true,"
            "\"r4_pins_5_to_9_ok\":true,"
            "\"r4_pins_1_to_4_10_ok\":true,"

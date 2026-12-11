@@ -50,7 +50,8 @@ public:
     QHash<qint64, QVector<PlaylistItem>> itemsForPlaylists(const QVector<qint64> &playlistIds) const;
     qint64 addItem(qint64 playlistId, const PlaylistItem &item);
     QVector<qint64> appendItems(qint64 playlistId, const QVector<PlaylistItem> &items);
-    QVector<PlaylistItem> appendItemsWithRows(qint64 playlistId, const QVector<PlaylistItem> &items);
+    QVector<PlaylistItem> appendItemsWithRows(qint64 playlistId, const QVector<PlaylistItem> &items,
+                                             bool restoreIds = false);
     bool updateItem(const PlaylistItem &item);
     bool removeItem(qint64 itemId);
     int markItemsMissing(const QStringList &paths);

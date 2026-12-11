@@ -4,6 +4,7 @@
 #include "renderer.h"
 #include "studio_bridge.h"
 #include "tray.h"
+#include "ui_dialogs.h"
 #include "ui_internal.h"
 
 #include <SDL3/SDL.h>
@@ -1613,6 +1614,11 @@ int main(int argc, char **argv) {
                 (void)umber_studio_sdl_coalesce_motion(&ev, 32);
             }
 #endif
+
+            if (ev.type == SDL_EVENT_DROP_FILE && (ev.drop.windowID == main_win_id || ev.drop.windowID == 0U)) {
+                if (mzt_dialogs_handle_drop(ui, &ev, ipc, win)) dirty = true;
+                continue;
+            }
 
             /* Map main-window SDL logical pointer coordinates into unified isotropic viewport space. */
             map_main_window_pointer_event(&ev, main_win_id, &cur_geom);

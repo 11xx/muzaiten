@@ -390,6 +390,7 @@ typedef struct mzt_ctx_menu {
     mzt_track_navigation target_navigation;
     int target_row;
     int target_playlist_idx;
+    int64_t target_playlist_item_id;
     mzt_popup_rect rect;
 } mzt_ctx_menu;
 
@@ -795,6 +796,17 @@ typedef enum mzt_menu_action {
     MZT_ACT_PL_SHOW,
     MZT_ACT_PL_NEW,
     MZT_ACT_PL_IMPORT,
+    MZT_ACT_PL_ADD_SONG,
+    MZT_ACT_PL_IMPORT_PORTABLE,
+    MZT_ACT_PL_EXPORT,
+    MZT_ACT_PL_EXPORT_HISTORY,
+    MZT_ACT_PL_EXPORT_LIBRARY,
+    MZT_ACT_PL_COMMENT,
+    MZT_ACT_PL_RESOLVE_MULTI,
+    MZT_ACT_PL_REMOVE_MISSING,
+    MZT_ACT_PL_DEDUPE,
+    MZT_ACT_PL_UNDO,
+    MZT_ACT_PL_REDO,
     MZT_ACT_PL_PLAY,
     MZT_ACT_PL_PLAY_NEXT,
     MZT_ACT_PL_ENQUEUE,

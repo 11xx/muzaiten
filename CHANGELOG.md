@@ -10,6 +10,11 @@
 - Umber adds scoped read retries, native path pickers, and hover details.
   Checkpoint Restore reports freshness and lineage and accepts a separate
   restore destination. Extensions Manager shows capability and delivery status.
+- Umber imports playlists from files, pasted tracklists, and YouTube URLs
+  and keeps unresolved entries for review. Playlists support match and
+  comment edits, duplicate and missing-track removal, undo, and export.
+  With a Core library, Umber transfers portable playlists, listener history,
+  and library bundles, and reviews recording matches.
 
 - Umber's Extensions menu follows available extensions. Search ranking edits
   ordered criteria and exclusion globs, and the Search summary shows index

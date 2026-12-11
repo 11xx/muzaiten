@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/Playlist.h"
 #include "core/RuntimeIdentity.h"
 #include "core/Track.h"
 #include "extensions/ExtensionArtwork.h"
@@ -246,11 +247,32 @@ private:
     QJsonObject handlePlaylistCreate(const QJsonObject &args);
     QJsonObject handlePlaylistRename(const QJsonObject &args);
     QJsonObject handlePlaylistDelete(const QJsonObject &args);
-    QJsonObject handlePlaylistAddItems(const QJsonObject &args);
-    QJsonObject handlePlaylistRemoveItems(const QJsonObject &args);
-    QJsonObject handlePlaylistReorderItems(const QJsonObject &args);
+    QJsonObject handlePlaylistEdit(const QString &command, const QJsonObject &args);
     QJsonObject handlePlaylistPlayOrEnqueue(const QJsonObject &args, bool play, const QString &effectiveActor);
     QJsonObject handlePlaylistImportFile(const QJsonObject &args);
+
+    struct PlaylistImportPreview {
+        QString token;
+        QString name;
+        QString comment;
+        bool exactOnly = false;
+        QVector<PlaylistItem> items;
+        QJsonArray rows;
+    };
+    struct PlaylistUndoState {
+        Playlist playlist;
+        QVector<PlaylistItem> items;
+    };
+    struct PlaylistUndoEntry {
+        PlaylistUndoState before, after;
+    };
+    struct PlaylistUndoHistory {
+        QVector<PlaylistUndoEntry> undo, redo;
+    };
+    QHash<QObject *, PlaylistImportPreview> m_playlistImportPreviews;
+    QHash<QString, PlaylistUndoHistory> m_playlistHistory;
+    QSet<QString> m_playlistEditsPending;
+    void commitPlaylistImport(PlaylistImportPreview preview, const QJsonArray &overrides, IpcServer::Reply reply);
     QJsonObject handleQueueSnapshotsList();
     QJsonObject handleQueueSnapshotTracks(const QJsonObject &args);
     QJsonObject handleQueueSnapshotRestore(const QJsonObject &args);

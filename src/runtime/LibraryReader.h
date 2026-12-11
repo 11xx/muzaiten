@@ -169,6 +169,7 @@ public:
     Async::RequestId playlistItems(QObject *context, Async::Revision revision, qint64 playlistId,
         std::function<void(Async::Result<QVector<PlaylistItem>>)> done);
     struct PlaylistSnapshot {
+        std::optional<std::uint64_t> frontier;
         QVector<Playlist> playlists;
         QHash<qint64, QVector<PlaylistItem>> items;
         QHash<QString, Track> tracks;

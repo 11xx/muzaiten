@@ -1,6 +1,7 @@
 #include "app/AppCore.h"
 
 #include "domain/DomainCoordinator.h"
+#include "domain/HistoryStore.h"
 #include "domain/PortableMatch.h"
 #include "ipc/IpcServer.h"
 #include "ipc/PortableReply.h"
@@ -9,9 +10,11 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QJsonArray>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <cerrno>
 #include <sys/stat.h>
@@ -73,6 +76,38 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
     auto *requester = m_ipc->requester();
     if (!requester) return error(CoreErrorCode::Unopened, "Portable transfer requires a live connection");
 
+    if (command == QLatin1String("portable-matches")) {
+        const auto recording = args.value(QStringLiteral("recording")).toString();
+        if (recording.isEmpty() || recording.size() > 128)
+            return error(CoreErrorCode::Rejected, "Invalid recording selection");
+        auto reply = m_ipc->deferReply();
+        if (!reply) return error(CoreErrorCode::Busy, "Deferred IPC reply is unavailable");
+        using Matches = CoreResult<std::vector<PortableMatch>>;
+        auto *watcher = new QFutureWatcher<Matches>(this);
+        connect(watcher, &QFutureWatcher<Matches>::finished, this, [watcher, reply = std::move(reply)] {
+            const auto options = watcher->result();
+            watcher->deleteLater();
+            if (!options) {
+                reply(IpcSocket::portableError(options.error()));
+                return;
+            }
+            QJsonArray matches;
+            for (const auto &option : *options) {
+                matches.append(QJsonObject{
+                    {QStringLiteral("other"), QString::fromStdString(option.other)},
+                    {QStringLiteral("basis"), QString::fromStdString(option.basis)},
+                    {QStringLiteral("label"), QString::fromStdString(option.label)},
+                    {QStringLiteral("withdraw"), option.withdraw},
+                });
+            }
+            reply({{QStringLiteral("matches"), matches}});
+        });
+        watcher->setFuture(QtConcurrent::run([selected = m_selectedHistory, recording = recording.toStdString()] {
+            return portableMatches(selected->corePath(), recording);
+        }));
+        return {};
+    }
+
     if (command == QLatin1String("portable-match")) {
         const auto recording = args.value(QStringLiteral("recording")).toString();
         const auto other = args.value(QStringLiteral("other")).toString();
@@ -90,7 +125,7 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
         using muzaiten::musicdata::Carrier;
         const auto kind = args.value(QStringLiteral("format")).toString();
         const auto file = args.value(QStringLiteral("file")).toString();
-        const auto selection = args.value(QStringLiteral("selection")).toString();
+        auto selection = args.value(QStringLiteral("selection")).toString();
         const auto histories = args.value(QStringLiteral("histories")).toArray();
         if (!QDir::isAbsolutePath(file) || file.contains(QChar::Null) || file.size() > 4096
             || selection.size() > 128 || histories.size() > 128
@@ -101,6 +136,13 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
         const bool includeUnclassified = args.value(QStringLiteral("include_unclassified")).toBool();
         if (!sharing && (includePersonal || includeUnclassified))
             return error(CoreErrorCode::Rejected, "Sharing options require sharing export");
+        if (kind == QLatin1String("mhm") && selection.isEmpty()) {
+            const auto history = HistoryStore::open(*m_selectedHistory);
+            if (!history) return IpcSocket::portableError(history.error());
+            const auto installation = history->installation();
+            if (!installation) return IpcSocket::portableError(installation.error());
+            selection = QString::fromStdString(installation->listener);
+        }
         ExportPortable output{kind == QLatin1String("mzt") ? Carrier::Mzt
             : kind == QLatin1String("mhm") ? Carrier::Mhm : Carrier::Mlb,
             path(file), selection.toStdString(), {}, sharing, {},
@@ -171,6 +213,11 @@ QJsonObject AppCore::handlePortableIpc(const QString &command, const QJsonObject
     if (!m_portableTransfer || requester != m_portableRequester
         || args.value(QStringLiteral("operation")).toString() != QFileInfo(m_portableTransfer->path()).fileName())
         return error(CoreErrorCode::WrongOwner, "Portable transfer does not belong to this connection");
+    if (args.value(QStringLiteral("cancel")).toBool()) {
+        m_portableTransfer.reset();
+        m_portableRequester.clear();
+        return {{QStringLiteral("cancelled"), true}};
+    }
     ImportPortable input;
     try {
         const auto file = [&](int i) {

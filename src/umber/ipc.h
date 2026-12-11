@@ -201,11 +201,25 @@ typedef struct mzt_snapshot_info {
     int track_count;
 } mzt_snapshot_info;
 
+enum { MZT_PLAYLIST_CANDIDATE_LIMIT = 64, MZT_PLAYLIST_SEARCH_LIMIT = 64, MZT_PORTABLE_MATCH_LIMIT = 128 };
+
+typedef struct mzt_playlist_candidate {
+    char path[PATH_MAX];
+    char label[256];
+} mzt_playlist_candidate;
+
 typedef struct mzt_playlist_track {
     int64_t item_id;
     char occurrence_id[128];
     int ordinal;
     char status[24];
+    char source_text[512];
+    char comment[512];
+    char recording_id[128];
+    char route_kind[32];
+    char route_message[256];
+    mzt_playlist_candidate *candidates;
+    size_t candidate_count;
     mzt_track track;
 } mzt_playlist_track;
 
@@ -504,19 +518,33 @@ typedef struct mzt_playlist_import_entry {
     char title[192];
     char artist[160];
     char resolved[256];
+    int score;
+    mzt_playlist_candidate *candidates;
+    size_t candidate_count;
+    int choice; /* 0 keeps the match, -1 clears it, positive values select a candidate. */
 } mzt_playlist_import_entry;
+
+typedef enum mzt_playlist_source {
+    MZT_PLAYLIST_SOURCE_FILE,
+    MZT_PLAYLIST_SOURCE_TEXT,
+    MZT_PLAYLIST_SOURCE_URL,
+} mzt_playlist_source;
+
+typedef struct mzt_portable_match {
+    char other[128], basis[257], label[256];
+    bool withdraw;
+} mzt_portable_match;
 
 typedef struct mzt_playlist_import_result {
     bool has_result;
     bool ok;
     bool dry_run;
     bool exact_only;
-    bool has_query;
     int total_entries;
     int imported_count;
     int unmatched_count;
-    char query_path[512];
-    char query_name[192];
+    bool pending;
+    char preview_token[64];
     char playlist_name[192];
     char message[256];
     mzt_playlist_import_entry *entries;
@@ -1120,6 +1148,17 @@ typedef struct mzt_ipc_state {
 
     mzt_playlist_import_result playlist_import;
     uint64_t playlist_import_gen;
+    mzt_track *playlist_search_items;
+    size_t playlist_search_count;
+    uint64_t playlist_search_gen;
+    bool playlist_search_pending;
+    bool portable_pending;
+    mzt_portable_match portable_matches[MZT_PORTABLE_MATCH_LIMIT];
+    size_t portable_match_count;
+    char portable_match_recording[128];
+    char playlist_notice[256];
+    bool playlist_notice_error;
+    uint64_t playlist_notice_rev;
     mzt_playback_resume playback_resume;
 
     char dialog_notice[256];
@@ -1496,6 +1535,23 @@ bool mzt_ipc_legacy_adoption_run(mzt_ipc *c, bool adopt_ratings, bool adopt_play
 bool mzt_ipc_library_link_roots_list(mzt_ipc *c);
 bool mzt_ipc_library_link_roots_apply(mzt_ipc *c, const char *old_prefix, const char *new_prefix);
 bool mzt_ipc_playlist_import_file(mzt_ipc *c, const char *path, const char *name);
+bool mzt_ipc_playlist_import_source(mzt_ipc *c, mzt_playlist_source mode, const char *source,
+                                    const char *name, bool exact_only, bool dry_run);
+bool mzt_ipc_playlist_import_choice(mzt_ipc *c, size_t row, bool clear);
+bool mzt_ipc_playlist_search(mzt_ipc *c, const char *query);
+bool mzt_ipc_playlist_edit_match(mzt_ipc *c, int64_t id, const char *core_id, int64_t item_id,
+                                 const char *occurrence, const char *path);
+bool mzt_ipc_playlist_edit_comment(mzt_ipc *c, int64_t id, const char *core_id, int64_t item_id,
+                                   const char *occurrence, const char *comment);
+bool mzt_ipc_playlist_resolve_multi(mzt_ipc *c, int64_t id, const char *core_id);
+bool mzt_ipc_playlist_remove_missing(mzt_ipc *c, int64_t id, const char *core_id);
+bool mzt_ipc_playlist_remove_duplicates(mzt_ipc *c, int64_t id, const char *core_id);
+bool mzt_ipc_playlist_history(mzt_ipc *c, int64_t id, const char *core_id, bool redo);
+bool mzt_ipc_playlist_export(mzt_ipc *c, int64_t id, const char *core_id, const char *path, const char *format);
+bool mzt_ipc_portable_import(mzt_ipc *c, const char *path, const char *ancestors);
+bool mzt_ipc_portable_export(mzt_ipc *c, const char *path, const char *format, const char *selection, bool sharing);
+bool mzt_ipc_portable_matches(mzt_ipc *c, const char *recording);
+bool mzt_ipc_portable_match(mzt_ipc *c, const char *recording, const mzt_portable_match *match);
 bool mzt_ipc_playlist_import_file_ex(mzt_ipc *c, const char *path, const char *name,
                                      bool exact_only, bool dry_run);
 void mzt_ipc_playlist_import_clear(mzt_ipc *c);
