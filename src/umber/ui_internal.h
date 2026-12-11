@@ -306,6 +306,7 @@ typedef struct mzt_ext_mgr_hit {
 
 typedef struct mzt_ctx_menu {
     bool open;
+    bool rs_queue;
     float anchor_x;
     float anchor_y;
     int count;
@@ -1298,6 +1299,19 @@ struct mzt_ui {
     mzt_overlay_scrollbar rs_queue_sb;
     double album_scroll_y;
     double rs_queue_scroll_y;
+    gishur_box rs_queue_vp;
+    ush_selection *rs_queue_sel;
+    mzt_conn_state rs_queue_conn;
+    uint64_t rs_queue_revision;
+    uint64_t rs_queue_incarnation;
+    int rs_queue_total;
+    int rs_queue_drag_row;
+    int rs_queue_drop_row;
+    float rs_queue_drag_start_y;
+    double rs_queue_drag_ms;
+    bool rs_queue_drag_active;
+    bool rs_queue_dragged_click;
+    struct mzt_rs_queue_action *rs_queue_action;
     double last_list_max_scroll;
     double last_facet_max_scroll;
     double last_album_max_scroll;
@@ -1828,6 +1842,12 @@ void mzt_ctx_menu_add_sep(mzt_ui *ui);
 void mzt_ctx_menu_update_hover(mzt_ui *ui, float mx, float my);
 bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window *win);
 bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st);
+bool mzt_rs_queue_focused(const mzt_ui *ui);
+int mzt_rs_queue_row_height(const mzt_ui *ui);
+void mzt_rs_queue_sync(mzt_ui *ui, const mzt_ipc_state *st);
+void mzt_rs_queue_step_action(mzt_ui *ui, mzt_ipc *ipc, double now_ms);
+void mzt_rs_queue_cancel_action(mzt_ui *ui);
+bool mzt_rs_queue_drag_tick(mzt_ui *ui, double now_ms);
 bool mzt_ui_is_col_table_responsive_view(mzt_view v);
 mzt_col_table *mzt_ui_col_table_for_view(mzt_ui *ui, mzt_view v);
 void mzt_ui_reset_col_table_for_view(mzt_ui *ui, mzt_view v);

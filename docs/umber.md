@@ -221,6 +221,17 @@ current playback track, remains visible while paused, and clears when playback
 stops or the runtime disconnects. Open Properties to inspect a selected track.
 Rating and flag controls become available once that track's details load.
 
+Click a row in the Library sidebar queue to focus that queue. Its selection
+is independent of the Library track table. Use Shift-click for ranges,
+Ctrl-click or Cmd-click to toggle rows, and Ctrl+A or Cmd+A to select the
+whole queue. Use Up, Down, Page Up, Page Down, Home, and End to navigate,
+and hold Shift to extend the selection. Double-click or press Enter to play
+an occurrence. Delete or Backspace removes the selected occurrences.
+Drag a selected row to move the group. Holding the pointer near either
+edge scrolls the queue during the drag. Right-click a selected row to keep
+the group and open its queue actions. Properties and Alt+Enter open the
+track for the clicked or focused occurrence, respectively.
+
 `muzaiten-umber` implements the desktop interaction vocabulary of Muzaiten:
 
 - **Top menu bar:** 10 top-level menus (`Library`, `View`, `Queue`, `Playlists`, `Playback`, `Radio`, `History`, `Extensions`, `Settings`, `Help`).

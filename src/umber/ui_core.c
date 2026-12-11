@@ -2302,10 +2302,8 @@ void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc) {
 mzt_ui *mzt_ui_create(umber *measure_core) {
     mzt_ui *ui = (mzt_ui *)calloc(1U, sizeof(*ui));
     if (ui == NULL) return NULL;
-    if (ush_selection_open(&ui->row_selection) != USH_OK) {
-        free(ui);
-        return NULL;
-    }
+    if (ush_selection_open(&ui->row_selection) != USH_OK ||
+        ush_selection_open(&ui->rs_queue_sel) != USH_OK) goto fail;
     ui->measure_core = measure_core;
     ui->scale_x = 1.0f;
     ui->scale_y = 1.0f;
@@ -2327,6 +2325,8 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     mzt_keybinds_init_defaults(&ui->kb);
     ui->row_drag_src_row = -1;
     ui->row_drag_drop_row = -1;
+    ui->rs_queue_drag_row = -1;
+    ui->rs_queue_drop_row = -1;
     ui->saved_queue_group_open[0] = false;
     ui->saved_queue_group_open[1] = false;
     ui->saved_queue_group_open[2] = false;
@@ -2522,6 +2522,8 @@ void mzt_ui_destroy(mzt_ui *ui) {
     free(ui->files_entries);
     free(ui->selected_rows);
     ush_selection_close(ui->row_selection);
+    ush_selection_close(ui->rs_queue_sel);
+    mzt_rs_queue_cancel_action(ui);
     free(ui->pl_sb_entries);
     free(ui->vis_pl_sb_indices);
     free(ui->modal_add_pl_paths);
@@ -2829,6 +2831,7 @@ bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
     if (mzt_smooth_tick(&ui->facet_smooth, &ui->facet_scroll_y, ui->last_facet_max_scroll, now_ms)) dirty = true;
     if (mzt_smooth_tick(&ui->album_smooth, &ui->album_scroll_y, ui->last_album_max_scroll, now_ms)) dirty = true;
     if (mzt_smooth_tick(&ui->rs_queue_smooth, &ui->rs_queue_scroll_y, ui->last_rs_queue_max_scroll, now_ms)) dirty = true;
+    if (mzt_rs_queue_drag_tick(ui, now_ms)) dirty = true;
     if (mzt_smooth_tick(&ui->pl_sb_smooth, &ui->playlist_sidebar_scroll_y, ui->last_playlist_sidebar_max_scroll, now_ms)) dirty = true;
     if (mzt_smooth_tick(&ui->ext_smooth, &ui->ext_scroll_y, ui->last_ext_max_scroll, now_ms)) dirty = true;
     if (ui->active_sheet == MZT_SHEET_AUTH) {
@@ -2876,7 +2879,7 @@ bool mzt_ui_is_animating(const mzt_ui *ui) {
         (ush_scroll_is_active(ui->ext_mgr_list_smooth.core) || ush_scroll_is_active(ui->ext_mgr_detail_smooth.core))) {
         return true;
     }
-    if (ui->seek_dragging || ui->row_drag_active || ui->row_drag_armed ||
+    if (ui->seek_dragging || ui->row_drag_active || ui->row_drag_armed || ui->rs_queue_drag_active ||
         ui->drag_splitter != MZT_SPLIT_NONE || ui->drag_col_handle >= 0 ||
         ui->drag_col_reorder_active || ui->drag_tab_active ||
         ui->list_sb.dragging || ui->facet_sb.dragging || ui->album_sb.dragging ||
@@ -3119,7 +3122,7 @@ int mzt_ui_current_search_card_height(const mzt_ui *ui) {
 }
 
 void mzt_ensure_queue_slice_coverage(mzt_ui *ui, mzt_ipc *ipc) {
-    if (ui == NULL || ipc == NULL) return;
+    if (ui == NULL || ipc == NULL || ui->rs_queue_action != NULL) return;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     if (st == NULL || st->conn != MZT_CONN_CONNECTED || !st->initial_queue_done || st->queue_total <= 0) {
         return;
@@ -3135,8 +3138,9 @@ void mzt_ensure_queue_slice_coverage(mzt_ui *ui, mzt_ipc *ipc) {
         int first = (int)floor(ui->queue_scroll_y / (double)row_h);
         (void)mzt_ipc_queue_window(ipc, first, vis);
     } else if (mzt_right_sidebar_active(&ui->layout, ui->view) && ui->layout.show_right_queue) {
-        int rs_row_h = ui->layout.rs_queue_row_height >= 16 ? ui->layout.rs_queue_row_height : RS_QUEUE_ROW_H;
-        int vis = ui->vis_rs_row_count > 4 ? ui->vis_rs_row_count + 2 : 32;
+        int rs_row_h = mzt_rs_queue_row_height(ui);
+        int vis = ui->rs_queue_vp.height > 0.0f
+            ? (int)ceilf(ui->rs_queue_vp.height / (float)rs_row_h) + 2 : 32;
         int first = (int)floor(ui->rs_queue_scroll_y / (double)rs_row_h);
         (void)mzt_ipc_queue_window(ipc, first, vis);
     }
@@ -4238,6 +4242,8 @@ static void sync_art_visible_row(mzt_ipc *ipc, const mzt_ipc_state *st, const mz
 void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     if (ui == NULL || ipc == NULL) return;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_rs_queue_sync(ui, st);
+    mzt_rs_queue_step_action(ui, ipc, now_ms);
     if (st == NULL || st->conn != MZT_CONN_CONNECTED || !st->hello_done || st->protocol_version < 2) {
         return;
     }

@@ -3433,6 +3433,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                  const mzt_renderer *renderer,
                                  umber_frame *out_frame) {
     if (ui == NULL || ipc == NULL || out_frame == NULL) return false;
+    mzt_rs_queue_sync(ui, ipc);
     if (renderer != NULL) {
         ush_geometry_snapshot snap = mzt_renderer_geometry(renderer);
         float ts = (isfinite(snap.text_scale) && snap.text_scale > 0.0f) ? snap.text_scale : 1.0f;
@@ -3450,6 +3451,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     ui->vis_facet_count = 0;
     ui->vis_album_count = 0;
     ui->vis_rs_row_count = 0;
+    ui->rs_queue_vp = (gishur_box){0};
     ui->vis_pl_sb_count = 0;
     ui->vis_drawer_row_count = 0;
     ui->text_arena_has_revealed_secret = false;
@@ -3830,10 +3832,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     int facet_vis = ui->catalog.facet_count - facet_first;
     if (facet_vis > facet_cap) facet_vis = facet_cap;
 
-    int rs_q_row_h = cfg->rs_queue_row_height >= 18 ? cfg->rs_queue_row_height : 18;
-    int rs_q_total = (ipc->conn == MZT_CONN_CONNECTED)
-        ? (ipc->queue_total > 0 ? ipc->queue_total : 0)
-        : ui->catalog.track_count;
+    int rs_q_row_h = mzt_rs_queue_row_height(ui);
+    int rs_q_total = ui->rs_queue_total;
     double rs_q_max_sc = (double)rs_q_total * (double)rs_q_row_h - (double)sm.rs_queue_h;
     if (rs_q_max_sc < 0.0) rs_q_max_sc = 0.0;
     ui->last_rs_queue_max_scroll = rs_q_max_sc;
@@ -7350,10 +7350,13 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             gishur_box rq_vp = {0};
             bool has_rq_vp = mzt_find_box_ui(ui, &gf, ID_RS_QUEUE_LIST, &rq_vp);
             if (has_rq_vp) {
+                ui->rs_queue_vp = rq_vp;
                 gishur_box cb = {rq_vp.x + 1.0f, rq_vp.y, rq_vp.width - 1.0f, rq_vp.height, gishur_attach_idx_invalid(), 0U};
                 rq_clip = mzt_push_clip(ui, &cb);
             }
             bool mouse_in_rq = allow_hover && has_rq_vp && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rq_vp);
+            size_t focus_row;
+            bool queue_focused = mzt_rs_queue_focused(ui) && ush_selection_focus(ui->rs_queue_sel, &focus_row);
             uint32_t rq_cmd_start = ui->cmd_count;
             for (int i = 0; i < rs_q_vis; ++i) {
                 int qi = rs_q_first + i;
@@ -7370,8 +7373,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 const char *eref = "";
                 const char *esha = "";
                 int rat = 0;
-                int gidx = qi;
-                if (ipc->conn == MZT_CONN_CONNECTED) {
+                if (ipc->conn == MZT_CONN_DEMO || ipc->queue_slice_revision == ipc->queue_revision) {
                     const mzt_track *qt = mzt_ipc_queue_item_at(ipc, qi);
                     if (qt != NULL) {
                         title = qt->title;
@@ -7384,28 +7386,14 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                         ecid = qt->ext_connection_id;
                         eref = qt->ext_artwork_ref;
                         esha = qt->ext_artwork_sha256;
-                        gidx = qt->index >= 0 ? qt->index : qi;
                         rat = qt->effective_rating > 0 ? qt->effective_rating : 0;
                     }
-                } else if (qi < ui->catalog.track_count) {
-                    title = ui->catalog.tracks[qi].title;
-                    occ = ui->catalog.tracks[qi].occurrence_id;
-                    alb = ui->catalog.tracks[qi].album;
-                    path = ui->catalog.tracks[qi].path;
-                    pdir = ui->catalog.tracks[qi].parent_dir;
-                    raw_ak = ui->catalog.tracks[qi].artwork_key;
-                    eid = ui->catalog.tracks[qi].ext_id;
-                    ecid = ui->catalog.tracks[qi].ext_connection_id;
-                    eref = ui->catalog.tracks[qi].ext_artwork_ref;
-                    esha = ui->catalog.tracks[qi].ext_artwork_sha256;
-                    gidx = ui->catalog.tracks[qi].queue_index;
-                    rat = ui->catalog.tracks[qi].rating;
                 }
                 char artk[384];
                 mzt_format_track_art_key(raw_ak, eid, eref, path, artk);
                 if (mzt_ui_ensure_vis_rs_rows(ui, ui->vis_rs_row_count + 1)) {
                     mzt_visible_row_meta *rm = &ui->vis_rs_rows[ui->vis_rs_row_count++];
-                    rm->global_index = gidx;
+                    rm->global_index = qi;
                     rm->catalog_index = qi;
                     rm->is_dir = false;
                     cat_copy(rm->occurrence_id, sizeof(rm->occurrence_id), occ);
@@ -7421,27 +7409,29 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 if (has_rq_vp && (b.y >= rq_vp.y + rq_vp.height - 0.5f || b.y + b.height <= rq_vp.y + 0.5f)) {
                     continue;
                 }
-                bool is_cur = false;
-                if (ipc->current_occurrence_id[0] != '\0' && occ[0] != '\0') {
-                    is_cur = (strcmp(ipc->current_occurrence_id, occ) == 0);
-                } else if (ipc->current_path[0] != '\0' && path[0] != '\0') {
-                    is_cur = (strcmp(ipc->current_path, path) == 0);
-                } else if (active_tr != NULL && title[0] != '\0') {
-                    is_cur = (strcmp(active_tr->title, title) == 0);
-                }
+                bool is_cur = ipc->current_occurrence_id[0] != '\0'
+                    ? strcmp(ipc->current_occurrence_id, occ) == 0 : ipc->current_index == qi;
                 bool hov = mouse_in_rq && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
-                uint32_t rbg = is_cur ? th->row_playing
-                             : (hov ? th->row_hover : ((qi % 2 == 1) ? th->row_alt : th->surface_content));
+                bool selected = ush_selection_contains(ui->rs_queue_sel, (size_t)qi);
+                uint32_t rbg = selected ? th->row_selected : is_cur ? th->row_playing
+                    : hov ? th->row_hover : (qi % 2 == 1 ? th->row_alt : th->surface_content);
                 if (rbg != th->surface_content) {
                     mzt_emit_fill_xywh(ui, (uint32_t)rrid, b.x + 1.0f, b.y, b.width - 1.0f, b.height, 0.0f, rbg, rq_clip);
                 }
                 if (is_cur) {
                     mzt_emit_fill_xywh(ui, (uint32_t)rrid, b.x + 1.0f, b.y, 2.5f, b.height, 0.0f, th->accent, rq_clip);
                 }
+                if (queue_focused && focus_row == (size_t)qi) {
+                    gishur_box focus_box = b;
+                    focus_box.x += 4.0f;
+                    focus_box.width -= 5.0f;
+                    mzt_emit_border(ui, (uint32_t)rrid, &focus_box, 2.0f, 1.0f, th->accent, rq_clip);
+                }
 
-                const char *nstr = mzt_arena_printf(ui, "%d", gidx + 1);
+                const char *nstr = mzt_arena_printf(ui, "%d", qi + 1);
                 gishur_box nb = {b.x + 4.0f, b.y, 24.0f, b.height, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_text(ui, (uint32_t)rrid, &nb, nstr, STYLE_CAPTION, th->text_muted, false, true, rq_clip);
+                uint32_t detail_fg = selected || is_cur ? th->text_on_sel_secondary : th->text_muted;
+                mzt_emit_text(ui, (uint32_t)rrid, &nb, nstr, STYLE_CAPTION, detail_fg, false, true, rq_clip);
 
                 float rs_th = b.height - 2.0f;
                 if (rs_th > 28.0f) rs_th = 28.0f;
@@ -7455,7 +7445,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 if (rat > 0) {
                     const char *rstr = mzt_arena_printf(ui, "%.1f", (double)rat / 20.0);
                     gishur_box db = {b.x + b.width - 46.0f, b.y, 28.0f, b.height, gishur_attach_idx_invalid(), 0U};
-                    mzt_emit_text(ui, (uint32_t)rrid, &db, rstr, STYLE_CAPTION, th->text_secondary, false, true, rq_clip);
+                    mzt_emit_text(ui, (uint32_t)rrid, &db, rstr, STYLE_CAPTION, detail_fg, false, true, rq_clip);
                     mzt_emit_image_xywh(ui, (uint32_t)rrid, MZT_IMG_STAR_FULL,
                                         b.x + b.width - 15.0f, floorf(b.y + (b.height - 10.0f) * 0.5f),
                                         10.0f, 10.0f, 0.0f, th->star_filled, rq_clip);
@@ -7467,6 +7457,12 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             }
             mzt_sort_list_cmds_by_layer(ui, rq_cmd_start);
             if (has_rq_vp) {
+                if (ui->rs_queue_drag_active && ui->rs_queue_drop_row >= 0) {
+                    float y = rq_vp.y + (float)((double)ui->rs_queue_drop_row * rs_q_row_h - ui->rs_queue_scroll_y);
+                    y = fmaxf(rq_vp.y + 1.0f, fminf(y, rq_vp.y + rq_vp.height - 2.0f));
+                    mzt_emit_fill_xywh(ui, ID_RS_QUEUE_LIST, rq_vp.x + 4.0f, y - 1.0f,
+                                       rq_vp.width - 8.0f, 2.5f, 1.0f, th->accent, rq_clip);
+                }
                 emit_overlay_scrollbar(ui, &ui->rs_queue_sb, &rq_vp, ui->rs_queue_scroll_y,
                                        ui->last_rs_queue_max_scroll, (double)rq_vp.height, ID_RS_QUEUE_LIST);
             }

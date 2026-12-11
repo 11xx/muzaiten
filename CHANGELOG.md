@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- The Umber Library sidebar queue supports independent multi-selection,
+  drag-to-reorder with edge scrolling, keyboard navigation and removal,
+  and track Properties.
+
 ### Reliability
 
 - Umber resumes drawing after workspace switches on Hyprland. Losing focus

@@ -797,6 +797,7 @@ typedef struct mzt_ipc_state {
     size_t queue_count;
     size_t queue_cap;
     int queue_slice_offset;
+    uint64_t queue_slice_revision; /* Ordering represented by queue_items. */
     int queue_total;
 
     /* Live Library (v2) */

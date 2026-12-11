@@ -1820,21 +1820,23 @@ double mzt_ipc_interpolated_elapsed_sec(const mzt_ipc_state *st, double now_ms) 
 
 static void apply_queue_reply(mzt_ipc *c, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
+    const mzt_json *tracks = mzt_json_get(msg, "tracks");
+    bool has_tracks = tracks != NULL && tracks->type == MZT_JSON_ARRAY;
+    uint64_t revision = mzt_json_u64(mzt_json_get(msg, "revision"),
+        mzt_json_u64(mzt_json_get(msg, "queue_revision"), s->queue_revision));
+    if (has_tracks && s->initial_queue_done && revision < s->queue_revision) {
+        c->queue_refresh_needed = true;
+        return;
+    }
     parse_dynamic_queue_fields(s, msg);
     if (mzt_json_get(msg, "queue_is_playlist_sourced") != NULL) {
         s->queue_is_playlist_sourced = mzt_json_bool(mzt_json_get(msg, "queue_is_playlist_sourced"), false);
     }
-    const mzt_json *tracks = mzt_json_get(msg, "tracks");
-    if (tracks == NULL || tracks->type != MZT_JSON_ARRAY) return;
-
+    if (!has_tracks) return;
     if (mzt_json_get(msg, "index") != NULL) {
         s->current_index = (int)mzt_json_i64(mzt_json_get(msg, "index"), s->current_index);
     }
-    if (mzt_json_get(msg, "revision") != NULL) {
-        s->queue_revision = mzt_json_u64(mzt_json_get(msg, "revision"), s->queue_revision);
-    } else if (mzt_json_get(msg, "queue_revision") != NULL) {
-        s->queue_revision = mzt_json_u64(mzt_json_get(msg, "queue_revision"), s->queue_revision);
-    }
+    s->queue_revision = revision;
 
     size_t count = mzt_json_len(tracks);
     if (count > s->queue_cap) {
@@ -1866,6 +1868,7 @@ static void apply_queue_reply(mzt_ipc *c, const mzt_json *msg) {
 
     s->server_sliced_queue = sliced;
     s->queue_slice_offset = slice_off;
+    s->queue_slice_revision = revision;
     s->queue_total = total;
     s->queue_count = count;
 
@@ -5370,9 +5373,9 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         uint64_t wm = mzt_json_u64(mzt_json_get(msg, "effect_watermark"), s->effect_watermark);
         if (wm > s->effect_watermark) s->effect_watermark = wm;
     }
-    if (mzt_json_get(msg, "queue_revision") != NULL) {
+    if (pr.kind != REQ_QUEUE && mzt_json_get(msg, "queue_revision") != NULL) {
         s->queue_revision = mzt_json_u64(mzt_json_get(msg, "queue_revision"), s->queue_revision);
-    } else if (mzt_json_get(msg, "revision") != NULL && (pr.kind == REQ_QUEUE || pr.kind == REQ_UNDO_REDO)) {
+    } else if (mzt_json_get(msg, "revision") != NULL && pr.kind == REQ_UNDO_REDO) {
         s->queue_revision = mzt_json_u64(mzt_json_get(msg, "revision"), s->queue_revision);
     }
     if (mzt_json_get(msg, "undo_depth") != NULL) {
@@ -6096,6 +6099,7 @@ bool mzt_ipc_connect(mzt_ipc *c, const char *socket_path) {
     c->pending_count = 0U;
     c->next_request_id = 1ULL;
     c->st.multiplexed_requests = false;
+    c->st.initial_queue_done = false;
     c->art_inflight = 0;
     c->queue_slice_inflight = false;
     c->st.lib_artists_loading = false;
@@ -6806,9 +6810,10 @@ bool mzt_ipc_queue_window(mzt_ipc *c, int first_visible, int vis_count) {
 
     int have_lo = c->st.queue_slice_offset;
     int have_hi = c->st.queue_slice_offset + (int)c->st.queue_count;
+    bool current = c->st.queue_slice_revision == c->st.queue_revision;
 
     if (total <= 512) {
-        if (have_lo == 0 && have_hi >= total) return false;
+        if (current && have_lo == 0 && have_hi >= total) return false;
         if (c->queue_slice_inflight && c->queue_slice_req_rev == c->st.queue_revision &&
             c->queue_slice_req_offset == 0 && c->queue_slice_req_limit >= total) {
             return false;
@@ -6822,7 +6827,7 @@ bool mzt_ipc_queue_window(mzt_ipc *c, int first_visible, int vis_count) {
     int need_hi = end_vis + margin;
     if (need_hi > total) need_hi = total;
 
-    if (have_lo <= need_lo && have_hi >= need_hi) return false;
+    if (current && have_lo <= need_lo && have_hi >= need_hi) return false;
 
     if (c->queue_slice_inflight && c->queue_slice_req_rev == c->st.queue_revision) {
         int req_lo = c->queue_slice_req_offset;

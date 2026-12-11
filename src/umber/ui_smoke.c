@@ -946,6 +946,231 @@ done:
     return ok;
 }
 
+static bool smoke_rs_click(mzt_ui *ui, mzt_ipc *ipc, int slot, SDL_Keymod mod,
+                           uint8_t button, bool release) {
+    gishur_box box = {0};
+    if (!mzt_ui_find_node_box(ui, ID_RS_QUEUE_ROW_BASE + (uint64_t)slot, &box)) return false;
+    SDL_Event ev = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = button, .clicks = 1U,
+                              .x = box.x + 36.0f, .y = box.y + box.height / 2.0f}};
+    SDL_SetModState(mod);
+    bool handled = mzt_ui_handle_event(ui, &ev, ipc, NULL);
+    SDL_SetModState(SDL_KMOD_NONE);
+    if (release) {
+        ev.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        (void)mzt_ui_handle_event(ui, &ev, ipc, NULL);
+    }
+    return handled;
+}
+
+static bool smoke_rs_key(mzt_ui *ui, mzt_ipc *ipc, SDL_Keycode key, SDL_Keymod mod) {
+    SDL_Event ev = {.key = {.type = SDL_EVENT_KEY_DOWN, .key = key, .mod = mod}};
+    return mzt_ui_handle_event(ui, &ev, ipc, NULL);
+}
+
+static bool smoke_rs_window(int fd, mzt_ipc *ipc, int offset, int limit, int revision) {
+    char body[100000];
+    snap_buf buf = {body, sizeof(body), 0U};
+    sb_append_fmt(&buf, "{\"ok\":true,\"revision\":%d,\"index\":2,\"offset\":%d,\"total\":620,\"tracks\":[",
+                  revision, offset);
+    for (int i = offset; i < offset + limit && i < 620; ++i) {
+        /* Rows zero and two are separate occurrences of the same recording. */
+        sb_append_fmt(&buf, "%s{\"index\":%d,\"occurrence_id\":\"rs-occ-%03d\","
+                      "\"path\":\"/fixture/queue-%03d.flac\",\"title\":\"Track %03d\"}",
+                      i == offset ? "" : ",", i, i, i == 2 ? 0 : i, i == 2 ? 0 : i);
+    }
+    sb_append_raw(&buf, "]}");
+    return smoke_peer_send_and_poll(fd, ipc, body);
+}
+
+static bool smoke_rs_ctx(mzt_ui *ui, mzt_ipc *ipc, const char *label) {
+    for (int i = 0; i < ui->ctx_menu.count; ++i) {
+        if (strcmp(ui->ctx_menu.items[i].label, label) == 0) {
+            return mzt_ui_invoke_ctx_action(ui, i, ipc, NULL);
+        }
+    }
+    return false;
+}
+
+static bool smoke_sidebar_queue(mzt_renderer *rnd, int width, int height) {
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    const char *dir = getenv("XDG_RUNTIME_DIR");
+    int len = snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/mzt-rsq-%ld.sock",
+                       dir != NULL && dir[0] != '\0' ? dir : "/tmp", (long)getpid());
+    if (len < 0 || (size_t)len >= sizeof(addr.sun_path)) return false;
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = -1;
+    bool bound = false;
+    bool ok = false;
+    const char *stage = "socket";
+    mzt_ipc *ipc = mzt_ipc_create();
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    if (listener < 0 || ipc == NULL || ui == NULL ||
+        bind(listener, (struct sockaddr *)&addr, sizeof(addr)) != 0) goto done;
+    bound = true;
+    if (listen(listener, 1) != 0 || !mzt_ipc_connect(ipc, addr.sun_path)) goto done;
+    fd = accept(listener, NULL, NULL);
+    if (fd < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) != 0) goto done;
+
+    char wire[32768];
+    stage = "initial queue window";
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (!smoke_peer_send_and_poll(fd, ipc, "{\"ok\":true,\"protocol_version\":2,\"incarnation\":1}") ||
+        !smoke_peer_send_and_poll(fd, ipc, "{\"ok\":true,\"subscribed\":true}") ||
+        !smoke_peer_send_and_poll(fd, ipc, "{\"ok\":true,\"state\":\"Playing\"}") ||
+        !smoke_rs_window(fd, ipc, 0, 512, 1) ||
+        !smoke_peer_send_and_poll(fd, ipc, "{\"ok\":true}")) goto done;
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (st->queue_count != 512U || st->queue_slice_revision != 1U) goto done;
+
+    mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+    mzt_ui_set_submode(ui, "panels");
+    mzt_close_all_popups(ui);
+    mzt_sel_set_range(ui, 4, 6);
+    umber_frame frame = {0};
+    stage = "single, range, toggle and context selection";
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_rs_click(ui, ipc, 0, SDL_KMOD_NONE, SDL_BUTTON_LEFT, true) ||
+        !mzt_rs_queue_focused(ui) || ush_selection_count(ui->rs_queue_sel) != 1U ||
+        !ush_selection_contains(ui->rs_queue_sel, 0U) ||
+        !smoke_rs_click(ui, ipc, 3, SDL_KMOD_SHIFT, SDL_BUTTON_LEFT, true) ||
+        ush_selection_count(ui->rs_queue_sel) != 4U ||
+        !smoke_rs_click(ui, ipc, 1, SDL_KMOD_CTRL, SDL_BUTTON_LEFT, true) ||
+        ush_selection_count(ui->rs_queue_sel) != 3U || ush_selection_contains(ui->rs_queue_sel, 1U) ||
+        !smoke_rs_click(ui, ipc, 3, SDL_KMOD_NONE, SDL_BUTTON_RIGHT, false) ||
+        !ui->ctx_menu.rs_queue || ush_selection_count(ui->rs_queue_sel) != 3U) goto done;
+
+    const char *properties_path = "/fixture/queue-003.flac";
+    const char *properties_reply =
+        "{\"ok\":true,\"track\":{\"path\":\"/fixture/queue-003.flac\",\"title\":\"Track 003\"}}";
+    stage = "context menu Properties ownership";
+    if (!smoke_rs_ctx(ui, ipc, "Properties...") || ui->dlg.active != MZT_DLG_TRACK_PROPERTIES ||
+        !smoke_peer_send_and_poll(fd, ipc, properties_reply) ||
+        !st->properties_details.loaded || strcmp(st->properties_details.path, properties_path) != 0) goto done;
+    mzt_dialogs_close(ui, NULL);
+
+    stage = "group drag press";
+    if (!smoke_rs_click(ui, ipc, 0, SDL_KMOD_NONE, SDL_BUTTON_LEFT, false)) goto done;
+    const gishur_box vp = ui->rs_queue_vp;
+    SDL_Event motion = {.motion = {.type = SDL_EVENT_MOUSE_MOTION, .state = SDL_BUTTON_LMASK,
+                                  .x = vp.x + 36.0f, .y = vp.y + vp.height - 2.0f}};
+    (void)mzt_ui_handle_event(ui, &motion, ipc, NULL);
+    stage = "held group drag and edge autoscroll";
+    if (!ui->rs_queue_drag_active || !mzt_ui_tick(ui, ui->rs_queue_drag_ms + 40.0) ||
+        ui->rs_queue_scroll_y <= 0.0 || ui->rs_queue_drop_row <= 3 ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+    bool indicator = false;
+    for (uint32_t i = 0U; i < frame.count; ++i) {
+        const umber_command *cmd = &frame.commands[i];
+        if (cmd->element == ID_RS_QUEUE_LIST && cmd->kind == UMBER_FILL &&
+            cmd->clip > 0U && cmd->colour == ui->theme->accent) indicator = true;
+    }
+    SDL_Event up = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_UP, .button = SDL_BUTTON_LEFT,
+                              .x = motion.motion.x, .y = motion.motion.y}};
+    (void)mzt_ui_handle_event(ui, &up, ipc, NULL);
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    stage = "group move dispatch";
+    if (!indicator || ui->rs_queue_drag_active || strstr(wire, "\"command\":\"queue-move\"") == NULL ||
+        strstr(wire, "\"occurrences\":[\"rs-occ-000\",\"rs-occ-002\",\"rs-occ-003\"]") == NULL) {
+        fprintf(stderr, "smoke-layout: indicator=%d drag=%d queue-move wire=%s\n",
+                indicator, ui->rs_queue_drag_active, wire);
+        goto done;
+    }
+    stage = "group move refresh";
+    if (!smoke_peer_send_and_poll(fd, ipc, "{\"ok\":true}")) goto done;
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (!smoke_rs_window(fd, ipc, 0, 512, 2)) goto done;
+
+    stage = "non-member right-click and mid-drag mutation";
+    ui->rs_queue_scroll_y = 0.0;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_rs_click(ui, ipc, 0, SDL_KMOD_NONE, SDL_BUTTON_LEFT, true) ||
+        !smoke_rs_click(ui, ipc, 2, SDL_KMOD_SHIFT, SDL_BUTTON_LEFT, true) ||
+        !smoke_rs_click(ui, ipc, 4, SDL_KMOD_NONE, SDL_BUTTON_RIGHT, false) ||
+        ush_selection_count(ui->rs_queue_sel) != 1U || !ush_selection_contains(ui->rs_queue_sel, 4U)) goto done;
+    mzt_ctx_menu_close(ui);
+    if (!smoke_rs_click(ui, ipc, 4, SDL_KMOD_NONE, SDL_BUTTON_LEFT, false)) goto done;
+    (void)mzt_ui_handle_event(ui, &motion, ipc, NULL);
+    if (!ui->rs_queue_drag_active ||
+        !smoke_peer_send_and_poll(fd, ipc, "{\"type\":\"delta\",\"domain\":\"queue\",\"queue_revision\":3,\"queue_size\":620}")) goto done;
+    (void)mzt_ui_handle_event(ui, &up, ipc, NULL);
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (ui->rs_queue_drag_active || ush_selection_count(ui->rs_queue_sel) != 0U ||
+        strstr(wire, "\"command\":\"queue-move\"") != NULL) goto done;
+    stage = "stale queue reply during mutation";
+    if (!smoke_rs_window(fd, ipc, 0, 512, 2) || st->queue_revision != 3U ||
+        st->queue_slice_revision != 2U) goto done;
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (!smoke_rs_window(fd, ipc, 0, 512, 3) || st->queue_slice_revision != 3U) goto done;
+
+    stage = "Alt+Enter Properties ownership";
+    if (!smoke_rs_key(ui, ipc, SDLK_HOME, SDL_KMOD_NONE) ||
+        !smoke_rs_key(ui, ipc, SDLK_RETURN, SDL_KMOD_ALT) || ui->dlg.active != MZT_DLG_TRACK_PROPERTIES ||
+        st->properties_details.loaded || !smoke_peer_send_and_poll(fd, ipc,
+            "{\"ok\":true,\"track\":{\"path\":\"/fixture/queue-000.flac\",\"title\":\"Track 000\"}}") ||
+        !st->properties_details.loaded || strcmp(st->properties_details.path, "/fixture/queue-000.flac") != 0) goto done;
+    mzt_dialogs_close(ui, NULL);
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+
+    stage = "keyboard navigation and Backspace";
+    if (!smoke_rs_key(ui, ipc, SDLK_HOME, SDL_KMOD_NONE) ||
+        !smoke_rs_key(ui, ipc, SDLK_PAGEDOWN, SDL_KMOD_NONE) ||
+        !smoke_rs_key(ui, ipc, SDLK_UP, SDL_KMOD_NONE) ||
+        !smoke_rs_key(ui, ipc, SDLK_PAGEUP, SDL_KMOD_NONE) ||
+        !smoke_rs_key(ui, ipc, SDLK_DOWN, SDL_KMOD_SHIFT) ||
+        ush_selection_count(ui->rs_queue_sel) != 2U ||
+        !smoke_rs_key(ui, ipc, SDLK_BACKSPACE, SDL_KMOD_NONE)) goto done;
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (strstr(wire, "\"command\":\"queue-remove\"") == NULL ||
+        strstr(wire, "\"occurrences\":[\"rs-occ-000\",\"rs-occ-001\"]") == NULL ||
+        !smoke_peer_send_and_poll(fd, ipc, "{\"ok\":true}")) goto done;
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (!smoke_rs_window(fd, ipc, 0, 512, 4)) goto done;
+
+    stage = "End, ensure-visible and deferred Enter";
+    size_t focus;
+    if (!smoke_rs_key(ui, ipc, SDLK_END, SDL_KMOD_NONE) || ui->rs_queue_scroll_y <= 512.0 * mzt_rs_queue_row_height(ui) ||
+        !ush_selection_focus(ui->rs_queue_sel, &focus) || focus != 619U ||
+        !smoke_rs_key(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE)) goto done;
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (strstr(wire, "\"offset\":364,\"limit\":256") == NULL ||
+        strstr(wire, "\"command\":\"queue-jump\"") != NULL ||
+        !smoke_rs_window(fd, ipc, 364, 256, 4)) goto done;
+    mzt_rs_queue_step_action(ui, ipc, mzt_now_ms());
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (strstr(wire, "\"command\":\"queue-jump\"") == NULL || strstr(wire, "\"occurrence\":\"rs-occ-619\"") == NULL ||
+        !smoke_peer_send_and_poll(fd, ipc, "{\"ok\":true}") ||
+        !mzt_ipc_fetch_queue(ipc, 0, 512, false)) goto done;
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (!smoke_rs_window(fd, ipc, 0, 512, 4)) goto done;
+
+    stage = "select all and Delete across the 512-row window";
+    if (!smoke_rs_key(ui, ipc, SDLK_A, SDL_KMOD_CTRL) ||
+        ush_selection_count(ui->rs_queue_sel) != 620U ||
+        !smoke_rs_key(ui, ipc, SDLK_DELETE, SDL_KMOD_NONE)) goto done;
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (strstr(wire, "\"offset\":364,\"limit\":256") == NULL ||
+        strstr(wire, "\"command\":\"queue-remove\"") != NULL ||
+        !smoke_rs_window(fd, ipc, 364, 256, 4)) goto done;
+    mzt_rs_queue_step_action(ui, ipc, mzt_now_ms());
+    (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+    if (strstr(wire, "\"command\":\"queue-remove\"") == NULL ||
+        strstr(wire, "\"rs-occ-000\",\"rs-occ-001\"") == NULL ||
+        strstr(wire, "\"rs-occ-511\",\"rs-occ-512\"") == NULL ||
+        strstr(wire, "\"rs-occ-618\",\"rs-occ-619\"]") == NULL ||
+        ui->selected_row_count != 3 || ui->focused_row != 6 || !mzt_sel_contains(ui, 4) ||
+        !mzt_sel_contains(ui, 5) || !mzt_sel_contains(ui, 6)) goto done;
+    ok = true;
+
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: right sidebar queue failed at %s\n", stage);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    if (fd >= 0) close(fd);
+    if (listener >= 0) close(listener);
+    if (bound) (void)unlink(addr.sun_path);
+    return ok;
+}
+
 bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                              int width, int height, const char *layout_roundtrip_path) {
     if (ui == NULL || ipc == NULL || rnd == NULL) return false;
@@ -6696,13 +6921,14 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     }
 
     if (!smoke_track_detail_owners(ui, rnd, width, height)) return false;
+    if (!smoke_sidebar_queue(rnd, width, height)) return false;
 
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
            "\"themes_verified\":[\"system\",\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
            "\"pane_toggles_ok\":true,\"tab_reorder_ok\":true,\"column_toggles_ok\":true,"
            "\"json_roundtrip_ok\":true,\"dsl_roundtrip_ok\":true,\"dsl_invalid_refused_ok\":true,"
            "\"skin_parse_ok\":true,\"hash_state_ok\":true,\"column_trade_ok\":true,"
-           "\"ctrl_scroll_ok\":true,\"context_menu_ok\":true,\"zero_emdash_ok\":true,"
+           "\"ctrl_scroll_ok\":true,\"context_menu_ok\":true,\"zero_emdash_ok\":true,\"right_sidebar_queue_ok\":true,"
            "\"menu_actions_ok\":true,\"splitter_drag_ok\":true,\"col_resize_1to1_ok\":true,"
            "\"ghost_sb_cleared_ok\":true,\"tall_viewport_ok\":true,\"search_queue_isolated_ok\":true,"
            "\"unrated_stars_ok\":true,\"dynamic_catalog_ok\":true,\"dup_album_selection_key_ok\":true,"

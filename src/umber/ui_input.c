@@ -61,6 +61,8 @@ typedef enum mzt_ctx_action {
     CTX_Q_MOVE_TOP,
     CTX_Q_MOVE_BOTTOM,
     CTX_Q_MOVE_AFTER_PLAYING,
+    CTX_Q_MOVE_UP,
+    CTX_Q_MOVE_DOWN,
     CTX_Q_CUT,
     CTX_Q_COPY,
     CTX_Q_PASTE,
@@ -699,7 +701,7 @@ static bool queue_copy_selected(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *s
     return true;
 }
 
-static bool queue_paste_clipboard(mzt_ui *ui, mzt_ipc *ipc) {
+static bool queue_paste_clipboard_at(mzt_ui *ui, mzt_ipc *ipc, int cur) {
     if (ui == NULL || ipc == NULL || ui->track_clipboard_count <= 0 || ui->track_clipboard == NULL) {
         return false;
     }
@@ -707,7 +709,6 @@ static bool queue_paste_clipboard(mzt_ui *ui, mzt_ipc *ipc) {
     const char **ptrs = (const char **)malloc(n * sizeof(*ptrs));
     if (ptrs == NULL) return false;
     for (size_t i = 0U; i < n; ++i) ptrs[i] = ui->track_clipboard[i];
-    int cur = (ui->focused_row >= 0) ? ui->focused_row : ui->selected_row;
     int insert_at = (cur >= 0) ? (cur + 1) : -1;
     bool ok = mzt_ipc_queue_insert_paths(ipc, ptrs, n, insert_at);
     free((void *)ptrs);
@@ -715,6 +716,338 @@ static bool queue_paste_clipboard(mzt_ui *ui, mzt_ipc *ipc) {
         mzt_ui_set_notice(ui, n > 1U ? "Pasted tracks into queue" : "Pasted track into queue");
     }
     return ok;
+}
+
+static bool queue_paste_clipboard(mzt_ui *ui, mzt_ipc *ipc) {
+    return queue_paste_clipboard_at(ui, ipc, ui->focused_row >= 0 ? ui->focused_row : ui->selected_row);
+}
+
+typedef struct mzt_rs_queue_action {
+    mzt_ctx_action action;
+    size_t count;
+    size_t filled;
+    size_t *rows;
+    const char **ids;
+    const char **paths;
+    int destination;
+    double deadline_ms;
+} mzt_rs_queue_action;
+
+bool mzt_rs_queue_focused(const mzt_ui *ui) {
+    return ui->view == MZT_VIEW_LIBRARY && ui->lib_focus_panel == MZT_LP_QUEUE &&
+        ui->layout.show_right_queue && mzt_right_sidebar_active(&ui->layout, ui->view);
+}
+
+int mzt_rs_queue_row_height(const mzt_ui *ui) {
+    return ui->layout.rs_queue_row_height >= RS_QUEUE_ROW_H ? ui->layout.rs_queue_row_height : RS_QUEUE_ROW_H;
+}
+
+static const mzt_track *rs_queue_track_at(const mzt_ipc_state *st, int row) {
+    if (row < 0 || row >= st->queue_total ||
+        (st->conn != MZT_CONN_DEMO && (st->conn != MZT_CONN_CONNECTED || !st->initial_queue_done ||
+                                     st->queue_slice_revision != st->queue_revision))) return NULL;
+    const mzt_track *track = mzt_ipc_queue_item_at(st, row);
+    return track != NULL && track->index == row ? track : NULL;
+}
+
+static int rs_queue_focus_row(const mzt_ui *ui) {
+    size_t row;
+    return ush_selection_focus(ui->rs_queue_sel, &row) ? (int)row : -1;
+}
+
+static void rs_queue_end_drag(mzt_ui *ui) {
+    ui->rs_queue_drag_row = -1;
+    ui->rs_queue_drop_row = -1;
+    ui->rs_queue_drag_active = false;
+    ui->rs_queue_drag_ms = 0.0;
+}
+
+void mzt_rs_queue_cancel_action(mzt_ui *ui) {
+    mzt_rs_queue_action *op = ui->rs_queue_action;
+    if (op == NULL) return;
+    for (size_t i = 0U; i < op->count; ++i) {
+        if (op->ids != NULL) free((void *)op->ids[i]);
+        if (op->paths != NULL) free((void *)op->paths[i]);
+    }
+    free(op->ids);
+    free(op->paths);
+    free(op->rows);
+    free(op);
+    ui->rs_queue_action = NULL;
+}
+
+void mzt_rs_queue_sync(mzt_ui *ui, const mzt_ipc_state *st) {
+    int total = (st->conn == MZT_CONN_DEMO || (st->conn == MZT_CONN_CONNECTED && st->initial_queue_done))
+        && st->queue_total > 0 ? st->queue_total : 0;
+    if (ui->rs_queue_conn == st->conn && ui->rs_queue_incarnation == st->incarnation &&
+        ui->rs_queue_revision == st->queue_revision && ui->rs_queue_total == total) return;
+
+    /* Selection indices and drag destinations belong to one queue ordering. */
+    ush_selection_clear(ui->rs_queue_sel);
+    rs_queue_end_drag(ui);
+    mzt_rs_queue_cancel_action(ui);
+    if (ui->ctx_menu.rs_queue && ui->ctx_menu.target_row >= 0) mzt_ctx_menu_close(ui);
+    if (ui->rs_queue_conn != st->conn || ui->rs_queue_incarnation != st->incarnation || total == 0) {
+        ui->rs_queue_scroll_y = 0.0;
+        mzt_smooth_cancel(&ui->rs_queue_smooth);
+    }
+    ui->rs_queue_conn = st->conn;
+    ui->rs_queue_incarnation = st->incarnation;
+    ui->rs_queue_revision = st->queue_revision;
+    ui->rs_queue_total = total;
+}
+
+static void rs_queue_keep_visible(mzt_ui *ui, mzt_ipc *ipc, int row) {
+    double rh = (double)mzt_rs_queue_row_height(ui);
+    double top = (double)row * rh;
+    double height = (double)ui->rs_queue_vp.height;
+    if (top < ui->rs_queue_scroll_y) ui->rs_queue_scroll_y = top;
+    else if (top + rh > ui->rs_queue_scroll_y + height) ui->rs_queue_scroll_y = top + rh - height;
+    ui->rs_queue_scroll_y = fmax(0.0, fmin(ui->rs_queue_scroll_y, (double)ui->rs_queue_total * rh - height));
+    mzt_smooth_cancel(&ui->rs_queue_smooth);
+    maybe_fetch_queue_slice(ui, ipc);
+}
+
+static void rs_queue_select(mzt_ui *ui, int row, uint32_t mods) {
+    mzt_rs_queue_cancel_action(ui);
+    (void)ush_selection_click(ui->rs_queue_sel, (size_t)row, (size_t)ui->rs_queue_total, mods);
+}
+
+static void rs_queue_nav(mzt_ui *ui, mzt_ipc *ipc, int delta, bool shift) {
+    if (ui->rs_queue_total == 0) return;
+    int cur = rs_queue_focus_row(ui);
+    int64_t next_row = (int64_t)cur + delta;
+    int next = next_row < 0 ? 0 : next_row >= ui->rs_queue_total ? ui->rs_queue_total - 1 : (int)next_row;
+    rs_queue_select(ui, next, shift ? USH_MOD_SHIFT : USH_MOD_NONE);
+    rs_queue_keep_visible(ui, ipc, next);
+}
+
+bool mzt_rs_queue_drag_tick(mzt_ui *ui, double now_ms) {
+    if (!ui->rs_queue_drag_active) return false;
+    if (!mzt_rs_queue_focused(ui) || ui->rs_queue_vp.height <= 0.0f || mzt_has_any_overlay(ui)) {
+        rs_queue_end_drag(ui);
+        return true;
+    }
+    const gishur_box *vp = &ui->rs_queue_vp;
+    double dt = fmax(0.0, fmin(0.05, (now_ms - ui->rs_queue_drag_ms) / 1000.0));
+    ui->rs_queue_drag_ms = now_ms;
+    int old_drop = ui->rs_queue_drop_row;
+    double old_scroll = ui->rs_queue_scroll_y;
+    ui->rs_queue_drop_row = -1;
+    if (ui->mouse_x < vp->x || ui->mouse_x >= vp->x + vp->width) return old_drop >= 0;
+
+    double y = ui->mouse_y - vp->y;
+    double edge = fmin(32.0, (double)vp->height / 3.0);
+    double speed = 0.0;
+    if (y < edge) speed = -fmin(1.0, (edge - y) / edge);
+    else if (y > vp->height - edge) speed = fmin(1.0, (y - (vp->height - edge)) / edge);
+    ui->rs_queue_scroll_y = fmax(0.0, fmin(old_scroll + speed * 640.0 * dt, ui->last_rs_queue_max_scroll));
+    double pos = ui->rs_queue_scroll_y + fmax(0.0, fmin(vp->height, y));
+    ui->rs_queue_drop_row = clamp_int((int)llround(pos / mzt_rs_queue_row_height(ui)), 0, ui->rs_queue_total);
+    return ui->rs_queue_drop_row != old_drop || ui->rs_queue_scroll_y != old_scroll;
+}
+
+static void rs_queue_track_action(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win,
+                                  mzt_ctx_action action, const mzt_track *track) {
+    switch (action) {
+    case CTX_Q_PLAY:
+        (void)mzt_ipc_queue_jump(ipc, track->occurrence_id, -1);
+        break;
+    case CTX_TRACK_PROPERTIES:
+        if (track->path[0] != '\0') {
+            mzt_dialogs_open_track_properties_ex(ui, track->path, track->ext_connection_id, ipc, win);
+        }
+        break;
+    case CTX_Q_GO_TO_ALBUM:
+        navigate_to_album(ui, track->artist, track->album);
+        break;
+    case CTX_Q_GO_TO_ARTIST:
+        navigate_to_artist(ui, track->artist);
+        break;
+    case CTX_Q_EXT_RADIO:
+        if (track->path[0] != '\0') (void)mzt_ipc_start_extension_radio(ipc, track->path);
+        break;
+    default:
+        break;
+    }
+}
+
+static bool rs_queue_single_action(mzt_ctx_action action) {
+    return action == CTX_Q_PLAY || action == CTX_TRACK_PROPERTIES || action == CTX_Q_GO_TO_ALBUM ||
+        action == CTX_Q_GO_TO_ARTIST || action == CTX_Q_EXT_RADIO;
+}
+
+void mzt_rs_queue_step_action(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
+    mzt_rs_queue_action *op = ui->rs_queue_action;
+    if (op == NULL) return;
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (now_ms >= op->deadline_ms || !mzt_rs_queue_focused(ui) || mzt_has_any_overlay(ui)) {
+        if (now_ms >= op->deadline_ms) mzt_ui_set_notice(ui, "Queue rows could not be loaded");
+        mzt_rs_queue_cancel_action(ui);
+        return;
+    }
+
+    /* Resolve the whole selection under one revision before sending a single edit. */
+    while (op->filled < op->count) {
+        size_t i = op->filled;
+        int row = (int)op->rows[i];
+        const mzt_track *track = rs_queue_track_at(st, row);
+        if (track == NULL) {
+            (void)mzt_ipc_queue_window(ipc, row, 1);
+            return;
+        }
+        if (track->occurrence_id[0] == '\0') {
+            mzt_ui_set_notice(ui, "Queue row has no occurrence ID");
+            mzt_rs_queue_cancel_action(ui);
+            return;
+        }
+        if (op->paths != NULL && track->path[0] == '\0') {
+            mzt_ui_set_notice(ui, "A selected queue track has no media path");
+            mzt_rs_queue_cancel_action(ui);
+            return;
+        }
+        if (rs_queue_single_action(op->action)) {
+            rs_queue_track_action(ui, ipc, NULL, op->action, track);
+            mzt_rs_queue_cancel_action(ui);
+            return;
+        }
+        if (op->ids != NULL) op->ids[i] = strdup(track->occurrence_id);
+        if (op->paths != NULL) op->paths[i] = strdup(track->path);
+        if ((op->ids != NULL && op->ids[i] == NULL) || (op->paths != NULL && op->paths[i] == NULL)) {
+            mzt_ui_set_notice(ui, "Could not prepare the queue selection");
+            mzt_rs_queue_cancel_action(ui);
+            return;
+        }
+        ++op->filled;
+    }
+
+    if (op->destination >= 0) {
+        if (mzt_ipc_queue_move_many(ipc, op->ids, NULL, op->count, op->destination)) {
+            ush_selection_clear(ui->rs_queue_sel);
+        }
+    } else {
+        if (op->action == CTX_Q_COPY || op->action == CTX_Q_CUT) {
+            mzt_clipboard_set_paths(ui, op->paths, (int)op->count);
+            if ((size_t)ui->track_clipboard_count != op->count) {
+                mzt_ui_set_notice(ui, "Could not copy the queue selection");
+                mzt_rs_queue_cancel_action(ui);
+                return;
+            }
+        } else if (op->action == CTX_TRACK_ADD_PLAYLIST) {
+            open_add_to_playlist_for_paths(ui, ipc, st, op->paths, op->count);
+        }
+        if (op->ids != NULL && mzt_ipc_queue_remove_many(ipc, op->ids, NULL, op->count)) {
+            ush_selection_clear(ui->rs_queue_sel);
+        }
+    }
+    mzt_rs_queue_cancel_action(ui);
+}
+
+static void rs_queue_start_action(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win,
+                                  mzt_ctx_action action, int row, int destination) {
+    size_t count = 1U;
+    size_t single = (size_t)row;
+    bool one = rs_queue_single_action(action);
+    const size_t *rows = one ? &single : ush_selection_indices(ui->rs_queue_sel, &count);
+    if (ipc == NULL || count == 0U || (one && (row < 0 || row >= ui->rs_queue_total))) return;
+    mzt_rs_queue_cancel_action(ui);
+    if (one) {
+        const mzt_track *track = rs_queue_track_at(mzt_ipc_get_state(ipc), row);
+        if (track != NULL && track->occurrence_id[0] != '\0') {
+            rs_queue_track_action(ui, ipc, win, action, track);
+            return;
+        }
+    }
+    if (destination >= 0 && rows[count - 1U] - rows[0] == count - 1U &&
+        (size_t)destination >= rows[0] && (size_t)destination <= rows[count - 1U] + 1U) return;
+    mzt_rs_queue_action *op = calloc(1U, sizeof(*op));
+    if (op == NULL) return;
+    ui->rs_queue_action = op;
+    op->action = action;
+    op->count = count;
+    op->destination = destination;
+    double now_ms = mzt_now_ms();
+    op->deadline_ms = now_ms + 5000.0;
+    op->rows = malloc(count * sizeof(*op->rows));
+    if (destination >= 0 || action == CTX_Q_REMOVE || action == CTX_Q_CUT) {
+        op->ids = calloc(count, sizeof(*op->ids));
+    }
+    if (action == CTX_Q_COPY || action == CTX_Q_CUT || action == CTX_TRACK_ADD_PLAYLIST) {
+        op->paths = calloc(count, sizeof(*op->paths));
+    }
+    if (op->rows == NULL ||
+        ((destination >= 0 || action == CTX_Q_REMOVE || action == CTX_Q_CUT) && op->ids == NULL) ||
+        ((action == CTX_Q_COPY || action == CTX_Q_CUT || action == CTX_TRACK_ADD_PLAYLIST) && op->paths == NULL)) {
+        mzt_rs_queue_cancel_action(ui);
+        return;
+    }
+    memcpy(op->rows, rows, count * sizeof(*rows));
+    mzt_rs_queue_step_action(ui, ipc, now_ms);
+}
+
+static void rs_queue_move_action(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
+                                 mzt_ctx_action action) {
+    size_t count;
+    const size_t *rows = ush_selection_indices(ui->rs_queue_sel, &count);
+    if (count == 0U) return;
+    int first = (int)rows[0];
+    int last = (int)rows[count - 1U];
+    int destination = 0;
+    if (action == CTX_Q_MOVE_BOTTOM) destination = ui->rs_queue_total;
+    else if (action == CTX_Q_MOVE_AFTER_PLAYING) destination = st->current_index + 1;
+    else if (action == CTX_Q_MOVE_UP) {
+        if (first == 0) return;
+        destination = first - 1;
+    } else if (action == CTX_Q_MOVE_DOWN) {
+        if (last >= ui->rs_queue_total - 1) return;
+        destination = last + 2;
+    }
+    rs_queue_start_action(ui, ipc, NULL, action, -1, destination);
+}
+
+static int rs_queue_page_rows(const mzt_ui *ui) {
+    int page = (int)(ui->rs_queue_vp.height / (float)mzt_rs_queue_row_height(ui));
+    return page > 0 ? page : 1;
+}
+
+static bool rs_queue_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
+                                 mzt_ipc *ipc, SDL_Window *win) {
+    if (!mzt_rs_queue_focused(ui) || mzt_has_any_overlay(ui)) return false;
+    bool shift = (mod & SDL_KMOD_SHIFT) != 0;
+    bool ctrl = (mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
+    int delta;
+    switch (key) {
+    case SDLK_UP: delta = -1; break;
+    case SDLK_DOWN: delta = 1; break;
+    case SDLK_PAGEUP: delta = -rs_queue_page_rows(ui); break;
+    case SDLK_PAGEDOWN: delta = rs_queue_page_rows(ui); break;
+    case SDLK_HOME: delta = -INT_MAX; break;
+    case SDLK_END: delta = INT_MAX; break;
+    case SDLK_A:
+        if (!ctrl || shift) return false;
+        rs_queue_end_drag(ui);
+        mzt_rs_queue_cancel_action(ui);
+        (void)ush_selection_select_all(ui->rs_queue_sel, (size_t)ui->rs_queue_total);
+        if (ui->rs_queue_total > 0) rs_queue_keep_visible(ui, ipc, ui->rs_queue_total - 1);
+        return true;
+    case SDLK_RETURN:
+    case SDLK_KP_ENTER: {
+        rs_queue_end_drag(ui);
+        int row = rs_queue_focus_row(ui);
+        rs_queue_start_action(ui, ipc, win, (mod & SDL_KMOD_ALT) ? CTX_TRACK_PROPERTIES : CTX_Q_PLAY, row, -1);
+        return true;
+    }
+    case SDLK_DELETE:
+    case SDLK_BACKSPACE:
+        rs_queue_end_drag(ui);
+        rs_queue_start_action(ui, ipc, win, CTX_Q_REMOVE, -1, -1);
+        return true;
+    default:
+        return false;
+    }
+    rs_queue_end_drag(ui);
+    rs_queue_nav(ui, ipc, delta, shift);
+    return true;
 }
 
 static mzt_psb_target panel_search_target_for_view(const mzt_ui *ui) {
@@ -1954,9 +2287,11 @@ static void open_files_ctx_menu(mzt_ui *ui, float mx, float my,
     mzt_ctx_menu_add_item(ui, "Review file ratings...", NULL, CTX_FILES_REVIEW_RATINGS, 0, NULL);
 }
 
-static void open_queue_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_visible_row_meta *rm) {
+static void open_queue_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_visible_row_meta *rm,
+                                bool sidebar) {
     mzt_ctx_menu_begin(ui, mx, my);
-    int sel_n = ui->selected_row_count;
+    ui->ctx_menu.rs_queue = sidebar;
+    int sel_n = sidebar ? (int)ush_selection_count(ui->rs_queue_sel) : ui->selected_row_count;
     if (rm != NULL) {
         ui->ctx_menu.target_row = rm->global_index;
         cat_copy(ui->ctx_menu.target_occ, sizeof(ui->ctx_menu.target_occ), rm->occurrence_id);
@@ -1968,20 +2303,25 @@ static void open_queue_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_visibl
         mzt_ctx_menu_add_item(ui, "Go to artist", NULL, CTX_Q_GO_TO_ARTIST, 0, NULL);
         mzt_ctx_menu_add_item(ui, "Start Extension Radio", NULL, CTX_Q_EXT_RADIO, 0, NULL);
         mzt_ctx_menu_add_sep(ui);
-        mzt_ctx_menu_add_item(ui, "Move after playing", "m", CTX_Q_MOVE_AFTER_PLAYING, 0, NULL);
-        mzt_ctx_menu_add_item(ui, "Move to top", "<", CTX_Q_MOVE_TOP, 0, NULL);
-        mzt_ctx_menu_add_item(ui, "Move to bottom", ">", CTX_Q_MOVE_BOTTOM, 0, NULL);
-        mzt_ctx_menu_add_item(ui, "Cut", "Ctrl+W", CTX_Q_CUT, 0, NULL);
-        mzt_ctx_menu_add_item(ui, "Copy", "Alt+W", CTX_Q_COPY, 0, NULL);
+        mzt_ctx_menu_add_item(ui, "Move after playing", sidebar ? NULL : "m", CTX_Q_MOVE_AFTER_PLAYING, 0, NULL);
+        mzt_ctx_menu_add_item(ui, "Move to top", sidebar ? NULL : "<", CTX_Q_MOVE_TOP, 0, NULL);
+        mzt_ctx_menu_add_item(ui, "Move to bottom", sidebar ? NULL : ">", CTX_Q_MOVE_BOTTOM, 0, NULL);
+        if (sidebar) {
+            mzt_ctx_menu_add_item(ui, "Move up", NULL, CTX_Q_MOVE_UP, 0, NULL);
+            mzt_ctx_menu_add_item(ui, "Move down", NULL, CTX_Q_MOVE_DOWN, 0, NULL);
+        }
+        mzt_ctx_menu_add_item(ui, "Cut", sidebar ? NULL : "Ctrl+W", CTX_Q_CUT, 0, NULL);
+        mzt_ctx_menu_add_item(ui, "Copy", sidebar ? NULL : "Alt+W", CTX_Q_COPY, 0, NULL);
         if (ui->track_clipboard_count > 0) {
-            mzt_ctx_menu_add_item(ui, "Paste", "y", CTX_Q_PASTE, 0, NULL);
+            mzt_ctx_menu_add_item(ui, "Paste", sidebar ? NULL : "y", CTX_Q_PASTE, 0, NULL);
         }
         mzt_ctx_menu_add_item(ui, sel_n > 1 ? "Add selected to Playlist..." : "Add to Playlist...",
-                              "a", CTX_TRACK_ADD_PLAYLIST, 0, NULL);
+                              sidebar ? NULL : "a", CTX_TRACK_ADD_PLAYLIST, 0, NULL);
         mzt_ctx_menu_add_item(ui, sel_n > 1 ? "Remove selected" : "Remove", "Del", CTX_Q_REMOVE, 0, NULL);
+        if (sidebar) mzt_ctx_menu_add_item(ui, "Properties...", "Alt+Enter", CTX_TRACK_PROPERTIES, 0, NULL);
         mzt_ctx_menu_add_sep(ui);
     } else if (ui->track_clipboard_count > 0) {
-        mzt_ctx_menu_add_item(ui, "Paste", "y", CTX_Q_PASTE, 0, NULL);
+        mzt_ctx_menu_add_item(ui, "Paste", sidebar ? NULL : "y", CTX_Q_PASTE, 0, NULL);
         mzt_ctx_menu_add_sep(ui);
     }
     mzt_ctx_menu_add_check(ui, "Autoplay", ui->autoplay_enabled, CTX_Q_TOGGLE_AUTOPLAY, 0, NULL);
@@ -1989,9 +2329,9 @@ static void open_queue_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_visibl
     mzt_ctx_menu_add_item(ui, "Undo queue edit", "Ctrl+Z", CTX_Q_UNDO, 0, NULL);
     mzt_ctx_menu_add_item(ui, "Redo queue edit", "Ctrl+Shift+Z", CTX_Q_REDO, 0, NULL);
     mzt_ctx_menu_add_sep(ui);
-    mzt_ctx_menu_add_item(ui, "Remove duplicates", "D", CTX_Q_DEDUP, 0, NULL);
-    mzt_ctx_menu_add_item(ui, "Clear play next priority", "x", CTX_Q_CLEAR_PN, 0, NULL);
-    mzt_ctx_menu_add_item(ui, "Clear queue", "c", CTX_Q_CLEAR, 0, NULL);
+    mzt_ctx_menu_add_item(ui, "Remove duplicates", sidebar ? NULL : "D", CTX_Q_DEDUP, 0, NULL);
+    mzt_ctx_menu_add_item(ui, "Clear play next priority", sidebar ? NULL : "x", CTX_Q_CLEAR_PN, 0, NULL);
+    mzt_ctx_menu_add_item(ui, "Clear queue", sidebar ? NULL : "c", CTX_Q_CLEAR, 0, NULL);
     mzt_ctx_menu_add_item(ui, "Save queue as...", NULL, CTX_Q_SAVE_AS, 0, NULL);
 }
 
@@ -2417,11 +2757,28 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
     }
     if (rhit >= ID_RS_QUEUE_ROW_BASE && rhit < ID_RS_QUEUE_ROW_BASE + (uint64_t)ui->vis_rs_row_count) {
         int i = (int)(rhit - ID_RS_QUEUE_ROW_BASE);
-        open_queue_ctx_menu(ui, mx, my, &ui->vis_rs_rows[i]);
+        const mzt_visible_row_meta *rm = &ui->vis_rs_rows[i];
+        if (st == NULL) return false;
+        mzt_rs_queue_sync(ui, st);
+        const mzt_track *track = rs_queue_track_at(st, rm->global_index);
+        if (track == NULL || rm->occurrence_id[0] == '\0' ||
+            strcmp(rm->occurrence_id, track->occurrence_id) != 0) return false;
+        ui->lib_focus_panel = MZT_LP_QUEUE;
+        mzt_blur_all_text_inputs(ui);
+        rs_queue_end_drag(ui);
+        mzt_rs_queue_cancel_action(ui);
+        if (!ush_selection_contains(ui->rs_queue_sel, (size_t)rm->global_index)) {
+            rs_queue_select(ui, rm->global_index, USH_MOD_NONE);
+        }
+        open_queue_ctx_menu(ui, mx, my, rm, true);
         return true;
     }
-    if (rhit == ID_RS_QUEUE_PANE || rhit == ID_RS_QUEUE_LIST) {
-        open_queue_ctx_menu(ui, mx, my, NULL);
+    if (rhit == ID_RS_QUEUE_PANE || rhit == ID_RS_QUEUE_LIST || rhit == ID_RS_QUEUE_HDR) {
+        ui->lib_focus_panel = MZT_LP_QUEUE;
+        mzt_blur_all_text_inputs(ui);
+        rs_queue_end_drag(ui);
+        mzt_rs_queue_cancel_action(ui);
+        open_queue_ctx_menu(ui, mx, my, NULL, true);
         return true;
     }
 
@@ -2441,7 +2798,7 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
             mzt_sel_set_single(ui, rm->global_index);
         }
         if (ui->view == MZT_VIEW_QUEUE) {
-            open_queue_ctx_menu(ui, mx, my, rm);
+            open_queue_ctx_menu(ui, mx, my, rm, false);
         } else if (ui->view == MZT_VIEW_FILES) {
             open_files_ctx_menu(ui, mx, my, rm, st);
         } else {
@@ -2451,7 +2808,7 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
     }
     if (rhit == ID_LIST_VIEWPORT || rhit == ID_LIST_ROW_AREA || rhit == ID_TABLE_PANE) {
         if (ui->view == MZT_VIEW_QUEUE) {
-            open_queue_ctx_menu(ui, mx, my, NULL);
+            open_queue_ctx_menu(ui, mx, my, NULL, false);
             return true;
         }
         if (ui->view == MZT_VIEW_FILES) {
@@ -2471,12 +2828,12 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
 }
 
 bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window *win) {
-    (void)win;
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    if (ui != NULL && ui->ctx_menu.rs_queue && st != NULL) mzt_rs_queue_sync(ui, st);
     if (ui == NULL || !ui->ctx_menu.open || item_idx < 0 || item_idx >= ui->ctx_menu.count) return false;
     const mzt_ctx_item it = ui->ctx_menu.items[item_idx];
     if (it.is_sep || it.is_header || it.disabled) return false;
 
-    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
     char t_path[512], t_conn[128], t_title[192], t_occ[128], t_artist[128], t_album[128];
     cat_copy(t_path, sizeof(t_path), ui->ctx_menu.target_path);
     cat_copy(t_conn, sizeof(t_conn), ui->ctx_menu.target_conn_id);
@@ -2488,6 +2845,24 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
     int t_pl = ui->ctx_menu.target_playlist_idx;
 
     mzt_ctx_menu_close(ui);
+
+    if (ui->ctx_menu.rs_queue) {
+        mzt_ctx_action action = (mzt_ctx_action)it.action_id;
+        if (rs_queue_single_action(action) || action == CTX_Q_REMOVE || action == CTX_Q_COPY ||
+            action == CTX_Q_CUT || action == CTX_TRACK_ADD_PLAYLIST) {
+            rs_queue_start_action(ui, ipc, win, action, t_row, -1);
+            return true;
+        }
+        if (action == CTX_Q_MOVE_TOP || action == CTX_Q_MOVE_BOTTOM || action == CTX_Q_MOVE_AFTER_PLAYING ||
+            action == CTX_Q_MOVE_UP || action == CTX_Q_MOVE_DOWN) {
+            if (st != NULL) rs_queue_move_action(ui, ipc, st, action);
+            return true;
+        }
+        if (action == CTX_Q_PASTE) {
+            (void)queue_paste_clipboard_at(ui, ipc, t_row);
+            return true;
+        }
+    }
 
     switch ((mzt_ctx_action)it.action_id) {
     case CTX_COL_TOGGLE: {
@@ -5708,17 +6083,10 @@ static bool dispatch_scope_library(mzt_ui *ui, const char *act, mzt_ipc *ipc,
             return true;
         }
         if (ui->lib_focus_panel == MZT_LP_QUEUE) {
-            int qtot = (st != NULL && st->queue_total > 0) ? st->queue_total : ui->catalog.track_count;
-            if (qtot > 0) {
-                int cur = (ui->focused_row >= 0) ? ui->focused_row : ui->selected_row;
-                int next = clamp_int((cur < 0 ? 0 : cur + step), 0, qtot - 1);
-                mzt_sel_set_single(ui, next);
-                int rrh = ui->layout.rs_queue_row_height >= 16 ? ui->layout.rs_queue_row_height : RS_QUEUE_ROW_H;
-                double ty = (double)next * (double)rrh;
-                if (ty > ui->last_rs_queue_max_scroll) ty = ui->last_rs_queue_max_scroll;
-                ui->rs_queue_scroll_y = ty;
-                mzt_smooth_cancel(&ui->rs_queue_smooth);
-            }
+            if (step > 1) step = rs_queue_page_rows(ui);
+            if (step < -1) step = -rs_queue_page_rows(ui);
+            rs_queue_end_drag(ui);
+            rs_queue_nav(ui, ipc, step, false);
             return true;
         }
         step_table_selection(ui, ipc, step, false);
@@ -5726,6 +6094,11 @@ static bool dispatch_scope_library(mzt_ui *ui, const char *act, mzt_ipc *ipc,
     }
     if (strcmp(act, "move_item_down") == 0 || strcmp(act, "move_item_up") == 0) {
         int dir = (strcmp(act, "move_item_down") == 0) ? +1 : -1;
+        if (mzt_rs_queue_focused(ui)) {
+            rs_queue_end_drag(ui);
+            if (st != NULL) rs_queue_move_action(ui, ipc, st, dir > 0 ? CTX_Q_MOVE_DOWN : CTX_Q_MOVE_UP);
+            return true;
+        }
         int cur = (ui->focused_row >= 0) ? ui->focused_row : ui->selected_row;
         int qtot = (st != NULL && st->queue_total > 0) ? st->queue_total : ui->catalog.track_count;
         if (cur >= 0 && cur < qtot) {
@@ -5742,6 +6115,13 @@ static bool dispatch_scope_library(mzt_ui *ui, const char *act, mzt_ipc *ipc,
         return true;
     }
     if (strcmp(act, "mark") == 0) {
+        if (mzt_rs_queue_focused(ui)) {
+            int row = rs_queue_focus_row(ui);
+            if (row >= 0 && !ush_selection_contains(ui->rs_queue_sel, (size_t)row)) {
+                rs_queue_select(ui, row, USH_MOD_CTRL);
+            }
+            return true;
+        }
         if (ui->lib_focus_panel == MZT_LP_ALBUMS && ui->catalog.album_count > 0) {
             int idx = clamp_int(ui->album_cursor_idx >= 0 ? ui->album_cursor_idx : 0, 0, ui->catalog.album_count - 1);
             const mzt_cat_album *al = &ui->catalog.albums[idx];
@@ -5761,7 +6141,9 @@ static bool dispatch_scope_library(mzt_ui *ui, const char *act, mzt_ipc *ipc,
         return true;
     }
     if (strcmp(act, "mark_all") == 0) {
-        if (ui->lib_focus_panel == MZT_LP_ALBUMS) {
+        if (mzt_rs_queue_focused(ui)) {
+            return rs_queue_handle_key(ui, SDLK_A, SDL_KMOD_CTRL, ipc, win);
+        } else if (ui->lib_focus_panel == MZT_LP_ALBUMS) {
             mzt_album_mark_all(ui);
             ui->album_marks_from_mouse = false;
         } else if (ui->last_table_total_rows > 0) {
@@ -5770,6 +6152,13 @@ static bool dispatch_scope_library(mzt_ui *ui, const char *act, mzt_ipc *ipc,
         return true;
     }
     if (strcmp(act, "unmark") == 0) {
+        if (mzt_rs_queue_focused(ui)) {
+            int row = rs_queue_focus_row(ui);
+            if (row >= 0 && ush_selection_contains(ui->rs_queue_sel, (size_t)row)) {
+                rs_queue_select(ui, row, USH_MOD_CTRL);
+            }
+            return true;
+        }
         if (ui->lib_focus_panel == MZT_LP_ALBUMS && ui->catalog.album_count > 0) {
             int idx = clamp_int(ui->album_cursor_idx >= 0 ? ui->album_cursor_idx : 0, 0, ui->catalog.album_count - 1);
             const mzt_cat_album *al = &ui->catalog.albums[idx];
@@ -5785,12 +6174,26 @@ static bool dispatch_scope_library(mzt_ui *ui, const char *act, mzt_ipc *ipc,
         return true;
     }
     if (strcmp(act, "unmark_all") == 0) {
-        if (ui->lib_focus_panel == MZT_LP_ALBUMS) mzt_album_mark_clear(ui);
+        if (mzt_rs_queue_focused(ui)) {
+            rs_queue_end_drag(ui);
+            mzt_rs_queue_cancel_action(ui);
+            ush_selection_clear(ui->rs_queue_sel);
+        } else if (ui->lib_focus_panel == MZT_LP_ALBUMS) mzt_album_mark_clear(ui);
         else mzt_sel_clear(ui);
         return true;
     }
     if (strcmp(act, "add_to_queue") == 0 || strcmp(act, "play_next") == 0 ||
         strcmp(act, "add_to_playlist") == 0) {
+        if (mzt_rs_queue_focused(ui)) {
+            if (strcmp(act, "add_to_playlist") == 0) {
+                rs_queue_start_action(ui, ipc, win, CTX_TRACK_ADD_PLAYLIST, -1, -1);
+            } else if (strcmp(act, "play_next") == 0 && st != NULL) {
+                rs_queue_move_action(ui, ipc, st, CTX_Q_MOVE_AFTER_PLAYING);
+            } else if (ipc != NULL) {
+                mzt_ipc_play_pause(ipc);
+            }
+            return true;
+        }
         const char **paths = NULL;
         size_t n = library_collect_panel_paths(ui, st, &paths);
         if (n > 0U) {
@@ -5820,10 +6223,8 @@ static bool dispatch_scope_library(mzt_ui *ui, const char *act, mzt_ipc *ipc,
             }
             return true;
         }
-        if (ui->lib_focus_panel == MZT_LP_QUEUE) {
-            int row = (ui->focused_row >= 0) ? ui->focused_row : (ui->selected_row >= 0 ? ui->selected_row : 0);
-            if (ipc != NULL) mzt_ipc_queue_jump(ipc, NULL, row);
-            return true;
+        if (mzt_rs_queue_focused(ui)) {
+            return rs_queue_handle_key(ui, SDLK_RETURN, SDL_KMOD_NONE, ipc, win);
         }
         int row = (ui->focused_row >= 0) ? ui->focused_row : (ui->selected_row >= 0 ? ui->selected_row : 0);
         if (row >= 0) (void)play_row_in_active_view(ui, ipc, row);
@@ -5842,7 +6243,11 @@ static bool dispatch_scope_library(mzt_ui *ui, const char *act, mzt_ipc *ipc,
         return true;
     }
     if (strcmp(act, "escape") == 0) {
-        if (ui->psb_open) {
+        if (mzt_rs_queue_focused(ui) && !ui->psb_open) {
+            rs_queue_end_drag(ui);
+            mzt_rs_queue_cancel_action(ui);
+            ush_selection_clear(ui->rs_queue_sel);
+        } else if (ui->psb_open) {
             mzt_psb_close(ui, win);
         } else if (ui->album_marked_count > 0) {
             mzt_album_mark_clear(ui);
@@ -6351,6 +6756,7 @@ void mzt_ui_cancel_interaction(mzt_ui *ui, SDL_Window *win) {
     (void)release_text_drags(ui);
     (void)release_scrollbar_drags(ui);
     mzt_ui_cancel_modal_sb_drags(ui);
+    rs_queue_end_drag(ui);
     ui->seek_dragging = false;
     ui->row_drag_armed = false;
     ui->row_drag_active = false;
@@ -6373,6 +6779,7 @@ void mzt_ui_cancel_interaction(mzt_ui *ui, SDL_Window *win) {
 bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || ev == NULL || ipc == NULL) return false;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_rs_queue_sync(ui, st);
 
     switch (ev->type) {
     case SDL_EVENT_MOUSE_MOTION: {
@@ -6397,6 +6804,21 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         }
 
         const bool lmb_held = (ev->motion.state & SDL_BUTTON_LMASK) != 0U;
+
+        if (ui->rs_queue_drag_row >= 0) {
+            if (!lmb_held || !mzt_rs_queue_focused(ui) || mzt_has_any_overlay(ui)) {
+                rs_queue_end_drag(ui);
+            } else if (!ui->rs_queue_drag_active && fabsf(my - ui->rs_queue_drag_start_y) > 5.0f) {
+                ui->rs_queue_drag_active = true;
+                ui->rs_queue_dragged_click = true;
+                ui->rs_queue_drag_ms = mzt_now_ms();
+                mzt_smooth_cancel(&ui->rs_queue_smooth);
+            }
+            if (ui->rs_queue_drag_active) {
+                (void)mzt_rs_queue_drag_tick(ui, mzt_now_ms());
+                return true;
+            }
+        }
 
         if (ui->dlg.active != MZT_DLG_NONE) {
             if (mzt_dialogs_handle_mouse_move(ui, mx, my, lmb_held)) return true;
@@ -6827,6 +7249,21 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         }
 
         if (ev->button.button != SDL_BUTTON_LEFT) return false;
+        if (ui->rs_queue_drag_row >= 0) {
+            int row = ui->rs_queue_drag_row;
+            if (ui->rs_queue_drag_active) {
+                ui->mouse_x = ev->button.x;
+                ui->mouse_y = ev->button.y;
+                (void)mzt_rs_queue_drag_tick(ui, mzt_now_ms());
+                if (ui->rs_queue_drop_row >= 0 && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ui->rs_queue_vp)) {
+                    rs_queue_start_action(ui, ipc, win, CTX_Q_MOVE_TOP, -1, ui->rs_queue_drop_row);
+                }
+            } else if (mzt_rs_queue_focused(ui) && !mzt_has_any_overlay(ui)) {
+                rs_queue_select(ui, row, USH_MOD_NONE);
+            }
+            rs_queue_end_drag(ui);
+            return true;
+        }
         bool handled = false;
 
         handled = release_text_drags(ui);
@@ -6987,7 +7424,9 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 if (rhit == ID_BTN_SHUFFLE) { mzt_close_all_popups(ui); cycle_shuffle(ui, ipc, true); return true; }
                 if (rhit == ID_BTN_VOL_ICON) { ui->volume_popover_open = !ui->volume_popover_open; return true; }
             }
-            return mzt_ui_open_context_menu_at(ui, mx, my, st);
+            bool opened = mzt_ui_open_context_menu_at(ui, mx, my, st);
+            if (opened && ui->ctx_menu.rs_queue) mzt_sync_text_input_mode(ui, win);
+            return opened;
         }
 
         /* Mouse Back button navigates up the Extensions detail stack */
@@ -7183,6 +7622,9 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 return true;
             }
             if (mzt_overlay_sb_mouse_down(&ui->rs_queue_sb, &ui->rs_queue_smooth, &ui->rs_queue_scroll_y, mx, my)) {
+                ui->lib_focus_panel = MZT_LP_QUEUE;
+                mzt_blur_all_text_inputs(ui);
+                mzt_sync_text_input_mode(ui, win);
                 maybe_fetch_queue_slice(ui, ipc);
                 return true;
             }
@@ -8164,10 +8606,36 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         /* RightSidebar compact queue rows */
         if (hit_id >= ID_RS_QUEUE_ROW_BASE && hit_id < ID_RS_QUEUE_ROW_BASE + (uint64_t)ui->vis_rs_row_count) {
             ui->lib_focus_panel = MZT_LP_QUEUE;
-            int i = (int)(hit_id - ID_RS_QUEUE_ROW_BASE);
+            rs_queue_end_drag(ui);
+            mzt_rs_queue_cancel_action(ui);
+            const mzt_visible_row_meta *rm = &ui->vis_rs_rows[hit_id - ID_RS_QUEUE_ROW_BASE];
+            int row = rm->global_index;
+            const mzt_track *track = rs_queue_track_at(st, row);
+            if (track == NULL || rm->occurrence_id[0] == '\0' ||
+                strcmp(rm->occurrence_id, track->occurrence_id) != 0) return true;
+            SDL_Keymod mod = SDL_GetModState();
+            uint32_t mods = (mod & SDL_KMOD_SHIFT) ? USH_MOD_SHIFT : USH_MOD_NONE;
+            if ((mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0) mods |= USH_MOD_CTRL;
             if (ev->button.clicks >= 2) {
-                mzt_ipc_queue_jump(ipc, ui->vis_rs_rows[i].occurrence_id, ui->vis_rs_rows[i].global_index);
+                rs_queue_select(ui, row, mods);
+                if (!ui->rs_queue_dragged_click && mods == USH_MOD_NONE) {
+                    rs_queue_track_action(ui, ipc, win, CTX_Q_PLAY, track);
+                }
+            } else {
+                ui->rs_queue_dragged_click = false;
+                if (mods != USH_MOD_NONE || !ush_selection_contains(ui->rs_queue_sel, (size_t)row)) {
+                    rs_queue_select(ui, row, mods);
+                }
+                /* A plain press inside a selection keeps the group until release or drag. */
+                if (mods == USH_MOD_NONE) {
+                    ui->rs_queue_drag_row = row;
+                    ui->rs_queue_drag_start_y = my;
+                }
             }
+            return true;
+        }
+        if (hit_id == ID_RS_QUEUE_LIST || hit_id == ID_RS_QUEUE_PANE || hit_id == ID_RS_QUEUE_HDR) {
+            ui->lib_focus_panel = MZT_LP_QUEUE;
             return true;
         }
 
@@ -8792,6 +9260,8 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             return false;
         }
 
+        if (rs_queue_handle_key(ui, key, mod, ipc, win)) return true;
+
         if ((mod & SDL_KMOD_ALT) != 0 && (key == SDLK_RETURN || key == SDLK_KP_ENTER) &&
             !mzt_has_any_overlay(ui)) {
             open_selected_properties(ui, st, ipc, win);
@@ -8805,6 +9275,10 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             const char *kb_act = mzt_dialogs_match_keybinding(ui, key, mod);
             if (kb_act != NULL) {
                 if (strcmp(kb_act, "track.properties") == 0) {
+                    if (mzt_rs_queue_focused(ui)) {
+                        rs_queue_start_action(ui, ipc, win, CTX_TRACK_PROPERTIES, rs_queue_focus_row(ui), -1);
+                        return true;
+                    }
                     open_selected_properties(ui, st, ipc, win);
                     return true;
                 }
