@@ -37,7 +37,7 @@ typedef struct mzt_studio_bridge mzt_studio_bridge;
 bool mzt_studio_bridge_is_enabled(void);
 
 mzt_studio_bridge *mzt_studio_bridge_create(umber *measure_core, const mzt_paths *paths,
-                                            const char *pins_json_path);
+                                            const char *pins_json_path, bool smoke_pins);
 void mzt_studio_bridge_destroy(mzt_studio_bridge *b);
 
 /* Direct accessors for smoke tests and renderer integration. */
@@ -118,7 +118,7 @@ void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
 
 /* CPU fallback overlay emission through umber_studio_canvas_ops. */
 bool mzt_studio_bridge_has_overlay(const mzt_studio_bridge *b);
-bool mzt_studio_bridge_emit_cpu_overlay(mzt_studio_bridge *b, const mzt_ui *ui, int vw, int vh,
+bool mzt_studio_bridge_emit_canvas_overlay(mzt_studio_bridge *b, const mzt_ui *ui, int vw, int vh,
                                         umber_command **io_cmds, uint32_t *io_cmd_count, uint32_t *io_cmd_cap,
                                         int32_t **io_clips, uint32_t *io_clip_count, uint32_t *io_clip_cap,
                                         char **io_text, size_t *io_text_used, size_t *io_text_cap);
@@ -163,11 +163,12 @@ static inline bool mzt_studio_bridge_is_enabled(void) {
 }
 
 static inline mzt_studio_bridge *mzt_studio_bridge_create(umber *measure_core, const mzt_paths *paths,
-                                                          const char *pins_json_path) {
+                                                          const char *pins_json_path, bool smoke_pins) {
     static char stub_sentinel;
     (void)measure_core;
     (void)paths;
     (void)pins_json_path;
+    (void)smoke_pins;
     return (mzt_studio_bridge *)(void *)&stub_sentinel;
 }
 
@@ -474,7 +475,7 @@ static inline bool mzt_studio_bridge_has_overlay(const mzt_studio_bridge *b) {
     return false;
 }
 
-static inline bool mzt_studio_bridge_emit_cpu_overlay(mzt_studio_bridge *b, const mzt_ui *ui, int vw, int vh,
+static inline bool mzt_studio_bridge_emit_canvas_overlay(mzt_studio_bridge *b, const mzt_ui *ui, int vw, int vh,
                                                       umber_command **io_cmds, uint32_t *io_cmd_count,
                                                       uint32_t *io_cmd_cap, int32_t **io_clips,
                                                       uint32_t *io_clip_count, uint32_t *io_clip_cap,

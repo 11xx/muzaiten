@@ -9,6 +9,7 @@
 #include <umber-shell/host.h>
 #include <umber/studio_sdl.h>
 
+#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -17,6 +18,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 enum {
     H_ELEM_VIEW = 101,
@@ -193,6 +195,7 @@ struct mzt_studio_bridge {
     /* Pins & capture persistence metadata */
     mzt_paths paths;
     char pins_json_path[PATH_MAX];
+    char smoke_pins_dir[UMBER_STUDIO_PIN_PATH_MAX - 32];
     bool pins_visible;
     bool pins_dirty_save;
     bool swallow_app_mouse_up;
@@ -506,8 +509,35 @@ static void close_pins_overlay(mzt_studio_bridge *b, SDL_Window *main_win) {
     if (b->pins_dirty_save) (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
 }
 
+static bool create_smoke_pins_path(mzt_studio_bridge *b) {
+    char dir[sizeof(b->smoke_pins_dir)];
+    int n = snprintf(dir, sizeof(dir), "%s/smoke-pins-XXXXXX", b->paths.cache_dir);
+    if (b->paths.cache_dir[0] == '\0' || n < 0 || (size_t)n >= sizeof(dir) ||
+        !mzt_paths_mkdir_p(b->paths.cache_dir, 0700) || mkdtemp(dir) == NULL) {
+        return false;
+    }
+    snprintf(b->smoke_pins_dir, sizeof(b->smoke_pins_dir), "%s", dir);
+    snprintf(b->pins_json_path, sizeof(b->pins_json_path), "%s/pins.json", dir);
+    return true;
+}
+
+static void remove_smoke_pins_files(const char *path) {
+    if (path[0] == '\0') return;
+    DIR *dir = opendir(path);
+    if (dir != NULL) {
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL) {
+            if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) {
+                (void)unlinkat(dirfd(dir), entry->d_name, 0);
+            }
+        }
+        (void)closedir(dir);
+    }
+    (void)rmdir(path);
+}
+
 mzt_studio_bridge *mzt_studio_bridge_create(umber *measure_core, const mzt_paths *paths,
-                                            const char *pins_json_path) {
+                                            const char *pins_json_path, bool smoke_pins) {
     mzt_studio_bridge *b = (mzt_studio_bridge *)calloc(1U, sizeof(*b));
     if (b == NULL) return NULL;
 
@@ -566,6 +596,12 @@ mzt_studio_bridge *mzt_studio_bridge_create(umber *measure_core, const mzt_paths
 
     if (pins_json_path != NULL && pins_json_path[0] != '\0') {
         snprintf(b->pins_json_path, sizeof(b->pins_json_path), "%s", pins_json_path);
+    } else if (smoke_pins) {
+        if (!create_smoke_pins_path(b)) {
+            fprintf(stderr, "smoke-pins: could not create a private cache directory\n");
+            mzt_studio_bridge_destroy(b);
+            return NULL;
+        }
     } else {
         mzt_paths_pins_file(&b->paths, b->pins_json_path, sizeof(b->pins_json_path));
     }
@@ -578,6 +614,7 @@ void mzt_studio_bridge_destroy(mzt_studio_bridge *b) {
     if (b->pins_dirty_save && b->pins != NULL) {
         (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
     }
+    remove_smoke_pins_files(b->smoke_pins_dir);
     close_popout_window(b);
     free(b->pop_cmds);
     free(b->pop_clips);
@@ -2479,7 +2516,10 @@ static bool dispatch_pin_pointer(mzt_studio_bridge *b, const mzt_ui *ui, int ptr
     }
     if (pev == UMBER_STUDIO_PIN_EV_DROP_REQUEST) {
         int idx = mzt_studio_bridge_drop_pin_at(b, ui, lx, ly, cw, ch);
-        if (idx >= 0 && main_win != NULL) SDL_StartTextInput(main_win);
+        if (idx >= 0) {
+            b->swallow_app_mouse_up = true;
+            if (main_win != NULL) SDL_StartTextInput(main_win);
+        }
     } else if (pev == UMBER_STUDIO_PIN_EV_REMOVED) {
         if (main_win != NULL) SDL_StopTextInput(main_win);
         (void)mzt_studio_bridge_save_pins(b, NULL, NULL, 0U);
@@ -2631,8 +2671,9 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
             return true;
         }
         if (ev->key.key == SDLK_F9) {
-            mzt_studio_bridge_toggle_pins(b, main_win);
             if (out_consumed != NULL) *out_consumed = true;
+            if (ev->key.repeat) return false;
+            mzt_studio_bridge_toggle_pins(b, main_win);
             return true;
         }
     } else if (ev->type == SDL_EVENT_KEY_UP) {
@@ -2851,7 +2892,8 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
                 redraw = dispatch_pin_pointer(b, ui, ptr_kind, mx, my, lx, ly, cw, ch, main_win);
             }
             umber_studio_sdl_apply_cursor(&b->cursors,
-                                          over_open_card ? UMBER_STUDIO_CURSOR_DEFAULT : UMBER_STUDIO_CURSOR_CROSSHAIR);
+                umber_studio_pins_open_index(b->pins) >= 0
+                    ? UMBER_STUDIO_CURSOR_DEFAULT : UMBER_STUDIO_CURSOR_CROSSHAIR);
             if (out_consumed != NULL) *out_consumed = true;
             return redraw || (over_open_card && ptr_kind == UMBER_STUDIO_PTR_MOVE);
         }
@@ -3450,7 +3492,7 @@ void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
     }
 }
 
-/* ==================== CPU Fallback Command-Buffer Canvas Adapter ==================== */
+/* ==================== Command-Buffer Canvas Adapter ==================== */
 
 typedef struct cpu_canvas_sink {
     umber_studio_ctx *st;
@@ -3690,7 +3732,7 @@ bool mzt_studio_bridge_retry_popout(mzt_studio_bridge *b) {
     return b->popout_retry;
 }
 
-bool mzt_studio_bridge_emit_cpu_overlay(mzt_studio_bridge *b, const mzt_ui *ui, int vw, int vh,
+bool mzt_studio_bridge_emit_canvas_overlay(mzt_studio_bridge *b, const mzt_ui *ui, int vw, int vh,
                                         umber_command **io_cmds, uint32_t *io_cmd_count, uint32_t *io_cmd_cap,
                                         int32_t **io_clips, uint32_t *io_clip_count, uint32_t *io_clip_cap,
                                         char **io_text, size_t *io_text_used, size_t *io_text_cap) {

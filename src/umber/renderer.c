@@ -869,7 +869,6 @@ double mzt_renderer_refresh_hz(const mzt_renderer *r) {
         char *end = NULL;
         double parsed = strtod(env_hz, &end);
         if (end != env_hz && isfinite(parsed) && parsed > 0.0) {
-            if (parsed < 60.0) parsed = 60.0;
             if (parsed > 360.0) parsed = 360.0;
             return parsed;
         }
@@ -887,7 +886,6 @@ double mzt_renderer_refresh_hz(const mzt_renderer *r) {
             }
         }
     }
-    if (hz < 60.0) hz = 60.0;
     if (hz > 360.0) hz = 360.0;
     return hz;
 }
@@ -1320,7 +1318,7 @@ static bool init_vulkan_sync(mzt_renderer *r, bool try_window_wsi, char *why, si
 }
 
 mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
-                                  bool offscreen_only, const char *font_override,
+                                  bool offscreen_only, bool hosted_offscreen, const char *font_override,
                                   const mzt_paths *paths,
                                   double exec_start_ms, char *why, size_t why_size) {
     mzt_renderer *r = (mzt_renderer *)calloc(1U, sizeof(*r));
@@ -1360,8 +1358,9 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
 
     /* Interactive desktop window: adopt umber-shell-host (SDL3 HighDPI window, non-blocking
      * render thread, visibility/occlusion cancellation, busy-frame retry, and opt-in governor). */
-    if (!offscreen_only) {
+    if (!offscreen_only || hosted_offscreen) {
         ush_host_config hcfg = mzt_renderer_default_host_config(r->logical_w, r->logical_h, pref);
+        hcfg.offscreen = offscreen_only;
         hcfg.present_mode = r->present_mode;
         hcfg.enable_governor = r->governor_enabled;
         hcfg.faces = r->faces;
@@ -1370,6 +1369,7 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
 
         ush_status hs = ush_host_open(&hcfg, &r->host);
         if (hs == USH_OK && r->host != NULL) {
+            if (offscreen_only) r->owns_sdl_video = SDL_InitSubSystem(SDL_INIT_VIDEO);
             r->timings.sdl_ready_ms = mzt_now_ms();
             r->window = ush_host_window(r->host);
             r->measure_core = ush_host_measure_core(r->host);
@@ -1401,6 +1401,11 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
             }
             r->timings.renderer_ready_ms = mzt_now_ms();
             return r;
+        }
+        if (hosted_offscreen) {
+            if (why != NULL && why_size > 0U) snprintf(why, why_size, "offscreen render host failed (%d)", (int)hs);
+            mzt_renderer_destroy(r);
+            return NULL;
         }
         /* If explicit Vulkan failed inside ush_host, fall through to direct path for detailed why. */
     }
@@ -2141,6 +2146,21 @@ bool mzt_renderer_governor_enabled(const mzt_renderer *r) {
     return r->governor_enabled;
 }
 
+static bool capture_host_rgba(mzt_renderer *r, const umber_frame *frame) {
+    uint8_t *rgba = NULL;
+    int w = 0, h = 0;
+    bool ok = ush_host_capture_rgba_timeout(r->host, frame, MZT_CAPTURE_TIMEOUT_NS,
+                                            &rgba, &w, &h) == USH_OK &&
+              rgba != NULL && w > 0 && h > 0 && ensure_rgba_buf(r, w, h);
+    if (ok) {
+        memcpy(r->rgba_buf, rgba, (size_t)w * (size_t)h * 4U);
+        r->captured_width = w;
+        r->captured_height = h;
+    }
+    free(rgba);
+    return ok;
+}
+
 static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
                           const ush_geometry_snapshot *geom, bool capture,
                           bool is_meaningful, bool skip_overlay) {
@@ -2160,26 +2180,20 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
 #if MUZAITEN_UMBER_DEV_TOOLS
         bool has_studio_ov = !skip_overlay && r->hook_studio != NULL &&
                              mzt_studio_bridge_has_overlay(r->hook_studio);
+        if (!capture && drawable && r->studio_recording_pending) {
+            mzt_renderer_sync_studio_recording(r);
+        }
 #else
         bool has_studio_ov = false;
 #endif
-        if (capture) {
-            uint8_t *cap_rgba = NULL;
-            int cw = 0, ch = 0;
-            ok = (ush_host_capture_rgba_timeout(r->host, frame, MZT_CAPTURE_TIMEOUT_NS,
-                                               &cap_rgba, &cw, &ch) == USH_OK) &&
-                 cap_rgba != NULL && cw > 0 && ch > 0 && ensure_rgba_buf(r, cw, ch);
-            if (ok) {
-                memcpy(r->rgba_buf, cap_rgba, (size_t)cw * (size_t)ch * 4U);
-                r->captured_width = cw;
-                r->captured_height = ch;
-            }
-            free(cap_rgba);
-        } else if (!drawable) {
+        if (!drawable && !capture) {
             r->suppress_overlay = prev_sup;
             return true;
-        } else if (has_studio_ov && !r->vk_active) {
+        } else if (has_studio_ov &&
+                   (!r->vk_active || !mzt_studio_bridge_needs_recording(r->hook_studio))) {
 #if MUZAITEN_UMBER_DEV_TOOLS
+            /* Pin-only overlays need no Vulkan record. Queue them with the frame so
+             * a late or retried present draws the same card after a clean capture. */
             uint32_t cap_cmds = frame->count + 1024U;
             uint32_t clip_cap = frame->clip_count + 64U;
             size_t tcap = 65536U;
@@ -2198,27 +2212,28 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
                 size_t tused = 0U;
                 int ov_pw = submit_geom->pixel_w > 0 ? submit_geom->pixel_w : r->pixel_w;
                 int ov_ph = submit_geom->pixel_h > 0 ? submit_geom->pixel_h : r->pixel_h;
-                (void)mzt_studio_bridge_emit_cpu_overlay(r->hook_studio, r->hook_ui,
-                                                         ov_pw, ov_ph,
-                                                         &tmp_cmds, &cnt, &cap_cmds,
-                                                         &tmp_clips, &ccnt, &clip_cap,
-                                                         &tmp_txt, &tused, &tcap);
-                umber_frame ov_frame = *frame;
-                ov_frame.commands = tmp_cmds;
-                ov_frame.count = cnt;
-                ov_frame.clips = tmp_clips;
-                ov_frame.clip_count = ccnt;
-                ok = (ush_host_submit_frame_for_geometry(r->host, &ov_frame, submit_geom) == USH_OK);
-            } else {
-                ok = (ush_host_submit_frame_for_geometry(r->host, frame, submit_geom) == USH_OK);
+                if (mzt_studio_bridge_emit_canvas_overlay(r->hook_studio, r->hook_ui,
+                                                          ov_pw, ov_ph,
+                                                          &tmp_cmds, &cnt, &cap_cmds,
+                                                          &tmp_clips, &ccnt, &clip_cap,
+                                                          &tmp_txt, &tused, &tcap)) {
+                    umber_frame ov_frame = *frame;
+                    ov_frame.commands = tmp_cmds;
+                    ov_frame.count = cnt;
+                    ov_frame.clips = tmp_clips;
+                    ov_frame.clip_count = ccnt;
+                    ok = capture ? capture_host_rgba(r, &ov_frame)
+                                 : ush_host_submit_frame_for_geometry(r->host, &ov_frame, submit_geom) == USH_OK;
+                }
             }
             free(tmp_txt);
             free(tmp_clips);
             free(tmp_cmds);
 #endif
+        } else if (capture) {
+            ok = capture_host_rgba(r, frame);
         } else {
 #if MUZAITEN_UMBER_DEV_TOOLS
-            if (r->studio_recording_pending) mzt_renderer_sync_studio_recording(r);
             bool try_overlay = has_studio_ov && r->host_overlay != NULL;
             bool armed = try_overlay && ush_host_wait_idle_timeout(r->host, MZT_STUDIO_IDLE_NS) == USH_OK;
             if (armed) atomic_store(&r->host_overlay->state, MZT_OVERLAY_ARMED);
@@ -2403,7 +2418,7 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
                 uint32_t cnt = frame->count;
                 uint32_t ccnt = frame->clip_count;
                 size_t tused = 0U;
-                (void)mzt_studio_bridge_emit_cpu_overlay(r->hook_studio, r->hook_ui,
+                (void)mzt_studio_bridge_emit_canvas_overlay(r->hook_studio, r->hook_ui,
                                                          r->pixel_w, r->pixel_h,
                                                          &tmp_cmds, &cnt, &cap_cmds,
                                                          &tmp_clips, &ccnt, &clip_cap,

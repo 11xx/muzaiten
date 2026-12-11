@@ -60,7 +60,7 @@ double mzt_now_ms(void);
 void mzt_format_wall_ts(char out[24]);
 
 mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
-                                  bool offscreen_only, const char *font_override,
+                                  bool offscreen_only, bool hosted_offscreen, const char *font_override,
                                   const mzt_paths *paths,
                                   double exec_start_ms, char *why, size_t why_size);
 void mzt_renderer_destroy(mzt_renderer *r);

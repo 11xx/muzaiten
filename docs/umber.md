@@ -104,6 +104,10 @@ muzaiten-umber --demo-fixture
 | `--smoke-sheets`, `--smoke-layout`, `--smoke-pins`, `--smoke-studio` | Run automated self-checks for modal sheets, layout persistence, spatial pins, or Studio |
 | `--version` | Print the build version and exit without touching state or IPC |
 
+By default, `--smoke-pins` writes its annotations and pin captures to a private
+directory under the cache root and removes that directory on exit. Pass
+`--pins <path.json>` to keep the smoke annotations and their captures.
+
 ## Configuration vs. runtime state ownership
 
 `muzaiten-umber` separates user-owned configuration from app-owned runtime state so version-controlled dotfiles and read-only Nix or Stow symlinks stay clean while interactive GUI tweaks still persist across restarts:
@@ -230,7 +234,7 @@ when there is no separate track selection in the Library or Queue table.
 - **Table artwork presentation:** covers can be displayed in a dedicated `Art` column (`separate`, default), inline within the `Title` column (`inline`), or both (`both`), with four fit modes (`Fit inside cell`, `Fill cell (crop)`, `Fill width`, `Fill height`).
 - **Draggable splitters:** sidebar and view splitters drag smoothly while enforcing minimum pane floors (library left/center/right: `180`/`500`/`220 px`; album grid/track table: `140`/`140 px`; right sidebar queue/track info/album art: `60`/`48`/`120 px`; playlists list/items: `180`/`360 px`).
 - **Smooth sub-pixel scrolling and overlay scrollbars:** all virtualized viewports (track tables, artist sidebar, album grid, right-sidebar queue, playlists sidebar, extensions catalogue, and dialogs) scroll at true sub-pixel precision clipped strictly to viewport bounds, paired with finite-stop velocity smoothing (`192 px` base step, `0.30 s` stop) and immediate 1:1 passthrough for precision touchpads; floating zero-gutter overlay scrollbars rest as a 2 px hairline and expand to a 10 px handle on a 16 px edge hover zone.
-- **High-refresh presentation and async artwork decode:** interactive windows present directly on a Vulkan WSI swapchain (`frames_in_flight = 2`, tear-free `FIFO` by default; `MUZAITEN_VK_VSYNC=0` requests low-latency `MAILBOX`) without per-frame GPU-to-CPU readbacks, coalescing mouse motion, wheel, and resize bursts while pacing active animations to the display's native refresh rate (`60-360 Hz`, overrideable via `MUZAITEN_TARGET_HZ`) and sleeping cleanly when idle. Cover PNG files decode on a background worker thread and upload in bounded per-frame batches so fast scrolling stays smooth.
+- **Display-paced presentation and async artwork decode:** interactive windows present directly on a Vulkan WSI swapchain (`frames_in_flight = 2`, tear-free `FIFO` by default; `MUZAITEN_VK_VSYNC=0` requests low-latency `MAILBOX`) without per-frame GPU-to-CPU readbacks, coalescing mouse motion, wheel, and resize bursts while pacing active animations to the display's native refresh rate (up to `360 Hz`, overrideable via `MUZAITEN_TARGET_HZ`) and sleeping cleanly when idle. Cover PNG files decode on a background worker thread and upload in bounded per-frame batches so fast scrolling stays smooth.
 - **`Ctrl+Scroll` density zoom:** adjusts per-view row height, padding, or cover size within each surface's bounds:
   - Track table, queue, right-sidebar queue, playlists list/items, and listening history: `18–48 px`
   - Artist sidebar: `18–40 px`

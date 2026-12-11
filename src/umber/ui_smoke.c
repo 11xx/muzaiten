@@ -6538,6 +6538,107 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     return true;
 }
 
+#if MUZAITEN_UMBER_DEV_TOOLS
+#if MUZAITEN_TEST_VENDORED_UMBER_HOST
+static void smoke_pin_late_draw(void *user, ush_host *host, const umber_frame *frame,
+                                uint64_t geometry_gen, ush_draw_outcome *out) {
+    (void)user;
+    ush_host_set_draw_exec_hook(host, NULL, NULL);
+    SDL_Delay(30);
+    ush_host_draw_frame_exec(host, frame, geometry_gen, out);
+}
+#endif
+
+static bool smoke_pin_click(mzt_ui *ui, const mzt_ipc_state *st, mzt_renderer *rnd,
+                            mzt_studio_bridge *studio, umber_frame *uf,
+                            int width, int height, gishur_box target, const char *note) {
+    SDL_Window *win = SDL_CreateWindow("Pin input smoke", 16, 16, SDL_WINDOW_HIDDEN);
+    if (win == NULL) {
+        fprintf(stderr, "smoke-pins: SDL input window failed: %s\n", SDL_GetError());
+        return false;
+    }
+
+    umber_studio_pins *pins = mzt_studio_bridge_pins(studio);
+    SDL_WindowID id = SDL_GetWindowID(win);
+    const float x = target.x + target.width * 0.5f;
+    const float y = target.y + target.height * 0.5f;
+    SDL_Event f9 = {.key = {.type = SDL_EVENT_KEY_DOWN, .windowID = id, .key = SDLK_F9}};
+    SDL_Event move = {.motion = {.type = SDL_EVENT_MOUSE_MOTION, .windowID = id, .x = x, .y = y}};
+    SDL_Event click = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .windowID = id,
+                                   .button = SDL_BUTTON_LEFT, .down = true, .x = x, .y = y}};
+    SDL_Event text = {.text = {.type = SDL_EVENT_TEXT_INPUT, .windowID = id, .text = note}};
+    SDL_Event enter = {.key = {.type = SDL_EVENT_KEY_DOWN, .windowID = id, .key = SDLK_RETURN}};
+    bool consumed = false;
+    bool ok = false;
+    const char *step = "arm";
+    if (!mzt_studio_bridge_handle_event(studio, ui, rnd, uf, &f9, width, height, win, &consumed) ||
+        !consumed || !umber_studio_pins_armed(pins)) goto done;
+    f9.key.repeat = true;
+    if (mzt_studio_bridge_handle_event(studio, ui, rnd, uf, &f9, width, height, win, &consumed) ||
+        !consumed || !umber_studio_pins_armed(pins)) goto done;
+
+    step = "move and press";
+    (void)mzt_studio_bridge_handle_event(studio, ui, rnd, uf, &move, width, height, win, &consumed);
+    if (!consumed ||
+        !mzt_studio_bridge_handle_event(studio, ui, rnd, uf, &click, width, height, win, &consumed) ||
+        !consumed || umber_studio_pins_open_index(pins) != 0 ||
+        umber_studio_pins_pending_shot(pins) != 0 || !SDL_TextInputActive(win)) goto done;
+
+    step = "capture and draw";
+    ush_geometry_snapshot geom;
+    if (!mzt_renderer_begin_frame(rnd, &geom) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, uf)) goto done;
+    mzt_studio_bridge_sync(studio, ui, rnd, width, height);
+    if (!mzt_studio_bridge_process_pending_shot(studio, ui, rnd, uf) ||
+        umber_studio_pins_pending_shot(pins) >= 0) goto done;
+
+    ush_host *host = mzt_renderer_host(rnd);
+    uint64_t presented_before = 0;
+    if (host != NULL) {
+        if (ush_host_wait_idle(host) != USH_OK) goto done;
+        ush_host_stats stats = {0};
+        ush_host_stats_get(host, &stats);
+        presented_before = stats.presented_frames;
+#if MUZAITEN_TEST_VENDORED_UMBER_HOST
+        /* Let the submitter return before the worker starts the annotated draw. */
+        if (mzt_renderer_is_vulkan_active(rnd)) {
+            ush_host_set_draw_exec_hook(host, smoke_pin_late_draw, NULL);
+        }
+#endif
+    }
+    if (!mzt_renderer_draw_for_geometry(rnd, uf, &geom, false, true)) goto done;
+    if (host != NULL) {
+        if (ush_host_wait_idle(host) != USH_OK) goto done;
+        ush_host_stats stats = {0};
+        ush_host_stats_get(host, &stats);
+        if (stats.presented_frames <= presented_before) goto done;
+    }
+    umber_studio_pin_card_view card = {0};
+    if (!umber_studio_pins_card_view(pins, &card) || !card.caret_visible) goto done;
+
+    step = "release";
+    click.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    click.button.down = false;
+    (void)mzt_studio_bridge_handle_event(studio, ui, rnd, uf, &click, width, height, win, &consumed);
+    if (!consumed || !mzt_studio_bridge_pins_visible(studio) ||
+        umber_studio_pins_open_index(pins) != 0 ||
+        !umber_studio_pins_card_view(pins, &card) || !card.caret_visible || !SDL_TextInputActive(win)) goto done;
+
+    step = "type and save";
+    if (!mzt_studio_bridge_handle_event(studio, ui, rnd, uf, &text, width, height, win, &consumed) ||
+        !consumed || strcmp(umber_studio_pins_get(pins, 0)->text, note) != 0 ||
+        !mzt_studio_bridge_handle_event(studio, ui, rnd, uf, &enter, width, height, win, &consumed) ||
+        !consumed || umber_studio_pins_open_index(pins) >= 0 ||
+        !mzt_studio_bridge_pins_visible(studio) || SDL_TextInputActive(win)) goto done;
+    ok = true;
+
+done:
+    if (!ok) fprintf(stderr, "smoke-pins: F9 click failed at %s\n", step);
+    SDL_DestroyWindow(win);
+    return ok;
+}
+#endif
+
 bool mzt_ui_run_smoke_pins(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                            mzt_studio_bridge *studio, int width, int height,
                            const char *offscreen_shot, const char *dump_umbf) {
@@ -6562,7 +6663,7 @@ bool mzt_ui_run_smoke_pins(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     ui->explorer_expanded_album_key[0] = '\0';
     ui->cat_cache_valid = false;
     mzt_studio_bridge_set_active(studio, false);
-    mzt_studio_bridge_set_pins_visible(studio, true);
+    mzt_studio_bridge_set_pins_visible(studio, false);
 
     umber_frame uf = {0};
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &uf)) {
@@ -6579,18 +6680,15 @@ bool mzt_ui_run_smoke_pins(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     }
 
     umber_studio_pins_reset(pins);
-    umber_studio_pins_set_armed(pins, 1);
-
-    int i0 = mzt_studio_bridge_drop_pin_at(studio, ui,
-                                           play_box.x + play_box.width * 0.5f,
-                                           play_box.y + play_box.height * 0.5f,
-                                           width, height);
+    static const char first_note[] = "Verify Play/Pause contrast on Adwaita Light";
+    if (!smoke_pin_click(ui, st, rnd, studio, &uf, width, height, play_box, first_note)) return false;
+    const int i0 = 0;
     int i1 = mzt_studio_bridge_drop_pin_at(studio, ui,
                                            tile_box.x + tile_box.width * 0.5f,
                                            tile_box.y + tile_box.height * 0.45f,
                                            width, height);
-    if (i0 < 0 || i1 < 0) {
-        fprintf(stderr, "smoke-pins: drop_pin_at failed (%d, %d)\n", i0, i1);
+    if (i1 < 0) {
+        fprintf(stderr, "smoke-pins: album pin drop failed\n");
         return false;
     }
     const umber_studio_pin *p0 = umber_studio_pins_get(pins, i0);
@@ -6604,10 +6702,7 @@ bool mzt_ui_run_smoke_pins(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         return false;
     }
 
-    /* Set concise note on pin #1, then interactively type a 117-char note into open pin #2. */
-    (void)umber_studio_pins_set_text(pins, i0, "Verify Play/Pause contrast on Adwaita Light");
-    (void)umber_studio_pins_set_open(pins, i1);
-
+    /* Exercise wrapping and grapheme editing in the second note. */
     static const char long_note[] =
         "stars look ugly, the size is kinda right tho. i noticed glyphs in general are looking kinda wrong like the heart too.";
     if (umber_studio_pins_text_input(pins, long_note) != UMBER_STUDIO_PIN_EV_CONSUMED) {
@@ -6672,19 +6767,16 @@ bool mzt_ui_run_smoke_pins(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         }
     }
 
-    /* Clean pre-overlay PNG + UMBF v4 capture & umber_capture_read verification. */
+    /* Read back the clean UMBF from the placement click. */
     char why[256] = "";
-    const char *umbf_path = (dump_umbf != NULL && dump_umbf[0] != '\0')
-        ? dump_umbf
-        : umber_studio_pins_get(pins, i0)->shot_umbf;
-    const char *png0_path = umber_studio_pins_get(pins, i0)->shot_png;
-    if (!mzt_renderer_draw_clean(rnd, &uf, true) ||
-        !mzt_renderer_save_image(rnd, png0_path, why, sizeof(why)) ||
-        !mzt_renderer_save_umbf(rnd, &uf, ui, umbf_path, why, sizeof(why))) {
-        fprintf(stderr, "smoke-pins: clean shot/umbf failed: %s\n", why);
-        return false;
+    const char *umbf_path = p0->shot_umbf;
+    if (dump_umbf != NULL && dump_umbf[0] != '\0') {
+        if (!mzt_renderer_save_umbf(rnd, &uf, ui, dump_umbf, why, sizeof(why))) {
+            fprintf(stderr, "smoke-pins: UMBF export failed: %s\n", why);
+            return false;
+        }
+        umbf_path = dump_umbf;
     }
-    umber_studio_pins_complete_shot(pins, i0, png0_path, umbf_path, width, height);
 
     umber_capture cap;
     memset(&cap, 0, sizeof(cap));
@@ -6743,6 +6835,7 @@ bool mzt_ui_run_smoke_pins(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (umber_studio_pins_count(reloaded) != 2 || r0 == NULL || r1 == NULL ||
         r0->node_id != (uint64_t)ID_BTN_PLAY ||
         r1->node_id != (uint64_t)ID_ALBUM_TILE_BASE ||
+        strcmp(r0->text, first_note) != 0 ||
         strcmp(r1->text, long_note) != 0) {
         fprintf(stderr, "smoke-pins: reloaded pins JSON mismatch (count=%d)\n",
                 umber_studio_pins_count(reloaded));
@@ -6808,7 +6901,7 @@ bool mzt_ui_run_smoke_pins(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
     printf("PINS_SMOKE_JSON {\"ok\":true,\"pin_count\":2,\"pin1_node\":\"%s\",\"pin2_node\":\"%s\","
            "\"wrapped_lines\":%d,\"card_wrapped\":%d,\"grapheme_backspace_ok\":true,"
-           "\"card_key_swallow_ok\":true,\"f9_toggle_hide_ok\":true,"
+           "\"card_key_swallow_ok\":true,\"f9_click_capture_release_text_ok\":true,\"f9_toggle_hide_ok\":true,"
            "\"compat_json_ok\":true,\"umbf_frames\":1,\"umbf_cmds\":%u,\"umbf_names\":%u,"
            "\"pin2_before\":[%.1f,%.1f],\"pin2_after\":[%.1f,%.1f],\"tracked_after_resize\":true}\n",
            n0_lbl, n1_lbl, wrapped_lines, cv.wrapped_count, umbf_cmds, umbf_names,

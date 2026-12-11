@@ -13,6 +13,7 @@
 #include <umber/studio_sdl.h>
 #endif
 
+#include <limits.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
@@ -941,6 +942,8 @@ int main(int argc, char **argv) {
                       opts.smoke_pins || opts.smoke_studio);
     bool offscreen_only = (opts.offscreen_shot != NULL || opts.dump_umbf != NULL ||
                            opts.bench_frames > 0 || any_smoke);
+    bool hosted_pins_smoke = opts.smoke_pins && opts.bench_frames == 0 &&
+        !opts.smoke_ipc && !opts.smoke_layout && !opts.smoke_sheets && !opts.smoke_studio;
     char why[256] = "";
 
     if (!offscreen_only) {
@@ -948,7 +951,7 @@ int main(int argc, char **argv) {
     }
 
     mzt_renderer *rnd = mzt_renderer_create(opts.backend, opts.width, opts.height,
-                                            offscreen_only, opts.font_path, &paths,
+                                            offscreen_only, hosted_pins_smoke, opts.font_path, &paths,
                                             exec_start_ms, why, sizeof(why));
     if (rnd == NULL) {
         fprintf(stderr, "muzaiten-umber: renderer init failed: %s\n", why);
@@ -975,7 +978,7 @@ int main(int argc, char **argv) {
     mzt_ui_attach_renderer(ui, rnd);
 
     mzt_studio_bridge *studio = mzt_studio_bridge_create(mzt_renderer_measure_core(rnd),
-                                                         &paths, opts.pins_path);
+                                                         &paths, opts.pins_path, opts.smoke_pins);
     if (studio == NULL) {
         fprintf(stderr, "muzaiten-umber: Umber Studio init failed\n");
         mzt_ui_destroy(ui);
@@ -1769,7 +1772,8 @@ int main(int argc, char **argv) {
                 double budget_ms = 1000.0 / refresh_hz;
                 double remain_ms = budget_ms - (frame_end_ms - frame_start_ms);
                 if (remain_ms >= 1.0) {
-                    have_waited_event = ush_event_wait_coalesced(&waited_event, (int)floor(remain_ms));
+                    int wait_ms = (int)floor(fmin(remain_ms, (double)INT_MAX));
+                    have_waited_event = ush_event_wait_coalesced(&waited_event, wait_ms);
                 } else if (remain_ms > 0.15) {
                     SDL_DelayNS((Uint64)(remain_ms * 1000000.0));
                 }

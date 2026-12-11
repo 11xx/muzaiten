@@ -6,6 +6,9 @@
 
 - Umber resumes drawing after workspace switches on Hyprland. Losing focus
   releases active drags, and Studio pop-outs redraw when shown again.
+- Umber keeps the F9 pin editor visible through Vulkan frame retries after
+  taking the pin's screenshot. Pin smoke checks use private cache storage by
+  default.
 
 - Umber populates the Library track table on startup, including single-frame
   captures with a restored selection. Right Sidebar Track Info follows live
@@ -127,7 +130,7 @@
   WSI swapchain (`frames_in_flight = 2`, tear-free `FIFO` by default with
   `MUZAITEN_VK_VSYNC=0` override and automatic CPU/offscreen fallback) without
   per-frame GPU stalls or pixel readbacks, paces active animations to the
-  display's native refresh rate (`60-360 Hz`, overrideable via
+  display's native refresh rate (up to `360 Hz`, overrideable via
   `MUZAITEN_TARGET_HZ`) while coalescing pointer/wheel/resize bursts and
   sleeping cleanly when idle, scrolls all virtualized viewports at true
   sub-pixel precision, decodes cover PNG artwork on a background worker thread
