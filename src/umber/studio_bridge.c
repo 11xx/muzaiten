@@ -2662,7 +2662,7 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
     }
 
     /* 3. Global Studio & Pin visibility toggle hotkeys (F12 / F9). */
-    if (ev->type == SDL_EVENT_KEY_DOWN) {
+    if (ev->type == SDL_EVENT_KEY_DOWN && !mzt_ui_overlay_active(ui)) {
         if (ev->key.key == SDLK_F12) {
             mzt_studio_bridge_set_active(b, !b->active);
             if (rnd != NULL) mzt_renderer_sync_studio_recording(rnd);

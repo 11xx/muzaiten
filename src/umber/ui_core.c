@@ -1125,7 +1125,11 @@ void mzt_blur_all_text_inputs(mzt_ui *ui) {
     p6_text_input_set_focused(&ui->filter_albums_input, false, 0ULL);
     p6_text_input_set_focused(&ui->filter_tracks_input, false, 0ULL);
     p6_text_input_set_focused(&ui->psb_input, false, 0ULL);
-    p6_text_input_set_focused(&ui->scrob_inline_input, false, 0ULL);
+    if (ui->active_modal == MZT_MODAL_SCROBBLING) {
+        p6_text_input_set_focused(&ui->history_modal.inline_input, false, 0ULL);
+    } else {
+        p6_text_input_set_focused(&ui->history_view.inline_input, false, 0ULL);
+    }
     p6_text_input_set_focused(&ui->modal_text_input, false, 0ULL);
     mzt_dialogs_blur_inputs(ui);
     ui->lib_active_filter_panel = -1;
@@ -1134,6 +1138,7 @@ void mzt_blur_all_text_inputs(mzt_ui *ui) {
 p6_text_input *mzt_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_box *out_text_box) {
     if (ui == NULL) return NULL;
     if (ui->active_sheet == MZT_SHEET_AUTH) {
+        if (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open) return NULL;
         if (ui->ext_mgr_install_open && ui->ext_install_input.focused) {
             if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
             if (out_text_box != NULL) *out_text_box = ui->last_ext_install_text_box;
@@ -1148,6 +1153,7 @@ p6_text_input *mzt_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_
     }
     if (ui->active_sheet != MZT_SHEET_NONE) return NULL;
     if (ui->dlg.active != MZT_DLG_NONE) {
+        if (ui->dlg.combo.open) return NULL;
         return mzt_dialogs_active_text_input(ui, out_style_id, out_text_box);
     }
     if (ui->active_modal == MZT_MODAL_TEXT_PROMPT && ui->modal_text_input.focused) {
@@ -1155,13 +1161,16 @@ p6_text_input *mzt_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_
         if (out_text_box != NULL) *out_text_box = ui->last_prompt_text_box;
         return &ui->modal_text_input;
     }
-    if ((ui->active_modal == MZT_MODAL_SCROBBLING || ui->view == MZT_VIEW_HISTORY) &&
-        ui->scrob_inline_row >= 0 && ui->scrob_inline_input.focused) {
-        if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
-        if (out_text_box != NULL) *out_text_box = ui->last_scrob_inline_box;
-        return &ui->scrob_inline_input;
+    if (!ui->hist_dest_popover_open &&
+        (ui->active_modal == MZT_MODAL_SCROBBLING || !mzt_has_any_overlay(ui))) {
+        mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
+        if (pane != NULL && pane->inline_row >= 0 && pane->inline_input.focused) {
+            if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
+            if (out_text_box != NULL) *out_text_box = pane->inline_box;
+            return &pane->inline_input;
+        }
     }
-    if (ui->active_modal != MZT_MODAL_NONE || ui->diff_modal_open) return NULL;
+    if (mzt_has_any_overlay(ui)) return NULL;
     if (ui->psb_open && ui->psb_input.focused) {
         if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
         if (out_text_box != NULL) *out_text_box = ui->last_psb_text_box;
@@ -1182,12 +1191,12 @@ p6_text_input *mzt_active_text_input(mzt_ui *ui, uint32_t *out_style_id, gishur_
         if (out_text_box != NULL) *out_text_box = ui->last_filter_text_box[2];
         return &ui->filter_tracks_input;
     }
-    if (ui->ext_search_input.focused) {
+    if (ui->ext_search_input.focused && ui->view == MZT_VIEW_EXTENSIONS) {
         if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
         if (out_text_box != NULL) *out_text_box = ui->last_ext_search_text_box;
         return &ui->ext_search_input;
     }
-    if (ui->search_input.focused) {
+    if (ui->search_input.focused && ui->view == MZT_VIEW_SEARCH) {
         if (out_style_id != NULL) *out_style_id = STYLE_SMALL;
         if (out_text_box != NULL) *out_text_box = ui->last_search_text_box;
         return &ui->search_input;
@@ -1251,12 +1260,14 @@ void mzt_emit_text_input(mzt_ui *ui, uint32_t elem, const gishur_box *box,
                          uint32_t style_id, float pad_l, float pad_r,
                          float radius, uint16_t outer_clip, gishur_box *out_text_box) {
     if (ui == NULL || box == NULL || ti == NULL) return;
+    const bool focused = ti->focused && (!mzt_has_any_overlay(ui) ||
+        ti == mzt_active_text_input(ui, NULL, NULL));
     const mzt_theme *th = ui->theme;
     mzt_text_style st = mzt_style_info_for(ui, style_id);
 
     mzt_emit_fill(ui, elem, box, radius, th->input_bg, outer_clip);
-    mzt_emit_border(ui, elem, box, radius, ti->focused ? 1.5f : 1.0f,
-                    ti->focused ? th->accent : th->btn_border, outer_clip);
+    mzt_emit_border(ui, elem, box, radius, focused ? 1.5f : 1.0f,
+                    focused ? th->accent : th->btn_border, outer_clip);
 
     float tw = box->width - pad_l - pad_r;
     if (tw < 4.0f) tw = 4.0f;
@@ -1296,7 +1307,7 @@ void mzt_emit_text_input(mzt_ui *ui, uint32_t elem, const gishur_box *box,
             disp_len = strlen(arena_disp);
         }
 
-        if (ti->focused && p6_text_input_has_selection(ti) && ti->preedit_len == 0U) {
+        if (focused && p6_text_input_has_selection(ti) && ti->preedit_len == 0U) {
             size_t ss = 0U, se = 0U;
             p6_text_input_selection_range(ti, &ss, &se);
             if (se > disp_len) se = disp_len;
@@ -1349,7 +1360,7 @@ void mzt_emit_text_input(mzt_ui *ui, uint32_t elem, const gishur_box *box,
         }
     }
 
-    if (ti->focused) {
+    if (focused) {
         uint64_t now_u = (uint64_t)mzt_now_ms();
         uint64_t elapsed = (now_u >= ti->caret_reset_ms) ? (now_u - ti->caret_reset_ms) : 0ULL;
         bool blink_on = (ti->caret_reset_ms == 0ULL) || ((elapsed % 1060ULL) < 560ULL);
@@ -2248,10 +2259,42 @@ static void sort_files_entries(mzt_ui *ui) {
     }
 }
 
+static int files_find_row(const mzt_ui *ui, const char *path) {
+    if (path[0] == '\0') return -1;
+    for (int i = 0; i < ui->files_entry_count; ++i) {
+        if (strcmp(ui->files_entries[i].full_path, path) == 0) return i;
+    }
+    return -1;
+}
+
+void mzt_files_restore_selection(mzt_ui *ui) {
+    if (!ui->files_restore_pending) return;
+    ui->files_restore_pending = false;
+    int row = files_find_row(ui, ui->files_restore_selection);
+    const mzt_files_visit *visit = ui->files_restore_from_history
+        ? &ui->files_history[ui->files_history_cursor] : NULL;
+    ui->files_restore_from_history = false;
+    if (visit == NULL || visit->marked_count == 0U) {
+        if (row >= 0) mzt_sel_set_single(ui, row);
+        return;
+    }
+    for (size_t i = 0; i < visit->marked_count; ++i) {
+        int marked = files_find_row(ui, visit->marked[i]);
+        if (marked >= 0) (void)mzt_sel_add(ui, marked);
+    }
+    if (ui->selected_row_count > 0) {
+        ui->selected_row = ui->selected_rows[ui->selected_row_count - 1];
+        ui->focused_row = row >= 0 ? row : ui->selected_row;
+        ui->selection_anchor_row = ui->selected_rows[0];
+    }
+}
+
 void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc) {
     if (ui == NULL) return;
     if (ipc != NULL && ipc->conn == MZT_CONN_CONNECTED && ipc->protocol_version >= 2) {
-        if (!ipc->files_loaded) {
+        if (!ipc->files_loaded ||
+            (ui->files_restore_pending && (!ui->live_files_list_requested ||
+             strcmp(ipc->files_mode, ui->files_freeroam ? "system" : "library") != 0))) {
             ui->files_entry_count = 0;
             return;
         }
@@ -2291,6 +2334,7 @@ void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc) {
         }
         cat_copy(ui->files_loaded_dir, sizeof(ui->files_loaded_dir), ui->files_current_path);
         ui->files_loaded_freeroam = ui->files_freeroam;
+        if (!mzt_has_any_overlay(ui)) mzt_files_restore_selection(ui);
         return;
     }
     mzt_refresh_files_entries(ui);
@@ -2302,7 +2346,8 @@ void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc) {
 mzt_ui *mzt_ui_create(umber *measure_core) {
     mzt_ui *ui = (mzt_ui *)calloc(1U, sizeof(*ui));
     if (ui == NULL) return NULL;
-    if (ush_selection_open(&ui->row_selection) != USH_OK ||
+    if (ush_overlay_stack_open(&ui->overlays) != USH_OK ||
+        ush_selection_open(&ui->row_selection) != USH_OK ||
         ush_selection_open(&ui->rs_queue_sel) != USH_OK) goto fail;
     ui->measure_core = measure_core;
     ui->scale_x = 1.0f;
@@ -2316,7 +2361,8 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     ui->lib_last_panel = 2;
     ui->lib_focus_panel = MZT_LP_TRACKS;
     ui->track_sort_col = -1;
-    ui->scrob_inline_row = -1;
+    ui->history_view.inline_row = -1;
+    ui->history_modal.inline_row = -1;
     ui->rs_info_hover_field = -1;
     ui->album_cursor_idx = -1;
     ui->album_shift_anchor = -1;
@@ -2372,7 +2418,8 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     p6_text_input_init(&ui->filter_albums_input);
     p6_text_input_init(&ui->filter_tracks_input);
     p6_text_input_init(&ui->psb_input);
-    p6_text_input_init(&ui->scrob_inline_input);
+    p6_text_input_init(&ui->history_view.inline_input);
+    p6_text_input_init(&ui->history_modal.inline_input);
     p6_text_input_init(&ui->modal_text_input);
 
     mzt_layout_apply_preset(&ui->layout, MZT_PRESET_CLASSIC);
@@ -2489,6 +2536,7 @@ fail:
 
 void mzt_ui_destroy(mzt_ui *ui) {
     if (ui == NULL) return;
+    ush_overlay_stack_close(ui->overlays);
     ush_selection_close(ui->history_view.selection);
     ush_selection_close(ui->history_modal.selection);
     for (int i = 0; i < 2; ++i) {
@@ -2521,7 +2569,8 @@ void mzt_ui_destroy(mzt_ui *ui) {
     p6_text_input_destroy(&ui->filter_albums_input);
     p6_text_input_destroy(&ui->filter_tracks_input);
     p6_text_input_destroy(&ui->psb_input);
-    p6_text_input_destroy(&ui->scrob_inline_input);
+    p6_text_input_destroy(&ui->history_view.inline_input);
+    p6_text_input_destroy(&ui->history_modal.inline_input);
     p6_text_input_destroy(&ui->modal_text_input);
     free(ui->psb_matches);
     free(ui->album_marked_keys);
@@ -2529,7 +2578,10 @@ void mzt_ui_destroy(mzt_ui *ui) {
     free(ui->tuner_chip_boxes);
     free(ui->pl_sb_sel_rows);
     free(ui->files_dir_mem);
-    free(ui->hist_dest_selected);
+    for (size_t i = 0; i < ui->files_history_count; ++i) free(ui->files_history[i].marked);
+    free(ui->files_history);
+    free(ui->history_view.destinations);
+    free(ui->history_modal.destinations);
     free(ui->hist_hits);
     free(ui->vis_drawer_rows);
     free(ui->tmp_drawer_indices);
@@ -2579,6 +2631,12 @@ void mzt_ui_destroy(mzt_ui *ui) {
     free(ui->ext_shelf_prefs);
     free(ui->ext_disc_shelves);
     free(ui->ext_nav_stack);
+    while (ui->ext_histories != NULL) {
+        mzt_ext_history *history = ui->ext_histories;
+        ui->ext_histories = history->next;
+        free(history->visits);
+        free(history);
+    }
     free(ui->ext_hits);
     free(ui->ext_drop_items);
     free(ui->ext_mgr_hits);
@@ -2855,6 +2913,10 @@ static int history_surface(const mzt_ui *ui) {
     return modal == MZT_MODAL_NONE && ui->view == MZT_VIEW_HISTORY ? 1 : 0;
 }
 
+int mzt_ui_active_history_subtab(const mzt_ui *ui) {
+    return history_surface(ui) == 2 ? ui->history_modal_subtab : ui->history_subtab;
+}
+
 mzt_history_pane *mzt_ui_active_history_pane(mzt_ui *ui) {
     int surface = history_surface(ui);
     return surface == 2 ? &ui->history_modal : (surface == 1 ? &ui->history_view : NULL);
@@ -2901,20 +2963,22 @@ const mzt_popup_rect *mzt_popup_scroll_viewport(const mzt_ui *ui, mzt_popup_scro
 bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
     if (ui == NULL) return false;
     bool dirty = false;
-    double *list_ref = (ui->view == MZT_VIEW_QUEUE) ? &ui->queue_scroll_y
-                     : (ui->view == MZT_VIEW_SEARCH ? &ui->search_scroll_y : &ui->library_scroll_y);
+    double *list_ref = mzt_table_scroll_ref(ui);
     mzt_history_pane *history = mzt_ui_active_history_pane(ui);
-    if (history != NULL) {
-        mzt_history_scroll *scroll = &history->tabs[ui->history_subtab];
+    if (history != NULL &&
+        (ui->active_modal == MZT_MODAL_SCROBBLING ? !ui->hist_dest_popover_open : !mzt_has_any_overlay(ui))) {
+        mzt_history_scroll *scroll = &history->tabs[mzt_ui_active_history_subtab(ui)];
         if (mzt_smooth_tick(&scroll->smooth, &scroll->y, scroll->max, now_ms)) dirty = true;
     }
-    if (mzt_smooth_tick(&ui->list_smooth, list_ref, ui->last_list_max_scroll, now_ms)) dirty = true;
-    if (mzt_smooth_tick(&ui->facet_smooth, &ui->facet_scroll_y, ui->last_facet_max_scroll, now_ms)) dirty = true;
-    if (mzt_smooth_tick(&ui->album_smooth, &ui->album_scroll_y, ui->last_album_max_scroll, now_ms)) dirty = true;
-    if (mzt_smooth_tick(&ui->rs_queue_smooth, &ui->rs_queue_scroll_y, ui->last_rs_queue_max_scroll, now_ms)) dirty = true;
-    if (mzt_rs_queue_drag_tick(ui, now_ms)) dirty = true;
-    if (mzt_smooth_tick(&ui->pl_sb_smooth, &ui->playlist_sidebar_scroll_y, ui->last_playlist_sidebar_max_scroll, now_ms)) dirty = true;
-    if (mzt_smooth_tick(&ui->ext_smooth, &ui->ext_scroll_y, ui->last_ext_max_scroll, now_ms)) dirty = true;
+    if (!mzt_has_any_overlay(ui)) {
+        if (mzt_smooth_tick(&ui->list_smooth, list_ref, ui->last_list_max_scroll, now_ms)) dirty = true;
+        if (mzt_smooth_tick(&ui->facet_smooth, &ui->facet_scroll_y, ui->last_facet_max_scroll, now_ms)) dirty = true;
+        if (mzt_smooth_tick(&ui->album_smooth, &ui->album_scroll_y, ui->last_album_max_scroll, now_ms)) dirty = true;
+        if (mzt_smooth_tick(&ui->rs_queue_smooth, &ui->rs_queue_scroll_y, ui->last_rs_queue_max_scroll, now_ms)) dirty = true;
+        if (mzt_rs_queue_drag_tick(ui, now_ms)) dirty = true;
+        if (mzt_smooth_tick(&ui->pl_sb_smooth, &ui->playlist_sidebar_scroll_y, ui->last_playlist_sidebar_max_scroll, now_ms)) dirty = true;
+        if (mzt_smooth_tick(&ui->ext_smooth, &ui->ext_scroll_y, ui->last_ext_max_scroll, now_ms)) dirty = true;
+    }
     if (ui->active_sheet == MZT_SHEET_AUTH) {
         if (mzt_smooth_tick(&ui->ext_mgr_list_smooth, &ui->ext_mgr_list_scroll_y,
                             ui->ext_mgr_list_max_scroll, now_ms)) dirty = true;
@@ -2975,7 +3039,7 @@ bool mzt_ui_is_animating(const mzt_ui *ui) {
     int surface = history_surface(ui);
     if (surface != 0) {
         const mzt_history_pane *history = surface == 2 ? &ui->history_modal : &ui->history_view;
-        const mzt_history_scroll *scroll = &history->tabs[ui->history_subtab];
+        const mzt_history_scroll *scroll = &history->tabs[mzt_ui_active_history_subtab(ui)];
         if (ush_scroll_is_active(scroll->smooth.core) || scroll->sb.dragging) return true;
     }
     if (ush_scroll_is_active(ui->list_smooth.core) || ush_scroll_is_active(ui->facet_smooth.core) ||
@@ -3397,20 +3461,215 @@ bool mzt_ext_nav_push(mzt_ui *ui, const mzt_ext_nav_entry *entry) {
     return true;
 }
 
-bool mzt_ext_nav_pop(mzt_ui *ui, mzt_ext_nav_entry *out_top) {
-    if (ui == NULL || ui->ext_nav_count <= 0) return false;
-    ui->ext_nav_count--;
-    if (out_top != NULL) {
-        if (ui->ext_nav_count > 0) *out_top = ui->ext_nav_stack[ui->ext_nav_count - 1];
-        else memset(out_top, 0, sizeof(*out_top));
+static mzt_ext_history *ext_history_for(mzt_ui *ui, const char *extension) {
+    for (mzt_ext_history *h = ui->ext_histories; h != NULL; h = h->next) {
+        if (strcmp(h->extension_id, extension) == 0) return h;
     }
+    mzt_ext_history *h = calloc(1U, sizeof(*h));
+    if (h == NULL) return NULL;
+    cat_copy(h->extension_id, sizeof(h->extension_id), extension);
+    h->next = ui->ext_histories;
+    ui->ext_histories = h;
+    return h;
+}
+
+static void ext_save_visit_scroll(mzt_ui *ui) {
+    mzt_ext_history *h = ui->ext_history;
+    if (h != NULL && h->count > 0U && !ui->ext_visit_pending && !ui->ext_visit_restoring) {
+        h->visits[h->cursor].scroll_y = ui->ext_scroll_y;
+    }
+}
+
+static bool ext_append_visit(mzt_ext_history *h, const mzt_ext_visit *visit) {
+    size_t next = h->count == 0U ? 0U : h->cursor + 1U;
+    if (next >= h->capacity) {
+        size_t cap = h->capacity == 0U ? 8U : h->capacity * 2U;
+        mzt_ext_visit *visits = realloc(h->visits, cap * sizeof(*visits));
+        if (visits == NULL) return false;
+        h->visits = visits;
+        h->capacity = cap;
+    }
+    h->visits[next] = *visit;
+    h->visits[next].entry.visit_index = next;
+    h->cursor = next;
+    h->count = next + 1U;
     return true;
 }
 
-void mzt_ext_nav_truncate(mzt_ui *ui, int new_count) {
-    if (ui == NULL) return;
-    if (new_count < 0) new_count = 0;
-    if (new_count < ui->ext_nav_count) ui->ext_nav_count = new_count;
+static mzt_ext_visit ext_base_visit(const char *extension, int destination_index,
+                                    const char *destination, const char *query) {
+    mzt_ext_visit visit = {.parent = SIZE_MAX, .destination_index = destination_index};
+    visit.entry.is_search = query != NULL && query[0] != '\0';
+    cat_copy(visit.entry.extension_id, sizeof(visit.entry.extension_id), extension);
+    cat_copy(visit.entry.destination, sizeof(visit.entry.destination),
+             destination != NULL && destination[0] != '\0' ? destination : "home");
+    cat_copy(visit.entry.query, sizeof(visit.entry.query), query);
+    return visit;
+}
+
+static void ext_sync_visit(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st) {
+    mzt_ext_history *h = ui->ext_history;
+    if (h == NULL || h->count == 0U || st->conn != MZT_CONN_CONNECTED || st->ext_loading) return;
+    if (st->ext_route_closed_err && ui->live_ext_retry_rev == st->extensions_push_rev) return;
+    const mzt_ext_visit *visit = &h->visits[h->cursor];
+    const mzt_ext_nav_entry *entry = &visit->entry;
+    if (!st->ext_route_open || strcmp(st->ext_active_id, h->extension_id) != 0) {
+        if (h->extension_id[0] == '\0') return;
+        ui->ext_visit_pending = true;
+        ui->ext_visit_restoring = true;
+        cat_copy(ui->live_ext_opened_id, sizeof(ui->live_ext_opened_id), h->extension_id);
+        ui->live_ext_retry_rev = st->extensions_push_rev;
+        (void)mzt_ipc_ext_catalogue_open(ipc, h->extension_id, entry->destination);
+        (void)mzt_ipc_ext_accounts_list(ipc, h->extension_id);
+        return;
+    }
+    if (!ui->ext_visit_pending) {
+        if (ui->ext_visit_restoring) ui->ext_scroll_y = visit->scroll_y;
+        ui->ext_visit_restoring = false;
+        return;
+    }
+    cat_copy(ui->live_ext_dest_sent, sizeof(ui->live_ext_dest_sent), entry->destination);
+    ui->live_ext_subtab_sent = ui->ext_subtab;
+    if ((entry->is_detail || entry->is_search) && strcmp(st->ext_destination, entry->destination) != 0) {
+        (void)mzt_ipc_ext_catalogue_browse(ipc, entry->destination, NULL);
+        return;
+    }
+    if (entry->is_detail) {
+        ui->ext_visit_pending = !mzt_ipc_ext_catalogue_detail(ipc, entry->service, entry->item_type,
+                                                              entry->key, entry->kind);
+    } else if (entry->is_search) {
+        ui->ext_visit_pending = !mzt_ipc_ext_catalogue_search(ipc, entry->query, NULL);
+    } else if (strcmp(st->ext_destination, entry->destination) != 0 ||
+               st->ext_in_detail || st->ext_search_active_query[0] != '\0') {
+        ui->ext_visit_pending = !mzt_ipc_ext_catalogue_browse(ipc, entry->destination, NULL);
+    } else {
+        ui->ext_visit_pending = false;
+        ui->ext_visit_restoring = false;
+        ui->ext_scroll_y = visit->scroll_y;
+    }
+}
+
+static void ext_show_visit(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, bool request) {
+    mzt_ext_history *h = ui->ext_history;
+    const mzt_ext_visit *visit = &h->visits[h->cursor];
+    mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+    ui->ext_subtab = visit->destination_index;
+    cat_copy(ui->ext_active_dest, sizeof(ui->ext_active_dest), visit->entry.destination);
+    (void)p6_text_input_set_text(&ui->ext_search_input, visit->entry.query);
+    ui->ext_scroll_y = visit->scroll_y;
+    mzt_smooth_cancel(&ui->ext_smooth);
+    mzt_ext_cancel_carousel_scrolls(ui);
+    mzt_ext_sel_clear(ui);
+    ui->ext_sort_col = MZT_CK_TRACK;
+    ui->ext_sort_desc = false;
+    ui->ext_auto_paginated_cursor[0] = '\0';
+
+    mzt_ext_nav_clear(ui);
+    for (size_t i = h->cursor; i != SIZE_MAX && h->visits[i].entry.is_detail; i = h->visits[i].parent) {
+        if (!mzt_ext_nav_push(ui, &h->visits[i].entry)) break;
+    }
+    for (int i = 0, j = ui->ext_nav_count - 1; i < j; ++i, --j) {
+        mzt_ext_nav_entry swap = ui->ext_nav_stack[i];
+        ui->ext_nav_stack[i] = ui->ext_nav_stack[j];
+        ui->ext_nav_stack[j] = swap;
+    }
+
+    ui->ext_visit_pending = request && st != NULL && st->conn == MZT_CONN_CONNECTED;
+    ui->ext_visit_restoring = ui->ext_visit_pending;
+    if (ui->ext_visit_pending) ext_sync_visit(ui, ipc, st);
+}
+
+static mzt_ext_history *ext_current_history(mzt_ui *ui, const mzt_ipc_state *st) {
+    if (ui->ext_history != NULL) return ui->ext_history;
+    const char *id = st != NULL && st->ext_active_id[0] != '\0'
+        ? st->ext_active_id : ui->live_ext_opened_id;
+    mzt_ext_history *h = ext_history_for(ui, id);
+    if (h == NULL) return NULL;
+    if (h->count == 0U) {
+        const char *dest = ui->ext_active_dest[0] != '\0' ? ui->ext_active_dest
+            : (st != NULL ? st->ext_destination : "home");
+        mzt_ext_visit base = ext_base_visit(id, ui->ext_subtab, dest,
+                                            st != NULL ? st->ext_search_active_query : NULL);
+        base.scroll_y = ui->ext_scroll_y;
+        if (!ext_append_visit(h, &base)) return NULL;
+    }
+    ui->ext_history = h;
+    return h;
+}
+
+void mzt_ext_visit_destination(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
+                               const char *extension, int dest_index, const char *dest, bool resume) {
+    if (ui->ext_history == NULL && ui->view == MZT_VIEW_EXTENSIONS) (void)ext_current_history(ui, st);
+    ext_save_visit_scroll(ui);
+    mzt_ext_history *h = ext_history_for(ui, extension);
+    if (h == NULL) return;
+    mzt_ext_visit visit = ext_base_visit(extension, dest_index, dest, NULL);
+    if (!resume || h->count == 0U) {
+        const mzt_ext_nav_entry *current = h->count > 0U ? &h->visits[h->cursor].entry : NULL;
+        if (current == NULL || current->is_detail || current->is_search ||
+            strcmp(current->destination, visit.entry.destination) != 0) {
+            if (!ext_append_visit(h, &visit)) return;
+        }
+    }
+    ui->ext_history = h;
+    ext_show_visit(ui, ipc, st, true);
+}
+
+void mzt_ext_visit_search(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, const char *query) {
+    mzt_ext_history *h = ext_current_history(ui, st);
+    if (h == NULL) return;
+    ext_save_visit_scroll(ui);
+    const mzt_ext_visit *current = &h->visits[h->cursor];
+    mzt_ext_visit visit = ext_base_visit(h->extension_id, current->destination_index,
+                                         current->entry.destination, query);
+    if (current->entry.is_detail || strcmp(current->entry.query, visit.entry.query) != 0) {
+        if (!ext_append_visit(h, &visit)) return;
+    }
+    ext_show_visit(ui, ipc, st, true);
+}
+
+void mzt_ext_visit_detail(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, const mzt_ext_item *item) {
+    if (item->key[0] == '\0') return;
+    mzt_ext_history *h = ext_current_history(ui, st);
+    if (h == NULL) return;
+    const mzt_ext_visit *current = &h->visits[h->cursor];
+    if (current->entry.is_detail && strcmp(current->entry.service, item->service) == 0 &&
+        strcmp(current->entry.item_type, item->item_type) == 0 && strcmp(current->entry.key, item->key) == 0) return;
+    ext_save_visit_scroll(ui);
+    mzt_ext_visit visit = *current;
+    visit.parent = h->cursor;
+    visit.scroll_y = 0.0;
+    visit.entry.is_detail = true;
+    cat_copy(visit.entry.service, sizeof(visit.entry.service), item->service);
+    cat_copy(visit.entry.item_type, sizeof(visit.entry.item_type), item->item_type);
+    cat_copy(visit.entry.key, sizeof(visit.entry.key), item->key);
+    cat_copy(visit.entry.kind, sizeof(visit.entry.kind), item->kind);
+    cat_copy(visit.entry.title, sizeof(visit.entry.title), item->title);
+    if (ext_append_visit(h, &visit)) ext_show_visit(ui, ipc, st, true);
+}
+
+void mzt_ext_visit_step(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, bool forward) {
+    mzt_ext_history *h = ui->ext_history;
+    if (h == NULL || h->count == 0U ||
+        (forward ? h->cursor + 1U >= h->count : h->cursor == 0U)) return;
+    ext_save_visit_scroll(ui);
+    h->cursor = forward ? h->cursor + 1U : h->cursor - 1U;
+    ext_show_visit(ui, ipc, st, true);
+}
+
+void mzt_ext_visit_crumb(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, int crumb) {
+    mzt_ext_history *h = ui->ext_history;
+    if (h == NULL || h->count == 0U) return;
+    size_t index = h->cursor;
+    if (crumb < 0) {
+        while (h->visits[index].parent != SIZE_MAX) index = h->visits[index].parent;
+    } else if (crumb < ui->ext_nav_count) {
+        index = ui->ext_nav_stack[crumb].visit_index;
+    }
+    if (index == h->cursor || index >= h->count) return;
+    ext_save_visit_scroll(ui);
+    mzt_ext_visit ancestor = h->visits[index];
+    if (ext_append_visit(h, &ancestor)) ext_show_visit(ui, ipc, st, true);
 }
 
 bool mzt_ext_sec_is_collapsed(const mzt_ui *ui, int sec_idx) {
@@ -4375,36 +4634,37 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     int surface = history_surface(ui);
     if (surface == 0 || st == NULL || st->conn != MZT_CONN_CONNECTED ||
         !st->hello_done || st->protocol_version < 2) {
-        ui->live_history_surface = 0;
+        if (ui->view != MZT_VIEW_HISTORY && ui->active_modal != MZT_MODAL_SCROBBLING) {
+            ui->live_history_surface = 0;
+        }
         return;
     }
 
     mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
-    const char (*destinations)[96] = (const char (*)[96])ui->hist_dest_selected;
-    size_t dest_count = (size_t)ui->hist_dest_selected_count;
-    if (ui->live_history_surface != surface || ui->live_history_subtab != ui->history_subtab ||
+    const char (*destinations)[96] = (const char (*)[96])pane->destinations;
+    size_t dest_count = (size_t)pane->destination_count;
+    if (ui->live_history_surface != surface || ui->live_history_subtab != mzt_ui_active_history_subtab(ui) ||
         ui->live_history_connection != st->connection_generation ||
         ui->live_seen_scrobble_rev != st->scrobble_push_rev || ui->live_history_dirty) {
         ui->live_history_surface = surface;
-        ui->live_history_subtab = ui->history_subtab;
+        ui->live_history_subtab = mzt_ui_active_history_subtab(ui);
         ui->live_history_connection = st->connection_generation;
         ui->live_seen_scrobble_rev = st->scrobble_push_rev;
         ui->live_history_dirty = false;
-        reset_history_pane(&ui->history_view);
-        reset_history_pane(&ui->history_modal);
+        reset_history_pane(pane);
         (void)mzt_ipc_fetch_history(ipc, 0, 200, "", destinations, dest_count);
         (void)mzt_ipc_fetch_history_stats(ipc);
         (void)mzt_ipc_fetch_scrobblers(ipc);
         return;
     }
 
-    if (ui->history_subtab == 1 && st->scrobbler_backfill.running &&
+    if (mzt_ui_active_history_subtab(ui) == 1 && st->scrobbler_backfill.running &&
         now_ms - ui->live_ext_signin_poll_ms >= 1200.0) {
         ui->live_ext_signin_poll_ms = now_ms;
         (void)mzt_ipc_fetch_scrobblers(ipc);
     }
 
-    if (ui->history_subtab == 0 && st->history_read == MZT_READ_READY && st->history_has_more &&
+    if (mzt_ui_active_history_subtab(ui) == 0 && st->history_read == MZT_READ_READY && st->history_has_more &&
         pane->drawn_query_serial == st->history_query_serial && ui->active_modal != MZT_MODAL_CONFIRM_FORGET) {
         const mzt_history_scroll *scroll = &pane->tabs[0];
         int row_height = ui->layout.history_row_height >= 18 ? ui->layout.history_row_height : 20;
@@ -4419,8 +4679,10 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     if (ui == NULL || ipc == NULL) return;
     mzt_ui_sync_history(ui, ipc, now_ms);
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
-    mzt_rs_queue_sync(ui, st);
-    mzt_rs_queue_step_action(ui, ipc, now_ms);
+    if (!mzt_has_any_overlay(ui)) {
+        mzt_rs_queue_sync(ui, st);
+        mzt_rs_queue_step_action(ui, ipc, now_ms);
+    }
     if (st == NULL || st->conn != MZT_CONN_CONNECTED || !st->hello_done || st->protocol_version < 2) {
         return;
     }
@@ -4768,10 +5030,12 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         if (!ui->live_files_list_requested ||
             ui->live_files_freeroam_sent != ui->files_freeroam ||
             strcmp(ui->live_files_dir_sent, req_dir) != 0) {
-            ui->live_files_list_requested = true;
-            ui->live_files_freeroam_sent = ui->files_freeroam;
-            cat_copy(ui->live_files_dir_sent, sizeof(ui->live_files_dir_sent), req_dir);
-            (void)mzt_ipc_fetch_files_list(ipc, ui->files_freeroam ? "system" : "library", req_dir, 0, 500);
+            ui->live_files_list_requested = mzt_ipc_fetch_files_list(
+                ipc, ui->files_freeroam ? "system" : "library", req_dir, 0, 500);
+            if (ui->live_files_list_requested) {
+                ui->live_files_freeroam_sent = ui->files_freeroam;
+                cat_copy(ui->live_files_dir_sent, sizeof(ui->live_files_dir_sent), req_dir);
+            }
         }
     }
 
@@ -4781,37 +5045,37 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         mzt_ipc_scrobbler_take_auth_url(ipc, aurl, sizeof(aurl));
         if (aurl[0] != '\0') (void)SDL_OpenURL(aurl);
     }
-    if (ui->live_seen_track_link_seq != st->ext_track_link_seq) {
+    if (ui->live_seen_track_link_seq != st->ext_track_link_seq && !mzt_has_any_overlay(ui)) {
         ui->live_seen_track_link_seq = st->ext_track_link_seq;
-        mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
         const mzt_ext_info *extension = mzt_pick_browsable_ext(st);
         int dest = extension != NULL && strcmp(extension->id, st->ext_active_id) == 0
             ? mzt_ext_find_dest_index(extension, st->ext_destination) : -1;
-        ui->ext_subtab = dest >= 0 ? dest : 0;
-        ui->live_ext_subtab_sent = ui->ext_subtab;
-        cat_copy(ui->live_ext_opened_id, sizeof(ui->live_ext_opened_id), st->ext_active_id);
-        cat_copy(ui->ext_active_dest, sizeof(ui->ext_active_dest), st->ext_destination);
-        cat_copy(ui->live_ext_dest_sent, sizeof(ui->live_ext_dest_sent), st->ext_destination);
-        ui->ext_scroll_y = 0.0;
-        mzt_smooth_cancel(&ui->ext_smooth);
-        mzt_ext_cancel_carousel_scrolls(ui);
-        mzt_ext_sel_clear(ui);
-        ui->ext_sort_col = MZT_CK_TRACK;
-        ui->ext_sort_desc = false;
-        ui->ext_auto_paginated_cursor[0] = '\0';
-        mzt_ext_nav_clear(ui);
-        if (st->ext_has_detail_root) {
+        mzt_ext_history *history = ext_history_for(ui, st->ext_active_id);
+        if (history != NULL && st->ext_has_detail_root) {
+            ext_save_visit_scroll(ui);
+            mzt_ext_visit base = ext_base_visit(st->ext_active_id, dest >= 0 ? dest : 0,
+                                               st->ext_destination, NULL);
+            if (history->count == 0U ||
+                strcmp(history->visits[history->cursor].entry.destination, base.entry.destination) != 0) {
+                if (!ext_append_visit(history, &base)) return;
+            }
+            mzt_ext_visit detail = base;
+            detail.parent = history->cursor;
+            detail.entry.is_detail = true;
             const mzt_ext_item *root = &st->ext_detail_root;
-            mzt_ext_nav_entry nav = {.is_detail = true};
-            cat_copy(nav.extension_id, sizeof(nav.extension_id), st->ext_active_id);
-            cat_copy(nav.destination, sizeof(nav.destination), st->ext_destination);
-            cat_copy(nav.service, sizeof(nav.service), root->service);
-            cat_copy(nav.item_type, sizeof(nav.item_type), root->item_type);
-            cat_copy(nav.key, sizeof(nav.key), root->key);
-            cat_copy(nav.kind, sizeof(nav.kind), root->kind);
-            cat_copy(nav.title, sizeof(nav.title), st->ext_detail_title);
-            (void)mzt_ext_nav_push(ui, &nav);
+            cat_copy(detail.entry.service, sizeof(detail.entry.service), root->service);
+            cat_copy(detail.entry.item_type, sizeof(detail.entry.item_type), root->item_type);
+            cat_copy(detail.entry.key, sizeof(detail.entry.key), root->key);
+            cat_copy(detail.entry.kind, sizeof(detail.entry.kind), root->kind);
+            cat_copy(detail.entry.title, sizeof(detail.entry.title), st->ext_detail_title);
+            if (ext_append_visit(history, &detail)) {
+                ui->ext_history = history;
+                ext_show_visit(ui, ipc, st, false);
+            }
         }
+        cat_copy(ui->live_ext_opened_id, sizeof(ui->live_ext_opened_id), st->ext_active_id);
+        cat_copy(ui->live_ext_dest_sent, sizeof(ui->live_ext_dest_sent), st->ext_destination);
+        ui->live_ext_subtab_sent = ui->ext_subtab;
         (void)mzt_ipc_ext_accounts_list(ipc, st->ext_active_id);
     }
 
@@ -4849,7 +5113,9 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
 
         const mzt_ext_info *pick = mzt_pick_browsable_ext(st);
         bool can_open = (!st->ext_route_closed_err) || (st->extensions_push_rev != ui->live_ext_retry_rev);
-        if (st->extensions_loaded && !st->ext_route_open && !st->ext_loading &&
+        if (ui->ext_history != NULL) {
+            ext_sync_visit(ui, ipc, st);
+        } else if (st->extensions_loaded && !st->ext_route_open && !st->ext_loading &&
             ui->live_ext_opened_id[0] == '\0' && pick != NULL && can_open) {
             cat_copy(ui->live_ext_opened_id, sizeof(ui->live_ext_opened_id), pick->id);
             ui->live_ext_retry_rev = st->extensions_push_rev;
@@ -4913,7 +5179,8 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
                                              now_ms, ext_ready_changed, &art_budget);
             }
             /* Near-bottom auto-pagination for finite collections with known total count (never dynamic feeds). */
-            if (st->ext_in_detail && !st->ext_detail_dynamic && !st->ext_detail_load_failed &&
+            if (!ui->ext_visit_pending && !ui->ext_visit_restoring &&
+                st->ext_in_detail && !st->ext_detail_dynamic && !st->ext_detail_load_failed &&
                 !st->ext_loading && st->ext_has_more && st->ext_next_cursor[0] != '\0' &&
                 st->ext_total_count > 0 && (int)st->ext_item_count < st->ext_total_count &&
                 ui->last_ext_max_scroll > 0.0 && ui->ext_scroll_y >= ui->last_ext_max_scroll - 200.0 &&
@@ -4933,6 +5200,120 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     if (ext_ready_changed && art_budget > 0) {
         ui->live_seen_ext_ready_gen = st->ext_ready_gen;
     }
+}
+
+bool mzt_ui_overlay_active(const mzt_ui *ui) {
+    return mzt_has_any_overlay(ui);
+}
+
+void mzt_overlay_remember_focus(mzt_ui *ui) {
+    if (ui->overlay_opener_input != NULL || mzt_has_any_overlay(ui)) return;
+    ui->overlay_opener_input = mzt_active_text_input(ui, NULL, NULL);
+    ui->overlay_opener_view = ui->view;
+    ui->overlay_opener_filter = ui->lib_active_filter_panel;
+}
+
+uint64_t mzt_sync_overlays(mzt_ui *ui, SDL_Window *win) {
+    size_t count = ush_overlay_stack_count(ui->overlays);
+    if (count == 0U && !mzt_has_any_overlay(ui)) {
+        ui->overlay_opener_input = NULL;
+        return 0U;
+    }
+    /* Project the visible layers in paint order. The controls keep their own
+     * interaction state, including the rules for clicks on their backdrops. */
+    const mzt_popup_rect empty = {0};
+    gishur_box sb = {0}, sp = {0};
+    if (ui->active_sheet != MZT_SHEET_NONE && ui->has_sheet_gframe) {
+        (void)mzt_find_box(&ui->last_sheet_gframe, ID_SH_CARD, &sb);
+        (void)mzt_find_box(&ui->last_sheet_gframe, ID_SH_POPOVER, &sp);
+    }
+    mzt_popup_rect sheet = {sb.x, sb.y, sb.width, sb.height, sb.width > 0.0f};
+    mzt_popup_rect sheet_combo = {sp.x, sp.y, sp.width, sp.height, sp.width > 0.0f};
+    const gishur_box *db = &ui->dlg.card_rect;
+    const gishur_box *dc = &ui->dlg.combo.rect;
+    mzt_popup_rect dialog = {db->x, db->y, db->width, db->height, db->width > 0.0f};
+    mzt_popup_rect dialog_combo = {dc->x, dc->y, dc->width, dc->height, dc->width > 0.0f};
+    ush_overlay_layer layers[24];
+    size_t n = 0U;
+#define LAYER(when, layer_id, type, rect) \
+    if (when) { \
+        const mzt_popup_rect r = (rect); \
+        layers[n] = (ush_overlay_layer){ \
+            .id = (uint64_t)(layer_id), .kind = (type), \
+            .opener_id = n == 0U && ui->overlay_opener_input != NULL ? 1U : 0U, \
+            .bounds = {r.x, r.y, r.visible ? r.w : 0.0f, r.visible ? r.h : 0.0f}, \
+            .blocks_input = true, .suppress_background_hover = true, .trap_focus = true \
+        }; \
+        ++n; \
+    }
+    LAYER(ui->compact_menu_open, MZT_OVERLAY_COMPACT_MENU, USH_OVERLAY_MENU, ui->popup_compact_picker_rect)
+    LAYER(ui->open_menu_idx >= 0, MZT_OVERLAY_MENU, USH_OVERLAY_MENU, ui->popup_menu_rect)
+    LAYER(ui->ext_dropdown_open, MZT_OVERLAY_EXTENSIONS, USH_OVERLAY_MENU, ui->popup_ext_rect)
+    LAYER(ui->ext_acct_popover_open, MZT_OVERLAY_EXT_ACCOUNT, USH_OVERLAY_POPOVER, ui->popup_ext_acct_rect)
+    LAYER(ui->ext_dest_overflow_open, MZT_OVERLAY_EXT_DEST, USH_OVERLAY_MENU, ui->popup_ext_dest_overflow_rect)
+    LAYER(ui->volume_popover_open, MZT_OVERLAY_VOLUME, USH_OVERLAY_POPOVER, ui->popup_vol_rect)
+    LAYER(ui->heart_menu_open, MZT_OVERLAY_HEART, USH_OVERLAY_MENU, ui->popup_heart_rect)
+    LAYER(ui->details_dialog_open, MZT_OVERLAY_DETAILS, USH_OVERLAY_MODAL, ui->popup_details_rect)
+    LAYER(ui->group_by_dropdown_open, MZT_OVERLAY_GROUP_BY, USH_OVERLAY_POPOVER, ui->popup_group_by_rect)
+    LAYER(ui->album_sort_dropdown_open, MZT_OVERLAY_ALBUM_SORT, USH_OVERLAY_POPOVER, ui->popup_album_sort_rect)
+    LAYER(ui->track_cols_popover_open, MZT_OVERLAY_TRACK_COLUMNS, USH_OVERLAY_POPOVER, ui->popup_track_cols_rect)
+    LAYER(ui->files_root_dropdown_open, MZT_OVERLAY_FILES_ROOT, USH_OVERLAY_MENU, ui->popup_files_root_rect)
+    LAYER(ui->diff_modal_open && ui->active_modal == MZT_MODAL_NONE,
+          MZT_OVERLAY_QUEUE_DIFF, USH_OVERLAY_MODAL, ui->popup_modal_rect)
+    LAYER(ui->active_modal == MZT_MODAL_CONFIRM_FORGET && ui->forget_return_modal != MZT_MODAL_NONE,
+          MZT_OVERLAY_MODAL_BASE + ui->forget_return_modal, USH_OVERLAY_MODAL, empty)
+    LAYER(ui->active_modal != MZT_MODAL_NONE, MZT_OVERLAY_MODAL_BASE + ui->active_modal, USH_OVERLAY_MODAL, ui->popup_modal_rect)
+    LAYER(ui->hist_dest_popover_open, MZT_OVERLAY_HISTORY_DEST, USH_OVERLAY_POPOVER, ui->popup_hist_dest_rect)
+    LAYER(ui->ctx_menu.open, MZT_OVERLAY_CONTEXT, USH_OVERLAY_MENU, ui->ctx_menu.rect)
+    LAYER(ui->dlg.active != MZT_DLG_NONE, MZT_OVERLAY_DIALOG_BASE + ui->dlg.active, USH_OVERLAY_MODAL, dialog)
+    LAYER(ui->dlg.active != MZT_DLG_NONE && ui->dlg.combo.open, MZT_OVERLAY_DIALOG_COMBO, USH_OVERLAY_POPOVER, dialog_combo)
+    LAYER(ui->active_sheet != MZT_SHEET_NONE, MZT_OVERLAY_SHEET_BASE + ui->active_sheet, USH_OVERLAY_MODAL, sheet)
+    LAYER(ui->active_sheet == MZT_SHEET_SETTINGS && (ui->repeat_select.expanded || ui->shuffle_select.expanded),
+          MZT_OVERLAY_SETTINGS_COMBO, USH_OVERLAY_POPOVER, sheet_combo)
+    LAYER(ui->active_sheet == MZT_SHEET_AUTH && (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open),
+          MZT_OVERLAY_EXT_MANAGER_MENU, USH_OVERLAY_MENU, empty)
+#undef LAYER
+
+    size_t keep = 0U;
+    while (keep < count && keep < n) {
+        ush_overlay_layer old;
+        if (!ush_overlay_stack_get(ui->overlays, keep, &old) || old.id != layers[keep].id) break;
+        (void)ush_overlay_stack_set_bounds(ui->overlays, old.id, layers[keep].bounds);
+        ++keep;
+    }
+    ush_overlay_dismissal dismissed = {0};
+    for (size_t i = count; i > keep; --i) (void)ush_overlay_stack_pop(ui->overlays, &dismissed);
+    if (n != 0U && count == 0U) {
+        mzt_ui_cancel_interaction(ui, win);
+        ui->list_sb.hovered = false;
+        ui->facet_sb.hovered = false;
+        ui->album_sb.hovered = false;
+        ui->pl_sb_sb.hovered = false;
+        ui->rs_queue_sb.hovered = false;
+        ui->ext_sb.hovered = false;
+        for (int i = 0; i < ui->ext_sec_scroll_cap; ++i) ui->ext_sec_scroll[i].sb.hovered = false;
+        mzt_ext_cancel_carousel_scrolls(ui);
+        mzt_smooth_cancel(&ui->list_smooth);
+        mzt_smooth_cancel(&ui->facet_smooth);
+        mzt_smooth_cancel(&ui->album_smooth);
+        mzt_smooth_cancel(&ui->pl_sb_smooth);
+        mzt_smooth_cancel(&ui->rs_queue_smooth);
+        mzt_smooth_cancel(&ui->ext_smooth);
+    }
+    if (n == 0U) {
+        p6_text_input *opener = ui->overlay_opener_input;
+        if (dismissed.opener_id != 0U && opener != NULL && ui->view == ui->overlay_opener_view &&
+            (opener != &ui->psb_input || ui->psb_open) && mzt_active_text_input(ui, NULL, NULL) == NULL) {
+            ui->lib_active_filter_panel = ui->overlay_opener_filter;
+            p6_text_input_set_focused(opener, true, (uint64_t)mzt_now_ms());
+        }
+        ui->overlay_opener_input = NULL;
+    }
+    for (size_t i = keep; i < n; ++i) {
+        if (ush_overlay_stack_push(ui->overlays, &layers[i]) != USH_OK) break;
+    }
+    if (keep != count || keep != n) mzt_sync_text_input_mode(ui, win);
+    return ush_overlay_stack_focus_trap(ui->overlays);
 }
 
 void mzt_close_all_popups(mzt_ui *ui) {
@@ -4955,7 +5336,8 @@ void mzt_close_all_popups(mzt_ui *ui) {
     ui->files_root_dropdown_open = false;
     mzt_smooth_cancel(&ui->files_root_smooth);
     ui->diff_modal_open = false;
-    mzt_ui_cancel_scrob_inline(ui, NULL);
+    ui->history_modal.inline_row = -1;
+    p6_text_input_set_focused(&ui->history_modal.inline_input, false, 0ULL);
     if (ui->active_modal == MZT_MODAL_TEXT_PROMPT) {
         p6_text_input_set_focused(&ui->modal_text_input, false, 0ULL);
         ui->prompt_action = MZT_PROMPT_NONE;
@@ -5324,7 +5706,8 @@ void mzt_sync_text_input_mode(mzt_ui *ui, SDL_Window *win) {
     gishur_box active_box = {0};
     uint32_t active_style = STYLE_SMALL;
     p6_text_input *active_ti = NULL;
-    if (ui->active_sheet == MZT_SHEET_AUTH && ui->auth_password.focused) {
+    if (ui->active_sheet == MZT_SHEET_AUTH && !ui->ext_mgr_manage_open && !ui->ext_mgr_storage_open &&
+        ui->auth_password.focused) {
         need_text = true;
     } else if (mzt_dialogs_has_password_focus(ui)) {
         need_text = true;
@@ -5415,7 +5798,10 @@ void mzt_scrub_auth_sheet_secret(mzt_ui *ui, bool clear_notice) {
 
 void mzt_ui_set_sheet(mzt_ui *ui, mzt_sheet sheet, SDL_Window *win) {
     if (ui == NULL) return;
-    if (sheet != MZT_SHEET_NONE) mzt_close_all_popups(ui);
+    if (sheet != MZT_SHEET_NONE) {
+        mzt_overlay_remember_focus(ui);
+        mzt_close_all_popups(ui);
+    }
     if (ui->active_sheet != sheet) mzt_ui_cancel_modal_sb_drags(ui);
     if (ui->active_sheet == MZT_SHEET_AUTH && sheet != MZT_SHEET_AUTH) {
         mzt_scrub_auth_sheet_secret(ui, true);
@@ -6346,6 +6732,16 @@ bool mzt_ui_hit_test_node(const mzt_ui *ui, float px, float py,
         }
         return true;
     }
+    if (ui->active_sheet != MZT_SHEET_NONE) return false;
+    if (ui->view == MZT_VIEW_LIBRARY && ui->library_music_explorer) {
+        for (int i = 0; i < ui->vis_drawer_row_count; ++i) {
+            gishur_rect r = ui->vis_drawer_rows[i].hit_rect;
+            if (px < r.x || px >= r.x + r.width || py < r.y || py >= r.y + r.height) continue;
+            if (out_id != NULL) *out_id = ID_EXPLORER_ROW_BASE + (uint64_t)i;
+            if (out_rect != NULL) *out_rect = r;
+            return true;
+        }
+    }
     if (ui->has_gframe && gishur_ctx_hit_test(ui->gctx, dpx, dpy, &hcfg, &hr)) {
         if (out_id != NULL) *out_id = hr.id.value;
         if (out_rect != NULL) {
@@ -6747,43 +7143,43 @@ void mzt_pl_sb_sel_click(mzt_ui *ui, int row, bool shift, bool ctrl) {
 
 bool mzt_hist_dest_is_selected(const mzt_ui *ui, const char *dest_id) {
     if (ui == NULL || dest_id == NULL || dest_id[0] == '\0') return false;
-    if (!ui->hist_dest_filter_active) return true;
-    for (int i = 0; i < ui->hist_dest_selected_count; ++i) {
-        if (strcmp(ui->hist_dest_selected[i], dest_id) == 0) return true;
+    const mzt_history_pane *pane = history_surface(ui) == 2 ? &ui->history_modal : &ui->history_view;
+    if (pane->destination_count == 0) return true;
+    for (int i = 0; i < pane->destination_count; ++i) {
+        if (strcmp(pane->destinations[i], dest_id) == 0) return true;
     }
     return false;
 }
 
 void mzt_hist_dest_clear(mzt_ui *ui) {
-    if (ui == NULL) return;
-    ui->hist_dest_filter_active = false;
-    ui->hist_dest_selected_count = 0;
+    mzt_history_pane *pane = ui != NULL ? mzt_ui_active_history_pane(ui) : NULL;
+    if (pane == NULL) return;
+    pane->destination_count = 0;
     ui->live_history_dirty = true;
 }
 
 void mzt_hist_dest_toggle(mzt_ui *ui, const char *dest_id) {
-    if (ui == NULL || dest_id == NULL || dest_id[0] == '\0') return;
-    for (int i = 0; i < ui->hist_dest_selected_count; ++i) {
-        if (strcmp(ui->hist_dest_selected[i], dest_id) == 0) {
-            if (i + 1 < ui->hist_dest_selected_count) {
-                memmove(&ui->hist_dest_selected[i], &ui->hist_dest_selected[i + 1],
-                        (size_t)(ui->hist_dest_selected_count - i - 1) * sizeof(ui->hist_dest_selected[0]));
+    mzt_history_pane *pane = ui != NULL ? mzt_ui_active_history_pane(ui) : NULL;
+    if (pane == NULL || dest_id == NULL || dest_id[0] == '\0') return;
+    for (int i = 0; i < pane->destination_count; ++i) {
+        if (strcmp(pane->destinations[i], dest_id) == 0) {
+            --pane->destination_count;
+            if (i < pane->destination_count) {
+                memmove(&pane->destinations[i], &pane->destinations[i + 1],
+                        (size_t)(pane->destination_count - i) * sizeof(pane->destinations[0]));
             }
-            ui->hist_dest_selected_count--;
-            ui->hist_dest_filter_active = ui->hist_dest_selected_count > 0;
             ui->live_history_dirty = true;
             return;
         }
     }
-    if (ui->hist_dest_selected_count >= ui->hist_dest_selected_cap) {
-        int ncap = ui->hist_dest_selected_cap == 0 ? 8 : ui->hist_dest_selected_cap * 2;
-        char (*nd)[96] = (char (*)[96])realloc(ui->hist_dest_selected, (size_t)ncap * sizeof(*nd));
-        if (nd == NULL) return;
-        ui->hist_dest_selected = nd;
-        ui->hist_dest_selected_cap = ncap;
+    if (pane->destination_count >= pane->destination_cap) {
+        int cap = pane->destination_cap == 0 ? 8 : pane->destination_cap * 2;
+        char (*destinations)[96] = realloc(pane->destinations, (size_t)cap * sizeof(*destinations));
+        if (destinations == NULL) return;
+        pane->destinations = destinations;
+        pane->destination_cap = cap;
     }
-    cat_copy(ui->hist_dest_selected[ui->hist_dest_selected_count++], 96U, dest_id);
-    ui->hist_dest_filter_active = true;
+    cat_copy(pane->destinations[pane->destination_count++], 96U, dest_id);
     ui->live_history_dirty = true;
 }
 
@@ -7109,20 +7505,21 @@ void mzt_ui_apply_legacy_view_prefs(mzt_ui *ui, const mzt_legacy_view_prefs *pre
 }
 
 void mzt_ui_cancel_scrob_inline(mzt_ui *ui, SDL_Window *win) {
-    if (ui == NULL) return;
-    if (ui->scrob_inline_row >= 0) {
-        ui->scrob_inline_row = -1;
-        p6_text_input_set_focused(&ui->scrob_inline_input, false, 0ULL);
+    mzt_history_pane *pane = ui != NULL ? mzt_ui_active_history_pane(ui) : NULL;
+    if (pane != NULL && pane->inline_row >= 0) {
+        pane->inline_row = -1;
+        p6_text_input_set_focused(&pane->inline_input, false, 0ULL);
         if (win != NULL) mzt_sync_text_input_mode(ui, win);
     }
 }
 
 void mzt_ui_commit_scrob_inline(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
-    if (ui == NULL || ui->scrob_inline_row < 0) return;
+    mzt_history_pane *pane = ui != NULL ? mzt_ui_active_history_pane(ui) : NULL;
+    if (pane == NULL || pane->inline_row < 0) return;
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
-    int r = ui->scrob_inline_row;
-    int fld = ui->scrob_inline_field;
-    const char *val = p6_text_input_text(&ui->scrob_inline_input);
+    int r = pane->inline_row;
+    int fld = pane->inline_field;
+    const char *val = p6_text_input_text(&pane->inline_input);
     if (st != NULL && r < (int)st->scrobbler_count && !st->scrobblers[r].reserved && val[0] != '\0') {
         const mzt_scrobbler_dest *sd = &st->scrobblers[r];
         if (fld == 0) {
@@ -7137,7 +7534,7 @@ void mzt_ui_commit_scrob_inline(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
 
 static bool history_rows_current(const mzt_ui *ui, const mzt_history_pane *pane, const mzt_ipc_state *st) {
     return pane != NULL && st != NULL && st->conn == MZT_CONN_CONNECTED && st->history_loaded &&
-        !ui->live_history_dirty && ui->history_subtab == 0 &&
+        !ui->live_history_dirty && mzt_ui_active_history_subtab(ui) == 0 &&
         ui->live_history_surface == history_surface(ui) && ui->live_history_subtab == 0 &&
         ui->live_history_connection == st->connection_generation &&
         ui->live_seen_scrobble_rev == st->scrobble_push_rev &&
@@ -7152,7 +7549,7 @@ bool mzt_ui_handle_history_selection_key(mzt_ui *ui, mzt_ipc *ipc, SDL_Keycode k
     bool play = key == SDLK_RETURN || key == SDLK_KP_ENTER;
     bool navigate = key == SDLK_UP || key == SDLK_DOWN || key == SDLK_HOME || key == SDLK_END ||
                     key == SDLK_PAGEUP || key == SDLK_PAGEDOWN;
-    if (ui->history_subtab != 0) return select_all || play || navigate;
+    if (mzt_ui_active_history_subtab(ui) != 0) return select_all || play || navigate;
     if (!select_all && !play && !navigate) return false;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     if (!history_rows_current(ui, pane, st) || st->history_count == 0U) return true;
@@ -7269,8 +7666,10 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
     case MZT_HHIT_TAB_LOG:
     case MZT_HHIT_TAB_SCROB:
         mzt_ui_commit_scrob_inline(ui, ipc, win);
-        if (pane != NULL) mzt_smooth_cancel(&pane->tabs[ui->history_subtab].smooth);
-        ui->history_subtab = hit->kind == MZT_HHIT_TAB_LOG ? 0 : 1;
+        if (pane != NULL) mzt_smooth_cancel(&pane->tabs[mzt_ui_active_history_subtab(ui)].smooth);
+        int tab = hit->kind == MZT_HHIT_TAB_LOG ? 0 : 1;
+        if (pane == &ui->history_modal) ui->history_modal_subtab = tab;
+        else ui->history_subtab = tab;
         mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_HISTORY_DEST);
         ui->hist_dest_popover_open = false;
         mzt_ui_sync_history(ui, ipc, mzt_now_ms());
@@ -7335,19 +7734,19 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
         return true;
     case MZT_HHIT_SCROB_NAME:
     case MZT_HHIT_SCROB_URL:
-        if (st != NULL && hit->index >= 0 && (size_t)hit->index < st->scrobbler_count &&
+        if (pane != NULL && st != NULL && hit->index >= 0 && (size_t)hit->index < st->scrobbler_count &&
             !st->scrobblers[hit->index].reserved) {
             mzt_ui_commit_scrob_inline(ui, ipc, win);
             mzt_blur_all_text_inputs(ui);
-            ui->scrob_inline_row = hit->index;
-            ui->scrob_inline_field = (hit->kind == MZT_HHIT_SCROB_NAME) ? 0 : 1;
-            const char *cur = (ui->scrob_inline_field == 0)
+            pane->inline_row = hit->index;
+            pane->inline_field = (hit->kind == MZT_HHIT_SCROB_NAME) ? 0 : 1;
+            const char *cur = (pane->inline_field == 0)
                 ? st->scrobblers[hit->index].name
                 : (st->scrobblers[hit->index].endpoint[0] ? st->scrobblers[hit->index].endpoint
                                                           : st->scrobblers[hit->index].api_root);
-            (void)p6_text_input_set_text(&ui->scrob_inline_input, cur);
-            p6_text_input_set_focused(&ui->scrob_inline_input, true, (uint64_t)SDL_GetTicks());
-            ui->last_scrob_inline_box = hit->rect;
+            (void)p6_text_input_set_text(&pane->inline_input, cur);
+            p6_text_input_set_focused(&pane->inline_input, true, (uint64_t)SDL_GetTicks());
+            pane->inline_box = hit->rect;
             mzt_sync_text_input_mode(ui, win);
         }
         return true;

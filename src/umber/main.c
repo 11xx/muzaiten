@@ -1431,7 +1431,7 @@ int main(int argc, char **argv) {
             }
 
             if (ev.type == SDL_EVENT_KEY_DOWN &&
-                ev.key.key == SDLK_Q &&
+                ev.key.key == SDLK_Q && !mzt_ui_overlay_active(ui) &&
                 (ev.key.mod & SDL_KMOD_CTRL) != 0 &&
                 (ev.key.mod & SDL_KMOD_ALT) == 0) {
                 running = false;

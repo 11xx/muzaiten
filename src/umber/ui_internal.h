@@ -183,9 +183,19 @@ typedef struct mzt_ctx_item {
     char arg_str[256];
 } mzt_ctx_item;
 
+typedef struct mzt_files_visit {
+    char directory[PATH_MAX];
+    char selection[PATH_MAX];
+    char (*marked)[PATH_MAX];
+    size_t marked_count;
+    double scroll_y;
+    bool freeroam;
+} mzt_files_visit;
+
 typedef struct mzt_ext_nav_entry {
     bool is_detail;
     bool is_search;
+    size_t visit_index;
     char extension_id[96];
     char destination[65];
     char query[256];
@@ -195,6 +205,22 @@ typedef struct mzt_ext_nav_entry {
     char kind[32];
     char title[192];
 } mzt_ext_nav_entry;
+
+typedef struct mzt_ext_visit {
+    mzt_ext_nav_entry entry;
+    size_t parent;
+    double scroll_y;
+    int destination_index;
+} mzt_ext_visit;
+
+typedef struct mzt_ext_history {
+    struct mzt_ext_history *next;
+    char extension_id[96];
+    mzt_ext_visit *visits;
+    size_t count;
+    size_t capacity;
+    size_t cursor;
+} mzt_ext_history;
 
 typedef enum mzt_ext_hit_kind {
     MZT_EXT_HIT_NONE = 0,
@@ -434,9 +460,10 @@ enum {
     ID_RS_QUEUE_LOAD_MORE = 253,
     ID_FILES_HINT_BAR = 254,
     ID_FILES_HINT_CLOSE = 255,
+    ID_EXT_FORWARD = 256,
     ID_EXPLORER_DRAWER = 300,    /* LibraryMusicExplorer inline tracklist drawer */
     ID_EXPLORER_HDR = 301,
-    ID_EXPLORER_ROW_BASE = 302,  /* 302..309 (legacy id anchor; uncapped drawer rows emit dynamically) */
+    ID_EXPLORER_ROW_BASE = 1000000,  /* Dynamic, clipped drawer hit IDs */
 
     /* Toolbar / Sub-header bars for Queue / Search / Files / History / Extensions */
     ID_VIEW_TOOLBAR = 310,
@@ -839,6 +866,7 @@ typedef struct mzt_text_style {
 } mzt_text_style;
 
 typedef struct mzt_visible_row_meta {
+    gishur_rect hit_rect;
     int global_index;
     int catalog_index;
     bool is_dir;
@@ -1009,10 +1037,22 @@ typedef struct mzt_history_pane {
     mzt_history_scroll tabs[2];
     ush_selection *selection;
     int64_t drawn_query_serial;
+    char (*destinations)[96];
+    int destination_count;
+    int destination_cap;
+    int inline_row;   /* -1 when the editor is closed */
+    int inline_field; /* 0=name, 1=url */
+    p6_text_input inline_input;
+    gishur_box inline_box;
 } mzt_history_pane;
 
 struct mzt_ui {
     umber *measure_core;
+    ush_overlay_stack *overlays;
+    p6_text_input *overlay_opener_input;
+    SDL_MouseButtonFlags overlay_pressed;
+    mzt_view overlay_opener_view;
+    int overlay_opener_filter;
     mzt_renderer *renderer_mut;
     float scale_x;
     float scale_y;
@@ -1213,6 +1253,14 @@ struct mzt_ui {
     mzt_dir_mem_entry *files_dir_mem;
     int files_dir_mem_count;
     int files_dir_mem_cap;
+    mzt_files_visit *files_history;
+    size_t files_history_count;
+    size_t files_history_cap;
+    size_t files_history_cursor;
+    bool files_restore_pending;
+    bool files_restore_from_history;
+    char files_restore_selection[PATH_MAX];
+    double files_scroll_y;
     gishur_box last_files_hint_close_box;
 
     bool autoplay_enabled;
@@ -1382,16 +1430,10 @@ struct mzt_ui {
     int history_subtab; /* 0=Listening history, 1=Scrobblers */
     mzt_history_pane history_view;
     mzt_history_pane history_modal;
-    bool hist_dest_filter_active;
-    char (*hist_dest_selected)[96];
-    int hist_dest_selected_count;
-    int hist_dest_selected_cap;
+    int history_modal_subtab;
     bool scrobbler_offline_mode;
     int scrobbler_backfill_svc_idx; /* 0=listenbrainz, 1=lastfm */
-    int scrob_inline_row;   /* -1 when not inline-editing a custom scrobbler row */
-    int scrob_inline_field; /* 0=name, 1=url */
-    p6_text_input scrob_inline_input;
-    gishur_box last_scrob_inline_box;
+
     mzt_hist_hit *hist_hits;
     int hist_hit_count;
     int hist_hit_cap;
@@ -1459,6 +1501,10 @@ struct mzt_ui {
     mzt_ext_nav_entry *ext_nav_stack;
     int ext_nav_count;
     int ext_nav_cap;
+    mzt_ext_history *ext_histories;
+    mzt_ext_history *ext_history;
+    bool ext_visit_pending;
+    bool ext_visit_restoring;
     mzt_ext_hit *ext_hits;
     int ext_hit_count;
     int ext_hit_cap;
@@ -1778,8 +1824,44 @@ void mzt_ui_set_notice_ex(mzt_ui *ui, const char *msg, bool is_error, bool is_wa
 void mzt_ui_persist_workspace_runtime(mzt_ui *ui);
 void mzt_ui_sync_cursor(mzt_ui *ui, int cursor_kind);
 void mzt_refresh_files_entries(mzt_ui *ui);
+void mzt_files_restore_selection(mzt_ui *ui);
 void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc);
 const char *mzt_demo_playlist_name(int index);
+
+enum {
+    MZT_OVERLAY_COMPACT_MENU = 1001,
+    MZT_OVERLAY_MENU,
+    MZT_OVERLAY_EXTENSIONS,
+    MZT_OVERLAY_EXT_ACCOUNT,
+    MZT_OVERLAY_EXT_DEST,
+    MZT_OVERLAY_GROUP_BY,
+    MZT_OVERLAY_ALBUM_SORT,
+    MZT_OVERLAY_TRACK_COLUMNS,
+    MZT_OVERLAY_VOLUME,
+    MZT_OVERLAY_HEART,
+    MZT_OVERLAY_FILES_ROOT,
+    MZT_OVERLAY_DETAILS,
+    MZT_OVERLAY_QUEUE_DIFF,
+    MZT_OVERLAY_HISTORY_DEST,
+    MZT_OVERLAY_CONTEXT,
+    MZT_OVERLAY_DIALOG_COMBO,
+    MZT_OVERLAY_SETTINGS_COMBO,
+    MZT_OVERLAY_EXT_MANAGER_MENU,
+    MZT_OVERLAY_MODAL_BASE = 1100,
+    MZT_OVERLAY_DIALOG_BASE = 1200,
+    MZT_OVERLAY_SHEET_BASE = 1400,
+};
+uint64_t mzt_sync_overlays(mzt_ui *ui, SDL_Window *win);
+void mzt_overlay_remember_focus(mzt_ui *ui);
+
+static inline double *mzt_table_scroll_ref(mzt_ui *ui) {
+    switch (ui->view) {
+    case MZT_VIEW_QUEUE: return &ui->queue_scroll_y;
+    case MZT_VIEW_SEARCH: return &ui->search_scroll_y;
+    case MZT_VIEW_FILES: return &ui->files_scroll_y;
+    default: return &ui->library_scroll_y;
+    }
+}
 
 /* Unified overlay hover guard: returns true while any menu, popover, dropdown, sheet, or modal is open. */
 static inline bool mzt_has_any_overlay(const mzt_ui *ui) {
@@ -1822,6 +1904,7 @@ const char *mzt_files_dir_mem_lookup(const mzt_ui *ui, const char *dir);
 void mzt_pl_sb_sel_clear(mzt_ui *ui);
 bool mzt_pl_sb_sel_contains(const mzt_ui *ui, int row);
 void mzt_pl_sb_sel_click(mzt_ui *ui, int row, bool shift, bool ctrl);
+int mzt_ui_active_history_subtab(const mzt_ui *ui);
 mzt_history_pane *mzt_ui_active_history_pane(mzt_ui *ui);
 void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms);
 bool mzt_ui_handle_history_selection_key(mzt_ui *ui, mzt_ipc *ipc, SDL_Keycode key, SDL_Keymod mod);
@@ -1957,10 +2040,14 @@ bool mzt_ext_item_is_playable_collection(const mzt_ext_item *it);
 bool mzt_ext_item_is_track_like(const mzt_ext_item *it);
 void mzt_ext_format_media_uri(const char *ext_id, const char *delivering_key, char *out, size_t cap);
 void mzt_ext_format_art_key(const char *ext_id, const char *art_ref, int size_px, char out[384]);
+void mzt_ext_visit_destination(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
+                               const char *extension, int dest_index, const char *dest, bool resume);
+void mzt_ext_visit_search(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, const char *query);
+void mzt_ext_visit_detail(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, const mzt_ext_item *item);
+void mzt_ext_visit_step(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, bool forward);
+void mzt_ext_visit_crumb(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, int crumb);
 void mzt_ext_nav_clear(mzt_ui *ui);
 bool mzt_ext_nav_push(mzt_ui *ui, const mzt_ext_nav_entry *entry);
-bool mzt_ext_nav_pop(mzt_ui *ui, mzt_ext_nav_entry *out_top);
-void mzt_ext_nav_truncate(mzt_ui *ui, int new_count);
 bool mzt_ext_sec_is_collapsed(const mzt_ui *ui, int sec_idx);
 void mzt_ext_sec_toggle_collapsed(mzt_ui *ui, int sec_idx);
 double mzt_ext_sec_get_scroll_x(const mzt_ui *ui, int sec_idx);

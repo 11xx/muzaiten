@@ -257,11 +257,23 @@ track for the clicked or focused occurrence, respectively.
   - Extension catalogue grid covers (`72–240 px`) and list rows (`18–64 px`)
 - **Context menus:** right-clicking tracks, albums, artists, playlists, queue rows, file explorer items, extension items, empty view areas, and the player bar opens context-appropriate action menus.
 
+In Music Explorer, double-click a track in the expanded album drawer to play
+that recording. The drawer highlights the active recording by its identity.
+
+In Files, use the mouse Back and Forward buttons or Alt+Left and Alt+Right to
+revisit directories with their selection and scroll position. Left, Backspace,
+and the Up button open the parent directory and record a visit in the history.
+
 ## Extensions, YouTube Music, and Extensions Manager
 
 `muzaiten-umber` provides full parity with the Qt desktop for optional provider extensions (including YouTube Music):
 
 - **Lazy activation and uncapped catalogue browsing:** enabled extensions with catalogue capability start on demand when opened, queuing initial browse/search queries until the helper finishes startup. The Extensions workspace renders all advertised destinations, full vertical scrolling, uncapped dynamic sections/cards/rows/actions, cursor pagination, unlimited detail breadcrumb navigation, account switching, and full item context menus.
+- **Browse history:** Back and Forward buttons, mouse Back and Forward, and
+  Alt+Left and Alt+Right revisit destinations, searches, and detail pages. Each
+  extension retains its own visit position and scroll offsets. Choose
+  `Resume <extension>` from the navigation dropdown to return to its last visit
+  when multiple extensions are available.
 - For Track Info and Queue, the runtime resolves typed artist and release references against the owning extension's declared service items and current catalogue connection. A link opens its detail page in Extensions. Queue offers `Start Extension Radio` for eligible extension tracks and reports whether the extension returned a playable queue.
 - **Extensions Manager (`Ctrl+Shift+A` or `Extensions > Manage Extensions...`):** manages extension enable/disable, updates, local archive installs, and auto-update toggles; drives guided browser and credential sign-in flows; manages connections and secret storage backends (OS keyring, local encrypted passphrase vault create/unlock/lock, and session memory); and scrubs sensitive credential buffers immediately when closing or switching flows.
 
@@ -273,9 +285,13 @@ track for the clicked or focused occurrence, respectively.
   before paging through the results. Use `Refresh` to retry a failed history
   load. Use Shift to select a range or Ctrl to toggle individual listens.
   `Scrobble selected` queues the selection for enabled destinations in the
-  current filter. `Forget track's listening behavior...` requires a single
+  current filter. The workspace and modal keep their own tabs, filters, and
+  selections. `Forget track's listening behavior...` requires a single
   loaded listen with a track path and opens a confirmation.
 - **Desktop dialog suite:** modal sheets and dialogs cover Preferences and Settings (workspace layout, visual theme, audio output and playback options, library roots and scanning, artwork resolution and cache budget, radio tuning), Keybindings (`Settings > Keybindings...`, editing `[navigation]`, `[queue]`, `[library]` including `focus-order`, and `[explorer]` presets and overrides saved to `keybindings.dsl`, plus read-only reference tabs for Search and Playlists), Extensions Manager (sign-in and credential vault), Track Details/Properties, Track Information Panel configuration, Listening History Statistics, Review Queue/Playlist Diff, Customize Tabs, Add to Playlist, real text-input prompts (`New Playlist`, `Rename Playlist`, `Save Queue As`), and About.
+
+Open sheets, dialogs, and popovers capture pointer and keyboard input. Escape
+closes the frontmost overlay and returns focus to the control that opened it.
 
 ### Keyboard shortcuts
 
@@ -293,7 +309,7 @@ Per-scope keybindings are stored in `keybindings.dsl` (`[navigation]`, `[queue]`
 | Files (`vim`, `dired`, `dired_hjkl`) | Preset-driven navigation (`vim` supports `gg`/`G`, `h`/`l`/`j`/`k`, `Space` play, `q` enqueue, `p` play next, `a` playlist, `b` start dir, `~` home; `?` toggles the bottom hint bar) |
 | Search | `Ctrl+F` toggle Fuzzy matching, `Ctrl+S` toggle Semantic search, `Tab`/`Ctrl+Space` toggle row mark |
 | `Ctrl+,` / `Ctrl+Shift+A` / `Ctrl+Shift+T` | Open Settings / Extensions Manager / toggle Light and Dark theme |
-| `Esc` / `Ctrl+Q` | Close active popup, menu, search bar, or modal; clean quit (stops an auto-spawned runtime) |
+| `Esc` / `Ctrl+Q` | Close the frontmost overlay or search bar with Esc. Use Ctrl+Q from the workspace to quit and stop an auto-spawned runtime |
 | `F12` / `F9` / `Ctrl+B` | Toggle Umber Studio / Spatial Pins / OKLCH layout boxes (when built with `MUZAITEN_UMBER_DEV_TOOLS=ON`) |
 
 ## Umber Studio, Inspector, and Spatial Pins

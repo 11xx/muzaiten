@@ -4,6 +4,10 @@
 
 ### Added
 
+- Umber Extensions and Files support Back and Forward with mouse buttons or
+  Alt+Left and Alt+Right. Each extension keeps its catalogue visits. Files
+  restores the directory, selection, and scroll position for each visit.
+
 - The Umber Library sidebar queue supports independent multi-selection,
   drag-to-reorder with edge scrolling, keyboard navigation and removal,
   and track Properties.
@@ -16,6 +20,11 @@
 
 ### Reliability
 
+- Umber confines mouse and keyboard input to the active overlay and restores
+  the initiating focus when it closes. History keeps independent destination
+  filters, selections, and scroll positions in its workspace and modal.
+- The Music Explorer album drawer plays and highlights tracks by their
+  recording identity, including tracks with the same title.
 - Umber loads listening history when its workspace or popover opens. Destination
   filters apply across all pages, and history actions use selected listens.
   Extensions Manager refreshes secret storage status when extensions change.

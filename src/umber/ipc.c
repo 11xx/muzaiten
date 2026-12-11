@@ -145,6 +145,7 @@ typedef struct queued_reader_req {
 
 struct mzt_ipc {
     int64_t history_list_serial;
+    int64_t files_list_serial;
     int64_t history_stats_serial;
     int64_t scrobblers_serial;
     int fd;
@@ -5239,7 +5240,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     if ((pr.kind == REQ_EXT_CAT_BROWSE || pr.kind == REQ_EXT_CAT_DETAIL || pr.kind == REQ_EXT_CAT_CLOSE) &&
         strcmp(pr.aux_key, s->ext_route_id) != 0) return true;
 
-    if ((pr.kind == REQ_HISTORY_LIST && pr.aux_id != c->history_list_serial) ||
+    if ((pr.kind == REQ_FILES_LIST && pr.aux_id != c->files_list_serial) ||
+        (pr.kind == REQ_HISTORY_LIST && pr.aux_id != c->history_list_serial) ||
         (pr.kind == REQ_HISTORY_STATS && pr.aux_id != c->history_stats_serial) ||
         (pr.kind == REQ_SCROBBLERS_STATUS && pr.aux_id != c->scrobblers_serial)) return true;
 
@@ -5656,8 +5658,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         }
         if (cid[0] != '\0') copy_str(s->ext_connection_id, sizeof(s->ext_connection_id), cid);
         if (rid[0] != '\0') {
-            if (pr.kind == REQ_EXT_TRACK_LINK && s->ext_route_open &&
-                strcmp(s->ext_route_id, rid) != 0) {
+            if (s->ext_route_open && strcmp(s->ext_route_id, rid) != 0) {
                 char quoted[96], close_cmd[200];
                 if (mzt_json_quote(s->ext_route_id, quoted, sizeof(quoted)) > 0U) {
                     snprintf(close_cmd, sizeof(close_cmd),
@@ -8331,7 +8332,11 @@ bool mzt_ipc_fetch_files_list(mzt_ipc *c, const char *mode, const char *director
              "{\"command\":\"files-list\",\"args\":{\"mode\":%s,\"directory\":%s,"
              "\"offset\":%d,\"limit\":%d}}",
              qm, qd, offset, limit);
-    return send_json_line(c, buf, REQ_FILES_LIST, offset, limit);
+    int64_t serial = c->files_list_serial + 1;
+    if (!send_json_line_full(c, buf, REQ_FILES_LIST, offset, limit, serial, NULL, NULL)) return false;
+    c->files_list_serial = serial;
+    c->st.files_loaded = false;
+    return true;
 }
 
 static bool send_history_read(mzt_ipc *c, const char *line, req_kind kind, int offset, int limit,

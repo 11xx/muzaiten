@@ -749,11 +749,17 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
 static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const char *conn_id,
                          mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || id <= MZT_DLG_NONE || id >= MZT_DLG_COUNT) return;
-    mzt_close_all_popups(ui);
-    if (ui->active_sheet != MZT_SHEET_NONE) {
-        mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win);
+    mzt_overlay_remember_focus(ui);
+    bool from_history_modal = id == MZT_DLG_SCROBBLE_CREDS && ui->active_modal == MZT_MODAL_SCROBBLING;
+    if (from_history_modal) {
+        ui->hist_dest_popover_open = false;
+    } else {
+        mzt_close_all_popups(ui);
+        if (ui->active_sheet != MZT_SHEET_NONE) {
+            mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win);
+        }
+        mzt_blur_all_text_inputs(ui);
     }
-    mzt_blur_all_text_inputs(ui);
     mzt_dialogs_scrub_secret(ui);
     mzt_dialogs_blur_inputs(ui);
 
@@ -987,7 +993,7 @@ p6_text_input *mzt_dialogs_active_text_input(mzt_ui *ui, uint32_t *out_style_id,
 }
 
 bool mzt_dialogs_has_password_focus(const mzt_ui *ui) {
-    if (ui == NULL || ui->dlg.active != MZT_DLG_SCROBBLE_CREDS) return false;
+    if (ui == NULL || ui->dlg.active != MZT_DLG_SCROBBLE_CREDS || ui->dlg.combo.open) return false;
     return ui->dlg.scrob_token_pw.focused;
 }
 

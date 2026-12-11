@@ -982,12 +982,13 @@ static bool smoke_history_hydration(mzt_renderer *rnd, int width, int height) {
         !smoke_click_history(ui, ipc, MZT_HHIT_BTN_FORGET, -1) ||
         ui->active_modal != MZT_MODAL_SCROBBLING || smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
 
-    step = "workspace entry uses the same filter and initial reads";
+    step = "workspace entry retains its own filter and initial reads";
     send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
     mzt_ui_set_view(ui, MZT_VIEW_HISTORY);
     mzt_ui_sync_history(ui, ipc, mzt_now_ms());
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
-    if (smoke_history_query(wire, 0, "alpha", "beta") == 0U ||
+    if (ui->history_modal.destination_count != 2 || ui->history_view.destination_count != 0 ||
+        smoke_history_query(wire, 0, "", NULL) == 0U ||
         smoke_command_id(wire, "history-stats") == 0U ||
         smoke_command_id(wire, "scrobblers-status") == 0U) goto done;
 
@@ -1829,9 +1830,376 @@ static bool smoke_wheel_surfaces(mzt_renderer *rnd, mzt_ipc *ipc) {
     } else {
         ok = false;
     }
+    mzt_close_all_popups(ui);
+    mzt_ui_set_view(ui, MZT_VIEW_FILES);
+    mzt_ctx_menu_begin(ui, 100.0f, 100.0f);
+    ui->files_root_dropdown_open = true;
+    ui->popup_files_root_rect = rect;
+    ui->files_root_scroll_y = 0.0;
+    ui->files_root_max_scroll = 600.0;
+    ui->last_list_max_scroll = 600.0;
+    ui->files_scroll_y = 37.0;
+    ui->ctx_menu.rect = (mzt_popup_rect){100.0f, 100.0f, 120.0f, 100.0f, true};
+    mzt_popup_scroll *front = &ui->popup_scroll[MZT_POPUP_SCROLL_CONTEXT];
+    front->max = 600.0;
+    send_wheel_ev(ui, ipc, 30.0f, 30.0f, 0.0f, -1.0f);
+    bool blocks_backdrop = front->y == 0.0 && ui->files_root_scroll_y == 0.0 && !mzt_ui_is_animating(ui);
+    send_wheel_ev(ui, ipc, 120.0f, 120.0f, 0.0f, -1.0f);
+    bool front_scrolls = smoke_scroll_curve(ui, &front->y, mzt_now_ms(), 144.0) && ui->files_root_scroll_y == 0.0;
+    mzt_ctx_menu_close(ui);
+    send_wheel_ev(ui, ipc, 30.0f, 30.0f, 0.0f, -1.0f);
+    bool root_scrolls = smoke_scroll_curve(ui, &ui->files_root_scroll_y, mzt_now_ms(), 144.0);
+    if (!blocks_backdrop || !front_scrolls || !root_scrolls || ui->files_scroll_y != 37.0) {
+        fprintf(stderr, "smoke-layout: stacked wheel routing failed (backdrop=%d top=%d root=%d)\n",
+                blocks_backdrop, front_scrolls, root_scrolls);
+        ok = false;
+    }
     SDL_SetModState(previous_mod);
     mzt_ui_destroy(ui);
-    if (ok) printf("smoke-layout: wheel surfaces 6/6, 144 px glide, clamps, precision and reduced motion OK\n");
+    if (ok) printf("smoke-layout: wheel surfaces 7/7, 144 px glide, clamps, precision, reduced motion and stacked routing OK\n");
+    return ok;
+}
+
+static bool smoke_overlay_containment(mzt_renderer *rnd, int width, int height) {
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    const char *step = "fixture";
+    umber_frame frame;
+    if (ui == NULL || ipc == NULL) goto done;
+    mzt_ipc_load_demo_fixture(ipc);
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_ui_set_demo_mode(ui, true);
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+    mzt_sel_set_range(ui, 1, 3);
+    (void)ush_selection_click(ui->rs_queue_sel, 2U, (size_t)st->queue_total, USH_MOD_NONE);
+    ui->queue_scroll_y = 21.0;
+    ui->library_scroll_y = 37.0;
+    ui->rs_queue_scroll_y = 11.0;
+    int current = st->current_index;
+    int total = st->queue_total;
+    bool playing = st->is_playing;
+    uint32_t repeat = ui->repeat_select.selected_index;
+
+    const mzt_modal_kind modals[] = {MZT_MODAL_ABOUT, MZT_MODAL_ART_RES, MZT_MODAL_ADD_TO_PLAYLIST,
+        MZT_MODAL_QUEUE_DIFF, MZT_MODAL_HISTORY_STATS, MZT_MODAL_CUSTOMIZE_TABS, MZT_MODAL_EXT_CUSTOMIZE_TABS,
+        MZT_MODAL_EXT_CUSTOMIZE_SHELVES, MZT_MODAL_SCROBBLING, MZT_MODAL_TEXT_PROMPT, MZT_MODAL_SKIN_PICKER};
+    for (size_t i = 0; i < sizeof(modals) / sizeof(modals[0]) + 5U; ++i) {
+        step = "overlay keyboard, pointer, scroll and hover";
+        mzt_close_all_popups(ui);
+        if (i < sizeof(modals) / sizeof(modals[0])) ui->active_modal = modals[i];
+        else switch (i - sizeof(modals) / sizeof(modals[0])) {
+        case 0: mzt_dialogs_open(ui, MZT_DLG_COLUMN_OPTIONS, ipc, NULL); break;
+        case 1: mzt_ui_set_sheet(ui, MZT_SHEET_SETTINGS, NULL); break;
+        case 2: mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, NULL); break;
+        case 3: ui->group_by_dropdown_open = true; break;
+        case 4: mzt_ctx_menu_begin(ui, 12.0f, 40.0f); break;
+        default: break;
+        }
+        if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+        float x = ui->last_list_viewport_h > 0.0f ? ui->list_sb.last_vp.x + ui->list_sb.last_vp.w - 3.0f : 5.0f;
+        float y = ui->list_sb.last_vp.y + 10.0f;
+        send_mouse_move_ev(ui, ipc, x, y, SDL_BUTTON_LMASK);
+        send_wheel_ev(ui, ipc, x, y, 0.0f, -1.0f);
+        (void)mzt_ui_handle_wheel(ui, x, y, -1.0f, true, true, ipc);
+        send_key_ev(ui, ipc, SDLK_SPACE, SDL_KMOD_NONE);
+        send_key_ev(ui, ipc, SDLK_DELETE, SDL_KMOD_NONE);
+        send_key_ev(ui, ipc, SDLK_DOWN, SDL_KMOD_NONE);
+        send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_ALT);
+        send_key_ev(ui, ipc, SDLK_R, SDL_KMOD_NONE);
+        send_key_ev(ui, ipc, SDLK_2, SDL_KMOD_NONE);
+        send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_RIGHT, x, y, 1U);
+        send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_RIGHT, x, y, 1U);
+        send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, 2.0f, y, 1U);
+        send_mouse_move_ev(ui, ipc, x, y + 100.0f, SDL_BUTTON_LMASK);
+        send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, x, y + 100.0f, 1U);
+        if (ui->view != MZT_VIEW_QUEUE || ui->selected_row != 3 || ui->focused_row != 3 ||
+            ui->selected_row_count != 3 || ui->queue_scroll_y != 21.0 || ui->library_scroll_y != 37.0 ||
+            ui->rs_queue_scroll_y != 11.0 || !ush_selection_contains(ui->rs_queue_sel, 2U) ||
+            ui->list_sb.dragging || ui->list_sb.hovered || ui->row_drag_armed ||
+            st->queue_total != total || st->current_index != current || st->is_playing != playing ||
+            ui->repeat_select.selected_index != repeat) {
+            fprintf(stderr, "overlay %zu: view=%d selected=%d focus=%d count=%d scroll=%.1f/%.1f/%.1f "
+                            "sidebar=%zu drag=%d hover=%d armed=%d track=%d total=%d playing=%d repeat=%u\n",
+                    i, ui->view, ui->selected_row, ui->focused_row, ui->selected_row_count,
+                    ui->queue_scroll_y, ui->library_scroll_y, ui->rs_queue_scroll_y,
+                    ush_selection_count(ui->rs_queue_sel), ui->list_sb.dragging, ui->list_sb.hovered,
+                    ui->row_drag_armed, st->current_index, st->queue_total, st->is_playing,
+                    ui->repeat_select.selected_index);
+            goto done;
+        }
+        mzt_ui_set_sheet(ui, MZT_SHEET_NONE, NULL);
+        mzt_close_all_popups(ui);
+        (void)mzt_sync_overlays(ui, NULL);
+    }
+
+    step = "focus restoration through nested Escape";
+    mzt_ui_set_view(ui, MZT_VIEW_SEARCH);
+    (void)p6_text_input_set_text(&ui->search_input, "retained query");
+    p6_text_input_set_focused(&ui->search_input, true, 1U);
+    send_key_ev(ui, ipc, SDLK_COMMA, SDL_KMOD_CTRL);
+    if (ui->active_sheet != MZT_SHEET_SETTINGS || mzt_active_text_input(ui, NULL, NULL) != NULL) goto done;
+    p6_select_set_expanded(&ui->repeat_select, true);
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (ui->active_sheet != MZT_SHEET_SETTINGS || ui->repeat_select.expanded) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (mzt_active_text_input(ui, NULL, NULL) != &ui->search_input ||
+        strcmp(p6_text_input_text(&ui->search_input), "retained query") != 0 ||
+        ush_overlay_stack_count(ui->overlays) != 0U) goto done;
+    mzt_dialogs_open(ui, MZT_DLG_COLUMN_OPTIONS, ipc, NULL);
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (ui->dlg.active != MZT_DLG_NONE ||
+        mzt_active_text_input(ui, NULL, NULL) != &ui->search_input) goto done;
+    ok = true;
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: overlay containment failed (%s)\n", step);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
+static bool smoke_browse_history(mzt_renderer *rnd, int width, int height) {
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    const char *step = "extension fixture";
+    umber_frame frame;
+    if (ui == NULL || ipc == NULL) goto done;
+    mzt_ipc_load_demo_fixture(ipc);
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_ui_set_demo_mode(ui, true);
+    mzt_ext_visit_destination(ui, ipc, st, "extension-a", 2, "explore", false);
+    ui->ext_scroll_y = 48.0;
+    mzt_ext_visit_search(ui, ipc, st, "acoustic jazz");
+    ui->ext_scroll_y = 95.0;
+    mzt_ext_item detail = {.key = "album-a", .service = "fixture", .item_type = "album", .kind = "release"};
+    mzt_ext_visit_detail(ui, ipc, st, &detail);
+    ui->ext_scroll_y = 123.0;
+
+    step = "return to each extension and navigate a single visit";
+    mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
+    mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+    mzt_ext_visit_destination(ui, ipc, st, "extension-b", 0, "home", true);
+    ui->ext_scroll_y = 66.0;
+    mzt_ext_visit_destination(ui, ipc, st, "extension-a", 0, "home", true);
+    if (ui->ext_scroll_y != 123.0 || ui->ext_subtab != 2 || ui->ext_nav_count != 1 ||
+        strcmp(ui->ext_nav_stack[0].key, "album-a") != 0) goto done;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_X1, 0.0f, 0.0f, 1U);
+    send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_X1, 0.0f, 0.0f, 1U);
+    if (ui->ext_scroll_y != 95.0 || ui->ext_nav_count != 0 ||
+        strcmp(ui->ext_active_dest, "explore") != 0 ||
+        strcmp(p6_text_input_text(&ui->ext_search_input), "acoustic jazz") != 0) goto done;
+    send_key_ev(ui, ipc, SDLK_LEFT, SDL_KMOD_ALT);
+    if (ui->ext_scroll_y != 48.0 || p6_text_input_text(&ui->ext_search_input)[0] != '\0') goto done;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_X2, 0.0f, 0.0f, 1U);
+    send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_X2, 0.0f, 0.0f, 1U);
+    if (ui->ext_scroll_y != 95.0 || ui->ext_nav_count != 0) goto done;
+    send_key_ev(ui, ipc, SDLK_RIGHT, SDL_KMOD_ALT);
+    if (ui->ext_scroll_y != 123.0 || ui->ext_nav_count != 1) goto done;
+    mzt_ext_visit_destination(ui, ipc, st, "extension-b", 0, "home", true);
+    if (ui->ext_scroll_y != 66.0 || p6_text_input_text(&ui->ext_search_input)[0] != '\0') goto done;
+
+    step = "Files directory and selected paths restored";
+    mzt_ui_set_view(ui, MZT_VIEW_FILES);
+    mzt_keybinds_init_defaults(&ui->kb);
+    cat_copy(ui->files_current_path, sizeof(ui->files_current_path), "Library/music");
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || ui->files_entry_count < 2) goto done;
+    char directory[PATH_MAX];
+    cat_copy(directory, sizeof(directory), ui->files_entries[1].full_path);
+    mzt_sel_set_range(ui, 0, 1);
+    ui->files_scroll_y = 27.0;
+    send_key_ev(ui, ipc, SDLK_RIGHT, SDL_KMOD_NONE);
+    if (strcmp(ui->files_current_path, directory) != 0 || ui->files_entry_count == 0) goto done;
+    mzt_sel_set_single(ui, 0);
+    ui->files_scroll_y = 9.0;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_X1, 0.0f, 0.0f, 1U);
+    send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_X1, 0.0f, 0.0f, 1U);
+    if (strcmp(ui->files_current_path, "Library/music") != 0 ||
+        ui->files_scroll_y != 27.0 || ui->focused_row != 1 ||
+        !mzt_sel_contains(ui, 0) || !mzt_sel_contains(ui, 1)) goto done;
+    send_key_ev(ui, ipc, SDLK_RIGHT, SDL_KMOD_ALT);
+    if (strcmp(ui->files_current_path, directory) != 0 ||
+        ui->files_scroll_y != 9.0 || ui->selected_row != 0) goto done;
+
+    step = "Files Up records a visit instead of stepping Back";
+    send_key_ev(ui, ipc, SDLK_BACKSPACE, SDL_KMOD_NONE);
+    if (strcmp(ui->files_current_path, "Library/music") != 0 || ui->files_history_count != 3U ||
+        ui->files_history_cursor != 2U) goto done;
+    send_key_ev(ui, ipc, SDLK_LEFT, SDL_KMOD_ALT);
+    if (strcmp(ui->files_current_path, directory) != 0 || ui->files_scroll_y != 9.0) goto done;
+    ok = true;
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: browse history failed (%s)\n", step);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
+static bool smoke_live_browse_history(mzt_renderer *rnd) {
+    int pair[2] = {-1, -1};
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    const char *step = "handshake";
+    char wire[8192];
+    if (ui == NULL || ipc == NULL || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0 ||
+        !mzt_ipc_attach_smoke_socket(ipc, pair[0])) goto done;
+    pair[0] = -1;
+    int peer = pair[1];
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    if (!smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"subscribed\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"tracks\":[]}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true}")) goto done;
+
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    const char *open = "extension-catalogue-open";
+    const char *browse = "extension-catalogue-browse";
+    const char *search = "extension-catalogue-search";
+    const char *detail_cmd = "extension-catalogue-detail";
+    const char *page = "\"ok\":true,\"serial\":1,\"items\":[]";
+    const char *detail = "\"ok\":true,\"serial\":2,\"items\":[],\"item\":{\"key\":\"recording\",\"title\":\"Recording\"}";
+    const char *opened_a = "\"ok\":true,\"route_id\":\"a-first\",\"extension_id\":\"a\",\"destination\":\"liked\"";
+    const char *opened_b = "\"ok\":true,\"route_id\":\"b\",\"extension_id\":\"b\",\"destination\":\"home\"";
+    const char *reopened_a = "\"ok\":true,\"route_id\":\"a-restored\",\"extension_id\":\"a\",\"destination\":\"liked\"";
+    mzt_ext_item item = {.key = "recording", .title = "Recording", .item_type = "album", .kind = "release"};
+
+    step = "hydrate browse, search, and detail on one route";
+    mzt_ext_visit_destination(ui, ipc, st, "a", 1, "liked", false);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, open), opened_a)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, browse), page)) goto done;
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    mzt_ext_visit_search(ui, ipc, st, "needle");
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, search), page)) goto done;
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    ui->ext_scroll_y = 71.0;
+    mzt_ext_visit_detail(ui, ipc, st, &item);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, detail_cmd), detail)) goto done;
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    ui->ext_scroll_y = 109.0;
+
+    step = "resume detail after switching routes";
+    mzt_ext_visit_destination(ui, ipc, st, "b", 0, "home", true);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, open), opened_b)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, browse), page)) goto done;
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    mzt_ext_visit_destination(ui, ipc, st, "a", 0, "home", true);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, open), reopened_a)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, browse), page)) goto done;
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    mzt_json *request = smoke_find_command(wire, detail_cmd);
+    const mzt_json *args = mzt_json_get(request, "args");
+    bool matched_detail = strcmp(mzt_json_str(mzt_json_get(args, "route_id"), ""), "a-restored") == 0 &&
+                          strcmp(mzt_json_str(mzt_json_get(args, "key"), ""), "recording") == 0;
+    mzt_json_free(request);
+    if (!matched_detail || !smoke_reply(peer, ipc, smoke_command_id(wire, detail_cmd), detail)) goto done;
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    if (ui->ext_scroll_y != 109.0 || !st->ext_in_detail || strcmp(ui->ext_active_dest, "liked") != 0) goto done;
+
+    step = "Back replays the underlying search";
+    send_key_ev(ui, ipc, SDLK_LEFT, SDL_KMOD_ALT);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, search), page)) goto done;
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    if (st->ext_in_detail || ui->ext_scroll_y != 71.0 || strcmp(st->ext_search_active_query, "needle") != 0) goto done;
+
+    step = "Files ignores a reply for an older directory";
+    if (!mzt_ipc_fetch_files_list(ipc, "library", "/older", 0, 500)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t older = smoke_command_id(wire, "files-list");
+    if (!mzt_ipc_fetch_files_list(ipc, "library", "/current", 0, 500)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t current = smoke_command_id(wire, "files-list");
+    ok = smoke_reply(peer, ipc, current, "\"ok\":true,\"directory\":\"/current\",\"directories\":[],\"tracks\":[]") &&
+         smoke_reply(peer, ipc, older, "\"ok\":true,\"directory\":\"/older\",\"directories\":[],\"tracks\":[]") &&
+         st->files_loaded && strcmp(st->files_directory, "/current") == 0;
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: live browse replay failed (%s)\n", step);
+    if (pair[0] >= 0) close(pair[0]);
+    if (pair[1] >= 0) close(pair[1]);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
+static bool smoke_drawer_track_identity(mzt_renderer *rnd, int width, int height) {
+    int pair[2] = {-1, -1};
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    mzt_ipc_state *snapshot = calloc(1U, sizeof(*snapshot));
+    bool ok = false;
+    const char *step = "fixture";
+    if (ui == NULL || ipc == NULL || snapshot == NULL ||
+        socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0 ||
+        !mzt_ipc_attach_smoke_socket(ipc, pair[0])) goto done;
+    pair[0] = -1;
+    (void)smoke_peer_drain(pair[1], ipc, NULL, 0);
+    if (!smoke_peer_send_and_poll(pair[1], ipc, "{\"ok\":true,\"protocol_version\":2}")) goto done;
+
+    mzt_lib_album album = {.title = "Kind of Blue", .album_artist = "Artist", .track_count = 2};
+    mzt_track tracks[] = {
+        {.title = "Same title", .artist = "Artist", .album = "Kind of Blue", .path = "/music/active.flac"},
+        {.title = "Same title", .artist = "Artist", .album = "Kind of Blue", .path = "/music/other.flac"},
+    };
+    mzt_track unrelated = {.index = 0, .occurrence_id = "wrong-row", .path = "/music/unrelated.flac"};
+    snapshot->conn = MZT_CONN_CONNECTED;
+    snapshot->protocol_version = 2;
+    snapshot->is_playing = true;
+    snapshot->current_index = 0;
+    cat_copy(snapshot->current_title, sizeof(snapshot->current_title), tracks[0].title);
+    cat_copy(snapshot->current_path, sizeof(snapshot->current_path), tracks[0].path);
+    snapshot->queue_items = &unrelated;
+    snapshot->queue_count = 1U;
+    snapshot->queue_total = 1;
+    snapshot->lib_albums = &album;
+    snapshot->lib_album_count = 1U;
+    snapshot->lib_tracks = tracks;
+    snapshot->lib_track_count = sizeof(tracks) / sizeof(tracks[0]);
+    mzt_ui_set_submode(ui, "explorer");
+
+    step = "only the matching path highlights";
+    umber_frame frame;
+    if (!mzt_ui_build_frame(ui, width, height, snapshot, rnd, &frame) || ui->vis_drawer_row_count != 2) goto done;
+    int other = strcmp(ui->vis_drawer_rows[0].path, tracks[1].path) == 0 ? 0 : 1;
+    uint32_t highlighted = 0U;
+    for (uint32_t i = 0; i < frame.count; ++i) {
+        const umber_command *cmd = &frame.commands[i];
+        if (cmd->element >= ID_EXPLORER_ROW_BASE && cmd->element < ID_EXPLORER_ROW_BASE + 2U &&
+            cmd->kind == UMBER_FILL && cmd->colour == ui->theme->row_playing) {
+            if (highlighted != 0U) goto done;
+            highlighted = cmd->element;
+        }
+    }
+    if (highlighted != ID_EXPLORER_ROW_BASE + (uint32_t)(1 - other)) goto done;
+
+    step = "double-click sends the clicked path";
+    gishur_rect box = ui->vis_drawer_rows[other].hit_rect;
+    ui->vis_drawer_rows[other].global_index = 0;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, box.x + 10.0f, box.y + box.height * 0.5f, 2U);
+    char wire[8192];
+    (void)smoke_peer_drain(pair[1], ipc, wire, sizeof(wire));
+    mzt_json *request = smoke_find_command(wire, "play-file");
+    ok = strcmp(mzt_json_str(mzt_json_get(mzt_json_get(request, "args"), "path"), ""), tracks[1].path) == 0 &&
+         smoke_command_id(wire, "queue-jump") == 0U;
+    mzt_json_free(request);
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: Explorer drawer identity failed (%s)\n", step);
+    if (pair[0] >= 0) close(pair[0]);
+    if (pair[1] >= 0) close(pair[1]);
+    free(snapshot);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
     return ok;
 }
 
@@ -2397,7 +2765,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     }
     if (!mzt_ui_execute_menu_action(ui, MZT_ACT_QUEUE_SHOW, ipc, NULL) || ui->view != MZT_VIEW_QUEUE ||
         !mzt_ui_execute_menu_action(ui, MZT_ACT_HIST_SCROBBLERS, ipc, NULL) ||
-        ui->active_modal != MZT_MODAL_SCROBBLING || ui->history_subtab != 1 || ui->view != MZT_VIEW_QUEUE) {
+        ui->active_modal != MZT_MODAL_SCROBBLING || ui->history_modal_subtab != 1 || ui->view != MZT_VIEW_QUEUE) {
         fprintf(stderr, "smoke-layout: menu view navigation actions misaligned\n");
         return false;
     }
@@ -3969,19 +4337,19 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     mzt_ctx_menu_close(ui);
                 }
 
-                /* Detail nav stack push/pop + Back navigation */
-                mzt_ext_nav_entry n1, n2;
-                memset(&n1, 0, sizeof(n1));
-                memset(&n2, 0, sizeof(n2));
-                n1.is_detail = true;
-                cat_copy(n1.title, sizeof(n1.title), "Artist One");
-                cat_copy(n1.key, sizeof(n1.key), "art_1");
-                cat_copy(n1.kind, sizeof(n1.kind), "artist");
-                n2.is_detail = true;
-                cat_copy(n2.title, sizeof(n2.title), "Album One");
-                cat_copy(n2.key, sizeof(n2.key), "alb_1");
-                cat_copy(n2.kind, sizeof(n2.kind), "album");
-                bool nav_ok = mzt_ext_nav_push(ui, &n1) && mzt_ext_nav_push(ui, &n2) && ui->ext_nav_count == 2;
+                /* Detail breadcrumbs follow single-fire Back and Forward gestures. */
+                mzt_ext_item artist = {0}, album = {0};
+                cat_copy(artist.title, sizeof(artist.title), "Artist One");
+                cat_copy(artist.key, sizeof(artist.key), "art_1");
+                cat_copy(artist.kind, sizeof(artist.kind), "artist");
+                cat_copy(album.title, sizeof(album.title), "Album One");
+                cat_copy(album.key, sizeof(album.key), "alb_1");
+                cat_copy(album.kind, sizeof(album.kind), "album");
+                const mzt_ipc_state *demo = mzt_ipc_get_state(ipc);
+                mzt_ext_visit_destination(ui, ipc, demo, "crumb-smoke", 0, "home", false);
+                mzt_ext_visit_detail(ui, ipc, demo, &artist);
+                mzt_ext_visit_detail(ui, ipc, demo, &album);
+                bool nav_ok = ui->ext_nav_count == 2;
                 syn_u->ext_in_detail = true;
                 syn_u->ext_detail_root = items[0];
                 nav_ok = nav_ok && mzt_ui_build_frame(ui, width, height, syn_u, rnd, &uf);
@@ -3989,11 +4357,16 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 for (int hi = 0; hi < ui->ext_hit_count; ++hi) {
                     if (ui->ext_hits[hi].kind == MZT_EXT_HIT_BREADCRUMB) saw_bc = true;
                 }
+                send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_X1, 0, 0, 1U);
+                send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_X1, 0, 0, 1U);
+                bool popped_1 = ui->ext_nav_count == 1;
                 send_key_ev(ui, ipc, SDLK_LEFT, SDL_KMOD_ALT);
-                bool popped_1 = (ui->ext_nav_count == 1);
-                send_key_ev(ui, ipc, SDLK_LEFT, SDL_KMOD_ALT);
-                bool popped_0 = (ui->ext_nav_count == 0);
-                nav_ok = nav_ok && saw_bc && popped_1 && popped_0;
+                bool popped_0 = ui->ext_nav_count == 0;
+                send_key_ev(ui, ipc, SDLK_RIGHT, SDL_KMOD_ALT);
+                bool forward = ui->ext_nav_count == 1 && strcmp(ui->ext_nav_stack[0].key, "art_1") == 0;
+                nav_ok = nav_ok && saw_bc && popped_1 && popped_0 && forward;
+                ui->ext_history = NULL;
+                mzt_ext_nav_clear(ui);
 
                 uncapped_ok = build1 && all_7_dests && has_vp && has_scroll_range && scrolled_ok && ctx_ok && nav_ok;
             }
@@ -6559,7 +6932,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
                     (void)mzt_ui_execute_menu_action(ui, MZT_ACT_HIST_SCROBBLERS, c_ipc, NULL);
                     bool modal_ok = (ui->active_modal == MZT_MODAL_SCROBBLING && ui->view == MZT_VIEW_LIBRARY &&
-                                     ui->history_subtab == 1);
+                                     ui->history_modal_subtab == 1);
                     (void)mzt_ui_build_frame(ui, width, height, syn_h, rnd, &uf);
                     bool scrob_lbl_ok = smoke_frame_has_text(&uf, 0U, "Add server...") &&
                                         smoke_frame_has_text(&uf, 0U, "Last.fm API settings...");
@@ -6569,7 +6942,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                         if (ui->hist_hits[hi].kind == MZT_HHIT_SCROB_NAME && ui->hist_hits[hi].index == 1) {
                             gishur_box r = ui->hist_hits[hi].rect;
                             send_mouse_btn_ev(ui, c_ipc, true, SDL_BUTTON_LEFT, r.x + 8.0f, r.y + 8.0f, 1U);
-                            inline_ok = (ui->scrob_inline_row == 1 && ui->scrob_inline_field == 0 && ui->scrob_inline_input.focused);
+                            inline_ok = (ui->history_modal.inline_row == 1 && ui->history_modal.inline_field == 0 && ui->history_modal.inline_input.focused);
                             mzt_ui_cancel_scrob_inline(ui, NULL);
                             break;
                         }
@@ -6578,7 +6951,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     mzt_hist_dest_clear(ui);
                     mzt_hist_dest_toggle(ui, "listenbrainz");
                     mzt_hist_dest_toggle(ui, "custom_maloja");
-                    bool mdest_ok = ui->hist_dest_filter_active &&
+                    bool mdest_ok = ui->history_modal.destination_count == 2 &&
                                     mzt_hist_dest_is_selected(ui, "listenbrainz") &&
                                     mzt_hist_dest_is_selected(ui, "custom_maloja");
                     mzt_hist_dest_clear(ui);
@@ -7624,6 +7997,9 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_sidebar_queue(rnd, width, height)) return false;
     if (!smoke_track_entity_links(ui, rnd, width, height)) return false;
     if (!smoke_history_hydration(rnd, width, height)) return false;
+    if (!smoke_overlay_containment(rnd, width, height)) return false;
+    if (!smoke_browse_history(rnd, width, height) || !smoke_live_browse_history(rnd)) return false;
+    if (!smoke_drawer_track_identity(rnd, width, height)) return false;
 
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
            "\"themes_verified\":[\"system\",\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
@@ -7648,6 +8024,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"slice_c_qt_head_parity_ok\":true,"
            "\"track_entity_links_ok\":true,\"track_detail_owners_ok\":true,\"live_sidebar_track_info_ok\":true,\"initial_library_tracks_ok\":true,"
            "\"history_hydration_and_vault_sync_ok\":true,"
+           "\"overlay_containment_ok\":true,\"browse_history_ok\":true,\"drawer_track_identity_ok\":true,"
            "\"r4_pins_5_to_9_ok\":true,"
            "\"r4_pins_1_to_4_10_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",

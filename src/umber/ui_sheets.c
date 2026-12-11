@@ -752,8 +752,9 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         const char *stitle = is_settings ? "Settings & Layout" : "Extensions";
         mzt_emit_text(ui, ID_SH_TITLE, &b, stitle, STYLE_HEADING, th->text_primary, false, false, 0U);
     }
+    bool sheet_hover = active_sel == NULL && !ui->ext_mgr_manage_open && !ui->ext_mgr_storage_open;
     if (mzt_find_box(&sgf, ID_SH_CLOSE, &b)) {
-        mzt_emit_kv_button(ui, ID_SH_CLOSE, &b, "Close", false, false, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+        mzt_emit_kv_button(ui, ID_SH_CLOSE, &b, "Close", false, false, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
     }
     if (mzt_find_box(&sgf, ID_SH_SUBTITLE, &b)) {
         const char *ssub = is_settings
@@ -785,7 +786,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             }
             if (mzt_find_box(&sgf, num_specs[ni].dec_id, &b)) {
                 mzt_emit_kv_button(ui, (uint32_t)num_specs[ni].dec_id, &b, "-", false, false,
-                                   mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+                                   sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
             }
             if (mzt_find_box(&sgf, num_specs[ni].fld_id, &b)) {
                 uint32_t bd = th->btn_border;
@@ -803,7 +804,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             }
             if (mzt_find_box(&sgf, num_specs[ni].inc_id, &b)) {
                 mzt_emit_kv_button(ui, (uint32_t)num_specs[ni].inc_id, &b, "+", false, false,
-                                   mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+                                   sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
             }
             if (num->clamp_note_len > 0U && mzt_find_box(&sgf, num_specs[ni].note_id, &b)) {
                 uint32_t bg = num->parse_error ? th->err_bg : th->info_bg;
@@ -885,21 +886,21 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             }
             if (mzt_find_box(&sgf, ID_SH_THEME_SYSTEM, &b)) {
                 mzt_emit_kv_button(ui, ID_SH_THEME_SYSTEM, &b, "System", false,
-                                   cfg->theme == MZT_THEME_SYSTEM, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+                                   cfg->theme == MZT_THEME_SYSTEM, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
             }
             if (mzt_find_box(&sgf, ID_SH_THEME_LIGHT, &b)) {
                 mzt_emit_kv_button(ui, ID_SH_THEME_LIGHT, &b, "Light", false,
-                                   cfg->theme == MZT_THEME_LIGHT, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+                                   cfg->theme == MZT_THEME_LIGHT, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
             }
             if (mzt_find_box(&sgf, ID_SH_THEME_DARK, &b)) {
                 mzt_emit_kv_button(ui, ID_SH_THEME_DARK, &b, "Dark", false,
-                                   cfg->theme == MZT_THEME_DARK, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+                                   cfg->theme == MZT_THEME_DARK, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
             }
             if (mzt_find_box(&sgf, ID_SH_SKIN_BTN, &b)) {
                 const char *sn = (cfg->skin_name[0] != '\0' && strcasecmp(cfg->skin_name, "classic") != 0)
                     ? cfg->skin_name : "Classic";
                 mzt_emit_kv_button(ui, ID_SH_SKIN_BTN, &b, mzt_arena_printf(ui, "Skin: %s...", sn),
-                                   false, false, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+                                   false, false, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
             }
 
             const struct {
@@ -915,7 +916,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                 if (mzt_find_box(&sgf, pbtns[p].id, &b)) {
                     mzt_emit_kv_button(ui, (uint32_t)pbtns[p].id, &b, pbtns[p].lbl,
                                        false, cfg->preset == pbtns[p].pr,
-                                       mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+                                       sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
                 }
             }
 
@@ -934,33 +935,33 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             for (int ti = 0; ti < 6; ++ti) {
                 if (mzt_find_box(&sgf, ltogs[ti].id, &b)) {
                     mzt_emit_adwaita_checkbox_row(ui, (uint32_t)ltogs[ti].id, &b, ltogs[ti].lbl, ltogs[ti].val,
-                                                  mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+                                                  sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
                 }
             }
 
             if (mzt_find_box(&sgf, ID_SH_COL_ALBUM_BTN, &b)) {
                 mzt_emit_kv_button(ui, ID_SH_COL_ALBUM_BTN, &b, cfg->col_album ? "Album Col: On" : "Album Col: Off",
-                                   false, cfg->col_album, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+                                   false, cfg->col_album, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
             }
             if (mzt_find_box(&sgf, ID_SH_COL_RATING_BTN, &b)) {
                 mzt_emit_kv_button(ui, ID_SH_COL_RATING_BTN, &b, cfg->col_rating ? "Rating Col: On" : "Rating Col: Off",
-                                   false, cfg->col_rating, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+                                   false, cfg->col_rating, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
             }
             if (mzt_find_box(&sgf, ID_SH_TAB_LEFT_BTN, &b)) {
                 mzt_emit_kv_button(ui, ID_SH_TAB_LEFT_BTN, &b, "< Move Tab Left",
-                                   false, false, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+                                   false, false, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
             }
             if (mzt_find_box(&sgf, ID_SH_TAB_RIGHT_BTN, &b)) {
                 mzt_emit_kv_button(ui, ID_SH_TAB_RIGHT_BTN, &b, "Move Tab Right >",
-                                   false, false, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+                                   false, false, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
             }
             if (mzt_find_box(&sgf, ID_SH_BTN_RESET_LAYOUT, &b)) {
                 mzt_emit_kv_button(ui, ID_SH_BTN_RESET_LAYOUT, &b, "Reset Classic",
-                                   false, false, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+                                   false, false, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
             }
             if (mzt_find_box(&sgf, ID_SH_BTN_SAVE_LAYOUT, &b)) {
                 mzt_emit_kv_button(ui, ID_SH_BTN_SAVE_LAYOUT, &b, "Save Layout",
-                                   true, false, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+                                   true, false, sheet_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
             }
         }
 
