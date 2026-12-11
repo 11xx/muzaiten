@@ -376,6 +376,7 @@ else()
 
     add_library(muzaiten_vendored_ush_host STATIC
         "${_ush_dir}/src/host/ush_host.c"
+        "${_ush_dir}/src/host/ush_desktop.c"
         "${_ush_dir}/src/host/ush_render_thread.c"
         "${_ush_dir}/src/host/ush_events.c"
         "${_ush_dir}/src/host/ush_see_through.c"
