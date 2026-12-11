@@ -152,6 +152,7 @@ private:
 
     LibraryReader *ensureLibraryReader();
     Search::SearchWorker *ensureSearchWorker();
+    void refreshSearchRanking();
     ArtworkCache *ensureArtworkCache();
 
     QString searchIndexStateName() const;

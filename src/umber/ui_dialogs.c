@@ -74,6 +74,12 @@ enum {
     DACT_RADIO_ADVENTUROUS,
     DACT_RADIO_RESET,
     DACT_RADIO_SAVE,
+    DACT_RADIO_UNDO,
+    DACT_RADIO_REDO,
+    DACT_LIBRARY_SHUFFLE_DEC,
+    DACT_LIBRARY_SHUFFLE_INC,
+    DACT_RADIO_SHUFFLE_DEC,
+    DACT_RADIO_SHUFFLE_INC,
     DACT_RADIO_START,
     DACT_RADIO_REFRESH,
     DACT_RADIO_STOP,
@@ -89,10 +95,15 @@ enum {
 
     /* 8. Ranking Settings */
     DACT_RANK_SELECT,
-    DACT_RANK_DEC,
-    DACT_RANK_INC,
+    DACT_RANK_TOGGLE,
+    DACT_RANK_MOVE,
+    DACT_RANK_REMOVE,
+    DACT_RANK_ADD,
+    DACT_RANK_KIND,
+    DACT_RANK_EXCLUDE_SCOPE,
+    DACT_RANK_EXCLUDE_ADD,
+    DACT_RANK_EXCLUDE_REMOVE,
     DACT_RANK_APPLY,
-    DACT_RANK_RESET,
 
     /* 9. Genre Curation */
     DACT_GENRE_TAB,
@@ -107,6 +118,7 @@ enum {
     DACT_ANALYSIS_START,
     DACT_ANALYSIS_FORCE,
     DACT_ANALYSIS_CANCEL,
+    DACT_ANALYSIS_POWER,
 
     /* 11. Semantic Search */
     DACT_SEMANTIC_RUN,
@@ -234,6 +246,8 @@ enum {
     DCOMBO_TI_SEP,
     DCOMBO_TI_META_WHEN_BASE = 40,
     DCOMBO_TASTE_SEED = 50,
+    DCOMBO_RANK_KIND,
+    DCOMBO_ANALYSIS_POWER,
     DCOMBO_RADIO_PROFILE,
     DCOMBO_RADIO_ANCHOR,
     DCOMBO_CKPT_POINT,
@@ -263,12 +277,45 @@ static const char *const STOP_COND_MODES[6] = {
 };
 static const char *const ANCHOR_MODES[4] = {"seed", "artist", "taste", "queue"};
 static const char *const ANCHOR_LABELS[4] = {"Seed Track", "Artist", "Taste Profile", "Queue Context"};
-static const char *const SCROB_KINDS[3] = {"listenbrainz", "maloja", "custom"};
-static const char *const SCROB_KIND_LABELS[3] = {"ListenBrainz", "Maloja", "Custom / Koito"};
-static const char *const SCROB_KIND_DEFAULTS[3] = {
+static const struct { const char *key; const char *label; } RANK_KINDS[] = {
+    {"relevance", "Relevance"},
+    {"audioQuality", "Audio quality"},
+    {"preferredDirectory", "Preferred directory"},
+    {"libraryOrder", "Library order"},
+};
+static const char *const ANALYSIS_POWERS[] = {"Background", "Balanced", "Turbo"};
+
+enum { SCROB_TOKEN = 99, SCROB_API_SECRET, SCROB_VAULT_PASS };
+
+static bool dlg_scrobble_is_lastfm(const mzt_dialog_state *d) {
+    return d->scrob_edit_mode
+        ? strcasecmp(d->scrob_edit_id, "lastfm") == 0 || strcasecmp(d->scrob_edit_id, "last.fm") == 0
+        : d->scrob_kind_idx == 3;
+}
+
+static p6_password_field *dlg_password_field(mzt_dialog_state *d, int slot) {
+    switch (slot) {
+    case SCROB_TOKEN: return &d->scrob_token_pw;
+    case SCROB_API_SECRET: return &d->scrob_api_secret_pw;
+    case SCROB_VAULT_PASS: return &d->scrob_vault_pass_pw;
+    default: return NULL;
+    }
+}
+
+static int dlg_password_focused(const mzt_dialog_state *d) {
+    if (d->scrob_token_pw.focused) return SCROB_TOKEN;
+    if (d->scrob_api_secret_pw.focused) return SCROB_API_SECRET;
+    if (d->scrob_vault_pass_pw.focused) return SCROB_VAULT_PASS;
+    return -1;
+}
+
+static const char *const SCROB_KINDS[4] = {"listenbrainz", "maloja", "custom", "lastfm"};
+static const char *const SCROB_KIND_LABELS[4] = {"ListenBrainz", "Maloja", "Custom / Koito", "Last.fm"};
+static const char *const SCROB_KIND_DEFAULTS[4] = {
     "https://api.listenbrainz.org/1",
     "https://maloja.local/apis/mlj_1",
     "https://koito.local/apis/listenbrainz/1",
+    "",
 };
 static const char *const SCROB_STORAGE_LABELS[3] = {
     "System keyring", "Passphrase vault", "Session memory"
@@ -525,16 +572,22 @@ void mzt_dialogs_init(mzt_ui *ui) {
     (void)p6_password_init(&d->scrob_token_pw, ID_DLG_ITEM_BASE + 900U,
                            "API Token / Secret", 18U,
                            d->scrob_token_buf, sizeof(d->scrob_token_buf));
+    (void)p6_password_init(&d->scrob_api_secret_pw, ID_DLG_ITEM_BASE + 901U,
+                           "API secret", 10U, d->scrob_api_secret_buf, sizeof(d->scrob_api_secret_buf));
+    (void)p6_password_init(&d->scrob_vault_pass_pw, ID_DLG_ITEM_BASE + 902U,
+                           "Vault passphrase", 16U, d->scrob_vault_pass_buf, sizeof(d->scrob_vault_pass_buf));
     dlg_populate_default_keybindings(d);
 }
 
 void mzt_dialogs_scrub_secret(mzt_ui *ui) {
     if (ui == NULL) return;
     mzt_dialog_state *d = &ui->dlg;
-    p6_password_clear(&d->scrob_token_pw);
-    p6_password_set_reveal(&d->scrob_token_pw, false);
-    p6_password_set_focused(&d->scrob_token_pw, false);
-    p6_secure_zero(d->scrob_token_buf, sizeof(d->scrob_token_buf));
+    for (int slot = SCROB_TOKEN; slot <= SCROB_VAULT_PASS; ++slot) {
+        p6_password_field *pw = dlg_password_field(d, slot);
+        p6_password_clear(pw);
+        p6_password_set_reveal(pw, false);
+        p6_password_set_focused(pw, false);
+    }
     d->scrob_token_reveal = false;
     if (ui->text_arena_has_revealed_secret) {
         p6_secure_zero(ui->text_arena, sizeof(ui->text_arena));
@@ -545,10 +598,15 @@ void mzt_dialogs_scrub_secret(mzt_ui *ui) {
 
 bool mzt_dialogs_secret_is_zeroed(const mzt_ui *ui) {
     if (ui == NULL) return true;
-    for (size_t i = 0U; i < sizeof(ui->dlg.scrob_token_buf); ++i) {
-        if (ui->dlg.scrob_token_buf[i] != '\0') return false;
+    const char *buffers[] = {ui->dlg.scrob_token_buf, ui->dlg.scrob_api_secret_buf,
+                             ui->dlg.scrob_vault_pass_buf};
+    for (size_t j = 0; j < sizeof(buffers) / sizeof(buffers[0]); ++j) {
+        for (size_t i = 0; i < sizeof(ui->dlg.scrob_token_buf); ++i) {
+            if (buffers[j][i] != '\0') return false;
+        }
     }
-    return ui->dlg.scrob_token_pw.byte_len == 0U;
+    return ui->dlg.scrob_token_pw.byte_len == 0U && ui->dlg.scrob_api_secret_pw.byte_len == 0U &&
+           ui->dlg.scrob_vault_pass_pw.byte_len == 0U;
 }
 
 void mzt_dialogs_destroy(mzt_ui *ui) {
@@ -556,16 +614,15 @@ void mzt_dialogs_destroy(mzt_ui *ui) {
     mzt_smooth_deinit(&ui->dlg.smooth);
     mzt_smooth_deinit(&ui->dlg.combo.smooth);
     mzt_dialogs_scrub_secret(ui);
-    p6_password_deinit(&ui->dlg.scrob_token_pw);
+    for (int slot = SCROB_TOKEN; slot <= SCROB_VAULT_PASS; ++slot) {
+        p6_password_deinit(dlg_password_field(&ui->dlg, slot));
+    }
     for (int i = 0; i < 3; ++i) p6_text_input_destroy(&ui->dlg.inputs[i]);
     free(ui->dlg.hits);
     ui->dlg.hits = NULL;
     ui->dlg.hit_count = 0;
     ui->dlg.hit_cap = 0;
-    free(ui->dlg.ranking_draft);
-    ui->dlg.ranking_draft = NULL;
-    ui->dlg.ranking_draft_count = 0U;
-    ui->dlg.ranking_draft_cap = 0U;
+    mzt_search_ranking_clear(&ui->dlg.ranking_draft);
     free(ui->dlg.keybinds);
     ui->dlg.keybinds = NULL;
     ui->dlg.keybind_count = 0U;
@@ -577,15 +634,18 @@ void mzt_dialogs_blur_inputs(mzt_ui *ui) {
     for (int i = 0; i < 3; ++i) {
         p6_text_input_set_focused(&ui->dlg.inputs[i], false, 0ULL);
     }
-    p6_password_set_focused(&ui->dlg.scrob_token_pw, false);
+    for (int slot = SCROB_TOKEN; slot <= SCROB_VAULT_PASS; ++slot) {
+        p6_password_set_focused(dlg_password_field(&ui->dlg, slot), false);
+    }
 }
 
 static void dlg_focus_input(mzt_ui *ui, int idx, SDL_Window *win) {
     mzt_dialogs_blur_inputs(ui);
     if (idx >= 0 && idx < 3) {
         p6_text_input_set_focused(&ui->dlg.inputs[idx], true, (uint64_t)dlg_now_ms());
-    } else if (idx == 99) {
-        p6_password_set_focused(&ui->dlg.scrob_token_pw, true);
+    } else {
+        p6_password_field *pw = dlg_password_field(&ui->dlg, idx);
+        if (pw != NULL) p6_password_set_focused(pw, true);
     }
     mzt_sync_text_input_mode(ui, win);
 }
@@ -599,7 +659,7 @@ const char *mzt_dialog_title(mzt_dialog_id id) {
     case MZT_DLG_ARTWORK_CACHE:      return "Artwork Cache";
     case MZT_DLG_RADIO_CUSTOM:       return "Radio Customization";
     case MZT_DLG_TASTE_PROFILE:      return "Taste Profile";
-    case MZT_DLG_RANKING:            return "Ranking Settings";
+    case MZT_DLG_RANKING:            return "Search Ranking";
     case MZT_DLG_GENRE_CURATION:     return "Genre Curation";
     case MZT_DLG_AUDIO_ANALYSIS:     return "Audio Analysis";
     case MZT_DLG_SEMANTIC_SEARCH:    return "Semantic Search";
@@ -746,18 +806,20 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
         }
         d->radio_adventurous = st->radio_cfg.adventurous;
     }
-    if (d->active == MZT_DLG_RANKING && st->ranking_loaded && !d->ranking_draft_dirty) {
-        if (st->ranking_weight_count > d->ranking_draft_cap) {
-            size_t ncap = st->ranking_weight_count < 16U ? 16U : st->ranking_weight_count;
-            double *nd = (double *)realloc(d->ranking_draft, ncap * sizeof(*nd));
-            if (nd != NULL) {
-                d->ranking_draft = nd;
-                d->ranking_draft_cap = ncap;
-            }
+    if (d->active == MZT_DLG_RADIO_CUSTOM && !d->shuffle_draft_dirty) {
+        d->library_shuffle_percent = st->library_shuffle_percent;
+        d->radio_shuffle_percent = st->radio_shuffle_percent;
+    }
+    if (d->active == MZT_DLG_RANKING && st->ranking_loaded) {
+        if (d->ranking_save_pending && !st->ranking_saving) {
+            d->ranking_save_pending = false;
+            if (st->ranking_rev != d->ranking_draft_rev) d->ranking_draft_dirty = false;
         }
-        d->ranking_draft_count = 0U;
-        for (size_t i = 0U; i < st->ranking_weight_count && i < d->ranking_draft_cap; ++i) {
-            d->ranking_draft[d->ranking_draft_count++] = st->ranking_weights[i].value;
+        if (!d->ranking_draft_dirty && (!d->ranking_draft_loaded || st->ranking_rev != d->ranking_draft_rev) &&
+            mzt_search_ranking_copy(&d->ranking_draft, &st->ranking)) {
+            d->ranking_draft_loaded = true;
+            d->ranking_draft_rev = st->ranking_rev;
+            d->rank_selected_idx = -1;
         }
     }
     if (d->active == MZT_DLG_CHECKPOINT_RESTORE && st->checkpoints_loaded &&
@@ -799,6 +861,12 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->art_budget_dirty = false;
     d->radio_draft_dirty = false;
     d->ranking_draft_dirty = false;
+    d->ranking_draft_loaded = false;
+    d->ranking_save_pending = false;
+    d->rank_add_kind = 0;
+    d->rank_exclude_any = false;
+    d->analysis_power = 0;
+    d->shuffle_draft_dirty = false;
     d->src_add_open = false;
     d->src_selected_idx = 0;
     d->genre_add_open = false;
@@ -807,7 +875,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->kb_selected_action = 0;
     d->kb_find_key_mode = false;
     d->sem_selected_idx = 0;
-    d->rank_selected_idx = 0;
+    d->rank_selected_idx = -1;
     d->ckpt_selected_idx = 0;
     mzt_smooth_cancel(&d->smooth);
     dlg_hits_clear(d);
@@ -843,8 +911,9 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         }
         break;
     case MZT_DLG_TASTE_PROFILE:
+        d->taste_selected_seed[0] = '\0';
+        d->taste_radio_rev = st != NULL ? st->radio_push_rev : 0U;
         d->taste_tab = 0;
-        d->taste_seed_idx = 0;
         if (ipc != NULL) (void)mzt_ipc_taste_profile_status(ipc);
         break;
     case MZT_DLG_RANKING:
@@ -852,10 +921,11 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         break;
     case MZT_DLG_GENRE_CURATION:
         d->genre_tab = 0;
-        d->selected_genre_idx = 0;
+        d->selected_genre_idx = -1;
         if (ipc != NULL) (void)mzt_ipc_genre_curation_status(ipc);
         break;
     case MZT_DLG_AUDIO_ANALYSIS:
+        d->analysis_seen_rev = st != NULL ? st->analysis_push_rev : 0U;
         if (ipc != NULL) (void)mzt_ipc_analysis_status(ipc);
         break;
     case MZT_DLG_SEMANTIC_SEARCH:
@@ -975,10 +1045,12 @@ void mzt_dialogs_open_scrobble_creds(mzt_ui *ui, const mzt_scrobbler_dest *edit_
             }
         }
         (void)p6_text_input_set_text(&d->inputs[0], edit_dest->name);
-        (void)p6_text_input_set_text(&d->inputs[1],
-                                     edit_dest->endpoint[0] ? edit_dest->endpoint : edit_dest->api_root);
+        if (!dlg_scrobble_is_lastfm(d)) {
+            (void)p6_text_input_set_text(&d->inputs[1],
+                                         edit_dest->endpoint[0] ? edit_dest->endpoint : edit_dest->api_root);
+        }
         (void)p6_text_input_set_text(&d->inputs[2], edit_dest->username);
-        dlg_focus_input(ui, 99, win);
+        dlg_focus_input(ui, dlg_scrobble_is_lastfm(d) ? 1 : SCROB_TOKEN, win);
     }
 }
 
@@ -1015,7 +1087,7 @@ p6_text_input *mzt_dialogs_active_text_input(mzt_ui *ui, uint32_t *out_style_id,
 
 bool mzt_dialogs_has_password_focus(const mzt_ui *ui) {
     if (ui == NULL || ui->dlg.active != MZT_DLG_SCROBBLE_CREDS || ui->dlg.combo.open) return false;
-    return ui->dlg.scrob_token_pw.focused;
+    return dlg_password_focused(&ui->dlg) >= 0;
 }
 
 /* ==================== Shared Drawing Primitives Inside Dialogs ==================== */
@@ -1121,21 +1193,22 @@ static void dlg_emit_input_field(mzt_ui *ui, uint32_t elem, const gishur_box *b,
 }
 
 static void dlg_emit_password_field(mzt_ui *ui, uint32_t elem, const gishur_box *b,
-                                    const char *placeholder, uint16_t clip) {
+                                    const char *placeholder, int slot, uint16_t clip) {
     const mzt_theme *th = ui->theme;
     mzt_dialog_state *d = &ui->dlg;
-    bool foc = d->scrob_token_pw.focused;
+    p6_password_field *pw = dlg_password_field(d, slot);
+    bool foc = pw->focused;
     mzt_emit_fill(ui, elem, b, 4.0f, th->input_bg, clip);
     mzt_emit_border(ui, elem, b, 4.0f, foc ? 1.5f : 1.0f,
                     foc ? th->accent : th->btn_border, clip);
     gishur_box tb = {b->x + 8.0f, b->y, b->width - 16.0f, b->height, gishur_attach_idx_invalid(), 0U};
-    if (d->scrob_token_pw.byte_len == 0U) {
+    if (pw->byte_len == 0U) {
         mzt_emit_text(ui, elem, &tb, placeholder, STYLE_SMALL, th->text_muted, false, false, clip);
-    } else if (d->scrob_token_pw.reveal) {
+    } else if (pw->reveal) {
         char tmp[sizeof(d->scrob_token_buf) + 1U];
-        size_t n = d->scrob_token_pw.byte_len;
-        if (n > sizeof(d->scrob_token_buf)) n = sizeof(d->scrob_token_buf);
-        memcpy(tmp, d->scrob_token_buf, n);
+        size_t n = pw->byte_len;
+        if (n > sizeof(tmp) - 1U) n = sizeof(tmp) - 1U;
+        memcpy(tmp, pw->backing_buf, n);
         tmp[n] = '\0';
         const char *arena_copy = mzt_arena_printf(ui, "%s", tmp);
         p6_secure_zero(tmp, sizeof(tmp));
@@ -1144,20 +1217,20 @@ static void dlg_emit_password_field(mzt_ui *ui, uint32_t elem, const gishur_box 
     } else {
         char masked[384];
         size_t mlen = 0U;
-        if (p6_password_format_masked(&d->scrob_token_pw, masked, sizeof(masked), &mlen) == P6_OK) {
+        if (p6_password_format_masked(pw, masked, sizeof(masked), &mlen) == P6_OK) {
             mzt_emit_text(ui, elem, &tb, masked, STYLE_BODY, th->text_primary, false, false, clip);
         }
     }
     if (foc) {
         float cx = tb.x + 2.0f;
-        if (d->scrob_token_pw.byte_len > 0U) {
-            uint32_t gcnt = p6_password_grapheme_count(&d->scrob_token_pw);
+        if (pw->byte_len > 0U) {
+            uint32_t gcnt = p6_password_grapheme_count(pw);
             cx += (float)gcnt * 7.2f;
             if (cx > tb.x + tb.width - 2.0f) cx = tb.x + tb.width - 2.0f;
         }
         mzt_emit_fill_xywh(ui, elem, cx, b->y + 5.0f, 1.5f, b->height - 10.0f, 0.0f, th->accent, clip);
     }
-    (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_PW_INPUT, b, DACT_NONE, 0, 0);
+    (void)dlg_hits_push_clipped(&ui->dlg, MZT_DHIT_PW_INPUT, b, DACT_NONE, slot, 0);
 }
 
 static void dlg_emit_wrapped_2lines(mzt_ui *ui, uint32_t elem, float x, float y, float w,
@@ -1359,9 +1432,9 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
     case MZT_DLG_SOURCE_DIRS:
         w = 780.0f; h = d->src_add_open ? 452.0f : 416.0f; break;
     case MZT_DLG_GENRE_CURATION:
-        w = 660.0f; h = 452.0f; break;
+        w = 940.0f; h = 452.0f; break;
     case MZT_DLG_SCROBBLE_CREDS:
-        w = 448.0f; h = d->scrob_edit_mode ? 340.0f : 368.0f; break;
+        w = 500.0f; h = 460.0f; break;
     case MZT_DLG_TRACK_PROPERTIES:
         w = 540.0f; h = 620.0f; break;
     case MZT_DLG_TRACK_INFO_CFG:
@@ -1369,9 +1442,9 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
     case MZT_DLG_TASTE_PROFILE:
         w = 468.0f; h = 320.0f; break;
     case MZT_DLG_RANKING:
-        w = 640.0f; h = 382.0f; break;
+        w = 700.0f; h = 482.0f; break;
     case MZT_DLG_RADIO_CUSTOM:
-        w = 548.0f; h = 398.0f; break;
+        w = 548.0f; h = 488.0f; break;
     case MZT_DLG_LINK_ROOTS:
         w = 700.0f; h = d->link_add_open ? 420.0f : 366.0f; break;
     case MZT_DLG_CHECKPOINT_RESTORE:
@@ -1383,7 +1456,7 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
     case MZT_DLG_SEMANTIC_SEARCH:
         w = 760.0f; h = 456.0f; break;
     case MZT_DLG_AUDIO_ANALYSIS:
-        w = 548.0f; h = 368.0f; break;
+        w = 548.0f; h = 432.0f; break;
     default:
         break;
     }
@@ -2046,27 +2119,34 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                                       !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &adv_chk), bclip);
         (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &adv_chk, DACT_RADIO_ADVENTUROUS, 0, 0);
 
-        y += gcard_h + 6.0f;
+        y += gcard_h + 10.0f;
+        dlg_emit_stepper_row(ui, elem++, bx, y, bw, "Library shuffle",
+                             mzt_arena_printf(ui, "%d%%", d->library_shuffle_percent), bclip,
+                             DACT_LIBRARY_SHUFFLE_DEC, DACT_LIBRARY_SHUFFLE_INC, 0);
+        y += 32.0f;
+        dlg_emit_stepper_row(ui, elem++, bx, y, bw, "Radio shuffle",
+                             mzt_arena_printf(ui, "%d%%", d->radio_shuffle_percent), bclip,
+                             DACT_RADIO_SHUFFLE_DEC, DACT_RADIO_SHUFFLE_INC, 0);
+        y += 32.0f;
         break;
     }
 
     case MZT_DLG_TASTE_PROFILE: {
         const mzt_taste_profile *tp = ipc != NULL ? &ipc->taste_profile : NULL;
-        float ih = 0.0f;
-        dlg_emit_wrapped_2lines(
-            ui, elem++, bx, y, bw,
-            "Select a library taste seed for radio bias. Stop radio deactivates the seed. Files stay local.",
-            STYLE_SMALL, th->text_secondary, 17.0f, bclip, &ih);
-        y += ih + 8.0f;
-
-        /* Seed combo dropdown + radio actions */
-        const char *seed_lbl = "Library aggregate profile";
-        if (tp != NULL && tp->top_artist_count > 0U && d->taste_seed_idx > 0 &&
-            (size_t)(d->taste_seed_idx - 1) < tp->top_artist_count) {
-            seed_lbl = tp->top_artists[d->taste_seed_idx - 1].name;
-        }
+        const char *seed = tp != NULL && tp->active_seed[0] ? tp->active_seed : "None";
+        dlg_emit_kv_row(ui, elem++, bx, y, bw, 124.0f, "Active taste seed", seed, bclip);
+        y += 24.0f;
         gishur_box scmb = {bx, y, bw, 26.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_combo(ui, elem++, &scmb, DCOMBO_TASTE_SEED, seed_lbl, true, bclip, DACT_TASTE_SEED_SEL, 0, true);
+        if (tp != NULL && tp->seed_count > 0U) {
+            dlg_emit_combo(ui, elem++, &scmb, DCOMBO_TASTE_SEED,
+                           d->taste_selected_seed[0] ? d->taste_selected_seed
+                               : mzt_arena_printf(ui, "Imported seeds (%zu)", tp->seed_count),
+                           true, bclip, DACT_TASTE_SEED_SEL, 0, true);
+        } else {
+            mzt_emit_text(ui, elem++, &scmb, tp != NULL && tp->loaded
+                          ? "No imported taste seeds" : "Loading taste profile...",
+                          STYLE_SMALL, th->text_secondary, false, false, bclip);
+        }
         y += 34.0f;
 
         float b_w = 104.0f;
@@ -2147,68 +2227,75 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
 
     case MZT_DLG_RANKING: {
-        gishur_box sh = {bx, y, bw, 18.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &sh, "Ranking criteria (top = highest priority)", STYLE_SMALL_BOLD, th->text_primary, false, false, bclip);
-        y += 22.0f;
-
-        float tbl_h = 200.0f;
-        gishur_box tbox = {bx, y, bw, tbl_h, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_fill(ui, elem, &tbox, 4.0f, th->surface_content, bclip);
-        mzt_emit_border(ui, elem++, &tbox, 4.0f, 1.0f, th->btn_border, bclip);
-        uint16_t tclip = mzt_push_clip_intersect(ui, &tbox, bclip);
-
-        float hdr_th = 24.0f;
-        float w_wt = 132.0f, w_bar = 140.0f;
-        float w_crit = bw - w_wt - w_bar;
-        mzt_emit_fill_xywh(ui, elem, bx, y, bw, hdr_th, 0.0f, th->table_header_bg, tclip);
-        mzt_emit_fill_xywh(ui, elem, bx, y + hdr_th - 1.0f, bw, 1.0f, 0.0f, th->hairline_dark, tclip);
-        gishur_box h0 = {bx + 8.0f, y, w_crit - 12.0f, hdr_th, gishur_attach_idx_invalid(), 0U};
-        gishur_box h1 = {bx + w_crit, y, w_bar, hdr_th, gishur_attach_idx_invalid(), 0U};
-        gishur_box h2 = {bx + w_crit + w_bar, y, w_wt, hdr_th, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem, &h0, "Criterion", STYLE_CAPTION, th->text_primary, false, false, tclip);
-        mzt_emit_text(ui, elem, &h1, "Relative weight", STYLE_CAPTION, th->text_primary, true, false, tclip);
-        mzt_emit_text(ui, elem++, &h2, "Value", STYLE_CAPTION, th->text_primary, true, false, tclip);
-
-        float ry = y + hdr_th;
-        if (ipc == NULL || ipc->ranking_weight_count == 0U) {
-            gishur_box emp = {bx + 10.0f, ry + 12.0f, bw - 20.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem++, &emp, "Loading ranking weights...", STYLE_SMALL, th->text_muted, false, false, tclip);
-        } else {
-            for (size_t i = 0U; i < ipc->ranking_weight_count; ++i) {
-                const mzt_ranking_weight *w = &ipc->ranking_weights[i];
-                double val = (i < d->ranking_draft_count) ? d->ranking_draft[i] : w->value;
-                double span = w->max_val - w->min_val;
-                double frac = span > 1e-6 ? (val - w->min_val) / span : 0.0;
-                if (frac < 0.0) frac = 0.0;
-                if (frac > 1.0) frac = 1.0;
-
-                float rh = 34.0f;
-                bool sel = (d->rank_selected_idx == (int)i);
-                gishur_box rb = {bx + 1.0f, ry, bw - 2.0f, rh, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_fill(ui, elem, &rb, 0.0f, sel ? th->row_selected : ((i % 2U == 1U) ? th->row_alt : th->surface_content), tclip);
-                mzt_emit_fill_xywh(ui, elem, bx, ry + rh - 1.0f, bw, 1.0f, 0.0f, th->border_subtle, tclip);
-                (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &rb, DACT_RANK_SELECT, (int)i, 0);
-
-                gishur_box lb = {bx + 10.0f, ry, w_crit - 16.0f, rh, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_text(ui, elem, &lb, w->label[0] ? w->label : w->key,
-                              sel ? STYLE_SMALL_BOLD : STYLE_SMALL, th->text_primary, false, false, tclip);
-
-                float bar_x = bx + w_crit + 10.0f;
-                float bar_w = w_bar - 20.0f;
-                mzt_emit_fill_xywh(ui, elem, bar_x, ry + 14.0f, bar_w, 6.0f, 3.0f, th->slider_trough, tclip);
-                mzt_emit_fill_xywh(ui, elem, bar_x, ry + 14.0f, bar_w * (float)frac, 6.0f, 3.0f, th->accent, tclip);
-
-                gishur_box sb = {bx + w_crit + w_bar + 6.0f, ry + 5.0f, w_wt - 12.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
-                dlg_emit_compact_stepper(ui, elem++, &sb, mzt_arena_printf(ui, "%.2f", val), true, tclip,
-                                         DACT_RANK_DEC, DACT_RANK_INC, (int)i, true);
-                ry += rh;
+        const mzt_search_ranking *cfg = &d->ranking_draft;
+        if (!d->ranking_draft_loaded) {
+            const gishur_box loading = {bx, y, bw, 26.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem++, &loading, "Loading search ranking...", STYLE_SMALL, th->text_muted, false, false, bclip);
+            break;
+        }
+        gishur_box rule_label = {bx, y, bw, 24.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, elem++, &rule_label, "Ranking criteria in priority order",
+                      STYLE_SMALL_BOLD, th->text_primary, false, false, bclip);
+        y += 26.0f;
+        for (size_t i = 0; i < cfg->rule_count; ++i) {
+            const mzt_rank_rule *rule = &cfg->rules[i];
+            const char *label = rule->kind;
+            for (size_t k = 0; k < sizeof(RANK_KINDS) / sizeof(RANK_KINDS[0]); ++k) {
+                if (strcmp(rule->kind, RANK_KINDS[k].key) == 0) label = RANK_KINDS[k].label;
+            }
+            if (strcmp(rule->kind, "musicField") == 0) {
+                label = mzt_arena_printf(ui, "Music field: %s (%s)", rule->field, rule->descending ? "descending" : "ascending");
+            }
+            const bool directory = strcmp(rule->kind, "preferredDirectory") == 0;
+            if (directory && rule->param[0] && d->rank_selected_idx != (int)i) {
+                label = mzt_arena_printf(ui, "%s: %s", label, rule->param);
+            }
+            gishur_box row = {bx, y, bw - 178.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_adwaita_checkbox_row(ui, elem++, &row, mzt_arena_ellipsize(ui, label, row.width - 34.0f, STYLE_SMALL),
+                                          rule->enabled, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &row), bclip);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &row, DACT_RANK_TOGGLE, (int)i, 0);
+            gishur_box edit = {bx + bw - 174.0f, y, 38.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+            gishur_box up = {bx + bw - 132.0f, y, 30.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+            gishur_box down = {bx + bw - 98.0f, y, 48.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+            gishur_box remove = {bx + bw - 46.0f, y, 46.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+            if (directory) dlg_emit_btn(ui, elem++, &edit, "Edit", false, false, bclip, DACT_RANK_SELECT, (int)i, 0, true);
+            dlg_emit_btn_ex(ui, elem++, &up, "Up", false, false, i > 0U, bclip, DACT_RANK_MOVE, (int)i, -1, true);
+            dlg_emit_btn_ex(ui, elem++, &down, "Down", false, false, i + 1U < cfg->rule_count, bclip, DACT_RANK_MOVE, (int)i, 1, true);
+            dlg_emit_btn(ui, elem++, &remove, "Remove", false, false, bclip, DACT_RANK_REMOVE, (int)i, 0, true);
+            y += 30.0f;
+            if (directory && d->rank_selected_idx == (int)i) {
+                gishur_box path = {bx + 22.0f, y, bw - 22.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+                dlg_emit_input_field(ui, elem++, &path, 0, "Preferred directory path", bclip);
+                y += 30.0f;
             }
         }
-        y += tbl_h + 12.0f;
-        gishur_box note = {bx, y, bw, 18.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &note, "Weights shape search and radio candidate scoring; changes take effect after clicking OK.",
-                      STYLE_CAPTION, th->text_secondary, false, false, bclip);
-        y += 22.0f;
+        gishur_box kind = {bx, y, bw - 100.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        gishur_box add = {bx + bw - 92.0f, y, 92.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        dlg_emit_combo(ui, elem++, &kind, DCOMBO_RANK_KIND, RANK_KINDS[d->rank_add_kind].label,
+                       true, bclip, DACT_RANK_KIND, 0, true);
+        dlg_emit_btn(ui, elem++, &add, "Add criterion", false, false, bclip, DACT_RANK_ADD, 0, 0, true);
+        y += 40.0f;
+        gishur_box ex_label = {bx, y, bw, 24.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, elem++, &ex_label, "Search exclusions", STYLE_SMALL_BOLD, th->text_primary, false, false, bclip);
+        y += 26.0f;
+        for (size_t i = 0; i < cfg->exclude_count; ++i) {
+            const mzt_rank_exclude *ex = &cfg->excludes[i];
+            gishur_box text = {bx, y, bw - 88.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+            gishur_box remove = {bx + bw - 80.0f, y, 80.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+            const char *label = mzt_arena_printf(ui, "%s: %s", ex->any_field ? "Any field" : "Path", ex->glob);
+            mzt_emit_text(ui, elem++, &text, mzt_arena_ellipsize(ui, label, text.width, STYLE_SMALL),
+                          STYLE_SMALL, th->text_primary, false, false, bclip);
+            dlg_emit_btn(ui, elem++, &remove, "Remove", false, false, bclip, DACT_RANK_EXCLUDE_REMOVE, (int)i, 0, true);
+            y += 30.0f;
+        }
+        gishur_box pattern = {bx, y, bw - 188.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        gishur_box scope = {bx + bw - 180.0f, y, 92.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        gishur_box add_ex = {bx + bw - 80.0f, y, 80.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        dlg_emit_input_field(ui, elem++, &pattern, 1, "Glob pattern", bclip);
+        dlg_emit_btn(ui, elem++, &scope, d->rank_exclude_any ? "Any field" : "Path", false, false,
+                     bclip, DACT_RANK_EXCLUDE_SCOPE, 0, 0, true);
+        dlg_emit_btn(ui, elem++, &add_ex, "Add exclusion", false, false, bclip, DACT_RANK_EXCLUDE_ADD, 0, 0, true);
+        y += 30.0f;
         break;
     }
 
@@ -2228,6 +2315,61 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             tx += tw + 3.0f;
         }
         y += 26.0f;
+
+        if (d->genre_tab == 2) {
+            allow_body_scroll = true;
+            y += 8.0f;
+            gishur_box filter = {bx, y, bw, 26.0f, gishur_attach_idx_invalid(), 0U};
+            dlg_emit_input_field(ui, elem++, &filter, 2, "Filter vocabulary...", bclip);
+            y += 34.0f;
+            static const char *const headings[] = {"Genre", "Canonical", "Status", "Tracks", "IDF", "Sample artists", "Flags"};
+            static const float fractions[] = {0.17f, 0.16f, 0.13f, 0.07f, 0.07f, 0.23f, 0.17f};
+            gishur_box header = {bx, y, bw, 24.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_fill(ui, elem, &header, 0.0f, th->table_header_bg, bclip);
+            float column_x = bx;
+            for (size_t c = 0; c < sizeof(headings) / sizeof(headings[0]); ++c) {
+                gishur_box cell = {column_x + 5.0f, y, bw * fractions[c] - 10.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, elem, &cell, headings[c], STYLE_CAPTION, th->text_primary, false, false, bclip);
+                column_x += bw * fractions[c];
+            }
+            elem++;
+            y += 24.0f;
+            const char *query = p6_text_input_text(&d->inputs[2]);
+            size_t shown = 0U;
+            for (size_t i = 0; ipc != NULL && i < ipc->genre_count; ++i) {
+                const mzt_genre_entry *ge = &ipc->genres[i];
+                if (query[0] && !dlg_str_contains_ci(ge->name, query) &&
+                    !dlg_str_contains_ci(ge->canonical, query) && !dlg_str_contains_ci(ge->status, query) &&
+                    !dlg_str_contains_ci(ge->sample_artists, query) && !dlg_str_contains_ci(ge->flags, query)) continue;
+                if (y + 26.0f >= by && y < by + bh) {
+                    bool selected = d->selected_genre_idx == (int)i;
+                    gishur_box row = {bx, y, bw, 26.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_fill(ui, elem, &row, 0.0f, selected ? th->row_selected :
+                                  ((shown % 2U) ? th->row_alt : th->surface_content), bclip);
+                    (void)dlg_hits_push_clipped(d, MZT_DHIT_ROW, &row, DACT_GENRE_SELECT, (int)i, 0);
+                    const char *values[] = {ge->name, ge->canonical, ge->status,
+                        mzt_arena_printf(ui, "%d", ge->track_count),
+                        mzt_arena_printf(ui, "%.3f", ge->idf), ge->sample_artists, ge->flags};
+                    column_x = bx;
+                    for (size_t c = 0; c < sizeof(values) / sizeof(values[0]); ++c) {
+                        gishur_box cell = {column_x + 5.0f, y, bw * fractions[c] - 10.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+                        mzt_emit_text(ui, elem, &cell, mzt_arena_ellipsize(ui, values[c], cell.width, STYLE_SMALL),
+                                      STYLE_SMALL, th->text_primary, false, false, bclip);
+                        column_x += bw * fractions[c];
+                    }
+                    elem++;
+                }
+                y += 26.0f;
+                shown++;
+            }
+            if (shown == 0U) {
+                gishur_box empty = {bx, y, bw, 30.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, elem++, &empty, query[0] ? "No matching genres" : "No genres found in library",
+                              STYLE_SMALL, th->text_muted, false, false, bclip);
+                y += 30.0f;
+            }
+            break;
+        }
 
         /* Tab body card */
         float card_h = (by + bh) - y;
@@ -2262,7 +2404,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         if (ipc != NULL) {
             for (size_t i = 0U; i < ipc->genre_count; ++i) {
                 const mzt_genre_entry *ge = &ipc->genres[i];
-                if (d->genre_tab == 0 && ge->canonical[0] == '\0') continue;
+                if (d->genre_tab == 0 && (ge->canonical[0] == '\0' || strcasecmp(ge->canonical, ge->name) == 0)) continue;
                 if (d->genre_tab == 1 && !ge->hidden) continue;
                 bool sel = (d->selected_genre_idx == (int)i);
                 float rh = 26.0f;
@@ -2314,40 +2456,39 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
 
     case MZT_DLG_AUDIO_ANALYSIS: {
-        allow_body_scroll = false;
         const mzt_analysis_status *as = ipc != NULL ? &ipc->analysis_status : NULL;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Provider",
-                        (as != NULL && as->provider[0]) ? as->provider : "features.sqlite", bclip); y += 22.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Present",
-                        (as != NULL && as->available) ? "Yes" : "No", bclip); y += 22.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Readable",
-                        (as != NULL && as->available) ? "Yes" : "No", bclip); y += 22.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Status",
-                        (as != NULL && as->message[0]) ? as->message : ((as != NULL && as->available) ? "Ready" : "Not configured"), bclip);
+        const bool loaded = as != NULL && as->loaded;
+        const char *status = !loaded ? "Loading..." : as->message[0] ? as->message : as->available ? "Ready" : "Unavailable";
+        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "Status", status, bclip); y += 22.0f;
+        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "Provider",
+                        loaded && as->provider[0] ? as->provider : "-", bclip); y += 22.0f;
+        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "Phase",
+                        loaded && as->phase[0] ? as->phase : (loaded && as->running ? "Running" : "Idle"), bclip); y += 22.0f;
+        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "Elapsed",
+                        loaded ? mzt_arena_printf(ui, "%.0f s", as->elapsed_secs) : "-", bclip); y += 22.0f;
+        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "Progress", loaded ?
+                        mzt_arena_printf(ui, "%d / %d tracks (%d pending, %d failed)",
+                                         as->analyzed, as->total, as->pending, as->failed) : "-", bclip); y += 24.0f;
+        float progress = loaded ? (float)fmin(fmax(as->progress, 0.0), 1.0) : 0.0f;
+        mzt_emit_fill_xywh(ui, elem, bx, y, bw, 8.0f, 4.0f, th->slider_trough, bclip);
+        mzt_emit_fill_xywh(ui, elem++, bx, y, bw * progress, 8.0f, 4.0f, th->accent, bclip);
+        y += 16.0f;
+        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "Embedding model",
+                        loaded && as->embedding_model[0] ? as->embedding_model : "-", bclip); y += 22.0f;
+        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "Embedded groups",
+                        loaded ? mzt_arena_printf(ui, "%d", as->embedded_groups) : "-", bclip); y += 22.0f;
+        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "DSP version", loaded ?
+                        mzt_arena_printf(ui, "%s (expected %s)", as->dsp_version[0] ? as->dsp_version : "-",
+                                         as->expected_dsp_version[0] ? as->expected_dsp_version : "-") : "-", bclip); y += 22.0f;
+        dlg_emit_kv_row(ui, elem++, bx, y, bw, 132.0f, "Index maintenance",
+                        !loaded ? "-" : as->index_maintenance_running ? "Running" : "Idle", bclip);
         y += 30.0f;
-
-        gishur_box hdr = {bx, y, bw, 18.0f, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_text(ui, elem++, &hdr, "Current analysis", STYLE_SMALL_BOLD, th->text_primary, false, false, bclip);
-        y += 22.0f;
-
-        float gcard_h = 138.0f;
-        gishur_box gc = {bx, y, bw, gcard_h, gishur_attach_idx_invalid(), 0U};
-        mzt_emit_fill(ui, elem, &gc, 5.0f, th->surface_content, bclip);
-        mzt_emit_border(ui, elem++, &gc, 5.0f, 1.0f, th->btn_border, bclip);
-
-        float gx = bx + 12.0f, gw = bw - 24.0f, gy = y + 10.0f;
-        dlg_emit_kv_row(ui, elem++, gx, gy, gw, 92.0f, "Running", (as != NULL && as->running) ? "Yes" : "No", bclip); gy += 21.0f;
-        dlg_emit_kv_row(ui, elem++, gx, gy, gw, 92.0f, "Phase",
-                        (as != NULL && as->running) ? "Generating audio features" : "Idle", bclip); gy += 21.0f;
-        dlg_emit_kv_row(ui, elem++, gx, gy, gw, 92.0f, "Progress",
-                        mzt_arena_printf(ui, "%d / %d tracks", as != NULL ? as->analyzed : 0, as != NULL ? as->total : 0), bclip); gy += 21.0f;
-        dlg_emit_kv_row(ui, elem++, gx, gy, gw, 92.0f, "Pending",
-                        mzt_arena_printf(ui, "%d pending, %d failed", as != NULL ? as->pending : 0, as != NULL ? as->failed : 0), bclip); gy += 24.0f;
-        double prog = as != NULL ? as->progress : 0.0;
-        if (prog < 0.0) prog = 0.0;
-        if (prog > 1.0) prog = 1.0;
-        mzt_emit_fill_xywh(ui, elem, gx, gy, gw, 8.0f, 4.0f, th->slider_trough, bclip);
-        mzt_emit_fill_xywh(ui, elem++, gx, gy, gw * (float)prog, 8.0f, 4.0f, th->accent, bclip);
+        gishur_box label = {bx, y, 132.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        gishur_box power = {bx + 132.0f, y, bw - 132.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, elem++, &label, "Analysis power", STYLE_SMALL, th->text_primary, false, false, bclip);
+        dlg_emit_combo(ui, elem++, &power, DCOMBO_ANALYSIS_POWER, ANALYSIS_POWERS[d->analysis_power],
+                       true, bclip, DACT_ANALYSIS_POWER, 0, true);
+        y += 28.0f;
         break;
     }
 
@@ -3224,7 +3365,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
 
     case MZT_DLG_SCROBBLE_CREDS: {
-        allow_body_scroll = false;
+        bool lastfm = dlg_scrobble_is_lastfm(d);
         const char *st_line = d->scrob_edit_mode
             ? mzt_arena_printf(ui, "Credentials for %s", d->scrob_edit_id)
             : "No credential in this storage";
@@ -3250,23 +3391,36 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             gishur_box klbl = {bx, y, 60.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, elem++, &klbl, "Service", STYLE_SMALL, th->text_primary, false, false, bclip);
             gishur_box kcmb = {bx + 66.0f, y, 140.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_combo(ui, elem++, &kcmb, DCOMBO_SCROB_KIND, SCROB_KIND_LABELS[d->scrob_kind_idx % 3],
+            dlg_emit_combo(ui, elem++, &kcmb, DCOMBO_SCROB_KIND, SCROB_KIND_LABELS[d->scrob_kind_idx],
                            true, bclip, DACT_SCROB_KIND_SEL, 0, true);
             gishur_box nin = {bx + 212.0f, y, bw - 212.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_input_field(ui, elem++, &nin, 0, "Name (e.g. Koito)", bclip);
-            y += 32.0f;
-
-            gishur_box uin = {bx, y, bw, 26.0f, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_input_field(ui, elem++, &uin, 1, SCROB_KIND_DEFAULTS[d->scrob_kind_idx % 3], bclip);
+            if (!lastfm) dlg_emit_input_field(ui, elem++, &nin, 0, "Destination name", bclip);
             y += 32.0f;
         }
 
-        /* Protected token field + inline Reveal toggle */
-        gishur_box pwb = {bx, y, bw - 68.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_password_field(ui, elem++, &pwb, "Enter a new user token", bclip);
-        gishur_box revb = {bx + bw - 62.0f, y, 62.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &revb, d->scrob_token_reveal ? "Hide" : "Show", false, d->scrob_token_reveal,
-                     bclip, DACT_SCROB_REVEAL, 0, 0, true);
+        gishur_box user_label = {bx, y, 112.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        gishur_box user = {bx + 112.0f, y, bw - 112.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, elem++, &user_label, "Username", STYLE_SMALL, th->text_primary, false, false, bclip);
+        dlg_emit_input_field(ui, elem++, &user, 2, "", bclip);
+        y += 32.0f;
+        if (lastfm || !d->scrob_edit_mode) {
+            gishur_box label = {bx, y, 112.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+            gishur_box field = {bx + 112.0f, y, bw - 112.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem++, &label, lastfm ? "Last.fm API key" : "Endpoint URL",
+                          STYLE_SMALL, th->text_primary, false, false, bclip);
+            dlg_emit_input_field(ui, elem++, &field, 1, "", bclip);
+            y += 32.0f;
+        }
+
+        gishur_box pwb = {bx, y, lastfm ? bw : bw - 68.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
+        if (lastfm) {
+            dlg_emit_password_field(ui, elem++, &pwb, "Last.fm API secret", SCROB_API_SECRET, bclip);
+        } else {
+            dlg_emit_password_field(ui, elem++, &pwb, "Enter a new user token", SCROB_TOKEN, bclip);
+            gishur_box revb = {bx + bw - 62.0f, y, 62.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
+            dlg_emit_btn(ui, elem++, &revb, d->scrob_token_reveal ? "Hide" : "Show", false, d->scrob_token_reveal,
+                         bclip, DACT_SCROB_REVEAL, 0, 0, true);
+        }
         y += 36.0f;
 
         /* 3-button token action row */
@@ -3274,14 +3428,18 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         gishur_box ba0 = {bx, y, b3w, 26.0f, gishur_attach_idx_invalid(), 0U};
         gishur_box ba1 = {bx + b3w + 6.0f, y, b3w, 26.0f, gishur_attach_idx_invalid(), 0U};
         gishur_box ba2 = {bx + (b3w + 6.0f) * 2.0f, y, bw - (b3w + 6.0f) * 2.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-        if (d->scrob_edit_mode && (strcasecmp(d->scrob_edit_id, "lastfm") == 0 || strcasecmp(d->scrob_edit_id, "last.fm") == 0)) {
+        if (lastfm) {
             dlg_emit_btn(ui, elem++, &ba0, "Last.fm sign in", false, false, bclip, DACT_SCROB_LASTFM_AUTH, 0, 0, true);
         } else {
             dlg_emit_btn(ui, elem++, &ba0, "Move to vault", false, false, bclip, DACT_SCROB_STORAGE_SEL, 1, 0, true);
         }
-        dlg_emit_btn(ui, elem++, &ba1, "Save token", true, false, bclip, DACT_SCROB_SUBMIT, 0, 0, true);
-        dlg_emit_btn(ui, elem++, &ba2, "Disconnect", false, false, bclip, DACT_SCROB_DISCONNECT, 0, 0, true);
+        dlg_emit_btn(ui, elem++, &ba1, "Save credentials", true, false, bclip, DACT_SCROB_SUBMIT, 0, 0, true);
+        if (d->scrob_edit_mode) dlg_emit_btn(ui, elem++, &ba2, "Disconnect", false, false, bclip, DACT_SCROB_DISCONNECT, 0, 0, true);
         y += 34.0f;
+
+        gishur_box pass = {bx, y, bw, 28.0f, gishur_attach_idx_invalid(), 0U};
+        dlg_emit_password_field(ui, elem++, &pass, "Vault passphrase", SCROB_VAULT_PASS, bclip);
+        y += 32.0f;
 
         /* 3-button vault row */
         gishur_box bv0 = {bx, y, b3w, 26.0f, gishur_attach_idx_invalid(), 0U};
@@ -3296,6 +3454,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         bool unlocked = (ipc != NULL && ipc->ext_vault.unlocked);
         mzt_emit_text(ui, elem++, &vst, unlocked ? "Vault ready" : "Vault locked",
                       STYLE_CAPTION, th->text_secondary, false, false, bclip);
+        y += 18.0f;
         break;
     }
 
@@ -3427,6 +3586,11 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         rx -= 84.0f;
         gishur_box brst = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
         dlg_emit_btn(ui, elem++, &brst, "Reset", false, false, 0U, DACT_GENRE_RESET, 0, 0, false);
+        if (d->genre_tab == 2) {
+            gishur_box hidden = {rx - 192.0f, fy, 110.0f, fh, gishur_attach_idx_invalid(), 0U};
+            dlg_emit_btn_ex(ui, elem++, &hidden, "Hide/Show", false, false, d->selected_genre_idx >= 0,
+                            0U, DACT_GENRE_HIDE_TOGGLE, d->selected_genre_idx, 0, false);
+        }
         break;
     }
     case MZT_DLG_SCROBBLE_CREDS: {
@@ -3447,18 +3611,24 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         break;
     }
     case MZT_DLG_RANKING: {
-        gishur_box brst = {lx, fy, 118.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &brst, "Reset defaults", false, false, 0U, DACT_RANK_RESET, 0, 0, false);
         gishur_box bcan = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
         dlg_emit_close_btn(ui, elem++, &bcan, "Cancel");
         rx -= 84.0f;
         gishur_box bok = {rx - 74.0f, fy, 74.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &bok, "OK", true, false, 0U, DACT_RANK_APPLY, 0, 0, false);
+        dlg_emit_btn_ex(ui, elem++, &bok, "Save", true, false,
+                        d->ranking_draft_loaded && !d->ranking_save_pending,
+                        0U, DACT_RANK_APPLY, 0, 0, false);
         break;
     }
     case MZT_DLG_RADIO_CUSTOM: {
         gishur_box brst = {lx, fy, 126.0f, fh, gishur_attach_idx_invalid(), 0U};
         dlg_emit_btn(ui, elem++, &brst, "Reset to Default", false, false, 0U, DACT_RADIO_RESET, 0, 0, false);
+        gishur_box undo = {lx + 134.0f, fy, 58.0f, fh, gishur_attach_idx_invalid(), 0U};
+        gishur_box redo = {lx + 200.0f, fy, 58.0f, fh, gishur_attach_idx_invalid(), 0U};
+        dlg_emit_btn_ex(ui, elem++, &undo, "Undo", false, false, ipc != NULL && ipc->radio_can_undo,
+                        0U, DACT_RADIO_UNDO, 0, 0, false);
+        dlg_emit_btn_ex(ui, elem++, &redo, "Redo", false, false, ipc != NULL && ipc->radio_can_redo,
+                        0U, DACT_RADIO_REDO, 0, 0, false);
         gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
         dlg_emit_close_btn(ui, elem++, &bcls, "Close");
         rx -= 84.0f;
@@ -3678,8 +3848,8 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
         d->combo.selected_idx = d->scrob_storage_idx % 3;
         break;
     case DCOMBO_SCROB_KIND:
-        d->combo.count = 3;
-        for (int i = 0; i < 3; ++i) {
+        d->combo.count = 4;
+        for (int i = 0; i < 4; ++i) {
             cat_copy(d->combo.labels[i], sizeof(d->combo.labels[i]), SCROB_KIND_LABELS[i]);
             d->combo.values[i] = i;
         }
@@ -3717,21 +3887,34 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
         }
         d->combo.selected_idx = d->ti_sep_idx % 4;
         break;
-    case DCOMBO_TASTE_SEED: {
-        cat_copy(d->combo.labels[0], sizeof(d->combo.labels[0]), "Library aggregate profile");
-        d->combo.values[0] = 0;
-        int n = 1;
+    case DCOMBO_TASTE_SEED:
         if (st != NULL) {
-            for (size_t i = 0U; i < st->taste_profile.top_artist_count && n < 32; ++i) {
-                cat_copy(d->combo.labels[n], sizeof(d->combo.labels[n]), st->taste_profile.top_artists[i].name);
-                d->combo.values[n] = n;
-                n++;
+            const mzt_taste_profile *tp = &st->taste_profile;
+            for (size_t i = 0; i < tp->seed_count && i < MZT_DLG_COMBO_MAX; ++i) {
+                snprintf(d->combo.labels[i], sizeof(d->combo.labels[i]), "%.*s%s",
+                         (int)sizeof(d->combo.labels[i]) - 10, tp->seeds[i],
+                         strcmp(tp->active_seed, tp->seeds[i]) == 0 ? " (active)" : "");
+                d->combo.values[i] = (int)i;
+                d->combo.count++;
             }
         }
-        d->combo.count = n;
-        d->combo.selected_idx = (d->taste_seed_idx >= 0 && d->taste_seed_idx < n) ? d->taste_seed_idx : 0;
         break;
-    }
+    case DCOMBO_RANK_KIND:
+        d->combo.count = (int)(sizeof(RANK_KINDS) / sizeof(RANK_KINDS[0]));
+        d->combo.selected_idx = d->rank_add_kind;
+        for (int i = 0; i < d->combo.count; ++i) {
+            cat_copy(d->combo.labels[i], sizeof(d->combo.labels[i]), RANK_KINDS[i].label);
+            d->combo.values[i] = i;
+        }
+        break;
+    case DCOMBO_ANALYSIS_POWER:
+        d->combo.count = 3;
+        d->combo.selected_idx = d->analysis_power;
+        for (int i = 0; i < d->combo.count; ++i) {
+            cat_copy(d->combo.labels[i], sizeof(d->combo.labels[i]), ANALYSIS_POWERS[i]);
+            d->combo.values[i] = i;
+        }
+        break;
     case DCOMBO_RADIO_PROFILE:
         if (st != NULL) {
             int n = 0;
@@ -3799,39 +3982,150 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
 
 /* ==================== Dialog Action Dispatch & Input Handling ==================== */
 
+static bool dlg_open_scrobble_vault(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, bool create) {
+    mzt_dialog_state *d = &ui->dlg;
+    p6_password_field *pw = &d->scrob_vault_pass_pw;
+    if (pw->byte_len == 0U) {
+        cat_copy(d->notice, sizeof(d->notice), "Enter a vault passphrase first.");
+        d->notice_is_error = true;
+        dlg_focus_input(ui, SCROB_VAULT_PASS, win);
+        return true;
+    }
+    char pass[sizeof(d->scrob_vault_pass_buf) + 1U];
+    memcpy(pass, pw->backing_buf, pw->byte_len);
+    pass[pw->byte_len] = '\0';
+    (void)mzt_ipc_ext_vault_open(ipc, create, pass);
+    p6_secure_zero(pass, sizeof(pass));
+    p6_password_clear(pw);
+    return true;
+}
+
 static void dlg_submit_scrobble_creds(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
     mzt_dialog_state *d = &ui->dlg;
     const char *name = p6_text_input_text(&d->inputs[0]);
-    const char *ep = p6_text_input_text(&d->inputs[1]);
+    const char *field = p6_text_input_text(&d->inputs[1]);
     const char *user = p6_text_input_text(&d->inputs[2]);
-
-    char tok[sizeof(d->scrob_token_buf) + 1U];
-    size_t tlen = d->scrob_token_pw.byte_len;
-    if (tlen > sizeof(d->scrob_token_buf)) tlen = sizeof(d->scrob_token_buf);
-    if (tlen > 0U) memcpy(tok, d->scrob_token_buf, tlen);
-    tok[tlen] = '\0';
+    bool lastfm = dlg_scrobble_is_lastfm(d);
+    p6_password_field *pw = lastfm ? &d->scrob_api_secret_pw : &d->scrob_token_pw;
+    char secret[sizeof(d->scrob_token_buf) + 1U];
+    memcpy(secret, pw->backing_buf, pw->byte_len);
+    secret[pw->byte_len] = '\0';
 
     bool ok = false;
-    if (ipc != NULL) {
-        if (d->scrob_edit_mode) {
-            ok = mzt_ipc_scrobbler_credentials_set(ipc, d->scrob_edit_id, user, ep, tok);
-        } else {
-            const char *kind = SCROB_KINDS[d->scrob_kind_idx % 3];
-            ok = mzt_ipc_scrobbler_add(ipc, kind,
-                                       name[0] ? name : SCROB_KIND_LABELS[d->scrob_kind_idx % 3],
-                                       ep[0] ? ep : SCROB_KIND_DEFAULTS[d->scrob_kind_idx % 3],
-                                       user, tok);
-        }
+    if (lastfm) {
+        const char *id = d->scrob_edit_mode ? d->scrob_edit_id : "lastfm";
+        ok = mzt_ipc_scrobbler_credentials_set_lastfm(ipc, id, user,
+                                                 field[0] ? field : NULL, secret[0] ? secret : NULL);
+    } else if (d->scrob_edit_mode) {
+        ok = mzt_ipc_scrobbler_credentials_set(ipc, d->scrob_edit_id, user, field, secret);
+    } else if (ipc != NULL) {
+        int kind = d->scrob_kind_idx;
+        ok = mzt_ipc_scrobbler_add(ipc, SCROB_KINDS[kind],
+                                   name[0] ? name : SCROB_KIND_LABELS[kind],
+                                   field[0] ? field : SCROB_KIND_DEFAULTS[kind], user, secret);
     }
-    p6_secure_zero(tok, sizeof(tok));
-    mzt_dialogs_scrub_secret(ui);
+    p6_secure_zero(secret, sizeof(secret));
     if (ok) {
-        mzt_ui_set_notice(ui, d->scrob_edit_mode ? "Scrobbler credentials saved" : "Scrobbler destination added");
+        mzt_ui_set_notice(ui, lastfm || d->scrob_edit_mode ? "Scrobbler credentials submitted" : "Scrobbler destination submitted");
         mzt_dialogs_close(ui, win);
     } else {
+        mzt_dialogs_scrub_secret(ui);
         cat_copy(d->notice, sizeof(d->notice), "Failed to submit scrobbler settings.");
         d->notice_is_error = true;
     }
+}
+
+static bool dlg_edit_search_ranking(mzt_ui *ui, const mzt_dlg_hit *h, mzt_ipc *ipc, SDL_Window *win) {
+    mzt_dialog_state *d = &ui->dlg;
+    mzt_search_ranking *cfg = &d->ranking_draft;
+    if (!d->ranking_draft_loaded || d->ranking_save_pending) return true;
+    if (d->rank_selected_idx >= 0 && (size_t)d->rank_selected_idx < cfg->rule_count) {
+        mzt_rank_rule *rule = &cfg->rules[d->rank_selected_idx];
+        const char *path = p6_text_input_text(&d->inputs[0]);
+        if (strcmp(rule->param, path) != 0) {
+            cat_copy(rule->param, sizeof(rule->param), path);
+            d->ranking_draft_dirty = true;
+        }
+    }
+    size_t index = (size_t)h->index;
+    switch (h->action_id) {
+    case DACT_RANK_SELECT:
+        if (index < cfg->rule_count) {
+            d->rank_selected_idx = h->index;
+            (void)p6_text_input_set_text(&d->inputs[0], cfg->rules[index].param);
+            dlg_focus_input(ui, 0, win);
+        }
+        return true;
+    case DACT_RANK_TOGGLE:
+        if (index >= cfg->rule_count) return true;
+        cfg->rules[index].enabled = !cfg->rules[index].enabled;
+        break;
+    case DACT_RANK_MOVE: {
+        int dest = h->index + h->aux;
+        if (index >= cfg->rule_count || dest < 0 || (size_t)dest >= cfg->rule_count) return true;
+        mzt_rank_rule swap = cfg->rules[index];
+        cfg->rules[index] = cfg->rules[dest];
+        cfg->rules[dest] = swap;
+        if (d->rank_selected_idx == h->index) d->rank_selected_idx = dest;
+        else if (d->rank_selected_idx == dest) d->rank_selected_idx = h->index;
+        break;
+    }
+    case DACT_RANK_REMOVE:
+        if (index >= cfg->rule_count) return true;
+        memmove(cfg->rules + index, cfg->rules + index + 1U,
+                (cfg->rule_count - index - 1U) * sizeof(*cfg->rules));
+        cfg->rule_count--;
+        if (d->rank_selected_idx == h->index) {
+            d->rank_selected_idx = -1;
+            mzt_dialogs_blur_inputs(ui);
+        } else if (d->rank_selected_idx > h->index) {
+            d->rank_selected_idx--;
+        }
+        break;
+    case DACT_RANK_ADD: {
+        mzt_rank_rule *next = realloc(cfg->rules, (cfg->rule_count + 1U) * sizeof(*next));
+        if (next == NULL) return true;
+        cfg->rules = next;
+        mzt_rank_rule *rule = &next[cfg->rule_count++];
+        *rule = (mzt_rank_rule){.field = "albumArtist", .enabled = true};
+        cat_copy(rule->kind, sizeof(rule->kind), RANK_KINDS[d->rank_add_kind].key);
+        rule->descending = strcmp(rule->kind, "libraryOrder") != 0;
+        if (strcmp(rule->kind, "preferredDirectory") == 0) {
+            d->rank_selected_idx = (int)cfg->rule_count - 1;
+            p6_text_input_reset(&d->inputs[0]);
+            dlg_focus_input(ui, 0, win);
+        }
+        break;
+    }
+    case DACT_RANK_EXCLUDE_SCOPE:
+        d->rank_exclude_any = !d->rank_exclude_any;
+        return true;
+    case DACT_RANK_EXCLUDE_ADD: {
+        const char *glob = p6_text_input_text(&d->inputs[1]);
+        if (glob[strspn(glob, " 	")] == '\0') return true;
+        mzt_rank_exclude *next = realloc(cfg->excludes, (cfg->exclude_count + 1U) * sizeof(*next));
+        if (next == NULL) return true;
+        cfg->excludes = next;
+        mzt_rank_exclude *ex = &next[cfg->exclude_count++];
+        *ex = (mzt_rank_exclude){.any_field = d->rank_exclude_any};
+        cat_copy(ex->glob, sizeof(ex->glob), glob);
+        (void)p6_text_input_clear(&d->inputs[1]);
+        break;
+    }
+    case DACT_RANK_EXCLUDE_REMOVE:
+        if (index >= cfg->exclude_count) return true;
+        memmove(cfg->excludes + index, cfg->excludes + index + 1U,
+                (cfg->exclude_count - index - 1U) * sizeof(*cfg->excludes));
+        cfg->exclude_count--;
+        break;
+    case DACT_RANK_APPLY:
+        if (mzt_ipc_ranking_config_set(ipc, cfg)) d->ranking_save_pending = true;
+        return true;
+    default:
+        return true;
+    }
+    d->ranking_draft_dirty = true;
+    return true;
 }
 
 static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_ipc *ipc, SDL_Window *win) {
@@ -4192,9 +4486,30 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         cat_copy(d->notice, sizeof(d->notice), "Reset to defaults.");
         d->notice_is_error = false;
         return true;
+    case DACT_RADIO_UNDO:
+    case DACT_RADIO_REDO:
+        if (mzt_ipc_radio_profile_history(ipc, h->action_id == DACT_RADIO_REDO)) {
+            d->radio_draft_dirty = false;
+        }
+        return true;
+    case DACT_LIBRARY_SHUFFLE_DEC:
+    case DACT_LIBRARY_SHUFFLE_INC:
+        d->library_shuffle_percent = SDL_clamp(d->library_shuffle_percent +
+            (h->action_id == DACT_LIBRARY_SHUFFLE_INC ? 5 : -5), 0, 100);
+        d->shuffle_draft_dirty = true;
+        return true;
+    case DACT_RADIO_SHUFFLE_DEC:
+    case DACT_RADIO_SHUFFLE_INC:
+        d->radio_shuffle_percent = SDL_clamp(d->radio_shuffle_percent +
+            (h->action_id == DACT_RADIO_SHUFFLE_INC ? 5 : -5), 0, 100);
+        d->shuffle_draft_dirty = true;
+        return true;
     case DACT_RADIO_SAVE:
         if (ipc != NULL) {
-            (void)mzt_ipc_radio_config_set(ipc, d->radio_exploration, d->radio_batch_size,
+            if (d->shuffle_draft_dirty && mzt_ipc_shuffle_percent(ipc, d->library_shuffle_percent, d->radio_shuffle_percent)) {
+                d->shuffle_draft_dirty = false;
+            }
+            if (d->radio_draft_dirty) (void)mzt_ipc_radio_config_set(ipc, d->radio_exploration, d->radio_batch_size,
                                            d->radio_refill_threshold, ANCHOR_MODES[d->radio_anchor_idx % 4],
                                            d->radio_adventurous);
             d->radio_draft_dirty = false;
@@ -4214,7 +4529,9 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
 
     /* 7. Taste Profile */
     case DACT_TASTE_SEED_SEL:
-        d->taste_seed_idx = h->index;
+        if (st != NULL && h->index >= 0 && (size_t)h->index < st->taste_profile.seed_count) {
+            cat_copy(d->taste_selected_seed, sizeof(d->taste_selected_seed), st->taste_profile.seeds[h->index]);
+        }
         return true;
     case DACT_TASTE_TAB:
         d->taste_tab = h->index;
@@ -4238,55 +4555,36 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         }
         return true;
     case DACT_TASTE_START_RADIO:
-        if (ipc != NULL) (void)mzt_ipc_start_radio(ipc, st != NULL ? st->current_path : NULL);
+        if (d->taste_selected_seed[0]) (void)mzt_ipc_start_taste_radio(ipc, d->taste_selected_seed);
+        else if (ipc != NULL) (void)mzt_ipc_start_radio(ipc, st != NULL ? st->current_path : NULL);
         return true;
     case DACT_TASTE_STOP_RADIO:
         if (ipc != NULL) (void)mzt_ipc_stop_radio(ipc);
         return true;
 
-    /* 8. Ranking Settings */
+    case DACT_RANK_KIND:
+        d->rank_add_kind = h->index;
+        return true;
     case DACT_RANK_SELECT:
-        d->rank_selected_idx = h->index;
-        return true;
-    case DACT_RANK_DEC:
-    case DACT_RANK_INC:
-        if (st != NULL && h->index >= 0 && (size_t)h->index < st->ranking_weight_count &&
-            (size_t)h->index < d->ranking_draft_count) {
-            const mzt_ranking_weight *w = &st->ranking_weights[h->index];
-            double step = w->step > 0.0 ? w->step : 0.1;
-            double v = d->ranking_draft[h->index] + (h->action_id == DACT_RANK_INC ? step : -step);
-            if (v < w->min_val) v = w->min_val;
-            if (v > w->max_val) v = w->max_val;
-            d->ranking_draft[h->index] = v;
-            d->ranking_draft_dirty = true;
-        }
-        return true;
+    case DACT_RANK_TOGGLE:
+    case DACT_RANK_MOVE:
+    case DACT_RANK_REMOVE:
+    case DACT_RANK_ADD:
     case DACT_RANK_APPLY:
-        if (ipc != NULL && st != NULL && st->ranking_weight_count > 0U) {
-            mzt_ranking_weight *tmp = (mzt_ranking_weight *)malloc(st->ranking_weight_count * sizeof(*tmp));
-            if (tmp != NULL) {
-                for (size_t i = 0U; i < st->ranking_weight_count; ++i) {
-                    tmp[i] = st->ranking_weights[i];
-                    if (i < d->ranking_draft_count) tmp[i].value = d->ranking_draft[i];
-                }
-                (void)mzt_ipc_ranking_config_set(ipc, tmp, st->ranking_weight_count, false);
-                free(tmp);
-                d->ranking_draft_dirty = false;
-            }
-        }
-        mzt_dialogs_close(ui, win);
-        return true;
-    case DACT_RANK_RESET:
-        if (ipc != NULL) {
-            d->ranking_draft_dirty = false;
-            (void)mzt_ipc_ranking_config_set(ipc, NULL, 0U, true);
-        }
-        return true;
+    case DACT_RANK_EXCLUDE_SCOPE:
+    case DACT_RANK_EXCLUDE_ADD:
+    case DACT_RANK_EXCLUDE_REMOVE:
+        return dlg_edit_search_ranking(ui, h, ipc, win);
 
     /* 9. Genre Curation */
     case DACT_GENRE_TAB:
         d->genre_tab = h->index % 3;
         d->genre_add_open = false;
+        d->selected_genre_idx = -1;
+        d->scroll_y = 0.0;
+        mzt_smooth_cancel(&d->smooth);
+        mzt_dialogs_blur_inputs(ui);
+        mzt_sync_text_input_mode(ui, win);
         return true;
     case DACT_GENRE_SELECT:
         d->selected_genre_idx = h->index;
@@ -4334,11 +4632,14 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
 
     /* 10. Audio Analysis */
+    case DACT_ANALYSIS_POWER:
+        d->analysis_power = h->index;
+        return true;
     case DACT_ANALYSIS_START:
-        if (ipc != NULL) (void)mzt_ipc_analysis_start(ipc, false);
+        if (ipc != NULL) (void)mzt_ipc_analysis_start(ipc, false, d->analysis_power);
         return true;
     case DACT_ANALYSIS_FORCE:
-        if (ipc != NULL) (void)mzt_ipc_analysis_start(ipc, true);
+        if (ipc != NULL) (void)mzt_ipc_analysis_start(ipc, true, d->analysis_power);
         return true;
     case DACT_ANALYSIS_CANCEL:
         if (ipc != NULL) (void)mzt_ipc_analysis_cancel(ipc);
@@ -4705,7 +5006,9 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         }
         return true;
     case DACT_SCROB_KIND_SEL:
-        d->scrob_kind_idx = h->index % 3;
+        p6_password_clear(&d->scrob_api_secret_pw);
+        p6_password_clear(&d->scrob_token_pw);
+        d->scrob_kind_idx = h->index;
         (void)p6_text_input_set_text(&d->inputs[1], SCROB_KIND_DEFAULTS[d->scrob_kind_idx]);
         return true;
     case DACT_SCROB_REVEAL:
@@ -4724,21 +5027,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     case DACT_SCROB_VAULT_CREATE:
     case DACT_SCROB_VAULT_UNLOCK:
-        if (ipc != NULL && d->scrob_token_pw.byte_len > 0U) {
-            char tmp[sizeof(d->scrob_token_buf) + 1U];
-            size_t n = d->scrob_token_pw.byte_len;
-            if (n > sizeof(d->scrob_token_buf)) n = sizeof(d->scrob_token_buf);
-            memcpy(tmp, d->scrob_token_buf, n);
-            tmp[n] = '\0';
-            (void)mzt_ipc_ext_vault_open(ipc, h->action_id == DACT_SCROB_VAULT_CREATE, tmp);
-            p6_secure_zero(tmp, sizeof(tmp));
-            mzt_dialogs_scrub_secret(ui);
-        } else {
-            cat_copy(d->notice, sizeof(d->notice), "Enter vault passphrase in the token field first.");
-            d->notice_is_error = true;
-            dlg_focus_input(ui, 99, win);
-        }
-        return true;
+        return dlg_open_scrobble_vault(ui, ipc, win, h->action_id == DACT_SCROB_VAULT_CREATE);
     case DACT_SCROB_VAULT_LOCK:
         if (ipc != NULL) (void)mzt_ipc_ext_vault_lock(ipc);
         return true;
@@ -4960,7 +5249,7 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
             return true;
         }
         if (h->kind == MZT_DHIT_PW_INPUT) {
-            dlg_focus_input(ui, 99, win);
+            dlg_focus_input(ui, h->index, win);
             return true;
         }
         return dlg_execute_action(ui, h, mx, ipc, win);
@@ -5059,10 +5348,11 @@ bool mzt_dialogs_handle_text_input(mzt_ui *ui, const char *utf8, size_t len) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE || utf8 == NULL || len == 0U) return false;
     mzt_dialog_state *d = &ui->dlg;
     if (d->combo.open) return true;
-    if (d->active == MZT_DLG_SCROBBLE_CREDS && d->scrob_token_pw.focused) {
-        p6_status ps = p6_password_insert_utf8(&d->scrob_token_pw, utf8, len);
+    p6_password_field *pw = dlg_password_field(d, dlg_password_focused(d));
+    if (d->active == MZT_DLG_SCROBBLE_CREDS && pw != NULL) {
+        p6_status ps = p6_password_insert_utf8(pw, utf8, len);
         if (ps == P6_ERR_NO_CAPACITY) {
-            cat_copy(d->notice, sizeof(d->notice), "API token buffer full.");
+            cat_copy(d->notice, sizeof(d->notice), "Protected field is full.");
             d->notice_is_error = true;
         }
         return true;
@@ -5072,7 +5362,9 @@ bool mzt_dialogs_handle_text_input(mzt_ui *ui, const char *utf8, size_t len) {
             mzt_text_geom_ctx gctx;
             p6_text_geom geom = mzt_make_text_geom(&gctx, ui, STYLE_SMALL);
             float vw_in = d->input_boxes[i].width > 1.0f ? d->input_boxes[i].width : 320.0f;
-            return p6_text_input_insert_utf8(&d->inputs[i], utf8, len, (uint64_t)dlg_now_ms(), vw_in, &geom);
+            bool changed = p6_text_input_insert_utf8(&d->inputs[i], utf8, len, (uint64_t)dlg_now_ms(), vw_in, &geom);
+            if (changed && d->active == MZT_DLG_RANKING && i == 0) d->ranking_draft_dirty = true;
+            return changed;
         }
     }
     return false;
@@ -5190,19 +5482,20 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
     }
 
     /* Protected password field keyboard handling */
-    if (d->active == MZT_DLG_SCROBBLE_CREDS && d->scrob_token_pw.focused) {
+    int secret_slot = dlg_password_focused(d);
+    if (d->active == MZT_DLG_SCROBBLE_CREDS && secret_slot >= 0) {
         if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
-            dlg_submit_scrobble_creds(ui, ipc, win);
+            if (secret_slot != SCROB_VAULT_PASS) dlg_submit_scrobble_creds(ui, ipc, win);
             return true;
         }
         if (key == SDLK_TAB) {
-            dlg_focus_input(ui, d->scrob_edit_mode ? 1 : 0, win);
+            dlg_focus_input(ui, secret_slot == SCROB_VAULT_PASS ? 2 : SCROB_VAULT_PASS, win);
             return true;
         }
         p6_key_event pev = dlg_sdl_to_p6_key(key, mod);
         char clip_unused[16] = {0};
         size_t clip_len = 0U;
-        p6_status ps = p6_password_handle_key(&d->scrob_token_pw, pev,
+        p6_status ps = p6_password_handle_key(dlg_password_field(d, secret_slot), pev,
                                               clip_unused, sizeof(clip_unused), &clip_len);
         if (ps == P6_ERR_PROTECTED) {
             d->scrob_clipboard_blocked++;
@@ -5257,8 +5550,9 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         }
         if (key == SDLK_TAB) {
             if (d->active == MZT_DLG_SCROBBLE_CREDS) {
-                if (i == 0) dlg_focus_input(ui, 1, win);
-                else dlg_focus_input(ui, 99, win);
+                if (i == 0) dlg_focus_input(ui, 2, win);
+                else if (i == 2 && (dlg_scrobble_is_lastfm(d) || !d->scrob_edit_mode)) dlg_focus_input(ui, 1, win);
+                else dlg_focus_input(ui, dlg_scrobble_is_lastfm(d) ? SCROB_API_SECRET : SCROB_TOKEN, win);
             } else if (d->active == MZT_DLG_LINK_ROOTS || d->active == MZT_DLG_PLAYLIST_IMPORT ||
                        d->active == MZT_DLG_GENRE_CURATION) {
                 dlg_focus_input(ui, (i + 1) % 2, win);
@@ -5270,6 +5564,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         float vw_in = d->input_boxes[i].width > 1.0f ? d->input_boxes[i].width : 320.0f;
         bool changed = false;
         (void)p6_text_input_handle_key(&d->inputs[i], key, mod, (uint64_t)dlg_now_ms(), vw_in, &geom, &changed);
+        if (changed && d->active == MZT_DLG_RANKING && i == 0) d->ranking_draft_dirty = true;
         if (changed && d->active == MZT_DLG_PLAYLIST_IMPORT && ipc != NULL) {
             mzt_ipc_playlist_import_clear(ipc);
         }

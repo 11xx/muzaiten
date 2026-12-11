@@ -2264,6 +2264,10 @@ Search::SearchWorker *RuntimeIpcV2::ensureSearchWorker()
         m_searchLastError = err;
         m_searchState = SearchIndexState::Error;
         flushPendingSearchRequests();
+        publishDomainEvent(QStringLiteral("search"), {QStringLiteral("index_error")}, {
+            {QStringLiteral("index_state"), searchIndexStateName()},
+            {QStringLiteral("indexed_tracks"), m_indexedTracks},
+        });
     });
     connect(m_searchWorker, &Search::SearchWorker::ratingsUpdated, this, [this] {
         publishDomainEvent(QStringLiteral("search"), {QStringLiteral("ratings_updated")}, {
@@ -2273,8 +2277,20 @@ Search::SearchWorker *RuntimeIpcV2::ensureSearchWorker()
 
     m_searchState = SearchIndexState::Loading;
     m_searchThread->start();
+    refreshSearchRanking();
     QMetaObject::invokeMethod(m_searchWorker, &Search::SearchWorker::buildIndex, Qt::QueuedConnection);
     return m_searchWorker;
+}
+
+void RuntimeIpcV2::refreshSearchRanking()
+{
+    if (m_searchWorker == nullptr) return;
+    const auto config = m_core.m_database != nullptr
+        ? Search::RankConfig::fromJsonString(m_core.m_database->setting(QStringLiteral("search.ranking")))
+        : Search::RankConfig::defaultConfig();
+    QMetaObject::invokeMethod(m_searchWorker, [worker = m_searchWorker, config] {
+        worker->setDetailedRanking(config);
+    }, Qt::QueuedConnection);
 }
 
 ArtworkCache *RuntimeIpcV2::ensureArtworkCache()
@@ -7238,21 +7254,29 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
 {
     const qint64 id = args.value(QStringLiteral("id")).toInteger(0);
     const QString coreId = args.value(QStringLiteral("core_id")).toString();
-    const int startIndex = args.value(QStringLiteral("index")).toInt(0);
+    const bool activateRow = play && args.contains(QStringLiteral("index"));
+    const int ordinal = args.value(QStringLiteral("index")).toInt(-1);
+    if (activateRow && ordinal < 0) {
+        return makeError(QStringLiteral("Invalid playlist row"), QStringLiteral("invalid-request"));
+    }
     const bool playNext = args.value(QStringLiteral("play_next")).toBool(false);
     if (id <= 0 && coreId.isEmpty()) {
         return makeError(QStringLiteral("Playlist command requires \"id\" or \"core_id\""), QStringLiteral("invalid-request"));
     }
 
-    auto applyTracks = [this, play, startIndex, playNext, effectiveActor](const Playlist &pl, QVector<Track> tracks) -> QJsonObject {
+    auto applyTracks = [this, play, activateRow, playNext, effectiveActor](
+                           const Playlist &pl, QVector<Track> tracks, int startIndex) -> QJsonObject {
+        if (activateRow && startIndex < 0) {
+            return makeError(QStringLiteral("This playlist item is missing or unresolved"),
+                             QStringLiteral("unplayable-playlist-item"));
+        }
         if (tracks.isEmpty()) {
             return makeError(QStringLiteral("Playlist has no playable tracks"), QStringLiteral("empty-playlist"));
         }
         m_core.hydrateExtensionTracks(tracks);
         if (play) {
-            const int idx = std::clamp(startIndex, 0, static_cast<int>(tracks.size()) - 1);
             QJsonObject receipt = m_core.submitQueueTracks(
-                tracks, AppCore::QueuePlacement::Replace, true, idx, effectiveActor);
+                tracks, AppCore::QueuePlacement::Replace, true, activateRow ? startIndex : 0, effectiveActor);
             if (!receipt.contains(QStringLiteral("error")) && m_core.m_queueSession != nullptr) {
                 m_core.m_queueSession->setQueueIdentity(
                     QUuid::createUuid().toString(QUuid::WithoutBraces),
@@ -7268,6 +7292,13 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
             false, 0, effectiveActor);
     };
 
+    auto appendPlayable = [ordinal](const PlaylistItem &item, Track track, QVector<Track> &tracks, int &startIndex) {
+        if (track.path.isEmpty()
+            || (item.status != PlaylistItemStatus::Matched && item.status != PlaylistItemStatus::Approximate)) return;
+        if (item.ordinal == ordinal) startIndex = static_cast<int>(tracks.size());
+        tracks.push_back(std::move(track));
+    };
+
     if (m_core.m_selectedHistory) {
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
         if (!reply) {
@@ -7278,7 +7309,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
         auto *ctx = new QObject(this);
         ensureLibraryReader()->corePlaylists(
             ctx, 1, targetCore, /*includeItems=*/true,
-            [ctx, id, coreId, applyTracks = std::move(applyTracks), reply = std::move(reply)](
+            [ctx, id, coreId, appendPlayable, applyTracks = std::move(applyTracks), reply = std::move(reply)](
                 Async::Result<LibraryReader::PlaylistSnapshot> res) mutable {
                 ctx->deleteLater();
                 if (!res.ok() || !res.value) {
@@ -7297,11 +7328,11 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
                     return;
                 }
                 QVector<Track> tracks;
+                int startIndex = -1;
                 for (const PlaylistItem &it : res.value->items.value(found->id)) {
-                    const Track t = res.value->tracks.value(it.occurrenceId);
-                    if (!t.path.isEmpty()) tracks.push_back(t);
+                    appendPlayable(it, res.value->tracks.value(it.occurrenceId), tracks, startIndex);
                 }
-                reply(applyTracks(*found, std::move(tracks)));
+                reply(applyTracks(*found, std::move(tracks), startIndex));
             });
         return {};
     }
@@ -7313,19 +7344,20 @@ QJsonObject RuntimeIpcV2::handlePlaylistPlayOrEnqueue(const QJsonObject &args, b
     QStringList paths;
     paths.reserve(items.size());
     for (const PlaylistItem &it : items) {
-        if (!it.trackPath.isEmpty()) paths.push_back(it.trackPath);
+        paths.push_back(it.trackPath);
     }
     const QVector<Track> resolved = m_core.m_database ? m_core.m_database->tracksForPaths(paths) : QVector<Track>{};
     QVector<Track> playable;
-    for (qsizetype i = 0; i < paths.size(); ++i) {
+    int startIndex = -1;
+    for (qsizetype i = 0; i < items.size(); ++i) {
         Track t = (i < resolved.size() && !resolved.at(i).path.isEmpty()) ? resolved.at(i) : Track{};
         if (t.path.isEmpty() && QFileInfo::exists(paths.at(i))) {
             t.path = paths.at(i);
             t.title = QFileInfo(t.path).completeBaseName();
         }
-        if (!t.path.isEmpty()) playable.push_back(std::move(t));
+        appendPlayable(items.at(i), std::move(t), playable, startIndex);
     }
-    return applyTracks(pl, std::move(playable));
+    return applyTracks(pl, std::move(playable), startIndex);
 }
 
 QJsonObject RuntimeIpcV2::handlePlaylistImportFile(const QJsonObject &args)
@@ -11322,6 +11354,8 @@ QJsonObject RuntimeIpcV2::handleTasteProfileExclude(const QJsonObject &args)
         if (!m_core.m_database->setSetting(QStringLiteral("search.ranking"), cfg.toJsonString())) {
             return makeError(m_core.m_database->lastError());
         }
+        refreshSearchRanking();
+        publishDomainEvent(QStringLiteral("search"), {QStringLiteral("ranking")});
         publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("exclusions")});
         return {
             {QStringLiteral("kind"), kind},
@@ -11482,7 +11516,13 @@ QJsonObject RuntimeIpcV2::handleRankingConfigSet(const QJsonObject &args)
         }
     }
 
-    publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("weights")});
+    if (reset || args.contains(QStringLiteral("rules")) || args.contains(QStringLiteral("excludes"))) {
+        refreshSearchRanking();
+        publishDomainEvent(QStringLiteral("search"), {QStringLiteral("ranking")});
+    }
+    if (reset || args.contains(QStringLiteral("weights"))) {
+        publishDomainEvent(QStringLiteral("radio"), {QStringLiteral("weights")});
+    }
     return rankingConfigJson();
 }
 

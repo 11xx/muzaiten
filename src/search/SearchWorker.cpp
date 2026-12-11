@@ -835,6 +835,12 @@ void SearchWorker::setExclusions(QVector<Search::ExcludeRule> rules)
     ++m_exclusionVersion;
 }
 
+void SearchWorker::setDetailedRanking(const RankConfig &config)
+{
+    setExclusions(config.excludes);
+    m_detailedRanker.setConfig(config);
+}
+
 void SearchWorker::updateTrackRating(const QString &path, int rating0To100, const QString &recordingSubject,
                                      bool persistCache)
 {
@@ -894,6 +900,7 @@ void SearchWorker::submitDetailedQuery(quint64 queryId, const QString &queryStri
             out.results = m_narrowingCache.run(
                 m_index, q, fuzzyMode, m_excludes, m_exclusionVersion,
                 &out.totalMatches, {}, &out.hiddenMatches, &out.narrowingCacheHit);
+            m_detailedRanker.sort(out.results);
         }
         const auto t2 = std::chrono::steady_clock::now();
         out.matchUs = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();

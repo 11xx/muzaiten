@@ -2422,6 +2422,272 @@ done:
     return ok;
 }
 
+static bool smoke_click_label(mzt_ui *ui, mzt_ipc *ipc, const umber_frame *frame, const char *label) {
+    size_t length = strlen(label);
+    for (uint32_t i = 0; i < frame->count; ++i) {
+        const umber_command *cmd = &frame->commands[i];
+        if (cmd->kind != UMBER_TEXT || cmd->length != length || memcmp(cmd->text, label, length) != 0) continue;
+        send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT,
+                          (cmd->x + 1.0f) / ui->scale_x,
+                          (cmd->y + cmd->h * 0.5f) / ui->scale_y, 1U);
+        return true;
+    }
+    return false;
+}
+
+static bool smoke_invoke_context_label(mzt_ui *ui, mzt_ipc *ipc, const char *label) {
+    for (int i = 0; i < ui->ctx_menu.count; ++i) {
+        if (strcmp(ui->ctx_menu.items[i].label, label) == 0) return mzt_ui_invoke_ctx_action(ui, i, ipc, NULL);
+    }
+    return false;
+}
+
+static bool smoke_s3b_fixes_dialogs_ipc(mzt_renderer *rnd, int width, int height) {
+    int pair[2] = {-1, -1};
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    const char *step = "handshake";
+    char wire[16384];
+    umber_frame frame;
+    if (ui == NULL || ipc == NULL || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0 ||
+        !mzt_ipc_attach_smoke_socket(ipc, pair[0])) goto done;
+    pair[0] = -1;
+    int peer = pair[1];
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_ui_set_demo_mode(ui, true);
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    if (!smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true}")) goto done;
+    (void)smoke_peer_drain_and_ack(peer, ipc, NULL, 0);
+
+    step = "live Extensions top menu";
+    if (!mzt_ipc_fetch_extensions_list(ipc)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "extensions-status"),
+        "\"ok\":true,\"extensions\":[{\"id\":\"radio.fixture\",\"name\":\"Fixture Radio\",\"state\":\"running\","
+        "\"enabled\":true,\"can_invoke_actions\":true,\"granted\":[\"catalogue\",\"actions\"],\"destinations\":"
+        "[{\"id\":\"stations\",\"label\":\"Stations\"}],\"actions\":[{\"id\":\"refresh\",\"label\":\"Refresh stations\","
+        "\"placement\":\"extensions-menu\",\"input\":\"none\"}]}]")) goto done;
+    ui->open_menu_idx = 7;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0, "Fixture Radio: Stations") ||
+        !smoke_frame_has_text(&frame, 0, "Fixture Radio: Refresh stations") ||
+        smoke_frame_has_text(&frame, 0, "YouTube Music: Library") ||
+        !smoke_click_label(ui, ipc, &frame, "Fixture Radio: Refresh stations")) goto done;
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"command\":\"extensions-invoke\"") || !strstr(wire, "\"action\":\"refresh\"")) goto done;
+    mzt_close_all_popups(ui);
+
+    step = "Search Ranking edits without Radio weights";
+    mzt_dialogs_open(ui, MZT_DLG_RANKING, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "ranking-config-get"),
+        "\"ok\":true,\"weights\":[{\"key\":\"rating\",\"value\":3.0}],"
+        "\"rules\":[{\"kind\":\"preferredDirectory\",\"param\":\"/music/preferred\",\"enabled\":true,\"dir\":\"desc\"},"
+        "{\"kind\":\"relevance\",\"enabled\":true,\"dir\":\"desc\"}],"
+        "\"excludes\":[{\"glob\":\"*/draft/*\",\"scope\":\"path\"}]")) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0, "Preferred directory: /music/preferred") ||
+        !smoke_frame_has_text(&frame, 0, "Path: */draft/*") ||
+        !smoke_click_label(ui, ipc, &frame, "Down")) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        strcmp(ui->dlg.ranking_draft.rules[1].kind, "preferredDirectory") != 0 ||
+        !smoke_click_label(ui, ipc, &frame, "Glob pattern")) goto done;
+    send_text_ev(ui, ipc, "*bootleg*");
+    if (!smoke_click_label(ui, ipc, &frame, "Path") ||
+        !smoke_click_label(ui, ipc, &frame, "Add exclusion") ||
+        !smoke_click_label(ui, ipc, &frame, "Save")) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"command\":\"ranking-config-set\"") || strstr(wire, "\"weights\"") ||
+        !strstr(wire, "\"param\":\"/music/preferred\"") ||
+        !strstr(wire, "\"glob\":\"*bootleg*\",\"scope\":\"any\"")) goto done;
+    mzt_dialogs_close(ui, NULL);
+
+    step = "imported taste seed and active status";
+    mzt_dialogs_open(ui, MZT_DLG_TASTE_PROFILE, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "taste-profile-status"),
+        "\"ok\":true,\"taste_seeds\":[\"Evening Jazz\",\"Saturday\"] ,\"active_taste_seed\":\"Evening Jazz\","
+        "\"top_artists\":[{\"name\":\"Analytics Artist\",\"plays\":20}]")) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0, "Evening Jazz") ||
+        !smoke_frame_has_text(&frame, 0, "Analytics Artist") ||
+        !smoke_click_label(ui, ipc, &frame, "Imported seeds (2)") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0, "Evening Jazz (active)") ||
+        !smoke_frame_has_text(&frame, 0, "Saturday") || ui->dlg.combo.count != 2) goto done;
+    mzt_dialogs_close(ui, NULL);
+
+    step = "Last.fm and vault use separate fields";
+    mzt_scrobbler_dest lastfm = {.id = "lastfm", .name = "Last.fm", .username = "listener"};
+    mzt_dialogs_open_scrobble_creds(ui, &lastfm, ipc, NULL);
+    (void)smoke_peer_drain_and_ack(peer, ipc, NULL, 0);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+    if (!smoke_frame_has_text(&frame, 0, "listener") || !smoke_frame_has_text(&frame, 0, "Last.fm API key")) {
+        fprintf(stderr, "Last.fm render active=%d username=%s username_drawn=%d key_drawn=%d hits=%d\n",
+                ui->dlg.active, p6_text_input_text(&ui->dlg.inputs[2]),
+                smoke_frame_has_text(&frame, 0, "listener"),
+                smoke_frame_has_text(&frame, 0, "Last.fm API key"), ui->dlg.hit_count);
+        goto done;
+    }
+    step = "Last.fm protects API secret and vault passphrase independently";
+    (void)p6_text_input_set_text(&ui->dlg.inputs[1], "fixture-key");
+    if (!smoke_click_label(ui, ipc, &frame, "Last.fm API secret")) goto done;
+    send_text_ev(ui, ipc, "fixture-api-secret");
+    if (ui->dlg.scrob_api_secret_pw.byte_len == 0U ||
+        !smoke_click_label(ui, ipc, &frame, "Vault passphrase")) goto done;
+    send_text_ev(ui, ipc, "fixture-passphrase");
+    if (ui->dlg.scrob_vault_pass_pw.byte_len == 0U ||
+        !smoke_click_label(ui, ipc, &frame, "Unlock vault...")) goto done;
+    step = "vault IPC contains only the passphrase";
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "fixture-passphrase") || strstr(wire, "fixture-api-secret") ||
+        !smoke_click_label(ui, ipc, &frame, "Save credentials")) goto done;
+    step = "credentials IPC carries Last.fm username, API key and API secret";
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"username\":\"listener\"") || !strstr(wire, "\"api_key\":\"fixture-key\"") ||
+        !strstr(wire, "\"api_secret\":\"fixture-api-secret\"") || strstr(wire, "fixture-passphrase") ||
+        !mzt_dialogs_secret_is_zeroed(ui)) goto done;
+
+    step = "genre vocabulary filter and report columns";
+    mzt_dialogs_open(ui, MZT_DLG_GENRE_CURATION, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "genre-curation-status"),
+        "\"ok\":true,\"genres\":[{\"name\":\"Bop\",\"canonical\":\"Bebop\",\"status\":\"alias\",\"idf\":1.125,"
+        "\"sample_artists\":[\"Dizzy\"],\"flags\":[\"rare\"]},{\"name\":\"Drone\",\"canonical\":\"Drone\"}]")) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_label(ui, ipc, &frame, "Vocabulary") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0, "Sample artists") || !smoke_frame_has_text(&frame, 0, "Flags") ||
+        !smoke_frame_has_text(&frame, 0, "Dizzy") || !smoke_frame_has_text(&frame, 0, "Drone") ||
+        !smoke_click_label(ui, ipc, &frame, "Filter vocabulary...")) goto done;
+    send_text_ev(ui, ipc, "Dizzy");
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0, "Bebop") || smoke_frame_has_text(&frame, 0, "Drone")) goto done;
+    mzt_dialogs_close(ui, NULL);
+
+    step = "analysis model, phase and power";
+    mzt_dialogs_open(ui, MZT_DLG_AUDIO_ANALYSIS, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "analysis-status"),
+        "\"ok\":true,\"available\":true,\"phase\":\"Embedding\",\"elapsed_secs\":23,\"embedded_groups\":4,"
+        "\"embedding_model\":\"test-model\",\"dsp_version\":\"dsp-a\",\"expected_dsp_version\":\"dsp-b\","
+        "\"index_maintenance_running\":true")) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0, "Embedding") || !smoke_frame_has_text(&frame, 0, "test-model") ||
+        !smoke_click_label(ui, ipc, &frame, "Background") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_label(ui, ipc, &frame, "Balanced") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_label(ui, ipc, &frame, "Start Analysis")) goto done;
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"command\":\"analysis-start\"") || !strstr(wire, "\"power\":1")) goto done;
+    mzt_dialogs_close(ui, NULL);
+
+    step = "Radio profile undo and redo";
+    mzt_dialogs_open(ui, MZT_DLG_RADIO_CUSTOM, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "radio-profiles-list"),
+        "\"ok\":true,\"profiles\":[],\"can_undo\":true,\"can_redo\":true")) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_label(ui, ipc, &frame, "Undo") ||
+        !smoke_click_label(ui, ipc, &frame, "Redo")) goto done;
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"command\":\"radio-profile-undo\"") || !strstr(wire, "\"command\":\"radio-profile-redo\"")) goto done;
+    mzt_dialogs_close(ui, NULL);
+
+    step = "Queue diff detour toggle and Playlist undo scope";
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    ui->active_modal = MZT_MODAL_QUEUE_DIFF;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_label(ui, ipc, &frame, "Include temporary detours")) goto done;
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!ui->diff_include_ephemeral || !strstr(wire, "\"include_ephemeral\":true")) goto done;
+    mzt_close_all_popups(ui);
+    mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
+    send_key_ev(ui, ipc, SDLK_Z, SDL_KMOD_CTRL);
+    send_key_ev(ui, ipc, SDLK_Z, SDL_KMOD_CTRL | SDL_KMOD_SHIFT);
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (strstr(wire, "\"command\":\"queue-undo\"") || strstr(wire, "\"command\":\"queue-redo\"") ||
+        strcmp(ui->status_notice, "Playlist redo is unavailable") != 0) goto done;
+
+    step = "Playlist Enter and double-click send the item ordinal";
+    if (!mzt_ipc_fetch_playlists(ipc)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "playlists-list"),
+        "\"ok\":true,\"playlists\":[{\"id\":79,\"name\":\"Activation fixture\",\"item_count\":3}]")) goto done;
+    step = "Playlist activation fixture loads";
+    ui->selected_playlist = 0;
+    ui->selected_is_snapshot = false;
+    if (!mzt_ipc_fetch_playlist_tracks(ipc, 79, NULL, 0, 0)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "playlist-tracks"),
+        "\"ok\":true,\"items\":[{\"ordinal\":0,\"status\":\"pending\",\"track\":{\"title\":\"Pending\"}},"
+        "{\"ordinal\":1,\"status\":\"matched\",\"track\":{\"path\":\"/one.wav\",\"title\":\"One\"}},"
+        "{\"ordinal\":2,\"status\":\"matched\",\"track\":{\"path\":\"/two.wav\",\"title\":\"Two\"}}]")) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || ui->vis_row_count < 3) {
+        fprintf(stderr, "Playlist fixture count=%zu, loaded id=%lld, track count=%zu, visible=%d\n",
+                st->playlist_count, (long long)st->loaded_playlist_id, st->playlist_track_count, ui->vis_row_count);
+        goto done;
+    }
+    step = "Playlist Enter refuses a pending row";
+    mzt_sel_set_single(ui, 0);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (strstr(wire, "\"command\":\"playlist-play\"") || !strstr(ui->status_notice, "missing or unresolved")) goto done;
+    step = "Playlist Enter sends the first playable ordinal";
+    mzt_sel_set_single(ui, 1);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"command\":\"playlist-play\"") || !strstr(wire, "\"index\":1")) goto done;
+    step = "Playlist double-click sends the second playable ordinal";
+    gishur_rect row;
+    if (!find_visible_rect(ui, &ui->last_gframe, ID_ROW_BASE + UINT64_C(32), &row)) goto done;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, row.x + 20.0f, row.y + row.height * 0.5f, 2U);
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"command\":\"playlist-play\"") || !strstr(wire, "\"index\":2")) goto done;
+
+    step = "Album Play requests the whole album";
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    if (!mzt_ipc_fetch_library_albums(ipc, "album_artist", "", "", "", "", 0, 16)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "library-albums"),
+        "\"ok\":true,\"albums\":[{\"title\":\"Whole Album\",\"selection_key\":\"album-fixture\","
+        "\"album_artist\":\"Fixture Artist\",\"track_count\":2,\"representative_path\":\"/music/one.flac\"}]")) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+    gishur_box album;
+    if (!mzt_find_box(&ui->last_gframe, ID_ALBUM_TILE_BASE, &album) ||
+        !mzt_ui_open_context_menu_at(ui, album.x + 8.0f, album.y + 8.0f, st) ||
+        !smoke_invoke_context_label(ui, ipc, "Play Album")) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"albums\":[\"album-fixture\"]") ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "library-tracks"),
+                     "\"ok\":true,\"revision\":1,\"tracks\":[{\"path\":\"/music/one.flac\"},{\"path\":\"/music/two.flac\"}]")) goto done;
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"command\":\"enqueue\"") || !strstr(wire, "\"play\":true") ||
+        !strstr(wire, "\"paths\":[\"/music/one.flac\",\"/music/two.flac\"]")) goto done;
+
+    step = "Files context import uses a one-time directory scan";
+    mzt_ui_set_view(ui, MZT_VIEW_FILES);
+    cat_copy(ui->files_current_path, sizeof(ui->files_current_path), "/music/import");
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+    gishur_box table;
+    if (!mzt_find_box(&ui->last_gframe, ID_LIST_VIEWPORT, &table) ||
+        !mzt_ui_open_context_menu_at(ui, table.x + 20.0f, table.y + table.height - 10.0f, st) ||
+        !smoke_invoke_context_label(ui, ipc, "Import directory into library")) goto done;
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    ok = strstr(wire, "\"command\":\"files-import-directory\"") != NULL &&
+         strstr(wire, "\"directory\":\"/music/import\"") != NULL &&
+         strstr(wire, "library-roots-add") == NULL && strstr(wire, "library-scan-start") == NULL;
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: s3b_fixes_dialogs_ipc_ok failed (%s)\n", step);
+    if (pair[0] >= 0) close(pair[0]);
+    if (pair[1] >= 0) close(pair[1]);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                              int width, int height, const char *layout_roundtrip_path) {
     if (ui == NULL || ipc == NULL || rnd == NULL) return false;
@@ -8235,6 +8501,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_overlay_containment(rnd, width, height)) return false;
     if (!smoke_browse_history(rnd, width, height) || !smoke_live_browse_history(rnd)) return false;
     if (!smoke_drawer_track_identity(rnd, width, height)) return false;
+    if (!smoke_s3b_fixes_dialogs_ipc(rnd, width, height)) return false;
 
     if (!smoke_s3a_persistence(&ui->paths, ipc, rnd)) return false;
 
@@ -8262,6 +8529,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"track_entity_links_ok\":true,\"track_detail_owners_ok\":true,\"live_sidebar_track_info_ok\":true,\"initial_library_tracks_ok\":true,"
            "\"history_hydration_and_vault_sync_ok\":true,"
            "\"overlay_containment_ok\":true,\"browse_history_ok\":true,\"drawer_track_identity_ok\":true,"
+           "\"s3b_fixes_dialogs_ipc_ok\":true,"
            "\"r4_pins_5_to_9_ok\":true,"
            "\"r4_pins_1_to_4_10_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",

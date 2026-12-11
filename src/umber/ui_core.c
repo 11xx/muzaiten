@@ -152,8 +152,6 @@ static const mzt_menu_entry MENU_EXTENSIONS_ITEMS[] = {
     {"Extensions catalogue", "7", false, false, false, MZT_ACT_EXT_CATALOGUE},
     {"Manage extensions", "Ctrl+Shift+A", false, false, false, MZT_ACT_EXT_MANAGE},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
-    {"YouTube Music: Library", NULL, false, false, false, MZT_ACT_EXT_YTM_LIBRARY},
-    {"YouTube Music: Playlists", NULL, false, false, false, MZT_ACT_EXT_YTM_PLAYLISTS},
 };
 
 static const mzt_menu_entry MENU_SETTINGS_ITEMS[] = {
@@ -194,6 +192,45 @@ static const mzt_menu_def MZT_MENUS[10] = {
     {MENU_SETTINGS_ITEMS,   (int)(sizeof(MENU_SETTINGS_ITEMS) / sizeof(MENU_SETTINGS_ITEMS[0]))},
     {MENU_HELP_ITEMS,       (int)(sizeof(MENU_HELP_ITEMS) / sizeof(MENU_HELP_ITEMS[0]))},
 };
+
+static bool push_top_extension_item(mzt_ui *ui, const mzt_ext_info *ext,
+                                    const char *id, const char *label, bool invoke, bool needs_input) {
+    if (ui->top_extension_count == ui->top_extension_cap) {
+        size_t cap = ui->top_extension_cap ? ui->top_extension_cap * 2U : 16U;
+        mzt_top_extension_item *items = realloc(ui->top_extension_items, cap * sizeof(*items));
+        if (items == NULL) return false;
+        ui->top_extension_items = items;
+        ui->top_extension_cap = cap;
+    }
+    mzt_top_extension_item *item = &ui->top_extension_items[ui->top_extension_count++];
+    item->invoke = invoke;
+    item->needs_input = needs_input;
+    cat_copy(item->extension_id, sizeof(item->extension_id), ext->id);
+    cat_copy(item->target, sizeof(item->target), id);
+    snprintf(item->label, sizeof(item->label), "%s: %s", ext->name[0] ? ext->name : ext->id, label);
+    return true;
+}
+
+void mzt_build_top_extension_items(mzt_ui *ui, const mzt_ipc_state *st) {
+    ui->top_extension_count = 0U;
+    if (st == NULL) return;
+    for (size_t ei = 0; ei < st->extension_count; ++ei) {
+        const mzt_ext_info *ext = &st->extensions[ei];
+        if (mzt_ext_can_browse(ext)) {
+            if (ext->destination_count == 0 &&
+                !push_top_extension_item(ui, ext, "", "Catalogue", false, false)) return;
+            for (int di = 0; di < ext->destination_count; ++di) {
+                const mzt_ext_dest *dest = &ext->destinations[di];
+                if (!push_top_extension_item(ui, ext, dest->id, dest->label, false, false)) return;
+            }
+        }
+        for (int ai = 0; ai < ext->action_count; ++ai) {
+            const mzt_ext_action_def *action = &ext->actions[ai];
+            if (mzt_ext_action_can_invoke(ext, action) &&
+                !push_top_extension_item(ui, ext, action->id, action->label, true, action->needs_input)) return;
+        }
+    }
+}
 
 const mzt_menu_def *mzt_get_menu_def(int menu_idx) {
     if (menu_idx < 0 || menu_idx >= 10) return NULL;
@@ -2646,6 +2683,7 @@ void mzt_ui_destroy(mzt_ui *ui) {
         free(history);
     }
     free(ui->ext_hits);
+    free(ui->top_extension_items);
     free(ui->ext_drop_items);
     free(ui->ext_mgr_hits);
     mzt_dialogs_destroy(ui);
@@ -2690,7 +2728,7 @@ void mzt_ui_set_paths(mzt_ui *ui, const mzt_paths *paths) {
     mzt_ext_prefs_load(ui);
 }
 
-static const char *effective_group_mode(const mzt_ui *ui) {
+const char *mzt_effective_group_mode(const mzt_ui *ui) {
     if (ui != NULL && ui->layout.artists_group_by[0] != '\0') {
         return ui->layout.artists_group_by;
     }
@@ -4839,6 +4877,12 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         return;
     }
 
+    if (ui->dlg.active == MZT_DLG_TASTE_PROFILE && ui->dlg.taste_radio_rev != st->radio_push_rev) {
+        if (mzt_ipc_taste_profile_status(ipc)) ui->dlg.taste_radio_rev = st->radio_push_rev;
+    }
+    if (ui->dlg.active == MZT_DLG_AUDIO_ANALYSIS && ui->dlg.analysis_seen_rev != st->analysis_push_rev) {
+        if (mzt_ipc_analysis_status(ipc)) ui->dlg.analysis_seen_rev = st->analysis_push_rev;
+    }
     /* Mark stale GPU cover textures whenever artwork_updated invalidation pushes arrive,
      * draining every queued path from the bounded ring so bursts never wipe the cache. */
     if (ui->live_seen_art_inval_rev != st->artwork_invalidation_rev) {
@@ -4891,7 +4935,7 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     mzt_ensure_queue_slice_coverage(ui, ipc);
 
     /* 1. Keep Library facets, albums, and tracks synchronized with runtime IPC v2. */
-    const char *gmode = effective_group_mode(ui);
+    const char *gmode = mzt_effective_group_mode(ui);
     const char *asort = ui->layout.albums_sort[0] ? ui->layout.albums_sort : "year";
     const char *adir = ui->layout.albums_sort_desc ? "desc" : "asc";
     int art_res = ui->layout.album_art_resolution >= 128 ? ui->layout.album_art_resolution : 256;
@@ -5111,6 +5155,14 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
 
     /* 3. Debounced live Search v2 (60 ms typing debounce, uncapped scroll-append pagination). */
     if (ui->view == MZT_VIEW_SEARCH) {
+        (void)mzt_ipc_search_status(ipc);
+        if (ui->live_search_ranking_rev != st->search_ranking_rev) {
+            ui->live_search_ranking_rev = st->search_ranking_rev;
+            if (p6_text_input_text(&ui->search_input)[0] != '\0') {
+                ui->live_search_dirty = true;
+                ui->live_search_dirty_ms = 0.0;
+            }
+        }
         const char *sq = p6_text_input_text(&ui->search_input);
         bool query_changed = strcmp(mzt_str_or_empty(ui->live_search_sent), sq) != 0 ||
                              ui->live_search_fuzzy_sent != ui->live_search_fuzzy;

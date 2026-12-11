@@ -9,6 +9,7 @@
 // Thread affinity: all slots execute on the worker thread (via queued
 // connections).  All signals are queued back to the GUI thread.
 
+#include "search/ResultRanker.h"
 #include "search/Exclusion.h"
 #include "search/IndexCache.h"
 #include "search/NarrowingCache.h"
@@ -91,6 +92,7 @@ public slots:
 
     // Update the exclusion rules; compiled once and applied to every query.
     void setExclusions(QVector<Search::ExcludeRule> rules);
+    void setDetailedRanking(const RankConfig &config);
 
     // Patch a track rating in place inside the resident index (and optionally
     // rewrite the on-disk cache) without re-reading Core or SQLite.
@@ -140,6 +142,7 @@ private:
     SearchIndex m_index;       // live, queryable index
     SearchIndex m_staging;     // background-refresh build target, swapped into m_index when done
     ExclusionSet m_excludes;
+    ResultRanker m_detailedRanker;
     NarrowingCache m_narrowingCache;
     quint64 m_exclusionVersion = 0;
     std::atomic<quint64> m_latestQueryId{0};

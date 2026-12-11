@@ -361,23 +361,40 @@ typedef struct mzt_taste_profile {
     mzt_taste_exclusion *exclusions;
     size_t exclusion_count;
     size_t exclusion_cap;
+    char (*seeds)[192];
+    size_t seed_count;
+    char active_seed[192];
 } mzt_taste_profile;
 
-typedef struct mzt_ranking_weight {
-    char key[64];
-    char label[128];
-    double value;
-    double min_val;
-    double max_val;
-    double default_val;
-    double step;
-} mzt_ranking_weight;
+typedef struct mzt_rank_rule {
+    char kind[32];
+    char field[48];
+    char param[PATH_MAX];
+    bool descending;
+    bool enabled;
+} mzt_rank_rule;
+
+typedef struct mzt_rank_exclude {
+    char glob[PATH_MAX];
+    bool any_field;
+} mzt_rank_exclude;
+
+typedef struct mzt_search_ranking {
+    mzt_rank_rule *rules;
+    size_t rule_count;
+    mzt_rank_exclude *excludes;
+    size_t exclude_count;
+} mzt_search_ranking;
 
 typedef struct mzt_genre_entry {
     char name[128];
     char canonical[128];
     int track_count;
     bool hidden;
+    char status[48];
+    double idf;
+    char sample_artists[384];
+    char flags[192];
 } mzt_genre_entry;
 
 typedef struct mzt_genre_alias {
@@ -396,6 +413,13 @@ typedef struct mzt_analysis_status {
     int failed;
     int total;
     double progress;
+    char phase[96];
+    double elapsed_secs;
+    int embedded_groups;
+    char embedding_model[128];
+    char dsp_version[64];
+    char expected_dsp_version[64];
+    bool index_maintenance_running;
 } mzt_analysis_status;
 
 typedef struct mzt_semantic_hit {
@@ -507,6 +531,7 @@ typedef struct mzt_ext_action_def {
     char label[128];
     char placement[32];
     bool has_catalogue;
+    bool needs_input;
 } mzt_ext_action_def;
 
 typedef struct mzt_ext_info {
@@ -712,7 +737,7 @@ typedef struct mzt_ipc_state {
 
     /* Domain push-delta generation counters */
     uint64_t library_push_rev;
-    uint64_t search_push_rev;
+    uint64_t search_ranking_rev;
     uint64_t artwork_push_rev;
     uint64_t artwork_invalidation_rev;
     char art_inval_ring[64][PATH_MAX];
@@ -738,6 +763,8 @@ typedef struct mzt_ipc_state {
     double volume_percent;
     char repeat_mode[32];
     char shuffle_mode[32];
+    int library_shuffle_percent;
+    int radio_shuffle_percent;
     bool repeat_ipc_unsupported;
     bool shuffle_ipc_unsupported;
     char play_instance_id[128];
@@ -869,6 +896,7 @@ typedef struct mzt_ipc_state {
     size_t search_hit_cap;
     uint64_t search_query_id;
     char search_index_state[32];
+    bool search_status_requested;
     int search_indexed_tracks;
     int search_total_matches;
     int search_hidden_count;
@@ -901,6 +929,10 @@ typedef struct mzt_ipc_state {
     mzt_playlist_track *playlist_tracks;
     size_t playlist_track_count;
     size_t playlist_track_cap;
+    char track_flags_path[512];
+    bool track_flags_ready;
+    bool track_flags_never_radio;
+    bool track_flags_no_learn;
     int64_t loaded_playlist_id;
     char loaded_playlist_core_id[128];
 
@@ -969,10 +1001,12 @@ typedef struct mzt_ipc_state {
     mzt_radio_config radio_cfg;
     mzt_taste_profile taste_profile;
 
-    mzt_ranking_weight *ranking_weights;
-    size_t ranking_weight_count;
-    size_t ranking_weight_cap;
+    mzt_search_ranking ranking;
+    uint64_t ranking_rev;
     bool ranking_loaded;
+    bool ranking_saving;
+    bool radio_can_undo;
+    bool radio_can_redo;
 
     mzt_genre_entry *genres;
     size_t genre_count;
@@ -983,6 +1017,8 @@ typedef struct mzt_ipc_state {
     bool genres_loaded;
 
     mzt_analysis_status analysis_status;
+    uint64_t analysis_push_rev;
+    bool analysis_status_pending;
     mzt_semantic_state semantic;
 
     mzt_checkpoint_entry *checkpoints;
@@ -1146,6 +1182,8 @@ bool mzt_ipc_seek_ms(mzt_ipc *c, int64_t ms);
 bool mzt_ipc_volume(mzt_ipc *c, double percent);
 bool mzt_ipc_repeat(mzt_ipc *c, const char *mode);
 bool mzt_ipc_shuffle(mzt_ipc *c, const char *mode);
+bool mzt_ipc_shuffle_percent(mzt_ipc *c, int library_percent, int radio_percent);
+bool mzt_ipc_search_status(mzt_ipc *c);
 void mzt_ipc_set_queue_slice_prefs(mzt_ipc *c, int limit, bool around_current);
 bool mzt_ipc_queue_jump(mzt_ipc *c, const char *occurrence_id, int fallback_index);
 bool mzt_ipc_queue_undo(mzt_ipc *c);
@@ -1164,7 +1202,7 @@ bool mzt_ipc_queue_play_next_paths(mzt_ipc *c, const char *const *paths, size_t 
 bool mzt_ipc_queue_remove(mzt_ipc *c, const char *occurrence_id, int fallback_row);
 bool mzt_ipc_queue_remove_many(mzt_ipc *c, const char *const *occurrences, const int *rows, size_t count);
 bool mzt_ipc_queue_load_more(mzt_ipc *c);
-bool mzt_ipc_fetch_queue_playlist_diff(mzt_ipc *c);
+bool mzt_ipc_fetch_queue_playlist_diff(mzt_ipc *c, bool include_ephemeral);
 bool mzt_ipc_queue_playlist_sync(mzt_ipc *c, const char *direction);
 bool mzt_ipc_play_file(mzt_ipc *c, const char *path);
 bool mzt_ipc_stop_after_set(mzt_ipc *c, const char *kind, int value);
@@ -1173,6 +1211,18 @@ static inline bool mzt_ipc_queue_set_autoplay(mzt_ipc *c, bool enabled) {
     return mzt_ipc_set_autoplay(c, enabled);
 }
 bool mzt_ipc_set_live_mirror(mzt_ipc *c, bool enabled);
+
+typedef enum mzt_library_queue_action {
+    MZT_LIBRARY_QUEUE_PLAY,
+    MZT_LIBRARY_QUEUE_NEXT,
+    MZT_LIBRARY_QUEUE_APPEND,
+} mzt_library_queue_action;
+
+bool mzt_ipc_queue_library(mzt_ipc *c, mzt_library_queue_action action, const char *group_mode,
+                           const char *artist, const char *const *albums, size_t album_count);
+bool mzt_ipc_queue_library_paths(mzt_ipc *c, mzt_library_queue_action action,
+                                 const char *const *paths, size_t count);
+bool mzt_ipc_files_import_directory(mzt_ipc *c, const char *directory);
 
 /* Library v2 */
 bool mzt_ipc_library_scan_start(mzt_ipc *c, bool force);
@@ -1194,6 +1244,7 @@ void mzt_ipc_ensure_active_details(mzt_ipc *c);
 void mzt_ipc_fetch_properties_details(mzt_ipc *c, const char *path, const char *conn_id);
 void mzt_ipc_clear_properties_details(mzt_ipc *c);
 void mzt_ipc_properties_flag_set(mzt_ipc *c, const char *flag, bool on);
+bool mzt_ipc_track_flags_get(mzt_ipc *c, const char *path);
 bool mzt_ipc_track_flags_set(mzt_ipc *c, const char *path, const char *flag, bool on);
 
 /* Artwork v2 */
@@ -1276,6 +1327,8 @@ bool mzt_ipc_scrobbler_credentials_set(mzt_ipc *c, const char *id, const char *u
                                        const char *endpoint, const char *token);
 bool mzt_ipc_scrobbler_credentials_set_ex(mzt_ipc *c, const char *id, const char *name,
                                           const char *username, const char *endpoint, const char *token);
+bool mzt_ipc_scrobbler_credentials_set_lastfm(mzt_ipc *c, const char *id, const char *username,
+                                              const char *api_key, const char *api_secret);
 bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const int64_t *ids, size_t count,
                                         const char *const *destinations, size_t dest_count);
 bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const mzt_history_row *row);
@@ -1335,12 +1388,15 @@ bool mzt_ipc_radio_refresh(mzt_ipc *c);
 bool mzt_ipc_taste_profile_status(mzt_ipc *c);
 bool mzt_ipc_taste_profile_exclude(mzt_ipc *c, const char *action, const char *kind, const char *value);
 bool mzt_ipc_ranking_config_get(mzt_ipc *c);
-bool mzt_ipc_ranking_config_set(mzt_ipc *c, const mzt_ranking_weight *weights, size_t count, bool reset);
+bool mzt_ipc_ranking_config_set(mzt_ipc *c, const mzt_search_ranking *ranking);
+bool mzt_search_ranking_copy(mzt_search_ranking *dst, const mzt_search_ranking *src);
+void mzt_search_ranking_clear(mzt_search_ranking *cfg);
+bool mzt_ipc_radio_profile_history(mzt_ipc *c, bool redo);
 bool mzt_ipc_genre_curation_status(mzt_ipc *c);
 bool mzt_ipc_genre_curation_set(mzt_ipc *c, const char *action, const char *genre,
                                 const char *target, bool hidden);
 bool mzt_ipc_analysis_status(mzt_ipc *c);
-bool mzt_ipc_analysis_start(mzt_ipc *c, bool force);
+bool mzt_ipc_analysis_start(mzt_ipc *c, bool force, int power);
 bool mzt_ipc_analysis_cancel(mzt_ipc *c);
 bool mzt_ipc_semantic_search_status(mzt_ipc *c);
 bool mzt_ipc_semantic_search_query(mzt_ipc *c, const char *query, int limit);
@@ -1376,6 +1432,7 @@ bool mzt_ipc_rate_album(mzt_ipc *c, const char *album_artist, const char *album_
 bool mzt_ipc_radio_status(mzt_ipc *c);
 bool mzt_ipc_radio_toggle(mzt_ipc *c, const char *artist, const char *seed_path);
 bool mzt_ipc_start_radio(mzt_ipc *c, const char *path);
+bool mzt_ipc_start_taste_radio(mzt_ipc *c, const char *seed);
 bool mzt_ipc_start_artist_radio(mzt_ipc *c, const char *artist);
 bool mzt_ipc_start_mix(mzt_ipc *c, const char *mode);
 bool mzt_ipc_radio_set_adventurous(mzt_ipc *c, bool adventurous);
@@ -1383,6 +1440,8 @@ bool mzt_ipc_stop_radio(mzt_ipc *c);
 
 /* Extensions Catalogue, Manager, Sign-In & Secret Vault v2 */
 bool mzt_ext_can_browse(const mzt_ext_info *e);
+bool mzt_ext_action_can_invoke(const mzt_ext_info *e, const mzt_ext_action_def *action);
+bool mzt_ipc_extensions_invoke(mzt_ipc *c, const char *id, const char *action, const char *input);
 bool mzt_ipc_fetch_extensions_list(mzt_ipc *c);
 bool mzt_ipc_fetch_extensions_status(mzt_ipc *c);
 bool mzt_ipc_ext_catalogue_open(mzt_ipc *c, const char *extension_id, const char *destination);

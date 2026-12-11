@@ -152,6 +152,7 @@ typedef enum mzt_prompt_action {
     MZT_PROMPT_NEW_PLAYLIST_WITH_PATHS,
     MZT_PROMPT_RENAME_PLAYLIST,
     MZT_PROMPT_SAVE_QUEUE_AS,
+    MZT_PROMPT_EXTENSION_ACTION,
 } mzt_prompt_action;
 
 typedef enum mzt_pl_sb_kind {
@@ -324,6 +325,14 @@ typedef struct mzt_ext_discovered_shelf {
     char title[128];
 } mzt_ext_discovered_shelf;
 
+typedef struct mzt_top_extension_item {
+    bool invoke;
+    bool needs_input;
+    char extension_id[96];
+    char target[65];
+    char label[260];
+} mzt_top_extension_item;
+
 typedef struct mzt_ext_drop_item {
     bool is_sep;
     bool is_header;
@@ -375,6 +384,7 @@ typedef struct mzt_ctx_menu {
     char target_conn_id[128];
     char target_title[192];
     char target_artist[192];
+    char target_library_key[192];
     char target_album[192];
     char target_occ[128];
     mzt_track_navigation target_navigation;
@@ -819,8 +829,6 @@ typedef enum mzt_menu_action {
     /* Extensions */
     MZT_ACT_EXT_CATALOGUE,
     MZT_ACT_EXT_MANAGE,
-    MZT_ACT_EXT_YTM_LIBRARY,
-    MZT_ACT_EXT_YTM_PLAYLISTS,
 
     /* Settings */
     MZT_ACT_SET_PREFS,
@@ -863,6 +871,8 @@ typedef struct mzt_menu_def {
     int count;
 } mzt_menu_def;
 
+void mzt_build_top_extension_items(mzt_ui *ui, const mzt_ipc_state *st);
+void mzt_ctx_sync_track_flags(mzt_ui *ui, const mzt_ipc_state *st);
 const mzt_menu_def *mzt_get_menu_def(int menu_idx);
 
 typedef struct mzt_text_style {
@@ -1291,6 +1301,7 @@ struct mzt_ui {
     bool album_sort_dropdown_open;
     bool files_root_dropdown_open;
     bool diff_modal_open;
+    bool diff_include_ephemeral;
     bool menu_show_guessed_meta;
     bool menu_compact_menu;
     bool menu_tray_icon;
@@ -1322,6 +1333,9 @@ struct mzt_ui {
     mzt_popup_rect popup_ext_acct_rect;
     mzt_popup_rect popup_ext_dest_overflow_rect;
     int ext_dest_overflow_first;
+    mzt_top_extension_item *top_extension_items;
+    size_t top_extension_count;
+    size_t top_extension_cap;
     mzt_ext_drop_item *ext_drop_items;
     int ext_drop_count;
     int ext_drop_cap;
@@ -1338,6 +1352,7 @@ struct mzt_ui {
     mzt_popup_rect popup_files_root_rect;
     mzt_popup_rect popup_add_pl_list_rect;
     mzt_popup_rect popup_add_pl_new_rect;
+    mzt_popup_rect popup_diff_include_rect;
     mzt_popup_rect popup_diff_list_rect;
     mzt_popup_rect popup_diff_btn_update_rect;
     mzt_popup_rect popup_diff_btn_reset_rect;
@@ -1350,6 +1365,8 @@ struct mzt_ui {
     char prompt_ok_label[48];
     int64_t prompt_target_pl_id;
     char prompt_target_pl_core_id[128];
+    char prompt_extension_id[96];
+    char prompt_extension_action[65];
     p6_text_input modal_text_input;
     mzt_popup_rect popup_prompt_input_rect;
     mzt_popup_rect popup_prompt_ok_rect;
@@ -1580,6 +1597,7 @@ struct mzt_ui {
     int live_lib_track_req_off;
     bool live_radio_init_requested;
 
+    uint64_t live_search_ranking_rev;
     bool live_search_dirty;
     double live_search_dirty_ms;
     char *live_search_sent;
@@ -1912,6 +1930,7 @@ void mzt_hist_hits_clear(mzt_ui *ui);
 bool mzt_hist_hits_push(mzt_ui *ui, mzt_hist_hit_kind kind, const gishur_box *rect, int index, int aux);
 const mzt_hist_hit *mzt_hist_hit_at(const mzt_ui *ui, float mx, float my);
 bool mzt_album_is_marked(const mzt_ui *ui, const char *key);
+const char *mzt_effective_group_mode(const mzt_ui *ui);
 void mzt_album_mark_clear(mzt_ui *ui);
 bool mzt_album_mark_add(mzt_ui *ui, const char *key);
 void mzt_album_mark_remove(mzt_ui *ui, const char *key);

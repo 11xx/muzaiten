@@ -115,6 +115,10 @@ typedef struct mzt_dialog_state {
     /* Protected password field for scrobbler API tokens / secrets */
     char scrob_token_buf[256];
     p6_password_field scrob_token_pw;
+    char scrob_api_secret_buf[256];
+    p6_password_field scrob_api_secret_pw;
+    char scrob_vault_pass_buf[256];
+    p6_password_field scrob_vault_pass_pw;
     bool scrob_token_reveal;
     bool scrob_edit_mode;
     char scrob_edit_id[96];
@@ -162,13 +166,23 @@ typedef struct mzt_dialog_state {
     int radio_anchor_idx; /* 0=seed, 1=artist, 2=taste, 3=queue */
     bool radio_adventurous;
 
+    char taste_selected_seed[192];
+    uint64_t taste_radio_rev;
     int taste_tab;       /* 0=Artists, 1=Genres, 2=Tracks, 3=Exclusions */
     int taste_excl_kind; /* 0=artist, 1=genre, 2=track */
 
-    double *ranking_draft;
-    size_t ranking_draft_count;
-    size_t ranking_draft_cap;
+    mzt_search_ranking ranking_draft;
+    uint64_t ranking_draft_rev;
+    bool ranking_draft_loaded;
     bool ranking_draft_dirty;
+    bool ranking_save_pending;
+    int rank_add_kind;
+    bool rank_exclude_any;
+    int analysis_power;
+    uint64_t analysis_seen_rev;
+    int library_shuffle_percent;
+    int radio_shuffle_percent;
+    bool shuffle_draft_dirty;
 
     int selected_genre_idx;
     bool legacy_adopt_ratings;
@@ -233,7 +247,6 @@ typedef struct mzt_dialog_state {
     bool link_add_open;
     int link_selected_idx;
     bool pl_exact_only;
-    int taste_seed_idx;
     int rank_selected_idx;
     int sem_selected_idx;
 } mzt_dialog_state;

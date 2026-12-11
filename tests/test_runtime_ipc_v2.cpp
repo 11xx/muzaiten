@@ -5,6 +5,7 @@
 #include "core/MetadataBlob.h"
 #include "core/Track.h"
 #include "db/Database.h"
+#include "db/PlaylistDatabase.h"
 #include "db/SettingsStore.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
@@ -849,6 +850,7 @@ private slots:
     void umberActorsAcrossDedupExpiry();
     void pausedExtensionQueueRecovery_data();
     void pausedExtensionQueueRecovery();
+    void playlistActivationSkipsUnplayableRows();
     void slice2ParityLegacy();
     void slice2ParityCore();
     void extensionStatusJsonSerializesDestinations();
@@ -2330,6 +2332,59 @@ void RuntimeIpcV2Test::multiplexedUncappedTrackAdvanceAndArtworkStatus()
     QVERIFY(shutdownRep.value(QStringLiteral("clean")).toBool());
     client.close();
     subscriber.close();
+}
+
+void RuntimeIpcV2Test::playlistActivationSkipsUnplayableRows()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY(fx.seed());
+    qint64 playlistId = 0;
+    {
+        PlaylistDatabase playlists(u"ipc-activation-fixture"_s);
+        QVERIFY(playlists.open(QDir(fx.dataDir).filePath(u"playlists.sqlite"_s)));
+        playlistId = playlists.createPlaylist(u"Activation order"_s);
+        QVERIFY(playlistId > 0);
+        PlaylistItem pending;
+        pending.status = PlaylistItemStatus::Pending;
+        pending.titleSnapshot = u"Unresolved recording"_s;
+        PlaylistItem first;
+        first.trackPath = fx.track1Path;
+        PlaylistItem second;
+        second.trackPath = fx.track2Path;
+        QCOMPARE(playlists.appendItems(playlistId, {pending, first, second}).size(), 3);
+    }
+
+    QVERIFY(fx.start());
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    QVERIFY(client.request(u"hello"_s, {{u"client_id"_s, u"playlist-activation"_s},
+                                        {u"access_tier"_s, u"interactive"_s}}).value(u"ok"_s).toBool());
+    const auto items = client.request(u"playlist-tracks"_s, {{u"id"_s, playlistId}}).value(u"items"_s).toArray();
+    QCOMPARE(items.size(), 3);
+    QCOMPARE(items.at(0).toObject().value(u"status"_s).toString(), u"pending"_s);
+
+    const auto activate = [&](int ordinal) {
+        return client.request(u"playlist-play"_s, {{u"id"_s, playlistId}, {u"index"_s, ordinal}});
+    };
+    const auto first = activate(1);
+    QVERIFY2(first.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(first).toJson()));
+    const auto queue = first.value(u"status"_s).toObject().value(u"queue"_s).toObject();
+    QCOMPARE(queue.value(u"count"_s).toInt(), 2);
+    QCOMPARE(queue.value(u"current_index"_s).toInt(-1), 0);
+    const auto tracks = client.request(u"queue"_s).value(u"tracks"_s).toArray();
+    QCOMPARE(tracks.at(0).toObject().value(u"path"_s).toString(), fx.track1Path);
+    QCOMPARE(tracks.at(1).toObject().value(u"path"_s).toString(), fx.track2Path);
+    const auto refused = activate(0);
+    QVERIFY(!refused.value(u"ok"_s).toBool());
+    QCOMPARE(refused.value(u"code"_s).toString(), u"unplayable-playlist-item"_s);
+    const auto after = client.request(u"status"_s).value(u"queue"_s).toObject();
+    QCOMPARE(after.value(u"revision"_s).toInteger(), queue.value(u"revision"_s).toInteger());
+    QCOMPARE(after.value(u"current_index"_s).toInt(-1), 0);
+    const auto second = activate(2);
+    QVERIFY(second.value(u"ok"_s).toBool());
+    QCOMPARE(second.value(u"status"_s).toObject().value(u"queue"_s).toObject()
+                 .value(u"current_index"_s).toInt(-1), 1);
 }
 
 void RuntimeIpcV2Test::slice2ParityLegacy()
@@ -4051,6 +4106,37 @@ void RuntimeIpcV2Test::slice5DialogsAndScrobblers()
         const QJsonObject redoRep = admin.request(QStringLiteral("radio-profile-redo"));
         QVERIFY(redoRep.value(QStringLiteral("ok")).toBool());
         QCOMPARE(redoRep.value(QStringLiteral("applied")).toBool(), true);
+
+        // Search-only edits affect the live index and preserve the active Radio weights.
+        const QJsonArray searchRules{QJsonObject{
+            {QStringLiteral("kind"), QStringLiteral("preferredDirectory")},
+            {QStringLiteral("param"), fx.album2Dir},
+            {QStringLiteral("enabled"), true},
+            {QStringLiteral("dir"), QStringLiteral("desc")},
+        }};
+        const QJsonArray searchExcludes{QJsonObject{
+            {QStringLiteral("glob"), QStringLiteral("*midnight-echo.wav")},
+            {QStringLiteral("scope"), QStringLiteral("path")},
+        }};
+        const auto searchBefore = admin.request(QStringLiteral("search-query"), {
+            {QStringLiteral("query"), QStringLiteral("artist:Artist")},
+        });
+        QVERIFY(searchBefore.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(searchBefore.value(QStringLiteral("hidden_matches")).toInt(-1), 0);
+        const auto searchRank = admin.request(QStringLiteral("ranking-config-set"), {
+            {QStringLiteral("rules"), searchRules},
+            {QStringLiteral("excludes"), searchExcludes},
+        });
+        QVERIFY(searchRank.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(searchRank.value(QStringLiteral("weights")), redoRep.value(QStringLiteral("weights")));
+        const auto filteredSearch = admin.request(QStringLiteral("search-query"), {
+            {QStringLiteral("query"), QStringLiteral("artist:Artist")},
+        });
+        QVERIFY(filteredSearch.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(filteredSearch.value(QStringLiteral("hidden_matches")).toInt(-1), 1);
+        QCOMPARE(filteredSearch.value(QStringLiteral("results")).toArray().at(0).toObject()
+                     .value(QStringLiteral("track")).toObject().value(QStringLiteral("path")).toString(),
+                 fx.track3Path);
 
         const QJsonObject rankReset = admin.request(QStringLiteral("ranking-config-set"), {
             {QStringLiteral("reset"), true},

@@ -2132,9 +2132,13 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
         gishur_box sumb = {mx + 18.0f, my + 40.0f, mw - 36.0f, 18.0f, gishur_attach_idx_invalid(), 0U};
         mzt_emit_text(ui, ID_ROOT, &sumb, sum_txt, STYLE_SMALL, th->text_secondary, false, false, 0U);
 
-        float list_h = mh - 122.0f;
+        gishur_box include = {mx + 18.0f, my + 62.0f, 224.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+        ui->popup_diff_include_rect = (mzt_popup_rect){include.x, include.y, include.width, include.height, true};
+        mzt_emit_adwaita_checkbox_row(ui, ID_ROOT, &include, "Include temporary detours", ui->diff_include_ephemeral,
+                                      mzt_point_in_box(ui->mouse_x, ui->mouse_y, &include), 0U);
+        float list_h = mh - 148.0f;
         if (list_h < 80.0f) list_h = 80.0f;
-        gishur_box list_b = {mx + 16.0f, my + 66.0f, mw - 32.0f, list_h, gishur_attach_idx_invalid(), 0U};
+        gishur_box list_b = {mx + 16.0f, my + 92.0f, mw - 32.0f, list_h, gishur_attach_idx_invalid(), 0U};
         ui->popup_diff_list_rect = (mzt_popup_rect){list_b.x, list_b.y, list_b.width, list_b.height, true};
         mzt_emit_fill(ui, ID_ROOT, &list_b, 4.0f, th->surface_content, 0U);
         mzt_emit_border(ui, ID_ROOT, &list_b, 4.0f, 1.0f, th->hairline_dark, 0U);
@@ -2559,6 +2563,8 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
          mzt_find_box_ui(ui, gf, (uint64_t)(ID_MENU_ITEM_BASE + ui->open_menu_idx), &anchor) ||
          (ui->menu_compact_menu && mzt_find_box_ui(ui, gf, ID_MENU_ITEM_BASE, &anchor)))) {
         const mzt_menu_def *md = mzt_get_menu_def(ui->open_menu_idx);
+        if (ui->open_menu_idx == 7) mzt_build_top_extension_items(ui, ipc);
+        size_t dynamic_count = ui->open_menu_idx == 7 ? ui->top_extension_count : 0U;
         if (md != NULL && md->count > 0) {
             float max_w = 210.0f;
             float total_h = 8.0f;
@@ -2575,6 +2581,12 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
                     total_h += 24.0f;
                 }
             }
+            for (size_t i = 0; i < dynamic_count; ++i) {
+                float need = 60.0f + mzt_measure_text_w(ui, ui->top_extension_items[i].label, STYLE_SMALL_MEDIUM);
+                max_w = fmaxf(max_w, need);
+                total_h += 24.0f;
+            }
+            max_w = fminf(max_w, vw - 8.0f);
             mzt_popup_scroll *scroll = &ui->popup_scroll[MZT_POPUP_SCROLL_MENU];
             if (scroll->owner != ui->open_menu_idx) {
                 mzt_popup_scroll_reset(ui, MZT_POPUP_SCROLL_MENU);
@@ -2600,8 +2612,10 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
             float content_y = py - popup_scroll_offset(ui, MZT_POPUP_SCROLL_MENU, content_h, total_h);
 
             float cy = content_y + 4.0f;
-            for (int i = 0; i < md->count; ++i) {
-                const mzt_menu_entry *e = &md->entries[i];
+            for (size_t i = 0; i < (size_t)md->count + dynamic_count; ++i) {
+                mzt_menu_entry dynamic = {0};
+                if (i >= (size_t)md->count) dynamic.label = ui->top_extension_items[i - (size_t)md->count].label;
+                const mzt_menu_entry *e = i < (size_t)md->count ? &md->entries[i] : &dynamic;
                 if (e->is_sep) {
                     mzt_emit_fill_xywh(ui, ID_MENU_STRIP, px + 6.0f, cy + 4.0f, max_w - 12.0f, 1.0f,
                                        0.0f, th->hairline_dark, pclip);
@@ -2634,7 +2648,8 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
                 float right_reserve = e->shortcut != NULL ? 76.0f : (e->has_submenu ? 22.0f : 8.0f);
                 gishur_box lb = {ib.x + 26.0f, ib.y, ib.width - 26.0f - right_reserve, ib.height,
                                  gishur_attach_idx_invalid(), 0U};
-                mzt_emit_text(ui, ID_MENU_STRIP, &lb, e->label, STYLE_SMALL_MEDIUM, fg, false, false, pclip);
+                mzt_emit_text(ui, ID_MENU_STRIP, &lb,
+                              mzt_arena_ellipsize(ui, e->label, lb.width, STYLE_SMALL_MEDIUM), STYLE_SMALL_MEDIUM, fg, false, false, pclip);
 
                 if (e->shortcut != NULL) {
                     gishur_box sb = {ib.x + ib.width - 80.0f, ib.y, 74.0f, ib.height,
@@ -3383,6 +3398,7 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
     }
 
     /* 7. Anchored Right-Click Context Menu */
+    mzt_ctx_sync_track_flags(ui, ipc);
     emit_context_menu(ui, vw, vh);
 
     /* 8. Bottom-left Floating Toast Bubble (never takes layout space) */
@@ -5617,14 +5633,14 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             const char *tel = NULL;
             if (live_v2) {
                 double ms = (double)(ipc->search_total_us > 0 ? ipc->search_total_us : ipc->search_match_us) / 1000.0;
+                const char *index_state = ipc->search_index_state[0] ? ipc->search_index_state : "checking";
                 if (ipc->search_pending) {
-                    tel = mzt_arena_printf(ui, "Searching %d... · %s", ipc->search_indexed_tracks, mode_s);
+                    tel = mzt_arena_printf(ui, "Searching... · Index %s", index_state);
                 } else if (search_q[0] == '\0') {
-                    tel = mzt_arena_printf(ui, "%d indexed · %s", ipc->search_indexed_tracks, mode_s);
+                    tel = mzt_arena_printf(ui, "Index %s · %d tracks · %s", index_state, ipc->search_indexed_tracks, mode_s);
                 } else {
-                    tel = mzt_arena_printf(ui, "%d / %d · %.1f ms · %s%s",
-                                           ipc->search_total_matches, ipc->search_indexed_tracks,
-                                           ms, mode_s, hid_s);
+                    tel = mzt_arena_printf(ui, "%d matches%s · Index %s · %.1f ms · %s",
+                                           ipc->search_total_matches, hid_s, index_state, ms, mode_s);
                 }
             } else {
                 tel = mzt_arena_printf(ui, "%llu / %d · %s%s",

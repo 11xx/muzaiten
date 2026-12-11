@@ -4,6 +4,14 @@
 
 ### Added
 
+- Umber's Extensions menu follows available extensions. Search ranking edits
+  ordered criteria and exclusion globs, and the Search summary shows index
+  status and hidden matches. Radio customization exposes profile history and
+  shuffle percentages.
+- Umber shows imported taste seeds, filterable genre vocabulary, and audio
+  analysis details and power. Last.fm credentials include API key and secret
+  fields, and vault actions use a separate passphrase field.
+
 - Umber Extensions and Files support Back and Forward with mouse buttons or
   Alt+Left and Alt+Right. Each extension keeps its catalogue visits. Files
   restores the directory, selection, and scroll position for each visit.
@@ -24,6 +32,10 @@
   folded sections, and separate Library and System folders in Files. Session
   changes are saved after a short idle period. Responsive Column Options now
   edits all six tables and exposes separate preferred and minimum widths.
+- Umber plays the selected playlist track when earlier entries are missing and
+  plays or queues complete albums and artists. Playlist shortcuts keep Queue
+  undo scoped to the Queue. Files can import a directory without saving it as a
+  scan root. PlayerBar links follow extension artist and album destinations.
 
 - Umber confines mouse and keyboard input to the active overlay and restores
   the initiating focus when it closes. History keeps independent destination

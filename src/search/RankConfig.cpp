@@ -119,8 +119,10 @@ RankConfig RankConfig::fromJsonString(const QString &json)
     if (json.trimmed().isEmpty()) return defaultConfig();
     const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8());
     if (!doc.isObject()) return defaultConfig();
-    const RankConfig c = fromJson(doc.object());
-    return c.rules.isEmpty() && c.excludes.isEmpty() ? defaultConfig() : c;
+    const QJsonObject config = doc.object();
+    if (!config.value(QStringLiteral("rules")).isArray()
+        && !config.value(QStringLiteral("excludes")).isArray()) return defaultConfig();
+    return fromJson(config);
 }
 
 QString RankConfig::toJsonString() const
