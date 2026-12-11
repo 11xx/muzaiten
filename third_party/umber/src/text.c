@@ -4,9 +4,11 @@
 #include "umber_base.h"
 
 #include <ft2build.h>
+#include FT_ADVANCES_H
 #include FT_FREETYPE_H
 #include FT_TRUETYPE_TABLES_H
 #include <hb-ft.h>
+#include <hb-ot.h>
 #include <hb.h>
 #include <limits.h>
 #include <math.h>
@@ -74,7 +76,10 @@ typedef struct sized {
     float raster_scale; /* atlas reduction for oversized fallback strikes */
     float strike_px; /* nominal ppem for fixed strikes */
     bool embolden;
-    int bold; /* synthetic bold horizontal smear and advance delta in px */
+    int bold; /* synthetic bold horizontal smear passes in px */
+    float bold_advance; /* synthetic bold horizontal advance and ink widening in px */
+    float hb_to_px; /* multiplier from HarfBuzz glyph coordinates to sized px */
+    bool unscaled_metrics; /* true when smooth scalable metrics come from exact font units */
     float ascent;
     float height;
     uint64_t serial;
@@ -125,8 +130,8 @@ typedef struct shaped {
 typedef struct run_glyph {
     uint32_t id;
     float x, y;
-    int16_t left, width;
-    int16_t top, height;
+    float left, width;
+    float top, height;
     uint32_t glyph_epoch;
     uint16_t glyph_slot;
 } run_glyph;
@@ -162,6 +167,7 @@ typedef struct measure_key {
     uint32_t family;
     int weight;
     uint32_t length;
+    bool smooth;
 } measure_key;
 
 typedef struct measure_entry {
@@ -175,6 +181,7 @@ typedef struct measure_entry {
     uint32_t key_length;
     uint32_t break_offset;
     uint32_t break_stored;
+    bool smooth;
     umber_extent extent;
 } measure_entry;
 
@@ -203,11 +210,12 @@ typedef struct tile {
 typedef struct glyph_ink {
     uint64_t serial;
     uint32_t glyph_id;
-    int16_t left, width, top, height;
+    float left, width, top, height;
 } glyph_ink;
 
 struct umber_text {
     FT_Library ft;
+    hb_font_funcs_t *unscaled_ft_funcs;
     face faces[MAX_FACES];
     int face_count;
     int family_count;
@@ -253,6 +261,7 @@ struct umber_text {
     hb_buffer_t *buffer;
     char error[256];
     bool measuring;
+    bool continuous;
     uint32_t hits, misses, evictions, shaped, run_hits, shaped_glyphs;
     uint32_t measured, measure_shaped, measure_hits;
     umber_text_stats stats;
@@ -441,6 +450,9 @@ void umber_text_close(umber_text *t) {
     if (t->buffer != NULL) {
         hb_buffer_destroy(t->buffer);
     }
+    if (t->unscaled_ft_funcs != NULL) {
+        hb_font_funcs_destroy(t->unscaled_ft_funcs);
+    }
     FT_Done_FreeType(t->ft);
     free(t->glyph_index);
     free(t->glyphs);
@@ -585,14 +597,24 @@ static void frame_full(umber_text *t, const char *message) {
     t->frame_full = t->placing_frame;
 }
 
+void umber_text_set_continuous(umber_text *t, bool continuous) {
+    if (t != NULL) {
+        t->continuous = continuous;
+    }
+}
+
+bool umber_text_get_continuous(const umber_text *t) {
+    return t != NULL && t->continuous;
+}
+
 typedef struct text_scale {
     int px;
     float size;
     bool smooth;
 } text_scale;
 
-static text_scale scale_for(float size) {
-    if (size == floorf(size)) {
+static text_scale scale_for(const umber_text *t, float size) {
+    if (!t->continuous && size == floorf(size)) {
         return (text_scale){(int)size, size, false};
     }
     int reference = 32;
@@ -619,6 +641,13 @@ static bool configure_sized_face(umber_text *t, sized *s, const face *f, int px,
         if (freetype_failed(t, FT_Set_Pixel_Sizes(s->ft, 0, (FT_UInt)px), what)) {
             return false;
         }
+        if (s->smooth && s->ft->units_per_EM > 0) {
+            s->unscaled_metrics = true;
+            double fu = (double)px / (double)s->ft->units_per_EM;
+            s->ascent = (float)((double)s->ft->ascender * fu);
+            s->height = (float)((double)(s->ft->ascender - s->ft->descender) * fu);
+            return true;
+        }
         FT_Size_Metrics *m = &s->ft->size->metrics;
         FT_Pos ascent = FT_MulFix(s->ft->ascender, m->y_scale);
         FT_Pos height = FT_MulFix(s->ft->ascender - s->ft->descender, m->y_scale);
@@ -644,6 +673,122 @@ static bool configure_sized_face(umber_text *t, sized *s, const face *f, int px,
     }
     s->ascent = (int)((s->ft->size->metrics.ascender + 63) >> 6);
     s->height = (int)((s->ft->size->metrics.ascender - s->ft->size->metrics.descender + 63) >> 6);
+    return true;
+}
+
+static hb_position_t unscaled_ft_h_advance(hb_font_t *font, void *font_data, hb_codepoint_t gid, void *user_data) {
+    (void)font;
+    (void)user_data;
+    FT_Face ft = (FT_Face)font_data;
+    FT_Fixed adv = 0;
+    if (FT_Get_Advance(ft, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_BITMAP, &adv) != 0) {
+        return 0;
+    }
+    int64_t scaled = (int64_t)adv * 64;
+    if (scaled > INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (scaled < INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (hb_position_t)scaled;
+}
+
+static void unscaled_ft_h_advances(hb_font_t *font, void *font_data, unsigned int count,
+                                   const hb_codepoint_t *first_glyph, unsigned int glyph_stride,
+                                   hb_position_t *first_advance, unsigned int advance_stride, void *user_data) {
+    for (unsigned int i = 0; i < count; i++) {
+        const hb_codepoint_t *g = (const hb_codepoint_t *)((const char *)first_glyph + (size_t)i * glyph_stride);
+        hb_position_t *a = (hb_position_t *)((char *)first_advance + (size_t)i * advance_stride);
+        *a = unscaled_ft_h_advance(font, font_data, *g, user_data);
+    }
+}
+
+static hb_position_t unscaled_ft_h_kerning(hb_font_t *font, void *font_data, hb_codepoint_t first,
+                                           hb_codepoint_t second, void *user_data) {
+    (void)font;
+    (void)user_data;
+    FT_Face ft = (FT_Face)font_data;
+    FT_Vector kern = {0, 0};
+    if (FT_Get_Kerning(ft, first, second, FT_KERNING_UNSCALED, &kern) != 0) {
+        return 0;
+    }
+    int64_t scaled = (int64_t)kern.x * 64;
+    if (scaled > INT32_MAX) {
+        return INT32_MAX;
+    }
+    if (scaled < INT32_MIN) {
+        return INT32_MIN;
+    }
+    return (hb_position_t)scaled;
+}
+
+static hb_font_funcs_t *unscaled_ft_funcs_of(umber_text *t) {
+    if (t->unscaled_ft_funcs != NULL) {
+        return t->unscaled_ft_funcs;
+    }
+    hb_font_funcs_t *funcs = hb_font_funcs_create();
+    if (funcs == hb_font_funcs_get_empty()) {
+        return NULL;
+    }
+    hb_font_funcs_set_glyph_h_advance_func(funcs, unscaled_ft_h_advance, NULL, NULL);
+    hb_font_funcs_set_glyph_h_advances_func(funcs, unscaled_ft_h_advances, NULL, NULL);
+    hb_font_funcs_set_glyph_h_kerning_func(funcs, unscaled_ft_h_kerning, NULL, NULL);
+    hb_font_funcs_make_immutable(funcs);
+    t->unscaled_ft_funcs = funcs;
+    return funcs;
+}
+
+static bool init_sized_harfbuzz(umber_text *t, sized *s, const face *f, int px, bool smooth, bool embolden,
+                                const char *what) {
+    if (s->unscaled_metrics) {
+        s->bold_advance = embolden ? 0.1f * (float)px : 0.0f;
+        s->bold = embolden ? (int)lroundf(s->bold_advance) : 0;
+    } else {
+        s->bold = embolden ? s->ft->size->metrics.y_ppem / 10 : 0;
+        s->bold_advance = (float)s->bold;
+    }
+    s->hb = hb_ft_font_create_referenced(s->ft);
+    if (s->hb == hb_font_get_empty()) {
+        if (t->error[0] == '\0') {
+            snprintf(t->error, sizeof t->error, "%s: no memory for its HarfBuzz font", what);
+        }
+        return false;
+    }
+    s->flags = smooth && f->scalable ? FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP : FT_LOAD_TARGET_LIGHT;
+    if (f->colour) {
+        s->flags = (s->flags & ~FT_LOAD_NO_BITMAP) | FT_LOAD_COLOR;
+    }
+    if (s->unscaled_metrics && FT_IS_SFNT(s->ft)) {
+        hb_ot_font_set_funcs(s->hb);
+        int scale_u = (int)s->ft->units_per_EM * 64;
+        hb_font_set_scale(s->hb, scale_u, scale_u);
+        s->hb_to_px = (float)((double)px / (double)scale_u);
+    } else if (s->unscaled_metrics) {
+        hb_font_funcs_t *funcs = unscaled_ft_funcs_of(t);
+        if (funcs == NULL) {
+            if (t->error[0] == '\0') {
+                snprintf(t->error, sizeof t->error, "%s: no memory for unscaled HarfBuzz font funcs", what);
+            }
+            return false;
+        }
+        hb_font_t *sub = hb_font_create_sub_font(s->hb);
+        hb_font_destroy(s->hb);
+        s->hb = sub;
+        if (s->hb == hb_font_get_empty()) {
+            if (t->error[0] == '\0') {
+                snprintf(t->error, sizeof t->error, "%s: no memory for unscaled HarfBuzz sub-font", what);
+            }
+            return false;
+        }
+        hb_font_set_funcs(s->hb, funcs, s->ft, NULL);
+        int scale_u = (int)s->ft->units_per_EM * 64;
+        hb_font_set_scale(s->hb, scale_u, scale_u);
+        s->hb_to_px = (float)((double)px / (double)scale_u);
+    } else {
+        s->hb_to_px = 1.0f / 64.0f;
+        hb_ft_font_set_load_flags(s->hb, s->flags);
+    }
     return true;
 }
 
@@ -713,24 +858,10 @@ static sized *sized_for(umber_text *t, int fi, int px, int weight, bool smooth) 
     if (freetype_failed(t, e, what)) {
         return NULL;
     }
-    if (!configure_sized_face(t, s, f, px, what)) {
+    if (!configure_sized_face(t, s, f, px, what) || !init_sized_harfbuzz(t, s, f, px, smooth, embolden, what)) {
         FT_Done_Face(s->ft);
         return NULL;
     }
-    s->bold = embolden ? s->ft->size->metrics.y_ppem / 10 : 0;
-    s->hb = hb_ft_font_create_referenced(s->ft);
-    if (s->hb == hb_font_get_empty()) {
-        FT_Done_Face(s->ft);
-        if (t->error[0] == '\0') {
-            snprintf(t->error, sizeof t->error, "%s: no memory for its HarfBuzz font", what);
-        }
-        return NULL;
-    }
-    s->flags = smooth && f->scalable ? FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP : FT_LOAD_TARGET_LIGHT;
-    if (f->colour) {
-        s->flags = (s->flags & ~FT_LOAD_NO_BITMAP) | FT_LOAD_COLOR;
-    }
-    hb_ft_font_set_load_flags(s->hb, s->flags);
     if (line_height > 0 && s->height > 2 * line_height) {
         s->raster_scale = line_height / s->height;
     }
@@ -908,35 +1039,52 @@ static bool ink_of(umber_text *t, sized *s, uint32_t id, run_glyph *g) {
             return true;
         }
     }
-    if (freetype_failed(t, FT_Load_Glyph(s->ft, id, s->flags), "loading a glyph to measure it")) {
-        return false;
+    float left = 0.0f;
+    float width = 0.0f;
+    float top_s = 0.0f;
+    float height_s = 0.0f;
+    if (s->unscaled_metrics) {
+        if (freetype_failed(t, FT_Load_Glyph(s->ft, id, FT_LOAD_NO_SCALE | FT_LOAD_NO_BITMAP),
+                            "loading a glyph to measure it")) {
+            return false;
+        }
+        const FT_Glyph_Metrics *gm = &s->ft->glyph->metrics;
+        double fu = (double)s->px / (double)s->ft->units_per_EM;
+        left = (float)((double)gm->horiBearingX * fu);
+        width = gm->width > 0 ? (float)((double)gm->width * fu) + s->bold_advance : 0.0f;
+        top_s = (float)((double)gm->horiBearingY * fu);
+        height_s = (float)((double)gm->height * fu);
+    } else {
+        if (freetype_failed(t, FT_Load_Glyph(s->ft, id, s->flags), "loading a glyph to measure it")) {
+            return false;
+        }
+        FT_GlyphSlot slot = s->ft->glyph;
+        FT_Pos l = slot->bitmap_left;
+        FT_Pos w = slot->bitmap.width;
+        FT_Pos top = slot->bitmap_top;
+        FT_Pos h_px = slot->bitmap.rows;
+        if (l == 0 && w == 0 && top == 0 && h_px == 0) {
+            l = (FT_Pos)floor((double)slot->metrics.horiBearingX / 64.0);
+            FT_Pos right = (FT_Pos)ceil((double)(slot->metrics.horiBearingX + slot->metrics.width) / 64.0);
+            w = right > l ? right - l : 0;
+            top = (FT_Pos)ceil((double)slot->metrics.horiBearingY / 64.0);
+            h_px = slot->metrics.height > 0 ? (FT_Pos)ceil((double)slot->metrics.height / 64.0) + 1 : 0;
+        }
+        float ratio = layout_scale(s);
+        left = roundf((float)l * ratio);
+        width = roundf((float)w * ratio) + (float)s->bold;
+        top_s = roundf((float)top * ratio);
+        height_s = roundf((float)h_px * ratio);
     }
-    FT_GlyphSlot slot = s->ft->glyph;
-    FT_Pos l = slot->bitmap_left;
-    FT_Pos w = slot->bitmap.width;
-    FT_Pos top = slot->bitmap_top;
-    FT_Pos h_px = slot->bitmap.rows;
-    if (l == 0 && w == 0 && top == 0 && h_px == 0) {
-        l = (FT_Pos)floor((double)slot->metrics.horiBearingX / 64.0);
-        FT_Pos right = (FT_Pos)ceil((double)(slot->metrics.horiBearingX + slot->metrics.width) / 64.0);
-        w = right > l ? right - l : 0;
-        top = (FT_Pos)ceil((double)slot->metrics.horiBearingY / 64.0);
-        h_px = slot->metrics.height > 0 ? (FT_Pos)ceil((double)slot->metrics.height / 64.0) + 1 : 0;
-    }
-    float ratio = layout_scale(s);
-    float left = roundf((float)l * ratio);
-    float width = roundf((float)w * ratio) + s->bold;
-    float top_s = roundf((float)top * ratio);
-    float height_s = roundf((float)h_px * ratio);
     if (!(left >= INT16_MIN && left <= INT16_MAX && width >= INT16_MIN && width <= INT16_MAX && top_s >= INT16_MIN &&
-          top_s <= INT16_MAX && height_s >= 0 && height_s <= INT16_MAX)) {
+          top_s <= INT16_MAX && height_s >= 0.0f && height_s <= INT16_MAX)) {
         snprintf(t->error, sizeof t->error, "glyph ink exceeds the supported range");
         return false;
     }
-    g->left = (int16_t)left;
-    g->width = (int16_t)width;
-    g->top = (int16_t)top_s;
-    g->height = (int16_t)height_s;
+    g->left = left;
+    g->width = width;
+    g->top = top_s;
+    g->height = height_s;
     int slot_way = -1;
     for (int i = 0; i < INK_CACHE_WAYS; i++) {
         if (ways[i].serial == 0) {
@@ -1148,7 +1296,7 @@ static void update_run_bounds(const run_glyph *rg, unsigned g, float *min_x, flo
 }
 
 static inline float glyph_x_advance(const sized *s, hb_position_t x_advance) {
-    return x_advance / 64.0f + (x_advance != 0 ? (float)s->bold : 0.0f);
+    return (float)x_advance * s->hb_to_px + (x_advance != 0 ? s->bold_advance : 0.0f);
 }
 
 static bool shape_hb_run(umber_text *t, sized *s, const run *r, hb_direction_t *dir_out, unsigned *count_out,
@@ -1221,8 +1369,8 @@ static shaped_ref shape(umber_text *t, sized *s, const run *r) {
         run_glyph *rg = &gen->pool[gen->pool_used + g];
         *rg = (run_glyph){
             .id = info[g].codepoint,
-            .x = (pen + pos[g].x_offset / 64.0f) * ratio,
-            .y = -(pos[g].y_offset / 64.0f) * ratio,
+            .x = (pen + (float)pos[g].x_offset * s->hb_to_px) * ratio,
+            .y = -((float)pos[g].y_offset * s->hb_to_px) * ratio,
         };
         if (!ink_of(t, s, rg->id, rg)) {
             return (shaped_ref){NULL, NULL};
@@ -1811,6 +1959,7 @@ static measure_key measure_make_key(const umber_text *t, text_scale scale, int w
         .family = family,
         .weight = weight,
         .length = length,
+        .smooth = scale.smooth,
     };
     memcpy(&key.size_bits, &norm_size, sizeof key.size_bits);
     memcpy(&key.wrap_bits, &norm_wrap, sizeof key.wrap_bits);
@@ -1824,6 +1973,7 @@ static uint64_t hash_measure(const char *text, const measure_key *key) {
     h = (h ^ key->family) * 1099511628211ULL;
     h = (h ^ (uint32_t)key->weight) * 1099511628211ULL;
     h = (h ^ key->length) * 1099511628211ULL;
+    h = (h ^ (key->smooth ? 1u : 0u)) * 1099511628211ULL;
     for (uint32_t i = 0; i < key->length; i++) {
         h = (h ^ (uint8_t)text[i]) * 1099511628211ULL;
     }
@@ -1844,7 +1994,7 @@ static measure_entry *find_measure_in_gen(measure_gen *g, uint64_t h, const meas
         measure_entry *e = &g->entries[i];
         if (e->hash == h && e->generation == key->generation && e->size_bits == key->size_bits &&
             e->wrap_bits == key->wrap_bits && e->family == key->family && e->weight == key->weight &&
-            e->key_length == key->length &&
+            e->key_length == key->length && e->smooth == key->smooth &&
             (key->length == 0 || memcmp(g->keys + e->key_offset, text, key->length) == 0)) {
             return e;
         }
@@ -1992,6 +2142,7 @@ static void measure_store(umber_text *t, const measure_key *key, const char *tex
         .key_length = key->length,
         .break_offset = gen->break_used,
         .break_stored = stored_breaks,
+        .smooth = key->smooth,
         .extent = ext,
     };
     gen->key_used += key->length;
@@ -2090,7 +2241,7 @@ bool umber_text_measure(umber_text *t, const char *text, uint32_t length, float 
     }
     t->measuring = true;
     t->measured++;
-    bool measured = measure(t, text, length, scale_for(size), weight, family, wrap, breaks, capacity, out);
+    bool measured = measure(t, text, length, scale_for(t, size), weight, family, wrap, breaks, capacity, out);
     t->measuring = false;
     return measured;
 }
@@ -2266,7 +2417,7 @@ static bool layout_clusters(umber_text *t, const char *text, uint32_t length, fl
     }
     bool prev_measuring = t->measuring;
     t->measuring = true;
-    text_scale scale = scale_for(size);
+    text_scale scale = scale_for(t, size);
     int main_face = line_face(t, family, weight);
     sized *line = main_face >= 0 ? sized_for(t, main_face, scale.px, weight, scale.smooth) : NULL;
     if (t->error[0] != '\0') {
@@ -2903,7 +3054,7 @@ int umber_text_place(umber_text *t, const char *text, uint32_t length, float siz
     if (t->error[0] != '\0') {
         return -1;
     }
-    text_scale scale = scale_for(size);
+    text_scale scale = scale_for(t, size);
     int primary = family < (uint32_t)t->family_count ? face_for(t, (int)family, weight) : -1;
     int main_face = primary >= 0 ? primary : face_for(t, 0, weight);
     sized *line = main_face >= 0 ? sized_for(t, main_face, scale.px, weight, scale.smooth) : NULL;

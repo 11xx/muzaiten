@@ -182,6 +182,7 @@ else()
         "${_umber_dir}/src/umber_base.c"
         "${_umber_dir}/src/umber_uax29.c"
         "${_umber_dir}/src/core.c"
+        "${_umber_dir}/src/lens_plan.c"
         "${_umber_dir}/src/text.c"
         "${_umber_dir}/src/vulkan.c"
     )

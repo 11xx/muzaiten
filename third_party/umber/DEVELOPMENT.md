@@ -98,11 +98,17 @@ its fractional advance from one glyph and run to the next.
 
 Fractional sizes shape and rasterise scalable outlines without hinting at reference sizes of 8, 32,
 64 or 256 pixels. The size bands are below 8, through 48, through 128, and above 128 pixels.
-Within a band, the requested size scales line metrics, advances, positions and glyph quads by the
-same ratio. The origin, baseline and pen preserve their fractional coordinates. The shader
-filters minified coverage over a pixel and interpolates magnified coverage. At an exact whole
-pixel size the hinted metrics and rasterisation apply, so a sweep crossing a whole pixel can
-show a change in metrics or coverage at that size.
+For scalable faces (both SFNT OpenType and non-SFNT FreeType scalable outlines such as Type 1) in
+smooth/continuous scaling, line metrics, HarfBuzz shaping advances and kerning, synthetic bold
+advance/ink widening (`0.1 * size`), and glyph ink bounds are computed in unscaled font units and
+scaled continuously by `size / units_per_EM`, keeping layout widths, line heights, glyph positions,
+and caret/hit/selection geometry strictly linear and continuous across the 8, 48, and 128 px
+reference-strike boundaries. Atlas coverage itself is still sampled from the active reference strike
+band. The origin, baseline and pen preserve their fractional coordinates. The shader filters minified
+coverage over a pixel and interpolates magnified coverage. By default (`umber_text_continuous(g) == false`),
+exact whole-pixel sizes use hinted metrics and pixel-snapped placement; calling `umber_set_text_continuous(g, true)`
+routes whole-pixel sizes through the same unhinted continuous scaling path, eliminating layout
+discontinuities across integer size boundaries (e.g. `13.99` / `14.00` / `14.01`) as well.
 
 A line extends from the leftmost of the initial pen and glyph ink to the rightmost of the final
 pen and glyph ink. The final pen is floored for whole pixel sizes. The line starts at the box's

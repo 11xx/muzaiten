@@ -90,6 +90,8 @@ typedef struct umber_studio_pin_card_view {
     umber_rect card_box;
     umber_rect retake_box;
     umber_rect remove_box;
+    int hover_retake;
+    int hover_remove;
 } umber_studio_pin_card_view;
 
 /* UAX #29 extended grapheme cluster boundaries (byte offsets including 0 and LEN). */

@@ -10,13 +10,11 @@ enum {
     GATE_SURFACE_W = 96,
     GATE_SURFACE_H = 48,
     GATE_SUBSAMPLES = 16,
-    GATE_LARGEST_FACTOR = 16,
 };
 
 static const double GATE_PI = 3.14159265358979323846;
 static const float GATE_PI_F = 3.14159265358979323846f;
 static const float GATE_SQRT2_F = 1.41421356237309504880f;
-static const double GATE_DOME_SLOPE_K = 1.53960071783900203869;
 
 static float gate_clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -26,20 +24,8 @@ static float gate_lerpf(float a, float b, float t) {
     return a + (b - a) * t;
 }
 
-static float gate_san_finite(float x, float def) {
-    return isfinite(x) ? x : def;
-}
-
-static float gate_san_clamp(float x, float lo, float hi, float def) {
-    return isfinite(x) ? gate_clampf(x, lo, hi) : def;
-}
-
 static float gate_san_nonneg(float x) {
     return isfinite(x) && x > 0.0f ? x : 0.0f;
-}
-
-static uint64_t gate_sat_add_u64(uint64_t a, uint64_t b) {
-    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
 }
 
 static bool gate_mul_size(size_t a, size_t b, size_t *out) {
@@ -563,334 +549,6 @@ bool umber_gate_verify_material(umber *core, umber_target *bg_target, const umbe
     return ok;
 }
 
-typedef struct gate_turn {
-    uint32_t until;
-    float cosine;
-    float sine;
-    float cx;
-    float cy;
-} gate_turn;
-
-typedef struct gate_frame_turns {
-    gate_turn turning;
-    uint32_t unturned;
-} gate_frame_turns;
-
-static uint32_t gate_span_end(uint32_t k, uint32_t count, uint32_t span) {
-    if (k >= count) {
-        return count;
-    }
-    uint32_t rem = count - k - 1u;
-    return span >= rem ? count : k + 1u + span;
-}
-
-static bool gate_material_transmissive(const umber_material *m) {
-    return m != NULL && gate_san_clamp(m->transmission, 0.0f, 1.0f, 0.0f) > 0.0f;
-}
-
-static const umber_lens *gate_lens_of(const umber_frame *frame, const umber_command *c) {
-    return frame->lenses != NULL && c->ref < frame->lens_count ? &frame->lenses[c->ref] : NULL;
-}
-
-static const umber_material_placement *gate_placement_of(const umber_frame *frame, const umber_command *c) {
-    return frame->placements != NULL && c->ref < frame->placement_count ? &frame->placements[c->ref] : NULL;
-}
-
-static const umber_material *gate_material_of(const umber_frame *frame, const umber_material_placement *p) {
-    return p != NULL && frame->materials != NULL && p->material < frame->material_count ? &frame->materials[p->material]
-                                                                                        : NULL;
-}
-
-static uint32_t gate_unturned_end(const umber_frame *frame, const umber_command *c, uint32_t k) {
-    if (c->kind == UMBER_LENS) {
-        const umber_lens *lens = gate_lens_of(frame, c);
-        return gate_span_end(k, frame->count, lens != NULL ? lens->fallbacks : 0u);
-    }
-    if (c->kind == UMBER_MATERIAL) {
-        const umber_material_placement *p = gate_placement_of(frame, c);
-        const umber_material *m = gate_material_of(frame, p);
-        if (p == NULL || m == NULL) {
-            return gate_span_end(k, frame->count, 0u);
-        }
-        if (gate_material_transmissive(m)) {
-            return gate_span_end(k, frame->count, p->fallbacks);
-        }
-    }
-    return 0u;
-}
-
-static const gate_turn *gate_frame_turn_at(gate_frame_turns *st, const umber_frame *frame, const umber_command *c,
-                                           uint32_t k) {
-    if (c->kind == UMBER_TURN) {
-        float a = c->p[0] * GATE_PI_F / 180.0f;
-        st->turning = (gate_turn){
-            .until = gate_span_end(k, frame->count, c->ref),
-            .cosine = cosf(a),
-            .sine = sinf(a),
-            .cx = c->x + 0.5f * c->w,
-            .cy = c->y + 0.5f * c->h,
-        };
-    }
-    const gate_turn *t = &st->turning;
-    bool turns_cmd = c->kind != UMBER_TURN && c->kind != UMBER_TEXT;
-    bool active = k < t->until && k >= st->unturned && turns_cmd;
-    uint32_t fb_end = gate_unturned_end(frame, c, k);
-    if (fb_end > st->unturned) {
-        st->unturned = fb_end;
-    }
-    bool identity = fb_end != 0u && t->sine == 0.0f && t->cosine == 1.0f;
-    return active && !identity ? t : NULL;
-}
-
-static void gate_turned_bounds(const gate_turn *t, double x0, double y0, double x1, double y1, double out[4]) {
-    double cx = (double)t->cx;
-    double cy = (double)t->cy;
-    double cs = (double)t->cosine;
-    double sn = (double)t->sine;
-    for (int corner = 0; corner < 4; corner++) {
-        double dx = ((corner & 1) != 0 ? x1 : x0) - cx;
-        double dy = ((corner & 2) != 0 ? y1 : y0) - cy;
-        double x = cx + cs * dx - sn * dy;
-        double y = cy + sn * dx + cs * dy;
-        out[0] = corner == 0 ? x : fmin(out[0], x);
-        out[1] = corner == 0 ? y : fmin(out[1], y);
-        out[2] = corner == 0 ? x : fmax(out[2], x);
-        out[3] = corner == 0 ? y : fmax(out[3], y);
-    }
-}
-
-static void gate_clip_of(const int32_t *clips, uint32_t count, uint16_t n, float out[4]) {
-    out[0] = -1e9f;
-    out[1] = -1e9f;
-    out[2] = 1e9f;
-    out[3] = 1e9f;
-    if (n == 0u || clips == NULL || (uint32_t)n > count) {
-        return;
-    }
-    const int32_t *cr = &clips[4u * (size_t)(n - 1u)];
-    out[0] = (float)cr[0];
-    out[1] = (float)cr[1];
-    out[2] = (float)((int64_t)cr[0] + (int64_t)cr[2]);
-    out[3] = (float)((int64_t)cr[1] + (int64_t)cr[3]);
-}
-
-static bool gate_shape_visible(const umber_command *c, const float clip[4], const gate_turn *turned) {
-    if (!isfinite(c->x) || !isfinite(c->y) || !isfinite(c->w) || !isfinite(c->h) || !(c->w > 0.0f && c->h > 0.0f)) {
-        return false;
-    }
-    double bounds[4] = {(double)c->x - 1.0, (double)c->y - 1.0, (double)c->x + (double)c->w + 1.0,
-                        (double)c->y + (double)c->h + 1.0};
-    if (turned != NULL) {
-        gate_turned_bounds(turned, bounds[0], bounds[1], bounds[2], bounds[3], bounds);
-    }
-    double cx0 = fmax(bounds[0], (double)clip[0]);
-    double cy0 = fmax(bounds[1], (double)clip[1]);
-    double cx1 = fmin(bounds[2], (double)clip[2]);
-    double cy1 = fmin(bounds[3], (double)clip[3]);
-    return cx1 > cx0 && cy1 > cy0;
-}
-
-static float gate_legacy_rim_reads(const umber_lens *lens, float thick) {
-    if (lens->band <= 0.0f) {
-        return 0.0f;
-    }
-    if (lens->waist > 0.0f && lens->span > 0.0f) {
-        return fabsf(lens->reach) + lens->scatter;
-    }
-    float most = fmaxf(lens->reach, 0.0f);
-    float deepest = fminf(lens->band, thick * 0.5f);
-    for (int i = 0; i <= 64; i++) {
-        float d = deepest * (float)i / 64.0f;
-        float k = 1.0f - d / lens->band;
-        most = fmaxf(most, -lens->reach * k * k + lens->scatter * k + d - thick);
-    }
-    return ceilf(most);
-}
-
-static float gate_take_margin(float w, float h, const float radii[4], float refraction, float rim_band,
-                              float rim_scatter, float rim_softness, float bulge, float waist, float span,
-                              bool mitred) {
-    if (!(w > 0.0f && h > 0.0f)) {
-        return 0.0f;
-    }
-    double rho0 = 0.5 * fmin((double)w, (double)h);
-    double band_eff = fmin(fmax((double)rim_band, 0.0), rho0);
-    bool has_tight = false;
-    if (band_eff > 0.0 && !mitred) {
-        for (int k = 0; k < 4; k++) {
-            double rk = isfinite(radii[k]) ? fmin(fmax((double)radii[k], 0.0), rho0) : 0.0;
-            if (rk < band_eff) {
-                has_tight = true;
-                break;
-            }
-        }
-    }
-    double abs_ref = fabs((double)refraction);
-    double pos_scat = fmax((double)rim_scatter, 0.0);
-    double pos_soft = isfinite(rim_softness) && rim_softness > 0.0f ? (double)rim_softness : 0.0;
-    double rim_disp = rim_band > 0.0f
-                          ? ((has_tight ? (1.70 * abs_ref + 1.35 * pos_scat) : (abs_ref + pos_scat)) + 3.5 * pos_soft)
-                          : 0.0;
-    double dome_disp = 0.0;
-    if (abs_ref > 0.0 && bulge != 0.0f && rho0 > 0.0) {
-        double prod = (double)refraction * (double)bulge;
-        if (!isfinite((float)prod)) {
-            return INFINITY;
-        }
-        double rb = abs_ref * fabs((double)bulge);
-        dome_disp = GATE_DOME_SLOPE_K * rb;
-        if (waist > 0.0f && span > 0.0f) {
-            double wr = fmin(fmax((double)waist / rho0, 0.0), 1.0);
-            double alpha = wr * (2.0 - wr);
-            dome_disp += 2.0 * rho0 * alpha * (2.0 * GATE_DOME_SLOPE_K) * rb / (double)span;
-        }
-    }
-    double total = ceil(rim_disp + dome_disp);
-    return isfinite(total) && total <= 1e9 ? (float)total : INFINITY;
-}
-
-static void gate_blur_kernel(double deviation, int glass_mode, int *out_f, float *out_sigma, float *out_radius) {
-    int f = 1;
-    while (f * 2 <= GATE_LARGEST_FACTOR && (double)(f * 2) <= deviation / 2.5) {
-        f *= 2;
-    }
-    double left = deviation * deviation / ((double)f * (double)f) - (f > 1 ? 1.0 / 3.0 : 0.0);
-    *out_f = f;
-    *out_sigma = (float)sqrt(fmax(left, 0.25));
-    *out_radius = ceilf((glass_mode == UMBER_GLASS_REDUCED ? 2.0f : 3.5f) * (*out_sigma));
-}
-
-static uint64_t gate_snap_region(const double bounds[4], float margin, int f, uint64_t per_texel, uint32_t max_w,
-                                 uint32_t max_h) {
-    if (!isfinite(margin)) {
-        return UINT64_MAX;
-    }
-    double fx0 = floor((bounds[0] - (double)margin) / (double)f);
-    double fy0 = floor((bounds[1] - (double)margin) / (double)f);
-    double fx1 = ceil((bounds[2] + (double)margin) / (double)f);
-    double fy1 = ceil((bounds[3] + (double)margin) / (double)f);
-    if (!isfinite(fx0) || !isfinite(fy0) || !isfinite(fx1) || !isfinite(fy1)) {
-        return UINT64_MAX;
-    }
-    double lim = (double)(INT32_MAX / (4 * f));
-    if (fx0 < -lim || fy0 < -lim || fx1 > lim || fy1 > lim || fx1 <= fx0 || fy1 <= fy0) {
-        return UINT64_MAX;
-    }
-    int64_t x0 = (int64_t)fx0 * (int64_t)f;
-    int64_t y0 = (int64_t)fy0 * (int64_t)f;
-    int64_t rw = (int64_t)fx1 * (int64_t)f - x0;
-    int64_t rh = (int64_t)fy1 * (int64_t)f - y0;
-    if (x0 < INT32_MIN || y0 < INT32_MIN || x0 > INT32_MAX || y0 > INT32_MAX || rw > INT32_MAX || rh > INT32_MAX) {
-        return UINT64_MAX;
-    }
-    uint64_t lw = (uint64_t)(rw / (int64_t)f);
-    uint64_t lh = (uint64_t)(rh / (int64_t)f);
-    if ((max_w != 0u && lw > max_w) || (max_h != 0u && lh > max_h) || (lw > 0u && lh > UINT64_MAX / per_texel / lw)) {
-        return UINT64_MAX;
-    }
-    return lw * lh * per_texel;
-}
-
-static uint64_t gate_plan_lens_cost(const umber_command *c, const umber_lens *lens, const gate_turn *turned,
-                                    float bulge, float rim_softness, bool legacy_sizing, bool mitred, int glass_mode,
-                                    uint32_t max_w, uint32_t max_h) {
-    double deviation = isfinite(lens->deviation) && lens->deviation > 0.0f ? (double)lens->deviation : 0.0;
-    bool copy_only = !legacy_sizing && !(deviation > 0.0);
-    int f = 1;
-    float sigma = 0.0f;
-    float radius = 0.0f;
-    if (!copy_only) {
-        gate_blur_kernel(deviation, glass_mode, &f, &sigma, &radius);
-    }
-    float disp_m = legacy_sizing ? gate_legacy_rim_reads(lens, fminf(c->w, c->h))
-                                 : gate_take_margin(c->w, c->h, c->radii, -lens->reach, lens->band, lens->scatter, 0.0f,
-                                                    bulge, lens->waist, lens->span, mitred);
-    if (legacy_sizing && turned != NULL && lens->band > 0.0f) {
-        disp_m = fabsf(lens->reach) + fabsf(lens->scatter);
-    }
-    if (!isfinite(disp_m) || !isfinite(c->x) || !isfinite(c->y) || !isfinite(c->w) || !isfinite(c->h) || c->w < 0.0f ||
-        c->h < 0.0f) {
-        return UINT64_MAX;
-    }
-    double bounds[4] = {(double)c->x, (double)c->y, (double)c->x + (double)c->w, (double)c->y + (double)c->h};
-    if (turned != NULL) {
-        gate_turned_bounds(turned, bounds[0], bounds[1], bounds[2], bounds[3], bounds);
-    }
-    float margin = disp_m + (radius + 2.0f) * (float)f;
-    uint64_t cost = gate_snap_region(bounds, margin, f, copy_only ? 8u : 16u, max_w, max_h);
-    if (cost == UINT64_MAX || legacy_sizing || !(lens->band > 0.0f) || !isfinite(rim_softness) ||
-        !(rim_softness > 0.0f)) {
-        return cost;
-    }
-    double rim_dev = hypot(deviation, (double)rim_softness);
-    if (!isfinite(rim_dev)) {
-        return UINT64_MAX;
-    }
-    int rf = 1;
-    float rim_sigma = 0.0f;
-    float rim_radius = 0.0f;
-    gate_blur_kernel(rim_dev, glass_mode, &rf, &rim_sigma, &rim_radius);
-    float rim_margin = disp_m + (rim_radius + 2.0f) * (float)rf;
-    if (glass_mode != UMBER_GLASS_REDUCED) {
-        float full_m = gate_take_margin(c->w, c->h, c->radii, -lens->reach, lens->band, lens->scatter, rim_softness,
-                                        bulge, lens->waist, lens->span, mitred);
-        rim_margin = fmaxf(rim_margin, full_m);
-    }
-    uint64_t rim_cost = gate_snap_region(bounds, rim_margin, rf, 16u, max_w, max_h);
-    if (rim_cost == UINT64_MAX || rim_cost > UINT64_MAX - cost) {
-        return UINT64_MAX;
-    }
-    return cost + rim_cost;
-}
-
-static bool gate_admit_candidate(uint32_t k, const umber_command *c, const float clip[4], const umber_lens *lens,
-                                 const gate_turn *turned, float bulge, float rim_softness, bool legacy_sizing,
-                                 bool mitred, int glass_mode, uint32_t max_w, uint32_t max_h,
-                                 umber_gate_lens_summary *s) {
-    if (!isfinite(lens->opacity) || lens->opacity <= 0.0f) {
-        return false;
-    }
-    if (glass_mode == UMBER_GLASS_FALLBACK) {
-        s->candidate_count++;
-        return false;
-    }
-    if (!gate_shape_visible(c, clip, turned)) {
-        return true;
-    }
-    s->candidate_count++;
-    uint64_t cost =
-        gate_plan_lens_cost(c, lens, turned, bulge, rim_softness, legacy_sizing, mitred, glass_mode, max_w, max_h);
-    s->total_bytes = gate_sat_add_u64(s->total_bytes, cost);
-    bool is_screen = lens->backdrop == UMBER_BACKDROP_SCREEN;
-    if (s->admitted_count == (uint32_t)UMBER_GATE_MAX_LENSES || cost > UMBER_GATE_LENS_BUDGET_BYTES ||
-        s->admitted_bytes > UMBER_GATE_LENS_BUDGET_BYTES - cost || (!is_screen && lens->backdrop > k)) {
-        s->dropped_count++;
-        return false;
-    }
-    s->admitted_count++;
-    s->admitted_bytes += cost;
-    return true;
-}
-
-static umber_lens gate_material_lens_view(const umber_material *m, const umber_material_placement *p, float opacity) {
-    bool folded = isfinite(p->fold) && isfinite(p->waist) && isfinite(p->span) && p->waist > 0.0f && p->span > 0.0f;
-    return (umber_lens){
-        .deviation = gate_san_nonneg(m->frost),
-        .reach = -gate_san_finite(m->refraction, 0.0f),
-        .band = gate_san_nonneg(m->rim_band),
-        .scatter = gate_san_nonneg(m->rim_scatter),
-        .vivid = gate_san_finite(m->vivid, 0.0f),
-        .opacity = opacity,
-        .fold = folded ? p->fold : 0.0f,
-        .waist = folded ? p->waist : 0.0f,
-        .span = folded ? p->span : 1.0f,
-        .backdrop = p->backdrop,
-        .fallbacks = p->fallbacks,
-        .rim_curve = gate_san_clamp(m->rim_curve, 0.0f, 1.0f, 0.0f),
-        .reflect_sources = p->reflect_sources,
-    };
-}
-
 bool umber_gate_lens_charge_frame(const umber_frame *frame, int width, int height, int glass_mode,
                                   uint32_t max_render_width, uint32_t max_render_height, umber_gate_lens_summary *out) {
     if (frame == NULL || out == NULL || width < 0 || height < 0 || (frame->count > 0u && frame->commands == NULL)) {
@@ -899,57 +557,17 @@ bool umber_gate_lens_charge_frame(const umber_frame *frame, int width, int heigh
     if (glass_mode != UMBER_GLASS_FULL && glass_mode != UMBER_GLASS_REDUCED && glass_mode != UMBER_GLASS_FALLBACK) {
         return false;
     }
-    umber_gate_lens_summary s = {0};
-    uint32_t skip = 0u;
-    gate_frame_turns turns_state = {0};
-    for (uint32_t k = 0u; k < frame->count; k++) {
-        if (k < skip) {
-            continue;
-        }
-        const umber_command *c = &frame->commands[k];
-        const gate_turn *turned = gate_frame_turn_at(&turns_state, frame, c, k);
-        if (c->kind == UMBER_LENS) {
-            const umber_lens *lens = gate_lens_of(frame, c);
-            if (lens == NULL) {
-                continue;
-            }
-            float clip[4];
-            gate_clip_of(frame->clips, frame->clip_count, c->clip, clip);
-            if (gate_admit_candidate(k, c, clip, lens, turned, 0.0f, 0.0f, true, false, glass_mode, max_render_width,
-                                     max_render_height, &s)) {
-                uint32_t end = gate_span_end(k, frame->count, lens->fallbacks);
-                skip = end > skip ? end : skip;
-            }
-        } else if (c->kind == UMBER_MATERIAL) {
-            const umber_material_placement *p = gate_placement_of(frame, c);
-            const umber_material *m = gate_material_of(frame, p);
-            if (p == NULL || m == NULL) {
-                continue;
-            }
-            float opacity = gate_san_clamp(p->opacity, 0.0f, 1.0f, 0.0f);
-            if (!gate_material_transmissive(m)) {
-                if (opacity > 0.0f) {
-                    uint32_t end = gate_span_end(k, frame->count, p->fallbacks);
-                    skip = end > skip ? end : skip;
-                }
-                continue;
-            }
-            float clip[4];
-            gate_clip_of(frame->clips, frame->clip_count, c->clip, clip);
-            umber_lens view = gate_material_lens_view(m, p, opacity);
-            float bulge = gate_san_finite(m->bulge, 0.0f);
-            float rim_soft = gate_san_nonneg(m->rim_softness);
-            bool mitred = (m->flags & UMBER_MATERIAL_FLAG_MITRED_CORNERS) != 0u;
-            if (gate_admit_candidate(k, c, clip, &view, turned, bulge, rim_soft, false, mitred, glass_mode,
-                                     max_render_width, max_render_height, &s)) {
-                uint32_t end = gate_span_end(k, frame->count, p->fallbacks);
-                skip = end > skip ? end : skip;
-            }
-        }
-    }
-    s.over_count = s.candidate_count > (uint32_t)UMBER_GATE_MAX_LENSES;
-    s.over_budget = s.total_bytes > UMBER_GATE_LENS_BUDGET_BYTES;
-    *out = s;
+    umber_frame_lens_summary s = umber_estimate_frame_lenses(frame, (umber_glass)glass_mode, max_render_width,
+                                                             max_render_height, NULL, 0u, NULL);
+    *out = (umber_gate_lens_summary){
+        .candidate_count = s.candidate_count,
+        .admitted_count = s.admitted_count,
+        .dropped_count = s.dropped_count,
+        .total_bytes = s.total_bytes,
+        .admitted_bytes = s.admitted_bytes,
+        .over_count = s.over_count,
+        .over_budget = s.over_budget,
+    };
     return true;
 }
 

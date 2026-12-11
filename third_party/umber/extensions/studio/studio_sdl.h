@@ -334,6 +334,9 @@ static inline int umber_studio_sdl_map_key(SDL_Keycode key, SDL_Keymod mod) {
     if (ctrl && shift && key == SDLK_I) {
         return UMBER_STUDIO_KEY_ISOLATE;
     }
+    if (!ctrl && (mod & SDL_KMOD_ALT) == 0 && key == SDLK_F9) {
+        return UMBER_STUDIO_KEY_PINS;
+    }
     switch (key) {
     case SDLK_ESCAPE:
         return UMBER_STUDIO_KEY_ESCAPE;
@@ -392,6 +395,9 @@ static inline int umber_studio_sdl_popout_filter_event(umber_studio_sdl_popout *
         SDL_Keycode k = ev->key.key;
         SDL_Keymod m = ev->key.mod;
         if (k == SDLK_LALT || k == SDLK_RALT) {
+            return 0;
+        }
+        if (k == SDLK_F9 && (m & (SDL_KMOD_CTRL | SDL_KMOD_GUI | SDL_KMOD_ALT)) == 0) {
             return 0;
         }
         if ((m & SDL_KMOD_ALT) != 0 && (m & (SDL_KMOD_SHIFT | SDL_KMOD_CTRL | SDL_KMOD_GUI)) == 0 &&

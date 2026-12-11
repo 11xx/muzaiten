@@ -119,7 +119,7 @@ flags=(--sysroot="$sdk/share/wasi-sysroot" --target=wasm32-wasip1 "${opt[@]}" "$
        -ffile-prefix-map="$out"=build -I"$umber/include" -I"$umber/src" "${ftflags[@]}" "${hbflags[@]}")
 mkdir -p "$out/umber"
 umber_objects=()
-for source in umber_base umber_uax29 core text webgpu; do
+for source in umber_base umber_uax29 lens_plan core text webgpu; do
   "${cc[@]}" "${opt[@]}" "${maps[@]}" -ffile-prefix-map="$umber"=umber -ffile-prefix-map="$out"=build -std=c11 -Wall -Wextra \
     -Wno-unused-parameter -Wno-missing-field-initializers -I"$umber/include" \
     -I"$umber/src" "${ftflags[@]}" "${hbflags[@]}" -c "$umber/src/$source.c" -o "$out/umber/$source.o"

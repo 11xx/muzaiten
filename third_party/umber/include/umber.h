@@ -382,6 +382,84 @@ umber_material_placement umber_default_placement(uint32_t material);
  * Backends without glass support use caller fallbacks (or fallback_colour when fallbacks == 0). */
 void umber_glass_mode(umber *g, umber_glass mode);
 
+enum {
+    UMBER_LENS_MAX_COUNT = 64, /* maximum admitted backdrop lenses per frame */
+    UMBER_LENS_LARGEST_FACTOR = 16, /* maximum power-of-two downsample factor */
+};
+
+#define UMBER_LENS_BUDGET_BYTES (UINT64_C(128) << 20) /* 128 MiB per-frame lens blur texture budget */
+
+/* Optional 2D clockwise turn (cosine, sine, pivot centre in target pixels) matching UMBER_TURN. */
+typedef struct umber_lens_turn {
+    bool active;
+    float cosine;
+    float sine;
+    float cx;
+    float cy;
+} umber_lens_turn;
+
+/* Pre-build input for side-effect-free lens backdrop planning and budget estimation. */
+typedef struct umber_lens_estimate_input {
+    float x, y, w, h;
+    float radii[4];
+    umber_lens_turn turn;
+    umber_lens lens;
+    float bulge;
+    float rim_softness;
+    bool legacy_sizing;
+    bool linear_light;
+    bool mitred;
+    bool unseen;
+    uint32_t faults;
+    umber_glass glass;
+    uint32_t max_render_width;
+    uint32_t max_render_height;
+} umber_lens_estimate_input;
+
+/* Per-lens backdrop planning result and byte charge (outcome uses umber_lens_outcome). */
+typedef struct umber_lens_estimate {
+    uint32_t command_index;
+    uint64_t bytes;
+    int32_t region[4];
+    int factor;
+    float sigma;
+    float radius;
+    bool has_rim;
+    int32_t rim_region[4];
+    int rim_factor;
+    float rim_sigma;
+    float rim_radius;
+    bool copy_only;
+    uint8_t outcome;
+} umber_lens_estimate;
+
+/* Frame-level backdrop lens count and byte-budget admission summary. */
+typedef struct umber_frame_lens_summary {
+    uint32_t candidate_count;
+    uint32_t admitted_count;
+    uint32_t dropped_count;
+    uint64_t total_bytes;
+    uint64_t admitted_bytes;
+    bool over_count;
+    bool over_budget;
+} umber_frame_lens_summary;
+
+/* Side-effect-free pre-build estimator for one lens or transmissive material backdrop take.
+ * Uses caller-supplied visibility (input->unseen, lens.opacity, positive finite w/h) and faults;
+ * does not evaluate clip culling or frame command-order (UMBER_LENS_BACKDROP_AFTER). */
+umber_lens_estimate umber_estimate_lens(const umber_lens_estimate_input *input);
+/* Side-effect-free batch estimator applying the 64-lens and 128 MiB admission limits in order.
+ * Uses per-item caller-supplied visibility and faults; does not check frame command order. */
+umber_frame_lens_summary umber_estimate_lenses(const umber_lens_estimate_input *inputs, uint32_t count,
+                                               umber_lens_estimate *out_items, uint32_t out_capacity,
+                                               uint32_t *out_count);
+/* Side-effect-free frame estimator matching core's plan_frame_lenses() over an umber_frame for a
+ * blur- and lens-capable, fault-free (faults == 0) backend under the given glass tier and caps. */
+umber_frame_lens_summary umber_estimate_frame_lenses(const umber_frame *frame, umber_glass glass,
+                                                     uint32_t max_render_width, uint32_t max_render_height,
+                                                     umber_lens_estimate *out_items, uint32_t out_capacity,
+                                                     uint32_t *out_count);
+
 /* Perceptual text gamma compensation and dark-on-light edge contrast tuning. */
 typedef struct umber_text_optics {
     float gamma; /* [1.0, 3.0]; 1.0 disables gamma compensation */
@@ -394,6 +472,11 @@ umber_text_optics umber_text_optics_default(void);
 void umber_set_text_optics(umber *g, umber_text_optics optics);
 /* Returns G's active text optics (or defaults when G is NULL). */
 umber_text_optics umber_text_optics_get(const umber *g);
+/* Enables continuous unhinted layout scaling (metrics, advances, carets, selections) across whole-pixel
+ * and strike boundaries (default false keeps hinted integer sizes). */
+void umber_set_text_continuous(umber *g, bool continuous);
+/* Returns whether continuous-scale text mode is active on G (false when G is NULL). */
+bool umber_text_continuous(const umber *g);
 
 /* Opens one core on BACKEND (or NULL to measure only), copying FACES.
  * A backend accepts one live core at a time.

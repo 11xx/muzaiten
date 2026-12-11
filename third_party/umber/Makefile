@@ -17,9 +17,10 @@ ifneq ($(IS_CLANG),)
 STRICT += -Wcomma -Wenum-float-conversion
 endif
 
+PURE_CFLAGS := $(CFLAGS) $(STRICT) -Iinclude -Isrc
 override CFLAGS += $(STRICT) -Iinclude -Isrc $(shell pkg-config --cflags vulkan $(PKGS))
 
-SOURCES = src/umber_base.c src/umber_uax29.c src/core.c src/text.c src/vulkan.c
+SOURCES = src/umber_base.c src/umber_uax29.c src/lens_plan.c src/core.c src/text.c src/vulkan.c
 OBJECTS = $(SOURCES:src/%.c=$(OUT)/%.o)
 INSPECTOR_OBJ = $(OUT)/inspector.o
 AUTOPSY_OBJ = $(OUT)/autopsy.o
@@ -37,7 +38,7 @@ STUDIO_HEADERS = extensions/studio/studio.h extensions/studio/studio_pins.h \
                  extensions/studio/studio_isolate.h extensions/studio/studio_thumb.h \
                  extensions/studio/studio_questions.h extensions/studio/studio_internal.h
 AUTOPSY_CLI_OBJ = $(OUT)/umber-autopsy.o
-HEADERS = src/umber_base.h src/backend.h src/text.h src/shaders.h include/umber.h include/umber_vulkan.h
+HEADERS = src/umber_base.h src/lens_plan.h src/backend.h src/text.h src/shaders.h include/umber.h include/umber_vulkan.h
 
 SANITIZERS = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 LDLIBS = $(shell pkg-config --libs $(PKGS)) -lm -pthread -ldl
@@ -65,6 +66,10 @@ $(OUT)/libumber_cpu.a: $(CPU_OBJS)
 
 $(OUT)/libumber_studio.a: $(STUDIO_OBJS)
 	ar rcs $@ $^
+
+$(OUT)/lens_plan.o: src/lens_plan.c src/lens_plan.h include/umber.h
+	@mkdir -p $(OUT)
+	$(CC) $(PURE_CFLAGS) -c $< -o $@
 
 $(OUT)/%.o: src/%.c $(HEADERS)
 	@mkdir -p $(OUT)
@@ -189,6 +194,10 @@ check-install:
 	  '  umber_backend_info binfo = {0};' \
 	  '  if (umber_backend_query_info(NULL, &binfo) != 0 || umber_query_backend_info(NULL, &binfo) != 0 ||' \
 	  '      umber_poll_record(NULL, NULL) != UMBER_POLL_ERROR || UMBER_RECORD_OUT_OF_DATE != 128) return 11;' \
+	  '  umber_lens_estimate_input li = {.w = 64.0f, .h = 64.0f, .lens = {.deviation = 4.0f, .opacity = 1.0f}};' \
+	  '  umber_lens_estimate le = umber_estimate_lens(&li);' \
+	  '  if (le.outcome != UMBER_LENS_GLASS || le.bytes == 0u || UMBER_LENS_BUDGET_BYTES != (UINT64_C(128) << 20)) return 12;' \
+	  '  if (umber_text_continuous(NULL)) return 13;' \
 	  '  umber_ref_material mat = umber_ref_default_material();' \
 	  '  if (mat.ior < 1.0f) return 6;' \
 	  '  umber_gate_layout gl = umber_gate_layout_for(&mat, 8.0f, 0.0f, 0.0f);' \
