@@ -2321,7 +2321,6 @@ void RuntimeIpcV2::notifyLibraryChanged()
     publishDomainEvent(QStringLiteral("library"), {QStringLiteral("library")}, {
         {QStringLiteral("library_revision"), static_cast<qint64>(m_libraryRevision)},
     });
-    publishArtworkUpdatedEvent({}, {}, /*invalidated=*/true);
 }
 
 void RuntimeIpcV2::notifyCurrentTrackChanged(const Track &track)
@@ -4404,8 +4403,13 @@ QString RuntimeIpcV2::materializeArtworkPng(const QString &cacheKey, const QByte
     const QString dirPath = artworkFilesDir();
     const QString filePath = dirPath + QLatin1Char('/') + sanitizeArtworkFilename(cacheKey) + QStringLiteral(".png");
     const QFileInfo existing(filePath);
-    if (!forceReplace && existing.isFile() && existing.size() > 0) {
-        return filePath;
+    if (existing.isFile() && existing.size() > 0) {
+        if (!forceReplace) return filePath;
+        QFile file(filePath);
+        if (existing.size() == png.size() && file.open(QIODevice::ReadOnly) &&
+            file.read(png.size()) == png && file.atEnd()) {
+            return filePath;
+        }
     }
     const auto outcome = FilePublish::publish(filePath, png, forceReplace);
     if (outcome == FilePublish::Outcome::Published) {
@@ -4453,8 +4457,13 @@ QJsonObject RuntimeIpcV2::buildArtworkReply(bool hit, const QString &cacheKey, i
 {
     if (newlyMaterializedOut != nullptr) *newlyMaterializedOut = false;
     if (materializedPathOut != nullptr) materializedPathOut->clear();
+    const bool matchesCurrentTrack = isCurrentTrack && m_core.m_player &&
+        currentTrackIdentity == artworkKeyForTrack(m_core.m_player->currentTrack());
 
     if (!hit || png.isEmpty()) {
+        if (matchesCurrentTrack && missStatus == QLatin1String("definitive_missing")) {
+            m_currentArtworkPath.clear();
+        }
         return {
             {QStringLiteral("hit"), false},
             {QStringLiteral("status"), missStatus},
@@ -4474,7 +4483,7 @@ QJsonObject RuntimeIpcV2::buildArtworkReply(bool hit, const QString &cacheKey, i
     if (newlyMaterializedOut != nullptr) *newlyMaterializedOut = newlyMaterialized;
     if (materializedPathOut != nullptr) *materializedPathOut = path;
 
-    if (isCurrentTrack) {
+    if (matchesCurrentTrack) {
         m_currentArtworkTrackIdentity = currentTrackIdentity;
         m_currentArtworkKey = cacheKey;
         if (!path.isEmpty()) m_currentArtworkPath = path;
@@ -4560,7 +4569,8 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
         if (forceCheck) {
             m_localArtworkMisses.remove(negKey);
         } else if (m_localArtworkMisses.contains(negKey)) {
-            return buildArtworkReply(false, {}, 0, 0, {}, delivery, false, {}, QStringLiteral("definitive_missing"));
+            return buildArtworkReply(false, {}, 0, 0, {}, delivery, isCurrentTrack, currentIdentity,
+                                     QStringLiteral("definitive_missing"));
         }
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
         if (!reply) {
@@ -4659,7 +4669,8 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
         }
 
         if (extensionId.isEmpty() || artworkRef.isEmpty()) {
-            return buildArtworkReply(false, {}, 0, 0, {}, delivery, false, {}, QStringLiteral("definitive_missing"));
+            return buildArtworkReply(false, {}, 0, 0, {}, delivery, isCurrentTrack, currentIdentity,
+                                     QStringLiteral("definitive_missing"));
         }
         if (m_core.m_extensions == nullptr) {
             return buildArtworkReply(false, {}, 0, 0, {}, delivery, false, {}, QStringLiteral("transient_missing"));
@@ -4668,7 +4679,8 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
         if (forceCheck) {
             m_extensionArtworkMisses.remove(negKey);
         } else if (m_extensionArtworkMisses.contains(negKey)) {
-            return buildArtworkReply(false, {}, 0, 0, {}, delivery, false, {}, QStringLiteral("definitive_missing"));
+            return buildArtworkReply(false, {}, 0, 0, {}, delivery, isCurrentTrack, currentIdentity,
+                                     QStringLiteral("definitive_missing"));
         }
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
         if (!reply) {
@@ -4722,14 +4734,13 @@ void RuntimeIpcV2::onArtworkPngReady(const QString &token, const QString &cacheK
     if (req.reply) {
         req.reply(payload);
     }
-    if (!payload.contains(QStringLiteral("error")) && (newlyMaterialized || req.forceCheck)) {
+    if (!payload.contains(QStringLiteral("error")) && newlyMaterialized) {
         publishArtworkUpdatedEvent(cacheKey, materializedPath, /*invalidated=*/false);
     }
 }
 
 void RuntimeIpcV2::onArtworkPngMissing(const QString &token, quint64 generation)
 {
-    Q_UNUSED(generation);
     auto it = m_pendingArtwork.find(token);
     if (it == m_pendingArtwork.end()) return;
     auto req = std::move(it.value());
@@ -4742,14 +4753,16 @@ void RuntimeIpcV2::onArtworkPngMissing(const QString &token, quint64 generation)
     const bool anyPresent = (!req.filePath.isEmpty() && fileInfo.isFile())
         || (!req.directory.isEmpty() && dirInfo.isDir());
     const bool definitiveMiss = anyPresent && fileCheckOk && dirCheckOk;
-    if (definitiveMiss) {
+    if (definitiveMiss && generation == m_artworkGeneration) {
         rememberLocalArtworkMiss(req.negativeCacheKey);
     }
     const QString status = definitiveMiss
         ? QStringLiteral("definitive_missing")
         : QStringLiteral("transient_missing");
     if (req.reply) {
-        req.reply(buildArtworkReply(false, {}, 0, 0, {}, req.delivery, false, {}, status));
+        req.reply(buildArtworkReply(false, {}, 0, 0, {}, req.delivery,
+                                    req.isCurrentTrack && generation == m_artworkGeneration,
+                                    req.currentTrackIdentity, status));
     }
 }
 
@@ -4942,7 +4955,7 @@ void RuntimeIpcV2::resolveExtensionArtworkViaHelper(PendingExtensionArtworkReque
                     guard->rememberExtensionArtworkMiss(req.negativeCacheKey);
                 }
                 req.reply(guard->buildArtworkReply(
-                    false, {}, 0, 0, {}, req.delivery, false, {},
+                    false, {}, 0, 0, {}, req.delivery, req.isCurrentTrack, req.currentTrackIdentity,
                     definitive ? QStringLiteral("definitive_missing") : QStringLiteral("transient_missing")));
                 return;
             }

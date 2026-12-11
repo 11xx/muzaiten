@@ -1520,7 +1520,6 @@ struct mzt_ui {
     char live_ext_dest_sent[65];
     int live_ext_subtab_sent;
 
-    char live_art_current_key_sent[96];
     uint64_t live_art_current_gen_sent;
     bool live_art_current_requested;
     bool live_art_current_damage_checked;

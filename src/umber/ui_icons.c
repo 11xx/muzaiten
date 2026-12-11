@@ -2133,9 +2133,11 @@ bool mzt_icon_bank_pump_decoded(mzt_icon_bank *bank, mzt_renderer *r, int max_up
             if (uploaded) {
                 mzt_cover_entry *e = &bank->covers[target];
                 bool replaced = existing < 0 && e->occupied;
+                uint64_t stamp = ++bank->lru_clock;
                 *e = (mzt_cover_entry){
                     .slot = slot,
-                    .last_used = ++bank->lru_clock,
+                    .last_used = stamp,
+                    .resident_id = existing >= 0 && e->slot != 0U ? e->resident_id : stamp,
                     .occupied = true,
                     .avg_r = res.avg_r,
                     .avg_g = res.avg_g,
@@ -2392,6 +2394,7 @@ void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path) {
             matched_cached = true;
             if (have_stat && e->slot != 0U && e->has_file_stat &&
                 e->file_mtime_sec == fms && e->file_mtime_nsec == fmn && e->file_size == fsz) {
+                e->stale = false;
                 continue;
             }
             /* Keep existing GPU slot visible while a background re-decode refreshes it. */
@@ -2411,7 +2414,8 @@ void mzt_icon_bank_invalidate_png(mzt_icon_bank *bank, const char *png_path) {
                 memset(e, 0, sizeof(*e));
                 need_hash_rebuild = true;
             } else {
-                e->stale = true;
+                e->stale = !e->has_file_stat || e->file_mtime_sec != fms ||
+                           e->file_mtime_nsec != fmn || e->file_size != fsz;
             }
         }
         need_worker_scrub = true;
@@ -2548,8 +2552,9 @@ uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer 
 
     mzt_cover_entry *e = &bank->covers[target];
     bool replaced = e->occupied;
+    uint64_t stamp = bank->lru_clock;
     *e = (mzt_cover_entry){
-        .slot = slot, .last_used = bank->lru_clock, .occupied = true,
+        .slot = slot, .last_used = stamp, .resident_id = stamp, .occupied = true,
         .avg_r = ar, .avg_g = ag, .avg_b = ab,
         .file_mtime_sec = fms, .file_mtime_nsec = fmn, .file_size = fsz, .has_file_stat = has_stat,
     };
@@ -2566,6 +2571,46 @@ uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, co
                                         const char *png_path,
                                         uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
     return mzt_icon_bank_resolve_png_file_sized(bank, r, th, png_path, 0, out_r, out_g, out_b);
+}
+
+uint32_t mzt_icon_bank_resolve_png_presented(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
+                                             const char *png_path, const char *display_key, int target_phys_px,
+                                             uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
+    uint32_t slot = mzt_icon_bank_resolve_png_file_sized(bank, r, th, png_path, target_phys_px,
+                                                       out_r, out_g, out_b);
+    if (bank == NULL || display_key == NULL || display_key[0] == '\0') return slot;
+
+    uint64_t key_hash = icon_fnv1a64(display_key) ^
+        ((uint64_t)mzt_cover_bucket_px(target_phys_px) * UINT64_C(0x9e3779b97f4a7c15));
+    mzt_png_presentation *bucket = bank->png_presentations[key_hash % MZT_PNG_PRESENTATION_BUCKETS];
+    mzt_png_presentation *oldest = &bucket[0];
+    mzt_png_presentation *visible = NULL;
+    for (size_t i = 0U; i < MZT_PNG_PRESENTATION_WAYS; ++i) {
+        mzt_png_presentation *entry = &bucket[i];
+        if (entry->slot != 0U && entry->key_hash == key_hash) {
+            visible = entry;
+            break;
+        }
+        if (entry->last_used < oldest->last_used) oldest = entry;
+    }
+    if (slot >= MZT_IMG_COVER_BASE) {
+        mzt_cover_entry *cover = &bank->covers[slot - MZT_IMG_COVER_BASE];
+        if (visible == NULL) visible = oldest;
+        *visible = (mzt_png_presentation){key_hash, cover->resident_id, bank->lru_clock, slot};
+        return slot;
+    }
+    if (visible == NULL) return slot;
+    mzt_cover_entry *cover = &bank->covers[visible->slot - MZT_IMG_COVER_BASE];
+    if (png_path == NULL || png_path[0] == '\0' ||
+        cover->slot != visible->slot || cover->resident_id != visible->resident_id) {
+        *visible = (mzt_png_presentation){0};
+        return slot;
+    }
+    cover->last_used = visible->last_used = ++bank->lru_clock;
+    if (out_r != NULL) *out_r = cover->avg_r;
+    if (out_g != NULL) *out_g = cover->avg_g;
+    if (out_b != NULL) *out_b = cover->avg_b;
+    return cover->slot;
 }
 
 uint32_t mzt_icon_slot_for_nav(mzt_view view) {

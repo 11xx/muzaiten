@@ -1215,9 +1215,20 @@ void PlayerCore::revalidateAndResumeActive(qint64 resumePositionMs, bool playing
                 guard->m_sessionTracker->end(PlaybackSessionEvent::EndReason::Error, code);
                 guard->transitionPlayInstanceState(muzaiten::PlayInstanceState::Ended);
                 guard->m_backend->stop();
-                const bool qualityRefused = code == QStringLiteral("rendition_unavailable");
-                emit guard->trackStartSkipped(track, qualityRefused && !result.error.message.isEmpty()
-                    ? result.error.message : QStringLiteral("Extension stream lease could not be revalidated"));
+                const bool needsAccount = code == QStringLiteral("needs_sign_in")
+                    || code == QStringLiteral("auth_expired") || code == QStringLiteral("choose_account");
+                if (needsAccount) {
+                    const QString message = result.error.message.isEmpty()
+                        ? QStringLiteral("Sign-in required. Open Accounts and activity to connect or sign in.")
+                        : result.error.message;
+                    guard->m_playbackError = {track.queueOccurrenceId, code, message};
+                    emit guard->playbackStallChanged();
+                    emit guard->trackStartBlocked(message);
+                } else {
+                    emit guard->trackStartSkipped(track, result.error.message.isEmpty()
+                        ? QStringLiteral("Extension stream lease could not be revalidated")
+                        : result.error.message, code);
+                }
                 return;
             }
             if (!guard->m_sessionTracker->hasSession()) {

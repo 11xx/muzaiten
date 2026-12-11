@@ -8,7 +8,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MZT_CLIENT_ID "muzaiten-umber"
 
 typedef enum mzt_conn_state {
     MZT_CONN_DISCONNECTED = 0,
@@ -165,6 +164,8 @@ typedef struct mzt_art_entry {
     mzt_art_status status;
     bool occupied;
     bool damage_checked;
+    bool needs_recheck;
+    bool local_source;
     double last_check_ms;
     uint64_t stamp;
 } mzt_art_entry;
@@ -714,7 +715,6 @@ typedef struct mzt_ipc_state {
     uint64_t search_push_rev;
     uint64_t artwork_push_rev;
     uint64_t artwork_invalidation_rev;
-    char last_invalidated_art_path[PATH_MAX];
     char art_inval_ring[64][PATH_MAX];
     bool art_inval_is_global[64];
     uint64_t playlists_push_rev;
@@ -762,6 +762,7 @@ typedef struct mzt_ipc_state {
     char current_occurrence_id[128];
     char current_artwork_key[96];
     char current_artwork_path[PATH_MAX];
+    bool current_artwork_needs_recheck;
     int current_index;
     uint64_t current_track_gen;
     mzt_track_navigation current_navigation;

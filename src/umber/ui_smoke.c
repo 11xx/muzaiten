@@ -1596,9 +1596,123 @@ done:
     return ok;
 }
 
+static bool smoke_ipc_identity_attach(mzt_ipc *ipc, int *peer, char client_id[64], char actor_id[64]) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) return false;
+    *peer = pair[1];
+    if (!mzt_ipc_attach_socket(ipc, pair[0]) || fcntl(*peer, F_SETFL, O_NONBLOCK) < 0) return false;
+    char wire[4096];
+    (void)smoke_peer_drain(*peer, ipc, wire, sizeof(wire));
+    const char *end = strchr(wire, '\n');
+    if (end == NULL) return false;
+    mzt_json *hello = mzt_json_parse(wire, (size_t)(end - wire));
+    const mzt_json *args = mzt_json_get(hello, "args");
+    snprintf(client_id, 64U, "%s", mzt_json_str(mzt_json_get(args, "client_id"), ""));
+    snprintf(actor_id, 64U, "%s", mzt_json_str(mzt_json_get(args, "actor_id"), ""));
+    bool ok = strcmp(mzt_json_str(mzt_json_get(hello, "command"), ""), "hello") == 0 &&
+              strncmp(client_id, "muzaiten-umber-", 15U) == 0 && actor_id[0] != '\0';
+    mzt_json_free(hello);
+    return ok && smoke_peer_send_and_poll(*peer, ipc,
+        "{\"ok\":true,\"protocol_version\":2}\n{\"ok\":true}\n{\"ok\":true}\n{\"ok\":true}\n{\"ok\":true}");
+}
+
+static uint64_t smoke_ipc_command_id(mzt_ipc *ipc, int peer, const char *actor, const char *expected) {
+    char wire[4096];
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    const char *end = strchr(wire, '\n');
+    if (end == NULL) return 0;
+    mzt_json *msg = mzt_json_parse(wire, (size_t)(end - wire));
+    uint64_t id = 0;
+    if (strcmp(mzt_json_str(mzt_json_get(msg, "actor_id"), ""), actor) == 0 &&
+        strcmp(mzt_json_str(mzt_json_get(msg, "command"), ""), expected) == 0) {
+        id = mzt_json_u64(mzt_json_get(msg, "command_id"), 0);
+    }
+    mzt_json_free(msg);
+    return id;
+}
+
+static bool smoke_ipc_instance_ids(void) {
+    mzt_ipc *a = mzt_ipc_create();
+    mzt_ipc *b = mzt_ipc_create();
+    int fd_a = -1, fd_b = -1, fd_reconnect = -1;
+    char client_a[64], actor_a[64], client_b[64], actor_b[64], client_reconnect[64], actor_reconnect[64];
+    bool ok = false;
+    if (!smoke_ipc_identity_attach(a, &fd_a, client_a, actor_a) ||
+        !smoke_ipc_identity_attach(b, &fd_b, client_b, actor_b) ||
+        strcmp(client_a, client_b) == 0 || strcmp(actor_a, actor_b) == 0) goto done;
+
+    if (!mzt_ipc_play_pause(a) || !mzt_ipc_next(b)) goto done;
+    const uint64_t first = smoke_ipc_command_id(a, fd_a, actor_a, "play-pause");
+    const uint64_t other = smoke_ipc_command_id(b, fd_b, actor_b, "next");
+    if (first == 0 || other == 0) goto done;
+
+    if (!smoke_ipc_identity_attach(a, &fd_reconnect, client_reconnect, actor_reconnect) ||
+        strcmp(client_a, client_reconnect) != 0 || strcmp(actor_a, actor_reconnect) != 0) goto done;
+    SDL_Delay(3);
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || !mzt_ipc_queue_jump(a, "occ-2", 1)) goto done;
+    const uint64_t now = (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+    const uint64_t resumed = smoke_ipc_command_id(a, fd_reconnect, actor_a, "queue-jump");
+    if (resumed < now || resumed <= first ||
+        !smoke_peer_send_and_poll(fd_reconnect, a, "{\"ok\":false,\"code\":\"expired\"}") ||
+        strcmp(mzt_ipc_get_state(a)->notice_code, "expired") != 0 ||
+        !strstr(mzt_ipc_get_state(a)->notice_text, "Try the action again") ||
+        !mzt_ipc_rate_track(a, "/fixture/sample.wav", 80, false)) goto done;
+    ok = smoke_ipc_command_id(a, fd_reconnect, actor_a, "rate") > resumed;
+done:
+    if (fd_a >= 0) close(fd_a);
+    if (fd_b >= 0) close(fd_b);
+    if (fd_reconnect >= 0) close(fd_reconnect);
+    mzt_ipc_destroy(a);
+    mzt_ipc_destroy(b);
+    return ok;
+}
+
+static bool smoke_ipc_current_artwork(const char *path) {
+    mzt_ipc *ipc = mzt_ipc_create();
+    int peer = -1;
+    char client[64], actor[64], data[PATH_MAX * 2U], quoted[PATH_MAX * 2U], wire[2048];
+    bool ok = false;
+    if (!smoke_ipc_identity_attach(ipc, &peer, client, actor) ||
+        mzt_json_quote(path, quoted, sizeof(quoted)) == 0U) goto done;
+    int n = snprintf(data, sizeof(data),
+        "{\"type\":\"delta\",\"domain\":\"playback\",\"status\":{\"playback\":{\"state\":\"Paused\"},"
+        "\"artwork_key\":\"current-key\",\"artwork_path\":%s,"
+        "\"track\":{\"path\":\"/fixture/sample.wav\",\"occurrence_id\":\"occ-1\"}}}", quoted);
+    if (n < 0 || (size_t)n >= sizeof(data) ||
+        !smoke_peer_send_and_poll(peer, ipc, data)) goto done;
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (strcmp(st->current_artwork_path, path) != 0 ||
+        !mzt_ipc_artwork_handle_update(ipc, "", "", true) ||
+        !st->current_artwork_needs_recheck ||
+        !mzt_ipc_artwork_resolve_current_ex(ipc, 256, true) ||
+        strcmp(st->current_artwork_path, path) != 0) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"force_check\":true")) goto done;
+    n = snprintf(data, sizeof(data),
+        "{\"ok\":true,\"status\":\"ready\",\"path\":%s,\"key\":\"current-key\",\"hit\":true}", quoted);
+    if (n < 0 || (size_t)n >= sizeof(data) || !smoke_peer_send_and_poll(peer, ipc, data) ||
+        strcmp(st->current_artwork_path, path) != 0 || st->current_artwork_needs_recheck) goto done;
+    if (!mzt_ipc_artwork_resolve_current_ex(ipc, 256, true) ||
+        !mzt_ipc_artwork_handle_update(ipc, "current-key", "", true) ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"status\":\"definitive_missing\"}") ||
+        strcmp(st->current_artwork_path, path) != 0 || !st->current_artwork_needs_recheck) goto done;
+    if (!mzt_ipc_artwork_resolve_current_ex(ipc, 256, true) ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"status\":\"definitive_missing\"}")) goto done;
+    ok = st->current_artwork_path[0] == '\0' && !st->current_artwork_needs_recheck;
+done:
+    if (peer >= 0) close(peer);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                              int width, int height, const char *layout_roundtrip_path) {
     if (ui == NULL || ipc == NULL || rnd == NULL) return false;
+    if (!smoke_ipc_instance_ids()) {
+        fprintf(stderr, "smoke-layout: IPC instance identity or command sequence failed\n");
+        return false;
+    }
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     umber_frame uf = {0};
     float vw = (float)width;
@@ -2651,18 +2765,27 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         ok_tr = ok_tr && e_tr != NULL && e_tr->damage_checked &&
                 !mzt_ipc_artwork_needs_recheck(e_tr, 60000.0, true);
 
-        /* artwork_updated push invalidation resets status & damage_checked, then update populates READY */
+        /* Revalidation keeps a resolved path through both invalidations and transient failures. */
         uint64_t rev0 = ast->artwork_invalidation_rev;
-        bool inv_matched = mzt_ipc_artwork_handle_update(art_ipc, "ck_trans", "", true);
-        e_tr = mzt_ipc_artwork_entry(ast, "k_trans");
-        bool ok_inv = inv_matched && ast->artwork_invalidation_rev == rev0 + 1ULL &&
-                      e_tr != NULL && e_tr->status == MZT_ART_NONE &&
-                      !e_tr->damage_checked && e_tr->path[0] == '\0';
-        bool upd_matched = mzt_ipc_artwork_handle_update(art_ipc, "ck_trans", save_path, false);
-        e_tr = mzt_ipc_artwork_entry(ast, "k_trans");
-        bool ok_upd = upd_matched && ast->artwork_invalidation_rev == rev0 + 2ULL &&
-                      e_tr != NULL && e_tr->status == MZT_ART_READY &&
-                      strcmp(e_tr->path, save_path) == 0 && !e_tr->damage_checked;
+        bool inv_matched = mzt_ipc_artwork_handle_update(art_ipc, "ck_ready_ok", "", true);
+        e_r = mzt_ipc_artwork_entry(ast, "k_ready_ok");
+        const char *visible = mzt_ipc_artwork_lookup(ast, "k_ready_ok", NULL, NULL);
+        bool ok_inv = inv_matched && ast->artwork_invalidation_rev == rev0 &&
+                      e_r != NULL && e_r->needs_recheck && visible != NULL &&
+                      strcmp(visible, save_path) == 0 &&
+                      mzt_ipc_artwork_needs_recheck(e_r, 20000.0, false);
+        ok_inv = ok_inv && mzt_ipc_artwork_handle_update(art_ipc, "", "", true) &&
+                 ast->artwork_invalidation_rev == rev0 + 1ULL && strcmp(e_r->path, save_path) == 0;
+        bool ok_upd = mzt_ipc_artwork_apply_result(art_ipc, "k_ready_ok", "ck_ready_ok",
+                                                   "ready", true, save_path, 256, 256, 20000.0) &&
+                      !e_r->needs_recheck && strcmp(e_r->path, save_path) == 0 &&
+                      mzt_ipc_artwork_apply_result(art_ipc, "k_ready_ok", "", "transient_missing",
+                                                   false, "", 0, 0, 21000.0) &&
+                      strcmp(e_r->path, save_path) == 0;
+        ok_upd = ok_upd && mzt_ipc_artwork_apply_result(art_ipc, "k_ready_ok", "", "definitive_missing",
+                                                        false, "", 0, 0, 22000.0) &&
+                 mzt_ipc_artwork_lookup(ast, "k_ready_ok", NULL, NULL) == NULL &&
+                 e_r->path[0] == '\0';
 
         /* Dynamic open-addressed hash table grows beyond legacy 128 cap with zero eviction */
         bool ok_grow = true;
@@ -2682,11 +2805,12 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                   e299 != NULL && strcmp(e299->path, "/cache/art_299.png") == 0;
 
         mzt_ipc_destroy(art_ipc);
-        if (!ok_r || !ok_rb || !ok_def || !ok_tr || !ok_inv || !ok_upd || !ok_grow) {
+        bool ok_current = smoke_ipc_current_artwork(save_path);
+        if (!ok_r || !ok_rb || !ok_def || !ok_tr || !ok_inv || !ok_upd || !ok_grow || !ok_current) {
             fprintf(stderr,
-                    "smoke-layout: art_cache state machine check failed (r=%d rb=%d def=%d tr=%d inv=%d upd=%d grow=%d)\n",
+                    "smoke-layout: art_cache state machine check failed (r=%d rb=%d def=%d tr=%d inv=%d upd=%d grow=%d current=%d)\n",
                     ok_r ? 1 : 0, ok_rb ? 1 : 0, ok_def ? 1 : 0, ok_tr ? 1 : 0,
-                    ok_inv ? 1 : 0, ok_upd ? 1 : 0, ok_grow ? 1 : 0);
+                    ok_inv ? 1 : 0, ok_upd ? 1 : 0, ok_grow ? 1 : 0, ok_current ? 1 : 0);
             return false;
         }
     }
@@ -4865,24 +4989,38 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     uint32_t same_stat_slot = mzt_icon_bank_resolve_png_file(&ab, rnd, ui->theme,
                                                                              png_tmp, NULL, NULL, NULL);
                     bool no_churn_ok = (same_stat_slot == loaded_slot) && !mzt_icon_bank_has_pending(&ab);
-                    /* Full invalidation while file still exists keeps rendering loaded_slot (zero flicker!)
-                     * while async re-decode refreshes it in place. */
                     mzt_icon_bank_invalidate_png(&ab, NULL);
-                    uint32_t stale_slot = mzt_icon_bank_resolve_png_file(&ab, rnd, ui->theme,
-                                                                         png_tmp, NULL, NULL, NULL);
-                    bool no_flicker_ok = (stale_slot == loaded_slot) && mzt_icon_bank_has_pending(&ab);
-                    bool repumped = false;
+                    uint32_t same_global_slot = mzt_icon_bank_resolve_png_file(&ab, rnd, ui->theme,
+                                                                               png_tmp, NULL, NULL, NULL);
+                    no_churn_ok = no_churn_ok && same_global_slot == loaded_slot &&
+                                  !mzt_icon_bank_has_pending(&ab);
+
+                    char replacement[PATH_MAX + 32], latest[PATH_MAX + 32];
+                    snprintf(replacement, sizeof(replacement), "%s.swap.png", save_path);
+                    snprintf(latest, sizeof(latest), "%s.latest.png", save_path);
+                    const char *display_key = "artwork-smoke-album";
+                    bool no_flicker_ok = mzt_renderer_save_png(rnd, replacement, save_err, sizeof(save_err)) &&
+                        mzt_renderer_save_png(rnd, latest, save_err, sizeof(save_err)) &&
+                        mzt_icon_bank_resolve_png_presented(&ab, rnd, ui->theme, png_tmp,
+                            display_key, 0, NULL, NULL, NULL) == loaded_slot &&
+                        mzt_icon_bank_resolve_png_presented(&ab, rnd, ui->theme, replacement,
+                            display_key, 0, NULL, NULL, NULL) == loaded_slot &&
+                        mzt_icon_bank_resolve_png_presented(&ab, rnd, ui->theme, latest,
+                            display_key, 0, NULL, NULL, NULL) == loaded_slot;
                     deadline = mzt_now_ms() + 2000.0;
-                    while (no_flicker_ok && mzt_now_ms() < deadline) {
-                        if (mzt_icon_bank_pump_decoded(&ab, rnd, 8)) {
-                            repumped = true;
-                            break;
-                        }
+                    while (no_flicker_ok && mzt_icon_bank_has_pending(&ab) && mzt_now_ms() < deadline) {
+                        (void)mzt_icon_bank_pump_decoded(&ab, rnd, 8);
                         SDL_Delay(2);
                     }
-                    uint32_t swapped_slot = mzt_icon_bank_resolve_png_file(&ab, rnd, ui->theme,
-                                                                           png_tmp, NULL, NULL, NULL);
-                    no_flicker_ok = no_flicker_ok && repumped && (swapped_slot == loaded_slot);
+                    uint32_t latest_slot = mzt_icon_bank_resolve_png_file(&ab, rnd, ui->theme, latest, NULL, NULL, NULL);
+                    uint32_t swapped_slot = mzt_icon_bank_resolve_png_presented(&ab, rnd, ui->theme,
+                        latest, display_key, 0, NULL, NULL, NULL);
+                    uint32_t cleared_slot = mzt_icon_bank_resolve_png_presented(&ab, rnd, ui->theme,
+                        NULL, display_key, 0, NULL, NULL, NULL);
+                    no_flicker_ok = no_flicker_ok && swapped_slot == latest_slot &&
+                                   swapped_slot != loaded_slot && swapped_slot != fb && cleared_slot == fb;
+                    (void)remove(replacement);
+                    (void)remove(latest);
                     /* Deleting the file + invalidating keeps old texture until failed decode pumps, then falls back. */
                     (void)remove(png_tmp);
                     mzt_icon_bank_invalidate_png(&ab, png_tmp);
@@ -7252,13 +7390,13 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 mzt_ui_sync_live_ipc(ui, r5_ipc, mzt_now_ms());
                 uint32_t after_bytes = mzt_icon_bank_resolve_png_file(&ui->icon_bank, rnd, ui->theme, png_r5, NULL, NULL, NULL);
                 bool no_refresh_on_bytes = (after_bytes == loaded) && !mzt_icon_bank_has_pending(&ui->icon_bank);
-                /* True global invalidation (empty key, invalidated=true) DOES mark stale & queue re-decode */
+                /* Global invalidation keeps an unchanged file resident. */
                 (void)mzt_ipc_artwork_handle_update(r5_ipc, "", "", true);
                 uint64_t slot_g = rs->artwork_invalidation_rev % 64ULL;
                 bool global_flag = rs->art_inval_is_global[slot_g];
                 mzt_ui_sync_live_ipc(ui, r5_ipc, mzt_now_ms());
                 (void)mzt_icon_bank_resolve_png_file(&ui->icon_bank, rnd, ui->theme, png_r5, NULL, NULL, NULL);
-                bool global_refreshes = mzt_icon_bank_has_pending(&ui->icon_bank);
+                bool global_unchanged = !mzt_icon_bank_has_pending(&ui->icon_bank);
                 dl = mzt_now_ms() + 1000.0;
                 while (mzt_icon_bank_has_pending(&ui->icon_bank) && mzt_now_ms() < dl) {
                     (void)mzt_icon_bank_pump_decoded(&ui->icon_bank, rnd, 8);
@@ -7266,7 +7404,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 }
                 (void)remove(png_r5);
                 art_bytes_ok = (loaded >= (uint32_t)MZT_IMG_COVER_BASE) && non_global_flag &&
-                               no_refresh_on_bytes && global_flag && global_refreshes;
+                               no_refresh_on_bytes && global_flag && global_unchanged;
             }
 
             if (!opt1_ok || !opt2_ok || !wire_conn_ok || !err1_keep_ok || !err2_rb_ok ||

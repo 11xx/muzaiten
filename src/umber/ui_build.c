@@ -9,29 +9,26 @@
 /* Helper: resolves album cover UMBER_IMAGE slot (runtime-resolved PNG, sidecar PNG, or vinyl fallback) and draws it. */
 static void emit_cover_art_live(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem, const gishur_box *b,
                                 const char *audio_path, const char *art_key, const char *explicit_png,
+                                const char *display_key,
                                 float radius, bool selected_ring, uint16_t clip,
                                 uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
     const mzt_theme *th = ui->theme;
-    const char *png = (explicit_png != NULL && explicit_png[0] != '\0') ? explicit_png : NULL;
-    if (png == NULL && ipc != NULL && ipc->conn == MZT_CONN_CONNECTED &&
-        art_key != NULL && art_key[0] != '\0') {
-        png = mzt_ipc_artwork_lookup(ipc, art_key, NULL, NULL);
-    }
+    const char *png = explicit_png;
+    const bool live = ipc != NULL && ipc->conn == MZT_CONN_CONNECTED;
+    if (png == NULL && live) png = mzt_ipc_artwork_lookup(ipc, art_key, NULL, NULL);
     uint32_t fallback = th->is_dark
         ? (uint32_t)MZT_IMG_ALBUM_FALLBACK_DARK
         : (uint32_t)MZT_IMG_ALBUM_FALLBACK_LIGHT;
     float sx = (ui->scale_x > 0.0f) ? ui->scale_x : 1.0f;
     float sy = (ui->scale_y > 0.0f) ? ui->scale_y : 1.0f;
     int phys_px = (int)lroundf(fmaxf(b->width * sx, b->height * sy));
-    uint32_t slot = 0U;
-    if (png != NULL && png[0] != '\0') {
-        slot = mzt_icon_bank_resolve_png_file_sized(&ui->icon_bank, ui->renderer_mut, th,
-                                                    png, phys_px, out_r, out_g, out_b);
-        if (slot == fallback && audio_path != NULL && audio_path[0] != '\0') {
-            slot = mzt_icon_bank_resolve_cover_sized(&ui->icon_bank, ui->renderer_mut, th,
-                                                     audio_path, art_key, phys_px, out_r, out_g, out_b);
-        }
-    } else {
+    uint32_t slot = fallback;
+    if (live || (png != NULL && png[0] != '\0')) {
+        slot = mzt_icon_bank_resolve_png_presented(&ui->icon_bank, ui->renderer_mut, th,
+                                                   png, display_key != NULL ? display_key : art_key,
+                                                   phys_px, out_r, out_g, out_b);
+    }
+    if (slot == fallback && (!live || (audio_path != NULL && audio_path[0] != '\0'))) {
         slot = mzt_icon_bank_resolve_cover_sized(&ui->icon_bank, ui->renderer_mut, th,
                                                  audio_path, art_key, phys_px, out_r, out_g, out_b);
     }
@@ -46,8 +43,16 @@ static void emit_cover_art(mzt_ui *ui, uint32_t elem, const gishur_box *b,
                            const char *audio_path, const char *album_key,
                            float radius, bool selected_ring, uint16_t clip,
                            uint8_t *out_r, uint8_t *out_g, uint8_t *out_b) {
-    emit_cover_art_live(ui, NULL, elem, b, audio_path, album_key, NULL,
+    emit_cover_art_live(ui, NULL, elem, b, audio_path, album_key, NULL, NULL,
                         radius, selected_ring, clip, out_r, out_g, out_b);
+}
+
+static void emit_current_cover_art(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem,
+                                   const gishur_box *box, const char *audio_path, const char *key, uint16_t clip) {
+    char display_key[48];
+    snprintf(display_key, sizeof(display_key), "\x1f" "current:%llu", (unsigned long long)ipc->current_track_gen);
+    emit_cover_art_live(ui, ipc, elem, box, audio_path, key, ipc->current_artwork_path,
+                        display_key, 3.0f, false, clip, NULL, NULL, NULL);
 }
 
 static void emit_ext_cover_art(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t elem, const gishur_box *b,
@@ -59,16 +64,16 @@ static void emit_ext_cover_art(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t el
         char rk_sized[384];
         mzt_ext_format_art_key(ipc->ext_active_id, it->artwork_ref, size_px, rk_sized);
         const char *png = mzt_ipc_artwork_lookup(ipc, rk_sized, NULL, NULL);
-        if (png == NULL || png[0] == '\0') {
+        if (png == NULL) {
             char rk_plain[384];
             mzt_ext_format_art_key(ipc->ext_active_id, it->artwork_ref, 0, rk_plain);
             png = mzt_ipc_artwork_lookup(ipc, rk_plain, NULL, NULL);
         }
-        emit_cover_art_live(ui, ipc, elem, b, "", rk_sized, png, radius, false, clip, NULL, NULL, NULL);
+        emit_cover_art_live(ui, ipc, elem, b, "", rk_sized, png, NULL, radius, false, clip, NULL, NULL, NULL);
         return;
     }
     const char *fallback_lbl = (it != NULL && it->title[0] != '\0') ? it->title : "";
-    emit_cover_art_live(ui, ipc, elem, b, "", fallback_lbl, NULL, radius, false, clip, NULL, NULL, NULL);
+    emit_cover_art_live(ui, ipc, elem, b, "", fallback_lbl, NULL, NULL, radius, false, clip, NULL, NULL, NULL);
 }
 
 static void emit_dots_icon(mzt_ui *ui, uint32_t elem, const gishur_box *b, uint32_t col, uint16_t clip) {
@@ -1057,7 +1062,7 @@ static void emit_cover_art_fit(mzt_ui *ui, const mzt_ipc_state *ipc, uint32_t el
     default:
         break;
     }
-    emit_cover_art_live(ui, ipc, elem, &dst, audio_path, art_key, NULL,
+    emit_cover_art_live(ui, ipc, elem, &dst, audio_path, art_key, NULL, NULL,
                         radius, false, use_clip, NULL, NULL, NULL);
 }
 
@@ -1383,9 +1388,8 @@ static void emit_player_bar_commands(mzt_ui *ui, const gishur_frame *gf,
         : (active_tr != NULL ? active_tr->path : "");
 
     if (mzt_find_box_ui(ui, gf, ID_PB_MINI_ART, &b)) {
-        emit_cover_art_live(ui, ipc, ID_PB_MINI_ART, &b, np_path,
-                            ipc->current_artwork_key[0] ? ipc->current_artwork_key : np_album,
-                            ipc->current_artwork_path, 3.0f, false, 0U, NULL, NULL, NULL);
+        emit_current_cover_art(ui, ipc, ID_PB_MINI_ART, &b, np_path,
+                               ipc->current_artwork_key[0] ? ipc->current_artwork_key : np_album, 0U);
     }
 
     bool is_playing = (ipc->conn == MZT_CONN_CONNECTED || ipc->conn == MZT_CONN_DEMO)
@@ -5257,7 +5261,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             const char *al_art_key = al->artwork_token[0] ? al->artwork_token
                                    : (al->representative_dir[0] ? al->representative_dir : al->sample_path);
             emit_cover_art_live(ui, ipc, (uint32_t)tid, &cov, al->sample_path, al_art_key,
-                                NULL, 2.0f, false, aclip, &ar, &ag, &ab);
+                                NULL, NULL, 2.0f, false, aclip, &ar, &ag, &ab);
             if (aidx == expanded_album_idx) {
                 drawer_r = ar; drawer_g = ag; drawer_b = ab;
                 exp_tile_box = b;
@@ -5373,7 +5377,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                             gishur_box thb = {cx + 4.0f, floorf(rb.y + (rb.height - 16.0f) * 0.5f),
                                               16.0f, 16.0f, gishur_attach_idx_invalid(), 0U};
                             emit_cover_art_live(ui, ipc, drid, &thb, tr->path,
-                                                dr_artk[0] ? dr_artk : tr->album, NULL,
+                                                dr_artk[0] ? dr_artk : tr->album, NULL, NULL,
                                                 2.0f, false, aclip, NULL, NULL, NULL);
                         } else if (ck == COL_KIND_RATING) {
                             mzt_emit_stars_row(ui, drid, cx + 4.0f, rb.y + rb.height * 0.5f,
@@ -7466,7 +7470,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 gishur_box thb = {b.x + 34.0f, floorf(b.y + (b.height - rs_th) * 0.5f), rs_th, rs_th,
                                   gishur_attach_idx_invalid(), 0U};
                 emit_cover_art_live(ui, ipc, (uint32_t)rrid, &thb, path,
-                                    artk[0] ? artk : (alb[0] ? alb : title), NULL, 2.0f, false, rq_clip,
+                                    artk[0] ? artk : (alb[0] ? alb : title), NULL, NULL, 2.0f, false, rq_clip,
                                     NULL, NULL, NULL);
 
                 if (rat > 0) {
@@ -7720,9 +7724,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     floorf(b.y + (b.height - side) * 0.5f),
                     side, side, gishur_attach_idx_invalid(), 0U
                 };
-                emit_cover_art_live(ui, ipc, ID_RS_ART_BOX, &sq, ipc->current_path,
-                                    ipc->current_artwork_key[0] ? ipc->current_artwork_key : ipc->current_path,
-                                    ipc->current_artwork_path, 3.0f, false, ra_clip, NULL, NULL, NULL);
+                emit_current_cover_art(ui, ipc, ID_RS_ART_BOX, &sq, ipc->current_path,
+                                       ipc->current_artwork_key[0] ? ipc->current_artwork_key : ipc->current_path,
+                                       ra_clip);
             }
         }
     }

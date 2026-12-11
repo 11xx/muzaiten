@@ -83,6 +83,8 @@ typedef enum mzt_icon_slot {
 enum {
     MZT_COVER_CACHE_SLOTS = 446,
     MZT_COVER_HASH_CAP = 1024,
+    MZT_PNG_PRESENTATION_BUCKETS = 256,
+    MZT_PNG_PRESENTATION_WAYS = 4,
     MZT_SIDECAR_MISS_CAP = 1024,
     MZT_SIDECAR_MISS_MASK = MZT_SIDECAR_MISS_CAP - 1,
 };
@@ -102,6 +104,7 @@ typedef struct mzt_cover_entry {
     uint8_t avg_g;
     uint8_t avg_b;
     uint64_t last_used;
+    uint64_t resident_id;
     int64_t file_mtime_sec;
     int64_t file_mtime_nsec;
     int64_t file_size;
@@ -109,6 +112,13 @@ typedef struct mzt_cover_entry {
     bool stale;
     bool occupied;
 } mzt_cover_entry;
+
+typedef struct mzt_png_presentation {
+    uint64_t key_hash;
+    uint64_t resident_id;
+    uint64_t last_used;
+    uint32_t slot;
+} mzt_png_presentation;
 
 typedef struct mzt_icon_decode_job {
     char cache_key[384];
@@ -146,6 +156,7 @@ typedef struct mzt_icon_bank {
     uint64_t lru_clock;
     mzt_cover_entry covers[MZT_COVER_CACHE_SLOTS];
     int16_t cover_hash[MZT_COVER_HASH_CAP];
+    mzt_png_presentation png_presentations[MZT_PNG_PRESENTATION_BUCKETS][MZT_PNG_PRESENTATION_WAYS];
     mzt_sidecar_miss_entry sidecar_misses[MZT_SIDECAR_MISS_CAP];
 
     /* Async background PNG decode worker (disabled when sync_decode == true) */
@@ -209,6 +220,11 @@ uint32_t mzt_icon_bank_resolve_cover(mzt_icon_bank *bank, mzt_renderer *r, const
 uint32_t mzt_icon_bank_resolve_png_file_sized(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
                                               const char *png_path, int target_phys_px,
                                               uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
+
+/* Keeps the last presented image for a cover identity until its next PNG is ready. */
+uint32_t mzt_icon_bank_resolve_png_presented(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,
+                                             const char *png_path, const char *display_key, int target_phys_px,
+                                             uint8_t *out_r, uint8_t *out_g, uint8_t *out_b);
 
 /* Loads a runtime-resolved local PNG artwork path using default full-res tier. */
 uint32_t mzt_icon_bank_resolve_png_file(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *th,

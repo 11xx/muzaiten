@@ -13,6 +13,12 @@
 - Umber loads listening history when its workspace or popover opens. Destination
   filters apply across all pages, and history actions use selected listens.
   Extensions Manager refreshes secret storage status when extensions change.
+- Umber keeps visible artwork while checking for updates and swaps covers
+  after their replacements finish decoding. Each window has its own playback
+  command history, so a second window cannot expire the first window's controls.
+- Extension playback resumes with a fresh stream after expiry and wakes an idle
+  helper when playback advances. Expired sign-in directs the listener to Accounts
+  and activity.
 
 - Umber resumes drawing after workspace switches on Hyprland. Losing focus
   releases active drags, and Studio pop-outs redraw when shown again.

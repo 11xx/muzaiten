@@ -300,6 +300,14 @@ public:
             qint64 deadlineMs = 0;
             quint64 timingAttempt = 0;
         };
+        struct IdleMediaRequest {
+            Async::RequestId id;
+            QJsonObject params;
+            std::function<void(Async::Result<QJsonObject>)> done;
+            quint64 timingAttempt;
+        };
+        QVector<IdleMediaRequest> idleMediaRequests;
+        bool idleStopping = false;
         QHash<QString, MediaLease> leases;
         QSet<Async::RequestId> speculativeResolves;
         QSet<Async::RequestId> mediaResolves;
@@ -2476,6 +2484,7 @@ public:
                 });
             }
             current->fetching = false;
+            current->idleStopping = false;
             current->opening.reset();
             invalidateCatalogue(*current, reason == u"extension_protocol_error"_s
                 ? u"invalid_catalogue_reply"_s : u"extension_unavailable"_s, false);
@@ -2499,6 +2508,12 @@ public:
                 if (current->blocked) emit q->notice(QStringLiteral("An extension stopped after repeated failures"), 12000);
             } else if (!current->blocked) current->manifest.status.state = current->enabled ? ExtensionStatus::State::Stopped : ExtensionStatus::State::Disabled;
             emit q->extensionsChanged();
+            auto waiting = std::exchange(current->idleMediaRequests, {});
+            for (auto &req : waiting) {
+                if (requests.remove(req.id))
+                    request(id, QStringLiteral("media.resolve"), req.params,
+                            std::move(req.done), req.timingAttempt, req.id);
+            }
             scheduleWakes();
             if (shuttingDown) checkShutdown();
         };
@@ -2530,10 +2545,18 @@ public:
     }
 
     Async::RequestId request(const QString &id, const QString &method, const QJsonObject &params,
-                             std::function<void(Async::Result<QJsonObject>)> done, quint64 timingAttempt = 0)
+                             std::function<void(Async::Result<QJsonObject>)> done, quint64 timingAttempt = 0,
+                             Async::RequestId deferredId = 0)
     {
-        const auto requestId = ++nextRequest;
+        const auto requestId = deferredId ? deferredId : ++nextRequest;
         auto *entry = find(id);
+        const bool media = method == QStringLiteral("media.resolve");
+        if (media && entry && entry->idleStopping && eligible(*entry)) {
+            // The next resolve belongs to the replacement process generation.
+            requests.insert(requestId, id);
+            entry->idleMediaRequests.push_back({requestId, params, std::move(done), timingAttempt});
+            return requestId;
+        }
         const QString capability = method == QStringLiteral("actions.invoke")
             ? QStringLiteral("actions")
             : (method == QStringLiteral("lease.check") || method == QStringLiteral("lease.release"))
@@ -2550,7 +2573,6 @@ public:
         const bool usesConnections = entry && entry->manifest.status.granted.contains(QStringLiteral("connections"));
         const auto *storedConn = entry ? currentConnection(*entry) : nullptr;
         const bool hasStoredConn = storedConn && storedConn->fingerprint == entry->manifest.fingerprint;
-        const bool media = method == QStringLiteral("media.resolve");
         const bool connectionRequiredFeature = media
             || capability == QStringLiteral("playlists.write")
             || capability == QStringLiteral("radio")
@@ -2721,6 +2743,17 @@ public:
         }
         auto *entry = find(requests.value(requestId));
         if (entry) {
+            for (auto it = entry->idleMediaRequests.begin(); it != entry->idleMediaRequests.end(); ++it) {
+                if (it->id != requestId) continue;
+                auto done = std::move(it->done);
+                entry->idleMediaRequests.erase(it);
+                requests.remove(requestId);
+                QTimer::singleShot(0, q, [requestId, done = std::move(done)]() mutable {
+                    done({requestId, 0, Async::Status::Canceled, {},
+                          {QStringLiteral("canceled"), QStringLiteral("Extension request canceled")}});
+                });
+                return;
+            }
             for (qsizetype i = 0; i < entry->pendingScoped.size(); ++i) {
                 if (entry->pendingScoped[i].id != requestId) continue;
                 auto canceled = std::move(entry->pendingScoped[i]);
@@ -4167,8 +4200,10 @@ public:
                 && (!entry.signIn || !entry.signIn->active())
                 && std::ranges::none_of(artwork, [&](const auto &job) { return job.done && job.session.extension == id; })
                 && std::ranges::none_of(pendingTrackThumbs, [&](const auto &job) { return job.extensionId == id; })
-                && (entry.activeWork == 0 || entry.activeUntil.hasExpired()) && nowMs - entry.idleSince >= timing.idleMs)
+                && (entry.activeWork == 0 || entry.activeUntil.hasExpired()) && nowMs - entry.idleSince >= timing.idleMs) {
+                entry.idleStopping = true;
                 entry.process->stop();
+            }
         }
         syncMaintenanceTimer();
     }

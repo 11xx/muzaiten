@@ -4196,7 +4196,7 @@ static void sync_art_local_with_damage(mzt_ipc *ipc, const mzt_ipc_state *st, co
     if (*art_budget <= 0 || rk == NULL || rk[0] == '\0') return;
     if ((dir == NULL || dir[0] == '\0') && (path == NULL || path[0] == '\0')) return;
     const mzt_art_entry *e = mzt_ipc_artwork_entry(st, rk);
-    if (e == NULL || e->status == MZT_ART_NONE) {
+    if (e == NULL || (e->status == MZT_ART_NONE && !e->needs_recheck)) {
         if (mzt_ipc_artwork_resolve_local_ex(ipc, rk, dir, path, art_res, false)) {
             (*art_budget)--;
         }
@@ -4220,7 +4220,7 @@ static void sync_art_ext_cat_with_damage(mzt_ipc *ipc, const mzt_ipc_state *st, 
         return;
     }
     const mzt_art_entry *e = mzt_ipc_artwork_entry(st, rk);
-    if (e == NULL || e->status == MZT_ART_NONE) {
+    if (e == NULL || (e->status == MZT_ART_NONE && !e->needs_recheck)) {
         if (mzt_ipc_artwork_resolve_extension_cat(ipc, rk, ext_id, conn_id, art_ref, sha256,
                                                   route_id, art_handle, is_detail, serial,
                                                   art_res, false)) {
@@ -4356,10 +4356,6 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             }
         }
         ui->live_seen_art_inval_rev = st->artwork_invalidation_rev;
-        if (st->current_artwork_path[0] == '\0') {
-            ui->live_art_current_requested = false;
-            ui->live_art_current_damage_checked = false;
-        }
     }
 
     if (st->queue_autoplay_known) {
@@ -4563,33 +4559,21 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     /* 2a. Active playing track artwork */
     if (mzt_ipc_has_active_track(st)) {
         bool cur_changed = !ui->live_art_current_requested ||
-                           ui->live_art_current_gen_sent != st->current_track_gen ||
-                           strcmp(ui->live_art_current_key_sent, st->current_artwork_key) != 0;
+                           ui->live_art_current_gen_sent != st->current_track_gen;
+        if (cur_changed) ui->live_art_current_damage_checked = false;
         const char *ckey = st->current_artwork_key[0] != '\0' ? st->current_artwork_key : "__current__";
         const mzt_art_entry *ce = mzt_ipc_artwork_entry(st, ckey);
-        if (st->current_artwork_path[0] != '\0') {
-            if (access(st->current_artwork_path, R_OK) != 0 && !ui->live_art_current_damage_checked && art_budget > 0) {
-                if (mzt_ipc_artwork_resolve_current_ex(ipc, art_res, true)) {
-                    ui->live_art_current_damage_checked = true;
-                    art_budget--;
-                }
-            }
-        } else if ((cur_changed || ce == NULL || ce->status == MZT_ART_NONE) && art_budget > 0) {
-            if (mzt_ipc_artwork_resolve_current_ex(ipc, art_res, false)) {
-                ui->live_art_current_requested = true;
-                ui->live_art_current_gen_sent = st->current_track_gen;
-                ui->live_art_current_damage_checked = false;
-                cat_copy(ui->live_art_current_key_sent, sizeof(ui->live_art_current_key_sent),
-                         st->current_artwork_key);
-                art_budget--;
-            }
-        } else if (art_budget > 0) {
-            if (mzt_ipc_artwork_needs_recheck(ce, now_ms, ext_ready_changed)) {
-                if (mzt_ipc_artwork_resolve_current_ex(ipc, art_res, true)) {
-                    ui->live_art_current_damage_checked = true;
-                    art_budget--;
-                }
-            }
+        bool miss = st->current_artwork_path[0] == '\0';
+        bool damaged = !miss && !ui->live_art_current_damage_checked &&
+                       access(st->current_artwork_path, R_OK) != 0;
+        bool force = st->current_artwork_needs_recheck || damaged ||
+                     mzt_ipc_artwork_needs_recheck(ce, now_ms, ext_ready_changed);
+        if ((force || (miss && (cur_changed || ce == NULL || ce->status == MZT_ART_NONE))) &&
+            mzt_ipc_artwork_resolve_current_ex(ipc, art_res, force)) {
+            ui->live_art_current_requested = true;
+            ui->live_art_current_gen_sent = st->current_track_gen;
+            ui->live_art_current_damage_checked = damaged;
+            art_budget--;
         }
     }
 

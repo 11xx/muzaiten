@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <stdatomic.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -148,6 +149,8 @@ struct mzt_ipc {
     int64_t scrobblers_serial;
     int fd;
     mzt_ipc_state st;
+    char client_id[64];
+    char actor_id[64];
     uint64_t next_command_id;
     uint64_t next_request_id;
 
@@ -201,6 +204,18 @@ static double ipc_now_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
+static uint64_t monotonic_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+static uint64_t next_command_id(mzt_ipc *c) {
+    uint64_t now = monotonic_us();
+    c->next_command_id = now > c->next_command_id ? now : c->next_command_id + 1ULL;
+    return c->next_command_id;
 }
 
 static void ipc_format_wall_ts(char *buf, size_t cap) {
@@ -1562,7 +1577,9 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
     bool idx_changed = (has_in_index && in_index != s->current_index);
     const char *in_conn = tr != NULL ? mzt_json_str(mzt_json_get(tr, "extension_connection_id"), NULL) : NULL;
     bool conn_changed = in_conn != NULL && strcmp(in_conn, s->current_ext_connection_id) != 0;
-    bool track_changed = path_changed || occ_changed || idx_changed || conn_changed || cf_track;
+    bool artwork_owner_changed = path_changed || occ_changed || conn_changed ||
+        (idx_changed && in_path == NULL && in_occ == NULL);
+    bool track_changed = artwork_owner_changed || idx_changed || cf_track;
     if (track_changed || strcmp(prev_pi_id, s->play_instance_id) != 0) clear_active_details(c);
 
     if (has_in_index) {
@@ -1587,16 +1604,19 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
         s->current_rating = -1;
         s->current_preference[0] = '\0';
         s->current_occurrence_id[0] = '\0';
-        s->current_artwork_key[0] = '\0';
-        s->current_artwork_path[0] = '\0';
         s->duration_sec = 0.0;
         s->elapsed_sec = 0.0;
         s->has_timebase = false;
         s->tb_position_ms = 0;
         s->tb_duration_ms = 0;
+    }
+    if (artwork_owner_changed) {
+        s->current_artwork_key[0] = '\0';
+        s->current_artwork_path[0] = '\0';
+        s->current_artwork_needs_recheck = false;
         s->current_track_gen++;
     } else if (cf_artwork) {
-        s->current_artwork_path[0] = '\0';
+        s->current_artwork_needs_recheck = true;
     }
 
     if (in_occ != NULL && in_occ[0] != '\0') {
@@ -1735,12 +1755,12 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
     if (ak != NULL) {
         if (strcmp(ak, s->current_artwork_key) != 0) {
             copy_str(s->current_artwork_key, sizeof(s->current_artwork_key), ak);
-            s->current_artwork_path[0] = '\0';
+            s->current_artwork_needs_recheck = !artwork_owner_changed;
         }
     }
     const char *ap = mzt_json_str(mzt_json_get(status_obj, "artwork_path"), NULL);
     if (ap == NULL && tr != NULL) ap = mzt_json_str(mzt_json_get(tr, "artwork_path"), NULL);
-    if (ap != NULL && ap[0] != '\0') {
+    if (ap != NULL && ap[0] != '\0' && !s->current_artwork_needs_recheck) {
         copy_str(s->current_artwork_path, sizeof(s->current_artwork_path), ap);
     }
 
@@ -2429,6 +2449,12 @@ static mzt_art_entry *art_cache_find_or_alloc(mzt_ipc_state *s, const char *req_
     return e;
 }
 
+static void note_artwork_file_change(mzt_ipc_state *s, const char *path, bool global) {
+    uint64_t slot = ++s->artwork_invalidation_rev % 64ULL;
+    copy_str(s->art_inval_ring[slot], sizeof(s->art_inval_ring[slot]), path);
+    s->art_inval_is_global[slot] = global;
+}
+
 bool mzt_ipc_artwork_apply_result(mzt_ipc *c, const char *req_key, const char *resolved_key,
                                   const char *status_str, bool hit, const char *png_path,
                                   int width, int height, double now_ms) {
@@ -2455,15 +2481,18 @@ bool mzt_ipc_artwork_apply_result(mzt_ipc *c, const char *req_key, const char *r
     }
 
     e->status = st;
+    e->needs_recheck = false;
     e->width = width;
     e->height = height;
     e->last_check_ms = now_ms > 0.0 ? now_ms : ipc_now_ms();
     e->stamp = ++s->art_clock;
     if (rkey[0] != '\0') copy_str(e->resolved_key, sizeof(e->resolved_key), rkey);
     if (st == MZT_ART_READY) {
+        if (strcmp(e->path, rpath) == 0) note_artwork_file_change(s, rpath, false);
         copy_str(e->path, sizeof(e->path), rpath);
         e->damage_checked = false;
-    } else {
+    } else if (st == MZT_ART_DEFINITIVE_MISS ||
+               (e->path[0] != '\0' && access(e->path, R_OK) != 0)) {
         e->path[0] = '\0';
     }
     return true;
@@ -2475,76 +2504,39 @@ bool mzt_ipc_artwork_handle_update(mzt_ipc *c, const char *cache_key, const char
     mzt_ipc_state *s = &c->st;
     const char *ck = cache_key != NULL ? cache_key : "";
     const char *ap = path != NULL ? path : "";
+    const bool global = invalidated && ck[0] == '\0' && ap[0] == '\0';
     bool matched_any = false;
     double now = ipc_now_ms();
 
-    if (ck[0] == '\0' && invalidated) {
-        /* Global artwork invalidation */
-        for (size_t i = 0U; i < s->art_cache_cap; ++i) {
-            mzt_art_entry *e = &s->art_cache[i];
-            if (!e->occupied) continue;
-            e->status = MZT_ART_NONE;
-            e->damage_checked = false;
-            e->path[0] = '\0';
-            e->stamp = ++s->art_clock;
-            matched_any = true;
-        }
-        s->current_artwork_path[0] = '\0';
-        s->last_invalidated_art_path[0] = '\0';
-        s->artwork_invalidation_rev++;
-        {
-            uint64_t slot = s->artwork_invalidation_rev % 64ULL;
-            s->art_inval_ring[slot][0] = '\0';
-            s->art_inval_is_global[slot] = true;
-        }
-        s->artwork_push_rev++;
-        s->state_version++;
-        return matched_any;
-    }
-
-    char inval_path[PATH_MAX];
-    inval_path[0] = '\0';
-
-    if (ck[0] != '\0' && s->current_artwork_key[0] != '\0' &&
-        strcmp(s->current_artwork_key, ck) == 0) {
+    if (global || (ck[0] != '\0' && strcmp(s->current_artwork_key, ck) == 0) ||
+        (ap[0] != '\0' && strcmp(s->current_artwork_path, ap) == 0)) {
         if (invalidated) {
-            if (s->current_artwork_path[0] != '\0') {
-                copy_str(inval_path, sizeof(inval_path), s->current_artwork_path);
-            }
-            s->current_artwork_path[0] = '\0';
+            s->current_artwork_needs_recheck = true;
         } else if (ap[0] != '\0') {
             copy_str(s->current_artwork_path, sizeof(s->current_artwork_path), ap);
-            copy_str(inval_path, sizeof(inval_path), ap);
+            s->current_artwork_needs_recheck = false;
         }
-        matched_any = true;
-    } else if (ap[0] != '\0' && s->current_artwork_path[0] != '\0' &&
-               strcmp(s->current_artwork_path, ap) == 0 && invalidated) {
-        copy_str(inval_path, sizeof(inval_path), ap);
-        s->current_artwork_path[0] = '\0';
         matched_any = true;
     }
 
     for (size_t i = 0U; i < s->art_cache_cap; ++i) {
         mzt_art_entry *e = &s->art_cache[i];
         if (!e->occupied) continue;
-        bool match = (ck[0] != '\0' &&
+        bool match = global || (ck[0] != '\0' &&
                       (strcmp(e->key, ck) == 0 || strcmp(e->resolved_key, ck) == 0)) ||
-                     (ap[0] != '\0' && e->path[0] != '\0' && strcmp(e->path, ap) == 0);
+                     (ap[0] != '\0' && strcmp(e->path, ap) == 0);
         if (!match) continue;
         matched_any = true;
-        if (e->path[0] != '\0') {
-            copy_str(inval_path, sizeof(inval_path), e->path);
-        } else if (ap[0] != '\0') {
-            copy_str(inval_path, sizeof(inval_path), ap);
-        }
         if (invalidated) {
-            e->status = MZT_ART_NONE;
+            e->needs_recheck = true;
             e->damage_checked = false;
-            e->path[0] = '\0';
         } else if (ap[0] != '\0') {
-            e->status = MZT_ART_READY;
-            e->damage_checked = false;
             copy_str(e->path, sizeof(e->path), ap);
+            if (e->status != MZT_ART_PENDING) {
+                e->status = MZT_ART_READY;
+                e->needs_recheck = false;
+            }
+            e->damage_checked = false;
             if (ck[0] != '\0') copy_str(e->resolved_key, sizeof(e->resolved_key), ck);
             e->last_check_ms = now;
         }
@@ -2552,30 +2544,10 @@ bool mzt_ipc_artwork_handle_update(mzt_ipc *c, const char *cache_key, const char
     }
 
     if (!matched_any && ck[0] != '\0' && !invalidated && ap[0] != '\0') {
-        mzt_art_entry *e = art_cache_find_or_alloc(s, ck);
-        if (e != NULL) {
-            e->status = MZT_ART_READY;
-            e->damage_checked = false;
-            copy_str(e->resolved_key, sizeof(e->resolved_key), ck);
-            copy_str(e->path, sizeof(e->path), ap);
-            e->last_check_ms = now;
-            e->stamp = ++s->art_clock;
-            copy_str(inval_path, sizeof(inval_path), ap);
-            matched_any = true;
-        }
-    } else if (!matched_any && ap[0] != '\0') {
-        copy_str(inval_path, sizeof(inval_path), ap);
+        matched_any = mzt_ipc_artwork_apply_result(c, ck, ck, "ready", true, ap, 0, 0, now);
     }
 
-    if (inval_path[0] != '\0' || invalidated) {
-        copy_str(s->last_invalidated_art_path, sizeof(s->last_invalidated_art_path), inval_path);
-        s->artwork_invalidation_rev++;
-        {
-            uint64_t slot = s->artwork_invalidation_rev % 64ULL;
-            copy_str(s->art_inval_ring[slot], sizeof(s->art_inval_ring[0]), inval_path);
-            s->art_inval_is_global[slot] = false;
-        }
-    }
+    if (global || (!invalidated && ap[0] != '\0')) note_artwork_file_change(s, ap, global);
     s->artwork_push_rev++;
     s->state_version++;
     return matched_any;
@@ -2592,7 +2564,8 @@ void mzt_ipc_artwork_mark_damage_checked(mzt_ipc *c, const char *req_key, double
 
 bool mzt_ipc_artwork_needs_recheck(const mzt_art_entry *e, double now_ms, bool extensions_ready_changed) {
     if (e == NULL || !e->occupied) return false;
-    if (e->status == MZT_ART_DEFINITIVE_MISS || e->status == MZT_ART_PENDING) return false;
+    if (e->status == MZT_ART_PENDING) return false;
+    if (e->needs_recheck) return true;
     if (e->status == MZT_ART_READY) {
         if (e->damage_checked) return false;
         return (e->path[0] == '\0' || access(e->path, R_OK) != 0);
@@ -2616,18 +2589,29 @@ static void apply_artwork_reply(mzt_ipc *c, const pending_req *pr, const mzt_jso
     int rh = ok ? (int)mzt_json_i64(mzt_json_get(msg, "height"), 0) : 0;
     double now = ipc_now_ms();
 
-    if (pr->kind == REQ_ARTWORK_CURRENT) {
-        /* Guard against stale in-flight current artwork replies after track wrap-around (Pin #6). */
-        if ((uint64_t)pr->aux_id == s->current_track_gen) {
-            if (rkey[0] != '\0') copy_str(s->current_artwork_key, sizeof(s->current_artwork_key), rkey);
-            if (hit && rpath[0] != '\0') {
-                copy_str(s->current_artwork_path, sizeof(s->current_artwork_path), rpath);
-            }
-        }
+    mzt_art_entry *e = art_cache_find_mut(s, pr->aux_key);
+    const bool current = pr->kind == REQ_ARTWORK_CURRENT
+        && (uint64_t)pr->aux_id == s->current_track_gen;
+    if (e != NULL && e->needs_recheck) {
+        /* Keep the result preceding the invalidation while a fresh request is scheduled. */
+        e->status = e->path[0] != '\0' ? MZT_ART_READY : MZT_ART_NONE;
+        return;
     }
 
-    if (pr->aux_key[0] != '\0') {
-        (void)mzt_ipc_artwork_apply_result(c, pr->aux_key, rkey, st_str, hit, rpath, rw, rh, now);
+    bool known_path = e != NULL && strcmp(e->path, rpath) == 0;
+    bool applied = mzt_ipc_artwork_apply_result(c, pr->aux_key, rkey, st_str, hit, rpath, rw, rh, now);
+    if (current && applied && !s->current_artwork_needs_recheck) {
+        e = art_cache_find_mut(s, pr->aux_key);
+        if (e->status == MZT_ART_READY) {
+            if (!known_path && strcmp(s->current_artwork_path, rpath) == 0) {
+                note_artwork_file_change(s, rpath, false);
+            }
+            if (rkey[0] != '\0') copy_str(s->current_artwork_key, sizeof(s->current_artwork_key), rkey);
+            copy_str(s->current_artwork_path, sizeof(s->current_artwork_path), rpath);
+        } else if (e->status == MZT_ART_DEFINITIVE_MISS ||
+                   (s->current_artwork_path[0] != '\0' && access(s->current_artwork_path, R_OK) != 0)) {
+            s->current_artwork_path[0] = '\0';
+        }
     }
     if (c->verbose) {
         ipc_vlog(c, "artwork: key=%s status=%s hit=%d (%dx%d)",
@@ -5078,6 +5062,16 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             if (strcmp(domain, "library") == 0) {
                 s->library_push_rev++;
                 const mzt_json *ck = mzt_json_get(msg, "changed_keys");
+                if (json_array_has_str(ck, "library")) {
+                    for (size_t i = 0U; i < s->art_cache_cap; ++i) {
+                        mzt_art_entry *e = &s->art_cache[i];
+                        if (e->occupied && (e->local_source || e->path[0] == '\0')) {
+                            e->needs_recheck = true;
+                            e->damage_checked = false;
+                        }
+                    }
+                    if (s->current_path[0] == '/') s->current_artwork_needs_recheck = true;
+                }
                 if (json_array_has_str(ck, "rating") || json_array_has_str(ck, "ratings")) {
                     const char *rpath = mzt_json_str(mzt_json_get(msg, "path"), NULL);
                     if (rpath != NULL && rpath[0] != '\0' && mzt_json_get(msg, "effective_rating") != NULL) {
@@ -5108,7 +5102,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                     const char *ak = mzt_json_str(mzt_json_get(msg, "artwork_key"), NULL);
                     if (ak != NULL) {
                         copy_str(s->current_artwork_key, sizeof(s->current_artwork_key), ak);
-                        s->current_artwork_path[0] = '\0';
+                        s->current_artwork_needs_recheck = true;
                     }
                 }
             } else if (strcmp(domain, "playlists") == 0) {
@@ -5267,7 +5261,10 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                      (unsigned long long)req_id, cmd_label, code[0] != '\0' ? code : "-",
                      reply_dur_ms, err);
         }
-        mzt_ipc_push_notice(c, cmd_label, err, code, true, false, 7000);
+        /* Disconnects discard pending writes. A rejected command needs fresh user intent. */
+        const char *notice = strcmp(code, "expired") == 0
+            ? "Command expired. Try the action again." : err;
+        mzt_ipc_push_notice(c, cmd_label, notice, code, true, false, 7000);
         if (pr.kind == REQ_LIB_ARTISTS) {
             s->lib_artists_loading = false;
             s->lib_artists_loaded = true;
@@ -6070,10 +6067,19 @@ mzt_ipc *mzt_ipc_create(void) {
     if (c == NULL) return NULL;
     c->fd = -1;
     c->next_request_id = 1ULL;
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-        c->next_command_id = ((uint64_t)ts.tv_sec * 1000000ULL) + ((uint64_t)ts.tv_nsec / 1000ULL);
+    uint64_t entropy = 0;
+    int random_fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (random_fd >= 0) {
+        ssize_t n = read(random_fd, &entropy, sizeof(entropy));
+        close(random_fd);
+        if (n != (ssize_t)sizeof(entropy)) entropy = 0;
     }
+    static atomic_uint sequence;
+    unsigned int serial = atomic_fetch_add_explicit(&sequence, 1U, memory_order_relaxed);
+    if (entropy == 0) entropy = monotonic_us() ^ (uint64_t)(uintptr_t)c;
+    snprintf(c->client_id, sizeof(c->client_id), "muzaiten-umber-%ld-%016llx-%x",
+             (long)getpid(), (unsigned long long)entropy, serial);
+    copy_str(c->actor_id, sizeof(c->actor_id), c->client_id);
     c->st.conn = MZT_CONN_DISCONNECTED;
     c->st.current_index = -1;
     c->st.current_rating = -1;
@@ -6232,8 +6238,18 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->pending_count = 0U;
     c->next_request_id = 1ULL;
     c->st.multiplexed_requests = false;
+    c->st.hello_done = false;
     c->st.initial_queue_done = false;
     c->art_inflight = 0;
+    for (size_t i = 0U; i < c->st.art_cache_cap; ++i) {
+        mzt_art_entry *e = &c->st.art_cache[i];
+        if (e->status == MZT_ART_PENDING) {
+            e->status = e->path[0] != '\0' ? MZT_ART_READY : MZT_ART_NONE;
+            e->damage_checked = false;
+            e->needs_recheck = true;
+        }
+    }
+    c->st.current_artwork_needs_recheck = true;
     c->queue_slice_inflight = false;
     c->st.lib_artists_loading = false;
     c->st.lib_albums_loading = false;
@@ -6243,10 +6259,11 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->tx_off = 0U;
 
     /* Handshake + v2 12-domain subscription + initial snapshot (pipelined over AF_UNIX). */
-    send_json_line(c,
-        "{\"command\":\"hello\",\"args\":{\"client_id\":\"" MZT_CLIENT_ID
-        "\",\"actor_id\":\"" MZT_CLIENT_ID "\",\"access_tier\":\"admin\"}}",
-        REQ_HELLO, 0, 0);
+    char hello[240];
+    snprintf(hello, sizeof(hello),
+             "{\"command\":\"hello\",\"args\":{\"client_id\":\"%s\","
+             "\"actor_id\":\"%s\",\"access_tier\":\"admin\"}}", c->client_id, c->actor_id);
+    send_json_line(c, hello, REQ_HELLO, 0, 0);
     send_json_line(c,
         "{\"command\":\"subscribe\",\"args\":{\"domains\":["
         "\"queue\",\"playback\",\"milestones\",\"prompts\",\"notices\","
@@ -6374,8 +6391,8 @@ void mzt_ipc_load_demo_fixture(mzt_ipc *c) {
     if (s->diag_clients != NULL && s->diag_client_cap >= 2U) {
         memset(s->diag_clients, 0, 2U * sizeof(s->diag_clients[0]));
         s->diag_client_count = 2U;
-        copy_str(s->diag_clients[0].client_id, sizeof(s->diag_clients[0].client_id), MZT_CLIENT_ID);
-        copy_str(s->diag_clients[0].actor_id, sizeof(s->diag_clients[0].actor_id), MZT_CLIENT_ID);
+        copy_str(s->diag_clients[0].client_id, sizeof(s->diag_clients[0].client_id), c->client_id);
+        copy_str(s->diag_clients[0].actor_id, sizeof(s->diag_clients[0].actor_id), c->actor_id);
         copy_str(s->diag_clients[0].tier, sizeof(s->diag_clients[0].tier), "admin");
         s->diag_clients[0].subscribed = true;
         s->diag_clients[0].ack_revision = 108U;
@@ -7170,12 +7187,16 @@ bool mzt_ipc_search_v2(mzt_ipc *c, const char *query, bool fuzzy, int offset, in
 static bool send_dynamic_action_full(mzt_ipc *c, const char *cmd, const char *args_json, req_kind kind,
                                      int64_t aux_id, const char *aux_key, const char *aux_str) {
     if (c == NULL || cmd == NULL || args_json == NULL) return false;
-    uint64_t cid = ++c->next_command_id;
+    uint64_t cid = next_command_id(c);
     mzt_jbuf jb;
     memset(&jb, 0, sizeof(jb));
     jbuf_append_raw(&jb, "{\"command\":");
     jbuf_append_quoted(&jb, cmd);
-    jbuf_append_raw(&jb, ",\"actor_id\":\"" MZT_CLIENT_ID "\",\"command_id\":");
+    jbuf_append_raw(&jb, ",\"client_id\":");
+    jbuf_append_quoted(&jb, c->client_id);
+    jbuf_append_raw(&jb, ",\"actor_id\":");
+    jbuf_append_quoted(&jb, c->actor_id);
+    jbuf_append_raw(&jb, ",\"command_id\":");
     jbuf_append_i64(&jb, (int64_t)cid);
     jbuf_append_raw(&jb, ",\"args\":");
     jbuf_append_raw(&jb, args_json);
@@ -7191,12 +7212,12 @@ static bool send_dynamic_action(mzt_ipc *c, const char *cmd, const char *args_js
 }
 
 static bool send_simple_action(mzt_ipc *c, const char *cmd, const char *args_json, req_kind kind) {
-    uint64_t cid = ++c->next_command_id;
+    if (c == NULL) return false;
+    uint64_t cid = next_command_id(c);
     char buf[2048];
     int n = snprintf(buf, sizeof(buf),
-                     "{\"command\":\"%s\",\"actor_id\":\"" MZT_CLIENT_ID
-                     "\",\"command_id\":%llu,\"args\":%s}",
-                     cmd, (unsigned long long)cid, args_json);
+                     "{\"command\":\"%s\",\"client_id\":\"%s\",\"actor_id\":\"%s\",\"command_id\":%llu,\"args\":%s}",
+                     cmd, c->client_id, c->actor_id, (unsigned long long)cid, args_json);
     if (n < 0 || (size_t)n >= sizeof(buf)) {
         return send_dynamic_action(c, cmd, args_json, kind);
     }
@@ -7917,7 +7938,7 @@ const char *mzt_ipc_artwork_lookup(const mzt_ipc_state *st, const char *req_key,
                          e->status == MZT_ART_DEFINITIVE_MISS ||
                          e->status == MZT_ART_TRANSIENT_MISS);
     }
-    if (e->status == MZT_ART_READY && e->path[0] != '\0') return e->path;
+    if (e->path[0] != '\0') return e->path;
     return NULL;
 }
 
@@ -7949,6 +7970,8 @@ bool mzt_ipc_artwork_resolve_local_ex(mzt_ipc *c, const char *req_key,
     mzt_art_entry *e = art_cache_find_or_alloc(&c->st, req_key);
     if (e != NULL) {
         e->status = MZT_ART_PENDING;
+        e->needs_recheck = false;
+        e->local_source = true;
         e->last_check_ms = ipc_now_ms();
         if (force_check) e->damage_checked = true;
     }
@@ -7981,9 +8004,12 @@ bool mzt_ipc_artwork_resolve_current_ex(mzt_ipc *c, int size, bool force_check) 
     mzt_art_entry *e = art_cache_find_or_alloc(&c->st, ckey);
     if (e != NULL) {
         e->status = MZT_ART_PENDING;
+        e->needs_recheck = false;
+        e->local_source = c->st.current_path[0] == '/';
         e->last_check_ms = ipc_now_ms();
         if (force_check) e->damage_checked = true;
     }
+    c->st.current_artwork_needs_recheck = false;
     c->art_inflight++;
     return true;
 }
@@ -8047,6 +8073,7 @@ bool mzt_ipc_artwork_resolve_extension_cat(mzt_ipc *c, const char *req_key,
     mzt_art_entry *e = art_cache_find_or_alloc(&c->st, req_key);
     if (e != NULL) {
         e->status = MZT_ART_PENDING;
+        e->needs_recheck = false;
         e->last_check_ms = ipc_now_ms();
         if (force_check) e->damage_checked = true;
     }
@@ -8414,14 +8441,13 @@ bool mzt_ipc_rate_track_ex(mzt_ipc *c, const char *path, const char *conn_id,
                                   clear ? -1 : rating0to100);
     if (c->st.conn != MZT_CONN_CONNECTED) return true;
 
-    uint64_t cid = ++c->next_command_id;
+    uint64_t cid = next_command_id(c);
     mzt_jbuf jb;
     memset(&jb, 0, sizeof(jb));
-    char hdr[160];
+    char hdr[240];
     snprintf(hdr, sizeof(hdr),
-             "{\"command\":\"rate\",\"actor_id\":\"" MZT_CLIENT_ID
-             "\",\"command_id\":%llu,\"args\":{",
-             (unsigned long long)cid);
+             "{\"command\":\"rate\",\"client_id\":\"%s\",\"actor_id\":\"%s\",\"command_id\":%llu,\"args\":{",
+             c->client_id, c->actor_id, (unsigned long long)cid);
     jbuf_append_raw(&jb, hdr);
     bool first = true;
     if (path != NULL && path[0] != '\0') {
@@ -9661,7 +9687,7 @@ bool mzt_ipc_ext_signin_begin(mzt_ipc *c, const char *extension_id, const char *
         copy_str(c->st.ext_signin.owner, sizeof(c->st.ext_signin.owner), owner);
     } else if (c->st.ext_signin.owner[0] == '\0') {
         snprintf(c->st.ext_signin.owner, sizeof(c->st.ext_signin.owner),
-                 "umber-%llu", (unsigned long long)(++c->next_command_id));
+                 "umber-%llu", (unsigned long long)next_command_id(c));
     }
     if (c->st.conn == MZT_CONN_DEMO) {
         c->st.ext_signin.active = true;

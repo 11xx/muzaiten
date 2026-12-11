@@ -343,6 +343,12 @@ Clients subscribe to push deltas across 11 domains via `subscribe`:
 - **Resident library search:** `search-query` runs against the runtime's resident search index (supporting libraries of 98k+ tracks) and returns paged hits, UTF-8 byte highlight spans (`title`, `artist`, `album`, `path`), narrowing-cache state, and `timing_us` telemetry.
 - **Local and remote-ready artwork resolution:** `artwork-resolve` accepts `delivery` of `path` (default for local clients: atomically materializes content-addressed PNG files in `$XDG_CACHE_HOME/muzaiten/artwork-files/` with `0700` permissions), `base64` (returns `bytes_b64` inline for remote transport without shared storage), or `auto`, reporting `ready`, `definitive_missing`, or `transient_missing` with `force_check` re-probing, size-aware extension thumbnails, `artwork-cache-clear`, and `artwork_updated` push invalidation events.
 
+An Umber instance keeps its IPC identity through socket reconnects and allocates
+increasing command IDs when issuing transport and queue actions. Cover artwork
+stays visible during background revalidation and while a replacement decodes.
+An explicit cache clear removes the materialized files and requests fresh covers
+for the visible items.
+
 ### IPC v2 command families
 
 | Domain | Commands |

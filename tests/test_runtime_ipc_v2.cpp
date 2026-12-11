@@ -1,21 +1,29 @@
+#include "app/AppCore.h"
 #include "app/AppPaths.h"
+#include "app/StoreGeneration.h"
+#include "core/MediaRef.h"
 #include "core/MetadataBlob.h"
 #include "core/Track.h"
 #include "db/Database.h"
 #include "db/SettingsStore.h"
 #include "domain/DomainCoordinator.h"
 #include "domain/HistoryStore.h"
+#include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionTypes.h"
 #include "ipc/IpcSocket.h"
 #include "musicdata/Cbor.h"
 #include "musicdata/TypeId.h"
+#include "playback/PlaybackBackend.h"
+#include "player/PlayerCore.h"
 #include "projections/CatalogueCompiler.h"
+#include "runtime/RuntimeHost.h"
 #include "scanner/ArtworkCodec.h"
 #include "scanner/ArtworkImage.h"
 #include "scrobble/ListenHistoryStore.h"
 
 #include <QCoreApplication>
 #include <QDataStream>
+#include <QDateTime>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
@@ -744,15 +752,19 @@ struct RuntimeFixture {
         return closed;
     }
 
-    bool start(bool useSelectedGeneration = false)
+    void selectEndpoint()
     {
-        const QString binary = runtimeBinaryPath();
-        if (binary.isEmpty()) return false;
-
         hasPrevRuntimeDir = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR");
         prevRuntimeDir = qgetenv("XDG_RUNTIME_DIR");
         qputenv("XDG_RUNTIME_DIR", QFile::encodeName(runDir));
         socketPath = IpcSocket::serverPath(stateDir);
+    }
+
+    bool start(bool useSelectedGeneration = false)
+    {
+        const QString binary = runtimeBinaryPath();
+        if (binary.isEmpty()) return false;
+        selectEndpoint();
 
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
         const QStringList keys = env.keys();
@@ -834,6 +846,9 @@ private slots:
     void coreGenerationEndToEndAndPipelinedReads();
     void selectedCoreGenerationLibraryAndPlayback();
     void multiplexedUncappedTrackAdvanceAndArtworkStatus();
+    void umberActorsAcrossDedupExpiry();
+    void pausedExtensionQueueRecovery_data();
+    void pausedExtensionQueueRecovery();
     void slice2ParityLegacy();
     void slice2ParityCore();
     void extensionStatusJsonSerializesDestinations();
@@ -847,6 +862,243 @@ private slots:
     void typedTrackDetailsAndErrors();
     void coreExtensionAndTrackSwitchRatings();
 };
+
+void RuntimeIpcV2Test::umberActorsAcrossDedupExpiry()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY(fx.seed());
+    fx.selectEndpoint();
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    qint64 clock = 1000;
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.setClock([&] { return clock; });
+    runtime.start(StoreGeneration::select());
+    QTRY_VERIFY(runtime.isReady());
+
+    JsonIpcClient first, second;
+    const auto hello = [&](JsonIpcClient &client, const QString &id) {
+        if (!client.connectTo(fx.socketPath)) return false;
+        const auto reply = client.request(u"hello"_s, {
+            {u"client_id"_s, id}, {u"actor_id"_s, id}, {u"access_tier"_s, u"admin"_s}
+        });
+        return reply.value(u"ok"_s).toBool() && reply.value(u"actor_id"_s).toString() == id;
+    };
+    QVERIFY(hello(first, u"muzaiten-umber-fixture-first"_s));
+    QVERIFY(hello(second, u"muzaiten-umber-fixture-second"_s));
+    const auto volume = [](JsonIpcClient &client, qint64 id, int percent) {
+        return client.request(u"volume"_s, {{u"command_id"_s, id}, {u"percent"_s, percent}});
+    };
+    QVERIFY(volume(first, 100, 55).value(u"ok"_s).toBool());
+    QVERIFY(volume(second, 50000, 45).value(u"ok"_s).toBool());
+    clock += 60001;
+
+    // The second actor's old floor really rejects a low ID.
+    QCOMPARE(volume(second, 101, 40).value(u"code"_s).toString(), u"expired"_s);
+    const auto afterPause = volume(first, 101, 65);
+    QVERIFY2(afterPause.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(afterPause).toJson()));
+    QVERIFY(!afterPause.value(u"deduplicated"_s).toBool());
+    QVERIFY(volume(first, 101, 65).value(u"deduplicated"_s).toBool());
+    QCOMPARE(volume(first, 100, 55).value(u"code"_s).toString(), u"expired"_s);
+}
+
+void RuntimeIpcV2Test::pausedExtensionQueueRecovery_data()
+{
+    QTest::addColumn<bool>("leased");
+    QTest::newRow("idle-helper") << false;
+    QTest::newRow("expired-lease") << true;
+}
+
+void RuntimeIpcV2Test::pausedExtensionQueueRecovery()
+{
+    using namespace Qt::StringLiterals;
+    QFETCH(bool, leased);
+    RuntimeFixture fx;
+    QVERIFY(fx.seed());
+    fx.selectEndpoint();
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    const auto stores = StoreGeneration::select();
+    const QDir fixture(fx.tempDir.path());
+    const auto media = fixture.filePath(u"stream.wav"_s);
+    const auto helper = fixture.filePath(u"stream.py"_s);
+    const auto attempts = fixture.filePath(u"resolves.jsonl"_s);
+    const auto authExpired = fixture.filePath(u"auth-expired"_s);
+    const auto id = u"fixture.ipc.paused"_s;
+    QVERIFY(writeSilentWav(media, 180000));
+
+    QFile script(helper);
+    QVERIFY(script.open(QIODevice::WriteOnly));
+    const QByteArray program = R"PY(#!/usr/bin/python3
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+media, log, auth = map(Path, sys.argv[1:])
+
+def send(kind, **payload):
+    print(json.dumps(dict(v=1, type=kind, **payload)), flush=True)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["type"] == "hello":
+        send("hello", protocol_version=1, extension={"id": "fixture.ipc.paused", "version": "1.0.0"},
+             capabilities=msg["granted"])
+        continue
+    if msg["type"] != "request":
+        continue
+    method, request = msg["method"], msg["id"]
+    if method == "media.resolve":
+        p = msg["params"]
+        item, purpose = p["item"], p["purpose"]
+        with log.open("a") as out:
+            print(json.dumps(dict(pid=os.getpid(), item=item, purpose=purpose)), file=out)
+        if auth.exists():
+            send("reply", id=request, error={"code": "auth_expired"})
+            continue
+        ttl = 45000 if item == "one" and purpose == "play" and "occurrence" in p else 300000
+        result = dict(handle=dict(url=media.as_uri(), expires_at_ms=int(time.time() * 1000) + ttl,
+                                  report_context={}))
+        if "occurrence" in p:
+            result.update(lease={"id": "lease-%s-%s" % (os.getpid(), request)}, occurrence=p["occurrence"])
+        send("reply", id=request, result=result)
+    elif method == "lease.release":
+        send("reply", id=request, result={})
+    elif method == "lease.check":
+        send("reply", id=request, error={"code": "expired"})
+    elif method == "shutdown":
+        send("reply", id=request, result={})
+        break
+)PY";
+    QCOMPARE(script.write(program), program.size());
+    script.close();
+    QVERIFY(QFile::setPermissions(helper, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+    ExtensionHost::Paths paths = ExtensionHost::defaultPaths(stores.profile());
+    paths.manifestDirs = {fixture.filePath(u"manifests"_s)};
+    paths.outboxPath = fixture.filePath(u"fixture-extension.sqlite"_s);
+    QVERIFY(QDir().mkpath(paths.manifestDirs.first()));
+    const QJsonObject manifest{
+        {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Fixture Stream"_s},
+        {u"version"_s, u"1.0.0"_s}, {u"executable"_s, helper},
+        {u"args"_s, QJsonArray{media, attempts, authExpired}},
+        {u"protocol_versions"_s, QJsonArray{1}},
+        {u"capabilities"_s, QJsonArray{u"media.resolve"_s}},
+        {u"optional_capabilities"_s, QJsonArray{u"lease"_s}},
+    };
+    QFile manifestFile(QDir(paths.manifestDirs.first()).filePath(id + u".extension.json"_s));
+    QVERIFY(manifestFile.open(QIODevice::WriteOnly));
+    QVERIFY(manifestFile.write(QJsonDocument(manifest).toJson()) > 0);
+    manifestFile.close();
+
+    qint64 playbackClock = QDateTime::currentMSecsSinceEpoch();
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(stores);
+    QTRY_VERIFY(runtime.isReady());
+    auto *app = runtime.inlineRuntime();
+    QVERIFY(app);
+    ExtensionHost::Timing timing;
+    timing.idleMs = 200;
+    timing.maintenanceMs = 50;
+    ExtensionHost host(std::move(paths), *app->settings(), timing);
+    QTRY_VERIFY(host.isStorageHealthy());
+    QVERIFY(host.setEnabled(id, true, false, leased ? QStringList{u"lease"_s} : QStringList{}));
+    auto *player = app->player();
+    player->setClock([&] { return playbackClock; });
+    player->setMediaResolver(&host.resolver());
+    const auto detach = qScopeGuard([&] {
+        player->stop();
+        player->setMediaResolver(nullptr);
+        const auto drained = std::make_shared<bool>(false);
+        host.shutdown(std::chrono::milliseconds(4000), [drained](bool) { *drained = true; });
+        (void)QTest::qWaitFor([&] { return *drained; }, 5000);
+    });
+
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    QVERIFY(client.request(u"hello"_s, {{u"actor_id"_s, u"muzaiten-umber-fixture-queue"_s}})
+                .value(u"ok"_s).toBool());
+    const auto command = [&](const QString &name, QJsonObject args = {}) {
+        return client.request(name, args).value(u"ok"_s).toBool();
+    };
+    const auto extensionTrack = [&](const QString &item) {
+        Track track;
+        track.path = MediaRef{id, item}.toUri();
+        track.title = item;
+        track.durationMs = 180000;
+        return track;
+    };
+    player->resetQueue({extensionTrack(u"one"_s), extensionTrack(u"two"_s), extensionTrack(u"three"_s)});
+    const auto playing = [&](int index) {
+        return player->queueIndex() == index && player->backend()->state() == PlaybackBackend::State::Playing;
+    };
+    QVERIFY(command(u"queue-jump"_s, {{u"index"_s, 0}}));
+    QTRY_VERIFY(playing(0));
+    QVERIFY(command(u"seek"_s, {{u"ms"_s, 12000}}));
+    QTRY_VERIFY(player->backend()->position() >= 10000);
+    QVERIFY(command(u"play-pause"_s));
+    QTRY_COMPARE(player->backend()->state(), PlaybackBackend::State::Paused);
+
+    const auto initialSource = player->activeSource();
+    QVERIFY(initialSource.processGeneration > 0);
+    if (leased) {
+        QVERIFY(initialSource.lease.valid());
+        playbackClock = initialSource.expiresAtMs + 1;
+    } else {
+        QTRY_COMPARE(host.extensions().first().state, ExtensionStatus::State::Stopped);
+    }
+    const auto occurrence = player->currentOccurrenceId();
+    QVERIFY(command(u"play-pause"_s));
+    QTRY_VERIFY(playing(0));
+    QTRY_VERIFY(player->backend()->position() >= 10000);
+    QCOMPARE(player->currentOccurrenceId(), occurrence);
+    if (leased) {
+        QVERIFY(player->activeSource().lease.valid());
+        QVERIFY(player->activeSource().lease.leaseId != initialSource.lease.leaseId);
+    } else {
+        QVERIFY(player->activeSource().processGeneration > initialSource.processGeneration);
+    }
+    QFile log(attempts);
+    QVERIFY(log.open(QIODevice::ReadOnly));
+    const auto resolves = log.readAll();
+    QVERIFY(resolves.contains(leased ? QByteArrayLiteral("revalidate") : QByteArrayLiteral("play")));
+    playbackClock = QDateTime::currentMSecsSinceEpoch();
+
+    QVERIFY(command(u"play-pause"_s));
+    QTRY_COMPARE(player->backend()->state(), PlaybackBackend::State::Paused);
+    const auto beforeNext = player->activeSource().processGeneration;
+    if (!leased) QTRY_COMPARE(host.extensions().first().state, ExtensionStatus::State::Stopped);
+    QVERIFY(command(u"next"_s));
+    QTRY_VERIFY(playing(1));
+    if (!leased) QVERIFY(player->activeSource().processGeneration > beforeNext);
+    QVERIFY(command(u"prev"_s));
+    QTRY_VERIFY(playing(0));
+    QVERIFY(command(u"queue-jump"_s, {{u"index"_s, 2}}));
+    QTRY_VERIFY(playing(2));
+
+    if (leased) {
+        QVERIFY(command(u"play-pause"_s));
+        QTRY_COMPARE(player->backend()->state(), PlaybackBackend::State::Paused);
+        QFile expired(authExpired);
+        QVERIFY(expired.open(QIODevice::WriteOnly));
+        expired.close();
+        playbackClock = player->activeSource().expiresAtMs + 1;
+        QVERIFY(command(u"play-pause"_s));
+        QTRY_COMPARE(player->playbackErrorCode(), u"auth_expired"_s);
+        QVERIFY(player->playbackErrorMessage().contains(u"sign in"_s, Qt::CaseInsensitive));
+    }
+}
 
 void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
 {
@@ -1762,7 +2014,7 @@ void RuntimeIpcV2Test::multiplexedUncappedTrackAdvanceAndArtworkStatus()
 
     const QJsonObject subRep = subscriber.requestWithId(QStringLiteral("subscribe"), QStringLiteral("sub-1"), {
         {QStringLiteral("domains"), QJsonArray{
-            QStringLiteral("playback"), QStringLiteral("queue"), QStringLiteral("artwork"),
+            QStringLiteral("playback"), QStringLiteral("queue"), QStringLiteral("artwork"), QStringLiteral("library"),
         }},
     });
     QVERIFY(subRep.value(QStringLiteral("ok")).toBool());
@@ -1953,11 +2205,25 @@ void RuntimeIpcV2Test::multiplexedUncappedTrackAdvanceAndArtworkStatus()
         QCOMPARE(cachedMiss.value(QStringLiteral("hit")).toBool(), false);
         QCOMPARE(cachedMiss.value(QStringLiteral("status")).toString(), QStringLiteral("definitive_missing"));
 
+        const QString extraRoot = QDir(fx.tempDir.path()).filePath(QStringLiteral("extra-root"));
+        QVERIFY(QDir().mkpath(extraRoot));
+        QVERIFY(client.request(QStringLiteral("library-roots-add"), {{QStringLiteral("path"), extraRoot}})
+                    .value(QStringLiteral("ok")).toBool());
+        QVERIFY(subscriber.waitForEvent([](const auto &ev) {
+            return ev.value(QStringLiteral("domain")) == QLatin1String("library")
+                && ev.contains(QStringLiteral("library_revision"));
+        }));
+        QVERIFY(subscriber.request(QStringLiteral("status")).value(QStringLiteral("ok")).toBool());
+        QVERIFY(std::ranges::none_of(subscriber.events(), [](const auto &ev) {
+            return ev.value(QStringLiteral("domain")) == QLatin1String("artwork")
+                && ev.value(QStringLiteral("invalidated")).toBool();
+        }));
+
         const QJsonObject forcedHit = client.requestWithId(QStringLiteral("artwork-resolve"), qint64{35}, {
             {QStringLiteral("source"), QStringLiteral("local")},
             {QStringLiteral("directory"), fx.album2Dir},
             {QStringLiteral("size"), 200},
-            {QStringLiteral("force_check"), true},
+            {QStringLiteral("force_check"), false},
         });
         QVERIFY(forcedHit.value(QStringLiteral("ok")).toBool());
         QCOMPARE(forcedHit.value(QStringLiteral("hit")).toBool(), true);
@@ -1966,6 +2232,15 @@ void RuntimeIpcV2Test::multiplexedUncappedTrackAdvanceAndArtworkStatus()
         const QString forcedPath = forcedHit.value(QStringLiteral("path")).toString();
         QVERIFY(!forcedKey.isEmpty());
         QVERIFY(QFileInfo::exists(forcedPath));
+        const auto originalStat = QFileInfo(forcedPath).lastModified();
+        const QJsonObject unchanged = client.requestWithId(QStringLiteral("artwork-resolve"), qint64{37}, {
+            {QStringLiteral("source"), QStringLiteral("local")},
+            {QStringLiteral("directory"), fx.album2Dir},
+            {QStringLiteral("size"), 200},
+            {QStringLiteral("force_check"), true},
+        });
+        QCOMPARE(unchanged.value(QStringLiteral("path")).toString(), forcedPath);
+        QCOMPARE(QFileInfo(forcedPath).lastModified(), originalStat);
 
         QVERIFY2(subscriber.waitForEvent([&](const QJsonObject &ev) {
             return ev.value(QStringLiteral("domain")) == QLatin1String("artwork")
@@ -1977,6 +2252,7 @@ void RuntimeIpcV2Test::multiplexedUncappedTrackAdvanceAndArtworkStatus()
         const QJsonObject cleared = client.requestWithId(QStringLiteral("artwork-cache-clear"), qint64{36});
         QVERIFY(cleared.value(QStringLiteral("ok")).toBool());
         QCOMPARE(cleared.value(QStringLiteral("cleared")).toBool(), true);
+        QVERIFY(!QFileInfo::exists(forcedPath));
         QVERIFY2(subscriber.waitForEvent([](const QJsonObject &ev) {
             return ev.value(QStringLiteral("domain")) == QLatin1String("artwork")
                 && ev.value(QStringLiteral("invalidated")).toBool() == true;
