@@ -243,6 +243,16 @@ edge scrolls the queue during the drag. Right-click a selected row to keep
 the group and open its queue actions. Properties and Alt+Enter open the
 track for the clicked or focused occurrence, respectively.
 
+Queue and Saved Queue rows mark Play-Next priority, missing files, unavailable
+service routes, stalled playback, and radio picks. Right-click the Queue header
+to toggle Play-Next badges and enable Live Mirror for a linked playlist. The
+playlist difference bar shows additions, removals, moves, or temporary detours.
+It hides when the queue is in sync and Live Mirror is off.
+
+Hover over a track, rating, album, scrobbler, or playback control for details.
+An output warning opens the playback profile. A DSD takeover request shows
+the device and time remaining and lets you accept or decline.
+
 `muzaiten-umber` implements the desktop interaction vocabulary of Muzaiten:
 
 - **Top menu bar:** 10 top-level menus (`Library`, `View`, `Queue`, `Playlists`, `Playback`, `Radio`, `History`, `Extensions`, `Settings`, `Help`).
@@ -298,8 +308,23 @@ and the Up button open the parent directory and record a visit in the history.
 - For the PlayerBar, Track Info, and Queue, the runtime resolves typed artist and release references against the owning extension's declared service items and current catalogue connection. A link opens its detail page in Extensions. Queue offers `Start Extension Radio` for eligible extension tracks and reports whether the extension returned a playable queue.
 - **Extensions Manager (`Ctrl+Shift+A` or `Extensions > Manage Extensions...`):** manages extension enable/disable, updates, local archive installs, and auto-update toggles; drives guided browser and credential sign-in flows; manages connections and secret storage backends (OS keyring, local encrypted passphrase vault create/unlock/lock, and session memory); and scrubs sensitive credential buffers immediately when closing or switching flows.
 
+The Extensions Manager shows capability readiness, account activity, and
+undelivered reports. Disabling an extension with pending work requires
+confirmation. Catalogue pages indicate when the client uses standard details.
+
 ## Scrobblers and dialogs
 
+- Failed reads in Library, Search, Files, Playlists, and History have a scoped
+  **Retry** and dismiss control. Search and Semantic Search show runtime index
+  status and explanations when available.
+- **Recovery:** Checkpoint Restore shows the point type, lineage, and whether
+  the recovery folder protects current work. Select a separate destination
+  directory to restore, or choose **Verify only**. Confirm the prefix explicitly
+  when restoring from a verified prefix. Source Directories warns about
+  overlapping roots. **Browse...** opens native pickers for source roots, link
+  roots, checkpoint destinations, and playlist imports. In the Extensions
+  Manager, choose an archive directly or browse for one inside a selected
+  folder.
 - **Search ranking:** `Settings > Search ranking...` edits ordered criteria
   and exclusions. Enable criteria individually and move them up or down.
   Preferred directory accepts a path. Exclusion globs can match paths or any

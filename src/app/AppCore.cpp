@@ -1761,7 +1761,11 @@ QJsonArray AppCore::ipcQueueArray() const
     for (int i = 0; i < m_player->queue().size(); ++i) {
         const auto &track = m_player->queue().at(i);
         auto json = trackJson(track, i, &ctx);
-        if (m_runtimeIpcV2) m_runtimeIpcV2->addTrackNavigation(json, track);
+        if (m_runtimeIpcV2) {
+            m_runtimeIpcV2->addTrackNavigation(json, track);
+            m_runtimeIpcV2->addQueueTrackIndicators(json, track, i, m_player->queueIndex(),
+                                                     m_player->playNextInsertIndex());
+        }
         tracks.append(std::move(json));
     }
     return tracks;
@@ -1818,7 +1822,11 @@ QJsonArray AppCore::ipcQueueSlice(const QJsonObject &args, bool defaultSliced, Q
     for (int i = offset; i < end; ++i) {
         const auto &track = queue.at(i);
         auto json = trackJson(track, i, &ctx);
-        if (m_runtimeIpcV2) m_runtimeIpcV2->addTrackNavigation(json, track);
+        if (m_runtimeIpcV2) {
+            m_runtimeIpcV2->addTrackNavigation(json, track);
+            m_runtimeIpcV2->addQueueTrackIndicators(json, track, i, m_player->queueIndex(),
+                                                     m_player->playNextInsertIndex());
+        }
         tracks.append(std::move(json));
     }
     return tracks;
@@ -3876,6 +3884,10 @@ QJsonObject AppCore::ipcStatus() const
             {QStringLiteral("state"), tbState},
         });
         status.insert(QStringLiteral("play_next_insert_index"), m_player->playNextInsertIndex());
+        const QString stall = m_player->playbackStallReason().trimmed();
+        status.insert(QStringLiteral("stalled_occurrence_id"), stall.isEmpty()
+                          ? QString{} : m_player->currentOccurrenceId());
+        status.insert(QStringLiteral("stall_message"), stall);
 
         const auto sa = m_player->stopAfterStatus();
         QString saKind = QStringLiteral("none");
@@ -3933,6 +3945,7 @@ QJsonObject AppCore::ipcStatus() const
     status.insert(QStringLiteral("dynamic_queue_loading"), dynLoading);
     status.insert(QStringLiteral("dynamic_queue_generated"), dynGenerated);
     status.insert(QStringLiteral("active_jobs"), ipcActiveJobsJson());
+    status.insert(QStringLiteral("active_prompt"), ipcPromptJson());
     const QString artKey = m_runtimeIpcV2 != nullptr
         ? m_runtimeIpcV2->currentArtworkKey()
         : (m_player != nullptr ? RuntimeIpcV2::artworkKeyForTrack(m_player->currentTrack()) : QString{});
@@ -8994,6 +9007,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             {QStringLiteral("total_count"), slice.totalCount},
             {QStringLiteral("offset"), slice.offset},
             {QStringLiteral("sliced"), slice.sliced},
+            {QStringLiteral("play_next_insert_index"), m_player ? m_player->playNextInsertIndex() : -1},
             {QStringLiteral("has_more"), slice.hasMore},
             {QStringLiteral("queue_is_playlist_sourced"), queueIsPlaylistSourced()},
             {QStringLiteral("tracks"), tracks},
@@ -9474,6 +9488,7 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
             {QStringLiteral("total_count"), slice.totalCount},
             {QStringLiteral("offset"), slice.offset},
             {QStringLiteral("sliced"), slice.sliced},
+            {QStringLiteral("play_next_insert_index"), m_player ? m_player->playNextInsertIndex() : -1},
             {QStringLiteral("has_more"), slice.hasMore},
             {QStringLiteral("queue_is_playlist_sourced"), queueIsPlaylistSourced()},
             {QStringLiteral("tracks"), tracks},

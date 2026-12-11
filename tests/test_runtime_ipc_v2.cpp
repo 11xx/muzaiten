@@ -844,6 +844,8 @@ class RuntimeIpcV2Test final : public QObject {
 
 private slots:
     void fullV2SurfaceEndToEnd();
+    void queueAvailabilityAndPlayNext();
+    void occurrenceStallAndSkipNotice();
     void coreGenerationEndToEndAndPipelinedReads();
     void selectedCoreGenerationLibraryAndPlayback();
     void multiplexedUncappedTrackAdvanceAndArtworkStatus();
@@ -1100,6 +1102,147 @@ for line in sys.stdin:
         QTRY_COMPARE(player->playbackErrorCode(), u"auth_expired"_s);
         QVERIFY(player->playbackErrorMessage().contains(u"sign in"_s, Qt::CaseInsensitive));
     }
+}
+
+void RuntimeIpcV2Test::queueAvailabilityAndPlayNext()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY(fx.seed());
+    fx.selectEndpoint();
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select());
+    QTRY_VERIFY(runtime.isReady());
+    auto *player = runtime.inlineRuntime()->player();
+
+    Track current;
+    current.path = fx.track1Path;
+    Track missing;
+    missing.path = QDir(fx.mediaDir).filePath(u"missing.wav"_s);
+    missing.missing = true;
+    Track blocked;
+    blocked.path = MediaRef{u"fixture.uninstalled"_s, u"recording"_s}.toUri();
+    Track normal;
+    normal.path = fx.track2Path;
+    player->resetQueue({current, missing, blocked, normal}, 0, 3);
+
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    const auto checkSlice = [](const QJsonObject &reply) {
+        QVERIFY(reply.value(u"ok"_s).toBool());
+        QCOMPARE(reply.value(u"play_next_insert_index"_s).toInt(-1), 3);
+        const auto rows = reply.value(u"tracks"_s).toArray();
+        QCOMPARE(rows.size(), 3);
+        const auto missingRow = rows.at(0).toObject();
+        QVERIFY(missingRow.value(u"missing"_s).toBool());
+        QCOMPARE(missingRow.value(u"play_next_ordinal"_s).toInt(), 1);
+        QVERIFY(missingRow.value(u"route_issue"_s).isNull());
+        const auto blockedRow = rows.at(1).toObject();
+        QCOMPARE(blockedRow.value(u"missing"_s).toBool(true), false);
+        QCOMPARE(blockedRow.value(u"play_next_ordinal"_s).toInt(), 2);
+        const auto issue = blockedRow.value(u"route_issue"_s).toObject();
+        QVERIFY(!issue.value(u"kind"_s).toString().isEmpty());
+        QVERIFY(!issue.value(u"message"_s).toString().isEmpty());
+        const auto ordinaryRow = rows.at(2).toObject();
+        QCOMPARE(ordinaryRow.value(u"missing"_s).toBool(true), false);
+        QCOMPARE(ordinaryRow.value(u"play_next_ordinal"_s).toInt(-1), 0);
+        QVERIFY(ordinaryRow.value(u"route_issue"_s).isNull());
+    };
+
+    const QJsonObject slice{{u"offset"_s, 1}, {u"limit"_s, 3}};
+    checkSlice(client.request(u"queue-slice"_s, slice));
+    QVERIFY(client.request(u"queue-snapshot-save-as"_s, {{u"name"_s, u"Indicator fixture"_s}})
+                .value(u"ok"_s).toBool());
+    const auto saved = client.request(u"queue-snapshots-list"_s).value(u"saved"_s).toArray();
+    QVERIFY(!saved.isEmpty());
+    const QString key = saved.first().toObject().value(u"key"_s).toString();
+    QVERIFY(!key.isEmpty());
+    auto snapshotArgs = slice;
+    snapshotArgs.insert(u"key"_s, key);
+    checkSlice(client.request(u"queue-snapshot-tracks"_s, snapshotArgs));
+}
+
+void RuntimeIpcV2Test::occurrenceStallAndSkipNotice()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY(fx.seed());
+    fx.selectEndpoint();
+    const auto priorRoot = qgetenv("MUZAITEN_STATE_ROOT");
+    const auto restoreRoot = qScopeGuard([&] {
+        if (priorRoot.isNull()) qunsetenv("MUZAITEN_STATE_ROOT");
+        else qputenv("MUZAITEN_STATE_ROOT", priorRoot);
+    });
+    qputenv("MUZAITEN_STATE_ROOT", QFile::encodeName(fx.stateRoot));
+    RuntimeHost runtime(RuntimeHost::Mode::Inline);
+    runtime.start(StoreGeneration::select());
+    QTRY_VERIFY(runtime.isReady());
+    auto *player = runtime.inlineRuntime()->player();
+
+    JsonIpcClient client, observer;
+    QVERIFY(client.connectTo(fx.socketPath));
+    QVERIFY(observer.connectTo(fx.socketPath));
+    QVERIFY(observer.request(u"subscribe"_s, {
+        {u"domains"_s, QJsonArray{u"playback"_s, u"notices"_s}},
+    }).value(u"ok"_s).toBool());
+
+    QVERIFY(client.request(u"queue-append"_s, {{u"paths"_s, QJsonArray{fx.track1Path, fx.track2Path, fx.track3Path}}})
+                .value(u"ok"_s).toBool());
+    const auto jump = [&](int index) {
+        return client.request(u"queue-jump"_s, {{u"index"_s, index}}).value(u"ok"_s).toBool();
+    };
+    QVERIFY(jump(0));
+    QTRY_COMPARE(player->currentTrack().path, fx.track1Path);
+    const QString occurrence = player->currentOccurrenceId();
+    QVERIFY(!occurrence.isEmpty());
+
+    const auto waitForStall = [&](const QString &id, bool stalled) {
+        return observer.waitForEvent([&](const QJsonObject &event) {
+            return event.value(u"event"_s).toString() == u"playback_stall_changed"_s
+                && event.value(u"domain"_s).toString() == u"playback"_s
+                && event.value(u"stalled_occurrence_id"_s).toString() == id
+                && event.value(u"stall_message"_s).toString().isEmpty() != stalled;
+        });
+    };
+    emit player->backend()->serviceDeliveryStalled(true);
+    QVERIFY(waitForStall(occurrence, true));
+    auto status = client.request(u"status"_s);
+    QCOMPARE(status.value(u"stalled_occurrence_id"_s).toString(), occurrence);
+    QVERIFY(!status.value(u"stall_message"_s).toString().isEmpty());
+
+    QVERIFY(jump(0));
+    QTRY_COMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
+    QVERIFY(waitForStall({}, false));
+    status = client.request(u"status"_s);
+    QCOMPARE(status.value(u"stalled_occurrence_id"_s).toString(), QString{});
+    QCOMPARE(status.value(u"stall_message"_s).toString(), QString{});
+    QCOMPARE(player->currentOccurrenceId(), occurrence);
+
+    emit player->backend()->serviceDeliveryStalled(false);
+    const QString skipped = player->queue().at(1).queueOccurrenceId;
+    player->setPlaybackStartPlanner([path = fx.track2Path](const Track &track) {
+        if (track.path != path) return PlayerCore::PlaybackStartPlan{};
+        return PlayerCore::PlaybackStartPlan{PlayerCore::PlaybackStartPlan::Action::Skip, {},
+                                              u"Fixture route refused this track"_s};
+    });
+    QVERIFY(jump(1));
+    QVERIFY(observer.waitForEvent([&](const QJsonObject &event) {
+        return event.value(u"event"_s).toString() == u"track_skipped"_s
+            && event.value(u"domain"_s).toString() == u"notices"_s
+            && event.value(u"occurrence_id"_s).toString() == skipped
+            && event.value(u"message"_s).toString().contains(u"Fixture route refused this track")
+            && event.value(u"notice_id"_s).toInteger() > 0;
+    }));
+    QTRY_COMPARE(player->currentTrack().path, fx.track3Path);
+    status = client.request(u"status"_s);
+    QCOMPARE(status.value(u"stalled_occurrence_id"_s).toString(), QString{});
+    QCOMPARE(status.value(u"stall_message"_s).toString(), QString{});
 }
 
 void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()

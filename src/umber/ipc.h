@@ -67,10 +67,21 @@ typedef struct mzt_track {
     int effective_rating; /* -1 = unset, 0..100 */
     bool has_user_rating;
     bool is_radio_pick;
+    bool missing;
+    int play_next_ordinal;
+    char route_issue_kind[32];
+    char route_issue_message[192];
     bool never_radio;
     bool no_learn;
     mzt_track_navigation navigation;
 } mzt_track;
+
+typedef struct mzt_radio_reason {
+    char occurrence_id[128];
+    char path[512];
+    char sentence[384];
+    char breakdown[384];
+} mzt_radio_reason;
 
 typedef struct mzt_lib_artist {
     int64_t id;
@@ -444,16 +455,37 @@ typedef struct mzt_checkpoint_entry {
     char id[128];
     char path[PATH_MAX];
     char timestamp[64];
+    char label[192];
+    char kind[32];
+    char installation[128];
+    char core_origin[128];
+    char history_origin[128];
+    int segment_count;
     int64_t created_at;
     int track_count;
     int playlist_count;
     int64_t size_bytes;
 } mzt_checkpoint_entry;
 
+typedef struct mzt_recovery_status {
+    bool known;
+    bool current;
+    bool unavailable;
+    bool canceled;
+    bool busy;
+    bool newer;
+    char error[384];
+    char discovery_error[384];
+} mzt_recovery_status;
+
 typedef struct mzt_legacy_adoption {
     bool loaded;
     bool detected;
     bool running;
+    bool adopted;
+    bool legacy_bridge;
+    bool interrupted;
+    bool reconciliation_idle;
     char legacy_path[PATH_MAX];
     int track_count;
     int rating_count;
@@ -524,7 +556,16 @@ typedef struct mzt_ext_conn {
     char account_label[128];
     char account_handle[128];
     int work_active;
+    int work_pending;
+    int work_unknown;
 } mzt_ext_conn;
+
+typedef struct mzt_ext_readiness {
+    char capability[64];
+    char connection[96];
+    char state[32];
+    char reason[192];
+} mzt_ext_readiness;
 
 typedef struct mzt_ext_action_def {
     char id[64];
@@ -564,6 +605,11 @@ typedef struct mzt_ext_info {
     mzt_ext_conn *connections;
     int connection_count;
     int connection_cap;
+    int outbox_backlog;
+    int64_t oldest_unacked_ms;
+    mzt_ext_readiness *readiness;
+    size_t readiness_count;
+    size_t readiness_cap;
     mzt_ext_action_def *actions;
     int action_count;
     int action_cap;
@@ -704,7 +750,30 @@ typedef enum mzt_read_state {
     MZT_READ_ERROR,
 } mzt_read_state;
 
+typedef enum mzt_read_scope {
+    MZT_READ_SCOPE_NONE,
+    MZT_READ_SCOPE_ARTISTS,
+    MZT_READ_SCOPE_ALBUMS,
+    MZT_READ_SCOPE_TRACKS,
+    MZT_READ_SCOPE_SEARCH,
+    MZT_READ_SCOPE_FILES_ROOTS,
+    MZT_READ_SCOPE_FILES,
+    MZT_READ_SCOPE_PLAYLISTS,
+    MZT_READ_SCOPE_PLAYLIST_TRACKS,
+    MZT_READ_SCOPE_HISTORY,
+    MZT_READ_SCOPE_HISTORY_STATS,
+    MZT_READ_SCOPE_SCROBBLERS,
+    MZT_READ_SCOPE_COUNT,
+} mzt_read_scope;
+
+typedef struct mzt_read_failure {
+    bool has_data;
+    uint64_t failed_request;
+    char message[256];
+} mzt_read_failure;
+
 typedef struct mzt_ipc_state {
+    mzt_read_failure read_failures[MZT_READ_SCOPE_COUNT];
     mzt_conn_state conn;
     uint64_t connection_generation;
     char socket_path[512];
@@ -771,6 +840,14 @@ typedef struct mzt_ipc_state {
     char play_instance_state[32];
     char output_route[64];
     char output_transport[64];
+    char output_warning[256];
+    char stalled_occurrence_id[128];
+    char stall_message[256];
+    uint64_t dsd_prompt_id;
+    int64_t dsd_deadline_ms;
+    char dsd_device[160];
+    mzt_radio_reason *radio_reasons;
+    size_t radio_reason_count;
     char current_title[256];
     char current_artist[192];
     char current_album[192];
@@ -804,6 +881,8 @@ typedef struct mzt_ipc_state {
     char stop_after_kind[24];
     int64_t stop_after_remaining_ms;
     int stop_after_remaining_tracks;
+    bool play_next_boundary_known;
+    int play_next_insert_index;
     bool queue_live_mirror;
     bool queue_is_playlist_sourced;
     bool queue_autoplay;
@@ -848,6 +927,8 @@ typedef struct mzt_ipc_state {
     int diff_added_count;
     int diff_removed_count;
     int diff_moved_count;
+    int diff_ephemeral_count;
+    bool diff_include_ephemeral;
     char diff_playlist_name[192];
     char diff_summary[256];
     bool diff_loaded;
@@ -896,6 +977,7 @@ typedef struct mzt_ipc_state {
     size_t search_hit_cap;
     uint64_t search_query_id;
     char search_index_state[32];
+    char search_index_error[256];
     bool search_status_requested;
     int search_indexed_tracks;
     int search_total_matches;
@@ -1025,6 +1107,7 @@ typedef struct mzt_ipc_state {
     size_t checkpoint_count;
     size_t checkpoint_cap;
     bool checkpoints_loaded;
+    mzt_recovery_status recovery_status;
     char recovery_folder[PATH_MAX];
 
     mzt_legacy_adoption legacy_adoption;
@@ -1089,6 +1172,7 @@ typedef struct mzt_ipc_state {
     bool ext_in_detail;
     bool ext_has_detail_root;
     bool ext_detail_dynamic;
+    bool ext_presentation_fallback;
     bool ext_detail_has_shelves;
     bool ext_detail_load_failed;
     mzt_ext_item ext_detail_root;
@@ -1184,6 +1268,9 @@ bool mzt_ipc_repeat(mzt_ipc *c, const char *mode);
 bool mzt_ipc_shuffle(mzt_ipc *c, const char *mode);
 bool mzt_ipc_shuffle_percent(mzt_ipc *c, int library_percent, int radio_percent);
 bool mzt_ipc_search_status(mzt_ipc *c);
+bool mzt_ipc_retry_read(mzt_ipc *c, mzt_read_scope scope);
+bool mzt_ipc_fetch_radio_reasons(mzt_ipc *c);
+bool mzt_ipc_resolve_dsd_prompt(mzt_ipc *c, uint64_t request_id, bool accepted);
 void mzt_ipc_set_queue_slice_prefs(mzt_ipc *c, int limit, bool around_current);
 bool mzt_ipc_queue_jump(mzt_ipc *c, const char *occurrence_id, int fallback_index);
 bool mzt_ipc_queue_undo(mzt_ipc *c);
@@ -1402,7 +1489,8 @@ bool mzt_ipc_semantic_search_status(mzt_ipc *c);
 bool mzt_ipc_semantic_search_query(mzt_ipc *c, const char *query, int limit);
 bool mzt_ipc_checkpoints_list(mzt_ipc *c);
 bool mzt_ipc_recovery_folder_set(mzt_ipc *c, const char *path);
-bool mzt_ipc_checkpoint_restore(mzt_ipc *c, const char *id, const char *path);
+bool mzt_ipc_checkpoint_restore(mzt_ipc *c, const char *id, const char *path,
+                                const char *destination, bool accept_prefix);
 bool mzt_ipc_legacy_adoption_status(mzt_ipc *c);
 bool mzt_ipc_legacy_adoption_run(mzt_ipc *c, bool adopt_ratings, bool adopt_playlists);
 bool mzt_ipc_library_link_roots_list(mzt_ipc *c);

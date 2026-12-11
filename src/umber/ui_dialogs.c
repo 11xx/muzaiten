@@ -12,6 +12,7 @@ enum {
     DACT_NONE = 0,
 
     /* 1. Source Directories */
+    DACT_PICK_PATH,
     DACT_SRC_SELECT,
     DACT_SRC_TOGGLE_SCAN,
     DACT_SRC_TOGGLE_LIB,
@@ -131,6 +132,8 @@ enum {
     DACT_CKPT_SELECT,
     DACT_CKPT_SAVE_FOLDER,
     DACT_CKPT_RESTORE,
+    DACT_CKPT_VERIFY,
+    DACT_CKPT_PREFIX,
 
     /* 13. Legacy Adoption */
     DACT_LEGACY_RATINGS,
@@ -718,6 +721,7 @@ void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     mzt_ipc_clear_properties_details(ui->dlg.props_ipc);
     ui->dlg.props_ipc = NULL;
     ui->dlg.props_path[0] = '\0';
+    ui->picker_epoch++;
     ui->dlg.active = MZT_DLG_NONE;
     mzt_smooth_cancel(&ui->dlg.combo.smooth);
     ui->dlg.combo.open = false;
@@ -846,6 +850,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     mzt_dialogs_blur_inputs(ui);
 
     mzt_dialog_state *d = &ui->dlg;
+    ui->picker_epoch++;
     d->active = id;
     mzt_smooth_cancel(&d->combo.smooth);
     d->combo.open = false;
@@ -877,6 +882,8 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->sem_selected_idx = 0;
     d->rank_selected_idx = -1;
     d->ckpt_selected_idx = 0;
+    d->ckpt_accept_prefix = false;
+    d->ckpt_drawn_id[0] = '\0';
     mzt_smooth_cancel(&d->smooth);
     dlg_hits_clear(d);
     for (int i = 0; i < 3; ++i) p6_text_input_reset(&d->inputs[i]);
@@ -1410,6 +1417,30 @@ static bool dlg_str_contains_ci(const char *hay, const char *needle) {
     return false;
 }
 
+static bool root_contains(const char *parent, const char *child) {
+    size_t len = strlen(parent);
+    while (len > 1U && parent[len - 1U] == '/') len--;
+    return len != 0U && strncmp(parent, child, len) == 0 &&
+        (len == 1U || child[len] == '/' || child[len] == '\0');
+}
+
+static const char *root_overlap_warning(const mzt_ipc_state *ipc, size_t index) {
+    const mzt_library_root *root = &ipc->lib_roots[index];
+    for (size_t i = 0U; i < ipc->lib_root_count; ++i) {
+        if (i == index) continue;
+        const mzt_library_root *other = &ipc->lib_roots[i];
+        if (root_contains(other->path, root->path)) {
+            if (root_contains(root->path, other->path)) return "Duplicate root";
+            if (root->scan_enabled && other->scan_enabled) return "Covered on rescan";
+            return "Nested root";
+        }
+        if (root_contains(root->path, other->path) && !root->library_enabled && other->library_enabled) {
+            return "Child root visible";
+        }
+    }
+    return "";
+}
+
 static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *out_w, float *out_h) {
     const mzt_dialog_state *d = &ui->dlg;
     float w = 600.0f;
@@ -1448,7 +1479,7 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
     case MZT_DLG_LINK_ROOTS:
         w = 700.0f; h = d->link_add_open ? 420.0f : 366.0f; break;
     case MZT_DLG_CHECKPOINT_RESTORE:
-        w = 720.0f; h = 312.0f; break;
+        w = 760.0f; h = 480.0f; break;
     case MZT_DLG_LEGACY_ADOPTION:
         w = 520.0f; h = 264.0f; break;
     case MZT_DLG_PLAYLIST_IMPORT:
@@ -1555,7 +1586,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
 
         /* 6-column table header: Name | Path | Scan | Library | Status | Last scanned */
         float hdr_th = 24.0f;
-        float c_scan = 56.0f, c_lib = 62.0f, c_stat = 96.0f, c_last = 124.0f;
+        float c_scan = 56.0f, c_lib = 62.0f, c_stat = 132.0f, c_last = 108.0f;
         float rem = bw - c_scan - c_lib - c_stat - c_last;
         float c_name = floorf(rem * 0.34f);
         float c_path = rem - c_name;
@@ -1613,8 +1644,12 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
 
                 gishur_box c4 = {col_x[4] + 6.0f, ry, col_w[4] - 10.0f, rh, gishur_attach_idx_invalid(), 0U};
                 gishur_box c5 = {col_x[5] + 6.0f, ry, col_w[5] - 10.0f, rh, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_text(ui, elem, &c4, r->last_error[0] ? r->last_error : "Ready",
-                              STYLE_SMALL, r->last_error[0] ? th->err_text : th->text_primary, false, false, tclip);
+                const char *overlap = root_overlap_warning(ipc, i);
+                const char *status = overlap[0] != '\0' ? overlap
+                    : r->last_error[0] != '\0' ? r->last_error : "Ready";
+                mzt_emit_text(ui, elem, &c4, mzt_arena_ellipsize(ui, status, c4.width, STYLE_SMALL),
+                              STYLE_SMALL, r->last_error[0] ? th->err_text
+                                  : overlap[0] ? th->status_warn : th->text_primary, false, false, tclip);
                 const char *lsc = r->last_scanned_at > 0 ? mzt_arena_printf(ui, "%lld", (long long)r->last_scanned_at) : "Never";
                 mzt_emit_text(ui, elem++, &c5, lsc, STYLE_SMALL, th->text_secondary, false, false, tclip);
                 ry += rh;
@@ -1623,8 +1658,11 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         y += tbl_h + 6.0f;
 
         if (d->src_add_open) {
-            gishur_box inb = {bx, y, bw - 148.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
+            gishur_box inb = {bx, y, bw - 232.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
             dlg_emit_input_field(ui, elem++, &inb, 0, "/path/to/music/folder", bclip);
+            gishur_box browse = {bx + bw - 226.0f, y, 80.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
+            dlg_emit_btn(ui, elem++, &browse, "Browse...", false, false, bclip,
+                         DACT_PICK_PATH, 0, MZT_PICKER_FOLDER, true);
             gishur_box addb = {bx + bw - 140.0f, y, 68.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
             dlg_emit_btn(ui, elem++, &addb, "Add", true, false, bclip, DACT_SRC_ADD, 0, 0, true);
             gishur_box canb = {bx + bw - 66.0f, y, 66.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
@@ -2502,6 +2540,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         gishur_box stline = {bx, y, bw, 18.0f, gishur_attach_idx_invalid(), 0U};
         const char *stxt = (sm != NULL && sm->result_count > 0U)
             ? mzt_arena_printf(ui, "Found %zu matches (%d analyzed tracks).", sm->result_count, sm->indexed_tracks)
+            : (sm != NULL && sm->message[0] != '\0') ? sm->message
             : "Type a description and press Enter. Matching runs on the analyzed library.";
         mzt_emit_text(ui, elem++, &stline, stxt, STYLE_SMALL, th->text_secondary, false, false, bclip);
         y += 24.0f;
@@ -2561,10 +2600,32 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
 
     case MZT_DLG_CHECKPOINT_RESTORE: {
-        allow_body_scroll = false;
         const char *rec_dir = (ipc != NULL && ipc->recovery_folder[0]) ? ipc->recovery_folder : "(not configured)";
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 124.0f, "Target installation", ui->paths.state_dir[0] ? ui->paths.state_dir : "Current profile", bclip);
-        y += 22.0f;
+        const mzt_recovery_status *status = ipc != NULL ? &ipc->recovery_status : NULL;
+        if (status != NULL && status->known) {
+            const char *freshness = status->unavailable ? "Recovery folder unavailable"
+                : status->error[0] ? "Checkpoint update failed"
+                : status->canceled ? "Checkpoint update canceled"
+                : status->current ? "Current work protected"
+                : status->busy ? "Updating checkpoint..."
+                : "Recovery point not current";
+            dlg_emit_kv_row(ui, elem++, bx, y, bw, 124.0f, "Protection", freshness, bclip);
+            y += 22.0f;
+            if (status->newer) {
+                dlg_emit_kv_row(ui, elem++, bx, y, bw, 124.0f, "Freshness", "Newer work is unprotected", bclip);
+                y += 22.0f;
+            }
+        }
+        if (status != NULL && (status->error[0] || status->discovery_error[0])) {
+            const char *errors[] = {status->error, status->discovery_error};
+            for (size_t i = 0U; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+                if (errors[i][0] == '\0') continue;
+                float used = 0.0f;
+                dlg_emit_wrapped_2lines(ui, elem++, bx, y, bw, errors[i],
+                                        STYLE_SMALL, th->err_text, 18.0f, bclip, &used);
+                y += used + 4.0f;
+            }
+        }
         gishur_box rlbl = {bx, y, 124.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
         mzt_emit_text(ui, elem++, &rlbl, "Recovery directory", STYLE_SMALL, th->text_secondary, false, false, bclip);
         gishur_box rin = {bx + 132.0f, y, bw - 226.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
@@ -2573,11 +2634,23 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         dlg_emit_btn(ui, elem++, &rsv, "Save folder", false, false, bclip, DACT_CKPT_SAVE_FOLDER, 0, 0, true);
         y += 32.0f;
 
-        const char *pt_lbl = "No verified points available";
+        gishur_box dest_label = {bx, y, 124.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        mzt_emit_text(ui, elem++, &dest_label, "Destination directory", STYLE_SMALL, th->text_secondary, false, false, bclip);
+        gishur_box dest = {bx + 132.0f, y, bw - 226.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        dlg_emit_input_field(ui, elem++, &dest, 1, "Leave blank to verify only", bclip);
+        gishur_box browse = {bx + bw - 88.0f, y, 88.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        dlg_emit_btn(ui, elem++, &browse, "Browse...", false, false, bclip,
+                     DACT_PICK_PATH, 1, MZT_PICKER_FOLDER, true);
+        y += 32.0f;
+
+        const char *pt_lbl = ipc != NULL && ipc->checkpoints_loaded
+            ? "No verified points available" : "Checking recovery points...";
         if (ipc != NULL && ipc->checkpoint_count > 0U) {
-            if (d->ckpt_selected_idx >= (int)ipc->checkpoint_count) d->ckpt_selected_idx = 0;
+            if (d->ckpt_selected_idx < 0 || (size_t)d->ckpt_selected_idx >= ipc->checkpoint_count) d->ckpt_selected_idx = 0;
             const mzt_checkpoint_entry *ce = &ipc->checkpoints[d->ckpt_selected_idx];
-            pt_lbl = ce->timestamp[0] ? ce->timestamp : ce->id;
+            if (strcmp(d->ckpt_drawn_id, ce->id) != 0) d->ckpt_accept_prefix = false;
+            cat_copy(d->ckpt_drawn_id, sizeof(d->ckpt_drawn_id), ce->id);
+            pt_lbl = ce->label[0] ? ce->label : ce->timestamp[0] ? ce->timestamp : ce->id;
         }
         gishur_box plbl = {bx, y, 124.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
         mzt_emit_text(ui, elem++, &plbl, "Verified point", STYLE_SMALL, th->text_secondary, false, false, bclip);
@@ -2586,23 +2659,32 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                        ipc != NULL && ipc->checkpoint_count > 0U, bclip, DACT_CKPT_SELECT, 0, true);
         y += 34.0f;
 
-        float box_h = (by + bh) - y;
-        if (box_h < 100.0f) box_h = 100.0f;
+        float box_h = ipc != NULL && ipc->checkpoint_count > 0U ? 128.0f : 42.0f;
         gishur_box pbox = {bx, y, bw, box_h, gishur_attach_idx_invalid(), 0U};
         mzt_emit_fill(ui, elem, &pbox, 4.0f, th->surface_content, bclip);
         mzt_emit_border(ui, elem++, &pbox, 4.0f, 1.0f, th->btn_border, bclip);
         if (ipc == NULL || ipc->checkpoint_count == 0U) {
             gishur_box emp = {bx + 10.0f, y + 10.0f, bw - 20.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem++, &emp, "Checkpoint directory must be absolute, canonical, and private. No recovery checkpoints found.",
+            mzt_emit_text(ui, elem++, &emp, "Choose a private recovery folder to discover checkpoints.",
                           STYLE_SMALL, th->text_secondary, false, false, bclip);
         } else {
             const mzt_checkpoint_entry *ce = &ipc->checkpoints[d->ckpt_selected_idx];
-            char sz[24] = "0 B";
-            mzt_format_bytes((uint64_t)(ce->size_bytes > 0 ? ce->size_bytes : 0), sz);
-            dlg_emit_kv_row(ui, elem++, bx + 12.0f, y + 10.0f, bw - 24.0f, 110.0f, "Checkpoint", ce->id, bclip);
-            dlg_emit_kv_row(ui, elem++, bx + 12.0f, y + 32.0f, bw - 24.0f, 110.0f, "Timestamp", ce->timestamp, bclip);
-            dlg_emit_kv_row(ui, elem++, bx + 12.0f, y + 54.0f, bw - 24.0f, 110.0f, "Contents",
-                            mzt_arena_printf(ui, "%d tracks, %d playlists (%s)", ce->track_count, ce->playlist_count, sz), bclip);
+            const char *labels[] = {"Point kind", "Installation", "Core origin", "History origin", "Segments"};
+            const char *values[] = {ce->kind, ce->installation, ce->core_origin, ce->history_origin,
+                                    mzt_arena_printf(ui, "%d", ce->segment_count)};
+            for (size_t i = 0U; i < sizeof(labels) / sizeof(labels[0]); ++i) {
+                dlg_emit_kv_row(ui, elem++, bx + 12.0f, y + 10.0f + (float)i * 22.0f,
+                                bw - 24.0f, 110.0f, labels[i], values[i][0] ? values[i] : "Unknown", bclip);
+            }
+        }
+        y += box_h;
+        if (ipc != NULL && ipc->checkpoint_count > 0U &&
+            strcmp(ipc->checkpoints[d->ckpt_selected_idx].kind, "prefix") == 0) {
+            gishur_box prefix = {bx, y + 3.0f, bw, 24.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_adwaita_checkbox_row(ui, elem++, &prefix, "Restore only the verified prefix",
+                                          d->ckpt_accept_prefix, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &prefix), bclip);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &prefix, DACT_CKPT_PREFIX, 0, 0);
+            y += 30.0f;
         }
         break;
     }
@@ -2612,7 +2694,9 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         const mzt_legacy_adoption *la = ipc != NULL ? &ipc->legacy_adoption : NULL;
         gishur_box pth = {bx, y, bw, 20.0f, gishur_attach_idx_invalid(), 0U};
         mzt_emit_text(ui, elem++, &pth,
-                      (la != NULL && la->legacy_path[0]) ? la->legacy_path : "No legacy database detected in this profile.",
+                      (la != NULL && la->legacy_path[0]) ? la->legacy_path
+                          : (la != NULL && la->loaded) ? "No legacy database detected in this profile."
+                          : "Checking for a legacy database...",
                       STYLE_SMALL, th->text_primary, false, false, bclip);
         y += 24.0f;
 
@@ -2645,7 +2729,11 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
 
         if (la != NULL && la->message[0] != '\0') {
             gishur_box mb = {bx + 12.0f, iy, bw - 24.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem++, &mb, la->message, STYLE_SMALL_BOLD, th->accent, false, false, bclip);
+            const char *message = la->interrupted ? "Interrupted adoption requires offline recovery."
+                : la->adopted && la->legacy_bridge && !la->reconciliation_idle
+                    ? "Background identity reconciliation is running." : la->message;
+            mzt_emit_text(ui, elem++, &mb, mzt_arena_ellipsize(ui, message, mb.width, STYLE_SMALL_BOLD),
+                          STYLE_SMALL_BOLD, la->interrupted ? th->err_text : th->accent, false, false, bclip);
         }
         break;
     }
@@ -2700,12 +2788,18 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         y += tbl_h + 8.0f;
 
         if (d->link_add_open) {
-            float half_in = floorf((bw - 84.0f) * 0.5f);
+            float half_in = floorf((bw - 258.0f) * 0.5f);
             gishur_box in0 = {bx, y, half_in, 26.0f, gishur_attach_idx_invalid(), 0U};
-            gishur_box in1 = {bx + half_in + 6.0f, y, bw - half_in - 84.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+            gishur_box in1 = {bx + half_in + 88.0f, y, half_in, 26.0f, gishur_attach_idx_invalid(), 0U};
+            gishur_box source = {in0.x + in0.width + 4.0f, y, 80.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+            gishur_box target = {in1.x + in1.width + 4.0f, y, 80.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             gishur_box bap = {bx + bw - 72.0f, y, 72.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             dlg_emit_input_field(ui, elem++, &in0, 0, "Source prefix (/old/path)", bclip);
             dlg_emit_input_field(ui, elem++, &in1, 1, "Target prefix (/new/path)", bclip);
+            dlg_emit_btn(ui, elem++, &source, "Browse...", false, false, bclip,
+                         DACT_PICK_PATH, 0, MZT_PICKER_FOLDER, true);
+            dlg_emit_btn(ui, elem++, &target, "Browse...", false, false, bclip,
+                         DACT_PICK_PATH, 1, MZT_PICKER_FOLDER, true);
             dlg_emit_btn(ui, elem++, &bap, "Link", true, false, bclip, DACT_LINK_APPLY, 0, 0, true);
         }
         break;
@@ -3079,8 +3173,11 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             STYLE_SMALL, th->text_secondary, 17.0f, bclip, &ih);
         y += ih + 8.0f;
 
-        gishur_box in0 = {bx, y, bw - 82.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        gishur_box in0 = {bx, y, bw - 168.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
         dlg_emit_input_field(ui, elem++, &in0, 0, "/path/to/playlist.m3u8", bclip);
+        gishur_box browse = {bx + bw - 162.0f, y, 80.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+        dlg_emit_btn(ui, elem++, &browse, "Browse...", false, false, bclip,
+                     DACT_PICK_PATH, 0, MZT_PICKER_PLAYLIST, true);
         gishur_box bld = {bx + bw - 76.0f, y, 76.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
         dlg_emit_btn(ui, elem++, &bld, "Match", false, false, bclip, DACT_PL_MATCH, 0, 0, true);
         y += 32.0f;
@@ -3665,14 +3762,25 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     case MZT_DLG_CHECKPOINT_RESTORE: {
         bool has_ck = (ipc != NULL && ipc->checkpoint_count > 0U);
         gishur_box br = {lx, fy, 136.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn_ex(ui, elem++, &br, "Restore selected", true, false, has_ck, 0U, DACT_CKPT_RESTORE, d->ckpt_selected_idx, 0, false);
+        bool has_dest = p6_text_input_text(&d->inputs[1])[0] != '\0';
+        bool prefix = has_ck && strcmp(ipc->checkpoints[d->ckpt_selected_idx].kind, "prefix") == 0;
+        dlg_emit_btn_ex(ui, elem++, &br, has_dest ? "Restore selected" : "Verify selected", true, false,
+                        has_ck && (!has_dest || !prefix || d->ckpt_accept_prefix),
+                        0U, DACT_CKPT_RESTORE, d->ckpt_selected_idx, 0, false);
+        if (has_dest) {
+            gishur_box bv = {lx + 142.0f, fy, 98.0f, fh, gishur_attach_idx_invalid(), 0U};
+            dlg_emit_btn_ex(ui, elem++, &bv, "Verify only", false, false,
+                            has_ck, 0U, DACT_CKPT_VERIFY, d->ckpt_selected_idx, 0, false);
+        }
         gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
         dlg_emit_close_btn(ui, elem++, &bcls, "Close");
         break;
     }
     case MZT_DLG_LEGACY_ADOPTION: {
         gishur_box br = {lx, fy, 118.0f, fh, gishur_attach_idx_invalid(), 0U};
-        dlg_emit_btn(ui, elem++, &br, "Run Adoption", true, false, 0U, DACT_LEGACY_RUN, 0, 0, false);
+        dlg_emit_btn_ex(ui, elem++, &br, "Run Adoption", true, false,
+                        ipc != NULL && ipc->legacy_adoption.loaded && !ipc->legacy_adoption.interrupted,
+                        0U, DACT_LEGACY_RUN, 0, 0, false);
         gishur_box bcls = {rx - 76.0f, fy, 76.0f, fh, gishur_attach_idx_invalid(), 0U};
         dlg_emit_close_btn(ui, elem++, &bcls, "Close");
         break;
@@ -3943,7 +4051,8 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
             int n = 0;
             for (size_t i = 0U; i < st->checkpoint_count && n < 32; ++i) {
                 const mzt_checkpoint_entry *ce = &st->checkpoints[i];
-                cat_copy(d->combo.labels[n], sizeof(d->combo.labels[n]), ce->timestamp[0] ? ce->timestamp : ce->id);
+                cat_copy(d->combo.labels[n], sizeof(d->combo.labels[n]),
+                         ce->label[0] ? ce->label : ce->timestamp[0] ? ce->timestamp : ce->id);
                 d->combo.values[n] = (int)i;
                 n++;
             }
@@ -4134,6 +4243,9 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
 
     switch (h->action_id) {
     /* 1. Source Directories */
+    case DACT_PICK_PATH:
+        (void)mzt_native_picker_open(ui, win, h->index, (mzt_picker_kind)h->aux);
+        return true;
     case DACT_SRC_SELECT:
         d->src_selected_idx = h->index;
         return true;
@@ -4155,6 +4267,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         }
         return true;
     case DACT_SRC_TOGGLE_ADD:
+        ui->picker_epoch++;
         d->src_add_open = !d->src_add_open;
         if (d->src_add_open) dlg_focus_input(ui, 0, win);
         else mzt_dialogs_blur_inputs(ui);
@@ -4673,15 +4786,26 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     /* 12. Checkpoint Restore & Recovery Folder */
     case DACT_CKPT_SELECT:
         d->ckpt_selected_idx = h->index;
+        d->ckpt_accept_prefix = false;
+        return true;
+    case DACT_CKPT_PREFIX:
+        d->ckpt_accept_prefix = !d->ckpt_accept_prefix;
         return true;
     case DACT_CKPT_SAVE_FOLDER: {
         const char *p = p6_text_input_text(&d->inputs[0]);
         if (p[0] != '\0' && ipc != NULL) (void)mzt_ipc_recovery_folder_set(ipc, p);
         return true;
     }
+    case DACT_CKPT_VERIFY:
     case DACT_CKPT_RESTORE:
         if (ipc != NULL && st != NULL && h->index >= 0 && (size_t)h->index < st->checkpoint_count) {
-            (void)mzt_ipc_checkpoint_restore(ipc, st->checkpoints[h->index].id, st->checkpoints[h->index].path);
+            const mzt_checkpoint_entry *point = &st->checkpoints[h->index];
+            if (strcmp(point->id, d->ckpt_drawn_id) != 0) return true;
+            const char *destination = h->action_id == DACT_CKPT_VERIFY ? "" : p6_text_input_text(&d->inputs[1]);
+            bool prefix = strcmp(point->kind, "prefix") == 0;
+            if (destination[0] == '\0' || !prefix || d->ckpt_accept_prefix) {
+                (void)mzt_ipc_checkpoint_restore(ipc, point->id, point->path, destination, prefix && d->ckpt_accept_prefix);
+            }
         }
         return true;
 
@@ -4693,7 +4817,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         d->legacy_adopt_playlists = !d->legacy_adopt_playlists;
         return true;
     case DACT_LEGACY_RUN:
-        if (ipc != NULL) (void)mzt_ipc_legacy_adoption_run(ipc, d->legacy_adopt_ratings, d->legacy_adopt_playlists);
+        if (ipc != NULL && st != NULL && st->legacy_adoption.loaded && !st->legacy_adoption.interrupted) (void)mzt_ipc_legacy_adoption_run(ipc, d->legacy_adopt_ratings, d->legacy_adopt_playlists);
         return true;
 
     /* 14. Link Roots */
@@ -4701,6 +4825,7 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         d->link_selected_idx = h->index;
         return true;
     case DACT_LINK_ADD_TOGGLE:
+        ui->picker_epoch++;
         d->link_add_open = !d->link_add_open;
         if (d->link_add_open) dlg_focus_input(ui, 0, win);
         else mzt_dialogs_blur_inputs(ui);
@@ -5535,7 +5660,7 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
                 }
             } else if (d->active == MZT_DLG_SCROBBLE_CREDS) {
                 dlg_submit_scrobble_creds(ui, ipc, win);
-            } else if (d->active == MZT_DLG_CHECKPOINT_RESTORE) {
+            } else if (d->active == MZT_DLG_CHECKPOINT_RESTORE && d->inputs[0].focused) {
                 const char *p = p6_text_input_text(&d->inputs[0]);
                 if (p[0] != '\0' && ipc != NULL) (void)mzt_ipc_recovery_folder_set(ipc, p);
             } else if (d->active == MZT_DLG_LINK_ROOTS) {

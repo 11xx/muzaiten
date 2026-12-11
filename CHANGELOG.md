@@ -4,6 +4,13 @@
 
 ### Added
 
+- Umber shows queue availability, Play-Next priority, radio-pick reasons,
+  stalled playback, and linked-playlist differences. Output warnings open the
+  playback profile and DSD takeover prompts offer a countdown and two responses.
+- Umber adds scoped read retries, native path pickers, and hover details.
+  Checkpoint Restore reports freshness and lineage and accepts a separate
+  restore destination. Extensions Manager shows capability and delivery status.
+
 - Umber's Extensions menu follows available extensions. Search ranking edits
   ordered criteria and exclusion globs, and the Search summary shows index
   status and hidden matches. Radio customization exposes profile history and

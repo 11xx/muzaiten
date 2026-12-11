@@ -2368,7 +2368,7 @@ void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc) {
             cat_copy(e->artist, sizeof(e->artist), tr->artist);
             cat_copy(e->album, sizeof(e->album), tr->album);
             e->duration_sec = tr->duration_sec;
-            e->rating = tr->effective_rating > 0 ? tr->effective_rating : 0;
+            e->rating = tr->effective_rating;
             e->size_bytes = tr->file_size > 0 ? (uint64_t)tr->file_size : 0ULL;
             e->is_dir = false;
             e->is_audio = true;
@@ -4908,7 +4908,30 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         ui->autoplay_enabled = st->queue_autoplay;
     }
     ui->queue_live_mirror = st->queue_live_mirror;
-    ui->queue_synced_banner = st->queue_is_playlist_sourced;
+    if (st->radio_active && (ui->radio_reason_connection != st->connection_generation ||
+        ui->radio_reason_rev != st->radio_push_rev || ui->radio_reason_queue_rev != st->queue_slice_revision)) {
+        if (mzt_ipc_fetch_radio_reasons(ipc)) {
+            ui->radio_reason_connection = st->connection_generation;
+            ui->radio_reason_rev = st->radio_push_rev;
+            ui->radio_reason_queue_rev = st->queue_slice_revision;
+        }
+    }
+    if (ui->view == MZT_VIEW_QUEUE && st->queue_is_playlist_sourced && !ui->diff_modal_open) {
+        const char *source = st->queue_source_core_id[0] != '\0' ? st->queue_source_core_id : st->queue_source_name;
+        if (ui->diff_connection != st->connection_generation || ui->diff_queue_rev != st->queue_revision ||
+            ui->diff_playlists_rev != st->playlists_push_rev || ui->diff_current_index != st->current_index ||
+            ui->diff_play_next_end != st->play_next_insert_index || strcmp(ui->diff_source_key, source) != 0 ||
+            st->diff_include_ephemeral) {
+            if (mzt_ipc_fetch_queue_playlist_diff(ipc, false)) {
+                ui->diff_connection = st->connection_generation;
+                ui->diff_queue_rev = st->queue_revision;
+                ui->diff_playlists_rev = st->playlists_push_rev;
+                ui->diff_current_index = st->current_index;
+                ui->diff_play_next_end = st->play_next_insert_index;
+                cat_copy(ui->diff_source_key, sizeof(ui->diff_source_key), source);
+            }
+        }
+    }
 
     /* 0a. One-time non-destructive Qt state.sqlite keybindings/view migration into keybindings.dsl. */
     if (!ui->demo_mode && !ui->kb_legacy_export_checked && ui->keybinds_path[0] != '\0') {
@@ -6019,6 +6042,8 @@ void mzt_ui_set_sheet(mzt_ui *ui, mzt_sheet sheet, SDL_Window *win) {
         ui->shuffle_select.popover_flipped = false;
         mzt_clear_settings_focus(ui);
     }
+    ui->picker_epoch++;
+    ui->ext_disable_target[0] = '\0';
     ui->active_sheet = sheet;
     if (sheet != MZT_SHEET_NONE) {
         mzt_blur_all_text_inputs(ui);

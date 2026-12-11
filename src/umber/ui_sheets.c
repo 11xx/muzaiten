@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <time.h>
 #include <string.h>
 #include <strings.h>
 
@@ -461,7 +462,8 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             bool secret_signin = (ipc != NULL && ipc->ext_signin.active &&
                                   ipc->ext_signin.can_answer && ipc->ext_signin.prompt_secret);
             bool vault_open = ui->ext_mgr_vault_expanded || secret_signin;
-            bool has_notice = (ui->auth_notice[0] != '\0' || (ipc != NULL && ipc->ext_manager_notice[0] != '\0'));
+            bool has_notice = (ui->ext_disable_target[0] != '\0' || ui->auth_notice[0] != '\0' ||
+                               (ipc != NULL && ipc->ext_manager_notice[0] != '\0'));
 
             /* Progressive-disclosure inline Install bar (opened via Manage -> Install from path or URL...) */
             if (ui->ext_mgr_install_open) {
@@ -474,9 +476,16 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                 gishur_node_idx n_tbar = mzt_push_node(ui->sheet_gctx, &tbar);
 
                 gishur_decl bins_box = gishur_decl_default(gishur_id_make(ID_SH_EXT_INSTALL_BOX), n_tbar);
-                bins_box.width = gishur_size_grow(140.0f, 0.0f); bins_box.height = gishur_size_fixed(26.0f);
+                bins_box.width = gishur_size_grow(96.0f, 0.0f); bins_box.height = gishur_size_fixed(26.0f);
                 mzt_push_node(ui->sheet_gctx, &bins_box);
 
+                const uint32_t browse_ids[] = {ID_SH_EXT_INSTALL_BROWSE, ID_SH_EXT_INSTALL_FOLDER};
+                for (size_t i = 0U; i < sizeof(browse_ids) / sizeof(browse_ids[0]); ++i) {
+                    gishur_decl browse = gishur_decl_default(gishur_id_make(browse_ids[i]), n_tbar);
+                    browse.width = gishur_size_fixed(74.0f);
+                    browse.height = gishur_size_fixed(26.0f);
+                    mzt_push_node(ui->sheet_gctx, &browse);
+                }
                 gishur_decl bins_btn = gishur_decl_default(gishur_id_make(ID_SH_EXT_INSTALL_BTN), n_tbar);
                 bins_btn.width = gishur_size_fixed(68.0f); bins_btn.height = gishur_size_fixed(26.0f);
                 mzt_push_node(ui->sheet_gctx, &bins_btn);
@@ -1016,8 +1025,16 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         if (ui->ext_mgr_install_open) {
             if (mzt_find_box(&sgf, ID_SH_EXT_INSTALL_BOX, &b)) {
                 mzt_emit_text_input(ui, ID_SH_EXT_INSTALL_BOX, &b, &ui->ext_install_input,
-                                    "Enter extension archive path or URL...", STYLE_SMALL, 8.0f, 8.0f, 4.0f, 0U,
+                                    "Extension archive or folder...", STYLE_SMALL, 8.0f, 8.0f, 4.0f, 0U,
                                     &ui->last_ext_install_text_box);
+            }
+            if (mzt_find_box(&sgf, ID_SH_EXT_INSTALL_BROWSE, &b)) {
+                mzt_emit_kv_button(ui, ID_SH_EXT_INSTALL_BROWSE, &b, "Browse...", false, false,
+                                   !popup_blocks_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+            }
+            if (mzt_find_box(&sgf, ID_SH_EXT_INSTALL_FOLDER, &b)) {
+                mzt_emit_kv_button(ui, ID_SH_EXT_INSTALL_FOLDER, &b, "Folder...", false, false,
+                                   !popup_blocks_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
             }
             if (mzt_find_box(&sgf, ID_SH_EXT_INSTALL_BTN, &b)) {
                 mzt_emit_kv_button(ui, ID_SH_EXT_INSTALL_BTN, &b, "Install", true, false,
@@ -1231,8 +1248,10 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
 
                 /* Compute scrollable metadata content height inside info_box */
                 int shown_conns = active_conns + (ui->ext_mgr_show_retired ? retired_conns : 0);
-                float acct_rows_h = (shown_conns > 0 ? (float)shown_conns * 24.0f : 22.0f) + (retired_conns > 0 ? 24.0f : 0.0f);
-                float total_ih = 10.0f + acct_rows_h + 10.0f + 42.0f + (sel->last_error[0] || sel->message[0] ? 28.0f : 0.0f);
+                float acct_rows_h = (shown_conns > 0 ? (float)shown_conns * 42.0f : 22.0f) + (retired_conns > 0 ? 24.0f : 0.0f);
+                float ready_h = (float)sel->readiness_count * 19.0f;
+                float total_ih = 10.0f + acct_rows_h + 10.0f + 42.0f + ready_h +
+                    22.0f + (sel->last_error[0] || sel->message[0] ? 28.0f : 0.0f);
                 double dmax = (double)total_ih - (double)info_box.height;
                 if (dmax < 0.0) dmax = 0.0;
                 ui->ext_mgr_detail_max_scroll = dmax;
@@ -1280,7 +1299,18 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                                                !popup_blocks_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &info_box) &&
                                                mzt_point_in_box(ui->mouse_x, ui->mouse_y, &brm), iclip);
                             ext_mgr_push_clipped(ui, MZT_MGR_HIT_CONN_REMOVE, &brm, &info_box, ui->ext_mgr_selected, ci);
-                            iy += 24.0f;
+                            const char *activity = mzt_arena_printf(ui, "%s active · %s pending · %s unknown",
+                                cn->work_active < 0 ? "?" : mzt_arena_printf(ui, "%d", cn->work_active),
+                                cn->work_pending < 0 ? "?" : mzt_arena_printf(ui, "%d", cn->work_pending),
+                                cn->work_unknown < 0 ? "?" : mzt_arena_printf(ui, "%d", cn->work_unknown));
+                            gishur_box work = {val_x, iy + 20.0f, val_w, 18.0f, gishur_attach_idx_invalid(), 0U};
+                            mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &work, activity, STYLE_CAPTION,
+                                          th->text_secondary, false, false, iclip);
+                            if (ui->hover_deadline_ms > 0.0 && mzt_hover_hit(ui, &work, !popup_blocks_hover &&
+                                mzt_point_in_box(ui->mouse_x, ui->mouse_y, &info_box))) {
+                                ui->hover_text = mzt_arena_printf(ui, "%s\n%s", cdesc, activity);
+                            }
+                            iy += 42.0f;
                         }
                     }
                 }
@@ -1324,6 +1354,33 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                                   STYLE_CAPTION, th->text_secondary, false, false, iclip);
                     iy += 20.0f;
                 }
+
+                for (size_t ri = 0U; ri < sel->readiness_count; ++ri) {
+                    const mzt_ext_readiness *ready = &sel->readiness[ri];
+                    const char *text = mzt_arena_printf(ui, "%s: %s%s%s", ready->capability, ready->state,
+                        ready->reason[0] ? " · " : "", ready->reason);
+                    gishur_box row = {val_x, iy, val_w, 18.0f, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &row, text, STYLE_CAPTION,
+                                  ready->reason[0] ? th->status_warn : th->text_secondary, false, false, iclip);
+                    if (ui->hover_deadline_ms > 0.0 && mzt_hover_hit(ui, &row, !popup_blocks_hover &&
+                        mzt_point_in_box(ui->mouse_x, ui->mouse_y, &info_box))) {
+                        ui->hover_text = ready->connection[0] ? mzt_arena_printf(ui, "%s\nAccount %s", text, ready->connection) : text;
+                    }
+                    iy += 19.0f;
+                }
+                gishur_box outbox_label = {info_box.x + 8.0f, iy, lbl_col_w, 20.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &outbox_label, "Delivery", STYLE_SMALL,
+                              th->text_secondary, false, false, iclip);
+                const char *outbox = mzt_arena_printf(ui, "%d undelivered reports", sel->outbox_backlog);
+                if (sel->oldest_unacked_ms > 0 && sel->outbox_backlog > 0) {
+                    int64_t age_ms = (int64_t)time(NULL) * INT64_C(1000) - sel->oldest_unacked_ms;
+                    int64_t mins = age_ms > 0 ? age_ms / INT64_C(60000) : 0;
+                    outbox = mzt_arena_printf(ui, "%s · oldest %lldm", outbox, (long long)mins);
+                }
+                gishur_box delivery = {val_x, iy, val_w, 20.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &delivery, outbox, STYLE_CAPTION,
+                              sel->outbox_backlog > 0 ? th->status_warn : th->text_secondary, false, false, iclip);
+                iy += 22.0f;
 
                 /* Row 3: Diagnostics (if error or runtime message present) */
                 if (sel->last_error[0] != '\0' || sel->message[0] != '\0') {
@@ -1635,13 +1692,26 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
         bool notice_err = ui->auth_notice[0] != '\0'
             ? ui->auth_notice_is_error
             : (ipc != NULL && ipc->ext_manager_notice_is_error);
-        if (notice_txt[0] != '\0' && mzt_find_box(&sgf, ID_SH_AUTH_NOTICE, &b)) {
-            uint32_t bg = notice_err ? th->err_bg : th->ok_bg;
-            uint32_t bd = notice_err ? th->err_red : th->ok_green;
-            uint32_t fg = notice_err ? th->err_text : th->ok_text;
+        bool confirm_disable = ui->ext_disable_target[0] != '\0';
+        if ((confirm_disable || notice_txt[0] != '\0') && mzt_find_box(&sgf, ID_SH_AUTH_NOTICE, &b)) {
+            uint32_t bg = confirm_disable ? th->surface_content : notice_err ? th->err_bg : th->ok_bg;
+            uint32_t bd = confirm_disable ? th->status_warn : notice_err ? th->err_red : th->ok_green;
+            uint32_t fg = confirm_disable ? th->text_primary : notice_err ? th->err_text : th->ok_text;
             mzt_emit_fill(ui, ID_SH_AUTH_NOTICE, &b, 4.0f, bg, 0U);
             mzt_emit_border(ui, ID_SH_AUTH_NOTICE, &b, 4.0f, 1.0f, bd, 0U);
             gishur_box nb = {b.x + 10.0f, b.y, b.width - 20.0f, b.height, gishur_attach_idx_invalid(), 0U};
+            if (confirm_disable) {
+                nb.width -= 142.0f;
+                ui->ext_disable_confirm_box = (gishur_box){b.x + b.width - 142.0f, b.y, 72.0f, b.height,
+                                                           gishur_attach_idx_invalid(), 0U};
+                ui->ext_disable_cancel_box = (gishur_box){b.x + b.width - 64.0f, b.y, 64.0f, b.height,
+                                                          gishur_attach_idx_invalid(), 0U};
+                mzt_emit_kv_button(ui, ID_SH_AUTH_NOTICE, &ui->ext_disable_confirm_box, "Disable", true, false,
+                    mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ui->ext_disable_confirm_box), 0U);
+                mzt_emit_kv_button(ui, ID_SH_AUTH_NOTICE, &ui->ext_disable_cancel_box, "Cancel", false, false,
+                    mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ui->ext_disable_cancel_box), 0U);
+                notice_txt = "Pending work will pause while the extension is disabled.";
+            }
             mzt_emit_text(ui, ID_SH_AUTH_NOTICE, &nb, notice_txt, STYLE_CAPTION, fg, false, false, 0U);
         }
 

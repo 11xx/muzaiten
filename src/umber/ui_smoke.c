@@ -2688,6 +2688,193 @@ done:
     return ok;
 }
 
+static bool smoke_track_indicator(const umber_frame *frame, uint32_t first, uint32_t last, uint32_t icon) {
+    for (uint32_t i = 0U; i < frame->count; ++i) {
+        const umber_command *cmd = &frame->commands[i];
+        if (cmd->kind == UMBER_IMAGE && cmd->element >= first && cmd->element <= last && cmd->ref == icon) return true;
+    }
+    return false;
+}
+
+static bool smoke_s3d_indicators_pickers_tooltips(mzt_renderer *rnd) {
+    const int width = 1280, height = 800;
+    int pair[2] = {-1, -1};
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    const char *step = "handshake";
+    char wire[8192], push[384];
+    umber_frame frame;
+    if (ui == NULL || ipc == NULL || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0 ||
+        !mzt_ipc_attach_smoke_socket(ipc, pair[0])) goto done;
+    pair[0] = -1;
+    int peer = pair[1];
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    mzt_json *hello = smoke_find_command(wire, "hello");
+    bool interactive = mzt_json_bool(mzt_json_get(mzt_json_get(hello, "args"), "interactive"), false);
+    mzt_json_free(hello);
+    if (!interactive ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"subscribed\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc,
+            "{\"ok\":true,\"queue_index\":0,\"stalled_occurrence_id\":\"stall\",\"stall_message\":\"Buffer starved\","
+            "\"output\":{\"route\":\"waiting\",\"preferred_label\":\"USB DAC\"}}") ||
+        !smoke_peer_send_and_poll(peer, ipc,
+            "{\"ok\":true,\"index\":0,\"total_count\":4,\"tracks\":["
+            "{\"title\":\"Current\",\"path\":\"/tests/current.flac\",\"occurrence_id\":\"stall\"},"
+            "{\"title\":\"Priority\",\"path\":\"/tests/priority.flac\",\"play_next_ordinal\":1},"
+            "{\"title\":\"Missing\",\"path\":\"/tests/missing.flac\",\"missing\":true},"
+            "{\"title\":\"Blocked\",\"path\":\"/tests/radio.flac\",\"is_radio_pick\":true,"
+                "\"route_issue\":{\"kind\":\"sign-in-required\",\"message\":\"Sign in to play\"}}]}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true}")) goto done;
+
+    step = "queue and compact sidebar indicators";
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    ui->layout.show_right_sidebar = true;
+    ui->layout.show_right_queue = true;
+    if (!mzt_ipc_fetch_radio_reasons(ipc)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "radio-reasons"),
+                    "\"ok\":true,\"picks\":[{\"path\":\"/tests/radio.flac\",\"sentence\":\"Matches the seed rhythm\"}]") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_S3D_STALL, "Buffer starved") ||
+        !smoke_frame_has_text(&frame, ID_S3D_OUTPUT, "Waiting for USB DAC") ||
+        !smoke_frame_has_text(&frame, 0, "Current (Buffer starved)") ||
+        !smoke_frame_has_text(&frame, 0, "⊘ Blocked") ||
+        !smoke_track_indicator(&frame, ID_ROW_BASE, ID_ROW_BASE + 63U, MZT_IMG_TRI_RIGHT) ||
+        !smoke_track_indicator(&frame, ID_ROW_BASE, ID_ROW_BASE + 63U, MZT_IMG_CLOSE_X) ||
+        !smoke_track_indicator(&frame, ID_ROW_BASE, ID_ROW_BASE + 63U, MZT_IMG_RADIO)) goto done;
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_track_indicator(&frame, ID_RS_QUEUE_ROW_BASE, ID_RS_QUEUE_ROW_BASE + 3U, MZT_IMG_TRI_RIGHT) ||
+        !smoke_track_indicator(&frame, ID_RS_QUEUE_ROW_BASE, ID_RS_QUEUE_ROW_BASE + 3U, MZT_IMG_CLOSE_X) ||
+        !smoke_track_indicator(&frame, ID_RS_QUEUE_ROW_BASE, ID_RS_QUEUE_ROW_BASE + 3U, MZT_IMG_RADIO)) goto done;
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+
+    step = "radio tooltip and dwell";
+    gishur_box row;
+    if (!mzt_find_box_ui(ui, &ui->last_gframe, ID_ROW_BASE + 48U, &row)) goto done;
+    send_mouse_move_ev(ui, ipc, row.x + 100.0f, row.y + row.height * 0.5f, 0U);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || ui->hover_visible ||
+        ui->hover_deadline_ms <= mzt_now_ms()) goto done;
+    ui->hover_deadline_ms = mzt_now_ms() - 1.0;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_S3D_TOOLTIP, "Matches the seed rhythm") ||
+        !smoke_frame_has_text(&frame, ID_S3D_TOOLTIP, "Sign in to play")) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (ui->hover_visible || ui->hover_deadline_ms != 0.0) goto done;
+
+    step = "clamped output tooltip and click dismissal";
+    gishur_box output = ui->output_warning_box;
+    send_mouse_move_ev(ui, ipc, output.x + output.width - 1.0f, output.y + 8.0f, 0U);
+    ui->hover_deadline_ms = mzt_now_ms() - 1.0;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || !ui->hover_visible ||
+        ui->hover_box.x <= 0.0f || ui->hover_box.y <= 0.0f ||
+        ui->hover_box.x + ui->hover_box.width >= (float)width ||
+        ui->hover_box.y + ui->hover_box.height >= (float)height) goto done;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, output.x + 20.0f, output.y + 8.0f, 1U);
+    if (ui->hover_visible || ui->dlg.active != MZT_DLG_PLAYBACK_PROFILE) goto done;
+    mzt_dialogs_close(ui, NULL);
+    (void)smoke_peer_drain_and_ack(peer, ipc, NULL, 0U);
+
+    step = "DSD prompt countdown and both decisions";
+    for (int i = 0; i < 2; ++i) {
+        int request = 42 + i;
+        snprintf(push, sizeof(push), "{\"type\":\"prompt-opened\",\"domain\":\"prompts\",\"prompt\":{"
+                 "\"kind\":\"dsd-takeover\",\"request_id\":%d,\"device_label\":\"Direct DAC\","
+                 "\"deadline_monotonic_ms\":%lld}}", request, (long long)mzt_now_ms() + 8000LL);
+        if (!smoke_peer_send_and_poll(peer, ipc, push) || !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+            !smoke_frame_has_text(&frame, ID_S3D_DSD, "Take over Direct DAC (8s)")) goto done;
+        gishur_box button = i == 0 ? ui->dsd_accept_box : ui->dsd_decline_box;
+        send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, button.x + 10.0f, button.y + 8.0f, 1U);
+        (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+        mzt_json *cmd = smoke_find_command(wire, "prompt-resolve");
+        const mzt_json *args = mzt_json_get(cmd, "args");
+        bool sent = mzt_json_i64(mzt_json_get(args, "request_id"), 0) == request &&
+                    mzt_json_bool(mzt_json_get(args, "accepted"), i != 0) == (i == 0);
+        mzt_json_free(cmd);
+        snprintf(push, sizeof(push), "{\"type\":\"prompt-closed\",\"domain\":\"prompts\",\"request_id\":%d}", request);
+        if (!sent || !smoke_peer_send_and_poll(peer, ipc, push) || st->dsd_prompt_id != 0ULL) goto done;
+    }
+
+    step = "search read failure and scoped retry";
+    mzt_ui_set_view(ui, MZT_VIEW_SEARCH);
+    (void)p6_text_input_set_text(&ui->search_input, "needle");
+    if (!mzt_ipc_search_v2(ipc, "needle", true, 0, 200)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t query = smoke_command_id(wire, "search-query");
+    if (!smoke_reply(peer, ipc, query, "\"ok\":false,\"error\":\"Reader offline\"") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_S3D_READ_BASE + MZT_READ_SCOPE_SEARCH, "Could not load search results") ||
+        !smoke_click_label(ui, ipc, &frame, "Retry")) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t retry = smoke_command_id(wire, "search-query");
+    if (retry <= query || strstr(wire, "\"query\":\"needle\"") == NULL ||
+        !smoke_reply(peer, ipc, retry, "\"ok\":true,\"index_state\":\"ready\",\"results\":[],\"hidden_matches\":3") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_TOOLBAR_SUMMARY, "3 hidden by exclusions")) goto done;
+
+    step = "semantic runtime reason";
+    mzt_dialogs_open(ui, MZT_DLG_SEMANTIC_SEARCH, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "semantic-search-status"),
+                    "\"ok\":true,\"message\":\"Embedding model is missing\"") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0, "Embedding model is missing")) goto done;
+
+    step = "checkpoint status and callback to destination input";
+    mzt_dialogs_open(ui, MZT_DLG_CHECKPOINT_RESTORE, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "checkpoints-list"),
+        "\"ok\":true,\"recovery_folder\":\"/tests/recovery\",\"recovery_status\":{\"newer\":true,\"cancelled\":true},"
+        "\"checkpoints\":[{\"id\":\"test-checkpoint\",\"label\":\"Retained point\",\"path\":\"/tests/recovery\","
+                            "\"kind\":\"retained\",\"lineage\":{\"installation\":\"fixture-lineage\"}}]") ||
+        !mzt_native_picker_inject(ui, 1, "/tests/restored") || !mzt_native_picker_apply(ui) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0, "Newer work is unprotected") ||
+        !smoke_frame_has_text(&frame, 0, "fixture-lineage") ||
+        !smoke_frame_has_text(&frame, 0, "Destination directory") ||
+        !smoke_click_label(ui, ipc, &frame, "Restore selected")) goto done;
+    (void)smoke_peer_drain_and_ack(peer, ipc, wire, sizeof(wire));
+    if (smoke_command_id(wire, "checkpoint-restore") == 0 || strstr(wire, "\"destination\":\"/tests/restored\"") == NULL) goto done;
+
+    step = "source overlap and stale picker target";
+    if (!mzt_native_picker_inject(ui, 1, "/tests/wrong")) goto done;
+    mzt_dialogs_open(ui, MZT_DLG_SOURCE_DIRS, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (mzt_native_picker_apply(ui) || !smoke_reply(peer, ipc, smoke_command_id(wire, "library-roots-list"),
+        "\"ok\":true,\"roots\":[{\"id\":1,\"path\":\"/music\",\"scan_enabled\":true},"
+        "{\"id\":2,\"path\":\"/music/live\",\"scan_enabled\":true}]") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0, "Covered on rescan")) goto done;
+    mzt_dialogs_close(ui, NULL);
+
+    step = "extension activity and delivery backlog";
+    if (!mzt_ipc_fetch_extensions_list(ipc)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "extensions-status"),
+        "\"ok\":true,\"extensions\":[{\"id\":\"fixture\",\"name\":\"Fixture\",\"enabled\":true,\"outbox_backlog\":4,"
+        "\"connections\":[{\"connection\":\"test\",\"connected\":true,\"account_label\":\"Account\","
+        "\"work\":{\"active\":1,\"pending\":2,\"unknown\":3}}],"
+        "\"readiness\":[{\"capability\":\"catalogue\",\"state\":\"blocked\",\"reason\":\"Reconnect the account\"}]}]")) goto done;
+    mzt_ui_set_sheet(ui, MZT_SHEET_AUTH, NULL);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "1 active · 2 pending · 3 unknown") ||
+        !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "4 undelivered reports") ||
+        !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "Reconnect the account")) goto done;
+    ok = !smoke_frame_has_text(&frame, 0U, "\xE2\x80\x94");
+
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: s3d_indicators_pickers_tooltips_ok failed (%s)\n", step);
+    if (pair[0] >= 0) close(pair[0]);
+    if (pair[1] >= 0) close(pair[1]);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                              int width, int height, const char *layout_roundtrip_path) {
     if (ui == NULL || ipc == NULL || rnd == NULL) return false;
@@ -7823,7 +8010,19 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             snprintf(qsyn->queue_source_name, sizeof(qsyn->queue_source_name), "%s", "Favorites");
             snprintf(qsyn->queue_source_kind, sizeof(qsyn->queue_source_kind), "%s", "playlist");
             qsyn->queue_is_playlist_sourced = true;
+            qsyn->diff_loaded = true;
+            qsyn->queue_live_mirror = false;
+            qsyn->diff_added_count = 0;
+            qsyn->diff_removed_count = 0;
+            qsyn->diff_moved_count = 0;
+            qsyn->diff_ephemeral_count = 0;
             (void)mzt_ui_build_frame(ui, width, height, qsyn, rnd, &uf);
+            bool synced_hidden = !mzt_find_box(&ui->last_gframe, ID_BTN_QUEUE_DIFF, &tmp_b);
+            qsyn->diff_added_count = 3;
+            qsyn->diff_removed_count = 2;
+            qsyn->diff_moved_count = 1;
+            (void)mzt_ui_build_frame(ui, width, height, qsyn, rnd, &uf);
+            bool exact_diff = smoke_frame_has_text(&uf, ID_TOOLBAR_SUMMARY, "+3 -2 ↕1");
             bool pl_has_diff = mzt_find_box(&ui->last_gframe, ID_BTN_QUEUE_DIFF, &tmp_b);
             bool pl_has_mirror = mzt_find_box(&ui->last_gframe, ID_CHK_LIVE_MIRROR, &tmp_b);
 
@@ -7836,7 +8035,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             free(qsyn);
 
             if (saved_has_diff || saved_has_mirror ||
-                !pl_has_diff || !pl_has_mirror ||
+                !synced_hidden || !exact_diff || !pl_has_diff || !pl_has_mirror ||
                 spont_has_diff || spont_has_mirror) {
                 fprintf(stderr, "smoke-layout: pin9 queue banner gating failed "
                         "(saved=%d/%d pl=%d/%d spont=%d/%d)\n",
@@ -8502,6 +8701,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_browse_history(rnd, width, height) || !smoke_live_browse_history(rnd)) return false;
     if (!smoke_drawer_track_identity(rnd, width, height)) return false;
     if (!smoke_s3b_fixes_dialogs_ipc(rnd, width, height)) return false;
+    if (!smoke_s3d_indicators_pickers_tooltips(rnd)) return false;
 
     if (!smoke_s3a_persistence(&ui->paths, ipc, rnd)) return false;
 
@@ -8530,6 +8730,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"history_hydration_and_vault_sync_ok\":true,"
            "\"overlay_containment_ok\":true,\"browse_history_ok\":true,\"drawer_track_identity_ok\":true,"
            "\"s3b_fixes_dialogs_ipc_ok\":true,"
+           "\"s3d_indicators_pickers_tooltips_ok\":true,"
            "\"r4_pins_5_to_9_ok\":true,"
            "\"r4_pins_1_to_4_10_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",

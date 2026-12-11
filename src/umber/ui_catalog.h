@@ -43,7 +43,7 @@ typedef struct mzt_cat_track {
     char ext_artwork_sha256[96];
     char preference[16];
     double duration_sec;
-    int rating; /* 0 = unrated, 10..100 in 10-point half-star steps (90 = 4.5 stars, 100 = 5.0 stars) */
+    int rating; /* -1 = unrated in runtime data, otherwise 0..100 */
 } mzt_cat_track;
 
 typedef struct mzt_cat_facet {
@@ -63,7 +63,7 @@ typedef struct mzt_cat_album {
     char artwork_token[96];
     char edition_badge[32];
     int track_count;
-    int avg_rating; /* 0 = unrated, 10..100 */
+    int avg_rating; /* -1 = unrated in runtime data, otherwise 0..100 */
     bool has_duplicate_title;
 } mzt_cat_album;
 
@@ -620,7 +620,7 @@ static inline void cat_rebuild_ex(mzt_catalog *cat, const mzt_ipc_state *ipc,
                 } else if (sa->average_rating >= 0) {
                     da->avg_rating = sa->average_rating;
                 } else {
-                    da->avg_rating = 0;
+                    da->avg_rating = -1;
                 }
             }
         }
@@ -702,7 +702,7 @@ static inline void cat_rebuild_ex(mzt_catalog *cat, const mzt_ipc_state *ipc,
                 dt->duration_sec = st->duration_sec;
                 int base_r = st->effective_rating >= 0 ? st->effective_rating : 0;
                 dt->rating = (ipc->conn == MZT_CONN_CONNECTED)
-                    ? base_r
+                    ? st->effective_rating
                     : cat_lookup_rating(cat, dt->title, base_r);
                 cat->filtered_indices[cat->filtered_count++] = idx;
             }
@@ -750,7 +750,7 @@ static inline void cat_rebuild_ex(mzt_catalog *cat, const mzt_ipc_state *ipc,
                 }
                 dst->track_number = def_tn;
                 dst->rating = (ipc->conn == MZT_CONN_CONNECTED)
-                    ? (src->effective_rating >= 0 ? src->effective_rating : 0)
+                    ? src->effective_rating
                     : cat_lookup_rating(cat, dst->title, def_r);
             }
         }

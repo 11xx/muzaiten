@@ -675,6 +675,8 @@ enum {
     ID_SH_EXT_INSTALL_BOX,
     ID_SH_EXT_INSTALL_BTN,
     ID_SH_EXT_INSTALL_CANCEL,
+    ID_SH_EXT_INSTALL_BROWSE,
+    ID_SH_EXT_INSTALL_FOLDER,
     ID_SH_EXT_LIST_VP,
     ID_SH_EXT_DETAIL_VP,
     ID_SH_EXT_STORAGE_SEP,
@@ -735,6 +737,15 @@ enum {
     SEARCH_CARD_H = 74,
     FACET_ROW_H = 18,
     RS_QUEUE_ROW_H = 18,
+};
+
+enum {
+    ID_S3D_DSD = 960000,
+    ID_S3D_OUTPUT,
+    ID_S3D_STALL,
+    ID_S3D_CATALOGUE,
+    ID_S3D_TOOLTIP,
+    ID_S3D_READ_BASE = 960040,
 };
 
 typedef enum mzt_menu_action {
@@ -1286,7 +1297,35 @@ struct mzt_ui {
     bool autoplay_enabled;
     int track_preference; /* 0=none, 1=liked, -1=disliked */
     bool queue_synced_banner;
+    bool queue_linked;
     bool queue_live_mirror;
+    bool hide_queue_play_next_badge;
+    bool show_queue_play_next_title;
+    uint64_t diff_queue_rev;
+    uint64_t diff_playlists_rev;
+    uint64_t diff_connection;
+    int diff_play_next_end;
+    int diff_current_index;
+    char diff_source_key[128];
+    uint64_t radio_reason_rev;
+    uint64_t radio_reason_queue_rev;
+    uint64_t radio_reason_connection;
+
+    uint64_t read_dismissed[MZT_READ_SCOPE_COUNT];
+    gishur_box read_retry_boxes[MZT_READ_SCOPE_COUNT];
+    gishur_box read_dismiss_boxes[MZT_READ_SCOPE_COUNT];
+    gishur_box output_warning_box;
+    gishur_box dsd_accept_box;
+    gishur_box dsd_decline_box;
+    uint64_t dsd_drawn_id;
+    int dsd_seconds_drawn;
+
+    double hover_deadline_ms;
+    bool hover_due;
+    bool hover_target;
+    bool hover_visible;
+    const char *hover_text;
+    gishur_box hover_box;
 
     /* Menu bar, anchored context menus, modals & floating popovers */
     int open_menu_idx; /* -1 or 0..9 */
@@ -1548,6 +1587,10 @@ struct mzt_ui {
     bool ext_mgr_vault_expanded;
     bool ext_mgr_manage_open;
     bool ext_mgr_storage_open;
+    char ext_disable_target[96];
+    gishur_box ext_disable_confirm_box;
+    gishur_box ext_disable_cancel_box;
+    uint64_t picker_epoch;
     bool ext_mgr_install_open;
     uint64_t ext_mgr_notice_seen_rev;
     gishur_box ext_mgr_manage_anchor;
@@ -2145,6 +2188,20 @@ bool mzt_ext_mgr_hits_push(mzt_ui *ui, mzt_ext_mgr_hit_kind kind, const gishur_b
 const mzt_ext_mgr_hit *mzt_ext_mgr_hit_at(const mzt_ui *ui, float mx, float my);
 
 /* Modal sheets frame builder (ui_sheets.c) */
+typedef enum mzt_picker_kind {
+    MZT_PICKER_FOLDER,
+    MZT_PICKER_PLAYLIST,
+    MZT_PICKER_EXTENSION_FILE,
+} mzt_picker_kind;
+
+bool mzt_native_picker_open(mzt_ui *ui, SDL_Window *win, int field, mzt_picker_kind kind);
+bool mzt_native_picker_apply(mzt_ui *ui);
+bool mzt_native_picker_inject(mzt_ui *ui, int field, const char *path);
+
+bool mzt_hover_hit(mzt_ui *ui, const gishur_box *box, bool enabled);
+bool mzt_hover_clear(mzt_ui *ui);
+int mzt_dsd_seconds(const mzt_ipc_state *ipc, double now_ms);
+
 void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh, umber_frame *out_frame);
 
 #endif

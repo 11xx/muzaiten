@@ -54,6 +54,8 @@ public:
     static QJsonObject trackToJson(const Track &track, int index = -1, const TrackJsonContext *ctx = nullptr);
 
     void addTrackNavigation(QJsonObject &json, const Track &track) const;
+    void addQueueTrackIndicators(QJsonObject &json, const Track &track, int row,
+                                 int current, int playNextEnd) const;
     void wireSignals();
     void onCoreCatalogueBound();
     void beginShutdown(std::function<void()> done);
@@ -413,6 +415,7 @@ private:
     // Monotonic notice sequence and playback-failure deduplication state.
     quint64 m_nextNoticeId = 0;
     QString m_lastPublishedStallReason;
+    QString m_lastPublishedStalledOccurrence;
     QString m_lastPublishedFailedInstanceId;
     QString m_lastPublishedFailedMessage;
 };

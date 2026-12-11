@@ -11,6 +11,9 @@ typedef enum mzt_ctx_action {
     CTX_COL_TOGGLE,
     CTX_COL_PRIORITY,
     CTX_COL_OPTIONS,
+    CTX_QUEUE_PLAY_NEXT_BADGE,
+    CTX_QUEUE_PLAY_NEXT_TITLE,
+    CTX_QUEUE_LIVE_MIRROR,
     CTX_ART_MODE_SEPARATE,
     CTX_ART_MODE_INLINE,
     CTX_ART_FIT,
@@ -1563,10 +1566,49 @@ static void focus_auth_sheet_input(mzt_ui *ui, int which, SDL_Window *win) {
 
 static void dismiss_ext_installer(mzt_ui *ui, SDL_Window *win) {
     if (ui == NULL) return;
+    ui->picker_epoch++;
     ui->ext_mgr_install_open = false;
     p6_text_input_set_focused(&ui->ext_install_input, false, 0ULL);
     p6_text_input_reset(&ui->ext_install_input);
     mzt_sync_text_input_mode(ui, win);
+}
+
+static void submit_ext_installer(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st, SDL_Window *win) {
+    const char *source = p6_text_input_text(&ui->ext_install_input);
+    SDL_PathInfo info;
+    if (source[0] == '\0') {
+        snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Enter an extension archive path first.");
+        ui->auth_notice_is_error = true;
+        focus_auth_sheet_input(ui, 1, win);
+        return;
+    }
+    if (source[0] == '/' && SDL_GetPathInfo(source, &info) && info.type == SDL_PATHTYPE_DIRECTORY) {
+        (void)mzt_native_picker_open(ui, win, -1, MZT_PICKER_EXTENSION_FILE);
+        snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Choose an extension archive from the folder.");
+        ui->auth_notice_is_error = false;
+        return;
+    }
+    if (st != NULL) ui->ext_mgr_notice_seen_rev = st->ext_manager_notice_rev;
+    if (ipc != NULL && mzt_ipc_ext_install(ipc, source)) {
+        dismiss_ext_installer(ui, win);
+        snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Installing extension...");
+        ui->auth_notice_is_error = false;
+    }
+}
+
+static void request_extension_toggle(mzt_ui *ui, mzt_ipc *ipc, const mzt_ext_info *ext) {
+    if (ipc == NULL || ext == NULL) return;
+    bool has_pending = ext->outbox_backlog > 0;
+    for (int i = 0; i < ext->connection_count && !has_pending; ++i) {
+        has_pending = ext->connections[i].work_pending > 0;
+    }
+    if (ext->enabled && has_pending) {
+        cat_copy(ui->ext_disable_target, sizeof(ui->ext_disable_target), ext->id);
+        snprintf(ui->auth_notice, sizeof(ui->auth_notice), "%s has pending work. Pause delivery by disabling it?", ext->name);
+        ui->auth_notice_is_error = false;
+    } else {
+        (void)mzt_ipc_ext_set_enabled(ipc, ext->id, !ext->enabled, false);
+    }
 }
 
 static void cycle_repeat(mzt_ui *ui, mzt_ipc *ipc, bool reset_off) {
@@ -2059,6 +2101,16 @@ static void open_table_header_ctx_menu(mzt_ui *ui, float mx, float my) {
                                    CTX_COL_PRIORITY, hit_col_kind * 4 + MZT_COL_HIDE_EARLY, NULL);
             mzt_ctx_menu_add_sep(ui);
         }
+    }
+    if (ui->view == MZT_VIEW_QUEUE) {
+        mzt_ctx_menu_add_check(ui, "Play-Next badge in #", !ui->hide_queue_play_next_badge,
+                               CTX_QUEUE_PLAY_NEXT_BADGE, 0, NULL);
+        mzt_ctx_menu_add_check(ui, "Play-Next ordinal in Title", ui->show_queue_play_next_title,
+                               CTX_QUEUE_PLAY_NEXT_TITLE, 0, NULL);
+        if (ui->queue_linked) {
+            mzt_ctx_menu_add_check(ui, "Live Mirror", ui->queue_live_mirror, CTX_QUEUE_LIVE_MIRROR, 0, NULL);
+        }
+        mzt_ctx_menu_add_sep(ui);
     }
     mzt_ctx_menu_add_header(ui, "Visible columns");
     for (int i = 0; i < ctbl->count; ++i) {
@@ -2966,6 +3018,15 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
         }
         return true;
     }
+    case CTX_QUEUE_PLAY_NEXT_BADGE:
+        ui->hide_queue_play_next_badge = !ui->hide_queue_play_next_badge;
+        return true;
+    case CTX_QUEUE_PLAY_NEXT_TITLE:
+        ui->show_queue_play_next_title = !ui->show_queue_play_next_title;
+        return true;
+    case CTX_QUEUE_LIVE_MIRROR:
+        if (ui->queue_linked) (void)mzt_ipc_set_live_mirror(ipc, !ui->queue_live_mirror);
+        return true;
     case CTX_COL_OPTIONS:
         mzt_dialogs_open(ui, MZT_DLG_COLUMN_OPTIONS, ipc, win);
         return true;
@@ -5216,7 +5277,7 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
                         mzt_smooth_cancel(&ui->ext_mgr_detail_smooth);
                         break;
                     case 2: /* Enable / Disable */
-                        if (ipc != NULL) (void)mzt_ipc_ext_set_enabled(ipc, ext->id, !ext->enabled, false);
+                        request_extension_toggle(ui, ipc, ext);
                         break;
                     case 3: /* Check for updates */
                         if (ipc != NULL) (void)mzt_ipc_ext_check_updates(ipc, ext->id);
@@ -5287,6 +5348,26 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
             mzt_ui_set_sheet(ui, MZT_SHEET_NONE, win); return true;
         }
 
+        if (ui->ext_disable_target[0] != '\0') {
+            bool confirm = mzt_point_in_box(mx, my, &ui->ext_disable_confirm_box);
+            if (confirm || mzt_point_in_box(mx, my, &ui->ext_disable_cancel_box)) {
+                if (confirm) (void)mzt_ipc_ext_set_enabled(ipc, ui->ext_disable_target, false, true);
+                ui->ext_disable_target[0] = '\0';
+                ui->auth_notice[0] = '\0';
+                return true;
+            }
+        }
+        if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_EXT_INSTALL_BROWSE, &b) &&
+            mzt_point_in_box(mx, my, &b)) {
+            (void)mzt_native_picker_open(ui, win, -1, MZT_PICKER_EXTENSION_FILE);
+            return true;
+        }
+        if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_EXT_INSTALL_FOLDER, &b) &&
+            mzt_point_in_box(mx, my, &b)) {
+            (void)mzt_native_picker_open(ui, win, -1, MZT_PICKER_FOLDER);
+            return true;
+        }
+
         /* Progressive-disclosure inline Install bar + Online release checks */
         if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_EXT_ONLINE_CHK, &b) && mzt_point_in_box(mx, my, &b)) {
             bool next_on = !(st != NULL && st->ext_online_checks);
@@ -5310,18 +5391,7 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
             return true;
         }
         if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_EXT_INSTALL_BTN, &b) && mzt_point_in_box(mx, my, &b)) {
-            const char *src = p6_text_input_text(&ui->ext_install_input);
-            if (src[0] == '\0') {
-                snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Enter an extension archive path or URL first.");
-                ui->auth_notice_is_error = true;
-                focus_auth_sheet_input(ui, 1, win);
-            } else {
-                if (st != NULL) ui->ext_mgr_notice_seen_rev = st->ext_manager_notice_rev;
-                if (ipc != NULL) (void)mzt_ipc_ext_install(ipc, src);
-                dismiss_ext_installer(ui, win);
-                snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Installing extension...");
-                ui->auth_notice_is_error = false;
-            }
+            submit_ext_installer(ui, ipc, st, win);
             return true;
         }
         if (mzt_find_box(&ui->last_sheet_gframe, ID_SH_EXT_INSTALL_CANCEL, &b) && mzt_point_in_box(mx, my, &b)) {
@@ -5427,9 +5497,7 @@ static bool handle_sheet_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *i
                 mzt_smooth_cancel(&ui->ext_mgr_detail_smooth);
                 return true;
             case MZT_MGR_HIT_EXT_TOGGLE:
-                if (ipc != NULL && ext != NULL) {
-                    (void)mzt_ipc_ext_set_enabled(ipc, ext->id, !ext->enabled, false);
-                }
+                request_extension_toggle(ui, ipc, ext);
                 return true;
             case MZT_MGR_HIT_EXT_AUTO_UPD:
                 if (ipc != NULL && ext != NULL) {
@@ -6884,8 +6952,18 @@ static bool release_scrollbar_drags(mzt_ui *ui) {
     return handled;
 }
 
+bool mzt_hover_clear(mzt_ui *ui) {
+    bool redraw = ui->hover_visible;
+    ui->hover_deadline_ms = 0.0;
+    ui->hover_visible = false;
+    ui->hover_target = false;
+    ui->hover_text = NULL;
+    return redraw;
+}
+
 void mzt_ui_cancel_interaction(mzt_ui *ui, SDL_Window *win) {
     if (ui == NULL) return;
+    (void)mzt_hover_clear(ui);
     (void)release_text_drags(ui);
     (void)release_scrollbar_drags(ui);
     mzt_ui_cancel_modal_sb_drags(ui);
@@ -7670,6 +7748,33 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             }
             if (ui->history_view.inline_row >= 0 && !mzt_point_in_box(mx, my, &ui->history_view.inline_box)) {
                 mzt_ui_commit_scrob_inline(ui, ipc, win);
+            }
+        }
+
+        if (mzt_point_in_box(mx, my, &ui->output_warning_box) && ui->output_warning_box.width > 0.0f) {
+            mzt_dialogs_open(ui, MZT_DLG_PLAYBACK_PROFILE, ipc, win);
+            return true;
+        }
+        if (ui->dsd_drawn_id != 0ULL && st != NULL && mzt_dsd_seconds(st, mzt_now_ms()) > 0) {
+            bool take = mzt_point_in_box(mx, my, &ui->dsd_accept_box);
+            if (take || mzt_point_in_box(mx, my, &ui->dsd_decline_box)) {
+                (void)mzt_ipc_resolve_dsd_prompt(ipc, ui->dsd_drawn_id, take);
+                return true;
+            }
+        }
+        if (st != NULL) {
+            for (unsigned i = 1U; i < MZT_READ_SCOPE_COUNT; ++i) {
+                if (ui->read_retry_boxes[i].width <= 0.0f) continue;
+                if (mzt_point_in_box(mx, my, &ui->read_retry_boxes[i])) {
+                    if (mzt_ipc_retry_read(ipc, (mzt_read_scope)i)) {
+                        ui->read_dismissed[i] = st->read_failures[i].failed_request;
+                    }
+                    return true;
+                }
+                if (mzt_point_in_box(mx, my, &ui->read_dismiss_boxes[i])) {
+                    ui->read_dismissed[i] = st->read_failures[i].failed_request;
+                    return true;
+                }
             }
         }
 
@@ -8926,14 +9031,7 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             if (ui->ext_mgr_manage_open || ui->ext_mgr_storage_open) return true;
             if (ui->ext_mgr_install_open && ui->ext_install_input.focused) {
                 if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
-                    const char *src = p6_text_input_text(&ui->ext_install_input);
-                    if (src[0] != '\0') {
-                        if (st != NULL) ui->ext_mgr_notice_seen_rev = st->ext_manager_notice_rev;
-                        (void)mzt_ipc_ext_install(ipc, src);
-                        dismiss_ext_installer(ui, win);
-                        snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Installing extension...");
-                        ui->auth_notice_is_error = false;
-                    }
+                    submit_ext_installer(ui, ipc, st, win);
                     return true;
                 }
                 if (key != SDLK_TAB) {
@@ -9504,6 +9602,26 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
 
 bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || ev == NULL || ipc == NULL) return false;
+    bool hover_redraw = false;
+    switch (ev->type) {
+    case SDL_EVENT_MOUSE_MOTION:
+        if (ev->motion.x != ui->mouse_x || ev->motion.y != ui->mouse_y) {
+            hover_redraw = mzt_hover_clear(ui);
+            if (ev->motion.state == 0U) {
+                ui->hover_deadline_ms = mzt_now_ms() + 450.0;
+                hover_redraw = true;
+            }
+        }
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_WHEEL:
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        hover_redraw = mzt_hover_clear(ui);
+        break;
+    default: break;
+    }
     uint64_t overlay = mzt_sync_overlays(ui, win);
     if (ev->type == SDL_EVENT_MOUSE_MOTION && (ev->motion.state & ui->overlay_pressed) != 0U &&
         !mzt_has_any_overlay(ui)) {
@@ -9525,5 +9643,5 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
     mzt_overlay_remember_focus(ui);
     bool handled = handle_event(ui, ev, ipc, win, overlay);
     uint64_t after = mzt_sync_overlays(ui, win);
-    return handled || overlay != after;
+    return handled || hover_redraw || overlay != after;
 }

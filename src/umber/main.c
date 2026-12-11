@@ -4,7 +4,7 @@
 #include "renderer.h"
 #include "studio_bridge.h"
 #include "tray.h"
-#include "ui.h"
+#include "ui_internal.h"
 
 #include <SDL3/SDL.h>
 #include <umber-shell/host.h>
@@ -16,6 +16,7 @@
 #include <limits.h>
 #include <math.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -52,6 +53,121 @@ static void handle_renderer_wake(void *user_data, uint32_t flags, uint64_t geome
     if (!SDL_PushEvent(&ev)) {
         atomic_store_explicit(&ctx->queued, false, memory_order_release);
     }
+}
+
+typedef struct mzt_picker_target {
+    uint64_t epoch;
+    mzt_dialog_id dialog;
+    int field;
+} mzt_picker_target;
+
+static struct {
+    pthread_mutex_t lock;
+    _Atomic bool ready;
+    Uint32 event;
+    bool in_flight;
+    bool failed;
+    mzt_picker_target target;
+    char path[PATH_MAX];
+    char initial[PATH_MAX];
+} picker = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static void SDLCALL native_picker_callback(void *data, const char *const *files, int filter) {
+    (void)data;
+    (void)filter;
+    pthread_mutex_lock(&picker.lock);
+    picker.in_flight = false;
+    if (picker.event != 0U && picker.event != (Uint32)-1 &&
+        (files == NULL || files[0] != NULL)) {
+        picker.failed = files == NULL || strlen(files[0]) >= sizeof(picker.path);
+        snprintf(picker.path, sizeof(picker.path), "%s", picker.failed ? "" : files[0]);
+        atomic_store_explicit(&picker.ready, true, memory_order_release);
+        SDL_Event wake = {.type = picker.event};
+        (void)SDL_PushEvent(&wake);
+    }
+    pthread_mutex_unlock(&picker.lock);
+}
+
+static p6_text_input *picker_input(mzt_ui *ui, const mzt_picker_target *target) {
+    if (target->epoch != ui->picker_epoch || ui->dlg.active != target->dialog) return NULL;
+    if (target->field == -1) {
+        return ui->active_sheet == MZT_SHEET_AUTH && ui->ext_mgr_install_open
+            ? &ui->ext_install_input : NULL;
+    }
+    if (target->field < 0 || target->field >= 3 ||
+        (target->dialog == MZT_DLG_SOURCE_DIRS && !ui->dlg.src_add_open) ||
+        (target->dialog == MZT_DLG_LINK_ROOTS && !ui->dlg.link_add_open)) return NULL;
+    return &ui->dlg.inputs[target->field];
+}
+
+bool mzt_native_picker_open(mzt_ui *ui, SDL_Window *win, int field, mzt_picker_kind kind) {
+    if (ui == NULL || win == NULL) return false;
+    mzt_picker_target target = {.epoch = ui->picker_epoch, .dialog = ui->dlg.active, .field = field};
+    p6_text_input *input = picker_input(ui, &target);
+    if (input == NULL) return false;
+
+    pthread_mutex_lock(&picker.lock);
+    if (picker.event == 0U || picker.event == (Uint32)-1 || picker.in_flight ||
+        atomic_load_explicit(&picker.ready, memory_order_relaxed)) {
+        pthread_mutex_unlock(&picker.lock);
+        return false;
+    }
+    picker.target = target;
+    const char *current = p6_text_input_text(input);
+    snprintf(picker.initial, sizeof(picker.initial), "%s", current[0] == '/' ? current : "");
+    const char *initial = picker.initial[0] != '\0' ? picker.initial : NULL;
+    picker.in_flight = true;
+    pthread_mutex_unlock(&picker.lock);
+
+    static const SDL_DialogFileFilter playlists[] = {
+        {"Playlist files", "m3u;m3u8;pls;csv;txt;jsonl;xspf"},
+    };
+    if (kind == MZT_PICKER_FOLDER) {
+        SDL_ShowOpenFolderDialog(native_picker_callback, NULL, win, initial, false);
+    } else {
+        SDL_ShowOpenFileDialog(native_picker_callback, NULL, win,
+                               kind == MZT_PICKER_PLAYLIST ? playlists : NULL,
+                               kind == MZT_PICKER_PLAYLIST ? 1 : 0, initial, false);
+    }
+    return true;
+}
+
+bool mzt_native_picker_apply(mzt_ui *ui) {
+    if (!atomic_load_explicit(&picker.ready, memory_order_acquire)) return false;
+    pthread_mutex_lock(&picker.lock);
+    p6_text_input *input = picker_input(ui, &picker.target);
+    bool handled = input != NULL;
+    if (handled && (picker.failed || !p6_text_input_set_text(input, picker.path))) {
+        if (picker.target.field < 0) {
+            snprintf(ui->auth_notice, sizeof(ui->auth_notice), "Could not select a path. Enter it here.");
+        } else {
+            snprintf(ui->dlg.notice, sizeof(ui->dlg.notice), "Could not select a path. Enter it here.");
+            ui->dlg.notice_is_error = true;
+        }
+    }
+    atomic_store_explicit(&picker.ready, false, memory_order_release);
+    pthread_mutex_unlock(&picker.lock);
+    return handled;
+}
+
+bool mzt_native_picker_inject(mzt_ui *ui, int field, const char *path) {
+    /* Exercise the callback and main-thread handoff without opening a portal. */
+    if (ui == NULL || path == NULL) return false;
+    pthread_mutex_lock(&picker.lock);
+    if (picker.event != 0U || picker.in_flight) {
+        pthread_mutex_unlock(&picker.lock);
+        return false;
+    }
+    picker.target = (mzt_picker_target){.epoch = ui->picker_epoch, .dialog = ui->dlg.active, .field = field};
+    picker.event = SDL_EVENT_USER;
+    pthread_mutex_unlock(&picker.lock);
+
+    const char *files[] = {path, NULL};
+    native_picker_callback(NULL, files, -1);
+    pthread_mutex_lock(&picker.lock);
+    picker.event = 0U;
+    pthread_mutex_unlock(&picker.lock);
+    return true;
 }
 
 static void map_main_window_pointer_event(SDL_Event *ev, SDL_WindowID main_win_id,
@@ -1398,6 +1514,9 @@ int main(int argc, char **argv) {
     bool window_visible = true;
     bool prev_drawable = mzt_renderer_is_drawable(rnd);
     bool stop_runtime_on_quit = false;
+    if (!opts.demo_fixture && !offscreen_only && !headless_video_driver(SDL_GetCurrentVideoDriver())) {
+        picker.event = SDL_RegisterEvents(1);
+    }
     bool dirty = true;
     uint64_t last_state_ver = UINT64_MAX;
     bool vk_kicked = mzt_renderer_is_vulkan_active(rnd);
@@ -1706,6 +1825,7 @@ int main(int argc, char **argv) {
         }
         if (!running) break;
 
+        if (mzt_native_picker_apply(ui)) dirty = true;
         if (persist_session) mzt_ui_update_session(ui, &window_state, mzt_now_ms(), false);
 
         ush_geometry_snapshot snap;
@@ -1753,6 +1873,10 @@ int main(int argc, char **argv) {
         }
 
         double now = mzt_now_ms();
+        bool hover_waiting = ui->hover_deadline_ms > 0.0 && !ui->hover_visible;
+        if (hover_waiting && now >= ui->hover_deadline_ms) dirty = true;
+        int dsd_seconds = mzt_dsd_seconds(st, now);
+        if (dsd_seconds != ui->dsd_seconds_drawn) dirty = true;
         mzt_ui_sync_live_ipc(ui, ipc, now);
         if (mzt_ui_tick(ui, now)) {
             dirty = true;
@@ -1903,6 +2027,15 @@ int main(int argc, char **argv) {
                     if (cw < idle_wait_ms) idle_wait_ms = cw;
                 }
             }
+            if (hover_waiting) {
+                int until_hover = (int)fmin(250.0, fmax(1.0, ceil(ui->hover_deadline_ms - now)));
+                if (until_hover < idle_wait_ms) idle_wait_ms = until_hover;
+            }
+            if (dsd_seconds > 0) {
+                double next_second = (double)st->dsd_deadline_ms - (double)(dsd_seconds - 1) * 1000.0;
+                int until_second = (int)fmin(250.0, fmax(1.0, ceil(next_second - now)));
+                if (until_second < idle_wait_ms) idle_wait_ms = until_second;
+            }
             have_waited_event = ush_event_wait_coalesced(&waited_event, idle_wait_ms);
         }
     }
@@ -1935,6 +2068,9 @@ int main(int argc, char **argv) {
             fflush(stderr);
         }
     }
+    pthread_mutex_lock(&picker.lock);
+    picker.event = 0U;
+    pthread_mutex_unlock(&picker.lock);
     if (persist_session) {
         capture_window_state(win, &window_state);
         mzt_ui_update_session(ui, &window_state, mzt_now_ms(), true);

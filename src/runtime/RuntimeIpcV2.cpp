@@ -1829,6 +1829,41 @@ QJsonObject RuntimeIpcV2::serializeTrack(const Track &track, int index) const
     return trackToJson(track, index, &ctx);
 }
 
+void RuntimeIpcV2::addQueueTrackIndicators(QJsonObject &json, const Track &track, int row,
+                                             int current, int playNextEnd) const
+{
+    const bool service = track.hasServiceSource() || isExtensionMedia(track.path);
+    json.insert(QStringLiteral("missing"), track.missing && !service);
+    json.insert(QStringLiteral("play_next_ordinal"),
+                current >= -1 && row > current && row < playNextEnd ? row - current : 0);
+
+    QJsonValue issue(QJsonValue::Null);
+    if (service) {
+        const auto routing = m_core.serviceRouting();
+        const auto route = routing->routeTrack(track);
+        const QString wait = routing->playbackWaitReason(track, route);
+        QString kind;
+        switch (route.status) {
+        case ServiceRouteResult::Status::Routed:
+            if (!wait.isEmpty()) kind = QStringLiteral("waiting");
+            break;
+        case ServiceRouteResult::Status::Ambiguous: kind = QStringLiteral("ambiguous"); break;
+        case ServiceRouteResult::Status::ExtensionDisabled: kind = QStringLiteral("extension-disabled"); break;
+        case ServiceRouteResult::Status::ConnectionsLoading: kind = QStringLiteral("connections-loading"); break;
+        case ServiceRouteResult::Status::AccountNotSignedIn: kind = QStringLiteral("sign-in-required"); break;
+        case ServiceRouteResult::Status::ChooseAccount: kind = QStringLiteral("choose-account"); break;
+        case ServiceRouteResult::Status::NoProvider: kind = QStringLiteral("no-provider"); break;
+        }
+        if (!kind.isEmpty()) {
+            const QString message = !wait.isEmpty() ? wait
+                : !route.message.isEmpty() ? route.message : QStringLiteral("Playback route unavailable");
+            issue = QJsonObject{{QStringLiteral("kind"), kind},
+                               {QStringLiteral("message"), muzaiten::SecretRedactor::global().redactString(message)}};
+        }
+    }
+    json.insert(QStringLiteral("route_issue"), issue);
+}
+
 void RuntimeIpcV2::wireSignals()
 {
     if (m_signalsWired) return;
@@ -2026,17 +2061,57 @@ void RuntimeIpcV2::wireSignals()
                 });
         connect(m_core.m_player, &PlayerCore::playbackStallChanged, this,
                 [this, publishPlaybackError] {
-                    if (m_core.m_player == nullptr) return;
-                    const QString reason = m_core.m_player->playbackStallReason().trimmed();
-                    if (reason.isEmpty()) {
-                        m_lastPublishedStallReason.clear();
-                        return;
-                    }
-                    if (reason == m_lastPublishedStallReason) return;
+                    const QString reason = muzaiten::SecretRedactor::global().redactString(
+                        m_core.m_player->playbackStallReason().trimmed());
+                    const QString occurrence = reason.isEmpty() ? QString{} : m_core.m_player->currentOccurrenceId();
+                    if (reason == m_lastPublishedStallReason && occurrence == m_lastPublishedStalledOccurrence) return;
                     m_lastPublishedStallReason = reason;
-                    publishPlaybackError(m_core.m_player->playInstanceId(), QStringLiteral("stalled"),
-                                         QStringLiteral("playback_stalled"), reason);
+                    m_lastPublishedStalledOccurrence = occurrence;
+                    publishDomainEvent(QStringLiteral("playback"), {QStringLiteral("stall")}, {
+                        {QStringLiteral("event"), QStringLiteral("playback_stall_changed")},
+                        {QStringLiteral("stalled_occurrence_id"), occurrence},
+                        {QStringLiteral("stall_message"), reason},
+                    });
+                    if (!reason.isEmpty()) {
+                        publishPlaybackError(m_core.m_player->playInstanceId(), QStringLiteral("stalled"),
+                                             QStringLiteral("playback_stalled"), reason);
+                    }
                 });
+        const auto publishSkippedTrack = [this](const Track &track, const QString &reason, const QString &code) {
+            const QString redacted = muzaiten::SecretRedactor::global().redactString(reason).trimmed();
+            publishDomainEvent(QStringLiteral("notices"), {QStringLiteral("notice")}, {
+                {QStringLiteral("event"), QStringLiteral("track_skipped")},
+                {QStringLiteral("notice_id"), static_cast<qint64>(++m_nextNoticeId)},
+                {QStringLiteral("occurrence_id"), track.queueOccurrenceId},
+                {QStringLiteral("severity"), QStringLiteral("warning")},
+                {QStringLiteral("code"), code},
+                {QStringLiteral("message"), redacted.isEmpty() ? QStringLiteral("Track skipped")
+                    : QStringLiteral("Track skipped: %1").arg(redacted)},
+                {QStringLiteral("timeout_ms"), 7500},
+            });
+        };
+        connect(m_core.m_player, &PlayerCore::trackStartSkipped, this, publishSkippedTrack);
+        connect(m_core.m_player, &PlayerCore::trackUnresolvable, this, [publishSkippedTrack](const Track &track) {
+            publishSkippedTrack(track, QStringLiteral("Track path could not be resolved"), QStringLiteral("unresolvable"));
+        });
+        connect(m_core.m_player, &PlayerCore::queueTracksChanged, this, [this] {
+            if (!m_core.m_inIpcCommand)
+                publishDomainEvent(QStringLiteral("queue"), {QStringLiteral("queue_tracks")});
+        });
+        connect(m_core.m_player, &PlayerCore::playNextRangeChanged, this, [this] {
+            if (!m_core.m_inIpcCommand) {
+                ++m_core.m_ipcEffectWatermark;
+                m_core.publishIpcCoveringDelta(QStringLiteral("queue"), {QStringLiteral("play_next_insert_index")});
+            }
+        });
+    }
+    if (m_core.m_playback != nullptr) {
+        connect(m_core.m_playback, &PlaybackBackend::outputStatusChanged, this, [this] {
+            if (!m_core.m_inIpcCommand) {
+                ++m_core.m_ipcEffectWatermark;
+                m_core.publishIpcCoveringDelta(QStringLiteral("playback"), {QStringLiteral("output")});
+            }
+        });
     }
     connect(&m_core, &AppCore::notice, this, [this](QString message, int timeoutMs) {
         const QString redacted = muzaiten::SecretRedactor::global().redactString(std::move(message)).trimmed();
@@ -2266,6 +2341,7 @@ Search::SearchWorker *RuntimeIpcV2::ensureSearchWorker()
         flushPendingSearchRequests();
         publishDomainEvent(QStringLiteral("search"), {QStringLiteral("index_error")}, {
             {QStringLiteral("index_state"), searchIndexStateName()},
+            {QStringLiteral("last_error"), err},
             {QStringLiteral("indexed_tracks"), m_indexedTracks},
         });
     });
@@ -7840,16 +7916,22 @@ QJsonObject RuntimeIpcV2::handleQueueSnapshotTracks(const QJsonObject &args)
         m_core.hydrateExtensionTracks(tracks);
     }
 
+    const int current = normalized.value(QStringLiteral("current_index")).toInt(-1);
+    const int playNextEnd = std::clamp(found.value(QStringLiteral("playNextInsertIndex")).toInt(-1), -1, total);
     QJsonArray tracksOut;
     for (int i = 0; i < static_cast<int>(tracks.size()); ++i) {
-        tracksOut.append(serializeTrack(tracks.at(i), start + i));
+        const auto &track = tracks.at(i);
+        auto json = serializeTrack(track, start + i);
+        addQueueTrackIndicators(json, track, start + i, current, playNextEnd);
+        tracksOut.append(std::move(json));
     }
     return {
         {QStringLiteral("key"), normalized.value(QStringLiteral("key")).toString()},
         {QStringLiteral("name"), normalized.value(QStringLiteral("name")).toString()},
         {QStringLiteral("kind"), normalized.value(QStringLiteral("kind")).toString()},
         {QStringLiteral("saved_at"), normalized.value(QStringLiteral("saved_at"))},
-        {QStringLiteral("current_index"), normalized.value(QStringLiteral("current_index"))},
+        {QStringLiteral("current_index"), current},
+        {QStringLiteral("play_next_insert_index"), playNextEnd},
         {QStringLiteral("total_count"), total},
         {QStringLiteral("offset"), start},
         {QStringLiteral("limit"), limit},
@@ -12246,6 +12328,9 @@ void RuntimeIpcV2::replyWithCheckpointsList(const QString &folderOverride, IpcSe
             {QStringLiteral("checkpoints"), QJsonArray{}},
         };
         if (!recoveryStatus.isEmpty()) out.insert(QStringLiteral("recovery_status"), recoveryStatus);
+        if (!folder.isEmpty()) {
+            out.insert(QStringLiteral("message"), QStringLiteral("Recovery folder is unavailable or is not a directory."));
+        }
         reply(out);
         return;
     }
