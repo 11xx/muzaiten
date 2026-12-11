@@ -8130,19 +8130,27 @@ QJsonObject RuntimeIpcV2::handleHistoryList(const QJsonObject &args)
     const int offset = parseClampedInt(args, QStringLiteral("offset"), 0, 0, kMaxCollectionLimit);
     const int limit = parseClampedInt(args, QStringLiteral("limit"), kDefaultHistoryLimit, 0, kMaxCollectionLimit);
     const QString filter = args.value(QStringLiteral("filter")).toString().trimmed();
-    const QString destId = args.value(QStringLiteral("destination_id")).toString().trimmed();
+    QStringList destinationIds;
+    for (const auto &value : args.value(QStringLiteral("destination_ids")).toArray()) {
+        const QString id = value.toString().trimmed();
+        if (!id.isEmpty()) destinationIds.push_back(id);
+    }
+    if (destinationIds.isEmpty()) {
+        const QString id = args.value(QStringLiteral("destination_id")).toString().trimmed();
+        if (!id.isEmpty()) destinationIds.push_back(id);
+    }
 
     struct HistoryResult {
         int totalListens = 0;
         QList<ListenHistoryStore::HistoryRow> rows;
     };
 
-    const bool hasFilter = !filter.isEmpty() || !destId.isEmpty();
+    const bool hasFilter = !filter.isEmpty() || !destinationIds.isEmpty();
 
     auto *ctx = new QObject(this);
     ensureLibraryReader()->read(
         ctx, 1,
-        [filter, destId, offset, limit, hasFilter](LibraryReader::Stores &stores) -> HistoryResult {
+        [filter, destinationIds, offset, limit, hasFilter](LibraryReader::Stores &stores) -> HistoryResult {
             HistoryResult out;
             out.totalListens = stores.totalListens();
             if (out.totalListens <= 0) {
@@ -8158,7 +8166,11 @@ QJsonObject RuntimeIpcV2::handleHistoryList(const QJsonObject &args)
             const QList<ListenHistoryStore::HistoryRow> all = stores.historyRows(0, 0);
             QList<ListenHistoryStore::HistoryRow> filtered;
             for (const auto &row : all) {
-                if (!destId.isEmpty() && !row.owedTo(destId)) continue;
+                if (!destinationIds.isEmpty()
+                    && std::none_of(destinationIds.cbegin(), destinationIds.cend(),
+                                    [&row](const QString &id) { return row.owedTo(id); })) {
+                    continue;
+                }
                 if (!filter.isEmpty()
                     && !row.track.title.contains(filter, Qt::CaseInsensitive)
                     && !row.track.artistName.contains(filter, Qt::CaseInsensitive)

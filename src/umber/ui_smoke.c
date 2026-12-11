@@ -757,6 +757,261 @@ static bool validate_frame_geometry(const mzt_ui *ui, const gishur_frame *f,
     return true;
 }
 
+static mzt_json *smoke_find_command(const char *wire, const char *command) {
+    for (const char *line = wire; *line != '\0';) {
+        const char *end = strchr(line, '\n');
+        if (end == NULL) break;
+        mzt_json *msg = mzt_json_parse(line, (size_t)(end - line));
+        if (strcmp(mzt_json_str(mzt_json_get(msg, "command"), ""), command) == 0) return msg;
+        mzt_json_free(msg);
+        line = end + 1;
+    }
+    return NULL;
+}
+
+static uint64_t smoke_command_id(const char *wire, const char *command) {
+    mzt_json *msg = smoke_find_command(wire, command);
+    uint64_t id = mzt_json_u64(mzt_json_get(msg, "request_id"), 0);
+    mzt_json_free(msg);
+    return id;
+}
+
+static bool smoke_reply(int peer, mzt_ipc *ipc, uint64_t id, const char *fields) {
+    char reply[8192];
+    int len = snprintf(reply, sizeof(reply), "{\"request_id\":%llu,%s}",
+                       (unsigned long long)id, fields);
+    return id > 0U && len > 0 && (size_t)len < sizeof(reply) && smoke_peer_send_and_poll(peer, ipc, reply);
+}
+
+static bool smoke_click_history(mzt_ui *ui, mzt_ipc *ipc, mzt_hist_hit_kind kind, int row) {
+    for (int i = 0; i < ui->hist_hit_count; ++i) {
+        const mzt_hist_hit *hit = &ui->hist_hits[i];
+        if (hit->kind != kind || (row >= 0 && hit->index != row)) continue;
+        send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, hit->rect.x + hit->rect.width * 0.5f,
+                          hit->rect.y + hit->rect.height * 0.5f, 1);
+        return true;
+    }
+    return false;
+}
+
+static uint64_t smoke_history_query(const char *wire, int offset, const char *first, const char *second) {
+    mzt_json *msg = smoke_find_command(wire, "history-list");
+    const mzt_json *args = mzt_json_get(msg, "args");
+    const mzt_json *dests = mzt_json_get(args, "destination_ids");
+    bool match = mzt_json_i64(mzt_json_get(args, "offset"), -1) == offset &&
+                 mzt_json_i64(mzt_json_get(args, "limit"), -1) == 200;
+    if (second != NULL) {
+        match = match && mzt_json_len(dests) == 2U &&
+            strcmp(mzt_json_str(mzt_json_at(dests, 0), ""), first) == 0 &&
+            strcmp(mzt_json_str(mzt_json_at(dests, 1), ""), second) == 0;
+    } else {
+        match = match && dests == NULL &&
+            strcmp(mzt_json_str(mzt_json_get(args, "destination_id"), ""), first) == 0;
+    }
+    uint64_t id = match ? mzt_json_u64(mzt_json_get(msg, "request_id"), 0) : 0;
+    mzt_json_free(msg);
+    return id;
+}
+
+static bool smoke_history_hydration(mzt_renderer *rnd, int width, int height) {
+    static const char empty[] = "\"ok\":true,\"offset\":0,\"total_listens\":0,\"rows\":[]";
+    static const char rows[] = "\"ok\":true,\"offset\":0,\"has_more\":true,\"total_listens\":43,\"rows\":["
+        "{\"id\":501,\"track\":{\"title\":\"Socket Listen A\",\"path\":\"/history/a.flac\"}},"
+        "{\"id\":0,\"track\":{\"title\":\"Missing ID\",\"path\":\"/history/missing.flac\"}},"
+        "{\"id\":905,\"track\":{\"title\":\"Socket Listen B\",\"path\":\"/history/b.flac\"}}]";
+    static const char stats[] = "\"ok\":true,\"total_listens\":123";
+    static const char destinations[] = "\"ok\":true,\"destinations\":["
+        "{\"id\":\"alpha\",\"name\":\"Alpha\",\"enabled\":true},"
+        "{\"id\":\"beta\",\"name\":\"Beta\",\"enabled\":true}]";
+    int fds[2] = {-1, -1};
+    mzt_ipc *ipc = mzt_ipc_create();
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    const char *step = "socket handshake";
+    bool ok = false;
+    char wire[8192], library[8192];
+    umber_frame frame;
+    if (ui == NULL || ipc == NULL || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) != 0) goto done;
+    if (!mzt_ipc_attach_smoke_socket(ipc, fds[0])) goto done;
+    fds[0] = -1;
+    int peer = fds[1];
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    if (!smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"subscribed\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"tracks\":[]}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true}")) goto done;
+
+    step = "scrollable Library baseline";
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    mzt_ui_set_demo_mode(ui, true);
+    if (!mzt_ipc_fetch_library_tracks(ipc, "album_artist", "", "", "", "album_track", "asc", 0, 80)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    snap_buf fixture = {.dst = library, .cap = sizeof(library), .len = 0U};
+    sb_append_raw(&fixture, "\"ok\":true,\"total_count\":80,\"tracks\":[");
+    for (int i = 0; i < 80; ++i) {
+        sb_append_fmt(&fixture, "%s{\"title\":\"Library fixture %d\",\"path\":\"/library/%d.flac\"}",
+                      i > 0 ? "," : "", i, i);
+    }
+    sb_append_raw(&fixture, "]");
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "library-tracks"), library)) goto done;
+    ui->library_scroll_y = 37.0;
+    mzt_sel_set_single(ui, 0);
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        ui->library_scroll_y != 37.0 || ui->list_sb.last_max_scroll <= 0.0) goto done;
+    mzt_sb_rect library_viewport = ui->list_sb.last_vp;
+    double library_max = ui->last_list_max_scroll;
+
+    step = "modal opening and unloaded write refusal";
+    (void)mzt_ui_execute_menu_action(ui, MZT_ACT_HIST_LOG, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t list_id = smoke_history_query(wire, 0, "", NULL);
+    uint64_t stats_id = smoke_command_id(wire, "history-stats");
+    uint64_t scrob_id = smoke_command_id(wire, "scrobblers-status");
+    if (list_id == 0 || stats_id == 0 || scrob_id == 0 ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0U, "Loading listening history") ||
+        smoke_frame_has_text(&frame, 0U, "No listening history recorded yet") ||
+        ui->library_scroll_y != 37.0 || ui->last_list_max_scroll != library_max ||
+        ui->list_sb.last_vp.y != library_viewport.y || ui->list_sb.last_vp.h != library_viewport.h ||
+        !smoke_click_history(ui, ipc, MZT_HHIT_BTN_SCROBBLE_SEL, -1) ||
+        !smoke_click_history(ui, ipc, MZT_HHIT_BTN_FORGET, -1) ||
+        ui->active_modal != MZT_MODAL_SCROBBLING ||
+        smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
+
+    step = "tab transitions and out-of-order replies";
+    if (!smoke_click_history(ui, ipc, MZT_HHIT_TAB_SCROB, -1)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (smoke_history_query(wire, 0, "", NULL) <= list_id ||
+        smoke_command_id(wire, "history-stats") <= stats_id ||
+        smoke_command_id(wire, "scrobblers-status") <= scrob_id ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_history(ui, ipc, MZT_HHIT_TAB_LOG, -1)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t new_list = smoke_history_query(wire, 0, "", NULL);
+    uint64_t new_stats = smoke_command_id(wire, "history-stats");
+    uint64_t new_scrob = smoke_command_id(wire, "scrobblers-status");
+    if (new_list <= list_id || new_stats <= stats_id || new_scrob <= scrob_id ||
+        !smoke_reply(peer, ipc, list_id, empty) || st->history_read != MZT_READ_LOADING ||
+        !smoke_reply(peer, ipc, new_stats, stats) ||
+        !smoke_reply(peer, ipc, new_scrob, destinations) ||
+        !smoke_reply(peer, ipc, new_list, rows) || st->history_count != 3U ||
+        st->history_total_listens != 43 ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0U, "Socket Listen A") || ui->library_scroll_y != 37.0) goto done;
+
+    step = "checked destinations reset selection and apply to every page";
+    if (!smoke_click_history(ui, ipc, MZT_HHIT_ROW, 0) ||
+        !smoke_click_history(ui, ipc, MZT_HHIT_DEST_BTN, -1) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+    mzt_popup_rect dest_box = ui->popup_hist_dest_rect;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, dest_box.x + 10.0f, dest_box.y + 44.0f, 1);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t single = smoke_history_query(wire, 0, "alpha", NULL);
+    if (single == 0U || st->history_loaded || ush_selection_count(ui->history_modal.selection) != 0U) goto done;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, dest_box.x + 10.0f, dest_box.y + 68.0f, 1);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    new_list = smoke_history_query(wire, 0, "alpha", "beta");
+    if (new_list <= single ||
+        !smoke_reply(peer, ipc, new_list, rows) ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "history-stats"), stats) ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "scrobblers-status"), destinations) ||
+        !smoke_reply(peer, ipc, single, empty) || st->history_count != 3U ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, dest_box.x - 2.0f, dest_box.y, 1);
+    mzt_ui_sync_history(ui, ipc);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    uint64_t page = smoke_history_query(wire, 3, "alpha", "beta");
+    fixture.len = 0U;
+    sb_append_raw(&fixture, "\"ok\":true,\"offset\":3,\"total_listens\":43,\"rows\":[");
+    for (int i = 0; i < 40; ++i) {
+        sb_append_fmt(&fixture, "%s{\"id\":%d,\"track\":{\"title\":\"Paged Listen\"}}",
+                      i > 0 ? "," : "", 1207 + i);
+    }
+    sb_append_raw(&fixture, "]");
+    if (!smoke_reply(peer, ipc, page, library) || st->history_count != 43U ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+    mzt_history_scroll *modal_scroll = &ui->history_modal.tabs[0];
+    if (!mzt_ui_handle_wheel(ui, modal_scroll->viewport.x + 20.0f, modal_scroll->viewport.y + 20.0f,
+                            -1.0f, false, true, ipc) ||
+        modal_scroll->y <= 0.0 || ui->history_view.tabs[0].y != 0.0 || ui->library_scroll_y != 37.0 ||
+        ui->last_list_max_scroll != library_max) goto done;
+    modal_scroll->y = 0.0;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+
+    step = "only loaded listen IDs reach mutation commands";
+    if (!smoke_click_history(ui, ipc, MZT_HHIT_ROW, 0)) goto done;
+    send_key_ev(ui, ipc, SDLK_DOWN, SDL_KMOD_SHIFT);
+    send_key_ev(ui, ipc, SDLK_DOWN, SDL_KMOD_SHIFT);
+    if (!smoke_click_history(ui, ipc, MZT_HHIT_BTN_SCROBBLE_SEL, -1)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    mzt_json *req = smoke_find_command(wire, "history-scrobble-selected");
+    const mzt_json *args = mzt_json_get(req, "args");
+    const mzt_json *ids = mzt_json_get(args, "ids");
+    bool ids_ok = mzt_json_len(ids) == 2U && mzt_json_i64(mzt_json_at(ids, 0), 0) == 501 &&
+                  mzt_json_i64(mzt_json_at(ids, 1), 0) == 905 &&
+                  mzt_json_len(mzt_json_get(args, "destination_ids")) == 2U;
+    mzt_json_free(req);
+    if (!ids_ok || !smoke_click_history(ui, ipc, MZT_HHIT_BTN_FORGET, -1) ||
+        ui->active_modal != MZT_MODAL_SCROBBLING ||
+        !smoke_click_history(ui, ipc, MZT_HHIT_ROW, 2) ||
+        !smoke_click_history(ui, ipc, MZT_HHIT_BTN_FORGET, -1) ||
+        ui->active_modal != MZT_MODAL_CONFIRM_FORGET) goto done;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    req = smoke_find_command(wire, "history-forget-behavior");
+    args = mzt_json_get(req, "args");
+    ids_ok = mzt_json_i64(mzt_json_get(args, "id"), 0) == 905 &&
+             strcmp(mzt_json_str(mzt_json_get(args, "path"), ""), "/history/b.flac") == 0;
+    mzt_json_free(req);
+    if (!ids_ok || ui->selected_row != 0 || ui->active_modal != MZT_MODAL_SCROBBLING) goto done;
+
+    step = "explicit error, retry and empty row safety";
+    if (!smoke_click_history(ui, ipc, MZT_HHIT_BTN_REFRESH, -1)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    new_list = smoke_history_query(wire, 0, "alpha", "beta");
+    if (!smoke_reply(peer, ipc, new_list, "\"ok\":false,\"error\":\"Fixture read failed\"") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0U, "Could not load listening history") ||
+        !smoke_click_history(ui, ipc, MZT_HHIT_BTN_REFRESH, -1)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    new_list = smoke_history_query(wire, 0, "alpha", "beta");
+    if (!smoke_reply(peer, ipc, new_list, empty) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_history(ui, ipc, MZT_HHIT_BTN_SCROBBLE_SEL, -1) ||
+        !smoke_click_history(ui, ipc, MZT_HHIT_BTN_FORGET, -1) ||
+        ui->active_modal != MZT_MODAL_SCROBBLING || smoke_peer_drain(peer, ipc, wire, sizeof(wire)) != 0U) goto done;
+
+    step = "workspace entry uses the same filter and initial reads";
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    mzt_ui_set_view(ui, MZT_VIEW_HISTORY);
+    mzt_ui_sync_history(ui, ipc);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (smoke_history_query(wire, 0, "alpha", "beta") == 0U ||
+        smoke_command_id(wire, "history-stats") == 0U ||
+        smoke_command_id(wire, "scrobblers-status") == 0U) goto done;
+
+    step = "vault refresh after extension revision advances";
+    send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL | SDL_KMOD_SHIFT);
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (smoke_command_id(wire, "extension-vault-status") == 0U ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"type\":\"delta\",\"domain\":\"extensions\"}")) goto done;
+    mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    ok = ui->live_seen_ext_rev == st->extensions_push_rev && st->extensions_push_rev > 0U &&
+        smoke_command_id(wire, "extensions-status") > 0U &&
+        smoke_command_id(wire, "extension-vault-status") > 0U;
+
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: History and vault socketpair failed (%s)\n", step);
+    if (fds[0] >= 0) close(fds[0]);
+    if (fds[1] >= 0) close(fds[1]);
+    mzt_ipc_destroy(ipc);
+    mzt_ui_destroy(ui);
+    return ok;
+}
+
 static uint64_t smoke_detail_request(int peer, mzt_ipc *ipc, const char *path, const char *conn) {
     char wire[4096];
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
@@ -5982,6 +6237,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     syn_h->scrobblers = sd;
                     syn_h->scrobbler_count = 2U;
                     syn_h->scrobblers_loaded = true;
+                    syn_h->scrobblers_read = MZT_READ_READY;
                     cat_copy(sd[0].id, sizeof(sd[0].id), "listenbrainz");
                     cat_copy(sd[0].name, sizeof(sd[0].name), "ListenBrainz");
                     sd[0].reserved = true;
@@ -7068,6 +7324,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_track_detail_owners(ui, rnd, width, height)) return false;
     if (!smoke_sidebar_queue(rnd, width, height)) return false;
     if (!smoke_track_entity_links(ui, rnd, width, height)) return false;
+    if (!smoke_history_hydration(rnd, width, height)) return false;
 
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
            "\"themes_verified\":[\"system\",\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
@@ -7091,6 +7348,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"image_retirement_ok\":true,\"ext_slice_b_pins_qt_head_ok\":true,"
            "\"slice_c_qt_head_parity_ok\":true,"
            "\"track_entity_links_ok\":true,\"track_detail_owners_ok\":true,\"live_sidebar_track_info_ok\":true,\"initial_library_tracks_ok\":true,"
+           "\"history_hydration_and_vault_sync_ok\":true,"
            "\"r4_pins_5_to_9_ok\":true,"
            "\"r4_pins_1_to_4_10_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",

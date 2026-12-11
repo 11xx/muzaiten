@@ -143,6 +143,9 @@ typedef struct queued_reader_req {
 } queued_reader_req;
 
 struct mzt_ipc {
+    int64_t history_list_serial;
+    int64_t history_stats_serial;
+    int64_t scrobblers_serial;
     int fd;
     mzt_ipc_state st;
     uint64_t next_command_id;
@@ -2867,7 +2870,7 @@ static void apply_files_list_reply(mzt_ipc *c, const mzt_json *msg) {
 
 static void apply_history_list_reply(mzt_ipc *c, const pending_req *pr, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
-    s->history_loading = false;
+    s->history_read = MZT_READ_ERROR;
     s->history_total_listens = (int)mzt_json_i64(mzt_json_get(msg, "total_listens"),
                                                  s->history_total_listens);
     int req_off = (pr != NULL && pr->req_offset > 0) ? pr->req_offset : 0;
@@ -2875,17 +2878,11 @@ static void apply_history_list_reply(mzt_ipc *c, const pending_req *pr, const mz
     if (off < 0) off = 0;
 
     const mzt_json *rows = mzt_json_get(msg, "rows");
-    if (rows == NULL || rows->type != MZT_JSON_ARRAY) {
-        if (off == 0) s->history_count = 0U;
-        s->history_has_more = false;
-        s->history_loaded = true;
-        return;
-    }
+    if (rows == NULL || rows->type != MZT_JSON_ARRAY ||
+        (off != req_off && !(off < req_off && mzt_json_len(rows) == 0U)) ||
+        (req_off > 0 && (size_t)req_off != s->history_count)) return;
     size_t n = mzt_json_len(rows);
-    size_t base = (off == 0) ? 0U : s->history_count;
-    if (off > 0 && (size_t)off < s->history_count) {
-        base = (size_t)off;
-    }
+    size_t base = (size_t)req_off;
     size_t need = base + n;
     if (need > s->history_cap) {
         size_t ncap = s->history_cap == 0U ? 64U : s->history_cap * 2U;
@@ -2938,13 +2935,17 @@ static void apply_history_list_reply(mzt_ipc *c, const pending_req *pr, const mz
         s->history_has_more = (s->history_total_listens > 0 &&
                                (int)s->history_count < s->history_total_listens && n > 0U);
     }
+    if (n == 0U) s->history_has_more = false;
     s->history_loaded = true;
+    s->history_read = MZT_READ_READY;
 }
 
 static void apply_history_stats_reply(mzt_ipc *c, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
-    s->history_total_listens = (int)mzt_json_i64(mzt_json_get(msg, "total_listens"),
-                                                 s->history_total_listens);
+    const mzt_json *total = mzt_json_get(msg, "total_listens");
+    s->history_stats_read = total != NULL ? MZT_READ_READY : MZT_READ_ERROR;
+    int total_listens = (int)mzt_json_i64(total, 0);
+    s->history_stats_total = total_listens;
     const mzt_json *dests = mzt_json_get(msg, "destinations");
     int dest_cnt = 0;
     int total_sent = 0;
@@ -2961,11 +2962,11 @@ static void apply_history_stats_reply(mzt_ipc *c, const mzt_json *msg) {
     if (dest_cnt > 0) {
         snprintf(s->history_stats_summary, sizeof(s->history_stats_summary),
                  "%d total listens | %d scrobbler(s): %d sent, %d pending",
-                 s->history_total_listens, dest_cnt, total_sent, total_pend);
+                 total_listens, dest_cnt, total_sent, total_pend);
     } else {
         snprintf(s->history_stats_summary, sizeof(s->history_stats_summary),
                  "%d total listens recorded locally (no remote scrobblers)",
-                 s->history_total_listens);
+                 total_listens);
     }
 }
 
@@ -5244,6 +5245,10 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     if ((pr.kind == REQ_EXT_CAT_BROWSE || pr.kind == REQ_EXT_CAT_DETAIL || pr.kind == REQ_EXT_CAT_CLOSE) &&
         strcmp(pr.aux_key, s->ext_route_id) != 0) return true;
 
+    if ((pr.kind == REQ_HISTORY_LIST && pr.aux_id != c->history_list_serial) ||
+        (pr.kind == REQ_HISTORY_STATS && pr.aux_id != c->history_stats_serial) ||
+        (pr.kind == REQ_SCROBBLERS_STATUS && pr.aux_id != c->scrobblers_serial)) return true;
+
     bool ok = mzt_json_bool(j_ok, false);
     double reply_dur_ms = pr.sent_ms > 0.0 ? (ipc_now_ms() - pr.sent_ms) : 0.0;
     const char *cmd_label = pr.cmd_name[0] != '\0' ? pr.cmd_name : "ipc";
@@ -5276,7 +5281,11 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             s->snapshot_track_count = 0U;
             s->snapshot_tracks_loaded = true;
         } else if (pr.kind == REQ_HISTORY_LIST) {
-            s->history_loading = false;
+            s->history_read = MZT_READ_ERROR;
+        } else if (pr.kind == REQ_HISTORY_STATS) {
+            s->history_stats_read = MZT_READ_ERROR;
+        } else if (pr.kind == REQ_SCROBBLERS_STATUS) {
+            s->scrobblers_read = MZT_READ_ERROR;
         } else if (pr.kind == REQ_QUEUE_LOAD_MORE) {
             s->dynamic_queue_loading = false;
         } else if (pr.kind == REQ_QUEUE_DIFF) {
@@ -5616,9 +5625,13 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         c->queue_refresh_needed = true;
         s->playlists_push_rev++;
         break;
-    case REQ_SCROBBLERS_STATUS:
-        apply_scrobblers_status_reply(c, msg);
+    case REQ_SCROBBLERS_STATUS: {
+        const mzt_json *destinations = mzt_json_get(msg, "destinations");
+        s->scrobblers_read = destinations != NULL && destinations->type == MZT_JSON_ARRAY
+            ? MZT_READ_READY : MZT_READ_ERROR;
+        if (s->scrobblers_read == MZT_READ_READY) apply_scrobblers_status_reply(c, msg);
         break;
+    }
     case REQ_RADIO_STATUS:
         apply_radio_status_reply(c, msg);
         break;
@@ -6182,7 +6195,10 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
         if (fd >= 0) close(fd);
         return false;
     }
-    if (c->fd >= 0) close(c->fd);
+    if (c->fd >= 0) {
+        close(c->fd);
+        c->fd = -1;
+    }
     clear_detail_owners(c);
     c->st.current_navigation = (mzt_track_navigation){0};
     c->st.ext_track_link_pending = false;
@@ -6190,11 +6206,25 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.ext_in_detail = false;
     c->st.ext_route_id[0] = '\0';
     int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(fd);
+        c->st.conn = MZT_CONN_ERROR;
+        return false;
     }
-
     c->fd = fd;
+    c->st.connection_generation++;
+    c->st.hello_done = false;
+    c->st.protocol_version = 0;
+    c->st.history_loaded = false;
+    c->st.history_count = 0U;
+    c->st.history_has_more = false;
+    c->st.history_read = MZT_READ_IDLE;
+    c->st.history_stats_read = MZT_READ_IDLE;
+    c->st.history_stats_summary[0] = '\0';
+    c->st.scrobblers_read = MZT_READ_IDLE;
+    c->st.scrobblers_loaded = false;
+    c->st.scrobbler_count = 0U;
+    c->st.scrobbler_backfill = (mzt_scrobbler_backfill){0};
     c->st.conn = MZT_CONN_CONNECTED;
     c->st.last_error[0] = '\0';
     if (g_spawned_runtime_pid > 0) c->spawned_runtime_pid = g_spawned_runtime_pid;
@@ -6228,6 +6258,11 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     mzt_ipc_fetch_diagnostics(c);
     c->st.state_version++;
     return true;
+}
+
+bool mzt_ipc_attach_smoke_socket(mzt_ipc *c, int fd) {
+    if (c == NULL || c->fd >= 0 || fd < 0) return false;
+    return mzt_ipc_attach_socket(c, fd);
 }
 
 void mzt_ipc_load_demo_fixture(mzt_ipc *c) {
@@ -8272,31 +8307,62 @@ bool mzt_ipc_fetch_files_list(mzt_ipc *c, const char *mode, const char *director
     return send_json_line(c, buf, REQ_FILES_LIST, offset, limit);
 }
 
-bool mzt_ipc_fetch_history(mzt_ipc *c, int offset, int limit, const char *filter, const char *dest_id) {
+static bool send_history_read(mzt_ipc *c, const char *line, req_kind kind, int offset, int limit,
+                              int64_t serial, mzt_read_state *state) {
+    bool ok = line != NULL && send_json_line_full(c, line, kind, offset, limit, serial, NULL, NULL);
+    *state = ok ? MZT_READ_LOADING : MZT_READ_ERROR;
+    c->st.state_version++;
+    return ok;
+}
+
+bool mzt_ipc_fetch_history(mzt_ipc *c, int offset, int limit, const char *filter,
+                           const char (*destinations)[96], size_t count) {
     if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
     if (offset < 0) offset = 0;
     if (limit <= 0) limit = 200;
-    char qf[512], qd[192];
-    if (mzt_json_quote(filter != NULL ? filter : "", qf, sizeof(qf)) == 0U) return false;
-    if (mzt_json_quote(dest_id != NULL ? dest_id : "", qd, sizeof(qd)) == 0U) return false;
-    char buf[960];
-    snprintf(buf, sizeof(buf),
-             "{\"command\":\"history-list\",\"args\":{\"offset\":%d,\"limit\":%d,"
-             "\"filter\":%s,\"destination_id\":%s}}",
-             offset, limit, qf, qd);
-    if (!send_json_line(c, buf, REQ_HISTORY_LIST, offset, limit)) return false;
-    c->st.history_loading = true;
-    return true;
+    if (offset == 0) {
+        c->st.history_loaded = false;
+        c->st.history_total_listens = 0;
+        c->st.history_has_more = false;
+        c->st.history_count = 0U;
+        c->st.history_query_serial++;
+    }
+
+    mzt_jbuf jb = {0};
+    jbuf_append_raw(&jb, "{\"command\":\"history-list\",\"args\":{\"offset\":");
+    jbuf_append_i64(&jb, offset);
+    jbuf_append_raw(&jb, ",\"limit\":");
+    jbuf_append_i64(&jb, limit);
+    jbuf_append_raw(&jb, ",\"filter\":");
+    jbuf_append_quoted(&jb, filter != NULL ? filter : "");
+    if (count == 1U) {
+        jbuf_append_raw(&jb, ",\"destination_id\":");
+        jbuf_append_quoted(&jb, destinations[0]);
+    } else if (count > 1U) {
+        jbuf_append_raw(&jb, ",\"destination_ids\":[");
+        for (size_t i = 0U; i < count; ++i) {
+            if (i != 0U) jbuf_append_raw(&jb, ",");
+            jbuf_append_quoted(&jb, destinations[i]);
+        }
+        jbuf_append_raw(&jb, "]");
+    }
+    jbuf_append_raw(&jb, "}}");
+    bool ok = send_history_read(c, jb.failed ? NULL : jb.data, REQ_HISTORY_LIST, offset, limit,
+                                ++c->history_list_serial, &c->st.history_read);
+    jbuf_free(&jb);
+    return ok;
 }
 
 bool mzt_ipc_fetch_history_stats(mzt_ipc *c) {
     if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
-    return send_json_line(c, "{\"command\":\"history-stats\",\"args\":{}}", REQ_HISTORY_STATS, 0, 0);
+    return send_history_read(c, "{\"command\":\"history-stats\",\"args\":{}}",
+                             REQ_HISTORY_STATS, 0, 0, ++c->history_stats_serial, &c->st.history_stats_read);
 }
 
 bool mzt_ipc_fetch_scrobblers(mzt_ipc *c) {
     if (c == NULL || c->st.conn != MZT_CONN_CONNECTED) return false;
-    return send_json_line(c, "{\"command\":\"scrobblers-status\",\"args\":{}}", REQ_SCROBBLERS_STATUS, 0, 0);
+    return send_history_read(c, "{\"command\":\"scrobblers-status\",\"args\":{}}",
+                             REQ_SCROBBLERS_STATUS, 0, 0, ++c->scrobblers_serial, &c->st.scrobblers_read);
 }
 
 bool mzt_ipc_scrobblers_set_offline(mzt_ipc *c, bool offline) {
@@ -8306,7 +8372,7 @@ bool mzt_ipc_scrobblers_set_offline(mzt_ipc *c, bool offline) {
     if (c->st.conn != MZT_CONN_CONNECTED) return true;
     char args[64];
     snprintf(args, sizeof(args), "{\"offline\":%s}", offline ? "true" : "false");
-    return send_simple_action(c, "scrobblers-set-offline", args, REQ_SCROBBLERS_STATUS);
+    return send_simple_action(c, "scrobblers-set-offline", args, REQ_SCROBBLER_MUTATE);
 }
 
 void mzt_ipc_apply_track_rating_ex(mzt_ipc *c, const char *path, const char *ext_id,
@@ -9996,8 +10062,9 @@ bool mzt_ipc_scrobbler_credentials_set(mzt_ipc *c, const char *id, const char *u
     return mzt_ipc_scrobbler_credentials_set_ex(c, id, NULL, username, endpoint, token);
 }
 
-bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const int64_t *ids, size_t count) {
-    if (c == NULL || ids == NULL || count == 0U) return false;
+bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const int64_t *ids, size_t count,
+                                        const char *const *destinations, size_t dest_count) {
+    if (c == NULL || ids == NULL || count == 0U || destinations == NULL || dest_count == 0U) return false;
     if (c->st.conn == MZT_CONN_DEMO) {
         snprintf(c->st.scrobbler_notice, sizeof(c->st.scrobbler_notice),
                  "Queued %zu selected %s for scrobbling.", count, count == 1U ? "listen" : "listens");
@@ -10013,6 +10080,11 @@ bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const int64_t *ids, size_t co
         if (i > 0U) jbuf_append_raw(&jb, ",");
         jbuf_append_i64(&jb, ids[i]);
     }
+    jbuf_append_raw(&jb, "],\"destination_ids\":[");
+    for (size_t i = 0U; i < dest_count; ++i) {
+        if (i > 0U) jbuf_append_raw(&jb, ",");
+        jbuf_append_quoted(&jb, destinations[i]);
+    }
     jbuf_append_raw(&jb, "]}}");
     bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_HISTORY_MUTATE, 0, 0, 0, NULL,
                                                 "Queued selected listens for scrobbling.");
@@ -10020,25 +10092,14 @@ bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const int64_t *ids, size_t co
     return ok;
 }
 
-bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const char *path, const char *artist, const char *title) {
-    if (c == NULL) return false;
-    if ((path == NULL || path[0] == '\0') && (title == NULL || title[0] == '\0')) return false;
-    if (c->st.conn == MZT_CONN_DEMO) {
-        copy_str(c->st.scrobbler_notice, sizeof(c->st.scrobbler_notice),
-                 "Forgot listening behavior for selected track.");
-        c->st.scrobbler_notice_is_error = false;
-        c->st.state_version++;
-        return true;
-    }
-    if (c->st.conn != MZT_CONN_CONNECTED) return false;
-    mzt_jbuf jb;
-    memset(&jb, 0, sizeof(jb));
-    jbuf_append_raw(&jb, "{\"command\":\"history-forget-behavior\",\"args\":{\"path\":");
-    jbuf_append_quoted(&jb, path != NULL ? path : "");
-    jbuf_append_raw(&jb, ",\"artist\":");
-    jbuf_append_quoted(&jb, artist != NULL ? artist : "");
-    jbuf_append_raw(&jb, ",\"title\":");
-    jbuf_append_quoted(&jb, title != NULL ? title : "");
+bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const mzt_history_row *row) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || row == NULL ||
+        row->id <= 0 || row->track.path[0] == '\0') return false;
+    mzt_jbuf jb = {0};
+    jbuf_append_raw(&jb, "{\"command\":\"history-forget-behavior\",\"args\":{\"id\":");
+    jbuf_append_i64(&jb, row->id);
+    jbuf_append_raw(&jb, ",\"path\":");
+    jbuf_append_quoted(&jb, row->track.path);
     jbuf_append_raw(&jb, "}}");
     bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_HISTORY_MUTATE, 0, 0, 0, NULL,
                                                 "Forgot listening behavior for track.");

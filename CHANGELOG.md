@@ -10,6 +10,10 @@
 
 ### Reliability
 
+- Umber loads listening history when its workspace or popover opens. Destination
+  filters apply across all pages, and history actions use selected listens.
+  Extensions Manager refreshes secret storage status when extensions change.
+
 - Umber resumes drawing after workspace switches on Hyprland. Losing focus
   releases active drags, and Studio pop-outs redraw when shown again.
 - Umber keeps the F9 pin editor visible through Vulkan frame retries after

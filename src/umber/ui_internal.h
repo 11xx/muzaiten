@@ -968,6 +968,20 @@ typedef struct mzt_presolve_cache {
     mzt_shell_metrics metrics;
 } mzt_presolve_cache;
 
+typedef struct mzt_history_scroll {
+    gishur_box viewport;
+    double y;
+    double max;
+    mzt_smooth_scroller smooth;
+    mzt_overlay_scrollbar sb;
+} mzt_history_scroll;
+
+typedef struct mzt_history_pane {
+    mzt_history_scroll tabs[2];
+    ush_selection *selection;
+    int64_t drawn_query_serial;
+} mzt_history_pane;
+
 struct mzt_ui {
     umber *measure_core;
     mzt_renderer *renderer_mut;
@@ -1332,14 +1346,13 @@ struct mzt_ui {
 
     /* History & Scrobblers state (shared by in-window view & native in-window modal) */
     int history_subtab; /* 0=Listening history, 1=Scrobblers */
-    int history_dest_filter; /* 0=All, 1..N=configured scrobbler destinations */
+    mzt_history_pane history_view;
+    mzt_history_pane history_modal;
     bool hist_dest_filter_active;
     char (*hist_dest_selected)[96];
     int hist_dest_selected_count;
     int hist_dest_selected_cap;
     bool scrobbler_offline_mode;
-    double scrobbler_scroll_y;
-    double last_scrobbler_max_scroll;
     int scrobbler_backfill_svc_idx; /* 0=listenbrainz, 1=lastfm */
     int scrob_inline_row;   /* -1 when not inline-editing a custom scrobbler row */
     int scrob_inline_field; /* 0=name, 1=url */
@@ -1348,10 +1361,12 @@ struct mzt_ui {
     mzt_hist_hit *hist_hits;
     int hist_hit_count;
     int hist_hit_cap;
-    gishur_box last_hist_scroll_box;
-    char forget_target_path[512];
-    char forget_target_artist[192];
+    int64_t forget_target_id;
+    int64_t forget_query_serial;
+    uint64_t forget_connection_generation;
+    mzt_modal_kind forget_return_modal;
     char forget_target_title[192];
+    char forget_target_artist[192];
     mzt_popup_rect popup_confirm_ok_rect;
     mzt_popup_rect popup_confirm_cancel_rect;
 
@@ -1489,13 +1504,16 @@ struct mzt_ui {
     bool live_files_freeroam_sent;
     char live_files_dir_sent[PATH_MAX];
 
-    bool live_history_requested;
+    int live_history_surface;
+    int live_history_subtab;
+    uint64_t live_history_connection;
     uint64_t live_seen_scrobble_rev;
-    int live_history_dest_sent;
-    int live_history_req_off;
+    bool live_history_dirty;
 
     bool live_ext_list_requested;
     uint64_t live_seen_ext_rev;
+    uint64_t live_seen_vault_ext_rev;
+    uint64_t live_vault_connection;
     uint64_t live_ext_retry_rev;
     char live_ext_opened_id[128];
     uint64_t live_seen_track_link_seq;
@@ -1773,6 +1791,10 @@ const char *mzt_files_dir_mem_lookup(const mzt_ui *ui, const char *dir);
 void mzt_pl_sb_sel_clear(mzt_ui *ui);
 bool mzt_pl_sb_sel_contains(const mzt_ui *ui, int row);
 void mzt_pl_sb_sel_click(mzt_ui *ui, int row, bool shift, bool ctrl);
+mzt_history_pane *mzt_ui_active_history_pane(mzt_ui *ui);
+void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc);
+bool mzt_ui_handle_history_selection_key(mzt_ui *ui, mzt_ipc *ipc, SDL_Keycode key, SDL_Keymod mod);
+void mzt_ui_finish_history_forget(mzt_ui *ui, mzt_ipc *ipc, bool confirm);
 bool mzt_hist_dest_is_selected(const mzt_ui *ui, const char *dest_id);
 void mzt_hist_dest_toggle(mzt_ui *ui, const char *dest_id);
 void mzt_hist_dest_clear(mzt_ui *ui);

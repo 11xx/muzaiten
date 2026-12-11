@@ -671,8 +671,16 @@ typedef struct mzt_diff_entry {
     int new_index;     /* -1 when absent */
 } mzt_diff_entry;
 
+typedef enum mzt_read_state {
+    MZT_READ_IDLE,
+    MZT_READ_LOADING,
+    MZT_READ_READY,
+    MZT_READ_ERROR,
+} mzt_read_state;
+
 typedef struct mzt_ipc_state {
     mzt_conn_state conn;
+    uint64_t connection_generation;
     char socket_path[512];
     char last_error[256];
     char last_event[256];
@@ -923,8 +931,12 @@ typedef struct mzt_ipc_state {
     size_t history_count;
     size_t history_cap;
     int history_total_listens;
+    int history_stats_total;
     bool history_has_more;
-    bool history_loading;
+    mzt_read_state history_read;
+    mzt_read_state history_stats_read;
+    mzt_read_state scrobblers_read;
+    int64_t history_query_serial;
     bool history_loaded;
     char history_stats_summary[256];
 
@@ -1249,7 +1261,10 @@ bool mzt_ipc_fetch_files_list(mzt_ipc *c, const char *mode, const char *director
                               int offset, int limit);
 
 /* History & Scrobblers v2 */
-bool mzt_ipc_fetch_history(mzt_ipc *c, int offset, int limit, const char *filter, const char *dest_id);
+bool mzt_ipc_fetch_history(mzt_ipc *c, int offset, int limit, const char *filter,
+                           const char (*destinations)[96], size_t count);
+/* Attach a connected socket owned by the caller's test. IPC takes ownership. */
+bool mzt_ipc_attach_smoke_socket(mzt_ipc *c, int fd);
 bool mzt_ipc_fetch_history_stats(mzt_ipc *c);
 bool mzt_ipc_fetch_scrobblers(mzt_ipc *c);
 bool mzt_ipc_scrobblers_set_offline(mzt_ipc *c, bool offline);
@@ -1260,8 +1275,9 @@ bool mzt_ipc_scrobbler_credentials_set(mzt_ipc *c, const char *id, const char *u
                                        const char *endpoint, const char *token);
 bool mzt_ipc_scrobbler_credentials_set_ex(mzt_ipc *c, const char *id, const char *name,
                                           const char *username, const char *endpoint, const char *token);
-bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const int64_t *ids, size_t count);
-bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const char *path, const char *artist, const char *title);
+bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const int64_t *ids, size_t count,
+                                        const char *const *destinations, size_t dest_count);
+bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const mzt_history_row *row);
 bool mzt_ipc_scrobbler_retry_pending(mzt_ipc *c);
 bool mzt_ipc_scrobbler_clear_backlog(mzt_ipc *c);
 bool mzt_ipc_fetch_ui_legacy_settings(mzt_ipc *c);

@@ -501,7 +501,16 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
     if (ui == NULL || panel_box == NULL) return;
     const mzt_theme *th = ui->theme;
     const bool live_v2 = (ipc != NULL && ipc->conn == MZT_CONN_CONNECTED && ipc->protocol_version >= 2);
-    const bool live_history = live_v2 && (ipc->history_loaded || ipc->scrobblers_loaded);
+    const bool live_history = live_v2 && ipc->history_loaded;
+    const bool demo = ipc != NULL && ipc->conn == MZT_CONN_DEMO;
+    const bool unavailable = ipc == NULL || ipc->conn == MZT_CONN_ERROR || ipc->conn == MZT_CONN_DISCONNECTED ||
+        (ipc->hello_done && !live_v2 && !demo);
+    const bool history_error = live_v2 && (ipc->history_read == MZT_READ_ERROR ||
+        ipc->history_stats_read == MZT_READ_ERROR || ipc->scrobblers_read == MZT_READ_ERROR);
+    const bool scrobblers_ready = demo || (live_v2 && ipc->scrobblers_read == MZT_READ_READY);
+    mzt_history_pane *pane = is_modal ? &ui->history_modal : &ui->history_view;
+    mzt_history_scroll *scroll = &pane->tabs[ui->history_subtab];
+    pane->drawn_query_serial = live_history ? ipc->history_query_serial : 0;
     const bool allow_hover = is_modal ? (!ui->hist_dest_popover_open && ui->dlg.active == MZT_DLG_NONE)
                                       : !mzt_has_any_overlay(ui);
     mzt_hist_hits_clear(ui);
@@ -554,7 +563,7 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
         mzt_emit_fill_xywh(ui, ID_VIEW_TOOLBAR, px, y + 35.0f, pw, 1.0f, 0.0f, th->hairline_dark, outer_clip);
 
         const char *dest_lbl = "All destinations";
-        int total_dests = (ipc != NULL) ? (int)ipc->scrobbler_count : 0;
+        int total_dests = scrobblers_ready ? (int)ipc->scrobbler_count : 0;
         if (ui->hist_dest_filter_active && ui->hist_dest_selected_count > 0) {
             if (ui->hist_dest_selected_count == 1) {
                 const char *sel_id = ui->hist_dest_selected[0];
@@ -585,17 +594,30 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
         mzt_emit_image_xywh(ui, ID_HIST_DEST_BTN, MZT_IMG_CHEVRON_DOWN,
                             db.x + db.width - 16.0f, db.y + 7.0f, 11.0f, 11.0f, 0.0f, th->text_secondary, outer_clip);
 
-        int total_rows = live_history ? (int)ipc->history_count : ui->catalog.track_count;
-        const char *hsum = live_history
-            ? mzt_arena_printf(ui, "%d total listens · %d shown", ipc->history_total_listens, total_rows)
-            : mzt_arena_printf(ui, "%d recent plays · %s", total_rows, dest_lbl);
+        int total_rows = live_history ? (int)ipc->history_count : (demo ? ui->catalog.track_count : 0);
+        const char *hsum = unavailable ? "Listening history unavailable." : "Connecting to listening history...";
+        if (history_error) {
+            hsum = "Could not load listening history or scrobbler status. Use Refresh to retry.";
+        } else if (live_history) {
+            hsum = mzt_arena_printf(ui, "%d %s listens · %d shown", ipc->history_total_listens,
+                                    ui->hist_dest_filter_active ? "matching" : "total", total_rows);
+            if (ui->hist_dest_filter_active && ipc->history_stats_read == MZT_READ_READY) {
+                hsum = mzt_arena_printf(ui, "%d total listens · %d matching · %d shown",
+                                         ipc->history_stats_total, ipc->history_total_listens, total_rows);
+            }
+            if (ipc->history_read == MZT_READ_LOADING) hsum = "Loading more listens...";
+        } else if (live_v2) {
+            hsum = "Loading listening history...";
+        } else if (demo) {
+            hsum = mzt_arena_printf(ui, "%d demo plays · %s", total_rows, dest_lbl);
+        }
         gishur_box sb = {db.x + db.width + 12.0f, y + 6.0f, pw - db.width - 32.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
         mzt_emit_text(ui, ID_TOOLBAR_SUMMARY, &sb, hsum, STYLE_SMALL, th->text_secondary, false, false, outer_clip);
         y += 36.0f;
 
         /* Table Header (22 px, resizable/reorderable via ui->layout.history_cols) */
         gishur_box thb = {px, y, pw, 22.0f, gishur_attach_idx_invalid(), 0U};
-        ui->last_hist_hdr_box = thb;
+        if (!is_modal) ui->last_hist_hdr_box = thb;
         mzt_emit_fill(ui, ID_TABLE_HEADER, &thb, 0.0f, th->table_header_bg, outer_clip);
         mzt_emit_fill_xywh(ui, ID_TABLE_HEADER, thb.x, thb.y + thb.height - 1.0f, thb.width, 1.0f,
                            0.0f, th->hairline_dark, outer_clip);
@@ -647,29 +669,32 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
             vp.y += d;
             vp.height = vp.height > d ? (vp.height - d) : 0.0f;
         }
-        ui->last_hist_scroll_box = vp;
+        if (vp.height < 0.0f) vp.height = 0.0f;
+        scroll->viewport = vp;
         mzt_emit_fill(ui, ID_LIST_VIEWPORT, &vp, 0.0f, th->surface_content, outer_clip);
         uint16_t rclip = mzt_push_clip(ui, &vp);
 
         int rh = ui->layout.history_row_height >= 18 ? ui->layout.history_row_height : 20;
-        double max_sc = (double)total_rows * (double)rh - (double)vp.height;
-        if (max_sc < 0.0) max_sc = 0.0;
-        ui->last_list_max_scroll = max_sc;
-        if (ui->library_scroll_y < 0.0) ui->library_scroll_y = 0.0;
-        if (ui->library_scroll_y > max_sc) ui->library_scroll_y = max_sc;
+        scroll->max = fmax(0.0, (double)total_rows * (double)rh - (double)vp.height);
+        scroll->y = fmin(fmax(scroll->y, 0.0), scroll->max);
+        int first = (int)floor(scroll->y / (double)rh);
+        float ry = vp.y - (float)(scroll->y - (double)first * (double)rh);
 
-        int first = (rh > 0) ? (int)floor(ui->library_scroll_y / (double)rh) : 0;
-        if (first < 0) first = 0;
-        float ry = vp.y - (float)(ui->library_scroll_y - (double)first * (double)rh);
-
-        if (total_rows == 0) {
-            mzt_emit_text(ui, ID_LIST_VIEWPORT, &vp, "No listening history recorded yet.",
-                          STYLE_BODY, th->text_muted, true, false, rclip);
+        if (total_rows == 0 && live_history) {
+            const char *empty = ui->hist_dest_filter_active
+                ? "No listens match the selected destinations."
+                : "No listening history recorded yet.";
+            mzt_emit_text(ui, ID_LIST_VIEWPORT, &vp, empty, STYLE_BODY, th->text_muted, true, false, rclip);
         }
         for (int i = first; i < total_rows && ry < vp.y + vp.height; ++i) {
             gishur_box rb = {vp.x, ry, vp.width, (float)rh, gishur_attach_idx_invalid(), 0U};
-            mzt_hist_hits_push(ui, MZT_HHIT_ROW, &rb, i, 0);
-            bool is_sel = mzt_sel_contains(ui, i) || (ui->selected_row == i);
+            if (live_history) {
+                gishur_box hit = rb;
+                hit.y = fmaxf(rb.y, vp.y);
+                hit.height = fminf(rb.y + rb.height, vp.y + vp.height) - hit.y;
+                mzt_hist_hits_push(ui, MZT_HHIT_ROW, &hit, i, 0);
+            }
+            bool is_sel = live_history && ush_selection_contains(pane->selection, (size_t)i);
             bool hov = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &vp) &&
                        mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rb);
             uint32_t bg = is_sel ? th->row_selected
@@ -734,7 +759,8 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
             }
             ry += (float)rh;
         }
-        emit_overlay_scrollbar(ui, &ui->list_sb, &vp, ui->library_scroll_y, max_sc, (double)vp.height, ID_SCROLLBAR_THUMB);
+        mzt_emit_overlay_scrollbar_ex(ui, &scroll->sb, &vp, scroll->y, scroll->max,
+                                     (double)vp.height, ID_SCROLLBAR_THUMB, outer_clip, allow_hover);
 
         /* Qt-HEAD Listening History Footer (40 px) */
         gishur_box ftr = {px, content_bottom, pw, footer_h, gishur_attach_idx_invalid(), 0U};
@@ -774,25 +800,29 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
         if (list_bottom < y + 40.0f) list_bottom = y + 40.0f;
 
         gishur_box vp = {px, y, pw, list_bottom - y, gishur_attach_idx_invalid(), 0U};
-        ui->last_hist_scroll_box = vp;
+        scroll->viewport = vp;
         mzt_emit_fill(ui, ID_LIST_VIEWPORT, &vp, 0.0f, th->surface_content, outer_clip);
         uint16_t rclip = mzt_push_clip(ui, &vp);
 
-        int scrob_n = (ipc != NULL) ? (int)ipc->scrobbler_count : 0;
+        int scrob_n = scrobblers_ready ? (int)ipc->scrobbler_count : 0;
         if (scrob_n == 0) {
-            mzt_emit_text(ui, ID_LIST_VIEWPORT, &vp,
-                          "No scrobblers configured. Click Add server... to add one.",
-                          STYLE_BODY, th->text_muted, true, false, rclip);
+            bool failed = live_v2 && ipc->scrobblers_read == MZT_READ_ERROR;
+            const char *message = scrobblers_ready ? "No scrobblers configured. Click Add server... to add one."
+                : (failed || unavailable) ? "Could not load scrobblers." : "Loading scrobblers...";
+            mzt_emit_text(ui, ID_LIST_VIEWPORT, &vp, message, STYLE_BODY, th->text_muted, true, false, rclip);
+            if (failed) {
+                gishur_box retry = {vp.x + (vp.width - 80.0f) * 0.5f, vp.y + vp.height * 0.5f + 18.0f,
+                                    80.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_hist_hits_push(ui, MZT_HHIT_BTN_REFRESH, &retry, 0, 0);
+                mzt_emit_kv_button(ui, ID_LIST_VIEWPORT, &retry, "Retry", false, false,
+                                   allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &retry), rclip);
+            }
         }
 
         float row_pitch = 42.0f;
-        double max_sc = (double)scrob_n * (double)row_pitch + 16.0 - (double)vp.height;
-        if (max_sc < 0.0) max_sc = 0.0;
-        ui->last_scrobbler_max_scroll = max_sc;
-        if (ui->scrobbler_scroll_y < 0.0) ui->scrobbler_scroll_y = 0.0;
-        if (ui->scrobbler_scroll_y > max_sc) ui->scrobbler_scroll_y = max_sc;
-
-        float ry = vp.y + 8.0f - (float)ui->scrobbler_scroll_y;
+        scroll->max = fmax(0.0, (double)scrob_n * (double)row_pitch + 16.0 - (double)vp.height);
+        scroll->y = fmin(fmax(scroll->y, 0.0), scroll->max);
+        float ry = vp.y + 8.0f - (float)scroll->y;
         for (int r = 0; r < scrob_n; ++r) {
             const mzt_scrobbler_dest *sd = &ipc->scrobblers[r];
             gishur_box rb = {vp.x + 10.0f, ry, vp.width - 20.0f, 34.0f, gishur_attach_idx_invalid(), 0U};
@@ -888,6 +918,9 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
             }
             ry += row_pitch;
         }
+
+        mzt_emit_overlay_scrollbar_ex(ui, &scroll->sb, &vp, scroll->y, scroll->max,
+                                     (double)vp.height, ID_SCROLLBAR_THUMB, outer_clip, allow_hover);
 
         /* Backfill strip (36 px) */
         gishur_box bfb = {px, list_bottom, pw, bf_h, gishur_attach_idx_invalid(), 0U};
@@ -3684,16 +3717,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         total_items = (uint64_t)ui->files_entry_count;
         scroll_ref = &ui->library_scroll_y;
     } else if (ui->view == MZT_VIEW_HISTORY) {
-        if (live_history) {
-            total_items = (ui->history_subtab == 0)
-                ? (uint64_t)ipc->history_count
-                : (uint64_t)ipc->scrobbler_count;
-        } else {
-            total_items = (ui->history_subtab == 0)
-                ? (uint64_t)(ui->catalog.track_count > 14 ? 14 : ui->catalog.track_count)
-                : (uint64_t)ipc->scrobbler_count;
-        }
-        scroll_ref = &ui->library_scroll_y;
+        scroll_ref = &ui->history_view.tabs[ui->history_subtab].y;
     }
 
     int row_h = (ui->view == MZT_VIEW_SEARCH) ? mzt_ui_current_search_card_height(ui) : mzt_ui_current_row_height(ui);
@@ -3709,12 +3733,14 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     double list_max_sc = (double)total_items * (double)row_h - (double)sm.table_h;
     if (list_max_sc < 0.0) list_max_sc = 0.0;
     ui->last_list_max_scroll = list_max_sc;
-    if (total_items > 0ULL && ui->view != MZT_VIEW_EXTENSIONS) {
-        (void)gishur_sliver_compute_window(&sl_spec, &sl_win);
-        *scroll_ref = sl_win.clamped_origin;
-    } else {
-        *scroll_ref = 0.0;
-        ui->last_list_max_scroll = 0.0;
+    if (ui->view != MZT_VIEW_HISTORY) {
+        if (total_items > 0ULL && ui->view != MZT_VIEW_EXTENSIONS) {
+            (void)gishur_sliver_compute_window(&sl_spec, &sl_win);
+            *scroll_ref = sl_win.clamped_origin;
+        } else {
+            *scroll_ref = 0.0;
+            ui->last_list_max_scroll = 0.0;
+        }
     }
     ui->last_table_total_rows = (int)total_items;
     int list_first_row = (total_items > 0ULL && row_h > 0) ? (int)floor(*scroll_ref / (double)row_h) : 0;

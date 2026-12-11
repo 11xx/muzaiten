@@ -1281,6 +1281,29 @@ void RuntimeIpcV2Test::fullV2SurfaceEndToEnd()
     QVERIFY(histFiltered.value(QStringLiteral("ok")).toBool());
     QVERIFY(histFiltered.value(QStringLiteral("total_listens")).toInt() >= 1);
 
+    const QJsonObject historyDestinationPage = client.request(QStringLiteral("history-list"), {
+        {QStringLiteral("destination_ids"), QJsonArray{
+            ListenHistoryStore::LastFm, QStringLiteral("unknown-destination")}},
+        {QStringLiteral("offset"), 0},
+        {QStringLiteral("limit"), 1},
+    });
+    QVERIFY(historyDestinationPage.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(historyDestinationPage.value(QStringLiteral("total_listens")).toInt(), 1);
+    const QJsonArray destinationRows = historyDestinationPage.value(QStringLiteral("rows")).toArray();
+    QCOMPARE(destinationRows.size(), 1);
+    QCOMPARE(destinationRows.at(0).toObject().value(QStringLiteral("track")).toObject()
+                 .value(QStringLiteral("path")).toString(), fx.track1Path);
+
+    const QJsonObject historyUnionPage = client.request(QStringLiteral("history-list"), {
+        {QStringLiteral("destination_ids"), QJsonArray{
+            ListenHistoryStore::LastFm, ListenHistoryStore::ListenBrainz}},
+        {QStringLiteral("offset"), 1},
+        {QStringLiteral("limit"), 1},
+    });
+    QVERIFY(historyUnionPage.value(QStringLiteral("ok")).toBool());
+    QCOMPARE(historyUnionPage.value(QStringLiteral("total_listens")).toInt(), 2);
+    QCOMPARE(historyUnionPage.value(QStringLiteral("rows")).toArray(), destinationRows);
+
     const QJsonObject histStats = client.request(QStringLiteral("history-stats"));
     QVERIFY(histStats.value(QStringLiteral("ok")).toBool());
     QCOMPARE(histStats.value(QStringLiteral("total_listens")).toInt(), totalListens);

@@ -694,7 +694,7 @@ static bool run_smoke_ipc(mzt_ipc *ipc, mzt_renderer *rnd, mzt_ui *ui, const cli
         !mzt_ipc_fetch_playlists(ipc) ||
         !mzt_ipc_fetch_files_roots(ipc) ||
         !mzt_ipc_fetch_files_list(ipc, "library", "", 0, 100) ||
-        !mzt_ipc_fetch_history(ipc, 0, 50, "", "") ||
+        !mzt_ipc_fetch_history(ipc, 0, 50, "", NULL, 0U) ||
         !mzt_ipc_fetch_history_stats(ipc) ||
         !mzt_ipc_fetch_scrobblers(ipc) ||
         !mzt_ipc_radio_status(ipc) ||

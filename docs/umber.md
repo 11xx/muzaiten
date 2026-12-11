@@ -268,6 +268,13 @@ track for the clicked or focused occurrence, respectively.
 ## Scrobblers and dialogs
 
 - **Dual History and Scrobblers presentation:** clicking `History` in the NavigationBar opens the tabbed in-window workspace view (`Listening History` and `Scrobblers`), while selecting `History > Listening history...` or `History > Scrobblers > Manage scrobblers...` from the Menu bar opens the same tabbed UI as an in-window Umber modal overlay. Both surfaces share live runtime IPC controls: a sticky multi-select `Destination` filter menu, footer actions (`Scrobble selected`, `Forget track's listening behavior...`, `Retry pending`, `Clear backlog`, `Refresh`), inline-editable Scrobbler Name and URL fields, `Add server...`, `Last.fm API settings...`, offline-mode toggling, credentials and connection testing, pending counts, and listening-history backfill controls.
+- History loads when either surface opens or the active tab changes. The
+  destination filter matches listens associated with any checked destination
+  before paging through the results. Use `Refresh` to retry a failed history
+  load. Use Shift to select a range or Ctrl to toggle individual listens.
+  `Scrobble selected` queues the selection for enabled destinations in the
+  current filter. `Forget track's listening behavior...` requires a single
+  loaded listen with a track path and opens a confirmation.
 - **Desktop dialog suite:** modal sheets and dialogs cover Preferences and Settings (workspace layout, visual theme, audio output and playback options, library roots and scanning, artwork resolution and cache budget, radio tuning), Keybindings (`Settings > Keybindings...`, editing `[navigation]`, `[queue]`, `[library]` including `focus-order`, and `[explorer]` presets and overrides saved to `keybindings.dsl`, plus read-only reference tabs for Search and Playlists), Extensions Manager (sign-in and credential vault), Track Details/Properties, Track Information Panel configuration, Listening History Statistics, Review Queue/Playlist Diff, Customize Tabs, Add to Playlist, real text-input prompts (`New Playlist`, `Rename Playlist`, `Save Queue As`), and About.
 
 ### Keyboard shortcuts

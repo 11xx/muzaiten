@@ -2344,6 +2344,12 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     mzt_icon_bank_init(&ui->icon_bank);
     mzt_skin_init_defaults(&ui->skin);
     mzt_dialogs_init(ui);
+    for (int i = 0; i < 2; ++i) {
+        mzt_smooth_init(&ui->history_view.tabs[i].smooth);
+        mzt_smooth_init(&ui->history_modal.tabs[i].smooth);
+    }
+    (void)ush_selection_open(&ui->history_view.selection);
+    (void)ush_selection_open(&ui->history_modal.selection);
     mzt_smooth_init(&ui->list_smooth);
     mzt_smooth_init(&ui->facet_smooth);
     mzt_smooth_init(&ui->album_smooth);
@@ -2477,6 +2483,12 @@ fail:
 
 void mzt_ui_destroy(mzt_ui *ui) {
     if (ui == NULL) return;
+    ush_selection_close(ui->history_view.selection);
+    ush_selection_close(ui->history_modal.selection);
+    for (int i = 0; i < 2; ++i) {
+        mzt_smooth_deinit(&ui->history_view.tabs[i].smooth);
+        mzt_smooth_deinit(&ui->history_modal.tabs[i].smooth);
+    }
     mzt_smooth_deinit(&ui->list_smooth);
     mzt_smooth_deinit(&ui->facet_smooth);
     mzt_smooth_deinit(&ui->album_smooth);
@@ -2822,11 +2834,29 @@ bool mzt_ui_reset_layout_to_base(mzt_ui *ui, char *err, size_t err_cap) {
     return true;
 }
 
+static int history_surface(const mzt_ui *ui) {
+    if (ui->active_sheet != MZT_SHEET_NONE || ui->dlg.active != MZT_DLG_NONE || ui->diff_modal_open) return 0;
+    mzt_modal_kind modal = ui->active_modal == MZT_MODAL_CONFIRM_FORGET
+        ? ui->forget_return_modal : ui->active_modal;
+    if (modal == MZT_MODAL_SCROBBLING) return 2;
+    return modal == MZT_MODAL_NONE && ui->view == MZT_VIEW_HISTORY ? 1 : 0;
+}
+
+mzt_history_pane *mzt_ui_active_history_pane(mzt_ui *ui) {
+    int surface = history_surface(ui);
+    return surface == 2 ? &ui->history_modal : (surface == 1 ? &ui->history_view : NULL);
+}
+
 bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
     if (ui == NULL) return false;
     bool dirty = false;
     double *list_ref = (ui->view == MZT_VIEW_QUEUE) ? &ui->queue_scroll_y
                      : (ui->view == MZT_VIEW_SEARCH ? &ui->search_scroll_y : &ui->library_scroll_y);
+    mzt_history_pane *history = mzt_ui_active_history_pane(ui);
+    if (history != NULL) {
+        mzt_history_scroll *scroll = &history->tabs[ui->history_subtab];
+        if (mzt_smooth_tick(&scroll->smooth, &scroll->y, scroll->max, now_ms)) dirty = true;
+    }
     if (mzt_smooth_tick(&ui->list_smooth, list_ref, ui->last_list_max_scroll, now_ms)) dirty = true;
     if (mzt_smooth_tick(&ui->facet_smooth, &ui->facet_scroll_y, ui->last_facet_max_scroll, now_ms)) dirty = true;
     if (mzt_smooth_tick(&ui->album_smooth, &ui->album_scroll_y, ui->last_album_max_scroll, now_ms)) dirty = true;
@@ -2869,6 +2899,12 @@ bool mzt_ui_tick(mzt_ui *ui, double now_ms) {
 
 bool mzt_ui_is_animating(const mzt_ui *ui) {
     if (ui == NULL) return false;
+    int surface = history_surface(ui);
+    if (surface != 0) {
+        const mzt_history_pane *history = surface == 2 ? &ui->history_modal : &ui->history_view;
+        const mzt_history_scroll *scroll = &history->tabs[ui->history_subtab];
+        if (ush_scroll_is_active(scroll->smooth.core) || scroll->sb.dragging) return true;
+    }
     if (ush_scroll_is_active(ui->list_smooth.core) || ush_scroll_is_active(ui->facet_smooth.core) ||
         ush_scroll_is_active(ui->album_smooth.core) || ush_scroll_is_active(ui->rs_queue_smooth.core) ||
         ush_scroll_is_active(ui->pl_sb_smooth.core) || ush_scroll_is_active(ui->ext_smooth.core) ||
@@ -4239,8 +4275,55 @@ static void sync_art_visible_row(mzt_ipc *ipc, const mzt_ipc_state *st, const mz
     }
 }
 
+static void reset_history_pane(mzt_history_pane *pane) {
+    ush_selection_clear(pane->selection);
+    pane->tabs[0].y = 0.0;
+    mzt_smooth_cancel(&pane->tabs[0].smooth);
+    (void)mzt_overlay_sb_mouse_up(&pane->tabs[0].sb);
+}
+
+void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc) {
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    int surface = history_surface(ui);
+    if (surface == 0 || st == NULL || st->conn != MZT_CONN_CONNECTED ||
+        !st->hello_done || st->protocol_version < 2) {
+        ui->live_history_surface = 0;
+        return;
+    }
+
+    mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
+    const char (*destinations)[96] = (const char (*)[96])ui->hist_dest_selected;
+    size_t dest_count = (size_t)ui->hist_dest_selected_count;
+    if (ui->live_history_surface != surface || ui->live_history_subtab != ui->history_subtab ||
+        ui->live_history_connection != st->connection_generation ||
+        ui->live_seen_scrobble_rev != st->scrobble_push_rev || ui->live_history_dirty) {
+        ui->live_history_surface = surface;
+        ui->live_history_subtab = ui->history_subtab;
+        ui->live_history_connection = st->connection_generation;
+        ui->live_seen_scrobble_rev = st->scrobble_push_rev;
+        ui->live_history_dirty = false;
+        reset_history_pane(&ui->history_view);
+        reset_history_pane(&ui->history_modal);
+        (void)mzt_ipc_fetch_history(ipc, 0, 200, "", destinations, dest_count);
+        (void)mzt_ipc_fetch_history_stats(ipc);
+        (void)mzt_ipc_fetch_scrobblers(ipc);
+        return;
+    }
+
+    if (ui->history_subtab == 0 && st->history_read == MZT_READ_READY && st->history_has_more &&
+        pane->drawn_query_serial == st->history_query_serial && ui->active_modal != MZT_MODAL_CONFIRM_FORGET) {
+        const mzt_history_scroll *scroll = &pane->tabs[0];
+        int row_height = ui->layout.history_row_height >= 18 ? ui->layout.history_row_height : 20;
+        double end = (scroll->y + (double)scroll->viewport.height) / (double)row_height;
+        if (scroll->viewport.height > 0.0f && st->history_count > 0U && end + 24.0 >= (double)st->history_count) {
+            (void)mzt_ipc_fetch_history(ipc, (int)st->history_count, 200, "", destinations, dest_count);
+        }
+    }
+}
+
 void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     if (ui == NULL || ipc == NULL) return;
+    mzt_ui_sync_history(ui, ipc);
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     mzt_rs_queue_sync(ui, st);
     mzt_rs_queue_step_action(ui, ipc, now_ms);
@@ -4620,36 +4703,6 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         mzt_ipc_scrobbler_take_auth_url(ipc, aurl, sizeof(aurl));
         if (aurl[0] != '\0') (void)SDL_OpenURL(aurl);
     }
-    if (ui->view == MZT_VIEW_HISTORY) {
-        const char *dest_id = "";
-        if (ui->history_dest_filter > 0 && (size_t)(ui->history_dest_filter - 1) < st->scrobbler_count) {
-            dest_id = st->scrobblers[ui->history_dest_filter - 1].id;
-        }
-        if (!ui->live_history_requested ||
-            ui->live_seen_scrobble_rev != st->scrobble_push_rev ||
-            ui->live_history_dest_sent != ui->history_dest_filter) {
-            ui->live_history_requested = true;
-            ui->live_seen_scrobble_rev = st->scrobble_push_rev;
-            ui->live_history_dest_sent = ui->history_dest_filter;
-            ui->live_history_req_off = 0;
-            (void)mzt_ipc_fetch_history(ipc, 0, 200, "", dest_id);
-            (void)mzt_ipc_fetch_history_stats(ipc);
-            (void)mzt_ipc_fetch_scrobblers(ipc);
-        } else if (ui->history_subtab == 1 && st->scrobbler_backfill.running &&
-                   now_ms - ui->live_ext_signin_poll_ms >= 1200.0) {
-            ui->live_ext_signin_poll_ms = now_ms;
-            (void)mzt_ipc_fetch_scrobblers(ipc);
-        } else if (ui->history_subtab == 0 && st->history_has_more && !st->history_loading &&
-                   st->history_count > 0U && ui->vis_row_count > 0) {
-            int last_h = ui->vis_rows[ui->vis_row_count - 1].global_index;
-            int next_off = (int)st->history_count;
-            if (last_h >= next_off - 24 && ui->live_history_req_off != next_off) {
-                ui->live_history_req_off = next_off;
-                (void)mzt_ipc_fetch_history(ipc, next_off, 200, "", dest_id);
-            }
-        }
-    }
-
     if (ui->live_seen_track_link_seq != st->ext_track_link_seq) {
         ui->live_seen_track_link_seq = st->ext_track_link_seq;
         mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
@@ -4692,9 +4745,11 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         }
     }
     if (ui->active_sheet == MZT_SHEET_AUTH) {
-        if (!ui->live_ext_vault_requested || ui->live_seen_ext_rev != st->extensions_push_rev) {
-            ui->live_ext_vault_requested = true;
-            (void)mzt_ipc_ext_vault_status(ipc);
+        if (!ui->live_ext_vault_requested || ui->live_seen_vault_ext_rev != st->extensions_push_rev ||
+            ui->live_vault_connection != st->connection_generation) {
+            ui->live_ext_vault_requested = mzt_ipc_ext_vault_status(ipc);
+            ui->live_seen_vault_ext_rev = st->extensions_push_rev;
+            ui->live_vault_connection = st->connection_generation;
         }
         if (st->ext_signin.pending_launch_url[0] != '\0') {
             char lurl[512];
@@ -4834,15 +4889,17 @@ void mzt_close_all_popups(mzt_ui *ui) {
 
 void mzt_ui_cancel_modal_sb_drags(mzt_ui *ui) {
     if (ui == NULL) return;
-    mzt_overlay_scrollbar *sbs[6] = {
+    mzt_overlay_scrollbar *sbs[] = {
         &ui->add_pl_sb,
         &ui->diff_modal_sb,
         &ui->dlg.sb,
         &ui->dlg.combo.sb,
         &ui->ext_mgr_list_sb,
         &ui->ext_mgr_detail_sb,
+        &ui->history_modal.tabs[0].sb,
+        &ui->history_modal.tabs[1].sb,
     };
-    for (size_t i = 0U; i < 6U; ++i) {
+    for (size_t i = 0U; i < sizeof(sbs) / sizeof(sbs[0]); ++i) {
         sbs[i]->dragging = false;
         sbs[i]->hovered = false;
     }
@@ -6589,15 +6646,11 @@ void mzt_hist_dest_clear(mzt_ui *ui) {
     if (ui == NULL) return;
     ui->hist_dest_filter_active = false;
     ui->hist_dest_selected_count = 0;
-    ui->history_dest_filter = 0;
+    ui->live_history_dirty = true;
 }
 
 void mzt_hist_dest_toggle(mzt_ui *ui, const char *dest_id) {
     if (ui == NULL || dest_id == NULL || dest_id[0] == '\0') return;
-    if (!ui->hist_dest_filter_active) {
-        ui->hist_dest_filter_active = true;
-        ui->hist_dest_selected_count = 0;
-    }
     for (int i = 0; i < ui->hist_dest_selected_count; ++i) {
         if (strcmp(ui->hist_dest_selected[i], dest_id) == 0) {
             if (i + 1 < ui->hist_dest_selected_count) {
@@ -6605,10 +6658,8 @@ void mzt_hist_dest_toggle(mzt_ui *ui, const char *dest_id) {
                         (size_t)(ui->hist_dest_selected_count - i - 1) * sizeof(ui->hist_dest_selected[0]));
             }
             ui->hist_dest_selected_count--;
-            if (ui->hist_dest_selected_count == 0) {
-                ui->hist_dest_filter_active = false;
-                ui->history_dest_filter = 0;
-            }
+            ui->hist_dest_filter_active = ui->hist_dest_selected_count > 0;
+            ui->live_history_dirty = true;
             return;
         }
     }
@@ -6620,6 +6671,8 @@ void mzt_hist_dest_toggle(mzt_ui *ui, const char *dest_id) {
         ui->hist_dest_selected_cap = ncap;
     }
     cat_copy(ui->hist_dest_selected[ui->hist_dest_selected_count++], 96U, dest_id);
+    ui->hist_dest_filter_active = true;
+    ui->live_history_dirty = true;
 }
 
 static bool psb_text_matches(const char *haystack, const char *needle, bool fuzzy) {
@@ -6970,19 +7023,144 @@ void mzt_ui_commit_scrob_inline(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
     mzt_ui_cancel_scrob_inline(ui, win);
 }
 
+static bool history_rows_current(const mzt_ui *ui, const mzt_history_pane *pane, const mzt_ipc_state *st) {
+    return pane != NULL && st != NULL && st->conn == MZT_CONN_CONNECTED && st->history_loaded &&
+        !ui->live_history_dirty && ui->history_subtab == 0 &&
+        ui->live_history_surface == history_surface(ui) && ui->live_history_subtab == 0 &&
+        ui->live_history_connection == st->connection_generation &&
+        ui->live_seen_scrobble_rev == st->scrobble_push_rev &&
+        pane->drawn_query_serial == st->history_query_serial;
+}
+
+bool mzt_ui_handle_history_selection_key(mzt_ui *ui, mzt_ipc *ipc, SDL_Keycode key, SDL_Keymod mod) {
+    mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
+    if (pane == NULL) return false;
+
+    bool select_all = key == SDLK_A && (mod & SDL_KMOD_CTRL) != 0;
+    bool play = key == SDLK_RETURN || key == SDLK_KP_ENTER;
+    bool navigate = key == SDLK_UP || key == SDLK_DOWN || key == SDLK_HOME || key == SDLK_END ||
+                    key == SDLK_PAGEUP || key == SDLK_PAGEDOWN;
+    if (ui->history_subtab != 0) return select_all || play || navigate;
+    if (!select_all && !play && !navigate) return false;
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    if (!history_rows_current(ui, pane, st) || st->history_count == 0U) return true;
+
+    size_t focus = 0U;
+    bool has_focus = ush_selection_focus(pane->selection, &focus);
+    if (play) {
+        if (ui->active_modal == MZT_MODAL_NONE && focus < st->history_count) {
+            const mzt_track *track = &st->history_rows[focus].track;
+            if (track->path[0] != '\0') (void)mzt_ipc_play_file(ipc, track->path);
+        }
+        return true;
+    }
+    if (select_all) {
+        (void)ush_selection_select_all(pane->selection, st->history_count);
+        return true;
+    }
+
+    mzt_history_scroll *scroll = &pane->tabs[0];
+    int row_height = ui->layout.history_row_height >= 18 ? ui->layout.history_row_height : 20;
+    int page = (int)fmax(1.0, floor((double)scroll->viewport.height / (double)row_height));
+    int target = (int)focus;
+    switch (key) {
+    case SDLK_HOME: target = 0; break;
+    case SDLK_END: target = (int)st->history_count - 1; break;
+    case SDLK_DOWN: target += has_focus ? 1 : 0; break;
+    case SDLK_UP: target--; break;
+    case SDLK_PAGEDOWN: target += has_focus ? page : page - 1; break;
+    case SDLK_PAGEUP: target -= page; break;
+    default: break;
+    }
+    if (target < 0) target = 0;
+    if ((size_t)target >= st->history_count) target = (int)st->history_count - 1;
+    uint32_t mods = (mod & SDL_KMOD_SHIFT) != 0 ? USH_MOD_SHIFT : USH_MOD_NONE;
+    if (ush_selection_click(pane->selection, (size_t)target, st->history_count, mods) == USH_OK) {
+        double top = (double)target * (double)row_height;
+        scroll->y = fmin(fmax(scroll->y, top + (double)row_height - (double)scroll->viewport.height), top);
+        mzt_smooth_cancel(&scroll->smooth);
+    }
+    return true;
+}
+
+static void history_scrobble_selected(mzt_ui *ui, mzt_history_pane *pane, const mzt_ipc_state *st, mzt_ipc *ipc) {
+    size_t n = 0U;
+    const size_t *rows = history_rows_current(ui, pane, st) ? ush_selection_indices(pane->selection, &n) : NULL;
+    if (n == 0U) {
+        mzt_ui_set_notice(ui, "Select one or more loaded listens to scrobble.");
+        return;
+    }
+
+    if (st->scrobblers_read != MZT_READ_READY) {
+        mzt_ui_set_notice(ui, "Load scrobblers before queuing listens.");
+        return;
+    }
+
+    int64_t *ids = malloc(n * sizeof(*ids));
+    const char **destinations = calloc(st->scrobbler_count, sizeof(*destinations));
+    size_t valid = 0U, dest_count = 0U;
+    if (ids != NULL && destinations != NULL) {
+        for (size_t i = 0; i < n; ++i) {
+            if (rows[i] < st->history_count && st->history_rows[rows[i]].id > 0) {
+                ids[valid++] = st->history_rows[rows[i]].id;
+            }
+        }
+        for (size_t i = 0; i < st->scrobbler_count; ++i) {
+            const mzt_scrobbler_dest *dest = &st->scrobblers[i];
+            if (dest->enabled && mzt_hist_dest_is_selected(ui, dest->id)) destinations[dest_count++] = dest->id;
+        }
+    }
+    if (ids == NULL || (destinations == NULL && st->scrobbler_count != 0U)) {
+        mzt_ui_set_notice_ex(ui, "Could not prepare selected listens.", true, false, 5000);
+    } else if (dest_count == 0U) {
+        mzt_ui_set_notice(ui, "Choose an enabled scrobble destination.");
+    } else if (valid == 0U) {
+        mzt_ui_set_notice(ui, "Select one or more loaded listens to scrobble.");
+    } else if (!mzt_ipc_history_scrobble_selected(ipc, ids, valid, destinations, dest_count)) {
+        mzt_ui_set_notice_ex(ui, "Could not send selected listens.", true, false, 5000);
+    }
+    free(ids);
+    free(destinations);
+}
+
+void mzt_ui_finish_history_forget(mzt_ui *ui, mzt_ipc *ipc, bool confirm) {
+    if (confirm) {
+        const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+        const mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
+        const mzt_history_row *row = NULL;
+        if (history_rows_current(ui, pane, st) &&
+            ui->forget_connection_generation == st->connection_generation &&
+            ui->forget_query_serial == st->history_query_serial) {
+            for (size_t i = 0; i < st->history_count; ++i) {
+                if (st->history_rows[i].id == ui->forget_target_id) {
+                    row = &st->history_rows[i];
+                    break;
+                }
+            }
+        }
+        if (row == NULL) {
+            mzt_ui_set_notice(ui, "The selected listen is no longer loaded. Select it again.");
+        } else if (!mzt_ipc_history_forget_behavior(ipc, row)) {
+            mzt_ui_set_notice_ex(ui, "Could not send the forget request.", true, false, 5000);
+        }
+    }
+    ui->forget_target_id = 0;
+    ui->active_modal = ui->forget_return_modal;
+    mzt_ui_cancel_modal_sb_drags(ui);
+}
+
 bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ipc_state *st,
                                mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || hit == NULL) return false;
+    mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
     switch (hit->kind) {
     case MZT_HHIT_TAB_LOG:
-        mzt_ui_commit_scrob_inline(ui, ipc, win);
-        ui->history_subtab = 0;
-        ui->hist_dest_popover_open = false;
-        return true;
     case MZT_HHIT_TAB_SCROB:
-        ui->history_subtab = 1;
+        mzt_ui_commit_scrob_inline(ui, ipc, win);
+        if (pane != NULL) mzt_smooth_cancel(&pane->tabs[ui->history_subtab].smooth);
+        ui->history_subtab = hit->kind == MZT_HHIT_TAB_LOG ? 0 : 1;
         ui->hist_dest_popover_open = false;
-        if (ipc != NULL) (void)mzt_ipc_fetch_scrobblers(ipc);
+        mzt_ui_sync_history(ui, ipc);
         return true;
     case MZT_HHIT_DEST_BTN:
         ui->hist_dest_popover_open = !ui->hist_dest_popover_open;
@@ -6993,51 +7171,33 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
         }
         return true;
     case MZT_HHIT_ROW:
-        mzt_sel_set_single(ui, hit->index);
-        return true;
-    case MZT_HHIT_BTN_SCROBBLE_SEL: {
-        int64_t ids[64];
-        size_t n = 0U;
-        if (st != NULL && st->history_count > 0U) {
-            if (ui->selected_row_count > 0) {
-                for (int i = 0; i < ui->selected_row_count && n < 64U; ++i) {
-                    int r = ui->selected_rows[i];
-                    if (r >= 0 && (size_t)r < st->history_count) ids[n++] = st->history_rows[r].id;
-                }
-            } else if (ui->selected_row >= 0 && (size_t)ui->selected_row < st->history_count) {
-                ids[n++] = st->history_rows[ui->selected_row].id;
-            }
-        }
-        if (n == 0U && ui->selected_row >= 0) {
-            ids[n++] = (int64_t)(ui->selected_row + 1);
-        }
-        if (n > 0U && ipc != NULL) {
-            (void)mzt_ipc_history_scrobble_selected(ipc, ids, n);
-            mzt_ui_set_notice(ui, "Queued selected listens for scrobbling.");
-        } else {
-            mzt_ui_set_notice(ui, "Select one or more listens to scrobble.");
+        if (history_rows_current(ui, pane, st) && hit->index >= 0) {
+            SDL_Keymod mod = SDL_GetModState();
+            uint32_t mods = 0U;
+            if ((mod & SDL_KMOD_SHIFT) != 0) mods |= USH_MOD_SHIFT;
+            if ((mod & SDL_KMOD_CTRL) != 0) mods |= USH_MOD_CTRL;
+            (void)ush_selection_click(pane->selection, (size_t)hit->index, st->history_count, mods);
         }
         return true;
-    }
+    case MZT_HHIT_BTN_SCROBBLE_SEL:
+        history_scrobble_selected(ui, pane, st, ipc);
+        return true;
     case MZT_HHIT_BTN_FORGET: {
-        ui->forget_target_path[0] = '\0';
-        ui->forget_target_artist[0] = '\0';
-        ui->forget_target_title[0] = '\0';
-        if (st != NULL && ui->selected_row >= 0 && (size_t)ui->selected_row < st->history_count) {
-            const mzt_track *tr = &st->history_rows[ui->selected_row].track;
-            cat_copy(ui->forget_target_path, sizeof(ui->forget_target_path), tr->path);
-            cat_copy(ui->forget_target_artist, sizeof(ui->forget_target_artist), tr->artist);
-            cat_copy(ui->forget_target_title, sizeof(ui->forget_target_title), tr->title);
-        } else if (ui->selected_row >= 0 && ui->selected_row < ui->catalog.track_count) {
-            const mzt_cat_track *tr = &ui->catalog.tracks[ui->selected_row];
-            cat_copy(ui->forget_target_path, sizeof(ui->forget_target_path), tr->path);
-            cat_copy(ui->forget_target_artist, sizeof(ui->forget_target_artist), tr->artist);
-            cat_copy(ui->forget_target_title, sizeof(ui->forget_target_title), tr->title);
-        }
-        if (ui->forget_target_title[0] != '\0' || ui->forget_target_path[0] != '\0') {
+        size_t index = 0U;
+        if (history_rows_current(ui, pane, st) && ush_selection_count(pane->selection) == 1U &&
+            ush_selection_focus(pane->selection, &index) && index < st->history_count &&
+            ush_selection_contains(pane->selection, index) && st->history_rows[index].id > 0 &&
+            st->history_rows[index].track.path[0] != '\0') {
+            const mzt_history_row *row = &st->history_rows[index];
+            ui->forget_target_id = row->id;
+            ui->forget_query_serial = st->history_query_serial;
+            ui->forget_connection_generation = st->connection_generation;
+            ui->forget_return_modal = ui->active_modal;
+            cat_copy(ui->forget_target_title, sizeof(ui->forget_target_title), row->track.title);
+            cat_copy(ui->forget_target_artist, sizeof(ui->forget_target_artist), row->track.artist);
             ui->active_modal = MZT_MODAL_CONFIRM_FORGET;
         } else {
-            mzt_ui_set_notice(ui, "Select a listen entry first.");
+            mzt_ui_set_notice(ui, "Select one loaded listen with a track path.");
         }
         return true;
     }
@@ -7050,13 +7210,8 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
         mzt_ui_set_notice(ui, "Cleared pending scrobble backlog.");
         return true;
     case MZT_HHIT_BTN_REFRESH:
-        if (ipc != NULL) {
-            ui->live_history_requested = false;
-            (void)mzt_ipc_fetch_history(ipc, 0, 200, "", "");
-            (void)mzt_ipc_fetch_history_stats(ipc);
-            (void)mzt_ipc_fetch_scrobblers(ipc);
-        }
-        mzt_ui_set_notice(ui, "Listening history refreshed.");
+        ui->live_history_dirty = true;
+        mzt_ui_sync_history(ui, ipc);
         return true;
     case MZT_HHIT_SCROB_TOGGLE:
         if (ipc != NULL && st != NULL && hit->index >= 0 && (size_t)hit->index < st->scrobbler_count) {
