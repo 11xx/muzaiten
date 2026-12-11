@@ -1,3 +1,3 @@
-umber 0.1.4.0, ref 955aec591e67bf3f93abd8107960f912a3d8fd17, commit 955aec591e67bf3f93abd8107960f912a3d8fd17, unmodified.
+umber 0.1.4.0, ref dcbad59c4b6caeff125a0c63321305180663aef5, commit dcbad59c4b6caeff125a0c63321305180663aef5, unmodified.
 SHA256SUMS covers every vendored file in third_party/umber/.
 To take another revision, run scripts/refresh-umber UMBER_CHECKOUT REF.

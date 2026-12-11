@@ -151,6 +151,8 @@ _Static_assert(sizeof(void *) == 4, "wasm32 pointer size");
 
 IMPORT(open) int wg_open(char *why, size_t why_size, char *described, size_t described_size);
 IMPORT(lenses) int wg_lenses(char *why, size_t why_size);
+IMPORT(max_side) uint32_t wg_max_side(void);
+IMPORT(cache_id) void wg_cache_id(char *out, size_t size);
 IMPORT(texture) int wg_texture(uint32_t slot, int w, int h, const uint8_t *rgba);
 IMPORT(drop) void wg_drop(uint32_t slot);
 IMPORT(target) int wg_target(uint32_t id, int w, int h);
@@ -160,6 +162,7 @@ IMPORT(frame) int wg_frame(frame_args *args);
 IMPORT(done) int wg_done(uint32_t id);
 IMPORT(read) int wg_read(uint32_t id, uint8_t *rgba, size_t capacity);
 IMPORT(times) int wg_times(double frame, double *passes, int capacity);
+IMPORT(frame_status) int wg_frame_status(double frame);
 IMPORT(failure) int wg_failure(char *why, size_t why_size);
 IMPORT(destroy) void wg_destroy(void);
 IMPORT(lost) int wg_lost(void);
@@ -169,6 +172,7 @@ IMPORT(error) void wg_error(char *out, size_t size);
 typedef struct wg {
     umber_backend base;
     char described[256];
+    char cache_id[UMBER_BACKEND_CACHE_ID_SIZE];
     char declined[384];
     char error[512];
     uint32_t next_target;
@@ -216,23 +220,22 @@ umber_backend *umber_webgpu_open(char *why, size_t why_size) {
     }
     w->base.ops = &OPS;
     w->base.split_pipelines = true;
+    uint32_t max_side = wg_max_side();
+    w->base.max_render_width = max_side;
+    w->base.max_render_height = max_side;
     int lens_side = wg_lenses(w->declined, sizeof w->declined);
     w->base.no_lenses = lens_side == 0;
     w->base.no_blur = lens_side <= 0;
-    if (lens_side != 0) {
-        uint32_t side = (uint32_t)(lens_side > 0 ? lens_side : -lens_side);
-        if (side > 1) {
-            w->base.max_render_width = side;
-            w->base.max_render_height = side;
-        }
-        if (lens_side > 0) {
-            w->declined[0] = '\0';
-        } else if (w->declined[0] == '\0') {
+    if (lens_side > 0) {
+        w->declined[0] = '\0';
+    } else if (lens_side < 0) {
+        if (w->declined[0] == '\0') {
             snprintf(w->declined, sizeof w->declined, "the lens blur pass was not made");
         }
     } else if (w->declined[0] == '\0') {
         snprintf(w->declined, sizeof w->declined, "the lens passes were not made");
     }
+    wg_cache_id(w->cache_id, sizeof w->cache_id);
     return &w->base;
 }
 
@@ -854,12 +857,33 @@ static int op_finish(umber_backend *b, umber_record *rec) {
 }
 
 static int op_finished(umber_backend *b, umber_record *rec) {
+    wg *w = (wg *)b;
     char why[384];
-    double first[3];
-    if (wg_failure(why, sizeof why) || wg_times((double)rec->frame, first, 1) < 1) {
-        return 0;
+    if (wg_failure(why, sizeof why)) {
+        snprintf(w->error, sizeof w->error, "finishing frame %llu: %s", (unsigned long long)rec->frame, why);
+        return -2;
     }
-    return op_finish(b, rec);
+    if (wg_lost()) {
+        snprintf(w->error, sizeof w->error, "the WebGPU device was lost");
+        return -2;
+    }
+    int st = wg_frame_status((double)rec->frame);
+    if (st <= 0) {
+        return st;
+    }
+    return op_finish(b, rec) ? 1 : -2;
+}
+
+static void op_info(const umber_backend *b, umber_backend_info *out) {
+    const wg *w = (const wg *)b;
+    out->max_render_width = w->base.max_render_width;
+    out->max_render_height = w->base.max_render_height;
+    out->no_lenses = w->base.no_lenses;
+    out->no_blur = w->base.no_blur;
+    out->background_apart = false;
+    out->lost = wg_lost() != 0;
+    out->device_generation = 1u;
+    snprintf(out->cache_id, sizeof out->cache_id, "%s", w->cache_id);
 }
 
 static int op_prepare(umber_backend *b, const umber_plan *plan) {
@@ -927,6 +951,7 @@ static const umber_backend_ops OPS = {
     .wait_presents = op_wait_presents,
     .finish = op_finish,
     .finished = op_finished,
+    .info = op_info,
     .prepare = op_prepare,
     .memory = op_memory,
     .error = op_error,

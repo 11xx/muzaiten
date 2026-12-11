@@ -115,6 +115,7 @@ export class UmberWebGPU {
     this.rimLenses = [];
     this.downMid = null;
     this.pages = new Map();
+    this.frames = new Map();
     this.times = new Map();
     this.stamps = new Set();
     this.pending = new Set();
@@ -645,6 +646,46 @@ export class UmberWebGPU {
     return 1;
   }
 
+  cacheId() {
+    const info = this.adapterInfo ?? {};
+    const lensMode = this.declined !== null ? "nolens" : this.blurDeclined !== null ? "noblur" : "lens";
+    const maxSide = Math.max(0, Math.min(Number(this.device.limits?.maxTextureDimension2D) || 0, 0x7fffffff));
+    const fields = [
+      String(info.vendor ?? ""),
+      String(info.architecture ?? ""),
+      String(info.device ?? ""),
+      String(info.description ?? ""),
+      info.isFallbackAdapter ? "1" : "0",
+      lensMode,
+      String(maxSide),
+    ];
+    const enc = new TextEncoder();
+    const MASK = (1n << 64n) - 1n;
+    let h1 = 0xcbf29ce484222325n;
+    let h2 = 0x100000001b3n ^ 0x9e3779b97f4a7c15n;
+    const feed = (bytes) => {
+      for (const b of bytes) {
+        const v = BigInt(b);
+        h1 = ((h1 ^ v) * 0x100000001b3n) & MASK;
+        h2 = ((h2 ^ (v + 0x9dn)) * 0x100000001b3n) & MASK;
+      }
+    };
+    for (const field of fields) {
+      const bytes = enc.encode(field);
+      feed(enc.encode(`${bytes.length}:`));
+      feed(bytes);
+      feed([0]);
+    }
+    const digest = `${h1.toString(16).padStart(16, "0")}${h2.toString(16).padStart(16, "0")}`;
+    return `wgpu1:${lensMode}:${digest}`;
+  }
+
+  frameStatusImport(frame) {
+    const entry = this.frames.get(frame);
+    if (entry === undefined) return -1;
+    return entry.done ? 1 : 0;
+  }
+
   timesImport(frame, passes, capacity) {
     const t = this.times.get(frame);
     if (t === undefined) return 0;
@@ -674,6 +715,8 @@ export class UmberWebGPU {
     const g = this;
     return {
       open: (why, whySize, described, describedSize) => g.openImport(why, whySize, described, describedSize),
+      max_side: () => Math.max(0, Math.min(Number(g.device.limits?.maxTextureDimension2D) || 0, 0x7fffffff)),
+      cache_id: (out, size) => g.write(out, size, g.cacheId()),
       lenses: (why, whySize) => {
         const side = Math.max(1, Math.min(g.device.limits.maxTextureDimension2D, 0x7fffffff));
         if (g.declined !== null) {
@@ -724,6 +767,7 @@ export class UmberWebGPU {
       },
       read: (id, rgba, capacity) => g.readImport(id, rgba, capacity),
       times: (frame, passes, capacity) => g.timesImport(frame, passes, capacity),
+      frame_status: (frame) => g.frameStatusImport(frame),
       failure: (out, size) => {
         const held = g.held();
         if (held === null) return 0;
@@ -1198,10 +1242,18 @@ export class UmberWebGPU {
 
   scheduleReadbacks(f, target, timed, stamps, readback) {
     const token = this.opened;
+    const entry = { done: false };
+    this.frames.set(f.frame, entry);
+    while (this.frames.size > 8) {
+      const oldest = this.frames.keys().next().value;
+      this.frames.delete(oldest);
+      this.times.delete(oldest);
+    }
     if (stamps !== null) {
       const kept = (t) => {
+        if (this.frames.get(f.frame) !== entry) return;
         this.times.set(f.frame, t);
-        if (this.times.size > 8) this.times.delete(this.times.keys().next().value);
+        entry.done = true;
       };
       this.track(stamps.mapAsync(GPUMapMode.READ).then(() => {
         if (this.opened !== token) return;
@@ -1214,6 +1266,14 @@ export class UmberWebGPU {
         this.stamps.delete(stamps);
         stamps.destroy();
         this.fail(`timing frame ${f.frame}: ${e?.message ?? e}`);
+      }));
+    } else {
+      this.track(this.device.queue.onSubmittedWorkDone().then(() => {
+        if (this.opened !== token) return;
+        entry.done = true;
+      }, (e) => {
+        if (this.opened !== token) return;
+        this.fail(`completing frame ${f.frame}: ${e?.message ?? e}`);
       }));
     }
     if (readback !== null) {

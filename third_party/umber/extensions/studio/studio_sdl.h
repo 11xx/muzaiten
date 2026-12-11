@@ -221,7 +221,7 @@ static inline int umber_studio_sdl_popout_hidden(const umber_studio_sdl_popout *
         return 1;
     }
     SDL_WindowFlags f = SDL_GetWindowFlags(pop->window);
-    return (pop->hidden || (f & (SDL_WINDOW_OCCLUDED | SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0) ? 1 : 0;
+    return (f & (SDL_WINDOW_OCCLUDED | SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0 ? 1 : 0;
 }
 
 static inline int umber_studio_sdl_popout_open(umber_studio_sdl_popout *pop, const char *title, int width, int height) {
@@ -254,7 +254,7 @@ static inline int umber_studio_sdl_popout_open(umber_studio_sdl_popout *pop, con
     pop->window_id = SDL_GetWindowID(win);
     pop->width = w;
     pop->height = h;
-    pop->hidden = 0;
+    pop->hidden = umber_studio_sdl_popout_hidden(pop);
     pop->canvas.renderer = ren;
     pop->canvas.renderer_id = SDL_GetRendererProperties(ren);
     return 1;
@@ -281,7 +281,11 @@ static inline void umber_studio_sdl_popout_close(umber_studio_sdl_popout *pop) {
 
 static inline int umber_studio_sdl_popout_draw(umber_studio_sdl_popout *pop, umber_studio_ctx *st,
                                                const umber_studio_canvas_ops *override_ops) {
-    if (pop == NULL || st == NULL || pop->renderer == NULL || umber_studio_sdl_popout_hidden(pop)) {
+    int hidden = umber_studio_sdl_popout_hidden(pop);
+    if (pop != NULL) {
+        pop->hidden = hidden;
+    }
+    if (pop == NULL || st == NULL || pop->renderer == NULL || hidden) {
         return 0;
     }
     int pw = 0;
@@ -411,8 +415,9 @@ static inline int umber_studio_sdl_popout_filter_event(umber_studio_sdl_popout *
     }
     if (ev->type == SDL_EVENT_WINDOW_RESIZED || ev->type == SDL_EVENT_WINDOW_EXPOSED ||
         ev->type == SDL_EVENT_WINDOW_SHOWN || ev->type == SDL_EVENT_WINDOW_RESTORED ||
-        ev->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
-        pop->hidden = 0;
+        ev->type == SDL_EVENT_WINDOW_FOCUS_GAINED || ev->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+        ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+        pop->hidden = umber_studio_sdl_popout_hidden(pop);
         if (ev->type == SDL_EVENT_WINDOW_RESIZED) {
             pop->width = ev->window.data1;
             pop->height = ev->window.data2;
@@ -476,7 +481,7 @@ static inline int umber_studio_sdl_popout_filter_event(umber_studio_sdl_popout *
     return 1;
 }
 
-/* Bounded motion coalescer: collapses queued motion on same window, prioritizing button up. */
+/* Bounded motion coalescer: collapses consecutive queued motion on the same window without consuming later events. */
 static inline int umber_studio_sdl_coalesce_motion(SDL_Event *ev, int max_drain) {
     if (ev == NULL || ev->type != SDL_EVENT_MOUSE_MOTION) {
         return 0;
@@ -493,11 +498,6 @@ static inline int umber_studio_sdl_coalesce_motion(SDL_Event *ev, int max_drain)
             *ev = next;
             merged++;
             continue;
-        }
-        if (next.type == SDL_EVENT_MOUSE_BUTTON_UP && next.button.windowID == ev->motion.windowID) {
-            SDL_PeepEvents(&next, 1, SDL_GETEVENT, SDL_EVENT_MOUSE_BUTTON_UP, SDL_EVENT_MOUSE_BUTTON_UP);
-            *ev = next;
-            return merged + 1;
         }
         break;
     }

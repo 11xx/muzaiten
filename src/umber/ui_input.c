@@ -6285,6 +6285,66 @@ static bool dispatch_playlists_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod,
     return false;
 }
 
+static bool release_text_drags(mzt_ui *ui) {
+    bool handled = false;
+    if (p6_text_input_mouse_up(&ui->search_input)) handled = true;
+    if (p6_text_input_mouse_up(&ui->ext_search_input)) handled = true;
+    if (p6_text_input_mouse_up(&ui->ext_install_input)) handled = true;
+    if (p6_text_input_mouse_up(&ui->ext_signin_text_input)) handled = true;
+    if (p6_text_input_mouse_up(&ui->filter_artists_input)) handled = true;
+    if (p6_text_input_mouse_up(&ui->filter_albums_input)) handled = true;
+    if (p6_text_input_mouse_up(&ui->filter_tracks_input)) handled = true;
+    if (p6_text_input_mouse_up(&ui->psb_input)) handled = true;
+    if (p6_text_input_mouse_up(&ui->scrob_inline_input)) handled = true;
+    if (p6_text_input_mouse_up(&ui->modal_text_input)) handled = true;
+    if (mzt_dialogs_handle_mouse_up(ui)) handled = true;
+    return handled;
+}
+
+static bool release_scrollbar_drags(mzt_ui *ui) {
+    bool handled = false;
+    if (mzt_overlay_sb_mouse_up(&ui->list_sb)) handled = true;
+    if (mzt_overlay_sb_mouse_up(&ui->facet_sb)) handled = true;
+    if (mzt_overlay_sb_mouse_up(&ui->pl_sb_sb)) handled = true;
+    if (mzt_overlay_sb_mouse_up(&ui->album_sb)) handled = true;
+    if (mzt_overlay_sb_mouse_up(&ui->rs_queue_sb)) handled = true;
+    if (mzt_overlay_sb_mouse_up(&ui->ext_sb)) handled = true;
+    if (mzt_overlay_sb_mouse_up(&ui->add_pl_sb)) handled = true;
+    if (mzt_overlay_sb_mouse_up(&ui->diff_modal_sb)) handled = true;
+    if (mzt_overlay_sb_mouse_up(&ui->ext_mgr_list_sb)) handled = true;
+    if (mzt_overlay_sb_mouse_up(&ui->ext_mgr_detail_sb)) handled = true;
+    for (int ci = 0; ci < ui->ext_sec_scroll_cap; ++ci) {
+        if (ui->ext_sec_sb != NULL && mzt_overlay_sb_h_mouse_up(&ui->ext_sec_sb[ci])) {
+            handled = true;
+        }
+    }
+    return handled;
+}
+
+void mzt_ui_cancel_interaction(mzt_ui *ui, SDL_Window *win) {
+    if (ui == NULL) return;
+    (void)release_text_drags(ui);
+    (void)release_scrollbar_drags(ui);
+    mzt_ui_cancel_modal_sb_drags(ui);
+    ui->seek_dragging = false;
+    ui->row_drag_armed = false;
+    ui->row_drag_active = false;
+    ui->row_drag_src_row = -1;
+    ui->row_drag_drop_row = -1;
+    ui->drag_splitter = MZT_SPLIT_NONE;
+    ui->drag_col_handle = -1;
+    ui->drag_col_is_ext = false;
+    ui->drag_col_reorder_vis = -1;
+    ui->drag_col_reorder_active = false;
+    ui->drag_col_reorder_is_ext = false;
+    ui->drag_col_last_swap_dir = 0;
+    ui->drag_tab_view = -1;
+    ui->drag_tab_active = false;
+    ui->drag_tab_last_swap_dir = 0;
+    if (win != NULL) (void)SDL_CaptureMouse(false);
+    mzt_ui_sync_cursor(ui, 0);
+}
+
 bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || ev == NULL || ipc == NULL) return false;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
@@ -6744,17 +6804,7 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         if (ev->button.button != SDL_BUTTON_LEFT) return false;
         bool handled = false;
 
-        if (p6_text_input_mouse_up(&ui->search_input)) handled = true;
-        if (p6_text_input_mouse_up(&ui->ext_search_input)) handled = true;
-        if (p6_text_input_mouse_up(&ui->ext_install_input)) handled = true;
-        if (p6_text_input_mouse_up(&ui->ext_signin_text_input)) handled = true;
-        if (p6_text_input_mouse_up(&ui->filter_artists_input)) handled = true;
-        if (p6_text_input_mouse_up(&ui->filter_albums_input)) handled = true;
-        if (p6_text_input_mouse_up(&ui->filter_tracks_input)) handled = true;
-        if (p6_text_input_mouse_up(&ui->psb_input)) handled = true;
-        if (p6_text_input_mouse_up(&ui->scrob_inline_input)) handled = true;
-        if (p6_text_input_mouse_up(&ui->modal_text_input)) handled = true;
-        if (mzt_dialogs_handle_mouse_up(ui)) handled = true;
+        handled = release_text_drags(ui);
 
         if (ui->seek_dragging) {
             ui->seek_dragging = false;
@@ -6801,21 +6851,7 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             }
         }
 
-        if (mzt_overlay_sb_mouse_up(&ui->list_sb)) handled = true;
-        if (mzt_overlay_sb_mouse_up(&ui->facet_sb)) handled = true;
-        if (mzt_overlay_sb_mouse_up(&ui->pl_sb_sb)) handled = true;
-        if (mzt_overlay_sb_mouse_up(&ui->album_sb)) handled = true;
-        if (mzt_overlay_sb_mouse_up(&ui->rs_queue_sb)) handled = true;
-        if (mzt_overlay_sb_mouse_up(&ui->ext_sb)) handled = true;
-        if (mzt_overlay_sb_mouse_up(&ui->add_pl_sb)) handled = true;
-        if (mzt_overlay_sb_mouse_up(&ui->diff_modal_sb)) handled = true;
-        if (mzt_overlay_sb_mouse_up(&ui->ext_mgr_list_sb)) handled = true;
-        if (mzt_overlay_sb_mouse_up(&ui->ext_mgr_detail_sb)) handled = true;
-        for (int ci = 0; ci < ui->ext_sec_scroll_cap; ++ci) {
-            if (ui->ext_sec_sb != NULL && mzt_overlay_sb_h_mouse_up(&ui->ext_sec_sb[ci])) {
-                handled = true;
-            }
-        }
+        if (release_scrollbar_drags(ui)) handled = true;
 
         if (ui->drag_splitter != MZT_SPLIT_NONE) {
             commit_splitter_drag(ui);

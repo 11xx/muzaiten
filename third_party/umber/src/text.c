@@ -43,6 +43,8 @@ enum {
     BOLD = 600,
     PAD = 1, /* clear pixels around each glyph in the atlas */
     DIRTY_MERGE_OVERHEAD = 512,
+    INK_CACHE_SETS = 2048,
+    INK_CACHE_WAYS = 2,
 };
 
 static const uint64_t GOLDEN_64 = 0x9E3779B97F4A7C15ULL;
@@ -198,6 +200,12 @@ typedef struct tile {
     uint64_t packed_since;
 } tile;
 
+typedef struct glyph_ink {
+    uint64_t serial;
+    uint32_t glyph_id;
+    int16_t left, width, top, height;
+} glyph_ink;
+
 struct umber_text {
     FT_Library ft;
     face faces[MAX_FACES];
@@ -232,6 +240,8 @@ struct umber_text {
     measure_gen measure_hot[2];
     int measure_hot_active;
     uint32_t measure_scratch[MEASURE_MAX_ENTRY_BREAKS];
+    glyph_ink ink_cache[INK_CACHE_SETS][INK_CACHE_WAYS];
+    uint8_t ink_victim[INK_CACHE_SETS];
     struct run *split;
     int split_capacity;
     placed_run *place_runs;
@@ -885,6 +895,19 @@ static float layout_scale(const sized *s) {
 }
 
 static bool ink_of(umber_text *t, sized *s, uint32_t id, run_glyph *g) {
+    uint64_t h = (s->serial * GOLDEN_64) ^ ((uint64_t)id * 1099511628211ULL);
+    h ^= h >> 33;
+    uint32_t set = (uint32_t)h & (INK_CACHE_SETS - 1u);
+    glyph_ink *ways = t->ink_cache[set];
+    for (int w = 0; w < INK_CACHE_WAYS; w++) {
+        if (ways[w].serial == s->serial && ways[w].glyph_id == id) {
+            g->left = ways[w].left;
+            g->width = ways[w].width;
+            g->top = ways[w].top;
+            g->height = ways[w].height;
+            return true;
+        }
+    }
     if (freetype_failed(t, FT_Load_Glyph(s->ft, id, s->flags), "loading a glyph to measure it")) {
         return false;
     }
@@ -892,19 +915,19 @@ static bool ink_of(umber_text *t, sized *s, uint32_t id, run_glyph *g) {
     FT_Pos l = slot->bitmap_left;
     FT_Pos w = slot->bitmap.width;
     FT_Pos top = slot->bitmap_top;
-    FT_Pos h = slot->bitmap.rows;
-    if (l == 0 && w == 0 && top == 0 && h == 0) {
+    FT_Pos h_px = slot->bitmap.rows;
+    if (l == 0 && w == 0 && top == 0 && h_px == 0) {
         l = (FT_Pos)floor((double)slot->metrics.horiBearingX / 64.0);
         FT_Pos right = (FT_Pos)ceil((double)(slot->metrics.horiBearingX + slot->metrics.width) / 64.0);
         w = right > l ? right - l : 0;
         top = (FT_Pos)ceil((double)slot->metrics.horiBearingY / 64.0);
-        h = slot->metrics.height > 0 ? (FT_Pos)ceil((double)slot->metrics.height / 64.0) + 1 : 0;
+        h_px = slot->metrics.height > 0 ? (FT_Pos)ceil((double)slot->metrics.height / 64.0) + 1 : 0;
     }
     float ratio = layout_scale(s);
     float left = roundf((float)l * ratio);
     float width = roundf((float)w * ratio) + s->bold;
     float top_s = roundf((float)top * ratio);
-    float height_s = roundf((float)h * ratio);
+    float height_s = roundf((float)h_px * ratio);
     if (!(left >= INT16_MIN && left <= INT16_MAX && width >= INT16_MIN && width <= INT16_MAX && top_s >= INT16_MIN &&
           top_s <= INT16_MAX && height_s >= 0 && height_s <= INT16_MAX)) {
         snprintf(t->error, sizeof t->error, "glyph ink exceeds the supported range");
@@ -914,6 +937,25 @@ static bool ink_of(umber_text *t, sized *s, uint32_t id, run_glyph *g) {
     g->width = (int16_t)width;
     g->top = (int16_t)top_s;
     g->height = (int16_t)height_s;
+    int slot_way = -1;
+    for (int i = 0; i < INK_CACHE_WAYS; i++) {
+        if (ways[i].serial == 0) {
+            slot_way = i;
+            break;
+        }
+    }
+    if (slot_way < 0) {
+        slot_way = t->ink_victim[set] & (INK_CACHE_WAYS - 1u);
+        t->ink_victim[set] = (uint8_t)(slot_way + 1);
+    }
+    ways[slot_way] = (glyph_ink){
+        .serial = s->serial,
+        .glyph_id = id,
+        .left = g->left,
+        .width = g->width,
+        .top = g->top,
+        .height = g->height,
+    };
     return true;
 }
 

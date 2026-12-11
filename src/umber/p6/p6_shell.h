@@ -15,6 +15,8 @@ static inline p6_status p6_shell_status(ush_status status) {
     case USH_ERR_SYNTAX: return P6_ERR_INVALID_UTF8;
     case USH_ERR_DENIED: return P6_ERR_PROTECTED;
     case USH_ERR_IO:
+    case USH_ERR_TIMEOUT:
+    case USH_ERR_BUSY:
     case USH_ERR_UNAVAILABLE: return P6_ERR_IO;
     }
     return P6_ERR_INVALID_ARG;

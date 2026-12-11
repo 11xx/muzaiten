@@ -202,6 +202,7 @@ typedef struct umber_backend_ops {
     int (*wait_presents)(umber_target *t, uint32_t max_in_flight, uint64_t timeout_ns);
     int (*finish)(umber_backend *b, umber_record *record);
     int (*finished)(umber_backend *b, umber_record *record);
+    void (*info)(const umber_backend *b, umber_backend_info *out);
     int (*prepare)(umber_backend *b, const umber_plan *plan);
     uint64_t (*memory)(umber_backend *b);
     const char *(*error)(umber_backend *b);

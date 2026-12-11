@@ -25,6 +25,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -490,6 +491,23 @@ typedef struct mzt_renderer_image {
     uint8_t *rgba;
 } mzt_renderer_image;
 
+#define MZT_STUDIO_IDLE_NS UINT64_C(3000000)
+#define MZT_CAPTURE_TIMEOUT_NS UINT64_C(5000000000)
+#define MZT_FINISH_TIMEOUT_NS UINT64_C(100000000)
+
+#if MUZAITEN_UMBER_DEV_TOOLS
+typedef enum mzt_overlay_state {
+    MZT_OVERLAY_CLOSED,
+    MZT_OVERLAY_ARMED,
+    MZT_OVERLAY_DRAWING,
+} mzt_overlay_state;
+
+typedef struct mzt_host_studio_overlay {
+    _Atomic mzt_overlay_state state;
+    struct mzt_renderer *renderer;
+} mzt_host_studio_overlay;
+#endif
+
 struct mzt_renderer {
     mzt_backend_pref pref;
     bool offscreen_only;
@@ -513,17 +531,14 @@ struct mzt_renderer {
     ush_host *host;
     ush_present_mode present_mode;
     umber_text_optics text_optics;
-    mzt_renderer_wake_fn wake_fn;
-    void *wake_user_data;
+    bool image_backpressured;
+    bool studio_retry;
 
     SDL_Window *window;
     bool window_is_vulkan_wsi;
     bool hidden_by_app;
 
-    /* Direct visibility / busy-retry state used when r->host == NULL (offscreen or fallback). */
-    bool direct_occluded;
-    bool direct_hidden;
-    bool direct_minimized;
+    /* Presentation state for the direct-WSI renderer. */
     bool direct_last_presented;
     bool direct_last_busy;
     bool direct_pending_retry;
@@ -540,6 +555,7 @@ struct mzt_renderer {
     bool governor_enabled;
     bool explicit_glass_override;
     umber_record direct_gov_records[2];
+    umber_record direct_wsi_record;
     bool direct_gov_pending[2];
     uint32_t direct_gov_lenses[2];
     int direct_gov_next;
@@ -582,6 +598,8 @@ struct mzt_renderer {
     const mzt_ui *hook_ui;
     mzt_studio_bridge *hook_studio;
     umber_record last_record;
+    mzt_host_studio_overlay *host_overlay;
+    bool studio_recording_pending;
 #endif
 
     char badge[96];
@@ -763,13 +781,59 @@ void mzt_renderer_scale(const mzt_renderer *r, float *out_scale_x, float *out_sc
     if (out_scale_y != NULL) *out_scale_y = ts;
 }
 
-void mzt_renderer_set_wake_callback(mzt_renderer *r, mzt_renderer_wake_fn fn, void *user_data) {
-    if (r == NULL) return;
-    r->wake_fn = fn;
-    r->wake_user_data = user_data;
-    if (r->host != NULL) {
-        ush_host_set_wake_callback(r->host, fn, user_data);
+bool mzt_renderer_begin_frame(mzt_renderer *r, ush_geometry_snapshot *out_geom) {
+    if (r != NULL && r->host != NULL) {
+        bool drawable = ush_host_begin_frame(r->host, out_geom);
+        return drawable && !r->hidden_by_app;
     }
+    if (out_geom != NULL) *out_geom = mzt_renderer_geometry(r);
+    return mzt_renderer_is_drawable(r);
+}
+
+void mzt_renderer_set_wake_callback(mzt_renderer *r, ush_host_wake_typed_fn fn, void *user_data) {
+    if (r != NULL && r->host != NULL) {
+        ush_host_set_typed_wake_callback(r->host, fn, user_data);
+    }
+}
+
+bool mzt_renderer_service_host(mzt_renderer *r) {
+    if (r == NULL || r->host == NULL) return false;
+    uint32_t flags = ush_host_take_wake_flags(r->host);
+    if ((flags & USH_WAKE_PRESENT) != 0U) {
+        (void)ush_host_present_pending(r->host);
+    }
+    bool redraw = ush_host_take_redraw_needed(r->host) || (flags & USH_WAKE_REDRAW) != 0U;
+    if ((flags & USH_WAKE_RETIREMENT) != 0U && r->image_backpressured) {
+        r->image_backpressured = false;
+        redraw = true;
+    }
+    if ((flags & USH_WAKE_FAILURE) != 0U) {
+        char error[256];
+        bool backend_lost = false, surface_lost = false;
+        while (ush_host_take_worker_failure(r->host, error, sizeof(error), &backend_lost, &surface_lost)) {
+            fprintf(stderr, "muzaiten-umber: render worker failed (backend_lost=%d, surface_lost=%d): %s\n",
+                    backend_lost, surface_lost, error);
+        }
+        uint32_t slot;
+        while (ush_host_take_image_error(r->host, &slot, error, sizeof(error))) {
+            fprintf(stderr, "muzaiten-umber: image upload failed (slot=%u): %s\n", slot, error);
+        }
+    }
+    return redraw || r->studio_retry;
+}
+
+bool mzt_renderer_image_backpressured(const mzt_renderer *r) {
+    return r != NULL && r->image_backpressured;
+}
+
+bool mzt_renderer_studio_ready(const mzt_renderer *r) {
+#if MUZAITEN_UMBER_DEV_TOOLS
+    return r == NULL || r->host_overlay == NULL ||
+           atomic_load(&r->host_overlay->state) != MZT_OVERLAY_DRAWING;
+#else
+    (void)r;
+    return true;
+#endif
 }
 
 bool mzt_renderer_host_stats(const mzt_renderer *r, ush_host_stats *out_stats) {
@@ -909,6 +973,15 @@ static void mzt_combined_overlay(void *data, const umber_overlay_view *view, umb
     if (r == NULL || r->suppress_overlay || r->hook_studio == NULL) return;
     mzt_studio_bridge_draw_vk_overlay(r->hook_studio, r->hook_ui, view, sink);
 }
+
+static void mzt_host_overlay(void *data, const umber_overlay_view *view, umber_overlay_sink *sink) {
+    mzt_host_studio_overlay *overlay = data;
+    mzt_overlay_state expected = MZT_OVERLAY_ARMED;
+    if (!atomic_compare_exchange_strong(&overlay->state, &expected, MZT_OVERLAY_DRAWING)) return;
+    mzt_renderer *r = overlay->renderer;
+    mzt_studio_bridge_draw_vk_overlay(r->hook_studio, r->hook_ui, view, sink);
+    atomic_store(&overlay->state, MZT_OVERLAY_CLOSED);
+}
 #endif
 
 static void replay_images_to_vk(mzt_renderer *r) {
@@ -924,18 +997,21 @@ bool mzt_renderer_set_image(mzt_renderer *r, uint32_t slot, int w, int h, const 
     if (r == NULL || slot < 1U || slot > (uint32_t)MZT_RENDERER_MAX_IMAGES || w <= 0 || h <= 0 || rgba == NULL) {
         return false;
     }
+    if ((size_t)w > SIZE_MAX / 4U / (size_t)h) return false;
     size_t bytes = (size_t)w * (size_t)h * 4U;
+    mzt_renderer_image *image = &r->images[slot];
+    if (r->host != NULL && image->rgba != NULL && image->width == w && image->height == h &&
+        memcmp(image->rgba, rgba, bytes) == 0) {
+        return true;
+    }
     uint8_t *copy = (uint8_t *)malloc(bytes);
     if (copy == NULL) return false;
     memcpy(copy, rgba, bytes);
-    free(r->images[slot].rgba);
-    r->images[slot].rgba = copy;
-    r->images[slot].width = w;
-    r->images[slot].height = h;
-
     bool ok = true;
     if (r->host != NULL) {
-        ok = (ush_host_set_image(r->host, slot, w, h, copy) == USH_OK);
+        ush_status status = ush_host_set_image(r->host, slot, w, h, copy);
+        if (status == USH_ERR_BUSY) r->image_backpressured = true;
+        ok = status == USH_OK;
     } else {
         if (r->cpu != NULL) {
             ok = umber_cpu_set_image(r->cpu, slot, w, h, copy) && ok;
@@ -944,7 +1020,13 @@ bool mzt_renderer_set_image(mzt_renderer *r, uint32_t slot, int w, int h, const 
             ok = (umber_image(r->vk_core, slot, w, h, copy) != 0) && ok;
         }
     }
-    return ok;
+    if (!ok) {
+        free(copy);
+        return false;
+    }
+    free(image->rgba);
+    *image = (mzt_renderer_image){.rgba = copy, .width = w, .height = h};
+    return true;
 }
 
 bool mzt_renderer_get_image(const mzt_renderer *r, uint32_t slot,
@@ -960,9 +1042,6 @@ bool mzt_renderer_get_image(const mzt_renderer *r, uint32_t slot,
 
 static void attach_vk_overlay(mzt_renderer *r) {
     if (r == NULL || r->vk_core == NULL) return;
-    if (r->host != NULL) {
-        (void)ush_host_wait_idle(r->host);
-    }
     if (r->explicit_glass_override) {
         if (r->host != NULL) {
             ush_host_set_glass_mode(r->host, r->glass_mode);
@@ -975,7 +1054,20 @@ static void attach_vk_overlay(mzt_renderer *r) {
         mzt_studio_bridge_set_overlay_target(r->hook_studio, r->host != NULL ? NULL : r->vk_target);
     }
     mzt_renderer_sync_studio_recording(r);
-    (void)umber_overlay(r->vk_core, mzt_combined_overlay, r);
+    if (r->host == NULL) {
+        (void)umber_overlay(r->vk_core, mzt_combined_overlay, r);
+    } else if (r->host_overlay == NULL) {
+        mzt_host_studio_overlay *overlay = calloc(1, sizeof(*overlay));
+        if (overlay != NULL) {
+            atomic_init(&overlay->state, MZT_OVERLAY_CLOSED);
+            overlay->renderer = r;
+            if (umber_overlay(r->vk_core, mzt_host_overlay, overlay)) {
+                r->host_overlay = overlay;
+            } else {
+                free(overlay);
+            }
+        }
+    }
 #endif
 }
 
@@ -1519,6 +1611,18 @@ static void direct_gov_observe(mzt_renderer *r, const umber_record *rec, uint32_
     }
 }
 
+static void direct_gov_poll(mzt_renderer *r) {
+    for (int i = 0; i < 2; ++i) {
+        if (!r->direct_gov_pending[i]) continue;
+        umber_record *rec = &r->direct_gov_records[i];
+        umber_poll_status status = umber_poll_record(r->vk_core, rec);
+        if (status == UMBER_POLL_PENDING) continue;
+        if (status == UMBER_POLL_COMPLETE) direct_gov_observe(r, rec, r->direct_gov_lenses[i]);
+        umber_forget_record(r->vk_core, rec);
+        r->direct_gov_pending[i] = false;
+    }
+}
+
 void mzt_renderer_destroy(mzt_renderer *r) {
     if (r == NULL) return;
 
@@ -1534,15 +1638,14 @@ void mzt_renderer_destroy(mzt_renderer *r) {
     pthread_mutex_destroy(&r->vk_async.mu);
 
     if (r->host != NULL) {
-        ush_host_set_wake_callback(r->host, NULL, NULL);
-        r->wake_fn = NULL;
-        r->wake_user_data = NULL;
-        (void)ush_host_wait_idle(r->host);
+        ush_host_set_typed_wake_callback(r->host, NULL, NULL);
 #if MUZAITEN_UMBER_DEV_TOOLS
-        if (r->vk_core != NULL) {
+        if (r->host_overlay != NULL &&
+            ush_host_wait_idle_timeout(r->host, MZT_FINISH_TIMEOUT_NS) == USH_OK) {
             (void)umber_overlay(r->vk_core, NULL, NULL);
-            umber_forget_record(r->vk_core, &r->last_record);
+            free(r->host_overlay);
         }
+        /* A retiring worker can still enter its closed overlay gate after host close times out. */
 #endif
         ush_host_close(r->host);
         r->host = NULL;
@@ -1709,7 +1812,6 @@ void mzt_renderer_set_hidden(mzt_renderer *r, bool hidden) {
         bool ignored = false;
         (void)ush_host_observe_window_event(r->host, &synth, &ignored);
     } else {
-        r->direct_hidden = hidden;
         if (hidden) r->direct_pending_retry = false;
     }
     rnd_vlog(r, "window %s", hidden ? "hidden (tray)" : "shown (tray)");
@@ -1759,46 +1861,36 @@ bool mzt_renderer_observe_window_event(mzt_renderer *r, const SDL_Event *ev, boo
     } else {
         switch (ev->type) {
         case SDL_EVENT_WINDOW_OCCLUDED:
-            r->direct_occluded = true;
             r->direct_pending_retry = false;
             handled = true;
             rnd_vlog(r, "window occluded: pausing draws");
             break;
         case SDL_EVENT_WINDOW_HIDDEN:
-            r->direct_hidden = true;
             r->direct_pending_retry = false;
             handled = true;
             rnd_vlog(r, "window hidden: pausing draws");
             break;
         case SDL_EVENT_WINDOW_MINIMIZED:
-            r->direct_minimized = true;
             r->direct_pending_retry = false;
             handled = true;
             rnd_vlog(r, "window minimized: pausing draws");
             break;
         case SDL_EVENT_WINDOW_SHOWN:
-            r->direct_hidden = false;
-            r->direct_occluded = false;
             needs_redraw = true;
             handled = true;
             rnd_vlog(r, "window shown: forcing redraw");
             break;
         case SDL_EVENT_WINDOW_RESTORED:
-            r->direct_minimized = false;
-            r->direct_occluded = false;
-            r->direct_hidden = false;
             needs_redraw = true;
             handled = true;
             rnd_vlog(r, "window restored: forcing redraw");
             break;
         case SDL_EVENT_WINDOW_EXPOSED:
-            r->direct_occluded = false;
             needs_redraw = true;
             handled = true;
             rnd_vlog(r, "window exposed: forcing redraw");
             break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
-            r->direct_occluded = false;
             needs_redraw = true;
             handled = true;
             rnd_vlog(r, "window focus gained: forcing redraw");
@@ -1841,7 +1933,6 @@ bool mzt_renderer_is_drawable(const mzt_renderer *r) {
     if (r->host != NULL) {
         return ush_host_is_drawable(r->host);
     }
-    if (r->direct_occluded || r->direct_hidden || r->direct_minimized) return false;
     if (r->window != NULL) {
         SDL_WindowFlags f = SDL_GetWindowFlags(r->window);
         if ((f & (SDL_WINDOW_OCCLUDED | SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0U) {
@@ -1854,7 +1945,7 @@ bool mzt_renderer_is_drawable(const mzt_renderer *r) {
 bool mzt_renderer_has_pending_retry(const mzt_renderer *r) {
     if (r == NULL) return false;
     if (r->host != NULL) {
-        return ush_host_has_pending_retry(r->host);
+        return r->studio_retry || ush_host_has_pending_retry(r->host);
     }
     return r->direct_pending_retry;
 }
@@ -1954,9 +2045,11 @@ void mzt_renderer_set_studio_hooks(mzt_renderer *r, const mzt_ui *ui, mzt_studio
 void mzt_renderer_sync_studio_recording(mzt_renderer *r) {
 #if MUZAITEN_UMBER_DEV_TOOLS
     if (r == NULL || r->vk_core == NULL) return;
-    if (r->host != NULL) {
-        (void)ush_host_wait_idle(r->host);
+    if (r->host != NULL && ush_host_wait_idle_timeout(r->host, MZT_STUDIO_IDLE_NS) != USH_OK) {
+        r->studio_recording_pending = true;
+        return;
     }
+    r->studio_recording_pending = false;
     if (r->hook_studio != NULL && mzt_studio_bridge_needs_recording(r->hook_studio)) {
         umber_recording(r->vk_core,
                         UMBER_RECORD_ELEMENTS | UMBER_RECORD_PASSES | UMBER_RECORD_LENSES |
@@ -2060,10 +2153,10 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
     if (r->host != NULL) {
         ush_geometry_snapshot local_geom;
         const ush_geometry_snapshot *submit_geom = geom;
-        if (submit_geom == NULL) {
-            local_geom = ush_host_geometry(r->host);
-            submit_geom = &local_geom;
-        }
+        bool drawable = submit_geom != NULL ? mzt_renderer_is_drawable(r)
+                                            : mzt_renderer_begin_frame(r, &local_geom);
+        if (submit_geom == NULL) submit_geom = &local_geom;
+        r->studio_retry = false;
 #if MUZAITEN_UMBER_DEV_TOOLS
         bool has_studio_ov = !skip_overlay && r->hook_studio != NULL &&
                              mzt_studio_bridge_has_overlay(r->hook_studio);
@@ -2071,10 +2164,10 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
         bool has_studio_ov = false;
 #endif
         if (capture) {
-            (void)ush_host_wait_idle(r->host);
             uint8_t *cap_rgba = NULL;
             int cw = 0, ch = 0;
-            ok = (ush_host_capture_rgba(r->host, frame, &cap_rgba, &cw, &ch) == USH_OK) &&
+            ok = (ush_host_capture_rgba_timeout(r->host, frame, MZT_CAPTURE_TIMEOUT_NS,
+                                               &cap_rgba, &cw, &ch) == USH_OK) &&
                  cap_rgba != NULL && cw > 0 && ch > 0 && ensure_rgba_buf(r, cw, ch);
             if (ok) {
                 memcpy(r->rgba_buf, cap_rgba, (size_t)cw * (size_t)ch * 4U);
@@ -2082,7 +2175,7 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
                 r->captured_height = ch;
             }
             free(cap_rgba);
-        } else if (!mzt_renderer_is_drawable(r)) {
+        } else if (!drawable) {
             r->suppress_overlay = prev_sup;
             return true;
         } else if (has_studio_ov && !r->vk_active) {
@@ -2124,14 +2217,24 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
             free(tmp_cmds);
 #endif
         } else {
-            if (has_studio_ov) {
-                /* Synchronize when dev-tools overlay callback reads UI/Studio state on worker. */
-                (void)ush_host_wait_idle(r->host);
-            }
+#if MUZAITEN_UMBER_DEV_TOOLS
+            if (r->studio_recording_pending) mzt_renderer_sync_studio_recording(r);
+            bool try_overlay = has_studio_ov && r->host_overlay != NULL;
+            bool armed = try_overlay && ush_host_wait_idle_timeout(r->host, MZT_STUDIO_IDLE_NS) == USH_OK;
+            if (armed) atomic_store(&r->host_overlay->state, MZT_OVERLAY_ARMED);
+#endif
             ok = (ush_host_submit_frame_for_geometry(r->host, frame, submit_geom) == USH_OK);
-            if (has_studio_ov) {
-                (void)ush_host_wait_idle(r->host);
+#if MUZAITEN_UMBER_DEV_TOOLS
+            if (armed) {
+                (void)ush_host_wait_idle_timeout(r->host, MZT_STUDIO_IDLE_NS);
+                /* Revoke an unused lease. An entered callback owns Studio until it releases it. */
+                mzt_overlay_state expected = MZT_OVERLAY_ARMED;
+                bool unused = atomic_compare_exchange_strong(&r->host_overlay->state, &expected, MZT_OVERLAY_CLOSED);
+                r->studio_retry = unused && ok;
+            } else if (try_overlay) {
+                r->studio_retry = ok;
             }
+#endif
         }
         mzt_renderer_poll_stats(r);
     } else if (r->vk_active && r->vk_core != NULL && r->vk_target != NULL) {
@@ -2147,10 +2250,11 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
         studio_rec = rec;
 #endif
         if (r->vk_target_is_window) {
+            uint32_t flags = 0U;
             if (capture) {
                 direct_gov_forget_pending(r);
-                umber_record *draw_rec = rec != NULL ? rec : (want_gov ? &r->direct_gov_records[0] : NULL);
-                if (draw_rec != NULL) memset(draw_rec, 0, sizeof(*draw_rec));
+                umber_record *draw_rec = rec != NULL ? rec : &r->direct_wsi_record;
+                memset(draw_rec, 0, sizeof(*draw_rec));
                 int cap_fmt = umber_vulkan_capture_presented(r->vk_target);
                 if (cap_fmt == 0) {
                     umber_target_capture(r->vk_target);
@@ -2159,9 +2263,8 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
                 if (ok) {
                     ok = umber_finish(r->vk_core, draw_rec) != 0;
                 }
-                if (!ok && draw_rec != NULL) {
-                    umber_forget_record(r->vk_core, draw_rec);
-                }
+                flags = draw_rec->flags;
+                if (!ok) umber_forget_record(r->vk_core, draw_rec);
                 if (ok) {
                     if (want_gov && draw_rec != NULL) {
                         direct_gov_observe(r, draw_rec, draw_rec->lenses);
@@ -2180,54 +2283,52 @@ static bool draw_internal(mzt_renderer *r, const umber_frame *frame,
                     }
                 }
             } else {
-                umber_record *draw_rec = rec;
+                umber_record *draw_rec = rec != NULL ? rec : &r->direct_wsi_record;
                 int gov_slot = -1;
                 if (want_gov) {
-                    gov_slot = r->direct_gov_next & 1;
-                    if (r->direct_gov_pending[gov_slot]) {
-                        if (umber_finish(r->vk_core, &r->direct_gov_records[gov_slot]) != 0) {
-                            direct_gov_observe(r, &r->direct_gov_records[gov_slot],
-                                               r->direct_gov_lenses[gov_slot]);
+                    direct_gov_poll(r);
+                    for (int i = 0; i < 2; ++i) {
+                        int slot = (r->direct_gov_next + i) & 1;
+                        if (!r->direct_gov_pending[slot]) {
+                            gov_slot = slot;
+                            draw_rec = &r->direct_gov_records[slot];
+                            break;
                         }
-                        r->direct_gov_pending[gov_slot] = false;
                     }
-                    draw_rec = &r->direct_gov_records[gov_slot];
-                    studio_rec = want_rec ? draw_rec : NULL;
                 }
-                if (draw_rec != NULL) memset(draw_rec, 0, sizeof(*draw_rec));
+                memset(draw_rec, 0, sizeof(*draw_rec));
                 ok = umber_draw(r->vk_core, r->vk_target, frame, draw_rec) != 0;
-                if (gov_slot >= 0) {
-                    int pres_now = umber_vulkan_window_presented(r->vk_target);
-                    if (ok && pres_now != 0) {
-                        r->direct_gov_pending[gov_slot] = true;
-                        r->direct_gov_lenses[gov_slot] = draw_rec->lenses;
-                        r->direct_gov_next = (gov_slot + 1) & 1;
-                    } else {
-                        umber_forget_record(r->vk_core, draw_rec);
-                        studio_rec = NULL;
-                    }
-                } else if (!ok && draw_rec != NULL) {
+                flags = draw_rec->flags;
+                if (gov_slot >= 0 && ok && umber_vulkan_window_presented(r->vk_target) != 0 &&
+                    (flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_OUT_OF_DATE)) == 0U) {
+                    r->direct_gov_pending[gov_slot] = true;
+                    r->direct_gov_lenses[gov_slot] = draw_rec->lenses;
+                    r->direct_gov_next = (gov_slot + 1) & 1;
+                }
+                studio_rec = ok && want_rec ? draw_rec : NULL;
+                if (studio_rec == NULL && (gov_slot < 0 || !r->direct_gov_pending[gov_slot])) {
                     umber_forget_record(r->vk_core, draw_rec);
                 }
             }
             int presented = umber_vulkan_window_presented(r->vk_target);
-            int busy = umber_vulkan_window_busy(r->vk_target);
-            r->direct_last_presented = (presented != 0);
-            r->direct_last_busy = (busy != 0);
-            if (busy != 0) {
+            bool busy = (flags & UMBER_RECORD_BUSY) != 0U || umber_vulkan_window_busy(r->vk_target) != 0;
+            bool skipped = (flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_OUT_OF_DATE)) != 0U;
+            r->direct_last_presented = presented != 0 && !skipped;
+            r->direct_last_busy = busy;
+            if (busy) {
                 r->direct_pending_retry = true;
                 r->in_busy_streak = true;
                 r->last_seen_busy_skips++;
                 rnd_vlog(r, "direct WSI busy-skip (total=%llu)",
                          (unsigned long long)r->last_seen_busy_skips);
-            } else if (presented != 0) {
+            } else if (r->direct_last_presented) {
                 if (r->in_busy_streak) {
                     r->in_busy_streak = false;
                     rnd_vlog(r, "direct WSI busy-skip recovered");
                 }
                 r->direct_pending_retry = false;
-            } else if (ok) {
-                r->direct_pending_retry = true;
+            } else {
+                r->direct_pending_retry = skipped || ok;
             }
         } else {
             umber_record *draw_rec = rec != NULL ? rec : (want_gov ? &r->direct_gov_records[0] : NULL);
@@ -2794,20 +2895,10 @@ bool mzt_renderer_is_offscreen(const mzt_renderer *r) {
 void mzt_renderer_finish(mzt_renderer *r) {
     if (r == NULL) return;
     if (r->host != NULL) {
-        (void)ush_host_wait_idle(r->host);
+        (void)ush_host_wait_idle_timeout(r->host, MZT_FINISH_TIMEOUT_NS);
         return;
     }
-    if (r->vk_active && r->vk_core != NULL) {
-        for (int i = 0; i < 2; ++i) {
-            if (r->direct_gov_pending[i]) {
-                if (umber_finish(r->vk_core, &r->direct_gov_records[i]) != 0) {
-                    direct_gov_observe(r, &r->direct_gov_records[i], r->direct_gov_lenses[i]);
-                }
-                r->direct_gov_pending[i] = false;
-            }
-        }
-        (void)umber_finish(r->vk_core, NULL);
-    }
+    if (r->vk_active && r->vk_core != NULL) direct_gov_poll(r);
 }
 
 const mzt_render_timings *mzt_renderer_timings(const mzt_renderer *r) {

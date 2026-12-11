@@ -2,6 +2,10 @@
 #include "sha256.h"
 #include "studio_bridge.h"
 
+#if MUZAITEN_TEST_VENDORED_UMBER_HOST
+#include "../../third_party/umber-shell/src/host/ush_host_internal.h"
+#endif
+
 #if MUZAITEN_UMBER_DEV_TOOLS
 #include <umber/autopsy.h>
 #endif
@@ -20,15 +24,125 @@
 #include <unistd.h>
 
 typedef struct smoke_wake_state {
-    _Atomic uint32_t calls;
+    _Atomic uint32_t flags;
     _Atomic uint64_t last_gen;
 } smoke_wake_state;
 
-static void smoke_wake_cb(void *user_data, uint64_t geometry_gen) {
+static void smoke_wake_cb(void *user_data, uint32_t flags, uint64_t geometry_gen) {
     smoke_wake_state *st = (smoke_wake_state *)user_data;
     if (st == NULL) return;
     atomic_store_explicit(&st->last_gen, geometry_gen, memory_order_release);
-    atomic_fetch_add_explicit(&st->calls, 1U, memory_order_acq_rel);
+    atomic_fetch_or_explicit(&st->flags, flags, memory_order_acq_rel);
+}
+
+#if MUZAITEN_TEST_VENDORED_UMBER_HOST
+static void smoke_skip_frame(void *user_data, ush_host *host, const umber_frame *frame, uint64_t gen,
+                             ush_draw_outcome *out) {
+    (void)user_data;
+    (void)host;
+    (void)frame;
+    (void)gen;
+    *out = (ush_draw_outcome){.ok = true, .skipped = true, .out_of_date = true};
+}
+#endif
+
+static bool smoke_coalesced_wait(void) {
+    Uint32 marker = SDL_RegisterEvents(1);
+    if (marker == 0U) return false;
+    SDL_Event ev = {.user = {.type = marker, .code = 42}};
+    if (!SDL_PushEvent(&ev)) return false;
+    uint64_t deadline = SDL_GetTicks() + 250U;
+    while (SDL_GetTicks() < deadline && ush_event_wait_coalesced(&ev, 10)) {
+        if (ev.type == marker) return ev.user.code == 42;
+    }
+    return false;
+}
+
+static bool smoke_host_resume(ush_host *host, mzt_ui *ui, const umber_frame *frame) {
+    const uint64_t timeout_ns = UINT64_C(1000000000);
+    ush_geometry_snapshot geom;
+    bool redraw = false;
+    SDL_Event ev = {.window = {.type = SDL_EVENT_WINDOW_OCCLUDED, .windowID = 0U}};
+    if (!ush_host_observe_window_event(host, &ev, &redraw) || redraw || ush_host_begin_frame(host, &geom) ||
+        !ush_host_take_cancel_interaction(host) || ush_host_take_cancel_interaction(host)) {
+        fprintf(stderr, "smoke-layout: occluded host did not suspend and cancel interaction\n");
+        return false;
+    }
+
+    ev.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    ui->seek_dragging = true;
+    ui->row_drag_active = true;
+    ui->row_drag_armed = true;
+    ui->list_sb.dragging = true;
+    ui->dlg.sb.dragging = true;
+    ui->drag_splitter = MZT_SPLIT_LIB_LEFT;
+    ui->drag_col_handle = 0;
+    ui->drag_col_reorder_vis = 0;
+    ui->drag_tab_view = MZT_VIEW_QUEUE;
+    ui->drag_tab_active = true;
+    if (!ush_host_observe_window_event(host, &ev, NULL) || !ush_event_cancels_interaction(&ev, 0U) ||
+        !ush_host_take_cancel_interaction(host) || ush_host_is_focused(host)) {
+        fprintf(stderr, "smoke-layout: focus loss did not signal cancellation\n");
+        return false;
+    }
+    mzt_ui_cancel_interaction(ui, NULL);
+    if (ui->seek_dragging || ui->row_drag_armed || ui->row_drag_active || ui->list_sb.dragging ||
+        ui->dlg.sb.dragging || ui->drag_splitter != MZT_SPLIT_NONE || ui->drag_col_handle >= 0 ||
+        ui->drag_col_reorder_vis >= 0 || ui->drag_tab_view >= 0 || ui->drag_tab_active) {
+        fprintf(stderr, "smoke-layout: focus loss left an active UI gesture\n");
+        return false;
+    }
+
+    ev.type = SDL_EVENT_WINDOW_EXPOSED;
+    if (!ush_host_observe_window_event(host, &ev, &redraw) || !redraw || !ush_host_begin_frame(host, &geom)) {
+        fprintf(stderr, "smoke-layout: same-size expose did not resume the host\n");
+        return false;
+    }
+#if MUZAITEN_TEST_VENDORED_UMBER_HOST
+    ush_host_set_draw_exec_hook(host, smoke_skip_frame, NULL);
+    bool retry = ush_host_submit_frame_for_geometry(host, frame, &geom) == USH_OK &&
+                 ush_host_wait_idle_timeout(host, timeout_ns) == USH_OK &&
+                 ush_host_take_redraw_needed(host) && !ush_host_take_redraw_needed(host) &&
+                 (ush_host_take_wake_flags(host) & USH_WAKE_REDRAW) != 0U;
+    if (!retry) {
+        fprintf(stderr, "smoke-layout: transient resume skips did not request redraw\n");
+        return false;
+    }
+    ush_host_set_draw_exec_hook(host, NULL, NULL);
+#endif
+    if (ush_host_submit_frame_for_geometry(host, frame, &geom) != USH_OK ||
+        ush_host_wait_idle_timeout(host, timeout_ns) != USH_OK || ush_host_take_redraw_needed(host)) {
+        fprintf(stderr, "smoke-layout: resumed host could not settle a frame\n");
+        return false;
+    }
+    ush_host_stats stats;
+    ush_host_stats_get(host, &stats);
+    return stats.presented_frames > 0U && !stats.worker_failed;
+}
+
+static bool smoke_poll_vulkan_record(mzt_renderer *rnd) {
+    umber *core = mzt_renderer_vk_core(rnd);
+    if (core == NULL) return true;
+    umber_backend_info info;
+    if (!umber_query_backend_info(core, &info) || info.lost || info.device_generation == 0U) return false;
+    char why[128];
+    umber_target *target = umber_offscreen_target(mzt_renderer_vk_backend(rnd), 32, 32, why, sizeof(why));
+    if (target == NULL) return false;
+    umber_record rec = {0};
+    umber_frame frame = {.clear = 0xff221100U};
+    bool ok = umber_draw(core, target, &frame, &rec) != 0;
+    if (ok) {
+        uint64_t deadline = SDL_GetTicks() + 1000U;
+        umber_poll_status status = umber_poll_record(core, &rec);
+        while (status == UMBER_POLL_PENDING && SDL_GetTicks() < deadline) {
+            SDL_Delay(1);
+            status = umber_poll_record(core, &rec);
+        }
+        ok = status == UMBER_POLL_COMPLETE && umber_poll_record(core, &rec) == UMBER_POLL_EXPIRED;
+    }
+    umber_forget_record(core, &rec);
+    umber_target_close(target);
+    return ok;
 }
 
 typedef struct snap_buf {
@@ -4152,7 +4266,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
             /* S3+S4: renderer geometry-snapshot submit + wake callback registration/teardown. */
             smoke_wake_state rnd_wake;
-            atomic_init(&rnd_wake.calls, 0U);
+            atomic_init(&rnd_wake.flags, 0U);
             atomic_init(&rnd_wake.last_gen, UINT64_C(0));
             mzt_renderer_set_wake_callback(rnd, smoke_wake_cb, &rnd_wake);
             ush_geometry_snapshot cur_g = mzt_renderer_geometry(rnd);
@@ -4175,6 +4289,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             ocfg.backend = USH_BACKEND_CPU;
             ocfg.offscreen = true;
             ocfg.use_render_thread = true;
+            ocfg.max_pending_upload_bytes = 4U;
             ocfg.faces = faces;
             ocfg.face_count = face_count;
             ush_host *ohost = NULL;
@@ -4188,21 +4303,22 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 return false;
             }
             smoke_wake_state host_wake;
-            atomic_init(&host_wake.calls, 0U);
+            atomic_init(&host_wake.flags, 0U);
             atomic_init(&host_wake.last_gen, UINT64_C(0));
-            ush_host_set_wake_callback(ohost, smoke_wake_cb, &host_wake);
+            ush_host_set_typed_wake_callback(ohost, smoke_wake_cb, &host_wake);
             ush_geometry_snapshot stale_snap = ush_host_geometry(ohost);
             if (!ush_host_note_geometry_change(ohost, 801, 600, 1001, 750)) {
-                ush_host_set_wake_callback(ohost, NULL, NULL);
+                ush_host_set_typed_wake_callback(ohost, NULL, NULL);
                 ush_host_close(ohost);
                 fprintf(stderr, "smoke-layout: ush_host_note_geometry_change returned false\n");
                 return false;
             }
-            ush_geometry_snapshot fresh_snap = ush_host_geometry(ohost);
+            ush_geometry_snapshot fresh_snap;
+            (void)ush_host_begin_frame(ohost, &fresh_snap);
             if (fresh_snap.text_scale != 1.25f ||
                 fabsf(fresh_snap.viewport_w - (1001.0f / 1.25f)) > 0.001f ||
                 fresh_snap.geometry_gen <= stale_snap.geometry_gen) {
-                ush_host_set_wake_callback(ohost, NULL, NULL);
+                ush_host_set_typed_wake_callback(ohost, NULL, NULL);
                 ush_host_close(ohost);
                 fprintf(stderr, "smoke-layout: ush_host fresh geometry mismatch (ts=%.4f vw=%.3f gen=%llu)\n",
                         (double)fresh_snap.text_scale, (double)fresh_snap.viewport_w,
@@ -4212,8 +4328,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             umber_frame empty_f = {0};
             empty_f.clear = MZT_RGBA(24, 24, 28, 255);
             if (ush_host_submit_frame_for_geometry(ohost, &empty_f, &stale_snap) != USH_OK ||
-                ush_host_wait_idle(ohost) != USH_OK) {
-                ush_host_set_wake_callback(ohost, NULL, NULL);
+                ush_host_wait_idle_timeout(ohost, UINT64_C(1000000000)) != USH_OK) {
+                ush_host_set_typed_wake_callback(ohost, NULL, NULL);
                 ush_host_close(ohost);
                 fprintf(stderr, "smoke-layout: ush_host stale submit/wait failed\n");
                 return false;
@@ -4221,14 +4337,29 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
             ush_host_stats hst;
             memset(&hst, 0, sizeof(hst));
             ush_host_stats_get(ohost, &hst);
-            uint32_t wcalls = atomic_load_explicit(&host_wake.calls, memory_order_acquire);
+            uint32_t flags = atomic_load_explicit(&host_wake.flags, memory_order_acquire);
             uint64_t wgen = atomic_load_explicit(&host_wake.last_gen, memory_order_acquire);
-            ush_host_set_wake_callback(ohost, NULL, NULL);
+            bool stale_ok = hst.stale_frame_drops > 0U && (flags & USH_WAKE_REDRAW) != 0U &&
+                            (ush_host_take_wake_flags(ohost) & USH_WAKE_REDRAW) != 0U &&
+                            wgen == fresh_snap.geometry_gen;
+            uint8_t pixel[8] = {0xff, 0x88, 0x44, 0xff};
+            uint64_t retire_before = ush_host_image_retire_seq(ohost);
+            bool image_ok = ush_host_set_image(ohost, 1U, 2, 1, pixel) == USH_ERR_BUSY &&
+                            ush_host_set_image(ohost, 1U, 1, 1, pixel) == USH_OK;
+            if (image_ok) {
+                ush_host_purge_images(ohost);
+                image_ok = ush_host_wait_idle_timeout(ohost, UINT64_C(1000000000)) == USH_OK &&
+                           ush_host_image_retire_seq(ohost) >= retire_before + 2U &&
+                           (ush_host_take_wake_flags(ohost) & USH_WAKE_RETIREMENT) != 0U &&
+                           (atomic_load(&host_wake.flags) & USH_WAKE_RETIREMENT) != 0U;
+            }
+            bool resume_ok = smoke_host_resume(ohost, ui, &empty_f);
+            ush_host_set_typed_wake_callback(ohost, NULL, NULL);
             ush_host_close(ohost);
-            if (hst.stale_frame_drops < UINT64_C(1) || wcalls < 1U || wgen != fresh_snap.geometry_gen) {
-                fprintf(stderr, "smoke-layout: stale-frame wake assertion failed (drops=%llu calls=%u wgen=%llu fresh=%llu)\n",
-                        (unsigned long long)hst.stale_frame_drops, wcalls,
-                        (unsigned long long)wgen, (unsigned long long)fresh_snap.geometry_gen);
+            bool poll_ok = smoke_poll_vulkan_record(rnd) && smoke_coalesced_wait();
+            if (!stale_ok || !image_ok || !resume_ok || !poll_ok) {
+                fprintf(stderr, "smoke-layout: host contract failed (stale=%d image=%d resume=%d poll=%d)\n",
+                        stale_ok, image_ok, resume_ok, poll_ok);
                 return false;
             }
         }
@@ -6395,7 +6526,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"real_scrobblers_ok\":true,\"qt_dialogs_parity_ok\":true,"
            "\"subpixel_scroll_and_perf_ok\":true,"
            "\"text_sharpness_hidpi_ok\":true,\"error_toast_persist_ok\":true,"
-           "\"ext_slice_b_pins_qt_head_ok\":true,"
+           "\"host_resume_ok\":true,\"focus_cancel_ok\":true,\"typed_wake_ok\":true,"
+           "\"image_retirement_ok\":true,\"ext_slice_b_pins_qt_head_ok\":true,"
            "\"slice_c_qt_head_parity_ok\":true,"
            "\"live_sidebar_track_info_ok\":true,\"initial_library_tracks_ok\":true,"
            "\"r4_pins_5_to_9_ok\":true,"
@@ -6980,12 +7112,70 @@ bool mzt_ui_run_smoke_studio(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 consumed ? 1 : 0, (unsigned long long)pop_frames_1, (unsigned long long)pop_frames_2);
         return false;
     }
+    const Uint32 redraw_events[] = {
+        SDL_EVENT_WINDOW_EXPOSED, SDL_EVENT_WINDOW_SHOWN,
+        SDL_EVENT_WINDOW_RESTORED, SDL_EVENT_WINDOW_FOCUS_GAINED,
+    };
+    for (size_t i = 0; i < sizeof(redraw_events) / sizeof(redraw_events[0]); ++i) {
+        SDL_Event ev = {.window = {.type = redraw_events[i], .windowID = 0U}};
+        (void)mzt_studio_bridge_handle_event(studio, ui, rnd, &uf, &ev, width, height, NULL, &consumed);
+        uint64_t presented = mzt_studio_bridge_popout_presented_frames(studio);
+        if (!consumed || presented <= pop_frames_2) {
+            fprintf(stderr, "smoke-studio: same-size event %u did not redraw the pop-out\n", ev.type);
+            return false;
+        }
+        pop_frames_2 = presented;
+    }
+    SDL_Event occluded = {.window = {.type = SDL_EVENT_WINDOW_OCCLUDED, .windowID = 0U}};
+    (void)mzt_studio_bridge_handle_event(studio, ui, rnd, &uf, &occluded, width, height, NULL, &consumed);
+    mzt_studio_bridge_draw_popout(studio);
+    if (!consumed || mzt_studio_bridge_popout_presented_frames(studio) != pop_frames_2) {
+        fprintf(stderr, "smoke-studio: occlusion check failed (consumed=%d frames=%llu->%llu)\n",
+                consumed, (unsigned long long)pop_frames_2,
+                (unsigned long long)mzt_studio_bridge_popout_presented_frames(studio));
+        return false;
+    }
+    SDL_Event resumed = {.window = {.type = SDL_EVENT_WINDOW_EXPOSED, .windowID = 0U}};
+    (void)mzt_studio_bridge_handle_event(studio, ui, rnd, &uf, &resumed, width, height, NULL, &consumed);
+    if (!consumed || mzt_studio_bridge_popout_presented_frames(studio) <= pop_frames_2 ||
+        mzt_studio_bridge_retry_popout(studio)) {
+        fprintf(stderr, "smoke-studio: resumed pop-out did not settle\n");
+        return false;
+    }
+    pop_frames_2 = mzt_studio_bridge_popout_presented_frames(studio);
     umber_studio_push_action(ctx, UMBER_STUDIO_ACT_TOGGLE_POPOUT, 0ULL, "", "", "", "", 0);
     (void)mzt_studio_bridge_apply_actions(studio, ui, rnd, &uf, width, height);
     if (mzt_studio_bridge_popout_open(studio)) {
         fprintf(stderr, "smoke-studio: ush_studio_window pop-out failed to close\n");
         return false;
     }
+
+#if MUZAITEN_TEST_VENDORED_UMBER_HOST
+    if (mzt_renderer_is_vulkan_active(rnd)) {
+        ush_studio_window_config cfg = ush_studio_window_config_default();
+        cfg.offscreen = true;
+        cfg.width = 48;
+        cfg.height = 48;
+        cfg.vk_core = mzt_renderer_vk_core(rnd);
+        cfg.vk_backend = mzt_renderer_vk_backend(rnd);
+        ush_studio_window *pop = NULL;
+        if (ush_studio_window_open(&cfg, &pop) != USH_OK) return false;
+        ush_window_metrics metrics;
+        umber_frame empty = {.clear = 0xff221100U};
+        ush_studio_window_set_wsi_direct_for_test(pop, true);
+        bool retry_ok = ush_studio_window_is_vulkan(pop) && ush_studio_window_begin_frame(pop, &metrics) &&
+                        metrics.pixel_w == cfg.width && ush_studio_window_present(pop, &empty) == USH_ERR_BUSY &&
+                        ush_studio_window_take_retry_needed(pop) && !ush_studio_window_take_retry_needed(pop);
+        ush_studio_window_set_wsi_direct_for_test(pop, false);
+        retry_ok = retry_ok && ush_studio_window_present(pop, &empty) == USH_OK &&
+                   ush_studio_window_presented_frames(pop) == 1U && !ush_studio_window_take_retry_needed(pop);
+        ush_studio_window_close(pop);
+        if (!retry_ok) {
+            fprintf(stderr, "smoke-studio: Vulkan pop-out retry did not recover\n");
+            return false;
+        }
+    }
+#endif
 
     mzt_ui_post_draw_scrub(ui);
 
@@ -6995,7 +7185,7 @@ bool mzt_ui_run_smoke_studio(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"dual_swatches\":%d,\"system_theme_ok\":true,\"skin_tokens\":%d,"
            "\"skin_roundtrip_ok\":true,\"thumb_ok\":true,\"thumb_size\":[%d,%d],"
            "\"isolate_ok\":true,\"compact_ok\":true,"
-           "\"popout_ok\":true,\"popout_presented_frames\":%llu}\n",
+           "\"popout_ok\":true,\"popout_redraw_ok\":true,\"popout_presented_frames\":%llu}\n",
            metrics_ok_tabs, (double)new_artist_w, mzt_theme_name(new_theme),
            taudit.dual_swatch_count, taudit.skin_token_count,
            thumb_w, thumb_h, (unsigned long long)pop_frames_2);

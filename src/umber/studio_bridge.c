@@ -111,6 +111,7 @@ struct mzt_studio_bridge {
     bool info_open;
     bool comparing;
     bool popout_open;
+    bool popout_retry;
     bool in_popout_present;
     int dock;
     float float_x;
@@ -392,6 +393,7 @@ static void close_popout_window(mzt_studio_bridge *b) {
         b->popout = NULL;
     }
     b->popout_open = false;
+    b->popout_retry = false;
     b->in_popout_present = false;
 }
 
@@ -2493,6 +2495,14 @@ static bool dispatch_pin_pointer(mzt_studio_bridge *b, const mzt_ui *ui, int ptr
     return true;
 }
 
+void mzt_studio_bridge_cancel_interaction(mzt_studio_bridge *b) {
+    if (b == NULL) return;
+    b->swallow_app_mouse_up = false;
+    b->isolate_pan_dragging = false;
+    umber_studio_focus_lost(b->studio);
+    umber_studio_pins_focus_lost(b->pins);
+}
+
 bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_renderer *rnd,
                                     const umber_frame *last_frame, const SDL_Event *ev,
                                     int win_w, int win_h, SDL_Window *main_win, bool *out_consumed) {
@@ -2503,23 +2513,18 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
      *    with strict SDL_WindowID isolation (Alt / Alt+Arrows pass through to main window). */
     if (b->popout_open && b->popout != NULL) {
         bool close_req = false;
-        bool pop_resized = false;
-        if (ush_studio_window_handle_event(b->popout, ev, &close_req, &pop_resized)) {
+        bool pop_needs_redraw = false;
+        if (ush_studio_window_handle_event(b->popout, ev, &close_req, &pop_needs_redraw)) {
             if (close_req) {
                 close_popout_window(b);
                 mzt_studio_bridge_sync(b, ui, rnd, win_w, win_h);
                 if (out_consumed != NULL) *out_consumed = true;
                 return true;
             }
-            if (ev->type == SDL_EVENT_WINDOW_FOCUS_LOST) {
-                umber_studio_focus_lost(b->studio);
-                return false;
+            if (ush_event_cancels_interaction(ev, ush_studio_window_id(b->popout))) {
+                mzt_studio_bridge_cancel_interaction(b);
             }
-            if (pop_resized || ev->type == SDL_EVENT_WINDOW_EXPOSED ||
-                ev->type == SDL_EVENT_WINDOW_SHOWN || ev->type == SDL_EVENT_WINDOW_RESTORED ||
-                ev->type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
-                mzt_studio_bridge_draw_popout(b);
-            }
+            if (pop_needs_redraw) mzt_studio_bridge_draw_popout(b);
             if (out_consumed != NULL) *out_consumed = true;
             return false;
         }
@@ -2608,13 +2613,7 @@ bool mzt_studio_bridge_handle_event(mzt_studio_bridge *b, mzt_ui *ui, mzt_render
         }
     }
 
-    /* 2. Window focus loss / mouse leave always clears drags cleanly without stealing event. */
-    if (ev->type == SDL_EVENT_WINDOW_FOCUS_LOST) {
-        b->swallow_app_mouse_up = false;
-        umber_studio_focus_lost(b->studio);
-        umber_studio_pins_focus_lost(b->pins);
-        return false;
-    }
+    /* Mouse leave updates hover without stealing the event. */
     if (ev->type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
         b->swallow_app_mouse_up = false;
         (void)umber_studio_pointer(b->studio, 0, UMBER_STUDIO_PTR_LEAVE, 0.0f, 0.0f, 0.0f);
@@ -3615,12 +3614,9 @@ static void cpu_sink_image(void *user, float x, float y, float w, float h, uint3
 
 void mzt_studio_bridge_draw_popout(mzt_studio_bridge *b) {
     if (b == NULL || !b->popout_open || b->popout == NULL || b->studio == NULL) return;
-    if (!ush_studio_window_is_drawable(b->popout)) return;
-
+    b->popout_retry = false;
     ush_window_metrics m;
-    memset(&m, 0, sizeof(m));
-    ush_studio_window_metrics(b->popout, &m);
-    if (m.pixel_w <= 0 || m.pixel_h <= 0) return;
+    if (!ush_studio_window_begin_frame(b->popout, &m)) return;
 
     float ts = (isfinite(m.text_scale) && m.text_scale > 0.0f) ? m.text_scale
              : ((isfinite(m.density) && m.density > 0.0f) ? m.density : 1.0f);
@@ -3682,8 +3678,16 @@ void mzt_studio_bridge_draw_popout(mzt_studio_bridge *b) {
     frame.clear = MZT_RGBA(20, 23, 29, 255);
 
     b->in_popout_present = true;
-    (void)ush_studio_window_present(b->popout, &frame);
+    ush_status status = ush_studio_window_present(b->popout, &frame);
     b->in_popout_present = false;
+    bool retry = ush_studio_window_take_retry_needed(b->popout);
+    b->popout_retry = retry || status == USH_ERR_BUSY || status == USH_ERR_TIMEOUT;
+}
+
+bool mzt_studio_bridge_retry_popout(mzt_studio_bridge *b) {
+    if (b == NULL || !b->popout_retry) return false;
+    mzt_studio_bridge_draw_popout(b);
+    return b->popout_retry;
 }
 
 bool mzt_studio_bridge_emit_cpu_overlay(mzt_studio_bridge *b, const mzt_ui *ui, int vw, int vh,

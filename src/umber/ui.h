@@ -141,6 +141,7 @@ void mzt_ui_post_draw_scrub(mzt_ui *ui);
 
 /* Handles SDL3 input events (mouse clicks, wheel, hover, keyboard shortcuts, search & sheet input).
  * Dispatches IPC actions directly through ipc. Returns true if UI needs redraw. */
+void mzt_ui_cancel_interaction(mzt_ui *ui, SDL_Window *win);
 bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Window *win);
 
 /* Deterministic wheel handler with explicit modifier flags (used by input and parity smoke tests). */

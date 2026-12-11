@@ -186,6 +186,9 @@ check-install:
 	  '      !umber_rect_contains_pixel(r, 10.0f, 0.0f) || umber_rect_contains_pixel(r, 85.0f, 0.0f) ||' \
 	  '      umber_grapheme_next("ab", 2, 0) != 1 || umber_word_next("ab cd", 5, 0) != 2) return 7;' \
 	  '  umber_target_set_stale_check(NULL, NULL, NULL);' \
+	  '  umber_backend_info binfo = {0};' \
+	  '  if (umber_backend_query_info(NULL, &binfo) != 0 || umber_query_backend_info(NULL, &binfo) != 0 ||' \
+	  '      umber_poll_record(NULL, NULL) != UMBER_POLL_ERROR || UMBER_RECORD_OUT_OF_DATE != 128) return 11;' \
 	  '  umber_ref_material mat = umber_ref_default_material();' \
 	  '  if (mat.ior < 1.0f) return 6;' \
 	  '  umber_gate_layout gl = umber_gate_layout_for(&mat, 8.0f, 0.0f, 0.0f);' \

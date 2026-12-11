@@ -601,9 +601,16 @@ glyphs it placed and the images given before it, goes up with the next frame dra
 by `umber_target_capture` has the size it was drawn at, which a window's target may have taken from
 its surface during the draw: `umber_target_captured` gives it, and `umber_target_read` copies the
 frame only into a buffer that holds it. `umber_target_read` waits for the kept frame;
-`umber_target_done` says, waiting for nothing, whether it has finished, and `umber_target_ready`
+`umber_target_done` is a strictly side-effect-free, non-blocking query that reports whether the
+captured frame is ready to read without triggering device recovery or capture replay, and `umber_target_ready`
 whether a frame drawn into a target now would start without waiting for an earlier frame of its
-lane. `umber_target_wait_presents(target, max_in_flight, timeout_ns)` bounds in-flight window
+lane. `umber_backend_query_info(backend, &info)` (and `umber_query_backend_info(umber, &info)`)
+returns a non-blocking, side-effect-free snapshot of backend render limits (`max_render_width`,
+`max_render_height`), glass/queue capabilities (`no_lenses`, `no_blur`, `background_apart`, `lost`),
+a monotonic `device_generation` (starting at `1` and incremented on every device recovery or switch),
+cumulative recovery counters (`recovered_devices`, `recovered_memory`, `recovered_surfaces`,
+`recovered_cpu`), and a deterministic machine-readable `cache_id` that excludes warm/cold pipeline
+cache state. `umber_target_wait_presents(target, max_in_flight, timeout_ns)` bounds in-flight window
 presents using `VK_KHR_present_wait2` (or `VK_KHR_present_wait` when unavailable), returning `1` when
 satisfied or unsupported, `0` on timeout, and `-1` on unrecoverable error; `umber_vulkan_describe`
 reports `present_wait=wait2|wait1|off`. `umber_target_set_stale_check(target, check, ctx)` registers
@@ -687,14 +694,23 @@ two, at the lower priority (`umber_background_apart` says whether it has one, an
 
 `umber_draw` fills a `umber_record` and `umber_finish` waits for the frame that record was drawn
 with and adds its GPU times, whatever frames were drawn after it, as long as its lane's ring still
-holds its timestamps; finishing a record again leaves the same times in it. A non-NULL `record`
+holds its timestamps; finishing a record again leaves the same times in it.
+`umber_poll_record(umber, record)` performs a strictly non-blocking completion check for a single
+record without waiting on GPU fences: it returns `UMBER_POLL_PENDING` while in flight,
+`UMBER_POLL_COMPLETE` once finished (populating GPU timing fields and element pass credits, and
+marking the record settled so a subsequent poll is idempotent and returns `UMBER_POLL_EXPIRED`),
+`UMBER_POLL_EXPIRED` when the record belongs to another core, was skipped, forgotten, already settled,
+or evicted from the ring, and `UMBER_POLL_ERROR` on invalid arguments or backend/device error.
+A non-NULL `record`
 passed to a visible `umber_draw` stays tracked for `umber_finish(umber, NULL)` (preserving retries
 for deferred timestamps or repeated failure checks) until `umber_forget_record(umber, record)`
 detaches it or a subsequent visible `umber_draw` replaces it. It always holds CPU spans (intake, batching, upload, recording, submit, presenting), the
 frame's whole GPU time (`UMBER_RECORD_GPU_TIMED` in `flags` when backend timestamps arrived,
 `UMBER_RECORD_SKIPPED` when the backend skipped drawing, `UMBER_RECORD_BUSY` when that skip
-came from a bounded window acquire or slot wait timing out, and `UMBER_RECORD_STALE` when a target
-stale check fired before acquire) and counts (instances, draws, pipeline and
+came from a bounded window acquire or slot wait timing out, `UMBER_RECORD_STALE` when a target
+stale check fired before acquire, and `UMBER_RECORD_OUT_OF_DATE` when a submitted frame's window
+present returned `VK_ERROR_OUT_OF_DATE_KHR` so retryable non-busy present skips are distinct from
+hard draw errors and busy skips) and counts (instances, draws, pipeline and
 descriptor binds, pass breaks, lenses drawn and drawn as their fallbacks, bytes uploaded by kind,
 atlas hits, misses and evictions, runs shaped and kept, glyphs drawn, texts whose last pixel lies
 past their box's right edge by more than half a pixel, texts measured since the frame before with
@@ -754,9 +770,10 @@ A frame drawn into a lane whose every slot holds an unfinished frame waits for t
 its slot, its timestamps with it; with the ring full, umber waits for the oldest kept frame first,
 a wait the drawing would make all the same and which the new frame's present span holds, so a
 caller that never waits for its frames still has their times. `finished` is NULL until one has
-finished, after the overlay is set. The WebGPU backend knows a frame finished only by its
-timestamps coming back: where the adapter withholds `timestamp-query`, `finished` comes only from
-the frames the caller finishes with `umber_finish`, whose GPU times stay 0.
+finished, after the overlay is set. The WebGPU backend tracks each submitted frame's completion
+independently of optional `timestamp-query` support (via timestamp readback when enabled, and via
+`queue.onSubmittedWorkDone()` when timestamps are unavailable, leaving GPU times at 0), expiring
+frames evicted past its retained completion window.
 
 With no overlay set, umber keeps nothing for one and a frame costs, draws and records exactly what it
 does were there no overlays: the overlay's fields stay 0.
@@ -871,11 +888,16 @@ post-multiplied alpha composites straight colour and the target holds premultipl
 FIFO with vsync or else mailbox, immediate, FIFO. Each swapchain image owns a present wait semaphore which can be
 reused when that image is acquired again. With surface and swapchain maintenance
 (`present_fences=on` in `umber_vulkan_describe`), each present takes a fence. A retired swapchain
-and its semaphores live until their submissions and present fences finish. A present rejected
-before its wait is enqueued retires the unused fence and marks the swapchain stale.
-Without maintenance, frame fences guard slot reuse and the backend waits for device idle before
-destroying a retired swapchain and its semaphores. An out-of-date present queues the
-synchronization operations and marks the swapchain stale. The submitted frame's glyph uploads and
+and its semaphores are deferred and reclaimed non-blockingly once their submissions and present
+fences finish (and bounded fence waits without `vkDeviceWaitIdle` if immediate reclamation is forced
+on OOM). A present rejected before its wait is enqueued retires the unused fence and marks the
+swapchain stale. Without maintenance (`present_fences=off`), swapchain rebuilds always defer
+retirement of used swapchains and guard reclamation behind a bounded wait on in-flight front-lane
+slot fences (using the target's `acquire_timeout_ns` during draw acquisition or the teardown fence
+budget on forced retirement); if a slot fence remains stalled past that bound, reclamation skips
+`vkDeviceWaitIdle`, leaves retired handles alive to avoid use-after-free, and reports a busy skip
+until fences settle or the target closes. An out-of-date present queues the
+synchronization operations, marks the swapchain stale, and sets `UMBER_RECORD_OUT_OF_DATE`. The submitted frame's glyph uploads and
 capture copy still run. A zero-area swapchain skips submission and leaves pending glyph uploads and
 capture requests for the next draw.
 `umber_vulkan_capture_presented` reads back the swapchain image as the blit left it, in the
@@ -929,7 +951,8 @@ made outside umber's core: a backend of the application's own through the backen
   record. The frame record includes cache work from both plans and counts glyph placements in the
   submitted plan.
   Preparation warms lens slots only on devices that support glass. A capture lost with its device
-  is drawn again before `umber_target_read` or `umber_target_done` answers. A capture is lost if it draws an image given again or
+  is drawn again before `umber_target_read` answers (`umber_target_done` never triggers recovery or
+  replay and returns `0` while the device is lost or replay is pending). A capture is lost if it draws an image given again or
   dropped since it was kept, if it draws glyphs and an atlas tile was evicted or its text state
   replaced or closed, if the target's size or presented swapchain format or readability changed,
   or if its lens backdrops are unavailable on the recovered device. A lost capture fails readback

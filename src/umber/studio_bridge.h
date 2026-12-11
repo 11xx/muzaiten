@@ -109,6 +109,8 @@ bool mzt_studio_bridge_update_thumb(mzt_studio_bridge *b, const mzt_ui *ui, mzt_
 
 /* Pop-out OS window redraw helper (no-op when pop-out is closed or hidden). */
 void mzt_studio_bridge_draw_popout(mzt_studio_bridge *b);
+bool mzt_studio_bridge_retry_popout(mzt_studio_bridge *b);
+void mzt_studio_bridge_cancel_interaction(mzt_studio_bridge *b);
 
 /* Native Vulkan overlay callback body (draws marks -> Studio/Inspector -> open pin card). */
 void mzt_studio_bridge_draw_vk_overlay(mzt_studio_bridge *b, const mzt_ui *ui,
@@ -443,6 +445,15 @@ static inline bool mzt_studio_bridge_update_thumb(mzt_studio_bridge *b, const mz
     (void)win_w;
     (void)win_h;
     return false;
+}
+
+static inline bool mzt_studio_bridge_retry_popout(mzt_studio_bridge *b) {
+    (void)b;
+    return false;
+}
+
+static inline void mzt_studio_bridge_cancel_interaction(mzt_studio_bridge *b) {
+    (void)b;
 }
 
 static inline void mzt_studio_bridge_draw_popout(mzt_studio_bridge *b) {

@@ -39,14 +39,15 @@ typedef struct mzt_wake_ctx {
     _Atomic bool queued;
 } mzt_wake_ctx;
 
-static void handle_renderer_wake(void *user_data, uint64_t geometry_gen) {
+static void handle_renderer_wake(void *user_data, uint32_t flags, uint64_t geometry_gen) {
+    (void)flags;
+    (void)geometry_gen;
     mzt_wake_ctx *ctx = (mzt_wake_ctx *)user_data;
     if (ctx == NULL || ctx->event_type == 0U || ctx->event_type == (Uint32)-1) return;
     if (atomic_exchange_explicit(&ctx->queued, true, memory_order_acq_rel)) return;
     SDL_Event ev;
     memset(&ev, 0, sizeof(ev));
     ev.type = ctx->event_type;
-    ev.user.code = (Sint32)(geometry_gen & UINT64_C(0x7fffffff));
     if (!SDL_PushEvent(&ev)) {
         atomic_store_explicit(&ctx->queued, false, memory_order_release);
     }
@@ -1321,6 +1322,12 @@ int main(int argc, char **argv) {
     ush_event_queue ev_q;
     memset(&ev_q, 0, sizeof(ev_q));
 
+    /* The wait API already coalesces its returned event. Dispatch it before polling again. */
+    SDL_Event waited_event;
+    bool have_waited_event = false;
+    bool post_draw_pending = false;
+    ush_host *host = mzt_renderer_host(rnd);
+
     mzt_wake_ctx wake_ctx;
     wake_ctx.event_type = SDL_RegisterEvents(1);
     atomic_init(&wake_ctx.queued, false);
@@ -1329,14 +1336,30 @@ int main(int argc, char **argv) {
     }
 
     while (running) {
+        if (!mzt_renderer_studio_ready(rnd)) {
+            SDL_PumpEvents();
+            SDL_Delay(1);
+            continue;
+        }
+        if (post_draw_pending) {
+            mzt_ui_post_draw_scrub(ui);
+            mzt_studio_bridge_draw_popout(studio);
+            post_draw_pending = false;
+        }
         if (g_sig_quit) {
             running = false;
             stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);
             break;
         }
 
-        SDL_Event ev;
-        while (ush_event_poll_coalesced(&ev_q, &ev)) {
+        while (true) {
+            SDL_Event ev;
+            if (have_waited_event) {
+                ev = waited_event;
+                have_waited_event = false;
+            } else if (!ush_event_poll_coalesced(&ev_q, &ev)) {
+                break;
+            }
             if (ev.type == SDL_EVENT_QUIT) {
                 running = false;
                 stop_runtime_on_quit = mzt_ipc_owns_runtime(ipc);
@@ -1345,20 +1368,18 @@ int main(int argc, char **argv) {
             if (wake_ctx.event_type != 0U && wake_ctx.event_type != (Uint32)-1 &&
                 ev.type == wake_ctx.event_type) {
                 atomic_store_explicit(&wake_ctx.queued, false, memory_order_release);
-                cur_geom = mzt_renderer_geometry(rnd);
-                if (cur_geom.logical_w > 0 && cur_geom.logical_h > 0) {
-                    win_w = cur_geom.logical_w;
-                    win_h = cur_geom.logical_h;
-                }
-                vp_wi = cur_geom.viewport_w > 0.0f ? (int)lroundf(cur_geom.viewport_w) : win_w;
-                vp_hi = cur_geom.viewport_h > 0.0f ? (int)lroundf(cur_geom.viewport_h) : win_h;
-                dirty = true;
                 continue;
             }
 
             /* Observe window visibility, occlusion, scale, and resize transitions before UI routing. */
             bool obs_redraw = false;
             bool obs_handled = mzt_renderer_observe_window_event(rnd, &ev, &obs_redraw);
+            bool host_cancel = ush_host_take_cancel_interaction(host);
+            if (host_cancel || ush_event_cancels_interaction(&ev, main_win_id)) {
+                mzt_ui_cancel_interaction(ui, win);
+                mzt_studio_bridge_cancel_interaction(studio);
+                dirty = true;
+            }
             if (obs_redraw) {
                 dirty = true;
             }
@@ -1583,13 +1604,19 @@ int main(int argc, char **argv) {
         }
         if (!running) break;
 
-        bool drawable = window_visible && mzt_renderer_is_drawable(rnd);
-        if (drawable && !prev_drawable) {
+        ush_geometry_snapshot snap;
+        bool drawable = mzt_renderer_begin_frame(rnd, &snap) && window_visible;
+        if (mzt_renderer_service_host(rnd) || snap.geometry_gen != cur_geom.geometry_gen) dirty = true;
+        if (ush_host_take_cancel_interaction(host) || (!drawable && prev_drawable)) {
+            mzt_ui_cancel_interaction(ui, win);
+            mzt_studio_bridge_cancel_interaction(studio);
             dirty = true;
         }
+        if (drawable && !prev_drawable) dirty = true;
         prev_drawable = drawable;
 
-        if (!window_visible) {
+        bool popout_retry = mzt_studio_bridge_retry_popout(studio);
+        if (!window_visible && !popout_retry && !mzt_studio_bridge_popout_open(studio)) {
             struct pollfd pfds[2];
             nfds_t nfds = 0U;
             int ifd = mzt_ipc_fd(ipc);
@@ -1617,7 +1644,7 @@ int main(int argc, char **argv) {
         if (!drawable) {
             /* Window is occluded or minimized: pause all background ticks and WSI draws
              * so zero FIFO barriers queue while away. Wake immediately on SDL window events. */
-            (void)SDL_WaitEventTimeout(NULL, 50);
+            have_waited_event = ush_event_wait_coalesced(&waited_event, popout_retry ? 4 : 50);
             continue;
         }
 
@@ -1671,7 +1698,6 @@ int main(int argc, char **argv) {
             double frame_start_ms = mzt_now_ms();
             umber_frame uf = {0};
             bool meaningful = (st->conn == MZT_CONN_DEMO || (st->initial_status_done && st->initial_queue_done));
-            ush_geometry_snapshot snap = mzt_renderer_geometry(rnd);
             cur_geom = snap;
             if (snap.logical_w > 0 && snap.logical_h > 0) {
                 win_w = snap.logical_w;
@@ -1704,9 +1730,13 @@ int main(int argc, char **argv) {
                 (void)mzt_studio_bridge_update_thumb(studio, ui, rnd, &uf, vp_wi, vp_hi);
                 mzt_renderer_draw_for_geometry(rnd, &uf, &snap, false, meaningful);
                 draw_busy = mzt_renderer_last_was_busy(rnd);
-                mzt_studio_bridge_draw_popout(studio);
                 last_uf = uf;
-                mzt_ui_post_draw_scrub(ui);
+                if (mzt_renderer_studio_ready(rnd)) {
+                    mzt_ui_post_draw_scrub(ui);
+                    mzt_studio_bridge_draw_popout(studio);
+                } else {
+                    post_draw_pending = true;
+                }
                 if (!vk_kicked) {
                     vk_kicked = true;
                     if (opts.timing) print_timings(rnd, opts.backend);
@@ -1717,11 +1747,15 @@ int main(int argc, char **argv) {
             }
             double frame_end_ms = mzt_now_ms();
             if (st->is_playing) last_play_tick_ms = frame_end_ms;
+            if (post_draw_pending) {
+                dirty = false;
+                continue;
+            }
             if (!mzt_renderer_uses_render_thread(rnd) &&
                 (draw_busy || mzt_renderer_has_pending_retry(rnd))) {
                 /* Keep dirty on direct WSI busy-skip and back off 4 ms until presented. */
                 dirty = true;
-                (void)SDL_WaitEventTimeout(NULL, 4);
+                have_waited_event = ush_event_wait_coalesced(&waited_event, 4);
             } else {
                 dirty = false;
             }
@@ -1735,14 +1769,14 @@ int main(int argc, char **argv) {
                 double budget_ms = 1000.0 / refresh_hz;
                 double remain_ms = budget_ms - (frame_end_ms - frame_start_ms);
                 if (remain_ms >= 1.0) {
-                    (void)SDL_WaitEventTimeout(NULL, (Sint32)floor(remain_ms));
+                    have_waited_event = ush_event_wait_coalesced(&waited_event, (int)floor(remain_ms));
                 } else if (remain_ms > 0.15) {
                     SDL_DelayNS((Uint64)(remain_ms * 1000000.0));
                 }
             }
         } else {
             int idle_wait_ms = 250;
-            if (mzt_renderer_has_pending_retry(rnd)) {
+            if (popout_retry || mzt_renderer_has_pending_retry(rnd)) {
                 idle_wait_ms = 4;
             } else if (mzt_ui_has_pending_async_work(ui)) {
                 idle_wait_ms = 8;
@@ -1764,7 +1798,7 @@ int main(int argc, char **argv) {
                     if (cw < idle_wait_ms) idle_wait_ms = cw;
                 }
             }
-            (void)SDL_WaitEventTimeout(NULL, (Sint32)idle_wait_ms);
+            have_waited_event = ush_event_wait_coalesced(&waited_event, idle_wait_ms);
         }
     }
 
@@ -1779,6 +1813,7 @@ int main(int argc, char **argv) {
             fprintf(stderr,
                     "[%s] shutdown: presented=%llu busy_skips=%llu stale_drops=%llu "
                     "present_wait_calls=%llu present_wait_timeouts=%llu "
+                    "transient_skips=%llu worker_failed=%d image_upload_errors=%llu retired_image_ops=%llu "
                     "text_scale=%.4f governor=%s\n",
                     ts_buf,
                     (unsigned long long)hst.presented_frames,
@@ -1786,6 +1821,10 @@ int main(int argc, char **argv) {
                     (unsigned long long)hst.stale_frame_drops,
                     (unsigned long long)hst.present_wait_calls,
                     (unsigned long long)hst.present_wait_timeouts,
+                    (unsigned long long)hst.transient_skips,
+                    hst.worker_failed,
+                    (unsigned long long)hst.image_upload_errors,
+                    (unsigned long long)hst.retired_image_ops,
                     (double)fg.text_scale,
                     mzt_renderer_governor_enabled(rnd) ? "on" : "off");
             fflush(stderr);

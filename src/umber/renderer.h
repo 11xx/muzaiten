@@ -89,15 +89,17 @@ uint32_t mzt_renderer_text_selection_rects(mzt_renderer *r, const char *text, ui
                                            uint32_t start_byte, uint32_t end_byte,
                                            umber_text_sel_rect *out_rects, uint32_t capacity);
 
-typedef void (*mzt_renderer_wake_fn)(void *user_data, uint64_t geometry_gen);
-
 SDL_Window *mzt_renderer_window(mzt_renderer *r);
 void mzt_renderer_resize(mzt_renderer *r, int width, int height);
 void mzt_renderer_size(const mzt_renderer *r, int *out_logical_w, int *out_logical_h,
                        int *out_pixel_w, int *out_pixel_h);
 void mzt_renderer_scale(const mzt_renderer *r, float *out_scale_x, float *out_scale_y);
 ush_geometry_snapshot mzt_renderer_geometry(const mzt_renderer *r);
-void mzt_renderer_set_wake_callback(mzt_renderer *r, mzt_renderer_wake_fn fn, void *user_data);
+bool mzt_renderer_begin_frame(mzt_renderer *r, ush_geometry_snapshot *out_geom);
+void mzt_renderer_set_wake_callback(mzt_renderer *r, ush_host_wake_typed_fn fn, void *user_data);
+bool mzt_renderer_service_host(mzt_renderer *r);
+bool mzt_renderer_image_backpressured(const mzt_renderer *r);
+bool mzt_renderer_studio_ready(const mzt_renderer *r);
 double mzt_renderer_refresh_hz(const mzt_renderer *r);
 void mzt_renderer_set_test_scale(mzt_renderer *r, float sx, float sy);
 bool mzt_renderer_observe_window_event(mzt_renderer *r, const SDL_Event *ev, bool *out_needs_redraw);

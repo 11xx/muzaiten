@@ -249,7 +249,35 @@ typedef enum umber_record_flag {
     UMBER_RECORD_VIEWPORT_EXTENT = 16, /* viewport_width and viewport_height hold verified submitted extent */
     UMBER_RECORD_BUSY = 32, /* backend skipped drawing because window acquire or frame slot timed out */
     UMBER_RECORD_STALE = 64, /* backend skipped drawing because target stale check fired pre-acquire */
+    UMBER_RECORD_OUT_OF_DATE = 128, /* frame submitted but window present was rejected as out of date */
 } umber_record_flag;
+
+typedef enum umber_poll_status {
+    UMBER_POLL_ERROR = -1, /* invalid arguments, device/backend error, or lost backend */
+    UMBER_POLL_PENDING = 0, /* frame is still executing on the backend */
+    UMBER_POLL_COMPLETE = 1, /* frame finished; GPU timing fields populated when available */
+    UMBER_POLL_EXPIRED = 2, /* record is from another core, skipped/forgotten, already settled, or evicted */
+} umber_poll_status;
+
+enum {
+    UMBER_BACKEND_CACHE_ID_SIZE = 256,
+};
+
+/* Non-blocking snapshot of backend capabilities, recovery state, and stable cache identity. */
+typedef struct umber_backend_info {
+    uint32_t max_render_width; /* 0 if unbounded */
+    uint32_t max_render_height; /* 0 if unbounded */
+    bool no_lenses; /* true when backend omits glass backdrop takes */
+    bool no_blur; /* true when backend omits blurred backdrop takes */
+    bool background_apart; /* true when background targets run on a separate GPU queue */
+    bool lost; /* true when backend suffered an unrecoverable loss */
+    uint64_t device_generation; /* starts at 1 on open; increments on every device recovery or switch */
+    uint32_t recovered_devices;
+    uint32_t recovered_memory;
+    uint32_t recovered_surfaces;
+    uint32_t recovered_cpu;
+    char cache_id[UMBER_BACKEND_CACHE_ID_SIZE]; /* stable machine-readable backend/driver identity */
+} umber_backend_info;
 
 typedef struct umber_pass_time {
     char name[24];
@@ -391,6 +419,10 @@ umber_target *umber_background_target(umber_backend *backend, int w, int h, char
 int umber_background_apart(umber_backend *backend);
 /* Returns non-zero if BACKEND suffered an unrecoverable device loss. */
 int umber_backend_lost(umber_backend *backend);
+/* Populates *OUT with a side-effect-free snapshot of BACKEND; returns 1 on success, 0 on invalid args. */
+int umber_backend_query_info(const umber_backend *backend, umber_backend_info *out);
+/* Convenience wrapper querying the backend attached to core G; returns 0 if G has no backend or args are NULL. */
+int umber_query_backend_info(const umber *g, umber_backend_info *out);
 /* Resizes TARGET to W x H pixels without blocking; returns 0 on failure. */
 int umber_target_resize(umber_target *target, int w, int h);
 /* Writes TARGET's current pixel dimensions into *W and *H. */
@@ -399,7 +431,7 @@ void umber_target_size(const umber_target *target, int *w, int *h);
 void umber_target_capture(umber_target *target);
 /* Writes the captured frame's pixel dimensions into *W and *H; returns 0 if none. */
 int umber_target_captured(const umber_target *target, int *w, int *h);
-/* Returns non-zero without blocking when TARGET's captured frame is ready to read. */
+/* Side-effect-free non-blocking query: returns non-zero when TARGET's captured frame is ready to read. */
 int umber_target_done(umber_target *target);
 /* Returns non-zero without blocking if TARGET's lane has a free frame slot now. */
 int umber_target_ready(umber_target *target);
@@ -459,6 +491,9 @@ int umber_draw(umber *g, umber_target *target, const umber_frame *frame, umber_r
 
 /* Completes GPU timing for RECORD (or last visible draw if NULL); returns 0 on failure. */
 int umber_finish(umber *g, umber_record *record);
+
+/* Non-blocking completion poll for RECORD; populates GPU timings on UMBER_POLL_COMPLETE and marks it settled. */
+umber_poll_status umber_poll_record(umber *g, umber_record *record);
 
 /* Detaches RECORD from core's implicit-finish tracking before freeing it; safe if NULL or not tracked. */
 void umber_forget_record(umber *g, const umber_record *record);

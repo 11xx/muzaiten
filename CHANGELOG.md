@@ -4,6 +4,9 @@
 
 ### Reliability
 
+- Umber resumes drawing after workspace switches on Hyprland. Losing focus
+  releases active drags, and Studio pop-outs redraw when shown again.
+
 - Umber populates the Library track table on startup, including single-frame
   captures with a restored selection. Right Sidebar Track Info follows live
   playback when no separate track is selected.
