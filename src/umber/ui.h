@@ -4,6 +4,7 @@
 #include "ipc.h"
 #include "layout_config.h"
 #include "mzt_paths.h"
+#include "mzt_workspace_state.h"
 #include "mzt_skin.h"
 #include "renderer.h"
 
@@ -47,8 +48,8 @@ void mzt_ui_set_demo_mode(mzt_ui *ui, bool demo_mode);
 /* Loads base .layout, hash-aware workspace.state, user .skin overlay, and session.state. */
 void mzt_ui_load_workspace_and_skin(mzt_ui *ui, const char *explicit_layout_path,
                                     bool has_preset_override, mzt_preset preset_override,
-                                    bool update_view);
-void mzt_ui_save_session(const mzt_ui *ui, int win_w, int win_h);
+                                    bool update_view, const mzt_session_state *session);
+void mzt_ui_update_session(mzt_ui *ui, const mzt_window_state *window, double now_ms, bool flush);
 bool mzt_ui_save_layout_to_config(mzt_ui *ui, char *err, size_t err_cap);
 bool mzt_ui_save_skin_to_config(mzt_ui *ui, char *err, size_t err_cap);
 bool mzt_ui_reset_layout_to_base(mzt_ui *ui, char *err, size_t err_cap);

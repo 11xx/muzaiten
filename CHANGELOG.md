@@ -20,6 +20,11 @@
 
 ### Reliability
 
+- Umber restores window geometry, table columns, selections, scroll positions,
+  folded sections, and separate Library and System folders in Files. Session
+  changes are saved after a short idle period. Responsive Column Options now
+  edits all six tables and exposes separate preferred and minimum widths.
+
 - Umber confines mouse and keyboard input to the active overlay and restores
   the initiating focus when it closes. History keeps independent destination
   filters, selections, and scroll positions in its workspace and modal.

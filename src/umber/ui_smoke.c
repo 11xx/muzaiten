@@ -2203,6 +2203,225 @@ done:
     return ok;
 }
 
+static bool smoke_s3a_persistence(const mzt_paths *paths, mzt_ipc *ipc, mzt_renderer *rnd) {
+    char scratch[PATH_MAX];
+    int n = snprintf(scratch, sizeof(scratch), "%s/umber/s3a-XXXXXX", paths->cache_dir);
+    if (n < 0 || (size_t)n >= sizeof(scratch) || mkdtemp(scratch) == NULL) return false;
+    mzt_paths private_paths = {0};
+    cat_copy(private_paths.state_dir, sizeof(private_paths.state_dir), scratch);
+    cat_copy(private_paths.config_dir, sizeof(private_paths.config_dir), scratch);
+    char layout_path[PATH_MAX], session_path[PATH_MAX], workspace_path[PATH_MAX], umber_dir[PATH_MAX];
+    mzt_paths_layout_file(&private_paths, layout_path, sizeof(layout_path));
+    mzt_paths_session_state_file(&private_paths, session_path, sizeof(session_path));
+    mzt_paths_workspace_state_file(&private_paths, workspace_path, sizeof(workspace_path));
+    mzt_paths_state_dir_umber(&private_paths, umber_dir, sizeof(umber_dir));
+    char layouts_dir[PATH_MAX];
+    cat_copy(layouts_dir, sizeof(layouts_dir), layout_path);
+    char *slash = strrchr(layouts_dir, '/');
+    if (slash != NULL) *slash = '\0';
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc_state *test_state = calloc(1U, sizeof(*test_state));
+    bool ok = false;
+    const char *step = "fixture setup";
+    if (ui == NULL || test_state == NULL) goto done;
+    mzt_ui_set_demo_mode(ui, true);
+    mzt_ui_set_paths(ui, &private_paths);
+    mzt_ui_load_workspace_and_skin(ui, layout_path, false, MZT_PRESET_CLASSIC, false, NULL);
+
+    const mzt_view views[] = {MZT_VIEW_LIBRARY, MZT_VIEW_QUEUE, MZT_VIEW_PLAYLISTS,
+                             MZT_VIEW_FILES, MZT_VIEW_HISTORY, MZT_VIEW_EXTENSIONS};
+    for (size_t i = 0U; i < sizeof(views) / sizeof(views[0]); ++i) {
+        mzt_col_table *table = mzt_ui_col_table_for_view(ui, views[i]);
+        (void)mzt_col_table_swap(table, 0, 1);
+        for (int j = 0; j < table->count; ++j) {
+            mzt_col_spec *col = &table->cols[j];
+            col->visible = col->kind == MZT_CK_TITLE || j % 2 == 1;
+            col->baseline_width += 51.125f + (float)i;
+            col->min_width += 7.25f + (float)i;
+            col->priority = (mzt_col_priority)((j + (int)i) % 3);
+        }
+        char first[sizeof(table->drop_order[0])];
+        cat_copy(first, sizeof(first), table->drop_order[0]);
+        int last = table->drop_order_count - 1;
+        cat_copy(table->drop_order[0], sizeof(table->drop_order[0]), table->drop_order[last]);
+        cat_copy(table->drop_order[last], sizeof(table->drop_order[last]), first);
+    }
+    ui->library_music_explorer = true;
+    ui->files_freeroam = true;
+    cat_copy(ui->layout.files_start_dir, sizeof(ui->layout.files_start_dir), "/music/Jazz #1 (Live) 50%");
+    char err[256] = "";
+    mzt_layout_config from_file;
+    step = "all six .layout tables and start directory";
+    if (!mzt_ui_save_layout_to_config(ui, err, sizeof(err)) ||
+        !mzt_layout_dsl_load_file(&from_file, layout_path, err, sizeof(err))) {
+        fprintf(stderr, "smoke-layout: Series 3A layout I/O failed: %s\n", err);
+        goto done;
+    }
+    char original[MZT_LAYOUT_DSL_CAP], roundtrip[MZT_LAYOUT_DSL_CAP];
+    if (mzt_layout_dsl_format(&ui->layout, original, sizeof(original)) == 0U ||
+        mzt_layout_dsl_format(&from_file, roundtrip, sizeof(roundtrip)) == 0U ||
+        strcmp(original, roundtrip) != 0 ||
+        strcmp(from_file.files_start_dir, ui->layout.files_start_dir) != 0) goto done;
+
+    step = "all six column tabs and minimum width hit targets";
+    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+    mzt_dialogs_open(ui, MZT_DLG_COLUMN_OPTIONS, ipc, NULL);
+    for (size_t i = 0U; i < sizeof(views) / sizeof(views[0]); ++i) {
+        umber_frame frame = {0};
+        const mzt_ipc_state *state = mzt_ipc_get_state(ipc);
+        if (!mzt_ui_build_frame(ui, 1024, 720, state, rnd, &frame)) goto done;
+        const mzt_dlg_hit *tab = NULL;
+        for (int j = 0; j < ui->dlg.hit_count; ++j) {
+            const mzt_dlg_hit *hit = &ui->dlg.hits[j];
+            if (hit->kind == MZT_DHIT_TAB && hit->index == (int)i) tab = hit;
+        }
+        if (tab == NULL || !mzt_dialogs_handle_pointer_down(ui, tab->rect.x + tab->rect.width * 0.5f,
+            tab->rect.y + tab->rect.height * 0.5f, ipc, NULL) || ui->dlg.col_table_view != views[i] ||
+            !mzt_ui_build_frame(ui, 1024, 720, state, rnd, &frame)) goto done;
+        int plus_count = 0;
+        bool pressed = false;
+        mzt_col_spec *col = &mzt_ui_col_table_for_view(ui, views[i])->cols[0];
+        float before_min = col->min_width;
+        float before_width = col->baseline_width;
+        for (int j = 0; j < ui->dlg.hit_count; ++j) {
+            const mzt_dlg_hit *hit = &ui->dlg.hits[j];
+            if (hit->kind != MZT_DHIT_BTN || hit->aux != 1) continue;
+            if (++plus_count == 2) {
+                pressed = mzt_dialogs_handle_pointer_down(ui, hit->rect.x + hit->rect.width * 0.5f,
+                            hit->rect.y + hit->rect.height * 0.5f, ipc, NULL);
+                break;
+            }
+        }
+        if (!pressed || col->min_width != before_min + 10.0f || col->baseline_width != before_width) goto done;
+    }
+    mzt_dialogs_close(ui, NULL);
+    step = "all six workspace runtime tables";
+    mzt_workspace_load_result wres;
+    if (!mzt_workspace_load(&private_paths, layout_path, MZT_PRESET_CLASSIC, &from_file, &wres, err, sizeof(err)) ||
+        !wres.applied_workspace_state ||
+        mzt_layout_dsl_format(&ui->layout, original, sizeof(original)) == 0U ||
+        mzt_layout_dsl_format(&from_file, roundtrip, sizeof(roundtrip)) == 0U ||
+        strcmp(original, roundtrip) != 0) goto done;
+
+    step = "legacy session leaves workspace modes intact";
+    static const char legacy_session[] = "window_w=810\nwindow_h=610\nfiles_current_path=/music/legacy\n";
+    mzt_session_state ss;
+    if (!mzt_atomic_write_file(session_path, legacy_session, sizeof(legacy_session) - 1U, err, sizeof(err)) ||
+        !mzt_session_load(&private_paths, &ss) || ss.has_library_explorer || ss.has_files_freeroam) goto done;
+    mzt_ui_load_workspace_and_skin(ui, layout_path, false, MZT_PRESET_CLASSIC, true, &ss);
+    if (!ui->library_music_explorer || !ui->files_freeroam ||
+        strcmp(ui->files_current_path, "/music/legacy") != 0 || ss.window.w != 810 || ss.window.h != 610) goto done;
+
+    step = "debounced session writes the latest changes";
+    const mzt_window_state window = {.w = 1137, .h = 827, .has_pos = true, .x = -340, .y = 70,
+                                     .maximized = true, .fullscreen = true};
+    const mzt_snapshot_info snapshots[] = {{.key = "other"}, {.key = "snapshot-genuine"}};
+    mzt_ui_select_playlist(ui, NULL, 0, snapshots[1].key);
+    mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
+    cat_copy(ui->files_lib_path, sizeof(ui->files_lib_path), "Library/Été");
+    cat_copy(ui->files_current_path, sizeof(ui->files_current_path), "/music/R&B\nLive\\Recorded");
+    cat_copy(ui->selected_album, sizeof(ui->selected_album), "Same title");
+    cat_copy(ui->selected_album_key, sizeof(ui->selected_album_key), "album-two");
+    cat_copy(ui->explorer_expanded_album, sizeof(ui->explorer_expanded_album), "Same title");
+    cat_copy(ui->explorer_expanded_album_key, sizeof(ui->explorer_expanded_album_key), "album-three");
+    ui->track_sort_col = MZT_CK_ARTIST;
+    ui->track_sort_desc = true;
+    ui->lib_focus_panel = MZT_LP_ALBUMS;
+    ui->saved_queue_group_open[0] = true;
+    ui->saved_queue_group_open[2] = true;
+    mzt_ext_sec_toggle_collapsed(ui, 23);
+    ui->queue_scroll_y = 11.25;
+    ui->library_scroll_y = 12.25;
+    ui->search_scroll_y = 13.25;
+    ui->facet_scroll_y = 14.25;
+    ui->album_scroll_y = 15.25;
+    ui->rs_queue_scroll_y = 16.25;
+    ui->playlist_sidebar_scroll_y = 17.25;
+    ui->files_scroll_y = 18.25;
+    ui->ext_scroll_y = 19.25;
+    ui->history_view.tabs[0].y = 20.25;
+    ui->history_view.tabs[1].y = 21.25;
+    mzt_ui_update_session(ui, &window, 10.0, false);
+    ui->files_scroll_y += 3.0;
+    mzt_ui_update_session(ui, &window, 1000.0, false);
+    mzt_ui_update_session(ui, &window, 2500.0, false);
+    if (!mzt_session_load(&private_paths, &ss) || ss.window.w != 810) goto done;
+    mzt_ui_update_session(ui, &window, 3000.0, false);
+    if (!mzt_session_load(&private_paths, &ss) || ss.window.w != 1137 || ss.window.h != 827 ||
+        !ss.window.has_pos || ss.window.x != -340 || ss.window.y != 70 ||
+        !ss.window.maximized || !ss.window.fullscreen) goto done;
+
+    step = "restart restores UI state and reconciles selection identities";
+    mzt_ui_destroy(ui);
+    ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    if (ui == NULL) goto done;
+    mzt_ui_set_demo_mode(ui, true);
+    mzt_ui_set_paths(ui, &private_paths);
+    mzt_ui_load_workspace_and_skin(ui, layout_path, false, MZT_PRESET_CLASSIC, true, &ss);
+    if (!ui->library_music_explorer || !ui->files_freeroam || ui->view != MZT_VIEW_PLAYLISTS ||
+        strcmp(ui->layout.files_start_dir, "/music/Jazz #1 (Live) 50%") != 0 ||
+        strcmp(ui->files_lib_path, "Library/Été") != 0 ||
+        strcmp(ui->files_freeroam_path, "/music/R&B\nLive\\Recorded") != 0 ||
+        strcmp(ui->files_current_path, ui->files_freeroam_path) != 0 ||
+        strcmp(ui->selected_album_key, "album-two") != 0 ||
+        strcmp(ui->explorer_expanded_album_key, "album-three") != 0 ||
+        ui->track_sort_col != MZT_CK_ARTIST || !ui->track_sort_desc || ui->lib_focus_panel != MZT_LP_ALBUMS ||
+        !ui->saved_queue_group_open[0] || ui->saved_queue_group_open[1] || !ui->saved_queue_group_open[2] ||
+        !mzt_ext_sec_is_collapsed(ui, 23) || mzt_ext_sec_is_collapsed(ui, 22) ||
+        ui->queue_scroll_y != 11.25 || ui->library_scroll_y != 12.25 || ui->search_scroll_y != 13.25 ||
+        ui->facet_scroll_y != 14.25 || ui->album_scroll_y != 15.25 || ui->rs_queue_scroll_y != 16.25 ||
+        ui->playlist_sidebar_scroll_y != 17.25 || ui->files_scroll_y != 21.25 || ui->ext_scroll_y != 19.25 ||
+        ui->history_view.tabs[0].y != 20.25 || ui->history_view.tabs[1].y != 21.25) goto done;
+    mzt_snapshot_info reordered[] = {snapshots[0], snapshots[1]};
+    test_state->snapshots_loaded = true;
+    test_state->snapshot_count = 2U;
+    test_state->snapshots = reordered;
+    mzt_ui_resolve_playlist_selection(ui, test_state);
+    if (!ui->selected_is_snapshot || strcmp(ui->selected_snapshot_key, snapshots[1].key) != 0 ||
+        ui->selected_playlist != 1) goto done;
+
+    mzt_playlist_info playlists[] = {{.id = 4, .name = "Other"}, {.id = 5, .name = "Selected"}};
+    test_state->playlists_loaded = true;
+    test_state->playlist_count = 2U;
+    test_state->playlists = playlists;
+    mzt_ui_select_playlist(ui, test_state, 1, NULL);
+    mzt_ui_update_session(ui, &window, 3100.0, true);
+    if (!mzt_session_load(&private_paths, &ss) || ss.selected_playlist_id != 5 ||
+        strcmp(ss.selected_playlist_name, "Selected") != 0) goto done;
+    mzt_ui_load_workspace_and_skin(ui, layout_path, false, MZT_PRESET_CLASSIC, true, &ss);
+    mzt_playlist_info swap = playlists[0];
+    playlists[0] = playlists[1];
+    playlists[1] = swap;
+    mzt_ui_resolve_playlist_selection(ui, test_state);
+    if (ui->selected_playlist != 0 || ui->selected_is_snapshot) goto done;
+    step = "Files mode toggle revisits each saved directory";
+    test_state->conn = MZT_CONN_DEMO;
+    mzt_ui_set_view(ui, MZT_VIEW_FILES);
+    for (int i = 0; i < 2; ++i) {
+        umber_frame frame = {0};
+        gishur_box button;
+        if (!mzt_ui_build_frame(ui, 1024, 720, test_state, rnd, &frame) ||
+            !mzt_find_box(&ui->last_gframe, ID_FILES_MODE_LIB, &button)) goto done;
+        send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, button.x + button.width * 0.5f,
+                          button.y + button.height * 0.5f, 1U);
+        const char *expected = i == 0 ? ss.files_lib_path : ss.files_freeroam_path;
+        if (ui->files_freeroam != (i == 1) || strcmp(ui->files_current_path, expected) != 0) goto done;
+    }
+    ok = true;
+
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: Series 3A persistence failed (%s)\n", step);
+    mzt_ui_destroy(ui);
+    free(test_state);
+    (void)unlink(layout_path);
+    (void)unlink(workspace_path);
+    (void)unlink(session_path);
+    if (slash != NULL) (void)rmdir(layouts_dir);
+    (void)rmdir(umber_dir);
+    (void)rmdir(scratch);
+    return ok;
+}
+
 bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                              int width, int height, const char *layout_roundtrip_path) {
     if (ui == NULL || ipc == NULL || rnd == NULL) return false;
@@ -2468,7 +2687,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     ui->layout.lib_split_sizes[0] = 246.0f;
     ui->layout.tracks_row_height = 28;
     mzt_ui_persist_workspace_runtime(ui);
-    mzt_ui_save_session(ui, width, height);
+    mzt_window_state smoke_window = {.w = width, .h = height};
+    mzt_ui_update_session(ui, &smoke_window, 0.0, true);
 
     char hash_after_drag[65] = "";
     if (!mzt_sha256_file_hex(save_path, hash_after_drag) || strcmp(hash_before, hash_after_drag) != 0) {
@@ -2514,7 +2734,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         return false;
     }
     mzt_session_state sess_check;
-    if (!mzt_session_load(&ui->paths, &sess_check) || sess_check.window_w != width) {
+    if (!mzt_session_load(&ui->paths, &sess_check) || sess_check.window.w != width) {
         fprintf(stderr, "smoke-layout: reset_layout_to_base unexpectedly wiped session.state\n");
         return false;
     }
@@ -3375,7 +3595,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         q_ok = q_ok && mzt_ui_build_frame(ui, width, height, syn_q2, rnd, &uf);
         for (int s = 0; q_ok && s < ui->vis_row_count; ++s) {
             gishur_rect vr = {0};
-            if (find_visible_rect(ui, &ui->last_gframe, ID_ROW_BASE + (uint64_t)s * 16ULL, &vr)) {
+            if (find_visible_rect(ui, &ui->last_gframe, ID_ROW_BASE + (uint64_t)s * UINT64_C(16), &vr)) {
                 if (vr.y < qvp.y - 0.5f || vr.y + vr.height > qvp.y + qvp.height + 0.5f ||
                     vr.y + vr.height > vh + 0.5f) {
                     q_ok = false;
@@ -3423,7 +3643,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                (qvp.y + qvp.height <= qf.y + 0.5f);
         for (int s = 0; q_ok && s < ui->vis_row_count; ++s) {
             gishur_rect vr = {0};
-            if (find_visible_rect(ui, &ui->last_gframe, ID_ROW_BASE + (uint64_t)s * 16ULL, &vr)) {
+            if (find_visible_rect(ui, &ui->last_gframe, ID_ROW_BASE + (uint64_t)s * UINT64_C(16), &vr)) {
                 if (vr.y + vr.height > qf.y + 0.5f) q_ok = false;
             }
         }
@@ -6433,7 +6653,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     }
                 }
                 bool hero_layout_ok = (mus7_crumbs == 1) && (comp_hits == 1) && (ov_hits == 1) &&
-                                      (ui->ext_track_cols.count == 8) && (col_hdr_hits >= 7) &&
+                                      (ui->layout.ext_track_cols.count == 8) && (col_hdr_hits >= 7) &&
                                       has_title_col && has_rate0 &&
                                       smoke_frame_has_text(&uf, 0U, "Curated ambient") &&
                                       !smoke_frame_has_text(&uf, 0U, "\xE2\x80\x94");
@@ -6441,7 +6661,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     fprintf(stderr, "smoke-layout: slice-b detail hero/8col failed (in_det=%d has_root=%d items=%zu secs=%zu acts=%zu load=%d err='%s' crumbs=%d comp=%d ov=%d cols=%d/%d title=%d rate=%d)\n",
                             sbst->ext_in_detail, sbst->ext_has_detail_root, sbst->ext_item_count,
                             sbst->ext_section_count, sbst->ext_action_count, sbst->ext_loading, sbst->ext_error,
-                            mus7_crumbs, comp_hits, ov_hits, ui->ext_track_cols.count, col_hdr_hits, has_title_col, has_rate0);
+                            mus7_crumbs, comp_hits, ov_hits, ui->layout.ext_track_cols.count, col_hdr_hits, has_title_col, has_rate0);
                     sb_ok = false;
                 }
 
@@ -7448,10 +7668,10 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 for (int ci = 0; ci + 1 < ez->solved.count; ++ci) {
                     int ea = ez->solved.col_indices[ci];
                     int eb = ez->solved.col_indices[ci + 1];
-                    if (ea >= 0 && ea < ui->ext_track_cols.count &&
-                        eb >= 0 && eb < ui->ext_track_cols.count &&
-                        ez->col_w[ci] >= ui->ext_track_cols.cols[ea].min_width + 28.0f &&
-                        ez->col_w[ci + 1] >= ui->ext_track_cols.cols[eb].min_width + 28.0f) {
+                    if (ea >= 0 && ea < ui->layout.ext_track_cols.count &&
+                        eb >= 0 && eb < ui->layout.ext_track_cols.count &&
+                        ez->col_w[ci] >= ui->layout.ext_track_cols.cols[ea].min_width + 28.0f &&
+                        ez->col_w[ci + 1] >= ui->layout.ext_track_cols.cols[eb].min_width + 28.0f) {
                         dci = ci;
                         break;
                     }
@@ -8016,7 +8236,9 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_browse_history(rnd, width, height) || !smoke_live_browse_history(rnd)) return false;
     if (!smoke_drawer_track_identity(rnd, width, height)) return false;
 
-    printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
+    if (!smoke_s3a_persistence(&ui->paths, ipc, rnd)) return false;
+
+    printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"s3a_persistence_ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
            "\"themes_verified\":[\"system\",\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
            "\"pane_toggles_ok\":true,\"tab_reorder_ok\":true,\"column_toggles_ok\":true,"
            "\"json_roundtrip_ok\":true,\"dsl_roundtrip_ok\":true,\"dsl_invalid_refused_ok\":true,"

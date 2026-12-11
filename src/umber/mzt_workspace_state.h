@@ -7,24 +7,60 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
-/* Ephemeral runtime session state stored strictly under <state>/umber/session.state. */
+/* Geometry of the restored window and the current window mode. */
+typedef struct mzt_window_state {
+    int w;
+    int h;
+    bool has_pos;
+    int x;
+    int y;
+    bool maximized;
+    bool fullscreen;
+} mzt_window_state;
+
+/* Ephemeral runtime state under <state>/umber/session.state. */
 typedef struct mzt_session_state {
-    int window_w;
-    int window_h;
+    mzt_window_state window;
     mzt_view active_view;
+    bool has_active_view;
     bool library_explorer;
+    bool has_library_explorer;
     char explorer_expanded_album[128];
+    char explorer_expanded_album_key[256];
     char selected_facet[128];
     char selected_album[128];
+    char selected_album_key[256];
     int selected_playlist;
+    int64_t selected_playlist_id;
+    char selected_playlist_core_id[128];
+    char selected_playlist_name[192];
+    bool selected_is_snapshot;
+    char selected_snapshot_key[128];
     bool files_freeroam;
+    bool has_files_freeroam;
     char files_current_path[PATH_MAX];
+    char files_lib_path[PATH_MAX];
+    char files_freeroam_path[PATH_MAX];
+    bool has_files_lib_path;
+    bool has_files_freeroam_path;
     char search_query[256];
+    int track_sort_col;
+    bool track_sort_desc;
+    int lib_focus_panel;
+    bool saved_queue_group_open[3];
+    char ext_sec_collapsed[4096]; /* One '0' or '1' per shelf, omitting trailing unfolded shelves. */
     double queue_scroll_y;
     double library_scroll_y;
     double search_scroll_y;
     double facet_scroll_y;
+    double album_scroll_y;
+    double rs_queue_scroll_y;
+    double playlist_sidebar_scroll_y;
+    double files_scroll_y;
+    double ext_scroll_y;
+    double history_scroll_y[2];
 } mzt_session_state;
 
 typedef struct mzt_workspace_load_result {

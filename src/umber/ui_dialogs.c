@@ -166,6 +166,10 @@ enum {
     DACT_COL_DOWN,
     DACT_COL_WIDTH_DEC,
     DACT_COL_WIDTH_INC,
+    DACT_COL_MIN_DEC,
+    DACT_COL_MIN_INC,
+    DACT_COL_RANK_DEC,
+    DACT_COL_RANK_INC,
     DACT_COL_PRIO_SEL,
     DACT_COL_ART_SEP,
     DACT_COL_ART_INLINE,
@@ -276,6 +280,22 @@ static const char *const SCROB_STORAGE_DESCS[3] = {
 };
 static const char *const TASTE_EXCL_KINDS[3] = {"artist", "genre", "track"};
 static const char *const PANEL_NAMES[4] = {"Artists", "Albums", "Tracks", "Queue"};
+static const struct {
+    mzt_view view;
+    const char *label;
+} column_tabs[] = {
+    {MZT_VIEW_LIBRARY, "Library Tracks"}, {MZT_VIEW_QUEUE, "Queue"},
+    {MZT_VIEW_PLAYLISTS, "Playlists"}, {MZT_VIEW_FILES, "Files"},
+    {MZT_VIEW_HISTORY, "History"}, {MZT_VIEW_EXTENSIONS, "Extensions"},
+};
+
+static int column_drop_rank(const mzt_col_table *table, const char *key) {
+    for (int i = 0; i < table->drop_order_count; ++i) {
+        if (strcmp(table->drop_order[i], key) == 0) return i;
+    }
+    return -1;
+}
+
 static const char *const COL_DROP_LABELS[3] = {"Keep", "Normal", "Hide early"};
 static const char *const TI_ALIGN_KEYS[3] = {"left", "center", "right"};
 static const char *const TI_ALIGN_LABELS[3] = {"Left", "Center", "Right"};
@@ -784,7 +804,6 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
     d->genre_add_open = false;
     d->link_add_open = false;
     d->panel_selected_idx = 0;
-    d->col_selected_idx = 0;
     d->kb_selected_action = 0;
     d->kb_find_key_mode = false;
     d->sem_selected_idx = 0;
@@ -902,6 +921,8 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         d->panel_vis_draft[3] = ui->layout.show_right_sidebar;
         break;
     case MZT_DLG_COLUMN_OPTIONS:
+        d->col_table_view = mzt_ui_col_table_for_view(ui, ui->view) != NULL ? ui->view : MZT_VIEW_LIBRARY;
+        d->col_selected_idx = 0;
         break;
     case MZT_DLG_PLAYBACK_RESUME:
         if (st != NULL && st->playback_resume.loaded) {
@@ -1330,7 +1351,7 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
     case MZT_DLG_PANEL_ORDER:
         w = 360.0f; h = 326.0f; break;
     case MZT_DLG_COLUMN_OPTIONS:
-        w = 480.0f; h = 365.0f; break;
+        w = 600.0f; h = 434.0f; break;
     case MZT_DLG_ARTWORK_CACHE:
         w = 520.0f; h = 334.0f; break;
     case MZT_DLG_KEYBINDINGS:
@@ -3052,8 +3073,24 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
 
     case MZT_DLG_COLUMN_OPTIONS: {
-        allow_body_scroll = false;
-        mzt_col_table *tbl = &ui->layout.track_cols;
+        mzt_col_table *tbl = mzt_ui_col_table_for_view(ui, d->col_table_view);
+        float tab_gap = 4.0f;
+        int tab_count = (int)(sizeof(column_tabs) / sizeof(column_tabs[0]));
+        int tabs_per_row = bw >= 550.0f ? tab_count : 3;
+        float tab_w = (bw - tab_gap * (float)(tabs_per_row - 1)) / (float)tabs_per_row;
+        for (int tab = 0; tab < tab_count; ++tab) {
+            gishur_box box = {bx + (tab_w + tab_gap) * (float)(tab % tabs_per_row),
+                              y + 32.0f * (float)(tab / tabs_per_row), tab_w, 28.0f,
+                              gishur_attach_idx_invalid(), 0U};
+            bool active = d->col_table_view == column_tabs[tab].view;
+            bool hovered = !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &box);
+            mzt_emit_kv_button_ex(ui, elem++, &box, column_tabs[tab].label, false, active, true, hovered, bclip);
+            (void)dlg_hits_push_clipped(d, MZT_DHIT_TAB, &box, DACT_COL_TABLE_TAB, tab, 0);
+        }
+        y += 32.0f * (float)((tab_count + tabs_per_row - 1) / tabs_per_row) + 4.0f;
+        const float list_y = y;
+        const float row_h = 26.0f;
+        const float list_h = 4.0f + row_h * (float)tbl->count;
         if (d->col_selected_idx < 0 || d->col_selected_idx >= tbl->count) d->col_selected_idx = 0;
 
         float left_w = floorf(bw * 0.48f);
@@ -3062,7 +3099,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         float right_w = bw - left_w - gap;
 
         /* Left column list */
-        gishur_box lbox = {bx, by, left_w, bh, gishur_attach_idx_invalid(), 0U};
+        gishur_box lbox = {bx, list_y, left_w, list_h, gishur_attach_idx_invalid(), 0U};
         mzt_emit_fill(ui, elem, &lbox, 4.0f, th->surface_content, bclip);
         mzt_emit_border(ui, elem++, &lbox, 4.0f, 1.0f, th->btn_border, bclip);
         uint16_t lclip = mzt_push_clip_intersect(ui, &lbox, bclip);
@@ -3070,8 +3107,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         for (int i = 0; i < tbl->count; ++i) {
             const mzt_col_spec *cs = &tbl->cols[i];
             bool sel = (d->col_selected_idx == i);
-            float ry = by + 2.0f + (float)i * 26.0f;
-            if (ry + 26.0f > by + bh) break;
+            float ry = list_y + 2.0f + (float)i * row_h;
             gishur_box rb = {bx + 1.0f, ry, left_w - 2.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             if (sel) mzt_emit_fill(ui, elem, &rb, 0.0f, th->accent, lclip);
             else if (i % 2 == 1) mzt_emit_fill(ui, elem, &rb, 0.0f, th->row_alt, lclip);
@@ -3091,7 +3127,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         }
 
         /* Right controls for selected column */
-        float ry = by;
+        float ry = list_y;
         gishur_box bup = {right_x, ry, right_w, 28.0f, gishur_attach_idx_invalid(), 0U};
         dlg_emit_btn_ex(ui, elem++, &bup, "Move up", false, false, d->col_selected_idx > 0, bclip, DACT_COL_UP, d->col_selected_idx, 0, true);
         ry += 34.0f;
@@ -3102,7 +3138,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
 
         if (tbl->count > 0) {
             const mzt_col_spec *cs = &tbl->cols[d->col_selected_idx];
-            float lw = 96.0f;
+            float lw = fminf(96.0f, right_w * 0.45f);
             float cw_ctrl = right_w - lw - 6.0f;
             gishur_box dlbl = {right_x, ry, lw, 26.0f, gishur_attach_idx_invalid(), 0U};
             mzt_emit_text(ui, elem++, &dlbl, "Drop behavior", STYLE_SMALL, th->text_primary, false, false, bclip);
@@ -3111,14 +3147,29 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                            true, bclip, DACT_COL_PRIO_SEL, d->col_selected_idx, true);
             ry += 36.0f;
 
-            gishur_box wlbl = {right_x, ry, lw, 26.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, elem++, &wlbl, "Minimum width", STYLE_SMALL, th->text_primary, false, false, bclip);
-            gishur_box wstp = {right_x + lw + 6.0f, ry, cw_ctrl, 26.0f, gishur_attach_idx_invalid(), 0U};
-            dlg_emit_compact_stepper(ui, elem++, &wstp, mzt_arena_printf(ui, "%.0f px", cs->baseline_width),
-                                     true, bclip, DACT_COL_WIDTH_DEC, DACT_COL_WIDTH_INC, d->col_selected_idx, true);
-            ry += 44.0f;
+            int rank = column_drop_rank(tbl, cs->key);
+            const struct {
+                const char *label;
+                const char *value;
+                int dec;
+                int inc;
+            } steppers[] = {
+                {"Preferred width", mzt_arena_printf(ui, "%.0f px", cs->baseline_width), DACT_COL_WIDTH_DEC, DACT_COL_WIDTH_INC},
+                {"Minimum width", mzt_arena_printf(ui, "%.0f px", cs->min_width), DACT_COL_MIN_DEC, DACT_COL_MIN_INC},
+                {"Drop order", rank < 0 ? "Unranked" : mzt_arena_printf(ui, "%d", rank + 1), DACT_COL_RANK_DEC, DACT_COL_RANK_INC},
+            };
+            for (size_t i = 0U; i < sizeof(steppers) / sizeof(steppers[0]); ++i) {
+                gishur_box label = {right_x, ry, lw, 26.0f, gishur_attach_idx_invalid(), 0U};
+                mzt_emit_text(ui, elem++, &label, steppers[i].label, STYLE_SMALL, th->text_primary, false, false, bclip);
+                gishur_box stepper = {right_x + lw + 6.0f, ry, cw_ctrl, 26.0f, gishur_attach_idx_invalid(), 0U};
+                dlg_emit_compact_stepper(ui, elem++, &stepper, steppers[i].value, true, bclip,
+                                         steppers[i].dec, steppers[i].inc, d->col_selected_idx, true);
+                ry += 34.0f;
+            }
         }
 
+        y = fmaxf(list_y + list_h, ry);
+        if (d->col_table_view != MZT_VIEW_LIBRARY) break;
         /* Compact Art placement checkboxes */
         mzt_emit_fill_xywh(ui, elem++, right_x, ry, right_w, 1.0f, 0.0f, th->hairline_dark, bclip);
         ry += 10.0f;
@@ -3134,6 +3185,7 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
                                       ui->layout.tracks_art_mode == MZT_ART_INLINE || ui->layout.tracks_art_mode == MZT_ART_BOTH,
                                       !d->combo.open && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &a2), bclip);
         (void)dlg_hits_push_clipped(d, MZT_DHIT_TOGGLE, &a2, DACT_COL_ART_INLINE, 0, 0);
+        y = fmaxf(y, ry + a2.height);
         break;
     }
 
@@ -3605,16 +3657,18 @@ static void dlg_open_combo(mzt_ui *ui, const mzt_dlg_hit *h, const mzt_ipc_state
         }
         d->combo.selected_idx = (d->stop_after_mode_idx >= 0 && d->stop_after_mode_idx < 6) ? d->stop_after_mode_idx : 0;
         break;
-    case DCOMBO_COL_DROP:
+    case DCOMBO_COL_DROP: {
+        mzt_col_table *tbl = mzt_ui_col_table_for_view(ui, d->col_table_view);
         d->combo.count = 3;
         for (int i = 0; i < 3; ++i) {
             cat_copy(d->combo.labels[i], sizeof(d->combo.labels[i]), COL_DROP_LABELS[i]);
             d->combo.values[i] = i;
         }
-        if (h->aux >= 0 && h->aux < ui->layout.track_cols.count) {
-            d->combo.selected_idx = (int)ui->layout.track_cols.cols[h->aux].priority % 3;
+        if (h->aux >= 0 && h->aux < tbl->count) {
+            d->combo.selected_idx = (int)tbl->cols[h->aux].priority % 3;
         }
         break;
+    }
     case DCOMBO_SCROB_STORAGE:
         d->combo.count = 3;
         for (int i = 0; i < 3; ++i) {
@@ -4514,49 +4568,77 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
 
     /* 18. Responsive Column Options */
+    case DACT_COL_TABLE_TAB:
+        if (h->index >= 0 && (size_t)h->index < sizeof(column_tabs) / sizeof(column_tabs[0])) {
+            d->col_table_view = column_tabs[h->index].view;
+            d->col_selected_idx = 0;
+        }
+        return true;
     case DACT_COL_SELECT:
         d->col_selected_idx = h->index;
         return true;
-    case DACT_COL_TOGGLE:
-        if (h->index >= 0 && h->index < ui->layout.track_cols.count) {
-            if (ui->layout.track_cols.cols[h->index].kind != MZT_CK_TITLE) {
-                ui->layout.track_cols.cols[h->index].visible = !ui->layout.track_cols.cols[h->index].visible;
-                mzt_layout_sync_cols_from_table(&ui->layout);
-                mzt_ui_persist_workspace_runtime(ui);
-            }
+    case DACT_COL_TOGGLE: {
+        mzt_col_table *tbl = mzt_ui_col_table_for_view(ui, d->col_table_view);
+        if (h->index >= 0 && h->index < tbl->count && tbl->cols[h->index].kind != MZT_CK_TITLE) {
+            tbl->cols[h->index].visible = !tbl->cols[h->index].visible;
+            mzt_ui_persist_workspace_runtime(ui);
         }
         return true;
+    }
     case DACT_COL_UP:
-        if (h->index > 0 && mzt_col_table_swap(&ui->layout.track_cols, h->index, h->index - 1)) {
-            d->col_selected_idx = h->index - 1;
+    case DACT_COL_DOWN: {
+        mzt_col_table *tbl = mzt_ui_col_table_for_view(ui, d->col_table_view);
+        int target = h->index + (h->action_id == DACT_COL_UP ? -1 : 1);
+        if (mzt_col_table_swap(tbl, h->index, target)) {
+            d->col_selected_idx = target;
             mzt_ui_persist_workspace_runtime(ui);
         }
         return true;
-    case DACT_COL_DOWN:
-        if (h->index >= 0 && h->index + 1 < ui->layout.track_cols.count &&
-            mzt_col_table_swap(&ui->layout.track_cols, h->index, h->index + 1)) {
-            d->col_selected_idx = h->index + 1;
-            mzt_ui_persist_workspace_runtime(ui);
-        }
-        return true;
+    }
     case DACT_COL_WIDTH_DEC:
     case DACT_COL_WIDTH_INC:
-        if (h->index >= 0 && h->index < ui->layout.track_cols.count) {
-            mzt_col_spec *cs = &ui->layout.track_cols.cols[h->index];
-            float delta = (h->action_id == DACT_COL_WIDTH_INC) ? 10.0f : -10.0f;
-            float nw = cs->baseline_width + delta;
-            if (nw < cs->min_width) nw = cs->min_width;
-            if (nw > 600.0f) nw = 600.0f;
-            cs->baseline_width = nw;
+    case DACT_COL_MIN_DEC:
+    case DACT_COL_MIN_INC: {
+        mzt_col_table *tbl = mzt_ui_col_table_for_view(ui, d->col_table_view);
+        if (h->index >= 0 && h->index < tbl->count) {
+            mzt_col_spec *cs = &tbl->cols[h->index];
+            bool minimum = h->action_id == DACT_COL_MIN_DEC || h->action_id == DACT_COL_MIN_INC;
+            bool increment = h->action_id == DACT_COL_WIDTH_INC || h->action_id == DACT_COL_MIN_INC;
+            float *width = minimum ? &cs->min_width : &cs->baseline_width;
+            *width = fmaxf(16.0f, *width + (increment ? 10.0f : -10.0f));
             mzt_ui_persist_workspace_runtime(ui);
         }
         return true;
-    case DACT_COL_PRIO_SEL:
-        if (h->aux >= 0 && h->aux < ui->layout.track_cols.count && h->index >= 0 && h->index < 3) {
-            ui->layout.track_cols.cols[h->aux].priority = (mzt_col_priority)h->index;
+    }
+    case DACT_COL_RANK_DEC:
+    case DACT_COL_RANK_INC: {
+        mzt_col_table *tbl = mzt_ui_col_table_for_view(ui, d->col_table_view);
+        if (h->index < 0 || h->index >= tbl->count) return true;
+        const char *key = tbl->cols[h->index].key;
+        int rank = column_drop_rank(tbl, key);
+        int direction = h->action_id == DACT_COL_RANK_DEC ? -1 : 1;
+        if (rank < 0 && tbl->drop_order_count < MZT_MAX_TABLE_COLS) {
+            rank = tbl->drop_order_count++;
+            cat_copy(tbl->drop_order[rank], sizeof(tbl->drop_order[rank]), key);
+        } else if (rank < 0 || rank + direction < 0 || rank + direction >= tbl->drop_order_count) {
+            return true;
+        }
+        int target = rank + direction;
+        if (target >= 0 && target < tbl->drop_order_count) {
+            cat_copy(tbl->drop_order[rank], sizeof(tbl->drop_order[rank]), tbl->drop_order[target]);
+            cat_copy(tbl->drop_order[target], sizeof(tbl->drop_order[target]), key);
+        }
+        mzt_ui_persist_workspace_runtime(ui);
+        return true;
+    }
+    case DACT_COL_PRIO_SEL: {
+        mzt_col_table *tbl = mzt_ui_col_table_for_view(ui, d->col_table_view);
+        if (h->aux >= 0 && h->aux < tbl->count && h->index >= 0 && h->index < 3) {
+            tbl->cols[h->aux].priority = (mzt_col_priority)h->index;
             mzt_ui_persist_workspace_runtime(ui);
         }
         return true;
+    }
     case DACT_COL_ART_SEP: {
         bool has_sep = (ui->layout.tracks_art_mode == MZT_ART_SEPARATE || ui->layout.tracks_art_mode == MZT_ART_BOTH);
         bool has_inl = (ui->layout.tracks_art_mode == MZT_ART_INLINE || ui->layout.tracks_art_mode == MZT_ART_BOTH);
@@ -4576,11 +4658,12 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
     }
     case DACT_COL_RESET:
-        mzt_col_table_init_tracks(&ui->layout.track_cols);
-        ui->layout.tracks_art_mode = MZT_ART_SEPARATE;
-        ui->layout.tracks_art_fit = MZT_ART_FIT;
+        mzt_ui_reset_col_table_for_view(ui, d->col_table_view);
+        if (d->col_table_view == MZT_VIEW_LIBRARY) {
+            ui->layout.tracks_art_mode = MZT_ART_SEPARATE;
+            ui->layout.tracks_art_fit = MZT_ART_FIT;
+        }
         d->col_selected_idx = 0;
-        mzt_layout_sync_cols_from_table(&ui->layout);
         mzt_ui_persist_workspace_runtime(ui);
         return true;
 

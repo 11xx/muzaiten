@@ -970,7 +970,7 @@ static bool parse_single_stroke(const char *raw, SDL_Keycode *out_key, SDL_Keymo
     else if (strcasecmp(p, "Right") == 0) key = SDLK_RIGHT;
     else if ((p[0] == 'F' || p[0] == 'f') && isdigit((unsigned char)p[1])) {
         int fn = atoi(p + 1);
-        if (fn >= 1 && fn <= 12) key = (SDL_Keycode)(SDLK_F1 + (fn - 1));
+        if (fn >= 1 && fn <= 12) key = SDLK_F1 + (SDL_Keycode)(fn - 1);
     } else {
         SDL_Keycode from_sdl = SDL_GetKeyFromName(p);
         if (from_sdl != SDLK_UNKNOWN) key = from_sdl;

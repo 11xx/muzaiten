@@ -175,6 +175,7 @@ typedef struct mzt_dialog_state {
     bool legacy_adopt_playlists;
 
     int col_table_idx; /* 0=Tracks, 1=Queue, 2=Playlists, 3=Search */
+    mzt_view col_table_view;
     int col_selected_idx;
 
     /* Dynamic keybindings table (zero fixed cap, persisted cleanly) */

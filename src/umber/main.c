@@ -113,6 +113,7 @@ typedef struct cli_opts {
     mzt_sheet initial_sheet;
     int width;
     int height;
+    bool has_window_size;
     bool demo_fixture;
     bool sheet_demo_state;
     bool inspector;
@@ -380,14 +381,17 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
             return false;
 #endif
         } else if (strcmp(a, "--size") == 0 && i + 1 < argc) {
+            o->has_window_size = true;
             const char *sz = argv[++i];
             if (!parse_size_arg(sz, &o->width, &o->height)) {
                 fprintf(stderr, "Invalid --size: %s (expected WxH, e.g. 1280x800)\n", sz);
                 return false;
             }
         } else if (strcmp(a, "--width") == 0 && i + 1 < argc) {
+            o->has_window_size = true;
             o->width = atoi(argv[++i]);
         } else if (strcmp(a, "--height") == 0 && i + 1 < argc) {
+            o->has_window_size = true;
             o->height = atoi(argv[++i]);
         } else if (strcmp(a, "--demo-fixture") == 0) {
             o->demo_fixture = true;
@@ -921,6 +925,76 @@ static bool run_smoke_ipc(mzt_ipc *ipc, mzt_renderer *rnd, mzt_ui *ui, const cli
     return true;
 }
 
+static int clamp_window_dimension(int value, int min, int max) {
+    if (value < min) return min;
+    return value > max ? max : value;
+}
+
+static bool headless_video_driver(const char *driver) {
+    return driver != NULL && (strcmp(driver, "dummy") == 0 || strcmp(driver, "offscreen") == 0);
+}
+
+static bool window_has_global_position(void) {
+    const char *driver = SDL_GetCurrentVideoDriver();
+    return driver != NULL && strcmp(driver, "wayland") != 0 && !headless_video_driver(driver);
+}
+
+static void apply_window_mode(SDL_Window *window, const mzt_window_state *state) {
+    if (window == NULL) return;
+    if (state->has_pos && window_has_global_position()) {
+        SDL_Point point = {state->x, state->y};
+        SDL_Rect bounds;
+        SDL_DisplayID display = SDL_GetDisplayForPoint(&point);
+        if (display != 0U && SDL_GetDisplayBounds(display, &bounds) && SDL_PointInRect(&point, &bounds)) {
+            if (SDL_GetDisplayUsableBounds(display, &bounds)) {
+                int max_x = bounds.x + SDL_max(0, bounds.w - state->w);
+                int max_y = bounds.y + SDL_max(0, bounds.h - state->h);
+                point.x = clamp_window_dimension(point.x, bounds.x, max_x);
+                point.y = clamp_window_dimension(point.y, bounds.y, max_y);
+            }
+            (void)SDL_SetWindowPosition(window, point.x, point.y);
+        }
+    }
+    if (state->maximized) (void)SDL_MaximizeWindow(window);
+    if (state->fullscreen) (void)SDL_SetWindowFullscreen(window, true);
+}
+
+static void capture_window_state(SDL_Window *window, mzt_window_state *state) {
+    if (window == NULL) return;
+    SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+    state->fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0U;
+    if (!state->fullscreen) state->maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0U;
+    if (state->fullscreen || state->maximized || (flags & SDL_WINDOW_MINIMIZED) != 0U) return;
+
+    int w, h, x, y;
+    if (SDL_GetWindowSize(window, &w, &h) && w > 0 && h > 0) {
+        state->w = w;
+        state->h = h;
+    }
+    if (window_has_global_position() && SDL_GetWindowPosition(window, &x, &y)) {
+        state->has_pos = true;
+        state->x = x;
+        state->y = y;
+    }
+}
+
+static bool window_state_event(const SDL_Event *ev, SDL_WindowID window_id) {
+    switch (ev->type) {
+    case SDL_EVENT_WINDOW_MOVED:
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_MAXIMIZED:
+    case SDL_EVENT_WINDOW_MINIMIZED:
+    case SDL_EVENT_WINDOW_RESTORED:
+    case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+    case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+    case SDL_EVENT_WINDOW_HIDDEN:
+    case SDL_EVENT_WINDOW_SHOWN:
+        return ev->window.windowID == window_id;
+    default:
+        return false;
+    }
+}
+
 int main(int argc, char **argv) {
     double exec_start_ms = mzt_now_ms();
     cli_opts opts;
@@ -950,13 +1024,28 @@ int main(int argc, char **argv) {
         SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
     }
 
-    mzt_renderer *rnd = mzt_renderer_create(opts.backend, opts.width, opts.height,
+    mzt_session_state session;
+    bool has_session = mzt_session_load(&paths, &session);
+    const char *video_hint = SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
+    if (video_hint == NULL) video_hint = getenv("SDL_VIDEODRIVER");
+    bool persist_session = !offscreen_only && !opts.demo_fixture && !headless_video_driver(video_hint);
+    bool restore_window = persist_session && has_session && !opts.has_window_size;
+    mzt_window_state window_state = {.w = opts.width, .h = opts.height};
+    if (restore_window) {
+        window_state = session.window;
+        window_state.w = session.window.w > 0 ? clamp_window_dimension(session.window.w, 640, 7680) : opts.width;
+        window_state.h = session.window.h > 0 ? clamp_window_dimension(session.window.h, 480, 4320) : opts.height;
+    }
+
+    mzt_renderer *rnd = mzt_renderer_create(opts.backend, window_state.w, window_state.h,
                                             offscreen_only, hosted_pins_smoke, opts.font_path, &paths,
                                             exec_start_ms, why, sizeof(why));
     if (rnd == NULL) {
         fprintf(stderr, "muzaiten-umber: renderer init failed: %s\n", why);
         return 1;
     }
+    persist_session = persist_session && !headless_video_driver(SDL_GetCurrentVideoDriver());
+    if (persist_session && restore_window) apply_window_mode(mzt_renderer_window(rnd), &window_state);
     mzt_renderer_set_verbose(rnd, opts.verbose);
     if (opts.adaptive_glass) {
         mzt_renderer_set_governor_enabled(rnd, true);
@@ -1015,7 +1104,7 @@ int main(int argc, char **argv) {
 
     /* Apply hash-aware declarative .layout, .skin, and workspace/session state */
     mzt_ui_load_workspace_and_skin(ui, opts.layout_path, opts.has_preset, opts.preset,
-                                   !opts.has_view && !any_smoke);
+                                   !opts.has_view && !any_smoke, has_session ? &session : NULL);
 
     ush_portal *portal = NULL;
     {
@@ -1317,6 +1406,7 @@ int main(int argc, char **argv) {
     double last_caret_tick_ms = last_status_poll_ms;
     SDL_Window *win = mzt_renderer_window(rnd);
     SDL_WindowID main_win_id = win != NULL ? SDL_GetWindowID(win) : 0U;
+    if (persist_session && !restore_window) capture_window_state(win, &window_state);
     double refresh_hz = mzt_renderer_refresh_hz(rnd);
     umber_frame last_uf = {0};
     mzt_tray *tray = mzt_tray_create(!opts.no_tray, true, mzt_ipc_owns_runtime(ipc));
@@ -1372,6 +1462,10 @@ int main(int argc, char **argv) {
                 continue;
             }
 
+            if (persist_session && window_state_event(&ev, main_win_id)) {
+                capture_window_state(win, &window_state);
+            }
+
             /* Observe window visibility, occlusion, scale, and resize transitions before UI routing. */
             bool obs_redraw = false;
             bool obs_handled = mzt_renderer_observe_window_event(rnd, &ev, &obs_redraw);
@@ -1416,7 +1510,10 @@ int main(int argc, char **argv) {
             if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                 win != NULL && ev.window.windowID == main_win_id) {
                 if (mzt_tray_is_available(tray)) {
-                    mzt_ui_save_session(ui, win_w, win_h);
+                    if (persist_session) {
+                        capture_window_state(win, &window_state);
+                        mzt_ui_update_session(ui, &window_state, mzt_now_ms(), true);
+                    }
                     SDL_HideWindow(win);
                     window_visible = false;
                     mzt_renderer_set_hidden(rnd, true);
@@ -1539,7 +1636,10 @@ int main(int argc, char **argv) {
                 case MZT_TRAY_ACT_SHOW_TOGGLE:
                     if (win != NULL) {
                         if (window_visible) {
-                            mzt_ui_save_session(ui, win_w, win_h);
+                            if (persist_session) {
+                                capture_window_state(win, &window_state);
+                                mzt_ui_update_session(ui, &window_state, mzt_now_ms(), true);
+                            }
                             SDL_HideWindow(win);
                             window_visible = false;
                             mzt_renderer_set_hidden(rnd, true);
@@ -1565,7 +1665,10 @@ int main(int argc, char **argv) {
                     break;
                 case MZT_TRAY_ACT_HIDE:
                     if (win != NULL && window_visible) {
-                        mzt_ui_save_session(ui, win_w, win_h);
+                        if (persist_session) {
+                            capture_window_state(win, &window_state);
+                            mzt_ui_update_session(ui, &window_state, mzt_now_ms(), true);
+                        }
                         SDL_HideWindow(win);
                         window_visible = false;
                         mzt_renderer_set_hidden(rnd, true);
@@ -1602,6 +1705,8 @@ int main(int argc, char **argv) {
             }
         }
         if (!running) break;
+
+        if (persist_session) mzt_ui_update_session(ui, &window_state, mzt_now_ms(), false);
 
         ush_geometry_snapshot snap;
         bool drawable = mzt_renderer_begin_frame(rnd, &snap) && window_visible;
@@ -1830,7 +1935,10 @@ int main(int argc, char **argv) {
             fflush(stderr);
         }
     }
-    mzt_ui_save_session(ui, win_w, win_h);
+    if (persist_session) {
+        capture_window_state(win, &window_state);
+        mzt_ui_update_session(ui, &window_state, mzt_now_ms(), true);
+    }
     if (opts.timing) print_timings(rnd, opts.backend);
     if (stop_runtime_on_quit) {
         (void)mzt_ipc_shutdown_runtime(ipc, 4500);

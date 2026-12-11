@@ -2143,7 +2143,7 @@ void mzt_refresh_files_entries(mzt_ui *ui) {
                 cat_copy(ent.album, sizeof(ent.album), tr->album);
                 ent.duration_sec = tr->duration_sec;
                 ent.rating = tr->rating;
-                ent.size_bytes = 28500000ULL + (uint64_t)(i % 6) * 4200000ULL;
+                ent.size_bytes = UINT64_C(28500000) + (uint64_t)(i % 6) * UINT64_C(4200000);
                 ent.is_dir = false;
                 ent.is_audio = true;
                 ui->files_entries[ui->files_entry_count++] = ent;
@@ -2300,9 +2300,8 @@ void mzt_files_restore_selection(mzt_ui *ui) {
 void mzt_refresh_files_entries_live(mzt_ui *ui, const mzt_ipc_state *ipc) {
     if (ui == NULL) return;
     if (ipc != NULL && ipc->conn == MZT_CONN_CONNECTED && ipc->protocol_version >= 2) {
-        if (!ipc->files_loaded ||
-            (ui->files_restore_pending && (!ui->live_files_list_requested ||
-             strcmp(ipc->files_mode, ui->files_freeroam ? "system" : "library") != 0))) {
+        if (!ipc->files_loaded || strcmp(ipc->files_mode, ui->files_freeroam ? "system" : "library") != 0 ||
+            (ui->files_restore_pending && !ui->live_files_list_requested)) {
             ui->files_entry_count = 0;
             return;
         }
@@ -2395,6 +2394,7 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     ui->sidebar_tab = MZT_SIDEBAR_ARTISTS;
     ui->menu_show_guessed_meta = true;
     snprintf(ui->files_current_path, sizeof(ui->files_current_path), "Library/music");
+    cat_copy(ui->files_lib_path, sizeof(ui->files_lib_path), ui->files_current_path);
     mzt_icon_bank_init(&ui->icon_bank);
     mzt_skin_init_defaults(&ui->skin);
     mzt_dialogs_init(ui);
@@ -2531,7 +2531,7 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     ui->ext_sel_anchor = -1;
     ui->ext_sel_focus = -1;
     ui->ext_sel_section = -1;
-    mzt_col_table_init_ext_tracks(&ui->ext_track_cols);
+
     ui->ext_sort_col = MZT_CK_TRACK;
     ui->ext_sort_desc = false;
     ui->last_synced_volume = -1.0;
@@ -2789,14 +2789,14 @@ size_t mzt_ui_list_skins(const mzt_ui *ui, char (*out_names)[64], size_t max_nam
 
 void mzt_ui_load_workspace_and_skin(mzt_ui *ui, const char *explicit_layout_path,
                                     bool has_preset_override, mzt_preset preset_override,
-                                    bool update_view) {
+                                    bool update_view, const mzt_session_state *ss) {
     if (ui == NULL) return;
     if (explicit_layout_path != NULL && explicit_layout_path[0] != '\0') {
         mzt_ui_set_layout_path(ui, explicit_layout_path);
     }
     mzt_preset fallback = has_preset_override ? preset_override : MZT_PRESET_CLASSIC;
     mzt_layout_config loaded;
-    mzt_workspace_load_result wres;
+    mzt_workspace_load_result wres = {0};
     char err[256] = "";
     if (mzt_workspace_load(&ui->paths, ui->layout_path, fallback, &loaded, &wres, err, sizeof(err))) {
         memcpy(ui->base_layout_sha256, wres.base_layout_sha256, sizeof(ui->base_layout_sha256));
@@ -2814,53 +2814,187 @@ void mzt_ui_load_workspace_and_skin(mzt_ui *ui, const char *explicit_layout_path
 
     (void)mzt_ui_load_skin_name(ui, ui->layout.skin_name, NULL, 0U);
 
-    mzt_session_state ss;
-    memset(&ss, 0, sizeof(ss));
-    if (mzt_session_load(&ui->paths, &ss)) {
-        if (update_view && !has_preset_override) {
-            ui->view = ss.active_view;
-        }
-        ui->library_music_explorer = ss.library_explorer;
-        cat_copy(ui->explorer_expanded_album, sizeof(ui->explorer_expanded_album), ss.explorer_expanded_album);
-        ui->explorer_expanded_album_key[0] = '\0';
-        cat_copy(ui->selected_facet, sizeof(ui->selected_facet), ss.selected_facet);
-        cat_copy(ui->selected_album, sizeof(ui->selected_album), ss.selected_album);
-        ui->selected_album_key[0] = '\0';
-        ui->selected_playlist = ss.selected_playlist;
-        ui->files_freeroam = ss.files_freeroam;
-        if (ss.files_current_path[0] != '\0') {
-            cat_copy(ui->files_current_path, sizeof(ui->files_current_path), ss.files_current_path);
-        }
-        if (ss.search_query[0] != '\0') {
-            (void)p6_text_input_set_text(&ui->search_input, ss.search_query);
-        }
-        ui->queue_scroll_y = ss.queue_scroll_y >= 0.0 ? ss.queue_scroll_y : 0.0;
-        ui->library_scroll_y = ss.library_scroll_y >= 0.0 ? ss.library_scroll_y : 0.0;
-        ui->search_scroll_y = ss.search_scroll_y >= 0.0 ? ss.search_scroll_y : 0.0;
-        ui->facet_scroll_y = ss.facet_scroll_y >= 0.0 ? ss.facet_scroll_y : 0.0;
+    /* Declarative layouts own the view modes. A preset-only install can still
+     * restore modes recorded by an older client. */
+    bool legacy_modes = !has_preset_override && !wres.loaded_base_from_disk && !wres.applied_workspace_state;
+    if (ss != NULL && legacy_modes) {
+        if (ss->has_library_explorer) ui->library_music_explorer = ss->library_explorer;
+        if (ss->has_files_freeroam) ui->files_freeroam = ss->files_freeroam;
     }
+    if (ss != NULL && ss->has_files_lib_path) {
+        cat_copy(ui->files_lib_path, sizeof(ui->files_lib_path), ss->files_lib_path);
+    } else if (ui->layout.files_start_dir[0] != '\0' && !ui->files_freeroam) {
+        cat_copy(ui->files_lib_path, sizeof(ui->files_lib_path), ui->layout.files_start_dir);
+    }
+    if (ss != NULL && ss->has_files_freeroam_path) {
+        cat_copy(ui->files_freeroam_path, sizeof(ui->files_freeroam_path), ss->files_freeroam_path);
+    } else if (ui->layout.files_start_dir[0] == '/') {
+        cat_copy(ui->files_freeroam_path, sizeof(ui->files_freeroam_path), ui->layout.files_start_dir);
+    }
+    char *files_path = ui->files_freeroam ? ui->files_freeroam_path : ui->files_lib_path;
+    if (ss != NULL && !ss->has_files_freeroam && !ss->has_files_lib_path && !ss->has_files_freeroam_path &&
+        ss->files_current_path[0] != '\0') {
+        cat_copy(files_path, PATH_MAX, ss->files_current_path);
+    }
+    cat_copy(ui->files_current_path, sizeof(ui->files_current_path), files_path);
+
+    if (ss == NULL) return;
+    if (update_view && !has_preset_override && ss->has_active_view) ui->view = ss->active_view;
+    cat_copy(ui->explorer_expanded_album, sizeof(ui->explorer_expanded_album), ss->explorer_expanded_album);
+    cat_copy(ui->explorer_expanded_album_key, sizeof(ui->explorer_expanded_album_key), ss->explorer_expanded_album_key);
+    cat_copy(ui->selected_facet, sizeof(ui->selected_facet), ss->selected_facet);
+    cat_copy(ui->selected_album, sizeof(ui->selected_album), ss->selected_album);
+    cat_copy(ui->selected_album_key, sizeof(ui->selected_album_key), ss->selected_album_key);
+    ui->selected_playlist = ss->selected_playlist;
+    ui->selected_playlist_id = ss->selected_playlist_id;
+    cat_copy(ui->selected_playlist_core_id, sizeof(ui->selected_playlist_core_id), ss->selected_playlist_core_id);
+    cat_copy(ui->selected_playlist_name, sizeof(ui->selected_playlist_name), ss->selected_playlist_name);
+    ui->selected_is_snapshot = ss->selected_is_snapshot;
+    cat_copy(ui->selected_snapshot_key, sizeof(ui->selected_snapshot_key), ss->selected_snapshot_key);
+    ui->playlist_restore_pending = ss->selected_playlist >= 0 || ss->selected_is_snapshot ||
+        ss->selected_playlist_id != 0 || ss->selected_playlist_core_id[0] || ss->selected_playlist_name[0];
+    (void)p6_text_input_set_text(&ui->search_input, ss->search_query);
+    if (ss->track_sort_col >= -1 && ss->track_sort_col <= MZT_CK_SCROBBLED) {
+        ui->track_sort_col = ss->track_sort_col;
+        ui->track_sort_desc = ss->track_sort_desc;
+    }
+    if (ss->lib_focus_panel >= 0 && ss->lib_focus_panel < MZT_LP_COUNT) {
+        ui->lib_focus_panel = (mzt_lib_panel_id)ss->lib_focus_panel;
+    }
+    memcpy(ui->saved_queue_group_open, ss->saved_queue_group_open, sizeof(ui->saved_queue_group_open));
+    for (size_t i = 0U; ss->ext_sec_collapsed[i] != '\0'; ++i) {
+        if (ss->ext_sec_collapsed[i] == '1' && !mzt_ext_sec_is_collapsed(ui, (int)i)) {
+            mzt_ext_sec_toggle_collapsed(ui, (int)i);
+        }
+    }
+    ui->queue_scroll_y = ss->queue_scroll_y;
+    ui->library_scroll_y = ss->library_scroll_y;
+    ui->search_scroll_y = ss->search_scroll_y;
+    ui->facet_scroll_y = ss->facet_scroll_y;
+    ui->album_scroll_y = ss->album_scroll_y;
+    ui->rs_queue_scroll_y = ss->rs_queue_scroll_y;
+    ui->playlist_sidebar_scroll_y = ss->playlist_sidebar_scroll_y;
+    ui->files_scroll_y = ss->files_scroll_y;
+    ui->ext_scroll_y = ss->ext_scroll_y;
+    ui->history_view.tabs[0].y = ss->history_scroll_y[0];
+    ui->history_view.tabs[1].y = ss->history_scroll_y[1];
+    ui->history_scroll_restore = ss->history_scroll_y[0] > 0.0;
+    ui->ext_scroll_restore = ss->ext_scroll_y > 0.0;
 }
 
-void mzt_ui_save_session(const mzt_ui *ui, int win_w, int win_h) {
-    if (ui == NULL) return;
+/* Observe durable state at the event-loop boundary so keyboard, pointer, IPC,
+ * and smooth-scroll changes all share one debounce deadline. */
+void mzt_ui_update_session(mzt_ui *ui, const mzt_window_state *window, double now_ms, bool flush) {
+    if (ui == NULL || window == NULL) return;
     mzt_session_state ss;
     memset(&ss, 0, sizeof(ss));
-    ss.window_w = win_w;
-    ss.window_h = win_h;
+    ss.window = *window;
     ss.active_view = ui->view;
     ss.library_explorer = ui->library_music_explorer;
     cat_copy(ss.explorer_expanded_album, sizeof(ss.explorer_expanded_album), ui->explorer_expanded_album);
+    cat_copy(ss.explorer_expanded_album_key, sizeof(ss.explorer_expanded_album_key), ui->explorer_expanded_album_key);
     cat_copy(ss.selected_facet, sizeof(ss.selected_facet), ui->selected_facet);
     cat_copy(ss.selected_album, sizeof(ss.selected_album), ui->selected_album);
+    cat_copy(ss.selected_album_key, sizeof(ss.selected_album_key), ui->selected_album_key);
     ss.selected_playlist = ui->selected_playlist;
+    ss.selected_playlist_id = ui->selected_playlist_id;
+    cat_copy(ss.selected_playlist_core_id, sizeof(ss.selected_playlist_core_id), ui->selected_playlist_core_id);
+    cat_copy(ss.selected_playlist_name, sizeof(ss.selected_playlist_name), ui->selected_playlist_name);
+    ss.selected_is_snapshot = ui->selected_is_snapshot;
+    cat_copy(ss.selected_snapshot_key, sizeof(ss.selected_snapshot_key), ui->selected_snapshot_key);
     ss.files_freeroam = ui->files_freeroam;
     cat_copy(ss.files_current_path, sizeof(ss.files_current_path), ui->files_current_path);
+    cat_copy(ss.files_lib_path, sizeof(ss.files_lib_path), ui->files_freeroam ? ui->files_lib_path : ui->files_current_path);
+    cat_copy(ss.files_freeroam_path, sizeof(ss.files_freeroam_path), ui->files_freeroam ? ui->files_current_path : ui->files_freeroam_path);
     cat_copy(ss.search_query, sizeof(ss.search_query), p6_text_input_text(&ui->search_input));
+    ss.track_sort_col = ui->track_sort_col;
+    ss.track_sort_desc = ui->track_sort_desc;
+    ss.lib_focus_panel = (int)ui->lib_focus_panel;
+    memcpy(ss.saved_queue_group_open, ui->saved_queue_group_open, sizeof(ss.saved_queue_group_open));
+    size_t folds = (size_t)ui->ext_sec_collapsed_cap;
+    if (folds >= sizeof(ss.ext_sec_collapsed)) folds = sizeof(ss.ext_sec_collapsed) - 1U;
+    while (folds > 0U && !ui->ext_sec_collapsed[folds - 1U]) --folds;
+    for (size_t i = 0U; i < folds; ++i) ss.ext_sec_collapsed[i] = ui->ext_sec_collapsed[i] ? '1' : '0';
     ss.queue_scroll_y = ui->queue_scroll_y;
     ss.library_scroll_y = ui->library_scroll_y;
     ss.search_scroll_y = ui->search_scroll_y;
     ss.facet_scroll_y = ui->facet_scroll_y;
-    (void)mzt_session_save(&ui->paths, &ss);
+    ss.album_scroll_y = ui->album_scroll_y;
+    ss.rs_queue_scroll_y = ui->rs_queue_scroll_y;
+    ss.playlist_sidebar_scroll_y = ui->playlist_sidebar_scroll_y;
+    ss.files_scroll_y = ui->files_scroll_y;
+    ss.ext_scroll_y = ui->ext_scroll_y;
+    ss.history_scroll_y[0] = ui->history_view.tabs[0].y;
+    ss.history_scroll_y[1] = ui->history_view.tabs[1].y;
+
+    const double debounce_ms = 1800.0;
+    if (memcmp(&ss, &ui->session_observed, sizeof(ss)) != 0) {
+        memcpy(&ui->session_observed, &ss, sizeof(ss));
+        ui->session_dirty = true;
+        ui->session_flush_ms = now_ms + debounce_ms;
+    }
+    if (ui->session_dirty && (flush || now_ms >= ui->session_flush_ms)) {
+        ui->session_dirty = !mzt_session_save(&ui->paths, &ss);
+        ui->session_flush_ms = now_ms + debounce_ms;
+    }
+}
+
+void mzt_ui_select_playlist(mzt_ui *ui, const mzt_ipc_state *st, int index, const char *snapshot_key) {
+    ui->selected_playlist = index;
+    ui->selected_is_snapshot = snapshot_key != NULL;
+    cat_copy(ui->selected_snapshot_key, sizeof(ui->selected_snapshot_key), snapshot_key);
+    const mzt_playlist_info *pl = snapshot_key == NULL && st != NULL && index >= 0 &&
+        (size_t)index < st->playlist_count ? &st->playlists[index] : NULL;
+    ui->selected_playlist_id = pl != NULL ? pl->id : 0;
+    cat_copy(ui->selected_playlist_core_id, sizeof(ui->selected_playlist_core_id), pl != NULL ? pl->core_id : NULL);
+    cat_copy(ui->selected_playlist_name, sizeof(ui->selected_playlist_name), pl != NULL ? pl->name : NULL);
+    ui->playlist_restore_pending = false;
+}
+
+void mzt_ui_resolve_playlist_selection(mzt_ui *ui, const mzt_ipc_state *st) {
+    if (!ui->playlist_restore_pending) return;
+    if (ui->selected_is_snapshot) {
+        if (!st->snapshots_loaded) return;
+        if (ui->selected_snapshot_key[0] != '\0') {
+            ui->selected_playlist = -1;
+            for (size_t i = 0U; i < st->snapshot_count; ++i) {
+                if (strcmp(ui->selected_snapshot_key, st->snapshots[i].key) == 0) {
+                    ui->selected_playlist = (int)i;
+                    break;
+                }
+            }
+        }
+        ui->playlist_restore_pending = false;
+        return;
+    }
+    if (!st->playlists_loaded) return;
+    int index = ui->selected_playlist;
+    bool has_core_id = ui->selected_playlist_core_id[0] != '\0';
+    bool has_name = ui->selected_playlist_name[0] != '\0';
+    if (has_core_id || ui->selected_playlist_id != 0 || has_name) {
+        index = -1;
+        int name_index = -1;
+        size_t name_matches = 0U;
+        for (size_t i = 0U; i < st->playlist_count; ++i) {
+            const mzt_playlist_info *pl = &st->playlists[i];
+            if ((has_core_id && strcmp(ui->selected_playlist_core_id, pl->core_id) == 0) ||
+                (!has_core_id && ui->selected_playlist_id != 0 && ui->selected_playlist_id == pl->id)) {
+                index = (int)i;
+                break;
+            }
+            if (has_name && strcmp(ui->selected_playlist_name, pl->name) == 0) {
+                name_index = (int)i;
+                ++name_matches;
+            }
+        }
+        if (index < 0 && name_matches == 1U) index = name_index;
+    }
+    if (index >= 0 && (size_t)index < st->playlist_count) {
+        mzt_ui_select_playlist(ui, st, index, NULL);
+    } else {
+        ui->selected_playlist = -1;
+        ui->playlist_restore_pending = false;
+    }
 }
 
 bool mzt_ui_save_layout_to_config(mzt_ui *ui, char *err, size_t err_cap) {
@@ -2908,7 +3042,13 @@ bool mzt_ui_reset_layout_to_base(mzt_ui *ui, char *err, size_t err_cap) {
     mzt_ui_set_layout(ui, &base, false);
     ui->menu_compact_menu = base.compact_menu;
     ui->library_music_explorer = base.library_explorer_mode;
-    ui->files_freeroam = base.files_system_mode;
+    if (ui->files_freeroam != base.files_system_mode) {
+        char *old_path = ui->files_freeroam ? ui->files_freeroam_path : ui->files_lib_path;
+        cat_copy(old_path, PATH_MAX, ui->files_current_path);
+        ui->files_freeroam = base.files_system_mode;
+        cat_copy(ui->files_current_path, sizeof(ui->files_current_path),
+                 ui->files_freeroam ? ui->files_freeroam_path : ui->files_lib_path);
+    }
     mzt_ui_set_notice(ui, "Reset layout to base");
     return true;
 }
@@ -3247,8 +3387,8 @@ mzt_col_table *mzt_ui_col_table_for_view(mzt_ui *ui, mzt_view v) {
         if (ui->layout.files_cols.count <= 0) mzt_col_table_init_files(&ui->layout.files_cols);
         return &ui->layout.files_cols;
     case MZT_VIEW_EXTENSIONS:
-        if (ui->ext_track_cols.count <= 0) mzt_col_table_init_ext_tracks(&ui->ext_track_cols);
-        return &ui->ext_track_cols;
+        if (ui->layout.ext_track_cols.count <= 0) mzt_col_table_init_ext_tracks(&ui->layout.ext_track_cols);
+        return &ui->layout.ext_track_cols;
     default:
         return NULL;
     }
@@ -3274,7 +3414,7 @@ void mzt_ui_reset_col_table_for_view(mzt_ui *ui, mzt_view v) {
         mzt_col_table_init_files(&ui->layout.files_cols);
         break;
     case MZT_VIEW_EXTENSIONS:
-        mzt_col_table_init_ext_tracks(&ui->ext_track_cols);
+        mzt_col_table_init_ext_tracks(&ui->layout.ext_track_cols);
         break;
     default:
         break;
@@ -4659,7 +4799,11 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         ui->live_history_connection = st->connection_generation;
         ui->live_seen_scrobble_rev = st->scrobble_push_rev;
         ui->live_history_dirty = false;
-        reset_history_pane(pane);
+        if (pane == &ui->history_view && ui->history_scroll_restore) {
+            ush_selection_clear(pane->selection);
+        } else {
+            reset_history_pane(pane);
+        }
         (void)mzt_ipc_fetch_history(ipc, 0, 200, "", destinations, dest_count);
         (void)mzt_ipc_fetch_history_stats(ipc);
         (void)mzt_ipc_fetch_scrobblers(ipc);
@@ -4735,6 +4879,7 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
                 memset(&vp, 0, sizeof(vp));
                 if (mzt_keybinds_migrate_legacy_json(&ui->kb, st->legacy_settings_json, &vp)) {
                     mzt_ui_apply_legacy_view_prefs(ui, &vp);
+                    mzt_ui_persist_workspace_runtime(ui);
                     ui->kb_migrated_from_legacy = true;
                 }
             }
@@ -5001,6 +5146,7 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             ui->live_snapshot_key_sent[0] = '\0';
             (void)mzt_ipc_fetch_playlists(ipc);
         }
+        mzt_ui_resolve_playlist_selection(ui, st);
         if (ui->selected_is_snapshot) {
             const char *skey = ui->selected_snapshot_key;
             if (skey[0] == '\0' && st->snapshots_loaded && ui->selected_playlist >= 0 &&
@@ -5135,7 +5281,7 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
             cat_copy(ui->ext_active_dest, sizeof(ui->ext_active_dest), dst);
             cat_copy(ui->live_ext_dest_sent, sizeof(ui->live_ext_dest_sent), dst);
             ui->live_ext_subtab_sent = ui->ext_subtab;
-            ui->ext_scroll_y = 0.0;
+            if (!ui->ext_scroll_restore) ui->ext_scroll_y = 0.0;
             mzt_ext_nav_clear(ui);
             (void)mzt_ipc_ext_catalogue_open(ipc, pick->id, dst);
             (void)mzt_ipc_ext_accounts_list(ipc, pick->id);

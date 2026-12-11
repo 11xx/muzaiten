@@ -5,6 +5,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
@@ -27,6 +28,7 @@ typedef enum dsl_ctx_kind {
     CTX_PANEL_TRACKS,
     CTX_PANEL_OTHER,
     CTX_COLUMNS,
+    CTX_LEAF,
 } dsl_ctx_kind;
 
 typedef struct dsl_buf {
@@ -84,6 +86,7 @@ static bool parse_float_tok(const char *s, float *out) {
         v = strtod(s, &end);
         if (end == s || *end != '\0' || !isfinite(v)) return false;
     }
+    if (v > FLT_MAX || v < -FLT_MAX) return false;
     *out = (float)v;
     return true;
 }
@@ -176,7 +179,7 @@ static bool contains_forbidden_syntax(const char *s, size_t len) {
 }
 
 static int layout_tokens(char *line, char *tokens[], size_t cap) {
-    char lex[1024];
+    char lex[2048];
     size_t len = strlen(line);
     /* Only ASCII spaces delimit layout words. Quotes are literal bytes. */
     for (size_t i = 0U; i < len; i++) {
@@ -215,6 +218,60 @@ static void ccopy(char *dst, size_t cap, const char *src) {
     dst[n] = '\0';
 }
 
+/* Non-library tables use named blocks. Library tracks also accept the
+ * established nested columns block under panel tracks. */
+static const struct {
+    const char *name;
+    size_t offset;
+} other_tables[] = {
+    {"queue", offsetof(mzt_layout_config, queue_cols)},
+    {"playlists", offsetof(mzt_layout_config, playlist_cols)},
+    {"files", offsetof(mzt_layout_config, files_cols)},
+    {"history", offsetof(mzt_layout_config, history_cols)},
+    {"extensions", offsetof(mzt_layout_config, ext_track_cols)},
+};
+
+static bool parse_drop_order(mzt_col_table *table, char *keys) {
+    table->drop_order_count = 0;
+    while (keys != NULL && *keys != '\0') {
+        char *next = strchr(keys, ',');
+        if (next != NULL) *next = '\0';
+        if (table->drop_order_count == MZT_MAX_TABLE_COLS ||
+            !mzt_col_kind_from_key(keys, NULL, NULL, NULL, NULL)) return false;
+        const char *key = strcmp(keys, "art") == 0 ? "cover" : keys;
+        ccopy(table->drop_order[table->drop_order_count++], sizeof(table->drop_order[0]), key);
+        if (next == NULL) break;
+        keys = next + 1;
+    }
+    return true;
+}
+
+static int hex_digit(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static bool parse_path(char *out, size_t cap, const char *text) {
+    size_t n = 0;
+    while (*text != '\0') {
+        unsigned char c = (unsigned char)*text++;
+        if (c == '%') {
+            if (text[0] == '\0' || text[1] == '\0') return false;
+            int hi = hex_digit((unsigned char)text[0]);
+            int lo = hex_digit((unsigned char)text[1]);
+            if (hi < 0 || lo < 0 || (hi == 0 && lo == 0)) return false;
+            c = (unsigned char)(hi * 16 + lo);
+            text += 2;
+        }
+        if (n + 1U >= cap) return false;
+        out[n++] = (char)c;
+    }
+    out[n] = '\0';
+    return true;
+}
+
 bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                           const char *source_name, char *err, size_t err_cap) {
     if (cfg == NULL || src == NULL) {
@@ -236,9 +293,9 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
     mzt_view parsed_tab_order[MZT_NAV_TAB_COUNT];
     int parsed_tab_count = 0;
 
-    bool saw_columns = false;
-    mzt_col_table parsed_cols;
-    memset(&parsed_cols, 0, sizeof(parsed_cols));
+    mzt_col_table *columns = NULL;
+    mzt_col_table column_defaults;
+    bool saw_column = false;
     bool explicit_art_mode = false;
 
     size_t pos = 0U;
@@ -310,7 +367,7 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
         }
 
         size_t clen = content_end - i;
-        if (clen >= 1024U) {
+        if (clen >= 2048U) {
             set_err(err, err_cap, source_name, line_no, "line too long");
             return false;
         }
@@ -320,7 +377,7 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
             return false;
         }
 
-        char line_buf[1024];
+        char line_buf[2048];
         memcpy(line_buf, src + i, clen);
         line_buf[clen] = '\0';
 
@@ -403,7 +460,28 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
             }
             this_ctx = CTX_LAYOUT;
         } else if (parent_ctx == CTX_LAYOUT) {
-            if (strcmp(kw, "chrome") == 0) {
+            if (strcmp(kw, "columns") == 0 && ntok == 2) {
+                columns = NULL;
+                for (size_t k = 0U; k < sizeof(other_tables) / sizeof(other_tables[0]); ++k) {
+                    if (strcmp(toks[1], other_tables[k].name) == 0) {
+                        columns = (mzt_col_table *)((char *)&out + other_tables[k].offset);
+                        break;
+                    }
+                }
+                if (columns == NULL) {
+                    set_err(err, err_cap, source_name, line_no, "unknown column table '%s'", toks[1]);
+                    return false;
+                }
+                column_defaults = *columns;
+                saw_column = false;
+                this_ctx = CTX_COLUMNS;
+            } else if (strcmp(kw, "files-start-dir") == 0 && ntok == 2) {
+                if (!parse_path(out.files_start_dir, sizeof(out.files_start_dir), toks[1])) {
+                    set_err(err, err_cap, source_name, line_no, "invalid files-start-dir");
+                    return false;
+                }
+                this_ctx = CTX_LEAF;
+            } else if (strcmp(kw, "chrome") == 0) {
                 this_ctx = CTX_CHROME;
             } else if (strcmp(kw, "tabs") == 0) {
                 saw_tabs = true;
@@ -839,15 +917,26 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                 set_err(err, err_cap, source_name, line_no, "expected 'columns' under panel tracks, got '%s'", kw);
                 return false;
             }
-            saw_columns = true;
-            memset(&parsed_cols, 0, sizeof(parsed_cols));
+            columns = &out.track_cols;
+            column_defaults = *columns;
+            saw_column = false;
             this_ctx = CTX_COLUMNS;
+        } else if (parent_ctx == CTX_COLUMNS && strcmp(kw, "drop-order") == 0) {
+            if (ntok > 2 || !parse_drop_order(columns, ntok == 2 ? toks[1] : NULL)) {
+                set_err(err, err_cap, source_name, line_no, "invalid column drop-order");
+                return false;
+            }
+            this_ctx = CTX_LEAF;
         } else if (parent_ctx == CTX_COLUMNS) {
             if (strcmp(kw, "col") != 0 || ntok < 2) {
                 set_err(err, err_cap, source_name, line_no, "expected 'col <key>' under columns");
                 return false;
             }
-            if (parsed_cols.count >= MZT_MAX_TABLE_COLS) {
+            if (!saw_column) {
+                saw_column = true;
+                columns->count = 0;
+            }
+            if (columns->count >= MZT_MAX_TABLE_COLS) {
                 set_err(err, err_cap, source_name, line_no, "too many columns in table");
                 return false;
             }
@@ -859,13 +948,15 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                 set_err(err, err_cap, source_name, line_no, "unknown column key '%s'", toks[1]);
                 return false;
             }
-            mzt_col_spec *cs = &parsed_cols.cols[parsed_cols.count++];
+            mzt_col_spec *cs = &columns->cols[columns->count++];
             memset(cs, 0, sizeof(*cs));
             cs->kind = ck;
             ccopy(cs->key, sizeof(cs->key), strcmp(toks[1], "art") == 0 ? "cover" : toks[1]);
-            ccopy(cs->label, sizeof(cs->label), clabel);
+            int def_idx = mzt_col_table_find_key(&column_defaults, cs->key);
+            const mzt_col_spec *def = def_idx >= 0 ? &column_defaults.cols[def_idx] : NULL;
+            ccopy(cs->label, sizeof(cs->label), def != NULL ? def->label : clabel);
             cs->right_align = ralign;
-            cs->min_width = def_min;
+            cs->min_width = def != NULL ? def->min_width : def_min;
             cs->baseline_width = def_min > 80.0f ? def_min : 80.0f;
             cs->priority = MZT_COL_NORMAL;
             cs->visible = true;
@@ -912,7 +1003,7 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                 } else if (strcmp(k, "art") == 0) {
                     if (strcasecmp(v, "inline") == 0) {
                         cs->inline_art = true;
-                        if (!explicit_art_mode) out.tracks_art_mode = MZT_ART_INLINE;
+                        if (columns == &out.track_cols && !explicit_art_mode) out.tracks_art_mode = MZT_ART_INLINE;
                     } else if (strcasecmp(v, "none") == 0) {
                         cs->inline_art = false;
                     } else {
@@ -925,7 +1016,7 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                 }
             }
             if (cs->kind == MZT_CK_TITLE) cs->visible = true;
-            this_ctx = CTX_COLUMNS;
+            this_ctx = CTX_LEAF;
         } else {
             set_err(err, err_cap, source_name, line_no, "unexpected directive '%s'", kw);
             return false;
@@ -951,15 +1042,6 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
         }
     }
 
-    if (saw_columns && parsed_cols.count > 0) {
-        /* Copy default drop order keys and replace track_cols. */
-        parsed_cols.drop_order_count = out.track_cols.drop_order_count;
-        for (int i = 0; i < out.track_cols.drop_order_count; ++i) {
-            ccopy(parsed_cols.drop_order[i], sizeof(parsed_cols.drop_order[i]), out.track_cols.drop_order[i]);
-        }
-        out.track_cols = parsed_cols;
-    }
-
     /* Keep inline_art synced with tracks_art_mode. */
     int tidx = mzt_col_table_find_kind(&out.track_cols, MZT_CK_TITLE);
     if (tidx >= 0) {
@@ -975,7 +1057,37 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
     return true;
 }
 
-size_t mzt_layout_dsl_format(const mzt_layout_config *cfg, char *out, size_t cap) {
+static void format_columns(dsl_buf *b, const mzt_col_table *table, const char *indent,
+                           bool builtin_base, bool library_tracks, mzt_art_mode art_mode) {
+    if (!builtin_base) {
+        db_printf(b, "%sdrop-order", indent);
+        for (int i = 0; i < table->drop_order_count; ++i) {
+            db_printf(b, "%s%s", i == 0 ? " " : ",", table->drop_order[i]);
+        }
+        db_printf(b, "\n");
+    }
+    for (int i = 0; i < table->count; ++i) {
+        const mzt_col_spec *cs = &table->cols[i];
+        db_printf(b, "%scol %s", indent, cs->key);
+        if (builtin_base) {
+            db_printf(b, " width=%d min=%d", (int)lroundf(cs->baseline_width), (int)lroundf(cs->min_width));
+        } else {
+            db_printf(b, " width=%.9g min=%.9g", (double)cs->baseline_width, (double)cs->min_width);
+        }
+        db_printf(b, " priority=%s", mzt_col_priority_name(cs->priority));
+        if (cs->absorber) db_printf(b, " absorber=yes");
+        else if (cs->kind == MZT_CK_TITLE && !builtin_base) db_printf(b, " absorber=no");
+        if (cs->kind == MZT_CK_TITLE && library_tracks) {
+            bool inl = art_mode == MZT_ART_INLINE || art_mode == MZT_ART_BOTH || cs->inline_art;
+            db_printf(b, " art=%s", inl ? "inline" : "none");
+        } else if (cs->inline_art) {
+            db_printf(b, " art=inline");
+        }
+        db_printf(b, " visible=%s\n", yesno(cs->visible));
+    }
+}
+
+static size_t layout_format(const mzt_layout_config *cfg, char *out, size_t cap, bool builtin_base) {
     if (cfg == NULL || out == NULL || cap == 0U) return 0U;
     out[0] = '\0';
     dsl_buf b = {out, cap, 0U, false};
@@ -1053,21 +1165,8 @@ size_t mzt_layout_dsl_format(const mzt_layout_config *cfg, char *out, size_t cap
                       mzt_art_fit_name(cfg->tracks_art_fit),
                       yesno(cfg->show_tracks_pane));
             db_printf(&b, "            columns\n");
-            for (int c = 0; c < cfg->track_cols.count; ++c) {
-                const mzt_col_spec *cs = &cfg->track_cols.cols[c];
-                db_printf(&b, "              col %s width=%d min=%d priority=%s",
-                          cs->key,
-                          (int)lroundf(cs->baseline_width),
-                          (int)lroundf(cs->min_width),
-                          mzt_col_priority_name(cs->priority));
-                if (cs->absorber) db_printf(&b, " absorber=yes");
-                if (cs->kind == MZT_CK_TITLE) {
-                    bool inl = (cfg->tracks_art_mode == MZT_ART_INLINE ||
-                                cfg->tracks_art_mode == MZT_ART_BOTH || cs->inline_art);
-                    db_printf(&b, " art=%s", inl ? "inline" : "none");
-                }
-                db_printf(&b, " visible=%s\n", yesno(cs->visible));
-            }
+            format_columns(&b, &cfg->track_cols, "              ", builtin_base,
+                           true, cfg->tracks_art_mode);
             db_printf(&b, "        panel right-sidebar show-track-info=%s show-queue=%s show-art=%s visible=%s queue-row-height=%d split=%d,%d,%d ti-align=%s ti-vert=%s ti-line-spacing=%d ti-overflow=%s ti-sep=%s ti-item-spacing=%d ti-order=%d,%d,%d,%d,%d,%d ti-visible=%d,%d,%d,%d,%d,%d ti-opacity=%d,%d,%d,%d,%d,%d ti-size=%d,%d,%d,%d,%d,%d ti-meta-visible=%d,%d,%d,%d ti-meta-when=%d,%d,%d,%d\n",
                       yesno(cfg->show_right_track_info),
                       yesno(cfg->show_right_queue),
@@ -1120,7 +1219,30 @@ size_t mzt_layout_dsl_format(const mzt_layout_config *cfg, char *out, size_t cap
         }
     }
 
+    if (!builtin_base) {
+        for (size_t i = 0U; i < sizeof(other_tables) / sizeof(other_tables[0]); ++i) {
+            const mzt_col_table *table = (const mzt_col_table *)((const char *)cfg + other_tables[i].offset);
+            db_printf(&b, "  columns %s\n", other_tables[i].name);
+            format_columns(&b, table, "    ", false, false, MZT_ART_SEPARATE);
+        }
+        if (cfg->files_start_dir[0] != '\0') {
+            db_printf(&b, "  files-start-dir ");
+            for (const unsigned char *c = (const unsigned char *)cfg->files_start_dir; *c != 0U; ++c) {
+                if (isalnum(*c) || strchr("/_.-", *c) != NULL) db_printf(&b, "%c", *c);
+                else db_printf(&b, "%%%02X", (unsigned int)*c);
+            }
+            db_printf(&b, "\n");
+        }
+    }
     return b.overflow ? 0U : b.len;
+}
+
+size_t mzt_layout_dsl_format(const mzt_layout_config *cfg, char *out, size_t cap) {
+    return layout_format(cfg, out, cap, false);
+}
+
+size_t mzt_layout_dsl_format_builtin_base(const mzt_layout_config *cfg, char *out, size_t cap) {
+    return layout_format(cfg, out, cap, true);
 }
 
 bool mzt_atomic_write_file(const char *path, const void *data, size_t len,
@@ -1223,7 +1345,7 @@ bool mzt_layout_dsl_save_file(const mzt_layout_config *cfg, const char *path,
         if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "invalid layout path");
         return false;
     }
-    char buf[8192];
+    char buf[MZT_LAYOUT_DSL_CAP];
     size_t len = mzt_layout_dsl_format(cfg, buf, sizeof(buf));
     if (len == 0U || len >= sizeof(buf)) {
         if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "layout DSL buffer overflow");

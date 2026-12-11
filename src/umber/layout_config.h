@@ -151,6 +151,7 @@ typedef struct mzt_layout_config {
     mzt_col_table playlist_cols;
     mzt_col_table history_cols;
     mzt_col_table files_cols;
+    mzt_col_table ext_track_cols;
 
     /* Legacy column visibility flags kept synced with track_cols */
     bool col_index;

@@ -1130,6 +1130,10 @@ struct mzt_ui {
     char selected_album[128];
     char selected_album_key[256];
     int selected_playlist;
+    int64_t selected_playlist_id;
+    char selected_playlist_core_id[128];
+    char selected_playlist_name[192];
+    bool playlist_restore_pending;
     bool selected_is_snapshot;
     char selected_snapshot_key[128];
     bool playlists_autosaved_collapsed;
@@ -1426,6 +1430,8 @@ struct mzt_ui {
     /* Files view state */
     bool files_freeroam;
     char files_current_path[PATH_MAX];
+    char files_lib_path[PATH_MAX];
+    char files_freeroam_path[PATH_MAX];
     char files_loaded_dir[PATH_MAX];
     bool files_loaded_freeroam;
     mzt_file_entry *files_entries;
@@ -1458,6 +1464,11 @@ struct mzt_ui {
     /* Extensions Catalogue state (dynamically grown, zero fixed caps) */
     int ext_subtab;
     char ext_active_dest[65];
+    mzt_session_state session_observed;
+    double session_flush_ms;
+    bool session_dirty;
+    bool history_scroll_restore;
+    bool ext_scroll_restore;
     bool *ext_sec_collapsed;
     int ext_sec_collapsed_cap;
     mzt_ext_carousel_scroll *ext_sec_scroll;
@@ -1477,7 +1488,6 @@ struct mzt_ui {
     float *ext_vis_order_h;
     int ext_vis_order_count;
     int ext_vis_order_cap;
-    mzt_col_table ext_track_cols;
     int ext_sort_col;
     bool ext_sort_desc;
     int ext_sort_prev_col;
@@ -1828,6 +1838,9 @@ void mzt_close_all_popups(mzt_ui *ui);
 void mzt_ui_set_notice(mzt_ui *ui, const char *msg);
 void mzt_ui_set_notice_ex(mzt_ui *ui, const char *msg, bool is_error, bool is_warning, int timeout_ms);
 void mzt_ui_persist_workspace_runtime(mzt_ui *ui);
+void mzt_ui_select_playlist(mzt_ui *ui, const mzt_ipc_state *st, int index,
+                            const char *snapshot_key);
+void mzt_ui_resolve_playlist_selection(mzt_ui *ui, const mzt_ipc_state *st);
 void mzt_ui_sync_cursor(mzt_ui *ui, int cursor_kind);
 void mzt_refresh_files_entries(mzt_ui *ui);
 void mzt_files_restore_selection(mzt_ui *ui);

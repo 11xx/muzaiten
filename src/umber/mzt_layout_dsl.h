@@ -13,6 +13,10 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                           const char *source_name, char *err, size_t err_cap);
 
 /* Deterministic canonical .layout DSL serializer (round-trips identically). */
+enum { MZT_LAYOUT_DSL_CAP = 32768 };
+
+/* Stable byte representation used to identify built-in workspace bases. */
+size_t mzt_layout_dsl_format_builtin_base(const mzt_layout_config *cfg, char *out, size_t cap);
 size_t mzt_layout_dsl_format(const mzt_layout_config *cfg, char *out, size_t cap);
 
 /* Loads a .layout DSL file (or legacy JSON if file content starts with '{'). */

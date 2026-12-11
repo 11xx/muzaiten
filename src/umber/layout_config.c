@@ -171,6 +171,7 @@ void mzt_layout_apply_preset(mzt_layout_config *cfg, mzt_preset preset) {
     mzt_col_table_init_playlists(&cfg->playlist_cols);
     mzt_col_table_init_history(&cfg->history_cols);
     mzt_col_table_init_files(&cfg->files_cols);
+    mzt_col_table_init_ext_tracks(&cfg->ext_track_cols);
     mzt_layout_sync_cols_from_table(cfg);
 
     switch (preset) {
@@ -324,6 +325,7 @@ bool mzt_layout_equals(const mzt_layout_config *a, const mzt_layout_config *b) {
         a->search_row_pad != b->search_row_pad ||
         a->files_system_mode != b->files_system_mode ||
         a->files_row_height != b->files_row_height ||
+        strcmp(a->files_start_dir, b->files_start_dir) != 0 ||
         strcmp(a->files_sort_field, b->files_sort_field) != 0 ||
         a->files_sort_desc != b->files_sort_desc ||
         a->files_sort_reverse_groups != b->files_sort_reverse_groups ||
@@ -362,7 +364,8 @@ bool mzt_layout_equals(const mzt_layout_config *a, const mzt_layout_config *b) {
         !mzt_col_table_equals(&a->queue_cols, &b->queue_cols) ||
         !mzt_col_table_equals(&a->playlist_cols, &b->playlist_cols) ||
         !mzt_col_table_equals(&a->history_cols, &b->history_cols) ||
-        !mzt_col_table_equals(&a->files_cols, &b->files_cols)) {
+        !mzt_col_table_equals(&a->files_cols, &b->files_cols) ||
+        !mzt_col_table_equals(&a->ext_track_cols, &b->ext_track_cols)) {
         return false;
     }
     return true;

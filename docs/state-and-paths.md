@@ -194,9 +194,10 @@ configuration separate from app-owned runtime state and disposable caches:
   absent. Under `--state-dir` isolated profiles it is stored at
   `<state_dir>/umber/keybindings.dsl`; `--demo-fixture` never writes to disk.
 - `$XDG_STATE_HOME/muzaiten/umber/` — app-owned runtime state split into
-  `session.state` (ephemeral window geometry, active view, scroll offsets, and
-  last folder), `workspace.state` (live GUI splitter, column, density, and tab
-  adjustments tagged with the active `.layout` file's content hash), and
+  `session.state` (window geometry, active view, selections, sorting, folded
+  sections, scroll offsets, and the last folder in each Files mode),
+  `workspace.state` (live splitter, column, density, and tab adjustments tagged
+  with the active `.layout` file's content hash), and
   `pins.json` (default `F9` spatial pin annotations).
 - `$XDG_CACHE_HOME/muzaiten/umber/` — disposable caches and Studio captures,
   including `vk-cache/` (Vulkan pipeline cache) and `studio-capture-NNN.umbf`
@@ -206,7 +207,10 @@ Files under `$XDG_CONFIG_HOME/muzaiten/` are never auto-written by ordinary
 clicking, splitter dragging, column resizing, or `Ctrl+Scroll` zooming, keeping
 them safe for dotfiles repositories and read-only Nix or Stow symlinks. When a
 `.layout` file is edited on disk, its content hash changes and the edited file
-immediately takes precedence over stale deltas in `workspace.state`.
+immediately takes precedence over stale deltas in `workspace.state`. The
+workspace also owns Library and Files view modes. Umber atomically saves session
+changes after a short idle period and on hide or quit. An explicit `--size`,
+`--width`, or `--height` uses the command-line window geometry for that launch.
 
 ## Overrides
 

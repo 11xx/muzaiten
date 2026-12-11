@@ -371,7 +371,10 @@ int mzt_col_table_find_kind(const mzt_col_table *tbl, mzt_col_kind kind) {
 
 bool mzt_col_table_equals(const mzt_col_table *a, const mzt_col_table *b) {
     if (a == NULL || b == NULL) return false;
-    if (a->count != b->count) return false;
+    if (a->count != b->count || a->drop_order_count != b->drop_order_count) return false;
+    for (int i = 0; i < a->drop_order_count; ++i) {
+        if (strcmp(a->drop_order[i], b->drop_order[i]) != 0) return false;
+    }
     for (int i = 0; i < a->count; ++i) {
         const mzt_col_spec *ca = &a->cols[i];
         const mzt_col_spec *cb = &b->cols[i];

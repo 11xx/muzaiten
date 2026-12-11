@@ -177,6 +177,17 @@ layout version=1 preset=classic theme=light skin=classic default-view=library st
     tab extensions icon=radio visible=yes grid-cover=152 list-row-height=48
 ```
 
+Responsive Column Options has tabs for Library Tracks, Queue, Playlists, Files,
+History, and Extensions. Each tab controls the column order, visibility,
+preferred and minimum widths, drop behavior, and drop order for its table. Lower
+positions in the drop order are considered first within the same drop behavior.
+The Queue, Playlists, Files, History, and Extensions column blocks are written
+as `columns queue`, `columns playlists`, `columns files`, `columns history`,
+and `columns extensions` directly under `layout`. Their `col` rows follow the
+same syntax as Library Tracks. An optional `drop-order` row takes comma-separated
+column keys. `files-start-dir` takes a path with reserved characters encoded as
+percent escapes, for example `files-start-dir /music/Live%20Albums`.
+
 Legacy JSON layout files (`*.json`) remain supported when passed to `--layout` or present in `$XDG_CONFIG_HOME/muzaiten/layouts/`.
 
 ## Visual `.skin` themes

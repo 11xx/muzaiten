@@ -3,6 +3,9 @@
 
 #include <umber-shell/plat.h>
 
+#include <errno.h>
+#include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,7 +38,7 @@ void mzt_workspace_compute_base_hash(const char *base_path, mzt_preset fallback_
     mzt_layout_config def_cfg;
     mzt_layout_apply_preset(&def_cfg, fallback_preset);
     char buf[8192];
-    size_t len = mzt_layout_dsl_format(&def_cfg, buf, sizeof(buf));
+    size_t len = mzt_layout_dsl_format_builtin_base(&def_cfg, buf, sizeof(buf));
     ush_sha256_hex((const unsigned char *)buf, len, out_sha256);
 }
 
@@ -180,7 +183,7 @@ bool mzt_workspace_save_runtime(const mzt_paths *paths, const char *base_layout_
     mzt_paths_workspace_state_file(paths, ws_path, sizeof(ws_path));
     if (ws_path[0] == '\0') return false;
 
-    char body[8192];
+    char body[MZT_LAYOUT_DSL_CAP];
     size_t blen = mzt_layout_dsl_format(cfg, body, sizeof(body));
     if (blen == 0U || blen >= sizeof(body)) {
         if (err != NULL && err_cap > 0U) snprintf(err, err_cap, "workspace state overflow");
@@ -188,7 +191,7 @@ bool mzt_workspace_save_runtime(const mzt_paths *paths, const char *base_layout_
     }
 
     /* The workspace loader expects the base-layout header and DSL body. */
-    char full[12288];
+    char full[MZT_LAYOUT_DSL_CAP + PATH_MAX + 256];
     int n = snprintf(full, sizeof(full),
                      "# Muzaiten runtime workspace state (auto-managed under state dir)\n"
                      "@base_layout_path %s\n"
@@ -264,6 +267,115 @@ bool mzt_workspace_reset_to_base(const mzt_paths *paths, const char *base_layout
     return ok;
 }
 
+/* The key is independent of C member names so old session files remain readable. */
+#define SESSION_FIELDS(F) \
+    F(INT, window_w, window.w) \
+    F(INT, window_h, window.h) \
+    F(BOOL, has_window_pos, window.has_pos) \
+    F(INT, window_x, window.x) \
+    F(INT, window_y, window.y) \
+    F(BOOL, window_maximized, window.maximized) \
+    F(BOOL, window_fullscreen, window.fullscreen) \
+    F(VIEW, active_view, active_view) \
+    F(FLAG, library_explorer, library_explorer) \
+    F(TEXT, explorer_expanded_album, explorer_expanded_album) \
+    F(TEXT, explorer_expanded_album_key, explorer_expanded_album_key) \
+    F(TEXT, selected_facet, selected_facet) \
+    F(TEXT, selected_album, selected_album) \
+    F(TEXT, selected_album_key, selected_album_key) \
+    F(INT, selected_playlist, selected_playlist) \
+    F(ID, selected_playlist_id, selected_playlist_id) \
+    F(TEXT, selected_playlist_core_id, selected_playlist_core_id) \
+    F(TEXT, selected_playlist_name, selected_playlist_name) \
+    F(BOOL, selected_is_snapshot, selected_is_snapshot) \
+    F(TEXT, selected_snapshot_key, selected_snapshot_key) \
+    F(FLAG, files_freeroam, files_freeroam) \
+    F(TEXT, files_current_path, files_current_path) \
+    F(PATH, files_lib_path, files_lib_path) \
+    F(PATH, files_freeroam_path, files_freeroam_path) \
+    F(TEXT, search_query, search_query) \
+    F(INT, track_sort_col, track_sort_col) \
+    F(BOOL, track_sort_desc, track_sort_desc) \
+    F(INT, lib_focus_panel, lib_focus_panel) \
+    F(BOOL, saved_queue_group_0_open, saved_queue_group_open[0]) \
+    F(BOOL, saved_queue_group_1_open, saved_queue_group_open[1]) \
+    F(BOOL, saved_queue_group_2_open, saved_queue_group_open[2]) \
+    F(TEXT, ext_sec_collapsed, ext_sec_collapsed) \
+    F(SCROLL, queue_scroll_y, queue_scroll_y) \
+    F(SCROLL, library_scroll_y, library_scroll_y) \
+    F(SCROLL, search_scroll_y, search_scroll_y) \
+    F(SCROLL, facet_scroll_y, facet_scroll_y) \
+    F(SCROLL, album_scroll_y, album_scroll_y) \
+    F(SCROLL, rs_queue_scroll_y, rs_queue_scroll_y) \
+    F(SCROLL, playlist_sidebar_scroll_y, playlist_sidebar_scroll_y) \
+    F(SCROLL, files_scroll_y, files_scroll_y) \
+    F(SCROLL, ext_scroll_y, ext_scroll_y) \
+    F(SCROLL, history_scroll_y, history_scroll_y[0]) \
+    F(SCROLL, scrobblers_scroll_y, history_scroll_y[1])
+
+static int64_t parse_number(const char *value, int64_t fallback) {
+    char *end;
+    errno = 0;
+    intmax_t n = strtoimax(value, &end, 10);
+    return end != value && *end == '\0' && errno == 0 ? n : fallback;
+}
+
+static int parse_int(const char *value, int fallback) {
+    int64_t n = parse_number(value, fallback);
+    return n >= INT_MIN && n <= INT_MAX ? (int)n : fallback;
+}
+
+static double parse_scroll(const char *value) {
+    char *end;
+    double y = strtod(value, &end);
+    return *end == '\0' && isfinite(y) && y > 0.0 && y < (double)INT_MAX ? y : 0.0;
+}
+
+static bool parse_bool(const char *value) {
+    return strcmp(value, "1") == 0 || strcmp(value, "yes") == 0;
+}
+
+/* A line break or backslash in a value is escaped in versioned session files. */
+static void session_copy_text(char *dst, size_t cap, const char *src, bool escaped) {
+    if (!escaped) {
+        ccopy(dst, cap, src);
+        return;
+    }
+    size_t n = 0U;
+    while (*src != '\0' && n + 1U < cap) {
+        char c = *src++;
+        if (c == '\\' && *src != '\0') {
+            c = *src++;
+            if (c == 'n') c = '\n';
+            else if (c == 'r') c = '\r';
+        }
+        dst[n++] = c;
+    }
+    dst[n] = '\0';
+}
+
+static void session_parse_field(mzt_session_state *out, const char *key, const char *value, bool escaped) {
+#define READ_BOOL(field) out->field = parse_bool(value)
+#define READ_INT(field) out->field = parse_int(value, out->field)
+#define READ_ID(field) out->field = parse_number(value, out->field)
+#define READ_SCROLL(field) out->field = parse_scroll(value)
+#define READ_TEXT(field) session_copy_text(out->field, sizeof(out->field), value, escaped)
+#define READ_PATH(field) READ_TEXT(field); out->has_##field = true
+#define READ_FLAG(field) READ_BOOL(field); out->has_##field = true
+#define READ_VIEW(field) out->has_##field = mzt_view_from_name(value, &out->field)
+#define READ_FIELD(type, name, field) if (strcmp(key, #name) == 0) { READ_##type(field); return; }
+    SESSION_FIELDS(READ_FIELD)
+#undef READ_FIELD
+#undef READ_VIEW
+#undef READ_FLAG
+#undef READ_PATH
+#undef READ_TEXT
+#undef READ_SCROLL
+#undef READ_ID
+#undef READ_INT
+#undef READ_BOOL
+}
+
 bool mzt_session_load(const mzt_paths *paths, mzt_session_state *out) {
     if (paths == NULL || out == NULL) return false;
     char spath[PATH_MAX];
@@ -271,37 +383,51 @@ bool mzt_session_load(const mzt_paths *paths, mzt_session_state *out) {
     FILE *fp = fopen(spath, "r");
     if (fp == NULL) return false;
 
-    char line[PATH_MAX + 128];
+    memset(out, 0, sizeof(*out));
+    out->selected_playlist = -1;
+    out->track_sort_col = -1;
+    out->lib_focus_panel = -1;
+    bool escaped = false;
+    char line[2 * PATH_MAX + 128];
     while (fgets(line, (int)sizeof(line), fp) != NULL) {
         size_t len = strlen(line);
         while (len > 0U && (line[len - 1U] == '\n' || line[len - 1U] == '\r')) {
             line[--len] = '\0';
         }
         if (len == 0U || line[0] == '#') continue;
+        if (strcmp(line, "escaped_values=1") == 0) {
+            escaped = true;
+            continue;
+        }
         char *eq = strchr(line, '=');
         if (eq == NULL) continue;
         *eq = '\0';
-        const char *k = line;
-        const char *v = eq + 1;
-
-        if (strcmp(k, "window_w") == 0) out->window_w = atoi(v);
-        else if (strcmp(k, "window_h") == 0) out->window_h = atoi(v);
-        else if (strcmp(k, "active_view") == 0) (void)mzt_view_from_name(v, &out->active_view);
-        else if (strcmp(k, "library_explorer") == 0) out->library_explorer = (strcmp(v, "1") == 0 || strcmp(v, "yes") == 0);
-        else if (strcmp(k, "explorer_expanded_album") == 0) ccopy(out->explorer_expanded_album, sizeof(out->explorer_expanded_album), v);
-        else if (strcmp(k, "selected_facet") == 0) ccopy(out->selected_facet, sizeof(out->selected_facet), v);
-        else if (strcmp(k, "selected_album") == 0) ccopy(out->selected_album, sizeof(out->selected_album), v);
-        else if (strcmp(k, "selected_playlist") == 0) out->selected_playlist = atoi(v);
-        else if (strcmp(k, "files_freeroam") == 0) out->files_freeroam = (strcmp(v, "1") == 0 || strcmp(v, "yes") == 0);
-        else if (strcmp(k, "files_current_path") == 0) ccopy(out->files_current_path, sizeof(out->files_current_path), v);
-        else if (strcmp(k, "search_query") == 0) ccopy(out->search_query, sizeof(out->search_query), v);
-        else if (strcmp(k, "queue_scroll_y") == 0) out->queue_scroll_y = strtod(v, NULL);
-        else if (strcmp(k, "library_scroll_y") == 0) out->library_scroll_y = strtod(v, NULL);
-        else if (strcmp(k, "search_scroll_y") == 0) out->search_scroll_y = strtod(v, NULL);
-        else if (strcmp(k, "facet_scroll_y") == 0) out->facet_scroll_y = strtod(v, NULL);
+        session_parse_field(out, line, eq + 1, escaped);
     }
+    bool ok = !ferror(fp);
     fclose(fp);
-    return true;
+    if (out->has_files_freeroam && out->files_current_path[0] != '\0') {
+        if (out->files_freeroam && !out->has_files_freeroam_path) {
+            ccopy(out->files_freeroam_path, sizeof(out->files_freeroam_path), out->files_current_path);
+            out->has_files_freeroam_path = true;
+        } else if (!out->files_freeroam && !out->has_files_lib_path) {
+            ccopy(out->files_lib_path, sizeof(out->files_lib_path), out->files_current_path);
+            out->has_files_lib_path = true;
+        }
+    }
+    return ok;
+}
+
+static void session_escape_text(char *dst, const char *src) {
+    for (; *src != '\0'; ++src) {
+        switch (*src) {
+        case '\n': *dst++ = '\\'; *dst++ = 'n'; break;
+        case '\r': *dst++ = '\\'; *dst++ = 'r'; break;
+        case '\\': *dst++ = '\\'; *dst++ = '\\'; break;
+        default: *dst++ = *src; break;
+        }
+    }
+    *dst = '\0';
 }
 
 bool mzt_session_save(const mzt_paths *paths, const mzt_session_state *st) {
@@ -309,39 +435,34 @@ bool mzt_session_save(const mzt_paths *paths, const mzt_session_state *st) {
     char spath[PATH_MAX];
     mzt_paths_session_state_file(paths, spath, sizeof(spath));
 
-    char buf[8192];
-    int n = snprintf(buf, sizeof(buf),
-                     "# Muzaiten ephemeral session state\n"
-                     "window_w=%d\n"
-                     "window_h=%d\n"
-                     "active_view=%s\n"
-                     "library_explorer=%d\n"
-                     "explorer_expanded_album=%s\n"
-                     "selected_facet=%s\n"
-                     "selected_album=%s\n"
-                     "selected_playlist=%d\n"
-                     "files_freeroam=%d\n"
-                     "files_current_path=%s\n"
-                     "search_query=%s\n"
-                     "queue_scroll_y=%.1f\n"
-                     "library_scroll_y=%.1f\n"
-                     "search_scroll_y=%.1f\n"
-                     "facet_scroll_y=%.1f\n",
-                     st->window_w,
-                     st->window_h,
-                     mzt_view_name(st->active_view),
-                     st->library_explorer ? 1 : 0,
-                     st->explorer_expanded_album,
-                     st->selected_facet,
-                     st->selected_album,
-                     st->selected_playlist,
-                     st->files_freeroam ? 1 : 0,
-                     st->files_current_path,
-                     st->search_query,
-                     st->queue_scroll_y,
-                     st->library_scroll_y,
-                     st->search_scroll_y,
-                     st->facet_scroll_y);
-    if (n <= 0 || (size_t)n >= sizeof(buf)) return false;
-    return ush_file_write_atomic(spath, buf, (size_t)n) == USH_OK;
+    char buf[2 * sizeof(*st) + 4096];
+    char text[2 * sizeof(st->files_current_path)];
+    size_t used = sizeof("# Muzaiten ephemeral session state\nescaped_values=1\n") - 1U;
+    memcpy(buf, "# Muzaiten ephemeral session state\nescaped_values=1\n", used);
+#define WRITE_VAL(name, fmt, val) do { \
+    int n = snprintf(buf + used, sizeof(buf) - used, name "=" fmt "\n", val); \
+    if (n < 0 || (size_t)n >= sizeof(buf) - used) return false; \
+    used += (size_t)n; \
+} while (0)
+#define WRITE_BOOL(name, field) WRITE_VAL(name, "%d", st->field ? 1 : 0)
+#define WRITE_INT(name, field) WRITE_VAL(name, "%d", st->field)
+#define WRITE_ID(name, field) WRITE_VAL(name, "%" PRId64, st->field)
+#define WRITE_SCROLL(name, field) WRITE_VAL(name, "%.17g", st->field)
+#define WRITE_TEXT(name, field) session_escape_text(text, st->field); WRITE_VAL(name, "%s", text)
+#define WRITE_PATH(name, field) WRITE_TEXT(name, field)
+#define WRITE_FLAG(name, field) WRITE_BOOL(name, field)
+#define WRITE_VIEW(name, field) WRITE_VAL(name, "%s", mzt_view_name(st->field))
+#define WRITE_FIELD(type, name, field) WRITE_##type(#name, field);
+    SESSION_FIELDS(WRITE_FIELD)
+#undef WRITE_FIELD
+#undef WRITE_VIEW
+#undef WRITE_FLAG
+#undef WRITE_PATH
+#undef WRITE_TEXT
+#undef WRITE_SCROLL
+#undef WRITE_ID
+#undef WRITE_INT
+#undef WRITE_BOOL
+#undef WRITE_VAL
+    return ush_file_write_atomic(spath, buf, used) == USH_OK;
 }
