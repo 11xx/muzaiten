@@ -821,7 +821,8 @@ typedef struct mzt_ipc_state {
     bool lib_tracks_loaded;
     bool lib_tracks_loading;
     uint64_t lib_revision;
-    mzt_track_details track_details;
+    mzt_track_details active_details;
+    mzt_track_details properties_details;
 
     /* Live 98k Search (v2 + legacy fallback) */
     char search_query[256];
@@ -1145,8 +1146,11 @@ bool mzt_ipc_fetch_library_albums_ex(mzt_ipc *c, const char *group_mode, const c
 bool mzt_ipc_fetch_library_tracks(mzt_ipc *c, const char *group_mode, const char *artist,
                                   const char *album, const char *filter, const char *sort,
                                   const char *dir, int offset, int limit);
-bool mzt_ipc_fetch_track_details(mzt_ipc *c, const char *path);
-bool mzt_ipc_fetch_track_details_ex(mzt_ipc *c, const char *path, const char *conn_id);
+bool mzt_ipc_has_active_track(const mzt_ipc_state *s);
+void mzt_ipc_ensure_active_details(mzt_ipc *c);
+void mzt_ipc_fetch_properties_details(mzt_ipc *c, const char *path, const char *conn_id);
+void mzt_ipc_clear_properties_details(mzt_ipc *c);
+void mzt_ipc_properties_flag_set(mzt_ipc *c, const char *flag, bool on);
 bool mzt_ipc_track_flags_set(mzt_ipc *c, const char *path, const char *flag, bool on);
 
 /* Artwork v2 */
@@ -1268,7 +1272,6 @@ bool mzt_ipc_audio_profile_set_full(mzt_ipc *c, bool bit_perfect,
 bool mzt_ipc_audio_device_takeover(mzt_ipc *c, const char *device_id);
 bool mzt_ipc_audio_device_release(mzt_ipc *c, const char *device_id);
 void mzt_ipc_clear_ext_manager_notice(mzt_ipc *c);
-bool mzt_ipc_track_flags_get(mzt_ipc *c, const char *path);
 bool mzt_ipc_stop_after_status(mzt_ipc *c);
 bool mzt_ipc_stop_after_set_mode(mzt_ipc *c, const char *mode, int count);
 bool mzt_ipc_artwork_cache_status(mzt_ipc *c);

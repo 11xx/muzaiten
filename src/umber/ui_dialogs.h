@@ -127,7 +127,7 @@ typedef struct mzt_dialog_state {
 
     /* Per-dialog draft & selection state */
     char props_path[512];
-    char props_conn_id[128];
+    mzt_ipc *props_ipc;
 
     bool audio_draft_dirty;
     char audio_device_id[128];
@@ -243,7 +243,6 @@ void mzt_dialogs_scrub_secret(mzt_ui *ui);
 bool mzt_dialogs_secret_is_zeroed(const mzt_ui *ui);
 
 void mzt_dialogs_open(mzt_ui *ui, mzt_dialog_id id, mzt_ipc *ipc, SDL_Window *win);
-void mzt_dialogs_open_track_properties(mzt_ui *ui, const char *path, mzt_ipc *ipc, SDL_Window *win);
 void mzt_dialogs_open_track_properties_ex(mzt_ui *ui, const char *path, const char *conn_id, mzt_ipc *ipc, SDL_Window *win);
 void mzt_dialogs_open_scrobble_creds(mzt_ui *ui, const mzt_scrobbler_dest *edit_dest,
                                      mzt_ipc *ipc, SDL_Window *win);

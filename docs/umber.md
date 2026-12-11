@@ -216,8 +216,10 @@ scroll stop 0.30
 ## Interaction and desktop controls
 
 The Library track table starts with the first page from the runtime and applies
-any restored artist or album selection. Right Sidebar Track Info follows playback
-when there is no separate track selection in the Library or Queue table.
+any restored artist or album selection. Right Sidebar Track Info follows the
+current playback track, remains visible while paused, and clears when playback
+stops or the runtime disconnects. Open Properties to inspect a selected track.
+Rating and flag controls become available once that track's details load.
 
 `muzaiten-umber` implements the desktop interaction vocabulary of Muzaiten:
 

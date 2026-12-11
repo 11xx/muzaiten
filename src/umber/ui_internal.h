@@ -1147,6 +1147,7 @@ struct mzt_ui {
     /* RightSidebar TrackInfoPanel clickable link boxes & sidebar Queue Load More */
     gishur_box rs_info_link_boxes[6];
     bool rs_info_link_valid[6];
+    uint64_t rs_info_track_gen;
     int rs_info_hover_field;
     gishur_box last_rs_load_more_box;
 
@@ -1453,7 +1454,6 @@ struct mzt_ui {
     int live_lib_album_req_off;
     int live_lib_track_req_off;
     bool live_radio_init_requested;
-    char last_details_path[512];
 
     bool live_search_dirty;
     double live_search_dirty_ms;
@@ -1846,7 +1846,12 @@ void mzt_build_active_columns(mzt_ui *ui);
 void mzt_solve_table_columns(mzt_ui *ui, float table_w, float out_w[MAX_ACTIVE_COLS]);
 void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh, mzt_shell_metrics *m);
 const mzt_cat_track *mzt_resolve_active_track(const mzt_ui *ui, const mzt_ipc_state *ipc);
-const mzt_track *mzt_sidebar_selected_track(const mzt_ui *ui, const mzt_ipc_state *st);
+typedef struct mzt_active_track_labels {
+    const char *title;
+    const char *artist;
+    const char *album;
+} mzt_active_track_labels;
+mzt_active_track_labels mzt_get_active_track_labels(const mzt_ipc_state *st);
 const mzt_cat_track *mzt_resolve_active_track_cached(mzt_ui *ui, const mzt_ipc_state *ipc);
 void mzt_box_lut_rebuild(mzt_ui *ui, const gishur_frame *f);
 bool mzt_find_box_ui(const mzt_ui *ui, const gishur_frame *f, uint64_t id, gishur_box *out);

@@ -2816,8 +2816,8 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
 
     /* 5. PlayerBar 'Rating and preference' Floating Dialog */
     if (ui->details_dialog_open) {
-        const mzt_track_details *td = (ipc != NULL && ipc->track_details.loaded) ? &ipc->track_details : NULL;
-        float dw = 480.0f, dh = td != NULL ? 220.0f : 186.0f;
+        bool has_track = mzt_ipc_has_active_track(ipc);
+        float dw = 480.0f, dh = 186.0f;
         float dx = floorf((vw - dw) * 0.5f);
         float dy = floorf((vh - dh) * 0.5f);
         gishur_box db = {dx, dy, dw, dh, gishur_attach_idx_invalid(), 0U};
@@ -2829,13 +2829,10 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
         mzt_emit_fill(ui, ID_PB_DETAILS_BTN, &db, 8.0f, th->popup_bg, 0U);
         mzt_emit_border(ui, ID_PB_DETAILS_BTN, &db, 8.0f, 1.0f, th->border_subtle, 0U);
 
-        const char *title = (td != NULL && td->track.title[0]) ? td->track.title
-                          : (active_tr != NULL ? active_tr->title : "No track");
-        const char *artist = (td != NULL && td->track.artist[0]) ? td->track.artist
-                           : (active_tr != NULL ? active_tr->artist : "");
-        const char *occ = (active_tr != NULL && active_tr->occurrence_id[0]) ? active_tr->occurrence_id : "local";
-        int rat = (td != NULL && td->effective_rating >= 0) ? td->effective_rating
-                : (active_tr != NULL ? active_tr->rating : 0);
+        const char *title = has_track ? ipc->current_title : "No track";
+        const char *artist = has_track ? ipc->current_artist : "";
+        const char *occ = has_track ? ipc->current_occurrence_id : "";
+        int rat = has_track ? ipc->current_rating : -1;
 
         gishur_box r0 = {dx + 18.0f, dy + 16.0f, dw - 36.0f, 20.0f, gishur_attach_idx_invalid(), 0U};
         mzt_emit_text(ui, ID_PB_DETAILS_BTN, &r0,
@@ -2843,18 +2840,8 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
                       STYLE_BODY_BOLD, th->text_primary, false, false, 0U);
 
         gishur_box r1 = {dx + 18.0f, dy + 44.0f, dw - 36.0f, 18.0f, gishur_attach_idx_invalid(), 0U};
-        if (td != NULL) {
-            char sz_b[24] = "";
-            mzt_format_bytes(td->file_size > 0 ? (uint64_t)td->file_size : 0ULL, sz_b);
-            mzt_emit_text(ui, ID_PB_DETAILS_BTN, &r1,
-                          mzt_arena_printf(ui, "%s · %.1f kHz · %d-bit · %d ch · %s",
-                                           td->track.codec[0] ? td->track.codec : "Audio",
-                                           (double)td->track.sample_rate_hz / 1000.0,
-                                           td->track.bit_depth, td->channels, sz_b[0] ? sz_b : "n/a"),
-                          STYLE_MONO, th->text_secondary, false, false, 0U);
-        } else {
-            mzt_emit_text(ui, ID_PB_DETAILS_BTN, &r1,
-                          mzt_arena_printf(ui, "recording_%s", occ),
+        if (occ[0] != '\0') {
+            mzt_emit_text(ui, ID_PB_DETAILS_BTN, &r1, mzt_arena_printf(ui, "recording_%s", occ),
                           STYLE_MONO, th->text_secondary, false, false, 0U);
         }
 
@@ -2868,15 +2855,6 @@ static void emit_floating_popovers(mzt_ui *ui, const gishur_frame *gf,
         const char *pref_str = (ui->track_preference > 0) ? "Preference · Liked"
                              : (ui->track_preference < 0 ? "Preference · Disliked" : "Preference · Never set");
         mzt_emit_text(ui, ID_PB_DETAILS_BTN, &r3, pref_str, STYLE_BODY, th->text_primary, false, false, 0U);
-
-        if (td != NULL) {
-            gishur_box r4 = {dx + 18.0f, dy + 136.0f, dw - 36.0f, 18.0f, gishur_attach_idx_invalid(), 0U};
-            mzt_emit_text(ui, ID_PB_DETAILS_BTN, &r4,
-                          mzt_arena_printf(ui, "Genres: %s  |  Radio: %s",
-                                           td->genres[0] ? td->genres : "None",
-                                           td->never_radio ? "excluded" : "allowed"),
-                          STYLE_SMALL, th->text_secondary, false, false, 0U);
-        }
 
         gishur_box cbtn = {dx + dw - 86.0f, dy + dh - 40.0f, 68.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
         ui->popup_details_close_rect = (mzt_popup_rect){cbtn.x, cbtn.y, cbtn.width, cbtn.height, true};
@@ -5054,7 +5032,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     ui->tuner_chip_box_count = 0;
     ui->last_rs_load_more_box = (gishur_box){0};
     ui->last_files_hint_close_box = (gishur_box){0};
-    for (int f = 0; f < 6; ++f) ui->rs_info_link_valid[f] = false;
+    memset(ui->rs_info_link_valid, 0, sizeof(ui->rs_info_link_valid));
+    memset(ui->rs_info_link_boxes, 0, sizeof(ui->rs_info_link_boxes));
+    ui->rs_info_track_gen = ipc->current_track_gen;
 
     /* 4a. Left Sidebar: ArtistSidebar (Library) OR Playlists Sidebar */
     if (ui->view == MZT_VIEW_LIBRARY && cfg->show_artist_sidebar && mzt_find_box_ui(ui, &gf, ID_ARTIST_SIDEBAR, &b)) {
@@ -7568,57 +7548,27 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             char meta_sz_tok[32] = "";
             char meta_br_tok[32] = "";
 
-            if (ipc->conn == MZT_CONN_DEMO) {
-                if (active_tr != NULL && active_tr->duration_sec > 0.01) {
-                    mzt_format_duration(active_tr->duration_sec, meta_dur_tok);
-                }
-                if (active_tr != NULL && active_tr->file_size[0] != '\0') {
-                    snprintf(meta_sz_tok, sizeof(meta_sz_tok), "%s", active_tr->file_size);
-                } else {
-                    snprintf(meta_sz_tok, sizeof(meta_sz_tok), "28.4 MB");
-                }
-                snprintf(meta_fmt_tok, sizeof(meta_fmt_tok), "%s",
-                         (active_tr != NULL && active_tr->format[0]) ? active_tr->format : "FLAC");
-                snprintf(meta_br_tok, sizeof(meta_br_tok), "960 kbps");
-
-                info_lines[0] = active_tr != NULL ? active_tr->title : "No track";
-                info_lines[1] = active_tr != NULL ? active_tr->artist : "-";
-                info_lines[2] = active_tr != NULL ? active_tr->album : "-";
-                info_lines[3] = active_tr != NULL ? (active_tr->release_date[0] ? active_tr->release_date : active_tr->year) : "-";
-                info_lines[5] = (active_tr != NULL && active_tr->path[0]) ? active_tr->path : "Local Library";
-            } else {
-                const mzt_track *selected = mzt_sidebar_selected_track(ui, ipc);
-                const mzt_track_details *td = (ipc->track_details.loaded &&
-                                               ipc->current_path[0] != '\0' &&
-                                               strcmp(ipc->track_details.path, ipc->current_path) == 0)
-                    ? &ipc->track_details : NULL;
-                const mzt_track *track = selected != NULL ? selected : (td != NULL ? &td->track : NULL);
-                bool live = selected == NULL;
-                const mzt_cat_track *current = (live && active_tr != NULL && ipc->current_path[0] != '\0' &&
-                                               strcmp(active_tr->path, ipc->current_path) == 0)
-                    ? active_tr : NULL;
-
-                info_lines[0] = live && ipc->current_title[0] ? ipc->current_title
-                    : (track != NULL && track->title[0] ? track->title
-                    : (current != NULL ? current->title : (live ? "No track playing" : "Untitled Track")));
-                info_lines[1] = live && ipc->current_artist[0] ? ipc->current_artist
-                    : (track != NULL ? track->artist : "");
-                info_lines[2] = live && ipc->current_album[0] ? ipc->current_album
-                    : (track != NULL ? track->album : "");
-                info_lines[3] = live && ipc->current_date[0] ? ipc->current_date
-                    : (track != NULL ? track->date : "");
-                info_lines[5] = live ? ipc->current_path : selected->path;
-                double li_dur = live && ipc->duration_sec > 0.01 ? ipc->duration_sec
+            info_lines[0] = "No track playing";
+            if (mzt_ipc_has_active_track(ipc)) {
+                const mzt_track_details *td = ipc->active_details.loaded ? &ipc->active_details : NULL;
+                const mzt_track *track = td != NULL ? &td->track : NULL;
+                mzt_active_track_labels labels = mzt_get_active_track_labels(ipc);
+                info_lines[0] = labels.title[0] ? labels.title : "Untitled Track";
+                info_lines[1] = labels.artist;
+                info_lines[2] = labels.album;
+                info_lines[3] = ipc->current_date[0] ? ipc->current_date : (track != NULL ? track->date : "");
+                info_lines[5] = ipc->current_path;
+                double li_dur = ipc->duration_sec > 0.01 ? ipc->duration_sec
                     : (track != NULL ? track->duration_sec : 0.0);
-                const char *li_codec = live && ipc->current_codec[0] ? ipc->current_codec
+                const char *li_codec = ipc->current_codec[0] ? ipc->current_codec
                     : (track != NULL ? track->codec : "");
-                int li_sr = live && ipc->current_sample_rate_hz > 0 ? ipc->current_sample_rate_hz
+                int li_sr = ipc->current_sample_rate_hz > 0 ? ipc->current_sample_rate_hz
                     : (track != NULL ? track->sample_rate_hz : 0);
-                int li_bd = live && ipc->current_bit_depth > 0 ? ipc->current_bit_depth
+                int li_bd = ipc->current_bit_depth > 0 ? ipc->current_bit_depth
                     : (track != NULL ? track->bit_depth : 0);
-                int li_br = live && ipc->current_bitrate_kbps > 0 ? ipc->current_bitrate_kbps
+                int li_br = ipc->current_bitrate_kbps > 0 ? ipc->current_bitrate_kbps
                     : (track != NULL ? track->bitrate_kbps : 0);
-                int64_t li_sz = live ? (td != NULL ? td->file_size : 0) : selected->file_size;
+                int64_t li_sz = td != NULL ? td->file_size : 0;
 
                 if (li_dur > 0.01) mzt_format_duration(li_dur, meta_dur_tok);
                 if (li_sz > 0) mzt_format_bytes((uint64_t)li_sz, meta_sz_tok);
@@ -7728,7 +7678,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             mzt_emit_fill_xywh(ui, ID_RS_ART_PANE, b.x + 1.0f, b.y, b.width - 1.0f, b.height, 0.0f, th->window_base, 0U);
             mzt_emit_fill_xywh(ui, ID_RS_ART_PANE, b.x + 1.0f, b.y, b.width - 1.0f, 1.0f, 0.0f, th->hairline_dark, 0U);
             uint16_t ra_clip = mzt_push_clip(ui, &b);
-            if (mzt_find_box_ui(ui, &gf, ID_RS_ART_BOX, &b)) {
+            if (mzt_ipc_has_active_track(ipc) && mzt_find_box_ui(ui, &gf, ID_RS_ART_BOX, &b)) {
                 float side = b.width < b.height ? b.width : b.height;
                 if (side < 64.0f) side = 64.0f;
                 gishur_box sq = {
@@ -7736,12 +7686,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     floorf(b.y + (b.height - side) * 0.5f),
                     side, side, gishur_attach_idx_invalid(), 0U
                 };
-                const char *alb_name = ipc->current_album[0] ? ipc->current_album
-                                     : (active_tr != NULL ? active_tr->album : "Muzaiten");
-                const char *art_path = ipc->current_path[0] ? ipc->current_path
-                                     : (active_tr != NULL ? active_tr->path : "");
-                emit_cover_art_live(ui, ipc, ID_RS_ART_BOX, &sq, art_path,
-                                    ipc->current_artwork_key[0] ? ipc->current_artwork_key : alb_name,
+                emit_cover_art_live(ui, ipc, ID_RS_ART_BOX, &sq, ipc->current_path,
+                                    ipc->current_artwork_key[0] ? ipc->current_artwork_key : ipc->current_path,
                                     ipc->current_artwork_path, 3.0f, false, ra_clip, NULL, NULL, NULL);
             }
         }

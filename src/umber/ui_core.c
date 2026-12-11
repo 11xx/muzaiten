@@ -4459,20 +4459,14 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         (void)mzt_ipc_radio_status(ipc);
     }
 
-    /* Fetch full track details whenever the active track path changes. */
-    if (st->current_path[0] != '\0' && strcmp(ui->last_details_path, st->current_path) != 0) {
-        const char *cc = st->current_ext_connection_id[0] != '\0' ? st->current_ext_connection_id : NULL;
-        if (mzt_ipc_fetch_track_details_ex(ipc, st->current_path, cc)) {
-            cat_copy(ui->last_details_path, sizeof(ui->last_details_path), st->current_path);
-        }
-    }
+    mzt_ipc_ensure_active_details(ipc);
 
     /* 2. Full-viewport artwork resolution with damage / re-check state machine (budget=24/tick). */
     bool ext_ready_changed = (ui->live_seen_ext_ready_gen != st->ext_ready_gen);
     int art_budget = 24;
 
     /* 2a. Active playing track artwork */
-    if (st->current_path[0] != '\0' || st->current_artwork_key[0] != '\0') {
+    if (mzt_ipc_has_active_track(st)) {
         bool cur_changed = !ui->live_art_current_requested ||
                            ui->live_art_current_gen_sent != st->current_track_gen ||
                            strcmp(ui->live_art_current_key_sent, st->current_artwork_key) != 0;
@@ -5359,12 +5353,7 @@ bool mzt_ui_open_dialog_by_name(mzt_ui *ui, const char *name, mzt_ipc *ipc, SDL_
     if (ui == NULL || name == NULL || name[0] == '\0') return false;
     mzt_dialog_id id = MZT_DLG_NONE;
     if (!mzt_dialog_from_name(name, &id)) return false;
-    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
-    if (id == MZT_DLG_TRACK_PROPERTIES && st != NULL && st->current_path[0] != '\0') {
-        mzt_dialogs_open_track_properties(ui, st->current_path, ipc, win);
-    } else {
-        mzt_dialogs_open(ui, id, ipc, win);
-    }
+    mzt_dialogs_open(ui, id, ipc, win);
     return true;
 }
 
@@ -6043,20 +6032,14 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
     }
 }
 
-const mzt_track *mzt_sidebar_selected_track(const mzt_ui *ui, const mzt_ipc_state *st) {
-    if (st == NULL || st->conn != MZT_CONN_CONNECTED || ui->selected_row < 0) return NULL;
-    const mzt_track *track = NULL;
-    if (ui->view == MZT_VIEW_LIBRARY && st->protocol_version >= 2 && !ui->library_music_explorer &&
-        !st->lib_tracks_loading && ui->selected_row < ui->catalog.filtered_count) {
-        int idx = ui->catalog.filtered_indices[ui->selected_row];
-        if (idx >= 0 && (size_t)idx < st->lib_track_count) track = &st->lib_tracks[idx];
-    } else if (ui->view == MZT_VIEW_QUEUE) {
-        track = mzt_ipc_queue_item_at(st, ui->selected_row);
-    }
-    if (track == NULL || track->path[0] == '\0') return NULL;
-    if (strcmp(track->path, st->current_path) == 0 &&
-        strcmp(track->ext_connection_id, st->current_ext_connection_id) == 0) return NULL;
-    return track;
+mzt_active_track_labels mzt_get_active_track_labels(const mzt_ipc_state *st) {
+    if (!mzt_ipc_has_active_track(st)) return (mzt_active_track_labels){"", "", ""};
+    const mzt_track *tr = st->active_details.loaded ? &st->active_details.track : NULL;
+    return (mzt_active_track_labels){
+        st->current_title[0] ? st->current_title : (tr != NULL ? tr->title : ""),
+        st->current_artist[0] ? st->current_artist : (tr != NULL ? tr->artist : ""),
+        st->current_album[0] ? st->current_album : (tr != NULL ? tr->album : ""),
+    };
 }
 
 const mzt_cat_track *mzt_resolve_active_track_cached(mzt_ui *ui, const mzt_ipc_state *ipc) {

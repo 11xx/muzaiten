@@ -633,6 +633,9 @@ void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     if (ui == NULL) return;
     mzt_dialogs_scrub_secret(ui);
     mzt_dialogs_blur_inputs(ui);
+    mzt_ipc_clear_properties_details(ui->dlg.props_ipc);
+    ui->dlg.props_ipc = NULL;
+    ui->dlg.props_path[0] = '\0';
     ui->dlg.active = MZT_DLG_NONE;
     ui->dlg.combo.open = false;
     ui->dlg.pb_info_tooltip_open = false;
@@ -740,7 +743,8 @@ static void dlg_sync_drafts_from_ipc(mzt_dialog_state *d, const mzt_ipc_state *s
     }
 }
 
-void mzt_dialogs_open(mzt_ui *ui, mzt_dialog_id id, mzt_ipc *ipc, SDL_Window *win) {
+static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const char *conn_id,
+                         mzt_ipc *ipc, SDL_Window *win) {
     if (ui == NULL || id <= MZT_DLG_NONE || id >= MZT_DLG_COUNT) return;
     mzt_close_all_popups(ui);
     if (ui->active_sheet != MZT_SHEET_NONE) {
@@ -791,14 +795,9 @@ void mzt_dialogs_open(mzt_ui *ui, mzt_dialog_id id, mzt_ipc *ipc, SDL_Window *wi
         if (ipc != NULL) (void)mzt_ipc_audio_profile_status(ipc);
         break;
     case MZT_DLG_TRACK_PROPERTIES:
-        if (d->props_path[0] == '\0' && st != NULL && st->current_path[0] != '\0') {
-            cat_copy(d->props_path, sizeof(d->props_path), st->current_path);
-            cat_copy(d->props_conn_id, sizeof(d->props_conn_id), st->current_ext_connection_id);
-        }
-        if (ipc != NULL && d->props_path[0] != '\0') {
-            (void)mzt_ipc_fetch_track_details_ex(ipc, d->props_path, d->props_conn_id[0] ? d->props_conn_id : NULL);
-            (void)mzt_ipc_track_flags_get(ipc, d->props_path);
-        }
+        d->props_ipc = ipc;
+        cat_copy(d->props_path, sizeof(d->props_path), path != NULL ? path : "");
+        mzt_ipc_fetch_properties_details(ipc, d->props_path, conn_id);
         break;
     case MZT_DLG_STOP_AFTER:
         if (st != NULL && st->stop_after_tracks > 0) d->stop_after_count = st->stop_after_tracks;
@@ -916,23 +915,18 @@ void mzt_dialogs_open(mzt_ui *ui, mzt_dialog_id id, mzt_ipc *ipc, SDL_Window *wi
     mzt_sync_text_input_mode(ui, win);
 }
 
-void mzt_dialogs_open_track_properties_ex(mzt_ui *ui, const char *path, const char *conn_id,
-                                          mzt_ipc *ipc, SDL_Window *win) {
-    if (ui == NULL) return;
-    ui->dlg.props_path[0] = '\0';
-    ui->dlg.props_conn_id[0] = '\0';
-    if (path != NULL && path[0] != '\0') {
-        cat_copy(ui->dlg.props_path, sizeof(ui->dlg.props_path), path);
-    }
-    if (conn_id != NULL && conn_id[0] != '\0') {
-        cat_copy(ui->dlg.props_conn_id, sizeof(ui->dlg.props_conn_id), conn_id);
-    }
-    mzt_dialogs_open(ui, MZT_DLG_TRACK_PROPERTIES, ipc, win);
+void mzt_dialogs_open(mzt_ui *ui, mzt_dialog_id id, mzt_ipc *ipc, SDL_Window *win) {
+    const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
+    bool active = id == MZT_DLG_TRACK_PROPERTIES && mzt_ipc_has_active_track(st);
+    dialogs_open(ui, id, active ? st->current_path : NULL,
+                 active ? st->current_ext_connection_id : NULL, ipc, win);
 }
 
-void mzt_dialogs_open_track_properties(mzt_ui *ui, const char *path, mzt_ipc *ipc, SDL_Window *win) {
-    mzt_dialogs_open_track_properties_ex(ui, path, NULL, ipc, win);
+void mzt_dialogs_open_track_properties_ex(mzt_ui *ui, const char *path, const char *conn_id,
+                                          mzt_ipc *ipc, SDL_Window *win) {
+    dialogs_open(ui, MZT_DLG_TRACK_PROPERTIES, path, conn_id, ipc, win);
 }
+
 
 void mzt_dialogs_open_scrobble_creds(mzt_ui *ui, const mzt_scrobbler_dest *edit_dest,
                                      mzt_ipc *ipc, SDL_Window *win) {
@@ -1745,13 +1739,27 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     }
 
     case MZT_DLG_TRACK_PROPERTIES: {
-        const mzt_track_details *td = (ipc != NULL && ipc->track_details.loaded) ? &ipc->track_details : NULL;
-        const mzt_track *tr = td != NULL ? &td->track : NULL;
-        const char *title = (tr != NULL && tr->title[0]) ? tr->title : (ipc != NULL ? ipc->current_title : "Track");
-        const char *artist = (tr != NULL && tr->artist[0]) ? tr->artist : (ipc != NULL ? ipc->current_artist : "");
-        const char *album = (tr != NULL && tr->album[0]) ? tr->album : (ipc != NULL ? ipc->current_album : "");
-        const char *albart = (tr != NULL && tr->album_artist[0]) ? tr->album_artist : artist;
-        const char *path = (td != NULL && td->path[0]) ? td->path : d->props_path;
+        const mzt_track_details *td = ipc != NULL && ipc == mzt_ipc_get_state(d->props_ipc)
+            ? &ipc->properties_details : NULL;
+        if (td == NULL || !td->loaded) {
+            const char *status = "Loading track details...";
+            if (d->props_path[0] == '\0') status = "No track selected";
+            else if (ipc == NULL || (ipc->conn != MZT_CONN_CONNECTED && ipc->conn != MZT_CONN_DEMO))
+                status = "Track details unavailable";
+            else if (td != NULL && td->error_message[0] != '\0') status = td->error_message;
+            dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Path", d->props_path, bclip);
+            y += 24.0f;
+            gishur_box loading = {bx, y, bw, 24.0f, gishur_attach_idx_invalid(), 0U};
+            mzt_emit_text(ui, elem++, &loading, status, STYLE_BODY, th->text_primary, false, false, bclip);
+            y += 24.0f;
+            break;
+        }
+        const mzt_track *tr = &td->track;
+        const char *title = tr->title[0] ? tr->title : "Track";
+        const char *artist = tr->artist;
+        const char *album = tr->album;
+        const char *albart = tr->album_artist[0] ? tr->album_artist : artist;
+        const char *path = d->props_path;
 
         /* Bold Track Title + muted Artist · Album header */
         gishur_box thdr = {bx, y, bw, 24.0f, gishur_attach_idx_invalid(), 0U};
@@ -1768,35 +1776,34 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
         dlg_emit_section_hdr(ui, elem++, bx, y, bw, "Audio", bclip);
         y += 20.0f;
         char dur_s[32] = "-";
-        if (tr != NULL && tr->duration_sec > 0.01) mzt_format_duration(tr->duration_sec, dur_s);
+        if (tr->duration_sec > 0.01) mzt_format_duration(tr->duration_sec, dur_s);
         char sz_s[24] = "-";
-        if (td != NULL && td->file_size > 0) mzt_format_bytes((uint64_t)td->file_size, sz_s);
+        if (td->file_size > 0) mzt_format_bytes((uint64_t)td->file_size, sz_s);
         dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Duration", dur_s, bclip); y += 18.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Codec", (tr != NULL && tr->codec[0]) ? tr->codec : "-", bclip); y += 18.0f;
+        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Codec", (tr->codec[0]) ? tr->codec : "-", bclip); y += 18.0f;
         dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Sample rate",
-                        (tr != NULL && tr->sample_rate_hz > 0) ? mzt_arena_printf(ui, "%d Hz", tr->sample_rate_hz) : "-", bclip); y += 18.0f;
+                        (tr->sample_rate_hz > 0) ? mzt_arena_printf(ui, "%d Hz", tr->sample_rate_hz) : "-", bclip); y += 18.0f;
         dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Bit depth",
-                        (tr != NULL && tr->bit_depth > 0) ? mzt_arena_printf(ui, "%d-bit", tr->bit_depth) : "-", bclip); y += 18.0f;
+                        (tr->bit_depth > 0) ? mzt_arena_printf(ui, "%d-bit", tr->bit_depth) : "-", bclip); y += 18.0f;
         dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Bitrate",
-                        (tr != NULL && tr->bitrate_kbps > 0) ? mzt_arena_printf(ui, "%d kbps", tr->bitrate_kbps) : "-", bclip); y += 18.0f;
+                        (tr->bitrate_kbps > 0) ? mzt_arena_printf(ui, "%d kbps", tr->bitrate_kbps) : "-", bclip); y += 18.0f;
         dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Channels",
-                        mzt_arena_printf(ui, "%d", (td != NULL && td->channels > 0) ? td->channels : 2), bclip); y += 22.0f;
+                        mzt_arena_printf(ui, "%d", (td->channels > 0) ? td->channels : 2), bclip); y += 22.0f;
 
         /* Library Section */
         dlg_emit_section_hdr(ui, elem++, bx, y, bw, "Library", bclip);
         y += 20.0f;
         dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Album artist", albart, bclip); y += 18.0f;
         dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Track",
-                        (tr != NULL && tr->track_number > 0) ? mzt_arena_printf(ui, "%d", tr->track_number) : "-", bclip); y += 18.0f;
+                        (tr->track_number > 0) ? mzt_arena_printf(ui, "%d", tr->track_number) : "-", bclip); y += 18.0f;
         dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Disc",
-                        (tr != NULL && tr->disc_number > 0) ? mzt_arena_printf(ui, "%d", tr->disc_number) : "1", bclip); y += 18.0f;
-        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Date", (tr != NULL && tr->date[0]) ? tr->date : "-", bclip); y += 18.0f;
-        int cur_r = (td != NULL && td->effective_rating >= 0) ? td->effective_rating
-                  : (ipc != NULL ? ipc->current_rating : -1);
+                        (tr->disc_number > 0) ? mzt_arena_printf(ui, "%d", tr->disc_number) : "1", bclip); y += 18.0f;
+        dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Date", (tr->date[0]) ? tr->date : "-", bclip); y += 18.0f;
+        int cur_r = td->effective_rating;
         dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Rating",
                         cur_r >= 0 ? mzt_arena_printf(ui, "%d / 100", cur_r) : "Unrated", bclip); y += 18.0f;
         dlg_emit_kv_row(ui, elem++, bx, y, bw, 108.0f, "Play count",
-                        mzt_arena_printf(ui, "%d", td != NULL ? td->play_count : 0), bclip); y += 22.0f;
+                        mzt_arena_printf(ui, "%d", td->play_count), bclip); y += 22.0f;
 
         /* File Section */
         dlg_emit_section_hdr(ui, elem++, bx, y, bw, "File", bclip);
@@ -1817,16 +1824,18 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
             dlg_emit_btn(ui, elem++, &clb, "Clear rating", false, false, bclip, DACT_PROPS_STAR_CLEAR, 0, 0, true);
             y += 26.0f;
         }
-        dlg_emit_switch_row(ui, elem++, bx, y, bw, "Skip this track automatically", td != NULL && td->skip, bclip, DACT_PROPS_FLAG_SKIP, 0);
+        if (ipc->conn == MZT_CONN_DEMO) {
+            dlg_emit_switch_row(ui, elem++, bx, y, bw, "Skip this track automatically", td->skip, bclip, DACT_PROPS_FLAG_SKIP, 0);
+            y += 24.0f;
+        }
+        dlg_emit_switch_row(ui, elem++, bx, y, bw, "Never play on radio", td->never_radio, bclip, DACT_PROPS_FLAG_NEVER_RADIO, 0);
         y += 24.0f;
-        dlg_emit_switch_row(ui, elem++, bx, y, bw, "Never play on radio", td != NULL && td->never_radio, bclip, DACT_PROPS_FLAG_NEVER_RADIO, 0);
+        dlg_emit_switch_row(ui, elem++, bx, y, bw, "Favorite track", td->favorite, bclip, DACT_PROPS_FLAG_FAVORITE, 0);
         y += 24.0f;
-        dlg_emit_switch_row(ui, elem++, bx, y, bw, "Favorite track", td != NULL && td->favorite, bclip, DACT_PROPS_FLAG_FAVORITE, 0);
-        y += 24.0f;
-        dlg_emit_switch_row(ui, elem++, bx, y, bw, "Do not learn from this track", td != NULL && td->no_learn, bclip, DACT_PROPS_FLAG_NO_LEARN, 0);
+        dlg_emit_switch_row(ui, elem++, bx, y, bw, "Do not learn from this track", td->no_learn, bclip, DACT_PROPS_FLAG_NO_LEARN, 0);
         y += 24.0f;
 
-        if (td != NULL && td->tag_count > 0U) {
+        if (td->tag_count > 0U) {
             dlg_emit_section_hdr(ui, elem++, bx, y, bw, "All File Tags", bclip);
             y += 22.0f;
             for (size_t i = 0U; i < td->tag_count; ++i) {
@@ -3949,57 +3958,34 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
         return true;
 
     /* 3. Track Properties */
-    case DACT_PROPS_STAR_RATE: {
+    case DACT_PROPS_STAR_RATE:
+    case DACT_PROPS_STAR_CLEAR: {
+        if (d->active != MZT_DLG_TRACK_PROPERTIES || ipc != d->props_ipc ||
+            st == NULL || !st->properties_details.loaded) return true;
+        const mzt_track_details *td = &st->properties_details;
         float rel = mx - (h->rect.x + 4.0f);
         int half_steps = (int)ceilf(rel / 11.0f);
         if (half_steps < 1) half_steps = 1;
         if (half_steps > 10) half_steps = 10;
-        int rating = half_steps * 10;
-        const char *tp = d->props_path[0] ? d->props_path : (st != NULL && st->current_path[0] ? st->current_path : NULL);
-        const char *cid = d->props_conn_id[0] ? d->props_conn_id : NULL;
-        if (cid == NULL && st != NULL) {
-            if (st->track_details.loaded && st->track_details.track.ext_connection_id[0] != '\0') {
-                cid = st->track_details.track.ext_connection_id;
-            } else if (tp != NULL && strcmp(tp, st->current_path) == 0 && st->current_ext_connection_id[0] != '\0') {
-                cid = st->current_ext_connection_id;
-            }
-        }
-        if (ipc != NULL) (void)mzt_ipc_rate_track_ex(ipc, tp, cid, rating, false);
-        if (st != NULL && st->track_details.loaded && st->track_details.track.title[0] != '\0') {
-            cat_set_rating(&ui->catalog, st->track_details.track.title, rating);
-        }
-        if (ipc != NULL && tp != NULL && tp[0] != '\0') (void)mzt_ipc_fetch_track_details_ex(ipc, tp, cid);
-        return true;
-    }
-    case DACT_PROPS_STAR_CLEAR: {
-        const char *tp = d->props_path[0] ? d->props_path : (st != NULL && st->current_path[0] ? st->current_path : NULL);
-        const char *cid = d->props_conn_id[0] ? d->props_conn_id : NULL;
-        if (ipc != NULL) (void)mzt_ipc_rate_track_ex(ipc, tp, cid, 0, true);
-        if (ipc != NULL && tp != NULL && tp[0] != '\0') (void)mzt_ipc_fetch_track_details_ex(ipc, tp, cid);
+        (void)mzt_ipc_rate_track_ex(ipc, td->path, td->track.ext_connection_id,
+                                    half_steps * 10, h->action_id == DACT_PROPS_STAR_CLEAR);
         return true;
     }
     case DACT_PROPS_FLAG_SKIP:
     case DACT_PROPS_FLAG_NEVER_RADIO:
     case DACT_PROPS_FLAG_FAVORITE:
     case DACT_PROPS_FLAG_NO_LEARN: {
-        const char *tp = d->props_path[0] ? d->props_path : (st != NULL && st->current_path[0] ? st->current_path : NULL);
-        const char *cid = d->props_conn_id[0] ? d->props_conn_id : NULL;
-        if (ipc != NULL && tp != NULL && tp[0] != '\0') {
-            if (h->action_id == DACT_PROPS_FLAG_FAVORITE) {
-                bool cur = st != NULL && st->track_details.favorite;
-                (void)mzt_ipc_prefer_track_ex(ipc, tp, cid, !cur ? "like" : "clear");
-                (void)mzt_ipc_track_flags_set(ipc, tp, "favorite", !cur);
-                (void)mzt_ipc_fetch_track_details_ex(ipc, tp, cid);
-            } else {
-                const char *fname = (h->action_id == DACT_PROPS_FLAG_SKIP) ? "skip"
-                                  : ((h->action_id == DACT_PROPS_FLAG_NEVER_RADIO) ? "never_radio" : "no_learn");
-                bool cur = (st != NULL) &&
-                    ((h->action_id == DACT_PROPS_FLAG_SKIP) ? st->track_details.skip
-                     : ((h->action_id == DACT_PROPS_FLAG_NEVER_RADIO) ? st->track_details.never_radio : st->track_details.no_learn));
-                (void)mzt_ipc_track_flags_set(ipc, tp, fname, !cur);
-                (void)mzt_ipc_track_flags_get(ipc, tp);
-            }
-        }
+        if (d->active != MZT_DLG_TRACK_PROPERTIES || ipc != d->props_ipc ||
+            st == NULL || !st->properties_details.loaded) return true;
+        const mzt_track_details *td = &st->properties_details;
+        if (h->action_id == DACT_PROPS_FLAG_SKIP)
+            mzt_ipc_properties_flag_set(ipc, "skip", !td->skip);
+        else if (h->action_id == DACT_PROPS_FLAG_NEVER_RADIO)
+            mzt_ipc_properties_flag_set(ipc, "never_radio", !td->never_radio);
+        else if (h->action_id == DACT_PROPS_FLAG_FAVORITE)
+            mzt_ipc_properties_flag_set(ipc, "favorite", !td->favorite);
+        else
+            mzt_ipc_properties_flag_set(ipc, "no_learn", !td->no_learn);
         return true;
     }
 

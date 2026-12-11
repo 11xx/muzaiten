@@ -1,4 +1,5 @@
 #include "ui_internal.h"
+#include "json.h"
 #include "sha256.h"
 #include "studio_bridge.h"
 
@@ -754,6 +755,195 @@ static bool validate_frame_geometry(const mzt_ui *ui, const gishur_frame *f,
         return false;
     }
     return true;
+}
+
+static uint64_t smoke_detail_request(int peer, mzt_ipc *ipc, const char *path, const char *conn) {
+    char wire[4096];
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    for (char *line = wire; *line != '\0';) {
+        char *end = strchr(line, '\n');
+        if (end == NULL) break;
+        mzt_json *msg = mzt_json_parse(line, (size_t)(end - line));
+        const mzt_json *args = mzt_json_get(msg, "args");
+        bool match = strcmp(mzt_json_str(mzt_json_get(msg, "command"), ""), "library-track-details") == 0 &&
+                     strcmp(mzt_json_str(mzt_json_get(args, "path"), ""), path) == 0 &&
+                     strcmp(mzt_json_str(mzt_json_get(args, "extension_connection_id"), ""), conn) == 0;
+        uint64_t id = mzt_json_u64(mzt_json_get(msg, "request_id"), 0);
+        mzt_json_free(msg);
+        if (match) return id;
+        line = end + 1;
+    }
+    return 0;
+}
+
+static bool smoke_detail_reply(int peer, mzt_ipc *ipc, uint64_t id,
+                               const char *title, const char *path, const char *conn) {
+    char reply[1024];
+    snprintf(reply, sizeof(reply),
+             "{\"ok\":true,\"request_id\":%llu,\"track\":{\"title\":\"%s\",\"artist\":\"Active Artist\","
+             "\"album\":\"Active Album\",\"path\":\"%s\",\"extension_connection_id\":\"%s\"},"
+             "\"rating\":{\"effective_rating\":60},\"flags\":{\"never_radio\":true}}",
+             (unsigned long long)id, title, path, conn);
+    return id != 0 && smoke_peer_send_and_poll(peer, ipc, reply);
+}
+
+static bool smoke_properties_edit_hits(const mzt_ui *ui) {
+    for (int i = 0; i < ui->dlg.hit_count; ++i) {
+        if (ui->dlg.hits[i].kind == MZT_DHIT_STARS || ui->dlg.hits[i].kind == MZT_DHIT_TOGGLE) return true;
+    }
+    return false;
+}
+
+static bool smoke_sidebar_has_art(const umber_frame *frame) {
+    for (uint32_t i = 0; i < frame->count; ++i) {
+        if (frame->commands[i].kind == UMBER_IMAGE && frame->commands[i].element == ID_RS_ART_BOX) return true;
+    }
+    return false;
+}
+
+static bool smoke_sidebar_empty(const mzt_ui *ui, const umber_frame *frame) {
+    for (size_t i = 0; i < sizeof(ui->rs_info_link_valid) / sizeof(ui->rs_info_link_valid[0]); ++i) {
+        if (ui->rs_info_link_valid[i] || ui->rs_info_link_boxes[i].width > 0.0f) return false;
+    }
+    return smoke_frame_has_text(frame, ID_RS_INFO_ROW_BASE, "No track playing") &&
+           !smoke_frame_has_text(frame, ID_RS_INFO_ROW_BASE + 1U, "Active Artist") &&
+           !smoke_frame_has_text(frame, ID_RS_INFO_ROW_BASE + 2U, "Active Album") &&
+           !smoke_frame_has_text(frame, ID_RS_INFO_ROW_BASE + 5U, "muzaiten-ext:") &&
+           !smoke_sidebar_has_art(frame);
+}
+
+static bool smoke_track_detail_owners(mzt_ui *ui, mzt_renderer *rnd, int width, int height) {
+    static const char active_path[] = "muzaiten-ext:fixture/playing";
+    static const char selected_path[] = "muzaiten-ext:fixture/selected";
+    static const char playing[] = "{\"type\":\"delta\",\"domain\":\"playback\","
+        "\"status\":{\"playback\":{\"state\":\"Playing\"},"
+        "\"track\":{\"path\":\"muzaiten-ext:fixture/playing\",\"extension_connection_id\":\"play-account\"}}}";
+    static const char paused[] = "{\"type\":\"delta\",\"domain\":\"playback\","
+        "\"status\":{\"playback\":{\"state\":\"Paused\"}}}";
+    static const char stopped[] = "{\"type\":\"delta\",\"domain\":\"playback\","
+        "\"status\":{\"playback\":{\"state\":\"Stopped\"}}}";
+    static const char idle[] = "{\"type\":\"delta\",\"domain\":\"playback\","
+        "\"status\":{\"playback\":{\"state\":\"Idle\"}}}";
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    const char *dir = getenv("XDG_RUNTIME_DIR");
+    int path_len = snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/mzt-s23-%ld.sock",
+                            dir != NULL && dir[0] ? dir : "/tmp", (long)getpid());
+    if (path_len <= 0 || (size_t)path_len >= sizeof(addr.sun_path)) return false;
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    int peer = -1;
+    bool bound = listener >= 0 && bind(listener, (struct sockaddr *)&addr, sizeof(addr)) == 0;
+    mzt_ipc *ipc = mzt_ipc_create();
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    const char *step = "loopback";
+    bool ok = false;
+    umber_frame frame;
+    if (!bound || listen(listener, 1) != 0 || !mzt_ipc_connect(ipc, addr.sun_path)) goto done;
+    peer = accept(listener, NULL, NULL);
+    if (peer < 0 || fcntl(peer, F_SETFL, O_NONBLOCK) < 0) goto done;
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    if (!smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"subscribed\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"offset\":0,\"total\":1,\"tracks\":["
+            "{\"title\":\"Selected Recording\",\"path\":\"muzaiten-ext:fixture/selected\","
+            "\"extension_connection_id\":\"selection-account\"}]}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, playing)) goto done;
+    mzt_ui_apply_preset(ui, MZT_PRESET_QUEUE_FOCUS, true);
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    mzt_ipc_ensure_active_details(ipc);
+    uint64_t active = smoke_detail_request(peer, ipc, active_path, "play-account");
+    step = "opening the selected queue track";
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+    mzt_sel_set_single(ui, 0);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_ALT);
+    uint64_t closed = smoke_detail_request(peer, ipc, selected_path, "selection-account");
+    if (active == 0 || closed == 0 || ui->dlg.active != MZT_DLG_TRACK_PROPERTIES) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_ALT);
+    uint64_t pending = smoke_detail_request(peer, ipc, selected_path, "selection-account");
+    step = "stale reply and active reply during Properties loading";
+    if (pending == 0 || !smoke_detail_reply(peer, ipc, closed, "Closed Dialog", selected_path, "selection-account") ||
+        !smoke_detail_reply(peer, ipc, active, "Playback Recording", active_path, "play-account") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        st->properties_details.loaded || smoke_properties_edit_hits(ui) ||
+        !smoke_frame_has_text(&frame, 0, "Loading track details") ||
+        !smoke_frame_has_text(&frame, ID_RS_INFO_ROW_BASE, "Playback Recording")) goto done;
+
+    step = "mismatched account and matching Properties reply";
+    if (!smoke_detail_reply(peer, ipc, pending, "Wrong Account", selected_path, "other-account") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        st->properties_details.loaded || smoke_properties_edit_hits(ui)) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_ALT);
+    pending = smoke_detail_request(peer, ipc, selected_path, "selection-account");
+    if (!smoke_detail_reply(peer, ipc, pending, "Selected Recording", selected_path, "selection-account") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !st->properties_details.loaded || !st->properties_details.never_radio ||
+        st->properties_details.effective_rating != 60 ||
+        !smoke_frame_has_text(&frame, ID_RS_INFO_ROW_BASE, "Playback Recording")) goto done;
+    ui->dlg.scroll_y = ui->dlg.max_scroll;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || !smoke_properties_edit_hits(ui)) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+
+    step = "paused playback and sidebar Copy";
+    gishur_box info;
+    if (!smoke_peer_send_and_poll(peer, ipc, paused) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_RS_INFO_ROW_BASE, "Playback Recording") ||
+        !smoke_sidebar_has_art(&frame) || !ui->rs_info_link_valid[1] ||
+        !mzt_find_box(&ui->last_gframe, ID_RS_INFO_PANE, &info)) goto done;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_RIGHT, info.x + 10.0f, info.y + 10.0f, 1);
+    if (!ui->ctx_menu.open || strcmp(ui->ctx_menu.items[0].label, "Copy") != 0) goto done;
+
+    step = "stop clears the sidebar and disables the open Copy action";
+    if (!smoke_peer_send_and_poll(peer, ipc, stopped)) goto done;
+    ui->status_notice[0] = '\0';
+    if (!mzt_ui_invoke_ctx_action(ui, 0, ipc, NULL) || ui->status_notice[0] != '\0' ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        st->active_details.loaded || !smoke_sidebar_empty(ui, &frame)) goto done;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_RIGHT, info.x + 10.0f, info.y + 10.0f, 1);
+    if (!ui->ctx_menu.open || strcmp(ui->ctx_menu.items[0].label, "Configure track information...") != 0) goto done;
+    mzt_ctx_menu_close(ui);
+
+    step = "idle invalidates an outstanding active request";
+    if (!smoke_peer_send_and_poll(peer, ipc, playing)) goto done;
+    mzt_ipc_ensure_active_details(ipc);
+    active = smoke_detail_request(peer, ipc, active_path, "play-account");
+    if (!smoke_peer_send_and_poll(peer, ipc, idle) ||
+        !smoke_detail_reply(peer, ipc, active, "Late Playback", active_path, "play-account") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        st->active_details.loaded || !smoke_sidebar_empty(ui, &frame)) goto done;
+
+    step = "active account change invalidates the old request for the same track";
+    if (!smoke_peer_send_and_poll(peer, ipc, playing)) goto done;
+    mzt_ipc_ensure_active_details(ipc);
+    active = smoke_detail_request(peer, ipc, active_path, "play-account");
+    if (!smoke_peer_send_and_poll(peer, ipc,
+            "{\"type\":\"delta\",\"domain\":\"playback\",\"status\":{\"track\":{"
+            "\"path\":\"muzaiten-ext:fixture/playing\",\"extension_connection_id\":\"new-account\"}}}")) goto done;
+    mzt_ipc_ensure_active_details(ipc);
+    uint64_t next_active = smoke_detail_request(peer, ipc, active_path, "new-account");
+    if (!smoke_detail_reply(peer, ipc, active, "Old Account", active_path, "play-account") ||
+        st->active_details.loaded ||
+        !smoke_detail_reply(peer, ipc, next_active, "Playback Recording", active_path, "new-account") ||
+        !st->active_details.loaded) goto done;
+
+    step = "disconnect clears an active sidebar";
+    close(peer);
+    peer = -1;
+    (void)mzt_ipc_poll(ipc, 10);
+    ok = mzt_ui_build_frame(ui, width, height, st, rnd, &frame) &&
+         st->conn == MZT_CONN_DISCONNECTED && !st->active_details.loaded && smoke_sidebar_empty(ui, &frame);
+
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: track detail ownership failed at %s\n", step);
+    mzt_close_all_popups(ui);
+    if (peer >= 0) close(peer);
+    if (listener >= 0) close(listener);
+    if (bound) (void)unlink(addr.sun_path);
+    mzt_ipc_destroy(ipc);
+    return ok;
 }
 
 bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
@@ -3221,11 +3411,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
             for (int did = (int)MZT_DLG_SOURCE_DIRS; did < (int)MZT_DLG_COUNT; ++did) {
                 mzt_dialog_id d_id = (mzt_dialog_id)did;
-                if (d_id == MZT_DLG_TRACK_PROPERTIES) {
-                    mzt_dialogs_open_track_properties(ui, dst->current_path, dlg_ipc, NULL);
-                } else {
-                    mzt_dialogs_open(ui, d_id, dlg_ipc, NULL);
-                }
+                mzt_dialogs_open(ui, d_id, dlg_ipc, NULL);
                 if (ui->dlg.active != d_id || !mzt_has_any_overlay(ui)) {
                     fprintf(stderr, "smoke-layout: dialog %d failed to open or guard overlay\n", did);
                     dialogs_ok = false;
@@ -3264,12 +3450,12 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
                 /* Targeted interactive checks across key dialogs */
                 if (d_id == MZT_DLG_TRACK_PROPERTIES) {
-                    if (!dst->track_details.loaded) { dialogs_ok = false; break; }
+                    if (!dst->properties_details.loaded) { dialogs_ok = false; break; }
                     if (ui->dlg.max_scroll > 0.0) {
                         ui->dlg.scroll_y = ui->dlg.max_scroll;
                         (void)mzt_ui_build_frame(ui, width, height, dst, rnd, &uf);
                     }
-                    bool prev_nr = dst->track_details.never_radio;
+                    bool prev_nr = dst->properties_details.never_radio;
                     /* Toggle 'Never play on radio' switch (second toggle in Track Properties) */
                     int t_seen = 0;
                     for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
@@ -3282,7 +3468,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                             t_seen++;
                         }
                     }
-                    if (dst->track_details.never_radio == prev_nr) {
+                    if (dst->properties_details.never_radio == prev_nr) {
                         fprintf(stderr, "smoke-layout: Track Properties flag toggle failed\n");
                         dialogs_ok = false; break;
                     }
@@ -3478,6 +3664,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     break;
                 }
             }
+            mzt_dialogs_close(ui, NULL);
             mzt_ipc_destroy(dlg_ipc);
         }
         mzt_dialogs_close(ui, NULL);
@@ -5489,6 +5676,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 if (syn_p != NULL && ex != NULL && chips != NULL) {
                     syn_p->conn = MZT_CONN_CONNECTED;
                     syn_p->protocol_version = 2;
+                    syn_p->is_playing = true;
                     cat_copy(syn_p->current_title, sizeof(syn_p->current_title), "So What");
                     cat_copy(syn_p->current_artist, sizeof(syn_p->current_artist), "Miles Davis");
                     cat_copy(syn_p->current_album, sizeof(syn_p->current_album), "Kind of Blue");
@@ -5524,7 +5712,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
                     mzt_sel_set_single(ui, 0);
                     bool selected_info = mzt_ui_build_frame(ui, width, height, syn_p, rnd, &uf) &&
-                                         smoke_frame_has_text(&uf, ID_RS_INFO_ROW_BASE, first_track.title) &&
+                                         smoke_frame_has_text(&uf, ID_RS_INFO_ROW_BASE, "So What") &&
+                                         !smoke_frame_has_text(&uf, ID_RS_INFO_ROW_BASE, first_track.title) &&
                                          smoke_frame_has_text(&uf, ID_PB_TITLE, "So What");
                     mzt_sel_clear(ui);
                     live_info = live_info && mzt_ui_build_frame(ui, width, height, syn_p, rnd, &uf) &&
@@ -6506,6 +6695,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         if (!r5_ok) return false;
     }
 
+    if (!smoke_track_detail_owners(ui, rnd, width, height)) return false;
+
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
            "\"themes_verified\":[\"system\",\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
            "\"pane_toggles_ok\":true,\"tab_reorder_ok\":true,\"column_toggles_ok\":true,"
@@ -6527,7 +6718,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"host_resume_ok\":true,\"focus_cancel_ok\":true,\"typed_wake_ok\":true,"
            "\"image_retirement_ok\":true,\"ext_slice_b_pins_qt_head_ok\":true,"
            "\"slice_c_qt_head_parity_ok\":true,"
-           "\"live_sidebar_track_info_ok\":true,\"initial_library_tracks_ok\":true,"
+           "\"track_detail_owners_ok\":true,\"live_sidebar_track_info_ok\":true,\"initial_library_tracks_ok\":true,"
            "\"r4_pins_5_to_9_ok\":true,"
            "\"r4_pins_1_to_4_10_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",
