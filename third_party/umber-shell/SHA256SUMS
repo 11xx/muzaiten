@@ -1,10 +1,10 @@
 de423018aff7bdc33d49c5f521a6189a0752cdf076dbbed4a4b4859a12edf827  ./Makefile
-3b53b8148da94510cacff15f3fb97b01533cabc8238712a9f4eca65ad8d651a0  ./SOURCE
+f252d464abc6ae9bd01280ab3ffa515d9c251c5811cfe4d17a1226d1517fa5fb  ./SOURCE
 e9dd8507f4bf0c6f42458e41aea833ad0bd3f6127272335eee9bf4d58541ed67  ./VERSION
 6a31a10d0f392534fa83ca8ae68e715dd7d4e910a05369f8d2809b79dea4046f  ./include/umber-shell/common.h
 bffd2db58913cd2e370c4aa6e8d46e3c94b953595436acb88d00974fd5924fe6  ./include/umber-shell/controls.h
 a5e46a02ceba5f25afd0cab628479bc272fd42aa3cfb9976f82eb2aadcceaa22  ./include/umber-shell/dsl.h
-34bbdd64cdccdc4702ba8df8654992701d7a7b8656d762c375f2e47ff19c2f0d  ./include/umber-shell/host.h
+234b206e795c548f6ec16dae236a2f3ca27e6b8d60c28d8c7879bd239017118e  ./include/umber-shell/host.h
 252638528de9787a3725d1d619a9758caf5d6075ff039c4b8842995f01a3943b  ./include/umber-shell/host_testing.h
 2730f0cae4f01dbbd6ab90c4c6ea8d5b565737554a107470bbe394c3aec50034  ./include/umber-shell/media.h
 aa6c36cdc189725ee1e021c6283b95d1ea3b67da4654213bcd7d50c5c8e293b6  ./include/umber-shell/plat.h
@@ -25,11 +25,11 @@ d29666f1e2190e905b02e671834579eb198cd537be6d98e724e19871cbabdd21  ./src/dsl/ush_
 766f82cf80826c00efe8a0f444cd0be4c4428faae86af628cdf2a8e335a97286  ./src/dsl/ush_dsl_format.c
 02c8702f279642e4e18ccb33e12e4e3351bdff3b910262d4e90cc72442369b2a  ./src/dsl/ush_dsl_internal.h
 fa73fc1f526c0d4b514c5c271d0a2ad09dffb57607a7ec67ff875c707a961b94  ./src/host/ush_events.c
-117cddf843447684ee60768339d951acb8b8f659e2cc2a126962320e349a9971  ./src/host/ush_host.c
-d1ce037e7779c50cd685677c609d6ff8487553a29a0ae6339ce1483938174ba4  ./src/host/ush_host_internal.h
+d5ffd53051a3e223f02a09cf9c7d4023a052880cc8cd92866b0bf94519bfd61d  ./src/host/ush_host.c
+471e6b29011f29ca2d9bd109f10956156831c2ab59ecec968e2b28c3b5ee9bd2  ./src/host/ush_host_internal.h
 71c5af514b878d7ff65ae8f716fd2bb9ec345bf322c884a403606587e82ad8af  ./src/host/ush_render_thread.c
 9d729d094651befc7eddbb8fa649deef417c175eb1e3c5f15796051092552cd7  ./src/host/ush_see_through.c
-a0fe4b35a38ac1cf49044f28b0eca04d3ccb4620628402ca362f8c5fd828b925  ./src/host/ush_studio_window.c
+ee50efb2b69e35e3b057982e806f40192797e2b9ca9438ac9b4cf0539643fcc1  ./src/host/ush_studio_window.c
 fd69695d843276b805c149122b069508ecb8e62785131a3859747601002404ee  ./src/media/ush_cover_cache.c
 413841daff86cd6e3146b80e951b1823014d628a24e9e1b5523d874e5e507f90  ./src/media/ush_image_bmp_gif.c
 e1b21eccccc4127acd05aadb4e5b9df3cf0f4afbd6ce14f00278a1e4cfc4d041  ./src/media/ush_image_decode.c

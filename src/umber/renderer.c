@@ -1380,6 +1380,7 @@ mzt_renderer *mzt_renderer_create(mzt_backend_pref pref, int width, int height,
             ush_host_stats st;
             memset(&st, 0, sizeof(st));
             ush_host_stats_get(r->host, &st);
+            r->present_mode = ush_host_present_mode(r->host);
             r->vk_active = st.vulkan_active;
             r->vk_target_is_window = st.wsi_direct;
             r->window_is_vulkan_wsi = st.wsi_direct;
@@ -1825,6 +1826,11 @@ void mzt_renderer_set_hidden(mzt_renderer *r, bool hidden) {
 bool mzt_renderer_observe_window_event(mzt_renderer *r, const SDL_Event *ev, bool *out_needs_redraw) {
     if (out_needs_redraw != NULL) *out_needs_redraw = false;
     if (r == NULL || ev == NULL || r->window == NULL) return false;
+    if (ev->type == SDL_EVENT_RENDER_TARGETS_RESET ||
+        ev->type == SDL_EVENT_RENDER_DEVICE_RESET ||
+        ev->type == SDL_EVENT_RENDER_DEVICE_LOST) {
+        return r->host != NULL && ush_host_observe_window_event(r->host, ev, out_needs_redraw);
+    }
     SDL_WindowID wid = SDL_GetWindowID(r->window);
     if (ev->type < SDL_EVENT_WINDOW_FIRST || ev->type > SDL_EVENT_WINDOW_LAST ||
         ev->window.windowID != wid) {
