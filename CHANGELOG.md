@@ -4,6 +4,15 @@
 
 ### Added
 
+- Umber adds rating-tag review, personal annotation conflict resolution,
+  duplicate-copy pinning, and radio profile editing and JSON exchange.
+- Queue owners can choose or merge a saved queue, set backlog limits, enqueue
+  temporary plays during Live Mirror, apply or revert selected playlist changes,
+  and fork the queue into a playlist. Clearing a queue or deleting playlists
+  requires confirmation.
+- Umber adds MPD metadata import, scan power, guessed metadata controls, semantic
+  provider setup, audio-format fields in Track Info, matched imported-listen
+  removal, scrobbler credential migration, and extension management actions.
 - Umber shows queue availability, Play-Next priority, radio-pick reasons,
   stalled playback, and linked-playlist differences. Output warnings open the
   playback profile and DSD takeover prompts offer a countdown and two responses.

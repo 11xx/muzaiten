@@ -312,6 +312,42 @@ The Extensions Manager shows capability readiness, account activity, and
 undelivered reports. Disabling an extension with pending work requires
 confirmation. Catalogue pages indicate when the client uses standard details.
 
+In **Extensions Manager > Manage**, choose **Grant capabilities...** to approve
+an available optional capability, **Run action...** to invoke an extension's
+declared action, or **Copy credentials...** to copy an active account's registered
+credentials between storage backends.
+
+## Library and queue workflows
+
+- Use **Library > Rating tags** to sync tags or review pending
+  writes. With a Core library, the review shows intended and observed values for
+  each file. Choose **Apply** or **Keep file**. A recording review can also split
+  a recording match and review any resulting file corrections. Track menus offer
+  preference and rating overrides, plus **Inspect conflict...** for a recording
+  with personal annotations.
+- Open **Library > Audio analysis > Duplicate copies...**.
+  Select a group and a copy to inspect its path and audio metadata. Pin that copy
+  for playback or unpin the group to restore automatic selection.
+- **Queue > Restore saved queue...** lists snapshots by name,
+  source, timestamp, and track count. Restore replaces the current queue.
+  **Merge (play next)** preserves the current queue and inserts the snapshot in
+  the play-next range. Set regular and radio backlog limits in **Playback
+  Resume**.
+- Live Mirror offers temporary Play Next and Add to Queue actions. Queue Diff can apply or revert selected changes,
+  reset to the playlist, or fork the current queue into a new playlist. The diff
+  must still match the queue and local playlist when an edit is submitted.
+  **Push to Remote...** is available when queue tracks resolve to an extension
+  with playlist-write access. Choose an account and a writable playlist. The
+  runtime adds missing tracks after checking the remote playlist revision.
+- Choose a scan power or toggle **Show guessed metadata while scanning** from
+  the Library menu. **MPD source...** saves a host, port, and
+  music directory and imports metadata from that server. The optional password
+  field masks its contents. For a Core library, rescan sources to refresh missing
+  files. A legacy library can remove files already marked missing.
+- **Track Info** can show the sample rate, bit depth, channel count, and codec
+  as individual metadata items. The metadata list supports reordering, a custom
+  separator, and fixed or justified vertical line spacing.
+
 ## Scrobblers and dialogs
 
 - Failed reads in Library, Search, Files, Playlists, and History have a scoped
@@ -329,13 +365,19 @@ confirmation. Catalogue pages indicate when the client uses standard details.
   and exclusions. Enable criteria individually and move them up or down.
   Preferred directory accepts a path. Exclusion globs can match paths or any
   search field. The Search summary shows index status and hidden matches.
-- **Radio and analysis:** `Radio > Radio customization...` includes profile
-  undo/redo and the Library and Radio shuffle percentages. Taste Profile lists
+- Use **Radio > Radio customization...** to create and manage profiles, import
+  and export JSON, edit scoring weights and session decay, or adjust the
+  Library and Radio shuffle percentages. Profile edits support undo and redo. Taste Profile lists
   imported seeds and shows the active one. Genre Curation's Vocabulary tab
   can be filtered by genre, canonical name, status, sample artist, or flag.
   Audio Analysis shows the current phase, model, DSP version, and index
-  maintenance status, and offers Background, Balanced, and Turbo power.
-- **Scrobbler credentials:** Last.fm uses a username, API key, and API secret.
+  maintenance status, and offers Background, Balanced, and Turbo power. Enable
+  semantic feature generation, set an executable provider, and check its model
+  information before requesting a download.
+- Last.fm uses a username, API key, and API secret.
+  Destination rows show connection health and offer private storage migration
+  or resuming delivery when available. History Forget can also remove matched
+  imported listens.
   The vault passphrase has a separate protected field from the service token
   or API secret.
 

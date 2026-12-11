@@ -2,6 +2,7 @@
 #define MUZAITEN_IPC_H
 
 #include "mzt_paths.h"
+#include "json.h"
 
 #include <limits.h>
 #include <stdbool.h>
@@ -249,6 +250,9 @@ typedef struct mzt_scrobbler_dest {
     char username[128];
     char status_text[192];
     char last_error[192];
+    char health[16];
+    bool can_adopt;
+    bool can_resume;
     bool enabled;
     bool authenticated;
     bool reserved;
@@ -557,6 +561,8 @@ typedef struct mzt_playback_resume {
     bool available;
     bool save_position;
     bool restore_state;
+    bool queue_unlimited[2];
+    int queue_limits[2];
     char title[256];
     char artist[192];
     char album[192];
@@ -762,6 +768,9 @@ typedef struct mzt_radio_tuner_chip {
 } mzt_radio_tuner_chip;
 
 typedef struct mzt_diff_entry {
+    int hunk_id;
+    bool selectable;
+    bool selected;
     char kind[16];     /* "added", "removed", "reordered", "moved", "unchanged" */
     char title[256];
     char artist[192];
@@ -800,6 +809,27 @@ typedef struct mzt_read_failure {
     char message[256];
 } mzt_read_failure;
 
+typedef enum mzt_workflow {
+    MZT_WORKFLOW_RATING_REVIEW,
+    MZT_WORKFLOW_DUPLICATE_COPIES,
+    MZT_WORKFLOW_ANNOTATION,
+    MZT_WORKFLOW_RADIO_PROFILE,
+    MZT_WORKFLOW_SCAN_CONFIG,
+    MZT_WORKFLOW_SEMANTIC_CONFIG,
+    MZT_WORKFLOW_SEMANTIC_PROVIDER,
+    MZT_WORKFLOW_MPD,
+    MZT_WORKFLOW_EXTENSION,
+    MZT_WORKFLOW_REMOTE,
+    MZT_WORKFLOW_ACTION,
+    MZT_WORKFLOW_COUNT,
+} mzt_workflow;
+
+typedef struct mzt_workflow_reply {
+    mzt_json *data;
+    uint64_t serial;
+    bool pending;
+} mzt_workflow_reply;
+
 typedef struct mzt_ipc_state {
     mzt_read_failure read_failures[MZT_READ_SCOPE_COUNT];
     mzt_conn_state conn;
@@ -826,6 +856,11 @@ typedef struct mzt_ipc_state {
     bool initial_queue_done;
     bool server_sliced_queue;
     char store_generation[96];
+    bool portable_annotations;
+    bool scan_show_placeholders;
+    char scan_power[16];
+    uint64_t semantic_model_rev;
+    uint64_t mpd_import_rev;
     char access_tier[32];
     uint64_t incarnation;
     uint64_t queue_revision;
@@ -886,6 +921,7 @@ typedef struct mzt_ipc_state {
     int current_sample_rate_hz;
     int current_bitrate_kbps;
     int current_bit_depth;
+    int current_channels;
     int current_rating; /* -1 = unset, 0..100 */
     char current_preference[16];
     char current_ext_id[96];
@@ -951,6 +987,9 @@ typedef struct mzt_ipc_state {
     /* Queue-vs-playlist diff (dynamically grown) */
     mzt_diff_entry *diff_entries;
     size_t diff_entry_count;
+    size_t diff_selected_count;
+    char diff_token[128];
+    bool diff_can_push_remote;
     size_t diff_entry_cap;
     int diff_added_count;
     int diff_removed_count;
@@ -1161,6 +1200,7 @@ typedef struct mzt_ipc_state {
     uint64_t playlist_notice_rev;
     mzt_playback_resume playback_resume;
 
+    mzt_workflow_reply workflows[MZT_WORKFLOW_COUNT];
     char dialog_notice[256];
     bool dialog_notice_is_error;
     uint64_t dialog_notice_rev;
@@ -1329,6 +1369,8 @@ bool mzt_ipc_queue_remove(mzt_ipc *c, const char *occurrence_id, int fallback_ro
 bool mzt_ipc_queue_remove_many(mzt_ipc *c, const char *const *occurrences, const int *rows, size_t count);
 bool mzt_ipc_queue_load_more(mzt_ipc *c);
 bool mzt_ipc_fetch_queue_playlist_diff(mzt_ipc *c, bool include_ephemeral);
+bool mzt_ipc_queue_diff_toggle(mzt_ipc *c, size_t row);
+bool mzt_ipc_queue_diff_edit(mzt_ipc *c, const char *action, const char *token, const char *name);
 bool mzt_ipc_queue_playlist_sync(mzt_ipc *c, const char *direction);
 bool mzt_ipc_play_file(mzt_ipc *c, const char *path);
 bool mzt_ipc_stop_after_set(mzt_ipc *c, const char *kind, int value);
@@ -1405,6 +1447,14 @@ bool mzt_ipc_artwork_handle_update(mzt_ipc *c, const char *cache_key, const char
                                    bool invalidated);
 void mzt_ipc_artwork_mark_damage_checked(mzt_ipc *c, const char *req_key, double now_ms);
 
+bool mzt_ipc_workflow_request(mzt_ipc *c, mzt_workflow slot, const char *command, const char *args);
+bool mzt_ipc_mpd_source(mzt_ipc *c, const char *action, const char *host, int port,
+                         const char *directory, const char *password);
+bool mzt_ipc_resolve_personal(mzt_ipc *c, const char *recording, const char *kind,
+                               const mzt_json *heads, const mzt_json *value);
+bool mzt_ipc_snapshot_merge(mzt_ipc *c, const char *key);
+bool mzt_ipc_queue_ephemeral(mzt_ipc *c, const char *path, const char *connection, bool next);
+
 /* Playlists & Queue Snapshots v2 */
 bool mzt_ipc_fetch_playlists(mzt_ipc *c);
 bool mzt_ipc_fetch_playlist_tracks(mzt_ipc *c, int64_t id, const char *core_id, int offset, int limit);
@@ -1457,7 +1507,7 @@ bool mzt_ipc_scrobbler_credentials_set_lastfm(mzt_ipc *c, const char *id, const 
                                               const char *api_key, const char *api_secret);
 bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const int64_t *ids, size_t count,
                                         const char *const *destinations, size_t dest_count);
-bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const mzt_history_row *row);
+bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const mzt_history_row *row, bool include_imported);
 bool mzt_ipc_scrobbler_retry_pending(mzt_ipc *c);
 bool mzt_ipc_scrobbler_clear_backlog(mzt_ipc *c);
 bool mzt_ipc_fetch_ui_legacy_settings(mzt_ipc *c);
@@ -1558,6 +1608,8 @@ void mzt_ipc_playlist_import_clear(mzt_ipc *c);
 bool mzt_ipc_playback_resume_status(mzt_ipc *c);
 bool mzt_ipc_playback_resume_apply(mzt_ipc *c, const char *action);
 bool mzt_ipc_playback_resume_set_settings(mzt_ipc *c, bool save_position, bool restore_state);
+bool mzt_ipc_playback_resume_set_queue_limits(mzt_ipc *c, bool save_position, bool restore_state,
+                                             const bool unlimited[2], const int limits[2]);
 
 /* Ratings, Preference & Radio v2 */
 bool mzt_ipc_rate_track(mzt_ipc *c, const char *path, int rating0to100, bool clear);

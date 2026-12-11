@@ -124,6 +124,7 @@ typedef enum mzt_hist_hit_kind {
     MZT_HHIT_SCROB_URL,
     MZT_HHIT_SCROB_TEST,
     MZT_HHIT_SCROB_CREDS,
+    MZT_HHIT_SCROB_CREDENTIAL_ACTION,
     MZT_HHIT_SCROB_REMOVE,
     MZT_HHIT_SCROB_ADD,
     MZT_HHIT_SCROB_OFFLINE,
@@ -152,6 +153,7 @@ typedef enum mzt_prompt_action {
     MZT_PROMPT_NEW_PLAYLIST_WITH_PATHS,
     MZT_PROMPT_RENAME_PLAYLIST,
     MZT_PROMPT_SAVE_QUEUE_AS,
+    MZT_PROMPT_FORK_QUEUE,
     MZT_PROMPT_EXTENSION_ACTION,
 } mzt_prompt_action;
 
@@ -766,6 +768,9 @@ typedef enum mzt_menu_action {
     MZT_ACT_LIB_GUESSED_META,
     MZT_ACT_LIB_OPEN_DIR,
     MZT_ACT_LIB_RATING_TAGS,
+    MZT_ACT_LIB_SCAN_POWER,
+    MZT_ACT_LIB_REMOVE_MISSING,
+    MZT_ACT_LIB_MPD,
 
     /* View */
     MZT_ACT_VIEW_TAB_BAR,
@@ -1407,6 +1412,8 @@ struct mzt_ui {
     mzt_popup_rect popup_diff_list_rect;
     mzt_popup_rect popup_diff_btn_update_rect;
     mzt_popup_rect popup_diff_btn_reset_rect;
+    mzt_popup_rect popup_diff_fork_rect;
+    mzt_popup_rect popup_diff_remote_rect;
 
     /* Reusable text-prompt modal state (New Playlist, Rename Playlist, Save Queue As) */
     mzt_prompt_action prompt_action;
@@ -1518,6 +1525,8 @@ struct mzt_ui {
     int hist_hit_count;
     int hist_hit_cap;
     int64_t forget_target_id;
+    bool forget_include_imported;
+    mzt_popup_rect forget_imported_rect;
     int64_t forget_query_serial;
     uint64_t forget_connection_generation;
     mzt_modal_kind forget_return_modal;
@@ -2204,6 +2213,8 @@ typedef enum mzt_picker_kind {
     MZT_PICKER_FOLDER,
     MZT_PICKER_PLAYLIST,
     MZT_PICKER_EXTENSION_FILE,
+    MZT_PICKER_RADIO_IMPORT,
+    MZT_PICKER_RADIO_EXPORT,
 } mzt_picker_kind;
 
 bool mzt_native_picker_open(mzt_ui *ui, SDL_Window *win, int field, mzt_picker_kind kind);

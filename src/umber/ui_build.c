@@ -1221,11 +1221,20 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
                           : (sd->authenticated
                              ? (sd->username[0] ? mzt_arena_printf(ui, "Authenticated as %s", sd->username) : "Authenticated")
                              : "Not authenticated")));
-                uint32_t dot_col = has_err ? th->err_red : ((sd->enabled && sd->authenticated) ? th->ok_green : th->text_muted);
+                const uint32_t dot_col = strcmp(sd->health, "bad") == 0 ? th->err_red
+                    : strcmp(sd->health, "good") == 0 ? th->ok_green
+                    : strcmp(sd->health, "busy") == 0 ? th->accent
+                    : strcmp(sd->health, "unanswered") == 0 ? th->status_warn : th->text_muted;
                 mzt_emit_fill_xywh(ui, elem + 5U, x + 2.0f, rb.y + 13.5f, 7.0f, 7.0f, 3.5f, dot_col, rclip);
                 gishur_box stb = {x + 13.0f, rb.y + 4.0f, stat_w - 15.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_text(ui, elem + 5U, &stb, s_stat, STYLE_SMALL,
-                              has_err ? th->err_red : (sd->enabled ? th->text_primary : th->text_muted), false, false, rclip);
+                if (sd->can_adopt || sd->can_resume) {
+                    mzt_hist_hits_push(ui, MZT_HHIT_SCROB_CREDENTIAL_ACTION, &stb, r, sd->can_adopt ? 1 : 0);
+                    mzt_emit_kv_button(ui, elem + 5U, &stb, sd->can_adopt ? "Move to private storage" : "Resume scrobbling",
+                        false, false, allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &stb), rclip);
+                } else {
+                    mzt_emit_text(ui, elem + 5U, &stb, s_stat, STYLE_SMALL,
+                        has_err ? th->err_red : (sd->enabled ? th->text_primary : th->text_muted), false, false, rclip);
+                }
                 x += stat_w + 6.0f;
 
                 gishur_box qb = {x, rb.y + 4.0f, q_w, 26.0f, gishur_attach_idx_invalid(), 0U};
@@ -2066,6 +2075,8 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
     ui->popup_diff_list_rect.visible = false;
     ui->popup_diff_btn_update_rect.visible = false;
     ui->popup_diff_btn_reset_rect.visible = false;
+    ui->popup_diff_fork_rect.visible = false;
+    ui->popup_diff_remote_rect.visible = false;
     ui->popup_prompt_input_rect.visible = false;
     ui->popup_prompt_ok_rect.visible = false;
     ui->popup_prompt_cancel_rect.visible = false;
@@ -2437,6 +2448,12 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
         ui->popup_diff_include_rect = (mzt_popup_rect){include.x, include.y, include.width, include.height, true};
         mzt_emit_adwaita_checkbox_row(ui, ID_ROOT, &include, "Include temporary detours", ui->diff_include_ephemeral,
                                       mzt_point_in_box(ui->mouse_x, ui->mouse_y, &include), 0U);
+        if (ipc != NULL && !ipc->diff_loading && ipc->diff_can_push_remote) {
+            gishur_box push = {mx + mw - 160.0f, my + 60.0f, 142.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
+            ui->popup_diff_remote_rect = (mzt_popup_rect){push.x, push.y, push.width, push.height, true};
+            mzt_emit_kv_button(ui, ID_ROOT, &push, "Push to Remote...", false, false,
+                               mzt_point_in_box(ui->mouse_x, ui->mouse_y, &push), 0U);
+        }
         float list_h = mh - 148.0f;
         if (list_h < 80.0f) list_h = 80.0f;
         gishur_box list_b = {mx + 16.0f, my + 92.0f, mw - 32.0f, list_h, gishur_attach_idx_invalid(), 0U};
@@ -2467,16 +2484,21 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
                 gishur_box rb = {list_b.x + 2.0f, ry + 1.0f, list_b.width - 4.0f - sb_res, row_h_d - 2.0f,
                                  gishur_attach_idx_invalid(), 0U};
                 mzt_emit_fill(ui, ID_ROOT, &rb, 3.0f, (i % 2U == 1U) ? th->row_alt : th->surface_content, dclip);
+                if (de->selectable) {
+                    gishur_box check = {rb.x + 6.0f, rb.y, 22.0f, rb.height, gishur_attach_idx_invalid(), 0U};
+                    mzt_emit_adwaita_checkbox_row(ui, ID_ROOT, &check, "", de->selected,
+                                                  mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rb), dclip);
+                }
                 const char *sym = "~";
                 uint32_t scol = th->accent;
                 if (strcmp(de->kind, "added") == 0) { sym = "+"; scol = th->ok_green; }
                 else if (strcmp(de->kind, "removed") == 0) { sym = "-"; scol = th->err_red; }
-                gishur_box sb_tag = {rb.x + 6.0f, rb.y, 18.0f, rb.height, gishur_attach_idx_invalid(), 0U};
+                gishur_box sb_tag = {rb.x + 28.0f, rb.y, 18.0f, rb.height, gishur_attach_idx_invalid(), 0U};
                 mzt_emit_text(ui, ID_ROOT, &sb_tag, sym, STYLE_MONO_BOLD, scol, true, false, dclip);
                 const char *line = (de->artist[0] != '\0')
                     ? mzt_arena_printf(ui, "%s - %s", de->artist, de->title)
                     : de->title;
-                gishur_box tb = {rb.x + 28.0f, rb.y, rb.width - 96.0f, rb.height, gishur_attach_idx_invalid(), 0U};
+                gishur_box tb = {rb.x + 50.0f, rb.y, rb.width - 118.0f, rb.height, gishur_attach_idx_invalid(), 0U};
                 mzt_emit_text(ui, ID_ROOT, &tb, line, STYLE_SMALL, th->text_primary, false, false, dclip);
                 const char *pos_s = "";
                 if (de->old_index >= 0 && de->new_index >= 0) {
@@ -2494,15 +2516,23 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
         }
 
         float by_btn = my + mh - 42.0f;
+        const bool selected = ipc != NULL && ipc->diff_selected_count > 0U;
         gishur_box ubtn = {mx + 16.0f, by_btn, 182.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
         ui->popup_diff_btn_update_rect = (mzt_popup_rect){ubtn.x, ubtn.y, ubtn.width, ubtn.height, true};
-        mzt_emit_kv_button(ui, ID_ROOT, &ubtn, "Update Playlist from Queue", true, false,
+        mzt_emit_kv_button(ui, ID_ROOT, &ubtn, selected ? "Apply selected changes" : "Update Playlist from Queue", true, false,
                            mzt_point_in_box(ui->mouse_x, ui->mouse_y, &ubtn), 0U);
 
         gishur_box rbtn = {mx + 206.0f, by_btn, 166.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
         ui->popup_diff_btn_reset_rect = (mzt_popup_rect){rbtn.x, rbtn.y, rbtn.width, rbtn.height, true};
-        mzt_emit_kv_button(ui, ID_ROOT, &rbtn, "Reset Queue to Playlist", false, false,
+        mzt_emit_kv_button(ui, ID_ROOT, &rbtn, selected ? "Revert selected changes" : "Reset Queue to Playlist", false, false,
                            mzt_point_in_box(ui->mouse_x, ui->mouse_y, &rbtn), 0U);
+
+        if (ipc != NULL && !ipc->diff_loading && ipc->diff_token[0] && mw > 560.0f) {
+            gishur_box fork = {mx + 380.0f, by_btn, 156.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
+            ui->popup_diff_fork_rect = (mzt_popup_rect){fork.x, fork.y, fork.width, fork.height, true};
+            mzt_emit_kv_button(ui, ID_ROOT, &fork, "Fork as New Playlist...", false, false,
+                               mzt_point_in_box(ui->mouse_x, ui->mouse_y, &fork), 0U);
+        }
 
         gishur_box cbtn = {mx + mw - 86.0f, by_btn, 70.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
         ui->popup_modal_close_rect = (mzt_popup_rect){cbtn.x, cbtn.y, cbtn.width, cbtn.height, true};
@@ -2603,9 +2633,9 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
         uint16_t mclip = mzt_push_clip(ui, &mb);
         mzt_ui_emit_history_panel(ui, ipc, &mb, true, mclip);
     } else if (mk == MZT_MODAL_CONFIRM_FORGET) {
-        float mw = 440.0f;
+        float mw = 500.0f;
         if (mw > vw - 32.0f) mw = vw - 32.0f;
-        float mh = 172.0f;
+        float mh = 192.0f;
         float mx = floorf((vw - mw) * 0.5f);
         float my = floorf((vh - mh) * 0.5f);
         gishur_box mb = {mx, my, mw, mh, gishur_attach_idx_invalid(), 0U};
@@ -2621,6 +2651,11 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
                                            ui->forget_target_title[0] ? ui->forget_target_title : "selected track",
                                            ui->forget_target_artist[0] ? ui->forget_target_artist : "unknown artist");
         emit_aligned_two_line(ui, ID_ROOT, body.x, body.y, body.width, msg, STYLE_SMALL, th->text_secondary, false, false, 0U);
+
+        gishur_box imported = {mx + 18.0f, my + 103.0f, mw - 36.0f, 24.0f, gishur_attach_idx_invalid(), 0U};
+        ui->forget_imported_rect = (mzt_popup_rect){imported.x, imported.y, imported.width, imported.height, true};
+        mzt_emit_adwaita_checkbox_row(ui, ID_ROOT, &imported, "Also remove imported listens matched to this song",
+                                      ui->forget_include_imported, mzt_point_in_box(ui->mouse_x, ui->mouse_y, &imported), 0U);
 
         gishur_box okb = {mx + mw - 102.0f, my + mh - 42.0f, 84.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
         gishur_box cnb = {okb.x - 84.0f, my + mh - 42.0f, 76.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
@@ -5337,6 +5372,18 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             if (lsp < 0) lsp = 0;
             if (lsp > 12) lsp = 12;
             ri.gap = (float)lsp;
+            if (cfg->ti_line_justify) {
+                float rows_height = 0.0f;
+                int visible = 0;
+                for (int i = 0; i < 6; ++i) {
+                    if (!cfg->ti_field_visible[i]) continue;
+                    const float nominal = (i == 0 ? 17.0f : 14.0f) + (float)cfg->ti_field_size[i] * 1.5f;
+                    rows_height += fmaxf(12.0f, fminf(nominal, 28.0f));
+                    ++visible;
+                }
+                ri.main_align = GISHUR_ALIGN_START;
+                ri.gap = visible > 1 ? fmaxf(0.0f, (rh[1] - 12.0f - rows_height) / (float)(visible - 1)) : 0.0f;
+            }
             ri.flags |= GISHUR_DECL_CLIP | GISHUR_DECL_MIN_ZERO_Y;
             gishur_node_idx n_ri = mzt_push_node(ui->gctx, &ri);
 
@@ -8239,41 +8286,20 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             }
 
             /* Format configured metadata separator with item spacing */
-            char sep_str[40];
-            {
-                const char *core_sep = "·";
-                bool is_space_sep = false;
-                if (strchr(cfg->ti_separator, '|') != NULL) core_sep = "|";
-                else if (strchr(cfg->ti_separator, '-') != NULL) core_sep = "-";
-                else if (strcmp(cfg->ti_separator, "  ") == 0 || strcmp(cfg->ti_separator, " ") == 0 ||
-                         cfg->ti_separator[0] == '\0') {
-                    is_space_sep = true;
-                }
-                int sp = cfg->ti_item_spacing;
-                if (sp < 0) sp = 0;
-                if (sp > 12) sp = 12;
-                size_t sp_pos = 0U;
-                if (is_space_sep) {
-                    int nsp = sp + 1;
-                    if (nsp > 16) nsp = 16;
-                    for (int k = 0; k < nsp && sp_pos + 1U < sizeof(sep_str); ++k) sep_str[sp_pos++] = ' ';
-                } else {
-                    for (int k = 0; k < sp && sp_pos + 6U < sizeof(sep_str); ++k) sep_str[sp_pos++] = ' ';
-                    size_t cl = strlen(core_sep);
-                    if (sp_pos + cl + 1U < sizeof(sep_str)) {
-                        memcpy(sep_str + sp_pos, core_sep, cl);
-                        sp_pos += cl;
-                    }
-                    for (int k = 0; k < sp && sp_pos + 1U < sizeof(sep_str); ++k) sep_str[sp_pos++] = ' ';
-                }
-                sep_str[sp_pos] = '\0';
-            }
+            char sep_str[160];
+            const int spacing = cfg->ti_item_spacing < 0 ? 0 : cfg->ti_item_spacing > 12 ? 12 : cfg->ti_item_spacing;
+            const char *separator = cfg->ti_separator;
+            if (strcmp(separator, " · ") == 0) separator = "·";
+            else if (strcmp(separator, " | ") == 0) separator = "|";
+            else if (strcmp(separator, " - ") == 0) separator = "-";
+            snprintf(sep_str, sizeof(sep_str), "%*s%s%*s", spacing, "", separator, separator[0] ? spacing : 0, "");
 
             const char *info_lines[6] = {"", "", "", "", "", ""};
             char meta_fmt_tok[96] = "";
             char meta_dur_tok[32] = "";
             char meta_sz_tok[32] = "";
             char meta_br_tok[32] = "";
+            char meta_sr_tok[32] = "", meta_bd_tok[32] = "", meta_ch_tok[32] = "", meta_codec_tok[32] = "";
 
             info_lines[0] = "No track playing";
             const mzt_track_details *td = ipc->active_details.loaded ? &ipc->active_details : NULL;
@@ -8295,6 +8321,17 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     : (track != NULL ? track->bit_depth : 0);
                 int li_br = ipc->current_bitrate_kbps > 0 ? ipc->current_bitrate_kbps
                     : (track != NULL ? track->bitrate_kbps : 0);
+                const int li_ch = ipc->current_channels > 0 ? ipc->current_channels : td != NULL ? td->channels : 0;
+                if (li_sr > 0) {
+                    if (li_sr % 1000 == 0) snprintf(meta_sr_tok, sizeof(meta_sr_tok), "%d kHz", li_sr / 1000);
+                    else snprintf(meta_sr_tok, sizeof(meta_sr_tok), "%.1f kHz", (double)li_sr / 1000.0);
+                }
+                if (li_bd > 0) snprintf(meta_bd_tok, sizeof(meta_bd_tok), "%d-bit", li_bd);
+                if (li_ch > 0) snprintf(meta_ch_tok, sizeof(meta_ch_tok), "%d ch", li_ch);
+                for (size_t i = 0; i < sizeof(meta_codec_tok) - 1U && li_codec[i]; ++i) {
+                    const unsigned char ch = (unsigned char)li_codec[i];
+                    meta_codec_tok[i] = (char)(ch >= 'a' && ch <= 'z' ? ch - 'a' + 'A' : ch);
+                }
                 int64_t li_sz = td != NULL ? td->file_size : 0;
 
                 if (li_dur > 0.01) mzt_format_duration(li_dur, meta_dur_tok);
@@ -8317,12 +8354,14 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 }
             }
 
-            /* Assemble metadata line according to ti_meta_visible[4], ti_meta_when[4], ti_separator, ti_item_spacing */
             {
-                const char *toks[4] = {meta_fmt_tok, meta_dur_tok, meta_sz_tok, meta_br_tok};
-                char tech_buf[224] = "";
+                const char *toks[MZT_TI_META_COUNT] = {meta_fmt_tok, meta_dur_tok, meta_sz_tok, meta_br_tok,
+                    meta_sr_tok, meta_bd_tok, meta_ch_tok, meta_codec_tok};
+                char tech_buf[1536] = "";
                 size_t tpos = 0U;
-                for (int mi = 0; mi < 4; ++mi) {
+                for (int pos = 0; pos < MZT_TI_META_COUNT; ++pos) {
+                    const int mi = cfg->ti_meta_order[pos];
+                    if (mi < 0 || mi >= MZT_TI_META_COUNT) continue;
                     if (!cfg->ti_meta_visible[mi]) continue;
                     int when = cfg->ti_meta_when[mi]; /* 0=Always, 1=If available, 2=Never */
                     if (when == 2) continue;

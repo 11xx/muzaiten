@@ -18,6 +18,7 @@ struct MpdImportRequest {
     QString host = QStringLiteral("127.0.0.1");
     quint16 port = 6600;
     int timeoutMs = 5000;
+    QString password;
 };
 Q_DECLARE_METATYPE(MpdImportRequest)
 

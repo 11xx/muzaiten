@@ -166,6 +166,9 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("history-list"),
         QStringLiteral("history-stats"),
         QStringLiteral("scrobblers-status"),
+        QStringLiteral("rating-review-list"),
+        QStringLiteral("personal-annotation-inspect"),
+        QStringLiteral("duplicate-copies-list"),
         QStringLiteral("track-flags-get"),
         QStringLiteral("extension-catalogue-open"),
         QStringLiteral("extension-catalogue-browse"),
@@ -218,6 +221,7 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("queue-set-live-mirror"),
         QStringLiteral("queue-load-more"),
         QStringLiteral("queue-playlist-sync"),
+        QStringLiteral("queue-playlist-edit-diff"),
         QStringLiteral("queue-move"),
         QStringLiteral("queue-remove"),
         QStringLiteral("queue-clear"),
@@ -245,6 +249,7 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("playlist-redo"),
         QStringLiteral("playlist-export"),
         QStringLiteral("queue-snapshot-restore"),
+        QStringLiteral("queue-snapshot-merge"),
         QStringLiteral("queue-snapshot-save-as"),
         QStringLiteral("queue-snapshots-remove"),
         QStringLiteral("files-import-directory"),
@@ -270,6 +275,12 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("radio-refresh"),
         QStringLiteral("radio-config-set"),
         QStringLiteral("radio-profile-select"),
+        QStringLiteral("radio-profile-edit"),
+        QStringLiteral("rating-tags-sync"),
+        QStringLiteral("rating-review-resolve"),
+        QStringLiteral("personal-annotation-resolve"),
+        QStringLiteral("personal-annotation-clear-rating"),
+        QStringLiteral("duplicate-copy-pin"),
         QStringLiteral("radio-profile-undo"),
         QStringLiteral("radio-profile-redo"),
         QStringLiteral("taste-profile-exclude"),
@@ -303,10 +314,22 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         || command == QLatin1String("audio-device-takeover")
         || command == QLatin1String("audio-device-release")
         || command == QLatin1String("analysis-start")
+        || command == QLatin1String("analysis-semantic-config")
+        || command == QLatin1String("library-scan-config")
+        || command == QLatin1String("library-remove-missing")
+        || command == QLatin1String("library-mpd")
+        || command == QLatin1String("queue-playlist-remote")
+        || command == QLatin1String("semantic-provider-status")
+        || command == QLatin1String("semantic-model-download")
+        || command == QLatin1String("radio-profile-exchange")
+        || command == QLatin1String("scrobbler-credential-action")
         || command == QLatin1String("analysis-cancel")
         || command == QLatin1String("checkpoint-restore")
         || command == QLatin1String("recovery-folder-set")
         || command == QLatin1String("legacy-adoption-run")
+        || command == QLatin1String("extension-management-options")
+        || command == QLatin1String("extension-capability-grant")
+        || command == QLatin1String("extension-credentials-copy")
         || command == QLatin1String("extension-signin-begin")
         || command == QLatin1String("extension-signin-view")
         || command == QLatin1String("extension-signin-answer")

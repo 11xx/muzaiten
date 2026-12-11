@@ -130,6 +130,7 @@ typedef enum req_kind {
     REQ_PORTABLE_EXPORT,
     REQ_PORTABLE_MATCHES,
     REQ_PORTABLE_MATCH,
+    REQ_WORKFLOW,
 } req_kind;
 
 typedef struct pending_req {
@@ -1628,6 +1629,12 @@ static void apply_dsd_prompt(mzt_ipc_state *s, const mzt_json *prompt) {
              dsd ? mzt_json_str(mzt_json_get(prompt, "device_label"), "audio device") : "");
 }
 
+static void apply_scan_config(mzt_ipc_state *s, const mzt_json *config) {
+    if (config == NULL) return;
+    s->scan_show_placeholders = mzt_json_bool(mzt_json_get(config, "show_placeholders"), false);
+    copy_str(s->scan_power, sizeof(s->scan_power), mzt_json_str(mzt_json_get(config, "power"), "balanced"));
+}
+
 static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mzt_json *envelope_msg) {
     if ((status_obj == NULL || status_obj->type != MZT_JSON_OBJECT) &&
         (envelope_msg == NULL || envelope_msg->type != MZT_JSON_OBJECT)) {
@@ -1720,6 +1727,7 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
         s->current_index = in_index;
     }
 
+    s->portable_annotations = mzt_json_bool(mzt_json_get(status_obj, "portable_annotations"), s->portable_annotations);
     if (track_changed) {
         /* Clear stale track metadata/artwork unconditionally before applying new track fields. */
         s->current_navigation = (mzt_track_navigation){0};
@@ -1735,6 +1743,7 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
         s->current_sample_rate_hz = 0;
         s->current_bitrate_kbps = 0;
         s->current_bit_depth = 0;
+        s->current_channels = 0;
         s->current_rating = -1;
         s->current_preference[0] = '\0';
         s->current_occurrence_id[0] = '\0';
@@ -1951,6 +1960,7 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
         } else if (track_changed) {
             s->current_bitrate_kbps = 0;
         }
+        s->current_channels = (int)mzt_json_i64(mzt_json_get(mzt_json_get(status_obj, "audio"), "channels"), s->current_channels);
         if (mzt_json_get(tr, "bit_depth") != NULL) {
             s->current_bit_depth = (int)mzt_json_i64(mzt_json_get(tr, "bit_depth"), 0);
         } else if (track_changed) {
@@ -3219,6 +3229,9 @@ static void apply_queue_diff_reply(mzt_ipc *c, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
     s->diff_loading = false;
     s->diff_loaded = true;
+    s->diff_selected_count = 0U;
+    copy_str(s->diff_token, sizeof(s->diff_token), mzt_json_str(mzt_json_get(msg, "diff_token"), ""));
+    s->diff_can_push_remote = mzt_json_bool(mzt_json_get(msg, "can_push_remote"), false);
     s->diff_entry_count = 0U;
     s->diff_added_count = 0;
     s->diff_removed_count = 0;
@@ -3289,11 +3302,17 @@ static void apply_queue_diff_reply(mzt_ipc *c, const mzt_json *msg) {
             } else if (strcmp(kind, "removed") == 0 || strcmp(kind, "remove") == 0 || strcmp(kind, "-") == 0) {
                 counted_rem++;
                 kind = "removed";
-            } else if (strcmp(kind, "reordered") == 0 || strcmp(kind, "moved") == 0 || strcmp(kind, "~") == 0) {
+            } else if (strcmp(kind, "reordered") == 0 || strcmp(kind, "moved") == 0 || strcmp(kind, "move") == 0 || strcmp(kind, "~") == 0) {
                 counted_mov++;
                 kind = "reordered";
             }
             if (!push_diff_entry(s, kind, title, artist, album, path, oi, ni)) break;
+            const int64_t hunk_id = mzt_json_i64(mzt_json_get(it, "hunk_id"), -1);
+            if (s->diff_token[0] && hunk_id >= 0 && hunk_id <= INT_MAX) {
+                mzt_diff_entry *entry = &s->diff_entries[s->diff_entry_count - 1U];
+                entry->hunk_id = (int)hunk_id;
+                entry->selectable = true;
+            }
         }
     } else {
         const mzt_json *added_arr = mzt_json_get(msg, "added_tracks");
@@ -3443,6 +3462,9 @@ static void apply_scrobblers_status_reply(mzt_ipc *c, const mzt_json *msg) {
             copy_str(dst->username, sizeof(dst->username), mzt_json_str(mzt_json_get(d, "username"), ""));
             copy_str(dst->status_text, sizeof(dst->status_text), mzt_json_str(mzt_json_get(d, "status_text"), ""));
             copy_str(dst->last_error, sizeof(dst->last_error), mzt_json_str(mzt_json_get(d, "last_error"), ""));
+            copy_str(dst->health, sizeof(dst->health), mzt_json_str(mzt_json_get(d, "health"), "unknown"));
+            dst->can_adopt = mzt_json_bool(mzt_json_get(d, "can_adopt"), false);
+            dst->can_resume = mzt_json_bool(mzt_json_get(d, "can_resume"), false);
             dst->enabled = mzt_json_bool(mzt_json_get(d, "enabled"), false);
             dst->authenticated = mzt_json_bool(mzt_json_get(d, "authenticated"), false);
             dst->reserved = mzt_json_bool(mzt_json_get(d, "reserved"), false);
@@ -4320,6 +4342,12 @@ static void apply_playback_resume_reply(mzt_ipc *c, const mzt_json *msg) {
     if (mzt_json_get(msg, "restore_state") != NULL) {
         pr->restore_state = mzt_json_bool(mzt_json_get(msg, "restore_state"), pr->restore_state);
     }
+    pr->queue_unlimited[0] = mzt_json_bool(mzt_json_get(msg, "saved_queue_unlimited"), pr->queue_unlimited[0]);
+    pr->queue_unlimited[1] = mzt_json_bool(mzt_json_get(msg, "radio_saved_queue_unlimited"), pr->queue_unlimited[1]);
+    const int64_t regular_limit = mzt_json_i64(mzt_json_get(msg, "saved_queue_limit"), pr->queue_limits[0]);
+    const int64_t radio_limit = mzt_json_i64(mzt_json_get(msg, "radio_saved_queue_limit"), pr->queue_limits[1]);
+    if (regular_limit >= 1 && regular_limit <= 10000) pr->queue_limits[0] = (int)regular_limit;
+    if (radio_limit >= 1 && radio_limit <= 10000) pr->queue_limits[1] = (int)radio_limit;
     if (mzt_json_get(msg, "title") != NULL) copy_str(pr->title, sizeof(pr->title), mzt_json_str(mzt_json_get(msg, "title"), ""));
     if (mzt_json_get(msg, "artist") != NULL) copy_str(pr->artist, sizeof(pr->artist), mzt_json_str(mzt_json_get(msg, "artist"), ""));
     if (mzt_json_get(msg, "album") != NULL) copy_str(pr->album, sizeof(pr->album), mzt_json_str(mzt_json_get(msg, "album"), ""));
@@ -5511,6 +5539,10 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                 s->library_push_rev++;
                 const mzt_json *ck = mzt_json_get(msg, "changed_keys");
                 if (json_array_has_str(ck, "analysis")) s->analysis_push_rev++;
+                if (json_array_has_str(ck, "semantic_model")) s->semantic_model_rev++;
+                if (json_array_has_str(ck, "mpd_import")) s->mpd_import_rev++;
+                if (json_array_has_str(ck, "scan_config")) apply_scan_config(s, mzt_json_get(msg, "scan_config"));
+
                 if (json_array_has_str(ck, "library")) {
                     for (size_t i = 0U; i < s->art_cache_cap; ++i) {
                         mzt_art_entry *e = &s->art_cache[i];
@@ -5720,6 +5752,31 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     if (pr.kind == REQ_ANALYSIS_STATUS) s->analysis_status_pending = false;
     if (pr.kind == REQ_RUNTIME_SHUTDOWN) {
         c->shutdown_reply_done = true;
+    }
+    if (pr.kind == REQ_WORKFLOW) {
+        if (pr.req_offset >= 0 && pr.req_offset < MZT_WORKFLOW_COUNT) {
+            mzt_workflow_reply *reply = &s->workflows[pr.req_offset];
+            if ((uint64_t)pr.aux_id == reply->serial) {
+                mzt_json_free(reply->data);
+                reply->data = mzt_json_parse(raw_line, raw_len);
+                reply->pending = false;
+                if (!ok) {
+                    const char *error = mzt_json_str(mzt_json_get(msg, "error"), "IPC request rejected");
+                    mzt_ipc_push_notice(c, pr.cmd_name, error, NULL, true, false, 7000);
+                }
+                if (ok && pr.req_offset == MZT_WORKFLOW_SCAN_CONFIG) {
+                    apply_scan_config(s, msg);
+                } else if (ok && strcmp(pr.cmd_name, "queue-snapshot-merge") == 0) {
+                    const mzt_json *status = mzt_json_get(msg, "status");
+                    if (status != NULL) apply_status_obj(c, status);
+                }
+                if (ok && strcmp(pr.cmd_name, "scrobbler-credential-action") == 0) {
+                    (void)mzt_ipc_fetch_scrobblers(c);
+                }
+                ++s->state_version;
+            }
+        }
+        return true;
     }
     if (!ok) {
         const char *err = mzt_json_str(mzt_json_get(msg, "error"), "IPC request rejected");
@@ -5950,6 +6007,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
 
     switch (pr.kind) {
     case REQ_HELLO: {
+        apply_scan_config(s, mzt_json_get(msg, "scan_config"));
         s->hello_done = true;
         s->protocol_version = (int)mzt_json_i64(mzt_json_get(msg, "protocol_version"), 1);
         s->multiplexed_requests = mzt_json_bool(mzt_json_get(msg, "multiplexed_requests"), false);
@@ -6006,6 +6064,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         snprintf(s->last_event, sizeof(s->last_event), "undo/redo:%s qrev=%llu",
                  mzt_json_str(mzt_json_get(msg, "undo_status"), "ok"),
                  (unsigned long long)s->queue_revision);
+        break;
+    case REQ_WORKFLOW:
         break;
     case REQ_ACTION:
         if (mzt_json_get(msg, "status") != NULL) {
@@ -6429,6 +6489,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         (void)mzt_ipc_radio_profiles_list(c);
         break;
     case REQ_RADIO_PROFILES_LIST:
+        mzt_json_free(s->workflows[MZT_WORKFLOW_RADIO_PROFILE].data);
+        s->workflows[MZT_WORKFLOW_RADIO_PROFILE].data = mzt_json_parse(raw_line, raw_len);
         s->radio_can_undo = mzt_json_bool(mzt_json_get(msg, "can_undo"), s->radio_can_undo);
         s->radio_can_redo = mzt_json_bool(mzt_json_get(msg, "can_redo"), s->radio_can_redo);
         apply_radio_status_reply(c, msg);
@@ -6691,6 +6753,7 @@ void mzt_ipc_destroy(mzt_ipc *c) {
     }
     free(c->st.queue_items);
     free(c->st.diff_entries);
+    for (size_t i = 0; i < MZT_WORKFLOW_COUNT; ++i) mzt_json_free(c->st.workflows[i].data);
     free(c->st.radio_tuner_chips);
     free(c->st.legacy_settings_json);
     free(c->st.lib_artists);
@@ -6807,6 +6870,13 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
         return false;
     }
     c->fd = fd;
+    for (size_t i = 0; i < MZT_WORKFLOW_COUNT; ++i) {
+        mzt_json_free(c->st.workflows[i].data);
+        c->st.workflows[i] = (mzt_workflow_reply){.serial = c->st.workflows[i].serial + 1U};
+    }
+    c->st.portable_annotations = false;
+    c->st.scan_power[0] = 0;
+    c->st.scan_show_placeholders = false;
     c->st.connection_generation++;
     c->st.hello_done = false;
     c->st.protocol_version = 0;
@@ -6932,6 +7002,7 @@ void mzt_ipc_load_demo_fixture(mzt_ipc *c) {
     s->protocol_version = 2;
     copy_str(s->socket_path, sizeof(s->socket_path), "demo://fixture");
     copy_str(s->store_generation, sizeof(s->store_generation), "demo-gen-01a");
+    s->portable_annotations = true;
     copy_str(s->access_tier, sizeof(s->access_tier), "admin");
     s->hello_done = true;
     s->subscribed = true;
@@ -7826,6 +7897,106 @@ static bool send_dynamic_action(mzt_ipc *c, const char *cmd, const char *args_js
     return send_dynamic_action_full(c, cmd, args_json, kind, 0, NULL, NULL);
 }
 
+bool mzt_ipc_workflow_request(mzt_ipc *c, mzt_workflow slot, const char *command, const char *args) {
+    if (c == NULL || slot >= MZT_WORKFLOW_COUNT || command == NULL || args == NULL) return false;
+    mzt_workflow_reply *reply = &c->st.workflows[slot];
+    ++reply->serial;
+    reply->pending = false;
+    if (c->st.conn == MZT_CONN_DEMO) return true;
+    if (c->st.conn != MZT_CONN_CONNECTED) return false;
+    mzt_jbuf jb = {0};
+    jbuf_append_raw(&jb, "{\"command\":");
+    jbuf_append_quoted(&jb, command);
+    jbuf_append_raw(&jb, ",\"client_id\":");
+    jbuf_append_quoted(&jb, c->client_id);
+    jbuf_append_raw(&jb, ",\"actor_id\":");
+    jbuf_append_quoted(&jb, c->actor_id);
+    jbuf_append_raw(&jb, ",\"command_id\":");
+    jbuf_append_i64(&jb, (int64_t)next_command_id(c));
+    jbuf_append_raw(&jb, ",\"args\":");
+    jbuf_append_raw(&jb, args);
+    jbuf_append_raw(&jb, "}");
+    reply->pending = !jb.failed && send_json_line_full(c, jb.data, REQ_WORKFLOW, (int)slot, 0,
+                                                       (int64_t)reply->serial, NULL, NULL);
+    if (strcmp(command, "library-mpd") == 0 && jb.data != NULL) ipc_secure_zero(jb.data, jb.cap);
+    jbuf_free(&jb);
+    return reply->pending;
+}
+
+bool mzt_ipc_mpd_source(mzt_ipc *c, const char *action, const char *host, int port,
+                         const char *directory, const char *password) {
+    mzt_jbuf args = {0};
+    jbuf_append_raw(&args, "{\"action\":");
+    jbuf_append_quoted(&args, action);
+    jbuf_append_raw(&args, ",\"host\":");
+    jbuf_append_quoted(&args, host);
+    jbuf_append_raw(&args, ",\"port\":");
+    jbuf_append_i64(&args, port);
+    jbuf_append_raw(&args, ",\"music_directory\":");
+    jbuf_append_quoted(&args, directory);
+    if (password != NULL) {
+        jbuf_append_raw(&args, ",\"password\":");
+        jbuf_append_quoted(&args, password);
+    }
+    jbuf_append_raw(&args, "}");
+    const bool ok = !args.failed && mzt_ipc_workflow_request(c, MZT_WORKFLOW_MPD, "library-mpd", args.data);
+    if (args.data != NULL) ipc_secure_zero(args.data, args.cap);
+    jbuf_free(&args);
+    return ok;
+}
+
+bool mzt_ipc_resolve_personal(mzt_ipc *c, const char *recording, const char *kind,
+                               const mzt_json *heads, const mzt_json *value) {
+    if (mzt_json_len(heads) == 0U) return false;
+    mzt_jbuf args = {0};
+    jbuf_append_raw(&args, "{\"recording\":");
+    jbuf_append_quoted(&args, recording);
+    jbuf_append_raw(&args, ",\"kind\":");
+    jbuf_append_quoted(&args, kind);
+    jbuf_append_raw(&args, ",\"expected_heads\":[");
+    for (size_t i = 0; i < mzt_json_len(heads); ++i) {
+        if (i > 0U) jbuf_append_raw(&args, ",");
+        jbuf_append_quoted(&args, mzt_json_str(mzt_json_at(heads, i), ""));
+    }
+    jbuf_append_raw(&args, "],\"value\":");
+    if (value != NULL && value->type == MZT_JSON_NUMBER) jbuf_append_i64(&args, mzt_json_i64(value, -1));
+    else if (value != NULL && value->type == MZT_JSON_STRING) jbuf_append_quoted(&args, mzt_json_str(value, ""));
+    else jbuf_append_raw(&args, "null");
+    jbuf_append_raw(&args, "}");
+    const bool ok = !args.failed && mzt_ipc_workflow_request(c, MZT_WORKFLOW_ACTION, "personal-annotation-resolve", args.data);
+    jbuf_free(&args);
+    return ok;
+}
+
+bool mzt_ipc_snapshot_merge(mzt_ipc *c, const char *key) {
+    if (key == NULL || !key[0]) return false;
+    mzt_jbuf args = {0};
+    jbuf_append_raw(&args, "{\"key\":");
+    jbuf_append_quoted(&args, key);
+    jbuf_append_raw(&args, "}");
+    const bool ok = !args.failed && mzt_ipc_workflow_request(c, MZT_WORKFLOW_ACTION, "queue-snapshot-merge", args.data);
+    jbuf_free(&args);
+    return ok;
+}
+
+bool mzt_ipc_queue_ephemeral(mzt_ipc *c, const char *path, const char *connection, bool next) {
+    if (c == NULL || path == NULL || !path[0]) return false;
+    mzt_jbuf args = {0};
+    const bool extension = strncmp(path, "muzaiten-ext:", 13U) == 0;
+    jbuf_append_raw(&args, extension ? "{\"ephemeral\":true,\"tracks\":[{\"path\":"
+                                    : "{\"ephemeral\":true,\"paths\":[");
+    jbuf_append_quoted(&args, path);
+    if (extension && connection != NULL && connection[0]) {
+        jbuf_append_raw(&args, ",\"extension_connection_id\":");
+        jbuf_append_quoted(&args, connection);
+    }
+    jbuf_append_raw(&args, extension ? "}]}" : "]}");
+    const bool ok = !args.failed && send_dynamic_action(c, next ? "queue-play-next" : "queue-append",
+                                                         args.data, REQ_UNDO_REDO);
+    jbuf_free(&args);
+    return ok;
+}
+
 static bool send_simple_action(mzt_ipc *c, const char *cmd, const char *args_json, req_kind kind) {
     if (c == NULL) return false;
     uint64_t cid = next_command_id(c);
@@ -8331,9 +8502,46 @@ bool mzt_ipc_fetch_queue_playlist_diff(mzt_ipc *c, bool include_ephemeral) {
     c->st.diff_include_ephemeral = include_ephemeral;
     c->st.state_version++;
     char line[128];
-    snprintf(line, sizeof(line), "{\"command\":\"queue-playlist-diff\",\"args\":{\"include_ephemeral\":%s}}",
+    snprintf(line, sizeof(line), "{\"command\":\"queue-playlist-diff\",\"args\":{\"include_ephemeral\":%s,\"remote_options\":true}}",
              include_ephemeral ? "true" : "false");
     return send_json_line_full(c, line, REQ_QUEUE_DIFF, 0, 0, ++c->queue_diff_serial, NULL, NULL);
+}
+
+bool mzt_ipc_queue_diff_toggle(mzt_ipc *c, size_t row) {
+    if (c == NULL || c->st.diff_loading || row >= c->st.diff_entry_count || !c->st.diff_entries[row].selectable) return false;
+    mzt_diff_entry *entry = &c->st.diff_entries[row];
+    entry->selected = !entry->selected;
+    if (entry->selected) ++c->st.diff_selected_count;
+    else --c->st.diff_selected_count;
+    ++c->st.state_version;
+    return true;
+}
+
+bool mzt_ipc_queue_diff_edit(mzt_ipc *c, const char *action, const char *token, const char *name) {
+    if (c == NULL || action == NULL || token == NULL || !token[0] || strcmp(token, c->st.diff_token) != 0) return false;
+    if (c->st.conn == MZT_CONN_DEMO) return true;
+    mzt_jbuf args = {0};
+    jbuf_append_raw(&args, "{\"action\":");
+    jbuf_append_quoted(&args, action);
+    jbuf_append_raw(&args, ",\"diff_token\":");
+    jbuf_append_quoted(&args, token);
+    jbuf_append_raw(&args, c->st.diff_include_ephemeral ? ",\"include_ephemeral\":true" : ",\"include_ephemeral\":false");
+    if (name != NULL) {
+        jbuf_append_raw(&args, ",\"name\":");
+        jbuf_append_quoted(&args, name);
+    }
+    jbuf_append_raw(&args, ",\"hunk_ids\":[");
+    size_t count = 0U;
+    for (size_t i = 0U; i < c->st.diff_entry_count; ++i) {
+        const mzt_diff_entry *entry = &c->st.diff_entries[i];
+        if (!entry->selectable || (c->st.diff_selected_count && !entry->selected)) continue;
+        if (count++ > 0U) jbuf_append_raw(&args, ",");
+        jbuf_append_i64(&args, entry->hunk_id);
+    }
+    jbuf_append_raw(&args, "]}");
+    const bool ok = !args.failed && send_dynamic_action(c, "queue-playlist-edit-diff", args.data, REQ_QUEUE_SYNC);
+    jbuf_free(&args);
+    return ok;
 }
 
 bool mzt_ipc_queue_playlist_sync(mzt_ipc *c, const char *direction) {
@@ -11013,7 +11221,7 @@ bool mzt_ipc_history_scrobble_selected(mzt_ipc *c, const int64_t *ids, size_t co
     return ok;
 }
 
-bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const mzt_history_row *row) {
+bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const mzt_history_row *row, bool include_imported) {
     if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || row == NULL ||
         row->id <= 0 || row->track.path[0] == '\0') return false;
     mzt_jbuf jb = {0};
@@ -11021,7 +11229,7 @@ bool mzt_ipc_history_forget_behavior(mzt_ipc *c, const mzt_history_row *row) {
     jbuf_append_i64(&jb, row->id);
     jbuf_append_raw(&jb, ",\"path\":");
     jbuf_append_quoted(&jb, row->track.path);
-    jbuf_append_raw(&jb, "}}");
+    jbuf_append_raw(&jb, include_imported ? ",\"include_imported\":true}}" : "}}");
     bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_HISTORY_MUTATE, 0, 0, 0, NULL,
                                                 "Forgot listening behavior for track.");
     jbuf_free(&jb);
@@ -12786,6 +12994,25 @@ bool mzt_ipc_playback_resume_status(mzt_ipc *c) {
     }
     if (c->st.conn != MZT_CONN_CONNECTED) return false;
     return send_json_line(c, "{\"command\":\"playback-resume-status\",\"args\":{}}", REQ_PLAYBACK_RESUME_STATUS, 0, 0);
+}
+
+bool mzt_ipc_playback_resume_set_queue_limits(mzt_ipc *c, bool save_position, bool restore_state,
+                                             const bool unlimited[2], const int limits[2]) {
+    if (c == NULL) return false;
+    if (c->st.conn == MZT_CONN_DEMO) {
+        for (int i = 0; i < 2; ++i) {
+            c->st.playback_resume.queue_unlimited[i] = unlimited[i];
+            c->st.playback_resume.queue_limits[i] = limits[i];
+        }
+        return mzt_ipc_playback_resume_set_settings(c, save_position, restore_state);
+    }
+    char args[288];
+    snprintf(args, sizeof(args),
+             "{\"action\":\"settings\",\"save_position\":%s,\"restore_state\":%s,\"saved_queue_unlimited\":%s,"
+             "\"radio_saved_queue_unlimited\":%s,\"saved_queue_limit\":%d,\"radio_saved_queue_limit\":%d}",
+             save_position ? "true" : "false", restore_state ? "true" : "false",
+             unlimited[0] ? "true" : "false", unlimited[1] ? "true" : "false", limits[0], limits[1]);
+    return send_dynamic_action(c, "playback-resume-apply", args, REQ_PLAYBACK_RESUME_APPLY);
 }
 
 bool mzt_ipc_playback_resume_set_settings(mzt_ipc *c, bool save_position, bool restore_state) {

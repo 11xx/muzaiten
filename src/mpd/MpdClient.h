@@ -24,6 +24,7 @@ public:
     void setCancelFlag(const std::atomic_bool *cancel) { m_cancelFlag = cancel; }
 
     bool connectToServer(const QString &host, quint16 port, int timeoutMs, QString *error);
+    bool authenticate(const QString &password, int timeoutMs, QString *error);
     QVector<MpdTrack> listAllInfo(QString *error);
     bool streamListAllInfo(const std::function<bool(MpdTrack)> &receive, QString *error);
     QStringList sentCommands() const;

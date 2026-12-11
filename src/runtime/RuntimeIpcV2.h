@@ -210,6 +210,9 @@ private:
     QJsonObject handleLibraryRootsRemove(const QJsonObject &args);
     QJsonObject handleLibraryLinkRootsList();
     QJsonObject handleLibraryLinkRootsApply(const QJsonObject &args);
+    QJsonObject handleMpdSource(const QJsonObject &args);
+    QJsonObject handleRemoveMissing();
+    QJsonObject handleLibraryScanConfig(const QJsonObject &args);
     QJsonObject handleLibraryScanStart(const QJsonObject &args);
     QJsonObject handleLibraryScanStatus();
     QJsonObject handleLibraryScanCancel();
@@ -229,7 +232,9 @@ private:
     QJsonObject handleQueueSetAutoplay(const QJsonObject &args);
     QJsonObject handleQueueSetLiveMirror(const QJsonObject &args);
     QJsonObject handleQueueLoadMore();
-    QJsonObject handleQueuePlaylistDiff(const QJsonObject &args);
+    QJsonObject handleQueuePlaylistDiff(const QJsonObject &args, const QString &actor = {}, bool edit = false);
+    QJsonArray queueRemoteDestinations(const QVector<Track> &tracks) const;
+    QJsonObject handleQueuePlaylistRemote(const QJsonObject &args);
     QJsonObject handleQueuePlaylistSync(const QJsonObject &args, const QString &effectiveActor);
     QJsonObject handleStopAfterStatus();
     QJsonObject handleStopAfterSet(const QJsonObject &args);
@@ -289,6 +294,7 @@ private:
     QJsonObject handleHistoryForgetBehavior(const QJsonObject &args);
     QJsonObject handleScrobblersStatus();
     QJsonObject handleScrobblersSetOffline(const QJsonObject &args);
+    QJsonObject handleScrobblerCredentialAction(const QJsonObject &args);
     QJsonObject handleScrobblerRetryPending(const QJsonObject &args);
     QJsonObject handleScrobblerClearBacklog(const QJsonObject &args);
     QJsonObject handleScrobblerSetEnabled(const QJsonObject &args);
@@ -301,6 +307,10 @@ private:
     QJsonObject handleScrobblerBackfillCancel();
     QJsonObject handleScrobblerBackfillReset(const QJsonObject &args);
 
+    QJsonObject handleRatingTagsSync(const QJsonObject &args);
+    QJsonObject handleRatingReview(const QJsonObject &args, bool resolve);
+    QJsonObject handlePersonalAnnotation(const QJsonObject &args, bool resolve, bool clearRating = false);
+    QJsonObject handleDuplicateCopies(const QJsonObject &args, bool edit);
     QJsonObject handleRateAlbum(const QJsonObject &args);
     QJsonObject handleTrackFlagsGet(const QJsonObject &args);
     QJsonObject handleTrackFlagsSet(const QJsonObject &args);
@@ -315,6 +325,9 @@ private:
     QJsonObject handleExtensionAccountsList(const QJsonObject &args);
     QJsonObject handleExtensionAccountSwitch(const QJsonObject &args);
 
+    QJsonObject handleExtensionManagementOptions(const QJsonObject &args);
+    QJsonObject handleExtensionCapabilityGrant(const QJsonObject &args);
+    QJsonObject handleExtensionCredentialsCopy(const QJsonObject &args);
     QJsonObject handleExtensionSignInBegin(const QJsonObject &args);
     QJsonObject handleExtensionSignInView(const QJsonObject &args);
     QJsonObject handleExtensionSignInAnswer(const QJsonObject &args);
@@ -333,6 +346,8 @@ private:
     QJsonObject handleRadioToggle(const QJsonObject &args);
     QJsonObject handleRadioRefresh(const QJsonObject &args);
     QJsonObject handleRadioConfigSet(const QJsonObject &args);
+    QJsonObject handleRadioProfileEdit(const QJsonObject &args);
+    QJsonObject handleRadioProfileExchange(const QJsonObject &args);
     QJsonObject handleRadioProfilesList();
     QJsonObject handleRadioProfileSelect(const QJsonObject &args);
     QJsonObject handleRadioProfileUndo();
@@ -344,6 +359,11 @@ private:
     QJsonObject handleGenreCurationStatus();
     QJsonObject handleGenreCurationSet(const QJsonObject &args);
 
+    QString m_mpdNotice;
+    QString m_semanticModelNotice;
+    quint64 m_semanticStatusSerial = 0;
+    QJsonObject handleSemanticProvider(const QJsonObject &args, bool download);
+    QJsonObject handleAnalysisSemanticConfig(const QJsonObject &args);
     QJsonObject handleAnalysisStatus();
     QJsonObject handleAnalysisStart(const QJsonObject &args);
     QJsonObject handleAnalysisCancel();
@@ -427,6 +447,7 @@ private:
 
     // Scrobbler runtime error/test tracking (non-secret status strings only).
     QHash<QString, QString> m_scrobbleLastErrors;
+    QHash<QString, QString> m_scrobbleHealth;
     QHash<QString, QString> m_scrobbleLastTestStatus;
     quint64 m_nextScrobbleTestId = 1;
 

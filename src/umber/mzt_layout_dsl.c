@@ -131,20 +131,66 @@ static int parse_csv_ints(const char *s, int *out, int max_n) {
     return count;
 }
 
-static const char *ti_sep_to_tok(const char *sep) {
-    if (sep == NULL) return "dot";
-    if (strchr(sep, '|') != NULL) return "pipe";
-    if (strchr(sep, '-') != NULL) return "dash";
-    if (strcmp(sep, "  ") == 0 || strcmp(sep, " ") == 0 || sep[0] == '\0') return "space";
-    return "dot";
+static const char *const ti_meta_keys[MZT_TI_META_COUNT] = {
+    "format", "duration", "size", "bitrate", "sampleRate", "bitDepth", "channels", "codec",
+};
+
+static void ti_read_meta_order(const char *list, int order[MZT_TI_META_COUNT]) {
+    int incoming[MZT_TI_META_COUNT];
+    unsigned seen = 0U;
+    for (int i = 0; i < MZT_TI_META_COUNT; ++i) {
+        const char *comma = strchr(list, ',');
+        if ((comma == NULL) != (i == MZT_TI_META_COUNT - 1)) return;
+        const size_t length = comma != NULL ? (size_t)(comma - list) : strlen(list);
+        int key = 0;
+        while (key < MZT_TI_META_COUNT &&
+               (strlen(ti_meta_keys[key]) != length || strncmp(list, ti_meta_keys[key], length) != 0)) ++key;
+        if (key == MZT_TI_META_COUNT || (seen & (1U << (unsigned)key))) return;
+        incoming[i] = key;
+        seen |= 1U << (unsigned)key;
+        list = comma != NULL ? comma + 1 : list + length;
+    }
+    memcpy(order, incoming, sizeof(incoming));
 }
 
-static const char *ti_sep_from_tok(const char *tok) {
-    if (tok == NULL) return " · ";
-    if (strcasecmp(tok, "pipe") == 0) return " | ";
-    if (strcasecmp(tok, "dash") == 0) return " - ";
-    if (strcasecmp(tok, "space") == 0) return "  ";
-    return " · ";
+static void ti_sep_to_tok(const char *sep, char *encoded) {
+    static const char hex[] = "0123456789abcdef";
+    memcpy(encoded, "hex:", 4U);
+    size_t out = 4U;
+    for (size_t i = 0U; sep[i]; ++i) {
+        const unsigned char byte = (unsigned char)sep[i];
+        encoded[out++] = hex[byte >> 4U];
+        encoded[out++] = hex[byte & 0x0fU];
+    }
+    encoded[out] = '\0';
+}
+
+static int ti_hex_value(char digit) {
+    if (digit >= '0' && digit <= '9') return digit - '0';
+    if (digit >= 'a' && digit <= 'f') return digit - 'a' + 10;
+    return -1;
+}
+
+static void ti_sep_from_tok(char *separator, size_t cap, const char *tok) {
+    if (strncmp(tok, "hex:", 4U) == 0) {
+        tok += 4;
+        const size_t len = strlen(tok);
+        if (len % 2U || len / 2U >= cap) return;
+        for (size_t i = 0; i < len; i += 2U) {
+            const int hi = ti_hex_value(tok[i]);
+            const int lo = ti_hex_value(tok[i + 1U]);
+            if (hi < 0 || lo < 0 || (hi == 0 && lo == 0)) return;
+        }
+        for (size_t i = 0; i < len; i += 2U)
+            separator[i / 2U] = (char)(ti_hex_value(tok[i]) * 16 + ti_hex_value(tok[i + 1U]));
+        separator[len / 2U] = '\0';
+    } else {
+        const char *legacy = " · ";
+        if (strcasecmp(tok, "pipe") == 0) legacy = " | ";
+        else if (strcasecmp(tok, "dash") == 0) legacy = " - ";
+        else if (strcasecmp(tok, "space") == 0) legacy = "  ";
+        (void)snprintf(separator, cap, "%s", legacy);
+    }
 }
 
 static int clamp_i(int v, int lo, int hi) {
@@ -853,13 +899,15 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                                 strcasecmp(eq + 1, "bottom") == 0) {
                                 ccopy(out.ti_vert_align, sizeof(out.ti_vert_align), eq + 1);
                             }
+                        } else if (strcmp(toks[t], "ti-line-mode") == 0) {
+                            out.ti_line_justify = strcmp(eq + 1, "justify") == 0;
                         } else if (strcmp(toks[t], "ti-line-spacing") == 0) {
                             int sp = 2;
                             if (parse_int_tok(eq + 1, &sp)) out.ti_line_spacing = clamp_i(sp, 0, 12);
                         } else if (strcmp(toks[t], "ti-overflow") == 0) {
                             out.ti_overflow_scroll = (strcasecmp(eq + 1, "scroll") == 0);
                         } else if (strcmp(toks[t], "ti-sep") == 0) {
-                            ccopy(out.ti_separator, sizeof(out.ti_separator), ti_sep_from_tok(eq + 1));
+                            ti_sep_from_tok(out.ti_separator, sizeof(out.ti_separator), eq + 1);
                         } else if (strcmp(toks[t], "ti-item-spacing") == 0) {
                             int isp = 1;
                             if (parse_int_tok(eq + 1, &isp)) out.ti_item_spacing = clamp_i(isp, 0, 12);
@@ -891,16 +939,18 @@ bool mzt_layout_dsl_parse(mzt_layout_config *cfg, const char *src, size_t len,
                             if (parse_csv_ints(eq + 1, vals, 6) == 6) {
                                 for (int fi = 0; fi < 6; ++fi) out.ti_field_size[fi] = clamp_i(vals[fi], -4, 6);
                             }
+                        } else if (strcmp(toks[t], "ti-meta-order") == 0) {
+                            ti_read_meta_order(eq + 1, out.ti_meta_order);
                         } else if (strcmp(toks[t], "ti-meta-visible") == 0) {
-                            int vals[4];
-                            if (parse_csv_ints(eq + 1, vals, 4) == 4) {
-                                for (int mi = 0; mi < 4; ++mi) out.ti_meta_visible[mi] = (vals[mi] != 0);
-                            }
+                            int vals[MZT_TI_META_COUNT];
+                            const int count = parse_csv_ints(eq + 1, vals, MZT_TI_META_COUNT);
+                            if (count == 4 || count == MZT_TI_META_COUNT)
+                                for (int mi = 0; mi < count; ++mi) out.ti_meta_visible[mi] = (vals[mi] != 0);
                         } else if (strcmp(toks[t], "ti-meta-when") == 0) {
-                            int vals[4];
-                            if (parse_csv_ints(eq + 1, vals, 4) == 4) {
-                                for (int mi = 0; mi < 4; ++mi) out.ti_meta_when[mi] = clamp_i(vals[mi], 0, 2);
-                            }
+                            int vals[MZT_TI_META_COUNT];
+                            const int count = parse_csv_ints(eq + 1, vals, MZT_TI_META_COUNT);
+                            if (count == 4 || count == MZT_TI_META_COUNT)
+                                for (int mi = 0; mi < count; ++mi) out.ti_meta_when[mi] = clamp_i(vals[mi], 0, 2);
                         }
                     }
                     this_ctx = CTX_PANEL_OTHER;
@@ -1167,7 +1217,9 @@ static size_t layout_format(const mzt_layout_config *cfg, char *out, size_t cap,
             db_printf(&b, "            columns\n");
             format_columns(&b, &cfg->track_cols, "              ", builtin_base,
                            true, cfg->tracks_art_mode);
-            db_printf(&b, "        panel right-sidebar show-track-info=%s show-queue=%s show-art=%s visible=%s queue-row-height=%d split=%d,%d,%d ti-align=%s ti-vert=%s ti-line-spacing=%d ti-overflow=%s ti-sep=%s ti-item-spacing=%d ti-order=%d,%d,%d,%d,%d,%d ti-visible=%d,%d,%d,%d,%d,%d ti-opacity=%d,%d,%d,%d,%d,%d ti-size=%d,%d,%d,%d,%d,%d ti-meta-visible=%d,%d,%d,%d ti-meta-when=%d,%d,%d,%d\n",
+            char separator_token[sizeof(cfg->ti_separator) * 2U + 5U];
+            ti_sep_to_tok(cfg->ti_separator, separator_token);
+            db_printf(&b, "        panel right-sidebar show-track-info=%s show-queue=%s show-art=%s visible=%s queue-row-height=%d split=%d,%d,%d ti-align=%s ti-vert=%s ti-line-spacing=%d ti-line-mode=%s ti-overflow=%s ti-sep=%s ti-item-spacing=%d ti-order=%d,%d,%d,%d,%d,%d ti-visible=%d,%d,%d,%d,%d,%d ti-opacity=%d,%d,%d,%d,%d,%d ti-size=%d,%d,%d,%d,%d,%d ti-meta-visible=%d,%d,%d,%d,%d,%d,%d,%d ti-meta-when=%d,%d,%d,%d,%d,%d,%d,%d ti-meta-order=",
                       yesno(cfg->show_right_track_info),
                       yesno(cfg->show_right_queue),
                       yesno(cfg->show_right_album_art),
@@ -1179,8 +1231,9 @@ static size_t layout_format(const mzt_layout_config *cfg, char *out, size_t cap,
                       cfg->ti_align[0] ? cfg->ti_align : "left",
                       cfg->ti_vert_align[0] ? cfg->ti_vert_align : "top",
                       cfg->ti_line_spacing,
+                      cfg->ti_line_justify ? "justify" : "fixed",
                       cfg->ti_overflow_scroll ? "scroll" : "truncate",
-                      ti_sep_to_tok(cfg->ti_separator),
+                      separator_token,
                       cfg->ti_item_spacing,
                       cfg->ti_field_order[0], cfg->ti_field_order[1], cfg->ti_field_order[2],
                       cfg->ti_field_order[3], cfg->ti_field_order[4], cfg->ti_field_order[5],
@@ -1193,7 +1246,16 @@ static size_t layout_format(const mzt_layout_config *cfg, char *out, size_t cap,
                       cfg->ti_field_size[3], cfg->ti_field_size[4], cfg->ti_field_size[5],
                       cfg->ti_meta_visible[0] ? 1 : 0, cfg->ti_meta_visible[1] ? 1 : 0,
                       cfg->ti_meta_visible[2] ? 1 : 0, cfg->ti_meta_visible[3] ? 1 : 0,
-                      cfg->ti_meta_when[0], cfg->ti_meta_when[1], cfg->ti_meta_when[2], cfg->ti_meta_when[3]);
+                      cfg->ti_meta_visible[4] ? 1 : 0, cfg->ti_meta_visible[5] ? 1 : 0,
+                      cfg->ti_meta_visible[6] ? 1 : 0, cfg->ti_meta_visible[7] ? 1 : 0,
+                      cfg->ti_meta_when[0], cfg->ti_meta_when[1], cfg->ti_meta_when[2], cfg->ti_meta_when[3],
+                      cfg->ti_meta_when[4], cfg->ti_meta_when[5], cfg->ti_meta_when[6], cfg->ti_meta_when[7]);
+            for (int pos = 0; pos < MZT_TI_META_COUNT; ++pos) {
+                const int key = cfg->ti_meta_order[pos];
+                db_printf(&b, "%s%s", pos == 0 ? "" : ",",
+                          ti_meta_keys[key >= 0 && key < MZT_TI_META_COUNT ? key : pos]);
+            }
+            db_printf(&b, "\n");
         } else if (tv == MZT_VIEW_PLAYLISTS) {
             db_printf(&b, "    tab playlists icon=%s visible=%s split=%d,%d list-row-height=%d row-height=%d\n",
                       icon, vis,

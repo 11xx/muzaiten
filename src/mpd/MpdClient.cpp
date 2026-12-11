@@ -138,6 +138,25 @@ bool MpdClient::connectToServer(const QString &host, quint16 port, int timeoutMs
     return true;
 }
 
+bool MpdClient::authenticate(const QString &password, int timeoutMs, QString *error)
+{
+    if (password.isEmpty()) return true;
+    const auto fail = [error] {
+        if (error) *error = QStringLiteral("MPD authentication failed");
+        return false;
+    };
+    if (password.contains(QLatin1Char('\r')) || password.contains(QLatin1Char('\n')) || password.contains(QChar::Null)) {
+        return fail();
+    }
+    auto escaped = password.toUtf8();
+    escaped.replace("\\", "\\\\").replace("\"", "\\\"");
+    const auto request = "password \"" + escaped + "\"\n";
+    m_sentCommands.push_back(QStringLiteral("password"));
+    if (m_socket->write(request) != request.size() || !m_socket->waitForBytesWritten(timeoutMs)) return fail();
+    const auto response = readLine(timeoutMs, nullptr);
+    return response && *response == "OK" ? true : fail();
+}
+
 QVector<MpdTrack> MpdClient::listAllInfo(QString *error)
 {
     QVector<MpdTrack> tracks;

@@ -52,6 +52,12 @@ enum {
 #define MZT_SPLIT_PL_MIN_TABLE      360.0f
 #define MZT_SPLIT_PL_MIN_TOTAL      600.0f
 
+typedef enum mzt_track_info_metadata {
+    MZT_TI_FORMAT, MZT_TI_DURATION, MZT_TI_SIZE, MZT_TI_BITRATE,
+    MZT_TI_SAMPLE_RATE, MZT_TI_BIT_DEPTH, MZT_TI_CHANNELS, MZT_TI_CODEC,
+    MZT_TI_META_COUNT,
+} mzt_track_info_metadata;
+
 typedef struct mzt_layout_config {
     int version;
     mzt_preset preset;
@@ -134,16 +140,18 @@ typedef struct mzt_layout_config {
     /* RightSidebar TrackInfoPanel configuration */
     char ti_align[16];              /* left|center|right, default left */
     char ti_vert_align[16];         /* top|center|bottom, default top */
+    bool ti_line_justify;
     int ti_line_spacing;            /* 0..12, default 2 */
     bool ti_overflow_scroll;        /* false=truncate, true=scroll */
-    char ti_separator[16];          /* default " · " */
+    char ti_separator[128];          /* default " · " */
     int ti_item_spacing;            /* 0..12, default 1 */
     int ti_field_order[6];          /* 0=Title, 1=Artist, 2=Album, 3=Year, 4=Format, 5=File */
     bool ti_field_visible[6];
     int ti_field_opacity[6];        /* 10..100 */
     int ti_field_size[6];           /* -4..6 */
-    bool ti_meta_visible[4];        /* 0=Format, 1=Duration, 2=File size, 3=Bitrate */
-    int ti_meta_when[4];            /* 0=Always, 1=If available, 2=Never */
+    int ti_meta_order[MZT_TI_META_COUNT];
+    bool ti_meta_visible[MZT_TI_META_COUNT];
+    int ti_meta_when[MZT_TI_META_COUNT];            /* 0=Always, 1=If available, 2=Never */
 
     /* Responsive column table definitions per track-table view */
     mzt_col_table track_cols;

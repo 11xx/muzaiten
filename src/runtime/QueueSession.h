@@ -104,9 +104,12 @@ public:
     void setServiceRoutingProvider(std::function<std::shared_ptr<const ServiceRoutingTable>()> routing)
     { m_serviceRouting = std::move(routing); }
     void serviceRoutingChanged();
+    int mergeSnapshot(const QJsonObject &snapshot, const QString &actorId);
+    QStringList enqueueEphemeral(QVector<Track> tracks, bool playNext, const QString &actorId);
     void restoreSnapshot(const QJsonObject &snapshot, const QString &snapshotKey, int playIndex);
     int removeSnapshots(const QStringList &keys);
-    void applySavedQueueLimits(bool regularUnlimited, bool radioUnlimited);
+    void applySavedQueueLimits(bool regularUnlimited, bool radioUnlimited,
+                               int regularLimit = 15, int radioLimit = 15);
     void saveCurrentQueueAs(const QString &name);
 signals:
     void failed(const QString &error);
@@ -120,6 +123,8 @@ private:
     void refreshCoreSnapshots();
     bool submitCore(muzaiten::domain::CoreCommand command, bool current = false);
     void saveCoreQueueState();
+    void restoreEphemeralIds(const QJsonArray &ids);
+    void saveCoreEphemeralIds();
     void prepareQueueForTrackAddition(const QVector<Track> &tracks);
     void prepareQueueForLibraryInjection(const Track &track);
     QByteArray currentQueueStructureFingerprint() const;
@@ -163,6 +168,8 @@ private:
     Async::Revision m_playlistRevision = 1;
     QVector<Track> m_basePlaylistTracks;
     QSet<QString> m_ephemeralOccurrenceIds;
+    QSet<QString> m_explicitEphemeralIds;
+    QString m_savedEphemeralJson;
     QStringList m_pendingEphemeralPaths;
     QVector<PlaylistRevision> m_playlistRevisions;
     QHash<qint64, ExtensionSuppliedDisplay> m_legacyExtensionSuppliedDisplay;

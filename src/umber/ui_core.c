@@ -44,7 +44,7 @@ static const mzt_menu_entry MENU_LIBRARY_ITEMS[] = {
     {"Source directories...", NULL, false, false, false, MZT_ACT_LIB_SOURCE_DIRS},
     {"Link library roots...", NULL, false, false, false, MZT_ACT_LIB_LINK_ROOTS},
     {"Genre curation...", NULL, false, false, false, MZT_ACT_LIB_GENRE_CURATION},
-    {"Audio analysis...", NULL, false, false, false, MZT_ACT_LIB_AUDIO_ANALYSIS},
+    {"Audio analysis", NULL, false, false, true, MZT_ACT_LIB_AUDIO_ANALYSIS},
     {"Semantic search...", "Ctrl+Shift+F", false, false, false, MZT_ACT_LIB_SEMANTIC_SEARCH},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Checkpoint restore & recovery...", NULL, false, false, false, MZT_ACT_LIB_CHECKPOINTS},
@@ -52,7 +52,10 @@ static const mzt_menu_entry MENU_LIBRARY_ITEMS[] = {
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Show guessed metadata while scanning", NULL, false, true, false, MZT_ACT_LIB_GUESSED_META},
     {"Open library directory...", "Ctrl+O", false, false, false, MZT_ACT_LIB_OPEN_DIR},
-    {"Rating tags", NULL, false, false, false, MZT_ACT_LIB_RATING_TAGS},
+    {"Rating tags", NULL, false, false, true, MZT_ACT_LIB_RATING_TAGS},
+    {"Scan power", NULL, false, false, true, MZT_ACT_LIB_SCAN_POWER},
+    {"Remove missing tracks...", NULL, false, false, false, MZT_ACT_LIB_REMOVE_MISSING},
+    {"MPD source...", NULL, false, false, false, MZT_ACT_LIB_MPD},
 };
 
 static const mzt_menu_entry MENU_VIEW_ITEMS[] = {
@@ -2441,7 +2444,7 @@ mzt_ui *mzt_ui_create(umber *measure_core) {
     ui->ctx_menu.hover_idx = -1;
     ui->last_nonzero_volume = 76.0;
     ui->sidebar_tab = MZT_SIDEBAR_ARTISTS;
-    ui->menu_show_guessed_meta = true;
+    ui->menu_show_guessed_meta = false;
     snprintf(ui->files_current_path, sizeof(ui->files_current_path), "Library/music");
     cat_copy(ui->files_lib_path, sizeof(ui->files_lib_path), ui->files_current_path);
     mzt_icon_bank_init(&ui->icon_bank);
@@ -4889,6 +4892,15 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         return;
     }
 
+    if (st->scan_power[0]) ui->menu_show_guessed_meta = st->scan_show_placeholders;
+    if (ui->dlg.active == MZT_DLG_MPD_CONFIG && ui->dlg.mpd_seen_rev != st->mpd_import_rev) {
+        ui->dlg.mpd_seen_rev = st->mpd_import_rev;
+        (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_MPD, "library-mpd", "{}");
+    }
+    if (ui->dlg.active == MZT_DLG_AUDIO_ANALYSIS && ui->dlg.semantic_seen_rev != st->semantic_model_rev) {
+        ui->dlg.semantic_seen_rev = st->semantic_model_rev;
+        (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_SEMANTIC_CONFIG, "analysis-semantic-config", "{}");
+    }
     if (ui->dlg.active == MZT_DLG_TASTE_PROFILE && ui->dlg.taste_radio_rev != st->radio_push_rev) {
         if (mzt_ipc_taste_profile_status(ipc)) ui->dlg.taste_radio_rev = st->radio_push_rev;
     }
@@ -7889,7 +7901,7 @@ void mzt_ui_finish_history_forget(mzt_ui *ui, mzt_ipc *ipc, bool confirm) {
         }
         if (row == NULL) {
             mzt_ui_set_notice(ui, "The selected listen is no longer loaded. Select it again.");
-        } else if (!mzt_ipc_history_forget_behavior(ipc, row)) {
+        } else if (!mzt_ipc_history_forget_behavior(ipc, row, ui->forget_include_imported)) {
             mzt_ui_set_notice_ex(ui, "Could not send the forget request.", true, false, 5000);
         }
     }
@@ -7943,6 +7955,7 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
             st->history_rows[index].track.path[0] != '\0') {
             const mzt_history_row *row = &st->history_rows[index];
             ui->forget_target_id = row->id;
+            ui->forget_include_imported = false;
             ui->forget_query_serial = st->history_query_serial;
             ui->forget_connection_generation = st->connection_generation;
             ui->forget_return_modal = ui->active_modal;
@@ -7993,6 +8006,16 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
     case MZT_HHIT_SCROB_TEST:
         if (ipc != NULL && st != NULL && hit->index >= 0 && (size_t)hit->index < st->scrobbler_count) {
             (void)mzt_ipc_scrobbler_test(ipc, st->scrobblers[hit->index].id);
+        }
+        return true;
+    case MZT_HHIT_SCROB_CREDENTIAL_ACTION:
+        if (st != NULL && hit->index >= 0 && (size_t)hit->index < st->scrobbler_count) {
+            const mzt_scrobbler_dest *dest = &st->scrobblers[hit->index];
+            char id[580], args[700];
+            if (!mzt_json_quote(dest->id, id, sizeof(id))) return true;
+            snprintf(args, sizeof(args), "{\"action\":\"%s\",\"id\":%s,\"backend\":\"%s\"}",
+                hit->aux ? "adopt" : "resume", id, st->ext_vault.unlocked ? "passphrase" : "keyring");
+            (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "scrobbler-credential-action", args);
         }
         return true;
     case MZT_HHIT_SCROB_CREDS:

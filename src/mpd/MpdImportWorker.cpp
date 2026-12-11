@@ -14,11 +14,12 @@ MpdImportWorker::MpdImportWorker(StoreFile databasePath,
                                  QString host,
                                  quint16 port,
                                  int timeoutMs,
-                                 Writer writer)
+                                 Writer writer, QString password)
     : m_databasePath(std::move(databasePath))
     , m_configPath(std::move(configPath))
     , m_musicDirectory(std::move(musicDirectory))
     , m_host(std::move(host))
+    , m_password(std::move(password))
     , m_port(port)
     , m_timeoutMs(timeoutMs)
     , m_writer(std::move(writer))
@@ -34,7 +35,8 @@ void MpdImportWorker::run()
     };
     MpdClient client;
     client.setCancelFlag(m_cancel.get());
-    if (!client.connectToServer(m_host, m_port, m_timeoutMs, &error)) {
+    if (!client.connectToServer(m_host, m_port, m_timeoutMs, &error)
+        || !client.authenticate(m_password, m_timeoutMs, &error)) {
         fail();
         return;
     }

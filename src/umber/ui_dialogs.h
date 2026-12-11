@@ -39,6 +39,14 @@ typedef enum mzt_dialog_id {
     MZT_DLG_TRACK_INFO_CFG,     /* 21. Configure Track Information */
     MZT_DLG_PLAYLIST_ADD,
     MZT_DLG_PLAYLIST_ACTION,
+    MZT_DLG_RATING_REVIEW,
+    MZT_DLG_DUPLICATE_COPIES,
+    MZT_DLG_SAVED_QUEUE_CHOOSER,
+    MZT_DLG_CONFIRM_ACTION,
+    MZT_DLG_ANNOTATION_CONFLICT,
+    MZT_DLG_MPD_CONFIG,
+    MZT_DLG_EXTENSION_WORKFLOW,
+    MZT_DLG_REMOTE_PUSH,
     MZT_DLG_COUNT
 } mzt_dialog_id;
 
@@ -111,6 +119,19 @@ typedef struct mzt_playlist_text {
     size_t caret;
     bool select_all;
 } mzt_playlist_text;
+
+typedef enum mzt_confirm_action {
+    MZT_CONFIRM_CLEAR_QUEUE,
+    MZT_CONFIRM_DELETE_PLAYLIST,
+    MZT_CONFIRM_REMOVE_MISSING,
+    MZT_CONFIRM_DELETE_SELECTION,
+} mzt_confirm_action;
+
+typedef struct mzt_confirm_playlist {
+    int64_t id;
+    char key[128];
+    bool snapshot;
+} mzt_confirm_playlist;
 
 typedef struct mzt_dialog_state {
     mzt_dialog_id active;
@@ -196,8 +217,33 @@ typedef struct mzt_dialog_state {
     bool ranking_save_pending;
     int rank_add_kind;
     bool rank_exclude_any;
+    mzt_ipc *workflow_ipc;
+    uint64_t workflow_serial;
+    int workflow_row;
+    int workflow_subrow;
+    int64_t review_before;
+    char workflow_key[128];
+    char workflow_recording[128];
+    char workflow_path[512];
+    char review_split[128];
+    mzt_confirm_action confirm_action;
+    int extension_workflow;
+    int remote_stage;
+    uint64_t remote_queue_revision;
+    bool remote_include_ephemeral;
+    int64_t confirm_id;
+    uint64_t confirm_connection;
+    char confirm_text[256];
+    mzt_confirm_playlist *confirm_items;
+    size_t confirm_count;
+    bool snapshot_delete;
+    bool radio_delete_pending;
+    bool resume_unlimited[2];
+    int resume_limits[2];
     int analysis_power;
     uint64_t analysis_seen_rev;
+    uint64_t semantic_seen_rev;
+    uint64_t mpd_seen_rev;
     int library_shuffle_percent;
     int radio_shuffle_percent;
     bool shuffle_draft_dirty;
@@ -253,12 +299,13 @@ typedef struct mzt_dialog_state {
     int ti_field_order_draft[6];
     bool ti_field_visible_draft[6];
     int ti_vert_idx; /* 0=Top, 1=Center, 2=Bottom */
-    int ti_sep_idx; /* 0=Middle dot, 1=Pipe, 2=Dash, 3=Space */
+    bool ti_line_justify;
+    int ti_meta_order[MZT_TI_META_COUNT];
     int ti_item_spacing;
     int ti_selected_field;
     int ti_selected_meta;
-    bool ti_meta_visible[4];
-    int ti_meta_when[4]; /* 0=Always, 1=If available, 2=Never */
+    bool ti_meta_visible[MZT_TI_META_COUNT];
+    int ti_meta_when[MZT_TI_META_COUNT]; /* 0=Always, 1=If available, 2=Never */
     int ti_field_opacity[6];
     int ti_field_size[6];
     int ckpt_selected_idx;
@@ -292,6 +339,15 @@ void mzt_dialogs_scrub_secret(mzt_ui *ui);
 bool mzt_dialogs_secret_is_zeroed(const mzt_ui *ui);
 
 void mzt_dialogs_open(mzt_ui *ui, mzt_dialog_id id, mzt_ipc *ipc, SDL_Window *win);
+void mzt_dialogs_confirm(mzt_ui *ui, mzt_confirm_action action, const mzt_playlist_info *playlist,
+                         mzt_ipc *ipc, SDL_Window *win);
+void mzt_dialogs_confirm_playlist_selection(mzt_ui *ui, mzt_confirm_playlist *items, size_t count,
+                                            mzt_ipc *ipc, SDL_Window *win);
+void mzt_dialogs_open_rating_review(mzt_ui *ui, const char *path, mzt_ipc *ipc, SDL_Window *win);
+void mzt_dialogs_open_remote_push(mzt_ui *ui, bool include_ephemeral, mzt_ipc *ipc, SDL_Window *win);
+void mzt_dialogs_open_extension_workflow(mzt_ui *ui, const char *id, int workflow, mzt_ipc *ipc, SDL_Window *win);
+void mzt_dialogs_open_annotation(mzt_ui *ui, const char *path, const char *connection,
+                                 mzt_ipc *ipc, SDL_Window *win);
 void mzt_dialogs_open_track_properties_ex(mzt_ui *ui, const char *path, const char *conn_id, mzt_ipc *ipc, SDL_Window *win);
 void mzt_dialogs_open_scrobble_creds(mzt_ui *ui, const mzt_scrobbler_dest *edit_dest,
                                      mzt_ipc *ipc, SDL_Window *win);

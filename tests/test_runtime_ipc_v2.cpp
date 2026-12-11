@@ -37,7 +37,11 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QScopeGuard>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QStandardPaths>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
@@ -844,6 +848,8 @@ class RuntimeIpcV2Test final : public QObject {
     Q_OBJECT
 
 private slots:
+    void secondaryWorkflowsLegacy();
+    void secondaryWorkflowsCore();
     void fullV2SurfaceEndToEnd();
     void queueAvailabilityAndPlayNext();
     void occurrenceStallAndSkipNotice();
@@ -3645,8 +3651,11 @@ for line in sys.stdin:
 
     QVERIFY2(fx.start(), "Failed to start isolated muzaiten-runtime");
 
-    // 1. Policy enforcement: diagnostic, semantic, and interactive tiers must be denied on all 9 RPCs.
+    // Extension management and credential RPCs require the administrative tier.
     const QStringList restrictedCommands{
+        QStringLiteral("extension-management-options"),
+        QStringLiteral("extension-capability-grant"),
+        QStringLiteral("extension-credentials-copy"),
         QStringLiteral("extension-signin-begin"),
         QStringLiteral("extension-signin-view"),
         QStringLiteral("extension-signin-answer"),
@@ -3817,8 +3826,15 @@ for line in sys.stdin:
     }, 10000));
     QVERIFY(admin.request(QStringLiteral("extensions-enable"), {
         {QStringLiteral("id"), extId},
-        {QStringLiteral("grants"), QJsonArray{QStringLiteral("auth.interaction")}},
     }).value(QStringLiteral("ok")).toBool());
+    const auto options = admin.request(QStringLiteral("extension-management-options"), {{QStringLiteral("id"), extId}});
+    QVERIFY(options.value(QStringLiteral("ok")).toBool());
+    QVERIFY(options.value(QStringLiteral("ungranted")).toArray().contains(QStringLiteral("auth.interaction")));
+    const auto granted = admin.request(QStringLiteral("extension-capability-grant"), {
+        {QStringLiteral("id"), extId}, {QStringLiteral("capability"), QStringLiteral("auth.interaction")},
+    });
+    QVERIFY2(granted.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(granted).toJson(QJsonDocument::Compact)));
+    QVERIFY(!granted.value(QStringLiteral("ungranted")).toArray().contains(QStringLiteral("auth.interaction")));
     QVERIFY(admin.request(QStringLiteral("extensions-connect"), {
         {QStringLiteral("id"), extId},
     }).value(QStringLiteral("ok")).toBool());
@@ -6352,6 +6368,296 @@ for line in sys.stdin:
     QVERIFY(shutdownRep.value(QStringLiteral("clean")).toBool());
     admin.close();
     subscriber.close();
+}
+
+void RuntimeIpcV2Test::secondaryWorkflowsLegacy()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY(fx.seed());
+    {
+        const auto connection = u"secondary-duplicate-fixture"_s;
+        const QScopeGuard removeConnection([&] { QSqlDatabase::removeDatabase(connection); });
+        auto db = QSqlDatabase::addDatabase(u"QSQLITE"_s, connection);
+        db.setDatabaseName(QDir(fx.dataDir).filePath(u"features.sqlite"_s));
+        QVERIFY(db.open());
+        QSqlQuery query(db);
+        QVERIFY(query.exec(u"CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)"_s));
+        QVERIFY(query.exec(u"INSERT INTO meta VALUES('schema_version', '3')"_s));
+        QVERIFY(query.exec(u"CREATE TABLE content_groups(id INTEGER PRIMARY KEY)"_s));
+        QVERIFY(query.exec(u"INSERT INTO content_groups VALUES(7)"_s));
+        QVERIFY(query.exec(u"CREATE TABLE files(path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, size INTEGER NOT NULL,"
+                            u"content_group_id INTEGER, analyzed_at INTEGER NOT NULL, status TEXT NOT NULL)"_s));
+        QVERIFY(query.prepare(u"INSERT INTO files VALUES(?, 1, ?, 7, 100, 'ok')"_s));
+        for (const auto &path : {fx.track1Path, fx.track2Path}) {
+            query.bindValue(0, path);
+            query.bindValue(1, QFileInfo(path).size());
+            QVERIFY(query.exec());
+        }
+    }
+    QTcpServer mpd;
+    QVERIFY(mpd.listen(QHostAddress::LocalHost));
+    QStringList received;
+    connect(&mpd, &QTcpServer::newConnection, &mpd, [&] {
+        auto *socket = mpd.nextPendingConnection();
+        socket->write("OK MPD 0.24.0\n");
+        connect(socket, &QTcpSocket::readyRead, socket, [&, socket] {
+            while (socket->canReadLine()) {
+                const auto line = socket->readLine().trimmed();
+                received.append(QString::fromUtf8(line));
+                if (line == "password \"pass\\\"word\"") socket->write("OK\n");
+                else if (line == "listallinfo") socket->write("file: ArtistAlpha/AlbumOne/01-cafe-sunrise.wav\n"
+                                                             "Title: MPD title\nArtist: MPD artist\nOK\n");
+                else socket->write("ACK [3@0] {password} incorrect password\n");
+            }
+        });
+    });
+    QVERIFY(fx.start());
+    JsonIpcClient c;
+    QVERIFY(c.connectTo(fx.socketPath));
+    const auto request = [&](const QString &cmd, const QJsonObject &args = QJsonObject{}) {
+        return c.request(cmd, args);
+    };
+    const auto ok = [](const QJsonObject &reply) { return reply.value(u"ok"_s).toBool(); };
+    const auto hello = request(u"hello"_s, {{u"client_id"_s, u"secondary-legacy"_s}, {u"access_tier"_s, u"admin"_s}});
+    QVERIFY(ok(hello));
+
+    const auto scan = request(u"library-scan-config"_s, {{u"power"_s, u"turbo"_s}, {u"show_placeholders"_s, true}});
+    QVERIFY(ok(scan));
+    QCOMPARE(request(u"library-scan-config"_s).value(u"power"_s), QJsonValue(u"turbo"_s));
+    QCOMPARE(request(u"library-scan-config"_s).value(u"show_placeholders"_s), QJsonValue(true));
+    QVERIFY(!ok(request(u"library-scan-config"_s, {{u"power"_s, u"fast"_s}})));
+    JsonIpcClient reopened;
+    QVERIFY(reopened.connectTo(fx.socketPath));
+    const auto initialScan = reopened.request(u"hello"_s, {{u"client_id"_s, u"secondary-scan-read"_s}})
+        .value(u"scan_config"_s).toObject();
+    QCOMPARE(initialScan.value(u"power"_s), QJsonValue(u"turbo"_s));
+    QCOMPARE(initialScan.value(u"show_placeholders"_s), QJsonValue(true));
+
+    const auto configured = request(u"library-mpd"_s, {
+        {u"action"_s, u"settings"_s}, {u"host"_s, u"127.0.0.1"_s}, {u"port"_s, mpd.serverPort()},
+        {u"music_directory"_s, fx.mediaDir}, {u"password"_s, u"pass\"word"_s},
+    });
+    QVERIFY(ok(configured));
+    QVERIFY(configured.value(u"password_set"_s).toBool());
+    QVERIFY(!QJsonDocument(configured).toJson().contains("pass\\\"word"));
+    QCOMPARE(request(u"library-mpd"_s).value(u"music_directory"_s).toString(), fx.mediaDir);
+    QVERIFY(!ok(request(u"library-mpd"_s, {{u"action"_s, u"settings"_s}, {u"port"_s, 65536}})));
+    QVERIFY(ok(request(u"library-mpd"_s, {{u"action"_s, u"import"_s}})));
+    QVERIFY(QTest::qWaitFor([&] { return request(u"library-mpd"_s).value(u"message"_s).toString().contains(u"Imported 1"_s); }, 8000));
+    QCOMPARE(received, QStringList({u"password \"pass\\\"word\""_s, u"listallinfo"_s}));
+
+    const auto editProfile = [&](const QString &action, const QString &name = {}) {
+        return request(u"radio-profile-edit"_s, {{u"action"_s, action}, {u"name"_s, name}});
+    };
+    QVERIFY(ok(editProfile(u"create"_s, u"Night drive"_s)));
+    QCOMPARE(request(u"radio-profiles-list"_s).value(u"active_profile"_s).toString(), u"Night drive"_s);
+    const auto specs = request(u"radio-profiles-list"_s).value(u"weight_specs"_s).toArray();
+    QVERIFY(!specs.isEmpty());
+    const auto spec = specs.first().toObject();
+    const auto key = spec.value(u"key"_s).toString();
+    const QJsonValue weight(4.25);
+    const QJsonObject decay{{u"start_after"_s, 9}, {u"curve"_s, u"exponential"_s}, {u"novelty_floor"_s, 0.3}, {u"rating_floor"_s, 0.7}};
+    const auto edited = request(u"radio-profile-edit"_s, {{u"action"_s, u"settings"_s}, {u"expected_profile"_s, u"Night drive"_s},
+        {u"weights"_s, QJsonObject{{key, weight}}}, {u"session_decay"_s, decay}});
+    QVERIFY(ok(edited));
+    const auto profile = edited.value(u"profiles"_s).toArray().last().toObject();
+    QCOMPARE(profile.value(u"session_decay"_s).toObject(), decay);
+    QCOMPARE(profile.value(u"weights"_s).toObject().value(key), weight);
+    QVERIFY(!ok(request(u"radio-profile-edit"_s, {{u"action"_s, u"settings"_s}, {u"weights"_s, QJsonObject{{key, -1.0}}}})));
+    QVERIFY(ok(editProfile(u"duplicate"_s, u"Night copy"_s)));
+    QVERIFY(ok(editProfile(u"rename"_s, u"Exported night"_s)));
+    const auto profilePath = QDir(fx.tempDir.path()).filePath(u"profile.json"_s);
+    QVERIFY(ok(request(u"radio-profile-exchange"_s, {{u"action"_s, u"export"_s}, {u"path"_s, profilePath}})));
+    QVERIFY(QFileInfo::exists(profilePath));
+    QVERIFY(!ok(request(u"radio-profile-exchange"_s, {{u"action"_s, u"export"_s}, {u"path"_s, profilePath}})));
+    QVERIFY(ok(editProfile(u"delete"_s)));
+    QVERIFY(ok(request(u"radio-profile-exchange"_s, {{u"action"_s, u"import"_s}, {u"path"_s, profilePath}})));
+
+    const auto limits = request(u"playback-resume-apply"_s, {
+        {u"action"_s, u"settings"_s}, {u"saved_queue_limit"_s, 3}, {u"radio_saved_queue_limit"_s, 7},
+        {u"radio_saved_queue_unlimited"_s, true},
+    });
+    QVERIFY(ok(limits));
+    QCOMPARE(limits.value(u"saved_queue_limit"_s).toInt(), 3);
+    QCOMPARE(limits.value(u"radio_saved_queue_limit"_s).toInt(), 7);
+    QVERIFY(limits.value(u"radio_saved_queue_unlimited"_s).toBool());
+    QVERIFY(!ok(request(u"playback-resume-apply"_s, {{u"action"_s, u"settings"_s}, {u"saved_queue_limit"_s, 0}})));
+    QCOMPARE(request(u"playback-resume-status"_s).value(u"saved_queue_limit"_s).toInt(), 3);
+
+    QVERIFY(ok(request(u"analysis-semantic-config"_s, {{u"enabled"_s, true}})));
+    QVERIFY(request(u"analysis-semantic-config"_s).value(u"enabled"_s).toBool());
+    QVERIFY(!ok(request(u"analysis-semantic-config"_s, {{u"provider_path"_s, u"/missing-provider"_s}})));
+    const auto semantic = request(u"semantic-provider-status"_s);
+    if (ok(semantic)) {
+        QCOMPARE(semantic.value(u"model_running"_s), QJsonValue(false));
+        QVERIFY(semantic.value(u"model_notice"_s).isString());
+    } else {
+        QCOMPARE(semantic.value(u"code"_s).toString(), u"unavailable"_s);
+    }
+    QVERIFY(!ok(request(u"semantic-model-download"_s, {{u"components"_s, u"invalid"_s}})));
+    QCOMPARE(request(u"semantic-model-download"_s, {{u"components"_s, u"audio"_s}})
+                 .value(u"code"_s).toString(), ok(semantic) ? u"invalid-request"_s : u"unavailable"_s);
+
+    const auto forgotten = request(u"history-forget-behavior"_s, {{u"path"_s, fx.track1Path}, {u"include_imported"_s, true}});
+    QVERIFY(ok(forgotten));
+    QVERIFY(forgotten.value(u"include_imported"_s).toBool());
+    QVERIFY(ok(request(u"scrobbler-credential-action"_s, {{u"id"_s, u"listenbrainz"_s}, {u"action"_s, u"resume"_s}})));
+    QVERIFY(!ok(request(u"scrobbler-credential-action"_s, {{u"id"_s, u"listenbrainz"_s}, {u"action"_s, u"adopt"_s}, {u"backend"_s, u"memory"_s}})));
+    QVERIFY(!ok(request(u"extension-management-options"_s, {{u"id"_s, u"missing"_s}})));
+    QVERIFY(!ok(request(u"extension-capability-grant"_s, {{u"id"_s, u"missing"_s}, {u"capability"_s, u"radio"_s}})));
+    QVERIFY(!ok(request(u"extension-credentials-copy"_s, {{u"id"_s, u"missing"_s}})));
+    const auto readCopies = [&] {
+        const auto groups = request(u"duplicate-copies-list"_s).value(u"groups"_s).toArray();
+        return groups.isEmpty() ? QJsonArray{} : groups.first().toObject().value(u"copies"_s).toArray();
+    };
+    const auto initialCopies = readCopies();
+    QCOMPARE(initialCopies.size(), 2);
+    for (const auto &entry : initialCopies) {
+        const auto copy = entry.toObject();
+        QVERIFY(copy.value(u"size_bytes"_s).toInteger() > 0);
+        if (copy.value(u"path"_s).toString() == fx.track2Path) QCOMPARE(copy.value(u"codec"_s).toString(), u"wav"_s);
+        QVERIFY(!copy.value(u"pinned"_s).toBool());
+    }
+    const auto group = QJsonObject{{u"group_id"_s, 7}};
+    QVERIFY(!ok(request(u"duplicate-copy-pin"_s, {{u"group_id"_s, -1}})));
+    QVERIFY(!ok(request(u"duplicate-copy-pin"_s, {{u"group_id"_s, 7}, {u"path"_s, fx.track3Path}})));
+    QVERIFY(ok(request(u"duplicate-copy-pin"_s, {{u"group_id"_s, 7}, {u"path"_s, fx.track2Path}})));
+    const auto pinned = readCopies().first().toObject();
+    QCOMPARE(pinned.value(u"path"_s).toString(), fx.track2Path);
+    QVERIFY(pinned.value(u"pinned"_s).toBool());
+    QVERIFY(ok(request(u"duplicate-copy-pin"_s, group)));
+    for (const auto &entry : readCopies()) QVERIFY(!entry.toObject().value(u"pinned"_s).toBool());
+    QVERIFY(!ok(request(u"rating-tags-sync"_s, {{u"scope"_s, u"unknown"_s}})));
+    QCOMPARE(request(u"rating-tags-sync"_s, {{u"scope"_s, u"track"_s}}).value(u"code"_s).toString(), u"not-found"_s);
+    QVERIFY(!ok(request(u"rating-tags-sync"_s, {{u"scope"_s, u"artist"_s}})));
+    QVERIFY(ok(request(u"rating-tags-sync"_s, {{u"scope"_s, u"artist"_s}, {u"artist"_s, u"Artist Alpha"_s}})));
+    QVERIFY(ok(request(u"rating-tags-sync"_s, {{u"scope"_s, u"all"_s}})));
+    QVERIFY(ok(request(u"library-remove-missing"_s)));
+}
+
+void RuntimeIpcV2Test::secondaryWorkflowsCore()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY(fx.seedSlice2Core());
+    QVERIFY(fx.start());
+    JsonIpcClient c;
+    QVERIFY(c.connectTo(fx.socketPath));
+    const auto request = [&](const QString &cmd, const QJsonObject &args = QJsonObject{}) { return c.request(cmd, args); };
+    const auto ok = [](const QJsonObject &reply) { return reply.value(u"ok"_s).toBool(); };
+    QVERIFY(ok(request(u"hello"_s, {{u"client_id"_s, u"secondary-core"_s}, {u"access_tier"_s, u"admin"_s}})));
+    QVERIFY(ok(request(u"library-scan-start"_s)));
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto scan = request(u"library-scan-status"_s);
+        return !scan.value(u"running"_s).toBool() && scan.value(u"last_outcome"_s).isObject();
+    }, 15000));
+
+    const auto path = QJsonObject{{u"path"_s, fx.track1Path}};
+    for (const auto &preference : {u"like"_s, u"dislike"_s, u"clear"_s}) {
+        auto args = path;
+        args.insert(u"preference"_s, preference);
+        QVERIFY(ok(request(u"prefer"_s, args)));
+    }
+    const auto inspect = request(u"personal-annotation-inspect"_s, path);
+    QVERIFY2(ok(inspect), qPrintable(QJsonDocument(inspect).toJson(QJsonDocument::Compact)));
+    QVERIFY(inspect.value(u"recording"_s).toString().startsWith(u"recording_"_s));
+    QVERIFY(ok(request(u"personal-annotation-clear-rating"_s, path)));
+    QVERIFY(!ok(request(u"personal-annotation-resolve"_s, {
+        {u"recording"_s, inspect.value(u"recording"_s)}, {u"kind"_s, u"preference"_s},
+        {u"value"_s, u"like"_s}, {u"expected_heads"_s, QJsonArray{u"stale-head"_s}},
+    })));
+    for (const auto &scope : {u"track"_s, u"artist"_s, u"all"_s}) {
+        QVERIFY(request(u"rating-tags-sync"_s, {{u"scope"_s, scope}}).value(u"review_required"_s).toBool());
+    }
+    QVERIFY(ok(request(u"rating-review-list"_s)));
+    for (const auto &action : {u"apply"_s, u"keep_file"_s}) {
+        const auto stale = request(u"rating-review-resolve"_s, {{u"action"_s, action}, {u"token"_s, u"stale"_s}});
+        QCOMPARE(stale.value(u"code"_s).toString(), u"stale-precondition"_s);
+    }
+    QVERIFY(!ok(request(u"rating-review-resolve"_s, {{u"action"_s, u"split_recording"_s}})));
+    QCOMPARE(request(u"library-remove-missing"_s).value(u"code"_s).toString(), u"rescan-required"_s);
+
+    const auto created = request(u"playlist-create"_s, {{u"name"_s, u"Playlist to mirror"_s}, {u"paths"_s, QJsonArray{fx.track1Path}}});
+    QVERIFY2(ok(created), qPrintable(QJsonDocument(created).toJson(QJsonDocument::Compact)));
+    const auto coreId = created.value(u"core_id"_s).toString();
+    QVERIFY(ok(request(u"queue-playlist-sync"_s, {{u"direction"_s, u"playlist_to_queue"_s}, {u"core_id"_s, coreId}})));
+    QVERIFY(ok(request(u"queue-set-live-mirror"_s, {{u"enabled"_s, true}})));
+
+    for (const auto &command : {u"queue-append"_s, u"queue-play-next"_s}) {
+        const auto added = request(command, {{u"paths"_s, QJsonArray{fx.track2Path}}, {u"ephemeral"_s, true}});
+        QVERIFY2(ok(added), qPrintable(QJsonDocument(added).toJson(QJsonDocument::Compact)));
+        QCOMPARE(added.value(u"occurrence_ids"_s).toArray().size(), 1);
+        QVERIFY(!ok(request(command, {{u"paths"_s, QJsonArray{fx.track2Path}}, {u"ephemeral"_s, u"false"_s}})));
+    }
+    const auto unchanged = request(u"playlist-tracks"_s, {{u"core_id"_s, coreId}});
+    QCOMPARE(unchanged.value(u"items"_s).toArray().size(), 1);
+
+    const auto remote = request(u"queue-playlist-remote"_s);
+    QVERIFY(ok(remote));
+    QVERIFY(remote.value(u"destinations"_s).toArray().isEmpty());
+    QVERIFY(!ok(request(u"queue-playlist-remote"_s, {{u"action"_s, u"push"_s}, {u"extension"_s, u"unbound"_s}})));
+
+    QVERIFY(ok(request(u"pause"_s)));
+    const auto diff = request(u"queue-playlist-diff"_s, {{u"include_ephemeral"_s, true}});
+    const auto token = diff.value(u"diff_token"_s).toString();
+    QVERIFY(!token.isEmpty());
+    QJsonArray ids;
+    for (const auto &item : diff.value(u"entries"_s).toArray()) {
+        const auto hunk = item.toObject().value(u"hunk_id"_s);
+        if (hunk.isDouble()) ids.append(hunk);
+    }
+    QCOMPARE(ids.size(), 2);
+    const auto selective = request(u"queue-playlist-edit-diff"_s, {{u"action"_s, u"revert"_s},
+        {u"diff_token"_s, token}, {u"include_ephemeral"_s, true}, {u"hunk_ids"_s, QJsonArray{ids.first()}}});
+    QVERIFY2(ok(selective), qPrintable(QJsonDocument(selective).toJson(QJsonDocument::Compact)));
+    const auto stale = request(u"queue-playlist-edit-diff"_s, {{u"action"_s, u"revert"_s},
+        {u"diff_token"_s, token}, {u"include_ephemeral"_s, true}, {u"hunk_ids"_s, QJsonArray{ids.last()}}});
+    QCOMPARE(stale.value(u"code"_s).toString(), u"stale-precondition"_s);
+    const auto fresh = request(u"queue-playlist-diff"_s, {{u"include_ephemeral"_s, true}});
+    QJsonArray remaining;
+    for (const auto &item : fresh.value(u"entries"_s).toArray()) {
+        const auto hunk = item.toObject().value(u"hunk_id"_s);
+        if (hunk.isDouble()) remaining.append(hunk);
+    }
+    QCOMPARE(remaining.size(), 1);
+    const auto applied = request(u"queue-playlist-edit-diff"_s, {{u"action"_s, u"apply"_s},
+        {u"diff_token"_s, fresh.value(u"diff_token"_s)}, {u"include_ephemeral"_s, true}, {u"hunk_ids"_s, remaining}});
+    QVERIFY2(ok(applied), qPrintable(QJsonDocument(applied).toJson(QJsonDocument::Compact)));
+    QVERIFY(QTest::qWaitFor([&] {
+        return request(u"playlist-tracks"_s, {{u"core_id"_s, coreId}}).value(u"items"_s).toArray().size() == 2;
+    }, 5000));
+
+    const auto forkBasis = request(u"queue-playlist-diff"_s, {{u"include_ephemeral"_s, true}});
+    QVERIFY(ok(request(u"queue-playlist-edit-diff"_s, {{u"action"_s, u"fork"_s},
+        {u"diff_token"_s, forkBasis.value(u"diff_token"_s)}, {u"include_ephemeral"_s, true}, {u"name"_s, u"Queue fork"_s}})));
+    QVERIFY(QTest::qWaitFor([&] {
+        for (const auto &entry : request(u"playlists-list"_s).value(u"playlists"_s).toArray()) {
+            const auto playlist = entry.toObject();
+            if (playlist.value(u"name"_s).toString() == u"Queue fork"_s) {
+                return playlist.value(u"track_count"_s).toInt() == 2;
+            }
+        }
+        return false;
+    }, 5000));
+
+    QVERIFY(ok(request(u"queue-snapshot-save-as"_s, {{u"name"_s, u"Merge witness"_s}})));
+    QString key;
+    QVERIFY(QTest::qWaitFor([&] {
+        for (const auto &snapshot : request(u"queue-snapshots-list"_s).value(u"saved"_s).toArray()) {
+            if (snapshot.toObject().value(u"name"_s).toString() == u"Merge witness"_s) {
+                key = snapshot.toObject().value(u"key"_s).toString();
+                return !key.isEmpty();
+            }
+        }
+        return false;
+    }, 5000));
+    const auto merged = request(u"queue-snapshot-merge"_s, {{u"key"_s, key}});
+    QVERIFY2(ok(merged), qPrintable(QJsonDocument(merged).toJson(QJsonDocument::Compact)));
+    QCOMPARE(merged.value(u"added"_s).toInt(), 2);
+    QVERIFY(!ok(request(u"queue-snapshot-merge"_s, {{u"key"_s, u"missing"_s}})));
+    QCOMPARE(request(u"queue-snapshots-remove"_s, {{u"keys"_s, QJsonArray{key}}}).value(u"removed"_s).toInt(), 1);
+    QVERIFY(!ok(request(u"queue-snapshot-merge"_s, {{u"key"_s, key}})));
 }
 
 QTEST_GUILESS_MAIN(RuntimeIpcV2Test)

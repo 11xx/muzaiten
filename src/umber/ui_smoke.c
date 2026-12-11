@@ -957,17 +957,22 @@ static bool smoke_history_hydration(mzt_renderer *rnd, int width, int height) {
         !smoke_click_history(ui, ipc, MZT_HHIT_ROW, 2) ||
         !smoke_click_history(ui, ipc, MZT_HHIT_BTN_FORGET, -1) ||
         ui->active_modal != MZT_MODAL_CONFIRM_FORGET) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0U, "Also remove imported listens matched to this song")) goto done;
+    send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, ui->forget_imported_rect.x + 10.0f,
+                      ui->forget_imported_rect.y + 10.0f, 1);
     send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     req = smoke_find_command(wire, "history-forget-behavior");
     args = mzt_json_get(req, "args");
-    ids_ok = mzt_json_i64(mzt_json_get(args, "id"), 0) == 905 &&
+    ids_ok = mzt_json_bool(mzt_json_get(args, "include_imported"), false) &&
+             mzt_json_i64(mzt_json_get(args, "id"), 0) == 905 &&
              strcmp(mzt_json_str(mzt_json_get(args, "path"), ""), "/history/b.flac") == 0;
     mzt_json_free(req);
     if (!ids_ok || ui->selected_row != 0 || ui->active_modal != MZT_MODAL_SCROBBLING) goto done;
 
     step = "explicit error, retry and empty row safety";
-    if (!smoke_click_history(ui, ipc, MZT_HHIT_BTN_REFRESH, -1)) goto done;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || !smoke_click_history(ui, ipc, MZT_HHIT_BTN_REFRESH, -1)) goto done;
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     new_list = smoke_history_query(wire, 0, "alpha", "beta");
     if (!smoke_reply(peer, ipc, new_list, "\"ok\":false,\"error\":\"Fixture read failed\"") ||
@@ -2868,6 +2873,174 @@ static bool smoke_s3d_indicators_pickers_tooltips(mzt_renderer *rnd) {
 
 done:
     if (!ok) fprintf(stderr, "smoke-layout: s3d_indicators_pickers_tooltips_ok failed (%s)\n", step);
+    if (pair[0] >= 0) close(pair[0]);
+    if (pair[1] >= 0) close(pair[1]);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
+static bool smoke_click_dialog_text(mzt_ui *ui, mzt_ipc *ipc, const umber_frame *frame, const char *label) {
+    const size_t length = strlen(label);
+    for (uint32_t i = 0U; i < frame->count; ++i) {
+        const umber_command *text = &frame->commands[i];
+        if (text->kind != UMBER_TEXT || text->text == NULL || text->length < length ||
+            memcmp(text->text, label, length) != 0) continue;
+        for (int j = ui->dlg.hit_count - 1; j >= 0; --j) {
+            const gishur_box *hit = &ui->dlg.hits[j].rect;
+            if (text->x < hit->x || text->x > hit->x + hit->width ||
+                text->y < hit->y || text->y >= hit->y + hit->height) continue;
+            return mzt_dialogs_handle_pointer_down(ui, hit->x + hit->width * 0.5f,
+                                                    hit->y + hit->height * 0.5f, ipc, NULL);
+        }
+    }
+    return false;
+}
+
+static bool smoke_s3e_secondary_workflows(mzt_renderer *rnd) {
+    const int width = 1280, height = 800;
+    int pair[2] = {-1, -1};
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    bool ok = false;
+    const char *step = "handshake";
+    char wire[16384];
+    umber_frame frame = {0};
+    if (ui == NULL || ipc == NULL || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) != 0 ||
+        !mzt_ipc_attach_smoke_socket(ipc, pair[0])) goto done;
+    pair[0] = -1;
+    const int peer = pair[1];
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"protocol_version\":2,\"multiplexed_requests\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"subscribed\":true}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"queue_index\":0,\"queue_size\":2}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true,\"tracks\":[]}") ||
+        !smoke_peer_send_and_poll(peer, ipc, "{\"ok\":true}")) goto done;
+
+    step = "queue confirmation cancel and accept";
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!mzt_ui_execute_menu_action(ui, MZT_ACT_QUEUE_CLEAR, ipc, NULL) ||
+        ui->dlg.active != MZT_DLG_CONFIRM_ACTION ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0U, "Clear all tracks from the current queue?")) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (ui->dlg.active != MZT_DLG_NONE || smoke_command_id(wire, "queue-clear") != 0U ||
+        !mzt_ui_execute_menu_action(ui, MZT_ACT_QUEUE_CLEAR, ipc, NULL)) goto done;
+    send_key_ev(ui, ipc, SDLK_RETURN, SDL_KMOD_NONE);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (ui->dlg.active != MZT_DLG_NONE || !smoke_reply(peer, ipc, smoke_command_id(wire, "queue-clear"), "\"ok\":true")) goto done;
+
+    step = "saved queue chooser selects the named snapshot";
+    if (!mzt_ui_execute_menu_action(ui, MZT_ACT_QUEUE_RESTORE, ipc, NULL)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "queue-snapshots-list"),
+        "\"ok\":true,\"snapshots\":[{\"key\":\"first\",\"name\":\"First snapshot\",\"kind\":\"saved\",\"track_count\":1},"
+        "{\"key\":\"second\",\"name\":\"Second snapshot\",\"kind\":\"saved\",\"track_count\":2,\"source_name\":\"Local\"}]") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_dialog_text(ui, ipc, &frame, "Second snapshot") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_dialog_text(ui, ipc, &frame, "Merge (play next)")) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    mzt_json *request = smoke_find_command(wire, "queue-snapshot-merge");
+    bool selected = strcmp(mzt_json_str(mzt_json_get(mzt_json_get(request, "args"), "key"), ""), "second") == 0;
+    mzt_json_free(request);
+    if (!selected || !smoke_reply(peer, ipc, smoke_command_id(wire, "queue-snapshot-merge"), "\"ok\":true,\"added\":2")) goto done;
+
+    step = "rating review selects a row and sends its token";
+    mzt_dialogs_open_rating_review(ui, NULL, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "rating-review-list"), "\"ok\":true,\"items\":["
+        "{\"title\":\"Review song\",\"path\":\"/fixtures/song.flac\",\"token\":\"checked-basis\","
+        "\"can_apply\":true,\"can_keep_file\":true,\"intended_rating\":80,\"observed_rating\":40}]") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_dialog_text(ui, ipc, &frame, "Review song") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0U, "Keep file") || !smoke_click_dialog_text(ui, ipc, &frame, "Apply")) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    request = smoke_find_command(wire, "rating-review-resolve");
+    const mzt_json *args = mzt_json_get(request, "args");
+    selected = strcmp(mzt_json_str(mzt_json_get(args, "token"), ""), "checked-basis") == 0 &&
+        strcmp(mzt_json_str(mzt_json_get(args, "action"), ""), "apply") == 0;
+    mzt_json_free(request);
+    if (!selected || !smoke_reply(peer, ipc, smoke_command_id(wire, "rating-review-resolve"), "\"ok\":true,\"resolved\":true")) goto done;
+    mzt_dialogs_close(ui, NULL);
+
+    step = "duplicate pin uses the selected copy";
+    mzt_dialogs_open(ui, MZT_DLG_DUPLICATE_COPIES, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "duplicate-copies-list"), "\"ok\":true,\"groups\":["
+        "{\"id\":81,\"copies\":[{\"title\":\"Two copies\",\"path\":\"/fixtures/a.flac\",\"quality\":\"FLAC 16-bit\"},"
+        "{\"title\":\"Two copies\",\"path\":\"/fixtures/b.flac\",\"quality\":\"FLAC 24-bit\",\"size_bytes\":4032}]}]") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || !smoke_click_dialog_text(ui, ipc, &frame, "Two copies") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || !smoke_click_dialog_text(ui, ipc, &frame, "/fixtures/b.flac") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || !smoke_click_dialog_text(ui, ipc, &frame, "Pin selected copy")) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    request = smoke_find_command(wire, "duplicate-copy-pin");
+    args = mzt_json_get(request, "args");
+    selected = mzt_json_i64(mzt_json_get(args, "group_id"), 0) == 81 &&
+        strcmp(mzt_json_str(mzt_json_get(args, "path"), ""), "/fixtures/b.flac") == 0;
+    mzt_json_free(request);
+    if (!selected || !smoke_reply(peer, ipc, smoke_command_id(wire, "duplicate-copy-pin"), "\"ok\":true,\"updated\":true")) goto done;
+    mzt_dialogs_close(ui, NULL);
+
+    step = "Track Info metadata order and separator round trip";
+    mzt_dialogs_open(ui, MZT_DLG_TRACK_INFO_CFG, ipc, NULL);
+    ui->dlg.scroll_y = 420.0;
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+    (void)p6_text_input_set_text(&ui->dlg.inputs[0], " / # ");
+    ui->dlg.ti_meta_visible[MZT_TI_SAMPLE_RATE] = true;
+    ui->dlg.ti_meta_visible[MZT_TI_BIT_DEPTH] = true;
+    ui->dlg.ti_meta_visible[MZT_TI_CHANNELS] = true;
+    ui->dlg.ti_meta_visible[MZT_TI_CODEC] = true;
+    ui->dlg.ti_meta_order[MZT_TI_FORMAT] = MZT_TI_CODEC;
+    ui->dlg.ti_meta_order[MZT_TI_CODEC] = MZT_TI_FORMAT;
+    ui->dlg.ti_line_justify = true;
+    if (!smoke_click_dialog_text(ui, ipc, &frame, "OK")) goto done;
+    char layout[16384], error[256];
+    mzt_layout_config restored;
+    const size_t len = mzt_layout_dsl_format(&ui->layout, layout, sizeof(layout));
+    if (!len || !mzt_layout_dsl_parse(&restored, layout, len, "track-info", error, sizeof(error)) ||
+        !mzt_layout_equals(&restored, &ui->layout) || !restored.ti_line_justify ||
+        restored.ti_meta_order[0] != MZT_TI_CODEC || strcmp(restored.ti_separator, " / # ") != 0 ||
+        !restored.ti_meta_visible[MZT_TI_SAMPLE_RATE] || !restored.ti_meta_visible[MZT_TI_CHANNELS]) goto done;
+
+    step = "radio profile CRUD and session decay controls";
+    mzt_dialogs_open(ui, MZT_DLG_RADIO_CUSTOM, ipc, NULL);
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "radio-profiles-list"), "\"ok\":true,"
+        "\"active_profile\":\"Default\",\"profiles\":[{\"name\":\"Default\",\"active\":true,"
+        "\"weights\":{\"novelty\":2.3},\"session_decay\":{\"start_after\":6,\"curve\":\"linear\"}}],"
+        "\"weight_specs\":[{\"key\":\"novelty\",\"label\":\"Novelty\",\"minimum\":0,\"maximum\":8}]") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || !smoke_frame_has_text(&frame, 0U, "Track scoring weights") ||
+        !smoke_frame_has_text(&frame, 0U, "Session decay") || !smoke_frame_has_text(&frame, 0U, "Browse import...")) goto done;
+    mzt_dialogs_close(ui, NULL);
+
+    step = "Scrobbler health and private storage action";
+    if (!mzt_ui_execute_menu_action(ui, MZT_ACT_HIST_SCROBBLERS, ipc, NULL)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "scrobblers-status"), "\"ok\":true,\"destinations\":["
+        "{\"id\":\"legacy\",\"name\":\"Legacy destination\",\"health\":\"good\",\"can_adopt\":true,\"enabled\":true}]") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, 0U, "Move to private storage")) goto done;
+    bool health_dot = false;
+    for (uint32_t i = 0U; i < frame.count; ++i) {
+        const umber_command *cmd = &frame.commands[i];
+        if (cmd->element == ID_SCROB_ROW_BASE + 5U && cmd->colour == ui->theme->ok_green &&
+            cmd->w == 7.0f && cmd->h == 7.0f) health_dot = true;
+    }
+    if (!health_dot || !smoke_click_history(ui, ipc, MZT_HHIT_SCROB_CREDENTIAL_ACTION, 0)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    request = smoke_find_command(wire, "scrobbler-credential-action");
+    args = mzt_json_get(request, "args");
+    selected = strcmp(mzt_json_str(mzt_json_get(args, "id"), ""), "legacy") == 0 &&
+        strcmp(mzt_json_str(mzt_json_get(args, "action"), ""), "adopt") == 0;
+    mzt_json_free(request);
+    ok = selected && !smoke_frame_has_text(&frame, 0U, "\xE2\x80\x94");
+
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: s3e_secondary_workflows_ok failed (%s)\n", step);
     if (pair[0] >= 0) close(pair[0]);
     if (pair[1] >= 0) close(pair[1]);
     mzt_ui_destroy(ui);
@@ -6074,7 +6247,9 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
                 bool sp0 = rst->playback_resume.save_position;
                 bool rs0 = rst->playback_resume.restore_state;
-                /* Toggle both checkboxes */
+                const bool regular0 = rst->playback_resume.queue_unlimited[0];
+                const bool radio0 = rst->playback_resume.queue_unlimited[1];
+                /* Toggle playback and queue settings. */
                 int t_cnt = 0;
                 for (int hi = 0; hi < ui->dlg.hit_count; ++hi) {
                     if (ui->dlg.hits[hi].kind == MZT_DHIT_TOGGLE) {
@@ -6085,7 +6260,9 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 }
                 /* Cancel discards */
                 send_key_ev(ui, r5_ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
-                bool can_ok = (t_cnt == 2) && rst->playback_resume.save_position == sp0 && rst->playback_resume.restore_state == rs0;
+                bool can_ok = (t_cnt == 4) && rst->playback_resume.save_position == sp0 &&
+                    rst->playback_resume.restore_state == rs0 && rst->playback_resume.queue_unlimited[0] == regular0 &&
+                    rst->playback_resume.queue_unlimited[1] == radio0;
                 /* Reopen, toggle both, click OK (rightmost footer btn) */
                 mzt_dialogs_open(ui, MZT_DLG_PLAYBACK_RESUME, r5_ipc, NULL);
                 (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
@@ -6103,7 +6280,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     }
                 }
                 send_mouse_btn_ev(ui, r5_ipc, true, SDL_BUTTON_LEFT, okb.x + 8.0f, okb.y + 8.0f, 1);
-                bool ok_saved = (rst->playback_resume.save_position == !sp0) && (rst->playback_resume.restore_state == !rs0);
+                bool ok_saved = (rst->playback_resume.save_position == !sp0) && (rst->playback_resume.restore_state == !rs0) &&
+                    rst->playback_resume.queue_unlimited[0] != regular0 && rst->playback_resume.queue_unlimited[1] != radio0;
                 if (!can_ok || !ok_saved) {
                     fprintf(stderr, "smoke-layout: r5(9) Playback Resume persist failed (can=%d ok=%d)\n",
                             can_ok ? 1 : 0, ok_saved ? 1 : 0);
@@ -6160,7 +6338,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 /* Modify draft via separator combo & line spacing + toggle Title off, then Cancel -> layout unchanged */
                 ui->dlg.ti_line_spacing_draft = 7;
                 ui->dlg.ti_vert_idx = 2; /* bottom */
-                ui->dlg.ti_sep_idx = 1;  /* pipe */
+                (void)p6_text_input_set_text(&ui->dlg.inputs[0], " | ");
                 ui->dlg.ti_item_spacing = 3;
                 ui->dlg.ti_meta_visible[3] = true;
                 ui->dlg.ti_meta_when[3] = 0;
@@ -6172,7 +6350,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                 (void)mzt_ui_build_frame(ui, width, height, rst, rnd, &uf);
                 ui->dlg.ti_line_spacing_draft = 6;
                 ui->dlg.ti_vert_idx = 1; /* center */
-                ui->dlg.ti_sep_idx = 1;  /* pipe */
+                (void)p6_text_input_set_text(&ui->dlg.inputs[0], " | ");
                 ui->dlg.ti_item_spacing = 2;
                 ui->dlg.ti_meta_visible[3] = true;
                 ui->dlg.ti_meta_when[3] = 0;
@@ -8902,6 +9080,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_drawer_track_identity(rnd, width, height)) return false;
     if (!smoke_s3b_fixes_dialogs_ipc(rnd, width, height)) return false;
     if (!smoke_s3d_indicators_pickers_tooltips(rnd)) return false;
+    if (!smoke_s3e_secondary_workflows(rnd)) return false;
     if (!smoke_s3c_playlist_resolution_portable(rnd, width, height)) return false;
 
     if (!smoke_s3a_persistence(&ui->paths, ipc, rnd)) return false;
@@ -8931,7 +9110,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"history_hydration_and_vault_sync_ok\":true,"
            "\"overlay_containment_ok\":true,\"browse_history_ok\":true,\"drawer_track_identity_ok\":true,"
            "\"s3b_fixes_dialogs_ipc_ok\":true,\"s3c_playlist_resolution_portable_ok\":true,"
-           "\"s3d_indicators_pickers_tooltips_ok\":true,"
+           "\"s3d_indicators_pickers_tooltips_ok\":true,\"s3e_secondary_workflows_ok\":true,"
            "\"r4_pins_5_to_9_ok\":true,"
            "\"r4_pins_1_to_4_10_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",

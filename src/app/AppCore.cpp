@@ -3616,6 +3616,8 @@ void AppCore::resumeScrobblers(const Track &track, qint64 elapsedMs, bool playin
 QJsonObject AppCore::ipcStatus() const
 {
     QJsonObject status = QJsonDocument::fromJson(m_mpris->currentTrackJson(m_playback->state()).toUtf8()).object();
+    status.insert(QStringLiteral("portable_annotations"), m_selectedHistory != nullptr);
+
     bool mprisTrackStale = false;
     qint64 authoritativeDurationMs = 0;
     if (m_player != nullptr) {
@@ -8680,6 +8682,13 @@ QJsonObject AppCore::handleIpcCommand(const QString &command, const QJsonObject 
         if (const QString gen = ipcStoreGeneration(); !gen.isEmpty()) {
             out.insert(QStringLiteral("generation"), gen);
         }
+        if (m_state) {
+            out.insert(QStringLiteral("scan_config"), QJsonObject{
+                {QStringLiteral("power"), m_state->setting(QStringLiteral("scan.profile"), QStringLiteral("balanced"))},
+                {QStringLiteral("show_placeholders"),
+                 m_state->setting(QStringLiteral("scan.guessedPlaceholders"), QStringLiteral("0")) == QLatin1String("1")},
+            });
+        }
         return out;
     }
 
@@ -9123,28 +9132,38 @@ QJsonObject AppCore::dispatchIpcCommand(const QString &command, const QJsonObjec
     };
 
     if (command == QLatin1String("queue-append") || command == QLatin1String("queue-insert")) {
+        const auto ephemeralArg = args.value(QStringLiteral("ephemeral"));
+        if (!ephemeralArg.isUndefined() && !ephemeralArg.isBool()) {
+            return error(QStringLiteral("ephemeral must be a boolean"), QStringLiteral("invalid-request"));
+        }
+        const bool ephemeral = command == QLatin1String("queue-append") && ephemeralArg.toBool();
         QVector<Track> tracks;
         if (const QString err = parseTracksArg(args, tracks); !err.isEmpty()) return error(err);
         if (tracks.isEmpty()) return error(QStringLiteral("No tracks supplied"));
         hydrateExtensionTracks(tracks);
         const int beforeSize = static_cast<int>(m_player->queue().size());
         int dest = beforeSize;
-        if (command == QLatin1String("queue-insert")) {
+        QStringList ephemeralIds;
+        if (ephemeral && m_queueSession) {
+            ephemeralIds = m_queueSession->enqueueEphemeral(tracks, false, effectiveActor);
+        } else if (command == QLatin1String("queue-insert")) {
             dest = std::clamp(args.value(QStringLiteral("destination")).toInt(beforeSize), 0, beforeSize);
             m_player->insertTracksAt(dest, tracks, effectiveActor);
         } else {
             m_player->appendTracks(tracks, effectiveActor);
         }
         scheduleExtensionQueueBackfill();
-        QJsonArray addedIds;
+        QJsonArray addedIds = QJsonArray::fromStringList(ephemeralIds);
         const auto &q = m_player->queue();
-        for (int i = dest; i < std::min<int>(dest + static_cast<int>(tracks.size()), static_cast<int>(q.size())); ++i) {
-            addedIds.append(q.at(i).queueOccurrenceId);
+        if (!ephemeral) {
+            for (int i = dest; i < std::min<int>(dest + static_cast<int>(tracks.size()), static_cast<int>(q.size())); ++i) {
+                addedIds.append(q.at(i).queueOccurrenceId);
+            }
         }
         return {
             {QStringLiteral("status"), ipcStatus()},
             {QStringLiteral("revision"), static_cast<qint64>(m_player->queueRevision())},
-            {QStringLiteral("added"), static_cast<int>(tracks.size())},
+            {QStringLiteral("added"), static_cast<int>(ephemeral ? addedIds.size() : tracks.size())},
             {QStringLiteral("occurrence_ids"), addedIds},
             {QStringLiteral("undo_depth"), m_player->undoDepthForActor(effectiveActor)},
         };

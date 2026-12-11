@@ -1758,6 +1758,19 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             items[n_items] = "Install from path or URL...";
             item_codes[n_items] = 4; item_danger[n_items] = false; n_items++;
 
+            if (sel->enabled) {
+                items[n_items] = "Grant capabilities...";
+                item_codes[n_items] = 5; item_danger[n_items] = false; n_items++;
+                if (sel->action_count > 0) {
+                    items[n_items] = "Run action...";
+                    item_codes[n_items] = 6; item_danger[n_items] = false; n_items++;
+                }
+                if (active_conns > 0) {
+                    items[n_items] = "Copy credentials...";
+                    item_codes[n_items] = 7; item_danger[n_items] = false; n_items++;
+                }
+            }
+
             /* Emit explicit named per-account removal actions only for active connections */
             for (int ci = 0; ci < sel->connection_count && n_items < 10; ++ci) {
                 const mzt_ext_conn *cn = &sel->connections[ci];

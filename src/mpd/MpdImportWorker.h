@@ -22,7 +22,7 @@ public:
                     QString host,
                     quint16 port,
                     int timeoutMs,
-                    Writer writer = {});
+                    Writer writer = {}, QString password = {});
 
     // Request cancellation. Thread-safe (atomic); the blocking run() loop and
     // the MpdClient waits observe it and return promptly.
@@ -41,6 +41,7 @@ private:
     QString m_configPath;
     QString m_musicDirectory;
     QString m_host;
+    QString m_password;
     quint16 m_port = 6600;
     int m_timeoutMs = 5000;
     Writer m_writer;

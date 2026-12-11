@@ -1337,7 +1337,6 @@ target_link_libraries(muzaiten_runtime PUBLIC
     PRIVATE muzaiten_version muzaiten_lastfm_credentials PkgConfig::SECRET PkgConfig::SODIUM
             PNG::PNG JPEG::JPEG muzaiten_domain ${MUZAITEN_SQLITE_TARGET}
 )
-muzaiten_require_headless(muzaiten_runtime "")
 
 add_library(muzaiten_ui_support STATIC ${MUZAITEN_UI_SUPPORT_SOURCES})
 muzaiten_configure_library(muzaiten_ui_support)
@@ -1358,6 +1357,8 @@ target_link_libraries(muzaiten_ui_data PUBLIC
     Qt6::Sql
     PRIVATE muzaiten_db muzaiten_reco
 )
+target_link_libraries(muzaiten_runtime PRIVATE muzaiten_ui_data)
+muzaiten_require_headless(muzaiten_runtime "")
 
 add_library(muzaiten_ui_search STATIC ${MUZAITEN_UI_SEARCH_SOURCES})
 muzaiten_configure_library(muzaiten_ui_search)
@@ -1490,7 +1491,7 @@ target_link_libraries(muzaiten_app PUBLIC
 )
 
 foreach(frontend_target
-    muzaiten_ui_support muzaiten_ui_data muzaiten_ui_search muzaiten_ui_tables
+    muzaiten_ui_support muzaiten_ui_search muzaiten_ui_tables
     muzaiten_ui_library muzaiten_ui_scrobble muzaiten_ui_dialogs)
     target_link_libraries(${frontend_target} PUBLIC muzaiten_runtime Qt6::Concurrent)
 endforeach()

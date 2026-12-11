@@ -123,12 +123,15 @@ bool mzt_native_picker_open(mzt_ui *ui, SDL_Window *win, int field, mzt_picker_k
     static const SDL_DialogFileFilter playlists[] = {
         {"Playlist files", "m3u;m3u8;pls;csv;txt;jsonl;xspf"},
     };
-    if (kind == MZT_PICKER_FOLDER) {
+    static const SDL_DialogFileFilter radio_profile[] = {{"Radio profiles", "json"}};
+    if (kind == MZT_PICKER_RADIO_EXPORT) {
+        SDL_ShowSaveFileDialog(native_picker_callback, NULL, win, radio_profile, 1, initial);
+    } else if (kind == MZT_PICKER_FOLDER) {
         SDL_ShowOpenFolderDialog(native_picker_callback, NULL, win, initial, false);
     } else {
         SDL_ShowOpenFileDialog(native_picker_callback, NULL, win,
-                               kind == MZT_PICKER_PLAYLIST ? playlists : NULL,
-                               kind == MZT_PICKER_PLAYLIST ? 1 : 0, initial, false);
+                               kind == MZT_PICKER_PLAYLIST ? playlists : kind == MZT_PICKER_RADIO_IMPORT ? radio_profile : NULL,
+                               kind == MZT_PICKER_PLAYLIST || kind == MZT_PICKER_RADIO_IMPORT ? 1 : 0, initial, false);
     }
     return true;
 }

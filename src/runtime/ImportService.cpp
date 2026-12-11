@@ -57,7 +57,7 @@ void ImportService::importMpd(MpdImportRequest request)
     }
     auto *thread = new QThread(this);
     auto *worker = new MpdImportWorker(m_databasePath, request.configPath, request.musicDirectory,
-        request.host, request.port, request.timeoutMs, std::move(writer));
+        request.host, request.port, request.timeoutMs, std::move(writer), std::move(request.password));
     m_mpdThread = thread;
     m_mpdWorker = worker;
     worker->moveToThread(thread);

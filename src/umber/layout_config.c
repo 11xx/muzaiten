@@ -161,7 +161,8 @@ void mzt_layout_apply_preset(mzt_layout_config *cfg, mzt_preset preset) {
         cfg->ti_field_opacity[i] = DEF_TI_OPACITY[i];
         cfg->ti_field_size[i] = DEF_TI_SIZE[i];
     }
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < MZT_TI_META_COUNT; ++i) {
+        cfg->ti_meta_order[i] = i;
         cfg->ti_meta_visible[i] = (i < 3);
         cfg->ti_meta_when[i] = 0;
     }
@@ -340,6 +341,7 @@ bool mzt_layout_equals(const mzt_layout_config *a, const mzt_layout_config *b) {
     }
     if (strcasecmp(a->ti_align, b->ti_align) != 0 ||
         strcasecmp(a->ti_vert_align, b->ti_vert_align) != 0 ||
+        a->ti_line_justify != b->ti_line_justify ||
         a->ti_line_spacing != b->ti_line_spacing ||
         a->ti_overflow_scroll != b->ti_overflow_scroll ||
         strcmp(a->ti_separator, b->ti_separator) != 0 ||
@@ -354,8 +356,8 @@ bool mzt_layout_equals(const mzt_layout_config *a, const mzt_layout_config *b) {
             return false;
         }
     }
-    for (int i = 0; i < 4; ++i) {
-        if (a->ti_meta_visible[i] != b->ti_meta_visible[i] ||
+    for (int i = 0; i < MZT_TI_META_COUNT; ++i) {
+        if (a->ti_meta_order[i] != b->ti_meta_order[i] || a->ti_meta_visible[i] != b->ti_meta_visible[i] ||
             a->ti_meta_when[i] != b->ti_meta_when[i]) {
             return false;
         }
