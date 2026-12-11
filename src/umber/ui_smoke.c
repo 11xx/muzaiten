@@ -3353,11 +3353,26 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         gishur_box qvp = {0}, qf = {0}, qbtn = {0}, qrow = {0};
         q_ok = q_ok &&
                !mzt_find_box(&ui->last_gframe, ID_BTN_LOAD_MORE, &qbtn) &&
-               mzt_find_box(&ui->last_gframe, ID_CHK_AUTOPLAY, &qbtn) &&
-               mzt_find_box(&ui->last_gframe, ID_QUEUE_FOOTER, &qf) &&
+               !mzt_find_box(&ui->last_gframe, ID_CHK_AUTOPLAY, &qbtn) &&
+               !mzt_find_box(&ui->last_gframe, ID_RS_AUTOPLAY, &qbtn) &&
+               !mzt_find_box(&ui->last_gframe, ID_QUEUE_FOOTER, &qf) &&
                mzt_find_box(&ui->last_gframe, ID_LIST_VIEWPORT, &qvp) &&
-               (qvp.y + qvp.height <= qf.y + 0.5f) &&
                ui->vis_row_count > 0;
+        /* Transient Player Bar Autoplay button appears when autoplay is enabled and disappears when toggled off */
+        bool saved_ap = ui->autoplay_enabled;
+        ui->autoplay_enabled = true;
+        gishur_box apb = {0};
+        q_ok = q_ok &&
+               mzt_ui_build_frame(ui, width, height, syn_q2, rnd, &uf) &&
+               mzt_find_box(&ui->last_gframe, ID_BTN_AUTOPLAY, &apb) &&
+               apb.width >= 30.0f && apb.height >= 30.0f &&
+               apb.x + apb.width <= vw + 0.5f;
+        ui->autoplay_enabled = false;
+        q_ok = q_ok &&
+               mzt_ui_build_frame(ui, width, height, syn_q2, rnd, &uf) &&
+               !mzt_find_box(&ui->last_gframe, ID_BTN_AUTOPLAY, &apb);
+        ui->autoplay_enabled = saved_ap;
+        q_ok = q_ok && mzt_ui_build_frame(ui, width, height, syn_q2, rnd, &uf);
         for (int s = 0; q_ok && s < ui->vis_row_count; ++s) {
             gishur_rect vr = {0};
             if (find_visible_rect(ui, &ui->last_gframe, ID_ROW_BASE + (uint64_t)s * 16ULL, &vr)) {
@@ -5564,7 +5579,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     {
         bool sharp_ok = true;
         /* Every semantic style must have an exact integer base font size (zero fractional .5f). */
-        for (uint32_t sid = (uint32_t)STYLE_HEADING; sid <= (uint32_t)STYLE_MONOGRAM_LG; ++sid) {
+        for (uint32_t sid = (uint32_t)STYLE_HEADING; sid <= (uint32_t)STYLE_CAPTION_BOLD; ++sid) {
             mzt_text_style si = mzt_style_info(sid);
             if (si.size <= 0.0f || fabsf(si.size - floorf(si.size)) > 0.001f) {
                 fprintf(stderr, "smoke-layout: fractional base font size %.3f for style %u\n",

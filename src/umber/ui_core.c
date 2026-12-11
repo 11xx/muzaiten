@@ -119,6 +119,8 @@ static const mzt_menu_entry MENU_PLAYBACK_ITEMS[] = {
     {"Stop after: 30 minutes", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_30M},
     {"Stop after: 1 hour", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_60M},
     {"Cancel Stop after", NULL, false, false, false, MZT_ACT_PB_STOP_AFTER_CANCEL},
+    {NULL, NULL, true, false, false, MZT_ACT_NONE},
+    {"Autoplay", NULL, false, true, false, MZT_ACT_PB_AUTOPLAY},
 };
 
 static const mzt_menu_entry MENU_RADIO_ITEMS[] = {
@@ -210,31 +212,36 @@ static inline float ui_sy(const mzt_ui *ui) {
 
 mzt_text_style mzt_style_info(uint32_t style_id) {
     switch (style_id) {
-    case STYLE_HEADING:     return (mzt_text_style){15.0f, 700, 0U};
-    case STYLE_TITLE:       return (mzt_text_style){14.0f, 700, 0U};
-    case STYLE_BODY:        return (mzt_text_style){13.0f, 400, 0U};
-    case STYLE_BODY_BOLD:   return (mzt_text_style){13.0f, 700, 0U};
-    case STYLE_SMALL:       return (mzt_text_style){12.0f, 400, 0U};
-    case STYLE_SMALL_BOLD:  return (mzt_text_style){12.0f, 700, 0U};
-    case STYLE_MONO:        return (mzt_text_style){11.0f, 400, 1U};
-    case STYLE_MONO_BOLD:   return (mzt_text_style){11.0f, 700, 1U};
-    case STYLE_CAPTION:     return (mzt_text_style){11.0f, 400, 0U};
-    case STYLE_METRIC_VAL:  return (mzt_text_style){20.0f, 700, 1U};
-    case STYLE_MONOGRAM:    return (mzt_text_style){18.0f, 700, 0U};
-    case STYLE_MONOGRAM_LG: return (mzt_text_style){32.0f, 700, 0U};
-    default:                return (mzt_text_style){13.0f, 400, 0U};
+    case STYLE_HEADING:        return (mzt_text_style){15.0f, 700, 0U};
+    case STYLE_TITLE:          return (mzt_text_style){14.0f, 700, 0U};
+    case STYLE_BODY:           return (mzt_text_style){13.0f, 400, 0U};
+    case STYLE_BODY_MEDIUM:    return (mzt_text_style){13.0f, 500, 0U};
+    case STYLE_BODY_BOLD:      return (mzt_text_style){13.0f, 700, 0U};
+    case STYLE_SMALL:          return (mzt_text_style){12.0f, 400, 0U};
+    case STYLE_SMALL_MEDIUM:   return (mzt_text_style){12.0f, 500, 0U};
+    case STYLE_SMALL_SEMIBOLD: return (mzt_text_style){12.0f, 600, 0U};
+    case STYLE_SMALL_BOLD:     return (mzt_text_style){12.0f, 700, 0U};
+    case STYLE_MONO:           return (mzt_text_style){11.0f, 400, 1U};
+    case STYLE_MONO_BOLD:      return (mzt_text_style){11.0f, 700, 1U};
+    case STYLE_CAPTION:        return (mzt_text_style){11.0f, 400, 0U};
+    case STYLE_CAPTION_BOLD:   return (mzt_text_style){11.0f, 600, 0U};
+    case STYLE_METRIC_VAL:     return (mzt_text_style){20.0f, 700, 1U};
+    case STYLE_MONOGRAM:       return (mzt_text_style){18.0f, 700, 0U};
+    case STYLE_MONOGRAM_LG:    return (mzt_text_style){32.0f, 700, 0U};
+    default:                   return (mzt_text_style){13.0f, 400, 0U};
     }
 }
 
 mzt_text_style mzt_style_info_for(const mzt_ui *ui, uint32_t style_id) {
     mzt_text_style st = mzt_style_info(style_id);
     if (ui == NULL) return st;
-    if ((style_id == STYLE_BODY || style_id == STYLE_BODY_BOLD) &&
+    if ((style_id == STYLE_BODY || style_id == STYLE_BODY_MEDIUM || style_id == STYLE_BODY_BOLD) &&
         ui->skin.type.body_size >= 8.0f && ui->skin.type.body_size <= 24.0f &&
         fabsf(ui->skin.type.body_size - 12.0f) > 0.01f) {
         st.size += (ui->skin.type.body_size - 12.0f);
         if (st.size < 8.0f) st.size = 8.0f;
-    } else if ((style_id == STYLE_SMALL || style_id == STYLE_SMALL_BOLD) &&
+    } else if ((style_id == STYLE_SMALL || style_id == STYLE_SMALL_MEDIUM ||
+                style_id == STYLE_SMALL_SEMIBOLD || style_id == STYLE_SMALL_BOLD) &&
                ui->skin.type.small_size >= 8.0f && ui->skin.type.small_size <= 24.0f &&
                fabsf(ui->skin.type.small_size - 11.5f) > 0.01f) {
         st.size += (ui->skin.type.small_size - 11.5f);
@@ -1730,7 +1737,7 @@ void mzt_emit_kv_button_ex(mzt_ui *ui, uint32_t elem, const gishur_box *b,
     float br = fabsf(cr - 4.0f) > 0.05f ? cr : 5.0f;
     mzt_emit_fill(ui, elem, b, br, bg, clip);
     mzt_emit_border(ui, elem, b, br, 1.0f, bd, clip);
-    mzt_emit_text(ui, elem, b, label, (enabled && (primary || active)) ? STYLE_SMALL_BOLD : STYLE_SMALL,
+    mzt_emit_text(ui, elem, b, label, (enabled && (primary || active)) ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM,
                   fg, true, false, clip);
 }
 
@@ -1777,7 +1784,7 @@ void mzt_emit_adwaita_checkbox_row_ex(mzt_ui *ui, uint32_t elem, const gishur_bo
                             0.0f, chk_fg, clip);
     }
     gishur_box tb = {cx + csz + 7.0f, b->y, b->width - (csz + 12.0f), b->height, gishur_attach_idx_invalid(), 0U};
-    mzt_emit_text(ui, elem, &tb, label, STYLE_SMALL, txt_fg, false, false, clip);
+    mzt_emit_text(ui, elem, &tb, label, STYLE_SMALL_MEDIUM, txt_fg, false, false, clip);
 }
 
 void mzt_emit_adwaita_checkbox_row(mzt_ui *ui, uint32_t elem, const gishur_box *b,
@@ -1799,10 +1806,11 @@ void mzt_emit_combo_box(mzt_ui *ui, uint32_t elem, const gishur_box *b,
     mzt_emit_border(ui, elem, b, br, (enabled && open) ? 1.5f : 1.0f, bd, clip);
     float lbl_w = b->width > 30.0f ? (b->width - 28.0f) : 4.0f;
     gishur_box tb = {b->x + 8.0f, b->y, lbl_w, b->height, gishur_attach_idx_invalid(), 0U};
-    const char *disp = mzt_arena_ellipsize(ui, label != NULL ? label : "", lbl_w, STYLE_SMALL);
-    mzt_emit_text(ui, elem, &tb, disp, STYLE_SMALL, fg, false, false, clip);
-    gishur_box cb = {b->x + b->width - 20.0f, b->y, 16.0f, b->height, gishur_attach_idx_invalid(), 0U};
-    mzt_emit_text(ui, elem, &cb, open ? "^" : "v", STYLE_CAPTION, chev_fg, true, false, clip);
+    const char *disp = mzt_arena_ellipsize(ui, label != NULL ? label : "", lbl_w, STYLE_SMALL_MEDIUM);
+    mzt_emit_text(ui, elem, &tb, disp, STYLE_SMALL_MEDIUM, fg, false, false, clip);
+    mzt_emit_image_xywh(ui, elem, open ? MZT_IMG_CHEVRON_UP : MZT_IMG_CHEVRON_DOWN,
+                        b->x + b->width - 17.0f, floorf(b->y + (b->height - 11.0f) * 0.5f),
+                        11.0f, 11.0f, 0.0f, chev_fg, clip);
 }
 
 /* ==================== Files Explorer Traversal ==================== */
@@ -6553,11 +6561,6 @@ void mzt_presolve_shell_metrics(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
             rql.width = gishur_size_grow(0.0f, 0.0f);
             rql.height = gishur_size_grow(0.0f, 0.0f);
             mzt_push_node(ui->gctx, &rql);
-
-            gishur_decl rap = gishur_decl_default(gishur_id_make(ID_RS_AUTOPLAY), n_rq);
-            rap.width = gishur_size_grow(0.0f, 0.0f);
-            rap.height = gishur_size_fixed(22.0f);
-            mzt_push_node(ui->gctx, &rap);
         }
         if (cfg->show_right_track_info) {
             gishur_decl ri = gishur_decl_default(gishur_id_make(ID_RS_INFO_PANE), n_rs);
@@ -6875,6 +6878,8 @@ size_t mzt_ui_node_label(uint64_t id, char *out, size_t cap) {
     case ID_BTN_VOL_ICON:    s = "player.volume"; break;
     case ID_BTN_REPEAT:      s = "player.repeat"; break;
     case ID_BTN_SHUFFLE:     s = "player.shuffle"; break;
+    case ID_BTN_RADIO_IND:   s = "player.radio"; break;
+    case ID_BTN_AUTOPLAY:    s = "player.autoplay"; break;
     case ID_NAV_BAR:         s = "nav.bar"; break;
     case ID_ARTIST_SIDEBAR:  s = "library.artists"; break;
     case ID_ALBUM_PANE:      s = "library.albums"; break;

@@ -765,7 +765,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
 
     if (is_settings) {
         if (mzt_find_box(&sgf, ID_SH_SEC_AUDIO, &b)) {
-            mzt_emit_text(ui, ID_SH_SEC_AUDIO, &b, "AUDIO & PLAYBACK", STYLE_CAPTION, th->text_secondary, false, false, 0U);
+            mzt_emit_text(ui, ID_SH_SEC_AUDIO, &b, "AUDIO & PLAYBACK", STYLE_CAPTION_BOLD, th->text_secondary, false, false, 0U);
         }
 
         const struct {
@@ -871,9 +871,10 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                     mzt_emit_text(ui, (uint32_t)sel_specs[si].trig_id, &tb, sel->options[sel->selected_index].label,
                                   STYLE_SMALL_BOLD, th->text_primary, false, false, 0U);
                 }
-                gishur_box cb = {b.x + b.width - 22.0f, b.y, 16.0f, b.height, gishur_attach_idx_invalid(), 0U};
-                mzt_emit_text(ui, (uint32_t)sel_specs[si].trig_id, &cb, sel->expanded ? "^" : "v",
-                              STYLE_MONO_BOLD, act ? th->accent : th->text_secondary, true, false, 0U);
+                mzt_emit_image_xywh(ui, (uint32_t)sel_specs[si].trig_id,
+                                    sel->expanded ? MZT_IMG_CHEVRON_UP : MZT_IMG_CHEVRON_DOWN,
+                                    b.x + b.width - 19.0f, floorf(b.y + (b.height - 11.0f) * 0.5f),
+                                    11.0f, 11.0f, 0.0f, act ? th->accent : th->text_secondary, 0U);
             }
         }
 
@@ -882,7 +883,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                 mzt_emit_fill_xywh(ui, ID_SH_COL_RIGHT, b.x - 9.0f, b.y, 1.0f, b.height, 0.0f, th->hairline_dark, 0U);
             }
             if (mzt_find_box(&sgf, ID_SH_SEC_LAYOUT, &b)) {
-                mzt_emit_text(ui, ID_SH_SEC_LAYOUT, &b, "THEME & LAYOUT CUSTOMIZATION", STYLE_CAPTION, th->text_secondary, false, false, 0U);
+                mzt_emit_text(ui, ID_SH_SEC_LAYOUT, &b, "THEME & LAYOUT CUSTOMIZATION", STYLE_CAPTION_BOLD, th->text_secondary, false, false, 0U);
             }
             if (mzt_find_box(&sgf, ID_SH_THEME_SYSTEM, &b)) {
                 mzt_emit_kv_button(ui, ID_SH_THEME_SYSTEM, &b, "System", false,
@@ -1359,9 +1360,19 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
 
                 gishur_box bmgr = {ax, ay, 92.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
                 ui->ext_mgr_manage_anchor = bmgr;
-                mzt_emit_kv_button(ui, ID_SH_EXT_DETAIL_VP, &bmgr, ui->ext_mgr_manage_open ? "Manage ^" : "Manage v",
-                                   false, ui->ext_mgr_manage_open,
-                                   !popup_blocks_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bmgr), dclip);
+                bool mhov = !popup_blocks_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &bmgr);
+                mzt_emit_kv_button(ui, ID_SH_EXT_DETAIL_VP, &bmgr, "",
+                                   false, ui->ext_mgr_manage_open, mhov, dclip);
+                gishur_box mlb = {bmgr.x + 10.0f, bmgr.y, bmgr.width - 26.0f, bmgr.height,
+                                  gishur_attach_idx_invalid(), 0U};
+                uint32_t mfg = ui->ext_mgr_manage_open ? th->text_on_accent : th->text_primary;
+                mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &mlb, "Manage",
+                              ui->ext_mgr_manage_open ? STYLE_SMALL_BOLD : STYLE_SMALL_MEDIUM,
+                              mfg, false, false, dclip);
+                mzt_emit_image_xywh(ui, ID_SH_EXT_DETAIL_VP,
+                                    ui->ext_mgr_manage_open ? MZT_IMG_CHEVRON_UP : MZT_IMG_CHEVRON_DOWN,
+                                    bmgr.x + bmgr.width - 17.0f, floorf(bmgr.y + (bmgr.height - 10.0f) * 0.5f),
+                                    10.0f, 10.0f, 0.0f, mfg, dclip);
                 ext_mgr_push_clipped(ui, MZT_MGR_HIT_MANAGE_BTN, &bmgr, &b, ui->ext_mgr_selected, 0);
                 ax += 100.0f;
 

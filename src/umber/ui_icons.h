@@ -70,6 +70,10 @@ typedef enum mzt_icon_slot {
     MZT_IMG_ALBUM_FALLBACK_LIGHT = 48,
     MZT_IMG_ALBUM_FALLBACK_DARK = 49,
     MZT_IMG_ALERT = 50,
+    MZT_IMG_CHEVRON_UP = 51,
+    MZT_IMG_CHEVRON_LEFT = 52,
+    MZT_IMG_CLOSE_X = 53,
+    MZT_IMG_AUTOPLAY = 54,
 
     /* Cover art LRU pool bounds (64..510; 511 reserved for MZT_STUDIO_THUMB_IMAGE_REF) */
     MZT_IMG_COVER_BASE = 64,

@@ -2645,6 +2645,12 @@ bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_s
         open_playerbar_radio_ctx_menu(ui, mx, my);
         return true;
     }
+    if (rhit == ID_BTN_AUTOPLAY) {
+        mzt_ctx_menu_begin(ui, mx, my);
+        mzt_ctx_menu_add_check(ui, "Autoplay", ui->autoplay_enabled, CTX_Q_TOGGLE_AUTOPLAY, 0, NULL);
+        ui->ctx_menu.open = true;
+        return true;
+    }
     if (rhit == ID_SEEK_TRACK || rhit == ID_PB_TIMELINE_ROW ||
         rhit == ID_TIME_ELAPSED || rhit == ID_TIME_TOTAL) {
         open_playerbar_timeline_ctx_menu(ui, mx, my);
@@ -3902,6 +3908,11 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         break;
     case MZT_ACT_PB_STOP_AFTER_CANCEL:
         if (ipc != NULL) mzt_ipc_stop_after_set(ipc, "none", 0);
+        break;
+    case MZT_ACT_PB_AUTOPLAY:
+        ui->autoplay_enabled = !ui->autoplay_enabled;
+        mzt_ipc_queue_set_autoplay(ipc, ui->autoplay_enabled);
+        mzt_ui_set_notice(ui, ui->autoplay_enabled ? "Autoplay enabled" : "Autoplay disabled");
         break;
 
     /* Radio */
@@ -7974,6 +7985,12 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
             mzt_ipc_radio_toggle(ipc, NULL, st != NULL ? st->current_path : NULL);
             return true;
         }
+        if (hit_id == ID_BTN_AUTOPLAY) {
+            ui->autoplay_enabled = !ui->autoplay_enabled;
+            mzt_ipc_queue_set_autoplay(ipc, ui->autoplay_enabled);
+            mzt_ui_set_notice(ui, ui->autoplay_enabled ? "Autoplay enabled" : "Autoplay disabled");
+            return true;
+        }
         if (hit_id == ID_BTN_VOL_ICON) { toggle_mute(ui, ipc); return true; }
         if (hit_id == ID_PB_RATING_STRIP) {
             int half_step = (int)floorf((mx - (hit_rect.x + 5.0f)) / 9.0f) + 1;
@@ -7998,12 +8015,6 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         }
 
         /* Queue & RightSidebar controls */
-        if (hit_id == ID_CHK_AUTOPLAY || hit_id == ID_RS_AUTOPLAY) {
-            ui->autoplay_enabled = !ui->autoplay_enabled;
-            mzt_ipc_queue_set_autoplay(ipc, ui->autoplay_enabled);
-            mzt_ui_set_notice(ui, ui->autoplay_enabled ? "Autoplay enabled" : "Autoplay disabled");
-            return true;
-        }
         if (hit_id == ID_CHK_LIVE_MIRROR) {
             ui->queue_live_mirror = !ui->queue_live_mirror;
             mzt_ipc_set_live_mirror(ipc, ui->queue_live_mirror);

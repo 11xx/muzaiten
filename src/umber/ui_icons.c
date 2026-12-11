@@ -561,7 +561,7 @@ static void raster_dislike(mzt_renderer *r, uint32_t slot, int sz) {
 }
 
 static void raster_chevron(mzt_renderer *r, uint32_t slot, int sz, int dir) {
-    /* dir: 0=down, 1=right, 2=up_arrow */
+    /* dir: 0=down, 1=right, 2=up_arrow, 3=up, 4=left */
     if (sz <= 0) return;
     float *buf = (float *)calloc((size_t)sz * (size_t)sz, sizeof(*buf));
     if (buf == NULL) return;
@@ -577,15 +577,46 @@ static void raster_chevron(mzt_renderer *r, uint32_t slot, int sz, int dir) {
                     float d = 1e6f;
                     if (dir == 0) {
                         d = minf(sd_segment(lx, ly, 3.2f, 5.2f, 7.0f, 9.0f),
-                                 sd_segment(lx, ly, 7.0f, 9.0f, 10.8f, 5.2f)) - 0.72f;
+                                 sd_segment(lx, ly, 7.0f, 9.0f, 10.8f, 5.2f)) - 0.78f;
                     } else if (dir == 1) {
                         d = minf(sd_segment(lx, ly, 5.2f, 3.2f, 9.0f, 7.0f),
-                                 sd_segment(lx, ly, 9.0f, 7.0f, 5.2f, 10.8f)) - 0.72f;
+                                 sd_segment(lx, ly, 9.0f, 7.0f, 5.2f, 10.8f)) - 0.78f;
+                    } else if (dir == 3) {
+                        d = minf(sd_segment(lx, ly, 3.2f, 8.8f, 7.0f, 5.0f),
+                                 sd_segment(lx, ly, 7.0f, 5.0f, 10.8f, 8.8f)) - 0.78f;
+                    } else if (dir == 4) {
+                        d = minf(sd_segment(lx, ly, 8.8f, 3.2f, 5.0f, 7.0f),
+                                 sd_segment(lx, ly, 5.0f, 7.0f, 8.8f, 10.8f)) - 0.78f;
                     } else {
                         d = minf(sd_segment(lx, ly, 3.2f, 9.0f, 7.0f, 5.0f),
                                  sd_segment(lx, ly, 7.0f, 5.0f, 10.8f, 9.0f)) - 0.78f;
                     }
                     cov += sdf_cov(d, dpr);
+                }
+            }
+            buf[y * sz + x] = cov * 0.25f;
+        }
+    }
+    upload_white_mask(r, slot, sz, buf);
+    free(buf);
+}
+
+static void raster_close_x(mzt_renderer *r, uint32_t slot, int sz) {
+    if (sz <= 0) return;
+    float *buf = (float *)calloc((size_t)sz * (size_t)sz, sizeof(*buf));
+    if (buf == NULL) return;
+    float dpr = (float)sz / 14.0f;
+    static const float off[2] = {0.25f, 0.75f};
+    for (int y = 0; y < sz; ++y) {
+        for (int x = 0; x < sz; ++x) {
+            float cov = 0.0f;
+            for (int sy = 0; sy < 2; ++sy) {
+                for (int sx = 0; sx < 2; ++sx) {
+                    float lx = ((float)x + off[sx]) / dpr;
+                    float ly = ((float)y + off[sy]) / dpr;
+                    float x1 = sd_segment(lx, ly, 3.5f, 3.5f, 10.5f, 10.5f) - 0.84f;
+                    float x2 = sd_segment(lx, ly, 10.5f, 3.5f, 3.5f, 10.5f) - 0.84f;
+                    cov += sdf_cov(minf(x1, x2), dpr);
                 }
             }
             buf[y * sz + x] = cov * 0.25f;
@@ -1148,6 +1179,32 @@ static void raster_transport_and_mode_icons(mzt_renderer *r, int sz) {
             }
         }
         upload_white_mask(r, MZT_IMG_RADIO, sz, buf);
+    }
+
+    /* Autoplay indicator: crisp continuous infinity loop + subtle play triangle inside right loop */
+    {
+        static const float ptx[3] = {15.4f, 19.2f, 15.4f};
+        static const float pty[3] = {9.9f, 12.0f, 14.1f};
+        for (int y = 0; y < sz; ++y) {
+            for (int x = 0; x < sz; ++x) {
+                float cov = 0.0f;
+                for (int sy = 0; sy < 2; ++sy) {
+                    for (int sx = 0; sx < 2; ++sx) {
+                        float lx = ((float)x + off[sx]) / dpr;
+                        float ly = ((float)y + off[sy]) / dpr;
+                        float l_arc = sd_arc_ccw(lx, ly, 7.4f, 12.0f, 4.4f, 42.0f, 276.0f);
+                        float r_arc = sd_arc_ccw(lx, ly, 16.6f, 12.0f, 4.4f, 222.0f, 276.0f);
+                        float x_up = sd_segment(lx, ly, 10.6f, 15.0f, 13.4f, 9.0f);
+                        float x_dn = sd_segment(lx, ly, 10.6f, 9.0f, 13.4f, 15.0f);
+                        float loop = minf(minf(l_arc, r_arc), minf(x_up, x_dn)) - 0.92f;
+                        float tri = sd_polygon(lx, ly, ptx, pty, 3);
+                        cov += sdf_cov(minf(loop, tri), dpr);
+                    }
+                }
+                buf[y * sz + x] = cov * 0.25f;
+            }
+        }
+        upload_white_mask(r, MZT_IMG_AUTOPLAY, sz, buf);
     }
 
     free(buf);
@@ -2233,8 +2290,11 @@ void mzt_icon_bank_sync(mzt_icon_bank *bank, mzt_renderer *r, const mzt_theme *t
         raster_chevron(r, MZT_IMG_CHEVRON_DOWN, chev_sz, 0);
         raster_chevron(r, MZT_IMG_CHEVRON_RIGHT, chev_sz, 1);
         raster_chevron(r, MZT_IMG_UP_ARROW, chev_sz, 2);
+        raster_chevron(r, MZT_IMG_CHEVRON_UP, chev_sz, 3);
+        raster_chevron(r, MZT_IMG_CHEVRON_LEFT, chev_sz, 4);
         raster_check(r, MZT_IMG_CHECK, chev_sz);
         raster_clear_x(r, MZT_IMG_CLEAR_X, chev_sz);
+        raster_close_x(r, MZT_IMG_CLOSE_X, chev_sz);
         raster_nav_icons(r, nav_sz);
         raster_transport_and_mode_icons(r, trans_sz);
         raster_view_icons(r, view_sz);

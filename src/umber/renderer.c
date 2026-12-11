@@ -260,6 +260,14 @@ static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
     };
+    static const char *const sans_med[] = {
+        "/usr/share/fonts/noto/NotoSans-Medium.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    };
+    static const char *const sans_semi[] = {
+        "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
+        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+    };
     static const char *const sans_bold[] = {
         "/usr/share/fonts/noto/NotoSans-Bold.ttf",
         "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
@@ -283,6 +291,12 @@ static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX
         "/usr/share/fonts/noto-cjk/NotoSansCJKjp-Regular.otf",
         "/usr/share/fonts/OTF/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+    };
+    static const char *const cjk_med[] = {
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Medium.ttc",
+        "/usr/share/fonts/OTF/NotoSansCJK-Medium.ttc",
     };
     static const char *const cjk_bold[] = {
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
@@ -336,11 +350,15 @@ static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX
     };
 
     const char *sys_sr = first_existing(sans_reg, sizeof(sans_reg) / sizeof(*sans_reg));
-    const char *p_sr = file_exists(font_override) ? font_override : sys_sr;
+    const bool has_override = file_exists(font_override);
+    const char *p_sr = has_override ? font_override : sys_sr;
+    const char *p_sm = has_override ? p_sr : first_existing(sans_med, sizeof(sans_med) / sizeof(*sans_med));
+    const char *p_ss = has_override ? p_sr : first_existing(sans_semi, sizeof(sans_semi) / sizeof(*sans_semi));
     const char *p_sb = first_existing(sans_bold, sizeof(sans_bold) / sizeof(*sans_bold));
     const char *p_mr = first_existing(mono_reg, sizeof(mono_reg) / sizeof(*mono_reg));
     const char *p_mb = first_existing(mono_bold, sizeof(mono_bold) / sizeof(*mono_bold));
     const char *p_cr = first_existing(cjk_reg, sizeof(cjk_reg) / sizeof(*cjk_reg));
+    const char *p_cm = first_existing(cjk_med, sizeof(cjk_med) / sizeof(*cjk_med));
     const char *p_cb = first_existing(cjk_bold, sizeof(cjk_bold) / sizeof(*cjk_bold));
     const char *p_thr = first_existing(thai_reg, sizeof(thai_reg) / sizeof(*thai_reg));
     const char *p_thb = first_existing(thai_bold, sizeof(thai_bold) / sizeof(*thai_bold));
@@ -402,10 +420,14 @@ static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX
 #endif
 
     if (sys_sr == NULL) sys_sr = p_sr;
+    if (p_sm == NULL) p_sm = p_sr;
     if (p_sb == NULL) p_sb = p_sr;
+    if (p_ss == NULL) p_ss = p_sb;
     if (p_mr == NULL) p_mr = sys_sr;
     if (p_mb == NULL) p_mb = p_mr;
     if (p_cb == NULL) { p_cb = p_cr; idx_cb = idx_cr; }
+    long idx_cm = idx_cr;
+    if (p_cm == NULL) { p_cm = p_cr; idx_cm = idx_cr; }
     if (p_thb == NULL) { p_thb = p_thr; idx_thb = idx_thr; }
     if (p_arb == NULL) { p_arb = p_arr; idx_arb = idx_arr; }
     if (p_dvb == NULL) { p_dvb = p_dvr; idx_dvb = idx_dvr; }
@@ -425,10 +447,13 @@ static int resolve_faces(const char *font_override, umber_face out_faces[MZT_MAX
         uint32_t script_bit;
     } specs[] = {
         {p_sr,   0L,      0,                              400, 0, MZT_SCRIPT_BASE},
+        {p_sm,   0L,      0,                              500, 0, MZT_SCRIPT_BASE},
+        {p_ss,   0L,      0,                              600, 0, MZT_SCRIPT_BASE},
         {p_sb,   0L,      0,                              700, 0, MZT_SCRIPT_BASE},
         {p_mr,   0L,      1,                              400, 0, MZT_SCRIPT_BASE},
         {p_mb,   0L,      1,                              700, 0, MZT_SCRIPT_BASE},
         {p_cr,   idx_cr,  MZT_FALLBACK_CJK_FAMILY,        400, 0, MZT_SCRIPT_CJK},
+        {p_cm,   idx_cm,  MZT_FALLBACK_CJK_FAMILY,        500, 0, MZT_SCRIPT_CJK},
         {p_cb,   idx_cb,  MZT_FALLBACK_CJK_FAMILY,        700, 0, MZT_SCRIPT_CJK},
         {p_thr,  idx_thr, MZT_FALLBACK_THAI_FAMILY,       400, 0, MZT_SCRIPT_THAI},
         {p_thb,  idx_thb, MZT_FALLBACK_THAI_FAMILY,       700, 0, MZT_SCRIPT_THAI},
