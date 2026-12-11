@@ -4282,7 +4282,7 @@ static void reset_history_pane(mzt_history_pane *pane) {
     (void)mzt_overlay_sb_mouse_up(&pane->tabs[0].sb);
 }
 
-void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc) {
+void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     int surface = history_surface(ui);
     if (surface == 0 || st == NULL || st->conn != MZT_CONN_CONNECTED ||
@@ -4310,6 +4310,12 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc) {
         return;
     }
 
+    if (ui->history_subtab == 1 && st->scrobbler_backfill.running &&
+        now_ms - ui->live_ext_signin_poll_ms >= 1200.0) {
+        ui->live_ext_signin_poll_ms = now_ms;
+        (void)mzt_ipc_fetch_scrobblers(ipc);
+    }
+
     if (ui->history_subtab == 0 && st->history_read == MZT_READ_READY && st->history_has_more &&
         pane->drawn_query_serial == st->history_query_serial && ui->active_modal != MZT_MODAL_CONFIRM_FORGET) {
         const mzt_history_scroll *scroll = &pane->tabs[0];
@@ -4323,7 +4329,7 @@ void mzt_ui_sync_history(mzt_ui *ui, mzt_ipc *ipc) {
 
 void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     if (ui == NULL || ipc == NULL) return;
-    mzt_ui_sync_history(ui, ipc);
+    mzt_ui_sync_history(ui, ipc, now_ms);
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
     mzt_rs_queue_sync(ui, st);
     mzt_rs_queue_step_action(ui, ipc, now_ms);
@@ -7160,7 +7166,7 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
         if (pane != NULL) mzt_smooth_cancel(&pane->tabs[ui->history_subtab].smooth);
         ui->history_subtab = hit->kind == MZT_HHIT_TAB_LOG ? 0 : 1;
         ui->hist_dest_popover_open = false;
-        mzt_ui_sync_history(ui, ipc);
+        mzt_ui_sync_history(ui, ipc, mzt_now_ms());
         return true;
     case MZT_HHIT_DEST_BTN:
         ui->hist_dest_popover_open = !ui->hist_dest_popover_open;
@@ -7211,7 +7217,7 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
         return true;
     case MZT_HHIT_BTN_REFRESH:
         ui->live_history_dirty = true;
-        mzt_ui_sync_history(ui, ipc);
+        mzt_ui_sync_history(ui, ipc, mzt_now_ms());
         return true;
     case MZT_HHIT_SCROB_TOGGLE:
         if (ipc != NULL && st != NULL && hit->index >= 0 && (size_t)hit->index < st->scrobbler_count) {

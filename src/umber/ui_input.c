@@ -3974,7 +3974,7 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         ui->history_subtab = action_id == MZT_ACT_HIST_LOG ? 0 : 1;
         ui->active_modal = MZT_MODAL_SCROBBLING;
         ui->live_history_dirty = true;
-        mzt_ui_sync_history(ui, ipc);
+        mzt_ui_sync_history(ui, ipc, mzt_now_ms());
         break;
     case MZT_ACT_HIST_ADD_SCROBBLER:
         mzt_dialogs_open_scrobble_creds(ui, NULL, ipc, win);
@@ -3983,7 +3983,7 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         mzt_close_all_popups(ui);
         ui->history_subtab = 1;
         ui->active_modal = MZT_MODAL_SCROBBLING;
-        mzt_ui_sync_history(ui, ipc);
+        mzt_ui_sync_history(ui, ipc, mzt_now_ms());
         if (ipc != NULL) {
             if (st == NULL || !st->scrobbler_backfill.running) {
                 (void)mzt_ipc_scrobbler_backfill_start(ipc, ui->scrobbler_backfill_svc_idx == 1 ? "lastfm" : "listenbrainz");
@@ -4125,7 +4125,7 @@ static bool handle_modal_click(mzt_ui *ui, float mx, float my, mzt_ipc *ipc, SDL
             ui->hist_dest_popover_open = false;
             ui->active_modal = MZT_MODAL_NONE;
             mzt_ui_cancel_modal_sb_drags(ui);
-            mzt_ui_sync_history(ui, ipc);
+            mzt_ui_sync_history(ui, ipc, mzt_now_ms());
             return true;
         }
         mzt_history_scroll *scroll = &ui->history_modal.tabs[ui->history_subtab];
@@ -4420,14 +4420,14 @@ static bool handle_floating_popups_click(mzt_ui *ui, float mx, float my, mzt_ipc
             float py = ui->popup_hist_dest_rect.y;
             if (my >= py + 4.0f && my < py + 28.0f) {
                 mzt_hist_dest_clear(ui);
-                mzt_ui_sync_history(ui, ipc);
+                mzt_ui_sync_history(ui, ipc, mzt_now_ms());
                 return true;
             }
             if (st != NULL && my >= py + 37.0f) {
                 int idx = (int)floorf((my - (py + 37.0f)) / 24.0f);
                 if (idx >= 0 && (size_t)idx < st->scrobbler_count) {
                     mzt_hist_dest_toggle(ui, st->scrobblers[idx].id);
-                    mzt_ui_sync_history(ui, ipc);
+                    mzt_ui_sync_history(ui, ipc, mzt_now_ms());
                 }
             }
             return true;

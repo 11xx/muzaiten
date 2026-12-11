@@ -919,7 +919,7 @@ static bool smoke_history_hydration(mzt_renderer *rnd, int width, int height) {
         !smoke_reply(peer, ipc, single, empty) || st->history_count != 3U ||
         !mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
     send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, dest_box.x - 2.0f, dest_box.y, 1);
-    mzt_ui_sync_history(ui, ipc);
+    mzt_ui_sync_history(ui, ipc, mzt_now_ms());
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     uint64_t page = smoke_history_query(wire, 3, "alpha", "beta");
     fixture.len = 0U;
@@ -985,11 +985,37 @@ static bool smoke_history_hydration(mzt_renderer *rnd, int width, int height) {
     step = "workspace entry uses the same filter and initial reads";
     send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
     mzt_ui_set_view(ui, MZT_VIEW_HISTORY);
-    mzt_ui_sync_history(ui, ipc);
+    mzt_ui_sync_history(ui, ipc, mzt_now_ms());
     (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
     if (smoke_history_query(wire, 0, "alpha", "beta") == 0U ||
         smoke_command_id(wire, "history-stats") == 0U ||
         smoke_command_id(wire, "scrobblers-status") == 0U) goto done;
+
+    for (int modal = 0; modal < 2; ++modal) {
+        step = modal ? "modal backfill setup" : "workspace backfill setup";
+        if (modal) {
+            (void)mzt_ui_execute_menu_action(ui, MZT_ACT_HIST_SCROBBLERS, ipc, NULL);
+        } else if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+                   !smoke_click_history(ui, ipc, MZT_HHIT_TAB_SCROB, -1)) {
+            goto done;
+        }
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        if (mzt_ui_active_history_pane(ui) != (modal ? &ui->history_modal : &ui->history_view) ||
+            !smoke_reply(peer, ipc, smoke_command_id(wire, "scrobblers-status"),
+                         "\"ok\":true,\"destinations\":[],\"backfill\":{\"running\":true}") ||
+            !st->scrobbler_backfill.running) goto done;
+
+        step = modal ? "modal backfill poll" : "workspace backfill poll";
+        ui->live_ext_signin_poll_ms = 1000.0;
+        mzt_ui_sync_live_ipc(ui, ipc, 2199.0);
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        if (smoke_command_id(wire, "scrobblers-status") != 0U) goto done;
+        mzt_ui_sync_live_ipc(ui, ipc, 2200.0);
+        (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+        if (smoke_command_id(wire, "scrobblers-status") == 0U ||
+            ui->live_ext_signin_poll_ms != 2200.0) goto done;
+    }
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
 
     step = "vault refresh after extension revision advances";
     send_key_ev(ui, ipc, SDLK_A, SDL_KMOD_CTRL | SDL_KMOD_SHIFT);
