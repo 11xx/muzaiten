@@ -1766,6 +1766,62 @@ QJsonObject RuntimeIpcV2::trackToJson(const Track &track, int index, const Track
     return json;
 }
 
+namespace {
+QJsonObject trackSessionJson(const ExtensionCatalogue::Session &session)
+{
+    return {{QStringLiteral("extension_id"), session.extension},
+            {QStringLiteral("connection_id"), session.connection.id},
+            {QStringLiteral("connection_generation"), session.connection.generation},
+            {QStringLiteral("process_generation"), static_cast<qint64>(session.processGeneration)}};
+}
+}
+
+void RuntimeIpcV2::addTrackNavigation(QJsonObject &json, const Track &track) const
+{
+    const bool service = track.hasServiceSource() || !track.extensionListingId.isEmpty() || isExtensionMedia(track.path);
+    if (!service) {
+        if ((track.localFile && !track.localFile->adHoc && track.localCatalogue)
+            || (!m_core.m_catalogueOwner && m_core.m_database && !track.path.isEmpty()
+                && !m_core.m_database->trackForPath(track.path).path.isEmpty()))
+            json.insert(QStringLiteral("local_library"), true);
+        return;
+    }
+    if (!m_core.m_extensions || track.queueOccurrenceId.isEmpty()) return;
+
+    if (track.extensionEntities) {
+        const auto session = m_core.m_extensions->readyTrackSession(track, ExtensionCatalogue::capability);
+        if (session && track.extensionEntities->extension == session->extension) {
+            using enum ExtensionCatalogue::SubjectKind;
+            const auto targetFor = [&](const EntityReference &ref, ExtensionCatalogue::SubjectKind kind) {
+                const QString dest = m_core.m_extensions->declaredEntityDestination(*session, {ref, kind});
+                if (dest.isEmpty()) return QJsonObject{};
+                auto target = trackSessionJson(*session);
+                target.insert(QStringLiteral("type"), QStringLiteral("catalogue-detail"));
+                target.insert(QStringLiteral("destination"), dest);
+                target.insert(QStringLiteral("service"), ref.service);
+                target.insert(QStringLiteral("item"), ref.item);
+                target.insert(QStringLiteral("key"), ref.key);
+                target.insert(QStringLiteral("kind"), subjectKindName(kind));
+                return target;
+            };
+            QJsonObject links;
+            for (const auto &artist : track.extensionEntities->artists) {
+                const auto target = targetFor(artist, Artist);
+                if (target.isEmpty()) continue;
+                links.insert(QStringLiteral("artist"), target);
+                break;
+            }
+            if (track.extensionEntities->release) {
+                const auto target = targetFor(*track.extensionEntities->release, Release);
+                if (!target.isEmpty()) links.insert(QStringLiteral("album"), target);
+            }
+            if (!links.isEmpty()) json.insert(QStringLiteral("entity_links"), links);
+        }
+    }
+    if (const auto radio = m_core.m_extensions->readyTrackSession(track, QStringLiteral("radio")))
+        json.insert(QStringLiteral("extension_radio"), trackSessionJson(*radio));
+}
+
 QJsonObject RuntimeIpcV2::serializeTrack(const Track &track, int index) const
 {
     TrackJsonContext ctx;
@@ -2653,6 +2709,7 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("extension-vault-lock")) return handleExtensionVaultLock();
 
     // Radio, Taste, Ranking, Genre Curation
+    if (command == QLatin1String("extension-radio-start")) return handleExtensionRadioStart(args, effectiveActor);
     if (command == QLatin1String("radio-status")) return handleRadioStatus();
     if (command == QLatin1String("radio-toggle")) return handleRadioToggle(args);
     if (command == QLatin1String("radio-refresh")) return handleRadioRefresh(args);
@@ -3233,6 +3290,9 @@ QJsonObject RuntimeIpcV2::handleLibraryTrackDetails(const QJsonObject &args)
             : bundle.track.title;
 
         QJsonObject trackObj = trackToJson(bundle.track, -1, &ctx);
+        addTrackNavigation(trackObj, bundle.track);
+        if (bundle.origin == QLatin1String("library") && !bundle.track.hasServiceSource())
+            trackObj.insert(QStringLiteral("local_library"), true);
         if (!composer.isEmpty()) trackObj.insert(QStringLiteral("composer"), composer);
         if (!genreJoined.isEmpty()) trackObj.insert(QStringLiteral("genre"), genreJoined);
         if (!comment.isEmpty()) trackObj.insert(QStringLiteral("comment"), comment);
@@ -9855,8 +9915,71 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueSearch(const QJsonObject &args
     return {};
 }
 
+const Track *RuntimeIpcV2::navigationTrack(const QJsonObject &args) const
+{
+    const QString occurrence = args.value(QStringLiteral("occurrence_id")).toString();
+    if (!m_core.m_player || occurrence.isEmpty()) return nullptr;
+    const int index = m_core.m_player->indexOfOccurrence(occurrence);
+    if (index < 0) return nullptr;
+    return &m_core.m_player->queue().at(index);
+}
+
+QJsonObject RuntimeIpcV2::handleTrackEntityDetail(const QJsonObject &args)
+{
+    const auto *track = navigationTrack(args);
+    const QString field = args.value(QStringLiteral("field")).toString();
+    const auto target = args.value(QStringLiteral("target")).toObject();
+    if (!track || target.isEmpty() || (field != QLatin1String("artist") && field != QLatin1String("album")))
+        return makeError(QStringLiteral("Track entity link is no longer available"), QStringLiteral("stale_navigation"));
+
+    // The visible row's authorization must still match the exact occurrence and live session.
+    QJsonObject navigation;
+    addTrackNavigation(navigation, *track);
+    const auto current = navigation.value(QStringLiteral("entity_links")).toObject().value(field).toObject();
+    if (current != target)
+        return makeError(QStringLiteral("Track entity link is no longer available"), QStringLiteral("stale_navigation"));
+    const auto session = m_core.m_extensions->readyTrackSession(*track, ExtensionCatalogue::capability);
+    const auto kind = parseSubjectKind(target.value(QStringLiteral("kind")).toString());
+    if (!session || !kind)
+        return makeError(QStringLiteral("Track entity link is no longer available"), QStringLiteral("stale_navigation"));
+
+    const auto routeId = QUuid::createUuid();
+    const QString destination = target.value(QStringLiteral("destination")).toString();
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+
+    CatalogueRouteState state;
+    state.routeId = routeId;
+    state.clientId = m_core.m_ipc->currentIpcClientId();
+    state.extensionId = session->extension;
+    state.destination = destination;
+    state.nextSerial = 1;
+    state.initialConsumed = true;
+    state.pending.push_back({1, true, false, [this, routeId, destination, extension = session->extension,
+                                             reply = std::move(reply)](QJsonObject result) {
+        if (result.contains(QStringLiteral("error"))) {
+            m_catalogueRoutes.remove(routeId);
+            m_core.m_extensions->closeCatalogueRoute(routeId);
+        } else {
+            result.insert(QStringLiteral("extension_id"), extension);
+            result.insert(QStringLiteral("destination"), destination);
+        }
+        reply(std::move(result));
+    }});
+    m_catalogueRoutes.insert(routeId, std::move(state));
+    m_core.m_extensions->openCatalogueDetailRoute(routeId, 1, *session, destination, {{
+        target.value(QStringLiteral("service")).toString(),
+        target.value(QStringLiteral("item")).toString(),
+        target.value(QStringLiteral("key")).toString()}, *kind});
+    return {};
+}
+
 QJsonObject RuntimeIpcV2::handleExtensionCatalogueDetail(const QJsonObject &args)
 {
+    if (args.contains(QStringLiteral("target"))) return handleTrackEntityDetail(args);
     if (m_core.m_extensions == nullptr) return makeError(QStringLiteral("Extensions host is unavailable"));
     const QUuid routeId = QUuid::fromString(args.value(QStringLiteral("route_id")).toString());
     auto it = m_catalogueRoutes.find(routeId);
@@ -10573,6 +10696,46 @@ QJsonObject RuntimeIpcV2::handleRadioToggle(const QJsonObject &args)
     QJsonObject out = radioStatusJson();
     out.insert(QStringLiteral("action"), QStringLiteral("started"));
     return out;
+}
+
+QJsonObject RuntimeIpcV2::handleExtensionRadioStart(const QJsonObject &args, const QString &actor)
+{
+    const auto *track = navigationTrack(args);
+    const auto session = track && m_core.m_extensions
+        ? m_core.m_extensions->readyTrackSession(*track, QStringLiteral("radio")) : std::nullopt;
+    if (!session)
+        return makeError(QStringLiteral("Extension radio is unavailable for this track"), QStringLiteral("unavailable"));
+    if (args.value(QStringLiteral("target")).toObject() != trackSessionJson(*session))
+        return makeError(QStringLiteral("Extension radio target is stale"), QStringLiteral("stale_connection"));
+
+    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
+    if (!reply) {
+        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+    }
+    const auto media = MediaRef::fromUri(track->path);
+    const auto occurrence = track->queueOccurrenceId;
+    const auto revision = m_core.m_player->queueRevision();
+    ExtensionRadioSeed seed;
+    seed.kind = QStringLiteral("item");
+    seed.id = media->item;
+    m_core.m_extensions->startExtensionRadio(session->extension, seed, {},
+        [this, session, occurrence, revision, actor, reply = std::move(reply)](auto result) {
+            if (!result.ok() || !result.value)
+                return reply(makeError(result.error.message.isEmpty() ? QStringLiteral("Extension radio could not start")
+                                                                      : result.error.message, result.error.code));
+            if (result.value->tracks.isEmpty())
+                return reply(makeError(QStringLiteral("Extension radio returned no tracks"), QStringLiteral("empty-radio")));
+            const auto *current = navigationTrack({{QStringLiteral("occurrence_id"), occurrence}});
+            if (!current || m_core.m_player->queueRevision() != revision
+                || m_core.m_extensions->readyTrackSession(*current, QStringLiteral("radio")) != session)
+                return reply(makeError(QStringLiteral("Extension radio target changed"), QStringLiteral("stale_navigation")));
+            auto receipt = m_core.submitQueueTracks(result.value->tracks, AppCore::QueuePlacement::Replace, true, 0, actor);
+            receipt.insert(QStringLiteral("started"), true);
+            receipt.insert(QStringLiteral("title"), result.value->title);
+            reply(std::move(receipt));
+        }, session->connection.id);
+    return {};
 }
 
 QJsonObject RuntimeIpcV2::handleRadioRefresh(const QJsonObject &args)

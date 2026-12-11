@@ -4561,6 +4561,10 @@ bool PlayerCore::mergeExtensionTrackMetadata(const QVector<Track> &updates)
             dst.discNumber = src.discNumber;
             changed = true;
         }
+        if (!dst.extensionEntities && src.extensionEntities) {
+            dst.extensionEntities = src.extensionEntities;
+            changed = true;
+        }
         if (dst.extensionAlbumKey.isEmpty() && !src.extensionAlbumKey.isEmpty()) {
             dst.extensionAlbumKey = src.extensionAlbumKey;
             changed = true;

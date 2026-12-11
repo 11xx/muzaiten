@@ -4650,6 +4650,39 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         }
     }
 
+    if (ui->live_seen_track_link_seq != st->ext_track_link_seq) {
+        ui->live_seen_track_link_seq = st->ext_track_link_seq;
+        mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+        const mzt_ext_info *extension = mzt_pick_browsable_ext(st);
+        int dest = extension != NULL && strcmp(extension->id, st->ext_active_id) == 0
+            ? mzt_ext_find_dest_index(extension, st->ext_destination) : -1;
+        ui->ext_subtab = dest >= 0 ? dest : 0;
+        ui->live_ext_subtab_sent = ui->ext_subtab;
+        cat_copy(ui->live_ext_opened_id, sizeof(ui->live_ext_opened_id), st->ext_active_id);
+        cat_copy(ui->ext_active_dest, sizeof(ui->ext_active_dest), st->ext_destination);
+        cat_copy(ui->live_ext_dest_sent, sizeof(ui->live_ext_dest_sent), st->ext_destination);
+        ui->ext_scroll_y = 0.0;
+        mzt_smooth_cancel(&ui->ext_smooth);
+        mzt_ext_sel_clear(ui);
+        ui->ext_sort_col = MZT_CK_TRACK;
+        ui->ext_sort_desc = false;
+        ui->ext_auto_paginated_cursor[0] = '\0';
+        mzt_ext_nav_clear(ui);
+        if (st->ext_has_detail_root) {
+            const mzt_ext_item *root = &st->ext_detail_root;
+            mzt_ext_nav_entry nav = {.is_detail = true};
+            cat_copy(nav.extension_id, sizeof(nav.extension_id), st->ext_active_id);
+            cat_copy(nav.destination, sizeof(nav.destination), st->ext_destination);
+            cat_copy(nav.service, sizeof(nav.service), root->service);
+            cat_copy(nav.item_type, sizeof(nav.item_type), root->item_type);
+            cat_copy(nav.key, sizeof(nav.key), root->key);
+            cat_copy(nav.kind, sizeof(nav.kind), root->kind);
+            cat_copy(nav.title, sizeof(nav.title), st->ext_detail_title);
+            (void)mzt_ext_nav_push(ui, &nav);
+        }
+        (void)mzt_ipc_ext_accounts_list(ipc, st->ext_active_id);
+    }
+
     /* 7. Live Extensions Catalogue, Dropdown & Extensions Manager sync (wakes lazy-stopped extensions on demand). */
     if (ui->view == MZT_VIEW_EXTENSIONS || ui->active_sheet == MZT_SHEET_AUTH || ui->ext_dropdown_open) {
         if (!ui->live_ext_list_requested || ui->live_seen_ext_rev != st->extensions_push_rev) {

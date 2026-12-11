@@ -11,6 +11,7 @@ inline void applyPublicListingRoute(Track &track, const ServiceRouteResult &rout
     if (previous && previous->extensionId != route.extensionId) {
         track.extensionAlbumKey.clear();
         track.extensionArtistKey.clear();
+        track.extensionEntities.reset();
         track.extensionArtworkRef.clear();
         track.extensionArtworkSha256.clear();
         track.extensionArtworkWidth = 0;

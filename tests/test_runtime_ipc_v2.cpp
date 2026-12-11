@@ -31,6 +31,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
+#include <QUrl>
 #include <QUuid>
 #include <QVector>
 
@@ -841,6 +842,8 @@ private slots:
     void slice5DialogsAndScrobblers();
     void uiLegacySettingsExportReadOnly();
     void multiPageExtensionDetailDirectActions();
+    void trackEntityLinks_data();
+    void trackEntityLinks();
     void typedTrackDetailsAndErrors();
     void coreExtensionAndTrackSwitchRatings();
 };
@@ -4680,6 +4683,260 @@ for line in sys.stdin:
     const QJsonObject shutdownRep = admin.request(QStringLiteral("runtime-shutdown"), {{QStringLiteral("wait"), true}});
     QVERIFY(shutdownRep.value(QStringLiteral("ok")).toBool());
     QVERIFY(shutdownRep.value(QStringLiteral("clean")).toBool());
+}
+
+void RuntimeIpcV2Test::trackEntityLinks_data()
+{
+    QTest::addColumn<QString>("service");
+    QTest::addColumn<QString>("artistService");
+    QTest::addColumn<QString>("artistItem");
+    QTest::addColumn<QString>("releaseItem");
+    QTest::addColumn<bool>("grantRadio");
+    QTest::newRow("ytm-shaped-legacy") << QStringLiteral("youtube-music") << QStringLiteral("youtube")
+        << QStringLiteral("channel") << QStringLiteral("album") << true;
+    QTest::newRow("synthetic-core") << QStringLiteral("test-music") << QStringLiteral("test-music")
+        << QStringLiteral("performer") << QStringLiteral("edition") << false;
+}
+
+void RuntimeIpcV2Test::trackEntityLinks()
+{
+    using namespace Qt::StringLiterals;
+    QFETCH(QString, service);
+    QFETCH(QString, artistService);
+    QFETCH(QString, artistItem);
+    QFETCH(QString, releaseItem);
+    QFETCH(bool, grantRadio);
+    RuntimeFixture fx;
+    QVERIFY(grantRadio ? fx.seed() : fx.seedCore());
+    const QString audioPath = QDir(fx.tempDir.path()).filePath(u"entity-playback.wav"_s);
+    QVERIFY(writeSilentWav(audioPath, 60000));
+    const QString id = u"fixture.ipc.entity-links"_s;
+    const QDir extensionDir(QDir(fx.stateRoot).filePath(u"data/extensions"_s));
+    QVERIFY(QDir().mkpath(extensionDir.path()));
+    const QString helper = QDir(fx.tempDir.path()).filePath(u"entity-helper.py"_s);
+    QFile py(helper);
+    QVERIFY(py.open(QIODevice::WriteOnly));
+    const QByteArray script = R"PY(#!/usr/bin/python3
+import json, sys
+
+owner, service, artist_service, artist_item, release_item, media_url = sys.argv[1:]
+context = {}
+def send(kind, **body):
+    print(json.dumps(dict(v=1, type=kind, **body)), flush=True)
+def ref(service, item, key):
+    return dict(service=service, item=item, key=key)
+def track(key, typed):
+    credit = {"name": "Artist Alpha"}
+    release = {"title": "Album One"}
+    if typed:
+        credit["artist"] = ref(artist_service, artist_item, "artist-42")
+        release["ref"] = ref(service, release_item, "edition-13")
+    elif key == "radio-error":
+        credit["artist"] = ref(artist_service, "undeclared-performer", "artist-42")
+        release["ref"] = ref(service, "undeclared-edition", "edition-13")
+    return {
+        "ref": ref(service, "recording", key), "subject_kind": "recording", "scope": "account",
+        "fields": {"title": key, "duration_ms": 10000, "credits": [credit]},
+        "release": release,
+        "listing": dict(ref(service, "recording", key), scope="account", playable=True),
+    }
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    kind = msg["type"]
+    if kind == "hello":
+        send("hello", protocol_version=1, extension={"id": owner, "version": "1.0.0"},
+             capabilities=msg["granted"])
+        send("request", id=41, method="connections.open", deadline_ms=4000,
+             params={"account": "entity-account", "name": "Entity account"})
+    elif kind == "reply" and msg["id"] == 41:
+        data = msg.get("result", {})
+        context = {"connection": data["connection"], "generation": data["generation"]}
+        for capability in ("catalogue", "media.resolve"):
+            send("notify", name="status", data=dict(context, capability=capability, state="ready"))
+    elif kind == "request":
+        rid = msg["id"]
+        method = msg["method"]
+        params = msg.get("params", {})
+        if method == "catalogue.page":
+            send("reply", id=rid, result=dict(context, items=[
+                track("linked", True), track("plain", False), track("radio-error", False)], next=None))
+        elif method == "catalogue.detail":
+            subject = params["ref"]
+            if subject["key"] == "go-unready":
+                send("notify", name="status", data=dict(context, capability="catalogue", state="unavailable"))
+                send("reply", id=rid, error=dict(context, code="unavailable"))
+            elif subject in (ref(artist_service, artist_item, "artist-42"), ref(service, release_item, "edition-13")):
+                kind = "artist" if subject["item"] == artist_item else "release"
+                send("reply", id=rid, result=dict(context, item=dict(
+                    ref=subject, subject_kind=kind, scope="account",
+                    fields={("name" if kind == "artist" else "title"): "Exact detail"})))
+            else:
+                send("reply", id=rid, error=dict(context, code="unknown_item"))
+        elif method == "radio.start" and params["seed"] == {"kind": "item", "id": "linked"}:
+            send("reply", id=rid, result=dict(context, session_id="radio-1", title="Fixture Radio",
+                                             tracks=[{"item": "radio-pick", "title": "Radio Pick"}]))
+        elif method == "radio.start":
+            send("reply", id=rid, error=dict(context, code="upstream_unavailable"))
+        elif method == "media.resolve":
+            send("reply", id=rid, result=dict(context, occurrence=params.get("occurrence", ""),
+                 handle=dict(url=media_url, ttl_ms=300000, report_context={})))
+        elif method == "shutdown":
+            send("reply", id=rid, result={})
+            break
+        else:
+            send("reply", id=rid, error=dict(context, code="unsupported"))
+)PY";
+    QCOMPARE(py.write(script), script.size());
+    py.close();
+    QVERIFY(QFile::setPermissions(helper, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+
+    const QJsonObject manifest{
+        {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Entity fixture"_s}, {u"version"_s, u"1.0.0"_s},
+        {u"executable"_s, helper},
+        {u"args"_s, QJsonArray{id, service, artistService, artistItem, releaseItem, QUrl::fromLocalFile(audioPath).toString()}},
+        {u"protocol_versions"_s, QJsonArray{1}},
+        {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"media.resolve"_s}},
+        {u"optional_capabilities"_s, QJsonArray{u"radio"_s}},
+        {u"services"_s, service == artistService ? QJsonArray{service} : QJsonArray{service, artistService}},
+        {u"service_items"_s, QJsonObject{
+            {u"recording"_s, QJsonObject{{u"service"_s, service}, {u"item"_s, u"recording"_s}, {u"playable"_s, true}}},
+            {u"artist"_s, QJsonObject{{u"service"_s, artistService}, {u"item"_s, artistItem}}},
+            {u"release"_s, QJsonObject{{u"service"_s, service}, {u"item"_s, releaseItem}}},
+        }},
+        {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+    };
+    QFile mf(extensionDir.filePath(id + u".extension.json"_s));
+    QVERIFY(mf.open(QIODevice::WriteOnly));
+    const auto bytes = QJsonDocument(manifest).toJson();
+    QCOMPARE(mf.write(bytes), bytes.size());
+    mf.close();
+
+    QVERIFY(fx.start());
+    JsonIpcClient client;
+    QVERIFY(client.connectTo(fx.socketPath));
+    const auto ok = [](const QJsonObject &reply) { return reply.value(u"ok"_s).toBool(); };
+    QVERIFY(ok(client.request(u"hello"_s, {{u"client_id"_s, u"entity-tests"_s}, {u"access_tier"_s, u"admin"_s}})));
+    QVERIFY(QTest::qWaitFor([&] { return client.request(u"extensions-status"_s).value(u"storage_ready"_s).toBool(); }, 10000));
+    QVERIFY(ok(client.request(u"extensions-enable"_s, {
+        {u"id"_s, id}, {u"grants"_s, grantRadio ? QJsonArray{u"radio"_s} : QJsonArray{}},
+    })));
+    QVERIFY(ok(client.request(u"extensions-connect"_s, {{u"id"_s, id}})));
+    QVERIFY(waitForExtensionCatalogueReady(client, id));
+
+    const auto opened = client.request(u"extension-catalogue-open"_s, {{u"extension_id"_s, id}, {u"destination"_s, u"home"_s}});
+    QVERIFY(ok(opened));
+    const auto route = opened.value(u"route_id"_s);
+    const auto page = client.request(u"extension-catalogue-browse"_s, {{u"route_id"_s, route}});
+    QVERIFY2(ok(page), qPrintable(QJsonDocument(page).toJson(QJsonDocument::Compact)));
+    const auto queued = client.request(u"extension-catalogue-direct-action"_s, {
+        {u"route_id"_s, route}, {u"serial"_s, page.value(u"serial"_s)}, {u"action"_s, u"play_now"_s},
+        {u"rows"_s, QJsonArray{0, 1, 2}},
+    });
+    QVERIFY2(ok(queued), qPrintable(QJsonDocument(queued).toJson(QJsonDocument::Compact)));
+    const auto tracks = [&] { return client.request(u"queue"_s).value(u"tracks"_s).toArray(); };
+    auto rows = tracks();
+    QCOMPARE(rows.size(), 3);
+    const auto linked = rows.at(0).toObject();
+    const auto plain = rows.at(1).toObject();
+    const auto radioError = rows.at(2).toObject();
+    const auto links = linked.value(u"entity_links"_s).toObject();
+    QVERIFY2(!links.isEmpty(), qPrintable(QJsonDocument(linked).toJson(QJsonDocument::Compact)));
+    QVERIFY(!plain.contains(u"entity_links"_s));
+    QVERIFY(!plain.contains(u"local_library"_s));
+    QVERIFY(!radioError.contains(u"entity_links"_s));
+    QCOMPARE(linked.contains(u"extension_radio"_s), grantRadio);
+    const auto details = client.request(u"library-track-details"_s, {{u"path"_s, linked.value(u"path"_s)}});
+    QCOMPARE(details.value(u"track"_s).toObject().value(u"entity_links"_s).toObject(), links);
+    QJsonObject statusTrack;
+    QVERIFY2(QTest::qWaitFor([&] {
+        statusTrack = client.request(u"status"_s).value(u"track"_s).toObject();
+        return statusTrack.value(u"occurrence_id"_s) == linked.value(u"occurrence_id"_s);
+    }, 8000), qPrintable(QJsonDocument(statusTrack).toJson(QJsonDocument::Compact)));
+    QCOMPARE(statusTrack.value(u"entity_links"_s).toObject(), links);
+
+    const auto navigate = [&](const QJsonValue &occurrence, const QString &field, const QJsonObject &target) {
+        return client.request(u"extension-catalogue-detail"_s, {
+            {u"occurrence_id"_s, occurrence}, {u"field"_s, field}, {u"target"_s, target},
+        });
+    };
+    for (const auto &field : {u"artist"_s, u"album"_s}) {
+        const bool artist = field == u"artist"_s;
+        const auto target = links.value(field).toObject();
+        QCOMPARE(target.value(u"service"_s).toString(), artist ? artistService : service);
+        QCOMPARE(target.value(u"item"_s).toString(), artist ? artistItem : releaseItem);
+        QCOMPARE(target.value(u"key"_s).toString(), artist ? u"artist-42"_s : u"edition-13"_s);
+        const auto result = navigate(linked.value(u"occurrence_id"_s), field, target);
+        QVERIFY2(ok(result), qPrintable(QJsonDocument(result).toJson(QJsonDocument::Compact)));
+        QCOMPARE(result.value(u"extension_id"_s).toString(), id);
+        QVERIFY(result.value(u"route_id"_s) != route);
+        QVERIFY(ok(client.request(u"extension-catalogue-close"_s, {{u"route_id"_s, result.value(u"route_id"_s)}})));
+    }
+
+    const auto artist = links.value(u"artist"_s).toObject();
+    QVERIFY(!ok(navigate(plain.value(u"occurrence_id"_s), u"artist"_s, artist)));
+    for (const auto &key : {u"connection_id"_s, u"connection_generation"_s, u"process_generation"_s, u"extension_id"_s}) {
+        auto stale = artist;
+        stale[key] = artist.value(key).isString() ? QJsonValue(u"other-owner"_s)
+                                                  : QJsonValue(artist.value(key).toInteger() + 1);
+        QCOMPARE(navigate(linked.value(u"occurrence_id"_s), u"artist"_s, stale).value(u"code"_s).toString(),
+                 u"stale_navigation"_s);
+    }
+
+    QVERIFY(ok(client.request(u"queue-snapshot-save-as"_s, {{u"name"_s, u"Entity snapshot"_s}})));
+    QJsonArray saved;
+    QVERIFY(QTest::qWaitFor([&] {
+        saved = client.request(u"queue-snapshots-list"_s).value(u"saved"_s).toArray();
+        return !saved.isEmpty();
+    }, 5000));
+    QVERIFY(ok(client.request(u"queue-replace"_s, {{u"paths"_s, QJsonArray{fx.track1Path}}})));
+    QVERIFY(ok(client.request(u"queue-snapshot-restore"_s, {{u"key"_s, saved.at(0).toObject().value(u"key"_s)}})));
+    rows = tracks();
+    QCOMPARE(rows.size(), 3);
+    const auto restored = rows.at(0).toObject();
+    QCOMPARE(restored.value(u"entity_links"_s).toObject(), links);
+
+    const auto startRadio = [&](const QJsonObject &row) {
+        return client.request(u"extension-radio-start"_s, {
+            {u"occurrence_id"_s, row.value(u"occurrence_id"_s)},
+            {u"target"_s, row.value(u"extension_radio"_s).toObject()},
+        });
+    };
+    if (grantRadio) {
+        const auto failed = startRadio(rows.at(2).toObject());
+        QVERIFY(!ok(failed));
+        QCOMPARE(failed.value(u"code"_s).toString(), u"upstream_unavailable"_s);
+        QCOMPARE(tracks(), rows);
+        const auto started = startRadio(restored);
+        QVERIFY2(ok(started), qPrintable(QJsonDocument(started).toJson(QJsonDocument::Compact)));
+        QVERIFY(started.value(u"started"_s).toBool());
+        QCOMPARE(tracks().at(0).toObject().value(u"title"_s).toString(), u"Radio Pick"_s);
+        QVERIFY(ok(client.request(u"queue-snapshot-restore"_s, {{u"key"_s, saved.at(0).toObject().value(u"key"_s)}})));
+    } else {
+        QVERIFY(!ok(startRadio(restored)));
+        QCOMPARE(tracks(), rows);
+    }
+
+    const auto occurrence = tracks().at(0).toObject().value(u"occurrence_id"_s);
+    if (grantRadio) {
+        const auto degraded = client.request(u"extension-catalogue-detail"_s, {
+            {u"route_id"_s, route}, {u"service"_s, artistService}, {u"item"_s, artistItem},
+            {u"kind"_s, u"artist"_s}, {u"key"_s, u"go-unready"_s},
+        });
+        QVERIFY(!ok(degraded));
+        QVERIFY(!tracks().at(0).toObject().contains(u"entity_links"_s));
+        QVERIFY(!ok(navigate(occurrence, u"artist"_s, artist)));
+    } else {
+        QVERIFY(tracks().at(0).toObject().contains(u"entity_links"_s));
+    }
+    QVERIFY(ok(client.request(u"extensions-disable"_s, {{u"id"_s, id}, {u"acknowledge_backlog"_s, true}})));
+    QVERIFY(!tracks().at(0).toObject().contains(u"entity_links"_s));
+    QVERIFY(!ok(navigate(occurrence, u"artist"_s, artist)));
+
+    const auto shutdown = client.request(u"runtime-shutdown"_s, {{u"wait"_s, true}});
+    QVERIFY(ok(shutdown));
+    QVERIFY(shutdown.value(u"clean"_s).toBool());
+    client.close();
 }
 
 void RuntimeIpcV2Test::typedTrackDetailsAndErrors()

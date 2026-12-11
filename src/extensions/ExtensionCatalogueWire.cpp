@@ -760,15 +760,17 @@ std::optional<Track> projectTrackFromItem(
         if (const auto *name = std::get_if<QString>(&item.fields.name))
             track.title = *name;
     }
+    TrackEntityReferences entities{extensionId, {}, {}};
     if (const auto *credits = std::get_if<QVector<Credit>>(&item.fields.credits)) {
         for (const auto &credit : *credits) {
             track.artistName += credit.name + credit.join.value_or(QString());
-            if (track.extensionArtistKey.isEmpty() && credit.artist && !credit.artist->ref.key.isEmpty()
-                && !credit.artist->ref.key.startsWith(QLatin1String("name-"))
-                && (!publicListing
-                    || (routing && isEffectivePublicCatalogueSource(*routing, extensionId, *credit.artist)
-                        && isPublicCatalogueArtist(declaredServices, *credit.artist)))) {
-                track.extensionArtistKey = credit.artist->ref.key;
+            if (credit.artist && Wire::validRef(credit.artist->ref)
+                && (!publicListing || (routing
+                    && isEffectivePublicCatalogueSource(*routing, extensionId, *credit.artist)
+                    && isPublicCatalogueArtist(declaredServices, *credit.artist)))) {
+                entities.artists.append(credit.artist->ref);
+                if (track.extensionArtistKey.isEmpty() && !credit.artist->ref.key.startsWith("name-"_L1))
+                    track.extensionArtistKey = credit.artist->ref.key;
             }
         }
     }
@@ -793,10 +795,14 @@ std::optional<Track> projectTrackFromItem(
                 || (routing
                     && effectiveExtensionScope(*routing, extensionId, ReportedScope::Public, *item.release->ref)
                         == ObservationScope::Public);
-            if (allowAlbumKey)
-                track.extensionAlbumKey = item.release->ref->key;
+            if (allowAlbumKey && Wire::validRef(*item.release->ref)) {
+                entities.release = item.release->ref;
+                track.extensionAlbumKey = entities.release->key;
+            }
         }
     }
+    if (!entities.artists.isEmpty() || entities.release)
+        track.extensionEntities = std::move(entities);
     if (item.trackNumber) track.trackNumber = *item.trackNumber;
     if (item.discNumber) track.discNumber = *item.discNumber;
     if (!item.likeStatus.isEmpty()) track.extensionLikeStatus = item.likeStatus;

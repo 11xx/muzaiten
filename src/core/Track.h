@@ -48,6 +48,18 @@ struct TrackListingIdentity {
     bool accountScoped = false;
 };
 
+struct EntityReference {
+    QString service, item, key;
+    bool operator==(const EntityReference &) const = default;
+};
+
+struct TrackEntityReferences {
+    QString extension;
+    QVector<EntityReference> artists;
+    std::optional<EntityReference> release;
+    bool operator==(const TrackEntityReferences &) const = default;
+};
+
 struct ExtensionSuppliedDisplay {
     std::optional<QString> title;
     std::optional<QString> artist;
@@ -123,6 +135,7 @@ struct Track {
     // Non-secret catalogue item keys for "Go to album" and "Go to artist" navigation.
     QString extensionAlbumKey;
     QString extensionArtistKey;
+    std::optional<TrackEntityReferences> extensionEntities;
     // Stated recording ISRC carried from extension metadata/catalogue (never minted by host).
     QString isrc;
     // Bitmask of display-only fields populated on a public row from an account-authenticated

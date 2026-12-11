@@ -56,6 +56,8 @@ typedef enum req_kind {
     REQ_RADIO_STATUS,
     REQ_EXTENSIONS_LIST,
     REQ_EXT_CAT_OPEN,
+    REQ_EXT_TRACK_LINK,
+    REQ_EXT_RADIO_START,
     REQ_EXT_CAT_BROWSE,
     REQ_EXT_CAT_DETAIL,
     REQ_EXT_CAT_CLOSE,
@@ -1240,6 +1242,52 @@ static int parse_optional_rating(const mzt_json *obj, const char *key) {
     return (int)llround(v->u.num);
 }
 
+static bool read_navigation_text(const mzt_json *obj, const char *name, char *out, size_t cap) {
+    const char *value = mzt_json_str(mzt_json_get(obj, name), "");
+    size_t len = strlen(value);
+    if (len == 0U || len >= cap) return false;
+    memcpy(out, value, len + 1U);
+    return true;
+}
+
+static bool parse_navigation_session(const mzt_json *obj, mzt_extension_session *out) {
+    out->connection_generation = mzt_json_u64(mzt_json_get(obj, "connection_generation"), 0);
+    out->process_generation = mzt_json_u64(mzt_json_get(obj, "process_generation"), 0);
+    return out->process_generation > 0 &&
+           read_navigation_text(obj, "extension_id", out->extension_id, sizeof(out->extension_id)) &&
+           ((out->connection_generation == 0 &&
+             mzt_json_str(mzt_json_get(obj, "connection_id"), "")[0] == '\0') ||
+            (out->connection_generation > 0 &&
+             read_navigation_text(obj, "connection_id", out->connection_id, sizeof(out->connection_id))));
+}
+
+static void parse_entity_link(const mzt_json *obj, const char *kind, mzt_entity_link *out) {
+    if (strcmp(mzt_json_str(mzt_json_get(obj, "type"), ""), "catalogue-detail") != 0 ||
+        strcmp(mzt_json_str(mzt_json_get(obj, "kind"), ""), kind) != 0 ||
+        !parse_navigation_session(obj, &out->session) || out->session.connection_generation == 0 ||
+        !read_navigation_text(obj, "destination", out->destination, sizeof(out->destination)) ||
+        !read_navigation_text(obj, "service", out->service, sizeof(out->service)) ||
+        !read_navigation_text(obj, "item", out->item, sizeof(out->item)) ||
+        !read_navigation_text(obj, "key", out->key, sizeof(out->key))) {
+        *out = (mzt_entity_link){0};
+        return;
+    }
+    copy_str(out->kind, sizeof(out->kind), kind);
+}
+
+static void parse_track_navigation(const mzt_json *obj, mzt_track_navigation *out) {
+    *out = (mzt_track_navigation){0};
+    const char *path = mzt_json_str(mzt_json_get(obj, "path"), "");
+    out->local_library = path[0] == '/' && mzt_json_bool(mzt_json_get(obj, "local_library"), false) &&
+                         mzt_json_str(mzt_json_get(obj, "extension_id"), "")[0] == '\0' &&
+                         mzt_json_str(mzt_json_get(obj, "ext_id"), "")[0] == '\0';
+    const mzt_json *links = mzt_json_get(obj, "entity_links");
+    parse_entity_link(mzt_json_get(links, "artist"), "artist", &out->artist);
+    parse_entity_link(mzt_json_get(links, "album"), "release", &out->album);
+    if (!parse_navigation_session(mzt_json_get(obj, "extension_radio"), &out->radio))
+        out->radio = (mzt_extension_session){0};
+}
+
 static void parse_track_obj(const mzt_json *obj, int fallback_idx, mzt_track *out) {
     memset(out, 0, sizeof(*out));
     out->effective_rating = -1;
@@ -1248,6 +1296,7 @@ static void parse_track_obj(const mzt_json *obj, int fallback_idx, mzt_track *ou
         copy_str(out->title, sizeof(out->title), "Untitled");
         return;
     }
+    parse_track_navigation(obj, &out->navigation);
     out->index = (int)mzt_json_i64(mzt_json_get(obj, "index"), fallback_idx);
     out->track_number = (int)mzt_json_i64(mzt_json_get(obj, "track_number"), 0);
     out->disc_number = (int)mzt_json_i64(mzt_json_get(obj, "disc_number"), 0);
@@ -1519,6 +1568,7 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
 
     if (track_changed) {
         /* Clear stale track metadata/artwork unconditionally before applying new track fields. */
+        s->current_navigation = (mzt_track_navigation){0};
         s->current_title[0] = '\0';
         s->current_artist[0] = '\0';
         s->current_album[0] = '\0';
@@ -1747,6 +1797,7 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
         if (pref != NULL) copy_str(s->current_preference, sizeof(s->current_preference), pref);
         else if (track_changed) s->current_preference[0] = '\0';
 
+        parse_track_navigation(tr, &s->current_navigation);
         const char *eid = mzt_json_str(mzt_json_get(tr, "ext_id"), NULL);
         if (eid == NULL || eid[0] == '\0') eid = mzt_json_str(mzt_json_get(tr, "extension_id"), NULL);
         if (eid != NULL) copy_str(s->current_ext_id, sizeof(s->current_ext_id), eid);
@@ -5069,6 +5120,16 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             } else if (strcmp(domain, "extensions") == 0) {
                 s->extensions_push_rev++;
                 s->ext_ready_gen++;
+                if (s->current_ext_id[0] != '\0' || s->current_navigation.artist.key[0] != '\0' ||
+                    s->current_navigation.album.key[0] != '\0') {
+                    s->current_navigation = (mzt_track_navigation){0};
+                    (void)mzt_ipc_fetch_status(c);
+                }
+                for (size_t i = 0; i < s->queue_count; ++i) {
+                    mzt_track_navigation *nav = &s->queue_items[i].navigation;
+                    if (!nav->local_library) *nav = (mzt_track_navigation){0};
+                }
+                c->queue_refresh_needed = true;
                 if (s->ext_signin.active && s->ext_signin.extension_id[0] != '\0') {
                     (void)mzt_ipc_ext_signin_view(c, s->ext_signin.extension_id, s->ext_signin.owner);
                 }
@@ -5180,6 +5241,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         track_details_reply_owner(c, &pr) == NULL) return true;
     if ((pr.kind == REQ_PROPERTIES_FLAG || pr.kind == REQ_PROPERTIES_PREFERENCE) &&
         pr.aux_id != c->properties_detail_serial) return true;
+    if ((pr.kind == REQ_EXT_CAT_BROWSE || pr.kind == REQ_EXT_CAT_DETAIL || pr.kind == REQ_EXT_CAT_CLOSE) &&
+        strcmp(pr.aux_key, s->ext_route_id) != 0) return true;
 
     bool ok = mzt_json_bool(j_ok, false);
     double reply_dur_ms = pr.sent_ms > 0.0 ? (ipc_now_ms() - pr.sent_ms) : 0.0;
@@ -5187,6 +5250,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     if (pr.kind == REQ_QUEUE) {
         c->queue_slice_inflight = false;
     }
+    if (pr.kind == REQ_EXT_TRACK_LINK) s->ext_track_link_pending = false;
     if (pr.kind == REQ_RUNTIME_SHUTDOWN) {
         c->shutdown_reply_done = true;
     }
@@ -5561,6 +5625,14 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     case REQ_EXTENSIONS_LIST:
         apply_extensions_list_reply(c, msg);
         break;
+    case REQ_EXT_RADIO_START:
+        if (mzt_json_bool(mzt_json_get(msg, "started"), false)) {
+            apply_status_obj(c, mzt_json_get(msg, "status"));
+            c->queue_refresh_needed = true;
+            mzt_ipc_push_notice(c, cmd_label, "Started Extension Radio", "", false, false, 3500);
+        }
+        break;
+    case REQ_EXT_TRACK_LINK:
     case REQ_EXT_CAT_OPEN: {
         const char *rid = mzt_json_str(mzt_json_get(msg, "route_id"), "");
         const char *eid = mzt_json_str(mzt_json_get(msg, "extension_id"), pr.aux_str);
@@ -5574,12 +5646,28 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         }
         if (cid[0] != '\0') copy_str(s->ext_connection_id, sizeof(s->ext_connection_id), cid);
         if (rid[0] != '\0') {
+            if (pr.kind == REQ_EXT_TRACK_LINK && s->ext_route_open &&
+                strcmp(s->ext_route_id, rid) != 0) {
+                char quoted[96], close_cmd[200];
+                if (mzt_json_quote(s->ext_route_id, quoted, sizeof(quoted)) > 0U) {
+                    snprintf(close_cmd, sizeof(close_cmd),
+                             "{\"command\":\"extension-catalogue-close\",\"args\":{\"route_id\":%s}}", quoted);
+                    (void)send_json_line(c, close_cmd, REQ_ACK, 0, 0);
+                }
+            }
             copy_str(s->ext_route_id, sizeof(s->ext_route_id), rid);
             copy_str(s->ext_active_id, sizeof(s->ext_active_id), eid);
             copy_str(s->ext_destination, sizeof(s->ext_destination), dst);
             s->ext_route_open = true;
             s->ext_route_closed_err = false;
-            mzt_ipc_ext_catalogue_browse(c, dst, NULL);
+            if (pr.kind == REQ_EXT_TRACK_LINK) {
+                s->ext_search_active_query[0] = '\0';
+                s->ext_page_serial = 0;
+                apply_ext_catalogue_page(c, &pr, msg, true);
+                s->ext_track_link_seq++;
+            } else {
+                mzt_ipc_ext_catalogue_browse(c, dst, NULL);
+            }
         } else {
             s->ext_loading = false;
         }
@@ -6086,6 +6174,21 @@ bool mzt_ipc_connect(mzt_ipc *c, const char *socket_path) {
         return false;
     }
 
+    return mzt_ipc_attach_socket(c, fd);
+}
+
+bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
+    if (c == NULL || fd < 0) {
+        if (fd >= 0) close(fd);
+        return false;
+    }
+    if (c->fd >= 0) close(c->fd);
+    clear_detail_owners(c);
+    c->st.current_navigation = (mzt_track_navigation){0};
+    c->st.ext_track_link_pending = false;
+    c->st.ext_route_open = false;
+    c->st.ext_in_detail = false;
+    c->st.ext_route_id[0] = '\0';
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) {
         fcntl(fd, F_SETFL, flags | O_NONBLOCK);
@@ -6199,6 +6302,7 @@ void mzt_ipc_load_demo_fixture(mzt_ipc *c) {
     s->queue_total = (int)n;
     for (size_t i = 0; i < n; ++i) {
         s->queue_items[i].index = (int)i;
+        s->queue_items[i].navigation.local_library = true;
         s->queue_items[i].effective_rating = -1;
         copy_str(s->queue_items[i].title, sizeof(s->queue_items[i].title), fixture[i].title);
         copy_str(s->queue_items[i].artist, sizeof(s->queue_items[i].artist), fixture[i].artist);
@@ -6211,6 +6315,7 @@ void mzt_ipc_load_demo_fixture(mzt_ipc *c) {
         s->queue_items[i].bitrate_kbps = 960;
         s->queue_items[i].file_size = 28400000;
     }
+    s->current_navigation.local_library = true;
     copy_str(s->current_title, sizeof(s->current_title), s->queue_items[2].title);
     copy_str(s->current_artist, sizeof(s->current_artist), s->queue_items[2].artist);
     copy_str(s->current_album, sizeof(s->current_album), s->queue_items[2].album);
@@ -6503,6 +6608,7 @@ void mzt_ipc_load_bench_fixture(mzt_ipc *c) {
     s->queue_total = (int)s->queue_count;
     for (size_t i = 0U; i < s->queue_count && i < s->lib_track_count; ++i) {
         s->queue_items[i] = s->lib_tracks[i];
+        s->queue_items[i].navigation.local_library = true;
         s->queue_items[i].index = (int)i;
     }
     if (s->queue_count > 2U) {
@@ -9003,7 +9109,7 @@ bool mzt_ipc_ext_catalogue_browse(mzt_ipc *c, const char *destination, const cha
                  qr, qd);
     }
     bool append_page = has_cursor && strcasecmp(dst, "liked") == 0;
-    return send_json_line(c, buf, REQ_EXT_CAT_BROWSE, append_page ? 1 : 0, 0);
+    return send_json_line_full(c, buf, REQ_EXT_CAT_BROWSE, append_page ? 1 : 0, 0, 0, c->st.ext_route_id, NULL);
 }
 
 bool mzt_ipc_ext_catalogue_search(mzt_ipc *c, const char *query, const char *cursor) {
@@ -9025,7 +9131,7 @@ bool mzt_ipc_ext_catalogue_search(mzt_ipc *c, const char *query, const char *cur
     }
     jbuf_append_raw(&jb, "}}");
     c->st.ext_loading = true;
-    bool ok = !jb.failed && send_json_line(c, jb.data, REQ_EXT_CAT_BROWSE, 0, 0);
+    bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_EXT_CAT_BROWSE, 0, 0, 0, c->st.ext_route_id, NULL);
     jbuf_free(&jb);
     return ok;
 }
@@ -9055,7 +9161,7 @@ bool mzt_ipc_ext_catalogue_detail_ex(mzt_ipc *c, const char *service, const char
     }
     jbuf_append_raw(&jb, "}}");
     c->st.ext_loading = true;
-    bool ok = !jb.failed && send_json_line(c, jb.data, REQ_EXT_CAT_DETAIL, has_cursor ? 1 : 0, 0);
+    bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_EXT_CAT_DETAIL, has_cursor ? 1 : 0, 0, 0, c->st.ext_route_id, NULL);
     jbuf_free(&jb);
     return ok;
 }
@@ -9073,7 +9179,7 @@ bool mzt_ipc_ext_catalogue_close(mzt_ipc *c, bool detail_only) {
     snprintf(buf, sizeof(buf),
              "{\"command\":\"extension-catalogue-close\",\"args\":{\"route_id\":%s,\"detail_only\":%s}}",
              qr, detail_only ? "true" : "false");
-    return send_json_line(c, buf, REQ_EXT_CAT_CLOSE, 0, 0);
+    return send_json_line_full(c, buf, REQ_EXT_CAT_CLOSE, 0, 0, 0, c->st.ext_route_id, NULL);
 }
 
 bool mzt_ipc_ext_catalogue_action(mzt_ipc *c, bool detail, uint64_t serial, int action_index,
@@ -9983,47 +10089,59 @@ bool mzt_ipc_fetch_ui_legacy_settings(mzt_ipc *c) {
                           REQ_UI_LEGACY_SETTINGS_EXPORT, 0, 0);
 }
 
-static bool ensure_radio_tuner_chips(mzt_ipc_state *s, size_t need) {
-    if (need <= s->radio_tuner_chip_cap) return true;
-    size_t ncap = need < 8U ? 8U : need * 2U;
-    mzt_radio_tuner_chip *nc = (mzt_radio_tuner_chip *)realloc(s->radio_tuner_chips, ncap * sizeof(*nc));
-    if (nc == NULL) return false;
-    s->radio_tuner_chips = nc;
-    s->radio_tuner_chip_cap = ncap;
-    return true;
+static void append_navigation_session(mzt_jbuf *jb, const mzt_extension_session *session) {
+    jbuf_append_raw(jb, "\"extension_id\":");
+    jbuf_append_quoted(jb, session->extension_id);
+    jbuf_append_raw(jb, ",\"connection_id\":");
+    jbuf_append_quoted(jb, session->connection_id);
+    char generations[128];
+    snprintf(generations, sizeof(generations),
+             ",\"connection_generation\":%llu,\"process_generation\":%llu",
+             (unsigned long long)session->connection_generation, (unsigned long long)session->process_generation);
+    jbuf_append_raw(jb, generations);
 }
 
-bool mzt_ipc_start_extension_radio(mzt_ipc *c, const char *path) {
-    if (c == NULL) return false;
-    if (c->st.conn == MZT_CONN_DEMO) {
-        mzt_ipc_state *s = &c->st;
-        s->radio_active = true;
-        s->dynamic_queue_generated = true;
-        s->dynamic_queue_has_more = true;
-        copy_str(s->radio_kind, sizeof(s->radio_kind), "extension");
-        s->radio_tuner_active = true;
-        s->radio_tuner_dismissed = false;
-        s->radio_tuner_has_more = true;
-        copy_str(s->radio_tuner_title, sizeof(s->radio_tuner_title), "Extension Radio");
-        static const struct { const char *id; const char *label; bool active; } chips[] = {
-            {"familiar", "Familiar", false},
-            {"discover", "Discover", true},
-            {"deep_cuts", "Deep cuts", false},
-            {"chill", "Chill", false},
-            {"upbeat", "Upbeat", false},
-        };
-        if (ensure_radio_tuner_chips(s, 5U)) {
-            s->radio_tuner_chip_count = 5U;
-            for (size_t i = 0U; i < 5U; ++i) {
-                copy_str(s->radio_tuner_chips[i].id, sizeof(s->radio_tuner_chips[i].id), chips[i].id);
-                copy_str(s->radio_tuner_chips[i].label, sizeof(s->radio_tuner_chips[i].label), chips[i].label);
-                s->radio_tuner_chips[i].active = chips[i].active;
-            }
-        }
-        s->state_version++;
-        return true;
-    }
-    return mzt_ipc_start_radio(c, path != NULL && path[0] != '\0' ? path : c->st.current_path);
+bool mzt_ipc_open_track_entity(mzt_ipc *c, const char *occurrence, bool album,
+                               const mzt_entity_link *link) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || c->st.ext_track_link_pending ||
+        occurrence == NULL || occurrence[0] == '\0' || link == NULL || link->key[0] == '\0')
+        return false;
+
+    mzt_jbuf jb = {0};
+    jbuf_append_raw(&jb, "{\"command\":\"extension-catalogue-detail\",\"args\":{\"occurrence_id\":");
+    jbuf_append_quoted(&jb, occurrence);
+    jbuf_append_raw(&jb, album ? ",\"field\":\"album\",\"target\":{" : ",\"field\":\"artist\",\"target\":{");
+    append_navigation_session(&jb, &link->session);
+    jbuf_append_raw(&jb, ",\"type\":\"catalogue-detail\",\"destination\":");
+    jbuf_append_quoted(&jb, link->destination);
+    jbuf_append_raw(&jb, ",\"service\":");
+    jbuf_append_quoted(&jb, link->service);
+    jbuf_append_raw(&jb, ",\"item\":");
+    jbuf_append_quoted(&jb, link->item);
+    jbuf_append_raw(&jb, ",\"key\":");
+    jbuf_append_quoted(&jb, link->key);
+    jbuf_append_raw(&jb, ",\"kind\":");
+    jbuf_append_quoted(&jb, link->kind);
+    jbuf_append_raw(&jb, "}}}");
+    bool sent = !jb.failed && send_json_line(c, jb.data, REQ_EXT_TRACK_LINK, 0, 0);
+    jbuf_free(&jb);
+    c->st.ext_track_link_pending = sent;
+    return sent;
+}
+
+bool mzt_ipc_start_extension_radio(mzt_ipc *c, const char *occurrence,
+                                   const mzt_extension_session *session) {
+    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || occurrence == NULL || occurrence[0] == '\0' ||
+        session == NULL || session->extension_id[0] == '\0') return false;
+    mzt_jbuf jb = {0};
+    jbuf_append_raw(&jb, "{\"command\":\"extension-radio-start\",\"args\":{\"occurrence_id\":");
+    jbuf_append_quoted(&jb, occurrence);
+    jbuf_append_raw(&jb, ",\"target\":{");
+    append_navigation_session(&jb, session);
+    jbuf_append_raw(&jb, "}}}");
+    bool sent = !jb.failed && send_json_line(c, jb.data, REQ_EXT_RADIO_START, 0, 0);
+    jbuf_free(&jb);
+    return sent;
 }
 
 bool mzt_ipc_radio_tuner_toggle_chip(mzt_ipc *c, int chip_idx) {

@@ -5035,6 +5035,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     memset(ui->rs_info_link_valid, 0, sizeof(ui->rs_info_link_valid));
     memset(ui->rs_info_link_boxes, 0, sizeof(ui->rs_info_link_boxes));
     ui->rs_info_track_gen = ipc->current_track_gen;
+    ui->rs_info_navigation = (mzt_track_navigation){0};
 
     /* 4a. Left Sidebar: ArtistSidebar (Library) OR Playlists Sidebar */
     if (ui->view == MZT_VIEW_LIBRARY && cfg->show_artist_sidebar && mzt_find_box_ui(ui, &gf, ID_ARTIST_SIDEBAR, &b)) {
@@ -7545,8 +7546,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             char meta_br_tok[32] = "";
 
             info_lines[0] = "No track playing";
+            const mzt_track_details *td = ipc->active_details.loaded ? &ipc->active_details : NULL;
             if (mzt_ipc_has_active_track(ipc)) {
-                const mzt_track_details *td = ipc->active_details.loaded ? &ipc->active_details : NULL;
                 const mzt_track *track = td != NULL ? &td->track : NULL;
                 mzt_active_track_labels labels = mzt_get_active_track_labels(ipc);
                 info_lines[0] = labels.title[0] ? labels.title : "Untitled Track";
@@ -7607,6 +7608,17 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 info_lines[4] = tech_buf[0] ? mzt_arena_printf(ui, "%s", tech_buf) : "";
             }
 
+            if (mzt_ipc_has_active_track(ipc)) {
+                ui->rs_info_navigation = ipc->current_navigation;
+                if (ipc->current_path[0] == '/' && td != NULL && td->track.navigation.local_library)
+                    ui->rs_info_navigation.local_library = true;
+            }
+            const mzt_track_navigation *nav = &ui->rs_info_navigation;
+            const bool field_link[6] = {
+                false, nav->local_library || (nav->artist.key[0] != '\0' && ipc->current_occurrence_id[0] != '\0'),
+                nav->local_library || (nav->album.key[0] != '\0' && ipc->current_occurrence_id[0] != '\0'),
+                false, false, mzt_ipc_has_active_track(ipc) && ipc->current_path[0] == '/'
+            };
             bool ti_center = (strcasecmp(cfg->ti_align, "center") == 0);
             bool ti_right = (strcasecmp(cfg->ti_align, "right") == 0);
             ui->rs_info_hover_field = -1;
@@ -7629,7 +7641,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     st_id = STYLE_SMALL;
                 }
                 const char *raw_line = info_lines[fid];
-                bool is_link = (fid == 1 || fid == 2 || fid == 5) && raw_line[0] != '\0' && strcmp(raw_line, "-") != 0;
+                bool is_link = field_link[fid] && raw_line[0] != '\0' && strcmp(raw_line, "-") != 0;
                 bool hov = is_link && allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
                 if (is_link) {
                     ui->rs_info_link_boxes[fid] = b;

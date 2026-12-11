@@ -891,7 +891,7 @@ static bool smoke_track_detail_owners(mzt_ui *ui, mzt_renderer *rnd, int width, 
     if (!smoke_peer_send_and_poll(peer, ipc, paused) ||
         !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_frame_has_text(&frame, ID_RS_INFO_ROW_BASE, "Playback Recording") ||
-        !smoke_sidebar_has_art(&frame) || !ui->rs_info_link_valid[1] ||
+        !smoke_sidebar_has_art(&frame) || ui->rs_info_link_valid[1] ||
         !mzt_find_box(&ui->last_gframe, ID_RS_INFO_PANE, &info)) goto done;
     send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_RIGHT, info.x + 10.0f, info.y + 10.0f, 1);
     if (!ui->ctx_menu.open || strcmp(ui->ctx_menu.items[0].label, "Copy") != 0) goto done;
@@ -975,8 +975,24 @@ static bool smoke_rs_window(int fd, mzt_ipc *ipc, int offset, int limit, int rev
     for (int i = offset; i < offset + limit && i < 620; ++i) {
         /* Rows zero and two are separate occurrences of the same recording. */
         sb_append_fmt(&buf, "%s{\"index\":%d,\"occurrence_id\":\"rs-occ-%03d\","
-                      "\"path\":\"/fixture/queue-%03d.flac\",\"title\":\"Track %03d\"}",
+                      "\"path\":\"/fixture/queue-%03d.flac\",\"title\":\"Track %03d\"",
                       i == offset ? "" : ",", i, i, i == 2 ? 0 : i, i == 2 ? 0 : i);
+        if (i == 0 || i == 2) {
+            sb_append_raw(&buf, ",\"extension_id\":\"fixture\",\"artist\":\"Artist\",\"album\":\"Album\"");
+        }
+        if (i == 0) {
+            const char *owner = "\"extension_id\":\"fixture\",\"connection_id\":\"conn\","
+                                "\"connection_generation\":3,\"process_generation\":7";
+            sb_append_fmt(&buf, ",\"entity_links\":{"
+                          "\"artist\":{%s,\"type\":\"catalogue-detail\",\"destination\":\"home\","
+                          "\"service\":\"test-service\",\"item\":\"performer\",\"key\":\"performer-42\",\"kind\":\"artist\"},"
+                          "\"album\":{%s,\"type\":\"catalogue-detail\",\"destination\":\"home\","
+                          "\"service\":\"test-service\",\"item\":\"edition\",\"key\":\"edition-13\",\"kind\":\"release\"}},"
+                          "\"extension_radio\":{%s}", owner, owner, owner);
+        } else if (i == 2) {
+            sb_append_raw(&buf, ",\"local_library\":true,\"extension_album_key\":\"legacy-key\"");
+        }
+        sb_append_raw(&buf, "}");
     }
     sb_append_raw(&buf, "]}");
     return smoke_peer_send_and_poll(fd, ipc, body);
@@ -1027,6 +1043,30 @@ static bool smoke_sidebar_queue(mzt_renderer *rnd, int width, int height) {
     mzt_close_all_popups(ui);
     mzt_sel_set_range(ui, 4, 6);
     umber_frame frame = {0};
+    const char *labels[] = {"Go to artist", "Go to album", "Start Extension Radio"};
+    const char *commands[] = {"extension-catalogue-detail", "extension-catalogue-detail", "extension-radio-start"};
+    const char *targets[] = {"\"key\":\"performer-42\"", "\"key\":\"edition-13\"", "\"extension_id\":\"fixture\""};
+    stage = "authorized sidebar queue navigation";
+    if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame)) goto done;
+    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i) {
+        if (!smoke_rs_click(ui, ipc, 0, SDL_KMOD_NONE, SDL_BUTTON_RIGHT, false) ||
+            !ui->ctx_menu.rs_queue || !smoke_rs_ctx(ui, ipc, labels[i])) goto done;
+        (void)smoke_peer_drain(fd, ipc, wire, sizeof(wire));
+        if (!strstr(wire, commands[i]) || !strstr(wire, "\"occurrence_id\":\"rs-occ-000\"") ||
+            !strstr(wire, "\"connection_id\":\"conn\"") || !strstr(wire, "\"connection_generation\":3") ||
+            !strstr(wire, "\"process_generation\":7") || !strstr(wire, targets[i]) ||
+            !smoke_peer_send_and_poll(fd, ipc, "{\"ok\":false,\"code\":\"stale_navigation\"}")) goto done;
+    }
+
+    stage = "extension duplicate without authorized navigation";
+    if (!smoke_rs_click(ui, ipc, 2, SDL_KMOD_NONE, SDL_BUTTON_RIGHT, false) || !ui->ctx_menu.rs_queue) goto done;
+    for (int i = 0; i < ui->ctx_menu.count; ++i) {
+        for (size_t j = 0; j < sizeof(labels) / sizeof(labels[0]); ++j) {
+            if (strcmp(ui->ctx_menu.items[i].label, labels[j]) == 0) goto done;
+        }
+    }
+    mzt_ctx_menu_close(ui);
+
     stage = "single, range, toggle and context selection";
     if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
         !smoke_rs_click(ui, ipc, 0, SDL_KMOD_NONE, SDL_BUTTON_LEFT, true) ||
@@ -1168,6 +1208,110 @@ done:
     if (fd >= 0) close(fd);
     if (listener >= 0) close(listener);
     if (bound) (void)unlink(addr.sun_path);
+    return ok;
+}
+
+static bool smoke_track_entity_links(mzt_ui *ui, mzt_renderer *rnd, int width, int height) {
+    static const char prefix[] = "{\"type\":\"delta\",\"domain\":\"playback\","
+        "\"status\":{\"playback\":{\"state\":\"Playing\"},\"track\":";
+    static const char owner[] = "\"extension_id\":\"fixture\",\"connection_id\":\"conn\","
+        "\"connection_generation\":3,\"process_generation\":7";
+    char authorized[1792], plain[640], local[640];
+    snprintf(authorized, sizeof(authorized),
+        "%s{\"path\":\"muzaiten-ext:fixture/playing\",\"occurrence_id\":\"occ-test\",\"extension_id\":\"fixture\","
+        "\"artist\":\"Artist\",\"album\":\"Album\",\"entity_links\":{"
+        "\"artist\":{%s,\"type\":\"catalogue-detail\",\"destination\":\"home\","
+        "\"service\":\"test-service\",\"item\":\"performer\",\"key\":\"performer-42\",\"kind\":\"artist\"},"
+        "\"album\":{%s,\"type\":\"catalogue-detail\",\"destination\":\"home\","
+        "\"service\":\"test-service\",\"item\":\"edition\",\"key\":\"edition-13\",\"kind\":\"release\"}}}}}",
+        prefix, owner, owner);
+    snprintf(plain, sizeof(plain),
+        "%s{\"path\":\"muzaiten-ext:fixture/playing\",\"occurrence_id\":\"occ-test\",\"extension_id\":\"fixture\","
+        "\"artist\":\"Artist\",\"album\":\"Album\",\"extension_album_key\":\"legacy-key\"}}}", prefix);
+    snprintf(local, sizeof(local),
+        "%s{\"path\":\"/music/local.flac\",\"occurrence_id\":\"occ-local\","
+        "\"artist\":\"Artist\",\"album\":\"Album\",\"local_library\":true}}}", prefix);
+
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) return false;
+    mzt_ipc *ipc = mzt_ipc_create();
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    bool ok = false;
+    const char *step = "socketpair handshake";
+    umber_frame frame;
+    char wire[8192];
+    if (!mzt_ipc_attach_socket(ipc, pair[0]) || fcntl(pair[1], F_SETFL, O_NONBLOCK) < 0) goto done;
+    (void)smoke_peer_drain(pair[1], ipc, NULL, 0);
+    if (!smoke_peer_send_and_poll(pair[1], ipc, "{\"ok\":true,\"protocol_version\":2}") ||
+        !smoke_peer_send_and_poll(pair[1], ipc, "{\"ok\":true,\"subscribed\":true}") ||
+        !smoke_peer_send_and_poll(pair[1], ipc, "{\"ok\":true}") ||
+        !smoke_peer_send_and_poll(pair[1], ipc, "{\"ok\":true,\"tracks\":[]}") ||
+        !smoke_peer_send_and_poll(pair[1], ipc, "{\"ok\":true}")) goto done;
+
+    mzt_ui_apply_preset(ui, MZT_PRESET_QUEUE_FOCUS, true);
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    step = "authorized entity hit boxes and dispatch";
+    if (!smoke_peer_send_and_poll(pair[1], ipc, authorized) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !ui->rs_info_link_valid[1] || !ui->rs_info_link_valid[2]) goto done;
+    gishur_box boxes[2] = {ui->rs_info_link_boxes[1], ui->rs_info_link_boxes[2]};
+    const char *fields[] = {"\"field\":\"artist\"", "\"field\":\"album\""};
+    const char *keys[] = {"\"key\":\"performer-42\"", "\"key\":\"edition-13\""};
+    const char *items[] = {"\"item\":\"performer\"", "\"item\":\"edition\""};
+    for (int i = 0; i < 2; ++i) {
+        const float x = boxes[i].x + boxes[i].width / 2.0f;
+        const float y = boxes[i].y + boxes[i].height / 2.0f;
+        send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, x, y, 1);
+        send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, x, y, 1);
+        (void)smoke_peer_drain(pair[1], ipc, wire, sizeof(wire));
+        if (!strstr(wire, "\"command\":\"extension-catalogue-detail\"") ||
+            !strstr(wire, "\"occurrence_id\":\"occ-test\"") ||
+            !strstr(wire, "\"service\":\"test-service\"") || !strstr(wire, fields[i]) ||
+            !strstr(wire, keys[i]) || !strstr(wire, items[i])) goto done;
+        if (i == 0) {
+            if (!smoke_peer_send_and_poll(pair[1], ipc,
+                    "{\"ok\":false,\"code\":\"stale_navigation\",\"error\":\"Link changed\"}") ||
+                ui->view != MZT_VIEW_QUEUE || st->ext_in_detail) goto done;
+        } else if (!smoke_peer_send_and_poll(pair[1], ipc,
+                     "{\"ok\":true,\"route_id\":\"test-detail\",\"extension_id\":\"fixture\",\"destination\":\"home\","
+                     "\"serial\":1,\"item\":{\"title\":\"Album\",\"kind\":\"release\","
+                     "\"source\":{\"service\":\"test-service\",\"item\":\"edition\",\"key\":\"edition-13\"}}}") ||
+                   !st->ext_in_detail || !st->ext_has_detail_root) goto done;
+    }
+    mzt_ui_sync_live_ipc(ui, ipc, 0.0);
+    if (ui->view != MZT_VIEW_EXTENSIONS || ui->ext_nav_count != 1 ||
+        strcmp(ui->ext_nav_stack[0].key, "edition-13") != 0) goto done;
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    (void)smoke_peer_drain(pair[1], ipc, NULL, 0);
+
+    step = "missing target remains plain text";
+    if (!smoke_peer_send_and_poll(pair[1], ipc, plain) ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_RS_INFO_ROW_BASE + 1U, "Artist") ||
+        !smoke_frame_has_text(&frame, ID_RS_INFO_ROW_BASE + 2U, "Album")) goto done;
+    for (int i = 0; i < 2; ++i) {
+        if (ui->rs_info_link_valid[i + 1] || ui->rs_info_link_boxes[i + 1].width != 0.0f) goto done;
+        send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, boxes[i].x + 8.0f, boxes[i].y + 6.0f, 1);
+        send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, boxes[i].x + 8.0f, boxes[i].y + 6.0f, 1);
+    }
+    if (ui->view != MZT_VIEW_QUEUE || smoke_peer_drain(pair[1], ipc, wire, sizeof(wire)) != 0U) goto done;
+
+    step = "locally owned artist and album navigation";
+    if (!smoke_peer_send_and_poll(pair[1], ipc, local)) goto done;
+    for (int field = 1; field <= 2; ++field) {
+        mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+        if (!mzt_ui_build_frame(ui, width, height, st, rnd, &frame) || !ui->rs_info_link_valid[field]) goto done;
+        const gishur_box hit = ui->rs_info_link_boxes[field];
+        send_mouse_btn_ev(ui, ipc, true, SDL_BUTTON_LEFT, hit.x + 8.0f, hit.y + 6.0f, 1);
+        send_mouse_btn_ev(ui, ipc, false, SDL_BUTTON_LEFT, hit.x + 8.0f, hit.y + 6.0f, 1);
+        if (ui->view != MZT_VIEW_LIBRARY) goto done;
+    }
+    ok = true;
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: track entity links failed at %s\n", step);
+    mzt_close_all_popups(ui);
+    close(pair[1]);
+    mzt_ipc_destroy(ipc);
     return ok;
 }
 
@@ -5907,6 +6051,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     cat_copy(syn_p->current_album, sizeof(syn_p->current_album), "Kind of Blue");
                     cat_copy(syn_p->current_path, sizeof(syn_p->current_path), "/music/jazz/so_what.flac");
                     syn_p->current_is_personal = false;
+                    syn_p->current_navigation.local_library = true;
 
                     /* Frame zero: the unfiltered library page and now-playing metadata are independent. */
                     mzt_track first_track = {0};
@@ -6922,6 +7067,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
     if (!smoke_track_detail_owners(ui, rnd, width, height)) return false;
     if (!smoke_sidebar_queue(rnd, width, height)) return false;
+    if (!smoke_track_entity_links(ui, rnd, width, height)) return false;
 
     printf("LAYOUT_SMOKE_JSON {\"ok\":true,\"presets_verified\":[\"classic\",\"queue-focus\",\"compact\"],"
            "\"themes_verified\":[\"system\",\"light\",\"dark\"],\"gishur_hit_test_ok\":true,"
@@ -6944,7 +7090,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
            "\"host_resume_ok\":true,\"focus_cancel_ok\":true,\"typed_wake_ok\":true,"
            "\"image_retirement_ok\":true,\"ext_slice_b_pins_qt_head_ok\":true,"
            "\"slice_c_qt_head_parity_ok\":true,"
-           "\"track_detail_owners_ok\":true,\"live_sidebar_track_info_ok\":true,\"initial_library_tracks_ok\":true,"
+           "\"track_entity_links_ok\":true,\"track_detail_owners_ok\":true,\"live_sidebar_track_info_ok\":true,\"initial_library_tracks_ok\":true,"
            "\"r4_pins_5_to_9_ok\":true,"
            "\"r4_pins_1_to_4_10_ok\":true,"
            "\"bounds_and_overlap_ok\":true,\"saved_path\":\"%s\"}\n",

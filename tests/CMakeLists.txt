@@ -1400,8 +1400,9 @@ target_compile_options(test_runtime_ipc_v2 PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Wconversion -Wshadow>
 )
 add_test(NAME test_runtime_ipc_v2 COMMAND test_runtime_ipc_v2)
+# The end-to-end cases start separate legacy and Core runtimes and wait for clean shutdown.
 set_tests_properties(test_runtime_ipc_v2 PROPERTIES
-    TIMEOUT 120
+    TIMEOUT 150
     ENVIRONMENT "MUZAITEN_RUNTIME_BINARY=$<TARGET_FILE:muzaiten-runtime>;MUZAITEN_DEMO_SILENT_AUDIO=1"
 )
 

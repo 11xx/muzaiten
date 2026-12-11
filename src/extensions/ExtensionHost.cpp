@@ -358,6 +358,7 @@ public:
         QVector<ExtensionCatalogue::Artwork> artwork;
     };
     struct CatalogueRoute {
+        std::optional<ExtensionCatalogue::Detail> initialDetail;
         struct Checked {
             Async::RequestId request;
             std::variant<ExtensionCatalogue::Page, ExtensionCatalogue::Item> content;
@@ -2365,7 +2366,7 @@ public:
         emit q->extensionsChanged();
         return true;
     }
-    bool eligible(Entry &entry)
+    bool eligible(const Entry &entry)
     {
         return !entry.updating && entry.enabled && entry.manifest.valid && !entry.blocked && !shuttingDown
             && entry.manifest.status.state != ExtensionStatus::State::NeedsApproval
@@ -2762,7 +2763,7 @@ public:
         }
         Q_UNREACHABLE_RETURN(QString());
     }
-    QString serviceAdmission(Entry *entry, const ExtensionConnectionRef &connection, const QString &capability)
+    QString serviceAdmission(const Entry *entry, const ExtensionConnectionRef &connection, const QString &capability)
     {
         if (!entry || !entry->enabled || !entry->manifest.status.granted.contains(capability))
             return u"capability_denied"_s;
@@ -3200,17 +3201,32 @@ public:
             route->session = Session{route->extension, route->fingerprint, entry->generation, *entry->binding};
             route->deadline.stop();
             const auto serial = std::exchange(route->openingSerial, 0);
-            sendCatalogueRoute(key, *route, serial, Browse{route->destination, {}});
+            if (route->initialDetail) {
+                auto detail = std::exchange(route->initialDetail, std::nullopt);
+                sendCatalogueRoute(key, *route, serial, std::move(*detail));
+            } else {
+                sendCatalogueRoute(key, *route, serial, Browse{route->destination, {}});
+            }
         }
     }
-    void openCatalogueRoute(const QUuid &key, quint64 serial, QString extension, QString destination)
+    void openCatalogueRoute(const QUuid &key, quint64 serial, QString extension, QString destination,
+                            std::optional<ExtensionCatalogue::Session> session = {},
+                            std::optional<ExtensionCatalogue::Detail> detail = {})
     {
         using namespace ExtensionCatalogue;
         closeCatalogueRoute(key);
         const auto *entry = find(extension);
         if (!entry || catalogueRoutes.size() >= Wire::maxNavigations)
             return failCatalogueRoute(key, serial, u"capability_denied"_s);
+        if (session && (!serviceAdmission(entry, session->connection, capability).isEmpty()
+                || entry->generation != session->processGeneration || entry->approval.fingerprint != session->fingerprint))
+            return failCatalogueRoute(key, serial, u"stale_connection"_s);
         auto route = std::make_shared<CatalogueRoute>();
+        if (session) {
+            route->account = session->connection.id;
+            route->processGeneration = session->processGeneration;
+            route->initialDetail = std::move(detail);
+        }
         route->extension = std::move(extension);
         route->destination = std::move(destination);
         // A route opened during verification stays bound to the stored approval.
@@ -5996,6 +6012,63 @@ Async::RequestId ExtensionHost::requestTrackThumbnailDetailed(
     return ++d->nextRequest;
 }
 void ExtensionHost::closeCatalogue(QObject &owner) { d->abandonCatalogue(&owner, u"canceled"_s); }
+std::optional<ExtensionCatalogue::Session> ExtensionHost::readyTrackSession(
+    const Track &track, const QString &capability) const
+{
+    const auto media = MediaRef::fromUri(track.path);
+    if (!media || !track.hasServiceSource() || track.missing) return {};
+    const auto routing = serviceRouting();
+    const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
+    if (route.status != ServiceRouteResult::Status::Routed || route.extensionId != media->extensionId
+        || route.uri != track.path)
+        return {};
+    const auto *entry = d->find(route.extensionId);
+    if (!entry) return {};
+    if (capability == u"radio"_s) {
+        const auto approval = readApproval(d->settings.setting(approvalKey(route.extensionId)));
+        if (!grantFor(entry->manifest, approval).contains(capability)
+            || !grantFor(entry->manifest, approval).contains(u"media.resolve"_s)
+            || !d->eligible(*entry) || !d->live(*entry, entry->generation))
+            return {};
+        if (const auto ready = d->explicitCapabilityReadiness(*entry, capability);
+            ready && ready->state != ExtensionReadiness::State::Ready)
+            return {};
+        if (!entry->manifest.status.granted.contains(u"connections"_s)) {
+            if (!route.connectionId.isEmpty()) return {};
+            return ExtensionCatalogue::Session{route.extensionId, approval.fingerprint, entry->generation, {}};
+        }
+    }
+    if (!entry->binding || routing->artworkConnection(route) != entry->binding->id
+        || !d->serviceAdmission(entry, *entry->binding, capability == u"radio"_s ? u"media.resolve"_s : capability).isEmpty())
+        return {};
+    return ExtensionCatalogue::Session{route.extensionId, entry->approval.fingerprint, entry->generation, *entry->binding};
+}
+
+QString ExtensionHost::declaredEntityDestination(const ExtensionCatalogue::Session &session,
+                                                 const ExtensionCatalogue::Detail &detail) const
+{
+    const auto *entry = d->find(session.extension);
+    if (!entry || entry->manifest.status.destinations.isEmpty()
+        || !ExtensionCatalogue::Wire::encode(detail, session.connection))
+        return {};
+    using ExtensionCatalogue::SubjectKind;
+    QStringView subject;
+    switch (detail.kind) {
+    case SubjectKind::Artist: subject = u"artist"; break;
+    case SubjectKind::Release: subject = u"release"; break;
+    default: return {};
+    }
+    const auto item = entry->manifest.status.serviceItemFor(subject);
+    if (!item || item->service != detail.ref.service || item->item != detail.ref.item) return {};
+    return entry->manifest.status.destinations.first().id;
+}
+
+void ExtensionHost::openCatalogueDetailRoute(QUuid route, quint64 serial, const ExtensionCatalogue::Session &session,
+                                             QString destination, ExtensionCatalogue::Detail detail)
+{
+    d->openCatalogueRoute(route, serial, session.extension, std::move(destination), session, std::move(detail));
+}
+
 void ExtensionHost::openCatalogueRoute(QUuid route, quint64 serial, QString extension, QString destination)
 {
     d->openCatalogueRoute(route, serial, std::move(extension), std::move(destination));

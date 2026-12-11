@@ -258,6 +258,7 @@ CommandCategory classifyRuntimeCommand(const QString &command, const QJsonObject
         QStringLiteral("start-mix"),
         QStringLiteral("stop-radio"),
         QStringLiteral("radio-toggle"),
+        QStringLiteral("extension-radio-start"),
         QStringLiteral("radio-refresh"),
         QStringLiteral("radio-config-set"),
         QStringLiteral("radio-profile-select"),

@@ -53,6 +53,7 @@ public:
                                         const QString &selectionKey);
     static QJsonObject trackToJson(const Track &track, int index = -1, const TrackJsonContext *ctx = nullptr);
 
+    void addTrackNavigation(QJsonObject &json, const Track &track) const;
     void wireSignals();
     void onCoreCatalogueBound();
     void beginShutdown(std::function<void()> done);
@@ -300,6 +301,9 @@ private:
     QJsonObject handleExtensionVaultOpen(const QJsonObject &args);
     QJsonObject handleExtensionVaultLock();
 
+    const Track *navigationTrack(const QJsonObject &args) const;
+    QJsonObject handleTrackEntityDetail(const QJsonObject &args);
+    QJsonObject handleExtensionRadioStart(const QJsonObject &args, const QString &actor);
     QJsonObject handleRadioStatus();
     QJsonObject handleRadioToggle(const QJsonObject &args);
     QJsonObject handleRadioRefresh(const QJsonObject &args);

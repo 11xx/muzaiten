@@ -1759,7 +1759,10 @@ QJsonArray AppCore::ipcQueueArray() const
     if (!m_player) return tracks;
     const RuntimeIpcV2::TrackJsonContext ctx{&m_radioPickPaths};
     for (int i = 0; i < m_player->queue().size(); ++i) {
-        tracks.append(trackJson(m_player->queue().at(i), i, &ctx));
+        const auto &track = m_player->queue().at(i);
+        auto json = trackJson(track, i, &ctx);
+        if (m_runtimeIpcV2) m_runtimeIpcV2->addTrackNavigation(json, track);
+        tracks.append(std::move(json));
     }
     return tracks;
 }
@@ -1813,7 +1816,10 @@ QJsonArray AppCore::ipcQueueSlice(const QJsonObject &args, bool defaultSliced, Q
     const auto &queue = m_player->queue();
     const RuntimeIpcV2::TrackJsonContext ctx{&m_radioPickPaths};
     for (int i = offset; i < end; ++i) {
-        tracks.append(trackJson(queue.at(i), i, &ctx));
+        const auto &track = queue.at(i);
+        auto json = trackJson(track, i, &ctx);
+        if (m_runtimeIpcV2) m_runtimeIpcV2->addTrackNavigation(json, track);
+        tracks.append(std::move(json));
     }
     return tracks;
 }
@@ -3689,6 +3695,7 @@ QJsonObject AppCore::ipcStatus() const
                 || cur.extensionLikeStatus == QLatin1String("dislike")) {
                 trackObj.insert(QStringLiteral("preference"), cur.extensionLikeStatus);
             }
+            if (m_runtimeIpcV2) m_runtimeIpcV2->addTrackNavigation(trackObj, cur);
             status.insert(QStringLiteral("track"), trackObj);
 
             if (mprisTrackStale) {

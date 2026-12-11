@@ -210,6 +210,43 @@ QVector<QJsonObject> automaticQueueSnapshotsFromRoot(const QJsonObject &root)
     return snapshots;
 }
 
+QJsonObject entityReferenceJson(const EntityReference &ref)
+{
+    return {{QStringLiteral("service"), ref.service}, {QStringLiteral("item"), ref.item},
+            {QStringLiteral("key"), ref.key}};
+}
+
+QJsonObject trackEntitiesJson(const TrackEntityReferences &entities)
+{
+    QJsonArray artists;
+    for (const auto &artist : entities.artists) artists.append(entityReferenceJson(artist));
+    QJsonObject out{{QStringLiteral("extension"), entities.extension}, {QStringLiteral("artists"), artists}};
+    if (entities.release) out.insert(QStringLiteral("release"), entityReferenceJson(*entities.release));
+    return out;
+}
+
+std::optional<TrackEntityReferences> trackEntitiesFromJson(const QJsonObject &json)
+{
+    const auto read = [](const QJsonValue &value) -> std::optional<EntityReference> {
+        const auto ref = value.toObject();
+        EntityReference out{ref.value(QStringLiteral("service")).toString(),
+                            ref.value(QStringLiteral("item")).toString(),
+                            ref.value(QStringLiteral("key")).toString()};
+        if (out.service.isEmpty() || out.item.isEmpty() || out.key.isEmpty()) return {};
+        return out;
+    };
+    TrackEntityReferences entities{json.value(QStringLiteral("extension")).toString(), {},
+                                   read(json.value(QStringLiteral("release")))};
+    if (entities.extension.isEmpty()) return {};
+    const auto artists = json.value(QStringLiteral("artists")).toArray();
+    if (artists.size() > 64) return {};
+    for (const auto &artist : artists) {
+        if (const auto ref = read(artist)) entities.artists.append(*ref);
+    }
+    if (entities.artists.isEmpty() && !entities.release) return {};
+    return entities;
+}
+
 QJsonObject trackToJson(const Track &track)
 {
     const auto display = track.persistedDisplayFields(Track::Destination::Private);
@@ -249,6 +286,8 @@ QJsonObject trackToJson(const Track &track)
     if (track.extensionArtworkHeight > 0) root.insert(QStringLiteral("extensionArtworkHeight"), track.extensionArtworkHeight);
     if (!track.extensionAlbumKey.isEmpty()) root.insert(QStringLiteral("extensionAlbumKey"), track.extensionAlbumKey);
     if (!track.extensionArtistKey.isEmpty()) root.insert(QStringLiteral("extensionArtistKey"), track.extensionArtistKey);
+    if (track.extensionEntities)
+        root.insert(QStringLiteral("extensionEntityRefs"), trackEntitiesJson(*track.extensionEntities));
     if (!track.sourceAttribution.isEmpty()) root.insert(QStringLiteral("sourceAttribution"), track.sourceAttribution);
     if (track.isPublicExtensionListing() && track.hasAccountDisplayMetadata()) {
         root.insert(QStringLiteral("accountDisplayMask"), static_cast<qint64>(track.extensionAccountDisplayMask));
@@ -293,6 +332,7 @@ Track trackFromJson(const QJsonObject &root)
     track.extensionArtworkHeight = root.value(QStringLiteral("extensionArtworkHeight")).toInt();
     track.extensionAlbumKey = root.value(QStringLiteral("extensionAlbumKey")).toString();
     track.extensionArtistKey = root.value(QStringLiteral("extensionArtistKey")).toString();
+    track.extensionEntities = trackEntitiesFromJson(root.value(QStringLiteral("extensionEntityRefs")).toObject());
     track.sourceAttribution = root.value(QStringLiteral("sourceAttribution")).toString();
     const quint32 accountMask = static_cast<quint32>(root.value(QStringLiteral("accountDisplayMask")).toInteger(0));
     if (accountMask != Track::AccountDisplayNone) {
@@ -504,6 +544,10 @@ std::pair<Value, Value> queueOccurrenceParts(const Track &track)
             setMember(privateHints, "album_key", stringValue(track.extensionAlbumKey.toStdString()));
         if (!track.extensionArtistKey.isEmpty())
             setMember(privateHints, "artist_key", stringValue(track.extensionArtistKey.toStdString()));
+        if (track.extensionEntities) {
+            const auto refs = QJsonDocument(trackEntitiesJson(*track.extensionEntities)).toJson(QJsonDocument::Compact);
+            setMember(privateHints, "extension_entity_refs", stringValue(refs.toStdString()));
+        }
         if (!track.sourceAttribution.isEmpty())
             setMember(privateHints, "source_attribution", stringValue(track.sourceAttribution.toStdString()));
         if (nextSupplied.title && !nextSupplied.title->isEmpty())
@@ -663,6 +707,8 @@ Track queueOccurrenceTrack(const Value &body, const Value &privateHints = {})
         track.extensionAlbumKey = hintText("album_key");
     if (track.extensionArtistKey.isEmpty())
         track.extensionArtistKey = hintText("artist_key");
+    track.extensionEntities = trackEntitiesFromJson(
+        QJsonDocument::fromJson(coreText(hints, "extension_entity_refs").toUtf8()).object());
     if (track.sourceAttribution.isEmpty())
         track.sourceAttribution = hintText("source_attribution");
     if (const auto accountMask = static_cast<quint32>(hintUint("account_display_mask"));
@@ -843,6 +889,7 @@ void readQueueListingIdentity(const CoreStore &core, const ServiceRoutingTable &
                 if (extensionChanged) {
                     track.extensionAlbumKey.clear();
                     track.extensionArtistKey.clear();
+                    track.extensionEntities.reset();
                     track.extensionArtworkRef.clear();
                     track.extensionArtworkSha256.clear();
                     track.extensionArtworkWidth = 0;
@@ -1759,6 +1806,9 @@ QByteArray QueueSession::currentQueueStructureFingerprint() const
     addInt(queue.size());
     for (const Track &track : queue) {
         const auto display = track.persistedDisplayFields(Track::Destination::Private);
+        if (track.extensionEntities)
+            hash.addData(QJsonDocument(trackEntitiesJson(*track.extensionEntities)).toJson(QJsonDocument::Compact));
+        addInt(track.extensionEntities.has_value());
         if (m_core) {
             addString(track.queueOccurrenceId);
             addString(display.title);

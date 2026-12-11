@@ -18,6 +18,29 @@ typedef enum mzt_conn_state {
     MZT_CONN_ERROR,
 } mzt_conn_state;
 
+typedef struct mzt_extension_session {
+    char extension_id[128];
+    char connection_id[128];
+    uint64_t connection_generation;
+    uint64_t process_generation;
+} mzt_extension_session;
+
+typedef struct mzt_entity_link {
+    mzt_extension_session session;
+    char destination[128];
+    char service[65];
+    char item[65];
+    char key[513];
+    char kind[32];
+} mzt_entity_link;
+
+typedef struct mzt_track_navigation {
+    bool local_library;
+    mzt_entity_link artist;
+    mzt_entity_link album;
+    mzt_extension_session radio;
+} mzt_track_navigation;
+
 typedef struct mzt_track {
     int index;
     int track_number;
@@ -47,6 +70,7 @@ typedef struct mzt_track {
     bool is_radio_pick;
     bool never_radio;
     bool no_learn;
+    mzt_track_navigation navigation;
 } mzt_track;
 
 typedef struct mzt_lib_artist {
@@ -461,7 +485,7 @@ typedef struct mzt_playback_resume {
 } mzt_playback_resume;
 
 typedef struct mzt_ext_dest {
-    char id[64];
+    char id[65];
     char label[128];
     char kind[32];
     bool searchable;
@@ -533,9 +557,9 @@ typedef struct mzt_ext_item {
     char artist[192];
     char album[192];
     char released[32];
-    char service[64];
-    char item_type[64];
-    char key[192];
+    char service[65];
+    char item_type[65];
+    char key[513];
     char delivering_key[192];
     char artwork_ref[256];
     char artwork_sha256[96];
@@ -732,6 +756,7 @@ typedef struct mzt_ipc_state {
     char current_artwork_path[PATH_MAX];
     int current_index;
     uint64_t current_track_gen;
+    mzt_track_navigation current_navigation;
     int undo_depth;
     int redo_depth;
 
@@ -987,7 +1012,7 @@ typedef struct mzt_ipc_state {
     char ext_active_id[96];
     char ext_route_id[96];
     char ext_connection_id[128];
-    char ext_destination[64];
+    char ext_destination[65];
     char ext_next_cursor[96];
     bool ext_has_more;
     bool ext_route_open;
@@ -997,6 +1022,8 @@ typedef struct mzt_ipc_state {
     char ext_search_active_query[256];
     uint64_t ext_page_serial;
     uint64_t ext_detail_serial;
+    uint64_t ext_track_link_seq;
+    bool ext_track_link_pending;
     mzt_ext_account *ext_accounts;
     size_t ext_account_count;
     size_t ext_account_cap;
@@ -1064,6 +1091,8 @@ bool mzt_ipc_shutdown_runtime(mzt_ipc *c, int timeout_ms);
 int mzt_ipc_fd(const mzt_ipc *c);
 
 bool mzt_ipc_connect(mzt_ipc *c, const char *socket_path);
+/* Takes ownership of a connected socket and starts the IPC handshake. */
+bool mzt_ipc_attach_socket(mzt_ipc *c, int fd);
 void mzt_ipc_load_demo_fixture(mzt_ipc *c);
 void mzt_ipc_load_bench_fixture(mzt_ipc *c);
 
@@ -1239,7 +1268,10 @@ bool mzt_ipc_fetch_ui_legacy_settings(mzt_ipc *c);
 bool mzt_ipc_radio_tuner_toggle_chip(mzt_ipc *c, int chip_idx);
 bool mzt_ipc_radio_tuner_dismiss(mzt_ipc *c);
 bool mzt_ipc_radio_tuner_load_more(mzt_ipc *c);
-bool mzt_ipc_start_extension_radio(mzt_ipc *c, const char *path);
+bool mzt_ipc_start_extension_radio(mzt_ipc *c, const char *occurrence,
+                                   const mzt_extension_session *session);
+bool mzt_ipc_open_track_entity(mzt_ipc *c, const char *occurrence, bool album,
+                               const mzt_entity_link *link);
 bool mzt_ipc_search_rebuild_index(mzt_ipc *c);
 bool mzt_ipc_scrobbler_remove(mzt_ipc *c, const char *id);
 bool mzt_ipc_scrobbler_test(mzt_ipc *c, const char *id);

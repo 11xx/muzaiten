@@ -657,11 +657,11 @@ void DomainCoordinator::start(HistoryPath path, DomainOpen mode)
             auto lease = GenerationLease::acquire(pathForCore, fresh);
             if (!fresh && !detail::privateFileExists(historyFile))
                 detail::fail(CoreErrorCode::Unopened, "History is incomplete");
-            auto opened = CoreStore::open(pathForCore,
+            auto coreStore = CoreStore::open(pathForCore,
                 fresh ? CoreOpen::Initialize : CoreOpen::WriteExisting, lease, true, cancel);
-            StartupTiming::mark("core_writer_open", bool(opened));
-            if (!opened) opened.error().operation = StoreOperation::OpenCore;
-            lane.store.emplace(detail::checkedResult(std::move(opened)));
+            StartupTiming::mark("core_writer_open", bool(coreStore));
+            if (!coreStore) coreStore.error().operation = StoreOperation::OpenCore;
+            lane.store.emplace(detail::checkedResult(std::move(coreStore)));
             return Startup{lease, detail::checkedResult(lane.store->installation())};
         });
     }, [this, life, core, path = std::move(path), fresh, cancel](auto, auto, Async::Status status, Async::Error error) {

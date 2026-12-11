@@ -187,11 +187,11 @@ typedef struct mzt_ext_nav_entry {
     bool is_detail;
     bool is_search;
     char extension_id[96];
-    char destination[64];
+    char destination[65];
     char query[256];
-    char service[64];
-    char item_type[64];
-    char key[192];
+    char service[65];
+    char item_type[65];
+    char key[513];
     char kind[32];
     char title[192];
 } mzt_ext_nav_entry;
@@ -318,6 +318,7 @@ typedef struct mzt_ctx_menu {
     char target_artist[192];
     char target_album[192];
     char target_occ[128];
+    mzt_track_navigation target_navigation;
     int target_row;
     int target_playlist_idx;
     mzt_popup_rect rect;
@@ -1148,6 +1149,7 @@ struct mzt_ui {
     /* RightSidebar TrackInfoPanel clickable link boxes & sidebar Queue Load More */
     gishur_box rs_info_link_boxes[6];
     bool rs_info_link_valid[6];
+    mzt_track_navigation rs_info_navigation;
     uint64_t rs_info_track_gen;
     int rs_info_hover_field;
     gishur_box last_rs_load_more_box;
@@ -1358,7 +1360,7 @@ struct mzt_ui {
 
     /* Extensions Catalogue state (dynamically grown, zero fixed caps) */
     int ext_subtab;
-    char ext_active_dest[64];
+    char ext_active_dest[65];
     bool *ext_sec_collapsed;
     int ext_sec_collapsed_cap;
     double *ext_sec_scroll_x;
@@ -1495,8 +1497,9 @@ struct mzt_ui {
     bool live_ext_list_requested;
     uint64_t live_seen_ext_rev;
     uint64_t live_ext_retry_rev;
-    char live_ext_opened_id[96];
-    char live_ext_dest_sent[64];
+    char live_ext_opened_id[128];
+    uint64_t live_seen_track_link_seq;
+    char live_ext_dest_sent[65];
     int live_ext_subtab_sent;
 
     char live_art_current_key_sent[96];

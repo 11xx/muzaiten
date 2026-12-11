@@ -143,6 +143,11 @@ public:
         ExtensionArtwork::Size size = ExtensionArtwork::Size::Header);
     void closeCatalogue(QObject &owner);
     void openCatalogueRoute(QUuid route, quint64 serial, QString extension, QString destination);
+    void openCatalogueDetailRoute(QUuid route, quint64 serial, const ExtensionCatalogue::Session &session,
+                                  QString destination, ExtensionCatalogue::Detail detail);
+    std::optional<ExtensionCatalogue::Session> readyTrackSession(const Track &track, const QString &capability) const;
+    QString declaredEntityDestination(const ExtensionCatalogue::Session &session,
+                                      const ExtensionCatalogue::Detail &detail) const;
     void queryCatalogueRoute(QUuid route, quint64 serial, ExtensionCatalogue::Query query,
                              const QString &accountPin = {});
     [[nodiscard]] ExtensionCatalogue::PrepareObservation

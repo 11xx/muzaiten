@@ -18,10 +18,7 @@ struct Absent {};
 struct Null {};
 template<typename T> using Fact = std::variant<Absent, Null, PrivacyClass, T>;
 
-struct Reference {
-    QString service, item, key;
-    bool operator==(const Reference &) const = default;
-};
+using Reference = EntityReference;
 struct Source {
     Reference ref;
     ReportedScope reportedScope = ReportedScope::Unspecified;
