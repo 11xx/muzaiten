@@ -15,6 +15,10 @@
 - Choose a playlist comment, timestamp or hidden second line in the View menu.
   Saved queues support the same date formats. Classic captions remain the default.
 
+- In Umber, O opens the playing track at its source in the Library or extension
+  catalogue. Ctrl+O opens the highlighted track there. In Queue, L also follows
+  the highlight and 1 returns to the playing row.
+
 - Umber adds rating-tag review, personal annotation conflict resolution,
   duplicate-copy pinning, and radio profile editing and JSON exchange.
 - Queue owners can choose or merge a saved queue, set backlog limits, enqueue

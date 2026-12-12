@@ -87,6 +87,8 @@ static const mzt_kb_action_def NAV_ACTIONS[] = {
     {"open_files",      "Files (toggles library and free-roam explorer)", "Views"},
     {"open_history",    "Listening history", "Views"},
     {"open_extensions", "Active extension catalogue", "Extensions"},
+    {"locate_playing",  "Find playing track at source", "Find elsewhere"},
+    {"locate_selected", "Find highlighted track at source", "Find elsewhere"},
 };
 
 static const mzt_kb_action_def QUEUE_ACTIONS[] = {
@@ -115,7 +117,7 @@ static const mzt_kb_action_def QUEUE_ACTIONS[] = {
     {"search_next",      "Next match", "Search"},
     {"search_previous",  "Previous match", "Search"},
     {"escape",           "Close search", "Search"},
-    {"find_library",     "Find in library", "Find elsewhere"},
+    {"find_library",     "Find highlighted track at source", "Find elsewhere"},
     {"find_file",        "Browse in Muzaiten Files", "Find elsewhere"},
 };
 
@@ -230,7 +232,6 @@ static const mzt_kb_ref_row GLOBAL_REF_ROWS[] = {
     {"3", "Playlists"},
     {"4", "Search; again refreshes the index"},
     {"5", "Library or free-roam file explorer"},
-    {"O", "Find the playing track"},
     {"R", "Cycle repeat"},
     {"S", "Cycle shuffle"},
     {"[ / ]", "Previous / next track"},
@@ -419,6 +420,8 @@ static int preset_keys_for_action(mzt_kb_scope scope, const char *profile,
         else if (strcmp(action_id, "open_files") == 0)     n = add_key(out, n, max_out, make_seq1(SDLK_5, SDL_KMOD_NONE));
         else if (strcmp(action_id, "open_history") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_6, SDL_KMOD_NONE));
         else if (strcmp(action_id, "open_extensions") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_7, SDL_KMOD_NONE));
+        else if (strcmp(action_id, "locate_playing") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_O, SDL_KMOD_NONE));
+        else if (strcmp(action_id, "locate_selected") == 0) n = add_key(out, n, max_out, make_seq1(SDLK_O, SDL_KMOD_CTRL));
         return n;
     }
 
@@ -481,8 +484,6 @@ static int preset_keys_for_action(mzt_kb_scope scope, const char *profile,
             n = add_key(out, n, max_out, make_seq1(SDLK_L, SDL_KMOD_NONE));
         } else if (strcmp(action_id, "add_to_playlist") == 0) {
             n = add_key(out, n, max_out, make_seq1(SDLK_A, SDL_KMOD_NONE));
-        } else if (strcmp(action_id, "jump_playing") == 0) {
-            n = add_key(out, n, max_out, make_seq1(SDLK_O, SDL_KMOD_NONE));
         } else if (strcmp(action_id, "search") == 0) {
             n = add_key(out, n, max_out, make_seq1(SDLK_SLASH, SDL_KMOD_NONE));
             n = add_key(out, n, max_out, make_seq1(SDLK_S, SDL_KMOD_CTRL));

@@ -617,17 +617,31 @@ Per-scope keybindings are stored in `keybindings.dsl` (`[navigation]`, `[queue]`
 |-------------|----------------|
 | `1`..`5` (navigation) | Switch to Queue, Library (press again for Music Explorer), Playlists, Search, Files (press again for Free-roam) |
 | `6` / `7` | Switch to History / Extensions view |
-| `o` / `r` / `s` (global fallback) | Find current track in Library; cycle Repeat / Shuffle (yields when active scope binds the key) |
+| `o` (navigation) | Find the playing or paused track at its source, regardless of the highlight |
+| `Ctrl+O` (navigation) | Find the highlighted track at its source, even when playback is stopped |
+| `r` / `s` (global fallback) | Cycle Repeat / Shuffle when the active scope leaves the key free |
 | `[` / `]` | Previous / Next track |
 | `/`, `Ctrl+S` or `Ctrl+F` (Library, Queue, Playlists, Files) | Open on-demand bottom `PanelSearchBar` (`Alt+N`/`Alt+P` or `Enter`/`Shift+Enter` next/prev match, `Esc`/`Ctrl+G` close) |
 | Library (`dired_hjkl`) | `h`/`l` step focus across `focus-order`, `j`/`k`/`n`/`p` move, `m`/`M`/`u`/`U` mark/unmark, `Space` enqueue, `Alt+Space` play next, `Enter` play now, `Shift+N`/`Shift+P` reorder only in the focused queue sidebar, `q` focus queue, `a` add to playlist |
-| Queue (`dired_hjkl`) | `j`/`k`/`n`/`p` move, `N`/`P`/`<`/`>` reorder, `m` play next, `Ctrl+W`/`Alt+W`/`y`/`Ctrl+Shift+V` cut/copy/paste, `u`/`Ctrl+Z`/`Ctrl+R`/`Ctrl+Shift+Z` undo/redo, `d`/`Delete`/`Backspace` remove, `D` deduplicate, `c` clear, `x` clear play-next, `o` jump playing |
+| Queue (`dired_hjkl`) | `j`/`k`/`n`/`p` move, `N`/`P`/`<`/`>` reorder, `m` play next, `Ctrl+W`/`Alt+W`/`y`/`Ctrl+Shift+V` cut/copy/paste, `u`/`Ctrl+Z`/`Ctrl+R`/`Ctrl+Shift+Z` undo/redo, `d`/`Delete`/`Backspace` remove, `D` deduplicate, `c` clear, `x` clear play-next, `l` find highlighted track at source, `1` return to the playing row |
 | Files (`vim`, `dired`, `dired_hjkl`) | Preset-driven navigation (`vim` supports `gg`/`G`, `h`/`l`/`j`/`k`, `Space` play, `q` enqueue, `p` play next, `a` playlist, `b` start dir, `~` home; `?` toggles the bottom hint bar) |
 | Playlists | `h`/`Left` focus the sidebar, `l`/`Right` focus tracks, `j`/`n` and `k`/`p` move in the focused pane |
 | Search | `Ctrl+A` select all results, `Home`/`End` jump to first/last result, `Ctrl+F` toggle Fuzzy matching, `Ctrl+S` toggle Semantic search, `Tab`/`Ctrl+Space` toggle row mark |
 | `Ctrl+,` / `Ctrl+Shift+A` / `Ctrl+Shift+T` | Open Settings / Extensions Manager / toggle Light and Dark theme |
 | `Esc` / `Ctrl+Q` | Close the frontmost overlay or search bar with Esc. Use Ctrl+Q from the workspace to quit and stop an auto-spawned runtime |
 | `F12` / `F9` / `Ctrl+B` | Toggle Umber Studio / Spatial Pins / OKLCH layout boxes (when built with `MUZAITEN_UMBER_DEV_TOOLS=ON`) |
+
+**Find track at source** in either Queue menu targets the clicked occurrence.
+**Find playing track at source** in Playback and the player bar always targets
+the playing track. Both shortcuts can be changed in **Keybindings → Navigation**.
+If song A is playing and song B is highlighted, `o` opens A and `Ctrl+O` opens B.
+Neither command starts playback or changes the Queue.
+
+Local navigation selects the exact track in its Library release. For service
+tracks, the runtime verifies the Queue occurrence, account and album link
+before opening that release in the extension catalogue. An absent, stale or
+ambiguous target displays a notice. Text editing and input composition keep
+priority over these shortcuts.
 
 Removing a preset key disables it in that scope. Assigning the key to a
 different action runs that action. Queue and Library search fields use the

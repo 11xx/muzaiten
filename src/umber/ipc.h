@@ -34,7 +34,15 @@ typedef struct mzt_entity_link {
     char kind[32];
 } mzt_entity_link;
 
+typedef struct mzt_local_source {
+    char file[128];
+    char version[24];
+    char album[192];
+    char track[65];
+} mzt_local_source;
+
 typedef struct mzt_track_navigation {
+    mzt_local_source source;
     bool local_library;
     mzt_entity_link artist;
     mzt_entity_link album;
@@ -236,6 +244,7 @@ typedef struct mzt_playlist_track {
 } mzt_playlist_track;
 
 typedef struct mzt_file_entry {
+    mzt_local_source source;
     char name[256];
     char full_path[PATH_MAX];
     char artist[96];
@@ -843,6 +852,7 @@ typedef enum mzt_workflow {
     MZT_WORKFLOW_EXTENSION,
     MZT_WORKFLOW_REMOTE,
     MZT_WORKFLOW_ACTION,
+    MZT_WORKFLOW_TRACK_SOURCE,
     MZT_WORKFLOW_COUNT,
 } mzt_workflow;
 
@@ -1568,6 +1578,8 @@ bool mzt_ipc_radio_tuner_dismiss(mzt_ipc *c);
 bool mzt_ipc_radio_tuner_load_more(mzt_ipc *c);
 bool mzt_ipc_start_extension_radio(mzt_ipc *c, const char *occurrence,
                                    const mzt_extension_session *session);
+void mzt_ipc_cancel_track_link(mzt_ipc *c);
+bool mzt_ipc_local_source(const mzt_json *obj, mzt_local_source *source);
 bool mzt_ipc_open_track_entity(mzt_ipc *c, const char *occurrence, bool album,
                                const mzt_entity_link *link);
 bool mzt_ipc_search_rebuild_index(mzt_ipc *c);

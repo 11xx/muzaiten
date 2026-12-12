@@ -496,7 +496,6 @@ static void dlg_populate_default_keybindings(mzt_dialog_state *d) {
     (void)dlg_kb_push(d, "playback.prev", "Previous Track", "Playback", SDLK_LEFTBRACKET, SDL_KMOD_NONE);
     (void)dlg_kb_push(d, "playback.repeat", "Cycle Repeat Mode", "Playback", SDLK_R, SDL_KMOD_NONE);
     (void)dlg_kb_push(d, "playback.shuffle", "Cycle Shuffle Mode", "Playback", SDLK_S, SDL_KMOD_NONE);
-    (void)dlg_kb_push(d, "playback.find_library", "Find Current Track in Library", "Playback", SDLK_O, SDL_KMOD_NONE);
     (void)dlg_kb_push(d, "track.properties", "Track Properties", "Track", SDLK_RETURN, SDL_KMOD_ALT);
     (void)dlg_kb_push(d, "track.play_next", "Queue Selected Track Next", "Queue", SDLK_N, SDL_KMOD_NONE);
     (void)dlg_kb_push(d, "queue.undo", "Undo Queue Edit", "Queue", SDLK_Z, SDL_KMOD_CTRL);

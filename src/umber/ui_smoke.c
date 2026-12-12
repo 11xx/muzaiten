@@ -1583,6 +1583,177 @@ done:
     return ok;
 }
 
+static bool smoke_track_source(bool service, bool playing) {
+    static const char local_a[] =
+        "\"path\":\"/fixture/a.flac\",\"album\":\"Same title\",\"source_file\":\"file-a\","
+        "\"source_version\":\"5\",\"source_album\":\"edition\",\"source_track\":\"slot-a\"";
+    static const char local_b[] =
+        "\"path\":\"/fixture/b.flac\",\"album\":\"Same title\",\"source_file\":\"file-b\","
+        "\"source_version\":\"5\",\"source_album\":\"edition\",\"source_track\":\"slot-b\"";
+    static const char link[] =
+        "\"extension_id\":\"fixture\",\"extension_connection_id\":\"one\","
+        "\"path\":\"muzaiten-ext:fixture/shared\",\"entity_links\":{\"album\":{"
+        "\"extension_id\":\"fixture\",\"connection_id\":\"one\",\"connection_generation\":3,"
+        "\"process_generation\":7,\"type\":\"catalogue-detail\",\"destination\":\"home\","
+        "\"service\":\"test\",\"item\":\"edition\",\"key\":\"%s\",\"kind\":\"release\"}}";
+    char service_a[512], service_b[512];
+    snprintf(service_a, sizeof(service_a), link, "release-a");
+    snprintf(service_b, sizeof(service_b), link, "release-b");
+    const char *a = service ? service_a : local_a;
+    const char *b = service ? service_b : local_b;
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair) != 0) return false;
+    mzt_ui *ui = mzt_ui_create(NULL);
+    mzt_ipc *ipc = mzt_ipc_create();
+    bool ok = false;
+    const char *step = "setup";
+    char wire[16384], reply[4096];
+    if (!ui || !ipc || !mzt_ipc_attach_smoke_socket(ipc, pair[0])) goto done;
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    mzt_keybinds_init_defaults(&ui->kb);
+    mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
+    (void)smoke_peer_drain(pair[1], ipc, NULL, 0);
+    snprintf(reply, sizeof(reply), "{\"ok\":true,\"revision\":1,\"index\":1,\"total\":3,\"tracks\":["
+        "{\"index\":0,\"occurrence_id\":\"pick\",%s},"
+        "{\"index\":1,\"occurrence_id\":\"play\",%s},"
+        "{\"index\":2,\"occurrence_id\":\"absent\",\"extension_id\":\"fixture\","
+        "\"path\":\"muzaiten-ext:fixture/shared\"}]}", b, a);
+    if (!smoke_peer_send_and_poll(pair[1], ipc, "{\"ok\":true,\"protocol_version\":2}") ||
+        !smoke_peer_send_and_poll(pair[1], ipc, "{\"ok\":true,\"subscribed\":true}") ||
+        !smoke_peer_send_and_poll(pair[1], ipc, "{\"ok\":true}") ||
+        !smoke_peer_send_and_poll(pair[1], ipc, reply) ||
+        !smoke_peer_send_and_poll(pair[1], ipc, "{\"ok\":true}") || st->queue_count != 3) goto done;
+    ui->last_table_total_rows = 4;
+    mzt_sel_set_single(ui, 0);
+    step = "no current playback";
+    send_key_ev(ui, ipc, SDLK_O, SDL_KMOD_NONE);
+    if (strcmp(ui->status_notice, "No playing track") || ui->selected_row != 0 ||
+        ui->locate_serial || st->ext_track_link_pending) goto done;
+    snprintf(reply, sizeof(reply), "{\"type\":\"delta\",\"domain\":\"playback\","
+        "\"status\":{\"playback\":{\"state\":\"Playing\"},\"track\":{\"occurrence_id\":\"play\",%s}}}", a);
+    if (!smoke_peer_send_and_poll(pair[1], ipc, reply) || !mzt_ipc_has_active_track(st)) goto done;
+    step = "editor and composition priority";
+    send_key_ev(ui, ipc, SDLK_SLASH, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_O, SDL_KMOD_NONE);
+    send_text_ev(ui, ipc, "o");
+    const SDL_Event edit = {.edit = {.type = SDL_EVENT_TEXT_EDITING, .text = "字", .length = 1}};
+    (void)mzt_ui_handle_event(ui, &edit, ipc, NULL);
+    send_key_ev(ui, ipc, SDLK_O, SDL_KMOD_CTRL);
+    if (!ui->psb_open || !ui->psb_input.preedit_len || strcmp(p6_text_input_text(&ui->psb_input), "o") ||
+        ui->locate_serial || st->ext_track_link_pending) goto done;
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_ESCAPE, SDL_KMOD_NONE);
+    if (ui->psb_open) goto done;
+    mzt_sel_set_single(ui, 0);
+    step = "custom Queue O";
+    mzt_key_seq key = {.count = 1, .key = {SDLK_O}};
+    mzt_kb_set_action_override(&ui->kb, MZT_KB_SCOPE_QUEUE, "jump_playing", &key, 1);
+    send_key_ev(ui, ipc, SDLK_O, SDL_KMOD_NONE);
+    if (ui->selected_row != 1) goto done;
+    step = "unbound shortcuts";
+    mzt_sel_set_single(ui, 0);
+    mzt_kb_set_action_override(&ui->kb, MZT_KB_SCOPE_QUEUE, "jump_playing", NULL, 0);
+    mzt_kb_set_action_override(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "locate_selected", NULL, 0);
+    send_key_ev(ui, ipc, SDLK_O, SDL_KMOD_NONE);
+    send_key_ev(ui, ipc, SDLK_O, SDL_KMOD_CTRL);
+    if (ui->selected_row != 0 || ui->locate_serial || st->ext_track_link_pending) goto done;
+    mzt_keybinds_init_defaults(&ui->kb);
+    step = "empty, unavailable and unloaded highlights";
+    for (int i = 1; i <= 3; ++i) {
+        if (i == 1) mzt_sel_clear(ui);
+        else mzt_sel_set_single(ui, i);
+        ui->status_notice[0] = '\0';
+        send_key_ev(ui, ipc, SDLK_O, SDL_KMOD_CTRL);
+        if (ui->view != MZT_VIEW_QUEUE || ui->selected_row != (i == 1 ? -1 : i) ||
+            st->ext_track_link_pending || ui->locate_serial || !ui->status_notice[0]) goto done;
+    }
+    mzt_sel_set_single(ui, 0);
+    if (service) {
+        step = "wrong account reply";
+        send_key_ev(ui, ipc, SDLK_L, SDL_KMOD_NONE);
+        (void)smoke_peer_drain(pair[1], ipc, wire, sizeof(wire));
+        if (!strstr(wire, "\"occurrence_id\":\"pick\"") || !strstr(wire, "\"key\":\"release-b\"") ||
+            !smoke_peer_send_and_poll(pair[1], ipc,
+            "{\"ok\":true,\"route_id\":\"stale\",\"extension_id\":\"fixture\",\"destination\":\"home\","
+            "\"session\":{\"extension_id\":\"fixture\",\"connection_id\":\"two\","
+            "\"connection_generation\":3,\"process_generation\":7},\"serial\":1,"
+            "\"item\":{\"kind\":\"release\",\"source\":{\"service\":\"test\",\"item\":\"edition\","
+            "\"key\":\"release-b\"}}}") || st->ext_in_detail || st->ext_track_link_seq) goto done;
+        (void)smoke_peer_drain_and_ack(pair[1], ipc, NULL, 0);
+    }
+    if (!playing) {
+        step = "earlier playback lookup";
+        send_key_ev(ui, ipc, SDLK_O, SDL_KMOD_NONE);
+        (void)smoke_peer_drain(pair[1], ipc, wire, sizeof(wire));
+        if (!strstr(wire, service ? "\"key\":\"release-a\"" : "\"source_file\":\"file-a\"")) goto done;
+    }
+    step = "source request";
+    send_key_ev(ui, ipc, SDLK_O, playing ? SDL_KMOD_NONE : SDL_KMOD_LCTRL);
+    (void)smoke_peer_drain(pair[1], ipc, wire, sizeof(wire));
+    if (ui->selected_row != 0 || ui->view != MZT_VIEW_QUEUE) goto done;
+    if (service) {
+        const char *release = playing ? "release-a" : "release-b";
+        if (!strstr(wire, "\"command\":\"extension-catalogue-detail\"") ||
+            !strstr(wire, playing ? "\"occurrence_id\":\"play\"" : "\"occurrence_id\":\"pick\"") ||
+            !strstr(wire, "\"connection_id\":\"one\"") || !strstr(wire, release)) goto done;
+        if (!playing) {
+            step = "superseded extension reply";
+            if (!smoke_peer_send_and_poll(pair[1], ipc,
+                "{\"ok\":true,\"route_id\":\"old\",\"extension_id\":\"fixture\",\"destination\":\"home\","
+                "\"session\":{\"extension_id\":\"fixture\",\"connection_id\":\"one\","
+                "\"connection_generation\":3,\"process_generation\":7},\"serial\":1,"
+                "\"item\":{\"kind\":\"release\",\"source\":{\"service\":\"test\",\"item\":\"edition\","
+                "\"key\":\"release-a\"}}}") || st->ext_in_detail || st->ext_track_link_seq ||
+                !st->ext_track_link_pending) goto done;
+            (void)smoke_peer_drain(pair[1], ipc, wire, sizeof(wire));
+            if (!strstr(wire, "\"command\":\"extension-catalogue-close\"") ||
+                !strstr(wire, "\"route_id\":\"old\"")) goto done;
+        }
+        step = "verified extension release";
+        snprintf(reply, sizeof(reply),
+            "{\"ok\":true,\"route_id\":\"verified\",\"extension_id\":\"fixture\",\"destination\":\"home\","
+            "\"session\":{\"extension_id\":\"fixture\",\"connection_id\":\"one\","
+            "\"connection_generation\":3,\"process_generation\":7},\"serial\":1,"
+            "\"item\":{\"kind\":\"release\",\"title\":\"Same title\",\"source\":{\"service\":\"test\","
+            "\"item\":\"edition\",\"key\":\"%s\"}}}", release);
+        if (!smoke_peer_send_and_poll(pair[1], ipc, reply) || !st->ext_in_detail || !st->ext_has_detail_root) goto done;
+        mzt_ui_sync_live_ipc(ui, ipc, 1.0);
+        if (ui->view != MZT_VIEW_EXTENSIONS || ui->ext_nav_count != 1 ||
+            strcmp(ui->ext_nav_stack[0].key, release)) goto done;
+    } else {
+        if (!strstr(wire, playing ? "\"source_file\":\"file-a\"" : "\"source_file\":\"file-b\"") ||
+            !strstr(wire, "\"command\":\"library-tracks\"")) goto done;
+        if (!playing) {
+            step = "superseded library reply";
+            snprintf(reply, sizeof(reply), "{\"ok\":true,\"total_count\":1,\"tracks\":[{%s}]}", a);
+            if (!smoke_peer_send_and_poll(pair[1], ipc, reply) ||
+                !st->workflows[MZT_WORKFLOW_TRACK_SOURCE].pending || ui->view != MZT_VIEW_QUEUE) goto done;
+        }
+        snprintf(reply, sizeof(reply), "{\"ok\":true,\"total_count\":1,\"tracks\":[{%s}]}", playing ? a : b);
+        if (!smoke_peer_send_and_poll(pair[1], ipc, reply)) goto done;
+        mzt_ui_sync_live_ipc(ui, ipc, 1.0);
+        (void)smoke_peer_drain(pair[1], ipc, wire, sizeof(wire));
+        step = "release request";
+        if (ui->view != MZT_VIEW_LIBRARY || !strstr(wire, "\"albums\":[\"edition\"]") ||
+            strcmp(ui->selected_album_key, "edition") || ui->selected_row >= 0) goto done;
+        snprintf(reply, sizeof(reply), "{\"ok\":true,\"total_count\":2,\"tracks\":[{%s},{%s}]}", a, b);
+        if (!smoke_peer_send_and_poll(pair[1], ipc, reply)) goto done;
+        mzt_ui_sync_live_ipc(ui, ipc, 2.0);
+        step = "exact library track";
+        if (ui->view != MZT_VIEW_LIBRARY || ui->selected_row != (playing ? 0 : 1) ||
+            ui->lib_focus_panel != MZT_LP_TRACKS) goto done;
+    }
+    step = "untouched playback";
+    ok = st->current_index == 1 && st->queue_count == 3 && !strcmp(st->current_occurrence_id, "play");
+done:
+    if (!ok) fprintf(stderr, "smoke-layout: %s %s failed at %s\n",
+                     service ? "extension" : "local", playing ? "O" : "Ctrl+O", step);
+    close(pair[1]);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 static bool smoke_track_entity_links(mzt_ui *ui, mzt_renderer *rnd, int width, int height) {
     static const char prefix[] = "{\"type\":\"delta\",\"domain\":\"playback\","
         "\"status\":{\"playback\":{\"state\":\"Playing\"},\"track\":";
@@ -1646,6 +1817,8 @@ static bool smoke_track_entity_links(mzt_ui *ui, mzt_renderer *rnd, int width, i
                 ui->view != MZT_VIEW_QUEUE || st->ext_in_detail) goto done;
         } else if (!smoke_peer_send_and_poll(pair[1], ipc,
                      "{\"ok\":true,\"route_id\":\"test-detail\",\"extension_id\":\"fixture\",\"destination\":\"home\","
+                     "\"session\":{\"extension_id\":\"fixture\",\"connection_id\":\"conn\","
+                     "\"connection_generation\":3,\"process_generation\":7},"
                      "\"serial\":1,\"item\":{\"title\":\"Album\",\"kind\":\"release\","
                      "\"source\":{\"service\":\"test-service\",\"item\":\"edition\",\"key\":\"edition-13\"}}}") ||
                    !st->ext_in_detail || !st->ext_has_detail_root) goto done;
@@ -10752,6 +10925,8 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
 
     if (!smoke_track_detail_owners(ui, rnd, width, height)) return false;
     if (!smoke_sidebar_queue(rnd, width, height)) return false;
+    if (!smoke_track_source(false, true) || !smoke_track_source(false, false) ||
+        !smoke_track_source(true, true) || !smoke_track_source(true, false)) return false;
     if (!smoke_track_entity_links(ui, rnd, width, height)) return false;
     if (!smoke_history_hydration(rnd, width, height)) return false;
     if (!smoke_scrobbler_removal(rnd, false) || !smoke_scrobbler_removal(rnd, true)) return false;

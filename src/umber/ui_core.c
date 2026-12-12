@@ -119,7 +119,7 @@ static const mzt_menu_entry MENU_PLAYLISTS_ITEMS[] = {
 };
 
 static const mzt_menu_entry MENU_PLAYBACK_ITEMS[] = {
-    {"Find current track in library", "O", false, false, false, MZT_ACT_PB_FIND_LIBRARY},
+    {"Find playing track at source", "", false, false, false, MZT_ACT_PB_FIND_LIBRARY},
     {NULL, NULL, true, false, false, MZT_ACT_NONE},
     {"Play / Pause", "Space", false, false, false, MZT_ACT_PB_PLAY_PAUSE},
     {"Next", "]", false, false, false, MZT_ACT_PB_NEXT},
@@ -5256,6 +5256,8 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
     /* 0. Keep queue window covered for smooth glides, click-jumps, resizes, and restored scroll. */
     mzt_ensure_queue_slice_coverage(ui, ipc);
 
+    mzt_sync_track_source(ui, st);
+
     /* 1. Keep Library facets, albums, and tracks synchronized with runtime IPC v2. */
     const char *gmode = mzt_effective_group_mode(ui);
     const char *asort = ui->layout.albums_sort[0] ? ui->layout.albums_sort : "year";
@@ -6165,6 +6167,8 @@ void mzt_ui_offset_frame(mzt_ui *ui, umber_frame *frame, float dx, float dy) {
 
 void mzt_ui_set_view(mzt_ui *ui, mzt_view view) {
     if (ui == NULL || ui->view == view) return;
+    ui->locate_serial = 0;
+    ui->locate_loading = false;
     ush_drop_batch_cancel(&ui->drop);
     ui->marquees.focus = (ush_focus_modality){0};
     ui->marquees.tapped = ui->marquees.touch_down = false;
@@ -8179,7 +8183,7 @@ void mzt_ui_commit_scrob_inline(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
     mzt_ui_cancel_scrob_inline(ui, win);
 }
 
-static bool history_rows_current(const mzt_ui *ui, const mzt_history_pane *pane, const mzt_ipc_state *st) {
+bool mzt_history_rows_current(const mzt_ui *ui, const mzt_history_pane *pane, const mzt_ipc_state *st) {
     return pane != NULL && st != NULL && st->conn == MZT_CONN_CONNECTED && st->history_loaded &&
         !ui->live_history_dirty && mzt_ui_active_history_subtab(ui) == 0 &&
         ui->live_history_surface == history_surface(ui) && ui->live_history_subtab == 0 &&
@@ -8199,7 +8203,7 @@ bool mzt_ui_handle_history_selection_key(mzt_ui *ui, mzt_ipc *ipc, SDL_Keycode k
     if (mzt_ui_active_history_subtab(ui) != 0) return select_all || play || navigate;
     if (!select_all && !play && !navigate) return false;
     const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
-    if (!history_rows_current(ui, pane, st) || st->history_count == 0U) return true;
+    if (!mzt_history_rows_current(ui, pane, st) || st->history_count == 0U) return true;
 
     size_t focus = 0U;
     bool has_focus = ush_selection_focus(pane->selection, &focus);
@@ -8241,7 +8245,7 @@ bool mzt_ui_handle_history_selection_key(mzt_ui *ui, mzt_ipc *ipc, SDL_Keycode k
 
 static void history_scrobble_selected(mzt_ui *ui, mzt_history_pane *pane, const mzt_ipc_state *st, mzt_ipc *ipc) {
     size_t n = 0U;
-    const size_t *rows = history_rows_current(ui, pane, st) ? ush_selection_indices(pane->selection, &n) : NULL;
+    const size_t *rows = mzt_history_rows_current(ui, pane, st) ? ush_selection_indices(pane->selection, &n) : NULL;
     if (n == 0U) {
         mzt_ui_set_notice(ui, "Select one or more loaded listens to scrobble.");
         return;
@@ -8286,7 +8290,7 @@ void mzt_ui_finish_history_forget(mzt_ui *ui, mzt_ipc *ipc, bool confirm) {
         const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
         const mzt_history_pane *pane = mzt_ui_active_history_pane(ui);
         const mzt_history_row *row = NULL;
-        if (history_rows_current(ui, pane, st) &&
+        if (mzt_history_rows_current(ui, pane, st) &&
             ui->forget_connection_generation == st->connection_generation &&
             ui->forget_query_serial == st->history_query_serial) {
             for (size_t i = 0; i < st->history_count; ++i) {
@@ -8347,7 +8351,7 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
         }
         return true;
     case MZT_HHIT_ROW:
-        if (history_rows_current(ui, pane, st) && hit->index >= 0) {
+        if (mzt_history_rows_current(ui, pane, st) && hit->index >= 0) {
             SDL_Keymod mod = SDL_GetModState();
             uint32_t mods = 0U;
             if ((mod & SDL_KMOD_SHIFT) != 0) mods |= USH_MOD_SHIFT;
@@ -8360,7 +8364,7 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
         return true;
     case MZT_HHIT_BTN_FORGET: {
         size_t index = 0U;
-        if (history_rows_current(ui, pane, st) && ush_selection_count(pane->selection) == 1U &&
+        if (mzt_history_rows_current(ui, pane, st) && ush_selection_count(pane->selection) == 1U &&
             ush_selection_focus(pane->selection, &index) && index < st->history_count &&
             ush_selection_contains(pane->selection, index) && st->history_rows[index].id > 0 &&
             st->history_rows[index].track.path[0] != '\0') {

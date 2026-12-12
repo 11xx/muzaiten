@@ -63,6 +63,7 @@ typedef enum mzt_ctx_action {
     CTX_SEARCH_SEMANTIC,
     /* Queue rows / empty */
     CTX_Q_PLAY,
+    CTX_Q_LOCATE_SOURCE,
     CTX_Q_GO_TO_ALBUM,
     CTX_Q_GO_TO_ARTIST,
     CTX_Q_EXT_RADIO,
@@ -1735,25 +1736,224 @@ static void toggle_tracks_art_inline(mzt_ui *ui) {
     mzt_ui_persist_workspace_runtime(ui);
 }
 
-static void find_current_track_in_library(mzt_ui *ui, const mzt_ipc_state *st) {
-    if (ui == NULL) return;
-    mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
-    if (st != NULL && (st->current_artist[0] != '\0' || st->current_album[0] != '\0')) {
-        if (st->current_artist[0] != '\0') {
-            cat_copy(ui->selected_facet, sizeof(ui->selected_facet), st->current_artist);
-        }
-        if (st->current_album[0] != '\0') {
-            cat_copy(ui->selected_album, sizeof(ui->selected_album), st->current_album);
-            ui->selected_album_key[0] = '\0';
-        }
+static void source_unavailable(mzt_ui *ui) {
+    mzt_ui_set_notice(ui, "Track source unavailable or changed");
+}
+
+static bool same_source(const mzt_local_source *a, const mzt_local_source *b) {
+    return !strcmp(a->file, b->file) && !strcmp(a->version, b->version) &&
+           !strcmp(a->album, b->album) && !strcmp(a->track, b->track);
+}
+
+static bool same_entity(const mzt_entity_link *a, const mzt_entity_link *b) {
+    return !strcmp(a->session.extension_id, b->session.extension_id) &&
+           !strcmp(a->session.connection_id, b->session.connection_id) &&
+           a->session.connection_generation == b->session.connection_generation &&
+           a->session.process_generation == b->session.process_generation &&
+           !strcmp(a->destination, b->destination) && !strcmp(a->service, b->service) &&
+           !strcmp(a->item, b->item) && !strcmp(a->key, b->key) && !strcmp(a->kind, b->kind);
+}
+
+static void cancel_source_lookup(mzt_ui *ui, mzt_ipc *ipc) {
+    ui->locate_serial = 0;
+    ui->locate_loading = false;
+    mzt_ipc_cancel_track_link(ipc);
+}
+
+/* Keep the original view until the file has a unique, current catalogue placement. */
+static void locate_source(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st,
+                          const mzt_track_navigation *nav, const char *occ, const char *ext,
+                          const char *account, bool queue) {
+    cancel_source_lookup(ui, ipc);
+    if (!st || st->conn != MZT_CONN_CONNECTED || !nav || (queue && !occ[0])) {
+        source_unavailable(ui);
         return;
     }
-    const mzt_cat_track *act = mzt_resolve_active_track(ui, st);
-    if (act != NULL) {
-        cat_copy(ui->selected_facet, sizeof(ui->selected_facet), act->artist);
-        cat_copy(ui->selected_album, sizeof(ui->selected_album), act->album);
-        ui->selected_album_key[0] = '\0';
+    if (ext[0] || account[0] || nav->album.key[0]) {
+        const mzt_entity_link *link = &nav->album;
+        if (!queue || !link->key[0] || !link->session.connection_id[0] ||
+            !link->session.connection_generation || !link->session.process_generation ||
+            (ext[0] && strcmp(ext, link->session.extension_id)) ||
+            (account[0] && strcmp(account, link->session.connection_id)) ||
+            !mzt_ipc_open_track_entity(ipc, occ, true, link)) source_unavailable(ui);
+        return;
     }
+    const mzt_local_source *source = &nav->source;
+    char file[800], album[1200], args[2200];
+    if (!source->file[0] || !mzt_json_quote(source->file, file, sizeof(file)) ||
+        !mzt_json_quote(source->album, album, sizeof(album))) {
+        source_unavailable(ui);
+        return;
+    }
+    snprintf(args, sizeof(args), "{\"source_file\":%s,\"albums\":[%s],\"limit\":2}",
+             file, source->album[0] ? album : "");
+    if (!mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_TRACK_SOURCE, "library-tracks", args)) {
+        source_unavailable(ui);
+        return;
+    }
+    ui->locate_source = *source;
+    ui->locate_serial = st->workflows[MZT_WORKFLOW_TRACK_SOURCE].serial;
+    ui->locate_connection = st->connection_generation;
+    ui->locate_library_rev = st->library_push_rev;
+    ui->locate_queue_rev = st->queue_revision;
+    ui->locate_queue = queue;
+}
+
+void mzt_sync_track_source(mzt_ui *ui, const mzt_ipc_state *st) {
+    if (!ui->locate_serial && !ui->locate_loading) return;
+    if (ui->locate_connection != st->connection_generation || ui->locate_library_rev != st->library_push_rev ||
+        (ui->locate_queue && ui->locate_queue_rev != st->queue_revision)) {
+        ui->locate_serial = 0;
+        ui->locate_loading = false;
+        source_unavailable(ui);
+        return;
+    }
+    if (ui->locate_serial) {
+        if (mzt_has_any_overlay(ui) || mzt_ui_has_focused_text_input(ui)) return;
+        const mzt_workflow_reply *reply = &st->workflows[MZT_WORKFLOW_TRACK_SOURCE];
+        if (reply->pending) return;
+        bool current = reply->serial == ui->locate_serial;
+        ui->locate_serial = 0;
+        const mzt_json *rows = mzt_json_get(reply->data, "tracks");
+        const mzt_json *row = mzt_json_at(rows, 0);
+        mzt_local_source source;
+        if (!current || !mzt_json_bool(mzt_json_get(reply->data, "ok"), false) ||
+            mzt_json_i64(mzt_json_get(reply->data, "total_count"), -1) != 1 ||
+            mzt_json_len(rows) != 1 || !mzt_ipc_local_source(row, &source) || !source.album[0] ||
+            strcmp(ui->locate_source.file, source.file) || strcmp(ui->locate_source.version, source.version) ||
+            (ui->locate_source.album[0] && !same_source(&ui->locate_source, &source))) {
+            source_unavailable(ui);
+            return;
+        }
+        mzt_ui_set_view(ui, MZT_VIEW_LIBRARY);
+        ui->library_music_explorer = false;
+        ui->selected_facet[0] = '\0';
+        mzt_album_mark_clear(ui);
+        (void)p6_text_input_set_text(&ui->filter_albums_input, "");
+        (void)p6_text_input_set_text(&ui->filter_tracks_input, "");
+        cat_copy(ui->selected_album, sizeof(ui->selected_album), mzt_json_str(mzt_json_get(row, "album"), ""));
+        cat_copy(ui->selected_album_key, sizeof(ui->selected_album_key), source.album);
+        ui->lib_focus_panel = MZT_LP_TRACKS;
+        ui->library_scroll_y = 0.0;
+        mzt_smooth_cancel(&ui->list_smooth);
+        mzt_sel_clear(ui);
+        ui->cat_cache_valid = false;
+        ui->live_lib_init_requested = false;
+        ui->locate_source = source;
+        ui->locate_loading = true;
+        return;
+    }
+
+    if (ui->view != MZT_VIEW_LIBRARY || strcmp(ui->selected_album_key, ui->locate_source.album) ||
+        ui->selected_row >= 0 || ui->lib_focus_panel != MZT_LP_TRACKS) {
+        ui->locate_loading = false;
+        return;
+    }
+    if (st->lib_tracks_loading) return;
+    ui->locate_loading = false;
+    int found = -1;
+    if (st->lib_tracks_loaded && !st->read_failures[MZT_READ_SCOPE_TRACKS].failed_request &&
+        st->lib_track_count == (size_t)st->lib_track_total) {
+        for (size_t i = 0; i < st->lib_track_count; ++i) {
+            const mzt_track *track = &st->lib_tracks[i];
+            if (track->missing || strcmp(track->navigation.source.album, ui->locate_source.album)) {
+                source_unavailable(ui);
+                return;
+            }
+            if (!same_source(&track->navigation.source, &ui->locate_source)) continue;
+            if (found >= 0) {
+                source_unavailable(ui);
+                return;
+            }
+            found = (int)i;
+        }
+    }
+    if (found < 0) {
+        source_unavailable(ui);
+        return;
+    }
+    mzt_sel_set_single(ui, found);
+    ui->library_scroll_y = (double)found * mzt_ui_current_row_height(ui);
+}
+
+static void locate_playing(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st) {
+    if (!mzt_ipc_has_active_track(st)) {
+        cancel_source_lookup(ui, ipc);
+        mzt_ui_set_notice(ui, "No playing track");
+        return;
+    }
+    locate_source(ui, ipc, st, &st->current_navigation, st->current_occurrence_id,
+                  st->current_ext_id, st->current_ext_connection_id, true);
+}
+
+static void locate_highlight(mzt_ui *ui, mzt_ipc *ipc, const mzt_ipc_state *st) {
+    bool sidebar = mzt_rs_queue_focused(ui);
+    bool queue = sidebar || ui->view == MZT_VIEW_QUEUE;
+    int row = sidebar ? rs_queue_focus_row(ui) : ui->focused_row >= 0 ? ui->focused_row : ui->selected_row;
+    if (ui->view == MZT_VIEW_HISTORY) {
+        size_t focus;
+        row = ui->history_subtab == 0 && ush_selection_focus(ui->history_view.selection, &focus) ? (int)focus : -1;
+    } else if (ui->view == MZT_VIEW_EXTENSIONS) {
+        row = mzt_ext_sel_focus(ui);
+    } else if ((ui->view == MZT_VIEW_LIBRARY && !sidebar && ui->lib_focus_panel != MZT_LP_TRACKS) ||
+               (ui->view == MZT_VIEW_PLAYLISTS && !ui->playlist_items_focused) ||
+               (ui->view == MZT_VIEW_FILES && (row >= ui->files_entry_count ||
+                (row >= 0 && ui->files_entries[row].is_dir)))) {
+        row = -1;
+    }
+    if (row < 0) {
+        cancel_source_lookup(ui, ipc);
+        mzt_ui_set_notice(ui, "Select a track to find at its source");
+        return;
+    }
+    const mzt_track *track = NULL;
+    if (st && st->conn == MZT_CONN_CONNECTED) {
+        if (queue && st->queue_slice_revision == st->queue_revision) {
+            track = mzt_ipc_queue_item_at(st, row);
+            if (track && (track->index != row || !track->occurrence_id[0])) track = NULL;
+        } else if (ui->view == MZT_VIEW_SEARCH && !ui->live_search_dirty && !st->search_pending &&
+                   !strcmp(st->search_query, p6_text_input_text(&ui->search_input)) &&
+                   (size_t)row < st->search_hit_count) {
+            track = &st->search_hits[row].track;
+        } else if (ui->view == MZT_VIEW_PLAYLISTS && mzt_playlist_rows_current(ui, st)) {
+            if (ui->selected_is_snapshot && (size_t)row < st->snapshot_track_count)
+                track = &st->snapshot_tracks[row];
+            else if (!ui->selected_is_snapshot) {
+                const mzt_playlist_track *item = active_playlist_track(ui, st, row);
+                if (item && playlist_item_playable(item)) track = &item->track;
+            }
+        } else if (ui->view == MZT_VIEW_LIBRARY && !sidebar && !ui->library_music_explorer &&
+                   !st->lib_tracks_loading && row < ui->catalog.filtered_count) {
+            int idx = ui->catalog.filtered_indices[row];
+            if (idx >= 0 && (size_t)idx < st->lib_track_count) track = &st->lib_tracks[idx];
+        } else if (ui->view == MZT_VIEW_FILES && row < ui->files_entry_count) {
+            const mzt_file_entry *entry = &ui->files_entries[row];
+            if (entry->is_audio && files_row_path(ui, st, row) && entry->source.file[0]) {
+                const mzt_track_navigation nav = {.source = entry->source};
+                locate_source(ui, ipc, st, &nav, "", "", "", false);
+                return;
+            }
+        } else if (ui->view == MZT_VIEW_HISTORY && mzt_history_rows_current(ui, &ui->history_view, st) &&
+                   (size_t)row < st->history_count) {
+            track = &st->history_rows[row].track;
+        }
+    }
+    const mzt_visible_row_meta *rows = sidebar ? ui->vis_rs_rows : ui->vis_rows;
+    int count = sidebar ? ui->vis_rs_row_count : ui->vis_row_count;
+    if (ui->view == MZT_VIEW_HISTORY) count = 0;
+    for (int i = 0; track && i < count; ++i) {
+        if (rows[i].global_index != row) continue;
+        if (strcmp(rows[i].path, track->path) || strcmp(rows[i].ext_connection_id, track->ext_connection_id) ||
+            (queue && strcmp(rows[i].occurrence_id, track->occurrence_id))) track = NULL;
+        break;
+    }
+    if (!track || track->missing) {
+        cancel_source_lookup(ui, ipc);
+        source_unavailable(ui);
+        return;
+    }
+    locate_source(ui, ipc, st, &track->navigation, track->occurrence_id,
+                  track->ext_id, track->ext_connection_id, queue);
 }
 
 static void lookup_track_flags(const mzt_ipc_state *st, const char *path,
@@ -2934,6 +3134,7 @@ static void open_queue_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_visibl
             ui->ctx_menu.target_navigation = *nav;
             if (!rm->ext_id[0] && !rm->ext_connection_id[0])
                 add_file_action(ui, CTX_Q_BROWSE, queue_file(st, rm->global_index, rm->occurrence_id), -1);
+            mzt_ctx_menu_add_item(ui, "Find track at source", NULL, CTX_Q_LOCATE_SOURCE, 0, NULL);
             if ((nav->local_library && track->album[0] != '\0') || nav->album.key[0] != '\0')
                 mzt_ctx_menu_add_item(ui, "Go to album", NULL, CTX_Q_GO_TO_ALBUM, 0, NULL);
             if ((nav->local_library && track->artist[0] != '\0') || nav->artist.key[0] != '\0')
@@ -3032,9 +3233,13 @@ static void open_navbar_ctx_menu(mzt_ui *ui, float mx, float my) {
 
 static void open_playerbar_info_ctx_menu(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st) {
     mzt_ctx_menu_begin(ui, mx, my);
+    if (st) {
+        cat_copy(ui->ctx_menu.target_occ, sizeof(ui->ctx_menu.target_occ), st->current_occurrence_id);
+        ui->ctx_menu.target_navigation = st->current_navigation;
+    }
     mzt_ctx_menu_add_item(ui, "Go to album", NULL, CTX_PB_GO_TO_ALBUM, 0, NULL);
     mzt_ctx_menu_add_item(ui, "Go to artist", NULL, CTX_PB_GO_TO_ARTIST, 0, NULL);
-    mzt_ctx_menu_add_item(ui, "Find in library", "O", CTX_PB_FIND_LIBRARY, 0, NULL);
+    mzt_ctx_menu_add_item(ui, "Find playing track at source", NULL, CTX_PB_FIND_LIBRARY, 0, NULL);
     const char *file = player_file(st);
     if (file) {
         cat_copy(ui->ctx_menu.target_path, sizeof(ui->ctx_menu.target_path), file);
@@ -3852,6 +4057,16 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
     case CTX_Q_PLAY:
         if (ipc != NULL) mzt_ipc_queue_jump(ipc, t_occ, t_row);
         return true;
+    case CTX_Q_LOCATE_SOURCE: {
+        const mzt_track *track = st ? mzt_ipc_queue_item_at(st, t_row) : NULL;
+        const mzt_track_navigation *held = &ui->ctx_menu.target_navigation;
+        if (!track || track->index != t_row || track->missing || st->queue_slice_revision != st->queue_revision ||
+            strcmp(t_occ, track->occurrence_id) || strcmp(t_conn, track->ext_connection_id) ||
+            strcmp(t_path, track->path) || !same_source(&held->source, &track->navigation.source) ||
+            !same_entity(&held->album, &track->navigation.album)) source_unavailable(ui);
+        else locate_source(ui, ipc, st, held, t_occ, track->ext_id, t_conn, true);
+        return true;
+    }
     case CTX_Q_GO_TO_ALBUM:
     case CTX_Q_GO_TO_ARTIST: {
         const bool album = it.action_id == CTX_Q_GO_TO_ALBUM;
@@ -4163,7 +4378,11 @@ bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window
         return true;
     }
     case CTX_PB_FIND_LIBRARY:
-        find_current_track_in_library(ui, st);
+        if (!st || strcmp(t_occ, st->current_occurrence_id) ||
+            !same_source(&ui->ctx_menu.target_navigation.source, &st->current_navigation.source) ||
+            !same_entity(&ui->ctx_menu.target_navigation.album, &st->current_navigation.album))
+            source_unavailable(ui);
+        else locate_playing(ui, ipc, st);
         return true;
     case CTX_TRACK_BROWSE:
     case CTX_Q_BROWSE:
@@ -4745,7 +4964,7 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
 
     /* Playback */
     case MZT_ACT_PB_FIND_LIBRARY:
-        find_current_track_in_library(ui, st);
+        locate_playing(ui, ipc, st);
         break;
     case MZT_ACT_PB_PLAY_PAUSE:
         if (ipc != NULL) mzt_ipc_play_pause(ipc);
@@ -7345,17 +7564,7 @@ static bool dispatch_scope_queue(mzt_ui *ui, const char *act, mzt_ipc *ipc,
         return true;
     }
     if (strcmp(act, "find_library") == 0) {
-        const char *art = "", *alb = "";
-        if (cur >= 0 && st != NULL) {
-            const mzt_track *qt = mzt_ipc_queue_item_at(st, cur);
-            if (qt != NULL) { art = qt->artist; alb = qt->album; }
-        }
-        if (alb[0] == '\0' && cur >= 0 && cur < ui->catalog.track_count) {
-            art = ui->catalog.tracks[cur].artist;
-            alb = ui->catalog.tracks[cur].album;
-        }
-        if (alb[0] != '\0') navigate_to_album(ui, art, alb);
-        else if (art[0] != '\0') navigate_to_artist(ui, art);
+        locate_highlight(ui, ipc, st);
         return true;
     }
     if (strcmp(act, "find_file") == 0) {
@@ -7471,6 +7680,14 @@ static bool dispatch_scope_navigation(mzt_ui *ui, const char *act, mzt_ipc *ipc,
                                       const mzt_ipc_state *st, SDL_Window *win) {
     (void)win;
     if (ui == NULL || act == NULL) return false;
+    if (strcmp(act, "locate_playing") == 0) {
+        locate_playing(ui, ipc, st);
+        return true;
+    }
+    if (strcmp(act, "locate_selected") == 0) {
+        locate_highlight(ui, ipc, st);
+        return true;
+    }
     if (strcmp(act, "open_queue") == 0) {
         if (ui->view == MZT_VIEW_QUEUE) {
             int idx = (st != NULL && st->current_index >= 0) ? st->current_index : 0;
@@ -10297,7 +10514,12 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
                 }
             }
 
-            /* Navigation scope (1..5 + History/Extensions overrides from keybindings.dsl) */
+            /* A retired Queue O remains retired after the navigation preset changes. */
+            if (ui->view == MZT_VIEW_QUEUE && key == SDLK_O && mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE &&
+                mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_QUEUE, "jump_playing") &&
+                !mzt_kb_action_is_customized(&ui->kb, MZT_KB_SCOPE_NAVIGATION, "locate_playing")) return true;
+
+            /* Global navigation follows the bindings for the focused view. */
             {
                 mzt_kb_match_result nmr = mzt_kb_match(&ui->kb, MZT_KB_SCOPE_NAVIGATION, key, mod, now_kb);
                 if (nmr.consumed) {
@@ -10402,10 +10624,6 @@ static bool handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
         if (key == SDLK_SPACE && mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE) { mzt_ipc_play_pause(ipc); return true; }
         if (key == SDLK_LEFTBRACKET) { mzt_ipc_prev(ipc); return true; }
         if (key == SDLK_RIGHTBRACKET) { mzt_ipc_next(ipc); return true; }
-        if (key == SDLK_O && mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE) {
-            find_current_track_in_library(ui, st);
-            return true;
-        }
         if (key == SDLK_R && mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE) { cycle_repeat(ui, ipc, false); return true; }
         if (key == SDLK_S && mzt_kb_norm_mod(key, mod) == SDL_KMOD_NONE) {
             if (ui->view == MZT_VIEW_PLAYLISTS && ui->playlist_items_focused && !ui->selected_is_snapshot) {
@@ -10584,8 +10802,15 @@ bool mzt_ui_handle_event(mzt_ui *ui, const SDL_Event *ev, mzt_ipc *ipc, SDL_Wind
     const bool prior_items = ui->playlist_items_focused;
     const mzt_view prior_view = ui->view;
     const mzt_lib_panel_id prior_panel = ui->lib_focus_panel;
+    const bool pending_link = mzt_ipc_get_state(ipc)->ext_track_link_pending;
+    const uint64_t prior_lookup = ui->locate_serial;
     bool handled = handle_event(ui, ev, ipc, win, overlay);
     mzt_playlist_sync_marks(ui, mzt_ipc_get_state(ipc));
+    if (prior_view != ui->view || (navigation && prior_row != keyboard_row(ui)) ||
+        (ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN && handled)) {
+        if (pending_link) mzt_ipc_cancel_track_link(ipc);
+        if (prior_lookup == ui->locate_serial) ui->locate_serial = 0;
+    }
     if (navigation && handled && ui->view == prior_view && !mzt_has_any_overlay(ui)) {
         bool playlist = ui->view == MZT_VIEW_PLAYLISTS &&
             (prior_playlist != ui->pl_sb_focus_row || prior_items != ui->playlist_items_focused);
