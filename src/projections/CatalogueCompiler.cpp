@@ -233,7 +233,8 @@ CatalogueCompileResult compileCatalogueProjection(
     CoreStore &core,
     const Search::SelectedSearchSource::Budgets &budgets,
     const std::function<bool()> &cancelled,
-    bool writeProjectionFile)
+    bool writeProjectionFile,
+    const LocalCatalogue::BrowseIndex *preparedBrowse)
 {
     const std::function<bool()> isCancelled = [&cancelled] { return cancelled && cancelled(); };
     CatalogueCompileResult out;
@@ -243,10 +244,14 @@ CatalogueCompileResult compileCatalogueProjection(
     out.stamp = buildCatalogueStamp(profile, path, core, &out.signature, &roots, &mpdRevision);
     if (isCancelled()) return out;
 
-    auto browse = makeBrowseIndex(core,
-        {out.signature.coreGeneration.toStdString(),
-         out.signature.coreWriterOrigin.toStdString(),
-         out.signature.catalogueRevision},
+    const domain::LocalCatalogueRevision revision{out.signature.coreGeneration.toStdString(),
+        out.signature.coreWriterOrigin.toStdString(), out.signature.catalogueRevision};
+    // A background build may have waited behind writes since the foreground read.
+    // Never attach the new snapshot's stamp to old rows or a different root selection.
+    if (preparedBrowse && (preparedBrowse->revision != revision || preparedBrowse->roots != roots
+        || preparedBrowse->showPlaceholders || preparedBrowse->groupMode != BrowseGroupMode::AlbumArtist))
+        return out;
+    auto browse = preparedBrowse ? *preparedBrowse : makeBrowseIndex(core, revision,
         roots, /*showPlaceholders=*/false, isCancelled, budgets.browseMemoryBytes, BrowseGroupMode::AlbumArtist);
     if (isCancelled()) return out;
 

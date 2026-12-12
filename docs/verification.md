@@ -142,7 +142,28 @@ tools/test-session fixture-build python3 -IB tests/check_ytm_release_activation.
 
 ### Desktop startup
 
-Both startup checks launch the desktop against 1,500 synthetic recordings. A
+The Library restart check scans generated WAV files through the runtime.
+It exercises distinct file evidence, shared albums, separate performer and
+album credits, and long titles. It checks the index after browsing, adds one
+track, then compares the changed page with a fresh process. No search request
+is needed. The default sample adds 56 files to the four reference tracks.
+Set `MUZAITEN_LIBRARY_SCALE` to an integer from 1 through 100000 for a larger
+sample. Use a writable build directory on disk for large fixtures.
+
+```sh
+cmake --build build --target test_runtime_ipc_v2
+tools/test-session build env TMPDIR="$PWD/build" MUZAITEN_LIBRARY_SCALE=1000 \
+  MUZAITEN_RUNTIME_BINARY="$PWD/build/muzaiten-runtime" \
+  build/tests/test_runtime_ipc_v2 libraryProjectionAcrossRestarts
+```
+
+Post-scan page timings start after the scan. Restart timings include runtime
+startup. Neither measures desktop input latency. To measure that separately,
+start the clock at launcher invocation, wait for visible Library rows through
+the [agent protocol](umber.md#accessibility-and-local-automation) and confirm
+that a row accepts focus. Record new and attached runtimes separately.
+
+Both Qt startup checks launch the desktop against 1,500 synthetic recordings. A
 Qt test driver observes the main window paint, clicks the visible Queue button,
 checks the loading page and disabled Clear queue action, then verifies the
 selected page contains the exact restored row count. The timed frame must

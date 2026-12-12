@@ -770,7 +770,7 @@ struct RuntimeFixture {
     {
         const QString binary = runtimeBinaryPath();
         if (binary.isEmpty()) return false;
-        selectEndpoint();
+        if (socketPath.isEmpty()) selectEndpoint();
 
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
         const QStringList keys = env.keys();
@@ -855,6 +855,7 @@ private slots:
     void queueAvailabilityAndPlayNext();
     void occurrenceStallAndSkipNotice();
     void coreGenerationEndToEndAndPipelinedReads();
+    void libraryProjectionAcrossRestarts();
     void selectedCoreGenerationLibraryAndPlayback();
     void multiplexedUncappedTrackAdvanceAndArtworkStatus();
     void umberActorsAcrossDedupExpiry();
@@ -1960,6 +1961,84 @@ void RuntimeIpcV2Test::selectedCoreGenerationLibraryAndPlayback()
     }
     QCOMPARE(status.value(QStringLiteral("timebase")).toObject().value(QStringLiteral("duration_ms")).toInteger(),
              qint64{1800});
+}
+
+void RuntimeIpcV2Test::libraryProjectionAcrossRestarts()
+{
+    using muzaiten::projections::CatalogueSnapshot;
+    RuntimeFixture fx;
+    QVERIFY(fx.seedCore(true));
+    // Exercise scanner evidence, real files, shared releases, long titles and
+    // track credits distinct from album credits. Keep the routine sample small.
+    const int count = qEnvironmentVariable("MUZAITEN_LIBRARY_SCALE", QStringLiteral("56")).toInt();
+    QVERIFY(count > 0 && count <= 100000);
+    const int waitMs = count > 1000 ? 900000 : 15000;
+    for (int i = 0; i < count; ++i) {
+        const int album = i / 14;
+        const auto path = QDir(fx.mediaDir).filePath(QStringLiteral("Set%1/%2.wav").arg(album).arg(i));
+        const auto title = QStringLiteral("Variation %1 for piano and strings").arg(i)
+            .leftJustified(i % 1000 == 0 ? 389 : 33, u'x').toUtf8();
+        const auto artist = QStringLiteral("Studio soloist %1").arg(i % std::max(1, count * 8 / 100)).toUtf8();
+        const auto ensemble = QStringLiteral("Chamber ensemble %1").arg(album % std::max(1, count / 40)).toUtf8();
+        const auto release = QStringLiteral("Concert recordings, volume %1").arg(album).toUtf8();
+        const auto number = QByteArray::number(i % 14 + 1);
+        QVERIFY(writeTaggedWav(path, title.constData(), artist.constData(), ensemble.constData(),
+            release.constData(), "2024", number.constData(), 500 + i / 250, quint8(1 + i % 250),
+            "Chamber", "Studio Composer"));
+    }
+    const auto index = QDir(fx.stateRoot).filePath(QStringLiteral("cache/projections/catalogue-%1.idx").arg(fx.coreGeneration));
+    std::string stamp;
+    QJsonArray expected;
+    for (int pass = 0; pass < 3; ++pass) {
+        if (pass == 1) {
+            QVERIFY(writeTaggedWav(QDir(fx.album1Dir).filePath(QStringLiteral("new.wav")),
+                "Aardvark", "Artist Alpha", "Artist Alpha", "Album One", "2020", "3", 990, 0x72));
+        }
+        QElapsedTimer timer;
+        timer.start();
+        QVERIFY(fx.start(true));
+        JsonIpcClient client;
+        QVERIFY(client.connectTo(fx.socketPath));
+        QVERIFY(client.request(QStringLiteral("hello")).value(QStringLiteral("ok")).toBool());
+        if (pass < 2) {
+            QVERIFY(client.request(QStringLiteral("library-scan-start")).value(QStringLiteral("ok")).toBool());
+            QVERIFY(QTest::qWaitFor([&] {
+                const auto status = client.request(QStringLiteral("library-scan-status"));
+                return !status.value(QStringLiteral("running")).toBool()
+                    && status.value(QStringLiteral("last_outcome")).isObject();
+            }, waitMs));
+            timer.restart();
+        }
+        const int total = count + (pass == 0 ? 4 : 5);
+        // Artists can be requested first by a restored panel.
+        QVERIFY(client.request(QStringLiteral("library-artists"), {}, waitMs).value(QStringLiteral("ok")).toBool());
+        const auto reply = client.request(QStringLiteral("library-tracks"), {
+            {QStringLiteral("sort"), QStringLiteral("title")}, {QStringLiteral("dir"), QStringLiteral("asc")},
+            {QStringLiteral("offset"), 0}, {QStringLiteral("limit"), 4}}, waitMs);
+        QCOMPARE(reply.value(QStringLiteral("total_count")).toInt(), total);
+        const auto page = reply.value(QStringLiteral("tracks")).toArray();
+        QCOMPARE(page.size(), 4);
+        QCOMPARE(page.first().toObject().value(QStringLiteral("title")).toString(),
+                 pass == 0 ? QStringLiteral("Aurora") : QStringLiteral("Aardvark"));
+        if (pass == 1) expected = page;
+        if (pass == 2) QCOMPARE(page, expected);
+        const auto elapsed = timer.elapsed();
+        QVERIFY2(QTest::qWaitFor([&] {
+            const auto snap = CatalogueSnapshot::open(index);
+            return snap && snap->hasBrowseSection() && snap->trackCount() == static_cast<std::size_t>(total);
+        }, waitMs), "Browsing alone must maintain a reusable index");
+        const auto snapshot = CatalogueSnapshot::open(index);
+        QVERIFY(snapshot);
+        QVERIFY(snapshot->coreGeneration() == fx.coreGeneration.toStdString());
+        if (pass > 0) QCOMPARE(snapshot->stamp() == stamp, pass == 2);
+        stamp = snapshot->stamp();
+        qInfo() << "Library tracks" << total << (pass == 2 ? "restart to page ms" : "post-scan page ms")
+                << elapsed << "including durable index ms" << timer.elapsed();
+        (void)client.request(QStringLiteral("runtime-shutdown"), {{QStringLiteral("wait"), true}});
+        client.close();
+        QVERIFY(fx.process.waitForFinished(10000) || fx.process.state() == QProcess::NotRunning);
+        QCOMPARE(fx.process.exitCode(), 0);
+    }
 }
 
 void RuntimeIpcV2Test::coreGenerationEndToEndAndPipelinedReads()

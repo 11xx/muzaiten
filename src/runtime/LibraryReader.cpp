@@ -254,6 +254,29 @@ public:
     std::unique_ptr<AsyncStoreWorker<ReadStores>> catalogue;
     std::shared_ptr<BudgetState> budgets;
     std::shared_ptr<RoutingState> routing;
+    QObject projectionContext;
+    Async::Revision buildRevision = 0;
+
+    void publishBrowse(const std::shared_ptr<const muzaiten::domain::CorePath> &path, LocalCatalogue::BrowseIndex browse)
+    {
+        // The serialized catalogue lane stays available to answer the other panes.
+        // Superseding a build cancels its remaining reads and uncommitted output.
+        workers.submitCancellable(&projectionContext, ++buildRevision,
+            [path, browse = std::move(browse)](ReadStores &owned, const auto &cancelled) {
+                auto [core, snapshot] = owned.core.acquire(*path);
+                if (cancelled()) return;
+                const auto dest = muzaiten::projections::catalogueProjectionPath(*path);
+                const auto stamp = muzaiten::projections::buildCatalogueStamp(owned.library, *path, core);
+                if (stamp.empty() || cancelled()) return;
+                using muzaiten::projections::OpenFailure;
+                OpenFailure failure = OpenFailure::None;
+                const auto cached = muzaiten::projections::CatalogueRegistry::openCached(dest, stamp, {}, &failure);
+                if ((cached && cached->hasBrowseSection()) || failure == OpenFailure::DisabledByEnv
+                    || failure == OpenFailure::NotRegularFile || !muzaiten::projections::isPathMmapSafe(dest))
+                    return;
+                muzaiten::projections::compileCatalogueProjection(owned.library, *path, core, {}, cancelled, true, &browse);
+            }, {});
+    }
 };
 
 LibraryReader::LibraryReader(Paths paths, QObject *parent)
@@ -823,7 +846,8 @@ bool compareCompactSourcesStrict(MusicSort::SortField primary,
 }
 
 LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores &owned,
-    const LibraryReader::CatalogueQuery &query, BudgetState &budgetState, const std::function<bool()> &cancelled)
+    const LibraryReader::CatalogueQuery &query, BudgetState &budgetState, const std::function<bool()> &cancelled,
+    std::optional<BrowseIndex> &toPublish)
 {
     using Page = LibraryReader::CatalogueQuery::Page;
     const auto budgets = budgetState.snapshot();
@@ -866,6 +890,11 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             budgets.browseMemoryBytes, query.groupMode);
         if (cancelled()) return {};
         owned.browse = std::move(refreshed);
+        // A request for artists can populate the lane before the first sliced page.
+        if (!reindexRequested && !query.showPlaceholders && query.groupMode == BrowseGroupMode::AlbumArtist
+            && budgets.browseMemoryBytes == LibraryReader::ReadBudgets{}.browseMemoryBytes
+            && !owned.browse.albums.isEmpty())
+            toPublish.emplace(owned.browse);
         muzaiten::AllocatorTuning::reclaimUnusedMemory();
     }
 
@@ -2227,10 +2256,13 @@ void LibraryReader::localCatalogue(QObject *context, Async::Revision revision, C
 {
     Q_ASSERT(m_catalogue);
     auto value = std::make_shared<CatalogueRows>();
+    auto toPublish = std::make_shared<std::optional<BrowseIndex>>();
     m_impl->catalogue->submitCancellable(context, revision,
-        [path = m_catalogue, budgets = m_impl->budgets, value, query = std::move(query)](ReadStores &owned, const auto &cancelled) {
-            *value = selectedCatalogue(*path, owned, query, *budgets, cancelled);
-        }, [value, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
+        [path = m_catalogue, budgets = m_impl->budgets, value, toPublish, query = std::move(query)](ReadStores &owned, const auto &cancelled) {
+            *value = selectedCatalogue(*path, owned, query, *budgets, cancelled, *toPublish);
+        }, [this, value, toPublish, done = std::move(done)](auto id, auto completedRevision, auto status, auto error) {
+            if (status == Async::Status::Ok && *toPublish)
+                m_impl->publishBrowse(m_catalogue, std::move(**toPublish));
             done(localResult(id, completedRevision, status, std::move(error), std::move(*value)));
         });
 }

@@ -208,6 +208,13 @@ private slots:
             QCOMPARE(mat.source, exp.source);
             QCOMPARE(mat.localFile, exp.localFile);
             QCOMPARE(mat.localCatalogue, exp.localCatalogue);
+            if (exp.localCatalogue && !exp.localCatalogue->slot.isEmpty()) {
+                const Track playing = snap->materializeRadioTrack(static_cast<std::uint32_t>(i));
+                QVERIFY(playing.localCatalogue);
+                QCOMPARE(playing.localCatalogue->albumKey, exp.localCatalogue->albumKey);
+                QCOMPARE(playing.localCatalogue->release, exp.localCatalogue->release);
+                QCOMPARE(playing.localCatalogue->slot, exp.localCatalogue->slot);
+            }
         }
 
         SearchIndex heapIndex;

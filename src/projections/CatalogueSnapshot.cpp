@@ -643,7 +643,9 @@ Track CatalogueSnapshot::materializeRadioTrack(std::uint32_t index, const Catalo
         } else if (lc.slot.isEmpty()) {
             lc.release.clear();
             lc.albumKey = t.localFile ? t.localFile->id : QString{};
-        } else if (!lc.release.isEmpty()) {
+        } else if (lc.albumKey.isEmpty()) {
+            // A scanner release can belong to a grouped Library album. Playback
+            // navigation needs the browse key alongside the exact release and slot.
             lc.albumKey = lc.release;
         }
     }
