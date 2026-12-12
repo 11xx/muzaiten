@@ -71,6 +71,9 @@
   hidden window back.
 - Umber checks the entire drop in Playlists before opening an import dialog.
   Dropping multiple files gives a warning and leaves open dialogs intact.
+- Clearing pending scrobbles for several destinations succeeds or fails as
+  one operation. A failure keeps the entire selection pending. Sent records
+  and local listening history stay intact.
 
 - Launching Umber again shows the existing desktop for the same profile,
   including a minimized or tray-hidden window. Set
