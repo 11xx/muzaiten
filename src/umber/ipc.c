@@ -2565,6 +2565,7 @@ static void apply_lib_tracks_reply(mzt_ipc *c, const pending_req *pr, const mzt_
         parse_track_obj(mzt_json_at(arr, i), (int)(base + i), &s->lib_tracks[base + i]);
     }
     s->lib_tracks_loaded = true;
+    if (!append) s->lib_tracks_received = true;
 }
 
 static mzt_track_details *track_details_reply_owner(mzt_ipc *c, const pending_req *pr) {
@@ -7330,6 +7331,7 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.files_read = MZT_READ_IDLE;
     c->st.files_loaded = c->st.files_roots_loaded = false;
     c->st.files_entry_count = c->st.files_root_count = 0U;
+    c->st.lib_tracks_received = false;
     c->st.lib_album_revision = 0;
     c->st.playlist_list_revision = 0;
     c->st.playlist_basis[0] = 0;

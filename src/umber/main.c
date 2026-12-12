@@ -633,6 +633,13 @@ static bool parse_args(int argc, char **argv, cli_opts *o) {
     return true;
 }
 
+static bool meaningful_frame(const mzt_ui *ui, const mzt_ipc_state *st) {
+    if (st->conn == MZT_CONN_DEMO) return true;
+    if (!st->initial_status_done || !st->initial_queue_done) return false;
+    /* Empty pages count. A placeholder or a failed request cannot satisfy Library readiness. */
+    return mzt_ui_get_view(ui) != MZT_VIEW_LIBRARY || st->lib_tracks_received;
+}
+
 static void print_timings(const mzt_renderer *r, mzt_backend_pref pref) {
     const mzt_render_timings *t = mzt_renderer_timings(r);
     if (t == NULL) return;
@@ -1430,7 +1437,13 @@ int main(int argc, char **argv) {
                 mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
                 bool capture_library = (opts.offscreen_shot != NULL || opts.dump_umbf != NULL) &&
                                        mzt_ui_get_view(ui) == MZT_VIEW_LIBRARY;
-                (void)mzt_ipc_drain(ipc, capture_library ? 5000 : 2000);
+                /* Prefer a populated first frame on a cache hit. A rebuild must
+                 * leave the event loop available for navigation and shutdown. */
+                if (offscreen_only || opts.initial_sheet != MZT_SHEET_NONE || opts.open_dialog || opts.open_popover) {
+                    (void)mzt_ipc_drain(ipc, capture_library ? 5000 : 2000);
+                } else if (mzt_ui_get_view(ui) == MZT_VIEW_LIBRARY) {
+                    (void)mzt_ipc_drain(ipc, 96);
+                }
                 mzt_ui_sync_live_ipc(ui, ipc, mzt_now_ms());
                 if (capture_library && mzt_ipc_get_state(ipc)->lib_tracks_loading) {
                     /* Restored selections can resolve to catalogue keys after the first replies. */
@@ -1524,7 +1537,7 @@ int main(int argc, char **argv) {
     if (opts.offscreen_shot != NULL || opts.dump_umbf != NULL) {
         const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
         umber_frame uf = {0};
-        bool meaningful = (st->conn == MZT_CONN_DEMO || (st->initial_status_done && st->initial_queue_done));
+        bool meaningful = meaningful_frame(ui, st);
         umber_studio_layout slay;
         mzt_studio_bridge_compute_layout(studio, opts.width, opts.height, &slay);
         int app_w = (int)lroundf(slay.canvas_rect.w > 1.0f ? slay.canvas_rect.w : (float)opts.width);
@@ -2072,7 +2085,7 @@ int main(int argc, char **argv) {
         if (dirty) {
             double frame_start_ms = mzt_now_ms();
             umber_frame uf = {0};
-            bool meaningful = (st->conn == MZT_CONN_DEMO || (st->initial_status_done && st->initial_queue_done));
+            bool meaningful = meaningful_frame(ui, st);
             cur_geom = snap;
             if (snap.logical_w > 0 && snap.logical_h > 0) {
                 win_w = snap.logical_w;
@@ -2198,6 +2211,12 @@ int main(int argc, char **argv) {
                 double next_second = (double)st->dsd_deadline_ms - (double)(dsd_seconds - 1) * 1000.0;
                 int until_second = (int)fmin(250.0, fmax(1.0, ceil(next_second - now)));
                 if (until_second < idle_wait_ms) idle_wait_ms = until_second;
+            }
+            /* SDL does not wake on socket input. Bound polling to the initial page burst. */
+            if ((st->lib_tracks_loading || st->lib_artists_loading || st->lib_albums_loading) &&
+                mzt_ui_get_view(ui) == MZT_VIEW_LIBRARY &&
+                now - mzt_renderer_timings(rnd)->ipc_ready_ms < 500.0 && idle_wait_ms > 8) {
+                idle_wait_ms = 8;
             }
             idle_wait_ms = mzt_marquee_wait_ms(ui, idle_wait_ms);
             idle_wait_ms = mzt_access_host_wait_ms(&access_host, idle_wait_ms);

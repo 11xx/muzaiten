@@ -1068,6 +1068,7 @@ typedef struct mzt_ipc_state {
     int lib_track_total;
     bool lib_tracks_loaded;
     bool lib_tracks_loading;
+    bool lib_tracks_received;
     uint64_t lib_revision;
     mzt_track_details active_details;
     mzt_track_details properties_details;
