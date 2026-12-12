@@ -24,6 +24,7 @@
 #include "scrobble/ListenHistoryStore.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDataStream>
 #include <QDateTime>
 #include <QDir>
@@ -83,7 +84,8 @@ bool writeSilentWav(const QString &path, int durationMs = 2000)
 
 bool writeTaggedWav(const QString &path, const char *title, const char *artist, const char *albumArtist,
                     const char *album, const char *date, const char *trackNumber, int durationMs = 1500,
-                    quint8 fillByte = 0x11, const char *genre = nullptr, const char *composer = nullptr)
+                    quint8 fillByte = 0x11, const char *genre = nullptr, const char *composer = nullptr,
+                    int evidenceSeed = -1)
 {
     if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
     constexpr quint32 sampleRate = 8000;
@@ -123,6 +125,25 @@ bool writeTaggedWav(const QString &path, const char *title, const char *artist, 
     }
     if (composer != nullptr && composer[0] != '\0') {
         tags.insert("COMPOSER", TagLib::String(composer, TagLib::String::UTF8));
+    }
+    if (evidenceSeed >= 0) {
+        // Vary both the raw and compressed tag volume. Repeated padding alone
+        // compresses away and leaves the storage workload unrealistically small.
+        QByteArray notes;
+        for (int part = 0; part < 24 + evidenceSeed % 17; ++part) {
+            const auto key = QByteArray::number(evidenceSeed) + '/' + QByteArray::number(part);
+            notes += QCryptographicHash::hash(key, QCryptographicHash::Sha256).toHex();
+        }
+        notes += QByteArray(" studio take").repeated(52);
+        tags.insert("COMMENT", TagLib::String(notes.constData(), TagLib::String::UTF8));
+        if ((evidenceSeed / 14) % 3 == 0) {
+            const auto identifier = [](int id) {
+                const auto value = "00000000-0000-4000-8000-" + QByteArray::number(id, 16).rightJustified(12, '0');
+                return TagLib::String(value.constData(), TagLib::String::UTF8);
+            };
+            tags.insert("MUSICBRAINZ_TRACKID", identifier(evidenceSeed + 1));
+            tags.insert("MUSICBRAINZ_RELEASEGROUPID", identifier(100001 + evidenceSeed / 14));
+        }
     }
     return ref.file()->setProperties(tags).isEmpty() && ref.file()->save();
 }
@@ -1984,7 +2005,7 @@ void RuntimeIpcV2Test::libraryProjectionAcrossRestarts()
         const auto number = QByteArray::number(i % 14 + 1);
         QVERIFY(writeTaggedWav(path, title.constData(), artist.constData(), ensemble.constData(),
             release.constData(), "2024", number.constData(), 500 + i / 250, quint8(1 + i % 250),
-            "Chamber", "Studio Composer"));
+            "Chamber", "Studio Composer", i));
     }
     const auto index = QDir(fx.stateRoot).filePath(QStringLiteral("cache/projections/catalogue-%1.idx").arg(fx.coreGeneration));
     std::string stamp;

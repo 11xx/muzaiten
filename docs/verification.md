@@ -144,15 +144,19 @@ tools/test-session fixture-build python3 -IB tests/check_ytm_release_activation.
 
 The Library restart check scans generated WAV files through the runtime.
 It exercises distinct file evidence, shared albums, separate performer and
-album credits, and long titles. It checks the index after browsing, adds one
+album credits, long titles and MusicBrainz identifiers. Generated comments
+mix unique and repeated data to produce roughly 3 KiB of raw metadata per
+track with realistic compression. The check reads the index after browsing, adds one
 track, then compares the changed page with a fresh process. No search request
 is needed. The default sample adds 56 files to the four reference tracks.
 Set `MUZAITEN_LIBRARY_SCALE` to an integer from 1 through 100000 for a larger
-sample. Use a writable build directory on disk for large fixtures.
+sample. A larger disk-backed fixture can use a writable directory in the
+build tree as `TMPDIR` inside the test session. Storage latency affects scanner
+setup as well as the measured reads.
 
 ```sh
 cmake --build build --target test_runtime_ipc_v2
-tools/test-session build env TMPDIR="$PWD/build" MUZAITEN_LIBRARY_SCALE=1000 \
+tools/test-session build env MUZAITEN_LIBRARY_SCALE=1000 \
   MUZAITEN_RUNTIME_BINARY="$PWD/build/muzaiten-runtime" \
   build/tests/test_runtime_ipc_v2 libraryProjectionAcrossRestarts
 ```
