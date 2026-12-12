@@ -40,7 +40,7 @@ public:
         QByteArray payload;
         bool operator==(const UnackedSnapshot &) const = default;
     };
-    bool snapshotUnacked(QVector<UnackedSnapshot> &out, qint64 &totalCount)
+    bool snapshotUnacked(QVector<UnackedSnapshot> &out, qint64 &totalCount, bool verifyDecisions = false)
     {
         out.clear();
         totalCount = 0;
@@ -49,7 +49,9 @@ public:
         totalCount = countQuery.value(0).toLongLong();
         countQuery.finish();
         QSqlQuery query(db);
-        if (!query.exec(QStringLiteral("SELECT seq,extension_id,session,event_seq,payload FROM events WHERE acked_ms IS NULL ORDER BY seq")))
+        QString sql = QStringLiteral("SELECT seq,extension_id,session,event_seq,payload FROM events WHERE acked_ms IS NULL");
+        if (verifyDecisions) sql += QStringLiteral(" AND hidden_ms IS NULL AND discarded_ms IS NULL");
+        if (!query.exec(sql + QStringLiteral(" ORDER BY seq")))
             return false;
         while (query.next()) {
             out.append({query.value(0).toLongLong(), query.value(1).toString(), query.value(2).toString(),
@@ -183,7 +185,11 @@ public:
             && exec(QStringLiteral("CREATE TABLE connection_credentials (connection_id TEXT NOT NULL, fingerprint BLOB NOT NULL,"
                                    " slot TEXT NOT NULL, backend INTEGER NOT NULL, PRIMARY KEY(connection_id,fingerprint,slot,backend))"))
             && exec(QStringLiteral("PRAGMA user_version=4"))));
-        if (!step4) { db.rollback(); return false; }
+        const bool step5 = step4 && (from >= 5 || (
+            exec(QStringLiteral("ALTER TABLE events ADD COLUMN hidden_ms INTEGER"))
+            && exec(QStringLiteral("ALTER TABLE events ADD COLUMN discarded_ms INTEGER"))
+            && exec(QStringLiteral("PRAGMA user_version=5"))));
+        if (!step5) { db.rollback(); return false; }
 
         if (from > 0 && from < ExtensionOutbox::currentSchemaVersion) {
             if (migrationHook && !migrationHook(db)) {
@@ -193,7 +199,7 @@ public:
             }
             QVector<UnackedSnapshot> postUnacked;
             qint64 postTotal = 0;
-            if (!snapshotUnacked(postUnacked, postTotal) || postTotal != preTotal || postUnacked != preUnacked) {
+            if (!snapshotUnacked(postUnacked, postTotal, from < 5) || postTotal != preTotal || postUnacked != preUnacked) {
                 lastError = QStringLiteral("Extension outbox migration failed: unacknowledged rows were not preserved");
                 db.rollback();
                 return false;
@@ -230,11 +236,67 @@ public:
     bool pruneAcknowledged()
     {
         QSqlQuery prune(db);
-        prune.prepare(QStringLiteral("DELETE FROM events WHERE acked_ms IS NOT NULL AND acked_ms<?"));
+        prune.prepare(QStringLiteral("DELETE FROM events WHERE COALESCE(acked_ms,discarded_ms)<?"));
         prune.addBindValue(QDateTime::currentMSecsSinceEpoch() - 7LL * 24 * 60 * 60 * 1000);
         return prune.exec() && exec(QStringLiteral("DELETE FROM sessions WHERE ended=1 AND NOT EXISTS (SELECT 1 FROM events WHERE events.extension_id=sessions.extension_id AND events.session=sessions.session)"));
     }
     static QVariant optionalText(const QString &value) { return value.isEmpty() ? QVariant() : QVariant(value); }
+    bool backlogs(QVector<ExtensionBacklog> &values, const QString &extension = {})
+    {
+        QSqlQuery query(db);
+        QString sql = QStringLiteral("SELECT extension_id,connection_id,COUNT(*),MIN(created_ms),MAX(seq),"
+                                     "SUM(hidden_ms IS NULL),MIN(CASE WHEN hidden_ms IS NULL THEN created_ms END)"
+                                     " FROM events WHERE acked_ms IS NULL AND discarded_ms IS NULL");
+        if (!extension.isEmpty()) sql += QStringLiteral(" AND extension_id=?");
+        if (!query.prepare(sql + QStringLiteral(" GROUP BY extension_id,connection_id ORDER BY extension_id,connection_id")))
+            return false;
+        if (!extension.isEmpty()) query.addBindValue(extension);
+        if (!query.exec()) return false;
+        while (query.next()) {
+            ExtensionReportGroup group{query.value(0).toString(), query.value(1).toString(),
+                query.value(2).toLongLong(), query.value(3).toLongLong(), query.value(4).toLongLong(),
+                query.value(5).toLongLong(), query.value(6).toLongLong()};
+            if (values.isEmpty() || values.last().extension != group.extension)
+                values.append({group.extension, 0, group.oldestMs, {}});
+            auto &backlog = values.last();
+            backlog.count += group.count;
+            backlog.oldestMs = std::min(backlog.oldestMs, group.oldestMs);
+            backlog.groups.append(std::move(group));
+        }
+        return !query.lastError().isValid();
+    }
+    bool manageReports(const ExtensionReportGroup &group, const ExtensionConnectionRef &current,
+                       qsizetype connections, ExtensionReportAction action)
+    {
+        // Event identities are immutable and seq is AUTOINCREMENT. An append changes
+        // the high-water mark, an acknowledgement or discard changes the count.
+        QVector<ExtensionBacklog> values;
+        if (group.extension.isEmpty() || !backlogs(values, group.extension) || values.size() != 1
+            || !values.first().groups.contains(group)) return false;
+        QSqlQuery query(db);
+        query.prepare(QStringLiteral("SELECT id,generation,retired FROM connections WHERE extension_id=?"));
+        query.addBindValue(group.extension);
+        if (!query.exec()) return false;
+        ExtensionConnectionRef active;
+        const bool accountScoped = connections != 0;
+        while (query.next()) {
+            --connections;
+            if (!query.value(2).toBool()) active = {query.value(0).toString(), query.value(1).toLongLong()};
+        }
+        if (query.lastError().isValid() || connections != 0 || current != active) return false;
+        if (action == ExtensionReportAction::ValidateRetry)
+            return group.connection == active.id && (!active.id.isEmpty() || !accountScoped);
+        const bool hide = action == ExtensionReportAction::Hide;
+        if (hide && !group.visible) return false;
+        const QString assignment = hide ? QStringLiteral("hidden_ms") : QStringLiteral("discarded_ms");
+        query.prepare(QStringLiteral("UPDATE events SET ") + assignment + QStringLiteral(
+            "=? WHERE extension_id=? AND connection_id IS ? AND acked_ms IS NULL AND discarded_ms IS NULL AND seq<=?"));
+        query.addBindValue(QDateTime::currentMSecsSinceEpoch());
+        query.addBindValue(group.extension);
+        query.addBindValue(optionalText(group.connection));
+        query.addBindValue(group.lastSequence);
+        return query.exec() && query.numRowsAffected() == group.count;
+    }
     bool insert(const QString &extension, const QJsonObject &data)
     {
         const QString session = data.value(QStringLiteral("session")).toString();
@@ -590,19 +652,19 @@ void ExtensionOutbox::pendingForConnection(QString extension, QString connection
         QSqlQuery query(worker->db);
         if (connectionId.isEmpty()) {
             QString sql = QStringLiteral("SELECT seq,payload,connection_id,connection_generation,occurrence_id,lease_id,listen_id"
-                                         " FROM events WHERE extension_id=? AND acked_ms IS NULL AND seq>?");
+                                         " FROM events WHERE extension_id=? AND acked_ms IS NULL AND discarded_ms IS NULL AND seq>?");
             if (!allowLegacy) sql += QStringLiteral(" AND connection_id IS NULL");
             query.prepare(sql + QStringLiteral(" ORDER BY seq LIMIT ?"));
             query.addBindValue(extension); query.addBindValue(after); query.addBindValue(std::clamp(limit, 1, 256));
         } else if (allowLegacy) {
             query.prepare(QStringLiteral("SELECT seq,payload,connection_id,connection_generation,occurrence_id,lease_id,listen_id"
-                                         " FROM events WHERE extension_id=? AND acked_ms IS NULL AND seq>?"
+                                         " FROM events WHERE extension_id=? AND acked_ms IS NULL AND discarded_ms IS NULL AND seq>?"
                                          " AND (connection_id=? OR connection_id IS NULL) ORDER BY seq LIMIT ?"));
             query.addBindValue(extension); query.addBindValue(after); query.addBindValue(connectionId);
             query.addBindValue(std::clamp(limit, 1, 256));
         } else {
             query.prepare(QStringLiteral("SELECT seq,payload,connection_id,connection_generation,occurrence_id,lease_id,listen_id"
-                                         " FROM events WHERE extension_id=? AND acked_ms IS NULL AND seq>?"
+                                         " FROM events WHERE extension_id=? AND acked_ms IS NULL AND discarded_ms IS NULL AND seq>?"
                                          " AND connection_id=? ORDER BY seq LIMIT ?"));
             query.addBindValue(extension); query.addBindValue(after); query.addBindValue(connectionId);
             query.addBindValue(std::clamp(limit, 1, 256));
@@ -668,7 +730,7 @@ void ExtensionOutbox::acknowledge(QString extension, QVector<qint64> delivered, 
         bool ok = worker->ready && !delivered.isEmpty() && delivered.size() <= 256 && worker->db.transaction();
         if (ok) {
             QSqlQuery query(worker->db);
-            ok = query.prepare(QStringLiteral("UPDATE events SET acked_ms=? WHERE extension_id=? AND seq=? AND acked_ms IS NULL"));
+            ok = query.prepare(QStringLiteral("UPDATE events SET acked_ms=? WHERE extension_id=? AND seq=? AND acked_ms IS NULL AND discarded_ms IS NULL"));
             const auto at = QDateTime::currentMSecsSinceEpoch();
             for (const auto seq : delivered) {
                 if (!ok) break;
@@ -690,11 +752,25 @@ void ExtensionOutbox::backlogs(std::function<void(QVector<ExtensionBacklog>, QSt
     auto *worker = m_worker;
     QMetaObject::invokeMethod(worker, [worker, self, done = std::move(done)]() mutable {
         QVector<ExtensionBacklog> values;
-        QSqlQuery query(worker->db);
-        bool ok = worker->ready && query.exec(QStringLiteral("SELECT extension_id,COUNT(*),MIN(created_ms) FROM events WHERE acked_ms IS NULL GROUP BY extension_id"));
-        while (ok && query.next()) values.append({query.value(0).toString(), query.value(1).toLongLong(), query.value(2).toLongLong()});
-        ok = ok && !query.lastError().isValid();
+        const bool ok = worker->ready && worker->backlogs(values);
         if (self) complete(self, std::move(done), std::move(values), storeError(ok));
+    }, Qt::QueuedConnection);
+}
+void ExtensionOutbox::manageReports(ExtensionReportGroup group, ExtensionConnectionRef current, qsizetype connections,
+                                    ExtensionReportAction action, Completion done)
+{
+    if (m_closed) { complete(this, std::move(done), false, storeError(false)); return; }
+    QPointer<ExtensionOutbox> self(this);
+    auto *worker = m_worker;
+    QMetaObject::invokeMethod(worker, [worker, self, group = std::move(group), current = std::move(current),
+                                       connections, action, done = std::move(done)]() mutable {
+        bool ok = worker->ready && worker->db.transaction();
+        if (ok) {
+            ok = worker->manageReports(group, current, connections, action) && worker->db.commit();
+            if (!ok) worker->db.rollback();
+        }
+        if (self) complete(self, std::move(done), ok, ok ? QString() :
+            QStringLiteral("Reports changed or storage is unavailable. Review the reports again."));
     }, Qt::QueuedConnection);
 }
 void ExtensionOutbox::connections(ExtensionConnectionOperation operation,

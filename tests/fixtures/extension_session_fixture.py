@@ -144,7 +144,8 @@ def main():
                 stream.write(json.dumps(message, separators=(",", ":")) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
-            emit("ack", seq=message["seq"])
+            if options.fault != "no-ack":
+                emit("ack", seq=message["seq"])
 
 
 if __name__ == "__main__":

@@ -352,6 +352,16 @@ static void library(mzt_access *a, const char *p) {
 
 static void playlists(mzt_access *a, const char *p) {
     mzt_ui *u = a->ui;
+    if (u->observed.id[0]) {
+        node(a, p, box(a, ID_TOOLBAR_SUMMARY), "playlists/saved", "label", u->observed.summary, "", ENABLED, 0);
+        static const char *const ids[] = {"playlists/play", "playlists/online", "playlists/export",
+                                         "playlists/edit", "playlists/older",
+                                         "playlists/newer", "playlists/current", "playlists/recover"};
+        for (uint64_t action = ID_OBS_PLAY; action <= ID_OBS_RECOVER; ++action) {
+            const char *label = mzt_observed_label(u, a->st, action);
+            if (label) button(a, p, box(a, action), ids[action - ID_OBS_PLAY], label);
+        }
+    }
     gishur_box vp = box(a, ID_PL_SB_VIEWPORT);
     const char *list = node(a, p, vp, "playlists/sidebar", "list", "Playlists and saved queues", "", ENABLED, SCROLL);
     for (int i = 0; list && i < u->vis_pl_sb_count; ++i) {
@@ -360,7 +370,14 @@ static void playlists(mzt_access *a, const char *p) {
         const mzt_pl_sb_entry *e = &u->pl_sb_entries[j];
         if (e->kind == MZT_PL_SB_SPACER) continue;
         gishur_box b = intersect(box(a, ID_PL_SB_ROW_BASE + (uint64_t)i), vp);
-        if (e->kind == MZT_PL_SB_GROUP_HDR) {
+        if (e->kind == MZT_PL_SB_PROVIDER) {
+            node(a, list, b, keyed(a, "playlists/provider", e->key), "button", e->subtitle, "",
+                 ENABLED | EXPANDED(!u->observed.groups[e->index].folded), ACT);
+        } else if (e->kind == MZT_PL_SB_OBSERVED) {
+            bool focused = pane_focus(u) && !u->playlist_items_focused && u->pl_sb_focus_row == j;
+            node(a, list, b, keyed(a, "playlists/observed", e->key), "row", e->label, e->subtitle,
+                 ENABLED | SELECTED(!strcmp(e->key, u->observed.id)) | (focused ? FOCUSED : 0), ACT);
+        } else if (e->kind == MZT_PL_SB_GROUP_HDR) {
             node(a, list, b, format(a, "playlists/group[%d]", e->index), "button", e->label, "",
                  ENABLED | EXPANDED(e->index >= 0 && e->index < 3 && u->saved_queue_group_open[e->index]), ACT);
         } else {
@@ -456,12 +473,13 @@ static void extensions(mzt_access *a, const char *p) {
     const char *list = node(a, p, box(a, ID_LIST_VIEWPORT), "extensions/list", "list", "Catalogue", "", ENABLED, SCROLL);
     static const char *const labels[] = {
         "", "Destination", "More destinations", "Back", "Section", "Album", "Play", "Tracks", "Column", "Track",
-        "Rating", "Play", "More actions", "Previous", "Next", "Load more", "Load more", "Restore shelves"
+        "Rating", "Play", "More actions", "Previous", "Next", "Load more", "Load more", "Restore shelves",
+        [MZT_EXT_HIT_EDIT_OBSERVED] = "Edit playlist"
     };
     for (int i = 0; i < u->ext_hit_count; ++i) {
         const mzt_ext_hit *h = &u->ext_hits[i];
         int j = h->index;
-        const char *role = "button", *name = labels[h->kind];
+        const char *role = "button", *name = (size_t)h->kind < COUNT(labels) ? labels[h->kind] : "Action";
         const char *id = format(a, "extensions/control[%d,%d,%d]", h->kind, j, h->aux);
         const char *parent = h->kind <= MZT_EXT_HIT_BREADCRUMB || !list ? p : list;
         uint32_t flags = ENABLED, actions = ACT;
@@ -473,8 +491,8 @@ static void extensions(mzt_access *a, const char *p) {
                    h->kind == MZT_EXT_HIT_LIST_RATING || h->kind == MZT_EXT_HIT_CARD_PLAY) {
             if ((size_t)j < s->ext_item_count) {
                 const mzt_ext_item *item = &s->ext_items[j];
-                const char *key = *item->key ? item->key : item->title;
-                id = keyed(a, format(a, "extensions/item-%d-%d", h->kind, h->aux), key);
+                const char *key = *item->occurrence_key ? item->occurrence_key : *item->key ? item->key : item->title;
+                id = keyed(a, format(a, "extensions/item-%d-%d-%d", h->kind, h->aux, j), key);
                 if (h->kind == MZT_EXT_HIT_CARD || h->kind == MZT_EXT_HIT_LIST_ROW) name = item->title;
             }
             if (h->kind == MZT_EXT_HIT_CARD || h->kind == MZT_EXT_HIT_LIST_ROW) {
@@ -486,6 +504,9 @@ static void extensions(mzt_access *a, const char *p) {
                 role = "slider";
                 actions = 0;
             }
+        } else if (h->kind == MZT_EXT_HIT_PAGE_LOAD_MORE || h->kind == MZT_EXT_HIT_SEC_LOAD_MORE) {
+            name = mzt_ext_page_label(s, h->kind == MZT_EXT_HIT_SEC_LOAD_MORE && (size_t)j < s->ext_section_count
+                                          ? &s->ext_sections[j] : NULL);
         } else if (h->kind == MZT_EXT_HIT_COMP_ACTION && (size_t)j < s->ext_action_count) {
             name = s->ext_actions[j].label;
         } else if (h->kind == MZT_EXT_HIT_SEC_HDR) {
@@ -545,9 +566,7 @@ static void workspace(mzt_access *a, const char *root) {
         button(a, p, box(a, ID_BTN_QUEUE_DIFF), "queue/diff", "Review diff");
         node(a, p, box(a, ID_CHK_LIVE_MIRROR), "queue/mirror", "checkbox", "Live Mirror", "",
              ENABLED | CHECKED(u->queue_live_mirror), ACT);
-        button(a, p, box(a, ID_BTN_LOAD_MORE), "queue/load-more", "Load more");
         button(a, p, u->last_tuner_close_box, "queue/close-radio", "Close radio");
-        button(a, p, u->last_tuner_load_more_box, "queue/load-radio", "Load more");
         for (int i = 0; i < u->tuner_chip_box_count && (size_t)i < a->st->radio_tuner_chip_count; ++i) {
             const mzt_radio_tuner_chip *chip = &a->st->radio_tuner_chips[i];
             node(a, p, u->tuner_chip_boxes[i], keyed(a, "queue/tune", chip->id), "button", chip->label,
@@ -569,11 +588,15 @@ static void workspace(mzt_access *a, const char *root) {
             button(a, p, box(a, ID_TH_BASE + (uint64_t)i), format(a, "%s/column[%d]", a->tree.screen, u->active_cols[i].col_kind),
                    u->active_cols[i].label);
         rows(a, p, false);
+        if (u->view == MZT_VIEW_QUEUE)
+            node(a, p, u->last_queue_load_more_box, "queue/load-more", "button", mzt_queue_more_label(u, a->st),
+                 "", mzt_queue_busy(a->st) ? 0U : ENABLED, ACT);
         if (u->view == MZT_VIEW_LIBRARY) button(a, p, u->last_track_corner_box, "library/columns", "Track columns");
     }
     if (mzt_right_sidebar_active(&u->layout, u->view)) {
         rows(a, p, true);
-        button(a, p, u->last_rs_load_more_box, "frame/load-queue", "Load more queue items");
+        node(a, p, u->last_rs_load_more_box, "frame/load-queue", "button", mzt_queue_more_label(u, a->st),
+             "", mzt_queue_busy(a->st) ? 0U : ENABLED, ACT);
         static const char *const info[] = {"Track", "Artist", "Album", "Genre", "Year", "Source"};
         for (int i = 0; i < 6; ++i) if (u->rs_info_link_valid[i])
             node(a, p, u->rs_info_link_boxes[i], format(a, "frame/info[%d]", i), "link", info[i], "", ENABLED, ACT);
@@ -584,6 +607,7 @@ static void workspace(mzt_access *a, const char *root) {
     }
     button(a, root, u->dsd_accept_box, "frame/accept", "Accept");
     button(a, root, u->dsd_decline_box, "frame/decline", "Decline");
+    button(a, root, u->report_warning_box, "frame/manage-reports", "Manage undelivered reports");
 }
 
 static void settings(mzt_access *a, const char *root) {
@@ -673,7 +697,9 @@ static void manager(mzt_access *a, const char *root, bool menu) {
     static const char *const names[] = {
         "", "Extension", "Enabled", "Automatic updates", "Update", "Sign in", "Connect", "Open", "Remove account",
         "Show retired accounts", "Sign-in choice", "Copy code", "Open in browser", "Submit", "Cancel", "Sign-in input",
-        "Manage", "Manage extension", "Storage", "Install"
+        "Manage", "Manage extension", "Storage", "Install",
+        "Retry on the same destination", "Hide warning and retain reports", "Review discard",
+        "Cancel", "Discard reports and keep listening history"
     };
     static const char *const manage[] = {
         "Sign in", "Accounts and retired", "Enable", "Check for updates", "Install from path or URL",
@@ -687,6 +713,17 @@ static void manager(mzt_access *a, const char *root, bool menu) {
         const char *name = names[h->kind], *role = menu ? "menuitem" : "button";
         const char *id = format(a, "extensions-manager/control[%d,%d,%d]", h->kind, j, k);
         uint32_t flags = ENABLED;
+        if (h->kind >= MZT_MGR_HIT_REPORT_RETRY) {
+            if (!e || (size_t)k >= e->report_count || strcmp(h->report_target, e->reports[k].target)) continue;
+            const mzt_report_group *group = &e->reports[k];
+            if (u->report_focus_kind == h->kind && !strcmp(u->report_focus, group->target)) flags |= FOCUSED;
+            name = format(a, "%s, %lld report%s, %s%s%.8s", name, (long long)group->count,
+                          group->count == 1 ? "" : "s", group->reason,
+                          group->connection[0] ? ", connection " : "", group->connection);
+            id = format(a, "extensions-manager/reports[%d,%s]", h->kind, group->target);
+            node(a, details, intersect(h->rect, card), id, role, name, "", flags, ACT);
+            continue;
+        }
         if (h->kind == MZT_MGR_HIT_SIGNIN_INPUT) {
             editor(a, p, intersect(h->rect, card), id, name, &u->ext_signin_text_input, true);
             continue;
@@ -728,7 +765,7 @@ static gishur_box line(gishur_box vp, float y, float height) {
 static void dialog(mzt_access *a, const char *root) {
     const mzt_dialog_state *d = &a->ui->dlg;
     bool sensitive = d->active == MZT_DLG_SCROBBLE_CREDS || d->active == MZT_DLG_EXTENSION_WORKFLOW ||
-                     d->active == MZT_DLG_MPD_CONFIG || d->active == MZT_DLG_REMOTE_PUSH;
+                     d->active == MZT_DLG_MPD_CONFIG || d->active == MZT_DLG_REMOTE_PUSH || d->editor_remote;
     if (d->combo.open) {
         const mzt_dlg_combo_popup *c = &d->combo;
         const char *p = node(a, root, c->rect, format(a, "dialog/options[%d,%d]", d->active, c->combo_id),
@@ -743,8 +780,9 @@ static void dialog(mzt_access *a, const char *root) {
         return;
     }
     const char *p = node(a, root, d->card_rect, format(a, "dialog/window[%d]", d->active),
-                         "dialog", mzt_dialog_title(d->active), "", ENABLED | MODAL, SCROLL);
-    static const char *const roles[] = {"", "button", "button", "checkbox", "row", "entry", "entry", "slider", "tab", "combobox"};
+                         "dialog", mzt_dialog_title(d->editor_remote ? MZT_DLG_REMOTE_PUSH : d->active),
+                         "", ENABLED | MODAL, SCROLL);
+    static const char *const roles[] = {"", "button", "button", "checkbox", "row", "entry", "entry", "slider", "tab", "combobox", "label"};
     for (int i = 0; i < d->hit_count; ++i) {
         const mzt_dlg_hit *h = &d->hits[i];
         int j = h->index;
@@ -761,6 +799,7 @@ static void dialog(mzt_access *a, const char *root) {
         }
         const char *role = roles[h->control], *name = h->label;
         uint32_t flags = h->kind == MZT_DHIT_NONE ? 0 : ENABLED;
+        if (d->editor && d->editor_focus == i) flags |= FOCUSED;
         if (h->control == MZT_DHIT_TOGGLE) flags |= CHECKED(h->active);
         if (h->control == MZT_DHIT_ROW || h->control == MZT_DHIT_TAB ||
             (h->control == MZT_DHIT_BTN && h->active)) flags |= SELECTED(h->active);
@@ -886,7 +925,7 @@ static void modal(mzt_access *a, const char *root) {
         button(a, p, popup(u->popup_diff_btn_update_rect), "modal/update", selected ? "Apply selected changes" : "Update playlist from queue");
         button(a, p, popup(u->popup_diff_btn_reset_rect), "modal/reset", selected ? "Revert selected changes" : "Reset queue to playlist");
         button(a, p, popup(u->popup_diff_fork_rect), "modal/fork", "Fork queue");
-        button(a, p, popup(u->popup_diff_remote_rect), "modal/push", "Push to remote");
+        button(a, p, popup(u->popup_diff_remote_rect), "modal/push", "Review upstream");
     } else if (k == MZT_MODAL_ADD_TO_PLAYLIST) {
         button(a, p, popup(u->popup_add_pl_new_rect), "modal/new", "New playlist");
         gishur_box vp = popup(u->popup_add_pl_list_rect);

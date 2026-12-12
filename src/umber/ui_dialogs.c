@@ -453,8 +453,6 @@ static bool dlg_hits_push(mzt_dialog_state *d, mzt_dlg_hit_kind kind, const gish
     h->action_id = action_id;
     h->index = index;
     h->aux = aux;
-    if (d->active == MZT_DLG_REMOTE_PUSH && action_id == DACT_REMOTE_PUSH && !aux)
-        label = d->remote_stage == 0 ? "Extension account" : "Remote playlist";
     if (d->active == MZT_DLG_ANNOTATION_CONFLICT && action_id == DACT_ANNOTATION_RESOLVE)
         label = aux ? "Keep rating" : "Keep preference";
     if (d->active == MZT_DLG_EXTENSION_WORKFLOW && action_id == DACT_EXTENSION_WORKFLOW)
@@ -672,6 +670,8 @@ bool mzt_dialogs_secret_is_zeroed(const mzt_ui *ui) {
            ui->dlg.scrob_vault_pass_pw.byte_len == 0U;
 }
 
+static void edit_destroy(mzt_dialog_state *d);
+
 void mzt_dialogs_destroy(mzt_ui *ui) {
     if (ui == NULL) return;
     mzt_smooth_deinit(&ui->dlg.smooth);
@@ -683,6 +683,7 @@ void mzt_dialogs_destroy(mzt_ui *ui) {
     for (int i = 0; i < 3; ++i) p6_text_input_destroy(&ui->dlg.inputs[i]);
     free(ui->dlg.pl_text.data);
     free(ui->dlg.pl_candidates);
+    edit_destroy(&ui->dlg);
     free(ui->dlg.confirm_items);
     free(ui->dlg.hits);
     ui->dlg.hits = NULL;
@@ -750,7 +751,8 @@ const char *mzt_dialog_title(mzt_dialog_id id) {
     case MZT_DLG_ANNOTATION_CONFLICT:return "Personal Annotation Conflict";
     case MZT_DLG_MPD_CONFIG:        return "MPD Source";
     case MZT_DLG_EXTENSION_WORKFLOW:return "Extension Management";
-    case MZT_DLG_REMOTE_PUSH:        return "Push to Remote Playlist";
+    case MZT_DLG_REMOTE_PUSH:        return "Review upstream changes";
+    case MZT_DLG_OBSERVED_EDIT:      return "Edit playlist";
     default:                         return "";
     }
 }
@@ -797,6 +799,7 @@ bool mzt_dialog_from_name(const char *name, mzt_dialog_id *out) {
 
 void mzt_dialogs_close(mzt_ui *ui, SDL_Window *win) {
     if (ui == NULL) return;
+    edit_destroy(&ui->dlg);
     free(ui->dlg.confirm_items);
     ui->dlg.confirm_items = NULL;
     ui->dlg.confirm_count = 0U;
@@ -977,6 +980,7 @@ static void dialogs_open(mzt_ui *ui, mzt_dialog_id id, const char *path, const c
         }
         mzt_blur_all_text_inputs(ui);
     }
+    edit_destroy(&ui->dlg);
     free(ui->dlg.confirm_items);
     ui->dlg.confirm_items = NULL;
     ui->dlg.confirm_count = 0U;
@@ -1437,6 +1441,11 @@ static bool dlg_playlist_operation(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win) {
     case MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE:
         ok = mzt_ipc_portable_import(ipc, text, dlg_playlist_text(d));
         break;
+    case MZT_PLAYLIST_DIALOG_EXPORT_OBSERVED:
+        if (mzt_ipc_observed_export(ipc, d->pl_observed_id, d->pl_observed_revision, text))
+            mzt_dialogs_close(ui, win);
+        else dlg_playlist_error(d, "Enter an absolute path for a new .mzt file and check the connection.");
+        return true;
     case MZT_PLAYLIST_DIALOG_EXPORT:
         if (d->pl_format == 2 && !target->core_id[0]) {
             dlg_playlist_error(d, "Portable playlist export requires a Core playlist.");
@@ -1677,14 +1686,6 @@ void mzt_dialogs_open_rating_review(mzt_ui *ui, const char *path, mzt_ipc *ipc, 
     request_rating_review(&ui->dlg);
 }
 
-void mzt_dialogs_open_remote_push(mzt_ui *ui, bool include_ephemeral, mzt_ipc *ipc, SDL_Window *win) {
-    mzt_dialogs_open(ui, MZT_DLG_REMOTE_PUSH, ipc, win);
-    ui->dlg.remote_stage = 0;
-    ui->dlg.remote_queue_revision = 0U;
-    ui->dlg.remote_include_ephemeral = include_ephemeral;
-    (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_REMOTE, "queue-playlist-remote", "{}");
-}
-
 static void request_extension_workflow(mzt_dialog_state *d) {
     char id[772], args[790];
     if (!mzt_json_quote(d->workflow_key, id, sizeof(id))) return;
@@ -1798,10 +1799,6 @@ bool mzt_dialogs_tick(mzt_ui *ui, double now_ms) {
                 } else if (d->active == MZT_DLG_DUPLICATE_COPIES) {
                     (void)mzt_ipc_workflow_request(d->workflow_ipc, MZT_WORKFLOW_DUPLICATE_COPIES,
                                                     "duplicate-copies-list", "{}");
-                } else if (d->active == MZT_DLG_REMOTE_PUSH) {
-                    d->remote_stage = 2;
-                    snprintf(d->notice, sizeof(d->notice), "Added %" PRId64 " tracks to the remote playlist.",
-                             mzt_json_i64(mzt_json_get(reply->data, "added"), 0));
                 } else if (d->active == MZT_DLG_EXTENSION_WORKFLOW) {
                     if (d->extension_workflow == 0) {
                         request_extension_workflow(d);
@@ -2214,6 +2211,9 @@ static void dlg_desired_size(const mzt_ui *ui, const mzt_ipc_state *ipc, float *
     float w = 600.0f;
     float h = 440.0f;
     switch (d->active) {
+    case MZT_DLG_OBSERVED_EDIT:
+    case MZT_DLG_REMOTE_PUSH:
+        w = 680.0f; h = 560.0f; break;
     case MZT_DLG_PLAYBACK_PROFILE:
         w = 844.0f; h = 368.0f; break;
     case MZT_DLG_STOP_AFTER:
@@ -2370,6 +2370,7 @@ static const char *dlg_playlist_action_title(mzt_playlist_dialog_action action, 
     switch (action) {
     case MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE: return "Import Portable Data";
     case MZT_PLAYLIST_DIALOG_EXPORT: return "Export Playlist";
+    case MZT_PLAYLIST_DIALOG_EXPORT_OBSERVED: return "Export Private MZT";
     case MZT_PLAYLIST_DIALOG_EXPORT_HISTORY: return "Export Listener History";
     case MZT_PLAYLIST_DIALOG_EXPORT_LIBRARY: return "Export Library Bundle";
     case MZT_PLAYLIST_DIALOG_EDIT_COMMENT: return item ? "Edit Track Comment" : "Edit Playlist Comment";
@@ -2539,6 +2540,14 @@ static uint32_t dlg_emit_playlist_action(mzt_ui *ui, const mzt_ipc_state *ipc, u
     switch (d->pl_action) {
     case MZT_PLAYLIST_DIALOG_EDIT_COMMENT: placeholder = "Comment"; break;
     case MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE: placeholder = "/path/to/data.mzt, .mhm, or .mlb"; break;
+    case MZT_PLAYLIST_DIALOG_EXPORT_OBSERVED: {
+        const gishur_box note = playlist_box(x, y, width, 26.0f);
+        dlg_emit_playlist_line(ui, elem++, &note, "This file may contain private source and account details.",
+                               th->text_secondary, clip);
+        y += 34.0f;
+        placeholder = "/path/to/new-playlist.mzt";
+        break;
+    }
     case MZT_PLAYLIST_DIALOG_EXPORT_HISTORY: placeholder = "/path/to/listener.mhm"; break;
     case MZT_PLAYLIST_DIALOG_EXPORT_LIBRARY: placeholder = "/path/to/library.mlb"; break;
     default: break;
@@ -2578,6 +2587,8 @@ static uint32_t dlg_emit_playlist_action(mzt_ui *ui, const mzt_ipc_state *ipc, u
     }
     return elem;
 }
+
+#include "ui_playlist_edit.inc"
 
 void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) {
     if (ui == NULL || ui->dlg.active == MZT_DLG_NONE) return;
@@ -2623,7 +2634,8 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     mzt_emit_fill(ui, ID_DLG_HDR, &hdr_box, 8.0f, th->window_base, 0U);
     mzt_emit_fill_xywh(ui, ID_DLG_HDR, cx, cy + hdr_h - 1.0f, cw, 1.0f, 0.0f, th->hairline_dark, 0U);
     gishur_box title_box = {cx + 16.0f, cy + 6.0f, cw - 32.0f, 28.0f, gishur_attach_idx_invalid(), 0U};
-    const char *dialog_title = d->active == MZT_DLG_PLAYLIST_ADD && d->pl_edit_match ? "Edit Match"
+    const char *dialog_title = d->editor_remote ? mzt_dialog_title(MZT_DLG_REMOTE_PUSH)
+        : d->active == MZT_DLG_PLAYLIST_ADD && d->pl_edit_match ? "Edit Match"
         : d->active == MZT_DLG_PLAYLIST_ACTION
             ? dlg_playlist_action_title(d->pl_action, d->pl_item_id > 0 || d->pl_occurrence[0])
             : mzt_dialog_title(d->active);
@@ -2650,42 +2662,11 @@ void mzt_dialogs_emit(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh) 
     gishur_box ftr_box = {cx, cy + ch - ftr_h, cw, ftr_h, gishur_attach_idx_invalid(), 0U};
 
     switch (d->active) {
-    case MZT_DLG_REMOTE_PUSH: {
-        const mzt_json *reply = workflow_data(ipc, MZT_WORKFLOW_REMOTE);
-        const mzt_json *rows = mzt_json_get(reply, d->remote_stage == 0 ? "destinations" : "playlists");
-        if (d->remote_stage < 2) {
-            dlg_emit_section_hdr(ui, elem++, bx, y, bw,
-                d->remote_stage == 0 ? "Choose an extension account" : "Choose an editable playlist", bclip);
-            y += 26.0f;
-        }
-        for (size_t i = 0; d->remote_stage < 2 && i < mzt_json_len(rows); ++i) {
-            const mzt_json *row = mzt_json_at(rows, i);
-            gishur_box button = playlist_box(bx, y, bw, 26.0f);
-            dlg_emit_btn_ex(ui, elem++, &button, workflow_text(row, d->remote_stage == 0 ? "label" : "title"),
-                false, d->workflow_row == (int)i, workflow_button_ready(ipc), bclip, DACT_REMOTE_PUSH, (int)i, 0, true);
-            y += 32.0f;
-        }
-        if (d->remote_stage == 1 && workflow_text(reply, "next_cursor")[0]) {
-            gishur_box next = playlist_box(bx, y, 132.0f, 26.0f);
-            dlg_emit_btn(ui, elem++, &next, "Next page", false, false, bclip, DACT_REMOTE_PUSH, -1, 2, true);
-            y += 32.0f;
-        }
-        const char *error = workflow_text(reply, "error");
-        if (error[0] || (d->remote_stage < 2 && mzt_json_len(rows) == 0U)) {
-            gishur_box status = playlist_box(bx, y, bw, 26.0f);
-            dlg_emit_playlist_line(ui, elem++, &status, error[0] ? error
-                : reply == NULL ? "Loading remote playlists..." : "No writable remote playlists on this page.",
-                th->text_secondary, bclip);
-            y += 30.0f;
-        }
-        if (d->remote_stage == 1 && d->workflow_row >= 0) {
-            gishur_box button = playlist_box(bx, y, 232.0f, 26.0f);
-            dlg_emit_btn_ex(ui, elem++, &button, "Push missing tracks to this playlist", true, false,
-                workflow_button_ready(ipc), bclip, DACT_REMOTE_PUSH, d->workflow_row, 1, true);
-            y += 32.0f;
-        }
+    case MZT_DLG_REMOTE_PUSH:
+    case MZT_DLG_OBSERVED_EDIT:
+        y = edit_emit(ui, ipc, y, &elem, bclip);
+        start_y = by - (float)d->scroll_y;
         break;
-    }
     case MZT_DLG_EXTENSION_WORKFLOW: {
         const mzt_json *options = workflow_data(ipc, MZT_WORKFLOW_EXTENSION);
         const char *name = workflow_text(options, "name");
@@ -6111,42 +6092,9 @@ static bool dlg_execute_action(mzt_ui *ui, const mzt_dlg_hit *h, float mx, mzt_i
     const mzt_ipc_state *st = ipc != NULL ? mzt_ipc_get_state(ipc) : NULL;
 
     switch (h->action_id) {
-    case DACT_REMOTE_PUSH: {
-        const mzt_json *reply = workflow_data(st, MZT_WORKFLOW_REMOTE);
-        const mzt_json *row = h->index >= 0 ? mzt_json_at(
-            mzt_json_get(reply, d->remote_stage == 0 ? "destinations" : "playlists"), (size_t)h->index) : NULL;
-        if (!workflow_button_ready(st) || (row == NULL && h->aux != 2)) return true;
-        if (d->remote_stage == 0) {
-            d->remote_queue_revision = mzt_json_u64(mzt_json_get(reply, "queue_revision"), 0U);
-            cat_copy(d->workflow_key, sizeof(d->workflow_key), workflow_text(row, "extension"));
-            cat_copy(d->workflow_recording, sizeof(d->workflow_recording), workflow_text(row, "connection"));
-            d->remote_stage = 1;
-            d->workflow_row = -1;
-        } else if (h->aux == 0) {
-            d->workflow_row = h->index;
-            return true;
-        } else if (h->aux == 2) {
-            d->workflow_row = -1;
-        }
-        char id[772], connection[772], target[1536], revision[1536], cursor[1536], args[6656];
-        if (!mzt_json_quote(d->workflow_key, id, sizeof(id)) ||
-            !mzt_json_quote(d->workflow_recording, connection, sizeof(connection)) ||
-            !mzt_json_quote(h->aux == 2 ? workflow_text(reply, "next_cursor") : "", cursor, sizeof(cursor))) return true;
-        if (h->aux == 1) {
-            if (!mzt_json_quote(workflow_text(row, "id"), target, sizeof(target)) ||
-                !mzt_json_quote(workflow_text(row, "revision"), revision, sizeof(revision))) return true;
-            snprintf(args, sizeof(args), "{\"action\":\"push\",\"extension\":%s,\"connection\":%s,\"remote_playlist\":%s,"
-                "\"remote_revision\":%s,\"expected_queue_revision\":%" PRIu64 ",\"include_ephemeral\":%s,\"confirmed\":true}",
-                id, connection, target, revision, d->remote_queue_revision, d->remote_include_ephemeral ? "true" : "false");
-            if (mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_ACTION, "queue-playlist-remote", args))
-                d->workflow_serial = st->workflows[MZT_WORKFLOW_ACTION].serial;
-        } else {
-            snprintf(args, sizeof(args), "{\"action\":\"list\",\"extension\":%s,\"connection\":%s,"
-                "\"expected_queue_revision\":%" PRIu64 ",\"cursor\":%s}", id, connection, d->remote_queue_revision, cursor);
-            (void)mzt_ipc_workflow_request(ipc, MZT_WORKFLOW_REMOTE, "queue-playlist-remote", args);
-        }
+    case DACT_REMOTE_PUSH:
+        edit_activate(ui, h, st, win);
         return true;
-    }
     case DACT_EXTENSION_WORKFLOW: {
         const mzt_json *options = workflow_data(st, MZT_WORKFLOW_EXTENSION);
         if (h->index < 0 || !workflow_button_ready(st) || strcmp(workflow_text(options, "id"), d->workflow_key) != 0) return true;
@@ -7637,6 +7585,8 @@ bool mzt_dialogs_handle_pointer_down(mzt_ui *ui, float mx, float my, mzt_ipc *ip
         return true;
     }
 
+    if (d->editor) d->editor_focus = d->editor->focus_op = -1;
+
     /* Reverse iterate dynamic hit table so top-most controls win */
     for (int i = d->hit_count - 1; i >= 0; --i) {
         const mzt_dlg_hit *h = &d->hits[i];
@@ -7936,6 +7886,8 @@ bool mzt_dialogs_handle_key(mzt_ui *ui, SDL_Keycode key, SDL_Keymod mod, mzt_ipc
         mzt_dialogs_close(ui, win);
         return true;
     }
+
+    if (d->editor && edit_keyboard(ui, key, mod, ipc, win)) return true;
 
     if (d->active == MZT_DLG_PLAYLIST_METADATA) {
         if (key == SDLK_TAB) {

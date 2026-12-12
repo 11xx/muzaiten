@@ -1713,7 +1713,7 @@ static bool smoke_track_source(bool service, bool playing) {
         snprintf(reply, sizeof(reply),
             "{\"ok\":true,\"route_id\":\"verified\",\"extension_id\":\"fixture\",\"destination\":\"home\","
             "\"session\":{\"extension_id\":\"fixture\",\"connection_id\":\"one\","
-            "\"connection_generation\":3,\"process_generation\":7},\"serial\":1,"
+            "\"connection_generation\":3,\"process_generation\":7},\"serial\":1,\"items\":[],"
             "\"item\":{\"kind\":\"release\",\"title\":\"Same title\",\"source\":{\"service\":\"test\","
             "\"item\":\"edition\",\"key\":\"%s\"}}}", release);
         if (!smoke_peer_send_and_poll(pair[1], ipc, reply) || !st->ext_in_detail || !st->ext_has_detail_root) goto done;
@@ -1819,7 +1819,7 @@ static bool smoke_track_entity_links(mzt_ui *ui, mzt_renderer *rnd, int width, i
                      "{\"ok\":true,\"route_id\":\"test-detail\",\"extension_id\":\"fixture\",\"destination\":\"home\","
                      "\"session\":{\"extension_id\":\"fixture\",\"connection_id\":\"conn\","
                      "\"connection_generation\":3,\"process_generation\":7},"
-                     "\"serial\":1,\"item\":{\"title\":\"Album\",\"kind\":\"release\","
+                     "\"serial\":1,\"items\":[],\"item\":{\"title\":\"Album\",\"kind\":\"release\","
                      "\"source\":{\"service\":\"test-service\",\"item\":\"edition\",\"key\":\"edition-13\"}}}") ||
                    !st->ext_in_detail || !st->ext_has_detail_root) goto done;
     }
@@ -3250,6 +3250,8 @@ static bool smoke_invoke_context_label(mzt_ui *ui, mzt_ipc *ipc, const char *lab
     return false;
 }
 
+#include "../../tests/test_umber_playlist_edit.inc"
+
 static bool smoke_s3b_fixes_dialogs_ipc(mzt_renderer *rnd, int width, int height) {
     int pair[2] = {-1, -1};
     mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
@@ -3843,6 +3845,54 @@ static bool smoke_s3d_indicators_pickers_tooltips(mzt_renderer *rnd) {
         !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "1 active · 2 pending · 3 unknown") ||
         !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "4 undelivered reports") ||
         !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "Reconnect the account")) goto done;
+    step = "delivery warning, default cancellation and confirmed scope";
+    mzt_ui_set_sheet(ui, MZT_SHEET_NONE, NULL);
+    mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+    if (!mzt_ipc_fetch_extensions_list(ipc)) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "extensions-status"),
+        "\"ok\":true,\"storage_ready\":true,\"extensions\":[{\"id\":\"other\"},"
+        "{\"id\":\"fixture\",\"name\":\"Fixture\",\"state\":\"ready\",\"enabled\":true,\"has_catalogue\":true,\"outbox_backlog\":1,"
+        "\"report_groups\":[{\"target\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+        "\"reason\":\"unbound\",\"count\":1,\"visible\":1,\"can_retry\":false}]}]") ||
+        !mzt_ipc_ext_catalogue_open(ipc, "fixture", "home")) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "extension-catalogue-open"),
+        "\"ok\":true,\"route_id\":\"reports\",\"extension_id\":\"fixture\",\"destination\":\"home\"") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_label(ui, ipc, &frame, "Manage reports") || ui->active_sheet != MZT_SHEET_AUTH ||
+        ui->ext_mgr_selected != 1 || !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "original account unknown") ||
+        smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "Retry") ||
+        !smoke_click_label(ui, ipc, &frame, "Discard...") || !ui->report_confirm[0] ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_rs_key(ui, ipc, SDLK_RETURN, 0) || ui->report_confirm[0]) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (smoke_command_id(wire, "extensions-reports") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_label(ui, ipc, &frame, "Discard...") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_label(ui, ipc, &frame, "Discard")) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!smoke_command_id(wire, "extensions-reports") || !strstr(wire, "\"id\":\"fixture\"") ||
+        !strstr(wire, "\"target\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") ||
+        !strstr(wire, "\"action\":\"discard\",\"confirmed\":true")) goto done;
+    step = "stale discard rejection and hiding retained reports";
+    if (!smoke_reply(peer, ipc, smoke_command_id(wire, "extensions-reports"),
+                     "\"ok\":false,\"error\":\"Reports changed\"") ||
+        !st->ext_manager_notice_is_error || st->extensions[1].outbox_backlog != 1 ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_click_label(ui, ipc, &frame, "Hide warning")) goto done;
+    (void)smoke_peer_drain(peer, ipc, wire, sizeof(wire));
+    if (!strstr(wire, "\"action\":\"hide\"") || strstr(wire, "\"confirmed\"") ||
+        !smoke_reply(peer, ipc, smoke_command_id(wire, "extensions-reports"),
+        "\"ok\":true,\"extensions\":[{\"id\":\"other\"},{\"id\":\"fixture\",\"name\":\"Fixture\","
+        "\"state\":\"ready\",\"enabled\":true,\"has_catalogue\":true,\"outbox_backlog\":1,"
+        "\"report_groups\":[{\"target\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\","
+        "\"reason\":\"unbound\",\"count\":1,\"visible\":0,\"can_retry\":false}]}]") ||
+        !mzt_ui_build_frame(ui, width, height, st, rnd, &frame) ||
+        !smoke_frame_has_text(&frame, ID_SH_EXT_DETAIL_VP, "Warning hidden") ||
+        st->extensions[1].outbox_backlog != 1 || ui->report_warning_box.width > 0.0f) goto done;
     ok = !smoke_frame_has_text(&frame, 0U, "\xE2\x80\x94");
 
 done:
@@ -6541,7 +6591,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         }
     }
 
-    /* 20. Verify Queue viewport clip bounds, right-click Autoplay, and remote-only Load more tracks */
+    /* 20. Verify Queue viewport bounds, right-click Autoplay and the scrolling continuation action. */
     {
         mzt_ipc_state *syn_q2 = (mzt_ipc_state *)calloc(1U, sizeof(mzt_ipc_state));
         mzt_track *q2_items = (mzt_track *)calloc(60U, sizeof(mzt_track));
@@ -6556,6 +6606,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         syn_q2->queue_count = 60U;
         syn_q2->queue_cap = 60U;
         syn_q2->queue_total = 60;
+        syn_q2->initial_queue_done = true;
         syn_q2->queue_slice_offset = 0;
         syn_q2->dynamic_queue_has_more = false;
         syn_q2->dynamic_queue_loading = false;
@@ -6640,15 +6691,26 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         }
         q_ok = q_ok && has_autoplay_ctx;
 
-        /* Enabling dynamic_queue_has_more shows Load more tracks footer with zero row overlap */
+        /* The continuation extends the content without reducing viewport height or adding a row. */
+        float old_height = qvp.height;
         syn_q2->dynamic_queue_has_more = true;
+        q_ok = q_ok && mzt_ui_build_frame(ui, width, height, syn_q2, rnd, &uf) &&
+               ui->last_table_total_rows == 60 &&
+               (ui->last_list_max_scroll < QUEUE_FOOTER_H || ui->last_queue_load_more_box.width == 0.0f);
+        ui->queue_scroll_y = ui->last_list_max_scroll;
         q_ok = q_ok &&
                mzt_ui_build_frame(ui, width, height, syn_q2, rnd, &uf) &&
                validate_frame_geometry(ui, &ui->last_gframe, vw, vh, "queue-remote-footer") &&
                mzt_find_box(&ui->last_gframe, ID_QUEUE_FOOTER, &qf) &&
                mzt_find_box(&ui->last_gframe, ID_BTN_LOAD_MORE, &qbtn) &&
                mzt_find_box(&ui->last_gframe, ID_LIST_VIEWPORT, &qvp) &&
-               (qvp.y + qvp.height <= qf.y + 0.5f);
+               fabsf(qvp.height - old_height) < 0.5f &&
+               qbtn.y + qbtn.height <= qvp.y + qvp.height + 0.5f &&
+               fabsf(qbtn.x + qbtn.width * 0.5f - (qvp.x + qvp.width * 0.5f)) < 0.5f &&
+               ui->vis_row_count > 0 && ui->vis_rows[ui->vis_row_count - 1].global_index == 59 &&
+               mzt_find_box(&ui->last_gframe, ID_ROW_BASE + (uint64_t)(ui->vis_row_count - 1) * 16U, &qrow) &&
+               fabsf(qrow.y + qrow.height - qf.y) < 0.5f &&
+               smoke_frame_has_text(&uf, ID_BTN_LOAD_MORE, "Load more tracks");
         for (int s = 0; q_ok && s < ui->vis_row_count; ++s) {
             gishur_rect vr = {0};
             if (find_visible_rect(ui, &ui->last_gframe, ID_ROW_BASE + (uint64_t)s * UINT64_C(16), &vr)) {
@@ -6657,19 +6719,9 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
         }
         for (uint32_t k = 0U; q_ok && k < uf.count; ++k) {
             const umber_command *cmd = &uf.commands[k];
-            if (cmd->element >= (uint32_t)ID_ROW_BASE &&
-                cmd->element < (uint32_t)(ID_ROW_BASE + 512U * 16U)) {
-                if (cmd->clip == 0U || cmd->clip > uf.clip_count) {
-                    q_ok = false;
-                    break;
-                }
-                const int32_t *cl = &uf.clips[(size_t)(cmd->clip - 1U) * 4U];
-                if ((float)(cl[1] + cl[3]) > qf.y + 1.0f) {
-                    q_ok = false;
-                    break;
-                }
-            }
+            if (cmd->element == ID_BTN_LOAD_MORE && (!cmd->clip || cmd->clip > uf.clip_count)) q_ok = false;
         }
+        ui->queue_scroll_y = 0.0;
 
         free(q2_items);
         free(syn_q2);
@@ -10281,7 +10333,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     bool stop_after_ok = mzt_find_box(&ui->last_gframe, ID_PB_STOP_AFTER, &tmp_b);
                     bool attn_ok = mzt_find_box(&ui->last_gframe, ID_NAV_EXT_ATTENTION, &tmp_b);
 
-                    /* Queue Extension Radio Tuner bar + "Get more tracks" dynamic feed wording */
+                    /* The radio tuner shares the explicit Queue continuation. */
                     syn_p->radio_tuner_active = true;
                     cat_copy(syn_p->radio_tuner_title, sizeof(syn_p->radio_tuner_title), "Late Night Radio");
                     syn_p->radio_tuner_chips = chips;
@@ -10291,11 +10343,15 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
                     cat_copy(chips[1].label, sizeof(chips[1].label), "Deep cuts");
                     syn_p->dynamic_queue_has_more = true;
                     syn_p->dynamic_queue_generated = true;
+                    syn_p->initial_queue_done = true;
+                    syn_p->queue_items = &first_track;
+                    syn_p->queue_total = 1;
+                    syn_p->queue_count = 1U;
                     mzt_ui_set_view(ui, MZT_VIEW_QUEUE);
                     (void)mzt_ui_build_frame(ui, width, height, syn_p, rnd, &uf);
                     bool tuner_ok = mzt_find_box(&ui->last_gframe, ID_QUEUE_RADIO_TUNER, &tmp_b) &&
                                     ui->tuner_chip_box_count == 2 &&
-                                    smoke_frame_has_text(&uf, 0U, "Get more tracks");
+                                    smoke_frame_has_text(&uf, ID_BTN_LOAD_MORE, "Load more tracks");
 
                     /* Playlists view: zero extra 4-button toolbar (ID_PL_BTN_BASE absent) */
                     mzt_ui_set_view(ui, MZT_VIEW_PLAYLISTS);
@@ -11267,6 +11323,7 @@ bool mzt_ui_run_smoke_layout(mzt_ui *ui, mzt_ipc *ipc, mzt_renderer *rnd,
     if (!smoke_menu_bindings_and_playlist_sort(rnd)) return false;
     if (!smoke_browse_history(rnd, width, height) || !smoke_live_browse_history(rnd)) return false;
     if (!smoke_drawer_track_identity(rnd, width, height)) return false;
+    if (!smoke_playlist_edit(rnd)) return false;
     if (!smoke_s3b_fixes_dialogs_ipc(rnd, width, height)) return false;
     if (!smoke_s3d_indicators_pickers_tooltips(rnd)) return false;
     if (!smoke_player_annotations(rnd)) return false;

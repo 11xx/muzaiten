@@ -95,7 +95,7 @@ public:
                                                 const QString &expectedRevision,
                                                 const QVector<ExtensionPlaylistDiffOp> &ops,
                                                 std::function<void(Async::Result<ExtensionPlaylistApplyResult>)> done,
-                                                const QString &accountPin = {});
+                                                const QString &accountPin = {}, bool confirmedReadd = false);
     Async::RequestId sendTrackFeedback(const QString &id, const QString &item, const QString &feedback,
                                        std::function<void(Async::Result<ExtensionTrackFeedbackResult>)> done,
                                        const QString &connectionId = {});
@@ -189,6 +189,7 @@ public:
     void shutdown(std::chrono::milliseconds budget, std::function<void(bool)> done,
                   CorrelationDrain drainCorrelations = {});
     bool maintenanceTimerActiveForTest() const;
+    void manageReports(const QJsonObject &args, std::function<void(QJsonObject)> done);
     QJsonObject handleIpc(const QString &command, const QJsonObject &args);
 signals:
     void extensionsChanged();

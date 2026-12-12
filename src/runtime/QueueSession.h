@@ -16,6 +16,7 @@ class Database;
 class PlayerCore;
 class PlaylistDatabase;
 class SettingsStore;
+class ObservedPlaylists;
 class QTimer;
 struct Track;
 struct ScanRoot;
@@ -50,6 +51,16 @@ public:
     void setBasePlaylistTracks(const QVector<Track> &tracks);
     const QVector<Track> &basePlaylistTracks() const { return m_basePlaylistTracks; }
     const QSet<QString> &ephemeralOccurrenceIds() const { return m_ephemeralOccurrenceIds; }
+    const QSet<QString> &generatedOccurrenceIds() const { return m_generatedIds; }
+    QString observedId() const;
+    bool hasObservedLink() const { return !m_observed.isEmpty(); }
+    void linkObserved(const QJsonObject &record, const QStringList &occurrenceKeys,
+                      const QVector<qsizetype> &sourceRows = {}, bool exactOccurrences = false);
+    QString appendObservedPage(const ObservedPlaylists &store, const QString &id, const QString &revision,
+                               QJsonObject page, const QStringList &addedIds, const QVector<qsizetype> &sourceRows);
+    void markGenerated(const QStringList &addedIds);
+    void markDetours(const QStringList &addedIds);
+    QJsonObject observedDiff(const ObservedPlaylists &store, const QJsonObject &args, const QString &actor = {});
     struct PlaylistRevision {
         QString label;
         QVector<Track> tracks;
@@ -126,8 +137,13 @@ private:
     void refreshCoreSnapshots();
     bool submitCore(muzaiten::domain::CoreCommand command, bool current = false);
     void saveCoreQueueState();
-    void restoreEphemeralIds(const QJsonArray &ids);
+    void restoreEphemeralIds(const QJsonArray &ids, const QJsonArray &generated);
     void saveCoreEphemeralIds();
+    void syncObservedQueue(qsizetype appended = 0);
+    void restoreObservedQueue();
+    void saveObservedQueue();
+    void unlinkObservedQueue();
+    void projectObservedQueue(const QString &actor);
     void prepareQueueForTrackAddition(const QVector<Track> &tracks);
     void prepareQueueForLibraryInjection(const Track &track);
     QByteArray currentQueueStructureFingerprint() const;
@@ -173,6 +189,9 @@ private:
     QVector<Track> m_basePlaylistTracks;
     QSet<QString> m_ephemeralOccurrenceIds;
     QSet<QString> m_explicitEphemeralIds;
+    QSet<QString> m_generatedIds;
+    QJsonObject m_observed;
+    QJsonObject m_savedObserved;
     QString m_savedEphemeralJson;
     QStringList m_pendingEphemeralPaths;
     QVector<PlaylistRevision> m_playlistRevisions;

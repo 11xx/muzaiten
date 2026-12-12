@@ -2,6 +2,8 @@
 
 #include "core/Track.h"
 #include "extensions/ExtensionCatalogue.h"
+#include <QHash>
+#include <QSet>
 
 class ServiceRoutingTable;
 
@@ -36,6 +38,20 @@ struct Decoded {
     QVector<Item> detailItems;
     std::optional<int> detailTotalCount;
     bool detailDynamic = false;
+    QString collectionKind = QStringLiteral("unknown");
+    QString ordering;
 };
 std::optional<Decoded> decode(const QJsonObject &response, const Query &query);
+
+// Only accepted pages advance this state. Forked cursors inherit the same prefix.
+struct Pagination {
+    static constexpr qsizetype maxRows = 5000;
+    QSet<QString> cursors;
+    QHash<QString, Reference> occurrences;
+    qsizetype rows = 0;
+    std::optional<int> total;
+    QString collectionKind = QStringLiteral("unknown");
+    QString ordering;
+    QString accept(Decoded &page);
+};
 }

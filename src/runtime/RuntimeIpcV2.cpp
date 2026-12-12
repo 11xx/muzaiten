@@ -30,6 +30,7 @@
 #include "extensions/ExtensionArtwork.h"
 #include "extensions/ExtensionAuth.h"
 #include "extensions/ExtensionCatalogueWire.h"
+#include "extensions/ServiceRouting.h"
 #include "extensions/ExtensionHost.h"
 #include "extensions/ExtensionSecrets.h"
 #include "features/FeatureStore.h"
@@ -62,6 +63,10 @@
 #include "runtime/OutputController.h"
 #include "runtime/PlaybackStateKeeper.h"
 #include "runtime/QueueSession.h"
+#include "runtime/ObservedPlaylists.h"
+#include "runtime/ObservedPlayback.h"
+#include "runtime/ObservedExport.h"
+#include "runtime/RemotePlaylist.h"
 #include "runtime/RatingSyncService.h"
 #include "scanner/ArtworkCodec.h"
 #include "scanner/ArtworkSizing.h"
@@ -680,6 +685,8 @@ QJsonObject catalogueItemToJson(const ExtensionCatalogue::Item &item)
         {QStringLiteral("delivering_key"), item.deliveringKey()},
     };
 
+    if (!item.occurrenceKey.isEmpty()) obj.insert(QStringLiteral("occurrence_key"), item.occurrenceKey);
+    if (item.addedAtMs) obj.insert(QStringLiteral("added_at_ms"), *item.addedAtMs);
     if (const auto *title = factValue(item.fields.title)) obj.insert(QStringLiteral("title"), *title);
     if (const auto *name = factValue(item.fields.name)) obj.insert(QStringLiteral("name"), *name);
     if (const auto *rel = factValue(item.fields.released)) obj.insert(QStringLiteral("released"), *rel);
@@ -834,6 +841,8 @@ QJsonObject catalogueResultToJson(const QUuid &routeId, quint64 serial, const Ex
     QJsonObject out{
         {QStringLiteral("route_id"), routeId.toString(QUuid::WithoutBraces)},
         {QStringLiteral("serial"), static_cast<qint64>(serial)},
+        {QStringLiteral("collection_kind"), res.collectionKind},
+        {QStringLiteral("ordering"), res.ordering},
         {QStringLiteral("session"), QJsonObject{
             {QStringLiteral("extension_id"), res.session.extension},
             {QStringLiteral("connection_id"), res.session.connection.id},
@@ -2245,6 +2254,8 @@ void RuntimeIpcV2::wireSignals()
             {QStringLiteral("dynamic_queue_has_more"), m_core.dynamicQueueHasMore()},
             {QStringLiteral("dynamic_queue_loading"), m_core.dynamicQueueLoading()},
             {QStringLiteral("dynamic_queue_generated"), m_core.dynamicQueueIsGenerated()},
+            {QStringLiteral("queue_continuation_kind"), m_core.queueContinuationKind()},
+            {QStringLiteral("queue_can_generate"), m_core.queueCanGenerate()},
             {QStringLiteral("status"), m_core.ipcStatus()},
         });
     });
@@ -2678,6 +2689,11 @@ QJsonObject RuntimeIpcV2::serializeCatalogueResult(const QUuid &routeId, quint64
                                                    const ExtensionCatalogue::Result &res) const
 {
     QJsonObject out = catalogueResultToJson(routeId, serial, res);
+    const auto route = m_catalogueRoutes.constFind(routeId);
+    if (route != m_catalogueRoutes.cend() && route->lastDetailSerial == serial
+        && !route->observedRevision.isEmpty() && out.value(QStringLiteral("item")).toObject()
+            .value(QStringLiteral("kind")) == QLatin1String("playlist"))
+        out.insert(QStringLiteral("observed_revision"), route->observedRevision);
     if (!m_core.m_selectedHistory) return out;
     const auto routing = m_core.serviceRouting();
     const QString &extId = res.session.extension;
@@ -2832,8 +2848,9 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("queue-collapse-play-next")) return handleQueueCollapsePlayNext();
     if (command == QLatin1String("queue-set-autoplay")) return handleQueueSetAutoplay(args);
     if (command == QLatin1String("queue-set-live-mirror")) return handleQueueSetLiveMirror(args);
-    if (command == QLatin1String("queue-load-more")) return handleQueueLoadMore();
+    if (command == QLatin1String("queue-load-more")) return handleQueueLoadMore(args);
     if (command == QLatin1String("queue-playlist-diff")) return handleQueuePlaylistDiff(args);
+    if (command == QLatin1String("observed-diff")) return handleObservedDiff(args, effectiveActor);
     if (command == QLatin1String("queue-playlist-remote")) return handleQueuePlaylistRemote(args);
     if (command == QLatin1String("queue-playlist-edit-diff")) return handleQueuePlaylistDiff(args, effectiveActor, true);
     if (command == QLatin1String("queue-playlist-sync")) return handleQueuePlaylistSync(args, effectiveActor);
@@ -2850,6 +2867,7 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
     if (command == QLatin1String("playback-resume-apply")) return handlePlaybackResumeApply(args);
 
     // Playlists & Auto-saved Queue Snapshots
+    if (command == QLatin1String("observed-playlists")) return handleObservedPlaylists(args, effectiveActor);
     if (command == QLatin1String("playlists-list")) return handlePlaylistsList();
     if (command == QLatin1String("playlist-tracks")) return handlePlaylistTracks(args);
     if (command == QLatin1String("playlist-create")) return handlePlaylistCreate(args);
@@ -4955,73 +4973,26 @@ QJsonObject RuntimeIpcV2::handleArtworkResolve(const QJsonObject &args)
         bool matchedDetail = false;
         std::optional<ExtensionArtwork::CacheKey> routeCacheKey;
 
-        if (!routeId.isNull() && !artworkHandle.isNull()) {
-            const auto routeIt = m_catalogueRoutes.constFind(routeId);
-            if (routeIt != m_catalogueRoutes.cend()) {
-                const auto searchResult = [&](const ExtensionCatalogue::Result &res, bool detailSide)
-                    -> const ExtensionCatalogue::Artwork * {
-                    if (detailSide) {
-                        if (const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&res.content);
-                            rootItem && rootItem->artwork && rootItem->artwork->handle == artworkHandle) {
-                            return &*rootItem->artwork;
-                        }
-                        for (const auto &it : res.detailItems) {
-                            if (it.artwork && it.artwork->handle == artworkHandle) return &*it.artwork;
-                        }
-                    } else if (const auto *page = std::get_if<ExtensionCatalogue::Page>(&res.content)) {
-                        for (const auto &it : page->items) {
-                            if (it.artwork && it.artwork->handle == artworkHandle) return &*it.artwork;
-                        }
-                    }
-                    return nullptr;
-                };
-                const ExtensionCatalogue::Artwork *found = nullptr;
-                if (hasExplicitDetail) {
-                    if (explicitDetail && routeIt->lastDetailResult) {
-                        found = searchResult(*routeIt->lastDetailResult, true);
-                        if (found) {
-                            matchedDetail = true;
-                            matchedSerial = explicitSerial > 0 ? explicitSerial : routeIt->lastDetailSerial;
-                        }
-                    } else if (!explicitDetail && routeIt->lastPageResult) {
-                        found = searchResult(*routeIt->lastPageResult, false);
-                        if (found) {
-                            matchedDetail = false;
-                            matchedSerial = explicitSerial > 0 ? explicitSerial : routeIt->lastPageSerial;
-                        }
-                    }
-                } else {
-                    if (routeIt->lastDetailResult) {
-                        found = searchResult(*routeIt->lastDetailResult, true);
-                        if (found) {
-                            matchedDetail = true;
-                            matchedSerial = explicitSerial > 0 ? explicitSerial : routeIt->lastDetailSerial;
-                        }
-                    }
-                    if (!found && routeIt->lastPageResult) {
-                        found = searchResult(*routeIt->lastPageResult, false);
-                        if (found) {
-                            matchedDetail = false;
-                            matchedSerial = explicitSerial > 0 ? explicitSerial : routeIt->lastPageSerial;
-                        }
-                    }
-                }
-                if (found && matchedSerial > 0) {
-                    matchedRouteId = routeId;
-                    matchedHandle = artworkHandle;
-                    if (extensionId.isEmpty()) extensionId = routeIt->extensionId;
-                    if (connectionId.isEmpty() && routeIt->lastSession) {
-                        connectionId = routeIt->lastSession->connection.id;
-                    }
-                    if (artworkRef.isEmpty()) artworkRef = found->ref;
-                    if (sha256.isEmpty() && found->sha256) {
-                        sha256 = QString::fromLatin1(found->sha256->toHex());
-                    }
-                    if (routeIt->lastSession) {
-                        routeCacheKey = ExtensionArtwork::cacheKey(*routeIt->lastSession, *found, extSize);
-                    }
-                }
-            }
+        if (args.contains(QStringLiteral("artwork_handle"))) {
+            const auto route = m_catalogueRoutes.constFind(routeId);
+            const auto stale = [&] {
+                return buildArtworkReply(false, {}, 0, 0, {}, delivery, isCurrentTrack, currentIdentity,
+                                         QStringLiteral("transient_missing"));
+            };
+            if (route == m_catalogueRoutes.cend() || !m_core.m_ipc || !route->lastSession
+                || route->clientId != m_core.m_ipc->currentIpcClientId()) return stale();
+            const auto *found = hasExplicitDetail && !explicitDetail ? nullptr : route->artwork(artworkHandle, true);
+            matchedDetail = found != nullptr;
+            if (!found && (!hasExplicitDetail || !explicitDetail)) found = route->artwork(artworkHandle, false);
+            matchedSerial = matchedDetail ? route->lastDetailSerial : route->lastPageSerial;
+            if (!found || !matchedSerial || (explicitSerial && explicitSerial != matchedSerial)) return stale();
+            matchedRouteId = routeId;
+            matchedHandle = artworkHandle;
+            extensionId = route->extensionId;
+            connectionId = route->lastSession->connection.id;
+            artworkRef = found->ref;
+            sha256 = found->sha256 ? QString::fromLatin1(found->sha256->toHex()) : QString{};
+            routeCacheKey = ExtensionArtwork::cacheKey(*route->lastSession, *found, extSize);
         }
 
         if (extensionId.isEmpty() || artworkRef.isEmpty()) {
@@ -5130,6 +5101,7 @@ void RuntimeIpcV2::onExtensionRenditionPngReady(QUuid route, quint64 token, cons
     if (it == m_pendingExtensionArtwork.end()) return;
     auto req = std::move(it.value());
     m_pendingExtensionArtwork.erase(it);
+    if (!refreshCatalogueArtwork(req)) return;
     if (!png.isEmpty()) {
         m_extensionArtworkMisses.remove(req.negativeCacheKey);
         bool newlyMaterialized = false;
@@ -5148,6 +5120,35 @@ void RuntimeIpcV2::onExtensionRenditionPngReady(QUuid route, quint64 token, cons
         return;
     }
     resolveExtensionArtworkViaCatalogueOrHelper(std::move(req));
+}
+
+const ExtensionCatalogue::Artwork *RuntimeIpcV2::CatalogueRouteState::artwork(const QUuid &handle, bool detail) const
+{
+    const auto &result = detail ? lastDetailResult : lastPageResult;
+    if (!result || handle.isNull()) return nullptr;
+    const auto matches = [&](const ExtensionCatalogue::Item &item) {
+        return item.artwork && item.artwork->handle == handle;
+    };
+    if (const auto *root = std::get_if<ExtensionCatalogue::Item>(&result->content); root && matches(*root))
+        return &*root->artwork;
+    const auto &items = detail ? result->detailItems : std::get<ExtensionCatalogue::Page>(result->content).items;
+    const auto match = std::ranges::find_if(items, matches);
+    return match == items.cend() ? nullptr : &*match->artwork;
+}
+
+bool RuntimeIpcV2::refreshCatalogueArtwork(PendingExtensionArtworkRequest &req)
+{
+    if (req.routeId.isNull()) return true;
+    const auto route = m_catalogueRoutes.constFind(req.routeId);
+    if (route != m_catalogueRoutes.cend() && m_core.m_extensions
+        && m_core.m_extensions->hasCatalogueRoute(req.routeId)
+        && route->artwork(req.artworkHandle, req.catalogueDetail)) {
+        req.catalogueSerial = req.catalogueDetail ? route->lastDetailSerial : route->lastPageSerial;
+        return true;
+    }
+    if (req.reply) req.reply(buildArtworkReply(false, {}, 0, 0, {}, req.delivery, false, {},
+                                               QStringLiteral("transient_missing")));
+    return false;
 }
 
 void RuntimeIpcV2::resolveExtensionArtworkViaCatalogueOrHelper(PendingExtensionArtworkRequest req)
@@ -5171,14 +5172,7 @@ void RuntimeIpcV2::pumpQueuedCatalogueArtwork()
            && m_activeCatalogueArtwork.size() < ExtensionArtwork::maxPending) {
         PendingExtensionArtworkRequest req = std::move(m_queuedCatalogueArtwork.front());
         m_queuedCatalogueArtwork.removeFirst();
-        if (req.routeId.isNull() || req.artworkHandle.isNull()
-            || !m_catalogueRoutes.contains(req.routeId)
-            || !m_core.m_extensions->hasCatalogueRoute(req.routeId)) {
-            req.routeId = {};
-            req.artworkHandle = {};
-            resolveExtensionArtworkViaHelper(std::move(req));
-            continue;
-        }
+        if (!refreshCatalogueArtwork(req)) continue;
         const quint64 token = m_nextArtworkToken++;
         ExtensionArtwork::RouteRequest routeReq{
             req.routeId,
@@ -5241,7 +5235,7 @@ void RuntimeIpcV2::onCatalogueArtworkUpdated(ExtensionArtwork::RouteImage update
     if (!m_queuedCatalogueArtwork.isEmpty()) {
         QTimer::singleShot(0, this, &RuntimeIpcV2::pumpQueuedCatalogueArtwork);
     }
-    if (m_shuttingDown || !req.reply) return;
+    if (m_shuttingDown || !req.reply || !refreshCatalogueArtwork(req)) return;
 
     const int side = static_cast<int>(req.size);
     if (update.rgba.isEmpty() || update.rgba.size() != side * side * 4) {
@@ -5563,17 +5557,27 @@ QJsonObject RuntimeIpcV2::handleQueueSetLiveMirror(const QJsonObject &args)
     };
 }
 
-QJsonObject RuntimeIpcV2::handleQueueLoadMore()
+QJsonObject RuntimeIpcV2::handleQueueLoadMore(const QJsonObject &args)
 {
-    if (m_core.dynamicQueueHasMore() && !m_core.dynamicQueueLoading()) {
+    if (args.contains(QStringLiteral("paging")) && !args.value(QStringLiteral("paging")).isBool())
+        return makeError(QStringLiteral("paging must be a boolean"), QStringLiteral("invalid-request"));
+    if (!args.value(QStringLiteral("paging")).toBool() || m_core.queueContinuationKind() == QLatin1String("finite")) {
         m_core.requestMoreDynamicQueueTracks();
     }
     return {
+        {QStringLiteral("queue_continuation_kind"), m_core.queueContinuationKind()},
+        {QStringLiteral("queue_can_generate"), m_core.queueCanGenerate()},
         {QStringLiteral("has_more"), m_core.dynamicQueueHasMore()},
         {QStringLiteral("loading"), m_core.dynamicQueueLoading()},
         {QStringLiteral("generated"), m_core.dynamicQueueIsGenerated()},
         {QStringLiteral("status"), m_core.ipcStatus()},
     };
+}
+
+QJsonObject RuntimeIpcV2::handleObservedDiff(const QJsonObject &args, const QString &actor)
+{
+    if (!m_core.m_queueSession) return makeError(QStringLiteral("Queue is unavailable"));
+    return m_core.m_queueSession->observedDiff(ObservedPlaylists(m_core.m_stores.profile()), args, actor);
 }
 
 QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const QString &actor, bool edit)
@@ -5782,165 +5786,407 @@ QJsonObject RuntimeIpcV2::handleQueuePlaylistDiff(const QJsonObject &args, const
     return complete(pl, baseTracks);
 }
 
+namespace {
+using namespace Qt::StringLiterals;
+
+struct PlaylistAccount {
+    QString extension, service, account;
+    ExtensionConnectionRef connection;
+    QByteArray fingerprint;
+    bool operator==(const PlaylistAccount &) const = default;
+};
+
+std::optional<PlaylistAccount> playlistAccount(const ExtensionStatus &status, const ServiceRoutingTable &routing)
+{
+    const auto route = routing.extension(status.id);
+    if (!route || !routing.observationOwnersReady() || !extensionCanInvokeActions(status.state)
+        || !status.granted.contains(u"playlists.write"_s) || !route->usesConnections
+        || route->activeConnectionId.isEmpty() || route->activeAccountId.isEmpty()
+        || route->accountAuthExpired || route->accountPinsByConnection.value(route->activeConnectionId) != route->activeAccountId)
+        return {};
+    const auto playlist = status.serviceItemFor(u"playlist");
+    for (const auto &readiness : status.readiness) {
+        if (readiness.capability == u"playlists.write" && readiness.state != ExtensionReadiness::State::Ready
+            && (!readiness.connection || readiness.connection->id == route->activeConnectionId)) return {};
+    }
+    const auto service = playlist ? playlist->service : status.primaryService();
+    if (service.isEmpty()) return {};
+    std::optional<PlaylistAccount> result;
+    for (const auto &conn : status.connections) {
+        if (conn.ref.id != route->activeConnectionId || conn.retired) continue;
+        if (conn.ref.generation <= 0 || result) return {};
+        result = PlaylistAccount{status.id, service, route->activeAccountId, conn.ref, status.currentFingerprint};
+    }
+    return result;
+}
+
+std::optional<PlaylistAccount> playlistAccount(ExtensionHost *host, const QString &extension)
+{
+    const auto routing = host->serviceRouting();
+    for (const auto &status : host->extensions())
+        if (status.id == extension) return playlistAccount(status, *routing);
+    return {};
+}
+
+QJsonObject playlistDestination(const PlaylistAccount &account, const ExtensionStatus &status)
+{
+    QString label = status.name;
+    for (const auto &conn : status.connections) {
+        if (conn.ref == account.connection && !conn.accountLabel.isEmpty())
+            label += u" (%1)"_s.arg(conn.accountLabel);
+    }
+    return {{u"extension"_s, account.extension}, {u"connection"_s, account.connection.id}, {u"label"_s, label}};
+}
+
+struct PlaylistRead : std::enable_shared_from_this<PlaylistRead> {
+    QPointer<ExtensionHost> host;
+    PlaylistAccount account;
+    QString playlist;
+    ExtensionPlaylistDetail full;
+    QSet<QString> cursors;
+    std::function<void(ExtensionPlaylistDetail, Async::Error)> done;
+
+    void next(const QString &cursor)
+    {
+        if (!host || playlistAccount(host, account.extension) != account || cursors.contains(cursor)
+            || cursors.size() >= 500) {
+            return done({}, {u"stale-precondition"_s, u"The account or page sequence changed."_s});
+        }
+        cursors.insert(cursor);
+        host->readExtensionPlaylist(account.extension, playlist, cursor,
+            [self = shared_from_this()](Async::Result<ExtensionPlaylistDetail> reply) {
+                if (!reply.ok() || !reply.value) return self->done({}, reply.error);
+                self->accept(std::move(*reply.value));
+            }, account.connection.id);
+    }
+
+    void accept(ExtensionPlaylistDetail page)
+    {
+        if (page.playlistId != playlist || page.collectionKind != u"finite"
+            || (!page.nextCursor.isEmpty() && (page.items.isEmpty() || page.complete))
+            || (!full.playlistId.isEmpty() && (page.revision != full.revision || page.title != full.title
+                || page.editable != full.editable || page.ordering != full.ordering
+                || page.availableOrderings != full.availableOrderings
+                || (page.totalCount >= 0 && full.totalCount >= 0 && page.totalCount != full.totalCount)))) {
+            return done({}, {u"stale-precondition"_s, u"Inconsistent playlist pages. Read the playlist again."_s});
+        }
+        if (full.playlistId.isEmpty()) full = std::move(page);
+        else {
+            full.items.append(std::move(page.items));
+            full.nextCursor = page.nextCursor;
+            full.complete = page.complete;
+            if (page.totalCount >= 0) full.totalCount = page.totalCount;
+        }
+        if (full.items.size() > 50000 || (full.totalCount >= 0 && full.items.size() > full.totalCount))
+            return done({}, {u"invalid_playlist_detail"_s, u"Playlist exceeds the review limit or reported size."_s});
+        if (!full.nextCursor.isEmpty()) return next(full.nextCursor);
+        if (!RemotePlaylist::complete(full))
+            return done({}, {u"incomplete-playlist"_s, u"A complete playlist with exact entry keys is required."_s});
+        done(std::move(full), {});
+    }
+};
+
+void readRemotePlaylist(ExtensionHost *host, const PlaylistAccount &account, const QString &playlist,
+                        std::function<void(ExtensionPlaylistDetail, Async::Error)> done)
+{
+    auto read = std::make_shared<PlaylistRead>();
+    read->host = host;
+    read->account = account;
+    read->playlist = playlist;
+    read->done = std::move(done);
+    read->next({});
+}
+} // namespace
+
+struct RuntimeIpcV2::RemoteReview {
+    QString id, queue, playlist, mode;
+    quint64 revision = 0, playlistRevision = 0;
+    PlaylistAccount account;
+    bool includeRecommendations = false;
+    QJsonObject preview;
+    QJsonObject basis, projection;
+    QVector<RemotePlaylist::Row> rows;
+    int skipped = 0;
+    ExtensionPlaylistDetail before;
+    RemotePlaylist::Plan plan;
+};
+
 QJsonArray RuntimeIpcV2::queueRemoteDestinations(const QVector<Track> &tracks) const
 {
-    QJsonArray destinations;
-    if (!m_core.m_extensions) return destinations;
-    const auto routing = m_core.serviceRouting();
-    const auto extensions = m_core.m_extensions->extensions();
-    QSet<QString> seen;
+    QJsonArray result;
+    if (!m_core.m_extensions) return result;
+    const auto routing = m_core.m_extensions->serviceRouting();
+    QSet<QString> eligible;
     for (const auto &track : tracks) {
         if (!track.hasServiceSource()) continue;
         const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
-        if (route.status != ServiceRouteResult::Status::Routed) continue;
-        const auto ext = std::ranges::find(extensions, route.extensionId, &ExtensionStatus::id);
-        if (ext == extensions.end() || !extensionCanInvokeActions(ext->state)
-            || !ext->granted.contains(QStringLiteral("playlists.write"))) continue;
-        const auto connection = route.connectionId.isEmpty() ? m_core.m_extensions->activeConnectionId(route.extensionId)
-                                                              : route.connectionId;
-        const auto key = route.extensionId + QLatin1Char('\n') + connection;
-        if (seen.contains(key)) continue;
-        seen.insert(key);
-        QString label = ext->name;
-        for (const auto &account : ext->connections) {
-            if (account.ref.id == connection && !account.accountLabel.isEmpty()) {
-                label += QStringLiteral(" (%1)").arg(account.accountLabel);
-                break;
-            }
-        }
-        destinations.append(QJsonObject{{QStringLiteral("extension"), route.extensionId},
-            {QStringLiteral("connection"), connection}, {QStringLiteral("label"), label}});
+        if (route.status == ServiceRouteResult::Status::Routed) eligible.insert(route.extensionId);
     }
-    return destinations;
+    for (const auto &status : m_core.m_extensions->extensions()) {
+        if (!eligible.contains(status.id)) continue;
+        if (const auto account = playlistAccount(status, *routing)) result.append(playlistDestination(*account, status));
+    }
+    return result;
 }
 
 QJsonObject RuntimeIpcV2::handleQueuePlaylistRemote(const QJsonObject &args)
 {
+    using namespace Qt::StringLiterals;
     auto *host = m_core.m_extensions;
     auto *session = m_core.m_queueSession;
     auto *player = m_core.m_player;
-    if (!host || !session || !player || session->sourceKind() != QLatin1String("playlist")) {
-        return makeError(QStringLiteral("Choose a queue linked to a playlist"), QStringLiteral("not-found"));
-    }
+    if (!host || !session || !player) return makeError(u"Queue is unavailable."_s, u"not-found"_s);
+    const auto action = args.value(u"action"_s).toString(u"destinations"_s);
+    const bool commit = action == u"commit";
+    const auto stale = makeError(u"The queue, playlist or account changed. Review again."_s, u"stale-precondition"_s);
+    const auto invalid = makeError(u"Choose and confirm an editable remote playlist."_s, u"invalid-request"_s);
+    if (action != u"destinations" && action != u"list" && action != u"review" && !commit) return invalid;
+    if (!m_remoteRequest.expired()) return makeError(u"A playlist request is in progress."_s, u"busy"_s);
 
-    const auto action = args.value(QStringLiteral("action")).toString(QStringLiteral("destinations"));
-    const auto queueId = session->queueId();
     const auto revision = player->queueRevision();
-    const auto destinations = queueRemoteDestinations(player->queue());
-    if (action == QLatin1String("destinations")) {
-        return {{QStringLiteral("destinations"), destinations}, {QStringLiteral("queue_revision"), static_cast<qint64>(revision)}};
+    const auto store = ObservedPlaylists(m_core.m_stores.profile());
+    const auto observedId = args.value(u"observed_id"_s).toString();
+    if (observedId.isEmpty() && (args.contains(u"observed_id"_s) || args.contains(u"diff_token"_s)
+        || args.contains(u"hunk_ids"_s))) return invalid;
+    QJsonArray destinations;
+    QString only;
+    if (!commit && !observedId.isEmpty()) {
+        const auto source = store.read(observedId);
+        only = source.value(u"key"_s).toString();
+        if (source.isEmpty() || only.isEmpty() || source.value(u"collection_kind"_s) != u"finite"_s) return stale;
+        const auto routing = host->serviceRouting();
+        for (const auto &status : host->extensions()) {
+            if (source.value(u"extension"_s) != status.id) continue;
+            const auto account = playlistAccount(status, *routing);
+            if (account && source.value(u"account"_s) == account->connection.id
+                && source.value(u"service"_s) == account->service
+                && source.value(u"generation"_s).toInteger() == account->connection.generation)
+                destinations.append(playlistDestination(*account, status));
+        }
+    } else if (!commit) {
+        destinations = queueRemoteDestinations(player->queue());
+    }
+    if (action == u"destinations")
+        return {{u"destinations"_s, destinations}, {u"queue_revision"_s, static_cast<qint64>(revision)}};
+
+    auto review = std::make_shared<RemoteReview>();
+    if (commit) {
+        if (!m_remoteReview || args.value(u"review_id"_s) != m_remoteReview->id) return stale;
+        if (!m_remoteReview->plan.confirmed(args)) return invalid;
+        review = std::exchange(m_remoteReview, {});
+    } else {
+        const auto extension = args.value(u"extension"_s).toString();
+        const auto account = playlistAccount(host, extension);
+        if (!account || args.value(u"connection"_s) != account->connection.id
+            || args.value(u"expected_queue_revision"_s).toInteger(-1) != static_cast<qint64>(revision)
+            || !std::ranges::any_of(destinations, [&](const QJsonValue &row) {
+                return row.toObject().value(u"extension"_s) == extension;
+            })) return stale;
+        review->account = *account;
+        review->queue = session->queueId();
+        review->revision = revision;
+        review->playlistRevision = session->playlistRevision();
+        review->mode = args.value(u"mode"_s).toString(u"add"_s);
+        review->playlist = args.value(u"remote_playlist"_s).toString();
+        review->includeRecommendations = args.value(u"include_ephemeral"_s).toBool();
+        if (action == u"review") {
+            if (review->mode == u"selected" && (observedId.isEmpty() || review->includeRecommendations
+                || args.value(u"hunk_ids"_s).toArray().isEmpty())) return invalid;
+            if (review->playlist.trimmed().isEmpty() || review->playlist.contains(QChar::Null)
+                || review->playlist.toUtf8().size() > 512 || (!only.isEmpty() && only != review->playlist)) return invalid;
+            if (!observedId.isEmpty()) {
+                if (!args.value(u"hunk_ids"_s).isArray() || args.value(u"diff_token"_s).toString().isEmpty()) return invalid;
+                review->preview = {{u"action"_s, u"preview"_s}, {u"id"_s, observedId},
+                    {u"diff_token"_s, args.value(u"diff_token"_s)}, {u"hunk_ids"_s, args.value(u"hunk_ids"_s)}};
+            }
+            m_remoteReview.reset();
+        }
     }
 
-    const auto extension = args.value(QStringLiteral("extension")).toString();
-    const auto connection = args.value(QStringLiteral("connection")).toString();
-    const auto matchesRoute = [&](const QJsonValue &row) {
-        const auto target = row.toObject();
-        return target.value(QStringLiteral("extension")) == extension && target.value(QStringLiteral("connection")) == connection;
+    const QPointer<RuntimeIpcV2> self(this);
+    const auto bound = [self, host, review] {
+        return self && self->m_core.m_extensions == host && playlistAccount(host, review->account.extension) == review->account;
     };
-    if (args.value(QStringLiteral("expected_queue_revision")).toInteger(-1) != static_cast<qint64>(revision)
-        || !std::ranges::any_of(destinations, matchesRoute)) {
-        return makeError(QStringLiteral("The queue or extension connection changed"), QStringLiteral("stale-precondition"));
-    }
-    const auto playlist = args.value(QStringLiteral("remote_playlist")).toString();
-    const auto remoteRevision = args.value(QStringLiteral("remote_revision")).toString();
-    const auto cursor = args.value(QStringLiteral("cursor")).toString();
-    const bool writing = action == QLatin1String("push");
-    if ((!writing && action != QLatin1String("list")) || (writing && (playlist.isEmpty() || remoteRevision.isEmpty()
-        || !args.value(QStringLiteral("confirmed")).toBool()))) {
-        return makeError(QStringLiteral("Choose and confirm an editable remote playlist"), QStringLiteral("invalid-request"));
-    }
-
+    const auto current = [bound, self, session, player, review, store](bool capture) {
+        if (!bound() || self->m_core.m_queueSession != session || self->m_core.m_player != player
+            || session->queueId() != review->queue || player->queueRevision() != review->revision
+            || session->playlistRevision() != review->playlistRevision) return false;
+        QVector<RemotePlaylist::Row> rows;
+        int skipped = 0;
+        const auto &account = review->account;
+        if (!review->preview.isEmpty()) {
+            const auto sameSource = [&](const QJsonObject &source) {
+                return source.value(u"complete"_s).toBool() && source.value(u"id"_s) == review->preview.value(u"id"_s)
+                    && source.value(u"extension"_s) == account.extension && source.value(u"account"_s) == account.connection.id
+                    && source.value(u"generation"_s).toInteger() == account.connection.generation
+                    && source.value(u"service"_s) == account.service && source.value(u"key"_s) == review->playlist;
+            };
+            auto projection = self->handleObservedDiff(review->preview);
+            if (projection.contains(u"error"_s) || projection.value(u"stale"_s).toBool() || !sameSource(projection))
+                return false;
+            if (review->mode == u"selected") {
+                const auto id = review->preview.value(u"id"_s).toString();
+                const auto basis = store.read(id);
+                if (basis.isEmpty() || projection.value(u"diff_token"_s) != review->preview.value(u"diff_token"_s))
+                    return false;
+                // A saved head can outlive a partial or differently bound read.
+                // Only the store has the current history pointer.
+                projection.remove(u"latest_observation"_s);
+                if (capture) {
+                    const auto latest = basis.value(u"latest_observation"_s).toString();
+                    if (latest.isEmpty()) return false;
+                    if (latest != basis.value(u"revision"_s)) {
+                        const auto observed = store.read(id, latest);
+                        if (!sameSource(observed) || observed.value(u"collection_kind"_s) != u"finite"_s) return false;
+                    }
+                    review->basis = basis;
+                    review->projection = projection;
+                }
+                return basis == review->basis && projection == review->projection;
+            }
+            for (const auto &value : projection.value(u"items"_s).toArray()) {
+                const auto row = value.toObject();
+                const auto listing = row.value(u"listing"_s).toObject();
+                const auto source = listing.isEmpty() ? row.value(u"source"_s).toObject() : listing;
+                if (source.value(u"service"_s) != account.service) {
+                    if (!row.value(u"occurrence_key"_s).toString().isEmpty()) return false;
+                    ++skipped;
+                    continue;
+                }
+                rows.append({source.value(u"key"_s).toString(), row.value(u"occurrence_key"_s).toString(),
+                             row.value(u"title"_s).toString(), {}});
+            }
+        } else {
+            const auto routing = self->m_core.m_extensions->serviceRouting();
+            const auto &queue = player->queue();
+            for (qsizetype i = 0; i < queue.size(); ++i) {
+                const auto &track = queue[i];
+                const bool generated = session->generatedOccurrenceIds().contains(track.queueOccurrenceId);
+                const bool temporary = session->ephemeralOccurrenceIds().contains(track.queueOccurrenceId)
+                    || (i > player->queueIndex() && i < player->playNextInsertIndex());
+                if (!track.hasServiceSource() || (generated ? !review->includeRecommendations : temporary)) {
+                    ++skipped;
+                    continue;
+                }
+                const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
+                const auto ref = MediaRef::fromUri(route.uri);
+                if (route.status != ServiceRouteResult::Status::Routed || !ref || ref->extensionId != account.extension
+                    || route.extensionId != account.extension || route.service != account.service
+                    || (!route.connectionId.isEmpty() && route.connectionId != account.connection.id)) {
+                    ++skipped;
+                    continue;
+                }
+                rows.append({ref->item, {}, track.title, {}});
+            }
+        }
+        if (capture) {
+            review->rows = rows;
+            review->skipped = skipped;
+        }
+        return rows == review->rows && skipped == review->skipped;
+    };
+    if (action != u"list" && !current(!commit)) return stale;
     auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
     if (!reply) {
         if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
-        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+        return makeError(u"Deferred IPC reply is unavailable."_s);
     }
     auto send = std::make_shared<IpcServer::Reply>(std::move(reply));
-    if (!writing) {
-        host->listExtensionPlaylists(extension, cursor, [send](Async::Result<ExtensionPlaylistList> result) {
-            if (!*send) return;
-            if (!result.ok() || !result.value) return (*send)(makeError(result.error.message, result.error.code));
-            QJsonArray playlists;
-            for (const auto &row : result.value->playlists) {
-                if (row.editable && !row.revision.isEmpty()) {
-                    playlists.append(QJsonObject{{QStringLiteral("id"), row.id}, {QStringLiteral("title"), row.title},
-                        {QStringLiteral("revision"), row.revision}, {QStringLiteral("track_count"), row.itemCount}});
-                }
-            }
-            (*send)({{QStringLiteral("playlists"), playlists}, {QStringLiteral("next_cursor"), result.value->nextCursor}});
-        }, connection);
-        return {};
-    }
-
-    QStringList items;
-    const auto routing = m_core.serviceRouting();
-    const auto &ephemeral = session->ephemeralOccurrenceIds();
-    const bool includeEphemeral = args.value(QStringLiteral("include_ephemeral")).toBool();
-    for (const auto &track : player->queue()) {
-        if (!track.hasServiceSource() || (!includeEphemeral && ephemeral.contains(track.queueOccurrenceId))) continue;
-        const auto route = routing->routeTrack(track, ServiceRoutingTable::TrackUse::ExtensionAction);
-        if (route.extensionId != extension || route.status != ServiceRouteResult::Status::Routed) continue;
-        if (!route.connectionId.isEmpty() && route.connectionId != connection) continue;
-        const auto ref = MediaRef::fromUri(route.uri);
-        if (ref) items.append(ref->item);
-    }
-    if (items.isEmpty()) {
-        (*send)(makeError(QStringLiteral("No tracks from this extension account to push"), QStringLiteral("empty-queue")));
-        return {};
-    }
-
-    struct RemoteRead {
-        QSet<QString> seenCursors, existingItems;
-    };
-    auto read = std::make_shared<RemoteRead>();
-    auto nextPage = std::make_shared<std::function<void(QString)>>();
-    const std::weak_ptr<std::function<void(QString)>> nextWeak = nextPage;
-    const auto current = [this, queueId, revision, extension, connection] {
-        return m_core.m_queueSession && m_core.m_player && m_core.m_extensions
-            && m_core.m_queueSession->queueId() == queueId && m_core.m_player->queueRevision() == revision
-            && (connection.isEmpty() || m_core.m_extensions->activeConnectionId(extension) == connection);
-    };
-    *nextPage = [host, read, send, nextWeak, current, items, extension, connection, playlist, remoteRevision](QString page) {
-        const auto next = nextWeak.lock();
-        if (!next || !*send) return;
-        if (!current() || read->seenCursors.contains(page) || read->seenCursors.size() >= 500) {
-            return (*send)(makeError(QStringLiteral("The queue, account, or remote page sequence changed"),
-                                     QStringLiteral("stale-precondition")));
-        }
-        read->seenCursors.insert(page);
-        host->readExtensionPlaylist(extension, playlist, page,
-            [host, read, send, next, current, items, extension, connection, playlist, remoteRevision]
-            (Async::Result<ExtensionPlaylistDetail> result) {
-                if (!*send) return;
+    m_remoteRequest = send;
+    const auto &account = review->account;
+    if (action == u"list") {
+        const auto cursor = args.value(u"cursor"_s).toString();
+        host->listExtensionPlaylists(account.extension, cursor, [send, bound, only, cursor, stale, review, self]
+            (Async::Result<ExtensionPlaylistList> result) {
+                if (!bound() || !self->m_core.m_player || self->m_core.m_player->queueRevision() != review->revision)
+                    return (*send)(stale);
                 if (!result.ok() || !result.value) return (*send)(makeError(result.error.message, result.error.code));
-                const auto &remote = *result.value;
-                if (!current() || !remote.editable || remote.playlistId != playlist || remote.revision != remoteRevision) {
-                    return (*send)(makeError(QStringLiteral("The remote playlist or queue changed"),
-                                             QStringLiteral("stale-precondition")));
+                if (!cursor.isEmpty() && result.value->nextCursor == cursor) return (*send)(stale);
+                (*send)({{u"playlists"_s, RemotePlaylist::editableTargets(*result.value, only)},
+                         {u"next_cursor"_s, result.value->nextCursor}});
+            }, account.connection.id);
+        return {};
+    }
+
+    readRemotePlaylist(host, account, review->playlist,
+        [self, host, review, current, bound, send, stale, commit, store](ExtensionPlaylistDetail full, Async::Error error) {
+            if (!current(false)) return (*send)(stale);
+            if (!error.isEmpty()) return (*send)(makeError(error.message, error.code));
+            if (!commit) {
+                review->plan = review->mode == u"selected"
+                    ? RemotePlaylist::planSelected(full, review->basis, review->projection,
+                                                   review->preview.value(u"hunk_ids"_s).toArray())
+                    : RemotePlaylist::plan(full, review->rows, review->mode);
+                if (!review->plan.error.isEmpty()) return (*send)(makeError(review->plan.error, u"unsafe-playlist-edit"_s));
+                if (!review->preview.isEmpty() && (review->mode == u"manual" || review->mode == u"readd")
+                    && review->rows.size() != review->plan.expected.size())
+                    return (*send)(makeError(u"Some upstream entries are outside the selection. Review the full membership before reordering."_s,
+                                             u"unsafe-playlist-edit"_s));
+                auto out = review->plan.preview(full);
+                if (!review->plan.ops.isEmpty()) {
+                    review->id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                    review->before = std::move(full);
+                    self->m_remoteReview = review;
                 }
-                for (const auto &item : remote.items) read->existingItems.insert(item.item);
-                if (!remote.nextCursor.isEmpty()) return (*next)(remote.nextCursor);
-                QVector<ExtensionPlaylistDiffOp> ops;
-                for (const auto &item : items) {
-                    if (read->existingItems.contains(item)) continue;
-                    read->existingItems.insert(item);
-                    ExtensionPlaylistDiffOp op;
-                    op.op = QStringLiteral("add");
-                    op.item = item;
-                    ops.push_back(std::move(op));
-                }
-                const auto added = ops.size();
-                if (ops.isEmpty()) return (*send)({{QStringLiteral("added"), 0}});
-                host->applyExtensionPlaylistDiff(extension, playlist, remoteRevision, ops,
-                    [send, added](Async::Result<ExtensionPlaylistApplyResult> applied) {
-                        if (!*send) return;
-                        if (!applied.ok() || !applied.value) return (*send)(makeError(applied.error.message, applied.error.code));
-                        (*send)({{QStringLiteral("added"), static_cast<qint64>(added)},
-                                 {QStringLiteral("revision"), applied.value->revision}});
-                    }, connection);
-            }, connection);
-    };
-    (*nextPage)({});
+                out.insert(u"review_id"_s, review->id);
+                out.insert(u"queue_revision"_s, static_cast<qint64>(review->revision));
+                out.insert(u"skipped"_s, review->skipped);
+                return (*send)(out);
+            }
+            if (!RemotePlaylist::sameSnapshot(review->before, full)) return (*send)(stale);
+            const auto &target = review->account;
+            // Pass only dates supplied by this read. The archive distinguishes
+            // new date evidence from dates retained on earlier occurrences.
+            const auto saved = store.preserveRemote(target.extension, target.connection.id, target.connection.generation,
+                                                    target.service, full);
+            const auto recoveryId = saved.value(u"id"_s).toString();
+            const auto recoveryRevision = saved.value(u"revision"_s).toString();
+            if (recoveryId.isEmpty() || recoveryRevision.isEmpty() || !saved.value(u"complete"_s).toBool()
+                || (review->mode == u"selected" && recoveryId != review->basis.value(u"id"_s).toString()))
+                return (*send)(makeError(u"Could not save a full recovery copy. No changes sent."_s, u"recovery-failed"_s));
+            if (review->mode == u"selected") review->basis.insert(u"latest_observation"_s, recoveryRevision);
+            if (!current(false) || host->activeConnectionId(target.extension) != target.connection.id) return (*send)(stale);
+            host->applyExtensionPlaylistDiff(target.extension, review->playlist, full.revision, review->plan.ops,
+                [host, review, bound, send, recoveryId, recoveryRevision](Async::Result<ExtensionPlaylistApplyResult> applied) {
+                    auto uncertain = makeError(u"Could not verify the remote edit. Check the playlist and local recovery copy before reviewing again."_s,
+                                               u"playlist_edit_uncertain"_s);
+                    uncertain.insert(u"recovery_id"_s, recoveryId);
+                    uncertain.insert(u"recovery_revision"_s, recoveryRevision);
+                    if (!bound()) return (*send)(uncertain);
+                    readRemotePlaylist(host, review->account, review->playlist,
+                        [review, bound, send, applied = std::move(applied), uncertain, recoveryId, recoveryRevision]
+                        (ExtensionPlaylistDetail after, Async::Error failure) {
+                            if (!bound() || !failure.isEmpty()) return (*send)(uncertain);
+                            const auto &plan = review->plan;
+                            if (!applied.ok() || !applied.value
+                                || !RemotePlaylist::verified(review->before, plan, *applied.value, after)) {
+                                if (applied.error.code == u"revision_conflict")
+                                    return (*send)(makeError(u"Playlist revision changed. Review again."_s, applied.error.code));
+                                auto outcome = uncertain;
+                                outcome.insert(u"revision"_s, after.revision);
+                                if (RemotePlaylist::matchesEffects(review->before, plan, after))
+                                    outcome.insert(u"error"_s, u"The service now shows the requested changes, but acknowledgement failed. Do not resend."_s);
+                                else if (RemotePlaylist::sameSnapshot(review->before, after))
+                                    outcome.insert(u"error"_s, u"The playlist still looks unchanged. Check the service before reviewing again."_s);
+                                else
+                                    outcome.insert(u"error"_s, u"The playlist changed, but differs from the plan. Check the service and local recovery copy."_s);
+                                return (*send)(outcome);
+                            }
+                            (*send)({{u"verified"_s, true}, {u"revision"_s, after.revision}, {u"ordering"_s, after.ordering},
+                                {u"remote_playlist"_s, review->playlist}, {u"remote_revision"_s, review->before.revision},
+                                {u"queue_revision"_s, static_cast<qint64>(review->revision)}, {u"review_id"_s, review->id},
+                                {u"extension"_s, review->account.extension}, {u"connection"_s, review->account.connection.id},
+                                {u"generation"_s, review->account.connection.generation}, {u"service"_s, review->account.service},
+                                {u"complete"_s, true}, {u"count"_s, after.items.size()},
+                                {u"added"_s, plan.added}, {u"moved"_s, plan.moved}, {u"readded"_s, plan.readded},
+                                {u"removed"_s, plan.removed}, {u"title"_s, after.title},
+                                {u"recovery_id"_s, recoveryId}, {u"recovery_revision"_s, recoveryRevision},
+                                {u"replan_required"_s, plan.switchOnly()},
+                                {u"summary"_s, plan.switchOnly() ? u"Verified Manual order. Review again to plan moves."_s
+                                    : u"Verified the updated playlist on the service."_s}});
+                        });
+                }, target.connection.id, review->plan.readded > 0);
+        });
     return {};
 }
 
@@ -7305,6 +7551,99 @@ QJsonObject RuntimeIpcV2::handleShufflePercent(const QJsonObject &args)
 // ============================================================================
 // 5. Playlists & Auto-saved Queue Snapshots
 // ============================================================================
+
+QJsonObject AppCore::catalogueObservation(const ExtensionCatalogue::Result &result)
+{
+    return catalogueResultToJson({}, 0, result);
+}
+
+void RuntimeIpcV2::observeCatalogueResult(const QJsonObject &result)
+{
+    if (result.value(QStringLiteral("item")).toObject().value(QStringLiteral("kind")) != QLatin1String("playlist"))
+        return;
+    QString error;
+    auto route = m_catalogueRoutes.find(QUuid::fromString(result.value(QStringLiteral("route_id")).toString()));
+    if (route == m_catalogueRoutes.end()) return;
+    const auto previous = route->detailQuery.cursor.isNull() ? QString{} : route->observedRevision;
+    const auto record = ObservedPlaylists(m_core.m_stores.profile()).observe(result, &error, previous);
+    route->observedRevision = record.value(QStringLiteral("revision")).toString();
+    if (record.isEmpty()) {
+        qWarning() << "Could not save playlist observation:" << error;
+        return;
+    }
+    notifyPlaylistsChanged();
+}
+
+QJsonObject RuntimeIpcV2::handleObservedPlaylists(const QJsonObject &args, const QString &actor)
+{
+    using namespace Qt::StringLiterals;
+    const ObservedPlaylists store(m_core.m_stores.profile());
+    const auto action = args.value(QStringLiteral("action")).toString();
+    const auto id = args.value(QStringLiteral("id")).toString();
+    const auto revision = args.value(QStringLiteral("revision")).toString();
+    QString error;
+    QJsonObject result;
+    if (action == QLatin1String("list")) {
+        result.insert(QStringLiteral("playlists"), store.list(&error));
+    } else if (action == QLatin1String("history") && !id.isEmpty()) {
+        result.insert(QStringLiteral("playlists"), store.history(id, &error));
+    } else if (action == QLatin1String("read")) {
+        if (!id.isEmpty()) result = store.read(id, revision, &error);
+        else if (revision.isEmpty()) {
+            result = store.lookup(args.value(QStringLiteral("service")).toString(),
+                                  args.value(QStringLiteral("account")).toString(),
+                                  args.value(QStringLiteral("key")).toString(), &error);
+        }
+    } else if (action == QLatin1String("recover") && !id.isEmpty() && !revision.isEmpty()) {
+        const auto selected = store.read(id, revision, &error);
+        if (!selected.isEmpty()) {
+            result = store.fork(args.value(QStringLiteral("title")).toString(),
+                                selected.value(QStringLiteral("items")).toArray(), &error);
+            if (!result.isEmpty()) notifyPlaylistsChanged();
+        }
+    } else if (action == QLatin1String("export") && !id.isEmpty()) {
+        const auto file = args["file"_L1].toString();
+        if (args.contains("file"_L1) && (file.isEmpty() || revision.isEmpty()))
+            return makeError(u"Choose a new .mzt file and a saved revision."_s);
+        result = store.exportMzt(id, revision, &error);
+        if (!file.isEmpty() && !result.isEmpty()) {
+            if (!ObservedExport::publish(result, file))
+                return makeError(u"Choose a new absolute .mzt path in an existing writable folder."_s);
+            result.remove("mzt_base64"_L1);
+            result.insert("written"_L1, true);
+        }
+    } else if (action == "play"_L1 && !id.isEmpty() && !revision.isEmpty()) {
+        const auto occurrence = args["occurrence_id"_L1].toString();
+        if (args.contains("occurrence_id"_L1) && occurrence.isEmpty()) return makeError(u"Invalid saved track."_s);
+        if (m_core.m_shutdownStarted || !m_core.m_extensions || !m_core.m_queueSession || !m_core.m_player)
+            return makeError(u"Playback is unavailable."_s);
+        const auto current = store.read(id, {}, &error);
+        if (current["revision"_L1] != revision)
+            return makeError(u"Saved playlist changed. Reload it and try again."_s, u"stale-precondition"_s);
+        const auto draft = handleObservedDiff({{"id"_L1, id}, {"action"_L1, "read"_L1}}, actor);
+        if (draft["stale"_L1].toBool(true) || draft["revision"_L1] != revision)
+            return makeError(u"Review the existing playlist draft before playing."_s, u"stale-precondition"_s);
+        const auto selection = ObservedPlayback::select(current, revision, occurrence, *m_core.serviceRouting(),
+            [this](const Track &track) {
+                return m_core.m_extensions->readyTrackSession(track, u"media.resolve"_s);
+            });
+        if (!selection)
+            return makeError(u"Track or account unavailable. Open the matching provider and refresh the playlist."_s,
+                             u"unplayable-playlist-item"_s);
+        auto receipt = m_core.submitQueueTracks(selection->tracks, AppCore::QueuePlacement::Replace,
+                                                true, selection->start, actor);
+        if (!receipt.contains("error"_L1)) {
+            m_core.m_queueSession->linkObserved(current, selection->occurrences, selection->rows, true);
+            receipt.insert("status"_L1, m_core.ipcStatus());
+        }
+        return receipt;
+    } else {
+        return makeError(QStringLiteral("Invalid observed playlist request"), QStringLiteral("invalid-request"));
+    }
+    if (!error.isEmpty()) return makeError(error, QStringLiteral("playlist-archive"));
+    if (result.isEmpty()) return makeError(QStringLiteral("Playlist revision unavailable"), QStringLiteral("not-found"));
+    return result;
+}
 
 QJsonObject RuntimeIpcV2::handlePlaylistsList()
 {
@@ -10975,6 +11314,22 @@ QJsonObject RuntimeIpcV2::closedCatalogueRouteError(const QUuid &routeId)
     return out;
 }
 
+void RuntimeIpcV2::CatalogueRouteState::supersede(bool detailOnly)
+{
+    for (qsizetype i = pending.size(); i-- > 0;) {
+        if (detailOnly && !pending.at(i).detail()) continue;
+        pending.takeAt(i).finish(makeError(QStringLiteral("Catalogue navigation changed"), QStringLiteral("stale_navigation")));
+    }
+    lastDetailResult.reset();
+    lastDetailSerial = 0;
+    if (!detailOnly) {
+        lastPageResult.reset();
+        lastPageSerial = 0;
+        initialConsumed = true;
+        cachedInitialUpdate.reset();
+    }
+}
+
 void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
 {
     auto it = m_catalogueRoutes.find(update.route);
@@ -10989,15 +11344,14 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
         }
         auto pending = std::exchange(it.value().pending, {});
         m_catalogueRoutes.erase(it);
+        failCatalogueArtworkForRoute(update.route);
         if (m_core.m_extensions != nullptr && m_core.m_extensions->hasCatalogueRoute(update.route)) {
             m_core.m_extensions->closeCatalogueRoute(update.route);
         }
         QJsonObject errObj = makeError(message, code);
         errObj.insert(QStringLiteral("route_closed"), true);
-        if (!pending.isEmpty()) {
-            for (auto &p : pending) {
-                if (p.reply) p.reply(errObj);
-            }
+        if (std::ranges::any_of(pending, [](const auto &p) { return !p.replies.isEmpty(); })) {
+            for (auto &p : pending) p.finish(errObj);
         } else if (update.route != m_openingCatalogueRoute) {
             if (m_closedCatalogueErrors.size() >= 32) m_closedCatalogueErrors.clear();
             Async::Error remembered;
@@ -11012,7 +11366,12 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
         return;
     }
 
-    if (!update.reply.ok() || !update.reply.value) {
+    auto &route = it.value();
+    const bool opening = route.opening && update.serial == route.initialSerial;
+    auto match = std::ranges::find(route.pending, update.serial, &CatalogueRouteState::PendingQuery::serial);
+    if (match == route.pending.end() && !opening) return;
+
+    if (!update.reply.ok()) {
         const QString msg = update.reply.error.message.isEmpty()
             ? QStringLiteral("Catalogue query failed")
             : update.reply.error.message;
@@ -11025,85 +11384,44 @@ void RuntimeIpcV2::onCatalogueUpdated(const ExtensionCatalogue::Update &update)
         }
     }
 
-    CatalogueRouteState &route = it.value();
-
-    bool isAppend = false;
-    for (const auto &p : route.pending) {
-        if (p.serial == update.serial) {
-            isAppend = p.isAppend;
-            break;
-        }
-    }
-
-    if (update.reply.ok() && update.reply.value) {
-        route.lastSession = update.reply.value->session;
-        if (std::holds_alternative<ExtensionCatalogue::Page>(update.reply.value->content)) {
-            route.lastPageSerial = update.serial;
-            route.lastDetailResult.reset();
-            route.lastDetailSerial = 0;
-            if (isAppend && route.lastPageResult) {
-                auto *existing = std::get_if<ExtensionCatalogue::Page>(&route.lastPageResult->content);
-                const auto *incoming = std::get_if<ExtensionCatalogue::Page>(&update.reply.value->content);
-                if (existing != nullptr && incoming != nullptr) {
-                    for (const auto &row : incoming->items) {
-                        if (existing->items.size() < 5000) existing->items.append(row);
-                    }
-                    existing->next = incoming->next;
-                    if (incoming->totalCount) existing->totalCount = incoming->totalCount;
-                    route.lastPageResult->session = update.reply.value->session;
-                } else {
-                    route.lastPageResult = *update.reply.value;
-                }
+    if (opening) route.opening = false;
+    if (match != route.pending.end()) {
+        auto request = route.pending.takeAt(match - route.pending.begin());
+        if (update.reply.ok()) {
+            const auto &result = update.accumulated ? *update.accumulated : *update.reply.value;
+            route.lastSession = result.session;
+            if (request.detail()) {
+                route.lastDetailSerial = update.serial;
+                route.lastDetailResult = result;
+                route.detailQuery = std::get<ExtensionCatalogue::Detail>(request.query);
+                if (std::get<ExtensionCatalogue::Item>(result.content).kind == ExtensionCatalogue::SubjectKind::Playlist)
+                    observeCatalogueResult(catalogueResultToJson(update.route, update.serial, result));
             } else {
-                route.lastPageResult = *update.reply.value;
-            }
-        } else {
-            route.lastDetailSerial = update.serial;
-            if (isAppend && route.lastDetailResult) {
-                for (const auto &child : update.reply.value->detailItems) {
-                    if (route.lastDetailResult->detailItems.size() < 5000) {
-                        route.lastDetailResult->detailItems.append(child);
-                    }
-                }
-                route.lastDetailResult->session = update.reply.value->session;
-                route.lastDetailResult->detailNext = update.reply.value->detailNext;
-                if (update.reply.value->detailDynamic) route.lastDetailResult->detailDynamic = true;
-                if (update.reply.value->detailTotalCount) {
-                    route.lastDetailResult->detailTotalCount = update.reply.value->detailTotalCount;
-                }
-            } else {
-                route.lastDetailResult = *update.reply.value;
+                route.lastPageSerial = update.serial;
+                route.lastPageResult = result;
+                route.pageQuery = request.query;
             }
         }
-        if (!route.queuedBeforeSession.isEmpty() && m_core.m_extensions != nullptr) {
-            auto queued = std::exchange(route.queuedBeforeSession, {});
-            for (auto &q : queued) {
-                if (!m_catalogueRoutes.contains(update.route)) break;
-                m_core.m_extensions->queryCatalogueRoute(update.route, q.serial, std::move(q.query), q.accountPin);
-            }
-            it = m_catalogueRoutes.find(update.route);
-            if (it == m_catalogueRoutes.end()) return;
+        if (opening && !route.initialConsumed) route.cachedInitialUpdate = update;
+        if (!request.replies.isEmpty()) {
+            request.finish(update.reply.ok()
+                ? serializeCatalogueResult(update.route, update.serial, *update.reply.value)
+                : makeError(update.reply.error.message.isEmpty() ? QStringLiteral("Catalogue query failed")
+                                                                  : update.reply.error.message, update.reply.error.code));
         }
     }
 
-    CatalogueRouteState &activeRoute = it.value();
-
-    for (qsizetype i = 0; i < activeRoute.pending.size(); ++i) {
-        if (activeRoute.pending.at(i).serial != update.serial) continue;
-        auto pending = activeRoute.pending.takeAt(i);
-        if (!pending.reply) return;
-        if (update.reply.ok() && update.reply.value) {
-            pending.reply(serializeCatalogueResult(update.route, update.serial, *update.reply.value));
-        } else {
-            pending.reply(makeError(
-                update.reply.error.message.isEmpty() ? QStringLiteral("Catalogue query failed") : update.reply.error.message,
-                update.reply.error.code));
-        }
-        return;
-    }
-
-    if (update.serial == activeRoute.initialSerial && !activeRoute.initialConsumed) {
-        activeRoute.cachedInitialUpdate = update;
+    // A nonfatal first-page error still leaves an admitted host session.
+    // Rediscover the route after each dispatch, which can fail synchronously.
+    if (!opening) return;
+    while ((it = m_catalogueRoutes.find(update.route)) != m_catalogueRoutes.end()) {
+        auto &pending = it->pending;
+        auto next = std::ranges::find(pending, true, &CatalogueRouteState::PendingQuery::queued);
+        if (next == pending.end()) break;
+        next->queued = false;
+        const auto query = next->query;
+        const auto pin = next->accountPin;
+        m_core.m_extensions->queryCatalogueRoute(update.route, next->serial, query, pin);
     }
 }
 
@@ -11124,6 +11442,7 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueOpen(const QJsonObject &args)
     state.destination = destination;
     state.nextSerial = 1;
     state.initialSerial = 1;
+    state.pending.push_back({1, ExtensionCatalogue::Browse{destination, {}}, {}, {}});
     m_catalogueRoutes.insert(routeId, std::move(state));
 
     m_openingCatalogueRoute = routeId;
@@ -11144,104 +11463,111 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueOpen(const QJsonObject &args)
             : QStringLiteral("extension_unavailable");
         return makeError(msg, code);
     }
-    return {
+    QJsonObject opened{
         {QStringLiteral("route_id"), routeId.toString(QUuid::WithoutBraces)},
         {QStringLiteral("serial"), 1},
         {QStringLiteral("extension_id"), extensionId},
         {QStringLiteral("destination"), destination},
     };
+    const auto active = m_core.m_extensions->activeConnectionId(extensionId);
+    if (!active.isEmpty()) {
+        for (const auto &extension : m_core.m_extensions->extensions()) {
+            if (extension.id != extensionId) continue;
+            for (const auto &account : extension.connections) {
+                if (account.retired || account.ref.id != active) continue;
+                opened.insert(QStringLiteral("connection_id"), active);
+                opened.insert(QStringLiteral("connection_generation"), account.ref.generation);
+                break;
+            }
+        }
+    }
+    return opened;
 }
 
 QJsonObject RuntimeIpcV2::handleExtensionCatalogueBrowse(const QJsonObject &args)
 {
-    if (m_core.m_extensions == nullptr) return makeError(QStringLiteral("Extensions host is unavailable"));
-    const QUuid routeId = QUuid::fromString(args.value(QStringLiteral("route_id")).toString());
-    auto it = m_catalogueRoutes.find(routeId);
-    if (routeId.isNull() || it == m_catalogueRoutes.end()) {
-        return closedCatalogueRouteError(routeId);
-    }
-    CatalogueRouteState &route = it.value();
-    const QString destination = args.contains(QStringLiteral("destination"))
-        ? args.value(QStringLiteral("destination")).toString().trimmed()
-        : route.destination;
-    const QString cursorStr = args.value(QStringLiteral("cursor")).toString().trimmed();
-    const QUuid cursor = cursorStr.isEmpty() ? QUuid{} : QUuid::fromString(cursorStr);
-    const QString accountPin = args.value(QStringLiteral("account_pin")).toString().trimmed();
-
-    if (cursor.isNull() && destination == route.destination && !route.initialConsumed) {
-        route.initialConsumed = true;
-        if (route.cachedInitialUpdate) {
-            const auto update = std::exchange(route.cachedInitialUpdate, std::nullopt);
-            if (update->reply.ok() && update->reply.value) {
-                return serializeCatalogueResult(update->route, update->serial, *update->reply.value);
-            }
-            return makeError(
-                update->reply.error.message.isEmpty() ? QStringLiteral("Catalogue browse failed") : update->reply.error.message,
-                update->reply.error.code);
-        }
-        auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
-        if (!reply) {
-            if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
-            return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
-        }
-        route.pending.push_back({route.initialSerial, /*isDetail=*/false, /*isAppend=*/false, std::move(reply)});
-        return {};
-    }
-
-    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
-    if (!reply) {
-        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
-        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
-    }
-    route.initialConsumed = true;
-    route.cachedInitialUpdate.reset();
-    const quint64 serial = ++route.nextSerial;
-    const bool isAppend = !cursor.isNull() && destination == QLatin1String("liked");
-    route.pending.push_back({serial, /*isDetail=*/false, isAppend, std::move(reply)});
-    if (destination != route.destination && cursor.isNull()) {
-        route.destination = destination;
-        route.lastSession.reset();
-        route.lastPageResult.reset();
-        route.lastPageSerial = 0;
-        route.lastDetailResult.reset();
-        route.lastDetailSerial = 0;
-        route.queuedBeforeSession.clear();
-        m_core.m_extensions->openCatalogueRoute(routeId, serial, route.extensionId, destination);
-    } else if (!route.lastSession) {
-        route.queuedBeforeSession.push_back({serial, ExtensionCatalogue::Browse{destination, cursor}, accountPin});
-    } else {
-        m_core.m_extensions->queryCatalogueRoute(routeId, serial, ExtensionCatalogue::Browse{destination, cursor}, accountPin);
-    }
-    return {};
+    return requestCataloguePage(args, ExtensionCatalogue::Browse{
+        args.value(QStringLiteral("destination")).toString().trimmed(), {}});
 }
 
 QJsonObject RuntimeIpcV2::handleExtensionCatalogueSearch(const QJsonObject &args)
 {
-    if (m_core.m_extensions == nullptr) return makeError(QStringLiteral("Extensions host is unavailable"));
-    const QUuid routeId = QUuid::fromString(args.value(QStringLiteral("route_id")).toString());
-    auto it = m_catalogueRoutes.find(routeId);
-    if (routeId.isNull() || it == m_catalogueRoutes.end()) {
-        return closedCatalogueRouteError(routeId);
-    }
-    const QString query = args.value(QStringLiteral("query")).toString();
-    const QString cursorStr = args.value(QStringLiteral("cursor")).toString().trimmed();
-    const QUuid cursor = cursorStr.isEmpty() ? QUuid{} : QUuid::fromString(cursorStr);
-    const QString accountPin = args.value(QStringLiteral("account_pin")).toString().trimmed();
+    return requestCataloguePage(args, ExtensionCatalogue::Search{args.value(QStringLiteral("query")).toString(), {}});
+}
 
-    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
-    if (!reply) {
-        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
-        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
+QJsonObject RuntimeIpcV2::requestCataloguePage(const QJsonObject &args, ExtensionCatalogue::Query query)
+{
+    using namespace Qt::StringLiterals;
+    using namespace ExtensionCatalogue;
+    if (!m_core.m_extensions) return makeError(u"Extensions host is unavailable"_s);
+    const auto routeId = QUuid::fromString(args.value("route_id"_L1).toString());
+    auto it = m_catalogueRoutes.find(routeId);
+    if (routeId.isNull() || it == m_catalogueRoutes.end()) return closedCatalogueRouteError(routeId);
+    auto &route = it.value();
+    if (!m_core.m_ipc || route.clientId != m_core.m_ipc->currentIpcClientId())
+        return makeError(u"Unknown catalogue route"_s, u"not-found"_s);
+    const auto supplied = args.value("cursor"_L1);
+    const auto cursor = QUuid::fromString(supplied.toString());
+    const auto stale = [] { return makeError(u"Catalogue continuation is stale"_s, u"stale_cursor"_s); };
+    if (!supplied.isUndefined() && !supplied.isNull()
+        && (!supplied.isString() || (!supplied.toString().isEmpty() && cursor.isNull()))) return stale();
+    auto *browse = std::get_if<Browse>(&query);
+    auto *detail = std::get_if<Detail>(&query);
+    if (browse && !args.contains("destination"_L1)) browse->destination = route.destination;
+    const auto pin = args.value("account_pin"_L1).toString().trimmed();
+    if (!pin.isEmpty()) {
+        const auto connection = m_core.serviceRouting()->connectionForAccountPin(route.extensionId, pin);
+        if (!connection || (route.lastSession && *connection != route.lastSession->connection.id))
+            return makeError(u"Catalogue account is unavailable"_s, u"needs_sign_in"_s);
     }
-    CatalogueRouteState &route = it.value();
-    route.initialConsumed = true;
-    route.cachedInitialUpdate.reset();
+    if (!cursor.isNull()) {
+        if (detail) {
+            if (!route.lastDetailResult || cursor != route.lastDetailResult->detailNext || detail->refresh)
+                return stale();
+            if (!args.contains("limit"_L1)) detail->limit = route.detailQuery.limit;
+            if (detail->ref != route.detailQuery.ref || detail->kind != route.detailQuery.kind
+                || detail->limit != route.detailQuery.limit) return stale();
+        } else {
+            if (!route.lastPageResult || cursor != std::get<Page>(route.lastPageResult->content).next) return stale();
+            auto original = route.pageQuery;
+            std::visit([](auto &input) { input.cursor = {}; }, original);
+            if (query != original) return stale();
+        }
+        std::visit([&](auto &input) { input.cursor = cursor; }, query);
+    }
+    const bool initial = browse && cursor.isNull() && browse->destination == route.destination && !route.initialConsumed;
+    if (initial && route.cachedInitialUpdate) {
+        route.initialConsumed = true;
+        const auto update = std::exchange(route.cachedInitialUpdate, std::nullopt);
+        return update->reply.ok() ? serializeCatalogueResult(routeId, update->serial, *update->reply.value)
+            : makeError(update->reply.error.message.isEmpty() ? u"Catalogue browse failed"_s : update->reply.error.message,
+                        update->reply.error.code);
+    }
+    auto reply = m_core.m_ipc->deferReply();
+    if (!reply) {
+        if (m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
+        return makeError(u"Deferred IPC reply is unavailable"_s);
+    }
+    if (initial) route.initialConsumed = true;
+    for (auto &pending : route.pending) {
+        if (pending.query == query && (initial || pending.accountPin == pin)) {
+            if (initial) pending.accountPin = pin;
+            pending.replies.push_back(std::move(reply));
+            return {};
+        }
+    }
+    const bool reopen = browse && browse->destination != route.destination;
+    if (cursor.isNull()) route.supersede(detail != nullptr);
     const quint64 serial = ++route.nextSerial;
-    route.pending.push_back({serial, /*isDetail=*/false, /*isAppend=*/false, std::move(reply)});
-    if (!route.lastSession) {
-        route.queuedBeforeSession.push_back({serial, ExtensionCatalogue::Search{query, cursor}, accountPin});
-    } else {
-        m_core.m_extensions->queryCatalogueRoute(routeId, serial, ExtensionCatalogue::Search{query, cursor}, accountPin);
+    route.pending.push_back({serial, query, pin, {std::move(reply)}, route.opening && !reopen});
+    if (reopen) {
+        route.opening = true;
+        route.initialSerial = serial;
+        route.destination = browse->destination;
+        route.lastSession.reset();
+        m_core.m_extensions->openCatalogueRoute(routeId, serial, route.extensionId, route.destination);
+    } else if (!route.opening) {
+        m_core.m_extensions->queryCatalogueRoute(routeId, serial, std::move(query), pin);
     }
     return {};
 }
@@ -11289,7 +11615,11 @@ QJsonObject RuntimeIpcV2::handleTrackEntityDetail(const QJsonObject &args)
     state.destination = destination;
     state.nextSerial = 1;
     state.initialConsumed = true;
-    state.pending.push_back({1, true, false, [this, routeId, destination, extension = session->extension,
+    const ExtensionCatalogue::Detail query{{
+        target.value(QStringLiteral("service")).toString(),
+        target.value(QStringLiteral("item")).toString(),
+        target.value(QStringLiteral("key")).toString()}, *kind};
+    state.pending.push_back({1, query, {}, {[this, routeId, destination, extension = session->extension,
                                              reply = std::move(reply)](QJsonObject result) {
         if (result.contains(QStringLiteral("error"))) {
             m_catalogueRoutes.remove(routeId);
@@ -11299,24 +11629,15 @@ QJsonObject RuntimeIpcV2::handleTrackEntityDetail(const QJsonObject &args)
             result.insert(QStringLiteral("destination"), destination);
         }
         reply(std::move(result));
-    }});
+    }}});
     m_catalogueRoutes.insert(routeId, std::move(state));
-    m_core.m_extensions->openCatalogueDetailRoute(routeId, 1, *session, destination, {{
-        target.value(QStringLiteral("service")).toString(),
-        target.value(QStringLiteral("item")).toString(),
-        target.value(QStringLiteral("key")).toString()}, *kind});
+    m_core.m_extensions->openCatalogueDetailRoute(routeId, 1, *session, destination, query);
     return {};
 }
 
 QJsonObject RuntimeIpcV2::handleExtensionCatalogueDetail(const QJsonObject &args)
 {
     if (args.contains(QStringLiteral("target"))) return handleTrackEntityDetail(args);
-    if (m_core.m_extensions == nullptr) return makeError(QStringLiteral("Extensions host is unavailable"));
-    const QUuid routeId = QUuid::fromString(args.value(QStringLiteral("route_id")).toString());
-    auto it = m_catalogueRoutes.find(routeId);
-    if (routeId.isNull() || it == m_catalogueRoutes.end()) {
-        return closedCatalogueRouteError(routeId);
-    }
     const QString service = args.value(QStringLiteral("service")).toString();
     const QString item = args.value(QStringLiteral("item")).toString();
     const QString key = args.value(QStringLiteral("key")).toString();
@@ -11325,27 +11646,9 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDetail(const QJsonObject &args
         return makeError(QStringLiteral("extension-catalogue-detail requires \"key\" and valid \"kind\""),
                          QStringLiteral("invalid-request"));
     }
-    const QString cursorStr = args.value(QStringLiteral("cursor")).toString().trimmed();
-    const QUuid cursor = cursorStr.isEmpty() ? QUuid{} : QUuid::fromString(cursorStr);
     const int limit = parseClampedInt(args, QStringLiteral("limit"), 50, 1, 200);
-    const QString accountPin = args.value(QStringLiteral("account_pin")).toString().trimmed();
-
-    auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
-    if (!reply) {
-        if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
-        return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
-    }
-    CatalogueRouteState &route = it.value();
-    const quint64 serial = ++route.nextSerial;
-    const bool isAppend = !cursor.isNull();
-    route.pending.push_back({serial, /*isDetail=*/true, isAppend, std::move(reply)});
-    ExtensionCatalogue::Detail detailQuery{{service, item, key}, *kind, cursor, limit};
-    if (!route.lastSession) {
-        route.queuedBeforeSession.push_back({serial, std::move(detailQuery), accountPin});
-    } else {
-        m_core.m_extensions->queryCatalogueRoute(routeId, serial, std::move(detailQuery), accountPin);
-    }
-    return {};
+    return requestCataloguePage(args, ExtensionCatalogue::Detail{
+        {service, item, key}, *kind, {}, limit, args.value(QStringLiteral("refresh")).toBool()});
 }
 
 QJsonObject RuntimeIpcV2::handleExtensionCatalogueClose(const QJsonObject &args)
@@ -11356,11 +11659,12 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueClose(const QJsonObject &args)
         return makeError(QStringLiteral("extension-catalogue-close requires \"route_id\""), QStringLiteral("invalid-request"));
     }
     const bool detailOnly = args.value(QStringLiteral("detail_only")).toBool(false);
+    if (auto it = m_catalogueRoutes.find(routeId); it != m_catalogueRoutes.end()) {
+        if (!m_core.m_ipc || it->clientId != m_core.m_ipc->currentIpcClientId())
+            return makeError(QStringLiteral("Unknown catalogue route"), QStringLiteral("not-found"));
+        it->supersede(detailOnly);
+    }
     if (detailOnly) {
-        if (auto it = m_catalogueRoutes.find(routeId); it != m_catalogueRoutes.end()) {
-            it->lastDetailResult.reset();
-            it->lastDetailSerial = 0;
-        }
         m_core.m_extensions->closeCatalogueDetail(routeId);
     } else {
         failCatalogueArtworkForRoute(routeId);
@@ -11382,6 +11686,8 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueAction(const QJsonObject &args
     if (routeId.isNull() || it == m_catalogueRoutes.end()) {
         return closedCatalogueRouteError(routeId);
     }
+    if (!m_core.m_ipc || it->clientId != m_core.m_ipc->currentIpcClientId())
+        return makeError(QStringLiteral("Unknown catalogue route"), QStringLiteral("not-found"));
     if (!it->lastSession) {
         return makeError(QStringLiteral("Catalogue route has no active session"), QStringLiteral("not-found"));
     }
@@ -11420,6 +11726,8 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDirectAction(const QJsonObject
     if (routeId.isNull() || it == m_catalogueRoutes.end()) {
         return closedCatalogueRouteError(routeId);
     }
+    if (!m_core.m_ipc || it->clientId != m_core.m_ipc->currentIpcClientId())
+        return makeError(QStringLiteral("Unknown catalogue route"), QStringLiteral("not-found"));
     if (!it->lastSession) {
         return makeError(QStringLiteral("Catalogue route has no active session"), QStringLiteral("not-found"));
     }
@@ -11464,9 +11772,11 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDirectAction(const QJsonObject
         if (sourceItems != nullptr) {
             for (const auto &v : args.value(QStringLiteral("rows")).toArray()) {
                 const int row = v.toInt(-1);
-                if (row >= 0 && row < sourceItems->size()) {
-                    sel.items.push_back(ExtensionCatalogue::DirectActionItem::fromItem(sourceItems->at(row), row));
+                if (row < 0 || row >= sourceItems->size()) {
+                    reply(makeError(QStringLiteral("Invalid catalogue row"), QStringLiteral("invalid-request")));
+                    return {};
                 }
+                sel.items.push_back(ExtensionCatalogue::DirectActionItem::fromItem(sourceItems->at(row), row));
             }
         }
     } else if (args.contains(QStringLiteral("items")) && args.value(QStringLiteral("items")).isArray()) {
@@ -11478,29 +11788,33 @@ QJsonObject RuntimeIpcV2::handleExtensionCatalogueDirectAction(const QJsonObject
                 obj.value(QStringLiteral("item")).toString(),
                 obj.value(QStringLiteral("key")).toString(),
             };
-            if (obj.contains(QStringLiteral("row"))) item.row = obj.value(QStringLiteral("row")).toInt();
+            if (obj.contains(QStringLiteral("row"))) item.row = obj.value(QStringLiteral("row")).toInt(-1);
             sel.items.push_back(std::move(item));
         }
     }
 
-    if (sel.action == QLatin1String("play_now") && args.value(QStringLiteral("with_continuation")).toBool(true) && cachedResult) {
-        if (detail && !cachedResult->detailNext.isNull()) {
-            if (const auto *rootItem = std::get_if<ExtensionCatalogue::Item>(&cachedResult->content)) {
-                sel.continuationDetailRef = rootItem->source.ref;
-                sel.continuationDetailKind = rootItem->kind;
-                sel.continuationNext = cachedResult->detailNext;
-                sel.continuationDynamic = cachedResult->detailDynamic;
-            }
-        } else if (!detail) {
-            if (const auto *page = std::get_if<ExtensionCatalogue::Page>(&cachedResult->content); page && !page->next.isNull()) {
+    if (cachedResult) {
+        sel.collectionKind = cachedResult->collectionKind;
+        sel.ordering = cachedResult->ordering;
+        sel.continuationDynamic = sel.collectionKind == QLatin1String("generated");
+        const bool follow = sel.action == QLatin1String("play_now")
+            && args.value(QStringLiteral("with_continuation")).toBool(true);
+        if (detail) {
+            sel.continuationDetailRef = it->detailQuery.ref;
+            sel.continuationDetailKind = it->detailQuery.kind;
+            sel.continuationLimit = it->detailQuery.limit;
+            if (follow) sel.continuationNext = cachedResult->detailNext;
+        } else {
+            if (const auto *search = std::get_if<ExtensionCatalogue::Search>(&it->pageQuery))
+                sel.continuationSearch = search->query.isNull() ? QStringLiteral("") : search->query;
+            else
                 sel.continuationDestination = it->destination;
-                sel.continuationNext = page->next;
-                sel.continuationDynamic = true;
-            }
+            if (follow) sel.continuationNext = std::get<ExtensionCatalogue::Page>(cachedResult->content).next;
         }
     }
 
-    m_core.submitDirectCatalogueAction(std::move(sel), std::move(reply));
+    const auto observation = detail && sel.serial == it->lastDetailSerial ? it->observedRevision : QString{};
+    m_core.submitDirectCatalogueAction(std::move(sel), std::move(reply), observation);
     return {};
 }
 
@@ -12141,7 +12455,8 @@ QJsonObject RuntimeIpcV2::handleExtensionRadioStart(const QJsonObject &args, con
             if (!current || m_core.m_player->queueRevision() != revision
                 || m_core.m_extensions->readyTrackSession(*current, QStringLiteral("radio")) != session)
                 return reply(makeError(QStringLiteral("Extension radio target changed"), QStringLiteral("stale_navigation")));
-            auto receipt = m_core.submitQueueTracks(result.value->tracks, AppCore::QueuePlacement::Replace, true, 0, actor);
+            auto receipt = m_core.startServiceRadioQueue(*session, *current, *result.value, actor);
+            if (receipt.contains(QStringLiteral("error"))) return reply(std::move(receipt));
             receipt.insert(QStringLiteral("started"), true);
             receipt.insert(QStringLiteral("title"), result.value->title);
             reply(std::move(receipt));

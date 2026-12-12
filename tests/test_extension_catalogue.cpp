@@ -858,6 +858,7 @@ private slots:
 
         // Reuse the frontend serial to show that the actual reply is also fenced.
         const auto cursor = page.page().next;
+        const auto offset = page.page().items.size();
         page.reply.reset();
         host.queryCatalogueRoute(page.route, page.serial, ExtensionCatalogue::Search{u"observations"_s, cursor});
         refused = host.prepareCatalogueObservation(initial);
@@ -865,7 +866,8 @@ private slots:
         QVERIFY(page.ready());
         refused = host.prepareCatalogueObservation(initial);
         QVERIFY(!refused && refused.error().code == ObservationError::StaleSelection);
-        const auto lastPage = page.select(0);
+        auto lastPage = page.select(0);
+        lastPage.row = offset;
         host.queryCatalogueRoute(page.route, page.next(), lastPage.expected);
         QVERIFY(page.ready());
         const auto openedDetail = page.select({});
@@ -1030,9 +1032,11 @@ private slots:
         QVERIFY(submit(std::move(*studioBatch), "selected-studio", starting->frontier));
 
         const auto cursor = page.page().next;
+        const auto offset = page.page().items.size();
         host.queryCatalogueRoute(page.route, page.next(), ExtensionCatalogue::Search{u"observations"_s, cursor});
         QVERIFY(page.ready());
-        const auto deluxeSelection = page.select(0);
+        auto deluxeSelection = page.select(0);
+        deluxeSelection.row = offset;
         const auto deluxe = host.prepareCatalogueObservation(deluxeSelection);
         QVERIFY(deluxe);
         for (qsizetype i = 2; i < keys.size(); ++i)
@@ -2846,6 +2850,99 @@ private slots:
         QCOMPARE(decoded->next, u"offset:50"_s);
         QVERIFY(decoded->detailTotalCount.has_value());
         QCOMPARE(*decoded->detailTotalCount, 166);
+    }
+
+    void cataloguePaginationEvidenceAndLimits()
+    {
+        const auto query = ExtensionCatalogue::Search{u"pages"_s, {}};
+        QJsonObject row{
+            {u"ref"_s, QJsonObject{{u"service"_s, u"example"_s}, {u"item"_s, u"recording"_s}, {u"key"_s, u"same"_s}}},
+            {u"subject_kind"_s, u"recording"_s}, {u"fields"_s, QJsonObject{{u"title"_s, u"Song"_s}}}
+        };
+        QJsonObject response{{u"items"_s, QJsonArray{row, row}}, {u"next"_s, u"a"_s}};
+        auto first = Wire::decode(response, query);
+        QVERIFY(first);
+        QCOMPARE(first->collectionKind, u"unknown"_s);
+        Wire::Pagination pages;
+        QVERIFY(pages.accept(*first).isEmpty());
+        QCOMPARE(pages.rows, 2);
+        QVERIFY(!pages.total);
+        response.insert(u"is_dynamic"_s, true);
+        response.insert(u"collection_kind"_s, u"finite"_s);
+        auto generated = Wire::decode(response, query);
+        QVERIFY(generated);
+        QCOMPARE(generated->collectionKind, u"generated"_s);
+        response.remove(u"is_dynamic"_s);
+        response.insert(u"next"_s, u"b"_s);
+        response.insert(u"ordering"_s, u"newest-first"_s);
+        response.insert(u"total_count"_s, 2);
+        row.insert(u"occurrence_key"_s, u"occ"_s);
+        row.insert(u"added_at_ms"_s, 1700000000123LL);
+        response.insert(u"items"_s, QJsonArray{row});
+        auto second = Wire::decode(response, query);
+        QVERIFY(second && pages.accept(*second).isEmpty());
+        QCOMPARE(pages.rows, 3);
+        QVERIFY(!pages.total);
+        const auto selected = DirectActionItem::fromItem(std::get<Page>(second->content).items.first(), 2);
+        QCOMPARE(selected.occurrenceKey, u"occ"_s);
+        QCOMPARE(selected.addedAtMs, std::optional<qint64>(1700000000123LL));
+        second->next = u"a"_s;
+        QCOMPARE(pages.accept(*second), u"stale_cursor"_s);
+        second->next = u"c"_s;
+        second->ordering = u"manual"_s;
+        QCOMPARE(pages.accept(*second), u"stale_cursor"_s);
+        second->ordering.clear();
+        QVERIFY(pages.accept(*second).isEmpty());
+        QCOMPARE(second->ordering, u"newest-first"_s);
+        QVERIFY(std::get<Page>(second->content).items.isEmpty());
+        QCOMPARE(pages.rows, 3);
+        pages.rows = Wire::Pagination::maxRows - 1;
+        first->next = u"overflow"_s;
+        QCOMPARE(pages.accept(*first), u"catalogue_limit"_s);
+        QCOMPARE(pages.rows, Wire::Pagination::maxRows - 1);
+        QVERIFY(!pages.cursors.contains(first->next));
+        for (auto bad : QJsonArray{0, -1, 3.5, u"today"_s}) {
+            row.insert(u"added_at_ms"_s, bad);
+            response.insert(u"items"_s, QJsonArray{row});
+            QVERIFY(!Wire::decode(response, query));
+        }
+    }
+
+    void catalogueAppendPreservesArtwork()
+    {
+        Fixture f;
+        QVERIFY(f.start(true));
+        QVERIFY(f.connectHelper(true, true));
+        auto &host = f.host();
+        RouteReplies route(host);
+        host.openCatalogueRoute(route.route, route.next(), id, u"library"_s);
+        QVERIFY(route.ready());
+        host.queryCatalogueRoute(route.route, route.next(), ExtensionCatalogue::Search{u"art-paged-cover"_s, {}});
+        QVERIFY(route.ready());
+        const auto first = route.page().items.first();
+        const auto cursor = route.page().next;
+        QVERIFY(first.artwork && !first.artwork->handle.isNull() && !cursor.isNull());
+        ActionSelection selection{route.route, route.serial, false, route.reply->value->session, 1, first.source.ref, 0};
+        QVERIFY(host.checkedCatalogueAction(selection));
+        host.queryCatalogueRoute(route.route, route.next(), ExtensionCatalogue::Search{u"art-paged-cover"_s, cursor});
+        QVERIFY(route.ready() && route.page().next.isNull());
+        QVERIFY(!host.checkedCatalogueAction(selection));
+        selection.serial = route.serial;
+        QVERIFY(host.checkedCatalogueAction(selection));
+        QCOMPARE(route.reply->value->presentation.components.size(), 1);
+        selection.index = route.reply->value->presentation.components.first().actionIndex;
+        QVERIFY(!host.checkedCatalogueAction(selection));
+        selection.subject = route.page().items.first().source.ref;
+        const auto appended = host.checkedCatalogueAction(selection);
+        QVERIFY(appended);
+        QCOMPARE(appended->component.actionRow, 1);
+        std::optional<ExtensionArtwork::RouteImage> image;
+        connect(&host, &ExtensionHost::catalogueArtworkUpdated, &route.receiver,
+            [&](ExtensionArtwork::RouteImage pixels) { if (pixels.token == 1) image = std::move(pixels); });
+        host.requestCatalogueArtwork({route.route, first.artwork->handle, route.serial, 1, false,
+                                      ExtensionArtwork::Size::Row, {}});
+        QTRY_VERIFY(image);
+        QCOMPARE(image->rgba.size(), 32 * 32 * 4);
     }
 
     void artistMultiShelfDetailWire()

@@ -80,6 +80,16 @@ public:
         awaitCallback([&] { return result->done; });
         return result;
     }
+    bool manage(const ExtensionReportGroup &group, ExtensionReportAction action,
+                ExtensionConnectionRef current = {}, qsizetype connections = 0)
+    {
+        auto result = std::make_shared<Completion>();
+        outbox->manageReports(group, current, connections, action, [result](bool ok, QString error) {
+            result->ok = ok; result->error = std::move(error); result->done = true;
+        });
+        awaitCallback([&] { return result->done; });
+        return result->ok;
+    }
     bool close()
     {
         if (!outbox) return true;
@@ -123,7 +133,72 @@ private slots:
     void sessionListenCorrelationIsIdempotentAndRejectsConflict();
     void migrateFingerprintPreservesConnectionIdAndBumpsGeneration();
     void newerStoreIsRefusedWithoutChangingItsJournalMode();
+    void reportDecisionsAreAtomicScopedAndDurable();
 };
+
+void ExtensionOutboxTest::reportDecisionsAreAtomicScopedAndDurable()
+{
+    QTemporaryDir dir;
+    const auto path = dir.filePath("outbox.sqlite");
+    const QString id = "example.a";
+    Box box(path);
+    QVERIFY(box.initialize()->ok);
+    const auto first = sessionEvent("first", 1);
+    QVERIFY(box.append(id, first)->ok);
+    QVERIFY(box.append("example.b", first)->ok);
+    auto bound = sessionEvent("bound", 1);
+    bound.insert("connection", "retired");
+    QVERIFY(box.append(id, bound)->ok);
+    const auto snapshot = box.backlogs()->values;
+    QCOMPARE(snapshot.size(), 2);
+    QCOMPARE(snapshot[0].groups.size(), 2);
+    const auto group = snapshot[0].groups[0];
+    QVERIFY(group.connection.isEmpty());
+    QVERIFY(!box.manage(snapshot[0].groups[1], ExtensionReportAction::ValidateRetry));
+    QVERIFY(box.manage(group, ExtensionReportAction::Hide));
+    QVERIFY(!box.manage(group, ExtensionReportAction::Discard));
+    QCOMPARE(box.pending(id)->events.size(), 2);
+    QVERIFY(box.close());
+    Box reopened(path);
+    QVERIFY(reopened.initialize()->ok);
+    const auto hidden = reopened.backlogs()->values[0].groups[0];
+    QCOMPARE(hidden.visible, 0);
+    QCOMPARE(hidden.oldestVisibleMs, 0);
+    auto second = sessionEvent("second", 1);
+    second.insert("at_ms", hidden.oldestMs + 1000);
+    QVERIFY(reopened.append(id, second)->ok);
+    QVERIFY(!reopened.manage(hidden, ExtensionReportAction::Discard));
+    const auto fresh = reopened.backlogs()->values[0].groups[0];
+    QCOMPARE(fresh.visible, 1);
+    QCOMPARE(fresh.oldestVisibleMs, hidden.oldestMs + 1000);
+    QCOMPARE(fresh.oldestMs, hidden.oldestMs);
+    QCOMPARE(fresh.count, 2);
+    {
+        Connection inspect(path);
+        QVERIFY(inspect.db.open());
+        QSqlQuery sql(inspect.db);
+        QVERIFY(sql.exec("INSERT INTO session_listens(extension_id,session,listen_id,created_ms) VALUES('example.a','first','listen',1)"));
+        QVERIFY(sql.exec("CREATE TRIGGER refuse_discard BEFORE UPDATE OF discarded_ms ON events WHEN OLD.session='second' "
+                         "BEGIN SELECT RAISE(ABORT,'test'); END"));
+        QVERIFY(!reopened.manage(fresh, ExtensionReportAction::Discard));
+        QCOMPARE(reopened.pending(id)->events.size(), 3);
+        QVERIFY(sql.exec("DROP TRIGGER refuse_discard"));
+        QVERIFY(reopened.manage(fresh, ExtensionReportAction::Discard));
+        QVERIFY(reopened.append(id, first)->ok);
+        QVERIFY(reopened.acknowledge(id, {group.lastSequence})->ok);
+        QVERIFY(sql.exec("SELECT COUNT(*),COUNT(acked_ms) FROM events WHERE discarded_ms IS NOT NULL") && sql.next());
+        QCOMPARE(sql.value(0).toInt(), 2);
+        QCOMPARE(sql.value(1).toInt(), 0);
+        QVERIFY(sql.exec("SELECT listen_id FROM session_listens") && sql.next());
+        QCOMPARE(sql.value(0).toString(), "listen");
+    }
+    QVERIFY(reopened.close());
+    Box finalBox(path);
+    QVERIFY(finalBox.initialize()->ok);
+    QCOMPARE(finalBox.pending(id)->events.size(), 1);
+    QCOMPARE(finalBox.pending(id)->events[0].connectionId, "retired");
+    QCOMPARE(finalBox.pending("example.b")->events.size(), 1);
+}
 
 // Claim: acknowledging A never acknowledges interleaved B events, and the
 // committed result survives reopen. Rejects an UPDATE scoped only by sequence.
@@ -401,7 +476,7 @@ void ExtensionOutboxTest::schemaOneMigrationPreservesBytesAndRollsBackOnRecovery
         QSqlQuery sql(inspect.db);
         QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version")) && sql.next());
         QCOMPARE(sql.value(0).toInt(), ExtensionOutbox::currentSchemaVersion);
-        QCOMPARE(ExtensionOutbox::currentSchemaVersion, 4);
+        QCOMPARE(ExtensionOutbox::currentSchemaVersion, 5);
         QVERIFY(sql.exec(QStringLiteral("SELECT payload,acked_ms FROM events WHERE seq=4")) && sql.next());
         QCOMPARE(sql.value(0).toByteArray(), finished);
         QCOMPARE(sql.value(1).toInt(), 333);
@@ -534,11 +609,13 @@ void ExtensionOutboxTest::faultyMigrationDroppingUnackedRowsFailsAndRollsBack()
         QVERIFY(sql.exec());
     }
 
-    {
+    for (const auto &fault : {QStringLiteral("DELETE FROM events WHERE seq=7"),
+                              QStringLiteral("UPDATE events SET discarded_ms=1 WHERE seq=7"),
+                              QStringLiteral("UPDATE events SET hidden_ms=1 WHERE seq=7")}) {
         Box faulty(path);
-        faulty.outbox->setMigrationTestHook([](QSqlDatabase &db) {
+        faulty.outbox->setMigrationTestHook([fault](QSqlDatabase &db) {
             QSqlQuery drop(db);
-            return drop.exec(QStringLiteral("DELETE FROM events WHERE seq=7"));
+            return drop.exec(fault);
         });
         const auto init = faulty.initialize();
         QVERIFY(init->done && !init->ok);
@@ -679,7 +756,7 @@ void ExtensionOutboxTest::newerStoreIsRefusedWithoutChangingItsJournalMode()
         Connection newer(path);
         QVERIFY(newer.db.open());
         QSqlQuery sql(newer.db);
-        QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version=5")));
+        QVERIFY(sql.exec(QStringLiteral("PRAGMA user_version=6")));
         QVERIFY(sql.exec(QStringLiteral("CREATE TABLE sentinel (value BLOB)")));
         QVERIFY(sql.exec(QStringLiteral("INSERT INTO sentinel VALUES (X'000102')")));
     }

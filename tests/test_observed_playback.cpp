@@ -1,0 +1,132 @@
+#include "db/Database.h"
+#include "db/PlaylistDatabase.h"
+#include "db/SettingsStore.h"
+#include "playback/PlaybackBackend.h"
+#include "player/PlayerCore.h"
+#include "runtime/ObservedExport.h"
+#include "runtime/ObservedPlayback.h"
+#include "runtime/ObservedPlaylists.h"
+#include "runtime/QueueSession.h"
+
+#include <QCoreApplication>
+#include <QTemporaryDir>
+
+namespace {
+using Object = QJsonObject;
+using Array = QJsonArray;
+
+class SilentBackend final : public PlaybackBackend {
+public:
+    State state() const override { return State::Stopped; }
+    bool hasSource() const override { return false; }
+    qint64 position() const override { return 0; }
+    qint64 duration() const override { return 0; }
+    void setProfile(const PlaybackProfile &) override {}
+    void prepareNext(const QUrl &) override {}
+    void play(const QUrl &) override {}
+    void loadPaused(const QUrl &) override {}
+    void pause() override {}
+    void resume() override {}
+    void stop() override {}
+    void seek(qint64) override {}
+    void setVolume(double) override {}
+};
+}
+
+int main(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+#define CHECK(...) do { if (!(__VA_ARGS__)) { qCritical("Line %d: %s", __LINE__, #__VA_ARGS__); return 1; } } while (false)
+    QTemporaryDir dir;
+    CHECK(dir.isValid());
+    AppPaths::Profile profile;
+    profile.data = dir.filePath("data");
+    ObservedPlaylists store(profile);
+    Object track{{"kind", "recording"}, {"title", "Song"}, {"playable", "playable"},
+                 {"source", Object{{"service", "music"}, {"item", "recording"}, {"key", "subject"}}},
+                 {"listing", Object{{"service", "music"}, {"item", "video"}, {"key", "delivery"}}},
+                 {"source_extension", "forged"}, {"source_account", "forged"}, {"source_generation", 99},
+                 {"path", "/unverified"}, {"action", "stale"}};
+    auto missing = track;
+    missing.insert("playable", "unplayable");
+    Object detail{{"kind", "item"}, {"collection_kind", "finite"}, {"ordering", "manual"},
+                  {"session", Object{{"extension_id", "provider"}, {"connection_id", "connection"}, {"connection_generation", 2}}},
+                  {"item", Object{{"kind", "playlist"}, {"title", "Mix"},
+                                  {"source", Object{{"service", "music"}, {"item", "playlist"}, {"key", "PL"}}}}},
+                  {"items", Array{track, missing, track}}, {"total_count", 3}, {"has_more", false}};
+    const auto saved = store.observe(detail);
+    const auto rows = saved["items"].toArray();
+    CHECK(rows.size() == 3 && !rows[0].toObject().contains("path") && !rows[0].toObject().contains("action"));
+    const auto edited = store.commit(saved["id"].toString(), saved["revision"].toString(), {rows[2], rows[1], rows[0]});
+    const auto copy = store.fork("Restored", edited["items"].toArray());
+    CHECK(copy["independent"].toBool() && copy["account"].toString().isEmpty());
+    ExtensionRouteEntry provider;
+    provider.id = "provider";
+    provider.valid = provider.enabled = provider.usesConnections = provider.grantedMediaResolve = true;
+    provider.services = {"music"};
+    provider.activeConnectionId = "connection";
+    provider.activeAccountId = "account";
+    provider.accountPinsByConnection.insert("connection", "account");
+    auto routing = ServiceRoutingTable::build({provider});
+    std::optional<ExtensionCatalogue::Session> live = ExtensionCatalogue::Session{"provider", "fingerprint", 4, {"connection", 2}};
+    auto ready = [&](const Track &) { return live; };
+    const auto play = [&](const Object &record, QString occurrence = {}) {
+        return ObservedPlayback::select(record, record["revision"].toString(), occurrence, *routing, ready);
+    };
+    CHECK(play(saved) && play(edited));
+    CHECK(!ObservedPlayback::select(edited, saved["revision"].toString(), {}, *routing, ready));
+    const auto items = copy["items"].toArray();
+    const auto id = [&](int i) { return items[i].toObject()["occurrence_id"].toString(); };
+    CHECK(!play(copy, id(1)) && !play(copy, "missing"));
+    const auto selected = play(copy, id(2));
+    CHECK(selected && selected->tracks.size() == 2 && selected->start == 1);
+    CHECK(selected->rows == QVector<qsizetype>{0, 2} && selected->occurrences == QStringList{id(0), id(2)});
+    CHECK(selected->tracks[0].path == MediaRef{"provider", "delivery"}.toUri());
+    CHECK(selected->tracks[0].extensionConnectionId == "connection");
+    live->connection.generation = 3;
+    CHECK(!play(copy));
+    live->connection = {"other", 2};
+    CHECK(!play(edited));
+    live.reset();
+    CHECK(!play(copy));
+    live = ExtensionCatalogue::Session{"provider", "fingerprint", 5, {"connection", 2}};
+    provider.accountPinsByConnection.clear();
+    routing = ServiceRoutingTable::build({provider});
+    CHECK(!play(copy));
+    auto detached = items.at(0).toObject();
+    detached.remove("source_generation");
+    provider.accountPinsByConnection.insert("connection", "account");
+    routing = ServiceRoutingTable::build({provider});
+    CHECK(!play(store.fork("Detached", {detached})));
+    CHECK(!play(store.fork("File", {Object{{"kind", "track"}, {"path", "/unverified"}, {"title", "File"}}})));
+
+    Database db("savedplay-lib");
+    PlaylistDatabase playlists("savedplay-pl");
+    SettingsStore state(dir.filePath("state.sqlite"));
+    PlayerCore player(new SilentBackend());
+    QueueSession session(player, db, playlists, state, nullptr);
+    CHECK(session.loadQueueState());
+    player.resetQueue(selected->tracks, selected->start);
+    session.linkObserved(copy, selected->occurrences, {2, 0}, true);
+    CHECK(!session.hasObservedLink());
+    session.linkObserved(copy, selected->occurrences, selected->rows, true);
+    CHECK(session.observedId() == copy["id"].toString());
+    player.removeRows({0});
+    const auto diff = session.observedDiff(store, {});
+    CHECK(diff["items"].toArray() == Array{items[1], items[2]});
+    CHECK(diff["hunks"].toArray().size() == 1 && diff["hunks"].toArray()[0].toObject()["occurrence_id"] == id(0));
+
+    const auto exported = store.exportMzt(copy["id"].toString(), copy["revision"].toString());
+    const auto path = dir.filePath("saved.mzt");
+    CHECK(!ObservedExport::publish(exported, "relative.mzt"));
+    CHECK(!ObservedExport::publish(exported, dir.filePath("saved.txt")));
+    CHECK(!ObservedExport::publish({{"mzt_base64", "YWJj"}}, path) && !QFile::exists(path));
+    CHECK(ObservedExport::publish(exported, path));
+    CHECK(!ObservedExport::publish(exported, path));
+    CHECK(QFile::link(path, dir.filePath("link.mzt")) && !ObservedExport::publish(exported, dir.filePath("link.mzt")));
+    QFile file(path);
+    CHECK(file.open(QIODevice::ReadOnly));
+    CHECK(file.readAll() == QByteArray::fromBase64(exported["mzt_base64"].toString().toLatin1()));
+    CHECK(!(file.permissions() & (QFile::ReadGroup | QFile::ReadOther)));
+    qInfo("Observed playback and export checks passed");
+}

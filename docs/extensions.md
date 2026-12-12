@@ -228,9 +228,11 @@ to inspect that helper’s connection and work status, or to explicitly
 choose **Connect** or **Sign in…** when available. Retired accounts keep
 their own pending and unknown counts.
 
-Type a query and press **Enter** to search. **Next page** uses the current
-result’s continuation once, and **Browse** returns to the destination’s
-first page. Select a result and press **Enter** to see its exact details.
+Type a query and press **Enter** to search. Scroll toward the end of
+a list to fetch more results, including when the first page fits in the
+window. Opening the view, restoring its position and resizing it do not
+request another page. A failed request leaves the loaded rows available.
+Use **Retry** to resume. **Browse** returns to the first page. Select a result and press **Enter** to see its exact details.
 **Back**, **Esc** or **Alt+Left** returns from details to the result and
 then from the catalogue to the preceding Muzaiten view. On restart, Muzaiten
 restores the local view and leaves the catalogue closed until you open it.
@@ -294,6 +296,15 @@ availability.
 
 ## Media and reporting
 
+An undelivered report is a playback event awaiting acknowledgement from
+the extension. Acknowledgement confirms receipt by the helper. A provider's
+own delivery status and the listening history scrobbler backlog are separate.
+Open the warning to review the affected connection. A retired connection or
+an ambiguous historical event cannot be sent to a different account.
+Hiding the warning retains the reports. Retry is available for eligible
+reports. Confirming discard retires the selected events without recording
+a successful delivery or deleting local listening history.
+
 Actions can display a message or add items to the playback queue. An item has
 a stable extension identity and an opaque media identity. The queue stores
 those identities, not a signed streaming URL. The extension resolves an item
@@ -350,9 +361,9 @@ and `muzaiten status` show **Quality unverified**. Under Strict, Muzaiten
 refuses that stream and releases its lease, even if the helper reports
 properties matching the request.
 
-Muzaiten commits a start to `state/extensions.sqlite` (schema 3) before opening
-reportable playback. Reports remain eligible for redelivery until the helper
-acknowledges receipt in the active account binding. Local outbox storage
+Muzaiten commits a start to `state/extensions.sqlite` (schema 5) before opening
+reportable playback. Pending reports await acknowledgement by the bound helper
+or explicit discard. A hidden report remains pending. Local outbox storage
 failures block admission of new reportable extension playback until storage
 recovers, whereas upstream outages or helper crashes never stop active audio.
 Disabling an extension ends its active playback, saves final session facts

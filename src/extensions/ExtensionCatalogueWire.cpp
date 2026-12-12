@@ -127,6 +127,15 @@ public:
         if (!scope.isUndefined() && !scope.isNull()
             && (!scope.isString() || !bounded(scope.toString(), tokenBytes))) return false;
         item.source.reportedScope = reportedScope(scope);
+        const auto occurrence = obj.value("occurrence_key"_L1);
+        if (!occurrence.isUndefined() && !occurrence.isNull()
+            && (!text(occurrence, item.occurrenceKey, keyBytes) || item.occurrenceKey.isEmpty())) return false;
+        const auto date = obj.value("added_at_ms"_L1);
+        if (!date.isUndefined() && !date.isNull()) {
+            const auto ms = date.toInteger(-1);
+            if (ms <= 0 || ms > extensionSafeInteger) return false;
+            item.addedAtMs = ms;
+        }
         return metadata(obj.value("fields"_L1), *kind, item.source.reportedScope, item.fields)
             && fact(obj, "supplier"_L1, item.supplier, [this](auto v, auto &out) { return text(v, out) && !out.isEmpty(); })
             && optional(obj, "listing"_L1, item.listing, [this, k = kind->kind, s = item.source.reportedScope](auto v, auto &out) {
@@ -646,6 +655,7 @@ std::optional<Request> encode(const Query &query, const ExtensionConnectionRef &
             if (!validRef(input.ref) || !compatible(input.ref, input.kind)) return {};
             params.insert("ref"_L1, QJsonObject{{u"service"_s, input.ref.service}, {u"item"_s, input.ref.item}, {u"key"_s, input.ref.key}});
             if (input.limit > 0) params.insert("limit"_L1, std::clamp(input.limit, 1, 200));
+            if (input.refresh && input.cursor.isNull()) params.insert("refresh"_L1, true);
             return Request{u"catalogue.detail"_s, std::move(params)};
         } else if constexpr (std::is_same_v<T, Browse>) {
             if (input.destination.isEmpty() || !safeText(input.destination, keyBytes)) return {};
@@ -665,6 +675,20 @@ std::optional<Decoded> decode(const QJsonObject &response, const Query &query)
         if (it.key() != "presentation"_L1 && !shallow(it.value(), maxDepth - 1)) return {};
     Reader reader;
     Decoded result;
+    const auto kind = response.value("collection_kind"_L1);
+    if (!kind.isUndefined() && !kind.isNull()) {
+        result.collectionKind = kind.toString();
+        if (result.collectionKind != "finite"_L1 && result.collectionKind != "generated"_L1
+            && result.collectionKind != "unknown"_L1) return {};
+    }
+    const auto dynamic = response.value("is_dynamic"_L1);
+    if (!dynamic.isUndefined() && !dynamic.isNull() && !dynamic.isBool()) return {};
+    if (dynamic.toBool()) result.collectionKind = u"generated"_s;
+    const auto ordering = response.value("ordering"_L1);
+    if (!ordering.isUndefined() && !ordering.isNull()) {
+        result.ordering = ordering.toString();
+        if (!safeText(result.ordering, tokenBytes) || !itemPattern.match(result.ordering).hasMatch()) return {};
+    }
     if (const auto *detail = std::get_if<Detail>(&query)) {
         auto &item = result.content.emplace<Item>();
         if (!reader.readItem(response.value("item"_L1), item)
@@ -678,10 +702,7 @@ std::optional<Decoded> decode(const QJsonObject &response, const Query &query)
             if (!total.isDouble() || count < 0 || count > 1000000) return {};
             result.detailTotalCount = static_cast<int>(count);
         }
-        if (const auto dyn = response.value("is_dynamic"_L1); !dyn.isUndefined() && !dyn.isNull()) {
-            if (!dyn.isBool()) return {};
-            result.detailDynamic = dyn.toBool();
-        }
+        result.detailDynamic = result.collectionKind == "generated"_L1;
     } else {
         auto &page = result.content.emplace<Page>();
         if (response.contains("item"_L1) || !reader.items(response.value("items"_L1), page.items)
@@ -694,7 +715,8 @@ std::optional<Decoded> decode(const QJsonObject &response, const Query &query)
             }
         }
     }
-    result.retainedBytes = reader.bytes();
+    result.retainedBytes = reader.bytes() + 2 * (result.ordering.size() + result.collectionKind.size());
+    if (result.retainedBytes > resultBytes) return {};
     const auto presentation = response.value("presentation"_L1);
     if (!presentation.isUndefined()) {
         const auto document = presentation.toObject();
@@ -712,6 +734,52 @@ std::optional<Decoded> decode(const QJsonObject &response, const Query &query)
         }
     }
     return result;
+}
+
+QString Pagination::accept(Decoded &page)
+{
+    if (!page.next.isEmpty() && cursors.contains(page.next)) return u"stale_cursor"_s;
+    if (!page.next.isEmpty() && cursors.size() >= maxRows) return u"catalogue_limit"_s;
+    if (!page.ordering.isEmpty() && !ordering.isEmpty() && ordering != page.ordering)
+        return u"stale_cursor"_s;
+    if (collectionKind != "unknown"_L1 && page.collectionKind != "unknown"_L1
+        && collectionKind != page.collectionKind) return u"stale_cursor"_s;
+
+    auto *listing = std::get_if<Page>(&page.content);
+    auto &items = listing ? listing->items : page.detailItems;
+    auto &count = listing ? listing->totalCount : page.detailTotalCount;
+    QHash<QString, Reference> additions;
+    QVector<qsizetype> overlaps;
+    for (qsizetype i = 0; i < items.size(); ++i) {
+        const auto &item = items.at(i);
+        const auto &key = item.occurrenceKey;
+        if (key.isEmpty()) continue;
+        const auto &scope = occurrences.contains(key) ? occurrences : additions;
+        if (const auto previous = scope.constFind(key); previous != scope.cend()) {
+            if (*previous != item.source.ref) return u"invalid_catalogue_reply"_s;
+            overlaps.append(i);
+        } else {
+            additions.insert(key, item.source.ref);
+        }
+    }
+    if (rows + items.size() - overlaps.size() > maxRows) return u"catalogue_limit"_s;
+    if (!overlaps.isEmpty()) {
+        // A presentation indexes the original wire rows. Never retarget its actions.
+        while (!overlaps.isEmpty()) items.removeAt(overlaps.takeLast());
+        page.presentation = {Presentation::Mode::Fallback, {}};
+    }
+    rows += items.size();
+    occurrences.insert(additions);
+    if (!page.next.isEmpty()) cursors.insert(page.next);
+    if (count) total = count;
+    if (total && *total < rows) total.reset();
+    count = total;
+    if (page.collectionKind != "unknown"_L1) collectionKind = page.collectionKind;
+    if (!page.ordering.isEmpty()) ordering = page.ordering;
+    page.collectionKind = collectionKind;
+    page.ordering = ordering;
+    page.detailDynamic = !listing && collectionKind == "generated"_L1;
+    return {};
 }
 }
 

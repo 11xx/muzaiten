@@ -282,12 +282,14 @@ public:
         bool activeHoldStarted = false;
         QDeadlineTimer activeUntil;
         bool enabled = false, fetching = false, ackWriting = false, blocked = false;
-        bool backlogNotice = false;
+        bool backlogNotice = false, managingReports = false, reportWakeAttempted = false;
+        QVector<ExtensionReportGroup> reports;
+        QUuid reportScope = QUuid::createUuid();
         qint64 retryAt = 0, idleSince = 0, lastSent = 0, lastAck = 0, ackWanted = 0;
         int pendingWrites = 0, workWrites = 0;
         quint64 generation = 0, deliveryEpoch = 0;
         QVector<qint64> crashes;
-        QSet<qint64> delivered;
+        QHash<qint64, QString> delivered;
         QSet<qint64> acknowledgedDelivered;
         QSet<qint64> retiredDelivery;
         struct PendingScopedRequest {
@@ -364,14 +366,14 @@ public:
         QString wireCursor;
         std::optional<CataloguePending> pending;
         QVector<ExtensionCatalogue::Artwork> artwork;
+        ExtensionCatalogue::Wire::Pagination pagination;
+        std::optional<ExtensionCatalogue::SubjectKind> detailKind;
     };
     struct CatalogueRoute {
         std::optional<ExtensionCatalogue::Detail> initialDetail;
-        struct Checked {
+        struct Checked : ExtensionCatalogue::Result {
             Async::RequestId request;
-            std::variant<ExtensionCatalogue::Page, ExtensionCatalogue::Item> content;
-            ExtensionCatalogue::Presentation presentation;
-            QVector<ExtensionCatalogue::Item> detailItems;
+            int actionCount = 0;
         };
         QObject pageOwner, detailOwner;
         QTimer deadline;
@@ -381,7 +383,7 @@ public:
         std::optional<quint64> processGeneration;
         quint64 openingSerial = 0;
         quint64 pageSerial = 0, detailSerial = 0;
-        quint64 pendingPageSerial = 0, pendingDetailSerial = 0;
+        Async::RequestId pendingPage = 0, pendingDetail = 0;
         std::optional<Checked> page, detail;
     };
     struct PlaybackArtwork {
@@ -1410,9 +1412,8 @@ public:
                         syncMaintenanceTimer();
                     }
                     if (!shuttingDown) refresh();
-                    if (current && current->enabled
-                        && current->manifest.status.granted.contains(u"playback.report"_s)
-                        && (shutdownDraining || (!shuttingDown && start(*current)))) deliver(id);
+                    // Only the committed, classified backlog may wake a sleeping helper.
+                    if (current && (shutdownDraining || !shuttingDown)) deliver(id);
                 } else if (!prospective) {
                     storageFailure(appendError);
                 }
@@ -1609,7 +1610,7 @@ public:
     static void resetDelivery(Entry &entry)
     {
         ++entry.deliveryEpoch;
-        entry.retiredDelivery.unite(entry.delivered);
+        for (auto seq : entry.delivered.keys()) entry.retiredDelivery.insert(seq);
         entry.retiredDelivery.unite(entry.acknowledgedDelivered);
         while (entry.retiredDelivery.size() > 512)
             entry.retiredDelivery.erase(std::min_element(entry.retiredDelivery.begin(), entry.retiredDelivery.end()));
@@ -1617,6 +1618,20 @@ public:
         entry.acknowledgedDelivered.clear();
         entry.lastSent = entry.lastAck = entry.ackWanted = 0;
         entry.fetching = entry.ackWriting = false;
+    }
+    static void retireReportGroup(Entry &entry, const ExtensionReportGroup &group, bool retry)
+    {
+        // Keep the other destination's outstanding receipts in the cumulative
+        // acknowledgement window. A retry revisits only the selected sequences.
+        for (auto it = entry.delivered.begin(); it != entry.delivered.end();) {
+            if (it.value() == group.connection && it.key() <= group.lastSequence) {
+                entry.retiredDelivery.insert(it.key());
+                if (retry) entry.lastSent = std::min(entry.lastSent, it.key() - 1);
+                it = entry.delivered.erase(it);
+            } else ++it;
+        }
+        while (entry.retiredDelivery.size() > 512)
+            entry.retiredDelivery.erase(std::min_element(entry.retiredDelivery.begin(), entry.retiredDelivery.end()));
     }
     void clearBinding(Entry &entry, const QString &leaseReason = QStringLiteral("connection_replaced"))
     {
@@ -2079,6 +2094,7 @@ public:
                     if (!updated->errorConnection.isEmpty() && updated->errorConnection != row->status.ref.id)
                         updated->accountErrors.clear();
                     updated->binding = row->status.ref;
+                    updated->reportWakeAttempted = false;
                     refreshServiceRouting(true);
                     mediaResolver.notifySourceReadinessChanged(id, row->status.ref.id, true, {}, {});
                     reply(row->status.ref.toJson(), {});
@@ -2341,12 +2357,18 @@ public:
             for (auto &[id, entry] : entries) {
                 entry.manifest.status.outboxBacklog = 0;
                 entry.manifest.status.oldestUnackedMs = 0;
+                entry.reports.clear();
             }
             for (const auto &value : values) {
                 if (!find(value.extension)) emit q->notice(QStringLiteral("Reports are retained for an uninstalled extension"), 12000);
                 auto &entry = getOrRecordMissing(value.extension);
                 entry.manifest.status.outboxBacklog = value.count;
                 entry.manifest.status.oldestUnackedMs = value.oldestMs;
+                entry.reports = value.groups;
+            }
+            for (auto &[id, entry] : entries) {
+                if (std::ranges::none_of(entry.reports, &ExtensionReportGroup::visible))
+                    entry.backlogNotice = false;
             }
             const bool firstLoad = !std::exchange(backlogsLoaded, true);
             if (firstLoad) resumeReleaseApprovals();
@@ -2820,7 +2842,10 @@ public:
         const bool stale = code == u"stale_navigation"_s || code == u"stale_connection"_s || code == u"stale_cursor"_s;
         const auto status = stale ? Async::Status::Superseded
             : code == u"canceled"_s ? Async::Status::Canceled : Async::Status::Failed;
-        return {id, 0, status, {}, {std::move(code), u"Catalogue request did not complete"_s}};
+        const auto message = code == u"catalogue_limit"_s ? u"Catalogue page exceeds the browsing limit."_s
+            : code == u"stale_cursor"_s ? u"Catalogue continuation expired. Refresh the collection."_s
+            : u"Catalogue request did not complete"_s;
+        return {id, 0, status, {}, {std::move(code), message}};
     }
     void postCatalogueFailure(QPointer<QObject> owner, Async::RequestId id, QString code, ExtensionCatalogue::Reply done)
     {
@@ -2982,6 +3007,7 @@ public:
         if (reason.isEmpty()) {
             decoded = Wire::decode(*pending.wireReply->value, pending.query);
             if (!decoded) reason = u"invalid_catalogue_reply"_s;
+            else if (!(reason = it->pagination.accept(*decoded)).isEmpty()) decoded.reset();
         }
         if (decoded) {
             const auto routing = q->serviceRouting();
@@ -3071,7 +3097,7 @@ public:
             const auto issue = [&](Item &item) {
                 if (!item.artwork) return;
                 item.artwork->handle = QUuid::createUuid();
-                if (it->artwork.size() < 5000) it->artwork.append(*item.artwork);
+                it->artwork.append(*item.artwork);
             };
             if (auto *page = std::get_if<Page>(&decoded->content)) {
                 for (auto &item : page->items) issue(item);
@@ -3081,20 +3107,26 @@ public:
             }
         }
         Cursor detailNext;
-        if (!decoded || (decoded->next.isEmpty() && it->artwork.isEmpty())) {
-            QObject::disconnect(it->destroyed);
-            catalogue.erase(it);
-        } else if (!decoded->next.isEmpty()) {
+        // Keep the last accepted cursor and artwork live across failed appends.
+        if (decoded && decoded->next.isEmpty()) {
+            it->cursor = {};
+            it->wireCursor.clear();
+        }
+        if (decoded && !decoded->next.isEmpty()) {
             it->cursor = QUuid::createUuid();
             it->wireCursor = std::move(decoded->next);
             if (auto *page = std::get_if<Page>(&decoded->content)) page->next = it->cursor;
             else detailNext = it->cursor;
+        } else if (it->artwork.isEmpty() && it->cursor.isNull()) {
+            QObject::disconnect(it->destroyed);
+            catalogue.erase(it);
         }
         if (!pending.done) return;
         if (!reason.isEmpty()) pending.done(catalogueFailure(request, std::move(reason)));
         else pending.done({request, 0, Async::Status::Ok, Result{
             session, std::move(decoded->content), decoded->retainedBytes, std::move(decoded->presentation),
-            std::move(decoded->detailItems), detailNext, decoded->detailTotalCount, decoded->detailDynamic}, {}});
+            std::move(decoded->detailItems), detailNext, decoded->detailTotalCount, decoded->detailDynamic,
+            std::move(decoded->collectionKind), std::move(decoded->ordering)}, {}});
     }
     Async::RequestId requestCatalogue(QObject &owner, const QString &id, const ExtensionConnectionRef &connection,
                                       ExtensionCatalogue::Query query, ExtensionCatalogue::Reply done)
@@ -3117,7 +3149,9 @@ public:
         if (const auto reason = serviceAdmission(entry, connection, capability); !reason.isEmpty()) return reject(reason);
         const Session session{id, entry->approval.fingerprint, entry->generation, connection};
         auto current = catalogue.find(&owner);
-        if (!cursor.isNull() && (current == catalogue.end() || current->cursor != cursor
+        const auto *detail = std::get_if<Detail>(&query);
+        if (!cursor.isNull() && (current == catalogue.end() || current->pending || current->cursor != cursor
+                || (detail && current->detailKind != detail->kind)
                 || current->session != session || current->method != wire->method || current->params != wire->params))
             return reject(u"stale_cursor"_s);
         if (std::ranges::count_if(catalogue, [](const auto &nav) { return nav.pending.has_value(); }) >= Wire::maxPending
@@ -3127,17 +3161,12 @@ public:
             auto destroyed = QObject::connect(&owner, &QObject::destroyed, q, [this, key = &owner] {
                 abandonCatalogue(key, u"canceled"_s);
             });
-            current = catalogue.insert(&owner, {session, ++nextNavigation, &owner, destroyed, wire->method, wire->params, {}, {}, {}, {}});
+            auto scope = wire->params;
+            scope.remove(u"refresh"_s);
+            current = catalogue.insert(&owner, {session, ++nextNavigation, &owner, destroyed, wire->method, std::move(scope),
+                                                {}, {}, {}, {}, {}, detail ? std::optional(detail->kind) : std::nullopt});
         } else {
-            const auto generation = current->generation;
-            wire->params.insert(u"cursor"_s, std::exchange(current->wireCursor, {}));
-            current->cursor = {};
-            if (!std::holds_alternative<Detail>(query)) {
-                current->artwork.clear();
-                abandonNavigationArtwork(&owner, u"stale_navigation"_s);
-            }
-            current = catalogue.find(&owner);
-            if (current == catalogue.end() || current->generation != generation) return reject(u"stale_navigation"_s);
+            wire->params.insert(u"cursor"_s, current->wireCursor);
         }
         current->pending.emplace(CataloguePending{requestId, std::move(query), std::move(done), {}});
         entry->idleSince = now();
@@ -3296,58 +3325,99 @@ public:
     {
         using namespace ExtensionCatalogue;
         const bool detail = std::holds_alternative<Detail>(query);
-        const bool detailContinuation = detail && !std::get<Detail>(query).cursor.isNull();
-        const bool browseAppend = !detail && std::holds_alternative<Browse>(query)
-            && !std::get<Browse>(query).cursor.isNull()
-            && std::get<Browse>(query).destination == u"liked"_s;
-        if (!detail) closeCatalogueDetail(route);
-        const bool appendInPlace = (detailContinuation && route.detail.has_value())
-            || (browseAppend && route.page.has_value());
-        (detail ? route.pendingDetailSerial : route.pendingPageSerial) = serial;
-        if (!appendInPlace) {
-            (detail ? route.detailSerial : route.pageSerial) = serial;
-            (detail ? route.detail : route.page).reset();
-        }
+        const auto cursor = std::visit([](const auto &input) { return input.cursor; }, query);
+        const bool append = !cursor.isNull();
+        auto &slot = detail ? route.detail : route.page;
+        auto &pending = detail ? route.pendingDetail : route.pendingPage;
+        auto &activeSerial = detail ? route.detailSerial : route.pageSerial;
         if (const auto *browse = std::get_if<Browse>(&query); browse && browse->destination != route.destination) {
-            abandonCatalogue(&route.pageOwner, u"stale_navigation"_s);
             emit q->catalogueUpdated({key, serial, catalogueFailure(0, u"invalid_catalogue_request"_s)});
             return;
         }
-        requestCatalogue(detail ? route.detailOwner : route.pageOwner, route.extension,
-                         route.session->connection, std::move(query), [this, key, serial, detail, detailContinuation, browseAppend](auto reply) {
+        if (append && (!slot || pending || cursor != (detail ? slot->detailNext : std::get<Page>(slot->content).next))) {
+            emit q->catalogueUpdated({key, serial, catalogueFailure(0, u"stale_cursor"_s)});
+            return;
+        }
+        if (!detail && !append) closeCatalogueDetail(route);
+        const auto previousRequest = slot ? slot->request : 0;
+        if (!append) {
+            activeSerial = serial;
+            slot.reset();
+        } else if (activeSerial == serial) {
+            // Observation requests also fence clients which reuse a serial.
+            slot->request = 0;
+        }
+        pending = requestCatalogue(detail ? route.detailOwner : route.pageOwner, route.extension,
+                         route.session->connection, std::move(query), [this, key, serial, detail, append, previousRequest](auto reply) {
             const auto active = catalogueRoutes.value(key);
-            if (active && reply.ok() && active->session == reply.value->session
-                && (detail ? active->pendingDetailSerial : active->pendingPageSerial) == serial) {
+            if (!active) return;
+            auto &expected = detail ? active->pendingDetail : active->pendingPage;
+            if (!expected || expected != reply.request) return;
+            expected = 0;
+            std::optional<Result> accumulated;
+            if (reply.ok() && active->session != reply.value->session)
+                reply = catalogueFailure(reply.request, u"stale_connection"_s);
+            auto &checked = detail ? active->detail : active->page;
+            if (append && !checked) reply = catalogueFailure(reply.request, u"stale_navigation"_s);
+            if (reply.ok()) {
                 (detail ? active->detailSerial : active->pageSerial) = serial;
-                if (detail && detailContinuation && active->detail) {
-                    active->detail->request = reply.request;
-                    for (const auto &child : reply.value->detailItems) {
-                        if (active->detail->detailItems.size() < 5000) active->detail->detailItems.append(child);
-                    }
-                } else if (browseAppend && active->page) {
-                    active->page->request = reply.request;
-                    if (auto *existing = std::get_if<Page>(&active->page->content)) {
-                        if (const auto *incoming = std::get_if<Page>(&reply.value->content)) {
-                            for (const auto &row : incoming->items) {
-                                if (existing->items.size() < 5000) existing->items.append(row);
-                            }
-                            existing->next = incoming->next;
-                        }
-                    }
+                auto &delta = *reply.value;
+                if (!append) {
+                    checked.emplace(CatalogueRoute::Checked{delta, reply.request});
                 } else {
-                    // Page rows share the checked reply's Qt storage.
-                    auto &slot = (detail ? active->detail : active->page);
-                    slot.emplace(CatalogueRoute::Checked{reply.request, reply.value->content, reply.value->presentation,
-                                                         detail ? reply.value->detailItems : QVector<Item>{}});
+                    checked->request = reply.request;
+                    checked->retainedBytes += delta.retainedBytes;
+                    checked->collectionKind = delta.collectionKind;
+                    checked->ordering = delta.ordering;
+                    const int offset = int(detail ? checked->detailItems.size() : std::get<Page>(checked->content).items.size());
+                    // Delta row numbers are page-local. Action identifiers span the whole route.
+                    auto absolute = delta.presentation.components;
+                    const auto rebase = [&](auto &self, QVector<Component> &local, QVector<Component> &global) -> void {
+                        for (qsizetype i = 0; i < local.size(); ++i) {
+                            auto &c = global[i];
+                            for (int &row : c.rows) row += offset;
+                            if (!detail && c.subject) c.subject->row += offset;
+                            if (!detail && c.actionRow >= 0) c.actionRow += offset;
+                            if (c.kind == Component::Kind::Action) {
+                                c.actionIndex += checked->actionCount;
+                                local[i].actionIndex = c.actionIndex;
+                            }
+                            self(self, local[i].children, c.children);
+                        }
+                    };
+                    rebase(rebase, delta.presentation.components, absolute);
+                    checked->presentation.components += absolute;
+                    if (detail) {
+                        checked->detailItems += delta.detailItems;
+                        checked->detailNext = delta.detailNext;
+                        checked->detailTotalCount = delta.detailTotalCount;
+                        checked->detailDynamic = delta.detailDynamic;
+                    } else {
+                        auto &previous = std::get<Page>(checked->content);
+                        const auto &incoming = std::get<Page>(delta.content);
+                        previous.items += incoming.items;
+                        previous.next = incoming.next;
+                        previous.totalCount = incoming.totalCount;
+                    }
+                    accumulated = *checked;
                 }
+                const auto count = [&](auto &self, const QVector<Component> &components) -> void {
+                    for (const auto &component : components) {
+                        checked->actionCount = std::max(checked->actionCount, component.actionIndex);
+                        self(self, component.children);
+                    }
+                };
+                count(count, delta.presentation.components);
+            } else if (append && checked) {
+                checked->request = previousRequest;
             }
-            emit q->catalogueUpdated({key, serial, std::move(reply)});
+            emit q->catalogueUpdated({key, serial, std::move(reply), std::move(accumulated)});
         });
     }
     void closeCatalogueDetail(CatalogueRoute &route)
     {
         route.detailSerial = 0;
-        route.pendingDetailSerial = 0;
+        route.pendingDetail = 0;
         route.detail.reset();
         abandonCatalogue(&route.detailOwner, u"canceled"_s);
     }
@@ -3360,7 +3430,7 @@ public:
         const bool detail = !selection.row || detailChild;
         const auto &checked = detail ? route.detail : route.page;
         if (!route.session || !selection.serial || (detail ? route.detailSerial : route.pageSerial) != selection.serial
-            || !checked || checked->request != selection.request)
+            || !checked || !selection.request || checked->request != selection.request)
             return std::unexpected(ObservationError{ObservationError::StaleSelection});
         const auto &session = *route.session;
         auto *entry = find(session.extension);
@@ -3418,8 +3488,10 @@ public:
         request.cached.reset();
         auto &owner = request.detail ? route->detailOwner : route->pageOwner;
         const auto size = request.size;
-        requestArtwork(owner, *route->session, *descriptor, [this, request = std::move(request), key](auto reply) {
+        requestArtwork(owner, *route->session, *descriptor, [this, request = std::move(request), key](auto reply) mutable {
             const auto current = catalogueRoutes.value(request.route);
+            // A successful append keeps handles live under the newest serial.
+            if (current) request.serial = request.detail ? current->detailSerial : current->pageSerial;
             if (!reply.ok() || !current || !routeArtwork(*current, request)) {
                 emit q->catalogueArtworkUpdated({request.route, request.token, {}, {}});
                 return;
@@ -4040,15 +4112,72 @@ public:
                 artworkWireRequest(id, job, ExtensionArtwork::capability, std::move(params), false);
             });
     }
+    static QString reportReason(const Entry &entry, const ExtensionReportGroup &group)
+    {
+        const auto &grants = entry.manifest.status.granted;
+        const auto *row = currentConnection(entry);
+        if (!group.connection.isEmpty() && (!row || row->status.ref.id != group.connection))
+            return u"retired"_s;
+        const bool scoped = grants.contains(u"connections"_s);
+        if (group.connection.isEmpty() && (entry.connections.size() > 1 || (!row && scoped)
+            || (!scoped && !entry.connections.isEmpty()))) return u"unbound"_s;
+        if (!entry.enabled || entry.blocked || entry.updating || !grants.contains(u"playback.report"_s)
+            || (!scoped && !group.connection.isEmpty())) return u"unavailable"_s;
+        if (scoped && (entry.removing || entry.opening || !row || row->fingerprint != entry.manifest.fingerprint
+            || entry.binding != row->status.ref)) return u"disconnected"_s;
+        return u"pending"_s;
+    }
+    static bool reportWork(const Entry &entry)
+    {
+        return std::ranges::any_of(entry.reports, [&entry](const auto &group) {
+            if (!group.count) return false;
+            const auto reason = reportReason(entry, group);
+            if (reason == u"pending") return true;
+            // A saved binding gets one scoped wake. A refused or absent handshake
+            // leaves it disconnected until a connection is explicitly established.
+            const auto *row = currentConnection(entry);
+            return reason == u"disconnected" && row && row->fingerprint == entry.manifest.fingerprint
+                && !entry.reportWakeAttempted && !entry.binding && !entry.opening && !entry.removing
+                && (!entry.process || !entry.process->running());
+        });
+    }
+    static bool canRetryReport(const Entry &entry, const ExtensionReportGroup &group)
+    {
+        return reportReason(entry, group) == u"pending" && !entry.idleStopping
+            && (!group.connection.isEmpty() || !entry.manifest.status.granted.contains(u"connections"_s));
+    }
+    static QString reportTarget(const Entry &entry, const ExtensionReportGroup &group)
+    {
+        const auto *row = currentConnection(entry);
+        const QJsonArray scope{entry.reportScope.toString(), group.extension, group.connection,
+            QString::number(group.lastSequence), group.count, group.visible, group.oldestMs,
+            row ? row->status.ref.toJson() : QJsonObject{}, entry.connections.size(),
+            QString::number(entry.deliveryEpoch), reportReason(entry, group)};
+        return QString::fromLatin1(QCryptographicHash::hash(
+            QJsonDocument(scope).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
+    }
+    static QJsonArray reportGroups(const Entry &entry)
+    {
+        QJsonArray groups;
+        for (const auto &group : entry.reports) {
+            groups.append(QJsonObject{{"target", reportTarget(entry, group)}, {"count", group.count},
+                {"visible", group.visible}, {"oldest_ms", group.oldestMs}, {"connection", group.connection},
+                {"reason", reportReason(entry, group)}, {"can_retry", canRetryReport(entry, group)}});
+        }
+        return groups;
+    }
     void deliver(const QString &id)
     {
         auto *entry = find(id);
         if (!initialized || !storageHealthy || !entry || (!eligible(*entry) && !shutdownDraining)
             || !entry->enabled || !entry->process || !entry->process->ready()
-            || entry->fetching || entry->ackWriting || entry->delivered.size() >= 256
+            || entry->managingReports || entry->fetching || entry->ackWriting || entry->delivered.size() >= 256
             || !entry->manifest.status.granted.contains(QStringLiteral("playback.report"))) return;
         const bool usesConnections = entry->manifest.status.granted.contains(QStringLiteral("connections"));
-        if (usesConnections && (!entry->binding || entry->opening || entry->removing)) return;
+        if (!usesConnections && !entry->connections.isEmpty()) return;
+        const auto *bound = currentConnection(*entry);
+        if (usesConnections && (!entry->binding || entry->opening || entry->removing || !bound
+            || bound->status.ref != *entry->binding || bound->fingerprint != entry->manifest.fingerprint)) return;
         entry->fetching = true;
         const auto generation = entry->generation;
         const auto epoch = entry->deliveryEpoch;
@@ -4058,10 +4187,15 @@ public:
             current->fetching = false;
             if (!problem.isEmpty()) { storageFailure(problem); return; }
             if ((!eligible(*current) && !shutdownDraining) || !current->enabled
-                || !current->process || !current->process->ready() || current->opening || current->removing) return;
+                || !current->process || !current->process->ready() || current->opening || current->removing
+                || current->managingReports) return;
             for (const auto &event : events) {
+                if (current->delivered.contains(event.sequence)) {
+                    current->lastSent = event.sequence;
+                    continue;
+                }
                 if (!current->process->sendEvent(event.sequence, event.data)) break;
-                current->delivered.insert(event.sequence);
+                current->delivered.insert(event.sequence, event.connectionId);
                 current->lastSent = event.sequence;
                 current->idleSince = now();
                 if (current->activeWork == 0) current->activeHoldStarted = false;
@@ -4103,8 +4237,14 @@ public:
         const auto seq = entry->ackWanted;
         const auto epoch = entry->deliveryEpoch;
         QVector<qint64> batch;
-        for (const auto delivered : entry->delivered)
+        for (const auto delivered : entry->delivered.keys())
             if (delivered <= seq) batch.append(delivered);
+        if (batch.isEmpty()) {
+            // A discard may have retired a queued acknowledgement during the preceding write.
+            entry->ackWanted = entry->lastAck;
+            entry->ackWriting = false;
+            return;
+        }
         outbox.acknowledge(id, std::move(batch), [this, id, generation, epoch, seq](bool ok, QString problem) {
             auto *current = find(id);
             if (!ok) { storageFailure(problem); }
@@ -4121,8 +4261,11 @@ public:
             current->lastAck = seq;
             qint64 ackedCount = 0;
             for (auto it = current->delivered.begin(); it != current->delivered.end();) {
-                if (*it <= seq) {
-                    current->acknowledgedDelivered.insert(*it);
+                if (it.key() <= seq) {
+                    current->acknowledgedDelivered.insert(it.key());
+                    if (shutdownDraining)
+                        for (auto &group : current->reports)
+                            if (group.connection == it.value() && group.count > 0) --group.count;
                     it = current->delivered.erase(it);
                     ++ackedCount;
                 } else ++it;
@@ -4140,11 +4283,9 @@ public:
     {
         if (shuttingDown) return false;
         for (const auto &[id, entry] : entries) {
-            const auto &status = entry.manifest.status;
             if (!entry.pendingScoped.isEmpty()) return true;
-            if (status.oldestUnackedMs > 0 && !entry.backlogNotice) return true;
-            if (status.outboxBacklog > 0) return true;
-            if (entry.process) return true;
+            if (reportWork(entry) || (entry.process && (entry.process->running()
+                || entry.manifest.status.state == ExtensionStatus::State::Starting))) return true;
         }
         return false;
     }
@@ -4163,7 +4304,6 @@ public:
             return;
         }
         for (auto &[id, entry] : entries) {
-            auto &status = entry.manifest.status;
             const qint64 nowMs = now();
             const qint64 scopedNowMs = monotonicNow();
             for (qsizetype i = entry.pendingScoped.size() - 1; i >= 0; --i) {
@@ -4189,12 +4329,20 @@ public:
                     }
                 }
             }
-            if (status.oldestUnackedMs > 0 && nowMs - status.oldestUnackedMs > 24LL * 60 * 60 * 1000 && !entry.backlogNotice) {
+            if (!entry.backlogNotice && std::ranges::any_of(entry.reports, [nowMs](const auto &group) {
+                return group.oldestVisibleMs > 0 && nowMs - group.oldestVisibleMs > 24LL * 60 * 60 * 1000;
+            })) {
                 entry.backlogNotice = true;
                 emit q->notice(QStringLiteral("An extension has reports pending for more than 24 hours"), 12000);
             }
-            if (status.outboxBacklog > 0 && status.granted.contains(QStringLiteral("playback.report")) && eligible(entry)) { start(entry); deliver(id); }
-            if (entry.process && entry.process->ready() && entry.process->idle() && status.outboxBacklog == 0
+            const bool work = reportWork(entry);
+            if (work && eligible(entry) && !entry.managingReports) {
+                const auto *row = currentConnection(entry);
+                if (row && !entry.binding) entry.reportWakeAttempted = true;
+                if (start(entry, row ? std::optional(row->status.ref) : std::nullopt)) deliver(id);
+            }
+            if (entry.process && entry.process->ready() && entry.process->idle() && !work
+                && !entry.opening && !entry.managingReports
                 && entry.pendingWrites == 0 && entry.delivered.isEmpty() && entry.leases.isEmpty()
                 && entry.pendingScoped.isEmpty() && !entry.libraryRead
                 && (!entry.signIn || !entry.signIn->active())
@@ -4239,7 +4387,7 @@ public:
                 if (entry.pendingWrites > 0 || entry.ackWriting || entry.fetching) drainBusy = true;
                 if (entry.process && entry.process->running()) {
                     if (!entry.delivered.isEmpty() || !entry.process->idle()) drainBusy = true;
-                    if (entry.manifest.status.outboxBacklog > 0
+                    if (reportWork(entry)
                         && entry.manifest.status.granted.contains(QStringLiteral("playback.report"))
                         && (!entry.manifest.status.granted.contains(QStringLiteral("connections")) || entry.binding)) {
                         drainBusy = true;
@@ -5579,6 +5727,12 @@ bool parseRadioPageObject(const QString &extensionId, const QJsonObject &reply, 
 
 } // namespace
 
+static bool validPlaylistCursor(const QJsonValue &cursor)
+{
+    return cursor.isNull() || cursor.isUndefined()
+        || (cursor.isString() && !cursor.toString().isEmpty() && !cursor.toString().contains(QChar::Null));
+}
+
 Async::RequestId ExtensionHost::listExtensionPlaylists(const QString &id, const QString &cursor,
                                                        std::function<void(Async::Result<ExtensionPlaylistList>)> done,
                                                       const QString &accountPin)
@@ -5591,7 +5745,9 @@ Async::RequestId ExtensionHost::listExtensionPlaylists(const QString &id, const 
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
                 const auto arr = reply.value->value(QStringLiteral("playlists")).toArray();
-                bool valid = reply.value->value(QStringLiteral("playlists")).isArray() && arr.size() <= 500;
+                bool valid = reply.value->value(QStringLiteral("playlists")).isArray() && arr.size() <= 500
+                    && validPlaylistCursor(reply.value->value(u"next"_s));
+                QSet<QString> ids;
                 ExtensionPlaylistList list;
                 list.nextCursor = reply.value->value(QStringLiteral("next")).isString()
                     ? reply.value->value(QStringLiteral("next")).toString() : QString{};
@@ -5603,10 +5759,12 @@ Async::RequestId ExtensionHost::listExtensionPlaylists(const QString &id, const 
                     summary.revision = obj.value(QStringLiteral("revision")).toString();
                     summary.itemCount = obj.value(QStringLiteral("item_count")).toInt(-1);
                     summary.editable = obj.value(QStringLiteral("editable")).toBool(false);
-                    if (summary.id.isEmpty() || summary.id.toUtf8().size() > 512 || summary.title.isEmpty()) {
+                    if (summary.id.trimmed().isEmpty() || summary.id.toUtf8().size() > 512 || summary.title.isEmpty()
+                        || summary.id.contains(QChar::Null) || ids.contains(summary.id)) {
                         valid = false;
                         break;
                     }
+                    ids.insert(summary.id);
                     list.playlists.append(std::move(summary));
                 }
                 if (valid) result.value = std::move(list);
@@ -5626,7 +5784,7 @@ Async::RequestId ExtensionHost::readExtensionPlaylist(const QString &id, const Q
     QJsonObject params{{QStringLiteral("playlist_id"), playlistId}};
     if (!cursor.isEmpty()) params.insert(QStringLiteral("cursor"), cursor);
     return d->requestTrackAction(id, QStringLiteral("playlists.read"), std::move(params), accountPin,
-        [id, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+        [id, playlistId, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
             Async::Result<ExtensionPlaylistDetail> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
@@ -5635,19 +5793,34 @@ Async::RequestId ExtensionHost::readExtensionPlaylist(const QString &id, const Q
                 detail.title = plainText(reply.value->value(QStringLiteral("title")).toString());
                 detail.revision = reply.value->value(QStringLiteral("revision")).toString();
                 detail.editable = reply.value->value(QStringLiteral("editable")).toBool(false);
+                detail.complete = reply.value->value(u"complete"_s).toBool();
+                detail.collectionKind = reply.value->value(u"collection_kind"_s).toString();
+                detail.ordering = reply.value->value(u"ordering"_s).toString();
+                const auto total = reply.value->value(u"total_count"_s);
+                detail.totalCount = total.toInt(-1);
+                for (const auto &value : reply.value->value(u"available_orderings"_s).toArray())
+                    detail.availableOrderings.append(value.toString());
                 detail.nextCursor = reply.value->value(QStringLiteral("next")).isString()
                     ? reply.value->value(QStringLiteral("next")).toString() : QString{};
                 const auto itemsVal = reply.value->value(QStringLiteral("items"));
                 const auto itemsArr = itemsVal.toArray();
-                bool valid = !detail.playlistId.isEmpty() && !detail.revision.isEmpty()
+                bool valid = !playlistId.isEmpty() && detail.playlistId == playlistId && !detail.revision.trimmed().isEmpty()
+                    && validPlaylistCursor(reply.value->value(u"next"_s))
+                    && (total.isUndefined() || total.isNull() || detail.totalCount >= 0)
                     && itemsVal.isArray() && itemsArr.size() <= 5000;
+                QSet<QString> keys;
                 const QString connId = reply.value->value(QStringLiteral("connection")).toString();
                 for (const auto &val : itemsArr) {
                     const auto obj = val.toObject();
                     ExtensionPlaylistItem entry;
                     entry.item = obj.value(QStringLiteral("item")).toString();
                     entry.occurrenceKey = obj.value(QStringLiteral("occurrence_key")).toString();
-                    if (entry.occurrenceKey.isEmpty() || !parseExtensionTrackObject(id, obj, entry.track)) {
+                    qint64 added = 0;
+                    if (extensionPositiveInteger(obj.value(u"added_at_ms"_s), added)) entry.addedAtMs = added;
+                    auto display = obj;
+                    if (display.value(u"title"_s).toString().isEmpty()) display.insert(u"title"_s, entry.item);
+                    if (entry.occurrenceKey.trimmed().isEmpty() || entry.occurrenceKey.contains(QChar::Null)
+                        || keys.contains(entry.occurrenceKey) || !parseExtensionTrackObject(id, display, entry.track)) {
                         valid = false;
                         break;
                     }
@@ -5659,6 +5832,7 @@ Async::RequestId ExtensionHost::readExtensionPlaylist(const QString &id, const Q
                         entry.track.extensionConnectionId = connId;
                     }
                     entry.track.queueOccurrenceId = entry.occurrenceKey;
+                    keys.insert(entry.occurrenceKey);
                     detail.items.append(std::move(entry));
                 }
                 if (valid) result.value = std::move(detail);
@@ -5675,23 +5849,26 @@ Async::RequestId ExtensionHost::applyExtensionPlaylistDiff(const QString &id, co
                                                            const QString &expectedRevision,
                                                            const QVector<ExtensionPlaylistDiffOp> &ops,
                                                            std::function<void(Async::Result<ExtensionPlaylistApplyResult>)> done,
-                                                      const QString &accountPin)
+                                                           const QString &accountPin, bool confirmedReadd)
 {
     QJsonObject params;
+    if (confirmedReadd) params.insert(QStringLiteral("confirm_readd"), true);
     if (!playlistId.isEmpty()) params.insert(QStringLiteral("playlist_id"), playlistId);
     if (!expectedRevision.isEmpty()) params.insert(QStringLiteral("expected_revision"), expectedRevision);
     QJsonArray opsArr;
     for (const auto &op : ops) opsArr.append(op.toJson());
     params.insert(QStringLiteral("ops"), opsArr);
     return d->requestTrackAction(id, QStringLiteral("playlists.apply_diff"), std::move(params), accountPin,
-        [done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
+        [playlistId, done = std::move(done)](Async::Result<QJsonObject> reply) mutable {
             Async::Result<ExtensionPlaylistApplyResult> result;
             result.request = reply.request; result.status = reply.status; result.error = reply.error;
             if (reply.ok()) {
                 ExtensionPlaylistApplyResult applied;
                 applied.playlistId = reply.value->value(QStringLiteral("playlist_id")).toString();
                 applied.revision = reply.value->value(QStringLiteral("revision")).toString();
-                bool valid = !applied.playlistId.isEmpty() && !applied.revision.isEmpty();
+                bool valid = !applied.playlistId.isEmpty() && !applied.revision.trimmed().isEmpty()
+                    && (playlistId.isEmpty() || playlistId == applied.playlistId);
+                QSet<QString> seenKeys;
                 if (reply.value->contains(QStringLiteral("occurrence_keys"))) {
                     const auto keysVal = reply.value->value(QStringLiteral("occurrence_keys"));
                     if (!keysVal.isArray()) {
@@ -5701,7 +5878,8 @@ Async::RequestId ExtensionHost::applyExtensionPlaylistDiff(const QString &id, co
                             const auto obj = val.toObject();
                             const QString item = obj.value(QStringLiteral("item")).toString();
                             const QString occ = obj.value(QStringLiteral("occurrence_key")).toString();
-                            if (item.isEmpty() || occ.isEmpty()) { valid = false; break; }
+                            if (item.isEmpty() || occ.isEmpty() || seenKeys.contains(occ)) { valid = false; break; }
+                            seenKeys.insert(occ);
                             applied.occurrenceKeys.append({item, occ});
                         }
                     }
@@ -6519,6 +6697,19 @@ ExtensionHost::checkedCatalogueAction(const ExtensionCatalogue::ActionSelection 
     return CheckedAction{*component, std::move(subject), std::move(invoke)};
 }
 
+namespace {
+bool validCollectionKind(const QJsonValue &value)
+{
+    return value.isUndefined() || value == u"finite"_s || value == u"generated"_s || value == u"unknown"_s;
+}
+
+void appendCollectionKind(QJsonObject &out, const QJsonObject &response)
+{
+    if (response.value(u"is_dynamic"_s).toBool()) out.insert(u"collection_kind"_s, u"generated"_s);
+    else if (response.contains(u"collection_kind"_s)) out.insert(u"collection_kind"_s, response.value(u"collection_kind"_s));
+}
+}
+
 void ExtensionHost::invokeCatalogueAction(ExtensionCatalogue::ActionSelection selection, QJsonObject input,
     ExtensionCatalogue::ActionReply reply)
 {
@@ -6561,9 +6752,10 @@ void ExtensionHost::invokeCatalogueAction(ExtensionCatalogue::ActionSelection se
                 const auto items = rawItems.toArray();
                 const bool hasNext = response.contains(u"next"_s);
                 const bool hasDynamic = response.contains(u"is_dynamic"_s);
-                const qsizetype expectedSize = 5 + (hasNext ? 1 : 0) + (hasDynamic ? 1 : 0);
+                const auto kind = response.value(u"collection_kind"_s);
+                const qsizetype expectedSize = 5 + hasNext + hasDynamic + !kind.isUndefined();
                 const QString nextToken = hasNext ? response.value(u"next"_s).toString() : QString();
-                if (response.size() != expectedSize || !rawItems.isArray() || items.isEmpty() || items.size() > 5000
+                if (!validCollectionKind(kind) || response.size() != expectedSize || !rawItems.isArray() || items.isEmpty() || items.size() > 5000
                     || (hasNext && (!response.value(u"next"_s).isString() || nextToken.isEmpty() || nextToken.toUtf8().size() > 256))
                     || (hasDynamic && !response.value(u"is_dynamic"_s).isBool()))
                     return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
@@ -6573,6 +6765,7 @@ void ExtensionHost::invokeCatalogueAction(ExtensionCatalogue::ActionSelection se
                         return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
                 }
                 QJsonObject out{{u"queue"_s, expected}, {u"items"_s, items}};
+                appendCollectionKind(out, response);
                 if (hasNext) out.insert(u"next"_s, nextToken);
                 if (hasDynamic) out.insert(u"is_dynamic"_s, response.value(u"is_dynamic"_s).toBool());
                 return reply(std::move(out));
@@ -6606,6 +6799,7 @@ ExtensionHost::resolveDirectCatalogueItems(const ExtensionCatalogue::DirectActio
     const auto matchesSelected = [](const Item &it, const DirectActionItem &selectedItem) {
         if (it.source.ref != selectedItem.subject) return false;
         if (!selectedItem.verifyListing) return true;
+        if (it.occurrenceKey != selectedItem.occurrenceKey) return false;
         if (!selectedItem.listing) return !it.listing.has_value();
         return it.listing.has_value()
             && it.listing->source == selectedItem.listing->source
@@ -6695,9 +6889,10 @@ void ExtensionHost::invokeDirectCatalogueAction(ExtensionCatalogue::DirectAction
                 const auto rawArray = rawItems.toArray();
                 const bool hasNext = response.contains(u"next"_s);
                 const bool hasDynamic = response.contains(u"is_dynamic"_s);
-                const qsizetype expectedSize = 5 + (hasNext ? 1 : 0) + (hasDynamic ? 1 : 0);
+                const auto kind = response.value(u"collection_kind"_s);
+                const qsizetype expectedSize = 5 + hasNext + hasDynamic + !kind.isUndefined();
                 const QString nextToken = hasNext ? response.value(u"next"_s).toString() : QString();
-                if (response.size() != expectedSize || !rawItems.isArray() || rawArray.isEmpty() || rawArray.size() > 5000
+                if (!validCollectionKind(kind) || response.size() != expectedSize || !rawItems.isArray() || rawArray.isEmpty() || rawArray.size() > 5000
                     || (hasNext && (!response.value(u"next"_s).isString() || nextToken.isEmpty() || nextToken.toUtf8().size() > 256))
                     || (hasDynamic && !response.value(u"is_dynamic"_s).isBool()))
                     return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
@@ -6707,6 +6902,7 @@ void ExtensionHost::invokeDirectCatalogueAction(ExtensionCatalogue::DirectAction
                         return reply({{u"error"_s, u"Extension returned an invalid catalogue queue outcome."_s}});
                 }
                 QJsonObject out{{u"queue"_s, expected}, {u"items"_s, rawArray}};
+                appendCollectionKind(out, response);
                 if (hasNext) out.insert(u"next"_s, nextToken);
                 if (hasDynamic) out.insert(u"is_dynamic"_s, response.value(u"is_dynamic"_s).toBool());
                 return reply(std::move(out));
@@ -6741,6 +6937,8 @@ ExtensionCatalogue::Cursor ExtensionHost::forkCatalogueCursor(QObject &newOwner,
     const auto method = src->method;
     const auto params = src->params;
     const auto wireCursor = src->wireCursor;
+    const auto pagination = src->pagination;
+    const auto detailKind = src->detailKind;
     d->abandonCatalogue(&newOwner, u"stale_navigation"_s);
     if (d->catalogue.size() >= Wire::maxNavigations) return {};
     const auto forked = QUuid::createUuid();
@@ -6748,7 +6946,7 @@ ExtensionCatalogue::Cursor ExtensionHost::forkCatalogueCursor(QObject &newOwner,
         d->abandonCatalogue(key, u"canceled"_s);
     });
     d->catalogue.insert(&newOwner, {session, ++d->nextNavigation, &newOwner, destroyed,
-                                    method, params, forked, wireCursor, {}, {}});
+                                    method, params, forked, wireCursor, {}, {}, pagination, detailKind});
     return forked;
 }
 ExtensionCatalogue::Cursor ExtensionHost::seedDetailContinuationCursor(QObject &newOwner,
@@ -6768,8 +6966,11 @@ ExtensionCatalogue::Cursor ExtensionHost::seedDetailContinuationCursor(QObject &
     auto destroyed = QObject::connect(&newOwner, &QObject::destroyed, this, [this, key = &newOwner] {
         d->abandonCatalogue(key, u"canceled"_s);
     });
+    Wire::Pagination pagination;
+    pagination.cursors.insert(wireCursor);
     d->catalogue.insert(&newOwner, {session, ++d->nextNavigation, &newOwner, destroyed,
-                                    std::move(wire->method), std::move(wire->params), seeded, wireCursor, {}, {}});
+                                    std::move(wire->method), std::move(wire->params), seeded, wireCursor, {}, {},
+                                    std::move(pagination), detailKind});
     return seeded;
 }
 void ExtensionHost::cancel(Async::RequestId request) { d->cancel(request); }
@@ -6888,7 +7089,7 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
                 hasPermittedDrain = true;
             }
             if (entry.manifest.status.granted.contains(QStringLiteral("playback.report"))
-                && (entry.manifest.status.outboxBacklog > 0 || entry.pendingWrites > 0
+                && (Impl::reportWork(entry) || entry.pendingWrites > 0
                     || !entry.delivered.isEmpty() || entry.ackWriting)) {
                 hasPermittedDrain = true;
             }
@@ -6901,7 +7102,7 @@ void ExtensionHost::shutdown(std::chrono::milliseconds budget, std::function<voi
         for (auto &[id, entry] : d->entries) {
             if (entry.enabled && entry.process && entry.process->ready()
                 && entry.manifest.status.granted.contains(QStringLiteral("playback.report"))
-                && (entry.manifest.status.outboxBacklog > 0 || !entry.delivered.isEmpty())) {
+                && (Impl::reportWork(entry) || !entry.delivered.isEmpty())) {
                 d->deliver(id);
             }
         }
@@ -6925,6 +7126,54 @@ bool ExtensionHost::maintenanceTimerActiveForTest() const
     return d && d->maintenance.isActive();
 }
 
+void ExtensionHost::manageReports(const QJsonObject &args, std::function<void(QJsonObject)> done)
+{
+    const auto id = args.value("id").toString();
+    const auto target = args.value("target").toString();
+    const auto verb = args.value("action").toString();
+    const auto invalid = u"Reports changed or are unavailable. Review the reports again."_s;
+    auto *entry = d->find(id);
+    if (!entry || target.isEmpty() || !isStorageHealthy() || d->shuttingDown || entry->managingReports
+        || entry->opening || entry->removing || entry->updating || entry->pendingWrites)
+        return done(failure(invalid));
+    const auto match = std::ranges::find_if(entry->reports, [&](const auto &group) {
+        return target == Impl::reportTarget(*entry, group);
+    });
+    if (match == entry->reports.end()) return done(failure(invalid));
+    ExtensionReportAction action;
+    if (verb == u"discard" && args.size() == 4 && args.value("confirmed").toBool()) {
+        action = ExtensionReportAction::Discard;
+    } else if (verb == u"hide" && args.size() == 3 && match->visible) {
+        action = ExtensionReportAction::Hide;
+    } else if (verb == u"retry" && args.size() == 3 && Impl::canRetryReport(*entry, *match)
+               && d->eligible(*entry)) {
+        action = ExtensionReportAction::ValidateRetry;
+    } else {
+        return done(failure(u"Select an available report action and confirm any discard."_s));
+    }
+    const auto *row = Impl::currentConnection(*entry);
+    const auto ref = row ? row->status.ref : ExtensionConnectionRef{};
+    entry->managingReports = true;
+    d->outbox.manageReports(*match, ref, entry->connections.size(), action,
+        [this, done = std::move(done), id, target, action, group = *match, invalid](bool ok, QString problem) {
+            auto *current = d->find(id);
+            if (current) current->managingReports = false;
+            d->refresh();
+            if (!ok) return done(failure(problem));
+            if (action == ExtensionReportAction::ValidateRetry) {
+                if (!current || d->shuttingDown || current->opening || current->removing
+                    || target != Impl::reportTarget(*current, group) || !Impl::canRetryReport(*current, group)
+                    || !d->start(*current)) return done(failure(invalid));
+                Impl::retireReportGroup(*current, group, true);
+                d->deliver(id);
+            } else if (action == ExtensionReportAction::Discard && current) {
+                Impl::retireReportGroup(*current, group, false);
+            }
+            done({{"ok", true}, {"accepted", true},
+                  {"count", action == ExtensionReportAction::Hide ? group.visible : group.count}});
+        });
+}
+
 QJsonObject ExtensionHost::handleIpc(const QString &command, const QJsonObject &args)
 {
     if (command == QStringLiteral("extensions-log")) {
@@ -6940,7 +7189,11 @@ QJsonObject ExtensionHost::handleIpc(const QString &command, const QJsonObject &
     if (command == QStringLiteral("extensions-list") || command == QStringLiteral("extensions-status")) {
         QJsonArray values;
         const QString id = args.value(QStringLiteral("id")).toString();
-        for (const auto &status : extensionStatuses(id, command == u"extensions-status"_s)) values.append(extensionStatusJson(status));
+        for (const auto &status : extensionStatuses(id, command == u"extensions-status"_s)) {
+            auto value = extensionStatusJson(status);
+            if (const auto *entry = d->find(status.id)) value.insert("report_groups", Impl::reportGroups(*entry));
+            values.append(value);
+        }
         return muzaiten::SecretRedactor::global().redactJson({
             {QStringLiteral("ok"), true},
             {QStringLiteral("extensions"), values},

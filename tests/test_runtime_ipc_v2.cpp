@@ -868,6 +868,8 @@ struct RuntimeFixture {
 class RuntimeIpcV2Test final : public QObject {
     Q_OBJECT
 
+    void exerciseCataloguePages(bool longPages);
+
 private slots:
     void secondaryWorkflowsLegacy();
     void secondaryWorkflowsCore();
@@ -898,6 +900,7 @@ private slots:
     void slice5DialogsAndScrobblers();
     void uiLegacySettingsExportReadOnly();
     void multiPageExtensionDetailDirectActions();
+    void catalogueContinuationAcrossSurfaces();
     void trackEntityLinks_data();
     void trackEntityLinks();
     void typedTrackDetailsAndErrors();
@@ -5731,6 +5734,16 @@ void RuntimeIpcV2Test::uiLegacySettingsExportReadOnly()
 
 void RuntimeIpcV2Test::multiPageExtensionDetailDirectActions()
 {
+    exerciseCataloguePages(false);
+}
+
+void RuntimeIpcV2Test::catalogueContinuationAcrossSurfaces()
+{
+    exerciseCataloguePages(true);
+}
+
+void RuntimeIpcV2Test::exerciseCataloguePages(bool longPages)
+{
     RuntimeFixture fx;
     QVERIFY2(fx.seed(), "Failed to seed isolated synthetic profile");
 
@@ -5789,6 +5802,34 @@ PAGE2_TRACKS = [
     make_track("trk-p2-2", "Page 2 Track F", "Artist Two", 236000),
 ]
 
+attempts = {}
+held = None
+
+def paged(rid, method, params):
+    cursor = params.get("cursor")
+    data = dict(context)
+    if method == "catalogue.detail":
+        assert params["limit"] == 150
+        assert params.get("refresh", False) == (cursor is None)
+        data["item"] = dict(ROOT_ITEM, ref=params["ref"])
+    def row(i):
+        # Two distinct occurrences of the first recording straddle the page boundary.
+        track = make_track(f"song-{0 if i == 150 else i}", f"Track {i}", "Artist", 181000)
+        return dict(track, occurrence_key=f"occ-{i}", added_at_ms=1700000000000+i)
+    if cursor is None:
+        reply(rid, **data, items=[row(i) for i in range(150)], next="after-150",
+              collection_kind="finite", ordering="newest-first", total_count=153)
+    elif cursor == "after-150":
+        attempts[method] = attempts.get(method, 0) + 1
+        if attempts[method] == 1:
+            send("reply", id=rid, error=dict(context, code="upstream_unavailable"))
+        else:
+            assert attempts[method] == 2
+            reply(rid, **data, items=[row(149),row(150),row(151)], next="after-152")
+    else:
+        assert cursor == "after-152"
+        reply(rid, **data, items=[row(152)], next=None)
+
 for line in sys.stdin:
     msg = json.loads(line)
     kind = msg["type"]
@@ -5807,7 +5848,18 @@ for line in sys.stdin:
                 send("notify", name="status", data=dict(context, capability=cap, state="ready"))
     elif kind == "request":
         params = msg.get("params") or {}
-        if method == "catalogue.page":
+        if params.get("destination") == "retry" and "initial" not in attempts:
+            attempts["initial"] = 1
+            send("reply", id=msg["id"], error=dict(context, code="upstream_unavailable"))
+        elif params.get("query") == "held":
+            held = msg["id"]
+        elif (params.get("destination") == "long" or params.get("query") == "long"
+              or params.get("ref", {}).get("key") == "long"):
+            paged(msg["id"], method, params)
+            if held:
+                reply(held, **context, items=[ROOT_ITEM], next=None)
+                held = None
+        elif method == "catalogue.page":
             reply(msg["id"], **context, items=[ROOT_ITEM], next=None, total_count=1)
         elif method == "catalogue.detail":
             cursor = params.get("cursor")
@@ -5858,6 +5910,12 @@ for line in sys.stdin:
             {QStringLiteral("destinations"), QJsonArray{QJsonObject{
                 {QStringLiteral("id"), QStringLiteral("home")},
                 {QStringLiteral("label"), QStringLiteral("Home")},
+            }, QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("long")},
+                {QStringLiteral("label"), QStringLiteral("Long")},
+            }, QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("retry")},
+                {QStringLiteral("label"), QStringLiteral("Retry")},
             }}},
         };
         QFile mf(manifestDir.filePath(extId + QStringLiteral(".extension.json")));
@@ -5900,6 +5958,93 @@ for line in sys.stdin:
     });
     QVERIFY2(browseRep.value(QStringLiteral("ok")).toBool(),
              qPrintable(QJsonDocument(browseRep).toJson(QJsonDocument::Compact)));
+
+    if (longPages) {
+        using namespace Qt::StringLiterals;
+        const QJsonObject retry{{u"route_id"_s, routeId}, {u"destination"_s, u"retry"_s}};
+        QCOMPARE(admin.request(u"extension-catalogue-browse"_s, retry).value(u"code"_s).toString(),
+                 u"upstream_unavailable"_s);
+        QVERIFY(admin.request(u"extension-catalogue-browse"_s, retry).value(u"ok"_s).toBool());
+        for (const auto &surface : {u"browse"_s, u"search"_s, u"detail"_s}) {
+            const auto command = u"extension-catalogue-"_s + surface;
+            const bool detail = surface == u"detail"_s;
+            QJsonObject args{{u"route_id"_s, routeId}};
+            if (detail) {
+                args.insert(u"service"_s, u"musvc"_s);
+                args.insert(u"item"_s, u"playlist"_s);
+                args.insert(u"kind"_s, u"playlist"_s);
+                args.insert(u"key"_s, u"long"_s);
+                args.insert(u"limit"_s, 150);
+                args.insert(u"refresh"_s, true);
+            } else if (surface == u"search"_s) {
+                admin.sendAsyncWithId(command, 91, {{u"route_id"_s, routeId}, {u"query"_s, u"held"_s}});
+                args.insert(u"query"_s, u"long"_s);
+            } else args.insert(u"destination"_s, u"long"_s);
+            QJsonObject first;
+            if (surface == u"search"_s) {
+                admin.sendAsyncWithId(command, 92, args);
+                admin.flush();
+                const auto replies = admin.readReplies(2);
+                QCOMPARE(replies.size(), 2);
+                for (const auto &r : replies) {
+                    if (r.value(u"request_id"_s).toInt() == 91)
+                        QCOMPARE(r.value(u"code"_s).toString(), u"stale_navigation"_s);
+                    else first = r;
+                }
+            } else first = admin.request(command, args);
+            QVERIFY2(first.value(u"ok"_s).toBool(), qPrintable(QJsonDocument(first).toJson()));
+            QCOMPARE(first.value(u"items"_s).toArray().size(), 150);
+            QVERIFY(first.value(u"has_more"_s).toBool());
+            args.remove(u"refresh"_s);
+            args.remove(u"limit"_s);
+            args.insert(u"cursor"_s, first.value(u"next_cursor"_s));
+            auto wrong = args;
+            wrong.insert(detail ? u"key"_s : surface == u"search"_s ? u"query"_s : u"destination"_s, u"wrong"_s);
+            QCOMPARE(admin.request(command, wrong).value(u"code"_s).toString(), u"stale_cursor"_s);
+            wrong = args;
+            wrong.insert(u"cursor"_s, u"bad-handle"_s);
+            QCOMPARE(admin.request(command, wrong).value(u"code"_s).toString(), u"stale_cursor"_s);
+            QCOMPARE(admin.request(command, args).value(u"code"_s).toString(), u"upstream_unavailable"_s);
+            const auto select = [&](const QJsonObject &page, const QJsonArray &rows) {
+                return admin.request(u"extension-catalogue-direct-action"_s, {
+                    {u"route_id"_s, routeId}, {u"serial"_s, page.value(u"serial"_s)},
+                    {u"action"_s, u"play_now"_s}, {u"detail"_s, detail}, {u"rows"_s, rows},
+                    {u"with_continuation"_s, false}});
+            };
+            QVERIFY(select(first, {0}).value(u"ok"_s).toBool());
+            admin.sendAsyncWithId(command, 93, args);
+            admin.sendAsyncWithId(command, 94, args);
+            admin.flush();
+            const auto retried = admin.readReplies(2);
+            QCOMPARE(retried.size(), 2);
+            const auto second = retried.first();
+            QVERIFY(second.value(u"ok"_s).toBool() && retried.last().value(u"ok"_s).toBool());
+            QCOMPARE(second.value(u"serial"_s), retried.last().value(u"serial"_s));
+            const auto rows = second.value(u"items"_s).toArray();
+            QCOMPARE(rows.size(), 2);
+            QCOMPARE(rows.first().toObject().value(u"occurrence_key"_s).toString(), u"occ-150"_s);
+            QCOMPARE(rows.first().toObject().value(u"added_at_ms"_s).toInteger(), 1700000000150LL);
+            QCOMPARE(admin.request(command, args).value(u"code"_s).toString(), u"stale_cursor"_s);
+            args.insert(u"cursor"_s, second.value(u"next_cursor"_s));
+            const auto last = admin.request(command, args);
+            QVERIFY(last.value(u"ok"_s).toBool());
+            QCOMPARE(last.value(u"items"_s).toArray().size(), 1);
+            QCOMPARE(last.value(u"total_count"_s).toInt(), 153);
+            QCOMPARE(last.value(u"collection_kind"_s).toString(), u"finite"_s);
+            QCOMPARE(last.value(u"ordering"_s).toString(), u"newest-first"_s);
+            QVERIFY(!last.value(u"has_more"_s).toBool());
+            QVERIFY(!select(first, {0}).value(u"ok"_s).toBool());
+            QVERIFY(!select(last, {0, 153}).value(u"ok"_s).toBool());
+            QVERIFY(select(last, {0, 150, 151, 152}).value(u"ok"_s).toBool());
+            const auto tracks = admin.request(u"queue"_s).value(u"tracks"_s).toArray();
+            QCOMPARE(tracks.size(), 4);
+            for (int i = 0; i < 4; ++i)
+                QCOMPARE(tracks.at(i).toObject().value(u"path"_s).toString(),
+                         u"muzaiten-ext:%1/song-%2"_s.arg(extId).arg(i < 2 ? 0 : 149 + i));
+        }
+        QVERIFY(admin.request(u"runtime-shutdown"_s, {{u"wait"_s, true}}).value(u"clean"_s).toBool());
+        return;
+    }
 
     // Load detail page 1 (rows 0..2).
     const QJsonObject detPage1 = admin.request(QStringLiteral("extension-catalogue-detail"), {

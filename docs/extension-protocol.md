@@ -278,7 +278,22 @@ Desktop queries wait for `ready` scoped to the bound connection.
 | --- | --- | --- |
 | `catalogue.page` | `destination`, optional `cursor` | `items` array, `next` string or null, optional `total_count` |
 | `catalogue.search` | `query`, optional `cursor` | `items` array, `next` string or null, optional `total_count` |
-| `catalogue.detail` | `ref` | `item` matching the exact reference and expected subject kind |
+| `catalogue.detail` | `ref`, optional `cursor`, `limit` and `refresh` | `item` matching the exact reference and expected subject kind, optional `items`, `next`, `total_count`, `collection_kind` and `ordering` |
+
+A collection can declare `finite`, `generated` or `unknown` in
+`collection_kind`. Finite pages continue existing membership. A generated
+continuation asks for new recommendations. Omit the total when it is
+unknown. A missing total alone says nothing about whether a collection
+generates music. Use `refresh: true` on a fresh detail request without a
+cursor to request new coverage.
+
+Keep continuation tokens scoped to the query and account. A retryable
+failure must leave the previous page usable. Each successful reply contains
+the next slice. The host retains the combined order for row actions.
+An optional row-level `occurrence_key` identifies a particular appearance
+in the playlist. Identical recordings may have different occurrence keys.
+Supply `added_at_ms` only for an established membership date, in Unix
+milliseconds. `ordering` describes the service's policy for new members.
 
 A null `next` ends pagination. An empty `items` array is a successful result.
 `total_count` is optional (or null) on page and search replies and carries the
@@ -977,7 +992,7 @@ association for the admitted account. History keeps that association until
 the outbox commits it. Recovery uses the selected generation's native
 receipt and the original listen ID.
 
-Events are committed to the separate `state/extensions.sqlite` (schema 3) before
+Events are committed to the separate `state/extensions.sqlite` (schema 5) before
 delivery. Local storage durability is distinct from extension acceptance and
 upstream delivery uncertainty:
 
@@ -1003,12 +1018,15 @@ A sequence delivered only to another extension, an undelivered future sequence
 or an unsolicited acknowledgement is rejected. Duplicate acknowledgements for already
 committed delivery are harmless while their sequence remains in the bounded
 recent-acknowledgement history. Older unsolicited sequences are rejected.
-A restart redelivers all unacknowledged events
+A restart redelivers eligible unacknowledged events to the matching connection
 with their original sequence and idempotency key. Open session checkpoints
 produce a synthetic `ended` event with `reason: interrupted`, `recovered: true`
-and the last persisted progress estimate. Acknowledged rows are eligible for
-pruning after seven days; unacknowledged rows are never automatically pruned.
-Upgrades of `state/extensions.sqlite` from schema 1 to 2 to 3 (or 2 to 3) run
+and the last persisted progress estimate. Acknowledged or explicitly discarded rows are
+eligible for pruning after seven days. Hiding preserves delivery eligibility
+and never authorizes pruning. Pending rows without a safe destination
+stay held without keeping a helper active. Schema 5 stores the hide and
+discard decisions separately from acknowledgement.
+Upgrades of `state/extensions.sqlite` through schema 5 run
 atomically, verify that every unacknowledged row and payload byte is preserved,
 and roll back on any error. Opening a newer unsupported schema leaves the
 database and its journal mode untouched.
@@ -1079,15 +1097,28 @@ and send like/dislike feedback to service-backed playlists over the pipe. When
   and returns `{playlist_id, title, revision, editable, items: [{item, occurrence_key, title, artist?, album?, duration_ms?}], next}`.
   Each `occurrence_key` uniquely identifies one playlist entry instance (for example,
   a service's per-entry `setVideoId`) so duplicate tracks can be moved or removed
-  unambiguously.
+  unambiguously. An optional `added_at_ms` records the membership date.
+  A helper can state `complete`, `collection_kind`, `ordering` and
+  `available_orderings`. The ordering values are `manual`, `newest-first`,
+  `oldest-first` and `top-voted`. Missing ordering is unknown. A playlist
+  summary may omit its revision. Read the selected destination to establish
+  the revision, membership, editability and ordering before preparing a write.
 - **`playlists.apply_diff` (host -> helper):** takes
-  `{connection?, generation?, playlist_id?, expected_revision?, ops: [...]}` where
+  `{connection?, generation?, playlist_id?, expected_revision?, confirm_readd?, ops: [...]}` where
   each op is one of:
   - `{"op": "create", "title": "...", "description"?: "...", "items"?: ["..."]}`
   - `{"op": "rename", "title": "..."}`
   - `{"op": "add", "item": "...", "after_occurrence_key"?: "..."}`
   - `{"op": "move_before", "occurrence_key": "...", "before_occurrence_key"?: "..."}`
   - `{"op": "remove", "occurrence_key": "...", "item"?: "..."}`
+  - `{"op": "set_ordering", "ordering": "manual"}`
+
+  A request that reconstructs a newest-first prefix by removing and
+  re-adding existing occurrences requires a separate date-loss confirmation.
+  The host sends `confirm_readd: true` only for that reviewed operation.
+  Ordering conversion is a separate request. Read the new sequence and
+  prepare a fresh review before moving any entries. For an uncertain write,
+  reconcile the observed result before proposing another operation.
   When `expected_revision` is supplied and no longer matches the remote playlist,
   the helper must refuse the write with error code `revision_conflict` without
   mutating the remote playlist. On success it returns
@@ -1127,6 +1158,7 @@ The runtime handles these commands, with arguments in an `args` object:
 | `extensions-install-update` | `id`, optional `confirm_key` | explicitly downloads and installs a managed release |
 | `extensions-enable` | `id`, optional `grants` array | `accepted: true` after approval is accepted |
 | `extensions-update` | `id`, optional `grants` array | `accepted: true` after the update preserves the account |
+| `extensions-reports` | `id`, `target` from `report_groups`, `action` (`hide`, `retry` or `discard`), `confirmed: true` for discard | rechecks the selected report group and connection |
 | `extensions-disable` | `id`, optional `acknowledge_backlog: true` | retains the backlog |
 | `extensions-connect` | `id` | starts the approved helper to open a connection |
 | `extensions-remove-connection` | `id`, `connection`, `generation` | accepts retirement of the current association |

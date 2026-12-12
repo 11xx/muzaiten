@@ -162,7 +162,30 @@ typedef enum mzt_pl_sb_kind {
     MZT_PL_SB_GROUP_HDR,
     MZT_PL_SB_SNAPSHOT,
     MZT_PL_SB_SPACER,
+    MZT_PL_SB_PROVIDER,
+    MZT_PL_SB_OBSERVED,
 } mzt_pl_sb_kind;
+
+typedef struct mzt_observed_group {
+    char digest[65];
+    int first, last, count;
+    bool folded;
+} mzt_observed_group;
+
+typedef struct mzt_observed_view {
+    char id[128], revision[128], frame_revision[128], frame_id[128];
+    char edit_id[128];
+    uint64_t refresh, seen_refresh, connection, push, detail_serial;
+    char route[128];
+    uint64_t recover_serial, page_serial;
+    char page_revision[128];
+    mzt_observed_group *groups;
+    int *next;
+    uint64_t indexed_serial;
+    char summary[512];
+    size_t group_count;
+    bool requested;
+} mzt_observed_view;
 
 typedef struct mzt_pl_sb_entry {
     mzt_pl_sb_kind kind;
@@ -203,6 +226,7 @@ typedef struct mzt_files_visit {
 
 typedef struct mzt_ext_nav_entry {
     bool is_detail;
+    char observed_account[128];
     bool is_search;
     size_t visit_index;
     char extension_id[96];
@@ -250,6 +274,7 @@ typedef enum mzt_ext_hit_kind {
     MZT_EXT_HIT_SEC_LOAD_MORE,
     MZT_EXT_HIT_PAGE_LOAD_MORE,
     MZT_EXT_HIT_EMPTY_RESTORE_SHELVES,
+    MZT_EXT_HIT_EDIT_OBSERVED,
 } mzt_ext_hit_kind;
 
 typedef struct mzt_ext_hit {
@@ -288,6 +313,8 @@ typedef struct mzt_popup_scroll {
 } mzt_popup_scroll;
 
 typedef struct mzt_ext_carousel_scroll {
+    ush_paging paging;
+    double viewport, card_width, pitch;
     double x;
     double max;
     mzt_overlay_scrollbar sb;
@@ -367,9 +394,15 @@ typedef enum mzt_ext_mgr_hit_kind {
     MZT_MGR_HIT_MANAGE_ITEM,
     MZT_MGR_HIT_STORAGE_ITEM,
     MZT_MGR_HIT_INSTALL_OPEN,
+    MZT_MGR_HIT_REPORT_RETRY,
+    MZT_MGR_HIT_REPORT_HIDE,
+    MZT_MGR_HIT_REPORT_DISCARD,
+    MZT_MGR_HIT_REPORT_CANCEL,
+    MZT_MGR_HIT_REPORT_CONFIRM,
 } mzt_ext_mgr_hit_kind;
 
 typedef struct mzt_ext_mgr_hit {
+    char report_target[65];
     mzt_ext_mgr_hit_kind kind;
     gishur_box rect;
     int ext_index;
@@ -482,6 +515,7 @@ enum {
     ID_FILES_HINT_BAR = 254,
     ID_FILES_HINT_CLOSE = 255,
     ID_EXT_FORWARD = 256,
+    ID_RS_QUEUE_FOOTER = 257,
     ID_EXPLORER_DRAWER = 300,    /* LibraryMusicExplorer inline tracklist drawer */
     ID_EXPLORER_HDR = 301,
     ID_EXPLORER_ROW_BASE = 1000000,  /* Dynamic, clipped drawer hit IDs */
@@ -575,7 +609,15 @@ enum {
     ID_EXT_MIX_ROW_BASE = 641, /* 641..659 */
 
     /* Playlists toolbar buttons (Play, New, Rename, Delete / Restore) */
-    ID_PL_BTN_BASE = 700, /* 700..709 */
+    ID_PL_BTN_BASE = 700, /* 700..703 */
+    ID_OBS_PLAY = 711,
+    ID_OBS_OPEN,
+    ID_OBS_EXPORT,
+    ID_OBS_EDIT,
+    ID_OBS_OLDER,
+    ID_OBS_NEWER,
+    ID_OBS_CURRENT,
+    ID_OBS_RECOVER,
 
     /* Extension retry & dynamic destination pills */
     ID_EXT_RETRY_BTN = 710,
@@ -743,6 +785,7 @@ enum {
     SEARCH_CARD_H = 74,
     FACET_ROW_H = 18,
     RS_QUEUE_ROW_H = 18,
+    QUEUE_FOOTER_H = 32,
 };
 
 enum {
@@ -1011,6 +1054,7 @@ typedef struct mzt_text_wrap_entry {
 } mzt_text_wrap_entry;
 
 typedef struct mzt_gishur_scroll_cache {
+    bool observed_queue;
     bool valid;
     uint64_t skin_rev;
     float small_px;
@@ -1042,6 +1086,7 @@ typedef struct mzt_gishur_scroll_cache {
     float drawer_h;
     int rs_q_vis;
     int rs_q_row_h;
+    bool rs_footer;
     uint32_t node_count;
     char active_ext_name[128];
     char attn_lbl[160];
@@ -1061,7 +1106,6 @@ typedef struct mzt_presolve_cache {
     mzt_sheet sheet;
     bool has_active_job;
     bool live_playlists;
-    bool dynamic_queue_has_more;
     bool queue_synced_banner;
     bool library_music_explorer;
     int history_subtab;
@@ -1215,6 +1259,8 @@ struct mzt_ui {
     bool locate_queue;
     bool locate_loading;
     int selected_playlist;
+    mzt_observed_view observed;
+    uint64_t observed_saved_rev;
     int64_t selected_playlist_id;
     char selected_playlist_core_id[128];
     char selected_playlist_name[192];
@@ -1335,7 +1381,6 @@ struct mzt_ui {
 
     /* QueueScreen Extension Radio Tuner bar hit boxes */
     gishur_box last_tuner_bar_box;
-    gishur_box last_tuner_load_more_box;
     gishur_box last_tuner_close_box;
     gishur_box *tuner_chip_boxes;
     int tuner_chip_box_count;
@@ -1347,7 +1392,16 @@ struct mzt_ui {
     mzt_track_navigation rs_info_navigation;
     uint64_t rs_info_track_gen;
     int rs_info_hover_field;
-    gishur_box last_rs_load_more_box;
+    gishur_box last_queue_load_more_box, last_rs_load_more_box;
+    uint64_t queue_button_revision, queue_button_connection, queue_button_incarnation;
+    double queue_wheel_ms, rs_queue_wheel_ms;
+    ush_paging queue_pages, rs_queue_pages;
+    struct {
+        uint64_t ticket, connection, incarnation, revision;
+        int total;
+        bool sidebar, had_cursor;
+        char session[sizeof(((mzt_ipc_state *)0)->queue_session_id)];
+    } queue_request;
 
     /* PlayerBar StopAfter indicator & NavigationBar extension attention badge */
     gishur_box last_pb_stop_after_box;
@@ -1658,9 +1712,23 @@ struct mzt_ui {
     int ext_disc_shelf_cap;
     int ext_dest_overflow_ids[64];
     int ext_dest_overflow_count;
-    char ext_auto_paginated_cursor[96];
+    ush_paging ext_paging;
+    uint64_t ext_page_ticket;
+    size_t ext_page_start_count;
+    int ext_page_section;
+    bool ext_page_measured;
+    float ext_page_width, ext_page_height;
+    double ext_input_ms;
+    int ext_input_section;
+    uint64_t ext_menu_content;
+    bool ext_menu_cached;
     float ext_last_hero_full_h;
     float ext_last_vp_h;
+    char ext_cache_anchor[65];
+    uint64_t ext_cache_content, ext_cache_connection;
+    double ext_cache_offset;
+    int ext_cache_ordinal;
+    bool ext_cache_repaint;
     p6_text_input ext_search_input;
     double ext_scroll_y;
     double last_ext_max_scroll;
@@ -1684,6 +1752,9 @@ struct mzt_ui {
     bool ext_mgr_manage_open;
     bool ext_mgr_storage_open;
     char ext_disable_target[96];
+    gishur_box report_warning_box;
+    char report_warning_id[96], report_confirm[65], report_focus[65];
+    mzt_ext_mgr_hit_kind report_focus_kind;
     gishur_box ext_disable_confirm_box;
     gishur_box ext_disable_cancel_box;
     uint64_t picker_epoch;
@@ -2028,6 +2099,17 @@ void mzt_ui_set_notice(mzt_ui *ui, const char *msg);
 void mzt_ui_set_notice_ex(mzt_ui *ui, const char *msg, bool is_error, bool is_warning, int timeout_ms);
 bool mzt_ui_persist_workspace_runtime(mzt_ui *ui);
 void mzt_playlist_sync_marks(mzt_ui *ui, const mzt_ipc_state *st);
+const mzt_json *mzt_observed_record(const mzt_ui *ui, const mzt_ipc_state *st);
+const char *mzt_observed_extension_id(const mzt_ipc_state *st);
+bool mzt_observed_select(mzt_ui *ui, mzt_ipc *ipc, int row);
+bool mzt_observed_frame_current(const mzt_ui *ui, const mzt_ipc_state *st);
+void mzt_observed_action(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win, uint64_t action);
+bool mzt_observed_play(mzt_ui *ui, mzt_ipc *ipc, int row);
+void mzt_observed_page_input(mzt_ui *ui, mzt_ipc *ipc, double delta);
+const char *mzt_observed_label(const mzt_ui *ui, const mzt_ipc_state *st, uint64_t action);
+bool mzt_observed_toggle(mzt_ui *ui, int group, const char *digest);
+int mzt_observed_group_index(mzt_ui *ui, const mzt_json *summary);
+const char *mzt_obs_text(const mzt_json *row, const char *key);
 bool mzt_playlist_rows_current(const mzt_ui *ui, const mzt_ipc_state *st);
 int mzt_playlist_source_row(const mzt_ui *ui, const mzt_ipc_state *st, int row);
 int mzt_playlist_display_row(const mzt_ui *ui, const mzt_ipc_state *st, int source);
@@ -2204,6 +2286,12 @@ bool mzt_reference_key_visible(const mzt_ui *ui, int tab, const char *key);
 bool mzt_ui_invoke_ctx_action(mzt_ui *ui, int item_idx, mzt_ipc *ipc, SDL_Window *win);
 bool mzt_ui_open_context_menu_at(mzt_ui *ui, float mx, float my, const mzt_ipc_state *st);
 bool mzt_rs_queue_focused(const mzt_ui *ui);
+void mzt_queue_page_sync(mzt_ui *ui, mzt_ipc *ipc);
+void mzt_queue_page_passive(mzt_ui *ui);
+static inline const char *mzt_queue_more_label(const mzt_ui *ui, const mzt_ipc_state *st) {
+    if (mzt_queue_busy(st)) return "Loading more tracks...";
+    return ui->queue_pages.blocked || ui->rs_queue_pages.blocked ? "Retry loading tracks" : "Load more tracks";
+}
 int mzt_rs_queue_row_height(const mzt_ui *ui);
 void mzt_queue_frame_sync(mzt_ui *ui, const mzt_ipc_state *st);
 void mzt_rs_queue_sync(mzt_ui *ui, const mzt_ipc_state *st);
@@ -2289,6 +2377,11 @@ double mzt_menu_reveal(double y, double top, double height, double viewport);
 void mzt_popup_scroll_reset(mzt_ui *ui, mzt_popup_scroll_id id);
 const mzt_popup_rect *mzt_popup_scroll_viewport(const mzt_ui *ui, mzt_popup_scroll_id id);
 void mzt_ext_carousel_scroll_by(mzt_ui *ui, int sec_idx, double delta_px, bool immediate, double now_ms);
+void mzt_ext_page_input(mzt_ui *ui, mzt_ipc *ipc, int section, double delta, bool manual);
+void mzt_ext_page_layout(mzt_ui *ui, const mzt_ipc_state *st, const gishur_box *viewport);
+void mzt_ext_page_sync(mzt_ui *ui, mzt_ipc *ipc);
+void mzt_ext_cache_layout(mzt_ui *ui, const mzt_ipc_state *st);
+const char *mzt_ext_page_label(const mzt_ipc_state *st, const mzt_ext_section *shelf);
 void mzt_ext_cancel_carousel_scrolls(mzt_ui *ui);
 void mzt_ext_carousels_clear(mzt_ui *ui);
 bool mzt_ext_carousels_push(mzt_ui *ui, int sec_idx, const gishur_box *rect);

@@ -50,6 +50,7 @@ typedef enum mzt_dialog_id {
     MZT_DLG_REMOTE_PUSH,
     MZT_DLG_ANNOTATION_DETAILS,
     MZT_DLG_PLAYLIST_METADATA,
+    MZT_DLG_OBSERVED_EDIT,
     MZT_DLG_COUNT
 } mzt_dialog_id;
 
@@ -64,6 +65,7 @@ typedef enum mzt_dlg_hit_kind {
     MZT_DHIT_STARS,
     MZT_DHIT_TAB,
     MZT_DHIT_COMBO,
+    MZT_DHIT_INFO,
 } mzt_dlg_hit_kind;
 
 enum {
@@ -114,6 +116,7 @@ typedef struct mzt_keybinding {
 typedef enum mzt_playlist_dialog_action {
     MZT_PLAYLIST_DIALOG_IMPORT_PORTABLE,
     MZT_PLAYLIST_DIALOG_EXPORT,
+    MZT_PLAYLIST_DIALOG_EXPORT_OBSERVED,
     MZT_PLAYLIST_DIALOG_EXPORT_HISTORY,
     MZT_PLAYLIST_DIALOG_EXPORT_LIBRARY,
     MZT_PLAYLIST_DIALOG_EDIT_COMMENT,
@@ -239,9 +242,9 @@ typedef struct mzt_dialog_state {
     char review_split[128];
     mzt_confirm_action confirm_action;
     int extension_workflow;
-    int remote_stage;
-    uint64_t remote_queue_revision;
-    bool remote_include_ephemeral;
+    struct mzt_playlist_editor *editor;
+    int editor_focus;
+    bool editor_remote;
     int64_t confirm_id;
     uint64_t confirm_connection;
     mzt_scrobbler_dest confirm_scrobbler;
@@ -336,6 +339,7 @@ typedef struct mzt_dialog_state {
     int64_t pl_item_id;
     char pl_occurrence[128], pl_recording[128];
     char pl_context[640];
+    char pl_observed_id[128], pl_observed_revision[128];
     char pl_last_added[PATH_MAX];
     int pl_selection, pl_first, pl_last_first, pl_visible, pl_rows, pl_format;
     gishur_box pl_list;
@@ -357,7 +361,8 @@ void mzt_dialogs_confirm(mzt_ui *ui, mzt_confirm_action action, const mzt_playli
 void mzt_dialogs_confirm_playlist_selection(mzt_ui *ui, mzt_confirm_playlist *items, size_t count,
                                             mzt_ipc *ipc, SDL_Window *win);
 void mzt_dialogs_open_rating_review(mzt_ui *ui, const char *path, mzt_ipc *ipc, SDL_Window *win);
-void mzt_dialogs_open_remote_push(mzt_ui *ui, bool include_ephemeral, mzt_ipc *ipc, SDL_Window *win);
+void mzt_dialogs_open_observed_edit(mzt_ui *ui, const char *id, mzt_ipc *ipc, SDL_Window *win);
+void mzt_dialogs_open_remote_push(mzt_ui *ui, mzt_ipc *ipc, SDL_Window *win);
 void mzt_dialogs_open_extension_workflow(mzt_ui *ui, const char *id, int workflow, mzt_ipc *ipc, SDL_Window *win);
 void mzt_dialogs_open_annotation(mzt_ui *ui, const char *path, const char *connection,
                                  mzt_ipc *ipc, SDL_Window *win);

@@ -12,9 +12,16 @@
 
 class QSqlDatabase;
 
+struct ExtensionReportGroup {
+    QString extension, connection;
+    qint64 count = 0, oldestMs = 0, lastSequence = 0, visible = 0, oldestVisibleMs = 0;
+    bool operator==(const ExtensionReportGroup &) const = default;
+};
+enum class ExtensionReportAction { ValidateRetry, Hide, Discard };
 struct ExtensionBacklog {
     QString extension;
     qint64 count = 0, oldestMs = 0;
+    QVector<ExtensionReportGroup> groups;
 };
 struct ExtensionOutboxEvent {
     qint64 sequence = 0;
@@ -68,7 +75,7 @@ struct ExtensionConnectionOperation {
 class ExtensionOutbox final : public QObject {
     Q_OBJECT
 public:
-    static constexpr int currentSchemaVersion = 4;
+    static constexpr int currentSchemaVersion = 5;
     using Completion = std::function<void(bool, QString)>;
     using MigrationHook = std::function<bool(QSqlDatabase &)>;
     explicit ExtensionOutbox(QString path, QObject *parent = nullptr);
@@ -84,6 +91,8 @@ public:
                               std::function<void(QVector<ExtensionOutboxEvent>, QString)> done);
     void acknowledge(QString extension, QVector<qint64> delivered, Completion done);
     void backlogs(std::function<void(QVector<ExtensionBacklog>, QString)> done);
+    void manageReports(ExtensionReportGroup group, ExtensionConnectionRef current, qsizetype connections,
+                       ExtensionReportAction action, Completion done);
     void correlateListen(ExtensionSessionListen correlation, Completion done);
     void listenForSession(QString extension, QString session,
                           std::function<void(std::optional<ExtensionSessionListen>, QString)> done);

@@ -1675,11 +1675,18 @@ void QueueSession::finishExtensionEnqueue(const CoreCommandOutcome *outcome, boo
                 && m_queueSourceKind == QStringLiteral("queue")
                 && m_savedStructureFingerprint == currentQueueStructureFingerprint()
                 && m_coreCursor == std::pair{m_player.queueIndex(), m_player.playNextInsertIndex()};
-            markQueueAsSpontaneous(m_queueId.isEmpty() ? QString::fromStdString(outcome->committedQueueKey) : m_queueId);
+            if (!hasObservedLink())
+                markQueueAsSpontaneous(m_queueId.isEmpty() ? QString::fromStdString(outcome->committedQueueKey) : m_queueId);
             const bool wasSuppressed = std::exchange(m_suppressPlaylistMirror, true);
             if (!placements.isEmpty()) m_player.restoreEnqueuedTracks(placements);
             else if (playNext && m_player.queueIndex() >= 0) m_player.playTracksNext(tracks);
             else m_player.appendTracks(tracks);
+            if (playNext && hasObservedLink()) {
+                QStringList detours;
+                for (const auto &row : m_player.queue())
+                    if (!present.contains(row.queueOccurrenceId)) detours.append(row.queueOccurrenceId);
+                markDetours(detours);
+            }
             m_suppressPlaylistMirror = wasSuppressed;
             if (matchesCommittedBase) {
                 m_savedStructureFingerprint = currentQueueStructureFingerprint();
@@ -1691,27 +1698,33 @@ void QueueSession::finishExtensionEnqueue(const CoreCommandOutcome *outcome, boo
         scheduleQueueStateSave();
 }
 
-void QueueSession::restoreEphemeralIds(const QJsonArray &ids)
+void QueueSession::restoreEphemeralIds(const QJsonArray &ids, const QJsonArray &generated)
 {
+    QSet<QString> live;
+    for (const auto &track : m_player.queue()) live.insert(track.queueOccurrenceId);
     for (const auto &id : ids) {
         const auto occurrence = id.toString();
-        if (!occurrence.isEmpty() && m_player.indexOfOccurrence(occurrence) >= 0) {
+        if (!occurrence.isEmpty() && live.contains(occurrence)) {
             m_explicitEphemeralIds.insert(occurrence);
             m_ephemeralOccurrenceIds.insert(occurrence);
         }
     }
+    for (const auto &id : generated)
+        if (m_explicitEphemeralIds.contains(id.toString())) m_generatedIds.insert(id.toString());
 }
 
 void QueueSession::saveCoreEphemeralIds()
 {
     if (m_explicitEphemeralIds.isEmpty() && m_savedEphemeralJson.isEmpty()) return;
-    QJsonArray ids;
+    QJsonArray ids, generated;
     for (const auto &track : m_player.queue()) {
         if (m_explicitEphemeralIds.contains(track.queueOccurrenceId)) ids.append(track.queueOccurrenceId);
+        if (m_generatedIds.contains(track.queueOccurrenceId)) generated.append(track.queueOccurrenceId);
     }
     const auto key = QStringLiteral("queue.ephemeral");
     const auto encoded = ids.isEmpty() ? QString{} : QString::fromUtf8(QJsonDocument(
-        QJsonObject{{QStringLiteral("key"), m_queueId}, {QStringLiteral("ids"), ids}}).toJson(QJsonDocument::Compact));
+        QJsonObject{{QStringLiteral("key"), m_queueId}, {QStringLiteral("ids"), ids},
+                    {QStringLiteral("generated"), generated}}).toJson(QJsonDocument::Compact));
     if (encoded == m_savedEphemeralJson) return;
     if (encoded.isEmpty() ? m_state.removeSetting(key) : m_state.setSetting(key, encoded)) {
         m_savedEphemeralJson = encoded;
@@ -1843,8 +1856,8 @@ QByteArray QueueSession::currentQueueStructureFingerprint() const
         if (track.extensionEntities)
             hash.addData(QJsonDocument(trackEntitiesJson(*track.extensionEntities)).toJson(QJsonDocument::Compact));
         addInt(track.extensionEntities.has_value());
+        addString(track.queueOccurrenceId);
         if (m_core) {
-            addString(track.queueOccurrenceId);
             addString(m_playlistLinks.value(track.queueOccurrenceId));
             addString(display.title);
             addString(display.artistName);
@@ -1921,10 +1934,12 @@ bool QueueSession::loadQueueState()
             if (m_extensionTrackHydrator) m_extensionTrackHydrator(tracks);
             StartupTiming::mark("queue_extension_metadata_read");
             m_player.resetQueue(tracks, static_cast<int>(meta.currentIndex), static_cast<int>(meta.playNextIndex));
+            restoreObservedQueue();
             m_savedEphemeralJson = m_state.setting(QStringLiteral("queue.ephemeral"));
             const auto detours = QJsonDocument::fromJson(m_savedEphemeralJson.toUtf8()).object();
             if (detours.value(QStringLiteral("key")).toString() == m_queueId) {
-                restoreEphemeralIds(detours.value(QStringLiteral("ids")).toArray());
+                restoreEphemeralIds(detours.value(QStringLiteral("ids")).toArray(),
+                                    detours.value(QStringLiteral("generated")).toArray());
             }
             StartupTiming::mark("queue_model_inserted");
             if (m_extensionQueueRestored) m_extensionQueueRestored();
@@ -1985,7 +2000,9 @@ bool QueueSession::loadQueueState()
     m_queueSourceName = root.value(QStringLiteral("queueSourceName")).toString();
     m_player.resetQueue(tracks, savedIndex,
                          cursorSource.value(QStringLiteral("playNextInsertIndex")).toInt(savedIndex + 1));
-    restoreEphemeralIds(root.value(QStringLiteral("ephemeral")).toArray());
+    restoreEphemeralIds(root.value(QStringLiteral("ephemeral")).toArray(),
+                        root.value(QStringLiteral("generated")).toArray());
+    restoreObservedQueue();
     StartupTiming::mark("queue_model_inserted");
     if (m_extensionQueueRestored) m_extensionQueueRestored();
     m_restored = true;
@@ -1996,6 +2013,7 @@ void QueueSession::saveQueueState()
 {
     m_saveTimer->stop();
     if (!m_restored) return;
+    saveObservedQueue();
     if (m_core) {
         if (m_pendingExtensionEnqueues) {
             m_deferredQueueSave = true;
@@ -2014,17 +2032,19 @@ void QueueSession::saveQueueState()
     // leaves a cursor at most one save stale, and the load side clamps it.
     const QByteArray fingerprint = currentQueueStructureFingerprint();
     if (fingerprint != m_savedStructureFingerprint) {
-        QJsonArray tracks, ephemeral;
+        QJsonArray tracks, ephemeral, generated;
         for (const Track &track : m_player.queue()) {
             auto stored = trackToJson(track);
+            stored.insert(QStringLiteral("occurrenceId"), track.queueOccurrenceId);
+            if (m_generatedIds.contains(track.queueOccurrenceId)) generated.append(track.queueOccurrenceId);
             if (m_explicitEphemeralIds.contains(track.queueOccurrenceId)) {
-                stored.insert(QStringLiteral("occurrenceId"), track.queueOccurrenceId);
                 ephemeral.append(track.queueOccurrenceId);
             }
             tracks.append(stored);
         }
         QJsonObject root;
         if (!ephemeral.isEmpty()) root.insert(QStringLiteral("ephemeral"), ephemeral);
+        if (!generated.isEmpty()) root.insert(QStringLiteral("generated"), generated);
         root.insert(QStringLiteral("tracks"), tracks);
         root.insert(QStringLiteral("queueId"), m_queueId);
         root.insert(QStringLiteral("queueSourceKind"), m_queueSourceKind);
@@ -2425,6 +2445,10 @@ void QueueSession::setQueueIdentity(const QString &id, const QString &kind,
                                           qint64 playlistId, const QString &name, const QString &coreId)
 {
     const QString normalizedKind = normalizedQueueSourceKind(kind);
+    if (id != m_queueId || normalizedKind != m_queueSourceKind) {
+        if (hasObservedLink()) unlinkObservedQueue();
+        m_generatedIds.clear();
+    }
     const qint64 nextPlaylistId = normalizedKind == QStringLiteral("playlist") ? playlistId : 0;
     const QString nextCoreId = normalizedKind == QStringLiteral("playlist") ? coreId : QString{};
     const bool playlistTargetChanged = normalizedKind != m_queueSourceKind
@@ -3062,7 +3086,7 @@ QueueSession::PreconditionStatus QueueSession::resetQueueToBasePlaylistFenced(
 
 void QueueSession::syncQueueIdentity()
 {
-    if (m_player.queue().isEmpty()) {
+    if (m_player.queue().isEmpty() && !hasObservedLink()) {
         setQueueIdentity({});
     } else {
         ensureCurrentQueueIdentity();
@@ -3153,7 +3177,7 @@ void QueueSession::prepareQueueForLibraryInjection(const Track &track)
     // Player-selected library/radio tracks stay queue-only in a playlist session
     // and are tagged as ephemeral detours so they stay out of playlist diffs by default.
     if (track.path.isEmpty()) return;
-    if (m_queueSourceKind == QStringLiteral("playlist")) {
+    if (m_queueSourceKind == QStringLiteral("playlist") || hasObservedLink()) {
         if (!track.queueOccurrenceId.isEmpty()) {
             m_ephemeralOccurrenceIds.insert(track.queueOccurrenceId);
         } else {

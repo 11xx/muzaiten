@@ -153,6 +153,7 @@ struct ExtensionPlaylistItem {
     QString item;
     QString occurrenceKey;
     Track track;
+    std::optional<qint64> addedAtMs;
 };
 struct ExtensionPlaylistDetail {
     QString playlistId;
@@ -161,9 +162,14 @@ struct ExtensionPlaylistDetail {
     bool editable = false;
     QVector<ExtensionPlaylistItem> items;
     QString nextCursor;
+    bool complete = false;
+    QString collectionKind;
+    QString ordering;
+    QStringList availableOrderings;
+    int totalCount = -1;
 };
 struct ExtensionPlaylistDiffOp {
-    QString op; // "create", "rename", "add", "move_before", "remove"
+    QString op; // "create", "rename", "add", "move_before", "remove", "set_ordering"
     QString item;
     QString occurrenceKey;
     QString beforeOccurrenceKey;
@@ -171,10 +177,12 @@ struct ExtensionPlaylistDiffOp {
     QString title;
     QString description;
     QStringList items;
+    QString ordering;
 
     QJsonObject toJson() const
     {
         QJsonObject obj{{QStringLiteral("op"), op}};
+        if (!ordering.isEmpty()) obj.insert(QStringLiteral("ordering"), ordering);
         if (!item.isEmpty()) obj.insert(QStringLiteral("item"), item);
         if (!occurrenceKey.isEmpty()) obj.insert(QStringLiteral("occurrence_key"), occurrenceKey);
         if (!beforeOccurrenceKey.isEmpty()) obj.insert(QStringLiteral("before_occurrence_key"), beforeOccurrenceKey);

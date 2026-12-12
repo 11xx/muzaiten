@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "ipc.h"
+#include "ui_catalogue_cache.h"
 #include "json.h"
 
 #include <SDL3/SDL.h>
@@ -240,6 +241,9 @@ struct mzt_ipc {
     size_t pending_cap;
     int art_inflight;
     int64_t next_detail_serial;
+    int64_t ext_request_seq;
+    int64_t ext_accounts_seq;
+    mzt_catalogue_cache catalogue;
     int64_t active_detail_serial;
     int64_t properties_detail_serial;
 
@@ -1620,10 +1624,18 @@ static void extract_year_4(const char *date_str, char out_year[16]) {
     out_year[n] = '\0';
 }
 
+static void parse_queue_continuation(mzt_ipc_state *s, const mzt_json *obj) {
+    const mzt_json *kind = mzt_json_get(obj, "queue_continuation_kind");
+    if (kind != NULL)
+        copy_str(s->queue_continuation_kind, sizeof(s->queue_continuation_kind), mzt_json_str(kind, "unknown"));
+    s->queue_can_generate = mzt_json_bool(mzt_json_get(obj, "queue_can_generate"), s->queue_can_generate);
+}
+
 static void parse_dynamic_queue_fields(mzt_ipc_state *s, const mzt_json *obj) {
     if (s == NULL || obj == NULL || obj->type != MZT_JSON_OBJECT) return;
     const mzt_json *qobj = mzt_json_get(obj, "queue");
     if (qobj != NULL && qobj->type == MZT_JSON_OBJECT) {
+        parse_queue_continuation(s, qobj);
         if (mzt_json_get(qobj, "dynamic_queue_has_more") != NULL) {
             s->dynamic_queue_has_more = mzt_json_bool(mzt_json_get(qobj, "dynamic_queue_has_more"),
                                                       s->dynamic_queue_has_more);
@@ -1646,6 +1658,7 @@ static void parse_dynamic_queue_fields(mzt_ipc_state *s, const mzt_json *obj) {
                                                        s->dynamic_queue_generated);
         }
     }
+    parse_queue_continuation(s, obj);
     if (mzt_json_get(obj, "dynamic_queue_has_more") != NULL) {
         s->dynamic_queue_has_more = mzt_json_bool(mzt_json_get(obj, "dynamic_queue_has_more"),
                                                   s->dynamic_queue_has_more);
@@ -1932,6 +1945,11 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
     const mzt_json *sa = mzt_json_get(status_obj, "stop_after");
     if (sa != NULL && sa->type == MZT_JSON_OBJECT) apply_stop_after_reply(c, sa);
 
+    const char *observed = mzt_json_str(mzt_json_get(status_obj, "queue_observed_id"), NULL);
+    if (observed != NULL || mzt_json_get(status_obj, "queue_source") != NULL) {
+        copy_str(s->queue_observed_id, sizeof(s->queue_observed_id),
+                 observed && strlen(observed) < sizeof(s->queue_observed_id) ? observed : "");
+    }
     const int64_t old_playlist_id = s->queue_source_playlist_id;
     char old_source_core[sizeof(s->queue_source_core_id)];
     copy_str(old_source_core, sizeof(old_source_core), s->queue_source_core_id);
@@ -1939,6 +1957,7 @@ static void apply_status_obj_ex(mzt_ipc *c, const mzt_json *status_obj, const mz
     const mzt_json *q_obj = mzt_json_get(status_obj, "queue");
     bool has_explicit_qps = false;
     if (qs != NULL && qs->type == MZT_JSON_OBJECT) {
+        copy_str(s->queue_session_id, sizeof(s->queue_session_id), mzt_json_str(mzt_json_get(qs, "id"), ""));
         s->queue_live_mirror = mzt_json_bool(mzt_json_get(qs, "live_mirror"), false);
         copy_str(s->queue_source_name, sizeof(s->queue_source_name),
                  mzt_json_str(mzt_json_get(qs, "name"), ""));
@@ -4678,6 +4697,8 @@ static void free_extensions_array(mzt_ipc_state *s) {
         s->extensions[i].destination_count = 0;
         s->extensions[i].destination_cap = 0;
         free(s->extensions[i].connections);
+        free(s->extensions[i].reports);
+        s->extensions[i].reports = NULL;
         s->extensions[i].connections = NULL;
         s->extensions[i].connection_count = 0;
         s->extensions[i].connection_cap = 0;
@@ -4729,6 +4750,7 @@ static mzt_ext_section *alloc_ext_section(mzt_ipc_state *s) {
     sec->title[0] = '\0';
     sec->is_list = false;
     sec->has_more = false;
+    sec->load_failed = false;
     sec->next_cursor[0] = '\0';
     sec->row_count = 0;
     return sec;
@@ -4991,6 +5013,36 @@ static void apply_ext_signin_reply(mzt_ipc *c, const mzt_json *msg) {
     }
 }
 
+static void parse_report_groups(mzt_ext_info *dst, const mzt_json *groups) {
+    dst->report_warnings = dst->outbox_backlog;
+    if (!groups || groups->type != MZT_JSON_ARRAY) return;
+    const size_t count = mzt_json_len(groups);
+    if (count == 0U) {
+        dst->report_warnings = 0;
+        return;
+    }
+    dst->reports = calloc(count, sizeof(*dst->reports));
+    if (!dst->reports) return;
+    dst->report_warnings = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const mzt_json *row = mzt_json_at(groups, i);
+        const char *target = mzt_json_str(mzt_json_get(row, "target"), "");
+        if (strlen(target) != 64U || strspn(target, "0123456789abcdef") != 64U) continue;
+        mzt_report_group *group = &dst->reports[dst->report_count];
+        group->count = mzt_json_i64(mzt_json_get(row, "count"), 0);
+        group->visible = mzt_json_i64(mzt_json_get(row, "visible"), 0);
+        if (group->count <= 0 || group->visible < 0 || group->visible > group->count ||
+            group->visible > INT64_MAX - dst->report_warnings) continue;
+        copy_str(group->target, sizeof(group->target), target);
+        copy_str(group->connection, sizeof(group->connection), mzt_json_str(mzt_json_get(row, "connection"), ""));
+        copy_str(group->reason, sizeof(group->reason), mzt_json_str(mzt_json_get(row, "reason"), "unavailable"));
+        group->oldest_ms = mzt_json_i64(mzt_json_get(row, "oldest_ms"), 0);
+        group->can_retry = mzt_json_bool(mzt_json_get(row, "can_retry"), false);
+        dst->report_warnings += group->visible;
+        dst->report_count++;
+    }
+}
+
 static void apply_extensions_list_reply(mzt_ipc *c, const mzt_json *msg) {
     mzt_ipc_state *s = &c->st;
     size_t prev_browsable = 0U;
@@ -5047,6 +5099,7 @@ static void apply_extensions_list_reply(mzt_ipc *c, const mzt_json *msg) {
             int saved_acap = dst->action_cap;
             mzt_ext_readiness *saved_readiness = dst->readiness;
             size_t saved_readiness_cap = dst->readiness_cap;
+            free(dst->reports);
             memset(dst, 0, sizeof(*dst));
             dst->readiness = saved_readiness;
             dst->readiness_cap = saved_readiness_cap;
@@ -5078,6 +5131,7 @@ static void apply_extensions_list_reply(mzt_ipc *c, const mzt_json *msg) {
 
             dst->outbox_backlog = (int)mzt_json_i64(mzt_json_get(e, "outbox_backlog"), 0);
             dst->oldest_unacked_ms = mzt_json_i64(mzt_json_get(e, "oldest_unacked_ms"), 0);
+            parse_report_groups(dst, mzt_json_get(e, "report_groups"));
             const mzt_json *readiness = mzt_json_get(e, "readiness");
             size_t readiness_count = mzt_json_len(readiness);
             if (readiness_count > dst->readiness_cap) {
@@ -5333,6 +5387,11 @@ static void parse_ext_item(const mzt_json *it, int row_index, uint64_t serial, m
         }
     }
     copy_str(dst->released, sizeof(dst->released), mzt_json_str(mzt_json_get(it, "released"), ""));
+    const char *occurrence = mzt_json_str(mzt_json_get(it, "occurrence_key"), "");
+    if (strlen(occurrence) < sizeof(dst->occurrence_key))
+        copy_str(dst->occurrence_key, sizeof(dst->occurrence_key), occurrence);
+    int64_t added = mzt_json_i64(mzt_json_get(it, "added_at_ms"), 0);
+    dst->added_at_ms = added > 0 ? added : 0;
     double dms = mzt_json_num(mzt_json_get(it, "duration_ms"), 0.0);
     dst->duration_sec = dms > 0.0 ? dms / 1000.0 : mzt_json_num(mzt_json_get(it, "duration"), 0.0);
     dst->track_number = (int)mzt_json_i64(mzt_json_get(it, "track_number"), 0);
@@ -5426,7 +5485,6 @@ static void collect_ext_components(mzt_ipc_state *s, const mzt_json *comps,
         }
 
         if (strcasecmp(kind, "action") == 0) {
-            if (append_mode && s->ext_in_detail) continue;
             const char *act_name = mzt_json_str(mzt_json_get(cp, "action"), "unavailable");
             if (label[0] != '\0' && strcasecmp(act_name, "unavailable") != 0) {
                 mzt_ext_comp_action act;
@@ -5437,11 +5495,26 @@ static void collect_ext_components(mzt_ipc_state *s, const mzt_json *comps,
                 copy_str(act.preference, sizeof(act.preference), mzt_json_str(mzt_json_get(cp, "preference"), ""));
                 act.action_index = (int)mzt_json_i64(mzt_json_get(cp, "action_index"), 0);
                 int raw_row = (int)mzt_json_i64(mzt_json_get(cp, "action_row"), -1);
-                act.action_row = raw_row >= 0 ? (raw_row + (int)row_base_offset) : -1;
+                if (!s->ext_in_detail && raw_row >= 0 &&
+                    (size_t)raw_row >= s->ext_item_count - row_base_offset) continue;
+                act.action_row = raw_row < 0 || s->ext_in_detail ? raw_row : raw_row + (int)row_base_offset;
                 act.rating = (int)mzt_json_i64(mzt_json_get(cp, "rating"), -1);
                 act.section_index = active_sec_idx;
                 act.serial = msg_serial;
-                (void)ext_actions_push(s, &act);
+                bool repeated = false;
+                if (append_mode && s->ext_in_detail) {
+                    for (size_t k = 0; k < s->ext_action_count; ++k) {
+                        const mzt_ext_comp_action *prior = &s->ext_actions[k];
+                        if (prior->section_index == act.section_index && prior->action_row == act.action_row &&
+                            prior->rating == act.rating && !strcmp(prior->label, act.label) &&
+                            !strcmp(prior->action, act.action) && !strcmp(prior->target, act.target) &&
+                            !strcmp(prior->preference, act.preference)) {
+                            repeated = true;
+                            break;
+                        }
+                    }
+                }
+                if (!repeated) (void)ext_actions_push(s, &act);
             }
             continue;
         }
@@ -5494,18 +5567,14 @@ static void collect_ext_components(mzt_ipc_state *s, const mzt_json *comps,
             }
             if (sec != NULL) {
                 const char *scur = mzt_json_str(mzt_json_get(cp, "next_cursor"), "");
-                if (scur[0] != '\0') copy_str(sec->next_cursor, sizeof(sec->next_cursor), scur);
-                sec->has_more = (sec->next_cursor[0] != '\0') ||
-                                mzt_json_bool(mzt_json_get(cp, "has_more"), false);
+                copy_str(sec->next_cursor, sizeof(sec->next_cursor),
+                         strlen(scur) < sizeof(sec->next_cursor) ? scur : "");
+                sec->has_more = sec->next_cursor[0] != '\0';
                 size_t nr = mzt_json_len(rows);
                 for (size_t j = 0; j < nr; ++j) {
                     int ridx = (int)mzt_json_i64(mzt_json_at(rows, j), -1);
-                    if (ridx >= 0) {
-                        int shifted = ridx + (int)row_base_offset;
-                        if ((size_t)shifted < s->ext_item_count) {
-                            if (!ext_section_push_row(sec, shifted)) break;
-                        }
-                    }
+                    if (ridx >= 0 && (size_t)ridx < s->ext_item_count - row_base_offset &&
+                        !ext_section_push_row(sec, ridx + (int)row_base_offset)) break;
                 }
                 active_sec_idx = this_sec_idx;
             }
@@ -5519,37 +5588,86 @@ static void collect_ext_components(mzt_ipc_state *s, const mzt_json *comps,
     }
 }
 
-static void apply_ext_catalogue_page(mzt_ipc *c, const pending_req *pr, const mzt_json *msg, bool is_detail) {
-    mzt_ipc_state *s = &c->st;
-    bool append = (pr != NULL && pr->req_offset == 1 && s->ext_in_detail == is_detail);
+static void parse_catalogue_page(mzt_ipc_state *s, const pending_req *pr, const mzt_json *msg, bool is_detail) {
+    bool append = pr != NULL && pr->req_offset == 1;
     uint64_t msg_serial = mzt_json_u64(mzt_json_get(msg, "serial"), 0ULL);
+    const mzt_json *items = mzt_json_get(msg, "items");
+    if (items == NULL || items->type != MZT_JSON_ARRAY) items = mzt_json_get(msg, "tracks");
+    const size_t n = items != NULL && items->type == MZT_JSON_ARRAY ? mzt_json_len(items) : 0U;
+    const size_t base_offset = append ? s->ext_item_count : 0U;
+    const char *next = mzt_json_str(mzt_json_get(msg, "next_cursor"), "");
+    const char *error = NULL;
+    int shelf = append ? pr->req_limit - 1 : -1;
+    mzt_ext_section *target = shelf >= 0 && (size_t)shelf < s->ext_section_count ? &s->ext_sections[shelf] : NULL;
+    const char *previous = target ? target->next_cursor : s->ext_next_cursor;
+    if (append && (!msg_serial || !items || items->type != MZT_JSON_ARRAY)) {
+        error = "Invalid catalogue page.";
+    } else if (append && (s->ext_in_detail != is_detail || (shelf >= 0 && !target) ||
+                   (next[0] && strcmp(next, previous) == 0))) {
+        error = "Catalogue continuation did not advance.";
+    } else if (strlen(next) >= sizeof(s->ext_next_cursor) ||
+               (!next[0] && mzt_json_bool(mzt_json_get(msg, "has_more"), false))) {
+        error = "Invalid catalogue continuation.";
+    } else if (n > (size_t)INT_MAX - base_offset || base_offset + n > SIZE_MAX / sizeof(*s->ext_items)) {
+        error = "Catalogue is too large.";
+    } else if (base_offset + n > s->ext_item_cap) {
+        size_t cap = base_offset + n;
+        if (cap < 64U) cap = 64U;
+        if (cap <= SIZE_MAX / sizeof(*s->ext_items) / 2U) cap *= 2U;
+        mzt_ext_item *rows = realloc(s->ext_items, cap * sizeof(*rows));
+        if (rows == NULL) error = "Insufficient memory for catalogue rows.";
+        else {
+            s->ext_items = rows;
+            s->ext_item_cap = cap;
+        }
+    }
 
     s->ext_loading = false;
+    if (error != NULL) {
+        copy_str(s->ext_error, sizeof(s->ext_error), error);
+        if (target) target->load_failed = true;
+        else {
+            s->ext_detail_load_failed = append;
+            s->ext_cursor_expired = append && next[0] && !strcmp(next, previous);
+        }
+        return;
+    }
     s->ext_error[0] = '\0';
     s->ext_route_closed_err = false;
-    s->ext_detail_load_failed = false;
     s->ext_in_detail = is_detail;
     if (is_detail) s->ext_detail_serial = msg_serial;
     else s->ext_page_serial = msg_serial;
 
-    copy_str(s->ext_next_cursor, sizeof(s->ext_next_cursor),
-             mzt_json_str(mzt_json_get(msg, "next_cursor"), ""));
-    s->ext_has_more = (s->ext_next_cursor[0] != '\0') ||
-                      mzt_json_bool(mzt_json_get(msg, "has_more"), false);
-    if (mzt_json_get(msg, "total_count") != NULL && mzt_json_get(msg, "total_count")->type != MZT_JSON_NULL) {
-        s->ext_total_count = (int)mzt_json_i64(mzt_json_get(msg, "total_count"), s->ext_total_count);
-    } else if (!append) {
-        s->ext_total_count = 0;
+    if (target) {
+        copy_str(target->next_cursor, sizeof(target->next_cursor), next);
+        target->has_more = next[0] != '\0';
+        target->load_failed = n == 0U && target->has_more;
+    } else {
+        copy_str(s->ext_next_cursor, sizeof(s->ext_next_cursor), next);
+        s->ext_has_more = next[0] != '\0';
+        s->ext_detail_load_failed = append && n == 0U && s->ext_has_more;
     }
-    if (is_detail) {
-        bool dyn = mzt_json_bool(mzt_json_get(msg, "detail_dynamic"), false);
-        if (!append) s->ext_detail_dynamic = dyn;
-        else if (dyn) s->ext_detail_dynamic = true;
-    } else if (!append) {
-        s->ext_detail_dynamic = false;
-    }
+    int64_t total = mzt_json_i64(mzt_json_get(msg, "total_count"), 0);
+    if (!target) s->ext_total_count = total > 0 && total <= INT_MAX ? (int)total : 0;
+    const char *classification = mzt_json_str(mzt_json_get(msg, "collection_kind"), "unknown");
+    s->ext_detail_dynamic = (append && s->ext_detail_dynamic) ||
+        mzt_json_bool(mzt_json_get(msg, "detail_dynamic"), false) ||
+        mzt_json_bool(mzt_json_get(msg, "is_dynamic"), false) || strcmp(classification, "generated") == 0;
+    copy_str(s->ext_collection_kind, sizeof(s->ext_collection_kind),
+             s->ext_detail_dynamic ? "generated" : strcmp(classification, "finite") == 0 ? "finite" : "unknown");
+    if (!append || mzt_json_get(msg, "ordering") != NULL)
+        copy_str(s->ext_ordering, sizeof(s->ext_ordering), mzt_json_str(mzt_json_get(msg, "ordering"), ""));
 
     const mzt_json *sess = mzt_json_get(msg, "session");
+    mzt_extension_session page_session = {0};
+    s->ext_session_route[0] = '\0';
+    s->ext_observed_revision[0] = '\0';
+    if (is_detail) (void)read_navigation_text(msg, "observed_revision", s->ext_observed_revision,
+                                               sizeof(s->ext_observed_revision));
+    if (pr && msg_serial && parse_navigation_session(sess, &page_session) &&
+        read_navigation_text(msg, "route_id", s->ext_session_route, sizeof(s->ext_session_route))) {
+        s->ext_page_session = page_session;
+    }
     if (sess != NULL && sess->type == MZT_JSON_OBJECT) {
         const char *cid = mzt_json_str(mzt_json_get(sess, "connection_id"), "");
         if (cid[0] != '\0') copy_str(s->ext_connection_id, sizeof(s->ext_connection_id), cid);
@@ -5590,46 +5708,16 @@ static void apply_ext_catalogue_page(mzt_ipc *c, const pending_req *pr, const mz
         copy_str(s->ext_detail_title, sizeof(s->ext_detail_title), dtitle);
     }
 
-    const mzt_json *items = mzt_json_get(msg, "items");
-    if (items == NULL || items->type != MZT_JSON_ARRAY) {
-        items = mzt_json_get(msg, "tracks");
-    }
-    if (items == NULL || items->type != MZT_JSON_ARRAY) {
-        if (!append) {
-            s->ext_item_count = 0U;
-            clear_ext_sections(s);
-        }
-        return;
-    }
-
-    size_t base_offset = append ? s->ext_item_count : 0U;
-    size_t n = mzt_json_len(items);
     if (append) {
-        if (base_offset >= 5000U) {
-            n = 0U;
-        } else if (base_offset + n > 5000U) {
-            n = 5000U - base_offset;
-        }
         for (size_t k = 0U; k < base_offset; ++k) {
             s->ext_items[k].item_serial = msg_serial;
         }
-        if (is_detail) {
-            if (s->ext_has_detail_root) s->ext_detail_root.item_serial = msg_serial;
-            for (size_t k = 0U; k < s->ext_action_count; ++k) {
-                s->ext_actions[k].serial = msg_serial;
-            }
+        if (s->ext_has_detail_root) s->ext_detail_root.item_serial = msg_serial;
+        for (size_t k = 0U; k < s->ext_action_count; ++k) {
+            s->ext_actions[k].serial = msg_serial;
         }
     }
-    size_t total_need = base_offset + n;
-    if (total_need > s->ext_item_cap) {
-        size_t ncap = s->ext_item_cap == 0U ? 64U : s->ext_item_cap;
-        while (ncap < total_need) ncap *= 2U;
-        mzt_ext_item *ni = (mzt_ext_item *)realloc(s->ext_items, ncap * sizeof(*ni));
-        if (ni == NULL) return;
-        s->ext_items = ni;
-        s->ext_item_cap = ncap;
-    }
-    s->ext_item_count = total_need;
+    s->ext_item_count = base_offset + n;
     for (size_t i = 0; i < n; ++i) {
         parse_ext_item(mzt_json_at(items, i), (int)(base_offset + i), msg_serial, &s->ext_items[base_offset + i]);
     }
@@ -5645,7 +5733,7 @@ static void apply_ext_catalogue_page(mzt_ipc *c, const pending_req *pr, const mz
     const mzt_json *pres = mzt_json_get(msg, "presentation");
     if (!append) s->ext_presentation_fallback =
         strcmp(mzt_json_str(mzt_json_get(pres, "mode"), ""), "fallback") == 0;
-    if (pres != NULL && pres->type == MZT_JSON_OBJECT) {
+    if (!target && pres != NULL && pres->type == MZT_JSON_OBJECT) {
         const mzt_json *comps = mzt_json_get(pres, "components");
         if (comps != NULL && comps->type == MZT_JSON_ARRAY) {
             collect_ext_components(s, comps, is_detail ? s->ext_detail_title : "",
@@ -5659,7 +5747,7 @@ static void apply_ext_catalogue_page(mzt_ipc *c, const pending_req *pr, const mz
     if (sec_rows_after == sec_rows_before && n > 0U) {
         mzt_ext_section *sec = NULL;
         if (append && s->ext_section_count > 0U) {
-            sec = &s->ext_sections[s->ext_section_count - 1U];
+            sec = target ? target : &s->ext_sections[s->ext_section_count - 1U];
         } else {
             sec = alloc_ext_section(s);
             if (sec != NULL) {
@@ -5673,6 +5761,13 @@ static void apply_ext_catalogue_page(mzt_ipc *c, const pending_req *pr, const mz
             }
         }
     }
+}
+
+static void apply_ext_catalogue_page(mzt_ipc *c, const pending_req *pr, const mzt_json *msg, bool is_detail) {
+    mzt_catalogue_cache *cache = &c->catalogue;
+    if (!mzt_catalogue_accept(cache, &c->st, msg, pr && pr->req_offset == 1)) return;
+    parse_catalogue_page(cache->staged ? cache->staged : &c->st, pr, msg, is_detail);
+    mzt_catalogue_publish(cache, &c->st);
 }
 
 static void apply_ext_accounts_reply(mzt_ipc *c, const mzt_json *msg) {
@@ -5902,6 +5997,10 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                     strlen(id) == mzt_json_len(mzt_json_get(msg, "id")))
                     apply_scrobbler_switch(s, id, mzt_json_bool(enabled, false));
             } else if (strcmp(domain, "extensions") == 0) {
+                const char *extension = mzt_json_str(mzt_json_get(msg, "extension_id"), "");
+                const char *account = mzt_json_str(mzt_json_get(msg, "connection_id"), "");
+                if ((!extension[0] || !strcmp(extension, s->ext_active_id)) &&
+                    (!account[0] || !strcmp(account, s->ext_connection_id))) c->catalogue.dirty = true;
                 s->extensions_push_rev++;
                 s->ext_ready_gen++;
                 if (s->current_ext_id[0] != '\0' || s->current_navigation.artist.key[0] != '\0' ||
@@ -6017,6 +6116,18 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     pr.req_limit = 64;
     uint64_t req_id = mzt_json_u64(mzt_json_get(msg, "request_id"), 0ULL);
     bool matched_pending = take_pending_by_id(c, req_id, &pr);
+    if (pr.kind == REQ_QUEUE_LOAD_MORE) {
+        const mzt_json *status = mzt_json_get(msg, "status");
+        uint64_t revision = mzt_json_u64(mzt_json_get(status, "queue_revision"),
+                                         mzt_json_u64(mzt_json_get(msg, "queue_revision"), s->queue_revision));
+        s->queue_more_pending = false;
+        /* An append or queue replacement may have been published before its acknowledgement. */
+        if (revision < s->queue_revision ||
+            mzt_json_u64(mzt_json_get(status, "incarnation"), s->incarnation) != s->incarnation) {
+            s->state_version++;
+            return true;
+        }
+    }
     if (matched_pending && is_reader_req(pr.kind)) {
         c->reader_inflight = false;
     }
@@ -6027,6 +6138,15 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         pr.aux_id != c->properties_detail_serial) return true;
     if ((pr.kind == REQ_EXT_CAT_BROWSE || pr.kind == REQ_EXT_CAT_DETAIL || pr.kind == REQ_EXT_CAT_CLOSE) &&
         strcmp(pr.aux_key, s->ext_route_id) != 0) return true;
+    if (pr.kind == REQ_EXT_ACCOUNTS &&
+        (pr.aux_id != c->ext_accounts_seq || strcmp(pr.aux_str, s->ext_active_id))) return true;
+    if ((pr.kind == REQ_EXT_CAT_OPEN || pr.kind == REQ_EXT_CAT_BROWSE ||
+         pr.kind == REQ_EXT_CAT_DETAIL || pr.kind == REQ_EXT_CAT_CLOSE) &&
+        pr.aux_id != c->ext_request_seq) {
+        if (pr.kind == REQ_EXT_CAT_OPEN)
+            close_unused_track_route(c, mzt_json_str(mzt_json_get(msg, "route_id"), ""));
+        return true;
+    }
 
     if (pr.kind == REQ_SCROBBLERS_STATUS && pr.aux_id == c->scrobblers_refresh_serial)
         c->scrobblers_refresh_serial = 0;
@@ -6140,9 +6260,27 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                     const char *error = mzt_json_str(mzt_json_get(msg, "error"), "IPC request rejected");
                     mzt_ipc_push_notice(c, pr.cmd_name, error, NULL, true, false, 7000);
                 }
+                if (ok && pr.req_offset == MZT_WORKFLOW_REMOTE) c->catalogue.dirty = true;
+                if (ok && (pr.req_offset == MZT_WORKFLOW_DRAFT || pr.req_offset == MZT_WORKFLOW_REMOTE) &&
+                    s->observed_write_serial[pr.req_offset == MZT_WORKFLOW_REMOTE] == reply->serial)
+                    ++s->observed_saved_rev;
+                if (ok && pr.req_offset == MZT_WORKFLOW_DRAFT && mzt_json_bool(mzt_json_get(msg, "accepted"), false))
+                    (void)mzt_ipc_fetch_status(c);
                 if (ok && pr.req_offset == MZT_WORKFLOW_SCAN_CONFIG) {
                     apply_scan_config(s, msg);
-                } else if (ok && strcmp(pr.cmd_name, "queue-snapshot-merge") == 0) {
+                } else if (ok && pr.req_offset == MZT_WORKFLOW_OBS_EXPORT && mzt_json_bool(mzt_json_get(msg, "written"), false)) {
+                    const mzt_json *losses = mzt_json_get(msg, "losses");
+                    char note[512] = "Saved private MZT.";
+                    for (size_t i = 0; i < mzt_json_len(losses) && strlen(note) + 1 < sizeof(note); ++i) {
+                        size_t len = strlen(note);
+                        const char *loss = mzt_json_str(mzt_json_at(losses, i), "");
+                        const char *label = !strcmp(loss, "history-omitted") ? "History omitted." :
+                            !strcmp(loss, "ordering-omitted") ? "Ordering metadata omitted." :
+                            !strcmp(loss, "binding-omitted") ? "Service binding omitted." : loss;
+                        snprintf(note + len, sizeof(note) - len, " %s", label);
+                    }
+                    mzt_ipc_push_notice(c, pr.cmd_name, note, NULL, false, false, 6000);
+                } else if (ok && (pr.req_offset == MZT_WORKFLOW_OBS_PLAY || strcmp(pr.cmd_name, "queue-snapshot-merge") == 0)) {
                     const mzt_json *status = mzt_json_get(msg, "status");
                     if (status != NULL) apply_status_obj(c, status);
                 }
@@ -6156,6 +6294,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
     }
     if (!ok) {
         const char *err = mzt_json_str(mzt_json_get(msg, "error"), "IPC request rejected");
+        if (pr.kind == REQ_EXT_ACCOUNTS) mzt_catalogue_accounts(&c->catalogue, s, NULL);
         const char *code = mzt_json_str(mzt_json_get(msg, "code"), "");
         if (c->verbose) {
             ipc_vlog(c, "reply err req=%llu cmd=%s code=%s (%.2f ms): %s",
@@ -6191,8 +6330,6 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             s->history_stats_read = MZT_READ_ERROR;
         } else if (pr.kind == REQ_SCROBBLERS_STATUS) {
             s->scrobblers_read = MZT_READ_ERROR;
-        } else if (pr.kind == REQ_QUEUE_LOAD_MORE) {
-            s->dynamic_queue_loading = false;
         } else if (pr.kind == REQ_RANKING_CONFIG_SET) {
             s->ranking_saving = false;
         } else if (pr.kind == REQ_QUEUE_DIFF) {
@@ -6226,6 +6363,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             return true;
         }
         if (pr.kind == REQ_EXT_CAT_OPEN || pr.kind == REQ_EXT_CAT_BROWSE || pr.kind == REQ_EXT_CAT_DETAIL) {
+            mzt_catalogue_discard(&c->catalogue);
             s->ext_loading = false;
             copy_str(s->ext_error, sizeof(s->ext_error), err);
             bool route_closed = mzt_json_bool(mzt_json_get(msg, "route_closed"), false);
@@ -6239,10 +6377,15 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
                                strcmp(code, "stale-connection") == 0 ||
                                strcmp(code, "not_found") == 0 ||
                                strcmp(code, "not-found") == 0);
-            if (pr.kind == REQ_EXT_CAT_DETAIL && pr.req_offset == 1) {
+            if (pr.req_offset == 1 && pr.req_limit > 0 && (size_t)pr.req_limit <= s->ext_section_count)
+                s->ext_sections[pr.req_limit - 1].load_failed = true;
+            else if (pr.req_offset == 1) {
                 s->ext_detail_load_failed = true;
+                s->ext_cursor_expired = !strcmp(code, "stale_cursor") || !strcmp(code, "stale-cursor");
             }
-            if (route_closed || fatal_code || pr.kind == REQ_EXT_CAT_OPEN) {
+            if (route_closed || fatal_code || pr.kind == REQ_EXT_CAT_OPEN ||
+                !strcmp(code, "auth_expired") || !strcmp(code, "needs_sign_in")) {
+                mzt_catalogue_freeze(s);
                 s->ext_route_open = false;
                 s->ext_route_id[0] = '\0';
                 s->ext_route_closed_err = true;
@@ -6591,14 +6734,13 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         apply_history_stats_reply(c, msg);
         break;
     case REQ_QUEUE_LOAD_MORE:
+        s->dynamic_queue_has_more = mzt_json_bool(mzt_json_get(msg, "has_more"), s->dynamic_queue_has_more);
+        s->dynamic_queue_generated = mzt_json_bool(mzt_json_get(msg, "generated"), s->dynamic_queue_generated);
+        s->dynamic_queue_loading = mzt_json_bool(mzt_json_get(msg, "loading"), false);
         if (mzt_json_get(msg, "status") != NULL) {
             apply_status_obj(c, mzt_json_get(msg, "status"));
         }
         parse_dynamic_queue_fields(s, msg);
-        if (mzt_json_get(msg, "dynamic_queue_loading") == NULL &&
-            mzt_json_get(msg, "loading") == NULL) {
-            s->dynamic_queue_loading = false;
-        }
         c->queue_refresh_needed = true;
         break;
     case REQ_TRACK_FLAGS_GET: {
@@ -6648,6 +6790,18 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         const char *eid = mzt_json_str(mzt_json_get(msg, "extension_id"), pr.aux_str);
         const char *dst = mzt_json_str(mzt_json_get(msg, "destination"), "home");
         const char *cid = mzt_json_str(mzt_json_get(msg, "connection_id"), "");
+        if (pr.kind == REQ_EXT_CAT_OPEN &&
+            (strcmp(eid, pr.aux_str) || strcmp(dst, s->ext_destination) ||
+             !rid[0] || strlen(rid) >= sizeof(s->ext_route_id) ||
+             strlen(rid) != mzt_json_len(mzt_json_get(msg, "route_id")) ||
+             strlen(cid) >= sizeof(s->ext_connection_id) ||
+             strlen(cid) != mzt_json_len(mzt_json_get(msg, "connection_id")))) {
+            close_unused_track_route(c, rid);
+            s->ext_loading = s->ext_route_open = false;
+            s->ext_route_closed_err = true;
+            copy_str(s->ext_error, sizeof(s->ext_error), "Catalogue route changed. Reopen this view.");
+            break;
+        }
         if (cid[0] == '\0') {
             const mzt_json *sess = mzt_json_get(msg, "session");
             if (sess != NULL && sess->type == MZT_JSON_OBJECT) {
@@ -6693,11 +6847,19 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             s->ext_route_open = true;
             s->ext_route_closed_err = false;
             if (pr.kind == REQ_EXT_TRACK_LINK) {
+                ++c->ext_accounts_seq;
+                mzt_catalogue_reset(&c->catalogue, s);
+                c->catalogue.accounts_pending = true;
+                c->catalogue.detail = c->expected_link;
                 s->ext_search_active_query[0] = '\0';
                 s->ext_page_serial = 0;
+                ++c->ext_request_seq;
+                ++s->ext_content_id;
                 apply_ext_catalogue_page(c, &pr, msg, true);
                 s->ext_track_link_seq++;
             } else {
+                c->catalogue.generation = mzt_json_u64(mzt_json_get(msg, "connection_generation"), 0);
+                if (!cid[0] || strlen(cid) >= sizeof(s->ext_connection_id)) c->catalogue.generation = 0;
                 mzt_ipc_ext_catalogue_browse(c, dst, NULL);
             }
         } else {
@@ -6720,17 +6882,27 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         s->ext_has_detail_root = false;
         break;
     case REQ_EXT_CAT_ACTION:
+        c->catalogue.dirty = true;
         c->queue_refresh_needed = true;
         break;
     case REQ_EXT_ACCOUNTS:
+        if (strcmp(mzt_json_str(mzt_json_get(msg, "extension_id"), pr.aux_str), pr.aux_str)) break;
         apply_ext_accounts_reply(c, msg);
+        if (mzt_catalogue_accounts(&c->catalogue, s, mzt_json_get(msg, "accounts")) && s->ext_route_open) {
+            ++c->ext_request_seq;
+            s->ext_loading = false;
+            (void)mzt_ipc_ext_catalogue_browse(c, s->ext_destination, NULL);
+        }
         break;
     case REQ_EXT_ACCOUNT_SWITCH: {
-        const char *eid = mzt_json_str(mzt_json_get(msg, "extension_id"), s->ext_active_id);
+        const char *eid = mzt_json_str(mzt_json_get(msg, "extension_id"), pr.aux_str);
         s->extensions_push_rev++;
-        if (eid[0] != '\0') {
+        if (eid[0] != '\0' && !strcmp(eid, pr.aux_str) && !strcmp(s->ext_active_id, eid)) {
+            ++c->ext_request_seq;
+            mzt_catalogue_reset(&c->catalogue, s);
+            s->ext_loading = false;
             (void)mzt_ipc_ext_accounts_list(c, eid);
-            if (s->ext_route_open && strcmp(s->ext_active_id, eid) == 0) {
+            if (s->ext_route_open) {
                 (void)mzt_ipc_ext_catalogue_browse(c, s->ext_destination, NULL);
             }
         }
@@ -7276,6 +7448,7 @@ void mzt_ipc_destroy(mzt_ipc *c) {
     free(c->st.playlist_import.entries);
     free_extensions_array(&c->st);
     free(c->st.extensions);
+    mzt_catalogue_discard(&c->catalogue);
     free(c->st.ext_accounts);
     free(c->st.ext_items);
     free_ext_sections(&c->st);
@@ -7337,7 +7510,12 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     clear_detail_owners(c);
     c->st.current_navigation = (mzt_track_navigation){0};
     c->st.ext_track_link_pending = false;
+    ++c->ext_accounts_seq;
+    mzt_catalogue_reset(&c->catalogue, &c->st);
+    c->st.ext_route_closed_err = false;
     c->st.ext_route_open = false;
+    c->st.ext_loading = false;
+    ++c->st.ext_content_id;
     c->st.ext_in_detail = false;
     c->st.ext_route_id[0] = '\0';
     int flags = fcntl(fd, F_GETFL, 0);
@@ -7351,6 +7529,7 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
         mzt_json_free(c->st.workflows[i].data);
         c->st.workflows[i] = (mzt_workflow_reply){.serial = c->st.workflows[i].serial + 1U};
     }
+    c->st.queue_observed_id[0] = 0;
     c->st.portable_annotations = false;
     c->st.scan_power[0] = 0;
     c->st.scan_show_placeholders = false;
@@ -7429,6 +7608,9 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.multiplexed_requests = false;
     c->st.hello_done = false;
     c->st.initial_queue_done = false;
+    c->st.queue_more_pending = c->st.dynamic_queue_loading = false;
+    c->st.dynamic_queue_has_more = c->st.queue_can_generate = false;
+    c->st.queue_continuation_kind[0] = c->st.queue_session_id[0] = '\0';
     c->art_inflight = 0;
     for (size_t i = 0U; i < c->st.art_cache_cap; ++i) {
         mzt_art_entry *e = &c->st.art_cache[i];
@@ -8455,6 +8637,75 @@ bool mzt_ipc_workflow_request(mzt_ipc *c, mzt_workflow slot, const char *command
     return reply->pending;
 }
 
+static void edit_string(mzt_jbuf *buf, const char *key, const char *value) {
+    if (!value) return;
+    jbuf_append_raw(buf, ",");
+    jbuf_append_quoted(buf, key);
+    jbuf_append_raw(buf, ":");
+    jbuf_append_quoted(buf, value);
+}
+
+bool mzt_ipc_playlist_edit(mzt_ipc *c, const mzt_playlist_edit_request *r) {
+    mzt_workflow slot = r->remote ? MZT_WORKFLOW_REMOTE : MZT_WORKFLOW_DRAFT;
+    if (!c || c->st.conn != MZT_CONN_CONNECTED || c->st.workflows[slot].pending) return false;
+    mzt_jbuf buf = {0};
+    jbuf_append_raw(&buf, "{\"action\":");
+    jbuf_append_quoted(&buf, r->action);
+    if (r->remote && strcmp(r->action, "commit") == 0) {
+        if (!r->review_id || !*r->review_id) buf.failed = true;
+        edit_string(&buf, "review_id", r->review_id);
+        jbuf_append_raw(&buf, ",\"confirmed\":true");
+        if (r->confirm_readd) jbuf_append_raw(&buf, ",\"confirm_readd\":true");
+    } else if (r->remote) {
+        edit_string(&buf, "observed_id", r->id);
+        if (r->extension) {
+            edit_string(&buf, "extension", r->extension);
+            edit_string(&buf, "connection", r->connection);
+            jbuf_append_raw(&buf, ",\"expected_queue_revision\":");
+            jbuf_append_i64(&buf, (int64_t)r->queue_revision);
+            edit_string(&buf, "cursor", r->cursor);
+            edit_string(&buf, "remote_playlist", r->target);
+            edit_string(&buf, "mode", r->mode);
+            if (r->include_ephemeral) jbuf_append_raw(&buf, ",\"include_ephemeral\":true");
+        }
+    } else {
+        edit_string(&buf, "id", r->id);
+        edit_string(&buf, "name", r->name);
+        if (strcmp(r->action, "move") == 0 || strcmp(r->action, "remove") == 0) {
+            jbuf_append_raw(&buf, ",\"index\":");
+            jbuf_append_i64(&buf, r->index);
+            if (strcmp(r->action, "move") == 0) {
+                jbuf_append_raw(&buf, ",\"to\":");
+                jbuf_append_i64(&buf, r->to);
+            }
+        } else if (strcmp(r->action, "add") == 0) {
+            jbuf_append_raw(&buf, ",\"queue_index\":");
+            jbuf_append_i64(&buf, r->index);
+        }
+    }
+    edit_string(&buf, "diff_token", r->token);
+    if (r->hunks) {
+        jbuf_append_raw(&buf, ",\"hunk_ids\":[");
+        bool comma = false;
+        for (size_t i = 0; i < mzt_json_len(r->hunks); ++i) {
+            if (!r->selected[i]) continue;
+            int64_t id = mzt_json_i64(mzt_json_get(mzt_json_at(r->hunks, i), "id"), -1);
+            if (id < 0) buf.failed = true;
+            if (comma) jbuf_append_raw(&buf, ",");
+            jbuf_append_i64(&buf, id);
+            comma = true;
+        }
+        jbuf_append_raw(&buf, "]");
+    }
+    jbuf_append_raw(&buf, "}");
+    bool sent = !buf.failed && mzt_ipc_workflow_request(c, slot,
+        r->remote ? "queue-playlist-remote" : "observed-diff", buf.data);
+    if (sent && (!strcmp(r->action, "apply") || !strcmp(r->action, "fork") || !strcmp(r->action, "commit")))
+        c->st.observed_write_serial[r->remote] = c->st.workflows[slot].serial;
+    jbuf_free(&buf);
+    return sent;
+}
+
 bool mzt_ipc_mpd_source(mzt_ipc *c, const char *action, const char *host, int port,
                          const char *directory, const char *password) {
     mzt_jbuf args = {0};
@@ -8998,16 +9249,26 @@ bool mzt_ipc_queue_remove(mzt_ipc *c, const char *occurrence_id, int fallback_ro
                                      fallback_row >= 0 ? row_one : NULL, 1U);
 }
 
-bool mzt_ipc_queue_load_more(mzt_ipc *c) {
-    if (c == NULL) return false;
-    c->st.dynamic_queue_loading = true;
+bool mzt_queue_can_page(const mzt_ipc_state *st) {
+    return st->dynamic_queue_has_more && !strcmp(st->queue_continuation_kind, "finite");
+}
+
+static bool request_queue_more(mzt_ipc *c, bool paging) {
+    if (!c || !mzt_queue_has_action(&c->st) || mzt_queue_busy(&c->st) ||
+        (paging && !mzt_queue_can_page(&c->st))) return false;
+    if (!send_simple_action(c, "queue-load-more", paging ? "{\"paging\":true}" : "{}", REQ_QUEUE_LOAD_MORE))
+        return false;
+    c->st.queue_more_pending = true;
     c->st.state_version++;
-    if (c->st.conn != MZT_CONN_CONNECTED) {
-        c->st.dynamic_queue_loading = false;
-        c->st.state_version++;
-        return true;
-    }
-    return send_simple_action(c, "queue-load-more", "{}", REQ_QUEUE_LOAD_MORE);
+    return true;
+}
+
+bool mzt_ipc_queue_load_more(mzt_ipc *c) {
+    return request_queue_more(c, false);
+}
+
+bool mzt_ipc_queue_page(mzt_ipc *c) {
+    return request_queue_more(c, true);
 }
 
 bool mzt_ipc_fetch_radio_reasons(mzt_ipc *c) {
@@ -10838,24 +11099,71 @@ bool mzt_ipc_fetch_extensions_list(mzt_ipc *c) {
     return mzt_ipc_fetch_extensions_status(c);
 }
 
+void mzt_ipc_catalogue_tick(mzt_ipc *c, const mzt_paths *paths, double now, bool visible) {
+    if (c) mzt_catalogue_tick(&c->catalogue, c, &c->st, paths, now, visible);
+}
+
+static bool send_catalogue_request(mzt_ipc *c, const char *line, req_kind kind, const char *cursor,
+                                   const char *extension_id) {
+    mzt_ipc_state *s = &c->st;
+    bool append = cursor && *cursor;
+    if (append && (s->ext_loading || s->ext_in_detail != (kind == REQ_EXT_CAT_DETAIL))) return false;
+    /* The pending request carries a one-based shelf index. Zero addresses the page. */
+    int shelf = 0;
+    if (append && c->catalogue.staged && strcmp(cursor, c->catalogue.staged->ext_next_cursor)) return false;
+    if (append && !c->catalogue.staged && strcmp(cursor, s->ext_next_cursor)) {
+        for (size_t i = 0; i < s->ext_section_count; ++i) {
+            if (s->ext_sections[i].has_more && !strcmp(cursor, s->ext_sections[i].next_cursor)) {
+                shelf = (int)i + 1;
+                break;
+            }
+        }
+        if (!shelf) return false;
+    }
+    const char *route = kind == REQ_EXT_CAT_OPEN ? NULL : s->ext_route_id;
+    if (!send_json_line_full(c, line, kind, append ? 1 : 0, shelf, c->ext_request_seq + 1, route, extension_id)) {
+        if (shelf) s->ext_sections[shelf - 1].load_failed = true;
+        else if (append) s->ext_detail_load_failed = true;
+        return false;
+    }
+    ++c->ext_request_seq;
+    if (kind == REQ_EXT_CAT_OPEN || kind == REQ_EXT_CAT_CLOSE) {
+        ++c->ext_accounts_seq;
+        mzt_catalogue_reset(&c->catalogue, s);
+    }
+    if (!append) {
+        ++s->ext_content_id;
+        s->ext_cursor_expired = false;
+        if (!c->catalogue.refreshing) {
+            s->ext_next_cursor[0] = '\0';
+            s->ext_has_more = false;
+            s->ext_detail_load_failed = false;
+        }
+    }
+    s->ext_loading = kind != REQ_EXT_CAT_CLOSE;
+    s->ext_error[0] = '\0';
+    ++s->state_version;
+    return true;
+}
+
 bool mzt_ipc_ext_catalogue_open(mzt_ipc *c, const char *extension_id, const char *destination) {
     if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || extension_id == NULL || extension_id[0] == '\0') {
         return false;
     }
     char qe[256], qd[128];
     const char *dst = (destination != NULL && destination[0] != '\0') ? destination : "home";
+    if (strlen(extension_id) >= sizeof(c->st.ext_active_id) || strlen(dst) >= sizeof(c->st.ext_destination))
+        return false;
     if (mzt_json_quote(extension_id, qe, sizeof(qe)) == 0U) return false;
     if (mzt_json_quote(dst, qd, sizeof(qd)) == 0U) return false;
     copy_str(c->st.ext_active_id, sizeof(c->st.ext_active_id), extension_id);
     copy_str(c->st.ext_destination, sizeof(c->st.ext_destination), dst);
     c->st.ext_search_active_query[0] = '\0';
-    c->st.ext_loading = true;
-    c->st.ext_error[0] = '\0';
     char buf[512];
     snprintf(buf, sizeof(buf),
              "{\"command\":\"extension-catalogue-open\",\"args\":{\"extension_id\":%s,\"destination\":%s}}",
              qe, qd);
-    return send_json_line_full(c, buf, REQ_EXT_CAT_OPEN, 0, 0, 0, NULL, extension_id);
+    return send_catalogue_request(c, buf, REQ_EXT_CAT_OPEN, NULL, extension_id);
 }
 
 bool mzt_ipc_ext_catalogue_browse(mzt_ipc *c, const char *destination, const char *cursor) {
@@ -10863,11 +11171,10 @@ bool mzt_ipc_ext_catalogue_browse(mzt_ipc *c, const char *destination, const cha
     char qr[256], qd[128], qc[256];
     if (mzt_json_quote(c->st.ext_route_id, qr, sizeof(qr)) == 0U) return false;
     const char *dst = (destination != NULL && destination[0] != '\0') ? destination : c->st.ext_destination;
+    if (strlen(dst) >= sizeof(c->st.ext_destination)) return false;
     if (mzt_json_quote(dst, qd, sizeof(qd)) == 0U) return false;
     bool has_cursor = (cursor != NULL && cursor[0] != '\0');
-    copy_str(c->st.ext_destination, sizeof(c->st.ext_destination), dst);
-    if (!has_cursor) c->st.ext_search_active_query[0] = '\0';
-    c->st.ext_loading = true;
+    if (has_cursor && (strcmp(c->st.ext_destination, dst) || c->st.ext_search_active_query[0])) return false;
 
     char buf[800];
     if (has_cursor) {
@@ -10882,8 +11189,13 @@ bool mzt_ipc_ext_catalogue_browse(mzt_ipc *c, const char *destination, const cha
                  "\"destination\":%s}}",
                  qr, qd);
     }
-    bool append_page = has_cursor && strcasecmp(dst, "liked") == 0;
-    return send_json_line_full(c, buf, REQ_EXT_CAT_BROWSE, append_page ? 1 : 0, 0, 0, c->st.ext_route_id, NULL);
+    bool ok = send_catalogue_request(c, buf, REQ_EXT_CAT_BROWSE, cursor, NULL);
+    if (ok && !has_cursor) {
+        if (dst != c->st.ext_destination) copy_str(c->st.ext_destination, sizeof(c->st.ext_destination), dst);
+        c->st.ext_search_active_query[0] = '\0';
+        mzt_catalogue_begin(&c->catalogue, &c->st, NULL);
+    }
+    return ok;
 }
 
 bool mzt_ipc_ext_catalogue_search(mzt_ipc *c, const char *query, const char *cursor) {
@@ -10892,7 +11204,8 @@ bool mzt_ipc_ext_catalogue_search(mzt_ipc *c, const char *query, const char *cur
         return false;
     }
     bool has_cursor = (cursor != NULL && cursor[0] != '\0');
-    copy_str(c->st.ext_search_active_query, sizeof(c->st.ext_search_active_query), query);
+    if (strlen(query) >= sizeof(c->st.ext_search_active_query) ||
+        (has_cursor && strcmp(query, c->st.ext_search_active_query))) return false;
     mzt_jbuf jb;
     memset(&jb, 0, sizeof(jb));
     jbuf_append_raw(&jb, "{\"command\":\"extension-catalogue-search\",\"args\":{\"route_id\":");
@@ -10904,8 +11217,10 @@ bool mzt_ipc_ext_catalogue_search(mzt_ipc *c, const char *query, const char *cur
         jbuf_append_quoted(&jb, cursor);
     }
     jbuf_append_raw(&jb, "}}");
-    c->st.ext_loading = true;
-    bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_EXT_CAT_BROWSE, 0, 0, 0, c->st.ext_route_id, NULL);
+    bool ok = !jb.failed && send_catalogue_request(c, jb.data, REQ_EXT_CAT_BROWSE, cursor, NULL);
+    if (ok && !has_cursor && query != c->st.ext_search_active_query)
+        copy_str(c->st.ext_search_active_query, sizeof(c->st.ext_search_active_query), query);
+    if (ok && !has_cursor) mzt_catalogue_begin(&c->catalogue, &c->st, NULL);
     jbuf_free(&jb);
     return ok;
 }
@@ -10913,7 +11228,10 @@ bool mzt_ipc_ext_catalogue_search(mzt_ipc *c, const char *query, const char *cur
 bool mzt_ipc_ext_catalogue_detail_ex(mzt_ipc *c, const char *service, const char *item_type,
                                      const char *key, const char *kind, const char *cursor) {
     if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || !c->st.ext_route_open ||
-        key == NULL || key[0] == '\0') {
+        key == NULL || key[0] == '\0' || strlen(key) >= sizeof(c->catalogue.detail.key) ||
+        (service && strlen(service) >= sizeof(c->catalogue.detail.service)) ||
+        (item_type && strlen(item_type) >= sizeof(c->catalogue.detail.item)) ||
+        (kind && strlen(kind) >= sizeof(c->catalogue.detail.kind))) {
         return false;
     }
     bool has_cursor = (cursor != NULL && cursor[0] != '\0');
@@ -10932,10 +11250,19 @@ bool mzt_ipc_ext_catalogue_detail_ex(mzt_ipc *c, const char *service, const char
     if (has_cursor) {
         jbuf_append_raw(&jb, ",\"cursor\":");
         jbuf_append_quoted(&jb, cursor);
+    } else {
+        jbuf_append_raw(&jb, ",\"refresh\":true");
     }
     jbuf_append_raw(&jb, "}}");
-    c->st.ext_loading = true;
-    bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_EXT_CAT_DETAIL, has_cursor ? 1 : 0, 0, 0, c->st.ext_route_id, NULL);
+    bool ok = !jb.failed && send_catalogue_request(c, jb.data, REQ_EXT_CAT_DETAIL, cursor, NULL);
+    if (ok && !has_cursor) {
+        mzt_entity_link d = {0};
+        copy_str(d.service, sizeof(d.service), service ? service : "");
+        copy_str(d.item, sizeof(d.item), item_type ? item_type : "");
+        copy_str(d.key, sizeof(d.key), key);
+        copy_str(d.kind, sizeof(d.kind), kind && kind[0] ? kind : "release");
+        mzt_catalogue_begin(&c->catalogue, &c->st, &d);
+    }
     jbuf_free(&jb);
     return ok;
 }
@@ -10943,6 +11270,38 @@ bool mzt_ipc_ext_catalogue_detail_ex(mzt_ipc *c, const char *service, const char
 bool mzt_ipc_ext_catalogue_detail(mzt_ipc *c, const char *service, const char *item_type,
                                   const char *key, const char *kind) {
     return mzt_ipc_ext_catalogue_detail_ex(c, service, item_type, key, kind, NULL);
+}
+
+bool mzt_ipc_observed_export(mzt_ipc *c, const char *id, const char *revision, const char *file) {
+    if (!c || c->st.workflows[MZT_WORKFLOW_OBS_EXPORT].pending || !id[0] || !revision[0] || file[0] != '/') return false;
+    mzt_jbuf args = {0};
+    jbuf_append_raw(&args, "{\"action\":\"export\"");
+    edit_string(&args, "id", id);
+    edit_string(&args, "revision", revision);
+    edit_string(&args, "file", file);
+    jbuf_append_raw(&args, "}");
+    bool ok = !args.failed && mzt_ipc_workflow_request(c, MZT_WORKFLOW_OBS_EXPORT, "observed-playlists", args.data);
+    jbuf_free(&args);
+    return ok;
+}
+
+bool mzt_ipc_ext_catalogue_more(mzt_ipc *c, int section) {
+    if (!c || c->st.ext_cached || c->st.ext_loading || !c->st.ext_route_open) return false;
+    const mzt_ipc_state *s = &c->st;
+    const char *cursor = s->ext_next_cursor;
+    if (section >= 0) {
+        if ((size_t)section >= s->ext_section_count || !s->ext_sections[section].has_more) return false;
+        cursor = s->ext_sections[section].next_cursor;
+    }
+    if (!cursor[0]) return false;
+    if (section < 0 && s->ext_cursor_expired) cursor = NULL;
+    if (s->ext_in_detail) {
+        const mzt_entity_link *d = &c->catalogue.detail;
+        return mzt_ipc_ext_catalogue_detail_ex(c, d->service, d->item, d->key, d->kind, cursor);
+    }
+    if (s->ext_search_active_query[0])
+        return mzt_ipc_ext_catalogue_search(c, s->ext_search_active_query, cursor);
+    return mzt_ipc_ext_catalogue_browse(c, s->ext_destination, cursor);
 }
 
 bool mzt_ipc_ext_catalogue_close(mzt_ipc *c, bool detail_only) {
@@ -10953,12 +11312,12 @@ bool mzt_ipc_ext_catalogue_close(mzt_ipc *c, bool detail_only) {
     snprintf(buf, sizeof(buf),
              "{\"command\":\"extension-catalogue-close\",\"args\":{\"route_id\":%s,\"detail_only\":%s}}",
              qr, detail_only ? "true" : "false");
-    return send_json_line_full(c, buf, REQ_EXT_CAT_CLOSE, 0, 0, 0, c->st.ext_route_id, NULL);
+    return send_catalogue_request(c, buf, REQ_EXT_CAT_CLOSE, NULL, NULL);
 }
 
 bool mzt_ipc_ext_catalogue_action(mzt_ipc *c, bool detail, uint64_t serial, int action_index,
                                   const char *service, const char *item_type, const char *key) {
-    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || !c->st.ext_route_open) return false;
+    if (c == NULL || c->st.ext_cached || c->st.conn != MZT_CONN_CONNECTED || !c->st.ext_route_open) return false;
     mzt_jbuf jb;
     memset(&jb, 0, sizeof(jb));
     jbuf_append_raw(&jb, "{\"command\":\"extension-catalogue-action\",\"args\":{\"route_id\":");
@@ -10985,7 +11344,7 @@ bool mzt_ipc_ext_catalogue_action(mzt_ipc *c, bool detail, uint64_t serial, int 
 }
 
 bool mzt_ipc_ext_catalogue_direct_action(mzt_ipc *c, const char *action, int row_index, bool detail) {
-    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || !c->st.ext_route_open ||
+    if (c == NULL || c->st.ext_cached || c->st.conn != MZT_CONN_CONNECTED || !c->st.ext_route_open ||
         action == NULL || action[0] == '\0') {
         return false;
     }
@@ -11008,8 +11367,8 @@ bool mzt_ipc_ext_catalogue_direct_action(mzt_ipc *c, const char *action, int row
 
 bool mzt_ipc_ext_catalogue_direct_action_item(mzt_ipc *c, const char *action,
                                               const mzt_ext_item *it, bool detail) {
-    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || !c->st.ext_route_open ||
-        action == NULL || action[0] == '\0' || it == NULL) {
+    if (c == NULL || c->st.ext_cached || c->st.conn != MZT_CONN_CONNECTED || !c->st.ext_route_open ||
+        action == NULL || action[0] == '\0' || it == NULL || it->display_identity[0]) {
         return false;
     }
     uint64_t active_serial = detail ? c->st.ext_detail_serial : c->st.ext_page_serial;
@@ -11047,7 +11406,7 @@ bool mzt_ipc_ext_catalogue_direct_action_item(mzt_ipc *c, const char *action,
 bool mzt_ipc_ext_catalogue_direct_action_rows(mzt_ipc *c, const char *action,
                                               const int *rows, size_t row_count, bool detail,
                                               int start_index, bool with_continuation) {
-    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || !c->st.ext_route_open ||
+    if (c == NULL || c->st.ext_cached || c->st.conn != MZT_CONN_CONNECTED || !c->st.ext_route_open ||
         action == NULL || action[0] == '\0' || rows == NULL || row_count == 0U) {
         return false;
     }
@@ -11087,7 +11446,7 @@ bool mzt_ipc_ext_catalogue_direct_action_rows(mzt_ipc *c, const char *action,
 }
 
 bool mzt_ipc_ext_catalogue_direct_action_root(mzt_ipc *c, const char *action) {
-    if (c == NULL || c->st.conn != MZT_CONN_CONNECTED || !c->st.ext_route_open ||
+    if (c == NULL || c->st.ext_cached || c->st.conn != MZT_CONN_CONNECTED || !c->st.ext_route_open ||
         action == NULL || action[0] == '\0') {
         return false;
     }
@@ -11111,7 +11470,7 @@ bool mzt_ipc_ext_catalogue_direct_action_root(mzt_ipc *c, const char *action) {
 }
 
 void mzt_ipc_ext_item_set_rating(mzt_ipc *c, int item_idx, int rating0to100) {
-    if (c == NULL) return;
+    if (c == NULL || c->st.ext_cached) return;
     if (item_idx >= 0 && (size_t)item_idx < c->st.ext_item_count) {
         c->st.ext_items[item_idx].rating = rating0to100;
         c->st.state_version++;
@@ -11130,7 +11489,10 @@ bool mzt_ipc_ext_accounts_list(mzt_ipc *c, const char *extension_id) {
     char buf[384];
     snprintf(buf, sizeof(buf),
              "{\"command\":\"extension-accounts-list\",\"args\":{\"extension_id\":%s}}", qe);
-    return send_json_line(c, buf, REQ_EXT_ACCOUNTS, 0, 0);
+    bool ok = send_json_line_full(c, buf, REQ_EXT_ACCOUNTS, 0, 0, ++c->ext_accounts_seq, NULL, extension_id);
+    if (ok && !strcmp(extension_id, c->st.ext_active_id) && !c->catalogue.key[0])
+        c->catalogue.accounts_pending = true;
+    return ok;
 }
 
 bool mzt_ipc_ext_account_switch(mzt_ipc *c, const char *extension_id, const char *account_id,
@@ -11200,6 +11562,35 @@ bool mzt_ipc_ext_set_enabled(mzt_ipc *c, const char *extension_id, bool enabled,
     }
     return send_json_line_full(c, buf, REQ_EXT_MANAGER_MUTATE, 0, 0, 0, NULL,
                                enabled ? "Extension enabled." : "Extension disabled.");
+}
+
+bool mzt_ipc_ext_reports(mzt_ipc *c, const char *extension_id, const char *target,
+                         const char *action, bool confirmed) {
+    if (!c || c->st.conn != MZT_CONN_CONNECTED || mzt_ext_storage_waiting(&c->st) ||
+        !extension_id || !target || !action) return false;
+    for (size_t i = 0U; i < c->pending_count; ++i)
+        if (c->pending[i].kind == REQ_EXT_MANAGER_MUTATE) return false;
+    const bool discard = strcmp(action, "discard") == 0;
+    const bool hide = strcmp(action, "hide") == 0;
+    if (discard != confirmed || (!discard && !hide && strcmp(action, "retry") != 0)) return false;
+    for (size_t i = 0U; i < c->st.extension_count; ++i) {
+        const mzt_ext_info *ext = &c->st.extensions[i];
+        if (strcmp(extension_id, ext->id) != 0) continue;
+        for (size_t j = 0U; j < ext->report_count; ++j) {
+            const mzt_report_group *group = &ext->reports[j];
+            if (strcmp(target, group->target) != 0) continue;
+            if (!discard && !(hide ? group->visible > 0 : group->can_retry)) return false;
+            char qid[256], buf[512];
+            if (!mzt_json_quote(extension_id, qid, sizeof(qid))) return false;
+            snprintf(buf, sizeof(buf), "{\"command\":\"extensions-reports\",\"args\":{\"id\":%s,"
+                     "\"target\":\"%s\",\"action\":\"%s\"%s}}", qid, target, action,
+                     discard ? ",\"confirmed\":true" : "");
+            return send_json_line_full(c, buf, REQ_EXT_MANAGER_MUTATE, 0, 0, 0, NULL,
+                discard ? "Reports discarded. Local history kept." :
+                hide ? "Warning hidden. Reports retained." : "Retry requested. Waiting for acknowledgement.");
+        }
+    }
+    return false;
 }
 
 bool mzt_ipc_ext_approve_update(mzt_ipc *c, const char *extension_id) {
@@ -12008,11 +12399,6 @@ bool mzt_ipc_radio_tuner_dismiss(mzt_ipc *c) {
     c->st.radio_tuner_dismissed = true;
     c->st.state_version++;
     return true;
-}
-
-bool mzt_ipc_radio_tuner_load_more(mzt_ipc *c) {
-    if (c == NULL) return false;
-    return mzt_ipc_queue_load_more(c);
 }
 
 bool mzt_ipc_search_rebuild_index(mzt_ipc *c) {

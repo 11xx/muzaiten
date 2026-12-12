@@ -91,6 +91,8 @@ struct Item {
     std::optional<int> trackNumber;
     std::optional<int> discNumber;
     QString likeStatus;
+    QString occurrenceKey;
+    std::optional<qint64> addedAtMs;
 
     [[nodiscard]] bool isTrackLike() const
     {
@@ -129,16 +131,20 @@ using Cursor = QUuid;
 struct Browse {
     QString destination;
     Cursor cursor;
+    bool operator==(const Browse &) const = default;
 };
 struct Search {
     QString query;
     Cursor cursor;
+    bool operator==(const Search &) const = default;
 };
 struct Detail {
     Reference ref;
     SubjectKind kind;
     Cursor cursor = {};
     int limit = 50;
+    bool refresh = false;
+    bool operator==(const Detail &) const = default;
 };
 using Query = std::variant<Browse, Search, Detail>;
 
@@ -177,6 +183,8 @@ struct Result {
     Cursor detailNext;
     std::optional<int> detailTotalCount;
     bool detailDynamic = false;
+    QString collectionKind = QStringLiteral("unknown");
+    QString ordering;
 };
 using Reply = std::function<void(Async::Result<Result>)>;
 
@@ -191,6 +199,8 @@ struct DirectActionItem {
     std::optional<qsizetype> row; // Page item index when !detail; detailItems index when detail (absent for detail root).
     std::optional<DirectActionListing> listing = {}; // Expected delivering listing identity when verifyListing is set.
     bool verifyListing = false;
+    QString occurrenceKey;
+    std::optional<qint64> addedAtMs;
     bool operator==(const DirectActionItem &) const = default;
 
     [[nodiscard]] static DirectActionItem fromItem(const Item &item, std::optional<qsizetype> row)
@@ -199,6 +209,8 @@ struct DirectActionItem {
         entry.subject = item.source.ref;
         entry.row = row;
         entry.verifyListing = true;
+        entry.occurrenceKey = item.occurrenceKey;
+        entry.addedAtMs = item.addedAtMs;
         if (item.listing) {
             entry.listing = DirectActionListing{item.listing->source, item.listing->identifiers};
         }
@@ -220,7 +232,10 @@ struct DirectActionSelection {
     SubjectKind continuationDetailKind = SubjectKind::Playlist;
     Cursor continuationNext;
     int continuationLimit = 50;
-    bool continuationDynamic = true;
+    bool continuationDynamic = false;
+    QString collectionKind = QStringLiteral("unknown");
+    QString ordering;
+    QString continuationSearch;
 };
 
 struct ActionSelection {
@@ -245,6 +260,8 @@ struct Update {
     QUuid route;
     quint64 serial = 0;
     Async::Result<Result> reply;
+    // The reply contains a page delta. Absolute selections use this checked prefix.
+    std::optional<Result> accumulated = {};
 };
 }
 Q_DECLARE_METATYPE(ExtensionCatalogue::Update)

@@ -185,6 +185,8 @@ public:
 
     const QVector<Track> &queue() const { return m_queue; }
     int queueIndex() const { return m_queueIndex; }
+    int continuationSeedIndex() const;
+    bool shuffleHasPendingRows() const;
     int playNextInsertIndex() const { return m_playNextInsertIndex; }
     const Track &currentTrack() const { return m_currentTrack; }
     double volume() const { return m_volume; }
@@ -331,6 +333,8 @@ signals:
     // not mirror it into any backing playlist, since it was never part of that
     // source — exactly the semantics a radio session wants for its picks.
     void aboutToInjectLibraryTrack(const Track &track);
+    void recommendationsAdded(const QStringList &ids);
+    void playNextAdded(const QStringList &ids);
     // Queue contents/order changed; observers re-derive every queue view.
     void queueChanged();
     void queueUndoStateChanged();

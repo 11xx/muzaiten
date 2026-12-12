@@ -446,6 +446,11 @@ def catalogue(request, method, params):
                  for i in range(200)]
     elif route.startswith("art-"):
         ref = route[4:]
+        if ref == "paged-cover":
+            ref = "cover"
+            cursor = None if "cursor" in params else "covers-next"
+            if cursor is None:
+                items = [track("2")]
         if ref in ("resource-signed-out", "resource-ready"):
             send(status("needs-sign-in" if ref == "resource-signed-out" else "ready", capability="resource.fetch"))
             ref = "cover"
@@ -474,6 +479,10 @@ def catalogue(request, method, params):
             "fields": {"title": "Mix One"},
         }]
     result = response(request, items=items, next=cursor)
+    if route == "art-paged-cover":
+        result["result"]["presentation"] = {"pm_version": 1, "components": [
+            {"type": "action", "action": "rate", "label": "Rate", "value": 75, "subject": {"row": 0}},
+        ]}
     if route == "native-actions":
         subject = {"row": 0}
         components = [{"type": "action", "action": action, "label": action, "subject": subject}

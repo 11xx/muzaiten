@@ -24,6 +24,7 @@
 #include <QVector>
 
 #include <functional>
+#include <memory>
 #include <optional>
 
 class AppCore;
@@ -126,14 +127,14 @@ private:
     struct CatalogueRouteState {
         struct PendingQuery {
             quint64 serial = 0;
-            bool isDetail = false;
-            bool isAppend = false;
-            IpcServer::Reply reply;
-        };
-        struct DeferredQuery {
-            quint64 serial = 0;
             ExtensionCatalogue::Query query;
             QString accountPin;
+            QVector<IpcServer::Reply> replies;
+            bool queued = false;
+            bool detail() const { return std::holds_alternative<ExtensionCatalogue::Detail>(query); }
+            void finish(const QJsonObject &result) {
+                for (auto &reply : replies) if (reply) reply(result);
+            }
         };
 
         QUuid routeId;
@@ -143,14 +144,19 @@ private:
         quint64 nextSerial = 1;
         quint64 initialSerial = 1;
         bool initialConsumed = false;
+        bool opening = true;
         std::optional<ExtensionCatalogue::Update> cachedInitialUpdate;
         std::optional<ExtensionCatalogue::Session> lastSession;
         quint64 lastPageSerial = 0;
         quint64 lastDetailSerial = 0;
         std::optional<ExtensionCatalogue::Result> lastPageResult;
         std::optional<ExtensionCatalogue::Result> lastDetailResult;
+        ExtensionCatalogue::Query pageQuery;
+        ExtensionCatalogue::Detail detailQuery{};
+        QString observedRevision;
         QVector<PendingQuery> pending;
-        QVector<DeferredQuery> queuedBeforeSession;
+        void supersede(bool detailOnly);
+        const ExtensionCatalogue::Artwork *artwork(const QUuid &handle, bool detail) const;
     };
 
     LibraryReader *ensureLibraryReader();
@@ -176,6 +182,7 @@ private:
     void rememberExtensionArtworkMiss(const QString &key);
     void publishArtworkUpdatedEvent(const QString &cacheKey, const QString &path, bool invalidated);
     void resolveExtensionArtworkViaCatalogueOrHelper(PendingExtensionArtworkRequest req);
+    bool refreshCatalogueArtwork(PendingExtensionArtworkRequest &req);
     void pumpQueuedCatalogueArtwork();
     void onCatalogueArtworkUpdated(ExtensionArtwork::RouteImage update);
     void failCatalogueArtworkForRoute(const QUuid &routeId);
@@ -188,6 +195,7 @@ private:
     void onArtworkUsageChanged(const ArtworkCacheUsage &usage);
 
     void onCatalogueUpdated(const ExtensionCatalogue::Update &update);
+    QJsonObject requestCataloguePage(const QJsonObject &args, ExtensionCatalogue::Query query);
     QJsonObject serializeCatalogueResult(const QUuid &routeId, quint64 serial,
                                          const ExtensionCatalogue::Result &res) const;
     void onClientDisconnected(quint64 clientId);
@@ -231,9 +239,13 @@ private:
     QJsonObject handleQueueCollapsePlayNext();
     QJsonObject handleQueueSetAutoplay(const QJsonObject &args);
     QJsonObject handleQueueSetLiveMirror(const QJsonObject &args);
-    QJsonObject handleQueueLoadMore();
+    QJsonObject handleQueueLoadMore(const QJsonObject &args);
     QJsonObject handleQueuePlaylistDiff(const QJsonObject &args, const QString &actor = {}, bool edit = false);
+    QJsonObject handleObservedDiff(const QJsonObject &args, const QString &actor = {});
     QJsonArray queueRemoteDestinations(const QVector<Track> &tracks) const;
+    struct RemoteReview;
+    std::shared_ptr<RemoteReview> m_remoteReview;
+    std::weak_ptr<void> m_remoteRequest;
     QJsonObject handleQueuePlaylistRemote(const QJsonObject &args);
     QJsonObject handleQueuePlaylistSync(const QJsonObject &args, const QString &effectiveActor);
     QJsonObject handleStopAfterStatus();
@@ -247,6 +259,8 @@ private:
     QJsonObject handlePlaybackResumeStatus();
     QJsonObject handlePlaybackResumeApply(const QJsonObject &args);
 
+    void observeCatalogueResult(const QJsonObject &result);
+    QJsonObject handleObservedPlaylists(const QJsonObject &args, const QString &actor);
     QJsonObject handlePlaylistsList();
     QJsonObject handlePlaylistTracks(const QJsonObject &args);
     void readPlaylistAlbums(const QJsonObject &args, bool create,

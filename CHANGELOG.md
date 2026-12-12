@@ -4,6 +4,14 @@
 
 ### Added
 
+- Continue finite playlists while browsing and playing. Request new
+  recommendations separately from the last Queue row or through Autoplay.
+- Reopen observed service playlists, recover earlier versions and review
+  local edits independently of service updates. Review ordering and
+  membership-date changes before writing to a provider.
+- Inspect undelivered extension reports, hide a notice, retry eligible
+  deliveries or confirm discarding a held group.
+
 - Expose Umber desktop navigation, focus, selection and actions through Linux
   accessibility services. An optional private socket lets local agents inspect
   and operate the same visible controls. Credential storage options expose

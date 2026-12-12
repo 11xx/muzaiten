@@ -79,6 +79,79 @@ static void ext_mgr_push_clipped(mzt_ui *ui, mzt_ext_mgr_hit_kind kind, const gi
     (void)mzt_ext_mgr_hits_push(ui, kind, &cb, ext_idx, aux_idx);
 }
 
+static void report_button(mzt_ui *ui, const gishur_box *vp, uint16_t clip, bool blocked, int index,
+                          const mzt_report_group *group, mzt_ext_mgr_hit_kind kind, const char *label,
+                          float x, float y, float width) {
+    gishur_box b = {.x = x, .y = y, .width = width, .height = 25.0f};
+    const bool focused = kind == ui->report_focus_kind && strcmp(group->target, ui->report_focus) == 0;
+    const bool hover = !blocked && mzt_point_in_box(ui->mouse_x, ui->mouse_y, vp) &&
+                       mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
+    mzt_emit_kv_button(ui, ID_SH_EXT_DETAIL_VP, &b, label, false, focused, hover, clip);
+    int before = ui->ext_mgr_hit_count;
+    ext_mgr_push_clipped(ui, kind, &b, vp, ui->ext_mgr_selected, index);
+    if (before < ui->ext_mgr_hit_count)
+        snprintf(ui->ext_mgr_hits[before].report_target, sizeof(ui->ext_mgr_hits[before].report_target),
+                 "%s", group->target);
+}
+
+static const char *report_reason(const mzt_report_group *group) {
+    if (strcmp(group->reason, "unbound") == 0) return "Held, original account unknown";
+    if (strcmp(group->reason, "retired") == 0) return "Held, retired connection";
+    if (strcmp(group->reason, "disconnected") == 0) return "Held, reconnect the original account";
+    if (strcmp(group->reason, "pending") == 0) return "Waiting for acknowledgement";
+    return "Held, reporting unavailable";
+}
+
+static void report_rows(mzt_ui *ui, const mzt_ipc_state *ipc, const mzt_ext_info *ext,
+                        const gishur_box *vp, uint16_t clip, bool blocked, float *y) {
+    bool available = ipc->conn == MZT_CONN_CONNECTED && !mzt_ext_storage_waiting(ipc);
+    bool confirming = false;
+    for (size_t i = 0; i < ext->report_count; ++i) {
+        const mzt_report_group *group = &ext->reports[i];
+        const bool confirm = available && strcmp(ui->report_confirm, group->target) == 0;
+        confirming |= confirm;
+        const float top = *y;
+        *y += 76.0f;
+        if (top + 76.0f < vp->y || top > vp->y + vp->height) continue;
+        const float x = vp->x + 8.0f;
+        gishur_box line = {.x = x, .y = top, .width = vp->width - 20.0f, .height = 20.0f};
+        const char *title = mzt_arena_printf(ui, "%s%lld report%s · %.8s%s%s",
+            confirm ? "Discard " : "", (long long)group->count, group->count == 1 ? "" : "s",
+            group->connection, group->connection[0] ? " · " : "", report_reason(group));
+        mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &line, mzt_arena_ellipsize(ui, title, line.width, STYLE_SMALL),
+                      STYLE_SMALL, confirm ? ui->theme->err_text : ui->theme->text_primary, false, false, clip);
+        line.y += 20.0f;
+        const char *note = confirm ? "Stops local retries. Keeps listening history." :
+            (!available ? "Reconnect to manage reports." :
+             (group->visible == 0 ? "Warning hidden. Reports retained." :
+              (group->can_retry ? "Retry uses the same destination. Hide keeps reports." :
+                                  "Hide keeps reports. Discard stops local retries.")));
+        if (!confirm && available && group->visible > 0 && group->visible < group->count)
+            note = mzt_arena_printf(ui, "%lld hidden. Discard covers all %lld reports in this group.",
+                (long long)(group->count - group->visible), (long long)group->count);
+        mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &line, mzt_arena_ellipsize(ui, note, line.width, STYLE_CAPTION),
+                      STYLE_CAPTION, ui->theme->text_secondary, false, false, clip);
+        if (!available) continue;
+        float bx = x;
+        const float by = top + 42.0f;
+        if (confirm) {
+            report_button(ui, vp, clip, blocked, (int)i, group, MZT_MGR_HIT_REPORT_CANCEL, "Cancel", bx + 108, by, 76);
+            report_button(ui, vp, clip, blocked, (int)i, group, MZT_MGR_HIT_REPORT_CONFIRM, "Discard", bx, by, 96);
+        } else {
+            if (group->can_retry) {
+                report_button(ui, vp, clip, blocked, (int)i, group, MZT_MGR_HIT_REPORT_RETRY, "Retry", bx, by, 58);
+                bx += 64;
+            }
+            if (group->visible) {
+                report_button(ui, vp, clip, blocked, (int)i, group, MZT_MGR_HIT_REPORT_HIDE, "Hide warning", bx, by, 104);
+                bx += 110;
+            }
+            report_button(ui, vp, clip, blocked, (int)i, group, MZT_MGR_HIT_REPORT_DISCARD, "Discard...", fmaxf(bx, x + 108), by, 82);
+        }
+    }
+    if (!confirming) ui->report_confirm[0] = '\0';
+}
+
 void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, float vh, umber_frame *out_frame) {
     const mzt_layout_config *cfg = &ui->layout;
     const mzt_theme *th = ui->theme;
@@ -1263,7 +1336,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                 int shown_conns = active_conns + (ui->ext_mgr_show_retired ? retired_conns : 0);
                 float acct_rows_h = (shown_conns > 0 ? (float)shown_conns * 42.0f : 22.0f) + (retired_conns > 0 ? 24.0f : 0.0f);
                 float ready_h = (float)sel->readiness_count * 19.0f;
-                float total_ih = 10.0f + acct_rows_h + 10.0f + 42.0f + ready_h +
+                float total_ih = (float)sel->report_count * 76.0f + 10.0f + acct_rows_h + 10.0f + 42.0f + ready_h +
                     22.0f + (sel->last_error[0] || sel->message[0] ? 28.0f : 0.0f);
                 double dmax = (double)total_ih - (double)info_box.height;
                 if (dmax < 0.0) dmax = 0.0;
@@ -1276,6 +1349,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                 float val_x = info_box.x + lbl_col_w + 10.0f;
                 float val_w = info_box.width - lbl_col_w - 18.0f;
 
+                report_rows(ui, ipc, sel, &info_box, iclip, popup_blocks_hover, &iy);
                 /* Row 1: Account */
                 gishur_box albl = {info_box.x + 8.0f, iy, lbl_col_w, 20.0f, gishur_attach_idx_invalid(), 0U};
                 mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &albl, "Account", STYLE_SMALL, th->text_secondary, false, false, iclip);
@@ -1392,7 +1466,7 @@ void mzt_ui_build_sheet_overlay(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, 
                 }
                 gishur_box delivery = {val_x, iy, val_w, 20.0f, gishur_attach_idx_invalid(), 0U};
                 mzt_emit_text(ui, ID_SH_EXT_DETAIL_VP, &delivery, outbox, STYLE_CAPTION,
-                              sel->outbox_backlog > 0 ? th->status_warn : th->text_secondary, false, false, iclip);
+                              sel->report_warnings > 0 ? th->status_warn : th->text_secondary, false, false, iclip);
                 iy += 22.0f;
 
                 /* Row 3: Diagnostics (if error or runtime message present) */

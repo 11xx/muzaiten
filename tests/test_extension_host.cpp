@@ -227,6 +227,7 @@ private slots:
     void optionalGrantsRequireExplicitApprovalForTheFingerprint();
     void manifestServicesAndServiceItemsValidation();
     void directionalRequestsAndConnectionRetirement();
+    void reportActionsPinBindingAndLetHeldHelpersSleep();
     void durableWakeRespectsDisableAndCurrentBinding();
     void activeWorkHasABoundedIdleHold();
 };
@@ -528,6 +529,101 @@ void ExtensionHostTest::optionalGrantsRequireExplicitApprovalForTheFingerprint()
     QVERIFY(!fixture.accepted(QStringLiteral("enable"), id));
     QVERIFY(fixture.update(id));
     QVERIFY(fixture.status(id)->granted.contains(connections));
+}
+
+void ExtensionHostTest::reportActionsPinBindingAndLetHeldHelpersSleep()
+{
+    Fixture fixture;
+    fixture.timing.maintenanceMs = 20;
+    fixture.timing.idleMs = 800;
+    const QString id = "example.reporting";
+    QVERIFY(fixture.add(id, "no-ack", {}, true, {"connections", "work.status"}));
+    QVERIFY(fixture.start());
+    QVERIFY(fixture.host->setEnabled(id, true));
+    QVERIFY(fixture.accepted("connect", id));
+    QTRY_VERIFY(fixture.connection(id) && fixture.connection(id)->connected);
+    const auto original = fixture.connection(id)->ref;
+    auto record = [&](QString session, ExtensionConnectionRef ref = {}) {
+        PlaybackSessionEvent event;
+        event.sessionId = session;
+        event.eventSeq = 1;
+        event.kind = PlaybackSessionEvent::Kind::Ended;
+        event.endReason = PlaybackSessionEvent::EndReason::Natural;
+        event.atMs = QDateTime::currentMSecsSinceEpoch();
+        event.trackPath = MediaRef{id, "fixture"}.toUri();
+        event.connectionId = ref.id;
+        event.connectionGeneration = ref.generation;
+        fixture.host->recordSessionEvent(event);
+    };
+    auto group = [&](const QString &reason) {
+        const auto rows = fixture.command("status", id)["extensions"].toArray().first().toObject()["report_groups"].toArray();
+        for (const auto row : rows)
+            if (row.toObject()["reason"] == reason) return row.toObject();
+        return QJsonObject{};
+    };
+    auto manage = [&](const QString &action, const QJsonObject &selection, QJsonObject extra = {}) {
+        extra.insert("action", action);
+        extra.insert("id", id);
+        extra.insert("target", selection["target"]);
+        auto result = std::make_shared<QJsonObject>();
+        fixture.host->manageReports(extra, [result](QJsonObject value) { *result = std::move(value); });
+        return QTest::qWaitFor([&] { return !result->isEmpty(); }) && result->value("ok").toBool();
+    };
+    record("bound", original);
+    QTRY_COMPARE(fixture.fixtureLines(id, "receipts"), 1);
+    QTRY_VERIFY(group("pending")["can_retry"].toBool());
+    const auto selected = group("pending");
+    record("single-connection-legacy");
+    QTRY_COMPARE(fixture.fixtureLines(id, "receipts"), 2);
+    QVERIFY(!manage("retry", selected, {{"connection", "other"}}));
+    QVERIFY(manage("retry", selected));
+    QTRY_COMPARE(fixture.fixtureLines(id, "receipts"), 3);
+    const auto beforeSwitch = selected;
+    const auto replace = fixture.invoke(id, {{"op", "replace"}});
+    QTRY_VERIFY(!replace->values.isEmpty() && fixture.connection(id) && fixture.connection(id)->ref.id != original.id);
+    QVERIFY(!manage("retry", beforeSwitch));
+    QVERIFY(!manage("discard", beforeSwitch, {{"confirmed", true}}));
+    QTRY_VERIFY(fixture.retained(id, 2) && !group("unbound").isEmpty() && !group("retired").isEmpty());
+    QVERIFY(!manage("retry", group("unbound")));
+    QVERIFY(!manage("retry", group("retired")));
+    QVERIFY(!manage("discard", group("retired")));
+    QVERIFY(manage("hide", group("unbound")));
+    QTRY_COMPARE(group("unbound")["visible"].toInt(-1), 0);
+    QTRY_COMPARE(fixture.status(id)->state, ExtensionStatus::State::Stopped);
+    QTRY_VERIFY(!fixture.host->maintenanceTimerActiveForTest());
+    QCOMPARE(fixture.launches(id), 1);
+    QCOMPARE(fixture.fixtureLines(id, "receipts"), 3);
+    QVERIFY(fixture.close());
+    QVERIFY(fixture.start());
+    QCOMPARE(group("unbound")["visible"].toInt(-1), 0);
+    QVERIFY(fixture.retained(id, 2));
+    const auto stale = group("unbound");
+    record("another");
+    QTRY_COMPARE(group("unbound")["visible"].toInt(), 1);
+    QVERIFY(!manage("discard", stale, {{"confirmed", true}}));
+    QVERIFY(manage("discard", group("retired"), {{"confirmed", true}}));
+    QTRY_VERIFY(fixture.retained(id, 2) && group("retired").isEmpty());
+    QCOMPARE(group("unbound")["count"].toInt(), 2);
+    QCOMPARE(fixture.launches(id), 1);
+    QCOMPARE(fixture.fixtureLines(id, "receipts"), 3);
+
+    // The fresh fixture process opens its first account, which differs from
+    // the retained replacement. A failed scoped wake must return to sleep.
+    QVERIFY(fixture.connection(id));
+    const auto replacement = fixture.connection(id)->ref;
+    record("disconnected", replacement);
+    QTRY_COMPARE(fixture.launches(id), 2);
+    QTRY_COMPARE(fixture.status(id)->state, ExtensionStatus::State::Stopped);
+    QTRY_VERIFY(!fixture.host->maintenanceTimerActiveForTest());
+    QCOMPARE(group("disconnected")["count"].toInt(), 1);
+    QVERIFY(!manage("retry", group("disconnected")));
+    QCOMPARE(fixture.connection(id)->ref.id, replacement.id);
+    QCOMPARE(fixture.fixtureLines(id, "receipts"), 3);
+    QVERIFY(fixture.accepted("remove-connection", id, replacement.toJson()));
+    QTRY_VERIFY(!fixture.connection(id));
+    QCOMPARE(group("retired")["count"].toInt(), 1);
+    QVERIFY(!manage("retry", group("retired")));
+    QCOMPARE(fixture.launches(id), 2);
 }
 
 // The pipe can carry action 1 and helper request 1 concurrently. The native

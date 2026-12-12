@@ -1,0 +1,319 @@
+#include <sstream>
+#define private public
+#include "app/AppCore.h"
+#undef private
+#include "RuntimeFixture.h"
+#include "core/MediaRef.h"
+#include "db/Database.h"
+#include "extensions/ExtensionHost.h"
+#include "player/PlayerCore.h"
+#include "runtime/QueueSession.h"
+#include "runtime/RuntimeIpcV2.h"
+
+#include <QTemporaryDir>
+
+using namespace Qt::StringLiterals;
+
+class QueueAutoplayTest final : public QObject {
+    Q_OBJECT
+    std::unique_ptr<QTemporaryDir> root;
+    std::unique_ptr<RuntimeFixture> runtime;
+    QVector<Track> library;
+
+    void start()
+    {
+        runtime = std::make_unique<RuntimeFixture>();
+        QVERIFY2(runtime->start(), qPrintable(runtime->startupError()));
+        auto &core = runtime->core();
+        for (int i = 0; i < 18; ++i) {
+            Track t;
+            t.parentDir = root->path();
+            t.filename = u"track-%1.flac"_s.arg(i);
+            t.path = root->filePath(t.filename);
+            t.artistName = t.albumArtistName = u"Artist %1"_s.arg(i);
+            t.albumTitle = u"Album %1"_s.arg(i);
+            t.title = u"Song %1"_s.arg(i);
+            t.codec = u"flac"_s;
+            t.durationMs = 180000;
+            QFile file(t.path);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QVERIFY(core.database()->upsertTrack(t));
+            library.append(t);
+        }
+        core.setRadioBatchSize(4);
+    }
+
+    QJsonObject load(const QJsonObject &args = {})
+    {
+        return runtime->core().m_runtimeIpcV2->dispatch(u"queue-load-more"_s, args, u"test"_s, 1).value();
+    }
+
+private slots:
+    void init()
+    {
+        root = std::make_unique<QTemporaryDir>();
+        QVERIFY(root->isValid());
+        qputenv("MUZAITEN_STATE_ROOT", root->path().toUtf8());
+    }
+
+    void cleanup()
+    {
+        runtime.reset();
+        library.clear();
+        root.reset();
+    }
+
+    void manualSingleSeedPreservesOccurrenceAndPosition()
+    {
+        start();
+        auto &core = runtime->core();
+        auto *player = core.player();
+        player->appendAndPlay(library[0]);
+        player->backend()->seek(24000);
+        const auto id = player->currentTrack().queueOccurrenceId;
+        const auto playback = player->currentPlaybackSessionId();
+        QVERIFY(!core.queueAutoplay());
+        QVERIFY(core.ipcStatus()[u"queue_can_generate"_s].toBool());
+        QVERIFY(!load({{u"paging"_s, true}})[u"loading"_s].toBool());
+        QCOMPARE(player->queue().size(), 1);
+        QVERIFY(load()[u"loading"_s].toBool());
+        load();
+        QTRY_VERIFY(!core.dynamicQueueLoading());
+        QCOMPARE(player->queue().size(), 5);
+        QCOMPARE(player->currentTrack().queueOccurrenceId, id);
+        QCOMPARE(player->currentPlaybackSessionId(), playback);
+        QCOMPARE(player->backend()->position(), 24000);
+        QCOMPARE(player->backend()->state(), PlaybackBackend::State::Playing);
+        QVERIFY(!player->radioActive());
+        const auto &generated = core.m_queueSession->generatedOccurrenceIds();
+        QVERIFY(!generated.contains(id));
+        for (const auto &row : player->queue().sliced(1)) {
+            QVERIFY(generated.contains(row.queueOccurrenceId));
+            QVERIFY(row.path != library[0].path);
+        }
+        const auto firstPick = player->queue()[1].queueOccurrenceId;
+        core.submitQueueTracks({library[1]}, AppCore::QueuePlacement::Append);
+        QCOMPARE(player->queue()[1].path, library[1].path);
+        QVERIFY(!generated.contains(player->queue()[1].queueOccurrenceId));
+        QCOMPARE(player->queue()[2].queueOccurrenceId, firstPick);
+    }
+
+    void staleTailAndPlayNextCancelPreparedBatch()
+    {
+        start();
+        auto &core = runtime->core();
+        auto *player = core.player();
+        player->appendAndPlay(library[0]);
+        core.requestMoreDynamicQueueTracks();
+        QVERIFY(core.dynamicQueueLoading());
+        player->appendTracks({library[1]});
+        QTRY_VERIFY(!core.dynamicQueueLoading());
+        QCOMPARE(player->queue().size(), 2);
+        core.requestMoreDynamicQueueTracks();
+        player->playTracksNext({library[2]});
+        QTRY_VERIFY(!core.dynamicQueueLoading());
+        QCOMPARE(player->queue().size(), 3);
+        QCOMPARE(player->queue()[1].path, library[2].path);
+        QCOMPARE(player->queue().last().path, library[1].path);
+        core.setQueueAutoplay(true);
+        QTRY_COMPARE(player->queue().size(), 7);
+        QCOMPARE(player->queue()[1].path, library[2].path);
+        QCOMPARE(player->queue()[2].path, library[1].path);
+    }
+
+    void repeatAndStopAfterFenceAutomaticWork()
+    {
+        start();
+        auto &core = runtime->core();
+        auto *player = core.player();
+        player->appendAndPlay(library[0]);
+        core.setQueueAutoplay(true);
+        QVERIFY(core.dynamicQueueLoading());
+        player->setRepeatMode(RepeatMode::All);
+        QTRY_VERIFY(!core.dynamicQueueLoading());
+        QCOMPARE(player->queue().size(), 1);
+        player->setRepeatMode(RepeatMode::Off);
+        core.maybeTopUpDynamicQueue(0);
+        QVERIFY(core.dynamicQueueLoading());
+        player->armStopAfterCompletions(1);
+        QTRY_VERIFY(!core.dynamicQueueLoading());
+        QCOMPARE(player->queue().size(), 1);
+        player->cancelStopAfter();
+        QTRY_COMPARE(player->queue().size(), 5);
+    }
+
+    void looseFileAndUnknownCursorStayManual()
+    {
+        start();
+        auto &core = runtime->core();
+        Track loose;
+        loose.path = root->filePath(u"loose.flac"_s);
+        core.player()->resetQueue({loose}, 0);
+        QVERIFY(!core.queueCanGenerate());
+        QVERIFY(!load()[u"loading"_s].toBool());
+        core.player()->resetQueue({library[0]}, 0);
+        core.player()->playAt(0);
+        AppCore::DynamicQueueContinuation cont;
+        cont.kind = u"unknown"_s;
+        cont.nextCursor = QUuid::createUuid();
+        cont.tail = core.player()->queue()[0].queueOccurrenceId;
+        core.m_dynamicQueueContinuation = cont;
+        core.setQueueAutoplay(true);
+        const auto serial = core.m_queueRequestSerial;
+        QVERIFY(!load({{u"paging"_s, true}})[u"loading"_s].toBool());
+        QCOMPARE(core.m_queueRequestSerial, serial);
+        load();
+        QCOMPARE(core.m_queueRequestSerial, serial + 1);
+    }
+
+    void explicitRadioUsesTemporaryAutoplay()
+    {
+        start();
+        auto &core = runtime->core();
+        core.player()->appendAndPlay(library[0]);
+        const auto id = core.player()->currentTrack().queueOccurrenceId;
+        QVERIFY(core.startRadio(library[0].path));
+        QVERIFY(core.queueAutoplay());
+        core.setQueueAutoplay(false);
+        QTRY_VERIFY(!core.radioLoading());
+        QCOMPARE(core.player()->currentTrack().queueOccurrenceId, id);
+        QCOMPARE(core.player()->queue().size(), 4);
+        for (const auto &row : core.player()->queue().sliced(1))
+            QVERIFY(core.m_queueSession->generatedOccurrenceIds().contains(row.queueOccurrenceId));
+        core.maybeTopUpRadioQueue();
+        QVERIFY(!core.radioLoading());
+        core.setQueueAutoplay(true);
+        core.stopRadio();
+        QVERIFY(!core.queueAutoplay());
+    }
+
+    void mixedQueueUsesOnlyTheTailAccountAndHonorsPaging()
+    {
+        const auto id = u"fixture.queue.radio"_s;
+        const auto dir = root->filePath(u"data/extensions"_s);
+        QVERIFY(QDir().mkpath(dir));
+        QFile script(root->filePath(u"radio.py"_s));
+        QVERIFY(script.open(QIODevice::WriteOnly));
+        script.write(R"PY(#!/usr/bin/python3
+import json, sys
+owner, log = sys.argv[1:]
+failed = False
+def send(kind, **body):
+    print(json.dumps(dict(v=1, type=kind, **body)), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["type"] == "hello":
+        send("hello", protocol_version=1, extension=dict(id=owner, version="1.0.0"), capabilities=m["granted"])
+        send("request", id=1, method="connections.open", deadline_ms=4000, params=dict(account="fixture", name="Fixture"))
+    elif m["type"] == "reply" and m["id"] == 1:
+        context = {k: m["result"][k] for k in ("connection", "generation")}
+        for cap in ("media.resolve", "catalogue"):
+            send("notify", name="status", data=dict(context, capability=cap, state="ready"))
+    elif m["type"] == "request":
+        method, rid, p = m["method"], m["id"], m.get("params", {})
+        if method.startswith("radio."):
+            with open(log, "a") as out:
+                print(method, file=out)
+        if method == "radio.start" and not failed:
+            failed = True
+            send("reply", id=rid, error=dict(context, code="upstream_unavailable"))
+        elif method == "radio.start" and p["seed"] == dict(kind="item", id="seed"):
+            send("reply", id=rid, result=dict(context, session_id="s", next_cursor="next",
+                tracks=[dict(item="seed", title="Seed"), dict(item="one", title="One")]))
+        elif method == "radio.next" and p["session_id"] == "s" and p["cursor"] == "next":
+            send("reply", id=rid, result=dict(context, session_id="s", tracks=[dict(item="two", title="Two")]))
+        elif method == "catalogue.detail":
+            root = dict(ref=p["ref"], scope="account", subject_kind="playlist", fields=dict(title="Playlist"))
+            ref = dict(service="test-music", item="recording", key="member")
+            row = dict(ref=ref, scope="account", subject_kind="recording", fields=dict(title="Member"),
+                       listing=dict(ref, scope="account", playable=True))
+            send("reply", id=rid, result=dict(context, item=root, items=[row, row], collection_kind="finite"))
+        elif method == "shutdown":
+            send("reply", id=rid, result={})
+            break
+        else:
+            send("reply", id=rid, error=dict(context, code="unavailable"))
+)PY");
+        script.close();
+        QVERIFY(script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        QFile log(root->filePath(u"radio.log"_s));
+        const auto service = u"test-music"_s;
+        const QJsonObject manifest{
+            {u"manifest_version"_s, 1}, {u"id"_s, id}, {u"name"_s, u"Radio fixture"_s}, {u"version"_s, u"1.0.0"_s},
+            {u"executable"_s, script.fileName()}, {u"args"_s, QJsonArray{id, log.fileName()}},
+            {u"protocol_versions"_s, QJsonArray{1}},
+            {u"capabilities"_s, QJsonArray{u"connections"_s, u"catalogue"_s, u"media.resolve"_s}},
+            {u"optional_capabilities"_s, QJsonArray{u"radio"_s}},
+            {u"services"_s, QJsonArray{service}},
+            {u"service_items"_s, QJsonObject{
+                {u"recording"_s, QJsonObject{{u"service"_s, service}, {u"item"_s, u"recording"_s}, {u"playable"_s, true}}},
+                {u"playlist"_s, QJsonObject{{u"service"_s, service}, {u"item"_s, u"playlist"_s}}},
+            }},
+            {u"destinations"_s, QJsonArray{QJsonObject{{u"id"_s, u"home"_s}, {u"label"_s, u"Home"_s}}}},
+        };
+        QFile file(QDir(dir).filePath(id + u".extension.json"_s));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(QJsonDocument(manifest).toJson());
+        file.close();
+        start();
+        auto &core = runtime->core();
+        auto *host = core.extensionHost();
+        auto *player = core.player();
+        QTRY_VERIFY(host->handleIpc(u"extensions-status"_s, {})[u"storage_ready"_s].toBool());
+        QVERIFY(host->setEnabled(id, true, false, {u"radio"_s}));
+        QVERIFY(host->handleIpc(u"extensions-connect"_s, {{u"id"_s, id}})[u"ok"_s].toBool());
+        QTRY_VERIFY(!host->activeConnectionId(id).isEmpty());
+        Track remote;
+        remote.path = MediaRef{id, u"seed"_s}.toUri();
+        remote.title = u"Seed"_s;
+        remote.extensionConnectionId = host->activeConnectionId(id);
+        QTRY_VERIFY(host->readyTrackSession(remote, u"catalogue"_s));
+        QTRY_VERIFY(host->readyTrackSession(remote, u"radio"_s));
+        player->resetQueue({remote, library[1]}, 0);
+        load();
+        QTRY_COMPARE(player->queue().size(), 6);
+        QVERIFY(!log.exists());
+        player->resetQueue({library[1], remote}, 0);
+        const auto seed = player->queue().last().queueOccurrenceId;
+        QVERIFY(load()[u"loading"_s].toBool());
+        QTRY_VERIFY(!core.dynamicQueueLoading());
+        QCOMPARE(player->queue().size(), 2);
+        QVERIFY(core.queueCanGenerate());
+        load();
+        load();
+        QTRY_COMPARE(player->queue().size(), 3);
+        QCOMPARE(player->queue()[1].queueOccurrenceId, seed);
+        QCOMPARE(player->queue().last().title, u"One"_s);
+        QCOMPARE(core.queueContinuationKind(), u"generated"_s);
+        QVERIFY(!load({{u"paging"_s, true}})[u"loading"_s].toBool());
+        load();
+        QTRY_COMPARE(player->queue().size(), 4);
+        QCOMPARE(player->queue().last().title, u"Two"_s);
+        QVERIFY(!core.queueCanGenerate());
+        QVERIFY(!core.dynamicQueueHasMore());
+        QVERIFY(log.open(QIODevice::ReadOnly));
+        QCOMPARE(log.readAll(), QByteArray("radio.start\nradio.start\nradio.next\n"));
+
+        const auto session = host->readyTrackSession(remote, u"catalogue"_s).value();
+        player->resetQueue({remote}, 0);
+        AppCore::DynamicQueueContinuation cont;
+        cont.kind = u"finite"_s;
+        cont.tail = player->queue().last().queueOccurrenceId;
+        cont.extensionId = id;
+        cont.connection = session.connection;
+        cont.detailRef = ExtensionCatalogue::Reference{service, u"playlist"_s, u"list"_s};
+        cont.nextCursor = host->seedDetailContinuationCursor(core.m_dynamicQueueOwner, session, *cont.detailRef,
+                                                             cont.detailKind, cont.limit, u"more"_s);
+        QVERIFY(!cont.nextCursor.isNull());
+        core.m_dynamicQueueContinuation = cont;
+        QVERIFY(!core.queueAutoplay());
+        QVERIFY(load({{u"paging"_s, true}})[u"loading"_s].toBool());
+        QTRY_COMPARE(player->queue().size(), 3);
+        QCOMPARE(player->queue()[1].path, player->queue()[2].path);
+        QVERIFY(player->queue()[1].queueOccurrenceId != player->queue()[2].queueOccurrenceId);
+        QVERIFY(!core.m_queueSession->generatedOccurrenceIds().contains(player->queue()[2].queueOccurrenceId));
+    }
+};
+
+QTEST_MAIN(QueueAutoplayTest)
+#include "test_queue_autoplay.moc"

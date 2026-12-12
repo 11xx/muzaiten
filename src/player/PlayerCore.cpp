@@ -542,6 +542,24 @@ QString PlayerCore::sourceDisplayName(const QString &extensionId) const
     return extensionId;
 }
 
+int PlayerCore::continuationSeedIndex() const
+{
+    // A shuffled queue has a known final occurrence once the last draw plays.
+    if (m_shuffleMode != ShuffleMode::Off && !m_radioActive && m_queueIndex >= 0
+        && !shuffleHasPendingRows()) return m_queueIndex;
+    for (int i = static_cast<int>(m_queue.size()) - 1; i >= 0; --i) {
+        const Track &track = m_queue.at(i);
+        if (!track.missing && !track.path.isEmpty() && track.extensionListingError.isEmpty()) return i;
+    }
+    return -1;
+}
+
+bool PlayerCore::shuffleHasPendingRows() const
+{
+    return m_shuffleMode != ShuffleMode::Off && !m_radioActive
+        && hasReachableHealthyTrackFrom(m_queueIndex);
+}
+
 bool PlayerCore::hasReachableHealthyTrackFrom(int fromIndex) const
 {
     if (m_queue.isEmpty()) return false;
@@ -3030,6 +3048,7 @@ void PlayerCore::playTracksNext(const QVector<Track> &tracks, const QString &act
             pushActorUndoOp(actorId, std::move(op));
             recordQueueHistory(actorId, QStringLiteral("play-next"), ids);
         }
+        emit playNextAdded(ids);
         m_queueRevision->advance();
         if (m_queueIndex < 0 && start < m_queue.size()) {
             // Show the new rows, then start playback (playAt prepares next).
@@ -3079,6 +3098,7 @@ void PlayerCore::playTracksNext(const QVector<Track> &tracks, const QString &act
         pushActorUndoOp(actorId, std::move(op));
         recordQueueHistory(actorId, QStringLiteral("play-next"), ids);
     }
+    emit playNextAdded(ids);
     cancelRouteWaitIfRowMovedOrRemoved();
     remapShuffleStateByOccurrence(oldOrder);
     m_queueRevision->advance();
@@ -3165,24 +3185,25 @@ void PlayerCore::injectTracks(const QVector<Track> &tracks)
     if (mayChangeSuccessor) {
         m_backend->stabilizeGaplessHandoff();
     }
-    bool appended = false;
+    QStringList ids;
     for (const Track &track : tracks) {
         if (!acceptTrack(track)) {
             continue;
         }
-        emit aboutToInjectLibraryTrack(track);
         const Track occ = queueOccurrence(track, m_queue);
+        emit aboutToInjectLibraryTrack(occ);
         m_queue.push_back(occ);
         m_runtimeInjectedOccurrences.insert(occ.queueOccurrenceId);
-        appended = true;
+        ids.append(occ.queueOccurrenceId);
     }
-    if (!appended) {
+    if (ids.isEmpty()) {
         return;
     }
     cancelPendingInjectedServiceStart();
     collapsePlayNextIfStale();
     m_queueRevision->advance();
     prepareNext();
+    emit recommendationsAdded(ids);
     emit queueChanged();
 }
 
@@ -5761,9 +5782,11 @@ void PlayerCore::commitInjectedLocalTrack(const Track &track, const QString &pla
 {
     m_transientExcludePaths.clear();
     const Track occurrence = queueOccurrence(track, m_queue);
-    emit aboutToInjectLibraryTrack(track);
+    emit aboutToInjectLibraryTrack(occurrence);
     m_queue.push_back(occurrence);
     m_runtimeInjectedOccurrences.insert(occurrence.queueOccurrenceId);
+    if (m_radioActive || m_shuffleMode == ShuffleMode::Radio)
+        emit recommendationsAdded({occurrence.queueOccurrenceId});
     if (recordHistory) {
         pushHistory(m_queueIndex);
         m_shuffleForward.clear();
@@ -6178,6 +6201,8 @@ PlayerCore::InjectedAdmission PlayerCore::commitInjectedServiceTrack(
     emit aboutToInjectLibraryTrack(pending.occurrence);
     m_queue.push_back(pending.occurrence);
     m_runtimeInjectedOccurrences.insert(pending.occurrence.queueOccurrenceId);
+    if (m_radioActive || m_shuffleMode == ShuffleMode::Radio)
+        emit recommendationsAdded({pending.occurrence.queueOccurrenceId});
     if (pending.recordHistory) {
         pushHistory(m_queueIndex);
         m_shuffleForward.clear();

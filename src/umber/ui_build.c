@@ -3,6 +3,7 @@
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -180,6 +181,34 @@ static void ext_sort_row_indices(const mzt_ext_item *items, size_t item_count,
     }
     free(tmp_r);
     free(tmp_p);
+}
+
+/* In a sorted list, new rows can land above the last visible occurrence.
+ * Absolute row numbers stay stable even for repeated tracks. */
+static void ext_anchor_append(mzt_ui *ui, const mzt_ipc_state *st) {
+    if (!ui->ext_page_ticket || ui->ext_page_measured || st->ext_loading ||
+        ui->ext_paging.content_id != st->ext_content_id || st->ext_item_count <= ui->ext_page_start_count ||
+        (ui->ext_sort_col == MZT_CK_TRACK && !ui->ext_sort_desc)) return;
+    double bottom = ui->ext_scroll_y + ui->ext_last_vp_h;
+    int pos = ui->ext_vis_order_count - 1;
+    while (pos >= 0 && ui->ext_vis_order_y[pos] >= bottom) --pos;
+    if (pos < 0) return;
+    int anchor = ui->ext_vis_order[pos];
+    for (size_t si = 0; si < st->ext_section_count; ++si) {
+        const mzt_ext_section *sec = &st->ext_sections[si];
+        if (!sec->is_list) continue;
+        int k = 0;
+        while (k < sec->row_count && sec->row_indices[k] != anchor) ++k;
+        if (k == sec->row_count) continue;
+        for (int j = k + 1; j < sec->row_count; ++j) {
+            int row = sec->row_indices[j];
+            if ((size_t)row >= ui->ext_page_start_count &&
+                ext_compare_items(st->ext_items, st->ext_item_count, row, anchor, j, k,
+                                  ui->ext_sort_col, ui->ext_sort_desc) < 0)
+                ui->ext_scroll_y += ui->ext_vis_order_h[pos];
+        }
+        return;
+    }
 }
 
 static bool ext_item_is_currently_playing(const mzt_ipc_state *ipc, const mzt_ext_item *it) {
@@ -690,7 +719,8 @@ static const char *catalogue_state_label(mzt_ui *ui, const mzt_ipc_state *ipc, c
             return mzt_arena_printf(ui, "%s: %s", row->capability, row->reason);
         }
     }
-    if (ext->outbox_backlog > 0) return mzt_arena_printf(ui, "%d undelivered reports", ext->outbox_backlog);
+    if (ext->report_warnings > 0) return mzt_arena_printf(ui, "%lld undelivered report%s",
+        (long long)ext->report_warnings, ext->report_warnings == 1 ? "" : "s");
     return NULL;
 }
 
@@ -698,7 +728,7 @@ static const char *catalogue_state_tooltip(mzt_ui *ui, const mzt_ipc_state *ipc,
                                           const char *label) {
     if (ext == NULL) return label;
     const char *detail = label;
-    if (ext->outbox_backlog > 0 && ext->oldest_unacked_ms > 0) {
+    if (ext->report_warnings > 0 && ext->oldest_unacked_ms > 0) {
         int64_t age = (int64_t)time(NULL) - ext->oldest_unacked_ms / INT64_C(1000);
         detail = mzt_arena_printf(ui, "%s\n%d undelivered reports · oldest %lldm", detail, ext->outbox_backlog,
                                    (long long)(age > 0 ? age / 60 : 0));
@@ -2597,7 +2627,7 @@ static void emit_active_modal(mzt_ui *ui, const mzt_ipc_state *ipc, float vw, fl
         if (ipc != NULL && !ipc->diff_loading && ipc->diff_can_push_remote) {
             gishur_box push = {mx + mw - 160.0f, my + 60.0f, 142.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
             ui->popup_diff_remote_rect = (mzt_popup_rect){push.x, push.y, push.width, push.height, true};
-            mzt_emit_kv_button(ui, ID_ROOT, &push, "Push to Remote...", false, false,
+            mzt_emit_kv_button(ui, ID_ROOT, &push, "Review upstream...", false, false,
                                mzt_point_in_box(ui->mouse_x, ui->mouse_y, &push), 0U);
         }
         float list_h = mh - 148.0f;
@@ -2949,7 +2979,7 @@ static void emit_status_notice_toast(mzt_ui *ui, const mzt_ipc_state *ipc, float
     float footer_clearance = 0.0f;
     if (ui->view == MZT_VIEW_HISTORY) {
         footer_clearance = (ui->history_subtab == 1) ? 86.0f : 44.0f;
-    } else if (ui->view == MZT_VIEW_QUEUE && ipc != NULL && ipc->dynamic_queue_has_more) {
+    } else if (ui->view == MZT_VIEW_QUEUE && ui->last_queue_load_more_box.height > 0.0f) {
         footer_clearance = 44.0f;
     }
     float bottom_pad = (mzt_ipc_has_active_job(ipc) ? 34.0f : 14.0f) + footer_clearance;
@@ -3911,6 +3941,8 @@ static void playlist_date(char *out, size_t cap, const char *pattern, int64_t ti
     if (localtime_r(&ts, &calendar) && !strftime(out, cap, pattern, &calendar)) out[0] = '\0';
 }
 
+#include "ui_observed_build.inc"
+
 static float build_playlists_sidebar_entries(mzt_ui *ui, const mzt_ipc_state *ipc,
                                              bool use_ipc_lists, float sb_h, float row_pitch) {
     ui->pl_sb_count = 0;
@@ -3961,6 +3993,10 @@ static float build_playlists_sidebar_entries(mzt_ui *ui, const mzt_ipc_state *ip
         }
     }
 
+    if (use_ipc_lists) {
+        observed_sidebar(ui, ipc);
+        user_cnt = ui->pl_sb_count;
+    }
     static const char *const group_titles[3] = {"Saved queues", "Auto-saved", "Radio sessions"};
     int group_cnt[3] = {0, 0, 0};
     if (use_ipc_lists) {
@@ -4047,6 +4083,11 @@ static float build_playlists_sidebar_entries(mzt_ui *ui, const mzt_ipc_state *ip
     int focus = -1;
     for (int i = 0; i < ui->pl_sb_count; ++i) {
         const mzt_pl_sb_entry *entry = &ui->pl_sb_entries[i];
+        if (ui->observed.id[0]) {
+            if (entry->kind != MZT_PL_SB_OBSERVED || strcmp(entry->key, ui->observed.id)) continue;
+            focus = i;
+            break;
+        }
         if (!mzt_pl_sb_selectable(entry) || (entry->kind == MZT_PL_SB_SNAPSHOT) != ui->selected_is_snapshot)
             continue;
         const char *key = ui->selected_is_snapshot ? ui->selected_snapshot_key : ui->selected_playlist_core_id;
@@ -4061,7 +4102,7 @@ static float build_playlists_sidebar_entries(mzt_ui *ui, const mzt_ipc_state *ip
         ui->pl_sb_focus_row = ui->pl_sb_sel_anchor = focus;
         if (focus >= 0 && ui->pl_sb_sel_count == 0) mzt_pl_sb_sel_click(ui, focus, false, false);
     }
-    if (focus >= 0 && use_ipc_lists && !ui->playlist_restore_pending) {
+    if (!ui->observed.id[0] && focus >= 0 && use_ipc_lists && !ui->playlist_restore_pending) {
         const mzt_pl_sb_entry *entry = &ui->pl_sb_entries[focus];
         if (ui->selected_playlist != entry->index ||
             (!ui->selected_is_snapshot && !ui->selected_playlist_core_id[0] && !ui->selected_playlist_id))
@@ -4260,6 +4301,37 @@ static const char *compact_path(mzt_ui *ui, const char *path, uint32_t style, fl
     return file + 1;
 }
 
+static void declare_queue_more(mzt_ui *ui, gishur_node_idx list, bool sidebar) {
+    gishur_decl footer = gishur_decl_default(gishur_id_make(sidebar ? ID_RS_QUEUE_FOOTER : ID_QUEUE_FOOTER), list);
+    footer.axis = GISHUR_AXIS_HORIZONTAL;
+    footer.main_align = footer.cross_align = GISHUR_ALIGN_CENTER;
+    footer.width = gishur_size_grow(0.0f, 0.0f);
+    footer.height = gishur_size_fixed(QUEUE_FOOTER_H);
+    gishur_node_idx parent = mzt_push_node(ui->gctx, &footer);
+    gishur_decl button = gishur_decl_default(gishur_id_make(sidebar ? ID_RS_QUEUE_LOAD_MORE : ID_BTN_LOAD_MORE), parent);
+    button.width = gishur_size_fixed(176.0f);
+    button.height = gishur_size_fixed(24.0f);
+    mzt_push_node(ui->gctx, &button);
+}
+
+static void emit_queue_more(mzt_ui *ui, const mzt_ipc_state *st, const gishur_frame *gf,
+                            const gishur_box *vp, uint16_t clip, bool sidebar, bool hover) {
+    uint32_t id = sidebar ? ID_RS_QUEUE_LOAD_MORE : ID_BTN_LOAD_MORE;
+    gishur_box b;
+    if (!mzt_find_box_ui(ui, gf, id, &b)) return;
+    gishur_box hit = {.x = fmaxf(b.x, vp->x), .y = fmaxf(b.y, vp->y)};
+    hit.width = fminf(b.x + b.width, vp->x + vp->width) - hit.x;
+    hit.height = fminf(b.y + b.height, vp->y + vp->height) - hit.y;
+    if (hit.width <= 0.0f || hit.height <= 0.0f) return;
+    if (sidebar) ui->last_rs_load_more_box = hit;
+    else ui->last_queue_load_more_box = hit;
+    ui->queue_button_revision = st->queue_revision;
+    ui->queue_button_connection = st->connection_generation;
+    ui->queue_button_incarnation = st->incarnation;
+    mzt_emit_kv_button(ui, id, &b, mzt_queue_more_label(ui, st), false, false,
+                       hover && !mzt_queue_busy(st) && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &hit), clip);
+}
+
 bool mzt_ui_build_frame(mzt_ui *ui, int width, int height,
                         const mzt_ipc_state *ipc,
                         const mzt_renderer *renderer,
@@ -4284,6 +4356,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
     mzt_playlist_sync_marks(ui, ipc);
     ui->playlist_frame_serial = ipc->playlist_tracks_serial;
+    if (ui->last_vw != vw || ui->last_vh != vh) mzt_queue_page_passive(ui);
     ui->last_vw = vw;
     ui->last_vh = vh;
     ui->marquees.now_ns = mzt_visible_ns(ui);
@@ -4404,9 +4477,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         mzt_refresh_files_entries_live(ui, ipc);
     }
     ui->queue_linked = ipc->queue_is_playlist_sourced;
-    ui->queue_synced_banner = ui->queue_linked &&
+    ui->queue_synced_banner = ipc->queue_observed_id[0] || (ui->queue_linked &&
         (ipc->queue_live_mirror || ipc->diff_added_count > 0 || ipc->diff_removed_count > 0 ||
-         ipc->diff_moved_count > 0 || ipc->diff_ephemeral_count > 0);
+         ipc->diff_moved_count > 0 || ipc->diff_ephemeral_count > 0));
     if (ipc->conn == MZT_CONN_CONNECTED) {
         ui->scrobbler_offline_mode = ipc->scrobblers_offline;
         ui->queue_live_mirror = ipc->queue_live_mirror;
@@ -4418,7 +4491,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
 
     const bool live_v2 = (ipc->conn == MZT_CONN_CONNECTED && ipc->protocol_version >= 2);
     const bool live_playlists = live_v2 && (ipc->playlists_loaded || ipc->snapshots_loaded);
-    const bool use_ipc_playlists = live_playlists || ipc->playlists_loaded || ipc->playlist_count > 0U ||
+    const bool saved_view = ui->view == MZT_VIEW_PLAYLISTS && ui->observed.id[0];
+    const mzt_json *saved_record = saved_view ? mzt_observed_record(ui, ipc) : NULL;
+    const mzt_json *saved_items = mzt_json_get(saved_record, "items");
+    const bool use_ipc_playlists = live_v2 || ipc->playlists_loaded || ipc->playlist_count > 0U ||
                                    ipc->snapshots_loaded || ipc->snapshot_count > 0U;
     const bool live_history = live_v2 && (ipc->history_loaded || ipc->scrobblers_loaded);
     const bool live_ext = (live_v2 && ipc->extensions_loaded) ||
@@ -4495,7 +4571,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         }
         scroll_ref = &ui->search_scroll_y;
     } else if (ui->view == MZT_VIEW_PLAYLISTS) {
-        if (live_playlists) {
+        if (saved_view) {
+            total_items = mzt_json_len(saved_items);
+            observed_summary(ui, ipc, saved_record);
+        } else if (live_playlists) {
             if (!mzt_playlist_rows_current(ui, ipc)) {
                 total_items = 0;
             } else if (ui->selected_is_snapshot) {
@@ -4553,6 +4632,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     };
     gishur_sliver_window sl_win = {0};
     double list_max_sc = (double)total_items * (double)row_h - (double)sm.table_h;
+    bool queue_more = ui->view == MZT_VIEW_QUEUE && mzt_queue_has_action(ipc);
+    if (queue_more) list_max_sc += QUEUE_FOOTER_H;
     if (list_max_sc < 0.0) list_max_sc = 0.0;
     ui->last_list_max_scroll = list_max_sc;
     bool waiting_live = ipc->conn != MZT_CONN_DEMO;
@@ -4566,7 +4647,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             (!ipc->search_has_more || *scroll_ref <= list_max_sc));
         break;
     case MZT_VIEW_PLAYLISTS:
-        list_ready = !waiting_live || (ui->selected_is_snapshot ? ipc->snapshot_tracks_loaded :
+        list_ready = saved_view || !waiting_live || (ui->selected_is_snapshot ? ipc->snapshot_tracks_loaded :
             (ipc->playlists_loaded && (ui->selected_playlist < 0 || total_items > 0U)));
         break;
     case MZT_VIEW_FILES: list_ready = !ui->files_restore_pending && (!waiting_live || !live_v2 || ipc->files_loaded); break;
@@ -4575,7 +4656,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     if (ui->view != MZT_VIEW_HISTORY && ui->view != MZT_VIEW_EXTENSIONS && list_ready && !mzt_has_any_overlay(ui)) {
         if (total_items > 0ULL) {
             (void)gishur_sliver_compute_window(&sl_spec, &sl_win);
-            *scroll_ref = sl_win.clamped_origin;
+            *scroll_ref = queue_more ? fmin(fmax(0.0, *scroll_ref), list_max_sc) : sl_win.clamped_origin;
         } else {
             *scroll_ref = 0.0;
             ui->last_list_max_scroll = 0.0;
@@ -4702,6 +4783,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     int rs_q_row_h = mzt_rs_queue_row_height(ui);
     int rs_q_total = ui->rs_queue_total;
     double rs_q_max_sc = (double)rs_q_total * (double)rs_q_row_h - (double)sm.rs_queue_h;
+    bool rs_more = rs_q_total > 0 && mzt_queue_has_action(ipc);
+    if (rs_more) rs_q_max_sc += QUEUE_FOOTER_H;
     if (rs_q_max_sc < 0.0) rs_q_max_sc = 0.0;
     ui->last_rs_queue_max_scroll = rs_q_max_sc;
     if (!mzt_has_any_overlay(ui) && (!waiting_live || ipc->initial_queue_done || rs_q_total > 0)) {
@@ -4709,11 +4792,11 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     }
     int rs_q_first = (int)floor(ui->rs_queue_scroll_y / (double)rs_q_row_h);
     if (rs_q_first < 0) rs_q_first = 0;
-    if (rs_q_first >= rs_q_total) rs_q_first = 0;
+    if (rs_q_first >= rs_q_total) rs_q_first = rs_more ? rs_q_total : 0;
     float rs_q_frac_y = (rs_q_total > 0)
         ? (float)(ui->rs_queue_scroll_y - (double)rs_q_first * (double)rs_q_row_h) : 0.0f;
     if (rs_q_frac_y < 0.0f) rs_q_frac_y = 0.0f;
-    if (rs_q_frac_y >= (float)rs_q_row_h) rs_q_frac_y = 0.0f;
+    if (rs_q_frac_y >= (float)(rs_q_first == rs_q_total ? QUEUE_FOOTER_H : rs_q_row_h)) rs_q_frac_y = 0.0f;
     int rs_q_cap = (int)ceilf((sm.rs_queue_h + rs_q_frac_y) / (float)rs_q_row_h) + 1;
     if (rs_q_cap < 1) rs_q_cap = 1;
     if (rs_q_cap > 2000) rs_q_cap = 2000; /* ID_RS_QUEUE_ROW_BASE span */
@@ -4768,7 +4851,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     if (ui->psb_open) gsc_flags |= (1U << 2);
     if (ui->library_music_explorer) gsc_flags |= (1U << 3);
     if (ui->queue_synced_banner) gsc_flags |= (1U << 4);
-    if (ipc->dynamic_queue_has_more) gsc_flags |= (1U << 5);
+    bool queue_footer = queue_more && rem_items == vis_count;
+    bool rs_footer = rs_more && rs_q_first + rs_q_vis == rs_q_total;
+    if (queue_footer) gsc_flags |= (1U << 5);
     if (ipc->radio_tuner_active && !ipc->radio_tuner_dismissed) gsc_flags |= (1U << 6);
     if (search_q[0] != '\0') gsc_flags |= (1U << 7);
     if (player_bar_shows_mini_art(ui)) gsc_flags |= (1U << 8);
@@ -4812,6 +4897,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                              gsc->pb_h == cur_pb_h &&
                              gsc->view == ui->view &&
                              gsc->flags == gsc_flags &&
+                             gsc->observed_queue == (ipc->queue_observed_id[0] != 0) &&
                              gsc->info_mask == info_mask &&
                              gsc->psb_target == (int)ui->psb_target &&
                              gsc->active_col_count == ui->active_col_count &&
@@ -4829,6 +4915,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                              gsc->drawer_track_count == drawer_track_count &&
                              gsc->drawer_h == drawer_h &&
                              gsc->rs_q_vis == rs_q_vis &&
+                             gsc->rs_footer == rs_footer &&
                              gsc->rs_q_row_h == rs_q_row_h &&
                              strcmp(gsc->active_ext_name, active_ext_name_cur) == 0 &&
                              strcmp(gsc->attn_lbl, nav_attn_lbl_cur) == 0 &&
@@ -5493,6 +5580,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         }
     } else {
         /* Queue, Playlists, Files standard full-width table views */
+        if (saved_view) observed_toolbar(ui, ipc, n_cp);
         bool show_tb = (ui->view == MZT_VIEW_FILES) ||
                        (ui->view == MZT_VIEW_QUEUE && ui->queue_synced_banner);
         if (show_tb) {
@@ -5527,9 +5615,11 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 df.width = gishur_size_fixed(94.0f); df.height = gishur_size_fixed(24.0f);
                 mzt_push_node(ui->gctx, &df);
 
-                gishur_decl lm = gishur_decl_default(gishur_id_make(ID_CHK_LIVE_MIRROR), n_tb);
-                lm.width = gishur_size_fixed(92.0f); lm.height = gishur_size_fixed(22.0f);
-                mzt_push_node(ui->gctx, &lm);
+                if (!ipc->queue_observed_id[0]) {
+                    gishur_decl lm = gishur_decl_default(gishur_id_make(ID_CHK_LIVE_MIRROR), n_tb);
+                    lm.width = gishur_size_fixed(92.0f); lm.height = gishur_size_fixed(22.0f);
+                    mzt_push_node(ui->gctx, &lm);
+                }
             }
         }
         if (ui->view == MZT_VIEW_QUEUE && ipc->radio_tuner_active && !ipc->radio_tuner_dismissed) {
@@ -5591,6 +5681,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             }
         }
 
+        if (queue_footer) declare_queue_more(ui, n_lvp, false);
         if (ui->psb_open &&
             ((ui->view == MZT_VIEW_QUEUE && ui->psb_target == MZT_PSB_QUEUE) ||
              (ui->view == MZT_VIEW_PLAYLISTS && ui->psb_target == MZT_PSB_PLAYLISTS) ||
@@ -5608,26 +5699,6 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             mzt_push_node(ui->gctx, &fh);
         }
 
-        if (ui->view == MZT_VIEW_QUEUE && ipc->dynamic_queue_has_more) {
-            gishur_decl qf = gishur_decl_default(gishur_id_make(ID_QUEUE_FOOTER), n_cp);
-            qf.axis = GISHUR_AXIS_HORIZONTAL;
-            qf.cross_align = GISHUR_ALIGN_CENTER;
-            qf.width = gishur_size_grow(0.0f, 0.0f);
-            qf.height = gishur_size_fixed(28.0f);
-            qf.padding = gishur_edges_xy(8.0f, 3.0f);
-            qf.gap = 10.0f;
-            gishur_node_idx n_qf = mzt_push_node(ui->gctx, &qf);
-
-            gishur_decl qsp = gishur_decl_default(gishur_id_make(ID_NAV_SPACER + 70U), n_qf);
-            qsp.width = gishur_size_grow(0.0f, 0.0f);
-            qsp.height = gishur_size_fixed(1.0f);
-            mzt_push_node(ui->gctx, &qsp);
-
-            gishur_decl lmb = gishur_decl_default(gishur_id_make(ID_BTN_LOAD_MORE), n_qf);
-            lmb.width = gishur_size_fixed(176.0f);
-            lmb.height = gishur_size_fixed(22.0f);
-            mzt_push_node(ui->gctx, &lmb);
-        }
     }
 
     /* 4c. RightSidebar (Compact Queue / 6-line TrackInfoPanel / Full-width Square Art) */
@@ -5673,12 +5744,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 mzt_push_node(ui->gctx, &rr);
             }
 
-            if (ipc->dynamic_queue_has_more) {
-                gishur_decl rlm = gishur_decl_default(gishur_id_make(ID_RS_QUEUE_LOAD_MORE), n_rq);
-                rlm.width = gishur_size_grow(0.0f, 0.0f);
-                rlm.height = gishur_size_fixed(24.0f);
-                mzt_push_node(ui->gctx, &rlm);
-            }
+            if (rs_footer) declare_queue_more(ui, n_rql, true);
 
             if (ui->psb_open && ui->psb_target == MZT_PSB_LIB_QUEUE) {
                 gishur_decl psb = gishur_decl_default(gishur_id_make(ID_PANEL_SEARCH_BAR), n_rq);
@@ -5794,6 +5860,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         sc->pb_h = cur_pb_h;
         sc->view = ui->view;
         sc->flags = gsc_flags;
+        sc->observed_queue = ipc->queue_observed_id[0] != 0;
         sc->info_mask = info_mask;
         sc->psb_target = (int)ui->psb_target;
         sc->active_col_count = ui->active_col_count;
@@ -5811,6 +5878,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         sc->drawer_track_count = drawer_track_count;
         sc->drawer_h = drawer_h;
         sc->rs_q_vis = rs_q_vis;
+        sc->rs_footer = rs_footer;
         sc->rs_q_row_h = rs_q_row_h;
         sc->node_count = gf.node_count;
         cat_copy(sc->active_ext_name, sizeof(sc->active_ext_name), active_ext_name_cur);
@@ -5949,7 +6017,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
     ui->last_album_corner_box = (gishur_box){0};
     ui->last_track_corner_box = (gishur_box){0};
     ui->last_tuner_bar_box = (gishur_box){0};
-    ui->last_tuner_load_more_box = (gishur_box){0};
+    ui->last_queue_load_more_box = (gishur_box){0};
     ui->last_tuner_close_box = (gishur_box){0};
     ui->tuner_chip_box_count = 0;
     ui->last_rs_load_more_box = (gishur_box){0};
@@ -6040,8 +6108,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             if (ent->kind == MZT_PL_SB_SPACER) continue;
             if (has_pl_vp && (b.y >= pl_vp.y + pl_vp.height - 0.5f || b.y + b.height <= pl_vp.y + 0.5f)) continue;
 
-            if (ent->kind == MZT_PL_SB_GROUP_HDR) {
-                bool open = (ent->index >= 0 && ent->index < 3) ? ui->saved_queue_group_open[ent->index] : false;
+            if (ent->kind == MZT_PL_SB_GROUP_HDR || ent->kind == MZT_PL_SB_PROVIDER) {
+                bool open = ent->kind == MZT_PL_SB_PROVIDER ? !ui->observed.groups[ent->index].folded :
+                    (ent->index >= 0 && ent->index < 3 && ui->saved_queue_group_open[ent->index]);
                 bool hov = mouse_in_pl && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
                 mzt_emit_fill_xywh(ui, (uint32_t)nid, b.x, b.y, b.width - 1.0f, b.height, 0.0f,
                                    hov ? th->btn_hover : th->window_base, pl_clip);
@@ -6057,8 +6126,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 continue;
             }
 
-            bool is_snap = (ent->kind == MZT_PL_SB_SNAPSHOT);
-            bool sel = mzt_pl_sb_sel_contains(ui, eidx);
+            bool is_snap = ent->kind == MZT_PL_SB_SNAPSHOT || ent->kind == MZT_PL_SB_OBSERVED;
+            bool sel = ent->kind == MZT_PL_SB_OBSERVED ? !strcmp(ui->observed.id, ent->key) :
+                mzt_pl_sb_sel_contains(ui, eidx);
             bool hov = mouse_in_pl && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
             uint32_t rbg = sel ? th->accent
                          : (hov ? th->row_hover : ((eidx % 2 == 1) ? th->row_alt : th->surface_content));
@@ -6532,6 +6602,8 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             mzt_ui_emit_history_panel(ui, ipc, &b, false, hclip);
         }
     } else if (ui->view == MZT_VIEW_EXTENSIONS) {
+        if (live_ext) ext_anchor_append(ui, ipc);
+        ui->ext_cache_repaint = false;
         mzt_ext_hits_clear(ui);
         mzt_ext_carousels_clear(ui);
         mzt_ext_hdr_zones_clear(ui);
@@ -6577,7 +6649,11 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         }
         if (mzt_find_box_ui(ui, &gf, ID_EXT_TITLE, &b)) {
             uint16_t tclip = mzt_push_clip(ui, &b);
-            if (ui->ext_nav_count > 0 || (live_ext && ipc->ext_in_detail)) {
+            if (live_ext && ipc->ext_cached) {
+                const char *label = ipc->ext_loading ? "Refreshing saved view..." :
+                    ipc->ext_cached_complete ? "Saved view" : "Partial saved view";
+                mzt_emit_text(ui, ID_EXT_TITLE, &b, label, STYLE_SMALL_BOLD, th->text_muted, false, false, tclip);
+            } else if (ui->ext_nav_count > 0 || (live_ext && ipc->ext_in_detail)) {
                 float cx = b.x;
                 float max_x = b.x + b.width;
                 const char *root_lbl = ext_name;
@@ -6747,6 +6823,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         /* Body: Vertically Scrollable Uncapped Catalogue Canvas */
         gishur_box vp = {0};
         if (mzt_find_box_ui(ui, &gf, ID_LIST_VIEWPORT, &vp)) {
+            if (live_ext) mzt_ext_page_layout(ui, ipc, &vp);
             ui->ext_last_vp_h = vp.height;
             mzt_emit_fill(ui, ID_LIST_VIEWPORT, &vp, 0.0f, th->window_base, 0U);
             uint16_t eclip = mzt_push_clip(ui, &vp);
@@ -6765,13 +6842,15 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             if (grid_cols < 1) grid_cols = 1;
             bool can_play_coll = live_ext ? mzt_ext_has_catalogue_action(active_ext, "play-collection") : true;
 
-            if (ui->ext_scroll_restore && (!waiting_live ||
-                (ipc->ext_route_open && !ipc->ext_loading && (ipc->ext_item_count > 0U || ipc->ext_in_detail)))) {
+            if (ui->ext_scroll_restore && (!waiting_live || ipc->ext_cached ||
+                (ipc->ext_route_open && !ipc->ext_loading && (ipc->ext_item_count > 0U || ipc->ext_in_detail || ipc->ext_has_more)))) {
                 ui->ext_scroll_restore = false;
             }
-            bool loading_visit = (live_ext && ui->ext_visit_restoring && ipc->ext_loading) || ui->ext_scroll_restore;
+            bool loading_visit = (live_ext && ui->ext_visit_restoring && ipc->ext_loading &&
+                                  (!ipc->ext_cached || ui->ext_visit_pending)) || ui->ext_scroll_restore;
             if (loading_visit ||
-                (live_ext && (!ipc->ext_route_open || (ipc->ext_item_count == 0U && !ipc->ext_in_detail)))) {
+                (live_ext && ((!ipc->ext_route_open && !ipc->ext_cached) ||
+                              (ipc->ext_item_count == 0U && !ipc->ext_in_detail && !ipc->ext_has_more)))) {
                 ui->last_ext_max_scroll = 0.0;
                 if (!loading_visit && !mzt_has_any_overlay(ui)) ui->ext_scroll_y = 0.0;
                 ui->ext_last_hero_full_h = 0.0f;
@@ -6856,7 +6935,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 } else if (collapsible_detail) {
                     /* Qt-HEAD Collapsible Detail Hero + Sticky 8-Column CatalogueTrackTable */
                     const mzt_ext_section *sec = &ipc->ext_sections[0];
-                    bool show_footer = ipc->ext_has_more || ipc->ext_loading || ipc->ext_detail_load_failed;
+                    bool show_footer = !ipc->ext_cached && (ipc->ext_has_more || ipc->ext_loading || ipc->ext_detail_load_failed);
                     float footer_h = show_footer ? 36.0f : 0.0f;
                     float table_hdr_h = 24.0f;
                     float rows_total_h = (float)sec->row_count * ext_row_h + 8.0f;
@@ -6944,6 +7023,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                         mzt_emit_border(ui, ID_LIST_VIEWPORT, &ovb, 5.0f, 1.0f, th->btn_border, hclip);
                         emit_dots_icon(ui, ID_LIST_VIEWPORT, &ovb, th->text_primary, hclip);
                         (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_DETAIL_OVERFLOW, &ovb, &hclip_box, 0, 0);
+                        observed_edit_button(ui, ipc, ovb, &hclip_box, hclip, mouse_in_ext_vp);
                     }
 
                     /* Sticky 8-Column CatalogueTrackTable Header */
@@ -6991,54 +7071,25 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                         free(spos);
                     }
 
-                    /* Dynamic vs Finite Pagination Footer (Qt ExtensionCatalogueView.cpp:3875-3933) */
+                    /* Keep a manual continuation available even on scrollable lists. */
                     if (show_footer) {
                         gishur_box fbox = {content_x, vp.y + vp.height - footer_h, content_w, footer_h,
                                            gishur_attach_idx_invalid(), 0U};
                         mzt_emit_fill(ui, ID_LIST_VIEWPORT, &fbox, 0.0f, th->window_base, eclip);
                         mzt_emit_fill_xywh(ui, ID_LIST_VIEWPORT, fbox.x, fbox.y, fbox.width, 1.0f,
                                            0.0f, th->hairline_dark, eclip);
-                        const char *flbl = "";
-                        const char *blbl = NULL;
-                        bool show_btn = false;
-                        if (!ipc->ext_detail_dynamic && ipc->ext_total_count > 0) {
-                            if (ipc->ext_loading) {
-                                flbl = "Loading more tracks...";
-                            } else if (ipc->ext_detail_load_failed && ipc->ext_has_more) {
-                                flbl = "Could not load remaining tracks.";
-                                blbl = "Retry";
-                                show_btn = true;
-                            } else {
-                                flbl = mzt_arena_printf(ui, "Showing %zu of %d tracks",
-                                                        ipc->ext_item_count, ipc->ext_total_count);
-                                blbl = "Load more tracks";
-                                show_btn = ipc->ext_has_more && (ui->last_ext_max_scroll <= 1.0);
-                            }
-                        } else {
-                            if (ipc->ext_detail_load_failed && ipc->ext_has_more) {
-                                flbl = ipc->ext_detail_dynamic
-                                    ? "Could not generate more tracks."
-                                    : "Could not load more tracks.";
-                                blbl = "Retry";
-                                show_btn = true;
-                            } else {
-                                flbl = ipc->ext_has_more
-                                    ? mzt_arena_printf(ui, "Showing %zu+ tracks", ipc->ext_item_count)
-                                    : mzt_arena_printf(ui, "%zu %s", ipc->ext_item_count,
-                                                       ipc->ext_item_count == 1U ? "track" : "tracks");
-                                show_btn = ipc->ext_has_more || ipc->ext_loading;
-                                if (ipc->ext_detail_dynamic) {
-                                    blbl = ipc->ext_loading ? "Getting more..." : "Get more tracks";
-                                } else {
-                                    blbl = ipc->ext_loading ? "Loading more..." : "Load more tracks";
-                                }
-                            }
-                        }
+                        const char *flbl = !ipc->ext_detail_dynamic && ipc->ext_total_count > (int)ipc->ext_item_count
+                            ? mzt_arena_printf(ui, "Showing %zu of %d tracks", ipc->ext_item_count, ipc->ext_total_count)
+                            : mzt_arena_printf(ui, "Showing %zu+ tracks", ipc->ext_item_count);
+                        if (ipc->ext_detail_load_failed && !ipc->ext_loading)
+                            flbl = ipc->ext_detail_dynamic ? "Could not generate more tracks." : "Could not load more tracks.";
+                        if (ipc->ext_cursor_expired) flbl = "This list expired. Refresh to start from the first page.";
+                        const char *blbl = mzt_ext_page_label(ipc, NULL);
                         gishur_box ftb = {fbox.x + 4.0f, fbox.y + 4.0f, fbox.width - 176.0f, 28.0f,
                                           gishur_attach_idx_invalid(), 0U};
                         mzt_emit_text(ui, ID_LIST_VIEWPORT, &ftb, flbl, STYLE_SMALL, th->text_muted,
                                       false, false, eclip);
-                        if (show_btn && blbl != NULL) {
+                        if (ipc->ext_has_more) {
                             float bw = mzt_measure_text_w(ui, blbl, STYLE_SMALL_BOLD) + 24.0f;
                             if (bw < 110.0f) bw = 110.0f;
                             gishur_box lmb = {fbox.x + fbox.width - bw - 4.0f, fbox.y + 4.0f, bw, 28.0f,
@@ -7161,6 +7212,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                             mzt_emit_border(ui, ID_LIST_VIEWPORT, &ovb, 5.0f, 1.0f, th->btn_border, eclip);
                             emit_dots_icon(ui, ID_LIST_VIEWPORT, &ovb, th->text_primary, eclip);
                             (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_DETAIL_OVERFLOW, &ovb, &vp, 0, 0);
+                            observed_edit_button(ui, ipc, ovb, &vp, eclip, mouse_in_ext_vp);
                         }
                         cy += hero_full_h + 6.0f;
                     } else if (hero_act_count > 0) {
@@ -7273,6 +7325,11 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                 if (max_sx < 0.0) max_sx = 0.0;
                                 double car_sx = mzt_ext_sec_get_scroll_x(ui, (int)si);
                                 mzt_ext_sec_set_scroll_x(ui, (int)si, car_sx, max_sx);
+                                if ((int)si < ui->ext_sec_scroll_cap) {
+                                    ui->ext_sec_scroll[si].viewport = content_w;
+                                    ui->ext_sec_scroll[si].card_width = card_w;
+                                    ui->ext_sec_scroll[si].pitch = card_w + card_gap;
+                                }
                                 car_sx = mzt_ext_sec_get_scroll_x(ui, (int)si);
 
                                 gishur_box car_box = {content_x, cy, content_w, card_h + 18.0f,
@@ -7286,7 +7343,6 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                 }
 
                                 if (cy + card_h + 18.0f >= vis_top && cy <= vis_bot) {
-                                    (void)mzt_ext_carousels_push(ui, (int)si, &car_box);
                                     gishur_box cclip_rect = {
                                         car_box.x > vp.x ? car_box.x : vp.x,
                                         car_box.y > vp.y ? car_box.y : vp.y,
@@ -7300,6 +7356,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                     cclip_rect.height = cy1 - cclip_rect.y;
 
                                     if (cclip_rect.width > 2.0f && cclip_rect.height > 2.0f) {
+                                        (void)mzt_ext_carousels_push(ui, (int)si, &cclip_rect);
                                         uint16_t car_clip = mzt_push_clip(ui, &cclip_rect);
                                         bool car_hov = mouse_in_ext_vp && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &cclip_rect);
                                         for (int k = 0; k < sec->row_count; ++k) {
@@ -7448,8 +7505,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                 if (cy + 28.0f >= vis_top && cy <= vis_bot) {
                                     gishur_box lmb = {content_x, cy, 128.0f, 26.0f, gishur_attach_idx_invalid(), 0U};
                                     bool hov = mouse_in_ext_vp && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &lmb);
-                                    mzt_emit_kv_button(ui, ID_LIST_VIEWPORT, &lmb, "Load more...", false, false, hov, eclip);
-                                    (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_SEC_LOAD_MORE, &lmb, &vp, (int)si, 0);
+                                    mzt_emit_kv_button(ui, ID_LIST_VIEWPORT, &lmb, mzt_ext_page_label(ipc, sec),
+                                                       false, false, hov, eclip);
+                                    if (!ipc->ext_loading)
+                                        (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_SEC_LOAD_MORE, &lmb, &vp, (int)si, 0);
                                 }
                                 cy += 34.0f;
                             }
@@ -7460,21 +7519,21 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     /* Page-level Load more button */
                     if (ipc->ext_has_more) {
                         if (cy + 34.0f >= vis_top && cy <= vis_bot) {
-                            const char *plbl = ipc->ext_detail_dynamic
-                                ? (ipc->ext_loading ? "Getting more..." : "Get more tracks")
-                                : (ipc->ext_loading ? "Loading more..." : "Load more tracks");
+                            const char *plbl = mzt_ext_page_label(ipc, NULL);
                             float bw = mzt_measure_text_w(ui, plbl, STYLE_SMALL_BOLD) + 24.0f;
                             if (bw < 132.0f) bw = 132.0f;
                             gishur_box lmb = {content_x, cy + 4.0f, bw, 30.0f, gishur_attach_idx_invalid(), 0U};
                             bool hov = mouse_in_ext_vp && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &lmb);
                             mzt_emit_kv_button(ui, ID_LIST_VIEWPORT, &lmb, plbl, false, false, hov, eclip);
-                            (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_PAGE_LOAD_MORE, &lmb, &vp, 0, 0);
+                            if (!ipc->ext_loading)
+                                (void)mzt_ext_hits_push_clipped(ui, MZT_EXT_HIT_PAGE_LOAD_MORE, &lmb, &vp, 0, 0);
                         }
                     }
 
                     emit_overlay_scrollbar(ui, &ui->ext_sb, &vp, ui->ext_scroll_y,
                                            ui->last_ext_max_scroll, (double)vp.height, ID_SCROLLBAR_THUMB);
                 }
+                mzt_ext_cache_layout(ui, ipc);
             } else {
                 /* Demo / offline preview: multi-section horizontal carousels + 8-col CatalogueTrackTable */
                 static const char *const sec_titles[3] = {"Listen again", "Song mixes", "Recaps"};
@@ -7805,7 +7864,17 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             ui->last_track_pane_box = b;
         }
 
-        /* Files or Queue toolbar (Qt-HEAD has no extra 4-button toolbar above Playlists) */
+        if (saved_view) {
+            if (mzt_find_box_ui(ui, &gf, ID_TOOLBAR_SUMMARY, &b))
+                mzt_emit_text(ui, ID_TOOLBAR_SUMMARY, &b, ui->observed.summary,
+                              STYLE_SMALL_BOLD, th->text_primary, false, false, 0U);
+            for (uint32_t action = ID_OBS_PLAY; action <= ID_OBS_RECOVER; ++action) {
+                const char *label = mzt_observed_label(ui, ipc, action);
+                if (label && mzt_find_box_ui(ui, &gf, action, &b))
+                    mzt_emit_kv_button(ui, action, &b, label, action == ID_OBS_PLAY, false,
+                                       allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+            }
+        }
         if ((ui->view == MZT_VIEW_FILES || ui->view == MZT_VIEW_QUEUE) &&
             mzt_find_box_ui(ui, &gf, ID_VIEW_TOOLBAR, &b)) {
             mzt_emit_fill(ui, ID_VIEW_TOOLBAR, &b, 0.0f, th->window_base, 0U);
@@ -7836,7 +7905,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 if (mzt_find_box_ui(ui, &gf, ID_TOOLBAR_SUMMARY, &b)) {
                     const char *name = ipc->queue_source_name[0] != '\0' ? ipc->queue_source_name : "Playlist";
                     const char *qsum = mzt_arena_printf(ui, "%s: Live Mirror active", name);
-                    if (ipc->diff_added_count > 0 || ipc->diff_removed_count > 0 || ipc->diff_moved_count > 0) {
+                    if (ipc->queue_observed_id[0]) {
+                        qsum = mzt_arena_printf(ui, "%s: local playlist draft", name);
+                    } else if (ipc->diff_added_count > 0 || ipc->diff_removed_count > 0 || ipc->diff_moved_count > 0) {
                         qsum = mzt_arena_printf(ui, "%s: +%d -%d%s", name, ipc->diff_added_count, ipc->diff_removed_count,
                             ipc->diff_moved_count > 0 ? mzt_arena_printf(ui, " ↕%d", ipc->diff_moved_count) : "");
                     } else if (ipc->diff_ephemeral_count > 0) {
@@ -7858,7 +7929,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             }
         }
 
-        /* QueueScreen Extension Radio Tuner bar (title + dynamic checkable chips + Load more + x dismiss) */
+        /* Extension Radio tuner title, checkable chips and dismiss action. */
         if (ui->view == MZT_VIEW_QUEUE && ipc->radio_tuner_active && !ipc->radio_tuner_dismissed &&
             mzt_find_box_ui(ui, &gf, ID_QUEUE_RADIO_TUNER, &b)) {
             ui->last_tuner_bar_box = b;
@@ -7872,7 +7943,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             mzt_emit_text(ui, ID_QUEUE_RADIO_TUNER, &tlb, ttitle, STYLE_SMALL_BOLD, th->text_primary, false, false, 0U);
             tx += tw + 6.0f;
 
-            float right_lim = b.x + b.width - 34.0f - (ipc->radio_tuner_has_more ? 90.0f : 0.0f);
+            float right_lim = b.x + b.width - 34.0f;
             if (ipc->radio_tuner_chip_count > (size_t)ui->tuner_chip_box_cap) {
                 int ncap = (int)ipc->radio_tuner_chip_count < 8 ? 8 : (int)ipc->radio_tuner_chip_count * 2;
                 gishur_box *nb = (gishur_box *)realloc(ui->tuner_chip_boxes, (size_t)ncap * sizeof(*nb));
@@ -7893,12 +7964,6 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 mzt_emit_text(ui, ID_QUEUE_RADIO_TUNER, &cb, ch->label, STYLE_CAPTION,
                               ch->active ? th->text_on_accent : th->text_primary, true, false, 0U);
                 tx += cw + 6.0f;
-            }
-            if (ipc->radio_tuner_has_more) {
-                gishur_box lm = {b.x + b.width - 116.0f, b.y + 5.0f, 82.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
-                ui->last_tuner_load_more_box = lm;
-                mzt_emit_kv_button(ui, ID_QUEUE_RADIO_TUNER, &lm, "Load more", false, false,
-                                   allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &lm), 0U);
             }
             gishur_box cb_x = {b.x + b.width - 28.0f, b.y + 5.0f, 22.0f, 22.0f, gishur_attach_idx_invalid(), 0U};
             ui->last_tuner_close_box = cb_x;
@@ -7987,6 +8052,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                 if (ui->view == MZT_VIEW_LIBRARY && live_v2) {
                     if (ipc->last_error[0] != '\0') empty_msg = ipc->last_error;
                     else if (!ipc->lib_tracks_loaded || ipc->lib_tracks_loading) empty_msg = "Loading library...";
+                } else if (saved_view) {
+                    empty_msg = saved_record ? "No tracks in this saved version." :
+                        ipc->workflows[MZT_WORKFLOW_OBS_READ].pending ? "Loading saved tracks..." :
+                        "Saved tracks are unavailable. Reload to try again.";
                 } else if (ui->view == MZT_VIEW_PLAYLISTS && live_playlists &&
                            ui->selected_is_snapshot && !ipc->snapshot_tracks_loaded) {
                     empty_msg = "Loading saved queue...";
@@ -8004,6 +8073,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             const mzt_cat_track *ctr = NULL;
             const mzt_track *live_tr = NULL;
             const mzt_playlist_track *pl_row = NULL;
+            mzt_track saved_track;
             const mzt_file_entry *fe = NULL;
             const mzt_history_row *hrow = NULL;
             int cat_idx = -1;
@@ -8023,7 +8093,10 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     ctr = &ui->catalog.tracks[cat_idx];
                 }
             } else if (ui->view == MZT_VIEW_PLAYLISTS) {
-                if (live_playlists) {
+                if (saved_view) {
+                    observed_track(mzt_json_at(saved_items, (size_t)gidx), &saved_track);
+                    live_tr = &saved_track;
+                } else if (live_playlists) {
                     if (ui->selected_is_snapshot) {
                         if (gidx < ipc->snapshot_track_count) live_tr = &ipc->snapshot_tracks[gidx];
                     } else if (gidx < ipc->playlist_track_count) {
@@ -8078,7 +8151,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             int t_num = (live_tr != NULL && live_tr->track_number > 0) ? live_tr->track_number
                       : (ctr != NULL ? ctr->track_number : (int)(gidx + 1ULL));
 
-            if (ui->view != MZT_VIEW_FILES && ui->view != MZT_VIEW_HISTORY) {
+            if (!saved_view && ui->view != MZT_VIEW_FILES && ui->view != MZT_VIEW_HISTORY) {
                 if (ipc->current_occurrence_id[0] != '\0' && t_occ[0] != '\0') {
                     is_cur = (strcmp(ipc->current_occurrence_id, t_occ) == 0);
                 } else if (ipc->current_path[0] != '\0' && t_path[0] != '\0') {
@@ -8346,6 +8419,7 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         }
 
         if (has_table_vp) {
+            if (queue_footer) emit_queue_more(ui, ipc, &gf, &table_vp, list_clip, false, allow_hover);
             emit_overlay_scrollbar(ui, &ui->list_sb, &table_vp, *scroll_ref,
                                    ui->last_list_max_scroll, (double)table_vp.height, ID_SCROLLBAR_THUMB);
             if (ui->view == MZT_VIEW_LIBRARY && ui->last_track_pane_box.width > 40.0f) {
@@ -8386,20 +8460,6 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                                 hcl.x + 4.0f, hcl.y + 4.0f, 10.0f, 10.0f, 0.0f, th->text_secondary, 0U);
         }
 
-        if (ui->view == MZT_VIEW_QUEUE && ipc->dynamic_queue_has_more &&
-            mzt_find_box_ui(ui, &gf, ID_QUEUE_FOOTER, &b)) {
-            mzt_emit_fill(ui, ID_QUEUE_FOOTER, &b, 0.0f, th->window_base, 0U);
-            mzt_emit_fill_xywh(ui, ID_QUEUE_FOOTER, b.x, b.y, b.width, 1.0f, 0.0f, th->hairline_dark, 0U);
-            if (mzt_find_box_ui(ui, &gf, ID_BTN_LOAD_MORE, &b)) {
-                bool hov = allow_hover && !ipc->dynamic_queue_loading &&
-                           mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b);
-                bool is_dyn = ipc->dynamic_queue_generated || ipc->radio_active;
-                const char *lmlbl = ipc->dynamic_queue_loading
-                    ? (is_dyn ? "Getting more tracks..." : "Loading more tracks...")
-                    : (is_dyn ? "Get more tracks" : "Load more tracks");
-                mzt_emit_kv_button(ui, ID_BTN_LOAD_MORE, &b, lmlbl, false, false, hov, 0U);
-            }
-        }
     }
 
     /* 4c. RightSidebar (Compact Queue #|Art|Title|★ / 6-line TrackInfo / Bottom Square Art) */
@@ -8561,19 +8621,9 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
                     mzt_emit_fill_xywh(ui, ID_RS_QUEUE_LIST, rq_vp.x + 4.0f, y - 1.0f,
                                        rq_vp.width - 8.0f, 2.5f, 1.0f, th->accent, rq_clip);
                 }
+                if (rs_footer) emit_queue_more(ui, ipc, &gf, &rq_vp, rq_clip, true, allow_hover);
                 emit_overlay_scrollbar(ui, &ui->rs_queue_sb, &rq_vp, ui->rs_queue_scroll_y,
                                        ui->last_rs_queue_max_scroll, (double)rq_vp.height, ID_RS_QUEUE_LIST);
-            }
-            if (ipc->dynamic_queue_has_more && mzt_find_box_ui(ui, &gf, ID_RS_QUEUE_LOAD_MORE, &b)) {
-                mzt_emit_fill_xywh(ui, ID_RS_QUEUE_LOAD_MORE, b.x + 1.0f, b.y, b.width - 1.0f, b.height, 0.0f, th->window_base, 0U);
-                gishur_box lmb = {b.x + 8.0f, b.y + 2.0f, b.width - 16.0f, b.height - 4.0f, gishur_attach_idx_invalid(), 0U};
-                ui->last_rs_load_more_box = lmb;
-                bool is_dyn = ipc->dynamic_queue_generated || ipc->radio_active;
-                const char *lmlbl = ipc->dynamic_queue_loading
-                    ? (is_dyn ? "Getting more..." : "Loading more...")
-                    : (is_dyn ? "Get more" : "Load more");
-                mzt_emit_kv_button(ui, ID_RS_QUEUE_LOAD_MORE, &lmb, lmlbl, false, false,
-                                   allow_hover && !ipc->dynamic_queue_loading && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &lmb), 0U);
             }
             if (ui->psb_open && ui->psb_target == MZT_PSB_LIB_QUEUE &&
                 mzt_find_box_ui(ui, &gf, ID_PANEL_SEARCH_BAR, &b)) {
@@ -8761,8 +8811,17 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
         emit_status_strip(ui, ID_S3D_STALL, &b, notice, 0.0f, th->status_warn);
         if (mzt_hover_hit(ui, &b, allow_hover)) ui->hover_text = notice;
     }
+    ui->report_warning_box = (gishur_box){0};
     if (catalogue_notice != NULL && mzt_find_box_ui(ui, &gf, ID_S3D_CATALOGUE, &b)) {
-        emit_status_strip(ui, ID_S3D_CATALOGUE, &b, catalogue_notice, 0.0f, th->status_warn);
+        const bool reports = catalogue_ext && catalogue_ext->report_warnings > 0;
+        emit_status_strip(ui, ID_S3D_CATALOGUE, &b, catalogue_notice, reports ? 132.0f : 0.0f, th->status_warn);
+        if (reports) {
+            ui->report_warning_box = b;
+            snprintf(ui->report_warning_id, sizeof(ui->report_warning_id), "%s", catalogue_ext->id);
+            const gishur_box manage = status_action(&b, 8.0f, 120.0f);
+            mzt_emit_kv_button(ui, ID_S3D_CATALOGUE, &manage, "Manage reports", false, false,
+                               allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &b), 0U);
+        }
         if (mzt_hover_hit(ui, &b, allow_hover)) {
             ui->hover_text = catalogue_state_tooltip(ui, ipc, catalogue_ext, catalogue_notice);
         }

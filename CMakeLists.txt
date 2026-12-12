@@ -992,6 +992,9 @@ set(MUZAITEN_RUNTIME_SOURCES
     src/runtime/LibraryReader.cpp
     src/runtime/LibraryWriter.cpp
     src/runtime/OutputController.cpp
+    src/runtime/ObservedPlaylists.cpp
+    src/runtime/ObservedDraft.cpp
+    src/runtime/RemotePlaylist.cpp
     src/runtime/PlaybackStateKeeper.cpp
     src/runtime/PlaybackSources.cpp
     src/runtime/QueueSession.cpp
@@ -1484,6 +1487,7 @@ add_executable(muzaiten-umber
     src/umber/mzt_skin.c
     src/umber/mzt_workspace_state.c
     src/umber/ipc.c
+    src/umber/ui_catalogue_cache.c
     src/umber/tray.c
     src/umber/renderer.c
     src/umber/ui_theme.c

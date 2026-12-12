@@ -19,6 +19,33 @@ the same items when rows refresh, reorder, sort, stream in, or come back after
 an idle release. Each playlist and saved queue remembers its own table state,
 while deliberate reorder, edit, and now-playing actions still take precedence.
 
+## Playlists from extensions
+
+Opening a playlist saves the entries received for that service, account and
+playlist. Each appearance of a song has its own place. The first page can
+be a partial observation. Opening a card grid alone saves no playlists.
+Use the service groups in Playlists to revisit a saved list. Cached
+information can be viewed offline. Playing a service track still requires
+an available source.
+
+A short refresh can leave part of a list unread. Unseen tracks stay in
+the previous complete revision. Earlier revisions also provide a way to
+recover a playlist after an upstream change. Recovery creates an independent
+local copy. A local edit keeps its own revision when the service changes.
+
+Queue changes stay separate from the saved playlist. Review the additions,
+moves and removals to choose which ones to keep. Temporary detours and
+generated recommendations are excluded by default. Saving locally does
+not write to a service.
+
+For a service update, review the destination account and the intended
+effect on its ordering. Newest-first playlists place new additions at the
+top. Switching to Manual can reveal a different order. Read the playlist
+again and review that order before applying moves. Rebuilding the head
+by removing and re-adding entries can change their service addition dates
+and entry metadata. Check the affected entries before confirming. Previous
+observations preserve only the dates the service actually supplied.
+
 ## Playlists in an isolated Core generation
 
 Core playlists support adding the same recording more than once. Every

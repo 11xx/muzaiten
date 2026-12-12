@@ -640,6 +640,12 @@ typedef struct mzt_ext_action_def {
     bool needs_input;
 } mzt_ext_action_def;
 
+typedef struct mzt_report_group {
+    char target[65], connection[96], reason[24];
+    int64_t count, visible, oldest_ms;
+    bool can_retry;
+} mzt_report_group;
+
 typedef struct mzt_ext_info {
     char id[96];
     char name[128];
@@ -671,6 +677,9 @@ typedef struct mzt_ext_info {
     int connection_count;
     int connection_cap;
     int outbox_backlog;
+    int64_t report_warnings;
+    mzt_report_group *reports;
+    size_t report_count;
     int64_t oldest_unacked_ms;
     mzt_ext_readiness *readiness;
     size_t readiness_count;
@@ -689,6 +698,9 @@ typedef struct mzt_ext_account {
 } mzt_ext_account;
 
 typedef struct mzt_ext_item {
+    char display_identity[65];
+    char occurrence_key[513];
+    int64_t added_at_ms;
     char kind[32];
     char title[192];
     char artist[192];
@@ -734,6 +746,7 @@ typedef struct mzt_ext_section {
     char title[128];
     bool is_list;
     bool has_more;
+    bool load_failed;
     char next_cursor[96];
     int *row_indices;
     int row_count;
@@ -851,9 +864,16 @@ typedef enum mzt_workflow {
     MZT_WORKFLOW_MPD,
     MZT_WORKFLOW_EXTENSION,
     MZT_WORKFLOW_REMOTE,
+    MZT_WORKFLOW_DRAFT,
     MZT_WORKFLOW_ACTION,
     MZT_WORKFLOW_TRACK_SOURCE,
     MZT_WORKFLOW_RUNTIME_INFO,
+    MZT_WORKFLOW_OBS_LIST,
+    MZT_WORKFLOW_OBS_READ,
+    MZT_WORKFLOW_OBS_HISTORY,
+    MZT_WORKFLOW_OBS_RECOVER,
+    MZT_WORKFLOW_OBS_PLAY,
+    MZT_WORKFLOW_OBS_EXPORT,
     MZT_WORKFLOW_COUNT,
 } mzt_workflow;
 
@@ -986,6 +1006,7 @@ typedef struct mzt_ipc_state {
     bool queue_is_playlist_sourced;
     bool queue_autoplay;
     bool queue_autoplay_known;
+    char queue_observed_id[256];
     char queue_source_kind[32];
     int64_t queue_source_playlist_id;
     char queue_source_core_id[128];
@@ -993,11 +1014,14 @@ typedef struct mzt_ipc_state {
     bool dynamic_queue_has_more;
     bool dynamic_queue_loading;
     bool dynamic_queue_generated;
+    bool queue_can_generate;
+    bool queue_more_pending;
+    char queue_continuation_kind[16];
+    char queue_session_id[128];
 
     /* Extension Radio Tuner bar state (QueueScreen) */
     bool radio_tuner_active;
     bool radio_tuner_dismissed;
-    bool radio_tuner_has_more;
     char radio_tuner_title[128];
     mzt_radio_tuner_chip *radio_tuner_chips;
     size_t radio_tuner_chip_count;
@@ -1258,6 +1282,8 @@ typedef struct mzt_ipc_state {
     mzt_playback_resume playback_resume;
 
     mzt_workflow_reply workflows[MZT_WORKFLOW_COUNT];
+    uint64_t observed_write_serial[2];
+    uint64_t observed_saved_rev;
     char dialog_notice[256];
     bool dialog_notice_is_error;
     uint64_t dialog_notice_rev;
@@ -1280,9 +1306,17 @@ typedef struct mzt_ipc_state {
 
     char ext_active_id[96];
     char ext_route_id[96];
+    char ext_session_route[96];
+    mzt_extension_session ext_page_session;
+    char ext_observed_revision[128];
     char ext_connection_id[128];
     char ext_destination[65];
     char ext_next_cursor[96];
+    uint64_t ext_content_id;
+    bool ext_cached;
+    bool ext_cached_complete;
+    char ext_collection_kind[16];
+    char ext_ordering[32];
     bool ext_has_more;
     bool ext_route_open;
     bool ext_route_closed_err;
@@ -1312,6 +1346,7 @@ typedef struct mzt_ipc_state {
     bool ext_presentation_fallback;
     bool ext_detail_has_shelves;
     bool ext_detail_load_failed;
+    bool ext_cursor_expired;
     mzt_ext_item ext_detail_root;
     char ext_detail_title[192];
     char ext_detail_subtitle[256];
@@ -1385,6 +1420,15 @@ const mzt_ipc_state *mzt_ipc_get_state(const mzt_ipc *c);
 /* Smooth 60 fps elapsed playback position interpolated from status.timebase. */
 double mzt_ipc_interpolated_elapsed_sec(const mzt_ipc_state *st, double now_ms);
 
+static inline bool mzt_queue_busy(const mzt_ipc_state *st) {
+    return st->dynamic_queue_loading || st->queue_more_pending;
+}
+
+static inline bool mzt_queue_has_action(const mzt_ipc_state *st) {
+    return st->conn == MZT_CONN_CONNECTED && st->initial_queue_done && st->queue_total > 0 &&
+           (st->dynamic_queue_has_more || st->queue_can_generate || mzt_queue_busy(st));
+}
+
 static inline bool mzt_ipc_has_active_job(const mzt_ipc_state *st) {
     if (st == NULL) return false;
     return st->scan_running || st->backfill_running || st->analysis_running ||
@@ -1431,6 +1475,8 @@ bool mzt_ipc_queue_play_next_paths(mzt_ipc *c, const char *const *paths, size_t 
 bool mzt_ipc_queue_remove(mzt_ipc *c, const char *occurrence_id, int fallback_row);
 bool mzt_ipc_queue_remove_many(mzt_ipc *c, const char *const *occurrences, const int *rows, size_t count);
 bool mzt_ipc_queue_load_more(mzt_ipc *c);
+bool mzt_ipc_queue_page(mzt_ipc *c);
+bool mzt_queue_can_page(const mzt_ipc_state *st);
 bool mzt_ipc_fetch_queue_playlist_diff(mzt_ipc *c, bool include_ephemeral);
 bool mzt_ipc_queue_diff_toggle(mzt_ipc *c, size_t row);
 bool mzt_ipc_queue_diff_edit(mzt_ipc *c, const char *action, const char *token, const char *name);
@@ -1509,6 +1555,17 @@ bool mzt_ipc_artwork_handle_update(mzt_ipc *c, const char *cache_key, const char
                                    bool invalidated);
 void mzt_ipc_artwork_mark_damage_checked(mzt_ipc *c, const char *req_key, double now_ms);
 
+typedef struct mzt_playlist_edit_request {
+    const char *action, *id, *token, *name;
+    const mzt_json *hunks;
+    const bool *selected;
+    int index, to;
+    const char *extension, *connection, *target, *mode, *cursor, *review_id;
+    uint64_t queue_revision;
+    bool remote, include_ephemeral, confirm_readd;
+} mzt_playlist_edit_request;
+
+bool mzt_ipc_playlist_edit(mzt_ipc *c, const mzt_playlist_edit_request *request);
 bool mzt_ipc_workflow_request(mzt_ipc *c, mzt_workflow slot, const char *command, const char *args);
 bool mzt_ipc_mpd_source(mzt_ipc *c, const char *action, const char *host, int port,
                          const char *directory, const char *password);
@@ -1582,7 +1639,6 @@ bool mzt_ipc_scrobbler_clear_backlog(mzt_ipc *c, const char *const *ids, size_t 
 bool mzt_ipc_fetch_ui_legacy_settings(mzt_ipc *c);
 bool mzt_ipc_radio_tuner_toggle_chip(mzt_ipc *c, int chip_idx);
 bool mzt_ipc_radio_tuner_dismiss(mzt_ipc *c);
-bool mzt_ipc_radio_tuner_load_more(mzt_ipc *c);
 bool mzt_ipc_start_extension_radio(mzt_ipc *c, const char *occurrence,
                                    const mzt_extension_session *session);
 void mzt_ipc_cancel_track_link(mzt_ipc *c);
@@ -1715,9 +1771,12 @@ bool mzt_ext_action_can_invoke(const mzt_ext_info *e, const mzt_ext_action_def *
 bool mzt_ipc_extensions_invoke(mzt_ipc *c, const char *id, const char *action, const char *input);
 bool mzt_ipc_fetch_extensions_list(mzt_ipc *c);
 bool mzt_ipc_fetch_extensions_status(mzt_ipc *c);
+void mzt_ipc_catalogue_tick(mzt_ipc *c, const mzt_paths *paths, double now, bool visible);
 bool mzt_ipc_ext_catalogue_open(mzt_ipc *c, const char *extension_id, const char *destination);
 bool mzt_ipc_ext_catalogue_browse(mzt_ipc *c, const char *destination, const char *cursor);
 bool mzt_ipc_ext_catalogue_search(mzt_ipc *c, const char *query, const char *cursor);
+bool mzt_ipc_ext_catalogue_more(mzt_ipc *c, int section);
+bool mzt_ipc_observed_export(mzt_ipc *c, const char *id, const char *revision, const char *file);
 bool mzt_ipc_ext_catalogue_detail(mzt_ipc *c, const char *service, const char *item_type,
                                   const char *key, const char *kind);
 bool mzt_ipc_ext_catalogue_detail_ex(mzt_ipc *c, const char *service, const char *item_type,
@@ -1738,6 +1797,8 @@ bool mzt_ipc_ext_account_switch(mzt_ipc *c, const char *extension_id, const char
                                 const char *label, const char *handle);
 
 bool mzt_ipc_ext_set_enabled(mzt_ipc *c, const char *extension_id, bool enabled, bool ack_backlog);
+bool mzt_ipc_ext_reports(mzt_ipc *c, const char *extension_id, const char *target,
+                         const char *action, bool confirmed);
 bool mzt_ipc_ext_approve_update(mzt_ipc *c, const char *extension_id);
 bool mzt_ipc_ext_check_updates(mzt_ipc *c, const char *extension_id_opt);
 bool mzt_ipc_ext_install_update(mzt_ipc *c, const char *extension_id);

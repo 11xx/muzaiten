@@ -66,6 +66,7 @@ class ImportService;
 class RatingSyncService;
 class AnalysisService;
 class ExtensionHost;
+struct ExtensionRadioPage;
 class HistoryWriter;
 class ServiceRoutingTable;
 class QRandomGenerator;
@@ -356,12 +357,14 @@ public:
     void submitCatalogueAction(ExtensionCatalogue::ActionSelection selection, QJsonObject input,
                                std::function<void(QJsonObject)> reply);
     void submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelection selection,
-                                     std::function<void(QJsonObject)> reply);
+                                     std::function<void(QJsonObject)> reply, QString observedRevision = {});
     void requestMoreDynamicQueueTracks();
     bool dynamicQueueHasMore() const;
     bool dynamicQueueLoading() const;
     bool dynamicQueueIsGenerated() const;
-    bool queueAutoplay() const { return m_queueAutoplay; }
+    bool queueAutoplay() const { return m_radioAutoplay.value_or(m_queueAutoplay); }
+    bool queueCanGenerate() const;
+    QString queueContinuationKind() const;
     void setQueueAutoplay(bool enabled);
     void hydrateExtensionTracks(QVector<Track> &tracks);
     void rememberExtensionTrackMetadata(const Track &track);
@@ -589,7 +592,7 @@ private:
     // Generates up to `count` fresh picks from a snapshot of the rolling
     // context on a worker, resolves the chosen paths on the runtime thread, then
     // queues them via PlayerCore::injectTracks. Stale snapshots are discarded.
-    void appendRadioBatch(int count);
+    void appendRadioBatch(int count, bool automatic = false);
 
     // Runs prepare(RadioSources) on a worker over RadioWorkerStores, then
     // finish(RadioPrepared<Result>) on the runtime thread.
@@ -704,6 +707,20 @@ private:
                                           quint64 durationMs, const QByteArray &rawFingerprint);
     void clearDynamicQueueContinuation();
     void maybeTopUpDynamicQueue(int currentIndex);
+    void requestQueueContinuation(bool automatic);
+    void requestLocalRecommendations(const Track &seed, quint64 request);
+    void requestServiceRecommendations(const Track &seed, quint64 request);
+    QJsonObject startServiceRadioQueue(const ExtensionCatalogue::Session &session, const Track &seed,
+                                       const ExtensionRadioPage &page, const QString &actor);
+    void startRadioAutoplay();
+    void endRadioAutoplay();
+    bool automaticAdvanceAllowed() const;
+    bool acceptQueueRequest(quint64 request) const;
+    void finishQueueRequest(quint64 request);
+    QStringList appendContinuation(QVector<Track> tracks, bool generated);
+    static QJsonObject catalogueObservation(const ExtensionCatalogue::Result &result);
+    int appendIntendedTracks(const QVector<Track> &tracks, const QString &actor = {});
+    void requestCataloguePage(quint64 request);
     void enrichExtensionTrackObservation(const Track &track);
     void syncExtensionPreferenceOnPlayback(const Track &track,
                                            const muzaiten::domain::CoreStore *openedCore = nullptr,
@@ -751,14 +768,46 @@ private:
         QString extensionId;
         ExtensionConnectionRef connection;
         QString destination;
+        QString search;
+        QString kind;
+        QString tail;
         std::optional<ExtensionCatalogue::Reference> detailRef;
         ExtensionCatalogue::SubjectKind detailKind = ExtensionCatalogue::SubjectKind::Playlist;
         ExtensionCatalogue::Cursor nextCursor;
         int limit = 50;
-        bool isDynamic = true;
         int consecutiveEmptyPages = 0;
-        bool inFlight = false;
+        bool retryManually = false;
+        std::optional<ExtensionCatalogue::Result> bufferedPage;
+        QString observedId;
+        QString observedRevision;
+        ExtensionCatalogue::Session observedSession;
     };
+    struct ServiceRadioContinuation {
+        ExtensionCatalogue::Session session;
+        QString id;
+        QString cursor;
+        QString tail;
+        bool retryManually = false;
+    };
+    QJsonObject installServiceRadio(QVector<Track> tracks, QString seedPath,
+                                    const ExtensionCatalogue::Session &session,
+                                    std::optional<DynamicQueueContinuation> cursor,
+                                    const QString &actor = {});
+    struct QueueRequest {
+        quint64 id;
+        quint64 revision;
+        QString tail;
+        QString path;
+        bool automatic;
+        quint64 intent;
+    };
+    std::optional<ServiceRadioContinuation> m_serviceRadio;
+    std::optional<QueueRequest> m_queueRequest;
+    quint64 m_queueRequestSerial = 0;
+    quint64 m_playbackIntent = 0;
+    bool m_appendingContinuation = false;
+    QString m_exhaustedTail;
+    std::optional<bool> m_radioAutoplay;
     QObject m_dynamicQueueOwner;
     QObject m_extensionBackfillOwner;
     QString m_armedFingerprintUri;
@@ -924,7 +973,7 @@ private:
     // aboutToInjectLibraryTrack precedes it for library-shuffle injections, so
     // these carry the attribution forward to the currentTrackChanged handler.
     bool              m_nextStartUserInitiated = false;
-    bool              m_nextStartInjected = false;
+    QString           m_injectedOccurrence;
     // Set before Previous or a direct queue-row jump. The next track start
     // finalizes the outgoing spin as navigation rather than rejection.
     bool              m_nextTransitionIsNavigation = false;
