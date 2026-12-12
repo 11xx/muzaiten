@@ -2669,26 +2669,50 @@ Async::RequestId LibraryReader::tracksForPaths(QObject *context, Async::Revision
 void LibraryReader::localPlaylistCandidates(QObject *context, Async::Revision revision, QStringList paths,
     std::function<void(Async::Result<QVector<Track>>)> done)
 {
+    localPlaylistFiles(context, revision, std::move(paths), PlaylistLookup::Candidates,
+        [done = std::move(done)](auto result, auto) { done(std::move(result)); });
+}
+
+void LibraryReader::localPlaylistFiles(QObject *context, Async::Revision revision, QStringList paths,
+    PlaylistLookup lookup, std::function<void(Async::Result<QVector<Track>>, std::uint64_t)> done)
+{
     Q_ASSERT(m_catalogue);
+    auto frontier = std::make_shared<std::uint64_t>();
     auto result = std::make_shared<QVector<Track>>();
     m_impl->workers.submitCancellable(context, revision,
-        [selected = m_catalogue, budgets = m_impl->budgets, result, paths = std::move(paths)](ReadStores &owned, const auto &cancelled) {
+        [selected = m_catalogue, budgets = m_impl->budgets, result, frontier, lookup, paths = std::move(paths)](ReadStores &owned, const auto &cancelled) {
             const auto limits = budgets->snapshot();
             const auto roots = configuredLocalRoots(owned.library, {});
             auto [core, snapshot] = owned.core.acquire(*selected, QStringLiteral("playlist_candidates"));
             DirectoryBudget budget{limits.playlistMemoryBytes, QStringLiteral("playlist_candidates"),
                 QStringLiteral("The playlist candidates exceed the memory limit")};
-            QSet<QString> seen;
+            const bool complete = lookup == PlaylistLookup::Occurrences;
+            if (complete) *frontier = requireRead(core.installation()).frontier;
+            QHash<QString, qsizetype> seen;
             for (const auto &path : paths) {
                 if (cancelled()) return;
-                if (seen.contains(path)) continue;
-                seen.insert(path);
+                if (const auto it = seen.constFind(path); it != seen.cend()) {
+                    if (complete) {
+                        budget.accept(sizeof(Track));
+                        const auto copy = result->at(*it);
+                        result->push_back(copy);
+                    }
+                    continue;
+                }
+                seen.insert(path, result->size());
                 const auto native = QFile::encodeName(path).toStdString();
                 if (!path.startsWith('/') || path.contains(QChar::Null) || QDir::cleanPath(path) != path
-                    || native.size() > muzaiten::domain::detail::maxScanPathBytes || representablePath(native) != path) continue;
+                    || native.size() > muzaiten::domain::detail::maxScanPathBytes || representablePath(native) != path) {
+                    if (complete) throw AsyncStoreRejection("Invalid playlist path");
+                    continue;
+                }
                 if (roots && std::ranges::none_of(*roots, [&](const auto &root) {
                     return native.starts_with(root == "/" ? root : root + '/');
-                })) continue;
+                })) {
+                    if (complete) throw AsyncStoreRejection("Playlist path outside library roots");
+                    continue;
+                }
+                const auto start = result->size();
                 requireRead(core.visitCapturedLocalFile(native, {}, [&](const LocalDirectoryFile &file) {
                     budget.accept(sizeof(Track) + path.size() * sizeof(QChar) + file.archiveSize);
                     auto track = projectLocalFile(file, path).first;
@@ -2703,9 +2727,12 @@ void LibraryReader::localPlaylistCandidates(QObject *context, Async::Revision re
                     }
                     result->push_back(std::move(track));
                 }));
+                if (complete && (result->size() != start + 1 || !result->last().localFile
+                    || result->last().localFile->id.isEmpty() || result->last().localCatalogue->recording.isEmpty()))
+                    throw AsyncStoreRejection("Playlist file is missing or ambiguous");
             }
-        }, [result, done = std::move(done)](auto id, auto finished, auto status, auto error) {
-            done(localResult(id, finished, status, std::move(error), std::move(*result)));
+        }, [result, frontier, done = std::move(done)](auto id, auto finished, auto status, auto error) {
+            done(localResult(id, finished, status, std::move(error), std::move(*result)), *frontier);
         });
 }
 

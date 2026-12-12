@@ -2871,7 +2871,7 @@ std::optional<QJsonObject> RuntimeIpcV2::dispatch(const QString &command, const 
         || command == QLatin1String("playlist-undo")
         || command == QLatin1String("playlist-redo")
         || command == QLatin1String("playlist-export"))
-        return handlePlaylistEdit(command, args);
+        return handlePlaylistEdit(command, args, effectiveActor);
     if (command == QLatin1String("playlist-play")) return handlePlaylistPlayOrEnqueue(args, /*play=*/true, effectiveActor);
     if (command == QLatin1String("playlist-enqueue")) return handlePlaylistPlayOrEnqueue(args, /*play=*/false, effectiveActor);
     if (command == QLatin1String("playlist-import-file")) return handlePlaylistImportFile(args);
@@ -7435,6 +7435,18 @@ QJsonObject RuntimeIpcV2::handlePlaylistTracks(const QJsonObject &args)
     };
 }
 
+static bool corePlaylistPaths(const QJsonObject &args, QStringList &paths)
+{
+    const auto input = args.value(QStringLiteral("paths"));
+    if (args.contains(QStringLiteral("tracks")) || (!input.isUndefined() && !input.isArray())) return false;
+    for (const auto &value : input.toArray()) {
+        const auto path = value.toString();
+        if (path.isEmpty() || path.contains(QChar::Null)) return false;
+        paths.push_back(path);
+    }
+    return true;
+}
+
 QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
 {
     const QString name = args.value(QStringLiteral("name")).toString().trimmed();
@@ -7442,21 +7454,18 @@ QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
         return makeError(QStringLiteral("playlist-create needs a non-empty \"name\""), QStringLiteral("invalid-request"));
     }
     const QString comment = args.value(QStringLiteral("comment")).toString();
-    QStringList paths;
-    if (args.contains(QStringLiteral("paths")) && args.value(QStringLiteral("paths")).isArray()) {
-        for (const auto &v : args.value(QStringLiteral("paths")).toArray()) {
-            if (v.isString() && !v.toString().isEmpty()) paths.append(v.toString());
-        }
-    }
-
-    if (m_core.m_selectedHistory && m_core.m_catalogueOwner) {
+    if (m_core.m_selectedHistory) {
+        if (!m_core.m_catalogueOwner) return makeError(QStringLiteral("Playlist store is unavailable"));
+        QStringList paths;
+        if (!corePlaylistPaths(args, paths))
+            return makeError(QStringLiteral("Invalid playlist paths"), QStringLiteral("invalid-request"));
         auto reply = m_core.m_ipc ? m_core.m_ipc->deferReply() : IpcServer::Reply{};
         if (!reply) {
             if (m_core.m_ipc && m_core.m_ipc->isCurrentCallDeferralRefused()) return {};
             return makeError(QStringLiteral("Deferred IPC reply is unavailable"));
         }
         auto sharedReply = std::make_shared<IpcServer::Reply>(std::move(reply));
-        auto submitCreate = [this, name, comment, sharedReply](const QVector<Track> &tracks) mutable {
+        auto submitCreate = [this, name, comment, sharedReply](const QVector<Track> &tracks, std::optional<std::uint64_t> frontier) mutable {
             using namespace muzaiten::domain;
             CreatePlaylist cmd;
             cmd.name = name.toStdString();
@@ -7466,7 +7475,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
             }
             const auto cmdId = QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString();
             const auto sent = m_core.m_catalogueOwner->submit(
-                this, CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, {}},
+                this, CoreCommand{cmdId, PlaylistCommand{std::move(cmd)}, frontier},
                 [this, name, comment, sharedReply](CoreResult<CoreCommandOutcome> out) mutable {
                     if (!*sharedReply) return;
                     if (!out) {
@@ -7485,17 +7494,25 @@ QJsonObject RuntimeIpcV2::handlePlaylistCreate(const QJsonObject &args)
             if (!sent && *sharedReply) (*sharedReply)(makeError(QString::fromStdString(sent.error().detail)));
         };
         if (paths.isEmpty()) {
-            submitCreate({});
+            submitCreate({}, std::nullopt);
         } else {
             auto *ctx = new QObject(this);
-            ensureLibraryReader()->localPlaylistCandidates(
-                ctx, 1, paths,
-                [ctx, submitCreate = std::move(submitCreate)](Async::Result<QVector<Track>> res) mutable {
+            ensureLibraryReader()->localPlaylistFiles(
+                ctx, 1, paths, LibraryReader::PlaylistLookup::Occurrences,
+                [ctx, sharedReply, submitCreate = std::move(submitCreate)](auto res, auto frontier) mutable {
                     ctx->deleteLater();
-                    submitCreate(res.ok() && res.value ? *res.value : QVector<Track>{});
+                    if (!res.ok() || !res.value) (*sharedReply)(makeError(res.error.message));
+                    else submitCreate(*res.value, frontier);
                 });
         }
         return {};
+    }
+
+    QStringList paths;
+    if (args.contains(QStringLiteral("paths")) && args.value(QStringLiteral("paths")).isArray()) {
+        for (const auto &v : args.value(QStringLiteral("paths")).toArray()) {
+            if (v.isString() && !v.toString().isEmpty()) paths.append(v.toString());
+        }
     }
 
     if (m_core.m_playlistDb == nullptr) {
@@ -7646,7 +7663,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistDelete(const QJsonObject &args)
     };
 }
 
-QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJsonObject &args)
+QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJsonObject &args, const QString &actor)
 {
     using namespace muzaiten::domain;
     enum class Action { Add, Remove, Reorder, Match, Comment, Resolve, Missing, Dedupe, Undo, Redo, Export };
@@ -7731,8 +7748,10 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
         QVector<Track> legacyAdd;
         if (action == Action::Add) {
             if (core) {
-                for (const auto &value : args.value(QStringLiteral("paths")).toArray())
-                    if (!value.toString().isEmpty()) paths.push_back(value.toString());
+                if (!corePlaylistPaths(args, paths)) {
+                    reply(makeError(QStringLiteral("Invalid playlist paths"), QStringLiteral("invalid-request")));
+                    return;
+                }
             } else {
                 QString error;
                 if (!parseTracksOrPathsArg(args, legacyAdd, error)) {
@@ -7762,8 +7781,10 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
             const auto nativeId = pl.coreId.toStdString();
             const auto legacyId = pl.id;
             QHash<QString, Track> found;
-            for (const auto &track : tracks)
-                if (!track.path.isEmpty()) found.insert(track.path, track);
+            if (action == Action::Match || action == Action::Resolve) {
+                for (const auto &track : tracks)
+                    if (!track.path.isEmpty()) found.insert(track.path, track);
+            }
             PlaylistUndoState after = before;
             QJsonObject response = core ? QJsonObject{{QStringLiteral("core_id"), pl.coreId}}
                                         : QJsonObject{{QStringLiteral("id"), legacyId}};
@@ -7792,7 +7813,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
             };
             std::optional<PlaylistCommand> operation;
             if (undo || redo) {
-                const auto history = m_playlistHistory.constFind(key);
+                const auto history = m_playlistHistory.constFind({key, actor});
                 if (history == m_playlistHistory.cend() || (undo ? history->undo : history->redo).isEmpty()) {
                     finish(makeError(undo ? QStringLiteral("Nothing to undo") : QStringLiteral("Nothing to redo"), QStringLiteral("empty-history")));
                     return;
@@ -7809,12 +7830,7 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                 if (coreStructural) operation = PlaylistCommand{RestorePlaylistOccurrences{nativeId, order(after)}};
             } else if (action == Action::Add) {
                 AppendPlaylistOccurrences append{nativeId, {}};
-                QVector<Track> added = tracks;
-                if (core) {
-                    added.clear();
-                    for (const auto &requested : paths)
-                        if (found.contains(requested)) added.push_back(found.value(requested));
-                }
+                const auto &added = tracks;
                 if (added.isEmpty()) {
                     finish(makeError(QStringLiteral("No valid library tracks found for supplied paths")));
                     return;
@@ -7905,8 +7921,8 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
                 return;
             }
 
-            auto record = [this, key, undo, redo](PlaylistUndoState oldState, PlaylistUndoState newState) {
-                auto &history = m_playlistHistory[key];
+            auto record = [this, key, actor, undo, redo](PlaylistUndoState oldState, PlaylistUndoState newState) {
+                auto &history = m_playlistHistory[{key, actor}];
                 if (undo) history.redo.push_back(history.undo.takeLast());
                 else if (redo) history.undo.push_back(history.redo.takeLast());
                 else {
@@ -8013,8 +8029,10 @@ QJsonObject RuntimeIpcV2::handlePlaylistEdit(const QString &command, const QJson
 
         if (core && !paths.isEmpty()) {
             auto *ctx = new QObject(this);
-            ensureLibraryReader()->localPlaylistCandidates(ctx, 1, paths,
-                [ctx, finish, apply = std::move(apply)](Async::Result<QVector<Track>> result) mutable {
+            const auto lookup = action == Action::Add ? LibraryReader::PlaylistLookup::Occurrences
+                                                      : LibraryReader::PlaylistLookup::Candidates;
+            ensureLibraryReader()->localPlaylistFiles(ctx, 1, paths, lookup,
+                [ctx, finish, apply = std::move(apply)](auto result, auto) mutable {
                     ctx->deleteLater();
                     if (!result.ok() || !result.value) finish(makeError(result.error.message));
                     else apply(*result.value);

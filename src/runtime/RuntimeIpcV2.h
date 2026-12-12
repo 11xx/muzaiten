@@ -252,7 +252,7 @@ private:
     QJsonObject handlePlaylistCreate(const QJsonObject &args);
     QJsonObject handlePlaylistRename(const QJsonObject &args);
     QJsonObject handlePlaylistDelete(const QJsonObject &args);
-    QJsonObject handlePlaylistEdit(const QString &command, const QJsonObject &args);
+    QJsonObject handlePlaylistEdit(const QString &command, const QJsonObject &args, const QString &actor);
     QJsonObject handlePlaylistPlayOrEnqueue(const QJsonObject &args, bool play, const QString &effectiveActor);
     QJsonObject handlePlaylistImportFile(const QJsonObject &args);
 
@@ -275,7 +275,7 @@ private:
         QVector<PlaylistUndoEntry> undo, redo;
     };
     QHash<QObject *, PlaylistImportPreview> m_playlistImportPreviews;
-    QHash<QString, PlaylistUndoHistory> m_playlistHistory;
+    QHash<QPair<QString, QString>, PlaylistUndoHistory> m_playlistHistory;
     QSet<QString> m_playlistEditsPending;
     void commitPlaylistImport(PlaylistImportPreview preview, const QJsonArray &overrides, IpcServer::Reply reply);
     QJsonObject handleQueueSnapshotsList();

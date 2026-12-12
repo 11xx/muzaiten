@@ -54,6 +54,10 @@
 
 ### Reliability
 
+- Core playlist creation and append preserve repeated files in the requested
+  order. If any file cannot be identified, the whole request fails. Each
+  IPC actor has its own undo and redo history for each playlist.
+
 - **Scrobble selected** in both Umber History views preserves each local
   play's original time and track details after library adoption. Choosing
   a destination keeps unsubmitted plays visible. The runtime skips pending

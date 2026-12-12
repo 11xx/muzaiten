@@ -860,6 +860,7 @@ private slots:
     void pausedExtensionQueueRecovery_data();
     void pausedExtensionQueueRecovery();
     void playlistActivationSkipsUnplayableRows();
+    void completeCorePlaylistInputs();
     void importedPlaylistLifecycle_data();
     void importedPlaylistLifecycle();
     void slice2ParityLegacy();
@@ -2538,6 +2539,73 @@ void RuntimeIpcV2Test::playlistActivationSkipsUnplayableRows()
     QVERIFY(second.value(u"ok"_s).toBool());
     QCOMPARE(second.value(u"status"_s).toObject().value(u"queue"_s).toObject()
                  .value(u"current_index"_s).toInt(-1), 1);
+}
+
+void RuntimeIpcV2Test::completeCorePlaylistInputs()
+{
+    using namespace Qt::StringLiterals;
+    RuntimeFixture fx;
+    QVERIFY(fx.seedCore());
+    QVERIFY(fx.start());
+    JsonIpcClient client, other;
+    const auto ok = [](const QJsonObject &r) { return r.value(u"ok"_s).toBool(); };
+    QVERIFY(client.connectTo(fx.socketPath));
+    QVERIFY(other.connectTo(fx.socketPath));
+    QVERIFY(ok(client.request(u"hello"_s, {{u"client_id"_s, u"owner"_s}})));
+    QVERIFY(ok(other.request(u"hello"_s, {{u"client_id"_s, u"observer"_s}})));
+    QVERIFY(ok(client.request(u"library-scan-start"_s)));
+    QVERIFY(QTest::qWaitFor([&] {
+        const auto status = client.request(u"library-scan-status"_s);
+        return ok(status) && !status.value(u"running"_s).toBool() && status.value(u"last_outcome"_s).isObject();
+    }, 15000));
+
+    const auto create = [&](const QJsonValue &paths) {
+        return client.request(u"playlist-create"_s, {{u"name"_s, u"Paths"_s}, {u"paths"_s, paths}});
+    };
+    const auto empty = create(QJsonArray{});
+    QVERIFY(ok(empty));
+    QCOMPARE(empty.value(u"added"_s).toInt(-1), 0);
+    const QJsonArray repeat{fx.track2Path, fx.track1Path, fx.track2Path};
+    const auto created = create(repeat);
+    QVERIFY2(ok(created), qPrintable(QJsonDocument(created).toJson()));
+    QCOMPARE(created.value(u"added"_s).toInt(), 3);
+    const QJsonObject target{{u"core_id"_s, created.value(u"core_id"_s)}};
+    const auto rows = [&] { return client.request(u"playlist-tracks"_s, target).value(u"items"_s).toArray(); };
+    const auto add = [&](const QJsonValue &paths) {
+        auto args = target;
+        args.insert(u"paths"_s, paths);
+        return client.request(u"playlist-add-items"_s, args);
+    };
+    const auto before = rows();
+    QCOMPARE(before.size(), 3);
+    QCOMPARE(add(repeat).value(u"added"_s).toInt(), 3);
+    const auto after = rows();
+    QCOMPARE(after.size(), 6);
+    QSet<QString> ids;
+    for (qsizetype i = 0; i < after.size(); ++i) {
+        const auto item = after[i].toObject();
+        QCOMPARE(item.value(u"track"_s).toObject().value(u"path"_s), repeat.at(i % 3));
+        QVERIFY(!item.value(u"recording_id"_s).toString().isEmpty());
+        ids.insert(item.value(u"occurrence_id"_s).toString());
+    }
+    QCOMPARE(ids.size(), 6);
+    QVERIFY(!ids.contains(QString{}));
+    const auto missing = fx.mediaDir + u"/missing.wav"_s;
+    for (const auto &bad : QList<QJsonValue>{42, QJsonValue::Null, QJsonArray{missing},
+             QJsonArray{fx.track1Path, missing}, QJsonArray{fx.track1Path, false},
+             QJsonArray{fx.track1Path, QString{}}, QJsonArray{fx.track1Path, u"relative"_s}}) {
+        QVERIFY(!ok(create(bad)));
+        QVERIFY(!ok(add(bad)));
+    }
+    QVERIFY(!ok(add(QJsonArray{})));
+    QCOMPARE(client.request(u"playlists-list"_s).value(u"playlists"_s).toArray().size(), 2);
+    QVERIFY(!ok(other.request(u"playlist-undo"_s, target)));
+    QCOMPARE(rows(), after);
+    QVERIFY(ok(client.request(u"playlist-undo"_s, target)));
+    QCOMPARE(rows(), before);
+    QVERIFY(!ok(client.request(u"playlist-undo"_s, target)));
+    QVERIFY(ok(client.request(u"playlist-redo"_s, target)));
+    QCOMPARE(rows(), after);
 }
 
 void RuntimeIpcV2Test::importedPlaylistLifecycle_data()

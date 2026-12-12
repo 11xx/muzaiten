@@ -163,6 +163,9 @@ public:
         std::function<void(Async::Result<QVector<Track>>)> done);
     void localPlaylistCandidates(QObject *context, Async::Revision revision, QStringList paths,
         std::function<void(Async::Result<QVector<Track>>)> done);
+    enum class PlaylistLookup { Candidates, Occurrences };
+    void localPlaylistFiles(QObject *context, Async::Revision revision, QStringList paths, PlaylistLookup lookup,
+        std::function<void(Async::Result<QVector<Track>>, std::uint64_t)> done);
     struct TrackFlags {
         bool neverRadio = false;
         bool noLearn = false;
