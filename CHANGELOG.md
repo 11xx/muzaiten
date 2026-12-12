@@ -54,6 +54,9 @@
 
 ### Reliability
 
+- Umber waits for confirmation before showing a server as disabled or
+  Offline mode as active. Rejected changes leave the confirmed settings
+  visible, including after rapid clicks.
 - Umber keeps scrobbler names and pending counts visible while fetching
   fresh status after an action. Late replies cannot replace a newer list.
 - Umber keeps inline name and URL edits attached to the chosen scrobbler

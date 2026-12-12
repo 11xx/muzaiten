@@ -83,6 +83,7 @@ typedef enum req_kind {
     REQ_QUEUE_SYNC,
     REQ_RUNTIME_SHUTDOWN,
     REQ_SCROBBLER_MUTATE,
+    REQ_SCROBBLER_TOGGLE,
     REQ_SCROBBLER_REMOVE,
     REQ_SCROBBLER_TEST,
     REQ_SCROBBLER_LASTFM_AUTH,
@@ -144,6 +145,8 @@ typedef struct pending_req {
     char aux_str[128];
     char cmd_name[48];
     double sent_ms;
+    bool toggle_value;
+    bool toggle_superseded;
 } pending_req;
 
 enum {
@@ -191,6 +194,7 @@ struct mzt_ipc {
     int64_t files_list_serial;
     int64_t history_stats_serial;
     int64_t scrobblers_serial;
+    int64_t scrobblers_authority;
     int64_t scrobblers_refresh_serial;
     bool scrobblers_refresh_needed;
     int64_t track_flags_serial;
@@ -786,7 +790,17 @@ static void clear_detail_owners(mzt_ipc *c) {
     mzt_ipc_clear_properties_details(c);
 }
 
-static void interrupt_scrobbler_removal(mzt_ipc *c) {
+static void scrobbler_switch_error(mzt_ipc *c, const char *message) {
+    copy_str(c->st.scrobbler_notice, sizeof(c->st.scrobbler_notice), message);
+    c->st.scrobbler_notice_is_error = true;
+    mzt_ipc_push_notice(c, "scrobblers", message, NULL, true, false, 7000);
+}
+
+static void interrupt_scrobbler_actions(mzt_ipc *c) {
+    if (c->st.scrobbler_toggles_pending) {
+        c->st.scrobbler_toggles_pending = 0;
+        scrobbler_switch_error(c, "Connection lost. Check scrobbler settings after reconnecting.");
+    }
     if (!c->st.scrobbler_removal_pending) return;
     c->st.scrobbler_removal_pending = false;
     mzt_ipc_push_notice(c, "scrobbler-remove", "Connection lost. Check whether the scrobbler was removed.",
@@ -807,7 +821,7 @@ static bool flush_tx(mzt_ipc *c) {
             snprintf(c->st.last_error, sizeof(c->st.last_error), "IPC write error: %s", strerror(errno));
             c->st.conn = MZT_CONN_ERROR;
             clear_detail_owners(c);
-            interrupt_scrobbler_removal(c);
+            interrupt_scrobbler_actions(c);
             c->queue_slice_inflight = false;
             c->st.lib_artists_loading = false;
             c->st.lib_albums_loading = false;
@@ -3440,6 +3454,20 @@ static void schedule_scrobblers_refresh(mzt_ipc *c) {
     c->st.scrobblers_read = MZT_READ_LOADING;
 }
 
+static void apply_scrobbler_switch(mzt_ipc_state *s, const char *key, bool value) {
+    if (!key[0]) {
+        s->scrobblers_offline = value;
+        s->scrobblers_offline_known = true;
+        return;
+    }
+    for (size_t i = 0; i < s->scrobbler_count; ++i) {
+        if (!strcmp(s->scrobblers[i].id, key)) {
+            s->scrobblers[i].enabled = value;
+            return;
+        }
+    }
+}
+
 static bool apply_scrobblers_status_reply(mzt_ipc *c, const mzt_json *msg) {
     const mzt_json *dests = mzt_json_get(msg, "destinations");
     const mzt_json *offline = mzt_json_get(msg, "offline");
@@ -3468,7 +3496,8 @@ static bool apply_scrobblers_status_reply(mzt_ipc *c, const mzt_json *msg) {
         c->st.scrobbler_cap = n;
     }
     mzt_ipc_state *s = &c->st;
-    if (offline) s->scrobblers_offline = mzt_json_bool(offline, s->scrobblers_offline);
+    ++c->scrobblers_authority;
+    if (offline) apply_scrobbler_switch(s, "", mzt_json_bool(offline, false));
     if (mzt_json_get(msg, "scrobble_percent") != NULL) {
         s->scrobble_percent = (int)mzt_json_i64(mzt_json_get(msg, "scrobble_percent"), 50);
     } else if (s->scrobble_percent <= 0) {
@@ -5638,9 +5667,15 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             } else if (strcmp(domain, "scrobble") == 0) {
                 s->scrobble_push_rev++;
                 if (s->scrobblers_read == MZT_READ_LOADING) schedule_scrobblers_refresh(c);
-                if (mzt_json_get(msg, "offline") != NULL) {
-                    s->scrobblers_offline = mzt_json_bool(mzt_json_get(msg, "offline"), s->scrobblers_offline);
-                }
+                ++c->scrobblers_authority;
+                const mzt_json *offline = mzt_json_get(msg, "offline");
+                if (offline && offline->type == MZT_JSON_BOOL)
+                    apply_scrobbler_switch(s, "", mzt_json_bool(offline, false));
+                const mzt_json *enabled = mzt_json_get(msg, "enabled");
+                const char *id = mzt_json_str(mzt_json_get(msg, "id"), "");
+                if (enabled && enabled->type == MZT_JSON_BOOL && id[0] &&
+                    strlen(id) == mzt_json_len(mzt_json_get(msg, "id")))
+                    apply_scrobbler_switch(s, id, mzt_json_bool(enabled, false));
             } else if (strcmp(domain, "extensions") == 0) {
                 s->extensions_push_rev++;
                 s->ext_ready_gen++;
@@ -5795,6 +5830,11 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         c->queue_slice_inflight = false;
     }
     if (pr.kind == REQ_SCROBBLER_REMOVE) s->scrobbler_removal_pending = false;
+    if (pr.kind == REQ_SCROBBLER_TOGGLE) {
+        if (pr.toggle_superseded || s->conn != MZT_CONN_CONNECTED) return true;
+        if (s->scrobbler_toggles_pending) --s->scrobbler_toggles_pending;
+        if (!ok) schedule_scrobblers_refresh(c);
+    }
     if (pr.kind == REQ_EXT_TRACK_LINK) s->ext_track_link_pending = false;
     if (pr.kind == REQ_ANALYSIS_STATUS) s->analysis_status_pending = false;
     if (pr.kind == REQ_RUNTIME_SHUTDOWN) {
@@ -5959,7 +5999,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         if (pr.kind == REQ_SEARCH || pr.kind == REQ_SEARCH_V2) {
             s->search_pending = false;
         }
-        if (pr.kind == REQ_SCROBBLER_REMOVE || pr.kind == REQ_SCROBBLER_MUTATE ||
+        if (pr.kind == REQ_SCROBBLER_REMOVE || pr.kind == REQ_SCROBBLER_MUTATE || pr.kind == REQ_SCROBBLER_TOGGLE ||
             pr.kind == REQ_SCROBBLER_TEST ||
             pr.kind == REQ_SCROBBLER_LASTFM_AUTH || pr.kind == REQ_SCROBBLER_BACKFILL ||
             pr.kind == REQ_HISTORY_MUTATE) {
@@ -6416,6 +6456,21 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         mzt_ipc_push_notice(c, cmd_label, s->scrobbler_notice, NULL, s->scrobbler_notice_is_error, false, 5000);
         (void)mzt_ipc_fetch_scrobblers(c);
         break;
+    case REQ_SCROBBLER_TOGGLE: {
+        bool server = pr.aux_key[0] != 0;
+        const mzt_json *value = mzt_json_get(msg, server ? "enabled" : "offline");
+        bool requested = pr.toggle_value;
+        const mzt_json *id = mzt_json_get(msg, "id");
+        bool matches = value && value->type == MZT_JSON_BOOL && mzt_json_bool(value, false) == requested &&
+            (!server || (mzt_json_len(id) == strlen(pr.aux_key) && !strcmp(mzt_json_str(id, ""), pr.aux_key)));
+        if (!matches) {
+            scrobbler_switch_error(c, "Could not confirm the scrobbler setting.");
+        } else if (c->scrobblers_authority == pr.aux_id) {
+            apply_scrobbler_switch(s, pr.aux_key, requested);
+        }
+        schedule_scrobblers_refresh(c);
+        break;
+    }
     case REQ_SCROBBLER_MUTATE:
         /* Action replies can list affected IDs, including an empty set. */
         s->scrobble_push_rev++;
@@ -6948,6 +7003,9 @@ bool mzt_ipc_attach_socket(mzt_ipc *c, int fd) {
     c->st.history_stats_summary[0] = '\0';
     c->scrobblers_refresh_serial = 0;
     c->scrobblers_refresh_needed = false;
+    interrupt_scrobbler_actions(c);
+    c->st.scrobblers_offline = false;
+    c->st.scrobblers_offline_known = false;
     c->st.scrobblers_read = MZT_READ_IDLE;
     c->st.scrobblers_loaded = false;
     c->st.scrobbler_removal_pending = false;
@@ -7062,6 +7120,9 @@ void mzt_ipc_load_demo_fixture(mzt_ipc *c) {
     const size_t n = sizeof(fixture) / sizeof(fixture[0]);
     mzt_ipc_state *s = &c->st;
     s->conn = MZT_CONN_DEMO;
+    s->scrobbler_toggles_pending = 0;
+    s->scrobblers_offline = false;
+    s->scrobblers_offline_known = true;
     s->protocol_version = 2;
     copy_str(s->socket_path, sizeof(s->socket_path), "demo://fixture");
     copy_str(s->store_generation, sizeof(s->store_generation), "demo-gen-01a");
@@ -7573,7 +7634,7 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
                     snprintf(c->st.last_error, sizeof(c->st.last_error), "IPC server closed connection");
                     c->st.conn = MZT_CONN_DISCONNECTED;
                     clear_detail_owners(c);
-                    interrupt_scrobbler_removal(c);
+                    interrupt_scrobbler_actions(c);
                     c->queue_slice_inflight = false;
                     c->st.lib_artists_loading = false;
                     c->st.lib_albums_loading = false;
@@ -7590,7 +7651,7 @@ bool mzt_ipc_poll(mzt_ipc *c, int timeout_ms) {
                     snprintf(c->st.last_error, sizeof(c->st.last_error), "IPC read error: %s", strerror(errno));
                     c->st.conn = MZT_CONN_ERROR;
                     clear_detail_owners(c);
-                    interrupt_scrobbler_removal(c);
+                    interrupt_scrobbler_actions(c);
                     c->queue_slice_inflight = false;
                     c->st.lib_artists_loading = false;
                     c->st.lib_albums_loading = false;
@@ -9452,14 +9513,67 @@ bool mzt_ipc_fetch_scrobblers(mzt_ipc *c) {
                              REQ_SCROBBLERS_STATUS, 0, 0, ++c->scrobblers_serial, &c->st.scrobblers_read);
 }
 
+static pending_req *pending_scrobbler_toggle(mzt_ipc *c, const char *key) {
+    for (size_t i = 0; i < c->pending_count; ++i) {
+        pending_req *pr = &c->pending[i];
+        if (pr->kind == REQ_SCROBBLER_TOGGLE && !pr->toggle_superseded &&
+            !strcmp(pr->aux_key, key)) return pr;
+    }
+    return NULL;
+}
+
+static bool set_scrobbler_switch(mzt_ipc *c, const char *key, bool value) {
+    if (c->st.conn == MZT_CONN_DEMO) {
+        apply_scrobbler_switch(&c->st, key, value);
+        ++c->st.state_version;
+        return true;
+    }
+    const char *cmd = key[0] ? "scrobbler-set-enabled" : "scrobblers-set-offline";
+    const char *flag = value ? "true" : "false";
+    char quoted[580], args[640];
+    if (key[0]) {
+        if (!mzt_json_quote(key, quoted, sizeof(quoted))) return false;
+        snprintf(args, sizeof(args), "{\"id\":%s,\"enabled\":%s}", quoted, flag);
+    } else {
+        snprintf(args, sizeof(args), "{\"offline\":%s}", flag);
+    }
+    if (c->st.conn != MZT_CONN_CONNECTED || c->st.protocol_version < 2 ||
+        !send_simple_action(c, cmd, args, REQ_SCROBBLER_TOGGLE)) {
+        scrobbler_switch_error(c, "Could not send the scrobbler setting.");
+        return false;
+    }
+    /* Actions append one request synchronously. Only the latest request
+     * for this switch can confirm it or report a rejection. */
+    pending_req *sent = &c->pending[c->pending_count - 1];
+    copy_str(sent->aux_key, sizeof(sent->aux_key), key);
+    sent->toggle_value = value;
+    sent->aux_id = c->scrobblers_authority;
+    pending_req *previous = pending_scrobbler_toggle(c, key);
+    if (previous && previous != sent) previous->toggle_superseded = true;
+    else ++c->st.scrobbler_toggles_pending;
+    c->st.scrobbler_notice[0] = '\0';
+    c->st.scrobbler_notice_is_error = false;
+    ++c->st.state_version;
+    return true;
+}
+
+bool mzt_ipc_toggle_scrobbler(mzt_ipc *c, const char *id) {
+    if (!c) return false;
+    const mzt_scrobbler_dest *dest = id ? mzt_scrobbler_target(&c->st, id) : NULL;
+    if (id && !dest) return false;
+    if (!id && c->st.conn == MZT_CONN_CONNECTED && !c->st.scrobblers_offline_known && !c->st.scrobblers_loaded) {
+        if (c->st.scrobblers_read != MZT_READ_LOADING) (void)mzt_ipc_fetch_scrobblers(c);
+        scrobbler_switch_error(c, "Check Offline mode after scrobbler status loads.");
+        return false;
+    }
+    pending_req *pending = pending_scrobbler_toggle(c, id ? id : "");
+    bool current = dest ? dest->enabled : c->st.scrobblers_offline;
+    if (pending && pending->aux_id == c->scrobblers_authority) current = pending->toggle_value;
+    return id ? mzt_ipc_scrobbler_set_enabled(c, id, !current) : mzt_ipc_scrobblers_set_offline(c, !current);
+}
+
 bool mzt_ipc_scrobblers_set_offline(mzt_ipc *c, bool offline) {
-    if (c == NULL) return false;
-    c->st.scrobblers_offline = offline;
-    c->st.state_version++;
-    if (c->st.conn != MZT_CONN_CONNECTED) return true;
-    char args[64];
-    snprintf(args, sizeof(args), "{\"offline\":%s}", offline ? "true" : "false");
-    return send_simple_action(c, "scrobblers-set-offline", args, REQ_SCROBBLER_MUTATE);
+    return c && set_scrobbler_switch(c, "", offline);
 }
 
 void mzt_ipc_apply_track_rating_ex(mzt_ipc *c, const char *path, const char *ext_id,
@@ -11100,26 +11214,7 @@ static bool jbuf_append_f64(mzt_jbuf *jb, double v) {
 }
 
 bool mzt_ipc_scrobbler_set_enabled(mzt_ipc *c, const char *id, bool enabled) {
-    if (c == NULL || id == NULL || id[0] == '\0') return false;
-    for (size_t i = 0U; i < c->st.scrobbler_count; ++i) {
-        if (strcmp(c->st.scrobblers[i].id, id) == 0) {
-            c->st.scrobblers[i].enabled = enabled;
-            break;
-        }
-    }
-    c->st.state_version++;
-    if (c->st.conn != MZT_CONN_CONNECTED) return true;
-    mzt_jbuf jb;
-    memset(&jb, 0, sizeof(jb));
-    jbuf_append_raw(&jb, "{\"command\":\"scrobbler-set-enabled\",\"args\":{\"id\":");
-    jbuf_append_quoted(&jb, id);
-    jbuf_append_raw(&jb, ",\"enabled\":");
-    jbuf_append_raw(&jb, enabled ? "true" : "false");
-    jbuf_append_raw(&jb, "}}");
-    bool ok = !jb.failed && send_json_line_full(c, jb.data, REQ_SCROBBLER_MUTATE, 0, 0, 0, id,
-                                                enabled ? "Scrobbler enabled." : "Scrobbler disabled.");
-    jbuf_free(&jb);
-    return ok;
+    return c && mzt_scrobbler_target(&c->st, id) && set_scrobbler_switch(c, id, enabled);
 }
 
 bool mzt_ipc_scrobbler_add(mzt_ipc *c, const char *kind, const char *name,

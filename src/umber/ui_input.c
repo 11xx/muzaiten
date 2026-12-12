@@ -4450,8 +4450,7 @@ bool mzt_ui_execute_menu_action(mzt_ui *ui, mzt_menu_action action_id, mzt_ipc *
         }
         break;
     case MZT_ACT_HIST_OFFLINE:
-        ui->scrobbler_offline_mode = !ui->scrobbler_offline_mode;
-        if (ipc != NULL) mzt_ipc_scrobblers_set_offline(ipc, ui->scrobbler_offline_mode);
+        (void)mzt_ipc_toggle_scrobbler(ipc, NULL);
         return true;
 
     /* Extensions */

@@ -5031,6 +5031,10 @@ void mzt_ui_sync_live_ipc(mzt_ui *ui, mzt_ipc *ipc, double now_ms) {
         return;
     }
 
+    const mzt_menu_def *menu = mzt_get_menu_def(ui->open_menu_idx);
+    if (menu && menu->entries == MENU_HISTORY_ITEMS && st->scrobblers_read == MZT_READ_IDLE &&
+        !st->scrobblers_offline_known) (void)mzt_ipc_fetch_scrobblers(ipc);
+
     if (st->scan_power[0]) ui->menu_show_guessed_meta = st->scan_show_placeholders;
     if (ui->dlg.active == MZT_DLG_MPD_CONFIG && ui->dlg.mpd_seen_rev != st->mpd_import_rev) {
         ui->dlg.mpd_seen_rev = st->mpd_import_rev;
@@ -8196,10 +8200,7 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
         mzt_ui_sync_history(ui, ipc, mzt_now_ms());
         return true;
     case MZT_HHIT_SCROB_TOGGLE:
-        if (ipc != NULL && st != NULL && hit->index >= 0 && (size_t)hit->index < st->scrobbler_count) {
-            const mzt_scrobbler_dest *sd = &st->scrobblers[hit->index];
-            (void)mzt_ipc_scrobbler_set_enabled(ipc, sd->id, !sd->enabled);
-        }
+        (void)mzt_ipc_toggle_scrobbler(ipc, st->scrobblers[hit->index].id);
         return true;
     case MZT_HHIT_SCROB_NAME:
     case MZT_HHIT_SCROB_URL:
@@ -8260,8 +8261,7 @@ bool mzt_ui_handle_history_hit(mzt_ui *ui, const mzt_hist_hit *hit, const mzt_ip
         mzt_dialogs_open_scrobble_creds(ui, NULL, ipc, win);
         return true;
     case MZT_HHIT_SCROB_OFFLINE:
-        ui->scrobbler_offline_mode = !ui->scrobbler_offline_mode;
-        if (ipc != NULL) (void)mzt_ipc_scrobblers_set_offline(ipc, ui->scrobbler_offline_mode);
+        (void)mzt_ipc_toggle_scrobbler(ipc, NULL);
         return true;
     case MZT_HHIT_SCROB_LASTFM_API: {
         const mzt_scrobbler_dest *lfm = NULL;

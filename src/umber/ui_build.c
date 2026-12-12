@@ -1383,6 +1383,8 @@ void mzt_ui_emit_history_panel(mzt_ui *ui, const mzt_ipc_state *ipc, const gishu
         bool is_err = false;
         if (ipc != NULL && ipc->scrobbler_removal_pending) {
             msg_txt = "Removing scrobbler...";
+        } else if (ipc != NULL && ipc->scrobbler_toggles_pending) {
+            msg_txt = "Waiting for scrobbler settings...";
         } else if (bf_run && ipc != NULL) {
             msg_txt = ipc->scrobbler_backfill.message[0]
                 ? ipc->scrobbler_backfill.message

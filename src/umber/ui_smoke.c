@@ -3391,9 +3391,134 @@ done:
     return ok;
 }
 
+static uint64_t smoke_switch_request(int peer, mzt_ipc *ipc, bool offline, bool value) {
+    char wire[2048];
+    if (!smoke_peer_drain(peer, ipc, wire, sizeof(wire)) || strchr(wire, '\n') != wire + strlen(wire) - 1) return 0;
+    mzt_json *req = smoke_find_command(wire, offline ? "scrobblers-set-offline" : "scrobbler-set-enabled");
+    const mzt_json *args = mzt_json_get(req, "args");
+    bool exact = mzt_json_len(args) == (offline ? 1U : 2U) &&
+        mzt_json_bool(mzt_json_get(args, offline ? "offline" : "enabled"), !value) == value &&
+        (offline || !strcmp(mzt_json_str(mzt_json_get(args, "id"), ""), scrob_id_a));
+    uint64_t rid = mzt_json_u64(mzt_json_get(req, "request_id"), 0);
+    mzt_json_free(req);
+    return exact ? rid : 0;
+}
+
+static bool smoke_scrobbler_switches(mzt_renderer *rnd, bool modal, bool offline) {
+    const char *refusal = "\"ok\":false,\"error\":\"Switch refused\"";
+    const char *accept = offline ? "\"ok\":true,\"offline\":true" :
+        "\"ok\":true,\"id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"enabled\":false";
+    const char *reverse = offline ? "\"ok\":true,\"offline\":false" :
+        "\"ok\":true,\"id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"enabled\":true";
+    mzt_hist_hit_kind hit = offline ? MZT_HHIT_SCROB_OFFLINE : MZT_HHIT_SCROB_TOGGLE;
+    int row = offline ? -1 : 0;
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(rnd));
+    mzt_ipc *ipc = mzt_ipc_create();
+    const mzt_ipc_state *st = mzt_ipc_get_state(ipc);
+    int peer = -1;
+    bool ok = false;
+    char wire[4096];
+    umber_frame frame;
+    const char *step = "status";
+    if (!ui || !ipc || !smoke_scrobbler_peer(ipc, &peer)) goto done;
+    mzt_ui_set_view(ui, modal ? MZT_VIEW_LIBRARY : MZT_VIEW_HISTORY);
+    if (modal) (void)mzt_ui_execute_menu_action(ui, MZT_ACT_HIST_SCROBBLERS, ipc, NULL);
+    else ui->history_subtab = 1;
+    mzt_ui_sync_history(ui, ipc, mzt_now_ms());
+    (void)smoke_peer_drain(peer, ipc, NULL, 0);
+
+    enum { REFUSE, REVERSE, LATE_SUCCESS, SUCCESS, MISMATCH, NEW_STATUS, DISCONNECT, CLOSED };
+    for (int scenario = REFUSE; scenario <= CLOSED; ++scenario) {
+        if (!smoke_scrobbler_status(peer, ipc, scrob_a, scrob_b) ||
+            !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame)) goto done;
+        step = "click";
+        if (scenario == CLOSED) {
+            close(peer);
+            peer = -1;
+        }
+        if (!smoke_click_history(ui, ipc, hit, row) || !st->scrobblers[0].enabled || st->scrobblers_offline) goto done;
+        if (scenario == CLOSED) {
+            if (!st->scrobbler_notice_is_error || !strstr(st->scrobbler_notice, "Could not send") ||
+                st->scrobbler_toggles_pending) goto done;
+            break;
+        }
+        uint64_t first = smoke_switch_request(peer, ipc, offline, offline);
+        if (!first || st->scrobbler_toggles_pending != 1 ||
+            !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+            !smoke_frame_has_text(&frame, 0, "Waiting for scrobbler settings") || ui->scrobbler_offline_mode) goto done;
+        if (scenario == REFUSE) {
+            step = "refusal";
+            if (!smoke_reply(peer, ipc, first, refusal) || !st->scrobbler_notice_is_error) goto done;
+        } else if (scenario == REVERSE || scenario == LATE_SUCCESS) {
+            step = "two clicks and late first reply";
+            if (offline) (void)mzt_ui_execute_menu_action(ui, MZT_ACT_HIST_OFFLINE, ipc, NULL);
+            else if (!smoke_click_history(ui, ipc, hit, row)) goto done;
+            uint64_t second = smoke_switch_request(peer, ipc, offline, !offline);
+            if (!second || second == first || !smoke_reply(peer, ipc, second, reverse) ||
+                !smoke_reply(peer, ipc, first, scenario == REVERSE ? refusal : accept) ||
+                st->scrobbler_notice_is_error) goto done;
+        } else if (scenario == SUCCESS) {
+            step = "acknowledged switch";
+            if (!smoke_reply(peer, ipc, first, accept) || st->scrobbler_notice_is_error ||
+                st->scrobblers_offline != offline || st->scrobblers[0].enabled != offline ||
+                !st->scrobblers[1].enabled || !mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+                ui->scrobbler_offline_mode != offline) goto done;
+        } else if (scenario == MISMATCH) {
+            step = "wrong acknowledgement";
+            const char *wrong = offline ? reverse :
+                "\"ok\":true,\"id\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\",\"enabled\":false";
+            if (!smoke_reply(peer, ipc, first, wrong) || !st->scrobbler_notice_is_error) goto done;
+        } else if (scenario == NEW_STATUS) {
+            step = "push or reordered full status before late acknowledgement";
+            if (offline) {
+                if (!smoke_peer_send_and_poll(peer, ipc, "{\"type\":\"delta\",\"domain\":\"scrobble\",\"offline\":false}"))
+                    goto done;
+            } else if (!smoke_scrobbler_status(peer, ipc, scrob_b, scrob_a)) goto done;
+            if (!smoke_reply(peer, ipc, first, accept)) goto done;
+        } else if (scenario == DISCONNECT) {
+            step = "disconnect and reconnect";
+            close(peer);
+            peer = -1;
+            (void)mzt_ipc_poll(ipc, 0);
+            if (!st->scrobbler_notice_is_error || st->scrobbler_toggles_pending || st->scrobblers_offline ||
+                !st->scrobblers[0].enabled || !smoke_scrobbler_peer(ipc, &peer)) goto done;
+            mzt_ui_sync_history(ui, ipc, mzt_now_ms());
+            (void)smoke_peer_drain(peer, ipc, NULL, 0);
+            continue;
+        }
+        if (st->scrobbler_toggles_pending || !st->scrobblers[1].enabled ||
+            (scenario != SUCCESS && (!st->scrobblers[0].enabled || st->scrobblers_offline))) goto done;
+        step = "authoritative refresh";
+        if (!smoke_peer_drain(peer, ipc, wire, sizeof(wire))) goto done;
+        uint64_t refresh = smoke_command_id(wire, "scrobblers-status");
+        char status[1024];
+        snprintf(status, sizeof(status), "\"ok\":true,\"offline\":false,\"destinations\":[%s,%s]", scrob_a, scrob_b);
+        if (!smoke_reply(peer, ipc, refresh, status) || !st->scrobblers[0].enabled || st->scrobblers_offline ||
+            (scenario == REFUSE && !st->scrobbler_notice_is_error)) goto done;
+        mzt_ui_sync_history(ui, ipc, mzt_now_ms());
+        (void)smoke_peer_drain(peer, ipc, NULL, 0);
+    }
+    step = "demo switch";
+    mzt_ipc_load_demo_fixture(ipc);
+    if (!mzt_ui_build_frame(ui, 1280, 800, st, rnd, &frame) ||
+        !smoke_click_history(ui, ipc, hit, row) || st->scrobblers_offline != offline ||
+        st->scrobblers[0].enabled != offline || st->scrobbler_toggles_pending) goto done;
+    ok = true;
+done:
+    if (!ok) fprintf(stderr, "scrobbler switch (%s, %s) failed at %s\n",
+                     modal ? "modal" : "view", offline ? "Offline" : "enabled", step);
+    if (peer >= 0) close(peer);
+    mzt_ui_destroy(ui);
+    mzt_ipc_destroy(ipc);
+    return ok;
+}
+
 bool mzt_ui_run_smoke_scrobblers(mzt_renderer *rnd) {
-    return smoke_scrobbler_edits(rnd, false) && smoke_scrobbler_edits(rnd, true) &&
-           smoke_scrobbler_replies(rnd, false) && smoke_scrobbler_replies(rnd, true);
+    for (int modal = 0; modal < 2; ++modal) {
+        if (!smoke_scrobbler_edits(rnd, modal) || !smoke_scrobbler_replies(rnd, modal) ||
+            !smoke_scrobbler_switches(rnd, modal, false) || !smoke_scrobbler_switches(rnd, modal, true)) return false;
+    }
+    return true;
 }
 
 static bool smoke_scrobbler_removal(mzt_renderer *rnd, bool modal) {

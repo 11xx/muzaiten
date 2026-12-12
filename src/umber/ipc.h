@@ -1130,6 +1130,8 @@ typedef struct mzt_ipc_state {
     size_t scrobbler_count;
     size_t scrobbler_cap;
     bool scrobblers_offline;
+    bool scrobblers_offline_known;
+    size_t scrobbler_toggles_pending;
     bool scrobblers_loaded;
     uint64_t scrobblers_revision;
     bool scrobbler_removal_pending;
@@ -1501,6 +1503,8 @@ bool mzt_ipc_fetch_history(mzt_ipc *c, int offset, int limit, const char *filter
 bool mzt_ipc_attach_smoke_socket(mzt_ipc *c, int fd);
 bool mzt_ipc_fetch_history_stats(mzt_ipc *c);
 bool mzt_ipc_fetch_scrobblers(mzt_ipc *c);
+/* A null ID selects global Offline mode. */
+bool mzt_ipc_toggle_scrobbler(mzt_ipc *c, const char *id);
 bool mzt_ipc_scrobblers_set_offline(mzt_ipc *c, bool offline);
 bool mzt_ipc_scrobbler_set_enabled(mzt_ipc *c, const char *id, bool enabled);
 bool mzt_ipc_scrobbler_add(mzt_ipc *c, const char *kind, const char *name,

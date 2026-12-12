@@ -449,6 +449,10 @@ credentials between storage backends.
 
 
 - **Dual History and Scrobblers presentation:** clicking `History` in the NavigationBar opens the tabbed in-window workspace view (`Listening History` and `Scrobblers`), while selecting `History > Listening history...` or `History > Scrobblers > Manage scrobblers...` from the Menu bar opens the same tabbed UI as an in-window Umber modal overlay. Both surfaces share live runtime IPC controls: a sticky multi-select `Destination` filter menu, footer actions (`Scrobble selected`, `Forget track's listening behavior...`, `Retry pending`, `Clear backlog`, `Refresh`), inline-editable Scrobbler Name and URL fields, `Add server...`, `Last.fm API settings...`, offline-mode toggling, credentials and connection testing, pending counts, and listening-history backfill controls.
+- Server switches and **Offline mode** show the last confirmed settings.
+  Clicking again while a change is pending reverses the request. A refused
+  change displays an error. Check the settings after a disconnect before
+  assuming delivery has stopped.
 - While status refreshes, the list shows the last confirmed servers.
   Only a complete status response replaces the list. If a read fails,
   retry it before editing a server.
