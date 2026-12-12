@@ -3,14 +3,15 @@
 
 #include "ipc.h"
 
-/* Only the current request and an in-progress finite refresh live in memory. */
+/* Only the current request and an in-progress refresh live in memory. */
 typedef struct mzt_catalogue_cache {
     char directory[PATH_MAX], profile[65], account[128], key[65];
     uint64_t generation;
     mzt_entity_link detail;
     mzt_ipc_state *staged;
+    struct display_item *saved;
     double now, checked, next_page;
-    bool visible, dirty, accounts_pending, account_ambiguous, refreshing;
+    bool visible, dirty, paged, accounts_pending, account_ambiguous, refreshing;
 } mzt_catalogue_cache;
 
 void mzt_catalogue_reset(mzt_catalogue_cache *cache, mzt_ipc_state *s);
@@ -19,6 +20,7 @@ void mzt_catalogue_discard(mzt_catalogue_cache *cache);
 void mzt_catalogue_begin(mzt_catalogue_cache *cache, mzt_ipc_state *s, const mzt_entity_link *detail);
 bool mzt_catalogue_accounts(mzt_catalogue_cache *cache, mzt_ipc_state *s, const mzt_json *accounts);
 bool mzt_catalogue_accept(mzt_catalogue_cache *cache, mzt_ipc_state *s, const mzt_json *msg, bool append);
+bool mzt_catalogue_refresh(mzt_catalogue_cache *cache, mzt_ipc *ipc, mzt_ipc_state *s);
 void mzt_catalogue_publish(mzt_catalogue_cache *cache, mzt_ipc_state *s);
 void mzt_catalogue_tick(mzt_catalogue_cache *cache, mzt_ipc *ipc, mzt_ipc_state *s,
                         const mzt_paths *paths, double now, bool visible);

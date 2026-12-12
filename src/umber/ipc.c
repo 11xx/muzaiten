@@ -76,6 +76,7 @@ typedef enum req_kind {
     REQ_EXT_CAT_DETAIL,
     REQ_EXT_CAT_CLOSE,
     REQ_EXT_CAT_ACTION,
+    REQ_EXT_CAT_PLAY,
     REQ_EXT_ACCOUNTS,
     REQ_EXT_ACCOUNT_SWITCH,
     REQ_EXT_MANAGER_MUTATE,
@@ -6363,8 +6364,11 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             return true;
         }
         if (pr.kind == REQ_EXT_CAT_OPEN || pr.kind == REQ_EXT_CAT_BROWSE || pr.kind == REQ_EXT_CAT_DETAIL) {
-            mzt_catalogue_discard(&c->catalogue);
             s->ext_loading = false;
+            if (s->ext_cached) {
+                s->ext_detail_load_failed = true;
+                c->catalogue.dirty = true;
+            }
             copy_str(s->ext_error, sizeof(s->ext_error), err);
             bool route_closed = mzt_json_bool(mzt_json_get(msg, "route_closed"), false);
             bool fatal_code = (strcmp(code, "capability_denied") == 0 ||
@@ -6386,6 +6390,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             if (route_closed || fatal_code || pr.kind == REQ_EXT_CAT_OPEN ||
                 !strcmp(code, "auth_expired") || !strcmp(code, "needs_sign_in")) {
                 mzt_catalogue_freeze(s);
+                mzt_catalogue_discard(&c->catalogue);
                 s->ext_route_open = false;
                 s->ext_route_id[0] = '\0';
                 s->ext_route_closed_err = true;
@@ -6393,7 +6398,7 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
             s->state_version++;
             return true;
         }
-        if (pr.kind == REQ_EXT_CAT_ACTION) {
+        if (pr.kind == REQ_EXT_CAT_ACTION || pr.kind == REQ_EXT_CAT_PLAY) {
             copy_str(s->ext_error, sizeof(s->ext_error), err);
             mzt_ipc_push_notice(c, "extensions", err, code, true, false, 0);
             s->state_version++;
@@ -6882,7 +6887,8 @@ static bool handle_message(mzt_ipc *c, const mzt_json *msg, const char *raw_line
         s->ext_has_detail_root = false;
         break;
     case REQ_EXT_CAT_ACTION:
-        c->catalogue.dirty = true;
+    case REQ_EXT_CAT_PLAY:
+        if (pr.kind == REQ_EXT_CAT_ACTION) c->catalogue.dirty = true;
         c->queue_refresh_needed = true;
         break;
     case REQ_EXT_ACCOUNTS:
@@ -11286,8 +11292,10 @@ bool mzt_ipc_observed_export(mzt_ipc *c, const char *id, const char *revision, c
 }
 
 bool mzt_ipc_ext_catalogue_more(mzt_ipc *c, int section) {
-    if (!c || c->st.ext_cached || c->st.ext_loading || !c->st.ext_route_open) return false;
+    if (!c || c->st.ext_loading || !c->st.ext_route_open) return false;
     const mzt_ipc_state *s = &c->st;
+    if (s->ext_cached || (c->catalogue.staged && s->ext_cursor_expired))
+        return section < 0 && s->ext_detail_load_failed && mzt_catalogue_refresh(&c->catalogue, c, &c->st);
     const char *cursor = s->ext_next_cursor;
     if (section >= 0) {
         if ((size_t)section >= s->ext_section_count || !s->ext_sections[section].has_more) return false;
@@ -11318,6 +11326,7 @@ bool mzt_ipc_ext_catalogue_close(mzt_ipc *c, bool detail_only) {
 bool mzt_ipc_ext_catalogue_action(mzt_ipc *c, bool detail, uint64_t serial, int action_index,
                                   const char *service, const char *item_type, const char *key) {
     if (c == NULL || c->st.ext_cached || c->st.conn != MZT_CONN_CONNECTED || !c->st.ext_route_open) return false;
+    if (serial && serial != (detail ? c->st.ext_detail_serial : c->st.ext_page_serial)) return false;
     mzt_jbuf jb;
     memset(&jb, 0, sizeof(jb));
     jbuf_append_raw(&jb, "{\"command\":\"extension-catalogue-action\",\"args\":{\"route_id\":");
@@ -11343,11 +11352,21 @@ bool mzt_ipc_ext_catalogue_action(mzt_ipc *c, bool detail, uint64_t serial, int 
     return ok;
 }
 
+static req_kind catalogue_action_kind(const char *action) {
+    return !strcmp(action, "play_now") ? REQ_EXT_CAT_PLAY : REQ_EXT_CAT_ACTION;
+}
+
+static bool catalogue_row_live(const mzt_ipc *c, int row, bool detail) {
+    const mzt_ipc_state *fresh = c->catalogue.staged;
+    return !fresh || (detail == fresh->ext_in_detail && (size_t)row < fresh->ext_item_count);
+}
+
 bool mzt_ipc_ext_catalogue_direct_action(mzt_ipc *c, const char *action, int row_index, bool detail) {
     if (c == NULL || c->st.ext_cached || c->st.conn != MZT_CONN_CONNECTED || !c->st.ext_route_open ||
         action == NULL || action[0] == '\0') {
         return false;
     }
+    if (!catalogue_row_live(c, row_index, detail)) return false;
     char qr[256], qa[64];
     if (mzt_json_quote(c->st.ext_route_id, qr, sizeof(qr)) == 0U) return false;
     if (mzt_json_quote(action, qa, sizeof(qa)) == 0U) return false;
@@ -11362,7 +11381,7 @@ bool mzt_ipc_ext_catalogue_direct_action(mzt_ipc *c, const char *action, int row
                  "{\"route_id\":%s,\"action\":%s,\"rows\":[%d],\"detail\":%s}",
                  qr, qa, row_index, detail ? "true" : "false");
     }
-    return send_simple_action(c, "extension-catalogue-direct-action", args, REQ_EXT_CAT_ACTION);
+    return send_simple_action(c, "extension-catalogue-direct-action", args, catalogue_action_kind(action));
 }
 
 bool mzt_ipc_ext_catalogue_direct_action_item(mzt_ipc *c, const char *action,
@@ -11372,7 +11391,8 @@ bool mzt_ipc_ext_catalogue_direct_action_item(mzt_ipc *c, const char *action,
         return false;
     }
     uint64_t active_serial = detail ? c->st.ext_detail_serial : c->st.ext_page_serial;
-    if (it->row_index >= 0 && (it->item_serial == 0ULL || it->item_serial == active_serial)) {
+    if (it->item_serial && it->item_serial != active_serial) return false;
+    if (it->row_index >= 0) {
         return mzt_ipc_ext_catalogue_direct_action(c, action, it->row_index, detail);
     }
     mzt_jbuf jb;
@@ -11392,13 +11412,8 @@ bool mzt_ipc_ext_catalogue_direct_action_item(mzt_ipc *c, const char *action,
     jbuf_append_quoted(&jb, it->item_type);
     jbuf_append_raw(&jb, ",\"key\":");
     jbuf_append_quoted(&jb, it->key);
-    if (it->row_index >= 0) {
-        char rb[32];
-        snprintf(rb, sizeof(rb), ",\"row\":%d", it->row_index);
-        jbuf_append_raw(&jb, rb);
-    }
     jbuf_append_raw(&jb, "}]}}");
-    bool ok = !jb.failed && send_json_line(c, jb.data, REQ_EXT_CAT_ACTION, 0, 0);
+    bool ok = !jb.failed && send_json_line(c, jb.data, catalogue_action_kind(action), 0, 0);
     jbuf_free(&jb);
     return ok;
 }
@@ -11435,12 +11450,16 @@ bool mzt_ipc_ext_catalogue_direct_action_rows(mzt_ipc *c, const char *action,
         jbuf_append_raw(&jb, mbuf);
     }
     for (size_t i = 0U; i < row_count; ++i) {
+        if (!catalogue_row_live(c, rows[i], detail)) {
+            jbuf_free(&jb);
+            return false;
+        }
         char nbuf[32];
         snprintf(nbuf, sizeof(nbuf), "%s%d", i == 0U ? "" : ",", rows[i]);
         jbuf_append_raw(&jb, nbuf);
     }
     jbuf_append_raw(&jb, "]}}");
-    bool ok = !jb.failed && send_json_line(c, jb.data, REQ_EXT_CAT_ACTION, 0, 0);
+    bool ok = !jb.failed && send_json_line(c, jb.data, catalogue_action_kind(action), 0, 0);
     jbuf_free(&jb);
     return ok;
 }
@@ -11464,7 +11483,7 @@ bool mzt_ipc_ext_catalogue_direct_action_root(mzt_ipc *c, const char *action) {
     } else {
         jbuf_append_raw(&jb, ",\"detail\":true,\"detail_root\":true}}");
     }
-    bool ok = !jb.failed && send_json_line(c, jb.data, REQ_EXT_CAT_ACTION, 0, 0);
+    bool ok = !jb.failed && send_json_line(c, jb.data, catalogue_action_kind(action), 0, 0);
     jbuf_free(&jb);
     return ok;
 }

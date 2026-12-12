@@ -2950,6 +2950,11 @@ void AppCore::setupMprisWiring()
         if (m_appendingContinuation || m_settingDynamicQueue) return;
         const auto &queue = m_player->queue();
         const QString tail = queue.isEmpty() ? QString{} : queue.last().queueOccurrenceId;
+        // A finite cursor belongs to the collection. Queue edits keep the
+        // user's ordering and later pages append after those deliberate rows.
+        if (!queue.isEmpty() && m_dynamicQueueContinuation
+            && m_dynamicQueueContinuation->kind == QLatin1String("finite"))
+            m_dynamicQueueContinuation->tail = tail;
         if ((m_dynamicQueueContinuation && m_dynamicQueueContinuation->tail != tail)
             || (m_serviceRadio && m_serviceRadio->tail != tail) || queue.isEmpty()) {
             clearDynamicQueueContinuation();
@@ -6559,7 +6564,8 @@ void AppCore::submitCatalogueAction(ExtensionCatalogue::ActionSelection selectio
                 const QString nextWire = result.value(QStringLiteral("next")).toString();
                 if (*placement == QueuePlacement::Replace && !nextWire.isEmpty() && !subjectRef.key.isEmpty()) {
                     const auto seeded = m_extensions->seedDetailContinuationCursor(
-                        m_dynamicQueueOwner, actionSession, subjectRef, subjectKind, 50, nextWire);
+                        m_dynamicQueueOwner, actionSession, subjectRef, subjectKind, 50, nextWire,
+                        isStartRadio ? QJsonObject{} : result);
                     if (!seeded.isNull()) {
                         DynamicQueueContinuation c;
                         c.extensionId = extId;
@@ -6765,7 +6771,8 @@ void AppCore::submitDirectCatalogueAction(ExtensionCatalogue::DirectActionSelect
             const QString nextWire = result.value(QStringLiteral("next")).toString();
             if (*placement == QueuePlacement::Replace && !nextWire.isEmpty() && !subjectRef.key.isEmpty()) {
                 const auto seeded = m_extensions->seedDetailContinuationCursor(
-                    m_dynamicQueueOwner, session, subjectRef, subjectKind, 50, nextWire);
+                    m_dynamicQueueOwner, session, subjectRef, subjectKind, 50, nextWire,
+                    isStartRadio ? QJsonObject{} : result);
                 if (!seeded.isNull()) {
                     DynamicQueueContinuation c;
                     c.extensionId = extId;
@@ -8541,13 +8548,14 @@ void AppCore::maybeTopUpDynamicQueue(int currentIndex)
     if (m_shutdownStarted || m_settingDynamicQueue || m_appendingContinuation || !m_player
         || m_player->radioActive() || dynamicQueueLoading() || currentIndex < 0
         || !m_playback || m_playback->state() != PlaybackBackend::State::Playing
-        || m_player->repeatMode() != RepeatMode::Off
+        || m_player->repeatMode() == RepeatMode::One
         || m_player->stopAfterStatus().mode != PlayerCore::StopAfterMode::None) return;
     if (m_dynamicQueueContinuation && (m_dynamicQueueContinuation->retryManually
         || m_dynamicQueueContinuation->kind == QLatin1String("unknown"))) return;
     if (m_serviceRadio && m_serviceRadio->retryManually) return;
     const bool finite = queueContinuationKind() == QLatin1String("finite");
-    if (!finite && (!queueAutoplay() || m_player->shuffleHasPendingRows())) return;
+    if (!finite && (m_player->repeatMode() != RepeatMode::Off || !queueAutoplay()
+        || m_player->shuffleHasPendingRows())) return;
     const int index = m_player->continuationSeedIndex();
     if (index >= 0 && index - currentIndex <= 2) requestQueueContinuation(true);
 }
@@ -8582,13 +8590,16 @@ bool AppCore::acceptQueueRequest(quint64 request) const
 {
     if (m_shutdownStarted || !m_player || !m_queueRequest || m_queueRequest->id != request
         || m_queueRequest->revision != m_player->queueRevision() || m_player->radioActive()) return false;
-    if (m_queueRequest->intent != m_playbackIntent && (m_player->repeatMode() != RepeatMode::Off
+    const bool finite = queueContinuationKind() == QLatin1String("finite");
+    const bool blockedByRepeat = finite ? m_player->repeatMode() == RepeatMode::One
+                                        : m_player->repeatMode() != RepeatMode::Off;
+    if (m_queueRequest->intent != m_playbackIntent && (blockedByRepeat
         || m_player->stopAfterStatus().mode != PlayerCore::StopAfterMode::None)) return false;
     if (m_queueRequest->automatic && (m_queueRequest->intent != m_playbackIntent
         || !m_playback || m_playback->state() != PlaybackBackend::State::Playing
-        || m_player->repeatMode() != RepeatMode::Off
+        || blockedByRepeat
         || m_player->stopAfterStatus().mode != PlayerCore::StopAfterMode::None
-        || (queueContinuationKind() != QLatin1String("finite") && !queueAutoplay()))) return false;
+        || (!finite && !queueAutoplay()))) return false;
     const int index = m_player->continuationSeedIndex();
     return index >= 0 && m_player->queue().at(index).queueOccurrenceId == m_queueRequest->tail
         && m_player->queue().at(index).path == m_queueRequest->path;
@@ -8884,9 +8895,11 @@ void AppCore::requestCataloguePage(quint64 request)
         }
     };
     if (cont.bufferedPage) {
-        const int index = m_player->continuationSeedIndex();
-        if (index < 0 || m_extensions->readyTrackSession(m_player->queue().at(index), QStringLiteral("catalogue"))
-                != cont.bufferedPage->session) return finishQueueRequest(request);
+        // An intervening local append can put a different source at the tail.
+        if (!std::ranges::any_of(m_player->queue(), [&](const Track &track) {
+            return track.hasServiceSource() && track.extensionConnectionId == cont.connection.id
+                && m_extensions->readyTrackSession(track, QStringLiteral("catalogue")) == cont.bufferedPage->session;
+        })) return finishQueueRequest(request);
         deliver({0, 0, Async::Status::Ok, cont.bufferedPage, {}});
     } else {
         m_extensions->requestCatalogue(m_dynamicQueueOwner, cont.extensionId, cont.connection,

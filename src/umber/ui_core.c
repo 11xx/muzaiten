@@ -4392,7 +4392,13 @@ static void ext_page_pause(mzt_ui *ui) {
 
 void mzt_ext_page_input(mzt_ui *ui, mzt_ipc *ipc, int section, double delta, bool manual) {
     const mzt_ipc_state *st = ipc ? mzt_ipc_get_state(ipc) : NULL;
-    if (!st || !st->ext_route_open || st->ext_cached || ui->view != MZT_VIEW_EXTENSIONS ||
+    if (st && st->ext_cached) {
+        if (manual && section < 0 && st->ext_route_open && st->ext_detail_load_failed && !st->ext_loading
+            && ui->view == MZT_VIEW_EXTENSIONS && !ui->ext_visit_pending && !mzt_has_any_overlay(ui))
+            (void)mzt_ipc_ext_catalogue_more(ipc, -1);
+        return;
+    }
+    if (!st || !st->ext_route_open || ui->view != MZT_VIEW_EXTENSIONS ||
         ui->ext_visit_pending || ui->ext_visit_restoring || ui->ext_scroll_restore ||
         ui->ext_paging.content_id != st->ext_content_id || mzt_has_any_overlay(ui) ||
         (!manual && delta == 0.0)) return;

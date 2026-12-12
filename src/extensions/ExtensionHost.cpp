@@ -354,6 +354,8 @@ public:
         ExtensionCatalogue::Query query;
         ExtensionCatalogue::Reply done;
         std::optional<Async::Result<QJsonObject>> wireReply;
+        std::optional<ExtensionCatalogue::Wire::QueueReplay> replay = {};
+        QDeadlineTimer replayDeadline = {};
     };
     struct CatalogueNavigation {
         ExtensionCatalogue::Session session;
@@ -2977,6 +2979,21 @@ public:
             }
         }
     }
+    void sendCatalogue(Entry &entry, CatalogueNavigation &navigation, QJsonObject params)
+    {
+        auto &pending = *navigation.pending;
+        pending.wireReply.reset();
+        entry.idleSince = now();
+        // The process assigns a distinct wire id per page. Cancellation addresses
+        // the single outstanding page by the original caller's request id.
+        entry.process->request(pending.id, navigation.method, std::move(params), ExtensionCatalogue::Wire::deadlineMs,
+            [this, key = navigation.owner.data(), generation = navigation.generation, requestId = pending.id](auto reply) {
+                auto it = catalogue.find(key);
+                if (it == catalogue.end() || it->generation != generation || !it->pending || it->pending->id != requestId) return;
+                it->pending->wireReply.emplace(std::move(reply));
+                QTimer::singleShot(0, q, [this, key, generation, requestId] { deliverCatalogue(key, generation, requestId); });
+            });
+    }
     void deliverCatalogue(QObject *owner, quint64 generation, Async::RequestId request)
     {
         using namespace ExtensionCatalogue;
@@ -2998,6 +3015,14 @@ public:
             if (sameLiveSession && (wireCode == u"needs_sign_in"_s || wireCode == u"auth_expired"_s)) {
                 reason = wireCode;
             } else if (reason.isEmpty()) {
+                if (wireCode == u"stale_cursor"_s && !pending.replay && it->pagination.canRestart()) {
+                    pending.replay.emplace();
+                    pending.replayDeadline = QDeadlineTimer(60000);
+                    auto params = it->params;
+                    params.insert(u"refresh"_s, true);
+                    it->pending.emplace(std::move(pending));
+                    return sendCatalogue(*entry, *it, std::move(params));
+                }
                 reason = wireCode;
                 if (reason == u"unknown_item"_s && !std::holds_alternative<Detail>(pending.query))
                     reason = u"invalid_catalogue_reply"_s;
@@ -3007,7 +3032,21 @@ public:
         if (reason.isEmpty()) {
             decoded = Wire::decode(*pending.wireReply->value, pending.query);
             if (!decoded) reason = u"invalid_catalogue_reply"_s;
-            else if (!(reason = it->pagination.accept(*decoded)).isEmpty()) decoded.reset();
+            else if (pending.replay) {
+                using Step = Wire::QueueReplay::Step;
+                const auto step = pending.replay->advance(it->pagination, *decoded);
+                if (step == Step::Reject || pending.replayDeadline.hasExpired() || decoded->next == it->wireCursor) {
+                    reason = u"stale_cursor"_s;
+                    decoded.reset();
+                } else if (step == Step::More) {
+                    auto params = it->params;
+                    params.insert(u"cursor"_s, decoded->next);
+                    it->pending.emplace(std::move(pending));
+                    return sendCatalogue(*entry, *it, std::move(params));
+                } else {
+                    it->pagination = std::move(pending.replay->fresh);
+                }
+            } else if (!(reason = it->pagination.accept(*decoded)).isEmpty()) decoded.reset();
         }
         if (decoded) {
             const auto routing = q->serviceRouting();
@@ -3169,14 +3208,7 @@ public:
             wire->params.insert(u"cursor"_s, current->wireCursor);
         }
         current->pending.emplace(CataloguePending{requestId, std::move(query), std::move(done), {}});
-        entry->idleSince = now();
-        entry->process->request(requestId, std::move(wire->method), std::move(wire->params), Wire::deadlineMs,
-            [this, key = &owner, generation = current->generation, requestId](auto reply) {
-                auto it = catalogue.find(key);
-                if (it == catalogue.end() || it->generation != generation || !it->pending || it->pending->id != requestId) return;
-                it->pending->wireReply.emplace(std::move(reply));
-                QTimer::singleShot(0, q, [this, key, generation, requestId] { deliverCatalogue(key, generation, requestId); });
-            });
+        sendCatalogue(*entry, *current, std::move(wire->params));
         return requestId;
     }
     void closeCatalogueRoute(const QUuid &key)
@@ -6937,7 +6969,15 @@ ExtensionCatalogue::Cursor ExtensionHost::forkCatalogueCursor(QObject &newOwner,
     const auto method = src->method;
     const auto params = src->params;
     const auto wireCursor = src->wireCursor;
-    const auto pagination = src->pagination;
+    auto pagination = src->pagination;
+    const auto &checked = detail ? route->detail : route->page;
+    if (checked && checked->session == session) {
+        if (detail && checked->detailNext == cursor) pagination.forkQueue(checked->detailItems);
+        else if (!detail) {
+            const auto &page = std::get<Page>(checked->content);
+            if (page.next == cursor) pagination.forkQueue(page.items);
+        }
+    }
     const auto detailKind = src->detailKind;
     d->abandonCatalogue(&newOwner, u"stale_navigation"_s);
     if (d->catalogue.size() >= Wire::maxNavigations) return {};
@@ -6953,7 +6993,8 @@ ExtensionCatalogue::Cursor ExtensionHost::seedDetailContinuationCursor(QObject &
                                                                        const ExtensionCatalogue::Session &session,
                                                                        const ExtensionCatalogue::Reference &detailRef,
                                                                        ExtensionCatalogue::SubjectKind detailKind,
-                                                                       int limit, const QString &wireCursor)
+                                                                       int limit, const QString &wireCursor,
+                                                                       const QJsonObject &outcome)
 {
     using namespace ExtensionCatalogue;
     Q_ASSERT(newOwner.thread() == thread());
@@ -6968,6 +7009,11 @@ ExtensionCatalogue::Cursor ExtensionHost::seedDetailContinuationCursor(QObject &
     });
     Wire::Pagination pagination;
     pagination.cursors.insert(wireCursor);
+    if (outcome.value(u"collection_kind"_s) == u"finite"_s && !outcome.value(u"is_dynamic"_s).toBool()
+        && outcome.value(u"next"_s) == wireCursor) {
+        if (const auto playable = serviceRouting()->playableServiceItem(session.extension))
+            pagination.seedQueue(outcome.value(u"items"_s).toArray(), *playable);
+    }
     d->catalogue.insert(&newOwner, {session, ++d->nextNavigation, &newOwner, destroyed,
                                     std::move(wire->method), std::move(wire->params), seeded, wireCursor, {}, {},
                                     std::move(pagination), detailKind});

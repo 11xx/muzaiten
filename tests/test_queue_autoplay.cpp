@@ -312,6 +312,35 @@ for line in sys.stdin:
         QCOMPARE(player->queue()[1].path, player->queue()[2].path);
         QVERIFY(player->queue()[1].queueOccurrenceId != player->queue()[2].queueOccurrenceId);
         QVERIFY(!core.m_queueSession->generatedOccurrenceIds().contains(player->queue()[2].queueOccurrenceId));
+
+        // A finite cursor follows the collection through deliberate Queue edits.
+        player->resetQueue({library[0], remote}, 0);
+        player->playAt(0);
+        player->setRepeatMode(RepeatMode::One);
+        cont.tail = player->queue().last().queueOccurrenceId;
+        cont.nextCursor = host->seedDetailContinuationCursor(core.m_dynamicQueueOwner, session, *cont.detailRef,
+                                                             cont.detailKind, cont.limit, u"more"_s);
+        QVERIFY(!cont.nextCursor.isNull());
+        core.m_dynamicQueueContinuation = cont;
+        player->appendTracks({library[1]});
+        QVERIFY(core.dynamicQueueHasMore());
+        player->moveRows({2}, 1);
+        QVERIFY(core.dynamicQueueHasMore());
+        player->removeRows({1});
+        player->appendTracks({library[2]});
+        QVERIFY(core.dynamicQueueHasMore());
+        core.maybeTopUpDynamicQueue(0);
+        QVERIFY(!core.dynamicQueueLoading());
+        player->setRepeatMode(RepeatMode::All);
+        QTRY_COMPARE(player->queue().size(), 5);
+        QCOMPARE(player->queue()[2].path, library[2].path);
+        QCOMPARE(player->queue()[3].title, u"Member"_s);
+        QCOMPARE(player->queue()[4].title, u"Member"_s);
+        QVERIFY(!core.dynamicQueueHasMore());
+        QVERIFY(!core.queueAutoplay());
+        core.m_dynamicQueueContinuation = cont;
+        player->resetQueue({library[3]}, 0);
+        QVERIFY(!core.dynamicQueueHasMore());
     }
 };
 

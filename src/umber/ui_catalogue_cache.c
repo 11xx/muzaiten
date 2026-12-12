@@ -12,7 +12,7 @@
 /* Direct mapped, private and disposable. A collision evicts a view. Every hit
  * requires the full digest, including profile and account scope. */
 enum { SLOTS = 64, ROWS = 4096, SHELVES = 256, REFERENCES = ROWS * 2 };
-typedef struct {
+typedef struct display_item {
     char identity[65], kind[32], title[192], artist[192], album[192], released[32];
     double seconds;
     int32_t track, rating;
@@ -234,6 +234,8 @@ static void free_view(mzt_ipc_state *s) {
 }
 
 void mzt_catalogue_discard(mzt_catalogue_cache *cache) {
+    free(cache->saved);
+    cache->saved = NULL;
     if (cache->staged) {
         free_view(cache->staged);
         free(cache->staged);
@@ -296,7 +298,7 @@ static void clear_view(mzt_ipc_state *s) {
  * the file. Strip capabilities before replacing the live request serial. */
 void mzt_catalogue_freeze(mzt_ipc_state *s) {
     if (s->ext_cached || (!s->ext_item_count && !s->ext_has_detail_root)) return;
-    s->ext_cached_complete = complete(s);
+    s->ext_cached_complete = s->ext_cached_complete || complete(s);
     for (size_t i = 0; i <= s->ext_item_count; ++i) {
         mzt_ext_item *it = i == s->ext_item_count ? &s->ext_detail_root : &s->ext_items[i];
         display_item d = {0};
@@ -309,7 +311,7 @@ void mzt_catalogue_freeze(mzt_ipc_state *s) {
     }
     s->ext_action_count = 0;
     s->ext_page_serial = s->ext_detail_serial = 0;
-    s->ext_session_route[0] = s->ext_next_cursor[0] = 0;
+    s->ext_session_route[0] = s->ext_observed_revision[0] = s->ext_next_cursor[0] = 0;
     s->ext_page_session = (mzt_extension_session){0};
     s->ext_has_more = false;
     s->ext_detail_load_failed = false;
@@ -319,7 +321,7 @@ void mzt_catalogue_freeze(mzt_ipc_state *s) {
 void mzt_catalogue_reset(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
     mzt_catalogue_discard(cache);
     cache->key[0] = cache->account[0] = 0;
-    cache->account_ambiguous = cache->accounts_pending = cache->dirty = false;
+    cache->account_ambiguous = cache->accounts_pending = cache->dirty = cache->paged = false;
     cache->generation = 0;
     cache->detail = (mzt_entity_link){0};
     s->ext_connection_id[0] = 0;
@@ -338,15 +340,22 @@ static void load(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
     fclose(file);
 }
 
+static void restore_display(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
+    mzt_catalogue_freeze(s);
+    if (!cache->saved) return;
+    for (size_t i = 0; i < s->ext_item_count; ++i)
+        (void)inflate_item(&s->ext_items[i], &cache->saved[i]);
+    (void)inflate_item(&s->ext_detail_root, &cache->saved[s->ext_item_count]);
+}
+
 void mzt_catalogue_begin(mzt_catalogue_cache *cache, mzt_ipc_state *s, const mzt_entity_link *detail) {
+    if (cache->refreshing) restore_display(cache, s);
     mzt_catalogue_discard(cache);
     cache->detail = detail ? *detail : (mzt_entity_link){0};
     cache->checked = cache->now;
-    cache->dirty = false;
-    if (cache->refreshing) {
-        mzt_catalogue_freeze(s);
-        return;
-    }
+    cache->dirty = cache->paged = false;
+    s->ext_detail_load_failed = false;
+    if (cache->refreshing) return;
     clear_view(s);
     if (identify(cache, s)) load(cache, s);
 }
@@ -368,7 +377,7 @@ bool mzt_catalogue_accounts(mzt_catalogue_cache *cache, mzt_ipc_state *s, const 
     if (!active && mzt_json_len(accounts)) cache->account_ambiguous = true;
     if (cache->account_ambiguous) {
         cache->key[0] = 0;
-        if (s->ext_cached) {
+        if (s->ext_cached || cache->staged) {
             mzt_catalogue_discard(cache);
             clear_view(s);
         }
@@ -384,11 +393,21 @@ bool mzt_catalogue_accounts(mzt_catalogue_cache *cache, mzt_ipc_state *s, const 
         cache->key[0] = 0;
         return true;
     }
-    if (identify(cache, s) && pending) {
+    if (identify(cache, s) && pending && !cache->staged) {
         if (s->ext_loading) load(cache, s);
         else if (s->ext_session_route[0] && !strcmp(s->ext_session_route, s->ext_route_id)) save(cache, s);
     }
     return false;
+}
+
+/* A successful wire reply can advance the runtime serial even when the
+ * local decoder rejects the page. Only a new first page can recover it. */
+static void restart_required(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
+    restore_display(cache, s);
+    mzt_catalogue_discard(cache);
+    s->ext_loading = false;
+    s->ext_detail_load_failed = true;
+    cache->dirty = true;
 }
 
 bool mzt_catalogue_accept(mzt_catalogue_cache *cache, mzt_ipc_state *s, const mzt_json *msg, bool append) {
@@ -424,8 +443,7 @@ bool mzt_catalogue_accept(mzt_catalogue_cache *cache, mzt_ipc_state *s, const mz
                    (strcmp(mzt_json_str(mzt_json_get(root, "key"), ""), d->key) ||
                     strcmp(mzt_json_str(mzt_json_get(root, "service"), ""), d->service) ||
                     strcmp(mzt_json_str(mzt_json_get(root, "item"), ""), d->item))))) {
-        mzt_catalogue_discard(cache);
-        s->ext_loading = false;
+        restart_required(cache, s);
         snprintf(s->ext_error, sizeof(s->ext_error), "Catalogue result does not match this view.");
         return false;
     }
@@ -434,11 +452,50 @@ bool mzt_catalogue_accept(mzt_catalogue_cache *cache, mzt_ipc_state *s, const mz
         snprintf(s->ext_connection_id, sizeof(s->ext_connection_id), "%s", connection);
         identify(cache, s);
     } else cache->key[0] = 0;
+    if (append) cache->paged = true;
     if (!s->ext_cached) return true;
     if (!append && !cache->staged) cache->staged = calloc(1, sizeof(*cache->staged));
     if (cache->staged) return true;
-    s->ext_loading = false;
+    restart_required(cache, s);
     return false;
+}
+
+/* The runtime authorizes the accumulated prefix at the newest serial.
+ * Keep the remaining display rows inert and the full layout intact until
+ * the staged result can replace it. Only the staged result may be saved. */
+static void show_prefix(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
+    const mzt_ipc_state *fresh = cache->staged;
+    if (!cache->saved) {
+        cache->saved = calloc(s->ext_item_count + 1, sizeof(*cache->saved));
+        if (!cache->saved) {
+            restart_required(cache, s);
+            return;
+        }
+        for (size_t i = 0; i < s->ext_item_count; ++i) project_item(&cache->saved[i], &s->ext_items[i]);
+        project_item(&cache->saved[s->ext_item_count], &s->ext_detail_root);
+    }
+    size_t count = fresh->ext_item_count;
+    if (count) memcpy(s->ext_items, fresh->ext_items, count * sizeof(*s->ext_items));
+    if (fresh->ext_action_count > s->ext_action_cap) {
+        mzt_ext_comp_action *actions = realloc(s->ext_actions, fresh->ext_action_count * sizeof(*actions));
+        if (actions) {
+            s->ext_actions = actions;
+            s->ext_action_cap = fresh->ext_action_count;
+        }
+    }
+    s->ext_action_count = fresh->ext_action_count <= s->ext_action_cap ? fresh->ext_action_count : 0;
+    if (s->ext_action_count)
+        memcpy(s->ext_actions, fresh->ext_actions, s->ext_action_count * sizeof(*s->ext_actions));
+    s->ext_detail_root = fresh->ext_detail_root;
+    s->ext_has_detail_root = fresh->ext_has_detail_root;
+    s->ext_detail_serial = fresh->ext_detail_serial;
+    s->ext_page_serial = fresh->ext_page_serial;
+    s->ext_page_session = fresh->ext_page_session;
+    memcpy(s->ext_session_route, fresh->ext_session_route, sizeof(s->ext_session_route));
+    memcpy(s->ext_next_cursor, fresh->ext_next_cursor, sizeof(s->ext_next_cursor));
+    s->ext_has_more = true;
+    s->ext_detail_load_failed = false;
+    s->ext_cached = false;
 }
 
 void mzt_catalogue_publish(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
@@ -447,24 +504,23 @@ void mzt_catalogue_publish(mzt_catalogue_cache *cache, mzt_ipc_state *s) {
         mzt_ipc_state *fresh = cache->staged;
         s->ext_loading = false;
         if (fresh->ext_error[0] || fresh->ext_detail_load_failed) {
-            mzt_catalogue_discard(cache);
+            restart_required(cache, s);
             return;
         }
         bool shorter = fresh->ext_item_count < s->ext_item_count;
         bool partial = !complete(fresh) || (shorter && !fresh->ext_total_count);
-        if (partial && (s->ext_cached_complete || shorter)) {
-            if (fresh->ext_has_more && fresh->ext_item_count < ROWS &&
-                !strcmp(fresh->ext_collection_kind, "finite")) {
-                cache->next_page = cache->now + 1500.0;
-                return;
-            }
-            if (s->ext_cached_complete || (!fresh->ext_has_more && shorter)) {
-                mzt_catalogue_discard(cache);
-                return;
-            }
+        if (shorter && fresh->ext_has_more && !fresh->ext_detail_dynamic) {
+            show_prefix(cache, s);
+            cache->next_page = cache->now + 1500.0;
+            return;
+        }
+        if (partial && !fresh->ext_has_more && (s->ext_cached_complete || shorter)) {
+            restart_required(cache, s);
+            return;
         }
         replace(s, fresh);
         cache->staged = NULL;
+        mzt_catalogue_discard(cache);
     }
     save(cache, s);
 }
@@ -475,6 +531,13 @@ static bool request(mzt_ipc *ipc, const mzt_ipc_state *s, const mzt_entity_link 
     if (s->ext_search_active_query[0])
         return mzt_ipc_ext_catalogue_search(ipc, s->ext_search_active_query, cursor);
     return mzt_ipc_ext_catalogue_browse(ipc, s->ext_destination, cursor);
+}
+
+bool mzt_catalogue_refresh(mzt_catalogue_cache *cache, mzt_ipc *ipc, mzt_ipc_state *s) {
+    cache->refreshing = true;
+    bool ok = request(ipc, s, &cache->detail, NULL);
+    cache->refreshing = false;
+    return ok;
 }
 
 void mzt_catalogue_tick(mzt_catalogue_cache *cache, mzt_ipc *ipc, mzt_ipc_state *s,
@@ -489,20 +552,22 @@ void mzt_catalogue_tick(mzt_catalogue_cache *cache, mzt_ipc *ipc, mzt_ipc_state 
     cache->visible = visible;
     if (!visible || s->conn != MZT_CONN_CONNECTED || !s->ext_route_open || s->ext_loading ||
         s->ext_track_link_pending || !cache->key[0]) return;
+    if (cache->staged && strcmp(cache->staged->ext_collection_kind, "finite")) return;
     if (cache->staged && now - cache->checked >= 30000.0) {
-        mzt_catalogue_discard(cache);
-        cache->dirty = true;
+        restart_required(cache, s);
     }
     if (cache->staged) {
-        if (now >= cache->next_page && !request(ipc, s, &cache->detail, cache->staged->ext_next_cursor))
-            mzt_catalogue_discard(cache);
+        if (!s->ext_detail_load_failed && now >= cache->next_page &&
+            !request(ipc, s, &cache->detail, cache->staged->ext_next_cursor))
+            s->ext_detail_load_failed = true;
         return;
     }
+    /* A quiet first page supersedes every live cursor. Unknown listings
+     * cannot be walked back to the user's depth without chasing feeds. */
+    if (cache->paged && strcmp(s->ext_collection_kind, "finite") && !s->ext_cached) return;
     if (returning && now - cache->checked >= 30000.0) cache->dirty = true;
     if (s->ext_detail_dynamic || s->ext_item_count > ROWS ||
         now - cache->checked < (cache->dirty ? 5000.0 : 180000.0)) return;
     cache->checked = now;
-    cache->refreshing = true;
-    if (!request(ipc, s, &cache->detail, NULL)) cache->dirty = true;
-    cache->refreshing = false;
+    if (!mzt_catalogue_refresh(cache, ipc, s)) cache->dirty = true;
 }

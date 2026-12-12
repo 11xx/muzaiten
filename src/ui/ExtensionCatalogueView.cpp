@@ -2451,6 +2451,7 @@ void ExtensionCatalogueView::accept(Update update)
     touchInteraction();
     if (auto *page = std::get_if<Page>(&result.content)) {
         m_pageCovers.serial = update.serial;
+        m_pageCollectionKind = result.collectionKind;
         if (!wasAppending) m_pageResolvedCovers.clear();
         displayPage(std::move(*page), result.presentation, wasAppending);
         if (m_pendingDetailOpen) {
@@ -2472,6 +2473,7 @@ void ExtensionCatalogueView::accept(Update update)
         const bool appendChunk = m_detailLoadingMore && m_detailRoot.has_value();
         m_detailLoadingMore = false;
         m_detailLoadFailed = false;
+        m_detailCollectionKind = result.collectionKind;
         displayDetail(update.serial, std::get<Item>(result.content), result.presentation,
                       result.detailItems, result.detailNext, result.detailTotalCount,
                       result.detailDynamic, appendChunk);
@@ -4016,6 +4018,7 @@ void ExtensionCatalogueView::triggerDetailTrackPlay(int row, std::optional<Selec
         sel.continuationDetailKind = m_detailRoot->kind;
         sel.continuationNext = m_detailNext;
         sel.continuationLimit = 50;
+        sel.collectionKind = m_detailCollectionKind;
         sel.continuationDynamic = m_detailDynamic;
     }
     emit directActionRequested(std::move(sel), itemTitle(m_detailItems.at(row)));
@@ -4064,6 +4067,7 @@ void ExtensionCatalogueView::triggerLikedTrackPlay(int sourceIndex, std::optiona
         sel.continuationDestination = m_destination;
         sel.continuationNext = m_next;
         sel.continuationLimit = 25;
+        sel.collectionKind = m_pageCollectionKind;
         sel.continuationDynamic = false;
     }
     emit directActionRequested(std::move(sel), itemTitle(m_items.at(sourceIndex)));

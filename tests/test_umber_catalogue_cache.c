@@ -1,4 +1,6 @@
 #include "ipc.h"
+#include "ui_access.h"
+#include "ui_access_actions.h"
 #include "ui_catalogue_cache.h"
 #include "ui_internal.h"
 
@@ -11,8 +13,9 @@
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "catalogue cache line %d: %s\n", __LINE__, #expr); abort(); } } while (0)
 
-#define SESSION "\"route_id\":\"route\",\"session\":{\"extension_id\":\"fixture\",\"connection_id\":\"one\"," \
-                "\"connection_generation\":1,\"process_generation\":42},\"collection_kind\":\"finite\","
+#define BINDING "\"route_id\":\"route\",\"session\":{\"extension_id\":\"fixture\",\"connection_id\":\"one\"," \
+                "\"connection_generation\":1,\"process_generation\":42},"
+#define SESSION BINDING "\"collection_kind\":\"finite\","
 #define FIRST "{\"title\":\"First\",\"playable\":true,\"source\":{\"service\":\"svc\",\"item\":\"track\",\"key\":\"opaque-secret\"}," \
               "\"artwork\":{\"handle\":\"art-secret\",\"ref\":\"art-secret\"},\"occurrence_key\":\"occ-secret\"}"
 #define ROOT "\"item\":{\"title\":\"Record\",\"kind\":\"playlist\",\"source\":{\"service\":\"svc\",\"item\":\"playlist\",\"key\":\"list\"}},"
@@ -135,6 +138,147 @@ static void anchor(void) {
     free(ui);
 }
 
+static void partial_feed(bool search) {
+    start("one", search ? "search-paged" : "home-paged");
+    if (search) {
+        reply(command("catalogue-browse", NULL), FULL);
+        CHECK(mzt_ipc_ext_catalogue_search(client, "query", NULL));
+    }
+    const char *cmd = search ? "catalogue-search" : "catalogue-browse";
+    reply(command(cmd, NULL), BINDING "\"serial\":4,\"collection_kind\":\"unknown\","
+          "\"next_cursor\":\"second\",\"items\":[" FIRST "]");
+    CHECK(mzt_ipc_ext_catalogue_more(client, -1));
+    reply(command(cmd, "second"), BINDING "\"serial\":5,\"collection_kind\":\"unknown\","
+          "\"next_cursor\":\"third\",\"items\":[{\"title\":\"Anchor\"}]");
+    mzt_ipc_catalogue_tick(client, &paths, 180001, true);
+    mzt_ipc_catalogue_tick(client, &paths, 190000, false);
+    mzt_ipc_catalogue_tick(client, &paths, 230000, true);
+    quiet();
+    CHECK(!state->ext_cached && state->ext_item_count == 2 && !strcmp(state->ext_items[1].title, "Anchor"));
+    CHECK(state->ext_page_serial == 5 && mzt_ipc_ext_catalogue_more(client, -1));
+    reply(command(cmd, "third"), BINDING "\"serial\":6,\"items\":[{}]");
+    CHECK(state->ext_item_count == 3);
+    stop();
+}
+
+static void reject_page(const char *part, const char *code) {
+    unsigned long long id = command("catalogue-detail", part);
+    CHECK(dprintf(peer, "{\"request_id\":%llu,\"ok\":false,\"error\":\"offline\",\"code\":\"%s\"}\n", id, code) > 0);
+    CHECK(mzt_ipc_poll(client, 0) && !state->ext_loading && state->ext_detail_load_failed);
+}
+
+static void finite_page(unsigned serial, unsigned count, const char *next) {
+    char page[65536];
+    int n = snprintf(page, sizeof(page), ROOT SESSION "\"serial\":%u,\"total_count\":700,"
+                     "\"next_cursor\":\"%s\",\"items\":[", serial, next);
+    CHECK(n > 0 && (size_t)n < sizeof(page));
+    for (unsigned i = 0; i < count; ++i) {
+        int written = snprintf(page + n, sizeof(page) - (size_t)n, "%s{\"title\":\"Track %u-%u\",\"playable\":true}",
+                               i ? "," : "", serial, i);
+        CHECK(written > 0 && (size_t)(n + written) + 2 < sizeof(page));
+        n += written;
+    }
+    strcpy(page + n, "]");
+    reply(command("catalogue-detail", NULL), page);
+}
+
+static void long_playlist(void) {
+    start("one", "long");
+    reply(command("catalogue-browse", NULL), FULL);
+    CHECK(mzt_ipc_ext_catalogue_detail(client, "svc", "playlist", "list", "playlist"));
+    finite_page(10, 700, "");
+    mzt_ext_item previous = state->ext_items[1];
+    int rows[] = {0, 1};
+    CHECK(mzt_ipc_ext_catalogue_direct_action_rows(client, "play_now", rows, 2, true, 1, true));
+    reply(command("catalogue-direct-action", "\"serial\":10"), "\"accepted\":true");
+    mzt_ipc_catalogue_tick(client, &paths, 5001, true);
+    quiet();
+    CHECK(!state->ext_cached && state->ext_detail_serial == 10);
+    mzt_ipc_catalogue_tick(client, &paths, 180001, true);
+    CHECK(state->ext_cached && !state->ext_detail_serial && !mzt_ipc_ext_catalogue_direct_action_root(client, "play_now"));
+    finite_page(11, 50, "second");
+    CHECK(!state->ext_cached && state->ext_item_count == 700 && state->ext_items[49].playable);
+    CHECK(!state->ext_items[50].playable && !state->ext_items[50].item_serial);
+    CHECK(!mzt_ipc_ext_catalogue_direct_action_item(client, "play_now", &previous, true));
+    CHECK(!mzt_ipc_ext_catalogue_action(client, true, 10, 0, "svc", "track", "stale"));
+    CHECK(!mzt_ipc_ext_catalogue_direct_action(client, "play_now", 50, true));
+    int mixed[] = {0, 50};
+    CHECK(!mzt_ipc_ext_catalogue_direct_action_rows(client, "play_now", mixed, 2, true, 0, true));
+    quiet();
+    CHECK(mzt_ipc_ext_catalogue_direct_action_rows(client, "play_now", rows, 2, true, 1, true));
+    reply(command("catalogue-direct-action", "\"serial\":11"), "\"accepted\":true");
+    mzt_ipc_catalogue_tick(client, &paths, 181502, true);
+    reject_page("second", "upstream_unavailable");
+    CHECK(state->ext_item_count == 700 && state->ext_detail_serial == 11 && state->ext_has_more);
+    CHECK(mzt_ipc_ext_catalogue_direct_action_item(client, "play_now", &state->ext_items[1], true));
+    reply(command("catalogue-direct-action", "\"serial\":11"), "\"accepted\":true");
+    CHECK(mzt_ipc_ext_catalogue_more(client, -1));
+    CHECK(!mzt_ipc_ext_catalogue_more(client, -1));
+    finite_page(12, 50, "third");
+    CHECK(state->ext_items[0].item_serial == 12 && state->ext_items[99].item_serial == 12);
+    CHECK(!state->ext_items[100].item_serial && !state->ext_detail_load_failed);
+    CHECK(mzt_ipc_ext_catalogue_more(client, -1));
+    reject_page("third", "stale_cursor");
+    CHECK(mzt_ipc_ext_catalogue_more(client, -1));
+    CHECK(state->ext_cached && !state->ext_detail_serial && !state->ext_has_more);
+    finite_page(13, 50, "new");
+    CHECK(mzt_ipc_ext_catalogue_more(client, -1));
+    finite_page(14, 50, "");
+    CHECK(state->ext_item_count == 700 && state->ext_cached && state->ext_cached_complete);
+    CHECK(!strcmp(state->ext_items[0].title, "Track 10-0") && !strcmp(state->ext_items[699].title, "Track 10-699"));
+    CHECK(!mzt_ipc_ext_catalogue_direct_action(client, "play_now", 0, true));
+    CHECK(mzt_ipc_ext_catalogue_more(client, -1));
+    finite_page(15, 700, "");
+    CHECK(state->ext_item_count == 700 && state->ext_detail_serial == 15 && !state->ext_cached);
+    stop();
+    start("one", "long");
+    reply(command("catalogue-browse", NULL), FULL);
+    CHECK(mzt_ipc_ext_catalogue_detail(client, "svc", "playlist", "list", "playlist"));
+    CHECK(state->ext_cached && state->ext_item_count == 700 && !state->ext_detail_serial);
+    finite_page(16, 50, "disk-page");
+    CHECK(state->ext_items[49].item_serial == 16 && !state->ext_items[50].item_serial);
+    CHECK(mzt_ipc_ext_catalogue_more(client, -1));
+    finite_page(17, 50, "disk-page");
+    CHECK(state->ext_cached && !state->ext_detail_serial && state->ext_item_count == 700);
+    CHECK(mzt_ipc_ext_catalogue_more(client, -1));
+    reply(command("catalogue-detail", "\"refresh\":true"), ROOT SESSION "\"serial\":18,\"total_count\":1,\"items\":[" FIRST "]");
+    CHECK(!state->ext_cached && state->ext_detail_serial == 18 && state->ext_item_count == 1);
+    stop();
+}
+
+static void retry_saved_view(void) {
+    mzt_paths config;
+    CHECK(mzt_paths_resolve(&(mzt_paths_cli){0}, &config));
+    char why[512] = "";
+    mzt_renderer *renderer = mzt_renderer_create(MZT_BACKEND_CPU, 1280, 640, true, false, NULL, &config, 0, why, sizeof(why));
+    CHECK(renderer);
+    mzt_ui *ui = mzt_ui_create(mzt_renderer_measure_core(renderer));
+    CHECK(ui);
+    mzt_ui_set_paths(ui, &config);
+    mzt_ui_attach_renderer(ui, renderer);
+    mzt_ui_apply_preset(ui, MZT_PRESET_CLASSIC, true);
+    mzt_ui_set_view(ui, MZT_VIEW_EXTENSIONS);
+    umber_frame frame;
+    CHECK(mzt_ui_build_frame(ui, 1280, 640, state, renderer, &frame));
+    mzt_ui_post_draw_scrub(ui);
+    mzt_ext_page_input(ui, client, -1, 3.0, false);
+    quiet();
+    mzt_access *accessibility = mzt_access_create();
+    const ush_access_tree *tree = mzt_access_build(accessibility, ui, state, 1280, 640, true);
+    CHECK(tree);
+    const ush_access_node *retry = NULL;
+    for (size_t i = 0; i < tree->count; ++i) {
+        const ush_access_node *node = &tree->nodes[i];
+        if (!strncmp(node->id, "extensions/control", 18) && !strcmp(node->name, "Retry")) retry = node;
+    }
+    CHECK(retry && (retry->actions & USH_ACCESS_ACTIVATE));
+    CHECK(!mzt_access_action(ui, client, NULL, tree, &(ush_access_request){
+        .op = "act.activate", .node = retry->id, .revision = tree->revision}));
+    mzt_access_destroy(accessibility);
+    mzt_ui_destroy(ui);
+    mzt_renderer_destroy(renderer);
+}
+
 int main(void) {
     anchor();
     const char *root = getenv("MUZAITEN_STATE_ROOT");
@@ -197,7 +341,8 @@ int main(void) {
     mzt_ipc_catalogue_tick(client, &paths, 401000, true);
     quiet();
     reply(refresh, ROOT SESSION "\"serial\":5,\"total_count\":2,\"next_cursor\":\"fresh-secret\",\"items\":[{\"title\":\"New\"}]");
-    CHECK(state->ext_cached && !state->ext_has_more && !state->ext_next_cursor[0]);
+    CHECK(!state->ext_cached && state->ext_has_more && !strcmp(state->ext_next_cursor, "fresh-secret"));
+    CHECK(state->ext_detail_serial == 5 && state->ext_item_count == 2 && !state->ext_items[1].item_serial);
     mzt_ipc_catalogue_tick(client, &paths, 402000, true);
     quiet();
     mzt_ipc_catalogue_tick(client, &paths, 403000, true);
@@ -215,6 +360,8 @@ int main(void) {
     CHECK(dprintf(peer, "{\"request_id\":%llu,\"ok\":false,\"error\":\"offline\"}\n", failed) > 0);
     CHECK(mzt_ipc_poll(client, 0) && state->ext_cached && state->ext_item_count == 2);
     CHECK(!mzt_ipc_ext_catalogue_direct_action_root(client, "play_now"));
+    retry_saved_view();
+    reply(command("catalogue-detail", "\"refresh\":true"), ROOT FULL);
     mzt_ipc_catalogue_tick(client, &paths, 440000, false);
     mzt_ipc_catalogue_tick(client, &paths, 441000, true);
     reply(command("catalogue-detail", "list"), ROOT FULL);
@@ -261,5 +408,8 @@ int main(void) {
     CHECK(mzt_ipc_ext_catalogue_search(client, "search-secret-79", NULL));
     CHECK(!state->ext_cached && !state->ext_item_count);
     stop();
+    partial_feed(false);
+    partial_feed(true);
+    long_playlist();
     return 0;
 }

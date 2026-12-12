@@ -173,7 +173,8 @@ public:
                                                             const ExtensionCatalogue::Session &session,
                                                             const ExtensionCatalogue::Reference &detailRef,
                                                             ExtensionCatalogue::SubjectKind detailKind,
-                                                            int limit, const QString &wireCursor);
+                                                            int limit, const QString &wireCursor,
+                                                            const QJsonObject &outcome = {});
     void cancel(Async::RequestId request);
     MediaResolver &resolver();
     bool isStorageHealthy() const;

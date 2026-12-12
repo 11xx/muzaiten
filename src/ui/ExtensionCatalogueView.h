@@ -318,6 +318,7 @@ private:
     QVector<ExtensionCatalogue::Item> m_detailItems;
     ExtensionCatalogue::Cursor m_detailNext;
     std::optional<int> m_detailTotalCount;
+    QString m_pageCollectionKind, m_detailCollectionKind;
     bool m_detailDynamic = false;
     bool m_detailLoadingMore = false;
     bool m_pageFailed = false;

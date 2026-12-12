@@ -6410,10 +6410,21 @@ for line in sys.stdin:
         QVERIFY(!ok(failed));
         QCOMPARE(failed.value(u"code"_s).toString(), u"upstream_unavailable"_s);
         QCOMPARE(tracks(), rows);
+        const auto playingSeed = [&] {
+            const auto status = client.request(u"status"_s);
+            return status.value(u"track"_s).toObject().value(u"occurrence_id"_s) == restored.value(u"occurrence_id"_s)
+                && status.value(u"timebase"_s).toObject().value(u"state"_s) == u"playing"_s;
+        };
+        if (!playingSeed()) QVERIFY(ok(client.request(u"queue-jump"_s, {{u"index"_s, 0}})));
+        QVERIFY(QTest::qWaitFor(playingSeed, 8000));
         const auto started = startRadio(restored);
         QVERIFY2(ok(started), qPrintable(QJsonDocument(started).toJson(QJsonDocument::Compact)));
         QVERIFY(started.value(u"started"_s).toBool());
-        QCOMPARE(tracks().at(0).toObject().value(u"title"_s).toString(), u"Radio Pick"_s);
+        const auto radioRows = tracks();
+        QCOMPARE(radioRows.size(), 2);
+        QCOMPARE(radioRows.at(0).toObject().value(u"occurrence_id"_s), restored.value(u"occurrence_id"_s));
+        QCOMPARE(radioRows.at(1).toObject().value(u"title"_s).toString(), u"Radio Pick"_s);
+        QVERIFY(playingSeed());
         QVERIFY(ok(client.request(u"queue-snapshot-restore"_s, {{u"key"_s, saved.at(0).toObject().value(u"key"_s)}})));
     } else {
         QVERIFY(!ok(startRadio(restored)));

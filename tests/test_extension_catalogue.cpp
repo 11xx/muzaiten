@@ -3162,20 +3162,20 @@ for raw in sys.stdin:
                     {"type": "list", "rows": [0, 1, 2, 3, 4]},
                 ]}
                 emit({"type": "reply", "id": req_id,
-                      "result": {**binding, "items": items, "next": "liked-empty-1",
+                      "result": {**binding, "collection_kind": "finite", "items": items, "next": "liked-empty-1",
                                  "total_count": 8, "presentation": pres}})
             elif cursor == "liked-empty-1":
                 items = [make_track("dead-1", "Removed 1", playable=False), make_non_track("pl-skip", "Section")]
                 emit({"type": "reply", "id": req_id,
-                      "result": {**binding, "items": items, "next": "liked-empty-2", "total_count": 8}})
+                      "result": {**binding, "collection_kind": "finite", "items": items, "next": "liked-empty-2", "total_count": 8}})
             elif cursor == "liked-empty-2":
                 items = [make_track("dead-2", "Removed 2", playable=False)]
                 emit({"type": "reply", "id": req_id,
-                      "result": {**binding, "items": items, "next": "liked-offset:5", "total_count": 8}})
+                      "result": {**binding, "collection_kind": "finite", "items": items, "next": "liked-offset:5", "total_count": 8}})
             elif cursor == "liked-offset:5":
                 items = [make_track(f"lik-{i}", f"Liked {i}") for i in range(6, 9)]
                 emit({"type": "reply", "id": req_id,
-                      "result": {**binding, "items": items, "next": None, "total_count": 8}})
+                      "result": {**binding, "collection_kind": "finite", "items": items, "next": None, "total_count": 8}})
             else:
                 emit({"type": "reply", "id": req_id, "error": {"code": "stale_cursor"}})
         elif method == "catalogue.detail":
@@ -3191,7 +3191,7 @@ for raw in sys.stdin:
                     items = [make_track(f"cap-{i}", f"Cap {i}") for i in range(1, 4)]
                     emit({"type": "reply", "id": req_id,
                           "result": {**binding, "item": root, "items": items,
-                                     "next": "empty-1", "is_dynamic": False}})
+                                     "next": "empty-1", "collection_kind": "finite", "is_dynamic": False}})
                 else:
                     idx = int(cursor.split("-")[1])
                     with empty_fetches_path.open("a", encoding="utf-8") as fh:
@@ -3200,7 +3200,7 @@ for raw in sys.stdin:
                     next_tok = f"empty-{idx + 1}" if idx < 20 else None
                     emit({"type": "reply", "id": req_id,
                           "result": {**binding, "item": root, "items": items,
-                                     "next": next_tok, "is_dynamic": False}})
+                                     "next": next_tok, "collection_kind": "finite", "is_dynamic": False}})
             else:
                 root = {
                     "ref": {"service": "example", "item": "playlist", "key": "RD_MIX_1"},
@@ -3340,7 +3340,9 @@ for raw in sys.stdin:
         QTRY_VERIFY(capturedSelection.has_value());
         QVERIFY(!capturedSelection->continuationDynamic);
         QTRY_COMPARE(desktop.client()->snapshot().queue.tracks.size(), 3);
-        QTRY_VERIFY(contSpy.count() >= 2 && !core.dynamicQueueHasMore());
+        // Keep the cursor for manual retry after the automatic empty-page cap.
+        QTRY_VERIFY(contSpy.count() >= 16 && !core.dynamicQueueLoading());
+        QVERIFY(core.dynamicQueueHasMore());
         QVERIFY(desktop.drain());
         QCOMPARE(desktop.client()->snapshot().queue.tracks.size(), 3);
         QFile capLog(stateRoot.filePath(u"state/extensions/"_s + extId + u"/empty_cap_fetches.txt"_s));

@@ -2,6 +2,7 @@
 #include "db/SettingsStore.h"
 #include "db/SettingsMirror.h"
 #include "extensions/ExtensionHost.h"
+#include "extensions/ExtensionCatalogueWire.h"
 #include "extensions/ExtensionManifest.h"
 #include "player/PlaybackSessionEvent.h"
 
@@ -226,6 +227,8 @@ private slots:
     void shutdownBudgetReportsUnclean();
     void optionalGrantsRequireExplicitApprovalForTheFingerprint();
     void manifestServicesAndServiceItemsValidation();
+    void finiteQueueReplay();
+    void finiteQueueReplayBounds();
     void directionalRequestsAndConnectionRetirement();
     void reportActionsPinBindingAndLetHeldHelpersSleep();
     void durableWakeRespectsDisableAndCurrentBinding();
@@ -235,6 +238,129 @@ private slots:
 void ExtensionHostTest::initTestCase()
 {
     QVERIFY2(QFileInfo(fixturePath()).isExecutable(), qPrintable(fixturePath()));
+}
+
+void ExtensionHostTest::finiteQueueReplay()
+{
+    using namespace ExtensionCatalogue;
+    using namespace Qt::StringLiterals;
+    using Step = Wire::QueueReplay::Step;
+    const auto member = [](QString key, QString occurrence) {
+        Item item;
+        item.source.ref = {u"example"_s, u"video"_s, key};
+        item.occurrenceKey = occurrence;
+        return item;
+    };
+    const auto a = member(u"song"_s, u"a"_s), b = member(u"song"_s, u"b"_s);
+    const auto c = member(u"other"_s, {}), d = member(u"song"_s, u"d"_s);
+    const auto page = [](QVector<Item> items, QString next = {}) {
+        Wire::Decoded result;
+        result.collectionKind = u"finite"_s;
+        result.ordering = u"manual"_s;
+        result.content.emplace<Item>();
+        result.detailItems = std::move(items);
+        result.next = next;
+        return result;
+    };
+    Wire::Pagination source;
+    auto first = page({a, b}, u"first"_s);
+    QVERIFY(source.accept(first).isEmpty());
+    QVERIFY(!source.canRestart());
+    source.forkQueue(first.detailItems);
+    // Removing an occurrence from Queue must never change the saved source prefix.
+    first.detailItems.removeFirst();
+    auto second = page({b, c, c}, u"expired"_s);
+    QVERIFY(source.accept(second).isEmpty());
+    QCOMPARE(source.rows, 4);
+    QVERIFY(source.canRestart());
+    Wire::QueueReplay replay;
+    auto start = page({a}, u"new1"_s);
+    QCOMPARE(replay.advance(source, start), Step::More);
+    auto middle = page({a, b, c}, u"new2"_s);
+    QCOMPARE(replay.advance(source, middle), Step::More);
+    auto last = page({c, d}, u"new3"_s);
+    QCOMPARE(replay.advance(source, last), Step::Deliver);
+    QCOMPARE(last.detailItems.size(), 1);
+    QCOMPARE(last.detailItems.first().occurrenceKey, d.occurrenceKey);
+    QVERIFY(replay.fresh.canRestart());
+    QCOMPARE(replay.fresh.rows, 5);
+    QCOMPARE(source.rows, 4);
+    QVERIFY(!source.cursors.contains(last.next));
+
+    auto changed = a;
+    changed.source.ref.service = u"elsewhere"_s;
+    auto withoutKey = a;
+    withoutKey.occurrenceKey.clear();
+    for (auto bad : {page({b, a, c, c, d}), page({changed, b, c, c, d}),
+                     page({withoutKey, b, c, c, d}), page({a, b, c, d}), page({a, b, c}),
+                     page({}, u"another"_s)}) {
+        QCOMPARE(Wire::QueueReplay{}.advance(source, bad), Step::Reject);
+    }
+    auto same = page({a, b, c, c});
+    same.ordering = u"newest-first"_s;
+    QCOMPARE(Wire::QueueReplay{}.advance(source, same), Step::Reject);
+    same.ordering = u"manual"_s;
+    same.collectionKind = u"generated"_s;
+    QCOMPARE(Wire::QueueReplay{}.advance(source, same), Step::Reject);
+    same.collectionKind = u"finite"_s;
+    QCOMPARE(Wire::QueueReplay{}.advance(source, same), Step::Deliver);
+    QVERIFY(same.detailItems.isEmpty());
+
+    const ExtensionServiceItem playable{u"recording"_s, u"example"_s, u"video"_s};
+    const QJsonObject track{{u"item"_s, u"song"_s}, {u"occurrence_key"_s, u"a"_s}};
+    Wire::Pagination seed;
+    seed.seedQueue({track, track}, playable);
+    QVERIFY(!seed.canRestart());
+    seed.seedQueue({track, QJsonObject{{u"item"_s, u"song"_s}, {u"occurrence_key"_s, u"b"_s}}}, playable);
+    QVERIFY(seed.canRestart());
+    auto seeded = page({a, b, d});
+    QCOMPARE(Wire::QueueReplay{}.advance(seed, seeded), Step::Deliver);
+    QCOMPARE(seeded.detailItems.size(), 1);
+    QCOMPARE(seeded.detailItems.first().occurrenceKey, d.occurrenceKey);
+}
+
+void ExtensionHostTest::finiteQueueReplayBounds()
+{
+    using namespace ExtensionCatalogue;
+    using namespace Qt::StringLiterals;
+    using Step = Wire::QueueReplay::Step;
+    Wire::Pagination source;
+    QVector<Item> items;
+    for (int i = 0; i < 700; ++i) {
+        Item item;
+        item.source.ref = {u"example"_s, u"video"_s, QString::number(i)};
+        items.append(item);
+    }
+    const auto page = [&](int offset, int count, QString next) {
+        Wire::Decoded result;
+        result.collectionKind = u"finite"_s;
+        std::get<Page>(result.content).items = items.sliced(offset, count);
+        result.next = next;
+        return result;
+    };
+    for (int i = 0; i < 675; i += 25) {
+        auto part = page(i, 25, u"old%1"_s.arg(i));
+        QVERIFY(source.accept(part).isEmpty());
+    }
+    source.forkQueue(items.first(675));
+    Wire::QueueReplay replay;
+    for (int i = 0; i < 675; i += 25) {
+        auto part = page(i, 25, u"new%1"_s.arg(i));
+        QCOMPARE(replay.advance(source, part), Step::More);
+    }
+    auto end = page(675, 25, {});
+    QCOMPARE(replay.advance(source, end), Step::Deliver);
+    QCOMPARE(std::get<Page>(end.content).items.size(), 25);
+    QCOMPARE(replay.fresh.rows, 700);
+    Wire::QueueReplay repeating;
+    auto one = page(0, 1, u"same"_s), two = page(1, 1, u"same"_s);
+    QCOMPARE(repeating.advance(source, one), Step::More);
+    QCOMPARE(repeating.advance(source, two), Step::Reject);
+    Wire::QueueReplay slow;
+    for (int i = 0; i < Wire::QueueReplay::maxPages; ++i) {
+        auto part = page(i, 1, QString::number(i));
+        QCOMPARE(slow.advance(source, part), i + 1 == Wire::QueueReplay::maxPages ? Step::Reject : Step::More);
+    }
 }
 
 // Claim: discovery and read-only status leave default-disabled code unstarted.
@@ -607,17 +733,26 @@ void ExtensionHostTest::reportActionsPinBindingAndLetHeldHelpersSleep()
     QCOMPARE(fixture.launches(id), 1);
     QCOMPARE(fixture.fixtureLines(id, "receipts"), 3);
 
-    // The fresh fixture process opens its first account, which differs from
-    // the retained replacement. A failed scoped wake must return to sleep.
+    // Replacement persists the helper's account. Reset only the stopped
+    // helper to its first account, leaving the host pinned to the second.
+    QCOMPARE(fixture.status(id)->state, ExtensionStatus::State::Stopped);
     QVERIFY(fixture.connection(id));
     const auto replacement = fixture.connection(id)->ref;
+    QVERIFY(replacement.id != original.id);
+    const auto beforeWake = fixture.host->serviceRouting()->extension(id);
+    QVERIFY(beforeWake && beforeWake->activeConnectionId == replacement.id);
+    QVERIFY(QFile::remove(QDir(fixture.extensionState(id)).filePath("account")));
     record("disconnected", replacement);
     QTRY_COMPARE(fixture.launches(id), 2);
     QTRY_COMPARE(fixture.status(id)->state, ExtensionStatus::State::Stopped);
     QTRY_VERIFY(!fixture.host->maintenanceTimerActiveForTest());
+    const auto afterWake = fixture.host->serviceRouting()->extension(id);
+    QVERIFY(afterWake && afterWake->activeConnectionId.isEmpty());
     QCOMPARE(group("disconnected")["count"].toInt(), 1);
     QVERIFY(!manage("retry", group("disconnected")));
+    QVERIFY(fixture.connection(id));
     QCOMPARE(fixture.connection(id)->ref.id, replacement.id);
+    QCOMPARE(fixture.connection(id)->ref.generation, replacement.generation);
     QCOMPARE(fixture.fixtureLines(id, "receipts"), 3);
     QVERIFY(fixture.accepted("remove-connection", id, replacement.toJson()));
     QTRY_VERIFY(!fixture.connection(id));

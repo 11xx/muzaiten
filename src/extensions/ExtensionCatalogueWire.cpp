@@ -736,6 +736,40 @@ std::optional<Decoded> decode(const QJsonObject &response, const Query &query)
     return result;
 }
 
+void Pagination::forkQueue(const QVector<Item> &items)
+{
+    if (items.size() != rows || collectionKind == "generated"_L1) return;
+    queuePrefix.emplace().reserve(rows);
+    for (const auto &item : items) queuePrefix->append({item.source.ref, item.occurrenceKey});
+}
+
+void Pagination::seedQueue(const QJsonArray &items, const ExtensionServiceItem &playable)
+{
+    if (items.isEmpty() || items.size() > maxRows) return;
+    QVector<Member> prefix;
+    QHash<QString, Reference> keys;
+    for (const auto &entry : items) {
+        const auto obj = entry.toObject();
+        const auto key = obj.value("occurrence_key"_L1);
+        const auto service = obj.value("service"_L1);
+        Reference ref{playable.service, playable.item, obj.value("item"_L1).toString()};
+        if (!validRef(ref) || (!service.isUndefined() && service != ref.service)
+            || (!key.isUndefined() && (key.toString().isEmpty() || !safeText(key.toString(), keyBytes)
+                                       || keys.contains(key.toString())))) return;
+        if (key.isString()) keys.insert(key.toString(), ref);
+        prefix.append({std::move(ref), key.toString()});
+    }
+    collectionKind = u"finite"_s;
+    rows = prefix.size();
+    occurrences = std::move(keys);
+    queuePrefix = std::move(prefix);
+}
+
+bool Pagination::canRestart() const
+{
+    return collectionKind == "finite"_L1 && queuePrefix && rows > 0 && queuePrefix->size() == rows;
+}
+
 QString Pagination::accept(Decoded &page)
 {
     if (!page.next.isEmpty() && cursors.contains(page.next)) return u"stale_cursor"_s;
@@ -769,6 +803,10 @@ QString Pagination::accept(Decoded &page)
         page.presentation = {Presentation::Mode::Fallback, {}};
     }
     rows += items.size();
+    if (queuePrefix) {
+        for (const auto &item : std::as_const(items))
+            queuePrefix->append({item.source.ref, item.occurrenceKey});
+    }
     occurrences.insert(additions);
     if (!page.next.isEmpty()) cursors.insert(page.next);
     if (count) total = count;
@@ -780,6 +818,33 @@ QString Pagination::accept(Decoded &page)
     page.ordering = ordering;
     page.detailDynamic = !listing && collectionKind == "generated"_L1;
     return {};
+}
+
+QueueReplay::Step QueueReplay::advance(const Pagination &source, Decoded &page)
+{
+    const auto start = fresh.rows;
+    if (!fresh.queuePrefix) fresh.queuePrefix.emplace();
+    if (!source.canRestart() || !fresh.accept(page).isEmpty() || page.collectionKind != "finite"_L1
+        || (!source.ordering.isEmpty() && source.ordering != page.ordering)) return Step::Reject;
+
+    const auto end = std::min(fresh.rows, source.rows);
+    for (auto i = start; i < end; ++i) {
+        if (fresh.queuePrefix->at(i) != source.queuePrefix->at(i)) return Step::Reject;
+    }
+    if (fresh.rows < source.rows && page.next.isEmpty()) return Step::Reject;
+    if (fresh.rows <= source.rows && !page.next.isEmpty()) {
+        if (fresh.rows == start || fresh.cursors.size() >= maxPages) return Step::Reject;
+        return Step::More;
+    }
+
+    // A fresh page may straddle the old boundary. Expose only its unseen suffix.
+    if (end > start) {
+        auto *listing = std::get_if<Page>(&page.content);
+        auto &items = listing ? listing->items : page.detailItems;
+        items.remove(0, end - start);
+        page.presentation = {Presentation::Mode::Fallback, {}};
+    }
+    return Step::Deliver;
 }
 }
 

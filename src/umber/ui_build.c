@@ -6652,7 +6652,18 @@ bool mzt_ui_build_frame_viewport(mzt_ui *ui, float width, float height,
             if (live_ext && ipc->ext_cached) {
                 const char *label = ipc->ext_loading ? "Refreshing saved view..." :
                     ipc->ext_cached_complete ? "Saved view" : "Partial saved view";
-                mzt_emit_text(ui, ID_EXT_TITLE, &b, label, STYLE_SMALL_BOLD, th->text_muted, false, false, tclip);
+                gishur_box note = b;
+                if (ipc->ext_route_open && ipc->ext_detail_load_failed && !ipc->ext_loading && b.width >= 48.0f) {
+                    gishur_box retry = b;
+                    retry.width = fminf(b.width, 76.0f);
+                    retry.x += b.width - retry.width;
+                    note.width = fmaxf(0.0f, b.width - retry.width - 4.0f);
+                    bool hover = allow_hover && mzt_point_in_box(ui->mouse_x, ui->mouse_y, &retry);
+                    mzt_emit_kv_button(ui, ID_EXT_TITLE, &retry, mzt_ext_page_label(ipc, NULL), true, false, hover, tclip);
+                    (void)mzt_ext_hits_push(ui, MZT_EXT_HIT_PAGE_LOAD_MORE, &retry, 0, 0);
+                }
+                if (note.width > 0.0f)
+                    mzt_emit_text(ui, ID_EXT_TITLE, &note, label, STYLE_SMALL_BOLD, th->text_muted, false, false, tclip);
             } else if (ui->ext_nav_count > 0 || (live_ext && ipc->ext_in_detail)) {
                 float cx = b.x;
                 float max_x = b.x + b.width;
