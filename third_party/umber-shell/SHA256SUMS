@@ -1,10 +1,10 @@
 6564209db1fd83cf919985dd0cd876d58c88d25798518f439ae22a6cb53e9124  ./Makefile
-36ef4663a977e3ee868a1a66a879f18ab604f7ca75cd42ec58d81cb0c54fe614  ./SOURCE
+e2ee93e92cb81c1ce2fc96949922db15c0324b0157d7f447d4a8e880ca837d14  ./SOURCE
 e9dd8507f4bf0c6f42458e41aea833ad0bd3f6127272335eee9bf4d58541ed67  ./VERSION
 9f81f6521cb063052b25170eb212ffde3894b75d9d32638c9f7a9df59dda2c10  ./include/umber-shell/access.h
 bb5f19ad2d278470938b5e126bee4c03f54f951b13966b15617f45b871d153f3  ./include/umber-shell/atspi.h
 6a31a10d0f392534fa83ca8ae68e715dd7d4e910a05369f8d2809b79dea4046f  ./include/umber-shell/common.h
-2855030d9fbd5b47108be319cb0f4c1249b1463c606aaae7bc050308f56717fb  ./include/umber-shell/controls.h
+ccb1db0467c52141ed70e8cdc55245908792b2189575ba76953c69f78aa7b3f4  ./include/umber-shell/controls.h
 a5e46a02ceba5f25afd0cab628479bc272fd42aa3cfb9976f82eb2aadcceaa22  ./include/umber-shell/dsl.h
 9d7689a626c865bb985efd76e89b1f05431ed3efc0835eb530f5f59f0ac7aef7  ./include/umber-shell/host.h
 252638528de9787a3725d1d619a9758caf5d6075ff039c4b8842995f01a3943b  ./include/umber-shell/host_testing.h
@@ -17,7 +17,7 @@ b0384a3fb88c27ba982610ccd6f98894ebd8aa51e4444bbb2d68db1ef3841740  ./src/controls
 0ec9d6a54abbf9af231362ecdc5da585497f24ecfe74479e3c54afa673fc6329  ./src/controls/ush_marquee.c
 b1d88c255299c93794d2964134b207ce6a84a9c5d19177b224b809f209e81806  ./src/controls/ush_overlay.c
 601c166d320c572532bef70ca330886e0049b0313a9f400973944ff1216350dd  ./src/controls/ush_password.c
-ecc29a69d7b3dc15cca1f0ef009c02ecb10448075df339e209b2ecd5fbeaa95d  ./src/controls/ush_scroll.c
+910fedb1dcbb5d1c0469c429e23419e8d2a01d3675e85fa9af457798099122ec  ./src/controls/ush_scroll.c
 fa791cf624ea2d740b8bb5a9f7f9e45dc437027ffec50248ec4fda44e2ab998c  ./src/controls/ush_selection.c
 5455e83056b2c1646cbc65988442cd4cb99fae85bfba6ccc4ff4476b854d81b2  ./src/controls/ush_table_columns.c
 0b9cd0df20c151c76e4a34e798d396d93dae75fd6e3f42bdde6a601fa4b4d1a3  ./src/controls/ush_text_input.c
