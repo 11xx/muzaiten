@@ -1887,6 +1887,18 @@ void RuntimeIpcV2Test::selectedCoreGenerationLibraryAndPlayback()
     QCOMPARE(rows.size(), 2);
     QCOMPARE(rows.at(0).toObject().value(QStringLiteral("path")).toString(), fx.track1Path);
     QCOMPARE(rows.at(0).toObject().value(QStringLiteral("title")).toString(), QStringLiteral("Aurora"));
+    const auto source = rows.at(1).toObject();
+    QVERIFY(!source.value(QStringLiteral("source_file")).toString().isEmpty());
+    QVERIFY(!source.value(QStringLiteral("source_album")).toString().isEmpty());
+    QVERIFY(!source.value(QStringLiteral("source_track")).toString().isEmpty());
+    const auto located = client.request(QStringLiteral("library-tracks"), {
+        {QStringLiteral("source_file"), source.value(QStringLiteral("source_file"))},
+        {QStringLiteral("limit"), 2},
+    });
+    QCOMPARE(located.value(QStringLiteral("total_count")).toInt(), 1);
+    const auto match = located.value(QStringLiteral("tracks")).toArray().at(0).toObject();
+    QCOMPARE(match.value(QStringLiteral("source_album")), source.value(QStringLiteral("source_album")));
+    QCOMPARE(match.value(QStringLiteral("source_track")), source.value(QStringLiteral("source_track")));
 
     QVERIFY(client.request(QStringLiteral("subscribe"), {
         {QStringLiteral("domains"), QJsonArray{QStringLiteral("playback")}},
@@ -1914,6 +1926,37 @@ void RuntimeIpcV2Test::selectedCoreGenerationLibraryAndPlayback()
     QCOMPARE(status.value(QStringLiteral("file")).toObject().value(QStringLiteral("path")).toString(), fx.track2Path);
     QCOMPARE(status.value(QStringLiteral("track")).toObject().value(QStringLiteral("title")).toString(),
              QStringLiteral("Borealis"));
+    const auto queue = client.request(QStringLiteral("queue")).value(QStringLiteral("tracks")).toArray();
+    QCOMPARE(queue.size(), 2);
+    const auto playing = status.value(QStringLiteral("track")).toObject();
+    QVERIFY(!playing.value(QStringLiteral("occurrence_id")).toString().isEmpty());
+    QCOMPARE(playing.value(QStringLiteral("occurrence_id")), queue.at(1).toObject().value(QStringLiteral("occurrence_id")));
+    for (const auto &field : {QStringLiteral("source_file"), QStringLiteral("source_version")}) {
+        QCOMPARE(playing.value(field), source.value(field));
+        QCOMPARE(queue.at(0).toObject().value(field), rows.at(0).toObject().value(field));
+        QCOMPARE(queue.at(1).toObject().value(field), source.value(field));
+    }
+    // Use the same optional release filter as the desktop for each playback and queue source.
+    for (const auto &target : {playing, queue.at(0).toObject()}) {
+        const auto file = target.value(QStringLiteral("source_file"));
+        const auto album = target.value(QStringLiteral("source_album"));
+        QVERIFY(!file.toString().isEmpty());
+        QVERIFY(album != file);
+        const auto result = client.request(QStringLiteral("library-tracks"), {
+            {QStringLiteral("source_file"), file},
+            {QStringLiteral("albums"), album.isUndefined() ? QJsonArray{} : QJsonArray{album}},
+            {QStringLiteral("limit"), 2},
+        });
+        QCOMPARE(result.value(QStringLiteral("total_count")).toInt(), 1);
+        const auto hit = result.value(QStringLiteral("tracks")).toArray().at(0).toObject();
+        QCOMPARE(hit.value(QStringLiteral("source_file")), file);
+        QCOMPARE(hit.value(QStringLiteral("source_version")), target.value(QStringLiteral("source_version")));
+        QVERIFY(!hit.value(QStringLiteral("source_album")).toString().isEmpty());
+        if (!album.isUndefined()) {
+            QCOMPARE(hit.value(QStringLiteral("source_album")), album);
+            QCOMPARE(hit.value(QStringLiteral("source_track")), target.value(QStringLiteral("source_track")));
+        }
+    }
     QCOMPARE(status.value(QStringLiteral("timebase")).toObject().value(QStringLiteral("duration_ms")).toInteger(),
              qint64{1800});
 }

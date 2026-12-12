@@ -916,6 +916,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
         QSet<QByteArray> acceptedSlots;
         const auto processSource = [&](const BrowseFile &source) {
             if (cancelled()) return;
+            if (!query.sourceFile.isEmpty() && query.sourceFile != source.file) return;
             if (query.oneFilePerSlot && !source.slot.isEmpty() && acceptedSlots.contains(source.slot)) return;
             if (expected && (!expected->localFile || expected->localFile->id.toUtf8() != source.file
                 || expected->path != source.path || expected->localCatalogue != album.identity(source))) return;
@@ -1451,6 +1452,8 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
                 const auto &tr = allTracks[i];
                 if ((tr.flags & muzaiten::projections::TrackFlagMpd) != 0) continue;
                 if (query.oneFilePerSlot && (tr.flags & muzaiten::projections::TrackFlagPending) != 0) continue;
+                if (!query.sourceFile.isEmpty() && mappedBrowse->string(tr.fileId) !=
+                    std::string_view(query.sourceFile.constData(), query.sourceFile.size())) continue;
                 if (filterByAlbumIds && !allowedAlbumBrowseIds.contains(mappedBrowse->string(tr.albumKey))) continue;
                 if (query.oneFilePerSlot && !tr.slot.empty()) {
                     const std::uint64_t slotKey = (static_cast<std::uint64_t>(tr.albumKey.off) << 32) | tr.slot.off;
@@ -1954,6 +1957,7 @@ LibraryReader::CatalogueRows selectedCatalogue(const CorePath &path, ReadStores 
             const auto considerSource = [&](qsizetype idx) {
                 if (idx < 0 || idx >= album.sources.size()) return;
                 const auto &src = album.sources[idx];
+                if (!query.sourceFile.isEmpty() && query.sourceFile != src.file) return;
                 if (query.oneFilePerSlot && !src.slot.isEmpty()) {
                     if (seenSlots.contains(src.slot)) return;
                     seenSlots.insert(src.slot);

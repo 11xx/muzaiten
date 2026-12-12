@@ -1763,6 +1763,24 @@ QString RuntimeIpcV2::artworkTokenForAlbum(const QString &representativeDir, con
     return {};
 }
 
+static void addLocalTrackSource(QJsonObject &json, const Track &track)
+{
+    if (!track.localFile || track.localFile->adHoc || track.localFile->id.isEmpty()
+        || track.missing || track.hasServiceSource() || !track.extensionListingId.isEmpty()
+        || isExtensionMedia(track.path)) return;
+    json.insert(QStringLiteral("source_file"), track.localFile->id);
+    json.insert(QStringLiteral("source_version"), QString::number(track.localFile->placementVersion));
+    if (!track.localCatalogue || track.localCatalogue->albumKey.isEmpty()) return;
+    const auto &catalogue = *track.localCatalogue;
+    // A file-only queue identity uses the file ID as a grouping key. Its Library
+    // release must be resolved by file and placement version before navigation.
+    if (catalogue.albumKey == track.localFile->id) return;
+    json.insert(QStringLiteral("source_album"), catalogue.albumKey);
+    const QJsonArray identity{catalogue.albumKey, catalogue.slot, catalogue.recording, track.localFile->id};
+    json.insert(QStringLiteral("source_track"), QString::fromLatin1(QCryptographicHash::hash(
+        QJsonDocument(identity).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex()));
+}
+
 QJsonObject RuntimeIpcV2::trackToJson(const Track &track, int index, const TrackJsonContext *ctx)
 {
     const QString path = TrackJson::publicPath(track.path);
@@ -1809,6 +1827,7 @@ QJsonObject RuntimeIpcV2::trackToJson(const Track &track, int index, const Track
         // Core v2 keys always present.
         {QStringLiteral("duration_ms"), track.durationMs},
     };
+    addLocalTrackSource(json, track);
     if (!track.albumArtistName.isEmpty()) json.insert(QStringLiteral("album_artist"), track.albumArtistName);
     if (track.trackNumber > 0) json.insert(QStringLiteral("track_number"), track.trackNumber);
     if (track.discNumber > 0) json.insert(QStringLiteral("disc_number"), track.discNumber);
@@ -1873,6 +1892,7 @@ void RuntimeIpcV2::addTrackNavigation(QJsonObject &json, const Track &track) con
 {
     const bool service = track.hasServiceSource() || !track.extensionListingId.isEmpty() || isExtensionMedia(track.path);
     if (!service) {
+        if (!json.contains(QStringLiteral("source_file"))) addLocalTrackSource(json, track);
         if ((track.localFile && !track.localFile->adHoc && track.localCatalogue)
             || (!m_core.m_catalogueOwner && m_core.m_database && !track.path.isEmpty()
                 && !m_core.m_database->trackForPath(track.path).path.isEmpty()))
@@ -3414,6 +3434,7 @@ QJsonObject RuntimeIpcV2::handleLibraryTracks(const QJsonObject &args)
     if (reader->readsLocalCatalogue()) {
         LibraryReader::CatalogueQuery query;
         query.page = LibraryReader::CatalogueQuery::Page::Tracks;
+        query.sourceFile = args.value(QStringLiteral("source_file")).toString().toUtf8();
         query.artist = artist;
         query.albums = albums;
         query.groupMode = mode;

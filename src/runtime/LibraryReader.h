@@ -122,6 +122,7 @@ public:
         bool sortDescending = false;
         bool reverseGroups = false;
         bool applySlice = false;
+        QByteArray sourceFile = {};
     };
 
     struct CatalogueRows {
